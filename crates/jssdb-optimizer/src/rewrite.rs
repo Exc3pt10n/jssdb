@@ -4,7 +4,8 @@
 
 use crate::estimate::{Estimator, Rel};
 use crate::expr::{
-    children, conjuncts, eval, for_each_column, infallible, map_children, substitute, substituted_size,
+    balanced, children, conjuncts, eval, for_each_column, infallible, map_children, same, substitute,
+    substituted_size,
 };
 use crate::stats::Statistics;
 use jssdb_jqir::{
@@ -126,7 +127,14 @@ impl Rewriter<'_> {
         }
         match n {
             Node::Filter { predicate, input } if infallible(&predicate, &self.schema(&input)?) => {
-                let all = split(&predicate).into_iter().chain(preds).collect();
+                let mut all = split(&predicate);
+                // What follows from a predicate that stays above a join is derived again when
+                // another one is pushed there.
+                for p in preds {
+                    if !all.iter().any(|q| same(&p, q)) {
+                        all.push(p);
+                    }
+                }
                 self.push(*input, all)
             }
             Node::Project { exprs, input } => {
@@ -153,7 +161,18 @@ impl Rewriter<'_> {
                     let (mut in_left, mut in_right) = (false, false);
                     for_each_column(&p, &mut |c| if c < width { in_left = true } else { in_right = true });
                     match (in_left, in_right) {
-                        (true, true) => above.push(p),
+                        (true, true) => {
+                            if kind == JoinKind::Inner && is_key(&p, &on, width) {
+                                continue;
+                            }
+                            // The rows that `p` keeps satisfy these too.
+                            l.extend(weaker(&p, &|c| c < width).iter().flat_map(split));
+                            if kind != JoinKind::Left {
+                                let of_right = weaker(&p, &|c| c >= width);
+                                r.extend(of_right.iter().flat_map(|p| split(&shift_down(p, width))));
+                            }
+                            above.push(p);
+                        }
                         // Rows of a left join with NULL on the right would stay.
                         (false, true) if kind == JoinKind::Left => above.push(p),
                         (false, true) => r.push(shift_down(&p, width)),
@@ -259,25 +278,84 @@ fn merge_projections(n: Node) -> Node {
     }
 }
 
-/// The conjuncts of `p` that are not simply true.
+/// The conjuncts of `p` that are not simply true, those that all branches of an OR share
+/// included. Nothing in `p` may fail, because one of several equal parts remains.
 fn split(p: &Expr) -> Vec<Expr> {
     let mut parts = Vec::new();
     conjuncts(p, &mut parts);
-    parts.into_iter().filter(|e| !is_bool(e, true)).cloned().collect()
+    let parts = parts.into_iter().filter(|e| !is_bool(e, true));
+    parts.flat_map(|e| factor(e).unwrap_or_else(|| vec![e.clone()])).collect()
+}
+
+/// `(a and b) or (a and c)` as `a` and `b or c`, which also agree where something is NULL.
+/// `None` if the branches share nothing.
+fn factor(e: &Expr) -> Option<Vec<Expr>> {
+    fn branches<'a>(e: &'a Expr, out: &mut Vec<Vec<&'a Expr>>) {
+        if let Expr::Or(a, b) = e {
+            branches(a, out);
+            branches(b, out);
+        } else {
+            let mut parts = Vec::new();
+            conjuncts(e, &mut parts);
+            out.push(parts);
+        }
+    }
+    if !matches!(e, Expr::Or(..)) {
+        return None;
+    }
+    let mut all = Vec::new();
+    branches(e, &mut all);
+    let mut shared: Vec<&Expr> = Vec::new();
+    for p in all.iter().min_by_key(|b| b.len())? {
+        if !shared.iter().any(|q| same(p, q)) {
+            shared.push(p);
+        }
+    }
+    for b in &all {
+        shared.retain(|p| b.iter().any(|q| same(p, q)));
+    }
+    if shared.is_empty() {
+        return None;
+    }
+    let mut out: Vec<Expr> = shared.iter().flat_map(|p| split(p)).collect();
+    let mut rest = Vec::new();
+    for b in all {
+        let own: Vec<Expr> = b.into_iter().filter(|p| !shared.iter().any(|q| same(p, q))).cloned().collect();
+        if own.is_empty() {
+            // This branch is just what all share.
+            return Some(out);
+        }
+        rest.push(balanced(&own, Expr::And));
+    }
+    out.push(balanced(&rest, Expr::Or));
+    Some(out)
+}
+
+/// A condition on the columns `of` alone that holds wherever `e` does, if there is one.
+fn weaker(e: &Expr, of: &impl Fn(usize) -> bool) -> Option<Expr> {
+    match e {
+        Expr::And(a, b) => match (weaker(a, of), weaker(b, of)) {
+            (Some(a), Some(b)) => Some(Expr::And(a.into(), b.into())),
+            (a, b) => a.or(b),
+        },
+        Expr::Or(a, b) => Some(Expr::Or(weaker(a, of)?.into(), weaker(b, of)?.into())),
+        _ => {
+            let (mut some, mut all) = (false, true);
+            for_each_column(e, &mut |c| (some, all) = (true, all && of(c)));
+            (some && all).then(|| e.clone())
+        }
+    }
+}
+
+/// Whether `p` compares two keys of a join, which are equal in all its rows.
+fn is_key(p: &Expr, on: &[(usize, usize)], width: usize) -> bool {
+    let Expr::Compare(CmpOp::Eq, a, b) = p else { return false };
+    let (Expr::Column(a), Expr::Column(b)) = (&**a, &**b) else { return false };
+    on.iter().any(|(l, r)| (*l, r + width) == (*a.min(b), *a.max(b)))
 }
 
 fn filter_all(n: Node, preds: Vec<Expr>) -> Node {
-    // Balanced, because the depth of an expression is limited.
-    fn all(preds: &[Expr]) -> Expr {
-        match preds {
-            [p] => p.clone(),
-            _ => {
-                let (a, b) = preds.split_at(preds.len() / 2);
-                Expr::And(all(a).into(), all(b).into())
-            }
-        }
-    }
-    if preds.is_empty() { n } else { n.filter(all(&preds)) }
+    if preds.is_empty() { n } else { n.filter(balanced(&preds, Expr::And)) }
 }
 
 fn shift_down(e: &Expr, by: usize) -> Expr {

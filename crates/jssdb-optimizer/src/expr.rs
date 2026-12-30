@@ -73,6 +73,23 @@ pub fn conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
+/// Whether two expressions are the same. `==` alone would identify the literals 0.0 and
+/// -0.0, and dividing by them differs.
+pub fn same(a: &Expr, b: &Expr) -> bool {
+    a == b && format!("{a:?}") == format!("{b:?}")
+}
+
+/// Balanced, because the depth of an expression is limited.
+pub fn balanced(parts: &[Expr], join: fn(Box<Expr>, Box<Expr>) -> Expr) -> Expr {
+    match parts {
+        [p] => p.clone(),
+        _ => {
+            let (a, b) = parts.split_at(parts.len() / 2);
+            join(balanced(a, join).into(), balanced(b, join).into())
+        }
+    }
+}
+
 /// `column op literal`, with the operands in either order.
 pub fn column_op_literal(e: &Expr) -> Option<(usize, CmpOp, &Value)> {
     let Expr::Compare(op, a, b) = e else { return None };
