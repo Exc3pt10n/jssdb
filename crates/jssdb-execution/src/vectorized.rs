@@ -1772,3 +1772,41 @@ impl<'a> Partial<'a> for Spread<'a, '_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tests that time whole queries cannot tell which loop noticed the token.
+    #[test]
+    fn a_fired_token_stops_every_step_of_a_grouping() {
+        let (live, fired) = (Cancel::new(), Cancel::new());
+        fired.cancel();
+        let ints = || (0..10).map(Value::Int64);
+        assert!(long_column(DataType::Int64, ints(), &live).is_ok());
+        // Above all it must not return the values up to the check.
+        assert_eq!(long_column(DataType::Int64, ints(), &fired).err(), Some(Error::Cancelled));
+
+        let keys = [("k".to_string(), Expr::Column(0))];
+        let aggs = [Aggregate { name: "s".into(), func: AggFunc::Sum, arg: Some(Expr::Column(0)) }];
+        let types = [DataType::Int64; 2];
+        let (key, arg) = ([Some(types[0])], [Some(types[1])]);
+        let column = || {
+            let mut g = Gathered::new(key[0]);
+            g.append(&from_values(types[0], ints()).unwrap(), &(0..10).collect::<Vec<_>>());
+            g
+        };
+        let groups = |c| Groups::new(&keys, &aggs, &[false], true, None, Limits::default(), SimdLevel::Portable, c);
+        for (cancel, want) in [(&live, None), (&fired, Some(Error::Cancelled))] {
+            let mut full = groups(&live);
+            full.absorb(vec![column(), column()], &key, &arg, BATCH).unwrap();
+            assert_eq!(full.len(), 10);
+            let mut other = groups(cancel);
+            assert_eq!(other.absorb(vec![column(), column()], &key, &arg, BATCH).err(), want);
+            assert_eq!(other.merge(&full, &[0, 1]).err(), want);
+            full.cancel = cancel;
+            assert_eq!(full.route(Router::Hash { partitions: 2 }).err(), want);
+            assert_eq!(full.finish(&types).err(), want);
+        }
+    }
+}

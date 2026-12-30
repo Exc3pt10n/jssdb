@@ -6,9 +6,9 @@ use jssdb_storage::{Column, Database, Table};
 use jssdb_types::{Cancel, DataType::*, Error, Field, Schema, Value};
 use std::time::{Duration, Instant};
 
-/// Many exact float sums per group over 30 zones, which takes about a second.
+/// Many exact float sums per group over 20 zones, which takes most of a second.
 fn slow_query() -> (Database, ValidatedPlan) {
-    let rows = 30 * 65_536;
+    let rows = 20 * 65_536;
     let k = (0..rows).map(|r| Value::Int64(r % 7));
     let x = (0..rows).map(|r| Value::Float64(r as f64 * 0.1));
     let columns = vec![Column::from_values(Int64, k).unwrap(), Column::from_values(Float64, x).unwrap()];
