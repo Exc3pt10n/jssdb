@@ -1,0 +1,4 @@
+# The DuckDB command line that the SQL tests compare with: x86-64 Linux, then Windows.
+duckdb-cli==2.0.1 \
+    --hash=sha256:44131cf22c717febcb9bb9f1ae117690f1e2ff6947a3154150ddf2ad40d8b31b \
+    --hash=sha256:73cbd17c5eece8003937c6d94f5f86ee51023639c3878c76bc196b63e10407bf
