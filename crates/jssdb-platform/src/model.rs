@@ -77,6 +77,10 @@ impl Type {
 pub struct Trait {
     pub ty: Type,
     pub label: String,
+    /// The table that knows more about each value: `Stammdaten`.
+    pub master: Option<(String, usize)>,
+    /// The column of that table that is shown next to a value.
+    pub text: Option<(String, usize)>,
     pub line: usize,
 }
 
@@ -116,14 +120,29 @@ pub struct Table {
     /// `Rohdaten`: the file and how it is written.
     pub format: crate::csv::Format,
     pub file: String,
+    pub part: crate::source::Part,
     /// Columns of the file, or the `Kennzahlen`.
     pub fields: Vec<Field>,
     /// Names of `Merkmale`: the key, or all of them for `Bewegungen`.
     pub key: Vec<(String, usize)>,
     /// More `Merkmale` that depend on the key.
     pub attributes: Vec<(String, usize)>,
+    /// `Rohdaten`: rows with wrong values are set aside instead of stopping the run.
+    pub sort_out: bool,
+    /// What must hold for each row.
+    pub rules: Vec<Rule>,
     /// The file with the query that fills the table, and the query.
     pub sql: (String, String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rule {
+    pub name: String,
+    /// An SQL condition on the columns of the table. Rows for which it is false break the rule.
+    pub condition: String,
+    /// Report broken rows and go on, instead of stopping the run.
+    pub warn: bool,
+    pub line: usize,
 }
 
 /// `Sicht`: tables one below the other. Stores nothing.
@@ -139,6 +158,10 @@ pub struct Report {
     pub rows: Vec<(String, usize)>,
     pub column: Option<(String, usize)>,
     pub measures: Vec<(String, usize)>,
+    /// Sums for each value of the outer `Merkmale`, and one of everything.
+    pub subtotals: bool,
+    /// The day for which `Stammdaten` that change over time are looked up, or today.
+    pub day: Option<i64>,
     pub line: usize,
 }
 
@@ -150,6 +173,15 @@ pub struct Planning {
     /// Those that can be written. `ist` always exists and never can.
     pub versions: Vec<(String, usize)>,
     pub line: usize,
+}
+
+/// When runs start by themselves while the platform is running.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Schedule {
+    /// Hour and minute on the clock of the computer.
+    pub daily: Vec<(i8, i8)>,
+    /// Minutes from one run to the next.
+    pub every: Option<u32>,
 }
 
 /// Columns of the table that keeps what was planned, besides the `Merkmale`.
@@ -174,6 +206,7 @@ pub struct Project {
     pub views: BTreeMap<String, View>,
     pub reports: BTreeMap<String, Report>,
     pub plannings: BTreeMap<String, Planning>,
+    pub schedule: Option<Schedule>,
 }
 
 /// Lower-case ASCII letters, digits and underscores, starting with a letter.
@@ -337,6 +370,33 @@ impl Reader<'_> {
         }
         fields
     }
+
+    /// `name: bedingung` or `name: {bedingung: ..., bei_verstoss: ...}`.
+    fn rules(&mut self) -> Vec<Rule> {
+        let Some(node) = self.get("regeln") else { return Vec::new() };
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, "'regeln' muss Namen mit Bedingungen enthalten, etwa menge_positiv: menge >= 0");
+            return Vec::new();
+        };
+        let mut rules = Vec::new();
+        for (name, node) in entries {
+            let line = node.line;
+            if !is_name(&name) {
+                self.problem(line, name_rule(&name));
+            }
+            let entries = match node.value {
+                Value::Map(m) => m,
+                value => vec![("bedingung".to_string(), Node { line, value })],
+            };
+            let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+            inner.only(&["bedingung", "bei_verstoss"]);
+            let warn = inner.one_of("bei_verstoss", &[("abbrechen", false), ("warnen", true)]).unwrap_or(false);
+            if let Some((condition, line)) = inner.required("bedingung") {
+                rules.push(Rule { name, condition, warn, line });
+            }
+        }
+        rules
+    }
 }
 
 fn name_rule(name: &str) -> String {
@@ -359,13 +419,17 @@ impl Project {
         let mut p = Project { root: root.into(), ..Project::default() };
         let mut problems = Vec::new();
         p.traits = each(root, TRAITS, &mut problems, |r| {
-            r.only(&["merkmal", "typ", "bezeichnung"]);
+            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text"]);
             let ty = r.ty("typ")?;
             if ty == Type::FLOAT {
                 r.problem(r.line, "ein Merkmal kann keine Gleitkommazahl sein, weil sich solche Werte nicht sicher vergleichen lassen");
             }
             let label = r.text("bezeichnung").map(|t| t.0);
-            Some(Trait { ty, label: label.unwrap_or_default(), line: r.line })
+            let (master, text) = (r.text("stammdaten"), r.text("text"));
+            if let (None, Some((_, line))) = (&master, &text) {
+                r.problem(*line, "'text' nennt eine Spalte der Stammdaten, aber 'stammdaten' fehlt");
+            }
+            Some(Trait { ty, label: label.unwrap_or_default(), master, text, line: r.line })
         })?;
         for (name, t) in &mut p.traits {
             if t.label.is_empty() {
@@ -378,14 +442,22 @@ impl Project {
             Some(View { tables: r.required_list("vereint"), line: r.line })
         })?;
         p.reports = each(root, REPORTS, &mut problems, |r| {
-            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen"]);
+            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
             }
             let (rows, measures) = (r.required_list("zeilen"), r.required_list("kennzahlen"));
             column.truncate(1);
-            Some(Report { view: r.required("sicht")?, rows, column: column.pop(), measures, line: r.line })
+            let subtotals = r.one_of("zwischensummen", &[("ja", true), ("nein", false)]).unwrap_or(false);
+            let day = r.text("stichtag").and_then(|(text, line)| {
+                let day = jssdb_types::time::parse_date(&text);
+                if day.is_none() {
+                    r.problem(line, "'stichtag' muss ein Datum wie 2027-01-31 sein");
+                }
+                day
+            });
+            Some(Report { view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
             r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen"]);
@@ -400,8 +472,45 @@ impl Project {
             let (view, measure) = (r.required("basis"), r.required("kennzahl"));
             Some(Planning { view: view?, traits, measure: measure?, versions, line: r.line })
         })?;
+        p.schedule = read_schedule(root, &mut problems)?;
         Ok((p, problems))
     }
+}
+
+fn read_schedule(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<Option<Schedule>> {
+    const FILE: &str = "zeitplan.yaml";
+    let text = match std::fs::read_to_string(root.join(FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        text => text?,
+    };
+    let (line, entries) = match yaml::parse(text.trim_start_matches('\u{feff}')) {
+        Ok(Node { line, value: Value::Map(entries) }) => (line, entries),
+        Ok(n) => (n.line, Vec::new()),
+        Err((line, message)) => {
+            problems.push(Problem { file: FILE.into(), line, message });
+            return Ok(None);
+        }
+    };
+    let mut r = Reader { file: FILE.into(), entries, line, problems };
+    r.only(&["taeglich", "alle_minuten"]);
+    let mut s = Schedule::default();
+    for (text, line) in r.list("taeglich") {
+        let time = text.split_once(':').and_then(|(h, m)| Some((h.parse().ok()?, m.parse().ok()?)));
+        match time {
+            Some((h @ 0..=23, m @ 0..=59)) => s.daily.push((h, m)),
+            _ => r.problem(line, format!("'{text}' ist keine Uhrzeit wie \"06:30\"")),
+        }
+    }
+    if let Some((text, line)) = r.text("alle_minuten") {
+        s.every = text.parse().ok().filter(|m| (1..=10_080).contains(m));
+        if s.every.is_none() {
+            r.problem(line, "'alle_minuten' muss eine Zahl von 1 bis 10080 sein");
+        }
+    }
+    if r.entries.is_empty() {
+        r.problem(line, "die Datei braucht 'taeglich' oder 'alle_minuten'");
+    }
+    Ok(Some(s))
 }
 
 fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
@@ -412,13 +521,16 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         line: r.line,
         format: Default::default(),
         file: String::new(),
+        part: Default::default(),
         fields: Vec::new(),
         key: Vec::new(),
         attributes: Vec::new(),
+        sort_out: false,
+        rules: Vec::new(),
         sql: Default::default(),
     };
     if kind == Kind::Raw {
-        r.only(&["tabelle", "art", "datei", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder"]);
+        r.only(&["tabelle", "art", "datei", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile"]);
         if let Some((s, line)) = r.text("trennzeichen") {
             match s.chars().collect::<Vec<_>>()[..] {
                 [c] if c.is_ascii() && !matches!(c, '"' | '\n' | '\r') => t.format.separator = c,
@@ -431,18 +543,37 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         let dates = crate::csv::DateFormat::ALL.map(|d| (d.name(), d));
         t.format.date = r.one_of("datumsformat", &dates).unwrap_or(t.format.date);
         t.format.latin = r.one_of("zeichensatz", &[("utf-8", false), ("windows-1252", true)]).unwrap_or(false);
+        t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)]).unwrap_or(false);
         t.fields = r.fields("felder", &["typ", "spalte"]);
         for f in &t.fields {
             if [crate::build::DELIVERY, crate::build::CHECKSUM].contains(&f.name.as_str()) {
                 r.problem(f.line, format!("den Namen '{}' vergibt die Plattform selbst", f.name));
             }
         }
+        t.part.sheet = r.text("blatt").map(|t| t.0);
+        if let Some((text, line)) = r.text("kopfzeile") {
+            match text.parse() {
+                Ok(n) if n > 0 => t.part.header = n,
+                _ => r.problem(line, "'kopfzeile' muss die Nummer der Zeile mit den Überschriften sein"),
+            }
+        }
         let (file, line) = r.required("datei")?;
         t.file = inside(r, file, line)?;
+        use crate::source::Kind::{Csv, Excel};
+        let kind = crate::source::kind(&t.file);
+        let mut only = |keys: &[&str], fits: bool, whose: &str| {
+            for (key, line) in r.entries.iter().map(|(k, n)| (k.clone(), n.line)).collect::<Vec<_>>() {
+                if !fits && keys.contains(&key.as_str()) {
+                    r.problem(line, format!("'{key}' gibt es nur für {whose}"));
+                }
+            }
+        };
+        only(&["trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz"], kind == Csv, "CSV-Dateien");
+        only(&["blatt"], kind == Excel, "Excel-Dateien");
         return Some(t);
     }
     if kind == Kind::State {
-        r.only(&["tabelle", "art", "schluessel", "felder", "kennzahlen", "aus"]);
+        r.only(&["tabelle", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus"]);
         t.key = r.required_list("schluessel");
         t.attributes = r.list("felder");
         // Master data often has none.
@@ -450,10 +581,11 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
             t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit"]);
         }
     } else {
-        r.only(&["tabelle", "art", "merkmale", "kennzahlen", "aus"]);
+        r.only(&["tabelle", "art", "merkmale", "kennzahlen", "regeln", "aus"]);
         t.key = r.required_list("merkmale");
         t.fields = r.fields("kennzahlen", &["typ", "einheit"]);
     }
+    t.rules = r.rules();
     for f in &t.fields {
         if !f.ty.is_number() {
             r.problem(f.line, format!("die Kennzahl '{}' muss eine Zahl sein, nicht {}", f.name, f.ty.name()));

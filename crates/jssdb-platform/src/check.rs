@@ -1,11 +1,13 @@
 //! Checks what the files of a project say about each other, without any data.
 
-use crate::build::{STATE, journal_schema, table_schema};
-use crate::database::{check_insert, describe, ident};
-use crate::model::{Journal, Kind, Problem, Project, Table, hint};
+use crate::build::{ERRORS, STATE, journal_schema, table_schema};
+use crate::database::{check_insert, describe, ident, query};
+use crate::model::{Journal, Kind, Problem, Project, Rule, Table, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
-use std::collections::{BTreeMap, BTreeSet};
+use jssdb_types::Value;
+use jssdb_types::time::format_date;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The columns of a view: `Merkmale` and `Kennzahlen` of all its tables.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -14,8 +16,24 @@ pub struct Columns {
     pub measures: Vec<String>,
 }
 
+/// Attributes of one `Merkmal`, kept in a table with that `Merkmal` as its key.
+struct Master<'a> {
+    of: String,
+    table: &'a str,
+    /// The second part of the key, if values change over time: the day from which they hold.
+    since: Option<&'a str>,
+    attributes: Vec<String>,
+}
+
 impl Project {
     pub fn view_columns(&self, view: &str) -> Columns {
+        let mut c = self.stored_columns(view);
+        let more: Vec<_> = self.master_data(&c).into_iter().flat_map(|m| m.attributes).collect();
+        c.traits.extend(more);
+        c
+    }
+
+    fn stored_columns(&self, view: &str) -> Columns {
         let mut c = Columns::default();
         let tables = self.views.get(view).into_iter().flat_map(|v| &v.tables);
         for t in tables.filter_map(|(t, _)| self.tables.get(t)) {
@@ -31,6 +49,22 @@ impl Project {
             }
         }
         c
+    }
+
+    /// Where to find attributes of the `Merkmale` that the tables themselves lack, and attributes of these.
+    fn master_data(&self, c: &Columns) -> Vec<Master<'_>> {
+        let (mut known, mut out, mut at) = (c.traits.clone(), Vec::new(), 0);
+        while let Some(name) = known.get(at).cloned() {
+            at += 1;
+            let Some(master) = self.traits.get(&name).and_then(|t| t.master.as_ref()) else { continue };
+            let Some((table, t)) = self.tables.get_key_value(&master.0) else { continue };
+            let attributes: Vec<_> = t.attributes.iter().map(|(a, _)| a).filter(|a| !known.contains(a)).cloned().collect();
+            if !attributes.is_empty() {
+                known.extend(attributes.iter().cloned());
+                out.push(Master { of: name, table, since: t.key.get(1).map(|k| k.0.as_str()), attributes });
+            }
+        }
+        out
     }
 
     /// Empty tables as the model describes them. Tables with unknown parts are left out.
@@ -142,6 +176,11 @@ impl Checker<'_> {
                 self.problem(file, 1, format!("die Umrechnung liefert '{c}' nicht, das die Tabelle '{name}' braucht"));
             }
         }
+        for r in &t.rules {
+            if db.table(name).is_some() && let Err(e) = describe(&broken_sql(name, r), &db) {
+                self.problem(format!("tabellen/{name}.yaml"), r.line, format!("die Regel '{}' geht nicht: SQL: {}", r.name, e.message));
+            }
+        }
         // Without its own table, a trait is missing, which was reported.
         if fits && db.table(name).is_some() && let Err(e) = check_insert(name, &found.columns, sql, &db) {
             self.sql_problem(file, &e);
@@ -164,6 +203,30 @@ impl Checker<'_> {
         Some(self.p.view_columns(name))
     }
 
+    fn master(&mut self, name: &str, t: &Trait) {
+        let Some((master, line)) = &t.master else { return };
+        let file = format!("merkmale/{name}.yaml");
+        let Some(table) = self.p.tables.get(master) else {
+            let hint = hint(master, self.p.tables.keys().map(String::as_str));
+            return self.problem(&file, *line, format!("die Tabelle '{master}' gibt es nicht{hint}"));
+        };
+        let is_day = |n: &str| self.p.traits.get(n).is_none_or(|t| t.ty == Type::DATE);
+        let keys: Vec<_> = table.key.iter().map(|(k, _)| k.as_str()).collect();
+        let fits = match keys[..] {
+            [k] => k == name,
+            [k, since] => k == name && is_day(since),
+            _ => false,
+        };
+        if table.kind != Kind::State || !fits {
+            self.problem(&file, *line, format!(
+                "Stammdaten müssen ein Bestand mit dem Schlüssel [{name}] sein, oder [{name}, gueltig_ab] mit einem Datum, ab dem sie gelten"));
+        }
+        if let Some((text, line)) = &t.text && !table.attributes.iter().any(|(a, _)| a == text) {
+            let hint = hint(text, table.attributes.iter().map(|(a, _)| a.as_str()));
+            self.problem(&file, *line, format!("'{text}' steht nicht in 'felder' der Tabelle '{master}'{hint}"));
+        }
+    }
+
     fn others(&mut self) {
         let p = self.p;
         if let Err(names) = p.order() {
@@ -171,8 +234,13 @@ impl Checker<'_> {
                 self.problem(&p.tables[n].sql.0, 1, format!("diese Tabellen lesen sich im Kreis: {}", names.join(", ")));
             }
         }
-        if let Some(t) = p.tables.get(STATE) {
-            self.problem(format!("tabellen/{STATE}.yaml"), t.line, format!("den Namen '{STATE}' braucht die Plattform selbst"));
+        for own in [STATE, ERRORS, crate::runs::RUNS] {
+            if let Some(t) = p.tables.get(own) {
+                self.problem(format!("tabellen/{own}.yaml"), t.line, format!("den Namen '{own}' braucht die Plattform selbst"));
+            }
+        }
+        for (name, t) in &p.traits {
+            self.master(name, t);
         }
         for (name, v) in &p.views {
             let file = format!("sichten/{name}.yaml");
@@ -237,9 +305,69 @@ pub fn columns(t: &Table) -> Vec<String> {
     traits.chain(t.fields.iter().map(|f| f.name.clone())).collect()
 }
 
-/// SQL with the rows of a view, in parentheses. Columns that a table lacks are NULL.
-pub fn view_sql(p: &Project, view: &str) -> String {
+/// SQL with the rows of a table that break a rule.
+pub fn broken_sql(table: &str, r: &Rule) -> String {
+    // The condition may end in a comment.
+    format!("SELECT * FROM {} WHERE NOT ({}\n)", ident(table), r.condition)
+}
+
+/// SQL with one row per value of a `Merkmal`: what its `Stammdaten` say on a day.
+fn master_sql(table: &str, of: &str, since: Option<&str>, columns: &[String], day: i64) -> String {
+    let columns: Vec<_> = std::iter::once(ident(of)).chain(columns.iter().map(|c| ident(c))).collect();
+    let (columns, table) = (columns.join(", "), ident(table));
+    let Some(since) = since.map(ident) else { return format!("(SELECT {columns} FROM {table})") };
+    format!(
+        "(SELECT {columns} FROM (SELECT {columns}, ROW_NUMBER() OVER (PARTITION BY {} ORDER BY {since} DESC) AS jssdb_rang \
+         FROM {table} WHERE {since} <= DATE '{}') AS alle WHERE jssdb_rang = 1)",
+        ident(of), format_date(day))
+}
+
+/// The texts to show next to the values of a `Merkmal`, by value as `Field::show` writes it.
+pub fn texts(p: &Project, of: &str, day: i64, db: &Database) -> Result<HashMap<String, String>, String> {
+    let Some(t) = p.traits.get(of) else { return Ok(HashMap::new()) };
+    let (Some((master, _)), Some((text, _))) = (&t.master, &t.text) else { return Ok(HashMap::new()) };
+    let since = p.tables.get(master).and_then(|t| t.key.get(1)).map(|k| k.0.as_str());
+    let r = query(&format!("SELECT * FROM {} AS texte", master_sql(master, of, since, std::slice::from_ref(text), day)), db)?;
+    let show = |row: &Vec<Value>| (row[1] != Value::Null).then(|| (r.schema.fields[0].show(&row[0]), r.schema.fields[1].show(&row[1])));
+    Ok(r.rows.iter().filter_map(show).collect())
+}
+
+/// SQL with the rows of a view, in parentheses, and at least the columns `needed`. Those that a
+/// table lacks are NULL, attributes come from the `Stammdaten` as they are on `day`.
+pub fn view_sql(p: &Project, view: &str, needed: &[&str], day: i64) -> String {
     let all = p.view_columns(view);
+    let stored = p.stored_columns(view);
+    let masters = p.master_data(&stored);
+    // Attributes of attributes need the tables in between, from the last to the first.
+    let mut wanted: Vec<&str> = needed.to_vec();
+    let mut used = Vec::new();
+    for m in masters.iter().rev() {
+        if m.attributes.iter().any(|a| wanted.contains(&a.as_str())) {
+            wanted.push(&m.of);
+            used.push(m);
+        }
+    }
+    let base = union_sql(p, view, &stored);
+    if used.is_empty() {
+        return base;
+    }
+    let mut sql = format!("{base} AS basis");
+    // Which part of the join has a column.
+    let mut places: HashMap<&str, String> = HashMap::new();
+    for (i, m) in used.iter().rev().enumerate() {
+        let (alias, of) = (format!("stamm{i}"), ident(&m.of));
+        let from = places.get(m.of.as_str()).map_or("basis", String::as_str);
+        let table = master_sql(m.table, &m.of, m.since, &m.attributes, day);
+        sql.push_str(&format!(" LEFT JOIN {table} AS {alias} ON {alias}.{of} = {from}.{of}"));
+        m.attributes.iter().for_each(|a| drop(places.insert(a, alias.clone())));
+    }
+    let has = |c: &&String| stored.traits.contains(c) || stored.measures.contains(c) || places.contains_key(c.as_str());
+    let column = |c: &String| format!("{}.{} AS {1}", places.get(c.as_str()).map_or("basis", String::as_str), ident(c));
+    let list: Vec<_> = all.traits.iter().chain(&all.measures).filter(has).map(column).collect();
+    format!("(SELECT {} FROM {sql})", list.join(", "))
+}
+
+fn union_sql(p: &Project, view: &str, all: &Columns) -> String {
     let ty = |c: &String| {
         let of_field = || p.tables.values().flat_map(|t| &t.fields).find(|f| f.name == *c).map(|f| f.ty);
         p.traits.get(c).map(|t| t.ty).or_else(of_field)

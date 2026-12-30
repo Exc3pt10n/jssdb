@@ -401,3 +401,196 @@ fn a_run_stores_everything_or_nothing_and_only_what_is_new() {
     assert!(f.ok(&["ausfuehren", "@p"]).contains("absatz: 7 Zeilen (vorher 7), neu berechnet"));
     assert_eq!(f.query("SELECT menge FROM absatz WHERE produkt_nr = '0030'"), ["2"]);
 }
+
+#[test]
+fn wrong_lines_are_set_aside_and_rules_are_kept() {
+    let f = sales();
+    f.write("p/daten/absatz.csv", SALES.replace("1,60", "1,6O") + "zu;wenig\n");
+    f.change("p/tabellen/absatz_roh.yaml", "felder:", "falsche_zeilen: aussortieren\nfelder:");
+    f.change("p/tabellen/absatz.yaml", "aus:", "regeln:\n  region_da: region IS NOT NULL\n  menge_positiv: {bedingung: menge >= 0, bei_verstoss: warnen}\naus:");
+    let out = f.ok(&["ausfuehren", "@p"]);
+    assert!(out.contains("absatz_roh: 5 Zeilen (neu)") && out.contains("Achtung: 2 von 7 Zeilen aussortiert"), "{out}");
+    assert!(out.contains("Regel 'menge_positiv': 1 Zeilen verstoßen dagegen, zum Beispiel: buchungsdatum 2027-02-07, produkt_nr 0010"), "{out}");
+    let errors = "SELECT lieferung, zeile, spalte, wert, grund FROM plattform_fehler ORDER BY zeile";
+    assert_eq!(f.query(errors), ["1|7|Umsatz (€)|1,6O|ist kein Wert vom Typ dezimal(15,2)", "1|8|||2 Werte statt 6"]);
+    // A repaired file is another delivery, and the old errors stay with the old one.
+    f.write("p/daten/absatz.csv", SALES);
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query(errors).len(), 2);
+    assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["6"]);
+    // Reading a delivery again replaces its errors.
+    f.write("p/daten/absatz.csv", SALES.replace("1,60", "1,6O") + "zu;wenig\n");
+    f.ok(&["ausfuehren", "@p", "--neu"]);
+    assert_eq!(f.query(errors).len(), 2);
+
+    f.change("p/tabellen/absatz.yaml", ", bei_verstoss: warnen", "");
+    let e = f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert!(e.contains("tabellen/absatz.yaml:10: Regel 'menge_positiv'"), "{e}");
+    f.change("p/tabellen/absatz.yaml", "menge >= 0", "mege >= 0");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("tabellen/absatz.yaml:10: die Regel 'menge_positiv' geht nicht: SQL: "), "{e}");
+}
+
+/// A workbook as people keep it: a title, an empty line, dates and sums of formulas.
+fn workbook(path: &std::path::Path, title: &str, last: f64) {
+    use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
+    let mut book = Workbook::new();
+    book.add_worksheet().set_name("Notizen").unwrap().write(0, 0, "nichts").unwrap();
+    let sheet = book.add_worksheet().set_name("Kosten 2027").unwrap();
+    sheet.write(0, 0, title).unwrap();
+    for (i, h) in ["Kostenstelle", "Datum", "Kosten (€)", "Geprüft"].iter().enumerate() {
+        sheet.write(2, i as u16, *h).unwrap();
+    }
+    let date = Format::new().set_num_format("dd.mm.yyyy");
+    for (i, (place, month, cost)) in [("K1", 1, 0.1 + 0.2), ("K1", 2, 1250.5), ("K2", 1, last)].into_iter().enumerate() {
+        let r = 3 + i as u32;
+        sheet.write(r, 0, place).unwrap();
+        sheet.write_with_format(r, 1, ExcelDateTime::from_ymd(2027, month, 15).unwrap(), &date).unwrap();
+        sheet.write(r, 2, cost).unwrap();
+        sheet.write(r, 3, i == 0).unwrap();
+    }
+    book.save(path).unwrap();
+}
+
+#[test]
+fn a_workbook_is_a_source() {
+    let f = Folder::new("excel");
+    let file = f.0.join("Kosten.xlsx");
+    workbook(&file, "Kosten je Monat", 7.0);
+    let e = f.app(&["vorschlag", "@p", "@Kosten.xlsx"]).unwrap_err();
+    assert!(e.contains("mindestens eine Zeile mit Werten"), "the first sheet has no table: {e}");
+    let out = f.ok(&["vorschlag", "@p", "@Kosten.xlsx", "--blatt", "Kosten 2027"]);
+    assert!(out.contains("Überschriften stehen vermutlich in Zeile 3"), "{out}");
+    let raw = f.read("p/tabellen/kosten_roh.yaml");
+    assert!(raw.contains("blatt: \"Kosten 2027\"\nkopfzeile: 3\nfelder:") && !raw.contains("trennzeichen"), "{raw}");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT kostenstelle, datum, kosten, geprueft, monat FROM kosten ORDER BY 1, 2"), [
+        "K1|2027-01-15|0.30|true|202701",
+        "K1|2027-02-15|1250.50|false|202702",
+        "K2|2027-01-15|7.00|false|202701",
+    ]);
+    // Saved again, with the same table, it is no new delivery.
+    workbook(&f.0.join("p/daten/kosten.xlsx"), "Kosten je Monat, Stand März", 7.0);
+    assert!(f.ok(&["ausfuehren", "@p"]).contains("Datei ist schon Lieferung 1"));
+    workbook(&f.0.join("p/daten/kosten.xlsx"), "Kosten je Monat", 8.0);
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT kosten FROM kosten WHERE kostenstelle = 'K2'"), ["8.00"]);
+
+    f.change("p/tabellen/kosten_roh.yaml", "kopfzeile: 3", "kopfzeile: 0\ntrennzeichen: \";\"");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("'trennzeichen' gibt es nur für CSV-Dateien") && e.contains("'kopfzeile' muss"), "{e}");
+}
+
+#[test]
+fn a_parquet_file_is_a_source() {
+    let f = Folder::new("parquet");
+    f.write("lager.parquet", include_bytes!("lager.parquet"));
+    f.ok(&["vorschlag", "@p", "@lager.parquet"]);
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT artikel, stichtag, bestand, wert FROM lager ORDER BY 1, 2"), [
+        "A1|2027-01-31|10|12.50", "A1|2027-02-28|NULL|0.00", "Ü2|2027-01-31|-3|1000.25",
+    ]);
+}
+
+#[test]
+fn reports_use_master_data() {
+    let f = sales();
+    f.write("produkte.csv", "Produkt-Nr;Name;Gruppe\n0010;Schraube M4;Verbinder\n0020;Mutter M4;Verbinder\n0030;Hammer;Werkzeug\n");
+    let out = f.ok(&["vorschlag", "@p", "@produkte.csv"]);
+    assert!(out.contains("ergänze merkmale/produkt_nr.yaml um: stammdaten: produkte, text: name"), "{out}");
+    f.change("p/merkmale/produkt_nr.yaml", "typ:", "stammdaten: produkte\ntext: name\ntyp:");
+    // The group has master data of its own.
+    f.write("gruppen.csv", "Gruppe;Bereich\nVerbinder;Metall\nWerkzeug;Handel\n");
+    f.ok(&["vorschlag", "@p", "@gruppen.csv"]);
+    f.change("p/merkmale/gruppe.yaml", "typ:", "stammdaten: gruppen\ntyp:");
+    let report = "bericht: b\nsicht: absatz_sicht\nzeilen: [bereich, gruppe, produkt_nr]\nspalten: region\nkennzahlen: [menge]\nzwischensummen: ja\n";
+    f.write("p/berichte/b.yaml", report);
+    f.write("p/daten/absatz.csv", format!("{SALES}09.02.2027;0040;Neu;Nord;3;1,00\n"));
+    f.ok(&["ausfuehren", "@p"]);
+    let want = "\
+bereich  gruppe     produkt_nr        Nord  Süd
+Metall   Verbinder  0010 Schraube M4    95   10
+Metall   Verbinder  0020 Mutter M4      51  200
+Metall   Verbinder  Summe              146  210
+Metall   Summe                         146  210
+(leer)   (leer)     0040                 3
+(leer)   (leer)     Summe                3
+(leer)   Summe                           3
+Summe                                  149  210
+";
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), want);
+    // Planning on the group that only the master data know.
+    f.write("p/planungen/g.yaml", "planung: g\nbasis: absatz_sicht\nmerkmale: [gruppe, monat]\nkennzahl: menge\nversionen: [plan]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let m = mask(&p, "g", "plan", &actual(&p, "g", store.database()).unwrap(), store.database()).unwrap();
+    assert_eq!(m.lines.iter().map(|l| l.2.actual).collect::<Vec<_>>(), [Some(356), Some(3)]);
+    drop(store);
+
+    f.change("p/merkmale/produkt_nr.yaml", "text: name", "text: nam");
+    f.change("p/merkmale/gruppe.yaml", "stammdaten: gruppen", "stammdaten: absatz");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("'nam' steht nicht in 'felder' der Tabelle 'produkte', meinst du 'name'?"), "{e}");
+    assert!(e.contains("merkmale/gruppe.yaml:2: Stammdaten müssen ein Bestand mit dem Schlüssel [gruppe] sein"), "{e}");
+}
+
+#[test]
+fn master_data_change_over_time() {
+    let f = sales();
+    f.write("p/merkmale/gueltig_ab.yaml", "merkmal: gueltig_ab\ntyp: datum\n");
+    f.write("p/merkmale/leitung.yaml", "merkmal: leitung\ntyp: text\n");
+    f.write("p/tabellen/regionen_roh.yaml", "tabelle: regionen_roh\nart: rohdaten\ndatei: daten/r.csv\nfelder: {region: text, gueltig_ab: datum, leitung: text}\n");
+    f.write("p/daten/r.csv", "region,gueltig_ab,leitung\nNord,2020-01-01,Kim\nNord,2026-07-01,Lee\nNord,2999-01-01,Max\nSüd,2026-08-01,Kim\n");
+    f.write("p/tabellen/regionen.yaml", "tabelle: regionen\nart: bestand\nschluessel: [region, gueltig_ab]\nfelder: leitung\naus: r.sql\n");
+    f.write("p/r.sql", "SELECT * FROM (SELECT region, gueltig_ab, leitung FROM regionen_roh) AS r");
+    f.change("p/merkmale/region.yaml", "typ:", "stammdaten: regionen\ntyp:");
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: absatz_sicht\nzeilen: leitung\nkennzahlen: menge\n");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "leitung  menge\nKim        210\nLee        146\n");
+    f.change("p/berichte/b.yaml", "zeilen", "stichtag: 2026-06-30\nzeilen");
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "leitung  menge\nKim        146\n(leer)     210\n");
+}
+
+#[test]
+fn runs_are_written_down_and_start_by_themselves() {
+    let f = sales();
+    f.write("p/zeitplan.yaml", "taeglich: [\"6:30\", \"24:00\"]\nalle_minuten: 0\n");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("zeitplan.yaml:1: '24:00' ist keine Uhrzeit") && e.contains("zeitplan.yaml:2: 'alle_minuten' muss"), "{e}");
+    f.write("p/zeitplan.yaml", "alle_minuten: 1\n");
+    f.ok(&["ausfuehren", "@p"]);
+    f.write("p/daten/absatz.csv", "leer");
+    f.app(&["ausfuehren", "@p"]).unwrap_err();
+    let log = "SELECT anlass, ergebnis, meldung FROM plattform_laeufe ORDER BY beginn";
+    let got = f.query(log);
+    assert_eq!(got[0], "Befehl|in Ordnung|");
+    assert!(got[1].starts_with("Befehl|Fehler|daten/absatz.csv: die Spalte"), "{got:?}");
+
+    // As if the last run were long ago: one is overdue when the platform starts.
+    let root = f.0.join("p");
+    let mut store = Store::open(root.join("datenbank")).unwrap();
+    let rows = store.database().table("plattform_laeufe").unwrap().clone();
+    let old: Vec<_> = rows.columns().iter().map(|c| c.get(0)).collect();
+    let old = [vec![jssdb_types::Value::Int64(0); 2], old[2..].to_vec()].concat();
+    let old = jssdb_storage::Table::from_rows(rows.schema().fields.clone(), &[old]).unwrap();
+    store.replace_table("plattform_laeufe", old).unwrap();
+    f.write("p/daten/absatz.csv", SALES.replace(";Nord;1;", ";West;1;"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store));
+    let ask = |path: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let begin = std::time::Instant::now();
+    while ask("/api/app").contains("01.01.1970") {
+        assert!(begin.elapsed().as_secs() < 60, "the run did not start: {}", ask("/api/app"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let app = ask("/api/app");
+    assert!(app.contains("in Ordnung") && !app.contains("\"naechster\":null"), "{app}");
+}

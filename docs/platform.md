@@ -2,12 +2,12 @@
 
 `jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
 
-State: first stage, on one computer, from CSV files to reports and planning forms. Users, rights and operation on a server are missing.
+State: on one computer, from CSV, Excel and Parquet files to reports and planning forms. Users, rights and operation on a server are missing.
 
 ## First steps
 
 ```
-jssdb app vorschlag  verkauf Absatz.csv     propose a model and create the project folder
+jssdb app vorschlag  verkauf Absatz.csv     (or Excel, Parquet) propose a model and create the project folder
 jssdb app pruefen    verkauf                check all files, without data
 jssdb app vorschau   verkauf                show what a run would change
 jssdb app ausfuehren verkauf                load new deliveries, compute the tables
@@ -31,6 +31,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `sichten/` | Tables one below the other, for reports. Stores nothing |
 | `berichte/` | Rows, columns and sums |
 | `planungen/` | What can be planned |
+| `zeitplan.yaml` | When data is loaded, optional |
 | `daten/`, `datenbank/` | Deliveries and the database. Kept out of Git by the `.gitignore` that `vorschlag` writes |
 
 Types are `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt` and `ja_nein`.
@@ -51,6 +52,7 @@ trennzeichen: ";"            # default ","
 dezimalzeichen: ","          # default "."
 datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT; also TT/MM/JJJJ, MM/TT/JJJJ
 zeichensatz: windows-1252    # default utf-8
+falsche_zeilen: aussortieren # default abbrechen
 felder:
   datum: datum
   produkt: {typ: text, spalte: "Produkt-Nr"}   # spalte: heading in the file
@@ -65,8 +67,13 @@ schluessel: [produkt, monat]
 felder: []                   # more Merkmale, which depend on the key
 kennzahlen:
   menge: {typ: ganzzahl, aktualisieren: addieren, einheit: "Stück"}   # default ueberschreiben
+regeln:                      # SQL conditions on the columns
+  monat_gueltig: monat BETWEEN 200001 AND 209912
+  menge_positiv: {bedingung: menge >= 0, bei_verstoss: warnen}        # default abbrechen
 aus: umrechnungen/absatz.sql
 ```
+
+Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbooks and `.parquet` as Parquet. Neither has the four keys from `trennzeichen` to `zeichensatz`. A workbook can have `blatt: "Kosten 2027"`, otherwise the first sheet is read; with `vorschlag` that is `--blatt`. `kopfzeile: 3` says in which line the headings are, if not in the first one that has content. A cell counts as it is shown, so formulas deliver their last saved results.
 
 The third kind, `art: bewegungen`, has `merkmale` instead of `schluessel` and `felder`, and keeps all rows.
 
@@ -102,11 +109,30 @@ versionen: [plan, forecast]  # 'ist' always exists and cannot be written
 
 YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is text, so `nein` stays `nein`.
 
+### Master data
+
+A `merkmal` can name a table that says more about each of its values:
+
+```yaml
+merkmal: produkt
+typ: text
+stammdaten: produkte         # a bestand with schluessel: [produkt]
+text: produktname            # one of its felder, shown next to the value
+```
+
+Its `felder` are then available in every report and planning whose `sicht` has the `merkmal`, as if the tables contained them: `zeilen: [produktgruppe, produkt]`. This goes on: if `produktgruppe` has `stammdaten` too, their columns are available as well. A column that the tables have themselves comes from there.
+
+If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one. A report uses the row of today (UTC), or of its `stichtag: 2027-01-31`; a planning always uses today. To keep what was true on the day of each booking, store the attribute with an `umrechnung`.
+
+**Hierarchies** are attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything. Hierarchies of unequal depth are not supported.
+
 ## What a run does
 
-1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. Columns that the model does not know are ignored; a missing one is an error. A value that does not fit its type stops the run and names the line.
+1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. Columns that the model does not know are ignored; a missing one is an error.
 2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
+
+**Wrong data.** A line of a file that does not fit, because a value has another type or a column is missing, stops the run. With `falsche_zeilen: aussortieren` it goes to the table `plattform_fehler` instead, with file line, column, value and reason, and the run continues with a warning. `regeln` are checked for every new or changed row of a table. A row breaks a rule if the condition is false; an unknown result (NULL) does not. The message counts the rows and shows one.
 
 **All or nothing.** Everything is computed first and then stored in one step. After an error or a crash all tables are as they were.
 
@@ -115,6 +141,21 @@ YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is t
 If the description of a file changes, such as its decimal separator, the delivery that the file still holds is read again.
 
 A new column can be added to `rohdaten` later; old deliveries have no value there, unless the file still is the current one. Removing or changing a column is refused while old deliveries exist only in the database.
+
+**The log.** The table `plattform_laeufe` gets a row for every run: `beginn` and `ende` (UTC), `anlass` (`Befehl`, `Seite` or `Zeitplan`), `nutzer`, `ergebnis` (`in Ordnung`, `mit Hinweisen` or `Fehler`) and `meldung`. The row of a successful run is stored together with its data. A run that was killed leaves no row.
+
+### Schedule
+
+`zeitplan.yaml` in the project folder says when runs start by themselves:
+
+```yaml
+taeglich: ["06:30", "18:00"]   # clock of this computer
+alle_minuten: 15               # counted from the beginning of the last run
+```
+
+One of the two is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
+
+People can enter plans during a run. They wait only while its results are stored.
 
 ## Reports and planning in the browser
 
@@ -146,6 +187,6 @@ So planning is fast because the platform keeps the sums that cannot change, not 
 - The first run over 1 million rows takes about 6 seconds on a 4-core cloud machine, half of that to load the file. A later delivery costs its own size plus one pass over the keys of each `bestand`.
 - A table that reads only tables, not `rohdaten`, is computed in full whenever one of them changes.
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
-- Deliveries are CSV files, one path per table. All rows pass through memory.
+- One path per table. All rows pass through memory as text, also those of Parquet files.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.
 - `einheit` is not shown yet.

@@ -45,6 +45,11 @@ async function start() {
   app = await ask("/api/app");
   document.title = app.name;
   $("projekt").textContent = app.name;
+  const lines = [];
+  if (app.letzter) lines.push(`Letzter Lauf: ${app.letzter[0]}, ${app.letzter[1]}`);
+  if (app.naechster) lines.push(`Nächster Lauf: ${app.naechster}`);
+  $("lauf").textContent = lines.join("\n");
+  $("lauf").title = app.letzter?.[2] ?? "";
   const links = (names, kind) => names.map((n) => el("li", {}, el("a", { href: address(kind, n), textContent: n })));
   $("berichte").replaceChildren(...links(app.berichte, "bericht"));
   $("planungen").replaceChildren(...links(app.planungen.map((p) => p.name), "planung"));
@@ -85,11 +90,11 @@ function showReport(r) {
   if (!r.daten.length) return say("Der Bericht hat noch keine Daten.");
   const single = r.kennzahlen.length === 1;
   const top = el("tr", {}, ...r.zeilen.map((z) => head(z, { className: "links" })));
-  for (const [shown] of r.werte) {
+  for (const shown of r.werte) {
     for (const k of r.kennzahlen) top.append(head(!r.spalte ? k : single ? shown : `${shown} ${k}`));
   }
-  const lines = r.daten.map(([keys, cells]) =>
-    el("tr", {}, ...keys.map(([shown]) => rowHead(shown)), ...cells.map((c) => el("td", { textContent: c }))));
+  const lines = r.daten.map(([keys, cells, sum]) =>
+    el("tr", { className: sum ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c) => el("td", { textContent: c }))));
   $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines)));
 }
 
@@ -241,13 +246,17 @@ $("inhalt").addEventListener("keydown", (e) => {
 $("laden").addEventListener("click", () => attempt(async () => {
   $("laden").disabled = true;
   say("Lädt …");
+  let run;
   try {
-    await ask("/api/ausfuehren", {}, true);
+    run = await ask("/api/ausfuehren", {}, true);
+  } catch (e) {
+    await start();
+    throw e;
   } finally {
     $("laden").disabled = false;
   }
   await start();
-  say("Modell und Daten sind geladen.");
+  say(["Modell und Daten sind geladen.", ...run.hinweise].join("\n"));
 }));
 
 addEventListener("hashchange", () => attempt(open));

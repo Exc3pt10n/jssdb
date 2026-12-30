@@ -3,15 +3,22 @@
 use crate::http::{self, Request, Response, list, text};
 use crate::model::{Project, Trait};
 use crate::planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, enter, mask};
-use crate::report::{Pivot, report, show, show_measure};
+use crate::build::compute;
+use crate::runs::{Run, last, next_due, now, show_time, user};
+use crate::report::{Pivot, report, show_measure, show_with, today};
 use jssdb_persist::Store;
+use jiff::tz::TimeZone;
+use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const MAX_CONNECTIONS: usize = 64;
+/// How often the schedule is looked at.
+const TICK: Duration = Duration::from_secs(5);
 
 struct App {
     project: Project,
@@ -25,6 +32,8 @@ struct Web {
     addr: SocketAddr,
     user: String,
     connections: AtomicUsize,
+    /// Held during a run, so that there is one at a time.
+    running: Mutex<()>,
 }
 
 /// Answer until the program ends. The listener must be bound to the loopback interface, because
@@ -34,8 +43,10 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store) -> std::io:
     if !addr.ip().is_loopback() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "nur auf dem eigenen Rechner erlaubt"));
     }
-    let user = ["USERNAME", "USER"].iter().find_map(|n| std::env::var(n).ok()).unwrap_or("unbekannt".into());
-    let web = Arc::new(Web { app: Mutex::new(App { project, store, actuals: HashMap::new() }), addr, user, connections: AtomicUsize::new(0) });
+    let app = Mutex::new(App { project, store, actuals: HashMap::new() });
+    let web = Arc::new(Web { app, addr, user: user(), connections: AtomicUsize::new(0), running: Mutex::new(()) });
+    let clock = web.clone();
+    std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         if web.connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
@@ -75,13 +86,57 @@ impl Web {
 
     fn mask(&self, name: &str, version: &str) -> Result<String, Failure> {
         let mut app = self.app();
-        if !app.actuals.contains_key(name) {
+        if app.actuals.get(name).is_none_or(|a| a.day != today()) {
             let new = actual(&app.project, name, app.store.database()).map_err(wrong)?;
             app.actuals.insert(name.into(), Arc::new(new));
         }
         let (p, db, actual) = (app.project.clone(), app.store.database().clone(), app.actuals[name].clone());
         drop(app);
         Ok(mask_json(&p, &mask(&p, name, version, &actual, &db).map_err(wrong)?))
+    }
+
+    /// Runs that were due while the platform was not running start right away.
+    fn keep_schedule(&self) {
+        // The last time at which nothing was missed.
+        let start = now();
+        // If a run could not even be written down, the log does not know that it was tried.
+        let mut tried = 0;
+        loop {
+            let due = {
+                let app = self.app();
+                let last = last(app.store.database()).map_or(start, |l| l.0).max(tried);
+                app.project.schedule.as_ref().and_then(|s| next_due(s, last, &TimeZone::system()))
+            };
+            // Errors are in the log and on the page.
+            if due.is_some_and(|d| d <= now()) {
+                tried = now();
+                let _ = self.run("Zeitplan");
+            }
+            std::thread::sleep(TICK);
+        }
+    }
+
+    /// Read the model again and load. People go on working meanwhile, except while it is stored.
+    fn run(&self, reason: &str) -> Result<Vec<String>, String> {
+        let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let run = Run { begin: now(), reason, user: &self.user };
+        let root = self.app().project.root.clone();
+        let done = (|| {
+            let project = crate::command::read(&root)?;
+            loop {
+                let db = self.app().store.database().clone();
+                let changes = compute(&project, &db, false)?;
+                drop(db);
+                let warnings: Vec<String> = changes.iter().flat_map(|c| c.warnings.clone()).collect();
+                let mut app = self.app();
+                if run.finish(changes, &mut app.store)?.is_some() {
+                    app.actuals.clear();
+                    app.project = project;
+                    return Ok(warnings);
+                }
+            }
+        })();
+        done.inspect_err(|e: &String| run.failed(e, &mut self.app().store))
     }
 
     fn converse(&self, stream: &TcpStream) {
@@ -118,7 +173,10 @@ impl Web {
             ("GET", "/") => ("text/html", include_str!("web/index.html").into()),
             ("GET", "/app.js") => ("text/javascript", include_str!("web/app.js").into()),
             ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
-            ("GET", "/api/app") => (JSON, overview(&self.app().project)),
+            ("GET", "/api/app") => (JSON, {
+                let app = self.app();
+                overview(&app.project, app.store.database())
+            }),
             ("GET", "/api/bericht") => {
                 let (p, db) = snapshot();
                 (JSON, report_json(&p, &report(&p, value("name")?, &db).map_err(wrong)?))
@@ -154,20 +212,20 @@ impl Web {
                 (JSON, "{}".into())
             }
             ("POST", "/api/ausfuehren") => {
-                let mut app = self.app();
-                let project = crate::command::read(&app.project.root).map_err(wrong)?;
-                let changes = crate::build::compute(&project, app.store.database(), false).map_err(wrong)?;
-                app.actuals.clear();
-                crate::build::store(changes, &mut app.store).map_err(wrong)?;
-                app.project = project;
-                (JSON, "{}".into())
+                let warnings = self.run("Seite").map_err(wrong)?;
+                (JSON, format!("{{\"hinweise\":{}}}", list(warnings.iter().map(|w| text(w)))))
             }
             _ => return Err(("404 Not Found", "das gibt es hier nicht".into())),
         })
     }
 }
 
-fn overview(p: &Project) -> String {
+fn overview(p: &Project, db: &Database) -> String {
+    let last = last(db);
+    let zone = TimeZone::system();
+    let next = p.schedule.as_ref().and_then(|s| next_due(s, last.as_ref().map_or_else(now, |l| l.0), &zone));
+    let last = last.map_or("null".into(), |(t, result, message)| list([text(&show_time(t)), text(&result), text(&message)]));
+    let next = next.map_or("null".into(), |t| text(&show_time(t)));
     let root = p.root.canonicalize().unwrap_or_else(|_| p.root.clone());
     let name = root.file_name().map_or("JSSDB".into(), |n| n.to_string_lossy());
     let planning = |(n, plan): (&String, &crate::model::Planning)| {
@@ -175,7 +233,7 @@ fn overview(p: &Project) -> String {
         format!("{{\"name\":{},\"versionen\":{versions}}}", text(n))
     };
     format!(
-        "{{\"name\":{},\"berichte\":{},\"planungen\":{}}}",
+        "{{\"name\":{},\"letzter\":{last},\"naechster\":{next},\"berichte\":{},\"planungen\":{}}}",
         text(&name), list(p.reports.keys().map(|n| text(n))), list(p.plannings.iter().map(planning)))
 }
 
@@ -189,24 +247,25 @@ fn unit(p: &Project, f: &Field) -> String {
 }
 
 /// `[shown, value to send back]`, where the second is null for an empty `Merkmal`.
-fn trait_value(f: Option<&Field>, v: &Value) -> String {
-    match f {
-        Some(f) if *v != Value::Null => format!("[{},{}]", text(&show(f, v)), text(&f.show(v))),
+fn trait_value(f: Option<&Field>, v: &Value, texts: Option<&HashMap<String, String>>) -> String {
+    match (f, texts) {
+        (Some(f), Some(t)) if *v != Value::Null => format!("[{},{}]", text(&show_with(f, v, t)), text(&f.show(v))),
         _ => "[\"(leer)\",null]".into(),
     }
 }
 
 fn report_json(p: &Project, r: &Pivot) -> String {
     let line = |(keys, cells): &(Vec<Value>, Vec<Value>)| {
-        let keys = list(r.rows.iter().zip(keys).map(|(f, v)| trait_value(Some(f), v)));
+        let is_sum = keys.len() < r.rows.len();
+        let keys = list(r.head(keys).iter().map(|k| text(k)));
         let cells = list(r.measures.iter().cycle().zip(cells).map(|(f, v)| text(&show_measure(f, v))));
-        format!("[{keys},{cells}]")
+        format!("[{keys},{cells},{is_sum}]")
     };
     format!(
         "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{}}}",
         list(r.rows.iter().map(|f| label(p, f))),
         r.column.as_ref().map_or("null".into(), |c| label(p, c)),
-        list(r.across.iter().map(|v| trait_value(r.column.as_ref(), v))),
+        list(r.across.iter().map(|v| text(&r.over(v)))),
         list(r.measures.iter().map(|f| unit(p, f))),
         list(r.lines.iter().map(line)),
     )
@@ -218,14 +277,14 @@ fn mask_json(p: &Project, m: &Mask) -> String {
         format!("[{},{}]", number(c.actual), number(c.plan))
     };
     let line = |(keys, cells, sum): &(Vec<Value>, Vec<Cell>, Cell)| {
-        let keys = list(m.rows.iter().zip(keys).map(|(f, v)| trait_value(Some(f), v)));
+        let keys = list(m.rows.iter().zip(keys).zip(&m.texts).map(|((f, v), t)| trait_value(Some(f), v, Some(t))));
         format!("[{keys},{},{}]", list(cells.iter().map(cell)), cell(sum))
     };
     format!(
         "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahl\":{},\"daten\":{},\"summen\":{},\"gesamt\":{}}}",
         list(m.rows.iter().map(|f| label(p, f))),
         m.column.as_ref().map_or("null".into(), |c| label(p, c)),
-        list(m.across.iter().map(|v| trait_value(m.column.as_ref(), v))),
+        list(m.across.iter().map(|v| trait_value(m.column.as_ref(), v, m.texts.last()))),
         unit(p, &m.measure),
         list(m.lines.iter().map(line)),
         list(m.totals.0.iter().map(cell)),

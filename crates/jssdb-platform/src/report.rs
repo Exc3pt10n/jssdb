@@ -1,10 +1,14 @@
 //! Runs a report: rows and columns of `Merkmale`, with sums of `Kennzahlen`.
 
-use crate::check::view_sql;
+use crate::check::{texts, view_sql};
 use crate::database::{ident, query};
 use crate::model::Project;
 use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
+use std::collections::HashMap;
+
+/// `Merkmale` and `Kennzahlen` of a line.
+pub type Line = (Vec<Value>, Vec<Value>);
 
 /// The result, laid out as it is shown.
 #[derive(Clone, Debug, PartialEq)]
@@ -15,8 +19,16 @@ pub struct Pivot {
     pub column: Option<Field>,
     pub across: Vec<Value>,
     pub measures: Vec<Field>,
-    /// Values of the `Merkmale`, then the `Kennzahlen` for each value of `across` in turn.
-    pub lines: Vec<(Vec<Value>, Vec<Value>)>,
+    /// Values of the `Merkmale`, then the `Kennzahlen` for each value of `across` in turn. A sum
+    /// has only the outer `Merkmale` that it is for.
+    pub lines: Vec<Line>,
+    /// Texts for the values of `rows` and at the end of `column`.
+    texts: Vec<HashMap<String, String>>,
+}
+
+/// Today in UTC, in days since 1970-01-01.
+pub fn today() -> i64 {
+    crate::runs::now().div_euclid(86_400_000_000)
 }
 
 /// More would fit neither a screen nor a reader.
@@ -31,7 +43,9 @@ pub fn report(p: &Project, name: &str, db: &Database) -> Result<Pivot, String> {
     let sums = r.measures.iter().map(|(m, _)| format!("SUM({0}) AS {0}", ident(m)));
     let select: Vec<_> = traits.iter().cloned().chain(sums).collect();
     let (select, by) = (select.join(", "), traits.join(", "));
-    let sql = format!("SELECT {select} FROM {} AS sicht GROUP BY {by} ORDER BY {by}", view_sql(p, &r.view.0));
+    let day = r.day.unwrap_or_else(today);
+    let needed: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| t.as_str()).collect();
+    let sql = format!("SELECT {select} FROM {} AS sicht GROUP BY {by} ORDER BY {by}", view_sql(p, &r.view.0, &needed, day));
     let result = query(&sql, db)?;
 
     let (rows, all) = (r.rows.len(), traits.len());
@@ -49,7 +63,7 @@ pub fn report(p: &Project, name: &str, db: &Database) -> Result<Pivot, String> {
         across.push(Value::Null);
     }
     let count = r.measures.len();
-    let mut lines: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    let mut lines: Vec<Line> = Vec::new();
     for l in &result.rows {
         if lines.last().is_none_or(|(k, _)| k[..] != l[..rows]) {
             lines.push((l[..rows].to_vec(), vec![Value::Null; across.len() * count]));
@@ -59,13 +73,62 @@ pub fn report(p: &Project, name: &str, db: &Database) -> Result<Pivot, String> {
             cells[at * count..][..count].clone_from_slice(&l[all..]);
         }
     }
+    if r.subtotals {
+        lines = with_sums(lines, rows)?;
+    }
+    let texts = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
     Ok(Pivot {
+        texts,
         rows: fields[..rows].to_vec(),
         column: r.column.as_ref().map(|_| fields[rows].clone()),
         across,
         measures: fields[all..].to_vec(),
         lines,
     })
+}
+
+/// Behind each group of lines that agree in the outer `Merkmale` their sum, and one at the end.
+fn with_sums(lines: Vec<Line>, rows: usize) -> Result<Vec<Line>, String> {
+    let mut out: Vec<Line> = Vec::new();
+    // The open sum of everything, of the first Merkmal, and so on.
+    let mut open: Vec<Line> = Vec::new();
+    for (key, cells) in lines {
+        while open.last().is_some_and(|(k, _)| k[..] != key[..k.len()]) {
+            out.extend(open.pop());
+        }
+        while open.len() < rows {
+            open.push((key[..open.len()].to_vec(), vec![Value::Null; cells.len()]));
+        }
+        for (_, sums) in &mut open {
+            for (s, c) in sums.iter_mut().zip(&cells) {
+                *s = add(s, c).ok_or("eine Summe wird zu groß")?;
+            }
+        }
+        out.push((key, cells));
+    }
+    out.extend(open.into_iter().rev());
+    Ok(out)
+}
+
+/// NULL counts as nothing. `None` on overflow.
+pub fn add(a: &Value, b: &Value) -> Option<Value> {
+    Some(match (a, b) {
+        (Value::Null, v) | (v, Value::Null) => v.clone(),
+        (Value::Int64(a), Value::Int64(b)) => Value::Int64(a.checked_add(*b)?),
+        (Value::Float64(a), Value::Float64(b)) => Value::Float64(a + b),
+        _ => return None,
+    })
+}
+
+/// A value of a `Merkmal` for people, with its text if it has one.
+pub fn show_with(f: &Field, v: &Value, texts: &HashMap<String, String>) -> String {
+    if *v == Value::Null {
+        return "(leer)".into();
+    }
+    match texts.get(&f.show(v)) {
+        Some(t) => format!("{} {t}", show(f, v)),
+        None => show(f, v),
+    }
 }
 
 /// NULL last. A column holds values of one type.
@@ -112,6 +175,21 @@ fn german(number: &str) -> String {
 }
 
 impl Pivot {
+    /// One text for each `Merkmal` of the rows. A sum says so in the first one that it lacks.
+    pub fn head(&self, keys: &[Value]) -> Vec<String> {
+        let cell = |(i, f): (usize, &Field)| match keys.get(i) {
+            Some(v) => show_with(f, v, &self.texts[i]),
+            None if i == keys.len() => "Summe".into(),
+            None => String::new(),
+        };
+        self.rows.iter().enumerate().map(cell).collect()
+    }
+
+    /// The heading for a value of `across`.
+    pub fn over(&self, v: &Value) -> String {
+        self.column.as_ref().map_or(String::new(), |c| show_with(c, v, &self.texts[self.rows.len()]))
+    }
+
     /// As a table of characters.
     pub fn to_text(&self) -> String {
         let mut head: Vec<String> = self.rows.iter().map(|f| f.name.clone()).collect();
@@ -119,8 +197,8 @@ impl Pivot {
             for m in &self.measures {
                 head.push(match &self.column {
                     None => m.name.clone(),
-                    Some(c) => {
-                        let value = if *a == Value::Null { "(leer)".into() } else { show(c, a) };
+                    Some(_) => {
+                        let value = self.over(a);
                         if self.measures.len() == 1 { value } else { format!("{value} {}", m.name) }
                     }
                 });
@@ -128,8 +206,7 @@ impl Pivot {
         }
         let mut table = vec![head];
         for (keys, cells) in &self.lines {
-            let keys = self.rows.iter().zip(keys).map(|(f, v)| if *v == Value::Null { "(leer)".into() } else { show(f, v) });
-            table.push(keys.chain(self.measures.iter().cycle().zip(cells).map(|(f, v)| show_measure(f, v))).collect());
+            table.push(self.head(keys).into_iter().chain(self.measures.iter().cycle().zip(cells).map(|(f, v)| show_measure(f, v))).collect());
         }
         let width = |i: usize| table.iter().map(|l: &Vec<String>| l[i].chars().count()).max().unwrap_or(0);
         let widths: Vec<_> = (0..table[0].len()).map(width).collect();

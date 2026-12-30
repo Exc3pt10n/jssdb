@@ -167,7 +167,7 @@ pub fn value(s: &str, ty: Type, format: &Format) -> Option<Value> {
         }
         (DataType::Int64, Meaning::Date) => Value::Int64(format.date.parse(t)?),
         (DataType::Int64, Meaning::Timestamp) => {
-            let (day, clock) = t.split_once([' ', 'T'])?;
+            let (day, clock) = t.split_once([' ', 'T']).unwrap_or((t, "00:00"));
             Value::Int64(time::parse_timestamp(&format!("{} {clock}", time::format_date(format.date.parse(day)?)))?)
         }
         (DataType::Int64, Meaning::Decimal(scale)) => Value::Int64(decimal::parse(&plain_number(t, format.decimal)?, scale)?),
@@ -175,10 +175,29 @@ pub fn value(s: &str, ty: Type, format: &Format) -> Option<Value> {
     })
 }
 
+/// Why a line of a file cannot be used.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bad {
+    pub line: usize,
+    /// The heading, or nothing if the whole line is wrong.
+    pub column: String,
+    pub value: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Bad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.column.is_empty() {
+            true => write!(f, "Zeile {}: {}", self.line, self.reason),
+            false => write!(f, "Zeile {}, Spalte \"{}\": '{}' {}", self.line, self.column, self.value, self.reason),
+        }
+    }
+}
+
 /// The rows of a file with the columns of a table. Further columns in the file are ignored, so
-/// that a delivery with a new column still loads.
-pub fn read(bytes: &[u8], format: &Format, fields: &[Field]) -> Result<Vec<Vec<Value>>, String> {
-    let mut records = records(&decode(bytes, format.latin)?, format.separator)?.into_iter();
+/// that a delivery with a new column still loads. Lines that do not fit come second.
+pub fn read(records: Vec<Record>, format: &Format, fields: &[Field]) -> Result<(Vec<Vec<Value>>, Vec<Bad>), String> {
+    let mut records = records.into_iter();
     let head = records.next().ok_or("die Datei ist leer")?;
     let place = |f: &Field| {
         let mut found = head.values.iter().enumerate().filter(|(_, h)| h.trim() == f.heading.trim());
@@ -192,19 +211,26 @@ pub fn read(bytes: &[u8], format: &Format, fields: &[Field]) -> Result<Vec<Vec<V
         }
     };
     let places = fields.iter().map(place).collect::<Result<Vec<_>, _>>()?;
-    let mut rows = Vec::new();
+    let (mut rows, mut bad) = (Vec::new(), Vec::new());
     for r in records {
         if r.values.len() != head.values.len() {
-            return Err(format!("Zeile {}: {} Werte statt {}", r.line, r.values.len(), head.values.len()));
+            let reason = format!("{} Werte statt {}", r.values.len(), head.values.len());
+            bad.push(Bad { line: r.line, column: String::new(), value: String::new(), reason });
+            continue;
         }
         let read = |(f, i): (&Field, &usize)| {
             let v = &r.values[*i];
-            value(v, f.ty, format)
-                .ok_or_else(|| format!("Zeile {}, Spalte \"{}\": '{v}' ist kein Wert vom Typ {}", r.line, f.heading, f.ty.name()))
+            value(v, f.ty, format).ok_or_else(|| {
+                let reason = format!("ist kein Wert vom Typ {}", f.ty.name());
+                Bad { line: r.line, column: f.heading.clone(), value: v.clone(), reason }
+            })
         };
-        rows.push(fields.iter().zip(&places).map(read).collect::<Result<_, _>>()?);
+        match fields.iter().zip(&places).map(read).collect() {
+            Ok(row) => rows.push(row),
+            Err(b) => bad.push(b),
+        }
     }
-    Ok(rows)
+    Ok((rows, bad))
 }
 
 #[cfg(test)]

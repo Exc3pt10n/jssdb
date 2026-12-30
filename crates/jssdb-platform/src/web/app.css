@@ -20,13 +20,14 @@ nav a { display: block; padding: 6px 8px; border-radius: 6px; color: inherit; te
 nav a:hover { background: var(--boden); }
 nav a[aria-current] { background: var(--auswahl); font-weight: 600; }
 #laden { margin: 26px 8px 0; }
+#lauf { margin: 10px 8px 0; font-size: 13px; color: var(--leise); white-space: pre-line; }
 main { flex: 1; min-width: 0; padding: 24px 28px; }
 main h2 { font-size: 21px; margin: 0; overflow-wrap: anywhere; }
 #hinweis { margin: 4px 0 12px; color: var(--leise); }
 #aktionen { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
 #aktionen form { display: flex; gap: 6px; }
-#meldung { min-height: 1.5em; margin: 10px 0; }
-#meldung.fehler { color: var(--fehler); white-space: pre-wrap; }
+#meldung { min-height: 1.5em; margin: 10px 0; white-space: pre-wrap; }
+#meldung.fehler { color: var(--fehler); }
 button, select, #aktionen input { font: inherit; padding: 5px 10px; border: 1px solid var(--linie); border-radius: 6px;
   background: var(--flaeche); color: inherit; }
 #aktionen input { width: 9em; }

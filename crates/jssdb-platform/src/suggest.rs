@@ -4,6 +4,7 @@
 use crate::csv::{DateFormat, Format, Record, decode, plain_number, records, value};
 use crate::database::ident;
 use crate::model::{Kind, Project, Type, is_name};
+use crate::source::{Kind as FileKind, Part, kind as file_kind, lines};
 use crate::yaml::quote;
 use jssdb_types::{Meaning, Value};
 use std::collections::{HashMap, HashSet};
@@ -111,8 +112,43 @@ fn date_type(values: &[&str], format: &Format) -> Option<Type> {
     [Type::DATE, time].into_iter().find(|t| all(values, *t, format))
 }
 
+fn enough(records: &[Record]) -> Result<(), String> {
+    match records.len() {
+        0 | 1 => Err("die Datei braucht eine Zeile mit Überschriften und mindestens eine Zeile mit Werten".into()),
+        _ => Ok(()),
+    }
+}
+
+/// The records of a file from the headings on.
+fn detect(file: &str, sheet: Option<String>, bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, Part, Vec<Record>), String> {
+    let mut part = Part { sheet, header: 0 };
+    if file_kind(file) == FileKind::Csv {
+        let (format, records) = detect_csv(bytes, questions)?;
+        return Ok((format, part, records));
+    }
+    let (mut records, format) = lines(file, bytes, &part, &Format::default())?;
+    enough(&records)?;
+    // Titles above a table fill fewer cells than its headings.
+    let filled = |r: &Record| r.values.iter().filter(|v| !v.is_empty()).count();
+    let most = records.iter().take(20).map(filled).max().unwrap_or(0);
+    let head = records.iter().position(|r| filled(r) == most).unwrap_or(0);
+    if head > 0 {
+        part.header = records[head].line;
+        questions.push(format!("Die Überschriften stehen vermutlich in Zeile {}, darüber ein Titel. Stimmt das?", part.header));
+        records.drain(..head);
+        enough(&records)?;
+    }
+    // Columns without any content are only formatted.
+    let used: Vec<bool> = (0..records[0].values.len()).map(|i| records.iter().any(|r| !r.values[i].trim().is_empty())).collect();
+    for r in &mut records {
+        let mut used = used.iter();
+        r.values.retain(|_| used.next().is_some_and(|u| *u));
+    }
+    Ok((format, part, records))
+}
+
 /// How the file is written, its records, and what remains unclear.
-fn detect(bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, Vec<Record>), String> {
+fn detect_csv(bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, Vec<Record>), String> {
     let mut format = Format { latin: std::str::from_utf8(bytes).is_err(), ..Format::default() };
     if format.latin {
         questions.push("Die Datei ist kein UTF-8. Ich nehme windows-1252 an. Sind die Umlaute richtig?".into());
@@ -133,9 +169,7 @@ fn detect(bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, Vec<Reco
     if width == 1 {
         questions.push("Ich finde nur eine Spalte. Ist das richtig, oder trennt ein ungewöhnliches Zeichen die Werte?".into());
     }
-    if records.len() < 2 {
-        return Err("die Datei braucht eine Zeile mit Überschriften und mindestens eine Zeile mit Werten".into());
-    }
+    enough(&records)?;
     format.separator = separator;
     let columns: Vec<_> = (0..width).map(|i| filled(&records, i)).filter(|c| !c.is_empty()).collect();
 
@@ -186,7 +220,7 @@ fn list(names: &[&str]) -> String {
 }
 
 /// Propose a model for a file that will be at `file` in the project, with tables called after `name`.
-pub fn suggest(p: &Project, name: &str, file: &str, bytes: &[u8]) -> Result<Suggestion, String> {
+pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes: &[u8]) -> Result<Suggestion, String> {
     if !is_name(name) || name.len() > 40 {
         return Err(format!("'{name}' geht nicht als Name: höchstens 40 Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
     }
@@ -197,7 +231,7 @@ pub fn suggest(p: &Project, name: &str, file: &str, bytes: &[u8]) -> Result<Sugg
         return Err(format!("'{t}' gibt es im Projekt schon. Gib mit --name einen anderen Namen an"));
     }
     let mut s = Suggestion::default();
-    let (format, records) = detect(bytes, &mut s.questions)?;
+    let (format, part, records) = detect(file, sheet, bytes, &mut s.questions)?;
     let mut columns = profile(p, name, &format, &records, &mut s.questions);
 
     if let Some(c) = columns.iter().find(|c| columns.iter().filter(|o| o.heading == c.heading).count() > 1) {
@@ -233,9 +267,21 @@ pub fn suggest(p: &Project, name: &str, file: &str, bytes: &[u8]) -> Result<Sugg
     let month_free = p.traits.get("monat").is_none_or(|t| t.ty == Type::INTEGER) && !is_measure(p, "monat");
     let month = date.filter(|_| month_free && !measures.is_empty() && !columns.iter().any(|c| c.name == "monat" || c.raw == "monat"));
 
+    // A table that only says more about one trait holds its master data.
+    let master = (kind == Kind::State && key.len() == 1 && measures.is_empty() && !attributes.is_empty()).then(|| {
+        let text = attributes.iter().filter(|a| a.ty == Type::TEXT).max_by_key(|a| a.distinct);
+        let text = text.map_or(String::new(), |t| format!("text: {}\n", t.name));
+        (key[0], format!("stammdaten: {name}\n{text}"))
+    });
+    if let Some((of, lines)) = master.as_ref().filter(|(of, _)| p.traits.contains_key(&of.name)) {
+        s.questions.push(format!(
+            "Die Datei beschreibt das Merkmal '{}'. Sollen Berichte ihre Spalten nutzen, dann ergänze merkmale/{}.yaml um: {}",
+            of.name, of.name, lines.trim_end().replace('\n', ", ")));
+    }
     for t in &traits {
         if !p.traits.contains_key(&t.name) {
-            let text = format!("merkmal: {}\ntyp: {}\nbezeichnung: {}\n", t.name, t.ty.name(), quote(t.heading.trim()));
+            let more = master.as_ref().filter(|(of, _)| of.name == t.name).map_or("", |(_, lines)| lines);
+            let text = format!("merkmal: {}\ntyp: {}\nbezeichnung: {}\n{more}", t.name, t.ty.name(), quote(t.heading.trim()));
             s.files.push((format!("merkmale/{}.yaml", t.name), text));
         }
     }
@@ -245,11 +291,20 @@ pub fn suggest(p: &Project, name: &str, file: &str, bytes: &[u8]) -> Result<Sugg
 
     let mut raw = format!("tabelle: {raw_table}\nart: rohdaten\ndatei: {}\n", quote(file));
     let encoding = if format.latin { "windows-1252" } else { "utf-8" };
-    let _ = write!(
-        raw,
-        "trennzeichen: {}\ndezimalzeichen: \"{}\"\ndatumsformat: {}\nzeichensatz: {encoding}\nfelder:\n",
-        quote(&format.separator.to_string()), format.decimal, format.date.name()
-    );
+    if file_kind(file) == FileKind::Csv {
+        let _ = write!(
+            raw,
+            "trennzeichen: {}\ndezimalzeichen: \"{}\"\ndatumsformat: {}\nzeichensatz: {encoding}\n",
+            quote(&format.separator.to_string()), format.decimal, format.date.name()
+        );
+    }
+    if let Some(sheet) = &part.sheet {
+        let _ = writeln!(raw, "blatt: {}", quote(sheet));
+    }
+    if part.header > 0 {
+        let _ = writeln!(raw, "kopfzeile: {}", part.header);
+    }
+    raw.push_str("felder:\n");
     for c in &columns {
         // A flow map ends a plain scalar at a comma.
         let _ = writeln!(raw, "  {}: {{typ: {}, spalte: {}}}", c.raw, quote(&c.ty.name()), quote(c.heading.trim()));
@@ -397,13 +452,13 @@ mod tests {
     fn formats_are_recognized() {
         let find = |s: &str| {
             let mut q = Vec::new();
-            let f = detect(s.as_bytes(), &mut q).unwrap().0;
+            let f = detect_csv(s.as_bytes(), &mut q).unwrap().0;
             (f.separator, f.decimal, f.date, q.len())
         };
         assert_eq!(find("a;b;c\n1,5;x,y;01.02.2027\n"), (';', ',', DateFormat::German, 0));
         assert_eq!(find("a,b\n1.5,2027-01-02\n"), (',', '.', DateFormat::Iso, 0));
         assert_eq!(find("a,b\n\"1,234.5\",12/31/2027\n"), (',', '.', DateFormat::MonthFirst, 0));
         assert_eq!(find("a\tb\n1.234\t1/2/2027\n"), ('\t', '.', DateFormat::DayFirst, 2));
-        assert!(detect(b"a,b\n1\n", &mut Vec::new()).is_err());
+        assert!(detect_csv(b"a,b\n1\n", &mut Vec::new()).is_err());
     }
 }

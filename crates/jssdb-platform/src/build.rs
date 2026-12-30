@@ -1,9 +1,11 @@
 //! Turns deliveries into the tables of the model. Everything is computed first and stored last, in
 //! one step. A table takes in only new deliveries as long as nothing else has changed that it depends on.
 
-use crate::check::columns;
+use crate::check::{broken_sql, columns};
 use crate::csv;
-use crate::database::rows_for;
+use crate::database::{query, rows_for};
+use crate::report::add;
+use crate::source;
 use crate::model::{Journal, Kind, Planning, Project, Table, Type, Update};
 use jssdb_persist::Store;
 use jssdb_storage::Table as Stored;
@@ -18,6 +20,9 @@ pub const CHECKSUM: &str = "pruefsumme";
 
 /// The table that says from what every other one was computed.
 pub const STATE: &str = "plattform_stand";
+
+/// The table with the rows of deliveries that were set aside.
+pub const ERRORS: &str = "plattform_fehler";
 
 /// Part of every definition. Raise it when the same model leads to other content than before.
 const RULES: u32 = 1;
@@ -64,6 +69,8 @@ pub struct Change {
     pub before: Option<usize>,
     pub after: usize,
     pub note: String,
+    /// What somebody should look at, although the run goes on.
+    pub warnings: Vec<String>,
     what: What,
 }
 
@@ -123,17 +130,18 @@ fn read_bases(db: &Database) -> Bases {
     (0..t.rows()).filter_map(row).collect()
 }
 
-fn write_bases(bases: &Bases) -> Result<Stored, String> {
+fn base_rows(bases: &Bases) -> Vec<Vec<Value>> {
     let text = |s: &str| Value::Utf8(s.into());
     let row = |(n, b): (&String, &Basis)| {
         vec![text(n), text(&b.definition), Value::Int64(b.version), Value::Int64(b.delivery), text(&b.reads), Value::Int64(b.rows)]
     };
-    Stored::from_rows(state_schema(), &bases.iter().map(row).collect::<Vec<_>>()).map_err(storage)
+    bases.iter().map(row).collect()
 }
 
 fn definition(t: &Table, schema: &[Field]) -> String {
     let columns: Vec<_> = t.fields.iter().map(|f| (&f.heading, f.update)).collect();
-    checksum(format!("{RULES} {:?} {:?} {schema:?} {columns:?} {}", t.kind, t.format, t.sql.1).as_bytes())
+    let rules: Vec<_> = t.rules.iter().map(|r| (&r.name, &r.condition, r.warn)).collect();
+    checksum(format!("{RULES} {:?} {:?} {schema:?} {columns:?} {rules:?} {}", t.kind, (t.format, &t.part, t.sort_out), t.sql.1).as_bytes())
 }
 
 /// FNV-1a with 128 bits. Recognizes a file that was delivered before; it is no protection
@@ -162,8 +170,64 @@ fn storage(e: jssdb_types::Error) -> String {
     e.to_string()
 }
 
+fn error_schema() -> Vec<Field> {
+    let (text, number) = (|n| Type::TEXT.field(n, false), |n| Type::INTEGER.field(n, false));
+    vec![text("tabelle"), number("lieferung"), number("zeile"), text("spalte"), text("wert"), text("grund")]
+}
+
+/// By table and delivery.
+type Errors = BTreeMap<(String, i64), Vec<Vec<Value>>>;
+
+fn read_errors(db: &Database) -> Errors {
+    let mut out = Errors::new();
+    let Some(t) = db.table(ERRORS).filter(|t| t.schema().fields == error_schema()) else { return out };
+    for r in 0..t.rows() {
+        let row: Vec<Value> = t.columns().iter().map(|c| c.get(r)).collect();
+        if let (Value::Utf8(name), Value::Int64(delivery)) = (&row[0], &row[1]) {
+            out.entry((name.clone(), *delivery)).or_default().push(row);
+        }
+    }
+    out
+}
+
+/// The change that gives a table of the platform itself new content.
+fn own_table(name: &str, fields: Vec<Field>, rows: &[Vec<Value>], db: &Database, note: &str) -> Result<Change, String> {
+    let table = Stored::from_rows(fields, rows).map_err(storage)?;
+    let before = db.table(name).filter(|t| t.schema() == table.schema()).map(Stored::rows);
+    let what = match before {
+        None => What::All(table),
+        Some(0) => What::Part(Vec::new(), table),
+        Some(n) => What::Part(vec![Range { start: 0, end: n }], table),
+    };
+    Ok(Change { table: name.into(), before, after: rows.len(), note: note.into(), warnings: Vec::new(), what })
+}
+
+/// The change that adds a row to a table of the platform itself.
+pub fn append_own(name: &str, fields: Vec<Field>, row: Vec<Value>, db: &Database) -> Result<Change, String> {
+    let table = Stored::from_rows(fields, &[row]).map_err(storage)?;
+    let before = db.table(name).filter(|t| t.schema() == table.schema()).map(Stored::rows);
+    let what = if before.is_some() { What::Part(Vec::new(), table) } else { What::All(table) };
+    Ok(Change { table: name.into(), before, after: before.unwrap_or(0) + 1, note: String::new(), warnings: Vec::new(), what })
+}
+
+/// Whether the changed tables still have as many rows as when the changes were computed. Only
+/// runs change most of them, one after the other, but people enter plans at any time.
+pub fn fits(changes: &[Change], db: &Database) -> bool {
+    let same = |c: &Change| matches!(c.what, What::Nothing) || db.table(&c.table).map_or(0, Stored::rows) == c.before.unwrap_or(0);
+    changes.iter().all(same)
+}
+
 /// Add a delivery to the `Rohdaten`, if it is new, and follow changes of the model.
-fn load_raw(p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases) -> Result<Change, String> {
+fn load_raw(p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors) -> Result<Change, String> {
+    let mut warnings = Vec::new();
+    let mut c = load_delivery(p, name, t, old, bases, errors, &mut warnings)?;
+    c.warnings = warnings;
+    Ok(c)
+}
+
+fn load_delivery(
+    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, warnings: &mut Vec<String>,
+) -> Result<Change, String> {
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let path = p.root.join(&t.file);
     let bytes = match std::fs::read(&path) {
@@ -172,12 +236,35 @@ fn load_raw(p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mu
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && old.is_some() => None,
         Err(e) => return Err(format!("{}: nicht lesbar: {e}", t.file)),
     };
-    let sum = bytes.as_ref().map(|b| checksum(b));
+    let sum = bytes.as_ref().map(|b| match source::kind(&t.file) {
+        // Excel writes other bytes each time it saves. What counts is the content of the sheet.
+        source::Kind::Excel => source::lines(&t.file, b, &t.part, &t.format)
+            .map(|(l, _)| checksum(format!("{:?}", l.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes()))
+            .map_err(|e| format!("{}: {e}", t.file)),
+        _ => Ok(checksum(b)),
+    });
+    let sum = sum.transpose()?;
     let before = old.map(Stored::rows);
     let known = old.map(deliveries).unwrap_or_default();
-    let read = |number: i64| -> Result<Vec<Vec<Value>>, String> {
+    let mut read = |number: i64| -> Result<Vec<Vec<Value>>, String> {
         let (Some(b), Some(s)) = (&bytes, &sum) else { return Ok(Vec::new()) };
-        let rows = csv::read(b, &t.format, &t.fields).map_err(|e| format!("{}: {e}", t.file))?;
+        let lines = source::lines(&t.file, b, &t.part, &t.format);
+        let (rows, bad) = lines.and_then(|(l, format)| csv::read(l, &format, &t.fields)).map_err(|e| format!("{}: {e}", t.file))?;
+        let key = (name.to_string(), number);
+        errors.remove(&key);
+        if let Some(first) = bad.first() {
+            let more = if bad.len() > 1 { format!(" und {} weitere", bad.len() - 1) } else { String::new() };
+            let what = format!("{}: {first}{more}", t.file);
+            if !t.sort_out {
+                return Err(what);
+            }
+            warnings.push(format!("{} von {} Zeilen aussortiert, siehe {ERRORS}. {what}", bad.len(), bad.len() + rows.len()));
+            let text = |s: String| Value::Utf8(s);
+            let row = |b: csv::Bad| {
+                vec![text(name.into()), Value::Int64(number), Value::Int64(b.line as i64), text(b.column), text(b.value), text(b.reason)]
+            };
+            errors.insert(key, bad.into_iter().map(row).collect());
+        }
         let own = [Value::Int64(number), Value::Utf8(s.clone())];
         Ok(rows.into_iter().map(|r| own.iter().cloned().chain(r).collect()).collect())
     };
@@ -192,7 +279,7 @@ fn load_raw(p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mu
         let delivery = if is_new { next } else { next - 1 };
         let (definition, reads) = (new_definition.clone(), String::new());
         bases.insert(name.into(), Basis { definition, version, delivery, reads, rows: after as i64 });
-        Ok(Change { table: name.into(), before, after, note, what })
+        Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), what })
     };
     let version = basis.as_ref().map_or(1, |b| b.version);
     let Some(old) = old else {
@@ -277,7 +364,7 @@ impl State<'_> {
             for (i, v) in row.into_iter().enumerate().skip(keys) {
                 let adds = i >= first_measure && self.t.fields[i - first_measure].update == Update::Add;
                 if adds {
-                    old[i] = sum(&old[i], &v).ok_or_else(|| format!("'{}' wird zu groß", self.schema[i].name))?;
+                    old[i] = add(&old[i], &v).ok_or_else(|| format!("'{}' wird zu groß", self.schema[i].name))?;
                 } else if last == delivery && old[i] != v {
                     let show = |v: &Value, i: usize| self.schema[i].show(v);
                     let key: Vec<_> = (0..keys).map(|k| format!("{} {}", self.schema[k].name, show(&old[k], k))).collect();
@@ -298,16 +385,6 @@ impl State<'_> {
     }
 }
 
-/// NULL counts as nothing. `None` on overflow.
-fn sum(a: &Value, b: &Value) -> Option<Value> {
-    Some(match (a, b) {
-        (Value::Null, v) | (v, Value::Null) => v.clone(),
-        (Value::Int64(a), Value::Int64(b)) => Value::Int64(a.checked_add(*b)?),
-        (Value::Float64(a), Value::Float64(b)) => Value::Float64(a + b),
-        _ => return None,
-    })
-}
-
 /// The rows of a stored `Bestand` whose keys occur in `new`: where they are, and what they say.
 fn affected(old: &Stored, keys: usize, new: &[Stored]) -> (Vec<Range<usize>>, Vec<Vec<Value>>) {
     let key = |t: &Stored, r: usize| t.columns()[..keys].iter().map(|c| part(&c.get(r))).collect::<Vec<_>>();
@@ -323,6 +400,26 @@ fn affected(old: &Stored, keys: usize, new: &[Stored]) -> (Vec<Range<usize>>, Ve
         }
     }
     (places, rows)
+}
+
+/// Check the rules for new rows. An error if one is broken that stops the run.
+fn broken(name: &str, t: &Table, new: &Stored, input: &Database) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
+    let mut db = input.clone();
+    db.insert(name, new.clone());
+    for r in &t.rules {
+        let wrong = |e: String| format!("tabellen/{name}.yaml:{}: Regel '{}': {e}", r.line, r.name);
+        let result = query(&broken_sql(name, r), &db).map_err(wrong)?;
+        let Some(first) = result.rows.first() else { continue };
+        let show = |(f, v): (&Field, &Value)| format!("{} {}", f.name, f.show(v));
+        let example: Vec<_> = result.schema.fields.iter().zip(first).map(show).collect();
+        let what = wrong(format!("{} Zeilen verstoßen dagegen, zum Beispiel: {}", result.rows.len(), example.join(", ")));
+        if !r.warn {
+            return Err(what);
+        }
+        warnings.push(what);
+    }
+    Ok(warnings)
 }
 
 /// Fill a table from its query, which runs once for each delivery in turn.
@@ -346,7 +443,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
     let last = last.filter(fits);
     let before = db.table(name).map(Stored::rows);
     if let (Some(b), Some(old)) = (last, old) && b.delivery == now.delivery {
-        return Ok(Change { table: name.into(), before, after: old.rows(), note: "unverändert".into(), what: What::Nothing });
+        return Ok(Change { table: name.into(), before, after: old.rows(), note: "unverändert".into(), warnings: Vec::new(), what: What::Nothing });
     }
 
     // Run the query for all deliveries that the table lacks.
@@ -387,6 +484,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
             added.append(rows).map_err(storage)?;
         }
     }
+    let warnings = broken(name, t, &added, &input)?;
     let gone: usize = removed.iter().map(Range::len).sum();
     let after = base.map_or(0, |t| t.rows() - gone) + added.rows();
     now.rows = after as i64;
@@ -395,7 +493,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         None => ("neu berechnet".into(), What::All(added)),
         Some(_) => (format!("{} Zeilen neu, {gone} geändert", added.rows() - gone), What::Part(removed, added)),
     };
-    Ok(Change { table: name.into(), before, after, note, what })
+    Ok(Change { table: name.into(), before, after, note, warnings, what })
 }
 
 /// Compute what a run would change. The project must have passed `check`. With `anew`, all tables
@@ -403,13 +501,15 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
 pub fn compute(p: &Project, db: &Database, anew: bool) -> Result<Vec<Change>, String> {
     let (stored, mut db) = (read_bases(db), db.clone());
     let mut bases = stored.clone();
+    let known_errors = read_errors(&db);
+    let mut errors = known_errors.clone();
     if anew {
         // Another version than any before, and no known content.
         bases.values_mut().for_each(|b| *b = Basis { definition: String::new(), version: b.version + 1, ..b.clone() });
     }
     let mut changes = Vec::new();
     for (name, t) in p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw) {
-        let c = load_raw(p, name, t, db.table(name), &mut bases)?;
+        let c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors)?;
         c.what.apply(name, &mut db)?;
         changes.push(c);
     }
@@ -423,7 +523,7 @@ pub fn compute(p: &Project, db: &Database, anew: bool) -> Result<Vec<Change>, St
         match db.table(&journal) {
             None => {
                 let what = What::All(Stored::from_rows(schema, &[]).map_err(storage)?);
-                changes.push(Change { table: journal, before: None, after: 0, note: "für Eingaben".into(), what });
+                changes.push(Change { table: journal, before: None, after: 0, note: "für Eingaben".into(), warnings: Vec::new(), what });
             }
             Some(t) if t.schema().fields != schema && t.rows() > 0 => {
                 return Err(format!(
@@ -432,19 +532,17 @@ pub fn compute(p: &Project, db: &Database, anew: bool) -> Result<Vec<Change>, St
             }
             Some(t) if t.schema().fields != schema => {
                 let what = What::All(Stored::from_rows(schema, &[]).map_err(storage)?);
-                changes.push(Change { table: journal, before: Some(0), after: 0, note: "Spalten geändert".into(), what });
+                changes.push(Change { table: journal, before: Some(0), after: 0, note: "Spalten geändert".into(), warnings: Vec::new(), what });
             }
             Some(_) => {}
         }
     }
+    if errors != known_errors || db.table(ERRORS).is_none() {
+        let rows: Vec<_> = errors.into_values().flatten().collect();
+        changes.push(own_table(ERRORS, error_schema(), &rows, &db, "aussortierte Zeilen")?);
+    }
     if bases != stored {
-        let table = write_bases(&bases)?;
-        let before = db.table(STATE).filter(|t| t.schema() == table.schema()).map(Stored::rows);
-        let what = match before {
-            Some(0) | None => What::All(table),
-            Some(n) => What::Part(vec![Range { start: 0, end: n }], table),
-        };
-        changes.push(Change { table: STATE.into(), before, after: bases.len(), note: "merkt sich, was verarbeitet ist".into(), what });
+        changes.push(own_table(STATE, state_schema(), &base_rows(&bases), &db, "merkt sich, was verarbeitet ist")?);
     }
     Ok(changes)
 }
@@ -454,7 +552,7 @@ pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
     let failed = |e: jssdb_persist::Error| format!("nicht gespeichert: {e}");
     // It would be taken for a table that does not exist yet, and what it held would be lost.
     if let Some(d) = store.damaged().first() {
-        return Err(format!("nicht gespeichert: die Tabelle '{}' ist beschädigt, siehe 'jssdb verify' und 'jssdb recover'", d.table));
+        return Err(format!("nicht gespeichert: die Tabelle '{}' ist beschädigt, siehe 'jssdb check' und 'jssdb recover'", d.table));
     }
     if changes.iter().any(|c| matches!(c.what, What::All(_))) {
         let mut db = Database::default();
