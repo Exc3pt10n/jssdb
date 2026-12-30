@@ -11,7 +11,9 @@
 - Crash recovery was tested by simulated failures and killed processes, never by cutting power,
   and only on NTFS.
 - A damaged manifest or log makes the whole database directory unopenable. Damaged table files can
-  be [set aside](storage-design.md#damaged-table-files), but nothing is recovered from them.
+  be [set aside](storage-design.md#damaged-table-files) and their intact rows
+  [recovered](storage-design.md#recovering-rows). One wrong byte costs all values in its 1 MiB block, and
+  the recovered table carries no mark that rows are missing.
 
 **Resources**
 - The [memory limit](execution-engine.md#memory-limit) holds per query, 2 GiB by default, not for all

@@ -3,7 +3,8 @@
 
 use crate::dir::Dir;
 use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c};
-use crate::format::{put_string, read_columns, write_columns};
+use crate::format::{put_string, read_columns, total_size, write_columns};
+use crate::recover::{Recovered, Remains, recover};
 use crate::{Error, MANIFEST, MANIFEST_TMP, Result, VERSION, log, read_existing};
 use jssdb_storage::Table;
 use jssdb_types::{DataType, Field, Schema};
@@ -117,6 +118,29 @@ impl Entry {
         }
         let mut r = BlockReader { file, blocks: self.blocks.iter(), buf: Vec::new(), pos: 0 };
         read_columns(&self.schema, &self.layouts, self.rows, &mut r)
+    }
+
+    /// The rows of the file in which all `chosen` columns are intact. A missing
+    /// file has none.
+    pub fn recover(&self, dir: &dyn Dir, chosen: &[usize]) -> Result<Recovered> {
+        let size = total_size(&self.schema, &self.layouts, self.rows);
+        let Some(size) = size.filter(|s| s.div_ceil(BLOCK as u64) == self.blocks.len() as u64) else {
+            return corrupt("wrong number of blocks");
+        };
+        let mut bytes = Vec::new();
+        match dir.read(&table_file(self.id)) {
+            Ok((file, _)) => drop(file.take(size).read_to_end(&mut bytes)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let intact = self.blocks.iter().enumerate().map(|(i, crc)| {
+            let end = size.min((i as u64 + 1) * BLOCK as u64);
+            // A shorter block is not even compared.
+            let block = usize::try_from(end).ok().and_then(|end| bytes.get(i * BLOCK..end));
+            block.is_some_and(|b| crc32c(b) == *crc)
+        });
+        let intact = intact.collect();
+        recover(&self.schema, &self.layouts, self.rows, chosen, &Remains { bytes, block: BLOCK, intact })
     }
 }
 
