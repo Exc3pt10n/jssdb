@@ -3,11 +3,13 @@
 #![forbid(unsafe_code)]
 
 mod cancel;
+pub mod decimal;
 mod exact_sum;
 pub mod time;
 pub use cancel::Cancel;
 pub use exact_sum::{BinnedSum, ExactSum};
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -146,23 +148,45 @@ pub enum Meaning {
     Date,
     /// Microseconds since 1970-01-01 00:00:00, without a time zone.
     Timestamp,
+    /// A decimal number times ten to the power of this scale, at most `decimal::MAX_SCALE`.
+    Decimal(u8),
 }
 
 impl Meaning {
     /// The name of `ty` with this meaning.
-    pub fn type_name(self, ty: DataType) -> &'static str {
+    pub fn type_name(self, ty: DataType) -> Cow<'static, str> {
         match self {
-            Meaning::Plain => ty.name(),
-            Meaning::Date => "date",
-            Meaning::Timestamp => "timestamp",
+            Meaning::Plain => ty.name().into(),
+            Meaning::Date => "date".into(),
+            Meaning::Timestamp => "timestamp".into(),
+            Meaning::Decimal(scale) => format!("decimal({},{scale})", decimal::MAX_SCALE).into(),
         }
     }
-    /// The inverse of `type_name`.
+    /// The inverse of `type_name`. A decimal may also be declared with fewer digits, but
+    /// that is not enforced: values are only limited to the i64 range.
     pub fn parse_type(s: &str) -> Option<(DataType, Meaning)> {
+        if let Some(inner) = s.strip_prefix("decimal(").and_then(|s| s.strip_suffix(')')) {
+            let (digits, scale) = inner.split_once(',')?;
+            let (digits, scale) = (digits.trim().parse().ok()?, scale.trim().parse().ok()?);
+            return Meaning::decimal(digits, scale).map(|m| (DataType::Int64, m));
+        }
         match s {
             "date" => Some((DataType::Int64, Meaning::Date)),
             "timestamp" => Some((DataType::Int64, Meaning::Timestamp)),
             s => DataType::parse(s).map(|t| (t, Meaning::Plain)),
+        }
+    }
+    /// `DECIMAL(digits, scale)`, if there is such a type.
+    pub fn decimal(digits: u8, scale: u8) -> Option<Meaning> {
+        ((1..=decimal::MAX_SCALE).contains(&digits) && scale <= digits).then_some(Meaning::Decimal(scale))
+    }
+    /// Read a value as `Field::show` writes it. `None` if it is malformed.
+    pub fn parse_int(self, s: &str) -> Option<i64> {
+        match self {
+            Meaning::Plain => s.parse().ok(),
+            Meaning::Date => time::parse_date(s),
+            Meaning::Timestamp => time::parse_timestamp(s),
+            Meaning::Decimal(scale) => decimal::parse(s, scale),
         }
     }
 }
@@ -176,7 +200,7 @@ impl Field {
         assert!(meaning == Meaning::Plain || self.ty == DataType::Int64, "only integers have a meaning");
         Field { meaning, ..self }
     }
-    pub fn type_name(&self) -> &'static str {
+    pub fn type_name(&self) -> Cow<'static, str> {
         self.meaning.type_name(self.ty)
     }
     /// How to show a value of this column.
@@ -184,6 +208,7 @@ impl Field {
         match (self.meaning, v) {
             (Meaning::Date, Value::Int64(d)) => time::format_date(*d),
             (Meaning::Timestamp, Value::Int64(t)) => time::format_timestamp(*t),
+            (Meaning::Decimal(scale), Value::Int64(v)) => decimal::format(*v, scale),
             _ => v.to_string(),
         }
     }

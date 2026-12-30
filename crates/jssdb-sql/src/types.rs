@@ -10,6 +10,8 @@ pub enum Type {
     Utf8,
     Date,
     Timestamp,
+    /// With this scale.
+    Decimal(u8),
 }
 
 impl Type {
@@ -19,6 +21,7 @@ impl Type {
             (DataType::Int64, Meaning::Plain) => Type::Int64,
             (DataType::Int64, Meaning::Date) => Type::Date,
             (DataType::Int64, Meaning::Timestamp) => Type::Timestamp,
+            (DataType::Int64, Meaning::Decimal(scale)) => Type::Decimal(scale),
             (DataType::Float64, _) => Type::Float64,
             (DataType::Utf8, _) => Type::Utf8,
         }
@@ -35,7 +38,7 @@ impl Type {
     pub fn data(self) -> DataType {
         match self {
             Type::Bool => DataType::Bool,
-            Type::Int64 | Type::Date | Type::Timestamp => DataType::Int64,
+            Type::Int64 | Type::Date | Type::Timestamp | Type::Decimal(_) => DataType::Int64,
             Type::Float64 => DataType::Float64,
             Type::Utf8 => DataType::Utf8,
         }
@@ -44,6 +47,7 @@ impl Type {
         match self {
             Type::Date => Meaning::Date,
             Type::Timestamp => Meaning::Timestamp,
+            Type::Decimal(scale) => Meaning::Decimal(scale),
             _ => Meaning::Plain,
         }
     }
@@ -57,7 +61,7 @@ impl From<DataType> for Type {
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.meaning().type_name(self.data()))
+        f.write_str(&self.meaning().type_name(self.data()))
     }
 }
 

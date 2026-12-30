@@ -49,7 +49,13 @@ fn unsupported_constructs_are_named() {
         ("SELECT g || 'x' FROM t", "'||'"),
         ("SELECT n::DOUBLE FROM t", "'::'"),
         ("SELECT CAST(x AS BIGINT) FROM t", "CAST from f64 to i64"),
-        ("SELECT CAST(n AS DECIMAL) FROM t", "type 'DECIMAL'"),
+        ("SELECT CAST(n AS DECIMAL) FROM t", "without digits"),
+        ("SELECT CAST(n AS DECIMAL(19,2)) FROM t", "more than 18 digits"),
+        ("SELECT CAST(n AS DECIMAL(2,3)) FROM t", "fewer digits"),
+        ("SELECT CAST(x AS DECIMAL(4,2)) FROM t", "CAST from f64 to decimal(18,2)"),
+        ("SELECT CAST(r AS DECIMAL(4,2)) FROM m", "CAST from decimal(18,3) to decimal(18,2)"),
+        ("SELECT CAST(p AS BIGINT) FROM m", "CAST from decimal(18,2) to i64"),
+        ("SELECT p * p * p * p * p * p * p * p * p * p FROM m", "20 decimal places"),
         ("SELECT TIME '10:00' FROM t", "literal 'TIME'"),
         ("SELECT extract(year FROM DATE '2020-01-01') FROM t", "EXTRACT of 'year'"),
         ("SELECT date_trunc('month', DATE '2020-01-01') FROM t", "DATE_TRUNC to 'month'"),
@@ -129,6 +135,8 @@ fn semantic_errors() {
         ("SELECT DATE '2020-02-20' * 2 FROM t", "cannot combine"),
         ("SELECT DATE '2020-02-20' + DATE '2020-02-20' FROM t", "arithmetic on date"),
         ("SELECT -DATE '2020-02-20' FROM t", "arithmetic on date"),
+        ("SELECT p + DATE '2020-02-20' FROM m", "cannot combine"),
+        ("SELECT id FROM m WHERE p = '1.5'", "cannot combine"),
         ("SELECT avg(DATE '2020-02-20') FROM t", "cannot sum or average date"),
         ("SELECT extract(minute FROM id) FROM t", "expected a date or timestamp, found i64"),
         ("SELECT id FROM t WHERE sum(n) > 1", "not allowed in WHERE"),
@@ -206,12 +214,13 @@ fn mutate(seed: u64, cases: usize) {
         "SELECT CASE WHEN id = 1 THEN g WHEN g LIKE '%a_' THEN regexp_replace(g, '(a)b?', '\\1') ELSE '' END c, CASE id WHEN 1 THEN 2 ELSE x END, count(*) FROM t WHERE g NOT LIKE 'b%' GROUP BY 1, id, x HAVING min(strlen(g)) > 0",
         "SELECT g, count(DISTINCT n) c, count(DISTINCT x), sum(id) FROM t WHERE id > 1 GROUP BY g HAVING count(DISTINCT b) < 3 ORDER BY c LIMIT 2 OFFSET 1",
         "SELECT date_trunc('hour', ts) h, extract(minute FROM ts), min(d), max(d - 3) FROM e WHERE d >= '2013-07-01' AND ts < CAST(d + 1 AS TIMESTAMP) GROUP BY h, ts, d = DATE '2013-07-02'",
+        "SELECT p * (1 - r), sum(CASE WHEN p > 0.05 THEN p ELSE 0 END) / sum(p), CAST(id AS DECIMAL(9,2)) FROM m WHERE r BETWEEN 0.06 - 0.01 AND 1 GROUP BY p, r, id HAVING avg(r) < 2e0",
     ];
     let words = [
         "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
         "HAVING", "ORDER BY", "LIMIT", "OFFSET", "DISTINCT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
         "BETWEEN", "JOIN", "ON", "=", "<", "+", "-", "/", ".", "AS", "sum(", "avg(", "count(*)", "\"", "'",
-        "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", ";",
+        "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "AS DECIMAL(9,1))", "p", "r", "m", ";",
     ];
     let d = db();
     let mut r = Rng(seed);

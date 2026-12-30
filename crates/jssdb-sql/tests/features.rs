@@ -112,6 +112,33 @@ fn dates_and_timestamps() {
 }
 
 #[test]
+fn decimals() {
+    assert_eq!(rows("SELECT * FROM m"), ["1 10.50 0.125", "2 -0.05 NULL", "3 10.50 1.000"]);
+    let one = |e: &str| rows(&format!("SELECT {e} FROM m WHERE id = 1")).remove(0);
+    assert_eq!(one("p + r, p - 1, -p, p * r, p * 2, id - r"), "10.625 9.50 -10.50 1.31250 21.00 0.875");
+    // A quotient is an f64, and so is all that meets one, except for a constant.
+    assert_eq!(one("p / 4, 1 / r, p / r, p + CAST(id AS DOUBLE)"), "2.625 8.0 84.0 11.5");
+    assert_eq!(one("p * 0.1, p + 0.25, p * 2.50, p + (0.06 - 0.01)"), "1.050 10.75 26.250 10.55");
+    assert_eq!(one("p + 1e-30, p / 0"), "10.5 inf");
+    assert_eq!(one("CAST('1.5' AS DECIMAL(3,2)), CAST(id AS NUMERIC(3,1)), CAST(p AS DECIMAL(9,3)), CAST(p AS DOUBLE)"), "1.50 1.0 10.500 10.5");
+    assert_eq!(one("CASE WHEN r > 1 THEN p ELSE 0 END, CASE id WHEN 1 THEN 0.5 WHEN 2 THEN r ELSE p END"), "0.00 0.500");
+    assert_eq!(one("CASE id WHEN 1 THEN 0.5 WHEN 2 THEN 1e0 / id ELSE p END, NULL / p, p + NULL"), "0.5 NULL NULL");
+    let ids = |c: &str| rows(&format!("SELECT id FROM m WHERE {c}")).join("");
+    assert_eq!(ids("p = 10.5"), "13");
+    assert_eq!(ids("p > 10.499"), "13");
+    assert_eq!(ids("p BETWEEN -0.06 + 0.01 AND 1"), "2");
+    assert_eq!(ids("p < 100000000000000000000.0"), "123");
+    assert_eq!(ids("r IN (1, 0.125, 7e0)"), "13");
+    assert_eq!(rows("SELECT a.id, b.id FROM m a JOIN m b ON a.r = b.id"), ["3 1"]);
+    // The f64 nearest to 6.9833 with one rounding.
+    assert_eq!(rows("SELECT sum(p), avg(p), min(p), max(r), count(DISTINCT p) FROM m"), ["20.95 6.983333333333333 -0.05 1.000 2"]);
+    assert_eq!(rows("SELECT p, sum(r) FROM m GROUP BY p HAVING sum(p) > 0.5"), ["10.50 1.125"]);
+    let overflow = |e: &str| assert_eq!(run(&db(), &format!("SELECT {e} FROM m")).unwrap_err(), Error::Overflow, "{e}");
+    overflow("p * 9000000000000000000");
+    overflow("sum(p * 9000000000000000)");
+}
+
+#[test]
 fn case() {
     let all = |e: &str| rows(&format!("SELECT {e} AS v FROM t ORDER BY id")).join(" ");
     assert_eq!(all("CASE WHEN b THEN 'y' WHEN n > 20 THEN 'n' ELSE '' END"), "y  n y n");

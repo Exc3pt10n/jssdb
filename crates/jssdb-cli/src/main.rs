@@ -50,7 +50,8 @@ RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectoriz
         --timeout MS (stop a query after this time; 0: never, the default except for serve)
         --memory MIB (stop a query that holds more; default 2048)
 
-CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8, date, timestamp.";
+CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8, date, timestamp,
+and decimal(DIGITS,PLACES), which needs quotes: \"price:decimal(15,2)\".";
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 

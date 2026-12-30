@@ -37,7 +37,8 @@ LIMIT n [OFFSET m]
 - Dates and timestamps: `DATE '2013-07-14'`, `TIMESTAMP '2013-07-14 20:38:47'`,
   `EXTRACT(SECOND | MINUTE | HOUR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day', t)`, a date plus or
   minus days, the days between two dates.
-- `CAST(x AS DOUBLE)` for i64, `CAST` between dates and timestamps and of text literals to them. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
+- `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals with fewer
+  places, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
   for a value that already has the type or for `NULL`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
@@ -54,11 +55,19 @@ fold case. Keywords ignore case, and the reserved ones need double quotes to be 
 names. An output without an alias is named after its column or, for an expression, its
 source text. A repeated name `x` becomes `x_1`, `x_2` and so on, as in DuckDB.
 
-**Numbers.** A literal with a point or an exponent is f64; DuckDB makes `0.1` a decimal.
+**Numbers.** A literal with a point or an exponent is f64, unless it meets a decimal; DuckDB makes `0.1` a decimal.
 An integer literal outside the i64 range is an error. Where i64 meets f64, in arithmetic,
 a comparison, `BETWEEN`, `IN` or a join key, the i64 side is converted with `to-f64`,
 which rounds beyond 2^53. Literals are converted at compile time. `IN` converts for each
 list element separately. No other types mix.
+
+**Decimals** are i64 columns too, with a note in the schema that says how many decimal places the last digits of the
+integer are, from 0 to 18. `DECIMAL(15,2)` and `DECIMAL(9,2)` are the same type: the digits before the
+point are limited only by the i64 range. `+`, `-` and comparisons use the larger number of places, a product has
+the places of both operands together, and more than 18 are an error. What leaves the i64 range is an
+integer overflow, in a sum too; DuckDB has 38 digits. A quotient and `AVG` are f64. An i64 that meets a
+decimal becomes one. An f64 turns the decimal into an f64, except for constants: `0.05`, and also
+`0.06 - 0.01`, are taken as exactly the decimal that is written there.
 
 **Dates and timestamps** are i64 columns with a note in the table's schema saying what the numbers stand
 for: days, or microseconds, since 1970-01-01, without a time zone. Only this frontend and whatever reads or shows
@@ -131,3 +140,6 @@ skipped (visible with `--nocapture`). `JSSDB_CLICKBENCH` adds the 43 queries of 
 a directory with `create.sql` and `queries.sql` from the `duckdb` directory of its repository. They are not included
 here, because their license excludes commercial use. `JSSDB_SEED` and `JSSDB_CASES` steer them. DuckDB
 2.0.1 was used.
+
+The queries of TPC-H are tested in `crates/jssdb-engine/tests/tpch.rs` on data that DuckDB's extension `tpch`
+generates, with every backend. `JSSDB_TPCH` names the extension. Queries 1 and 6 run so far.

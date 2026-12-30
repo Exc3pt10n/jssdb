@@ -2,7 +2,7 @@ use crate::lexer::{Tok, Token};
 use crate::{Res, semantic, syntax, too_large, unsupported};
 use jssdb_jqir::{AggFunc, ArithOp, CmpOp, MAX_DEPTH, MAX_REGEXES, TextFn};
 use crate::types::{Type, Unit};
-use jssdb_types::Value;
+use jssdb_types::{DataType, Meaning, Value};
 
 /// Words that cannot be used as identifiers without quotes.
 const RESERVED: [&str; 30] = [
@@ -738,6 +738,19 @@ impl Parser<'_> {
             "DATE" => Type::Date,
             "TIMESTAMP" => Type::Timestamp,
             "VARCHAR" | "TEXT" => Type::Utf8,
+            "DECIMAL" | "NUMERIC" => {
+                if !self.sym("(") {
+                    return unsupported(pos, "DECIMAL without digits and decimal places");
+                }
+                let digits = self.count("DECIMAL")?;
+                let places = if self.sym(",") { self.count("DECIMAL")? } else { 0 };
+                self.need_sym(")")?;
+                let small = |n| u8::try_from(n).ok();
+                match small(digits).zip(small(places)).and_then(|(d, p)| Meaning::decimal(d, p)) {
+                    Some(m) => Type::of(DataType::Int64, m),
+                    None => return unsupported(pos, "DECIMAL with more than 18 digits, or fewer digits than decimal places"),
+                }
+            }
             _ => return unsupported(pos, format!("type '{}'", clip(&name))),
         })
     }
