@@ -49,6 +49,17 @@ would destroy what a second attempt might need, and a crash in the middle would 
 **A copy of the manifest, not of the log.** The manifest is small, and without it no file can be interpreted.
 The copy costs two more syncs per create, replace, drop and checkpoint. Copying the log would double the cost of every append.
 
+**Deleting rewrites the columns in memory.** Marking rows as deleted would make a small delete much cheaper, but every
+scan, zone map and backend, and also the generated code for CPU and GPU, would have to skip them. The log
+already stores only positions, so such marks could be added later without changing the files.
+
+**An update is a delete and an append.** One kind of log entry serves both, and a changed row can be recovered
+from the log alone. The price is that all columns are logged, and that changed rows lose their place.
+
+**Log entries name rows by position.** Repeating the condition during recovery would need the SQL frontend in the storage layer and
+the same result from every future version. Positions depend on all entries before them, so each such entry
+says how many there were.
+
 **Fixed backend by default.** The CLI uses the vectorized backend unless told otherwise. The
 automatic choice needs repeated queries and a calibration to pay off.
 

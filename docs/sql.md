@@ -1,6 +1,6 @@
 # SQL frontend
 
-`jssdb-sql` translates one `SELECT` statement into a JQIR plan. The plan goes through the
+`jssdb-sql` translates one `SELECT` statement into a JQIR plan. [`DELETE` and `UPDATE`](#delete-and-update) use one, too. The plan goes through the
 same validator and backends as any other; no executor knows about SQL. The lexer and
 the recursive-descent parser are written by hand and have no dependencies.
 
@@ -50,6 +50,28 @@ LIMIT n [OFFSET m]
 Everything else is an error. Notably missing: `RIGHT` and `FULL JOIN`,
 `SELECT DISTINCT`, set operations, `WITH RECURSIVE`, window functions, other scalar
 functions, subqueries in `SELECT`, `GROUP BY`, `ORDER BY` and `ON`, and `SELECT` without `FROM`.
+
+## DELETE and UPDATE
+
+```
+DELETE FROM table [[AS] name] [WHERE condition]
+UPDATE table [[AS] name] SET column = expr, ... [WHERE condition]
+```
+
+`jssdb sql "DELETE FROM t WHERE ..." --data DIR` changes a stored table. A statement takes effect completely or not at all,
+also if the machine crashes. **Without `WHERE` it applies to every row**, and nothing can be undone. The server and
+tables from `--table` can only be read.
+
+- A row is changed if the condition is true for it, not if it is NULL.
+- Expressions see the old values, so `SET a = b, b = a` swaps two columns. A new value is converted as by
+  `CAST` to the type of the column. What `CAST` refuses, such as f64 to i64, is an error.
+- If anything fails, such as a division by zero or a NULL in a column that allows none, nothing is changed.
+- Updated rows move to the end of the table. No result depends on that, only [speed](storage-design.md#removing-rows).
+- Not possible: other tables in the statement (`USING`, `FROM`, subqueries), `RETURNING`, `ORDER BY` and `LIMIT`.
+
+Programs call `compile_statement`, let `Change::prepare` find the rows with a backend of their choice, and pass the
+result to `Store::replace_rows`. Rows are searched in pieces of 2^20, so the memory limit holds per piece. The positions and
+the new rows are not counted. [What it costs](storage-design.md#deleting-and-changing-rows).
 
 ## Rules
 

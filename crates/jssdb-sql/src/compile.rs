@@ -1,4 +1,4 @@
-use crate::parser::{Ast, Func, Input, Item, Kind, Order, Select, Source, clip};
+use crate::parser::{Ast, Func, Input, Item, Kind, Order, Select, Source, clip, for_each_column};
 use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, JoinKind, MAX_NODES, Node, SortKey, build};
 use crate::types::{Type, Unit};
@@ -152,13 +152,6 @@ fn conjuncts<'a>(a: &'a Ast, out: &mut Vec<&'a Ast>) {
         Kind::And(v) => v.iter().for_each(|a| conjuncts(a, out)),
         _ => out.push(a),
     }
-}
-
-fn for_each_column(a: &Ast, f: &mut dyn FnMut(Option<&str>, &str)) {
-    if let Kind::Column { table, name } = &a.kind {
-        f(table.as_deref(), name);
-    }
-    a.kind.children().into_iter().for_each(|c| for_each_column(c, f));
 }
 
 /// The subqueries in an expression, without those inside aggregates or other subqueries.

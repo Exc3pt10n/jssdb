@@ -89,6 +89,64 @@ fn stored_tables_survive_between_processes() {
 }
 
 #[test]
+fn rows_are_deleted_and_updated() {
+    let dir = fresh("changes");
+    let csv = dir.join("t.csv");
+    std::fs::write(&csv, "k:i64,s:utf8?,\"p:decimal(9,2)\"\n1,x,1.00\n2,,2.50\n3,x,3.00\n4,y,4.00\n").unwrap();
+    let (data, new) = (dir.join("db"), dir.join("new"));
+    let [csv, data, new] = [&csv, &data, &new].map(|p| p.to_str().unwrap());
+    let on = |args: &[&str]| jssdb(&[args, &["--data", data]].concat());
+    let all = || on(&["sql", "SELECT * FROM t ORDER BY k"]).unwrap().lines().skip(1).collect::<Vec<_>>().join("; ");
+    on(&["import", "t", csv]).unwrap();
+    assert_eq!(on(&["sql", "DELETE FROM t WHERE k = 1"]).unwrap(), "t: 1 rows deleted\n");
+    assert_eq!(on(&["sql", "UPDATE t SET p = p * 2, s = 'z' WHERE k < 4", "--check"]).unwrap(), "t: 2 rows updated\n");
+    let want = "2\tz\t5.00; 3\tz\t6.00; 4\ty\t4.00";
+    assert_eq!(all(), want);
+    assert_eq!(on(&["sql", "DELETE FROM t WHERE k > 100"]).unwrap(), "t: 0 rows deleted\n");
+    assert!(on(&["check"]).unwrap().contains("t (table-2.dat, 4 rows and 2 in the log, 3 of these deleted or replaced): intact"));
+
+    // Nothing that fails changes anything.
+    for (args, part) in [
+        (&["sql", "UPDATE t SET k = NULL"][..], "NULL in non-nullable column 'k'"),
+        (&["sql", "UPDATE t SET k = 1 / (k - 3)"], "division by zero"),
+        (&["sql", "DELETE FROM t", "--backend", "gpu"], "backend 'gpu'"),
+        (&["sql", "DELETE FROM t", "--memory", "0"], "memory"),
+        (&["plan", "DELETE FROM t"], "only be read"),
+    ] {
+        let e = on(args).unwrap_err();
+        assert!(e.contains(part), "{args:?}: {e}");
+    }
+    let e = jssdb(&["sql", "DELETE FROM orders", "--table", ORDERS]).unwrap_err();
+    assert!(e.contains("--data"), "{e}");
+    assert_eq!(all(), want);
+
+    // Without the table file, the updated rows are still in the log.
+    let file = Path::new(data).join("table-2.dat");
+    let good = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert!(on(&["sql", "DELETE FROM t", "--salvage"]).unwrap_err().contains("unknown table 't'"));
+    assert!(on(&["recover", "t"]).unwrap().ends_with("t: 2 rows can be recovered, 1 are lost\n"));
+    std::fs::write(&file, good).unwrap();
+
+    // With the first entry damaged, the second one cannot be applied.
+    let log = Path::new(data).join("log-1.wal");
+    let good = std::fs::read(&log).unwrap();
+    let mut bad = good.clone();
+    bad[60] ^= 1;
+    std::fs::write(&log, bad).unwrap();
+    let copied = on(&["recover", "--into", new]).unwrap();
+    assert!(copied.contains("t: 1 deletes or updates cannot be applied"), "{copied}");
+    let sum = jssdb(&["sql", "SELECT sum(k), sum(p) FROM t", "--data", new]).unwrap();
+    assert!(sum.ends_with("\n10\t10.50\n"), "{sum}");
+    std::fs::write(&log, good).unwrap();
+
+    on(&["checkpoint"]).unwrap();
+    assert_eq!(all(), want);
+    assert_eq!(on(&["sql", "DELETE FROM t"]).unwrap(), "t: 3 rows deleted\n");
+    assert_eq!(all(), "");
+}
+
+#[test]
 fn a_damaged_table_is_reported_and_does_not_block_the_others() {
     let dir = fresh("damaged");
     let csv = dir.join("t.csv");

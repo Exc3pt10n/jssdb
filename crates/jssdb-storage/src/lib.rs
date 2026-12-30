@@ -1,4 +1,4 @@
-//! Typed in-memory columnar storage. Existing rows never change; tables grow by `Table::append`.
+//! Typed in-memory columnar storage. Tables change by `Table::append` and `Table::remove`.
 #![forbid(unsafe_code)]
 
 mod append;
@@ -6,6 +6,7 @@ mod csv;
 mod dictionary;
 mod parallel;
 mod parts;
+mod select;
 #[doc(hidden)]
 pub use csv::read_csv_with;
 pub use csv::{load_csv, read_csv};

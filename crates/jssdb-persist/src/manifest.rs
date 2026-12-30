@@ -1,6 +1,7 @@
 //! The manifest names the files that make up the database and describes their
-//! content. Replacing it is the commit point of every operation but `append`.
+//! content. Replacing it is the commit point of every operation but `append` and `replace_rows`.
 
+use crate::change::{LogEntry, put_ranges, ranges};
 use crate::dir::Dir;
 use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c};
 use crate::format::{put_string, read_columns, total_size, write_columns};
@@ -10,8 +11,12 @@ use jssdb_storage::Table;
 use jssdb_types::{DataType, Field, Meaning, Schema, decimal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
+use std::ops::Range;
 
 const MAGIC: &[u8; 8] = b"JSSDBMAN";
+/// Marks the table id of a log entry that removes rows. Builds from before there were such
+/// entries take it for an unknown table and refuse the log.
+const CHANGE: u64 = 1 << 63;
 /// The byte of a decimal type is this plus the scale.
 const DECIMAL: u8 = 6;
 
@@ -285,6 +290,20 @@ impl Manifest {
     /// otherwise a small damaged entry could expand to any amount of memory.
     pub fn put_append(out: &mut Vec<u8>, id: u64, batch: &Table) {
         out.extend(id.to_le_bytes());
+        Manifest::put_rows(out, batch);
+    }
+
+    /// Payload of a log entry that takes the rows `removed` out of table `id` and then adds
+    /// those of `added`. The table has `rows` rows and `entries` entries in the log.
+    pub fn put_change(out: &mut Vec<u8>, id: u64, (entries, rows): (u64, u64), removed: &[Range<usize>], added: &Table) {
+        for n in [id | CHANGE, entries, rows] {
+            out.extend(n.to_le_bytes());
+        }
+        put_ranges(out, removed);
+        Manifest::put_rows(out, added);
+    }
+
+    fn put_rows(out: &mut Vec<u8>, batch: &Table) {
         out.extend((batch.rows() as u64).to_le_bytes());
         let plain = batch.columns().iter().map(|c| c.dictionary_decode().unwrap_or_else(|| c.clone()));
         let batch = Table::new(batch.schema().clone(), plain.collect()).expect("same types and length");
@@ -292,28 +311,59 @@ impl Manifest {
         write_columns(&batch, out).expect("writing to memory");
     }
 
-    /// The table name, file id and rows of a logged append. `None` if that
-    /// table was dropped or replaced after the append.
-    pub fn read_append(&self, payload: &[u8]) -> Result<Option<(&str, u64, Table)>> {
+    /// The table name, file id and content of a log entry. `None` if that
+    /// table was dropped or replaced after it.
+    pub fn read_entry(&self, payload: &[u8]) -> Result<Option<(&str, u64, LogEntry)>> {
         let mut b = Bytes(payload);
-        let (id, rows) = (b.u64()?, b.u64()?);
+        let marked = b.u64()?;
+        let id = marked & !CHANGE;
         let Some((name, entry)) = self.tables.iter().find(|(_, e)| e.id == id) else {
             return if id < self.next_id { Ok(None) } else { corrupt("log names an unknown table") };
         };
+        let (mut expects, mut removed) = (None, Vec::new());
+        if marked != id {
+            let (entries, rows) = (b.u64()?, b.u64()?);
+            expects = Some((entries, rows));
+            removed = ranges(&mut b, rows)?;
+        }
+        let rows = b.u64()?;
         let fields = &entry.schema.fields;
         let layouts = fields.iter().map(|f| Layout::get(&mut b, f.ty)).collect::<Result<Vec<_>>>()?;
         if layouts.iter().any(Layout::is_encoded) {
             return corrupt("dictionary in the log");
         }
         check_size(&entry.schema, &layouts, rows, b.0.len() as u64)?;
-        let batch = read_columns(&entry.schema, &layouts, rows, &mut b.0)?;
-        Ok(Some((name, id, batch)))
+        let added = read_columns(&entry.schema, &layouts, rows, &mut b.0)?;
+        Ok(Some((name, id, LogEntry { expects, removed, added })))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jssdb_types::Value;
+
+    #[test]
+    fn log_entry_bytes() {
+        let schema = Schema::new(vec![Field::new("a", DataType::Bool, true)]);
+        let t = Table::from_rows(schema.fields.clone(), &[vec![Value::Bool(true)], vec![Value::Null]]).unwrap();
+        // Two rows; validity bits, no text, no dictionary; the validity and the values.
+        let mut rows = vec![2, 0, 0, 0, 0, 0, 0, 0, 1];
+        rows.extend([0; 16]);
+        rows.extend([1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        let mut got = Vec::new();
+        Manifest::put_append(&mut got, 7, &t);
+        assert_eq!(got, [&[7, 0, 0, 0, 0, 0, 0, 0], &rows[..]].concat());
+        let mut got = Vec::new();
+        Manifest::put_change(&mut got, 7, (3, 400), &[2..3, 5..305], &t);
+        let mut want = vec![7, 0, 0, 0, 0, 0, 0, 0x80];
+        for n in [3u64, 400, 2] {
+            want.extend(n.to_le_bytes());
+        }
+        want.extend([2, 1, 2, 0xac, 2]);
+        want.extend(rows);
+        assert_eq!(got, want);
+    }
 
     /// Files outlive this code, so the bytes must never change.
     #[test]

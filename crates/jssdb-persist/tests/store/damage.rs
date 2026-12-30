@@ -44,6 +44,12 @@ fn sample() -> (Sim, Vec<String>) {
         let batch = Table::from_rows(fields.clone(), &rows(&mut r, &fields, 5)).unwrap();
         s.append(name, &encoded(&batch)).unwrap();
     }
+    for name in ["gone", "mixed", "full encoded", "mixed"] {
+        let t = s.database().table(name).unwrap();
+        let new = Table::from_rows(t.schema().fields.clone(), &rows(&mut r, &t.schema().fields, 2)).unwrap();
+        let gone = [0..1, 3..5, 40..60];
+        s.replace_rows(name, &gone[..if t.rows() < 60 { 2 } else { 3 }], &new).unwrap();
+    }
     s.drop_table("gone").unwrap();
     let last = dump(s.database());
     drop(s);
@@ -62,7 +68,7 @@ fn sample() -> (Sim, Vec<String>) {
             }
         }
     }
-    assert_eq!(states.len(), 6, "five live appends");
+    assert_eq!(states.len(), 9, "eight entries of live tables");
     assert_eq!(states.last(), Some(&last));
     (disk, states)
 }
@@ -212,14 +218,21 @@ fn mutate(r: &mut Rng, b: &mut [u8]) {
 #[test]
 fn hostile_files_with_valid_checksums() {
     let (disk, _) = sample();
-    let log = log_name(&disk);
     let files = disk.files();
     let manifest = disk.content("MANIFEST");
+    // The same tables with a log that begins with an entry that removes rows.
+    let changed = disk.fork();
+    let mut s = changed.open().unwrap();
+    s.checkpoint().unwrap();
+    let t = s.database().table("mixed").unwrap().select(&[0..2, 9..10]).unwrap();
+    s.replace_rows("mixed", &[1..2, 5..90, 97..98], &t).unwrap();
+    drop(s);
     let mut r = Rng(99);
     let (mut opened, mut refused) = ([0; 3], [0; 3]);
     for i in 0..60_000 {
-        let copy = disk.fork();
         let kind = i % 3;
+        let disk = if kind == 2 && i % 2 == 0 { &changed } else { &disk };
+        let copy = disk.fork();
         if kind == 0 {
             let mut m = manifest.clone();
             let n = m.len() - 4;
@@ -242,6 +255,7 @@ fn hostile_files_with_valid_checksums() {
             copy.put("MANIFEST", Some(m));
         } else {
             // One frame with a changed payload, then no seal.
+            let log = log_name(disk);
             let mut b = disk.content(&log);
             let len = u64::from_le_bytes(b[36..44].try_into().unwrap()) as usize;
             b.truncate(52 + len);
@@ -257,7 +271,15 @@ fn hostile_files_with_valid_checksums() {
                 check_derived(s.database());
                 opened[kind] += 1;
             }
-            Err(Error::Corrupt(_)) => refused[kind] += 1,
+            Err(Error::Corrupt(_)) => {
+                refused[kind] += 1;
+                // The same without the table files, whose sizes then limit nothing.
+                files.iter().filter(|f| f.starts_with("table-")).for_each(|f| copy.put(f, None));
+                let Ok(s) = copy.open_salvage() else { continue };
+                for d in s.damaged() {
+                    let _ = s.recover_table(&d.table, &[]);
+                }
+            }
             Err(e) => panic!("{e}"),
         }
     }

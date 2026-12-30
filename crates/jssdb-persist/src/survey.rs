@@ -1,11 +1,13 @@
 //! Reading what is left of a database whose manifest or log is damaged, and
 //! copying it to a new directory.
 
+use crate::change::Progress;
 use crate::dir::Dir;
 use crate::format::{BLOCK, corrupt};
 use crate::log::{self, Log};
 use crate::manifest::{Manifest, log_file};
-use crate::{Error, LOCK, MANIFEST, MANIFEST_COPY, Result, TableReport, TableState, is_new, load_tables, within};
+use crate::{Error, LOCK, MANIFEST, MANIFEST_COPY, Result, TableReport, TableState, count, is_new, load_tables, within};
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::ops::Range;
 
@@ -19,7 +21,8 @@ pub struct Survey {
     /// because an older version of JSSDB, which writes none, changed the
     /// database. Then newer tables are missing here.
     pub unknown: Vec<String>,
-    /// `logged_rows` counts the rows in intact log entries.
+    /// `logged_rows` and `removed_rows` rest on the intact log entries, without those
+    /// counted in `LogSurvey::unusable`.
     pub tables: Vec<TableReport>,
     pub log: LogSurvey,
 }
@@ -32,8 +35,12 @@ pub struct LogSurvey {
     /// Intact entries, including those of tables that were since dropped.
     pub entries: usize,
     /// Bytes of the file that hold no intact entry. Which tables they belonged to
-    /// is unknown. If there is no damage, they are an unfinished append.
+    /// is unknown. If there is no damage, they are an unfinished entry.
     pub lost: Vec<Range<u64>>,
+    /// Tables with intact entries that remove rows but cannot be used, and how many. They
+    /// name rows by position, which means nothing once an earlier entry of the table is
+    /// lost. Rows they deleted are back, and rows they changed have their old values.
+    pub unusable: Vec<(String, u64)>,
     /// As in `Recovery`. If false, entries may also be missing at the end.
     pub sealed: bool,
 }
@@ -108,12 +115,21 @@ pub(crate) fn find(dir: &dyn Dir) -> Result<Found> {
     let found = log::fragments(&bytes);
     let mut lost = found.lost;
     let (mut entries, mut intact) = (Vec::new(), 0);
+    let (mut progress, mut unusable) = (BTreeMap::new(), BTreeMap::new());
     for p in found.payloads {
-        match manifest.read_append(&bytes[p.clone()]) {
-            Ok(Some((name, id, batch))) => {
-                let report = tables.iter_mut().find(|t| t.table == name).expect("every table has a report");
-                report.logged_rows = report.logged_rows.saturating_add(batch.rows() as u64);
-                entries.push((id, bytes[p].to_vec()));
+        match manifest.read_entry(&bytes[p.clone()]) {
+            Ok(Some((name, id, entry))) => {
+                let done = progress.entry(name).or_insert_with(|| Progress::new(manifest.tables[name].rows));
+                if done.fits(&entry) {
+                    done.apply(&entry);
+                    let report = tables.iter_mut().find(|t| t.table == name).expect("every table has a report");
+                    report.logged_rows = report.logged_rows.saturating_add(entry.added.rows() as u64);
+                    report.removed_rows = count(&done.gone);
+                    entries.push((id, bytes[p].to_vec()));
+                } else {
+                    log_damage.get_or_insert_with(|| format!("an entry of table '{name}' is missing"));
+                    *unusable.entry(name.to_string()).or_default() += 1;
+                }
             }
             Ok(None) => {}
             Err(e) => {
@@ -126,7 +142,8 @@ pub(crate) fn find(dir: &dyn Dir) -> Result<Found> {
     }
     lost.sort_unstable_by_key(|r| r.start);
     let lost = lost.into_iter().map(|r| r.start as u64..r.end as u64).collect();
-    let log = LogSurvey { file, damage: log_damage, entries: intact, lost, sealed: found.sealed };
+    let unusable = unusable.into_iter().collect();
+    let log = LogSurvey { file, damage: log_damage, entries: intact, lost, unusable, sealed: found.sealed };
     Ok(Found { survey: Survey { manifest: damage, unknown, tables, log }, manifest, entries })
 }
 

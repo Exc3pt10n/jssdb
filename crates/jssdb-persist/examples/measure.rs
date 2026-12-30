@@ -1,4 +1,4 @@
-//! Measure append, checkpoint and open times on the disk that holds a directory:
+//! Measure append, delete, checkpoint and open times on the disk that holds a directory:
 //! `cargo run --release -p jssdb-persist --example measure -- NEW_DIR [ROWS] [APPENDS] [BATCH]`
 
 use jssdb_persist::Store;
@@ -44,6 +44,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     report("append, median", times[appends / 2]);
     report("append, 99th percentile", times[appends * 99 / 100]);
     println!("{:<34}{:>12} bytes", "log", store.log_bytes());
+
+    // Rows spread over the table, one per call.
+    let none = make(0, 0)?;
+    let mut times = Vec::new();
+    for i in 0..appends {
+        let left = store.database().table("t").ok_or("lost")?.rows();
+        if left == 0 {
+            break;
+        }
+        let at = i * 7919 % left;
+        let start = Instant::now();
+        store.replace_rows("t", std::slice::from_ref(&(at..at + 1)), &none)?;
+        times.push(start.elapsed());
+    }
+    times.sort_unstable();
+    report("delete one row, median", times[times.len() / 2]);
 
     for state in ["open with log", "open after checkpoint"] {
         drop(store);

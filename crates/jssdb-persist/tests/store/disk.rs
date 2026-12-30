@@ -1,6 +1,6 @@
 //! Tests on the real file system.
 
-use crate::data::{Op, Rng, check_derived, dump, encoded, op, special_tables};
+use crate::data::{Op, Rng, check_derived, content, dump, encoded, op, special_tables};
 use jssdb_execution::{Backend, Limits, VectorOptions, execute};
 use jssdb_jqir::{AggFunc, CmpOp, Node, SortKey, build::*, validate};
 use jssdb_persist::{Error, Recovery, Store};
@@ -75,7 +75,7 @@ fn random_histories_match_a_model() {
                     if r.below(4) == 0 {
                         drop(s);
                         s = Store::open(&dir.0).unwrap();
-                        assert_eq!(dump(s.database()), dump(&model));
+                        assert_eq!(content(s.database()), content(&model));
                         assert!(s.recovery().sealed);
                     }
                 }
@@ -217,6 +217,8 @@ fn numbered_op(i: u64) -> Op {
         1 => Op::Create("r", t(3)),
         _ if i % 7 == 3 => Op::Checkpoint,
         _ if i % 7 == 5 => Op::Replace("r", t(3)),
+        // Table t has at least two rows from the start of the log.
+        _ if i % 7 == 4 => Op::ReplaceRows("t", vec![0..1, 1..2], t(2 + i % 3)),
         _ => Op::Append("t", t(1 + i % 200)),
     }
 }
@@ -256,11 +258,11 @@ fn killed_process_keeps_acknowledged_operations() {
         let s = Store::open(&dir.0).unwrap();
         let mut after = model.clone();
         numbered_op(done).model(&mut after);
-        let got = dump(s.database());
-        if got == dump(&after) {
+        let got = content(s.database());
+        if got == content(&after) {
             (model, done) = (after, done + 1);
         } else {
-            assert_eq!(got, dump(&model), "round {round}, {done} operations");
+            assert_eq!(got, content(&model), "round {round}, {done} operations");
         }
     }
 }

@@ -1,11 +1,14 @@
-//! A limited SQL SELECT frontend. It translates text into a JQIR plan, which must
-//! still pass `jssdb_jqir::validate`. The supported subset is in `docs/sql.md`.
+//! A limited SQL frontend for SELECT, DELETE and UPDATE. It translates text into a JQIR
+//! plan, which must still pass `jssdb_jqir::validate`. The supported subset is in `docs/sql.md`.
 #![forbid(unsafe_code)]
 
+mod change;
 mod compile;
 mod lexer;
 mod parser;
 mod types;
+
+pub use change::{Change, Replacement};
 
 use jssdb_jqir::{Catalog, Plan};
 use jssdb_types::{Meaning, Schema, Value};
@@ -84,14 +87,35 @@ impl Query {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum Statement {
+    Query(Query),
+    Change(Change),
+}
+
 /// Translate one SELECT statement. Names are resolved against `catalog`.
 pub fn compile(sql: &str, catalog: &dyn Catalog) -> Result<Query, SqlError> {
+    match compile_statement(sql, catalog)? {
+        Statement::Query(q) => Ok(q),
+        Statement::Change(_) => {
+            let message = "DELETE and UPDATE, since tables can only be read here".into();
+            Err(SqlError::new(sql, 0, ErrorKind::Unsupported, message))
+        }
+    }
+}
+
+/// Translate one SELECT, DELETE or UPDATE statement.
+pub fn compile_statement(sql: &str, catalog: &dyn Catalog) -> Result<Statement, SqlError> {
     let fail = |(offset, kind, message)| SqlError::new(sql, offset, kind, message);
     if sql.len() > MAX_SQL_BYTES {
         return Err(fail((0, ErrorKind::TooLarge, format!("more than {MAX_SQL_BYTES} bytes"))));
     }
-    let select = lexer::lex(sql).and_then(|t| parser::parse(sql, t)).map_err(fail)?;
-    compile::compile(&select, catalog).map_err(fail)
+    let statement = lexer::lex(sql).and_then(|t| parser::parse(sql, t));
+    let done = statement.and_then(|s| match s {
+        parser::Statement::Select(s) => compile::compile(&s, catalog).map(Statement::Query),
+        parser::Statement::Edit(e) => change::compile_change(sql, e, catalog).map(Statement::Change),
+    });
+    done.map_err(fail)
 }
 
 /// Offset, kind and message; `compile` adds line and column.

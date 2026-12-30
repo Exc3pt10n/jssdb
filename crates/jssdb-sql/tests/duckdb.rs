@@ -4,7 +4,8 @@
 //! no integer division, no integer errors, exactly summable floats, total orders.
 
 mod common;
-use common::{Rng, assert_agree, duckdb, run};
+use common::{Rng, assert_agree, changed, duckdb, run, table_rows};
+use jssdb_execution::QueryResult;
 use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType::*, Field, Meaning, Value};
 
@@ -387,6 +388,69 @@ fn random_queries_1() {
 #[test]
 fn random_queries_2() {
     random(1);
+}
+
+impl Gen<'_> {
+    /// A DELETE or UPDATE of `t`.
+    fn change(&mut self) -> String {
+        self.tables = vec!["t"];
+        let alias = self.r.pick(&["", " a", " AS a"]);
+        if !alias.is_empty() {
+            self.tables = vec!["a"];
+        }
+        let mut sql = format!("DELETE FROM t{alias}");
+        if self.r.below(3) > 0 {
+            let mut set = Vec::new();
+            for c in ["id", "n", "x", "g", "b", "d", "p", "ts"] {
+                if self.r.below(4) > 0 {
+                    continue;
+                }
+                let value = match (c, self.r.below(5)) {
+                    (_, 0) => "NULL".into(),
+                    ("id" | "n", _) => self.int(1),
+                    ("x", 1) => self.int(1),
+                    ("x", 2) => self.decimal(1),
+                    ("x", _) => self.float(2),
+                    ("g", _) => self.text(),
+                    ("b", _) => self.bool(1),
+                    ("d", 1) => self.timestamp(),
+                    ("d", 2) => "'1999-12-31'".into(),
+                    ("d", _) => self.date(),
+                    ("ts", 1) => self.date(),
+                    ("ts", 2) => "'1999-12-31 23:59:59.5'".into(),
+                    ("ts", _) => self.timestamp(),
+                    (_, 1) => self.r.pick(&["0.25", "-3", "'1.5'"]).into(),
+                    (_, 2) => self.col(&["k", "n"]),
+                    _ => format!("{} + {}", self.col(&["p"]), self.r.pick(&["1", "0.05", "p"])),
+                };
+                set.push(format!("{c} = {value}"));
+            }
+            if !set.is_empty() {
+                sql = format!("UPDATE t{alias} SET {}", set.join(", "));
+            }
+        }
+        if self.r.below(10) > 0 {
+            sql += &format!(" WHERE {}", self.bool(2));
+        }
+        sql
+    }
+}
+
+#[test]
+fn random_changes() {
+    let mut r = Rng(0xC4A9_6E55);
+    let (db, script) = setup(&mut r);
+    let changes: Vec<_> = (0..1000).map(|_| Gen { r: &mut r, tables: vec![] }.change()).collect();
+    let in_duckdb = |c: &String| format!("BEGIN;\n{c};\nSELECT * FROM t;\nROLLBACK");
+    let Some(theirs) = duckdb(script, &changes.iter().map(in_duckdb).collect::<Vec<_>>()) else { return };
+    let mut sizes = std::collections::BTreeSet::new();
+    for (sql, theirs) in changes.iter().zip(theirs) {
+        let t = changed(&db, sql).unwrap_or_else(|e| panic!("{sql}\n{e}"));
+        sizes.insert(t.rows());
+        assert_agree(sql, &QueryResult { schema: t.schema().clone(), rows: table_rows(&t), ordered: false }, &theirs);
+    }
+    println!("{} changes agree with DuckDB", changes.len());
+    assert!(sizes.len() > 20, "{sizes:?}");
 }
 
 #[test]

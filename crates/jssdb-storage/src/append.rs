@@ -255,4 +255,75 @@ mod tests {
         assert!(t.append(&Table::from_rows(renamed, &[]).unwrap()).is_err());
         assert_eq!(format!("{t:?}"), before);
     }
+
+    /// Any ascending ranges below `rows`, some adjacent.
+    fn ranges(s: &mut u64, rows: usize, step: usize) -> Vec<std::ops::Range<usize>> {
+        let (mut out, mut at) = (Vec::new(), 0);
+        loop {
+            let from = at + next(s) % step;
+            at = from + 1 + next(s) % step;
+            if at > rows {
+                return out;
+            }
+            out.push(from..at);
+        }
+    }
+
+    #[test]
+    fn removing_and_selecting_equal_building_from_the_rest() {
+        for seed in 0..300u64 {
+            let s = &mut (seed * 104_729 + 1);
+            let words = 2 + next(s) % 3;
+            let n = [0, 1, 64, 65, 500][next(s) % 5];
+            let mut rows: Vec<_> = (0..n).map(|_| row(s, words)).collect();
+            let mut t = Table::from_rows(fields(), &rows).unwrap();
+            if seed % 3 > 0 {
+                t = encoded(&t);
+            }
+            for _ in 0..3 {
+                let step = [1, 3, 90, 1000][next(s) % 4];
+                let gone = ranges(s, rows.len(), step);
+                let (out, kept): (Vec<_>, Vec<_>) =
+                    rows.iter().cloned().enumerate().partition(|(r, _)| gone.iter().any(|g| g.contains(r)));
+                let plain = |v: Vec<(usize, Vec<Value>)>| v.into_iter().map(|(_, r)| r).collect::<Vec<_>>();
+                check(&t.select(&gone).unwrap(), &plain(out));
+                let (old, before) = (t.clone(), rows);
+                t.remove(&gone).unwrap();
+                rows = plain(kept);
+                check(&t, &rows);
+                check(&old, &before);
+                // No text that is gone stays in a dictionary.
+                if let ColumnData::Dictionary { codes, dictionary } = &t.columns[3].data {
+                    let live = (0..t.rows).filter(|r| t.columns[3].text(*r).is_some()).map(|r| codes[r]);
+                    assert_eq!(dictionary.len(), live.collect::<BTreeSet<_>>().len().max(1));
+                }
+                let more: Vec<_> = (0..next(s) % 40).map(|_| row(s, words)).collect();
+                t.append_rows(&more).unwrap();
+                rows.extend(more);
+                check(&t, &rows);
+            }
+        }
+    }
+
+    #[test]
+    fn removing_from_a_table_of_several_zones() {
+        let s = &mut 9;
+        let mut rows: Vec<_> = (0..2 * ZONE_ROWS + 10).map(|_| row(s, 2)).collect();
+        let mut t = encoded(&Table::from_rows(fields(), &rows).unwrap());
+        t.remove(&[5..6, ZONE_ROWS - 1..ZONE_ROWS + 70]).unwrap();
+        rows.drain(ZONE_ROWS - 1..ZONE_ROWS + 70);
+        rows.remove(5);
+        check(&t, &rows);
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges, clippy::single_range_in_vec_init)]
+    fn invalid_ranges_change_nothing() {
+        let mut t = Table::from_rows(fields(), &[row(&mut 3, 2), row(&mut 4, 2)]).unwrap();
+        let before = format!("{t:?}");
+        for bad in [vec![0..3], vec![1..1], vec![1..0], vec![1..2, 0..1], vec![0..2, 1..2], vec![5..6]] {
+            assert!(t.remove(&bad).is_err() && t.select(&bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(format!("{t:?}"), before);
+    }
 }
