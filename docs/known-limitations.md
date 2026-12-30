@@ -16,7 +16,8 @@
 **Resources**
 - Row limits exist (50M materialised rows by default), but no byte budget. Running out of
   memory aborts the process.
-- A running query cannot be cancelled. The learner's time limit is therefore not enforced.
+- A cancelled query stops at the next check, not at once: about every 65,536 rows on the CPU, and
+  between chunks on the GPU. Compiling, and a sort in the reference interpreter, run to their end.
 - No admission control: many clients with many threads each slow one another down.
 - Threads are not pinned, and the operating system may put them on slow cores.
 - Join builds run on one thread. Top-N sorts and final results use boxed rows.

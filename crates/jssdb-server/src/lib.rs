@@ -3,11 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod protocol;
+mod running;
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{MAX_TEXT_BYTES, ValidatedPlan, validate};
 use jssdb_storage::Database;
+use jssdb_types::{Cancel, Error};
 use protocol::{Failure, Language};
+use running::Running;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -16,7 +19,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How often a connection waiting for input checks for a shutdown.
+/// How often a connection waiting for input checks for a shutdown, and how often the
+/// clients of running queries are checked for having left.
 const POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug)]
@@ -29,6 +33,8 @@ pub struct Options {
     pub read_timeout: Duration,
     /// Time a client may take to accept any single write.
     pub write_timeout: Duration,
+    /// A query that runs longer is stopped. `None` lets it run as long as it takes.
+    pub query_timeout: Option<Duration>,
     /// Larger results are an error; they are never cut short.
     pub max_result_rows: usize,
     pub backend: Backend,
@@ -42,6 +48,7 @@ impl Default for Options {
             max_connections: 32,
             read_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
+            query_timeout: Some(Duration::from_secs(300)),
             max_result_rows: 1_000_000,
             backend: Backend::Vectorized(VectorOptions::default()),
             limits: Limits::default(),
@@ -52,12 +59,17 @@ impl Default for Options {
 /// Start serving in background threads. Fails unless `listener` is bound to a
 /// loopback address.
 pub fn serve(listener: TcpListener, db: Arc<Database>, options: Options) -> io::Result<ServerHandle> {
-    let run = move |p: &ValidatedPlan, db: &Database| execute(p, db, options.backend, options.limits);
+    let run = move |p: &ValidatedPlan, db: &Database, cancel: &Cancel| {
+        execute_with(p, db, options.backend, options.limits, cancel)
+    };
     serve_with(listener, db, options, Box::new(run))
 }
 
-/// Executes a plan, from several threads at once.
-pub type Runner = Box<dyn Fn(&ValidatedPlan, &Database) -> jssdb_types::Result<QueryResult> + Send + Sync>;
+/// Executes a plan, from several threads at once. It should return an error soon after
+/// the token fires. One that ignores the token still works, but then neither the time
+/// limit nor a shutdown nor a client that leaves can stop a query.
+pub type Runner =
+    Box<dyn Fn(&ValidatedPlan, &Database, &Cancel) -> jssdb_types::Result<QueryResult> + Send + Sync>;
 
 /// Like `serve`, but `run` executes the queries; `backend` and `limits` are ignored.
 pub fn serve_with(
@@ -76,12 +88,18 @@ pub fn serve_with(
         run,
         options,
         stopping: AtomicBool::new(false),
+        running: Running::default(),
         connections: Mutex::new(0),
         closed: Condvar::new(),
     });
+    // From here on, dropping the handle ends whatever was started.
+    let mut handle = ServerHandle { addr, shared: shared.clone(), acceptor: None, watcher: None };
     let s = shared.clone();
-    let acceptor = thread::Builder::new().name("jssdb-accept".into()).spawn(move || accept(&listener, &s))?;
-    Ok(ServerHandle { addr, shared, acceptor: Some(acceptor) })
+    let watch = move || s.running.watch(POLL);
+    handle.watcher = Some(thread::Builder::new().name("jssdb-watch".into()).spawn(watch)?);
+    let accept = move || accept(&listener, &shared);
+    handle.acceptor = Some(thread::Builder::new().name("jssdb-accept".into()).spawn(accept)?);
+    Ok(handle)
 }
 
 /// Dropping the handle also shuts the server down.
@@ -89,6 +107,7 @@ pub struct ServerHandle {
     addr: SocketAddr,
     shared: Arc<Shared>,
     acceptor: Option<thread::JoinHandle<()>>,
+    watcher: Option<thread::JoinHandle<()>>,
 }
 
 impl ServerHandle {
@@ -96,20 +115,25 @@ impl ServerHandle {
         self.addr
     }
 
-    /// Stop accepting, close connections that are waiting for a request, let
-    /// running queries finish and answer, and wait for all of that.
+    /// Stop accepting, close connections that are waiting for a request, stop running
+    /// queries, whose clients get an error, and wait for all of that. Answers that
+    /// are already being sent are completed.
     pub fn shutdown(self) {}
 }
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
+        self.shared.running.stop();
         if let Some(t) = self.acceptor.take() {
             // The acceptor blocks in accept(); a connection wakes it up.
             while !t.is_finished() {
                 let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
                 thread::sleep(Duration::from_millis(1));
             }
+            let _ = t.join();
+        }
+        if let Some(t) = self.watcher.take() {
             let _ = t.join();
         }
         let mut open = self.shared.connections();
@@ -124,6 +148,8 @@ struct Shared {
     run: Runner,
     options: Options,
     stopping: AtomicBool,
+    /// The queries being executed.
+    running: Running,
     /// Number of open connections.
     connections: Mutex<usize>,
     /// Signalled whenever a connection ends.
@@ -170,6 +196,7 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
         *open += 1;
         drop(open);
         let registration = Registration(shared.clone());
+        let stream = Arc::new(stream);
         // If no thread can be started, dropping the closure unregisters and closes.
         let _ = thread::Builder::new().name("jssdb-client".into()).spawn(move || {
             let _ = converse(&stream, &registration.0);
@@ -208,7 +235,8 @@ impl Read for Input<'_> {
     }
 }
 
-fn converse(stream: &TcpStream, shared: &Shared) -> io::Result<()> {
+fn converse(socket: &Arc<TcpStream>, shared: &Shared) -> io::Result<()> {
+    let stream = &**socket;
     let options = &shared.options;
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(options.write_timeout))?;
@@ -227,7 +255,7 @@ fn converse(stream: &TcpStream, shared: &Shared) -> io::Result<()> {
             }
             Some(Ok((language, text))) => {
                 // A bug in a query must not take the connection down silently.
-                let answer = catch_unwind(AssertUnwindSafe(|| answer(shared, language, &text)))
+                let answer = catch_unwind(AssertUnwindSafe(|| answer(shared, socket, language, &text)))
                     .unwrap_or_else(|_| Err(Failure::new("internal", "the query crashed")));
                 match answer {
                     Ok(r) => protocol::write_result(&mut out, &r)?,
@@ -236,6 +264,9 @@ fn converse(stream: &TcpStream, shared: &Shared) -> io::Result<()> {
             }
         }
         out.flush()?;
+        if shared.stopping() {
+            return discard(stream);
+        }
     }
 }
 
@@ -249,9 +280,22 @@ fn linger(stream: &TcpStream, shared: &Shared) -> io::Result<()> {
     Ok(())
 }
 
-fn answer(shared: &Shared, language: Language, text: &[u8]) -> Result<QueryResult, Failure> {
+/// Like `linger`, but without waiting: throw away what has already arrived.
+fn discard(mut stream: &TcpStream) -> io::Result<()> {
+    stream.shutdown(Shutdown::Write)?;
+    stream.set_nonblocking(true)?;
+    let end = Instant::now() + POLL;
+    while stream.read(&mut [0; 4096])? > 0 && Instant::now() < end {}
+    Ok(())
+}
+
+fn answer(shared: &Shared, socket: &Arc<TcpStream>, language: Language, text: &[u8]) -> Result<QueryResult, Failure> {
     let options = &shared.options;
     let db = &*shared.db;
+    let cancel = Cancel::new();
+    let limited = options.query_timeout.map_or_else(|| cancel.clone(), |t| cancel.with_timeout(t));
+    // Until the end of this function, a shutdown or a client that leaves fires the token.
+    let _running = shared.running.enter(socket, cancel);
     let Ok(text) = std::str::from_utf8(text) else {
         return Err(Failure::new("request", "the query is not valid UTF-8"));
     };
@@ -264,8 +308,12 @@ fn answer(shared: &Shared, language: Language, text: &[u8]) -> Result<QueryResul
         Language::Jqir => (jssdb_jqir::parse(text).map_err(bad_plan)?, None),
     };
     let plan = validate(plan, db).map_err(bad_plan)?;
-    let mut r = (shared.run)(&plan, db)
-        .map_err(|e| Failure::new("execution", e.to_string()))?;
+    let mut r = (shared.run)(&plan, db, &limited).map_err(|e| match e {
+        Error::DeadlineExceeded => Failure::new("timeout", e.to_string()),
+        Error::Cancelled if shared.stopping() => Failure::new("shutdown", "the server is shutting down"),
+        Error::Cancelled => Failure::new("cancelled", "the client closed its side of the connection"),
+        e => Failure::new("execution", e.to_string()),
+    })?;
     if r.rows.len() > options.max_result_rows {
         let m = format!("the result has {} rows, the limit is {}", r.rows.len(), options.max_result_rows);
         return Err(Failure::new("limit", m));

@@ -2,16 +2,17 @@
 #![forbid(unsafe_code)]
 
 use jssdb_engine::{Engine, EngineOptions, calibration_run};
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
 use jssdb_persist::{Store, TableReport, TableState};
 use jssdb_storage::{Database, Table, load_csv};
+use jssdb_types::Cancel;
 use std::io::Write;
 use std::net::TcpListener;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 jssdb - JSSDB command line
@@ -38,6 +39,7 @@ TABLES: --table NAME=FILE.csv (repeatable) or --data DIR, a database directory
 RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectorized)
         --threads N   --time   --check (compare with the reference backend)
         --telemetry FILE (calibrates auto)
+        --timeout MS (stop a query after this time; 0: never, the default except for serve)
 
 CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8.";
 
@@ -66,6 +68,7 @@ struct Options {
     telemetry: Option<String>,
     port: u16,
     rows: Option<usize>,
+    timeout: Option<u64>,
 }
 
 fn options(args: &[String]) -> AnyResult<Options> {
@@ -85,6 +88,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--telemetry" => o.telemetry = Some(value()?.clone()),
             "--port" => o.port = value()?.parse()?,
             "--rows" => o.rows = Some(value()?.parse()?),
+            "--timeout" => o.timeout = Some(value()?.parse()?),
             "--check" => o.check = true,
             "--salvage" => o.salvage = true,
             "--time" => o.time = true,
@@ -114,6 +118,16 @@ fn options(args: &[String]) -> AnyResult<Options> {
 }
 
 impl Options {
+    /// The time limit for one query; none if not given or 0.
+    fn limit(&self) -> Option<Duration> {
+        self.timeout.filter(|ms| *ms > 0).map(Duration::from_millis)
+    }
+
+    /// A token for a query that starts now.
+    fn cancel(&self) -> Cancel {
+        self.limit().map_or_else(Cancel::new, |t| Cancel::new().with_timeout(t))
+    }
+
     /// The tables to query. A stored database is copied out, which releases its lock.
     fn load(&mut self) -> AnyResult<Database> {
         Ok(match &self.data {
@@ -206,15 +220,16 @@ fn compile(sql: Option<&String>, db: &Database) -> AnyResult<jssdb_sql::Query> {
 fn run_plan(o: &Options, v: &ValidatedPlan, db: &Database) -> AnyResult<QueryResult> {
     let threads = |v: VectorOptions| o.threads.map_or(v, |t| v.with_threads(t));
     let r = match o.backend.as_deref().unwrap_or("vectorized") {
-        "vectorized" => timed(v, db, Backend::Vectorized(threads(VectorOptions::default())), o.time)?,
-        "portable" => timed(v, db, Backend::Vectorized(threads(VectorOptions::portable())), o.time)?,
-        "reference" => timed(v, db, Backend::Reference, o.time)?,
+        "vectorized" => timed(v, db, Backend::Vectorized(threads(VectorOptions::default())), o)?,
+        "portable" => timed(v, db, Backend::Vectorized(threads(VectorOptions::portable())), o)?,
+        "reference" => timed(v, db, Backend::Reference, o)?,
         name @ ("auto" | "jit" | "gpu") => {
             let engine = o.engine(db, name != "jit")?;
+            let cancel = o.cancel();
             let done = match name {
-                "auto" => Some(engine.execute(v, db)?),
-                "jit" => engine.execute_on(BackendKind::Jit, v, db)?,
-                _ => engine.execute_on(BackendKind::Gpu, v, db)?,
+                "auto" => Some(engine.execute_with(v, db, &cancel)?),
+                "jit" => engine.execute_on_with(BackendKind::Jit, v, db, &cancel)?,
+                _ => engine.execute_on_with(BackendKind::Gpu, v, db, &cancel)?,
             };
             let Some((r, t)) = done else {
                 let gpu = if name == "gpu" { format!(" (device: {})", engine.gpu_status()) } else { String::new() };
@@ -230,7 +245,7 @@ fn run_plan(o: &Options, v: &ValidatedPlan, db: &Database) -> AnyResult<QueryRes
         b => return Err(format!("unknown backend '{b}'").into()),
     };
     if o.check {
-        let want = timed(v, db, Backend::Reference, o.time)?;
+        let want = timed(v, db, Backend::Reference, o)?;
         if !r.same_as(&want) {
             return Err("result differs from the reference backend".into());
         }
@@ -240,16 +255,19 @@ fn run_plan(o: &Options, v: &ValidatedPlan, db: &Database) -> AnyResult<QueryRes
 }
 
 fn serve(o: &Options, db: Database) -> AnyResult<()> {
-    let options = jssdb_server::Options::default();
+    let mut options = jssdb_server::Options::default();
+    if o.timeout.is_some() {
+        options.query_timeout = o.limit();
+    }
     let listener = TcpListener::bind(("127.0.0.1", o.port))?;
     let run: jssdb_server::Runner = match o.backend.as_deref().unwrap_or("vectorized") {
         "auto" => {
             let engine = o.engine(&db, true)?;
-            Box::new(move |p, db| engine.execute(p, db).map(|r| r.0))
+            Box::new(move |p, db, cancel| engine.execute_with(p, db, cancel).map(|r| r.0))
         }
         "vectorized" => {
             let v = o.threads.map_or(VectorOptions::default(), |t| VectorOptions::default().with_threads(t));
-            Box::new(move |p, db| execute(p, db, Backend::Vectorized(v), Limits::default()))
+            Box::new(move |p, db, cancel| execute_with(p, db, Backend::Vectorized(v), Limits::default(), cancel))
         }
         b => return Err(format!("serve supports auto and vectorized, not '{b}'").into()),
     };
@@ -276,10 +294,10 @@ fn show(r: &QueryResult) {
     r.rows.iter().for_each(|row| line(row.iter().map(ToString::to_string).collect()));
 }
 
-fn timed(p: &ValidatedPlan, db: &Database, b: Backend, time: bool) -> AnyResult<QueryResult> {
+fn timed(p: &ValidatedPlan, db: &Database, b: Backend, o: &Options) -> AnyResult<QueryResult> {
     let t = Instant::now();
-    let r = execute(p, db, b, Limits::default())?;
-    if time {
+    let r = execute_with(p, db, b, Limits::default(), &o.cancel())?;
+    if o.time {
         eprintln!("{:.3} ms, {} rows", t.elapsed().as_secs_f64() * 1e3, r.rows.len());
     }
     Ok(r)

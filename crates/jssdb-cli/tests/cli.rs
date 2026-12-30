@@ -33,6 +33,24 @@ fn plans_and_sql_run_on_every_backend() {
 }
 
 #[test]
+fn a_time_limit_stops_a_query() {
+    let dir = fresh("timeout");
+    let file = dir.join("t.csv");
+    std::fs::write(&file, format!("k:i64\n{}", "1\n".repeat(3000))).unwrap();
+    let table = format!("t={}", file.to_str().unwrap());
+    // 81 * 10^12 rows.
+    let sql = "SELECT count(*) FROM t a JOIN t b ON a.k = b.k JOIN t c ON a.k = c.k JOIN t d ON a.k = d.k";
+    for b in ["vectorized", "portable", "auto"] {
+        let e = jssdb(&["sql", sql, "--table", &table, "--backend", b, "--timeout", "200"]).unwrap_err();
+        assert!(e.contains("time limit"), "{b}: {e}");
+    }
+    let quick = |ms| jssdb(&["sql", "SELECT count(*) n FROM t", "--table", &table, "--timeout", ms]);
+    assert_eq!(quick("60000").unwrap(), "n:i64\n3000\n");
+    assert_eq!(quick("0").unwrap(), "n:i64\n3000\n");
+    assert!(quick("soon").is_err());
+}
+
+#[test]
 fn stored_tables_survive_between_processes() {
     let dir = fresh("stored");
     let (a, b) = (dir.join("a.csv"), dir.join("b.csv"));

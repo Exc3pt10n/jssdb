@@ -18,7 +18,7 @@ const BUCKET_ROWS: usize = 1 << 16;
 const SAMPLES: usize = 16;
 
 impl<'a> Exec<'a> {
-    /// Run a plan and return its rows, in order if it sorts.
+    /// The rows of a sort or limit, in order.
     pub(super) fn rows(&self, node: &'a Node) -> Result<Vec<Vec<Value>>> {
         let row = |c: &Chunk, i| c.cols.iter().map(|v| v.value(i)).collect();
         let (keys, keep, input) = match node {
@@ -31,10 +31,7 @@ impl<'a> Exec<'a> {
                 }
                 (keys, keep, input)
             }
-            _ => {
-                let chunks = self.chunks(node)?;
-                return Ok(chunks.iter().flat_map(|c| (0..c.len).map(move |i| row(c, i))).collect());
-            }
+            _ => unreachable!("only sorts and limits have an order"),
         };
         let boxed = |chunks: &[Chunk<'a>], sorted: &[Entry]| -> Vec<Vec<Value>> {
             sorted.iter().map(|e| row(&chunks[e.chunk as usize], e.row as usize)).collect()

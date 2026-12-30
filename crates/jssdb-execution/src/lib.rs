@@ -86,7 +86,8 @@ pub fn execute(
     execute_with(plan, db, backend, limits, &Cancel::new())
 }
 
-/// Like `execute`, but stops with an error soon after `cancel` fires.
+/// Like `execute`, but stops with an error soon after `cancel` fires. A query that
+/// finishes first returns its result.
 pub fn execute_with(
     plan: &ValidatedPlan,
     db: &Database,
@@ -97,7 +98,7 @@ pub fn execute_with(
     cancel.check()?;
     plan.check_dependencies(db)?;
     let rows = match backend {
-        Backend::Reference => reference::run(plan.root(), db, limits)?,
+        Backend::Reference => reference::run(plan.root(), db, limits, cancel)?,
         Backend::Vectorized(o) => vectorized::run(plan, db, limits, o, cancel)?,
     };
     use jssdb_jqir::Node;

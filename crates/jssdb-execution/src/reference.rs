@@ -3,55 +3,69 @@
 use crate::{Limits, sort_rows};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Expr, Node};
 use jssdb_storage::Database;
-use jssdb_types::{Error, ExactSum, Result, Value, canonical_f64};
+use jssdb_types::{Cancel, Error, ExactSum, Result, Value, canonical_f64};
 use std::collections::BTreeMap;
 
 type Row = Vec<Value>;
 
-pub fn run(node: &Node, db: &Database, limits: Limits) -> Result<Vec<Row>> {
+/// `cancel` is checked in every loop over rows, but not within a sort.
+pub fn run(node: &Node, db: &Database, limits: Limits, cancel: &Cancel) -> Result<Vec<Row>> {
+    let run = |input: &Node| run(input, db, limits, cancel);
     let rows = match node {
         Node::Scan { table, columns } => {
             let t = db.table(table).expect("dependencies were checked");
             limits.check(t.rows())?;
-            (0..t.rows()).map(|r| columns.iter().map(|c| t.columns()[*c].get(r)).collect()).collect()
+            let row = |r| {
+                cancel.check_at(r)?;
+                Ok(columns.iter().map(|c| t.columns()[*c].get(r)).collect())
+            };
+            (0..t.rows()).map(row).collect::<Result<_>>()?
         }
         Node::Filter { predicate, input } => {
             let mut out = Vec::new();
-            for row in run(input, db, limits)? {
+            for (i, row) in run(input)?.into_iter().enumerate() {
+                cancel.check_at(i)?;
                 if matches!(eval(predicate, &row)?, Value::Bool(true)) {
                     out.push(row);
                 }
             }
             out
         }
-        Node::Project { exprs, input } => run(input, db, limits)?
-            .iter()
-            .map(|row| exprs.iter().map(|(_, e)| eval(e, row)).collect())
-            .collect::<Result<_>>()?,
+        Node::Project { exprs, input } => {
+            let project = |(i, row): (usize, &Row)| {
+                cancel.check_at(i)?;
+                exprs.iter().map(|(_, e)| eval(e, row)).collect()
+            };
+            run(input)?.iter().enumerate().map(project).collect::<Result<_>>()?
+        }
         Node::Aggregate { keys, aggs, input } => {
-            aggregate(keys, aggs, &run(input, db, limits)?, limits)?
+            aggregate(keys, aggs, &run(input)?, limits, cancel)?
         }
         Node::Join { on, left, right } => {
-            let (l, r) = (run(left, db, limits)?, run(right, db, limits)?);
+            let (l, r) = (run(left)?, run(right)?);
             let hit = |a: &Row, b: &Row| {
                 on.iter().all(|(i, j)| !a[*i].is_null() && !b[*j].is_null() && a[*i] == b[*j])
             };
-            let mut out = Vec::new();
+            let (mut out, mut pairs) = (Vec::new(), 0);
             for a in &l {
-                for b in r.iter().filter(|b| hit(a, b)) {
-                    out.push([a.as_slice(), b.as_slice()].concat());
+                for b in &r {
+                    cancel.check_at(pairs)?;
+                    pairs += 1;
+                    if hit(a, b) {
+                        out.push([a.as_slice(), b.as_slice()].concat());
+                    }
                 }
                 limits.check(out.len())?;
             }
             out
         }
         Node::Sort { keys, input } => {
-            let mut rows = run(input, db, limits)?;
+            let mut rows = run(input)?;
             sort_rows(&mut rows, keys);
             rows
         }
         Node::Limit { count, input } => {
-            let mut rows = run(input, db, limits)?;
+            let mut rows = run(input)?;
             rows.truncate(usize::try_from(*count).unwrap_or(usize::MAX));
             rows
         }
@@ -148,12 +162,14 @@ fn aggregate(
     aggs: &[Aggregate],
     rows: &[Row],
     limits: Limits,
+    cancel: &Cancel,
 ) -> Result<Vec<Row>> {
     let mut groups: BTreeMap<Key, Vec<Vec<Value>>> = BTreeMap::new();
     if keys.is_empty() {
         groups.insert(Key(vec![]), vec![Vec::new(); aggs.len()]);
     }
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
+        cancel.check_at(i)?;
         let key = keys.iter().map(|(_, e)| eval(e, row).map(canonical)).collect::<Result<_>>()?;
         let group = groups.entry(Key(key)).or_insert_with(|| vec![Vec::new(); aggs.len()]);
         for (a, seen) in aggs.iter().zip(group) {
@@ -167,7 +183,9 @@ fn aggregate(
     }
     groups
         .into_iter()
-        .map(|(key, inputs)| {
+        .enumerate()
+        .map(|(i, (key, inputs))| {
+            cancel.check_at(i)?;
             let mut out = key.0;
             for (a, vals) in aggs.iter().zip(inputs) {
                 out.push(finish(a.func, vals)?);

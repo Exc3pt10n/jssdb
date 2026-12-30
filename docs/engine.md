@@ -22,7 +22,13 @@ let (result, trace) = engine.execute(&plan, &db)?;
 4. **Run.** A backend that refuses a plan is not asked again for it. A GPU failure switches the
    GPU off for the rest of the process, and the query runs elsewhere. If a rewritten plan
    exceeds the row limit, the plan as written runs instead.
+   A trial of another backend has a time limit, which the learner derives from its budget. A trial
+   that reaches it is stopped and counts as slow, and the usual backend answers the query.
 5. **Record** time and features for calibration and layout advice.
+
+`execute_with(.., &cancel)` stops with an error soon after the caller's token fires, by hand or at
+its deadline. The learner draws no conclusion about speed from such a run. If both deadlines have
+passed, the caller's counts.
 
 `execute_on(kind, ..)` forces a backend, `predictions` shows the predicted costs, and `advise`
 returns layout changes. The engine never applies advice itself.
@@ -43,8 +49,8 @@ choice gains.
 ## Limits
 
 - What was learned is lost when the process ends; only telemetry can be saved.
-- The learner's time limit is not enforced, since a running query cannot be stopped. A slow
-  trial therefore runs to its end, after which exploring stops if the budget is used up.
+- A trial can overshoot its time limit by the time to the next check. Compiling and a dispatch on the
+  GPU cannot be interrupted.
 - Planning takes 0.1 to 0.2 ms, which dominates queries that zone maps answer at once.
 - The model does not distinguish integer from float sums, and `sum_float` is slower on the JIT.
   The learner has to find that out by measuring.

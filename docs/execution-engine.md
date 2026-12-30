@@ -36,3 +36,11 @@ and one aggregation. The [engine](engine.md) chooses among the three.
 
 All `unsafe` code of this crate is in the AVX2 part of `kernels.rs`. It is reachable only after runtime
 CPU detection and is tested against the portable versions.
+
+## Stopping a query
+
+`execute_with` takes a `Cancel` token, which fires by hand or at a deadline. Every loop over
+rows checks it about once per 65,536 rows, and a join also for every batch it emits, because one
+input batch can match any number of rows. A check reads one flag and, if there is a deadline, the
+clock. The query then ends with `Cancelled` or `DeadlineExceeded`. The reference interpreter does not
+check while it sorts, and no backend while it frees memory.

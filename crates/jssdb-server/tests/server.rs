@@ -1,7 +1,8 @@
+use jssdb_execution::{Backend, Limits, execute_with};
 use jssdb_jqir::{build::*, print};
-use jssdb_server::{Options, ServerHandle, serve};
+use jssdb_server::{Options, ServerHandle, serve, serve_with};
 use jssdb_storage::{Database, Table, load_csv};
-use jssdb_types::{DataType::*, Field, Value};
+use jssdb_types::{DataType::*, Error, Field, Value};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, mpsc};
@@ -166,13 +167,12 @@ fn malformed_and_oversized_requests() {
 
 #[test]
 fn disconnects_do_not_affect_others() {
-    let s = start(Options { max_connections: 40, ..Options::default() });
+    let s = start(Options { max_connections: 100, ..Options::default() });
     let mut other = Client::new(&s);
     for i in 0..60 {
         let mut c = TcpStream::connect(s.local_addr()).unwrap();
         let q = "SELECT * FROM big";
         // No header, half a header, half a body, or a response never read.
-        // With too many still open the server may already have refused.
         let _ = match i % 4 {
             0 => Ok(()),
             1 => c.write_all(b"SQ"),
@@ -258,6 +258,105 @@ fn shutdown_closes_idle_and_finishes_running() {
         tx.send(()).unwrap();
     });
     rx.recv_timeout(Duration::from_secs(20)).expect("shutdown hangs or failed");
+}
+
+/// Some 10^12 rows, so it does not end by itself.
+const ENDLESS: &str = "SELECT count(*) FROM big a JOIN big b ON a.k = b.k JOIN big c ON a.k = c.k";
+
+/// A server that tells when it starts to execute a query and how that ended.
+fn observed(options: Options) -> (ServerHandle, mpsc::Receiver<Option<Error>>) {
+    let (tx, rx) = mpsc::channel();
+    let run: jssdb_server::Runner = Box::new(move |p, db, cancel| {
+        let _ = tx.send(None);
+        let r = execute_with(p, db, Backend::Vectorized(Default::default()), Limits::default(), cancel);
+        let _ = tx.send(r.as_ref().err().cloned());
+        r
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    (serve_with(listener, database(), options, run).unwrap(), rx)
+}
+
+const SOON: Duration = Duration::from_secs(20);
+
+#[test]
+fn a_query_over_the_time_limit_is_stopped() {
+    let s = start(Options { query_timeout: Some(Duration::from_millis(300)), ..Options::default() });
+    let mut c = Client::new(&s);
+    for _ in 0..2 {
+        assert_eq!(c.sql(ENDLESS), ["ERROR timeout the query exceeded its time limit"]);
+        assert_eq!(c.sql(PING), PONG);
+    }
+}
+
+#[test]
+fn a_query_whose_client_left_is_stopped() {
+    let (s, events) = observed(Options { query_timeout: None, ..Options::default() });
+    let request = format!("SQL {}\n{ENDLESS}", ENDLESS.len());
+    let mut c = Client::new(&s);
+    c.send(request.as_bytes());
+    assert_eq!(events.recv_timeout(SOON).unwrap(), None);
+    drop(c);
+    assert_eq!(events.recv_timeout(SOON).expect("still running"), Some(Error::Cancelled));
+    // Who closes only the sending side is told why there is no result.
+    let mut c = Client::new(&s);
+    c.send(request.as_bytes());
+    c.0.get_ref().shutdown(Shutdown::Write).unwrap();
+    assert_eq!(c.receive(), ["ERROR cancelled the client closed its side of the connection"]);
+    c.assert_closed();
+    assert_eq!(Client::new(&s).sql(PING), PONG);
+}
+
+#[test]
+fn input_that_waits_is_neither_a_disconnect_nor_lost() {
+    // Queries that take longer than a client that seems to have left is given.
+    let run: jssdb_server::Runner = Box::new(|p, db, cancel| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            cancel.check()?;
+            thread::sleep(Duration::from_millis(5));
+        }
+        execute_with(p, db, Backend::Vectorized(Default::default()), Limits::default(), cancel)
+    });
+    let s = serve_with(TcpListener::bind("127.0.0.1:0").unwrap(), database(), Options::default(), run).unwrap();
+    thread::scope(|scope| {
+        // Nothing waits; the next request waits; the beginning of one waits.
+        for pipelined in [0, 100, 7] {
+            let s = &s;
+            scope.spawn(move || {
+                let mut c = Client::new(s);
+                let request = format!("SQL {}\n{PING}", PING.len());
+                let sent = pipelined.min(request.len());
+                c.send(request.as_bytes());
+                c.send(&request.as_bytes()[..sent]);
+                assert_eq!(c.receive(), PONG);
+                c.send(&request.as_bytes()[sent..]);
+                assert_eq!(c.receive(), PONG);
+            });
+        }
+    });
+}
+
+#[test]
+fn shutdown_stops_running_queries_with_an_error() {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let (s, events) = observed(Options { query_timeout: None, ..Options::default() });
+        let request = format!("SQL {}\n{ENDLESS}", ENDLESS.len());
+        let (mut a, mut b) = (Client::new(&s), Client::new(&s));
+        a.send(request.as_bytes());
+        // Unread input must not cost the client its answer.
+        b.send(request.repeat(20).as_bytes());
+        for _ in 0..2 {
+            assert_eq!(events.recv_timeout(SOON).unwrap(), None);
+        }
+        s.shutdown();
+        for c in [&mut a, &mut b] {
+            assert_eq!(c.receive(), ["ERROR shutdown the server is shutting down"]);
+            c.assert_closed();
+        }
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(SOON).expect("shutdown hangs or failed");
 }
 
 #[test]

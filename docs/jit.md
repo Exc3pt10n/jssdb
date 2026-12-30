@@ -111,7 +111,8 @@ code that already runs in the process and calls `VirtualProtect`.
   cannot walk the stack through a kernel. Nothing unwinds through one: the helper aborts
   the process if it panics.
 - Unsupported plans are lowered again each time to find that out; this is not cached.
-- A running query cannot be cancelled.
+- `execute_with` takes a token that stops a query. It is checked before compiling and before every
+  zone. Compiling itself cannot be interrupted.
 
 ## Tests and measurement
 

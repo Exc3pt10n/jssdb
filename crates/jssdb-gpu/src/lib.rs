@@ -10,7 +10,7 @@ use device::{Device, Fault, State};
 use jssdb_execution::QueryResult;
 use jssdb_jqir::ValidatedPlan;
 use jssdb_storage::Database;
-use jssdb_types::Result;
+use jssdb_types::{Cancel, Result};
 use std::fmt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -123,6 +123,13 @@ impl GpuEngine {
 
     /// Run a plan. `Err` is the query's own error, as every backend reports it.
     pub fn execute(&self, plan: &ValidatedPlan, db: &Database) -> Result<GpuOutcome> {
+        self.execute_with(plan, db, &Cancel::new())
+    }
+
+    /// Like `execute`, but stops with an error soon after `cancel` fires. It is
+    /// checked between chunks; what the device was given already runs to its end.
+    pub fn execute_with(&self, plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> Result<GpuOutcome> {
+        cancel.check()?;
         let start = Instant::now();
         plan.check_dependencies(db)?;
         let program = match lower::lower(plan, db, &self.device.caps) {
@@ -135,8 +142,9 @@ impl GpuEngine {
             return Ok(GpuOutcome::DeviceFailure("an earlier query panicked".into()));
         };
         t.queue = waiting.elapsed();
-        let totals = match self.device.run(&mut state, &program, &mut t) {
+        let totals = match self.device.run(&mut state, &program, &mut t, cancel) {
             Ok(totals) => totals,
+            Err(Fault::Stopped(e)) => return Err(e),
             Err(Fault::TooLarge(why)) => return Ok(GpuOutcome::Unsupported(why)),
             Err(Fault::OutOfMemory(why) | Fault::Failed(why)) => {
                 return Ok(GpuOutcome::DeviceFailure(why));
@@ -191,6 +199,26 @@ mod tests {
             assert!(matches!(o, GpuOutcome::DeviceFailure(_)), "{o:?}");
         }
         engine.evict_all();
+    }
+
+    #[test]
+    fn a_stopped_query_leaves_the_engine_usable() {
+        let Some((engine, db, plan)) = setup() else { return };
+        let fired = Cancel::new();
+        fired.cancel();
+        assert_eq!(engine.execute_with(&plan, &db, &fired).err(), Some(jssdb_types::Error::Cancelled));
+        // Fired while the query waits for another one, so it is noticed in the device code.
+        let cancel = Cancel::new();
+        std::thread::scope(|s| {
+            let held = engine.state.lock().unwrap();
+            let waiting = s.spawn(|| engine.execute_with(&plan, &db, &cancel));
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.cancel();
+            drop(held);
+            assert_eq!(waiting.join().unwrap().err(), Some(jssdb_types::Error::Cancelled));
+        });
+        assert_eq!(engine.resident_bytes(), 0);
+        assert_eq!(sum(&engine.execute(&plan, &db).unwrap()), &Value::Int64(499_500));
     }
 
     #[test]

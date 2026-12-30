@@ -698,13 +698,20 @@ impl<'a> Pipeline<'a> {
             cancel.check()?;
             for i in begin..(begin + MORSEL_BATCHES).min(total) {
                 if let Some(b) = self.read(i, o.batch) {
-                    self.apply(0, b, o, sink)?;
+                    self.apply(0, b, o, cancel, sink)?;
                 }
             }
         }
     }
 
-    fn apply(&self, at: usize, mut b: Batch<'a>, o: VectorOptions, sink: Sink<'_, 'a>) -> Result<()> {
+    fn apply(
+        &self,
+        at: usize,
+        mut b: Batch<'a>,
+        o: VectorOptions,
+        cancel: &Cancel,
+        sink: Sink<'_, 'a>,
+    ) -> Result<()> {
         let Some(op) = self.ops.get(at) else { return sink(b) };
         let ev = Eval { batch: &b, simd: o.simd };
         match op {
@@ -716,14 +723,18 @@ impl<'a> Pipeline<'a> {
                     return Ok(());
                 }
                 b.sel = keep.into();
-                self.apply(at + 1, b, o, sink)
+                self.apply(at + 1, b, o, cancel, sink)
             }
             Op::Project(exprs) => {
                 // Unread outputs are still evaluated: they may raise errors.
                 b.cols = exprs.iter().map(|(_, e)| ev.eval(e)).collect::<Result<_>>()?;
-                self.apply(at + 1, b, o, sink)
+                self.apply(at + 1, b, o, cancel, sink)
             }
-            Op::Probe(t) => t.probe(&b, o.batch, &mut |b| self.apply(at + 1, b, o, sink)),
+            // One batch can match any number of rows, so check per batch of output.
+            Op::Probe(t) => t.probe(&b, o.batch, &mut |b| {
+                cancel.check()?;
+                self.apply(at + 1, b, o, cancel, sink)
+            }),
         }
     }
 }
@@ -743,6 +754,19 @@ fn from_values(ty: DataType, values: impl Iterator<Item = Value>) -> Result<Vect
         ColumnData::Dictionary { .. } => unreachable!("new columns are plain"),
     };
     Ok(Vector { data, valid })
+}
+
+/// `from_values` for many values.
+fn long_column(
+    ty: DataType,
+    values: impl Iterator<Item = Value>,
+    cancel: &Cancel,
+) -> Result<Vector<'static>> {
+    let going = values.enumerate().take_while(|(i, _)| cancel.check_at(*i).is_ok());
+    let v = from_values(ty, going.map(|(_, v)| v))?;
+    // The values may have been cut short, in which case this fails too.
+    cancel.check()?;
+    Ok(v)
 }
 
 fn mark(e: &Expr, used: &mut [bool]) {
@@ -773,7 +797,19 @@ pub fn run(
     opts: VectorOptions,
     cancel: &Cancel,
 ) -> Result<Vec<Vec<Value>>> {
-    Exec { plan, db, limits, opts, cancel }.rows(plan.root())
+    let exec = Exec { plan, db, limits, opts, cancel };
+    if let Node::Sort { .. } | Node::Limit { .. } = plan.root() {
+        return exec.rows(plan.root());
+    }
+    let chunks = exec.chunks(plan.root())?;
+    let mut rows = Vec::with_capacity(chunks.iter().map(|c| c.len).sum());
+    for c in &chunks {
+        for i in 0..c.len {
+            cancel.check_at(rows.len())?;
+            rows.push(c.cols.iter().map(|v| v.value(i)).collect());
+        }
+    }
+    Ok(rows)
 }
 
 /// Partial result of one worker.
@@ -970,7 +1006,7 @@ impl<'a> Exec<'a> {
         } else {
             Router::Hash { partitions: 2 * threads }
         };
-        let new = |dense| Groups::new(keys, aggs, &floats, single_int, dense, self.limits, simd);
+        let new = |dense| Groups::new(keys, aggs, &floats, single_int, dense, self.limits, simd, self.cancel);
         let local = bounds.filter(|_| small || threads == 1 && range <= input_rows);
         let key_types: Vec<_> = types[..keys.len()].iter().map(|t| Some(*t)).collect();
         let arg_types = aggs.iter().map(|a| a.arg.as_ref().map(|e| expr_field(e, &schema)).transpose());
@@ -1013,7 +1049,7 @@ impl<'a> Exec<'a> {
         let workers = threads.min(n);
         let routes = parallel(workers, |w| {
             let mine = parts.iter().skip(w).step_by(workers);
-            Ok(mine.map(|p| p.groups.route(router)).collect::<Vec<_>>())
+            mine.map(|p| p.groups.route(router)).collect::<Result<Vec<_>>>()
         })?;
         let (next, total) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let work = || {
@@ -1025,7 +1061,7 @@ impl<'a> Exec<'a> {
                 }
                 let mut g = new(router.bounds(part));
                 for (i, p) in parts.iter().enumerate() {
-                    g.merge(&p.groups, &routes[i % workers][i / workers][part]);
+                    g.merge(&p.groups, &routes[i % workers][i / workers][part])?;
                 }
                 let mine = std::mem::take(&mut *rows[part].lock().expect("no worker panicked"));
                 for cols in mine {
@@ -1357,24 +1393,29 @@ impl GroupState {
         }
     }
 
-    fn finish(self, ty: DataType) -> Result<Vector<'static>> {
-        fn sums<S, T>(s: Vec<(S, bool)>, f: impl Fn(S) -> Result<T>) -> Result<(Vec<T>, Option<Bits<'static>>)> {
+    fn finish(self, ty: DataType, cancel: &Cancel) -> Result<Vector<'static>> {
+        fn sums<S, T>(
+            s: Vec<(S, bool)>,
+            cancel: &Cancel,
+            f: impl Fn(S) -> Result<T>,
+        ) -> Result<(Vec<T>, Option<Bits<'static>>)> {
             let valid = k::pack(s.len(), |i| s[i].1);
             let valid = s.iter().any(|x| !x.1).then(|| valid.into());
-            Ok((s.into_iter().map(|x| f(x.0)).collect::<Result<_>>()?, valid))
+            let one = |(i, x): (usize, (S, bool))| cancel.check_at(i).and_then(|()| f(x.0));
+            Ok((s.into_iter().enumerate().map(one).collect::<Result<_>>()?, valid))
         }
         Ok(match self {
             GroupState::Count(c) => Vector { data: Data::I64(c.into()), valid: None },
             GroupState::SumInt(s) => {
-                let (d, valid) = sums(s, |x| i64::try_from(x).map_err(|_| Error::Overflow))?;
+                let (d, valid) = sums(s, cancel, |x| i64::try_from(x).map_err(|_| Error::Overflow))?;
                 Vector { data: Data::I64(d.into()), valid }
             }
             GroupState::SumFloat(mut s) => {
                 s.settle();
-                let (d, valid) = sums(s.sums, |x| Ok(x.finish()))?;
+                let (d, valid) = sums(s.sums, cancel, |x| Ok(x.finish()))?;
                 Vector { data: Data::F64(d.into()), valid }
             }
-            GroupState::Best(_, b) => from_values(ty, b.into_iter().map(canonical))?,
+            GroupState::Best(_, b) => long_column(ty, b.into_iter().map(canonical), cancel)?,
         })
     }
 }
@@ -1397,6 +1438,7 @@ struct Groups<'a> {
     aggs: &'a [Aggregate],
     limits: Limits,
     simd: SimdLevel,
+    cancel: &'a Cancel,
     index: GroupIndex,
     keys: GroupKeys,
     states: Vec<GroupState>,
@@ -1406,6 +1448,7 @@ struct Groups<'a> {
 }
 
 impl<'a> Groups<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         key_exprs: &'a [(String, Expr)],
         aggs: &'a [Aggregate],
@@ -1414,6 +1457,7 @@ impl<'a> Groups<'a> {
         dense: Option<(i64, i64)>,
         limits: Limits,
         simd: SimdLevel,
+        cancel: &'a Cancel,
     ) -> Self {
         let state = |(a, float): (&Aggregate, &bool)| match (a.func, float) {
             (AggFunc::Count, _) => GroupState::Count(vec![]),
@@ -1434,7 +1478,7 @@ impl<'a> Groups<'a> {
             }
         };
         let states = aggs.iter().zip(floats).map(state).collect();
-        Groups { key_exprs, aggs, limits, simd, index, keys, states, ids: vec![], by_code: None }
+        Groups { key_exprs, aggs, limits, simd, cancel, index, keys, states, ids: vec![], by_code: None }
     }
 
     fn len(&self) -> usize {
@@ -1483,21 +1527,23 @@ impl<'a> Groups<'a> {
     }
 
     /// Group ids by partition. Equal keys land in equal partitions everywhere.
-    fn route(&self, router: Router) -> Vec<Vec<u32>> {
+    fn route(&self, router: Router) -> Result<Vec<Vec<u32>>> {
         let mut out = vec![Vec::new(); router.partitions()];
         for g in 0..self.len() {
+            self.cancel.check_at(g)?;
             let part = match &self.keys {
                 GroupKeys::Int(k) => router.int(k[g]),
                 GroupKeys::Rows(k) => router.bytes(&k[g].0),
             };
             out[part].push(g as u32);
         }
-        out
+        Ok(out)
     }
 
     /// Fold the listed groups of another worker into this table.
-    fn merge(&mut self, other: &Self, groups: &[u32]) {
-        for &g in groups {
+    fn merge(&mut self, other: &Self, groups: &[u32]) -> Result<()> {
+        for (i, &g) in groups.iter().enumerate() {
+            self.cancel.check_at(i)?;
             let g = g as usize;
             let id = match &other.keys {
                 GroupKeys::Int(k) => self.locate_int(k[g]),
@@ -1507,6 +1553,7 @@ impl<'a> Groups<'a> {
                 s.merge(id as usize, o, g);
             }
         }
+        Ok(())
     }
 
     fn finish(self, types: &[DataType]) -> Result<Chunk<'static>> {
@@ -1518,11 +1565,11 @@ impl<'a> Groups<'a> {
                 vec![Vector { data: Data::I64(k.iter().map(|k| k.unwrap_or(0)).collect()), valid }]
             }
             GroupKeys::Rows(k) => (0..width)
-                .map(|c| from_values(types[c], k.iter().map(|r| r.1[c].clone())))
+                .map(|c| long_column(types[c], k.iter().map(|r| r.1[c].clone()), self.cancel))
                 .collect::<Result<_>>()?,
         };
         for (s, t) in self.states.into_iter().zip(&types[width..]) {
-            cols.push(s.finish(*t)?);
+            cols.push(s.finish(*t, self.cancel)?);
         }
         Ok(Chunk { len, cols })
     }
@@ -1594,6 +1641,7 @@ impl<'a> Groups<'a> {
         let types = keys.iter().chain(args);
         let cols: Vec<Vector> = cols.into_iter().zip(types).map(|(g, t)| g.finish(*t)).collect();
         for start in (0..len).step_by(batch) {
+            self.cancel.check()?;
             let n = batch.min(len - start);
             let (k, a) = cols.split_at(keys.len());
             let k = k.iter().map(|v| v.slice(start, n)).collect();
