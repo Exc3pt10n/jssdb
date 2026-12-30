@@ -198,6 +198,12 @@ fn measure(args: &Args) -> Result<(), Failure> {
 
     let old = [Kernel::Vectorized, Kernel::Jit];
     let new = [Kernel::Packed, Kernel::Ordered];
+    // A round over all queries that is not counted. Without it the first queries run in a cold
+    // process, and the start layout looks slower at the beginning than at the end.
+    let warm = Bench::new(name, start.clone(), None, threads);
+    time(&warm, "warm-up", &old, &mut String::new())?;
+    time(&warm, "warm-up", &new, &mut String::new())?;
+    drop(warm);
     for text in texts {
         let (encoded, text_ms) = match text {
             Text::Rule => (start.clone(), 0.0),
