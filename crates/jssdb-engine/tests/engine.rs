@@ -196,3 +196,24 @@ fn queries_that_run_at_once_share_the_threads() {
         assert_eq!(threads, share, "{running} running");
     }
 }
+
+/// Enough groups for the sort above the JIT's aggregate to run on several threads.
+#[test]
+fn many_groups_from_the_jit_are_sorted_like_the_reference() {
+    let e = Engine::new(EngineOptions { threads: 4, gpu: false, ..Default::default() });
+    let mut db = Database::default();
+    let fields = vec![Field::new("g", DataType::Int64, false), Field::new("v", DataType::Int64, false)];
+    let row = |i: i64| vec![Value::Int64(i * 7 % 50_000), Value::Int64(i * 31 % 101)];
+    db.insert("t", Table::from_rows(fields, &(0..100_000).map(row).collect::<Vec<_>>()).unwrap());
+    e.refresh(&db);
+    for sql in [
+        "SELECT g, sum(v) s FROM t GROUP BY g ORDER BY s DESC, g",
+        "SELECT g, sum(v) s FROM t GROUP BY g HAVING sum(v) > 20 ORDER BY s, g DESC LIMIT 30000",
+    ] {
+        let p = plan(sql, &db);
+        let want = execute(&p, &db, Backend::Reference, Limits::default()).unwrap();
+        assert!(want.ordered && want.rows.len() > 20_000);
+        let (got, _) = e.execute_on(BackendKind::Jit, &p, &db).unwrap().expect("the JIT runs this");
+        assert!(got.same_as(&want), "{sql}");
+    }
+}

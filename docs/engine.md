@@ -14,7 +14,7 @@ let (result, trace) = engine.execute(&plan, &db)?;
    they can only mislead the choice.
 2. **Split.** The JIT and the GPU stop at an aggregate. A plan with filters, projections, sorts
    or limits above its topmost aggregate is cut there; the upper part runs on the vectorized
-   backend.
+   backend with the same number of threads.
 3. **Choose** with the [learner](optimizer-design.md#learning) among the vectorized backend,
    the JIT and the GPU. First runs carry their one-time cost: compiling, and for the GPU also
    moving the columns. CPU costs count only zones that zone maps leave over. The GPU reads
