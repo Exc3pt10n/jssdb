@@ -185,11 +185,12 @@ fn concurrent(db: &Database, plans: &[(ValidatedPlan, QueryResult)], clients: us
 /// The length of trials that the server uses by default.
 const SHORT: Duration = Duration::from_millis(100);
 
-/// One client with a short query beside `LONG` clients with a join that takes seconds, all
+/// A short query every 70 ms beside `LONG` clients with a join that takes seconds, all
 /// at the gate of the server: how long the short one takes, and how many joins finish.
 fn beside_long(db: &Database, qs: &[Query], options: VectorOptions) -> std::result::Result<Vec<String>, Box<dyn std::error::Error>> {
     const LONG: usize = 12;
     const TIME: Duration = Duration::from_secs(10);
+    const EVERY: Duration = Duration::from_millis(70);
     let Some(q) = qs.iter().find(|q| q.name == "filter_clustered") else { return Ok(vec![]) };
     let short_plan = validate(q.node.clone().into_plan(db), db)?;
     // Every row of the smaller input matches 1% of the table.
@@ -199,7 +200,7 @@ fn beside_long(db: &Database, qs: &[Query], options: VectorOptions) -> std::resu
     let node = scan("t", &[2]).join(some, &[(0, 0)])
         .aggregate(vec![], vec![agg("n", AggFunc::Count, None)]);
     let long_plan = validate(node.into_plan(db), db)?;
-    println!("\n{LONG} clients with long joins, 8 at once, and one with filter_clustered\n{:<11}{:>9}{:>10}{:>10}{:>10}{:>14}", "trials, ms", "queries", "median", "p95", "max", "joins/s");
+    println!("\n{LONG} clients with long joins, 8 at once, and filter_clustered every 70 ms\n{:<11}{:>9}{:>10}{:>10}{:>10}{:>14}", "trials, ms", "queries", "median", "p95", "max", "joins/s");
     let mut lines = Vec::new();
     for short in [Duration::ZERO, SHORT] {
         let (gate, stop) = (&Gate::new(8).with_trials(short), &Cancel::new());
@@ -218,13 +219,20 @@ fn beside_long(db: &Database, qs: &[Query], options: VectorOptions) -> std::resu
             let long: Vec<_> = (0..LONG).map(|_| s.spawn(long)).collect();
             // Until the joins hold all places.
             std::thread::sleep(Duration::from_millis(50));
-            let mut latency = vec![0.0];
-            while start.elapsed() < TIME || latency.len() < 2 {
+            // At fixed times, not one after the other: a client that waits for its answer
+            // asks less often just when answers are slow, which hides the waiting.
+            let one = || {
                 let t = Instant::now();
                 run(&short_plan).expect("the short query failed");
-                latency.push(t.elapsed().as_secs_f64() * 1e3);
-                std::thread::sleep(Duration::from_millis(5));
+                t.elapsed().as_secs_f64() * 1e3
+            };
+            let mut asked = Vec::new();
+            while start.elapsed() < TIME {
+                asked.push(s.spawn(one));
+                std::thread::sleep(EVERY);
             }
+            let mut latency = vec![0.0];
+            latency.extend(asked.into_iter().map(|h| h.join().expect("client panicked")));
             stop.cancel();
             let joins: usize = long.into_iter().map(|h| h.join().expect("client panicked")).sum();
             (latency, joins)
