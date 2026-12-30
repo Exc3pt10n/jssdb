@@ -2,8 +2,8 @@
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
 use jssdb_jqir::validate;
-use jssdb_sql::{SqlError, compile};
-use jssdb_storage::{Database, load_csv};
+use jssdb_sql::{Replacement, SqlError, Statement, compile, compile_statement};
+use jssdb_storage::{Database, Table, load_csv};
 use jssdb_types::{DataType::*, Field, Result, Value};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -47,6 +47,35 @@ pub fn run(d: &Database, sql: &str) -> Result<QueryResult> {
         q.strip_hidden(&mut r.schema, &mut r.rows);
         r
     })
+}
+
+/// Find the rows of a DELETE or UPDATE on every backend and require agreement.
+pub fn prepare(d: &Database, sql: &str) -> Result<(String, Replacement)> {
+    let Statement::Change(c) = compile_statement(sql, d).unwrap_or_else(|e| panic!("{sql}\n{e}")) else { panic!("{sql}") };
+    let v = VectorOptions::default();
+    let on = |b| c.prepare(d.table(&c.table).unwrap(), |p, d| execute(p, d, b, Limits::default()).map(|r| r.rows));
+    let show = |r: &Result<Replacement>| match r {
+        Ok(r) => format!("{:?} {:?}", r.removed, table_rows(&r.added)),
+        Err(e) => e.to_string(),
+    };
+    let first = on(Backend::Reference);
+    for b in [v, VectorOptions::portable().with_threads(1), v.with_batch(64).with_threads(3)] {
+        assert_eq!(show(&first), show(&on(Backend::Vectorized(b))), "{sql}");
+    }
+    first.map(|r| (c.table.clone(), r))
+}
+
+pub fn table_rows(t: &Table) -> Vec<Vec<Value>> {
+    (0..t.rows()).map(|r| t.columns().iter().map(|c| c.get(r)).collect()).collect()
+}
+
+/// The table after a DELETE or UPDATE.
+pub fn changed(d: &Database, sql: &str) -> Result<Table> {
+    let (name, r) = prepare(d, sql)?;
+    let mut t = d.table(&name).unwrap().clone();
+    t.remove(&r.removed)?;
+    t.append(&r.added)?;
+    Ok(t)
 }
 
 /// Rows as text, one string per row; sorted unless the query orders them.

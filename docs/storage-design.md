@@ -35,13 +35,22 @@ The tests compare it with a simple loader on 30,000 randomly damaged files.
 
 `Table::append` adds the rows of another table with the same column names and types, or
 changes nothing and fails. Statistics, zone maps and validity end up as if the whole table
-had been built at once. Existing rows never change. The table is changed in place: clone it
+had been built at once. The other rows stay as they are. The table is changed in place: clone it
 first to keep the old version, which copies all of it.
 
 Codes of a dictionary-encoded column follow the sorted order, so a string that is not in the
 dictionary means renumbering the whole column. If the column would then break the rule of
 `encode_text` and plain text takes no more memory, it becomes plain instead. Appending never
 turns a plain column into an encoded one.
+
+## Removing rows
+
+`Table::remove` takes rows out, given as ranges of positions, and moves the others together. Every column is
+written anew, whether one row goes or a million. In return nothing else in the engine has to know about deleted
+rows, and queries are as fast as on a table that never had them. A dictionary keeps only the strings that are still used.
+
+There is no changing in place. An update removes the old rows and [appends the new versions](#deleting-and-changing-rows),
+so changed rows move to the end. If a table is clustered by some column, zone maps skip less after many updates.
 
 `Column::from_parts` builds a column from unchecked parts. It verifies lengths, offsets,
 codes, dictionary order, padding bits and that NULL slots hold zero, and derives statistics
@@ -57,7 +66,7 @@ the directory exists so that they survive.
 | `MANIFEST` | format version, and per table: name, schema, row count, representation of each column, block checksums, file id |
 | `MANIFEST.copy` | the same bytes, for [recovering](#recovering-a-database); never read to open the database |
 | `table-N.dat` | the columns of one table as they are in memory, plain or dictionary; never modified |
-| `log-N.wal` | appends since the last checkpoint |
+| `log-N.wal` | rows added, deleted and changed since the last checkpoint |
 | `LOCK` | locked while the directory is open |
 
 Checksums are CRC-32C: one per MiB of a table file, one for the manifest, and one each for
@@ -72,7 +81,32 @@ place and synced, and only after that are files no longer named deleted, by the 
 call returns. Entries name the table's file id, so entries for a table that was since dropped
 or replaced are skipped. Small batches are expensive, because each one is synced.
 
-**Checkpoint.** Tables with logged rows are written to new files, a new empty log is created,
+<a id="deleting-and-changing-rows"></a>
+**Delete and change rows.** `Store::replace_rows` removes rows and appends others in one log entry, so both happen or
+neither. It is synced like an append. The entry holds the positions of the removed rows, usually 2 to 6
+bytes per range, and the added rows with all columns, changed or not. It also says how many entries of the same table
+came before it and how many rows the table had. Positions mean nothing if an earlier entry is missing, so an entry
+that does not fit is damage and never applied.
+
+While the log is replayed, removed rows are only noted, and each table is rewritten once at the end.
+The entries are an addition to format version 1. Older databases open as before. A build from before
+this addition refuses a log with such entries as damaged and changes nothing; after a checkpoint it can open the database.
+
+**What it costs**, on a cloud machine with 4 cores, 10M rows of two integers or floats, a float and an encoded text, one run each:
+
+| Statement | Find rows | Store | Log |
+|---|---|---|---|
+| `DELETE` of 1 row | 48 ms | 102 ms | 141 bytes |
+| `DELETE` of 10,000 scattered rows | 56 ms | 107 ms | 30 KB |
+| `UPDATE` of 10,000 scattered rows | 118 ms | 111 ms | 400 KB |
+| `UPDATE` of 1M rows | 456 ms | 230 ms | 38 MB |
+| `UPDATE` of all 5M remaining rows | 1.3 s | 0.9 s | 182 MB |
+
+The command line also opens the database for each statement, which took 0.5 to 1.2 s here.
+So one statement for many rows is far cheaper than many statements for one row each. The space of
+deleted rows in the table file is freed by the next checkpoint, and until then their content stays on disk.
+
+**Checkpoint.** Tables with log entries are written to new files, a new empty log is created,
 and one manifest replacement switches to all of them. The old log is never emptied in place.
 Checkpoints happen only when `Store::checkpoint` is called; `log_bytes` helps to decide when.
 Log entries of [damaged tables](#damaged-table-files) move along.
@@ -85,7 +119,7 @@ that size has been compared with the length of the file.
 ### What survives a crash
 
 The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`, or one
-`append` with all its rows. There is nothing that spans calls.
+`append` or `replace_rows` with all its rows. There is nothing that spans calls.
 
 - After a crash of the process, opening yields every call that had returned successfully, in
   order, plus possibly the one that was running, completely or not at all.
@@ -123,7 +157,7 @@ directory open; readers in other processes are locked out too.
 Behind each synced entry the log carries an unsynced end mark, which the next entry
 overwrites. An intact mark or entry behind a broken one proves that the broken one had been
 acknowledged, so opening fails with `Corrupt`. A broken entry with nothing intact behind it is
-what an interrupted append leaves; it is cut off and `Recovery` reports the number of bytes.
+what an interrupted append or change leaves; it is cut off and `Recovery` reports the number of bytes.
 
 One case cannot be told apart: if the end of the log is cut off or overwritten together with
 its mark, acknowledged appends are lost and it looks like an interruption. `Recovery::sealed`
@@ -140,10 +174,10 @@ rule of the format.
 `Store::open` is strict: it fails, names every damaged table and changes nothing. A program that
 does not expect damage would otherwise run on with tables silently missing.
 `Store::open_salvage` opens the intact tables, with all guarantees above, and lists the others
-in `damaged()`: name, file, reason, rows expected in the file and rows in the log.
+in `damaged()`: name, file, reason, rows expected in the file, rows in the log and rows that the log removes.
 
-- A damaged table is not in `database()`, but its name stays taken. `create_table` and `append`
-  are refused.
+- A damaged table is not in `database()`, but its name stays taken. `create_table`, `append`
+  and `replace_rows` are refused.
 - `replace_table` and `drop_table` are the ways out. They commit like any other and then delete
   the damaged file and give up its logged rows for good. [Recover](#recovering-rows) what is intact first.
 - Until then no operation touches the file or loses the logged rows. **A checkpoint copies the
@@ -166,12 +200,13 @@ runs, stores cannot open.
 
 `Store::recover_table` reads what is left of a damaged table and changes nothing. It yields a table
 with the rows in which every column is intact, in their old order and followed by the rows in the log,
-and says which rows are missing and which rows each column has lost. `jssdb recover NAME` prints that;
+without those that the log deletes, and says which rows are missing and which rows each column has lost. `jssdb recover NAME` prints that;
 `--into NEW` stores the rows as another table, and `--replace` puts them in the place of the damaged one,
 which gives up the rest. Both are an ordinary create or replace, with the same guarantees after a crash.
 
 - Checksums cover 1 MiB, so one wrong byte costs all values in its block: 131,072 rows of an i64
   column, 8 million of a bool. Files up to 1 MiB are lost completely, and only rows in the log remain.
+- A row that was changed since the last checkpoint is intact, because the log has all of its columns.
 - A value is lost if any byte it needs is in a broken block or breaks a rule of the format. Text
   needs its offsets too, encoded text its dictionary entry. A NULL needs only its validity bit.
 - Lost values are never filled in, neither with NULL nor with anything else, because later nobody
@@ -204,6 +239,9 @@ their rows can be [recovered](#recovering-rows) in the new directory.
   same value, which they then agree on. Bytes without an intact entry are listed.
 - **Which table a lost entry belonged to is unknown**, so any table may lack appended rows, and later
   rows of the same table may be there. If the end of the log is cut off, nobody can say how much is missing.
+- **Deletes and updates behind a lost entry of the same table are not applied**, because it is unknown which rows
+  they mean. Deleted rows are then back, and updated ones have their old values. The report says how many statements of
+  which table that concerns. Rows appended behind the loss are kept.
 - If bytes were inserted or removed in the log, all entries behind that place are lost.
 - A file that cannot be read stops the copying, as it may be readable later.
 - **The new database does not know that it is incomplete.** Only the report says so.
@@ -221,7 +259,9 @@ and the result compared with the rows that can be intact according to the origin
 wrong content but matching checksums had to yield valid tables or an error. For the copy of the
 manifest, `MANIFEST` was taken away after every operation and after every simulated failure, and had to be
 replaceable without losing an acknowledged operation. Stretches of 1, 30 and 100 bytes were damaged at each
-place of a log and had to cost exactly the entries they touch. No test cut the power of a real machine, and only NTFS on Windows was used.
+place of a log and had to cost exactly the entries they touch. Removing and changing rows is part of all
+these histories. Logs with such entries were also damaged at random, and the result compared with
+the rows that follow from the intact entries alone. No test cut the power of a real machine, and only NTFS on Windows was used.
 
 `cargo run --release -p jssdb-persist --example measure -- NEW_DIR` measures create, append,
 checkpoint and open.

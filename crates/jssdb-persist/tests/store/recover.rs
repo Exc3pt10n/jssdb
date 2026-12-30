@@ -2,7 +2,7 @@
 // Lists of lost ranges often have one element.
 #![allow(clippy::single_range_in_vec_init)]
 
-use crate::data::{Rng, dump, rows, table};
+use crate::data::{Op, Rng, dump, op, rows, some_rows, table};
 use crate::salvage::batch;
 use crate::sim::Sim;
 use jssdb_persist::{Error, Store, crc32c};
@@ -200,4 +200,103 @@ fn hostile_files_yield_valid_tables() {
     }
     println!("{damaged} damaged, {kept} with rows from the file");
     assert!(damaged > 1000 && kept > 300, "{damaged} {kept}");
+}
+
+/// Rows removed by the log are neither there nor lost, and replaced ones are intact.
+#[test]
+fn logged_changes_apply_to_what_is_left() {
+    let (disk, _) = large();
+    for seed in 0..12 {
+        let r = &mut Rng(seed);
+        let disk = disk.fork();
+        let mut s = disk.open().unwrap();
+        for _ in 0..1 + r.below(4) {
+            let t = s.database().table("t").unwrap();
+            if t.rows() < 10 {
+                break;
+            }
+            let gone = match r.below(3) {
+                // Many short ranges, a few long ones, or one.
+                0 => some_rows(r, t.rows()),
+                1 => {
+                    let mut ends: Vec<_> = (0..6).map(|_| r.below(t.rows())).collect();
+                    ends.sort_unstable();
+                    ends.dedup();
+                    ends.as_chunks::<2>().0.iter().map(|[a, b]| *a..*b).collect()
+                }
+                _ => vec![t.rows() - 2..t.rows()],
+            };
+            let n = r.below(4);
+            let new = batch(r, t, n);
+            s.replace_rows("t", &gone, &new).unwrap();
+        }
+        let whole = s.database().table("t").unwrap().clone();
+        drop(s);
+        let report = disk.check().unwrap().tables.pop().unwrap();
+        assert_eq!(report.rows + report.logged_rows - report.removed_rows, whole.rows() as u64);
+        let blocks: Vec<_> = (0..5).filter(|_| r.below(3) == 0).collect();
+        let (_, s) = broken(&disk, if blocks.is_empty() { &[1] } else { &blocks });
+        assert_eq!(s.damaged()[0].removed_rows, report.removed_rows);
+        let got = s.recover_table("t", &[]).unwrap();
+        assert_eq!(got.table.rows() as u64 + got.lost_rows(), whole.rows() as u64, "seed {seed}");
+        assert!(got.lost.windows(2).all(|w| w[0].end < w[1].start));
+        assert_eq!(content(&got.table), content(&without(&whole, &got.lost)), "seed {seed}");
+        // Per column as well.
+        for (c, (_, lost)) in got.columns.iter().enumerate() {
+            let one = |t: &Table| Table::new(select(t, c), vec![t.columns()[c].clone()]).unwrap();
+            let others: Vec<_> = ["i", "s", "d"].into_iter().enumerate().filter(|(i, _)| *i != c).map(|(_, n)| n).collect();
+            let alone = s.recover_table("t", &others).unwrap();
+            assert_eq!(alone.lost, *lost);
+            assert_eq!(content(&alone.table), content(&without(&one(&whole), lost)), "seed {seed}");
+        }
+    }
+}
+
+fn select(t: &Table, column: usize) -> Schema {
+    Schema::new(vec![t.schema().fields[column].clone()])
+}
+
+/// Small tables whose file is gone: exactly the rows of the log are left.
+#[test]
+fn random_logs_of_a_missing_file() {
+    for seed in 0..500 {
+        let r = &mut Rng(seed);
+        let disk = Sim::new(seed);
+        let mut s = disk.open().unwrap();
+        let t = table(r, 20);
+        let mut model = Database::default();
+        model.insert("a", t.clone());
+        // Which rows come from the log, as a table that sees the same changes.
+        let mark = |rows: usize, logged| {
+            Table::from_rows(vec![Field::new("m", DataType::Bool, false)], &vec![vec![Value::Bool(logged)]; rows]).unwrap()
+        };
+        let mut origin = mark(t.rows(), false);
+        s.create_table("a", t).unwrap();
+        for _ in 0..12 {
+            match op(r, &model, 6) {
+                o @ Op::Append("a", _) => {
+                    o.run(&mut s).unwrap();
+                    o.model(&mut model);
+                    let Op::Append(_, new) = o else { unreachable!() };
+                    origin.append(&mark(new.rows(), true)).unwrap();
+                }
+                o @ Op::ReplaceRows("a", ..) => {
+                    o.run(&mut s).unwrap();
+                    o.model(&mut model);
+                    let Op::ReplaceRows(_, gone, new) = o else { unreachable!() };
+                    origin.remove(&gone).unwrap();
+                    origin.append(&mark(new.rows(), true)).unwrap();
+                }
+                _ => {}
+            }
+        }
+        drop(s);
+        disk.put("table-2.dat", None);
+        let got = disk.open_salvage().unwrap().recover_table("a", &[]).unwrap();
+        let lost: Vec<u64> = got.lost.iter().cloned().flatten().collect();
+        let want = (0..origin.rows()).filter(|i| origin.columns()[0].get(*i) == Value::Bool(false));
+        assert_eq!(lost, want.map(|i| i as u64).collect::<Vec<_>>(), "seed {seed}");
+        let whole = model.table("a").unwrap();
+        assert_eq!(content(&got.table), content(&without(whole, &got.lost)), "seed {seed}");
+    }
 }

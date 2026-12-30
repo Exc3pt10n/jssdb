@@ -1,6 +1,6 @@
 //! Reading databases with a damaged manifest or log.
 
-use crate::data::{Rng, dump};
+use crate::data::{Rng, dump, some_rows};
 use crate::salvage::{batch, damaged_start};
 use crate::sim::{Fault, Sim};
 use jssdb_persist::{Error, Store, Survey, TableState};
@@ -72,7 +72,7 @@ fn the_copy_replaces_a_damaged_manifest() {
         assert_eq!(disk.state().steps, steps, "a refused opening wrote something");
         let (survey, new) = rescue(&disk);
         assert!(survey.manifest.is_some() && survey.log.damage.is_none() && survey.unknown.is_empty());
-        assert_eq!((survey.log.entries, &survey.log.lost[..], survey.log.sealed), (5, &[][..], true));
+        assert_eq!((survey.log.entries, &survey.log.lost[..], survey.log.sealed), (8, &[][..], true));
         assert!(new.open().is_err(), "the damaged table is still damaged");
         let s = new.open_salvage().unwrap();
         assert_eq!(dump(s.database()), dump(&model));
@@ -336,4 +336,73 @@ fn the_target_must_be_empty_and_the_source_a_database() {
     assert!(Store::copy_remains(&old, &new).is_err(), "the new directory is in use now");
     assert_ne!(want, dump(&Database::default()));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Entries that name rows by position are only used if no earlier one of their table is lost.
+#[test]
+fn changes_behind_a_lost_entry_are_reported_and_not_applied() {
+    let mut unusable = 0;
+    for seed in 0..400 {
+        let r = &mut Rng(seed);
+        let disk = Sim::new(seed);
+        let mut s = disk.open().unwrap();
+        for name in ["t", "u"] {
+            s.create_table(name, ints(&[0, 1, 2, 3, 4])).unwrap();
+        }
+        // What each entry did, and where it is.
+        let (mut done, mut at, mut fresh) = (Vec::new(), 32, 5);
+        for _ in 0..8 {
+            let name = r.pick(&["t", "u"]);
+            let gone = if r.below(3) == 0 { vec![] } else { some_rows(r, s.database().table(name).unwrap().rows()) };
+            let new: Vec<i64> = (fresh..fresh + 1 + r.below(3) as i64).collect();
+            fresh += new.len() as i64;
+            s.replace_rows(name, &gone, &ints(&new)).unwrap();
+            let end = 32 + s.log_bytes() as usize;
+            done.push((name, gone, new, at..end));
+            at = end;
+        }
+        drop(s);
+        let mut bad = disk.content(LOG);
+        let hit: Vec<bool> = done.iter().map(|_| r.below(4) == 0).collect();
+        for ((.., bytes), _) in done.iter().zip(&hit).filter(|(_, hit)| **hit) {
+            let at = bytes.start + r.below(bytes.len());
+            bad[at] ^= 1 << r.below(8);
+        }
+        disk.put(LOG, Some(bad));
+        // An unfinished entry at the end is no damage. Without the manifest there is a copy to make.
+        disk.put("MANIFEST", None);
+        let (survey, new) = rescue(&disk);
+        let mut want_unusable = Vec::new();
+        for name in ["t", "u"] {
+            let (mut want, mut complete, mut skipped) = (vec![0, 1, 2, 3, 4], true, 0);
+            for ((_, gone, new, _), hit) in done.iter().zip(&hit).filter(|((n, ..), _)| *n == name) {
+                if *hit || !gone.is_empty() && !complete {
+                    skipped += u64::from(!hit);
+                    complete = false;
+                    continue;
+                }
+                let mut i = 0..;
+                want.retain(|_| {
+                    let i = i.next().unwrap();
+                    !gone.iter().any(|g| g.contains(&i))
+                });
+                want.extend(new);
+            }
+            assert_eq!(values(&new, name), want, "seed {seed}");
+            let t = survey.tables.iter().find(|t| t.table == name).unwrap();
+            assert_eq!(t.rows + t.logged_rows - t.removed_rows, want.len() as u64, "seed {seed}");
+            if skipped > 0 {
+                want_unusable.push((name.to_string(), skipped));
+            }
+            unusable += skipped;
+        }
+        assert_eq!(survey.log.unusable, want_unusable, "seed {seed}");
+        // What was copied is a sound log, which can go on.
+        let mut s = new.open().unwrap();
+        s.replace_rows("t", std::slice::from_ref(&(0..1)), &ints(&[99])).unwrap();
+        let want = dump(s.database());
+        drop(s);
+        assert_eq!(dump(new.open().unwrap().database()), want);
+    }
+    assert!(unusable > 100, "{unusable}");
 }

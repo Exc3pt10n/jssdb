@@ -4,6 +4,7 @@ use jssdb_persist::{Result, Store};
 use jssdb_storage::{Column, ColumnData, Database, Table};
 use jssdb_types::{DataType, Field, Meaning, Value};
 use std::fmt::Write;
+use std::ops::Range;
 
 #[derive(Clone)]
 pub struct Rng(pub u64);
@@ -90,11 +91,21 @@ pub fn special_tables() -> Vec<(&'static str, Table)> {
 
 /// Everything about a database, down to float bits and representations.
 pub fn dump(db: &Database) -> String {
+    write_down(db, true)
+}
+
+/// Like `dump`, but without saying which text is encoded. Reading the log, all removed rows
+/// go at the end, so a text column may turn plain at another time than it did before.
+pub fn content(db: &Database) -> String {
+    write_down(db, false)
+}
+
+fn write_down(db: &Database, representation: bool) -> String {
     let mut s = String::new();
     for (name, t) in db.tables() {
         writeln!(s, "{name:?} {:?} {}", t.schema(), t.rows()).unwrap();
         for c in t.columns() {
-            let encoded = matches!(c.data(), ColumnData::Dictionary { .. });
+            let encoded = representation && matches!(c.data(), ColumnData::Dictionary { .. });
             writeln!(s, "{encoded} {:?} {:?} {:?}", c.stats(), c.zones(), c.validity()).unwrap();
             for r in 0..c.len() {
                 match c.get(r) {
@@ -122,7 +133,25 @@ pub enum Op {
     Replace(&'static str, Table),
     Drop(&'static str),
     Append(&'static str, Table),
+    ReplaceRows(&'static str, Vec<Range<usize>>, Table),
     Checkpoint,
+}
+
+/// Rows to remove: valid ranges, and at least one if there are rows.
+pub fn some_rows(r: &mut Rng, rows: usize) -> Vec<Range<usize>> {
+    let (mut out, mut at) = (Vec::new(), 0);
+    let step = r.pick(&[1, 2, 10]);
+    while at < rows {
+        let from = at + r.below(step);
+        at = from + 1 + r.below(step);
+        if at <= rows {
+            out.push(from..at);
+        }
+    }
+    if out.is_empty() && rows > 0 {
+        out.push(0..1);
+    }
+    out
 }
 
 /// A valid next operation for a database in state `db`.
@@ -136,8 +165,13 @@ pub fn op(r: &mut Rng, db: &Database, max_rows: usize) -> Op {
         (Some(t), _) => {
             let fields = t.schema().fields.clone();
             let n = r.below(max_rows + 1);
+            let n = if r.below(4) == 0 { 0 } else { n };
             let batch = Table::from_rows(fields.clone(), &rows(r, &fields, n)).unwrap();
-            Op::Append(name, if r.below(3) == 0 { encoded(&batch) } else { batch })
+            let batch = if r.below(3) == 0 { encoded(&batch) } else { batch };
+            match r.below(2) {
+                0 => Op::Append(name, batch),
+                _ => Op::ReplaceRows(name, some_rows(r, t.rows()), batch),
+            }
         }
     }
 }
@@ -149,6 +183,7 @@ impl Op {
             Op::Replace(n, t) => s.replace_table(n, t),
             Op::Drop(n) => s.drop_table(n),
             Op::Append(n, t) => s.append(n, &t),
+            Op::ReplaceRows(n, gone, t) => s.replace_rows(n, &gone, &t),
             Op::Checkpoint => s.checkpoint(),
         }
     }
@@ -157,6 +192,11 @@ impl Op {
             Op::Create(n, t) | Op::Replace(n, t) => db.insert(n, t),
             Op::Drop(n) => drop(db.remove(n)),
             Op::Append(n, t) => db.table_mut(n).unwrap().append(&t).unwrap(),
+            Op::ReplaceRows(n, gone, t) => {
+                let table = db.table_mut(n).unwrap();
+                table.remove(&gone).unwrap();
+                table.append(&t).unwrap();
+            }
             Op::Checkpoint => {}
         }
     }

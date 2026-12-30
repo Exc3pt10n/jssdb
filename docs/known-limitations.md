@@ -4,7 +4,9 @@
 - Types are bool, i64, f64, utf8, date, timestamp and decimal with up to 18 digits, whose sums and
   products must fit as well. No time zones, and months can only be added to constant dates.
 - Joins are inner joins. The [SQL subset](sql.md) is limited accordingly.
-- Tables can be created, appended to, replaced and dropped. No updates or deletes of rows.
+- `DELETE` and `UPDATE` change one table each and cannot look at others. Each statement
+  [rewrites the table in memory](storage-design.md#removing-rows), about 0.1 s for 10M rows of four columns, and logs updated
+  rows with all their columns. They suit occasional corrections, not many small changes. There is no `INSERT`, only appending.
 
 **Durability**
 - Not ACID, and no ACID property is claimed: there are no transactions across operations or
@@ -14,6 +16,9 @@
 - Damaged table files can be [set aside](storage-design.md#damaged-table-files) and their intact rows
   [recovered](storage-design.md#recovering-rows). One wrong byte costs all values in its 1 MiB block, and
   the recovered table carries no mark that rows are missing.
+- If a log entry is lost, later deletes and updates of the same table are
+  [lost as well](storage-design.md#recovering-a-database), and deleted rows are back.
+- Nothing makes a checkpoint by itself. Until one is made, the log grows and deleted rows stay on disk.
 - A damaged manifest or log keeps the database from being opened until what is left was
   [copied to a new directory](storage-design.md#recovering-a-database). That needs as much space again, and
   the new database carries no mark either. If the manifest and its copy are both damaged, nothing can

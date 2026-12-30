@@ -1,6 +1,6 @@
 //! Opening, using and repairing a database with damaged table files.
 
-use crate::data::{Op, Rng, dump, op, rows, table};
+use crate::data::{Op, Rng, content, dump, op, rows, some_rows, table};
 use crate::sim::Sim;
 use jssdb_persist::{Error, Store, TableReport, TableState};
 use jssdb_storage::{Database, Table};
@@ -54,9 +54,9 @@ impl Lost {
     }
 }
 
-fn facts(r: &TableReport) -> (&str, &str, u64, u64) {
+fn facts(r: &TableReport) -> (&str, &str, u64, u64, u64) {
     assert!(matches!(&r.state, TableState::Damaged(m) if !m.is_empty()));
-    (&r.table, &r.file, r.rows, r.logged_rows)
+    (&r.table, &r.file, r.rows, r.logged_rows, r.removed_rows)
 }
 
 pub fn batch(r: &mut Rng, t: &Table, n: usize) -> Table {
@@ -79,15 +79,21 @@ fn sample(r: &mut Rng) -> (Sim, Database, BTreeMap<String, TableReport>) {
         let t = batch(r, s.database().table(name).unwrap(), 2);
         s.append(name, &t).unwrap();
     }
+    // Each table loses a row of its file, and one gets a row in return.
+    for name in ["c", "a", "b"] {
+        let t = s.database().table(name).unwrap();
+        let (last, new) = (t.rows() - 1, batch(r, t, usize::from(name == "a")));
+        s.replace_rows(name, &[1..2, last..last + 1], &new).unwrap();
+    }
     let model = s.database().clone();
     drop(s);
     let check = disk.check().unwrap();
     assert!(check.is_intact());
-    assert_eq!(check.log.unwrap().replayed, 5);
+    assert_eq!(check.log.unwrap().replayed, 8);
     let reports: BTreeMap<_, _> = check.tables.into_iter().map(|t| (t.table.clone(), t)).collect();
     for (name, r) in &reports {
-        assert_eq!(r.logged_rows, if name == "c" { 2 } else { 4 });
-        assert_eq!(r.rows + r.logged_rows, model.table(name).unwrap().rows() as u64);
+        assert_eq!((r.logged_rows, r.removed_rows), ([5, 4, 2][name.as_bytes()[0] as usize - 97], 2));
+        assert_eq!(r.rows + r.logged_rows - r.removed_rows, model.table(name).unwrap().rows() as u64);
     }
     (disk, model, reports)
 }
@@ -134,10 +140,10 @@ pub fn history(r: &mut Rng, model: &Database, lost: &Lost, len: usize) -> Vec<Op
     while ops.len() < len {
         let next = if r.below(4) == 0 { Op::Checkpoint } else { op(r, &db, 8) };
         let name = match &next {
-            Op::Append(n, _) | Op::Replace(n, _) | Op::Drop(n) => *n,
+            Op::Append(n, _) | Op::ReplaceRows(n, ..) | Op::Replace(n, _) | Op::Drop(n) => *n,
             _ => "",
         };
-        if lost.0.contains_key(name) && (matches!(next, Op::Append(..)) || ops.len() < len / 2) {
+        if lost.0.contains_key(name) && (matches!(next, Op::Append(..) | Op::ReplaceRows(..)) || ops.len() < len / 2) {
             continue;
         }
         next.model(&mut db);
@@ -198,13 +204,13 @@ fn histories_with_damage_match_a_model() {
             op.model(&mut model);
             lost.after(&op);
             for s in [s, disk.open_salvage().unwrap()] {
-                assert_eq!(dump(s.database()), dump(&model), "{context}: {op:?}");
+                assert_eq!(content(s.database()), content(&model), "{context}: {op:?}");
                 lost.verify(&disk, &s, &context);
             }
             assert_eq!(disk.open().is_ok(), lost.0.is_empty(), "{context}");
         }
         lost.heal(&disk, &mut model);
-        assert_eq!(dump(disk.open().unwrap().database()), dump(&model), "{context}: healed");
+        assert_eq!(content(disk.open().unwrap().database()), content(&model), "{context}: healed");
     }
 }
 
@@ -222,6 +228,7 @@ fn a_damaged_table_can_only_be_replaced_or_dropped() {
             s.append(name, &one),
             s.append(name, &none),
             s.append_rows(name, &[]),
+            s.replace_rows(name, &some_rows(&mut r, one.rows()), &none),
         ] {
             assert!(matches!(&result, Err(Error::Rejected(m)) if m.contains("damaged")), "{result:?}");
         }
@@ -251,7 +258,7 @@ fn a_checkpoint_moves_logged_rows_of_damaged_tables() {
     assert!(s.log_bytes() > 0 && s.log_bytes() < all);
     drop(s);
     let s = disk.open_salvage().unwrap();
-    assert_eq!(s.recovery().replayed, 3, "two of a, one of b");
+    assert_eq!(s.recovery().replayed, 4, "three of a, one of b");
     assert!(s.recovery().sealed);
     lost.verify(&disk, &s, "after a checkpoint");
     drop(s);

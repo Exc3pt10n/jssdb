@@ -4,7 +4,8 @@ mod common;
 use common::{Rng, db, error};
 use jssdb_jqir::validate;
 use jssdb_sql::ErrorKind::{self, *};
-use jssdb_sql::{MAX_SQL_BYTES, compile};
+use jssdb_execution::{Backend, Limits, execute};
+use jssdb_sql::{MAX_SQL_BYTES, Statement, compile, compile_statement};
 
 fn check(kind: ErrorKind, cases: &[(&str, &str)]) {
     for (sql, part) in cases {
@@ -225,17 +226,22 @@ fn mutate(seed: u64, cases: usize) {
         "SELECT c.id, extract(year FROM d + INTERVAL 3 DAY) y FROM t c, u, e CROSS JOIN m AS q(k, v) WHERE (c.id = u.id AND n > 1 OR u.id = c.id AND k = 1) AND k = c.id AND d < DATE '1995-01-31' + INTERVAL '1' MONTH",
         "SELECT p * (1 - r), sum(CASE WHEN p > 0.05 THEN p ELSE 0 END) / sum(p), CAST(id AS DECIMAL(9,2)) FROM m WHERE r BETWEEN 0.06 - 0.01 AND 1 GROUP BY p, r, id HAVING avg(r) < 2e0",
     ];
+    let changes = [
+        "DELETE FROM t AS a WHERE a.id > 1 AND NOT b OR g LIKE 'a%' AND 10 / n > 2;",
+        "UPDATE m q SET p = q.p * 2, r = CASE WHEN id = 1 THEN NULL ELSE 0.5 END, id = id + 1 WHERE p BETWEEN 0 AND 20",
+        "UPDATE e SET d = ts, ts = '2013-07-02 10:00:00' WHERE extract(hour FROM ts) = 10",
+    ];
     let words = [
-        "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
+        "DELETE FROM", "UPDATE", "SET", "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
         "HAVING", "ORDER BY", "LIMIT", "OFFSET", "DISTINCT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
         "BETWEEN", "JOIN", "ON", "=", "<", "+", "-", "/", ".", "AS", "sum(", "avg(", "count(*)", "\"", "'",
         "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "INTERVAL 1 DAY", "extract(year FROM", "CROSS JOIN", ", u", "AS DECIMAL(9,1))", "p", "r", "m", ";",
     ];
     let d = db();
     let mut r = Rng(seed);
-    let mut accepted = 0;
+    let (mut accepted, mut changed) = (0, 0);
     for _ in 0..cases {
-        let mut s: String = r.pick(&seeds).to_string();
+        let mut s: String = if r.below(5) == 0 { r.pick(&changes) } else { r.pick(&seeds) }.to_string();
         for _ in 0..1 + r.below(3) {
             let cut = |r: &mut Rng, s: &str| {
                 let mut i = r.below(s.len() + 1);
@@ -270,8 +276,21 @@ fn mutate(seed: u64, cases: usize) {
                 s.push('S');
             }
         }
-        match compile(&s, &d) {
-            Ok(q) => {
+        match compile_statement(&s, &d) {
+            Ok(Statement::Change(c)) => {
+                changed += 1;
+                let t = d.table(&c.table).unwrap();
+                let run = |p: &_, d: &_| execute(p, d, Backend::Reference, Limits::default()).map(|r| r.rows);
+                match c.prepare(t, run) {
+                    Ok(r) => assert!(r.rows() <= t.rows() && (r.added.rows() == r.rows() || c.columns.is_empty()), "{s}"),
+                    Err(e @ (jssdb_types::Error::Validation(_) | jssdb_types::Error::Storage(_))) => {
+                        let m = e.to_string();
+                        assert!(["deeper", "nodes", "NULL in non-nullable"].iter().any(|p| m.contains(p)), "{s}\n{m}");
+                    }
+                    Err(_) => {}
+                }
+            }
+            Ok(Statement::Query(q)) => {
                 accepted += 1;
                 if let Err(e) = validate(q.plan, &d) {
                     let m = e.to_string();
@@ -281,6 +300,7 @@ fn mutate(seed: u64, cases: usize) {
             Err(e) => assert!(s.is_char_boundary(e.offset) && !e.to_string().is_empty()),
         }
     }
+    assert!(changed > cases / 400, "only {changed} changes compiled");
     assert!(accepted > cases / 100, "only {accepted} of {cases} compiled");
 }
 

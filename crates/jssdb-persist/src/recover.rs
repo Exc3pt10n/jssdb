@@ -9,8 +9,8 @@ use jssdb_storage::{Column, ColumnData, Dictionary, Table};
 use jssdb_types::{DataType, Field, Schema};
 use std::ops::Range;
 
-/// The intact rows of a damaged table. Rows are counted from 0 in their old
-/// order, first those of the file, then those of the log.
+/// The intact rows of a damaged table. Rows are counted from 0 as they were before the
+/// damage: those of the file and then those of the log, without the ones it removes.
 #[derive(Clone, Debug)]
 pub struct Recovered {
     /// The rows in which every chosen column is intact, in their old order.

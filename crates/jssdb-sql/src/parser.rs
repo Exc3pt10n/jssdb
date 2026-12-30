@@ -123,6 +123,42 @@ impl Kind {
     }
 }
 
+impl Ast {
+    /// Without operands.
+    pub fn leaf(pos: usize, kind: Kind) -> Ast {
+        Ast { kind, pos, has_aggregate: false, height: 1 }
+    }
+    /// `CAST(self AS ty)`.
+    pub fn cast(self, ty: Type) -> Ast {
+        let Ast { pos, has_aggregate, height, .. } = self;
+        Ast { pos, has_aggregate, height: height + 1, kind: Kind::Cast(self.into(), ty) }
+    }
+}
+
+pub fn for_each_column(a: &Ast, f: &mut dyn FnMut(Option<&str>, &str)) {
+    if let Kind::Column { table, name } = &a.kind {
+        f(table.as_deref(), name);
+    }
+    a.kind.children().into_iter().for_each(|c| for_each_column(c, f));
+}
+
+/// `DELETE FROM table` if `set` is empty, else `UPDATE table`.
+#[derive(Debug)]
+pub struct Edit {
+    pub table: String,
+    pub alias: Option<String>,
+    pub pos: usize,
+    /// Position and name of a column, and its new value.
+    pub set: Vec<(usize, String, Ast)>,
+    pub filter: Option<Ast>,
+}
+
+#[derive(Debug)]
+pub enum Statement {
+    Select(Select),
+    Edit(Edit),
+}
+
 struct Parser<'a> {
     sql: &'a str,
     tokens: Vec<Token>,
@@ -131,9 +167,16 @@ struct Parser<'a> {
     regexes: usize,
 }
 
-pub fn parse(sql: &str, tokens: Vec<Token>) -> Res<Select> {
+pub fn parse(sql: &str, tokens: Vec<Token>) -> Res<Statement> {
     let mut p = Parser { sql, tokens, at: 0, depth: 0, regexes: 0 };
-    let s = p.select()?;
+    let s = if p.word("DELETE") {
+        p.need_word("FROM")?;
+        Statement::Edit(p.edit(false)?)
+    } else if p.word("UPDATE") {
+        Statement::Edit(p.edit(true)?)
+    } else {
+        Statement::Select(p.select()?)
+    };
     p.sym(";");
     if *p.tok() != Tok::End {
         return p.unexpected("end of query");
@@ -232,6 +275,38 @@ impl Parser<'_> {
         let r = f(self);
         self.depth -= 1;
         r
+    }
+
+    /// What follows `DELETE FROM` or `UPDATE`.
+    fn edit(&mut self, update: bool) -> Res<Edit> {
+        let pos = self.pos();
+        let table = self.ident("a table name")?;
+        if matches!(self.tok(), Tok::Sym(".")) {
+            return unsupported(pos, "schema-qualified table names");
+        }
+        // Neither is reserved, but none of them is meant as an alias here.
+        let alias = if self.is_word("SET") || self.is_word("RETURNING") { None } else { self.alias()? };
+        let mut set = Vec::new();
+        if update {
+            self.need_word("SET")?;
+            loop {
+                let at = self.pos();
+                let name = self.ident("a column name")?;
+                self.need_sym("=")?;
+                set.push((at, name, self.expr()?));
+                if !self.sym(",") {
+                    break;
+                }
+            }
+        }
+        if let Some(w) = ["FROM", "RETURNING", "ORDER", "LIMIT"].into_iter().find(|w| self.is_word(w)) {
+            return unsupported(self.pos(), format!("{w} in {}", if update { "UPDATE" } else { "DELETE" }));
+        }
+        let filter = if self.word("WHERE") { Some(self.expr()?) } else { None };
+        if self.is_word("RETURNING") {
+            return unsupported(self.pos(), "RETURNING");
+        }
+        Ok(Edit { table, alias, pos, set, filter })
     }
 
     fn select(&mut self) -> Res<Select> {

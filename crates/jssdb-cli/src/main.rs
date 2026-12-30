@@ -8,6 +8,7 @@ use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with}
 use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
 use jssdb_persist::{Store, Survey, TableReport, TableState, count};
+use jssdb_sql::{Change, Statement};
 use jssdb_storage::{Database, Table, read_csv};
 use jssdb_types::Cancel;
 use learned::{LearnedFile, Saver};
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "\
 jssdb - JSSDB command line
 
-  jssdb sql      QUERY TABLES [RUN]       run a SQL query
+  jssdb sql      QUERY TABLES [RUN]       run a SQL query, or with --data also DELETE or UPDATE
   jssdb run      PLAN TABLES [RUN]        run a JQIR plan, text or binary
   jssdb validate PLAN TABLES              check a plan and show its output schema
   jssdb plan     QUERY TABLES             show the JQIR plan of a SQL query
@@ -198,7 +199,7 @@ impl Options {
         }
         let r = store.recovery();
         if r.discarded_bytes > 0 {
-            eprintln!("recovery removed {} bytes of an unfinished append", r.discarded_bytes);
+            eprintln!("recovery removed {} bytes of an unfinished change", r.discarded_bytes);
         }
         Ok(store)
     }
@@ -229,7 +230,10 @@ impl Options {
 }
 
 fn describe(t: &TableReport) -> String {
-    let logged = if t.logged_rows > 0 { format!(" and {} in the log", t.logged_rows) } else { String::new() };
+    let mut logged = if t.logged_rows > 0 { format!(" and {} in the log", t.logged_rows) } else { String::new() };
+    if t.removed_rows > 0 {
+        logged += &format!(", {} of these deleted or replaced", t.removed_rows);
+    }
     let state = match &t.state {
         TableState::Intact => "intact".into(),
         TableState::Damaged(m) => format!("DAMAGED: {m}"),
@@ -247,7 +251,7 @@ fn check_data(dir: &str) -> AnyResult<()> {
     check.tables.iter().for_each(|t| println!("{}", describe(t)));
     match &check.log {
         Ok(r) if r.discarded_bytes > 0 => {
-            println!("log: intact, but opening will remove {} bytes of an unfinished append", r.discarded_bytes);
+            println!("log: intact, but opening will remove {} bytes of an unfinished change", r.discarded_bytes);
         }
         Ok(_) => println!("log: intact"),
         Err(e) => println!("log: {e}"),
@@ -293,12 +297,16 @@ fn describe_survey(s: &Survey) {
     if !log.lost.is_empty() {
         let (n, places) = (count(&log.lost), row_list(&log.lost));
         match log.damage {
-            Some(_) => println!("  {n} bytes hold no intact entry: {places}; any table may have lost appended rows there"),
-            None => println!("  {n} bytes of an unfinished append are left out"),
+            Some(_) => println!("  {n} bytes hold no intact entry: {places}; any table may have lost appended rows or other changes there"),
+            None => println!("  {n} bytes of an unfinished change are left out"),
         }
     }
+    for (table, n) in &log.unusable {
+        println!("  {table}: {n} deletes or updates cannot be applied, because an earlier change of the table is lost;");
+        println!("  the rows they deleted are back, and those they updated have their old values");
+    }
     if !log.sealed {
-        println!("  the log has no intact end mark, so appended rows may also be missing at its end");
+        println!("  the log has no intact end mark, so changes may also be missing at its end");
     }
 }
 
@@ -414,6 +422,35 @@ fn run_plan(o: &Options, v: &ValidatedPlan, db: &Database) -> AnyResult<QueryRes
     Ok(r)
 }
 
+/// Run a DELETE or UPDATE. The time limit holds for finding the rows, not for storing them.
+fn change_rows(o: &Options, c: &Change, store: &mut Store) -> AnyResult<()> {
+    let threads = |v: VectorOptions| o.threads.map_or(v, |t| v.with_threads(t));
+    let backend = match o.backend.as_deref().unwrap_or("vectorized") {
+        // The other backends only run aggregations, so there is nothing to choose.
+        "vectorized" | "auto" => Backend::Vectorized(threads(VectorOptions::default())),
+        "portable" => Backend::Vectorized(threads(VectorOptions::portable())),
+        "reference" => Backend::Reference,
+        b => return Err(format!("DELETE and UPDATE do not run on backend '{b}'").into()),
+    };
+    let (start, cancel) = (Instant::now(), o.cancel());
+    let table = store.database().table(&c.table).ok_or("table vanished")?;
+    let new = c.prepare(table, |plan, db| -> AnyResult<_> {
+        let r = execute_with(plan, db, backend, o.limits(), &cancel)?;
+        if o.check && !r.same_as(&execute_with(plan, db, Backend::Reference, o.limits(), &cancel)?) {
+            return Err("result differs from the reference backend, so nothing was changed".into());
+        }
+        Ok(r.rows)
+    })?;
+    let found = start.elapsed();
+    store.replace_rows(&c.table, &new.removed, &new.added)?;
+    if o.time {
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        eprintln!("{:.3} ms to find the rows, {:.3} ms to store the change", ms(found), ms(start.elapsed() - found));
+    }
+    println!("{}: {} rows {}", c.table, new.rows(), if c.columns.is_empty() { "deleted" } else { "updated" });
+    Ok(())
+}
+
 fn serve(o: &Options, db: Database) -> AnyResult<()> {
     let mut options = jssdb_server::Options::default();
     if o.timeout.is_some() {
@@ -527,8 +564,21 @@ fn run(args: Vec<String>) -> AnyResult<()> {
         }
         "sql" => {
             let mut o = options(rest)?;
-            let db = o.load()?;
-            let q = compile(o.positional.first(), &db)?;
+            let sql = o.positional.first().ok_or("missing QUERY")?.clone();
+            let db = match &o.data {
+                None => o.load()?,
+                Some(_) => {
+                    let mut store = o.store(false)?;
+                    if let Statement::Change(c) = jssdb_sql::compile_statement(&sql, store.database())? {
+                        return change_rows(&o, &c, &mut store);
+                    }
+                    // Copied, so that the lock is released.
+                    store.database().clone()
+                }
+            };
+            let Statement::Query(q) = jssdb_sql::compile_statement(&sql, &db)? else {
+                return Err("DELETE and UPDATE need --data DIR, because tables from --table are not stored".into());
+            };
             let mut r = run_plan(&o, &validate(q.plan.clone(), &db)?, &db)?;
             q.strip_hidden(&mut r.schema, &mut r.rows);
             show(&r);

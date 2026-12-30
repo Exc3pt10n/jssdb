@@ -1,7 +1,7 @@
 //! Every write, sync, rename and removal fails once in every way, and recovery
 //! must yield the acknowledged operations, or those and the interrupted one.
 
-use crate::data::{Op, Rng, dump, op};
+use crate::data::{Op, Rng, content, op};
 use crate::salvage::Lost;
 use crate::sim::{Fault, Sim};
 use jssdb_persist::{Error, Store};
@@ -83,19 +83,19 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
     let mut i = 0;
     while i < ops.len() {
         let result = ops[i].run(&mut store);
-        let before = dump(&model);
+        let before = content(&model);
         if result.is_ok() {
             ops[i].model(&mut model);
             lost.after(&ops[i]);
             lost.verify(&disk, &store, &context);
             // Every acknowledged operation is in the copy of the manifest.
-            assert_eq!(dump(without_manifest(&disk).unwrap().database()), dump(&model), "{context}");
+            assert_eq!(content(without_manifest(&disk).unwrap().database()), content(&model), "{context}");
             i += 1;
             continue;
         }
         assert!(!hit && matches!(result, Err(Error::Io(_))), "{context}: {result:?}");
         hit = true;
-        assert_eq!(dump(store.database()), before, "{context}: reads after a failed write");
+        assert_eq!(content(store.database()), before, "{context}: reads after a failed write");
         assert_eq!(store.checkpoint(), Err(Error::Failed), "{context}");
         assert_eq!(ops[i].run(&mut store), Err(Error::Failed), "{context}");
         lost.verify(&disk, &store, &context);
@@ -106,12 +106,12 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
         // Should the manifest be lost right after the fault, too, then the copy
         // has one of the two states, or is itself incomplete and refused.
         if let Some(s) = without_manifest(&disk) {
-            let got = dump(s.database());
-            assert!(got == before || got == dump(&after), "{context}: the copy after a fault");
+            let got = content(s.database());
+            assert!(got == before || got == content(&after), "{context}: the copy after a fault");
         }
         store = reopen(&disk, &mut r, kind);
-        let got = dump(store.database());
-        if got == dump(&after) && lost.is_settled(&ops[i], &store) {
+        let got = content(store.database());
+        if got == content(&after) && lost.is_settled(&ops[i], &store) {
             model = after;
             lost.after(&ops[i]);
             i += 1;
@@ -130,7 +130,7 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
     lost.verify(&disk, &disk.open_salvage().unwrap(), &context);
     lost.heal(&disk, &mut model);
     let store = disk.open().unwrap_or_else(|e| panic!("{context}: {e}"));
-    assert_eq!(dump(store.database()), dump(&model), "{context}: at the end");
+    assert_eq!(content(store.database()), content(&model), "{context}: at the end");
     assert_eq!(store.recovery().discarded_bytes, 0, "{context}");
     drop(store);
     // The log, the manifest, its copy and one file per table: nothing else is left over.
