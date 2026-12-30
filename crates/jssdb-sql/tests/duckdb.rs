@@ -4,8 +4,9 @@
 //! no integer division, no integer errors, exactly summable floats, total orders.
 
 mod common;
-use common::{Rng, assert_agree, changed, duckdb, run, table_rows};
+use common::{Rng, assert_agree, changed, defined, duckdb, run, table_rows};
 use jssdb_execution::QueryResult;
+use jssdb_sql::Defined;
 use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType::*, Field, Meaning, Value};
 
@@ -639,6 +640,23 @@ fn random_changes() {
 #[test]
 fn random_inserts() {
     compare_changes(0x1A5E_27D3, |g| g.insert());
+}
+
+#[test]
+fn random_new_tables() {
+    let mut r = Rng(0x7AB1_E5CD);
+    let (db, script) = setup(&mut r);
+    let queries: Vec<_> = (0..500).map(|i| {
+        let mut g = Gen { r: &mut r, tables: vec![] };
+        format!("CREATE TABLE new AS {}", if i % 4 == 0 { g.union() } else { g.query() })
+    }).collect();
+    let in_duckdb = |c: &String| format!("BEGIN;\n{c};\nSELECT * FROM new;\nROLLBACK");
+    let Some(theirs) = duckdb(script, &queries.iter().map(in_duckdb).collect::<Vec<_>>()) else { return };
+    for (sql, theirs) in queries.iter().zip(theirs) {
+        let Defined::Created(t) = defined(&db, sql).unwrap_or_else(|e| panic!("{sql}\n{e}")).1 else { panic!("{sql}") };
+        assert_agree(sql, &QueryResult { schema: t.schema().clone(), rows: table_rows(&t), ordered: false }, &theirs);
+    }
+    println!("{} new tables agree with DuckDB", queries.len());
 }
 
 fn compare_changes(seed: u64, change: fn(&mut Gen) -> String) {

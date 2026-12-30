@@ -452,6 +452,10 @@ pub fn compute(p: &Project, db: &Database, anew: bool) -> Result<Vec<Change>, St
 /// Store what was computed for the present content of `store`: everything or, after an error, nothing.
 pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
     let failed = |e: jssdb_persist::Error| format!("nicht gespeichert: {e}");
+    // It would be taken for a table that does not exist yet, and what it held would be lost.
+    if let Some(d) = store.damaged().first() {
+        return Err(format!("nicht gespeichert: die Tabelle '{}' ist beschädigt, siehe 'jssdb verify' und 'jssdb recover'", d.table));
+    }
     if changes.iter().any(|c| matches!(c.what, What::All(_))) {
         let mut db = Database::default();
         for c in changes.iter().filter(|c| !matches!(c.what, What::Nothing)) {
@@ -462,8 +466,8 @@ pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
         }
         db.encode_text();
         let names: Vec<_> = db.tables().map(|(n, _)| n.to_string()).collect();
-        let tables = names.into_iter().filter_map(|n| db.remove(&n).map(|t| (n, t))).collect();
-        store.put_tables(tables).map_err(failed)?;
+        let tables = names.into_iter().filter_map(|n| db.remove(&n).map(|t| (n, Some(t)))).collect();
+        store.switch_tables(tables).map_err(failed)?;
     } else {
         let part = |c: Change| match c.what {
             What::Part(removed, added) => Some(jssdb_persist::Change { table: c.table, removed, added }),

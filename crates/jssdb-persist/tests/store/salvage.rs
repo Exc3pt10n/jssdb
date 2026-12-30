@@ -23,12 +23,10 @@ pub struct Lost(BTreeMap<String, LostTable>);
 impl Lost {
     /// Whether the operation replaces or drops a damaged table.
     pub fn concerns(&self, op: &Op) -> bool {
-        matches!(op, Op::Replace(n, _) | Op::Drop(n) if self.0.contains_key(*n))
+        settles(op).iter().any(|n| self.0.contains_key(*n))
     }
     pub fn after(&mut self, op: &Op) {
-        if let Op::Replace(n, _) | Op::Drop(n) = op {
-            self.0.remove(*n);
-        }
+        settles(op).iter().for_each(|n| drop(self.0.remove(*n)));
     }
     /// Whether an interrupted operation has done to damaged tables what it should.
     pub fn is_settled(&self, op: &Op, s: &Store) -> bool {
@@ -51,6 +49,15 @@ impl Lost {
             disk.put(&l.report.file, Some(l.good.clone()));
             model.insert(name, l.content.clone());
         }
+    }
+}
+
+/// The tables that an operation replaces or drops.
+fn settles(op: &Op) -> Vec<&'static str> {
+    match op {
+        Op::Replace(n, _) | Op::Drop(n) => vec![*n],
+        Op::Switch(changes) => changes.iter().map(|(n, _)| *n).collect(),
+        _ => vec![],
     }
 }
 
@@ -140,18 +147,13 @@ pub fn history(r: &mut Rng, model: &Database, lost: &Lost, len: usize) -> Vec<Op
     let mut ops = Vec::new();
     while ops.len() < len {
         let next = if r.below(4) == 0 { Op::Checkpoint } else { op(r, &db, 8) };
-        let name = match &next {
-            Op::Append(n, _) | Op::ReplaceRows(n, ..) | Op::Replace(n, _) | Op::Drop(n) => *n,
-            _ => "",
-        };
         let concerned = |(n, ..): &(&str, _, _)| lost.0.contains_key(*n);
-        if matches!(&next, Op::Commit(changes) if changes.iter().any(concerned)) {
-            continue;
-        }
-        if matches!(&next, Op::Put(tables) if tables.iter().any(|(n, _)| lost.0.contains_key(*n))) {
-            continue;
-        }
-        if lost.0.contains_key(name) && (matches!(next, Op::Append(..) | Op::ReplaceRows(..)) || ops.len() < len / 2) {
+        let changes_lost = match &next {
+            Op::Append(n, _) | Op::ReplaceRows(n, ..) => lost.0.contains_key(*n),
+            Op::Commit(changes) => changes.iter().any(concerned),
+            _ => false,
+        };
+        if changes_lost || lost.concerns(&next) && ops.len() < len / 2 {
             continue;
         }
         next.model(&mut db);

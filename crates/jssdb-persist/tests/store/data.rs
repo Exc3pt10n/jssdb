@@ -134,10 +134,10 @@ pub enum Op {
     Drop(&'static str),
     Append(&'static str, Table),
     ReplaceRows(&'static str, Vec<Range<usize>>, Table),
+    /// Several tables at once.
+    Switch(Vec<(&'static str, Option<Table>)>),
     /// Changes of several tables at once.
     Commit(Vec<(&'static str, Vec<Range<usize>>, Table)>),
-    /// New content for several tables at once, some of them new.
-    Put(Vec<(&'static str, Table)>),
     Checkpoint,
 }
 
@@ -163,7 +163,17 @@ pub fn op(r: &mut Rng, db: &Database, max_rows: usize) -> Op {
     let name = r.pick(&["a", "b", "c"]);
     match (db.table(name), r.below(10)) {
         (_, 0) => Op::Checkpoint,
-        (_, 5) => Op::Put(["b", "c", "a"][r.below(2)..].iter().map(|n| (*n, table(r, max_rows))).collect()),
+        (_, 5) => {
+            let mut changes = Vec::new();
+            for name in ["a", "b", "c"] {
+                match r.below(4) {
+                    0 => {}
+                    1 if db.table(name).is_some() => changes.push((name, None)),
+                    _ => changes.push((name, Some(table(r, max_rows)))),
+                }
+            }
+            Op::Switch(changes)
+        }
         (Some(_), 3 | 4) => {
             let tables = ["c", "a", "b"].into_iter().filter_map(|n| Some((n, db.table(n)?)));
             let change = |(n, t): (_, &Table)| {
@@ -199,11 +209,11 @@ impl Op {
             Op::Drop(n) => s.drop_table(n),
             Op::Append(n, t) => s.append(n, &t),
             Op::ReplaceRows(n, gone, t) => s.replace_rows(n, &gone, &t),
+            Op::Switch(c) => s.switch_tables(c.into_iter().map(|(n, t)| (n.into(), t)).collect()),
             Op::Commit(changes) => {
                 let change = |(n, removed, added): (&str, _, _)| Change { table: n.into(), removed, added };
                 s.commit(&changes.into_iter().map(change).collect::<Vec<_>>())
             }
-            Op::Put(tables) => s.put_tables(tables.into_iter().map(|(n, t)| (n.to_string(), t)).collect()),
             Op::Checkpoint => s.checkpoint(),
         }
     }
@@ -220,7 +230,10 @@ impl Op {
                 table.remove(&gone).unwrap();
                 table.append(&t).unwrap();
             }
-            Op::Put(tables) => tables.into_iter().for_each(|(n, t)| db.insert(n, t)),
+            Op::Switch(changes) => changes.into_iter().for_each(|(n, t)| match t {
+                Some(t) => db.insert(n, t),
+                None => drop(db.remove(n)),
+            }),
             Op::Checkpoint => {}
         }
     }
