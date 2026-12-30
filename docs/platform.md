@@ -239,7 +239,7 @@ jssdb app wiederherstellen E:/sicherungen/verkauf-2027-01-31-020000 verkauf
 A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
 
 - **While the platform runs,** `sichern` cannot open the database; use `--sicherungen`. The first backup is made at the start unless the last one is less than a day old. People go on working meanwhile. After a failure it is tried again every hour, and those who may load see the error on the page.
-- **The last 14 stay.** Older ones are deleted, but only folders with the name of a backup of this project and the file `sicherung.txt` in them.
+- **The last 14 stay.** Older ones are deleted, but only folders named like a backup of this project whose `sicherung.txt` contains its full path. So projects of the same name can share a folder. After a project has moved, its older backups are neither counted nor deleted.
 - **Put them on another disk or computer.** They contain all data and the hashed passwords, unencrypted, so not everybody should be able to read that folder.
 - **Not included** are the `.git` folder and files that the model or the certificate need from outside the project.
 

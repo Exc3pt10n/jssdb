@@ -360,6 +360,9 @@ fn the_browser_is_served_and_other_pages_are_not() {
     assert!(ask("POST", "/api/ausfuehren", &ours, "").contains("meinst du 'menge'"));
     f.change("p/berichte/absatz_bericht.yaml", "[mege, umsatz]", "[menge]");
     f.change("p/tabellen/absatz.yaml", "menge: {typ: \"ganzzahl\"", "menge: {typ: \"ganzzahl\", einheit: Stück");
+    // Not in the view, so its unit is not the one to show.
+    f.write("p/tabellen/a.yaml", "tabelle: a\nart: bewegungen\nmerkmale: [region]\nkennzahlen:\n  menge: {typ: ganzzahl, einheit: Kilo}\naus: umrechnungen/a.sql\n");
+    f.write("p/umrechnungen/a.sql", "SELECT region, menge FROM absatz_roh");
     assert!(ask("POST", "/api/ausfuehren", &ours, "").contains("200 OK"));
     assert!(ask("GET", "/api/bericht?name=absatz_bericht", &host, "").contains(r#""kennzahlen":["menge (Stück)"]"#));
 }
@@ -727,6 +730,30 @@ fn values_of_roles_are_only_values() {
     assert!(report(&p, "summe", &reach, store.database()).unwrap().lines.is_empty());
 }
 
+/// Users that came after the start count as much as those before it.
+#[test]
+fn a_door_once_closed_stays_closed() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let root = f.0.join("p");
+    let (store, project) = (Store::open(root.join("datenbank")).unwrap(), Project::read(&root).unwrap().0);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, project, store, Options::default()));
+    let status = || {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET /api/app HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer[9..12].to_string()
+    };
+    assert_eq!(status(), "200");
+    f.ok(&["nutzer", "@p", "chef", "--rollen", "alles"]);
+    assert_eq!(status(), "401");
+    fs::remove_file(f.0.join("p/zugang/nutzer.yaml")).unwrap();
+    assert_eq!(status(), "401");
+}
+
 #[test]
 fn users_sign_in_and_get_what_their_roles_allow() {
     let f = with_roles();
@@ -929,10 +956,14 @@ fn a_backup_becomes_a_project_again() {
 fn the_running_platform_makes_backups_and_keeps_some() {
     let f = with_roles();
     f.ok(&["ausfuehren", "@p"]);
+    let mark = |project: &str| format!("Projekt: {}\n", f.0.canonicalize().unwrap().join(project).display());
     for i in 10..30 {
-        f.write(&format!("s/p-2026-01-{i}-000000/sicherung.txt"), "alt");
+        f.write(&format!("s/p-2026-01-{i}-000000/sicherung.txt"), mark("p"));
     }
-    // Neither of these is one of its backups.
+    // Another project of the same name uses the same folder. Its backups do not replace this one's.
+    f.write("s/p-2026-01-02-000000/sicherung.txt", mark("anderswo/p"));
+    f.write("s/p-2999-01-01-000000/sicherung.txt", mark("anderswo/p"));
+    // Neither of these is a backup of this project.
     f.write("s/p-2026-01-01-000000/wichtig.txt", "x");
     f.write("s/p-alt-2026-01-01-000000/sicherung.txt", "x");
     let root = f.0.join("p");
@@ -947,13 +978,41 @@ fn the_running_platform_makes_backups_and_keeps_some() {
         n
     };
     let begin = std::time::Instant::now();
-    while names().len() != 16 {
+    while names().len() != 18 {
         assert!(begin.elapsed().as_secs() < 60, "{:?}", names());
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let names = names();
-    assert!(names[0] == "p-2026-01-01-000000" && names[1] == "p-2026-01-17-000000" && names[15].starts_with("p-alt"), "{names:?}");
-    assert!(Store::check(into.join(&names[14]).join("datenbank")).unwrap().is_intact());
+    assert!(names[..3] == ["p-2026-01-01-000000", "p-2026-01-02-000000", "p-2026-01-17-000000"] && names[16] == "p-2999-01-01-000000" && names[17].starts_with("p-alt"), "{names:?}");
+    assert!(Store::check(into.join(&names[15]).join("datenbank")).unwrap().is_intact());
+}
+
+/// Another table may call a column like a `Kennzahl` and store it in another way.
+#[test]
+fn only_the_tables_of_a_view_decide_about_its_types() {
+    for (other, value) in [("dezimal(15,4)", "12,5000"), ("text", "zwölf")] {
+        let f = Folder::new("types");
+        f.write("p/daten/a.csv", format!("region;umsatz;stand\nNord;{value};12,50\n"));
+        f.write("p/tabellen/a_roh.yaml", format!(
+            "tabelle: a_roh\nart: rohdaten\ndatei: daten/a.csv\ntrennzeichen: \";\"\ndezimalzeichen: \",\"\nfelder:\n  \
+             region: text\n  umsatz: {other}\n  stand: dezimal(15,2)\n"));
+        f.write("p/merkmale/region.yaml", "merkmal: region\ntyp: text\n");
+        f.write("p/tabellen/verkauf.yaml", "tabelle: verkauf\nart: bewegungen\nmerkmale: [region]\nkennzahlen:\n  umsatz: dezimal(15,2)\naus: umrechnungen/verkauf.sql\n");
+        f.write("p/umrechnungen/verkauf.sql", "SELECT region, stand AS umsatz FROM a_roh");
+        f.write("p/tabellen/personal.yaml", "tabelle: personal\nart: bewegungen\nmerkmale: [region]\nkennzahlen:\n  koepfe: ganzzahl\naus: umrechnungen/personal.sql\n");
+        f.write("p/umrechnungen/personal.sql", "SELECT region, 3 AS koepfe FROM a_roh");
+        f.write("p/sichten/alles.yaml", "sicht: alles\nvereint: [verkauf, personal]\n");
+        f.write("p/berichte/b.yaml", "bericht: b\nsicht: alles\nzeilen: region\nkennzahlen: [umsatz, koepfe]\n");
+        f.write("p/planungen/plan.yaml", "planung: plan\nbasis: alles\nmerkmale: region\nkennzahl: umsatz\nversionen: v1\n");
+        f.ok(&["ausfuehren", "@p"]);
+        let p = Project::read(&f.0.join("p")).unwrap().0;
+        let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+        jssdb_platform::copy_actual(&p, "plan", "v1", "ich", &mut store).unwrap();
+        let m = mask(&p, "plan", "v1", &actual(&p, "plan", store.database()).unwrap(), &Reach::All, store.database()).unwrap();
+        assert_eq!((m.totals.1.actual, m.totals.1.plan), (Some(1250), Some(1250)));
+        drop(store);
+        assert_eq!(f.ok(&["bericht", "@p", "b"]), "region  umsatz  koepfe\nNord     12,50       3\n");
+    }
 }
 
 #[test]

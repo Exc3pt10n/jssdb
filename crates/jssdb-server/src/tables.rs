@@ -147,6 +147,8 @@ impl Writer {
         if let Err(e) = done.unwrap_or_else(|_| Err(Error::Io("the checkpoint crashed".into()))) {
             self.retry_at.store(store.log_bytes().saturating_mul(2), Ordering::Relaxed);
             (self.checkpoint_failed)(&e);
+        } else {
+            self.retry_at.store(0, Ordering::Relaxed);
         }
     }
 }

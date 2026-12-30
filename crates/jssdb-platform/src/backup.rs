@@ -101,6 +101,13 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir(path)
 }
 
+/// The line of `MARK` that says whose backup it is. The name of a folder is not enough: there may
+/// be a `test/sales` and a `live/sales`.
+fn origin(project: &Path) -> Result<String, String> {
+    let path = project.canonicalize().map_err(|e| failed(project, &e))?;
+    Ok(format!("Projekt: {}", path.display()))
+}
+
 /// The project's name, as the beginning of the names of its backups.
 fn name(project: &Path) -> Result<String, String> {
     let path = project.canonicalize().map_err(|e| failed(project, &e))?;
@@ -112,14 +119,14 @@ pub fn back_up(project: &Path, db: &Database, into: &Path) -> Result<PathBuf, St
     let time = Timestamp::from_microsecond(now()).map_err(|e| e.to_string())?.to_zoned_datetime(TimeZone::UTC);
     let name = name(project)?;
     let to = into.join(format!("{name}-{}", time.strftime("%Y-%m-%d-%H%M%S")));
-    let mark = format!("Sicherung von {name}\n{} UTC\nZurückholen: jssdb app wiederherstellen DIESER_ORDNER NEUER_ORDNER\n", time.strftime("%Y-%m-%d %H:%M:%S"));
+    let mark = format!("Sicherung von {name}\n{}\n{} UTC\nZurückholen: jssdb app wiederherstellen DIESER_ORDNER NEUER_ORDNER\n", origin(project)?, time.strftime("%Y-%m-%d %H:%M:%S"));
     copy(project, db, Some(&mark), &to)?;
     Ok(to)
 }
 
 /// Finished backups of the project, the oldest first.
 pub fn backups(project: &Path, into: &Path) -> Result<Vec<PathBuf>, String> {
-    let name = name(project)?;
+    let (name, origin) = (name(project)?, origin(project)?);
     let entries = match fs::read_dir(into) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         entries => entries.map_err(|e| failed(into, &e))?,
@@ -127,7 +134,7 @@ pub fn backups(project: &Path, into: &Path) -> Result<Vec<PathBuf>, String> {
     let is_time = |s: &str| s.len() == 17 && s.bytes().enumerate().all(|(i, b)| if [4, 7, 10].contains(&i) { b == b'-' } else { b.is_ascii_digit() });
     let mut found: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).filter(|p| {
         let own = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&name)?.strip_prefix('-'));
-        own.is_some_and(is_time) && p.join(MARK).is_file()
+        own.is_some_and(is_time) && fs::read_to_string(p.join(MARK)).is_ok_and(|t| t.lines().any(|l| l == origin))
     }).collect();
     found.sort();
     Ok(found)
