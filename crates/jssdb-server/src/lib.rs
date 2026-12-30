@@ -31,6 +31,10 @@ pub struct Options {
     /// Queries executed at once, at least one. Others wait in order of arrival, and the
     /// wait counts towards `query_timeout`.
     pub max_running: usize,
+    /// A query that has waited this long, or arrives when no query got a turn for this long,
+    /// is tried beside the running ones: one at a time, each once, and for at most this long.
+    /// One that does not finish starts again at its regular turn. Zero: no trials.
+    pub short_query: Duration,
     /// Time in which a whole request must arrive, counted from the previous
     /// response. It therefore also limits how long a connection may be idle.
     pub read_timeout: Duration,
@@ -50,6 +54,7 @@ impl Default for Options {
             max_request_bytes: MAX_TEXT_BYTES,
             max_connections: 32,
             max_running: 8,
+            short_query: Duration::from_millis(100),
             read_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
             query_timeout: Some(Duration::from_secs(300)),
@@ -76,7 +81,8 @@ pub fn serve(listener: TcpListener, db: Arc<Database>, options: Options) -> io::
 /// Executes a plan, from several threads at once. The number tells how many queries are
 /// running, this one included, so that they can share the processor. It should return an error soon after
 /// the token fires. One that ignores the token still works, but then neither the time
-/// limit nor a shutdown nor a client that leaves can stop a query.
+/// limit nor a shutdown nor a client that leaves can stop a query. It may be called twice for one
+/// query, see `Options::short_query`.
 pub type Runner =
     Box<dyn Fn(&ValidatedPlan, &Database, usize, &Cancel) -> jssdb_types::Result<QueryResult> + Send + Sync>;
 
@@ -98,7 +104,7 @@ pub fn serve_with(
         options,
         stopping: AtomicBool::new(false),
         running: Running::default(),
-        gate: Gate::new(options.max_running),
+        gate: Gate::new(options.max_running).with_trials(options.short_query),
         connections: Mutex::new(0),
         closed: Condvar::new(),
     });
@@ -319,11 +325,8 @@ fn answer(shared: &Shared, socket: &Arc<TcpStream>, language: Language, text: &[
         Language::Jqir => (jssdb_jqir::parse(text).map_err(bad_plan)?, None),
     };
     let plan = validate(plan, db).map_err(bad_plan)?;
-    let run = || {
-        let pass = shared.gate.enter(&limited)?;
-        (shared.run)(&plan, db, pass.running, &limited)
-    };
-    let mut r = run().map_err(|e| match e {
+    let run = shared.gate.run(&limited, |running, token| (shared.run)(&plan, db, running, token));
+    let mut r = run.map_err(|e| match e {
         Error::DeadlineExceeded => Failure::new("timeout", e.to_string()),
         Error::Cancelled if shared.stopping() => Failure::new("shutdown", "the server is shutting down"),
         Error::Cancelled => Failure::new("cancelled", "the client closed its side of the connection"),
