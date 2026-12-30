@@ -17,6 +17,7 @@ A relation is an unordered bag of rows with uniquely named, typed columns. Only
 | Join | `(join ((LEFT RIGHT) ...) NODE NODE)`: inner equi-join, left columns first |
 | Other joins | `(left-join ((LEFT RIGHT) ...) CONDITION NODE NODE)`, and the same with `semi-join` and `anti-join` |
 | Union | `(union NODE NODE ...)`: all rows of two or more inputs with equal column types; names come from the first |
+| Window | `(window (PARTITION ...) ((0 desc nulls-last) ...) (("n" row-number) ("s" sum 2) ("l" lag 2 1)) NODE)`: the input columns, then one per function |
 | Sort | `(sort ((0 desc nulls-last) ...) NODE)` |
 | Limit | `(limit 10 (sort ...))`, or `(limit 10 5 (sort ...))` to skip 5 rows first: only directly above a sort |
 
@@ -24,6 +25,12 @@ A left join adds the left rows without a match, with NULL in the right columns. 
 left rows with a match, once each, and an anti join those without; both have only the left columns. The
 condition may be left out. It refers to the left and then the right columns and is evaluated for all pairs
 with equal keys, so an error in it counts even if another pair matches.
+
+A window splits its input into partitions of rows that agree in the given columns, NULLs being equal, and sorts each by
+the keys, with ties broken as below. Rows with equal keys are peers. The functions are `row-number`, `rank`,
+`dense-rank`, `(lag COLUMN ROWS)`, `(lead COLUMN ROWS)`, and the aggregates over a column or, for `count`, over nothing.
+An aggregate covers the partition up to the last peer of the row, or with `running-` before its name up to the row
+itself. Without keys all rows of a partition are peers. An i64 sum is an error if the value of any row overflows.
 
 Sort ties are broken by all columns in ascending order, NULL last. `limit` therefore
 returns the same rows whatever the physical order.

@@ -73,6 +73,8 @@ fn what_is_refused() {
         ("DELETE FROM t USING u WHERE t.id = u.id", Unsupported, "USING"),
         ("DELETE FROM t WHERE id IN (SELECT id FROM u)", Unsupported, "subqueries in DELETE and UPDATE"),
         ("DELETE FROM t WHERE b OR id = (SELECT max(id) FROM t)", Unsupported, "subqueries in DELETE and UPDATE"),
+        ("UPDATE t SET n = row_number() OVER (ORDER BY id)", Semantic, "window functions are not allowed in DELETE and UPDATE"),
+        ("DELETE FROM t WHERE count(*) OVER () > 1", Semantic, "window functions are not allowed in DELETE and UPDATE"),
         ("UPDATE t SET n = 1 + (SELECT max(id) FROM u)", Unsupported, "subqueries in DELETE and UPDATE"),
         ("WITH a AS (SELECT id FROM t) DELETE FROM t", Syntax, "expected SELECT"),
         ("DELETE FROM a.t", Unsupported, "schema-qualified"),

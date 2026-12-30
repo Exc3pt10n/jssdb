@@ -1,6 +1,6 @@
 use crate::lexer::{Tok, Token};
 use crate::{Res, semantic, syntax, too_large, unsupported};
-use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, MAX_DEPTH, MAX_REGEXES, TextFn};
+use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, MAX_DEPTH, MAX_REGEXES, TextFn, WindowFunc};
 use crate::types::{Type, Unit};
 use jssdb_types::{DataType, Meaning, Value};
 use std::rc::Rc;
@@ -91,6 +91,7 @@ pub struct Ast {
     pub pos: usize,
     pub has_aggregate: bool,
     pub has_subquery: bool,
+    pub has_window: bool,
     height: usize,
 }
 
@@ -131,6 +132,26 @@ pub enum Kind {
     Trunc(Unit, Box<Ast>),
     /// `None` is COUNT(*).
     Aggregate(Func, Option<Box<Ast>>),
+    Window(Box<Window>),
+}
+
+/// `func(arg) OVER (PARTITION BY ... ORDER BY ...)`.
+#[derive(Debug)]
+pub struct Window {
+    pub func: WindowCall,
+    pub arg: Option<Ast>,
+    pub partition: Vec<Ast>,
+    pub order: Vec<Order>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowCall {
+    /// A function that is no aggregate.
+    Own(WindowFunc),
+    /// Up to the last peer.
+    Aggregate(Func),
+    /// Up to the row itself.
+    Running(Func),
 }
 
 impl Kind {
@@ -149,6 +170,7 @@ impl Kind {
                 x.iter().chain(other).map(|a| &**a).chain(whens).collect()
             }
             Kind::In(a, v) => std::iter::once(&**a).chain(v).collect(),
+            Kind::Window(w) => w.arg.iter().chain(&w.partition).chain(w.order.iter().map(|o| &o.ast)).collect(),
         }
     }
 }
@@ -156,12 +178,12 @@ impl Kind {
 impl Ast {
     /// Without operands.
     pub fn leaf(pos: usize, kind: Kind) -> Ast {
-        Ast { kind, pos, has_aggregate: false, has_subquery: false, height: 1 }
+        Ast { kind, pos, has_aggregate: false, has_subquery: false, has_window: false, height: 1 }
     }
     /// `CAST(self AS ty)`.
     pub fn cast(self, ty: Type) -> Ast {
-        let Ast { pos, has_aggregate, has_subquery, height, .. } = self;
-        Ast { pos, has_aggregate, has_subquery, height: height + 1, kind: Kind::Cast(self.into(), ty) }
+        let Ast { pos, has_aggregate, has_subquery, has_window, height, .. } = self;
+        Ast { pos, has_aggregate, has_subquery, has_window, height: height + 1, kind: Kind::Cast(self.into(), ty) }
     }
 }
 
@@ -272,8 +294,11 @@ impl Parser<'_> {
         }
         hit
     }
+    fn is_sym(&self, s: &str) -> bool {
+        matches!(self.tok(), Tok::Sym(x) if *x == s)
+    }
     fn sym(&mut self, s: &str) -> bool {
-        let hit = matches!(self.tok(), Tok::Sym(x) if *x == s);
+        let hit = self.is_sym(s);
         if hit {
             self.advance();
         }
@@ -699,13 +724,18 @@ impl Parser<'_> {
         if aggregate && nested_aggregate {
             return semantic(pos, "aggregate inside an aggregate");
         }
+        let nested_window = children.iter().any(|c| c.has_window);
+        let window = matches!(kind, Kind::Window(..));
+        if (aggregate || window) && nested_window {
+            return semantic(pos, "window function inside an aggregate or window function");
+        }
         // Chains such as a + b + c grow the tree without recursion in the parser.
         if height > MAX_DEPTH {
             return too_large(pos, format!("expression nested deeper than {MAX_DEPTH} levels"));
         }
         let has_subquery = children.iter().any(|c| c.has_subquery)
             || matches!(kind, Kind::InSelect(..) | Kind::Exists(_) | Kind::Scalar(_));
-        Ok(Ast { has_aggregate: aggregate || nested_aggregate, has_subquery, kind, pos, height })
+        Ok(Ast { has_aggregate: aggregate || nested_aggregate, has_subquery, has_window: window || nested_window, kind, pos, height })
     }
 
     fn expr(&mut self) -> Res<Ast> {
@@ -1107,6 +1137,31 @@ impl Parser<'_> {
                 None => unsupported(at, format!("DATE_TRUNC to '{}'", clip(&unit))),
             };
         }
+        let own = match lower.as_str() {
+            "row_number" => Some(WindowFunc::RowNumber),
+            "rank" => Some(WindowFunc::Rank),
+            "dense_rank" => Some(WindowFunc::DenseRank),
+            "lag" => Some(WindowFunc::Lag(1)),
+            "lead" => Some(WindowFunc::Lead(1)),
+            _ => None,
+        };
+        if let Some(mut f) = own {
+            let mut arg = None;
+            if let WindowFunc::Lag(n) | WindowFunc::Lead(n) = &mut f {
+                arg = Some(self.expr()?);
+                if self.sym(",") {
+                    *n = self.count(name)?;
+                    if self.is_sym(",") {
+                        return unsupported(self.pos(), format!("{} with a default", clip(name)));
+                    }
+                }
+            }
+            self.need_sym(")")?;
+            if !self.word("OVER") {
+                return syntax(pos, format!("{} needs OVER (...)", clip(name)));
+            }
+            return self.window(pos, WindowCall::Own(f), arg);
+        }
         let func = match lower.as_str() {
             "avg" => Func::Avg,
             n => match AggFunc::parse(n) {
@@ -1124,13 +1179,62 @@ impl Parser<'_> {
             }
             None
         } else {
-            Some(self.expr()?.into())
+            Some(self.expr()?)
         };
         self.need_sym(")")?;
-        if self.is_word("OVER") || self.is_word("FILTER") {
+        if self.is_word("FILTER") {
             return self.unexpected("");
         }
-        self.node(pos, Kind::Aggregate(func, arg))
+        if self.word("OVER") {
+            if func == Func::CountDistinct {
+                return unsupported(pos, "DISTINCT in a window function");
+            }
+            return self.window(pos, WindowCall::Aggregate(func), arg);
+        }
+        self.node(pos, Kind::Aggregate(func, arg.map(Box::new)))
+    }
+
+    /// After `OVER`.
+    fn window(&mut self, pos: usize, mut func: WindowCall, arg: Option<Ast>) -> Res<Ast> {
+        if !self.is_sym("(") {
+            return unsupported(self.pos(), "OVER with the name of a window");
+        }
+        self.need_sym("(")?;
+        let (mut partition, mut order) = (Vec::new(), Vec::new());
+        if self.word("PARTITION") {
+            self.need_word("BY")?;
+            partition.push(self.expr()?);
+            while self.sym(",") {
+                partition.push(self.expr()?);
+            }
+        }
+        if self.word("ORDER") {
+            self.need_word("BY")?;
+            order.push(self.order()?);
+            while self.sym(",") {
+                order.push(self.order()?);
+            }
+        }
+        let at = self.pos();
+        let rows = self.word("ROWS");
+        if rows || self.word("RANGE") {
+            let between = self.word("BETWEEN");
+            let whole = self.word("UNBOUNDED") && self.word("PRECEDING")
+                && (!between || self.word("AND") && self.word("CURRENT") && self.word("ROW"));
+            if !whole {
+                return unsupported(at, "a window frame other than UNBOUNDED PRECEDING to CURRENT ROW");
+            }
+            if let (true, WindowCall::Aggregate(f)) = (rows, func) {
+                func = WindowCall::Running(f);
+            }
+        } else if self.is_word("GROUPS") {
+            return unsupported(at, "GROUPS in a window");
+        }
+        if self.is_word("EXCLUDE") {
+            return unsupported(self.pos(), "EXCLUDE in a window");
+        }
+        self.need_sym(")")?;
+        self.node(pos, Kind::Window(Window { func, arg, partition, order }.into()))
     }
 
     fn data_type(&mut self) -> Res<Type> {

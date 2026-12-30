@@ -216,6 +216,12 @@ fn node(s: &Sexp) -> Result<Node> {
             right: node(r)?.into(),
         },
         ("union", inputs) => Node::Union { inputs: inputs.iter().map(node).collect::<Result<_>>()? },
+        ("window", [partition, order, funcs, n]) => Node::Window {
+            partition: partition.list()?.iter().map(Sexp::number).collect::<Result<_>>()?,
+            order: order.list()?.iter().map(sort_key).collect::<Result<_>>()?,
+            funcs: funcs.list()?.iter().map(windowed).collect::<Result<_>>()?,
+            input: node(n)?.into(),
+        },
         ("sort", [keys, n]) => Node::Sort {
             keys: keys.list()?.iter().map(sort_key).collect::<Result<_>>()?,
             input: node(n)?.into(),
@@ -235,6 +241,25 @@ fn aggregate(s: &Sexp) -> Result<Aggregate> {
     let f = func.atom()?;
     let Some(func) = AggFunc::parse(f) else { return err(format!("unknown aggregate '{f}'")) };
     Ok(Aggregate { name: name.string()?, func, arg })
+}
+
+fn windowed(s: &Sexp) -> Result<Windowed> {
+    let [name, func, args @ ..] = s.list()? else { return err("expected (\"name\" FUNC [COLUMN [ROWS]])") };
+    let f = func.atom()?;
+    let (func, arg) = match (f, args) {
+        ("row-number", []) => (WindowFunc::RowNumber, None),
+        ("rank", []) => (WindowFunc::Rank, None),
+        ("dense-rank", []) => (WindowFunc::DenseRank, None),
+        ("lag", [c, n]) => (WindowFunc::Lag(n.number()?), Some(c)),
+        ("lead", [c, n]) => (WindowFunc::Lead(n.number()?), Some(c)),
+        (_, [] | [_]) => {
+            let (name, running) = f.strip_prefix("running-").map_or((f, false), |n| (n, true));
+            let Some(a) = AggFunc::parse(name) else { return err(format!("unknown window function '{f}'")) };
+            (if running { WindowFunc::Running(a) } else { WindowFunc::Aggregate(a) }, args.first())
+        }
+        _ => return err(format!("window function '{f}' with {} arguments", args.len())),
+    };
+    Ok(Windowed { name: name.string()?, func, arg: arg.map(Sexp::number).transpose()? })
 }
 
 fn sort_key(s: &Sexp) -> Result<SortKey> {
@@ -360,6 +385,15 @@ pub fn print(plan: &Plan) -> String {
     o
 }
 
+fn show_keys(keys: &[SortKey]) -> String {
+    let show = |k: &SortKey| {
+        let dir = if k.descending { "desc" } else { "asc" };
+        let nulls = if k.nulls_first { "nulls-first" } else { "nulls-last" };
+        format!("({} {dir} {nulls})", k.column)
+    };
+    keys.iter().map(show).collect::<Vec<_>>().join(" ")
+}
+
 fn show_node(n: &Node, indent: usize, o: &mut String) {
     let named = |es: &[(String, Expr)]| -> String {
         let es: Vec<_> = es.iter().map(|(n, e)| format!("({} {})", quote(n), show(e))).collect();
@@ -407,13 +441,26 @@ fn show_node(n: &Node, indent: usize, o: &mut String) {
             &several
         }
         Node::Sort { keys, input } => {
-            let show_key = |k: &SortKey| {
-                let dir = if k.descending { "desc" } else { "asc" };
-                let nulls = if k.nulls_first { "nulls-first" } else { "nulls-last" };
-                format!("({} {dir} {nulls})", k.column)
+            let _ = write!(o, "(sort ({})", show_keys(keys));
+            &[input]
+        }
+        Node::Window { partition, order, funcs, input } => {
+            let partition: Vec<_> = partition.iter().map(usize::to_string).collect();
+            let show_func = |w: &Windowed| {
+                let (func, more) = match w.func {
+                    WindowFunc::RowNumber => ("row-number".into(), None),
+                    WindowFunc::Rank => ("rank".into(), None),
+                    WindowFunc::DenseRank => ("dense-rank".into(), None),
+                    WindowFunc::Lag(n) => ("lag".into(), Some(n)),
+                    WindowFunc::Lead(n) => ("lead".into(), Some(n)),
+                    WindowFunc::Aggregate(f) => (f.name().to_string(), None),
+                    WindowFunc::Running(f) => (format!("running-{}", f.name()), None),
+                };
+                let arg = w.arg.map_or(String::new(), |c| format!(" {c}"));
+                format!("({} {func}{arg}{})", quote(&w.name), more.map_or(String::new(), |n| format!(" {n}")))
             };
-            let keys: Vec<_> = keys.iter().map(show_key).collect();
-            let _ = write!(o, "(sort ({})", keys.join(" "));
+            let funcs: Vec<_> = funcs.iter().map(show_func).collect();
+            let _ = write!(o, "(window ({}) ({}) ({})", partition.join(" "), show_keys(order), funcs.join(" "));
             &[input]
         }
         Node::Limit { count, skip, input } => {

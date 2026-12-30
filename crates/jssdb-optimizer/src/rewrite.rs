@@ -107,6 +107,9 @@ impl Rewriter<'_> {
             Node::Union { inputs } => {
                 Node::Union { inputs: inputs.iter().map(|n| self.node(n, false)).collect::<Result<_>>()? }
             }
+            Node::Window { partition, order, funcs, input } => {
+                self.node(input, false)?.window(partition, order.clone(), funcs.clone())
+            }
             // Order is lost above anything but a limit.
             Node::Sort { input, .. } if !keep_order => self.node(input, false)?,
             Node::Sort { keys, input } => self.node(input, false)?.sort(keys.clone()),
@@ -184,6 +187,9 @@ impl Rewriter<'_> {
             Node::Union { inputs } => {
                 Node::Union { inputs: inputs.into_iter().map(|n| Ok(*sub(n.into())?)).collect::<Result<_>>()? }
             }
+            Node::Window { partition, order, funcs, input } => {
+                Node::Window { partition, order, funcs, input: sub(input)? }
+            }
             Node::Sort { keys, input } => Node::Sort { keys, input: sub(input)? },
             Node::Limit { count, skip, input } => Node::Limit { count, skip, input: sub(input)? },
             Node::Join { kind, on, condition, left, right } => {
@@ -238,6 +244,9 @@ fn merge_projections(n: Node) -> Node {
         }
         Node::Filter { predicate, input } => Node::Filter { predicate, input: merge_projections(*input).into() },
         Node::Union { inputs } => Node::Union { inputs: inputs.into_iter().map(merge_projections).collect() },
+        Node::Window { partition, order, funcs, input } => {
+            Node::Window { partition, order, funcs, input: merge_projections(*input).into() }
+        }
         Node::Sort { keys, input } => Node::Sort { keys, input: merge_projections(*input).into() },
         Node::Limit { count, skip, input } => Node::Limit { count, skip, input: merge_projections(*input).into() },
         Node::Join { kind, on, condition, left, right } => Node::Join {

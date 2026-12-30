@@ -9,7 +9,7 @@ data you cannot lose. See [known limitations](docs/known-limitations.md).
 
 ## What works
 
-- **SQL**: a [subset](docs/sql.md) with joins, grouping, `HAVING`, sorting and subqueries, from the command
+- **SQL**: a [subset](docs/sql.md) with joins, grouping, `HAVING`, sorting, subqueries and window functions, from the command
   line or a [local server](docs/server.md), which can also write if told to.
 - **Three backends with identical results**: vectorized with AVX2 and threads, a
   [JIT](docs/jit.md) for scans with one aggregation, and an optional [GPU backend](docs/gpu.md) for the same.

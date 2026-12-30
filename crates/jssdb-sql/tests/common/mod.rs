@@ -154,7 +154,15 @@ pub fn duckdb(mut script: String, queries: &[String]) -> Option<Vec<Vec<String>>
     for q in queries {
         script += &format!(".print @@@\n{q};\n");
     }
-    let mut child = Command::new(&exe)
+    // DuckDB 2.0.0 sometimes crashes in window functions over a full join, also with one thread.
+    let (ok, results, errors) = (0..5).map(|_| run_duckdb(&exe, &script)).find_map(|r| r).expect("DuckDB crashed five times");
+    assert!(ok && results.len() == queries.len(), "{errors}\n{:?}", queries.get(results.len().max(1) - 1));
+    Some(results)
+}
+
+/// Whether it succeeded, the lines for each query, and its errors. `None` if a signal ended it.
+fn run_duckdb(exe: &str, script: &str) -> Option<(bool, Vec<Vec<String>>, String)> {
+    let mut child = Command::new(exe)
         .args(["-no-agent", "-batch", "-bail"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -163,6 +171,7 @@ pub fn duckdb(mut script: String, queries: &[String]) -> Option<Vec<Vec<String>>
         .unwrap_or_else(|e| panic!("{exe}: {e}"));
     let mut stdin = child.stdin.take().unwrap();
     // If DuckDB stops early the write fails; its error message is shown below.
+    let script = script.to_string();
     let writer = std::thread::spawn(move || drop(stdin.write_all(script.as_bytes())));
     let mut stderr = child.stderr.take().unwrap();
     let errors = std::thread::spawn(move || {
@@ -174,14 +183,14 @@ pub fn duckdb(mut script: String, queries: &[String]) -> Option<Vec<Vec<String>>
     child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
     writer.join().unwrap();
     let errors = errors.join().unwrap();
-    let ok = child.wait().unwrap().success();
+    let status = child.wait().unwrap();
+    status.code()?;
     let results: Vec<Vec<String>> = out
         .split("@@@")
         .skip(1)
         .map(|s| s.trim_start_matches(['\r', '\n']).lines().skip(1).map(str::to_string).collect())
         .collect();
-    assert!(ok && results.len() == queries.len(), "{errors}\n{:?}", queries.get(results.len().max(1) - 1));
-    Some(results)
+    Some((status.success(), results, errors))
 }
 
 /// The fields of a line of CSV.

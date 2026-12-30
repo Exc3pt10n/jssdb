@@ -2,7 +2,7 @@
 
 use crate::memory::{Held, Memory, heap, row_bytes};
 use crate::sort_rows;
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Expr, JoinKind, Node, node_width};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Expr, JoinKind, Node, SortKey, WindowFunc, Windowed, node_width};
 use jssdb_storage::Database;
 use jssdb_types::{Cancel, Error, ExactSum, Result, Value, canonical_f64};
 use std::collections::BTreeMap;
@@ -95,6 +95,22 @@ pub fn run<'m>(node: &Node, db: &Database, memory: &'m Memory, cancel: &Cancel) 
                 let (rows, all) = run(input)?;
                 out.extend(rows);
                 held.join(all);
+            }
+            out
+        }
+        Node::Window { partition, order, funcs, input } => {
+            let (mut rows, all) = run(input)?;
+            held = all;
+            let first = partition.iter().map(|c| SortKey { column: *c, descending: false, nulls_first: false });
+            sort_rows(&mut rows, &first.chain(order.iter().copied()).collect::<Vec<_>>());
+            let mut out = Vec::new();
+            for (i, row) in rows.iter().enumerate() {
+                cancel.check_at(i)?;
+                let mut new = row.clone();
+                for w in funcs {
+                    new.push(window(w, partition, order, &rows, i)?);
+                }
+                out.push(keep(new, &mut held)?);
             }
             out
         }
@@ -249,6 +265,38 @@ fn aggregate(
             Ok(out)
         })
         .collect()
+}
+
+/// The value of a window function for the row at `i`, straight from its definition.
+fn window(w: &Windowed, partition: &[usize], order: &[SortKey], rows: &[Row], i: usize) -> Result<Value> {
+    let same = |j: usize, c: usize| rows[i][c].semantic_cmp(&rows[j][c]).is_eq();
+    let inside = |j: &usize| partition.iter().all(|c| same(*j, *c));
+    let peer = |j: &usize| inside(j) && order.iter().all(|k| same(*j, k.column));
+    let at = |j: Option<usize>| match (j.filter(|j| *j < rows.len()).filter(inside), w.arg) {
+        (Some(j), Some(c)) => rows[j][c].clone(),
+        _ => Value::Null,
+    };
+    let start = (0..=i).find(inside).expect("the row itself");
+    let first_peer = (0..=i).find(peer).expect("the row itself");
+    let last_peer = (i..rows.len()).take_while(peer).last().expect("the row itself");
+    let aggregate = |f, last: usize| {
+        let values = rows[start..=last].iter().map(|r| w.arg.map_or(Value::Bool(true), |c| r[c].clone()));
+        finish(f, values.filter(|v| !v.is_null()).collect())
+    };
+    let distance = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    Ok(match w.func {
+        WindowFunc::RowNumber => Value::Int64((i - start + 1) as i64),
+        WindowFunc::Rank => Value::Int64((first_peer - start + 1) as i64),
+        WindowFunc::DenseRank => {
+            let mut firsts = rows[start..=i].to_vec();
+            firsts.dedup_by(|a, b| order.iter().all(|k| a[k.column].semantic_cmp(&b[k.column]).is_eq()));
+            Value::Int64(firsts.len() as i64)
+        }
+        WindowFunc::Lag(n) => at(i.checked_sub(distance(n))),
+        WindowFunc::Lead(n) => at(i.checked_add(distance(n))),
+        WindowFunc::Aggregate(f) => aggregate(f, last_peer)?,
+        WindowFunc::Running(f) => aggregate(f, i)?,
+    })
 }
 
 fn finish(func: AggFunc, vals: Vec<Value>) -> Result<Value> {

@@ -46,6 +46,9 @@ pub enum Node {
     /// The rows of all inputs, repeated ones included. The columns have equal types and get
     /// the names of the first input.
     Union { inputs: Vec<Node> },
+    /// The input columns and one more for each function, which sees the rows with equal
+    /// `partition` columns, sorted by `order` and then like by `Sort`.
+    Window { partition: Vec<usize>, order: Vec<SortKey>, funcs: Vec<Windowed>, input: Box<Node> },
     Sort { keys: Vec<SortKey>, input: Box<Node> },
     /// Drop `skip` rows, then keep `count`. Only valid directly above `Sort`;
     /// otherwise the result is not determined.
@@ -58,6 +61,38 @@ pub struct Aggregate {
     pub func: AggFunc,
     /// `None` only for COUNT(*).
     pub arg: Option<Expr>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Windowed {
+    pub name: String,
+    pub func: WindowFunc,
+    /// A column of the input. `None` for functions without an argument and for COUNT(*).
+    pub arg: Option<usize>,
+}
+
+/// Peers are rows of a partition with equal `order` columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowFunc {
+    RowNumber,
+    /// One more than the number of rows before the first peer.
+    Rank,
+    /// One more than the number of different peers before.
+    DenseRank,
+    /// The value so many rows before, or NULL.
+    Lag(u64),
+    Lead(u64),
+    /// From the start of the partition to the last peer.
+    Aggregate(AggFunc),
+    /// From the start of the partition to this row.
+    Running(AggFunc),
+}
+
+impl WindowFunc {
+    /// Whether the result depends on the order among peers.
+    pub fn is_positional(self) -> bool {
+        !matches!(self, WindowFunc::Rank | WindowFunc::DenseRank | WindowFunc::Aggregate(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +237,9 @@ pub mod build {
         pub fn union(self, other: Node) -> Node {
             Node::Union { inputs: vec![self, other] }
         }
+        pub fn window(self, partition: &[usize], order: Vec<SortKey>, funcs: Vec<Windowed>) -> Node {
+            Node::Window { partition: partition.to_vec(), order, funcs, input: self.into() }
+        }
         pub fn sort(self, keys: Vec<SortKey>) -> Node {
             Node::Sort { keys, input: self.into() }
         }
@@ -225,7 +263,7 @@ pub mod build {
                     }
                     Node::Union { inputs } => inputs.iter().for_each(|n| tables(n, out)),
                     Node::Filter { input, .. } | Node::Project { input, .. }
-                    | Node::Aggregate { input, .. } | Node::Sort { input, .. }
+                    | Node::Aggregate { input, .. } | Node::Window { input, .. } | Node::Sort { input, .. }
                     | Node::Limit { input, .. } => tables(input, out),
                 }
             }

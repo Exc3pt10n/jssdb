@@ -7,6 +7,7 @@
 
 mod join;
 mod sort;
+mod window;
 
 use crate::workers::spread;
 use crate::memory::{Held, Memory, heap, reserve, row_bytes};
@@ -1064,7 +1065,7 @@ impl<'a> Exec<'a> {
                 p.ops.push(Op::Probe(table));
                 Ok(p)
             }
-            Node::Aggregate { .. } | Node::Union { .. } | Node::Sort { .. } | Node::Limit { .. } => {
+            Node::Aggregate { .. } | Node::Union { .. } | Node::Window { .. } | Node::Sort { .. } | Node::Limit { .. } => {
                 Ok(Pipeline::chunks(self.gather(node, used)?, self.opts.batch))
             }
         }
@@ -1084,6 +1085,7 @@ impl<'a> Exec<'a> {
     fn gather(&self, node: &'a Node, used: &[bool]) -> Result<Vec<Chunk<'a>>> {
         match node {
             Node::Aggregate { keys, aggs, input } => self.aggregate(node, keys, aggs, input),
+            Node::Window { partition, order, funcs, input } => self.window(partition, order, funcs, input),
             Node::Sort { .. } | Node::Limit { .. } => self.sorted_chunks(node),
             Node::Union { inputs } => {
                 let mut all = Vec::new();
@@ -1152,7 +1154,7 @@ impl<'a> Exec<'a> {
                 let first = all.next()??;
                 all.try_fold(first, |(lo, hi), b| b.map(|(l, h)| (lo.min(l), hi.max(h))))
             }
-            Node::Aggregate { .. } => None,
+            Node::Aggregate { .. } | Node::Window { .. } => None,
         }
     }
 
