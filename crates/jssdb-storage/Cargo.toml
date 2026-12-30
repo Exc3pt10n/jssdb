@@ -8,4 +8,5 @@ license.workspace = true
 
 [dependencies]
 jssdb-types.workspace = true
+jssdb-buffer.workspace = true
 jssdb-jqir.workspace = true

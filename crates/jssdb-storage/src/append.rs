@@ -1,8 +1,9 @@
 //! Adding rows to the end of a table.
 
 use crate::dictionary::max_distinct;
-use crate::{Bits, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, get_bit, zones};
+use crate::{Bits, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, bounds, get_bit, parallel, zones};
 use jssdb_types::{Error, Result, Value, cmp_f64};
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 pub(crate) fn push_bits(out: &mut Bits, len: usize, more: &[u64], n: usize) {
@@ -17,6 +18,26 @@ pub(crate) fn push_bits(out: &mut Bits, len: usize, more: &[u64], n: usize) {
 
 fn all_ones(len: usize) -> Bits {
     (0..len.div_ceil(64)).map(|w| if (w + 1) * 64 <= len { !0 } else { !(!0 << (len % 64)) }).collect()
+}
+
+/// Bring the zones up to date after values were added behind the first `old`.
+fn extend_zones<T: Copy>(
+    out: &mut Vec<Option<(T, T)>>,
+    values: &[T],
+    validity: Option<&[u64]>,
+    old: usize,
+    cmp: impl Fn(T, T) -> Ordering,
+) {
+    let full = old.next_multiple_of(ZONE_ROWS);
+    if let Some(last) = out.last_mut().filter(|_| old < full)
+        && let Some((lo, hi)) = bounds(old..full.min(values.len()), validity, |r| values[r], &cmp)
+    {
+        // As in `bounds`, the first one of equal values stays.
+        *last = Some(last.map_or((lo, hi), |(a, b)| {
+            (if cmp(lo, a).is_lt() { lo } else { a }, if cmp(hi, b).is_gt() { hi } else { b })
+        }));
+    }
+    out.extend(zones(values, validity, full / ZONE_ROWS, cmp));
 }
 
 impl Column {
@@ -62,30 +83,15 @@ impl Column {
         Some(ColumnData::Dictionary { codes: codes.collect(), dictionary: merged })
     }
 
-    /// A clone that has room to append `more`. A plain clone has none, so appending one row
-    /// would copy everything a second time and reserve twice the memory.
-    pub(crate) fn clone_with_room(&self, more: &Column) -> Column {
-        fn copy<T: Copy>(v: &[T], more: usize) -> Vec<T> {
-            let mut out = Vec::with_capacity(v.len() + more);
-            out.extend_from_slice(v);
-            out
+    /// Whether `more` rows can probably be appended without copying all others.
+    fn has_room(&self, more: usize) -> bool {
+        match &self.data {
+            ColumnData::Bool(_) => true,
+            ColumnData::Int64(d) => d.has_room(more),
+            ColumnData::Float64(d) => d.has_room(more),
+            ColumnData::Utf8 { offsets, .. } => offsets.has_room(more),
+            ColumnData::Dictionary { codes, .. } => codes.has_room(more),
         }
-        let data = match &self.data {
-            ColumnData::Bool(b) => ColumnData::Bool(b.clone()),
-            ColumnData::Int64(d) => ColumnData::Int64(copy(d, more.len)),
-            ColumnData::Float64(d) => ColumnData::Float64(copy(d, more.len)),
-            ColumnData::Utf8 { offsets, bytes } => {
-                let text: usize = (0..more.len).filter_map(|r| more.text(r)).map(str::len).sum();
-                let mut copied = String::with_capacity(bytes.len() + text);
-                copied.push_str(bytes);
-                ColumnData::Utf8 { offsets: copy(offsets, more.len), bytes: copied }
-            }
-            ColumnData::Dictionary { codes, dictionary } => {
-                ColumnData::Dictionary { codes: copy(codes, more.len), dictionary: dictionary.clone() }
-            }
-        };
-        let (validity, stats, zones) = (self.validity.clone(), self.stats.clone(), self.zones.clone());
-        Column { data, validity, len: self.len, stats, zones, identity: self.identity.clone() }
     }
 
     /// Append a column of the same type.
@@ -105,27 +111,27 @@ impl Column {
             (ColumnData::Int64(a), ColumnData::Int64(b)) => a.extend_from_slice(b),
             (ColumnData::Float64(a), ColumnData::Float64(b)) => a.extend_from_slice(b),
             (ColumnData::Utf8 { offsets, bytes }, _) => {
+                let (mut ends, mut text) = (Vec::with_capacity(more.len), String::new());
                 for r in 0..more.len {
-                    bytes.push_str(more.text(r).unwrap_or(""));
-                    offsets.push(bytes.len());
+                    text.push_str(more.text(r).unwrap_or(""));
+                    ends.push(bytes.len() + text.len());
                 }
+                bytes.push_str(&text);
+                offsets.extend_from_slice(&ends);
             }
             (ColumnData::Dictionary { codes, dictionary }, _) => {
-                codes.extend((0..more.len).map(|r| more.text(r).map_or(0, |s| dictionary.lower_bound(s).0)));
+                let new = (0..more.len).map(|r| more.text(r).map_or(0, |s| dictionary.lower_bound(s).0));
+                codes.extend_from_slice(&new.collect::<Vec<_>>());
             }
             _ => unreachable!("types were checked"),
         }
-        // Only the last, partly filled zone and new ones change.
-        let first = self.len / ZONE_ROWS;
         let live = self.validity.as_deref();
         match (&mut self.zones, &self.data) {
             (Zones::Int64(z), ColumnData::Int64(d)) => {
-                z.truncate(first);
-                z.extend(zones(d, live, first, |a, b| a.cmp(&b)));
+                extend_zones(z, d, live, self.len, |a, b| a.cmp(&b));
             }
             (Zones::Float64(z), ColumnData::Float64(d)) => {
-                z.truncate(first);
-                z.extend(zones(d, live, first, cmp_f64));
+                extend_zones(z, d, live, self.len, cmp_f64);
             }
             _ => {}
         }
@@ -133,15 +139,15 @@ impl Column {
         // Copies cached under the old identity no longer match.
         self.identity = crate::fresh_identity();
         self.stats.null_count += more.stats.null_count;
-        let replace = |old: &mut Option<Value>, new: &Option<Value>, wanted: std::cmp::Ordering| {
+        let replace = |old: &mut Option<Value>, new: &Option<Value>, wanted: Ordering| {
             if let Some(n) = new
                 && old.as_ref().is_none_or(|o| n.semantic_cmp(o) == wanted)
             {
                 *old = Some(n.clone());
             }
         };
-        replace(&mut self.stats.min, &more.stats.min, std::cmp::Ordering::Less);
-        replace(&mut self.stats.max, &more.stats.max, std::cmp::Ordering::Greater);
+        replace(&mut self.stats.min, &more.stats.min, Ordering::Less);
+        replace(&mut self.stats.max, &more.stats.max, Ordering::Greater);
     }
 }
 
@@ -165,10 +171,13 @@ impl Table {
     /// A dictionary-encoded column becomes plain when new strings give it more
     /// distinct values than `encode_text` allows and plain takes no more memory.
     /// Strings new to the dictionary cost a pass over the whole column; everything else costs
-    /// amortised time proportional to `more`, plus up to one zone.
+    /// amortised time proportional to `more`. That holds for a clone, too, which shares the values with the
+    /// table it comes from: only bitmaps are copied, that is one bit per row of a bool column or one with NULLs. If the
+    /// table and its clone are both appended to, the second one has to copy all values once.
     pub fn append(&mut self, more: &Table) -> Result<()> {
         self.check_append(more)?;
-        self.columns.iter_mut().zip(&more.columns).for_each(|(a, b)| a.append(b));
+        let threads = if self.columns.iter().all(|c| c.has_room(more.rows)) { 1 } else { self.copy_threads() };
+        parallel::map(self.columns.iter_mut().zip(&more.columns), threads, |(a, b)| a.append(b));
         self.rows += more.rows;
         Ok(())
     }

@@ -228,16 +228,16 @@ pub(crate) fn read_columns(schema: &Schema, layouts: &[Layout], rows: u64, r: &m
         let validity = l.validity.then(|| read_array(r, words, u64::from_le_bytes)).transpose()?;
         let data = match (f.ty, l.entries) {
             (DataType::Bool, _) => ColumnData::Bool(read_array(r, words, u64::from_le_bytes)?),
-            (DataType::Int64, _) => ColumnData::Int64(read_array(r, rows, i64::from_le_bytes)?),
+            (DataType::Int64, _) => ColumnData::Int64(read_array(r, rows, i64::from_le_bytes)?.into()),
             (DataType::Float64, _) => {
-                ColumnData::Float64(read_array(r, rows, |b| f64::from_bits(u64::from_le_bytes(b)))?)
+                ColumnData::Float64(read_array(r, rows, |b| f64::from_bits(u64::from_le_bytes(b)))?.into())
             }
             (DataType::Utf8, None) => {
                 let (offsets, bytes) = read_text(r, rows, l.text)?;
-                ColumnData::Utf8 { offsets, bytes }
+                ColumnData::Utf8 { offsets: offsets.into(), bytes: bytes.into() }
             }
             (DataType::Utf8, Some(entries)) => {
-                let codes = read_array(r, rows, u32::from_le_bytes)?;
+                let codes = read_array(r, rows, u32::from_le_bytes)?.into();
                 let (offsets, bytes) = read_text(r, entries, l.text)?;
                 let dictionary = Dictionary::from_parts(offsets, bytes).map_err(damaged)?;
                 ColumnData::Dictionary { codes, dictionary }
