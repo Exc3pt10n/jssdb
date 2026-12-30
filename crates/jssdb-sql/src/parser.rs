@@ -226,11 +226,72 @@ pub enum InsertFrom {
     Select(usize, Box<Select>),
 }
 
+/// `CREATE TABLE` or `DROP TABLE`.
+#[derive(Debug)]
+pub struct Define {
+    pub table: String,
+    pub pos: usize,
+    pub action: Action,
+}
+
+#[derive(Debug)]
+pub enum Action {
+    /// With `IF EXISTS`?
+    Drop(bool),
+    Create(IfExists, Content),
+}
+
+/// What `CREATE TABLE` does if there is such a table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IfExists {
+    Fail,
+    /// `IF NOT EXISTS`
+    Keep,
+    /// `OR REPLACE`
+    Replace,
+}
+
+#[derive(Debug)]
+pub enum Content {
+    /// Position, name and type of each column, and whether it can be NULL.
+    Columns(Vec<(usize, String, Type, bool)>),
+    Select(Box<Select>),
+    File(File),
+}
+
+/// `COPY table FROM file`.
+#[derive(Debug)]
+pub struct Copy {
+    pub table: String,
+    pub pos: usize,
+    pub file: File,
+}
+
+/// A file to load, and what the statement says about it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub path: String,
+    /// `None`: to be found out from the file.
+    pub format: Option<Format>,
+    /// For CSV, an ASCII character.
+    pub delimiter: Option<u8>,
+    /// For CSV, whether the first record has the names of the columns.
+    pub header: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Csv,
+    Parquet,
+}
+
 #[derive(Debug)]
 pub enum Statement {
     Select(Select),
     Edit(Edit),
     Insert(Insert),
+    Define(Define),
+    Copy(Copy),
     Begin { read_only: bool },
     Commit,
     Rollback,
@@ -276,6 +337,12 @@ pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -
     } else if p.word("INSERT") {
         p.need_word("INTO")?;
         Statement::Insert(p.insert()?)
+    } else if p.word("CREATE") {
+        Statement::Define(p.create()?)
+    } else if p.word("COPY") {
+        Statement::Copy(p.copy()?)
+    } else if p.word("DROP") {
+        Statement::Define(p.drop_table()?)
     } else if p.word("BEGIN") {
         let _ = p.word("TRANSACTION") || p.word("WORK");
         Statement::Begin { read_only: p.modes()? }
@@ -518,6 +585,197 @@ impl Parser<'_> {
             return unsupported(self.pos(), format!("{w} in INSERT"));
         }
         Ok(Insert { table, pos, columns, from })
+    }
+
+    /// The name of a table to create or drop.
+    fn defined_name(&mut self) -> Res<(usize, String)> {
+        let pos = self.pos();
+        let table = self.ident("a table name")?;
+        if self.is_sym(".") {
+            return unsupported(pos, "schema-qualified table names");
+        }
+        Ok((pos, table))
+    }
+
+    /// What follows `CREATE`.
+    fn create(&mut self) -> Res<Define> {
+        let start = self.pos();
+        let mut exists = IfExists::Fail;
+        if self.word("OR") {
+            self.need_word("REPLACE")?;
+            exists = IfExists::Replace;
+        }
+        self.need_table("CREATE")?;
+        if self.word("IF") {
+            self.need_word("NOT")?;
+            self.need_word("EXISTS")?;
+            if exists == IfExists::Replace {
+                return syntax(start, "OR REPLACE and IF NOT EXISTS exclude each other");
+            }
+            exists = IfExists::Keep;
+        }
+        let (pos, table) = self.defined_name()?;
+        let content = if self.word("AS") {
+            if self.word("FROM") {
+                let file = self.file()?;
+                return Ok(Define { table, pos, action: Action::Create(exists, Content::File(file)) });
+            }
+            if !self.at_select() && !self.is_sym("(") {
+                return self.unexpected("SELECT");
+            }
+            Content::Select(self.select()?.into())
+        } else {
+            self.need_sym("(")?;
+            let mut columns = vec![self.column()?];
+            while self.sym(",") {
+                columns.push(self.column()?);
+            }
+            self.need_sym(")")?;
+            if self.is_word("AS") {
+                return unsupported(self.pos(), "both columns and AS in CREATE TABLE");
+            }
+            Content::Columns(columns)
+        };
+        Ok(Define { table, pos, action: Action::Create(exists, content) })
+    }
+
+    /// What follows `COPY`.
+    fn copy(&mut self) -> Res<Copy> {
+        if self.is_sym("(") {
+            return unsupported(self.pos(), "COPY of a query");
+        }
+        let (pos, table) = self.defined_name()?;
+        if self.is_sym("(") {
+            return unsupported(self.pos(), "a list of columns in COPY; the file names them");
+        }
+        if self.is_word("TO") {
+            return unsupported(self.pos(), "COPY ... TO");
+        }
+        self.need_word("FROM")?;
+        if self.is_word("STDIN") || self.is_word("PROGRAM") {
+            return unsupported(self.pos(), "COPY from anything but a file");
+        }
+        Ok(Copy { table, pos, file: self.file()? })
+    }
+
+    /// `'path' [[WITH] (option, ...)]`.
+    fn file(&mut self) -> Res<File> {
+        let Tok::Str(path) = self.tok().clone() else { return self.unexpected("the name of a file in single quotes") };
+        self.advance();
+        let mut file = File { path, format: None, delimiter: None, header: None };
+        let with = self.word("WITH");
+        if !self.is_sym("(") && !with {
+            return Ok(file);
+        }
+        self.need_sym("(")?;
+        loop {
+            let pos = self.pos();
+            let twice = if self.word("FORMAT") {
+                let name = match self.tok() {
+                    Tok::Word(w) | Tok::Str(w) => w.to_ascii_uppercase(),
+                    _ => return self.unexpected("CSV or PARQUET"),
+                };
+                let format = match name.as_str() {
+                    "CSV" => Format::Csv,
+                    "PARQUET" => Format::Parquet,
+                    _ => return unsupported(self.pos(), format!("format '{}'", clip(&name))),
+                };
+                self.advance();
+                file.format.replace(format).is_some()
+            } else if self.word("HEADER") {
+                let header = !self.word("FALSE");
+                let _ = header && self.word("TRUE");
+                file.header.replace(header).is_some()
+            } else if self.word("DELIMITER") {
+                let Tok::Str(s) = self.tok() else { return self.unexpected("a character in single quotes") };
+                let &[c] = s.as_bytes() else {
+                    return unsupported(self.pos(), "a DELIMITER that is not one ASCII character");
+                };
+                if matches!(c, b'"' | b'\n' | b'\r') {
+                    return unsupported(self.pos(), "a quote or line break as DELIMITER");
+                }
+                self.advance();
+                file.delimiter.replace(c).is_some()
+            } else if let Tok::Word(w) = self.tok() {
+                return unsupported(pos, format!("option '{}'; there are FORMAT, HEADER and DELIMITER", clip(w)));
+            } else {
+                return self.unexpected("an option");
+            };
+            if twice {
+                return syntax(pos, "an option is given twice");
+            }
+            if !self.sym(",") {
+                break;
+            }
+        }
+        self.need_sym(")")?;
+        if file.format == Some(Format::Parquet) && (file.header.is_some() || file.delimiter.is_some()) {
+            return syntax(self.pos(), "HEADER and DELIMITER are for CSV files");
+        }
+        Ok(file)
+    }
+
+    /// `name type [NOT NULL | NULL]`.
+    fn column(&mut self) -> Res<(usize, String, Type, bool)> {
+        const CONSTRAINTS: [&str; 9] =
+            ["PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "CONSTRAINT", "REFERENCES", "DEFAULT", "GENERATED", "COLLATE"];
+        let pos = self.pos();
+        // As the name of a column, such a word is followed by a type.
+        let key = |p: &Self| ["KEY", "CONSTRAINT"].iter().any(|w| p.is_word(w));
+        let constraint = CONSTRAINTS.into_iter().find(|w| self.is_word(w));
+        let name = self.ident("a column name")?;
+        if let Some(w) = constraint.filter(|w| *w == "CONSTRAINT" || key(self) || self.is_sym("(")) {
+            return unsupported(pos, format!("{w} in CREATE TABLE"));
+        }
+        let ty = self.data_type()?;
+        if self.is_sym("(") {
+            return unsupported(self.pos(), "a length for this type");
+        }
+        let mut nullable = None;
+        loop {
+            let at = self.pos();
+            let null = if self.word("NOT") {
+                self.need_word("NULL")?;
+                false
+            } else if self.word("NULL") {
+                true
+            } else {
+                break;
+            };
+            if nullable.replace(null).is_some() {
+                return syntax(at, "NULL or NOT NULL is given twice");
+            }
+        }
+        if let Some(w) = CONSTRAINTS.into_iter().find(|w| self.is_word(w)) {
+            return unsupported(self.pos(), format!("{w} in CREATE TABLE"));
+        }
+        Ok((pos, name, ty, nullable.unwrap_or(true)))
+    }
+
+    fn need_table(&mut self, statement: &str) -> Res<()> {
+        let known = ["TEMP", "TEMPORARY", "VIEW", "INDEX", "UNIQUE", "SCHEMA", "DATABASE", "SEQUENCE", "TYPE", "MATERIALIZED"];
+        if let Some(w) = known.into_iter().find(|w| self.is_word(w)) {
+            return unsupported(self.pos(), format!("{statement} {w}"));
+        }
+        self.need_word("TABLE")
+    }
+
+    /// What follows `DROP`.
+    fn drop_table(&mut self) -> Res<Define> {
+        self.need_table("DROP")?;
+        let mut if_exists = false;
+        if self.word("IF") {
+            self.need_word("EXISTS")?;
+            if_exists = true;
+        }
+        let (pos, table) = self.defined_name()?;
+        if self.is_sym(",") {
+            return unsupported(self.pos(), "several tables in one DROP");
+        }
+        if let Some(w) = ["CASCADE", "RESTRICT"].into_iter().find(|w| self.is_word(w)) {
+            return unsupported(self.pos(), format!("{w} in DROP TABLE"));
+        }
+        Ok(Define { table, pos, action: Action::Drop(if_exists) })
     }
 
     /// `(value, ...)`.
@@ -1435,6 +1693,10 @@ impl Parser<'_> {
                     None => return unsupported(pos, "DECIMAL with more than 18 digits, or fewer digits than decimal places"),
                 }
             }
+            "INT" | "INTEGER" | "SMALLINT" | "TINYINT" => {
+                return unsupported(pos, format!("type '{name}'; all integers have 64 bits, so write BIGINT"));
+            }
+            "REAL" | "FLOAT" => return unsupported(pos, format!("type '{name}'; write DOUBLE")),
             _ => return unsupported(pos, format!("type '{}'", clip(&name))),
         })
     }

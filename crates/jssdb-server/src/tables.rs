@@ -1,22 +1,25 @@
 //! The tables that are served. A query keeps the version it started with. Writes take turns, each
 //! makes the next version, and nobody sees it before it is durable.
 
+use crate::files::{Files, read_file};
 use crate::{Answer, Failure, Runner, Shared, stopped};
 use jssdb_execution::Gate;
 use jssdb_jqir::ValidatedPlan;
 use jssdb_persist::{Change, Error, Rows, Store};
-use jssdb_sql::Statement;
-use jssdb_storage::Database;
+use jssdb_sql::{Define, Defined, Load, Loaded, Statement};
+use jssdb_storage::{Database, Table};
 use jssdb_types::Cancel;
 use std::collections::{BTreeMap, VecDeque};
+use std::io;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Told after each change what the tables are now, which one was changed and how many rows were
-/// added, deleted or updated. The client gets its answer afterwards.
+/// added, deleted or updated. A new table has its number of rows, and one that was dropped is gone. The client gets its answer afterwards.
 pub type Listener = Box<dyn Fn(&Database, &str, usize) + Send + Sync>;
 
 /// Lets clients change the tables of a store.
@@ -31,6 +34,8 @@ pub struct Writes {
     pub checkpoint_at: Option<u64>,
     /// Told about a checkpoint that failed. Unless the store says that it failed as a whole, writing goes on.
     pub checkpoint_failed: Box<dyn Fn(&Error) + Send + Sync>,
+    /// The directory with the files that clients can load, and so read. `None`: they can load none.
+    pub files: Option<PathBuf>,
 }
 
 pub(crate) struct Tables {
@@ -64,6 +69,9 @@ pub(crate) struct Writer {
     store: Mutex<Option<Store>>,
     run: Runner,
     changed: Listener,
+    files: Option<Files>,
+    /// Files are loaded one after the other. Each uses all cores, and nothing limits its memory.
+    loading: Gate,
     checkpoint_at: Option<u64>,
     checkpoint_failed: Box<dyn Fn(&Error) + Send + Sync>,
     /// After a failed checkpoint, the size of the log at which the next one is tried.
@@ -93,6 +101,33 @@ impl Writer {
     /// Wait until no other write is under way.
     pub fn turn(&self, cancel: &Cancel) -> jssdb_types::Result<impl Drop + use<'_>> {
         self.turn.enter(cancel)
+    }
+
+    /// Wait until no other file is being loaded.
+    pub fn loading(&self, cancel: &Cancel) -> jssdb_types::Result<impl Drop + use<'_>> {
+        self.loading.enter(cancel)
+    }
+
+    /// Read the file of a statement.
+    pub fn read(&self, shared: &Shared, l: &Load, cancel: &Cancel) -> Result<Table, Failure> {
+        let Some(files) = &self.files else {
+            return Err(Failure::new("file", "this server has no directory for files, so it cannot load any"));
+        };
+        let table = files.open(&l.file.path).and_then(|f| read_file(f, l, cancel));
+        table.map_err(|e| match e {
+            jssdb_types::Error::Storage(m) => Failure::new("file", m),
+            e => stopped(shared, e),
+        })
+    }
+
+    /// A damaged table is not among those that statements see, so they would take it for missing.
+    fn refuse_damaged(&self, table: &str) -> Result<(), Failure> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        if store.as_ref().is_some_and(|s| s.damaged().iter().any(|t| t.table == table)) {
+            let m = format!("table '{table}' is damaged; first use 'jssdb recover' or 'jssdb drop' while the server is stopped");
+            return Err(Failure::new("execution", m));
+        }
+        Ok(())
     }
 
     fn is_due(&self, store: &Store) -> bool {
@@ -132,7 +167,9 @@ impl Tables {
         Tables { current: Current::new(db), writer: None }
     }
 
-    pub fn stored(w: Writes) -> Tables {
+    /// Fails if the directory for files does not exist.
+    pub fn stored(w: Writes) -> io::Result<Tables> {
+        let files = w.files.as_deref().map(Files::new).transpose()?;
         let current = Current::new(Arc::new(w.store.database().clone()));
         let store = Mutex::new(Some(w.store));
         let (wake, woken) = channel();
@@ -141,6 +178,8 @@ impl Tables {
             store,
             run: w.run,
             changed: w.changed,
+            files,
+            loading: Gate::new(1),
             checkpoint_at: w.checkpoint_at,
             checkpoint_failed: w.checkpoint_failed,
             retry_at: AtomicU64::new(0),
@@ -148,7 +187,7 @@ impl Tables {
             woken: Mutex::new(Some(woken)),
             stop: Cancel::new(),
         };
-        Tables { current, writer: Some(writer) }
+        Ok(Tables { current, writer: Some(writer) })
     }
 
     /// Make checkpoints when writes ask for them, until `stop_checkpoints`.
@@ -224,7 +263,7 @@ impl Tables {
 
     /// Fails if this server only reads.
     pub fn writer(&self) -> Result<&Writer, Failure> {
-        let refused = || Failure::new("read-only", "this server does not allow INSERT, DELETE and UPDATE");
+        let refused = || Failure::new("read-only", "this server does not allow statements that change something");
         self.writer.as_ref().ok_or_else(refused)
     }
 
@@ -248,6 +287,80 @@ pub(crate) fn write(shared: &Shared, statement: &Statement, cancel: &Cancel) -> 
     Ok(Answer::Changed { rows, done })
 }
 
+/// Create, replace or drop a table, and store that. Any error means that nothing was changed, except that
+/// after `storage` it may be unknown.
+pub(crate) fn define(shared: &Shared, d: &Define, cancel: &Cancel) -> Result<Answer, Failure> {
+    let w = shared.tables.writer()?;
+    let _turn = w.turn(cancel).map_err(|e| stopped(shared, e))?;
+    w.refuse_damaged(&d.table)?;
+    let (table, done) = match find_table(shared, d, &shared.tables.snapshot(), cancel)? {
+        Defined::Unchanged => return Ok(Answer::Changed { rows: 0, done: "unchanged" }),
+        Defined::Dropped => (None, "dropped"),
+        Defined::Created(t) => (Some(t), "created"),
+        Defined::Replaced(t) => (Some(t), "replaced"),
+    };
+    let rows = table.as_ref().map_or(0, Table::rows);
+    // The last chance to stop. From here on it is done exactly once.
+    cancel.check().map_err(|e| stopped(shared, e))?;
+    switch(shared, w, vec![(d.table.clone(), table)])?;
+    Ok(Answer::Changed { rows, done })
+}
+
+/// Load a file into a table, and store that. Others can write while the file is read. Any error means that
+/// nothing was changed, except that after `storage` it may be unknown.
+pub(crate) fn load(shared: &Shared, l: &Load, cancel: &Cancel) -> Result<Answer, Failure> {
+    let w = shared.tables.writer()?;
+    w.refuse_damaged(&l.table)?;
+    let _loading = w.loading(cancel).map_err(|e| stopped(shared, e))?;
+    if !l.is_needed(&shared.tables.snapshot()) {
+        return Ok(Answer::Changed { rows: 0, done: "unchanged" });
+    }
+    let content = w.read(shared, l, cancel)?;
+    let rows = content.rows();
+    let _turn = w.turn(cancel).map_err(|e| stopped(shared, e))?;
+    let placed = l.place(&shared.tables.snapshot(), content).map_err(|e| stopped(shared, e))?;
+    // The last chance to stop. From here on it is done exactly once.
+    cancel.check().map_err(|e| stopped(shared, e))?;
+    let (table, done) = match placed {
+        Loaded::Unchanged => return Ok(Answer::Changed { rows: 0, done: "unchanged" }),
+        Loaded::Added(added) => {
+            store(shared, w, vec![(Change { table: l.table.clone(), removed: vec![], added }, rows)])?;
+            return Ok(Answer::Changed { rows, done: "loaded" });
+        }
+        Loaded::Created(t) => (t, "created"),
+        Loaded::Replaced(t) => (t, "replaced"),
+    };
+    switch(shared, w, vec![(l.table.clone(), Some(table))])?;
+    Ok(Answer::Changed { rows, done })
+}
+
+/// Compute what a statement does to a table of `db`. This may be tried and repeated. Unlike the other
+/// statements that write, this one reads only whole tables, so it runs like any query.
+fn find_table(shared: &Shared, d: &Define, db: &Database, cancel: &Cancel) -> Result<Defined, Failure> {
+    let defined = shared.gate.run(cancel, |running, token| {
+        d.prepare(db, |p, db| (shared.run)(p, db, running, token).map(|r| r.rows))
+    });
+    defined.map_err(|e| stopped(shared, e))
+}
+
+/// Create or replace tables, or drop those with `None`, all or none, and let everybody see that. The
+/// caller has the writers' turn.
+fn switch(shared: &Shared, w: &Writer, changes: Vec<(String, Option<Table>)>) -> Result<(), Failure> {
+    let rows: Vec<_> = changes.iter().map(|(n, t)| (n.clone(), t.as_ref().map_or(0, Table::rows))).collect();
+    let mut store = w.store.lock().unwrap_or_else(PoisonError::into_inner);
+    let store = store.as_mut().ok_or_else(|| Failure::new("shutdown", "the server is shutting down"))?;
+    let stored = catch_unwind(AssertUnwindSafe(|| store.switch_tables(changes)));
+    stored.unwrap_or_else(|_| Err(Error::Io("storing crashed".into()))).map_err(|e| failure(e, store))?;
+    let now = Arc::new(store.database().clone());
+    let touched = rows.iter().map(|(n, _)| Touched { table: n.clone(), removed: None });
+    shared.tables.publish(now.clone(), touched.collect());
+    for (table, rows) in &rows {
+        // Stored, so whatever happens here must not look like a failure.
+        let _ = catch_unwind(AssertUnwindSafe(|| (w.changed)(&now, table, *rows)));
+    }
+    Ok(())
+}
+
 /// Compute what a statement does to `db`. This may be tried and repeated.
 pub(crate) fn find(shared: &Shared, w: &Writer, s: &Statement, db: &Database, cancel: &Cancel) -> Result<Effect, Failure> {
     let effect = shared.gate.run(cancel, |running, token| {
@@ -263,7 +376,7 @@ pub(crate) fn store(shared: &Shared, w: &Writer, changes: Vec<(Change, usize)>) 
     let mut store = w.store.lock().unwrap_or_else(PoisonError::into_inner);
     let store = store.as_mut().ok_or_else(|| Failure::new("shutdown", "the server is shutting down"))?;
     let stored = catch_unwind(AssertUnwindSafe(|| store.commit(&changes)));
-    stored.unwrap_or_else(|_| Err(Error::Io("storing crashed".into()))).map_err(failure)?;
+    stored.unwrap_or_else(|_| Err(Error::Io("storing crashed".into()))).map_err(|e| failure(e, store))?;
     if w.is_due(store) && let Some(wake) = &*w.wake.lock().unwrap_or_else(PoisonError::into_inner) {
         let _ = wake.send(());
     }
@@ -281,13 +394,14 @@ pub(crate) fn store(shared: &Shared, w: &Writer, changes: Vec<(Change, usize)>) 
 }
 
 /// Why a store has refused a write or failed.
-pub(crate) fn failure(e: Error) -> Failure {
+fn failure(e: Error, store: &Store) -> Failure {
     match e {
         Error::Rejected(m) => Failure::new("execution", m),
         Error::Failed => {
             let m = "nothing was changed, because an earlier write failed; restart the server to write again";
             Failure::new("read-only", m)
         }
+        e if !store.has_failed() => Failure::new("storage", format!("{e}; nothing was changed, and writing goes on")),
         e => {
             let m = format!("{e}; only a restart of the server shows whether the change was stored, until then nothing can be written");
             Failure::new("storage", m)

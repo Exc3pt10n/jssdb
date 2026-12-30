@@ -74,6 +74,7 @@ fn main() -> AnyResult<()> {
         run: run(),
         changed: Box::new(|_, _, _| {}),
         checkpoint_at: None,
+        files: None,
         checkpoint_failed: Box::new(|_| {}),
     };
     let server = serve_writes(TcpListener::bind("127.0.0.1:0")?, writes, Options::default(), run())?;

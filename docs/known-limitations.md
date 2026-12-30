@@ -5,11 +5,11 @@
   products must fit as well. No time zones, and months can only be added to constant dates.
 - There are no right or full outer joins. The [SQL subset](sql.md) is limited accordingly.
 - `DELETE` and `UPDATE` change one table each and cannot look at others. Each statement
-  [rewrites the table in memory](storage-design.md#removing-rows), about 0.1 s for 10M rows of four columns, and logs updated
+  [rewrites the table in memory](storage-design.md#removing-rows), about 60 ms for 10M rows of four columns, and logs updated
   rows with all their columns. They suit occasional corrections, not many small changes.
-- In the server every `UPDATE` and `DELETE` copies the table it changes: [160 ms](server.md#writing) for 10M rows, also for one row. `INSERT` does not.
-- `INSERT` holds all new rows in memory as single values before it stores them. For much data, `append` with a CSV
-  or Parquet file is the better way.
+- In the server every `UPDATE` and `DELETE` copies the table it changes: [about 70 ms](server.md#writing) for 10M rows, also for one row. `INSERT` does not.
+- `INSERT` and `CREATE TABLE ... AS` hold all new rows in memory as single values before it stores them. For much data, [`COPY`](sql.md#copy) with a CSV
+  or Parquet file is the better way. The types of a CSV file are never guessed, so its header or an existing table has to say them.
 - [Parquet files](storage-design.md#loading-parquet) are loaded, not queried in place. Nested values, times of day, UUIDs and
   decimals with more than 18 digits are refused. So are some columns of unsigned 32-bit integers in files that DuckDB wrote with
   `PARQUET_VERSION v2`, because the decoder does not accept how they are stored.
@@ -62,7 +62,7 @@
   executable; see [jit.md](jit.md).
 - The server listens on 127.0.0.1 only and has no authentication or encryption, also on the port for
   [clients of PostgreSQL](postgres.md). With `--write`, every program and
-  user on the machine can change the tables.
+  user on the machine can change and drop the tables.
 - The parsers are fuzzed by mutation in the test suite, not by a coverage-guided fuzzer.
 
 **Evidence**

@@ -19,7 +19,7 @@ pub type OnSync = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 /// A directory in memory that outlives its stores.
 #[derive(Clone, Default)]
 pub struct Disk {
-    files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    pub files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     on_sync: Arc<Mutex<Option<OnSync>>>,
 }
 
@@ -103,7 +103,7 @@ pub fn start_with(disk: &Disk, options: Options, read: Runner, write: Runner) ->
 
 pub fn writes(disk: &Disk, run: Runner) -> Writes {
     let (changed, checkpoint_failed) = (Box::new(|_: &_, _: &_, _| {}), Box::new(|e: &_| panic!("{e}")));
-    Writes { store: disk.store(), run, changed, checkpoint_at: None, checkpoint_failed }
+    Writes { store: disk.store(), run, changed, checkpoint_at: None, checkpoint_failed, files: None }
 }
 
 /// A server that makes a checkpoint as soon as it is worth it.

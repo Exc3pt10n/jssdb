@@ -24,6 +24,8 @@ pub struct Change {
     /// The query's input: these columns, then one with row numbers.
     reads: Vec<usize>,
     numbers: String,
+    /// Of the whole table.
+    schema: Schema,
     /// Yields the number of each row to change, then the new values of `columns`.
     plan: Plan,
 }
@@ -107,7 +109,7 @@ pub(crate) fn compile_change(sql: &str, edit: Edit, catalog: &dyn Catalog) -> Re
     let (group, having, order, limit, offset) = (vec![], None, vec![], None, 0);
     let select = Select { distinct: false, items, from, filter, group, having, order, limit, offset };
     let Query { plan, .. } = compile(&select, &One(&table, Schema::new(input)))?;
-    Ok(Change { table, columns, reads, numbers, plan })
+    Ok(Change { table, columns, reads, numbers, schema: schema.clone(), plan })
 }
 
 impl Change {
@@ -119,6 +121,9 @@ impl Change {
         table: &Table,
         mut run: impl FnMut(&ValidatedPlan, &Database) -> Result<Vec<Vec<Value>>, E>,
     ) -> Result<Replacement, E> {
+        if *table.schema() != self.schema {
+            return Err(Error::Validation(format!("table '{}' was changed", self.table)).into());
+        }
         let mut removed: Vec<Range<usize>> = Vec::new();
         let mut added = table.select(&[])?;
         // Counted from the start of a piece, so that all pieces share them.

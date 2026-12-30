@@ -12,8 +12,8 @@ mod select;
 pub use chunks::{Chunk, Plain};
 pub use jssdb_buffer::{Buffer, Text};
 #[doc(hidden)]
-pub use csv::read_csv_with;
-pub use csv::{load_csv, read_csv};
+pub use csv::{read_csv_as_with, read_csv_with};
+pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as};
 pub use dictionary::{Dictionary, EncodingReport};
 
 use chunks::View;

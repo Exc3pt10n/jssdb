@@ -23,6 +23,7 @@ success   COLUMNS name:type\tname:type\n     a nullable type ends in '?'
           ROW value\tvalue\n                 once per row
           END <rows> ordered|unordered\n
           DONE <rows> inserted|deleted|updated\n   instead, if the statement changed a table
+          DONE <rows> created|replaced|dropped|unchanged\n   instead, for CREATE and DROP TABLE
           DONE <rows> begun|committed|rolled back\n   instead, for a transaction
 failure   ERROR <code> <message>\n
 ```
@@ -40,8 +41,9 @@ byte is sent. A response without `END`, `DONE` or `ERROR` was cut off.
 | `sql`, `plan` | The query is invalid | stays open |
 | `execution` | Overflow, division by zero or an engine limit | stays open |
 | `read-only` | The server does not allow changes, or no longer since a write failed. Nothing was changed | stays open |
-| `storage` | Storing a change failed. [Only a restart](#writing) shows whether it took effect | stays open |
-| `transaction` | There is no transaction to end, or one is already open | stays open |
+| `file` | The [file](#loading-files) to load cannot be read, does not fit the table, or is none that may be loaded. Nothing was changed | stays open |
+| `storage` | Storing a change failed. The message says whether nothing was changed or [only a restart](#writing) shows whether it took effect | stays open |
+| `transaction` | There is no transaction to end, one is already open, or the statement cannot be part of one | stays open |
 | `conflict` | Another client has changed the same rows. The transaction is over and nothing was stored; repeat it | stays open |
 | `aborted` | An earlier statement of the transaction failed. For `COMMIT`: nothing was stored, and the transaction is over | stays open |
 | `limit` | Too many result rows | stays open |
@@ -64,13 +66,14 @@ reset instead of the message.
 
 ```rust
 let checkpoint_at = Some(64 << 20);
-let writes = Writes { store, run, changed, checkpoint_at, checkpoint_failed };   // `run` executes the queries of the changes
+let writes = Writes { store, run, changed, checkpoint_at, checkpoint_failed, files: None };   // `run` executes the queries of the changes
 let server = jssdb_server::serve_writes(listener, writes, options, run_queries)?;
 ```
 
-`jssdb serve --write --data DIR` also accepts [`INSERT`](sql.md#insert), [`DELETE` and `UPDATE`](sql.md#delete-and-update).
+`jssdb serve --write --data DIR` also accepts [`INSERT`](sql.md#insert), [`DELETE` and `UPDATE`](sql.md#delete-and-update), and
+[`CREATE TABLE` and `DROP TABLE`](sql.md#create-table-and-drop-table). An empty directory is a database without tables, so a server can start with one.
 Without `--write` they are refused with `read-only`. **Every program and every user on the machine can then
-change and delete all rows**, and there is no undo. The server keeps the database directory locked, so
+change and delete all rows and tables**, and there is no undo. The server keeps the database directory locked, so
 no other `jssdb` command can use it meanwhile. JQIR only reads.
 
 - **Queries see one version.** A query works on the tables as they were when it arrived, whatever is written while it
@@ -91,22 +94,82 @@ no other `jssdb` command can use it meanwhile. JQIR only reads.
 **Adding rows is cheap, changing them is not.** `INSERT` writes behind the rows that are there, and running queries do not
 notice. `UPDATE` and `DELETE` copy the whole table, since running queries may still read the old one. For a moment it then exists twice, and
 old versions stay in memory as long as a query uses them. Measured on a cloud machine with 4 cores and one client, median of
-20 to 40 statements, with an integer key, another integer, a float and an encoded text:
+20 statements, with an integer key, another integer, a float and an encoded text:
 
 | Statement | 100,000 rows | 10M rows |
 |---|---|---|
-| `INSERT` of 1 row | 0.2 ms | 0.3 ms |
+| `INSERT` of 1 row | 0.2 ms | 0.2 ms |
 | `INSERT` of 1 row between `BEGIN` and `COMMIT` | 0.3 ms | 0.3 ms |
-| `INSERT` of 1000 rows | 1.9 ms | 2.0 ms |
-| `INSERT` of 1 row with a new text | 0.4 ms | 36 ms |
-| `DELETE` of 1 row | 2.1 ms | 164 ms |
-| `UPDATE` of 1 row | 1.9 ms | 160 ms |
+| `INSERT` of 1000 rows | 2.5 ms | 2.2 ms |
+| `INSERT` of 1 row with a new text | 0.4 ms | 44 ms |
+| `DELETE` of 1 row | 1.1 ms | 75 ms |
+| `UPDATE` of 1 row | 1.4 ms | 68 ms |
 
-- The first `INSERT` after a start, and one from time to time when the reserved memory is used up, copies the table: 46 ms here.
+- The first `INSERT` after a start, and one from time to time when the reserved memory is used up, copies the table: 49 ms here.
 - **A new text in an encoded column** renumbers all rows, see [dictionaries](storage-design.md#dictionary-encoded-text).
-- Beside a client that inserted without a pause into the large table, a grouping of its 10M rows took 39 ms instead of 29, and an `INSERT` 0.2 ms.
+- Beside a client that inserted without a pause into the large table, a grouping of its 10M rows took 39 ms instead of 34, and an `INSERT` 0.2 ms.
 
 `cargo run --release -p jssdb-server --example measure_writes -- NEW_DIR` repeats this.
+
+### Creating and replacing tables
+
+`CREATE TABLE`, `CREATE [OR REPLACE] TABLE ... AS SELECT` and `DROP TABLE` follow the rules above, so a table can be rebuilt while others read it:
+
+- **Queries see the old table or the new one, never a part or none.** One that runs keeps the old one to its end.
+- The new content is computed first and then written to a file of its own. Until that is durable, nothing has changed.
+  If it cannot be written, for example on a full disk, the answer is `storage` with the note that nothing was changed, and writing goes on.
+- **Other writes wait** while the content is computed and stored, since it may depend on them.
+- **A statement that waited meanwhile may no longer fit**, because its table has got other columns or is gone. It then fails with
+  `execution` and changes nothing. If the table has the same columns as before, it applies to the new table.
+- An open transaction that has changed the table gets `conflict` at `COMMIT`. `CREATE TABLE` and `DROP TABLE` cannot be part of a
+  transaction yet, so replacing two tables is two steps that others can see one after the other.
+- With `--salvage`, damaged tables are left alone: no statement creates, replaces or drops one. That takes `jssdb recover` or `jssdb drop`.
+
+On a cloud machine with 4 cores, from a table with 5M rows of an integer key, another integer, a float and an encoded text, two or three runs each:
+
+| `CREATE OR REPLACE TABLE a AS` | New rows | Time |
+|---|---|---|
+| `SELECT g, k, sum(x) ... GROUP BY g, k` | 1,000 | 0.07 s |
+| `SELECT * ... WHERE id < 1000000` | 1M | 0.4 to 0.5 s |
+| `SELECT *` | 5M | 2.1 to 2.2 s |
+
+For the last one the process grew from 0.4 to 1.5 GB, since the result exists as single values before it becomes a table.
+
+### Loading files
+
+`jssdb serve --write --data DIR --files FILES` lets clients load the CSV and Parquet files in the directory FILES with
+[`COPY`](sql.md#copy) and `CREATE TABLE ... AS FROM`:
+
+```sql
+COPY orders FROM '2027/january.csv' (DELIMITER ';')
+CREATE OR REPLACE TABLE customers AS FROM 'customers.parquet'
+```
+
+**The server reads the file, with its own rights, and whoever loads a file can then read it.** So without `--files` no file is
+loaded, and with it only what lies in that directory or below:
+
+- A path is relative to the directory. Absolute paths, drives, `..` and, on Windows, any colon are refused.
+- A link is followed only if it ends in the directory. Pipes and devices are refused.
+- Whoever can write to the directory decides what is in it, so it should not be the database directory, or one that others can change.
+
+Everything else is as for other writes: all rows of a file are stored or none, and running queries keep the old table.
+
+- **Others can write while the file is read.** Only storing the rows takes a turn. If the table got other columns
+  meanwhile, the statement fails and changes nothing.
+- **Files are loaded one after the other**, since each uses all cores. `--memory` does not limit loading: the content of the
+  file has to fit into memory beside the tables, and with `COPY` the table exists twice for a moment.
+- `query_timeout` includes reading the file, so very large ones may need a higher `--timeout`.
+- In a [transaction](#transactions) `COPY` works like `INSERT`, so `DELETE` and `COPY` can exchange the rows of several tables at once.
+  `CREATE TABLE ... AS FROM` is not possible there yet.
+
+On a cloud machine with 4 cores, a file with 5M rows of two integers, a float and a text (117 MiB as CSV), two or three runs each unless noted:
+
+| Statement | CSV | Parquet, one run |
+|---|---|---|
+| `CREATE OR REPLACE TABLE ... AS FROM` | 0.7 s | 0.5 s |
+| `COPY` into a table that has 5M or 10M rows | 1.1 to 1.5 s | 0.9 s |
+
+A small query that another client repeated during the CSV runs never took longer than 9 ms.
 
 ### Checkpoints
 

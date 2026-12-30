@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Small enough for a core's own cache, large enough to make cutting cheap.
 const CHUNK_BYTES: usize = 1 << 20;
+/// UTF-8 byte order mark, which Excel writes.
+const BOM: &[u8] = "\u{feff}".as_bytes();
 
 /// `read_csv` for text in memory.
 pub fn load_csv(text: &str) -> Result<Table> {
@@ -30,10 +32,56 @@ pub fn read_csv(input: impl Read + Send) -> Result<Table> {
 /// affects the result.
 #[doc(hidden)]
 pub fn read_csv_with(input: impl Read + Send, chunk_bytes: usize, threads: usize) -> Result<Table> {
-    let mut chunks = Chunks { input, size: chunk_bytes.max(1), rest: Vec::new(), ended: false };
-    let first = chunks.next().unwrap_or(Ok(Vec::new())).map_err(unreadable)?;
-    let mut records = Records::new(&first);
-    let fields = header(&mut records).map_err(|m| bad_record(1, m))?;
+    load(input, chunk_bytes, threads, &CsvOptions::default())
+}
+
+/// `read_csv_as` with a chosen chunk size and thread count.
+#[doc(hidden)]
+pub fn read_csv_as_with(input: impl Read + Send, chunk_bytes: usize, threads: usize, options: &CsvOptions) -> Result<Table> {
+    load(input, chunk_bytes, threads, options)
+}
+
+/// How a CSV file is written, and what its columns are.
+#[derive(Clone, Copy, Debug)]
+pub struct CsvOptions<'a> {
+    /// An ASCII character other than a quote or a line break.
+    pub delimiter: u8,
+    /// Without a header, the columns are all of `types` in their order.
+    pub header: bool,
+    /// Gives the types by name, so that the header needs none. The header may name some of
+    /// these columns in any order. If it says a type, too, that must be the same.
+    pub types: Option<&'a Schema>,
+}
+
+impl Default for CsvOptions<'_> {
+    fn default() -> Self {
+        CsvOptions { delimiter: b',', header: true, types: None }
+    }
+}
+
+/// `read_csv` for other kinds of CSV. The table has the columns that the file has. A byte order
+/// mark at the beginning is skipped.
+pub fn read_csv_as(input: impl Read + Send, options: &CsvOptions) -> Result<Table> {
+    if !options.delimiter.is_ascii() || matches!(options.delimiter, b'"' | b'\n' | b'\r') {
+        return Err(Error::Storage("this character cannot separate csv fields".into()));
+    }
+    load(input, CHUNK_BYTES, parallel::available(), options)
+}
+
+fn load(input: impl Read + Send, chunk_bytes: usize, threads: usize, options: &CsvOptions) -> Result<Table> {
+    let delimiter = options.delimiter;
+    let mut chunks = Chunks { input, size: chunk_bytes.max(1), delimiter, rest: Vec::new(), ended: false };
+    let mut first = chunks.next().unwrap_or(Ok(Vec::new())).map_err(unreadable)?;
+    if first.starts_with(BOM) {
+        first.drain(..BOM.len());
+    }
+    let mut records = Records::new(&first, delimiter);
+    let headers = usize::from(options.header);
+    let fields = match (options.header, options.types) {
+        (true, types) => header(&mut records, types).map_err(|m| bad_record(1, m))?,
+        (false, Some(types)) => types.fields.clone(),
+        (false, None) => return Err(Error::Storage("a csv file without a header needs a table that gives the types".into())),
+    };
     let body = first[records.at..].to_vec();
 
     let threads = if chunks.ended { 1 } else { threads };
@@ -42,7 +90,7 @@ pub fn read_csv_with(input: impl Read + Send, chunk_bytes: usize, threads: usize
     // file is found even if a later one stops the reading.
     let chunks = std::iter::once(Ok(body)).chain(chunks).take_while(|_| !failed.load(Ordering::Relaxed));
     let parsed = parallel::map(chunks, threads, |chunk| {
-        let parsed = chunk.map(|c| parse(&c, &fields));
+        let parsed = chunk.map(|c| parse(&c, &fields, delimiter));
         if !matches!(parsed, Ok(Ok(_))) {
             failed.store(true, Ordering::Relaxed);
         }
@@ -52,7 +100,7 @@ pub fn read_csv_with(input: impl Read + Send, chunk_bytes: usize, threads: usize
     let mut columns: Vec<Vec<Chunk>> = fields.iter().map(|_| Vec::with_capacity(parsed.len())).collect();
     let mut rows = 0;
     for chunk in parsed {
-        let parts = chunk.map_err(unreadable)?.map_err(|(row, m)| bad_record(rows + row + 2, m))?;
+        let parts = chunk.map_err(unreadable)?.map_err(|(row, m)| bad_record(rows + row + 1 + headers, m))?;
         rows += parts[0].len;
         columns.iter_mut().zip(parts).for_each(|(c, p)| c.push(p));
     }
@@ -68,12 +116,15 @@ fn bad_record(number: usize, message: String) -> Error {
     Error::Storage(format!("csv record {number}: {message}"))
 }
 
-fn header(records: &mut Records) -> std::result::Result<Vec<Field>, String> {
+fn header(records: &mut Records, types: Option<&Schema>) -> std::result::Result<Vec<Field>, String> {
     if !records.next()? {
         return Err("missing header".into());
     }
     let field = |s: &Span| {
         let h = s.text(records.text);
+        if let Some(types) = types {
+            return typed(&h, types);
+        }
         let (name, ty) = h.rsplit_once(':').ok_or_else(|| format!("'{h}' lacks a type"))?;
         let (ty, nullable) = ty.strip_suffix('?').map_or((ty, false), |t| (t, true));
         let (ty, meaning) = Meaning::parse_type(ty).ok_or_else(|| format!("unknown type '{ty}'"))?;
@@ -82,10 +133,26 @@ fn header(records: &mut Records) -> std::result::Result<Vec<Field>, String> {
     records.spans.iter().map(field).collect()
 }
 
+/// The field of `types` that a header without types, or with the same type, names.
+fn typed(h: &str, types: &Schema) -> std::result::Result<Field, String> {
+    if let Some(i) = types.index_of(h) {
+        return Ok(types.fields[i].clone());
+    }
+    let declared = h.rsplit_once(':').and_then(|(name, ty)| {
+        Some((types.index_of(name)?, Meaning::parse_type(ty.strip_suffix('?').unwrap_or(ty))?))
+    });
+    match declared.map(|(i, ty)| (&types.fields[i], ty)) {
+        Some((f, ty)) if ty == (f.ty, f.meaning) => Ok(f.clone()),
+        Some((f, _)) => Err(format!("'{h}', but the column of the table is {}", f.type_name())),
+        None => Err(format!("the table has no column '{h}'")),
+    }
+}
+
 /// Cuts the input into pieces of about `size` bytes that end where a record ends.
 struct Chunks<R> {
     input: R,
     size: usize,
+    delimiter: u8,
     /// Read, but not part of a chunk yet.
     rest: Vec<u8>,
     ended: bool,
@@ -96,7 +163,7 @@ impl<R: Read> Iterator for Chunks<R> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut chunk = std::mem::take(&mut self.rest);
-        let mut cut = Cut::default();
+        let mut cut = Cut { delimiter: self.delimiter, at: 0, quoted: false, end: 0 };
         while !self.ended {
             // Doubling keeps a very long record from being copied over and over.
             let wanted = self.size.max(chunk.len() * 2) - chunk.len();
@@ -120,8 +187,8 @@ impl<R: Read> Iterator for Chunks<R> {
 
 /// Finds the end of the last complete record without splitting fields. It agrees
 /// with `Records` up to the first malformed record, and nothing after that counts.
-#[derive(Default)]
 struct Cut {
+    delimiter: u8,
     at: usize,
     quoted: bool,
     end: usize,
@@ -150,7 +217,7 @@ impl Cut {
                 }
                 let Some(q) = quote else { break };
                 // Elsewhere than at the start of a field it is an ordinary character.
-                self.quoted = q == 0 || matches!(bytes[q - 1], b',' | b'\n');
+                self.quoted = q == 0 || bytes[q - 1] == b'\n' || bytes[q - 1] == self.delimiter;
                 self.at = q + 1;
             }
         }
@@ -183,6 +250,7 @@ impl Span {
 
 struct Records<'a> {
     text: &'a str,
+    delimiter: u8,
     /// The input goes on after `text`, but not as UTF-8.
     invalid: bool,
     at: usize,
@@ -191,12 +259,12 @@ struct Records<'a> {
 }
 
 impl<'a> Records<'a> {
-    fn new(bytes: &'a [u8]) -> Records<'a> {
+    fn new(bytes: &'a [u8], delimiter: u8) -> Records<'a> {
         let (text, invalid) = match std::str::from_utf8(bytes) {
             Ok(t) => (t, false),
             Err(e) => (std::str::from_utf8(&bytes[..e.valid_up_to()]).expect("checked"), true),
         };
-        Records { text, invalid, at: 0, spans: Vec::new() }
+        Records { text, delimiter, invalid, at: 0, spans: Vec::new() }
     }
 
     /// Go to the next record; false if there is none.
@@ -235,14 +303,14 @@ impl<'a> Records<'a> {
                 self.at = from;
                 from - 1
             } else {
-                let special = |b: &u8| matches!(b, b',' | b'\n' | b'\r');
+                let special = |b: &u8| *b == self.delimiter || matches!(b, b'\n' | b'\r');
                 self.at = bytes[start..].iter().position(special).map_or(bytes.len(), |n| start + n);
                 self.at
             };
             self.spans.push(Span { start, end, quoted, escaped });
             let line_break = match &bytes[self.at..] {
                 [] => return Ok(false),
-                [b',', ..] => {
+                [b, ..] if *b == self.delimiter => {
                     self.at += 1;
                     continue;
                 }
@@ -298,9 +366,9 @@ fn push<T>(to: &mut Vec<T>, value: Option<T>) -> bool {
 }
 
 /// Parse whole records, one part per column. Errors carry the row within the chunk.
-fn parse(chunk: &[u8], fields: &[Field]) -> std::result::Result<Vec<Chunk>, (usize, String)> {
+fn parse(chunk: &[u8], fields: &[Field], delimiter: u8) -> std::result::Result<Vec<Chunk>, (usize, String)> {
     let mut parts: Vec<Chunk> = fields.iter().map(|f| Chunk::empty(f.ty)).collect();
-    let mut records = Records::new(chunk);
+    let mut records = Records::new(chunk, delimiter);
     let mut row = 0;
     while records.next().map_err(|m| (row, m))? {
         if records.spans.len() != fields.len() {

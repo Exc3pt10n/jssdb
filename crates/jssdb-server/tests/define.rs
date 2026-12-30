@@ -1,0 +1,233 @@
+//! Creating, replacing and dropping tables through the server.
+mod common;
+mod disk;
+
+use common::Client;
+use disk::{SOON, assert_error, disk, start, start_with, vectorized};
+use jssdb_persist::{Dir, Store};
+use jssdb_server::{Options, Runner, ServerHandle, Writes, serve_writes};
+use std::io;
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+const SUM: &str = "SELECT count(*) AS n, sum(v) AS v FROM t";
+
+#[test]
+fn tables_are_created_replaced_and_dropped() {
+    let disk = disk();
+    let s = start(&disk, Options::default());
+    let (mut a, mut b) = (Client::new(&s), Client::new(&s));
+    assert_eq!(a.sql("CREATE TABLE new (id BIGINT NOT NULL, p DECIMAL(9,2), d DATE)"), ["DONE 0 created"]);
+    assert_eq!(b.sql("INSERT INTO new VALUES (1, 2.5, '2027-01-01')"), ["DONE 1 inserted"]);
+    assert_eq!(a.sql("SELECT * FROM new"), ["COLUMNS id:i64\tp:decimal(18,2)?\td:date?", "ROW 1\t2.50\t2027-01-01", "END 1 unordered"]);
+    assert_eq!(b.sql("CREATE TABLE sums AS SELECT s, sum(v) AS v FROM t GROUP BY s"), ["DONE 3 created"]);
+    assert_eq!(a.sql("CREATE TABLE IF NOT EXISTS sums (x BIGINT)"), ["DONE 0 unchanged"]);
+    // With other columns, from its own old rows.
+    assert_eq!(a.sql("CREATE OR REPLACE TABLE t AS SELECT k AS id, v * 2 AS w FROM t WHERE k > 1"), ["DONE 3 replaced"]);
+    assert_eq!(b.sql("DROP TABLE big"), ["DONE 0 dropped"]);
+    assert_eq!(b.sql("DROP TABLE IF EXISTS big"), ["DONE 0 unchanged"]);
+    for q in ["SELECT count(*) FROM big", "CREATE TABLE t (a BIGINT)", "CREATE TABLE x (a INTEGER)"] {
+        assert_error(&a.sql(q), "sql");
+    }
+    assert_error(&a.sql("CREATE OR REPLACE TABLE t AS SELECT 1 / (id - 2) AS a FROM t"), "execution integer division by zero");
+    // The log has an entry of a table that is then replaced, and one of its successor.
+    assert_eq!(a.sql("INSERT INTO t VALUES (9, 9)"), ["DONE 1 inserted"]);
+    assert_eq!(a.sql("CREATE OR REPLACE TABLE t AS SELECT * FROM t WHERE id > 2"), ["DONE 3 replaced"]);
+    assert_eq!(a.sql("INSERT INTO t VALUES (10, 10)"), ["DONE 1 inserted"]);
+    let check = |s: &ServerHandle| {
+        let mut c = Client::new(s);
+        assert_eq!(c.sql("SELECT * FROM t ORDER BY id")[1..5], ["ROW 3\t200", "ROW 4\t200", "ROW 9\t9", "ROW 10\t10"]);
+        assert_eq!(c.sql("SELECT * FROM sums ORDER BY s")[1..4], ["ROW a\t200", "ROW b\t100", "ROW \\N\t100"]);
+        assert_error(&c.sql("SELECT count(*) FROM big"), "sql");
+    };
+    check(&s);
+    s.shutdown();
+    check(&start(&disk, Options::default()));
+}
+
+#[test]
+fn a_running_query_keeps_a_table_that_is_replaced_or_dropped() {
+    let (started, starts) = mpsc::channel();
+    let (go, gone) = mpsc::channel::<()>();
+    let gone = Mutex::new(gone);
+    let held = AtomicUsize::new(2);
+    let read: Runner = Box::new(move |p, db, running, cancel| {
+        if held.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            started.send(()).unwrap();
+            gone.lock().unwrap().recv_timeout(SOON).unwrap();
+        }
+        vectorized()(p, db, running, cancel)
+    });
+    let s = start_with(&disk(), Options::default(), read, vectorized());
+    let mut slow = [Client::new(&s), Client::new(&s)];
+    for c in &mut slow {
+        c.send(format!("SQL {}\n{SUM}", SUM.len()).as_bytes());
+        starts.recv_timeout(SOON).unwrap();
+    }
+    let mut c = Client::new(&s);
+    assert_eq!(c.sql("CREATE OR REPLACE TABLE t (other TEXT)"), ["DONE 0 replaced"]);
+    go.send(()).unwrap();
+    assert_eq!(c.sql("DROP TABLE t"), ["DONE 0 dropped"]);
+    go.send(()).unwrap();
+    for c in &mut slow {
+        assert_eq!(c.receive()[1], "ROW 4\t400");
+    }
+    assert_error(&c.sql(SUM), "sql");
+}
+
+/// One client replaces a table again and again while others read and write it.
+#[test]
+fn readers_see_a_replaced_table_whole_and_no_write_goes_to_the_wrong_one() {
+    let disk = disk();
+    let s = start(&disk, Options::default());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let refused = AtomicUsize::new(0);
+    let replace = |c: &mut Client, i: usize| {
+        let columns = ["k, v", "v, k"][i % 2];
+        let q = format!("CREATE OR REPLACE TABLE t AS SELECT {columns} FROM (SELECT i + 10 AS k, k - k + {i} AS v FROM big WHERE i < 1000)");
+        assert_eq!(c.sql(&q), ["DONE 1000 replaced"]);
+    };
+    // The others would delete a row of the original table.
+    replace(&mut Client::new(&s), 150);
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut c = Client::new(&s);
+                while !done.load(Ordering::SeqCst) {
+                    // Each version holds 1000 rows of one kind, and maybe rows with v = 0.
+                    let r = c.sql("SELECT sum(v) AS s, min(CASE WHEN v > 0 THEN v END) AS a, max(v) AS b FROM t");
+                    let cells: Vec<i64> = r[1][4..].split('\t').map(|x| x.parse().unwrap()).collect();
+                    assert!(cells[0] == 1000 * cells[1] && cells[1] == cells[2], "{r:?}");
+                }
+            });
+        }
+        scope.spawn(|| {
+            let mut c = Client::new(&s);
+            while !done.load(Ordering::SeqCst) {
+                for q in ["INSERT INTO t (v, k) VALUES (0, 0)", "UPDATE t SET k = k + 1 WHERE v = 0", "DELETE FROM t WHERE k = 1"] {
+                    // The columns change places between compiling and executing.
+                    let r = c.sql(q);
+                    if !r[0].starts_with("DONE") {
+                        assert!(r[0].starts_with("ERROR execution") && r[0].contains("changed"), "{r:?}");
+                        refused.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+        let mut c = Client::new(&s);
+        for i in 1..150 {
+            replace(&mut c, i);
+        }
+        done.store(true, Ordering::SeqCst);
+    });
+    println!("{refused:?} statements did not fit any more");
+    let want = Client::new(&s).sql(SUM);
+    s.shutdown();
+    assert_eq!(Client::new(&start(&disk, Options::default())).sql(SUM), want);
+}
+
+#[test]
+fn a_statement_that_waited_while_its_table_was_replaced_is_refused() {
+    let (started, starts) = mpsc::channel();
+    let (go, gone) = mpsc::channel::<()>();
+    let gone = Mutex::new(gone);
+    let read: Runner = Box::new(move |p, db, running, cancel| {
+        started.send(()).unwrap();
+        gone.lock().unwrap().recv_timeout(SOON).unwrap();
+        vectorized()(p, db, running, cancel)
+    });
+    let s = start_with(&disk(), Options::default(), read, vectorized());
+    let mut first = Client::new(&s);
+    let replace = "CREATE OR REPLACE TABLE t AS SELECT v AS w FROM t WHERE k = 1";
+    first.send(format!("SQL {}\n{replace}", replace.len()).as_bytes());
+    starts.recv_timeout(SOON).unwrap();
+    let waiting = ["DELETE FROM t WHERE v = 1", "UPDATE t SET v = 7", "INSERT INTO t SELECT k, v, s FROM t", "CREATE TABLE t2 AS SELECT v FROM t"];
+    let mut clients = waiting.map(|q| {
+        let mut c = Client::new(&s);
+        c.send(format!("SQL {}\n{q}", q.len()).as_bytes());
+        c
+    });
+    // They should be compiled against the old table by then. If one is late, it is refused as well.
+    thread::sleep(Duration::from_millis(300));
+    go.send(()).unwrap();
+    assert_eq!(first.receive(), ["DONE 1 replaced"]);
+    for (c, q) in clients.iter_mut().zip(waiting) {
+        let r = c.receive();
+        assert!(r[0].starts_with("ERROR execution") || r[0].starts_with("ERROR sql"), "{q}: {r:?}");
+    }
+    go.send(()).unwrap();
+    assert_eq!(first.sql("SELECT w FROM t")[1..], ["ROW 100", "END 1 unordered"]);
+}
+
+#[test]
+fn a_full_disk_stops_a_new_table_and_nothing_else() {
+    let disk = disk();
+    let s = start(&disk, Options::default());
+    let before = disk.list().unwrap();
+    disk.on_sync(|| Err(io::Error::other("disk full")));
+    let mut c = Client::new(&s);
+    for q in ["CREATE TABLE new AS SELECT * FROM big", "CREATE OR REPLACE TABLE t (a BIGINT)"] {
+        assert_error(&c.sql(q), "storage I/O error: disk full; nothing was changed, and writing goes on");
+    }
+    assert_eq!(disk.list().unwrap(), before, "files are left over");
+    disk.on_sync(|| Ok(()));
+    assert_eq!(c.sql("INSERT INTO t VALUES (5, 100, NULL)"), ["DONE 1 inserted"]);
+    assert_eq!(c.sql("CREATE TABLE new AS SELECT k FROM t"), ["DONE 5 created"]);
+    s.shutdown();
+    let store = disk.store();
+    assert_eq!(["t", "new"].map(|t| store.database().table(t).unwrap().rows()), [5, 5]);
+}
+
+#[test]
+fn a_damaged_table_is_never_replaced_or_dropped() {
+    let disk = disk();
+    // The file of `t`.
+    disk.files.lock().unwrap().get_mut("table-2.dat").unwrap()[0] ^= 1;
+    let store = Store::open_salvage_in(Box::new(disk.clone())).unwrap();
+    assert_eq!(store.damaged()[0].table, "t");
+    let writes = Writes {
+        store,
+        run: vectorized(),
+        changed: Box::new(|_, _, _| {}),
+        checkpoint_at: None,
+        checkpoint_failed: Box::new(|e| panic!("{e}")),
+        files: None,
+    };
+    let s = serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), writes, Options::default(), vectorized()).unwrap();
+    let mut c = Client::new(&s);
+    for q in ["CREATE TABLE t (a BIGINT)", "CREATE OR REPLACE TABLE t (a BIGINT)", "CREATE TABLE IF NOT EXISTS t (a BIGINT)", "DROP TABLE IF EXISTS t"] {
+        assert_error(&c.sql(q), "execution table 't' is damaged");
+    }
+    assert_eq!(c.sql("DROP TABLE big"), ["DONE 0 dropped"]);
+    assert!(disk.list().unwrap().contains(&"table-2.dat".to_string()));
+}
+
+#[test]
+fn a_transaction_notices_that_its_table_was_replaced() {
+    let s = start(&disk(), Options::default());
+    let (mut a, mut b) = (Client::new(&s), Client::new(&s));
+    for change in ["CREATE OR REPLACE TABLE t AS SELECT * FROM t", "DROP TABLE t"] {
+        assert_eq!(a.sql("BEGIN"), ["DONE 0 begun"]);
+        assert_eq!(a.sql("INSERT INTO t VALUES (5, 100, NULL)"), ["DONE 1 inserted"]);
+        assert!(b.sql(change)[0].starts_with("DONE"));
+        // It goes on with its own version, but cannot store it.
+        assert_eq!(a.sql(SUM)[1], "ROW 5\t500");
+        assert_error(&a.sql("COMMIT"), "conflict");
+    }
+    assert_error(&a.sql(SUM), "sql");
+    // Another table is no obstacle, and neither is a change that is not made.
+    assert_eq!(a.sql("BEGIN"), ["DONE 0 begun"]);
+    assert_eq!(a.sql("DELETE FROM big WHERE i > 1"), ["DONE 199998 deleted"]);
+    assert_eq!(b.sql("CREATE TABLE t (a BIGINT)"), ["DONE 0 created"]);
+    assert_eq!(b.sql("CREATE TABLE IF NOT EXISTS big (a BIGINT)"), ["DONE 0 unchanged"]);
+    assert_eq!(a.sql("COMMIT"), ["DONE 199998 committed"]);
+    // Not possible yet inside one, which then has failed.
+    assert_eq!(a.sql("BEGIN"), ["DONE 0 begun"]);
+    assert_error(&a.sql("DROP TABLE t"), "transaction");
+    assert_error(&a.sql("DROP TABLE t"), "aborted");
+    assert_eq!(a.sql("ROLLBACK"), ["DONE 0 rolled back"]);
+    assert_eq!(a.sql("DROP TABLE t"), ["DONE 0 dropped"]);
+}

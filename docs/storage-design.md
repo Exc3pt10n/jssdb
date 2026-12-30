@@ -29,6 +29,8 @@ all threads straight into typed column parts, which are joined at the end. Findi
 order, because a line break inside quotes ends no record. Chunk size and thread count change neither
 the table nor the error: the first bad record of the file is reported, by number.
 
+`read_csv_as` also takes other delimiters, files without a header, and the types from a table.
+
 The tests compare it with a simple loader on 30,000 randomly damaged files.
 
 ## Loading Parquet
@@ -101,6 +103,10 @@ turns a plain column into an encoded one.
 written anew, whether one row goes or a million. In return nothing else in the engine has to know about deleted
 rows, and queries are as fast as on a table that never had them. A dictionary keeps only the strings that are still used.
 
+Beyond copying, little is done again: zones before the first removed row stay, and a dictionary is only renumbered if one of its strings is gone.
+Rows to change are searched in pieces of 1,048,576. `Column::slice` lends numbers and codes to these without copying, together with their zones,
+so searching 10M rows for a number takes about 3 ms.
+
 There is no changing in place. An update removes the old rows and [appends the new versions](#deleting-and-changing-rows),
 so changed rows move to the end. If a table is clustered by some column, zone maps skip less after many updates.
 
@@ -128,6 +134,7 @@ the head and the content of a log entry. They detect accidental damage, not forg
 synced, then the manifest is replaced: write `MANIFEST.tmp`, sync it, rename it over
 `MANIFEST`, sync the directory. The rename is the commit point. Then `MANIFEST.copy` is written in
 place and synced, and only after that are files no longer named deleted, by the next open if necessary.
+`Store::switch_tables` does this for any number of tables with one manifest, so all of them change or none.
 
 **Append.** One log entry holds all rows of the call. It is written and synced before the
 call returns. Entries name the table's file id, so entries for a table that was since dropped
@@ -176,7 +183,7 @@ that size has been compared with the length of the file.
 
 ### What survives a crash
 
-The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`, or one
+The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`, `switch_tables`, or one
 `append`, `replace_rows` or `commit` with all its rows. There is nothing that spans calls.
 
 - After a crash of the process, opening yields every call that had returned successfully, in
@@ -185,7 +192,7 @@ The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`
   system calls keep their word (next section).
 - If a call returns an I/O error, it is unknown whether it took effect. The handle then
   refuses further writes. Reads show the state without that call. Reopening decides it.
-- The exception is a checkpoint that fails before its commit. It changes nothing, and the handle goes on.
+- The exception is a checkpoint, or creating or replacing tables, that fails before its commit. It changes nothing, and the handle goes on.
 
 A `Store` itself knows no transactions over several calls. The [server](server.md#transactions) builds them on `commit`,
 with snapshot isolation. Constraints other than types and NOT NULL do not exist. One `Store` may have the

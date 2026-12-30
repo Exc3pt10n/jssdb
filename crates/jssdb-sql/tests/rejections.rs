@@ -105,7 +105,7 @@ fn unsupported_constructs_are_named() {
 fn syntax_errors() {
     check(Syntax, &[
         ("", "expected SELECT"),
-        ("DROP TABLE t", "expected SELECT, found 'DROP'"),
+        ("ALTER TABLE t", "expected SELECT, found 'ALTER'"),
         ("SELECT FROM t", "expected an expression, found 'FROM'"),
         ("SELECT id FROM t WHERE", "end of query"),
         ("SELECT id FROM t; SELECT id FROM t", "expected end of query"),
@@ -320,20 +320,31 @@ fn mutate(seed: u64, cases: usize) {
         "INSERT INTO m SELECT id, p, NULL FROM m WHERE p > 1 UNION ALL (SELECT id, n, 0 FROM t WHERE n > 0) ORDER BY 2 DESC LIMIT 3",
         "UPDATE e SET d = ts, ts = '2013-07-02 10:00:00' WHERE extract(hour FROM ts) = 10",
     ];
+    let definitions = [
+        "CREATE TABLE new (a BIGINT NOT NULL, b DECIMAL(9,2) NULL, \"c d\" TEXT, e DOUBLE PRECISION)",
+        "CREATE OR REPLACE TABLE t AS SELECT id, g AS n, sum(n) FROM t GROUP BY id, g ORDER BY 3 DESC, id LIMIT 3",
+        "DROP TABLE IF EXISTS u;",
+        "COPY t FROM 'a.csv' WITH (FORMAT CSV, HEADER, DELIMITER ';')",
+        "CREATE TABLE IF NOT EXISTS new AS FROM 'a.parquet' (FORMAT 'parquet')",
+    ];
     let words = [
-        "DELETE FROM", "UPDATE", "SET", "INSERT INTO", "VALUES", "(1, 2)", "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
+        "DELETE FROM", "UPDATE", "SET", "INSERT INTO", "VALUES", "CREATE TABLE", "DROP TABLE", "IF NOT EXISTS", "OR REPLACE", "NOT NULL", "BIGINT", "TEXT", "(1, 2)", "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
         "HAVING", "ORDER BY", "LIMIT", "OFFSET", "DISTINCT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
         "BETWEEN", "JOIN", "ON", "=", "<", "+", "-", "/", ".", "AS", "sum(", "avg(", "count(*)", "\"", "'",
         "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "INTERVAL 1 DAY", "extract(year FROM", "CROSS JOIN", "LEFT JOIN", "EXISTS (SELECT 1 FROM u WHERE u.id = t.id)", "(SELECT max(id) FROM u)", "IN (SELECT id FROM u)", "UNION", "UNION ALL", "UNION SELECT id FROM u", "WITH q AS (", "substring(g, 1, 2)", "t.id", "u.id", "WHERE NOT", ", u", "AS DECIMAL(9,1))", "p", "r", "m", ";",
     ];
     let d = db();
-    for s in seeds.iter().chain(&changes) {
+    for s in seeds.iter().chain(&changes).chain(&definitions) {
         compile_statement(s, &d).unwrap_or_else(|e| panic!("{s}\n{e}"));
     }
     let mut r = Rng(seed);
-    let (mut accepted, mut changed, mut inserted) = (0, 0, 0);
+    let (mut accepted, mut changed, mut inserted, mut defined) = (0, 0, 0, 0);
     for _ in 0..cases {
-        let mut s: String = if r.below(3) == 0 { r.pick(&changes) } else { r.pick(&seeds) }.to_string();
+        let mut s: String = match r.below(21) {
+            0..3 => r.pick(&definitions),
+            3..9 => r.pick(&changes),
+            _ => r.pick(&seeds),
+        }.to_string();
         for _ in 0..1 + r.below(3) {
             let cut = |r: &mut Rng, s: &str| {
                 let mut i = r.below(s.len() + 1);
@@ -393,6 +404,18 @@ fn mutate(seed: u64, cases: usize) {
                     Err(_) => {}
                 }
             }
+            Ok(Statement::Load(_)) => defined += 1,
+            Ok(Statement::Define(c)) => {
+                defined += 1;
+                match c.prepare(&d, |p, d| execute(p, d, Backend::Reference, Limits::default()).map(|r| r.rows)) {
+                    Ok(_) => {}
+                    Err(e @ (jssdb_types::Error::Validation(_) | jssdb_types::Error::Storage(_))) => {
+                        let m = e.to_string();
+                        assert!(["deeper", "nodes"].iter().any(|p| m.contains(p)), "{s}\n{m}");
+                    }
+                    Err(_) => {}
+                }
+            }
             Ok(Statement::Query(q)) => {
                 accepted += 1;
                 if let Err(e) = validate(q.plan, &d) {
@@ -404,18 +427,19 @@ fn mutate(seed: u64, cases: usize) {
             Err(e) => assert!(s.is_char_boundary(e.offset) && !e.to_string().is_empty()),
         }
     }
-    assert!(changed > cases / 400, "only {changed} changes compiled");
-    assert!(inserted > cases / 1000, "only {inserted} inserts compiled");
-    assert!(accepted > cases / 100, "only {accepted} of {cases} compiled");
+    assert!(changed > cases / 467, "only {changed} changes compiled");
+    assert!(inserted > cases / 1167, "only {inserted} inserts compiled");
+    assert!(defined > cases / 700, "only {defined} definitions compiled");
+    assert!(accepted > cases / 117, "only {accepted} of {cases} compiled");
 }
 
 #[test]
 fn mutated_queries_1() {
-    mutate(0x9E37_79B9, 60_000);
+    mutate(0x9E37_79B9, 70_000);
 }
 #[test]
 fn mutated_queries_2() {
-    mutate(0x1234_5678, 60_000);
+    mutate(0x1234_5678, 70_000);
 }
 
 #[test]

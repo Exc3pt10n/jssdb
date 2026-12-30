@@ -5,11 +5,11 @@
 //! carried over to the version that is then current, which is possible unless somebody else
 //! has taken out one of the same rows.
 
-use crate::tables::{self, Tables, Touched};
+use crate::tables::{self, Effect, Tables, Touched, Writer};
 use crate::{Answer, Failure, Shared, stopped};
 use jssdb_persist::{Change, Rows, count, remove_more, renumber};
 use jssdb_jqir::Plan;
-use jssdb_sql::Statement;
+use jssdb_sql::{Load, Loaded, Statement};
 use jssdb_storage::{Database, Table};
 use jssdb_types::Cancel;
 use std::collections::BTreeMap;
@@ -79,6 +79,10 @@ fn no_transaction() -> Failure {
     Failure::new("transaction", "there is no open transaction")
 }
 
+fn no_definitions() -> Failure {
+    Failure::new("transaction", "CREATE TABLE and DROP TABLE cannot be part of a transaction yet")
+}
+
 impl<'a> Session<'a> {
     pub fn new(shared: &'a Shared) -> Session<'a> {
         Session { shared, state: State::Idle, read_only: false, view: None }
@@ -144,17 +148,19 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    /// Execute a statement that changes a table. Outside a transaction it is stored at once.
+    /// Execute a statement that changes rows or tables. Outside a transaction it is stored at once.
     pub fn write(&mut self, statement: &Statement, cancel: &Cancel) -> Result<Answer, Failure> {
         self.check()?;
+        match statement {
+            Statement::Define(_) if self.state != State::Idle => return Err(no_definitions()),
+            Statement::Define(d) => return tables::define(self.shared, d, cancel),
+            Statement::Load(l) => return self.load(l, cancel),
+            _ => {}
+        }
         if self.state == State::Idle {
             return tables::write(self.shared, statement, cancel);
         }
-        let shared = self.shared;
-        let writer = shared.tables.writer()?;
-        if self.read_only {
-            return Err(Failure::new("read-only", "this transaction can only read"));
-        }
+        let writer = self.writer()?;
         drop(self.snapshot());
         let view = self.view.as_mut().expect("made by snapshot");
         view.settle(|t| match statement {
@@ -162,8 +168,40 @@ impl<'a> Session<'a> {
             Statement::Change(c) => c.table == t,
             _ => true,
         })?;
-        let effect = tables::find(shared, writer, statement, &view.db, cancel)?;
+        let effect = tables::find(self.shared, writer, statement, &view.db, cancel)?;
+        self.apply(effect, cancel)
+    }
+
+    fn load(&mut self, l: &Load, cancel: &Cancel) -> Result<Answer, Failure> {
+        if self.state == State::Idle {
+            return tables::load(self.shared, l, cancel);
+        }
+        if l.types().is_none() {
+            return Err(no_definitions());
+        }
+        let (shared, writer) = (self.shared, self.writer()?);
+        let _loading = writer.loading(cancel).map_err(|e| stopped(shared, e))?;
+        let content = writer.read(shared, l, cancel)?;
+        let placed = l.place(&self.snapshot(), content).map_err(|e| stopped(shared, e))?;
+        let Loaded::Added(added) = placed else { unreachable!("the statement creates no table") };
+        let rows = added.rows();
+        self.apply(Effect { change: Change { table: l.table.clone(), removed: vec![], added }, rows, done: "loaded" }, cancel)
+    }
+
+    /// Fails if the transaction must not write.
+    fn writer(&self) -> Result<&'a Writer, Failure> {
+        let writer = self.shared.tables.writer()?;
+        if self.read_only {
+            return Err(Failure::new("read-only", "this transaction can only read"));
+        }
+        Ok(writer)
+    }
+
+    /// Make a change in the transaction's own version. Nobody else may hold that, or the table is copied.
+    fn apply(&mut self, effect: Effect, cancel: &Cancel) -> Result<Answer, Failure> {
+        let shared = self.shared;
         cancel.check().map_err(|e| stopped(shared, e))?;
+        let view = self.view.as_mut().expect("made by snapshot");
         let rows = view.db.table(&effect.change.table).map_or(0, |t| t.rows() as u64);
         let Change { table, removed, added } = &effect.change;
         let new = || Changed { old_rows: rows, removed: vec![], pending: None, rows: 0 };
