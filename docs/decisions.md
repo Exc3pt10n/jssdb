@@ -88,7 +88,7 @@ index and, if every key of the range occurs, no lookup either. Rough timings on 
 27 ms with one thread, 21 to 7 ms with 16.
 
 **Kept: probing the hash index in rounds.** Checking one row after the other, with a branch on each
-hit, took about twice as long.
+hit, took about 1.5 times as long on one thread (rough timing).
 
 **Rejected: other batch sizes.** 1024, 2048 and 4096 rows made no difference.
 
