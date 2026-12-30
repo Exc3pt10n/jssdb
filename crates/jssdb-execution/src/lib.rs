@@ -20,7 +20,7 @@ use jssdb_types::{Cancel, Result, Schema, Value};
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Upper bound on the memory that a query holds at any time, besides the tables and
-    /// buffers of fixed size. While something grows, its old copy is not counted.
+    /// buffers of fixed size. While a large array grows, its old and new copy both count.
     pub max_bytes: usize,
 }
 
