@@ -9,7 +9,7 @@ use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
 use jssdb_parquet::{ReadAs, is_parquet, read_parquet};
 use jssdb_persist::{Store, Survey, TableReport, TableState, count};
-use jssdb_sql::{Change, Define, Defined, Insert, Statement};
+use jssdb_sql::{Change, Define, Defined, Insert, Load, Loaded, Statement};
 use jssdb_storage::{Database, Table, read_csv};
 use jssdb_types::{Cancel, Value};
 use learned::{LearnedFile, Saver};
@@ -25,7 +25,7 @@ const USAGE: &str = "\
 jssdb - JSSDB command line
 
   jssdb sql      QUERY TABLES [RUN]       run a SQL query, or with --data INSERT, DELETE, UPDATE,
-                                          CREATE TABLE, DROP TABLE
+                                          CREATE TABLE, DROP TABLE, COPY table FROM 'file'
   jssdb run      PLAN TABLES [RUN]        run a JQIR plan, text or binary
   jssdb validate PLAN TABLES              check a plan and show its output schema
   jssdb plan     QUERY TABLES             show the JQIR plan of a SQL query
@@ -37,6 +37,7 @@ jssdb - JSSDB command line
                                           less than MS (default 100; 0: none);
                                           --write with --data: also statements that change
                                           rows and tables, from every program and user on this computer;
+                                          [--files DIR] lets them load the files in DIR, with COPY;
                                           [--checkpoint MIB] folds the log into the table files
                                           when it has this size (default 64; 0: never)
   jssdb hardware                          show the detected hardware profile
@@ -108,6 +109,7 @@ struct Options {
     port: u16,
     write: bool,
     checkpoint: Option<u64>,
+    files: Option<std::path::PathBuf>,
     rows: Option<usize>,
     timeout: Option<u64>,
     running: Option<usize>,
@@ -151,6 +153,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--replace" => o.replace = true,
             "--time" => o.time = true,
             "--write" => o.write = true,
+            "--files" => o.files = Some(value()?.into()),
             "--checkpoint" => o.checkpoint = Some(value()?.parse()?),
             f if f.starts_with("--") => return Err(format!("unknown option {f}").into()),
             _ => o.positional.push(a.clone()),
@@ -161,6 +164,9 @@ fn options(args: &[String]) -> AnyResult<Options> {
     }
     if o.checkpoint.is_some() && !o.write {
         return Err("--checkpoint needs --write".into());
+    }
+    if o.files.is_some() && !o.write {
+        return Err("--files needs --write".into());
     }
     if o.data.is_some() {
         if !tables.is_empty() {
@@ -554,6 +560,38 @@ fn define_table(o: &Options, d: &Define, store: &mut Store) -> AnyResult<()> {
     Ok(())
 }
 
+fn copy_file(o: &Options, l: &Load, store: &mut Store) -> AnyResult<()> {
+    if store.damaged().iter().any(|t| t.table == l.table) {
+        return Err(format!("table '{}' is damaged; first use 'jssdb recover' or 'jssdb drop'", l.table).into());
+    }
+    if !l.is_needed(store.database()) {
+        println!("{}: unchanged", l.table);
+        return Ok(());
+    }
+    let start = Instant::now();
+    let file = std::fs::File::open(&l.file.path).map_err(|e| format!("{}: {e}", l.file.path))?;
+    let content = jssdb_server::read_file(file, l, &o.cancel())?;
+    let (found, rows) = (start.elapsed(), content.rows());
+    let done = match l.place(store.database(), content)? {
+        Loaded::Unchanged => "unchanged".into(),
+        Loaded::Added(added) => {
+            store.commit(&[jssdb_persist::Change { table: l.table.clone(), removed: vec![], added }])?;
+            format!("{rows} rows loaded")
+        }
+        Loaded::Created(t) => {
+            store.switch_tables(vec![(l.table.clone(), Some(t))])?;
+            format!("created with {rows} rows")
+        }
+        Loaded::Replaced(t) => {
+            store.switch_tables(vec![(l.table.clone(), Some(t))])?;
+            format!("replaced, now with {rows} rows")
+        }
+    };
+    show_times(o, start, found);
+    println!("{}: {done}", l.table);
+    Ok(())
+}
+
 /// Statistics are collected anew once this part of a table has changed. Old ones only mislead the
 /// choice of a backend, and collecting them makes the engine forget what it has compiled.
 const STALE: f64 = 0.1;
@@ -602,12 +640,16 @@ fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
         None => jssdb_server::serve_with(listener, Arc::new(db), options, run)?,
         Some(store) => {
             eprintln!("every program and user on this computer can change the tables");
+            if let Some(dir) = &o.files {
+                eprintln!("and load, so also read, the files in {}", dir.display());
+            }
             let writes = jssdb_server::Writes {
                 store,
                 run: vectorized(v, limits),
                 changed,
                 checkpoint_at: Some(o.checkpoint.unwrap_or(64)).filter(|m| *m > 0).map(|m| m.saturating_mul(1 << 20)),
                 checkpoint_failed: Box::new(|e| eprintln!("checkpoint failed: {e}")),
+                files: o.files.clone(),
             };
             jssdb_server::serve_writes(listener, writes, options, run)?
         }
@@ -710,6 +752,7 @@ fn run(args: Vec<String>) -> AnyResult<()> {
                         Statement::Change(c) => return change_rows(&o, &c, &mut store),
                         Statement::Insert(i) => return insert_rows(&o, &i, &mut store),
                         Statement::Define(d) => return define_table(&o, &d, &mut store),
+                        Statement::Load(l) => return copy_file(&o, &l, &mut store),
                         Statement::Begin { .. } | Statement::Commit | Statement::Rollback => {
                             return Err("every call is a transaction of its own; one over several statements needs `jssdb serve --write`".into());
                         }

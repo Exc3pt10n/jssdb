@@ -194,6 +194,7 @@ fn a_damaged_table_is_never_replaced_or_dropped() {
         changed: Box::new(|_, _, _| {}),
         checkpoint_at: None,
         checkpoint_failed: Box::new(|e| panic!("{e}")),
+        files: None,
     };
     let s = serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), writes, Options::default(), vectorized()).unwrap();
     let mut c = Client::new(&s);

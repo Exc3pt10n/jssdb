@@ -43,6 +43,7 @@ pub(crate) fn compile_define(d: parser::Define, catalog: &dyn Catalog) -> Res<De
     let action = match action {
         Action::Drop(false) if !exists => return semantic(pos, format!("unknown table '{}'", clip(&table))),
         Action::Drop(if_exists) => Plan::Drop { if_exists },
+        Action::Create(_, Content::File(_)) => unreachable!("compiled as Load"),
         Action::Create(e, Content::Select(s)) => Plan::Query(create(e)?, compile(&s, catalog)?),
         Action::Create(e, Content::Columns(columns)) => {
             let mut schema = Schema::default();

@@ -29,6 +29,8 @@ all threads straight into typed column parts, which are joined at the end. Findi
 order, because a line break inside quotes ends no record. Chunk size and thread count change neither
 the table nor the error: the first bad record of the file is reported, by number.
 
+`read_csv_as` also takes other delimiters, files without a header, and the types from a table.
+
 The tests compare it with a simple loader on 30,000 randomly damaged files.
 
 ## Loading Parquet

@@ -1,16 +1,19 @@
 //! The tables that are served. A query keeps the version it started with. Writes take turns, each
 //! makes the next version, and nobody sees it before it is durable.
 
+use crate::files::{Files, read_file};
 use crate::{Answer, Failure, Runner, Shared, stopped};
 use jssdb_execution::Gate;
 use jssdb_jqir::ValidatedPlan;
 use jssdb_persist::{Change, Error, Rows, Store};
-use jssdb_sql::{Define, Defined, Statement};
+use jssdb_sql::{Define, Defined, Load, Loaded, Statement};
 use jssdb_storage::{Database, Table};
 use jssdb_types::Cancel;
 use std::collections::{BTreeMap, VecDeque};
+use std::io;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -31,6 +34,8 @@ pub struct Writes {
     pub checkpoint_at: Option<u64>,
     /// Told about a checkpoint that failed. Unless the store says that it failed as a whole, writing goes on.
     pub checkpoint_failed: Box<dyn Fn(&Error) + Send + Sync>,
+    /// The directory with the files that clients can load, and so read. `None`: they can load none.
+    pub files: Option<PathBuf>,
 }
 
 pub(crate) struct Tables {
@@ -64,6 +69,9 @@ pub(crate) struct Writer {
     store: Mutex<Option<Store>>,
     run: Runner,
     changed: Listener,
+    files: Option<Files>,
+    /// Files are loaded one after the other. Each uses all cores, and nothing limits its memory.
+    loading: Gate,
     checkpoint_at: Option<u64>,
     checkpoint_failed: Box<dyn Fn(&Error) + Send + Sync>,
     /// After a failed checkpoint, the size of the log at which the next one is tried.
@@ -93,6 +101,23 @@ impl Writer {
     /// Wait until no other write is under way.
     pub fn turn(&self, cancel: &Cancel) -> jssdb_types::Result<impl Drop + use<'_>> {
         self.turn.enter(cancel)
+    }
+
+    /// Wait until no other file is being loaded.
+    pub fn loading(&self, cancel: &Cancel) -> jssdb_types::Result<impl Drop + use<'_>> {
+        self.loading.enter(cancel)
+    }
+
+    /// Read the file of a statement.
+    pub fn read(&self, shared: &Shared, l: &Load, cancel: &Cancel) -> Result<Table, Failure> {
+        let Some(files) = &self.files else {
+            return Err(Failure::new("file", "this server has no directory for files, so it cannot load any"));
+        };
+        let table = files.open(&l.file.path).and_then(|f| read_file(f, l, cancel));
+        table.map_err(|e| match e {
+            jssdb_types::Error::Storage(m) => Failure::new("file", m),
+            e => stopped(shared, e),
+        })
     }
 
     /// A damaged table is not among those that statements see, so they would take it for missing.
@@ -142,7 +167,9 @@ impl Tables {
         Tables { current: Current::new(db), writer: None }
     }
 
-    pub fn stored(w: Writes) -> Tables {
+    /// Fails if the directory for files does not exist.
+    pub fn stored(w: Writes) -> io::Result<Tables> {
+        let files = w.files.as_deref().map(Files::new).transpose()?;
         let current = Current::new(Arc::new(w.store.database().clone()));
         let store = Mutex::new(Some(w.store));
         let (wake, woken) = channel();
@@ -151,6 +178,8 @@ impl Tables {
             store,
             run: w.run,
             changed: w.changed,
+            files,
+            loading: Gate::new(1),
             checkpoint_at: w.checkpoint_at,
             checkpoint_failed: w.checkpoint_failed,
             retry_at: AtomicU64::new(0),
@@ -158,7 +187,7 @@ impl Tables {
             woken: Mutex::new(Some(woken)),
             stop: Cancel::new(),
         };
-        Tables { current, writer: Some(writer) }
+        Ok(Tables { current, writer: Some(writer) })
     }
 
     /// Make checkpoints when writes ask for them, until `stop_checkpoints`.
@@ -270,6 +299,34 @@ pub(crate) fn define(shared: &Shared, d: &Define, cancel: &Cancel) -> Result<Ans
     // The last chance to stop. From here on it is done exactly once.
     cancel.check().map_err(|e| stopped(shared, e))?;
     switch(shared, w, vec![(d.table.clone(), table)])?;
+    Ok(Answer::Changed { rows, done })
+}
+
+/// Load a file into a table, and store that. Others can write while the file is read. Any error means that
+/// nothing was changed, except that after `storage` it may be unknown.
+pub(crate) fn load(shared: &Shared, l: &Load, cancel: &Cancel) -> Result<Answer, Failure> {
+    let w = shared.tables.writer()?;
+    w.refuse_damaged(&l.table)?;
+    let _loading = w.loading(cancel).map_err(|e| stopped(shared, e))?;
+    if !l.is_needed(&shared.tables.snapshot()) {
+        return Ok(Answer::Changed { rows: 0, done: "unchanged" });
+    }
+    let content = w.read(shared, l, cancel)?;
+    let rows = content.rows();
+    let _turn = w.turn(cancel).map_err(|e| stopped(shared, e))?;
+    let placed = l.place(&shared.tables.snapshot(), content).map_err(|e| stopped(shared, e))?;
+    // The last chance to stop. From here on it is done exactly once.
+    cancel.check().map_err(|e| stopped(shared, e))?;
+    let (table, done) = match placed {
+        Loaded::Unchanged => return Ok(Answer::Changed { rows: 0, done: "unchanged" }),
+        Loaded::Added(added) => {
+            store(shared, w, vec![(Change { table: l.table.clone(), removed: vec![], added }, rows)])?;
+            return Ok(Answer::Changed { rows, done: "loaded" });
+        }
+        Loaded::Created(t) => (t, "created"),
+        Loaded::Replaced(t) => (t, "replaced"),
+    };
+    switch(shared, w, vec![(l.table.clone(), Some(table))])?;
     Ok(Answer::Changed { rows, done })
 }
 

@@ -2,11 +2,13 @@
 //! It has no authentication, so it serves loopback addresses only.
 #![forbid(unsafe_code)]
 
+mod files;
 mod protocol;
 mod running;
 mod session;
 mod tables;
 
+pub use files::read_file;
 pub use tables::{Listener, Writes};
 
 use jssdb_execution::{Backend, Gate, Limits, QueryResult, VectorOptions, execute_with};
@@ -106,7 +108,7 @@ pub fn serve_with(
 /// Like `serve_with`, but clients can also change the tables. There is no authentication, so every program
 /// and user on this machine can. The store is closed when the server has stopped.
 pub fn serve_writes(listener: TcpListener, writes: Writes, options: Options, run: Runner) -> io::Result<ServerHandle> {
-    start(listener, Tables::stored(writes), options, run)
+    start(listener, Tables::stored(writes)?, options, run)
 }
 
 fn start(listener: TcpListener, tables: Tables, options: Options, run: Runner) -> io::Result<ServerHandle> {
@@ -392,6 +394,10 @@ fn answer(
                         return Err(Failure::new("transaction", m));
                     }
                     return tables::define(shared, &d, &limited);
+                }
+                Statement::Load(l) => {
+                    drop(db);
+                    return session.load(&l, &limited);
                 }
                 change @ (Statement::Change(_) | Statement::Insert(_)) => {
                     // The session could not change its own version in place while this holds it.

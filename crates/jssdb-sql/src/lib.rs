@@ -7,12 +7,15 @@ mod compile;
 mod define;
 mod insert;
 mod lexer;
+mod load;
 mod parser;
 mod types;
 
 pub use change::{Change, Replacement};
 pub use define::{Define, Defined};
 pub use insert::Insert;
+pub use load::{Load, Loaded};
+pub use parser::{File, Format};
 
 use jssdb_jqir::{Catalog, Plan};
 use jssdb_types::{Meaning, Schema, Value};
@@ -98,6 +101,8 @@ pub enum Statement {
     Insert(Insert),
     /// Creates, replaces or drops a table.
     Define(Define),
+    /// Loads a file into a table.
+    Load(Load),
     Begin { read_only: bool },
     Commit,
     Rollback,
@@ -125,6 +130,10 @@ pub fn compile_statement(sql: &str, catalog: &dyn Catalog) -> Result<Statement, 
         parser::Statement::Select(s) => compile::compile(&s, catalog).map(Statement::Query),
         parser::Statement::Edit(e) => change::compile_change(sql, e, catalog).map(Statement::Change),
         parser::Statement::Insert(i) => insert::compile_insert(i, catalog).map(Statement::Insert),
+        parser::Statement::Copy(c) => load::compile_copy(c, catalog).map(Statement::Load),
+        parser::Statement::Define(parser::Define { table, pos, action: parser::Action::Create(e, parser::Content::File(f)) }) => {
+            load::compile_new(table, pos, e, f, catalog).map(Statement::Load)
+        }
         parser::Statement::Define(d) => define::compile_define(d, catalog).map(Statement::Define),
         parser::Statement::Begin { read_only } => Ok(Statement::Begin { read_only }),
         parser::Statement::Commit => Ok(Statement::Commit),
