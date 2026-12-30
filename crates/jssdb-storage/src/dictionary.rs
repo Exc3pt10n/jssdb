@@ -1,7 +1,7 @@
 //! Dictionary encoding: an alternative physical representation of utf8 columns.
 //! The logical schema, and with it every plan and result, stays the same.
 
-use crate::{Column, ColumnData, Database, Table, ZONE_ROWS, get_bit, parallel};
+use crate::{Buffer, Text, Column, ColumnData, Database, Table, ZONE_ROWS, get_bit, parallel};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,22 +10,22 @@ use std::time::{Duration, Instant};
 /// Never empty: a column without values gets the entry "".
 #[derive(Clone, Debug)]
 pub struct Dictionary {
-    pub(crate) offsets: Vec<usize>,
-    pub(crate) bytes: String,
+    pub(crate) offsets: Buffer<usize>,
+    pub(crate) bytes: Text,
 }
 
 impl Dictionary {
     /// From entries in ascending order without duplicates.
     pub(crate) fn from_sorted<'a>(entries: impl IntoIterator<Item = &'a str>) -> Dictionary {
-        let mut d = Dictionary { offsets: vec![0], bytes: String::new() };
+        let (mut offsets, mut bytes) = (vec![0], String::new());
         for s in entries {
-            d.bytes.push_str(s);
-            d.offsets.push(d.bytes.len());
+            bytes.push_str(s);
+            offsets.push(bytes.len());
         }
-        if d.is_empty() {
-            d.offsets.push(0);
+        if offsets.len() == 1 {
+            offsets.push(0);
         }
-        d
+        Dictionary { offsets: offsets.into(), bytes: bytes.into() }
     }
     /// Entry `c` is `bytes()[offsets()[c]..offsets()[c + 1]]`.
     pub fn offsets(&self) -> &[usize] {
@@ -101,7 +101,7 @@ impl Column {
                 *c = rank[*c as usize];
             }
         }
-        let data = ColumnData::Dictionary { codes, dictionary };
+        let data = ColumnData::Dictionary { codes: codes.into(), dictionary };
         Some(Column { data, ..self.shell() })
     }
 
@@ -113,7 +113,7 @@ impl Column {
             bytes.push_str(self.text(r).unwrap_or(""));
             offsets.push(bytes.len());
         }
-        Some(Column { data: ColumnData::Utf8 { offsets, bytes }, ..self.shell() })
+        Some(Column { data: ColumnData::Utf8 { offsets: offsets.into(), bytes: bytes.into() }, ..self.shell() })
     }
 
     /// Everything but the values, which are the same in any representation.

@@ -598,6 +598,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "jssdb-buffer"
+version = "0.1.0"
+
+[[package]]
 name = "jssdb-cli"
 version = "0.1.0"
 dependencies = [
@@ -734,6 +738,7 @@ dependencies = [
 name = "jssdb-storage"
 version = "0.1.0"
 dependencies = [
+ "jssdb-buffer",
  "jssdb-jqir",
  "jssdb-types",
 ]

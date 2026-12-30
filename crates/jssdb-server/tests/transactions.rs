@@ -86,6 +86,25 @@ fn a_transaction_sees_one_version_from_its_first_statement_on() {
 }
 
 #[test]
+fn every_statement_sees_the_rows_inserted_before_it() {
+    let disk = disk();
+    let count = jssdb_jqir::print(&jssdb_sql::compile("SELECT count(*) AS n FROM t", disk.store().database()).unwrap().plan);
+    let s = start(&disk, Options::default());
+    let mut c = Client::new(&s);
+    let insert = ("INSERT INTO t VALUES (5, 5, NULL)", "1 inserted");
+    ok(&mut c, &[("BEGIN", "0 begun"), insert, insert]);
+    assert_eq!(c.ask("JQIR", &count)[1], "ROW 6");
+    ok(&mut c, &[("ROLLBACK", "0 rolled back"), ("BEGIN", "0 begun"), insert, insert]);
+    assert_eq!(rows(&mut c, "SELECT count(*) AS n FROM big"), "200000");
+    ok(&mut c, &[("INSERT INTO t SELECT k + 1, v, s FROM t WHERE k = 5", "2 inserted"), insert]);
+    ok(&mut c, &[("INSERT INTO big SELECT -a.k, a.v FROM t a JOIN t b ON a.k = b.k WHERE a.k > 4", "13 inserted")]);
+    ok(&mut c, &[insert, ("UPDATE t SET v = 0 WHERE k = 5", "4 updated"), insert, ("DELETE FROM t WHERE k > 5", "2 deleted")]);
+    ok(&mut c, &[insert, ("COMMIT", "27 committed")]);
+    assert_eq!(rows(&mut c, ALL), "1=100 2=100 3=100 4=100 5=0 5=0 5=0 5=0 5=5 5=5");
+    assert_eq!(rows(&mut c, "SELECT count(*) AS n FROM big WHERE i < 0"), "13");
+}
+
+#[test]
 fn only_changes_of_the_same_rows_conflict() {
     let s = start(&disk(), Options::default());
     let (mut a, mut b) = (Client::new(&s), Client::new(&s));
@@ -243,7 +262,7 @@ fn next(s: &mut u64, n: u64) -> u64 {
 #[test]
 fn random_transactions_match_a_model() {
     let (mut committed, mut refused) = (0, 0);
-    for seed in 0..12u64 {
+    for seed in 0..20u64 {
         let r = &mut (seed * 7919 + 1);
         let disk = disk();
         let mut s = start(&disk, Options::default());
@@ -320,7 +339,10 @@ fn random_transactions_match_a_model() {
                 }
             }
             let want = open.as_ref().map_or(&current, |e| &e.now);
-            assert_eq!(rows(c, ALL), show(want), "{context}");
+            // Not each time, since rows that nobody has read are kept elsewhere.
+            if next(r, 2) == 0 {
+                assert_eq!(rows(c, ALL), show(want), "{context}");
+            }
             if step == 100 {
                 // Everything open is lost.
                 clients.clear();

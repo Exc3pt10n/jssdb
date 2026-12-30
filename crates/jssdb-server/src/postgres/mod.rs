@@ -690,8 +690,10 @@ impl Connection<'_> {
         let Statement::Query(q) = jssdb_sql::compile_with(sql, &tables, &self.environment(false), params)? else {
             return Err(Problem::unsupported("this statement"));
         };
+        let one_used = tables.used.get();
+        let db = self.transaction.tables_for(db, &q.plan)?;
         let bad = |e: jssdb_types::Error| Problem::new("42601", e.to_string());
-        let mut r: QueryResult = if tables.used.get() {
+        let mut r: QueryResult = if one_used {
             let mut db = (*db).clone();
             db.insert(ONE_ROW, one);
             let plan = validate(q.plan.clone(), &db).map_err(bad)?;

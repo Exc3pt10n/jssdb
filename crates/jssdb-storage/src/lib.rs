@@ -9,12 +9,14 @@ mod dictionary;
 pub mod parallel;
 mod parts;
 mod select;
-pub use chunks::Chunk;
+pub use chunks::{Chunk, Plain};
+pub use jssdb_buffer::{Buffer, Text};
 #[doc(hidden)]
 pub use csv::{read_csv_as_with, read_csv_with};
 pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as};
 pub use dictionary::{Dictionary, EncodingReport};
 
+use chunks::View;
 use jssdb_jqir::Catalog;
 use jssdb_types::{DataType, Error, Field, Result, Schema, Value, cmp_f64};
 use std::cmp::Ordering;
@@ -34,22 +36,22 @@ pub fn get_bit(bits: &[u64], i: usize) -> bool {
 #[derive(Clone, Debug)]
 pub enum ColumnData {
     Bool(Bits),
-    Int64(Vec<i64>),
-    Float64(Vec<f64>),
+    Int64(Buffer<i64>),
+    Float64(Buffer<f64>),
     /// Row `i` is `bytes[offsets[i]..offsets[i + 1]]`.
-    Utf8 { offsets: Vec<usize>, bytes: String },
+    Utf8 { offsets: Buffer<usize>, bytes: Text },
     /// Also logical utf8. Row `i` is entry `codes[i]`; NULL rows hold code 0.
-    Dictionary { codes: Vec<u32>, dictionary: Dictionary },
+    Dictionary { codes: Buffer<u32>, dictionary: Dictionary },
 }
 
 impl ColumnData {
-    /// No rows, in plain form.
-    fn empty(ty: DataType) -> ColumnData {
-        match ty {
-            DataType::Bool => ColumnData::Bool(vec![]),
-            DataType::Int64 => ColumnData::Int64(vec![]),
-            DataType::Float64 => ColumnData::Float64(vec![]),
-            DataType::Utf8 => ColumnData::Utf8 { offsets: vec![0], bytes: String::new() },
+    fn view(&self) -> View<'_> {
+        match self {
+            ColumnData::Bool(b) => View::Bool(b),
+            ColumnData::Int64(d) => View::Int64(d),
+            ColumnData::Float64(d) => View::Float64(d),
+            ColumnData::Utf8 { offsets, bytes } => View::Utf8 { offsets, bytes },
+            ColumnData::Dictionary { codes, dictionary } => View::Dictionary { codes, dictionary },
         }
     }
 
@@ -97,16 +99,58 @@ fn bounds<T: Copy>(
     })
 }
 
+/// As `bounds`, but several times faster. Two passes over ten million numbers would cost more than copying them.
+fn float_bounds(values: &[f64]) -> Option<(f64, f64)> {
+    let slow = || bounds(0..values.len(), None, |r| values[r], cmp_f64);
+    let (mut lo, mut hi, mut nan) = ([f64::INFINITY; 8], [f64::NEG_INFINITY; 8], false);
+    let (blocks, rest) = values.as_chunks::<8>();
+    // Eight independent lanes, so that the compiler can use vector instructions.
+    let mut add = |block: &[f64; 8]| {
+        for i in 0..8 {
+            let x = block[i];
+            lo[i] = if x < lo[i] { x } else { lo[i] };
+            hi[i] = if x > hi[i] { x } else { hi[i] };
+            nan |= x.is_nan();
+        }
+    };
+    blocks.iter().for_each(&mut add);
+    if !rest.is_empty() {
+        add(&std::array::from_fn(|i| rest[i % rest.len()]));
+    }
+    if nan || values.is_empty() {
+        return slow();
+    }
+    // 0.0 and -0.0 are the only equal values that differ, and the first of them counts.
+    let first = |x: f64| if x == 0.0 { values.iter().copied().find(|v| *v == 0.0).unwrap_or(x) } else { x };
+    Some((first(lo.into_iter().fold(f64::INFINITY, f64::min)), first(hi.into_iter().fold(f64::NEG_INFINITY, f64::max))))
+}
+
+fn int_bounds(values: &[i64]) -> Option<(i64, i64)> {
+    let first = *values.first()?;
+    Some(values.iter().fold((first, first), |(lo, hi), v| (lo.min(*v), hi.max(*v))))
+}
+
+/// The bounds of all rows from those of successive runs.
+fn merge<T: Copy>(zones: &[Option<(T, T)>], cmp: impl Fn(T, T) -> Ordering) -> Option<(T, T)> {
+    zones.iter().flatten().copied().reduce(|(lo, hi), (a, b)| {
+        (if cmp(a, lo).is_lt() { a } else { lo }, if cmp(b, hi).is_gt() { b } else { hi })
+    })
+}
+
 /// Zone entries from zone `first` on.
 fn zones<T: Copy>(
     values: &[T],
     validity: Option<&[u64]>,
     first: usize,
     cmp: impl Fn(T, T) -> Ordering,
+    whole: impl Fn(&[T]) -> Option<(T, T)>,
 ) -> Vec<Option<(T, T)>> {
     let zone = |z| {
         let rows = z * ZONE_ROWS..values.len().min((z + 1) * ZONE_ROWS);
-        bounds(rows, validity, |r| values[r], &cmp)
+        match validity {
+            None => whole(&values[rows]),
+            _ => bounds(rows, validity, |r| values[r], &cmp),
+        }
     };
     (first..values.len().div_ceil(ZONE_ROWS)).map(zone).collect()
 }
@@ -131,12 +175,12 @@ fn fresh_identity() -> Arc<u64> {
 impl Column {
     /// Build a column, checking each value's type. NULL slots hold a zero value.
     pub fn from_values(ty: DataType, values: impl IntoIterator<Item = Value>) -> Result<Column> {
-        let mut data = ColumnData::empty(ty);
+        let mut data = Plain::empty(ty);
         let (mut validity, mut len, mut nulls) = (Bits::new(), 0usize, false);
         for v in values {
             if len % 64 == 0 {
                 validity.push(0);
-                if let ColumnData::Bool(b) = &mut data {
+                if let Plain::Bool(b) = &mut data {
                     b.push(0);
                 }
             }
@@ -145,54 +189,65 @@ impl Column {
             }
             validity[len / 64] |= u64::from(!v.is_null()) << (len % 64);
             match (&mut data, &v) {
-                (ColumnData::Bool(b), v) => {
+                (Plain::Bool(b), v) => {
                     b[len / 64] |= u64::from(matches!(v, Value::Bool(true))) << (len % 64);
                 }
-                (ColumnData::Int64(d), Value::Int64(x)) => d.push(*x),
-                (ColumnData::Int64(d), _) => d.push(0),
-                (ColumnData::Float64(d), Value::Float64(x)) => d.push(*x),
-                (ColumnData::Float64(d), _) => d.push(0.0),
-                (ColumnData::Utf8 { offsets, bytes }, v) => {
+                (Plain::Int64(d), Value::Int64(x)) => d.push(*x),
+                (Plain::Int64(d), _) => d.push(0),
+                (Plain::Float64(d), Value::Float64(x)) => d.push(*x),
+                (Plain::Float64(d), _) => d.push(0.0),
+                (Plain::Utf8 { offsets, bytes }, v) => {
                     if let Value::Utf8(s) = v {
                         bytes.push_str(s);
                     }
                     offsets.push(bytes.len());
                 }
-                (ColumnData::Dictionary { .. }, _) => unreachable!("built plain"),
             }
             len += 1;
             nulls |= v.is_null();
         }
-        Ok(Column::assemble(data, nulls.then_some(validity), len))
+        Ok(Column::assemble(data.into(), nulls.then_some(validity), len))
     }
 
     /// Derive statistics and zones from well-formed values.
     fn assemble(data: ColumnData, validity: Option<Bits>, len: usize) -> Column {
+        Column::assemble_with(data, validity, len, Zones::None)
+    }
+
+    /// `known` are the first zones, if the caller has them.
+    fn assemble_with(data: ColumnData, validity: Option<Bits>, len: usize, known: Zones) -> Column {
         let live = validity.as_deref();
+        let zones = match (&data, known) {
+            (ColumnData::Int64(d), known) => {
+                let mut z = if let Zones::Int64(z) = known { z } else { vec![] };
+                z.extend(zones(d, live, z.len(), |a, b| a.cmp(&b), int_bounds));
+                Zones::Int64(z)
+            }
+            (ColumnData::Float64(d), known) => {
+                let mut z = if let Zones::Float64(z) = known { z } else { vec![] };
+                z.extend(zones(d, live, z.len(), cmp_f64, float_bounds));
+                Zones::Float64(z)
+            }
+            _ => Zones::None,
+        };
         let pair = |lo, hi| (Some(lo), Some(hi));
-        let (min, max) = match &data {
-            ColumnData::Bool(b) => bounds(0..len, live, |r| get_bit(b, r), |a, b| a.cmp(&b))
+        let (min, max) = match (&data, &zones) {
+            (_, Zones::Int64(z)) => merge(z, |a, b| a.cmp(&b)).map_or((None, None), |(a, b)| pair(Value::Int64(a), Value::Int64(b))),
+            (_, Zones::Float64(z)) => merge(z, cmp_f64).map_or((None, None), |(a, b)| pair(Value::Float64(a), Value::Float64(b))),
+            (ColumnData::Bool(b), _) => bounds(0..len, live, |r| get_bit(b, r), |a, b| a.cmp(&b))
                 .map_or((None, None), |(a, b)| pair(Value::Bool(a), Value::Bool(b))),
-            ColumnData::Int64(d) => bounds(0..len, live, |r| d[r], |a, b| a.cmp(&b))
-                .map_or((None, None), |(a, b)| pair(Value::Int64(a), Value::Int64(b))),
-            ColumnData::Float64(d) => bounds(0..len, live, |r| d[r], cmp_f64)
-                .map_or((None, None), |(a, b)| pair(Value::Float64(a), Value::Float64(b))),
-            ColumnData::Utf8 { offsets, bytes } => {
+            (ColumnData::Utf8 { offsets, bytes }, _) => {
                 bounds(0..len, live, |r| &bytes[offsets[r]..offsets[r + 1]], |a, b| a.cmp(b))
                     .map_or((None, None), |(a, b)| pair(Value::Utf8(a.into()), Value::Utf8(b.into())))
             }
-            ColumnData::Dictionary { codes, dictionary: d } => {
+            (ColumnData::Dictionary { codes, dictionary: d }, _) => {
                 bounds(0..len, live, |r| codes[r], |a, b| a.cmp(&b)).map_or((None, None), |(a, b)| {
                     pair(Value::Utf8(d.get(a).into()), Value::Utf8(d.get(b).into()))
                 })
             }
+            (ColumnData::Int64(_) | ColumnData::Float64(_), _) => unreachable!("numbers have zones"),
         };
         let valid = live.map_or(len, |v| v.iter().map(|w| w.count_ones() as usize).sum());
-        let zones = match &data {
-            ColumnData::Int64(d) => Zones::Int64(zones(d, live, 0, |a, b| a.cmp(&b))),
-            ColumnData::Float64(d) => Zones::Float64(zones(d, live, 0, cmp_f64)),
-            _ => Zones::None,
-        };
         let stats = ColumnStats { null_count: len - valid, min, max };
         Column { data, validity, len, stats, zones, identity: fresh_identity() }
     }
@@ -319,7 +374,7 @@ impl Database {
     pub fn table(&self, name: &str) -> Option<&Table> {
         self.tables.get(name).map(|t| &**t)
     }
-    /// Copies the table first if a clone of the database shares it.
+    /// Makes a clone of the table first if a clone of the database shares it.
     pub fn table_mut(&mut self, name: &str) -> Option<&mut Table> {
         self.tables.get_mut(name).map(Arc::make_mut)
     }
@@ -327,7 +382,8 @@ impl Database {
         self.tables.remove(name).map(Arc::unwrap_or_clone)
     }
     /// Take the rows at `removed` out of a table and add those of `added` at its end, or change
-    /// nothing and fail. Clones of the database keep the old version, which costs a copy of the table.
+    /// nothing and fail. Clones of the database keep the old version. Adding rows costs little even
+    /// then, see `Table::append`.
     pub fn replace_rows(&mut self, name: &str, removed: &[Range<usize>], added: &Table) -> Result<()> {
         let table = self.tables.get_mut(name).ok_or_else(|| Error::Storage(format!("no table '{name}'")))?;
         table.check_remove(removed)?;
@@ -335,14 +391,9 @@ impl Database {
         if removed.is_empty() && added.rows == 0 {
             return Ok(());
         }
-        match Arc::get_mut(table) {
-            Some(t) => {
-                t.remove(removed)?;
-                t.append(added)?;
-            }
-            None => *table = Arc::new(table.replaced(removed, added)),
-        }
-        Ok(())
+        let table = Arc::make_mut(table);
+        table.remove(removed)?;
+        table.append(added)
     }
     /// All tables in name order.
     pub fn tables(&self) -> impl Iterator<Item = (&str, &Table)> {

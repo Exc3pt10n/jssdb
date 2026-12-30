@@ -8,8 +8,9 @@
 use crate::tables::{self, Effect, Tables, Touched, Writer};
 use crate::{Answer, Failure, Shared, stopped};
 use jssdb_persist::{Change, Rows, count, remove_more, renumber};
+use jssdb_jqir::Plan;
 use jssdb_sql::{Load, Loaded, Statement};
-use jssdb_storage::Database;
+use jssdb_storage::{Database, Table};
 use jssdb_types::Cancel;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -36,7 +37,7 @@ struct View<'a> {
     tables: &'a Tables,
     /// The version it began with. The tables remember all later changes until this is dropped.
     version: u64,
-    /// What the transaction sees.
+    /// What the transaction sees, except for rows in `Changed::pending`.
     db: Arc<Database>,
     changed: BTreeMap<String, Changed>,
 }
@@ -46,8 +47,26 @@ struct Changed {
     /// Rows in the version it began with, and those of them that are gone.
     old_rows: u64,
     removed: Rows,
+    /// Rows it has inserted, but not read. Often nobody ever does, and then the table is not copied.
+    pending: Option<Table>,
     /// How many rows its statements have inserted, updated and deleted.
     rows: usize,
+}
+
+impl View<'_> {
+    /// Add the rows that wait for it to the tables that a statement reads.
+    fn settle(&mut self, reads: impl Fn(&str) -> bool) -> Result<(), Failure> {
+        for (table, c) in self.changed.iter_mut().filter(|(t, _)| reads(t)) {
+            if let Some(rows) = c.pending.take() {
+                Arc::make_mut(&mut self.db).replace_rows(table, &[], &rows).map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn failed(e: jssdb_types::Error) -> Failure {
+    Failure::new("execution", e.to_string())
 }
 
 impl Drop for View<'_> {
@@ -73,7 +92,8 @@ impl<'a> Session<'a> {
         self.state
     }
 
-    /// The tables that the next statement sees.
+    /// The tables with which the next statement is compiled. Rows that the transaction has inserted may be
+    /// missing, so a query runs on what `tables_for` returns.
     pub fn snapshot(&mut self) -> Arc<Database> {
         let tables = &self.shared.tables;
         if self.state() != State::Open {
@@ -86,7 +106,17 @@ impl<'a> Session<'a> {
         view.db.clone()
     }
 
-    /// Fails if the transaction has failed. To be called for each statement that does not end it.
+    /// The tables on which a query runs that was compiled with `db`, a snapshot of this session. Outside a
+    /// transaction these are the same, as others may have replaced a table since. Fails if the transaction has failed.
+    pub fn tables_for(&mut self, db: Arc<Database>, plan: &Plan) -> Result<Arc<Database>, Failure> {
+        self.check()?;
+        let Some(view) = &mut self.view else { return Ok(db) };
+        drop(db);
+        view.settle(|t| plan.tables.iter().any(|(name, _)| name == t))?;
+        Ok(view.db.clone())
+    }
+
+    /// Fails if the transaction has failed.
     pub fn check(&self) -> Result<(), Failure> {
         match self.state {
             State::Failed => Err(Failure::new("aborted", "an earlier statement of this transaction failed; end it with ROLLBACK")),
@@ -131,7 +161,14 @@ impl<'a> Session<'a> {
             return tables::write(self.shared, statement, cancel);
         }
         let writer = self.writer()?;
-        let effect = tables::find(self.shared, writer, statement, &self.snapshot(), cancel)?;
+        drop(self.snapshot());
+        let view = self.view.as_mut().expect("made by snapshot");
+        view.settle(|t| match statement {
+            Statement::Insert(i) => i.reads(t),
+            Statement::Change(c) => c.table == t,
+            _ => true,
+        })?;
+        let effect = tables::find(self.shared, writer, statement, &view.db, cancel)?;
         self.apply(effect, cancel)
     }
 
@@ -165,18 +202,24 @@ impl<'a> Session<'a> {
         let shared = self.shared;
         cancel.check().map_err(|e| stopped(shared, e))?;
         let view = self.view.as_mut().expect("made by snapshot");
-        let failed = |e: jssdb_types::Error| Failure::new("execution", e.to_string());
         let rows = view.db.table(&effect.change.table).map_or(0, |t| t.rows() as u64);
         let Change { table, removed, added } = &effect.change;
-        Arc::make_mut(&mut view.db).replace_rows(table, removed, added).map_err(failed)?;
-        let new = || Changed { old_rows: rows, removed: vec![], rows: 0 };
+        let new = || Changed { old_rows: rows, removed: vec![], pending: None, rows: 0 };
         let changed = view.changed.entry(table.clone()).or_insert_with(new);
+        changed.rows += effect.rows;
+        if removed.is_empty() {
+            match &mut changed.pending {
+                Some(p) => p.append(added).map_err(failed)?,
+                None => changed.pending = Some(added.clone()),
+            }
+            return Ok(Answer::Changed { rows: effect.rows, done: effect.done });
+        }
+        Arc::make_mut(&mut view.db).replace_rows(table, removed, added).map_err(failed)?;
         // Rows that the transaction has added itself are simply gone.
         let old = changed.old_rows - count(&changed.removed);
         let removed: Rows =
             removed.iter().map(|r| r.start as u64..(r.end as u64).min(old)).filter(|r| r.start < r.end).collect();
         changed.removed = remove_more(&changed.removed, &removed);
-        changed.rows += effect.rows;
         Ok(Answer::Changed { rows: effect.rows, done: effect.done })
     }
 
@@ -214,7 +257,10 @@ impl<'a> Session<'a> {
             // The rows it has added are behind the old ones. Carrying over changes no number of rows.
             let first = (c.old_rows - count(&c.removed)) as usize;
             let added = if first < own.rows() { own.select(std::slice::from_ref(&(first..own.rows()))) } else { own.select(&[]) };
-            let added = added.map_err(|e| Failure::new("execution", e.to_string()))?;
+            let mut added = added.map_err(failed)?;
+            if let Some(p) = &c.pending {
+                added.append(p).map_err(failed)?;
+            }
             changes.push((Change { table: table.clone(), removed: tables::positions(&c.removed), added }, c.rows));
         }
         let rows = changes.iter().map(|(_, n)| n).sum();

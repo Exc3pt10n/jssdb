@@ -91,19 +91,25 @@ no other `jssdb` command can use it meanwhile. JQIR only reads.
 - **If storing fails**, for example on a full disk, the answer is `storage`. It is unknown whether the change will be there
   after a restart. Until then queries see the state without it, and further writes are refused.
 
-**Many small writes are slow on large tables.** A write copies the table it changes, since running queries may
-still read the old one. So for a moment it exists twice, and old versions stay in memory as long as a query uses them.
-Measured on a cloud machine with 4 cores and one client, median of 20 to 40 statements, with an integer key, another
-integer, a float and an encoded text:
+**Adding rows is cheap, changing them is not.** `INSERT` writes behind the rows that are there, and running queries do not
+notice. `UPDATE` and `DELETE` copy the whole table, since running queries may still read the old one. For a moment it then exists twice, and
+old versions stay in memory as long as a query uses them. Measured on a cloud machine with 4 cores and one client, median of
+20 statements, with an integer key, another integer, a float and an encoded text:
 
 | Statement | 100,000 rows | 10M rows |
 |---|---|---|
-| `INSERT` of 1 row | 0.6 ms | 40 ms |
-| `INSERT` of 1000 rows | 2.2 ms | 42 ms |
-| `DELETE` of 1 row | 1.4 ms | 157 ms |
-| `UPDATE` of 1 row | 1.6 ms | 158 ms |
+| `INSERT` of 1 row | 0.2 ms | 0.2 ms |
+| `INSERT` of 1 row between `BEGIN` and `COMMIT` | 0.3 ms | 0.3 ms |
+| `INSERT` of 1000 rows | 2.5 ms | 2.2 ms |
+| `INSERT` of 1 row with a new text | 0.4 ms | 44 ms |
+| `DELETE` of 1 row | 1.1 ms | 75 ms |
+| `UPDATE` of 1 row | 1.4 ms | 68 ms |
 
-Beside a client that inserted without a pause into the large table, a grouping of its 10M rows took 47 ms instead of 22.
+- The first `INSERT` after a start, and one from time to time when the reserved memory is used up, copies the table: 49 ms here.
+- **A new text in an encoded column** renumbers all rows, see [dictionaries](storage-design.md#dictionary-encoded-text).
+- Beside a client that inserted without a pause into the large table, a grouping of its 10M rows took 39 ms instead of 34, and an `INSERT` 0.2 ms.
+
+`cargo run --release -p jssdb-server --example measure_writes -- NEW_DIR` repeats this.
 
 ### Creating and replacing tables
 
@@ -209,7 +215,8 @@ A transaction belongs to its connection. Between `BEGIN` and `COMMIT` it can rea
   means the same for all three. `SERIALIZABLE` is refused, and so are savepoints.
 
 An open transaction keeps its version of the tables in memory, and its own copy of every table it has changed. This is not limited by
-the memory limit of queries. The first change of a table in a transaction copies the table, later ones add rows in place, and `COMMIT` copies it once more.
+the memory limit of queries. `UPDATE` and `DELETE` copy the table each time, and `COMMIT` does so once more. Rows that were only inserted are kept aside. If the transaction
+then reads that table, they are added to its version, and one of the next writes to the table has to copy it.
 
 ## Web pages
 
