@@ -1347,7 +1347,7 @@ impl Parser<'_> {
     /// `a::type`, any number of times.
     fn casts(&mut self, pos: usize, mut a: Ast) -> Res<Ast> {
         while self.sym("::") {
-            let ty = self.data_type()?;
+            let ty = self.cast_type(&a)?;
             a = self.node(pos, Kind::Cast(a.into(), ty))?;
         }
         Ok(a)
@@ -1404,7 +1404,7 @@ impl Parser<'_> {
             self.need_sym("(")?;
             let a = self.expr()?;
             self.need_word("AS")?;
-            let ty = self.data_type()?;
+            let ty = self.cast_type(&a)?;
             self.need_sym(")")?;
             return self.node(pos, Kind::Cast(a.into(), ty));
         }
@@ -1664,6 +1664,31 @@ impl Parser<'_> {
         }
         self.need_sym(")")?;
         self.node(pos, Kind::Window(Window { func, arg, partition, order }.into()))
+    }
+
+    /// The type after `CAST(a AS` or `a::`. Drivers write smaller integers behind their parameters. For single values
+    /// these are accepted, because their range can be checked here. The result has 64 bits like all integers.
+    fn cast_type(&mut self, a: &Ast) -> Res<Type> {
+        let pos = self.pos();
+        let Tok::Word(name) = self.tok() else { return self.data_type() };
+        let name = name.to_ascii_uppercase();
+        let range = match name.as_str() {
+            "INT" | "INTEGER" | "INT4" => i32::MIN as i64..=i32::MAX as i64,
+            "SMALLINT" | "INT2" => i16::MIN as i64..=i16::MAX as i64,
+            _ => return self.data_type(),
+        };
+        let mut value = &a.kind;
+        while let Kind::Cast(x, Type::Int64) = value {
+            value = &x.kind;
+        }
+        match value {
+            Kind::Param(..) | Kind::Literal(Value::Null) => {}
+            Kind::Literal(Value::Int64(v)) if range.contains(v) => {}
+            Kind::Literal(Value::Int64(v)) => return semantic(pos, format!("{v} is out of range for {name}")),
+            _ => return self.data_type(),
+        }
+        self.at += 1;
+        Ok(Type::Int64)
     }
 
     fn data_type(&mut self) -> Res<Type> {

@@ -197,6 +197,7 @@ fn converse(socket: &Arc<TcpStream>, shared: &Shared, full: bool) -> io::Result<
         grouped: false,
         outside: None,
         locals: vec![],
+        savepoints: vec![],
         prepared: HashMap::new(),
         portals: HashMap::new(),
         out,
@@ -380,6 +381,8 @@ struct Connection<'a> {
     outside: Option<Settings>,
     /// What SET LOCAL has replaced, for COMMIT.
     locals: Vec<(String, String)>,
+    /// The savepoints of the transaction: name, settings and the number of `locals`.
+    savepoints: Vec<(String, Settings, usize)>,
     prepared: HashMap<String, Arc<Prepared>>,
     portals: HashMap<String, Portal>,
     out: BufWriter<&'a TcpStream>,
@@ -586,7 +589,7 @@ impl Connection<'_> {
     /// After an error in a transaction, only its end is accepted.
     fn check(&self, command: &Command) -> Res<()> {
         match command {
-            Command::Commit | Command::Rollback | Command::Empty => Ok(()),
+            Command::Commit | Command::Rollback | Command::RollbackTo(_) | Command::Empty => Ok(()),
             _ => Ok(self.transaction.check()?),
         }
     }
@@ -611,6 +614,7 @@ impl Connection<'_> {
             }
             Command::Commit | Command::Rollback => {
                 self.portals.clear();
+                self.savepoints.clear();
                 self.grouped = false;
                 let outside = self.outside.take();
                 let locals = std::mem::take(&mut self.locals);
@@ -630,6 +634,33 @@ impl Connection<'_> {
                     self.replace_settings(s);
                 }
                 tag(if ended? { "COMMIT" } else { "ROLLBACK" })
+            }
+            Command::Savepoint(_) | Command::RollbackTo(_) | Command::Release(_) if self.grouped || self.transaction.state() == State::Idle => {
+                fail("25P01", "savepoints can only be used in a transaction")
+            }
+            Command::Savepoint(name) => {
+                self.transaction.savepoint()?;
+                self.savepoints.push((name.clone(), self.settings.clone(), self.locals.len()));
+                tag("SAVEPOINT")
+            }
+            Command::RollbackTo(name) | Command::Release(name) => {
+                // Of several with the same name, the last one counts.
+                let Some(i) = self.savepoints.iter().rposition(|(n, ..)| n == name) else {
+                    return fail("3B001", format!("there is no savepoint \"{name}\""));
+                };
+                if matches!(command, Command::Release(_)) {
+                    self.transaction.release(i);
+                    self.savepoints.truncate(i);
+                    return tag("RELEASE");
+                }
+                self.transaction.rollback_to(i);
+                self.savepoints.truncate(i + 1);
+                self.portals.clear();
+                let (_, settings, locals) = &self.savepoints[i];
+                let settings = settings.clone();
+                self.locals.truncate(*locals);
+                self.replace_settings(settings);
+                tag("ROLLBACK")
             }
             Command::Set { name, value, local } => {
                 if *local {
@@ -970,8 +1001,8 @@ impl Connection<'_> {
                     Ok(Outcome::Rows(r)) => r,
                     Ok(o) => {
                         p.done = true;
-                        // COMMIT and ROLLBACK have closed it.
-                        if !matches!(s.command, Command::Commit | Command::Rollback) {
+                        // The end of a transaction has closed it.
+                        if !matches!(s.command, Command::Commit | Command::Rollback | Command::RollbackTo(_)) {
                             self.portals.insert(name.into(), p);
                         }
                         return self.complete(&o).map(Ok);

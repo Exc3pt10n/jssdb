@@ -658,3 +658,48 @@ fn system_tables_know_the_present() {
     let deep = format!("SELECT {}1{} FROM pg_am LIMIT 1", "(SELECT ".repeat(25), ")".repeat(25));
     assert_eq!(c.sql(&deep)[1], "row 1");
 }
+
+#[test]
+fn savepoints() {
+    let s = start("savepoints", Options::default());
+    let (mut c, mut other) = (Client::new(&s), Client::new(&s));
+    let mut run = |steps: &[(&str, &str)]| {
+        for (sql, want) in steps {
+            let got = c.sql(sql);
+            assert!(got.iter().any(|l| l.starts_with(want)), "{sql}\n{got:?}");
+        }
+    };
+    let sum = "SELECT count(*), sum(k) FROM t";
+    run(&[
+        ("SAVEPOINT a", "ERROR 25P01"), ("SAVEPOINT a; SELECT 1", "ERROR 25P01"),
+        ("BEGIN", "ready T"),
+        // Also as the first statement, and without anything to undo.
+        ("SAVEPOINT a", "SAVEPOINT"), ("ROLLBACK TO a", "ROLLBACK"),
+        ("INSERT INTO t (k) VALUES (10)", "INSERT 0 1"),
+        ("SAVEPOINT b", "SAVEPOINT"),
+        ("INSERT INTO t (k) VALUES (20)", "INSERT 0 1"), ("DELETE FROM t WHERE k = 1", "DELETE 1"),
+        ("CREATE TABLE n AS SELECT k FROM t", "CREATE TABLE"),
+        ("SET application_name = 'x'", "SET"),
+        (sum, "row 4|35"),
+        ("ROLLBACK TO SAVEPOINT b", "ROLLBACK"),
+        ("SHOW application_name", "row "), (sum, "row 4|16"),
+        ("SELECT * FROM n", "ERROR 42P01"), ("SELECT 1", "ERROR 25P02"), ("SAVEPOINT c", "ERROR 25P02"), ("RELEASE b", "ERROR 25P02"),
+        // A failure is undone as well, and the savepoint can be used again.
+        ("ROLLBACK TO b", "ready T"), (sum, "row 4|16"),
+        ("UPDATE t SET k = 11 WHERE k = 10", "UPDATE 1"), ("ROLLBACK TO b", "ready T"),
+        ("DELETE FROM t WHERE k = 2", "DELETE 1"),
+        // The same name hides the earlier savepoint until it is released.
+        ("SAVEPOINT b", "SAVEPOINT"), ("DELETE FROM t WHERE k = 3", "DELETE 1"), ("RELEASE b", "RELEASE"), (sum, "row 2|11"),
+        ("RELEASE SAVEPOINT a", "RELEASE"), ("ROLLBACK TO b", "ERROR 3B001"), ("ROLLBACK", "ready I"),
+        (sum, "row 3|6"),
+        ("BEGIN; SAVEPOINT a; DELETE FROM t WHERE k = 1; SELECT nope FROM t", "ERROR 42703"), ("COMMIT", "ROLLBACK"), (sum, "row 3|6"),
+        ("BEGIN; INSERT INTO t (k) VALUES (10); SAVEPOINT a; DELETE FROM t WHERE k = 1; ROLLBACK TO a; DELETE FROM t WHERE k = 3", "ready T"),
+    ]);
+    // What was undone does not get in the way of others.
+    assert_eq!(other.sql("DELETE FROM t WHERE k = 1")[0], "DELETE 1");
+    assert_eq!(c.sql("COMMIT"), ["COMMIT", "ready I"]);
+    assert_eq!(other.sql(sum)[1], "row 2|12");
+    c.sql("BEGIN");
+    let last = (0..2000).map(|_| c.sql("SAVEPOINT a").remove(0)).find(|l| l != "SAVEPOINT").unwrap();
+    assert!(last.starts_with("ERROR 54000"), "{last}");
+}
