@@ -72,6 +72,6 @@ pub fn control(rows: usize) -> Result<Table> {
     let u = below(2, users).into_iter().map(|u| (random(u as usize, 9) >> 2) as i64).collect();
     let data = [("a", below(1, 1_000_000)), ("u", u), ("v", below(3, 10)), ("w", below(4, 1000))];
     let fields = data.iter().map(|(n, _)| Field::new(*n, DataType::Int64, false)).collect();
-    let columns = data.into_iter().map(|(_, d)| Column::from_parts(ColumnData::Int64(d), None, rows));
+    let columns = data.into_iter().map(|(_, d)| Column::from_parts(ColumnData::Int64(d.into()), None, rows));
     Table::new(Schema::new(fields), columns.collect::<Result<_>>()?)
 }
