@@ -32,6 +32,12 @@ must be asked for. A query over a database with a table silently missing is wors
 means "lost" cannot be told from a real one afterwards. Whoever wants the rows without a broken
 column has to leave that column out by name.
 
+**A damaged database is recovered into a new directory.** Repairing it in place would need less space, but
+would destroy what a second attempt might need, and a crash in the middle would need a protocol of its own.
+
+**A copy of the manifest, not of the log.** The manifest is small, and without it no file can be interpreted.
+The copy costs two more syncs per create, replace, drop and checkpoint. Copying the log would double the cost of every append.
+
 **Fixed backend by default.** The CLI uses the vectorized backend unless told otherwise. The
 automatic choice needs repeated queries and a calibration to pay off.
 

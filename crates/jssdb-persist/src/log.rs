@@ -12,6 +12,7 @@
 use crate::dir::{Dir, DirFile};
 use crate::format::{Bytes, corrupt, crc32c};
 use crate::{Error, Recovery, Result, VERSION, read_existing};
+use std::collections::BTreeMap;
 use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
 use std::ops::Range;
@@ -47,13 +48,26 @@ fn head_crc(head: &[u8; HEAD], salt: u64, at: u64) -> u32 {
     crc32c(&b)
 }
 
-/// Kind, payload length and payload checksum of a valid head at `at`.
-fn head_at(log: &[u8], at: usize, salt: u64) -> Option<(u32, u64, u32)> {
+/// What the salt contributes to the checksum of every head, wherever it is: a
+/// CRC of the exclusive or of messages is the exclusive or of their CRCs, up to
+/// a constant.
+fn mark_of(salt: u64) -> u32 {
+    head_crc(&[0; HEAD], salt, 0) ^ head_crc(&[0; HEAD], 0, 0)
+}
+
+/// Kind, payload length and payload checksum of what may be a head at `at`, and
+/// the mark of the log it would belong to.
+fn candidate(log: &[u8], at: usize) -> Option<((u32, u64, u32), u32)> {
     let h: &[u8; HEAD] = log.get(at..)?.first_chunk()?;
     let mut b = Bytes(h);
     let (kind, len, payload_crc, crc) = (b.u32().ok()?, b.u64().ok()?, b.u32().ok()?, b.u32().ok()?);
-    let valid = (kind == FRAME || kind == SEAL && len == 0) && crc == head_crc(h, salt, at as u64);
-    valid.then_some((kind, len, payload_crc))
+    let possible = kind == FRAME || kind == SEAL && len == 0;
+    possible.then(|| ((kind, len, payload_crc), crc ^ head_crc(h, 0, at as u64)))
+}
+
+/// Kind, payload length and payload checksum of a valid head at `at`.
+fn head_at(log: &[u8], at: usize, mark: u32) -> Option<(u32, u64, u32)> {
+    candidate(log, at).filter(|(_, m)| *m == mark).map(|(head, _)| head)
 }
 
 /// The intact content of a log.
@@ -86,10 +100,10 @@ pub(crate) fn scan(log: &[u8], id: u64) -> Result<Scan> {
     if b.u32()? != crc32c(&log[..HEADER - 4]) || got != id {
         return corrupt("log header is damaged");
     }
-    let (mut at, mut payloads) = (HEADER, Vec::new());
+    let (mut at, mut payloads, mark) = (HEADER, Vec::new(), mark_of(salt));
     // Where the last intact frame ends, and where to look for later writes.
     let (kept, behind) = loop {
-        match head_at(log, at, salt) {
+        match head_at(log, at, mark) {
             Some((FRAME, len, crc)) => {
                 let end = usize::try_from(len).ok().and_then(|n| (at + HEAD).checked_add(n));
                 let Some(end) = end.filter(|e| *e <= log.len()) else { break (at, log.len()) };
@@ -103,11 +117,77 @@ pub(crate) fn scan(log: &[u8], id: u64) -> Result<Scan> {
             None => break (at, at + 1),
         }
     };
-    if (behind..log.len()).any(|p| head_at(log, p, salt).is_some()) {
+    if (behind..log.len()).any(|p| head_at(log, p, mark).is_some()) {
         return corrupt(format!("log is damaged at byte {at}, before intact entries"));
     }
     let discarded = log.len().saturating_sub(kept) as u64;
     Ok(Scan { payloads, sealed: kept > at && discarded == 0, discarded, salt, end: at })
+}
+
+/// What can be read of a damaged log.
+#[derive(Default)]
+pub(crate) struct Fragments {
+    /// The payloads of all intact entries, in order.
+    pub payloads: Vec<Range<usize>>,
+    /// The bytes behind the header that belong to neither an intact entry nor
+    /// the end mark, ascending and not adjacent.
+    pub lost: Vec<Range<usize>>,
+    /// The file ends in an intact end mark.
+    pub sealed: bool,
+}
+
+/// The mark of a log whose header may be damaged. At least two of its salt and
+/// its heads must agree on it.
+fn find_mark(log: &[u8]) -> Option<u32> {
+    let salt = log.get(20..28).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
+    let stored = log.get(28..HEADER).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    let by_salt = salt.map(mark_of);
+    if stored.is_some_and(|crc| crc == crc32c(&log[..HEADER - 4])) {
+        return by_salt;
+    }
+    let mut votes: BTreeMap<u32, usize> = by_salt.map(|m| (m, 1)).into_iter().collect();
+    for (_, mark) in (HEADER..log.len()).filter_map(|p| candidate(log, p)) {
+        *votes.entry(mark).or_default() += 1;
+    }
+    votes.into_iter().filter(|(_, n)| *n > 1).max_by_key(|(_, n)| *n).map(|(mark, _)| mark)
+}
+
+/// Read a log whether it is damaged or not, and go on behind any damage.
+pub(crate) fn fragments(log: &[u8]) -> Fragments {
+    let mut out = Fragments::default();
+    let mark = find_mark(log);
+    let mut at = HEADER;
+    while at < log.len() {
+        let head = mark.and_then(|m| head_at(log, at, m));
+        out.sealed = false;
+        let next = match head {
+            Some((FRAME, len, crc)) => {
+                let end = usize::try_from(len).ok().and_then(|n| (at + HEAD).checked_add(n));
+                let end = end.filter(|e| *e <= log.len());
+                if let Some(end) = end.filter(|e| crc32c(&log[at + HEAD..*e]) == crc) {
+                    out.payloads.push(at + HEAD..end);
+                    at = end;
+                    continue;
+                }
+                end.unwrap_or(log.len())
+            }
+            Some(_) => {
+                at += HEAD;
+                out.sealed = at == log.len();
+                continue;
+            }
+            None => {
+                let found = mark.and_then(|m| (at + 1..log.len()).find(|p| head_at(log, *p, m).is_some()));
+                found.unwrap_or(log.len())
+            }
+        };
+        match out.lost.last_mut() {
+            Some(l) if l.end == at => l.end = next,
+            _ => out.lost.push(at..next),
+        }
+        at = next;
+    }
+    out
 }
 
 pub(crate) fn read(dir: &dyn Dir, name: &str) -> Result<Vec<u8>> {

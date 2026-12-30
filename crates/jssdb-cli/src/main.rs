@@ -5,7 +5,7 @@ use jssdb_engine::{Engine, EngineOptions, calibration_run};
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
-use jssdb_persist::{Store, TableReport, TableState, count};
+use jssdb_persist::{Store, Survey, TableReport, TableState, count};
 use jssdb_storage::{Database, Table, read_csv};
 use jssdb_types::Cancel;
 use std::io::Write;
@@ -40,6 +40,10 @@ jssdb - JSSDB command line
                                             --into stores them as another table and keeps the
                                             damaged one, --replace gives up everything else;
                                             --without leaves out a column, to save more rows
+  jssdb recover  --data DIR [--into NEW_DIR]
+                                            show what is left of a database whose manifest or
+                                            log is damaged; --into copies it to a new directory
+                                            and leaves the damaged one as it is
 
 TABLES: --table NAME=FILE.csv (repeatable) or --data DIR, a database directory
         --salvage with --data: work with the intact tables although others are damaged;
@@ -173,7 +177,8 @@ impl Options {
             false => Store::open(dir).map_err(|e| match e {
                 jssdb_persist::Error::Corrupt(_) => {
                     format!("{e}\n'jssdb check --data DIR' shows what is affected, --salvage opens the intact tables, \
-                         'jssdb recover NAME --data DIR' shows what is left of a damaged one")
+                         'jssdb recover NAME --data DIR' shows what is left of a damaged one, \
+                         and without NAME what is left if the manifest or the log is damaged")
                 }
                 e => e.to_string(),
             })?,
@@ -215,7 +220,10 @@ fn describe(t: &TableReport) -> String {
 
 /// Fails if anything is damaged or unreadable.
 fn check_data(dir: &str) -> AnyResult<()> {
-    let check = Store::check(dir)?;
+    let check = Store::check(dir).map_err(|e| match e {
+        jssdb_persist::Error::Corrupt(_) => format!("{e}\n'jssdb recover --data DIR' shows what is left"),
+        e => e.to_string(),
+    })?;
     check.tables.iter().for_each(|t| println!("{}", describe(t)));
     match &check.log {
         Ok(r) if r.discarded_bytes > 0 => {
@@ -224,10 +232,14 @@ fn check_data(dir: &str) -> AnyResult<()> {
         Ok(_) => println!("log: intact"),
         Err(e) => println!("log: {e}"),
     }
+    if !check.manifest_copy {
+        println!("the copy of the manifest is missing or out of date; opening the database renews it");
+    }
     let bad = check.tables.iter().filter(|t| t.state != TableState::Intact).count();
     match (check.is_intact(), bad) {
         (true, _) => Ok(()),
-        (_, 0) => Err("the log is not usable, so the database cannot be opened".into()),
+        (_, 0) => Err("the log is not usable, so the database cannot be opened; \
+                       'jssdb recover --data DIR' shows what is left".into()),
         (_, n) => Err(format!("{n} of {} tables are not usable", check.tables.len()).into()),
     }
 }
@@ -242,9 +254,64 @@ fn row_list(ranges: &[Range<u64>]) -> String {
     format!("{}{more}", ranges.iter().take(5).map(show).collect::<Vec<_>>().join(", "))
 }
 
+/// What is missing in a database that was read with a damaged manifest or log.
+fn describe_survey(s: &Survey) {
+    if let Some(m) = &s.manifest {
+        println!("MANIFEST: DAMAGED: {m}");
+        println!("  its copy is intact and used instead; it may lack an operation that was interrupted");
+        for f in &s.unknown {
+            println!("  {f} is unknown to the copy: left over from an interrupted operation, or newer than the copy,");
+            println!("  which is then out of date because an older version of JSSDB changed the database");
+        }
+    }
+    s.tables.iter().for_each(|t| println!("{}", describe(t)));
+    let log = &s.log;
+    match &log.damage {
+        Some(m) => println!("{}: DAMAGED: {m}; {} entries are intact", log.file, log.entries),
+        None => println!("{}: {} entries are intact", log.file, log.entries),
+    }
+    if !log.lost.is_empty() {
+        let (n, places) = (count(&log.lost), row_list(&log.lost));
+        match log.damage {
+            Some(_) => println!("  {n} bytes hold no intact entry: {places}; any table may have lost appended rows there"),
+            None => println!("  {n} bytes of an unfinished append are left out"),
+        }
+    }
+    if !log.sealed {
+        println!("  the log has no intact end mark, so appended rows may also be missing at its end");
+    }
+}
+
+/// Show what is left of a database and, if asked, copy it to a new directory.
+fn recover_database(o: &Options) -> AnyResult<()> {
+    if o.replace || !o.without.is_empty() {
+        return Err("--replace and --without need the NAME of a table".into());
+    }
+    let dir = o.data_dir()?;
+    let Some(new) = &o.into else {
+        let survey = Store::survey(dir)?;
+        describe_survey(&survey);
+        match survey.is_damaged() {
+            true => println!("--into NEW_DIR copies what is intact; {dir} stays as it is"),
+            false => println!("neither the manifest nor the log is damaged"),
+        }
+        return Ok(());
+    };
+    let survey = Store::copy_remains(dir, new)?;
+    describe_survey(&survey);
+    println!("{new}: {} tables copied; only this report says what is missing there", survey.tables.len());
+    if survey.tables.iter().any(|t| t.state != TableState::Intact) {
+        println!("damaged tables are still damaged there; 'jssdb recover NAME --data {new}' shows what is left of one");
+    }
+    Ok(())
+}
+
 /// Show what is left of a damaged table and, if asked, store it.
 fn recover(mut o: Options) -> AnyResult<()> {
-    let [name] = &o.positional[..] else { return Err("expected NAME".into()) };
+    if o.positional.is_empty() {
+        return recover_database(&o);
+    }
+    let [name] = &o.positional[..] else { return Err("expected at most one NAME".into()) };
     if o.into.is_some() && o.replace {
         return Err("use either --into or --replace".into());
     }

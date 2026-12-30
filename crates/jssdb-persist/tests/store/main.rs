@@ -7,3 +7,4 @@ mod disk;
 mod recover;
 mod salvage;
 mod sim;
+mod survey;
