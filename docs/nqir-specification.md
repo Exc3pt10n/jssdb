@@ -1,0 +1,54 @@
+# NQIR specification, version 1
+
+A plan is a list of table dependencies (name and schema fingerprint) plus one tree of
+nodes. Any other version number is rejected.
+
+## Relations
+
+A relation is an unordered bag of rows with uniquely named, typed columns. Only
+`sort`, optionally under `limit`, yields an ordered result.
+
+| Node | Text form |
+|---|---|
+| Scan | `(scan "t" 0 2)` |
+| Filter | `(filter EXPR NODE)` keeps rows where EXPR is true, not NULL |
+| Project | `(project (("name" EXPR) ...) NODE)` |
+| Aggregate | `(aggregate (keys ("k" EXPR) ...) (aggs ("s" sum EXPR) ("n" count)) NODE)` |
+| Join | `(join ((LEFT RIGHT) ...) NODE NODE)`: inner equi-join, left columns first |
+| Sort | `(sort ((0 desc nulls-last) ...) NODE)` |
+| Limit | `(limit 10 (sort ...))`: only directly above a sort |
+
+Sort ties are broken by all columns in ascending order, NULL last. `limit` therefore
+returns the same rows whatever the physical order.
+
+## Expressions
+
+`$0` is a column. Literals: `(i64 5)`, `(f64 1.5)`, `(bool true)`, `(utf8 "x")`,
+`(null i64)`. Operators: `add sub mul div`, `eq ne lt le gt ge`, `and or not`,
+`is-null`, `to-f64`. There are no implicit conversions.
+
+## Semantics
+
+- **NULL**: arithmetic and comparison with NULL give NULL. `and`, `or` and `not` use
+  three-valued logic. Grouping treats NULLs as equal; join keys never match on NULL.
+- **i64**: overflow and division by zero are errors. Division truncates.
+- **Errors**: an expression's error counts if it is evaluated on a non-NULL input in a
+  row that reaches its node. `and` and `or` evaluate both sides and do not guard; put
+  the guard in a filter below. If several rows fail, which error is reported is
+  unspecified.
+- **f64**: IEEE 754 arithmetic. For comparison, grouping and joins NaN equals NaN and is
+  above every number, and -0 equals +0. Aggregates and group keys return +0 and one
+  canonical NaN.
+- **utf8**: compared by bytes, which is code point order. There is no collation.
+- **to-f64**: rounds to nearest, ties to even.
+- **sum**: over i64, an error only if the final total overflows. Over f64, the exact real
+  sum rounded once.
+- **Aggregates** skip NULL inputs. `sum`, `min` and `max` of nothing are NULL and `count`
+  is 0. With no keys there is always exactly one row.
+
+## Binary form
+
+`NQIR`, then the version, tables and nodes in pre-order, with LEB128 integers. Overlong
+integers are rejected.
+
+Limits: 1 MiB of input, 64 levels, 10,000 nodes.

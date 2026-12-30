@@ -660,15 +660,28 @@ impl<'a> Pipeline<'a> {
         }
     }
 
+    /// Morsels left after zone-map pruning, which bounds useful parallelism.
+    fn morsels(&self, batch: usize) -> usize {
+        let n = self.batches(batch);
+        let survives = |i: &usize| (*i..(i + MORSEL_BATCHES).min(n)).any(|b| !self.pruned(b, batch));
+        (0..n).step_by(MORSEL_BATCHES).filter(survives).count()
+    }
+
+    fn pruned(&self, i: usize, batch: usize) -> bool {
+        let Source::Table { rows, prune, .. } = &self.source else { return false };
+        let (start, len) = (i * batch, batch.min(rows - i * batch));
+        !prune.iter().all(|(c, op, v)| zones_may_match(c, *op, v, start, len))
+    }
+
     /// Read batch `i`, or `None` if zone maps prove that no row can qualify.
     fn read(&self, i: usize, batch: usize) -> Option<Batch<'a>> {
+        if self.pruned(i, batch) {
+            return None;
+        }
         let unused = || Vector { data: Data::Unused, valid: None };
         let (len, cols) = match &self.source {
-            Source::Table { cols, rows, prune } => {
+            Source::Table { cols, rows, .. } => {
                 let (start, len) = (i * batch, batch.min(rows - i * batch));
-                if !prune.iter().all(|(c, op, v)| zones_may_match(c, *op, v, start, len)) {
-                    return None;
-                }
                 let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| read_column(c, start, len));
                 (len, cols.iter().map(read).collect())
             }
@@ -816,14 +829,15 @@ impl<'a> Exec<'a> {
                 let mut p = self.pipeline(input, &below)?;
                 let only_safe_filters =
                     p.ops.iter().all(|o| matches!(o, Op::Filter(e) if infallible(e)));
-                if let Source::Table { cols, prune, .. } = &mut p.source {
-                    if only_safe_filters && infallible(predicate) {
-                        let mut found = Vec::new();
-                        conjuncts(predicate, &mut found);
-                        prune.extend(found.into_iter().filter(|(_, _, v)| !v.is_null()).map(
-                            |(c, op, v)| (cols[c].expect("the predicate reads it"), op, v),
-                        ));
-                    }
+                if let Source::Table { cols, prune, .. } = &mut p.source
+                    && only_safe_filters
+                    && infallible(predicate)
+                {
+                    let mut found = Vec::new();
+                    conjuncts(predicate, &mut found);
+                    let found = found.into_iter().filter(|(_, _, v)| !v.is_null());
+                    let bind = |(c, op, v): (usize, _, _)| (cols[c].expect("the predicate reads it"), op, v);
+                    prune.extend(found.map(bind));
                 }
                 p.ops.push(Op::Filter(predicate));
                 Ok(p)
@@ -852,6 +866,7 @@ impl<'a> Exec<'a> {
         }
     }
 
+    #[allow(clippy::needless_range_loop)] // Rows index several arrays at once.
     fn build(
         &self,
         on: &[(usize, usize)],
@@ -979,9 +994,18 @@ impl<'a> Exec<'a> {
     /// order-independent (SUM(f64) is exact), so neither the thread count nor
     /// scheduling can change the final result.
     fn fold<P: Partial<'a>>(&self, p: &Pipeline<'a>, new: impl Fn() -> P + Sync) -> Result<Vec<P>> {
-        let morsels = p.batches(self.opts.batch).div_ceil(MORSEL_BATCHES);
+        self.fold_with(self.opts.threads, p, new)
+    }
+
+    fn fold_with<P: Partial<'a>>(
+        &self,
+        max_workers: usize,
+        p: &Pipeline<'a>,
+        new: impl Fn() -> P + Sync,
+    ) -> Result<Vec<P>> {
         let cursor = AtomicUsize::new(0);
-        parallel(self.opts.threads.min(morsels), |_| {
+        let workers = if max_workers > 1 { max_workers.min(p.morsels(self.opts.batch)) } else { 1 };
+        parallel(workers, |_| {
             let mut state = new();
             let r = p.work(&cursor, self.opts, &mut |b| state.consume(&b));
             if r.is_err() {
@@ -1052,12 +1076,21 @@ impl<'a> Exec<'a> {
             _ => None,
         };
         let input_rows = (p.batches(self.opts.batch) * self.opts.batch) as i128;
+        // Every worker needs its own array. With few rows per key, extra workers
+        // each see most groups, reduce nothing and leave a costly merge: on 10M
+        // rows and 2M keys, 5 workers were no faster than 1 (docs/decisions.md).
+        let mut workers = self.opts.threads;
         let dense = bounds.filter(|(lo, hi)| {
             let range = *hi as i128 - *lo as i128 + 1;
-            range <= 1 << 16 || range * self.opts.threads as i128 <= input_rows
+            if range > 1 << 16 {
+                let useful = usize::try_from(input_rows / (8 * range)).unwrap_or(usize::MAX);
+                workers = workers.min(useful.max(1));
+            }
+            range <= 1 << 16 || range <= input_rows
         });
+        let workers = if dense.is_some() { workers } else { self.opts.threads };
         let new = |dense| Groups::new(keys, aggs, &floats, single_int, dense, self.limits, simd);
-        let parts = self.fold(&p, || new(dense))?;
+        let parts = self.fold_with(workers, &p, || new(dense))?;
         if parts.len() == 1 {
             return parts.into_iter().map(|g| g.finish(&types)).collect();
         }

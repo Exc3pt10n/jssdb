@@ -1,0 +1,9 @@
+; Revenue per region for orders of at least two items, largest first.
+(nqir 1
+ (tables ("orders" b4acd76dadf6289d))
+ (plan
+  (sort ((1 desc nulls-last))
+   (aggregate (keys ("region" $0)) (aggs ("revenue" sum $1) ("orders" count))
+    (project (("region" $0) ("line" (mul $1 (to-f64 $2))))
+     (filter (ge $2 (i64 2))
+      (scan "orders" 1 2 3)))))))
