@@ -1,0 +1,142 @@
+//! Changes of several tables in one entry of the log.
+
+use crate::data::{Rng, content, encoded, rows, special_tables};
+use crate::sim::Sim;
+use jssdb_persist::{Change, Error, Store, TableState};
+use jssdb_storage::Table;
+use jssdb_types::{DataType, Field, Value};
+
+fn ints(values: &[i64]) -> Table {
+    let rows: Vec<_> = values.iter().map(|v| vec![Value::Int64(*v)]).collect();
+    Table::from_rows(vec![Field::new("i", DataType::Int64, false)], &rows).unwrap()
+}
+
+fn change(table: &str, removed: Vec<std::ops::Range<usize>>, added: &[i64]) -> Change {
+    Change { table: table.into(), removed, added: ints(added) }
+}
+
+/// Tables a to z with the rows 0, 1 and 2, in as many files.
+fn tables(names: &[&str]) -> (Sim, Store) {
+    let disk = Sim::new(1);
+    let mut s = disk.open().unwrap();
+    names.iter().for_each(|n| s.create_table(n, ints(&[0, 1, 2])).unwrap());
+    (disk, s)
+}
+
+#[test]
+fn a_commit_is_one_entry_that_is_there_or_not() {
+    let (disk, mut s) = tables(&["a", "b"]);
+    let before = content(s.database());
+    let steps = disk.state().steps;
+    s.commit(&[change("a", vec![0..1], &[7]), change("b", vec![], &[8, 9])]).unwrap();
+    assert_eq!(disk.state().steps - steps, 3, "the entry, one sync and the end mark");
+    let after = content(s.database());
+    drop(s);
+    let log = "log-1.wal";
+    let whole = disk.content(log);
+    let end = whole.len() - 20;
+    for cut in 32..=end {
+        let copy = disk.fork();
+        copy.put(log, Some(whole[..cut].to_vec()));
+        let s = copy.open().unwrap();
+        assert_eq!(content(s.database()), if cut < end { &*before } else { &*after }, "cut at {cut}");
+        assert_eq!(s.recovery().replayed, usize::from(cut == end));
+    }
+}
+
+#[test]
+fn a_rejected_commit_changes_no_table() {
+    let (disk, mut s) = tables(&["a", "b"]);
+    let (before, steps) = (content(s.database()), disk.state().steps);
+    let good = change("a", vec![0..1], &[7]);
+    let other = Table::from_rows(vec![Field::new("x", DataType::Bool, true)], &[]).unwrap();
+    for bad in [
+        change("nope", vec![], &[1]),
+        change("b", vec![2..4], &[]),
+        change("a", vec![], &[1]),
+        Change { table: "b".into(), removed: vec![], added: other },
+    ] {
+        assert!(matches!(s.commit(&[good.clone(), bad]), Err(Error::Rejected(_))));
+    }
+    s.commit(&[]).unwrap();
+    s.commit(&[change("a", vec![], &[]), change("b", vec![], &[])]).unwrap();
+    assert_eq!((content(s.database()), disk.state().steps), (before, steps));
+}
+
+#[test]
+fn all_types_survive_in_a_group() {
+    let (disk, r) = (Sim::new(1), &mut Rng(4));
+    let mut s = disk.open().unwrap();
+    let mut changes = Vec::new();
+    for (name, t) in special_tables() {
+        let fields = &t.schema().fields;
+        let added = Table::from_rows(fields.clone(), &rows(r, fields, 5)).unwrap();
+        let removed = if t.rows() > 3 { vec![1..3] } else { vec![] };
+        changes.push(Change { table: name.into(), removed, added: encoded(&added) });
+        s.create_table(name, t).unwrap();
+    }
+    s.commit(&changes).unwrap();
+    let want = content(s.database());
+    drop(s);
+    assert_eq!(content(disk.open().unwrap().database()), want);
+}
+
+/// Parts of a group are moved one by one, and what is in the new files must not be applied again.
+#[test]
+fn a_checkpoint_splits_a_group_of_damaged_and_intact_tables() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    let (disk, mut s) = tables(&names);
+    let changes = |v| names.map(|n| change(n, vec![0..1], &[v]));
+    s.commit(&changes(7)).unwrap();
+    s.commit(&changes(8)).unwrap();
+    let mut want = s.database().clone();
+    drop(s);
+    let files: Vec<_> = (3..=12).map(|i| format!("table-{i}.dat")).collect();
+    let good: Vec<_> = files.iter().map(|f| disk.content(f)).collect();
+    files.iter().for_each(|f| disk.put(f, None));
+
+    let mut s = disk.open_salvage().unwrap();
+    assert_eq!(s.damaged().len(), 10);
+    assert!(s.damaged().iter().all(|d| matches!(d.state, TableState::Damaged(_)) && d.logged_rows == 2));
+    assert!(s.log_bytes() > 0, "two tables can be folded");
+    s.checkpoint().unwrap();
+    assert_eq!(s.log_bytes(), 0);
+    let steps = disk.state().steps;
+    s.checkpoint().unwrap();
+    assert_eq!(disk.state().steps, steps);
+    s.commit(&[change("a", vec![0..1], &[9]), change("l", vec![], &[9])]).unwrap();
+    drop(s);
+    for (name, gone) in [("a", vec![0..1]), ("l", vec![])] {
+        want.replace_rows(name, &gone, &ints(&[9])).unwrap();
+    }
+    let s = disk.open_salvage().unwrap();
+    assert_eq!(s.recovery().replayed, 21);
+    assert_eq!(s.recover_table("b", &[]).unwrap().table.rows(), 2);
+    drop(s);
+    files.iter().zip(good).for_each(|(f, g)| disk.put(f, Some(g)));
+    assert_eq!(content(disk.open().unwrap().database()), content(&want));
+}
+
+/// Behind a lost entry of one table, a group still counts for the others.
+#[test]
+fn recovering_uses_the_parts_of_a_group_that_fit() {
+    let (disk, mut s) = tables(&["a", "b"]);
+    s.append("a", &ints(&[3])).unwrap();
+    let lost = 32..32 + s.log_bytes() as usize;
+    s.commit(&[change("a", vec![0..1], &[7]), change("b", vec![0..1], &[8])]).unwrap();
+    drop(s);
+    let mut log = disk.content("log-1.wal");
+    log[lost.end - 1] ^= 1;
+    disk.put("log-1.wal", Some(log));
+    let new = Sim::new(2);
+    let survey = Store::copy_remains_in(&disk, Box::new(new.clone())).unwrap();
+    assert_eq!(survey.log.lost, [lost.start as u64..lost.end as u64]);
+    assert_eq!(survey.log.unusable, [("a".to_string(), 1)]);
+    let s = new.open().unwrap();
+    let values = |t: &str| {
+        let c = &s.database().table(t).unwrap().columns()[0];
+        (0..c.len()).map(|r| c.get(r)).collect::<Vec<_>>()
+    };
+    assert_eq!(values("a"), [0, 1, 2].map(Value::Int64));
+    assert_eq!(values("b"), [1, 2, 8].map(Value::Int64));
+}

@@ -4,15 +4,16 @@
 use crate::{Answer, Failure, Runner, Shared, stopped};
 use jssdb_execution::Gate;
 use jssdb_jqir::ValidatedPlan;
-use jssdb_persist::{Error, Store};
+use jssdb_persist::{Change, Error, Rows, Store};
 use jssdb_sql::Statement;
-use jssdb_storage::{Database, Table};
+use jssdb_storage::Database;
 use jssdb_types::Cancel;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Told after each change what the tables are now, which one was changed and how many rows were
 /// added, deleted or updated. The client gets its answer afterwards.
@@ -33,11 +34,29 @@ pub struct Writes {
 }
 
 pub(crate) struct Tables {
-    current: Mutex<Arc<Database>>,
+    current: Mutex<Current>,
     writer: Option<Writer>,
 }
 
-struct Writer {
+/// The current version, and what open transactions need to know about the way to it.
+struct Current {
+    db: Arc<Database>,
+    version: u64,
+    /// How many transactions began with which version.
+    held: BTreeMap<u64, usize>,
+    /// What led to the latest versions, the last of them to `version`. Goes back to the oldest one held.
+    history: VecDeque<Arc<Vec<Touched>>>,
+}
+
+/// What a new version did to a table.
+pub(crate) struct Touched {
+    pub table: String,
+    /// The rows taken out, as positions in the version before. Others were only added at the end.
+    /// `None` if the table was created, replaced or dropped.
+    pub removed: Option<Rows>,
+}
+
+pub(crate) struct Writer {
     /// Held from reading the old rows to publishing the new ones, so no write is based on
     /// rows that another one has replaced.
     turn: Gate,
@@ -57,7 +76,25 @@ struct Writer {
     stop: Cancel,
 }
 
+impl Current {
+    fn new(db: Arc<Database>) -> Mutex<Current> {
+        Mutex::new(Current { db, version: 0, held: BTreeMap::new(), history: VecDeque::new() })
+    }
+
+    /// Drop the history that no transaction needs.
+    fn forget(&mut self) {
+        let needed = self.held.first_key_value().map_or(0, |(oldest, _)| (self.version - oldest) as usize);
+        let extra = self.history.len() - needed;
+        self.history.drain(..extra);
+    }
+}
+
 impl Writer {
+    /// Wait until no other write is under way.
+    pub fn turn(&self, cancel: &Cancel) -> jssdb_types::Result<impl Drop + use<'_>> {
+        self.turn.enter(cancel)
+    }
+
     fn is_due(&self, store: &Store) -> bool {
         let log = store.log_bytes();
         // Comparing with the work keeps small changes of a large table from rewriting it all the time.
@@ -80,21 +117,23 @@ impl Writer {
 }
 
 /// What a statement does to its table.
-struct Effect {
-    table: String,
-    removed: Vec<Range<usize>>,
-    added: Table,
-    rows: usize,
-    done: &'static str,
+pub(crate) struct Effect {
+    pub change: Change,
+    pub rows: usize,
+    pub done: &'static str,
+}
+
+pub(crate) fn positions(rows: &[Range<u64>]) -> Vec<Range<usize>> {
+    rows.iter().map(|r| r.start as usize..r.end as usize).collect()
 }
 
 impl Tables {
     pub fn fixed(db: Arc<Database>) -> Tables {
-        Tables { current: Mutex::new(db), writer: None }
+        Tables { current: Current::new(db), writer: None }
     }
 
     pub fn stored(w: Writes) -> Tables {
-        let current = Mutex::new(Arc::new(w.store.database().clone()));
+        let current = Current::new(Arc::new(w.store.database().clone()));
         let store = Mutex::new(Some(w.store));
         let (wake, woken) = channel();
         let writer = Writer {
@@ -133,7 +172,56 @@ impl Tables {
 
     /// The tables as they are now. Later writes do not change this version.
     pub fn snapshot(&self) -> Arc<Database> {
-        self.current.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.current().db.clone()
+    }
+
+    fn current(&self) -> MutexGuard<'_, Current> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The current tables with the number of their version. All later changes are remembered until
+    /// that number is given to `release`.
+    pub fn hold(&self) -> (u64, Arc<Database>) {
+        let mut c = self.current();
+        let version = c.version;
+        *c.held.entry(version).or_default() += 1;
+        (version, c.db.clone())
+    }
+
+    pub fn release(&self, version: u64) {
+        let mut c = self.current();
+        if let Some(n) = c.held.get_mut(&version) {
+            *n -= 1;
+            if *n == 0 {
+                c.held.remove(&version);
+            }
+        }
+        c.forget();
+    }
+
+    /// What happened after a version that is held, in order.
+    pub fn since(&self, version: u64) -> Vec<Arc<Vec<Touched>>> {
+        let c = self.current();
+        let n = (c.version - version) as usize;
+        c.history.iter().skip(c.history.len() - n).cloned().collect()
+    }
+
+    /// Let everybody see a new version. Only for who has the writers' turn.
+    pub fn publish(&self, db: Arc<Database>, touched: Vec<Touched>) {
+        let mut c = self.current();
+        let old = std::mem::replace(&mut c.db, db);
+        c.version += 1;
+        c.history.push_back(Arc::new(touched));
+        c.forget();
+        drop(c);
+        // This may free a large table, so nobody should wait for it.
+        drop(old);
+    }
+
+    /// Fails if this server only reads.
+    pub fn writer(&self) -> Result<&Writer, Failure> {
+        let refused = || Failure::new("read-only", "this server does not allow INSERT, DELETE and UPDATE");
+        self.writer.as_ref().ok_or_else(refused)
     }
 
     /// Close the store, so that others can open it.
@@ -144,26 +232,53 @@ impl Tables {
     }
 }
 
-/// Execute a statement that changes a table. Any error but `storage` means that nothing was changed.
+/// Execute a statement that changes a table, and store the change. Any error but `storage` means that
+/// nothing was changed.
 pub(crate) fn write(shared: &Shared, statement: &Statement, cancel: &Cancel) -> Result<Answer, Failure> {
-    let Some(w) = &shared.tables.writer else {
-        return Err(Failure::new("read-only", "this server does not allow INSERT, DELETE and UPDATE"));
-    };
-    let _turn = w.turn.enter(cancel).map_err(|e| stopped(shared, e))?;
-    let db = shared.tables.snapshot();
-    // This part may be tried and repeated, as it only computes the rows.
-    let effect = shared.gate.run(cancel, |running, token| {
-        let run = |p: &ValidatedPlan, db: &Database| (w.run)(p, db, running, token).map(|r| r.rows);
-        prepare(statement, &db, run)
-    });
-    let effect = effect.map_err(|e| stopped(shared, e))?;
-    drop(db);
+    let w = shared.tables.writer()?;
+    let _turn = w.turn(cancel).map_err(|e| stopped(shared, e))?;
+    let Effect { change, rows, done } = find(shared, w, statement, &shared.tables.snapshot(), cancel)?;
     // The last chance to stop. From here on it is done exactly once.
     cancel.check().map_err(|e| stopped(shared, e))?;
+    store(shared, w, vec![(change, rows)])?;
+    Ok(Answer::Changed { rows, done })
+}
+
+/// Compute what a statement does to `db`. This may be tried and repeated.
+pub(crate) fn find(shared: &Shared, w: &Writer, s: &Statement, db: &Database, cancel: &Cancel) -> Result<Effect, Failure> {
+    let effect = shared.gate.run(cancel, |running, token| {
+        prepare(s, db, |p: &ValidatedPlan, db: &Database| (w.run)(p, db, running, token).map(|r| r.rows))
+    });
+    effect.map_err(|e| stopped(shared, e))
+}
+
+/// Make changes of the current version durable, all or none, and let everybody see them. The caller
+/// has the writers' turn. Each comes with the number of rows that its statements have changed.
+pub(crate) fn store(shared: &Shared, w: &Writer, changes: Vec<(Change, usize)>) -> Result<(), Failure> {
+    let (changes, rows): (Vec<_>, Vec<_>) = changes.into_iter().unzip();
     let mut store = w.store.lock().unwrap_or_else(PoisonError::into_inner);
     let store = store.as_mut().ok_or_else(|| Failure::new("shutdown", "the server is shutting down"))?;
-    let stored = catch_unwind(AssertUnwindSafe(|| store.replace_rows(&effect.table, &effect.removed, &effect.added)));
-    stored.unwrap_or_else(|_| Err(Error::Io("storing crashed".into()))).map_err(|e| match e {
+    let stored = catch_unwind(AssertUnwindSafe(|| store.commit(&changes)));
+    stored.unwrap_or_else(|_| Err(Error::Io("storing crashed".into()))).map_err(failure)?;
+    if w.is_due(store) && let Some(wake) = &*w.wake.lock().unwrap_or_else(PoisonError::into_inner) {
+        let _ = wake.send(());
+    }
+    let now = Arc::new(store.database().clone());
+    let touched = |c: &Change| {
+        let removed = c.removed.iter().map(|r| r.start as u64..r.end as u64).collect();
+        Touched { table: c.table.clone(), removed: Some(removed) }
+    };
+    shared.tables.publish(now.clone(), changes.iter().map(touched).collect());
+    for (c, rows) in changes.iter().zip(rows).filter(|(_, n)| *n > 0) {
+        // The change is stored, so whatever happens here must not look like a failure.
+        let _ = catch_unwind(AssertUnwindSafe(|| (w.changed)(&now, &c.table, rows)));
+    }
+    Ok(())
+}
+
+/// Why a store has refused a write or failed.
+pub(crate) fn failure(e: Error) -> Failure {
+    match e {
         Error::Rejected(m) => Failure::new("execution", m),
         Error::Failed => {
             let m = "nothing was changed, because an earlier write failed; restart the server to write again";
@@ -173,17 +288,7 @@ pub(crate) fn write(shared: &Shared, statement: &Statement, cancel: &Cancel) -> 
             let m = format!("{e}; only a restart of the server shows whether the change was stored, until then nothing can be written");
             Failure::new("storage", m)
         }
-    })?;
-    if w.is_due(store) && let Some(wake) = &*w.wake.lock().unwrap_or_else(PoisonError::into_inner) {
-        let _ = wake.send(());
     }
-    let now = Arc::new(store.database().clone());
-    *shared.tables.current.lock().unwrap_or_else(PoisonError::into_inner) = now.clone();
-    if effect.rows > 0 {
-        // The change is stored, so whatever happens here must not look like a failure.
-        let _ = catch_unwind(AssertUnwindSafe(|| (w.changed)(&now, &effect.table, effect.rows)));
-    }
-    Ok(Answer::Changed { rows: effect.rows, done: effect.done })
 }
 
 fn prepare(
@@ -195,13 +300,45 @@ fn prepare(
     match statement {
         Statement::Insert(i) => {
             let added = i.prepare(db, run)?;
-            Ok(Effect { table: i.table.clone(), removed: vec![], rows: added.rows(), added, done: "inserted" })
+            let rows = added.rows();
+            Ok(Effect { change: Change { table: i.table.clone(), removed: vec![], added }, rows, done: "inserted" })
         }
         Statement::Change(c) => {
             let new = c.prepare(db.table(&c.table).ok_or_else(|| gone(&c.table))?, run)?;
             let done = if c.columns.is_empty() { "deleted" } else { "updated" };
-            Ok(Effect { table: c.table.clone(), rows: new.rows(), removed: new.removed, added: new.added, done })
+            let rows = new.rows();
+            Ok(Effect { change: Change { table: c.table.clone(), removed: new.removed, added: new.added }, rows, done })
         }
-        Statement::Query(_) => Err(jssdb_types::Error::Validation("a query changes nothing".into())),
+        _ => Err(jssdb_types::Error::Validation("this statement changes no table".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_goes_back_to_the_oldest_version_held() {
+        let t = Tables::fixed(Arc::default());
+        let publish = |table: &str| t.publish(Arc::default(), vec![Touched { table: table.into(), removed: None }]);
+        let since = |v| t.since(v).iter().map(|c| c[0].table.clone()).collect::<String>();
+        let len = || t.current().history.len();
+        publish("a");
+        assert_eq!(len(), 0, "nobody needs it");
+        let (first, _) = t.hold();
+        let (again, _) = t.hold();
+        publish("b");
+        let (second, _) = t.hold();
+        publish("c");
+        publish("d");
+        assert_eq!((since(first), since(second)), ("bcd".into(), "cd".into()));
+        t.release(first);
+        assert_eq!((since(again), len()), ("bcd".into(), 3));
+        t.release(again);
+        assert_eq!((since(second), len()), ("cd".into(), 2));
+        let (last, _) = t.hold();
+        t.release(second);
+        assert_eq!((since(last), len()), (String::new(), 0));
+        t.release(last);
     }
 }

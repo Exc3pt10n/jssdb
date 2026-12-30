@@ -11,6 +11,7 @@ mod manifest;
 mod recover;
 mod survey;
 
+pub use change::{Rows, remove_more, renumber};
 pub use dir::{Dir, DirFile};
 #[doc(hidden)]
 pub use format::crc32c;
@@ -21,7 +22,7 @@ use jssdb_storage::{Database, Table};
 use jssdb_types::Value;
 use change::Progress;
 use log::Log;
-use manifest::{Entry, Manifest, log_file, table_file};
+use manifest::{Entry, Manifest, PART_HEAD, log_file, table_file};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
@@ -85,7 +86,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// What opening found in the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Recovery {
-    /// Entries found in the log, each of one `append` or `replace_rows`.
+    /// Entries found in the log, each of one `append`, `replace_rows` or `commit`.
     pub replayed: usize,
     /// Bytes of an unfinished entry that were removed.
     pub discarded_bytes: u64,
@@ -137,6 +138,32 @@ impl Check {
     }
 }
 
+/// What a commit does to one table.
+#[derive(Clone, Debug)]
+pub struct Change {
+    pub table: String,
+    /// Rows to take out: ascending ranges that are not empty and do not overlap.
+    pub removed: Vec<Range<usize>>,
+    /// Rows to add at the end.
+    pub added: Table,
+}
+
+/// A log entry of a damaged table.
+struct Kept {
+    /// The table's file.
+    id: u64,
+    payload: Vec<u8>,
+    /// What it takes in the log.
+    bytes: u64,
+}
+
+impl Kept {
+    /// One that is, or will be, no part of a group.
+    fn alone(id: u64, payload: Vec<u8>) -> Kept {
+        Kept { id, bytes: (log::HEAD + payload.len()) as u64, payload }
+    }
+}
+
 /// An open database directory. All tables are held in memory.
 pub struct Store {
     dir: Box<dyn Dir>,
@@ -146,9 +173,9 @@ pub struct Store {
     logged: BTreeMap<String, u64>,
     /// Tables of the manifest that are not in `db`.
     damaged: Vec<TableReport>,
-    /// Log entries of damaged tables, with the table's file id. A checkpoint
-    /// copies them, since they may be all that is left of the table.
-    kept: Vec<(u64, Vec<u8>)>,
+    /// Log entries of damaged tables. A checkpoint copies them, since they may be
+    /// all that is left of the table.
+    kept: Vec<Kept>,
     db: Database,
     recovery: Recovery,
     failed: bool,
@@ -215,7 +242,7 @@ struct Replay {
     bytes: Vec<u8>,
     scan: log::Scan,
     logged: BTreeMap<String, u64>,
-    kept: Vec<(u64, Vec<u8>)>,
+    kept: Vec<Kept>,
 }
 
 /// Apply the log to `db`. Entries of tables that are not there are checked as
@@ -225,21 +252,24 @@ fn load_log(dir: &dyn Dir, manifest: &Manifest, db: &mut Database, reports: &mut
     let scan = log::scan(&bytes, manifest.log)?;
     let (mut progress, mut kept) = (BTreeMap::new(), Vec::new());
     for p in &scan.payloads {
-        let payload = &bytes[p.clone()];
-        let Some((name, id, entry)) = manifest.read_entry(payload)? else { continue };
-        let p = progress.entry(name).or_insert_with(|| Progress::new(manifest.tables[name].rows));
-        if !p.fits(&entry) {
-            return format::corrupt(format!("an entry does not fit the state of table '{name}'"));
-        }
-        p.apply(&entry);
-        if let Some(r) = reports.iter_mut().find(|r| r.table == name) {
-            r.logged_rows = r.logged_rows.saturating_add(entry.added.rows() as u64);
-            r.removed_rows = count(&p.gone);
-        }
-        if let Some(table) = db.table_mut(name) {
-            table.append(&entry.added).map_err(format::damaged)?;
-        } else {
-            kept.push((id, payload.to_vec()));
+        let parts = Manifest::parts(&bytes[p.clone()])?;
+        let head = if parts.len() > 1 { PART_HEAD } else { log::HEAD };
+        for payload in parts {
+            let Some((name, id, entry)) = manifest.read_entry(payload)? else { continue };
+            let p = progress.entry(name).or_insert_with(|| Progress::new(manifest.tables[name].rows));
+            if !p.fits(&entry) {
+                return format::corrupt(format!("an entry does not fit the state of table '{name}'"));
+            }
+            p.apply(&entry);
+            if let Some(r) = reports.iter_mut().find(|r| r.table == name) {
+                r.logged_rows = r.logged_rows.saturating_add(entry.added.rows() as u64);
+                r.removed_rows = count(&p.gone);
+            }
+            if let Some(table) = db.table_mut(name) {
+                table.append(&entry.added).map_err(format::damaged)?;
+            } else {
+                kept.push(Kept { id, payload: payload.to_vec(), bytes: (head + payload.len()) as u64 });
+            }
         }
     }
     let mut logged = BTreeMap::new();
@@ -416,7 +446,7 @@ impl Store {
         }
         let mut out = entry.recover(&*self.dir, &chosen).map_err(|e| within(&report.file, e))?;
         let mut progress = Progress::new(entry.rows);
-        for (_, payload) in self.kept.iter().filter(|(id, _)| *id == entry.id) {
+        for Kept { payload, .. } in self.kept.iter().filter(|k| k.id == entry.id) {
             let Some((_, _, change)) = self.manifest.read_entry(payload)? else { continue };
             progress.apply(&change);
             let columns = chosen.iter().map(|c| change.added.columns()[*c].clone()).collect();
@@ -437,7 +467,7 @@ impl Store {
     /// Size of the entries that a checkpoint would fold into table files.
     pub fn log_bytes(&self) -> u64 {
         // Entries of damaged tables stay in the log.
-        self.log.len() - self.kept.iter().map(|(_, p)| (log::HEAD + p.len()) as u64).sum::<u64>()
+        self.log.len() - self.kept.iter().map(|k| k.bytes).sum::<u64>()
     }
 
     /// Run a write. After an error the files may or may not contain it, so no
@@ -521,30 +551,14 @@ impl Store {
             // Opening removes what stays behind.
             let _ = self.dir.remove(&table_file(e.id));
         }
-        self.kept.retain(|(id, _)| used.contains(id));
+        self.kept.retain(|k| used.contains(&k.id));
         self.damaged.retain(|d| used.iter().any(|id| table_file(*id) == d.file));
         Ok(())
     }
 
     /// Add all rows of `rows`, or none. Returns once they are durable in the log.
     pub fn append(&mut self, name: &str, rows: &Table) -> Result<()> {
-        self.table(name)?.check_append(rows).map_err(rejected)?;
-        if rows.rows() == 0 {
-            return Ok(());
-        }
-        self.write(|s| {
-            let mut frame = vec![0; log::HEAD];
-            Manifest::put_append(&mut frame, s.manifest.tables[name].id, rows);
-            s.log_entry(name, frame)?;
-            s.db.replace_rows(name, &[], rows).expect("checked");
-            Ok(())
-        })
-    }
-
-    fn log_entry(&mut self, name: &str, frame: Vec<u8>) -> Result<()> {
-        self.log.append(frame)?;
-        *self.logged.entry(name.into()).or_default() += 1;
-        Ok(())
+        self.change(&[(name, &[], rows)])
     }
 
     /// Take the rows at the positions `removed` out of a table and add those of `added` at
@@ -554,17 +568,50 @@ impl Store {
     /// `removed` consists of ascending ranges that are not empty and do not overlap. The log
     /// takes 2 to 20 bytes per range, but every column in memory is written anew.
     pub fn replace_rows(&mut self, name: &str, removed: &[Range<usize>], added: &Table) -> Result<()> {
-        let table = self.table(name)?;
-        table.check_remove(removed).and_then(|()| table.check_append(added)).map_err(rejected)?;
-        if removed.is_empty() {
-            return self.append(name, added);
+        self.change(&[(name, removed, added)])
+    }
+
+    /// Like `replace_rows` for several tables, each named once: all changes happen, or none.
+    /// Together they are one entry of the log and are synced once.
+    pub fn commit(&mut self, changes: &[Change]) -> Result<()> {
+        let changes: Vec<_> = changes.iter().map(|c| (&*c.table, &*c.removed, &c.added)).collect();
+        self.change(&changes)
+    }
+
+    fn change(&mut self, changes: &[(&str, &[Range<usize>], &Table)]) -> Result<()> {
+        if self.failed {
+            return Err(Error::Failed);
         }
-        let state = (self.logged.get(name).copied().unwrap_or(0), table.rows() as u64);
+        let mut names = BTreeSet::new();
+        for (name, removed, added) in changes {
+            let table = self.table(name)?;
+            table.check_remove(removed).and_then(|()| table.check_append(added)).map_err(rejected)?;
+            if !names.insert(name) {
+                return Err(Error::Rejected(format!("table '{name}' is changed twice in one commit")));
+            }
+        }
+        let is_change = |c: &&(&str, &[Range<usize>], &Table)| !c.1.is_empty() || c.2.rows() > 0;
+        let changes: Vec<_> = changes.iter().filter(is_change).copied().collect();
         self.write(|s| {
+            let put = |out: &mut Vec<u8>, (name, removed, added): &(&str, &[Range<usize>], &Table)| {
+                let id = s.manifest.tables[*name].id;
+                if removed.is_empty() {
+                    return Manifest::put_append(out, id, added);
+                }
+                let state = (s.logged.get(*name).copied().unwrap_or(0), s.db.table(name).expect("checked").rows() as u64);
+                Manifest::put_change(out, id, state, removed, added);
+            };
             let mut frame = vec![0; log::HEAD];
-            Manifest::put_change(&mut frame, s.manifest.tables[name].id, state, removed, added);
-            s.log_entry(name, frame)?;
-            s.db.replace_rows(name, removed, added).expect("checked");
+            match &changes[..] {
+                [] => return Ok(()),
+                [one] => put(&mut frame, one),
+                all => Manifest::put_group(&mut frame, all, put),
+            }
+            s.log.append(frame)?;
+            for (name, removed, added) in changes {
+                *s.logged.entry(name.into()).or_default() += 1;
+                s.db.replace_rows(name, removed, added).expect("checked");
+            }
             Ok(())
         })
     }
@@ -601,6 +648,8 @@ impl Store {
             let old_log = s.manifest.log;
             s.install(next)?;
             s.log = log;
+            // They were written one by one.
+            s.kept.iter_mut().for_each(|k| k.bytes = (log::HEAD + k.payload.len()) as u64);
             s.logged.clear();
             let _ = s.dir.remove(&log_file(old_log));
             Ok(())

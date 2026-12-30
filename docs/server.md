@@ -23,6 +23,7 @@ success   COLUMNS name:type\tname:type\n     a nullable type ends in '?'
           ROW value\tvalue\n                 once per row
           END <rows> ordered|unordered\n
           DONE <rows> inserted|deleted|updated\n   instead, if the statement changed a table
+          DONE <rows> begun|committed|rolled back\n   instead, for a transaction
 failure   ERROR <code> <message>\n
 ```
 
@@ -40,6 +41,9 @@ byte is sent. A response without `END`, `DONE` or `ERROR` was cut off.
 | `execution` | Overflow, division by zero or an engine limit | stays open |
 | `read-only` | The server does not allow changes, or no longer since a write failed. Nothing was changed | stays open |
 | `storage` | Storing a change failed. [Only a restart](#writing) shows whether it took effect | stays open |
+| `transaction` | There is no transaction to end, or one is already open | stays open |
+| `conflict` | Another client has changed the same rows. The transaction is over and nothing was stored; repeat it | stays open |
+| `aborted` | An earlier statement of the transaction failed. For `COMMIT`: nothing was stored, and the transaction is over | stays open |
 | `limit` | Too many result rows | stays open |
 | `internal` | The query panicked | stays open |
 | `timeout` | The query ran longer than `query_timeout` | stays open |
@@ -72,7 +76,7 @@ no other `jssdb` command can use it meanwhile. JQIR only reads.
 - **Queries see one version.** A query works on the tables as they were when it arrived, whatever is written while it
   waits or runs. Neither waits for the other, apart from sharing the processor and the places for queries.
 - **Writes take turns**, in order of arrival. Each sees the result of the one before, so two
-  `UPDATE t SET n = n + 1` add two. One statement is the unit: there are no transactions over several.
+  `UPDATE t SET n = n + 1` add two. One statement is the unit, unless a [transaction](#transactions) is open.
 - **`DONE` means durable.** The change is synced to the [log](storage-design.md#database-directory) first, then queries
   can see it, then the client is told. After a crash each statement is there completely or not at all, and one that was
   acknowledged is there.
@@ -115,6 +119,34 @@ have to be written completely. `jssdb serve --write --checkpoint MIB` sets the s
 
 On a cloud machine with 4 cores, three checkpoints of a table with 10M rows of two integers, a float and an encoded text (268 MB) took 0.51 to
 0.57 s each. A grouping of all rows, repeated all the time, never took longer than 42 ms meanwhile.
+
+## Transactions
+
+```
+BEGIN [TRANSACTION | WORK] [mode, ...]    or   START TRANSACTION [mode, ...]
+COMMIT                                    or   END
+ROLLBACK
+```
+
+A transaction belongs to its connection. Between `BEGIN` and `COMMIT` it can read and change any number of tables.
+
+- **It sees one version of the tables**, the one that was current at its first statement after `BEGIN`, plus its own changes.
+  Others see nothing of it before `COMMIT`.
+- **`COMMIT` stores all changes or none**, in all tables at once, also if the machine crashes. They are one entry of the
+  [log](storage-design.md#database-directory), synced once. The answer has the number of rows that all statements have changed.
+- **The first one wins.** If another client has updated or deleted a row since then that the transaction also updates or
+  deletes, `COMMIT` answers `conflict`, and nothing is stored. The client then repeats the whole transaction. Other rows of the same table
+  do not matter, nor do inserted ones. A single statement outside a transaction never conflicts, since it waits for its turn instead.
+- **What a transaction has only read is not protected.** Two that each read what the other changes can both succeed,
+  though one after the other they would have done something else (write skew). This is snapshot isolation, not serializability.
+  No keys or unique columns exist, so two clients can also insert the same thing.
+- **After any error only its end is accepted**, everything else is answered with `aborted`. `COMMIT` then stores nothing and
+  answers `aborted`, too. Nothing remains of a transaction whose connection ends, for example because the client was idle for longer than `read_timeout`.
+- **Modes:** `READ ONLY` refuses changes. `ISOLATION LEVEL` accepts `READ UNCOMMITTED`, `READ COMMITTED` and `REPEATABLE READ` and
+  means the same for all three. `SERIALIZABLE` is refused, and so are savepoints.
+
+An open transaction keeps its version of the tables in memory, and its own copy of every table it has changed. This is not limited by
+the memory limit of queries. The first change of a table in a transaction copies the table, later ones add rows in place, and `COMMIT` copies it once more.
 
 ## Web pages
 
