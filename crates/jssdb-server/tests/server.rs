@@ -1,9 +1,12 @@
+mod common;
+
+use common::Client;
 use jssdb_execution::{Backend, Limits, execute_with};
 use jssdb_jqir::{build::*, print};
 use jssdb_server::{Options, ServerHandle, serve, serve_with};
 use jssdb_storage::{Database, Table, load_csv};
 use jssdb_types::{DataType::*, Error, Field, Value};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, ErrorKind, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -23,47 +26,6 @@ fn database() -> Arc<Database> {
 
 fn start(options: Options) -> ServerHandle {
     serve(TcpListener::bind("127.0.0.1:0").unwrap(), database(), options).unwrap()
-}
-
-struct Client(BufReader<TcpStream>);
-
-impl Client {
-    fn new(s: &ServerHandle) -> Client {
-        let c = TcpStream::connect(s.local_addr()).unwrap();
-        // A hanging server fails the test instead of blocking it.
-        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        Client(BufReader::new(c))
-    }
-    fn send(&mut self, bytes: &[u8]) {
-        self.0.get_mut().write_all(bytes).unwrap();
-    }
-    /// Lines up to END or ERROR.
-    fn receive(&mut self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        loop {
-            let mut l = String::new();
-            assert!(self.0.read_line(&mut l).unwrap() > 0, "closed after {out:?}");
-            let done = l.starts_with("END ") || l.starts_with("ERROR ");
-            out.push(l.trim_end_matches('\n').to_string());
-            if done {
-                return out;
-            }
-        }
-    }
-    fn ask(&mut self, language: &str, q: &str) -> Vec<String> {
-        self.send(format!("{language} {}\n{q}", q.len()).as_bytes());
-        self.receive()
-    }
-    fn sql(&mut self, q: &str) -> Vec<String> {
-        self.ask("SQL", q)
-    }
-    fn assert_closed(&mut self) {
-        match self.0.read(&mut [0; 16]) {
-            Ok(0) => {}
-            Err(e) if e.kind() == ErrorKind::ConnectionReset || e.kind() == ErrorKind::ConnectionAborted => {}
-            r => panic!("still open: {r:?}"),
-        }
-    }
 }
 
 const PING: &str = "SELECT id FROM t WHERE id = 1";

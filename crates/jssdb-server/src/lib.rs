@@ -4,13 +4,18 @@
 
 mod protocol;
 mod running;
+mod tables;
+
+pub use tables::{Listener, Writes};
 
 use jssdb_execution::{Backend, Gate, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{MAX_TEXT_BYTES, ValidatedPlan, validate};
+use jssdb_sql::Statement;
 use jssdb_storage::Database;
 use jssdb_types::{Cancel, Error};
 use protocol::{Failure, Language};
 use running::Running;
+use tables::Tables;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -93,13 +98,23 @@ pub fn serve_with(
     options: Options,
     run: Runner,
 ) -> io::Result<ServerHandle> {
+    start(listener, Tables::fixed(db), options, run)
+}
+
+/// Like `serve_with`, but clients can also change the tables. There is no authentication, so every program
+/// and user on this machine can. The store is closed when the server has stopped.
+pub fn serve_writes(listener: TcpListener, writes: Writes, options: Options, run: Runner) -> io::Result<ServerHandle> {
+    start(listener, Tables::stored(writes), options, run)
+}
+
+fn start(listener: TcpListener, tables: Tables, options: Options, run: Runner) -> io::Result<ServerHandle> {
     let addr = listener.local_addr()?;
     if !addr.ip().is_loopback() {
         let m = format!("refusing to serve on {addr}: there is no authentication, so only loopback is allowed");
         return Err(io::Error::new(ErrorKind::PermissionDenied, m));
     }
     let shared = Arc::new(Shared {
-        db,
+        tables,
         run,
         options,
         stopping: AtomicBool::new(false),
@@ -133,7 +148,7 @@ impl ServerHandle {
 
     /// Stop accepting, close connections that are waiting for a request, stop running
     /// queries, whose clients get an error, and wait for all of that. Answers that
-    /// are already being sent are completed.
+    /// are already being sent are completed, and so are changes that are being stored.
     pub fn shutdown(self) {}
 }
 
@@ -156,11 +171,12 @@ impl Drop for ServerHandle {
         while *open > 0 {
             open = self.shared.closed.wait(open).unwrap_or_else(PoisonError::into_inner);
         }
+        self.shared.tables.close();
     }
 }
 
 struct Shared {
-    db: Arc<Database>,
+    tables: Tables,
     run: Runner,
     options: Options,
     stopping: AtomicBool,
@@ -275,7 +291,8 @@ fn converse(socket: &Arc<TcpStream>, shared: &Shared) -> io::Result<()> {
                 let answer = catch_unwind(AssertUnwindSafe(|| answer(shared, socket, language, &text)))
                     .unwrap_or_else(|_| Err(Failure::new("internal", "the query crashed")));
                 match answer {
-                    Ok(r) => protocol::write_result(&mut out, &r)?,
+                    Ok(Answer::Rows(r)) => protocol::write_result(&mut out, &r)?,
+                    Ok(Answer::Changed { rows, done }) => protocol::write_done(&mut out, rows, done)?,
                     Err(f) => protocol::write_error(&mut out, f.code, &f.message)?,
                 }
             }
@@ -306,9 +323,26 @@ fn discard(mut stream: &TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-fn answer(shared: &Shared, socket: &Arc<TcpStream>, language: Language, text: &[u8]) -> Result<QueryResult, Failure> {
+enum Answer {
+    Rows(QueryResult),
+    /// How many rows, and what was done to them.
+    Changed { rows: usize, done: &'static str },
+}
+
+/// The failure of a query that was stopped or went wrong.
+fn stopped(shared: &Shared, e: Error) -> Failure {
+    match e {
+        Error::DeadlineExceeded => Failure::new("timeout", e.to_string()),
+        Error::Cancelled if shared.stopping() => Failure::new("shutdown", "the server is shutting down"),
+        Error::Cancelled => Failure::new("cancelled", "the client closed its side of the connection"),
+        e => Failure::new("execution", e.to_string()),
+    }
+}
+
+fn answer(shared: &Shared, socket: &Arc<TcpStream>, language: Language, text: &[u8]) -> Result<Answer, Failure> {
     let options = &shared.options;
-    let db = &*shared.db;
+    // The query sees this version to its end, also if it starts twice.
+    let db = &*shared.tables.snapshot();
     let cancel = Cancel::new();
     let limited = options.query_timeout.map_or_else(|| cancel.clone(), |t| cancel.with_timeout(t));
     // Until the end of this function, a shutdown or a client that leaves fires the token.
@@ -319,19 +353,16 @@ fn answer(shared: &Shared, socket: &Arc<TcpStream>, language: Language, text: &[
     let bad_plan = |e: jssdb_types::Error| Failure::new("plan", e.to_string());
     let (plan, query) = match language {
         Language::Sql => {
-            let q = jssdb_sql::compile(text, db).map_err(|e| Failure::new("sql", e.to_string()))?;
-            (q.plan.clone(), Some(q))
+            match jssdb_sql::compile_statement(text, db).map_err(|e| Failure::new("sql", e.to_string()))? {
+                Statement::Query(q) => (q.plan.clone(), Some(q)),
+                change => return tables::write(shared, &change, &limited),
+            }
         }
         Language::Jqir => (jssdb_jqir::parse(text).map_err(bad_plan)?, None),
     };
     let plan = validate(plan, db).map_err(bad_plan)?;
     let run = shared.gate.run(&limited, |running, token| (shared.run)(&plan, db, running, token));
-    let mut r = run.map_err(|e| match e {
-        Error::DeadlineExceeded => Failure::new("timeout", e.to_string()),
-        Error::Cancelled if shared.stopping() => Failure::new("shutdown", "the server is shutting down"),
-        Error::Cancelled => Failure::new("cancelled", "the client closed its side of the connection"),
-        e => Failure::new("execution", e.to_string()),
-    })?;
+    let mut r = run.map_err(|e| stopped(shared, e))?;
     if r.rows.len() > options.max_result_rows {
         let m = format!("the result has {} rows, the limit is {}", r.rows.len(), options.max_result_rows);
         return Err(Failure::new("limit", m));
@@ -339,5 +370,5 @@ fn answer(shared: &Shared, socket: &Arc<TcpStream>, language: Language, text: &[
     if let Some(q) = query {
         q.strip_hidden(&mut r.schema, &mut r.rows);
     }
-    Ok(r)
+    Ok(Answer::Rows(r))
 }

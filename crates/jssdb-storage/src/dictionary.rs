@@ -3,6 +3,7 @@
 
 use crate::{Column, ColumnData, Database, Table, ZONE_ROWS, get_bit, parallel};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Distinct strings in ascending byte order, so codes compare like the strings.
@@ -169,7 +170,7 @@ impl Table {
 impl Database {
     /// Apply `Table::encode_text` to every table.
     pub fn encode_text(&mut self) -> Vec<EncodingReport> {
-        self.tables.iter_mut().flat_map(|(n, t)| t.encode_text(n)).collect()
+        self.tables.iter_mut().flat_map(|(n, t)| Arc::make_mut(t).encode_text(n)).collect()
     }
 }
 

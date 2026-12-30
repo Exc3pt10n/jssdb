@@ -12,3 +12,4 @@ jssdb-jqir.workspace = true
 jssdb-storage.workspace = true
 jssdb-execution.workspace = true
 jssdb-sql.workspace = true
+jssdb-persist.workspace = true

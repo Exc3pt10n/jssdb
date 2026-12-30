@@ -13,11 +13,12 @@ use jssdb_sql::{Change, Insert, Statement};
 use jssdb_storage::{Database, Table, read_csv};
 use jssdb_types::{Cancel, Value};
 use learned::{LearnedFile, Saver};
+use std::collections::BTreeMap;
 use std::io::{Seek, Write};
 use std::net::TcpListener;
 use std::ops::Range;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
@@ -29,10 +30,12 @@ jssdb - JSSDB command line
   jssdb plan     QUERY TABLES             show the JQIR plan of a SQL query
   jssdb encode   PLAN OUT                 convert a text plan to binary JQIR
   jssdb schema   TABLES                   show schemas and their fingerprints
-  jssdb serve    TABLES [--port N] [--running N] [--short MS] [RUN]
+  jssdb serve    TABLES [--write] [--port N] [--running N] [--short MS] [RUN]
                                           answer queries on 127.0.0.1 until Enter, at most N
                                           at once (default 8), and beside them one that takes
-                                          less than MS (default 100; 0: none)
+                                          less than MS (default 100; 0: none);
+                                          --write with --data: also INSERT, DELETE and UPDATE,
+                                          from every program and user on this computer
   jssdb hardware                          show the detected hardware profile
   jssdb calibrate OUT [--rows N]          measure all backends, for --telemetry
 
@@ -100,6 +103,7 @@ struct Options {
     telemetry: Option<String>,
     learned: Option<String>,
     port: u16,
+    write: bool,
     rows: Option<usize>,
     timeout: Option<u64>,
     running: Option<usize>,
@@ -142,6 +146,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--into" => o.into = Some(value()?.clone()),
             "--replace" => o.replace = true,
             "--time" => o.time = true,
+            "--write" => o.write = true,
             f if f.starts_with("--") => return Err(format!("unknown option {f}").into()),
             _ => o.positional.push(a.clone()),
         }
@@ -154,6 +159,9 @@ fn options(args: &[String]) -> AnyResult<Options> {
             return Err("use either --table or --data".into());
         }
         return Ok(o);
+    }
+    if o.write {
+        return Err("--write needs --data DIR, because tables from --table are not stored".into());
     }
     if o.salvage {
         return Err("--salvage needs --data DIR".into());
@@ -507,7 +515,26 @@ fn insert_rows(o: &Options, i: &Insert, store: &mut Store) -> AnyResult<()> {
     Ok(())
 }
 
-fn serve(o: &Options, db: Database) -> AnyResult<()> {
+/// Statistics are collected anew once this part of a table has changed. Old ones only mislead the
+/// choice of a backend, and collecting them makes the engine forget what it has compiled.
+const STALE: f64 = 0.1;
+
+/// Refreshes the engine when a table has changed enough.
+fn refresher(engine: Arc<Engine>) -> impl Fn(&Database, &str, usize) + Send + Sync {
+    let changed = Mutex::new(BTreeMap::<String, usize>::new());
+    move |db, table, rows| {
+        let mut changed = changed.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = changed.entry(table.into()).or_default();
+        *n += rows;
+        if *n as f64 >= STALE * db.table(table).map_or(0, Table::rows) as f64 {
+            changed.clear();
+            engine.refresh(db);
+        }
+    }
+}
+
+/// With a store, clients may change its tables.
+fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
     let mut options = jssdb_server::Options::default();
     if o.timeout.is_some() {
         options.query_timeout = o.limit();
@@ -516,22 +543,30 @@ fn serve(o: &Options, db: Database) -> AnyResult<()> {
     options.short_query = o.short.map_or(options.short_query, Duration::from_millis);
     let listener = TcpListener::bind(("127.0.0.1", o.port))?;
     let mut saver = None;
+    let mut changed: jssdb_server::Listener = Box::new(|_, _, _| {});
+    let v = o.threads.map_or(VectorOptions::default(), |t| VectorOptions::default().with_threads(t));
+    let limits = o.limits();
+    let vectorized: fn(VectorOptions, Limits) -> jssdb_server::Runner = |v, limits| {
+        Box::new(move |p, db, running, cancel| execute_with(p, db, Backend::Vectorized(v.split(running)), limits, cancel))
+    };
     let run: jssdb_server::Runner = match o.backend.as_deref().unwrap_or("vectorized") {
         "auto" => {
             let engine = Arc::new(o.engine(&db, true)?);
             saver = o.learned(&engine)?.map(|f| Saver::start(f, engine.clone()));
+            changed = Box::new(refresher(engine.clone()));
             Box::new(move |p, db, running, cancel| engine.execute_beside(running, p, db, cancel).map(|r| r.0))
         }
-        "vectorized" => {
-            let v = o.threads.map_or(VectorOptions::default(), |t| VectorOptions::default().with_threads(t));
-            let limits = o.limits();
-            Box::new(move |p, db, running, cancel| {
-                execute_with(p, db, Backend::Vectorized(v.split(running)), limits, cancel)
-            })
-        }
+        "vectorized" => vectorized(v, limits),
         b => return Err(format!("serve supports auto and vectorized, not '{b}'").into()),
     };
-    let server = jssdb_server::serve_with(listener, Arc::new(db), options, run)?;
+    let server = match store {
+        None => jssdb_server::serve_with(listener, Arc::new(db), options, run)?,
+        Some(store) => {
+            eprintln!("every program and user on this computer can change the tables");
+            let writes = jssdb_server::Writes { store, run: vectorized(v, limits), changed };
+            jssdb_server::serve_writes(listener, writes, options, run)?
+        }
+    };
     println!("listening on {}; press Enter to stop", server.local_addr());
     std::io::stdout().flush()?;
     std::io::stdin().read_line(&mut String::new())?;
@@ -644,8 +679,14 @@ fn run(args: Vec<String>) -> AnyResult<()> {
         }
         "serve" => {
             let mut o = options(rest)?;
-            let db = o.load()?;
-            serve(&o, db)?;
+            if o.write {
+                // Keeps the directory locked, so nobody else changes it meanwhile.
+                let store = o.store(false)?;
+                serve(&o, store.database().clone(), Some(store))?;
+            } else {
+                let db = o.load()?;
+                serve(&o, db, None)?;
+            }
         }
         "calibrate" => {
             let o = options(rest)?;

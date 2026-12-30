@@ -306,27 +306,44 @@ impl Table {
     }
 }
 
+/// Clones share their tables until one of them changes, so a clone is a cheap snapshot.
 #[derive(Clone, Debug, Default)]
 pub struct Database {
-    tables: BTreeMap<String, Table>,
+    tables: BTreeMap<String, Arc<Table>>,
 }
 
 impl Database {
     pub fn insert(&mut self, name: impl Into<String>, table: Table) {
-        self.tables.insert(name.into(), table);
+        self.tables.insert(name.into(), Arc::new(table));
     }
     pub fn table(&self, name: &str) -> Option<&Table> {
-        self.tables.get(name)
+        self.tables.get(name).map(|t| &**t)
     }
+    /// Copies the table first if a clone of the database shares it.
     pub fn table_mut(&mut self, name: &str) -> Option<&mut Table> {
-        self.tables.get_mut(name)
+        self.tables.get_mut(name).map(Arc::make_mut)
     }
     pub fn remove(&mut self, name: &str) -> Option<Table> {
-        self.tables.remove(name)
+        self.tables.remove(name).map(Arc::unwrap_or_clone)
+    }
+    /// Take the rows at `removed` out of a table and add those of `added` at its end, or change
+    /// nothing and fail. Clones of the database keep the old version, which costs a copy of the table.
+    pub fn replace_rows(&mut self, name: &str, removed: &[Range<usize>], added: &Table) -> Result<()> {
+        let table = self.tables.get_mut(name).ok_or_else(|| Error::Storage(format!("no table '{name}'")))?;
+        table.check_remove(removed)?;
+        table.check_append(added)?;
+        match Arc::get_mut(table) {
+            Some(t) => {
+                t.remove(removed)?;
+                t.append(added)?;
+            }
+            None => *table = Arc::new(table.replaced(removed, added)),
+        }
+        Ok(())
     }
     /// All tables in name order.
     pub fn tables(&self) -> impl Iterator<Item = (&str, &Table)> {
-        self.tables.iter().map(|(n, t)| (n.as_str(), t))
+        self.tables.iter().map(|(n, t)| (n.as_str(), &**t))
     }
 }
 

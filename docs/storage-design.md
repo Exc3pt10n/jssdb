@@ -76,6 +76,9 @@ changes nothing and fails. Statistics, zone maps and validity end up as if the w
 had been built at once. The other rows stay as they are. The table is changed in place: clone it
 first to keep the old version, which copies all of it.
 
+A clone of a `Database` is cheap, because both share their tables. `Database::replace_rows` removes and adds rows. It
+changes the table in place if nobody shares it and otherwise makes a new one, so a clone is a snapshot.
+
 Codes of a dictionary-encoded column follow the sorted order, so a string that is not in the
 dictionary means renumbering the whole column. If the column would then break the rule of
 `encode_text` and plain text takes no more memory, it becomes plain instead. Appending never

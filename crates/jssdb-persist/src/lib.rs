@@ -384,7 +384,8 @@ impl Store {
         Ok(Store { dir, manifest, log, logged, damaged: tables, kept, db, recovery, failed: false })
     }
 
-    /// All tables but the damaged ones, with every acknowledged operation applied.
+    /// All tables but the damaged ones, with every acknowledged operation applied. A clone is a
+    /// snapshot that later operations leave as it is.
     pub fn database(&self) -> &Database {
         &self.db
     }
@@ -535,7 +536,7 @@ impl Store {
             let mut frame = vec![0; log::HEAD];
             Manifest::put_append(&mut frame, s.manifest.tables[name].id, rows);
             s.log_entry(name, frame)?;
-            s.db.table_mut(name).expect("checked").append(rows).expect("checked");
+            s.db.replace_rows(name, &[], rows).expect("checked");
             Ok(())
         })
     }
@@ -563,9 +564,7 @@ impl Store {
             let mut frame = vec![0; log::HEAD];
             Manifest::put_change(&mut frame, s.manifest.tables[name].id, state, removed, added);
             s.log_entry(name, frame)?;
-            let table = s.db.table_mut(name).expect("checked");
-            table.remove(removed).expect("checked");
-            table.append(added).expect("checked");
+            s.db.replace_rows(name, removed, added).expect("checked");
             Ok(())
         })
     }
