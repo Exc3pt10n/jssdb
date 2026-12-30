@@ -216,12 +216,11 @@ fn entries_of_a_planning_survive_a_run() {
 }
 
 /// Every file shown in the documentation, as one project.
-#[test]
-fn the_documented_example_works() {
-    let f = Folder::new("docs");
-    let docs = include_str!("../../../docs/platform.md").replace("\r\n", "\n");
+/// Write the examples of a text, which name their file in the first line, and return how many there are.
+fn write_examples(text: &str, f: &Folder) -> usize {
+    let text = text.replace("\r\n", "\n");
     let mut files = 0;
-    for block in docs.split("```").skip(1).step_by(2) {
+    for block in text.split("```").skip(1).step_by(2) {
         let Some((_, text)) = block.split_once('\n') else { continue };
         let first = text.lines().next().unwrap_or("").trim_start_matches(['#', '-', ' ']);
         let path = first.split(':').next().unwrap();
@@ -230,12 +229,43 @@ fn the_documented_example_works() {
             files += 1;
         }
     }
-    assert_eq!(files, 7);
-    f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\n");
     f.write("p/daten/absatz.csv", "datum;Produkt-Nr;menge\n31.01.2027;A;1.000\n01.01.2027;A;1\n01.02.2027;B;2\n");
+    files
+}
+
+#[test]
+fn the_documented_example_works() {
+    let f = Folder::new("docs");
+    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 7);
+    f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
     assert_eq!(report, "produkt  202701  202702\nA         1.001\nB                     2\n");
+}
+
+#[test]
+fn assistants_get_a_guide_whose_examples_work() {
+    const GUIDE: &str = ".agents/skills/jssdb-modell/SKILL.md";
+    let f = Folder::new("guide");
+    f.write("neu.csv", "Produkt,Menge\nA,1\n");
+    f.ok(&["vorschlag", "@p", "@neu.csv"]);
+    let path = f.0.join("p").join(GUIDE);
+    let guide = std::fs::read_to_string(&path).unwrap();
+    // AICA loads at most this many characters at once.
+    assert!(guide.replace("\r\n", "\n").chars().count() < 16_000);
+    f.write(&format!("p/{GUIDE}"), "alt");
+    f.write("noch.csv", "Kunde,Betrag\nA,1\n");
+    f.ok(&["vorschlag", "@p", "@noch.csv"]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "alt");
+    f.ok(&["anleitung", "@p"]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), guide);
+
+    let f = Folder::new("guide_examples");
+    assert_eq!(write_examples(&guide, &f), 13);
+    f.write("p/daten/produkte.csv", "produkt,produktname,produktgruppe\nA,Apfel,Obst\nB,Brot,Backwaren\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
+    assert!(report.contains("A Apfel") && report.contains("1.001") && report.contains("Summe"), "{report}");
 }
 
 fn entry<'a>(key: [&str; 2], seen: &'a str, new: &'a str) -> Entry<'a> {

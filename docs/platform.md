@@ -8,6 +8,7 @@ State: on one computer, from CSV, Excel and Parquet files to reports and plannin
 
 ```
 jssdb app vorschlag  verkauf Absatz.csv     (or Excel, Parquet) propose a model and create the project folder
+jssdb app anleitung  verkauf                write or renew the guide for AI assistants
 jssdb app pruefen    verkauf                check all files, without data
 jssdb app vorschau   verkauf                show what a run would change
 jssdb app ausfuehren verkauf                load new deliveries, compute the tables
@@ -18,6 +19,8 @@ jssdb app starten    verkauf                reports and planning in the browser,
 `vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. It never overwrites a file. Run it again with another file and the same project to add tables; `Merkmale` with the same name and type are shared.
 
 An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1.
+
+`vorschlag` also writes a guide for assistants to `.agents/skills/jssdb-modell/SKILL.md`: the steps, the format with examples, and what to ask before doing. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds it by itself and asks once whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces it with the one of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
 
 ## Files
 

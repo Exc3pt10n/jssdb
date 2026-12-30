@@ -19,6 +19,8 @@ jssdb app - Anwendungen aus Textdateien
 
   jssdb app vorschlag  PROJEKT DATEI [--name NAME] Modell für eine Datei vorschlagen und anlegen
                                                   (CSV, Excel mit --blatt NAME, oder Parquet)
+  jssdb app anleitung  PROJEKT                    die Anleitung für AICA und andere KI-Assistenten
+                                                  in das Projekt schreiben oder erneuern
   jssdb app pruefen    PROJEKT                    alle Dateien des Modells prüfen
   jssdb app vorschau   PROJEKT                    zeigen, was 'ausfuehren' ändern würde
   jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen;
@@ -32,6 +34,9 @@ Ohne Modell legt 'vorschlag' den Ordner an. Das Format steht in docs/platform.md
 
 /// Kept out of Git, because a project is shared and its data often must not be.
 const IGNORED: &str = "/daten/\n/datenbank/\n";
+
+/// Tells an assistant how to work on a project. It matches this version of the program.
+const SKILL: (&str, &str) = (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md"));
 
 type Done = Result<(), String>;
 
@@ -74,6 +79,14 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     match positional[..] {
         [] => say(out, USAGE),
         ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), name, sheet, out),
+        ["anleitung", project] => {
+            let root = Path::new(project);
+            if !root.is_dir() {
+                return Err(format!("den Ordner {project} gibt es nicht"));
+            }
+            write_all(&[(root.join(SKILL.0), SKILL.1.as_bytes())])?;
+            say(out, &format!("Geschrieben: {}\nAICA fragt einmal, ob die Anleitung gelten soll.", SKILL.0))
+        }
         ["pruefen", project] => {
             let p = checked(project)?;
             let raw = p.tables.values().filter(|t| t.kind == crate::model::Kind::Raw).count();
@@ -163,6 +176,17 @@ fn show(changes: &[Change], out: &mut dyn Write) -> Done {
     Ok(())
 }
 
+fn write_all(files: &[(PathBuf, &[u8])]) -> Done {
+    let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    for (path, content) in files {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
+        }
+        fs::write(path, content).map_err(|e| failed(path, e))?;
+    }
+    Ok(())
+}
+
 fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>, out: &mut dyn Write) -> Done {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     let bytes = fs::read(csv).map_err(|e| failed(csv, e))?;
@@ -189,12 +213,11 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
     if !ignore.exists() {
         files.push((ignore, IGNORED.as_bytes()));
     }
-    for (path, content) in &files {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
-        }
-        fs::write(path, content).map_err(|e| failed(path, e))?;
+    let skill = project.join(SKILL.0);
+    if !skill.exists() {
+        files.push((skill, SKILL.1.as_bytes()));
     }
+    write_all(&files)?;
     read(project)?;
     say(out, "Angelegt:")?;
     for (f, _) in &s.files {

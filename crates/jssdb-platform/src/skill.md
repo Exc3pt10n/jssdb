@@ -1,0 +1,171 @@
+---
+name: jssdb-modell
+description: Datenmodell, Berichte und Planungen dieses JSSDB-Projekts anlegen oder ändern (YAML und SQL), Daten laden, Fehler von "jssdb app" beheben
+---
+<!-- Geschrieben von "jssdb app anleitung". Dieser Befehl ersetzt die Datei, eigene Regeln gehören nach .aica/regeln.md oder AGENTS.md. -->
+# Ein JSSDB-Projekt bearbeiten
+
+Ein Projekt ist ein Ordner mit Textdateien. JSSDB prüft sie, lädt damit Daten und zeigt Berichte und Planungen.
+
+## So gehst du vor
+
+1. Lies zuerst die Dateien, die es schon gibt. Verwende vorhandene Merkmale wieder.
+2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Das legt ein passendes Modell an und überschreibt nichts. Stell dem Nutzer die Fragen, die der Befehl ausgibt, und rate die Antworten nicht.
+3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Die Meldungen nennen Datei und Zeile. Behebe alle.
+4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde. Zeig dem Nutzer das Ergebnis.
+5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
+6. `jssdb app bericht . NAME` zeigt einen Bericht. Vergleiche eine Summe mit der Quelle.
+
+Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app starten`. Dann lädt der Nutzer mit "Modell und Daten laden" auf der Seite.
+
+Ändere nie etwas im Ordner `datenbank/`. Erfinde keine Schlüssel in den YAML-Dateien, es gibt nur die hier gezeigten.
+
+## Dateien
+
+Jede Datei heißt wie das, was sie beschreibt. Namen bestehen aus Kleinbuchstaben ohne Umlaute, Ziffern und `_`.
+Typen: `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt`, `ja_nein`. Für Geld `dezimal`, nie `gleitkomma`. Nummern wie `0010` sind `text`.
+
+**Merkmal:** wonach man Werte unterscheidet, einmal für alle Tabellen.
+
+```yaml
+# merkmale/produkt.yaml
+merkmal: produkt
+typ: text
+bezeichnung: "Produkt"
+stammdaten: produkte         # freiwillig: Tabelle mit schluessel: [produkt]
+text: produktname            # freiwillig: Feld daraus, das neben dem Wert steht
+```
+
+```yaml
+# merkmale/monat.yaml
+merkmal: monat
+typ: ganzzahl
+bezeichnung: "Monat (JJJJMM)"
+```
+
+```yaml
+# merkmale/produktname.yaml
+merkmal: produktname
+typ: text
+```
+
+```yaml
+# merkmale/produktgruppe.yaml
+merkmal: produktgruppe
+typ: text
+```
+
+**Rohdaten:** jede Lieferung, wie sie kam. Eine Datei, eine Tabelle.
+
+```yaml
+# tabellen/absatz_roh.yaml
+tabelle: absatz_roh
+art: rohdaten
+datei: daten/absatz.csv
+trennzeichen: ";"            # sonst ","
+dezimalzeichen: ","          # sonst "."
+datumsformat: TT.MM.JJJJ     # sonst JJJJ-MM-TT; auch TT/MM/JJJJ, MM/TT/JJJJ
+zeichensatz: windows-1252    # sonst utf-8
+falsche_zeilen: aussortieren # sonst abbrechen; aussortierte stehen in plattform_fehler
+felder:
+  datum: datum
+  produkt: {typ: text, spalte: "Produkt-Nr"}   # spalte: Überschrift in der Datei
+  menge: ganzzahl
+```
+
+```yaml
+# tabellen/produkte_roh.yaml
+tabelle: produkte_roh
+art: rohdaten
+datei: daten/produkte.csv
+felder:
+  produkt: text
+  produktname: text
+  produktgruppe: text
+```
+
+Bei Excel (`.xlsx`, `.xls`, `.ods`) und `.parquet` entfallen `trennzeichen`, `dezimalzeichen`, `datumsformat` und `zeichensatz`. Excel kennt dafür `blatt: "Name"` und `kopfzeile: 3`.
+
+**Bestand:** eine Zeile je Schlüssel. Kommt der Schlüssel in einer neuen Lieferung wieder, wird die Kennzahl ersetzt (`ueberschreiben`, der Normalfall) oder dazugezählt (`addieren`). Welches von beiden stimmt, weiß nur der Nutzer.
+
+```yaml
+# tabellen/absatz.yaml
+tabelle: absatz
+art: bestand
+schluessel: [produkt, monat]
+felder: []                   # weitere Merkmale, die vom Schlüssel abhängen
+kennzahlen:
+  menge: {typ: ganzzahl, aktualisieren: addieren, einheit: "Stück"}
+regeln:                      # freiwillig: SQL-Bedingungen für jede Zeile
+  monat_gueltig: monat BETWEEN 200001 AND 209912
+  menge_positiv: {bedingung: menge >= 0, bei_verstoss: warnen}   # sonst abbrechen
+aus: umrechnungen/absatz.sql
+```
+
+```yaml
+# tabellen/produkte.yaml
+tabelle: produkte
+art: bestand
+schluessel: [produkt]
+felder: [produktname, produktgruppe]
+aus: umrechnungen/produkte.sql
+```
+
+**Bewegungen** (`art: bewegungen`) behalten alle Zeilen und haben `merkmale: [...]` statt `schluessel` und `felder`.
+
+**Umrechnung:** ein `SELECT` je Tabelle. Es liefert genau deren Spalten und liest höchstens eine Rohdaten-Tabelle.
+
+```sql
+-- umrechnungen/absatz.sql
+SELECT produkt, EXTRACT(YEAR FROM datum) * 100 + EXTRACT(MONTH FROM datum) AS monat, SUM(menge) AS menge
+FROM absatz_roh GROUP BY 1, 2
+```
+
+```sql
+-- umrechnungen/produkte.sql
+SELECT produkt, produktname, produktgruppe FROM produkte_roh
+```
+
+`COALESCE` und `NULLIF` gibt es nicht. Nimm `CASE WHEN x IS NULL THEN 0 ELSE x END`.
+
+**Sicht:** stellt Tabellen für Berichte und Planungen untereinander und speichert nichts.
+
+```yaml
+# sichten/absatz_sicht.yaml
+sicht: absatz_sicht
+vereint: [absatz]            # mehrere möglich; fehlende Spalten bleiben leer
+```
+
+**Bericht:** Felder der Stammdaten stehen zur Verfügung, als stünden sie in der Sicht.
+
+```yaml
+# berichte/absatz_bericht.yaml
+bericht: absatz_bericht
+sicht: absatz_sicht
+zeilen: [produktgruppe, produkt]
+spalten: monat               # freiwillig, genau ein Merkmal
+kennzahlen: [menge]
+zwischensummen: ja           # freiwillig: Summe je äußerem Merkmal
+```
+
+**Planung:** eine Maske im Browser. Das letzte Merkmal steht in den Spalten. `ist` gibt es immer.
+
+```yaml
+# planungen/absatzplanung.yaml
+planung: absatzplanung
+basis: absatz_sicht
+merkmale: [produkt, monat]
+kennzahl: menge
+versionen: [plan, forecast]
+```
+
+**Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. Er wirkt nur, solange `jssdb app starten .` läuft.
+
+Gelten Stammdaten nur für eine Zeit, ist der Schlüssel `[produkt, gueltig_ab]` mit `gueltig_ab` als Merkmal vom Typ `datum`. Berichte nehmen den Stand von heute oder den von `stichtag: 2027-01-31`.
+
+## Vorsicht
+
+- Eine Spalte aus Rohdaten zu entfernen oder ihren Typ zu ändern, wird abgelehnt, solange alte Lieferungen nur noch in der Datenbank stehen. Lösche dafür nie die Datenbank, sondern frag den Nutzer.
+- Ein anderer Schlüssel oder eine andere Umrechnung berechnet die Tabelle aus allen Lieferungen neu. Sag das vorher.
+- Planwerte stehen nur in der Datenbank. Eine Planung umzubenennen oder ihre Merkmale zu ändern, betrifft eingegebene Werte. Frag vorher.
+- Zeig einem Cloud-Modell keine echten Daten, wenn der Nutzer das nicht erlaubt hat.
