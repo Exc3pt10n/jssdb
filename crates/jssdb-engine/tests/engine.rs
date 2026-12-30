@@ -181,7 +181,13 @@ fn calibration_runs_and_its_telemetry_can_be_reloaded() {
     // Timings of a debug build under load need not fit well, but all were taken.
     assert_eq!(report.fits.len(), 2, "{report:?}");
     let other = Engine::new(EngineOptions { gpu: false, ..Default::default() });
-    assert_eq!(other.load_telemetry(e.save_telemetry().as_bytes()).unwrap().fits.len(), 2);
+    let text = e.save_telemetry();
+    // Another build, whose times say nothing about this one.
+    let foreign = text.replacen("build ", "build 0", 1);
+    assert_ne!(foreign, text);
+    assert!(other.load_telemetry(foreign.as_bytes()).unwrap().is_none());
+    assert_eq!(other.save_telemetry().lines().count(), 2);
+    assert_eq!(other.load_telemetry(text.as_bytes()).unwrap().unwrap().fits.len(), 2);
     assert!(other.load_telemetry(b"nonsense").is_err());
 }
 
