@@ -28,7 +28,7 @@ fn records(r: &mut Rng, queries: u64, time: &mut dyn FnMut(&mut Rng, &PlanFeatur
         let mut size = |max: f64| if r.unit() < 0.3 { 0.0 } else { max.powf(0.5 + 0.5 * r.unit()) };
         let features = PlanFeatures {
             rows_scanned: size(1e7) + 1.0, bytes_scanned: size(1e8), selectivity: 0.5, operators: 3.0,
-            expression_rows: size(1e8), aggregate_rows: size(1e7), groups: size(1e5), build_rows: size(1e6),
+            expression_rows: size(1e8), aggregate_rows: size(1e7), grouped_rows: size(1e7), groups: size(1e5), build_rows: size(1e6),
             probe_rows: size(1e7), join_output_rows: size(1e7), sort_work: size(1e7),
             output_rows: size(1e5), output_bytes: 0.0,
         };
@@ -48,13 +48,13 @@ fn records(r: &mut Rng, queries: u64, time: &mut dyn FnMut(&mut Rng, &PlanFeatur
 /// Execution time by coefficients in the order of `CostModel::coefficients`.
 fn truth(f: &PlanFeatures, t: f64) -> f64 {
     3e4 + 1e4 * t + (0.1 * f.bytes_scanned + 0.7 * f.rows_scanned + 0.4 * f.expression_rows
-        + 3.0 * f.aggregate_rows + 6.0 * f.probe_rows + 9.0 * f.join_output_rows) / t
+        + 3.0 * f.aggregate_rows + 2.0 * f.grouped_rows + 6.0 * f.probe_rows + 9.0 * f.join_output_rows) / t
         + 80.0 * f.groups + 25.0 * f.build_rows + 12.0 * f.sort_work + 150.0 * f.output_rows
 }
 
 #[test]
 fn recovers_known_coefficients() {
-    let want = [3e4, 1e4, 0.1, 0.7, 0.4, 3.0, 80.0, 25.0, 6.0, 9.0, 12.0, 150.0];
+    let want = [3e4, 1e4, 0.1, 0.7, 0.4, 3.0, 2.0, 80.0, 25.0, 6.0, 9.0, 12.0, 150.0];
     for noise in [0.0, 0.1] {
         let mut r = Rng(3);
         // One run in fifty takes ten times as long.

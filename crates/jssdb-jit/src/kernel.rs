@@ -152,7 +152,7 @@ impl Kernel {
         //   column's null data pointer is never read;
         // - `l.words` words per slot of `state.words`, and `l.float_sums` elements
         //   per slot of `state.exact`, for slots it checks against `state.slots`;
-        // - the four lanes of bins 0 to 2046 of each `BinnedSum`.
+        // - bins 0 to 2046 of each `BinnedSum`.
         // `state` is borrowed mutably, so nothing else accesses it meanwhile.
         let status = unsafe { (self.entry)(args.as_ptr()) };
         match status {
@@ -190,8 +190,7 @@ impl Kernel {
         let (p, l) = (&self.program, &self.layout);
         // Only ungrouped sums have bins, so these belong to the only slot.
         for (a, b) in into.bins.iter_mut().zip(&mut from.bins) {
-            let b = b.bins_mut().as_flattened();
-            a.bins_mut().as_flattened_mut().iter_mut().zip(b).for_each(|(a, b)| *a += *b);
+            a.bins_mut().iter_mut().zip(b.bins_mut()).for_each(|(a, b)| *a += *b);
         }
         let groups = into.words.chunks_exact_mut(l.words).zip(from.words.chunks_exact(l.words));
         for (slot, (a, b)) in groups.enumerate().filter(|(_, (_, b))| b[0] > 0) {

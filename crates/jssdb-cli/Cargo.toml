@@ -11,6 +11,11 @@ jssdb-jqir.workspace = true
 jssdb-storage.workspace = true
 jssdb-execution.workspace = true
 jssdb-hardware.workspace = true
+jssdb-sql.workspace = true
+jssdb-server.workspace = true
+jssdb-persist.workspace = true
+jssdb-optimizer.workspace = true
+jssdb-engine.workspace = true
 
 [[bin]]
 name = "jssdb"

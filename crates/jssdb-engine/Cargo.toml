@@ -1,0 +1,18 @@
+[package]
+name = "jssdb-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+jssdb-types.workspace = true
+jssdb-jqir.workspace = true
+jssdb-storage.workspace = true
+jssdb-execution.workspace = true
+jssdb-optimizer.workspace = true
+jssdb-jit.workspace = true
+jssdb-gpu.workspace = true
+
+[dev-dependencies]
+jssdb-sql.workspace = true

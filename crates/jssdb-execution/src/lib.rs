@@ -5,8 +5,10 @@
 mod kernels;
 mod reference;
 mod vectorized;
+mod workers;
 
 pub use vectorized::{BATCH, SimdLevel, VectorOptions};
+pub use workers::spread;
 
 use jssdb_jqir::ValidatedPlan;
 use jssdb_storage::Database;
@@ -25,7 +27,7 @@ impl Default for Limits {
 }
 
 impl Limits {
-    pub(crate) fn check(&self, rows: usize) -> Result<()> {
+    pub fn check(&self, rows: usize) -> Result<()> {
         if rows > self.max_materialized_rows {
             let m = format!("more than {} materialised rows", self.max_materialized_rows);
             return Err(Error::ResourceLimit(m));

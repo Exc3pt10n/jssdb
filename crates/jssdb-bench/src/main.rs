@@ -1,10 +1,10 @@
 //! Reproducible benchmark: JSSDB backends against each other and DuckDB.
 //! Method: docs/benchmark-methodology.md.
 //!
-//! jssdb-bench [--clients N,N] [--plain] [--only NAME,NAME] [--rows N] [--reps N] [--threads N] [--duckdb EXE] [--data DIR] [--out FILE]
+//! jssdb-bench [--engine TELEMETRY] [--clients N,N] [--plain] [--only NAME,NAME] [--rows N] [--reps N] [--threads N] [--batch N] [--duckdb EXE] [--data DIR] [--out FILE]
 #![forbid(unsafe_code)]
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
+use jssdb_execution::{BATCH, Backend, Limits, QueryResult, VectorOptions, execute};
 use jssdb_jqir::{build::*, *};
 use jssdb_storage::{Column, Database, Table};
 use jssdb_types::{DataType, Field, Result, Schema, Value};
@@ -215,6 +215,94 @@ fn concurrency_report(db: &Database, qs: &[Query], counts: &str, threads: usize,
     Ok(format!("{{\"threads\":{threads},\"clients\":[\n{}\n],\"row_budgets\":[{}]}}\n", lines.join(",\n"), budgets.join(",")))
 }
 
+/// The adaptive engine against always using the vectorized backend: `runs` runs of
+/// every query in turn, all one-time costs and exploration included. Then the same
+/// again after applying the engine's layout advice, with its cost.
+fn engine_report(db: &mut Database, qs: &[Query], telemetry: &str, threads: usize, runs: usize) -> std::result::Result<String, Box<dyn std::error::Error>> {
+    use jssdb_engine::{Engine, EngineOptions};
+    use jssdb_optimizer::BackendKind::{Gpu, Jit, Vectorized};
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let options = EngineOptions { threads, ..Default::default() };
+    let new = |db: &Database| -> std::result::Result<Engine, Box<dyn std::error::Error>> {
+        let e = Engine::new(options);
+        if e.load_telemetry(&std::fs::read(telemetry)?)?.model.is_none() {
+            return Err("the telemetry gives no usable cost model".into());
+        }
+        e.refresh(db);
+        Ok(e)
+    };
+    let fixed = Backend::Vectorized(VectorOptions::default().with_threads(threads));
+    let mut json = Vec::new();
+    let engine = new(db)?;
+    println!("gpu: {}\n{:<18}{:>12}{:>9}{:>12}{:>12}{:>12}  last choice", engine.gpu_status(), "median ms", "vector", "jit", "gpu resident", "auto");
+    let mut advisor = new(db)?;
+    for round in ["as loaded", "after layout advice"] {
+        println!("-- {round}");
+        let auto = new(db)?;
+        let (mut auto_total, mut fixed_total) = (0.0, 0.0);
+        let mut plans = Vec::new();
+        for q in qs {
+            let p = validate(q.node.clone().into_plan(db), db)?;
+            let want = execute(&p, db, fixed, Limits::default())?;
+            plans.push((p, want, vec![], vec![], String::new()));
+        }
+        // Whole passes alternate, so that slow phases of the machine hit both.
+        for _ in 0..runs {
+            for (p, want, slow, fast, last) in &mut plans {
+                let t = Instant::now();
+                black_box(execute(p, db, fixed, Limits::default())?);
+                slow.push(ms(t));
+                let t = Instant::now();
+                let (r, trace) = auto.execute(p, db)?;
+                fast.push(ms(t));
+                assert!(want.same_as(&r), "the engine changed a result");
+                *last = trace.backend.to_string();
+                fixed_total += slow.last().unwrap();
+                auto_total += fast.last().unwrap();
+            }
+        }
+        for (q, (p, want, slow, fast, last)) in qs.iter().zip(&plans) {
+            let mut on = |kind| -> std::result::Result<f64, Box<dyn std::error::Error>> {
+                let mut samples = Vec::new();
+                for _ in 0..12 {
+                    let t = Instant::now();
+                    let Some((r, _)) = advisor.execute_on(kind, p, db)? else { return Ok(f64::NAN) };
+                    samples.push(ms(t));
+                    assert!(want.same_as(&r), "{kind:?} changed a result");
+                }
+                Ok(stats(&samples).median)
+            };
+            let (_, j, g) = (on(Vectorized)?, on(Jit)?, on(Gpu)?);
+            let (v, a) = (stats(slow).median, stats(fast).median);
+            println!("{:<18}{:>12}{v:>9.3}{j:>12.3}{g:>12.3}{a:>12.3}  {last}", q.name, "");
+            let num = |x: f64| if x.is_nan() { "null".into() } else { format!("{x:.4}") };
+            json.push(format!("{{\"round\":\"{round}\",\"query\":\"{}\",\"vectorized_ms\":{},\"jit_ms\":{},\"gpu_resident_ms\":{},\"auto_ms\":{},\"last\":\"{last}\"}}", q.name, num(v), num(j), num(g), num(a)));
+        }
+        println!("total of {runs} passes: vectorized {fixed_total:.0} ms, auto {auto_total:.0} ms");
+        json.push(format!("{{\"round\":\"{round}\",\"passes\":{runs},\"vectorized_total_ms\":{fixed_total:.1},\"auto_total_ms\":{auto_total:.1}}}"));
+        if round != "as loaded" {
+            break;
+        }
+        // Advice needs confirmation by a second look at more of the workload.
+        auto.advise();
+        for (p, ..) in plans.iter().cycle().take(plans.len() * 4) {
+            auto.execute(p, db)?;
+        }
+        for r in auto.advise() {
+            let t = Instant::now();
+            let name = r.action.table().to_string();
+            let table = db.table(&name).ok_or("advice for an unknown table")?;
+            if let Some(new) = jssdb_optimizer::apply(&r.action, table)? {
+                db.insert(&name, new);
+                println!("applied {:?} in {:.0} ms; predicted {:.0} ms cost, {:.0} ms saved per log", r.action, ms(t), r.build_cost_ns / 1e6, r.benefit_ns / 1e6);
+                json.push(format!("{{\"applied\":\"{}\",\"ms\":{:.1}}}", format!("{:?}", r.action).replace('"', "'"), ms(t)));
+            }
+        }
+        advisor = new(db)?;
+    }
+    Ok(format!("[\n{}\n]\n", json.join(",\n")))
+}
+
 fn write_csv(path: &Path, t: &Table) -> std::io::Result<()> {
     let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
     let names: Vec<_> = t.schema().fields.iter().map(|f| f.name.as_str()).collect();
@@ -265,7 +353,12 @@ fn duckdb(exe: &str, dir: &Path, db: &Database, qs: &[Query], reps: usize, threa
     for (i, q) in qs.iter().enumerate() {
         for r in 0..=reps {
             let _ = writeln!(s, "SET profiling_output='{}';", path(format!("prof_{i}_{r}.json")));
-            let _ = writeln!(s, ".print #{i}\n{};", q.sql);
+            // Printing 100,000 rows would dominate, so time storing the sorted rows.
+            let store = if q.name == "sort_1pct" { "CREATE OR REPLACE TEMP TABLE sorted AS " } else { "" };
+            let _ = writeln!(s, ".print #{i}\n{store}{};", q.sql);
+        }
+        if q.name == "sort_1pct" {
+            let _ = writeln!(s, "SET profiling_output='{}';\n.print #{i}\n{};", path("unused.json".into()), q.sql);
         }
     }
     let script = dir.join("run.sql");
@@ -360,6 +453,13 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         layout.push(format!("{{\"column\":\"{}.{}\",\"distinct\":{},\"bytes_before\":{},\"bytes_after\":{},\"build_ms\":{ms:.1}}}",
             r.table, r.column, r.distinct, r.bytes_before, r.bytes_after));
     }
+    if let Some(telemetry) = opt("--engine") {
+        let report = engine_report(&mut db, &qs, &telemetry, threads, reps)?;
+        if let Some(out) = opt("--out") {
+            std::fs::write(out, report)?;
+        }
+        return Ok(());
+    }
     if let Some(counts) = opt("--clients") {
         let report = concurrency_report(&db, &qs, &counts, threads, reps)?;
         if let Some(out) = opt("--out") {
@@ -368,6 +468,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let options = VectorOptions::default().with_threads(threads);
+    let options = options.with_batch(num("--batch", BATCH)?);
     let mut ours = Vec::new();
     for q in &qs {
         let text = print(&q.node.clone().into_plan(&db));

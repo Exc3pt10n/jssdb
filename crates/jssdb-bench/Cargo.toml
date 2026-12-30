@@ -6,6 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+jssdb-engine.workspace = true
+jssdb-optimizer.workspace = true
 jssdb-types.workspace = true
 jssdb-jqir.workspace = true
 jssdb-storage.workspace = true

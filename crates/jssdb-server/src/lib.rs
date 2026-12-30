@@ -5,7 +5,7 @@
 mod protocol;
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
-use jssdb_jqir::{MAX_TEXT_BYTES, validate};
+use jssdb_jqir::{MAX_TEXT_BYTES, ValidatedPlan, validate};
 use jssdb_storage::Database;
 use protocol::{Failure, Language};
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
@@ -52,6 +52,20 @@ impl Default for Options {
 /// Start serving in background threads. Fails unless `listener` is bound to a
 /// loopback address.
 pub fn serve(listener: TcpListener, db: Arc<Database>, options: Options) -> io::Result<ServerHandle> {
+    let run = move |p: &ValidatedPlan, db: &Database| execute(p, db, options.backend, options.limits);
+    serve_with(listener, db, options, Box::new(run))
+}
+
+/// Executes a plan, from several threads at once.
+pub type Runner = Box<dyn Fn(&ValidatedPlan, &Database) -> jssdb_types::Result<QueryResult> + Send + Sync>;
+
+/// Like `serve`, but `run` executes the queries; `backend` and `limits` are ignored.
+pub fn serve_with(
+    listener: TcpListener,
+    db: Arc<Database>,
+    options: Options,
+    run: Runner,
+) -> io::Result<ServerHandle> {
     let addr = listener.local_addr()?;
     if !addr.ip().is_loopback() {
         let m = format!("refusing to serve on {addr}: there is no authentication, so only loopback is allowed");
@@ -59,6 +73,7 @@ pub fn serve(listener: TcpListener, db: Arc<Database>, options: Options) -> io::
     }
     let shared = Arc::new(Shared {
         db,
+        run,
         options,
         stopping: AtomicBool::new(false),
         connections: Mutex::new(0),
@@ -106,6 +121,7 @@ impl Drop for ServerHandle {
 
 struct Shared {
     db: Arc<Database>,
+    run: Runner,
     options: Options,
     stopping: AtomicBool,
     /// Number of open connections.
@@ -248,7 +264,7 @@ fn answer(shared: &Shared, language: Language, text: &[u8]) -> Result<QueryResul
         Language::Jqir => (jssdb_jqir::parse(text).map_err(bad_plan)?, None),
     };
     let plan = validate(plan, db).map_err(bad_plan)?;
-    let mut r = execute(&plan, db, options.backend, options.limits)
+    let mut r = (shared.run)(&plan, db)
         .map_err(|e| Failure::new("execution", e.to_string()))?;
     if r.rows.len() > options.max_result_rows {
         let m = format!("the result has {} rows, the limit is {}", r.rows.len(), options.max_result_rows);

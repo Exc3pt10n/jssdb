@@ -468,9 +468,11 @@ dependencies = [
 name = "jssdb-bench"
 version = "0.1.0"
 dependencies = [
+ "jssdb-engine",
  "jssdb-execution",
  "jssdb-hardware",
  "jssdb-jqir",
+ "jssdb-optimizer",
  "jssdb-storage",
  "jssdb-types",
 ]
@@ -479,9 +481,28 @@ dependencies = [
 name = "jssdb-cli"
 version = "0.1.0"
 dependencies = [
+ "jssdb-engine",
  "jssdb-execution",
  "jssdb-hardware",
  "jssdb-jqir",
+ "jssdb-optimizer",
+ "jssdb-persist",
+ "jssdb-server",
+ "jssdb-sql",
+ "jssdb-storage",
+ "jssdb-types",
+]
+
+[[package]]
+name = "jssdb-engine"
+version = "0.1.0"
+dependencies = [
+ "jssdb-execution",
+ "jssdb-gpu",
+ "jssdb-jit",
+ "jssdb-jqir",
+ "jssdb-optimizer",
+ "jssdb-sql",
  "jssdb-storage",
  "jssdb-types",
 ]

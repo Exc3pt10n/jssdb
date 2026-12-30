@@ -11,7 +11,7 @@ mod kernel;
 mod program;
 
 use cranelift_codegen::isa::OwnedTargetIsa;
-use jssdb_execution::QueryResult;
+use jssdb_execution::{QueryResult, spread};
 use jssdb_jqir::ValidatedPlan;
 use jssdb_storage::{ColumnData, Database, ZONE_ROWS};
 use jssdb_types::{DataType, Result, Value};
@@ -172,23 +172,13 @@ fn run(kernel: &Kernel, q: &Lowered, threads: usize) -> Result<State> {
         }
         Ok(state)
     };
-    let workers = threads.min(zones.len());
-    if workers <= 1 {
-        return work();
+    let more = || cursor.load(Ordering::Relaxed) < zones.len();
+    let mut parts = spread(threads.min(zones.len()), &more, &work).into_iter();
+    let mut total = parts.next().expect("this thread took part")?;
+    for part in parts {
+        kernel.merge(&mut total, &mut part?);
     }
-    std::thread::scope(|s| {
-        let others: Vec<_> = (1..workers).map(|_| s.spawn(work)).collect();
-        let mut total = work();
-        for h in others {
-            let part = h.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-            match (&mut total, part) {
-                (Ok(total), Ok(mut part)) => kernel.merge(total, &mut part),
-                (Ok(_), Err(e)) => total = Err(e),
-                (Err(_), _) => {}
-            }
-        }
-        total
-    })
+    Ok(total)
 }
 
 fn rows(kernel: &Kernel, q: &Lowered, mut state: State) -> Result<Vec<Vec<Value>>> {

@@ -714,11 +714,7 @@ impl Gen<'_, '_> {
         let signed = self.b.ins().isub(signed, sign);
         let wide = self.b.ins().sextend(I128, signed);
         let bins = self.arg(self.a.bins + nth);
-        // Four lanes of 16 bytes per bin, picked by row.
-        let bin = self.shl(exp, 6);
-        let lane = self.and_imm(self.row, 3);
-        let lane = self.shl(lane, 4);
-        let offset = self.b.ins().bor(bin, lane);
+        let offset = self.shl(exp, 4);
         let bin = self.b.ins().iadd(bins, offset);
         let sum = self.read(bin, 0, I128);
         let sum = self.b.ins().iadd(sum, wide);

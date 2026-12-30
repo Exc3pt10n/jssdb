@@ -1,24 +1,42 @@
-//! `jssdb`: load CSV tables and run JQIR plans.
+//! `jssdb`: load tables, run SQL queries and JQIR plans, manage stored tables.
 #![forbid(unsafe_code)]
 
+use jssdb_engine::{Engine, EngineOptions, calibration_run};
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
-use jssdb_jqir::{Catalog, Plan, ValidatedPlan, decode, encode, parse, print, validate};
-use jssdb_storage::{Database, load_csv};
+use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
+use jssdb_optimizer::BackendKind;
+use jssdb_persist::Store;
+use jssdb_storage::{Database, Table, load_csv};
+use std::io::Write;
+use std::net::TcpListener;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 const USAGE: &str = "\
 jssdb - JSSDB command line
 
-  jssdb hardware                          show the detected hardware profile
-  jssdb schema   --table NAME=FILE.csv    show schemas and their fingerprints
-  jssdb validate PLAN --table NAME=FILE   check a plan and show its output schema
-  jssdb run      PLAN --table NAME=FILE   execute a plan
-        [--backend vectorized|portable|reference] [--threads N] [--check] [--time]
+  jssdb sql      QUERY TABLES [RUN]       run a SQL query
+  jssdb run      PLAN TABLES [RUN]        run a JQIR plan, text or binary
+  jssdb validate PLAN TABLES              check a plan and show its output schema
+  jssdb plan     QUERY TABLES             show the JQIR plan of a SQL query
   jssdb encode   PLAN OUT                 convert a text plan to binary JQIR
+  jssdb schema   TABLES                   show schemas and their fingerprints
+  jssdb serve    TABLES [--port N] [RUN]  answer queries on 127.0.0.1 until Enter
+  jssdb hardware                          show the detected hardware profile
+  jssdb calibrate OUT [--rows N]          measure all backends, for --telemetry
 
-PLAN is text or binary JQIR. CSV headers are name:type, with '?' if nullable;
-types are bool, i64, f64, utf8. --check compares against the reference backend.";
+  jssdb import   NAME FILE.csv --data DIR   store a table, replacing an old one
+  jssdb append   NAME FILE.csv --data DIR   add rows durably
+  jssdb drop     NAME --data DIR            delete a stored table
+  jssdb checkpoint --data DIR               fold the log into table files
+
+TABLES: --table NAME=FILE.csv (repeatable) or --data DIR, a database directory
+RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectorized)
+        --threads N   --time   --check (compare with the reference backend)
+        --telemetry FILE (calibrates auto)
+
+CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8.";
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -36,11 +54,14 @@ fn main() -> ExitCode {
 struct Options {
     positional: Vec<String>,
     db: Database,
-    names: Vec<String>,
     backend: Option<String>,
     threads: Option<usize>,
     check: bool,
     time: bool,
+    data: Option<String>,
+    telemetry: Option<String>,
+    port: u16,
+    rows: Option<usize>,
 }
 
 fn options(args: &[String]) -> AnyResult<Options> {
@@ -52,17 +73,25 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--table" => {
                 let v = value()?;
                 let (name, path) = v.split_once('=').ok_or("--table expects NAME=FILE")?;
-                let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-                o.db.insert(name, load_csv(&text).map_err(|e| format!("{path}: {e}"))?);
-                o.names.push(name.into());
+                o.db.insert(name, read_csv(path)?);
             }
             "--backend" => o.backend = Some(value()?.clone()),
             "--threads" => o.threads = Some(value()?.parse()?),
+            "--data" => o.data = Some(value()?.clone()),
+            "--telemetry" => o.telemetry = Some(value()?.clone()),
+            "--port" => o.port = value()?.parse()?,
+            "--rows" => o.rows = Some(value()?.parse()?),
             "--check" => o.check = true,
             "--time" => o.time = true,
             f if f.starts_with("--") => return Err(format!("unknown option {f}").into()),
             _ => o.positional.push(a.clone()),
         }
+    }
+    if o.data.is_some() {
+        if o.db.tables().next().is_some() {
+            return Err("use either --table or --data".into());
+        }
+        return Ok(o);
     }
     // A physical choice only: results and fingerprints are unaffected.
     for r in o.db.encode_text() {
@@ -74,6 +103,110 @@ fn options(args: &[String]) -> AnyResult<Options> {
         }
     }
     Ok(o)
+}
+
+impl Options {
+    /// The tables to query. A stored database is copied out, which releases its lock.
+    fn load(&mut self) -> AnyResult<Database> {
+        Ok(match &self.data {
+            Some(_) => self.store(false)?.database().clone(),
+            None => std::mem::take(&mut self.db),
+        })
+    }
+
+    fn store(&self, create: bool) -> AnyResult<Store> {
+        let dir = self.data.as_ref().ok_or("this command needs --data DIR")?;
+        if !create && !std::path::Path::new(dir).is_dir() {
+            return Err(format!("{dir}: no such directory").into());
+        }
+        let store = Store::open(dir)?;
+        let r = store.recovery();
+        if r.discarded_bytes > 0 {
+            eprintln!("recovery removed {} bytes of an unfinished append", r.discarded_bytes);
+        }
+        Ok(store)
+    }
+
+    fn engine(&self, db: &Database, gpu: bool) -> AnyResult<Engine> {
+        let mut e = EngineOptions { gpu, ..EngineOptions::default() };
+        e.threads = self.threads.unwrap_or(e.threads);
+        let engine = Engine::new(e);
+        if let Some(f) = &self.telemetry {
+            let report = engine.load_telemetry(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?;
+            if report.model.is_none() {
+                eprintln!("{f}: not enough or unsuitable measurements, using default costs");
+            }
+        }
+        engine.refresh(db);
+        Ok(engine)
+    }
+}
+
+fn read_csv(path: &str) -> AnyResult<Table> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(load_csv(&text).map_err(|e| format!("{path}: {e}"))?)
+}
+
+fn compile(sql: Option<&String>, db: &Database) -> AnyResult<jssdb_sql::Query> {
+    Ok(jssdb_sql::compile(sql.ok_or("missing QUERY")?, db)?)
+}
+
+fn run_plan(o: &Options, v: &ValidatedPlan, db: &Database) -> AnyResult<QueryResult> {
+    let threads = |v: VectorOptions| o.threads.map_or(v, |t| v.with_threads(t));
+    let r = match o.backend.as_deref().unwrap_or("vectorized") {
+        "vectorized" => timed(v, db, Backend::Vectorized(threads(VectorOptions::default())), o.time)?,
+        "portable" => timed(v, db, Backend::Vectorized(threads(VectorOptions::portable())), o.time)?,
+        "reference" => timed(v, db, Backend::Reference, o.time)?,
+        name @ ("auto" | "jit" | "gpu") => {
+            let engine = o.engine(db, name != "jit")?;
+            let done = match name {
+                "auto" => Some(engine.execute(v, db)?),
+                "jit" => engine.execute_on(BackendKind::Jit, v, db)?,
+                _ => engine.execute_on(BackendKind::Gpu, v, db)?,
+            };
+            let Some((r, t)) = done else {
+                let gpu = if name == "gpu" { format!(" (device: {})", engine.gpu_status()) } else { String::new() };
+                return Err(format!("the {name} backend does not support this query{gpu}").into());
+            };
+            if o.time {
+                let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+                eprintln!("{:?}: {:.3} ms once, {:.3} ms execution, {} rows, {:.0} estimated",
+                    t.backend, ms(t.one_time), ms(t.execute), r.rows.len(), t.estimated_rows);
+            }
+            r
+        }
+        b => return Err(format!("unknown backend '{b}'").into()),
+    };
+    if o.check {
+        let want = timed(v, db, Backend::Reference, o.time)?;
+        if !r.same_as(&want) {
+            return Err("result differs from the reference backend".into());
+        }
+        eprintln!("matches the reference backend");
+    }
+    Ok(r)
+}
+
+fn serve(o: &Options, db: Database) -> AnyResult<()> {
+    let options = jssdb_server::Options::default();
+    let listener = TcpListener::bind(("127.0.0.1", o.port))?;
+    let run: jssdb_server::Runner = match o.backend.as_deref().unwrap_or("vectorized") {
+        "auto" => {
+            let engine = o.engine(&db, true)?;
+            Box::new(move |p, db| engine.execute(p, db).map(|r| r.0))
+        }
+        "vectorized" => {
+            let v = o.threads.map_or(VectorOptions::default(), |t| VectorOptions::default().with_threads(t));
+            Box::new(move |p, db| execute(p, db, Backend::Vectorized(v), Limits::default()))
+        }
+        b => return Err(format!("serve supports auto and vectorized, not '{b}'").into()),
+    };
+    let server = jssdb_server::serve_with(listener, Arc::new(db), options, run)?;
+    println!("listening on {}; press Enter to stop", server.local_addr());
+    std::io::stdout().flush()?;
+    std::io::stdin().read_line(&mut String::new())?;
+    server.shutdown();
+    Ok(())
 }
 
 fn read_plan(path: Option<&String>) -> AnyResult<Plan> {
@@ -116,15 +249,15 @@ fn run(args: Vec<String>) -> AnyResult<()> {
                 println!("cache     L{} {}: {} KiB", c.level, c.kind, c.bytes / 1024);
             }
             match h.gpu_devices {
-                Some(g) => g.iter().for_each(|g| println!("gpu       {g} (detected; no GPU backend yet)")),
+                Some(g) => g.iter().for_each(|g| println!("gpu       {g}")),
                 None => println!("gpu       unknown (vulkaninfo not available)"),
             }
         }
         "schema" => {
-            let o = options(rest)?;
-            for n in &o.names {
-                let s = o.db.table_schema(n).ok_or("table vanished")?;
-                println!("{n} {:016x}", s.fingerprint());
+            let db = options(rest)?.load()?;
+            for (n, t) in db.tables() {
+                let s = t.schema();
+                println!("{n} {:016x} {} rows", s.fingerprint(), t.rows());
                 for (i, f) in s.fields.iter().enumerate() {
                     println!("  {i} {}:{}{}", f.name, f.ty, if f.nullable { "?" } else { "" });
                 }
@@ -135,33 +268,74 @@ fn run(args: Vec<String>) -> AnyResult<()> {
             std::fs::write(rest.get(1).ok_or("missing OUT file")?, encode(&plan))?;
         }
         "validate" => {
-            let o = options(rest)?;
-            let v = validate(read_plan(o.positional.first())?, &o.db)?;
+            let mut o = options(rest)?;
+            let db = o.load()?;
+            let v = validate(read_plan(o.positional.first())?, &db)?;
             print!("{}", print(v.plan()));
             for f in &v.output_schema().fields {
                 println!("; {}:{}{}", f.name, f.ty, if f.nullable { "?" } else { "" });
             }
         }
+        "plan" => {
+            let mut o = options(rest)?;
+            let db = o.load()?;
+            print!("{}", print(&compile(o.positional.first(), &db)?.plan));
+        }
         "run" => {
-            let o = options(rest)?;
-            let v = validate(read_plan(o.positional.first())?, &o.db)?;
-            let threads = |v: VectorOptions| o.threads.map_or(v, |t| v.with_threads(t));
-            let backend = match o.backend.as_deref() {
-                None | Some("vectorized") => Backend::Vectorized(threads(VectorOptions::default())),
-                Some("portable") => Backend::Vectorized(threads(VectorOptions::portable())),
-                Some("reference") => Backend::Reference,
-                Some(b) => return Err(format!("unknown backend '{b}'").into()),
-            };
-            let r = timed(&v, &o.db, backend, o.time)?;
-            if o.check {
-                let want = timed(&v, &o.db, Backend::Reference, o.time)?;
-                if !r.same_as(&want) {
-                    return Err("result differs from the reference backend".into());
-                }
-                eprintln!("matches the reference backend");
-            }
+            let mut o = options(rest)?;
+            let db = o.load()?;
+            let v = validate(read_plan(o.positional.first())?, &db)?;
+            show(&run_plan(&o, &v, &db)?);
+        }
+        "sql" => {
+            let mut o = options(rest)?;
+            let db = o.load()?;
+            let q = compile(o.positional.first(), &db)?;
+            let mut r = run_plan(&o, &validate(q.plan.clone(), &db)?, &db)?;
+            q.strip_hidden(&mut r.schema, &mut r.rows);
             show(&r);
         }
+        "serve" => {
+            let mut o = options(rest)?;
+            let db = o.load()?;
+            serve(&o, db)?;
+        }
+        "calibrate" => {
+            let o = options(rest)?;
+            let out = o.positional.first().ok_or("missing OUT file")?;
+            let engine = o.engine(&Database::default(), true)?;
+            println!("gpu: {}", engine.gpu_status());
+            let report = calibration_run(&engine, o.rows.unwrap_or(4_000_000))?;
+            for (kind, fit) in &report.fits {
+                println!("{kind:?}: {fit:?}");
+            }
+            println!("usable for --telemetry: {}", report.model.is_some());
+            std::fs::write(out, engine.save_telemetry())?;
+        }
+        "import" | "append" => {
+            let o = options(rest)?;
+            let [name, file] = &o.positional[..] else { return Err("expected NAME FILE.csv".into()) };
+            let table = read_csv(file)?;
+            let mut store = o.store(cmd == "import")?;
+            if cmd == "append" {
+                store.append(name, &table)?;
+            } else {
+                let mut one = Database::default();
+                one.insert(name, table);
+                one.encode_text();
+                let table = one.remove(name).ok_or("table vanished")?;
+                match store.database().table(name) {
+                    Some(_) => store.replace_table(name, table)?,
+                    None => store.create_table(name, table)?,
+                }
+            }
+            println!("{name}: {} rows", store.database().table(name).map_or(0, Table::rows));
+        }
+        "drop" => {
+            let o = options(rest)?;
+            o.store(false)?.drop_table(o.positional.first().ok_or("missing NAME")?)?;
+        }
+        "checkpoint" => options(rest)?.store(false)?.checkpoint()?,
         c => return Err(format!("unknown command '{c}'\n\n{USAGE}").into()),
     }
     Ok(())

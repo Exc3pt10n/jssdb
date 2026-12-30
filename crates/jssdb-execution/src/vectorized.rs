@@ -5,6 +5,7 @@
 //! nothing. Expressions run over whole batches. Data-dependent errors count only
 //! on rows that are selected and non-null, which matches row-at-a-time semantics.
 
+use crate::workers::spread;
 use crate::{Limits, kernels as k, sort_rows};
 use jssdb_jqir::{
     AggFunc, Aggregate, ArithOp, CmpOp, Expr, Node, SortKey, ValidatedPlan, expr_field, node_schema,
@@ -453,6 +454,17 @@ struct Gathered<'a> {
 }
 
 impl<'a> Gathered<'a> {
+    /// Growing copies the data and touches fresh memory, so size it if possible.
+    fn with_capacity(ty: Option<DataType>, rows: usize) -> Self {
+        let mut g = Gathered::new(ty);
+        match &mut g.data {
+            Data::I64(d) => d.to_mut().reserve(rows),
+            Data::F64(d) => d.to_mut().reserve(rows),
+            _ => {}
+        }
+        g
+    }
+
     /// `None` marks a column nobody reads, which gathers nothing.
     fn new(ty: Option<DataType>) -> Self {
         let Some(ty) = ty else {
@@ -1084,7 +1096,9 @@ impl<'a> Exec<'a> {
     fn fold<P: Partial<'a>>(&self, p: &Pipeline<'a>, new: impl Fn() -> P + Sync) -> Result<Vec<P>> {
         let cursor = AtomicUsize::new(0);
         let workers = if self.opts.threads > 1 { self.opts.threads.min(p.morsels(self.opts.batch)) } else { 1 };
-        parallel(workers, |_| {
+        let (batches, piece) = (p.batches(self.opts.batch), MORSEL_BATCHES);
+        let more = || cursor.load(Ordering::Relaxed).saturating_add(piece) < batches;
+        let work = || {
             let mut state = new();
             let r = p.work(&cursor, self.opts, &mut |b| state.consume(&b));
             if r.is_err() {
@@ -1092,7 +1106,8 @@ impl<'a> Exec<'a> {
                 cursor.store(usize::MAX / 2, Ordering::Relaxed);
             }
             r.map(|()| state)
-        })
+        };
+        spread(workers, &more, &work).into_iter().collect()
     }
 
     /// Bounds of an integer output column, if it is an unmodified table column.
@@ -1178,9 +1193,15 @@ impl<'a> Exec<'a> {
             parts: vec![],
             lists: vec![],
             held: &held,
+            expected: input_rows as usize / threads / router.partitions() * 9 / 8,
         })?;
         if parts.len() == 1 && parts[0].parts.is_empty() {
             return Ok(vec![parts.remove(0).groups.finish(&types)?]);
+        }
+        for s in parts.iter_mut().flat_map(|p| &mut p.groups.states) {
+            if let GroupState::SumFloat(s) = s {
+                s.settle();
+            }
         }
         // Merge by key partition, so that workers never touch the same group.
         let found: usize = parts.iter().map(|p| p.groups.len()).sum();
@@ -1202,7 +1223,7 @@ impl<'a> Exec<'a> {
             Ok(mine.map(|p| p.groups.route(router)).collect::<Vec<_>>())
         })?;
         let (next, total) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let done = parallel(workers, |_| {
+        let work = || {
             let mut out = Vec::new();
             loop {
                 let part = next.fetch_add(1, Ordering::Relaxed);
@@ -1220,8 +1241,9 @@ impl<'a> Exec<'a> {
                 self.limits.check(total.fetch_add(g.len(), Ordering::Relaxed) + g.len())?;
                 out.push(g.finish(&types)?);
             }
-        })?;
-        Ok(done.into_iter().flatten().collect())
+        };
+        let done = spread(workers, &|| next.load(Ordering::Relaxed) < n, &work);
+        Ok(done.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
     }
 }
 
@@ -1305,6 +1327,7 @@ struct Totals<'a> {
     aggs: &'a [Aggregate],
     states: Vec<Total>,
     simd: SimdLevel,
+    scratch: Vec<f64>,
 }
 
 struct Total {
@@ -1324,7 +1347,7 @@ impl<'a> Totals<'a> {
             exact: ExactSum::new(),
             best: Value::Null,
         };
-        Totals { aggs, states: aggs.iter().zip(floats).map(state).collect(), simd }
+        Totals { aggs, states: aggs.iter().zip(floats).map(state).collect(), simd, scratch: vec![] }
     }
 
     fn finish(self) -> Result<Vec<Value>> {
@@ -1363,10 +1386,18 @@ impl<'a> Partial<'a> for Totals<'a> {
                 (AggFunc::Sum, Data::I64(d)) => s.int += k::sum_i64(d, &live, simd),
                 (AggFunc::Sum, Data::ConstI64(c)) => s.int += i128::from(*c) * i128::from(n),
                 (AggFunc::Sum, Data::F64(d)) => {
-                    k::sum_f64(d, &live, s.bins.as_mut().unwrap(), &mut s.exact);
+                    k::sum_f64(d, &live, simd, &mut self.scratch, s.bins.as_mut().unwrap(), &mut s.exact);
                 }
                 (AggFunc::Sum, Data::ConstF64(c)) => (0..n).for_each(|_| s.exact.add(*c)),
                 (AggFunc::Sum, _) => unreachable!("validated aggregate"),
+                (f, Data::I64(d)) => {
+                    let row = extreme_row(&live, f, |i| d[i]);
+                    row.into_iter().for_each(|i| improve(&mut s.best, f, &v, i));
+                }
+                (f, Data::F64(d)) => {
+                    let row = extreme_row(&live, f, |i| order_key(d[i]));
+                    row.into_iter().for_each(|i| improve(&mut s.best, f, &v, i));
+                }
                 (f, _) => k::for_each_set(&live, |i| improve(&mut s.best, f, &v, i)),
             }
         }
@@ -1401,6 +1432,29 @@ fn canonical(v: Value) -> Value {
         Value::Float64(f) => Value::Float64(canonical_f64(f)),
         v => v,
     }
+}
+
+/// An integer with the order of `x`: NaN is largest. -0 lies just below 0, which
+/// changes nothing, because no other value lies between and results are canonical.
+fn order_key(x: f64) -> i64 {
+    let bits = x.to_bits() as i64;
+    if x.is_nan() { i64::MAX } else { bits ^ ((bits >> 63) as u64 >> 1) as i64 }
+}
+
+/// The selected row with the smallest or largest key.
+#[inline(always)]
+fn extreme_row(live: &[u64], func: AggFunc, key: impl Fn(usize) -> i64) -> Option<usize> {
+    // Complementing reverses the order.
+    let flip = if func == AggFunc::Max { -1 } else { 0 };
+    let mut best = None;
+    let mut least = i64::MAX;
+    k::for_each_set(live, |i| {
+        let k = key(i) ^ flip;
+        if k < least || best.is_none() {
+            (least, best) = (k, Some(i));
+        }
+    });
+    best
 }
 
 /// Replace `best` if row `i` beats it, without boxing losing candidates.
@@ -1444,8 +1498,64 @@ fn encode_key(v: &Vector, i: usize, out: &mut Vec<u8>) {
 enum GroupState {
     Count(Vec<i64>),
     SumInt(Vec<(i128, bool)>),
-    SumFloat(Vec<(ExactSum, bool)>),
+    SumFloat(FloatSums),
     Best(AggFunc, Vec<Value>),
+}
+
+/// Exact sums per group. While there are few groups, values are first collected
+/// per group, because a full buffer is much cheaper to add than single values.
+struct FloatSums {
+    sums: Vec<(ExactSum, bool)>,
+    /// `PENDING` slots per group and how many are filled. Empty once unused.
+    pending: Vec<f64>,
+    filled: Vec<usize>,
+    simd: SimdLevel,
+}
+
+const PENDING: usize = 512;
+const MAX_PENDING_GROUPS: usize = 64;
+
+impl FloatSums {
+    fn new(simd: SimdLevel) -> Self {
+        FloatSums { sums: vec![], pending: vec![], filled: vec![], simd }
+    }
+
+    fn push(&mut self) {
+        self.sums.push((ExactSum::new(), false));
+        if self.sums.len() <= MAX_PENDING_GROUPS {
+            self.pending.resize(self.sums.len() * PENDING, 0.0);
+            self.filled.push(0);
+        } else if !self.filled.is_empty() {
+            self.settle();
+            (self.pending, self.filled) = (vec![], vec![]);
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, g: usize, x: f64) {
+        self.sums[g].1 = true;
+        let Some(n) = self.filled.get_mut(g) else { return self.sums[g].0.add(x) };
+        self.pending[g * PENDING + *n] = x;
+        *n += 1;
+        if *n == PENDING {
+            self.flush(g);
+        }
+    }
+
+    fn flush(&mut self, g: usize) {
+        let n = std::mem::take(&mut self.filled[g]);
+        let values = &self.pending[g * PENDING..][..n];
+        let sum = &mut self.sums[g].0;
+        match k::split_sum(values, self.simd) {
+            Some(parts) => parts.into_iter().for_each(|x| sum.add(x)),
+            None => values.iter().for_each(|x| sum.add(*x)),
+        }
+    }
+
+    /// Move everything into `sums`; needed before they are read.
+    fn settle(&mut self) {
+        (0..self.filled.len()).for_each(|g| self.flush(g));
+    }
 }
 
 impl GroupState {
@@ -1453,7 +1563,7 @@ impl GroupState {
         match self {
             GroupState::Count(v) => v.push(0),
             GroupState::SumInt(v) => v.push((0, false)),
-            GroupState::SumFloat(v) => v.push((ExactSum::new(), false)),
+            GroupState::SumFloat(s) => s.push(),
             GroupState::Best(_, v) => v.push(Value::Null),
         }
     }
@@ -1474,14 +1584,9 @@ impl GroupState {
                 }
             }
             (GroupState::SumFloat(s), Some(d)) => {
-                let mut add = |i: usize, x: f64| {
-                    let e = &mut s[g(i)];
-                    e.0.add(x);
-                    e.1 = true;
-                };
                 match d {
-                    Data::F64(d) => k::for_each_set(live, |i| add(i, d[i])),
-                    Data::ConstF64(c) => k::for_each_set(live, |i| add(i, *c)),
+                    Data::F64(d) => k::for_each_set(live, |i| s.add(g(i), d[i])),
+                    Data::ConstF64(c) => k::for_each_set(live, |i| s.add(g(i), *c)),
                     _ => unreachable!("validated aggregate"),
                 }
             }
@@ -1501,8 +1606,9 @@ impl GroupState {
                 a[id] = (a[id].0 + b[g].0, a[id].1 | b[g].1);
             }
             (GroupState::SumFloat(a), GroupState::SumFloat(b)) => {
-                a[id].0.merge(&b[g].0);
-                a[id].1 |= b[g].1;
+                debug_assert!(b.filled.iter().all(|n| *n == 0), "settled first");
+                a.sums[id].0.merge(&b.sums[g].0);
+                a.sums[id].1 |= b.sums[g].1;
             }
             (GroupState::Best(f, a), GroupState::Best(_, b)) => {
                 merge_best(&mut a[id], *f, b[g].clone());
@@ -1523,8 +1629,9 @@ impl GroupState {
                 let (d, valid) = sums(s, |x| i64::try_from(x).map_err(|_| Error::Overflow))?;
                 Vector { data: Data::I64(d.into()), valid }
             }
-            GroupState::SumFloat(s) => {
-                let (d, valid) = sums(s, |x| Ok(x.finish()))?;
+            GroupState::SumFloat(mut s) => {
+                s.settle();
+                let (d, valid) = sums(s.sums, |x| Ok(x.finish()))?;
                 Vector { data: Data::F64(d.into()), valid }
             }
             GroupState::Best(_, b) => from_values(ty, b.into_iter().map(canonical))?,
@@ -1570,7 +1677,7 @@ impl<'a> Groups<'a> {
     ) -> Self {
         let state = |(a, float): (&Aggregate, &bool)| match (a.func, float) {
             (AggFunc::Count, _) => GroupState::Count(vec![]),
-            (AggFunc::Sum, true) => GroupState::SumFloat(vec![]),
+            (AggFunc::Sum, true) => GroupState::SumFloat(FloatSums::new(simd)),
             (AggFunc::Sum, false) => GroupState::SumInt(vec![]),
             (f, _) => GroupState::Best(f, vec![]),
         };
@@ -1824,6 +1931,8 @@ struct Spread<'a, 'h> {
     lists: Vec<Vec<u32>>,
     /// Rows scattered by all workers together.
     held: &'h AtomicUsize,
+    /// Rows to expect per partition and worker.
+    expected: usize,
 }
 
 /// Local groups must at least outgrow the cache before scattering is considered.
@@ -1844,7 +1953,7 @@ impl<'a> Partial<'a> for Spread<'a, '_> {
             return Ok(());
         }
         if self.parts.is_empty() {
-            let row = || self.types.iter().map(|t| Gathered::new(*t)).collect();
+            let row = || self.types.iter().map(|t| Gathered::with_capacity(*t, self.expected)).collect();
             self.parts = (0..self.router.partitions()).map(|_| row()).collect();
             self.lists = vec![vec![]; self.parts.len()];
         }

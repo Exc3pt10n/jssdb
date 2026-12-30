@@ -84,6 +84,8 @@ plan_features! {
     expression_rows,
     /// Input rows times aggregate functions.
     aggregate_rows,
+    /// Input rows of aggregates with keys, each of which needs a lookup.
+    grouped_rows,
     groups,
     build_rows,
     probe_rows,
@@ -95,9 +97,9 @@ plan_features! {
 }
 
 /// Terms of the model. A coefficient is nanoseconds per unit of its term.
-const TERMS: usize = 13;
+const TERMS: usize = 14;
 const TERM_NAMES: [&str; TERMS] = [
-    "query", "thread", "byte scanned", "row scanned", "expression row", "aggregate row", "group",
+    "query", "thread", "byte scanned", "row scanned", "expression row", "aggregate row", "grouped row", "group",
     "build row", "probe row", "joined row", "sort step", "output row", "byte transferred",
 ];
 
@@ -108,7 +110,7 @@ fn terms(f: &PlanFeatures, b: BackendId) -> [f64; TERMS] {
     let transferred = if b == BackendId::Gpu { f.bytes_scanned + f.output_bytes } else { 0.0 };
     [
         1.0, t, f.bytes_scanned / t, f.rows_scanned / t, f.expression_rows / t, f.aggregate_rows / t,
-        f.groups, f.build_rows, f.probe_rows / t, f.join_output_rows / t, f.sort_work, f.output_rows,
+        f.grouped_rows / t, f.groups, f.build_rows, f.probe_rows / t, f.join_output_rows / t, f.sort_work, f.output_rows,
         transferred,
     ]
 }
@@ -146,9 +148,9 @@ impl CostModel {
     /// value was measured. Use `calibrate` before relying on any prediction.
     pub fn placeholder() -> Self {
         let kind = |execute, compile_per_operator| Coefficients { execute, compile_per_operator, calibrated: false };
-        let cpu = [5e3, 2e4, 0.05, 0.5, 0.3, 2.0, 50.0, 20.0, 5.0, 5.0, 10.0, 100.0, 0.0];
-        let jit = [5e3, 2e4, 0.05, 0.3, 0.1, 1.5, 50.0, 20.0, 4.0, 4.0, 10.0, 100.0, 0.0];
-        let gpu = [2e5, 0.0, 0.005, 0.02, 0.01, 0.1, 5.0, 2.0, 0.5, 0.5, 1.0, 100.0, 0.1];
+        let cpu = [5e3, 2e4, 0.05, 0.5, 0.3, 0.5, 2.0, 50.0, 20.0, 5.0, 5.0, 10.0, 100.0, 0.0];
+        let jit = [5e3, 2e4, 0.05, 0.3, 0.1, 0.5, 1.5, 50.0, 20.0, 4.0, 4.0, 10.0, 100.0, 0.0];
+        let gpu = [2e5, 0.0, 0.005, 0.02, 0.01, 0.05, 0.1, 5.0, 2.0, 0.5, 0.5, 1.0, 100.0, 0.1];
         let kinds = [
             (BackendKind::Vectorized, kind(cpu, 0.0)),
             (BackendKind::Jit, kind(jit, 1e6)),
@@ -339,6 +341,10 @@ fn fit_kind(
     Ok((coefficients, report))
 }
 
+/// Predicting a tenth is as wrong as predicting tenfold. A plain relative error
+/// punishes the former far less and so favours low predictions; later rounds undo
+/// that by weighting with measured over predicted time.
+///
 /// Coordinate descent on the normal equations, with a tiny pull towards `prior`
 /// that decides what the data leave open, such as terms that always move together.
 #[allow(clippy::needless_range_loop)] // Matrix code reads better with indices.
@@ -376,7 +382,8 @@ fn least_squares(samples: &[Sample], prior: &[f64; TERMS]) -> [f64; TERMS] {
         let residuals: Vec<f64> = samples.iter().map(|(x, y)| (dot(x, &c) / y - 1.0).abs()).collect();
         // Huber weights: twice the typical error counts in full.
         let limit = 2.0 * median(residuals.clone()).unwrap_or(0.0) + 1e-6;
-        weights = residuals.iter().map(|r| (limit / r).min(1.0)).collect();
+        let balance = |(x, y): &Sample| (y / dot(x, &c).max(1.0)).clamp(0.01, 100.0);
+        weights = residuals.iter().zip(samples).map(|(r, s)| (limit / r).min(1.0) * balance(s)).collect();
     }
     c
 }

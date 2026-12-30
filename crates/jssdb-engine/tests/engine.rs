@@ -1,0 +1,175 @@
+//! Whatever the engine chooses, the result must equal the reference's.
+use jssdb_engine::{Engine, EngineOptions, calibration_run};
+use jssdb_execution::{Backend, Limits, QueryResult, execute};
+use jssdb_jqir::{ValidatedPlan, build::*, *};
+use jssdb_optimizer::{BackendKind, LearnerConfig};
+use jssdb_storage::{Database, Table};
+use jssdb_types::{DataType, Error, Field, Value};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+const KINDS: [BackendKind; 3] = [BackendKind::Vectorized, BackendKind::Jit, BackendKind::Gpu];
+
+/// One device for all tests of this file.
+fn engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        // Explore eagerly, so that choices vary.
+        let learner = LearnerConfig { explore_every: 1, min_samples: 1, explore_factor: 50.0,
+            budget: std::time::Duration::from_secs(3600), ..Default::default() };
+        let e = Engine::new(EngineOptions { threads: 4, learner, ..Default::default() });
+        println!("GPU: {}", e.gpu_status());
+        e
+    })
+}
+
+fn table(rows: i64, offset: i64) -> Table {
+    let fields = vec![
+        Field::new("id", DataType::Int64, false), Field::new("k", DataType::Int64, true),
+        Field::new("x", DataType::Float64, true), Field::new("s", DataType::Utf8, true),
+        Field::new("big", DataType::Int64, false),
+    ];
+    let rows: Vec<Vec<Value>> = (offset..offset + rows).map(|i| {
+        let h = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+        let or_null = |null: bool, v| if null { Value::Null } else { v };
+        vec![
+            Value::Int64(i),
+            or_null(h % 11 == 0, Value::Int64((h % 7) as i64 - 3)),
+            or_null(h % 13 == 0, Value::Float64([0.1, -0.0, f64::NAN, 1e300, -2.5, 7.0][h as usize % 6])),
+            or_null(h % 5 == 0, Value::Utf8(["red", "green", "", "blue"][h as usize % 4].into())),
+            Value::Int64(if i == 77 { i64::MAX } else { 1 }),
+        ]
+    }).collect();
+    Table::from_rows(fields, &rows).unwrap()
+}
+
+fn db(rows: i64) -> Database {
+    let mut db = Database::default();
+    db.insert("t", table(rows, 0));
+    db.insert("u", table(rows / 10, 5));
+    db.encode_text();
+    db
+}
+
+const SQL: &[&str] = &[
+    "SELECT count(*), sum(id), min(x), max(k) FROM t",
+    "SELECT k, count(*) n, sum(id) s FROM t WHERE id > 100 GROUP BY k ORDER BY n DESC, k LIMIT 3",
+    "SELECT s, sum(x) * 2.0 v FROM t WHERE k <> 1 GROUP BY s HAVING count(*) > 10 ORDER BY s",
+    "SELECT avg(x) FROM t WHERE s = 'red' OR k IS NULL",
+    "SELECT sum(id * k + 1) FROM t WHERE x < 5.0",
+    "SELECT max(id) + 1 FROM t WHERE id < 0",
+    "SELECT sum(big) FROM t WHERE id <> 77",
+    "SELECT sum(big) FROM t",
+    "SELECT sum(id / (id - 500)) FROM t",
+    "SELECT u.k, count(*) FROM t JOIN u ON t.id = u.id WHERE t.k = 2 GROUP BY u.k",
+    "SELECT id, s FROM t WHERE k = 3 ORDER BY id LIMIT 5",
+    "SELECT count(*) FROM (SELECT k, s FROM t GROUP BY k, s)",
+];
+
+fn plan(sql: &str, db: &Database) -> ValidatedPlan {
+    validate(jssdb_sql::compile(sql, db).unwrap().plan, db).unwrap()
+}
+
+fn agree(a: &Result<QueryResult, Error>, b: &Result<QueryResult, Error>) -> bool {
+    match (a, b) {
+        (Ok(a), Ok(b)) => a.same_as(b),
+        (Err(a), Err(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[test]
+fn every_backend_and_every_choice_match_the_reference() {
+    let (e, db) = (engine(), db(3000));
+    let mut supported: BTreeMap<BackendKind, usize> = BTreeMap::new();
+    let mut used = std::collections::BTreeSet::new();
+    for sql in SQL {
+        let p = plan(sql, &db);
+        let want = execute(&p, &db, Backend::Reference, Limits::default());
+        for kind in KINDS {
+            match e.execute_on(kind, &p, &db) {
+                Ok(None) => continue,
+                got => assert!(agree(&got.map(|r| r.unwrap().0), &want), "{kind:?}: {sql}"),
+            }
+            *supported.entry(kind).or_default() += 1;
+        }
+        for _ in 0..80 {
+            let got = e.execute(&p, &db).map(|(r, trace)| {
+                used.insert(trace.backend);
+                r
+            });
+            assert!(agree(&got, &want), "{sql}");
+        }
+    }
+    println!("supported: {supported:?}, chosen: {used:?}");
+    assert_eq!(supported[&BackendKind::Vectorized], SQL.len());
+    assert!(supported[&BackendKind::Jit] >= 8, "operators above the aggregate must not rule the JIT out");
+    assert!(used.len() > 1, "alternatives are tried");
+}
+
+#[test]
+fn appended_rows_are_seen_even_with_old_statistics() {
+    let (e, mut db) = (engine(), db(2000));
+    e.refresh(&db);
+    for round in 1..4 {
+        for sql in SQL {
+            let p = plan(sql, &db);
+            let want = execute(&p, &db, Backend::Reference, Limits::default());
+            for _ in 0..4 {
+                assert!(agree(&e.execute(&p, &db).map(|r| r.0), &want), "round {round}: {sql}");
+            }
+        }
+        db.table_mut("t").unwrap().append(&table(500, 10_000 * round)).unwrap();
+    }
+}
+
+#[test]
+fn a_rewrite_never_causes_a_row_limit_error() {
+    // The estimate is made to be wrong by replacing the table after `refresh`.
+    let options = EngineOptions { gpu: false, threads: 1, limits: Limits { max_materialized_rows: 500 }, ..Default::default() };
+    let e = Engine::new(options);
+    let mut small = db(20);
+    small.insert("u", table(2000, 0));
+    e.refresh(&small);
+    let mut db = db(5000);
+    db.insert("u", table(100, 0));
+    let p = scan("t", &[0]).join(scan("u", &[0]).project(vec![("uid", col(0))]), &[(0, 0)])
+        .aggregate(vec![], vec![agg("n", AggFunc::Count, None)]);
+    let p = validate(p.into_plan(&db), &db).unwrap();
+    let swapped = jssdb_optimizer::rewrite(&p, &db, &{
+        let mut s = jssdb_optimizer::Statistics::default();
+        small.tables().for_each(|(n, t)| _ = s.collect(n, t));
+        s
+    });
+    let limited = |p| execute(p, &db, Backend::Vectorized(Default::default()), options.limits);
+    assert!(matches!(limited(&swapped), Err(Error::ResourceLimit(_))), "the test needs a harmful rewrite");
+    assert_eq!(e.execute(&p, &db).unwrap().0.rows, vec![vec![Value::Int64(100)]]);
+}
+
+#[test]
+fn concurrent_queries_agree() {
+    let (e, db) = (engine(), db(3000));
+    std::thread::scope(|s| {
+        for t in 0..6 {
+            let db = &db;
+            s.spawn(move || {
+                for i in 0..SQL.len() * 4 {
+                    let p = plan(SQL[(i + t) % SQL.len()], db);
+                    let want = execute(&p, db, Backend::Reference, Limits::default());
+                    assert!(agree(&e.execute(&p, db).map(|r| r.0), &want));
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn calibration_runs_and_its_telemetry_can_be_reloaded() {
+    let e = Engine::new(EngineOptions { threads: 2, gpu: false, ..Default::default() });
+    let report = calibration_run(&e, 60_000).unwrap();
+    // Timings of a debug build under load need not fit well, but all were taken.
+    assert_eq!(report.fits.len(), 2, "{report:?}");
+    let other = Engine::new(EngineOptions { gpu: false, ..Default::default() });
+    assert_eq!(other.load_telemetry(e.save_telemetry().as_bytes()).unwrap().fits.len(), 2);
+    assert!(other.load_telemetry(b"nonsense").is_err());
+}

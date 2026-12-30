@@ -189,6 +189,9 @@ impl<'s> Estimator<'s> {
             (Node::Aggregate { keys, aggs, .. }, Some(r), _) => {
                 aggs.iter().filter_map(|a| a.arg.as_ref()).for_each(|e| self.reads(e, &r));
                 self.features.aggregate_rows += r.rows * aggs.len().max(1) as f64;
+                if !keys.is_empty() {
+                    self.features.grouped_rows += r.rows;
+                }
                 self.aggregate(keys, aggs.len(), &r)
             }
             (Node::Join { on, .. }, Some(l), Some(r)) => self.join(on, l, r),
