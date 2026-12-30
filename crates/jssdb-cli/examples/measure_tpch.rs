@@ -162,8 +162,14 @@ fn main() -> Result<(), Failure> {
     }
     let mut times = vec![vec![]; queries.len()];
     for _ in 0..reps {
-        for (i, sql) in queries.iter().enumerate().filter(|(i, _)| problems[*i].is_none()) {
-            times[i].push(run(sql)?.0);
+        for (i, sql) in queries.iter().enumerate() {
+            if problems[i].is_none() {
+                // A query close to the memory limit may fail in some runs only.
+                match run(sql) {
+                    Ok((time, _)) => times[i].push(time),
+                    Err(e) => problems[i] = Some(e.to_string()),
+                }
+            }
         }
     }
 
