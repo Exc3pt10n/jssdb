@@ -92,8 +92,14 @@ impl Writer {
                 }
                 self.node(input);
             }
-            Node::Join { on, left, right } => {
-                self.0.push(4);
+            Node::Join { kind, on, condition, left, right } => {
+                match kind {
+                    JoinKind::Inner => self.0.push(4),
+                    kind => {
+                        self.0.extend([8, *kind as u8, u8::from(condition.is_some())]);
+                        condition.iter().for_each(|c| self.expr(c));
+                    }
+                }
                 self.uint(on.len() as u64);
                 for (a, b) in on {
                     self.uint(*a as u64);
@@ -250,11 +256,23 @@ impl Reader<'_> {
                 })?,
                 input: self.node(d)?.into(),
             },
-            4 => Node::Join {
-                on: self.many(|r| Ok((r.index()?, r.index()?)))?,
-                left: self.node(d)?.into(),
-                right: self.node(d)?.into(),
-            },
+            tag @ (4 | 8) => {
+                let (mut kind, mut condition) = (JoinKind::Inner, None);
+                if tag == 8 {
+                    kind = match JoinKind::ALL.get(self.byte()? as usize) {
+                        Some(k) if *k != JoinKind::Inner => *k,
+                        _ => return err("unknown kind of join"),
+                    };
+                    condition = if self.flag()? { Some(self.expr(0)?) } else { None };
+                }
+                Node::Join {
+                    kind,
+                    condition,
+                    on: self.many(|r| Ok((r.index()?, r.index()?)))?,
+                    left: self.node(d)?.into(),
+                    right: self.node(d)?.into(),
+                }
+            }
             5 => Node::Sort {
                 keys: self.many(|r| {
                     let (column, flags) = (r.index()?, r.byte()?);

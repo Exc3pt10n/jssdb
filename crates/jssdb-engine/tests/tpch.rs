@@ -16,7 +16,7 @@ use jssdb_sql::ErrorKind;
 use jssdb_storage::{Database, load_csv};
 
 /// Those that are still refused.
-const MISSING: &[usize] = &[2, 4, 11, 13, 15, 16, 17, 18, 20, 21, 22];
+const MISSING: &[usize] = &[2, 4, 11, 15, 16, 17, 18, 20, 21, 22];
 
 const TABLES: [&str; 8] = ["customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier"];
 

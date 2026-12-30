@@ -136,7 +136,7 @@ impl Checker<'_> {
                 }
                 Schema::new(fields)
             }
-            Node::Join { on, left, right } => {
+            Node::Join { kind, on, condition, left, right } => {
                 let (l, r) = (self.node(left, depth + 1)?, self.node(right, depth + 1)?);
                 if on.is_empty() {
                     return bad("join needs at least one key pair");
@@ -150,7 +150,23 @@ impl Checker<'_> {
                         _ => return bad(format!("join key ({a} {b}) out of range")),
                     }
                 }
-                Schema::new(l.fields.into_iter().chain(r.fields).collect())
+                let width = l.fields.len();
+                let mut both = Schema::new(l.fields.into_iter().chain(r.fields).collect());
+                if let Some(c) = condition {
+                    if *kind == JoinKind::Inner {
+                        return bad("the condition of an inner join belongs in a filter above it");
+                    }
+                    let (ty, _) = self.expr(c, &both, 0)?;
+                    if ty != DataType::Bool {
+                        return bad(format!("join condition has type {ty}, expected bool"));
+                    }
+                }
+                match kind {
+                    JoinKind::Inner => {}
+                    JoinKind::Left => both.fields[width..].iter_mut().for_each(|f| f.nullable = true),
+                    JoinKind::Semi | JoinKind::Anti => both.fields.truncate(width),
+                }
+                both
             }
             Node::Sort { keys, input } => {
                 let s = self.node(input, depth + 1)?;
@@ -251,6 +267,18 @@ pub fn expr_field(e: &Expr, input: &Schema) -> Result<(DataType, bool)> {
         fn table_schema(&self, _: &str) -> Option<&Schema> { None }
     }
     Checker { catalog: &Empty, tables: &[], count: 0 }.expr(e, input, 0)
+}
+
+/// Number of output columns.
+pub fn node_width(n: &Node) -> usize {
+    match n {
+        Node::Scan { columns, .. } => columns.len(),
+        Node::Project { exprs, .. } => exprs.len(),
+        Node::Aggregate { keys, aggs, .. } => keys.len() + aggs.len(),
+        Node::Join { kind: JoinKind::Semi | JoinKind::Anti, left, .. } => node_width(left),
+        Node::Join { left, right, .. } => node_width(left) + node_width(right),
+        Node::Filter { input, .. } | Node::Sort { input, .. } | Node::Limit { input, .. } => node_width(input),
+    }
 }
 
 /// Output schema of a sub-plan of an already validated plan.

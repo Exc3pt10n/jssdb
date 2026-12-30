@@ -146,7 +146,11 @@ fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
                     .collect();
                 if pairs.is_empty() { continue; }
                 let on: Vec<_> = (0..1 + r.below(2)).map(|_| r.pick(&pairs)).collect();
-                n.join(right, &on)
+                let both = Schema::new(s.fields.iter().chain(&rs.fields).cloned().collect());
+                let kind = if r.chance(50) { JoinKind::Inner } else { r.pick(JoinKind::ALL) };
+                let conditional = kind != JoinKind::Inner && r.chance(60);
+                let condition = conditional.then(|| expr(r, &both, DataType::Bool, 2));
+                n.join_as(kind, right, &on, condition)
             }
             _ => {
                 let keys = (0..r.below(3)).map(|_| SortKey {
@@ -197,7 +201,7 @@ fn campaign(part: u64) {
         let e = estimate(&v, &stats);
         let input: f64 = e.features.rows_scanned.max(1.0);
         assert!(e.rows.is_finite() && e.rows >= 0.0 && e.features.to_array().iter().all(|f| f.is_finite() && *f >= 0.0), "case {id}: {e:?}");
-        let joins = print(&p).contains("(join");
+        let joins = print(&p).contains("join (");
         assert!(joins || e.rows <= input * (1.0 + 1e-9), "case {id}: {e:?}");
         let want = execute(&v, &db, Backend::Reference, limits);
         if matches!(want, Err(Error::ResourceLimit(_))) { skipped += 1; continue; }

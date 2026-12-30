@@ -8,7 +8,7 @@ use crate::cost::PlanFeatures;
 use crate::expr::{children, column_op_literal, conjuncts, eval, for_each_column, size};
 use crate::mix;
 use crate::stats::{Statistics, TableStatistics, distinct_estimate};
-use jssdb_jqir::{ArithOp, CmpOp, Expr, Node, TextFn, ValidatedPlan};
+use jssdb_jqir::{JoinKind, ArithOp, CmpOp, Expr, Node, TextFn, ValidatedPlan};
 use jssdb_types::Value;
 use std::collections::BTreeMap;
 
@@ -204,7 +204,17 @@ impl<'s> Estimator<'s> {
                 }
                 self.aggregate(keys, aggs.len(), &r)
             }
-            (Node::Join { on, .. }, Some(l), Some(r)) => self.join(on, l, r),
+            (Node::Join { kind, on, condition, .. }, Some(l), Some(r)) => {
+                if let Some(c) = condition {
+                    // Judged by the number of probes, not of pairs.
+                    self.features.expression_rows += l.rows * size(c) as f64;
+                    for_each_column(c, &mut |i| {
+                        let n = l.cols.len();
+                        if i < n { self.touch(&l, i) } else { self.touch(&r, i - n) };
+                    });
+                }
+                self.join(*kind, on, l, r)
+            }
             (Node::Sort { .. }, Some(r), _) => {
                 self.touch_all(&r);
                 self.features.sort_work += sort_work(r.rows, r.rows);
@@ -408,7 +418,7 @@ impl<'s> Estimator<'s> {
         resized(base, groups, None, false)
     }
 
-    fn join(&mut self, on: &[(usize, usize)], l: Rel, r: Rel) -> Rel {
+    fn join(&mut self, kind: JoinKind, on: &[(usize, usize)], l: Rel, mut r: Rel) -> Rel {
         let mut factors = Vec::new();
         for (a, b) in on {
             for (rel, c) in [(&l, *a), (&r, *b)] {
@@ -424,9 +434,22 @@ impl<'s> Estimator<'s> {
         factors.sort_unstable_by(f64::total_cmp);
         let damped = factors.iter().enumerate().map(|(i, f)| f.powf(0.5f64.powi(i as i32)));
         let rows = l.rows * r.rows * damped.product::<f64>().min(1.0);
+        // Chance that a left row has a match, if the matches are spread evenly.
+        let hit = if l.rows > 0.0 { (rows / l.rows).min(1.0) } else { 0.0 };
         self.features.probe_rows += l.rows;
         self.features.build_rows += r.rows;
+        let rows = match kind {
+            JoinKind::Inner => rows,
+            JoinKind::Left => rows.max(l.rows),
+            JoinKind::Semi => l.rows * hit,
+            JoinKind::Anti => l.rows * (1.0 - hit),
+        };
         self.features.join_output_rows += rows;
+        match kind {
+            JoinKind::Inner => {}
+            JoinKind::Left => r.cols.iter_mut().for_each(|c| c.null_fraction = 1.0 - (1.0 - c.null_fraction) * hit),
+            JoinKind::Semi | JoinKind::Anti => r.cols.clear(),
+        }
         let cols = l.cols.into_iter().chain(r.cols).collect();
         resized(Rel { rows, cols, sample: None, full: false, scan: None }, rows, None, false)
     }
@@ -568,9 +591,13 @@ fn shape(n: &Node) -> u64 {
             let aggs: Vec<u64> = aggs.iter().map(agg).collect();
             hash(14, &[exprs(keys), hash(15, &aggs), shape(input)])
         }
-        Node::Join { on, left, right } => {
+        Node::Join { kind, on, condition, left, right } => {
             let on: Vec<u64> = on.iter().flat_map(|(a, b)| [*a as u64, *b as u64]).collect();
-            hash(16, &[hash(17, &on), shape(left), shape(right)])
+            let inner = hash(16, &[hash(17, &on), shape(left), shape(right)]);
+            match kind {
+                JoinKind::Inner => inner,
+                kind => hash(22, &[*kind as u64, condition.as_ref().map_or(0, shape_expr), inner]),
+            }
         }
         Node::Sort { keys, input } => {
             let key = |k: &jssdb_jqir::SortKey| {

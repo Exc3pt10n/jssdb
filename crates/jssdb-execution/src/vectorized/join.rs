@@ -7,6 +7,7 @@
 //! ties by value.
 
 use super::*;
+use jssdb_jqir::JoinKind;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64};
 use std::sync::{Mutex, PoisonError};
@@ -38,6 +39,9 @@ pub(super) struct JoinTable<'a> {
     unique: bool,
     /// The memory of all of this.
     held: Held<'a>,
+    pub(super) kind: JoinKind,
+    /// Over the probe columns and then the build columns.
+    pub(super) condition: Option<&'a Expr>,
 }
 
 /// Hash the keys of some rows, leaving out those with a NULL.
@@ -96,6 +100,22 @@ fn gather<'a>(v: &Vector<'a>, ty: Option<DataType>, rows: &[u32]) -> Vector<'a> 
     let mut g = Gathered::with_capacity(ty, rows.len());
     g.append(v, rows);
     g.finish(ty)
+}
+
+/// Called with probe rows and the build rows that go with them.
+type Pairs<'f> = &'f mut dyn FnMut(&[u32], &[u32]) -> Result<()>;
+
+/// Only NULL.
+fn nulls<'a>(ty: Option<DataType>, len: usize) -> Vector<'a> {
+    let none = || vec![0; len.div_ceil(64)].into();
+    let data = match ty {
+        None => return Vector { data: Data::Unused, valid: None },
+        Some(DataType::Int64) => Data::ConstI64(0),
+        Some(DataType::Float64) => Data::ConstF64(0.0),
+        Some(DataType::Utf8) => Data::ConstStr(""),
+        Some(DataType::Bool) => Data::Bool(none()),
+    };
+    Vector { data, valid: Some(none()) }
 }
 
 impl<'a> JoinTable<'a> {
@@ -193,27 +213,35 @@ impl<'a> JoinTable<'a> {
     }
 
     /// Join one probe batch, emitting output batches of bounded size.
-    pub(super) fn probe(&self, b: &Batch<'a>, max: usize, emit: Sink<'_, 'a>) -> Result<()> {
+    pub(super) fn probe(&self, b: &Batch<'a>, o: VectorOptions, emit: Sink<'_, 'a>) -> Result<()> {
+        if self.kind != JoinKind::Inner {
+            return self.probe_rows(b, o, emit);
+        }
+        let max = o.batch;
         // The hash index finds rows out of order; the others keep the order, so if
         // every row has one match, the probe columns stay as they are.
         let in_order = self.unique && !matches!(self.index, JoinIndex::Hash { .. });
-        let mut flush = |left: &[u32], right: &[u32]| -> Result<()> {
-            if left.is_empty() {
-                return Ok(());
-            }
-            let all = in_order && left.len() == b.len;
-            let l = b.cols.iter().zip(&self.probe_types).map(|(c, t)| match t {
-                Some(_) if all => c.clone(),
-                _ => gather(c, *t, left),
-            });
-            let r = self.cols.iter().zip(&self.build_types).map(|(c, t)| gather(c, *t, right));
-            let (cols, len) = (l.chain(r).collect(), left.len());
-            emit(Batch { len, cols, sel: ones(len).into() })
-        };
+        let mut flush = |left: &[u32], right: &[u32]| emit(self.pairs(b, left, right, in_order && left.len() == b.len));
         let (mut left, mut right) = (Vec::new(), Vec::new());
         self.first_rows(b, &mut left, &mut right);
+        self.each_pair(left, right, max, &mut flush)
+    }
+
+    /// The output columns of some pairs of rows. `all`: these are all rows of `b`, in order.
+    fn pairs(&self, b: &Batch<'a>, left: &[u32], right: &[u32], all: bool) -> Batch<'a> {
+        let l = b.cols.iter().zip(&self.probe_types).map(|(c, t)| match t {
+            Some(_) if all => c.clone(),
+            _ => gather(c, *t, left),
+        });
+        let r = self.cols.iter().zip(&self.build_types).map(|(c, t)| gather(c, *t, right));
+        let (cols, len) = (l.chain(r).collect(), left.len());
+        Batch { len, cols, sel: ones(len).into() }
+    }
+
+    /// Call `flush` with all pairs of rows with equal keys, given the first of each probe row.
+    fn each_pair(&self, left: Vec<u32>, right: Vec<u32>, max: usize, flush: Pairs) -> Result<()> {
         if self.unique {
-            return flush(&left, &right);
+            return if left.is_empty() { Ok(()) } else { flush(&left, &right) };
         }
         let (mut l, mut r) = (Vec::with_capacity(max), Vec::with_capacity(max));
         for (i, first) in left.into_iter().zip(right) {
@@ -229,7 +257,40 @@ impl<'a> JoinTable<'a> {
                 row = self.next[row as usize - 1];
             }
         }
-        flush(&l, &r)
+        if l.is_empty() { Ok(()) } else { flush(&l, &r) }
+    }
+
+    /// The joins that depend on whether a probe row has a match at all.
+    fn probe_rows(&self, b: &Batch<'a>, o: VectorOptions, emit: Sink<'_, 'a>) -> Result<()> {
+        let mut matched = vec![0u64; b.len.div_ceil(64)];
+        let mut set = |i: u32| matched[i as usize / 64] |= 1 << (i % 64);
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        self.first_rows(b, &mut left, &mut right);
+        let outer = self.kind == JoinKind::Left;
+        if self.condition.is_none() && !outer {
+            left.iter().for_each(|i| set(*i));
+        } else {
+            self.each_pair(left, right, o.batch, &mut |left, right| {
+                let mut pairs = self.pairs(b, left, right, false);
+                if let Some(c) = self.condition {
+                    let hit = Eval { batch: &pairs, sel: &pairs.sel, simd: o.simd }.eval(c)?;
+                    let Data::Bool(bits) = &hit.data else { unreachable!("validated condition") };
+                    pairs.sel = zip(&active(&pairs.sel, &hit.valid), bits, |x, y| x & y).into();
+                }
+                k::for_each_set(&pairs.sel, |i| set(left[i]));
+                if outer { emit(pairs) } else { Ok(()) }
+            })?;
+        }
+        let semi = self.kind == JoinKind::Semi;
+        let sel = zip(&b.sel, &matched, |live, hit| live & if semi { hit } else { !hit });
+        if sel.iter().all(|w| *w == 0) {
+            return Ok(());
+        }
+        let mut cols = b.cols.clone();
+        if outer {
+            cols.extend(self.build_types.iter().map(|t| nulls(*t, b.len)));
+        }
+        emit(Batch { len: b.len, cols, sel: sel.into() })
     }
 }
 
@@ -436,6 +497,8 @@ impl<'a> Exec<'a> {
             next: vec![],
             unique: true,
             held,
+            kind: JoinKind::Inner,
+            condition: None,
         };
         if on.len() == 1 && types[table.build_keys[0]] == DataType::Int64 {
             let c = table.build_keys[0];

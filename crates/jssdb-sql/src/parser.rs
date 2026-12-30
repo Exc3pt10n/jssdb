@@ -46,6 +46,8 @@ pub struct Source {
     pub columns: Vec<String>,
     pub pos: usize,
     pub on: Option<Ast>,
+    /// Joined by LEFT JOIN.
+    pub left: bool,
 }
 
 #[derive(Debug)]
@@ -255,7 +257,11 @@ impl Parser<'_> {
                 from.push(self.source()?);
                 continue;
             }
-            if self.word("INNER") {
+            let left = self.word("LEFT");
+            if left {
+                self.word("OUTER");
+                self.need_word("JOIN")?;
+            } else if self.word("INNER") {
                 self.need_word("JOIN")?;
             } else if !self.word("JOIN") {
                 break;
@@ -263,6 +269,7 @@ impl Parser<'_> {
             let mut s = self.source()?;
             self.need_word("ON")?;
             s.on = Some(self.expr()?);
+            s.left = left;
             from.push(s);
         }
         let filter = if self.word("WHERE") { Some(self.expr()?) } else { None };
@@ -336,7 +343,7 @@ impl Parser<'_> {
             }
             self.need_sym(")")?;
         }
-        Ok(Source { input, name, columns, pos, on: None })
+        Ok(Source { input, name, columns, pos, on: None, left: false })
     }
 
     fn order(&mut self) -> Res<Order> {

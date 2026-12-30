@@ -231,6 +231,23 @@ fn joins_by_where() {
 }
 
 #[test]
+fn left_joins() {
+    assert_eq!(rows("SELECT t.id, u.g, w FROM t LEFT JOIN u ON t.id = u.id"), ["1 a 1.0", "2 NULL NULL", "3 c 2.0", "3 d 3.0", "4 NULL NULL", "5 NULL NULL"]);
+    // ON decides what matches, WHERE what stays.
+    assert_eq!(rows("SELECT t.id, w FROM t LEFT OUTER JOIN u ON t.id = u.id AND w > 2 WHERE t.id < 4"), ["1 NULL", "2 NULL", "3 3.0"]);
+    assert_eq!(rows("SELECT t.id, w FROM t LEFT JOIN u ON t.id = u.id AND n > 20 AND n + 0 > w WHERE t.id < 4"), ["1 NULL", "2 NULL", "3 2.0", "3 3.0"]);
+    assert_eq!(rows("SELECT t.id FROM t LEFT JOIN u ON t.id = u.id WHERE u.id IS NULL"), ["2", "4", "5"]);
+    assert_eq!(rows("SELECT t.id, u.id FROM t LEFT JOIN u ON t.id > u.id * 4"), ["1 NULL", "2 NULL", "3 NULL", "4 NULL", "5 1"]);
+    assert_eq!(rows("SELECT id, x.w FROM t LEFT JOIN (SELECT w FROM u) x ON b AND n < 40"), ["1 1.0", "1 2.0", "1 3.0", "1 4.0", "2 NULL", "3 NULL", "4 NULL", "5 NULL"]);
+    // The condition of a later join sees the NULLs, that of a WHERE as well.
+    let q = "SELECT a.id, b.w, c.p FROM t a LEFT JOIN u b ON a.id = b.id LEFT JOIN m c ON c.id = b.w";
+    assert_eq!(rows(q), ["1 1.0 10.50", "2 NULL NULL", "3 2.0 -0.05", "3 3.0 10.50", "4 NULL NULL", "5 NULL NULL"]);
+    assert_eq!(rows("SELECT a.id, c.id FROM t a LEFT JOIN u b ON a.id = b.id JOIN m c ON c.id = b.w"), ["1 1", "3 2", "3 3"]);
+    assert_eq!(rows("SELECT a.id, b.w, c.id FROM t a LEFT JOIN u b ON a.id = b.id, m c WHERE c.id = a.id AND b.g IS NULL"), ["2 NULL 2"]);
+    assert_eq!(rows("SELECT u.g, count(*), count(u.id), count(DISTINCT t.id) FROM t LEFT JOIN u ON t.id = u.id GROUP BY u.g"), ["NULL 3 0 3", "a 1 1 1", "c 1 1 1", "d 1 1 1"]);
+}
+
+#[test]
 fn new_names_for_columns() {
     assert_eq!(rows("SELECT c, a, s.n FROM t AS s(a, c) WHERE a = 1"), ["a 1 10"]);
     assert_eq!(names("SELECT * FROM (SELECT id, count(*) FROM t GROUP BY id) q (k, n)"), ["k", "n"]);

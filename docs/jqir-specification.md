@@ -15,8 +15,14 @@ A relation is an unordered bag of rows with uniquely named, typed columns. Only
 | Project | `(project (("name" EXPR) ...) NODE)` |
 | Aggregate | `(aggregate (keys ("k" EXPR) ...) (aggs ("s" sum EXPR) ("n" count)) NODE)` |
 | Join | `(join ((LEFT RIGHT) ...) NODE NODE)`: inner equi-join, left columns first |
+| Other joins | `(left-join ((LEFT RIGHT) ...) CONDITION NODE NODE)`, and the same with `semi-join` and `anti-join` |
 | Sort | `(sort ((0 desc nulls-last) ...) NODE)` |
 | Limit | `(limit 10 (sort ...))`, or `(limit 10 5 (sort ...))` to skip 5 rows first: only directly above a sort |
+
+A left join adds the left rows without a match, with NULL in the right columns. A semi join yields the
+left rows with a match, once each, and an anti join those without; both have only the left columns. The
+condition may be left out. It refers to the left and then the right columns and is evaluated for all pairs
+with equal keys, so an error in it counts even if another pair matches.
 
 Sort ties are broken by all columns in ascending order, NULL last. `limit` therefore
 returns the same rows whatever the physical order.

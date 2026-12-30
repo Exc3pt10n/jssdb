@@ -10,7 +10,7 @@ mod validate;
 pub use binary::{decode, encode};
 pub use text::{parse, print};
 pub use textfn::{Like, MAX_REGEXES, Replace, Slots, TextFn};
-pub use validate::{ValidatedPlan, expr_field, node_schema, validate};
+pub use validate::{ValidatedPlan, expr_field, node_schema, node_width, validate};
 
 use jssdb_types::{DataType, Schema, Value};
 
@@ -38,9 +38,11 @@ pub enum Node {
     Filter { predicate: Expr, input: Box<Node> },
     Project { exprs: Vec<(String, Expr)>, input: Box<Node> },
     Aggregate { keys: Vec<(String, Expr)>, aggs: Vec<Aggregate>, input: Box<Node> },
-    /// Inner equi-join. Output is the left columns, then the right columns.
-    /// Keys compare with `eq` semantics, so NULL keys never match.
-    Join { on: Vec<(usize, usize)>, left: Box<Node>, right: Box<Node> },
+    /// Two rows match if all key pairs are equal and the condition holds. Keys compare with
+    /// `eq` semantics, so NULL keys never match. The condition refers to the left columns
+    /// and then the right ones, and is evaluated for all rows with equal keys. An inner
+    /// join has none, since a filter above does the same.
+    Join { kind: JoinKind, on: Vec<(usize, usize)>, condition: Option<Expr>, left: Box<Node>, right: Box<Node> },
     Sort { keys: Vec<SortKey>, input: Box<Node> },
     /// Drop `skip` rows, then keep `count`. Only valid directly above `Sort`;
     /// otherwise the result is not determined.
@@ -84,10 +86,10 @@ pub enum Expr {
 }
 
 macro_rules! named_enum {
-    ($(#[$m:meta])* $name:ident { $($v:ident = $s:literal),+ $(,)? }) => {
+    ($(#[$m:meta])* $name:ident { $($(#[$n:meta])* $v:ident = $s:literal),+ $(,)? }) => {
         $(#[$m])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum $name { $($v),+ }
+        pub enum $name { $($(#[$n])* $v),+ }
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$v),+];
             pub fn name(self) -> &'static str { match self { $($name::$v => $s),+ } }
@@ -98,6 +100,19 @@ macro_rules! named_enum {
     };
 }
 
+named_enum!(
+    /// Which rows a join yields.
+    JoinKind {
+        /// Every matching pair: the left columns, then the right ones.
+        Inner = "join",
+        /// These, and left rows without a match with NULL in all right columns.
+        Left = "left-join",
+        /// Left rows with a match, once each and without right columns.
+        Semi = "semi-join",
+        /// Left rows without a match.
+        Anti = "anti-join",
+    }
+);
 named_enum!(ArithOp { Add = "add", Sub = "sub", Mul = "mul", Div = "div" });
 named_enum!(CmpOp { Eq = "eq", Ne = "ne", Lt = "lt", Le = "le", Gt = "gt", Ge = "ge" });
 named_enum!(DatePart { Year = "year", Month = "month", Day = "day" });
@@ -176,7 +191,10 @@ pub mod build {
             Node::Aggregate { keys, aggs, input: self.into() }
         }
         pub fn join(self, right: Node, on: &[(usize, usize)]) -> Node {
-            Node::Join { on: on.to_vec(), left: self.into(), right: right.into() }
+            self.join_as(JoinKind::Inner, right, on, None)
+        }
+        pub fn join_as(self, kind: JoinKind, right: Node, on: &[(usize, usize)], condition: Option<Expr>) -> Node {
+            Node::Join { kind, on: on.to_vec(), condition, left: self.into(), right: right.into() }
         }
         pub fn sort(self, keys: Vec<SortKey>) -> Node {
             Node::Sort { keys, input: self.into() }
