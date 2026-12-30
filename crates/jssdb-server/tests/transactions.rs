@@ -175,6 +175,110 @@ fn if_storing_fails_nobody_sees_the_transaction() {
     assert_error(&c.sql("COMMIT"), "read-only nothing was changed");
 }
 
+/// An ETL run exchanges a table, fills one that stays and drops one, and nobody sees a part of that.
+#[test]
+fn tables_are_created_replaced_and_dropped_in_a_transaction() {
+    let disk = disk();
+    let s = start(&disk, Options::default());
+    let (mut a, mut b) = (Client::new(&s), Client::new(&s));
+    let before = "1=100 2=100 3=100 4=100";
+    for end in ["ROLLBACK", "COMMIT"] {
+        ok(&mut a, &[
+            ("BEGIN", "0 begun"),
+            ("INSERT INTO t VALUES (5, 1, NULL)", "1 inserted"),
+            // Reads the row that was only just inserted.
+            ("CREATE TABLE stage AS SELECT k, v * 2 AS v FROM t WHERE k >= 4", "2 created"),
+            ("UPDATE stage SET v = v + 1 WHERE k = 5", "1 updated"),
+            ("INSERT INTO stage VALUES (6, 6), (7, 7)", "2 inserted"),
+            ("DELETE FROM stage WHERE k = 7", "1 deleted"),
+            ("CREATE OR REPLACE TABLE big AS SELECT v AS other FROM stage", "3 replaced"),
+            ("CREATE TABLE gone (x BIGINT)", "0 created"),
+            ("DROP TABLE gone", "0 dropped"),
+            ("DROP TABLE IF EXISTS gone", "0 unchanged"),
+        ]);
+        assert_eq!(rows(&mut a, "SELECT k, v FROM stage ORDER BY k"), "4=200 5=3 6=6");
+        assert_eq!(rows(&mut a, "SELECT sum(other) AS n FROM big"), "209");
+        assert_eq!(rows(&mut a, ALL), format!("{before} 5=1"));
+        assert_eq!((rows(&mut b, ALL), rows(&mut b, "SELECT count(i) AS n FROM big")), (before.into(), "200000".into()));
+        assert_error(&b.sql("SELECT * FROM stage"), "sql");
+        ok(&mut a, &[(end, if end == "COMMIT" { "10 committed" } else { "0 rolled back" })]);
+    }
+    let check = |s: &ServerHandle| {
+        let mut c = Client::new(s);
+        assert_eq!(rows(&mut c, "SELECT k, v FROM stage ORDER BY k"), "4=200 5=3 6=6");
+        assert_eq!(rows(&mut c, "SELECT sum(other) AS n FROM big"), "209");
+        assert_eq!(rows(&mut c, ALL), format!("{before} 5=1"));
+        assert_error(&c.sql("SELECT * FROM gone"), "sql");
+    };
+    check(&s);
+    s.shutdown();
+    let s = start(&disk, Options::default());
+    check(&s);
+
+    let (mut a, mut b) = (Client::new(&s), Client::new(&s));
+    // Only creating and dropping again stores nothing.
+    let files = disk.files.lock().unwrap().clone();
+    ok(&mut a, &[("BEGIN", "0 begun"), ("CREATE TABLE x (a BIGINT)", "0 created"), ("DROP TABLE x", "0 dropped"), ("COMMIT", "0 committed")]);
+    ok(&mut a, &[("BEGIN READ ONLY", "0 begun")]);
+    assert_error(&a.sql("DROP TABLE t"), "read-only");
+    ok(&mut a, &[("ROLLBACK", "0 rolled back"), ("BEGIN", "0 begun")]);
+    assert_error(&a.sql("CREATE TABLE t (a BIGINT)"), "sql");
+    assert_error(&a.sql("DROP TABLE t"), "aborted");
+    ok(&mut a, &[("ROLLBACK", "0 rolled back")]);
+    assert!(*disk.files.lock().unwrap() == files);
+
+    // Whatever others did to a table that was replaced or dropped is a conflict, but not what they only tried.
+    for (mine, others, fits) in [
+        ("CREATE OR REPLACE TABLE stage AS SELECT * FROM stage", "INSERT INTO stage VALUES (9, 9)", false),
+        ("DROP TABLE stage", "UPDATE stage SET v = 0 WHERE k = 4", false),
+        ("CREATE TABLE new (a BIGINT)", "CREATE TABLE new (b BIGINT)", false),
+        ("CREATE OR REPLACE TABLE stage AS SELECT * FROM stage", "DELETE FROM stage WHERE k = 1000", true),
+        ("CREATE OR REPLACE TABLE stage AS SELECT * FROM stage", "INSERT INTO t VALUES (10, 1, NULL)", true),
+    ] {
+        ok(&mut a, &[("BEGIN", "0 begun")]);
+        assert!(a.sql(mine)[0].starts_with("DONE"), "{mine}");
+        assert!(b.sql(others)[0].starts_with("DONE"), "{others}");
+        let r = a.sql("COMMIT");
+        assert!(r[0].starts_with(if fits { "DONE" } else { "ERROR conflict" }), "{mine}, {others}: {r:?}");
+    }
+    assert_eq!(rows(&mut b, "SELECT k, v FROM stage ORDER BY k"), "4=0 5=3 6=6 9=9");
+}
+
+/// Two tables that are always replaced together fit together for every reader.
+#[test]
+fn readers_see_all_replaced_tables_or_none() {
+    let disk = disk();
+    let s = start(&disk, Options::default());
+    let writing = AtomicBool::new(true);
+    let replace = |c: &mut Client, i: usize| {
+        let fill = |t: &str| format!("CREATE OR REPLACE TABLE {t} AS SELECT i, {i} AS v FROM big WHERE i < 100");
+        let count = format!("INSERT INTO t VALUES (-1, {i}, NULL)");
+        ok(c, &[("BEGIN", "0 begun"), (&fill("x"), if i == 0 { "100 created" } else { "100 replaced" })]);
+        ok(c, &[(&fill("y"), if i == 0 { "100 created" } else { "100 replaced" }), (&count, "1 inserted"), ("COMMIT", "201 committed")]);
+    };
+    replace(&mut Client::new(&s), 0);
+    let q = "SELECT count(*) AS n, min(x.v - y.v) AS a, max(x.v - y.v) AS b, max(x.v) AS v FROM x JOIN y ON x.i = y.i";
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut c = Client::new(&s);
+                while writing.load(Ordering::Relaxed) {
+                    let r = rows(&mut c, q);
+                    assert!(r.starts_with("100=0=0="), "{r}");
+                }
+            });
+        }
+        let mut c = Client::new(&s);
+        (1..60).for_each(|i| replace(&mut c, i));
+        writing.store(false, Ordering::Relaxed);
+    });
+    s.shutdown();
+    let s = start(&disk, Options::default());
+    let mut c = Client::new(&s);
+    assert_eq!(rows(&mut c, q), "100=0=0=59");
+    assert_eq!(rows(&mut c, "SELECT count(*) AS n, max(v) AS v FROM t WHERE k = -1"), "60=59");
+}
+
 /// Repeat a transaction until it does not conflict.
 fn retry(c: &mut Client, conflicts: &AtomicUsize, statements: &[String]) {
     let end = Instant::now() + SOON;
@@ -251,6 +355,10 @@ struct Expected {
     begun: Model,
     now: Model,
     changed: BTreeSet<u64>,
+    /// How often the table had been changed and replaced when it began.
+    at: (usize, usize),
+    wrote: bool,
+    replaced: bool,
 }
 
 fn next(s: &mut u64, n: u64) -> u64 {
@@ -269,6 +377,7 @@ fn random_transactions_match_a_model() {
         let mut clients: Vec<_> = (0..4).map(|_| (Client::new(&s), None::<Expected>)).collect();
         let mut current: Model = (1..=4).map(|k| (k, (100, 0))).collect();
         let (mut key, mut stamp) = (10, 0);
+        let (mut changes, mut replacements) = (0, 0);
         for step in 0..150 {
             let context = format!("seed {seed} step {step}");
             let (c, open) = &mut clients[next(r, 4) as usize];
@@ -277,7 +386,7 @@ fn random_transactions_match_a_model() {
                 (0..3, false) => {
                     ok(c, &[("BEGIN", "0 begun")]);
                     assert_eq!(rows(c, ALL), show(&current), "{context}");
-                    *open = Some(Expected { begun: current.clone(), now: current.clone(), changed: BTreeSet::new() });
+                    *open = Some(Expected { begun: current.clone(), now: current.clone(), changed: BTreeSet::new(), at: (changes, replacements), wrote: false, replaced: false });
                     continue;
                 }
                 (0, true) => {
@@ -288,8 +397,13 @@ fn random_transactions_match_a_model() {
                     let e = open.take().unwrap();
                     let same = |k: &u64| current.get(k).map(|r| r.1) == e.begun.get(k).map(|r| r.1);
                     let answer = c.sql("COMMIT");
-                    if e.changed.iter().all(same) {
+                    let fits = if e.replaced { e.at.0 == changes } else { !e.wrote || e.at.1 == replacements };
+                    if fits && e.changed.iter().all(same) {
                         assert!(answer[0].ends_with(" committed"), "{context}: {answer:?}");
+                        if e.replaced || !e.changed.is_empty() || e.now.keys().any(|k| !e.begun.contains_key(k)) {
+                            changes += 1;
+                        }
+                        replacements += usize::from(e.replaced);
                         for k in e.begun.keys().chain(e.now.keys()) {
                             match e.now.get(k) {
                                 None => {
@@ -308,12 +422,26 @@ fn random_transactions_match_a_model() {
                     }
                 }
                 (what, _) => {
-                    let (begun, now) = match open {
-                        Some(e) => (Some((&e.begun, &mut e.changed)), &mut e.now),
-                        None => (None, &mut current),
+                    let replaces = what == 6 && next(r, 3) == 0;
+                    let (begun, now, wrote) = match open {
+                        Some(e) => {
+                            e.replaced |= replaces;
+                            (Some((&e.begun, &mut e.changed)), &mut e.now, &mut e.wrote)
+                        }
+                        None => {
+                            replacements += usize::from(replaces);
+                            (None, &mut current, &mut false)
+                        }
                     };
                     stamp += 1;
-                    if what < 6 {
+                    let mut hits = true;
+                    if replaces {
+                        let without = next(r, key);
+                        now.remove(&without);
+                        now.values_mut().for_each(|row| *row = (row.0 + 1, stamp));
+                        let q = format!("CREATE OR REPLACE TABLE t AS SELECT k, v + 1 AS v, s FROM t WHERE k <> {without}");
+                        ok(c, &[(&q, &format!("{} replaced", now.len()))]);
+                    } else if what < 6 {
                         let n = 1 + next(r, 3);
                         let new: Vec<_> = (key..key + n).map(|k| format!("({k}, {step}, NULL)")).collect();
                         ok(c, &[(&format!("INSERT INTO t VALUES {}", new.join(", ")), &format!("{n} inserted"))]);
@@ -332,9 +460,14 @@ fn random_transactions_match_a_model() {
                             ok(c, &[(&format!("DELETE FROM t {of}"), &format!("{} deleted", hit.len()))]);
                             now.retain(|k, _| !hit.contains(k));
                         }
+                        hits = !hit.is_empty();
                         if let Some((begun, changed)) = begun {
                             changed.extend(hit.iter().filter(|k| begun.contains_key(k)));
                         }
+                    }
+                    *wrote |= hits;
+                    if open.is_none() {
+                        changes += usize::from(hits);
                     }
                 }
             }

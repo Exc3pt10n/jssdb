@@ -65,6 +65,11 @@ impl Define {
         matches!(self.action, Plan::Drop { .. })
     }
 
+    /// Whether the new content depends on what is in the table `name`.
+    pub fn reads(&self, name: &str) -> bool {
+        matches!(&self.action, Plan::Query(_, q) if q.plan.tables.iter().any(|(t, _)| t == name))
+    }
+
     /// Compute the new content of the table. `run` executes a plan on a database and returns the rows
     /// of the result in their order. Fails if the statement no longer fits the tables of `db`.
     ///

@@ -186,7 +186,7 @@ pub(crate) fn copy(from: &dyn Dir, to: impl FnOnce() -> Result<Box<dyn Dir>>) ->
             _ => copy_file(from, &*to, &t.file).map_err(|e| within(&t.file, e))?,
         }
     }
-    Log::create(&*to, &log_file(manifest.log), manifest.log, &entries)?;
+    Log::create(&*to, &log_file(manifest.log), manifest.log, entries.iter().map(|k| &*k.payload))?;
     to.sync()?;
     // Until here the new directory is refused as one without a manifest.
     manifest.commit(&*to)?;
