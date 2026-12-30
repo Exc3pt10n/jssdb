@@ -172,6 +172,8 @@ pub struct Planning {
     pub measure: (String, usize),
     /// Those that can be written. `ist` always exists and never can.
     pub versions: Vec<(String, usize)>,
+    /// Versions that hold only what differs from another one, which stands before them.
+    pub scenarios: Vec<(String, String)>,
     pub line: usize,
 }
 
@@ -221,6 +223,25 @@ pub struct Schedule {
 
 /// Columns of the table that keeps what was planned, besides the `Merkmale`.
 pub struct Journal;
+
+impl Planning {
+    /// Everything that one can write to.
+    pub fn writable(&self) -> impl Iterator<Item = &str> {
+        self.versions.iter().map(|(v, _)| v.as_str()).chain(self.scenarios.iter().map(|(s, _)| s.as_str()))
+    }
+
+    /// The versions whose differences add up to this one.
+    pub fn layers<'a>(&'a self, version: &'a str) -> Vec<&'a str> {
+        let mut out = vec![version];
+        // A base always stands before what builds on it.
+        for (name, base) in self.scenarios.iter().rev() {
+            if out.last() == Some(&name.as_str()) {
+                out.push(base);
+            }
+        }
+        out
+    }
+}
 
 impl Journal {
     pub const VERSION: &str = "version";
@@ -319,6 +340,26 @@ impl Reader<'_> {
             self.problem(self.line, format!("die Angabe '{key}' fehlt"));
         }
         self.text(key)
+    }
+
+    /// `szenarien: {optimistisch: plan}`. Each one names a version or a scenario above it.
+    fn scenarios(&mut self, versions: &[(String, usize)]) -> Vec<(String, String)> {
+        let Some(node) = self.get("szenarien") else { return Vec::new() };
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, "'szenarien' muss so aussehen: {optimistisch: plan}");
+            return Vec::new();
+        };
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (name, node) in entries {
+            let known = |n: &str| versions.iter().any(|(v, _)| v == n) || out.iter().any(|(s, _)| s == n);
+            match node.value {
+                _ if name == "ist" || known(&name) => self.problem(node.line, format!("die Version '{name}' gibt es schon")),
+                _ if !is_name(&name) => self.problem(node.line, name_rule(&name)),
+                Value::Text(base) if known(&base) => out.push((name, base)),
+                _ => self.problem(node.line, format!("'{name}' braucht eine Version, auf der es aufbaut: eine aus 'versionen' oder ein Szenario darüber")),
+            }
+        }
+        out
     }
 
     /// A list of different texts, or a single text. Empty if missing.
@@ -513,7 +554,7 @@ impl Project {
             Some(Report { view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
-            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen"]);
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
                 if v == "ist" {
@@ -522,8 +563,9 @@ impl Project {
                     r.problem(*line, name_rule(v));
                 }
             }
+            let scenarios = r.scenarios(&versions);
             let (view, measure) = (r.required("basis"), r.required("kennzahl"));
-            Some(Planning { view: view?, traits, measure: measure?, versions, line: r.line })
+            Some(Planning { view: view?, traits, measure: measure?, versions, scenarios, line: r.line })
         })?;
         p.roles = each(root, ROLES, &mut problems, |r| {
             r.only(&["rolle", "berichte", "planungen", "werte", "laden"]);

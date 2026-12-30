@@ -135,7 +135,7 @@ async function open() {
   } else {
     const planning = app.planungen.find((p) => p.name === name);
     if (!planning) throw new Error(`Die Planung '${name}' gibt es nicht.`);
-    const at = { name, version: version || planning.versionen[0], versions: planning.versionen, copy: planning.uebernehmen };
+    const at = { name, version: version || planning.versionen[0], versions: planning.versionen, scenarios: planning.szenarien, copy: planning.uebernehmen };
     const data = await ask("/api/planung", { name, version: at.version });
     if (mine === turn) showMask(at, data);
   }
@@ -183,7 +183,7 @@ function showMask(at, m) {
   const again = () => attempt(async () => showMask(at, await ask("/api/planung", { name: at.name, version: at.version })));
   $("hinweis").textContent = `${m.kennzahl}. Im Feld steht der Plan, darunter das Ist. Eine neue Summe wird auf die Werte verteilt.`;
 
-  const version = el("select", {}, ...at.versions.map((v) => el("option", { value: v, textContent: v, selected: v === at.version })));
+  const version = el("select", {}, ...at.versions.map((v) => el("option", { value: v, textContent: at.scenarios[v] ? `${v} (baut auf ${at.scenarios[v]} auf)` : v, selected: v === at.version })));
   version.addEventListener("change", () => { location.hash = address("planung", at.name, version.value); });
   const adder = (label, names, add) => {
     const fields = names.map((n) => el("input", { required: true, placeholder: n, ariaLabel: n }));

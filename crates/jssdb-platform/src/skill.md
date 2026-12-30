@@ -157,6 +157,8 @@ basis: absatz_sicht
 merkmale: [produkt, monat]
 kennzahl: menge
 versionen: [plan, forecast]
+szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
+  optimistisch: plan
 ```
 
 **Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. Er wirkt nur, solange `jssdb app starten .` läuft.

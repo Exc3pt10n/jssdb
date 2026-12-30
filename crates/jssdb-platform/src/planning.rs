@@ -83,7 +83,7 @@ impl From<String> for Refused {
 
 pub fn planning<'a>(p: &'a Project, name: &str, version: &str) -> Result<&'a Planning, String> {
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
-    if !plan.versions.iter().any(|(v, _)| v == version) {
+    if !plan.writable().any(|v| v == version) {
         return Err(format!("die Planung '{name}' hat keine Version '{version}', in die man schreiben kann"));
     }
     Ok(plan)
@@ -109,7 +109,8 @@ fn planned(name: &str, plan: &Planning, version: &str, db: &Database) -> Result<
         return Err("für diese Planung gibt es noch keine Daten. Zuerst: jssdb app ausfuehren".into());
     }
     // Names of versions contain nothing to escape.
-    let from = format!("{} WHERE {} = '{version}'", ident(&table), ident(Journal::VERSION));
+    let layers: Vec<_> = plan.layers(version).iter().map(|v| format!("'{v}'")).collect();
+    let from = format!("{} WHERE {} IN ({})", ident(&table), ident(Journal::VERSION), layers.join(", "));
     sums(plan, Journal::DIFFERENCE, &from, db)
 }
 

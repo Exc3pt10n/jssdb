@@ -355,6 +355,35 @@ fn sums_are_spread_over_the_cells_below() {
 }
 
 #[test]
+fn scenarios_build_on_versions() {
+    let f = with_roles();
+    f.change("p/planungen/plan.yaml", "versionen: [plan]\n", "versionen: [plan, forecast]\nszenarien: {gut: plan, sehr_gut: gut}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "plan", store.database()).unwrap();
+    let mut put = |version, seen, new| {
+        let e = Entry { planning: "plan", version, key: vec![Some("A".into()), Some("1".into())], seen, new, user: "x" };
+        enter(&p, &e, &Reach::All, &mut store).unwrap();
+        ["plan", "forecast", "gut", "sehr_gut"].map(|v| mask(&p, "plan", v, &ist, &Reach::All, store.database()).unwrap().totals.1.plan)
+    };
+    assert_eq!(put("plan", "", "100"), [Some(100), None, Some(100), Some(100)]);
+    assert_eq!(put("gut", "100", "120"), [Some(100), None, Some(120), Some(120)]);
+    assert_eq!(put("sehr_gut", "120", "150"), [Some(100), None, Some(120), Some(150)]);
+    // What changes below comes through.
+    assert_eq!(put("plan", "100", "90"), [Some(90), None, Some(110), Some(140)]);
+    assert_eq!(put("forecast", "", "1"), [Some(90), Some(1), Some(110), Some(140)]);
+    drop(store);
+    assert_eq!(f.query("SELECT version, differenz FROM plan_journal ORDER BY zeit"), ["plan|100", "gut|20", "sehr_gut|30", "plan|-10", "forecast|1"]);
+    for (wrong, message) in [("{a: b, b: plan}", "braucht eine Version"), ("{plan: forecast}", "gibt es schon"), ("{ist: plan}", "gibt es schon"), ("{a: a}", "braucht eine Version"), ("[a]", "muss so aussehen")] {
+        f.change("p/planungen/plan.yaml", "{gut: plan, sehr_gut: gut}", wrong);
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains("plan.yaml:6") && e.contains(message), "{e}");
+        f.change("p/planungen/plan.yaml", wrong, "{gut: plan, sehr_gut: gut}");
+    }
+}
+
+#[test]
 fn the_browser_is_served_and_other_pages_are_not() {
     let f = sales();
     f.ok(&["ausfuehren", "@p"]);
@@ -375,7 +404,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let ours = format!("{host}Origin: http://{addr}\r\nX-JSSDB: 1\r\n");
     let mask = "/api/planung?name=absatz_planung&version=plan";
     assert!(ask("GET", "/", &host, "").contains("<html lang=\"de\">"));
-    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","versionen":["plan"],"uebernehmen":true}"#));
+    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","versionen":["plan"],"szenarien":{},"uebernehmen":true}"#));
     let report = ask("GET", "/api/bericht?name=absatz_bericht", &host, "");
     assert!(report.contains(r#""110""#), "{report}");
     assert!(ask("POST", "/api/uebernehmen", &ours, "name=absatz_planung&version=plan").contains("200 OK"));

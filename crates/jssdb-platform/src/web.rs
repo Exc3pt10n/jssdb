@@ -517,9 +517,10 @@ fn overview(p: &Project, person: &Person, backup: &str, db: &Database) -> String
     let root = p.root.canonicalize().unwrap_or_else(|_| p.root.clone());
     let name = root.file_name().map_or("JSSDB".into(), |n| n.to_string_lossy());
     let planning = |(n, plan): (&String, &crate::model::Planning)| {
-        let versions = list(plan.versions.iter().map(|(v, _)| text(v)));
+        let versions = list(plan.writable().map(text));
+        let scenarios: Vec<_> = plan.scenarios.iter().map(|(s, base)| format!("{}:{}", text(s), text(base))).collect();
         let all = rights.planning(p, n) == Reach::All;
-        format!("{{\"name\":{},\"versionen\":{versions},\"uebernehmen\":{all}}}", text(n))
+        format!("{{\"name\":{},\"versionen\":{versions},\"szenarien\":{{{}}},\"uebernehmen\":{all}}}", text(n), scenarios.join(","))
     };
     format!(
         "{{\"name\":{},\"nutzer\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"berichte\":{},\"planungen\":{}}}",
