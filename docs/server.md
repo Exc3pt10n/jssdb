@@ -214,6 +214,10 @@ cannot be stopped.
 queries, whose clients get `ERROR shutdown`, and returns when all are closed. Answers that are
 already being sent are completed.
 
+## Clients of PostgreSQL
+
+`jssdb serve --postgres PORT` opens a second port for [psql and drivers](postgres.md).
+
 ## Known limits
 
 - A [checkpoint](#checkpoints) makes writes wait, and nobody can ask for one while the server runs. Until the log is large enough for

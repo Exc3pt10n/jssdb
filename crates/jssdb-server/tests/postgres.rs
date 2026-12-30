@@ -1,0 +1,532 @@
+//! The PostgreSQL protocol, spoken byte by byte. Real clients were tried by hand, see docs/postgres.md.
+mod common;
+
+use jssdb_execution::{Backend, VectorOptions, execute_with};
+use jssdb_persist::Store;
+use jssdb_server::{Options, Runner, ServerHandle, Writes, serve, serve_writes};
+use jssdb_storage::{Database, load_csv};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const SOON: Duration = Duration::from_secs(20);
+const T: &str = "k:i64,s:utf8?,x:f64?,\"p:decimal(15,2)?\",d:date?,b:bool?\n\
+    1,a,0.5,10.50,2020-02-29,true\n2,\"b\tc\",,-0.05,1969-12-31,false\n3,,1e300,,,\n";
+
+struct Server {
+    handle: Option<ServerHandle>,
+    addr: SocketAddr,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Closes the store, which keeps files open.
+        self.handle.take();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn listener() -> TcpListener {
+    TcpListener::bind(("127.0.0.1", 0)).unwrap()
+}
+
+/// With a table `t` that can be changed.
+fn start(name: &str, options: Options) -> Server {
+    let dir = std::env::temp_dir().join(format!("jssdb-postgres-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = Store::open(&dir).unwrap();
+    store.create_table("t", load_csv(T).unwrap()).unwrap();
+    let run = || -> Runner {
+        Box::new(move |p, db, _, cancel| {
+            execute_with(p, db, Backend::Vectorized(VectorOptions::default().with_threads(1)), options.limits, cancel)
+        })
+    };
+    let writes = Writes {
+        store,
+        run: run(),
+        changed: Box::new(|_, _, _| {}),
+        checkpoint_at: None,
+        checkpoint_failed: Box::new(|_| {}),
+    };
+    let mut handle = serve_writes(listener(), writes, options, run()).unwrap();
+    let addr = handle.serve_postgres(listener()).unwrap();
+    Server { handle: Some(handle), addr, dir }
+}
+
+fn message(kind: u8, body: &[&[u8]]) -> Vec<u8> {
+    let body = body.concat();
+    [&[kind][..], &(body.len() as u32 + 4).to_be_bytes(), &body].concat()
+}
+
+fn start_message(version: i32, fields: &[&str]) -> Vec<u8> {
+    let mut body = version.to_be_bytes().to_vec();
+    for f in fields {
+        body.extend(f.as_bytes());
+        body.push(0);
+    }
+    body.push(0);
+    [&(body.len() as u32 + 4).to_be_bytes()[..], &body].concat()
+}
+
+const V3: i32 = 3 << 16;
+
+struct Client {
+    stream: TcpStream,
+    /// The number and the secret for cancelling.
+    key: Vec<u8>,
+    start: Vec<String>,
+}
+
+impl Client {
+    fn raw(addr: SocketAddr) -> TcpStream {
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(SOON)).unwrap();
+        s
+    }
+
+    fn new(s: &Server) -> Client {
+        Client::with(s.addr, &["user", "me", "database", "wh"])
+    }
+
+    fn with(addr: SocketAddr, fields: &[&str]) -> Client {
+        let mut c = Client { stream: Client::raw(addr), key: vec![], start: vec![] };
+        c.send(&start_message(V3, fields));
+        c.start = c.answer();
+        c
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).unwrap();
+    }
+
+    /// The next message, or `None` at the end.
+    fn next(&mut self) -> Option<(u8, Vec<u8>)> {
+        let mut head = [0; 5];
+        match self.stream.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => return None,
+            Err(e) => panic!("{e}"),
+        }
+        let mut body = vec![0; u32::from_be_bytes(head[1..].try_into().unwrap()) as usize - 4];
+        self.stream.read_exact(&mut body).unwrap();
+        Some((head[0], body))
+    }
+
+    /// One line for each message up to ReadyForQuery, or to the end of the connection.
+    fn answer(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some((kind, body)) = self.next() {
+            let words = |b: &[u8]| b.split(|b| *b == 0).map(|s| String::from_utf8_lossy(s).into_owned()).collect::<Vec<_>>();
+            out.push(match kind {
+                b'Z' => {
+                    out.push(format!("ready {}", body[0] as char));
+                    return out;
+                }
+                b'K' => {
+                    self.key = body;
+                    continue;
+                }
+                b'D' => format!("row {}", values(&body)),
+                b'T' => format!("columns {}", columns(&body)),
+                b't' => format!("params {:?}", body[2..].chunks(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect::<Vec<_>>()),
+                b'C' => words(&body)[0].clone(),
+                b'S' => words(&body)[..2].join("="),
+                b'E' => {
+                    let w = words(&body);
+                    let of = |k: char| w.iter().find_map(|w| w.strip_prefix(k)).unwrap_or("-");
+                    format!("{} {} at {}: {}", of('S'), of('C'), of('P'), of('M'))
+                }
+                k => format!("{}{}", k as char, if body.is_empty() { String::new() } else { format!(" {body:?}") }),
+            });
+        }
+        out.push("closed".into());
+        out
+    }
+
+    fn sql(&mut self, sql: &str) -> Vec<String> {
+        self.send(&message(b'Q', &[sql.as_bytes(), &[0]]));
+        self.answer()
+    }
+
+    fn sync(&mut self) -> Vec<String> {
+        self.send(&message(b'S', &[]));
+        self.answer()
+    }
+}
+
+fn values(body: &[u8]) -> String {
+    let mut at = &body[2..];
+    let mut out = Vec::new();
+    while !at.is_empty() {
+        let len = i32::from_be_bytes(at[..4].try_into().unwrap());
+        at = &at[4..];
+        if len < 0 {
+            out.push("NULL".to_string());
+            continue;
+        }
+        let (v, rest) = at.split_at(len as usize);
+        let readable = v.iter().all(|b| *b >= b' ' || *b == b'\t');
+        out.push(if readable { String::from_utf8_lossy(v).into_owned() } else { format!("{v:?}") });
+        at = rest;
+    }
+    out.join("|")
+}
+
+fn columns(body: &[u8]) -> String {
+    let mut at = &body[2..];
+    let mut out = Vec::new();
+    while !at.is_empty() {
+        let end = at.iter().position(|b| *b == 0).unwrap();
+        let oid = u32::from_be_bytes(at[end + 7..end + 11].try_into().unwrap());
+        out.push(format!("{}:{oid}{}", String::from_utf8_lossy(&at[..end]), if at[end + 18] == 1 { "b" } else { "" }));
+        at = &at[end + 19..];
+    }
+    out.join(" ")
+}
+
+fn parse(name: &str, sql: &str, types: &[u32]) -> Vec<u8> {
+    let types: Vec<u8> = types.iter().flat_map(|t| t.to_be_bytes()).collect();
+    message(b'P', &[name.as_bytes(), &[0], sql.as_bytes(), &[0], &(types.len() as u16 / 4).to_be_bytes(), &types])
+}
+
+/// Parameters as text, and all columns in one format.
+fn bind(portal: &str, name: &str, params: &[Option<&str>], binary: bool) -> Vec<u8> {
+    let mut body = [portal.as_bytes(), &[0], name.as_bytes(), &[0], &[0, 0], &(params.len() as u16).to_be_bytes()].concat();
+    for p in params {
+        body.extend(p.map_or(-1, |p| p.len() as i32).to_be_bytes());
+        body.extend(p.unwrap_or_default().as_bytes());
+    }
+    body.extend([0, 1, 0, binary.into()]);
+    message(b'B', &[&body])
+}
+
+fn describe(kind: u8, name: &str) -> Vec<u8> {
+    message(b'D', &[&[kind], name.as_bytes(), &[0]])
+}
+
+fn execute(portal: &str, max: i32) -> Vec<u8> {
+    message(b'E', &[portal.as_bytes(), &[0], &max.to_be_bytes()])
+}
+
+/// Everything for one statement but the Sync.
+fn whole(sql: &str, params: &[Option<&str>]) -> Vec<u8> {
+    [parse("", sql, &[]), bind("", "", params, false), execute("", 0)].concat()
+}
+
+#[test]
+fn start_and_simple_statements() {
+    let s = start("simple", Options::default());
+    let mut c = Client::with(s.addr, &["user", "me", "application_name", "my app", "client_encoding", "'utf-8'", "nonsense", "1", "options", "-c statement_timeout=5s"]);
+    // Authentication is over at once.
+    assert_eq!(c.start[0], "R [0, 0, 0, 0]");
+    for want in ["server_version=15.0 (JSSDB 0.1.0)", "client_encoding=UTF8", "application_name=my app", "TimeZone=UTC", "default_transaction_read_only=off"] {
+        assert!(c.start.iter().any(|l| l == want), "{want}\n{:?}", c.start);
+    }
+    assert_eq!(c.start.last().unwrap(), "ready I");
+    let all = ["columns k:20 s:25 x:701 p:1700 d:1082 b:16", "row 1|a|0.5|10.50|2020-02-29|t", "row 2|b\tc|NULL|-0.05|1969-12-31|f",
+        "row 3|NULL|1e300|NULL|NULL|NULL", "SELECT 3", "ready I"];
+    assert_eq!(c.sql("SELECT * FROM t ORDER BY k"), all);
+    // The name of the database is not checked.
+    assert_eq!(c.sql("SELECT 1, current_database(), current_user"), ["columns ?column?:20 current_database:25 current_user:25", "row 1|me|me", "SELECT 1", "ready I"]);
+    assert_eq!(c.sql(""), ["I", "ready I"]);
+    assert_eq!(c.sql("SELECT 1; SELECT 'é;'; ;"), ["columns ?column?:20", "row 1", "SELECT 1", "columns ?column?:25", "row é;", "SELECT 1", "ready I"]);
+    // The position counts characters of the whole text.
+    assert_eq!(c.sql("SELECT 'é'; SELECT k, nope FROM t; SELECT 1")[3..], ["ERROR 42703 at 23: unknown column 'nope'", "ready I"]);
+    for (sql, state) in [("SELECT", "42601"), ("SELECT * FROM nope", "42P01"), ("SELECT 1/0", "22012"), ("SELECT foo(1)", "0A000"),
+        ("CREATE INDEX i ON t(k)", ""), ("SELECT 9223372036854775807 + k FROM t", "22003"), ("INSERT INTO t(k) VALUES (NULL)", "23502"),
+        ("SELECT E'\\'; DELETE FROM t; --'", "0A000"), ("SET nonsense = 1", "42704"), ("SELECT $1", "42000")] {
+        let r = c.sql(sql);
+        assert!(r.len() == 2 && r[0].starts_with(&format!("ERROR {state}")) && r[1] == "ready I", "{sql}\n{r:?}");
+    }
+    assert_eq!(c.sql("SHOW statement_timeout"), ["columns statement_timeout:25", "row 5s", "SHOW", "ready I"]);
+    assert_eq!(c.sql("SET TIME ZONE 'Europe/Berlin'"), ["TimeZone=Europe/Berlin", "SET", "ready I"]);
+    assert_eq!(c.sql("RESET timezone"), ["TimeZone=UTC", "RESET", "ready I"]);
+    assert_eq!(c.sql("SELECT * FROM t ORDER BY k"), all);
+    // The first protocol goes on beside it.
+    assert_eq!(common::Client::new(s.handle.as_ref().unwrap()).sql("SELECT count(*) AS n FROM t")[1], "ROW 3");
+    c.send(&message(b'X', &[]));
+    assert_eq!(c.answer(), ["closed"]);
+}
+
+#[test]
+fn prepared_statements() {
+    let s = start("prepared", Options::default());
+    let mut c = Client::new(&s);
+    c.send(&[parse("q", "SELECT k, p FROM t WHERE k <= $1 AND p > $2 ORDER BY k", &[23]), describe(b'S', "q")].concat());
+    assert_eq!(c.sync(), ["1", "params [23, 1700]", "columns k:20 p:1700", "ready I"]);
+    for (params, rows) in [([Some("2"), Some("-0.051")], 2), ([Some("2"), Some("0")], 1), ([None, Some("0")], 0)] {
+        c.send(&[bind("", "q", &params, false), describe(b'P', ""), execute("", 0)].concat());
+        let r = c.sync();
+        assert_eq!((&r[..2], r.len()), (&["2".to_string(), "columns k:20 p:1700".into()][..], 4 + rows), "{r:?}");
+    }
+    // In binary: an i64, and a decimal as 0 groups before the point, a negative sign, 2 places and the group 500.
+    c.send(&[bind("", "q", &[Some("2"), Some("-1")], true), execute("", 0)].concat());
+    assert_eq!(c.sync()[2], "row [0, 0, 0, 0, 0, 0, 0, 2]|[0, 1, 255, 255, 64, 0, 0, 2, 1, 244]");
+
+    // In portions. A portal lives until the transaction ends.
+    c.sql("BEGIN");
+    c.send(&[parse("", "SELECT k FROM t ORDER BY k", &[]), bind("p", "", &[], false), execute("p", 2)].concat());
+    assert_eq!(c.sync(), ["1", "2", "row 1", "row 2", "s", "ready T"]);
+    c.send(&[execute("p", 2), execute("p", 2)].concat());
+    assert_eq!(c.sync(), ["row 3", "SELECT 1", "SELECT 0", "ready T"]);
+    c.sql("COMMIT");
+    c.send(&execute("p", 2));
+    assert_eq!(c.sync(), ["ERROR 34000 at -: there is no portal \"p\"", "ready I"]);
+
+    // After an error everything up to the Sync is skipped.
+    c.send(&[parse("", "SELECT nope FROM t", &[]), whole("SELECT 1", &[]), message(b'Q', &[b"DELETE FROM t\0"])].concat());
+    assert_eq!(c.sync(), ["ERROR 42703 at 8: unknown column 'nope'", "ready I"]);
+    let error = |c: &mut Client, m: Vec<u8>, want: &str| {
+        c.send(&m);
+        let r = c.sync();
+        assert!(r[r.len() - 2].starts_with(&format!("ERROR {want}")) && r[r.len() - 1] == "ready I", "{want}\n{r:?}");
+    };
+    error(&mut c, parse("q", "SELECT 1", &[]), "42P05");
+    error(&mut c, parse("", "SELECT 1; SELECT 2", &[]), "42601");
+    error(&mut c, parse("", "SELECT k FROM t WHERE k = $1", &[1007]), "0A000");
+    error(&mut c, bind("", "nope", &[], false), "26000");
+    error(&mut c, bind("", "q", &[Some("1")], false), "08P01");
+    error(&mut c, bind("", "q", &[Some("x"), None], false), "22P02");
+    error(&mut c, message(b'B', &[b"\0q\0\0\x01"]), "08P01");
+    c.send(&[message(b'C', &[b"Sq\0"]), message(b'C', &[b"Sunknown\0"])].concat());
+    assert_eq!(c.sync(), ["3", "3", "ready I"]);
+    error(&mut c, bind("", "q", &[None, None], false), "26000");
+
+    c.send(&whole("", &[]));
+    assert_eq!(c.sync(), ["1", "2", "I", "ready I"]);
+    c.send(&[parse("i", "INSERT INTO t(k, s, d) VALUES ($1, $2, $3)", &[]), describe(b'S', "i")].concat());
+    assert_eq!(c.sync(), ["1", "params [20, 25, 1082]", "n", "ready I"]);
+    c.send(&[bind("", "i", &[Some("4"), Some("x'; DELETE FROM t; --"), Some("2024-01-01")], false), execute("", 0)].concat());
+    assert_eq!(c.sync(), ["2", "INSERT 0 1", "ready I"]);
+    assert_eq!(c.sql("SELECT s, d FROM t WHERE k = 4")[1], "row x'; DELETE FROM t; --|2024-01-01");
+}
+
+#[test]
+fn transactions() {
+    let s = start("transactions", Options::default());
+    let (mut a, mut b) = (Client::new(&s), Client::new(&s));
+    let count = |c: &mut Client| c.sql("SELECT count(*) FROM t")[1].clone();
+    assert_eq!(a.sql("BEGIN"), ["BEGIN", "ready T"]);
+    assert_eq!(a.sql("DELETE FROM t WHERE k = 1"), ["DELETE 1", "ready T"]);
+    assert_eq!((count(&mut a), count(&mut b)), ("row 2".into(), "row 3".into()));
+    assert_eq!(a.sql("SET LOCAL extra_float_digits = 3; COMMIT; SHOW extra_float_digits")[1..], ["COMMIT", "columns extra_float_digits:25", "row 1", "SHOW", "ready I"]);
+    assert_eq!(count(&mut b), "row 2");
+    // After an error only the end is accepted, and it takes everything back, settings too.
+    a.sql("BEGIN; SET timezone = 'Asia/Tokyo'; DELETE FROM t");
+    assert!(a.sql("SELECT 1/0").ends_with(&["ready E".into()]));
+    assert_eq!(a.sql("SELECT 1")[0][..11], *"ERROR 25P02");
+    a.send(&parse("", "SELECT 1", &[]));
+    assert_eq!(a.sync()[0][..11], *"ERROR 25P02");
+    assert_eq!(a.sql("COMMIT").iter().rev().take(2).collect::<Vec<_>>(), ["ready I", "ROLLBACK"]);
+    assert_eq!(a.sql("SHOW timezone")[1], "row UTC");
+    // Two that change the same row.
+    a.sql("BEGIN; UPDATE t SET s = 'a' WHERE k = 2");
+    assert_eq!(b.sql("UPDATE t SET s = 'b' WHERE k = 2"), ["UPDATE 1", "ready I"]);
+    let r = a.sql("COMMIT");
+    assert!(r[0].starts_with("ERROR 40001") && r[1] == "ready I", "{r:?}");
+
+    // Statements in one text are stored together or not at all.
+    let r = a.sql("INSERT INTO t(k) VALUES (10); INSERT INTO t(k) VALUES (NULL)");
+    assert!(r[0] == "INSERT 0 1" && r[1].starts_with("ERROR 23502") && r[2] == "ready I", "{r:?}");
+    assert_eq!(count(&mut b), "row 2");
+    assert_eq!(a.sql("INSERT INTO t(k) VALUES (10); SELECT count(*) FROM t; DELETE FROM t WHERE k = 10")[2], "row 3");
+    assert_eq!(count(&mut b), "row 2");
+    // So are those before a Sync.
+    a.send(&[whole("INSERT INTO t(k) VALUES ($1)", &[Some("11")]), whole("INSERT INTO t(k) VALUES ($1)", &[None])].concat());
+    let r = a.sync();
+    assert!(r[2] == "INSERT 0 1" && r[5].starts_with("ERROR 23502") && r[6] == "ready I", "{r:?}");
+    assert_eq!(count(&mut b), "row 2");
+    a.send(&[whole("INSERT INTO t(k) VALUES (11)", &[]), whole("INSERT INTO t(k) VALUES (12)", &[])].concat());
+    assert_eq!(a.sync(), ["1", "2", "INSERT 0 1", "1", "2", "INSERT 0 1", "ready I"]);
+    assert_eq!(count(&mut b), "row 4");
+    // BEGIN in the middle turns them into a transaction of the client.
+    a.sql("DELETE FROM t WHERE k = 11; BEGIN; DELETE FROM t WHERE k = 12");
+    assert_eq!(count(&mut b), "row 4");
+    // Whoever leaves takes it back.
+    drop(a);
+    assert_eq!(count(&mut b), "row 4");
+
+    b.sql("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+    for sql in ["DELETE FROM t", "BEGIN; DELETE FROM t"] {
+        let r = b.sql(sql);
+        assert!(r[r.len() - 2].starts_with("ERROR 25006"), "{r:?}");
+        b.sql("ROLLBACK");
+    }
+}
+
+/// Runs until it is stopped.
+fn endless(c: &mut Client) {
+    c.send(&message(b'Q', &[b"WITH a AS (SELECT k FROM t UNION ALL SELECT k FROM t UNION ALL SELECT k FROM t) \
+        SELECT count(*) FROM a a1, a a2, a a3, a a4, a a5, a a6, a a7, a a8, a a9, a b1, a b2, a b3\0"]));
+}
+
+#[test]
+fn stopping_a_statement() {
+    let options = Options { query_timeout: None, ..Options::default() };
+    let s = start("stopping", options);
+    let mut c = Client::new(&s);
+    let mut secret = c.key.clone();
+    let cancel = |key: &[u8]| {
+        let mut other = Client::raw(s.addr);
+        other.write_all(&[&16u32.to_be_bytes()[..], &80_877_102u32.to_be_bytes(), key].concat()).unwrap();
+        assert_eq!(other.read(&mut [0]).unwrap_or(0), 0);
+    };
+    endless(&mut c);
+    // A wrong secret does nothing.
+    secret[7] ^= 1;
+    cancel(&secret);
+    c.stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    assert!(c.stream.peek(&mut [0]).is_err(), "answered too early");
+    c.stream.set_read_timeout(Some(SOON)).unwrap();
+    cancel(&c.key.clone());
+    assert_eq!(c.answer()[0][..11], *"ERROR 57014");
+    // One that is not running anything is not disturbed.
+    cancel(&c.key.clone());
+    assert_eq!(c.sql("SELECT 1")[1], "row 1");
+    c.sql("SET statement_timeout = 50");
+    endless(&mut c);
+    assert_eq!(c.answer()[0][..11], *"ERROR 57014");
+    c.sql("SET statement_timeout = 0");
+    // A shutdown says why, to the busy and to the idle.
+    let mut idle = Client::new(&s);
+    endless(&mut c);
+    std::thread::sleep(Duration::from_millis(100));
+    let begin = Instant::now();
+    drop(s);
+    assert!(begin.elapsed() < SOON / 2);
+    assert_eq!(c.answer()[0][..11], *"ERROR 57P01");
+    let r = idle.answer();
+    assert!(r[0].starts_with("FATAL 57P01") && r[1] == "closed", "{r:?}");
+}
+
+#[test]
+fn limits_and_other_starts() {
+    let limited = Options { max_connections: 2, max_result_rows: 2, max_request_bytes: 1000, read_timeout: Duration::from_millis(300), ..Options::default() };
+    let s = start("limits", limited);
+    // Encryption is declined, and the client goes on without.
+    let mut raw = Client::raw(s.addr);
+    raw.write_all(&[8u32.to_be_bytes(), 80_877_103u32.to_be_bytes()].concat()).unwrap();
+    let mut b = [0];
+    raw.read_exact(&mut b).unwrap();
+    assert_eq!(b, *b"N");
+    let mut c = Client { stream: raw, key: vec![], start: vec![] };
+    c.send(&start_message(V3 + 2, &["user", "me", "_pq_.x", "1"]));
+    let r = c.answer();
+    assert_eq!((r[0].as_str(), r.last().unwrap().as_str()), ("v [0, 0, 0, 0, 0, 0, 0, 1, 95, 112, 113, 95, 46, 120, 0]", "ready I"));
+    let second = Client::new(&s);
+    assert_eq!(second.start.last().unwrap(), "ready I");
+    assert_eq!(Client::new(&s).start, ["FATAL 53300 at -: too many connections", "closed"]);
+    drop(second);
+    // An idle client may stay, one that does not finish a message may not.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(c.sql("SELECT k FROM t")[0][..11], *"ERROR 54000");
+    assert_eq!(c.sql("SELECT 1")[1], "row 1");
+    c.send(b"Q\0\0");
+    assert_eq!(c.answer(), ["closed"]);
+    let free = |fields: &[&str]| loop {
+        let c = Client::with(s.addr, fields);
+        if !c.start[0].contains("53300") {
+            return c;
+        }
+    };
+    let mut c = free(&["user", "me"]);
+    c.send(&message(b'Q', &[&[b' '; 2000]]));
+    assert_eq!(c.answer(), ["FATAL 54000 at -: a message may have at most 1000 bytes", "closed"]);
+    assert_eq!(free(&["database", "x"]).start[0][..11], *"FATAL 28000");
+    assert_eq!(free(&["user", "me", "client_encoding", "latin1"]).start[0][..11], *"FATAL 0A000");
+    assert_eq!(free(&["user", "me", "replication", "database"]).start[0][..11], *"FATAL 0A000");
+
+    // Without a store nothing can be changed.
+    let mut db = Database::default();
+    db.insert("t", load_csv(T).unwrap());
+    let mut handle = serve(listener(), Arc::new(db), Options::default()).unwrap();
+    let addr = handle.serve_postgres(listener()).unwrap();
+    let mut c = Client::with(addr, &["user", "me"]);
+    assert!(c.start.contains(&"default_transaction_read_only=on".into()));
+    assert_eq!(c.sql("DELETE FROM t")[0][..11], *"ERROR 25006");
+    assert_eq!(c.sql("SET default_transaction_read_only = off")[0][..11], *"ERROR 25006");
+    assert_eq!(c.sql("SELECT count(*) FROM t")[1], "row 3");
+    if let Ok(everyone) = TcpListener::bind(("0.0.0.0", 0)) {
+        assert_eq!(handle.serve_postgres(everyone).unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+}
+
+#[test]
+fn nothing_a_web_page_can_send_is_executed() {
+    let s = start("web", Options::default());
+    let evil = [start_message(V3, &["user", "me"]), message(b'Q', &[b"DELETE FROM t\0"])].concat();
+    let http = |line: &str| [format!("{line} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes(), &evil].concat();
+    let requests = [
+        http("POST /"),
+        http("GET /"),
+        http("OPTIONS /"),
+        // Methods are free for scripts, but have to be made of letters.
+        http("Q /"),
+        // The beginnings of TLS and of the protocol of TURN servers, as large as they may be and as small.
+        [&[0x16, 3, 1, 0, 0][..], &evil].concat(),
+        [&[0, 1, 0, 0][..], &evil].concat(),
+        [&[0, 3, 0, 8][..], &evil].concat(),
+        // Unknown versions and lengths.
+        [&[0, 0, 0, 8, 0, 2, 0, 0][..], &evil].concat(),
+        [&[0, 0, 0, 7][..], &evil].concat(),
+        [&10_001u32.to_be_bytes()[..], &evil].concat(),
+    ];
+    for r in requests {
+        let mut stream = Client::raw(s.addr);
+        let _ = stream.write_all(&r);
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        assert_eq!(answer, b"", "{:?}", &r[..8]);
+        assert_eq!(Client::new(&s).sql("SELECT count(*) FROM t")[1], "row 3");
+    }
+    let mut c = Client { stream: Client::raw(s.addr), key: vec![], start: vec![] };
+    c.send(&evil);
+    c.answer();
+    assert_eq!(c.answer()[0], "DELETE 3");
+}
+
+/// Damaged messages must neither crash nor block the server, nor confuse it about others.
+#[test]
+fn damaged_messages() {
+    let s = start("damaged", Options { read_timeout: Duration::from_millis(100), ..Options::default() });
+    let good = [
+        start_message(V3, &["user", "me"]),
+        parse("a", "SELECT k, $2 FROM t WHERE p > $1 AND d = $3", &[1700, 0, 1082]),
+        describe(b'S', "a"),
+        bind("p", "a", &[Some("1.5"), None, Some("2020-02-29")], true),
+        execute("p", 1),
+        message(b'C', &[b"Pp\0"]),
+        message(b'S', &[]),
+        message(b'Q', &[b"SET a.b = 'c'; SELECT 1\0"]),
+        message(b'X', &[]),
+    ]
+    .concat();
+    let mut seed = 42u64;
+    let mut random = |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    for _ in 0..300 {
+        let mut bytes = good.clone();
+        for _ in 0..=random(3) {
+            // Mostly behind the start.
+            let at = if random(8) == 0 { random(bytes.len()) } else { 17 + random(bytes.len() - 17) };
+            match random(3) {
+                0 => bytes[at] = random(256) as u8,
+                1 => drop(bytes.remove(at)),
+                _ => bytes.truncate(at.max(18)),
+            }
+        }
+        let mut stream = Client::raw(s.addr);
+        let _ = stream.write_all(&bytes);
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut answer = Vec::new();
+        match stream.read_to_end(&mut answer) {
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => panic!("blocked by {bytes:?}"),
+            _ => assert!(!String::from_utf8_lossy(&answer).contains("XX000"), "{bytes:?}"),
+        }
+    }
+    assert_eq!(Client::new(&s).sql("SELECT count(*) FROM t")[1], "row 3");
+}
