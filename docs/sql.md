@@ -26,7 +26,7 @@ offset, and a line and column. `Unsupported` means the query may be valid SQL.
 [WITH name [(column, ...)] AS (SELECT ...), ...]
 SELECT [DISTINCT] expr [[AS] name], *, table.*
 FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
-, ... | CROSS JOIN ... | [INNER] JOIN ... ON condition | LEFT [OUTER] JOIN ... ON condition
+, ... | CROSS JOIN ... | [INNER] JOIN ... ON condition | LEFT | RIGHT | FULL [OUTER] JOIN ... ON condition
 WHERE, GROUP BY, HAVING
 UNION [ALL] SELECT ...
 ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
@@ -48,8 +48,7 @@ LIMIT n [OFFSET m]
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
-Everything else is an error. Notably missing: `RIGHT` and `FULL JOIN`,
-`DISTINCT ON`, `INTERSECT`, `EXCEPT`, `WITH RECURSIVE`, window functions, other scalar
+Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, `WITH RECURSIVE`, window functions, other scalar
 functions, subqueries in `SELECT`, `GROUP BY`, `ORDER BY` and `ON`, and `SELECT` without `FROM`.
 
 ## INSERT
@@ -158,7 +157,12 @@ the others. If none is ever found, every row meets every other. All other condit
 joins, those of `ON` first; the optimizer moves them down if they cannot fail.
 
 The condition of a `LEFT JOIN` decides only what matches. Its parts do not guard each other: apart from the
-keys, all are evaluated for every pair of rows with equal keys.
+keys, all are evaluated for every pair of rows with equal keys. The same holds for `RIGHT` and `FULL JOIN`.
+
+A `RIGHT JOIN` is a `LEFT JOIN` with its sides exchanged. A `FULL JOIN` is a `LEFT JOIN` followed by the rows of
+the right side without a match, so both of its sides are evaluated twice. The tables before either one are joined
+first, by their own `ON` alone. An equality in `WHERE` is therefore no key for them: write
+`a JOIN b ON a.x = b.x RIGHT JOIN c ...`. Behind a comma (`a, b RIGHT JOIN c`) they are refused.
 
 **Subqueries** become joins, so none runs once per row.
 

@@ -255,6 +255,25 @@ fn left_joins() {
 }
 
 #[test]
+fn right_and_full_joins() {
+    assert_eq!(rows("SELECT u.id, w, t.id FROM t RIGHT JOIN u ON t.id = u.id"), ["1 1.0 1", "3 2.0 3", "3 3.0 3", "9 4.0 NULL"]);
+    assert_eq!(rows("SELECT t.id, u.id FROM t RIGHT OUTER JOIN u ON t.id = u.id AND n > 10"), ["3 3", "3 3", "NULL 1", "NULL 9"]);
+    assert_eq!(rows("SELECT t.id, u.id FROM t FULL OUTER JOIN u ON t.id = u.id"), ["1 1", "2 NULL", "3 3", "3 3", "4 NULL", "5 NULL", "NULL 9"]);
+    // A condition on one side alone removes no rows of either.
+    assert_eq!(rows("SELECT t.id, u.id FROM t FULL JOIN u ON t.id = u.id AND w > 2"), ["1 NULL", "2 NULL", "3 3", "4 NULL", "5 NULL", "NULL 1", "NULL 3", "NULL 9"]);
+    assert_eq!(rows("SELECT u.id FROM t FULL JOIN u ON t.id = u.id WHERE t.id IS NULL"), ["9"]);
+    // Without a key, and without any column.
+    assert_eq!(rows("SELECT t.id, u.id FROM t FULL JOIN u ON t.id > u.id * 4"), ["1 NULL", "2 NULL", "3 NULL", "4 NULL", "5 1", "NULL 3", "NULL 3", "NULL 9"]);
+    assert_eq!(rows("SELECT count(*) FROM t FULL JOIN u ON true"), ["20"]);
+    assert_eq!(rows("SELECT count(*) FROM t RIGHT JOIN u ON false"), ["4"]);
+    // The column order stays that of FROM.
+    assert_eq!(names("SELECT * FROM t RIGHT JOIN u ON t.id = u.id"), names("SELECT * FROM t LEFT JOIN u ON t.id = u.id"));
+    // WHERE takes effect after the join, even on tables before it.
+    assert_eq!(rows("SELECT a.id, b.id FROM t a RIGHT JOIN u b ON a.id = b.id WHERE a.n > 10"), ["3 3", "3 3"]);
+    assert_eq!(rows("SELECT a.id, c.id FROM t a CROSS JOIN u b RIGHT JOIN m c ON c.id = a.id WHERE a.id = b.id"), ["1 1", "3 3", "3 3"]);
+}
+
+#[test]
 fn new_names_for_columns() {
     assert_eq!(rows("SELECT c, a, s.n FROM t AS s(a, c) WHERE a = 1"), ["a 1 10"]);
     assert_eq!(names("SELECT * FROM (SELECT id, count(*) FROM t GROUP BY id) q (k, n)"), ["k", "n"]);
