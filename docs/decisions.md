@@ -38,7 +38,9 @@ in `jssdb-parquet`, on which only the command line depends.
 **mimalloc on Windows.** Threads that grow many vectors at once made each other wait in the allocator of Windows. With mimalloc the
 22 queries of TPC-H took 0.6 instead of 2.6 s at scale 1 ([measured](../benchmarks/results/tpch-like.tsv)), and times
 varied less. Only the programs set it, the library crates leave the choice to whoever uses them. On Linux a first comparison showed no
-clear gain, so the allocator of the system stays. It is C code under the MIT license, like the crate around it. The feature
+clear gain, so the allocator of the system stays. The price is
+memory: while the queries ran, the process typically held 2.4 instead of 1.3 GiB at scale 1 and 7.9 instead of 6.1 GiB at scale 5. How much an idle
+server gives back has not been measured. It is C code under the MIT license, like the crate around it. The feature
 `system-allocator` of `jssdb-cli` leaves it out, for comparing.
 
 **Dates are integers with a note.** The schema says what the integers stand for, and plans do not
