@@ -32,7 +32,17 @@ pub trait DirFile: Send {
 pub(crate) struct RealDir {
     path: PathBuf,
     /// `None` only when reading a directory without a lock file.
-    _lock: Option<File>,
+    lock: Option<File>,
+}
+
+impl Drop for RealDir {
+    /// Closing the file is not enough: a process that this one is just starting shares it for
+    /// a moment on Unix, and would keep the lock that long.
+    fn drop(&mut self) {
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+        }
+    }
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
@@ -61,7 +71,7 @@ impl RealDir {
         let mut options = OpenOptions::new();
         let lock = options.read(true).write(true).create(true).truncate(false).open(path.join(crate::LOCK))?;
         match lock.try_lock() {
-            Ok(()) => Ok(RealDir { path: path.into(), _lock: Some(lock) }),
+            Ok(()) => Ok(RealDir { path: path.into(), lock: Some(lock) }),
             Err(TryLockError::WouldBlock) => Err(Error::Locked),
             Err(TryLockError::Error(e)) => Err(e.into()),
         }
@@ -73,11 +83,11 @@ impl RealDir {
     pub fn open_to_read(path: &Path) -> Result<RealDir> {
         let lock = match File::open(path.join(crate::LOCK)) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RealDir { path: path.into(), _lock: None }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RealDir { path: path.into(), lock: None }),
             Err(e) => return Err(e.into()),
         };
         match lock.try_lock_shared() {
-            Ok(()) => Ok(RealDir { path: path.into(), _lock: Some(lock) }),
+            Ok(()) => Ok(RealDir { path: path.into(), lock: Some(lock) }),
             Err(TryLockError::WouldBlock) => Err(Error::Locked),
             Err(TryLockError::Error(e)) => Err(e.into()),
         }

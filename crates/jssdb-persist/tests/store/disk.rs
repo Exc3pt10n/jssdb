@@ -289,6 +289,26 @@ fn a_second_store_is_locked_out() {
     Store::open(&dir.0).unwrap();
 }
 
+/// On Unix a new process shares all open files, and with them the lock, until it runs its program.
+#[test]
+fn a_closed_store_is_free_even_while_processes_start() {
+    let dir = Temp::new("free");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut c = Command::new(std::env::current_exe().unwrap());
+                    c.args(["no such test", "--exact"]).stdout(Stdio::null()).status().unwrap();
+                }
+            });
+        }
+        let failed = (0..500).find_map(|i| Some((i, Store::open(&dir.0).err()?)));
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(failed, None);
+    });
+}
+
 #[test]
 fn foreign_directories_and_missing_manifests_are_refused() {
     let dir = Temp::new("foreign");
