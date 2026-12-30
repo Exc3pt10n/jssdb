@@ -23,6 +23,11 @@ pub const MAX_NODES: usize = 10_000;
 /// Resolves table names to logical schemas.
 pub trait Catalog {
     fn table_schema(&self, name: &str) -> Option<&Schema>;
+    /// No sum over some of the rows of an i64 column is larger, whatever its sign. `None` if
+    /// unknown. It must hold for the very table that the plan runs on.
+    fn largest_sum(&self, _table: &str, _column: usize) -> Option<u128> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

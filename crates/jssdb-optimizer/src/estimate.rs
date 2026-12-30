@@ -19,6 +19,10 @@ const UNKNOWN_ROWS: f64 = 1000.0;
 /// The vectorized backend keeps only the best rows up to this limit.
 const TOP_N: f64 = 10_000.0;
 
+/// Name of the only column of a relation that a semi join uses to drop rows that a join
+/// further up would drop anyway. See `reduce.rs`.
+pub(crate) const REDUCED: &str = "reduced";
+
 /// How a plan uses one base-table column.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColumnUse {
@@ -119,6 +123,9 @@ struct Col {
     /// Distinct values before any filter. A join partner that survives a filter on
     /// its other columns still matches only its own share of the key domain.
     domain: f64,
+    /// The values left by a semi join that only anticipates another join. All keys of that
+    /// one's other side are among them.
+    within: Option<f64>,
     null_fraction: f64,
     /// Numeric range, not finite if unknown.
     lo: f64,
@@ -210,7 +217,7 @@ impl<'s> Estimator<'s> {
                 }
                 self.aggregate(keys, aggs.len(), &r)
             }
-            (Node::Join { kind, on, condition, .. }, Some(l), Some(r)) => {
+            (Node::Join { kind, on, condition, right, .. }, Some(l), Some(r)) => {
                 if let Some(c) = condition {
                     // Judged by the number of probes, not of pairs.
                     self.features.expression_rows += l.rows * size(c) as f64;
@@ -219,7 +226,8 @@ impl<'s> Estimator<'s> {
                         if i < n { self.touch(&l, i) } else { self.touch(&r, i - n) };
                     });
                 }
-                self.join(*kind, on, l, r)
+                let reduces = matches!(&**right, Node::Project { exprs, .. } if exprs.len() == 1 && exprs[0].0 == REDUCED);
+                self.join(*kind, on, reduces, l, r)
             }
             (Node::Window { partition, funcs, .. }, Some(mut r), _) => {
                 self.touch_all(&r);
@@ -231,6 +239,7 @@ impl<'s> Estimator<'s> {
                         origin: None,
                         distinct,
                         domain: distinct,
+                        within: None,
                         null_fraction: 0.0,
                         lo: f64::NAN,
                         hi: f64::NAN,
@@ -293,6 +302,7 @@ impl<'s> Estimator<'s> {
             origin: None,
             distinct: distinct(c, |c| c.distinct),
             domain: distinct(c, |c| c.domain),
+            within: None,
             null_fraction: mean(c, |c| c.null_fraction),
             lo: bound(c, |c| c.lo, f64::min),
             hi: bound(c, |c| c.hi, f64::max),
@@ -319,6 +329,7 @@ impl<'s> Estimator<'s> {
                     origin,
                     distinct: s.distinct,
                     domain: s.distinct,
+                    within: None,
                     null_fraction: s.null_fraction,
                     lo: number(s.min.as_ref()),
                     hi: number(s.max.as_ref()),
@@ -486,8 +497,10 @@ impl<'s> Estimator<'s> {
         resized(base, groups, None, false)
     }
 
-    fn join(&mut self, kind: JoinKind, on: &[(usize, usize)], l: Rel, mut r: Rel) -> Rel {
+    fn join(&mut self, kind: JoinKind, on: &[(usize, usize)], reduces: bool, mut l: Rel, mut r: Rel) -> Rel {
         let mut factors = Vec::new();
+        // At most this part of the left rows can have a match.
+        let mut most = 1.0f64;
         for (a, b) in on {
             for (rel, c) in [(&l, *a), (&r, *b)] {
                 if let Some(u) = self.touch(rel, c) {
@@ -496,14 +509,16 @@ impl<'s> Estimator<'s> {
             }
             let (x, y) = (&l.cols[*a], &r.cols[*b]);
             let live = (1.0 - x.null_fraction) * (1.0 - y.null_fraction);
-            factors.push(live / x.domain.max(y.domain).max(1.0));
+            let domain = x.within.or(y.within).unwrap_or(x.domain.max(y.domain)).max(1.0);
+            factors.push(live / domain);
+            most = most.min(live * y.distinct / domain);
         }
         // Several keys are usually correlated: each further one counts less.
         factors.sort_unstable_by(f64::total_cmp);
         let damped = factors.iter().enumerate().map(|(i, f)| f.powf(0.5f64.powi(i as i32)));
         let rows = l.rows * r.rows * damped.product::<f64>().min(1.0);
         // Chance that a left row has a match, if the matches are spread evenly.
-        let hit = if l.rows > 0.0 { (rows / l.rows).min(1.0) } else { 0.0 };
+        let hit = if l.rows > 0.0 { (rows / l.rows).min(most) } else { 0.0 };
         self.features.probe_rows += l.rows;
         self.features.build_rows += r.rows;
         let rows = match kind {
@@ -513,6 +528,11 @@ impl<'s> Estimator<'s> {
             JoinKind::Anti => l.rows * (1.0 - hit),
         };
         self.features.join_output_rows += rows;
+        for (a, b) in on {
+            let domain = l.cols[*a].domain.max(r.cols[*b].domain);
+            l.cols[*a].within = reduces.then_some(domain * hit);
+            r.cols[*b].within = None;
+        }
         match kind {
             JoinKind::Inner => {}
             JoinKind::Left => r.cols.iter_mut().for_each(|c| c.null_fraction = 1.0 - (1.0 - c.null_fraction) * hit),
@@ -524,7 +544,7 @@ impl<'s> Estimator<'s> {
 }
 
 fn unknown(rows: f64) -> Col {
-    Col { origin: None, distinct: rows, domain: rows, null_fraction: 0.0, lo: f64::NAN, hi: f64::NAN, bytes: 8.0 }
+    Col { origin: None, distinct: rows, domain: rows, within: None, null_fraction: 0.0, lo: f64::NAN, hi: f64::NAN, bytes: 8.0 }
 }
 
 /// Cap the row count at `rows`, and distinct counts with it.
@@ -535,6 +555,16 @@ fn resized(mut rel: Rel, rows: f64, sample: Option<Vec<Vec<Value>>>, full: bool)
 }
 
 impl Rel {
+    /// The same without the sample, which is slow to copy.
+    pub fn without_sample(&self) -> Rel {
+        Rel { rows: self.rows, cols: self.cols.clone(), sample: None, full: false, scan: self.scan }
+    }
+
+    /// The part of all values of a column that is left.
+    pub fn keys_kept(&self, c: usize) -> f64 {
+        self.cols[c].distinct / self.cols[c].domain.max(1.0)
+    }
+
     /// Keep a random fraction of the rows.
     fn scaled(mut self, fraction: f64) -> Rel {
         for c in self.cols.iter_mut().filter(|c| c.distinct > 0.0) {

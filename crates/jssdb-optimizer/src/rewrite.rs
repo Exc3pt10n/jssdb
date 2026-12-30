@@ -7,6 +7,7 @@ use crate::expr::{
     balanced, children, conjuncts, eval, for_each_column, infallible, map_children, same, substitute,
     substituted_size,
 };
+use crate::reduce::{Reducer, has_join};
 use crate::stats::Statistics;
 use jssdb_jqir::{
     Aggregate, Catalog, CmpOp, Expr, JoinKind, Node, Plan, ValidatedPlan, expr_field, node_schema, validate,
@@ -15,22 +16,42 @@ use jssdb_types::{DataType, Result, Schema, Value};
 
 /// Largest predicate that moving it below a projection may create.
 const MAX_PUSHED_SIZE: usize = 256;
+/// Rows are reduced early only if a table has so many.
+const MIN_REDUCED: usize = 20_000;
 /// Swap join inputs only if the left one is estimated smaller by this factor.
 const SWAP_FACTOR: f64 = 1.5;
 
-/// Fold constants, push filters down, drop useless sorts and put the smaller join
-/// input on the right, where it becomes the hash table. The result has the same
+/// Fold constants, push filters down, drop useless sorts, reduce rows before they are
+/// grouped or joined and put the smaller join input on the right, where it becomes the hash table. The result has the same
 /// output schema and is validated again. If anything goes wrong, the original plan
 /// is returned.
 pub fn rewrite(plan: &ValidatedPlan, catalog: &dyn Catalog, stats: &Statistics) -> ValidatedPlan {
-    // Restoring column order after a swap deepens the plan, possibly too much.
-    for swap in [true, false] {
+    run(plan, catalog, stats, None)
+}
+
+/// Like `rewrite`, but with every reduction that is legal, however little it saves. If there
+/// are several, `seed` decides. For tests.
+pub fn rewrite_eagerly(plan: &ValidatedPlan, catalog: &dyn Catalog, stats: &Statistics, seed: u64) -> ValidatedPlan {
+    run(plan, catalog, stats, Some(seed))
+}
+
+fn run(plan: &ValidatedPlan, catalog: &dyn Catalog, stats: &Statistics, eager: Option<u64>) -> ValidatedPlan {
+    let tables = &plan.plan().tables;
+    let worthwhile = |(t, _): &(String, u64)| stats.table(t).is_some_and(|t| t.rows >= MIN_REDUCED);
+    let reducible = eager.is_some() || tables.iter().any(worthwhile) && tables.iter().all(|(t, _)| stats.table(t).is_some());
+    // Reducing and restoring column order after a swap deepen the plan, possibly too much.
+    for (reduce, swap) in [(true, true), (false, true), (false, false)] {
+        if reduce && !reducible {
+            continue;
+        }
         let r = Rewriter { plan, catalog };
         let root = r.node(plan.root(), true).and_then(|root| {
+            let mut reducer = Reducer::new(plan, catalog, Estimator::new(stats, tables), eager);
+            let root = if reduce { reducer.node(root)? } else { root };
             if !swap {
                 return Ok(root);
             }
-            let (root, _) = r.swap_joins(root, &mut Estimator::new(stats, &plan.plan().tables))?;
+            let (root, _) = r.swap_joins(root, &mut reducer)?;
             Ok(merge_projections(root))
         });
         let Ok(mut root) = root else { continue };
@@ -191,10 +212,14 @@ impl Rewriter<'_> {
     }
 
     /// Bottom-up, so that each join sees estimates of its final inputs.
-    fn swap_joins(&self, n: Node, est: &mut Estimator) -> Result<(Node, Rel)> {
+    fn swap_joins(&self, n: Node, known: &mut Reducer) -> Result<(Node, Rel)> {
+        if !has_join(&n) {
+            let rel = known.joinless(&n);
+            return Ok((n, rel));
+        }
         let mut inputs = Vec::new();
         let mut sub = |n: Box<Node>| -> Result<Box<Node>> {
-            let (n, rel) = self.swap_joins(*n, est)?;
+            let (n, rel) = self.swap_joins(*n, known)?;
             inputs.push(rel);
             Ok(n.into())
         };
@@ -216,9 +241,9 @@ impl Rewriter<'_> {
             }
         };
         let swap = matches!(&inputs[..], [l, r] if l.rows * SWAP_FACTOR < r.rows);
-        let rel = est.derive(&n, inputs);
+        let rel = known.est.derive(&n, inputs);
         match n {
-            Node::Join { kind: JoinKind::Inner, on, left, right, .. } if swap && est.complete => {
+            Node::Join { kind: JoinKind::Inner, on, left, right, .. } if swap && known.est.complete => {
                 let (l, r) = (self.schema(&left)?.fields, self.schema(&right)?.fields);
                 let (left_at, right_at) = (r.len()..r.len() + l.len(), 0..r.len());
                 let names = l.into_iter().chain(r).map(|f| f.name);

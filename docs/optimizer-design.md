@@ -36,6 +36,16 @@ turns into a new table. Tell the advisor with `applied`, and collect statistics 
   the other is at least 1.5 times larger. A projection restores the column order and is
   absorbed by a projection or aggregate above.
 
+- A semi or anti join, which is what `EXISTS` and `IN (SELECT ...)` become, moves below the joins and groupings under it
+  to the input that its columns come from.
+- One side of a join is restricted to the keys that the other side has, if it would otherwise be grouped, joined or
+  put into a hash table as a whole. The keys come from a cheap part of the other side, which is computed a second
+  time. In plans this is a semi join with a relation whose only column is called `reduced`.
+
+The last two (`reduce.rs`) are chosen by estimated work in rows: a move must save 2% of the join and all below it, a copy 20%,
+and both 50,000 rows. They are not tried if no table has 20,000 rows or one lacks statistics. `rewrite_eagerly` does
+all that is legal, so that the random tests reach them with small tables.
+
 Joins are not reordered beyond swapping two inputs, and filters stay above aggregates.
 
 Errors are part of the result, so no rewrite may evaluate a fallible expression on more or on
@@ -47,6 +57,7 @@ fewer rows. Only i64 arithmetic can fail in an expression. Hence:
 | Move a conjunct into a join input | No conjunct of that filter can fail |
 | Merge two filters | Neither can fail; `and` evaluates both sides on every row |
 | Drop an operand, as in `x and false` | The operand cannot fail |
+| Remove rows below a join, filter, projection or grouping by a semi join | Nothing evaluated in between can fail. A sum over i64 counts as safe only if all rows of its table together cannot overflow, which `Catalog::largest_sum` tells from the table itself, not from statistics |
 | Take apart an OR | No conjunct of that filter can fail |
 | Fold a constant | Evaluating it does not fail; `1 / 0` stays |
 

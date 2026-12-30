@@ -403,6 +403,9 @@ impl Catalog for Tables<'_> {
         }
         self.db.table_schema(name)
     }
+    fn largest_sum(&self, table: &str, column: usize) -> Option<u128> {
+        self.db.largest_sum(table, column)
+    }
 }
 
 /// The columns that a query will have.
