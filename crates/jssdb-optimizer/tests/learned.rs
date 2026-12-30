@@ -198,3 +198,17 @@ fn the_old_baseline_is_adopted_if_the_new_one_is_slower() {
     assert_eq!(used[2], (V, Choice::Baseline));
     assert_eq!(used[3], (J, Choice::Learned));
 }
+
+/// Compiling makes the JIT the second choice at first. Once it is adopted and its code
+/// is there, it is also the baseline, and the other backend must stay in the running.
+#[test]
+fn an_adopted_backend_that_becomes_the_baseline_still_has_a_rival() {
+    let cold = [candidate(V, 1e6), Candidate { backend: J, execute: 0.8e6, one_time: 1e6 }];
+    let warm = [candidate(V, 1e6), candidate(J, 0.8e6)];
+    let mut l = learner();
+    while step(&mut l, 1, &cold, 0.0, favour_jit) != (J, Choice::Learned) {}
+    (0..20).for_each(|_| _ = step(&mut l, 1, &warm, 0.0, favour_jit));
+    let slow_jit = |b| if b == J { 4e6 } else { 1e6 };
+    let used: Vec<_> = (0..1000).map(|_| step(&mut l, 1, &warm, 0.0, slow_jit).0).collect();
+    assert!(used[500..].iter().filter(|b| **b == V).count() > 400);
+}

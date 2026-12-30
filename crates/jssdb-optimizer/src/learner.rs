@@ -366,14 +366,16 @@ impl Learner {
         let Some(base) = q.baseline else { return };
         let Some(base_time) = q.arms.get(&base).and_then(|a| a.median(c.min_samples)) else { return };
         // Measured, but neither adopted nor blocked: it lost to an adopted backend that is
-        // gone now, or was the baseline until the cost model changed.
+        // gone now, or was the baseline until the predictions changed. That also happens
+        // when the adopted backend becomes the baseline, once its code is compiled.
         let undecided = || {
             let open = q.arms.iter().filter(|(b, a)| **b != base && a.blocked_until <= q.runs);
             let timed = open.filter_map(|(b, a)| Some((*b, a.median(c.min_samples)?)));
             timed.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(b, _)| b)
         };
         // After the baseline itself ran, its new median may condemn the adopted one.
-        let subject = if backend == base { q.adopted.or_else(undecided) } else { Some(backend) };
+        let rival = || q.adopted.filter(|a| *a != base).or_else(undecided);
+        let subject = if backend == base { rival() } else { Some(backend) };
         let Some(subject) = subject.filter(|s| *s != base) else { return };
         let adopted = q.adopted == Some(subject);
         let Some(arm) = q.arms.get(&subject) else { return };
