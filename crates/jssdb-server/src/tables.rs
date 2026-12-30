@@ -10,6 +10,8 @@ use jssdb_storage::{Database, Table};
 use jssdb_types::Cancel;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Told after each change what the tables are now, which one was changed and how many rows were
@@ -23,6 +25,11 @@ pub struct Writes {
     /// under its name, with other columns, so what is known about the table does not apply.
     pub run: Runner,
     pub changed: Listener,
+    /// A checkpoint is made once the log has this many bytes, and at least half as many as
+    /// the checkpoint would write. `None`: never.
+    pub checkpoint_at: Option<u64>,
+    /// Told about a checkpoint that failed. Unless the store says that it failed as a whole, writing goes on.
+    pub checkpoint_failed: Box<dyn Fn(&Error) + Send + Sync>,
 }
 
 pub(crate) struct Tables {
@@ -38,6 +45,38 @@ struct Writer {
     store: Mutex<Option<Store>>,
     run: Runner,
     changed: Listener,
+    checkpoint_at: Option<u64>,
+    checkpoint_failed: Box<dyn Fn(&Error) + Send + Sync>,
+    /// After a failed checkpoint, the size of the log at which the next one is tried.
+    retry_at: AtomicU64,
+    /// Wakes the thread that makes checkpoints. `None` once it is to end.
+    wake: Mutex<Option<Sender<()>>>,
+    /// For that thread to take.
+    woken: Mutex<Option<Receiver<()>>>,
+    /// Ends its waiting for a turn.
+    stop: Cancel,
+}
+
+impl Writer {
+    fn is_due(&self, store: &Store) -> bool {
+        let log = store.log_bytes();
+        // Comparing with the work keeps small changes of a large table from rewriting it all the time.
+        self.checkpoint_at.is_some_and(|at| log >= at.max(1) && log >= self.retry_at.load(Ordering::Relaxed))
+            && !store.has_failed()
+            && log >= store.checkpoint_bytes() / 2
+    }
+
+    /// Queries go on meanwhile, since the tables in memory stay as they are. Writes wait.
+    fn checkpoint(&self) {
+        let Ok(_turn) = self.turn.enter(&self.stop) else { return };
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(store) = store.as_mut().filter(|s| self.is_due(s)) else { return };
+        let done = catch_unwind(AssertUnwindSafe(|| store.checkpoint()));
+        if let Err(e) = done.unwrap_or_else(|_| Err(Error::Io("the checkpoint crashed".into()))) {
+            self.retry_at.store(store.log_bytes().saturating_mul(2), Ordering::Relaxed);
+            (self.checkpoint_failed)(&e);
+        }
+    }
 }
 
 /// What a statement does to its table.
@@ -57,7 +96,39 @@ impl Tables {
     pub fn stored(w: Writes) -> Tables {
         let current = Mutex::new(Arc::new(w.store.database().clone()));
         let store = Mutex::new(Some(w.store));
-        Tables { current, writer: Some(Writer { turn: Gate::new(1), store, run: w.run, changed: w.changed }) }
+        let (wake, woken) = channel();
+        let writer = Writer {
+            turn: Gate::new(1),
+            store,
+            run: w.run,
+            changed: w.changed,
+            checkpoint_at: w.checkpoint_at,
+            checkpoint_failed: w.checkpoint_failed,
+            retry_at: AtomicU64::new(0),
+            wake: Mutex::new(Some(wake)),
+            woken: Mutex::new(Some(woken)),
+            stop: Cancel::new(),
+        };
+        Tables { current, writer: Some(writer) }
+    }
+
+    /// Make checkpoints when writes ask for them, until `stop_checkpoints`.
+    pub fn make_checkpoints(&self) {
+        let Some(w) = &self.writer else { return };
+        let Some(woken) = w.woken.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
+        // The log may be large from the start.
+        w.checkpoint();
+        while woken.recv().is_ok() {
+            w.checkpoint();
+        }
+    }
+
+    /// One that is being made is finished.
+    pub fn stop_checkpoints(&self) {
+        if let Some(w) = &self.writer {
+            w.stop.cancel();
+            w.wake.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
     }
 
     /// The tables as they are now. Later writes do not change this version.
@@ -103,6 +174,9 @@ pub(crate) fn write(shared: &Shared, statement: &Statement, cancel: &Cancel) -> 
             Failure::new("storage", m)
         }
     })?;
+    if w.is_due(store) && let Some(wake) = &*w.wake.lock().unwrap_or_else(PoisonError::into_inner) {
+        let _ = wake.send(());
+    }
     let now = Arc::new(store.database().clone());
     *shared.tables.current.lock().unwrap_or_else(PoisonError::into_inner) = now.clone();
     if effect.rows > 0 {

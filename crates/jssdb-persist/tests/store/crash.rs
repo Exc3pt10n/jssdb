@@ -6,6 +6,7 @@ use crate::salvage::Lost;
 use crate::sim::{Fault, Sim};
 use jssdb_persist::{Error, Store};
 use jssdb_storage::Database;
+use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug)]
 enum Kind {
@@ -65,7 +66,8 @@ fn without_manifest(disk: &Sim) -> Option<Store> {
 
 /// Run `ops` on a copy of `start`, whose intact content is `model`, with a fault
 /// at step `at`. Returns false if there are fewer steps.
-fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kind: Kind, seed: u64) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kind: Kind, seed: u64, went_on: &Cell<usize>) -> bool {
     let context = format!("step {at} {kind:?} seed {seed}");
     let disk = start.fork();
     disk.state().rng = Rng(seed);
@@ -96,9 +98,20 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
         assert!(!hit && matches!(result, Err(Error::Io(_))), "{context}: {result:?}");
         hit = true;
         assert_eq!(content(store.database()), before, "{context}: reads after a failed write");
-        assert_eq!(store.checkpoint(), Err(Error::Failed), "{context}");
-        assert_eq!(ops[i].run(&mut store), Err(Error::Failed), "{context}");
         lost.verify(&disk, &store, &context);
+        if !store.has_failed() {
+            assert!(matches!(ops[i], Op::Checkpoint), "{context}");
+            if matches!(kind, Kind::Error) {
+                // Nothing has happened, so the same store goes on, with or without another try.
+                assert_eq!(content(without_manifest(&disk).unwrap().database()), before, "{context}");
+                went_on.set(went_on.get() + 1);
+                i += r.below(2);
+                continue;
+            }
+        } else {
+            assert_eq!(store.checkpoint(), Err(Error::Failed), "{context}");
+            assert_eq!(ops[i].run(&mut store), Err(Error::Failed), "{context}");
+        }
         drop(store);
         restart(&disk, kind);
         let mut after = model.clone();
@@ -140,11 +153,11 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
 }
 
 fn every_step(kind: Kind, first_history: u64) {
-    let mut runs = 0;
+    let (mut runs, went_on) = (0, Cell::new(0));
     for h in 0..6 {
         let ops = history(first_history + h, 14);
         let (start, empty) = (Sim::new(0), Database::default());
-        let go = |at, seed| run(&start, &empty, Lost::default(), &ops, at, kind, seed);
+        let go = |at, seed| run(&start, &empty, Lost::default(), &ops, at, kind, seed, &went_on);
         let mut at = 1;
         while (0..5).fold(false, |more, seed| go(at, seed * 1000 + h) | more) {
             at += 1;
@@ -152,6 +165,7 @@ fn every_step(kind: Kind, first_history: u64) {
         }
         assert!(at > 40, "only {at} steps");
     }
+    assert_eq!(went_on.get() > 10, matches!(kind, Kind::Error), "{went_on:?} checkpoints failed harmlessly");
     println!("{runs} faults of kind {kind:?}");
 }
 
@@ -172,14 +186,14 @@ fn single_error_at_every_step() {
 
 /// The same with one or two damaged tables from the start.
 fn every_step_with_damage(kind: Kind) {
-    let mut runs = 0;
+    let (mut runs, went_on) = (0, Cell::new(0));
     let mut settled = 0;
     for h in 0..8 {
         let mut r = Rng(300 + h);
         let (start, model, lost) = crate::salvage::damaged_start(&mut r, 1 + h as usize % 2);
         let ops = crate::salvage::history(&mut r, &model, &lost, 10);
         settled += ops.iter().filter(|op| lost.concerns(op)).count();
-        let go = |at, seed| run(&start, &model, lost.clone(), &ops, at, kind, seed);
+        let go = |at, seed| run(&start, &model, lost.clone(), &ops, at, kind, seed, &went_on);
         let mut at = 1;
         while (0..5).fold(false, |more, seed| go(at, seed * 1000 + h) | more) {
             at += 1;
@@ -188,6 +202,7 @@ fn every_step_with_damage(kind: Kind) {
         assert!(at > 25, "only {at} steps");
     }
     assert!(settled > 3, "only {settled} damaged tables were replaced or dropped");
+    assert_eq!(went_on.get() > 10, matches!(kind, Kind::Error), "{went_on:?} checkpoints failed harmlessly");
     println!("{runs} faults of kind {kind:?} with damage");
 }
 

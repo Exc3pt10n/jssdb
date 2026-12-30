@@ -59,7 +59,8 @@ reset instead of the message.
 ## Writing
 
 ```rust
-let writes = Writes { store, run, changed };         // `run` executes the queries of the changes
+let checkpoint_at = Some(64 << 20);
+let writes = Writes { store, run, changed, checkpoint_at, checkpoint_failed };   // `run` executes the queries of the changes
 let server = jssdb_server::serve_writes(listener, writes, options, run_queries)?;
 ```
 
@@ -96,6 +97,24 @@ integer, a float and an encoded text:
 | `UPDATE` of 1 row | 1.6 ms | 158 ms |
 
 Beside a client that inserted without a pause into the large table, a grouping of its 10M rows took 47 ms instead of 22.
+
+### Checkpoints
+
+A thread of the server makes a [checkpoint](storage-design.md#database-directory), so that the log does not grow for ever and starting
+does not take longer and longer. It does so once the log has 64 MiB and at least half as many bytes as the changed tables, which
+have to be written completely. `jssdb serve --write --checkpoint MIB` sets the size, and 0 switches checkpoints off.
+
+- **Queries go on** as if nothing happened. **Writes wait** until it is done, which counts towards `query_timeout`. The write that
+  brought the log to that size is answered first.
+- A crash at any time loses nothing that was acknowledged: until the new files are complete, the old ones and the log count.
+- If the new files cannot be written, for example on a full disk, they are removed, the server prints the reason, and writing goes on
+  with the old log. The next attempt follows when the log has doubled. Only an error while switching to the new files
+  ends writing, as in a failed write.
+- A shutdown waits for a checkpoint that has begun.
+- It needs room on disk for a second copy of the changed tables.
+
+On a cloud machine with 4 cores, three checkpoints of a table with 10M rows of two integers, a float and an encoded text (268 MB) took 0.51 to
+0.57 s each. A grouping of all rows, repeated all the time, never took longer than 42 ms meanwhile.
 
 ## Web pages
 
@@ -165,8 +184,8 @@ already being sent are completed.
 
 ## Known limits
 
-- Nothing makes a [checkpoint](storage-design.md#database-directory) while the server runs, so the log grows with every write.
-  Stop the server now and then and run `jssdb checkpoint --data DIR`.
+- A [checkpoint](#checkpoints) makes writes wait, and nobody can ask for one while the server runs. Until the log is large enough for
+  one, deleted rows stay on disk.
 - `max_result_rows` does not hold for the rows of a change. The memory limit holds for finding them.
 - A query stops at its next check, see [execution](execution-engine.md#stopping-a-query).
 - While a further request waits to be read, it hides that the client has closed the connection. The

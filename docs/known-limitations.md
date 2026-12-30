@@ -24,7 +24,8 @@
   the recovered table carries no mark that rows are missing.
 - If a log entry is lost, later deletes and updates of the same table are
   [lost as well](storage-design.md#recovering-a-database), and deleted rows are back.
-- Nothing makes a checkpoint by itself. Until one is made, the log grows and deleted rows stay on disk.
+- Only a [server that writes](server.md#checkpoints) makes checkpoints by itself. Until one is made, the log grows and deleted
+  rows stay on disk.
 - A damaged manifest or log keeps the database from being opened until what is left was
   [copied to a new directory](storage-design.md#recovering-a-database). That needs as much space again, and
   the new database carries no mark either. If the manifest and its copy are both damaged, nothing can
