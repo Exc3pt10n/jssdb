@@ -1090,3 +1090,13 @@ fn git_never_sees_the_database() {
     let seen = String::from_utf8(git(&["status", "--porcelain", "-uall"]).stdout).unwrap();
     assert!(seen.contains("tabellen/") && !seen.contains("datenbank"), "{seen}");
 }
+
+#[test]
+fn two_backups_in_one_second_do_not_collide() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    for _ in 0..3 {
+        f.ok(&["sichern", "@p", "@s"]);
+    }
+    assert_eq!(fs::read_dir(f.0.join("s")).unwrap().count(), 3);
+}
