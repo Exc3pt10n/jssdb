@@ -5,7 +5,7 @@ use crate::{Answer, Failure, Runner, Shared, stopped};
 use jssdb_execution::Gate;
 use jssdb_jqir::ValidatedPlan;
 use jssdb_persist::{Error, Store};
-use jssdb_sql::Statement;
+use jssdb_sql::{Define, Defined, Statement};
 use jssdb_storage::{Database, Table};
 use jssdb_types::Cancel;
 use std::ops::Range;
@@ -15,7 +15,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Told after each change what the tables are now, which one was changed and how many rows were
-/// added, deleted or updated. The client gets its answer afterwards.
+/// added, deleted or updated. A new table has its number of rows, and one that was dropped is gone. The client gets its answer afterwards.
 pub type Listener = Box<dyn Fn(&Database, &str, usize) + Send + Sync>;
 
 /// Lets clients change the tables of a store.
@@ -112,6 +112,11 @@ impl Tables {
         Tables { current, writer: Some(writer) }
     }
 
+    fn writer(&self) -> Result<&Writer, Failure> {
+        let m = "this server does not allow statements that change something";
+        self.writer.as_ref().ok_or_else(|| Failure::new("read-only", m))
+    }
+
     /// Make checkpoints when writes ask for them, until `stop_checkpoints`.
     pub fn make_checkpoints(&self) {
         let Some(w) = &self.writer else { return };
@@ -131,6 +136,11 @@ impl Tables {
         }
     }
 
+    /// Let queries see a new version, which must be durable.
+    fn publish(&self, db: Arc<Database>) {
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = db;
+    }
+
     /// The tables as they are now. Later writes do not change this version.
     pub fn snapshot(&self) -> Arc<Database> {
         self.current.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -144,11 +154,62 @@ impl Tables {
     }
 }
 
-/// Execute a statement that changes a table. Any error but `storage` means that nothing was changed.
-pub(crate) fn write(shared: &Shared, statement: &Statement, cancel: &Cancel) -> Result<Answer, Failure> {
-    let Some(w) = &shared.tables.writer else {
-        return Err(Failure::new("read-only", "this server does not allow INSERT, DELETE and UPDATE"));
+/// Why nothing, or perhaps nothing, was stored.
+fn failure(e: Error, store: &Store) -> Failure {
+    match e {
+        Error::Rejected(m) => Failure::new("execution", m),
+        Error::Failed => {
+            let m = "nothing was changed, because an earlier write failed; restart the server to write again";
+            Failure::new("read-only", m)
+        }
+        e if !store.has_failed() => Failure::new("storage", format!("{e}; nothing was changed, and writing goes on")),
+        e => {
+            let m = format!("{e}; only a restart of the server shows whether the change was stored, until then nothing can be written");
+            Failure::new("storage", m)
+        }
+    }
+}
+
+/// Create, replace or drop a table. Any error but `storage` means that nothing was changed.
+pub(crate) fn define(shared: &Shared, d: &Define, cancel: &Cancel) -> Result<Answer, Failure> {
+    let w = shared.tables.writer()?;
+    let _turn = w.turn.enter(cancel).map_err(|e| stopped(shared, e))?;
+    let lock = || w.store.lock().unwrap_or_else(PoisonError::into_inner);
+    // It is not among the tables of the snapshot, so the statement would take it for missing.
+    if lock().as_ref().is_some_and(|s| s.damaged().iter().any(|t| t.table == d.table)) {
+        let m = format!("table '{}' is damaged; first use 'jssdb recover' or 'jssdb drop' while the server is stopped", d.table);
+        return Err(Failure::new("execution", m));
+    }
+    let db = shared.tables.snapshot();
+    // Unlike the other statements that write, this one reads only whole tables, so it runs like any query.
+    let defined = shared.gate.run(cancel, |running, token| {
+        d.prepare(&db, |p, db| (shared.run)(p, db, running, token).map(|r| r.rows))
+    });
+    let defined = defined.map_err(|e| stopped(shared, e))?;
+    drop(db);
+    let (table, done) = match defined {
+        Defined::Unchanged => return Ok(Answer::Changed { rows: 0, done: "unchanged" }),
+        Defined::Dropped => (None, "dropped"),
+        Defined::Created(t) => (Some(t), "created"),
+        Defined::Replaced(t) => (Some(t), "replaced"),
     };
+    let rows = table.as_ref().map_or(0, Table::rows);
+    // The last chance to stop. From here on it is done exactly once.
+    cancel.check().map_err(|e| stopped(shared, e))?;
+    let mut store = lock();
+    let store = store.as_mut().ok_or_else(|| Failure::new("shutdown", "the server is shutting down"))?;
+    let stored = catch_unwind(AssertUnwindSafe(|| store.switch_tables(vec![(d.table.clone(), table)])));
+    stored.unwrap_or_else(|_| Err(Error::Io("storing crashed".into()))).map_err(|e| failure(e, store))?;
+    let now = Arc::new(store.database().clone());
+    shared.tables.publish(now.clone());
+    // Stored, so whatever happens here must not look like a failure.
+    let _ = catch_unwind(AssertUnwindSafe(|| (w.changed)(&now, &d.table, rows)));
+    Ok(Answer::Changed { rows, done })
+}
+
+/// Execute a statement that changes the rows of a table. Any error but `storage` means that nothing was changed.
+pub(crate) fn write(shared: &Shared, statement: &Statement, cancel: &Cancel) -> Result<Answer, Failure> {
+    let w = shared.tables.writer()?;
     let _turn = w.turn.enter(cancel).map_err(|e| stopped(shared, e))?;
     let db = shared.tables.snapshot();
     // This part may be tried and repeated, as it only computes the rows.
@@ -163,22 +224,12 @@ pub(crate) fn write(shared: &Shared, statement: &Statement, cancel: &Cancel) -> 
     let mut store = w.store.lock().unwrap_or_else(PoisonError::into_inner);
     let store = store.as_mut().ok_or_else(|| Failure::new("shutdown", "the server is shutting down"))?;
     let stored = catch_unwind(AssertUnwindSafe(|| store.replace_rows(&effect.table, &effect.removed, &effect.added)));
-    stored.unwrap_or_else(|_| Err(Error::Io("storing crashed".into()))).map_err(|e| match e {
-        Error::Rejected(m) => Failure::new("execution", m),
-        Error::Failed => {
-            let m = "nothing was changed, because an earlier write failed; restart the server to write again";
-            Failure::new("read-only", m)
-        }
-        e => {
-            let m = format!("{e}; only a restart of the server shows whether the change was stored, until then nothing can be written");
-            Failure::new("storage", m)
-        }
-    })?;
+    stored.unwrap_or_else(|_| Err(Error::Io("storing crashed".into()))).map_err(|e| failure(e, store))?;
     if w.is_due(store) && let Some(wake) = &*w.wake.lock().unwrap_or_else(PoisonError::into_inner) {
         let _ = wake.send(());
     }
     let now = Arc::new(store.database().clone());
-    *shared.tables.current.lock().unwrap_or_else(PoisonError::into_inner) = now.clone();
+    shared.tables.publish(now.clone());
     if effect.rows > 0 {
         // The change is stored, so whatever happens here must not look like a failure.
         let _ = catch_unwind(AssertUnwindSafe(|| (w.changed)(&now, &effect.table, effect.rows)));
@@ -202,6 +253,8 @@ fn prepare(
             let done = if c.columns.is_empty() { "deleted" } else { "updated" };
             Ok(Effect { table: c.table.clone(), rows: new.rows(), removed: new.removed, added: new.added, done })
         }
-        Statement::Query(_) => Err(jssdb_types::Error::Validation("a query changes nothing".into())),
+        Statement::Query(_) | Statement::Define(_) => {
+            Err(jssdb_types::Error::Validation("this changes no rows".into()))
+        }
     }
 }

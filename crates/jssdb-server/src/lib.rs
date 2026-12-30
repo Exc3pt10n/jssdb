@@ -364,6 +364,7 @@ fn answer(shared: &Shared, socket: &Arc<TcpStream>, language: Language, text: &[
         Language::Sql => {
             match jssdb_sql::compile_statement(text, db).map_err(|e| Failure::new("sql", e.to_string()))? {
                 Statement::Query(q) => (q.plan.clone(), Some(q)),
+                Statement::Define(d) => return tables::define(shared, &d, &limited),
                 change => return tables::write(shared, &change, &limited),
             }
         }

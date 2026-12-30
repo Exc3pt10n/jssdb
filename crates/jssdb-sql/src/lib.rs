@@ -1,15 +1,17 @@
-//! A limited SQL frontend for SELECT, INSERT, DELETE and UPDATE. It translates text into a JQIR
-//! plan, which must still pass `jssdb_jqir::validate`. The supported subset is in `docs/sql.md`.
+//! A limited SQL frontend for queries, changes of rows, and creating and dropping tables. It translates text
+//! into JQIR plans, which must still pass `jssdb_jqir::validate`. The supported subset is in `docs/sql.md`.
 #![forbid(unsafe_code)]
 
 mod change;
 mod compile;
+mod define;
 mod insert;
 mod lexer;
 mod parser;
 mod types;
 
 pub use change::{Change, Replacement};
+pub use define::{Define, Defined};
 pub use insert::Insert;
 
 use jssdb_jqir::{Catalog, Plan};
@@ -94,20 +96,22 @@ pub enum Statement {
     Query(Query),
     Change(Change),
     Insert(Insert),
+    /// Creates, replaces or drops a table.
+    Define(Define),
 }
 
 /// Translate one SELECT statement. Names are resolved against `catalog`.
 pub fn compile(sql: &str, catalog: &dyn Catalog) -> Result<Query, SqlError> {
     match compile_statement(sql, catalog)? {
         Statement::Query(q) => Ok(q),
-        Statement::Change(_) | Statement::Insert(_) => {
-            let message = "INSERT, DELETE and UPDATE, since tables can only be read here".into();
+        _ => {
+            let message = "statements that change something, since tables can only be read here".into();
             Err(SqlError::new(sql, 0, ErrorKind::Unsupported, message))
         }
     }
 }
 
-/// Translate one SELECT, INSERT, DELETE or UPDATE statement.
+/// Translate one statement.
 pub fn compile_statement(sql: &str, catalog: &dyn Catalog) -> Result<Statement, SqlError> {
     let fail = |(offset, kind, message)| SqlError::new(sql, offset, kind, message);
     if sql.len() > MAX_SQL_BYTES {
@@ -118,6 +122,7 @@ pub fn compile_statement(sql: &str, catalog: &dyn Catalog) -> Result<Statement, 
         parser::Statement::Select(s) => compile::compile(&s, catalog).map(Statement::Query),
         parser::Statement::Edit(e) => change::compile_change(sql, e, catalog).map(Statement::Change),
         parser::Statement::Insert(i) => insert::compile_insert(i, catalog).map(Statement::Insert),
+        parser::Statement::Define(d) => define::compile_define(d, catalog).map(Statement::Define),
     });
     done.map_err(fail)
 }
