@@ -108,6 +108,11 @@ impl Writer {
                 self.node(left);
                 self.node(right);
             }
+            Node::Union { inputs } => {
+                self.0.push(9);
+                self.uint(inputs.len() as u64);
+                inputs.iter().for_each(|n| self.node(n));
+            }
             Node::Sort { keys, input } => {
                 self.0.push(5);
                 self.uint(keys.len() as u64);
@@ -296,6 +301,7 @@ impl Reader<'_> {
                 }
                 self.node(d)?.slice(skip, count)
             }
+            9 => Node::Union { inputs: self.many(|r| r.node(d))? },
             _ => return err("unknown node tag"),
         })
     }

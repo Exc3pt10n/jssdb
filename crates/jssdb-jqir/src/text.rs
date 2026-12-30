@@ -215,6 +215,7 @@ fn node(s: &Sexp) -> Result<Node> {
             left: node(l)?.into(),
             right: node(r)?.into(),
         },
+        ("union", inputs) => Node::Union { inputs: inputs.iter().map(node).collect::<Result<_>>()? },
         ("sort", [keys, n]) => Node::Sort {
             keys: keys.list()?.iter().map(sort_key).collect::<Result<_>>()?,
             input: node(n)?.into(),
@@ -365,6 +366,7 @@ fn show_node(n: &Node, indent: usize, o: &mut String) {
         es.join(" ")
     };
     let _ = write!(o, "\n{}", " ".repeat(indent));
+    let several: Vec<&Node>;
     let inputs: &[&Node] = match n {
         Node::Scan { table, columns } => {
             let _ = write!(o, "(scan {}", quote(table));
@@ -398,6 +400,11 @@ fn show_node(n: &Node, indent: usize, o: &mut String) {
                 let _ = write!(o, " {}", show(c));
             }
             &[left, right]
+        }
+        Node::Union { inputs } => {
+            o.push_str("(union");
+            several = inputs.iter().collect();
+            &several
         }
         Node::Sort { keys, input } => {
             let show_key = |k: &SortKey| {

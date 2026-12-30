@@ -204,3 +204,28 @@ fn schema_drift_and_limits_are_caught() {
         assert!(matches!(execute(&plan, &d, b, Limits::default()), Err(Error::Validation(_))));
     }
 }
+
+#[test]
+fn union_keeps_repeated_rows_and_the_first_names() {
+    let d = db("a:i64,b:i64?,c:utf8\n1,10,x\n2,,y\n");
+    let first = || scan("t", &[0, 2]);
+    let second = || scan("t", &[1, 2]).filter(is_null(col(0)));
+    let all = Node::Union { inputs: vec![first(), second(), first()] };
+    let sorted = all.clone().sort(vec![]);
+    let x = || vec![i(1), s("x")];
+    let y = || vec![i(2), s("y")];
+    assert_eq!(run_all(&d, sorted).unwrap(), vec![x(), x(), y(), y(), vec![N, s("y")]]);
+    let plan = validate(all.clone().into_plan(&d), &d).unwrap();
+    // Nullable as soon as one input is.
+    assert_eq!(plan.output_schema().fields, vec![Field::new("a", Int64, true), Field::new("c", Utf8, false)]);
+    // The consumer reads one column, and groups across inputs.
+    let grouped = all.clone().aggregate(vec![("c", col(1))], vec![agg("n", AggFunc::Count, None)]).sort(vec![]);
+    assert_eq!(run_all(&d, grouped).unwrap(), vec![vec![s("x"), i(2)], vec![s("y"), i(3)]]);
+    // Both sides of a join. NULL matches nothing.
+    let other = first().project(vec![("k", col(0))]).union(scan("t", &[0]));
+    let joined = all.join(other, &[(0, 0)]).aggregate(vec![], vec![agg("n", AggFunc::Count, None)]);
+    assert_eq!(run_all(&d, joined).unwrap(), vec![vec![i(8)]]);
+    // An error in any input is one of the whole.
+    let bad = first().union(first().project(vec![("a", arith(ArithOp::Div, col(0), int(0))), ("c", col(1))]));
+    assert_eq!(run_all(&d, bad).unwrap_err(), Error::DivisionByZero);
+}

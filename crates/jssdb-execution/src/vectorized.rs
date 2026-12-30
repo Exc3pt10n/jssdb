@@ -13,6 +13,7 @@ use crate::memory::{Held, Memory, heap, reserve, row_bytes};
 use crate::{kernels as k, sort_rows};
 use jssdb_jqir::{
     AggFunc, Aggregate, ArithOp, CmpOp, Expr, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
+    node_width,
 };
 use jssdb_storage::{Column, ColumnData, Database, Dictionary, ZONE_ROWS, Zones, get_bit};
 use jssdb_types::{
@@ -1063,7 +1064,9 @@ impl<'a> Exec<'a> {
                 p.ops.push(Op::Probe(table));
                 Ok(p)
             }
-            _ => Ok(Pipeline::chunks(self.chunks(node)?, self.opts.batch)),
+            Node::Aggregate { .. } | Node::Union { .. } | Node::Sort { .. } | Node::Limit { .. } => {
+                Ok(Pipeline::chunks(self.gather(node, used)?, self.opts.batch))
+            }
         }
     }
 
@@ -1074,12 +1077,24 @@ impl<'a> Exec<'a> {
 
     /// Materialise a sub-plan as columns.
     fn chunks(&self, node: &'a Node) -> Result<Vec<Chunk<'a>>> {
+        self.gather(node, &vec![true; node_width(node)])
+    }
+
+    /// `chunks`, but columns not in `used` may be missing.
+    fn gather(&self, node: &'a Node, used: &[bool]) -> Result<Vec<Chunk<'a>>> {
         match node {
             Node::Aggregate { keys, aggs, input } => self.aggregate(node, keys, aggs, input),
             Node::Sort { .. } | Node::Limit { .. } => self.sorted_chunks(node),
-            _ => {
-                let types: Vec<_> = self.types(node)?.into_iter().map(Some).collect();
-                let p = self.pipeline(node, &vec![true; types.len()])?;
+            Node::Union { inputs } => {
+                let mut all = Vec::new();
+                for input in inputs {
+                    all.append(&mut self.gather(input, used)?);
+                }
+                Ok(all)
+            }
+            Node::Scan { .. } | Node::Filter { .. } | Node::Project { .. } | Node::Join { .. } => {
+                let types: Vec<_> = self.types(node)?.into_iter().zip(used).map(|(t, u)| u.then_some(t)).collect();
+                let p = self.pipeline(node, used)?;
                 let parts = self.fold(&p, || self.collector(&types))?;
                 let chunk = |p: Collect<'a>| Chunk {
                     len: p.len,
@@ -1130,6 +1145,12 @@ impl<'a> Exec<'a> {
             Node::Join { left, right, .. } => {
                 let n = self.types(left).ok()?.len();
                 if c < n { self.int_bounds(left, c) } else { self.int_bounds(right, c - n) }
+            }
+            // An input without values has no bounds, and then neither has the union.
+            Node::Union { inputs } => {
+                let mut all = inputs.iter().map(|n| self.int_bounds(n, c));
+                let first = all.next()??;
+                all.try_fold(first, |(lo, hi), b| b.map(|(l, h)| (lo.min(l), hi.max(h))))
             }
             Node::Aggregate { .. } => None,
         }

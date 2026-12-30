@@ -29,6 +29,7 @@ fn sample() -> Plan {
         ])
         .aggregate(vec![("c", col(1))], vec![agg("s", AggFunc::Sum, Some(col(0))), agg("n", AggFunc::Count, None)])
         .join(scan("t", &[2, 0]).project(vec![("d", col(0)), ("e", null(Int64))]), &[(0, 0)])
+        .union(scan("t", &[2, 0]).project(vec![("c", col(0)), ("s", to_f64(col(1))), ("n", int(1)), ("d", col(0)), ("e", col(1))]))
         .sort(vec![key])
         .slice(2, 3)
         .into_plan(&c)
@@ -59,6 +60,10 @@ fn validator_rejects_bad_plans() {
     assert!(rejects(s().join(s(), &[(0, 0)])).contains("duplicate"));
     assert!(rejects(s().join(s(), &[(0, 1)])).contains("cannot join"));
     assert!(rejects(s().join(s(), &[])).contains("at least one key"));
+    assert!(rejects(s().union(scan("t", &[0]))).contains("3 columns with 1"));
+    assert!(rejects(s().union(scan("t", &[1, 0, 2]))).contains("unite i64 with f64"));
+    assert!(rejects(Node::Union { inputs: vec![s()] }).contains("two inputs"));
+    assert!(rejects(Node::Union { inputs: vec![] }).contains("two inputs"));
     let like = || text_fn(TextFn::like("a"), col(0));
     assert!(rejects(s().filter(like())).contains("needs utf8"));
     assert!(rejects(s().project(vec![("x", if_else(boolean(true), col(0), col(1)))])).contains("equal types"));

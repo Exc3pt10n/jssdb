@@ -6,15 +6,15 @@ use jssdb_types::{DataType, Meaning, Value};
 use std::rc::Rc;
 
 /// Words that cannot be used as identifiers without quotes.
-const RESERVED: [&str; 32] = [
+const RESERVED: [&str; 34] = [
     "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "BY", "LIMIT", "AS", "ON", "JOIN",
     "INNER", "AND", "OR", "NOT", "IN", "IS", "NULL", "BETWEEN", "TRUE", "FALSE", "CAST", "ASC",
-    "DESC", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "CROSS", "INTERVAL",
+    "DESC", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "CROSS", "INTERVAL", "UNION", "ALL",
 ];
 /// Also reserved: they start or join constructs that are not implemented.
-const UNSUPPORTED: [&str; 34] = [
+const UNSUPPORTED: [&str; 32] = [
     "LEFT", "RIGHT", "FULL", "OUTER", "NATURAL", "ASOF", "SEMI", "ANTI", "POSITIONAL",
-    "LATERAL", "USING", "DISTINCT", "ALL", "ANY", "SOME", "UNION", "INTERSECT", "EXCEPT", "OFFSET",
+    "LATERAL", "USING", "DISTINCT", "ANY", "SOME", "INTERSECT", "EXCEPT", "OFFSET",
     "FETCH", "WITH", "WINDOW", "OVER", "FILTER", "QUALIFY", "ILIKE", "SIMILAR",
     "GLOB", "EXISTS", "VALUES", "COLLATE", "TABLESAMPLE", "ISNULL", "NOTNULL",
 ];
@@ -30,6 +30,15 @@ pub struct Select {
     pub order: Vec<Order>,
     pub limit: Option<u64>,
     pub offset: u64,
+}
+
+impl Select {
+    /// `SELECT * FROM input`.
+    fn all_of(input: Input, pos: usize) -> Select {
+        let from = Source { input, name: None, columns: vec![], pos, on: None, left: false };
+        let items = vec![Item::Star { table: None, pos }];
+        Select { distinct: false, items, from: vec![from], filter: None, group: vec![], having: None, order: vec![], limit: None, offset: 0 }
+    }
 }
 
 #[derive(Debug)]
@@ -57,6 +66,8 @@ pub enum Input {
     Table(String),
     /// In parentheses, or defined by WITH and then shared by all who use it.
     Subquery(Rc<Select>),
+    /// The rows of all parts. Repeated rows of the first `distinct` parts together are dropped.
+    Union { parts: Vec<Select>, distinct: usize },
 }
 
 #[derive(Debug)]
@@ -346,7 +357,7 @@ impl Parser<'_> {
                 self.definition(outer)?;
             }
         }
-        let s = self.body();
+        let s = self.union();
         self.definitions.truncate(outer);
         s
     }
@@ -385,6 +396,54 @@ impl Parser<'_> {
         Ok(columns)
     }
 
+    /// Parts joined by UNION, and what applies to all of them.
+    fn union(&mut self) -> Res<Select> {
+        let pos = self.pos();
+        let (first, enclosed) = self.part()?;
+        let (mut parts, mut distinct) = (vec![first], 0);
+        while self.word("UNION") {
+            let all = self.word("ALL");
+            if !all {
+                self.word("DISTINCT");
+            }
+            parts.push(self.part()?.0);
+            // It drops what earlier ones have kept.
+            distinct = if all { distinct } else { parts.len() };
+        }
+        let tail = ["ORDER", "LIMIT", "OFFSET"].into_iter().any(|w| self.is_word(w));
+        let mut s = if parts.len() > 1 {
+            Select::all_of(Input::Union { parts, distinct }, pos)
+        } else {
+            let one = parts.remove(0);
+            // In parentheses it may have an order and a limit of its own.
+            if enclosed && tail { Select::all_of(Input::Subquery(one.into()), pos) } else { one }
+        };
+        if self.word("ORDER") {
+            self.need_word("BY")?;
+            s.order.push(self.order()?);
+            while self.sym(",") {
+                s.order.push(self.order()?);
+            }
+        }
+        if self.word("LIMIT") {
+            s.limit = Some(self.count("LIMIT")?);
+        }
+        if self.word("OFFSET") {
+            s.offset = self.count("OFFSET")?;
+        }
+        Ok(s)
+    }
+
+    /// A SELECT without ORDER BY and LIMIT, or any query in parentheses, and which of them it is.
+    fn part(&mut self) -> Res<(Select, bool)> {
+        if !self.sym("(") {
+            return Ok((self.body()?, false));
+        }
+        let s = self.nested(Self::select)?;
+        self.need_sym(")")?;
+        Ok((s, true))
+    }
+
     fn body(&mut self) -> Res<Select> {
         self.need_word("SELECT")?;
         let distinct = self.word("DISTINCT");
@@ -398,7 +457,7 @@ impl Parser<'_> {
         while self.sym(",") {
             items.push(self.item()?);
         }
-        if matches!(self.tok(), Tok::End | Tok::Sym(";" | ")")) {
+        if matches!(self.tok(), Tok::End | Tok::Sym(";" | ")")) || self.is_word("UNION") {
             return unsupported(self.pos(), "SELECT without FROM");
         }
         self.need_word("FROM")?;
@@ -438,17 +497,7 @@ impl Parser<'_> {
             }
         }
         let having = if self.word("HAVING") { Some(self.expr()?) } else { None };
-        let mut order = Vec::new();
-        if self.word("ORDER") {
-            self.need_word("BY")?;
-            order.push(self.order()?);
-            while self.sym(",") {
-                order.push(self.order()?);
-            }
-        }
-        let limit = if self.word("LIMIT") { Some(self.count("LIMIT")?) } else { None };
-        let offset = if self.word("OFFSET") { self.count("OFFSET")? } else { 0 };
-        Ok(Select { distinct, items, from, filter, group, having, order, limit, offset })
+        Ok(Select { distinct, items, from, filter, group, having, order: vec![], limit: None, offset: 0 })
     }
 
     fn item(&mut self) -> Res<Item> {

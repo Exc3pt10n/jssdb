@@ -7,7 +7,8 @@ Differential tests cannot expose a bug there, so both have direct tests; `ExactS
 checked against 600 vectors from CPython's `math.fsum`.
 
 **Vectorized** lowers a logical plan to pipelines: a source plus filter, project and probe
-steps. Join builds, aggregates and sorts are materialised first.
+steps. Join builds, aggregates, sorts and unions are materialised first, a union
+only with the columns that are read.
 
 - Batches hold 2048 rows. Filters mark rows in a bitmap instead of copying them.
 - Integer arithmetic runs on whole batches and tracks overflow. Only if a batch overflows

@@ -169,6 +169,7 @@ fn scanned(n: &Node) -> Lowering<&str> {
         Node::Filter { input, .. } | Node::Project { input, .. } => scanned(input),
         Node::Aggregate { .. } => Err("nested aggregate".into()),
         Node::Join { .. } => Err("join".into()),
+        Node::Union { .. } => Err("union".into()),
         Node::Sort { .. } | Node::Limit { .. } => Err("sort or limit below an aggregate".into()),
     }
 }

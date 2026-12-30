@@ -179,6 +179,7 @@ impl<'s> Estimator<'s> {
         let inputs = match node {
             Node::Scan { .. } => vec![],
             Node::Join { left, right, .. } => vec![self.walk(left), self.walk(right)],
+            Node::Union { inputs } => inputs.iter().map(|n| self.walk(n)).collect(),
             Node::Filter { input, .. } | Node::Project { input, .. } | Node::Aggregate { input, .. }
             | Node::Sort { input, .. } | Node::Limit { input, .. } => vec![self.walk(input)],
         };
@@ -188,6 +189,11 @@ impl<'s> Estimator<'s> {
     /// Describe `node`'s output given its inputs' descriptions.
     pub fn derive(&mut self, node: &Node, mut inputs: Vec<Rel>) -> Rel {
         self.features.operators += 1.0;
+        if let Node::Union { .. } = node {
+            let rel = self.union(inputs);
+            self.sizes.push(rel.rows);
+            return rel;
+        }
         let second = if inputs.len() > 1 { inputs.pop() } else { None };
         let rel = match (node, inputs.pop(), second) {
             (Node::Scan { table, columns }, ..) => self.scan(table, columns),
@@ -232,6 +238,41 @@ impl<'s> Estimator<'s> {
         };
         self.sizes.push(rel.rows);
         rel
+    }
+
+    /// All inputs are read as a whole. No sample is left, since those of the inputs stand
+    /// for different numbers of rows.
+    fn union(&mut self, inputs: Vec<Rel>) -> Rel {
+        inputs.iter().for_each(|r| self.touch_all(r));
+        let rows: f64 = inputs.iter().map(|r| r.rows).sum();
+        let mean = |c: usize, f: fn(&Col) -> f64| {
+            let total: f64 = inputs.iter().map(|r| f(&r.cols[c]) * r.rows).sum();
+            if rows > 0.0 { total / rows } else { 0.0 }
+        };
+        // Inputs mostly draw on the same values, unless their ranges are known to differ.
+        let distinct = |c: usize, f: fn(&Col) -> f64| {
+            let mut all: Vec<&Col> = inputs.iter().map(|r| &r.cols[c]).collect();
+            all.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+            let largest = all.iter().map(|c| f(c)).fold(0.0, f64::max);
+            let apart = all.windows(2).all(|w| w[0].hi < w[1].lo);
+            if apart { all.iter().map(|c| f(c)).sum() } else { largest }
+        };
+        // A bound that is unknown for one input is unknown for all.
+        let bound = |c: usize, f: fn(&Col) -> f64, g: fn(f64, f64) -> f64| {
+            let all = inputs.iter().map(|r| f(&r.cols[c]));
+            all.reduce(|a, b| if a.is_nan() || b.is_nan() { f64::NAN } else { g(a, b) }).unwrap_or(f64::NAN)
+        };
+        let col = |c| Col {
+            origin: None,
+            distinct: distinct(c, |c| c.distinct),
+            domain: distinct(c, |c| c.domain),
+            null_fraction: mean(c, |c| c.null_fraction),
+            lo: bound(c, |c| c.lo, f64::min),
+            hi: bound(c, |c| c.hi, f64::max),
+            bytes: mean(c, |c| c.bytes),
+        };
+        let cols = (0..inputs.first().map_or(0, |r| r.cols.len())).map(col).collect();
+        Rel { rows, cols, sample: None, full: false, scan: None }
     }
 
     fn scan(&mut self, table: &str, columns: &[usize]) -> Rel {
@@ -600,6 +641,7 @@ fn shape(n: &Node) -> u64 {
                 kind => hash(22, &[*kind as u64, condition.as_ref().map_or(0, shape_expr), inner]),
             }
         }
+        Node::Union { inputs } => hash(23, &inputs.iter().map(shape).collect::<Vec<_>>()),
         Node::Sort { keys, input } => {
             let key = |k: &jssdb_jqir::SortKey| {
                 (k.column as u64) << 2 | u64::from(k.descending) << 1 | u64::from(k.nulls_first)
