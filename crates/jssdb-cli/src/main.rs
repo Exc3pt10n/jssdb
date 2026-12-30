@@ -254,8 +254,8 @@ fn recover(mut o: Options) -> AnyResult<()> {
     for (f, lost) in &found.columns {
         let left_out = if o.without.contains(&f.name) { " (left out)" } else { "" };
         match lost.is_empty() {
-            true => println!("  {}:{}{left_out} intact", f.name, f.ty),
-            false => println!("  {}:{}{left_out} lost in {} rows: {}", f.name, f.ty, count(lost), row_list(lost)),
+            true => println!("  {}:{}{left_out} intact", f.name, f.type_name()),
+            false => println!("  {}:{}{left_out} lost in {} rows: {}", f.name, f.type_name(), count(lost), row_list(lost)),
         }
     }
     let (kept, lost) = (found.table.rows(), found.lost_rows());
