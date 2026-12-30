@@ -568,3 +568,93 @@ fn damaged_messages() {
     }
     assert_eq!(Client::new(&s).sql("SELECT count(*) FROM t")[1], "row 3");
 }
+
+/// `system_tables.txt` has queries with what a real PostgreSQL 16 answered to them, for the same table `t`. Many are those
+/// that psql, pgJDBC, Npgsql and SQLAlchemy send to find out what tables and columns there are. The others try single
+/// features of SQL. Left out are queries whose answers must differ, for example because they contain numbers of tables.
+#[test]
+fn system_tables_answer_like_postgresql() {
+    let s = start("system", Options::default());
+    let mut c = Client::with(s.addr, &["user", "seb", "database", "sys"]);
+    let mut n = 0;
+    for case in include_str!("system_tables.txt").replace('\r', "").split("\n\n").filter(|c| !c.is_empty()) {
+        let (sql, want) = case.split_once('\n').unwrap();
+        let mut got = c.sql(sql);
+        if want.starts_with("ERROR") {
+            assert!(got[0].starts_with(want), "{sql}\n{got:?}");
+        } else {
+            assert_eq!(got.pop().unwrap(), "ready I", "{sql}");
+            got.pop();
+            assert_eq!(got.join("\n"), want, "{sql}");
+        }
+        n += 1;
+    }
+    assert!(n > 130, "{n}");
+}
+
+#[test]
+fn system_tables_with_parameters() {
+    let s = start("system-params", Options::default());
+    let mut c = Client::new(&s);
+    // The types come from what the parameters are compared with.
+    let sql = "SELECT relname, relnatts, relkind, reltuples, $4::int4[] FROM pg_class WHERE relname = $1 AND relnatts > $2 AND relkind = ANY ($3) AND oid = $5";
+    c.send(&[parse("", sql, &[]), describe(b'S', "")].concat());
+    assert_eq!(c.sync(), ["1", "params [19, 21, 1002, 1007, 26]", "columns relname:19 relnatts:21 relkind:18 reltuples:700 int4:1007", "ready I"]);
+    let oid = c.sql("SELECT 't'::regclass::oid")[1][4..].to_string();
+    let params = [Some("t"), Some("5"), Some("{r,v}"), Some("{1,NULL}"), Some(&oid)];
+    for (binary, want) in [(false, "row t|6|r|3|{1,NULL}".to_string()), (true, String::new())] {
+        c.send(&[parse("", sql, &[]), bind("", "", &params, binary), describe(b'P', ""), execute("", 0)].concat());
+        let got = c.sync();
+        if binary {
+            // Dimensions, whether there is a NULL, the type, the length, the first position and the elements.
+            let array = [1u32, 1, 23, 2, 1, 4, 1, u32::MAX].map(u32::to_be_bytes).concat();
+            assert_eq!(got[3], format!("row t|{:?}|r|{:?}|{array:?}", [0, 6], 3f32.to_be_bytes()));
+        } else {
+            assert_eq!(got[3], want);
+        }
+        assert_eq!(got[4..], ["SELECT 1", "ready I"]);
+    }
+    c.send(&whole("SELECT relname FROM pg_class WHERE oid = $1", &[Some("x")]));
+    assert!(c.sync()[1].starts_with("ERROR 22P02"));
+    // In portions.
+    c.send(&[parse("", "SELECT generate_series(1, 3)", &[]), bind("", "", &[], false), execute("", 2), execute("", 2)].concat());
+    assert_eq!(c.sync(), ["1", "2", "row 1", "row 2", "s", "row 3", "SELECT 1", "ready I"]);
+    // A client may wait for an error before it sends Sync.
+    c.send(&[parse("", "SELECT nope()  FROM pg_class", &[]), message(b'H', &[])].concat());
+    assert_eq!(c.next().unwrap().0, b'E');
+    assert_eq!(c.sync(), ["ready I"]);
+}
+
+#[test]
+fn system_tables_know_the_present() {
+    let s = start("system-now", Options { query_timeout: Some(Duration::from_millis(300)), ..Options::default() });
+    let mut c = Client::new(&s);
+    let tables = "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1";
+    assert_eq!(c.sql("CREATE TABLE \"Größe\" AS SELECT k, p FROM t")[0], "CREATE TABLE");
+    assert_eq!(c.sql(tables)[1..3], ["row Größe", "row t"]);
+    assert_eq!(c.sql("SELECT '\"Größe\"'::regclass, to_regclass('nope'), has_table_privilege('t', 'INSERT, TRUNCATE')")[1], "row \"Größe\"|NULL|t");
+    assert_eq!(c.sql("SELECT current_database(), current_user, current_setting('server_version_num') FROM pg_am LIMIT 1")[1], "row wh|me|150000");
+    // Settings can be changed by a query.
+    assert_eq!(c.sql("SELECT set_config('application_name', 'x', false) FROM pg_am LIMIT 1")[0], "application_name=x");
+    assert_eq!(c.sql("SHOW application_name")[1], "row x");
+    assert!(c.sql("SELECT set_config('server_version', '1', false)")[0].starts_with("ERROR 55P02"));
+    for (sql, state) in [
+        ("SELECT * FROM pg_class c JOIN t ON t.s = c.relname", "0A000"),
+        ("SELECT * FROM pg_nope JOIN pg_class ON true", "42P01"),
+        ("SELECT count(*) FROM pg_attribute a, pg_attribute b, pg_attribute c WHERE a.attnum + b.attnum + c.attnum = -5", "57014"),
+        ("WITH RECURSIVE r(n) AS (SELECT oid FROM pg_am UNION ALL SELECT n FROM r) SELECT count(*) FROM r", "57014"),
+        ("SELECT '((((' FROM pg_am WHERE amname ~ '(((('", "2201B"),
+    ] {
+        let r = c.sql(sql);
+        // Where the machine is fast, the memory is used up before the time is over.
+        assert!(r[0].starts_with(&format!("ERROR {state}")) || (state == "57014" && r[0].starts_with("ERROR 54000")), "{sql}\n{r:?}");
+    }
+    for deep in [format!("SELECT {}1{} FROM pg_am", "(".repeat(100_000), ")".repeat(100_000)), format!("SELECT {}true FROM pg_am", "NOT ".repeat(100_000)),
+        format!("SELECT 1{} FROM pg_am", "+1".repeat(100_000)), format!("SELECT * FROM {}pg_am{}", "(".repeat(100_000), ")".repeat(100_000)),
+        format!("SELECT 1{} FROM pg_am", "::int8".repeat(100_000))] {
+        assert!(c.sql(&deep)[0].starts_with("ERROR 54001"));
+    }
+    // As deep as is allowed.
+    let deep = format!("SELECT {}1{} FROM pg_am LIMIT 1", "(SELECT ".repeat(25), ")".repeat(25));
+    assert_eq!(c.sql(&deep)[1], "row 1");
+}

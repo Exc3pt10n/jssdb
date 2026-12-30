@@ -112,7 +112,7 @@ pub fn write(out: &mut Vec<u8>, f: &Field, v: &Value, oid: u32, binary: bool) ->
     Ok(true)
 }
 
-fn float(v: f64) -> String {
+pub fn float(v: f64) -> String {
     if v.is_infinite() {
         return if v > 0.0 { "Infinity" } else { "-Infinity" }.into();
     }
@@ -134,7 +134,7 @@ fn era(v: i64, format: fn(i64) -> String) -> String {
 }
 
 /// A number written with digits, a point and a sign, or NaN, as groups of four digits.
-fn write_numeric(out: &mut Vec<u8>, text: &str) {
+pub fn write_numeric(out: &mut Vec<u8>, text: &str) {
     let mut head = |groups: &[i16], weight: i16, sign: u16, places: i16| {
         out.extend((groups.len() as i16).to_be_bytes());
         out.extend(weight.to_be_bytes());

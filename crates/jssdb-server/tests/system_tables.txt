@@ -1,0 +1,683 @@
+SELECT n.nspname as "Schema", c.relname as "Name", CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type", pg_catalog.pg_get_userbyid(c.relowner) as "Owner" FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam WHERE c.relkind IN ('r','p','') AND n.nspname <> 'pg_catalog' AND n.nspname !~ '^pg_toast' AND n.nspname <> 'information_schema' AND pg_catalog.pg_table_is_visible(c.oid) ORDER BY 1,2
+columns Schema:19 Name:19 Type:25 Owner:19
+row public|t|table|seb
+
+SELECT n.nspname as "Schema", c.relname as "Name", CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type", pg_catalog.pg_get_userbyid(c.relowner) as "Owner" FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam WHERE c.relkind IN ('r','p','v','m','S','f','') AND n.nspname <> 'pg_catalog' AND n.nspname !~ '^pg_toast' AND n.nspname <> 'information_schema' AND pg_catalog.pg_table_is_visible(c.oid) ORDER BY 1,2
+columns Schema:19 Name:19 Type:25 Owner:19
+row public|t|table|seb
+
+SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid) LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) WHERE c.oid = 't'::regclass
+columns relchecks:21 relkind:18 relhasindex:16 relhasrules:16 relhastriggers:16 relrowsecurity:16 relforcerowsecurity:16 relhasoids:16 relispartition:16 ?column?:25 reltablespace:26 reloftype:25 relpersistence:18 relreplident:18 amname:19
+row 0|r|f|f|f|f|f|f|f||0||p|d|heap
+
+SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) FROM pg_catalog.pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef), a.attnotnull, (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation, a.attidentity, a.attgenerated FROM pg_catalog.pg_attribute a WHERE a.attrelid = 't'::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum
+columns attname:19 format_type:25 pg_get_expr:25 attnotnull:16 attcollation:19 attidentity:18 attgenerated:18
+row k|bigint|NULL|t|NULL||
+row s|text|NULL|f|NULL||
+row x|double precision|NULL|f|NULL||
+row p|numeric(18,2)|NULL|f|NULL||
+row d|date|NULL|f|NULL||
+row b|boolean|NULL|f|NULL||
+
+SELECT pol.polname, pol.polpermissive, CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END, pg_catalog.pg_get_expr(pol.polqual, pol.polrelid), pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid), CASE pol.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE' END AS cmd FROM pg_catalog.pg_policy pol WHERE pol.polrelid = 't'::regclass ORDER BY 1
+columns polname:19 polpermissive:16 array_to_string:25 pg_get_expr:25 pg_get_expr:25 cmd:25
+
+SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname, pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns, 'd' = any(stxkind) AS ndist_enabled, 'f' = any(stxkind) AS deps_enabled, 'm' = any(stxkind) AS mcv_enabled, stxstattarget FROM pg_catalog.pg_statistic_ext WHERE stxrelid = 't'::regclass ORDER BY nsp, stxname
+columns oid:26 stxrelid:2205 nsp:25 stxname:19 columns:25 ndist_enabled:16 deps_enabled:16 mcv_enabled:16 stxstattarget:23
+
+SELECT pubname , NULL , NULL FROM pg_catalog.pg_publication p JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid WHERE pc.oid ='t'::regclass and pg_catalog.pg_relation_is_publishable('t'::regclass) UNION SELECT pubname , pg_get_expr(pr.prqual, c.oid) , (CASE WHEN pr.prattrs IS NOT NULL THEN (SELECT string_agg(attname, ', ') FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s, pg_catalog.pg_attribute WHERE attrelid = pr.prrelid AND attnum = prattrs[s]) ELSE NULL END) FROM pg_catalog.pg_publication p JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid WHERE pr.prrelid = 't'::regclass UNION SELECT pubname , NULL , NULL FROM pg_catalog.pg_publication p WHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('t'::regclass) ORDER BY 1
+columns pubname:19 ?column?:25 ?column?:25
+
+SELECT c.oid::pg_catalog.regclass FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i WHERE c.oid = i.inhparent AND i.inhrelid = 't'::regclass AND c.relkind != 'p' AND c.relkind != 'I' ORDER BY inhseqno
+columns oid:2205
+
+SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid) FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text
+columns oid:2205 relkind:18 inhdetachpending:16 pg_get_expr:25
+
+SELECT n.nspname as "Schema", c.relname as "Name", CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type", pg_catalog.pg_get_userbyid(c.relowner) as "Owner" FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('v','') AND n.nspname <> 'pg_catalog' AND n.nspname !~ '^pg_toast' AND n.nspname <> 'information_schema' AND pg_catalog.pg_table_is_visible(c.oid) ORDER BY 1,2
+columns Schema:19 Name:19 Type:25 Owner:19
+
+SELECT n.nspname as "Schema", p.proname as "Name", pg_catalog.pg_get_function_result(p.oid) as "Result data type", pg_catalog.pg_get_function_arguments(p.oid) as "Argument data types", CASE p.prokind WHEN 'a' THEN 'agg' WHEN 'w' THEN 'window' WHEN 'p' THEN 'proc' ELSE 'func' END as "Type" FROM pg_catalog.pg_proc p LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE pg_catalog.pg_function_is_visible(p.oid) AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema' ORDER BY 1, 2, 4
+columns Schema:19 Name:19 Result data type:25 Argument data types:25 Type:25
+
+SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, pg_catalog.array_to_string(c.reloptions || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x), ', ') , c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid) LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) WHERE c.oid = 't'::regclass
+columns relchecks:21 relkind:18 relhasindex:16 relhasrules:16 relhastriggers:16 relrowsecurity:16 relforcerowsecurity:16 relhasoids:16 relispartition:16 array_to_string:25 reltablespace:26 reloftype:25 relpersistence:18 relreplident:18 amname:19
+row 0|r|f|f|f|f|f|f|f||0||p|d|heap
+
+SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) FROM pg_catalog.pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef), a.attnotnull, (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation, a.attidentity, a.attgenerated, a.attstorage, a.attcompression AS attcompression, CASE WHEN a.attstattarget=-1 THEN NULL ELSE a.attstattarget END AS attstattarget, pg_catalog.col_description(a.attrelid, a.attnum) FROM pg_catalog.pg_attribute a WHERE a.attrelid = 't'::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum
+columns attname:19 format_type:25 pg_get_expr:25 attnotnull:16 attcollation:19 attidentity:18 attgenerated:18 attstorage:18 attcompression:18 attstattarget:21 col_description:25
+row k|bigint|NULL|t|NULL|||p||NULL|NULL
+row s|text|NULL|f|NULL|||x||NULL|NULL
+row x|double precision|NULL|f|NULL|||p||NULL|NULL
+row p|numeric(18,2)|NULL|f|NULL|||m||NULL|NULL
+row d|date|NULL|f|NULL|||p||NULL|NULL
+row b|boolean|NULL|f|NULL|||p||NULL|NULL
+
+SELECT nspname AS "TABLE_SCHEM", current_database() AS "TABLE_CATALOG" FROM pg_catalog.pg_namespace WHERE nspname <> 'pg_toast' AND (nspname OPERATOR(pg_catalog.!~) '^pg_temp_' OR nspname = (pg_catalog.current_schemas(true))[1]) AND (nspname OPERATOR(pg_catalog.!~) '^pg_toast_temp_' OR nspname OPERATOR(pg_catalog.=) pg_catalog.replace((pg_catalog.current_schemas(true))[1], 'pg_temp_', 'pg_toast_temp_')) ORDER BY "TABLE_SCHEM"
+columns TABLE_SCHEM:19 TABLE_CATALOG:19
+row information_schema|sys
+row pg_catalog|sys
+row public|sys
+
+SELECT current_database() AS "TABLE_CAT", n.nspname AS "TABLE_SCHEM", c.relname AS "TABLE_NAME", CASE n.nspname OPERATOR(pg_catalog.~) '^pg_' OR n.nspname = 'information_schema' WHEN true THEN CASE WHEN n.nspname = 'pg_catalog' OR n.nspname = 'information_schema' THEN CASE c.relkind WHEN 'r' THEN 'SYSTEM TABLE' WHEN 'v' THEN 'SYSTEM VIEW' WHEN 'i' THEN 'SYSTEM INDEX' ELSE NULL END WHEN n.nspname = 'pg_toast' THEN CASE c.relkind WHEN 'r' THEN 'SYSTEM TOAST TABLE' WHEN 'i' THEN 'SYSTEM TOAST INDEX' ELSE NULL END ELSE CASE c.relkind WHEN 'r' THEN 'TEMPORARY TABLE' WHEN 'p' THEN 'TEMPORARY TABLE' WHEN 'i' THEN 'TEMPORARY INDEX' WHEN 'S' THEN 'TEMPORARY SEQUENCE' WHEN 'v' THEN 'TEMPORARY VIEW' ELSE NULL END END WHEN false THEN CASE c.relkind WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'PARTITIONED TABLE' WHEN 'i' THEN 'INDEX' WHEN 'P' then 'PARTITIONED INDEX' WHEN 'S' THEN 'SEQUENCE' WHEN 'v' THEN 'VIEW' WHEN 'c' THEN 'TYPE' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE NULL END ELSE NULL END AS "TABLE_TYPE", d.description AS "REMARKS", '' as "TYPE_CAT", '' as "TYPE_SCHEM", '' as "TYPE_NAME", '' AS "SELF_REFERENCING_COL_NAME", '' AS "REF_GENERATION" FROM pg_catalog.pg_namespace n, pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_description d ON (c.oid = d.objoid AND d.objsubid = 0 and d.classoid OPERATOR(pg_catalog.=) 'pg_class'::regclass) WHERE c.relnamespace = n.oid AND n.nspname OPERATOR(pg_catalog.~~) 'public' AND c.relname OPERATOR(pg_catalog.~~) '%' AND (false OR ( c.relkind = 'r' AND n.nspname OPERATOR(pg_catalog.!~) '^pg_' AND n.nspname <> 'information_schema' ) OR ( c.relkind = 'v' AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema' ) ) ORDER BY "TABLE_TYPE","TABLE_SCHEM","TABLE_NAME"
+columns TABLE_CAT:19 TABLE_SCHEM:19 TABLE_NAME:19 TABLE_TYPE:25 REMARKS:25 TYPE_CAT:25 TYPE_SCHEM:25 TYPE_NAME:25 SELF_REFERENCING_COL_NAME:25 REF_GENERATION:25
+row sys|public|t|TABLE|NULL|||||
+
+SELECT current_database() AS "TABLE_CAT", n.nspname AS "TABLE_SCHEM", c.relname AS "TABLE_NAME", CASE n.nspname OPERATOR(pg_catalog.~) '^pg_' OR n.nspname = 'information_schema' WHEN true THEN CASE WHEN n.nspname = 'pg_catalog' OR n.nspname = 'information_schema' THEN CASE c.relkind WHEN 'r' THEN 'SYSTEM TABLE' WHEN 'v' THEN 'SYSTEM VIEW' WHEN 'i' THEN 'SYSTEM INDEX' ELSE NULL END WHEN n.nspname = 'pg_toast' THEN CASE c.relkind WHEN 'r' THEN 'SYSTEM TOAST TABLE' WHEN 'i' THEN 'SYSTEM TOAST INDEX' ELSE NULL END ELSE CASE c.relkind WHEN 'r' THEN 'TEMPORARY TABLE' WHEN 'p' THEN 'TEMPORARY TABLE' WHEN 'i' THEN 'TEMPORARY INDEX' WHEN 'S' THEN 'TEMPORARY SEQUENCE' WHEN 'v' THEN 'TEMPORARY VIEW' ELSE NULL END END WHEN false THEN CASE c.relkind WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'PARTITIONED TABLE' WHEN 'i' THEN 'INDEX' WHEN 'P' then 'PARTITIONED INDEX' WHEN 'S' THEN 'SEQUENCE' WHEN 'v' THEN 'VIEW' WHEN 'c' THEN 'TYPE' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE NULL END ELSE NULL END AS "TABLE_TYPE", d.description AS "REMARKS", '' as "TYPE_CAT", '' as "TYPE_SCHEM", '' as "TYPE_NAME", '' AS "SELF_REFERENCING_COL_NAME", '' AS "REF_GENERATION" FROM pg_catalog.pg_namespace n, pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_description d ON (c.oid = d.objoid AND d.objsubid = 0 and d.classoid OPERATOR(pg_catalog.=) 'pg_class'::regclass) WHERE c.relnamespace = n.oid AND n.nspname OPERATOR(pg_catalog.~~) 'public' AND c.relname OPERATOR(pg_catalog.~~) '%' ORDER BY "TABLE_TYPE","TABLE_SCHEM","TABLE_NAME"
+columns TABLE_CAT:19 TABLE_SCHEM:19 TABLE_NAME:19 TABLE_TYPE:25 REMARKS:25 TYPE_CAT:25 TYPE_SCHEM:25 TYPE_NAME:25 SELF_REFERENCING_COL_NAME:25 REF_GENERATION:25
+row sys|public|t|TABLE|NULL|||||
+
+SELECT * FROM (SELECT current_database() AS current_database, n.nspname,c.relname,a.attname,a.atttypid,a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS attnotnull,a.atttypmod,a.attlen,t.typtypmod,row_number() OVER (PARTITION BY a.attrelid ORDER BY a.attnum) AS attnum, nullif(a.attidentity, '') as attidentity,nullif(a.attgenerated, '') as attgenerated,pg_catalog.pg_get_expr(def.adbin, def.adrelid) AS adsrc,dsc.description,t.typbasetype,t.typtype FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON (c.relnamespace = n.oid) JOIN pg_catalog.pg_attribute a ON (a.attrelid=c.oid) JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid) LEFT JOIN pg_catalog.pg_attrdef def ON (a.attrelid=def.adrelid AND a.attnum = def.adnum) LEFT JOIN pg_catalog.pg_description dsc ON (c.oid=dsc.objoid AND a.attnum = dsc.objsubid) LEFT JOIN pg_catalog.pg_class dc ON (dc.oid=dsc.classoid AND dc.relname='pg_class') LEFT JOIN pg_catalog.pg_namespace dn ON (dc.relnamespace=dn.oid AND dn.nspname='pg_catalog') WHERE c.relkind in ('r','p','v','f','m') and a.attnum > 0 AND NOT a.attisdropped AND n.nspname OPERATOR(pg_catalog.~~) 'public' AND c.relname OPERATOR(pg_catalog.~~) 't') c WHERE true ORDER BY nspname,c.relname,attnum
+columns current_database:19 nspname:19 relname:19 attname:19 atttypid:26 attnotnull:16 atttypmod:23 attlen:21 typtypmod:23 attnum:20 attidentity:18 attgenerated:18 adsrc:25 description:25 typbasetype:26 typtype:18
+row sys|public|t|k|20|t|-1|8|-1|1|NULL|NULL|NULL|NULL|0|b
+row sys|public|t|s|25|f|-1|-1|-1|2|NULL|NULL|NULL|NULL|0|b
+row sys|public|t|x|701|f|-1|8|-1|3|NULL|NULL|NULL|NULL|0|b
+row sys|public|t|p|1700|f|1179654|-1|-1|4|NULL|NULL|NULL|NULL|0|b
+row sys|public|t|d|1082|f|-1|4|-1|5|NULL|NULL|NULL|NULL|0|b
+row sys|public|t|b|16|f|-1|1|-1|6|NULL|NULL|NULL|NULL|0|b
+
+SELECT result.TABLE_CAT AS "TABLE_CAT", result.TABLE_SCHEM AS "TABLE_SCHEM", result.TABLE_NAME AS "TABLE_NAME", result.COLUMN_NAME AS "COLUMN_NAME", result.KEY_SEQ AS "KEY_SEQ", result.PK_NAME AS "PK_NAME"FROM (SELECT current_database() AS TABLE_CAT, n.nspname AS TABLE_SCHEM, ct.relname AS TABLE_NAME, a.attname AS COLUMN_NAME, (information_schema._pg_expandarray(con.conkey)).n AS KEY_SEQ, con.conname AS PK_NAME, information_schema._pg_expandarray(con.conkey) AS KEYS, a.attnum AS A_ATTNUM FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class ct ON (con.conrelid = ct.oid) JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid) JOIN pg_catalog.pg_attribute a ON (a.attrelid = ct.oid) WHERE con.contype = 'p' AND n.nspname OPERATOR(pg_catalog.=) 'public' AND ct.relname OPERATOR(pg_catalog.=) 't' ) result where result.A_ATTNUM = (result.KEYS).x ORDER BY result.table_name, result.pk_name, result.key_seq
+columns TABLE_CAT:19 TABLE_SCHEM:19 TABLE_NAME:19 COLUMN_NAME:19 KEY_SEQ:23 PK_NAME:19
+
+SELECT setting FROM pg_catalog.pg_settings WHERE name='max_index_keys'
+columns setting:25
+row 32
+
+SELECT current_database() AS "PKTABLE_CAT", pkn.nspname AS "PKTABLE_SCHEM", pkc.relname AS "PKTABLE_NAME", pka.attname AS "PKCOLUMN_NAME", current_database() AS "FKTABLE_CAT", fkn.nspname AS "FKTABLE_SCHEM", fkc.relname AS "FKTABLE_NAME", fka.attname AS "FKCOLUMN_NAME", pos.n AS "KEY_SEQ", CASE con.confupdtype WHEN 'c' THEN 0 WHEN 'n' THEN 2 WHEN 'd' THEN 4 WHEN 'r' THEN 1 WHEN 'p' THEN 1 WHEN 'a' THEN 3 ELSE NULL END AS "UPDATE_RULE", CASE con.confdeltype WHEN 'c' THEN 0 WHEN 'n' THEN 2 WHEN 'd' THEN 4 WHEN 'r' THEN 1 WHEN 'p' THEN 1 WHEN 'a' THEN 3 ELSE NULL END AS "DELETE_RULE", con.conname AS "FK_NAME", pkic.relname AS "PK_NAME", CASE WHEN con.condeferrable AND con.condeferred THEN 5 WHEN con.condeferrable THEN 6 ELSE 7 END AS "DEFERRABILITY" FROM pg_catalog.pg_namespace pkn, pg_catalog.pg_class pkc, pg_catalog.pg_attribute pka, pg_catalog.pg_namespace fkn, pg_catalog.pg_class fkc, pg_catalog.pg_attribute fka, pg_catalog.pg_constraint con, pg_catalog.generate_series(1, 32) pos(n), pg_catalog.pg_class pkic WHERE pkn.oid = pkc.relnamespace AND pkc.oid = pka.attrelid AND pka.attnum = con.confkey[pos.n] AND con.confrelid = pkc.oid AND fkn.oid = fkc.relnamespace AND fkc.oid = fka.attrelid AND fka.attnum = con.conkey[pos.n] AND con.conrelid = fkc.oid AND con.contype = 'f' AND (pkic.relkind = 'i' OR pkic.relkind = 'I') AND pkic.oid = con.conindid AND fkn.nspname OPERATOR(pg_catalog.=) 'public' AND fkc.relname OPERATOR(pg_catalog.=) 't' ORDER BY pkn.nspname,pkc.relname, con.conname,pos.n
+columns PKTABLE_CAT:19 PKTABLE_SCHEM:19 PKTABLE_NAME:19 PKCOLUMN_NAME:19 FKTABLE_CAT:19 FKTABLE_SCHEM:19 FKTABLE_NAME:19 FKCOLUMN_NAME:19 KEY_SEQ:23 UPDATE_RULE:23 DELETE_RULE:23 FK_NAME:19 PK_NAME:19 DEFERRABILITY:23
+
+SELECT tmp.TABLE_CAT AS "TABLE_CAT", tmp.TABLE_SCHEM AS "TABLE_SCHEM", tmp.TABLE_NAME AS "TABLE_NAME", tmp.NON_UNIQUE AS "NON_UNIQUE", tmp.INDEX_QUALIFIER AS "INDEX_QUALIFIER", tmp.INDEX_NAME AS "INDEX_NAME", tmp.TYPE AS "TYPE", tmp.ORDINAL_POSITION AS "ORDINAL_POSITION", trim(both '"' from pg_catalog.pg_get_indexdef(tmp.CI_OID, tmp.ORDINAL_POSITION, false)) AS "COLUMN_NAME", CASE tmp.AM_NAME WHEN 'btree' THEN CASE tmp.I_INDOPTION[tmp.ORDINAL_POSITION - 1] & 1::smallint WHEN 1 THEN 'D' ELSE 'A' END ELSE NULL END AS "ASC_OR_DESC", tmp.CARDINALITY AS "CARDINALITY", tmp.PAGES AS "PAGES", tmp.FILTER_CONDITION AS "FILTER_CONDITION", tmp.REMARKS AS "REMARKS"FROM (SELECT current_database() AS TABLE_CAT, n.nspname AS TABLE_SCHEM, ct.relname AS TABLE_NAME, NOT i.indisunique AS NON_UNIQUE, NULL AS INDEX_QUALIFIER, ci.relname AS INDEX_NAME, CASE i.indisclustered WHEN true THEN 1 ELSE CASE am.amname WHEN 'hash' THEN 2 ELSE 3 END END AS TYPE, (information_schema._pg_expandarray(i.indkey)).n AS ORDINAL_POSITION, ci.reltuples AS CARDINALITY, ci.relpages AS PAGES, pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS FILTER_CONDITION, ci.oid AS CI_OID, i.indoption AS I_INDOPTION, am.amname AS AM_NAME, d.description AS REMARKS FROM pg_catalog.pg_class ct JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid) JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid) JOIN pg_catalog.pg_class ci ON (ci.oid = i.indexrelid) JOIN pg_catalog.pg_am am ON (ci.relam = am.oid) LEFT JOIN pg_catalog.pg_description d ON (ci.oid = d.objoid) WHERE true AND n.nspname OPERATOR(pg_catalog.=) 'public' AND ct.relname OPERATOR(pg_catalog.=) 't') AS tmp ORDER BY "NON_UNIQUE", "TYPE", "INDEX_NAME", "ORDINAL_POSITION"
+columns TABLE_CAT:19 TABLE_SCHEM:19 TABLE_NAME:19 NON_UNIQUE:16 INDEX_QUALIFIER:25 INDEX_NAME:19 TYPE:23 ORDINAL_POSITION:23 COLUMN_NAME:25 ASC_OR_DESC:25 CARDINALITY:700 PAGES:23 FILTER_CONDITION:25 REMARKS:25
+
+SELECT typname AS name, oid, typarray AS array_oid, oid::regtype::text AS regtype, typdelim AS delimiter FROM pg_type t WHERE t.oid = to_regtype('hstore') ORDER BY t.oid
+columns name:19 oid:26 array_oid:26 regtype:25 delimiter:18
+
+SELECT pg_catalog.pg_namespace.nspname FROM pg_catalog.pg_namespace WHERE (pg_catalog.pg_namespace.nspname NOT LIKE 'pg/_'::VARCHAR || '%' ESCAPE '/') ORDER BY pg_catalog.pg_namespace.nspname
+columns nspname:19
+row information_schema
+row public
+
+SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r'::VARCHAR, 'p'::VARCHAR]) AND pg_catalog.pg_class.relpersistence != 't'::VARCHAR AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR
+columns relname:19
+row t
+
+SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['v'::VARCHAR]) AND pg_catalog.pg_class.relpersistence != 't'::VARCHAR AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR
+columns relname:19
+
+SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relname IN ('t'::VARCHAR) AND pg_catalog.pg_class.relkind = ANY (ARRAY['r'::VARCHAR, 'p'::VARCHAR, 'f'::VARCHAR, 'v'::VARCHAR, 'm'::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR
+columns relname:19
+row t
+
+SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relname IN ('nope'::VARCHAR) AND pg_catalog.pg_class.relkind = ANY (ARRAY['r'::VARCHAR, 'p'::VARCHAR, 'f'::VARCHAR, 'v'::VARCHAR, 'm'::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR
+columns relname:19
+
+SELECT pg_catalog.pg_attribute.attname AS name, pg_catalog.format_type(pg_catalog.pg_attribute.atttypid, pg_catalog.pg_attribute.atttypmod) AS format_type, CASE WHEN pg_catalog.pg_attribute.atthasdef THEN (SELECT pg_catalog.pg_get_expr(pg_catalog.pg_attrdef.adbin, pg_catalog.pg_attrdef.adrelid) AS pg_get_expr_1 FROM pg_catalog.pg_attrdef WHERE pg_catalog.pg_attribute.atthasdef AND pg_catalog.pg_attrdef.adrelid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_attrdef.adnum = pg_catalog.pg_attribute.attnum) ELSE NULL END AS "default", pg_catalog.pg_attribute.attnotnull AS not_null, pg_catalog.pg_class.relname AS table_name, pg_catalog.pg_description.description AS comment, pg_catalog.pg_attribute.attgenerated AS generated, CASE WHEN (pg_catalog.pg_attribute.attidentity != ''::VARCHAR) THEN (SELECT json_build_object('always'::VARCHAR, pg_catalog.pg_attribute.attidentity = 'a'::VARCHAR, 'start'::VARCHAR, pg_catalog.pg_sequence.seqstart, 'increment'::VARCHAR, pg_catalog.pg_sequence.seqincrement, 'minvalue'::VARCHAR, pg_catalog.pg_sequence.seqmin, 'maxvalue'::VARCHAR, pg_catalog.pg_sequence.seqmax, 'cache'::VARCHAR, pg_catalog.pg_sequence.seqcache, 'cycle'::VARCHAR, pg_catalog.pg_sequence.seqcycle) AS json_build_object_1 FROM pg_catalog.pg_sequence WHERE pg_catalog.pg_attribute.attidentity != ''::VARCHAR AND pg_catalog.pg_sequence.seqrelid = CAST(CAST(pg_catalog.pg_get_serial_sequence(CAST(CAST(pg_catalog.pg_attribute.attrelid AS REGCLASS) AS TEXT), pg_catalog.pg_attribute.attname) AS REGCLASS) AS OID)) ELSE NULL END AS identity_options, CASE WHEN (pg_catalog.pg_attribute.attcollation != '0'::INTEGER AND (SELECT pg_catalog.pg_type.typcollation FROM pg_catalog.pg_type WHERE pg_catalog.pg_type.oid = pg_catalog.pg_attribute.atttypid) != pg_catalog.pg_attribute.attcollation) THEN (SELECT json_build_object('name'::VARCHAR, pg_catalog.pg_collation.collname, 'schema'::VARCHAR, CASE WHEN pg_catalog.pg_collation_is_visible(pg_catalog.pg_collation.oid) THEN NULL ELSE pg_catalog.pg_namespace.nspname END) AS json_build_object_9 FROM pg_catalog.pg_collation JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_collation.collnamespace WHERE pg_catalog.pg_collation.oid = pg_catalog.pg_attribute.attcollation) ELSE NULL END AS collation FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_attribute ON pg_catalog.pg_class.oid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_attribute.attnum > '0'::SMALLINT AND NOT pg_catalog.pg_attribute.attisdropped LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_description.objsubid = pg_catalog.pg_attribute.attnum JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r'::VARCHAR, 'p'::VARCHAR, 'f'::VARCHAR, 'v'::VARCHAR, 'm'::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR AND pg_catalog.pg_class.relname IN ('t'::VARCHAR) ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_attribute.attnum
+columns name:19 format_type:25 default:25 not_null:16 table_name:19 comment:25 generated:18 identity_options:114 collation:114
+row k|bigint|NULL|t|t|NULL||NULL|NULL
+row s|text|NULL|f|t|NULL||NULL|NULL
+row x|double precision|NULL|f|t|NULL||NULL|NULL
+row p|numeric(18,2)|NULL|f|t|NULL||NULL|NULL
+row d|date|NULL|f|t|NULL||NULL|NULL
+row b|boolean|NULL|f|t|NULL||NULL|NULL
+
+SELECT attr.conrelid, array_agg(CAST(attr.attname AS TEXT) ORDER BY attr.ord) AS cols, attr.conname, min(attr.description) AS description, min(attr.indnkeyatts) AS indnkeyatts, bool_and(attr.indnullsnotdistinct) AS indnullsnotdistinct FROM (SELECT con.conrelid AS conrelid, con.conname AS conname, con.description AS description, con.ord AS ord, con.indnkeyatts AS indnkeyatts, con.indnullsnotdistinct AS indnullsnotdistinct, pg_catalog.pg_attribute.attname AS attname FROM pg_catalog.pg_attribute JOIN (SELECT pg_catalog.pg_constraint.conrelid AS conrelid, pg_catalog.pg_constraint.conname AS conname, unnest(pg_catalog.pg_index.indkey) AS attnum, generate_subscripts(pg_catalog.pg_index.indkey, '1'::INTEGER) AS ord, pg_catalog.pg_index.indnkeyatts AS indnkeyatts, pg_catalog.pg_index.indnullsnotdistinct AS indnullsnotdistinct, pg_catalog.pg_description.description AS description FROM pg_catalog.pg_constraint JOIN pg_catalog.pg_index ON pg_catalog.pg_constraint.conindid = pg_catalog.pg_index.indexrelid LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_constraint' AS REGCLASS) WHERE pg_catalog.pg_constraint.contype = 'p'::VARCHAR AND pg_catalog.pg_constraint.conrelid IN ('t'::regclass)) AS con ON pg_catalog.pg_attribute.attnum = con.attnum AND pg_catalog.pg_attribute.attrelid = con.conrelid WHERE con.conrelid IN ('t'::regclass)) AS attr GROUP BY attr.conrelid, attr.conname ORDER BY attr.conrelid, attr.conname
+columns conrelid:26 cols:1009 conname:19 description:25 indnkeyatts:21 indnullsnotdistinct:16
+
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname, CASE WHEN (pg_catalog.pg_constraint.oid IS NOT NULL) THEN pg_catalog.pg_get_constraintdef(pg_catalog.pg_constraint.oid, 't') END AS anon_1, nsp_ref.nspname, pg_catalog.pg_description.description FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_class.oid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_constraint.contype = 'f'::VARCHAR LEFT OUTER JOIN pg_catalog.pg_class AS cls_ref ON cls_ref.oid = pg_catalog.pg_constraint.confrelid LEFT OUTER JOIN pg_catalog.pg_namespace AS nsp_ref ON cls_ref.relnamespace = nsp_ref.oid LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_constraint' AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r'::VARCHAR, 'p'::VARCHAR, 'f'::VARCHAR, 'v'::VARCHAR, 'm'::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR AND pg_catalog.pg_class.relname IN ('t'::VARCHAR) ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname
+columns relname:19 conname:19 anon_1:25 nspname:19 description:25
+row t|NULL|NULL|NULL|NULL
+
+SELECT pg_catalog.pg_am.oid, pg_catalog.pg_am.amname FROM pg_catalog.pg_am WHERE pg_catalog.pg_am.amname = 'btree'::VARCHAR
+columns oid:26 amname:19
+row 403|btree
+
+SELECT pg_catalog.pg_index.indrelid, pg_catalog.pg_class.relname, pg_catalog.pg_index.indisunique, pg_catalog.pg_index.indisvalid, pg_catalog.pg_constraint.conrelid IS NOT NULL AS has_constraint, pg_catalog.pg_index.indoption, pg_catalog.pg_class.reloptions, pg_catalog.pg_class.relam, CASE WHEN (pg_catalog.pg_index.indpred IS NOT NULL) THEN pg_catalog.pg_get_expr(pg_catalog.pg_index.indpred, pg_catalog.pg_index.indrelid) END AS filter_definition, pg_catalog.pg_index.indnkeyatts, pg_catalog.pg_index.indnullsnotdistinct, idx_cols.elements, idx_cols.elements_is_expr, idx_cols.elements_opclass FROM pg_catalog.pg_index JOIN pg_catalog.pg_class ON pg_catalog.pg_index.indexrelid = pg_catalog.pg_class.oid LEFT OUTER JOIN (SELECT idx_attr.indexrelid AS indexrelid, min(idx_attr.indrelid) AS min_1, array_agg(idx_attr.element ORDER BY idx_attr.ord) AS elements, array_agg(idx_attr.is_expr ORDER BY idx_attr.ord) AS elements_is_expr, array_agg(idx_attr.att_opclass ORDER BY idx_attr.ord) AS elements_opclass FROM (SELECT idx.indexrelid AS indexrelid, idx.indrelid AS indrelid, idx.ord AS ord, CASE WHEN (idx.attnum = '0'::INTEGER) THEN pg_catalog.pg_get_indexdef(idx.indexrelid, idx.ord + '1'::INTEGER, 't') ELSE CAST(pg_catalog.pg_attribute.attname AS TEXT) END AS element, idx.attnum = '0'::INTEGER AS is_expr, CAST(idx.att_opclass AS BIGINT) AS att_opclass FROM (SELECT pg_catalog.pg_index.indexrelid AS indexrelid, pg_catalog.pg_index.indrelid AS indrelid, unnest(pg_catalog.pg_index.indkey) AS attnum, unnest(pg_catalog.pg_index.indclass) AS att_opclass, generate_subscripts(pg_catalog.pg_index.indkey, '1'::INTEGER) AS ord FROM pg_catalog.pg_index WHERE NOT pg_catalog.pg_index.indisprimary AND pg_catalog.pg_index.indrelid IN ('t'::regclass)) AS idx LEFT OUTER JOIN pg_catalog.pg_attribute ON pg_catalog.pg_attribute.attnum = idx.attnum AND pg_catalog.pg_attribute.attrelid = idx.indrelid WHERE idx.indrelid IN ('t'::regclass)) AS idx_attr GROUP BY idx_attr.indexrelid) AS idx_cols ON pg_catalog.pg_index.indexrelid = idx_cols.indexrelid LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_index.indrelid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_index.indexrelid = pg_catalog.pg_constraint.conindid AND pg_catalog.pg_constraint.contype = ANY (ARRAY['p'::VARCHAR, 'u'::VARCHAR, 'x'::VARCHAR]) WHERE pg_catalog.pg_index.indrelid IN ('t'::regclass) AND NOT pg_catalog.pg_index.indisprimary ORDER BY pg_catalog.pg_index.indrelid, pg_catalog.pg_class.relname
+columns indrelid:26 relname:19 indisunique:16 indisvalid:16 has_constraint:16 indoption:22 reloptions:1009 relam:26 filter_definition:25 indnkeyatts:21 indnullsnotdistinct:16 elements:1009 elements_is_expr:1000 elements_opclass:1016
+
+SELECT pg_catalog.pg_attribute.attname AS name, pg_catalog.format_type(pg_catalog.pg_attribute.atttypid, pg_catalog.pg_attribute.atttypmod) AS format_type, CASE WHEN pg_catalog.pg_attribute.atthasdef THEN (SELECT pg_catalog.pg_get_expr(pg_catalog.pg_attrdef.adbin, pg_catalog.pg_attrdef.adrelid) AS pg_get_expr_1 FROM pg_catalog.pg_attrdef WHERE pg_catalog.pg_attribute.atthasdef AND pg_catalog.pg_attrdef.adrelid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_attrdef.adnum = pg_catalog.pg_attribute.attnum) ELSE NULL END AS "default", pg_catalog.pg_attribute.attnotnull AS not_null, pg_catalog.pg_class.relname AS table_name, pg_catalog.pg_description.description AS comment, pg_catalog.pg_attribute.attgenerated AS generated, CASE WHEN (pg_catalog.pg_attribute.attidentity != ''::VARCHAR) THEN (SELECT json_build_object('always'::VARCHAR, pg_catalog.pg_attribute.attidentity = 'a'::VARCHAR, 'start'::VARCHAR, pg_catalog.pg_sequence.seqstart, 'increment'::VARCHAR, pg_catalog.pg_sequence.seqincrement, 'minvalue'::VARCHAR, pg_catalog.pg_sequence.seqmin, 'maxvalue'::VARCHAR, pg_catalog.pg_sequence.seqmax, 'cache'::VARCHAR, pg_catalog.pg_sequence.seqcache, 'cycle'::VARCHAR, pg_catalog.pg_sequence.seqcycle) AS json_build_object_1 FROM pg_catalog.pg_sequence WHERE pg_catalog.pg_attribute.attidentity != ''::VARCHAR AND pg_catalog.pg_sequence.seqrelid = CAST(CAST(pg_catalog.pg_get_serial_sequence(CAST(CAST(pg_catalog.pg_attribute.attrelid AS REGCLASS) AS TEXT), pg_catalog.pg_attribute.attname) AS REGCLASS) AS OID)) ELSE NULL END AS identity_options, CASE WHEN (pg_catalog.pg_attribute.attcollation != '0'::INTEGER AND (SELECT pg_catalog.pg_type.typcollation FROM pg_catalog.pg_type WHERE pg_catalog.pg_type.oid = pg_catalog.pg_attribute.atttypid) != pg_catalog.pg_attribute.attcollation) THEN (SELECT json_build_object('name'::VARCHAR, pg_catalog.pg_collation.collname, 'schema'::VARCHAR, CASE WHEN pg_catalog.pg_collation_is_visible(pg_catalog.pg_collation.oid) THEN NULL ELSE pg_catalog.pg_namespace.nspname END) AS json_build_object_9 FROM pg_catalog.pg_collation JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_collation.collnamespace WHERE pg_catalog.pg_collation.oid = pg_catalog.pg_attribute.attcollation) ELSE NULL END AS collation FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_attribute ON pg_catalog.pg_class.oid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_attribute.attnum > '0'::SMALLINT AND NOT pg_catalog.pg_attribute.attisdropped LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_description.objsubid = pg_catalog.pg_attribute.attnum JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r'::VARCHAR, 'p'::VARCHAR, 'f'::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR AND pg_catalog.pg_class.relname IN ('t'::VARCHAR) ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_attribute.attnum
+columns name:19 format_type:25 default:25 not_null:16 table_name:19 comment:25 generated:18 identity_options:114 collation:114
+row k|bigint|NULL|t|t|NULL||NULL|NULL
+row s|text|NULL|f|t|NULL||NULL|NULL
+row x|double precision|NULL|f|t|NULL||NULL|NULL
+row p|numeric(18,2)|NULL|f|t|NULL||NULL|NULL
+row d|date|NULL|f|t|NULL||NULL|NULL
+row b|boolean|NULL|f|t|NULL||NULL|NULL
+
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname, CASE WHEN (pg_catalog.pg_constraint.oid IS NOT NULL) THEN pg_catalog.pg_get_constraintdef(pg_catalog.pg_constraint.oid, 't') END AS anon_1, nsp_ref.nspname, pg_catalog.pg_description.description FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_class.oid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_constraint.contype = 'f'::VARCHAR LEFT OUTER JOIN pg_catalog.pg_class AS cls_ref ON cls_ref.oid = pg_catalog.pg_constraint.confrelid LEFT OUTER JOIN pg_catalog.pg_namespace AS nsp_ref ON cls_ref.relnamespace = nsp_ref.oid LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_constraint' AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r'::VARCHAR, 'p'::VARCHAR, 'f'::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR AND pg_catalog.pg_class.relname IN ('t'::VARCHAR) ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname
+columns relname:19 conname:19 anon_1:25 nspname:19 description:25
+row t|NULL|NULL|NULL|NULL
+
+SELECT attr.conrelid, array_agg(CAST(attr.attname AS TEXT) ORDER BY attr.ord) AS cols, attr.conname, min(attr.description) AS description, min(attr.indnkeyatts) AS indnkeyatts, bool_and(attr.indnullsnotdistinct) AS indnullsnotdistinct FROM (SELECT con.conrelid AS conrelid, con.conname AS conname, con.description AS description, con.ord AS ord, con.indnkeyatts AS indnkeyatts, con.indnullsnotdistinct AS indnullsnotdistinct, pg_catalog.pg_attribute.attname AS attname FROM pg_catalog.pg_attribute JOIN (SELECT pg_catalog.pg_constraint.conrelid AS conrelid, pg_catalog.pg_constraint.conname AS conname, unnest(pg_catalog.pg_index.indkey) AS attnum, generate_subscripts(pg_catalog.pg_index.indkey, '1'::INTEGER) AS ord, pg_catalog.pg_index.indnkeyatts AS indnkeyatts, pg_catalog.pg_index.indnullsnotdistinct AS indnullsnotdistinct, pg_catalog.pg_description.description AS description FROM pg_catalog.pg_constraint JOIN pg_catalog.pg_index ON pg_catalog.pg_constraint.conindid = pg_catalog.pg_index.indexrelid LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_constraint' AS REGCLASS) WHERE pg_catalog.pg_constraint.contype = 'u'::VARCHAR AND pg_catalog.pg_constraint.conrelid IN ('t'::regclass)) AS con ON pg_catalog.pg_attribute.attnum = con.attnum AND pg_catalog.pg_attribute.attrelid = con.conrelid WHERE con.conrelid IN ('t'::regclass)) AS attr GROUP BY attr.conrelid, attr.conname ORDER BY attr.conrelid, attr.conname
+columns conrelid:26 cols:1009 conname:19 description:25 indnkeyatts:21 indnullsnotdistinct:16
+
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_description.description FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_class.oid = pg_catalog.pg_description.objoid AND pg_catalog.pg_description.objsubid = '0'::INTEGER AND pg_catalog.pg_description.classoid = CAST('pg_class' AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r'::VARCHAR, 'p'::VARCHAR, 'f'::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR AND pg_catalog.pg_class.relname IN ('t'::VARCHAR)
+columns relname:19 description:25
+row t|NULL
+
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname, CASE WHEN (pg_catalog.pg_constraint.oid IS NOT NULL) THEN pg_catalog.pg_get_constraintdef(pg_catalog.pg_constraint.oid, 't') END AS anon_1, pg_catalog.pg_description.description FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_class.oid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_constraint.contype = 'c'::VARCHAR LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_constraint' AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r'::VARCHAR, 'p'::VARCHAR, 'f'::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR AND pg_catalog.pg_class.relname IN ('t'::VARCHAR) ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname
+columns relname:19 conname:19 anon_1:25 description:25
+row t|NULL|NULL|NULL
+
+SELECT t.oid, typarray FROM pg_type t JOIN pg_namespace ns ON typnamespace = ns.oid WHERE typname = 'hstore'
+columns oid:26 typarray:26
+
+SELECT pg_catalog.pg_namespace.nspname FROM pg_catalog.pg_namespace WHERE (pg_catalog.pg_namespace.nspname NOT LIKE 'pg/_' || '%' ESCAPE '/') ORDER BY pg_catalog.pg_namespace.nspname
+columns nspname:19
+row information_schema
+row public
+
+SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p']) AND pg_catalog.pg_class.relpersistence != 't' AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'
+columns relname:19
+row t
+
+SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['v']) AND pg_catalog.pg_class.relpersistence != 't' AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'
+columns relname:19
+
+SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relname IN ('t') AND pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p', 'f', 'v', 'm']) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'
+columns relname:19
+row t
+
+SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relname IN ('nope') AND pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p', 'f', 'v', 'm']) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'
+columns relname:19
+
+SELECT pg_catalog.pg_attribute.attname AS name, pg_catalog.format_type(pg_catalog.pg_attribute.atttypid, pg_catalog.pg_attribute.atttypmod) AS format_type, CASE WHEN pg_catalog.pg_attribute.atthasdef THEN (SELECT pg_catalog.pg_get_expr(pg_catalog.pg_attrdef.adbin, pg_catalog.pg_attrdef.adrelid) AS pg_get_expr_1 FROM pg_catalog.pg_attrdef WHERE pg_catalog.pg_attribute.atthasdef AND pg_catalog.pg_attrdef.adrelid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_attrdef.adnum = pg_catalog.pg_attribute.attnum) ELSE NULL END AS "default", pg_catalog.pg_attribute.attnotnull AS not_null, pg_catalog.pg_class.relname AS table_name, pg_catalog.pg_description.description AS comment, pg_catalog.pg_attribute.attgenerated AS generated, CASE WHEN (pg_catalog.pg_attribute.attidentity != '') THEN (SELECT json_build_object('always', pg_catalog.pg_attribute.attidentity = 'a', 'start', pg_catalog.pg_sequence.seqstart, 'increment', pg_catalog.pg_sequence.seqincrement, 'minvalue', pg_catalog.pg_sequence.seqmin, 'maxvalue', pg_catalog.pg_sequence.seqmax, 'cache', pg_catalog.pg_sequence.seqcache, 'cycle', pg_catalog.pg_sequence.seqcycle) AS json_build_object_1 FROM pg_catalog.pg_sequence WHERE pg_catalog.pg_attribute.attidentity != '' AND pg_catalog.pg_sequence.seqrelid = CAST(CAST(pg_catalog.pg_get_serial_sequence(CAST(CAST(pg_catalog.pg_attribute.attrelid AS REGCLASS) AS TEXT), pg_catalog.pg_attribute.attname) AS REGCLASS) AS OID)) ELSE NULL END AS identity_options, CASE WHEN (pg_catalog.pg_attribute.attcollation != 0 AND (SELECT pg_catalog.pg_type.typcollation FROM pg_catalog.pg_type WHERE pg_catalog.pg_type.oid = pg_catalog.pg_attribute.atttypid) != pg_catalog.pg_attribute.attcollation) THEN (SELECT json_build_object('name', pg_catalog.pg_collation.collname, 'schema', CASE WHEN pg_catalog.pg_collation_is_visible(pg_catalog.pg_collation.oid) THEN NULL ELSE pg_catalog.pg_namespace.nspname END) AS json_build_object_9 FROM pg_catalog.pg_collation JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_collation.collnamespace WHERE pg_catalog.pg_collation.oid = pg_catalog.pg_attribute.attcollation) ELSE NULL END AS collation FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_attribute ON pg_catalog.pg_class.oid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_attribute.attnum > 0 AND NOT pg_catalog.pg_attribute.attisdropped LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_description.objsubid = pg_catalog.pg_attribute.attnum JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p', 'f', 'v', 'm']) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog' AND pg_catalog.pg_class.relname IN ('t') ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_attribute.attnum
+columns name:19 format_type:25 default:25 not_null:16 table_name:19 comment:25 generated:18 identity_options:114 collation:114
+row k|bigint|NULL|t|t|NULL||NULL|NULL
+row s|text|NULL|f|t|NULL||NULL|NULL
+row x|double precision|NULL|f|t|NULL||NULL|NULL
+row p|numeric(18,2)|NULL|f|t|NULL||NULL|NULL
+row d|date|NULL|f|t|NULL||NULL|NULL
+row b|boolean|NULL|f|t|NULL||NULL|NULL
+
+SELECT attr.conrelid, array_agg(CAST(attr.attname AS TEXT) ORDER BY attr.ord) AS cols, attr.conname, min(attr.description) AS description, min(attr.indnkeyatts) AS indnkeyatts, bool_and(attr.indnullsnotdistinct) AS indnullsnotdistinct FROM (SELECT con.conrelid AS conrelid, con.conname AS conname, con.description AS description, con.ord AS ord, con.indnkeyatts AS indnkeyatts, con.indnullsnotdistinct AS indnullsnotdistinct, pg_catalog.pg_attribute.attname AS attname FROM pg_catalog.pg_attribute JOIN (SELECT pg_catalog.pg_constraint.conrelid AS conrelid, pg_catalog.pg_constraint.conname AS conname, unnest(pg_catalog.pg_index.indkey) AS attnum, generate_subscripts(pg_catalog.pg_index.indkey, 1) AS ord, pg_catalog.pg_index.indnkeyatts AS indnkeyatts, pg_catalog.pg_index.indnullsnotdistinct AS indnullsnotdistinct, pg_catalog.pg_description.description AS description FROM pg_catalog.pg_constraint JOIN pg_catalog.pg_index ON pg_catalog.pg_constraint.conindid = pg_catalog.pg_index.indexrelid LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_catalog.pg_constraint' AS REGCLASS) WHERE pg_catalog.pg_constraint.contype = 'p' AND pg_catalog.pg_constraint.conrelid IN ('t'::regclass::oid)) AS con ON pg_catalog.pg_attribute.attnum = con.attnum AND pg_catalog.pg_attribute.attrelid = con.conrelid WHERE con.conrelid IN ('t'::regclass::oid)) AS attr GROUP BY attr.conrelid, attr.conname ORDER BY attr.conrelid, attr.conname
+columns conrelid:26 cols:1009 conname:19 description:25 indnkeyatts:21 indnullsnotdistinct:16
+
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname, CASE WHEN (pg_catalog.pg_constraint.oid IS NOT NULL) THEN pg_catalog.pg_get_constraintdef(pg_catalog.pg_constraint.oid, true) END AS anon_1, nsp_ref.nspname, pg_catalog.pg_description.description FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_class.oid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_constraint.contype = 'f' LEFT OUTER JOIN pg_catalog.pg_class AS cls_ref ON cls_ref.oid = pg_catalog.pg_constraint.confrelid LEFT OUTER JOIN pg_catalog.pg_namespace AS nsp_ref ON cls_ref.relnamespace = nsp_ref.oid LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_catalog.pg_constraint' AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p', 'f', 'v', 'm']) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog' AND pg_catalog.pg_class.relname IN ('t') ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname
+columns relname:19 conname:19 anon_1:25 nspname:19 description:25
+row t|NULL|NULL|NULL|NULL
+
+SELECT pg_catalog.pg_am.oid, pg_catalog.pg_am.amname FROM pg_catalog.pg_am WHERE pg_catalog.pg_am.amname = 'btree'
+columns oid:26 amname:19
+row 403|btree
+
+SELECT pg_catalog.pg_index.indrelid, pg_catalog.pg_class.relname, pg_catalog.pg_index.indisunique, pg_catalog.pg_index.indisvalid, pg_catalog.pg_constraint.conrelid IS NOT NULL AS has_constraint, pg_catalog.pg_index.indoption, pg_catalog.pg_class.reloptions, pg_catalog.pg_class.relam, CASE WHEN (pg_catalog.pg_index.indpred IS NOT NULL) THEN pg_catalog.pg_get_expr(pg_catalog.pg_index.indpred, pg_catalog.pg_index.indrelid) END AS filter_definition, pg_catalog.pg_index.indnkeyatts, pg_catalog.pg_index.indnullsnotdistinct, idx_cols.elements, idx_cols.elements_is_expr, idx_cols.elements_opclass FROM pg_catalog.pg_index JOIN pg_catalog.pg_class ON pg_catalog.pg_index.indexrelid = pg_catalog.pg_class.oid LEFT OUTER JOIN (SELECT idx_attr.indexrelid AS indexrelid, min(idx_attr.indrelid) AS min_1, array_agg(idx_attr.element ORDER BY idx_attr.ord) AS elements, array_agg(idx_attr.is_expr ORDER BY idx_attr.ord) AS elements_is_expr, array_agg(idx_attr.att_opclass ORDER BY idx_attr.ord) AS elements_opclass FROM (SELECT idx.indexrelid AS indexrelid, idx.indrelid AS indrelid, idx.ord AS ord, CASE WHEN (idx.attnum = 0) THEN pg_catalog.pg_get_indexdef(idx.indexrelid, idx.ord + 1, true) ELSE CAST(pg_catalog.pg_attribute.attname AS TEXT) END AS element, idx.attnum = 0 AS is_expr, CAST(idx.att_opclass AS BIGINT) AS att_opclass FROM (SELECT pg_catalog.pg_index.indexrelid AS indexrelid, pg_catalog.pg_index.indrelid AS indrelid, unnest(pg_catalog.pg_index.indkey) AS attnum, unnest(pg_catalog.pg_index.indclass) AS att_opclass, generate_subscripts(pg_catalog.pg_index.indkey, 1) AS ord FROM pg_catalog.pg_index WHERE NOT pg_catalog.pg_index.indisprimary AND pg_catalog.pg_index.indrelid IN ('t'::regclass::oid)) AS idx LEFT OUTER JOIN pg_catalog.pg_attribute ON pg_catalog.pg_attribute.attnum = idx.attnum AND pg_catalog.pg_attribute.attrelid = idx.indrelid WHERE idx.indrelid IN ('t'::regclass::oid)) AS idx_attr GROUP BY idx_attr.indexrelid) AS idx_cols ON pg_catalog.pg_index.indexrelid = idx_cols.indexrelid LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_index.indrelid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_index.indexrelid = pg_catalog.pg_constraint.conindid AND pg_catalog.pg_constraint.contype = ANY (ARRAY['p', 'u', 'x']) WHERE pg_catalog.pg_index.indrelid IN ('t'::regclass::oid) AND NOT pg_catalog.pg_index.indisprimary ORDER BY pg_catalog.pg_index.indrelid, pg_catalog.pg_class.relname
+columns indrelid:26 relname:19 indisunique:16 indisvalid:16 has_constraint:16 indoption:22 reloptions:1009 relam:26 filter_definition:25 indnkeyatts:21 indnullsnotdistinct:16 elements:1009 elements_is_expr:1000 elements_opclass:1016
+
+SELECT pg_catalog.pg_attribute.attname AS name, pg_catalog.format_type(pg_catalog.pg_attribute.atttypid, pg_catalog.pg_attribute.atttypmod) AS format_type, CASE WHEN pg_catalog.pg_attribute.atthasdef THEN (SELECT pg_catalog.pg_get_expr(pg_catalog.pg_attrdef.adbin, pg_catalog.pg_attrdef.adrelid) AS pg_get_expr_1 FROM pg_catalog.pg_attrdef WHERE pg_catalog.pg_attribute.atthasdef AND pg_catalog.pg_attrdef.adrelid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_attrdef.adnum = pg_catalog.pg_attribute.attnum) ELSE NULL END AS "default", pg_catalog.pg_attribute.attnotnull AS not_null, pg_catalog.pg_class.relname AS table_name, pg_catalog.pg_description.description AS comment, pg_catalog.pg_attribute.attgenerated AS generated, CASE WHEN (pg_catalog.pg_attribute.attidentity != '') THEN (SELECT json_build_object('always', pg_catalog.pg_attribute.attidentity = 'a', 'start', pg_catalog.pg_sequence.seqstart, 'increment', pg_catalog.pg_sequence.seqincrement, 'minvalue', pg_catalog.pg_sequence.seqmin, 'maxvalue', pg_catalog.pg_sequence.seqmax, 'cache', pg_catalog.pg_sequence.seqcache, 'cycle', pg_catalog.pg_sequence.seqcycle) AS json_build_object_1 FROM pg_catalog.pg_sequence WHERE pg_catalog.pg_attribute.attidentity != '' AND pg_catalog.pg_sequence.seqrelid = CAST(CAST(pg_catalog.pg_get_serial_sequence(CAST(CAST(pg_catalog.pg_attribute.attrelid AS REGCLASS) AS TEXT), pg_catalog.pg_attribute.attname) AS REGCLASS) AS OID)) ELSE NULL END AS identity_options, CASE WHEN (pg_catalog.pg_attribute.attcollation != 0 AND (SELECT pg_catalog.pg_type.typcollation FROM pg_catalog.pg_type WHERE pg_catalog.pg_type.oid = pg_catalog.pg_attribute.atttypid) != pg_catalog.pg_attribute.attcollation) THEN (SELECT json_build_object('name', pg_catalog.pg_collation.collname, 'schema', CASE WHEN pg_catalog.pg_collation_is_visible(pg_catalog.pg_collation.oid) THEN NULL ELSE pg_catalog.pg_namespace.nspname END) AS json_build_object_9 FROM pg_catalog.pg_collation JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_collation.collnamespace WHERE pg_catalog.pg_collation.oid = pg_catalog.pg_attribute.attcollation) ELSE NULL END AS collation FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_attribute ON pg_catalog.pg_class.oid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_attribute.attnum > 0 AND NOT pg_catalog.pg_attribute.attisdropped LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_description.objsubid = pg_catalog.pg_attribute.attnum JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p', 'f']) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog' AND pg_catalog.pg_class.relname IN ('t') ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_attribute.attnum
+columns name:19 format_type:25 default:25 not_null:16 table_name:19 comment:25 generated:18 identity_options:114 collation:114
+row k|bigint|NULL|t|t|NULL||NULL|NULL
+row s|text|NULL|f|t|NULL||NULL|NULL
+row x|double precision|NULL|f|t|NULL||NULL|NULL
+row p|numeric(18,2)|NULL|f|t|NULL||NULL|NULL
+row d|date|NULL|f|t|NULL||NULL|NULL
+row b|boolean|NULL|f|t|NULL||NULL|NULL
+
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname, CASE WHEN (pg_catalog.pg_constraint.oid IS NOT NULL) THEN pg_catalog.pg_get_constraintdef(pg_catalog.pg_constraint.oid, true) END AS anon_1, nsp_ref.nspname, pg_catalog.pg_description.description FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_class.oid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_constraint.contype = 'f' LEFT OUTER JOIN pg_catalog.pg_class AS cls_ref ON cls_ref.oid = pg_catalog.pg_constraint.confrelid LEFT OUTER JOIN pg_catalog.pg_namespace AS nsp_ref ON cls_ref.relnamespace = nsp_ref.oid LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_catalog.pg_constraint' AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p', 'f']) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog' AND pg_catalog.pg_class.relname IN ('t') ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname
+columns relname:19 conname:19 anon_1:25 nspname:19 description:25
+row t|NULL|NULL|NULL|NULL
+
+SELECT attr.conrelid, array_agg(CAST(attr.attname AS TEXT) ORDER BY attr.ord) AS cols, attr.conname, min(attr.description) AS description, min(attr.indnkeyatts) AS indnkeyatts, bool_and(attr.indnullsnotdistinct) AS indnullsnotdistinct FROM (SELECT con.conrelid AS conrelid, con.conname AS conname, con.description AS description, con.ord AS ord, con.indnkeyatts AS indnkeyatts, con.indnullsnotdistinct AS indnullsnotdistinct, pg_catalog.pg_attribute.attname AS attname FROM pg_catalog.pg_attribute JOIN (SELECT pg_catalog.pg_constraint.conrelid AS conrelid, pg_catalog.pg_constraint.conname AS conname, unnest(pg_catalog.pg_index.indkey) AS attnum, generate_subscripts(pg_catalog.pg_index.indkey, 1) AS ord, pg_catalog.pg_index.indnkeyatts AS indnkeyatts, pg_catalog.pg_index.indnullsnotdistinct AS indnullsnotdistinct, pg_catalog.pg_description.description AS description FROM pg_catalog.pg_constraint JOIN pg_catalog.pg_index ON pg_catalog.pg_constraint.conindid = pg_catalog.pg_index.indexrelid LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_catalog.pg_constraint' AS REGCLASS) WHERE pg_catalog.pg_constraint.contype = 'u' AND pg_catalog.pg_constraint.conrelid IN ('t'::regclass::oid)) AS con ON pg_catalog.pg_attribute.attnum = con.attnum AND pg_catalog.pg_attribute.attrelid = con.conrelid WHERE con.conrelid IN ('t'::regclass::oid)) AS attr GROUP BY attr.conrelid, attr.conname ORDER BY attr.conrelid, attr.conname
+columns conrelid:26 cols:1009 conname:19 description:25 indnkeyatts:21 indnullsnotdistinct:16
+
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_description.description FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_class.oid = pg_catalog.pg_description.objoid AND pg_catalog.pg_description.objsubid = 0 AND pg_catalog.pg_description.classoid = CAST('pg_catalog.pg_class' AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p', 'f']) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog' AND pg_catalog.pg_class.relname IN ('t')
+columns relname:19 description:25
+row t|NULL
+
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname, CASE WHEN (pg_catalog.pg_constraint.oid IS NOT NULL) THEN pg_catalog.pg_get_constraintdef(pg_catalog.pg_constraint.oid, true) END AS anon_1, pg_catalog.pg_description.description FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_class.oid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_constraint.contype = 'c' LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_catalog.pg_constraint' AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p', 'f']) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog' AND pg_catalog.pg_class.relname IN ('t') ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname
+columns relname:19 conname:19 anon_1:25 description:25
+row t|NULL|NULL|NULL
+
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname, CASE WHEN (pg_catalog.pg_constraint.oid IS NOT NULL) THEN pg_catalog.pg_get_constraintdef(pg_catalog.pg_constraint.oid, 't'::BOOLEAN) END AS anon_1, nsp_ref.nspname, pg_catalog.pg_description.description FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_class.oid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_constraint.contype = 'f'::VARCHAR LEFT OUTER JOIN pg_catalog.pg_class AS cls_ref ON cls_ref.oid = pg_catalog.pg_constraint.confrelid LEFT OUTER JOIN pg_catalog.pg_namespace AS nsp_ref ON cls_ref.relnamespace = nsp_ref.oid LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_constraint' AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r'::VARCHAR, 'p'::VARCHAR, 'f'::VARCHAR, 'v'::VARCHAR, 'm'::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR AND pg_catalog.pg_class.relname IN ('t'::VARCHAR) ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname
+columns relname:19 conname:19 anon_1:25 nspname:19 description:25
+row t|NULL|NULL|NULL|NULL
+
+SELECT pg_catalog.pg_index.indrelid, pg_catalog.pg_class.relname, pg_catalog.pg_index.indisunique, pg_catalog.pg_index.indisvalid, pg_catalog.pg_constraint.conrelid IS NOT NULL AS has_constraint, pg_catalog.pg_index.indoption, pg_catalog.pg_class.reloptions, pg_catalog.pg_class.relam, CASE WHEN (pg_catalog.pg_index.indpred IS NOT NULL) THEN pg_catalog.pg_get_expr(pg_catalog.pg_index.indpred, pg_catalog.pg_index.indrelid) END AS filter_definition, pg_catalog.pg_index.indnkeyatts, pg_catalog.pg_index.indnullsnotdistinct, idx_cols.elements, idx_cols.elements_is_expr, idx_cols.elements_opclass FROM pg_catalog.pg_index JOIN pg_catalog.pg_class ON pg_catalog.pg_index.indexrelid = pg_catalog.pg_class.oid LEFT OUTER JOIN (SELECT idx_attr.indexrelid AS indexrelid, min(idx_attr.indrelid) AS min_1, array_agg(idx_attr.element ORDER BY idx_attr.ord) AS elements, array_agg(idx_attr.is_expr ORDER BY idx_attr.ord) AS elements_is_expr, array_agg(idx_attr.att_opclass ORDER BY idx_attr.ord) AS elements_opclass FROM (SELECT idx.indexrelid AS indexrelid, idx.indrelid AS indrelid, idx.ord AS ord, CASE WHEN (idx.attnum = '0'::INTEGER) THEN pg_catalog.pg_get_indexdef(idx.indexrelid, idx.ord + '1'::INTEGER, 't'::BOOLEAN) ELSE CAST(pg_catalog.pg_attribute.attname AS TEXT) END AS element, idx.attnum = '0'::INTEGER AS is_expr, CAST(idx.att_opclass AS BIGINT) AS att_opclass FROM (SELECT pg_catalog.pg_index.indexrelid AS indexrelid, pg_catalog.pg_index.indrelid AS indrelid, unnest(pg_catalog.pg_index.indkey) AS attnum, unnest(pg_catalog.pg_index.indclass) AS att_opclass, generate_subscripts(pg_catalog.pg_index.indkey, '1'::INTEGER) AS ord FROM pg_catalog.pg_index WHERE NOT pg_catalog.pg_index.indisprimary AND pg_catalog.pg_index.indrelid IN ('t'::regclass)) AS idx LEFT OUTER JOIN pg_catalog.pg_attribute ON pg_catalog.pg_attribute.attnum = idx.attnum AND pg_catalog.pg_attribute.attrelid = idx.indrelid WHERE idx.indrelid IN ('t'::regclass)) AS idx_attr GROUP BY idx_attr.indexrelid) AS idx_cols ON pg_catalog.pg_index.indexrelid = idx_cols.indexrelid LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_index.indrelid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_index.indexrelid = pg_catalog.pg_constraint.conindid AND pg_catalog.pg_constraint.contype = ANY (ARRAY['p'::VARCHAR, 'u'::VARCHAR, 'x'::VARCHAR]) WHERE pg_catalog.pg_index.indrelid IN ('t'::regclass) AND NOT pg_catalog.pg_index.indisprimary ORDER BY pg_catalog.pg_index.indrelid, pg_catalog.pg_class.relname
+columns indrelid:26 relname:19 indisunique:16 indisvalid:16 has_constraint:16 indoption:22 reloptions:1009 relam:26 filter_definition:25 indnkeyatts:21 indnullsnotdistinct:16 elements:1009 elements_is_expr:1000 elements_opclass:1016
+
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname, CASE WHEN (pg_catalog.pg_constraint.oid IS NOT NULL) THEN pg_catalog.pg_get_constraintdef(pg_catalog.pg_constraint.oid, 't'::BOOLEAN) END AS anon_1, nsp_ref.nspname, pg_catalog.pg_description.description FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_class.oid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_constraint.contype = 'f'::VARCHAR LEFT OUTER JOIN pg_catalog.pg_class AS cls_ref ON cls_ref.oid = pg_catalog.pg_constraint.confrelid LEFT OUTER JOIN pg_catalog.pg_namespace AS nsp_ref ON cls_ref.relnamespace = nsp_ref.oid LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_constraint' AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r'::VARCHAR, 'p'::VARCHAR, 'f'::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR AND pg_catalog.pg_class.relname IN ('t'::VARCHAR) ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname
+columns relname:19 conname:19 anon_1:25 nspname:19 description:25
+row t|NULL|NULL|NULL|NULL
+
+SELECT pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname, CASE WHEN (pg_catalog.pg_constraint.oid IS NOT NULL) THEN pg_catalog.pg_get_constraintdef(pg_catalog.pg_constraint.oid, 't'::BOOLEAN) END AS anon_1, pg_catalog.pg_description.description FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_class.oid = pg_catalog.pg_constraint.conrelid AND pg_catalog.pg_constraint.contype = 'c'::VARCHAR LEFT OUTER JOIN pg_catalog.pg_description ON pg_catalog.pg_description.objoid = pg_catalog.pg_constraint.oid AND pg_catalog.pg_description.classoid = CAST('pg_constraint' AS REGCLASS) JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r'::VARCHAR, 'p'::VARCHAR, 'f'::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'::VARCHAR AND pg_catalog.pg_class.relname IN ('t'::VARCHAR) ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_constraint.conname
+columns relname:19 conname:19 anon_1:25 description:25
+row t|NULL|NULL|NULL
+
+SELECT typ.oid, att.attname, att.atttypid FROM pg_type AS typ JOIN pg_namespace AS ns ON (ns.oid = typ.typnamespace) JOIN pg_class AS cls ON (cls.oid = typ.typrelid) JOIN pg_attribute AS att ON (att.attrelid = typ.typrelid) WHERE (typ.typtype = 'c' AND cls.relkind='c') AND attnum > 0 AND NOT attisdropped ORDER BY typ.oid, att.attnum
+columns oid:26 attname:19 atttypid:26
+
+SELECT pg_type.oid, enumlabel FROM pg_enum JOIN pg_type ON pg_type.oid=enumtypid ORDER BY oid, enumsortorder
+columns oid:26 enumlabel:19
+
+SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_type IN ('BASE TABLE', 'FOREIGN', 'FOREIGN TABLE') AND table_schema NOT IN ('pg_catalog', 'information_schema')
+columns table_catalog:19 table_schema:19 table_name:19 table_type:1043
+row sys|public|t|BASE TABLE
+
+select * from pg_tables where tablename='t'
+columns schemaname:19 tablename:19 tableowner:19 tablespace:19 hasindexes:16 hasrules:16 hastriggers:16 rowsecurity:16
+row public|t|seb|NULL|f|f|f|f
+
+with zz as (select 1 from pg_am) select current_schemas(true), current_schemas(false), current_schema(), current_schema, pg_catalog.current_setting('server_encoding')
+columns current_schemas:1003 current_schemas:1003 current_schema:19 current_schema:19 current_setting:25
+row {pg_catalog,public}|{public}|public|public|UTF8
+
+with zz as (select 1 from pg_am) select 'a'||'b', 'a'||1, 'x'||null, 1||'a', '1'::int4+1, '16'::oid::regtype, 'integer'::regtype::oid, 'pg_class'::regclass, 'pg_class'::regclass::oid, 'pg_catalog'::regnamespace
+columns ?column?:25 ?column?:25 ?column?:25 ?column?:25 ?column?:23 regtype:2206 oid:26 regclass:2205 oid:26 regnamespace:4089
+row ab|a1|NULL|1a|2|boolean|23|pg_class|1259|pg_catalog
+
+with zz as (select 1 from pg_am) select 'a' like 'A', 'a' ilike 'A', 'a%b' like 'a\%b', 'axb' like 'a\%b', 'abc' similar_ 
+columns ?column?:16 ?column?:16 ?column?:16 ?column?:16 similar_:25
+row f|t|t|f|abc
+
+with zz as (select 1 from pg_am) select 'abc' ~ '^a', 'abc' ~* '^A.C$', 'abc' !~ 'b', 'abc' !~* 'X'
+columns ?column?:16 ?column?:16 ?column?:16 ?column?:16
+row t|t|f|t
+
+with zz as (select 1 from pg_am) select upper('aé'), lower('ABC'), length('aé'), left('abcde',2), left('abcde',-2), right('abcde',2), right('abcde',-2), substring('abcdef' from 2 for 3), substr('abc',0,2), split_part('a.b.c','.',2), split_part('a.b.c','.',-1), split_part('a','.',5), position('b' in_ 
+ERROR 42601
+
+with zz as (select 1 from pg_am) select strpos('abc','c'), replace('aXbX','X','--'), trim('  a '), trim(both '"' from '"a"'), ltrim('xxa','x'), btrim('  a  '), concat('a',null,1,true), concat_ws(',','a',null,'b'), quote_ident('a b'), quote_ident('ab'), quote_ident('select')
+columns strpos:23 replace:25 btrim:25 btrim:25 ltrim:25 btrim:25 concat:25 concat_ws:25 quote_ident:25 quote_ident:25 quote_ident:25
+row 3|a--b--|a|a|a|a|a1t|a,b|"a b"|ab|"select"
+
+with zz as (select 1 from pg_am) select array[1,2,3], array['a','b c',null], array_to_string(array['a',null,'c'],','), array_to_string(array['a',null,'c'],',','*'), array_length(array[1,2],1), array_upper(array[1,2],1), array_length(array[]::int4[],1), cardinality(array[1,2]), (array[4,5])[2], (array[4,5])[3], '{a,b}'::text[], array[1]||array[2]
+columns array:1007 array:1009 array_to_string:25 array_to_string:25 array_length:23 array_upper:23 array_length:23 cardinality:23 array:23 array:23 text:1009 ?column?:1007
+row {1,2,3}|{a,"b c",NULL}|a,c|a,*,c|2|2|NULL|2|5|NULL|{a,b}|{1,2}
+
+with zz as (select 1 from pg_am) select 1 = any(array[1,2]), 3 = any(array[1,2]), 3 = any(array[1,null]), 1 <> all(array[2,3]), 'a' = any('{a,b}'::text[]), 1 in (1,2), 3 not in (1,null), 3 in (select 3), 2 > all(select 1)
+columns ?column?:16 ?column?:16 ?column?:16 ?column?:16 ?column?:16 ?column?:16 ?column?:16 ?column?:16 ?column?:16
+row t|f|NULL|t|t|t|NULL|t|t
+
+with zz as (select 1 from pg_am) select coalesce(null,2), nullif(1,1), nullif(1,2), greatest(1,null,3), least(2,1), case when true then 1 else 2 end, case 'a' when 'b' then 1 when 'a' then 2 end, case when false then 1 end
+columns coalesce:23 nullif:23 nullif:23 greatest:23 least:23 case:23 case:23 case:23
+row 2|NULL|1|3|1|1|2|NULL
+
+with zz as (select 1 from pg_am) select null is null, 1 is not null, true is true, null is not true, 1 is distinct from null, null is not distinct from null, 2 between 1 and 3, 2 not between 1 and 3
+columns ?column?:16 ?column?:16 ?column?:16 ?column?:16 ?column?:16 ?column?:16 ?column?:16 ?column?:16
+row t|t|t|t|t|t|t|f
+
+with zz as (select 1 from pg_am) select format_type(23,-1), format_type(1043,14), format_type(1700,1179654), format_type(1009,null), format_type(18,null), format_type(0,null), format_type(null,1), format_type(99999,null), format_type(1184,null)
+columns format_type:25 format_type:25 format_type:25 format_type:25 format_type:25 format_type:25 format_type:25 format_type:25 format_type:25
+row integer|character varying(10)|numeric(18,2)|text[]|"char"|-|NULL|???|timestamp with time zone
+
+with zz as (select 1 from pg_am) select x.a, x.b from (values (1,'x'),(2,'y')) as x(a,b) order by a desc
+columns a:23 b:25
+row 2|y
+row 1|x
+
+with zz as (select 1 from pg_am) select * from generate_series(1,5) g where g%2=1
+columns g:23
+row 1
+row 3
+row 5
+
+with zz as (select 1 from pg_am) select * from generate_series(5,1,-2) as s(n)
+columns n:23
+row 5
+row 3
+row 1
+
+with zz as (select 1 from pg_am) select unnest(array[1,2,3]), generate_series(1,2)
+columns unnest:23 generate_series:23
+row 1|1
+row 2|2
+row 3|NULL
+
+with zz as (select 1 from pg_am) select x, count(*), sum(y), min(y), max(y), array_agg(y order by y desc), string_agg(y::text, ',' order by y), bool_and(y>1) from (values ('a',1),('b',2),('a',3)) v(x,y) group by x order by 1
+columns x:25 count:20 sum:20 min:23 max:23 array_agg:1007 string_agg:25 bool_and:16
+row a|2|4|1|3|{3,1}|1,3|f
+row b|1|2|2|2|{2}|2|t
+
+with zz as (select 1 from pg_am) select count(*), sum(y), max(y) from (values (1)) v(y) where y>1
+columns count:20 sum:20 max:23
+row 0|NULL|NULL
+
+with zz as (select 1 from pg_am) select x from (values (1),(2),(1)) v(x) group by x having count(*)>1
+columns x:23
+row 1
+
+with zz as (select 1 from pg_am) select distinct x from (values (1),(2),(1),(null)) v(x) order by x
+columns x:23
+row 1
+row 2
+row NULL
+
+with zz as (select 1 from pg_am) select distinct x from (values (1),(2),(1),(null)) v(x) order by x desc nulls last
+columns x:23
+row 2
+row 1
+row NULL
+
+with zz as (select 1 from pg_am) select 1 union select 1 union all select 2 order by 1 desc limit 1 offset 1
+columns ?column?:23
+row 1
+
+with zz as (select 1 from pg_am) select a.x, b.x from (values (1),(2)) a(x) left join (values (2),(3)) b(x) on a.x=b.x order by 1
+columns x:23 x:23
+row 1|NULL
+row 2|2
+
+with zz as (select 1 from pg_am) select a.x, b.x from (values (1),(2)) a(x) left join (values (2),(3)) b(x) on a.x=b.x where b.x is null
+columns x:23 x:23
+row 1|NULL
+
+with zz as (select 1 from pg_am) select a.x, b.y from (values (1),(2)) a(x) left join lateral (select a.x*10 as y) b on true order by 1
+columns x:23 y:23
+row 1|10
+row 2|20
+
+with zz as (select 1 from pg_am) select a.x, (select max(b.y) from (values (1),(2),(3)) b(y) where b.y<a.x) from (values (1),(2),(3)) a(x) order by 1
+columns x:23 max:23
+row 1|NULL
+row 2|1
+row 3|2
+
+with zz as (select 1 from pg_am) select a.x, exists(select 1 from (values (2)) b(y) where b.y=a.x), array(select generate_series(1,a.x)) from (values (1),(2)) a(x) order by 1
+columns x:23 exists:16 array:1007
+row 1|f|{1}
+row 2|t|{1,2}
+
+with zz as (select 1 from pg_am) select row_number() over (partition by x order by y desc) as r, x, y from (values ('a',1),('b',2),('a',3)) v(x,y) order by x, r
+columns r:20 x:25 y:23
+row 1|a|3
+row 2|a|1
+row 1|b|2
+
+with zz as (select 1 from pg_am) select relname, relkind, relnatts from pg_class where relname in ('pg_class','pg_type','t') order by relname
+columns relname:19 relkind:18 relnatts:21
+row pg_class|r|33
+row pg_type|r|32
+row t|r|6
+
+with zz as (select 1 from pg_am) select n.nspname, count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where c.relname in ('columns','tables','t','pg_attribute') group by n.nspname order by 1
+columns nspname:19 count:20
+row information_schema|2
+row pg_catalog|1
+row public|1
+
+with zz as (select 1 from pg_am) select attname, atttypid::regtype, attnum, attnotnull, attlen, atttypmod from pg_attribute where attrelid='public.t'::regclass and attnum>0 order by attnum
+columns attname:19 atttypid:2206 attnum:21 attnotnull:16 attlen:21 atttypmod:23
+row k|bigint|1|t|8|-1
+row s|text|2|f|-1|-1
+row x|double precision|3|f|8|-1
+row p|numeric|4|f|-1|1179654
+row d|date|5|f|4|-1
+row b|boolean|6|f|1|-1
+
+with zz as (select 1 from pg_am) select attname, atttypid::regtype, attnum, attnotnull from pg_attribute where attrelid='pg_class'::regclass and attnum>0 order by attnum
+columns attname:19 atttypid:2206 attnum:21 attnotnull:16
+row oid|oid|1|t
+row relname|name|2|t
+row relnamespace|oid|3|t
+row reltype|oid|4|t
+row reloftype|oid|5|t
+row relowner|oid|6|t
+row relam|oid|7|t
+row relfilenode|oid|8|t
+row reltablespace|oid|9|t
+row relpages|integer|10|t
+row reltuples|real|11|t
+row relallvisible|integer|12|t
+row reltoastrelid|oid|13|t
+row relhasindex|boolean|14|t
+row relisshared|boolean|15|t
+row relpersistence|"char"|16|t
+row relkind|"char"|17|t
+row relnatts|smallint|18|t
+row relchecks|smallint|19|t
+row relhasrules|boolean|20|t
+row relhastriggers|boolean|21|t
+row relhassubclass|boolean|22|t
+row relrowsecurity|boolean|23|t
+row relforcerowsecurity|boolean|24|t
+row relispopulated|boolean|25|t
+row relreplident|"char"|26|t
+row relispartition|boolean|27|t
+row relrewrite|oid|28|t
+row relfrozenxid|xid|29|t
+row relminmxid|xid|30|t
+row relacl|aclitem[]|31|f
+row reloptions|text[]|32|f
+row relpartbound|pg_node_tree|33|f
+
+with zz as (select 1 from pg_am) select oid, typname, typlen, typbyval, typtype, typcategory, typelem, typarray, typinput, typoutput, typreceive, typnamespace::regnamespace from pg_type where typname in ('int4','_text','name','bool','numeric','oidvector') order by oid
+columns oid:26 typname:19 typlen:21 typbyval:16 typtype:18 typcategory:18 typelem:26 typarray:26 typinput:24 typoutput:24 typreceive:24 typnamespace:4089
+row 16|bool|1|t|b|B|0|1000|boolin|boolout|boolrecv|pg_catalog
+row 19|name|64|f|b|S|18|1003|namein|nameout|namerecv|pg_catalog
+row 23|int4|4|t|b|N|0|1007|int4in|int4out|int4recv|pg_catalog
+row 30|oidvector|-1|f|b|A|26|1013|oidvectorin|oidvectorout|oidvectorrecv|pg_catalog
+row 1009|_text|-1|f|b|A|25|0|array_in|array_out|array_recv|pg_catalog
+row 1700|numeric|-1|f|b|N|0|1231|numeric_in|numeric_out|numeric_recv|pg_catalog
+
+with zz as (select 1 from pg_am) select t.typname, e.typname from pg_type t join pg_type e on e.oid=t.typelem where t.typname in ('_int4','_text','name') order by 1
+columns typname:19 typname:19
+row _int4|int4
+row _text|text
+row name|char
+
+with zz as (select 1 from pg_am) select typinput::regproc = 'array_in'::regproc from pg_type where oid=1009
+columns ?column?:16
+row t
+
+with zz as (select 1 from pg_am) select to_regtype('hstore'), to_regtype('int4'), to_regclass('nope'), to_regclass('public.t')
+columns to_regtype:2206 to_regtype:2206 to_regclass:2205 to_regclass:2205
+row NULL|integer|NULL|t
+
+with zz as (select 1 from pg_am) select has_table_privilege('t','SELECT'), has_schema_privilege('public','USAGE'), pg_table_is_visible('t'::regclass)
+columns has_table_privilege:16 has_schema_privilege:16 pg_table_is_visible:16
+row t|t|t
+
+with zz as (select 1 from pg_am) select pg_size_pretty(12345678::int8), pg_encoding_to_char(6), obj_description('t'::regclass,'pg_class')
+columns pg_size_pretty:25 pg_encoding_to_char:19 obj_description:25
+row 12 MB|UTF8|NULL
+
+with zz as (select 1 from pg_am) select * from information_schema.columns where table_name='t' order by ordinal_position
+columns table_catalog:19 table_schema:19 table_name:19 column_name:19 ordinal_position:23 column_default:1043 is_nullable:1043 data_type:1043 character_maximum_length:23 character_octet_length:23 numeric_precision:23 numeric_precision_radix:23 numeric_scale:23 datetime_precision:23 interval_type:1043 interval_precision:23 character_set_catalog:19 character_set_schema:19 character_set_name:19 collation_catalog:19 collation_schema:19 collation_name:19 domain_catalog:19 domain_schema:19 domain_name:19 udt_catalog:19 udt_schema:19 udt_name:19 scope_catalog:19 scope_schema:19 scope_name:19 maximum_cardinality:23 dtd_identifier:19 is_self_referencing:1043 is_identity:1043 identity_generation:1043 identity_start:1043 identity_increment:1043 identity_maximum:1043 identity_minimum:1043 identity_cycle:1043 is_generated:1043 generation_expression:1043 is_updatable:1043
+row sys|public|t|k|1|NULL|NO|bigint|NULL|NULL|64|2|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|sys|pg_catalog|int8|NULL|NULL|NULL|NULL|1|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+row sys|public|t|s|2|NULL|YES|text|NULL|1073741824|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|sys|pg_catalog|text|NULL|NULL|NULL|NULL|2|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+row sys|public|t|x|3|NULL|YES|double precision|NULL|NULL|53|2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|sys|pg_catalog|float8|NULL|NULL|NULL|NULL|3|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+row sys|public|t|p|4|NULL|YES|numeric|NULL|NULL|18|10|2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|sys|pg_catalog|numeric|NULL|NULL|NULL|NULL|4|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+row sys|public|t|d|5|NULL|YES|date|NULL|NULL|NULL|NULL|NULL|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|sys|pg_catalog|date|NULL|NULL|NULL|NULL|5|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+row sys|public|t|b|6|NULL|YES|boolean|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|sys|pg_catalog|bool|NULL|NULL|NULL|NULL|6|NO|NO|NULL|NULL|NULL|NULL|NULL|NO|NEVER|NULL|YES
+
+with zz as (select 1 from pg_am) select column_name, data_type, udt_name, is_nullable from information_schema.columns where table_schema='pg_catalog' and table_name='pg_class' order by ordinal_position
+columns column_name:19 data_type:1043 udt_name:19 is_nullable:1043
+row oid|oid|oid|NO
+row relname|name|name|NO
+row relnamespace|oid|oid|NO
+row reltype|oid|oid|NO
+row reloftype|oid|oid|NO
+row relowner|oid|oid|NO
+row relam|oid|oid|NO
+row relfilenode|oid|oid|NO
+row reltablespace|oid|oid|NO
+row relpages|integer|int4|NO
+row reltuples|real|float4|NO
+row relallvisible|integer|int4|NO
+row reltoastrelid|oid|oid|NO
+row relhasindex|boolean|bool|NO
+row relisshared|boolean|bool|NO
+row relpersistence|"char"|char|NO
+row relkind|"char"|char|NO
+row relnatts|smallint|int2|NO
+row relchecks|smallint|int2|NO
+row relhasrules|boolean|bool|NO
+row relhastriggers|boolean|bool|NO
+row relhassubclass|boolean|bool|NO
+row relrowsecurity|boolean|bool|NO
+row relforcerowsecurity|boolean|bool|NO
+row relispopulated|boolean|bool|NO
+row relreplident|"char"|char|NO
+row relispartition|boolean|bool|NO
+row relrewrite|oid|oid|NO
+row relfrozenxid|xid|xid|NO
+row relminmxid|xid|xid|NO
+row relacl|ARRAY|_aclitem|YES
+row reloptions|ARRAY|_text|YES
+row relpartbound|pg_node_tree|pg_node_tree|YES
+
+with zz as (select 1 from pg_am) select * from information_schema.tables where table_schema='public'
+columns table_catalog:19 table_schema:19 table_name:19 table_type:1043 self_referencing_column_name:19 reference_generation:1043 user_defined_type_catalog:19 user_defined_type_schema:19 user_defined_type_name:19 is_insertable_into:1043 is_typed:1043 commit_action:1043
+row sys|public|t|BASE TABLE|NULL|NULL|NULL|NULL|NULL|YES|NO|NULL
+
+with zz as (select 1 from pg_am) select schemaname, tablename from pg_tables where schemaname not in ('pg_catalog','information_schema')
+columns schemaname:19 tablename:19
+row public|t
+
+with zz as (select 1 from pg_am) select schemaname, viewname from pg_views where schemaname='public'
+columns schemaname:19 viewname:19
+
+with zz as (select 1 from pg_am) select spcname from pg_tablespace where oid=1663
+columns spcname:19
+row pg_default
+
+with zz as (select 1 from pg_am) select nope from pg_class
+ERROR 42703
+
+with zz as (select 1 from pg_am) select * from pg_nope
+ERROR 42P01
+
+with zz as (select 1 from pg_am) select nope(1) from pg_class
+ERROR 42883
+
+with zz as (select 1 from pg_am) select 1 from pg_class where relname = 1
+ERROR 42883
+
+with zz as (select 1 from pg_am) select relname from pg_class where 'x'
+ERROR 22P02
+
+with zz as (select 1 from pg_am) select 'nope'::regclass
+ERROR 42P01
+
+with zz as (select 1 from pg_am) select 1/0 from pg_class limit 1
+ERROR 22012
+
+with zz as (select 1 from pg_am) select oid from pg_class c, pg_type t
+ERROR 42702
+
+with zz as (select 1 from pg_am) select (select oid from pg_class)
+ERROR 21000
+
+with zz as (select 1 from pg_am) select count(count(*)) from pg_class
+ERROR 42803
+
+with zz as (select 1 from pg_am) select 1 from pg_class where count(*)>1
+ERROR 42803
+
+with zz as (select 1 from pg_am) select 'a'::int4 from pg_class
+ERROR 22P02
+
+with zz as (select 1 from pg_am) select from pg_class where false
+columns 
+
+with zz as (select 1 from pg_am) select c.relname as "Name", 'x' as "Y z", c.oid::regclass, count(*) from pg_class c where relname='t' group by 1,2,3
+columns Name:19 Y z:25 oid:2205 count:20
+row t|x|t|1
+
+with zz as (select 1 from pg_am) select case relkind when 'r' then 'table' end, relname::text, coalesce(null,'a'), (select 5), exists(select 1), array[1], relnatts+1, -relnatts, 'x', cast(relnatts as text), 'y'::text from pg_class where relname='t'
+columns case:25 relname:25 coalesce:25 ?column?:23 exists:16 array:1007 ?column?:23 ?column?:21 ?column?:25 relnatts:25 text:25
+row table|t|a|5|t|{1}|7|-6|x|6|y
+
+with zz as (select 1 from pg_am) SELECT c.relname AS name, c.relkind AS type, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_class c INNER JOIN pg_catalog.pg_namespace n ON (n.oid = c.relnamespace) INNER JOIN pg_catalog.pg_attribute a ON (a.attrelid=c.oid) WHERE n.nspname = 'public' AND a.attnum > 0 ORDER BY 1, a.attnum
+columns name:19 type:18 attname:19 format_type:25
+row t|r|k|bigint
+row t|r|s|text
+row t|r|x|double precision
+row t|r|p|numeric(18,2)
+row t|r|d|date
+row t|r|b|boolean
+
+with zz as (select 1 from pg_am) SELECT CASE WHEN quote_ident(table_schema) IN (SELECT CASE WHEN trim(s[i]) = '"$user"' THEN user ELSE trim(s[i]) END FROM generate_series(array_lower(string_to_array(current_setting('search_path'),','),1), array_upper(string_to_array(current_setting('search_path'),','),1)) as i, string_to_array(current_setting('search_path'),',') s) THEN quote_ident(table_name) ELSE quote_ident(table_schema) || '.' || quote_ident(table_name) END AS "table" FROM information_schema.tables WHERE quote_ident(table_schema) NOT IN ('information_schema', 'pg_catalog') ORDER BY 1
+columns table:25
+row t
+
+with zz as (select 1 from pg_am) select name, setting from pg_settings where name in ('max_index_keys','server_version_num_') 
+columns name:25 setting:25
+row max_index_keys|32
+
+with zz as (select 1 from pg_am) select t.oid, typname from pg_type t where typname like '\_int4' or typname ~ '^(int|float)[48]$' order by 1
+columns oid:26 typname:19
+row 20|int8
+row 23|int4
+row 700|float4
+row 701|float8
+row 1007|_int4
+
+with zz as (select 1 from pg_am) select string_to_array('a,b,,c',',',''), string_to_array('',','), string_to_array('ab',null), string_to_array('a',''), string_to_array(null,'a')
+columns string_to_array:1009 string_to_array:1009 string_to_array:1009 string_to_array:1009 string_to_array:1009
+row {a,b,NULL,c}|{}|{a,b}|{a}|NULL
+
+with zz as (select 1 from pg_am) select sum(x), sum(x::float8), min(x::text), count(distinct x), count(x) filter (where x>1), every(x>0), bool_or(x>1) from (values (1),(2),(2)) v(x)
+columns sum:20 sum:701 min:25 count:20 count:20 every:16 bool_or:16
+row 5|5|1|2|2|t|t
+
+with zz as (select 1 from pg_am) select count(*) from generate_series(1,3) a, generate_series(1,a) b
+columns count:20
+row 6
+
+with zz as (select 1 from pg_am) select true::text, 't'::bool, 1::bool, 'x'::"char", 'xyz'::"char", 1.5::int4, 2.5::int8, 70000::int2
+ERROR 22003
+
+with zz as (select 1 from pg_am) select 2147483648::int4
+ERROR 22003
+
+with zz as (select 1 from pg_am) select '{1,2}'::int4[] = array[1,2], array[1,2] < array[1,3], '23 25'::oidvector, ('23 25'::oidvector)[0], array_upper('23 25'::oidvector,1), 'a' || array['b']
+ERROR 22P02
+
+with zz as (select 1 from pg_am) select a from (select 1 as a union all select null) x order by a nulls first
+columns a:23
+row NULL
+row 1
+
+with zz as (select 1 from pg_am) select 1 as a, 2 as a, * from (values (3)) x order by 1
+columns a:23 a:23 column1:23
+row 1|2|3
+
+select a.attname from pg_attribute a join pg_class c on a.attrelid=c.oid and c.relname='t' where a.attnum = any('{1,3}') order by a.attnum
+columns attname:19
+row k
+row x
+
+select c.relname, (select count(*) from pg_attribute a where a.attrelid=c.oid and a.attnum>0) from pg_class c where c.relname in ('t','pg_am') order by 1
+columns relname:19 count:20
+row pg_am|4
+row t|6
+
+select nspname from pg_namespace where nspname not like 'pg!_%' escape '!' order by 1
+columns nspname:19
+row information_schema
+row public
+
+select 'x' from pg_class c left join pg_index i on i.indrelid=c.oid and i.indisprimary where c.relname='t' and i.indexrelid is null
+columns ?column?:25
+row x
+
+select relname from pg_class where relname='t' and oid in (select attrelid from pg_attribute where attname='price')
+columns relname:19
+
+select max(relname) from pg_class where relname like 't%' and relkind='r' having count(*)=1
+columns max:25
+row t
+
+with recursive zz as (select oid from pg_am where false), r(n) as (select 1 union all select n+1 from r where n<5) select * from r
+columns n:23
+row 1
+row 2
+row 3
+row 4
+row 5
+
+with recursive zz as (select oid from pg_am where false), r(n,m) as (select 1,2 union select n%3+1,m from r) select * from r order by 1
+columns n:23 m:23
+row 1|2
+row 2|2
+row 3|2
+
+with recursive zz as (select oid from pg_am where false), r as (select 1 as n union select 2) select * from r order by 1
+columns n:23
+row 1
+row 2
+
+select a.amname, (with recursive r(n) as (select a.oid::int8 union all select n-1 from r where n>1) select count(*) from r) from pg_am a where a.oid=2
+columns amname:19 count:20
+row heap|2
+

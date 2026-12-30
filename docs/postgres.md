@@ -23,16 +23,16 @@ By hand on Linux, with reading and writing all types, parameters, transactions a
 
 | Client | Version | |
 |---|---|---|
-| psql | 16 | works; `\d` and the like do not |
+| psql | 16 | works, also `\d`, `\d t`, `\dt+`, `\l`, `\dn` |
 | psycopg 3, psycopg2, asyncpg, pg8000 for Python | 3.3.11, 2.9.13, 0.32, 1.31 | work, also pipelines, cursors and cancelling |
-| pgJDBC for Java | 42.7.15 | works, also batches and `setFetchSize`. With `preferQueryMode=simple` integer parameters do not |
+| pgJDBC for Java | 42.7.15 | works, also batches, `setFetchSize` and `DatabaseMetaData`. With `preferQueryMode=simple` integer parameters do not |
 | pgx, lib/pq for Go | 5.14, 1.12 | work, also batches |
-| pg, postgres for Node.js | 8.23, 4.4.0 | work; the latter was tried with `fetch_types: false` |
-| Npgsql for .NET | 8 | works with `Server Compatibility Mode=NoTypeLoading` |
-| psqlODBC, SQLAlchemy | 16, 2.1 | **do not work yet**: they read system tables when they connect |
+| pg, postgres for Node.js | 8.23, 4.4.0 | work |
+| Npgsql for .NET | 8 | works, also `GetSchema` |
+| psqlODBC | 16 | works, also listing tables and columns |
+| SQLAlchemy | 2.1 | works with psycopg2 and pg8000, also inspecting and reflecting tables. **Not yet with psycopg 3**, which needs savepoints |
 
-**There are no system tables yet** (`pg_catalog`, `information_schema`). Tools that list tables and columns, as most for business
-intelligence do, fail there. Queries that are typed in work.
+No tool for business intelligence was tried itself, only the drivers that they use.
 
 ## Types
 
@@ -55,12 +55,35 @@ time it is executed, so preparing saves no time, and the plan fits the values.
 Whether a result is a decimal or an f64 can depend on the digits of a parameter. It is then sent as what was announced when the
 statement was prepared. If the table has been given other columns since, the statement fails.
 
+## System tables
+
+`pg_catalog` and `information_schema` tell drivers and tools what there is. All tables of `pg_catalog` in PostgreSQL 16 exist with
+all their columns, and those of its views that describe tables, roles and settings, but not the statistics of `pg_stat_...`. All
+documented views of `information_schema` are there except `sql_...`.
+
+- Filled are those about tables, columns, types, schemas, the database, the one user and settings. What JSSDB does not have, such as
+  indexes, keys, constraints and comments, is empty.
+- They show the tables as the transaction sees them. The number (`oid`) of a table follows from its name, so a table that is
+  dropped and created again keeps it.
+- `reltuples` is the number of rows, and `pg_table_size` the bytes in memory.
+- Everybody is the owner of everything. `has_table_privilege` tells whether the server allows changes.
+
+Queries of system tables are read by [their own small interpreter](../crates/jssdb-server/src/postgres/catalog/mod.rs) and not by JSSDB's SQL
+frontend. It follows PostgreSQL, also in folding names to lower case, and knows much that `sql.md` lacks: arrays, `regclass`, regular
+expressions, subqueries that depend on the outer query, `LATERAL`, `WITH RECURSIVE`, `string_agg` and some 80 functions. It takes any query
+that names a system table, and those without a table that call a function such as `current_setting`. **System tables and other tables cannot be
+in the same query.** Missing are `RIGHT`, `FULL` and `NATURAL JOIN`, `USING`, `INTERSECT`, `EXCEPT`, `DISTINCT ON` and window functions
+other than `row_number`. Unlike PostgreSQL, it does not complain about a column that is neither grouped nor aggregated.
+
+About 140 queries, among them those of psql, pgJDBC, Npgsql and SQLAlchemy, are compared in a test with what PostgreSQL 16 answers. With 600
+tables of 25 columns, listing all 16,000 columns takes a quarter of a second in the cloud.
+
 ## Statements
 
 - Several statements in one text, and all up to a `Sync`, are stored together or not at all if they contain changes and no
   transaction is open, as in PostgreSQL.
 - [Transactions](server.md#transactions) are those of the server. Their isolation is what PostgreSQL calls `REPEATABLE READ`, which is
-  therefore also what a client gets that asks for less. `SERIALIZABLE` is refused. There are no savepoints.
+  therefore also what a client gets that asks for less. `SERIALIZABLE` is refused. There are no savepoints yet.
 - `SET`, `RESET` and `SHOW` know the settings that drivers use. `statement_timeout` works, up to the limit of the server.
   `default_transaction_read_only` works, too. Others, such as `search_path`, `TimeZone` and `work_mem`, are kept and have no effect. Unknown ones
   are an error.
