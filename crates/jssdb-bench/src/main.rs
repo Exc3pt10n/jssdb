@@ -234,7 +234,7 @@ fn engine_report(db: &mut Database, qs: &[Query], telemetry: &str, threads: usiz
     let fixed = Backend::Vectorized(VectorOptions::default().with_threads(threads));
     let mut json = Vec::new();
     let engine = new(db)?;
-    println!("gpu: {}\n{:<18}{:>12}{:>9}{:>12}{:>12}{:>12}  last choice", engine.gpu_status(), "median ms", "vector", "jit", "gpu resident", "auto");
+    println!("gpu: {}; medians in milliseconds\n{:<18}{:>9}{:>12}{:>14}{:>9}  last choice", engine.gpu_status(), "query", "vector", "jit", "gpu resident", "auto");
     let mut advisor = new(db)?;
     for round in ["as loaded", "after layout advice"] {
         println!("-- {round}");
@@ -274,7 +274,7 @@ fn engine_report(db: &mut Database, qs: &[Query], telemetry: &str, threads: usiz
             };
             let (_, j, g) = (on(Vectorized)?, on(Jit)?, on(Gpu)?);
             let (v, a) = (stats(slow).median, stats(fast).median);
-            println!("{:<18}{:>12}{v:>9.3}{j:>12.3}{g:>12.3}{a:>12.3}  {last}", q.name, "");
+            println!("{:<18}{v:>9.3}{j:>12.3}{g:>14.3}{a:>9.3}  {last}", q.name);
             let num = |x: f64| if x.is_nan() { "null".into() } else { format!("{x:.4}") };
             json.push(format!("{{\"round\":\"{round}\",\"query\":\"{}\",\"vectorized_ms\":{},\"jit_ms\":{},\"gpu_resident_ms\":{},\"auto_ms\":{},\"last\":\"{last}\"}}", q.name, num(v), num(j), num(g), num(a)));
         }

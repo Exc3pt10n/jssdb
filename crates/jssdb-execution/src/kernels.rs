@@ -134,8 +134,7 @@ fn split_sum_body(xs: &[f64]) -> Option<[f64; 2]> {
     let magnitude = |x: f64| x.to_bits() << 1;
     // Integer maximum of the magnitudes: unlike f64::max it cannot miss a NaN.
     let mut top = [0u64; LANES];
-    let chunks = xs.chunks_exact(LANES);
-    let tail = chunks.remainder();
+    let (chunks, tail) = xs.as_chunks::<LANES>();
     for c in chunks {
         for (t, x) in top.iter_mut().zip(c) {
             *t = (*t).max(magnitude(*x));
@@ -161,7 +160,6 @@ fn split_sum_body(xs: &[f64]) -> Option<[f64; 2]> {
         b[i] += q2;
         left[i] |= magnitude(r - q2);
     };
-    let chunks = xs.chunks_exact(LANES);
     for c in chunks {
         c.iter().enumerate().for_each(|(i, x)| step(i, *x));
     }
