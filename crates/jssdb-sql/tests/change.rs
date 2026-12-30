@@ -71,6 +71,10 @@ fn what_is_refused() {
         ("DELETE FROM t WHERE id = 1 RETURNING id", Unsupported, "RETURNING"),
         ("DELETE FROM t LIMIT 2", Unsupported, "LIMIT in DELETE"),
         ("DELETE FROM t USING u WHERE t.id = u.id", Unsupported, "USING"),
+        ("DELETE FROM t WHERE id IN (SELECT id FROM u)", Unsupported, "subqueries in DELETE and UPDATE"),
+        ("DELETE FROM t WHERE b OR id = (SELECT max(id) FROM t)", Unsupported, "subqueries in DELETE and UPDATE"),
+        ("UPDATE t SET n = 1 + (SELECT max(id) FROM u)", Unsupported, "subqueries in DELETE and UPDATE"),
+        ("WITH a AS (SELECT id FROM t) DELETE FROM t", Syntax, "expected SELECT"),
         ("DELETE FROM a.t", Unsupported, "schema-qualified"),
         ("DELETE FROM t; DELETE FROM u", Syntax, "expected end"),
         ("DELETE FROM t WHERE \"row number\" = 1", Semantic, "unknown column 'row number'"),
@@ -120,5 +124,6 @@ fn rows_across_pieces() {
     assert_eq!(r.rows(), 5);
     let want: Vec<_> = [7, edge - 2, edge - 1, edge, edge + 1].map(|i| vec![Value::Int64(i as i64), Value::Int64((i % 3 + 10) as i64)]).into();
     assert_eq!(common::table_rows(&r.added), want);
-    assert_eq!(prepare(&d, "DELETE FROM t").unwrap().1.removed, [0..n]);
+    let all = prepare(&d, "DELETE FROM t").unwrap().1;
+    assert_eq!((all.removed.len(), all.rows()), (1, n));
 }

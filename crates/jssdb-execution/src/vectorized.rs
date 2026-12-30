@@ -391,6 +391,14 @@ impl<'a> Eval<'_, 'a> {
                 }
                 _ => k::pack(n, |i| get_bit(self.sel, i) && l.matches(a.text(i))).into(),
             }),
+            TextFn::Substring { skip, take } => {
+                let one = |i| match a.shared(i) {
+                    _ if !get_bit(self.sel, i) => "".into(),
+                    Cow::Borrowed(s) => jssdb_jqir::substring(s, *skip, *take).into(),
+                    Cow::Owned(s) => jssdb_jqir::substring(&s, *skip, *take).to_string().into(),
+                };
+                Data::Str((0..n).map(one).collect())
+            }
             TextFn::Replace(r) => {
                 let mut slots = r.slots();
                 let mut one = |i| match a.shared(i) {
@@ -865,7 +873,7 @@ impl<'a> Pipeline<'a> {
                 self.apply(at + 1, b, o, cancel, sink)
             }
             // One batch can match any number of rows, so check per batch of output.
-            Op::Probe(t) => t.probe(&b, o.batch, &mut |b| {
+            Op::Probe(t) => t.probe(&b, o, &mut |b| {
                 cancel.check()?;
                 self.apply(at + 1, b, o, cancel, sink)
             }),
@@ -1034,8 +1042,13 @@ impl<'a> Exec<'a> {
                 p.ops.push(Op::Project(exprs));
                 Ok(p)
             }
-            Node::Join { on, left, right } => {
+            Node::Join { kind, on, condition, left, right } => {
                 let (lt, rt) = (self.types(left)?, self.types(right)?);
+                let mut used = used.to_vec();
+                used.resize(lt.len() + rt.len(), false);
+                if let Some(c) = condition {
+                    mark(c, &mut used);
+                }
                 let (l, r) = used.split_at(lt.len());
                 let keep = |types: &[DataType], used: &[bool]| {
                     types.iter().zip(used).map(|(t, u)| u.then_some(*t)).collect::<Vec<_>>()
@@ -1045,7 +1058,9 @@ impl<'a> Exec<'a> {
                 on.iter().for_each(|(a, b)| (l[*a], r[*b]) = (true, true));
                 let mut p = self.pipeline(left, &l)?;
                 let rows = p.batches(self.opts.batch) * self.opts.batch;
-                p.ops.push(Op::Probe(self.build(on, right, &r, rows, probe_types, build_types)?));
+                let mut table = self.build(on, right, &r, rows, probe_types, build_types)?;
+                (table.kind, table.condition) = (*kind, condition.as_ref());
+                p.ops.push(Op::Probe(table));
                 Ok(p)
             }
             _ => Ok(Pipeline::chunks(self.chunks(node)?, self.opts.batch)),

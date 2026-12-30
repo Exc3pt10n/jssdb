@@ -4,7 +4,7 @@
 use crate::compile::compile;
 use crate::parser::{Ast, Edit, Input, Item, Kind, Select, Source, clip, for_each_column};
 use crate::types::Type;
-use crate::{Query, Res, semantic};
+use crate::{Query, Res, semantic, unsupported};
 use jssdb_jqir::{Catalog, Plan, ValidatedPlan, validate};
 use jssdb_storage::{Column, ColumnData, Database, Table};
 use jssdb_types::{DataType, Error, Field, Schema, Value};
@@ -63,6 +63,10 @@ pub(crate) fn compile_change(sql: &str, edit: Edit, catalog: &dyn Catalog) -> Re
     }
     let mut used = BTreeSet::new();
     for a in set.iter().map(|(_, _, a)| a).chain(&filter) {
+        // The query sees the table in pieces, and no other table.
+        if a.has_subquery {
+            return unsupported(a.pos, "subqueries in DELETE and UPDATE");
+        }
         for_each_column(a, &mut |_, name| {
             used.insert(name.to_string());
         });
@@ -94,6 +98,7 @@ pub(crate) fn compile_change(sql: &str, edit: Edit, catalog: &dyn Catalog) -> Re
         columns: vec![],
         pos,
         on: None,
+        left: false,
     }];
     let (group, having, order, limit, offset) = (vec![], None, vec![], None, 0);
     let select = Select { items, from, filter, group, having, order, limit, offset };

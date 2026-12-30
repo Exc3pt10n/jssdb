@@ -21,19 +21,36 @@ fn unsupported_constructs_are_named() {
         ("SELECT 1", "without FROM"),
         ("SELECT DISTINCT g FROM t", "DISTINCT"),
         ("SELECT sum(DISTINCT n) FROM t", "DISTINCT"),
-        ("SELECT id FROM t LEFT JOIN u ON t.id = u.id", "LEFT"),
+        ("SELECT id FROM t RIGHT JOIN u ON t.id = u.id", "RIGHT"),
+        ("SELECT id FROM t FULL JOIN u ON t.id = u.id", "FULL"),
         ("SELECT id FROM t JOIN u USING (id)", "USING"),
         ("SELECT id FROM t UNION SELECT id FROM u", "UNION"),
-        ("WITH a AS (SELECT id FROM t) SELECT id FROM a", "WITH"),
+        ("WITH RECURSIVE a AS (SELECT id FROM t) SELECT id FROM a", "RECURSIVE"),
         ("SELECT id FROM t WHERE g LIKE 'a%' ESCAPE '!'", "ESCAPE"),
         ("SELECT id FROM t WHERE g LIKE g", "string literal"),
         ("SELECT regexp_replace(g, g, '') FROM t", "string literal"),
         ("SELECT regexp_replace(g, 'a', '', 'g') FROM t", "options"),
         ("SELECT length(g) FROM t", "function 'length'"),
-        ("SELECT id FROM t WHERE id IN (SELECT id FROM u)", "subquery"),
         ("SELECT id FROM t WHERE id IN (n, 2)", "literals"),
-        ("SELECT id FROM t WHERE id = (SELECT 1 FROM u)", "subquery"),
-        ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u)", "EXISTS"),
+        ("SELECT id FROM t WHERE id = (SELECT id FROM u)", "several rows"),
+        ("SELECT id FROM t WHERE id = (SELECT max(id) FROM u GROUP BY g)", "several rows"),
+        ("SELECT id, (SELECT max(id) FROM u) FROM t", "anywhere but in WHERE and HAVING"),
+        ("SELECT id FROM t ORDER BY (SELECT max(id) FROM u)", "anywhere but in WHERE and HAVING"),
+        ("SELECT t.id FROM t JOIN u ON t.id = (SELECT max(id) FROM u)", "anywhere but in WHERE and HAVING"),
+        ("SELECT g FROM t GROUP BY g HAVING sum((SELECT max(id) FROM u)) > 1", "anywhere but in WHERE and HAVING"),
+        ("SELECT id FROM t WHERE b OR EXISTS (SELECT 1 FROM u)", "whole part of WHERE"),
+        ("SELECT id FROM t WHERE (id IN (SELECT id FROM u)) IS NULL", "whole part of WHERE"),
+        ("SELECT g FROM t GROUP BY g HAVING g IN (SELECT g FROM u)", "whole part of WHERE"),
+        ("SELECT id FROM t WHERE id = (SELECT max(id) FROM u WHERE w > x)", "more than equalities"),
+        ("SELECT id FROM t WHERE id = (SELECT max(id) FROM u WHERE w = x LIMIT 1)", "this kind of subquery"),
+        ("SELECT id FROM t WHERE id IN (SELECT id FROM u WHERE w = x GROUP BY id)", "this kind of subquery"),
+        ("SELECT id FROM t WHERE EXISTS (SELECT x FROM u)", "outer query"),
+        ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT id FROM u WHERE w = x) q)", "outer query"),
+        ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM m WHERE m.id = n))", "outer query"),
+        ("SELECT x FROM t GROUP BY x HAVING count(*) > (SELECT max(id) FROM u WHERE w = x)", "in HAVING"),
+        ("SELECT substring(g, 0) FROM t", "before the first character"),
+        ("SELECT substring(g, -1, 2) FROM t", "non-negative"),
+        ("SELECT substring(g FROM n) FROM t", "non-negative"),
         ("SELECT id FROM t WHERE b IS TRUE", "IS other"),
         ("SELECT id FROM t WHERE id IS NOT DISTINCT FROM 1", "IS other"),
         ("SELECT sum(n) OVER () FROM t", "OVER"),
@@ -90,6 +107,7 @@ fn syntax_errors() {
         ("SELECT id FROM t /* x", "unterminated"),
         ("SELECT 12ab FROM t", "malformed number"),
         ("SELECT sum(*) FROM t", "COUNT"),
+        ("SELECT id FROM t LEFT JOIN u", "expected ON"),
         ("SELECT INTERVAL 1 DAY FROM t", "expected an expression"),
         ("SELECT id FROM t, WHERE b", "expected a table name"),
         ("SELECT id FROM t WHERE \u{1} = 1", "unexpected character"),
@@ -109,6 +127,17 @@ fn semantic_errors() {
         ("SELECT t.id FROM t JOIN t ON t.id = t.id", "used twice"),
         ("SELECT a.id FROM t a JOIN t b ON a.id = c.id JOIN t c ON a.id = c.id", "unknown column 'c.id'"),
         ("SELECT id FROM t, u", "ambiguous"),
+        ("SELECT id FROM t WHERE id IN (SELECT id, w FROM u)", "one column, not 2"),
+        ("SELECT id FROM t WHERE id = (SELECT max(w), min(w) FROM u)", "one column, not 2"),
+        ("SELECT id FROM t WHERE id IN (SELECT g FROM u)", "cannot combine i64 with utf8"),
+        ("SELECT id FROM t WHERE EXISTS (SELECT z FROM u)", "unknown column 'z'"),
+        ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE z = 1)", "unknown column 'z'"),
+        ("SELECT id FROM t WHERE id = (SELECT u.id + max(w) FROM u WHERE u.id = t.id)", "must appear in GROUP BY"),
+        ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE max(w) > x)", "not allowed in WHERE"),
+        ("WITH a AS (SELECT 1 x FROM t), a AS (SELECT 2 y FROM t) SELECT * FROM a", "'a' twice"),
+        ("WITH a(p, q) AS (SELECT id FROM t) SELECT p FROM a", "more column names"),
+        ("WITH a AS (SELECT id FROM a) SELECT id FROM a", "unknown table 'a'"),
+        ("SELECT id FROM (WITH a AS (SELECT id FROM t) SELECT id FROM a) q JOIN a ON TRUE", "unknown table 'a'"),
         ("SELECT t.id FROM t, u JOIN e ON d = z, m", "unknown column 'z'"),
         ("SELECT t.id FROM t JOIN u ON t.id = p, m", "unknown column 'p'"),
         ("SELECT t.id FROM t, u WHERE t.id = u.g", "cannot combine i64 with utf8"),
@@ -192,6 +221,13 @@ fn size_limits() {
     for _ in 0..40 {
         between = format!("({between} BETWEEN FALSE AND TRUE)");
     }
+    // Each definition uses the one before it, twice and once.
+    let defined = |n: usize, from: &dyn Fn(usize) -> String| {
+        let all: Vec<_> = (1..n).map(|i| format!("a{i} AS (SELECT 1 AS x FROM {})", from(i - 1))).collect();
+        format!("WITH a0 AS (SELECT 1 AS x FROM t), {} SELECT 1 FROM a{}", all.join(", "), n - 1)
+    };
+    let doubling = defined(40, &|i| format!("a{i} p, a{i} q"));
+    let chained = defined(5000, &|i| format!("a{i}"));
     for sql in [
         deep("(", ")", 100_000),
         deep("- ", "", 100_000),
@@ -205,6 +241,9 @@ fn size_limits() {
         regexes,
         whens,
         huge,
+        doubling,
+        chained,
+        deep("(SELECT max(id) FROM t WHERE id = ", ")", 1000),
     ] {
         let e = error(&sql);
         assert_eq!(e.kind, TooLarge, "{:.80}\n{e}", sql);
@@ -224,6 +263,9 @@ fn mutate(seed: u64, cases: usize) {
         "SELECT g, count(DISTINCT n) c, count(DISTINCT x), sum(id) FROM t WHERE id > 1 GROUP BY g HAVING count(DISTINCT b) < 3 ORDER BY c LIMIT 2 OFFSET 1",
         "SELECT date_trunc('hour', ts) h, extract(minute FROM ts), min(d), max(d - 3) FROM e WHERE d >= '2013-07-01' AND ts < CAST(d + 1 AS TIMESTAMP) GROUP BY h, ts, d = DATE '2013-07-02'",
         "SELECT c.id, extract(year FROM d + INTERVAL 3 DAY) y FROM t c, u, e CROSS JOIN m AS q(k, v) WHERE (c.id = u.id AND n > 1 OR u.id = c.id AND k = 1) AND k = c.id AND d < DATE '1995-01-31' + INTERVAL '1' MONTH",
+        "SELECT a.id, b.w, c.p FROM t a LEFT JOIN u b ON a.id = b.id AND a.n > 10 AND b.w < 3 LEFT OUTER JOIN m c ON b.id = c.id + 1, e WHERE b.g IS NULL",
+        "WITH q(k) AS (SELECT id FROM t), r AS (SELECT k + 1 j FROM q) SELECT substring(g FROM 1 FOR 2), a.id FROM t a, r WHERE a.id = r.j AND EXISTS (SELECT * FROM u WHERE u.id = a.id AND w > x) AND a.id NOT IN (SELECT id FROM m WHERE p > 1) ORDER BY 2",
+        "SELECT g, sum(n) FROM t WHERE n NOT IN (SELECT id FROM u WHERE u.g = t.g) AND x < (SELECT 2 * avg(w) + count(*) FROM u WHERE t.id = u.id) OR b GROUP BY g HAVING sum(n) > (SELECT min(id) FROM u) + (SELECT count(*) FROM m)",
         "SELECT p * (1 - r), sum(CASE WHEN p > 0.05 THEN p ELSE 0 END) / sum(p), CAST(id AS DECIMAL(9,2)) FROM m WHERE r BETWEEN 0.06 - 0.01 AND 1 GROUP BY p, r, id HAVING avg(r) < 2e0",
     ];
     let changes = [
@@ -235,7 +277,7 @@ fn mutate(seed: u64, cases: usize) {
         "DELETE FROM", "UPDATE", "SET", "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
         "HAVING", "ORDER BY", "LIMIT", "OFFSET", "DISTINCT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
         "BETWEEN", "JOIN", "ON", "=", "<", "+", "-", "/", ".", "AS", "sum(", "avg(", "count(*)", "\"", "'",
-        "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "INTERVAL 1 DAY", "extract(year FROM", "CROSS JOIN", ", u", "AS DECIMAL(9,1))", "p", "r", "m", ";",
+        "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "INTERVAL 1 DAY", "extract(year FROM", "CROSS JOIN", "LEFT JOIN", "EXISTS (SELECT 1 FROM u WHERE u.id = t.id)", "(SELECT max(id) FROM u)", "IN (SELECT id FROM u)", "WITH q AS (", "substring(g, 1, 2)", "t.id", "u.id", "WHERE NOT", ", u", "AS DECIMAL(9,1))", "p", "r", "m", ";",
     ];
     let d = db();
     let mut r = Rng(seed);

@@ -8,7 +8,7 @@ use crate::expr::{
 };
 use crate::stats::Statistics;
 use jssdb_jqir::{
-    Aggregate, Catalog, CmpOp, Expr, Node, Plan, ValidatedPlan, expr_field, node_schema, validate,
+    Aggregate, Catalog, CmpOp, Expr, JoinKind, Node, Plan, ValidatedPlan, expr_field, node_schema, validate,
 };
 use jssdb_types::{DataType, Result, Schema, Value};
 
@@ -58,6 +58,12 @@ impl Rewriter<'_> {
         node_schema(n, self.plan, self.catalog)
     }
 
+    /// What the condition of a join refers to.
+    fn both(&self, left: &Node, right: &Node) -> Result<Schema> {
+        let (l, r) = (self.schema(left)?, self.schema(right)?);
+        Ok(Schema::new(l.fields.into_iter().chain(r.fields).collect()))
+    }
+
     /// `keep_order` is set at the root and below a limit.
     fn node(&self, n: &Node, keep_order: bool) -> Result<Node> {
         Ok(match n {
@@ -85,11 +91,19 @@ impl Rewriter<'_> {
                 let aggs = aggs.iter().map(agg).collect();
                 Node::Aggregate { keys: fold_named(keys, &s), aggs, input: self.node(input, false)?.into() }
             }
-            Node::Join { on, left, right } => Node::Join {
-                on: on.clone(),
-                left: self.node(left, false)?.into(),
-                right: self.node(right, false)?.into(),
-            },
+            Node::Join { kind, on, condition, left, right } => {
+                let condition = match condition {
+                    None => None,
+                    Some(c) => Some(fold(c, &self.both(left, right)?)),
+                };
+                Node::Join {
+                    kind: *kind,
+                    on: on.clone(),
+                    condition,
+                    left: self.node(left, false)?.into(),
+                    right: self.node(right, false)?.into(),
+                }
+            }
             // Order is lost above anything but a limit.
             Node::Sort { input, .. } if !keep_order => self.node(input, false)?,
             Node::Sort { keys, input } => self.node(input, false)?.sort(keys.clone()),
@@ -121,20 +135,27 @@ impl Rewriter<'_> {
                 let input = self.push(*input, below)?.into();
                 Ok(filter_all(Node::Project { exprs, input }, above))
             }
-            Node::Join { on, left, right } => {
+            Node::Join { kind, on, condition, left, right } => {
                 let width = self.schema(&left)?.fields.len();
+                if let Some(c) = &condition
+                    && !infallible(c, &self.both(&left, &right)?)
+                {
+                    return Ok(filter_all(Node::Join { kind, on, condition, left, right }, preds));
+                }
                 let (mut l, mut r, mut above) = (vec![], vec![], vec![]);
                 for p in preds {
                     let (mut in_left, mut in_right) = (false, false);
                     for_each_column(&p, &mut |c| if c < width { in_left = true } else { in_right = true });
                     match (in_left, in_right) {
                         (true, true) => above.push(p),
+                        // Rows of a left join with NULL on the right would stay.
+                        (false, true) if kind == JoinKind::Left => above.push(p),
                         (false, true) => r.push(shift_down(&p, width)),
                         _ => l.push(p),
                     }
                 }
                 let (left, right) = (self.push(*left, l)?.into(), self.push(*right, r)?.into());
-                Ok(filter_all(Node::Join { on, left, right }, above))
+                Ok(filter_all(Node::Join { kind, on, condition, left, right }, above))
             }
             n => Ok(filter_all(n, preds)),
         }
@@ -155,18 +176,20 @@ impl Rewriter<'_> {
             Node::Aggregate { keys, aggs, input } => Node::Aggregate { keys, aggs, input: sub(input)? },
             Node::Sort { keys, input } => Node::Sort { keys, input: sub(input)? },
             Node::Limit { count, skip, input } => Node::Limit { count, skip, input: sub(input)? },
-            Node::Join { on, left, right } => Node::Join { on, left: sub(left)?, right: sub(right)? },
+            Node::Join { kind, on, condition, left, right } => {
+                Node::Join { kind, on, condition, left: sub(left)?, right: sub(right)? }
+            }
         };
         let swap = matches!(&inputs[..], [l, r] if l.rows * SWAP_FACTOR < r.rows);
         let rel = est.derive(&n, inputs);
         match n {
-            Node::Join { on, left, right } if swap && est.complete => {
+            Node::Join { kind: JoinKind::Inner, on, left, right, .. } if swap && est.complete => {
                 let (l, r) = (self.schema(&left)?.fields, self.schema(&right)?.fields);
                 let (left_at, right_at) = (r.len()..r.len() + l.len(), 0..r.len());
                 let names = l.into_iter().chain(r).map(|f| f.name);
                 let exprs = names.zip(left_at.chain(right_at).map(Expr::Column)).collect();
                 let on = on.into_iter().map(|(a, b)| (b, a)).collect();
-                let join = Node::Join { on, left: right, right: left };
+                let join = Node::Join { kind: JoinKind::Inner, on, condition: None, left: right, right: left };
                 Ok((Node::Project { exprs, input: join.into() }, rel))
             }
             n => Ok((n, rel)),
@@ -206,8 +229,10 @@ fn merge_projections(n: Node) -> Node {
         Node::Filter { predicate, input } => Node::Filter { predicate, input: merge_projections(*input).into() },
         Node::Sort { keys, input } => Node::Sort { keys, input: merge_projections(*input).into() },
         Node::Limit { count, skip, input } => Node::Limit { count, skip, input: merge_projections(*input).into() },
-        Node::Join { on, left, right } => Node::Join {
+        Node::Join { kind, on, condition, left, right } => Node::Join {
+            kind,
             on,
+            condition,
             left: merge_projections(*left).into(),
             right: merge_projections(*right).into(),
         },

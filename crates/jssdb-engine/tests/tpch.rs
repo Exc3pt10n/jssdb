@@ -12,11 +12,7 @@ use jssdb_engine::{Engine, EngineOptions};
 use jssdb_execution::{Backend, Limits, execute};
 use jssdb_jqir::validate;
 use jssdb_optimizer::BackendKind;
-use jssdb_sql::ErrorKind;
 use jssdb_storage::{Database, load_csv};
-
-/// Those that are still refused.
-const MISSING: &[usize] = &[2, 4, 11, 13, 15, 16, 17, 18, 20, 21, 22];
 
 const TABLES: [&str; 8] = ["customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier"];
 
@@ -63,16 +59,8 @@ fn check(scale: &str, reference: bool) {
     let Some((db, queries)) = load(&extension, scale) else { return };
     let engine = Engine::new(EngineOptions { threads: 4, ..Default::default() });
     engine.refresh(&db);
-    let mut agreed = 0;
     for (i, (sql, theirs)) in queries.iter().enumerate() {
-        let query = match jssdb_sql::compile(sql, &db) {
-            Ok(q) => q,
-            Err(e) => {
-                assert!(e.kind == ErrorKind::Unsupported && MISSING.contains(&(i + 1)), "query {}: {e}\n{sql}", i + 1);
-                continue;
-            }
-        };
-        assert!(!MISSING.contains(&(i + 1)), "query {} is no longer missing", i + 1);
+        let query = jssdb_sql::compile(sql, &db).unwrap_or_else(|e| panic!("query {}: {e}\n{sql}", i + 1));
         let plan = validate(query.plan.clone(), &db).unwrap();
         // The plan as it is, and what the engine makes of it on each backend.
         let mut results = vec![execute(&plan, &db, Backend::Vectorized(Default::default()), Limits::default())];
@@ -90,9 +78,7 @@ fn check(scale: &str, reference: bool) {
         query.strip_hidden(&mut first.schema, &mut first.rows);
         assert_agree(sql, &first, theirs);
         println!("query {} agrees in {} rows", i + 1, first.rows.len());
-        agreed += 1;
     }
-    assert_eq!(agreed + MISSING.len(), 22);
 }
 
 /// Small enough for the nested loops of the reference backend, but some results are empty.

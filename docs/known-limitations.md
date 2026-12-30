@@ -3,7 +3,7 @@
 **Data and queries**
 - Types are bool, i64, f64, utf8, date, timestamp and decimal with up to 18 digits, whose sums and
   products must fit as well. No time zones, and months can only be added to constant dates.
-- Joins are inner joins. The [SQL subset](sql.md) is limited accordingly.
+- There are no right or full outer joins. The [SQL subset](sql.md) is limited accordingly.
 - `DELETE` and `UPDATE` change one table each and cannot look at others. Each statement
   [rewrites the table in memory](storage-design.md#removing-rows), about 0.1 s for 10M rows of four columns, and logs updated
   rows with all their columns. They suit occasional corrections, not many small changes. There is no `INSERT`, only appending.
@@ -57,5 +57,5 @@
 
 **Evidence**
 - Tested only on Windows x86-64, on one machine with one GPU.
-- No comparison with PostgreSQL. Of TPC-H, 11 of 22 queries run; they were not measured. The ClickBench queries run and agree with DuckDB on 3,000
+- No comparison with PostgreSQL. The 22 queries of TPC-H run and agree with DuckDB at scale 0.02, but were not measured. The ClickBench queries run and agree with DuckDB on 3,000
   made-up rows; they were not measured, nor run on the real data.

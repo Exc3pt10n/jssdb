@@ -15,8 +15,14 @@ A relation is an unordered bag of rows with uniquely named, typed columns. Only
 | Project | `(project (("name" EXPR) ...) NODE)` |
 | Aggregate | `(aggregate (keys ("k" EXPR) ...) (aggs ("s" sum EXPR) ("n" count)) NODE)` |
 | Join | `(join ((LEFT RIGHT) ...) NODE NODE)`: inner equi-join, left columns first |
+| Other joins | `(left-join ((LEFT RIGHT) ...) CONDITION NODE NODE)`, and the same with `semi-join` and `anti-join` |
 | Sort | `(sort ((0 desc nulls-last) ...) NODE)` |
 | Limit | `(limit 10 (sort ...))`, or `(limit 10 5 (sort ...))` to skip 5 rows first: only directly above a sort |
+
+A left join adds the left rows without a match, with NULL in the right columns. A semi join yields the
+left rows with a match, once each, and an anti join those without; both have only the left columns. The
+condition may be left out. It refers to the left and then the right columns and is evaluated for all pairs
+with equal keys, so an error in it counts even if another pair matches.
 
 Sort ties are broken by all columns in ascending order, NULL last. `limit` therefore
 returns the same rows whatever the physical order.
@@ -26,7 +32,7 @@ returns the same rows whatever the physical order.
 `$0` is a column. Literals: `(i64 5)`, `(f64 1.5)`, `(bool true)`, `(utf8 "x")`,
 `(null i64)`. Operators: `add sub mul div`, `eq ne lt le gt ge`, `and or not`,
 `is-null`, `to-f64`, `year month day` of an i64 that counts days since 1970-01-01, `(if CONDITION THEN ELSE)`. On text: `byte-length`,
-`(like EXPR "pattern")` and `(regexp-replace EXPR "pattern" "replacement")`. There are no implicit conversions.
+`(like EXPR "pattern")`, `(substring EXPR SKIP TAKE)` and `(regexp-replace EXPR "pattern" "replacement")`. There are no implicit conversions.
 
 Dates, timestamps and decimals are i64 in a plan, see [SQL](sql.md#rules).
 
@@ -48,6 +54,7 @@ Dates, timestamps and decimals are i64 in a plan, see [SQL](sql.md#rules).
 - **like**: `%` matches any text, `_` any one character, everything else itself. No escape.
 - **regexp-replace** replaces the first match, or nothing. In the replacement `\0` to `\9` are groups and
   `\\` is a backslash. A bad pattern is an error when the plan is read. A plan holds at most 64.
+- **substring**: `(substring TEXT SKIP TAKE)` is at most TAKE characters after the first SKIP. Characters are code points.
 - **to-f64**: rounds to nearest, ties to even.
 - **sum**: over i64, an error only if the final total overflows. Over f64, the exact real
   sum rounded once.

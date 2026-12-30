@@ -131,6 +131,7 @@ impl Gen<'_> {
     }
     fn text(&mut self) -> String {
         match self.r.below(6) {
+            5 if self.r.below(2) == 0 => format!("substring({}, {}, {})", self.col(&["g"]), 1 + self.r.below(4), self.r.below(3)),
             0 => {
                 let g = self.col(&["g"]);
                 format!("CASE WHEN {} THEN {g} ELSE {} END", self.bool(0), self.r.pick(&["''", "'a'", &g]))
@@ -224,21 +225,72 @@ impl Gen<'_> {
             }
             0 => {
                 self.tables = vec!["a", "b"];
+                let left = self.r.below(2) == 0;
                 let extra = self.r.pick(&["", " AND a.g = b.g", " AND b.x = a.n", " AND a.p = b.p", " AND a.p = b.k", " AND a.n + 1 = b.id"]);
-                format!("t a {}JOIN u b ON {}{extra}", self.r.pick(&["", "INNER "]), self.r.pick(&["a.k = b.k", "b.k = a.n", "a.id = b.id"]))
+                format!("t a {}JOIN u b ON {}{extra}{}", if left { "LEFT " } else { "" }, self.r.pick(&["a.k = b.k", "b.k = a.n", "a.id = b.id"]), if left && self.r.below(2) == 0 { format!(" AND {}", self.bool(1)) } else { String::new() })
             }
             1 => {
                 self.tables = vec!["a", "b", "c"];
-                "t a JOIN u b ON a.k = b.k JOIN t c ON c.id = b.id AND a.g = c.g".into()
+                self.r.pick(&["t a JOIN u b ON a.k = b.k JOIN t c ON c.id = b.id AND a.g = c.g",
+                    "t a LEFT JOIN u b ON a.id = b.k AND b.n > 0 JOIN t c ON c.id = a.k AND b.b",
+                    "t a LEFT JOIN u b ON a.id = b.k LEFT JOIN t c ON c.id = b.id AND a.x > 1",
+                    "t a JOIN t c ON a.k = c.id LEFT JOIN u b ON a.id = b.k AND c.n > b.n"]).into()
             }
             2 => {
                 self.tables = vec!["s"];
                 let inner = Gen { r: &mut *self.r, tables: vec!["t"] }.bool(1);
                 format!("(SELECT * FROM t WHERE {inner} ORDER BY n DESC, id LIMIT 30) AS s")
             }
+            3 if self.r.below(2) == 0 => {
+                self.tables = vec!["t"];
+                self.r.pick(&["(WITH q AS (SELECT * FROM t), r AS (SELECT * FROM q WHERE k > 2) SELECT * FROM r) AS t", "(WITH u AS (SELECT * FROM t) SELECT a.* FROM u a JOIN u b ON a.id = b.id) AS t"]).into()
+            }
             _ => {
                 self.tables = vec!["t"];
                 "t".into()
+            }
+        }
+    }
+
+    /// A part of WHERE with a subquery over `u w`, whose names never collide with others.
+    fn subquery(&mut self) -> String {
+        let source = self.r.pick(&["u w", "t w", "(SELECT * FROM u WHERE k > 3) AS w", "t w JOIN (SELECT id AS v FROM u) AS v ON w.id = v.v"]);
+        let outer = std::mem::replace(&mut self.tables, vec!["w"]);
+        let filter = if self.r.below(2) == 0 { format!(" AND {}", self.bool(1)) } else { String::new() };
+        let grouped = if self.r.below(3) == 0 { " AND w.id < 0" } else { "" };
+        let column = self.r.pick(&["k", "n", "g", "p", "d", "x"]);
+        let value = match self.r.below(5) {
+            0 => format!("count(w.{column})"),
+            1 => "count(*) + 1".into(),
+            2 => format!("0.5 * sum({})", self.decimal(0)),
+            3 => format!("count(DISTINCT w.{column})"),
+            _ => format!("{}({})", self.r.pick(&["min", "max", "avg", "sum"]), self.number(1)),
+        };
+        self.tables = outer;
+        let o = self.r.pick(&self.tables);
+        let not = if self.r.below(2) == 0 { "NOT " } else { "" };
+        let link = match self.r.below(6) {
+            0 => String::new(),
+            1 => format!(" AND w.n = {o}.n"),
+            2 => format!(" AND {o}.g = w.g AND w.k = {o}.k"),
+            3 => format!(" AND w.k + 1 = {o}.id"),
+            4 => format!(" AND {o}.p = w.k"),
+            _ => format!(" AND w.k = {o}.k"),
+        };
+        let more = self.r.pick(&["", "", " AND w.id <> OUTER.id", " AND (w.x > OUTER.x OR OUTER.b)", " AND OUTER.n > 0"]).replace("OUTER", o);
+        match self.r.below(4) {
+            0 => format!("{not}EXISTS (SELECT * FROM {source} WHERE true{filter}{link}{more})"),
+            1 => {
+                let c = self.r.pick(&["k", "id"]);
+                let having = self.r.pick(&["", " HAVING count(*) > 2", " HAVING sum(w.n) > 0"]);
+                let c = if self.r.below(2) == 0 { c } else { column };
+                format!("{o}.{c} {not}IN (SELECT w.{c} FROM {source} WHERE true{grouped}{filter} GROUP BY w.{c}{having})")
+            }
+            2 => format!("{o}.{column} {not}IN (SELECT w.{column} FROM {source} WHERE true{filter}{link}{more})"),
+            _ => {
+                let op = self.r.pick(&["=", "<>", "<", ">="]);
+                let test = format!("{} {op} (SELECT {value} FROM {source} WHERE true{grouped}{filter}{link})", self.number(1));
+                if self.r.below(3) == 0 { format!("({test} OR {})", self.bool(1)) } else { test }
             }
         }
     }
@@ -259,6 +311,15 @@ impl Gen<'_> {
                 tail += &format!(" AND {}", self.bool(1));
             }
         }
+        if self.r.below(3) == 0 {
+            for _ in 0..1 + self.r.below(2) {
+                tail += if tail.is_empty() { " WHERE " } else { " AND " };
+                tail += &self.subquery();
+            }
+            if self.r.below(3) == 0 {
+                tail += &format!(" AND {}", self.bool(1));
+            }
+        }
         let mut items = Vec::new();
         let mut order = String::new();
         if self.r.below(2) == 0 {
@@ -273,8 +334,11 @@ impl Gen<'_> {
             if !keys.is_empty() {
                 tail += &format!(" GROUP BY {}", keys.join(", "));
             }
-            if self.r.below(3) == 0 {
-                tail += &format!(" HAVING {} > {}", self.aggregate_number(), self.r.below(4));
+            match self.r.below(6) {
+                0 | 1 => tail += &format!(" HAVING {} > {}", self.aggregate_number(), self.r.below(4)),
+                2 => tail += &format!(" HAVING count(*) > (SELECT min(k) FROM u) AND {} < (SELECT {} FROM u w)",
+                    self.aggregate_number(), self.r.pick(&["max(id) / 2.0", "sum(x)", "count(*)"])),
+                _ => {}
             }
             if self.r.below(2) == 0 {
                 order = format!("{} DESC, ", self.aggregate_number());

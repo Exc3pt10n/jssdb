@@ -92,7 +92,7 @@ While the log is replayed, removed rows are only noted, and each table is rewrit
 The entries are an addition to format version 1. Older databases open as before. A build from before
 this addition refuses a log with such entries as damaged and changes nothing; after a checkpoint it can open the database.
 
-**What it costs**, on a cloud machine with 4 cores, 10M rows of two integers or floats, a float and an encoded text, one run each:
+**What it costs**, on a cloud machine with 4 cores, 10M rows of two integers, a float and an encoded text, one run each:
 
 | Statement | Find rows | Store | Log |
 |---|---|---|---|

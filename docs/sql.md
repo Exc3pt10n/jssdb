@@ -23,16 +23,17 @@ offset, and a line and column. `Unsupported` means the query may be valid SQL.
 ## Supported
 
 ```
+[WITH name [(column, ...)] AS (SELECT ...), ...]
 SELECT expr [[AS] name], *, table.*
 FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
-, ... | CROSS JOIN ... | [INNER] JOIN ... ON condition
+, ... | CROSS JOIN ... | [INNER] JOIN ... ON condition | LEFT [OUTER] JOIN ... ON condition
 WHERE, GROUP BY, HAVING
 ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
 LIMIT n [OFFSET m]
 ```
 
 - Operators, loosest first: `OR`; `AND`; `NOT`; `IS [NOT] NULL`; `= <> != < <= > >=`;
-  `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] LIKE 'pattern'`; `+ -`; `* /`; unary `-`.
+  `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`, `[NOT] LIKE 'pattern'`; `+ -`; `* /`; unary `-`.
 - `COUNT(*)`, `COUNT`, `COUNT(DISTINCT x)`, `SUM`, `MIN`, `MAX`, `AVG`.
 - Dates and timestamps: `DATE '2013-07-14'`, `TIMESTAMP '2013-07-14 20:38:47'`,
   `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day', t)`, a date plus or
@@ -41,12 +42,14 @@ LIMIT n [OFFSET m]
   places, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
   for a value that already has the type or for `NULL`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
+- `(SELECT ...)` as a value.
+- `SUBSTRING(s FROM a FOR b)` or `SUBSTRING(s, a, b)`, the length being optional, for constant positions from 1.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
-Everything else is an error. Notably missing: outer joins,
-`SELECT DISTINCT`, set operations, `WITH`, window functions, other scalar
-functions, subqueries outside `FROM`, and `SELECT` without `FROM`.
+Everything else is an error. Notably missing: `RIGHT` and `FULL JOIN`,
+`SELECT DISTINCT`, set operations, `WITH RECURSIVE`, window functions, other scalar
+functions, subqueries in `SELECT`, `GROUP BY`, `ORDER BY` and `ON`, and `SELECT` without `FROM`.
 
 ## DELETE and UPDATE
 
@@ -130,6 +133,25 @@ stays a condition. Tables are joined in the order written, except that one witho
 the others. If none is ever found, every row meets every other. All other conditions apply after the
 joins, those of `ON` first; the optimizer moves them down if they cannot fail.
 
+The condition of a `LEFT JOIN` decides only what matches. Its parts do not guard each other: apart from the
+keys, all are evaluated for every pair of rows with equal keys.
+
+**Subqueries** become joins, so none runs once per row.
+
+- `EXISTS` and `IN (SELECT ...)`, also with `NOT`, must be a whole part of `WHERE`, joined to the others by `AND`.
+- A subquery used as a value can stand anywhere in `WHERE` and `HAVING`. It must be known to have at most one row: it
+  aggregates without `GROUP BY`, or has `LIMIT 1`. Without a row the value is NULL.
+- The `WHERE` of a subquery may refer to the query around it, one level up. Then it can have no `GROUP BY`,
+  `HAVING`, `ORDER BY` or `LIMIT`. Used as a value, it must aggregate, and only equalities may refer outwards. The parts
+  that do are checked after the others. In `HAVING`, subqueries cannot refer outwards.
+- A name in a subquery means its own column if it has one of that name.
+- `x NOT IN (SELECT ...)` is never true if x or a selected value is NULL, unless nothing is selected. If a column can be
+  NULL and the subquery refers outwards, all rows that agree in the other keys are compared one by one.
+- An error in a subquery is reported even if no row needs its result.
+
+**WITH** gives a subquery a name. It is compiled anew wherever it is used, so using it twice computes it twice. A
+definition may use those before it, and hides a table of the same name. One that is never used is not checked.
+
 **Aggregates.** `AVG(x)` is the exact sum of x converted to f64, rounded once, divided by
 the count as f64. It is NULL without input and cannot overflow. `SUM` of i64 fails if the
 total overflows, where DuckDB widens to 128 bits.
@@ -168,5 +190,4 @@ here, because their license excludes commercial use. `JSSDB_SEED` and `JSSDB_CAS
 2.0.1 was used.
 
 The queries of TPC-H are tested in `crates/jssdb-engine/tests/tpch.rs` on data that DuckDB's extension `tpch`
-generates, with every backend. `JSSDB_TPCH` names the extension. Half of the queries run so far: 1, 3, 5
-to 10, 12, 14 and 19.
+generates, with every backend. `JSSDB_TPCH` names the extension.
