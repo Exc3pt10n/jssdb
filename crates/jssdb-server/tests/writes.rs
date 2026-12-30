@@ -398,6 +398,11 @@ fn writes_go_on_after_a_checkpoint_that_found_the_disk_full() {
     }
     wait_until("no second try", || old_log_is_gone(&disk));
     assert_eq!(c.sql(SUM)[1], "ROW 3\t363");
+    // The failure is history. The next checkpoint comes as early as if there had been none.
+    let logs = || disk.list().unwrap().into_iter().filter(|f| f.starts_with("log-")).collect::<Vec<_>>();
+    let second = logs();
+    assert_eq!(c.sql("UPDATE t SET v = v + 1"), ["DONE 3 updated"]);
+    wait_until("the failure still delays checkpoints", || logs() != second);
     s.shutdown();
     assert_eq!(disk.store().database().table("t").unwrap().rows(), 3);
 }

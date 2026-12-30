@@ -22,6 +22,7 @@ const FREE_TRIES: u32 = 5;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 /// After this time without a try, wrong passwords are forgotten.
 const FORGET: Duration = Duration::from_secs(15 * 60);
+/// Names with wrong passwords to remember. Of more, the oldest is forgotten.
 const MAX_NAMES: usize = 10_000;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -218,7 +219,9 @@ impl Sessions {
                 return Err(format!("zu viele falsche Versuche. Warte {} Sekunden", wait.as_secs()));
             }
         } else if tries.len() >= MAX_NAMES {
-            return Err("zu viele falsche Versuche. Warte einige Minuten".into());
+            // Refusing instead would let made-up names keep everybody out.
+            let oldest = tries.iter().min_by_key(|(_, t)| t.last).map(|(n, _)| n.clone());
+            oldest.and_then(|n| tries.remove(&n));
         }
         let user = users.get(name);
         let right = is_right(password, user.map_or(&self.nobody, |u| &u.hash));
@@ -298,6 +301,19 @@ mod tests {
         assert!(s.who(&users, "").is_none() && s.who(&BTreeMap::new(), &token).is_none());
         s.leave(&token);
         assert!(s.who(&users, &token).is_none());
+    }
+
+    #[test]
+    fn made_up_names_keep_nobody_out() {
+        let s = Sessions::new().unwrap();
+        let old = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        let made_up = |i: usize| (format!("x{i}"), Tries { wrong: 1, last: old + Duration::from_millis(i as u64) });
+        s.tries.lock().unwrap().extend((0..MAX_NAMES).map(made_up));
+        let users = BTreeMap::from([("anna".to_string(), User { hash: hash("ein gutes Passwort").unwrap(), roles: vec![] })]);
+        assert_eq!(s.enter(&users, "anna", "falsch"), Err(WRONG.into()));
+        assert!(s.enter(&users, "anna", "ein gutes Passwort").is_ok());
+        let tries = s.tries.lock().unwrap();
+        assert!(tries.len() < MAX_NAMES && !tries.contains_key("x0") && tries.contains_key("x1"));
     }
 
     #[test]

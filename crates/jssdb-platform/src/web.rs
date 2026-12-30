@@ -19,7 +19,7 @@ use jssdb_types::{Field, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -55,8 +55,8 @@ struct Web {
     user: String,
     users: Users,
     sessions: Sessions,
-    /// There were users at the start. If their file disappears, nobody may do anything.
-    closed: bool,
+    /// There have been users since the start. If their file disappears, nobody may do anything.
+    closed: AtomicBool,
     tls: Option<Tls>,
     backups: Option<PathBuf>,
     /// When the last backup was tried, and what went wrong.
@@ -80,7 +80,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
             "für andere Rechner braucht es ein Zertifikat (--zertifikat und --schluessel) und Nutzer (jssdb app nutzer)"));
     }
     let sessions = Sessions::new().map_err(invalid)?;
-    let web = Arc::new(Web { app, addr, user: user(), users, sessions, closed, tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()) });
+    let web = Arc::new(Web { app, addr, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()) });
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
     let keeper = web.clone();
@@ -147,10 +147,13 @@ impl Web {
     fn person(&self, r: &Request) -> Result<Person, Failure> {
         let users = self.users.read().map_err(|e| ("500 Internal Server Error", e))?;
         let users = match users {
-            None if !self.closed => {
+            None if !self.closed.load(Ordering::Relaxed) => {
                 return Ok(Person { name: self.user.clone(), roles: vec![EVERYTHING.into()], token: String::new() });
             }
-            users => users.unwrap_or_default(),
+            users => {
+                self.closed.store(true, Ordering::Relaxed);
+                users.unwrap_or_default()
+            }
         };
         let token = r.cookie(&self.cookie()).unwrap_or("");
         let (name, User { roles, .. }) =
@@ -167,7 +170,8 @@ impl Web {
         }
         let (p, db, actual) = (app.project.clone(), app.store.database().clone(), app.actuals[name].clone());
         drop(app);
-        Ok(mask_json(&p, &mask(&p, name, version, &actual, &reach, &db).map_err(wrong)?))
+        let m = mask(&p, name, version, &actual, &reach, &db).map_err(wrong)?;
+        Ok(mask_json(&p, &p.plannings[name].view.0, &m))
     }
 
     /// A backup right after the start if the last one is a day old, then every day.
@@ -348,7 +352,8 @@ impl Web {
                 if reach == Reach::Nothing || !p.reports.contains_key(name) {
                     return Err(hidden("den Bericht", name));
                 }
-                (JSON, report_json(&p, &report(&p, name, &reach, &db).map_err(wrong)?))
+                let r = report(&p, name, &reach, &db).map_err(wrong)?;
+                (JSON, report_json(&p, &p.reports[name].view.0, &r))
             }
             ("GET", "/api/planung") => (JSON, self.mask(value("name")?, value("version")?, person)?),
             ("POST", "/api/planung") => {
@@ -444,8 +449,10 @@ fn label(p: &Project, f: &Field) -> String {
     text(p.traits.get(&f.name).map_or(&f.name, |t: &Trait| &t.label))
 }
 
-fn unit(p: &Project, f: &Field) -> String {
-    let unit = p.tables.values().flat_map(|t| &t.fields).find(|m| m.name == f.name).and_then(|m| m.unit.as_ref());
+/// The name of a `Kennzahl` of a view with its unit.
+fn unit(p: &Project, view: &str, f: &Field) -> String {
+    let tables = p.views[view].tables.iter().filter_map(|(t, _)| p.tables.get(t));
+    let unit = tables.flat_map(|t| &t.fields).find(|m| m.name == f.name).and_then(|m| m.unit.as_ref());
     text(&unit.map_or(f.name.clone(), |u| format!("{} ({u})", f.name)))
 }
 
@@ -457,7 +464,7 @@ fn trait_value(f: Option<&Field>, v: &Value, texts: Option<&HashMap<String, Stri
     }
 }
 
-fn report_json(p: &Project, r: &Pivot) -> String {
+fn report_json(p: &Project, view: &str, r: &Pivot) -> String {
     let line = |(keys, cells): &(Vec<Value>, Vec<Value>)| {
         let is_sum = keys.len() < r.rows.len();
         let keys = list(r.head(keys).iter().map(|k| text(k)));
@@ -469,12 +476,12 @@ fn report_json(p: &Project, r: &Pivot) -> String {
         list(r.rows.iter().map(|f| label(p, f))),
         r.column.as_ref().map_or("null".into(), |c| label(p, c)),
         list(r.across.iter().map(|v| text(&r.over(v)))),
-        list(r.measures.iter().map(|f| unit(p, f))),
+        list(r.measures.iter().map(|f| unit(p, view, f))),
         list(r.lines.iter().map(line)),
     )
 }
 
-fn mask_json(p: &Project, m: &Mask) -> String {
+fn mask_json(p: &Project, view: &str, m: &Mask) -> String {
     let cell = |c: &Cell| {
         let number = |v: Option<i64>| text(&v.map_or(String::new(), |v| show_measure(&m.measure, &Value::Int64(v))));
         format!("[{},{}]", number(c.actual), number(c.plan))
@@ -488,7 +495,7 @@ fn mask_json(p: &Project, m: &Mask) -> String {
         list(m.rows.iter().map(|f| label(p, f))),
         m.column.as_ref().map_or("null".into(), |c| label(p, c)),
         list(m.across.iter().map(|v| trait_value(m.column.as_ref(), v, m.texts.last()))),
-        unit(p, &m.measure),
+        unit(p, view, &m.measure),
         list(m.lines.iter().map(line)),
         list(m.totals.0.iter().map(cell)),
         cell(&m.totals.1),
