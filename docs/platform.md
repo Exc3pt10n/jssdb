@@ -2,7 +2,7 @@
 
 `jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
 
-State: on one computer, from CSV, Excel and Parquet files to reports and planning forms. Users and their rights exist, operation on a server does not yet.
+State: on one computer, from CSV, Excel and Parquet files to reports and planning forms. It can serve other computers, encrypted and with users and rights. Shipping an application to a server is missing.
 
 ## First steps
 
@@ -165,7 +165,7 @@ People can enter plans during a run. They wait only while its results are stored
 
 ## Reports and planning in the browser
 
-`starten` serves a page on `http://127.0.0.1:4080` (`--port` changes that). It is not reachable from other computers. Until there are [users](#users-and-roles), every program and user of this computer can read and plan. Pages from elsewhere cannot, because the server checks where a request comes from.
+`starten` serves a page on `http://127.0.0.1:4080` (`--port` changes that). It is not reachable from other computers unless you [open it to them](#for-other-computers). Until there are [users](#users-and-roles), every program and user of this computer can read and plan. Pages from elsewhere cannot, because the server checks where a request comes from.
 
 A planning form shows the last `Merkmal` of the planning across and the others down. Each cell has the plan in the field and `ist` below. Every entry is saved when the field is left, and the answer brings all sums anew. New products or months are added by name.
 
@@ -213,6 +213,34 @@ laden: nein                  # ja: may load data and read messages of runs
 Passwords are stored as Argon2id hashes. After five wrong ones a name has to wait, up to a minute. A session ends after 12 hours, when the platform stops, and with a new password.
 
 This protects the page, not the files: whoever can read the project folder can read the database with `jssdb sql`. `jssdb app bericht` shows everything, too. To go back to no users, stop the platform and delete the folder `zugang`.
+
+## For other computers
+
+```
+jssdb app starten verkauf --adresse 0.0.0.0 --port 443 --zertifikat kette.pem --schluessel schluessel.pem
+```
+
+Without `--adresse` only this computer can connect. Any other address is refused unless there are a certificate and users, because passwords and data cross the network. There is no unencrypted port beside it.
+
+- **Certificate.** Two files in PEM format: the certificate followed by the ones that lead to its root, and the key. They come from the authority of your company or from a public one, such as Let's Encrypt. `starten` does not make one itself, because browsers warn of such certificates and people would learn to ignore that. A renewed certificate is used from the next connection on, without a restart.
+- **Encryption** is TLS 1.2 or 1.3 by [rustls](https://github.com/rustls/rustls).
+- **Only the platform** listens there. The server of the database and its PostgreSQL port stay on 127.0.0.1.
+- **For a company network or a VPN.** The page answers at most 64 connections at a time and has not been examined by outside security testers, so do not put it on the open internet.
+
+## Backups
+
+```
+jssdb app sichern          verkauf E:/sicherungen                    make a backup now
+jssdb app starten          verkauf --sicherungen E:/sicherungen      make one every day
+jssdb app wiederherstellen E:/sicherungen/verkauf-2027-01-31-020000 verkauf
+```
+
+A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
+
+- **While the platform runs,** `sichern` cannot open the database; use `--sicherungen`. The first backup is made at the start unless the last one is less than a day old. People go on working meanwhile. After a failure it is tried again every hour, and those who may load see the error on the page.
+- **The last 14 stay.** Older ones are deleted, but only folders with the name of a backup of this project and the file `sicherung.txt` in them.
+- **Put them on another disk or computer.** They contain all data and the hashed passwords, unencrypted, so not everybody should be able to read that folder.
+- **Not included** are the `.git` folder and files that the model or the certificate need from outside the project.
 
 ## Limits
 

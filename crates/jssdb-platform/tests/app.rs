@@ -1,7 +1,7 @@
 //! Whole projects, from a file nobody described to reports.
 
 use jssdb_persist::Store;
-use jssdb_platform::{Reach, Rights, Users, report, Entry, Project, Refused, actual, enter, mask};
+use jssdb_platform::{Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -315,7 +315,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let addr = listener.local_addr().unwrap();
     let store = Store::open(root.join("datenbank")).unwrap();
     // The thread ends with the test.
-    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store));
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, Options::default()));
     let ask = |method: &str, path: &str, headers: &str, body: &str| {
         let mut s = TcpStream::connect(addr).unwrap();
         write!(s, "{method} {path} HTTP/1.1\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
@@ -608,7 +608,7 @@ fn runs_are_written_down_and_start_by_themselves() {
     f.write("p/daten/absatz.csv", SALES.replace(";Nord;1;", ";West;1;"));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store));
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, Options::default()));
     let ask = |path: &str| {
         let mut s = TcpStream::connect(addr).unwrap();
         write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
@@ -739,7 +739,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let project = Project::read(&root).unwrap().0;
-    std::thread::spawn(move || jssdb_platform::serve(&listener, project, store));
+    std::thread::spawn(move || jssdb_platform::serve(&listener, project, store, Options::default()));
     let ask = |method: &str, path: &str, cookie: &str, body: &str| {
         let mut s = TcpStream::connect(addr).unwrap();
         let head = format!("Host: {addr}\r\nX-JSSDB: 1\r\nCookie: a=b; {cookie}\r\nContent-Length: {}", body.len());
@@ -809,4 +809,141 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     f.write("p/zugang/nutzer.yaml", file);
     assert_eq!(ask("GET", "/api/app", &c, "").0, "200");
     assert!(Users::of(&f.0.join("p")).read().unwrap().is_some_and(|u| u.len() == 1));
+}
+
+#[test]
+fn other_computers_need_encryption_and_users() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let make = |name: &str| {
+        let made = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+        f.write("cert.pem", made.cert.pem());
+        f.write("key.pem", made.signing_key.serialize_pem());
+        made.cert.der().clone()
+    };
+    let first = make("erster.test");
+    let (cert, key) = (f.0.join("cert.pem"), f.0.join("key.pem"));
+    let open = [&["starten", "@p", "--port", "0", "--adresse", "0.0.0.0"][..], &["--zertifikat", "@cert.pem", "--schluessel", "@key.pem"]];
+    for args in [open[0].to_vec(), open.concat()] {
+        assert!(f.app(&args).unwrap_err().contains("braucht es ein Zertifikat"));
+    }
+    f.ok(&["nutzer", "@p", "anna", "--rollen", "alles"]);
+    assert!(f.app(open[0]).unwrap_err().contains("braucht es ein Zertifikat"));
+    assert!(f.app(&["starten", "@p", "--zertifikat", "@cert.pem"]).unwrap_err().contains("gehören zusammen"));
+    assert!(f.app(&["starten", "@p", "--zertifikat", "@key.pem", "--schluessel", "@key.pem"]).unwrap_err().contains("kein Zertifikat"));
+
+    let root = f.0.join("p");
+    let store = Store::open(root.join("datenbank")).unwrap();
+    let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
+    let tls = Tls::read(&cert, &key).unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, Options { tls: Some(tls), backups: None }));
+    let ask = |root: &rustls::pki_types::CertificateDer<'static>, name: &'static str, head: &str| -> std::io::Result<String> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(root.clone()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+        let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), name.try_into().unwrap()).unwrap();
+        let mut s = rustls::StreamOwned::new(connection, TcpStream::connect(addr).unwrap());
+        write!(s, "{head}\r\n\r\n")?;
+        let mut answer = String::new();
+        s.read_to_string(&mut answer)?;
+        Ok(answer)
+    };
+    let page = "GET / HTTP/1.1\r\nHost: erster.test";
+    assert!(ask(&first, "erster.test", page).unwrap().starts_with("HTTP/1.1 200"));
+    assert!(ask(&first, "erster.test", "GET /api/app HTTP/1.1\r\nHost: erster.test").unwrap().starts_with("HTTP/1.1 401"));
+    let leave = |origin: &str| ask(&first, "erster.test", &format!("POST /api/abmelden HTTP/1.1\r\nHost: erster.test\r\nX-JSSDB: 1\r\nOrigin: {origin}")).unwrap();
+    let answer = leave("https://erster.test");
+    assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("; Secure"), "{answer}");
+    for origin in ["https://anderer.test", "http://erster.test", "null"] {
+        assert!(leave(origin).starts_with("HTTP/1.1 403"));
+    }
+    // Without encryption there is no answer.
+    let mut plain = TcpStream::connect(addr).unwrap();
+    write!(plain, "{page}\r\n\r\n").unwrap();
+    plain.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut got = Vec::new();
+    let _ = plain.read_to_end(&mut got);
+    assert!(!got.starts_with(b"HTTP"));
+
+    // A renewed certificate is used without a restart, a broken one is not.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let second = make("zweiter.test");
+    assert!(ask(&second, "zweiter.test", "GET / HTTP/1.1\r\nHost: zweiter.test").is_ok());
+    assert!(ask(&first, "erster.test", page).is_err());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    f.write("cert.pem", "kaputt");
+    assert!(ask(&second, "zweiter.test", "GET / HTTP/1.1\r\nHost: zweiter.test").is_ok());
+}
+
+#[test]
+fn a_backup_becomes_a_project_again() {
+    let f = with_roles();
+    f.write("p/.git/config", "x");
+    assert!(f.app(&["sichern", "@p", "@s"]).unwrap_err().contains("gibt es nicht"));
+    f.ok(&["ausfuehren", "@p"]);
+    f.ok(&["nutzer", "@p", "anna", "--rollen", "nord"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let entry = Entry { planning: "plan", version: "plan", key: vec![Some("A".into()), Some("1".into())], seen: "", new: "5", user: "x" };
+    enter(&p, &entry, &Reach::All, &mut Store::open(f.0.join("p/datenbank")).unwrap()).unwrap();
+    assert!(f.app(&["sichern", "@p", "@p/s"]).unwrap_err().contains("liegt im Projekt selbst"));
+    f.ok(&["sichern", "@p", "@s"]);
+    let made = fs::read_dir(f.0.join("s")).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
+    assert!(made.starts_with("p-20") && !f.0.join("s").join(&made).join(".git").exists());
+
+    // The project is lost.
+    let queries = ["SELECT * FROM a ORDER BY menge", "SELECT produkt, differenz, nutzer FROM plan_journal", "SELECT COUNT(*) FROM plattform_laeufe"];
+    let before = queries.map(|q| f.query(q));
+    let report = f.ok(&["bericht", "@p", "summe"]);
+    fs::remove_dir_all(f.0.join("p")).unwrap();
+    f.ok(&["wiederherstellen", &format!("@s/{made}"), "@p"]);
+    assert_eq!((queries.map(|q| f.query(q)), f.ok(&["bericht", "@p", "summe"])), (before, report));
+    assert!(!f.0.join("p/sicherung.txt").exists());
+    assert_eq!(f.ok(&["nutzer", "@p"]), "anna: nord\n");
+    let again = f.ok(&["ausfuehren", "@p"]);
+    assert!(again.contains("a: 5 Zeilen (vorher 5), unverändert"), "{again}");
+    assert!(f.app(&["wiederherstellen", &format!("@s/{made}"), "@p"]).unwrap_err().contains("gibt es schon"));
+
+    // A damaged backup is noticed before it takes the place of anything.
+    let dir = f.0.join("s").join(&made).join("datenbank");
+    let table = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "dat"))
+        .max_by_key(|p| fs::metadata(p).unwrap().len()).unwrap();
+    let mut bytes = fs::read(&table).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::write(&table, bytes).unwrap();
+    f.app(&["wiederherstellen", &format!("@s/{made}"), "@neu"]).unwrap_err();
+    assert!(!f.0.join("neu").exists());
+}
+
+#[test]
+fn the_running_platform_makes_backups_and_keeps_some() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    for i in 10..30 {
+        f.write(&format!("s/p-2026-01-{i}-000000/sicherung.txt"), "alt");
+    }
+    // Neither of these is one of its backups.
+    f.write("s/p-2026-01-01-000000/wichtig.txt", "x");
+    f.write("s/p-alt-2026-01-01-000000/sicherung.txt", "x");
+    let root = f.0.join("p");
+    let store = Store::open(root.join("datenbank")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let into = f.0.join("s");
+    let options = Options { tls: None, backups: Some(into.clone()) };
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
+    let names = || {
+        let mut n: Vec<_> = fs::read_dir(&into).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        n.sort();
+        n
+    };
+    let begin = std::time::Instant::now();
+    while names().len() != 16 {
+        assert!(begin.elapsed().as_secs() < 60, "{:?}", names());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let names = names();
+    assert!(names[0] == "p-2026-01-01-000000" && names[1] == "p-2026-01-17-000000" && names[15].starts_with("p-alt"), "{names:?}");
+    assert!(Store::check(into.join(&names[14]).join("datenbank")).unwrap().is_intact());
 }

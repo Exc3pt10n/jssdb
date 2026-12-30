@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod access;
+mod backup;
 mod build;
 mod check;
 mod command;
@@ -17,6 +18,7 @@ mod report;
 mod runs;
 mod source;
 mod suggest;
+mod tls;
 mod users;
 mod web;
 mod yaml;
@@ -30,5 +32,6 @@ pub use model::{Field, Journal, Kind, Planning, Problem, Project, Report, Role, 
 pub use planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, enter, mask};
 pub use report::{Pivot, report};
 pub use suggest::{Suggestion, suggest};
+pub use tls::Tls;
 pub use users::Users;
-pub use web::serve;
+pub use web::{Options, serve};
