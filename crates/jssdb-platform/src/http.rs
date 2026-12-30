@@ -1,12 +1,49 @@
-//! As much HTTP as a form in a browser on the same computer needs.
+//! As much HTTP as forms in a browser need.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HEAD: u64 = 16 << 10;
 const MAX_BODY: usize = 64 << 10;
-const PATIENCE: Duration = Duration::from_secs(10);
+/// For a whole request, and again for its answer. Otherwise a few slow senders could keep everybody out.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A connection that has to be done with reading or writing at some time.
+pub struct Hurried<'a> {
+    stream: &'a TcpStream,
+    until: Instant,
+}
+
+impl<'a> Hurried<'a> {
+    pub fn new(stream: &'a TcpStream) -> Hurried<'a> {
+        Hurried { stream, until: Instant::now() + PATIENCE }
+    }
+    pub fn restart(&mut self) {
+        self.until = Instant::now() + PATIENCE;
+    }
+    fn left(&self) -> io::Result<Option<Duration>> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() { Err(io::ErrorKind::TimedOut.into()) } else { Ok(Some(left)) }
+    }
+}
+
+impl Read for Hurried<'_> {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(self.left()?)?;
+        self.stream.read(to)
+    }
+}
+
+impl Write for Hurried<'_> {
+    fn write(&mut self, from: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(self.left()?)?;
+        self.stream.write(from)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
 
 pub struct Request {
     pub method: String,
@@ -20,6 +57,10 @@ impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        let pairs = self.header("cookie")?.split(';').filter_map(|p| p.trim().split_once('='));
+        pairs.filter(|(n, _)| *n == name).map(|(_, v)| v).next()
+    }
     pub fn value(&self, name: &str) -> Option<&str> {
         self.values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
@@ -29,6 +70,8 @@ pub struct Response {
     pub status: &'static str,
     pub kind: &'static str,
     pub body: String,
+    /// Name and value of a cookie to keep, or an empty value to forget it.
+    pub cookie: Option<(String, String)>,
 }
 
 fn bad(why: &str) -> io::Error {
@@ -59,9 +102,7 @@ fn form(s: &str) -> io::Result<Vec<(String, String)>> {
     s.split('&').filter(|p| !p.is_empty()).map(pair).collect()
 }
 
-pub fn read(stream: &TcpStream) -> io::Result<Request> {
-    stream.set_read_timeout(Some(PATIENCE))?;
-    stream.set_write_timeout(Some(PATIENCE))?;
+pub fn read(stream: impl Read) -> io::Result<Request> {
     let mut input = BufReader::new(stream);
     let mut head = Vec::new();
     let mut limited = (&mut input).take(MAX_HEAD);
@@ -97,13 +138,19 @@ pub fn read(stream: &TcpStream) -> io::Result<Request> {
     Ok(r)
 }
 
-pub fn write(mut stream: &TcpStream, r: &Response) -> io::Result<()> {
+pub fn write(mut stream: impl Write, r: &Response, encrypted: bool) -> io::Result<()> {
     // Pages run only what this server sends, and no other page can frame them.
+    // Scripts cannot read the cookie, and requests from other pages do not carry it.
+    let secure = if encrypted { "; Secure" } else { "" };
+    let cookie = r.cookie.as_ref().map_or(String::new(), |(n, v)| {
+        let end = if v.is_empty() { "; Max-Age=0" } else { "" };
+        format!("Set-Cookie: {n}={v}; Path=/; HttpOnly; SameSite=Strict{secure}{end}\r\n")
+    });
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
-         form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n\r\n",
+         form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n{cookie}\r\n",
         r.status, r.kind, r.body.len()
     );
     stream.write_all(&[head.as_bytes(), r.body.as_bytes()].concat())?;

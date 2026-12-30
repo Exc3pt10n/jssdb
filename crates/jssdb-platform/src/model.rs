@@ -175,6 +175,41 @@ pub struct Planning {
     pub line: usize,
 }
 
+/// The reports or plannings of a role.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Selection {
+    All(usize),
+    These(Vec<(String, usize)>),
+}
+
+impl Selection {
+    /// What is written in a file for all of them.
+    pub const ALL: &str = "alle";
+
+    pub fn has(&self, name: &str) -> bool {
+        match self {
+            Selection::All(_) => true,
+            Selection::These(names) => names.iter().any(|(n, _)| n == name),
+        }
+    }
+}
+
+/// A `Merkmal` with the values that are allowed.
+type Allowed = (String, Vec<(String, usize)>);
+
+/// `Rolle`: what its members may see and do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Role {
+    pub reports: Selection,
+    /// To see and to change.
+    pub plannings: Selection,
+    /// Only rows with one of these values, for each of the `Merkmale`. All rows if empty.
+    pub values: Vec<Allowed>,
+    /// To load data and to read what went wrong with it.
+    pub load: bool,
+    pub line: usize,
+}
+
 /// When runs start by themselves while the platform is running.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Schedule {
@@ -206,6 +241,7 @@ pub struct Project {
     pub views: BTreeMap<String, View>,
     pub reports: BTreeMap<String, Report>,
     pub plannings: BTreeMap<String, Planning>,
+    pub roles: BTreeMap<String, Role>,
     pub schedule: Option<Schedule>,
 }
 
@@ -371,6 +407,22 @@ impl Reader<'_> {
         fields
     }
 
+    /// `merkmal: [wert, ...]`. `None` if it cannot be read, because a role without limits would
+    /// allow more than one with them.
+    fn role_values(&mut self) -> Option<Vec<Allowed>> {
+        let Some(node) = self.get("werte") else { return Some(Vec::new()) };
+        let entries = match node.value {
+            Value::Map(entries) if !entries.is_empty() => entries,
+            _ => {
+                self.problem(node.line, "'werte' muss Merkmale mit Werten enthalten, etwa region: [Nord, West]");
+                return None;
+            }
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line: node.line, problems: self.problems };
+        let names: Vec<_> = inner.entries.iter().map(|(n, _)| n.clone()).collect();
+        Some(names.into_iter().map(|n| (n.clone(), inner.required_list(&n))).collect())
+    }
+
     /// `name: bedingung` or `name: {bedingung: ..., bei_verstoss: ...}`.
     fn rules(&mut self) -> Vec<Rule> {
         let Some(node) = self.get("regeln") else { return Vec::new() };
@@ -409,6 +461,7 @@ pub const TABLES: (&str, &str) = ("tabellen", "tabelle");
 pub const VIEWS: (&str, &str) = ("sichten", "sicht");
 pub const REPORTS: (&str, &str) = ("berichte", "bericht");
 pub const PLANNINGS: (&str, &str) = ("planungen", "planung");
+pub const ROLES: (&str, &str) = ("rollen", "rolle");
 
 impl Project {
     /// Read all files. The problems found may leave parts of the project out.
@@ -471,6 +524,16 @@ impl Project {
             }
             let (view, measure) = (r.required("basis"), r.required("kennzahl"));
             Some(Planning { view: view?, traits, measure: measure?, versions, line: r.line })
+        })?;
+        p.roles = each(root, ROLES, &mut problems, |r| {
+            r.only(&["rolle", "berichte", "planungen", "werte", "laden"]);
+            let mut selection = |key| match r.list(key) {
+                names if names.len() == 1 && names[0].0 == Selection::ALL => Selection::All(names[0].1),
+                names => Selection::These(names),
+            };
+            let (reports, plannings) = (selection("berichte"), selection("planungen"));
+            let load = r.one_of("laden", &[("ja", true), ("nein", false)]).unwrap_or(false);
+            Some(Role { reports, plannings, values: r.role_values()?, load, line: r.line })
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
         Ok((p, problems))

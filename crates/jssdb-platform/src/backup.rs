@@ -1,0 +1,150 @@
+//! Copies of a whole project: model, deliveries, users and the database at one moment. A copy
+//! is a project itself, so getting it back is copying once more.
+
+use crate::runs::now;
+use jiff::{Timestamp, tz::TimeZone};
+use jssdb_persist::Store;
+use jssdb_storage::Database;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Backups that the running platform keeps of a project.
+const KEPT: usize = 14;
+pub const DATABASE: &str = "datenbank";
+/// The end of the name while a copy is not complete.
+const UNFINISHED: &str = ".unfertig";
+/// In every backup, so that nothing else is ever deleted as an old one.
+const MARK: &str = "sicherung.txt";
+
+fn failed(path: &Path, e: &dyn std::fmt::Display) -> String {
+    format!("{}: {e}", path.display())
+}
+
+/// Copy the project with the tables of `db` to the new folder `to`. It has this name only once
+/// everything is written and has been read again.
+pub fn copy(project: &Path, db: &Database, mark: Option<&str>, to: &Path) -> Result<(), String> {
+    if to.exists() {
+        return Err(failed(to, &"gibt es schon"));
+    }
+    let name = to.file_name().ok_or_else(|| failed(to, &"ist kein Name für einen Ordner"))?;
+    let parent = match to.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent).map_err(|e| failed(parent, &e))?;
+    let (inner, outer) = (parent.canonicalize().map_err(|e| failed(parent, &e))?, project.canonicalize().map_err(|e| failed(project, &e))?);
+    if inner.starts_with(&outer) {
+        return Err(failed(to, &"liegt im Projekt selbst. Nimm einen Ordner außerhalb, am besten auf einem anderen Datenträger"));
+    }
+    let new = inner.join(format!("{}{UNFINISHED}", name.to_string_lossy()));
+    // Left over from a copy that was cut off.
+    if new.exists() {
+        fs::remove_dir_all(&new).map_err(|e| failed(&new, &e))?;
+    }
+    create_private_dir(&new).map_err(|e| failed(&new, &e))?;
+    copy_files(&outer, &new, true)?;
+    if let Some(text) = mark {
+        fs::write(new.join(MARK), text).map_err(|e| failed(&new, &e))?;
+    }
+    let dir = new.join(DATABASE);
+    let store = |e: jssdb_persist::Error| failed(&dir, &e);
+    let mut copy = Store::open(&dir).map_err(store)?;
+    copy.switch_tables(db.tables().map(|(n, t)| (n.to_string(), Some(t.clone()))).collect()).map_err(store)?;
+    drop(copy);
+    let check = Store::check(&dir).map_err(store)?;
+    let rows = |name: &str| db.table(name).map(|t| t.rows() as u64);
+    let same = check.tables.len() == db.tables().count() && check.tables.iter().all(|t| Some(t.rows + t.logged_rows) == rows(&t.table));
+    if !check.is_intact() || !same {
+        return Err(failed(&new, &"die Kopie lässt sich nicht fehlerfrei lesen"));
+    }
+    fs::rename(&new, to).map_err(|e| failed(to, &e))
+}
+
+/// Everything but the database and what belongs to Git or to a running program.
+fn copy_files(from: &Path, to: &Path, top: bool) -> Result<(), String> {
+    for entry in fs::read_dir(from).map_err(|e| failed(from, &e))? {
+        let entry = entry.map_err(|e| failed(from, &e))?;
+        let (path, name) = (entry.path(), entry.file_name());
+        if top && [DATABASE, ".git", MARK].iter().any(|n| name == *n) {
+            continue;
+        }
+        let target = to.join(&name);
+        // Follows links, whose content would be missing otherwise.
+        let kind = fs::metadata(&path).map_err(|e| failed(&path, &e))?;
+        if kind.is_dir() {
+            if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                return Err(failed(&path, &"Verknüpfungen auf Ordner werden nicht gesichert. Lege den Ordner selbst in das Projekt"));
+            }
+            create_private_dir(&target).map_err(|e| failed(&target, &e))?;
+            copy_files(&path, &target, false)?;
+        } else {
+            fs::copy(&path, &target).map_err(|e| failed(&path, &e))?;
+            // Reading is not enough for this on Windows.
+            let written = File::options().append(true).open(&target);
+            match written.and_then(|f| f.sync_all()) {
+                Err(e) if e.kind() != io::ErrorKind::PermissionDenied => return Err(failed(&target, &e)),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir(path)
+}
+
+/// The project's name, as the beginning of the names of its backups.
+fn name(project: &Path) -> Result<String, String> {
+    let path = project.canonicalize().map_err(|e| failed(project, &e))?;
+    Ok(path.file_name().map_or("projekt".into(), |n| n.to_string_lossy().into_owned()))
+}
+
+/// Make a backup in the folder `into` and say how it is called.
+pub fn back_up(project: &Path, db: &Database, into: &Path) -> Result<PathBuf, String> {
+    let time = Timestamp::from_microsecond(now()).map_err(|e| e.to_string())?.to_zoned_datetime(TimeZone::UTC);
+    let name = name(project)?;
+    let to = into.join(format!("{name}-{}", time.strftime("%Y-%m-%d-%H%M%S")));
+    let mark = format!("Sicherung von {name}\n{} UTC\nZurückholen: jssdb app wiederherstellen DIESER_ORDNER NEUER_ORDNER\n", time.strftime("%Y-%m-%d %H:%M:%S"));
+    copy(project, db, Some(&mark), &to)?;
+    Ok(to)
+}
+
+/// Finished backups of the project, the oldest first.
+pub fn backups(project: &Path, into: &Path) -> Result<Vec<PathBuf>, String> {
+    let name = name(project)?;
+    let entries = match fs::read_dir(into) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(|e| failed(into, &e))?,
+    };
+    let is_time = |s: &str| s.len() == 17 && s.bytes().enumerate().all(|(i, b)| if [4, 7, 10].contains(&i) { b == b'-' } else { b.is_ascii_digit() });
+    let mut found: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).filter(|p| {
+        let own = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&name)?.strip_prefix('-'));
+        own.is_some_and(is_time) && p.join(MARK).is_file()
+    }).collect();
+    found.sort();
+    Ok(found)
+}
+
+/// Delete all but the latest backups.
+pub fn forget_old(project: &Path, into: &Path) -> Result<(), String> {
+    let all = backups(project, into)?;
+    for old in &all[..all.len().saturating_sub(KEPT)] {
+        fs::remove_dir_all(old).map_err(|e| failed(old, &e))?;
+    }
+    Ok(())
+}
+
+/// When a backup was made, in microseconds since 1970, from its name.
+pub fn made(backup: &Path) -> Option<i64> {
+    let name = backup.file_name()?.to_str()?;
+    let time = jiff::civil::DateTime::strptime("%Y-%m-%d-%H%M%S", name.get(name.len().checked_sub(17)?..)?).ok()?;
+    Some(time.to_zoned_datetime(TimeZone::UTC).ok()?.timestamp().as_microsecond())
+}

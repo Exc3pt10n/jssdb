@@ -3,7 +3,7 @@
 //! `measure_planning.py` does the same with DuckDB.
 
 use jssdb_persist::Store;
-use jssdb_platform::{Entry, Project, Table, actual, check, copy_actual, enter, mask};
+use jssdb_platform::{Reach, Entry, Project, Table, actual, check, copy_actual, enter, mask};
 use jssdb_storage::{Column, Database, Table as Stored};
 use jssdb_types::{Schema, Value};
 use std::fs;
@@ -57,17 +57,17 @@ fn main() {
         let kept = actual(&p, "p", store.database()).unwrap();
         let mut times = Vec::new();
         for n in 0..60 {
-            let m = mask(&p, "p", "plan", &kept, store.database()).unwrap();
+            let m = mask(&p, "p", "plan", &kept, &Reach::All, store.database()).unwrap();
             let line = &m.lines[n * 7 % m.lines.len()];
             let seen = line.1[n % 12].plan.unwrap().to_string();
             let new = (line.1[n % 12].plan.unwrap() + 1).to_string();
             let key = vec![Some(line.0[0].to_string()), Some(m.across[n % 12].to_string())];
             let e = Entry { planning: "p", version: "plan", key, seen: &seen, new: &new, user: "ich" };
             let start = Instant::now();
-            enter(&p, &e, &mut store).unwrap();
+            enter(&p, &e, &Reach::All, &mut store).unwrap();
             let entered = start.elapsed();
             let anew = (!keep).then(|| actual(&p, "p", store.database()).unwrap());
-            let after = mask(&p, "p", "plan", anew.as_ref().unwrap_or(&kept), store.database()).unwrap();
+            let after = mask(&p, "p", "plan", anew.as_ref().unwrap_or(&kept), &Reach::All, store.database()).unwrap();
             times.push((start.elapsed(), entered));
             assert_eq!(after.totals.1.plan, m.totals.1.plan.map(|v| v + 1));
         }

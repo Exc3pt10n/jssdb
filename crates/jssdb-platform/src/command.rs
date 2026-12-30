@@ -1,17 +1,21 @@
 //! `jssdb app`: what a person or an assistant does with a project.
 
+use crate::backup::{DATABASE, back_up, copy};
 use crate::build::{Change, MAX_LOG, compute};
 use crate::check::check;
 use crate::model::Project;
+use crate::access::{EVERYTHING, Reach};
 use crate::report::report;
+use crate::tls::Tls;
+use crate::users::{User, Users, hash, new_password, user_name};
 use crate::runs::{Run, now, user};
 use crate::suggest::{name_of, suggest};
-use crate::web::serve;
+use crate::web::{Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
 use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
@@ -19,6 +23,8 @@ jssdb app - Anwendungen aus Textdateien
 
   jssdb app vorschlag  PROJEKT DATEI [--name NAME] Modell für eine Datei vorschlagen und anlegen
                                                   (CSV, Excel mit --blatt NAME, oder Parquet)
+  jssdb app anleitung  PROJEKT                    die Anleitung für AICA und andere KI-Assistenten
+                                                  in das Projekt schreiben oder erneuern
   jssdb app pruefen    PROJEKT                    alle Dateien des Modells prüfen
   jssdb app vorschau   PROJEKT                    zeigen, was 'ausfuehren' ändern würde
   jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen;
@@ -26,12 +32,25 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app bericht    PROJEKT NAME               einen Bericht zeigen
   jssdb app starten    PROJEKT [--port N]         Berichte und Planung im Browser, nur auf diesem
                                                   Rechner, bis Strg+C (sonst Port 4080)
+           [--adresse IP --zertifikat DATEI --schluessel DATEI]
+                                                  verschlüsselt und auch für andere Rechner; dafür
+                                                  muss es Nutzer geben. 0.0.0.0 steht für alle Adressen
+           [--sicherungen ORDNER]                 jeden Tag dort sichern, die letzten 14 bleiben
+  jssdb app sichern    PROJEKT ORDNER             jetzt eine Sicherung in diesem Ordner anlegen
+  jssdb app wiederherstellen SICHERUNG PROJEKT    aus einer Sicherung ein neues Projekt machen
+  jssdb app nutzer     PROJEKT                    zeigen, wer sich anmelden darf
+  jssdb app nutzer     PROJEKT NAME [--rollen A,B] [--neues-passwort | --loeschen]
+                                                  anlegen oder ändern. Sobald es Nutzer gibt, verlangt
+                                                  die Seite eine Anmeldung. Die Rolle 'alles' gibt es immer
 
 PROJEKT ist ein Ordner. Die Datenbank liegt darin unter 'datenbank', oder mit --data DIR woanders.
 Ohne Modell legt 'vorschlag' den Ordner an. Das Format steht in docs/platform.md.";
 
 /// Kept out of Git, because a project is shared and its data often must not be.
 const IGNORED: &str = "/daten/\n/datenbank/\n";
+
+/// Tells an assistant how to work on a project. It matches this version of the program.
+const SKILL: (&str, &str) = (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md"));
 
 type Done = Result<(), String>;
 
@@ -40,7 +59,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
     let mut sheet = None;
     let mut port = None;
-    let mut anew = false;
+    let (mut anew, mut renew, mut delete) = (false, false, false);
+    let mut into = None;
+    let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
@@ -48,6 +69,19 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             "--name" => &mut name,
             "--blatt" => &mut sheet,
             "--port" => &mut port,
+            "--rollen" => &mut roles,
+            "--sicherungen" => &mut into,
+            "--adresse" => &mut address,
+            "--zertifikat" => &mut certificate,
+            "--schluessel" => &mut key,
+            "--neues-passwort" => {
+                renew = true;
+                continue;
+            }
+            "--loeschen" => {
+                delete = true;
+                continue;
+            }
             "--neu" => {
                 anew = true;
                 continue;
@@ -68,12 +102,23 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if anew && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
         return Err("--neu gehört nur zu 'vorschau' und 'ausfuehren'".into());
     }
-    if port.is_some() && positional.first() != Some(&"starten") {
-        return Err("--port gehört nur zu 'starten'".into());
+    if [&port, &address, &certificate, &key, &into].iter().any(|o| o.is_some()) && positional.first() != Some(&"starten") {
+        return Err("--port, --adresse, --zertifikat, --schluessel und --sicherungen gehören nur zu 'starten'".into());
+    }
+    if (roles.is_some() || renew || delete) && !matches!(positional[..], ["nutzer", _, _]) {
+        return Err("--rollen, --neues-passwort und --loeschen gehören nur zu 'nutzer PROJEKT NAME'".into());
     }
     match positional[..] {
         [] => say(out, USAGE),
         ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), name, sheet, out),
+        ["anleitung", project] => {
+            let root = Path::new(project);
+            if !root.is_dir() {
+                return Err(format!("den Ordner {project} gibt es nicht"));
+            }
+            write_all(&[(root.join(SKILL.0), SKILL.1.as_bytes())])?;
+            say(out, &format!("Geschrieben: {}\nAICA fragt einmal, ob die Anleitung gelten soll.", SKILL.0))
+        }
         ["pruefen", project] => {
             let p = checked(project)?;
             let raw = p.tables.values().filter(|t| t.kind == crate::model::Kind::Raw).count();
@@ -106,21 +151,47 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             if !dir.is_dir() {
                 return Err(format!("es gibt noch keine Daten. Zuerst: jssdb app ausfuehren {project}"));
             }
-            say(out, report(&p, name, open(&dir)?.database())?.to_text().trim_end())
+            say(out, report(&p, name, &Reach::All, open(&dir)?.database())?.to_text().trim_end())
+        }
+        ["nutzer", project] => {
+            let Some(users) = Users::of(Path::new(project)).read()? else {
+                return say(out, "Es gibt keine Nutzer. Wer diesen Rechner benutzt, darf alles");
+            };
+            for (name, u) in &users {
+                say(out, &format!("{name}: {}", u.roles.join(", ")))?;
+            }
+            Ok(())
+        }
+        ["nutzer", project, name] => change_user(project, name, roles, renew, delete, out),
+        ["sichern", project, into] => {
+            let dir = existing(&database(project))?;
+            let made = back_up(Path::new(project), open(&dir)?.database(), Path::new(into))?;
+            say(out, &format!("Gesichert und geprüft: {}", made.display()))
+        }
+        ["wiederherstellen", from, to] => {
+            let dir = existing(&Path::new(from).join(DATABASE))?;
+            copy(Path::new(from), open(&dir)?.database(), None, Path::new(to))?;
+            say(out, &format!("Wiederhergestellt und geprüft: {to}\nWeiter mit: jssdb app starten {to}"))
         }
         ["starten", project] => {
             let p = checked(project)?;
             let port: u16 = port.map_or(Ok(4080), |p| p.parse().map_err(|_| format!("'{p}' ist kein Port")))?;
+            let ip: IpAddr = address.map_or(Ok(Ipv4Addr::LOCALHOST.into()), |a| a.parse().map_err(|_| format!("'{a}' ist keine IP-Adresse")))?;
+            let tls = match (certificate, key) {
+                (None, None) => None,
+                (Some(c), Some(k)) => Some(Tls::read(Path::new(&c), Path::new(&k))?),
+                _ => return Err("--zertifikat und --schluessel gehören zusammen".into()),
+            };
             let mut s = open(&database(project))?;
             // Each start makes room for the entries to come.
             if s.log_bytes() > MAX_LOG {
                 s.checkpoint().map_err(|e| e.to_string())?;
             }
-            let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("Port {port}: {e}"))?;
-            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-            say(out, &format!("Läuft auf http://127.0.0.1:{port} bis Strg+C"))?;
+            let listener = TcpListener::bind((ip, port)).map_err(|e| format!("{ip}, Port {port}: {e}"))?;
+            let at = listener.local_addr().map_err(|e| e.to_string())?;
+            say(out, &format!("Läuft auf {}://{at} bis Strg+C", if tls.is_some() { "https" } else { "http" }))?;
             out.flush().map_err(|e| e.to_string())?;
-            serve(&listener, p, s).map_err(|e| e.to_string())
+            serve(&listener, p, s, Options { tls, backups: into.map(PathBuf::from) }).map_err(|e| e.to_string())
         }
         _ => Err(format!("so geht der Befehl nicht\n\n{USAGE}")),
     }
@@ -128,6 +199,11 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
 
 fn say(out: &mut dyn Write, text: &str) -> Done {
     writeln!(out, "{text}").map_err(|e| e.to_string())
+}
+
+/// Opening would create a database that is not there.
+fn existing(dir: &Path) -> Result<PathBuf, String> {
+    if dir.is_dir() { Ok(dir.into()) } else { Err(format!("{} gibt es nicht", dir.display())) }
 }
 
 fn open(dir: &Path) -> Result<Store, String> {
@@ -163,6 +239,59 @@ fn show(changes: &[Change], out: &mut dyn Write) -> Done {
     Ok(())
 }
 
+fn change_user(project: &str, name: &str, roles: Option<String>, renew: bool, delete: bool, out: &mut dyn Write) -> Done {
+    let p = checked(project)?;
+    let name = user_name(name).ok_or("ein Name besteht aus Buchstaben, Ziffern und . - _ @".to_string())?;
+    if delete && (renew || roles.is_some()) {
+        return Err("--loeschen geht nur allein".into());
+    }
+    let roles: Option<Vec<String>> = roles.map(|r| r.split(',').map(|r| r.trim().to_string()).collect());
+    if let Some(r) = roles.iter().flatten().find(|r| *r != EVERYTHING && !p.roles.contains_key(*r)) {
+        let known: Vec<_> = p.roles.keys().map(String::as_str).chain([EVERYTHING]).collect();
+        return Err(format!("die Rolle '{r}' gibt es nicht. Vorhanden sind: {}", known.join(", ")));
+    }
+    let password = new_password()?;
+    let new = hash(&password)?;
+    let (message, told) = Users::of(Path::new(project)).change(|users| {
+        if delete {
+            users.remove(&name).ok_or(format!("den Nutzer '{name}' gibt es nicht"))?;
+            return Ok((format!("'{name}' ist gelöscht"), false));
+        }
+        if let Some(u) = users.get_mut(&name) {
+            if roles.is_none() && !renew {
+                return Err(format!("den Nutzer '{name}' gibt es schon. Ändern lässt er sich mit --rollen oder --neues-passwort"));
+            }
+            if let Some(r) = roles {
+                u.roles = r;
+            }
+            if renew {
+                u.hash = new;
+            }
+            return Ok((format!("'{name}' ist geändert, Rollen: {}", u.roles.join(", ")), renew));
+        }
+        let roles = roles.ok_or(format!("den Nutzer '{name}' gibt es noch nicht. Zum Anlegen fehlt --rollen, etwa --rollen {EVERYTHING}"))?;
+        let message = format!("'{name}' ist angelegt, Rollen: {}", roles.join(", "));
+        users.insert(name, User { hash: new, roles });
+        Ok((message, true))
+    })?;
+    say(out, &message)?;
+    if told {
+        say(out, &format!("Passwort: {password}\nEs wird nur jetzt gezeigt und lässt sich auf der Seite ändern."))?;
+    }
+    Ok(())
+}
+
+fn write_all(files: &[(PathBuf, &[u8])]) -> Done {
+    let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    for (path, content) in files {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
+        }
+        fs::write(path, content).map_err(|e| failed(path, e))?;
+    }
+    Ok(())
+}
+
 fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>, out: &mut dyn Write) -> Done {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     let bytes = fs::read(csv).map_err(|e| failed(csv, e))?;
@@ -189,12 +318,11 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
     if !ignore.exists() {
         files.push((ignore, IGNORED.as_bytes()));
     }
-    for (path, content) in &files {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
-        }
-        fs::write(path, content).map_err(|e| failed(path, e))?;
+    let skill = project.join(SKILL.0);
+    if !skill.exists() {
+        files.push((skill, SKILL.1.as_bytes()));
     }
+    write_all(&files)?;
     read(project)?;
     say(out, "Angelegt:")?;
     for (f, _) in &s.files {

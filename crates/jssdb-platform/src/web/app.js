@@ -20,6 +20,7 @@ async function ask(path, values, post = false) {
     ? await fetch(path, { method: "POST", body, headers: { "X-JSSDB": "1" } })
     : await fetch(`${path}?${body}`);
   const data = await answer.json();
+  if (answer.status === 401) showLogin();
   if (!answer.ok) throw Object.assign(new Error(data.fehler), { status: answer.status });
   return data;
 }
@@ -29,7 +30,7 @@ async function attempt(work) {
   try {
     await work();
   } catch (e) {
-    say(e instanceof TypeError ? "Die Plattform antwortet nicht. Läuft 'jssdb app starten' noch?" : e.message, true);
+    say(e instanceof TypeError ? "Die Plattform antwortet nicht. Läuft 'jssdb app starten' noch?" : e.message, e.status !== 401);
   }
 }
 
@@ -41,13 +42,71 @@ let turn = 0;
 
 const address = (...parts) => "#" + parts.map(encodeURIComponent).join("/");
 
+/** A form in place of the content. `fields` are label, name and what the browser may fill in. */
+function card(title, button, fields, work) {
+  turn += 1;
+  $("titel").textContent = title;
+  $("hinweis").textContent = "";
+  $("aktionen").replaceChildren();
+  const inputs = fields.map(([label, name, autocomplete]) =>
+    el("label", {}, label, el("input", { name, autocomplete, required: true, type: name === "name" ? "text" : "password" })));
+  const send = el("button", { textContent: button });
+  const form = el("form", { className: "karte" }, ...inputs, send);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    attempt(async () => {
+      send.disabled = true;
+      try {
+        await work(Object.fromEntries(new FormData(form)));
+      } finally {
+        send.disabled = false;
+      }
+    });
+  });
+  $("inhalt").replaceChildren(form);
+  form.querySelector("input").focus();
+}
+
+function showLogin() {
+  if (document.body.className === "anmeldung") return;
+  document.body.className = "anmeldung";
+  // The next person must not find what this one saw or typed.
+  added.clear();
+  card("Anmelden", "Anmelden", [["Name", "name", "username"], ["Passwort", "passwort", "current-password"]], async (values) => {
+    await ask("/api/anmelden", values, true);
+    document.body.className = "";
+    await start();
+  });
+}
+
+$("abmelden").addEventListener("click", () => attempt(async () => {
+  await ask("/api/abmelden", {}, true);
+  showLogin();
+  say("Du bist abgemeldet.");
+}));
+
+$("passwort").addEventListener("click", () => {
+  say("");
+  const fields = [["Altes Passwort", "alt", "current-password"], ["Neues Passwort, mindestens 12 Zeichen", "neu", "new-password"], ["Neues Passwort noch einmal", "nochmal", "new-password"]];
+  card("Passwort ändern", "Ändern", fields, async ({ alt, neu, nochmal }) => {
+    if (neu !== nochmal) throw new Error("Die neuen Passwörter sind verschieden.");
+    await ask("/api/passwort", { alt, neu }, true);
+    await open();
+    say("Das Passwort ist geändert.");
+  });
+});
+
 async function start() {
   app = await ask("/api/app");
+  $("konto").hidden = !app.nutzer;
+  $("nutzer").textContent = app.nutzer ?? "";
+  $("laden").hidden = !app.laden;
   document.title = app.name;
   $("projekt").textContent = app.name;
   const lines = [];
   if (app.letzter) lines.push(`Letzter Lauf: ${app.letzter[0]}, ${app.letzter[1]}`);
   if (app.naechster) lines.push(`Nächster Lauf: ${app.naechster}`);
+  if (app.sicherung) lines.push(app.sicherung[1] ? `Sicherung fehlgeschlagen: ${app.sicherung[1]}` : `Letzte Sicherung: ${app.sicherung[0]}`);
   $("lauf").textContent = lines.join("\n");
   $("lauf").title = app.letzter?.[2] ?? "";
   const links = (names, kind) => names.map((n) => el("li", {}, el("a", { href: address(kind, n), textContent: n })));
@@ -66,7 +125,7 @@ async function open() {
   }
   say("");
   $("titel").textContent = name ?? "Noch nichts da";
-  $("hinweis").textContent = name ? "" : "Das Modell hat weder Berichte noch Planungen.";
+  $("hinweis").textContent = name ? "" : "Es gibt keine Berichte oder Planungen, die du sehen darfst.";
   $("aktionen").replaceChildren();
   $("inhalt").replaceChildren();
   if (!name) return;
@@ -76,7 +135,7 @@ async function open() {
   } else {
     const planning = app.planungen.find((p) => p.name === name);
     if (!planning) throw new Error(`Die Planung '${name}' gibt es nicht.`);
-    const at = { name, version: version || planning.versionen[0], versions: planning.versionen };
+    const at = { name, version: version || planning.versionen[0], versions: planning.versionen, copy: planning.uebernehmen };
     const data = await ask("/api/planung", { name, version: at.version });
     if (mine === turn) showMask(at, data);
   }
@@ -137,7 +196,7 @@ function showMask(at, m) {
   const actions = [el("label", {}, "Version ", version)];
   actions.push(adder("Zeile hinzufügen", m.zeilen, (key) => mine.rows.push(key)));
   if (m.spalte) actions.push(adder("Spalte hinzufügen", [m.spalte], (key) => mine.columns.push(key[0])));
-  if (empty && m.gesamt[0]) {
+  if (at.copy && empty && m.gesamt[0]) {
     const copy = el("button", { type: "button", textContent: "Ist-Werte übernehmen" });
     copy.addEventListener("click", () => attempt(async () => {
       copy.disabled = true;
