@@ -5,7 +5,7 @@
 mod protocol;
 mod running;
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
+use jssdb_execution::{Backend, Gate, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{MAX_TEXT_BYTES, ValidatedPlan, validate};
 use jssdb_storage::Database;
 use jssdb_types::{Cancel, Error};
@@ -28,6 +28,9 @@ pub struct Options {
     pub max_request_bytes: usize,
     /// Further connections are answered with `ERROR busy` and closed.
     pub max_connections: usize,
+    /// Queries executed at once, at least one. Others wait in order of arrival, and the
+    /// wait counts towards `query_timeout`.
+    pub max_running: usize,
     /// Time in which a whole request must arrive, counted from the previous
     /// response. It therefore also limits how long a connection may be idle.
     pub read_timeout: Duration,
@@ -46,6 +49,7 @@ impl Default for Options {
         Options {
             max_request_bytes: MAX_TEXT_BYTES,
             max_connections: 32,
+            max_running: 8,
             read_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
             query_timeout: Some(Duration::from_secs(300)),
@@ -59,17 +63,22 @@ impl Default for Options {
 /// Start serving in background threads. Fails unless `listener` is bound to a
 /// loopback address.
 pub fn serve(listener: TcpListener, db: Arc<Database>, options: Options) -> io::Result<ServerHandle> {
-    let run = move |p: &ValidatedPlan, db: &Database, cancel: &Cancel| {
-        execute_with(p, db, options.backend, options.limits, cancel)
+    let run = move |p: &ValidatedPlan, db: &Database, running: usize, cancel: &Cancel| {
+        let backend = match options.backend {
+            Backend::Vectorized(v) => Backend::Vectorized(v.split(running)),
+            b => b,
+        };
+        execute_with(p, db, backend, options.limits, cancel)
     };
     serve_with(listener, db, options, Box::new(run))
 }
 
-/// Executes a plan, from several threads at once. It should return an error soon after
+/// Executes a plan, from several threads at once. The number tells how many queries are
+/// running, this one included, so that they can share the processor. It should return an error soon after
 /// the token fires. One that ignores the token still works, but then neither the time
 /// limit nor a shutdown nor a client that leaves can stop a query.
 pub type Runner =
-    Box<dyn Fn(&ValidatedPlan, &Database, &Cancel) -> jssdb_types::Result<QueryResult> + Send + Sync>;
+    Box<dyn Fn(&ValidatedPlan, &Database, usize, &Cancel) -> jssdb_types::Result<QueryResult> + Send + Sync>;
 
 /// Like `serve`, but `run` executes the queries; `backend` and `limits` are ignored.
 pub fn serve_with(
@@ -89,6 +98,7 @@ pub fn serve_with(
         options,
         stopping: AtomicBool::new(false),
         running: Running::default(),
+        gate: Gate::new(options.max_running),
         connections: Mutex::new(0),
         closed: Condvar::new(),
     });
@@ -148,8 +158,9 @@ struct Shared {
     run: Runner,
     options: Options,
     stopping: AtomicBool,
-    /// The queries being executed.
+    /// The queries being executed or waiting for it.
     running: Running,
+    gate: Gate,
     /// Number of open connections.
     connections: Mutex<usize>,
     /// Signalled whenever a connection ends.
@@ -308,7 +319,11 @@ fn answer(shared: &Shared, socket: &Arc<TcpStream>, language: Language, text: &[
         Language::Jqir => (jssdb_jqir::parse(text).map_err(bad_plan)?, None),
     };
     let plan = validate(plan, db).map_err(bad_plan)?;
-    let mut r = (shared.run)(&plan, db, &limited).map_err(|e| match e {
+    let run = || {
+        let pass = shared.gate.enter(&limited)?;
+        (shared.run)(&plan, db, pass.running, &limited)
+    };
+    let mut r = run().map_err(|e| match e {
         Error::DeadlineExceeded => Failure::new("timeout", e.to_string()),
         Error::Cancelled if shared.stopping() => Failure::new("shutdown", "the server is shutting down"),
         Error::Cancelled => Failure::new("cancelled", "the client closed its side of the connection"),

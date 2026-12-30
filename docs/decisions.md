@@ -93,6 +93,12 @@ probes, the join fell from 72 to 23 ms on one thread and from 20 to 5.4 ms on 16
 **Kept: probing the hash index in rounds.** Checking one row after the other, with a branch on each
 hit, took about 1.5 times as long on one thread (rough timing).
 
+**Kept: at most 8 queries at once, splitting the threads.** With 32 clients the throughput rises
+from 59 to 340 queries/s at 10M rows. Splitting matters more than the limit: 4 at once with all
+threads each reach only 151. A query keeps its first share, since taking threads away from a running one
+would need more coordination. The learner treats each share as a query of its own, because the fastest
+backend may depend on it.
+
 **Rejected: other batch sizes.** 1024, 2048 and 4096 rows made no difference.
 
 **Reverted: `as_chunks` in the AVX2 kernels.** Suggested by the linter, it made `sum_int` 40% and

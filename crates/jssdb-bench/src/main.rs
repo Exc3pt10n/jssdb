@@ -4,10 +4,10 @@
 //! jssdb-bench [--engine TELEMETRY] [--clients N,N] [--plain] [--only NAME,NAME] [--rows N] [--reps N] [--threads N] [--batch N] [--cluster COLUMN] [--duckdb EXE] [--data DIR] [--out FILE] [--against FILE [--tolerance PERCENT]]
 #![forbid(unsafe_code)]
 
-use jssdb_execution::{BATCH, Backend, Limits, QueryResult, VectorOptions, execute};
+use jssdb_execution::{BATCH, Backend, Gate, Limits, QueryResult, VectorOptions, execute};
 use jssdb_jqir::{build::*, *};
 use jssdb_storage::{Column, Database, Table};
-use jssdb_types::{DataType, Field, Result, Schema, Value};
+use jssdb_types::{Cancel, DataType, Field, Result, Schema, Value};
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::io::Write as _;
@@ -151,15 +151,21 @@ fn measure(text: &str, db: &Database, b: Backend, reps: usize) -> Result<(Vec<f6
 }
 
 /// Clients that each run the whole query mix `passes` times, starting at
-/// different queries. Every result is checked. `None` if a query failed.
-fn concurrent(db: &Database, plans: &[(ValidatedPlan, QueryResult)], clients: usize, passes: usize, options: VectorOptions, limits: Limits) -> Option<(f64, Vec<f64>)> {
+/// different queries. Every result is checked. At most `running` queries run
+/// at once and, with `share`, split the threads. `None` if a query failed.
+fn concurrent(db: &Database, plans: &[(ValidatedPlan, QueryResult)], clients: usize, (running, share): (usize, bool), passes: usize, options: VectorOptions, limits: Limits) -> Option<(f64, Vec<f64>)> {
     let start = Instant::now();
+    let (gate, live) = (&Gate::new(running), &Cancel::new());
     let client = |c: usize| -> Option<Vec<f64>> {
         let mut latency = Vec::new();
         for i in 0..passes * plans.len() {
             let (plan, want) = &plans[(i + c) % plans.len()];
             let t = Instant::now();
+            // Waiting counts, as it does for a client of the server.
+            let pass = gate.enter(live).ok()?;
+            let options = if share { options.split(pass.running) } else { options };
             let got = execute(plan, db, Backend::Vectorized(options), limits).ok()?;
+            drop(pass);
             latency.push(t.elapsed().as_secs_f64() * 1e3);
             assert!(want.same_as(&got), "concurrency changed a result");
         }
@@ -184,17 +190,22 @@ fn concurrency_report(db: &Database, qs: &[Query], counts: &str, threads: usize,
         plans.push((plan, want));
     }
     let mut lines = Vec::new();
-    println!("\n{:<9}{:>9}{:>12}{:>10}{:>10}", "clients", "threads", "queries/s", "median", "p95");
+    println!("\n{:<9}{:>9}{:>9}{:>7}{:>12}{:>10}{:>10}", "clients", "threads", "running", "split", "queries/s", "median", "p95");
     for clients in counts.split(',') {
         let clients: usize = clients.parse()?;
-        let mut shares = vec![threads, (threads / clients.max(1)).max(1)];
-        shares.dedup();
-        for share in shares {
-            let (rate, mut latency) = concurrent(db, &plans, clients, passes, options.with_threads(share), Limits::default()).ok_or("a query failed")?;
+        // All at once with all or their share of the threads, then taking turns.
+        let mut ways = vec![(threads, clients, false), ((threads / clients.max(1)).max(1), clients, false)];
+        if clients > 4 {
+            ways.push((threads, 4, false));
+        }
+        ways.extend([4, 8, 16, 32].into_iter().filter(|n| *n <= clients).map(|n| (threads, n, true)));
+        ways.dedup();
+        for (share, running, split) in ways {
+            let (rate, mut latency) = concurrent(db, &plans, clients, (running, split), passes, options.with_threads(share), Limits::default()).ok_or("a query failed")?;
             latency.insert(0, 0.0);
             let s = stats(&latency);
-            println!("{clients:<9}{share:>9}{rate:>12.1}{:>10.3}{:>10.3}", s.median, s.p95);
-            lines.push(format!("{{\"clients\":{clients},\"threads_each\":{share},\"queries_per_second\":{rate:.2},\"median_ms\":{:.4},\"p95_ms\":{:.4}}}", s.median, s.p95));
+            println!("{clients:<9}{share:>9}{running:>9}{split:>7}{rate:>12.1}{:>10.3}{:>10.3}", s.median, s.p95);
+            lines.push(format!("{{\"clients\":{clients},\"threads_each\":{share},\"running\":{running},\"split\":{split},\"queries_per_second\":{rate:.2},\"median_ms\":{:.4},\"p95_ms\":{:.4}}}", s.median, s.p95));
         }
     }
     // Same grouping with shrinking row budgets.
@@ -203,7 +214,7 @@ fn concurrency_report(db: &Database, qs: &[Query], counts: &str, threads: usize,
     if let Some(i) = qs.iter().position(|q| q.name == "group_many") {
         for budget in [50_000_000, 8_000_000, 4_000_000, 2_500_000, 1_000_000] {
             let limits = Limits { max_materialized_rows: budget };
-            let ms = concurrent(db, &plans[i..=i], 1, passes.max(3), options, limits).map(|r| {
+            let ms = concurrent(db, &plans[i..=i], 1, (1, false), passes.max(3), options, limits).map(|r| {
                 let mut l = r.1;
                 l.insert(0, 0.0);
                 stats(&l).median

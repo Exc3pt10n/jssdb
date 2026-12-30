@@ -66,6 +66,10 @@ impl VectorOptions {
     pub fn with_threads(self, threads: usize) -> Self {
         VectorOptions { threads: threads.max(1), ..self }
     }
+    /// The share of the threads for one of `running` queries, at least one thread.
+    pub fn split(self, running: usize) -> Self {
+        self.with_threads(self.threads / running.max(1))
+    }
     /// Rounded up to a multiple of 64 and capped at 2^20.
     pub fn with_batch(self, rows: usize) -> Self {
         VectorOptions { batch: rows.clamp(1, 1 << 20).next_multiple_of(64), ..self }

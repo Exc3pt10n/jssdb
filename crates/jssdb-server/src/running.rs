@@ -1,5 +1,5 @@
-//! The queries being executed, and what stops them: their client leaving, or the
-//! server shutting down.
+//! The queries being executed or waiting for it, and what stops them: their client
+//! leaving, or the server shutting down.
 
 use jssdb_types::Cancel;
 use std::io::{self, ErrorKind};

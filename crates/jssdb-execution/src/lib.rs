@@ -2,11 +2,13 @@
 //! agree with the reference interpreter on results and on error class.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod gate;
 mod kernels;
 mod reference;
 mod vectorized;
 mod workers;
 
+pub use gate::{Gate, Pass};
 pub use vectorized::{BATCH, SimdLevel, VectorOptions};
 pub use workers::spread;
 

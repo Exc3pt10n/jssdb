@@ -266,7 +266,7 @@ const ENDLESS: &str = "SELECT count(*) FROM big a JOIN big b ON a.k = b.k JOIN b
 /// A server that tells when it starts to execute a query and how that ended.
 fn observed(options: Options) -> (ServerHandle, mpsc::Receiver<Option<Error>>) {
     let (tx, rx) = mpsc::channel();
-    let run: jssdb_server::Runner = Box::new(move |p, db, cancel| {
+    let run: jssdb_server::Runner = Box::new(move |p, db, _, cancel| {
         let _ = tx.send(None);
         let r = execute_with(p, db, Backend::Vectorized(Default::default()), Limits::default(), cancel);
         let _ = tx.send(r.as_ref().err().cloned());
@@ -309,7 +309,7 @@ fn a_query_whose_client_left_is_stopped() {
 #[test]
 fn input_that_waits_is_neither_a_disconnect_nor_lost() {
     // Queries that take longer than a client that seems to have left is given.
-    let run: jssdb_server::Runner = Box::new(|p, db, cancel| {
+    let run: jssdb_server::Runner = Box::new(|p, db, _, cancel| {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(3) {
             cancel.check()?;
@@ -369,4 +369,51 @@ fn only_loopback_is_served() {
         let s = serve(l, database(), Options::default()).unwrap();
         assert_eq!(Client::new(&s).sql(PING), PONG);
     }
+}
+
+#[test]
+fn a_query_waits_for_its_turn_and_can_be_stopped_while_it_waits() {
+    let (s, events) = observed(Options { max_running: 1, query_timeout: None, ..Options::default() });
+    let endless = format!("SQL {}\n{ENDLESS}", ENDLESS.len());
+    let mut first = Client::new(&s);
+    first.send(endless.as_bytes());
+    assert_eq!(events.recv_timeout(SOON).unwrap(), None);
+    // The first of these two gives up, the other gets its turn after the endless query.
+    let mut quits = Client::new(&s);
+    quits.send(format!("SQL {}\n{PING}", PING.len()).as_bytes());
+    quits.0.get_ref().shutdown(Shutdown::Write).unwrap();
+    let mut waits = Client::new(&s);
+    waits.send(format!("SQL {}\n{PING}", PING.len()).as_bytes());
+    assert_eq!(quits.receive(), ["ERROR cancelled the client closed its side of the connection"]);
+    assert!(events.try_recv().is_err(), "a second query started");
+    drop(first);
+    assert_eq!(events.recv_timeout(SOON).unwrap(), Some(Error::Cancelled));
+    assert_eq!(waits.receive(), PONG);
+}
+
+#[test]
+fn waiting_counts_towards_the_time_limit_and_ends_with_the_server() {
+    let limit = Some(Duration::from_millis(300));
+    let s = start(Options { max_running: 1, query_timeout: limit, ..Options::default() });
+    let endless = format!("SQL {}\n{ENDLESS}", ENDLESS.len());
+    let mut clients: Vec<_> = (0..4).map(|_| Client::new(&s)).collect();
+    clients.iter_mut().for_each(|c| c.send(endless.as_bytes()));
+    for c in &mut clients {
+        assert_eq!(c.receive(), ["ERROR timeout the query exceeded its time limit"]);
+    }
+    let (s, events) = observed(Options { max_running: 1, query_timeout: None, ..Options::default() });
+    let mut clients: Vec<_> = (0..4).map(|_| Client::new(&s)).collect();
+    clients.iter_mut().for_each(|c| c.send(endless.as_bytes()));
+    assert_eq!(events.recv_timeout(SOON).unwrap(), None);
+    s.shutdown();
+    // A request that had not been read yet is dropped without an answer.
+    let mut told = 0;
+    for c in &mut clients {
+        let mut line = String::new();
+        if c.0.read_line(&mut line).is_ok_and(|n| n > 0) {
+            assert_eq!(line, "ERROR shutdown the server is shutting down\n");
+            told += 1;
+        }
+    }
+    assert!(told >= 1);
 }

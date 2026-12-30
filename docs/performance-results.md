@@ -168,8 +168,28 @@ thread saves more than that.
 | 16 | 16 | 120 | 22 | 945 |
 | 16 | 1 | 218 | 24 | 570 |
 
-Throughput peaks at 4 to 8 clients. With 16, giving each all threads halves it. There is no
-admission control that would prevent this.
+Throughput peaks at 4 to 8 clients. With 16, giving each all threads halves it.
+
+The server therefore limits [how many queries run at once](server.md#many-clients-at-once) and splits
+the threads between them. `admission-clients-1m.json` and `admission-clients-10m.json`, on all cores with
+24 threads, the default there, in queries/s and p95 in ms including the wait:
+
+| Clients | Queries at once | Threads each | 1M rows | p95 | 10M rows | p95 |
+|--:|--:|---|--:|--:|--:|--:|
+| 16 | 16 | 24 | 1,892 | 43 | 121 | 843 |
+| 16 | 4 | 24 | 2,206 | 12 | 172 | 201 |
+| 16 | 4 | split | 3,228 | 8.4 | 370 | 81 |
+| **16** | **8** | **split** | **4,538** | **9.0** | **356** | **150** |
+| 16 | 16 | split | 5,072 | 9.6 | 235 | 497 |
+| 32 | 32 | 24 | 1,517 | 115 | 59 | 3,965 |
+| 32 | 4 | split | 2,925 | 16 | 331 | 140 |
+| **32** | **8** | **split** | **4,198** | **13** | **340** | **205** |
+| 32 | 32 | split | 5,543 | 24 | 246 | 977 |
+
+With the default of 8, 16 clients get 2.4 to 2.9 times the throughput and 32 get 2.8 to 5.8 times.
+Small tables would gain a little more from no limit, large ones from a lower one. With 16 threads
+confined to the performance cores the gain at 10M rows is small: 331 against 297 to 314. All of this was measured
+inside one process with the server's gate, without the network. The automatic backend choice was not measured.
 
 `group_many` (2M groups) takes 72 ms with the default budget of 50M rows, 148 ms at 4M, 170 ms at
 2.5M, and is refused at 1M.

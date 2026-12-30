@@ -14,12 +14,11 @@
 | 9 System optimization | Partly: concurrency and row budgets measured. NUMA does not apply to the one-socket machine |
 
 The [sprint of January 2027](sprints/2027-01.md) brought parallel joins and sorts, cancellation and opening
-databases with damaged tables.
+databases with damaged tables. Since then the server limits how many queries run at once.
 
 ## Next, by measured need
 
-1. **Admission control.** 16 clients with 16 threads each cut the throughput to little more than a third of its peak.
-2. **Memory budget in bytes** instead of rows.
-3. **Joint choice of layout and kernel**, the original question. Compare it with choosing each
+1. **Memory budget in bytes** instead of rows.
+2. **Joint choice of layout and kernel**, the original question. Compare it with choosing each
    separately on one workload. Reject if the joint choice gains less than its search costs.
-4. **Standard benchmarks.** TPC-H and ClickBench need dates, decimals and more SQL.
+3. **Standard benchmarks.** TPC-H and ClickBench need dates, decimals and more SQL.

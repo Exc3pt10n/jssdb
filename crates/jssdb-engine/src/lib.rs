@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug)]
 pub struct EngineOptions {
     pub vectorized: VectorOptions,
-    /// Worker threads of both CPU backends.
+    /// Worker threads of both CPU backends, for all queries that run at once.
     pub threads: usize,
     pub limits: Limits,
     pub jit: bool,
@@ -182,18 +182,34 @@ impl Engine {
         db: &Database,
         cancel: &Cancel,
     ) -> Result<(QueryResult, Trace)> {
+        self.execute_beside(1, plan, db, cancel)
+    }
+
+    /// Like `execute_with`, for one of `running` queries that share the threads.
+    pub fn execute_beside(
+        &self,
+        running: usize,
+        plan: &ValidatedPlan,
+        db: &Database,
+        cancel: &Cancel,
+    ) -> Result<(QueryResult, Trace)> {
+        let threads = (self.options.threads / running.max(1)).max(1);
         cancel.check()?;
         let mut explored = false;
         let (better, e, on_gpu) = self.prepare(plan, db);
         let split = Split::new(&better, db);
+        // What is fastest with all threads need not be so with a few. So each number of
+        // threads that makes a difference learns for itself.
+        let lost = usable(self.options.threads, &e).saturating_sub(usable(threads, &e));
+        let key = e.fingerprint ^ lost as u64;
         loop {
             let decision = {
                 let a = &mut *self.adaptive();
-                let mut candidates = self.candidates(a, &e, &on_gpu, split.is_some());
+                let mut candidates = self.candidates(a, &e, &on_gpu, split.is_some(), threads);
                 candidates.retain(|c| !a.refused.contains(&(e.fingerprint, c.backend.kind())));
                 let choice = match explored {
-                    false => a.learner.decide(e.fingerprint, &candidates),
-                    true => a.learner.decide_again(e.fingerprint, &candidates),
+                    false => a.learner.decide(key, &candidates),
+                    true => a.learner.decide_again(key, &candidates),
                 };
                 choice.expect("one backend runs everything")
             };
@@ -201,7 +217,7 @@ impl Engine {
             let limit = decision.time_limit();
             let start = Instant::now();
             let limited = limit.map_or_else(|| cancel.clone(), |l| cancel.with_timeout(l));
-            let attempt = self.attempt(backend, &better, split.as_ref(), db, &limited);
+            let attempt = self.attempt(backend, &better, split.as_ref(), db, threads, &limited);
             let elapsed = start.elapsed();
             let a = &mut *self.adaptive();
             match attempt {
@@ -227,7 +243,7 @@ impl Engine {
                 // side. The plan as written must not fail because of that.
                 Err(Error::ResourceLimit(_)) if print(better.plan()) != print(plan.plan()) => {
                     a.learner.observe(decision, Outcome::Discarded { elapsed });
-                    let result = execute_with(plan, db, self.vectorized(), self.options.limits, cancel)?;
+                    let result = execute_with(plan, db, self.vectorized(threads), self.options.limits, cancel)?;
                     let execute = start.elapsed();
                     let trace = Trace {
                         backend, choice, estimated_rows: e.rows, one_time: Duration::ZERO, execute,
@@ -264,11 +280,11 @@ impl Engine {
         cancel.check()?;
         let (better, e, on_gpu) = self.prepare(plan, db);
         let split = Split::new(&better, db);
-        let backend = self.id(kind, &e);
+        let backend = self.id(kind, &e, self.options.threads);
         if kind != BackendKind::Vectorized && split.is_none() {
             return Ok(None);
         }
-        Ok(match self.attempt(backend, &better, split.as_ref(), db, cancel)? {
+        Ok(match self.attempt(backend, &better, split.as_ref(), db, self.options.threads, cancel)? {
             Attempt::Refused => None,
             Attempt::Done { result, one_time, execute } => {
                 let rows = result.rows.len() as u64;
@@ -284,7 +300,7 @@ impl Engine {
     pub fn predictions(&self, plan: &ValidatedPlan, db: &Database) -> Vec<Candidate> {
         let (better, e, on_gpu) = self.prepare(plan, db);
         let split = Split::new(&better, db);
-        self.candidates(&self.adaptive(), &e, &on_gpu, split.is_some())
+        self.candidates(&self.adaptive(), &e, &on_gpu, split.is_some(), self.options.threads)
     }
 
     /// The rewritten plan, its estimate, and the same for the GPU, which reads every
@@ -300,14 +316,12 @@ impl Engine {
         (better, e, on_gpu)
     }
 
-    fn vectorized(&self) -> Backend {
-        Backend::Vectorized(self.options.vectorized.with_threads(self.options.threads))
+    fn vectorized(&self, threads: usize) -> Backend {
+        Backend::Vectorized(self.options.vectorized.with_threads(threads))
     }
 
-    /// Workers take pieces of 65,536 rows, so small inputs do not occupy all threads.
-    fn id(&self, kind: BackendKind, e: &Estimate) -> BackendId {
-        let pieces = (e.features.rows_scanned / 65_536.0).ceil().max(1.0);
-        let threads = (self.options.threads as f64).min(pieces) as u16;
+    fn id(&self, kind: BackendKind, e: &Estimate, threads: usize) -> BackendId {
+        let threads = usable(threads, e) as u16;
         match kind {
             BackendKind::Vectorized => BackendId::Vectorized { threads },
             BackendKind::Jit => BackendId::Jit { threads },
@@ -315,12 +329,12 @@ impl Engine {
         }
     }
 
-    fn candidates(&self, a: &Adaptive, e: &Estimate, on_gpu: &Estimate, compilable: bool) -> Vec<Candidate> {
+    fn candidates(&self, a: &Adaptive, e: &Estimate, on_gpu: &Estimate, compilable: bool, threads: usize) -> Vec<Candidate> {
         let mut out = Vec::new();
         let mut add = |kind| {
             let cold = kind != BackendKind::Vectorized && !a.warm.contains(&(e.fingerprint, kind));
             let e = if kind == BackendKind::Gpu { on_gpu } else { e };
-            let mut c = Candidate::new(a.models.current(), &e.features, self.id(kind, e), cold);
+            let mut c = Candidate::new(a.models.current(), &e.features, self.id(kind, e, threads), cold);
             if kind == BackendKind::Gpu && cold {
                 c.one_time += e.features.bytes_scanned * TRANSFER_NS_PER_BYTE;
             }
@@ -342,15 +356,16 @@ impl Engine {
         plan: &ValidatedPlan,
         split: Option<&Split>,
         db: &Database,
+        threads: usize,
         cancel: &Cancel,
     ) -> Result<Attempt> {
         let start = Instant::now();
         let (result, one_time) = match (b, split) {
             (BackendId::Vectorized { .. }, _) | (_, None) => {
-                (execute_with(plan, db, self.vectorized(), self.options.limits, cancel)?, Duration::ZERO)
+                (execute_with(plan, db, self.vectorized(threads), self.options.limits, cancel)?, Duration::ZERO)
             }
             (BackendId::Jit { .. }, Some(s)) => {
-                let o = JitOptions { threads: self.options.threads };
+                let o = JitOptions { threads };
                 match self.jit.execute_with(&s.aggregate, db, o, cancel)? {
                     JitOutcome::Executed(r, stats) => (self.finish(s, r, cancel)?, stats.compile_time),
                     JitOutcome::Unsupported(_) => return Ok(Attempt::Refused),
@@ -383,6 +398,12 @@ impl Engine {
         let alone = Backend::Vectorized(self.options.vectorized.with_threads(1));
         execute_with(&plan, &db, alone, self.options.limits, cancel)
     }
+}
+
+/// Workers take pieces of 65,536 rows, so small inputs do not occupy all threads.
+fn usable(threads: usize, e: &Estimate) -> usize {
+    let pieces = (e.features.rows_scanned / 65_536.0).ceil().max(1.0);
+    (threads as f64).min(pieces) as usize
 }
 
 fn remember(set: &mut HashSet<(u64, BackendKind)>, entry: (u64, BackendKind)) {
@@ -475,7 +496,7 @@ mod tests {
         let mut a = engine.adaptive();
         // Without a one-time cost the limit depends on `measured` alone.
         a.warm.insert((estimate.fingerprint, BackendKind::Jit));
-        let c = engine.candidates(&a, &estimate, &on_gpu, true);
+        let c = engine.candidates(&a, &estimate, &on_gpu, true, 1);
         for _ in 0..3 {
             let d = a.learner.decide(estimate.fingerprint, &c).unwrap();
             assert_eq!((d.backend().kind(), d.choice()), (USUAL, Choice::Baseline));
