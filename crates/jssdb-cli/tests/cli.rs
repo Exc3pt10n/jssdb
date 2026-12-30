@@ -549,3 +549,119 @@ fn a_query_that_needs_too_much_memory_is_stopped() {
         assert!(run(b, "200").unwrap().starts_with("a:i64\n199999\n"));
     }
 }
+
+/// Files written by DuckDB, whose program `JSSDB_DUCKDB` names, compared with what it reads from them itself.
+#[test]
+fn parquet_files_load_like_in_duckdb() {
+    let Ok(exe) = std::env::var("JSSDB_DUCKDB") else {
+        println!("skipped: JSSDB_DUCKDB is not set");
+        return;
+    };
+    let dir = fresh("parquet");
+    let duckdb = |sql: &str| {
+        let args = ["-no-agent", "-batch", "-bail", "-noheader", "-list", "-separator", "\t", "-nullvalue", "NULL", "-c", sql];
+        let out = Command::new(&exe).args(args).current_dir(&dir).output().unwrap();
+        assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().replace('\r', "")
+    };
+    // Every eighth value is NULL, each time in other rows.
+    let columns = [
+        ("b", "i % 3 = 0"),
+        ("i8", "(i % 256 - 128)::tinyint"),
+        ("u8", "(i % 256)::utinyint"),
+        ("i16", "(i * 6 - 30_000)::smallint"),
+        ("u16", "(i * 6)::usmallint"),
+        ("i32", "(i * 214_000 - 2_000_000_000)::integer"),
+        ("u32", "(i * 429_000)::uinteger"),
+        ("i64", "(hash(i) >> 1)::bigint - 4_611_686_018_427_387_904"),
+        ("u64", "(i * 1_000_000_007)::ubigint"),
+        ("f32", "(i / 7)::float"),
+        ("f64", "CASE i % 50 WHEN 0 THEN 'nan' WHEN 1 THEN 'inf' WHEN 2 THEN '-0' ELSE i / 7 END::double"),
+        ("d", "DATE '0001-01-01' + (i * 365)::integer"),
+        ("ts", "TIMESTAMP '1900-01-01' + to_microseconds(i * 123_456_789_012)"),
+        ("ts_s", "(TIMESTAMP '1900-01-01' + to_seconds(i * 12_345))::timestamp_s"),
+        ("ts_ms", "(TIMESTAMP '1900-01-01' + to_milliseconds(i * 12_345_678))::timestamp_ms"),
+        ("ts_ns", "(TIMESTAMP '1900-01-01' + to_microseconds(i * 12_345_678))::timestamp_ns"),
+        ("dec4", "(i / 100 - 40)::decimal(4,2)"),
+        ("dec9", "(i / 7)::decimal(9,3)"),
+        ("dec18", "(i * 1_000_000_007_123 / 7)::decimal(18,1)"),
+        ("e", "(['red', 'green', 'blue'])[i % 3 + 1]::enum('red', 'green', 'blue')"),
+        ("few", "'Größe ' || i % 10"),
+        ("many", "repeat(md5(i::varchar), (i % 4)::integer)"),
+        // Like the file of ClickBench: text, dates and times that are not called that.
+        ("raw", "encode('日本' || i % 100)"),
+        ("days", "(15_000 + i % 1000)::usmallint"),
+        ("secs", "1_373_000_000 + i * 60"),
+        ("tz", "make_timestamptz(1_373_000_000_000_000 + i * 1_000_001)"),
+    ];
+    let list = |f: &dyn Fn(&str, &str) -> String| columns.iter().map(|(n, e)| f(n, e)).collect::<Vec<_>>().join(", ");
+    let null = |n: &str| n.bytes().map(usize::from).sum::<usize>() % 8;
+    let made = list(&|n, e| format!("CASE WHEN i % 8 <> {} THEN {e} END AS {n}", null(n)));
+    let read = list(&|n, _| match n {
+        "raw" => "decode(raw)".into(),
+        "days" => "DATE '1970-01-01' + days::integer".into(),
+        "secs" => "make_timestamp(secs * 1_000_000)".into(),
+        "tz" => "tz AT TIME ZONE 'UTC'".into(),
+        _ => n.into(),
+    });
+    let forms = [
+        "COMPRESSION snappy",
+        "COMPRESSION zstd, ROW_GROUP_SIZE 2048, PARQUET_VERSION v2",
+        "COMPRESSION gzip, ROW_GROUP_SIZE 2048",
+        "COMPRESSION lz4_raw, PARQUET_VERSION v2",
+        "COMPRESSION uncompressed",
+    ];
+    for form in forms {
+        // In files of version 2, DuckDB may start a page with an unsigned number above the i32
+        // range in a way that the decoder refuses. See docs/known-limitations.md.
+        let made = if form.contains("v2") { made.replace("i * 429_000", "i * 214_000") } else { made.clone() };
+        duckdb(&format!(
+            "CREATE TABLE t AS SELECT i, {made} FROM range(10_000) r(i); COPY t TO 't.parquet' (FORMAT parquet, {form})"
+        ));
+        let want = duckdb(&format!("SELECT i, {read} FROM 't.parquet' ORDER BY i"));
+        let table = format!("t={}", dir.join("t.parquet").to_str().unwrap());
+        let got = jssdb(&[
+            "sql", "SELECT * FROM t ORDER BY i", "--table", &table, "--as", "raw=utf8", "--as", "days=date",
+            "--as", "secs=timestamp_s", "--as", "tz=timestamp",
+        ]);
+        let got = got.unwrap();
+        let (header, got) = got.split_once('\n').unwrap();
+        let (names, types): (Vec<_>, Vec<_>) = header.split('\t').map(|h| h.split_once(':').unwrap()).unzip();
+        assert_eq!((got.lines().count(), want.lines().count()), (10_000, 10_000), "{form}");
+        for (g, w) in got.lines().zip(want.lines()) {
+            let (g, w): (Vec<_>, Vec<_>) = (g.split('\t').collect(), w.split('\t').collect());
+            assert_eq!((g.len(), w.len()), (columns.len() + 1, columns.len() + 1), "{g:?} {w:?}");
+            let row = g[0];
+            for (c, (g, w)) in g.iter().zip(&w).enumerate() {
+                let bits = |s: &str| s.parse::<f64>().unwrap().to_bits();
+                let f32_bits = |s: &str| (s.parse::<f64>().unwrap() as f32).to_bits();
+                let same = g == w
+                    || *g != "NULL" && *w != "NULL" && match names[c] {
+                        "f32" => f32_bits(g) == f32_bits(w),
+                        _ => types[c] == "f64" && bits(g) == bits(w),
+                    };
+                assert!(same, "{form}, row {}, {}: {g} instead of {w}", row, names[c]);
+            }
+        }
+    }
+    // What is refused is named, and import takes the same options.
+    let (file, data) = (dir.join("t.parquet"), dir.join("db"));
+    let (file, data) = (file.to_str().unwrap(), data.to_str().unwrap());
+    let e = jssdb(&["import", "t", file, "--data", data]).unwrap_err();
+    assert!(e.contains("raw: binary") && e.contains("tz: points in time") && e.contains("--as"), "{e}");
+    let import = |cmd| jssdb(&[cmd, "t", file, "--data", data, "--binary-as-utf8", "--without", "tz"]).unwrap();
+    assert_eq!((import("import"), import("append")), ("t: 10000 rows\n".into(), "t: 20000 rows\n".into()));
+}
+
+#[test]
+fn options_for_parquet_need_a_parquet_file() {
+    for option in [&["--without", "id"][..], &["--as", "id=date"], &["--binary-as-utf8"]] {
+        let e = jssdb(&[&["schema", "--table", ORDERS], option].concat()).unwrap_err();
+        assert!(e.contains("Parquet files only"), "{e}");
+    }
+    assert!(jssdb(&["schema", "--table", ORDERS, "--as", "id=uuid"]).unwrap_err().contains("'uuid'"));
+    let file = fresh("cut").join("t.PARQUET");
+    std::fs::write(&file, "id:i64\n1\n").unwrap();
+    let e = jssdb(&["schema", "--table", &format!("t={}", file.to_str().unwrap())]).unwrap_err();
+    assert!(e.contains("not a parquet file"), "{e}");
+}

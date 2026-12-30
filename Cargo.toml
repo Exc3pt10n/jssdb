@@ -18,6 +18,7 @@ jssdb-hardware = { path = "crates/jssdb-hardware" }
 jssdb-sql = { path = "crates/jssdb-sql" }
 jssdb-server = { path = "crates/jssdb-server" }
 jssdb-persist = { path = "crates/jssdb-persist" }
+jssdb-parquet = { path = "crates/jssdb-parquet" }
 jssdb-optimizer = { path = "crates/jssdb-optimizer" }
 jssdb-jit = { path = "crates/jssdb-jit" }
 jssdb-gpu = { path = "crates/jssdb-gpu" }

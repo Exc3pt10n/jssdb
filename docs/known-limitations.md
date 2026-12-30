@@ -8,8 +8,11 @@
   [rewrites the table in memory](storage-design.md#removing-rows), about 0.1 s for 10M rows of four columns, and logs updated
   rows with all their columns. They suit occasional corrections, not many small changes.
 - In the server every write copies the table it changes, also an `INSERT` of one row: [40 ms](server.md#writing) for 10M rows.
-- `INSERT` holds all new rows in memory as single values before it stores them. For much data, `append` with a CSV file
-  is the better way.
+- `INSERT` holds all new rows in memory as single values before it stores them. For much data, `append` with a CSV
+  or Parquet file is the better way.
+- [Parquet files](storage-design.md#loading-parquet) are loaded, not queried in place. Nested values, times of day, UUIDs and
+  decimals with more than 18 digits are refused. So are some columns of unsigned 32-bit integers in files that DuckDB wrote with
+  `PARQUET_VERSION v2`, because the decoder does not accept how they are stored.
 
 **Durability**
 - Not ACID, and no ACID property is claimed: there are no transactions across operations or
@@ -40,7 +43,7 @@
   `Gate` themselves.
 - Threads are not pinned, and the operating system may put them on slow cores.
 - Top-N sorts and final results use boxed rows. Results without a sort are boxed on one thread.
-- While a CSV is loaded, its columns exist in parts that are then joined, so for a moment more memory is
+- While a CSV or Parquet file is loaded, its columns exist in parts that are then joined, so for a moment more memory is
   needed than for the finished table. A quote that is never closed makes the loader read the rest of
   the file into memory before it fails.
 
