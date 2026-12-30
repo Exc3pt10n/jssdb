@@ -635,6 +635,8 @@ fn shape_expr(e: &Expr) -> u64 {
         Expr::Text(f, _) => match f {
             TextFn::ByteLength => (11, false),
             TextFn::Like(_) => (12, false),
+            TextFn::Lower => (16, false),
+            TextFn::Upper => (17, false),
             TextFn::Replace(_) => (13, false),
             TextFn::Substring { .. } => (15, false),
         },

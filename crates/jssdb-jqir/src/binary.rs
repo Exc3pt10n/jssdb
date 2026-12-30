@@ -10,6 +10,9 @@ fn err<T>(m: &str) -> Result<T> {
     Err(Error::Parse(m.into()))
 }
 
+/// The tags of `DatePart::ALL`. The first three are older.
+const DATE_PARTS: [u8; DatePart::ALL.len()] = [11, 12, 13, 20, 21, 22, 23];
+
 pub fn encode(plan: &Plan) -> Vec<u8> {
     let mut w = Writer(MAGIC.to_vec());
     w.uint(u64::from(JQIR_VERSION));
@@ -171,13 +174,15 @@ impl Writer {
             Expr::Not(a) => op(4, &[a]),
             Expr::IsNull(a) => op(5, &[a]),
             Expr::ToF64(a) => op(6, &[a]),
-            Expr::DatePart(p, a) => op(11 + *p as u8, &[a]),
+            Expr::DatePart(p, a) => op(DATE_PARTS[*p as usize], &[a]),
             Expr::Arith(o, a, b) => op(16 + *o as u8, &[a, b]),
             Expr::Compare(o, a, b) => op(32 + *o as u8, &[a, b]),
             Expr::If(c, a, b) => op(7, &[c, a, b]),
             Expr::Text(f, a) => {
                 match f {
                     TextFn::ByteLength => self.0.push(8),
+                    TextFn::Lower => self.0.push(24),
+                    TextFn::Upper => self.0.push(25),
                     TextFn::Like(l) => {
                         self.0.push(9);
                         self.text(l.pattern());
@@ -370,6 +375,8 @@ impl Reader<'_> {
         }
         let function = match tag {
             8 => Some(TextFn::ByteLength),
+            24 => Some(TextFn::Lower),
+            25 => Some(TextFn::Upper),
             9 => Some(TextFn::like(&self.text()?)),
             10 => {
                 self.regexes += 1;
@@ -385,6 +392,9 @@ impl Reader<'_> {
             return Ok(Expr::Text(f, self.expr(depth + 1)?.into()));
         }
         let mut sub = || self.expr(depth + 1).map(Box::new);
+        if let Some(p) = DATE_PARTS.iter().position(|t| *t == tag) {
+            return Ok(Expr::DatePart(DatePart::ALL[p], sub()?));
+        }
         Ok(match tag {
             2 => Expr::And(sub()?, sub()?),
             3 => Expr::Or(sub()?, sub()?),
@@ -392,7 +402,6 @@ impl Reader<'_> {
             5 => Expr::IsNull(sub()?),
             6 => Expr::ToF64(sub()?),
             7 => Expr::If(sub()?, sub()?, sub()?),
-            11..=13 => Expr::DatePart(DatePart::ALL[tag as usize - 11], sub()?),
             16..=19 => Expr::Arith(ArithOp::ALL[tag as usize - 16], sub()?, sub()?),
             32..=37 => Expr::Compare(CmpOp::ALL[tag as usize - 32], sub()?, sub()?),
             _ => return err("unknown expression tag"),

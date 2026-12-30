@@ -148,6 +148,7 @@ impl Gen<'_> {
                 let (p, w) = [("a", "xy"), ("^(.)(.?)", "\\\\2\\1"), (" ?z$", "\\0\\0"), ("[^a-z]", ""), ("", "-")][self.r.below(5)];
                 format!("regexp_replace({}, '{p}', '{w}')", self.col(&["g"]))
             }
+            2 => format!("{}({})", self.r.pick(&["lower", "UPPER"]), self.col(&["g"])),
             _ => self.col(&["g"]),
         }
     }
@@ -160,7 +161,7 @@ impl Gen<'_> {
     }
     fn timestamp(&mut self) -> String {
         match self.r.below(4) {
-            0 | 1 => format!("date_trunc('{}', {})", self.r.pick(&["second", "minute", "HOUR", "day"]), self.col(&["ts"])),
+            0 | 1 => format!("date_trunc('{}', {})", self.r.pick(&["second", "minute", "HOUR", "day", "week", "month", "Quarter", "year"]), self.col(&["ts"])),
             2 => format!("CAST({} AS TIMESTAMP)", self.col(&["d"])),
             _ => self.col(&["ts"]),
         }
@@ -200,6 +201,7 @@ impl Gen<'_> {
             }
             2 => format!("{} {} '{}'", self.col(&["g"]), self.r.pick(&["=", "<", ">="]), self.r.pick(&["a", "b", ""])),
             3 => format!("{} {not}BETWEEN {} AND {}", self.number(1), self.number(0), self.number(1)),
+            4 if self.r.below(3) == 0 => format!("({}) IS {not}{}", self.bool(0), self.r.pick(&["TRUE", "FALSE"])),
             4 => format!("{} IS {not}NULL", self.col(&["n", "x", "g", "b", "d"])),
             5 => format!("{} {not}IN (1, {}, -2)", self.number(1), self.r.pick(&["3", "NULL", "5e-1", "0"])),
             11 => format!("NOT ({})", self.bool(depth - 1)),

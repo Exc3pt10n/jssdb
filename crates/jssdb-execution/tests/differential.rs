@@ -75,7 +75,7 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
             _ => { let u = r.pick(&TYPES); cmp(r.pick(CmpOp::ALL), expr(r, s, u, d), expr(r, s, u, d)) }
         },
         DataType::Float64 if r.chance(20) => to_f64(expr(r, s, DataType::Int64, d)),
-        DataType::Int64 if r.chance(10) => date_part(DatePart::ALL[r.below(3)], expr(r, s, DataType::Int64, d)),
+        DataType::Int64 if r.chance(10) => date_part(r.pick(DatePart::ALL), expr(r, s, DataType::Int64, d)),
         DataType::Int64 if r.chance(15) => text_fn(TextFn::ByteLength, expr(r, s, DataType::Utf8, d)),
         DataType::Int64 | DataType::Float64 => {
             let op = if t == DataType::Int64 && !r.chance(15) {
@@ -83,6 +83,7 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
             } else { r.pick(ArithOp::ALL) };
             arith(op, expr(r, s, t, d), expr(r, s, t, d))
         }
+        DataType::Utf8 if r.chance(8) => text_fn(if r.chance(50) { TextFn::Lower } else { TextFn::Upper }, expr(r, s, DataType::Utf8, d)),
         DataType::Utf8 if r.chance(8) => text_fn(TextFn::Substring { skip: r.below(3) as u64, take: r.pick(&[0, 1, 2, u64::MAX]) }, expr(r, s, DataType::Utf8, d)),
         DataType::Utf8 if r.chance(40) => {
             let (p, w) = r.pick(&[("a", "x"), ("^(.)b$", "\\1"), ("", "é"), ("[^a]+", "")]);

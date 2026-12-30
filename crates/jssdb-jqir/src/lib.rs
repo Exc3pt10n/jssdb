@@ -9,7 +9,7 @@ mod validate;
 
 pub use binary::{decode, encode};
 pub use text::{parse, print};
-pub use textfn::{Like, MAX_REGEXES, Replace, Slots, TextFn, substring};
+pub use textfn::{Like, MAX_REGEXES, Replace, Slots, TextFn, lower, substring, upper};
 pub use validate::{ValidatedPlan, expr_field, node_schema, node_width, validate};
 
 use jssdb_types::{DataType, Schema, Value};
@@ -153,16 +153,29 @@ named_enum!(
 );
 named_enum!(ArithOp { Add = "add", Sub = "sub", Mul = "mul", Div = "div" });
 named_enum!(CmpOp { Eq = "eq", Ne = "ne", Lt = "lt", Le = "le", Gt = "gt", Ge = "ge" });
-named_enum!(DatePart { Year = "year", Month = "month", Day = "day" });
+named_enum!(DatePart {
+    Year = "year",
+    Month = "month",
+    Day = "day",
+    /// These give a day again.
+    WeekStart = "week-start",
+    MonthStart = "month-start",
+    QuarterStart = "quarter-start",
+    YearStart = "year-start",
+});
 named_enum!(AggFunc { Count = "count", Sum = "sum", Min = "min", Max = "max" });
 
 impl DatePart {
     pub fn of(self, days: i64) -> i64 {
-        let (year, month, day) = jssdb_types::time::civil(days);
+        use jssdb_types::time::{civil, start_of_months, start_of_week};
         match self {
-            DatePart::Year => year,
-            DatePart::Month => month,
-            DatePart::Day => day,
+            DatePart::Year => civil(days).0,
+            DatePart::Month => civil(days).1,
+            DatePart::Day => civil(days).2,
+            DatePart::WeekStart => start_of_week(days),
+            DatePart::MonthStart => start_of_months(days, 1),
+            DatePart::QuarterStart => start_of_months(days, 3),
+            DatePart::YearStart => start_of_months(days, 12),
         }
     }
 }

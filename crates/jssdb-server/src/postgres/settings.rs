@@ -32,7 +32,7 @@ const WITHOUT_EFFECT: [(&str, &str); 14] = [
     ("work_mem", "4MB"),
 ];
 
-const FIXED: [(&str, &str); 14] = [
+const FIXED: [(&str, &str); 16] = [
     ("server_version_num", "150000"),
     ("server_encoding", "UTF8"),
     ("client_encoding", "UTF8"),
@@ -46,6 +46,9 @@ const FIXED: [(&str, &str); 14] = [
     ("max_identifier_length", "63"),
     // pgJDBC wants to know it to list foreign keys.
     ("max_index_keys", "32"),
+    // pgAdmin shows them for a database and a table.
+    ("default_tablespace", ""),
+    ("default_table_access_method", "heap"),
     ("lc_collate", "C"),
     ("lc_ctype", "C"),
 ];

@@ -46,6 +46,20 @@ pub fn civil(days: i64) -> (i64, i64, i64) {
     if m < 10 { (era * 400 + year, m + 3, d) } else { (era * 400 + year + 1, m - 9, d) }
 }
 
+/// The first day of the group of 1, 3 or 12 months that contains a day, counting from January.
+pub fn start_of_months(days: i64, group: i64) -> i64 {
+    let (y, m, d) = civil(days);
+    let whole: i64 = (m - (m - 1) % group..m).map(|m| month_length(y, m)).sum();
+    // It only wraps for numbers that are no dates.
+    days.wrapping_sub(whole + d - 1)
+}
+
+/// The Monday on or before a day.
+pub fn start_of_week(days: i64) -> i64 {
+    // Day 0 was a Thursday.
+    days.wrapping_sub((days.rem_euclid(7) + 3) % 7)
+}
+
 /// The same day some months later, or the last day of a shorter month. `None` if that is
 /// outside the years 0001 to 9999.
 pub fn add_months(days: i64, months: i64) -> Option<i64> {
@@ -144,6 +158,23 @@ mod tests {
             "+013-01-01", "2013-01-0é", "2013-01-01 24:00", "2013-01-01 1:00", "2013-01-01 10", "2013-01-01 10:00:60",
             "2013-01-01 10:00.5", "2013-01-01 10:00:00.", "2013-01-01 10:00:00.1234567", "2013-01-01 10:00:00:00", "2013-01-01x10:00"] {
             assert_eq!(parse_timestamp(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn starts_of_weeks_months_and_years() {
+        for days in -800_000i64..3_000_000 {
+            let (y, m, _) = civil(days);
+            assert_eq!(civil(start_of_months(days, 1)), (y, m, 1));
+            assert_eq!(civil(start_of_months(days, 3)), (y, (m - 1) / 3 * 3 + 1, 1));
+            assert_eq!(civil(start_of_months(days, 12)), (y, 1, 1));
+            let monday = start_of_week(days);
+            // 2024-01-01 was a Monday.
+            assert!((0..7).contains(&(days - monday)) && (monday - 19_723) % 7 == 0);
+        }
+        for days in [i64::MIN, i64::MAX] {
+            start_of_months(days, 12);
+            start_of_week(days);
         }
     }
 }

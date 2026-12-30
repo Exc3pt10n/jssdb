@@ -570,7 +570,7 @@ fn damaged_messages() {
 }
 
 /// `system_tables.txt` has queries with what a real PostgreSQL 16 answered to them, for the same table `t`. Many are those
-/// that psql, pgJDBC, Npgsql and SQLAlchemy send to find out what tables and columns there are. The others try single
+/// that psql, pgJDBC, Npgsql, SQLAlchemy and pgAdmin send to find out what tables and columns there are. The others try single
 /// features of SQL. Left out are queries whose answers must differ, for example because they contain numbers of tables.
 #[test]
 fn system_tables_answer_like_postgresql() {
@@ -589,7 +589,7 @@ fn system_tables_answer_like_postgresql() {
         }
         n += 1;
     }
-    assert!(n > 130, "{n}");
+    assert!(n > 180, "{n}");
 }
 
 #[test]
