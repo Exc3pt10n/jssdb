@@ -2,7 +2,7 @@
 //! content. Replacing it is the commit point of every operation but `append`.
 
 use crate::dir::Dir;
-use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c, damaged};
+use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c};
 use crate::format::{put_string, read_columns, write_columns};
 use crate::{Error, MANIFEST, MANIFEST_TMP, Result, VERSION, log, read_existing};
 use jssdb_storage::Table;
@@ -18,7 +18,7 @@ const TYPES: [DataType; 4] = [DataType::Bool, DataType::Int64, DataType::Float64
 pub(crate) struct Entry {
     pub id: u64,
     pub schema: Schema,
-    rows: u64,
+    pub rows: u64,
     layouts: Vec<Layout>,
     /// Checksum of each `BLOCK` of the file.
     blocks: Vec<u32>,
@@ -214,9 +214,9 @@ impl Manifest {
         write_columns(&batch, out).expect("writing to memory");
     }
 
-    /// Add a logged append to its table in `db` and return the table's name.
-    /// `None` if that table was dropped or replaced after the append.
-    pub fn replay(&self, payload: &[u8], db: &mut jssdb_storage::Database) -> Result<Option<String>> {
+    /// The table name, file id and rows of a logged append. `None` if that
+    /// table was dropped or replaced after the append.
+    pub fn read_append(&self, payload: &[u8]) -> Result<Option<(&str, u64, Table)>> {
         let mut b = Bytes(payload);
         let (id, rows) = (b.u64()?, b.u64()?);
         let Some((name, entry)) = self.tables.iter().find(|(_, e)| e.id == id) else {
@@ -229,7 +229,6 @@ impl Manifest {
         }
         check_size(&entry.schema, &layouts, rows, b.0.len() as u64)?;
         let batch = read_columns(&entry.schema, &layouts, rows, &mut b.0)?;
-        db.table_mut(name).expect("tables are loaded").append(&batch).map_err(damaged)?;
-        Ok(Some(name.clone()))
+        Ok(Some((name, id, batch)))
     }
 }

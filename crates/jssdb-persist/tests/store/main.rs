@@ -4,4 +4,5 @@ mod crash;
 mod damage;
 mod data;
 mod disk;
+mod salvage;
 mod sim;

@@ -10,7 +10,8 @@
   tables.
 - Crash recovery was tested by simulated failures and killed processes, never by cutting power,
   and only on NTFS.
-- One damaged table file makes the whole database directory unopenable. There is no repair tool.
+- A damaged manifest or log makes the whole database directory unopenable. Damaged table files can
+  be [set aside](storage-design.md#damaged-table-files), but nothing is recovered from them.
 
 **Resources**
 - Row limits exist (50M materialised rows by default), but no byte budget. Running out of

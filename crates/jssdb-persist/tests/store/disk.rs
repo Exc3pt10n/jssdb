@@ -301,3 +301,54 @@ fn foreign_directories_and_missing_manifests_are_refused() {
     assert!(matches!(Store::open(&dir.0), Err(Error::Corrupt(_))));
     assert!(matches!(Store::open(dir.0.join("no/parent")), Err(Error::Io(_))));
 }
+
+#[test]
+fn checking_and_salvaging_a_real_directory() {
+    let dir = Temp::new("salvage");
+    assert!(Store::check(&dir.0).is_err());
+    assert!(!dir.0.exists(), "a check creates nothing");
+    let mut tables = special_tables();
+    let mut s = Store::open(&dir.0).unwrap();
+    for (name, t) in &tables {
+        s.create_table(name, t.clone()).unwrap();
+    }
+    s.append("mixed", &tables[0].1).unwrap();
+    assert_eq!(Store::check(&dir.0), Err(Error::Locked));
+    drop(s);
+    let content = || {
+        let files = std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap());
+        let mut all: Vec<_> = files
+            .map(|f| (f.file_name(), f.metadata().unwrap().modified().unwrap(), std::fs::read(f.path()).unwrap()))
+            .collect();
+        all.sort();
+        all
+    };
+    // Without the lock file too, which a check must not create.
+    std::fs::remove_file(dir.0.join("LOCK")).unwrap();
+    let before = content();
+    let check = Store::check(&dir.0).unwrap();
+    assert!(check.is_intact());
+    assert_eq!(content(), before);
+    let file = |name: &str| check.tables.iter().find(|t| t.table == name).unwrap().file.clone();
+    std::fs::remove_file(dir.0.join(file("full"))).unwrap();
+    std::fs::write(dir.0.join(file("mixed")), "short").unwrap();
+    let before = content();
+    assert!(!Store::check(&dir.0).unwrap().is_intact());
+    assert_eq!(content(), before);
+    assert!(matches!(Store::open(&dir.0), Err(Error::Corrupt(_))));
+
+    let mut s = Store::open_salvage(&dir.0).unwrap();
+    let damaged: Vec<_> = s.damaged().iter().map(|d| (&d.table[..], d.rows, d.logged_rows)).collect();
+    assert_eq!(damaged, [("full", 64, 0), ("mixed", 130, 130)]);
+    s.checkpoint().unwrap();
+    s.drop_table("full").unwrap();
+    assert_eq!(std::fs::read(dir.0.join(file("mixed"))).unwrap(), b"short");
+    s.replace_table("mixed", tables[2].1.clone()).unwrap();
+    assert!(s.damaged().is_empty() && !dir.0.join(file("mixed")).exists());
+    drop(s);
+    tables[0].1 = tables[2].1.clone();
+    tables.remove(2);
+    let mut model = Database::default();
+    tables.into_iter().for_each(|(n, t)| model.insert(n, t));
+    assert_eq!(dump(Store::open(&dir.0).unwrap().database()), dump(&model));
+}

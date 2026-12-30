@@ -65,6 +65,7 @@ or replaced are skipped. Small batches are expensive, because each one is synced
 **Checkpoint.** Tables with logged rows are written to new files, a new empty log is created,
 and one manifest replacement switches to all of them. The old log is never emptied in place.
 Checkpoints happen only when `Store::checkpoint` is called; `log_bytes` helps to decide when.
+Log entries of [damaged tables](#damaged-table-files) move along.
 
 **Open.** Every file is read and checked completely, including all rules of
 `Column::from_parts`. Statistics and zone maps are not stored but computed again, so a file
@@ -118,16 +119,51 @@ One case cannot be told apart: if the end of the log is cut off or overwritten t
 its mark, acknowledged appends are lost and it looks like an interruption. `Recovery::sealed`
 is then false. It is also false after a real crash, so it is a hint and no proof.
 
-There is no repair tool. A damaged table file or manifest makes the whole directory
-unopenable, and there is no backup copy. Formats other than version 1 are refused.
+A damaged manifest or log makes the whole directory unopenable, also for salvaging, and there
+is no backup copy. Formats other than version 1 are refused.
+
+### Damaged table files
+
+A table is damaged if its file is missing, has the wrong size, fails a checksum or breaks a
+rule of the format.
+
+`Store::open` is strict: it fails, names every damaged table and changes nothing. A program that
+does not expect damage would otherwise run on with tables silently missing.
+`Store::open_salvage` opens the intact tables, with all guarantees above, and lists the others
+in `damaged()`: name, file, reason, rows expected in the file and rows in the log.
+
+- A damaged table is not in `database()`, but its name stays taken. `create_table` and `append`
+  are refused.
+- `replace_table` and `drop_table` are the ways out. They commit like any other and then delete
+  the damaged file and give up its logged rows for good. Copy the directory first if anything
+  might still be rescued.
+- Until then no operation touches the file or loses the logged rows. **A checkpoint copies the
+  log entries of damaged tables into the new log** before the manifest switches to it. Refusing
+  the checkpoint would have let the log grow without limit. Entries name a file id, so they
+  stay valid: if a good copy of the file is put back, the table opens with all its rows.
+
+**A file that cannot be read** (access denied, out of memory, a device error) is not proof of
+damage. Both ways of opening fail with `Error::Io` and change nothing, so that whatever is in
+`damaged()` is certainly damaged and nobody drops a table over a passing error. If the error
+persists, as with a bad sector, copy the directory to another disk. A file that cannot be copied
+is then missing there, which counts as damage.
+
+`Store::check` reads everything and reports each table and the log without changing any file. It
+takes the lock only for shared reading and does not create a missing `LOCK`, so if there is none,
+a store that opens during the check could make it report damage that is not there. While a check
+runs, stores cannot open.
+
+Nothing is recovered from a damaged table itself, not even columns whose blocks are intact.
 
 ### How this was tested
 
 A simulated file system fails at each step of random histories, for process crashes, power
 loss (any unsynced 512-byte sectors and name changes lost) and single errors including failed
 syncs, also during recovery. On the real file system a child process is killed while it
-writes. Every byte of a small database was changed and every file cut at every length. No test
-cut the power of a real machine, and only NTFS on Windows was used.
+writes. Every byte of a small database was changed and every file cut at every length. For table
+files, the other tables had to stay readable each time. The histories with failures at each step
+were repeated with one and two damaged tables; at the end the good files were put back and had to
+yield every row. No test cut the power of a real machine, and only NTFS on Windows was used.
 
 `cargo run --release -p jssdb-persist --example measure -- NEW_DIR` measures create, append,
 checkpoint and open.

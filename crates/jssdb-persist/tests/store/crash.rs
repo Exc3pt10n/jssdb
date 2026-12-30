@@ -2,6 +2,7 @@
 //! must yield the acknowledged operations, or those and the interrupted one.
 
 use crate::data::{Op, Rng, dump, op};
+use crate::salvage::Lost;
 use crate::sim::{Fault, Sim};
 use jssdb_persist::{Error, Store};
 use jssdb_storage::Database;
@@ -36,27 +37,30 @@ fn restart(disk: &Sim, kind: Kind) {
     }
 }
 
-/// Open; sometimes recovery itself is interrupted first.
+/// Open despite damage; sometimes recovery itself is interrupted first.
 fn reopen(disk: &Sim, r: &mut Rng, kind: Kind) -> Store {
     while r.below(3) == 0 {
         disk.fail_in(1 + r.below(6), if matches!(kind, Kind::Error) { Fault::Once } else { Fault::Crash });
-        match disk.open() {
+        match disk.open_salvage() {
             Err(e) => assert!(matches!(e, Error::Io(_)), "{e}"),
             Ok(s) => drop(s),
         }
         restart(disk, kind);
     }
-    disk.open().unwrap()
+    disk.open_salvage().unwrap()
 }
 
-/// Run `ops` with a fault at step `at`. Returns false if there are fewer steps.
-fn run(ops: &[Op], at: usize, kind: Kind, seed: u64) -> bool {
+/// Run `ops` on a copy of `start`, whose intact content is `model`, with a fault
+/// at step `at`. Returns false if there are fewer steps.
+fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kind: Kind, seed: u64) -> bool {
     let context = format!("step {at} {kind:?} seed {seed}");
-    let disk = Sim::new(seed);
+    let disk = start.fork();
+    disk.state().rng = Rng(seed);
+    let first = disk.state().steps;
     let mut r = Rng(seed ^ 0xabcd);
     disk.fail_in(at, if matches!(kind, Kind::Error) { Fault::Once } else { Fault::Crash });
-    let mut model = Database::default();
-    let mut store = disk.open().ok();
+    let mut model = model.clone();
+    let mut store = disk.open_salvage().ok();
     let mut hit = store.is_none();
     if hit {
         restart(&disk, kind);
@@ -69,6 +73,8 @@ fn run(ops: &[Op], at: usize, kind: Kind, seed: u64) -> bool {
         let before = dump(&model);
         if result.is_ok() {
             ops[i].model(&mut model);
+            lost.after(&ops[i]);
+            lost.verify(&disk, &store, &context);
             i += 1;
             continue;
         }
@@ -77,24 +83,31 @@ fn run(ops: &[Op], at: usize, kind: Kind, seed: u64) -> bool {
         assert_eq!(dump(store.database()), before, "{context}: reads after a failed write");
         assert_eq!(store.checkpoint(), Err(Error::Failed), "{context}");
         assert_eq!(ops[i].run(&mut store), Err(Error::Failed), "{context}");
+        lost.verify(&disk, &store, &context);
         drop(store);
         restart(&disk, kind);
         store = reopen(&disk, &mut r, kind);
         let mut after = model.clone();
         ops[i].model(&mut after);
         let got = dump(store.database());
-        if got == dump(&after) {
+        if got == dump(&after) && lost.is_settled(&ops[i], &store) {
             model = after;
+            lost.after(&ops[i]);
             i += 1;
         } else {
             assert_eq!(got, before, "{context}: neither before nor after {:?}", ops[i]);
         }
+        lost.verify(&disk, &store, &context);
     }
     drop(store);
     // A crash may also have hidden in an ignored removal.
-    let steps = disk.state().steps;
+    let steps = disk.state().steps - first;
     restart(&disk, kind);
     disk.lose_power();
+    // With the good files back, damaged tables must have all their rows, which
+    // proves that no logged one was lost.
+    lost.verify(&disk, &disk.open_salvage().unwrap(), &context);
+    lost.heal(&disk, &mut model);
     let store = disk.open().unwrap_or_else(|e| panic!("{context}: {e}"));
     assert_eq!(dump(store.database()), dump(&model), "{context}: at the end");
     assert_eq!(store.recovery().discarded_bytes, 0, "{context}");
@@ -108,8 +121,10 @@ fn every_step(kind: Kind, first_history: u64) {
     let mut runs = 0;
     for h in 0..6 {
         let ops = history(first_history + h, 14);
+        let (start, empty) = (Sim::new(0), Database::default());
+        let go = |at, seed| run(&start, &empty, Lost::default(), &ops, at, kind, seed);
         let mut at = 1;
-        while (0..5).fold(false, |more, seed| run(&ops, at, kind, seed * 1000 + h) | more) {
+        while (0..5).fold(false, |more, seed| go(at, seed * 1000 + h) | more) {
             at += 1;
             runs += 5;
         }
@@ -131,4 +146,40 @@ fn power_loss_at_every_step() {
 #[test]
 fn single_error_at_every_step() {
     every_step(Kind::Error, 200);
+}
+
+/// The same with one or two damaged tables from the start.
+fn every_step_with_damage(kind: Kind) {
+    let mut runs = 0;
+    let mut settled = 0;
+    for h in 0..8 {
+        let mut r = Rng(300 + h);
+        let (start, model, lost) = crate::salvage::damaged_start(&mut r, 1 + h as usize % 2);
+        let ops = crate::salvage::history(&mut r, &model, &lost, 10);
+        settled += ops.iter().filter(|op| lost.concerns(op)).count();
+        let go = |at, seed| run(&start, &model, lost.clone(), &ops, at, kind, seed);
+        let mut at = 1;
+        while (0..5).fold(false, |more, seed| go(at, seed * 1000 + h) | more) {
+            at += 1;
+            runs += 5;
+        }
+        assert!(at > 25, "only {at} steps");
+    }
+    assert!(settled > 3, "only {settled} damaged tables were replaced or dropped");
+    println!("{runs} faults of kind {kind:?} with damage");
+}
+
+#[test]
+fn process_crash_at_every_step_with_damage() {
+    every_step_with_damage(Kind::Process);
+}
+
+#[test]
+fn power_loss_at_every_step_with_damage() {
+    every_step_with_damage(Kind::Power);
+}
+
+#[test]
+fn single_error_at_every_step_with_damage() {
+    every_step_with_damage(Kind::Error);
 }

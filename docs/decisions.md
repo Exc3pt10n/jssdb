@@ -25,6 +25,9 @@ name was already taken by another database.
 and prices are in [jit.md](jit.md) and [gpu.md](gpu.md#why-wgpu). These two are the reason for nearly all
 third-party crates; the core crates have none.
 
+**Damage is an error by default.** Opening fails if any table is damaged, and working with the rest
+must be asked for. A query over a database with a table silently missing is worse than an error.
+
 **Fixed backend by default.** The CLI uses the vectorized backend unless told otherwise. The
 automatic choice needs repeated queries and a calibration to pay off.
 

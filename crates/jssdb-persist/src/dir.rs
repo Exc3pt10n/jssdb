@@ -31,7 +31,8 @@ pub trait DirFile: Send {
 /// A directory on disk, locked against other stores while this value lives.
 pub(crate) struct RealDir {
     path: PathBuf,
-    _lock: File,
+    /// `None` only when reading a directory without a lock file.
+    _lock: Option<File>,
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
@@ -60,7 +61,23 @@ impl RealDir {
         let mut options = OpenOptions::new();
         let lock = options.read(true).write(true).create(true).truncate(false).open(path.join(crate::LOCK))?;
         match lock.try_lock() {
-            Ok(()) => Ok(RealDir { path: path.into(), _lock: lock }),
+            Ok(()) => Ok(RealDir { path: path.into(), _lock: Some(lock) }),
+            Err(TryLockError::WouldBlock) => Err(Error::Locked),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// For reading only: creates neither the directory nor the lock file. The
+    /// lock is shared, so checks do not exclude one another. Without a lock file
+    /// no store has the directory open, but one that opens it now is not kept out.
+    pub fn open_to_read(path: &Path) -> Result<RealDir> {
+        let lock = match File::open(path.join(crate::LOCK)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RealDir { path: path.into(), _lock: None }),
+            Err(e) => return Err(e.into()),
+        };
+        match lock.try_lock_shared() {
+            Ok(()) => Ok(RealDir { path: path.into(), _lock: Some(lock) }),
             Err(TryLockError::WouldBlock) => Err(Error::Locked),
             Err(TryLockError::Error(e)) => Err(e.into()),
         }

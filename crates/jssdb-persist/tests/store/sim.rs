@@ -2,7 +2,7 @@
 //! reached the disk, and fails on request.
 
 use crate::data::Rng;
-use jssdb_persist::{Dir, DirFile, Result, Store};
+use jssdb_persist::{Check, Dir, DirFile, Result, Store};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -40,7 +40,9 @@ pub struct State {
     pub steps: usize,
     fault: Option<(usize, Fault)>,
     crashed: bool,
-    rng: Rng,
+    /// A file that cannot be read for now.
+    pub denied: Option<String>,
+    pub rng: Rng,
 }
 
 #[derive(Clone)]
@@ -94,6 +96,7 @@ impl Sim {
             steps: 0,
             fault: None,
             crashed: false,
+            denied: None,
             rng: Rng(seed),
         })))
     }
@@ -106,6 +109,16 @@ impl Sim {
     }
     pub fn open(&self) -> Result<Store> {
         Store::open_in(Box::new(self.clone()))
+    }
+    pub fn open_salvage(&self) -> Result<Store> {
+        Store::open_salvage_in(Box::new(self.clone()))
+    }
+    /// Check the files, and that this changes nothing.
+    pub fn check(&self) -> Result<Check> {
+        let before = self.state().steps;
+        let check = Store::check_in(self);
+        assert_eq!(self.state().steps, before, "a check wrote something");
+        check
     }
     /// Fail at the `n`th step from now, counted from 1.
     pub fn fail_in(&self, n: usize, fault: Fault) {
@@ -185,6 +198,9 @@ impl Dir for Sim {
     }
     fn read(&self, name: &str) -> io::Result<(Box<dyn Read>, u64)> {
         let s = self.state();
+        if s.denied.as_deref() == Some(name) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let i = *s.names.get(name).filter(|_| !s.crashed).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         let bytes = s.inodes[i].seen.clone();
         let len = bytes.len() as u64;
