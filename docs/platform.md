@@ -2,7 +2,7 @@
 
 `jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
 
-State: first stage, on one computer, from CSV files to reports in the terminal. Users, rights and operation on a server are missing.
+State: first stage, on one computer, from CSV files to reports and planning forms. Users, rights and operation on a server are missing.
 
 ## First steps
 
@@ -12,6 +12,7 @@ jssdb app pruefen    verkauf                check all files, without data
 jssdb app vorschau   verkauf                show what a run would change
 jssdb app ausfuehren verkauf                load new deliveries, compute the tables
 jssdb app bericht    verkauf absatz_bericht show a report
+jssdb app starten    verkauf                reports and planning in the browser, until Ctrl+C
 ```
 
 `vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. It never overwrites a file. Run it again with another file and the same project to add tables; `Merkmale` with the same name and type are shared.
@@ -110,6 +111,31 @@ YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is t
 Everything is computed before anything is stored. Storing goes table by table, so an interruption can leave some tables new and some old; the next run repairs that.
 
 A new column can be added to `rohdaten` later; old deliveries have no value there, unless the file still is the current one. Removing or changing a column is refused while old deliveries exist only in the database.
+
+## Reports and planning in the browser
+
+`starten` serves a page on `http://127.0.0.1:4080` (`--port` changes that). It is not reachable from other computers. There are no users yet, so every program and user of this computer can read and plan. Pages from elsewhere cannot, because the server checks where a request comes from.
+
+A planning form shows the last `Merkmal` of the planning across and the others down. Each cell has the plan in the field and `ist` below. Every entry is saved when the field is left, and the answer brings all sums anew. New products or months are added by name.
+
+- **Nothing is overwritten.** An entry adds a row to `<name>_journal`: version, `Merkmale`, the difference to the value before, the user of the operating system and the time (UTC). The plan is the sum of the differences.
+- **Several windows.** The page sends the value it had shown. If the plan has changed since, the entry is refused and the page shows the new value.
+- **Ist-Werte übernehmen** starts a version with the values of `ist`. It is offered only while the version is empty.
+- **Modell und Daten laden** does what `ausfuehren` does and reads the model again. Use it while the page runs, because the other commands that need the database cannot open it then.
+
+A form is limited to 2,000 rows and 200 columns.
+
+### Time of an entry
+
+From a typed value to a form with new sums, without browser and network: 10 million rows of `ist`, 500 products, 12 months, median of 50 entries, two runs each on a shared 4-core cloud machine (2026-12-30).
+
+| | JSSDB | DuckDB 2.0.1 |
+|---|---|---|
+| Sums of `ist` kept until the next run, as the page does it | 18 to 19 ms | 15 to 17 ms |
+| All sums computed anew | 174 to 178 ms | 62 to 63 ms |
+| Only checking and storing the entry | 6 to 8 ms | 8 to 10 ms |
+
+So planning is fast because the platform keeps the sums that cannot change, not because of the database. For grouping 10 million rows by a text and a number, DuckDB is about three times as fast. The programs are `measure_planning.rs` and `measure_planning.py` in `crates/jssdb-platform/examples`.
 
 ## Limits
 

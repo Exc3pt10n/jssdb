@@ -5,10 +5,12 @@ use crate::check::check;
 use crate::model::Project;
 use crate::report::report;
 use crate::suggest::{name_of, suggest};
+use crate::web::serve;
 use jssdb_persist::Store;
 use jssdb_storage::Database;
 use std::fs;
 use std::io::Write;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
@@ -19,6 +21,8 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app vorschau   PROJEKT                    zeigen, was 'ausfuehren' ändern würde
   jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen
   jssdb app bericht    PROJEKT NAME               einen Bericht zeigen
+  jssdb app starten    PROJEKT [--port N]         Berichte und Planung im Browser, nur auf diesem
+                                                  Rechner, bis Strg+C (sonst Port 4080)
 
 PROJEKT ist ein Ordner. Die Datenbank liegt darin unter 'datenbank', oder mit --data DIR woanders.
 Ohne Modell legt 'vorschlag' den Ordner an. Das Format steht in docs/platform.md.";
@@ -26,16 +30,20 @@ Ohne Modell legt 'vorschlag' den Ordner an. Das Format steht in docs/platform.md
 /// Kept out of Git, because a project is shared and its data often must not be.
 const IGNORED: &str = "/daten/\n/datenbank/\n";
 
+const MAX_LOG: u64 = 64 << 20;
+
 type Done = Result<(), String>;
 
 /// Run one command. Results go to `out`, the error is for the user.
 pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
+    let mut port = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
             "--data" => &mut data,
             "--name" => &mut name,
+            "--port" => &mut port,
             "--help" | "-h" => return say(out, USAGE),
             a if a.starts_with("--") => return Err(format!("unbekannte Angabe {a}\n\n{USAGE}")),
             _ => {
@@ -48,6 +56,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let database = |project: &str| data.clone().map_or(Path::new(project).join("datenbank"), PathBuf::from);
     if name.is_some() && positional.first() != Some(&"vorschlag") {
         return Err("--name gehört nur zu 'vorschlag'".into());
+    }
+    if port.is_some() && positional.first() != Some(&"starten") {
+        return Err("--port gehört nur zu 'starten'".into());
     }
     match positional[..] {
         [] => say(out, USAGE),
@@ -83,6 +94,20 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             }
             say(out, report(&p, name, open(&dir)?.database())?.to_text().trim_end())
         }
+        ["starten", project] => {
+            let p = checked(project)?;
+            let port: u16 = port.map_or(Ok(4080), |p| p.parse().map_err(|_| format!("'{p}' ist kein Port")))?;
+            let mut s = open(&database(project))?;
+            // Each start makes room for the entries to come.
+            if s.log_bytes() > MAX_LOG {
+                s.checkpoint().map_err(|e| e.to_string())?;
+            }
+            let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("Port {port}: {e}"))?;
+            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            say(out, &format!("Läuft auf http://127.0.0.1:{port} bis Strg+C"))?;
+            out.flush().map_err(|e| e.to_string())?;
+            serve(&listener, p, s).map_err(|e| e.to_string())
+        }
         _ => Err(format!("so geht der Befehl nicht\n\n{USAGE}")),
     }
 }
@@ -95,7 +120,7 @@ fn open(dir: &Path) -> Result<Store, String> {
     Store::open(dir).map_err(|e| format!("Datenbank {}: {e}", dir.display()))
 }
 
-fn read(project: &Path) -> Result<Project, String> {
+pub fn read(project: &Path) -> Result<Project, String> {
     let (p, problems) = Project::read(project).map_err(|e| format!("{}: {e}", project.display()))?;
     let problems = check(&p, problems);
     if problems.is_empty() {

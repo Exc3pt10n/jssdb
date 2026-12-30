@@ -1,6 +1,10 @@
 //! Whole projects, from a file nobody described to reports.
 
+use jssdb_persist::Store;
+use jssdb_platform::{Entry, Project, Refused, actual, enter, mask};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -232,4 +236,92 @@ fn the_documented_example_works() {
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
     assert_eq!(report, "produkt  202701  202702\nA         1.001\nB                     2\n");
+}
+
+fn entry<'a>(key: [&str; 2], seen: &'a str, new: &'a str) -> Entry<'a> {
+    let key = key.map(|k| (!k.is_empty()).then(|| k.to_string())).to_vec();
+    Entry { planning: "absatz_planung", version: "plan", key, seen, new, user: "ich" }
+}
+
+#[test]
+fn entries_become_differences() {
+    let f = sales();
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let mut put = |key, seen, new| enter(&p, &entry(key, seen, new), &mut store);
+    put(["0010", "202701"], "", "1.200").unwrap();
+    put(["0010", "202701"], "1.200", "900").unwrap();
+    put(["0010", "202701"], "900", "900").unwrap();
+    // A month and a product that do not exist yet, and rows without a product.
+    put(["0099", "202712"], "0", "7").unwrap();
+    put(["", "202712"], "", "1").unwrap();
+    // Somebody else was faster.
+    assert!(matches!(put(["0010", "202701"], "1.200", "5"), Err(Refused::Changed(m)) if m.contains("auf 900 ")));
+    for (key, seen, new) in [(["0010", "x"], "", "1"), (["0010", "202701"], "900", "1,5"), (["0010", "202701"], "900", "viel")] {
+        assert!(matches!(put(key, seen, new), Err(Refused::Wrong(_))), "{key:?} {new}");
+    }
+    let m = mask(&p, "absatz_planung", "plan", &actual(&p, "absatz_planung", store.database()).unwrap(), store.database()).unwrap();
+    let cells: Vec<Vec<_>> = m.lines.iter().map(|l| l.1.iter().map(|c| (c.actual, c.plan)).collect()).collect();
+    assert_eq!(m.across.iter().map(ToString::to_string).collect::<Vec<_>>(), ["202701", "202702", "202712"]);
+    let none = (None, None);
+    assert_eq!(cells, [
+        [(Some(110), Some(900)), (Some(-5), None), none],
+        [(Some(50), None), (Some(201), None), none],
+        [none, none, (None, Some(7))],
+        [none, none, (None, Some(1))],
+    ]);
+    assert_eq!((m.totals.1.actual, m.totals.1.plan), (Some(356), Some(908)));
+    drop(store);
+    assert_eq!(f.query("SELECT differenz, nutzer FROM absatz_planung_journal WHERE monat = 202701"), ["1200|ich", "-300|ich"]);
+}
+
+#[test]
+fn the_browser_is_served_and_other_pages_are_not() {
+    let f = sales();
+    f.ok(&["ausfuehren", "@p"]);
+    let root = f.0.join("p");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let store = Store::open(root.join("datenbank")).unwrap();
+    // The thread ends with the test.
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store));
+    let ask = |method: &str, path: &str, headers: &str, body: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let host = format!("Host: {addr}\r\n");
+    let ours = format!("{host}Origin: http://{addr}\r\nX-JSSDB: 1\r\n");
+    let mask = "/api/planung?name=absatz_planung&version=plan";
+    assert!(ask("GET", "/", &host, "").contains("<html lang=\"de\">"));
+    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","versionen":["plan"]}"#));
+    let report = ask("GET", "/api/bericht?name=absatz_bericht", &host, "");
+    assert!(report.contains(r#""110""#), "{report}");
+    assert!(ask("POST", "/api/uebernehmen", &ours, "name=absatz_planung&version=plan").contains("200 OK"));
+    assert!(ask("POST", "/api/uebernehmen", &ours, "name=absatz_planung&version=plan").contains("steht schon etwas"));
+    let cell = "name=absatz_planung&version=plan&merkmal=0010&merkmal=202701&gesehen=110&neu=";
+    let answer = ask("POST", "/api/planung", &ours, &format!("{cell}1.000"));
+    assert!(answer.contains(r#""gesamt":["356","1.246"]"#), "{answer}");
+    assert!(ask("POST", "/api/planung", &ours, &format!("{cell}5")).starts_with("HTTP/1.1 409"));
+
+    // Another page, another name for this computer, a form without the header.
+    for headers in [
+        format!("{host}Origin: http://example.org\r\nX-JSSDB: 1\r\n"),
+        "Host: example.org\r\nX-JSSDB: 1\r\n".into(),
+        host.clone(),
+    ] {
+        assert!(ask("POST", "/api/planung", &headers, cell).starts_with("HTTP/1.1 403"), "{headers}");
+    }
+    assert!(ask("GET", mask, "Host: example.org\r\n", "").starts_with("HTTP/1.1 403"));
+
+    // The model changes while the server runs.
+    f.change("p/berichte/absatz_bericht.yaml", "kennzahlen: [menge", "kennzahlen: [mege");
+    assert!(ask("POST", "/api/ausfuehren", &ours, "").contains("meinst du 'menge'"));
+    f.change("p/berichte/absatz_bericht.yaml", "[mege, umsatz]", "[menge]");
+    f.change("p/tabellen/absatz.yaml", "menge: {typ: \"ganzzahl\"", "menge: {typ: \"ganzzahl\", einheit: Stück");
+    assert!(ask("POST", "/api/ausfuehren", &ours, "").contains("200 OK"));
+    assert!(ask("GET", "/api/bericht?name=absatz_bericht", &host, "").contains(r#""kennzahlen":["menge (Stück)"]"#));
 }

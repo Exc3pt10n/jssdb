@@ -69,7 +69,7 @@ pub fn report(p: &Project, name: &str, db: &Database) -> Result<Pivot, String> {
 }
 
 /// NULL last. A column holds values of one type.
-fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
+pub fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a, b) {
         (Value::Int64(a), Value::Int64(b)) => a.cmp(b),
         (Value::Utf8(a), Value::Utf8(b)) => a.cmp(b),
