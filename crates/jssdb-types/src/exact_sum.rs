@@ -177,6 +177,12 @@ impl BinnedSum {
         self.bins[exp] += i128::from((mant ^ sign) - sign);
     }
 
+    /// The raw bins, for generated code that inlines `add`: bin `e` holds the sum of
+    /// the signed mantissas of all values whose exponent field is `e`.
+    pub fn bins_mut(&mut self) -> &mut [i128; 2048] {
+        &mut self.bins
+    }
+
     /// Drain into `out`. Bin 2047 must never have been touched.
     pub fn drain_into(&mut self, out: &mut ExactSum) {
         for (exp, b) in self.bins.iter_mut().enumerate() {
