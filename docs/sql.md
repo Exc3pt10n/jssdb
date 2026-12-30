@@ -25,7 +25,7 @@ offset, and a line and column. `Unsupported` means the query may be valid SQL.
 ```
 SELECT expr [[AS] name], *, table.*
 FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
-, ... | CROSS JOIN ... | [INNER] JOIN ... ON condition
+, ... | CROSS JOIN ... | [INNER] JOIN ... ON condition | LEFT [OUTER] JOIN ... ON condition
 WHERE, GROUP BY, HAVING
 ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
 LIMIT n [OFFSET m]
@@ -44,7 +44,7 @@ LIMIT n [OFFSET m]
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
-Everything else is an error. Notably missing: outer joins,
+Everything else is an error. Notably missing: `RIGHT` and `FULL JOIN`,
 `SELECT DISTINCT`, set operations, `WITH`, window functions, other scalar
 functions, subqueries outside `FROM`, and `SELECT` without `FROM`.
 
@@ -108,6 +108,9 @@ stays a condition. Tables are joined in the order written, except that one witho
 the others. If none is ever found, every row meets every other. All other conditions apply after the
 joins, those of `ON` first; the optimizer moves them down if they cannot fail.
 
+The condition of a `LEFT JOIN` decides only what matches. Its parts do not guard each other: apart from the
+keys, all are evaluated for every pair of rows with equal keys.
+
 **Aggregates.** `AVG(x)` is the exact sum of x converted to f64, rounded once, divided by
 the count as f64. It is NULL without input and cannot overflow. `SUM` of i64 fails if the
 total overflows, where DuckDB widens to 128 bits.
@@ -147,4 +150,4 @@ here, because their license excludes commercial use. `JSSDB_SEED` and `JSSDB_CAS
 
 The queries of TPC-H are tested in `crates/jssdb-engine/tests/tpch.rs` on data that DuckDB's extension `tpch`
 generates, with every backend. `JSSDB_TPCH` names the extension. Half of the queries run so far: 1, 3, 5
-to 10, 12, 14 and 19.
+to 10, 12 to 14 and 19.

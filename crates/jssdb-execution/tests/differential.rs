@@ -83,6 +83,7 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
             } else { r.pick(ArithOp::ALL) };
             arith(op, expr(r, s, t, d), expr(r, s, t, d))
         }
+        DataType::Utf8 if r.chance(8) => text_fn(TextFn::Substring { skip: r.below(3) as u64, take: r.pick(&[0, 1, 2, u64::MAX]) }, expr(r, s, DataType::Utf8, d)),
         DataType::Utf8 if r.chance(40) => {
             let (p, w) = r.pick(&[("a", "x"), ("^(.)b$", "\\1"), ("", "é"), ("[^a]+", "")]);
             text_fn(TextFn::replace(p, w).unwrap(), expr(r, s, t, d))
@@ -127,6 +128,7 @@ fn plan(r: &mut Rng, db: &Database) -> Node {
                 let mut right = scan("u", &all("u"));
                 let rs = schema_of(&right, db);
                 if r.chance(40) { right = right.filter(expr(r, &rs, DataType::Bool, 2)); }
+                let both = Schema::new(s.fields.iter().chain(&rs.fields).cloned().collect());
                 let pairs: Vec<_> = (0..s.fields.len())
                     .flat_map(|a| (0..rs.fields.len()).map(move |b| (a, b)))
                     .filter(|(a, b)| s.fields[*a].ty == rs.fields[*b].ty)
@@ -134,7 +136,10 @@ fn plan(r: &mut Rng, db: &Database) -> Node {
                 if pairs.is_empty() { continue; }
                 joined = true;
                 let on: Vec<_> = (0..1 + r.below(2)).map(|_| r.pick(&pairs)).collect();
-                n.join(right, &on)
+                let kind = r.pick(JoinKind::ALL);
+                let conditional = kind != JoinKind::Inner && r.chance(60);
+                let condition = conditional.then(|| expr(r, &both, DataType::Bool, 2));
+                n.join_as(kind, right, &on, condition)
             }
             _ => {
                 let keys = (0..r.below(3)).map(|_| SortKey {
@@ -421,9 +426,14 @@ fn large_join_builds_match_reference() {
         if r.chance(40) { right = right.filter(cmp(CmpOp::Lt, col(1), int(r.pick(&[0, 90])))); }
         let mut on = vec![(0, 0)];
         if r.chance(20) { on.push(r.pick(&[(1, 1), (3, 3), (4, 4)])); }
-        let all = scan("t", &[0, 1, 2, 3, 4]).join(right, &on);
+        let kind = r.pick(&[JoinKind::Inner, JoinKind::Inner, JoinKind::Left, JoinKind::Semi, JoinKind::Anti]);
+        let conditional = kind != JoinKind::Inner && r.chance(50);
+        let condition = conditional.then(|| cmp(r.pick(&[CmpOp::Lt, CmpOp::Ne]), col(1), col(6)));
+        let all = scan("t", &[0, 1, 2, 3, 4]).join_as(kind, right, &on, condition);
         // Different output columns lead to different layouts of the build side.
         let columns: &[usize] = r.pick(&[&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..], &[1, 6], &[0, 5], &[3, 2], &[7, 8], &[9, 4]]);
+        let one_sided = matches!(kind, JoinKind::Semi | JoinKind::Anti);
+        let columns = if one_sided { r.pick(&[&[0, 1, 2, 3, 4][..], &[3], &[1, 4]]) } else { columns };
         let p = all.project(columns.iter().map(|c| (["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"][*c], col(*c))).collect());
         let coded = encoded(&db);
         let v = validate(p.into_plan(&db), &db).unwrap();

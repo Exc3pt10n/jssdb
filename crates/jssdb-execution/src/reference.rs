@@ -2,7 +2,7 @@
 
 use crate::memory::{Held, Memory, heap, row_bytes};
 use crate::sort_rows;
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Expr, Node};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Expr, JoinKind, Node, node_width};
 use jssdb_storage::Database;
 use jssdb_types::{Cancel, Error, ExactSum, Result, Value, canonical_f64};
 use std::collections::BTreeMap;
@@ -52,19 +52,39 @@ pub fn run<'m>(node: &Node, db: &Database, memory: &'m Memory, cancel: &Cancel) 
             let (rows, _input) = run(input)?;
             aggregate(keys, aggs, &rows, &mut held, cancel)?
         }
-        Node::Join { on, left, right } => {
+        Node::Join { kind, on, condition, left, right } => {
             let ((l, _left), (r, _right)) = (run(left)?, run(right)?);
             let hit = |a: &Row, b: &Row| {
                 on.iter().all(|(i, j)| !a[*i].is_null() && !b[*j].is_null() && a[*i] == b[*j])
             };
             let (mut out, mut pairs) = (Vec::new(), 0);
             for a in &l {
+                let mut matched = false;
                 for b in &r {
                     cancel.check_at(pairs)?;
                     pairs += 1;
-                    if hit(a, b) {
-                        out.push(keep([a.as_slice(), b.as_slice()].concat(), &mut held)?);
+                    if !hit(a, b) {
+                        continue;
                     }
+                    let both = [a.as_slice(), b.as_slice()].concat();
+                    if let Some(c) = condition
+                        && !matches!(eval(c, &both)?, Value::Bool(true))
+                    {
+                        continue;
+                    }
+                    matched = true;
+                    if matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                        out.push(keep(both, &mut held)?);
+                    }
+                }
+                match kind {
+                    JoinKind::Left if !matched => {
+                        let nulls = vec![Value::Null; node_width(right)];
+                        out.push(keep([a.as_slice(), &nulls].concat(), &mut held)?);
+                    }
+                    JoinKind::Semi if matched => out.push(keep(a.clone(), &mut held)?),
+                    JoinKind::Anti if !matched => out.push(keep(a.clone(), &mut held)?),
+                    _ => {}
                 }
             }
             out
