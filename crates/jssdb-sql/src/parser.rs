@@ -3,6 +3,7 @@ use crate::{Res, semantic, syntax, too_large, unsupported};
 use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, MAX_DEPTH, MAX_REGEXES, TextFn};
 use crate::types::{Type, Unit};
 use jssdb_types::{DataType, Meaning, Value};
+use std::rc::Rc;
 
 /// Words that cannot be used as identifiers without quotes.
 const RESERVED: [&str; 32] = [
@@ -53,7 +54,8 @@ pub struct Source {
 #[derive(Debug)]
 pub enum Input {
     Table(String),
-    Subquery(Box<Select>),
+    /// In parentheses, or defined by WITH and then shared by all who use it.
+    Subquery(Rc<Select>),
 }
 
 #[derive(Debug)]
@@ -68,6 +70,7 @@ pub struct Ast {
     pub kind: Kind,
     pub pos: usize,
     pub has_aggregate: bool,
+    pub has_subquery: bool,
     height: usize,
 }
 
@@ -93,6 +96,10 @@ pub enum Kind {
     /// Operand, low, high.
     Between(Box<[Ast; 3]>),
     In(Box<Ast>, Vec<Ast>),
+    InSelect(Box<Ast>, Box<Select>),
+    Exists(Box<Select>),
+    /// A subquery as a value.
+    Scalar(Box<Select>),
     Cast(Box<Ast>, Type),
     /// The operand, if any, pairs of condition and result, and the default.
     Case(Option<Box<Ast>>, Vec<(Ast, Ast)>, Option<Box<Ast>>),
@@ -107,12 +114,13 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Not those inside a subquery.
     pub fn children(&self) -> Vec<&Ast> {
         match self {
-            Kind::Column { .. } | Kind::Literal(_) | Kind::Aggregate(_, None) => vec![],
+            Kind::Column { .. } | Kind::Literal(_) | Kind::Aggregate(_, None) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
             Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::Text(_, a)
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
-            | Kind::Aggregate(_, Some(a)) => vec![a],
+            | Kind::Aggregate(_, Some(a)) | Kind::InSelect(a, _) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
             Kind::And(v) | Kind::Or(v) => v.iter().collect(),
             Kind::Between(v) => v.iter().collect(),
@@ -125,16 +133,29 @@ impl Kind {
     }
 }
 
+/// `name [(columns)] AS (SELECT ...)`.
+struct Definition {
+    name: String,
+    columns: Vec<String>,
+    select: Rc<Select>,
+    /// How deeply the definition nests.
+    height: usize,
+}
+
 struct Parser<'a> {
     sql: &'a str,
     tokens: Vec<Token>,
     at: usize,
     depth: usize,
+    /// The largest depth so far.
+    deepest: usize,
     regexes: usize,
+    /// What WITH has defined for the current position, the innermost last.
+    definitions: Vec<Definition>,
 }
 
 pub fn parse(sql: &str, tokens: Vec<Token>) -> Res<Select> {
-    let mut p = Parser { sql, tokens, at: 0, depth: 0, regexes: 0 };
+    let mut p = Parser { sql, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![] };
     let s = p.select()?;
     p.sym(";");
     if *p.tok() != Tok::End {
@@ -231,12 +252,64 @@ impl Parser<'_> {
             return too_large(self.pos(), format!("nested deeper than {MAX_DEPTH} levels"));
         }
         self.depth += 1;
+        self.deepest = self.deepest.max(self.depth);
         let r = f(self);
         self.depth -= 1;
         r
     }
 
+    fn at_select(&self) -> bool {
+        self.is_word("SELECT") || self.is_word("WITH")
+    }
+
     fn select(&mut self) -> Res<Select> {
+        let outer = self.definitions.len();
+        if self.word("WITH") {
+            self.definition(outer)?;
+            while self.sym(",") {
+                self.definition(outer)?;
+            }
+        }
+        let s = self.body();
+        self.definitions.truncate(outer);
+        s
+    }
+
+    fn definition(&mut self, first: usize) -> Res<()> {
+        let pos = self.pos();
+        let name = self.ident("a name")?;
+        if name.eq_ignore_ascii_case("RECURSIVE") && !self.is_word("AS") {
+            return unsupported(pos, "WITH RECURSIVE");
+        }
+        if self.definitions[first..].iter().any(|d| d.name == name) {
+            return semantic(pos, format!("WITH defines '{}' twice", clip(&name)));
+        }
+        let columns = self.column_names()?;
+        self.need_word("AS")?;
+        self.need_sym("(")?;
+        // Its depth counts where it is used.
+        let before = std::mem::replace(&mut self.deepest, self.depth);
+        let select = self.nested(Self::select)?.into();
+        let height = std::mem::replace(&mut self.deepest, before) - self.depth;
+        self.need_sym(")")?;
+        self.definitions.push(Definition { name, columns, select, height });
+        Ok(())
+    }
+
+    /// `(name, ...)`, if there is one.
+    fn column_names(&mut self) -> Res<Vec<String>> {
+        let mut columns = Vec::new();
+        if self.sym("(") {
+            columns.push(self.ident("a column name")?);
+            while self.sym(",") {
+                columns.push(self.ident("a column name")?);
+            }
+            self.need_sym(")")?;
+        }
+        Ok(columns)
+    }
+
+    fn body(&mut self) -> Res<Select> {
         self.need_word("SELECT")?;
         let mut items = vec![self.item()?];
         while self.sym(",") {
@@ -321,6 +394,7 @@ impl Parser<'_> {
 
     fn source(&mut self) -> Res<Source> {
         let pos = self.pos();
+        let mut columns = Vec::new();
         let (input, default) = if self.sym("(") {
             let s = self.nested(Self::select)?;
             self.need_sym(")")?;
@@ -332,16 +406,25 @@ impl Parser<'_> {
                 Tok::Sym("(") => return unsupported(pos, "table functions"),
                 _ => {}
             }
-            (Input::Table(t.clone()), Some(t))
+            match self.definitions.iter().rfind(|d| d.name == t) {
+                Some(d) => {
+                    let deepest = self.depth + d.height;
+                    if deepest > MAX_DEPTH {
+                        return too_large(pos, format!("nested deeper than {MAX_DEPTH} levels"));
+                    }
+                    self.deepest = self.deepest.max(deepest);
+                    columns.clone_from(&d.columns);
+                    (Input::Subquery(d.select.clone()), Some(t))
+                }
+                None => (Input::Table(t.clone()), Some(t)),
+            }
         };
         let name = self.alias()?.or(default);
-        let mut columns = Vec::new();
-        if name.is_some() && self.sym("(") {
-            columns.push(self.ident("a column name")?);
-            while self.sym(",") {
-                columns.push(self.ident("a column name")?);
+        if name.is_some() {
+            // New names for the first columns, the others keep theirs.
+            for (i, c) in self.column_names()?.into_iter().enumerate() {
+                if i < columns.len() { columns[i] = c } else { columns.push(c) }
             }
-            self.need_sym(")")?;
         }
         Ok(Source { input, name, columns, pos, on: None, left: false })
     }
@@ -386,7 +469,9 @@ impl Parser<'_> {
         if height > MAX_DEPTH {
             return too_large(pos, format!("expression nested deeper than {MAX_DEPTH} levels"));
         }
-        Ok(Ast { has_aggregate: aggregate || nested_aggregate, kind, pos, height })
+        let has_subquery = children.iter().any(|c| c.has_subquery)
+            || matches!(kind, Kind::InSelect(..) | Kind::Exists(_) | Kind::Scalar(_));
+        Ok(Ast { has_aggregate: aggregate || nested_aggregate, has_subquery, kind, pos, height })
     }
 
     fn expr(&mut self) -> Res<Ast> {
@@ -476,12 +561,17 @@ impl Parser<'_> {
             self.node(pos, Kind::Between([x, low, high].into()))?
         } else if self.word("IN") {
             self.need_sym("(")?;
-            let mut list = vec![self.list_item()?];
-            while self.sym(",") {
-                list.push(self.list_item()?);
-            }
+            let kind = if self.at_select() {
+                Kind::InSelect(x.into(), self.nested(Self::select)?.into())
+            } else {
+                let mut list = vec![self.list_item()?];
+                while self.sym(",") {
+                    list.push(self.list_item()?);
+                }
+                Kind::In(x.into(), list)
+            };
             self.need_sym(")")?;
-            self.node(pos, Kind::In(x.into(), list))?
+            self.node(pos, kind)?
         } else if self.word("LIKE") {
             let at = self.pos();
             let pattern = self.sum()?;
@@ -502,9 +592,6 @@ impl Parser<'_> {
 
     fn list_item(&mut self) -> Res<Ast> {
         let pos = self.pos();
-        if self.is_word("SELECT") {
-            return unsupported(pos, "IN with a subquery");
-        }
         let a = self.sum()?;
         let constant = match &a.kind {
             Kind::Cast(x, _) => matches!(x.kind, Kind::Literal(_)),
@@ -627,8 +714,10 @@ impl Parser<'_> {
             return self.node(pos, Kind::Literal(v));
         }
         if self.sym("(") {
-            if self.is_word("SELECT") {
-                return unsupported(pos, "subquery in an expression");
+            if self.at_select() {
+                let s = self.nested(Self::select)?;
+                self.need_sym(")")?;
+                return self.node(pos, Kind::Scalar(s.into()));
             }
             let a = self.expr()?;
             self.need_sym(")")?;
@@ -649,6 +738,12 @@ impl Parser<'_> {
         }
         if self.word("CASE") {
             return self.nested(|p| p.case(pos));
+        }
+        if self.is_word("EXISTS") && self.next_is(&Tok::Sym("(")) {
+            self.at += 2;
+            let s = self.nested(Self::select)?;
+            self.need_sym(")")?;
+            return self.node(pos, Kind::Exists(s.into()));
         }
         if matches!(self.tok(), Tok::Word(_)) && self.next_is(&Tok::Sym("(")) {
             // Before `ident`, so that e.g. LEFT(x, 1) is reported as a function.
@@ -717,6 +812,14 @@ impl Parser<'_> {
         TextFn::replace(&pattern, &with).or_else(|e| semantic(at, e.to_string()))
     }
 
+    /// A position or number of characters.
+    fn character(&mut self) -> Res<u64> {
+        if !matches!(self.tok(), Tok::Number(_)) {
+            return unsupported(self.pos(), "SUBSTRING with a position or length that is no non-negative integer literal");
+        }
+        self.count("SUBSTRING")
+    }
+
     /// After `name(`.
     fn call(&mut self, pos: usize, name: &str) -> Res<Ast> {
         let lower = name.to_ascii_lowercase();
@@ -725,6 +828,22 @@ impl Parser<'_> {
             let f = if lower == "strlen" { TextFn::ByteLength } else { self.regex()? };
             self.need_sym(")")?;
             return self.node(pos, Kind::Text(f, arg.into()));
+        }
+        if let "substring" | "substr" = lower.as_str() {
+            let arg = self.expr()?;
+            let words = self.word("FROM");
+            if !words {
+                self.need_sym(",")?;
+            }
+            let at = self.pos();
+            let first = self.character()?;
+            let more = if words { self.word("FOR") } else { self.sym(",") };
+            let take = if more { self.character()? } else { u64::MAX };
+            self.need_sym(")")?;
+            if first == 0 {
+                return unsupported(at, "SUBSTRING from before the first character");
+            }
+            return self.node(pos, Kind::Text(TextFn::Substring { skip: first - 1, take }, arg.into()));
         }
         if lower == "extract" {
             let at = self.pos();

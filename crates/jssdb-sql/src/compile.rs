@@ -3,15 +3,18 @@ use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, JoinKind, MAX_NODES, Node, SortKey, build};
 use crate::types::{Type, Unit};
 use jssdb_types::{Value, decimal, time};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Bounds total work, including re-binding and the copies BETWEEN and IN make,
 /// so that a short query cannot expand exponentially.
 const MAX_WORK: usize = 1_000_000;
 
+/// Where the columns of subqueries in HAVING start until the grouping has been built.
+const LATE: usize = 1 << 32;
+
 pub fn compile(select: &Select, catalog: &dyn Catalog) -> Res<Query> {
-    let mut c = Compiler { catalog, work: 0 };
-    let r = c.select(select)?;
+    let mut c = Compiler { catalog, work: 0, values: HashMap::new() };
+    let r = c.select(select, None)?;
     let meanings = r.columns.iter().map(|(_, t)| t.meaning()).collect();
     Ok(Query { plan: r.node.into_plan(catalog), hidden: r.hidden, meanings })
 }
@@ -33,9 +36,26 @@ struct Column {
     at: usize,
 }
 
-struct Scope {
+struct Scope<'p> {
     tables: Vec<Option<String>>,
     columns: Vec<Column>,
+    /// Of the query around a subquery, whose rows the subquery's WHERE may refer to.
+    parent: Option<&'p Scope<'p>>,
+}
+
+/// A plan under construction, with its column names.
+struct Rows {
+    node: Node,
+    names: Vec<String>,
+}
+
+/// A subquery used as a value: at most one row for each combination of its keys.
+struct Scalar {
+    rows: Rows,
+    /// Pairs of an expression over the rows around the subquery and a column of `rows`.
+    keys: Vec<(Expr, usize)>,
+    /// Over the columns of `rows`, which are NULL if there is no row.
+    value: Bound,
 }
 
 #[derive(Clone)]
@@ -54,9 +74,11 @@ type Agg = (Func, Option<Expr>, Type);
 /// What column names refer to.
 enum Context<'a> {
     /// Rows of the first `tables` sources. The text names the clause.
-    Rows { scope: &'a Scope, tables: usize, clause: &'static str },
+    Rows { scope: &'a Scope<'a>, tables: usize, clause: &'static str },
+    /// Pairs of a row around a subquery, `width` columns wide, and a row of the subquery.
+    Both { scope: &'a Scope<'a>, width: usize },
     /// The output of an aggregation: `keys`, then `aggs`.
-    Groups { scope: &'a Scope, keys: &'a [Bound], aggs: &'a mut Vec<Agg> },
+    Groups { scope: &'a Scope<'a>, keys: &'a [Bound], aggs: &'a mut Vec<Agg> },
 }
 
 struct Output {
@@ -67,6 +89,8 @@ struct Output {
 struct Compiler<'a> {
     catalog: &'a dyn Catalog,
     work: usize,
+    /// The subqueries in the expression being bound, by position.
+    values: HashMap<usize, Bound>,
 }
 
 /// The cost of copying a plan.
@@ -137,6 +161,109 @@ fn for_each_column(a: &Ast, f: &mut dyn FnMut(Option<&str>, &str)) {
     a.kind.children().into_iter().for_each(|c| for_each_column(c, f));
 }
 
+/// The subqueries in an expression, without those inside aggregates or other subqueries.
+fn subqueries<'a>(a: &'a Ast, out: &mut Vec<(&'a Ast, &'a Select)>) {
+    if !a.has_subquery || matches!(a.kind, Kind::Aggregate(..)) {
+        return;
+    }
+    if let Kind::Scalar(s) | Kind::Exists(s) | Kind::InSelect(_, s) = &a.kind {
+        out.push((a, s));
+    }
+    a.kind.children().into_iter().for_each(|c| subqueries(c, out));
+}
+
+fn is_grouped(s: &Select) -> bool {
+    let in_items = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_aggregate);
+    !s.group.is_empty() || s.having.is_some() || s.items.iter().any(in_items) || s.order.iter().any(|o| o.ast.has_aggregate)
+}
+
+/// Whether all but SELECT, FROM and WHERE is missing, apart from grouping.
+fn is_plain(s: &Select) -> bool {
+    s.group.is_empty() && s.having.is_none() && s.order.is_empty() && s.limit.is_none() && s.offset == 0
+}
+
+fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
+    let g = |x: Box<Expr>| Box::new(replace_columns(*x, f));
+    match e {
+        Expr::Column(i) => f(i),
+        Expr::Literal(..) => e,
+        Expr::Arith(op, a, b) => Expr::Arith(op, g(a), g(b)),
+        Expr::Compare(op, a, b) => Expr::Compare(op, g(a), g(b)),
+        Expr::And(a, b) => Expr::And(g(a), g(b)),
+        Expr::Or(a, b) => Expr::Or(g(a), g(b)),
+        Expr::Not(a) => Expr::Not(g(a)),
+        Expr::IsNull(a) => Expr::IsNull(g(a)),
+        Expr::ToF64(a) => Expr::ToF64(g(a)),
+        Expr::If(c, a, b) => Expr::If(g(c), g(a), g(b)),
+        Expr::Text(t, a) => Expr::Text(t, g(a)),
+        Expr::DatePart(p, a) => Expr::DatePart(p, g(a)),
+    }
+}
+
+fn moved(b: Bound, by: usize) -> Bound {
+    Bound { expr: replace_columns(b.expr, &|i| build::col(i + by)), ..b }
+}
+
+impl Rows {
+    /// With columns that hold the expressions. Without any expression that is a constant,
+    /// so that in a join every row meets every other.
+    fn keyed(mut self, exprs: Vec<Expr>) -> (Rows, Vec<usize>) {
+        let mut extra = Vec::new();
+        let mut at = Vec::new();
+        let constant = exprs.is_empty().then(|| build::int(1));
+        for e in exprs.into_iter().chain(constant) {
+            at.push(match e {
+                Expr::Column(i) => i,
+                e => {
+                    extra.push(e);
+                    self.names.len() + extra.len() - 1
+                }
+            });
+        }
+        if !extra.is_empty() {
+            let mut exprs = columns_in_order(self.names.clone());
+            let names = unused(&self.names, extra.len());
+            exprs.extend(names.iter().cloned().zip(extra));
+            self = Rows { node: Node::Project { exprs, input: self.node.into() }, names: [self.names, names].concat() };
+        }
+        (self, at)
+    }
+
+    /// Under names that `other` does not have.
+    fn beside(self, other: &Rows) -> Rows {
+        let names = unused(&other.names, self.names.len());
+        Rows { node: Node::Project { exprs: columns_in_order(names.clone()), input: self.node.into() }, names }
+    }
+
+    /// Append the columns of a subquery. The value then refers to the result.
+    fn with(self, s: Scalar) -> (Rows, Bound) {
+        let (outer, inner): (Vec<_>, Vec<_>) = s.keys.into_iter().map(|(o, i)| (o, build::col(i))).unzip();
+        let (left, l) = self.keyed(outer);
+        let (right, r) = s.rows.keyed(inner);
+        let right = right.beside(&left);
+        let on: Vec<_> = l.into_iter().zip(r).collect();
+        let value = moved(s.value, left.names.len());
+        let node = left.node.join_as(JoinKind::Left, right.node, &on, None);
+        (Rows { node, names: [left.names, right.names].concat() }, value)
+    }
+}
+
+/// `n` names that are not among `names`.
+fn unused(names: &[String], n: usize) -> Vec<String> {
+    let taken = |prefix: &str| names.iter().any(|n| n.starts_with(prefix));
+    let prefix = (0..).map(|i| format!("q{i}.")).find(|p| !taken(p)).expect("names are finite");
+    (0..n).map(|i| format!("{prefix}{i}")).collect()
+}
+
+/// Not known of anything but columns of tables and literals.
+fn never_null(b: &Bound, scope: &Scope) -> bool {
+    match &b.expr {
+        Expr::Column(i) => scope.columns.iter().any(|c| c.used && c.at == *i && !c.nullable),
+        Expr::Literal(_, v) => *v != Value::Null,
+        _ => false,
+    }
+}
+
 fn columns_in_order(names: Vec<String>) -> Vec<(String, Expr)> {
     names.into_iter().enumerate().map(|(i, n)| (n, build::col(i))).collect()
 }
@@ -145,7 +272,7 @@ fn columns_in_order(names: Vec<String>) -> Vec<(String, Expr)> {
 fn distinct_names(names: Vec<String>) -> Vec<String> {
     let mut taken: HashSet<String> = names.iter().cloned().collect();
     let mut seen = HashSet::new();
-    let mut next = std::collections::HashMap::<String, usize>::new();
+    let mut next = HashMap::<String, usize>::new();
     names
         .into_iter()
         .map(|n| {
@@ -239,7 +366,20 @@ fn shared_equalities(a: &Ast) -> Vec<&Ast> {
     shared.into_iter().map(|(_, p)| p).collect()
 }
 
-impl Scope {
+impl Scope<'_> {
+    /// Whether an expression refers to its own query and whether to the one around it.
+    fn sides(&self, a: &Ast) -> (bool, bool) {
+        let (mut own, mut outer) = (false, false);
+        for_each_column(a, &mut |t, n| {
+            if self.matches(t, n, self.tables.len()).next().is_some() {
+                own = true;
+            } else {
+                outer |= self.parent.is_some_and(|p| p.matches(t, n, p.tables.len()).next().is_some());
+            }
+        });
+        (own, outer)
+    }
+
     fn matches<'a>(&'a self, table: Option<&'a str>, name: &'a str, tables: usize) -> impl Iterator<Item = usize> + 'a {
         let hit = move |c: &Column| {
             c.source < tables
@@ -256,7 +396,14 @@ impl Scope {
             (Some(_), Some(_)) => {
                 semantic(at, format!("column {} is ambiguous; qualify it", show(table, name)))
             }
-            _ => semantic(at, format!("unknown column {}", show(table, name))),
+            _ => {
+                let mut around = std::iter::successors(self.parent, |p| p.parent);
+                if around.any(|p| p.matches(table, name, p.tables.len()).next().is_some()) {
+                    let m = "of an outer query; only WHERE may refer to it, and only one level up";
+                    return unsupported(at, format!("here the column {} {m}", show(table, name)));
+                }
+                semantic(at, format!("unknown column {}", show(table, name)))
+            }
         }
     }
 }
@@ -267,22 +414,27 @@ impl Compiler<'_> {
         if self.work > MAX_WORK { too_large(at, "query needs too much work to compile") } else { Ok(()) }
     }
 
-    fn select(&mut self, s: &Select) -> Res<Relation> {
-        let mut scope = Scope { tables: vec![], columns: vec![] };
+    /// FROM and WHERE. Returns also the parts of WHERE that refer to the query around this one.
+    fn rows<'s, 'p>(&mut self, s: &'s Select, parent: Option<&'p Scope<'p>>) -> Res<(Rows, Scope<'p>, Vec<&'s Ast>)> {
+        let mut scope = Scope { tables: vec![], columns: vec![], parent };
         let mut inputs = Vec::new();
         for src in &s.from {
             inputs.push(self.open(src, &mut scope)?);
         }
         self.mark_used(s, &mut scope)?;
-        let mut node = self.join(s, inputs, &mut scope)?;
+        let (rows, correlated) = self.join(s, inputs, &mut scope)?;
+        Ok((rows, scope, correlated))
+    }
+
+    fn select(&mut self, s: &Select, parent: Option<&Scope>) -> Res<Relation> {
+        let (Rows { mut node, .. }, scope, correlated) = self.rows(s, parent)?;
+        if let Some(part) = correlated.first() {
+            return unsupported(part.pos, "a reference to an outer query from this kind of subquery");
+        }
         let scope = &scope;
         let all = s.from.len();
 
-        let in_items = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_aggregate);
-        let grouped = !s.group.is_empty()
-            || s.having.is_some()
-            || s.items.iter().any(in_items)
-            || s.order.iter().any(|o| o.ast.has_aggregate);
+        let grouped = is_grouped(s);
         let mut keys = Vec::new();
         for g in &s.group {
             let k = self.group_key(g, s, scope)?;
@@ -300,7 +452,10 @@ impl Compiler<'_> {
         let mut outputs = self.outputs(s, scope, &mut ctx)?;
         let visible = outputs.len();
         // Bound before the ORDER BY keys only to report errors in reading order.
-        let having = s.having.as_ref().map(|h| self.predicates(h, &mut ctx)).transpose()?;
+        let (mut having, mut late) = (Vec::new(), Vec::new());
+        if let Some(h) = &s.having {
+            (having, late) = self.having(h, scope, &mut ctx)?;
+        }
         let mut sort = Vec::new();
         for o in &s.order {
             let column = self.order_key(o, visible, &mut outputs, &mut ctx)?;
@@ -311,10 +466,15 @@ impl Compiler<'_> {
             if keys.is_empty() && aggs.is_empty() {
                 aggs.push((Func::Plain(AggFunc::Count), None, Type::Int64));
             }
-            node = self.grouping(s, keys, aggs, scope, node)?;
-        }
-        if let Some(h) = having {
-            node = apply_filters(h, node);
+            let names = (0..keys.len()).map(|i| format!("k{i}")).chain((0..aggs.len()).map(|i| format!("a{i}"))).collect();
+            let mut rows = Rows { node: self.grouping(s, keys, aggs, scope, node)?, names };
+            let width = rows.names.len();
+            for l in late {
+                rows = rows.with(l).0;
+            }
+            let settled = |i: usize| build::col(if i >= LATE { i - LATE + width } else { i });
+            having.iter_mut().for_each(|h| h.expr = replace_columns(h.expr.clone(), &settled));
+            node = apply_filters(having, rows.node);
         }
         let columns: Vec<_> = distinct_names(outputs.iter().map(|o| o.name.clone()).collect())
             .into_iter()
@@ -437,7 +597,7 @@ impl Compiler<'_> {
         }
         let mut nullable = Vec::new();
         let mut rel = match &src.input {
-            Input::Subquery(s) => self.select(s)?,
+            Input::Subquery(s) => self.select(s, scope.parent)?,
             Input::Table(t) => {
                 let Some(schema) = self.catalog.table_schema(t) else {
                     return semantic(src.pos, format!("unknown table '{}'", clip(t)));
@@ -477,7 +637,7 @@ impl Compiler<'_> {
             match item {
                 Item::Star { table, pos } => {
                     self.spend(*pos, scope.columns.len())?;
-                    let Scope { tables, columns } = &mut *scope;
+                    let Scope { tables, columns, .. } = &mut *scope;
                     for c in columns {
                         c.used |= table.is_none() || tables[c.source] == *table;
                     }
@@ -490,7 +650,12 @@ impl Compiler<'_> {
         asts.extend(s.order.iter().map(|o| &o.ast));
         for a in asts {
             let mut names = Vec::new();
-            for_each_column(a, &mut |t, n| names.push((t.map(str::to_string), n.to_string())));
+            let mut add = |a: &Ast| for_each_column(a, &mut |t, n| names.push((t.map(str::to_string), n.to_string())));
+            add(a);
+            // What a subquery's WHERE names may belong to this query.
+            let mut inner = Vec::new();
+            subqueries(a, &mut inner);
+            inner.iter().filter_map(|(_, s)| s.filter.as_ref()).for_each(&mut add);
             for (t, n) in names {
                 self.spend(a.pos, 1 + scope.columns.len() / 16)?;
                 let hits: Vec<_> = scope.matches(t.as_deref(), &n, scope.tables.len()).collect();
@@ -540,8 +705,8 @@ impl Compiler<'_> {
     /// Sources are joined in the order written, but one that no key connects waits for others.
     /// A LEFT JOIN only needs the sources its own condition refers to. It commutes with the inner
     /// joins that do not refer to its columns, and all others come later.
-    fn join(&mut self, s: &Select, inputs: Vec<Relation>, scope: &mut Scope) -> Res<Node> {
-        let mut conditions = self.conditions(s, scope)?;
+    fn join<'s>(&mut self, s: &'s Select, inputs: Vec<Relation>, scope: &mut Scope) -> Res<(Rows, Vec<&'s Ast>)> {
+        let (mut conditions, correlated) = self.conditions(s, scope)?;
         let mut waiting: Vec<_> = inputs.into_iter().enumerate().rev().collect();
         let (first, rel) = waiting.pop().expect("the parser requires a source");
         let (mut left, mut left_names) = self.place(first, rel, scope);
@@ -627,21 +792,33 @@ impl Compiler<'_> {
             };
             placed.insert(source);
         }
+        let mut rows = Rows { node: left, names: left_names };
         let mut filters = Vec::new();
         for c in conditions.iter().filter(|c| !c.used && !c.implied) {
-            filters.push(self.bool(c.ast, &mut Context::Rows { scope, tables: c.tables, clause: c.clause })?);
+            if c.ast.has_subquery && c.clause == "WHERE" {
+                rows.node = apply_filters(std::mem::take(&mut filters), rows.node);
+                rows = self.subquery_condition(c.ast, rows, scope, &mut filters)?;
+            } else {
+                filters.push(self.bool(c.ast, &mut Context::Rows { scope, tables: c.tables, clause: c.clause })?);
+            }
         }
-        Ok(apply_filters(filters, left))
+        rows.node = apply_filters(filters, rows.node);
+        Ok((rows, correlated))
     }
 
-    /// The parts of ON, in the order of the sources, and then those of WHERE.
-    fn conditions<'s>(&mut self, s: &'s Select, scope: &Scope) -> Res<Vec<Condition<'s>>> {
-        let mut out = Vec::new();
+    /// The parts of ON, in the order of the sources, and then those of WHERE, except for those
+    /// that refer to the query around, which come separately.
+    fn conditions<'s>(&mut self, s: &'s Select, scope: &Scope) -> Res<(Vec<Condition<'s>>, Vec<&'s Ast>)> {
+        let (mut out, mut correlated) = (Vec::new(), Vec::new());
         let ons = s.from.iter().enumerate().filter_map(|(i, f)| Some((f.on.as_ref()?, i + 1, "ON")));
         for (ast, tables, clause) in ons.chain(s.filter.iter().map(|f| (f, s.from.len(), "WHERE"))) {
             let mut parts = Vec::new();
             conjuncts(ast, &mut parts);
             for p in parts {
+                if clause == "WHERE" && scope.sides(p).1 {
+                    correlated.push(p);
+                    continue;
+                }
                 let shared = if s.from.len() > 1 { shared_equalities(p) } else { vec![] };
                 self.spend(p.pos, 1 + shared.len())?;
                 let outer = (clause == "ON" && s.from[tables - 1].left).then_some(tables - 1);
@@ -654,9 +831,9 @@ impl Compiler<'_> {
             }
         }
         if s.from.len() == 1 {
-            return Ok(out);
+            return Ok((out, correlated));
         }
-        for c in &mut out {
+        for c in out.iter_mut().filter(|c| !c.ast.has_subquery) {
             let Kind::Compare(CmpOp::Eq, a, b) = &c.ast.kind else { continue };
             let mut ctx = Context::Rows { scope, tables: c.tables, clause: c.clause };
             // Errors are reported when the condition is used.
@@ -668,7 +845,213 @@ impl Compiler<'_> {
             }
             c.sides = Some((sources(a, scope, c.tables), sources(b, scope, c.tables)));
         }
-        Ok(out)
+        Ok((out, correlated))
+    }
+
+    /// Apply a part of WHERE that contains subqueries. What a filter can check is left to `filters`.
+    fn subquery_condition(&mut self, a: &Ast, mut rows: Rows, scope: &Scope, filters: &mut Vec<Bound>) -> Res<Rows> {
+        let mut found = Vec::new();
+        subqueries(a, &mut found);
+        found.retain(|(a, _)| matches!(a.kind, Kind::Scalar(_)));
+        for (at, s) in &found {
+            let (joined, value) = rows.with(self.scalar(at.pos, s, scope)?);
+            rows = joined;
+            self.values.insert(at.pos, value);
+        }
+        let (test, negated) = match &a.kind {
+            Kind::Not(x) => (&**x, true),
+            _ => (a, false),
+        };
+        match &test.kind {
+            Kind::Exists(s) => rows = self.semi_join(test.pos, negated, None, s, rows, scope, filters)?,
+            Kind::InSelect(x, s) => rows = self.semi_join(test.pos, negated, Some(x), s, rows, scope, filters)?,
+            _ => {
+                let mut ctx = Context::Rows { scope, tables: scope.tables.len(), clause: "WHERE" };
+                filters.push(self.bool(a, &mut ctx)?);
+            }
+        }
+        for (at, _) in found {
+            self.values.remove(&at.pos);
+        }
+        Ok(rows)
+    }
+
+    /// The parts of HAVING. Subqueries used as values are to be joined to the groups; until
+    /// then their columns count from `LATE`.
+    fn having(&mut self, h: &Ast, scope: &Scope, ctx: &mut Context) -> Res<(Vec<Bound>, Vec<Scalar>)> {
+        let mut found = Vec::new();
+        subqueries(h, &mut found);
+        let (mut late, mut at) = (Vec::new(), LATE);
+        for (a, s) in found.iter().filter(|(a, _)| matches!(a.kind, Kind::Scalar(_))) {
+            let q = self.scalar(a.pos, s, scope)?;
+            if !q.keys.is_empty() {
+                return unsupported(a.pos, "a reference to an outer query from a subquery in HAVING");
+            }
+            // Without keys `Rows::with` adds a constant to both sides.
+            self.values.insert(a.pos, moved(q.value.clone(), at + 1));
+            at += q.rows.names.len() + 2;
+            late.push(q);
+        }
+        let parts = self.predicates(h, ctx)?;
+        for (a, _) in found {
+            self.values.remove(&a.pos);
+        }
+        Ok((parts, late))
+    }
+
+    /// A pair of expressions that a correlated part compares for equality: one over the rows
+    /// around the subquery and one over its own.
+    fn correlation(&mut self, a: &Ast, scope: &Scope) -> Res<Option<(Bound, Bound)>> {
+        let Kind::Compare(CmpOp::Eq, x, y) = &a.kind else { return Ok(None) };
+        let swapped = match (scope.sides(x), scope.sides(y)) {
+            _ if a.has_subquery => return Ok(None),
+            ((false, true), (true, false)) => false,
+            ((true, false), (false, true)) => true,
+            _ => return Ok(None),
+        };
+        let parent = scope.parent.expect("the part refers to it");
+        let context = |scope| Context::Rows { scope, tables: scope.tables.len(), clause: "WHERE" };
+        let (first, second) = if swapped { (scope, parent) } else { (parent, scope) };
+        let (x, y) = (self.bind(x, &mut context(first))?, self.bind(y, &mut context(second))?);
+        let (x, y, _) = unify(a.pos, x, y)?;
+        Ok(Some(if swapped { (y, x) } else { (x, y) }))
+    }
+
+    /// The only output of a subquery.
+    fn only<T>(&self, pos: usize, mut outputs: Vec<T>) -> Res<T> {
+        match (outputs.pop(), outputs.len()) {
+            (Some(o), 0) => Ok(o),
+            (_, n) => semantic(pos, format!("this subquery must have one column, not {}", n + 1)),
+        }
+    }
+
+    /// A subquery used as a value, seen from the rows of `outer`. If it refers to them, it is
+    /// computed once for each value it compares them with, not once for each row.
+    fn scalar(&mut self, pos: usize, s: &Select, outer: &Scope) -> Res<Scalar> {
+        self.spend(pos, 1)?;
+        let one_row = is_grouped(s) && s.group.is_empty();
+        if !(one_row && is_plain(s)) {
+            if !one_row && s.limit.is_none_or(|n| n > 1) {
+                return unsupported(pos, "a subquery that may return several rows as a value");
+            }
+            let r = self.select(s, Some(outer))?;
+            let names = unused(&[], r.columns.len() + r.hidden);
+            let (_, ty) = self.only(pos, r.columns)?;
+            let value = Bound { expr: build::col(0), ty: Some(ty), fallible: false, size: 1 };
+            return Ok(Scalar { rows: Rows { node: r.node, names }, keys: vec![], value });
+        }
+        let (rows, scope, correlated) = self.rows(s, Some(outer))?;
+        let (mut keys, mut own) = (Vec::new(), Vec::new());
+        for part in correlated {
+            let Some((theirs, ours)) = self.correlation(part, &scope)? else {
+                return unsupported(part.pos, "a subquery used as a value that refers to an outer query by more than equalities");
+            };
+            keys.push((theirs.expr, own.len()));
+            own.push(ours);
+        }
+        // Without the keys, because a column is no aggregate just because it is compared.
+        let mut aggs = Vec::new();
+        let outputs = self.outputs(s, &scope, &mut Context::Groups { scope: &scope, keys: &[], aggs: &mut aggs })?;
+        let value = self.only(pos, outputs)?.bound;
+        self.copies(pos, &value, 4)?;
+        let n = own.len();
+        // Where nothing matches there is no group, but a count is 0.
+        let counts: Vec<_> = aggs.iter().map(|(f, ..)| matches!(f, Func::CountDistinct | Func::Plain(AggFunc::Count))).collect();
+        let expr = replace_columns(value.expr, &|i| match counts[i] {
+            true => build::if_else(build::is_null(build::col(n + i)), build::int(0), build::col(n + i)),
+            false => build::col(n + i),
+        });
+        let names = unused(&[], n + aggs.len());
+        let node = self.grouping(s, own, aggs, &scope, rows.node)?;
+        Ok(Scalar { rows: Rows { node, names }, keys, value: Bound { expr, size: value.size * 4, ..value } })
+    }
+
+    /// `[NOT] EXISTS (s)`, or `x [NOT] IN (s)`: the rows with a match in the subquery, or those
+    /// without one.
+    #[allow(clippy::too_many_arguments)]
+    fn semi_join(
+        &mut self,
+        pos: usize,
+        negated: bool,
+        x: Option<&Ast>,
+        s: &Select,
+        rows: Rows,
+        outer: &Scope,
+        filters: &mut Vec<Bound>,
+    ) -> Res<Rows> {
+        self.spend(pos, 1)?;
+        let mut pairs = Vec::new();
+        let mut others = Vec::new();
+        let (inner, scope, y) = if is_plain(s) && !is_grouped(s) {
+            let (inner, scope, correlated) = self.rows(s, Some(outer))?;
+            for part in correlated {
+                match self.correlation(part, &scope)? {
+                    Some(p) => pairs.push(p),
+                    None => others.push(part),
+                }
+            }
+            let all = s.from.len();
+            let outputs = self.outputs(s, &scope, &mut Context::Rows { scope: &scope, tables: all, clause: "SELECT" })?;
+            let y = x.map(|_| self.only(pos, outputs)).transpose()?.map(|o| o.bound);
+            (inner, scope, y)
+        } else {
+            let r = self.select(s, Some(outer))?;
+            let names = unused(&[], r.columns.len() + r.hidden);
+            let y = x.map(|_| self.only(pos, r.columns)).transpose()?;
+            let y = y.map(|(_, ty)| Bound { expr: build::col(0), ty: Some(ty), fallible: false, size: 1 });
+            (Rows { node: r.node, names }, Scope { tables: vec![], columns: vec![], parent: None }, y)
+        };
+        // `x NOT IN (s)` is NULL and not true if x is NULL or a value of s is, unless s is empty.
+        let mut unknown = None;
+        let mut counts = None;
+        if let (Some(x), Some(y)) = (x, y) {
+            let x = self.bind(x, &mut Context::Rows { scope: outer, tables: outer.tables.len(), clause: "WHERE" })?;
+            let (x, y, _) = unify(pos, x, y)?;
+            let certain = !negated || never_null(&x, outer) && never_null(&y, &scope);
+            if !certain && !(pairs.is_empty() && others.is_empty()) {
+                self.copies(pos, &x, 2)?;
+                self.copies(pos, &y, 2)?;
+                unknown = Some((x, y));
+            } else {
+                if !certain {
+                    self.copies(pos, &x, 2)?;
+                    self.spend(pos, node_weight(&inner.node))?;
+                    let count = |name: &str, arg| Aggregate { name: name.into(), func: AggFunc::Count, arg };
+                    let aggs = vec![count("n", None), count("c", Some(y.expr.clone()))];
+                    let node = Node::Aggregate { keys: vec![], aggs, input: inner.node.clone().into() };
+                    counts = Some((node, x.clone()));
+                }
+                pairs.push((x, y));
+            }
+        }
+        let (theirs, ours): (Vec<_>, Vec<_>) = pairs.into_iter().map(|(a, b)| (a.expr, b.expr)).unzip();
+        let (left, l) = rows.keyed(theirs);
+        let (right, r) = inner.keyed(ours);
+        let on: Vec<_> = l.into_iter().zip(r).collect();
+        let width = left.names.len();
+        let mut conditions = Vec::new();
+        for part in others {
+            conditions.push(self.bool(part, &mut Context::Both { scope: &scope, width })?);
+        }
+        if let Some((x, y)) = unknown {
+            let y = moved(y, width);
+            let null = |b: &Bound| Bound { expr: build::is_null(b.expr.clone()), ty: Some(Type::Bool), size: b.size + 1, ..*b };
+            conditions.push(chain(vec![null(&x), null(&y), compare(pos, CmpOp::Eq, x, y)?], build::or));
+        }
+        let condition = (!conditions.is_empty()).then(|| chain(conditions, build::and).expr);
+        let kind = if negated { JoinKind::Anti } else { JoinKind::Semi };
+        let right = right.beside(&left);
+        let mut rows = Rows { node: left.node.join_as(kind, right.node, &on, condition), names: left.names };
+        if let Some((node, x)) = counts {
+            let n = Bound { expr: build::col(0), ty: Some(Type::Int64), fallible: false, size: 1 };
+            let (joined, n) = rows.with(Scalar { rows: Rows { node, names: vec!["n".into(), "c".into()] }, keys: vec![], value: n });
+            rows = joined;
+            let c = moved(n.clone(), 1);
+            let empty = build::cmp(CmpOp::Eq, n.expr.clone(), build::int(0));
+            let known = build::and(build::not(build::is_null(x.expr.clone())), build::cmp(CmpOp::Eq, n.expr, c.expr));
+            filters.push(Bound { expr: build::or(empty, known), ty: Some(Type::Bool), size: x.size + 9, ..x });
+        }
+        Ok(rows)
     }
 
     fn group_key(&mut self, g: &Ast, s: &Select, scope: &Scope) -> Res<Bound> {
@@ -801,7 +1184,7 @@ impl Compiler<'_> {
         self.spend(pos, 1)?;
         let b = Bound { expr: build::col(c.at), ty: Some(c.ty), fallible: false, size: 1 };
         match ctx {
-            Context::Rows { .. } => Ok(b),
+            Context::Rows { .. } | Context::Both { .. } => Ok(b),
             Context::Groups { keys, .. } => {
                 self.spend(pos, keys.len() / 8)?;
                 match keys.iter().position(|k| same(&k.expr, &b.expr)) {
@@ -821,6 +1204,7 @@ impl Compiler<'_> {
         // An expression equal to a grouping key denotes that key.
         if let Context::Groups { scope, keys, .. } = ctx
             && !a.has_aggregate
+            && !a.has_subquery
             && !keys.is_empty()
             && !matches!(a.kind, Kind::Column { .. })
         {
@@ -840,6 +1224,16 @@ impl Compiler<'_> {
         Ok(match &a.kind {
             Kind::Column { table, name } => {
                 let (scope, tables) = match ctx {
+                    Context::Both { scope, width } => {
+                        let here = scope.matches(table.as_deref(), name, scope.tables.len()).next().is_some();
+                        let (from, by) = match scope.parent {
+                            Some(p) if !here => (p, 0),
+                            _ => (*scope, *width),
+                        };
+                        self.spend(pos, 1 + from.columns.len() / 16)?;
+                        let c = from.resolve(pos, table.as_deref(), name, from.tables.len())?;
+                        return Ok(moved(self.column(pos, c, ctx)?, by));
+                    }
                     Context::Rows { scope, tables, .. } => (*scope, *tables),
                     Context::Groups { scope, .. } => (*scope, scope.tables.len()),
                 };
@@ -975,6 +1369,16 @@ impl Compiler<'_> {
                     arith(pos, ArithOp::Sub, whole, before)?
                 }
             }
+            Kind::Scalar(_) => {
+                let Some(b) = self.values.get(&pos).cloned() else {
+                    return unsupported(pos, "a subquery as a value anywhere but in WHERE and HAVING");
+                };
+                self.spend(pos, b.size)?;
+                b
+            }
+            Kind::Exists(_) | Kind::InSelect(..) => {
+                return unsupported(pos, "EXISTS or IN with a subquery anywhere but as a whole part of WHERE, joined by AND");
+            }
             Kind::Aggregate(func, arg) => self.aggregate(pos, *func, arg.as_deref(), ctx)?,
         })
     }
@@ -1044,6 +1448,7 @@ impl Compiler<'_> {
     fn aggregate(&mut self, pos: usize, func: Func, arg: Option<&Ast>, ctx: &mut Context) -> Res<Bound> {
         let (scope, keys, aggs) = match ctx {
             Context::Groups { scope, keys, aggs } => (*scope, keys.len(), aggs),
+            Context::Both { .. } => return semantic(pos, "aggregates are not allowed in WHERE"),
             Context::Rows { clause, .. } => {
                 return semantic(pos, format!("aggregates are not allowed in {clause}"));
             }
