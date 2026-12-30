@@ -1,9 +1,146 @@
 # Optimizer
 
-There is no cost-based optimizer yet. Plans run in the order written. In particular, joins
-are not reordered: the right input is always the build side. Filters are not pushed down.
+The crate `jssdb-optimizer` rewrites plans, estimates their size and cost, records what
+queries did, learns which backend is fastest, and advises on storage layout. It is a library:
+nothing calls it until the engine is wired to it, so plans still run as written.
 
-Physical choices are fixed rules in the vectorized backend:
+Only the rewriter touches a query, and its output is validated like any other plan. All other
+parts merely rank alternatives that return exact results.
+
+## Use
+
+```rust
+stats.collect("orders", table);                              // after every table change
+let plan = rewrite(&plan, &db, &stats);
+let e = estimate(&plan, &stats);
+let candidates = [Candidate::new(models.current(), &e.features, backend, needs_compile), ...];
+let d = learner.decide(e.fingerprint, &candidates).unwrap(); // only backends that support the plan
+// run on d.backend(), stopping after d.time_limit() if there is one
+learner.observe(d, Outcome::Finished { one_time, execute });
+log.push(Record::new(&e, backend, rows, one_time, execute));
+```
+
+`calibrate(models.current(), log.records(), &config)` returns a new model to `install`.
+`advisor.advise(&log, &stats)` returns layout advice, which `apply(&advice.action, table)`
+turns into a new table. Tell the advisor with `applied`, and collect statistics again.
+
+## Rewrites
+
+- Constants are folded, `not` is pushed into comparisons, neutral operands are dropped.
+- Filters are split into conjuncts, moved through projections and into join inputs, and merged.
+- Sorts whose order nothing can see are dropped.
+- The join input estimated to be smaller goes to the right, where the hash table is built, if
+  the other is at least 1.5 times larger. A projection restores the column order and is
+  absorbed by a projection or aggregate above.
+
+Joins are not reordered beyond swapping two inputs, and filters stay above aggregates.
+
+Errors are part of the result, so no rewrite may evaluate a fallible expression on more or on
+fewer rows. Only i64 arithmetic can fail in an expression. Hence:
+
+| Rewrite | Legal only if |
+|---|---|
+| Move a filter through a projection | Neither the filter nor any projected expression can fail |
+| Move a conjunct into a join input | No conjunct of that filter can fail |
+| Merge two filters | Neither can fail; `and` evaluates both sides on every row |
+| Drop an operand, as in `x and false` | The operand cannot fail |
+| Fold a constant | Evaluating it does not fail; `1 / 0` stays |
+
+An output expression is not folded if that would change its nullability. A moved predicate may
+grow to at most 256 nodes. If a rewritten plan fails validation, for example by being too deep,
+the original is used. A wrong estimate can put the larger input on the build side, which costs
+time and memory and may hit the row limit where the original plan would not have.
+
+## Estimates
+
+`collect` reads one random row from each of 1024 equal parts of a table and takes minimum,
+maximum, NULL count, dictionary size and zone maps from storage. Filters and projections are
+estimated by running them on the sample, which handles any expression and correlated columns.
+Joins and aggregates use distinct counts. Above them no sample is left, and predicates are
+estimated from ranges and distinct counts, assuming independence.
+
+Distinct counts from a sample are too low for skewed columns. `sketch_distinct` replaces them
+with a sketch over all rows. Both calls return the rows read and the time spent.
+
+Weak spots: conditions that match nothing in the sample are guessed at up to half a sample
+row (about 0.05% of the table), several correlated join keys, and skewed join keys. Column
+statistics are not refreshed automatically. Statistics of a table with another schema are
+ignored, and `Estimate::complete` is then false.
+
+`cargo run --release -p jssdb-optimizer --example estimate_quality [ROWS]` prints the q-error
+of 18 queries on generated data, with and without sketches.
+
+## Cost model
+
+Per backend kind, predicted time is a sum of 13 non-negative coefficients times amounts of
+work: bytes and rows scanned, expression evaluations, groups, build and probe rows, and so on.
+Shared work is divided by the thread count. Compilation is predicted separately, per operator.
+
+**The default coefficients are uncalibrated guesses.** `calibrate` fits them to telemetry by
+bounded least squares on relative errors, discounting outliers. It holds out a quarter of the
+queries, with all their runs, and rejects a fit whose predictions for them are off by more than
+1.5 times at the median or 4 times at the 90th percentile, or which is no better than the
+calibrated model in use. Terms that never occurred are listed and keep their old coefficient.
+A kind without an accepted fit stays as it was, so calibrate all kinds before comparing them.
+`ModelStore` keeps the last 16 versions for `rollback`.
+
+Dividing by the thread count is a simplification: memory bandwidth limits scans earlier.
+
+## Telemetry
+
+A log keeps the latest records up to its capacity: fingerprint, features, estimated and actual
+result rows, backend, compile and execution time, and up to 64 column uses with their layout.
+Row counts inside the plan are not recorded, because the backends do not report them.
+
+The fingerprint ignores output names, literal values and the order of commutative operands. It
+includes rough estimated sizes and dictionary encoding. So queries that differ in constants
+share what was learned unless their sizes differ a lot. A collision can only cost time.
+
+The text form has a header and one line per record. When loading, every field is range-checked
+and bad lines are skipped and counted. The file size is for the caller to limit.
+
+## Learning
+
+The cheapest candidate by the cost model is the baseline. The rest is measurement:
+
+1. The baseline must have run three times in this process.
+2. In about one of four runs, an alternative is tried if it is predicted at most twice as slow.
+   Compiling is allowed once the query has cost as much time as compiling would.
+3. After three runs it is adopted if its median is 10% lower, otherwise blocked.
+4. An adopted backend whose recent median exceeds the baseline's by 20% is dropped and blocked.
+   Each block lasts twice as long as the last. The baseline is measured again now and then.
+
+**Budget.** Before exploring, the whole time limit of the run is reserved. The time beyond the
+usual median is then charged, or all of it if the run was stopped. If callers stop runs at
+`time_limit`, total extra time, as measured against that median, never exceeds the budget. If
+they cannot, the runs in flight may overshoot, and then exploration ends. The budget covers the
+learner's lifetime and is not refilled. Runs of an adopted backend that turns slow are not
+exploration: the guard limits them, the budget does not.
+
+Loaded telemetry never reaches the learner, so it can bias predictions but not the measured
+baseline or the budget. What was learned is not saved: a new process starts from the model.
+
+Decisions depend only on the seed and the observations. `set_enabled(false)` always gives the
+baseline. Changes are numbered, and `rollback_to` restores and blocks accordingly.
+
+## Layout advice
+
+The advisor weighs the time logged queries would have saved against the cost of building:
+
+- **Dictionary encoding** for plain text columns that are grouped by or compared with literals,
+  under the same size rule as `encode_text`.
+- **Sorting a table** by a numeric column with selective filters, so that zone maps skip most of
+  it. Rows are an unordered bag, so results stay the same. What queries on the currently
+  clustered column would lose is subtracted. The advice is for one sort order per table, not
+  for extra sorted copies.
+
+Advice needs a benefit of twice the build cost, room in the storage budget, and agreement of two
+evaluations with new records in between. After sorting, a table is left alone for 256 records.
+Encoding is never undone. The cost figures are uncalibrated placeholders in `AdvisorConfig`.
+
+## Fixed rules in the vectorized backend
+
+These choices are made during execution and do not use the optimizer:
 
 | Choice | Rule |
 |---|---|
@@ -14,6 +151,4 @@ Physical choices are fixed rules in the vectorized backend:
 | Dense join table | Key range at most four times the build rows |
 | Parallel merge | At least 20,000 groups across workers |
 
-The thresholds are judgement, checked on one machine and one dataset. They are the first
-candidates for calibration from telemetry (phase 5), with these rules kept as the fallback.
-No learning component exists.
+The thresholds are judgement, checked on one machine and one dataset.

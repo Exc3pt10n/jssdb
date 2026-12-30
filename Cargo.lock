@@ -45,6 +45,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jssdb-optimizer"
+version = "0.1.0"
+dependencies = [
+ "jssdb-execution",
+ "jssdb-jqir",
+ "jssdb-storage",
+ "jssdb-types",
+]
+
+[[package]]
 name = "jssdb-storage"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,318 @@
+//! Logical rewrites. Errors are observable, so a rewrite may neither evaluate a
+//! fallible expression on more rows nor on fewer. Only i64 arithmetic is fallible
+//! inside expressions, and a sum over i64 when it finishes.
+
+use crate::estimate::{Estimator, Rel};
+use crate::expr::{
+    children, conjuncts, eval, for_each_column, infallible, map_children, substitute, substituted_size,
+};
+use crate::stats::Statistics;
+use jssdb_jqir::{
+    Aggregate, Catalog, CmpOp, Expr, Node, Plan, ValidatedPlan, expr_field, node_schema, validate,
+};
+use jssdb_types::{DataType, Result, Schema, Value};
+
+/// Largest predicate that moving it below a projection may create.
+const MAX_PUSHED_SIZE: usize = 256;
+/// Swap join inputs only if the left one is estimated smaller by this factor.
+const SWAP_FACTOR: f64 = 1.5;
+
+/// Fold constants, push filters down, drop useless sorts and put the smaller join
+/// input on the right, where it becomes the hash table. The result has the same
+/// output schema and is validated again. If anything goes wrong, the original plan
+/// is returned.
+pub fn rewrite(plan: &ValidatedPlan, catalog: &dyn Catalog, stats: &Statistics) -> ValidatedPlan {
+    // Restoring column order after a swap deepens the plan, possibly too much.
+    for swap in [true, false] {
+        let r = Rewriter { plan, catalog };
+        let root = r.node(plan.root(), true).and_then(|root| {
+            if !swap {
+                return Ok(root);
+            }
+            let (root, _) = r.swap_joins(root, &mut Estimator::new(stats, &plan.plan().tables))?;
+            Ok(merge_projections(root))
+        });
+        let Ok(mut root) = root else { continue };
+        let ordered = |n: &Node| matches!(n, Node::Sort { .. } | Node::Limit { .. });
+        if ordered(&root) && !ordered(plan.root()) {
+            // An always-true filter was all that made the result unordered.
+            root = root.filter(Expr::Literal(DataType::Bool, Value::Bool(true)));
+        }
+        let new = validate(Plan { tables: plan.plan().tables.clone(), root }, catalog);
+        if let Ok(new) = new
+            && new.output_schema() == plan.output_schema()
+        {
+            return new;
+        }
+    }
+    plan.clone()
+}
+
+struct Rewriter<'a> {
+    plan: &'a ValidatedPlan,
+    catalog: &'a dyn Catalog,
+}
+
+impl Rewriter<'_> {
+    fn schema(&self, n: &Node) -> Result<Schema> {
+        node_schema(n, self.plan, self.catalog)
+    }
+
+    /// `keep_order` is set at the root and below a limit.
+    fn node(&self, n: &Node, keep_order: bool) -> Result<Node> {
+        Ok(match n {
+            Node::Scan { .. } => n.clone(),
+            Node::Filter { predicate, input } => {
+                let s = self.schema(input)?;
+                let predicate = fold(predicate, &s);
+                let input = self.node(input, false)?;
+                if infallible(&predicate, &s) {
+                    self.push(input, split(&predicate))?
+                } else {
+                    input.filter(predicate)
+                }
+            }
+            Node::Project { exprs, input } => {
+                let s = self.schema(input)?;
+                Node::Project { exprs: fold_named(exprs, &s), input: self.node(input, false)?.into() }
+            }
+            Node::Aggregate { keys, aggs, input } => {
+                let s = self.schema(input)?;
+                let agg = |a: &Aggregate| {
+                    let arg = a.arg.as_ref().map(|e| fold_field(e, &s));
+                    Aggregate { name: a.name.clone(), func: a.func, arg }
+                };
+                let aggs = aggs.iter().map(agg).collect();
+                Node::Aggregate { keys: fold_named(keys, &s), aggs, input: self.node(input, false)?.into() }
+            }
+            Node::Join { on, left, right } => Node::Join {
+                on: on.clone(),
+                left: self.node(left, false)?.into(),
+                right: self.node(right, false)?.into(),
+            },
+            // Order is lost above anything but a limit.
+            Node::Sort { input, .. } if !keep_order => self.node(input, false)?,
+            Node::Sort { keys, input } => self.node(input, false)?.sort(keys.clone()),
+            Node::Limit { count, input } => self.node(input, true)?.limit(*count),
+        })
+    }
+
+    /// Equivalent to filtering `n` by all of `preds`, none of which can fail.
+    /// Moving them below `n` is legal only if nothing passed on the way can fail,
+    /// because the rows they remove would have reached it.
+    fn push(&self, n: Node, preds: Vec<Expr>) -> Result<Node> {
+        if preds.is_empty() {
+            return Ok(n);
+        }
+        match n {
+            Node::Filter { predicate, input } if infallible(&predicate, &self.schema(&input)?) => {
+                let all = split(&predicate).into_iter().chain(preds).collect();
+                self.push(*input, all)
+            }
+            Node::Project { exprs, input } => {
+                let s = self.schema(&input)?;
+                if !exprs.iter().all(|(_, e)| infallible(e, &s)) {
+                    return Ok(filter_all(Node::Project { exprs, input }, preds));
+                }
+                let with: Vec<Expr> = exprs.iter().map(|(_, e)| e.clone()).collect();
+                let small = |p: &Expr| substituted_size(p, &with) <= MAX_PUSHED_SIZE;
+                let (below, above): (Vec<_>, Vec<_>) = preds.into_iter().partition(small);
+                let below = below.iter().flat_map(|p| split(&fold(&substitute(p, &with), &s))).collect();
+                let input = self.push(*input, below)?.into();
+                Ok(filter_all(Node::Project { exprs, input }, above))
+            }
+            Node::Join { on, left, right } => {
+                let width = self.schema(&left)?.fields.len();
+                let (mut l, mut r, mut above) = (vec![], vec![], vec![]);
+                for p in preds {
+                    let (mut in_left, mut in_right) = (false, false);
+                    for_each_column(&p, &mut |c| if c < width { in_left = true } else { in_right = true });
+                    match (in_left, in_right) {
+                        (true, true) => above.push(p),
+                        (false, true) => r.push(shift_down(&p, width)),
+                        _ => l.push(p),
+                    }
+                }
+                let (left, right) = (self.push(*left, l)?.into(), self.push(*right, r)?.into());
+                Ok(filter_all(Node::Join { on, left, right }, above))
+            }
+            n => Ok(filter_all(n, preds)),
+        }
+    }
+
+    /// Bottom-up, so that each join sees estimates of its final inputs.
+    fn swap_joins(&self, n: Node, est: &mut Estimator) -> Result<(Node, Rel)> {
+        let mut inputs = Vec::new();
+        let mut sub = |n: Box<Node>| -> Result<Box<Node>> {
+            let (n, rel) = self.swap_joins(*n, est)?;
+            inputs.push(rel);
+            Ok(n.into())
+        };
+        let n = match n {
+            Node::Scan { .. } => n,
+            Node::Filter { predicate, input } => Node::Filter { predicate, input: sub(input)? },
+            Node::Project { exprs, input } => Node::Project { exprs, input: sub(input)? },
+            Node::Aggregate { keys, aggs, input } => Node::Aggregate { keys, aggs, input: sub(input)? },
+            Node::Sort { keys, input } => Node::Sort { keys, input: sub(input)? },
+            Node::Limit { count, input } => Node::Limit { count, input: sub(input)? },
+            Node::Join { on, left, right } => Node::Join { on, left: sub(left)?, right: sub(right)? },
+        };
+        let swap = matches!(&inputs[..], [l, r] if l.rows * SWAP_FACTOR < r.rows);
+        let rel = est.derive(&n, inputs);
+        match n {
+            Node::Join { on, left, right } if swap && est.complete => {
+                let (l, r) = (self.schema(&left)?.fields, self.schema(&right)?.fields);
+                let (left_at, right_at) = (r.len()..r.len() + l.len(), 0..r.len());
+                let names = l.into_iter().chain(r).map(|f| f.name);
+                let exprs = names.zip(left_at.chain(right_at).map(Expr::Column)).collect();
+                let on = on.into_iter().map(|(a, b)| (b, a)).collect();
+                let join = Node::Join { on, left: right, right: left };
+                Ok((Node::Project { exprs, input: join.into() }, rel))
+            }
+            n => Ok((n, rel)),
+        }
+    }
+}
+
+/// Absorb projections that only rename, reorder or drop columns into a projection,
+/// aggregate or filter-free parent, which then reads the right column directly.
+fn merge_projections(n: Node) -> Node {
+    let plain = |exprs: &[(String, Expr)]| exprs.iter().all(|(_, e)| matches!(e, Expr::Column(_)));
+    let below = |input: Box<Node>| -> (Option<Vec<Expr>>, Box<Node>) {
+        match merge_projections(*input) {
+            Node::Project { exprs, input } if plain(&exprs) => {
+                (Some(exprs.into_iter().map(|(_, e)| e).collect()), input)
+            }
+            n => (None, n.into()),
+        }
+    };
+    let through = |exprs: Vec<(String, Expr)>, with: &Option<Vec<Expr>>| match with {
+        Some(w) => exprs.into_iter().map(|(n, e)| (n, substitute(&e, w))).collect(),
+        None => exprs,
+    };
+    match n {
+        Node::Scan { .. } => n,
+        Node::Project { exprs, input } => {
+            let (with, input) = below(input);
+            Node::Project { exprs: through(exprs, &with), input }
+        }
+        Node::Aggregate { keys, mut aggs, input } => {
+            let (with, input) = below(input);
+            if let Some(w) = &with {
+                aggs.iter_mut().for_each(|a| a.arg = a.arg.as_ref().map(|e| substitute(e, w)));
+            }
+            Node::Aggregate { keys: through(keys, &with), aggs, input }
+        }
+        Node::Filter { predicate, input } => Node::Filter { predicate, input: merge_projections(*input).into() },
+        Node::Sort { keys, input } => Node::Sort { keys, input: merge_projections(*input).into() },
+        Node::Limit { count, input } => Node::Limit { count, input: merge_projections(*input).into() },
+        Node::Join { on, left, right } => Node::Join {
+            on,
+            left: merge_projections(*left).into(),
+            right: merge_projections(*right).into(),
+        },
+    }
+}
+
+/// The conjuncts of `p` that are not simply true.
+fn split(p: &Expr) -> Vec<Expr> {
+    let mut parts = Vec::new();
+    conjuncts(p, &mut parts);
+    parts.into_iter().filter(|e| !is_bool(e, true)).cloned().collect()
+}
+
+fn filter_all(n: Node, preds: Vec<Expr>) -> Node {
+    // Balanced, because the depth of an expression is limited.
+    fn all(preds: &[Expr]) -> Expr {
+        match preds {
+            [p] => p.clone(),
+            _ => {
+                let (a, b) = preds.split_at(preds.len() / 2);
+                Expr::And(all(a).into(), all(b).into())
+            }
+        }
+    }
+    if preds.is_empty() { n } else { n.filter(all(&preds)) }
+}
+
+fn shift_down(e: &Expr, by: usize) -> Expr {
+    match e {
+        Expr::Column(c) => Expr::Column(c - by),
+        _ => map_children(e, &mut |c| shift_down(c, by)),
+    }
+}
+
+fn is_bool(e: &Expr, b: bool) -> bool {
+    matches!(e, Expr::Literal(_, Value::Bool(x)) if *x == b)
+}
+
+fn fold_named(exprs: &[(String, Expr)], input: &Schema) -> Vec<(String, Expr)> {
+    exprs.iter().map(|(n, e)| (n.clone(), fold_field(e, input))).collect()
+}
+
+/// Fold an expression that defines an output column. Folding may prove it not
+/// nullable, which would change the schema; then it stays as it was.
+fn fold_field(e: &Expr, input: &Schema) -> Expr {
+    let new = fold(e, input);
+    if expr_field(&new, input) == expr_field(e, input) { new } else { e.clone() }
+}
+
+/// Simplify without changing the value or whether evaluation fails. An operand is
+/// dropped only if it is infallible; a constant that would fail stays.
+fn fold(e: &Expr, input: &Schema) -> Expr {
+    let e = map_children(e, &mut |c| fold(c, input));
+    let literal = |e: &Expr| matches!(e, Expr::Literal(..));
+    let null = |e: &Expr| matches!(e, Expr::Literal(_, Value::Null));
+    let safe = |e: &Expr| infallible(e, input);
+    let kids = children(&e);
+    if !kids.is_empty()
+        && kids.iter().all(|c| literal(c))
+        && let (Some(v), Ok((ty, _))) = (eval(&e, &[]), expr_field(&e, input))
+    {
+        return Expr::Literal(ty, v);
+    }
+    match &e {
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            let absorbing = matches!(e, Expr::Or(..));
+            for (x, y) in [(a, b), (b, a)] {
+                if is_bool(x, !absorbing) {
+                    return (**y).clone();
+                }
+                if is_bool(x, absorbing) && safe(y) {
+                    return (**x).clone();
+                }
+            }
+        }
+        Expr::Not(a) => match &**a {
+            Expr::Not(x) => return (**x).clone(),
+            // Comparison is a total order, NaN included, so this is exact.
+            Expr::Compare(op, x, y) => return Expr::Compare(negated(*op), x.clone(), y.clone()),
+            _ => {}
+        },
+        Expr::Arith(_, a, b) | Expr::Compare(_, a, b) => {
+            if ((null(a) && safe(b)) || (null(b) && safe(a)))
+                && let Ok((ty, _)) = expr_field(&e, input)
+            {
+                return Expr::Literal(ty, Value::Null);
+            }
+        }
+        Expr::IsNull(a) if safe(a) => {
+            if let Ok((_, false)) = expr_field(a, input) {
+                return Expr::Literal(DataType::Bool, Value::Bool(false));
+            }
+        }
+        _ => {}
+    }
+    e
+}
+
+fn negated(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Eq => CmpOp::Ne,
+        CmpOp::Ne => CmpOp::Eq,
+        CmpOp::Lt => CmpOp::Ge,
+        CmpOp::Le => CmpOp::Gt,
+        CmpOp::Gt => CmpOp::Le,
+        CmpOp::Ge => CmpOp::Lt,
+    }
+}

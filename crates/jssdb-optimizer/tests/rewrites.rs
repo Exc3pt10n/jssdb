@@ -1,0 +1,141 @@
+//! The intended rewrites happen, and the forbidden ones do not.
+
+use jssdb_jqir::{build::*, *};
+use jssdb_optimizer::{Statistics, rewrite};
+use jssdb_storage::{Database, Table};
+use jssdb_types::{DataType, Field, Value};
+
+/// `big(a i64, b i64?, x f64)` has 200 rows, `small(k i64, y f64)` 10.
+fn setup() -> (Database, Statistics) {
+    let table = |rows: i64, fields: Vec<Field>| {
+        let value = |i: i64, f: &Field| match f.ty {
+            DataType::Int64 => Value::Int64(i),
+            _ => Value::Float64(i as f64),
+        };
+        let rows: Vec<Vec<Value>> = (0..rows).map(|i| fields.iter().map(|f| value(i, f)).collect()).collect();
+        Table::from_rows(fields, &rows).unwrap()
+    };
+    let f = |n: &str, t, null| Field::new(n, t, null);
+    let mut db = Database::default();
+    let (int, float) = (DataType::Int64, DataType::Float64);
+    db.insert("big", table(200, vec![f("a", int, false), f("b", int, true), f("x", float, false)]));
+    db.insert("small", table(10, vec![f("k", int, false), f("y", float, false)]));
+    let mut stats = Statistics::default();
+    ["big", "small"].iter().for_each(|t| _ = stats.collect(t, db.table(t).unwrap()));
+    (db, stats)
+}
+
+fn check(plan: Node, want: Node) {
+    let (db, stats) = setup();
+    let new = rewrite(&validate(plan.into_plan(&db), &db).unwrap(), &db, &stats);
+    // The table list keeps the order of the original plan.
+    let want = Plan { root: want, tables: new.plan().tables.clone() };
+    assert_eq!(print(new.plan()), print(&want));
+}
+
+fn big() -> Node { scan("big", &[0, 1, 2]) }
+fn small() -> Node { scan("small", &[0, 1]) }
+fn lt(c: usize, v: i64) -> Expr { cmp(CmpOp::Lt, col(c), int(v)) }
+fn plus_one(c: usize) -> Expr { arith(ArithOp::Add, col(c), int(1)) }
+fn half(c: usize) -> Expr { arith(ArithOp::Mul, col(c), float(0.5)) }
+
+#[test]
+fn filter_moves_below_infallible_projection_only() {
+    let p = || cmp(CmpOp::Gt, col(0), float(3.0));
+    check(
+        big().project(vec![("h", half(2)), ("a", col(0))]).filter(p()),
+        big().filter(cmp(CmpOp::Gt, half(2), float(3.0))).project(vec![("h", half(2)), ("a", col(0))]),
+    );
+    // Overflow in a projected row must still be reported.
+    let kept = || big().project(vec![("h", half(2)), ("a", plus_one(0))]).filter(p());
+    check(kept(), kept());
+}
+
+#[test]
+fn filters_merge_unless_the_upper_one_can_fail() {
+    check(big().filter(lt(0, 5)).filter(lt(1, 6)), big().filter(and(lt(0, 5), lt(1, 6))));
+    let kept = || big().filter(lt(0, 5)).filter(cmp(CmpOp::Eq, plus_one(0), int(3)));
+    check(kept(), kept());
+    let kept = || big().filter(cmp(CmpOp::Eq, plus_one(0), int(3))).filter(lt(0, 5));
+    check(kept(), kept());
+}
+
+#[test]
+fn filter_splits_into_join_sides() {
+    let on: &[(usize, usize)] = &[(0, 0)];
+    let across = || cmp(CmpOp::Lt, col(2), col(4));
+    check(
+        big().join(small(), on).filter(and(and(lt(1, 150), lt(3, 7)), across())),
+        big().filter(lt(1, 150)).join(small().filter(lt(0, 7)), on).filter(across()),
+    );
+    // On rows that find no partner this would be a new error.
+    let kept = || big().join(small(), on).filter(and(lt(1, 150), cmp(CmpOp::Lt, plus_one(0), int(9))));
+    check(kept(), kept());
+}
+
+#[test]
+fn smaller_join_input_moves_to_the_right() {
+    let names = || vec![("k", col(3)), ("y", col(4)), ("a", col(0)), ("b", col(1)), ("x", col(2))];
+    check(small().join(big(), &[(0, 1)]), big().join(small(), &[(1, 0)]).project(names()));
+    // The restoring projection disappears into the aggregate.
+    let count = |c| vec![agg("n", AggFunc::Count, Some(col(c)))];
+    check(
+        small().join(big(), &[(0, 1)]).aggregate(vec![("k", col(0))], count(4)),
+        big().join(small(), &[(1, 0)]).aggregate(vec![("k", col(3))], count(2)),
+    );
+}
+
+#[test]
+fn constants_fold_without_hiding_errors() {
+    let one_plus_two = arith(ArithOp::Add, int(1), int(2));
+    check(big().filter(cmp(CmpOp::Lt, col(0), one_plus_two)), big().filter(lt(0, 3)));
+    check(big().filter(not(lt(0, 3))), big().filter(cmp(CmpOp::Ge, col(0), int(3))));
+    check(big().filter(or(boolean(true), lt(0, 3))), big());
+    let div = || cmp(CmpOp::Eq, arith(ArithOp::Div, int(1), int(0)), int(1));
+    check(big().filter(div()), big().filter(div()));
+    let kept = || big().filter(and(boolean(false), cmp(CmpOp::Eq, plus_one(0), int(1))));
+    check(kept(), kept());
+    // `1 + 2` never fails, but folding `false and null` would change nullability.
+    let sum = arith(ArithOp::Add, int(1), int(2));
+    let mixed = || and(boolean(false), null(DataType::Bool));
+    check(big().project(vec![("c", sum), ("d", mixed())]), big().project(vec![("c", int(3)), ("d", mixed())]));
+}
+
+#[test]
+fn only_useless_sorts_are_dropped() {
+    let key = || vec![SortKey { column: 0, descending: true, nulls_first: false }];
+    let count = || vec![agg("n", AggFunc::Count, None)];
+    check(big().sort(key()).aggregate(vec![], count()), big().aggregate(vec![], count()));
+    let kept = || big().sort(key()).limit(3).filter(lt(0, 5));
+    check(kept(), kept());
+    // Dropping the filter as well would make an unordered result ordered.
+    let kept = || big().sort(key()).limit(3).filter(boolean(true));
+    check(kept(), kept());
+}
+
+/// Plans at the depth limit cannot take the projection that a swap needs.
+#[test]
+fn depth_limit_falls_back() {
+    let (db, stats) = setup();
+    let mut n = small().join(big(), &[(0, 1)]);
+    for i in 0..MAX_DEPTH - 1 {
+        // Aggregates are not absorbed, so nothing makes the plan shallower.
+        n = n.aggregate(vec![(if i % 2 == 0 { "k" } else { "l" }, col(0))], vec![]);
+    }
+    let v = validate(n.into_plan(&db), &db).unwrap();
+    let new = rewrite(&v, &db, &stats);
+    assert_eq!(new.output_schema(), v.output_schema());
+}
+
+/// Each projection doubles the size of the predicate moved below it.
+#[test]
+fn predicates_do_not_explode() {
+    let (db, stats) = setup();
+    let mut n = big().project(vec![("x", col(2))]);
+    for _ in 0..60 {
+        n = n.project(vec![("x", arith(ArithOp::Add, col(0), col(0)))]);
+    }
+    let v = validate(n.filter(cmp(CmpOp::Gt, col(0), float(1.0))).into_plan(&db), &db).unwrap();
+    let new = rewrite(&v, &db, &stats);
+    assert!(print(new.plan()).len() < 20_000);
+}

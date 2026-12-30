@@ -1,0 +1,124 @@
+//! Expression helpers shared by the rewriter and the estimator.
+
+use jssdb_jqir::{ArithOp, CmpOp, Expr, expr_field};
+use jssdb_types::{DataType, Schema, Value};
+
+pub fn children(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::Column(_) | Expr::Literal(..) => vec![],
+        Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => vec![a, b],
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) => vec![a],
+    }
+}
+
+/// Rebuild `e` with every child replaced.
+pub fn map_children(e: &Expr, f: &mut impl FnMut(&Expr) -> Expr) -> Expr {
+    let mut g = |x: &Expr| Box::new(f(x));
+    match e {
+        Expr::Column(_) | Expr::Literal(..) => e.clone(),
+        Expr::Arith(op, a, b) => Expr::Arith(*op, g(a), g(b)),
+        Expr::Compare(op, a, b) => Expr::Compare(*op, g(a), g(b)),
+        Expr::And(a, b) => Expr::And(g(a), g(b)),
+        Expr::Or(a, b) => Expr::Or(g(a), g(b)),
+        Expr::Not(a) => Expr::Not(g(a)),
+        Expr::IsNull(a) => Expr::IsNull(g(a)),
+        Expr::ToF64(a) => Expr::ToF64(g(a)),
+    }
+}
+
+pub fn size(e: &Expr) -> usize {
+    1 + children(e).into_iter().map(size).sum::<usize>()
+}
+
+pub fn for_each_column(e: &Expr, f: &mut impl FnMut(usize)) {
+    if let Expr::Column(i) = e {
+        f(*i);
+    }
+    children(e).into_iter().for_each(|c| for_each_column(c, f));
+}
+
+/// Only i64 arithmetic can fail. `input` must be the schema `e` was validated on.
+pub fn infallible(e: &Expr, input: &Schema) -> bool {
+    let int = matches!(e, Expr::Arith(..))
+        && !matches!(expr_field(e, input), Ok((DataType::Float64, _)));
+    !int && children(e).into_iter().all(|c| infallible(c, input))
+}
+
+/// Replace `$i` by `with[i]`.
+pub fn substitute(e: &Expr, with: &[Expr]) -> Expr {
+    match e {
+        Expr::Column(i) => with[*i].clone(),
+        _ => map_children(e, &mut |c| substitute(c, with)),
+    }
+}
+
+/// Size of `substitute(e, with)`, without building it.
+pub fn substituted_size(e: &Expr, with: &[Expr]) -> usize {
+    match e {
+        Expr::Column(i) => size(&with[*i]),
+        _ => 1 + children(e).into_iter().map(|c| substituted_size(c, with)).sum::<usize>(),
+    }
+}
+
+pub fn conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::And(a, b) = e {
+        conjuncts(a, out);
+        conjuncts(b, out);
+    } else {
+        out.push(e);
+    }
+}
+
+/// `column op literal`, with the operands in either order.
+pub fn column_op_literal(e: &Expr) -> Option<(usize, CmpOp, &Value)> {
+    let Expr::Compare(op, a, b) = e else { return None };
+    match (&**a, &**b) {
+        (Expr::Column(c), Expr::Literal(_, v)) => Some((*c, *op, v)),
+        (Expr::Literal(_, v), Expr::Column(c)) => Some((*c, op.flip(), v)),
+        _ => None,
+    }
+}
+
+/// Evaluate as the specification says; `None` where it demands an error.
+pub fn eval(e: &Expr, row: &[Value]) -> Option<Value> {
+    let bool3 = |v: &Value| if let Value::Bool(b) = v { Some(*b) } else { None };
+    let from3 = |b: Option<bool>| b.map_or(Value::Null, Value::Bool);
+    Some(match e {
+        Expr::Column(i) => row[*i].clone(),
+        Expr::Literal(_, v) => v.clone(),
+        Expr::Arith(op, a, b) => match (eval(a, row)?, eval(b, row)?) {
+            (Value::Int64(a), Value::Int64(b)) => Value::Int64(match op {
+                ArithOp::Add => a.checked_add(b)?,
+                ArithOp::Sub => a.checked_sub(b)?,
+                ArithOp::Mul => a.checked_mul(b)?,
+                ArithOp::Div => a.checked_div(b)?,
+            }),
+            (Value::Float64(a), Value::Float64(b)) => Value::Float64(match op {
+                ArithOp::Add => a + b,
+                ArithOp::Sub => a - b,
+                ArithOp::Mul => a * b,
+                ArithOp::Div => a / b,
+            }),
+            _ => Value::Null,
+        },
+        Expr::Compare(op, a, b) => {
+            let (a, b) = (eval(a, row)?, eval(b, row)?);
+            let null = a.is_null() || b.is_null();
+            if null { Value::Null } else { Value::Bool(op.matches(a.semantic_cmp(&b))) }
+        }
+        Expr::And(a, b) => from3(match (bool3(&eval(a, row)?), bool3(&eval(b, row)?)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (a, b) => a.and(b),
+        }),
+        Expr::Or(a, b) => from3(match (bool3(&eval(a, row)?), bool3(&eval(b, row)?)) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (a, b) => a.and(b),
+        }),
+        Expr::Not(a) => from3(bool3(&eval(a, row)?).map(|b| !b)),
+        Expr::IsNull(a) => Value::Bool(eval(a, row)?.is_null()),
+        Expr::ToF64(a) => match eval(a, row)? {
+            Value::Int64(v) => Value::Float64(v as f64),
+            _ => Value::Null,
+        },
+    })
+}
