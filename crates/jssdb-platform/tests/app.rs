@@ -434,6 +434,181 @@ fn locks_hold_and_entries_can_be_taken_back() {
 }
 
 #[test]
+fn drafts_are_private_until_they_are_published() {
+    use jssdb_platform::{discard, draft, lock, publish, take_back};
+    use jssdb_types::Value;
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "plan", store.database()).unwrap();
+    // A name that would end a text in SQL.
+    let (anna, ben) = (draft("plan", "o'anna"), draft("plan", "ben"));
+    let set = |version: &str, product: &str, month: &str, seen, new, store: &mut Store| {
+        let key = vec![Some(product.to_string()), Some(month.to_string())];
+        enter(&p, &Entry { planning: "plan", version, key, seen, new, user: "x" }, &Reach::All, store)
+    };
+    let see = |version: &str, reach: &Reach, store: &Store| mask(&p, "plan", version, &ist, reach, store.database()).unwrap();
+    let total = |version: &str, store: &Store| see(version, &Reach::All, store).totals.1.plan.unwrap_or(0);
+    let all = &Reach::All;
+    set("plan", "A", "1", "", "10", &mut store).unwrap();
+    set(&anna, "A", "1", "10", "15", &mut store).unwrap();
+    set(&anna, "B", "2", "", "100", &mut store).unwrap();
+    set(&ben, "A", "1", "10", "11", &mut store).unwrap();
+    assert_eq!([&*anna, &ben, "plan"].map(|v| total(v, &store)), [115, 11, 10]);
+    assert_eq!(see(&anna, all, &store).lines.iter().flat_map(|l| &l.1).filter(|c| c.draft).count(), 2);
+
+    // Somebody else changes a value below. Nobody publishes a sum that they have not seen.
+    let seen = see(&anna, all, &store).state;
+    set("plan", "A", "1", "10", "20", &mut store).unwrap();
+    assert!(matches!(publish(&p, "plan", &anna, &seen, all, "x", &mut store), Err(Refused::Changed(_))));
+    assert_eq!((total(&anna, &store), total("plan", &store)), (125, 20));
+
+    // What is locked meanwhile stays in the draft, and so does what is beyond the rights.
+    let plan = &p.plannings["plan"];
+    lock("plan", plan, "plan", Some(&Value::Int64(1)), true, "x", &mut store).unwrap();
+    assert!(set(&anna, "A", "1", "25", "5", &mut store).is_err());
+    let few = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    let state = see(&anna, &few, &store).state;
+    assert!(matches!(publish(&p, "plan", &anna, &state, &few, "x", &mut store), Err(Refused::Wrong(_))));
+    let state = see(&anna, all, &store).state;
+    let done = publish(&p, "plan", &anna, &state, all, "x", &mut store).unwrap();
+    assert!(done.message.ends_with("Rechte: 1."), "{done:?}");
+    assert_eq!([&*anna, &ben, "plan"].map(|v| total(v, &store)), [125, 121, 120]);
+    take_back(&p, "plan", "plan", &done, all, "x", &mut store).unwrap();
+    assert_eq!((total(&anna, &store), total("plan", &store)), (25, 20));
+
+    // Drafts outlive a run. An empty one has nothing to publish.
+    drop(store);
+    f.ok(&["ausfuehren", "@p"]);
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    discard(&p, "plan", &anna, "x", &mut store).unwrap();
+    assert_eq!([&*anna, &ben, "plan"].map(|v| total(v, &store)), [20, 21, 20]);
+    let state = see(&anna, all, &store).state;
+    assert!(matches!(publish(&p, "plan", &anna, &state, all, "x", &mut store), Err(Refused::Wrong(m)) if m.contains("ändert nichts")));
+}
+
+#[test]
+fn reports_show_what_is_planned() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    f.change("p/planungen/plan.yaml", "versionen: [plan]", "versionen: [plan]\nszenarien: {mehr: plan}");
+    f.change("p/rollen/nord.yaml", "[summe]", "[geheim]");
+    let with = |rows: &str, more: &str| {
+        f.write("p/berichte/summe.yaml", format!("bericht: summe\nsicht: s\nzeilen: {rows}\nkennzahlen: [menge]\n{more}"));
+        Project::read(&f.0.join("p")).unwrap().0
+    };
+    let p = with("[gruppe, monat]", "plan: {plan: [plan, mehr]}\nabweichung: ja\nzwischensummen: ja\n");
+    assert_eq!(jssdb_platform::check(&p, Vec::new()), []);
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let mut set = |version: &str, product: &str, month: &str, seen, new| {
+        let key = vec![Some(product.to_string()), Some(month.to_string())];
+        enter(&p, &Entry { planning: "plan", version, key, seen, new, user: "x" }, &Reach::All, &mut store).unwrap();
+    };
+    set("plan", "A", "1", "", "15");
+    set("plan", "B", "3", "", "40");
+    set("mehr", "A", "1", "15", "20");
+    // Nobody finds a draft in a report.
+    set("plan/x", "A", "1", "15", "999");
+    let show = |p: &Project, reach: &Reach| {
+        let r = report(p, "summe", reach, store.database()).unwrap();
+        let line = |(k, v): &(Vec<jssdb_types::Value>, Vec<jssdb_types::Value>)| {
+            let all = r.head(k).into_iter().chain(v.iter().map(|v| if *v == jssdb_types::Value::Null { "-".into() } else { v.to_string() }));
+            all.collect::<Vec<_>>().join(" ")
+        };
+        (r.measures.iter().map(|m| m.name.clone()).collect::<Vec<_>>().join(", "), r.lines.iter().map(line).collect::<Vec<_>>())
+    };
+    let (head, lines) = show(&p, &Reach::All);
+    assert_eq!(head, "menge, menge plan, menge Abweichung zu plan, menge mehr, menge Abweichung zu mehr");
+    assert_eq!(lines, [
+        "Brot 1 100 - 100 - 100", "Brot 2 1000 - 1000 - 1000", "Brot 3 - 40 -40 40 -40", "Brot Summe 1100 40 1060 40 1060",
+        "Obst 1 11 15 -4 20 -9", "Obst Summe 11 15 -4 20 -9",
+        "(leer) 1 10000 - 10000 - 10000", "(leer) Summe 10000 - 10000 - 10000",
+        "Summe  11111 55 11056 60 11051",
+    ]);
+    let few = Rights::of(&p, &["obst".into()]).report(&p, "summe");
+    assert_eq!(show(&p, &few).1, ["Obst 1 11 15 -4 20 -9", "Obst Summe 11 15 -4 20 -9", "Summe  11 15 -4 20 -9"]);
+    let p = with("[produkt]", "spalten: monat\nplan: {plan: plan}\n");
+    assert_eq!(show(&p, &Reach::All).1, ["A 11 15 - - - -", "B 100 - 1000 - - 40", "C 10000 - - - - -"]);
+
+    // This role is limited by a Merkmal that nobody plans by.
+    f.change("p/rollen/nord.yaml", "[geheim]", "[summe]");
+    for (rows, more, want) in [
+        ("[region]", "plan: {plan: [plan]}\n", "nach 'region' lässt sich die Planung 'plan' nicht aufteilen"),
+        ("[monat]", "plan: {plan: [plan]}\n", "'werte' beschränkt 'region', aber die Planung 'plan' im Bericht 'summe'"),
+        ("[monat]", "plan: {plan: [paln]}\n", "hat keine Version 'paln', meinst du 'plan'"),
+        ("[monat]", "plan: {pln: [plan]}\n", "die Planung 'pln' gibt es nicht"),
+        ("[monat]", "plan: [plan]\n", "'plan' muss so aussehen"),
+        ("[monat]", "abweichung: ja\n", "'abweichung' braucht 'plan'"),
+    ] {
+        with(rows, more);
+        let (p, problems) = Project::read(&f.0.join("p")).unwrap();
+        let problems = jssdb_platform::check(&p, problems);
+        assert!(problems.iter().any(|p| p.message.contains(want)), "{want}: {problems:?}");
+    }
+}
+
+/// Five people add to the same few cells at once, some in a draft that they publish. Whoever is
+/// refused looks again and repeats it. In the end nothing may be missing.
+#[test]
+fn no_entry_is_lost_when_many_plan_at_once() {
+    let f = sales();
+    f.ok(&["ausfuehren", "@p"]);
+    let root = f.0.join("p");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let store = Store::open(root.join("datenbank")).unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, Options::default()));
+    let ask = move |path: &str, body: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let (method, path, body) = if path == "GET" { ("GET", format!("/api/planung?{body}"), "") } else { ("POST", path.to_string(), body) };
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-JSSDB: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let at = "name=absatz_planung&version=plan";
+    let after = |answer: &str, mark: &str| answer.split_once(mark).unwrap().1.split('"').next().unwrap().to_string();
+    // The plan of one product in one month, which has the only cell with this `ist`.
+    let cell = move |answer: &str| after(answer, r#"["110",""#);
+    let number = |s: &str| s.replace('.', "").parse::<i64>().unwrap_or(0);
+    let refused = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for person in 0..5 {
+            let refused = &refused;
+            scope.spawn(move || {
+                // All drafts here belong to the same user, so only one of them works in it.
+                let mode = if person == 0 { "&entwurf=ja" } else { "" };
+                for _ in 0..20 {
+                    loop {
+                        let seen = cell(&ask("GET", &format!("{at}{mode}")));
+                        let new = number(&seen) + 1;
+                        let answer = ask("/api/planung", &format!("{at}{mode}&merkmal=0010&merkmal=202701&gesehen={seen}&neu={new}"));
+                        if answer.contains("200 OK") {
+                            break;
+                        }
+                        assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+                        refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    loop {
+                        if person > 0 {
+                            break;
+                        }
+                        let state = after(&ask("GET", &format!("{at}{mode}")), r#""stand":""#);
+                        let answer = ask("/api/veroeffentlichen", &format!("{at}{mode}&stand={state}"));
+                        if answer.contains("200 OK") {
+                            break;
+                        }
+                        assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(cell(&ask("GET", at)), "100", "refused: {refused:?}");
+}
+
+#[test]
 fn the_browser_is_served_and_other_pages_are_not() {
     let f = sales();
     f.ok(&["ausfuehren", "@p"]);
@@ -475,6 +650,23 @@ fn the_browser_is_served_and_other_pages_are_not() {
     assert!(ask("POST", "/api/sperren", &ours, &format!("{at}&sperren=ja&merkmal=202702")).contains(r#""spalten_gesperrt":[false,true]"#));
     assert!(ask("POST", "/api/uebernehmen", &ours, at).contains("ist etwas gesperrt"));
     assert!(ask("POST", "/api/sperren", &ours, &format!("{at}&sperren=nein&merkmal=202702")).contains(r#""spalten_gesperrt":[false,false]"#));
+    // The copy was taken back, so it can be made again.
+    assert!(ask("POST", "/api/uebernehmen", &ours, at).contains(r#""gesamt":["356","356"]"#));
+    let entry = ask("POST", "/api/planung", &ours, &format!("{cell}1.110&entwurf=ja"));
+    assert!(entry.contains(r#"["110","1.110",true]"#) && entry.contains(r#""gesamt":["356","1.356"]"#), "{entry}");
+    assert!(ask("GET", mask, &host, "").contains(r#""gesamt":["356","356"]"#));
+    let state = |answer: &str| answer.split(r#""stand":""#).nth(1).unwrap()[..16].to_string();
+    assert!(ask("POST", "/api/veroeffentlichen", &ours, &format!("{at}&entwurf=ja&stand=0")).starts_with("HTTP/1.1 409"));
+    let answer = ask("POST", "/api/veroeffentlichen", &ours, &format!("{at}&entwurf=ja&stand={}", state(&entry)));
+    assert!(answer.contains(r#""rueckgaengig":false"#) && !answer.contains(",true]"), "{answer}");
+    assert!(ask("GET", mask, &host, "").contains(r#""gesamt":["356","1.356"]"#));
+    // Not the draft of somebody else.
+    for path in ["/api/planung", "/api/verwerfen", "/api/rueckgaengig"] {
+        let method = if path == "/api/planung" { "GET" } else { "POST" };
+        let other = "name=absatz_planung&version=plan/anna";
+        let answer = if method == "GET" { ask(method, &format!("{path}?{other}"), &host, "") } else { ask(method, path, &ours, other) };
+        assert!(answer.starts_with("HTTP/1.1 400") && answer.contains("gibt es nicht"), "{answer}");
+    }
 
     // Another page, another name for this computer, a form without the header.
     for headers in [

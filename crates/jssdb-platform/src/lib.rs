@@ -31,7 +31,7 @@ pub use check::check;
 pub use command::{USAGE, run};
 pub use database::query;
 pub use model::{Field, Journal, Kind, Planning, Problem, Project, Report, Role, Table, Trait, Type, Update, View};
-pub use planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, enter, mask, spread, take_back};
+pub use planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, discard, draft, enter, mask, publish, spread, take_back};
 pub use report::{Pivot, report};
 pub use suggest::{Suggestion, suggest};
 pub use tls::Tls;

@@ -3,6 +3,7 @@
 
 use crate::build::{append_own, store};
 use crate::model::{Planning, Type};
+use crate::planning::base;
 use crate::runs::now;
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -38,6 +39,8 @@ fn across(plan: &Planning) -> Option<&str> {
 
 impl Locks {
     pub fn read(name: &str, plan: &Planning, version: &str, db: &Database) -> Locks {
+        // A draft is locked with its version.
+        let version = base(version);
         let mut out = Locks::default();
         let Some(t) = db.table(LOCKS).filter(|t| t.schema().fields == schema()) else { return out };
         let is = |c: usize, row: usize, s: &str| matches!(t.columns()[c].get(row), Value::Utf8(v) if v == s);

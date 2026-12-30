@@ -3,7 +3,7 @@
 use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::locks::{Locks, lock};
 use crate::model::{Project, Trait};
-use crate::planning::{Actual, Cell, Done, Entry, Mask, Refused, actual, copy_actual, enter, mask, planning, spread, take_back, trait_value as typed};
+use crate::planning::{Actual, Cell, Done, Entry, Mask, Refused, actual, base, copy_actual, discard, draft, enter, mask, planning, publish, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::compute;
@@ -437,6 +437,12 @@ impl Web {
     /// Every request here must check the rights of `person`.
     fn answer_person(&self, r: &Request, person: &Person) -> Result<(&'static str, String), Failure> {
         let value = |name: &str| r.value(name).ok_or(wrong(format!("die Angabe '{name}' fehlt")));
+        // The version that is asked for, or this person's draft of it. Drafts of others are theirs.
+        let version = || match value("version")? {
+            v if v.contains('/') => Err(wrong(format!("die Version '{v}' gibt es nicht"))),
+            v if r.value("entwurf") == Some("ja") => Ok(draft(v, &person.name)),
+            v => Ok(v.to_string()),
+        };
         const JSON: &str = "application/json";
         let snapshot = || {
             let app = self.app();
@@ -458,7 +464,7 @@ impl Web {
                 let r = report(&p, name, &reach, &db).map_err(wrong)?;
                 (JSON, report_json(&p, &p.reports[name].view.0, &r))
             }
-            ("GET", "/api/planung") => (JSON, self.mask(value("name")?, value("version")?, person)?),
+            ("GET", "/api/planung") => (JSON, self.mask(value("name")?, &version()?, person)?),
             ("POST", "/api/planung") => {
                 let key = r.values.iter().filter_map(|(n, v)| match n.as_str() {
                     "merkmal" => Some(Some(v.clone())),
@@ -467,9 +473,10 @@ impl Web {
                 });
                 // A sum over all values of these.
                 let all: Vec<bool> = r.values.iter().filter(|(n, _)| ["merkmal", "leer", "alle"].contains(&n.as_str())).map(|(n, _)| n == "alle").collect();
+                let version = version()?;
                 let e = Entry {
                     planning: value("name")?,
-                    version: value("version")?,
+                    version: &version,
                     key: key.collect(),
                     seen: value("gesehen")?,
                     new: value("neu")?,
@@ -489,7 +496,7 @@ impl Web {
                 (JSON, self.changed(&done, e.planning, e.version, person)?)
             }
             ("POST", "/api/rueckgaengig") => {
-                let (name, version) = (value("name")?, value("version")?);
+                let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
                 let reach = planning_reach(&app.project, name, person)?;
                 let App { project, store, undo, .. } = &mut *app;
@@ -505,7 +512,7 @@ impl Web {
                 (JSON, self.changed(&done.message, name, version, person)?)
             }
             ("POST", "/api/sperren") => {
-                let (name, version) = (value("name")?, value("version")?);
+                let (name, version) = (value("name")?, &*version()?);
                 let locked = match value("sperren")? {
                     "ja" => true,
                     "nein" => false,
@@ -522,12 +529,12 @@ impl Web {
                     (Some(v), Some((t, _))) => Some(typed(project, t, v).map_err(wrong)?),
                     _ => r.value("leer").map(|_| Value::Null),
                 };
-                lock(name, plan, version, column.as_ref(), locked, &person.name, store).map_err(wrong)?;
+                lock(name, plan, base(version), column.as_ref(), locked, &person.name, store).map_err(wrong)?;
                 drop(app);
                 (JSON, self.changed(if locked { "Gesperrt." } else { "Entsperrt." }, name, version, person)?)
             }
             ("POST", "/api/uebernehmen") => {
-                let (name, version) = (value("name")?, value("version")?);
+                let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
                 let App { project, store, .. } = &mut *app;
                 // Whoever sees only a part cannot know whether the version is empty.
@@ -535,6 +542,27 @@ impl Web {
                     return Err(forbidden("die Ist-Werte kann nur übernehmen, wer alle Werte der Planung sieht"));
                 }
                 let done = copy_actual(project, name, version, &person.name, store).map_err(wrong)?;
+                let done = app.remember(name, version, person, done);
+                drop(app);
+                (JSON, self.changed(&done, name, version, person)?)
+            }
+            ("POST", "/api/veroeffentlichen") => {
+                let (name, version) = (value("name")?, &*version()?);
+                let mut app = self.app();
+                let reach = planning_reach(&app.project, name, person)?;
+                let App { project, store, undo, .. } = &mut *app;
+                let done = publish(project, name, version, value("stand")?, &reach, &person.name, store).map_err(refused)?;
+                undo.remove(&[name, version, &person.name].map(String::from));
+                let done = app.remember(name, base(version), person, done);
+                drop(app);
+                (JSON, self.changed(&done, name, version, person)?)
+            }
+            ("POST", "/api/verwerfen") => {
+                let (name, version) = (value("name")?, &*version()?);
+                let mut app = self.app();
+                planning_reach(&app.project, name, person)?;
+                let App { project, store, .. } = &mut *app;
+                let done = discard(project, name, version, &person.name, store).map_err(refused)?;
                 let done = app.remember(name, version, person, done);
                 drop(app);
                 (JSON, self.changed(&done, name, version, person)?)
@@ -616,7 +644,7 @@ fn label(p: &Project, f: &Field) -> String {
 /// The name of a `Kennzahl` of a view with its unit.
 fn unit(p: &Project, view: &str, f: &Field) -> String {
     let tables = p.views[view].tables.iter().filter_map(|(t, _)| p.tables.get(t));
-    let unit = tables.flat_map(|t| &t.fields).find(|m| m.name == f.name).and_then(|m| m.unit.as_ref());
+    let unit = tables.flat_map(|t| &t.fields).find(|m| f.name.split(' ').next() == Some(&m.name)).and_then(|m| m.unit.as_ref());
     text(&unit.map_or(f.name.clone(), |u| format!("{} ({u})", f.name)))
 }
 
@@ -648,14 +676,14 @@ fn report_json(p: &Project, view: &str, r: &Pivot) -> String {
 fn mask_json(p: &Project, view: &str, m: &Mask) -> String {
     let cell = |c: &Cell| {
         let number = |v: Option<i64>| text(&v.map_or(String::new(), |v| show_measure(&m.measure, &Value::Int64(v))));
-        format!("[{},{}]", number(c.actual), number(c.plan))
+        format!("[{},{}{}]", number(c.actual), number(c.plan), if c.draft { ",true" } else { "" })
     };
     let line = |(keys, cells, sum): &(Vec<Value>, Vec<Cell>, Cell)| {
         let keys = list(m.rows.iter().zip(keys).zip(&m.texts).map(|((f, v), t)| trait_value(Some(f), v, Some(t))));
         format!("[{keys},{},{}]", list(cells.iter().map(cell)), cell(sum))
     };
     format!(
-        "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahl\":{},\"daten\":{},\"summen\":{},\"gesamt\":{}}}",
+        "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahl\":{},\"daten\":{},\"summen\":{},\"gesamt\":{},\"stand\":\"{}\"}}",
         list(m.rows.iter().map(|f| label(p, f))),
         m.column.as_ref().map_or("null".into(), |c| label(p, c)),
         list(m.across.iter().map(|v| trait_value(m.column.as_ref(), v, m.texts.last()))),
@@ -663,5 +691,6 @@ fn mask_json(p: &Project, view: &str, m: &Mask) -> String {
         list(m.lines.iter().map(line)),
         list(m.totals.0.iter().map(cell)),
         cell(&m.totals.1),
+        m.state,
     )
 }

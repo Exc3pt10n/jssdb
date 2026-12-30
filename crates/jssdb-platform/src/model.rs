@@ -152,6 +152,9 @@ pub struct View {
     pub line: usize,
 }
 
+/// A planning, its line, and the versions of it that a report shows.
+pub type Beside = (String, usize, Vec<(String, usize)>);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     pub view: (String, usize),
@@ -162,6 +165,10 @@ pub struct Report {
     pub subtotals: bool,
     /// The day for which `Stammdaten` that change over time are looked up, or today.
     pub day: Option<i64>,
+    /// Plannings with the versions whose values stand beside their `Kennzahl`.
+    pub plans: Vec<Beside>,
+    /// Whether `ist` minus plan stands beside each of them.
+    pub deviation: bool,
     pub line: usize,
 }
 
@@ -342,6 +349,32 @@ impl Reader<'_> {
             self.problem(self.line, format!("die Angabe '{key}' fehlt"));
         }
         self.text(key)
+    }
+
+    /// `plan: {absatzplanung: [plan, forecast]}`.
+    fn plans(&mut self) -> Vec<Beside> {
+        let Some(node) = self.get("plan") else { return Vec::new() };
+        let wrong = "'plan' muss so aussehen: {absatzplanung: [plan, forecast]}";
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, wrong);
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (name, node) in entries {
+            let items = match node.value {
+                Value::List(items) => items,
+                value => vec![Node { line: node.line, value }],
+            };
+            let mut versions = Vec::new();
+            for n in items {
+                match n.value {
+                    Value::Text(v) => versions.push((v, n.line)),
+                    _ => self.problem(n.line, wrong),
+                }
+            }
+            out.push((name, node.line, versions));
+        }
+        out
     }
 
     /// `szenarien: {optimistisch: plan}`. Each one names a version or a scenario above it.
@@ -538,7 +571,7 @@ impl Project {
             Some(View { tables: r.required_list("vereint"), line: r.line })
         })?;
         p.reports = each(root, REPORTS, &mut problems, |r| {
-            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag"]);
+            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
@@ -553,7 +586,12 @@ impl Project {
                 }
                 day
             });
-            Some(Report { view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, line: r.line })
+            let plans = r.plans();
+            let deviation = r.one_of("abweichung", &[("ja", true), ("nein", false)]).unwrap_or(false);
+            if let Some(n) = r.get("abweichung").filter(|_| deviation && plans.is_empty()) {
+                r.problem(n.line, "'abweichung' braucht 'plan'");
+            }
+            Some(Report { view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, plans, deviation, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
             r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien"]);
