@@ -1,7 +1,8 @@
 # Execution
 
 **Reference** is a row-at-a-time tree walker, kept naive on purpose. Its join is a nested
-loop. It shares two pieces of code with the vectorized backend: `sort_rows` and `ExactSum`.
+loop. It shares two pieces of code with the vectorized backend: `sort_rows` (there for top-N
+only) and `ExactSum`.
 Differential tests cannot expose a bug there, so both have direct tests; `ExactSum` is
 checked against 600 vectors from CPython's `math.fsum`.
 
@@ -23,8 +24,12 @@ steps. Join builds, aggregates and sorts are materialised first.
   do not pay for threads they cannot use.
 - Columns that nothing reads are not gathered.
 - Sort with a limit up to 10,000 keeps only the best rows.
+- Full sorts order 16-byte entries: the first key as an integer that sorts like the value, and
+  the row's position. Other columns are read only on ties. Sampled pivots split the entries into
+  buckets, which workers sort and write out independently, so there is no merge. Buckets past a
+  larger limit are skipped.
 
-Not parallel yet: join builds and full sorts.
+Not parallel yet: join builds.
 
 The [JIT](jit.md) and the [GPU](gpu.md) are separate backends for scans with filters, projections
 and one aggregation. The [engine](engine.md) chooses among the three.

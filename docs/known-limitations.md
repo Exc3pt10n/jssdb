@@ -19,7 +19,7 @@
 - A running query cannot be cancelled. The learner's time limit is therefore not enforced.
 - No admission control: many clients with many threads each slow one another down.
 - Threads are not pinned, and the operating system may put them on slow cores.
-- Join builds and full sorts run on one thread. Full sorts and final results use boxed rows.
+- Join builds run on one thread. Top-N sorts and final results use boxed rows.
 - Loading goes through boxed values and is slow. The CLI reads a whole CSV into memory.
 
 **Adaptivity**

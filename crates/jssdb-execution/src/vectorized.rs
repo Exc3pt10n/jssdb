@@ -869,12 +869,7 @@ impl<'a> Exec<'a> {
     fn chunks(&self, node: &'a Node) -> Result<Vec<Chunk<'a>>> {
         match node {
             Node::Aggregate { keys, aggs, input } => self.aggregate(node, keys, aggs, input),
-            Node::Sort { .. } | Node::Limit { .. } => {
-                let (rows, types) = (self.rows(node)?, self.types(node)?);
-                let col = |(c, t): (usize, &DataType)| from_values(*t, rows.iter().map(|r| r[c].clone()));
-                let cols = types.iter().enumerate().map(col).collect::<Result<_>>()?;
-                Ok(vec![Chunk { len: rows.len(), cols }])
-            }
+            Node::Sort { .. } | Node::Limit { .. } => self.sorted_chunks(node),
             _ => {
                 let types: Vec<_> = self.types(node)?.into_iter().map(Some).collect();
                 let held = AtomicUsize::new(0);
@@ -1045,7 +1040,6 @@ impl<'a> Exec<'a> {
     }
 }
 
-/// LIMIT up to this many rows keeps only the best rows while scanning.
 /// Fewer groups than this merge faster on one thread than on several.
 const MIN_PARALLEL_MERGE: usize = 20_000;
 

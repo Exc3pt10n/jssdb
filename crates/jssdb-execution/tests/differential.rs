@@ -288,6 +288,12 @@ fn large_input_paths_match_reference() {
     plans.push(all().aggregate(vec![("w", to_f64(col(4))), ("b", odd())], every()));
     plans.push(all().aggregate(vec![("i", col(0))], every()));
     plans.push(all().sort(vec![SortKey { column: 4, descending: true, nulls_first: true }]));
+    // Full sorts: by text, above the row count that top-N handles, with few distinct
+    // rows, and as input of another operator.
+    let key = |column, descending| SortKey { column, descending, nulls_first: descending };
+    plans.push(all().sort(vec![key(2, false), key(3, true)]).limit(15_000));
+    plans.push(all().project(vec![("b", odd()), ("n", is_null(col(3)))]).sort(vec![key(0, true)]));
+    plans.push(all().sort(vec![key(3, true)]).limit(70_000).aggregate(vec![("k", col(1))], every()));
     for &op in CmpOp::ALL {
         for c in [-1, 0, 65_535, 65_536, 131_072, ROWS - 1, ROWS] {
             plans.push(all().filter(cmp(op, col(0), int(c))).aggregate(vec![], count()));
