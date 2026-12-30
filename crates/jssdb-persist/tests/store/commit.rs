@@ -64,6 +64,33 @@ fn a_rejected_commit_changes_no_table() {
 }
 
 #[test]
+fn a_commit_can_also_switch_tables() {
+    let (disk, mut s) = tables(&["a", "b", "c", "d"]);
+    s.commit(&[change("a", vec![0..1], &[7]), change("b", vec![], &[8])]).unwrap();
+    // The entry above also has a part for b, whose new table must not get it.
+    let switches = || vec![("b".to_string(), Some(ints(&[5]))), ("c".into(), None), ("new".into(), Some(ints(&[6])))];
+    s.commit_with(&[change("a", vec![0..2], &[9]), change("d", vec![], &[4])], switches()).unwrap();
+    s.commit(&[change("a", vec![0..1], &[]), change("b", vec![], &[1]), change("new", vec![0..1], &[])]).unwrap();
+    let want = content(s.database());
+    let (before, steps) = (want.clone(), disk.state().steps);
+    for (changes, switches) in [
+        (vec![change("b", vec![], &[1])], switches()),
+        (vec![change("a", vec![9..10], &[])], vec![("b".to_string(), None)]),
+        (vec![change("a", vec![], &[1])], vec![("nope".to_string(), None)]),
+        (vec![], vec![("b".to_string(), None), ("b".into(), None)]),
+    ] {
+        assert!(matches!(s.commit_with(&changes, switches), Err(Error::Rejected(_))));
+    }
+    assert_eq!((content(s.database()), disk.state().steps), (before, steps));
+    drop(s);
+    let s = disk.open().unwrap();
+    assert_eq!((content(s.database()), s.recovery().replayed), (want, 3));
+    let values = |t: &str| s.database().table(t).map(|t| (0..t.rows()).map(|r| t.columns()[0].get(r)).collect::<Vec<_>>());
+    let ints = |v: &[i64]| Some(v.iter().map(|v| Value::Int64(*v)).collect::<Vec<_>>());
+    assert_eq!([values("a"), values("b"), values("c"), values("new"), values("d")], [ints(&[9]), ints(&[5, 1]), None, ints(&[]), ints(&[0, 1, 2, 4])]);
+}
+
+#[test]
 fn all_types_survive_in_a_group() {
     let (disk, r) = (Sim::new(1), &mut Rng(4));
     let mut s = disk.open().unwrap();

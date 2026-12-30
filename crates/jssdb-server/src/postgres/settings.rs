@@ -32,7 +32,7 @@ const WITHOUT_EFFECT: [(&str, &str); 14] = [
     ("work_mem", "4MB"),
 ];
 
-const FIXED: [(&str, &str); 13] = [
+const FIXED: [(&str, &str); 14] = [
     ("server_version_num", "150000"),
     ("server_encoding", "UTF8"),
     ("client_encoding", "UTF8"),
@@ -44,6 +44,8 @@ const FIXED: [(&str, &str); 13] = [
     ("in_hot_standby", "off"),
     ("transaction_isolation", "repeatable read"),
     ("max_identifier_length", "63"),
+    // pgJDBC wants to know it to list foreign keys.
+    ("max_index_keys", "32"),
     ("lc_collate", "C"),
     ("lc_ctype", "C"),
 ];
@@ -77,6 +79,10 @@ impl Settings {
             Some((name, value)) => Ok((name, value)),
             None => fail("42704", format!("unrecognized configuration parameter \"{name}\"")),
         }
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.values.values().map(|(name, value)| (name.as_str(), value.as_str()))
     }
 
     pub fn reported(&self) -> impl Iterator<Item = (&str, &str)> {

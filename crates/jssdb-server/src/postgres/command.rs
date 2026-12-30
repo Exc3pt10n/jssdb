@@ -8,7 +8,9 @@ pub enum Command {
     Empty,
     /// For the SQL frontend.
     Query,
-    /// The same, but it changes tables.
+    /// A query of PostgreSQL's system tables.
+    System,
+    /// For the SQL frontend, but it changes tables.
     Write,
     /// What it says about READ ONLY or READ WRITE.
     Begin { read_only: Option<bool> },

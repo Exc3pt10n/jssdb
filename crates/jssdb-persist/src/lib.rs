@@ -86,7 +86,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// What opening found in the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Recovery {
-    /// Entries found in the log, each of one `append`, `replace_rows` or `commit`.
+    /// Entries found in the log, each of one `append`, `replace_rows` or commit.
     pub replayed: usize,
     /// Bytes of an unfinished entry that were removed.
     pub discarded_bytes: u64,
@@ -147,6 +147,9 @@ pub struct Change {
     /// Rows to add at the end.
     pub added: Table,
 }
+
+/// A `Change` of whatever holds its parts.
+type RowChange<'a> = (&'a str, &'a [Range<usize>], &'a Table);
 
 /// A log entry of a damaged table.
 struct Kept {
@@ -362,7 +365,7 @@ impl Store {
         let names = dir.list()?;
         if is_new(&names)? {
             let manifest = Manifest { next_id: 2, log: 1, tables: Default::default() };
-            let log = Log::create(&*dir, &log_file(1), 1, &[])?;
+            let log = Log::create(&*dir, &log_file(1), 1, std::iter::empty())?;
             dir.sync()?;
             manifest.commit(&*dir)?;
             let recovery = Recovery { sealed: true, ..Recovery::default() };
@@ -528,23 +531,33 @@ impl Store {
     /// Like `checkpoint`, an error while the new files are written leaves everything as it was, and
     /// writing goes on.
     pub fn switch_tables(&mut self, changes: Vec<(String, Option<Table>)>) -> Result<()> {
+        self.commit_with(&[], changes)
+    }
+
+    /// Do what `commit` and `switch_tables` do, both or nothing. No table may be named in both.
+    ///
+    /// If there is anything of both kinds, the log is copied. Then the same manifest that names the new
+    /// tables also names a log that has the changes.
+    pub fn commit_with(&mut self, changes: &[Change], switches: Vec<(String, Option<Table>)>) -> Result<()> {
         if self.failed {
             return Err(Error::Failed);
         }
         let mut names = BTreeSet::new();
-        for (name, table) in &changes {
-            if !names.insert(name) {
+        for (name, table) in &switches {
+            if !names.insert(&**name) {
                 return Err(Error::Rejected(format!("table '{name}' is named twice")));
             }
             if table.is_none() {
                 self.must_exist(name)?;
             }
         }
-        if changes.is_empty() {
-            return Ok(());
+        let changes: Vec<_> = changes.iter().map(|c| (&*c.table, &*c.removed, &c.added)).collect();
+        let changes = self.check_changes(&changes, |n| names.contains(n))?;
+        if switches.is_empty() {
+            return self.change(&changes);
         }
-        let (next, ()) = self.write_files(|s, next| {
-            for (name, table) in &changes {
+        let (next, log) = self.write_files(|s, next| {
+            for (name, table) in &switches {
                 match table {
                     Some(t) => {
                         let entry = Entry::write(&*s.dir, next.new_id(), t)?;
@@ -553,11 +566,17 @@ impl Store {
                     None => drop(next.tables.remove(name)),
                 }
             }
-            Ok(())
+            if changes.is_empty() { Ok(None) } else { s.copy_log(next, &changes).map(Some) }
         })?;
         self.write(|s| {
+            let old_log = s.manifest.log;
             s.install(next)?;
-            for (name, table) in changes {
+            if let Some(log) = log {
+                s.log = log;
+                let _ = s.dir.remove(&log_file(old_log));
+            }
+            s.apply(&changes);
+            for (name, table) in switches {
                 s.logged.remove(&name);
                 match table {
                     Some(t) => s.db.insert(name, t),
@@ -566,6 +585,16 @@ impl Store {
             }
             Ok(())
         })
+    }
+
+    /// Write a log with all entries of the present one and another for `changes`.
+    fn copy_log(&self, next: &mut Manifest, changes: &[RowChange]) -> Result<Log> {
+        let bytes = log::read(&*self.dir, &log_file(self.manifest.log))?;
+        let scan = log::scan(&bytes, self.manifest.log)?;
+        let entry = self.entry(changes);
+        let payloads = scan.payloads.iter().map(|p| &bytes[p.clone()]).chain([&entry[log::HEAD..]]);
+        next.log = next.new_id();
+        Log::create(&*self.dir, &log_file(next.log), next.log, payloads)
     }
 
     /// Let `f` write new files and name them in a copy of the manifest, and make them durable. After an
@@ -607,7 +636,7 @@ impl Store {
 
     /// Add all rows of `rows`, or none. Returns once they are durable in the log.
     pub fn append(&mut self, name: &str, rows: &Table) -> Result<()> {
-        self.change(&[(name, &[], rows)])
+        self.replace_rows(name, &[], rows)
     }
 
     /// Take the rows at the positions `removed` out of a table and add those of `added` at
@@ -617,50 +646,67 @@ impl Store {
     /// `removed` consists of ascending ranges that are not empty and do not overlap. The log
     /// takes 2 to 20 bytes per range, but every column in memory is written anew.
     pub fn replace_rows(&mut self, name: &str, removed: &[Range<usize>], added: &Table) -> Result<()> {
-        self.change(&[(name, removed, added)])
+        let changes = self.check_changes(&[(name, removed, added)], |_| false)?;
+        self.change(&changes)
     }
 
     /// Like `replace_rows` for several tables, each named once: all changes happen, or none.
     /// Together they are one entry of the log and are synced once.
     pub fn commit(&mut self, changes: &[Change]) -> Result<()> {
-        let changes: Vec<_> = changes.iter().map(|c| (&*c.table, &*c.removed, &c.added)).collect();
-        self.change(&changes)
+        self.commit_with(changes, vec![])
     }
 
-    fn change(&mut self, changes: &[(&str, &[Range<usize>], &Table)]) -> Result<()> {
-        if self.failed {
-            return Err(Error::Failed);
-        }
+    /// Those changes that change something. Fails if any is not valid, or concerns a table that
+    /// is `taken` or the same one as another.
+    fn check_changes<'a>(&self, changes: &[RowChange<'a>], taken: impl Fn(&str) -> bool) -> Result<Vec<RowChange<'a>>> {
         let mut names = BTreeSet::new();
         for (name, removed, added) in changes {
             let table = self.table(name)?;
             table.check_remove(removed).and_then(|()| table.check_append(added)).map_err(rejected)?;
-            if !names.insert(name) {
+            if taken(name) || !names.insert(name) {
                 return Err(Error::Rejected(format!("table '{name}' is changed twice in one commit")));
             }
         }
-        let is_change = |c: &&(&str, &[Range<usize>], &Table)| !c.1.is_empty() || c.2.rows() > 0;
-        let changes: Vec<_> = changes.iter().filter(is_change).copied().collect();
+        Ok(changes.iter().filter(|c| !c.1.is_empty() || c.2.rows() > 0).copied().collect())
+    }
+
+    /// The log entry for changes, of which there is at least one, behind space for its head.
+    fn entry(&self, changes: &[RowChange]) -> Vec<u8> {
+        let put = |out: &mut Vec<u8>, (name, removed, added): &RowChange| {
+            let id = self.manifest.tables[*name].id;
+            if removed.is_empty() {
+                return Manifest::put_append(out, id, added);
+            }
+            let state = (self.logged.get(*name).copied().unwrap_or(0), self.db.table(name).expect("checked").rows() as u64);
+            Manifest::put_change(out, id, state, removed, added);
+        };
+        let mut frame = vec![0; log::HEAD];
+        match changes {
+            [one] => put(&mut frame, one),
+            all => Manifest::put_group(&mut frame, all, put),
+        }
+        frame
+    }
+
+    /// Do in memory what is stored.
+    fn apply(&mut self, changes: &[RowChange]) {
+        for (name, removed, added) in changes {
+            *self.logged.entry((*name).into()).or_default() += 1;
+            self.db.replace_rows(name, removed, added).expect("checked");
+        }
+    }
+
+    fn change(&mut self, changes: &[RowChange]) -> Result<()> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
         self.write(|s| {
-            let put = |out: &mut Vec<u8>, (name, removed, added): &(&str, &[Range<usize>], &Table)| {
-                let id = s.manifest.tables[*name].id;
-                if removed.is_empty() {
-                    return Manifest::put_append(out, id, added);
-                }
-                let state = (s.logged.get(*name).copied().unwrap_or(0), s.db.table(name).expect("checked").rows() as u64);
-                Manifest::put_change(out, id, state, removed, added);
-            };
-            let mut frame = vec![0; log::HEAD];
-            match &changes[..] {
-                [] => return Ok(()),
-                [one] => put(&mut frame, one),
-                all => Manifest::put_group(&mut frame, all, put),
-            }
-            s.log.append(frame)?;
-            for (name, removed, added) in changes {
-                *s.logged.entry(name.into()).or_default() += 1;
-                s.db.replace_rows(name, removed, added).expect("checked");
-            }
+            let entry = s.entry(changes);
+            s.log.append(entry)?;
+            s.apply(changes);
             Ok(())
         })
     }
@@ -704,7 +750,7 @@ impl Store {
             next.tables.insert(name.clone(), entry);
         }
         next.log = next.new_id();
-        Log::create(&*self.dir, &log_file(next.log), next.log, &self.kept)
+        Log::create(&*self.dir, &log_file(next.log), next.log, self.kept.iter().map(|k| &*k.payload))
     }
 
     /// About how many bytes a checkpoint would write.

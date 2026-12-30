@@ -11,7 +11,7 @@
 
 use crate::dir::{Dir, DirFile};
 use crate::format::{Bytes, corrupt, crc32c};
-use crate::{Error, Kept, Recovery, Result, VERSION, read_existing};
+use crate::{Error, Recovery, Result, VERSION, read_existing};
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
@@ -198,16 +198,15 @@ pub(crate) fn read(dir: &dyn Dir, name: &str) -> Result<Vec<u8>> {
 }
 
 impl Log {
-    /// Start a log with the entries of `kept`. The caller must still sync the
-    /// directory.
-    pub fn create(dir: &dyn Dir, name: &str, id: u64, kept: &[Kept]) -> Result<Log> {
+    /// Start a log with some entries. The caller must still sync the directory.
+    pub fn create<'a>(dir: &dyn Dir, name: &str, id: u64, payloads: impl Iterator<Item = &'a [u8]>) -> Result<Log> {
         let salt = RandomState::new().hash_one(id);
         let mut b = MAGIC.to_vec();
         b.extend(VERSION.to_le_bytes());
         b.extend(id.to_le_bytes());
         b.extend(salt.to_le_bytes());
         b.extend(crc32c(&b).to_le_bytes());
-        for Kept { payload, .. } in kept {
+        for payload in payloads {
             b.extend(make_head(FRAME, payload, salt, b.len() as u64));
             b.extend(payload);
         }

@@ -128,8 +128,15 @@ fn a_transaction_loads_files() {
     assert_error(&a.sql("COPY t FROM 't.csv'"), "read-only");
     a.sql("ROLLBACK");
     a.sql("BEGIN");
-    assert_error(&a.sql("CREATE TABLE x AS FROM 't.csv'"), "transaction");
-    assert_error(&a.sql("COPY t FROM 't.csv'"), "aborted");
+    fs::write(dir.join("in/typed.csv"), "k:i64,v:i64\n5,1\n6,1\n").unwrap();
+    assert_eq!(a.sql("CREATE OR REPLACE TABLE t AS FROM 'typed.csv'"), ["DONE 2 replaced"]);
+    assert_eq!(a.sql("CREATE TABLE x AS FROM 'typed.csv'"), ["DONE 2 created"]);
+    assert_eq!(a.sql("CREATE TABLE IF NOT EXISTS x AS FROM 'nope.csv'"), ["DONE 0 unchanged"]);
+    assert_eq!(a.sql("COPY x FROM 't.csv'"), ["DONE 2 loaded"]);
+    assert_error(&b.sql("SELECT * FROM x"), "sql");
+    assert_eq!(a.sql("COMMIT"), ["DONE 6 committed"]);
+    assert_eq!(b.sql("SELECT count(*), sum(k) FROM x")[1], "ROW 4\t22");
+    assert_eq!(b.sql("SELECT k, v FROM t ORDER BY k")[1..3], ["ROW 5\t1", "ROW 6\t1"]);
 }
 
 #[test]
