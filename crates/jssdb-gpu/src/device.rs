@@ -117,12 +117,17 @@ const NEEDED: Features = Features::SHADER_INT64
     .union(Features::SHADER_INT64_ATOMIC_MIN_MAX)
     .union(Features::SHADER_INT64_ATOMIC_ALL_OPS);
 
+/// Set to 1, it lets a software renderer stand in where there is no GPU. That is far slower
+/// than the CPU backends, but shows whether results are right.
+const SOFTWARE: &str = "JSSDB_SOFTWARE_GPU";
+
 /// How good a device is, or why it cannot be used.
-fn rate(ty: wgpu::DeviceType, has: Features) -> std::result::Result<(u8, &'static str), String> {
+fn rate(ty: wgpu::DeviceType, has: Features, software: bool) -> std::result::Result<(u8, &'static str), String> {
     let kind = match ty {
         wgpu::DeviceType::DiscreteGpu => (3, "discrete"),
         wgpu::DeviceType::IntegratedGpu => (2, "integrated"),
         wgpu::DeviceType::VirtualGpu => (1, "virtual"),
+        wgpu::DeviceType::Cpu if software => (0, "software"),
         wgpu::DeviceType::Cpu => return Err("is a software renderer".into()),
         wgpu::DeviceType::Other => return Err("is of an unknown kind".into()),
     };
@@ -145,10 +150,11 @@ impl Device {
         d.memory_budget_thresholds.for_resource_creation = Some(95);
         let instance = wgpu::Instance::new(d);
         let adapters = ready(instance.enumerate_adapters(wgpu::Backends::VULKAN)).unwrap_or_default();
+        let software = std::env::var(SOFTWARE).is_ok_and(|v| v == "1");
         let mut best: Option<(u8, &'static str, wgpu::Adapter)> = None;
         let mut rejected = Vec::new();
         for a in adapters {
-            match rate(a.get_info().device_type, a.features()) {
+            match rate(a.get_info().device_type, a.features(), software) {
                 Ok((score, kind)) => {
                     if best.as_ref().is_none_or(|b| score > b.0) {
                         best = Some((score, kind, a));
@@ -606,11 +612,14 @@ mod tests {
     #[test]
     fn only_capable_hardware_is_accepted() {
         use wgpu::DeviceType::*;
-        let score = |ty| rate(ty, NEEDED).map(|r| r.0);
+        let score = |ty| rate(ty, NEEDED, false).map(|r| r.0);
         assert!(score(DiscreteGpu) > score(IntegratedGpu) && score(IntegratedGpu) > score(VirtualGpu));
         assert!(score(Cpu).is_err_and(|e| e.contains("software")));
+        let stand_in = rate(Cpu, NEEDED, true).map(|r| r.0);
+        assert!(stand_in.is_ok() && score(VirtualGpu) > stand_in);
+        assert!(rate(Cpu, Features::SHADER_INT64, true).is_err());
         assert!(score(Other).is_err());
-        assert!(rate(DiscreteGpu, Features::SHADER_INT64).is_err_and(|e| e.contains("ATOMIC")));
+        assert!(rate(DiscreteGpu, Features::SHADER_INT64, false).is_err_and(|e| e.contains("ATOMIC")));
     }
 
     #[test]

@@ -70,6 +70,20 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast -- $(printf -- '--skip %s ' $TIMING_TESTS)
 
+      # The runners have no GPU. Mesa's software renderer takes its place, and without it these
+      # tests fail instead of skipping themselves.
+      - name: Install a software GPU
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers libvulkan1
+
+      - name: GPU tests
+        if: runner.os == 'Linux'
+        env:
+          JSSDB_SOFTWARE_GPU: "1"
+        run: cargo test --locked -p jssdb-gpu -p jssdb-engine --no-fail-fast
+
       - name: Timing tests (do not block)
         continue-on-error: true
         run: cargo test --locked -p jssdb-execution -p jssdb-jit --test cancel --no-fail-fast -- --test-threads 1 $TIMING_TESTS
