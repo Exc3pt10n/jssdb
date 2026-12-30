@@ -1,0 +1,108 @@
+//! The few file operations the store needs, so that tests can make them fail.
+
+use crate::{Error, Result};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+/// A flat directory. Names never contain a path separator.
+pub trait Dir: Send {
+    fn list(&self) -> io::Result<Vec<String>>;
+    /// A reader from the start of the file, and the file's length.
+    fn read(&self, name: &str) -> io::Result<(Box<dyn Read>, u64)>;
+    /// Create the file, or empty an existing one.
+    fn create(&self, name: &str) -> io::Result<Box<dyn DirFile>>;
+    /// Open an existing file for writing.
+    fn open(&self, name: &str) -> io::Result<Box<dyn DirFile>>;
+    /// Replaces an existing `to`.
+    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+    fn remove(&self, name: &str) -> io::Result<()>;
+    /// Make creations, renames and removals durable.
+    fn sync(&self) -> io::Result<()>;
+}
+
+pub trait DirFile: Send {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()>;
+    fn set_len(&mut self, len: u64) -> io::Result<()>;
+    /// Make contents and length durable.
+    fn sync(&mut self) -> io::Result<()>;
+}
+
+/// A directory on disk, locked against other stores while this value lives.
+pub(crate) struct RealDir {
+    path: PathBuf,
+    _lock: File,
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// Needed to open a directory; flushing also needs write access.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.open(path)?.sync_all()
+}
+
+impl RealDir {
+    pub fn open(path: &Path) -> Result<RealDir> {
+        match std::fs::create_dir(path) {
+            Ok(()) => {
+                let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+                sync_directory(parent.unwrap_or(Path::new(".")))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut options = OpenOptions::new();
+        let lock = options.read(true).write(true).create(true).truncate(false).open(path.join(crate::LOCK))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(RealDir { path: path.into(), _lock: lock }),
+            Err(TryLockError::WouldBlock) => Err(Error::Locked),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+}
+
+impl Dir for RealDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        let entries = std::fs::read_dir(&self.path)?;
+        entries.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect()
+    }
+    fn read(&self, name: &str) -> io::Result<(Box<dyn Read>, u64)> {
+        let f = File::open(self.path.join(name))?;
+        let len = f.metadata()?.len();
+        Ok((Box::new(f), len))
+    }
+    fn create(&self, name: &str) -> io::Result<Box<dyn DirFile>> {
+        Ok(Box::new(File::create(self.path.join(name))?))
+    }
+    fn open(&self, name: &str) -> io::Result<Box<dyn DirFile>> {
+        Ok(Box::new(OpenOptions::new().write(true).open(self.path.join(name))?))
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        std::fs::rename(self.path.join(from), self.path.join(to))
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        std::fs::remove_file(self.path.join(name))
+    }
+    fn sync(&self) -> io::Result<()> {
+        sync_directory(&self.path)
+    }
+}
+
+impl DirFile for File {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.seek(SeekFrom::Start(offset))?;
+        self.write_all(bytes)
+    }
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        File::set_len(self, len)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_all()
+    }
+}

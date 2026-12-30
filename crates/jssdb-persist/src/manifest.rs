@@ -1,0 +1,235 @@
+//! The manifest names the files that make up the database and describes their
+//! content. Replacing it is the commit point of every operation but `append`.
+
+use crate::dir::Dir;
+use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c, damaged};
+use crate::format::{put_string, read_columns, write_columns};
+use crate::{Error, MANIFEST, MANIFEST_TMP, Result, VERSION, log, read_existing};
+use jssdb_storage::Table;
+use jssdb_types::{DataType, Field, Schema};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read, Write};
+
+const MAGIC: &[u8; 8] = b"JSSDBMAN";
+const TYPES: [DataType; 4] = [DataType::Bool, DataType::Int64, DataType::Float64, DataType::Utf8];
+
+/// A table file: its id, and everything needed to check and decode it.
+#[derive(Clone)]
+pub(crate) struct Entry {
+    pub id: u64,
+    pub schema: Schema,
+    rows: u64,
+    layouts: Vec<Layout>,
+    /// Checksum of each `BLOCK` of the file.
+    blocks: Vec<u32>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Manifest {
+    /// Greater than every id ever used for a table or log that was committed.
+    pub next_id: u64,
+    pub log: u64,
+    pub tables: BTreeMap<String, Entry>,
+}
+
+pub(crate) fn table_file(id: u64) -> String {
+    format!("table-{id}.dat")
+}
+pub(crate) fn log_file(id: u64) -> String {
+    format!("log-{id}.wal")
+}
+
+/// Splits a stream into blocks and keeps their checksums.
+struct BlockWriter<'a> {
+    file: &'a mut dyn crate::dir::DirFile,
+    offset: u64,
+    buf: Vec<u8>,
+    blocks: Vec<u32>,
+}
+
+impl BlockWriter<'_> {
+    fn emit(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.file.write_at(self.offset, &self.buf)?;
+            self.blocks.push(crc32c(&self.buf));
+            self.offset += self.buf.len() as u64;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
+impl Write for BlockWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = bytes.len().min(BLOCK - self.buf.len());
+        self.buf.extend_from_slice(&bytes[..n]);
+        if self.buf.len() == BLOCK {
+            self.emit()?;
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.emit()
+    }
+}
+
+/// Passes on bytes only after checking the block they are in.
+struct BlockReader<'a> {
+    file: Box<dyn Read>,
+    blocks: std::slice::Iter<'a, u32>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for BlockReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos == self.buf.len() {
+            let Some(want) = self.blocks.next() else { return Ok(0) };
+            self.buf.clear();
+            self.pos = 0;
+            self.file.by_ref().take(BLOCK as u64).read_to_end(&mut self.buf)?;
+            if crc32c(&self.buf) != *want {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "block checksum mismatch"));
+            }
+        }
+        (&self.buf[self.pos..]).read(out).inspect(|n| self.pos += n)
+    }
+}
+
+impl Entry {
+    /// Write and sync the file. The caller must still sync the directory.
+    pub fn write(dir: &dyn Dir, id: u64, table: &Table) -> Result<Entry> {
+        let mut file = dir.create(&table_file(id))?;
+        let mut w = BlockWriter { file: &mut *file, offset: 0, buf: Vec::new(), blocks: Vec::new() };
+        write_columns(table, &mut w)?;
+        w.flush()?;
+        let blocks = w.blocks;
+        file.sync()?;
+        let layouts = table.columns().iter().map(Layout::of).collect();
+        Ok(Entry { id, schema: table.schema().clone(), rows: table.rows() as u64, layouts, blocks })
+    }
+
+    pub fn read(&self, dir: &dyn Dir) -> Result<Table> {
+        let (file, len) = read_existing(dir, &table_file(self.id))?;
+        check_size(&self.schema, &self.layouts, self.rows, len)?;
+        if len.div_ceil(BLOCK as u64) != self.blocks.len() as u64 {
+            return corrupt("wrong number of blocks");
+        }
+        let mut r = BlockReader { file, blocks: self.blocks.iter(), buf: Vec::new(), pos: 0 };
+        read_columns(&self.schema, &self.layouts, self.rows, &mut r)
+    }
+}
+
+impl Manifest {
+    fn encode(&self) -> Vec<u8> {
+        let mut b = MAGIC.to_vec();
+        b.extend(VERSION.to_le_bytes());
+        for n in [self.next_id, self.log, self.tables.len() as u64] {
+            b.extend(n.to_le_bytes());
+        }
+        for (name, t) in &self.tables {
+            put_string(&mut b, name);
+            for n in [t.id, t.rows, t.blocks.len() as u64] {
+                b.extend(n.to_le_bytes());
+            }
+            t.blocks.iter().for_each(|c| b.extend(c.to_le_bytes()));
+            b.extend((t.layouts.len() as u64).to_le_bytes());
+            for (f, l) in t.schema.fields.iter().zip(&t.layouts) {
+                put_string(&mut b, &f.name);
+                let ty = TYPES.iter().position(|t| *t == f.ty).expect("all types are listed");
+                b.extend([ty as u8, u8::from(f.nullable)]);
+                l.put(&mut b);
+            }
+        }
+        b.extend(crc32c(&b).to_le_bytes());
+        b
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Manifest> {
+        let mut b = Bytes(bytes);
+        if b.take(8)? != MAGIC {
+            return corrupt("not a manifest");
+        }
+        let version = b.u32()?;
+        if version != VERSION {
+            return Err(Error::Version(version));
+        }
+        let Some((body, crc)) = b.0.split_last_chunk() else { return corrupt("too short") };
+        if crc32c(&bytes[..bytes.len() - 4]) != u32::from_le_bytes(*crc) {
+            return corrupt("checksum mismatch");
+        }
+        let mut b = Bytes(body);
+        let (next_id, log, count) = (b.u64()?, b.u64()?, b.u64()?);
+        let (mut tables, mut ids) = (BTreeMap::new(), BTreeSet::from([log]));
+        for _ in 0..count {
+            let name = b.string()?;
+            let (id, rows, n) = (b.u64()?, b.u64()?, b.u64()?);
+            let mut blocks = Bytes(b.take(n.saturating_mul(4))?);
+            let blocks = (0..n).map(|_| blocks.u32()).collect::<Result<_>>()?;
+            let (mut fields, mut layouts) = (Vec::new(), Vec::new());
+            for _ in 0..b.u64()? {
+                let name = b.string()?;
+                let (ty, nullable) = (b.u8()?, b.u8()?);
+                let Some(ty) = TYPES.get(ty as usize) else { return corrupt("unknown column type") };
+                if nullable > 1 {
+                    return corrupt("invalid nullable flag");
+                }
+                fields.push(Field::new(name, *ty, nullable == 1));
+                layouts.push(Layout::get(&mut b, *ty)?);
+            }
+            let entry = Entry { id, schema: Schema::new(fields), rows, layouts, blocks };
+            if !ids.insert(id) || tables.insert(name, entry).is_some() {
+                return corrupt("duplicate table");
+            }
+        }
+        if !b.0.is_empty() || ids.last().is_some_and(|id| *id >= next_id) {
+            return corrupt("inconsistent");
+        }
+        Ok(Manifest { next_id, log, tables })
+    }
+
+    pub fn read(dir: &dyn Dir) -> Result<Manifest> {
+        Manifest::decode(&log::read(dir, MANIFEST)?)
+    }
+
+    /// Replace the manifest on disk. All files it names must be durable.
+    pub fn commit(&self, dir: &dyn Dir) -> Result<()> {
+        let mut file = dir.create(MANIFEST_TMP)?;
+        file.write_at(0, &self.encode())?;
+        file.sync()?;
+        drop(file);
+        dir.rename(MANIFEST_TMP, MANIFEST)?;
+        Ok(dir.sync()?)
+    }
+
+    /// Payload of a log entry that adds the rows of `batch` to table `id`.
+    /// `out` already holds the space for the frame head. Text is always plain:
+    /// otherwise a small damaged entry could expand to any amount of memory.
+    pub fn put_append(out: &mut Vec<u8>, id: u64, batch: &Table) {
+        out.extend(id.to_le_bytes());
+        out.extend((batch.rows() as u64).to_le_bytes());
+        let plain = batch.columns().iter().map(|c| c.dictionary_decode().unwrap_or_else(|| c.clone()));
+        let batch = Table::new(batch.schema().clone(), plain.collect()).expect("same types and length");
+        batch.columns().iter().for_each(|c| Layout::of(c).put(out));
+        write_columns(&batch, out).expect("writing to memory");
+    }
+
+    /// Add a logged append to its table in `db` and return the table's name.
+    /// `None` if that table was dropped or replaced after the append.
+    pub fn replay(&self, payload: &[u8], db: &mut jssdb_storage::Database) -> Result<Option<String>> {
+        let mut b = Bytes(payload);
+        let (id, rows) = (b.u64()?, b.u64()?);
+        let Some((name, entry)) = self.tables.iter().find(|(_, e)| e.id == id) else {
+            return if id < self.next_id { Ok(None) } else { corrupt("log names an unknown table") };
+        };
+        let fields = &entry.schema.fields;
+        let layouts = fields.iter().map(|f| Layout::get(&mut b, f.ty)).collect::<Result<Vec<_>>>()?;
+        if layouts.iter().any(Layout::is_encoded) {
+            return corrupt("dictionary in the log");
+        }
+        check_size(&entry.schema, &layouts, rows, b.0.len() as u64)?;
+        let batch = read_columns(&entry.schema, &layouts, rows, &mut b.0)?;
+        db.table_mut(name).expect("tables are loaded").append(&batch).map_err(damaged)?;
+        Ok(Some(name.clone()))
+    }
+}
