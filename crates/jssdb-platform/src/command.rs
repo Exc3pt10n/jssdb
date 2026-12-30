@@ -236,7 +236,14 @@ fn existing(dir: &Path) -> Result<PathBuf, String> {
 }
 
 fn open(dir: &Path) -> Result<Store, String> {
-    Store::open(dir).map_err(|e| format!("Datenbank {}: {e}", dir.display()))
+    let store = Store::open(dir).map_err(|e| format!("Datenbank {}: {e}", dir.display()))?;
+    // Tools that go back to an earlier state of a project, such as the undo of AICA, leave out what
+    // Git ignores. Otherwise they would take entries out of the database, or damage it.
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        std::fs::write(&ignore, "*\n").map_err(|e| format!("{}: {e}", ignore.display()))?;
+    }
+    Ok(store)
 }
 
 pub fn read(project: &Path) -> Result<Project, String> {

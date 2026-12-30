@@ -243,6 +243,14 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 - **Put them on another disk or computer.** They contain all data and the hashed passwords, unencrypted, so not everybody should be able to read that folder.
 - **Not included** are the `.git` folder and files that the model or the certificate need from outside the project.
 
+## Developing with AICA
+
+[AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds the guide in `.agents/skills/jssdb-modell` by itself and asks once whether it may use it, and again whenever `jssdb app anleitung` has changed it. `jssdb` must be in the search path (`PATH`), because AICA calls it like any other command.
+
+- **Undo in AICA takes back the model, not the data.** The database is left out, so entries of others stay. The next run computes what the older model needs. A file in `daten` is taken back too if Git does not ignore that folder.
+- **AICA can read and change every file in the project,** also in `zugang` and `datenbank`; only the guide tells it not to. Do not work on a project with real users in it: develop in one project and [ship](#shipping-to-a-server) to the other.
+- **Tried** with AICA 0.59.0 on Linux and fixed instructions in place of a language model: the guide is found, approved and loaded, and all commands run. How well a certain model follows the guide is not known yet.
+
 ## Shipping to a server
 
 ```sh

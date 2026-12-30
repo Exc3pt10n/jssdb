@@ -1019,3 +1019,15 @@ fn a_model_is_shipped_to_a_server() {
     assert!(ship("chef", &chef, &[]).unwrap_err().contains("liefert 'region' nicht"));
     assert!(f.read("server/umrechnungen/a.sql").contains('*'));
 }
+
+#[test]
+fn git_never_sees_the_database() {
+    let f = with_roles();
+    // A project that had a file of its own already.
+    f.write("p/.gitignore", "*.pyc\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(f.0.join("p")).args(args).output().unwrap();
+    assert!(git(&["init", "-q"]).status.success());
+    let seen = String::from_utf8(git(&["status", "--porcelain", "-uall"]).stdout).unwrap();
+    assert!(seen.contains("tabellen/") && !seen.contains("datenbank"), "{seen}");
+}
