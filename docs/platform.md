@@ -134,7 +134,7 @@ If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row h
 
 ## What a run does
 
-1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. Columns that the model does not know are ignored; a missing one is an error.
+1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
 2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
 
@@ -250,11 +250,12 @@ jssdb app ausliefern verkauf https://server.firma.de:4080 --nutzer chef         
 jssdb app ausliefern verkauf https://server.firma.de:4080 --nutzer chef --ja 19f229e479112b4f    # do it
 ```
 
-The first command sends the model to the server, which checks it, computes it with its own data and answers which files and tables would change. Nothing is stored. The second one, with the code from that answer, does it: the server makes a backup, puts the files in place and computes the tables. If the model here or on the server has changed since the preview, it refuses. If the run fails or the computer stops in the middle, the old model stays.
+The first command sends the model to the server, which checks it, computes it with its own data and answers which files and tables would change. Nothing is stored. The second one, with the code from that answer, does it: the server makes a backup, puts the files in place and computes the tables. If the model here or on the server has changed since the preview, it refuses. If the run fails or the computer stops in the middle, the old model stays; after a stop, `jssdb app starten` brings it back, and until then the other commands refuse the project.
 
 - **Only a commit.** The project must be in Git without open changes. The log of runs on the server names the commit.
 - **What is sent:** the files `.yaml` and `.sql`. Deliveries, database, users and plan values belong to each computer and stay there.
 - **What the server needs:** a first copy of the project (from a backup, for example), `--sicherungen`, and a user with the role `alles`. Without users nobody can ship.
+- **What it can reach:** a model can load every file in the project folder except those in `zugang` and `datenbank`. Keep the key of the certificate and other secrets outside.
 - **Password:** asked for, or taken from the environment variable `JSSDB_PASSWORT`. It is only sent encrypted, except to the own computer.
 - **Own certificate authority:** `--ca DATEI` trusts the certificates in that file instead of those that the system trusts.
 - **The way back:** check out the earlier commit and ship it. Plan values entered since then stay. The backup is for the case that the data is wrong too; it goes back to a new folder, without what was entered later.

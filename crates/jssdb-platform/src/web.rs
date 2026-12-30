@@ -312,8 +312,12 @@ impl Web {
             ship::undo(&root).map_err(|u| format!("{e}\nDas alte Modell ließ sich nicht zurückholen: {u}\nDie Sicherung davor: {}", backup.display()))?;
             return Err(format!("{e}\nEs gilt weiter das alte Modell."));
         }
-        ship::keep(&root)?;
-        Ok(format!("Ausgeliefert.\n{text}Die Sicherung davor: {}", backup.display()))
+        // The new model is in force by now, whatever happens to the old files.
+        let warning = ship::keep(&root).err().map_or(String::new(), |e| {
+            format!("Achtung: Das alte Modell ließ sich nicht wegräumen ({e}). Lösche im Projekt auf dem Server den Ordner .alt, \
+                     sonst kommt es beim nächsten Start zurück.\n")
+        });
+        Ok(format!("Ausgeliefert.\n{text}{warning}Die Sicherung davor: {}", backup.display()))
     }
 
     fn converse(&self, stream: &TcpStream) {
@@ -329,7 +333,7 @@ impl Web {
     }
 
     fn exchange<S: Read + Write>(&self, stream: &mut S, restart: impl Fn(&mut S)) {
-        let Ok(request) = http::read(&mut *stream) else { return };
+        let Ok(request) = http::read(&mut *stream, |r| self.is_ours(r) && self.person(r).is_ok_and(|p| !p.token.is_empty())) else { return };
         let response = match self.answer(&request) {
             Ok(response) => response,
             Err((status, message)) if request.header("accept") == Some("text/plain") => {

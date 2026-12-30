@@ -126,6 +126,7 @@ fn deliveries_replace_add_and_are_not_loaded_twice() {
     f.change("p/tabellen/absatz.yaml", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: ueberschreiben}", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: addieren}");
     f.ok(&["ausfuehren", "@p"]);
     assert!(f.ok(&["ausfuehren", "@p"]).contains("Datei ist schon Lieferung 1"));
+    let first = f.read("p/daten/absatz.csv");
     f.write(
         "p/daten/absatz.csv",
         "Region;Produkt-Nr;Produktname;Buchungsdatum;Menge;Umsatz (€);Neu\nNord;0010;Schraube;05.01.2027;90;1,00;x\nOst;0010;Schraube;05.01.2027;7;2,00;x\n",
@@ -134,6 +135,13 @@ fn deliveries_replace_add_and_are_not_loaded_twice() {
     assert!(out.contains("absatz_roh: 8 Zeilen (vorher 6), Lieferung 2") && out.contains("absatz: 7 Zeilen (vorher 6)"), "{out}");
     let sql = "SELECT region, menge, umsatz FROM absatz WHERE produkt_nr = '0010' AND monat = 202701 ORDER BY region";
     assert_eq!(f.query(sql), ["Nord|90|1251.50", "Ost|7|2.00", "Süd|10|125.05"]);
+    // The first file again changes nothing, and that is said.
+    let second = f.read("p/daten/absatz.csv");
+    f.write("p/daten/absatz.csv", &first);
+    assert!(f.ok(&["ausfuehren", "@p"]).contains("gleicht wieder Lieferung 1, danach kam aber Lieferung 2"));
+    assert_eq!(f.query(sql).len(), 3);
+    f.write("p/daten/absatz.csv", &second);
+    assert!(!f.ok(&["ausfuehren", "@p"]).contains("Achtung"));
     // The database holds all deliveries, so the file may go.
     fs::remove_file(f.0.join("p/daten/absatz.csv")).unwrap();
     f.ok(&["ausfuehren", "@p"]);

@@ -198,8 +198,11 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             say(out, &format!("Wiederhergestellt und geprüft: {to}\nWeiter mit: jssdb app starten {to}"))
         }
         ["starten", project] => {
-            // A model that was being replaced when the program ended.
-            ship::undo(Path::new(project))?;
+            if ship::whole(Path::new(project)).is_err() {
+                // Fails while a server has the database, which may be replacing the files right now.
+                let _alone = open(&existing(&database(project))?)?;
+                ship::undo(Path::new(project))?;
+            }
             let p = checked(project)?;
             let port: u16 = port.map_or(Ok(4080), |p| p.parse().map_err(|_| format!("'{p}' ist kein Port")))?;
             let ip: IpAddr = address.map_or(Ok(Ipv4Addr::LOCALHOST.into()), |a| a.parse().map_err(|_| format!("'{a}' ist keine IP-Adresse")))?;
@@ -237,6 +240,7 @@ fn open(dir: &Path) -> Result<Store, String> {
 }
 
 pub fn read(project: &Path) -> Result<Project, String> {
+    ship::whole(project)?;
     let (p, problems) = Project::read(project).map_err(|e| format!("{}: {e}", project.display()))?;
     let problems = check(&p, problems);
     if problems.is_empty() {

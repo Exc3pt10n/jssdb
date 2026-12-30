@@ -221,7 +221,7 @@ pub fn fits(changes: &[Change], db: &Database) -> bool {
 fn load_raw(p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors) -> Result<Change, String> {
     let mut warnings = Vec::new();
     let mut c = load_delivery(p, name, t, old, bases, errors, &mut warnings)?;
-    c.warnings = warnings;
+    c.warnings.extend(warnings);
     Ok(c)
 }
 
@@ -290,7 +290,14 @@ fn load_delivery(
         return match (&sum, same) {
             (None, _) => done("keine Datei da, bisherige Lieferungen bleiben".into(), version, old.rows(), What::Nothing),
             _ if !is_new && same.is_none() => done("die Datei hat keine Zeilen".into(), version, old.rows(), What::Nothing),
-            (_, Some(n)) => done(format!("Datei ist schon Lieferung {n}"), version, old.rows(), What::Nothing),
+            (_, Some(n)) => {
+                let mut c = done(format!("Datei ist schon Lieferung {n}"), version, old.rows(), What::Nothing)?;
+                if n + 1 < next {
+                    c.warnings.push(format!("{}: die Datei gleicht wieder Lieferung {n}, danach kam aber Lieferung {}. Sie wird nicht noch einmal \
+                        geladen, es gelten die späteren Werte. Soll sie wieder gelten, muss sich ihr Inhalt unterscheiden", t.file, next - 1));
+                }
+                Ok(c)
+            }
             _ => {
                 let added = Stored::from_rows(fields, &new).map_err(storage)?;
                 done(format!("Lieferung {next}"), version, old.rows() + added.rows(), What::Part(Vec::new(), added))

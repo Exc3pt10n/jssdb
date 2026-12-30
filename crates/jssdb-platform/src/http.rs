@@ -104,7 +104,8 @@ fn form(s: &str) -> io::Result<Vec<(String, String)>> {
     s.split('&').filter(|p| !p.is_empty()).map(pair).collect()
 }
 
-pub fn read(stream: impl Read) -> io::Result<Request> {
+/// `known` tells whether whoever sends this may send a whole model.
+pub fn read(stream: impl Read, known: impl Fn(&Request) -> bool) -> io::Result<Request> {
     let mut input = BufReader::new(stream);
     let mut head = Vec::new();
     let mut limited = (&mut input).take(MAX_HEAD);
@@ -130,7 +131,7 @@ pub fn read(stream: impl Read) -> io::Result<Request> {
     r.values = form(query)?;
     if let Some(length) = r.header("content-length") {
         let length: usize = length.parse().map_err(|_| bad("bad length"))?;
-        if length > if r.path == crate::web::SHIP { MAX_MODEL } else { MAX_BODY } {
+        if length > MAX_BODY && (length > MAX_MODEL || r.path != crate::web::SHIP || !known(&r)) {
             return Err(bad("body too long"));
         }
         let mut body = vec![0; length];
@@ -179,6 +180,14 @@ pub fn list(items: impl IntoIterator<Item = String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_people_send_much() {
+        let sent = |path: &str, length: usize| format!("POST {path} HTTP/1.1\r\nContent-Length: {length}\r\n\r\n{}", "a".repeat(length));
+        let ok = |path: &str, length, known| read(sent(path, length).as_bytes(), |_| known).is_ok();
+        assert!(ok("/x", MAX_BODY, false) && ok(crate::web::SHIP, MAX_BODY + 1, true));
+        assert!(!ok("/x", MAX_BODY + 1, true) && !ok(crate::web::SHIP, MAX_BODY + 1, false) && !ok(crate::web::SHIP, MAX_MODEL + 1, true));
+    }
 
     #[test]
     fn forms_and_strings() {

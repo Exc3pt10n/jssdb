@@ -147,6 +147,15 @@ pub fn undo(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse a mix of old and new files.
+pub fn whole(root: &Path) -> Result<(), String> {
+    if !root.join(OLD).join(COMPLETE).exists() {
+        return Ok(());
+    }
+    Err(format!("{}: hier wird gerade ein Modell ausgeliefert, oder das wurde unterbrochen. Läuft kein Server mehr darauf, \
+                 holt 'jssdb app starten' das alte Modell zurück", root.display()))
+}
+
 /// The files that differ, one per line.
 pub fn differences(old: &Files, new: &Files) -> String {
     let mut out = String::new();
@@ -354,7 +363,9 @@ mod tests {
         assert_eq!(files(&root).unwrap(), new);
         // Cut off in the middle of it.
         fs::remove_file(root.join("a/x.yaml")).unwrap();
+        assert!(whole(&root).is_err());
         undo(&root).unwrap();
+        assert!(whole(&root).is_ok());
         assert_eq!(files(&root).unwrap(), old);
         replace(&root, &new).unwrap();
         keep(&root).unwrap();
