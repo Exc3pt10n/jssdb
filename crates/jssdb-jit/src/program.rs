@@ -308,6 +308,7 @@ impl<'a> Lower<'a> {
                 Low::Value(i, DataType::Bool)
             }
             Expr::If(..) => return Err("if".into()),
+            Expr::DatePart(..) => return Err("part of a date".into()),
             Expr::Text(..) => return Err("text function".into()),
             Expr::ToF64(a) => {
                 let a = self.number(a, row)?.0;

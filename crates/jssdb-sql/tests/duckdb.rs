@@ -12,6 +12,7 @@ fn fields() -> Vec<Field> {
     let plain = [("id", Int64), ("k", Int64), ("n", Int64), ("x", Float64), ("g", Utf8), ("b", Bool)];
     let mut all: Vec<_> = plain.iter().map(|(n, t)| Field::new(*n, *t, true)).collect();
     all.push(Field::new("d", Int64, true).meaning(Meaning::Date));
+    all.push(Field::new("p", Int64, true).meaning(Meaning::Decimal(2)));
     all.push(Field::new("ts", Int64, true).meaning(Meaning::Timestamp));
     all
 }
@@ -34,7 +35,8 @@ fn table(r: &mut Rng, rows: usize) -> Vec<Vec<Value>> {
             let ts = (r.below(5) as i64 - 2) * [60, 3600, 43_200][r.below(3)] * 1_000_000 + r.below(3) as i64 - 1;
             let ts = Value::Int64(ts);
             let x = Value::Float64(x);
-            vec![Value::Int64(id), k, null(r, n), null(r, x), null(r, g), null(r, b), null(r, d), null(r, ts)]
+            let p = Value::Int64((r.below(9) as i64 - 4) * [1, 25, 50, 100][r.below(4)]);
+            vec![Value::Int64(id), k, null(r, n), null(r, x), null(r, g), null(r, b), null(r, d), null(r, p), null(r, ts)]
         })
         .collect()
 }
@@ -44,7 +46,7 @@ fn setup(r: &mut Rng) -> (Database, String) {
     let mut script = String::new();
     for (name, rows) in [("t", 60), ("u", 25)] {
         let data = table(r, rows);
-        script += &format!("CREATE TABLE {name}(id BIGINT, k BIGINT, n BIGINT, x DOUBLE, g VARCHAR, b BOOLEAN, d DATE, ts TIMESTAMP);\n");
+        script += &format!("CREATE TABLE {name}(id BIGINT, k BIGINT, n BIGINT, x DOUBLE, g VARCHAR, b BOOLEAN, d DATE, p DECIMAL(9,2), ts TIMESTAMP);\n");
         for row in &data {
             let cells: Vec<_> = row
                 .iter()
@@ -88,7 +90,7 @@ impl Gen<'_> {
     }
     fn int(&mut self, depth: usize) -> String {
         match self.r.below(if depth == 0 { 4 } else { 12 }) {
-            10 => format!("extract({} FROM {})", self.r.pick(&["second", "MINUTE", "hour"]), self.timestamp()),
+            10 => format!("extract({} FROM {})", self.r.pick(&["year", "MONTH", "day", "second", "MINUTE", "hour"]), self.timestamp()),
             11 => format!("({} - {})", self.date(), self.date()),
             8 => format!("strlen({})", self.text()),
             9 => format!("CASE {} WHEN 1 THEN {} WHEN 2 THEN 5 ELSE {} END", self.col(&["n", "k"]), self.int(0), self.int(0)),
@@ -109,6 +111,18 @@ impl Gen<'_> {
             4 => format!("({} / {})", self.float(depth - 1), self.r.pick(&["2", "4e0", "-5e-1"])),
             5 => format!("({} - {})", self.int(depth - 1), self.float(depth - 1)),
             _ => format!("({} + {})", self.float(depth - 1), self.float(depth - 1)),
+        }
+    }
+    fn decimal(&mut self, depth: usize) -> String {
+        match self.r.below(if depth == 0 { 3 } else { 6 }) {
+            0..2 => self.col(&["p"]),
+            2 => format!("({} + {})", self.col(&["p"]), self.r.pick(&["0.5", "1", "-1.125"])),
+            3 => format!("({} * {})", self.decimal(depth - 1), self.r.pick(&["0.1", "3", "(1 - 0.05)", "k"]).replace('k', &self.col(&["k"]))),
+            4 => format!("CASE WHEN {} THEN {} ELSE 0 END", self.bool(0), self.decimal(depth - 1)),
+            _ => {
+                let op = self.r.pick(&["+", "-", "*"]);
+                format!("({} {op} {})", self.decimal(depth - 1), self.decimal(depth - 1))
+            }
         }
     }
     fn number(&mut self, depth: usize) -> String {
@@ -142,7 +156,9 @@ impl Gen<'_> {
         }
     }
     fn any(&mut self) -> String {
-        match self.r.below(7) {
+        match self.r.below(9) {
+            7 => self.decimal(2),
+            8 => format!("({} / {})", self.decimal(1), self.r.pick(&["4", "0.5", "-2e0"])),
             5 => self.date(),
             6 => self.timestamp(),
             0 => self.text(),
@@ -152,7 +168,14 @@ impl Gen<'_> {
     }
     fn bool(&mut self, depth: usize) -> String {
         let not = if self.r.below(3) == 0 { "NOT " } else { "" };
-        match self.r.below(if depth == 0 { 9 } else { 12 }) {
+        match self.r.below(if depth == 0 { 11 } else { 14 }) {
+            9 => format!("{} {} {}", self.decimal(1), self.r.pick(&["=", "<>", "<", ">="]), match self.r.below(4) {
+                0 => self.decimal(1),
+                1 => self.int(0),
+                2 => self.float(0),
+                _ => self.r.pick(&["0.5", "0.06 - 0.01", "0.125", "1"]).into(),
+            }),
+            10 => format!("{} {not}BETWEEN {} AND 0.5", self.decimal(0), self.decimal(0)),
             7 => {
                 let day = self.r.pick(&["'1970-01-02'", "DATE '1969-12-31'", "TIMESTAMP '1970-01-01 01:00:00'"]);
                 let t = if day.starts_with('T') || self.r.below(2) == 0 { self.timestamp() } else { self.date() };
@@ -169,13 +192,14 @@ impl Gen<'_> {
             3 => format!("{} {not}BETWEEN {} AND {}", self.number(1), self.number(0), self.number(1)),
             4 => format!("{} IS {not}NULL", self.col(&["n", "x", "g", "b", "d"])),
             5 => format!("{} {not}IN (1, {}, -2)", self.number(1), self.r.pick(&["3", "NULL", "5e-1", "0"])),
-            9 => format!("NOT ({})", self.bool(depth - 1)),
-            10 => format!("({} OR {})", self.bool(depth - 1), self.bool(depth - 1)),
+            11 => format!("NOT ({})", self.bool(depth - 1)),
+            12 => format!("({} OR {})", self.bool(depth - 1), self.bool(depth - 1)),
             _ => format!("({} AND {})", self.bool(depth - 1), self.bool(depth - 1)),
         }
     }
     fn aggregate(&mut self) -> String {
-        match self.r.below(8) {
+        match self.r.below(9) {
+            8 => format!("{}({})", self.r.pick(&["sum", "avg"]), self.decimal(1)),
             7 => format!("count(DISTINCT {})", self.any()),
             0 => "count(*)".into(),
             1 => format!("COUNT({})", self.any()),
@@ -187,10 +211,19 @@ impl Gen<'_> {
     }
 
     fn from(&mut self) -> String {
-        match self.r.below(5) {
+        match self.r.below(7) {
+            5 => {
+                // Some joins only by WHERE, see `query`.
+                self.tables = vec!["a", "b"];
+                self.r.pick(&["t a, u b", "t a CROSS JOIN u b", "t a, u AS b(id, k, n)", "t a JOIN u b ON a.id < b.id AND a.g = 'a'"]).into()
+            }
+            6 => {
+                self.tables = vec!["a", "b", "c"];
+                self.r.pick(&["t a, u b, t c", "u a, t b JOIN u c ON b.k = c.id"]).into()
+            }
             0 => {
                 self.tables = vec!["a", "b"];
-                let extra = self.r.pick(&["", " AND a.g = b.g", " AND b.x = a.n", " AND a.n + 1 = b.id"]);
+                let extra = self.r.pick(&["", " AND a.g = b.g", " AND b.x = a.n", " AND a.p = b.p", " AND a.p = b.k", " AND a.n + 1 = b.id"]);
                 format!("t a {}JOIN u b ON {}{extra}", self.r.pick(&["", "INNER "]), self.r.pick(&["a.k = b.k", "b.k = a.n", "a.id = b.id"]))
             }
             1 => {
@@ -212,7 +245,14 @@ impl Gen<'_> {
     fn query(&mut self) -> String {
         let from = self.from();
         let mut tail = String::new();
-        if self.r.below(3) > 0 {
+        if self.tables[0] == "a" && !from.contains('=') || from.contains("a.g = 'a'") || from.contains("c.id") && from.contains(',') {
+            let abc = self.r.pick(&["a.id = b.k AND c.id = a.k", "c.k = b.id AND b.g = a.g", "a.n = c.id AND b.id = a.id"]);
+            let ab = self.r.pick(&["a.id = b.id", "b.k = a.id AND a.b", "a.id = b.id AND a.k < 5 OR b.id = a.id AND b.x > 0", "a.p = b.k"]);
+            tail = format!(" WHERE ({})", if self.tables.len() == 3 { abc } else { ab });
+            if self.r.below(2) == 0 {
+                tail += &format!(" AND {}", self.bool(1));
+            }
+        } else if self.r.below(3) > 0 {
             tail += &format!(" WHERE {}", self.bool(2));
             if self.r.below(3) == 0 {
                 tail += &format!(" AND {}", self.bool(1));
@@ -224,7 +264,7 @@ impl Gen<'_> {
             let keys: Vec<_> = (0..self.r.below(3))
                 .map(|_| match self.r.below(3) {
                     0 => format!("{} + 1", self.col(&["n", "k"])),
-                    _ => self.col(&["k", "g", "b", "x", "d", "ts"]),
+                    _ => self.col(&["k", "g", "b", "x", "d", "p", "ts"]),
                 })
                 .collect();
             items.extend(keys.iter().cloned());

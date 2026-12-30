@@ -7,7 +7,7 @@
 | 2 Vectorized, SIMD, parallel | Done |
 | 3 JIT, kernel cache, fusion | Done for scans with one aggregation |
 | 4 Adaptive storage | Partly: zone maps and dictionaries by fixed rules; sorting and encoding are advised from the workload but not applied automatically |
-| 5 Optimizer, telemetry, learning | Done, except that learned choices are not saved |
+| 5 Optimizer, telemetry, learning | Done; learned choices can be saved per machine and build |
 | 6 GPU | Done for scans with one aggregation |
 | 7 Persistence | Done: create, append, replace, drop, crash recovery. No transactions |
 | 8 SQL and server | Done for a [subset](sql.md) and a [local server](server.md) |
@@ -15,10 +15,12 @@
 
 The [sprint of January 2027](sprints/2027-01.md) brought parallel joins and sorts, cancellation and opening
 databases with damaged tables. Since then the server limits how many queries run at once, and each query
-has a memory limit in bytes, and the intact rows of a damaged table can be recovered.
+has a memory limit in bytes, and the intact rows of a damaged table can be recovered, as can a
+database whose manifest or log is damaged.
 
 ## Next, by measured need
 
-1. **Joint choice of layout and kernel**, the original question. [Rules and stages](experiments/joint-choice.md)
-   are fixed; the prototypes of stage 1 come first.
-2. **Standard benchmarks.** All ClickBench queries run now, but were not measured. TPC-H needs decimals and more SQL.
+1. **Joint choice of layout and kernel**, the original question. Compare it with choosing each
+   separately on one workload. Reject if the joint choice gains less than its search costs.
+2. **Standard benchmarks.** All ClickBench queries run now, but were not measured. Half of the TPC-H
+   queries run; the others need more SQL.

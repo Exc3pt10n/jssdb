@@ -24,8 +24,8 @@ offset, and a line and column. `Unsupported` means the query may be valid SQL.
 
 ```
 SELECT expr [[AS] name], *, table.*
-FROM table [[AS] name] | (SELECT ...) [[AS] name]
-[INNER] JOIN ... ON a.x = b.y AND ...
+FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
+, ... | CROSS JOIN ... | [INNER] JOIN ... ON condition
 WHERE, GROUP BY, HAVING
 ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
 LIMIT n [OFFSET m]
@@ -35,15 +35,16 @@ LIMIT n [OFFSET m]
   `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] LIKE 'pattern'`; `+ -`; `* /`; unary `-`.
 - `COUNT(*)`, `COUNT`, `COUNT(DISTINCT x)`, `SUM`, `MIN`, `MAX`, `AVG`.
 - Dates and timestamps: `DATE '2013-07-14'`, `TIMESTAMP '2013-07-14 20:38:47'`,
-  `EXTRACT(SECOND | MINUTE | HOUR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day', t)`, a date plus or
-  minus days, the days between two dates.
-- `CAST(x AS DOUBLE)` for i64, `CAST` between dates and timestamps and of text literals to them. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
+  `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day', t)`, a date plus or
+  minus days, the days between two dates, `t + INTERVAL '3' DAY` and, for constant dates, `MONTH` and `YEAR`.
+- `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals with fewer
+  places, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
   for a value that already has the type or for `NULL`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
-Everything else is an error. Notably missing: outer, cross and non-equality joins,
+Everything else is an error. Notably missing: outer joins,
 `SELECT DISTINCT`, set operations, `WITH`, window functions, other scalar
 functions, subqueries outside `FROM`, and `SELECT` without `FROM`.
 
@@ -54,18 +55,27 @@ fold case. Keywords ignore case, and the reserved ones need double quotes to be 
 names. An output without an alias is named after its column or, for an expression, its
 source text. A repeated name `x` becomes `x_1`, `x_2` and so on, as in DuckDB.
 
-**Numbers.** A literal with a point or an exponent is f64; DuckDB makes `0.1` a decimal.
+**Numbers.** A literal with a point or an exponent is f64, unless it meets a decimal; DuckDB makes `0.1` a decimal.
 An integer literal outside the i64 range is an error. Where i64 meets f64, in arithmetic,
 a comparison, `BETWEEN`, `IN` or a join key, the i64 side is converted with `to-f64`,
 which rounds beyond 2^53. Literals are converted at compile time. `IN` converts for each
 list element separately. No other types mix.
+
+**Decimals** are i64 columns too, with a note in the schema that says how many decimal places the last digits of the
+integer are, from 0 to 18. `DECIMAL(15,2)` and `DECIMAL(9,2)` are the same type: the digits before the
+point are limited only by the i64 range. `+`, `-` and comparisons use the larger number of places, a product has
+the places of both operands together, and more than 18 are an error. What leaves the i64 range is an
+integer overflow, in a sum too; DuckDB has 38 digits. A quotient and `AVG` are f64. An i64 that meets a
+decimal becomes one. An f64 turns the decimal into an f64, except for constants: `0.05`, and also
+`0.06 - 0.01`, are taken as exactly the decimal that is written there.
 
 **Dates and timestamps** are i64 columns with a note in the table's schema saying what the numbers stand
 for: days, or microseconds, since 1970-01-01, without a time zone. Only this frontend and whatever reads or shows
 values knows the note; in a plan they are integers, so every backend, zone maps included, handles them
 at full speed. They do not mix with integers in a comparison. A text literal that meets one is converted when the
 query is compiled, and a date that meets a timestamp becomes its midnight. Forms other than `YYYY-MM-DD` and
-`YYYY-MM-DD HH:MM[:SS[.ffffff]]` are errors, as are months, years and intervals. Sums that leave the i64 range
+`YYYY-MM-DD HH:MM[:SS[.ffffff]]` are errors. Adding months to a day that the new month
+lacks gives its last day. A date plus an interval stays a date, where DuckDB makes it a timestamp. Sums that leave the i64 range
 are integer overflows.
 
 **Division.** `/` on two integers truncates, and dividing by zero is an error, as in
@@ -91,9 +101,12 @@ left to right, and a part sees only rows that passed all earlier ones. So
 and `OR` evaluate both sides and do not guard. An error in a selected expression counts
 for every row that passes the filters, even if `LIMIT` then drops it.
 
-**Joins** are applied left to right. Each side of a join equality must refer to one side
-of the join, and may be an expression. Such an expression is evaluated for every row of
-its side. `WHERE` runs after all joins; nothing is pushed below them.
+**Joins.** An equality between a table and those joined before it becomes a join key, whether it stands in
+`ON` or in `WHERE`, as does one between columns that every branch of an `OR` contains. Its sides may be
+expressions, which are evaluated for every row of their side. An equality in `WHERE` that could fail therefore
+stays a condition. Tables are joined in the order written, except that one without a key waits for
+the others. If none is ever found, every row meets every other. All other conditions apply after the
+joins, those of `ON` first; the optimizer moves them down if they cannot fail.
 
 **Aggregates.** `AVG(x)` is the exact sum of x converted to f64, rounded once, divided by
 the count as f64. It is NULL without input and cannot overflow. `SUM` of i64 fails if the
@@ -131,3 +144,7 @@ skipped (visible with `--nocapture`). `JSSDB_CLICKBENCH` adds the 43 queries of 
 a directory with `create.sql` and `queries.sql` from the `duckdb` directory of its repository. They are not included
 here, because their license excludes commercial use. `JSSDB_SEED` and `JSSDB_CASES` steer them. DuckDB
 2.0.1 was used.
+
+The queries of TPC-H are tested in `crates/jssdb-engine/tests/tpch.rs` on data that DuckDB's extension `tpch`
+generates, with every backend. `JSSDB_TPCH` names the extension. Half of the queries run so far: 1, 3, 5
+to 10, 12, 14 and 19.

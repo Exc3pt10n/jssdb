@@ -55,6 +55,7 @@ the directory exists so that they survive.
 | File | Content |
 |---|---|
 | `MANIFEST` | format version, and per table: name, schema, row count, representation of each column, block checksums, file id |
+| `MANIFEST.copy` | the same bytes, for [recovering](#recovering-a-database); never read to open the database |
 | `table-N.dat` | the columns of one table as they are in memory, plain or dictionary; never modified |
 | `log-N.wal` | appends since the last checkpoint |
 | `LOCK` | locked while the directory is open |
@@ -64,8 +65,8 @@ the head and the content of a log entry. They detect accidental damage, not forg
 
 **Create, replace, drop.** The new table file is written and synced, then the directory is
 synced, then the manifest is replaced: write `MANIFEST.tmp`, sync it, rename it over
-`MANIFEST`, sync the directory. The rename is the commit point. Files no longer named are
-deleted afterwards, by the next open if necessary.
+`MANIFEST`, sync the directory. The rename is the commit point. Then `MANIFEST.copy` is written in
+place and synced, and only after that are files no longer named deleted, by the next open if necessary.
 
 **Append.** One log entry holds all rows of the call. It is written and synced before the
 call returns. Entries name the table's file id, so entries for a table that was since dropped
@@ -128,8 +129,8 @@ One case cannot be told apart: if the end of the log is cut off or overwritten t
 its mark, acknowledged appends are lost and it looks like an interruption. `Recovery::sealed`
 is then false. It is also false after a real crash, so it is a hint and no proof.
 
-A damaged manifest or log makes the whole directory unopenable, also for salvaging, and there
-is no backup copy. Formats other than version 1 are refused.
+A damaged manifest or log makes the whole directory unopenable, also for salvaging, until it is
+[recovered](#recovering-a-database). Formats other than version 1 are refused.
 
 ### Damaged table files
 
@@ -182,6 +183,31 @@ which gives up the rest. Both are an ordinary create or replace, with the same g
   removed, all blocks behind that place are lost. For a disk with bad sectors, copy the file with
   a tool that fills them with zeros.
 
+### Recovering a database
+
+`Store::survey` reads what is left if the manifest or the log is damaged or missing, and changes nothing.
+`Store::copy_remains` puts it into a new directory, with the same names and file numbers. The CLI has
+`jssdb recover --data DIR` and `--into NEW_DIR` for that. The damaged directory is never written to, so a
+second attempt or another tool remains possible. Damaged table files are copied as they are, and
+their rows can be [recovered](#recovering-rows) in the new directory.
+
+- **Manifest.** Only the manifest says what a table file contains, so its copy takes its place. If
+  that is damaged too, nothing is guessed. Because the copy is written after the commit and
+  before the call returns, it has every acknowledged operation; the last interrupted one may be missing.
+- **An outdated copy** is possible if an older version of JSSDB, which writes none, changed the
+  database. Files with a higher number than the copy knows are then reported, and tables whose file is
+  gone count as damaged. What such a version only dropped looks damaged too. Opening the database
+  writes a missing or outdated copy again; `Store::check` reports one and leaves it as it is.
+- **Log.** Reading goes on behind the damage. The checksum of an entry's head also covers its position
+  and the salt of the log, so the next intact head can be searched for byte by byte. The header with the salt is
+  not needed as long as two heads are intact: the salt changes every head's checksum by the
+  same value, which they then agree on. Bytes without an intact entry are listed.
+- **Which table a lost entry belonged to is unknown**, so any table may lack appended rows, and later
+  rows of the same table may be there. If the end of the log is cut off, nobody can say how much is missing.
+- If bytes were inserted or removed in the log, all entries behind that place are lost.
+- A file that cannot be read stops the copying, as it may be readable later.
+- **The new database does not know that it is incomplete.** Only the report says so.
+
 ### How this was tested
 
 A simulated file system fails at each step of random histories, for process crashes, power
@@ -192,7 +218,10 @@ files, the other tables had to stay readable each time. The histories with failu
 were repeated with one and two damaged tables; at the end the good files were put back and had to
 yield every row. For recovering, every block of small tables was broken, with blocks of 1 to 4096 bytes,
 and the result compared with the rows that can be intact according to the original table; files with
-wrong content but matching checksums had to yield valid tables or an error. No test cut the power of a real machine, and only NTFS on Windows was used.
+wrong content but matching checksums had to yield valid tables or an error. For the copy of the
+manifest, `MANIFEST` was taken away after every operation and after every simulated failure, and had to be
+replaceable without losing an acknowledged operation. Stretches of 1, 30 and 100 bytes were damaged at each
+place of a log and had to cost exactly the entries they touch. No test cut the power of a real machine, and only NTFS on Windows was used.
 
 `cargo run --release -p jssdb-persist --example measure -- NEW_DIR` measures create, append,
 checkpoint and open.

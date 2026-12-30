@@ -1,13 +1,16 @@
 //! `jssdb`: load tables, run SQL queries and JQIR plans, manage stored tables.
 #![forbid(unsafe_code)]
 
+mod learned;
+
 use jssdb_engine::{Engine, EngineOptions, calibration_run};
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
-use jssdb_persist::{Store, TableReport, TableState, count};
+use jssdb_persist::{Store, Survey, TableReport, TableState, count};
 use jssdb_storage::{Database, Table, read_csv};
 use jssdb_types::Cancel;
+use learned::{LearnedFile, Saver};
 use std::io::Write;
 use std::net::TcpListener;
 use std::ops::Range;
@@ -40,6 +43,10 @@ jssdb - JSSDB command line
                                             --into stores them as another table and keeps the
                                             damaged one, --replace gives up everything else;
                                             --without leaves out a column, to save more rows
+  jssdb recover  --data DIR [--into NEW_DIR]
+                                            show what is left of a database whose manifest or
+                                            log is damaged; --into copies it to a new directory
+                                            and leaves the damaged one as it is
 
 TABLES: --table NAME=FILE.csv (repeatable) or --data DIR, a database directory
         --salvage with --data: work with the intact tables although others are damaged;
@@ -47,10 +54,12 @@ TABLES: --table NAME=FILE.csv (repeatable) or --data DIR, a database directory
 RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectorized)
         --threads N   --time   --check (compare with the reference backend)
         --telemetry FILE (calibrates auto)
+        --learned FILE (auto goes on with what it learned before, and saves it there)
         --timeout MS (stop a query after this time; 0: never, the default except for serve)
         --memory MIB (stop a query that holds more; default 2048)
 
-CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8, date, timestamp.";
+CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8, date, timestamp,
+and decimal(DIGITS,PLACES), which needs quotes: \"price:decimal(15,2)\".";
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -78,6 +87,7 @@ struct Options {
     into: Option<String>,
     replace: bool,
     telemetry: Option<String>,
+    learned: Option<String>,
     port: u16,
     rows: Option<usize>,
     timeout: Option<u64>,
@@ -100,6 +110,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--threads" => o.threads = Some(value()?.parse()?),
             "--data" => o.data = Some(value()?.clone()),
             "--telemetry" => o.telemetry = Some(value()?.clone()),
+            "--learned" => o.learned = Some(value()?.clone()),
             "--port" => o.port = value()?.parse()?,
             "--rows" => o.rows = Some(value()?.parse()?),
             "--timeout" => o.timeout = Some(value()?.parse()?),
@@ -114,6 +125,9 @@ fn options(args: &[String]) -> AnyResult<Options> {
             f if f.starts_with("--") => return Err(format!("unknown option {f}").into()),
             _ => o.positional.push(a.clone()),
         }
+    }
+    if o.learned.is_some() && o.backend.as_deref() != Some("auto") {
+        return Err("--learned needs --backend auto".into());
     }
     if o.data.is_some() {
         if o.db.tables().next().is_some() {
@@ -173,7 +187,8 @@ impl Options {
             false => Store::open(dir).map_err(|e| match e {
                 jssdb_persist::Error::Corrupt(_) => {
                     format!("{e}\n'jssdb check --data DIR' shows what is affected, --salvage opens the intact tables, \
-                         'jssdb recover NAME --data DIR' shows what is left of a damaged one")
+                         'jssdb recover NAME --data DIR' shows what is left of a damaged one, \
+                         and without NAME what is left if the manifest or the log is damaged")
                 }
                 e => e.to_string(),
             })?,
@@ -192,14 +207,24 @@ impl Options {
         let mut e = EngineOptions { gpu, limits: self.limits(), ..EngineOptions::default() };
         e.threads = self.threads.unwrap_or(e.threads);
         let engine = Engine::new(e);
-        if let Some(f) = &self.telemetry {
-            let report = engine.load_telemetry(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?;
-            if report.model.is_none() {
-                eprintln!("{f}: not enough or unsuitable measurements, using default costs");
+        // Costs matter only if there is a choice.
+        if let Some(f) = self.telemetry.as_ref().filter(|_| self.backend.as_deref() == Some("auto")) {
+            let bytes = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
+            match engine.load_telemetry(&bytes).map_err(|e| format!("{f}: {e}"))? {
+                None => eprintln!("{f}: measured on another machine or by another build, using default costs; \
+                    run 'jssdb calibrate' again"),
+                Some(r) if r.model.is_none() => {
+                    eprintln!("{f}: not enough or unsuitable measurements, using default costs");
+                }
+                Some(_) => {}
             }
         }
         engine.refresh(db);
         Ok(engine)
+    }
+
+    fn learned(&self, engine: &Engine) -> AnyResult<Option<LearnedFile>> {
+        self.learned.as_ref().map(|f| LearnedFile::load(f, engine)).transpose()
     }
 }
 
@@ -215,7 +240,10 @@ fn describe(t: &TableReport) -> String {
 
 /// Fails if anything is damaged or unreadable.
 fn check_data(dir: &str) -> AnyResult<()> {
-    let check = Store::check(dir)?;
+    let check = Store::check(dir).map_err(|e| match e {
+        jssdb_persist::Error::Corrupt(_) => format!("{e}\n'jssdb recover --data DIR' shows what is left"),
+        e => e.to_string(),
+    })?;
     check.tables.iter().for_each(|t| println!("{}", describe(t)));
     match &check.log {
         Ok(r) if r.discarded_bytes > 0 => {
@@ -224,10 +252,14 @@ fn check_data(dir: &str) -> AnyResult<()> {
         Ok(_) => println!("log: intact"),
         Err(e) => println!("log: {e}"),
     }
+    if !check.manifest_copy {
+        println!("the copy of the manifest is missing or out of date; opening the database renews it");
+    }
     let bad = check.tables.iter().filter(|t| t.state != TableState::Intact).count();
     match (check.is_intact(), bad) {
         (true, _) => Ok(()),
-        (_, 0) => Err("the log is not usable, so the database cannot be opened".into()),
+        (_, 0) => Err("the log is not usable, so the database cannot be opened; \
+                       'jssdb recover --data DIR' shows what is left".into()),
         (_, n) => Err(format!("{n} of {} tables are not usable", check.tables.len()).into()),
     }
 }
@@ -242,9 +274,64 @@ fn row_list(ranges: &[Range<u64>]) -> String {
     format!("{}{more}", ranges.iter().take(5).map(show).collect::<Vec<_>>().join(", "))
 }
 
+/// What is missing in a database that was read with a damaged manifest or log.
+fn describe_survey(s: &Survey) {
+    if let Some(m) = &s.manifest {
+        println!("MANIFEST: DAMAGED: {m}");
+        println!("  its copy is intact and used instead; it may lack an operation that was interrupted");
+        for f in &s.unknown {
+            println!("  {f} is unknown to the copy: left over from an interrupted operation, or newer than the copy,");
+            println!("  which is then out of date because an older version of JSSDB changed the database");
+        }
+    }
+    s.tables.iter().for_each(|t| println!("{}", describe(t)));
+    let log = &s.log;
+    match &log.damage {
+        Some(m) => println!("{}: DAMAGED: {m}; {} entries are intact", log.file, log.entries),
+        None => println!("{}: {} entries are intact", log.file, log.entries),
+    }
+    if !log.lost.is_empty() {
+        let (n, places) = (count(&log.lost), row_list(&log.lost));
+        match log.damage {
+            Some(_) => println!("  {n} bytes hold no intact entry: {places}; any table may have lost appended rows there"),
+            None => println!("  {n} bytes of an unfinished append are left out"),
+        }
+    }
+    if !log.sealed {
+        println!("  the log has no intact end mark, so appended rows may also be missing at its end");
+    }
+}
+
+/// Show what is left of a database and, if asked, copy it to a new directory.
+fn recover_database(o: &Options) -> AnyResult<()> {
+    if o.replace || !o.without.is_empty() {
+        return Err("--replace and --without need the NAME of a table".into());
+    }
+    let dir = o.data_dir()?;
+    let Some(new) = &o.into else {
+        let survey = Store::survey(dir)?;
+        describe_survey(&survey);
+        match survey.is_damaged() {
+            true => println!("--into NEW_DIR copies what is intact; {dir} stays as it is"),
+            false => println!("neither the manifest nor the log is damaged"),
+        }
+        return Ok(());
+    };
+    let survey = Store::copy_remains(dir, new)?;
+    describe_survey(&survey);
+    println!("{new}: {} tables copied; only this report says what is missing there", survey.tables.len());
+    if survey.tables.iter().any(|t| t.state != TableState::Intact) {
+        println!("damaged tables are still damaged there; 'jssdb recover NAME --data {new}' shows what is left of one");
+    }
+    Ok(())
+}
+
 /// Show what is left of a damaged table and, if asked, store it.
 fn recover(mut o: Options) -> AnyResult<()> {
-    let [name] = &o.positional[..] else { return Err("expected NAME".into()) };
+    if o.positional.is_empty() {
+        return recover_database(&o);
+    }
+    let [name] = &o.positional[..] else { return Err("expected at most one NAME".into()) };
     if o.into.is_some() && o.replace {
         return Err("use either --into or --replace".into());
     }
@@ -294,12 +381,16 @@ fn run_plan(o: &Options, v: &ValidatedPlan, db: &Database) -> AnyResult<QueryRes
         "reference" => timed(v, db, Backend::Reference, o)?,
         name @ ("auto" | "jit" | "gpu") => {
             let engine = o.engine(db, name != "jit")?;
+            let mut learned = o.learned(&engine)?;
             let cancel = o.cancel();
             let done = match name {
                 "auto" => Some(engine.execute_with(v, db, &cancel)?),
                 "jit" => engine.execute_on_with(BackendKind::Jit, v, db, &cancel)?,
                 _ => engine.execute_on_with(BackendKind::Gpu, v, db, &cancel)?,
             };
+            if let Some(f) = &mut learned {
+                f.save(&engine);
+            }
             let Some((r, t)) = done else {
                 let gpu = if name == "gpu" { format!(" (device: {})", engine.gpu_status()) } else { String::new() };
                 return Err(format!("the {name} backend does not support this query{gpu}").into());
@@ -330,9 +421,11 @@ fn serve(o: &Options, db: Database) -> AnyResult<()> {
     }
     options.max_running = o.running.unwrap_or(options.max_running);
     let listener = TcpListener::bind(("127.0.0.1", o.port))?;
+    let mut saver = None;
     let run: jssdb_server::Runner = match o.backend.as_deref().unwrap_or("vectorized") {
         "auto" => {
-            let engine = o.engine(&db, true)?;
+            let engine = Arc::new(o.engine(&db, true)?);
+            saver = o.learned(&engine)?.map(|f| Saver::start(f, engine.clone()));
             Box::new(move |p, db, running, cancel| engine.execute_beside(running, p, db, cancel).map(|r| r.0))
         }
         "vectorized" => {
@@ -349,6 +442,7 @@ fn serve(o: &Options, db: Database) -> AnyResult<()> {
     std::io::stdout().flush()?;
     std::io::stdin().read_line(&mut String::new())?;
     server.shutdown();
+    saver.into_iter().for_each(Saver::finish);
     Ok(())
 }
 

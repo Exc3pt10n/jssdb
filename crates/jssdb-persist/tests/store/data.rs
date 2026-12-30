@@ -57,7 +57,7 @@ pub fn table(r: &mut Rng, max_rows: usize) -> Table {
         if f.ty != DataType::Int64 {
             return f;
         }
-        f.meaning([Meaning::Plain, Meaning::Date, Meaning::Timestamp][i % 3])
+        f.meaning([Meaning::Plain, Meaning::Date, Meaning::Timestamp, Meaning::Decimal(2)][i % 4])
     };
     let fields: Vec<_> = (0..4usize).map(field).collect();
     let n = r.below(max_rows + 1);

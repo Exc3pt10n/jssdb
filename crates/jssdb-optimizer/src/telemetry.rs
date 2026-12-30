@@ -4,20 +4,23 @@
 //! nothing in a record can do more than bias estimates and advice.
 
 use crate::cost::{BackendId, PlanFeatures};
+use crate::environment::{begin, body};
 use crate::estimate::{ColumnUse, Estimate};
-use jssdb_types::{Error, Result};
+use jssdb_types::Result;
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::time::Duration;
 
-const HEADER: &str = "jssdb-telemetry 1";
+const HEADER: &str = "jssdb-telemetry 2";
+/// Did not name its environment, so its times could be from anywhere.
+const OLD_HEADER: &[u8] = b"jssdb-telemetry 1\n";
 /// Longer lines are rejected when loading.
 pub const MAX_LINE_BYTES: usize = 1 << 17;
 /// Column uses kept per record.
 pub const MAX_USES: usize = 64;
 const MAX_NAME_BYTES: usize = 256;
 /// No genuine count, byte size or nanosecond value is larger.
-const MAX_NUMBER: f64 = 1e18;
+pub(crate) const MAX_NUMBER: f64 = 1e18;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
@@ -105,7 +108,7 @@ impl Record {
     }
 }
 
-fn number(s: &str, max: f64) -> Option<f64> {
+pub(crate) fn number(s: &str, max: f64) -> Option<f64> {
     s.parse().ok().filter(|v| (0.0..=max).contains(v))
 }
 
@@ -180,21 +183,24 @@ impl TelemetryLog {
         self.seen
     }
 
-    pub fn save(&self) -> String {
-        let mut out = format!("{HEADER}\n");
+    /// `environment` must name everything besides the query and the backend that times
+    /// depend on.
+    pub fn save(&self, environment: &str) -> String {
+        let mut out = begin(HEADER, environment);
         self.records.iter().for_each(|r| r.print(&mut out));
         out
     }
 
-    /// Read what `save` wrote. Malformed lines are skipped and counted; only a wrong
-    /// header is an error. Keeps the last `capacity` records.
-    pub fn load(input: &[u8], capacity: usize) -> Result<(Self, LoadReport)> {
-        let mut lines = input.split(|b| *b == b'\n');
-        if lines.next() != Some(HEADER.as_bytes()) {
-            return Err(Error::Parse(format!("telemetry must start with '{HEADER}'")));
+    /// Read what `save` wrote in the same environment; `None` if it was another one.
+    /// Malformed lines are skipped and counted; only a wrong header is an error. Keeps
+    /// the last `capacity` records.
+    pub fn load(input: &[u8], capacity: usize, environment: &str) -> Result<Option<(Self, LoadReport)>> {
+        if input.starts_with(OLD_HEADER) {
+            return Ok(None);
         }
+        let Ok(lines) = body(input, HEADER, environment)? else { return Ok(None) };
         let (mut log, mut report) = (TelemetryLog::new(capacity), LoadReport::default());
-        for line in lines.filter(|l| !l.is_empty()) {
+        for line in lines {
             let text = std::str::from_utf8(line).ok().filter(|l| l.len() <= MAX_LINE_BYTES);
             match text.and_then(Record::parse) {
                 Some(r) => {
@@ -204,6 +210,6 @@ impl TelemetryLog {
                 None => report.rejected += 1,
             }
         }
-        Ok((log, report))
+        Ok(Some((log, report)))
     }
 }

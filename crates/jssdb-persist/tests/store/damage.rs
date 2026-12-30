@@ -67,6 +67,11 @@ fn sample() -> (Sim, Vec<String>) {
     (disk, states)
 }
 
+/// The files that opening relies on.
+fn needed(disk: &Sim) -> Vec<String> {
+    disk.files().into_iter().filter(|f| f != "MANIFEST.copy").collect()
+}
+
 fn log_name(disk: &Sim) -> String {
     disk.files().into_iter().find(|f| f.starts_with("log-")).unwrap()
 }
@@ -91,7 +96,7 @@ fn flipped_bytes() {
     let want = states.last().unwrap();
     let log = log_name(&disk);
     let mut opened = 0;
-    for name in disk.files() {
+    for name in needed(&disk) {
         let good = disk.content(&name);
         for i in 0..good.len() {
             for mask in [1, 0x80, 0xff] {
@@ -112,7 +117,7 @@ fn cut_extended_blanked_and_swapped_files() {
     let (disk, states) = sample();
     let want = states.last().unwrap();
     let log = log_name(&disk);
-    let files = disk.files();
+    let files = needed(&disk);
     for name in &files {
         let good = disk.content(name);
         for n in 0..good.len() {

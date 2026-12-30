@@ -5,21 +5,40 @@ use crate::dir::Dir;
 use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c};
 use crate::format::{put_string, read_columns, total_size, write_columns};
 use crate::recover::{Recovered, Remains, recover};
-use crate::{Error, MANIFEST, MANIFEST_TMP, Result, VERSION, log, read_existing};
+use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log, read_existing};
 use jssdb_storage::Table;
-use jssdb_types::{DataType, Field, Meaning, Schema};
+use jssdb_types::{DataType, Field, Meaning, Schema, decimal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 
 const MAGIC: &[u8; 8] = b"JSSDBMAN";
-const TYPES: [(DataType, Meaning); 6] = [
-    (DataType::Bool, Meaning::Plain),
-    (DataType::Int64, Meaning::Plain),
-    (DataType::Float64, Meaning::Plain),
-    (DataType::Utf8, Meaning::Plain),
-    (DataType::Int64, Meaning::Date),
-    (DataType::Int64, Meaning::Timestamp),
-];
+/// The byte of a decimal type is this plus the scale.
+const DECIMAL: u8 = 6;
+
+fn type_byte(f: &Field) -> u8 {
+    match (f.ty, f.meaning) {
+        (DataType::Bool, _) => 0,
+        (DataType::Int64, Meaning::Plain) => 1,
+        (DataType::Float64, _) => 2,
+        (DataType::Utf8, _) => 3,
+        (DataType::Int64, Meaning::Date) => 4,
+        (DataType::Int64, Meaning::Timestamp) => 5,
+        (DataType::Int64, Meaning::Decimal(scale)) => DECIMAL + scale,
+    }
+}
+
+/// The inverse of `type_byte`.
+fn type_of(byte: u8) -> Option<(DataType, Meaning)> {
+    Some(match byte {
+        0 => (DataType::Bool, Meaning::Plain),
+        1 => (DataType::Int64, Meaning::Plain),
+        2 => (DataType::Float64, Meaning::Plain),
+        3 => (DataType::Utf8, Meaning::Plain),
+        4 => (DataType::Int64, Meaning::Date),
+        5 => (DataType::Int64, Meaning::Timestamp),
+        _ => (DataType::Int64, Meaning::Decimal(byte.checked_sub(DECIMAL).filter(|s| *s <= decimal::MAX_SCALE)?)),
+    })
+}
 
 /// A table file: its id, and everything needed to check and decode it.
 #[derive(Clone)]
@@ -167,8 +186,7 @@ impl Manifest {
             b.extend((t.layouts.len() as u64).to_le_bytes());
             for (f, l) in t.schema.fields.iter().zip(&t.layouts) {
                 put_string(&mut b, &f.name);
-                let ty = TYPES.iter().position(|t| *t == (f.ty, f.meaning)).expect("all types are listed");
-                b.extend([ty as u8, u8::from(f.nullable)]);
+                b.extend([type_byte(f), u8::from(f.nullable)]);
                 l.put(&mut b);
             }
         }
@@ -201,12 +219,12 @@ impl Manifest {
             for _ in 0..b.u64()? {
                 let name = b.string()?;
                 let (ty, nullable) = (b.u8()?, b.u8()?);
-                let Some((ty, meaning)) = TYPES.get(ty as usize) else { return corrupt("unknown column type") };
+                let Some((ty, meaning)) = type_of(ty) else { return corrupt("unknown column type") };
                 if nullable > 1 {
                     return corrupt("invalid nullable flag");
                 }
-                fields.push(Field::new(name, *ty, nullable == 1).meaning(*meaning));
-                layouts.push(Layout::get(&mut b, *ty)?);
+                fields.push(Field::new(name, ty, nullable == 1).meaning(meaning));
+                layouts.push(Layout::get(&mut b, ty)?);
             }
             let entry = Entry { id, schema: Schema::new(fields), rows, layouts, blocks };
             if !ids.insert(id) || tables.insert(name, entry).is_some() {
@@ -223,14 +241,43 @@ impl Manifest {
         Manifest::decode(&log::read(dir, MANIFEST)?)
     }
 
-    /// Replace the manifest on disk. All files it names must be durable.
+    /// Read `MANIFEST` or its copy to recover from damage. A version counts as
+    /// unknown only if the checksum confirms it. Otherwise the file is damaged.
+    pub fn read_remains(dir: &dyn Dir, name: &str) -> Result<Manifest> {
+        let bytes = log::read(dir, name)?;
+        Manifest::decode(&bytes).map_err(|e| match (e, bytes.split_last_chunk()) {
+            (Error::Version(v), Some((body, crc))) if crc32c(body) != u32::from_le_bytes(*crc) => {
+                Error::Corrupt(format!("checksum mismatch, and it claims format version {v}"))
+            }
+            (e, _) => e,
+        })
+    }
+
+    /// Replace the manifest on disk, then its copy. All files it names must be
+    /// durable. Files that only the old one names must stay until this returns,
+    /// because a crash in between leaves the old copy.
     pub fn commit(&self, dir: &dyn Dir) -> Result<()> {
         let mut file = dir.create(MANIFEST_TMP)?;
         file.write_at(0, &self.encode())?;
         file.sync()?;
         drop(file);
         dir.rename(MANIFEST_TMP, MANIFEST)?;
+        dir.sync()?;
+        self.write_copy(dir)
+    }
+
+    /// Written in place: at no time are both files incomplete.
+    pub fn write_copy(&self, dir: &dyn Dir) -> Result<()> {
+        let mut file = dir.create(MANIFEST_COPY)?;
+        file.write_at(0, &self.encode())?;
+        file.sync()?;
+        drop(file);
         Ok(dir.sync()?)
+    }
+
+    /// Whether the copy is there and says the same.
+    pub fn has_copy(&self, dir: &dyn Dir) -> bool {
+        log::read(dir, MANIFEST_COPY).is_ok_and(|b| b == self.encode())
     }
 
     /// Payload of a log entry that adds the rows of `batch` to table `id`.
@@ -261,5 +308,21 @@ impl Manifest {
         check_size(&entry.schema, &layouts, rows, b.0.len() as u64)?;
         let batch = read_columns(&entry.schema, &layouts, rows, &mut b.0)?;
         Ok(Some((name, id, batch)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Files outlive this code, so the bytes must never change.
+    #[test]
+    fn type_bytes() {
+        let bytes = |b: u8| type_of(b).map(|(ty, m)| type_byte(&Field::new("a", ty, true).meaning(m)));
+        for b in 0..=u8::MAX {
+            assert_eq!(bytes(b), (b < 25).then_some(b));
+        }
+        assert_eq!(type_of(8), Some((DataType::Int64, Meaning::Decimal(2))));
+        assert_eq!(type_of(4), Some((DataType::Int64, Meaning::Date)));
     }
 }

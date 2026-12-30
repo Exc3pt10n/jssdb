@@ -32,6 +32,7 @@ fn simple(text: &str) -> Loaded {
                 Some(Value::Null)
             } else {
                 match f.ty {
+                    _ if matches!(f.meaning, Meaning::Decimal(_)) => f.meaning.parse_int(&s).map(Value::Int64),
                     _ if f.meaning == Meaning::Date => time::parse_date(&s).map(Value::Int64),
                     _ if f.meaning == Meaning::Timestamp => time::parse_timestamp(&s).map(Value::Int64),
                     DataType::Bool => s.parse().ok().map(Value::Bool),
@@ -123,9 +124,12 @@ fn random(seed: u64) -> impl FnMut() -> usize {
 
 /// Mostly valid files with every type, NULLs, quoting and line breaks in text.
 fn file(next: &mut impl FnMut() -> usize) -> String {
-    let types = ["bool?", "i64", "f64?", "utf8?", "utf8", "i64?", "date?", "timestamp"];
+    let types = ["bool?", "i64", "f64?", "utf8?", "utf8", "i64?", "date?", "timestamp", "decimal(9,2)?"];
     let columns: Vec<&str> = (0..1 + next() % 4).map(|_| types[next() % types.len()]).collect();
-    let header: Vec<String> = columns.iter().enumerate().map(|(i, t)| format!("c{i}:{t}")).collect();
+    let header: Vec<String> = columns.iter().enumerate().map(|(i, t)| match t.contains(',') {
+        true => format!("\"c{i}:{t}\""),
+        false => format!("c{i}:{t}"),
+    }).collect();
     let mut out = header.join(",");
     for _ in 0..next() % 90 {
         out += ["\n", "\r\n"][next() % 2];
@@ -138,6 +142,7 @@ fn file(next: &mut impl FnMut() -> usize) -> String {
                 "bool" => ["true", "false", "\"true\""][next() % 3].to_string(),
                 "i64" => ["0", "-7", "+3", "9223372036854775807", "\"12\""][next() % 5].to_string(),
                 "f64" => ["0.5", "-0", "NaN", "-inf", "1e300", "\"2.5\""][next() % 6].to_string(),
+                "decimal(9,2)" => ["1.25", "-0.5", "\"7\"", "+3.100", "92233720368547758.07"][next() % 5].to_string(),
                 "date" => ["2013-07-14", "0001-01-01", "\"2000-02-29\""][next() % 3].to_string(),
                 "timestamp" => ["2013-07-14 20:38:47", "1969-12-31T23:59", "\"2000-02-29\"", "1970-01-01 00:00:00.5"]
                     [next() % 4].to_string(),
@@ -223,6 +228,8 @@ fn errors_name_the_record() {
     assert_eq!(error(b"a:day\n"), "1: unknown type 'day'");
     assert_eq!(error(b"a:date\n2013-02-29\n"), "2: '2013-02-29' is not date");
     assert_eq!(error(b"a:timestamp\n2013-02-28 24:00\n"), "2: '2013-02-28 24:00' is not timestamp");
+    assert_eq!(error(b"\"a:decimal(19,2)\"\n"), "1: unknown type 'decimal(19,2)'");
+    assert_eq!(error(b"\"a:decimal(9,2)\"\n1.255\n"), "2: '1.255' is not decimal(18,2)");
     assert_eq!(error(b"a:utf8\xff\n1\n"), "1: not valid UTF-8");
     assert_eq!(error(b"a:utf8\nx\n\xff\n"), "3: not valid UTF-8");
     assert_eq!(error(b"a:utf8\nx\n\"\n\xff\"\n"), "3: not valid UTF-8");

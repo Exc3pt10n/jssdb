@@ -508,6 +508,7 @@ version = "0.1.0"
 dependencies = [
  "jssdb-execution",
  "jssdb-gpu",
+ "jssdb-hardware",
  "jssdb-jit",
  "jssdb-jqir",
  "jssdb-optimizer",

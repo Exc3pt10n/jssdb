@@ -100,14 +100,15 @@ The fingerprint ignores output names, literal values and the order of commutativ
 includes rough estimated sizes and dictionary encoding. So queries that differ in constants
 share what was learned unless their sizes differ a lot. A collision can only cost time.
 
-The text form has a header and one line per record. When loading, every field is range-checked
+The text form has a header, a line that names the environment, and one line per record. In another
+environment it is not used, because its times say nothing there. When loading, every field is range-checked
 and bad lines are skipped and counted. The file size is for the caller to limit.
 
 ## Learning
 
 The cheapest candidate by the cost model is the baseline. The rest is measurement:
 
-1. The baseline must have run three times in this process.
+1. The baseline must have run three times.
 2. In about one of four runs, an alternative is tried if it is predicted at most twice as slow.
    Compiling is allowed once the query has cost as much time as compiling would.
 3. After three runs it is adopted if its median is 10% lower, otherwise blocked.
@@ -119,11 +120,20 @@ usual median is then charged, or all of it if the run was stopped. If callers st
 `time_limit`, total extra time, as measured against that median, never exceeds the budget. If
 they cannot, the runs in flight may overshoot, and then exploration ends. The engine stops them at the
 next check after the limit, and then asks `decide_again` for a choice that is no trial. The budget
-covers the learner's lifetime and is not refilled. Runs of an adopted backend that turns slow are not
+covers the learner's lifetime, so usually that of the process, and is not refilled. Runs of an adopted backend that turns slow are not
 exploration: the guard limits them, the budget does not.
 
 Loaded telemetry never reaches the learner, so it can bias predictions but not the measured
-baseline or the budget. What was learned is not saved: a new process starts from the model.
+baseline or the budget.
+
+**Saving.** `save(environment)` writes choices and times as text, and `load` goes on with them if the
+environment is the same; [engine.md](engine.md#keeping-what-was-learned) says what it consists of. An
+adopted backend stays adopted only if the guard would keep it on the saved times. Every line is
+checked on its own, and a wrong one can only cost time. The history of changes is not saved;
+`rollback_to` a version before loading returns all queries to their baseline.
+
+If the cost model's favourite changes, for example by a calibration, the old one's times still count:
+it is adopted as soon as the new one has been measured to be slower.
 
 Decisions depend only on the seed and the observations. `set_enabled(false)` always gives the
 baseline. Changes are numbered, and `rollback_to` restores and blocks accordingly.

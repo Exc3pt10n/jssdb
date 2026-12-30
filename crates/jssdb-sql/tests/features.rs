@@ -105,10 +105,41 @@ fn dates_and_timestamps() {
     assert_eq!(one("d + 1, 2 + d, d - 1, d - DATE '1969-12-01'"), "1970-01-01 1970-01-02 1969-12-30 30");
     assert_eq!(one("CASE WHEN d IS NULL THEN d ELSE '2020-02-29' END"), "2020-02-29");
     assert_eq!(one("d < CAST(NULL AS VARCHAR), extract(hour FROM NULL)"), "NULL NULL");
+    assert_eq!(one("extract(year FROM d), extract(month FROM ts), extract(DAY FROM d + 1), extract(day FROM ts)"), "1969 12 1 31");
+    assert_eq!(one("DATE '1996-02-29' - INTERVAL '1' YEAR, DATE '1998-12-01' - INTERVAL '90' DAY (3), d + INTERVAL 2 DAYS"), "1995-02-28 1998-09-02 1970-01-02");
+    assert_eq!(one("ts - INTERVAL 1 DAY, TIMESTAMP '2000-01-31 10:00:00' + INTERVAL 1 MONTH, NULL + INTERVAL 1 MONTH"),
+        "1969-12-30 23:30:00 2000-02-29 10:00:00 NULL");
     // A date meeting a timestamp is its midnight.
     assert_eq!(rows("SELECT d FROM e WHERE ts > d AND d IN ('2013-07-01', DATE '2013-07-02')"), ["2013-07-01"]);
     assert_eq!(rows("SELECT m FROM (SELECT max(d) AS m FROM e) WHERE m BETWEEN '2013-07-02' AND '2013-07-02'"), ["2013-07-02"]);
     assert_eq!(rows("SELECT ts FROM e ORDER BY d DESC LIMIT 1 OFFSET 1"), ["2013-07-01 10:59:59.5"]);
+}
+
+#[test]
+fn decimals() {
+    assert_eq!(rows("SELECT * FROM m"), ["1 10.50 0.125", "2 -0.05 NULL", "3 10.50 1.000"]);
+    let one = |e: &str| rows(&format!("SELECT {e} FROM m WHERE id = 1")).remove(0);
+    assert_eq!(one("p + r, p - 1, -p, p * r, p * 2, id - r"), "10.625 9.50 -10.50 1.31250 21.00 0.875");
+    // A quotient is an f64, and so is all that meets one, except for a constant.
+    assert_eq!(one("p / 4, 1 / r, p / r, p + CAST(id AS DOUBLE)"), "2.625 8.0 84.0 11.5");
+    assert_eq!(one("p * 0.1, p + 0.25, p * 2.50, p + (0.06 - 0.01)"), "1.050 10.75 26.250 10.55");
+    assert_eq!(one("p + 1e-30, p / 0"), "10.5 inf");
+    assert_eq!(one("CAST('1.5' AS DECIMAL(3,2)), CAST(id AS NUMERIC(3,1)), CAST(p AS DECIMAL(9,3)), CAST(p AS DOUBLE)"), "1.50 1.0 10.500 10.5");
+    assert_eq!(one("CASE WHEN r > 1 THEN p ELSE 0 END, CASE id WHEN 1 THEN 0.5 WHEN 2 THEN r ELSE p END"), "0.00 0.500");
+    assert_eq!(one("CASE id WHEN 1 THEN 0.5 WHEN 2 THEN 1e0 / id ELSE p END, NULL / p, p + NULL"), "0.5 NULL NULL");
+    let ids = |c: &str| rows(&format!("SELECT id FROM m WHERE {c}")).join("");
+    assert_eq!(ids("p = 10.5"), "13");
+    assert_eq!(ids("p > 10.499"), "13");
+    assert_eq!(ids("p BETWEEN -0.06 + 0.01 AND 1"), "2");
+    assert_eq!(ids("p < 100000000000000000000.0"), "123");
+    assert_eq!(ids("r IN (1, 0.125, 7e0)"), "13");
+    assert_eq!(rows("SELECT a.id, b.id FROM m a JOIN m b ON a.r = b.id"), ["3 1"]);
+    // The f64 nearest to 6.9833 with one rounding.
+    assert_eq!(rows("SELECT sum(p), avg(p), min(p), max(r), count(DISTINCT p) FROM m"), ["20.95 6.983333333333333 -0.05 1.000 2"]);
+    assert_eq!(rows("SELECT p, sum(r) FROM m GROUP BY p HAVING sum(p) > 0.5"), ["10.50 1.125"]);
+    let overflow = |e: &str| assert_eq!(run(&db(), &format!("SELECT {e} FROM m")).unwrap_err(), Error::Overflow, "{e}");
+    overflow("p * 9000000000000000000");
+    overflow("sum(p * 9000000000000000)");
 }
 
 #[test]
@@ -171,6 +202,38 @@ fn inner_joins() {
     let q = "SELECT a.id FROM t a JOIN t b ON a.g = b.g JOIN u c ON c.id = b.id";
     assert_eq!(rows(q), ["1", "1", "1", "3", "3", "3"]);
     assert_eq!(rows("SELECT count(*) FROM t JOIN u ON t.id = u.id"), ["3"]);
+}
+
+#[test]
+fn joins_by_where() {
+    let want = ["1 a 1.0", "3 c 2.0", "3 d 3.0"];
+    assert_eq!(rows("SELECT t.id, u.g, w FROM t, u WHERE t.id = u.id"), want);
+    assert_eq!(rows("SELECT t.id, u.g, w FROM t CROSS JOIN u WHERE u.id = t.id AND t.id < 9"), want);
+    // The equality is a key and no filter above a product.
+    let keys = |sql: &str| jssdb_jqir::print(&jssdb_sql::compile(sql, &db()).unwrap().plan).matches("(i64 1)").count();
+    assert_eq!(keys("SELECT t.id FROM t, u WHERE t.id = u.id"), 0);
+    assert_eq!(keys("SELECT t.id FROM t, u"), 2);
+    // m is connected only through u, which comes later. The columns keep their order.
+    let q = "SELECT * FROM (SELECT id a FROM t) x, (SELECT id b, p FROM m) y, (SELECT id c, w FROM u) z WHERE a = c AND w = b";
+    assert_eq!(rows(q), ["1 1 10.50 1 1.0", "3 2 -0.05 3 2.0", "3 3 10.50 3 3.0"]);
+    assert_eq!(keys(q), 0);
+    // Equalities that every branch of an OR has.
+    let q = "SELECT t.id, w FROM t, u WHERE t.id = u.id AND n < 20 OR u.id = t.id AND w > 2";
+    assert_eq!(rows(q), ["1 1.0", "3 3.0"]);
+    assert_eq!(keys(q), 0);
+    assert_eq!(rows("SELECT t.id, w FROM t, u WHERE t.id = u.id AND n < 20 OR t.id = 5 AND w > 2"), ["1 1.0", "5 3.0", "5 4.0"]);
+    // Conditions of ON beyond keys, of one table or both.
+    assert_eq!(rows("SELECT t.id, u.id FROM t JOIN u ON t.id > u.id AND u.g = 'd'"), ["4 3", "5 3"]);
+    assert_eq!(rows("SELECT t.id, u.id FROM t JOIN u ON t.id = 2 AND u.id = 9 OR t.id = u.id * 5"), ["2 9", "5 1"]);
+    assert_eq!(rows("SELECT count(*) FROM t, u, m"), ["60"]);
+    // A key that can fail stays where the parts before it guard it.
+    assert_eq!(rows("SELECT t.id FROM t, u WHERE t.id <> 1 AND 2 / (t.id - 1) = u.id AND w < 2"), ["3"]);
+}
+
+#[test]
+fn new_names_for_columns() {
+    assert_eq!(rows("SELECT c, a, s.n FROM t AS s(a, c) WHERE a = 1"), ["a 1 10"]);
+    assert_eq!(names("SELECT * FROM (SELECT id, count(*) FROM t GROUP BY id) q (k, n)"), ["k", "n"]);
 }
 
 #[test]
