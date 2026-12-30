@@ -552,7 +552,7 @@ pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
     let failed = |e: jssdb_persist::Error| format!("nicht gespeichert: {e}");
     // It would be taken for a table that does not exist yet, and what it held would be lost.
     if let Some(d) = store.damaged().first() {
-        return Err(format!("nicht gespeichert: die Tabelle '{}' ist beschädigt, siehe 'jssdb verify' und 'jssdb recover'", d.table));
+        return Err(format!("nicht gespeichert: die Tabelle '{}' ist beschädigt, siehe 'jssdb check' und 'jssdb recover'", d.table));
     }
     if changes.iter().any(|c| matches!(c.what, What::All(_))) {
         let mut db = Database::default();

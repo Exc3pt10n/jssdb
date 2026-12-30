@@ -2,7 +2,7 @@
 
 `jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
 
-State: first stage, on one computer, from CSV files to reports and planning forms. Users, rights and operation on a server are missing.
+State: on one computer, from CSV, Excel and Parquet files to reports and planning forms. Users, rights and operation on a server are missing.
 
 ## First steps
 
@@ -31,6 +31,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `sichten/` | Tables one below the other, for reports. Stores nothing |
 | `berichte/` | Rows, columns and sums |
 | `planungen/` | What can be planned |
+| `zeitplan.yaml` | When data is loaded, optional |
 | `daten/`, `datenbank/` | Deliveries and the database. Kept out of Git by the `.gitignore` that `vorschlag` writes |
 
 Types are `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt` and `ja_nein`.
@@ -140,6 +141,21 @@ If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row h
 If the description of a file changes, such as its decimal separator, the delivery that the file still holds is read again.
 
 A new column can be added to `rohdaten` later; old deliveries have no value there, unless the file still is the current one. Removing or changing a column is refused while old deliveries exist only in the database.
+
+**The log.** The table `plattform_laeufe` gets a row for every run: `beginn` and `ende` (UTC), `anlass` (`Befehl`, `Seite` or `Zeitplan`), `nutzer`, `ergebnis` (`in Ordnung`, `mit Hinweisen` or `Fehler`) and `meldung`. The row of a successful run is stored together with its data. A run that was killed leaves no row.
+
+### Schedule
+
+`zeitplan.yaml` in the project folder says when runs start by themselves:
+
+```yaml
+taeglich: ["06:30", "18:00"]   # clock of this computer
+alle_minuten: 15               # counted from the beginning of the last run
+```
+
+One of the two is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
+
+People can enter plans during a run. They wait only while its results are stored.
 
 ## Reports and planning in the browser
 

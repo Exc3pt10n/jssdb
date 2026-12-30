@@ -99,14 +99,17 @@ impl Web {
     fn keep_schedule(&self) {
         // The last time at which nothing was missed.
         let start = now();
+        // If a run could not even be written down, the log does not know that it was tried.
+        let mut tried = 0;
         loop {
             let due = {
                 let app = self.app();
-                let last = last(app.store.database()).map_or(start, |l| l.0);
+                let last = last(app.store.database()).map_or(start, |l| l.0).max(tried);
                 app.project.schedule.as_ref().and_then(|s| next_due(s, last, &TimeZone::system()))
             };
             // Errors are in the log and on the page.
             if due.is_some_and(|d| d <= now()) {
+                tried = now();
                 let _ = self.run("Zeitplan");
             }
             std::thread::sleep(TICK);
