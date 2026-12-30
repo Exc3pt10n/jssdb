@@ -165,6 +165,11 @@ All on the machine named above. Every result agreed with DuckDB.
   from about 88 to 67 ms. All kernels use mimalloc now.
 - **Short disturbances** of up to half a second hit all ten runs of a pair, because they ran one after the other. Now every
   pair runs once, then all again, ten times. It is still one warm-up and the median of 10 runs.
-- **The positive control is built too tightly.** Separate choice should go for sorting by `a` first and stay there. With the vectorized
-  backend that layout was ahead by 1 to 4% in attempts 1 to 3, and behind by 5% in attempt 5. The control has to be designed anew before
-  the next attempt.
+- **The positive control was built too tightly.** Separate choice should go for sorting by `a` first and stay there. With the vectorized
+  backend that layout was ahead by 1 to 4% in attempts 1 to 3, and behind by 5% in attempt 5.
+
+**New positive control, designed after attempt 5 and before the next one.** It groups with `COUNT(*)` only and has four filters
+instead of six. In a separate run for its design, sorting by `a` was ahead of sorting by `u` by 20% with the vectorized backend and by
+14% with *packed*, the two ways that lead separate choice there. Choosing together should save about 17%. The old control showed -1% and 21%
+in the same run. The negative control keeps its queries and has 100M rows. The limits of 10% and 2% stay as they are. ClickBench's queries were not
+measured in any of this.

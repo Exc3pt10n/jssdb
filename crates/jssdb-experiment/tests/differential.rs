@@ -136,6 +136,6 @@ fn every_query_compiles_and_runs_on_each_kernel_that_takes_it() {
             assert!(got.same_as(&want), "{} on {}", q.name, k.name());
         }
     }
-    assert_eq!(ran[0], 12);
+    assert_eq!(ran[0], 10);
     assert!(ran[1] >= 5 && ran[2] == 1 && ran[3] == 1, "{ran:?}");
 }

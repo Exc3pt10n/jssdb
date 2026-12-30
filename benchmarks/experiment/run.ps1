@@ -12,7 +12,9 @@ try {
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     foreach ($w in "positive", "negative") {
         $file = "$Out\joint-choice-$w.tsv"
-        & $Exe measure --workload $w --threads $Threads --out $file | Tee-Object -Variable report
+        # The queries of the negative control are so short that they need more rows to be measured well.
+        $rows = if ($w -eq "negative") { 100000000 } else { 10000000 }
+        & $Exe measure --workload $w --rows $rows --threads $Threads --out $file | Tee-Object -Variable report
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         # Repair the setup before the main measurement if a control fails.
         if (-not ($report -match "control passed")) { exit 1 }
