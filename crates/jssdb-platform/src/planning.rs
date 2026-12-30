@@ -5,6 +5,7 @@ use crate::access::{Gate, Reach};
 use crate::check::{texts, view_sql};
 use crate::csv::{self, Format};
 use crate::database::{ident, query};
+use crate::locks::Locks;
 use crate::model::{Journal, Planning, Project, Type};
 use crate::runs::now;
 use crate::report::{compare, today, show_measure};
@@ -182,6 +183,16 @@ pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, reach: &Rea
     Ok(Mask { texts: actual.texts.clone(), rows: fields, column, measure, across, lines, totals })
 }
 
+/// What an entry did.
+#[derive(Clone, Debug)]
+pub struct Done {
+    pub message: String,
+    /// The `Merkmale`, the difference, and the value after it.
+    pub entries: Vec<(Vec<Value>, i64, i64)>,
+}
+
+const LOCKED: &str = "hier ist die Planung gesperrt";
+
 /// One new value in a form.
 #[derive(Clone, Debug)]
 pub struct Entry<'a> {
@@ -203,6 +214,12 @@ fn number(text: &str, f: &Field) -> Result<i64, String> {
         Some(Value::Null) => Ok(0),
         _ => Err(format!("'{text}' ist kein Wert vom Typ {}. Dezimalzeichen ist das Komma", ty.name())),
     }
+}
+
+/// The value of one `Merkmal` of a planning, as somebody typed it.
+pub fn trait_value(p: &Project, name: &str, text: &str) -> Result<Value, String> {
+    let ty = p.traits.get(name).ok_or_else(|| format!("das Merkmal '{name}' gibt es nicht"))?.ty;
+    csv::value(text, ty, &Format::default()).ok_or_else(|| format!("'{text}' ist kein Wert vom Typ {} für '{name}'", ty.name()))
 }
 
 /// The values of an entry. Where `all` is true there is none.
@@ -255,7 +272,7 @@ fn split(total: i64, weights: &[i64]) -> Option<Vec<i64>> {
 /// Set a sum and spread it over the cells below, all or nothing. `all` tells over which `Merkmale`
 /// the sum goes. The shares follow the plan, or `ist` where nothing is planned. If there are no
 /// cells yet, as in a new month, they follow those of the other months. Says what was done.
-pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Reach, store: &mut Store) -> Result<String, Refused> {
+pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Reach, store: &mut Store) -> Result<Done, Refused> {
     let plan = planning(p, e.planning, e.version)?;
     let gate = gate(p, plan, reach, store.database())?;
     let (fields, planned) = planned(e.planning, plan, e.version, store.database())?;
@@ -286,7 +303,22 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
     if below.is_empty() {
         return Err(Refused::Wrong("hier gibt es keine Werte, auf die sich die Summe verteilen ließe".into()));
     }
-    let total = number(e.new, measure)?;
+    // What is locked stays, and the others make up the rest.
+    let locks = Locks::read(e.planning, plan, e.version, store.database());
+    let cells = below.len();
+    let mut fixed = 0i64;
+    below.retain(|key, _| {
+        let locked = locks.holds(&key.0);
+        if locked {
+            fixed = fixed.saturating_add(planned.get(key).copied().unwrap_or(0));
+        }
+        !locked
+    });
+    if below.is_empty() {
+        return Err(Refused::Wrong(LOCKED.into()));
+    }
+    let kept = if below.len() < cells { " Gesperrte Werte sind geblieben." } else { "" };
+    let total = number(e.new, measure)?.checked_sub(fixed).ok_or("der Wert ist zu groß".to_string())?;
     let (plans, actuals): (Vec<i64>, Vec<i64>) = below.values().copied().unzip();
     let ways = [(plans, "wie der bisherige Plan"), (actuals, "wie das Ist"), (vec![1; below.len()], "gleichmäßig")];
     let (shares, how) = ways.iter().find_map(|(w, how)| Some((split(total, w)?, how))).ok_or("der Wert ist zu groß".to_string())?;
@@ -295,19 +327,19 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
         let before = planned.get(&key).copied().unwrap_or(0);
         let difference = share.checked_sub(before).ok_or("der Wert ist zu groß".to_string())?;
         if difference != 0 {
-            entries.push((key.0, difference));
+            entries.push((key.0, difference, share));
         }
     }
     let count = entries.len();
     if count > 0 {
-        append(e.planning, e.version, entries, e.user, store)?;
+        append(e.planning, e.version, &entries, e.user, store)?;
     }
     let other = if new { ", mit den Anteilen der übrigen Zeilen oder Spalten" } else { "" };
-    Ok(format!("Verteilt {how}{other}. Geänderte Werte: {count}."))
+    Ok(Done { message: format!("Verteilt {how}{other}. Geänderte Werte: {count}.{kept}"), entries })
 }
 
 /// Write the difference to what is planned now. Durable when it returns.
-pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result<(), Refused> {
+pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result<Done, Refused> {
     let plan = planning(p, e.planning, e.version)?;
     let gate = gate(p, plan, reach, store.database())?;
     let (fields, planned) = planned(e.planning, plan, e.version, store.database())?;
@@ -319,35 +351,73 @@ pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result
     }
     let current = planned.get(&Key(key.clone())).copied().unwrap_or(0);
     unchanged(e.seen, measure, current)?;
-    let difference = number(e.new, measure)?.checked_sub(current).ok_or("der Wert ist zu groß".to_string())?;
-    if difference != 0 {
-        append(e.planning, e.version, vec![(key, difference)], e.user, store)?;
+    let new = number(e.new, measure)?;
+    let difference = new.checked_sub(current).ok_or("der Wert ist zu groß".to_string())?;
+    if Locks::read(e.planning, plan, e.version, store.database()).holds(&key) {
+        return Err(Refused::Wrong(LOCKED.into()));
     }
-    Ok(())
+    let entries = if difference == 0 { Vec::new() } else { vec![(key, difference, new)] };
+    if !entries.is_empty() {
+        append(e.planning, e.version, &entries, e.user, store)?;
+    }
+    Ok(Done { message: "Gespeichert.".into(), entries })
 }
 
-fn append(name: &str, version: &str, entries: Vec<(Vec<Value>, i64)>, user: &str, store: &mut Store) -> Result<(), String> {
+/// Undo an entry with new differences, all or nothing. Refused if any of its values has changed since.
+pub fn take_back(p: &Project, name: &str, version: &str, done: &Done, reach: &Reach, user: &str, store: &mut Store) -> Result<Done, Refused> {
+    let plan = planning(p, name, version)?;
+    let gate = gate(p, plan, reach, store.database())?;
+    let (_, planned) = planned(name, plan, version, store.database())?;
+    let locks = Locks::read(name, plan, version, store.database());
+    let keys = || done.entries.iter().map(|e| &e.0);
+    if keys().any(|k| k.len() != plan.traits.len()) {
+        return Err(Refused::Wrong("die Merkmale der Planung haben sich geändert".into()));
+    }
+    // Before anything is said about the values.
+    if !keys().all(|k| gate.admits(k)) {
+        return Err(Refused::Wrong("für diese Merkmale hast du keine Rechte".into()));
+    }
+    let mut entries = Vec::new();
+    for (key, difference, after) in &done.entries {
+        if locks.holds(key) {
+            return Err(Refused::Wrong(LOCKED.into()));
+        }
+        if planned.get(&Key(key.clone())).copied().unwrap_or(0) != *after {
+            return Err(Refused::Changed("seit deiner Eingabe hat sich ein Wert noch einmal geändert. Sie lässt sich nicht mehr zurücknehmen".into()));
+        }
+        let back = difference.checked_neg().ok_or("der Wert ist zu groß".to_string())?;
+        entries.push((key.clone(), back, after.checked_add(back).ok_or("der Wert ist zu groß".to_string())?));
+    }
+    append(name, version, &entries, user, store)?;
+    Ok(Done { message: format!("Zurückgenommen. Geänderte Werte: {}.", entries.len()), entries })
+}
+
+fn append(name: &str, version: &str, entries: &[(Vec<Value>, i64, i64)], user: &str, store: &mut Store) -> Result<(), String> {
     let time = Value::Int64(now());
     let text = |s: &str| Value::Utf8(s.into());
-    let row = |(key, difference): (Vec<Value>, i64)| {
-        let end = [Value::Int64(difference), text(user), time.clone()];
-        std::iter::once(text(version)).chain(key).chain(end).collect::<Vec<_>>()
+    let row = |(key, difference, _): &(Vec<Value>, i64, i64)| {
+        let end = [Value::Int64(*difference), text(user), time.clone()];
+        std::iter::once(text(version)).chain(key.iter().cloned()).chain(end).collect::<Vec<_>>()
     };
-    let rows: Vec<_> = entries.into_iter().map(row).collect();
+    let rows: Vec<_> = entries.iter().map(row).collect();
     store.append_rows(&Journal::table(name), &rows).map_err(|e| format!("nicht gespeichert: {e}"))
 }
 
 /// Start a version with the values of `ist`. Only an untouched version, so that no entry is lost.
-pub fn copy_actual(p: &Project, name: &str, version: &str, user: &str, store: &mut Store) -> Result<(), String> {
+pub fn copy_actual(p: &Project, name: &str, version: &str, user: &str, store: &mut Store) -> Result<Done, String> {
     let plan = planning(p, name, version)?;
+    if Locks::read(name, plan, version, store.database()).any() {
+        return Err(format!("in '{version}' ist etwas gesperrt. Die Ist-Werte lassen sich nur in eine offene Version übernehmen"));
+    }
     if !planned(name, plan, version, store.database())?.1.is_empty() {
         return Err(format!("in '{version}' steht schon etwas. Die Ist-Werte lassen sich nur in eine leere Version übernehmen"));
     }
-    let entries: Vec<_> = actual(p, name, store.database())?.sums.into_iter().map(|(k, v)| (k.0, v)).collect();
+    let entries: Vec<_> = actual(p, name, store.database())?.sums.into_iter().map(|(k, v)| (k.0, v, v)).collect();
     if entries.is_empty() {
         return Err("es gibt keine Ist-Werte".into());
     }
-    append(name, version, entries, user, store)
+    append(name, version, &entries, user, store)?;
+    Ok(Done { message: "Die Ist-Werte stehen jetzt im Plan.".into(), entries })
 }
 
 #[cfg(test)]
