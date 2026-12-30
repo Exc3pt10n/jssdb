@@ -2,7 +2,7 @@
 //! computes their new values, so conditions and expressions mean the same as in `SELECT`.
 
 use crate::compile::compile;
-use crate::parser::{Ast, Edit, Input, Item, Kind, Select, Source, clip, for_each_column};
+use crate::parser::{Ast, Edit, Input, Item, Join, Kind, Select, Source, clip, for_each_column};
 use crate::types::Type;
 use crate::{Query, Res, semantic, unsupported};
 use jssdb_jqir::{Catalog, Plan, ValidatedPlan, validate};
@@ -99,7 +99,7 @@ pub(crate) fn compile_change(sql: &str, edit: Edit, catalog: &dyn Catalog) -> Re
         columns: vec![],
         pos,
         on: None,
-        left: false,
+        join: Join::Inner,
     }];
     let (group, having, order, limit, offset) = (vec![], None, vec![], None, 0);
     let select = Select { distinct: false, items, from, filter, group, having, order, limit, offset };

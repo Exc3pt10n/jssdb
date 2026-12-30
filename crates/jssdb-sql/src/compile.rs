@@ -1,4 +1,4 @@
-use crate::parser::{Ast, Func, Input, Item, Kind, Order, Select, Source, clip, for_each_column};
+use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Select, Source, clip, for_each_column};
 use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, JoinKind, MAX_NODES, Node, Plan, SortKey, build};
 use crate::types::{Type, Unit};
@@ -358,7 +358,7 @@ struct Condition<'a> {
     /// How many sources it may refer to.
     tables: usize,
     clause: &'static str,
-    /// The source whose LEFT JOIN it belongs to.
+    /// The source whose LEFT, RIGHT or FULL JOIN it belongs to.
     outer: Option<usize>,
     /// The sources it refers to.
     sources: BTreeSet<usize>,
@@ -371,12 +371,12 @@ struct Condition<'a> {
 }
 
 impl<'a> Condition<'a> {
-    /// Whether one side refers to `source` alone and the other to `placed` ones. A LEFT JOIN
+    /// Whether one side refers to `source` alone and the other to `placed` ones. An outer join
     /// has only its own condition, which no other join may use.
-    fn connects(&self, source: usize, left: bool, placed: &BTreeSet<usize>) -> bool {
+    fn connects(&self, source: usize, outer: bool, placed: &BTreeSet<usize>) -> bool {
         let alone = |s: &BTreeSet<usize>| s.len() == 1 && s.contains(&source);
         let before = |s: &BTreeSet<usize>| !s.is_empty() && s.is_subset(placed);
-        let here = self.outer == left.then_some(source);
+        let here = self.outer == outer.then_some(source);
         !self.used && here && self.sides.as_ref().is_some_and(|(a, b)| alone(a) && before(b) || alone(b) && before(a))
     }
     fn operands(&self) -> [&'a Ast; 2] {
@@ -817,18 +817,34 @@ impl Compiler<'_> {
     /// the same, so an equality between two sources becomes a join key wherever it stands.
     /// Sources are joined in the order written, but one that no key connects waits for others.
     /// A LEFT JOIN only needs the sources its own condition refers to. It commutes with the inner
-    /// joins that do not refer to its columns, and all others come later.
+    /// joins that do not refer to its columns, and all others come later. A RIGHT or FULL JOIN
+    /// commutes with nothing: all sources before it are joined first, and only by their ON.
     fn join<'s>(&mut self, s: &'s Select, inputs: Vec<Relation>, scope: &mut Scope) -> Res<(Rows, Vec<&'s Ast>)> {
         let (mut conditions, correlated) = self.conditions(s, scope)?;
         let mut waiting: Vec<_> = inputs.into_iter().enumerate().rev().collect();
         let (first, rel) = waiting.pop().expect("the parser requires a source");
         let (mut left, mut left_names) = self.place(first, rel, scope);
         let mut placed = BTreeSet::from([first]);
-        while !waiting.is_empty() {
+        while let Some((first, _)) = waiting.last() {
+            // The next join that must wait for all sources before it.
+            let barrier = (*first..s.from.len()).find(|i| matches!(s.from[*i].join, Join::Right | Join::Full));
+            let ready = |c: &Condition| barrier.is_none_or(|b| c.clause == "ON" && c.tables <= b);
+            if let Some(b) = barrier.filter(|b| b == first) {
+                let mut filters = Vec::new();
+                for c in conditions.iter_mut().filter(|c| ready(c) && !c.used && !c.implied) {
+                    filters.push(self.bool(c.ast, &mut Context::Rows { scope, tables: c.tables, clause: c.clause })?);
+                    c.used = true;
+                }
+                left = apply_filters(filters, left);
+                // Those that only followed from others are done with as well.
+                conditions.retain(|c| !(c.implied && ready(c)));
+                debug_assert!(placed.len() == b);
+            }
             self.spend(s.from[0].pos, waiting.len() * (1 + conditions.len()) / 8)?;
-            let connected = |i: usize| match s.from[i].left {
-                false => conditions.iter().any(|c| c.connects(i, false, &placed)),
-                true => conditions.iter().filter(|c| c.outer == Some(i)).all(|c| c.sources.iter().all(|x| *x == i || placed.contains(x))),
+            let connected = |i: usize| match s.from[i].join {
+                _ if barrier.is_some_and(|b| i >= b) => false,
+                Join::Inner => conditions.iter().any(|c| ready(c) && c.connects(i, false, &placed)),
+                _ => conditions.iter().filter(|c| c.outer == Some(i)).all(|c| c.sources.iter().all(|x| *x == i || placed.contains(x))),
             };
             let next = waiting.iter().rposition(|(i, _)| connected(*i)).unwrap_or(waiting.len() - 1);
             let (source, rel) = waiting.remove(next);
@@ -843,8 +859,12 @@ impl Compiler<'_> {
                     width + extra.len() - 1
                 }
             };
-            let outer = s.from[source].left;
+            let join = s.from[source].join;
+            let outer = join != Join::Inner;
             for c in conditions.iter_mut().filter(|c| c.connects(source, outer, &placed)) {
+                if !outer && !barrier.is_none_or(|b| c.clause == "ON" && c.tables <= b) {
+                    continue;
+                }
                 let [a, b] = c.operands();
                 let swapped = c.sides.as_ref().is_some_and(|(a, _)| a.contains(&source));
                 let (l, r) = if swapped { (b, a) } else { (a, b) };
@@ -857,15 +877,21 @@ impl Compiler<'_> {
                 ));
                 c.used = true;
             }
-            // The rest of the condition of a LEFT JOIN. What concerns only the joined table and
-            // cannot fail may as well remove its rows before.
+            // The rest of the condition of an outer join. What concerns only the side whose rows
+            // are dropped without a match, and cannot fail, may as well remove them before.
             let mut rest = Vec::new();
             for c in conditions.iter_mut().filter(|c| c.outer == Some(source) && !c.used && !c.implied) {
                 c.used = true;
-                if c.sources.iter().all(|x| *x == source) {
+                let dropped = match join {
+                    Join::Right => !c.sources.contains(&source),
+                    Join::Full => false,
+                    _ => c.sources.iter().all(|x| *x == source),
+                };
+                if dropped {
                     let p = self.bool(c.ast, &mut Context::Rows { scope, tables: c.tables, clause: c.clause })?;
                     if !p.fallible {
-                        right = right.filter(p.expr);
+                        let side = if join == Join::Right { &mut left } else { &mut right };
+                        *side = std::mem::replace(side, build::scan("", &[])).filter(p.expr);
                         continue;
                     }
                 }
@@ -890,20 +916,51 @@ impl Compiler<'_> {
             };
             left = extend(left, &mut left_names, left_extra, "l");
             right = extend(right, &mut right_names, right_extra, "r");
-            for c in scope.columns.iter_mut().filter(|c| c.source == source) {
-                c.at += left_names.len();
-                c.nullable |= outer;
+            let widths = (left_names.len(), right_names.len());
+            for c in scope.columns.iter_mut() {
+                if c.source == source {
+                    c.at += widths.0;
+                    c.nullable |= matches!(join, Join::Left | Join::Full);
+                } else if placed.contains(&c.source) {
+                    c.nullable |= matches!(join, Join::Right | Join::Full);
+                }
             }
             left_names.append(&mut right_names);
-            left = if outer {
-                let bind = |(a, tables): (&Ast, usize)| self.bool(a, &mut Context::Rows { scope, tables, clause: "ON" });
-                let rest = rest.into_iter().map(bind).collect::<Res<Vec<_>>>()?;
-                let condition = (!rest.is_empty()).then(|| chain(rest, build::and).expr);
-                left.join_as(JoinKind::Left, right, &on, condition)
-            } else {
-                left.join(right, &on)
-            };
             placed.insert(source);
+            let bind = |(a, tables): (&Ast, usize)| self.bool(a, &mut Context::Rows { scope, tables, clause: "ON" });
+            let rest = rest.into_iter().map(bind).collect::<Res<Vec<_>>>()?;
+            let condition = (!rest.is_empty()).then(|| chain(rest, build::and).expr);
+            left = match join {
+                Join::Inner => left.join(right, &on),
+                Join::Left => left.join_as(JoinKind::Left, right, &on, condition),
+                Join::Right | Join::Full => {
+                    // The same join with its sides exchanged.
+                    let turned = |i: usize| if i < widths.0 { i + widths.1 } else { i - widths.0 };
+                    let back: Vec<_> = on.iter().map(|(l, r)| (*r, *l)).collect();
+                    let turned_condition = condition.clone().map(|c| replace_columns(c, &|i| build::col(turned(i))));
+                    if join == Join::Right {
+                        left_names.rotate_left(widths.0);
+                        scope.columns.iter_mut().filter(|c| placed.contains(&c.source)).for_each(|c| c.at = turned(c.at));
+                        right.join_as(JoinKind::Left, left, &back, turned_condition)
+                    } else {
+                        // A left join, and then the rows of the right side that found no match.
+                        self.spend(s.from[source].pos, node_weight(&left) + node_weight(&right))?;
+                        let unmatched = right.clone().join_as(JoinKind::Anti, left.clone(), &back, turned_condition);
+                        let matched = left.join_as(JoinKind::Left, right, &on, condition);
+                        let (mut names, mut both, mut alone) = (Vec::new(), Vec::new(), Vec::new());
+                        for c in scope.columns.iter_mut().filter(|c| c.used && placed.contains(&c.source)) {
+                            let name = left_names[c.at].clone();
+                            both.push((name.clone(), build::col(c.at)));
+                            alone.push((name.clone(), if c.source == source { build::col(turned(c.at)) } else { null(c.ty) }));
+                            c.at = names.len();
+                            names.push(name);
+                        }
+                        left_names = names;
+                        let project = |exprs, input: Node| Node::Project { exprs, input: input.into() };
+                        project(both, matched).union(project(alone, unmatched))
+                    }
+                }
+            };
         }
         let mut rows = Rows { node: left, names: left_names };
         let mut filters = Vec::new();
@@ -934,7 +991,7 @@ impl Compiler<'_> {
                 }
                 let shared = if s.from.len() > 1 { shared_equalities(p) } else { vec![] };
                 self.spend(p.pos, 1 + shared.len())?;
-                let outer = (clause == "ON" && s.from[tables - 1].left).then_some(tables - 1);
+                let outer = (clause == "ON" && s.from[tables - 1].join != Join::Inner).then_some(tables - 1);
                 let new = |ast, implied| {
                     let sources = sources(ast, scope, tables);
                     Condition { ast, tables, clause, outer, sources, sides: None, used: false, implied }

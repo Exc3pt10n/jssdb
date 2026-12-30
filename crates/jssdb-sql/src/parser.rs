@@ -35,7 +35,7 @@ pub struct Select {
 impl Select {
     /// `SELECT * FROM input`.
     fn all_of(input: Input, pos: usize) -> Select {
-        let from = Source { input, name: None, columns: vec![], pos, on: None, left: false };
+        let from = Source { input, name: None, columns: vec![], pos, on: None, join: Join::Inner };
         let items = vec![Item::Star { table: None, pos }];
         Select { distinct: false, items, from: vec![from], filter: None, group: vec![], having: None, order: vec![], limit: None, offset: 0 }
     }
@@ -57,8 +57,16 @@ pub struct Source {
     pub columns: Vec<String>,
     pub pos: usize,
     pub on: Option<Ast>,
-    /// Joined by LEFT JOIN.
-    pub left: bool,
+    pub join: Join,
+}
+
+/// How a source is joined to those before it. All but `Inner` have a condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+    Inner,
+    Left,
+    Right,
+    Full,
 }
 
 #[derive(Debug)]
@@ -548,9 +556,11 @@ impl Parser<'_> {
         }
         self.need_word("FROM")?;
         let mut from = vec![self.source()?];
+        let mut comma = false;
         loop {
             if self.sym(",") {
                 from.push(self.source()?);
+                comma = true;
                 continue;
             }
             if self.word("CROSS") {
@@ -558,8 +568,14 @@ impl Parser<'_> {
                 from.push(self.source()?);
                 continue;
             }
-            let left = self.word("LEFT");
-            if left {
+            let at = self.pos();
+            let outer = [("LEFT", Join::Left), ("RIGHT", Join::Right), ("FULL", Join::Full)];
+            let outer = outer.into_iter().find(|(w, _)| self.word(w)).map(|(_, j)| j);
+            if comma && matches!(outer, Some(Join::Right | Join::Full)) {
+                // It would only concern the tables behind the comma.
+                return unsupported(at, "RIGHT or FULL JOIN behind a comma; write CROSS JOIN or a subquery");
+            }
+            if outer.is_some() {
                 self.word("OUTER");
                 self.need_word("JOIN")?;
             } else if self.word("INNER") {
@@ -570,7 +586,7 @@ impl Parser<'_> {
             let mut s = self.source()?;
             self.need_word("ON")?;
             s.on = Some(self.expr()?);
-            s.left = left;
+            s.join = outer.unwrap_or(Join::Inner);
             from.push(s);
         }
         let filter = if self.word("WHERE") { Some(self.expr()?) } else { None };
@@ -644,7 +660,7 @@ impl Parser<'_> {
                 if i < columns.len() { columns[i] = c } else { columns.push(c) }
             }
         }
-        Ok(Source { input, name, columns, pos, on: None, left: false })
+        Ok(Source { input, name, columns, pos, on: None, join: Join::Inner })
     }
 
     fn order(&mut self) -> Res<Order> {
