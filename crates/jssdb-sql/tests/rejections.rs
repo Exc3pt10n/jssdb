@@ -19,7 +19,7 @@ fn check(kind: ErrorKind, cases: &[(&str, &str)]) {
 fn unsupported_constructs_are_named() {
     check(Unsupported, &[
         ("SELECT 1", "without FROM"),
-        ("SELECT DISTINCT g FROM t", "DISTINCT"),
+        ("SELECT DISTINCT ON (g) g FROM t", "DISTINCT ON"),
         ("SELECT sum(DISTINCT n) FROM t", "DISTINCT"),
         ("SELECT id FROM t RIGHT JOIN u ON t.id = u.id", "RIGHT"),
         ("SELECT id FROM t FULL JOIN u ON t.id = u.id", "FULL"),
@@ -99,6 +99,7 @@ fn syntax_errors() {
         ("SELECT id FROM t LIMIT 1.5", "integer"),
         ("SELECT id FROM t LIMIT 1 OFFSET n", "integer"),
         ("SELECT count(DISTINCT *) FROM t", "expected an expression"),
+        ("SELECT DISTINCT FROM t", "expected an expression"),
         ("SELECT id FROM t LIMIT 9223372036854775808", "integer"),
         ("SELECT CASE id END FROM t", "expected WHEN"),
         ("SELECT CASE WHEN b THEN 1 FROM t", "expected END"),
@@ -189,6 +190,8 @@ fn semantic_errors() {
         ("SELECT id AS k, n AS k FROM t GROUP BY k", "several outputs"),
         ("SELECT id AS k, n AS k FROM t ORDER BY k", "several outputs"),
         ("SELECT id FROM t ORDER BY 2", "out of range"),
+        ("SELECT DISTINCT g FROM t ORDER BY id", "what is selected"),
+        ("SELECT DISTINCT g FROM t GROUP BY g ORDER BY count(*)", "what is selected"),
         ("SELECT id FROM t ORDER BY 0", "out of range"),
         ("SELECT id FROM t ORDER BY -1", "out of range"),
         ("SELECT g FROM t GROUP BY 2", "out of range"),
@@ -266,6 +269,7 @@ fn mutate(seed: u64, cases: usize) {
         "SELECT a.id, b.w, c.p FROM t a LEFT JOIN u b ON a.id = b.id AND a.n > 10 AND b.w < 3 LEFT OUTER JOIN m c ON b.id = c.id + 1, e WHERE b.g IS NULL",
         "WITH q(k) AS (SELECT id FROM t), r AS (SELECT k + 1 j FROM q) SELECT substring(g FROM 1 FOR 2), a.id FROM t a, r WHERE a.id = r.j AND EXISTS (SELECT * FROM u WHERE u.id = a.id AND w > x) AND a.id NOT IN (SELECT id FROM m WHERE p > 1) ORDER BY 2",
         "SELECT g, sum(n) FROM t WHERE n NOT IN (SELECT id FROM u WHERE u.g = t.g) AND x < (SELECT 2 * avg(w) + count(*) FROM u WHERE t.id = u.id) OR b GROUP BY g HAVING sum(n) > (SELECT min(id) FROM u) + (SELECT count(*) FROM m)",
+        "SELECT DISTINCT g, n + 1 AS m, b FROM t WHERE id IN (SELECT DISTINCT id FROM u) ORDER BY m DESC, 1 LIMIT 2",
         "SELECT p * (1 - r), sum(CASE WHEN p > 0.05 THEN p ELSE 0 END) / sum(p), CAST(id AS DECIMAL(9,2)) FROM m WHERE r BETWEEN 0.06 - 0.01 AND 1 GROUP BY p, r, id HAVING avg(r) < 2e0",
     ];
     let changes = [

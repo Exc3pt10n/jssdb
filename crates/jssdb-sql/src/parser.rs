@@ -21,6 +21,7 @@ const UNSUPPORTED: [&str; 34] = [
 
 #[derive(Debug)]
 pub struct Select {
+    pub distinct: bool,
     pub items: Vec<Item>,
     pub from: Vec<Source>,
     pub filter: Option<Ast>,
@@ -386,6 +387,13 @@ impl Parser<'_> {
 
     fn body(&mut self) -> Res<Select> {
         self.need_word("SELECT")?;
+        let distinct = self.word("DISTINCT");
+        if distinct && self.is_word("ON") {
+            return unsupported(self.pos(), "DISTINCT ON");
+        }
+        if !distinct {
+            self.word("ALL");
+        }
         let mut items = vec![self.item()?];
         while self.sym(",") {
             items.push(self.item()?);
@@ -440,7 +448,7 @@ impl Parser<'_> {
         }
         let limit = if self.word("LIMIT") { Some(self.count("LIMIT")?) } else { None };
         let offset = if self.word("OFFSET") { self.count("OFFSET")? } else { 0 };
-        Ok(Select { items, from, filter, group, having, order, limit, offset })
+        Ok(Select { distinct, items, from, filter, group, having, order, limit, offset })
     }
 
     fn item(&mut self) -> Res<Item> {

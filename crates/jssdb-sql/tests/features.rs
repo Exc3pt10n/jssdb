@@ -321,6 +321,28 @@ fn count_distinct() {
 }
 
 #[test]
+fn select_distinct() {
+    assert_eq!(rows("SELECT DISTINCT g FROM t"), ["NULL", "a", "b"]);
+    assert_eq!(rows("SELECT ALL g FROM t WHERE g = 'a'"), ["a", "a"]);
+    assert_eq!(rows("SELECT DISTINCT p, p > 1 AS q FROM m"), ["-0.05 false", "10.50 true"]);
+    assert_eq!(rows("SELECT DISTINCT * FROM t WHERE id < 3"), ["1 a 10 0.5 true", "2 b NULL 1.5 false"]);
+    assert_eq!(rows("SELECT DISTINCT 1 AS one FROM t"), ["1"]);
+    assert_eq!(rows("SELECT DISTINCT id FROM empty"), [""; 0]);
+    assert_eq!(rows("SELECT DISTINCT g, g FROM t ORDER BY g DESC NULLS FIRST LIMIT 2"), ["NULL NULL", "b b"]);
+    // The expression sorted by is the one selected.
+    assert_eq!(rows("SELECT DISTINCT id / 3 AS q FROM t ORDER BY id / 3 DESC"), ["1", "0"]);
+    // Before LIMIT and after grouping.
+    assert_eq!(rows("SELECT DISTINCT b FROM t LIMIT 2 OFFSET 1"), ["true", "NULL"]);
+    assert_eq!(rows("SELECT DISTINCT count(*) AS c FROM t GROUP BY g ORDER BY c"), ["1", "2"]);
+    assert_eq!(rows("SELECT DISTINCT count(*) FROM t"), ["5"]);
+    assert_eq!(rows("SELECT DISTINCT g, count(*) FROM t GROUP BY g"), ["NULL 1", "a 2", "b 2"]);
+    // In subqueries.
+    assert_eq!(rows("SELECT count(*), count(g) FROM (SELECT DISTINCT g FROM t)"), ["3 2"]);
+    assert_eq!(rows("SELECT id FROM t WHERE g IN (SELECT DISTINCT g FROM u)"), ["1", "3"]);
+    assert_eq!(rows("SELECT id FROM t WHERE id = (SELECT DISTINCT id FROM u ORDER BY 1 DESC LIMIT 1 OFFSET 1)"), ["3"]);
+}
+
+#[test]
 fn offset() {
     assert_eq!(rows("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1"), ["2", "3"]);
     assert_eq!(rows("SELECT id FROM t ORDER BY id DESC OFFSET 3"), ["2", "1"]);

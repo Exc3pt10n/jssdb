@@ -170,7 +170,8 @@ fn is_grouped(s: &Select) -> bool {
     !s.group.is_empty() || s.having.is_some() || s.items.iter().any(in_items) || s.order.iter().any(|o| o.ast.has_aggregate)
 }
 
-/// Whether all but SELECT, FROM and WHERE is missing, apart from grouping.
+/// Whether all but SELECT, FROM and WHERE is missing, apart from grouping. DISTINCT does not
+/// count, since it changes neither what EXISTS and IN find nor a single row.
 fn is_plain(s: &Select) -> bool {
     s.group.is_empty() && s.having.is_none() && s.order.is_empty() && s.limit.is_none() && s.offset == 0
 }
@@ -452,9 +453,14 @@ impl Compiler<'_> {
         let mut sort = Vec::new();
         for o in &s.order {
             let column = self.order_key(o, visible, &mut outputs, &mut ctx)?;
+            if s.distinct && column >= visible {
+                return semantic(o.ast.pos, "with SELECT DISTINCT, ORDER BY can only use what is selected");
+            }
             sort.push(SortKey { column, descending: o.descending, nulls_first: o.nulls_first });
         }
 
+        // Groups differ in their keys, so rows that contain all of them are distinct already.
+        let repeats = !grouped || (0..keys.len()).any(|i| !outputs.iter().any(|o| o.bound.expr == build::col(i)));
         if grouped {
             if keys.is_empty() && aggs.is_empty() {
                 aggs.push((Func::Plain(AggFunc::Count), None, Type::Int64));
@@ -475,7 +481,11 @@ impl Compiler<'_> {
             .map(|(n, o)| (n, o.bound.ty.expect("outputs are typed")))
             .collect();
         let exprs = columns.iter().map(|(n, _)| n.clone()).zip(outputs.into_iter().map(|o| o.bound.expr));
-        node = Node::Project { exprs: exprs.collect(), input: node.into() };
+        node = if s.distinct && repeats {
+            Node::Aggregate { keys: exprs.collect(), aggs: vec![], input: node.into() }
+        } else {
+            Node::Project { exprs: exprs.collect(), input: node.into() }
+        };
         let hidden = columns.len() - visible;
         // With no keys the sort orders by all columns, which makes LIMIT deterministic.
         if !sort.is_empty() || s.limit.is_some() || s.offset > 0 {
