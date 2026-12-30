@@ -113,3 +113,37 @@ the sequence, and one extra copy of the table.
 ## What it cannot show
 
 One table, one machine, data in memory. No joins, no writes, no concurrent users, and almost no text search.
+
+## Status of stage 1
+
+**The prototypes are ready, nothing that counts has been measured.** `crates/jssdb-experiment` holds the
+layouts, both kernels, the workloads, the measuring and the rules as code.
+
+```
+duckdb hits.duckdb -c ".read prepare.sql"       # data, see benchmarks/experiment
+powershell -File benchmarks/experiment/run.ps1 -Exe .. -Data .. -DuckDb ..
+jssdb-experiment judge benchmarks/results/joint-choice-hits.tsv
+```
+
+`run.ps1` first compares every query on every kernel with DuckDB, then runs the controls, and starts the main
+measurement only if both pass. Every result is also compared between kernels and layouts while measuring.
+
+ClickBench is licensed for [non-commercial use only](https://github.com/ClickHouse/ClickBench/blob/main/LICENSE), so
+neither its data nor its queries, also rewritten ones, are in this repository. `queries.tsv` holds a name, the text
+for JSSDB and the text for DuckDB per line. In the text for JSSDB, dates are day numbers, times are seconds,
+`COUNT(DISTINCT)` is a grouping of a grouping, and `OFFSET n` is a limit higher by `n`.
+
+Settled while building, before any measurement that counts:
+- The prototypes read the columns of the scan through filters and projections, and support `count` and
+  sums over integers without NULLs. The plan above the grouping runs on the vectorized backend.
+- They are compiled ahead of time, so only the JIT has a compile time to count.
+- A plain text key goes into the word as a hash, and the strings are compared. A dry run on artificial data
+  made this necessary: *packed* first needed a dictionary, joint seemed to save 47%, and most of that came from
+  how slowly the vectorized backend groups plain text. With this change the same dry run showed 0%. A weak kernel on one layout must not look like a
+  gain of choosing together.
+- *Ordered* cuts work only between runs, so a very common key keeps one thread busy for long.
+- Sorting uses its own parallel code, because `cluster_table` moves boxed values and would have made
+  every conversion look too expensive.
+- Queries run without the memory limit of the engine, because the prototypes do not count their memory.
+- The controls were adjusted on another machine until they separated the strategies.
+- The conversion of a text column is measured for the whole table, not per column.
