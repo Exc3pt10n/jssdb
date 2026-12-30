@@ -1,0 +1,234 @@
+//! What is refused, with kind and position, and robustness against damaged input.
+
+mod common;
+use common::{Rng, db, error};
+use jssdb_jqir::validate;
+use jssdb_sql::ErrorKind::{self, *};
+use jssdb_sql::{MAX_SQL_BYTES, compile};
+
+fn check(kind: ErrorKind, cases: &[(&str, &str)]) {
+    for (sql, part) in cases {
+        let e = error(sql);
+        assert!(e.kind == kind && e.message.contains(part), "{sql}\n{e:?}");
+        assert!(sql.is_char_boundary(e.offset), "{sql}\n{e:?}");
+    }
+}
+
+#[test]
+fn unsupported_constructs_are_named() {
+    check(Unsupported, &[
+        ("SELECT 1", "without FROM"),
+        ("SELECT DISTINCT g FROM t", "DISTINCT"),
+        ("SELECT count(DISTINCT g) FROM t", "DISTINCT"),
+        ("SELECT id FROM t LEFT JOIN u ON t.id = u.id", "LEFT"),
+        ("SELECT id FROM t CROSS JOIN u", "CROSS"),
+        ("SELECT id FROM t, u", "comma join"),
+        ("SELECT id FROM t JOIN u USING (id)", "USING"),
+        ("SELECT t.id FROM t JOIN u ON t.id < u.id", "ON conditions"),
+        ("SELECT t.id FROM t JOIN u ON t.id = u.id OR t.g = u.g", "ON conditions"),
+        ("SELECT t.id FROM t JOIN u ON t.id = 1", "ON equality"),
+        ("SELECT t.id FROM t JOIN u ON t.id = t.n", "ON equality"),
+        ("SELECT t.id FROM t JOIN u ON t.id + u.id = u.id", "ON equality"),
+        ("SELECT id FROM t UNION SELECT id FROM u", "UNION"),
+        ("SELECT id FROM t LIMIT 1 OFFSET 2", "OFFSET"),
+        ("WITH a AS (SELECT id FROM t) SELECT id FROM a", "WITH"),
+        ("SELECT CASE WHEN b THEN 1 END FROM t", "CASE"),
+        ("SELECT id FROM t WHERE g LIKE 'a%'", "LIKE"),
+        ("SELECT id FROM t WHERE id IN (SELECT id FROM u)", "subquery"),
+        ("SELECT id FROM t WHERE id IN (n, 2)", "literals"),
+        ("SELECT id FROM t WHERE id = (SELECT 1 FROM u)", "subquery"),
+        ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u)", "EXISTS"),
+        ("SELECT id FROM t WHERE b IS TRUE", "IS other"),
+        ("SELECT id FROM t WHERE id IS NOT DISTINCT FROM 1", "IS other"),
+        ("SELECT sum(n) OVER () FROM t", "OVER"),
+        ("SELECT abs(n) FROM t", "function 'abs'"),
+        ("SELECT n % 2 FROM t", "'%'"),
+        ("SELECT n // 2 FROM t", "'//'"),
+        ("SELECT g || 'x' FROM t", "'||'"),
+        ("SELECT n::DOUBLE FROM t", "'::'"),
+        ("SELECT CAST(x AS BIGINT) FROM t", "CAST from f64 to i64"),
+        ("SELECT CAST(n AS DECIMAL) FROM t", "type 'DECIMAL'"),
+        ("SELECT DATE '2020-01-01' FROM t", "literal 'DATE'"),
+        ("SELECT id FROM main.t", "schema-qualified"),
+        ("SELECT id FROM range(3)", "table functions"),
+        ("SELECT id FROM t AS s(a)", "column aliases"),
+        ("SELECT id FROM t ORDER BY id COLLATE x", "COLLATE"),
+        ("SELECT * FROM t GROUP BY 1", "position with *"),
+    ]);
+}
+
+#[test]
+fn syntax_errors() {
+    check(Syntax, &[
+        ("", "expected SELECT"),
+        ("DROP TABLE t", "expected SELECT, found 'DROP'"),
+        ("SELECT FROM t", "expected an expression, found 'FROM'"),
+        ("SELECT id FROM t WHERE", "end of query"),
+        ("SELECT id FROM t; SELECT id FROM t", "expected end of query"),
+        ("SELECT id, FROM t", "expected an expression"),
+        ("SELECT (id FROM t", "expected ')'"),
+        ("SELECT id FROM t WHERE id = 1 = 2", "chained"),
+        ("SELECT id FROM t WHERE id IN ()", "expected an expression"),
+        ("SELECT id FROM t WHERE id NOT 3", "BETWEEN or IN"),
+        ("SELECT id FROM t LIMIT -1", "integer"),
+        ("SELECT id FROM t LIMIT 1.5", "integer"),
+        ("SELECT id FROM t LIMIT 9223372036854775808", "integer"),
+        ("SELECT 'a FROM t", "unterminated"),
+        ("SELECT id FROM t /* x", "unterminated"),
+        ("SELECT 12ab FROM t", "malformed number"),
+        ("SELECT sum(*) FROM t", "COUNT"),
+        ("SELECT id FROM t WHERE \u{1} = 1", "unexpected character"),
+    ]);
+}
+
+#[test]
+fn semantic_errors() {
+    check(Semantic, &[
+        ("SELECT z FROM t", "unknown column 'z'"),
+        ("SELECT ID FROM t", "unknown column 'ID'"),
+        ("SELECT id FROM z", "unknown table 'z'"),
+        ("SELECT z.id FROM t", "unknown column 'z.id'"),
+        ("SELECT t.id FROM t AS s", "unknown column 't.id'"),
+        ("SELECT z.* FROM t", "unknown table 'z'"),
+        ("SELECT id FROM t JOIN u ON t.id = u.id", "ambiguous"),
+        ("SELECT t.id FROM t JOIN t ON t.id = t.id", "used twice"),
+        ("SELECT a.id FROM t a JOIN t b ON a.id = c.id JOIN t c ON a.id = c.id", "unknown column 'c.id'"),
+        ("SELECT id + g FROM t", "cannot combine i64 with utf8"),
+        ("SELECT id FROM t WHERE g = 1", "cannot combine utf8 with i64"),
+        ("SELECT -g FROM t", "cannot combine"),
+        ("SELECT b + b FROM t", "arithmetic on bool"),
+        ("SELECT id FROM t WHERE id", "expected a condition"),
+        ("SELECT id FROM t WHERE NOT id", "expected a condition"),
+        ("SELECT NULL FROM t", "NULL needs a type"),
+        ("SELECT sum(g) FROM t", "cannot sum"),
+        ("SELECT avg(b) FROM t", "cannot sum"),
+        ("SELECT id FROM t WHERE sum(n) > 1", "not allowed in WHERE"),
+        ("SELECT t.id FROM t JOIN u ON sum(t.id) = u.id", "not allowed in ON"),
+        ("SELECT count(*) FROM t GROUP BY sum(n)", "not allowed in GROUP BY"),
+        ("SELECT sum(n) AS s FROM t GROUP BY s", "contains an aggregate"),
+        ("SELECT sum(sum(n)) FROM t", "inside an aggregate"),
+        ("SELECT id, count(*) FROM t", "must appear in GROUP BY"),
+        ("SELECT * FROM t GROUP BY g", "must appear in GROUP BY"),
+        ("SELECT g FROM t GROUP BY g ORDER BY id", "must appear in GROUP BY"),
+        ("SELECT id / 2 AS id FROM t GROUP BY id", "both a column and a different output"),
+        ("SELECT id AS k, n AS k FROM t GROUP BY k", "several outputs"),
+        ("SELECT id AS k, n AS k FROM t ORDER BY k", "several outputs"),
+        ("SELECT id FROM t ORDER BY 2", "out of range"),
+        ("SELECT id FROM t ORDER BY 0", "out of range"),
+        ("SELECT id FROM t ORDER BY -1", "out of range"),
+        ("SELECT g FROM t GROUP BY 2", "out of range"),
+        ("SELECT 9223372036854775808 FROM t", "i64 range"),
+        ("SELECT 1e999 FROM t", "f64 range"),
+    ]);
+}
+
+#[test]
+fn positions() {
+    let e = error("SELECT id\nFROM t\nWHERE g = 'ä' AND zz = 1");
+    assert_eq!((e.line, e.column), (3, 19));
+    assert_eq!(e.to_string(), "error at line 3, column 19: unknown column 'zz'");
+}
+
+#[test]
+fn size_limits() {
+    let deep = |open: &str, close: &str, n| format!("SELECT {}id{} FROM t", open.repeat(n), close.repeat(n));
+    let huge = " ".repeat(MAX_SQL_BYTES + 1);
+    let wide = format!("SELECT {} FROM t", vec!["*"; 100_000].join(","));
+    // Each BETWEEN doubles its operand.
+    let mut between = "b".to_string();
+    for _ in 0..40 {
+        between = format!("({between} BETWEEN FALSE AND TRUE)");
+    }
+    for sql in [
+        deep("(", ")", 100_000),
+        deep("- ", "", 100_000),
+        deep("", " + 1", 100_000),
+        format!("SELECT id FROM t WHERE {} b", "NOT ".repeat(100_000)),
+        format!("SELECT id FROM t WHERE b {}", "IS NULL ".repeat(50_000)),
+        format!("SELECT 1 FROM {}t", "(SELECT 1 FROM ".repeat(30_000)),
+        format!("SELECT id FROM t WHERE {between}"),
+        wide,
+        huge,
+    ] {
+        let e = error(&sql);
+        assert_eq!(e.kind, TooLarge, "{:.80}\n{e}", sql);
+    }
+    assert!(compile(&deep("(", ")", 50), &db()).is_ok());
+}
+
+/// Damaged queries must neither panic nor produce a plan that the validator
+/// rejects for any reason but its size limits.
+fn mutate(seed: u64, cases: usize) {
+    let seeds = [
+        "SELECT g AS k, count(*), sum(n + 1), avg(x) FROM t WHERE id <> 1 AND 10 / id > 2 GROUP BY g HAVING count(*) > 1 ORDER BY sum(n) DESC NULLS LAST, 1 LIMIT 10;",
+        "SELECT a.id, b.*, w FROM t AS a JOIN u b ON a.id = b.id AND b.g = a.g JOIN (SELECT id AS q FROM t ORDER BY n LIMIT 3) c ON c.q = a.id ORDER BY a.x",
+        "SELECT * FROM t WHERE x BETWEEN -1.5e0 AND 4 OR g IN ('a', 'ü''', NULL) AND NOT b IS NOT NULL -- end",
+        "SELECT CAST(id AS DOUBLE) / 2, -x, id / 2 h FROM (SELECT * FROM t) /* c */ GROUP BY id, x, h",
+    ];
+    let words = [
+        "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
+        "HAVING", "ORDER BY", "LIMIT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
+        "BETWEEN", "JOIN", "ON", "=", "<", "+", "-", "/", ".", "AS", "sum(", "avg(", "count(*)", "\"", "'",
+        "/*", "--", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "AS DOUBLE)", ";",
+    ];
+    let d = db();
+    let mut r = Rng(seed);
+    let mut accepted = 0;
+    for _ in 0..cases {
+        let mut s: String = r.pick(&seeds).to_string();
+        for _ in 0..1 + r.below(3) {
+            let cut = |r: &mut Rng, s: &str| {
+                let mut i = r.below(s.len() + 1);
+                while !s.is_char_boundary(i) {
+                    i -= 1;
+                }
+                i
+            };
+            let (a, b) = (cut(&mut r, &s), cut(&mut r, &s));
+            let (a, b) = (a.min(b), a.max(b));
+            match r.below(5) {
+                0 => s.replace_range(a..b.min(s.len()), ""),
+                1 => s.insert_str(a, &format!(" {} ", r.pick(&words))),
+                2 => {
+                    let part = s[a..b].to_string();
+                    let to = cut(&mut r, &s);
+                    s.insert_str(to, &part);
+                }
+                3 => s.truncate(b.max(1).min(s.len())),
+                _ => {
+                    // Replace one space-separated word.
+                    let mut parts: Vec<&str> = s.split(' ').collect();
+                    let i = r.below(parts.len());
+                    parts[i] = r.pick(&words);
+                    s = parts.join(" ");
+                }
+            }
+            while !s.is_char_boundary(s.len()) {
+                s.pop();
+            }
+            if s.is_empty() {
+                s.push('S');
+            }
+        }
+        match compile(&s, &d) {
+            Ok(q) => {
+                accepted += 1;
+                if let Err(e) = validate(q.plan, &d) {
+                    let m = e.to_string();
+                    assert!(m.contains("deeper") || m.contains("nodes"), "{s}\n{m}");
+                }
+            }
+            Err(e) => assert!(s.is_char_boundary(e.offset) && !e.to_string().is_empty()),
+        }
+    }
+    assert!(accepted > cases / 100, "only {accepted} of {cases} compiled");
+}
+
+#[test]
+fn mutated_queries_1() {
+    mutate(0x9E37_79B9, 60_000);
+}
+#[test]
+fn mutated_queries_2() {
+    mutate(0x1234_5678, 60_000);
+}

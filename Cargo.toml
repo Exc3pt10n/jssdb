@@ -14,6 +14,7 @@ jssdb-jqir = { path = "crates/jssdb-jqir" }
 jssdb-storage = { path = "crates/jssdb-storage" }
 jssdb-execution = { path = "crates/jssdb-execution" }
 jssdb-hardware = { path = "crates/jssdb-hardware" }
+jssdb-sql = { path = "crates/jssdb-sql" }
 
 [profile.release]
 lto = "thin"

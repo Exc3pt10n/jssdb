@@ -1,0 +1,205 @@
+//! Hand-computed results for every supported feature, on every backend.
+
+mod common;
+use common::{db, names, rows, run};
+use jssdb_types::Error;
+
+#[test]
+fn projection_aliases_and_star() {
+    assert_eq!(rows("SELECT id, n + 1 AS m FROM t WHERE id <= 2"), ["1 11", "2 NULL"]);
+    assert_eq!(rows("select * from u where w = 4.0"), ["9 NULL 4.0"]);
+    assert_eq!(names("SELECT id AS k, n+1, count, sum(x) FROM (SELECT id, n, x, id AS count FROM t) GROUP BY id, n, count"), ["k", "n+1", "count", "sum(x)"]);
+    assert_eq!(names("SELECT id, id, n AS id_1, id FROM t"), ["id", "id_2", "id_1", "id_3"]);
+    assert_eq!(rows("SELECT q.id FROM t q WHERE q.id = 3;"), ["3"]);
+    assert_eq!(rows("SELECT \"select\", \"a\"\"b\" FROM \"Odd Name\""), ["7 8"]);
+    assert_eq!(rows("SELECT 1 AS one, 'it''s' AS s, TRUE AS b FROM t WHERE id = 1 -- c\n/* d */"), ["1 it's true"]);
+}
+
+#[test]
+fn literals() {
+    let q = "SELECT -9223372036854775808 AS a, 9223372036854775807 AS b, 1e3 AS c, .5 AS d, \
+             -2.5E-1 AS e, 3. AS f, +4 AS g FROM t WHERE id = 1";
+    assert_eq!(rows(q), ["-9223372036854775808 9223372036854775807 1000.0 0.5 -0.25 3.0 4"]);
+    let q = "SELECT CAST(NULL AS DOUBLE) AS a, CAST(NULL AS VARCHAR) AS b, CAST(id AS DOUBLE PRECISION) AS c FROM t WHERE id = 1";
+    assert_eq!(rows(q), ["NULL NULL 1.0"]);
+}
+
+#[test]
+fn arithmetic_and_precedence() {
+    let one = |e: &str| rows(&format!("SELECT {e} AS v FROM t WHERE id = 5")).remove(0);
+    assert_eq!(one("1 + 2 * 3 - 4 / 2"), "5");
+    assert_eq!(one("(1 + 2) * 3"), "9");
+    assert_eq!(one("10 - 3 - 2"), "5");
+    assert_eq!(one("-id * 2"), "-10");
+    assert_eq!(one("- - id"), "5");
+    // Two integers divide like C and PostgreSQL, unlike DuckDB.
+    assert_eq!(one("-7 / 2"), "-3");
+    assert_eq!(one("CAST(-7 AS DOUBLE) / 2"), "-3.5");
+    assert_eq!(one("-7 / 2.0"), "-3.5");
+    // Integers meeting floats are converted.
+    assert_eq!(one("id + x"), "9.0");
+    assert_eq!(one("x > 3"), "true");
+    assert_eq!(one("1 / 0.0"), "inf");
+    // The sign of a negated zero is kept.
+    assert_eq!(one("1 / -(x - 4)"), "-inf");
+    assert_eq!(one("1 + NULL IS NULL"), "true");
+}
+
+#[test]
+fn conditions() {
+    let ids = |c: &str| rows(&format!("SELECT id FROM t WHERE {c}")).join("");
+    assert_eq!(ids("n = 30"), "3");
+    assert_eq!(ids("n <> 30"), "145");
+    assert_eq!(ids("n != 30 AND NOT n < 50"), "5");
+    assert_eq!(ids("n BETWEEN 10 AND 40"), "134");
+    assert_eq!(ids("n NOT BETWEEN 20 AND 40"), "15");
+    assert_eq!(ids("n BETWEEN 10 AND 40 AND id > 1"), "34");
+    assert_eq!(ids("id IN (1, 3, 99)"), "13");
+    assert_eq!(ids("x IN (4, 0.5)"), "15");
+    assert_eq!(ids("id NOT IN (1, 3)"), "245");
+    // x NOT IN (..., NULL) is never true.
+    assert_eq!(ids("id NOT IN (1, NULL)"), "");
+    assert_eq!(ids("id IN (-1, 2, NULL)"), "2");
+    assert_eq!(ids("n IS NULL"), "2");
+    assert_eq!(ids("g IS NOT NULL AND x IS NOT NULL"), "125");
+    assert_eq!(ids("NOT g IS NULL AND n = 10"), "1");
+    assert_eq!(ids("b"), "14");
+    assert_eq!(ids("NOT b"), "25");
+    assert_eq!(ids("b = FALSE OR n = 30"), "235");
+    // AND binds tighter than OR.
+    assert_eq!(ids("id = 1 OR id = 2 AND id = 3"), "1");
+    assert_eq!(ids("(id = 1 OR id = 2) AND id = 2"), "2");
+    // IS binds looser than a comparison.
+    assert_eq!(ids("n = 10 IS NULL"), "2");
+    assert_eq!(ids("g < 'b'"), "13");
+    assert_eq!(ids("NULL"), "");
+    assert_eq!(ids("n = NULL"), "");
+}
+
+#[test]
+fn where_conjuncts_guard_left_to_right() {
+    let d = db();
+    let div = "10 / (id - 1) > 2";
+    assert_eq!(rows(&format!("SELECT id FROM t WHERE id <> 1 AND {div}")), ["2", "3", "4"]);
+    // Parentheses around a conjunction do not change this.
+    assert_eq!(rows(&format!("SELECT id FROM t WHERE (id <> 1 AND {div}) AND TRUE")), ["2", "3", "4"]);
+    let fails = |c: String| run(&d, &format!("SELECT id FROM t WHERE {c}")).unwrap_err();
+    assert_eq!(fails(format!("{div} AND id <> 1")), Error::DivisionByZero);
+    // Only top-level conjunctions guard.
+    assert_eq!(fails(format!("NOT (id = 1 OR NOT ({div}))")), Error::DivisionByZero);
+    assert_eq!(fails(format!("(id <> 1 AND {div}) = TRUE")), Error::DivisionByZero);
+    // A later conjunct that cannot fail still filters.
+    assert_eq!(rows(&format!("SELECT id FROM t WHERE id <> 1 AND {div} AND id <> 3")), ["2", "4"]);
+    let q = "SELECT g FROM t GROUP BY g HAVING count(n) <> 1 AND 10 / (count(n) - 1) = 10";
+    assert_eq!(rows(q), ["a"]);
+}
+
+#[test]
+fn long_chains_stay_within_the_plan_depth() {
+    let or: Vec<_> = (0..500).map(|i| format!("id = {}", i + 4)).collect();
+    assert_eq!(rows(&format!("SELECT id FROM t WHERE {}", or.join(" OR "))), ["4", "5"]);
+    let and: Vec<_> = (0..500).map(|i| format!("id <> {}", i + 3)).collect();
+    assert_eq!(rows(&format!("SELECT id FROM t WHERE {}", and.join(" AND "))), ["1", "2"]);
+    let list: Vec<_> = (2..2000).map(|i| i.to_string()).collect();
+    assert_eq!(rows(&format!("SELECT count(*) FROM t WHERE id IN ({})", list.join(","))), ["4"]);
+}
+
+#[test]
+fn inner_joins() {
+    let q = "SELECT t.id, u.g, w FROM t JOIN u ON t.id = u.id";
+    let want = ["1 a 1.0", "3 c 2.0", "3 d 3.0"];
+    assert_eq!(rows(q), want);
+    assert_eq!(rows("SELECT t.id, u.g, w FROM t INNER JOIN u ON u.id = t.id"), want);
+    // NULL never matches: rows 4 of t and 9 of u.
+    assert_eq!(rows("SELECT a.id, b.id FROM t a JOIN u b ON a.g = b.g"), ["1 1", "3 1"]);
+    assert_eq!(rows("SELECT a.id FROM t a JOIN u b ON a.g = b.g AND (b.id = a.id)"), ["1"]);
+    assert_eq!(names("SELECT * FROM t JOIN u ON t.id = u.id"), ["id", "g", "n", "x", "b", "id_1", "g_1", "w"]);
+    assert_eq!(rows("SELECT u.* FROM t JOIN u ON t.id = u.id WHERE n = 10"), ["1 a 1.0"]);
+    // Three tables, a self-join and nothing selected from the joined ones.
+    let q = "SELECT a.id FROM t a JOIN t b ON a.g = b.g JOIN u c ON c.id = b.id";
+    assert_eq!(rows(q), ["1", "1", "1", "3", "3", "3"]);
+    assert_eq!(rows("SELECT count(*) FROM t JOIN u ON t.id = u.id"), ["3"]);
+}
+
+#[test]
+fn join_keys_may_be_computed() {
+    // i64 against f64 converts the integer side.
+    assert_eq!(rows("SELECT t.id, u.id FROM t JOIN u ON w = t.id"), ["1 1", "2 3", "3 3", "4 9"]);
+    assert_eq!(rows("SELECT t.id, w FROM t JOIN u ON t.id * 3 = u.id"), ["1 2.0", "1 3.0", "3 4.0"]);
+    let q = "SELECT a.id, c.id FROM t a JOIN u b ON a.id + 2 = b.id JOIN t c ON c.id - 1 = a.id AND b.w = c.id";
+    assert_eq!(rows(q), ["1 2"]);
+}
+
+#[test]
+fn aggregates() {
+    let q = "SELECT COUNT(*), count(n), sum(n), min(n), max(n), avg(n), sum(x), avg(x) FROM t";
+    assert_eq!(rows(q), ["5 4 130 10 50 32.5 4.0 1.0"]);
+    assert_eq!(rows("SELECT min(g), max(g), min(b), max(b) FROM t"), ["a b false true"]);
+    assert_eq!(rows("SELECT count(*), sum(x), avg(x), min(id) FROM empty"), ["0 NULL NULL NULL"]);
+    assert_eq!(rows("SELECT sum(n + 1) / count(n) + 1 AS v FROM t"), ["34"]);
+    // The integer average cannot overflow, unlike the sum.
+    let big = "(SELECT id + 9223372036854775800 AS v FROM t)";
+    assert_eq!(rows(&format!("SELECT avg(v) FROM {big}")), ["9.223372036854776e18"]);
+    assert_eq!(run(&db(), &format!("SELECT sum(v) FROM {big}")).unwrap_err(), Error::Overflow);
+    // 0.0 and -0.0 are equal values but not interchangeable expressions.
+    assert_eq!(rows("SELECT max(id / 0.0), max(id / -0.0) FROM t"), ["inf -inf"]);
+}
+
+#[test]
+fn grouping() {
+    let by_g = ["NULL 1 40", "a 2 40", "b 2 50"];
+    assert_eq!(rows("SELECT g, count(*), sum(n) FROM t GROUP BY g"), by_g);
+    assert_eq!(rows("SELECT g, count(*), sum(n) FROM t GROUP BY t.g"), by_g);
+    assert_eq!(rows("SELECT g AS k, count(*), sum(n) FROM t GROUP BY k"), by_g);
+    assert_eq!(rows("SELECT g, count(*), sum(n) FROM t GROUP BY 1, g"), by_g);
+    // Keys can be expressions, used whole or inside larger ones.
+    assert_eq!(rows("SELECT id / 2, id / 2 + 1, count(*) FROM t GROUP BY id / 2"), ["0 1 1", "1 2 2", "2 3 2"]);
+    assert_eq!(rows("SELECT id / 2 AS h, count(*) FROM t GROUP BY h"), ["0 1", "1 2", "2 2"]);
+    assert_eq!(rows("SELECT count(*) FROM t GROUP BY g"), ["1", "2", "2"]);
+    assert_eq!(rows("SELECT g FROM t GROUP BY g"), ["NULL", "a", "b"]);
+    assert_eq!(rows("SELECT * FROM (SELECT g FROM t) GROUP BY g"), ["NULL", "a", "b"]);
+    // `n` is both a column and an aggregate output; only the column can be a key.
+    assert_eq!(rows("SELECT count(*) AS n FROM t GROUP BY n"), ["1"; 5]);
+    // An alias that shadows a column by the same column is not ambiguous.
+    assert_eq!(rows("SELECT t.g AS g FROM t GROUP BY g"), ["NULL", "a", "b"]);
+}
+
+#[test]
+fn having() {
+    assert_eq!(rows("SELECT g FROM t GROUP BY g HAVING count(*) > 1 AND sum(n) > 40"), ["b"]);
+    assert_eq!(rows("SELECT g FROM t GROUP BY g HAVING g IS NOT NULL"), ["a", "b"]);
+    assert_eq!(rows("SELECT sum(n) FROM t HAVING count(*) > 9"), Vec::<String>::new());
+    assert_eq!(rows("SELECT 1 AS one FROM t HAVING TRUE"), ["1"]);
+}
+
+#[test]
+fn ordering_and_limit() {
+    assert_eq!(rows("SELECT id, n FROM t ORDER BY n DESC"), ["5 50", "4 40", "3 30", "1 10", "2 NULL"]);
+    assert_eq!(rows("SELECT id FROM t ORDER BY n NULLS FIRST LIMIT 2"), ["2", "1"]);
+    assert_eq!(rows("SELECT id FROM t ORDER BY n DESC NULLS LAST LIMIT 1"), ["5"]);
+    assert_eq!(rows("SELECT g, id FROM t ORDER BY 1 DESC, 2 ASC"), ["b 2", "b 5", "a 1", "a 3", "NULL 4"]);
+    assert_eq!(rows("SELECT id AS k FROM t ORDER BY k DESC LIMIT 2"), ["5", "4"]);
+    // An output name wins over a column, but only for a bare name.
+    assert_eq!(rows("SELECT -id AS id FROM t ORDER BY id LIMIT 2"), ["-5", "-4"]);
+    assert_eq!(rows("SELECT -id AS id FROM t ORDER BY t.id LIMIT 2"), ["-1", "-2"]);
+    assert_eq!(rows("SELECT -id AS id FROM t ORDER BY id + 0 LIMIT 2"), ["-1", "-2"]);
+    assert_eq!(rows("SELECT g FROM t GROUP BY g ORDER BY sum(n) DESC, g LIMIT 2"), ["b", "a"]);
+    assert_eq!(rows("SELECT id FROM t ORDER BY id LIMIT 0"), Vec::<String>::new());
+    // Without ORDER BY, LIMIT orders by all columns.
+    assert_eq!(rows("SELECT g, id FROM t LIMIT 3"), ["a 1", "a 3", "b 2"]);
+    // Hidden sort columns do not reach the result.
+    assert_eq!(names("SELECT g FROM t ORDER BY id, n * 2"), ["g"]);
+    assert_eq!(names("SELECT g AS \"order\" FROM t ORDER BY id"), ["order"]);
+}
+
+#[test]
+fn subqueries_in_from() {
+    let q = "SELECT s.g, total FROM (SELECT g, sum(n) AS total FROM t GROUP BY g) AS s WHERE total > 40";
+    assert_eq!(rows(q), ["b 50"]);
+    let q = "SELECT a.id, b.m FROM (SELECT id, g FROM t WHERE id < 4) a \
+             JOIN (SELECT g, max(id) m FROM t GROUP BY g) b ON a.g = b.g";
+    assert_eq!(rows(q), ["1 3", "2 5", "3 3"]);
+    // An inner LIMIT with a hidden sort column.
+    assert_eq!(rows("SELECT * FROM (SELECT id FROM t ORDER BY n DESC LIMIT 2)"), ["4", "5"]);
+    assert_eq!(rows("SELECT id_1 FROM (SELECT id, n AS id FROM t) WHERE id = 1"), ["10"]);
+}

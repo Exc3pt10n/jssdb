@@ -1,0 +1,637 @@
+use crate::lexer::{Tok, Token};
+use crate::{Res, semantic, syntax, too_large, unsupported};
+use jssdb_jqir::{AggFunc, ArithOp, CmpOp, MAX_DEPTH};
+use jssdb_types::{DataType, Value};
+
+/// Words that cannot be used as identifiers without quotes.
+const RESERVED: [&str; 28] = [
+    "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "BY", "LIMIT", "AS", "ON", "JOIN",
+    "INNER", "AND", "OR", "NOT", "IN", "IS", "NULL", "BETWEEN", "TRUE", "FALSE", "CAST", "ASC",
+    "DESC", "WHEN", "THEN", "ELSE", "END",
+];
+/// Also reserved: they start or join constructs that are not implemented.
+const UNSUPPORTED: [&str; 38] = [
+    "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL", "ASOF", "SEMI", "ANTI", "POSITIONAL",
+    "LATERAL", "USING", "DISTINCT", "ALL", "ANY", "SOME", "UNION", "INTERSECT", "EXCEPT", "OFFSET",
+    "FETCH", "WITH", "WINDOW", "OVER", "FILTER", "QUALIFY", "CASE", "LIKE", "ILIKE", "SIMILAR",
+    "GLOB", "EXISTS", "VALUES", "INTERVAL", "COLLATE", "TABLESAMPLE", "ISNULL", "NOTNULL",
+];
+
+#[derive(Debug)]
+pub struct Select {
+    pub items: Vec<Item>,
+    pub from: Vec<Source>,
+    pub filter: Option<Ast>,
+    pub group: Vec<Ast>,
+    pub having: Option<Ast>,
+    pub order: Vec<Order>,
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug)]
+pub enum Item {
+    /// `*` or `table.*`.
+    Star { table: Option<String>, pos: usize },
+    Expr { ast: Ast, alias: Option<String>, name: String },
+}
+
+#[derive(Debug)]
+pub struct Source {
+    pub input: Input,
+    /// Alias, or else the table name.
+    pub name: Option<String>,
+    pub pos: usize,
+    /// `None` only for the first source.
+    pub on: Option<Ast>,
+}
+
+#[derive(Debug)]
+pub enum Input {
+    Table(String),
+    Subquery(Box<Select>),
+}
+
+#[derive(Debug)]
+pub struct Order {
+    pub ast: Ast,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+#[derive(Debug)]
+pub struct Ast {
+    pub kind: Kind,
+    pub pos: usize,
+    pub has_aggregate: bool,
+    height: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Func {
+    Plain(AggFunc),
+    Avg,
+}
+
+#[derive(Debug)]
+pub enum Kind {
+    Column { table: Option<String>, name: String },
+    Literal(Value),
+    Neg(Box<Ast>),
+    Arith(ArithOp, Box<Ast>, Box<Ast>),
+    Compare(CmpOp, Box<Ast>, Box<Ast>),
+    /// Flat, so that long chains stay shallow.
+    And(Vec<Ast>),
+    Or(Vec<Ast>),
+    Not(Box<Ast>),
+    IsNull(Box<Ast>),
+    /// Operand, low, high.
+    Between(Box<[Ast; 3]>),
+    In(Box<Ast>, Vec<Ast>),
+    Cast(Box<Ast>, DataType),
+    /// `None` is COUNT(*).
+    Aggregate(Func, Option<Box<Ast>>),
+}
+
+impl Kind {
+    pub fn children(&self) -> Vec<&Ast> {
+        match self {
+            Kind::Column { .. } | Kind::Literal(_) | Kind::Aggregate(_, None) => vec![],
+            Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _)
+            | Kind::Aggregate(_, Some(a)) => vec![a],
+            Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
+            Kind::And(v) | Kind::Or(v) => v.iter().collect(),
+            Kind::Between(v) => v.iter().collect(),
+            Kind::In(a, v) => std::iter::once(&**a).chain(v).collect(),
+        }
+    }
+}
+
+struct Parser<'a> {
+    sql: &'a str,
+    tokens: Vec<Token>,
+    at: usize,
+    depth: usize,
+}
+
+pub fn parse(sql: &str, tokens: Vec<Token>) -> Res<Select> {
+    let mut p = Parser { sql, tokens, at: 0, depth: 0 };
+    let s = p.select()?;
+    p.sym(";");
+    if *p.tok() != Tok::End {
+        return p.unexpected("end of query");
+    }
+    Ok(s)
+}
+
+impl Parser<'_> {
+    fn tok(&self) -> &Tok {
+        &self.tokens[self.at].tok
+    }
+    fn pos(&self) -> usize {
+        self.tokens[self.at].pos
+    }
+    /// The `End` token is never passed.
+    fn advance(&mut self) {
+        self.at = (self.at + 1).min(self.tokens.len() - 1);
+    }
+    fn next_is(&self, t: &Tok) -> bool {
+        self.tokens.get(self.at + 1).is_some_and(|n| n.tok == *t)
+    }
+    fn is_word(&self, w: &str) -> bool {
+        matches!(self.tok(), Tok::Word(x) if x.eq_ignore_ascii_case(w))
+    }
+    fn word(&mut self, w: &str) -> bool {
+        let hit = self.is_word(w);
+        if hit {
+            self.advance();
+        }
+        hit
+    }
+    fn sym(&mut self, s: &str) -> bool {
+        let hit = matches!(self.tok(), Tok::Sym(x) if *x == s);
+        if hit {
+            self.advance();
+        }
+        hit
+    }
+    fn need_word(&mut self, w: &str) -> Res<()> {
+        if self.word(w) { Ok(()) } else { self.unexpected(w) }
+    }
+    fn need_sym(&mut self, s: &str) -> Res<()> {
+        if self.sym(s) { Ok(()) } else { self.unexpected(&format!("'{s}'")) }
+    }
+
+    fn unexpected<T>(&self, expected: &str) -> Res<T> {
+        let found = match self.tok() {
+            Tok::Word(w) => {
+                let upper = w.to_ascii_uppercase();
+                if UNSUPPORTED.contains(&upper.as_str()) {
+                    return unsupported(self.pos(), upper);
+                }
+                format!("'{}'", clip(w))
+            }
+            Tok::Quoted(w) => format!("identifier \"{}\"", clip(w)),
+            Tok::Number(n) => format!("number {}", clip(n)),
+            Tok::Str(_) => "a string".into(),
+            Tok::Sym(s) => format!("'{s}'"),
+            Tok::End => "end of query".into(),
+        };
+        syntax(self.pos(), format!("expected {expected}, found {found}"))
+    }
+
+    /// An identifier, or `None` at a reserved word or any other token.
+    fn try_ident(&mut self) -> Option<String> {
+        let name = match self.tok() {
+            Tok::Quoted(s) => s.clone(),
+            Tok::Word(w) => {
+                let upper = w.to_ascii_uppercase();
+                if RESERVED.contains(&upper.as_str()) || UNSUPPORTED.contains(&upper.as_str()) {
+                    return None;
+                }
+                w.clone()
+            }
+            _ => return None,
+        };
+        self.advance();
+        Some(name)
+    }
+    fn ident(&mut self, what: &str) -> Res<String> {
+        match self.try_ident() {
+            Some(n) => Ok(n),
+            None => self.unexpected(what),
+        }
+    }
+    /// `[AS] name`.
+    fn alias(&mut self) -> Res<Option<String>> {
+        if self.word("AS") { self.ident("an alias").map(Some) } else { Ok(self.try_ident()) }
+    }
+
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        if self.depth >= MAX_DEPTH {
+            return too_large(self.pos(), format!("nested deeper than {MAX_DEPTH} levels"));
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
+    }
+
+    fn select(&mut self) -> Res<Select> {
+        self.need_word("SELECT")?;
+        let mut items = vec![self.item()?];
+        while self.sym(",") {
+            items.push(self.item()?);
+        }
+        if matches!(self.tok(), Tok::End | Tok::Sym(";" | ")")) {
+            return unsupported(self.pos(), "SELECT without FROM");
+        }
+        self.need_word("FROM")?;
+        let mut from = vec![self.source()?];
+        loop {
+            let pos = self.pos();
+            if self.sym(",") {
+                return unsupported(pos, "comma join; use JOIN ... ON");
+            }
+            if self.word("INNER") {
+                self.need_word("JOIN")?;
+            } else if !self.word("JOIN") {
+                break;
+            }
+            let mut s = self.source()?;
+            self.need_word("ON")?;
+            s.on = Some(self.expr()?);
+            from.push(s);
+        }
+        let filter = if self.word("WHERE") { Some(self.expr()?) } else { None };
+        let mut group = Vec::new();
+        if self.word("GROUP") {
+            self.need_word("BY")?;
+            group.push(self.expr()?);
+            while self.sym(",") {
+                group.push(self.expr()?);
+            }
+        }
+        let having = if self.word("HAVING") { Some(self.expr()?) } else { None };
+        let mut order = Vec::new();
+        if self.word("ORDER") {
+            self.need_word("BY")?;
+            order.push(self.order()?);
+            while self.sym(",") {
+                order.push(self.order()?);
+            }
+        }
+        let limit = if self.word("LIMIT") { Some(self.limit()?) } else { None };
+        Ok(Select { items, from, filter, group, having, order, limit })
+    }
+
+    fn item(&mut self) -> Res<Item> {
+        let pos = self.pos();
+        if self.sym("*") {
+            return Ok(Item::Star { table: None, pos });
+        }
+        if let [Tok::Word(t) | Tok::Quoted(t), Tok::Sym("."), Tok::Sym("*")] =
+            [0, 1, 2].map(|i| self.tokens.get(self.at + i).map_or(&Tok::End, |t| &t.tok))
+        {
+            let table = Some(t.clone());
+            self.at += 3;
+            return Ok(Item::Star { table, pos });
+        }
+        let ast = self.expr()?;
+        let end = self.tokens[self.at - 1].end;
+        let alias = self.alias()?;
+        let name = match (&alias, &ast.kind) {
+            (Some(a), _) => a.clone(),
+            (None, Kind::Column { name, .. }) => name.clone(),
+            // The expression as written.
+            _ => self.sql[pos..end].to_string(),
+        };
+        Ok(Item::Expr { ast, alias, name })
+    }
+
+    fn source(&mut self) -> Res<Source> {
+        let pos = self.pos();
+        let (input, default) = if self.sym("(") {
+            let s = self.nested(Self::select)?;
+            self.need_sym(")")?;
+            (Input::Subquery(s.into()), None)
+        } else {
+            let t = self.ident("a table name or subquery")?;
+            match self.tok() {
+                Tok::Sym(".") => return unsupported(pos, "schema-qualified table names"),
+                Tok::Sym("(") => return unsupported(pos, "table functions"),
+                _ => {}
+            }
+            (Input::Table(t.clone()), Some(t))
+        };
+        let name = self.alias()?.or(default);
+        if matches!(self.tok(), Tok::Sym("(")) {
+            return unsupported(self.pos(), "column aliases on a table");
+        }
+        Ok(Source { input, name, pos, on: None })
+    }
+
+    fn order(&mut self) -> Res<Order> {
+        let ast = self.expr()?;
+        let descending = self.word("DESC");
+        if !descending {
+            self.word("ASC");
+        }
+        let mut nulls_first = false;
+        if self.word("NULLS") {
+            nulls_first = self.word("FIRST");
+            if !nulls_first {
+                self.need_word("LAST")?;
+            }
+        }
+        Ok(Order { ast, descending, nulls_first })
+    }
+
+    fn limit(&mut self) -> Res<u64> {
+        let pos = self.pos();
+        let Tok::Number(n) = self.tok() else { return self.unexpected("an integer") };
+        let Ok(n) = n.parse::<i64>() else {
+            return syntax(pos, "LIMIT needs an integer in the i64 range");
+        };
+        self.advance();
+        Ok(n as u64)
+    }
+
+    fn node(&self, pos: usize, kind: Kind) -> Res<Ast> {
+        let children = kind.children();
+        let height = 1 + children.iter().map(|c| c.height).max().unwrap_or(0);
+        let nested_aggregate = children.iter().any(|c| c.has_aggregate);
+        let aggregate = matches!(kind, Kind::Aggregate(..));
+        if aggregate && nested_aggregate {
+            return semantic(pos, "aggregate inside an aggregate");
+        }
+        // Chains such as a + b + c grow the tree without recursion in the parser.
+        if height > MAX_DEPTH {
+            return too_large(pos, format!("expression nested deeper than {MAX_DEPTH} levels"));
+        }
+        Ok(Ast { has_aggregate: aggregate || nested_aggregate, kind, pos, height })
+    }
+
+    fn expr(&mut self) -> Res<Ast> {
+        self.nested(|p| {
+            let pos = p.pos();
+            let first = p.conjunction()?;
+            if !p.is_word("OR") {
+                return Ok(first);
+            }
+            let mut all = vec![first];
+            while p.word("OR") {
+                all.push(p.conjunction()?);
+            }
+            p.node(pos, Kind::Or(all))
+        })
+    }
+
+    fn conjunction(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        let first = self.negation()?;
+        if !self.is_word("AND") {
+            return Ok(first);
+        }
+        let mut all = vec![first];
+        while self.word("AND") {
+            all.push(self.negation()?);
+        }
+        self.node(pos, Kind::And(all))
+    }
+
+    fn negation(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        if self.word("NOT") {
+            let a = self.nested(Self::negation)?;
+            return self.node(pos, Kind::Not(a.into()));
+        }
+        let mut a = self.comparison()?;
+        while self.word("IS") {
+            let not = self.word("NOT");
+            if matches!(self.tok(), Tok::Word(w) if !w.eq_ignore_ascii_case("NULL")) {
+                return unsupported(pos, "IS other than IS [NOT] NULL");
+            }
+            self.need_word("NULL")?;
+            a = self.node(pos, Kind::IsNull(a.into()))?;
+            if not {
+                a = self.node(pos, Kind::Not(a.into()))?;
+            }
+        }
+        Ok(a)
+    }
+
+    fn comparison(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        let a = self.range()?;
+        let Some(op) = self.comparison_op() else { return Ok(a) };
+        let b = self.range()?;
+        let end = self.pos();
+        if self.comparison_op().is_some() {
+            return syntax(end, "chained comparison; use AND or parentheses");
+        }
+        self.node(pos, Kind::Compare(op, a.into(), b.into()))
+    }
+
+    fn comparison_op(&mut self) -> Option<CmpOp> {
+        let op = match self.tok() {
+            Tok::Sym("=") => CmpOp::Eq,
+            Tok::Sym("<>" | "!=") => CmpOp::Ne,
+            Tok::Sym("<") => CmpOp::Lt,
+            Tok::Sym("<=") => CmpOp::Le,
+            Tok::Sym(">") => CmpOp::Gt,
+            Tok::Sym(">=") => CmpOp::Ge,
+            _ => return None,
+        };
+        self.advance();
+        Some(op)
+    }
+
+    /// `x [NOT] BETWEEN a AND b` and `x [NOT] IN (...)`.
+    fn range(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        let x = self.sum()?;
+        let not = self.word("NOT");
+        let a = if self.word("BETWEEN") {
+            let low = self.sum()?;
+            self.need_word("AND")?;
+            let high = self.sum()?;
+            self.node(pos, Kind::Between([x, low, high].into()))?
+        } else if self.word("IN") {
+            self.need_sym("(")?;
+            let mut list = vec![self.list_item()?];
+            while self.sym(",") {
+                list.push(self.list_item()?);
+            }
+            self.need_sym(")")?;
+            self.node(pos, Kind::In(x.into(), list))?
+        } else if not {
+            return self.unexpected("BETWEEN or IN");
+        } else {
+            return Ok(x);
+        };
+        if not { self.node(pos, Kind::Not(a.into())) } else { Ok(a) }
+    }
+
+    fn list_item(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        if self.is_word("SELECT") {
+            return unsupported(pos, "IN with a subquery");
+        }
+        let a = self.sum()?;
+        if !matches!(a.kind, Kind::Literal(_)) {
+            return unsupported(pos, "IN with anything but literals");
+        }
+        Ok(a)
+    }
+
+    fn sum(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        let mut a = self.product()?;
+        loop {
+            let op = if self.sym("+") {
+                ArithOp::Add
+            } else if self.sym("-") {
+                ArithOp::Sub
+            } else {
+                return Ok(a);
+            };
+            let b = self.product()?;
+            a = self.node(pos, Kind::Arith(op, a.into(), b.into()))?;
+        }
+    }
+
+    fn product(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        let mut a = self.unary()?;
+        loop {
+            let op = if self.sym("*") {
+                ArithOp::Mul
+            } else if self.sym("/") {
+                ArithOp::Div
+            } else {
+                return Ok(a);
+            };
+            let b = self.unary()?;
+            a = self.node(pos, Kind::Arith(op, a.into(), b.into()))?;
+        }
+    }
+
+    fn unary(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        if self.sym("+") {
+            return match self.tok() {
+                Tok::Number(_) => self.number(pos, false),
+                _ => unsupported(pos, "unary plus before anything but a number"),
+            };
+        }
+        if self.sym("-") {
+            // The sign belongs to the literal, which makes i64::MIN expressible.
+            if matches!(self.tok(), Tok::Number(_)) {
+                return self.number(pos, true);
+            }
+            let a = self.nested(Self::unary)?;
+            return self.node(pos, Kind::Neg(a.into()));
+        }
+        self.primary()
+    }
+
+    fn number(&mut self, pos: usize, negative: bool) -> Res<Ast> {
+        let Tok::Number(n) = self.tok() else { return self.unexpected("a number") };
+        let text = if negative { format!("-{n}") } else { n.clone() };
+        let v = if n.bytes().all(|b| b.is_ascii_digit()) {
+            match text.parse() {
+                Ok(v) => Value::Int64(v),
+                Err(_) => return semantic(pos, "integer literal outside the i64 range"),
+            }
+        } else {
+            match text.parse::<f64>() {
+                Ok(v) if v.is_finite() => Value::Float64(v),
+                _ => return semantic(pos, "number outside the f64 range"),
+            }
+        };
+        self.advance();
+        self.node(pos, Kind::Literal(v))
+    }
+
+    fn primary(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        if matches!(self.tok(), Tok::Number(_)) {
+            return self.number(pos, false);
+        }
+        if let Tok::Str(s) = self.tok() {
+            let v = Value::Utf8(s.clone());
+            self.advance();
+            return self.node(pos, Kind::Literal(v));
+        }
+        if self.sym("(") {
+            if self.is_word("SELECT") {
+                return unsupported(pos, "subquery in an expression");
+            }
+            let a = self.expr()?;
+            self.need_sym(")")?;
+            return Ok(a);
+        }
+        for (w, v) in [("NULL", Value::Null), ("TRUE", Value::Bool(true)), ("FALSE", Value::Bool(false))] {
+            if self.word(w) {
+                return self.node(pos, Kind::Literal(v));
+            }
+        }
+        if self.word("CAST") {
+            self.need_sym("(")?;
+            let a = self.expr()?;
+            self.need_word("AS")?;
+            let ty = self.data_type()?;
+            self.need_sym(")")?;
+            return self.node(pos, Kind::Cast(a.into(), ty));
+        }
+        if matches!(self.tok(), Tok::Word(_)) && self.next_is(&Tok::Sym("(")) {
+            // Before `ident`, so that e.g. LEFT(x, 1) is reported as a function.
+            let Tok::Word(w) = self.tok().clone() else { unreachable!("matched above") };
+            if !RESERVED.contains(&w.to_ascii_uppercase().as_str()) {
+                self.at += 2;
+                return self.call(pos, &w);
+            }
+        }
+        let first = self.ident("an expression")?;
+        if matches!(self.tok(), Tok::Str(_)) {
+            return unsupported(pos, format!("prefixed or typed literal '{}'", clip(&first)));
+        }
+        let kind = if self.sym(".") {
+            let name = self.ident("a column name")?;
+            if matches!(self.tok(), Tok::Sym(".")) {
+                return unsupported(pos, "names with more than two parts");
+            }
+            Kind::Column { table: Some(first), name }
+        } else {
+            Kind::Column { table: None, name: first }
+        };
+        self.node(pos, kind)
+    }
+
+    /// After `name(`.
+    fn call(&mut self, pos: usize, name: &str) -> Res<Ast> {
+        let func = match name.to_ascii_lowercase().as_str() {
+            "avg" => Func::Avg,
+            n => match AggFunc::parse(n) {
+                Some(f) => Func::Plain(f),
+                None => return unsupported(pos, format!("function '{}'", clip(name))),
+            },
+        };
+        let arg = if self.sym("*") {
+            if func != Func::Plain(AggFunc::Count) {
+                return syntax(pos, format!("{}(*) is only valid for COUNT", clip(name)));
+            }
+            None
+        } else {
+            Some(self.expr()?.into())
+        };
+        self.need_sym(")")?;
+        if self.is_word("OVER") || self.is_word("FILTER") {
+            return self.unexpected("");
+        }
+        self.node(pos, Kind::Aggregate(func, arg))
+    }
+
+    fn data_type(&mut self) -> Res<DataType> {
+        let pos = self.pos();
+        let name = self.ident("a type name")?;
+        Ok(match name.to_ascii_uppercase().as_str() {
+            "DOUBLE" => {
+                self.word("PRECISION");
+                DataType::Float64
+            }
+            "BIGINT" => DataType::Int64,
+            "BOOLEAN" => DataType::Bool,
+            "VARCHAR" | "TEXT" => DataType::Utf8,
+            _ => return unsupported(pos, format!("type '{}'", clip(&name))),
+        })
+    }
+}
+
+/// Keeps error messages short whatever the input.
+pub fn clip(s: &str) -> String {
+    match s.char_indices().nth(60) {
+        Some((i, _)) => format!("{}...", &s[..i]),
+        None => s.to_string(),
+    }
+}
