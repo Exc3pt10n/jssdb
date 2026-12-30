@@ -60,7 +60,8 @@
 **Security**
 - While mapping a new block, a library below the JIT briefly has it empty, writable and
   executable; see [jit.md](jit.md).
-- The server listens on 127.0.0.1 only and has no authentication or encryption. With `--write`, every program and
+- The server listens on 127.0.0.1 only and has no authentication or encryption, also on the port for
+  [clients of PostgreSQL](postgres.md). With `--write`, every program and
   user on the machine can change and drop the tables.
 - The parsers are fuzzed by mutation in the test suite, not by a coverage-guided fuzzer.
 

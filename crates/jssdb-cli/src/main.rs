@@ -31,12 +31,14 @@ jssdb - JSSDB command line
   jssdb plan     QUERY TABLES             show the JQIR plan of a SQL query
   jssdb encode   PLAN OUT                 convert a text plan to binary JQIR
   jssdb schema   TABLES                   show schemas and their fingerprints
-  jssdb serve    TABLES [--write] [--port N] [--running N] [--short MS] [RUN]
+  jssdb serve    TABLES [--write] [--port N] [--postgres N] [--postgres N] [--running N] [--short MS] [RUN]
                                           answer queries on 127.0.0.1 until Enter, at most N
                                           at once (default 8), and beside them one that takes
                                           less than MS (default 100; 0: none);
                                           --write with --data: also statements that change
                                           rows and tables, from every program and user on this computer;
+                                          --postgres: also answer clients of PostgreSQL,
+                                          such as psql and drivers, on port N of 127.0.0.1;
                                           [--checkpoint MIB] folds the log into the table files
                                           when it has this size (default 64; 0: never)
   jssdb hardware                          show the detected hardware profile
@@ -106,6 +108,7 @@ struct Options {
     telemetry: Option<String>,
     learned: Option<String>,
     port: u16,
+    postgres: Option<u16>,
     write: bool,
     checkpoint: Option<u64>,
     rows: Option<usize>,
@@ -132,6 +135,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--telemetry" => o.telemetry = Some(value()?.clone()),
             "--learned" => o.learned = Some(value()?.clone()),
             "--port" => o.port = value()?.parse()?,
+            "--postgres" => o.postgres = Some(value()?.parse()?),
             "--rows" => o.rows = Some(value()?.parse()?),
             "--timeout" => o.timeout = Some(value()?.parse()?),
             "--memory" => o.memory = Some(value()?.parse()?),
@@ -580,7 +584,9 @@ fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
     }
     options.max_running = o.running.unwrap_or(options.max_running);
     options.short_query = o.short.map_or(options.short_query, Duration::from_millis);
+    options.limits = o.limits();
     let listener = TcpListener::bind(("127.0.0.1", o.port))?;
+    let postgres = o.postgres.map(|p| TcpListener::bind(("127.0.0.1", p))).transpose()?;
     let mut saver = None;
     let mut changed: jssdb_server::Listener = Box::new(|_, _, _| {});
     let v = o.threads.map_or(VectorOptions::default(), |t| VectorOptions::default().with_threads(t));
@@ -598,7 +604,7 @@ fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
         "vectorized" => vectorized(v, limits),
         b => return Err(format!("serve supports auto and vectorized, not '{b}'").into()),
     };
-    let server = match store {
+    let mut server = match store {
         None => jssdb_server::serve_with(listener, Arc::new(db), options, run)?,
         Some(store) => {
             eprintln!("every program and user on this computer can change the tables");
@@ -613,6 +619,9 @@ fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
         }
     };
     println!("listening on {}; press Enter to stop", server.local_addr());
+    if let Some(l) = postgres {
+        println!("clients of PostgreSQL: {}", server.serve_postgres(l)?);
+    }
     std::io::stdout().flush()?;
     std::io::stdin().read_line(&mut String::new())?;
     server.shutdown();

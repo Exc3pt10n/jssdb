@@ -180,6 +180,10 @@ impl Tables {
         }
     }
 
+    pub fn writable(&self) -> bool {
+        self.writer.is_some()
+    }
+
     /// The tables as they are now. Later writes do not change this version.
     pub fn snapshot(&self) -> Arc<Database> {
         self.current().db.clone()
