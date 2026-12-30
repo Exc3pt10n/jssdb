@@ -94,3 +94,38 @@ impl Unit {
         seconds * jssdb_types::time::MICROS_PER_SECOND
     }
 }
+
+/// Read a date and time as a PostgreSQL format such as `YYYY-MM-DD HH24:MI:SS.US` describes it, and write it as
+/// `YYYY-MM-DD HH:MM:SS.ffffff`. Every field has its full width, and everything between the fields is the same in both.
+pub fn parse_format(text: &str, format: &str) -> Result<String, String> {
+    const FIELDS: [(&str, usize); 8] =
+        [("YYYY", 4), ("MM", 2), ("DD", 2), ("HH24", 2), ("MI", 2), ("SS", 2), ("US", 6), ("MS", 3)];
+    let mut found: [Option<&str>; 8] = [None; 8];
+    let (mut t, mut f) = (text, format);
+    let wrong = || format!("'{}' in the format '{}'", crate::parser::clip(text), crate::parser::clip(format));
+    while let Some(c) = f.chars().next() {
+        let field = FIELDS.iter().position(|(name, _)| f.get(..name.len()).is_some_and(|p| p.eq_ignore_ascii_case(name)));
+        let Some(i) = field else {
+            if c.is_alphanumeric() {
+                return Err(format!("the format '{}'", crate::parser::clip(format)));
+            }
+            (t, f) = (t.strip_prefix(c).ok_or_else(wrong)?, &f[c.len_utf8()..]);
+            continue;
+        };
+        let (name, width) = FIELDS[i];
+        let digits = t.get(..width).filter(|d| d.bytes().all(|b| b.is_ascii_digit())).ok_or_else(wrong)?;
+        if found[i].replace(digits).is_some() {
+            return Err(format!("the format '{}'", crate::parser::clip(format)));
+        }
+        (t, f) = (&t[width..], &f[name.len()..]);
+    }
+    let [Some(y), month, day, hour, minute, second, micros, millis] = found else {
+        return Err(format!("the format '{}' without a year", crate::parser::clip(format)));
+    };
+    if !t.is_empty() || (micros.is_some() && millis.is_some()) {
+        return Err(wrong());
+    }
+    let (first, zero) = (|x: Option<&str>| x.unwrap_or("01").to_string(), |x: Option<&str>| x.unwrap_or("00").to_string());
+    let part = micros.or(millis).unwrap_or("0");
+    Ok(format!("{y}-{}-{} {}:{}:{}.{part}", first(month), first(day), zero(hour), zero(minute), zero(second)))
+}

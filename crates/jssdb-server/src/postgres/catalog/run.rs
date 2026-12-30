@@ -235,6 +235,10 @@ impl Run<'_> {
                 plan.order.iter().map(by).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
             });
         }
+        if !plan.first_of.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            rows.retain(|r| seen.insert(plan.first_of.iter().map(|c| key(&r[*c..=*c])).collect::<Vec<_>>()));
+        }
         let env = Env { outer, ..Env::default() };
         let count = |e: &Option<E>| match e.as_ref().map(|e| self.eval(e, &env)).transpose()? {
             Some(V::Int(n)) => usize::try_from(n).map(Some).map_err(|_| Problem::new("2201W", "LIMIT and OFFSET must not be negative")),
@@ -299,10 +303,14 @@ impl Run<'_> {
             let (rows, picked) = match (&fixed, &step.source) {
                 (Some(rows), _) if step.keys.is_empty() => (&**rows, None),
                 (Some(rows), _) => (&**rows, Some(index.get(&key(&wanted)).map_or(&[][..], |v| v))),
-                (None, Source::Set(name, args)) => {
-                    own = Rc::new(self.set(name, args, &env)?.into_iter().map(|v| match v {
-                        V::Array(r) if *name == "_pg_expandarray" => r.to_vec(),
-                        v => vec![v],
+                (None, Source::Set(name, args, ordinality)) => {
+                    own = Rc::new(self.set(name, args, &env)?.into_iter().zip(1..).map(|(v, n)| {
+                        let mut row = match v {
+                            V::Array(r) if *name == "_pg_expandarray" => r.to_vec(),
+                            v => vec![v],
+                        };
+                        row.extend(ordinality.then_some(V::Int(n)));
+                        row
                     }).collect::<Vec<_>>());
                     (&*own, None)
                 }
@@ -493,6 +501,8 @@ impl Run<'_> {
         let numbers = |from: i64, n: usize| (0..n as i64).map(move |i| V::Int(from + i));
         Ok(match (name, &args[..]) {
             ("unnest", [V::Array(a)]) => a.to_vec(),
+            // Rights are always the default ones, which the tables show as NULL.
+            ("aclexplode", _) => vec![],
             ("generate_subscripts", [V::Array(a), V::Int(first)]) => numbers(*first, a.len()).collect(),
             ("_pg_expandarray", [V::Array(a)]) => a.iter().cloned().zip(numbers(1, a.len())).map(|(x, n)| V::Array(Rc::new(vec![x, n]))).collect(),
             ("generate_series", [V::Int(from), V::Int(to), step @ ..]) => {
@@ -689,6 +699,28 @@ impl Run<'_> {
                 let V::Int(oid) = args[0] else { return Ok(V::Null) };
                 return Ok(text(show_type(oid, if let Some(V::Int(m)) = args.get(1) { *m } else { -1 })));
             }
+            // Names and values in turn.
+            "row_to_json" | "json_build_object" => {
+                let (colon, comma) = if name == "row_to_json" { (":", ",") } else { (" : ", ", ") };
+                let mut parts = vec![];
+                for i in (0..args.len()).step_by(2) {
+                    let Some(v) = args.get(i + 1) else { return fail("22023", "a name without a value for json_build_object") };
+                    if args[i] == V::Null {
+                        return fail("22004", "a name for json_build_object must not be NULL");
+                    }
+                    let value = match kind(types[i + 1]) {
+                        _ if *v == V::Null => "null".into(),
+                        Kind::Bool | Kind::Int | Kind::Float if types[i + 1] != OID && !is_reg(types[i + 1]) => shown(i + 1)?,
+                        Kind::Array | Kind::Record => return Err(Problem::unsupported(format!("arrays in {name}"))),
+                        _ if types[i + 1] == JSON => shown(i + 1)?,
+                        _ => json(&shown(i + 1)?),
+                    };
+                    parts.push(format!("{}{colon}{value}", json(&shown(i)?)));
+                }
+                let s = format!("{{{}}}", parts.join(comma));
+                self.charge(s.len())?;
+                return Ok(text(s));
+            }
             "array_cat" => {
                 return Ok(match (&args[0], &args[1]) {
                     (V::Null, v) | (v, V::Null) => v.clone(),
@@ -800,9 +832,7 @@ impl Run<'_> {
             ("current_schemas", [V::Bool(all)]) => V::Array(Rc::new(if *all { vec![text("pg_catalog"), text("public")] } else { vec![text("public")] })),
             ("current_setting", [V::Text(n), rest @ ..]) => match c.settings.get(&n.to_lowercase()) {
                 Ok((_, v)) => text(v),
-                Err(_) if rest == [V::Bool(true)] || &**n == "default_table_access_method" => {
-                    if rest.is_empty() { text("heap") } else { V::Null }
-                }
+                Err(_) if rest == [V::Bool(true)] => V::Null,
                 Err(p) => return Err(p),
             },
             ("set_config", [V::Text(n), V::Text(v), V::Bool(local)]) => {
@@ -818,6 +848,8 @@ impl Run<'_> {
                 };
                 V::Bool(p.split(',').any(possible))
             }
+            ("pg_tablespace_location", _) => text(""),
+            ("pg_is_wal_replay_paused", _) => V::Bool(false),
             ("has_function_privilege" | "pg_has_role", _) => V::Bool(true),
             ("pg_table_is_visible", [V::Int(oid)]) => tables::table_name(*oid, c).map_or(V::Null, |(s, _)| V::Bool(s != "information_schema")),
             ("pg_type_is_visible" | "pg_function_is_visible" | "pg_collation_is_visible", _) => V::Bool(true),
@@ -904,6 +936,22 @@ fn pretty(n: i64) -> String {
         half /= 1024;
     }
     unreachable!("TB is the last unit")
+}
+
+/// A text in JSON.
+fn json(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '\n' => out += "\\n",
+            '\t' => out += "\\t",
+            '\r' => out += "\\r",
+            c if c < ' ' => out += &format!("\\u{:04x}", c as u32),
+            c => out.push(c),
+        }
+    }
+    out + "\""
 }
 
 fn quote(name: &str) -> String {

@@ -3,7 +3,7 @@
 
 use super::types::*;
 use super::Context;
-use jssdb_types::Field;
+use jssdb_types::{Field, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -46,7 +46,8 @@ const INFORMATION_SCHEMA: i64 = 13_256;
 pub const NAMESPACES: [(i64, &str); 3] = [(PG_CATALOG, "pg_catalog"), (PUBLIC, "public"), (INFORMATION_SCHEMA, "information_schema")];
 /// The one role there is, whatever the client calls itself.
 pub const OWNER: i64 = 10;
-const DATABASE: i64 = 5;
+/// Not below `FIRST_NUMBER`, because pgAdmin hides databases of PostgreSQL itself.
+const DATABASE: i64 = 16_384;
 const HEAP: i64 = 2;
 const DEFAULT_COLLATION: i64 = 100;
 /// Numbers below are PostgreSQL's own.
@@ -128,6 +129,7 @@ pub fn rows(def: &'static Definition, c: &Context) -> Vec<Row> {
     let (user, database) = (text(c.user), text(c.database));
     // Tables of users with their numbers.
     let tables = || c.db.tables().map(|(name, t)| (name, c.tables[name], t));
+    let pid = || c.constants.iter().find(|(n, _)| *n == "pg_backend_pid").map_or(V::Null, |(_, v)| if let Value::Int64(i) = v { V::Int(*i) } else { V::Null });
     if def.schema == "information_schema" {
         match def.name {
             "information_schema_catalog_name" => r.add([("catalog_name", database)]),
@@ -289,6 +291,21 @@ pub fn rows(def: &'static Definition, c: &Context) -> Vec<Row> {
         "pg_views" => {
             for d in DEFINITIONS.iter().filter(|d| d.kind == "v") {
                 r.add([("schemaname", text(d.schema)), ("viewname", text(d.name)), ("viewowner", user.clone())]);
+            }
+        }
+        // Only what is known for sure: this connection.
+        "pg_stat_gssapi" => r.add([("pid", pid()), ("gss_authenticated", V::Bool(false)), ("encrypted", V::Bool(false))]),
+        "pg_stat_ssl" => r.add([("pid", pid()), ("ssl", V::Bool(false))]),
+        "pg_stat_activity" => {
+            r.add([
+                ("datid", V::Int(DATABASE)), ("datname", database), ("pid", pid()), ("usesysid", V::Int(OWNER)), ("usename", user),
+                ("application_name", text(c.settings.get("application_name").map_or(String::new(), |(_, v)| v.to_string()))),
+                ("state", text("active")), ("backend_type", text("client backend")),
+            ]);
+        }
+        "pg_stat_all_tables" | "pg_stat_user_tables" => {
+            for (name, oid, t) in tables() {
+                r.add([("relid", V::Int(oid)), ("schemaname", text("public")), ("relname", text(name)), ("n_live_tup", int(t.rows()))]);
             }
         }
         "pg_settings" => {

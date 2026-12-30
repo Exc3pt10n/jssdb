@@ -393,6 +393,15 @@ impl<'a> Eval<'_, 'a> {
                 }
                 _ => k::pack(n, |i| get_bit(self.sel, i) && l.matches(a.text(i))).into(),
             }),
+            TextFn::Lower | TextFn::Upper => {
+                let change = if *f == TextFn::Lower { jssdb_jqir::lower } else { jssdb_jqir::upper };
+                let one = |i| match a.shared(i) {
+                    _ if !get_bit(self.sel, i) => "".into(),
+                    Cow::Borrowed(s) => change(s),
+                    Cow::Owned(s) => change(&s).into_owned().into(),
+                };
+                Data::Str((0..n).map(one).collect())
+            }
             TextFn::Substring { skip, take } => {
                 let one = |i| match a.shared(i) {
                     _ if !get_bit(self.sel, i) => "".into(),

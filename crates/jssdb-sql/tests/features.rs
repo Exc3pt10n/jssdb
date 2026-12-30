@@ -95,6 +95,14 @@ fn text_functions() {
 }
 
 #[test]
+fn upper_and_lower_case() {
+    let one = |e: &str| rows(&format!("SELECT {e} FROM e WHERE d = '1969-12-31'")).remove(0);
+    assert_eq!(one("lower('SÜß'), Upper('süß'), lower(CAST(NULL AS TEXT))"), "süß SÜß NULL");
+    assert_eq!(one("1 = 1 IS TRUE, 1 = 2 IS NOT TRUE, 1 = 2 IS FALSE, (1 = NULL) IS TRUE, (1 = NULL) IS NOT FALSE"), "true true true false true");
+    assert_eq!(one("'KÄFFEE' ILIKE '%ä_f%', 'a' NOT ILIKE 'B', 'abc' ILIKE 'ab', 'AB' LIKE 'ab'"), "true true false false");
+}
+
+#[test]
 fn dates_and_timestamps() {
     assert_eq!(rows("SELECT * FROM e WHERE d >= '2013-07-01'"), ["2013-07-01 2013-07-01 10:59:59.5", "2013-07-02 NULL"]);
     assert_eq!(rows("SELECT min(d), max(ts), count(DISTINCT d) FROM e"), ["1969-12-31 2013-07-01 10:59:59.5 3"]);
@@ -102,6 +110,12 @@ fn dates_and_timestamps() {
     // Rounded down, also before 1970.
     assert_eq!(one("date_trunc('hour', ts), extract(minute FROM ts), extract(hour FROM ts)"), "1969-12-31 23:00:00 30 23");
     assert_eq!(one("CAST(ts AS DATE), CAST(d AS TIMESTAMP), date_trunc('day', d)"), "1969-12-31 1969-12-31 00:00:00 1969-12-31 00:00:00");
+    assert_eq!(one("date_trunc('week', ts), date_trunc('MONTH', d), date_trunc('quarter', ts), date_trunc('year', d)"),
+        "1969-12-29 00:00:00 1969-12-01 00:00:00 1969-10-01 00:00:00 1969-01-01 00:00:00");
+    assert_eq!(one("date_trunc('quarter', DATE '2024-06-30'), date_trunc('year', TIMESTAMP '2024-12-31 23:59:59'), date_trunc('week', CAST(NULL AS DATE))"),
+        "2024-04-01 00:00:00 2024-01-01 00:00:00 NULL");
+    assert_eq!(one("to_timestamp('2025-02-01 13:04:05.000600', 'YYYY-MM-DD HH24:MI:SS.US'), to_timestamp('01.02.2025', 'DD.MM.YYYY'), to_date('2025-02-01', 'yyyy-mm-dd')"),
+        "2025-02-01 13:04:05.0006 2025-02-01 00:00:00 2025-02-01");
     assert_eq!(one("d + 1, 2 + d, d - 1, d - DATE '1969-12-01'"), "1970-01-01 1970-01-02 1969-12-30 30");
     assert_eq!(one("CASE WHEN d IS NULL THEN d ELSE '2020-02-29' END"), "2020-02-29");
     assert_eq!(one("d < CAST(NULL AS VARCHAR), extract(hour FROM NULL)"), "NULL NULL");

@@ -14,6 +14,8 @@ const MAX_REGEX_BYTES: usize = 1 << 20;
 pub enum TextFn {
     /// Length in bytes of UTF-8.
     ByteLength,
+    Lower,
+    Upper,
     Like(Arc<Like>),
     Replace(Arc<Replace>),
     /// At most `take` characters after the first `skip`.
@@ -31,7 +33,7 @@ impl TextFn {
         match self {
             TextFn::ByteLength => DataType::Int64,
             TextFn::Like(_) => DataType::Bool,
-            TextFn::Replace(_) | TextFn::Substring { .. } => DataType::Utf8,
+            TextFn::Lower | TextFn::Upper | TextFn::Replace(_) | TextFn::Substring { .. } => DataType::Utf8,
         }
     }
     /// The result for one value, NULL included.
@@ -39,10 +41,36 @@ impl TextFn {
         let Value::Utf8(s) = v else { return Value::Null };
         match self {
             TextFn::ByteLength => Value::Int64(s.len() as i64),
+            TextFn::Lower => Value::Utf8(lower(s).into_owned()),
+            TextFn::Upper => Value::Utf8(upper(s).into_owned()),
             TextFn::Like(l) => Value::Bool(l.matches(s)),
             TextFn::Replace(r) => Value::Utf8(r.replace(s, &mut r.slots()).into_owned()),
             TextFn::Substring { skip, take } => Value::Utf8(substring(s, *skip, *take).into()),
         }
+    }
+}
+
+/// Every character in lower case, one by one. Those whose lower case is several characters stay, as in PostgreSQL,
+/// so the number of characters never changes.
+pub fn lower(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        return if s.bytes().any(|b| b.is_ascii_uppercase()) { s.to_ascii_lowercase().into() } else { s.into() };
+    }
+    s.chars().map(|c| single(c, c.to_lowercase())).collect::<String>().into()
+}
+
+/// Like `lower`, so `ß` stays `ß`.
+pub fn upper(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        return if s.bytes().any(|b| b.is_ascii_lowercase()) { s.to_ascii_uppercase().into() } else { s.into() };
+    }
+    s.chars().map(|c| single(c, c.to_uppercase())).collect::<String>().into()
+}
+
+fn single(c: char, mut changed: impl Iterator<Item = char>) -> char {
+    match (changed.next(), changed.next()) {
+        (Some(one), None) => one,
+        _ => c,
     }
 }
 
@@ -262,6 +290,13 @@ mod tests {
                     assert_eq!(substring(s, skip, take), want, "{s} {skip} {take}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn cases() {
+        for (s, low, up) in [("aB1", "ab1", "AB1"), ("Süß", "süß", "SÜß"), ("ΟΔΟΣ", "οδοσ", "ΟΔΟΣ"), ("İ", "İ", "İ"), ("", "", "")] {
+            assert_eq!((&*lower(s), &*upper(s)), (low, up));
         }
     }
 
