@@ -6,7 +6,9 @@
 - There are no right or full outer joins. The [SQL subset](sql.md) is limited accordingly.
 - `DELETE` and `UPDATE` change one table each and cannot look at others. Each statement
   [rewrites the table in memory](storage-design.md#removing-rows), about 0.1 s for 10M rows of four columns, and logs updated
-  rows with all their columns. They suit occasional corrections, not many small changes. There is no `INSERT`, only appending.
+  rows with all their columns. They suit occasional corrections, not many small changes.
+- `INSERT` holds all new rows in memory as single values before it stores them. For much data, `append` with a CSV file
+  is the better way.
 
 **Durability**
 - Not ACID, and no ACID property is claimed: there are no transactions across operations or

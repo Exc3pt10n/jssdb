@@ -1,6 +1,6 @@
 # SQL frontend
 
-`jssdb-sql` translates one `SELECT` statement into a JQIR plan. [`DELETE` and `UPDATE`](#delete-and-update) use one, too. The plan goes through the
+`jssdb-sql` translates one `SELECT` statement into a JQIR plan. [`INSERT`](#insert), and [`DELETE` and `UPDATE`](#delete-and-update), use plans, too. The plan goes through the
 same validator and backends as any other; no executor knows about SQL. The lexer and
 the recursive-descent parser are written by hand and have no dependencies.
 
@@ -51,6 +51,29 @@ LIMIT n [OFFSET m]
 Everything else is an error. Notably missing: `RIGHT` and `FULL JOIN`,
 `DISTINCT ON`, `INTERSECT`, `EXCEPT`, `WITH RECURSIVE`, window functions, other scalar
 functions, subqueries in `SELECT`, `GROUP BY`, `ORDER BY` and `ON`, and `SELECT` without `FROM`.
+
+## INSERT
+
+```
+INSERT INTO table [(column, ...)] VALUES (expr, ...), ...
+INSERT INTO table [(column, ...)] SELECT ...
+```
+
+`jssdb sql "INSERT INTO t ..." --data DIR` adds rows to a stored table, all or none, also if the machine crashes: they
+are one [append](storage-design.md) to the log. The server and tables from `--table` can only be read.
+
+- Columns that are not named become NULL. If one cannot be NULL, that is an error.
+- A value is converted as by `CAST` to the type of its column. What `CAST` refuses, such as f64 to i64 or a decimal with
+  more places than the column has, is an error; DuckDB rounds. In `VALUES`, a literal such as `0.5` or
+  `'2020-02-29'` fits a decimal or a date. In a `SELECT` it is an f64 or a text, so write `DATE '2020-02-29'`.
+- The query is any that is described above, also with `WITH` and `UNION`. It may read the table itself and sees its old rows.
+- Rows are stored in the order of `ORDER BY`, if there is one. Sorting by a column that is often filtered makes that
+  filter [faster](storage-design.md).
+- If anything fails, such as a division by zero, nothing is added.
+- Not possible: `DEFAULT`, `RETURNING`, `ON CONFLICT`, and subqueries in `VALUES`.
+
+Programs call `compile_statement`, let `Insert::prepare` compute the rows and pass them to `Store::append`. The memory
+limit holds for the query, but the rows are not counted once it has returned them.
 
 ## DELETE and UPDATE
 

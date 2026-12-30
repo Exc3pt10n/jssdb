@@ -1,14 +1,16 @@
-//! A limited SQL frontend for SELECT, DELETE and UPDATE. It translates text into a JQIR
+//! A limited SQL frontend for SELECT, INSERT, DELETE and UPDATE. It translates text into a JQIR
 //! plan, which must still pass `jssdb_jqir::validate`. The supported subset is in `docs/sql.md`.
 #![forbid(unsafe_code)]
 
 mod change;
 mod compile;
+mod insert;
 mod lexer;
 mod parser;
 mod types;
 
 pub use change::{Change, Replacement};
+pub use insert::Insert;
 
 use jssdb_jqir::{Catalog, Plan};
 use jssdb_types::{Meaning, Schema, Value};
@@ -91,20 +93,21 @@ impl Query {
 pub enum Statement {
     Query(Query),
     Change(Change),
+    Insert(Insert),
 }
 
 /// Translate one SELECT statement. Names are resolved against `catalog`.
 pub fn compile(sql: &str, catalog: &dyn Catalog) -> Result<Query, SqlError> {
     match compile_statement(sql, catalog)? {
         Statement::Query(q) => Ok(q),
-        Statement::Change(_) => {
-            let message = "DELETE and UPDATE, since tables can only be read here".into();
+        Statement::Change(_) | Statement::Insert(_) => {
+            let message = "INSERT, DELETE and UPDATE, since tables can only be read here".into();
             Err(SqlError::new(sql, 0, ErrorKind::Unsupported, message))
         }
     }
 }
 
-/// Translate one SELECT, DELETE or UPDATE statement.
+/// Translate one SELECT, INSERT, DELETE or UPDATE statement.
 pub fn compile_statement(sql: &str, catalog: &dyn Catalog) -> Result<Statement, SqlError> {
     let fail = |(offset, kind, message)| SqlError::new(sql, offset, kind, message);
     if sql.len() > MAX_SQL_BYTES {
@@ -114,6 +117,7 @@ pub fn compile_statement(sql: &str, catalog: &dyn Catalog) -> Result<Statement, 
     let done = statement.and_then(|s| match s {
         parser::Statement::Select(s) => compile::compile(&s, catalog).map(Statement::Query),
         parser::Statement::Edit(e) => change::compile_change(sql, e, catalog).map(Statement::Change),
+        parser::Statement::Insert(i) => insert::compile_insert(i, catalog).map(Statement::Insert),
     });
     done.map_err(fail)
 }
