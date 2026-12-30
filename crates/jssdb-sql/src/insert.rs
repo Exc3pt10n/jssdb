@@ -1,0 +1,136 @@
+//! `INSERT`. The new rows are computed completely before any of them is stored, so the query may
+//! read the table itself.
+
+use crate::change::One;
+use crate::compile::{compile_rows, compile_values};
+use crate::parser::{self, InsertFrom, clip};
+use crate::types::Type;
+use crate::{Res, semantic};
+use jssdb_jqir::{Catalog, Expr, Node, Plan, ValidatedPlan, build, validate};
+use jssdb_storage::{Database, Table};
+use jssdb_types::{DataType, Error, Field, Schema, Value};
+
+/// Values computed by one plan: at most this many, and nodes of about this number.
+const PLAN_VALUES: usize = 256;
+const PLAN_NODES: usize = 4096;
+/// Name of the table with one row from which values are computed.
+const ONE: &str = "one";
+
+/// A compiled `INSERT`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Insert {
+    pub table: String,
+    schema: Schema,
+    /// The columns that get a value. The others become NULL.
+    columns: Vec<usize>,
+    from: From,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum From {
+    /// Yields `columns` and possibly more columns behind them.
+    Query(Plan),
+    /// Rows of `columns`. Each plan yields one row, with the values for these rows and columns.
+    Values(Vec<Vec<Value>>, Vec<(Plan, Vec<(usize, usize)>)>),
+}
+
+fn one_row() -> Vec<Field> {
+    vec![Field::new("x", DataType::Int64, false)]
+}
+
+pub(crate) fn compile_insert(insert: parser::Insert, catalog: &dyn Catalog) -> Res<Insert> {
+    let parser::Insert { table, pos, columns: names, from } = insert;
+    let Some(schema) = catalog.table_schema(&table) else {
+        return semantic(pos, format!("unknown table '{}'", clip(&table)));
+    };
+    let mut columns = Vec::new();
+    for (at, name) in names.iter().flatten() {
+        match schema.index_of(name) {
+            None => return semantic(*at, format!("unknown column '{}'", clip(name))),
+            Some(i) if columns.contains(&i) => return semantic(*at, format!("column '{}' is named twice", clip(name))),
+            Some(i) => columns.push(i),
+        }
+    }
+    if names.is_none() {
+        columns = (0..schema.fields.len()).collect();
+    }
+    if let Some((_, f)) = schema.fields.iter().enumerate().find(|(i, f)| !f.nullable && !columns.contains(i)) {
+        return semantic(pos, format!("column '{}' needs a value, since it cannot be NULL", clip(&f.name)));
+    }
+    let types: Vec<_> = columns.iter().map(|i| Type::of(schema.fields[*i].ty, schema.fields[*i].meaning)).collect();
+    let from = match from {
+        InsertFrom::Select(at, s) => From::Query(compile_rows(at, &s, &types, catalog)?),
+        InsertFrom::Values(rows) => values(compile_values(&rows, &types, catalog)?),
+    };
+    Ok(Insert { table, schema: schema.clone(), columns, from })
+}
+
+/// Take literals as they are and collect everything else in plans.
+fn values(rows: Vec<Vec<(Expr, usize)>>) -> From {
+    let mut plans = Vec::new();
+    let (mut exprs, mut places, mut nodes) = (Vec::new(), Vec::new(), 0);
+    let catalog = One(ONE, Schema::new(one_row()));
+    let plan = |exprs: Vec<Expr>| {
+        let exprs = exprs.into_iter().enumerate().map(|(i, e)| (format!("v{i}"), e)).collect();
+        Node::Project { exprs, input: build::scan(ONE, &[0]).into() }.into_plan(&catalog)
+    };
+    let mut known = Vec::with_capacity(rows.len());
+    for (r, row) in rows.into_iter().enumerate() {
+        let mut values = Vec::with_capacity(row.len());
+        for (c, (e, size)) in row.into_iter().enumerate() {
+            values.push(match e {
+                Expr::Literal(_, v) => v,
+                e => {
+                    if !exprs.is_empty() && (exprs.len() == PLAN_VALUES || nodes + size > PLAN_NODES) {
+                        plans.push((plan(std::mem::take(&mut exprs)), std::mem::take(&mut places)));
+                        nodes = 0;
+                    }
+                    exprs.push(e);
+                    places.push((r, c));
+                    nodes += size;
+                    Value::Null
+                }
+            });
+        }
+        known.push(values);
+    }
+    if !exprs.is_empty() {
+        plans.push((plan(exprs), places));
+    }
+    From::Values(known, plans)
+}
+
+impl Insert {
+    /// Compute the rows to add, with all columns of the table. `run` executes a plan on a
+    /// database and returns the rows of the result. Fails if a row breaks a rule of the
+    /// table, such as NOT NULL.
+    pub fn prepare<E: std::convert::From<Error>>(
+        &self,
+        db: &Database,
+        mut run: impl FnMut(&ValidatedPlan, &Database) -> Result<Vec<Vec<Value>>, E>,
+    ) -> Result<Table, E> {
+        let schema = db.table_schema(&self.table).filter(|s| **s == self.schema);
+        let schema = schema.ok_or_else(|| Error::Validation(format!("table '{}' is gone or was changed", self.table)))?;
+        let rows = match &self.from {
+            From::Query(plan) => run(&validate(plan.clone(), db)?, db)?,
+            From::Values(rows, plans) => {
+                let mut rows = rows.clone();
+                let mut one = Database::default();
+                one.insert(ONE, Table::from_rows(one_row(), &[vec![Value::Int64(0)]])?);
+                for (plan, places) in plans {
+                    let values = run(&validate(plan.clone(), &one)?, &one)?.pop().unwrap_or_default();
+                    places.iter().zip(values).for_each(|((r, c), v)| rows[*r][*c] = v);
+                }
+                rows
+            }
+        };
+        let width = schema.fields.len();
+        let whole = |row: Vec<Value>| {
+            let mut out = vec![Value::Null; width];
+            self.columns.iter().zip(row).for_each(|(c, v)| out[*c] = v);
+            out
+        };
+        let rows: Vec<_> = rows.into_iter().map(whole).collect();
+        Ok(Table::from_rows(schema.fields.clone(), &rows)?)
+    }
+}

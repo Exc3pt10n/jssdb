@@ -1,6 +1,6 @@
 use crate::parser::{Ast, Func, Input, Item, Kind, Order, Select, Source, clip, for_each_column};
 use crate::{Query, Res, semantic, too_large, unsupported};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, JoinKind, MAX_NODES, Node, SortKey, build};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, JoinKind, MAX_NODES, Node, Plan, SortKey, build};
 use crate::types::{Type, Unit};
 use jssdb_types::{Value, decimal, time};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -17,6 +17,63 @@ pub fn compile(select: &Select, catalog: &dyn Catalog) -> Res<Query> {
     let r = c.select(select, None)?;
     let meanings = r.columns.iter().map(|(_, t)| t.meaning()).collect();
     Ok(Query { plan: r.node.into_plan(catalog), hidden: r.hidden, meanings })
+}
+
+/// A query whose first columns have the given types, for a table that gets its rows. Its order stays.
+pub fn compile_rows(at: usize, select: &Select, types: &[Type], catalog: &dyn Catalog) -> Res<Plan> {
+    let mut c = Compiler { catalog, work: 0, values: HashMap::new() };
+    let r = c.part(select, None, true)?;
+    let n = r.columns.len();
+    if n != types.len() {
+        return semantic(at, format!("{} columns need a value, but the query has {n}", types.len()));
+    }
+    let mut exprs = Vec::new();
+    for (i, to) in types.iter().enumerate() {
+        let ty = (!r.untyped.contains(&i)).then_some(r.columns[i].1);
+        exprs.push(c.cast(at, Bound { expr: build::col(i), ty, fallible: false, size: 1 }, *to)?.expr);
+    }
+    if exprs.iter().enumerate().all(|(i, e)| *e == build::col(i)) {
+        return Ok(r.node.into_plan(catalog));
+    }
+    // A projection has no order, so the old columns stay to sort by them again.
+    let keys = match &r.node {
+        Node::Sort { keys, .. } => Some(keys.clone()),
+        Node::Limit { input, .. } => match &**input {
+            Node::Sort { keys, .. } => Some(keys.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    if keys.is_some() {
+        exprs.extend((0..n + r.hidden).map(build::col));
+    }
+    let exprs = exprs.into_iter().enumerate().map(|(i, e)| (format!("c{i}"), e)).collect();
+    let mut node = Node::Project { exprs, input: r.node.into() };
+    if let Some(mut keys) = keys {
+        keys.iter_mut().for_each(|k| k.column += n);
+        node = node.sort(keys);
+    }
+    Ok(node.into_plan(catalog))
+}
+
+/// Constant expressions of the given types, each with its size.
+pub fn compile_values(rows: &[(usize, Vec<Ast>)], types: &[Type], catalog: &dyn Catalog) -> Res<Vec<Vec<(Expr, usize)>>> {
+    let mut c = Compiler { catalog, work: 0, values: HashMap::new() };
+    let scope = Scope { tables: vec![], columns: vec![], parent: None };
+    let mut out = Vec::new();
+    for (at, row) in rows {
+        if row.len() != types.len() {
+            return semantic(*at, format!("{} columns need a value, but there are {}", types.len(), row.len()));
+        }
+        let mut values = Vec::new();
+        for (a, to) in row.iter().zip(types) {
+            let b = c.bind(a, &mut Context::Rows { scope: &scope, tables: 0, clause: "VALUES" })?;
+            let b = c.cast(a.pos, b, *to)?;
+            values.push((b.expr, b.size));
+        }
+        out.push(values);
+    }
+    Ok(out)
 }
 
 /// A compiled SELECT. The node's columns are `columns`, then `hidden` more.
@@ -1361,26 +1418,7 @@ impl Compiler<'_> {
             }
             Kind::Cast(x, to) => {
                 let x = self.bind(x, ctx)?;
-                match (x.ty, *to) {
-                    (None, to) => new(to, null(to), &[]),
-                    (Some(from), to) if from == to => x,
-                    (Some(Type::Int64 | Type::Decimal(_)), Type::Float64) => to_f64(x),
-                    (Some(from), Type::Decimal(to)) => match (rescaled(&x, to), from) {
-                        (Some(x), _) => x,
-                        (None, Type::Int64) => rescale(pos, x, 0, to)?,
-                        (None, Type::Decimal(from)) if from < to => rescale(pos, x, from, to)?,
-                        _ => return unsupported(pos, format!("this CAST from {from} to {}", Type::Decimal(to))),
-                    },
-                    (Some(Type::Utf8), Type::Date | Type::Timestamp) if matches!(x.expr, Expr::Literal(..)) => {
-                        parse_time(pos, x, *to)?
-                    }
-                    (Some(Type::Date), Type::Timestamp) => to_timestamp(pos, x)?,
-                    (Some(Type::Timestamp), Type::Date) => {
-                        self.copies(pos, &x, 3)?;
-                        Bound { ty: Some(Type::Date), ..whole_units(pos, x, Unit::Day)? }
-                    }
-                    (Some(from), to) => return unsupported(pos, format!("CAST from {from} to {to}")),
-                }
+                self.cast(pos, x, *to)?
             }
             Kind::Case(operand, whens, other) => self.case(pos, operand.as_deref(), whens, other.as_deref(), ctx)?,
             Kind::Text(f, x) => {
@@ -1438,6 +1476,29 @@ impl Compiler<'_> {
                 return unsupported(pos, "EXISTS or IN with a subquery anywhere but as a whole part of WHERE, joined by AND");
             }
             Kind::Aggregate(func, arg) => self.aggregate(pos, *func, arg.as_deref(), ctx)?,
+        })
+    }
+
+    fn cast(&mut self, pos: usize, x: Bound, to: Type) -> Res<Bound> {
+        Ok(match (x.ty, to) {
+            (None, to) => Bound { expr: null(to), ty: Some(to), fallible: false, size: 1 },
+            (Some(from), to) if from == to => x,
+            (Some(Type::Int64 | Type::Decimal(_)), Type::Float64) => to_f64(x),
+            (Some(from), Type::Decimal(to)) => match (rescaled(&x, to), from) {
+                (Some(x), _) => x,
+                (None, Type::Int64) => rescale(pos, x, 0, to)?,
+                (None, Type::Decimal(from)) if from < to => rescale(pos, x, from, to)?,
+                _ => return unsupported(pos, format!("this CAST from {from} to {}", Type::Decimal(to))),
+            },
+            (Some(Type::Utf8), Type::Date | Type::Timestamp) if matches!(x.expr, Expr::Literal(..)) => {
+                parse_time(pos, x, to)?
+            }
+            (Some(Type::Date), Type::Timestamp) => to_timestamp(pos, x)?,
+            (Some(Type::Timestamp), Type::Date) => {
+                self.copies(pos, &x, 3)?;
+                Bound { ty: Some(Type::Date), ..whole_units(pos, x, Unit::Day)? }
+            }
+            (Some(from), to) => return unsupported(pos, format!("CAST from {from} to {to}")),
         })
     }
 

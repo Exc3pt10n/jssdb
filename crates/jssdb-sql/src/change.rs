@@ -43,7 +43,8 @@ impl Replacement {
     }
 }
 
-struct One<'a>(&'a str, Schema);
+/// A catalog with one table.
+pub(crate) struct One<'a>(pub &'a str, pub Schema);
 
 impl Catalog for One<'_> {
     fn table_schema(&self, name: &str) -> Option<&Schema> {

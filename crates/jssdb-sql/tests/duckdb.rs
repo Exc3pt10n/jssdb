@@ -501,11 +501,87 @@ impl Gen<'_> {
     }
 }
 
+impl Gen<'_> {
+    /// An INSERT into `t`.
+    fn insert(&mut self) -> String {
+        let mut names = vec!["id", "k", "n", "x", "g", "b", "d", "p", "ts"];
+        let all = self.r.below(3) == 0;
+        if !all {
+            for i in 0..names.len() {
+                let j = self.r.below(names.len());
+                names.swap(i, j);
+            }
+            names.truncate(1 + self.r.below(names.len()));
+        }
+        let list = if all { String::new() } else { format!(" ({})", names.join(", ")) };
+        if self.r.below(2) == 0 {
+            let rows: Vec<_> = (0..1 + self.r.below(5))
+                .map(|_| format!("({})", names.iter().map(|c| self.constant(c)).collect::<Vec<_>>().join(", ")))
+                .collect();
+            return format!("INSERT INTO t{list} VALUES {}", rows.join(", "));
+        }
+        let mut parts = Vec::new();
+        for part in 0..1 + self.r.below(4) / 3 {
+            self.tables = vec![self.r.pick(&["t", "u"])];
+            let items: Vec<_> = names
+                .iter()
+                .map(|c| match (*c, self.r.below(6)) {
+                    // In a UNION, some part must decide the type.
+                    (_, 0) if part == 0 && self.r.below(4) > 0 => format!("CAST(NULL AS {})", match *c {
+                        "x" => "DOUBLE",
+                        "g" => "VARCHAR",
+                        "b" => "BOOLEAN",
+                        "d" | "ts" => "DATE",
+                        _ => "BIGINT",
+                    }),
+                    (_, 0) if part > 0 => "NULL".into(),
+                    ("id" | "k" | "n", _) => self.int(1),
+                    ("x", 1) => self.int(1),
+                    ("x", 2) => self.decimal(1),
+                    ("x", _) => self.float(1),
+                    ("g", _) => self.text(),
+                    ("b", _) => self.bool(1),
+                    ("d" | "ts", 1 | 2) => self.timestamp(),
+                    ("d" | "ts", _) => self.date(),
+                    (_, 1 | 2) => self.col(&["k", "n"]),
+                    _ => self.col(&["p"]),
+                })
+                .collect();
+            let (from, filter) = (self.tables[0], self.bool(1));
+            parts.push(format!("SELECT {} FROM {from} WHERE {filter}", items.join(", ")));
+        }
+        let order: Vec<_> = (1..=names.len()).map(|i| i.to_string()).collect();
+        let tail = if self.r.below(3) == 0 { format!(" ORDER BY {} LIMIT 7", order.join(", ")) } else { String::new() };
+        format!("INSERT INTO t{list} {}{tail}", parts.join(self.r.pick(&[" UNION ", " UNION ALL "])))
+    }
+
+    fn constant(&mut self, column: &str) -> String {
+        let any: &[&str] = match column {
+            "id" | "k" | "n" => &["NULL", "0", "-7", "3 * (4 - 1)", "9223372036854775807", "strlen('ab')", "CASE WHEN 1 < 2 THEN 5 END"],
+            "x" => &["NULL", "1", "-2.5e0", "1e0 / 4", "0.5", "CAST(3 AS DOUBLE)"],
+            "g" => &["NULL", "''", "'it''s'", "'\u{e4}, b'", "substring('abc', 2, 1)"],
+            "b" => &["NULL", "TRUE", "1 > 2", "NOT 'a' LIKE 'b%'", "NULL IS NULL"],
+            "d" => &["NULL", "'2020-02-29'", "DATE '1969-12-31' + 3", "TIMESTAMP '2001-02-03 04:05:06'"],
+            "p" => &["NULL", "1", "0.25", "-1.5", "'2.75'", "0.05 + 1", "CAST(3 AS DECIMAL(9,1)) * 2"],
+            _ => &["NULL", "'2020-02-29 23:59:59.5'", "DATE '1969-12-31'", "'1999-01-01'"],
+        };
+        self.r.pick(any).into()
+    }
+}
+
 #[test]
 fn random_changes() {
-    let mut r = Rng(0xC4A9_6E55);
+    compare_changes(0xC4A9_6E55, |g| g.change());
+}
+#[test]
+fn random_inserts() {
+    compare_changes(0x1A5E_27D3, |g| g.insert());
+}
+
+fn compare_changes(seed: u64, change: fn(&mut Gen) -> String) {
+    let mut r = Rng(seed);
     let (db, script) = setup(&mut r);
-    let changes: Vec<_> = (0..1000).map(|_| Gen { r: &mut r, tables: vec![] }.change()).collect();
+    let changes: Vec<_> = (0..1000).map(|_| change(&mut Gen { r: &mut r, tables: vec![] })).collect();
     let in_duckdb = |c: &String| format!("BEGIN;\n{c};\nSELECT * FROM t;\nROLLBACK");
     let Some(theirs) = duckdb(script, &changes.iter().map(in_duckdb).collect::<Vec<_>>()) else { return };
     let mut sizes = std::collections::BTreeSet::new();
