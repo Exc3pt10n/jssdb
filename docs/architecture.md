@@ -31,7 +31,7 @@ JQIR text/binary -> validate -> ValidatedPlan -> engine: rewrite, estimate, choo
 | `jssdb-cli`, `jssdb-bench` | The `jssdb` command; the benchmark harness |
 
 Only `jssdb-jit` (Cranelift), `jssdb-gpu` (`wgpu`, `bytemuck`), `jssdb-parquet` (`parquet`, `bytes`) and `jssdb-jqir` (`regex`) have direct third-party
-dependencies. `unsafe` code exists only in `jssdb-buffer` (shared memory of table versions), `jssdb-execution/src/kernels.rs` (AVX2) and
+dependencies, and on Windows the programs (`mimalloc`). `unsafe` code exists only in `jssdb-buffer` (shared memory of table versions), `jssdb-execution/src/kernels.rs` (AVX2) and
 `jssdb-jit/src/kernel.rs` (calling generated code); most crates forbid it.
 
 ## Invariants

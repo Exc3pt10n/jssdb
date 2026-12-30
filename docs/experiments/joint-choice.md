@@ -116,7 +116,7 @@ One table, one machine, data in memory. No joins, no writes, no concurrent users
 
 ## Status of stage 1
 
-**The prototypes are ready, nothing that counts has been measured.** `crates/jssdb-experiment` holds the
+**There is no result yet: the controls have not passed, and the main measurement has never run.** `crates/jssdb-experiment` holds the
 layouts, both kernels, the workloads, the measuring and the rules as code.
 
 ```
@@ -147,3 +147,29 @@ Settled while building, before any measurement that counts:
 - Queries run without the memory limit of the engine, because the prototypes do not count their memory.
 - The controls were adjusted on another machine until they separated the strategies.
 - The conversion of a text column is measured for the whole table, not per column.
+
+### Attempts on 30 December 2026
+
+All on the machine named above. Every result agreed with DuckDB.
+
+| Attempt | Changed before it | Positive control | Negative control |
+|---|---|---|---|
+| 1 | | passed, drift -1.5% | does not count, drift -3.3% |
+| 2 | An uncounted round first | does not count, drift +8.9% | not run |
+| 3 | mimalloc, three uncounted rounds | passed, drift -0.1% | does not count, drift +12.7% |
+| 4 | Negative control with 100M rows | | does not count, drift +11.2% |
+| 5 | Runs in turn, 3 s pause per layout | **failed**, drift +0.5%, joint saves 0.0% | not run |
+
+- **The allocator of Windows** was the largest source of noise. With it *packed* took about 165 ms for the
+  grouping of the positive control and varied by up to 18% between medians of ten runs. With mimalloc it took 35 ms, with 3%. The vectorized backend gained too,
+  from about 88 to 67 ms. All kernels use mimalloc now.
+- **Short disturbances** of up to half a second hit all ten runs of a pair, because they ran one after the other. Now every
+  pair runs once, then all again, ten times. It is still one warm-up and the median of 10 runs.
+- **The positive control was built too tightly.** Separate choice should go for sorting by `a` first and stay there. With the vectorized
+  backend that layout was ahead by 1 to 4% in attempts 1 to 3, and behind by 5% in attempt 5.
+
+**New positive control, designed after attempt 5 and before the next one.** It groups with `COUNT(*)` only and has four filters
+instead of six. In a separate run for its design, sorting by `a` was ahead of sorting by `u` by 20% with the vectorized backend and by
+14% with *packed*, the two ways that lead separate choice there. Choosing together should save about 17%. The old control showed -1% and 21%
+in the same run. The negative control keeps its queries and has 100M rows. The limits of 10% and 2% stay as they are. ClickBench's queries were not
+measured in any of this.

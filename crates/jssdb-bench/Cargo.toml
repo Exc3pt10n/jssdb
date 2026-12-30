@@ -14,3 +14,7 @@ jssdb-jqir.workspace = true
 jssdb-storage.workspace = true
 jssdb-execution.workspace = true
 jssdb-hardware.workspace = true
+
+# As in jssdb-cli.
+[target.'cfg(windows)'.dependencies]
+mimalloc.workspace = true

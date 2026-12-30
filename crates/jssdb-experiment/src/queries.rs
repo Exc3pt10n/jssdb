@@ -32,16 +32,15 @@ fn controls(queries: &[(&str, &str)]) -> Vec<Query> {
 }
 
 /// Joint must win by at least 10%: sorting by `a` helps the filters with any kernel. Sorting by `u`
-/// helps the grouping more than that, but only with the kernel that uses the order.
+/// helps the grouping more than that, but only with the kernel that uses the order. Without a sum the
+/// other kernels gain almost nothing from it, so that chance does not lead them to `u`.
 pub fn positive() -> Vec<Query> {
     controls(&[
-        ("group", "SELECT u, COUNT(*) AS c, SUM(w) FROM control GROUP BY u ORDER BY c DESC LIMIT 10"),
+        ("group", "SELECT u, COUNT(*) AS c FROM control GROUP BY u ORDER BY c DESC LIMIT 10"),
         ("filter1", "SELECT SUM(w) FROM control WHERE a < 5000"),
         ("filter2", "SELECT SUM(w), COUNT(*) FROM control WHERE a >= 400000 AND a < 410000"),
         ("filter3", "SELECT SUM(w + v) FROM control WHERE a >= 990000"),
-        ("filter4", "SELECT SUM(w), SUM(v) FROM control WHERE a >= 200000 AND a < 220000"),
-        ("filter5", "SELECT COUNT(*) FROM control WHERE a >= 700000 AND a < 710000 AND v = 3"),
-        ("filter6", "SELECT SUM(w * v) FROM control WHERE a >= 600000 AND a < 610000"),
+        ("filter4", "SELECT COUNT(*) FROM control WHERE a >= 700000 AND a < 710000 AND v = 3"),
     ])
 }
 

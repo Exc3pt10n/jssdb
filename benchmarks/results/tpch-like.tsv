@@ -1,0 +1,28 @@
+# The 22 queries of TPC-H on the data of DuckDB's extension; no TPC-H result.
+# i7-13700KF, Windows, 30 December 2026, commit 5c1e53d, `measure_tpch`, 16 threads on the performance cores.
+# Medians of 10 runs in ms, second of two runs for each configuration. GPU off, memory limit 2 GiB per query.
+# "failed": over the memory limit. The first run of scale 5 with mimalloc stopped at that limit, probably also at q18.
+# All other results of JSSDB agreed with DuckDB 2.0.1. The DuckDB columns are from the runs with mimalloc.
+query	sf1_jssdb_system	sf1_jssdb_mimalloc	sf1_duckdb	sf5_jssdb_system	sf5_jssdb_mimalloc	sf5_duckdb
+q1	27.74	28.23	16.84	129.67	129.97	66.29
+q2	23.74	7.30	6.36	107.34	17.32	11.68
+q3	27.28	9.19	11.40	86.46	37.25	38.71
+q4	98.27	17.15	8.51	151.50	193.67	34.74
+q5	71.90	12.57	10.34	153.07	86.00	37.36
+q6	3.75	3.66	3.43	13.21	15.52	12.17
+q7	30.06	19.91	11.19	115.35	98.56	41.94
+q8	50.92	9.13	10.51	145.00	34.53	29.19
+q9	164.56	40.94	28.26	407.63	219.66	94.72
+q10	64.64	29.28	19.85	278.55	133.68	76.51
+q11	6.56	3.34	5.23	55.31	6.85	7.64
+q12	19.88	6.11	8.52	78.29	22.26	30.83
+q13	85.08	37.28	23.29	226.35	142.58	84.39
+q14	4.80	3.05	8.13	14.82	9.02	29.30
+q15	14.42	9.64	5.82	55.33	39.53	17.10
+q16	84.52	40.29	36.94	349.86	188.58	72.90
+q17	220.83	41.12	11.09	618.16	249.57	28.91
+q18	353.49	54.73	20.27	failed	357.78	93.11
+q19	728.08	77.52	15.63	3471.76	447.24	41.65
+q20	169.31	70.01	10.67	542.20	257.22	28.45
+q21	326.29	89.13	19.57	1401.38	462.08	73.38
+q22	64.67	21.97	14.72	250.56	50.11	29.89
