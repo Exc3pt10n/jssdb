@@ -475,7 +475,9 @@ pub fn view_sql(p: &Project, view: &str, needed: &[&str], day: i64) -> String {
 
 fn union_sql(p: &Project, view: &str, all: &Columns) -> String {
     let ty = |c: &String| {
-        let of_field = || p.tables.values().flat_map(|t| &t.fields).find(|f| f.name == *c).map(|f| f.ty);
+        // Tables outside the view may use the same name with another type. Within it, `check` allows only one.
+        let tables = p.views[view].tables.iter().filter_map(|(t, _)| p.tables.get(t));
+        let of_field = || tables.flat_map(|t| &t.fields).find(|f| f.name == *c).map(|f| f.ty);
         p.traits.get(c).map(|t| t.ty).or_else(of_field)
     };
     let part = |t: &String| {

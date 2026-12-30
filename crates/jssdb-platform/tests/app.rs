@@ -352,6 +352,9 @@ fn the_browser_is_served_and_other_pages_are_not() {
     assert!(ask("POST", "/api/ausfuehren", &ours, "").contains("meinst du 'menge'"));
     f.change("p/berichte/absatz_bericht.yaml", "[mege, umsatz]", "[menge]");
     f.change("p/tabellen/absatz.yaml", "menge: {typ: \"ganzzahl\"", "menge: {typ: \"ganzzahl\", einheit: Stück");
+    // Not in the view, so its unit is not the one to show.
+    f.write("p/tabellen/a.yaml", "tabelle: a\nart: bewegungen\nmerkmale: [region]\nkennzahlen:\n  menge: {typ: ganzzahl, einheit: Kilo}\naus: umrechnungen/a.sql\n");
+    f.write("p/umrechnungen/a.sql", "SELECT region, menge FROM absatz_roh");
     assert!(ask("POST", "/api/ausfuehren", &ours, "").contains("200 OK"));
     assert!(ask("GET", "/api/bericht?name=absatz_bericht", &host, "").contains(r#""kennzahlen":["menge (Stück)"]"#));
 }
@@ -946,4 +949,32 @@ fn the_running_platform_makes_backups_and_keeps_some() {
     let names = names();
     assert!(names[0] == "p-2026-01-01-000000" && names[1] == "p-2026-01-17-000000" && names[15].starts_with("p-alt"), "{names:?}");
     assert!(Store::check(into.join(&names[14]).join("datenbank")).unwrap().is_intact());
+}
+
+/// Another table may call a column like a `Kennzahl` and store it in another way.
+#[test]
+fn only_the_tables_of_a_view_decide_about_its_types() {
+    for (other, value) in [("dezimal(15,4)", "12,5000"), ("text", "zwölf")] {
+        let f = Folder::new("types");
+        f.write("p/daten/a.csv", format!("region;umsatz;stand\nNord;{value};12,50\n"));
+        f.write("p/tabellen/a_roh.yaml", format!(
+            "tabelle: a_roh\nart: rohdaten\ndatei: daten/a.csv\ntrennzeichen: \";\"\ndezimalzeichen: \",\"\nfelder:\n  \
+             region: text\n  umsatz: {other}\n  stand: dezimal(15,2)\n"));
+        f.write("p/merkmale/region.yaml", "merkmal: region\ntyp: text\n");
+        f.write("p/tabellen/verkauf.yaml", "tabelle: verkauf\nart: bewegungen\nmerkmale: [region]\nkennzahlen:\n  umsatz: dezimal(15,2)\naus: umrechnungen/verkauf.sql\n");
+        f.write("p/umrechnungen/verkauf.sql", "SELECT region, stand AS umsatz FROM a_roh");
+        f.write("p/tabellen/personal.yaml", "tabelle: personal\nart: bewegungen\nmerkmale: [region]\nkennzahlen:\n  koepfe: ganzzahl\naus: umrechnungen/personal.sql\n");
+        f.write("p/umrechnungen/personal.sql", "SELECT region, 3 AS koepfe FROM a_roh");
+        f.write("p/sichten/alles.yaml", "sicht: alles\nvereint: [verkauf, personal]\n");
+        f.write("p/berichte/b.yaml", "bericht: b\nsicht: alles\nzeilen: region\nkennzahlen: [umsatz, koepfe]\n");
+        f.write("p/planungen/plan.yaml", "planung: plan\nbasis: alles\nmerkmale: region\nkennzahl: umsatz\nversionen: v1\n");
+        f.ok(&["ausfuehren", "@p"]);
+        let p = Project::read(&f.0.join("p")).unwrap().0;
+        let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+        jssdb_platform::copy_actual(&p, "plan", "v1", "ich", &mut store).unwrap();
+        let m = mask(&p, "plan", "v1", &actual(&p, "plan", store.database()).unwrap(), &Reach::All, store.database()).unwrap();
+        assert_eq!((m.totals.1.actual, m.totals.1.plan), (Some(1250), Some(1250)));
+        drop(store);
+        assert_eq!(f.ok(&["bericht", "@p", "b"]), "region  umsatz  koepfe\nNord     12,50       3\n");
+    }
 }
