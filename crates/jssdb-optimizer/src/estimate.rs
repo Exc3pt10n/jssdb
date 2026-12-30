@@ -60,7 +60,15 @@ pub fn q_error(estimated: f64, actual: f64) -> f64 {
 }
 
 pub fn estimate(plan: &ValidatedPlan, stats: &Statistics) -> Estimate {
-    let mut est = Estimator::new(stats, &plan.plan().tables);
+    run(plan, Estimator::new(stats, &plan.plan().tables))
+}
+
+/// The work of a backend that reads every zone, even those that cannot match.
+pub fn unpruned_features(plan: &ValidatedPlan, stats: &Statistics) -> PlanFeatures {
+    run(plan, Estimator { prunes: false, ..Estimator::new(stats, &plan.plan().tables) }).features
+}
+
+fn run(plan: &ValidatedPlan, mut est: Estimator) -> Estimate {
     let root = est.walk(plan.root());
     est.touch_all(&root);
     let f = &mut est.features;
@@ -137,6 +145,7 @@ pub(crate) struct Estimator<'s> {
     features: PlanFeatures,
     sizes: Vec<f64>,
     work: usize,
+    prunes: bool,
     pub complete: bool,
 }
 
@@ -161,6 +170,7 @@ impl<'s> Estimator<'s> {
             features: PlanFeatures::default(),
             sizes: vec![],
             work: SAMPLE_WORK,
+            prunes: true,
             complete: true,
         }
     }
@@ -286,12 +296,12 @@ impl<'s> Estimator<'s> {
         ok
     }
 
-    fn filter(&mut self, p: &Expr, rel: Rel) -> Rel {
-        self.reads(p, &rel);
+    fn filter(&mut self, p: &Expr, mut rel: Rel) -> Rel {
+        let input_rows = rel.rows;
         let mut parts = Vec::new();
         conjuncts(p, &mut parts);
         // The backend prunes only below predicates free of any arithmetic.
-        let scan = rel.scan.filter(|_| !has_arithmetic(p));
+        let scan = rel.scan.filter(|_| self.prunes && !has_arithmetic(p));
         for part in parts {
             let Some((c, op, v)) = column_op_literal(part).filter(|(.., v)| !v.is_null()) else { continue };
             let prunable = scan.map(|s| (s, self.selectivity(part, &rel)));
@@ -305,10 +315,15 @@ impl<'s> Estimator<'s> {
             u.read_fraction = u.read_fraction.min(read);
             self.scans[s].read = self.scans[s].read.min(read);
         }
+        // Rows of skipped zones cost nothing and cannot pass.
+        let read = scan.map_or(f64::INFINITY, |s| self.scans[s].rows * self.scans[s].read);
+        rel.rows = input_rows.min(read);
+        self.reads(p, &rel);
+        rel.rows = input_rows;
         let selectivity = self.selectivity(p, &rel);
+        let selectivity = selectivity.min(read / input_rows.max(1.0));
         let sampled = self.may_sample(&rel, p);
         let pass = |r: &Vec<Value>| matches!(eval(p, r), Some(Value::Bool(true)));
-        let mut rel = rel;
         let sample = rel.sample.take().filter(|_| sampled);
         let full = rel.full && sampled;
         let sample = sample.map(|s| s.into_iter().filter(pass).collect::<Vec<_>>());

@@ -14,7 +14,7 @@ use jssdb_jqir::{Node, Plan, ValidatedPlan, build::scan, print, validate};
 use jssdb_optimizer::{
     Advisor, AdvisorConfig, BackendId, BackendKind, CalibrationConfig, CalibrationReport, Candidate,
     Choice, Estimate, Learner, LearnerConfig, ModelStore, Outcome, Recommendation, Record,
-    Statistics, TelemetryLog, calibrate, estimate, rewrite,
+    Statistics, TelemetryLog, calibrate, estimate, unpruned_features, rewrite,
 };
 use jssdb_storage::{Database, Table};
 use jssdb_types::{Error, Result};
@@ -172,12 +172,12 @@ impl Engine {
     }
 
     pub fn execute(&self, plan: &ValidatedPlan, db: &Database) -> Result<(QueryResult, Trace)> {
-        let (better, e) = self.prepare(plan, db);
+        let (better, e, on_gpu) = self.prepare(plan, db);
         let split = Split::new(&better, db);
         loop {
             let decision = {
                 let a = &mut *self.adaptive();
-                let mut candidates = self.candidates(a, &e, split.is_some());
+                let mut candidates = self.candidates(a, &e, &on_gpu, split.is_some());
                 candidates.retain(|c| !a.refused.contains(&(e.fingerprint, c.backend.kind())));
                 a.learner.decide(e.fingerprint, &candidates).expect("one backend runs everything")
             };
@@ -189,7 +189,8 @@ impl Engine {
             match attempt {
                 Ok(Attempt::Done { result, one_time, execute }) => {
                     a.learner.observe(decision, Outcome::Finished { one_time, execute });
-                    a.log.push(Record::new(&e, backend, result.rows.len() as u64, one_time, execute));
+                    let e = if backend == BackendId::Gpu { &on_gpu } else { &e };
+                    a.log.push(Record::new(e, backend, result.rows.len() as u64, one_time, execute));
                     remember(&mut a.warm, (e.fingerprint, backend.kind()));
                     let trace = Trace { backend, choice, estimated_rows: e.rows, one_time, execute };
                     return Ok((result, trace));
@@ -225,7 +226,7 @@ impl Engine {
         plan: &ValidatedPlan,
         db: &Database,
     ) -> Result<Option<(QueryResult, Trace)>> {
-        let (better, e) = self.prepare(plan, db);
+        let (better, e, on_gpu) = self.prepare(plan, db);
         let split = Split::new(&better, db);
         let backend = self.id(kind, &e);
         if kind != BackendKind::Vectorized && split.is_none() {
@@ -235,6 +236,7 @@ impl Engine {
             Attempt::Refused => None,
             Attempt::Done { result, one_time, execute } => {
                 let rows = result.rows.len() as u64;
+                let e = if backend == BackendId::Gpu { on_gpu } else { e };
                 self.adaptive().log.push(Record::new(&e, backend, rows, one_time, execute));
                 let choice = Choice::Baseline;
                 Some((result, Trace { backend, choice, estimated_rows: e.rows, one_time, execute }))
@@ -242,11 +244,24 @@ impl Engine {
         })
     }
 
-    fn prepare(&self, plan: &ValidatedPlan, db: &Database) -> (ValidatedPlan, Estimate) {
+    /// What each backend is predicted to cost for a plan, in nanoseconds.
+    pub fn predictions(&self, plan: &ValidatedPlan, db: &Database) -> Vec<Candidate> {
+        let (better, e, on_gpu) = self.prepare(plan, db);
+        let split = Split::new(&better, db);
+        self.candidates(&self.adaptive(), &e, &on_gpu, split.is_some())
+    }
+
+    /// The rewritten plan, its estimate, and the same for the GPU, which reads every
+    /// row: unlike the CPU backends it does not skip zones that cannot match.
+    fn prepare(&self, plan: &ValidatedPlan, db: &Database) -> (ValidatedPlan, Estimate, Estimate) {
         let stats = self.stats.read().unwrap_or_else(PoisonError::into_inner);
         let better = rewrite(plan, db, &stats);
         let e = estimate(&better, &stats);
-        (better, e)
+        let mut on_gpu = e.clone();
+        if self.gpu.is_ok() && e.uses.iter().any(|u| u.read_fraction < 1.0) {
+            on_gpu.features = unpruned_features(&better, &stats);
+        }
+        (better, e, on_gpu)
     }
 
     fn vectorized(&self) -> Backend {
@@ -264,10 +279,11 @@ impl Engine {
         }
     }
 
-    fn candidates(&self, a: &Adaptive, e: &Estimate, compilable: bool) -> Vec<Candidate> {
+    fn candidates(&self, a: &Adaptive, e: &Estimate, on_gpu: &Estimate, compilable: bool) -> Vec<Candidate> {
         let mut out = Vec::new();
         let mut add = |kind| {
             let cold = kind != BackendKind::Vectorized && !a.warm.contains(&(e.fingerprint, kind));
+            let e = if kind == BackendKind::Gpu { on_gpu } else { e };
             let mut c = Candidate::new(a.models.current(), &e.features, self.id(kind, e), cold);
             if kind == BackendKind::Gpu && cold {
                 c.one_time += e.features.bytes_scanned * TRANSFER_NS_PER_BYTE;

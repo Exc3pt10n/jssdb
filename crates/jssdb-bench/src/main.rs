@@ -1,7 +1,7 @@
 //! Reproducible benchmark: JSSDB backends against each other and DuckDB.
 //! Method: docs/benchmark-methodology.md.
 //!
-//! jssdb-bench [--engine TELEMETRY] [--clients N,N] [--plain] [--only NAME,NAME] [--rows N] [--reps N] [--threads N] [--batch N] [--duckdb EXE] [--data DIR] [--out FILE]
+//! jssdb-bench [--engine TELEMETRY] [--clients N,N] [--plain] [--only NAME,NAME] [--rows N] [--reps N] [--threads N] [--batch N] [--cluster COLUMN] [--duckdb EXE] [--data DIR] [--out FILE]
 #![forbid(unsafe_code)]
 
 use jssdb_execution::{BATCH, Backend, Limits, QueryResult, VectorOptions, execute};
@@ -243,11 +243,13 @@ fn engine_report(db: &mut Database, qs: &[Query], telemetry: &str, threads: usiz
         let mut plans = Vec::new();
         for q in qs {
             let p = validate(q.node.clone().into_plan(db), db)?;
+            let cost = |c: &jssdb_optimizer::Candidate| format!("{} {:.3}+{:.3}", c.backend, c.execute / 1e6, c.one_time / 1e6);
+            println!("{:<18} predicted ms (each run + once): {}", q.name, auto.predictions(&p, db).iter().map(cost).collect::<Vec<_>>().join(", "));
             let want = execute(&p, db, fixed, Limits::default())?;
             plans.push((p, want, vec![], vec![], String::new()));
         }
         // Whole passes alternate, so that slow phases of the machine hit both.
-        for _ in 0..runs {
+        for pass in 1..=runs {
             for (p, want, slow, fast, last) in &mut plans {
                 let t = Instant::now();
                 black_box(execute(p, db, fixed, Limits::default())?);
@@ -260,9 +262,13 @@ fn engine_report(db: &mut Database, qs: &[Query], telemetry: &str, threads: usiz
                 fixed_total += slow.last().unwrap();
                 auto_total += fast.last().unwrap();
             }
+            if [1, 10, 40, 100, 200, 400].contains(&pass) {
+                println!("after {pass} passes: vectorized {fixed_total:.0} ms, auto {auto_total:.0} ms in total");
+                json.push(format!("{{\"round\":\"{round}\",\"passes\":{pass},\"vectorized_total_ms\":{fixed_total:.1},\"auto_total_ms\":{auto_total:.1}}}"));
+            }
         }
         for (q, (p, want, slow, fast, last)) in qs.iter().zip(&plans) {
-            let mut on = |kind| -> std::result::Result<f64, Box<dyn std::error::Error>> {
+            let on = |kind| -> std::result::Result<f64, Box<dyn std::error::Error>> {
                 let mut samples = Vec::new();
                 for _ in 0..12 {
                     let t = Instant::now();
@@ -273,16 +279,17 @@ fn engine_report(db: &mut Database, qs: &[Query], telemetry: &str, threads: usiz
                 Ok(stats(&samples).median)
             };
             let (_, j, g) = (on(Vectorized)?, on(Jit)?, on(Gpu)?);
-            let (v, a) = (stats(slow).median, stats(fast).median);
+            // The second half only: how fast it is once choices have settled.
+            let settled = |s: &[f64]| stats(&s[s.len() / 2..]).median;
+            let (v, a) = (settled(slow), settled(fast));
             println!("{:<18}{v:>9.3}{j:>12.3}{g:>14.3}{a:>9.3}  {last}", q.name);
             let num = |x: f64| if x.is_nan() { "null".into() } else { format!("{x:.4}") };
             json.push(format!("{{\"round\":\"{round}\",\"query\":\"{}\",\"vectorized_ms\":{},\"jit_ms\":{},\"gpu_resident_ms\":{},\"auto_ms\":{},\"last\":\"{last}\"}}", q.name, num(v), num(j), num(g), num(a)));
         }
-        println!("total of {runs} passes: vectorized {fixed_total:.0} ms, auto {auto_total:.0} ms");
-        json.push(format!("{{\"round\":\"{round}\",\"passes\":{runs},\"vectorized_total_ms\":{fixed_total:.1},\"auto_total_ms\":{auto_total:.1}}}"));
         if round != "as loaded" {
             break;
         }
+        let before = json.len();
         // Advice needs confirmation by a second look at more of the workload.
         auto.advise();
         for (p, ..) in plans.iter().cycle().take(plans.len() * 4) {
@@ -297,6 +304,10 @@ fn engine_report(db: &mut Database, qs: &[Query], telemetry: &str, threads: usiz
                 println!("applied {:?} in {:.0} ms; predicted {:.0} ms cost, {:.0} ms saved per log", r.action, ms(t), r.build_cost_ns / 1e6, r.benefit_ns / 1e6);
                 json.push(format!("{{\"applied\":\"{}\",\"ms\":{:.1}}}", format!("{:?}", r.action).replace('"', "'"), ms(t)));
             }
+        }
+        if json.len() == before {
+            println!("no layout change would repay its cost");
+            break;
         }
         advisor = new(db)?;
     }
@@ -443,6 +454,13 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (mut db, mut qs) = (dataset(rows), queries());
     if let Some(only) = opt("--only") {
         qs.retain(|q| only.split(',').any(|n| n == q.name));
+    }
+    if let Some(c) = opt("--cluster") {
+        let t = db.table("t").ok_or("no table")?;
+        let start = Instant::now();
+        let sorted = jssdb_optimizer::cluster_table(t, c.parse()?)?;
+        println!("sorted t by column {c} in {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+        db.insert("t", sorted);
     }
     let plain = args.iter().any(|a| a == "--plain");
     let mut layout = Vec::new();

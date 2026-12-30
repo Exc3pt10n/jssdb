@@ -136,6 +136,19 @@ fn missing_or_outdated_statistics_are_survived() {
     assert!(estimate(&v, &stats).complete);
 }
 
+#[test]
+fn skipped_zones_cost_only_backends_that_read_them() {
+    let (db, stats) = setup(300_000);
+    let v = validate(t().filter(is(CmpOp::Gt, 0, i64::MAX - 1)).aggregate(vec![], count()).into_plan(&db), &db).unwrap();
+    let e = estimate(&v, &stats).features;
+    assert_eq!((e.rows_scanned, e.bytes_scanned, e.expression_rows, e.aggregate_rows), (0.0, 0.0, 0.0, 0.0));
+    let all = unpruned_features(&v, &stats);
+    assert!(all.rows_scanned == 300_000.0 && all.expression_rows >= 300_000.0, "{all:?}");
+    // Where nothing can be skipped, both agree.
+    let v = validate(t().filter(is(CmpOp::Lt, 0, i64::MAX)).aggregate(vec![], count()).into_plan(&db), &db).unwrap();
+    assert_eq!(estimate(&v, &stats).features, unpruned_features(&v, &stats));
+}
+
 fn text_literal() -> Expr { text("x") }
 
 #[test]
