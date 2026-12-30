@@ -65,3 +65,18 @@ random-plan tests, and `JSSDB_DUCKDB=PATH` adds a comparison of SQL results with
 [Decisions](docs/decisions.md) ·
 [Research](docs/research.md) ·
 [Roadmap](docs/roadmap.md)
+
+## License
+
+Copyright (C) 2026 Sebastian Jansen
+
+JSSDB is dual-licensed:
+
+- **Open source**: the [GNU Affero General Public License, version 3 only](LICENSE)
+  (`AGPL-3.0-only`). If you distribute JSSDB, or let users interact with a modified version over a
+  network, you must offer them the corresponding source code under the same license.
+- **Commercial**: a separate license for uses that do not fit the AGPL. A contact for this will be
+  named here later.
+
+The third-party crates listed in `Cargo.lock` keep their own licenses. For contributions see
+[CONTRIBUTING.md](CONTRIBUTING.md).
