@@ -152,7 +152,7 @@ fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
                     column: r.below(s.fields.len()), descending: r.chance(50), nulls_first: r.chance(50),
                 }).collect();
                 let sorted = n.sort(keys);
-                if r.chance(50) { sorted.limit(r.below(20) as u64) } else { sorted }
+                if r.chance(50) { sorted.slice(r.pick(&[0, 0, 1, 7]), r.below(20) as u64) } else { sorted }
             }
         };
     }

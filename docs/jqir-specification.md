@@ -16,7 +16,7 @@ A relation is an unordered bag of rows with uniquely named, typed columns. Only
 | Aggregate | `(aggregate (keys ("k" EXPR) ...) (aggs ("s" sum EXPR) ("n" count)) NODE)` |
 | Join | `(join ((LEFT RIGHT) ...) NODE NODE)`: inner equi-join, left columns first |
 | Sort | `(sort ((0 desc nulls-last) ...) NODE)` |
-| Limit | `(limit 10 (sort ...))`: only directly above a sort |
+| Limit | `(limit 10 (sort ...))`, or `(limit 10 5 (sort ...))` to skip 5 rows first: only directly above a sort |
 
 Sort ties are broken by all columns in ascending order, NULL last. `limit` therefore
 returns the same rows whatever the physical order.

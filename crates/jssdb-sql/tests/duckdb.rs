@@ -200,7 +200,8 @@ impl Gen<'_> {
         }
     }
     fn aggregate(&mut self) -> String {
-        match self.r.below(7) {
+        match self.r.below(8) {
+            7 => format!("count(DISTINCT {})", self.any()),
             0 => "count(*)".into(),
             1 => format!("COUNT({})", self.any()),
             2 => format!("SUM({})", self.number(1)),
@@ -276,6 +277,9 @@ impl Gen<'_> {
             tail += &format!(" ORDER BY {order}{}", all.join(", "));
             if self.r.below(2) == 0 {
                 tail += &format!(" LIMIT {}", self.r.below(12));
+                if self.r.below(3) == 0 {
+                    tail += &format!(" OFFSET {}", self.r.below(9));
+                }
             }
         }
         let items: Vec<_> = items.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();

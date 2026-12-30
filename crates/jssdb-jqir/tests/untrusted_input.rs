@@ -28,7 +28,7 @@ fn sample() -> Plan {
         .aggregate(vec![("c", col(1))], vec![agg("s", AggFunc::Sum, Some(col(0))), agg("n", AggFunc::Count, None)])
         .join(scan("t", &[2, 0]).project(vec![("d", col(0)), ("e", null(Int64))]), &[(0, 0)])
         .sort(vec![key])
-        .limit(3)
+        .slice(2, 3)
         .into_plan(&c)
 }
 

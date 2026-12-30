@@ -75,10 +75,12 @@ pub fn run<'m>(node: &Node, db: &Database, memory: &'m Memory, cancel: &Cancel) 
             sort_rows(&mut rows, keys);
             rows
         }
-        Node::Limit { count, input } => {
+        Node::Limit { count, skip, input } => {
             let (mut rows, all) = run(input)?;
             held = all;
-            rows.truncate(usize::try_from(*count).unwrap_or(usize::MAX));
+            let size = |n: &u64| usize::try_from(*n).unwrap_or(usize::MAX);
+            rows.drain(..size(skip).min(rows.len()));
+            rows.truncate(size(count));
             rows
         }
     };

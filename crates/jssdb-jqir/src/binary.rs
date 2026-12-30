@@ -111,9 +111,12 @@ impl Writer {
                 }
                 self.node(input);
             }
-            Node::Limit { count, input } => {
-                self.0.push(6);
+            Node::Limit { count, skip, input } => {
+                self.0.push(if *skip == 0 { 6 } else { 7 });
                 self.uint(*count);
+                if *skip > 0 {
+                    self.uint(*skip);
+                }
                 self.node(input);
             }
         }
@@ -261,7 +264,14 @@ impl Reader<'_> {
                 })?,
                 input: self.node(d)?.into(),
             },
-            6 => Node::Limit { count: self.uint()?, input: self.node(d)?.into() },
+            tag @ (6 | 7) => {
+                let count = self.uint()?;
+                let skip = if tag == 7 { self.uint()? } else { 0 };
+                if tag == 7 && skip == 0 {
+                    return err("a limit that skips nothing has a shorter form");
+                }
+                self.node(d)?.slice(skip, count)
+            }
             _ => return err("unknown node tag"),
         })
     }

@@ -26,6 +26,7 @@ pub struct Select {
     pub having: Option<Ast>,
     pub order: Vec<Order>,
     pub limit: Option<u64>,
+    pub offset: u64,
 }
 
 #[derive(Debug)]
@@ -70,6 +71,7 @@ pub struct Ast {
 pub enum Func {
     Plain(AggFunc),
     Avg,
+    CountDistinct,
 }
 
 #[derive(Debug)]
@@ -268,8 +270,9 @@ impl Parser<'_> {
                 order.push(self.order()?);
             }
         }
-        let limit = if self.word("LIMIT") { Some(self.limit()?) } else { None };
-        Ok(Select { items, from, filter, group, having, order, limit })
+        let limit = if self.word("LIMIT") { Some(self.count("LIMIT")?) } else { None };
+        let offset = if self.word("OFFSET") { self.count("OFFSET")? } else { 0 };
+        Ok(Select { items, from, filter, group, having, order, limit, offset })
     }
 
     fn item(&mut self) -> Res<Item> {
@@ -334,11 +337,11 @@ impl Parser<'_> {
         Ok(Order { ast, descending, nulls_first })
     }
 
-    fn limit(&mut self) -> Res<u64> {
+    fn count(&mut self, what: &str) -> Res<u64> {
         let pos = self.pos();
         let Tok::Number(n) = self.tok() else { return self.unexpected("an integer") };
         let Ok(n) = n.parse::<i64>() else {
-            return syntax(pos, "LIMIT needs an integer in the i64 range");
+            return syntax(pos, format!("{what} needs an integer in the i64 range"));
         };
         self.advance();
         Ok(n as u64)
@@ -666,7 +669,11 @@ impl Parser<'_> {
                 None => return unsupported(pos, format!("function '{}'", clip(name))),
             },
         };
-        let arg = if self.sym("*") {
+        let func = match func {
+            Func::Plain(AggFunc::Count) if self.word("DISTINCT") => Func::CountDistinct,
+            f => f,
+        };
+        let arg = if func != Func::CountDistinct && self.sym("*") {
             if func != Func::Plain(AggFunc::Count) {
                 return syntax(pos, format!("{}(*) is only valid for COUNT", clip(name)));
             }

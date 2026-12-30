@@ -210,12 +210,13 @@ impl<'s> Estimator<'s> {
                 self.features.sort_work += sort_work(r.rows, r.rows);
                 Rel { scan: None, ..r }
             }
-            (Node::Limit { count, .. }, Some(r), _) => {
-                let count = *count as f64;
-                if count <= TOP_N {
-                    self.features.sort_work += sort_work(r.rows, count) - sort_work(r.rows, r.rows);
+            (Node::Limit { count, skip, .. }, Some(r), _) => {
+                let (count, skip) = (*count as f64, *skip as f64);
+                if count + skip <= TOP_N {
+                    self.features.sort_work += sort_work(r.rows, count + skip) - sort_work(r.rows, r.rows);
                 }
-                resized(r, count, None, false)
+                let left = (r.rows - skip).max(0.0);
+                resized(r, count.min(left), None, false)
             }
             _ => unreachable!("every other node has inputs"),
         };

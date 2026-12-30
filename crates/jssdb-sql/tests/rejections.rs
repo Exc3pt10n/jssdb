@@ -19,7 +19,7 @@ fn unsupported_constructs_are_named() {
     check(Unsupported, &[
         ("SELECT 1", "without FROM"),
         ("SELECT DISTINCT g FROM t", "DISTINCT"),
-        ("SELECT count(DISTINCT g) FROM t", "DISTINCT"),
+        ("SELECT sum(DISTINCT n) FROM t", "DISTINCT"),
         ("SELECT id FROM t LEFT JOIN u ON t.id = u.id", "LEFT"),
         ("SELECT id FROM t CROSS JOIN u", "CROSS"),
         ("SELECT id FROM t, u", "comma join"),
@@ -30,7 +30,6 @@ fn unsupported_constructs_are_named() {
         ("SELECT t.id FROM t JOIN u ON t.id = t.n", "ON equality"),
         ("SELECT t.id FROM t JOIN u ON t.id + u.id = u.id", "ON equality"),
         ("SELECT id FROM t UNION SELECT id FROM u", "UNION"),
-        ("SELECT id FROM t LIMIT 1 OFFSET 2", "OFFSET"),
         ("WITH a AS (SELECT id FROM t) SELECT id FROM a", "WITH"),
         ("SELECT id FROM t WHERE g LIKE 'a%' ESCAPE '!'", "ESCAPE"),
         ("SELECT id FROM t WHERE g LIKE g", "string literal"),
@@ -75,6 +74,8 @@ fn syntax_errors() {
         ("SELECT id FROM t WHERE id NOT 3", "BETWEEN, IN or LIKE"),
         ("SELECT id FROM t LIMIT -1", "integer"),
         ("SELECT id FROM t LIMIT 1.5", "integer"),
+        ("SELECT id FROM t LIMIT 1 OFFSET n", "integer"),
+        ("SELECT count(DISTINCT *) FROM t", "expected an expression"),
         ("SELECT id FROM t LIMIT 9223372036854775808", "integer"),
         ("SELECT CASE id END FROM t", "expected WHEN"),
         ("SELECT CASE WHEN b THEN 1 FROM t", "expected END"),
@@ -148,6 +149,11 @@ fn size_limits() {
     let deep = |open: &str, close: &str, n| format!("SELECT {}id{} FROM t", open.repeat(n), close.repeat(n));
     let huge = " ".repeat(MAX_SQL_BYTES + 1);
     let wide = format!("SELECT {} FROM t", vec!["*"; 100_000].join(","));
+    // Each level doubles the plan below it.
+    let distinct = (0..30).fold("t".to_string(), |from, _| {
+        format!("(SELECT count(DISTINCT id) AS id, count(*) AS n FROM {from})")
+    });
+    let distinct = format!("SELECT id FROM {distinct}");
     let regexes = format!("SELECT {} FROM t", vec!["regexp_replace(g, 'a', 'b')"; 65].join(","));
     let whens = format!("SELECT CASE {} END FROM t", "WHEN b THEN 1 ".repeat(65));
     // Each BETWEEN doubles its operand.
@@ -164,6 +170,7 @@ fn size_limits() {
         format!("SELECT 1 FROM {}t", "(SELECT 1 FROM ".repeat(30_000)),
         format!("SELECT id FROM t WHERE {between}"),
         wide,
+        distinct,
         regexes,
         whens,
         huge,
@@ -183,10 +190,11 @@ fn mutate(seed: u64, cases: usize) {
         "SELECT * FROM t WHERE x BETWEEN -1.5e0 AND 4 OR g IN ('a', 'ü''', NULL) AND NOT b IS NOT NULL -- end",
         "SELECT CAST(id AS DOUBLE) / 2, -x, id / 2 h FROM (SELECT * FROM t) /* c */ GROUP BY id, x, h",
         "SELECT CASE WHEN id = 1 THEN g WHEN g LIKE '%a_' THEN regexp_replace(g, '(a)b?', '\\1') ELSE '' END c, CASE id WHEN 1 THEN 2 ELSE x END, count(*) FROM t WHERE g NOT LIKE 'b%' GROUP BY 1, id, x HAVING min(strlen(g)) > 0",
+        "SELECT g, count(DISTINCT n) c, count(DISTINCT x), sum(id) FROM t WHERE id > 1 GROUP BY g HAVING count(DISTINCT b) < 3 ORDER BY c LIMIT 2 OFFSET 1",
     ];
     let words = [
         "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
-        "HAVING", "ORDER BY", "LIMIT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
+        "HAVING", "ORDER BY", "LIMIT", "OFFSET", "DISTINCT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
         "BETWEEN", "JOIN", "ON", "=", "<", "+", "-", "/", ".", "AS", "sum(", "avg(", "count(*)", "\"", "'",
         "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "AS DOUBLE)", ";",
     ];

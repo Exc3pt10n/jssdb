@@ -200,6 +200,31 @@ fn grouping() {
 }
 
 #[test]
+fn count_distinct() {
+    assert_eq!(rows("SELECT count(DISTINCT g) FROM t"), ["2"]);
+    assert_eq!(rows("SELECT count(DISTINCT g), count(DISTINCT id / 2), count(*), avg(x) FROM t"), ["2 3 5 1.0"]);
+    assert_eq!(rows("SELECT count(DISTINCT id), count(*) FROM empty"), ["0 0"]);
+    assert_eq!(rows("SELECT count(DISTINCT id) FROM empty GROUP BY x"), Vec::<String>::new());
+    let q = "SELECT g, count(DISTINCT b), sum(n), count(DISTINCT id + 1) + 1 FROM t GROUP BY g";
+    // The group whose key is NULL survives the join of the parts.
+    assert_eq!(rows(q), ["NULL 1 40 2", "a 1 40 3", "b 1 50 3"]);
+    assert_eq!(rows("SELECT id / 3 AS k, x > 0 AS p, count(DISTINCT g), max(g) FROM t GROUP BY k, p"),
+        ["0 true 2 b", "1 NULL 1 a", "1 false 0 NULL", "1 true 1 b"]);
+    assert_eq!(rows("SELECT g FROM t GROUP BY g HAVING count(DISTINCT n) > 1 ORDER BY count(DISTINCT id), g"), ["a"]);
+    assert_eq!(rows("SELECT a.g, count(DISTINCT b.w), count(*) FROM t a JOIN u b ON a.id = b.id GROUP BY a.g"), ["a 3 3"]);
+    let e = run(&db(), "SELECT count(DISTINCT 1 / (id - 1)) FROM t").unwrap_err();
+    assert_eq!(e, Error::DivisionByZero);
+}
+
+#[test]
+fn offset() {
+    assert_eq!(rows("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1"), ["2", "3"]);
+    assert_eq!(rows("SELECT id FROM t ORDER BY id DESC OFFSET 3"), ["2", "1"]);
+    assert_eq!(rows("SELECT id FROM t LIMIT 3 OFFSET 9"), Vec::<String>::new());
+    assert_eq!(rows("SELECT sum(id) FROM (SELECT id FROM t ORDER BY id LIMIT 3 OFFSET 1)"), ["9"]);
+}
+
+#[test]
 fn having() {
     assert_eq!(rows("SELECT g FROM t GROUP BY g HAVING count(*) > 1 AND sum(n) > 40"), ["b"]);
     assert_eq!(rows("SELECT g FROM t GROUP BY g HAVING g IS NOT NULL"), ["a", "b"]);

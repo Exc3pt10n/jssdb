@@ -26,12 +26,12 @@ FROM table [[AS] name] | (SELECT ...) [[AS] name]
 [INNER] JOIN ... ON a.x = b.y AND ...
 WHERE, GROUP BY, HAVING
 ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
-LIMIT n
+LIMIT n [OFFSET m]
 ```
 
 - Operators, loosest first: `OR`; `AND`; `NOT`; `IS [NOT] NULL`; `= <> != < <= > >=`;
   `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] LIKE 'pattern'`; `+ -`; `* /`; unary `-`.
-- `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`.
+- `COUNT(*)`, `COUNT`, `COUNT(DISTINCT x)`, `SUM`, `MIN`, `MAX`, `AVG`.
 - `CAST(x AS DOUBLE)` for i64. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
   for a value that already has the type or for `NULL`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
@@ -39,7 +39,7 @@ LIMIT n
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
 Everything else is an error. Notably missing: outer, cross and non-equality joins,
-`DISTINCT`, `OFFSET`, set operations, `WITH`, window functions, other scalar
+`SELECT DISTINCT`, set operations, `WITH`, window functions, other scalar
 functions, subqueries outside `FROM`, and `SELECT` without `FROM`.
 
 ## Rules
@@ -86,6 +86,10 @@ its side. `WHERE` runs after all joins; nothing is pushed below them.
 the count as f64. It is NULL without input and cannot overflow. `SUM` of i64 fails if the
 total overflows, where DuckDB widens to 128 bits.
 
+**COUNT(DISTINCT x)** becomes two groupings, first by the keys and x, then by the keys. If there are other
+aggregates or a second such count, each gets a grouping of its own and joins put them together, so the
+input is read once for each.
+
 **GROUP BY** takes an expression, a position, or an output alias. A bare name that is both
 a column and the alias of a different expression is rejected as ambiguous.
 
@@ -94,7 +98,7 @@ output; inside an expression, names are always input columns. NULLs come last by
 for `ASC` and `DESC`, as in DuckDB; PostgreSQL puts them first for `DESC`. Ties are broken by
 all output columns, then by hidden ones.
 
-**LIMIT without ORDER BY** sorts by all output columns, so the answer does not depend on the
+**LIMIT or OFFSET without ORDER BY** sorts by all output columns, so the answer does not depend on the
 physical row order. That costs a top-N pass over the input.
 
 ## Limits

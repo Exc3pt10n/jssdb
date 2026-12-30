@@ -217,7 +217,8 @@ fn node(s: &Sexp) -> Result<Node> {
             keys: keys.list()?.iter().map(sort_key).collect::<Result<_>>()?,
             input: node(n)?.into(),
         },
-        ("limit", [c, n]) => Node::Limit { count: c.number()?, input: node(n)?.into() },
+        ("limit", [c, n]) => node(n)?.limit(c.number()?),
+        ("limit", [c, skip, n]) => node(n)?.slice(skip.number()?, c.number()?),
         (h, args) => return err(format!("unknown node ({h}) with {} arguments", args.len())),
     })
 }
@@ -394,8 +395,11 @@ fn show_node(n: &Node, indent: usize, o: &mut String) {
             let _ = write!(o, "(sort ({})", keys.join(" "));
             &[input]
         }
-        Node::Limit { count, input } => {
+        Node::Limit { count, skip, input } => {
             let _ = write!(o, "(limit {count}");
+            if *skip > 0 {
+                let _ = write!(o, " {skip}");
+            }
             &[input]
         }
     };

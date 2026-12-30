@@ -140,7 +140,7 @@ fn plan(r: &mut Rng, db: &Database) -> Node {
                     column: r.below(s.fields.len()), descending: r.chance(50), nulls_first: r.chance(50),
                 }).collect();
                 let sorted = n.sort(keys);
-                if r.chance(50) { sorted.limit(r.below(20) as u64) } else { sorted }
+                if r.chance(50) { sorted.slice(r.pick(&[0, 0, 1, 7, 100]), r.below(20) as u64) } else { sorted }
             }
         };
     }
@@ -304,6 +304,10 @@ fn large_input_paths_match_reference() {
     // rows, and as input of another operator.
     let key = |column, descending| SortKey { column, descending, nulls_first: descending };
     plans.push(all().sort(vec![key(2, false), key(3, true)]).limit(15_000));
+    for (skip, count) in [(9_990, 10), (9_995, 10), (30_000, 25_000), (0, u64::MAX), (u64::MAX, u64::MAX), (5, 0)] {
+        plans.push(all().sort(vec![key(2, false), key(3, true)]).slice(skip, count));
+        plans.push(all().sort(vec![key(3, true)]).slice(skip, count).aggregate(vec![], every()));
+    }
     plans.push(all().project(vec![("b", odd()), ("n", is_null(col(3)))]).sort(vec![key(0, true)]));
     plans.push(all().sort(vec![key(3, true)]).limit(70_000).aggregate(vec![("k", col(1))], every()));
     for &op in CmpOp::ALL {

@@ -93,7 +93,7 @@ impl Rewriter<'_> {
             // Order is lost above anything but a limit.
             Node::Sort { input, .. } if !keep_order => self.node(input, false)?,
             Node::Sort { keys, input } => self.node(input, false)?.sort(keys.clone()),
-            Node::Limit { count, input } => self.node(input, true)?.limit(*count),
+            Node::Limit { count, skip, input } => self.node(input, true)?.slice(*skip, *count),
         })
     }
 
@@ -154,7 +154,7 @@ impl Rewriter<'_> {
             Node::Project { exprs, input } => Node::Project { exprs, input: sub(input)? },
             Node::Aggregate { keys, aggs, input } => Node::Aggregate { keys, aggs, input: sub(input)? },
             Node::Sort { keys, input } => Node::Sort { keys, input: sub(input)? },
-            Node::Limit { count, input } => Node::Limit { count, input: sub(input)? },
+            Node::Limit { count, skip, input } => Node::Limit { count, skip, input: sub(input)? },
             Node::Join { on, left, right } => Node::Join { on, left: sub(left)?, right: sub(right)? },
         };
         let swap = matches!(&inputs[..], [l, r] if l.rows * SWAP_FACTOR < r.rows);
@@ -205,7 +205,7 @@ fn merge_projections(n: Node) -> Node {
         }
         Node::Filter { predicate, input } => Node::Filter { predicate, input: merge_projections(*input).into() },
         Node::Sort { keys, input } => Node::Sort { keys, input: merge_projections(*input).into() },
-        Node::Limit { count, input } => Node::Limit { count, input: merge_projections(*input).into() },
+        Node::Limit { count, skip, input } => Node::Limit { count, skip, input: merge_projections(*input).into() },
         Node::Join { on, left, right } => Node::Join {
             on,
             left: merge_projections(*left).into(),

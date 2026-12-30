@@ -42,8 +42,9 @@ pub enum Node {
     /// Keys compare with `eq` semantics, so NULL keys never match.
     Join { on: Vec<(usize, usize)>, left: Box<Node>, right: Box<Node> },
     Sort { keys: Vec<SortKey>, input: Box<Node> },
-    /// Only valid directly above `Sort`; otherwise the result is not determined.
-    Limit { count: u64, input: Box<Node> },
+    /// Drop `skip` rows, then keep `count`. Only valid directly above `Sort`;
+    /// otherwise the result is not determined.
+    Limit { count: u64, skip: u64, input: Box<Node> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,7 +167,11 @@ pub mod build {
             Node::Sort { keys, input: self.into() }
         }
         pub fn limit(self, count: u64) -> Node {
-            Node::Limit { count, input: self.into() }
+            self.slice(0, count)
+        }
+        /// `count` rows after the first `skip`.
+        pub fn slice(self, skip: u64, count: u64) -> Node {
+            Node::Limit { count, skip, input: self.into() }
         }
         /// Attach the schema fingerprints of every referenced table.
         pub fn into_plan(self, catalog: &dyn Catalog) -> Plan {
