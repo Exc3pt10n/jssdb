@@ -215,7 +215,7 @@ and also create, replace, [load](#loading-files) and drop them.
 - **After any error only its end is accepted**, everything else is answered with `aborted`. `COMMIT` then stores nothing and
   answers `aborted`, too. Nothing remains of a transaction whose connection ends, for example because the client was idle for longer than `read_timeout`.
 - **Modes:** `READ ONLY` refuses changes. `ISOLATION LEVEL` accepts `READ UNCOMMITTED`, `READ COMMITTED` and `REPEATABLE READ` and
-  means the same for all three. `SERIALIZABLE` is refused, and so are savepoints.
+  means the same for all three. `SERIALIZABLE` is refused, and so are savepoints, which only the [PostgreSQL protocol](postgres.md) has.
 
 An open transaction keeps its version of the tables in memory, and its own copy of every table it has changed. This is not limited by
 the memory limit of queries. `UPDATE` and `DELETE` copy the table each time, and `COMMIT` does so once more. Rows that were only inserted are kept aside. If the transaction

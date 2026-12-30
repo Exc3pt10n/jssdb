@@ -15,7 +15,8 @@ that. Any user name and database name are accepted, and a password is never aske
 connect. Changes need `--write`, as before.
 
 **The SQL is JSSDB's**, [described here](sql.md), and not PostgreSQL's. Only the forms below were added. Names are not folded to lower
-case, NULLs come last also with `DESC`, and `SUM` of integers fails where it leaves the i64 range.
+case, NULLs come last also with `DESC`, and `SUM` of integers fails where it leaves the i64 range. `INTEGER` and `SMALLINT` are accepted
+in casts of single values and parameters, with a check of their range. Columns need `BIGINT`.
 
 ## What was tried
 
@@ -30,7 +31,7 @@ By hand on Linux, with reading and writing all types, parameters, transactions a
 | pg, postgres for Node.js | 8.23, 4.4.0 | work |
 | Npgsql for .NET | 8 | works, also `GetSchema` |
 | psqlODBC | 16 | works, also listing tables and columns |
-| SQLAlchemy | 2.1 | works with psycopg2 and pg8000, also inspecting and reflecting tables. **Not yet with psycopg 3**, which needs savepoints |
+| SQLAlchemy | 2.1 | works with psycopg 3, psycopg2 and pg8000, also inspecting and reflecting tables |
 
 No tool for business intelligence was tried itself, only the drivers that they use.
 
@@ -83,7 +84,8 @@ tables of 25 columns, listing all 16,000 columns takes a quarter of a second in 
 - Several statements in one text, and all up to a `Sync`, are stored together or not at all if they contain changes and no
   transaction is open, as in PostgreSQL.
 - [Transactions](server.md#transactions) are those of the server. Their isolation is what PostgreSQL calls `REPEATABLE READ`, which is
-  therefore also what a client gets that asks for less. `SERIALIZABLE` is refused. There are no savepoints yet.
+  therefore also what a client gets that asks for less. `SERIALIZABLE` is refused. `SAVEPOINT`, `ROLLBACK TO` and `RELEASE` work, up to
+  1000 in a transaction. Changing a table after a savepoint copies it, because its old version is kept.
 - `SET`, `RESET` and `SHOW` know the settings that drivers use. `statement_timeout` works, up to the limit of the server.
   `default_transaction_read_only` works, too. Others, such as `search_path`, `TimeZone` and `work_mem`, are kept and have no effect. Unknown ones
   are an error.
