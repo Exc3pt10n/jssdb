@@ -25,6 +25,7 @@ impl Drop for Server {
         // Closes the store, which keeps files open.
         self.handle.take();
         let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(self.dir.with_extension("files"));
     }
 }
 
@@ -36,6 +37,8 @@ fn listener() -> TcpListener {
 fn start(name: &str, options: Options) -> Server {
     let dir = std::env::temp_dir().join(format!("jssdb-postgres-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let files = dir.with_extension("files");
+    std::fs::create_dir_all(&files).unwrap();
     let mut store = Store::open(&dir).unwrap();
     store.create_table("t", load_csv(T).unwrap()).unwrap();
     let run = || -> Runner {
@@ -49,6 +52,7 @@ fn start(name: &str, options: Options) -> Server {
         changed: Box::new(|_, _, _| {}),
         checkpoint_at: None,
         checkpoint_failed: Box::new(|_| {}),
+        files: Some(files),
     };
     let mut handle = serve_writes(listener(), writes, options, run()).unwrap();
     let addr = handle.serve_postgres(listener()).unwrap();
@@ -354,6 +358,38 @@ fn transactions() {
         assert!(r[r.len() - 2].starts_with("ERROR 25006"), "{r:?}");
         b.sql("ROLLBACK");
     }
+}
+
+#[test]
+fn tables_and_files() {
+    let s = start("tables", Options::default());
+    std::fs::write(s.dir.with_extension("files").join("n.csv"), "id;name\n1;one\n2;\n").unwrap();
+    let mut c = Client::new(&s);
+    for (sql, tag) in [
+        ("CREATE TABLE n (id BIGINT NOT NULL, name TEXT)", "CREATE TABLE"),
+        ("CREATE TABLE IF NOT EXISTS n (id BIGINT)", "CREATE TABLE"),
+        ("COPY n FROM 'n.csv' (DELIMITER ';')", "COPY 2"),
+        ("CREATE OR REPLACE TABLE m AS SELECT id FROM n", "CREATE TABLE"),
+        ("DROP TABLE m", "DROP TABLE"),
+        ("DROP TABLE IF EXISTS m", "DROP TABLE"),
+        ("BEGIN", "BEGIN"),
+        ("COPY n FROM 'n.csv' WITH (DELIMITER ';', FORMAT csv)", "COPY 2"),
+    ] {
+        assert_eq!(c.sql(sql)[0], tag, "{sql}");
+    }
+    assert_eq!(c.sql("COMMIT"), ["COMMIT", "ready I"]);
+    assert_eq!(c.sql("SELECT count(*), sum(id) FROM n")[1], "row 4|6");
+    for (sql, state) in [("CREATE TABLE n (id BIGINT)", "42P07"), ("DROP TABLE m", "42P01"), ("COPY n FROM 'x.csv'", "22P04"),
+        ("COPY n FROM STDIN", "0A000"), ("CREATE TABLE m (a BIGINT); SELECT 1", "25001")] {
+        let r = c.sql(sql);
+        assert!(r.len() == 2 && r[0].starts_with(&format!("ERROR {state}")) && r[1] == "ready I", "{sql}\n{r:?}");
+    }
+    // As drivers do it, with parameters.
+    c.send(&whole("CREATE TABLE m AS SELECT id FROM n WHERE id > $1", &[Some("1")]));
+    assert_eq!(c.sync(), ["1", "2", "CREATE TABLE", "ready I"]);
+    assert_eq!(c.sql("SELECT * FROM m")[1..3], ["row 2", "row 2"]);
+    c.sql("SET default_transaction_read_only = on");
+    assert!(c.sql("DROP TABLE m")[0].starts_with("ERROR 25006"));
 }
 
 /// Runs until it is stopped.

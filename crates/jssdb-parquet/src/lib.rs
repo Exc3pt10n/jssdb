@@ -204,10 +204,9 @@ fn columns(meta: &ParquetMetaData, options: &Options) -> Result<Vec<Source>> {
     }
     if !refused.is_empty() {
         let list: Vec<_> = refused.iter().map(|(why, names)| format!("\n  {}: {why}", names.join(", "))).collect();
-        // In the words of the command line, which is where files are loaded.
         return Err(Error::Storage(format!(
             "these columns cannot be loaded as they are:{}\n\
-             --without COLUMN leaves a column out, --as COLUMN=TYPE loads it as another type",
+             with 'jssdb import', --without COLUMN leaves a column out, --as COLUMN=TYPE loads it as another type",
             list.concat()
         )));
     }

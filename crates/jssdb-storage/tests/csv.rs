@@ -1,5 +1,5 @@
 //! The CSV loader against a simple one that builds a value per field.
-use jssdb_storage::{Column, Table, load_csv, read_csv_with};
+use jssdb_storage::{Column, CsvOptions, Table, load_csv, read_csv_as, read_csv_as_with, read_csv_with};
 use jssdb_types::{DataType, Field, Meaning, Schema, Value, time};
 use std::io::{self, Read};
 
@@ -260,4 +260,84 @@ fn a_failed_read_is_not_the_end_of_the_file() {
         let e = read_csv_with(Failing(reads), 1 << 10, 2).unwrap_err().to_string();
         assert_eq!(e, "storage error: cannot read csv: gone");
     }
+}
+
+/// A table as CSV, quoted where needed and sometimes where not.
+fn written(t: &Table, delimiter: char, header: &[String], next: &mut impl FnMut() -> usize) -> String {
+    let mut line = |cells: Vec<Option<String>>| {
+        let cell = |c: Option<String>| match c {
+            None => String::new(),
+            Some(c) if c.is_empty() || c.contains([delimiter, '"', '\n', '\r']) || next().is_multiple_of(4) => {
+                format!("\"{}\"", c.replace('"', "\"\""))
+            }
+            Some(c) => c,
+        };
+        cells.into_iter().map(cell).collect::<Vec<_>>().join(&delimiter.to_string()) + "\n"
+    };
+    let mut out = if header.is_empty() { String::new() } else { line(header.iter().cloned().map(Some).collect()) };
+    for r in 0..t.rows() {
+        let cell = |(c, f): (&Column, &Field)| match c.get(r) {
+            Value::Null => None,
+            v => Some(f.show(&v)),
+        };
+        out += &line(t.columns().iter().zip(&t.schema().fields).map(cell).collect());
+    }
+    out
+}
+
+#[test]
+fn types_from_a_table_and_other_delimiters() {
+    let mut next = random(99);
+    let mut loaded = 0;
+    for _ in 0..5000 {
+        let Ok(want) = simple(&file(&mut next)) else { continue };
+        // The table has its columns in another order, and one that the file lacks.
+        let mut fields = want.schema().fields.clone();
+        let by = next() % fields.len();
+        fields.rotate_left(by);
+        fields.push(Field::new("other", DataType::Int64, false));
+        let types = Schema::new(fields);
+        let delimiter = [',', ';', '\t', '|'][next() % 4];
+        let options = CsvOptions { delimiter: delimiter as u8, header: true, types: Some(&types) };
+        let chunk = 1 + next() % 200;
+        let load = |text: &str, o: &CsvOptions| read_csv_as_with(text.as_bytes(), chunk, 2, o).map_err(|e| e.to_string());
+
+        let names: Vec<String> = want.schema().fields.iter().map(|f| f.name.clone()).collect();
+        let text = written(&want, delimiter, &names, &mut next);
+        assert_eq!(contents(&load(&text, &options)), contents(&Ok(want.clone())), "{text:?}");
+        let marked = "\u{feff}".to_string() + &text;
+        assert_eq!(contents(&load(&marked, &options)), contents(&Ok(want.clone())), "{marked:?}");
+        // Without a header the columns are those of the table.
+        let options = CsvOptions { header: false, types: Some(want.schema()), ..options };
+        let text = written(&want, delimiter, &[], &mut next);
+        assert_eq!(contents(&load(&text, &options)), contents(&Ok(want)), "{text:?}");
+        loaded += 1;
+    }
+    assert!(loaded > 4000, "{loaded}");
+}
+
+#[test]
+fn what_does_not_fit_the_table_is_refused() {
+    let types = load_csv("k:i64,s:utf8?,\"p:decimal(9,2)\"\n").unwrap().schema().clone();
+    let error = |text: &str, header| {
+        let o = CsvOptions { delimiter: b';', header, types: Some(&types) };
+        let e = read_csv_as(text.as_bytes(), &o).unwrap_err().to_string();
+        e.strip_prefix("storage error: ").unwrap().to_string()
+    };
+    assert_eq!(error("k;z\n", true), "csv record 1: the table has no column 'z'");
+    assert_eq!(error("k:f64\n", true), "csv record 1: 'k:f64', but the column of the table is i64");
+    assert_eq!(error("k:day\n", true), "csv record 1: the table has no column 'k:day'");
+    assert_eq!(error("", true), "csv record 1: missing header");
+    assert_eq!(error("k;s\n1;a\nx;b\n", true), "csv record 3: 'x' is not i64");
+    assert_eq!(error("k;s\n;b\n", true), "csv record 2: NULL in non-nullable column 'k'");
+    assert_eq!(error("1;a;1\nx;b;1\n", false), "csv record 2: 'x' is not i64");
+    assert_eq!(error("1;a\n", false), "csv record 1: 2 fields, expected 3");
+    assert!(error("k;k\n", true).contains("duplicate"));
+    let load = |text: &str| read_csv_as(text.as_bytes(), &CsvOptions { delimiter: b';', header: true, types: Some(&types) }).unwrap();
+    // A type that is given must be the same, whether NULL is allowed or not.
+    assert_eq!(load("p:decimal(9,2);k:i64?\n1.5;2\n").rows(), 1);
+    for delimiter in [b'"', b'\n', b'\r', 0xc3] {
+        assert!(read_csv_as(&b"k\n"[..], &CsvOptions { delimiter, header: true, types: Some(&types) }).is_err());
+    }
+    assert!(read_csv_as(&b"1\n"[..], &CsvOptions { header: false, ..CsvOptions::default() }).is_err());
 }

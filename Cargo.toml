@@ -10,6 +10,7 @@ publish = false
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
+jssdb-buffer = { path = "crates/jssdb-buffer" }
 jssdb-types = { path = "crates/jssdb-types" }
 jssdb-jqir = { path = "crates/jssdb-jqir" }
 jssdb-storage = { path = "crates/jssdb-storage" }

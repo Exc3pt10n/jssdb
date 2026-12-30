@@ -676,7 +676,12 @@ impl Connection<'_> {
             return match self.transaction.write(&statement, cancel)? {
                 Answer::Changed { rows, done: "inserted" } => Ok(Outcome::Tag(format!("INSERT 0 {rows}"))),
                 Answer::Changed { rows, done: "deleted" } => Ok(Outcome::Tag(format!("DELETE {rows}"))),
-                Answer::Changed { rows, .. } => Ok(Outcome::Tag(format!("UPDATE {rows}"))),
+                Answer::Changed { rows, done: "updated" } => Ok(Outcome::Tag(format!("UPDATE {rows}"))),
+                Answer::Changed { rows, done: "loaded" } => Ok(Outcome::Tag(format!("COPY {rows}"))),
+                Answer::Changed { .. } => {
+                    let drops = matches!(&statement, Statement::Define(d) if d.drops());
+                    Ok(Outcome::Tag(if drops { "DROP TABLE" } else { "CREATE TABLE" }.into()))
+                }
                 Answer::Rows(_) => fail("XX000", "a change returned rows"),
             };
         }
@@ -685,8 +690,10 @@ impl Connection<'_> {
         let Statement::Query(q) = jssdb_sql::compile_with(sql, &tables, &self.environment(false), params)? else {
             return Err(Problem::unsupported("this statement"));
         };
+        let one_used = tables.used.get();
+        let db = self.transaction.tables_for(db, &q.plan)?;
         let bad = |e: jssdb_types::Error| Problem::new("42601", e.to_string());
-        let mut r: QueryResult = if tables.used.get() {
+        let mut r: QueryResult = if one_used {
             let mut db = (*db).clone();
             db.insert(ONE_ROW, one);
             let plan = validate(q.plan.clone(), &db).map_err(bad)?;

@@ -1,7 +1,7 @@
 //! From the pages of one column chunk to typed values.
 
 use bytes::Bytes;
-use jssdb_storage::{Bits, Chunk, ColumnData};
+use jssdb_storage::{Bits, Chunk, Plain};
 use jssdb_types::time::{MICROS_PER_DAY, format_date, format_timestamp};
 use parquet::column::reader::{ColumnReader, ColumnReaderImpl, get_column_reader};
 use parquet::data_type::{DataType, Int96};
@@ -61,7 +61,7 @@ pub(crate) fn chunk(
                 n += 1;
                 Ok(())
             })?;
-            (ColumnData::Bool(out), validity)
+            (Plain::Bool(out), validity)
         }
         (Values::Float, ColumnReader::DoubleColumnReader(r)) => floats(r, rows, |v| *v)?,
         (Values::Float, ColumnReader::FloatColumnReader(r)) => floats(r, rows, |v| f64::from(*v))?,
@@ -74,7 +74,7 @@ pub(crate) fn chunk(
                 offsets.push(text.len());
                 Ok(())
             })?;
-            (ColumnData::Utf8 { offsets, bytes: text }, validity)
+            (Plain::Utf8 { offsets, bytes: text }, validity)
         }
         (Values::Decimal, ColumnReader::ByteArrayColumnReader(r)) => integers(r, rows, |v| big_endian(v.data()))?,
         (Values::Decimal, ColumnReader::FixedLenByteArrayColumnReader(r)) => {
@@ -145,26 +145,26 @@ fn floats<T: DataType>(
     reader: ColumnReaderImpl<T>,
     rows: usize,
     get: impl Fn(&T::T) -> f64,
-) -> Result<(ColumnData, Bits), Failure> {
+) -> Result<(Plain, Bits), Failure> {
     let mut out = Vec::new();
     let validity = each(reader, rows, |v| {
         out.push(v.map_or(0.0, &get));
         Ok(())
     })?;
-    Ok((ColumnData::Float64(out), validity))
+    Ok((Plain::Float64(out), validity))
 }
 
 fn integers<T: DataType>(
     reader: ColumnReaderImpl<T>,
     rows: usize,
     get: impl Fn(&T::T) -> Result<i64, String>,
-) -> Result<(ColumnData, Bits), Failure> {
+) -> Result<(Plain, Bits), Failure> {
     let mut out = Vec::new();
     let validity = each(reader, rows, |v| {
         out.push(v.map_or(Ok(0), &get)?);
         Ok(())
     })?;
-    Ok((ColumnData::Int64(out), validity))
+    Ok((Plain::Int64(out), validity))
 }
 
 /// From a stored integer, which was widened according to its sign.

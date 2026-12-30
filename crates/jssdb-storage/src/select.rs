@@ -1,7 +1,7 @@
 //! Keeping only some rows of a table.
 
 use crate::append::push_bits;
-use crate::{Bits, Column, ColumnData, Dictionary, Table, ZONE_ROWS, get_bit, parallel};
+use crate::{Bits, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, get_bit, parallel};
 use jssdb_types::{Error, Result};
 use std::ops::Range;
 
@@ -21,46 +21,101 @@ fn select_bits(bits: &[u64], kept: &[Range<usize>]) -> Bits {
     out
 }
 
-fn select_values<T: Copy>(values: &[T], kept: &[Range<usize>], len: usize) -> Vec<T> {
-    let mut out = Vec::with_capacity(len);
+/// `room` is the number of places for further values.
+fn select_values<T: Copy>(values: &[T], kept: &[Range<usize>], len: usize, room: usize) -> Vec<T> {
+    let mut out = Vec::with_capacity(len + room);
     kept.iter().for_each(|r| out.extend_from_slice(&values[r.clone()]));
     out
 }
 
+impl Zones {
+    /// Those in `range`.
+    fn slice(&self, range: Range<usize>) -> Zones {
+        match self {
+            Zones::Int64(z) => Zones::Int64(z[range].to_vec()),
+            Zones::Float64(z) => Zones::Float64(z[range].to_vec()),
+            Zones::None => Zones::None,
+        }
+    }
+}
+
+/// Whether each text of the rows `removed` is also in one of the others, whose codes are `kept`.
+fn all_still_used(c: &Column, codes: &[u32], entries: usize, removed: &[Range<usize>], kept: &[u32], validity: Option<&Bits>) -> bool {
+    let (mut missing, mut n) = (vec![false; entries], 0);
+    for r in removed.iter().cloned().flatten().filter(|r| c.validity.as_ref().is_none_or(|v| get_bit(v, *r))) {
+        n += usize::from(!std::mem::replace(&mut missing[codes[r] as usize], true));
+    }
+    if n == 0 {
+        return true;
+    }
+    for (r, code) in kept.iter().enumerate() {
+        if missing[*code as usize] && validity.is_none_or(|v| get_bit(v, r)) {
+            missing[*code as usize] = false;
+            n -= 1;
+            if n == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl Column {
-    /// A copy of the rows in `rows`.
+    /// The rows in `rows`. Numbers and dictionary codes are not copied. The dictionary stays as
+    /// it is, so it may have texts that no row uses.
     pub fn slice(&self, rows: Range<usize>) -> Result<Column> {
         if rows.is_empty() {
-            return Ok(self.select(&[], 0));
+            return Ok(self.select(&[], 0, 0, None));
         }
-        let rows = std::slice::from_ref(&rows);
-        check_ranges(rows, self.len)?;
-        Ok(self.select(rows, rows[0].len()))
+        let kept = std::slice::from_ref(&rows);
+        check_ranges(kept, self.len)?;
+        let data = match &self.data {
+            ColumnData::Int64(d) => ColumnData::Int64(d.slice(rows.clone())),
+            ColumnData::Float64(d) => ColumnData::Float64(d.slice(rows.clone())),
+            ColumnData::Dictionary { codes, dictionary } => {
+                ColumnData::Dictionary { codes: codes.slice(rows.clone()), dictionary: dictionary.clone() }
+            }
+            ColumnData::Bool(_) | ColumnData::Utf8 { .. } => return Ok(self.select(kept, rows.len(), 0, None)),
+        };
+        let zones = if rows.start.is_multiple_of(ZONE_ROWS) {
+            self.zones.slice(rows.start / ZONE_ROWS..rows.end / ZONE_ROWS)
+        } else {
+            Zones::None
+        };
+        Ok(Column::assemble_with(data, self.select_validity(kept, rows.len()), rows.len(), zones))
+    }
+
+    fn select_validity(&self, kept: &[Range<usize>], len: usize) -> Option<Bits> {
+        let validity = self.validity.as_deref().map(|v| select_bits(v, kept));
+        validity.filter(|v| v.iter().map(|w| w.count_ones() as usize).sum::<usize>() < len)
     }
 
     /// The rows in `kept`, `len` in all, in the same representation. A dictionary keeps
-    /// only the entries that are still used.
-    fn select(&self, kept: &[Range<usize>], len: usize) -> Column {
-        let validity = self.validity.as_deref().map(|v| select_bits(v, kept));
-        let nulls = |v: &Bits| v.iter().map(|w| w.count_ones() as usize).sum::<usize>() < len;
-        let validity = validity.filter(nulls);
+    /// only the entries that are still used. Then, `room` more rows can be appended without copying these again.
+    /// `removed` are all other rows, if the caller has them. That saves time if they are few.
+    fn select(&self, kept: &[Range<usize>], len: usize, room: usize, removed: Option<&[Range<usize>]>) -> Column {
+        let validity = self.select_validity(kept, len);
         let data = match &self.data {
             ColumnData::Bool(b) => ColumnData::Bool(select_bits(b, kept)),
-            ColumnData::Int64(d) => ColumnData::Int64(select_values(d, kept, len)),
-            ColumnData::Float64(d) => ColumnData::Float64(select_values(d, kept, len)),
+            ColumnData::Int64(d) => ColumnData::Int64(select_values(d, kept, len, room).into()),
+            ColumnData::Float64(d) => ColumnData::Float64(select_values(d, kept, len, room).into()),
             ColumnData::Utf8 { offsets, bytes } => {
-                let size = kept.iter().map(|r| offsets[r.end] - offsets[r.start]).sum();
-                let (mut to, mut text) = (Vec::with_capacity(len + 1), String::with_capacity(size));
+                let size: usize = kept.iter().map(|r| offsets[r.end] - offsets[r.start]).sum();
+                let (mut to, mut text) = (Vec::with_capacity(len + 1 + room), String::with_capacity(size + size.checked_div(len).unwrap_or(0) * room));
                 to.push(0);
                 for r in kept {
                     let (from, base) = (offsets[r.start], text.len());
                     text.push_str(&bytes[from..offsets[r.end]]);
                     to.extend(offsets[r.start + 1..=r.end].iter().map(|o| o - from + base));
                 }
-                ColumnData::Utf8 { offsets: to, bytes: text }
+                ColumnData::Utf8 { offsets: to.into(), bytes: text.into() }
             }
-            ColumnData::Dictionary { codes, dictionary } => {
-                let mut codes = select_values(codes, kept, len);
+            ColumnData::Dictionary { codes: old, dictionary } => {
+                let mut codes = select_values(old, kept, len, room);
+                if removed.is_some_and(|r| all_still_used(self, old, dictionary.len(), r, &codes, validity.as_ref())) {
+                    let data = ColumnData::Dictionary { codes: codes.into(), dictionary: dictionary.clone() };
+                    return Column::assemble(data, validity, len);
+                }
                 let live = |r: usize| validity.as_ref().is_none_or(|v| get_bit(v, r));
                 let mut used = vec![false; dictionary.len()];
                 codes.iter().enumerate().filter(|(r, _)| live(*r)).for_each(|(_, c)| used[*c as usize] = true);
@@ -73,10 +128,12 @@ impl Column {
                     *c = if live(r) { rank[*c as usize] } else { 0 };
                 }
                 let entries = (0..dictionary.len() as u32).filter(|c| used[*c as usize]);
-                ColumnData::Dictionary { codes, dictionary: Dictionary::from_sorted(entries.map(|c| dictionary.get(c))) }
+                ColumnData::Dictionary { codes: codes.into(), dictionary: Dictionary::from_sorted(entries.map(|c| dictionary.get(c))) }
             }
         };
-        Column::assemble(data, validity, len)
+        // Up to the first gap every row stays where it is.
+        let same = kept.first().filter(|r| r.start == 0).map_or(0, |r| r.end / ZONE_ROWS);
+        Column::assemble_with(data, validity, len, self.zones.slice(0..same))
     }
 }
 
@@ -103,7 +160,7 @@ impl Table {
     pub fn select(&self, kept: &[Range<usize>]) -> Result<Table> {
         check_ranges(kept, self.rows)?;
         let rows = kept.iter().map(Range::len).sum();
-        let columns = self.columns.iter().map(|c| c.select(kept, rows)).collect();
+        let columns = self.columns.iter().map(|c| c.select(kept, rows, 0, None)).collect();
         Ok(Table { schema: self.schema.clone(), columns, rows })
     }
 
@@ -121,28 +178,17 @@ impl Table {
             return Ok(());
         }
         let (kept, rows) = others(removed, self.rows);
+        // An update appends the new versions. Memory that nobody writes to costs nothing.
+        let room = rows / 4;
         let threads = self.copy_threads();
         // Each column replaces its old form at once, so that few exist twice.
-        parallel::map(self.columns.iter_mut(), threads, |c| *c = c.select(&kept, rows));
+        parallel::map(self.columns.iter_mut(), threads, |c| *c = c.select(&kept, rows, room, Some(removed)));
         self.rows = rows;
         Ok(())
     }
 
-    fn copy_threads(&self) -> usize {
+    /// How many threads should copy all columns.
+    pub(crate) fn copy_threads(&self) -> usize {
         if self.rows < ZONE_ROWS { 1 } else { parallel::available().min(self.columns.len()) }
-    }
-
-    /// What `remove` and then `append` would make of a clone, copying each column only once.
-    /// The caller has checked both.
-    pub(crate) fn replaced(&self, removed: &[Range<usize>], added: &Table) -> Table {
-        let (kept, rows) = others(removed, self.rows);
-        let columns = parallel::map(self.columns.iter().zip(&added.columns), self.copy_threads(), |(old, more)| {
-            let mut c = if removed.is_empty() { old.clone_with_room(more) } else { old.select(&kept, rows) };
-            if !more.is_empty() {
-                c.append(more);
-            }
-            c
-        });
-        Table { schema: self.schema.clone(), columns, rows: rows + added.rows }
     }
 }
