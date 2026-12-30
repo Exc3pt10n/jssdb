@@ -2,9 +2,9 @@
 //! straight into typed column parts on all threads and joined at the end. Only
 //! finding the cuts needs a single pass in order, because of quoted line breaks.
 
-use crate::append::push_bits;
-use crate::{Bits, Column, ColumnData, Table, parallel};
-use jssdb_types::{DataType, Error, Field, Meaning, Result, Schema};
+use crate::chunks::{Chunk, join};
+use crate::{ColumnData, Table, parallel};
+use jssdb_types::{Error, Field, Meaning, Result, Schema};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -49,7 +49,7 @@ pub fn read_csv_with(input: impl Read + Send, chunk_bytes: usize, threads: usize
         parsed
     });
 
-    let mut columns: Vec<Vec<Part>> = fields.iter().map(|_| Vec::with_capacity(parsed.len())).collect();
+    let mut columns: Vec<Vec<Chunk>> = fields.iter().map(|_| Vec::with_capacity(parsed.len())).collect();
     let mut rows = 0;
     for chunk in parsed {
         let parts = chunk.map_err(unreadable)?.map_err(|(row, m)| bad_record(rows + row + 2, m))?;
@@ -257,19 +257,7 @@ impl<'a> Records<'a> {
     }
 }
 
-/// The values of one column in one chunk.
-struct Part {
-    data: ColumnData,
-    validity: Bits,
-    nulls: bool,
-    len: usize,
-}
-
-impl Part {
-    fn new(ty: DataType) -> Part {
-        Part { data: ColumnData::empty(ty), validity: vec![], nulls: false, len: 0 }
-    }
-
+impl Chunk {
     fn push(&mut self, field: &Field, span: &Span, text: &str) -> std::result::Result<(), String> {
         let (word, bit) = (self.len / 64, self.len % 64);
         if bit == 0 {
@@ -303,21 +291,6 @@ impl Part {
         };
         if ok { Ok(()) } else { Err(format!("'{}' is not {}", span.text(text), field.type_name())) }
     }
-
-    /// Parts wait for the end of the file, so they should not hold spare memory.
-    fn shrink(&mut self) {
-        self.validity.shrink_to_fit();
-        match &mut self.data {
-            ColumnData::Bool(b) => b.shrink_to_fit(),
-            ColumnData::Int64(d) => d.shrink_to_fit(),
-            ColumnData::Float64(d) => d.shrink_to_fit(),
-            ColumnData::Utf8 { offsets, bytes } => {
-                offsets.shrink_to_fit();
-                bytes.shrink_to_fit();
-            }
-            ColumnData::Dictionary { .. } => {}
-        }
-    }
 }
 
 fn push<T>(to: &mut Vec<T>, value: Option<T>) -> bool {
@@ -325,8 +298,8 @@ fn push<T>(to: &mut Vec<T>, value: Option<T>) -> bool {
 }
 
 /// Parse whole records, one part per column. Errors carry the row within the chunk.
-fn parse(chunk: &[u8], fields: &[Field]) -> std::result::Result<Vec<Part>, (usize, String)> {
-    let mut parts: Vec<Part> = fields.iter().map(|f| Part::new(f.ty)).collect();
+fn parse(chunk: &[u8], fields: &[Field]) -> std::result::Result<Vec<Chunk>, (usize, String)> {
+    let mut parts: Vec<Chunk> = fields.iter().map(|f| Chunk::empty(f.ty)).collect();
     let mut records = Records::new(chunk);
     let mut row = 0;
     while records.next().map_err(|m| (row, m))? {
@@ -338,48 +311,6 @@ fn parse(chunk: &[u8], fields: &[Field]) -> std::result::Result<Vec<Part>, (usiz
         }
         row += 1;
     }
-    parts.iter_mut().for_each(Part::shrink);
+    parts.iter_mut().for_each(Chunk::shrink);
     Ok(parts)
-}
-
-/// Join the parts of one column, freeing each as soon as it is copied.
-fn join(mut parts: Vec<Part>) -> Column {
-    if parts.len() == 1 {
-        let p = parts.remove(0);
-        return Column::assemble(p.data, p.nulls.then_some(p.validity), p.len);
-    }
-    let rows: usize = parts.iter().map(|p| p.len).sum();
-    let nulls = parts.iter().any(|p| p.nulls);
-    let text = |p: &Part| if let ColumnData::Utf8 { bytes, .. } = &p.data { bytes.len() } else { 0 };
-    let text: usize = parts.iter().map(text).sum();
-    let mut data = ColumnData::empty(parts[0].data.data_type());
-    match &mut data {
-        ColumnData::Bool(b) => b.reserve_exact(rows.div_ceil(64)),
-        ColumnData::Int64(d) => d.reserve_exact(rows),
-        ColumnData::Float64(d) => d.reserve_exact(rows),
-        ColumnData::Utf8 { offsets, bytes } => {
-            offsets.reserve_exact(rows);
-            bytes.reserve_exact(text);
-        }
-        ColumnData::Dictionary { .. } => {}
-    }
-    let (mut validity, mut len) = (Bits::with_capacity(if nulls { rows.div_ceil(64) } else { 0 }), 0);
-    for p in parts {
-        if nulls {
-            push_bits(&mut validity, len, &p.validity, p.len);
-        }
-        match (&mut data, p.data) {
-            (ColumnData::Bool(a), ColumnData::Bool(b)) => push_bits(a, len, &b, p.len),
-            (ColumnData::Int64(a), ColumnData::Int64(b)) => a.extend(b),
-            (ColumnData::Float64(a), ColumnData::Float64(b)) => a.extend(b),
-            (ColumnData::Utf8 { offsets, bytes }, ColumnData::Utf8 { offsets: o, bytes: b }) => {
-                let base = bytes.len();
-                offsets.extend(o[1..].iter().map(|o| base + o));
-                bytes.push_str(&b);
-            }
-            _ => unreachable!("parts of a column have one type"),
-        }
-        len += p.len;
-    }
-    Column::assemble(data, nulls.then_some(validity), len)
 }

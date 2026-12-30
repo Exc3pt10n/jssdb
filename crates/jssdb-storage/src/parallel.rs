@@ -2,14 +2,14 @@ use std::num::NonZero;
 use std::sync::Mutex;
 
 /// Threads worth starting for work that keeps the CPU busy.
-pub(crate) fn available() -> usize {
+pub fn available() -> usize {
     std::thread::available_parallelism().map_or(1, NonZero::get)
 }
 
 /// Apply `f` to every item on up to `threads` threads, the calling one included.
 /// Results keep the order of the items. Only one thread at a time runs `items`,
 /// and at most one item per thread is held, so this also suits items that are read.
-pub(crate) fn map<T, R: Send>(
+pub fn map<T, R: Send>(
     items: impl Iterator<Item = T> + Send,
     threads: usize,
     f: impl Fn(T) -> R + Sync,
