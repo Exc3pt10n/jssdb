@@ -85,6 +85,13 @@ fn readers_see_a_replaced_table_whole_and_no_write_goes_to_the_wrong_one() {
     let s = start(&disk, Options::default());
     let done = std::sync::atomic::AtomicBool::new(false);
     let refused = AtomicUsize::new(0);
+    let replace = |c: &mut Client, i: usize| {
+        let columns = ["k, v", "v, k"][i % 2];
+        let q = format!("CREATE OR REPLACE TABLE t AS SELECT {columns} FROM (SELECT i + 10 AS k, k - k + {i} AS v FROM big WHERE i < 1000)");
+        assert_eq!(c.sql(&q), ["DONE 1000 replaced"]);
+    };
+    // The others would delete a row of the original table.
+    replace(&mut Client::new(&s), 150);
     thread::scope(|scope| {
         for _ in 0..2 {
             scope.spawn(|| {
@@ -93,7 +100,7 @@ fn readers_see_a_replaced_table_whole_and_no_write_goes_to_the_wrong_one() {
                     // Each version holds 1000 rows of one kind, and maybe rows with v = 0.
                     let r = c.sql("SELECT sum(v) AS s, min(CASE WHEN v > 0 THEN v END) AS a, max(v) AS b FROM t");
                     let cells: Vec<i64> = r[1][4..].split('\t').map(|x| x.parse().unwrap()).collect();
-                    assert!(cells[0] == 1000 * cells[1] && cells[1] == cells[2] || cells[0] == 400, "{r:?}");
+                    assert!(cells[0] == 1000 * cells[1] && cells[1] == cells[2], "{r:?}");
                 }
             });
         }
@@ -112,9 +119,7 @@ fn readers_see_a_replaced_table_whole_and_no_write_goes_to_the_wrong_one() {
         });
         let mut c = Client::new(&s);
         for i in 1..150 {
-            let columns = ["k, v", "v, k"][i % 2];
-            let q = format!("CREATE OR REPLACE TABLE t AS SELECT {columns} FROM (SELECT i + 10 AS k, k - k + {i} AS v FROM big WHERE i < 1000)");
-            assert_eq!(c.sql(&q), ["DONE 1000 replaced"]);
+            replace(&mut c, i);
         }
         done.store(true, Ordering::SeqCst);
     });
