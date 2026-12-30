@@ -5,6 +5,9 @@
 //! nothing. Expressions run over whole batches. Data-dependent errors count only
 //! on rows that are selected and non-null, which matches row-at-a-time semantics.
 
+mod join;
+mod sort;
+
 use crate::workers::spread;
 use crate::{Limits, kernels as k, sort_rows};
 use jssdb_jqir::{
@@ -12,8 +15,9 @@ use jssdb_jqir::{
 };
 use jssdb_storage::{Column, ColumnData, Database, Dictionary, ZONE_ROWS, Zones, get_bit};
 use jssdb_types::{
-    BinnedSum, DataType, Error, ExactSum, Result, Schema, Value, canonical_f64, cmp_f64,
+    BinnedSum, Cancel, DataType, Error, ExactSum, Result, Schema, Value, canonical_f64, cmp_f64,
 };
+use join::JoinTable;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -536,37 +540,6 @@ fn gather<'a>(v: &Vector<'a>, ty: Option<DataType>, rows: &[u32]) -> Vector<'a> 
     g.finish(ty)
 }
 
-enum JoinIndex {
-    /// First row for key `min + i`; used when build keys are dense integers.
-    Dense { min: i64, first: Vec<u32> },
-    Int(HashMap<i64, u32, IntHash>),
-    Bytes(HashMap<Vec<u8>, u32, IntHash>),
-}
-
-/// Build side of a hash join: columns plus key -> first row, chained by `next`.
-struct JoinTable<'a> {
-    probe_keys: Vec<usize>,
-    /// Types of the output columns; `None` for those no later operator reads.
-    probe_types: Vec<Option<DataType>>,
-    build_types: Vec<Option<DataType>>,
-    cols: Vec<Vector<'a>>,
-    index: JoinIndex,
-    next: Vec<u32>,
-    /// No key occurs twice, so `next` need not be followed.
-    unique: bool,
-}
-
-const END: u32 = u32::MAX;
-
-/// Encode a join key, or return false if any part is NULL.
-fn join_key(cols: &[Vector], keys: &[usize], i: usize, buf: &mut Vec<u8>) -> bool {
-    buf.clear();
-    keys.iter().all(|c| {
-        encode_key(&cols[*c], i, buf);
-        cols[*c].valid.as_ref().is_none_or(|v| get_bit(v, i))
-    })
-}
-
 fn int_at(v: &Vector, i: usize) -> Option<i64> {
     if v.valid.as_ref().is_some_and(|b| !get_bit(b, i)) {
         return None;
@@ -575,79 +548,6 @@ fn int_at(v: &Vector, i: usize) -> Option<i64> {
         Data::I64(d) => Some(d[i]),
         Data::ConstI64(c) => Some(*c),
         _ => unreachable!("integer key"),
-    }
-}
-
-impl<'a> JoinTable<'a> {
-    fn first(&self, cols: &[Vector], i: usize, buf: &mut Vec<u8>) -> u32 {
-        let hit = match &self.index {
-            JoinIndex::Dense { min, first } => int_at(&cols[self.probe_keys[0]], i)
-                .and_then(|k| first.get((k as u64).wrapping_sub(*min as u64) as usize)),
-            JoinIndex::Int(m) => int_at(&cols[self.probe_keys[0]], i).and_then(|k| m.get(&k)),
-            JoinIndex::Bytes(m) => {
-                join_key(cols, &self.probe_keys, i, buf).then(|| m.get(buf)).flatten()
-            }
-        };
-        hit.copied().unwrap_or(END)
-    }
-
-    /// Join one probe batch, emitting output batches of bounded size.
-    fn probe(&self, b: &Batch<'a>, max: usize, emit: Sink<'_, 'a>) -> Result<()> {
-        let (mut left, mut right, mut buf) = (Vec::new(), Vec::new(), Vec::new());
-        let mut flush = |left: &mut Vec<u32>, right: &mut Vec<u32>| -> Result<()> {
-            if left.is_empty() {
-                return Ok(());
-            }
-            let l = b.cols.iter().zip(&self.probe_types).map(|(c, t)| gather(c, *t, left));
-            let r = self.cols.iter().zip(&self.build_types).map(|(c, t)| gather(c, *t, right));
-            let cols = l.chain(r).collect();
-            let len = left.len();
-            left.clear();
-            right.clear();
-            emit(Batch { len, cols, sel: ones(len).into() })
-        };
-        if self.unique {
-            // At most one match per row: write every candidate and advance only on
-            // a hit, because hits are often unpredictable branches.
-            let live = k::count(&b.sel) as usize;
-            left.resize(live + 1, 0);
-            right.resize(live + 1, 0);
-            let mut n = 0;
-            let mut put = |i: usize, row: u32| {
-                left[n] = i as u32;
-                right[n] = row;
-                n += usize::from(row != END);
-            };
-            match (&self.index, &b.cols[self.probe_keys[0]]) {
-                (JoinIndex::Dense { min, first }, Vector { data: Data::I64(d), valid: None }) => {
-                    k::for_each_set(&b.sel, |i| {
-                        let at = (d[i] as u64).wrapping_sub(*min as u64) as usize;
-                        put(i, first.get(at).copied().unwrap_or(END));
-                    });
-                }
-                _ => k::for_each_set(&b.sel, |i| put(i, self.first(&b.cols, i, &mut buf))),
-            }
-            left.truncate(n);
-            right.truncate(n);
-            return flush(&mut left, &mut right);
-        }
-        for w in 0..b.sel.len() {
-            let mut m = b.sel[w];
-            while m != 0 {
-                let i = w * 64 + m.trailing_zeros() as usize;
-                m &= m - 1;
-                let mut row = self.first(&b.cols, i, &mut buf);
-                while row != END {
-                    left.push(i as u32);
-                    right.push(row);
-                    if left.len() == max {
-                        flush(&mut left, &mut right)?;
-                    }
-                    row = self.next[row as usize];
-                }
-            }
-        }
-        flush(&mut left, &mut right)
     }
 }
 
@@ -788,13 +688,14 @@ impl<'a> Pipeline<'a> {
     }
 
     /// Pull morsels from the shared cursor until the source is exhausted.
-    fn work(&self, cursor: &AtomicUsize, o: VectorOptions, sink: Sink<'_, 'a>) -> Result<()> {
+    fn work(&self, cursor: &AtomicUsize, o: VectorOptions, cancel: &Cancel, sink: Sink<'_, 'a>) -> Result<()> {
         let total = self.batches(o.batch);
         loop {
             let begin = cursor.fetch_add(MORSEL_BATCHES, Ordering::Relaxed);
             if begin >= total {
                 return Ok(());
             }
+            cancel.check()?;
             for i in begin..(begin + MORSEL_BATCHES).min(total) {
                 if let Some(b) = self.read(i, o.batch) {
                     self.apply(0, b, o, sink)?;
@@ -861,6 +762,8 @@ struct Exec<'a> {
     db: &'a Database,
     limits: Limits,
     opts: VectorOptions,
+    /// To be checked in every long loop, about once per morsel.
+    cancel: &'a Cancel,
 }
 
 pub fn run(
@@ -868,8 +771,9 @@ pub fn run(
     db: &Database,
     limits: Limits,
     opts: VectorOptions,
+    cancel: &Cancel,
 ) -> Result<Vec<Vec<Value>>> {
-    Exec { plan, db, limits, opts }.rows(plan.root())
+    Exec { plan, db, limits, opts, cancel }.rows(plan.root())
 }
 
 /// Partial result of one worker.
@@ -956,66 +860,6 @@ impl<'a> Exec<'a> {
         }
     }
 
-    #[allow(clippy::needless_range_loop)] // Rows index several arrays at once.
-    fn build(
-        &self,
-        on: &[(usize, usize)],
-        right: &'a Node,
-        types: &[DataType],
-        read: &[bool],
-        probe_types: Vec<Option<DataType>>,
-        build_types: Vec<Option<DataType>>,
-    ) -> Result<JoinTable<'a>> {
-        let gathered: Vec<_> = types.iter().zip(read).map(|(t, r)| r.then_some(*t)).collect();
-        let held = AtomicUsize::new(0);
-        let p = self.pipeline(right, read)?;
-        let mut parts = self.fold(&p, || self.collector(&gathered, &held))?.into_iter();
-        let mut cols = parts.next().expect("at least one worker").cols;
-        parts.for_each(|p| cols.iter_mut().zip(p.cols).for_each(|(a, b)| a.concat(b)));
-        let count = held.into_inner();
-        if count >= END as usize {
-            return Err(Error::ResourceLimit("join build side exceeds 2^32 rows".into()));
-        }
-        let cols: Vec<Vector> = cols.into_iter().zip(&gathered).map(|(g, t)| g.finish(*t)).collect();
-        let build_keys: Vec<usize> = on.iter().map(|(_, r)| *r).collect();
-        let mut next = vec![END; count];
-        let index = if on.len() == 1 && types[build_keys[0]] == DataType::Int64 {
-            let key = |i: usize| int_at(&cols[build_keys[0]], i);
-            let keys = || (0..count).filter_map(key);
-            let (min, max) = (keys().min().unwrap_or(0), keys().max().unwrap_or(0));
-            let range = max as i128 - min as i128 + 1;
-            if range <= 4 * count as i128 + 1024 {
-                let mut first = vec![END; range as usize];
-                for i in 0..count {
-                    if let Some(key) = key(i) {
-                        let slot = &mut first[(key as i128 - min as i128) as usize];
-                        next[i] = std::mem::replace(slot, i as u32);
-                    }
-                }
-                JoinIndex::Dense { min, first }
-            } else {
-                let mut m = HashMap::with_capacity_and_hasher(count, IntHash::new());
-                for i in 0..count {
-                    if let Some(key) = key(i) {
-                        next[i] = m.insert(key, i as u32).unwrap_or(END);
-                    }
-                }
-                JoinIndex::Int(m)
-            }
-        } else {
-            let (mut m, mut buf) = (HashMap::with_hasher(IntHash::new()), Vec::new());
-            for i in 0..count {
-                if join_key(&cols, &build_keys, i, &mut buf) {
-                    next[i] = m.insert(buf.clone(), i as u32).unwrap_or(END);
-                }
-            }
-            JoinIndex::Bytes(m)
-        };
-        let probe_keys = on.iter().map(|(l, _)| *l).collect();
-        let unique = next.iter().all(|n| *n == END);
-        Ok(JoinTable { probe_keys, probe_types, build_types, cols, index, next, unique })
-    }
-
     fn collector<'h>(&self, types: &[Option<DataType>], held: &'h AtomicUsize) -> Collect<'a, 'h> {
         let cols = types.iter().map(|t| Gathered::new(*t)).collect();
         Collect { cols, rows: vec![], held, limits: self.limits }
@@ -1045,52 +889,6 @@ impl<'a> Exec<'a> {
         }
     }
 
-    /// Materialise a sub-plan as rows, for sorting and for the final result.
-    fn rows(&self, node: &'a Node) -> Result<Vec<Vec<Value>>> {
-        match node {
-            Node::Sort { keys, input } => {
-                let mut rows = self.rows(input)?;
-                self.sort(&mut rows, keys);
-                Ok(rows)
-            }
-            Node::Limit { count, input } => {
-                let Node::Sort { keys, input } = &**input else { unreachable!("validated limit") };
-                let keep = usize::try_from(*count).unwrap_or(usize::MAX);
-                if keep > MAX_TOP_ROWS {
-                    let mut rows = self.rows(input)?;
-                    self.sort(&mut rows, keys);
-                    rows.truncate(keep);
-                    return Ok(rows);
-                }
-                let p = self.pipeline(input, &vec![true; self.types(input)?.len()])?;
-                let parts = self.fold(&p, || TopRows { keys, keep, rows: vec![], full: false })?;
-                let mut rows: Vec<_> = parts.into_iter().flat_map(|p| p.rows).collect();
-                sort_rows(&mut rows, keys);
-                rows.truncate(keep);
-                Ok(rows)
-            }
-            _ => {
-                let chunks = self.chunks(node)?;
-                let row = |c: &Chunk, i| c.cols.iter().map(|v| v.value(i)).collect();
-                Ok(chunks.iter().flat_map(|c| (0..c.len).map(move |i| row(c, i))).collect())
-            }
-        }
-    }
-
-    /// Sort pieces in parallel. The standard sort then merges the sorted runs.
-    fn sort(&self, rows: &mut [Vec<Value>], keys: &[SortKey]) {
-        if self.opts.threads > 1 && rows.len() >= MIN_PARALLEL_SORT {
-            let piece = rows.len().div_ceil(self.opts.threads);
-            std::thread::scope(|s| {
-                rows.chunks_mut(piece).for_each(|c| {
-                    s.spawn(|| sort_rows(c, keys));
-                });
-            });
-        }
-        sort_rows(rows, keys);
-    }
-
-    /// Run a pipeline into one partial state per worker. Every consumer is
     /// order-independent (SUM(f64) is exact), so neither the thread count nor
     /// scheduling can change the final result.
     fn fold<P: Partial<'a>>(&self, p: &Pipeline<'a>, new: impl Fn() -> P + Sync) -> Result<Vec<P>> {
@@ -1100,7 +898,7 @@ impl<'a> Exec<'a> {
         let more = || cursor.load(Ordering::Relaxed).saturating_add(piece) < batches;
         let work = || {
             let mut state = new();
-            let r = p.work(&cursor, self.opts, &mut |b| state.consume(&b));
+            let r = p.work(&cursor, self.opts, self.cancel, &mut |b| state.consume(&b));
             if r.is_err() {
                 // Stop the other workers; the query has failed.
                 cursor.store(usize::MAX / 2, Ordering::Relaxed);
@@ -1248,8 +1046,6 @@ impl<'a> Exec<'a> {
 }
 
 /// LIMIT up to this many rows keeps only the best rows while scanning.
-const MAX_TOP_ROWS: usize = 10_000;
-const MIN_PARALLEL_SORT: usize = 20_000;
 /// Fewer groups than this merge faster on one thread than on several.
 const MIN_PARALLEL_MERGE: usize = 20_000;
 
@@ -1273,56 +1069,6 @@ impl<'a> Partial<'a> for Collect<'a, '_> {
     }
 }
 
-/// Keeps the first `keep` rows in sort order, in bounded memory.
-struct TopRows<'a> {
-    keys: &'a [SortKey],
-    keep: usize,
-    rows: Vec<Vec<Value>>,
-    /// Once set, the last of the first `keep` rows is a bound for new ones.
-    full: bool,
-}
-
-impl TopRows<'_> {
-    fn trim(&mut self) {
-        sort_rows(&mut self.rows, self.keys);
-        self.rows.truncate(self.keep);
-        self.full = self.rows.len() == self.keep;
-    }
-
-    /// Cheap pre-check on the first key: is row `i` certainly not in the top?
-    fn loses(&self, b: &Batch, i: usize) -> bool {
-        let (true, Some(k)) = (self.full, self.keys.first()) else { return false };
-        let Some(bound) = self.keep.checked_sub(1).map(|n| &self.rows[n][k.column]) else {
-            return true;
-        };
-        let v = &b.cols[k.column];
-        if v.valid.as_ref().is_some_and(|v| !get_bit(v, i)) {
-            return false;
-        }
-        let o = match (&v.data, bound) {
-            (Data::I64(d), Value::Int64(x)) => d[i].cmp(x),
-            (Data::F64(d), Value::Float64(x)) => cmp_f64(d[i], *x),
-            _ => return false,
-        };
-        if k.descending { o.is_lt() } else { o.is_gt() }
-    }
-}
-
-impl<'a> Partial<'a> for TopRows<'a> {
-    fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
-        k::for_each_set(&b.sel, |i| {
-            if !self.loses(b, i) {
-                self.rows.push(b.cols.iter().map(|c| c.value(i)).collect());
-                if self.rows.len() >= 2 * self.keep + 256 {
-                    self.trim();
-                }
-            }
-        });
-        Ok(())
-    }
-}
-
-/// Ungrouped aggregation has no group ids, so whole-batch kernels apply.
 struct Totals<'a> {
     aggs: &'a [Aggregate],
     states: Vec<Total>,
