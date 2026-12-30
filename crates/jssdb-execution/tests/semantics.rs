@@ -229,3 +229,43 @@ fn union_keeps_repeated_rows_and_the_first_names() {
     let bad = first().union(first().project(vec![("a", arith(ArithOp::Div, col(0), int(0))), ("c", col(1))]));
     assert_eq!(run_all(&d, bad).unwrap_err(), Error::DivisionByZero);
 }
+
+#[test]
+fn window_functions() {
+    let d = db("g:utf8,o:i64?,v:i64?,x:f64,id:i64\na,2,5,-0.0,1\na,1,,1.5,2\nb,,7,nan,3\na,2,1,0.5,4\nb,3,2,2.0,5\na,,4,-1.0,6\n");
+    let w = |name: &str, func, arg| Windowed { name: name.into(), func, arg };
+    let asc = |column| SortKey { column, descending: false, nulls_first: false };
+    let over = |partition: &[usize], order: Vec<SortKey>, funcs| {
+        let n = scan("t", &[0, 1, 2, 3, 4]).window(partition, order, funcs);
+        let width = node_width(&n);
+        let exprs = (4..width).map(|c| (format!("c{c}"), col(c))).collect();
+        run_all(&d, Node::Project { exprs, input: n.into() }.sort(vec![]))
+    };
+    // Rows 1 and 4 are peers; by all columns 4 comes first. NULL is last and its own peer.
+    use WindowFunc::*;
+    let ranks = vec![w("n", RowNumber, None), w("r", Rank, None), w("d", DenseRank, None)];
+    let want = [[1, 3, 2, 2], [2, 1, 1, 1], [3, 2, 2, 2], [4, 2, 2, 2], [5, 1, 1, 1], [6, 4, 4, 3]];
+    assert_eq!(over(&[0], vec![asc(1)], ranks).unwrap(), want.map(|r| r.map(i).to_vec()));
+    let near = vec![w("l", Lag(1), Some(2)), w("m", Lead(2), Some(4)), w("z", Lag(u64::MAX), Some(0))];
+    let want = [vec![i(1), i(1), N, N], vec![i(2), N, i(1), N], vec![i(3), i(2), N, N], vec![i(4), N, i(6), N], vec![i(5), N, N, N], vec![i(6), i(5), N, N]];
+    assert_eq!(over(&[0], vec![asc(1)], near).unwrap(), want);
+    // Peers see each other unless the frame ends at the row. Nothing but NULL sums to NULL.
+    let sums = vec![w("s", Aggregate(AggFunc::Sum), Some(2)), w("t", Running(AggFunc::Sum), Some(2)), w("c", Running(AggFunc::Count), Some(2)), w("a", Aggregate(AggFunc::Count), None)];
+    let want = [vec![i(1), i(6), i(6), i(2), i(3)], vec![i(2), N, N, i(0), i(1)], vec![i(3), i(9), i(9), i(2), i(2)], vec![i(4), i(6), i(1), i(1), i(3)], vec![i(5), i(2), i(2), i(1), i(1)], vec![i(6), i(10), i(10), i(3), i(4)]];
+    assert_eq!(over(&[0], vec![asc(1)], sums).unwrap(), want);
+    // Over everything. NaN is the largest number.
+    let all = vec![w("s", Aggregate(AggFunc::Sum), Some(2)), w("m", Aggregate(AggFunc::Min), Some(3)), w("h", Aggregate(AggFunc::Max), Some(0)), w("r", Rank, None)];
+    let got = over(&[], vec![], all).unwrap();
+    assert_eq!(got, (1..7).map(|n| vec![i(n), i(19), f(-1.0), s("b"), i(1)]).collect::<Vec<_>>());
+    let floats = over(&[0], vec![], vec![w("m", Aggregate(AggFunc::Max), Some(3)), w("s", Aggregate(AggFunc::Sum), Some(3))]).unwrap();
+    assert!(matches!(floats[2][..], [_, Value::Float64(m), Value::Float64(s)] if m.is_nan() && s.is_nan()));
+    assert_eq!(floats[0], vec![i(1), f(1.5), f(1.0)]);
+    // Only a sum that a row sees can overflow.
+    let d = db("a:i64\n9223372036854775807\n1\n-2\n");
+    let sum = |func, descending| scan("t", &[0]).window(&[], vec![SortKey { column: 0, descending, nulls_first: false }], vec![w("s", func, Some(0))]);
+    assert_eq!(run_all(&d, sum(Running(AggFunc::Sum), true)), Err(Error::Overflow));
+    assert_eq!(run_all(&d, sum(Running(AggFunc::Sum), false).sort(vec![])).unwrap()[2], vec![i(i64::MAX), i(i64::MAX - 1)]);
+    // No rows.
+    let none = scan("t", &[0]).filter(boolean(false)).window(&[0], vec![], vec![w("s", RowNumber, None)]);
+    assert!(run_all(&d, none).unwrap().is_empty());
+}

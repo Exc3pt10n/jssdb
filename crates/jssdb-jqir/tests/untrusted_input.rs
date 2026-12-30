@@ -30,6 +30,12 @@ fn sample() -> Plan {
         .aggregate(vec![("c", col(1))], vec![agg("s", AggFunc::Sum, Some(col(0))), agg("n", AggFunc::Count, None)])
         .join(scan("t", &[2, 0]).project(vec![("d", col(0)), ("e", null(Int64))]), &[(0, 0)])
         .union(scan("t", &[2, 0]).project(vec![("c", col(0)), ("s", to_f64(col(1))), ("n", int(1)), ("d", col(0)), ("e", col(1))]))
+        .window(&[2, 0], vec![SortKey { column: 1, ..key }], vec![
+            Windowed { name: "w0".into(), func: WindowFunc::Lag(300), arg: Some(1) },
+            Windowed { name: "w1".into(), func: WindowFunc::DenseRank, arg: None },
+            Windowed { name: "w2".into(), func: WindowFunc::Running(AggFunc::Max), arg: Some(0) },
+            Windowed { name: "w3".into(), func: WindowFunc::Aggregate(AggFunc::Count), arg: None },
+        ])
         .sort(vec![key])
         .slice(2, 3)
         .into_plan(&c)
@@ -64,6 +70,12 @@ fn validator_rejects_bad_plans() {
     assert!(rejects(s().union(scan("t", &[1, 0, 2]))).contains("unite i64 with f64"));
     assert!(rejects(Node::Union { inputs: vec![s()] }).contains("two inputs"));
     assert!(rejects(Node::Union { inputs: vec![] }).contains("two inputs"));
+    let w = |func, arg| s().window(&[0], vec![], vec![Windowed { name: "w".into(), func, arg }]);
+    assert!(rejects(s().window(&[], vec![], vec![])).contains("at least one function"));
+    assert!(rejects(s().window(&[3], vec![], vec![Windowed { name: "w".into(), func: WindowFunc::Rank, arg: None }])).contains("column 3 out of range"));
+    assert!(rejects(w(WindowFunc::Lag(1), Some(3))).contains("argument out of range"));
+    assert!(rejects(w(WindowFunc::Lag(1), None)).contains("needs an argument"));
+    assert!(rejects(w(WindowFunc::Rank, Some(0))).contains("no argument"));
     let like = || text_fn(TextFn::like("a"), col(0));
     assert!(rejects(s().filter(like())).contains("needs utf8"));
     assert!(rejects(s().project(vec![("x", if_else(boolean(true), col(0), col(1)))])).contains("equal types"));

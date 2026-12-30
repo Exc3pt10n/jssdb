@@ -187,6 +187,38 @@ impl Checker<'_> {
                 }
                 all
             }
+            Node::Window { partition, order, funcs, input } => {
+                let mut s = self.node(input, depth + 1)?;
+                let width = s.fields.len();
+                if let Some(c) = partition.iter().chain(order.iter().map(|k| &k.column)).find(|c| **c >= width) {
+                    return bad(format!("window column {c} out of range"));
+                }
+                if funcs.is_empty() {
+                    return bad("window needs at least one function");
+                }
+                for w in funcs {
+                    self.enter(depth)?;
+                    let arg = match w.arg.map(|c| s.fields[..width].get(c)) {
+                        Some(None) => return bad("window argument out of range"),
+                        Some(Some(f)) => Some((f.ty, f.nullable)),
+                        None => None,
+                    };
+                    use WindowFunc::*;
+                    let (ty, nullable) = match (w.func, arg) {
+                        (RowNumber | Rank | DenseRank, None) => (DataType::Int64, false),
+                        (RowNumber | Rank | DenseRank, Some(_)) => return bad("a ranking function has no argument"),
+                        (Aggregate(AggFunc::Count) | Running(AggFunc::Count), _) => (DataType::Int64, false),
+                        (_, None) => return bad("window function needs an argument"),
+                        (Lag(_) | Lead(_), Some((ty, _))) => (ty, true),
+                        (Aggregate(AggFunc::Sum) | Running(AggFunc::Sum), Some((ty @ (DataType::Bool | DataType::Utf8), _))) => {
+                            return bad(format!("cannot sum {ty}"));
+                        }
+                        (Aggregate(_) | Running(_), Some(a)) => a,
+                    };
+                    s.fields.push(Field::new(w.name.clone(), ty, nullable));
+                }
+                Schema::new(s.fields)
+            }
             Node::Sort { keys, input } => {
                 let s = self.node(input, depth + 1)?;
                 if let Some(k) = keys.iter().find(|k| k.column >= s.fields.len()) {
@@ -297,6 +329,7 @@ pub fn node_width(n: &Node) -> usize {
         Node::Join { kind: JoinKind::Semi | JoinKind::Anti, left, .. } => node_width(left),
         Node::Join { left, right, .. } => node_width(left) + node_width(right),
         Node::Union { inputs } => inputs.first().map_or(0, node_width),
+        Node::Window { funcs, input, .. } => node_width(input) + funcs.len(),
         Node::Filter { input, .. } | Node::Sort { input, .. } | Node::Limit { input, .. } => node_width(input),
     }
 }

@@ -8,7 +8,7 @@ use crate::cost::PlanFeatures;
 use crate::expr::{children, column_op_literal, conjuncts, eval, for_each_column, size};
 use crate::mix;
 use crate::stats::{Statistics, TableStatistics, distinct_estimate};
-use jssdb_jqir::{JoinKind, ArithOp, CmpOp, Expr, Node, TextFn, ValidatedPlan};
+use jssdb_jqir::{JoinKind, ArithOp, CmpOp, Expr, Node, TextFn, ValidatedPlan, WindowFunc};
 use jssdb_types::Value;
 use std::collections::BTreeMap;
 
@@ -181,7 +181,7 @@ impl<'s> Estimator<'s> {
             Node::Join { left, right, .. } => vec![self.walk(left), self.walk(right)],
             Node::Union { inputs } => inputs.iter().map(|n| self.walk(n)).collect(),
             Node::Filter { input, .. } | Node::Project { input, .. } | Node::Aggregate { input, .. }
-            | Node::Sort { input, .. } | Node::Limit { input, .. } => vec![self.walk(input)],
+            | Node::Window { input, .. } | Node::Sort { input, .. } | Node::Limit { input, .. } => vec![self.walk(input)],
         };
         self.derive(node, inputs)
     }
@@ -220,6 +220,33 @@ impl<'s> Estimator<'s> {
                     });
                 }
                 self.join(*kind, on, l, r)
+            }
+            (Node::Window { partition, funcs, .. }, Some(mut r), _) => {
+                self.touch_all(&r);
+                self.features.sort_work += sort_work(r.rows, r.rows);
+                self.features.aggregate_rows += r.rows * funcs.len() as f64;
+                let parts = partition.iter().map(|c| r.cols[*c].distinct.max(1.0)).product::<f64>().min(r.rows);
+                for w in funcs {
+                    let new = |distinct: f64| Col {
+                        origin: None,
+                        distinct,
+                        domain: distinct,
+                        null_fraction: 0.0,
+                        lo: f64::NAN,
+                        hi: f64::NAN,
+                        bytes: 8.0,
+                    };
+                    let col = match (w.func, w.arg) {
+                        (WindowFunc::Lag(_) | WindowFunc::Lead(_), Some(c)) => Col { origin: None, ..r.cols[c].clone() },
+                        (WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank, _) => {
+                            new(if parts > 0.0 { r.rows / parts } else { 0.0 })
+                        }
+                        _ => new(r.rows),
+                    };
+                    r.cols.push(col);
+                }
+                // The sample has no values for the new columns.
+                Rel { sample: None, scan: None, full: false, ..r }
             }
             (Node::Sort { .. }, Some(r), _) => {
                 self.touch_all(&r);
@@ -619,6 +646,13 @@ fn shape_expr(e: &Expr) -> u64 {
     hash(tag, &kids)
 }
 
+fn sort_keys(keys: &[jssdb_jqir::SortKey]) -> u64 {
+    let key = |k: &jssdb_jqir::SortKey| {
+        (k.column as u64) << 2 | u64::from(k.descending) << 1 | u64::from(k.nulls_first)
+    };
+    hash(19, &keys.iter().map(key).collect::<Vec<_>>())
+}
+
 fn shape(n: &Node) -> u64 {
     let exprs = |es: &[(String, Expr)]| hash(20, &es.iter().map(|(_, e)| shape_expr(e)).collect::<Vec<_>>());
     match n {
@@ -642,12 +676,24 @@ fn shape(n: &Node) -> u64 {
             }
         }
         Node::Union { inputs } => hash(23, &inputs.iter().map(shape).collect::<Vec<_>>()),
-        Node::Sort { keys, input } => {
-            let key = |k: &jssdb_jqir::SortKey| {
-                (k.column as u64) << 2 | u64::from(k.descending) << 1 | u64::from(k.nulls_first)
+        Node::Window { partition, order, funcs, input } => {
+            let partition: Vec<u64> = partition.iter().map(|c| *c as u64).collect();
+            let func = |w: &jssdb_jqir::Windowed| {
+                let kind = match w.func {
+                    WindowFunc::RowNumber => 0,
+                    WindowFunc::Rank => 1,
+                    WindowFunc::DenseRank => 2,
+                    WindowFunc::Lag(_) => 3,
+                    WindowFunc::Lead(_) => 4,
+                    WindowFunc::Aggregate(f) => 8 + f as u64,
+                    WindowFunc::Running(f) => 16 + f as u64,
+                };
+                hash(kind, &[w.arg.map_or(0, |c| c as u64 + 1)])
             };
-            hash(18, &[hash(19, &keys.iter().map(key).collect::<Vec<_>>()), shape(input)])
+            let funcs: Vec<u64> = funcs.iter().map(func).collect();
+            hash(24, &[hash(25, &partition), sort_keys(order), hash(26, &funcs), shape(input)])
         }
+        Node::Sort { keys, input } => hash(18, &[sort_keys(keys), shape(input)]),
         // The count matters only through the estimated size, like a literal.
         Node::Limit { input, .. } => hash(21, &[shape(input)]),
     }

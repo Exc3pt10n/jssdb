@@ -68,6 +68,9 @@ pub(crate) fn compile_change(sql: &str, edit: Edit, catalog: &dyn Catalog) -> Re
         if a.has_subquery {
             return unsupported(a.pos, "subqueries in DELETE and UPDATE");
         }
+        if a.has_window {
+            return semantic(a.pos, "window functions are not allowed in DELETE and UPDATE");
+        }
         for_each_column(a, &mut |_, name| {
             used.insert(name.to_string());
         });

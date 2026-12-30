@@ -79,6 +79,16 @@ impl<'a> Exec<'a> {
                 return Ok(vec![Chunk { len: rows.len(), cols, _held: held }]);
             }
         };
+        self.sorted(input, keys, keep, &types)
+    }
+
+    pub(super) fn sorted(
+        &self,
+        input: &'a Node,
+        keys: &[SortKey],
+        keep: Range<usize>,
+        types: &[DataType],
+    ) -> Result<Vec<Chunk<'a>>> {
         self.sort(input, keys, keep, |chunks, sorted| {
             let width: usize = types.iter().map(|t| Gathered::width(Some(*t))).sum();
             let mut held = self.memory.hold(sorted.len() * width)?;
@@ -121,11 +131,11 @@ impl<'a> Exec<'a> {
 
 /// One row while sorting.
 #[derive(Clone, Copy)]
-struct Entry {
+pub(super) struct Entry {
     /// Orders rows by the first key; equal prefixes say nothing.
-    prefix: u64,
-    chunk: u32,
-    row: u32,
+    pub(super) prefix: u64,
+    pub(super) chunk: u32,
+    pub(super) row: u32,
 }
 
 /// Sort the rows of `chunks` with a number of threads and buckets that suits their size.
@@ -313,11 +323,11 @@ impl<'c, 'a> RowOrder<'c, 'a> {
     }
 }
 
-fn is_null(v: &Vector, i: usize) -> bool {
+pub(super) fn is_null(v: &Vector, i: usize) -> bool {
     v.valid.as_ref().is_some_and(|b| !get_bit(b, i))
 }
 
-fn int(d: &Data, i: usize) -> i64 {
+pub(super) fn int(d: &Data, i: usize) -> i64 {
     match d {
         Data::I64(d) => d[i],
         Data::ConstI64(c) => *c,
@@ -325,7 +335,7 @@ fn int(d: &Data, i: usize) -> i64 {
     }
 }
 
-fn float(d: &Data, i: usize) -> f64 {
+pub(super) fn float(d: &Data, i: usize) -> f64 {
     match d {
         Data::F64(d) => d[i],
         Data::ConstF64(c) => *c,
@@ -351,7 +361,7 @@ fn prefix(d: &Data, i: usize) -> u64 {
 }
 
 /// `semantic_cmp` of two values that are not NULL.
-fn compare_values(x: &Data, i: usize, y: &Data, j: usize) -> std::cmp::Ordering {
+pub(super) fn compare_values(x: &Data, i: usize, y: &Data, j: usize) -> std::cmp::Ordering {
     match x {
         Data::I64(_) | Data::ConstI64(_) => int(x, i).cmp(&int(y, j)),
         Data::F64(_) | Data::ConstF64(_) => cmp_f64(float(x, i), float(y, j)),
@@ -364,7 +374,7 @@ fn compare_values(x: &Data, i: usize, y: &Data, j: usize) -> std::cmp::Ordering 
 }
 
 /// Column `c` of the given rows.
-fn take<'a>(chunks: &[Chunk<'a>], c: usize, ty: DataType, rows: &[Entry]) -> Vector<'a> {
+pub(super) fn take<'a>(chunks: &[Chunk<'a>], c: usize, ty: DataType, rows: &[Entry]) -> Vector<'a> {
     let at = |e: &Entry| (&chunks[e.chunk as usize].cols[c], e.row as usize);
     let data = rows.iter().map(|e| (&at(e).0.data, e.row as usize));
     let data = match ty {

@@ -515,6 +515,30 @@ fn subqueries_in_select_and_order_by() {
 }
 
 #[test]
+fn window_functions() {
+    let q = "SELECT id, row_number() OVER (PARTITION BY g ORDER BY id DESC), rank() OVER (ORDER BY g), dense_rank() OVER (ORDER BY g) FROM t";
+    assert_eq!(rows(q), ["1 2 1 1", "2 2 3 2", "3 1 1 1", "4 1 5 3", "5 1 3 2"]);
+    assert_eq!(rows("SELECT id, lag(n) OVER (ORDER BY id), lead(id, 2) OVER (ORDER BY id) + 1 FROM t"), ["1 NULL 4", "2 10 5", "3 NULL 6", "4 30 NULL", "5 40 NULL"]);
+    // Peers share a value unless the frame counts rows. n is 10, NULL, 30, 40, 50.
+    assert_eq!(rows("SELECT id, sum(n) OVER (ORDER BY g), sum(n) OVER (ORDER BY g, id ROWS UNBOUNDED PRECEDING) FROM t"), ["1 40 10", "2 90 40", "3 40 40", "4 130 130", "5 90 90"]);
+    assert_eq!(rows("SELECT id, n / sum(n) OVER (), avg(n) OVER (PARTITION BY g), count(*) OVER () FROM t WHERE id > 2"), ["3 0 30.0 3", "4 0 40.0 3", "5 0 50.0 3"]);
+    assert_eq!(rows("SELECT id, avg(p) OVER (), max(p) OVER (ORDER BY id), min(r) OVER () FROM m"), ["1 6.983333333333333 10.50 0.125", "2 6.983333333333333 10.50 0.125", "3 6.983333333333333 10.50 0.125"]);
+    // Computed after grouping and HAVING, and before DISTINCT, ORDER BY and LIMIT.
+    assert_eq!(rows("SELECT g, sum(n), sum(sum(n)) OVER (ORDER BY g), rank() OVER (ORDER BY count(*) DESC) FROM t GROUP BY g"), ["NULL 40 130 3", "a 40 40 1", "b 50 90 1"]);
+    assert_eq!(rows("SELECT g, count(*) OVER () FROM t GROUP BY g HAVING g IS NOT NULL"), ["a 2", "b 2"]);
+    assert_eq!(rows("SELECT DISTINCT count(*) OVER (PARTITION BY g) FROM t"), ["1", "2"]);
+    assert_eq!(rows("SELECT id FROM t ORDER BY count(*) OVER (PARTITION BY g), id DESC LIMIT 3"), ["4", "5", "3"]);
+    assert_eq!(rows("SELECT id, count(*) OVER () AS c FROM t ORDER BY c, id LIMIT 1"), ["1 5"]);
+    // The first row of each group, and a subquery beside and inside a window function.
+    assert_eq!(rows("SELECT g, id FROM (SELECT g, id, row_number() OVER (PARTITION BY g ORDER BY id) AS i FROM t) WHERE i = 1"), ["NULL 4", "a 1", "b 2"]);
+    assert_eq!(rows("SELECT max(id + (SELECT max(id) FROM u)) OVER (), (SELECT count(*) FROM u WHERE u.id = t.id) FROM t WHERE id > 3"), ["14 0", "14 0"]);
+    assert_eq!(rows("SELECT sum(n) + (SELECT max(id) FROM u), sum(sum(n) + (SELECT max(id) FROM u)) OVER () FROM t"), ["139 139"]);
+    assert_eq!(rows("SELECT id FROM t WHERE id IN (SELECT row_number() OVER (ORDER BY w) FROM u)"), ["1", "2", "3", "4"]);
+    // These names are functions only before a parenthesis.
+    assert_eq!(names("SELECT id AS rank, n AS row_number FROM t"), ["rank", "row_number"]);
+}
+
+#[test]
 fn with_definitions() {
     let q = "WITH a AS (SELECT id, n FROM t WHERE id > 1), b(k) AS (SELECT id + 1 FROM a) SELECT a.id, k FROM a, b WHERE k = a.id";
     assert_eq!(rows(q), ["3 3", "4 4", "5 5"]);

@@ -44,11 +44,13 @@ LIMIT n [OFFSET m]
   for a value that already has the type or for `NULL`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
 - `(SELECT ...)` as a value.
+- Window functions in `SELECT` and `ORDER BY`: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG(x [, rows])`, `LEAD(x [, rows])` and
+  `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each with `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS UNBOUNDED PRECEDING])`.
 - `SUBSTRING(s FROM a FOR b)` or `SUBSTRING(s, a, b)`, the length being optional, for constant positions from 1.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
-Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, `WITH RECURSIVE`, window functions, other scalar
+Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, `WITH RECURSIVE`, other window functions and frames, other scalar
 functions, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`.
 
 ## INSERT
@@ -163,6 +165,11 @@ A `RIGHT JOIN` is a `LEFT JOIN` with its sides exchanged. A `FULL JOIN` is a `LE
 the right side without a match, so both of its sides are evaluated twice. The tables before either one are joined
 first, by their own `ON` alone. An equality in `WHERE` is therefore no key for them: write
 `a JOIN b ON a.x = b.x RIGHT JOIN c ...`. Behind a comma (`a, b RIGHT JOIN c`) they are refused.
+
+**Window functions** see the rows after `WHERE`, `GROUP BY` and `HAVING`, and before `DISTINCT` and `LIMIT`. To filter by one, put it into a
+subquery in `FROM`. An aggregate with `ORDER BY` covers the rows up to the current one and all that are equal to it in
+the order; with `ROWS UNBOUNDED PRECEDING` it ends at the current row. Rows that the order leaves equal are ordered by the
+other columns the query reads, so that results do not change from run to run, but better name a column that settles it.
 
 **Subqueries** become joins, so none runs once per row.
 
