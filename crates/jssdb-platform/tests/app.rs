@@ -722,6 +722,30 @@ fn values_of_roles_are_only_values() {
     assert!(report(&p, "summe", &reach, store.database()).unwrap().lines.is_empty());
 }
 
+/// Users that came after the start count as much as those before it.
+#[test]
+fn a_door_once_closed_stays_closed() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let root = f.0.join("p");
+    let (store, project) = (Store::open(root.join("datenbank")).unwrap(), Project::read(&root).unwrap().0);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, project, store, Options::default()));
+    let status = || {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET /api/app HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer[9..12].to_string()
+    };
+    assert_eq!(status(), "200");
+    f.ok(&["nutzer", "@p", "chef", "--rollen", "alles"]);
+    assert_eq!(status(), "401");
+    fs::remove_file(f.0.join("p/zugang/nutzer.yaml")).unwrap();
+    assert_eq!(status(), "401");
+}
+
 #[test]
 fn users_sign_in_and_get_what_their_roles_allow() {
     let f = with_roles();

@@ -19,7 +19,7 @@ use jssdb_types::{Field, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -55,8 +55,8 @@ struct Web {
     user: String,
     users: Users,
     sessions: Sessions,
-    /// There were users at the start. If their file disappears, nobody may do anything.
-    closed: bool,
+    /// There have been users since the start. If their file disappears, nobody may do anything.
+    closed: AtomicBool,
     tls: Option<Tls>,
     backups: Option<PathBuf>,
     /// When the last backup was tried, and what went wrong.
@@ -80,7 +80,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
             "für andere Rechner braucht es ein Zertifikat (--zertifikat und --schluessel) und Nutzer (jssdb app nutzer)"));
     }
     let sessions = Sessions::new().map_err(invalid)?;
-    let web = Arc::new(Web { app, addr, user: user(), users, sessions, closed, tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()) });
+    let web = Arc::new(Web { app, addr, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()) });
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
     let keeper = web.clone();
@@ -147,10 +147,13 @@ impl Web {
     fn person(&self, r: &Request) -> Result<Person, Failure> {
         let users = self.users.read().map_err(|e| ("500 Internal Server Error", e))?;
         let users = match users {
-            None if !self.closed => {
+            None if !self.closed.load(Ordering::Relaxed) => {
                 return Ok(Person { name: self.user.clone(), roles: vec![EVERYTHING.into()], token: String::new() });
             }
-            users => users.unwrap_or_default(),
+            users => {
+                self.closed.store(true, Ordering::Relaxed);
+                users.unwrap_or_default()
+            }
         };
         let token = r.cookie(&self.cookie()).unwrap_or("");
         let (name, User { roles, .. }) =
