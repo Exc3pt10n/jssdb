@@ -7,10 +7,12 @@ mod dir;
 mod format;
 mod log;
 mod manifest;
+mod recover;
 
 pub use dir::{Dir, DirFile};
 #[doc(hidden)]
 pub use format::crc32c;
+pub use recover::{Recovered, count};
 
 use jssdb_storage::{Database, Table};
 use jssdb_types::Value;
@@ -334,6 +336,37 @@ impl Store {
     pub fn damaged(&self) -> &[TableReport] {
         &self.damaged
     }
+
+    /// Read what is left of a damaged table: the rows in which every column but
+    /// those in `without` is intact, with the rows in the log. Changes nothing.
+    /// To keep the result, store it under another name with `create_table`, or
+    /// give up everything else with `replace_table`.
+    pub fn recover_table(&self, name: &str, without: &[&str]) -> Result<Recovered> {
+        let Some(report) = self.damaged.iter().find(|d| d.table == name) else {
+            return Err(Error::Rejected(match self.db.table(name) {
+                Some(_) => format!("table '{name}' is not damaged"),
+                None => format!("no table '{name}'"),
+            }));
+        };
+        let entry = &self.manifest.tables[name];
+        let fields = &entry.schema.fields;
+        if let Some(c) = without.iter().find(|c| fields.iter().all(|f| f.name != **c)) {
+            return Err(Error::Rejected(format!("table '{name}' has no column '{c}'")));
+        }
+        let chosen: Vec<usize> = (0..fields.len()).filter(|i| !without.contains(&&*fields[*i].name)).collect();
+        if chosen.is_empty() {
+            return Err(Error::Rejected("no column is left".into()));
+        }
+        let mut out = entry.recover(&*self.dir, &chosen).map_err(|e| within(&report.file, e))?;
+        for (_, payload) in self.kept.iter().filter(|(id, _)| *id == entry.id) {
+            let Some((_, _, batch)) = self.manifest.read_append(payload)? else { continue };
+            let columns = chosen.iter().map(|c| batch.columns()[*c].clone()).collect();
+            let batch = Table::new(recover::select(&entry.schema, &chosen), columns).map_err(format::damaged)?;
+            out.table.append(&batch).map_err(format::damaged)?;
+        }
+        Ok(out)
+    }
+
     pub fn recovery(&self) -> Recovery {
         self.recovery
     }
@@ -358,7 +391,7 @@ impl Store {
         }
         self.db.table(name).ok_or_else(|| {
             Error::Rejected(match self.manifest.tables.contains_key(name) {
-                true => format!("table '{name}' is damaged; it can only be replaced or dropped"),
+                true => format!("table '{name}' is damaged; it can only be recovered, replaced or dropped"),
                 false => format!("no table '{name}'"),
             })
         })

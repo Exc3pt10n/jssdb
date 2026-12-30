@@ -59,7 +59,7 @@ fn facts(r: &TableReport) -> (&str, &str, u64, u64) {
     (&r.table, &r.file, r.rows, r.logged_rows)
 }
 
-fn batch(r: &mut Rng, t: &Table, n: usize) -> Table {
+pub fn batch(r: &mut Rng, t: &Table, n: usize) -> Table {
     let fields = t.schema().fields.clone();
     Table::from_rows(fields.clone(), &rows(r, &fields, n)).unwrap()
 }
