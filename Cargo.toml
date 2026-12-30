@@ -9,11 +9,11 @@ rust-version = "1.101"
 publish = false
 
 [workspace.dependencies]
-nexus-types = { path = "crates/nexus-types" }
-nexus-nqir = { path = "crates/nexus-nqir" }
-nexus-storage = { path = "crates/nexus-storage" }
-nexus-execution = { path = "crates/nexus-execution" }
-nexus-hardware = { path = "crates/nexus-hardware" }
+jssdb-types = { path = "crates/jssdb-types" }
+jssdb-jqir = { path = "crates/jssdb-jqir" }
+jssdb-storage = { path = "crates/jssdb-storage" }
+jssdb-execution = { path = "crates/jssdb-execution" }
+jssdb-hardware = { path = "crates/jssdb-hardware" }
 
 [profile.release]
 lto = "thin"

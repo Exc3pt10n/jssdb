@@ -1,4 +1,4 @@
-# NEXUS DB
+# JSSDB
 
 An experimental analytical query engine in Rust. The question behind it: how much
 hardware work per query can be avoided by choosing data representation, algorithms,
@@ -9,7 +9,7 @@ persistence or learning yet. See [known limitations](docs/known-limitations.md).
 
 ## What works
 
-- **NQIR**, a typed, versioned, validated query representation with text and binary
+- **JQIR**, a typed, versioned, validated query representation with text and binary
   forms: scan, filter, project, aggregate, group, inner join, sort, limit.
 - A **reference interpreter** that serves as the correctness oracle.
 - A **vectorized backend**: AVX2 kernels with a portable fallback, parallel scans,
@@ -25,17 +25,17 @@ case set `CARGO_TARGET_DIR` to a short directory.
 
 ```
 cargo build --release
-cargo run --release --bin nexus -- run examples/revenue.nqir --table orders=examples/orders.csv --check
+cargo run --release --bin jssdb -- run examples/revenue.jqir --table orders=examples/orders.csv --check
 ```
 
-`cargo test --workspace` runs every test. `NEXUS_SEED` and `NEXUS_CASES` steer the
+`cargo test --workspace` runs every test. `JSSDB_SEED` and `JSSDB_CASES` steer the
 random-plan tests. Benchmarks: [methodology](docs/benchmark-methodology.md),
 [results](docs/performance-results.md).
 
 ## Documentation
 
 [Architecture](docs/architecture.md) ·
-[NQIR specification](docs/nqir-specification.md) ·
+[JQIR specification](docs/jqir-specification.md) ·
 [Execution](docs/execution-engine.md) ·
 [Storage](docs/storage-design.md) ·
 [Optimizer](docs/optimizer-design.md) ·

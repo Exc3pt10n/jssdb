@@ -1,6 +1,6 @@
 # Hardware
 
-`nexus hardware` prints the detected profile. On the development machine:
+`jssdb hardware` prints the detected profile. On the development machine:
 
 | | |
 |---|---|
@@ -11,7 +11,7 @@
 | GPU | AMD Radeon RX 7900 XTX, Vulkan 1.4, driver 26.12.1 |
 | System | Windows 11, Rust 1.101.0, MSVC 14.52 linker |
 
-Memory, core types and driver were read with Windows tools, not by NEXUS. Physical core
+Memory, core types and driver were read with Windows tools, not by JSSDB. Physical core
 count, NUMA layout and memory bandwidth are not detected.
 
 **CPU backends**: AVX2 or portable, chosen at runtime. Other architectures use the

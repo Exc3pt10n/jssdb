@@ -1,0 +1,199 @@
+//! Logical types, values and scalar semantics shared by every JSSDB backend.
+//! The normative description of these semantics is `docs/jqir.md`.
+#![forbid(unsafe_code)]
+
+mod exact_sum;
+pub use exact_sum::{BinnedSum, ExactSum};
+
+use std::cmp::Ordering;
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DataType {
+    Bool,
+    Int64,
+    Float64,
+    Utf8,
+}
+
+impl DataType {
+    pub fn name(self) -> &'static str {
+        match self {
+            DataType::Bool => "bool",
+            DataType::Int64 => "i64",
+            DataType::Float64 => "f64",
+            DataType::Utf8 => "utf8",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "bool" => DataType::Bool,
+            "i64" => DataType::Int64,
+            "f64" => DataType::Float64,
+            "utf8" => DataType::Utf8,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for DataType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A single logical value. `Null` is untyped here; plans carry the type.
+#[derive(Clone, Debug)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int64(i64),
+    Float64(f64),
+    Utf8(String),
+}
+
+impl Value {
+    pub fn data_type(&self) -> Option<DataType> {
+        Some(match self {
+            Value::Null => return None,
+            Value::Bool(_) => DataType::Bool,
+            Value::Int64(_) => DataType::Int64,
+            Value::Float64(_) => DataType::Float64,
+            Value::Utf8(_) => DataType::Utf8,
+        })
+    }
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    /// Semantic order of two values of one type; `Null` sorts last.
+    pub fn semantic_cmp(&self, other: &Value) -> Ordering {
+        match (self, other) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) => Ordering::Greater,
+            (_, Value::Null) => Ordering::Less,
+            (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+            (Value::Int64(a), Value::Int64(b)) => a.cmp(b),
+            (Value::Float64(a), Value::Float64(b)) => cmp_f64(*a, *b),
+            (Value::Utf8(a), Value::Utf8(b)) => a.as_bytes().cmp(b.as_bytes()),
+            _ => unreachable!("validated plans never compare different types"),
+        }
+    }
+
+    /// Refines `semantic_cmp` by ordering -0.0 before +0.0. Used only to break
+    /// sort ties, so that LIMIT cannot depend on physical row order.
+    pub fn tiebreak_cmp(&self, other: &Value) -> Ordering {
+        self.semantic_cmp(other).then_with(|| match (self, other) {
+            (Value::Float64(a), Value::Float64(b)) if *a == 0.0 && *b == 0.0 => a.total_cmp(b),
+            _ => Ordering::Equal,
+        })
+    }
+}
+
+/// Semantic equality: NULL equals NULL, NaN equals NaN, -0.0 equals +0.0.
+/// This is result/grouping equality, not the three-valued `=` operator.
+impl PartialEq for Value {
+    fn eq(&self, other: &Value) -> bool {
+        match (self.data_type(), other.data_type()) {
+            (Some(a), Some(b)) if a != b => false,
+            _ => self.semantic_cmp(other) == Ordering::Equal,
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Null => f.write_str("NULL"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Int64(v) => write!(f, "{v}"),
+            Value::Float64(v) => write!(f, "{v:?}"),
+            Value::Utf8(s) => f.write_str(s),
+        }
+    }
+}
+
+/// Total order over f64: -inf < ... < -0 == +0 < ... < +inf < NaN, NaN == NaN.
+#[inline]
+pub fn cmp_f64(a: f64, b: f64) -> Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+}
+
+/// Collapse all NaNs to one payload and -0.0 to +0.0.
+#[inline]
+pub fn canonical_f64(v: f64) -> f64 {
+    if v.is_nan() { f64::NAN } else { v + 0.0 }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub name: String,
+    pub ty: DataType,
+    pub nullable: bool,
+}
+
+impl Field {
+    pub fn new(name: impl Into<String>, ty: DataType, nullable: bool) -> Self {
+        Field { name: name.into(), ty, nullable }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Schema {
+    pub fields: Vec<Field>,
+}
+
+impl Schema {
+    pub fn new(fields: Vec<Field>) -> Self {
+        Schema { fields }
+    }
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.fields.iter().position(|f| f.name == name)
+    }
+    /// FNV-1a over a length-prefixed encoding. Detects accidental schema drift
+    /// between plan and table. It is not a cryptographic commitment.
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut eat = |bytes: &[u8]| {
+            for b in bytes {
+                h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        for f in &self.fields {
+            eat(&(f.name.len() as u64).to_le_bytes());
+            eat(f.name.as_bytes());
+            eat(&[f.ty as u8, u8::from(f.nullable)]);
+        }
+        h
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Malformed serialized input.
+    Parse(String),
+    /// Well-formed but ill-typed or inconsistent plan.
+    Validation(String),
+    /// Bad table construction or data loading.
+    Storage(String),
+    /// Data-dependent errors, which are part of query semantics.
+    Overflow,
+    DivisionByZero,
+    /// A configured resource limit was hit.
+    ResourceLimit(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Parse(m) => write!(f, "parse error: {m}"),
+            Error::Validation(m) => write!(f, "invalid plan: {m}"),
+            Error::Storage(m) => write!(f, "storage error: {m}"),
+            Error::Overflow => f.write_str("integer overflow"),
+            Error::DivisionByZero => f.write_str("integer division by zero"),
+            Error::ResourceLimit(m) => write!(f, "resource limit exceeded: {m}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+pub type Result<T> = std::result::Result<T, Error>;

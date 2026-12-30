@@ -1,16 +1,16 @@
 # Performance results
 
 30 December 2026, i7-13700KF, Windows 11, Rust 1.101.0, DuckDB v2.0.1, 10M rows, 20
-repetitions. Medians in milliseconds. A last column above 1 means NEXUS is faster. Every
+repetitions. Medians in milliseconds. A last column above 1 means JSSDB is faster. Every
 result matched DuckDB's. Read the [known biases](benchmark-methodology.md#known-biases)
-first: this is a small query set that NEXUS was tuned on.
+first: this is a small query set that JSSDB was tuned on.
 
 "Before" is the first working vectorized version (commit 915f38a). `filter_clustered` was
 added later.
 
 ## One thread, pinned
 
-| Query | NEXUS before | NEXUS now | p95 | DuckDB | p95 | DuckDB / NEXUS |
+| Query | JSSDB before | JSSDB now | p95 | DuckDB | p95 | DuckDB / JSSDB |
 |---|--:|--:|--:|--:|--:|--:|
 | `sum_int` | 3.31 | 3.29 | 3.41 | 6.32 | 6.38 | 1.92 |
 | `sum_float` | 13.05 | 13.04 | 13.24 | 8.33 | 8.52 | 0.64 |
@@ -27,7 +27,7 @@ added later.
 
 ## 24 threads
 
-| Query | NEXUS before | NEXUS now | p95 | DuckDB | p95 | DuckDB / NEXUS |
+| Query | JSSDB before | JSSDB now | p95 | DuckDB | p95 | DuckDB / JSSDB |
 |---|--:|--:|--:|--:|--:|--:|
 | `sum_int` | 1.25 | 1.29 | 1.48 | 1.70 | 1.98 | 1.31 |
 | `sum_float` | 1.75 | 1.85 | 2.01 | 1.62 | 2.09 | 0.88 |
@@ -73,7 +73,7 @@ The reference interpreter is a correctness tool, so speedups over it mean little
 against portable is the useful comparison: it helps comparisons and integer sums, and does
 nothing for grouping, joins or float sums, which have no AVX2 kernels.
 
-## NQIR overhead
+## JQIR overhead
 
 For the `q6_like` plan, text is 224 bytes and parses in 3.0 µs; binary is 76 bytes
 and decodes in 0.9 µs. Validation takes 1.2 µs. Binary is about three times faster,

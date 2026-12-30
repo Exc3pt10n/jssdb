@@ -1,0 +1,188 @@
+//! JQIR: the typed, versioned, validated logical query IR of JSSDB.
+//! Logical plans say nothing about physical representation or algorithms.
+#![forbid(unsafe_code)]
+
+mod binary;
+mod text;
+mod validate;
+
+pub use binary::{decode, encode};
+pub use text::{parse, print};
+pub use validate::{ValidatedPlan, expr_field, node_schema, validate};
+
+use jssdb_types::{DataType, Schema, Value};
+
+pub const JQIR_VERSION: u32 = 1;
+/// Hard limits applied to untrusted input before anything is executed.
+pub const MAX_TEXT_BYTES: usize = 1 << 20;
+pub const MAX_DEPTH: usize = 64;
+pub const MAX_NODES: usize = 10_000;
+
+/// Resolves table names to logical schemas.
+pub trait Catalog {
+    fn table_schema(&self, name: &str) -> Option<&Schema>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    /// Schema dependencies: table name and expected schema fingerprint.
+    pub tables: Vec<(String, u64)>,
+    pub root: Node,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Node {
+    Scan { table: String, columns: Vec<usize> },
+    Filter { predicate: Expr, input: Box<Node> },
+    Project { exprs: Vec<(String, Expr)>, input: Box<Node> },
+    Aggregate { keys: Vec<(String, Expr)>, aggs: Vec<Aggregate>, input: Box<Node> },
+    /// Inner equi-join. Output is the left columns, then the right columns.
+    /// Keys compare with `eq` semantics, so NULL keys never match.
+    Join { on: Vec<(usize, usize)>, left: Box<Node>, right: Box<Node> },
+    Sort { keys: Vec<SortKey>, input: Box<Node> },
+    /// Only valid directly above `Sort`; otherwise the result is not determined.
+    Limit { count: u64, input: Box<Node> },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Aggregate {
+    pub name: String,
+    pub func: AggFunc,
+    /// `None` only for COUNT(*).
+    pub arg: Option<Expr>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SortKey {
+    pub column: usize,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    Column(usize),
+    /// The type is explicit so that typed NULLs are representable.
+    Literal(DataType, Value),
+    Arith(ArithOp, Box<Expr>, Box<Expr>),
+    Compare(CmpOp, Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+    IsNull(Box<Expr>),
+    /// i64 -> f64, rounding to nearest even.
+    ToF64(Box<Expr>),
+}
+
+macro_rules! named_enum {
+    ($(#[$m:meta])* $name:ident { $($v:ident = $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { $($v),+ }
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$v),+];
+            pub fn name(self) -> &'static str { match self { $($name::$v => $s),+ } }
+            pub fn parse(s: &str) -> Option<Self> {
+                match s { $($s => Some($name::$v),)+ _ => None }
+            }
+        }
+    };
+}
+
+named_enum!(ArithOp { Add = "add", Sub = "sub", Mul = "mul", Div = "div" });
+named_enum!(CmpOp { Eq = "eq", Ne = "ne", Lt = "lt", Le = "le", Gt = "gt", Ge = "ge" });
+named_enum!(AggFunc { Count = "count", Sum = "sum", Min = "min", Max = "max" });
+
+impl CmpOp {
+    #[inline]
+    pub fn matches(self, o: std::cmp::Ordering) -> bool {
+        match self {
+            CmpOp::Eq => o.is_eq(),
+            CmpOp::Ne => o.is_ne(),
+            CmpOp::Lt => o.is_lt(),
+            CmpOp::Le => o.is_le(),
+            CmpOp::Gt => o.is_gt(),
+            CmpOp::Ge => o.is_ge(),
+        }
+    }
+    /// The operator with its operands swapped.
+    pub fn flip(self) -> Self {
+        match self {
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+            o => o,
+        }
+    }
+}
+
+/// Terse constructors for building plans in Rust.
+pub mod build {
+    use super::*;
+    pub fn col(i: usize) -> Expr { Expr::Column(i) }
+    pub fn int(v: i64) -> Expr { Expr::Literal(DataType::Int64, Value::Int64(v)) }
+    pub fn float(v: f64) -> Expr { Expr::Literal(DataType::Float64, Value::Float64(v)) }
+    pub fn boolean(v: bool) -> Expr { Expr::Literal(DataType::Bool, Value::Bool(v)) }
+    pub fn text(v: &str) -> Expr { Expr::Literal(DataType::Utf8, Value::Utf8(v.into())) }
+    pub fn null(t: DataType) -> Expr { Expr::Literal(t, Value::Null) }
+    pub fn arith(op: ArithOp, a: Expr, b: Expr) -> Expr { Expr::Arith(op, a.into(), b.into()) }
+    pub fn cmp(op: CmpOp, a: Expr, b: Expr) -> Expr { Expr::Compare(op, a.into(), b.into()) }
+    pub fn and(a: Expr, b: Expr) -> Expr { Expr::And(a.into(), b.into()) }
+    pub fn or(a: Expr, b: Expr) -> Expr { Expr::Or(a.into(), b.into()) }
+    pub fn not(a: Expr) -> Expr { Expr::Not(a.into()) }
+    pub fn is_null(a: Expr) -> Expr { Expr::IsNull(a.into()) }
+    pub fn to_f64(a: Expr) -> Expr { Expr::ToF64(a.into()) }
+    pub fn scan(table: &str, columns: &[usize]) -> Node {
+        Node::Scan { table: table.into(), columns: columns.to_vec() }
+    }
+    pub fn agg(name: &str, func: AggFunc, arg: Option<Expr>) -> Aggregate {
+        Aggregate { name: name.into(), func, arg }
+    }
+    impl Node {
+        pub fn filter(self, predicate: Expr) -> Node {
+            Node::Filter { predicate, input: self.into() }
+        }
+        pub fn project(self, exprs: Vec<(&str, Expr)>) -> Node {
+            let exprs = exprs.into_iter().map(|(n, e)| (n.to_string(), e)).collect();
+            Node::Project { exprs, input: self.into() }
+        }
+        pub fn aggregate(self, keys: Vec<(&str, Expr)>, aggs: Vec<Aggregate>) -> Node {
+            let keys = keys.into_iter().map(|(n, e)| (n.to_string(), e)).collect();
+            Node::Aggregate { keys, aggs, input: self.into() }
+        }
+        pub fn join(self, right: Node, on: &[(usize, usize)]) -> Node {
+            Node::Join { on: on.to_vec(), left: self.into(), right: right.into() }
+        }
+        pub fn sort(self, keys: Vec<SortKey>) -> Node {
+            Node::Sort { keys, input: self.into() }
+        }
+        pub fn limit(self, count: u64) -> Node {
+            Node::Limit { count, input: self.into() }
+        }
+        /// Attach the schema fingerprints of every referenced table.
+        pub fn into_plan(self, catalog: &dyn Catalog) -> Plan {
+            fn tables(n: &Node, out: &mut Vec<String>) {
+                match n {
+                    Node::Scan { table, .. } => {
+                        if !out.contains(table) { out.push(table.clone()) }
+                    }
+                    Node::Join { left, right, .. } => {
+                        tables(left, out);
+                        tables(right, out);
+                    }
+                    Node::Filter { input, .. } | Node::Project { input, .. }
+                    | Node::Aggregate { input, .. } | Node::Sort { input, .. }
+                    | Node::Limit { input, .. } => tables(input, out),
+                }
+            }
+            let mut names = Vec::new();
+            tables(&self, &mut names);
+            let tables = names
+                .into_iter()
+                .map(|n| { let fp = catalog.table_schema(&n).map_or(0, Schema::fingerprint); (n, fp) })
+                .collect();
+            Plan { tables, root: self }
+        }
+    }
+}

@@ -1,0 +1,356 @@
+//! Reproducible benchmark: JSSDB backends against each other and DuckDB.
+//! Method: docs/benchmark-methodology.md.
+//!
+//! jssdb-bench [--rows N] [--reps N] [--threads N] [--duckdb EXE] [--data DIR] [--out FILE]
+#![forbid(unsafe_code)]
+
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
+use jssdb_jqir::{build::*, *};
+use jssdb_storage::{Column, Database, Table};
+use jssdb_types::{DataType, Field, Result, Schema, Value};
+use std::fmt::Write as _;
+use std::hint::black_box;
+use std::io::Write as _;
+use std::path::Path;
+use std::time::Instant;
+
+const GROUPS: u64 = 1000;
+const REGIONS: [&str; 5] = ["africa", "america", "asia", "europe", "middle east"];
+
+/// SplitMix64 of (row, stream): every cell is a pure function of its position.
+fn cell(row: usize, stream: u64) -> u64 {
+    let mut z = (row as u64 ^ stream << 56).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn make(fields: Vec<Field>, rows: usize, f: impl Fn(usize, usize) -> Value) -> Table {
+    let cols = fields.iter().enumerate();
+    let cols = cols.map(|(c, d)| Column::from_values(d.ty, (0..rows).map(|r| f(c, r))).unwrap()).collect();
+    Table::new(Schema::new(fields), cols).unwrap()
+}
+
+fn dataset(rows: usize) -> Database {
+    use DataType::*;
+    let dim = (rows / 10).max(1);
+    let fields = vec![
+        Field::new("id", Int64, false), Field::new("k", Int64, false), Field::new("q", Int64, false),
+        Field::new("fk", Int64, false), Field::new("p", Float64, false), Field::new("x", Float64, true),
+        Field::new("s", Utf8, false),
+    ];
+    let mut db = Database::default();
+    db.insert("t", make(fields, rows, |c, r| match c {
+        0 => Value::Int64(r as i64),
+        1 => Value::Int64((cell(r, 1) % GROUPS) as i64),
+        2 => Value::Int64((cell(r, 2) % 100) as i64),
+        3 => Value::Int64((cell(r, 3) % (dim as u64 * 2)) as i64),
+        4 => Value::Float64((cell(r, 4) % 10_000_000) as f64 / 100.0),
+        5 if cell(r, 5) % 10 == 0 => Value::Null,
+        5 => Value::Float64((cell(r, 6) % 100) as f64 / 100.0),
+        _ => Value::Utf8(REGIONS[(cell(r, 7) % 5) as usize].into()),
+    }));
+    // Shuffled unique keys (multiplication by a unit); half of t.fk matches.
+    let fields = vec![Field::new("dk", Int64, false), Field::new("w", Int64, false)];
+    let step = (0..).map(|i| 7919 + i).find(|s| gcd(*s, dim) == 1).unwrap();
+    db.insert("d", make(fields, dim, |c, r| match c {
+        0 => Value::Int64((r * step % dim) as i64),
+        _ => Value::Int64((cell(r, 8) % 1000) as i64),
+    }));
+    db
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+struct Query {
+    name: &'static str,
+    sql: &'static str,
+    node: Node,
+}
+
+fn queries() -> Vec<Query> {
+    let sum = |n, e| agg(n, AggFunc::Sum, Some(e));
+    let count = |n| agg(n, AggFunc::Count, None);
+    let mul = |a, b| arith(ArithOp::Mul, a, b);
+    let q = |name, sql, node| Query { name, sql, node };
+    let one = |c: usize, e: Expr, a: usize| scan("t", &[c, a]).filter(e).aggregate(vec![], vec![sum("r", col(1))]);
+    vec![
+        q("sum_int", "SELECT sum(k) r FROM t", scan("t", &[1]).aggregate(vec![], vec![sum("r", col(0))])),
+        q("sum_float", "SELECT sum(p) r FROM t", scan("t", &[4]).aggregate(vec![], vec![sum("r", col(0))])),
+        q("filter_1pct", "SELECT sum(k) r FROM t WHERE q < 1", one(2, cmp(CmpOp::Lt, col(0), int(1)), 1)),
+        q("filter_50pct", "SELECT sum(k) r FROM t WHERE q < 50", one(2, cmp(CmpOp::Lt, col(0), int(50)), 1)),
+        q("filter_none_match", "SELECT sum(k) r FROM t WHERE id < 0", one(0, cmp(CmpOp::Lt, col(0), int(0)), 1)),
+        q("filter_clustered", "SELECT sum(p) r FROM t WHERE id < 100000", one(0, cmp(CmpOp::Lt, col(0), int(100_000)), 4)),
+        q("q6_like", "SELECT sum(p * x) r FROM t WHERE q >= 10 AND q < 34 AND k < 500 AND x >= 0.05",
+            scan("t", &[1, 2, 4, 5])
+                .filter(and(
+                    and(cmp(CmpOp::Ge, col(1), int(10)), cmp(CmpOp::Lt, col(1), int(34))),
+                    and(cmp(CmpOp::Lt, col(0), int(500)), cmp(CmpOp::Ge, col(3), float(0.05))),
+                ))
+                .aggregate(vec![], vec![sum("r", mul(col(2), col(3)))])),
+        q("group_1000_int", "SELECT k, sum(q) r, count(*) n FROM t GROUP BY k",
+            scan("t", &[1, 2]).aggregate(vec![("k", col(0))], vec![sum("r", col(1)), count("n")])),
+        q("group_5_text", "SELECT s, sum(p) r FROM t GROUP BY s",
+            scan("t", &[6, 4]).aggregate(vec![("s", col(0))], vec![sum("r", col(1))])),
+        q("group_many", "SELECT count(*) n, sum(c) r FROM (SELECT fk, count(*) c FROM t GROUP BY fk)",
+            scan("t", &[3]).aggregate(vec![("fk", col(0))], vec![count("c")])
+                .aggregate(vec![], vec![count("n"), sum("r", col(1))])),
+        q("join", "SELECT sum(w) r, count(*) n FROM t JOIN d ON fk = dk",
+            scan("t", &[3]).join(scan("d", &[0, 1]), &[(0, 0)])
+                .aggregate(vec![], vec![sum("r", col(2)), count("n")])),
+        q("top_10", "SELECT p, id FROM t WHERE q = 7 ORDER BY p DESC, id LIMIT 10",
+            scan("t", &[4, 0, 2]).filter(cmp(CmpOp::Eq, col(2), int(7))).project(vec![("p", col(0)), ("id", col(1))])
+                .sort(vec![SortKey { column: 0, descending: true, nulls_first: false }]).limit(10)),
+    ]
+}
+
+/// Milliseconds: median, p95 (nearest rank), min, max, first run.
+struct Stats {
+    median: f64,
+    p95: f64,
+    min: f64,
+    max: f64,
+    first: f64,
+}
+
+/// The first run is reported on its own and excluded from the rest.
+fn stats(samples: &[f64]) -> Stats {
+    let mut v = samples[1..].to_vec();
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    Stats {
+        median: if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 },
+        p95: v[(n * 95).div_ceil(100) - 1],
+        min: v[0],
+        max: v[n - 1],
+        first: samples[0],
+    }
+}
+
+/// Time text JQIR to result rows, as DuckDB's latency covers SQL to result.
+fn measure(text: &str, db: &Database, b: Backend, reps: usize) -> Result<(Vec<f64>, QueryResult)> {
+    let mut last = None;
+    let mut samples = Vec::with_capacity(reps + 1);
+    for _ in 0..=reps {
+        let t = Instant::now();
+        let plan = validate(parse(text)?, db)?;
+        let r = execute(&plan, db, b, Limits::default())?;
+        samples.push(t.elapsed().as_secs_f64() * 1e3);
+        last = Some(r);
+    }
+    Ok((samples, last.unwrap()))
+}
+
+fn write_csv(path: &Path, t: &Table) -> std::io::Result<()> {
+    let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
+    let names: Vec<_> = t.schema().fields.iter().map(|f| f.name.as_str()).collect();
+    writeln!(w, "{}", names.join(","))?;
+    for r in 0..t.rows() {
+        for (i, c) in t.columns().iter().enumerate() {
+            if i > 0 {
+                w.write_all(b",")?;
+            }
+            match c.get(r) {
+                Value::Null => {}
+                v => write!(w, "{v}")?,
+            }
+        }
+        w.write_all(b"\n")?;
+    }
+    w.flush()
+}
+
+struct Duck {
+    version: String,
+    /// Per query: samples and the result as rows of unquoted cells.
+    runs: Vec<(Vec<f64>, Vec<Vec<String>>)>,
+}
+
+fn duckdb(exe: &str, dir: &Path, db: &Database, qs: &[Query], reps: usize, threads: usize) -> std::io::Result<Duck> {
+    let sql_type = |t| match t {
+        DataType::Bool => "BOOLEAN",
+        DataType::Int64 => "BIGINT",
+        DataType::Float64 => "DOUBLE",
+        DataType::Utf8 => "VARCHAR",
+    };
+    let path = |n: String| dir.join(n).to_string_lossy().replace('\\', "/");
+    let mut s = String::from(".mode csv\n.headers off\nSELECT version();\n");
+    for name in ["t", "d"] {
+        let t = db.table(name).unwrap();
+        let file = dir.join(format!("{name}_{}.csv", t.rows()));
+        if !file.exists() {
+            write_csv(&file, t)?;
+        }
+        let cols: Vec<_> = t.schema().fields.iter().map(|f| {
+            format!("{} {}{}", f.name, sql_type(f.ty), if f.nullable { "" } else { " NOT NULL" })
+        }).collect();
+        let _ = writeln!(s, "CREATE TABLE {name} ({});", cols.join(", "));
+        let _ = writeln!(s, "COPY {name} FROM '{}' (HEADER);", file.to_string_lossy().replace('\\', "/"));
+    }
+    let _ = writeln!(s, "SET threads={threads};\nSET enable_profiling='json';");
+    for (i, q) in qs.iter().enumerate() {
+        for r in 0..=reps {
+            let _ = writeln!(s, "SET profiling_output='{}';", path(format!("prof_{i}_{r}.json")));
+            let _ = writeln!(s, ".print #{i}\n{};", q.sql);
+        }
+    }
+    let script = dir.join("run.sql");
+    std::fs::write(&script, s)?;
+    let out = std::process::Command::new(exe)
+        .args(["-no-agent", "-batch", "-bail"])
+        .stdin(std::fs::File::open(&script)?)
+        .output()?;
+    if !out.status.success() || !out.stderr.is_empty() {
+        return Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).into_owned()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    let mut sections = text.split('#');
+    let version = sections.next().unwrap_or("").lines().next().unwrap_or("").trim().to_string();
+    let mut runs: Vec<(Vec<f64>, Vec<Vec<String>>)> = qs.iter().map(|_| Default::default()).collect();
+    for sec in sections {
+        let (id, body) = sec.split_once('\n').unwrap_or((sec, ""));
+        let i: usize = id.trim().parse().map_err(std::io::Error::other)?;
+        runs[i].1 = body.lines().map(|l| l.split(',').map(|c| c.trim_matches('"').to_string()).collect()).collect();
+    }
+    for (i, run) in runs.iter_mut().enumerate() {
+        for r in 0..=reps {
+            let f = dir.join(format!("prof_{i}_{r}.json"));
+            let json = std::fs::read_to_string(&f)?;
+            let secs = json.split("\"query\": {").nth(1)
+                .and_then(|t| t.split("\"total_time\":").nth(1))
+                .and_then(|t| t.split([',', '\n', '}']).next()?.trim().parse::<f64>().ok())
+                .ok_or_else(|| std::io::Error::other("no query.total_time in DuckDB profile"))?;
+            run.0.push(secs * 1e3);
+            std::fs::remove_file(f)?;
+        }
+    }
+    Ok(Duck { version, runs })
+}
+
+/// Integers and text must match exactly. Float sums may differ in the last bits
+/// because DuckDB's `sum(DOUBLE)` is not exact; the largest gap is returned.
+fn compare(ours: &QueryResult, theirs: &[Vec<String>]) -> std::result::Result<f64, String> {
+    if ours.rows.len() != theirs.len() {
+        return Err(format!("{} rows against {}", ours.rows.len(), theirs.len()));
+    }
+    let (mut a, mut b) = (ours.rows.clone(), theirs.to_vec());
+    if !ours.ordered {
+        a.sort_by_key(|r| r[0].to_string());
+        b.sort_by_key(|r| r[0].clone());
+    }
+    let mut gap = 0f64;
+    for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
+        match x {
+            Value::Float64(f) => {
+                let g: f64 = y.parse().map_err(|_| format!("{y} is not a number"))?;
+                gap = gap.max(((f - g) / f).abs());
+            }
+            Value::Null if y.is_empty() || y == "NULL" => {}
+            v if v.to_string() == *y => {}
+            v => return Err(format!("{v} against {y}")),
+        }
+    }
+    if gap > 1e-9 { Err(format!("relative float gap {gap:e}")) } else { Ok(gap) }
+}
+
+fn json(s: &Stats) -> String {
+    format!(
+        "{{\"median\":{:.4},\"p95\":{:.4},\"min\":{:.4},\"max\":{:.4},\"first\":{:.4}}}",
+        s.median, s.p95, s.min, s.max, s.first
+    )
+}
+
+fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let opt = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+    let num = |n: &str, d: usize| opt(n).map_or(Ok(d), |v| v.parse());
+    let (rows, reps) = (num("--rows", 10_000_000)?, num("--reps", 30)?.max(1));
+    let threads = num("--threads", 1)?;
+    if cfg!(debug_assertions) {
+        return Err("benchmarks need a release build".into());
+    }
+    let hw = jssdb_hardware::detect_cpu();
+    let cpu = hw.cpu_name.unwrap_or_default();
+    println!("{cpu}; {rows} rows, {reps} repetitions, {threads} thread(s); milliseconds\n");
+
+    let (db, qs) = (dataset(rows), queries());
+    let options = VectorOptions::default().with_threads(threads);
+    let mut ours = Vec::new();
+    for q in &qs {
+        let text = print(&q.node.clone().into_plan(&db));
+        ours.push(measure(&text, &db, Backend::Vectorized(options), reps)?);
+    }
+    let duck = match opt("--duckdb") {
+        Some(exe) => {
+            let dir = opt("--data").unwrap_or("benchmarks/data".into());
+            std::fs::create_dir_all(&dir)?;
+            Some(duckdb(&exe, Path::new(&dir), &db, &qs, reps, threads)?)
+        }
+        None => None,
+    };
+
+    let mut lines = Vec::new();
+    println!("{:<18}{:>9}{:>9}{:>9}{:>11}{:>9}{:>8}  result", "query", "jssdb", "p95", "first", "duckdb", "p95", "ratio");
+    for (i, (q, (samples, result))) in qs.iter().zip(&ours).enumerate() {
+        let n = stats(samples);
+        let mut line = format!("{{\"query\":\"{}\",\"jssdb_ms\":{}", q.name, json(&n));
+        print!("{:<18}{:>9.3}{:>9.3}{:>9.3}", q.name, n.median, n.p95, n.first);
+        if let Some(d) = &duck {
+            let (s, theirs) = &d.runs[i];
+            let (s, gap) = (stats(s), compare(result, theirs).map_err(|e| format!("{}: {e}", q.name))?);
+            println!("{:>11.3}{:>9.3}{:>8.2}  equal, float gap {gap:.1e}", s.median, s.p95, s.median / n.median);
+            let _ = write!(line, ",\"duckdb_ms\":{},\"max_relative_float_gap\":{gap:e}", json(&s));
+        } else {
+            println!();
+        }
+        lines.push(line + "}");
+    }
+
+    // The interpreter is far too slow for the full size.
+    // Its join is quadratic, so this size is what bounds the harness run time.
+    let small_rows = rows.min(50_000);
+    let small = dataset(small_rows);
+    let mut internal = Vec::new();
+    println!("\nbackends at {small_rows} rows, 1 thread\n{:<18}{:>11}{:>11}{:>11}", "query", "reference", "portable", "simd");
+    for q in &qs {
+        let text = print(&q.node.clone().into_plan(&small));
+        let one = |v: VectorOptions| Backend::Vectorized(v.with_threads(1));
+        let (r, want) = measure(&text, &small, Backend::Reference, 3)?;
+        let (p, a) = measure(&text, &small, one(VectorOptions::portable()), reps)?;
+        let (v, b) = measure(&text, &small, one(VectorOptions::default()), reps)?;
+        if !want.same_as(&a) || !want.same_as(&b) {
+            return Err(format!("{}: backends disagree", q.name).into());
+        }
+        let (r, p, v) = (stats(&r), stats(&p), stats(&v));
+        println!("{:<18}{:>11.3}{:>11.3}{:>11.3}", q.name, r.median, p.median, v.median);
+        internal.push(format!(
+            "{{\"query\":\"{}\",\"reference_ms\":{},\"portable_ms\":{},\"simd_ms\":{}}}",
+            q.name, json(&r), json(&p), json(&v)
+        ));
+    }
+
+    let plan = qs.iter().find(|q| q.name == "q6_like").unwrap().node.clone().into_plan(&small);
+    let (text, bin) = (print(&plan), encode(&plan));
+    let per_op = |f: &dyn Fn()| {
+        let t = Instant::now();
+        (0..20_000).for_each(|_| f());
+        t.elapsed().as_secs_f64() * 1e6 / 20_000.0
+    };
+    let parse_us = per_op(&|| { black_box(parse(black_box(&text)).unwrap()); });
+    let decode_us = per_op(&|| { black_box(decode(black_box(&bin)).unwrap()); });
+    let validate_us = per_op(&|| { black_box(validate(plan.clone(), &small).unwrap()); });
+    println!("\nq6_like plan: text {} B parsed in {parse_us:.2} us, binary {} B decoded in {decode_us:.2} us, validated in {validate_us:.2} us",
+        text.len(), bin.len());
+
+    if let Some(out) = opt("--out") {
+        let version = duck.map_or(String::from("null"), |d| format!("\"{}\"", d.version));
+        let body = format!(
+            "{{\n\"cpu\":\"{cpu}\",\"rows\":{rows},\"reps\":{reps},\"threads\":{threads},\"duckdb\":{version},\n\"jqir\":{{\"text_bytes\":{},\"binary_bytes\":{},\"parse_us\":{parse_us:.3},\"decode_us\":{decode_us:.3},\"validate_us\":{validate_us:.3}}},\n\"queries\":[\n{}\n],\n\"backend_rows\":{small_rows},\"backends\":[\n{}\n]\n}}\n",
+            text.len(), bin.len(), lines.join(",\n"), internal.join(",\n")
+        );
+        std::fs::write(out, body)?;
+    }
+    Ok(())
+}

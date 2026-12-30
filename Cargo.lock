@@ -3,55 +3,55 @@
 version = 4
 
 [[package]]
-name = "nexus-bench"
+name = "jssdb-bench"
 version = "0.1.0"
 dependencies = [
- "nexus-execution",
- "nexus-hardware",
- "nexus-nqir",
- "nexus-storage",
- "nexus-types",
+ "jssdb-execution",
+ "jssdb-hardware",
+ "jssdb-jqir",
+ "jssdb-storage",
+ "jssdb-types",
 ]
 
 [[package]]
-name = "nexus-cli"
+name = "jssdb-cli"
 version = "0.1.0"
 dependencies = [
- "nexus-execution",
- "nexus-hardware",
- "nexus-nqir",
- "nexus-storage",
- "nexus-types",
+ "jssdb-execution",
+ "jssdb-hardware",
+ "jssdb-jqir",
+ "jssdb-storage",
+ "jssdb-types",
 ]
 
 [[package]]
-name = "nexus-execution"
+name = "jssdb-execution"
 version = "0.1.0"
 dependencies = [
- "nexus-nqir",
- "nexus-storage",
- "nexus-types",
+ "jssdb-jqir",
+ "jssdb-storage",
+ "jssdb-types",
 ]
 
 [[package]]
-name = "nexus-hardware"
+name = "jssdb-hardware"
 version = "0.1.0"
 
 [[package]]
-name = "nexus-nqir"
+name = "jssdb-jqir"
 version = "0.1.0"
 dependencies = [
- "nexus-types",
+ "jssdb-types",
 ]
 
 [[package]]
-name = "nexus-storage"
+name = "jssdb-storage"
 version = "0.1.0"
 dependencies = [
- "nexus-nqir",
- "nexus-types",
+ "jssdb-jqir",
+ "jssdb-types",
 ]
 
 [[package]]
-name = "nexus-types"
+name = "jssdb-types"
 version = "0.1.0"

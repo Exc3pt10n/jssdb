@@ -2,7 +2,7 @@
 
 - **Read-only and in-memory.** No updates, transactions, persistence or recovery, and no
   ACID property is claimed.
-- **No SQL.** Plans are written as NQIR or built in Rust.
+- **No SQL.** Plans are written as JQIR or built in Rust.
 - **No JIT, GPU backend, cost optimizer, telemetry or learning.**
 - Types are bool, i64, f64 and utf8. No dates, decimals or implicit casts.
 - Joins are inner equi-joins only. The build side is always the right input and is built on

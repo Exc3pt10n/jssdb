@@ -1,5 +1,5 @@
 ﻿# Runs both benchmark configurations, one after the other. Usage:
-#   powershell -File benchmarks\run.ps1 -Exe PATH\nexus-bench.exe -Tag NAME [-Rows N] [-Reps N]
+#   powershell -File benchmarks\run.ps1 -Exe PATH\jssdb-bench.exe -Tag NAME [-Rows N] [-Reps N]
 param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Tag,
       [int]$Rows = 10000000, [int]$Reps = 20, [string]$DuckDb = "tools\duckdb\duckdb.exe")
 $self = [System.Diagnostics.Process]::GetCurrentProcess()

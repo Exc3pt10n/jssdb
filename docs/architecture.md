@@ -1,19 +1,19 @@
 # Architecture
 
 ```
-text / binary NQIR -> parse -> validate -> ValidatedPlan -+-> reference interpreter -> rows
+text / binary JQIR -> parse -> validate -> ValidatedPlan -+-> reference interpreter -> rows
                                   ^                       +-> lower -> pipelines    -> rows
                                catalog                             (vectorized, parallel)
 ```
 
 | Crate | Responsibility |
 |---|---|
-| `nexus-types` | Types, values, comparison rules, exact summation, errors |
-| `nexus-nqir` | Logical plans, text and binary codecs, validator |
-| `nexus-storage` | Immutable typed columns, statistics, zone maps, CSV loading |
-| `nexus-execution` | Reference and vectorized backends, SIMD kernels |
-| `nexus-hardware` | CPU, cache and GPU detection |
-| `nexus-cli`, `nexus-bench` | The `nexus` command; the benchmark harness |
+| `jssdb-types` | Types, values, comparison rules, exact summation, errors |
+| `jssdb-jqir` | Logical plans, text and binary codecs, validator |
+| `jssdb-storage` | Immutable typed columns, statistics, zone maps, CSV loading |
+| `jssdb-execution` | Reference and vectorized backends, SIMD kernels |
+| `jssdb-hardware` | CPU, cache and GPU detection |
+| `jssdb-cli`, `jssdb-bench` | The `jssdb` command; the benchmark harness |
 
 Crates for JIT, optimizer, learning, GPU and SQL will be added with working code.
 There are no third-party dependencies so far.

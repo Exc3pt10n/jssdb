@@ -1,0 +1,10 @@
+[package]
+name = "jssdb-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+jssdb-types.workspace = true
+jssdb-jqir.workspace = true

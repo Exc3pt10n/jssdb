@@ -1,0 +1,17 @@
+[package]
+name = "jssdb-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+jssdb-types.workspace = true
+jssdb-jqir.workspace = true
+jssdb-storage.workspace = true
+jssdb-execution.workspace = true
+jssdb-hardware.workspace = true
+
+[[bin]]
+name = "jssdb"
+path = "src/main.rs"
