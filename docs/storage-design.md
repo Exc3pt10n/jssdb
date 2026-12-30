@@ -149,7 +149,8 @@ deleted rows in the table file is freed by the next checkpoint, and until then t
 
 **Checkpoint.** Tables with log entries are written to new files, a new empty log is created,
 and one manifest replacement switches to all of them. The old log is never emptied in place.
-Checkpoints happen only when `Store::checkpoint` is called; `log_bytes` helps to decide when.
+Checkpoints happen only when `Store::checkpoint` is called; `log_bytes` helps to decide when, and [the server](server.md#checkpoints)
+does it by itself. If a new file cannot be written, nothing has changed and the store goes on.
 Log entries of [damaged tables](#damaged-table-files) move along.
 
 **Open.** Every file is read and checked completely, including all rules of
@@ -168,6 +169,7 @@ The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`
   system calls keep their word (next section).
 - If a call returns an I/O error, it is unknown whether it took effect. The handle then
   refuses further writes. Reads show the state without that call. Reopening decides it.
+- The exception is a checkpoint that fails before its commit. It changes nothing, and the handle goes on.
 
 This is not ACID. There are no transactions over several calls, no isolation
 levels, and constraints other than types and NOT NULL do not exist. One `Store` may have the

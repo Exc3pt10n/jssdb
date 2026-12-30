@@ -419,15 +419,29 @@ fn the_server_changes_stored_tables_only_if_told_to() {
 
 #[test]
 fn a_killed_server_has_stored_what_it_acknowledged_and_no_half_statement() {
+    kill_servers("serve-kill", 3, &[]);
+}
+
+#[test]
+fn a_server_killed_among_checkpoints_has_stored_what_it_acknowledged() {
+    // Some 30 KB per statement, so there are several checkpoints before each kill.
+    kill_servers("serve-kill-checkpoint", 2000, &["--checkpoint", "1"]);
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("serve-kill-checkpoint/db");
+    assert!(!data.join("log-1.wal").exists(), "there was no checkpoint");
+    jssdb(&["check", "--data", data.to_str().unwrap()]).unwrap();
+}
+
+/// Four clients add `rows` rows per statement until the server is killed, several times.
+fn kill_servers(name: &str, rows: usize, options: &[&str]) {
     const CLIENTS: usize = 4;
-    let dir = fresh("serve-kill");
+    let dir = fresh(name);
     let csv = dir.join("t.csv");
     std::fs::write(&csv, "client:i64,n:i64\n").unwrap();
     let data = dir.join("db");
     let [csv, data] = [&csv, &data].map(|p| p.to_str().unwrap());
     jssdb(&["import", "t", csv, "--data", data]).unwrap();
     for round in 1..=5u64 {
-        let (mut child, addr) = serve_writes(data, &[]);
+        let (mut child, addr) = serve_writes(data, options);
         let acknowledged: Vec<usize> = std::thread::scope(|s| {
             let clients: Vec<_> = (0..CLIENTS).map(|i| {
                 let addr = &addr;
@@ -436,11 +450,11 @@ fn a_killed_server_has_stored_what_it_acknowledged_and_no_half_statement() {
                     if ask(&mut c, &format!("DELETE FROM t WHERE client = {i}")).is_none() {
                         return 0;
                     }
-                    // Statement n adds three rows with that number.
+                    // Statement n adds rows with that number.
                     for n in 1.. {
-                        let rows: Vec<_> = (0..3).map(|_| format!("({i}, {n})")).collect();
-                        match ask(&mut c, &format!("INSERT INTO t VALUES {}", rows.join(", "))) {
-                            Some(a) => assert_eq!(a, "DONE 3 inserted"),
+                        let values = vec![format!("({i}, {n})"); rows].join(", ");
+                        match ask(&mut c, &format!("INSERT INTO t VALUES {values}")) {
+                            Some(a) => assert_eq!(a, format!("DONE {rows} inserted")),
                             None => return n - 1,
                         }
                     }
@@ -460,7 +474,7 @@ fn a_killed_server_has_stored_what_it_acknowledged_and_no_half_statement() {
             let n: Vec<usize> = line.split('\t').map(|x| x.parse().unwrap()).collect();
             // The last statement may have been stored without an answer.
             assert!(n[3] == told || n[3] == told + 1, "{told} acknowledged, {line}");
-            assert_eq!((n[1], n[2]), (3 * n[3], n[3]), "{line}");
+            assert_eq!((n[1], n[2]), (rows * n[3], n[3]), "{line}");
         }
     }
 }

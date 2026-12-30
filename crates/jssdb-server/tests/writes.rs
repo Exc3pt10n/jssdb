@@ -13,7 +13,7 @@ use std::net::{Shutdown, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SOON: Duration = Duration::from_secs(20);
 
@@ -102,8 +102,19 @@ fn vectorized() -> Runner {
 }
 
 fn start_with(disk: &Disk, options: Options, read: Runner, write: Runner) -> ServerHandle {
-    let writes = Writes { store: disk.store(), run: write, changed: Box::new(|_, _, _| {}) };
-    serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), writes, options, read).unwrap()
+    serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), writes(disk, write), options, read).unwrap()
+}
+
+fn writes(disk: &Disk, run: Runner) -> Writes {
+    let (changed, checkpoint_failed) = (Box::new(|_: &_, _: &_, _| {}), Box::new(|e: &_| panic!("{e}")));
+    Writes { store: disk.store(), run, changed, checkpoint_at: None, checkpoint_failed }
+}
+
+/// A server that makes a checkpoint as soon as it is worth it.
+fn start_with_checkpoints(disk: &Disk, read: Runner, failed: mpsc::Sender<String>) -> ServerHandle {
+    let checkpoint_failed = Box::new(move |e: &_| failed.send(format!("{e}")).unwrap());
+    let writes = Writes { checkpoint_at: Some(1), checkpoint_failed, ..writes(disk, vectorized()) };
+    serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), writes, Options::default(), read).unwrap()
 }
 
 fn start(disk: &Disk, options: Options) -> ServerHandle {
@@ -410,4 +421,117 @@ fn nothing_a_web_page_can_send_is_executed() {
     let mut c = Client::new(&s);
     c.send(evil.as_bytes());
     assert_eq!(c.receive(), ["DONE 4 deleted"]);
+}
+
+fn in_checkpoint() -> bool {
+    thread::current().name() == Some("jssdb-checkpoint")
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < SOON, "{what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn old_log_is_gone(disk: &Disk) -> bool {
+    !disk.list().unwrap().contains(&"log-1.wal".to_string())
+}
+
+#[test]
+fn queries_go_on_during_a_checkpoint_and_writes_wait_for_it() {
+    let disk = disk();
+    let (reached, syncs) = mpsc::channel();
+    let (go, gone) = mpsc::channel::<()>();
+    let gone = Mutex::new(gone);
+    disk.on_sync(move || {
+        if in_checkpoint() && reached.send(()).is_ok() {
+            gone.lock().unwrap().recv_timeout(SOON).unwrap();
+        }
+        Ok(())
+    });
+    // The first query is held until the checkpoint is over.
+    let (started, starts) = mpsc::channel();
+    let (finish, finished) = mpsc::channel::<()>();
+    let finished = Mutex::new(finished);
+    let read: Runner = Box::new(move |p, db, running, cancel| {
+        if started.send(()).is_ok() {
+            finished.lock().unwrap().recv_timeout(SOON).unwrap();
+        }
+        vectorized()(p, db, running, cancel)
+    });
+    let (failed, failures) = mpsc::channel();
+    let s = start_with_checkpoints(&disk, read, failed);
+    let mut old = Client::new(&s);
+    old.send(format!("SQL {}\n{SUM}", SUM.len()).as_bytes());
+    starts.recv_timeout(SOON).unwrap();
+    drop(starts);
+
+    let (mut a, mut b) = (Client::new(&s), Client::new(&s));
+    assert_eq!(a.sql("UPDATE t SET v = v + 1"), ["DONE 4 updated"]);
+    syncs.recv_timeout(SOON).expect("no checkpoint");
+    assert_eq!(a.sql(SUM)[1], "ROW 4\t404");
+    let delete = "DELETE FROM t WHERE k = 1";
+    b.send(format!("SQL {}\n{delete}", delete.len()).as_bytes());
+    b.0.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    assert!(b.0.get_ref().peek(&mut [0]).is_err(), "written during a checkpoint");
+    b.0.get_ref().set_read_timeout(Some(SOON)).unwrap();
+    assert_eq!(a.sql(SUM)[1], "ROW 4\t404");
+    drop(syncs);
+    go.send(()).unwrap();
+    assert_eq!(b.receive(), ["DONE 1 deleted"]);
+    assert!(old_log_is_gone(&disk));
+    finish.send(()).unwrap();
+    assert_eq!(old.receive()[1], "ROW 4\t400");
+    assert_eq!(old.sql(SUM)[1], "ROW 3\t303");
+    s.shutdown();
+    assert!(failures.try_recv().is_err());
+    assert_eq!(disk.store().database().table("t").unwrap().rows(), 3);
+}
+
+#[test]
+fn writes_go_on_after_a_checkpoint_that_found_the_disk_full() {
+    let disk = disk();
+    disk.on_sync(|| if in_checkpoint() { Err(io::Error::other("disk full")) } else { Ok(()) });
+    let before = disk.list().unwrap();
+    let (failed, failures) = mpsc::channel();
+    let s = start_with_checkpoints(&disk, vectorized(), failed);
+    let mut c = Client::new(&s);
+    assert_eq!(c.sql("UPDATE t SET v = v + 1"), ["DONE 4 updated"]);
+    assert!(failures.recv_timeout(SOON).unwrap().contains("disk full"));
+    // Too little for another try.
+    assert_eq!(c.sql("DELETE FROM t WHERE k = 1"), ["DONE 1 deleted"]);
+    assert_eq!(disk.list().unwrap(), before, "files are left over");
+    disk.on_sync(|| Ok(()));
+    for _ in 0..20 {
+        assert_eq!(c.sql("UPDATE t SET v = v + 1"), ["DONE 3 updated"]);
+    }
+    wait_until("no second try", || old_log_is_gone(&disk));
+    assert_eq!(c.sql(SUM)[1], "ROW 3\t363");
+    s.shutdown();
+    assert_eq!(disk.store().database().table("t").unwrap().rows(), 3);
+}
+
+#[test]
+fn a_shutdown_waits_for_a_checkpoint_and_a_large_log_is_folded_at_the_start() {
+    let disk = disk();
+    let s = start(&disk, Options::default());
+    assert_eq!(Client::new(&s).sql("DELETE FROM t WHERE k = 1"), ["DONE 1 deleted"]);
+    assert_eq!(Client::new(&s).sql("UPDATE t SET v = v + 1"), ["DONE 3 updated"]);
+    s.shutdown();
+    assert!(!old_log_is_gone(&disk));
+    let (reached, syncs) = mpsc::channel();
+    disk.on_sync(move || {
+        let _ = reached.send(());
+        thread::sleep(Duration::from_millis(100));
+        Ok(())
+    });
+    let (failed, failures) = mpsc::channel();
+    let s = start_with_checkpoints(&disk, vectorized(), failed);
+    syncs.recv_timeout(SOON).expect("no checkpoint");
+    s.shutdown();
+    assert!(failures.try_recv().is_err());
+    let store = disk.store();
+    assert_eq!((store.log_bytes(), store.database().table("t").unwrap().rows()), (0, 3));
 }

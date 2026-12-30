@@ -124,10 +124,13 @@ fn start(listener: TcpListener, tables: Tables, options: Options, run: Runner) -
         closed: Condvar::new(),
     });
     // From here on, dropping the handle ends whatever was started.
-    let mut handle = ServerHandle { addr, shared: shared.clone(), acceptor: None, watcher: None };
+    let mut handle = ServerHandle { addr, shared: shared.clone(), acceptor: None, watcher: None, checkpoints: None };
     let s = shared.clone();
     let watch = move || s.running.watch(POLL);
     handle.watcher = Some(thread::Builder::new().name("jssdb-watch".into()).spawn(watch)?);
+    let s = shared.clone();
+    let checkpoints = move || s.tables.make_checkpoints();
+    handle.checkpoints = Some(thread::Builder::new().name("jssdb-checkpoint".into()).spawn(checkpoints)?);
     let accept = move || accept(&listener, &shared);
     handle.acceptor = Some(thread::Builder::new().name("jssdb-accept".into()).spawn(accept)?);
     Ok(handle)
@@ -139,6 +142,7 @@ pub struct ServerHandle {
     shared: Arc<Shared>,
     acceptor: Option<thread::JoinHandle<()>>,
     watcher: Option<thread::JoinHandle<()>>,
+    checkpoints: Option<thread::JoinHandle<()>>,
 }
 
 impl ServerHandle {
@@ -148,7 +152,8 @@ impl ServerHandle {
 
     /// Stop accepting, close connections that are waiting for a request, stop running
     /// queries, whose clients get an error, and wait for all of that. Answers that
-    /// are already being sent are completed, and so are changes that are being stored.
+    /// are already being sent are completed, and so are changes that are being stored
+    /// and a checkpoint that is being made.
     pub fn shutdown(self) {}
 }
 
@@ -156,6 +161,7 @@ impl Drop for ServerHandle {
     fn drop(&mut self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
         self.shared.running.stop();
+        self.shared.tables.stop_checkpoints();
         if let Some(t) = self.acceptor.take() {
             // The acceptor blocks in accept(); a connection wakes it up.
             while !t.is_finished() {
@@ -170,6 +176,9 @@ impl Drop for ServerHandle {
         let mut open = self.shared.connections();
         while *open > 0 {
             open = self.shared.closed.wait(open).unwrap_or_else(PoisonError::into_inner);
+        }
+        if let Some(t) = self.checkpoints.take() {
+            let _ = t.join();
         }
         self.shared.tables.close();
     }

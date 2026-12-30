@@ -577,6 +577,9 @@ impl Store {
     /// Write tables with log entries to new files and start an empty log. The
     /// content does not change. Entries of damaged tables move to the new
     /// log as they are. Nothing calls this automatically.
+    ///
+    /// An error while the new files are written, such as a full disk, leaves everything as it was, and
+    /// writing goes on. After a later one the store refuses writes, see `has_failed`.
     pub fn checkpoint(&mut self) -> Result<()> {
         if self.failed {
             return Err(Error::Failed);
@@ -584,23 +587,51 @@ impl Store {
         if self.log_bytes() == 0 {
             return Ok(());
         }
-        self.write(|s| {
-            let mut next = s.manifest.clone();
-            for name in s.logged.keys() {
-                let table = s.db.table(name).expect("logged tables exist");
-                next.tables.insert(name.clone(), Entry::write(&*s.dir, next.next_id, table)?);
-                next.next_id += 1;
+        let mut next = self.manifest.clone();
+        let log = self.write_checkpoint(&mut next).inspect_err(|_| {
+            // No manifest names these files. What cannot be removed now, opening removes. Their
+            // names are not used again: after a failed sync nobody knows what is durable under them.
+            for id in self.manifest.next_id..next.next_id {
+                let _ = self.dir.remove(&table_file(id));
+                let _ = self.dir.remove(&log_file(id));
             }
-            let old_log = std::mem::replace(&mut next.log, next.next_id);
-            next.next_id += 1;
-            let log = Log::create(&*s.dir, &log_file(next.log), next.log, &s.kept)?;
-            s.dir.sync()?;
+            self.manifest.next_id = next.next_id;
+        })?;
+        self.write(|s| {
+            let old_log = s.manifest.log;
             s.install(next)?;
             s.log = log;
             s.logged.clear();
             let _ = s.dir.remove(&log_file(old_log));
             Ok(())
         })
+    }
+
+    /// Write the files of a checkpoint and make them durable. `next` becomes the manifest that names them.
+    fn write_checkpoint(&self, next: &mut Manifest) -> Result<Log> {
+        let mut new_id = || {
+            next.next_id += 1;
+            next.next_id - 1
+        };
+        for name in self.logged.keys() {
+            let table = self.db.table(name).expect("logged tables exist");
+            next.tables.insert(name.clone(), Entry::write(&*self.dir, new_id(), table)?);
+        }
+        next.log = new_id();
+        let log = Log::create(&*self.dir, &log_file(next.log), next.log, &self.kept)?;
+        self.dir.sync()?;
+        Ok(log)
+    }
+
+    /// About how many bytes a checkpoint would write.
+    pub fn checkpoint_bytes(&self) -> u64 {
+        let tables = self.logged.keys().filter_map(|n| self.db.table(n));
+        tables.flat_map(Table::columns).map(|c| c.heap_bytes() as u64).sum()
+    }
+
+    /// Whether an earlier write failed, so that all further ones are refused.
+    pub fn has_failed(&self) -> bool {
+        self.failed
     }
 }
 
