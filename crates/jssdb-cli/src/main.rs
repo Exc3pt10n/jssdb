@@ -50,7 +50,7 @@ RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectoriz
         --timeout MS (stop a query after this time; 0: never, the default except for serve)
         --memory MIB (stop a query that holds more; default 2048)
 
-CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8.";
+CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8, date, timestamp.";
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -254,8 +254,8 @@ fn recover(mut o: Options) -> AnyResult<()> {
     for (f, lost) in &found.columns {
         let left_out = if o.without.contains(&f.name) { " (left out)" } else { "" };
         match lost.is_empty() {
-            true => println!("  {}:{}{left_out} intact", f.name, f.ty),
-            false => println!("  {}:{}{left_out} lost in {} rows: {}", f.name, f.ty, count(lost), row_list(lost)),
+            true => println!("  {}:{}{left_out} intact", f.name, f.type_name()),
+            false => println!("  {}:{}{left_out} lost in {} rows: {}", f.name, f.type_name(), count(lost), row_list(lost)),
         }
     }
     let (kept, lost) = (found.table.rows(), found.lost_rows());
@@ -363,8 +363,9 @@ fn read_plan(path: Option<&String>) -> AnyResult<Plan> {
 
 fn show(r: &QueryResult) {
     let line = |cells: Vec<String>| println!("{}", cells.join("\t"));
-    line(r.schema.fields.iter().map(|f| format!("{}:{}", f.name, f.ty)).collect());
-    r.rows.iter().for_each(|row| line(row.iter().map(ToString::to_string).collect()));
+    line(r.schema.fields.iter().map(|f| format!("{}:{}", f.name, f.type_name())).collect());
+    let fields = &r.schema.fields;
+    r.rows.iter().for_each(|row| line(row.iter().zip(fields).map(|(v, f)| f.show(v)).collect()));
 }
 
 fn timed(p: &ValidatedPlan, db: &Database, b: Backend, o: &Options) -> AnyResult<QueryResult> {
@@ -402,7 +403,7 @@ fn run(args: Vec<String>) -> AnyResult<()> {
                 let s = t.schema();
                 println!("{n} {:016x} {} rows", s.fingerprint(), t.rows());
                 for (i, f) in s.fields.iter().enumerate() {
-                    println!("  {i} {}:{}{}", f.name, f.ty, if f.nullable { "?" } else { "" });
+                    println!("  {i} {}:{}{}", f.name, f.type_name(), if f.nullable { "?" } else { "" });
                 }
             }
         }
@@ -416,7 +417,7 @@ fn run(args: Vec<String>) -> AnyResult<()> {
             let v = validate(read_plan(o.positional.first())?, &db)?;
             print!("{}", print(v.plan()));
             for f in &v.output_schema().fields {
-                println!("; {}:{}{}", f.name, f.ty, if f.nullable { "?" } else { "" });
+                println!("; {}:{}{}", f.name, f.type_name(), if f.nullable { "?" } else { "" });
             }
         }
         "plan" => {

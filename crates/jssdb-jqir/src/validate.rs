@@ -91,7 +91,7 @@ impl Checker<'_> {
                 let mut fields = Vec::with_capacity(columns.len());
                 for c in columns {
                     match s.fields.get(*c) {
-                        Some(f) => fields.push(f.clone()),
+                        Some(f) => fields.push(Field::new(f.name.clone(), f.ty, f.nullable)),
                         None => return bad(format!("table '{table}' has no column {c}")),
                     }
                 }
@@ -223,6 +223,18 @@ impl Checker<'_> {
             Expr::ToF64(a) => match sub(a)? {
                 (DataType::Int64, n) => (DataType::Float64, n),
                 (t, _) => return bad(format!("to-f64 needs i64, found {t}")),
+            },
+            Expr::If(c, a, b) => {
+                let (tc, _) = sub(c)?;
+                let ((ta, na), (tb, nb)) = (sub(a)?, sub(b)?);
+                if tc != DataType::Bool || ta != tb {
+                    return bad(format!("if needs a bool and two equal types, found {tc}, {ta} and {tb}"));
+                }
+                (ta, na || nb)
+            }
+            Expr::Text(f, a) => match sub(a)? {
+                (DataType::Utf8, n) => (f.output(), n),
+                (t, _) => return bad(format!("a text function needs utf8, found {t}")),
             },
         })
     }

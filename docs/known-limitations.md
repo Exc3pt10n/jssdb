@@ -1,7 +1,7 @@
 # Known limitations
 
 **Data and queries**
-- Types are bool, i64, f64 and utf8. No dates, decimals or implicit casts.
+- Types are bool, i64, f64, utf8, date and timestamp. No decimals, time zones, months or intervals.
 - Joins are inner equi-joins. The [SQL subset](sql.md) is limited accordingly.
 - Tables can be created, appended to, replaced and dropped. No updates or deletes of rows.
 
@@ -46,4 +46,5 @@
 
 **Evidence**
 - Tested only on Windows x86-64, on one machine with one GPU.
-- No comparison with PostgreSQL, TPC-H or ClickBench.
+- No comparison with PostgreSQL or TPC-H. The ClickBench queries run and agree with DuckDB on 3,000
+  made-up rows; they were not measured, nor run on the real data.

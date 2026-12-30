@@ -8,7 +8,7 @@ use crate::cost::PlanFeatures;
 use crate::expr::{children, column_op_literal, conjuncts, eval, for_each_column, size};
 use crate::mix;
 use crate::stats::{Statistics, TableStatistics, distinct_estimate};
-use jssdb_jqir::{ArithOp, CmpOp, Expr, Node, ValidatedPlan};
+use jssdb_jqir::{ArithOp, CmpOp, Expr, Node, TextFn, ValidatedPlan};
 use jssdb_types::Value;
 use std::collections::BTreeMap;
 
@@ -210,12 +210,13 @@ impl<'s> Estimator<'s> {
                 self.features.sort_work += sort_work(r.rows, r.rows);
                 Rel { scan: None, ..r }
             }
-            (Node::Limit { count, .. }, Some(r), _) => {
-                let count = *count as f64;
-                if count <= TOP_N {
-                    self.features.sort_work += sort_work(r.rows, count) - sort_work(r.rows, r.rows);
+            (Node::Limit { count, skip, .. }, Some(r), _) => {
+                let (count, skip) = (*count as f64, *skip as f64);
+                if count + skip <= TOP_N {
+                    self.features.sort_work += sort_work(r.rows, count + skip) - sort_work(r.rows, r.rows);
                 }
-                resized(r, count, None, false)
+                let left = (r.rows - skip).max(0.0);
+                resized(r, count.min(left), None, false)
             }
             _ => unreachable!("every other node has inputs"),
         };
@@ -505,6 +506,7 @@ fn guess(e: &Expr, rel: &Rel) -> f64 {
                 _ => live / 3.0,
             })
         }
+        Expr::Text(..) => 0.1,
         _ => 0.5,
     };
     if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.5 }
@@ -537,6 +539,13 @@ fn shape_expr(e: &Expr) -> u64 {
         Expr::Not(_) => (7, false),
         Expr::IsNull(_) => (8, false),
         Expr::ToF64(_) => (9, false),
+        Expr::If(..) => (10, false),
+        // Patterns are like literals.
+        Expr::Text(f, _) => match f {
+            TextFn::ByteLength => (11, false),
+            TextFn::Like(_) => (12, false),
+            TextFn::Replace(_) => (13, false),
+        },
     };
     if commutes {
         kids.sort_unstable();

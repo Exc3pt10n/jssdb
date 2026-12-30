@@ -307,6 +307,8 @@ impl<'a> Lower<'a> {
                 };
                 Low::Value(i, DataType::Bool)
             }
+            Expr::If(..) => return Err("if".into()),
+            Expr::Text(..) => return Err("text function".into()),
             Expr::ToF64(a) => {
                 let a = self.number(a, row)?.0;
                 Low::Value(self.push(Inst::ToF64(a))?, DataType::Float64)
