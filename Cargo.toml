@@ -15,7 +15,6 @@ jssdb-storage = { path = "crates/jssdb-storage" }
 jssdb-execution = { path = "crates/jssdb-execution" }
 jssdb-hardware = { path = "crates/jssdb-hardware" }
 jssdb-sql = { path = "crates/jssdb-sql" }
-jssdb-server = { path = "crates/jssdb-server" }
 
 [profile.release]
 lto = "thin"

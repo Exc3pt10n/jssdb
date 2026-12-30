@@ -1,0 +1,102 @@
+# SQL frontend
+
+`jssdb-sql` translates one `SELECT` statement into a JQIR plan. The plan goes through the
+same validator and backends as any other; no executor knows about SQL. The lexer and
+the recursive-descent parser are written by hand and have no dependencies.
+
+```rust
+let query = jssdb_sql::compile(sql, &db)?;               // Err(SqlError)
+let plan = validate(query.plan.clone(), &db)?;
+let mut r = execute(&plan, &db, backend, limits)?;
+query.strip_hidden(&mut r.schema, &mut r.rows);
+```
+
+**Do not skip `strip_hidden`.** `ORDER BY` on something that is not selected adds a
+trailing output column. JQIR orders only the outermost sort, so the plan cannot drop the
+column again and the caller has to.
+
+`SqlError` has a kind (`Syntax`, `Unsupported`, `Semantic`, `TooLarge`), a message, a byte
+offset, and a line and column. `Unsupported` means the query may be valid SQL.
+
+## Supported
+
+```
+SELECT expr [[AS] name], *, table.*
+FROM table [[AS] name] | (SELECT ...) [[AS] name]
+[INNER] JOIN ... ON a.x = b.y AND ...
+WHERE, GROUP BY, HAVING
+ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
+LIMIT n
+```
+
+- Operators, loosest first: `OR`; `AND`; `NOT`; `IS [NOT] NULL`; `= <> != < <= > >=`;
+  `[NOT] BETWEEN`, `[NOT] IN (literals)`; `+ -`; `* /`; unary `-`.
+- `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`.
+- `CAST(x AS DOUBLE)` for i64. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
+  for a value that already has the type or for `NULL`.
+- Comments `-- ...` and `/* ... */`, and one trailing `;`.
+
+Everything else is an error. Notably missing: outer, cross and non-equality joins,
+`DISTINCT`, `OFFSET`, `CASE`, `LIKE`, set operations, `WITH`, window functions, scalar
+functions, subqueries outside `FROM`, and `SELECT` without `FROM`.
+
+## Rules
+
+**Names** match exactly, including case, quoted or not. DuckDB and PostgreSQL ignore or
+fold case. Keywords ignore case, and the reserved ones need double quotes to be used as
+names. An output without an alias is named after its column or, for an expression, its
+source text. A repeated name `x` becomes `x_1`, `x_2` and so on, as in DuckDB.
+
+**Numbers.** A literal with a point or an exponent is f64; DuckDB makes `0.1` a decimal.
+An integer literal outside the i64 range is an error. Where i64 meets f64, in arithmetic,
+a comparison, `BETWEEN`, `IN` or a join key, the i64 side is converted with `to-f64`,
+which rounds beyond 2^53. Literals are converted at compile time. `IN` converts for each
+list element separately. No other types mix.
+
+**Division.** `/` on two integers truncates, and dividing by zero is an error, as in
+PostgreSQL. In DuckDB `7 / 2` is 3.5 and `1 / 0` is infinity. Write
+`CAST(a AS DOUBLE) / b` for a query that means the same in both.
+
+**NULL** literals take the type of the other operand. Where there is none, as in
+`SELECT NULL`, use `CAST(NULL AS BIGINT)` or similar.
+
+**WHERE and errors.** The parts of a top-level `AND` in `WHERE` and `HAVING` apply from
+left to right, and a part sees only rows that passed all earlier ones. So
+`WHERE b <> 0 AND a / b > 2` is safe and the reverse order is not. Everywhere else, `AND`
+and `OR` evaluate both sides and do not guard. An error in a selected expression counts
+for every row that passes the filters, even if `LIMIT` then drops it.
+
+**Joins** are applied left to right. Each side of a join equality must refer to one side
+of the join, and may be an expression. Such an expression is evaluated for every row of
+its side. `WHERE` runs after all joins; nothing is pushed below them.
+
+**Aggregates.** `AVG(x)` is the exact sum of x converted to f64, rounded once, divided by
+the count as f64. It is NULL without input and cannot overflow. `SUM` of i64 fails if the
+total overflows, where DuckDB widens to 128 bits.
+
+**GROUP BY** takes an expression, a position, or an output alias. A bare name that is both
+a column and the alias of a different expression is rejected as ambiguous.
+
+**ORDER BY** takes a position, an output name, or an expression. A bare name prefers the
+output; inside an expression, names are always input columns. NULLs come last by default
+for `ASC` and `DESC`, as in DuckDB; PostgreSQL puts them first for `DESC`. Ties are broken by
+all output columns, then by hidden ones.
+
+**LIMIT without ORDER BY** sorts by all output columns, so the answer does not depend on the
+physical row order. That costs a top-N pass over the input.
+
+## Limits
+
+1 MiB of text, 64 levels of nesting, and a fixed amount of compilation work. The JQIR
+limits of 64 levels and 10,000 nodes apply to the plan. Long `AND`, `OR` and `IN` chains
+become balanced trees, so they are bounded by node count: an `IN` list on a column holds
+about 2,500 values. A chain of `+` or `*` is limited to 64 levels.
+
+## Tests
+
+Hand-computed results run on the reference and the vectorized backend. The parser is
+fuzzed by mutation, and every accepted query must validate, apart from size limits.
+Random and fixed queries are compared with DuckDB, where the semantics match, if
+`JSSDB_DUCKDB` names its command line program; otherwise those tests print that they were
+skipped (visible with `--nocapture`). `JSSDB_SEED` and `JSSDB_CASES` steer them. DuckDB
+2.0.1 was used.
