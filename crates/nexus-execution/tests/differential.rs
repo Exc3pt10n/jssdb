@@ -209,7 +209,8 @@ fn thread_count_never_changes_results() {
         agg("s", AggFunc::Sum, Some(col(1))), agg("n", AggFunc::Count, Some(col(1))),
         agg("lo", AggFunc::Min, Some(col(1))), agg("hi", AggFunc::Max, Some(col(1))),
     ];
-    for keys in [vec![], vec![("k", col(0))]] {
+    let shifted = || arith(ArithOp::Mul, col(0), int(1 << 40));
+    for keys in [vec![], vec![("k", col(0))], vec![("k", shifted())], vec![("k", to_f64(col(0)))]] {
         let p = validate(scan("t", &[0, 1]).aggregate(keys, aggs()).into_plan(&db), &db).unwrap();
         let want = execute(&p, &db, Backend::Reference, Limits::default()).unwrap();
         for threads in [1, 2, 7, 24] {
@@ -217,5 +218,87 @@ fn thread_count_never_changes_results() {
             let got = execute(&p, &db, Backend::Vectorized(o), Limits::default()).unwrap();
             assert!(want.same_as(&got), "{threads} threads");
         }
+    }
+}
+
+/// Paths that only large inputs reach: partitioned merges, zone pruning over
+/// several zones, bounded top-N, and dense as well as sparse join keys.
+#[test]
+fn large_input_paths_match_reference() {
+    const ROWS: i64 = 200_000;
+    let mut r = Rng(7);
+    let fields = vec![
+        Field::new("id", DataType::Int64, false), Field::new("k", DataType::Int64, true),
+        Field::new("s", DataType::Utf8, false), Field::new("x", DataType::Float64, true),
+    ];
+    let rows: Vec<Vec<Value>> = (0..ROWS).map(|i| {
+        let k = r.below(60_000) as i64;
+        // One zone holds nothing but NULL and NaN.
+        let x = if (65_536..131_072).contains(&i) {
+            if r.chance(50) { Value::Null } else { Value::Float64(f64::NAN) }
+        } else { Value::Float64(i as f64 / 8.0) };
+        vec![Value::Int64(i), if k == 0 { Value::Null } else { Value::Int64(k) }, Value::Utf8(format!("s{k}")), x]
+    }).collect();
+    let mut db = Database::default();
+    db.insert("t", Table::from_rows(fields, &rows).unwrap());
+    let count = || vec![agg("n", AggFunc::Count, None), agg("hi", AggFunc::Max, Some(col(0)))];
+    let all = || scan("t", &[0, 1, 2, 3]);
+    let mut plans = vec![
+        all().aggregate(vec![("k", col(1))], count()),
+        all().aggregate(vec![("k", arith(ArithOp::Mul, col(1), int(1 << 30)))], count()),
+        all().aggregate(vec![("s", col(2))], count()),
+        all().aggregate(vec![("s", col(2)), ("k", col(1))], count()),
+        all().sort(vec![SortKey { column: 1, descending: true, nulls_first: false }]).limit(50),
+        all().sort(vec![SortKey { column: 1, descending: false, nulls_first: true }]).limit(50),
+        all().sort(vec![SortKey { column: 3, descending: true, nulls_first: true }]).limit(0),
+        // An error in a zone that pruning would otherwise skip.
+        all().filter(and(
+            cmp(CmpOp::Lt, col(0), int(10)),
+            cmp(CmpOp::Gt, arith(ArithOp::Div, int(1), arith(ArithOp::Sub, col(0), int(150_000))), int(5)),
+        )),
+    ];
+    for &op in CmpOp::ALL {
+        for c in [-1, 0, 65_535, 65_536, 131_072, ROWS - 1, ROWS] {
+            plans.push(all().filter(cmp(op, col(0), int(c))).aggregate(vec![], count()));
+        }
+        for c in [0.0, 8192.0, 16_384.0, f64::INFINITY, f64::NAN] {
+            plans.push(all().filter(cmp(op, float(c), col(3))).aggregate(vec![], count()));
+        }
+    }
+    let results = |b| plans.iter().map(|p| {
+        let v = validate(p.clone().into_plan(&db), &db).unwrap();
+        execute(&v, &db, b, Limits::default())
+    }).collect::<Vec<_>>();
+    std::thread::scope(|s| {
+        let want = s.spawn(|| results(Backend::Reference));
+        let got: Vec<_> = [(1, 2048), (8, 2048), (24, 256), (3, 100_000)].map(|(threads, batch)| {
+            results(Backend::Vectorized(VectorOptions::default().with_threads(threads).with_batch(batch)))
+        }).into();
+        let want = want.join().unwrap();
+        assert!(want[7].is_err());
+        for got in &got {
+            for (i, (a, b)) in want.iter().zip(got).enumerate() {
+                assert!(agree(a, b), "plan {i}: {}", print(&plans[i].clone().into_plan(&db)));
+            }
+        }
+    });
+
+    // Joins against a hash-map model: the reference is quadratic.
+    let mut model = std::collections::HashMap::<i64, i64>::new();
+    for row in &rows[..50_000] {
+        if let Value::Int64(k) = row[1] { *model.entry(k).or_default() += 1; }
+    }
+    let pairs: i64 = rows.iter().filter_map(|r| if let Value::Int64(k) = r[1] { model.get(&k) } else { None }).sum();
+    for scale in [1, 1 << 40] {
+        let side = |id: &str, k: &str| {
+            let keys = vec![(id, col(0)), (k, arith(ArithOp::Mul, col(1), int(scale)))];
+            all().project(keys)
+        };
+        let right = all().filter(cmp(CmpOp::Lt, col(0), int(50_000)))
+            .project(vec![("rid", col(0)), ("rk", arith(ArithOp::Mul, col(1), int(scale)))]);
+        let p = side("id", "k").join(right, &[(1, 1)]).aggregate(vec![], vec![agg("n", AggFunc::Count, None)]);
+        let v = validate(p.into_plan(&db), &db).unwrap();
+        let got = execute(&v, &db, Backend::Vectorized(VectorOptions::default()), Limits::default()).unwrap();
+        assert_eq!(got.rows, vec![vec![Value::Int64(pairs)]]);
     }
 }

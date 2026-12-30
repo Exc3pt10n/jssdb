@@ -82,6 +82,7 @@ fn queries() -> Vec<Query> {
         q("filter_1pct", "SELECT sum(k) r FROM t WHERE q < 1", one(2, cmp(CmpOp::Lt, col(0), int(1)), 1)),
         q("filter_50pct", "SELECT sum(k) r FROM t WHERE q < 50", one(2, cmp(CmpOp::Lt, col(0), int(50)), 1)),
         q("filter_none_match", "SELECT sum(k) r FROM t WHERE id < 0", one(0, cmp(CmpOp::Lt, col(0), int(0)), 1)),
+        q("filter_clustered", "SELECT sum(p) r FROM t WHERE id < 100000", one(0, cmp(CmpOp::Lt, col(0), int(100_000)), 4)),
         q("q6_like", "SELECT sum(p * x) r FROM t WHERE q >= 10 AND q < 34 AND k < 500 AND x >= 0.05",
             scan("t", &[1, 2, 4, 5])
                 .filter(and(
@@ -308,7 +309,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
 
     // The interpreter is far too slow for the full size.
-    let small_rows = (rows / 20).max(1);
+    // Its join is quadratic, so this size is what bounds the harness run time.
+    let small_rows = rows.min(50_000);
     let small = dataset(small_rows);
     let mut internal = Vec::new();
     println!("\nbackends at {small_rows} rows, 1 thread\n{:<18}{:>11}{:>11}{:>11}", "query", "reference", "portable", "simd");
@@ -329,7 +331,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
-    let plan = qs[5].node.clone().into_plan(&small);
+    let plan = qs.iter().find(|q| q.name == "q6_like").unwrap().node.clone().into_plan(&small);
     let (text, bin) = (print(&plan), encode(&plan));
     let per_op = |f: &dyn Fn()| {
         let t = Instant::now();

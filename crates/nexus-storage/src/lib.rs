@@ -5,7 +5,7 @@ mod csv;
 pub use csv::load_csv;
 
 use nexus_nqir::Catalog;
-use nexus_types::{DataType, Error, Field, Result, Schema, Value};
+use nexus_types::{DataType, Error, Field, Result, Schema, Value, cmp_f64};
 use std::collections::BTreeMap;
 
 /// Bit `i % 64` of word `i / 64` describes row `i`; unused high bits are zero.
@@ -33,6 +33,35 @@ pub struct ColumnStats {
     pub max: Option<Value>,
 }
 
+/// Rows summarised by one zone-map entry.
+pub const ZONE_ROWS: usize = 65_536;
+
+/// Smallest and largest non-null value of each run of `ZONE_ROWS` rows; `None`
+/// if a zone holds only NULLs. Bounds use semantic order, so NaN is largest.
+#[derive(Clone, Debug)]
+pub enum Zones {
+    Int64(Vec<Option<(i64, i64)>>),
+    Float64(Vec<Option<(f64, f64)>>),
+    /// Not tracked for this type.
+    None,
+}
+
+fn zones<T: Copy>(
+    values: &[T],
+    validity: Option<&[u64]>,
+    cmp: impl Fn(T, T) -> std::cmp::Ordering,
+) -> Vec<Option<(T, T)>> {
+    let zone = |(z, vals): (usize, &[T])| {
+        let live = |i: &usize| validity.is_none_or(|v| get_bit(v, z * ZONE_ROWS + i));
+        (0..vals.len()).filter(live).fold(None, |acc, i| {
+            let x = vals[i];
+            let (lo, hi) = acc.unwrap_or((x, x));
+            Some((if cmp(x, lo).is_lt() { x } else { lo }, if cmp(x, hi).is_gt() { x } else { hi }))
+        })
+    };
+    values.chunks(ZONE_ROWS).enumerate().map(zone).collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct Column {
     data: ColumnData,
@@ -40,6 +69,7 @@ pub struct Column {
     validity: Option<Bits>,
     len: usize,
     stats: ColumnStats,
+    zones: Zones,
 }
 
 impl Column {
@@ -91,7 +121,12 @@ impl Column {
             }
         }
         let validity = (stats.null_count > 0).then_some(validity);
-        Ok(Column { data, validity, len, stats })
+        let zones = match &data {
+            ColumnData::Int64(d) => Zones::Int64(zones(d, validity.as_deref(), |a, b| a.cmp(&b))),
+            ColumnData::Float64(d) => Zones::Float64(zones(d, validity.as_deref(), cmp_f64)),
+            _ => Zones::None,
+        };
+        Ok(Column { data, validity, len, stats, zones })
     }
 
     pub fn len(&self) -> usize {
@@ -105,6 +140,9 @@ impl Column {
     }
     pub fn validity(&self) -> Option<&[u64]> {
         self.validity.as_deref()
+    }
+    pub fn zones(&self) -> &Zones {
+        &self.zones
     }
     pub fn stats(&self) -> &ColumnStats {
         &self.stats

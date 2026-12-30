@@ -7,9 +7,9 @@
 
 use crate::{Limits, kernels as k, sort_rows};
 use nexus_nqir::{
-    AggFunc, Aggregate, ArithOp, CmpOp, Expr, Node, ValidatedPlan, expr_field, node_schema,
+    AggFunc, Aggregate, ArithOp, CmpOp, Expr, Node, SortKey, ValidatedPlan, expr_field, node_schema,
 };
-use nexus_storage::{Column, ColumnData, Database, get_bit};
+use nexus_storage::{Column, ColumnData, Database, ZONE_ROWS, Zones, get_bit};
 use nexus_types::{
     BinnedSum, DataType, Error, ExactSum, Result, Schema, Value, canonical_f64, cmp_f64,
 };
@@ -78,9 +78,22 @@ enum Data<'a> {
     ConstI64(i64),
     ConstF64(f64),
     ConstStr(&'a str),
+    /// A column no later operator reads; never evaluated.
+    Unused,
 }
 
-impl Data<'_> {
+impl<'a> Data<'a> {
+    fn slice(&self, start: usize, len: usize) -> Data<'a> {
+        let range = start..start + len;
+        match self {
+            Data::I64(d) => Data::I64(d[range].to_vec().into()),
+            Data::F64(d) => Data::F64(d[range].to_vec().into()),
+            Data::Bool(b) => Data::Bool(b[start / 64..range.end.div_ceil(64)].to_vec().into()),
+            Data::Str(s) => Data::Str(s[range].to_vec()),
+            constant => constant.clone(),
+        }
+    }
+
     fn text(&self, i: usize) -> &str {
         match self {
             Data::Str(s) => &s[i],
@@ -157,6 +170,7 @@ impl Vector<'_> {
             Data::ConstI64(c) => Value::Int64(*c),
             Data::ConstF64(c) => Value::Float64(*c),
             Data::ConstStr(s) => Value::Utf8(s.to_string()),
+            Data::Unused => unreachable!("pruned column"),
         }
     }
 }
@@ -354,7 +368,7 @@ impl<'a> Eval<'_, 'a> {
     }
 }
 
-/// Seeded multiply-fold hash for integer keys. Much cheaper than SipHash; the
+/// Seeded multiply-fold hash for keys. Much cheaper than SipHash; the
 /// random seed keeps collisions from being predictable from the data alone.
 #[derive(Clone)]
 struct IntHash(u64);
@@ -377,7 +391,12 @@ impl std::hash::Hasher for IntHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        bytes.iter().for_each(|b| self.write_u64(u64::from(*b)));
+        let (words, tail) = bytes.as_chunks::<8>();
+        words.iter().for_each(|w| self.write_u64(u64::from_le_bytes(*w)));
+        let mut last = [0u8; 8];
+        last[..tail.len()].copy_from_slice(tail);
+        // The length keeps zero padding from colliding with real zero bytes.
+        self.write_u64(u64::from_le_bytes(last) ^ (bytes.len() as u64) << 56);
     }
     fn write_i64(&mut self, v: i64) {
         self.write_u64(v as u64);
@@ -396,7 +415,11 @@ struct Gathered<'a> {
 }
 
 impl<'a> Gathered<'a> {
-    fn new(ty: DataType) -> Self {
+    /// `None` marks a column nobody reads, which gathers nothing.
+    fn new(ty: Option<DataType>) -> Self {
+        let Some(ty) = ty else {
+            return Gathered { data: Data::Unused, valid: vec![], nulls: false };
+        };
         let data = match ty {
             DataType::Int64 => Data::I64(vec![].into()),
             DataType::Float64 => Data::F64(vec![].into()),
@@ -410,6 +433,7 @@ impl<'a> Gathered<'a> {
     fn append(&mut self, v: &Vector<'a>, rows: &[u32]) {
         let at = rows.iter().map(|r| *r as usize);
         match (&mut self.data, &v.data) {
+            (Data::Unused, _) => return,
             (Data::I64(o), Data::I64(d)) => o.to_mut().extend(at.map(|i| d[i])),
             (Data::I64(o), Data::ConstI64(c)) => o.to_mut().extend(at.map(|_| *c)),
             (Data::I64(o), Data::Bool(b)) => o.to_mut().extend(at.map(|i| i64::from(get_bit(b, i)))),
@@ -428,10 +452,10 @@ impl<'a> Gathered<'a> {
         }
     }
 
-    fn finish(self, ty: DataType) -> Vector<'a> {
+    fn finish(self, ty: Option<DataType>) -> Vector<'a> {
         let n = self.valid.len();
         let data = match (ty, self.data) {
-            (DataType::Bool, Data::I64(d)) => Data::Bool(k::pack(n, |i| d[i] != 0).into()),
+            (Some(DataType::Bool), Data::I64(d)) => Data::Bool(k::pack(n, |i| d[i] != 0).into()),
             (_, d) => d,
         };
         let valid = self.nulls.then(|| k::pack(n, |i| self.valid[i]).into());
@@ -439,22 +463,25 @@ impl<'a> Gathered<'a> {
     }
 }
 
-fn gather<'a>(v: &Vector<'a>, ty: DataType, rows: &[u32]) -> Vector<'a> {
+fn gather<'a>(v: &Vector<'a>, ty: Option<DataType>, rows: &[u32]) -> Vector<'a> {
     let mut g = Gathered::new(ty);
     g.append(v, rows);
     g.finish(ty)
 }
 
 enum JoinIndex {
+    /// First row for key `min + i`; used when build keys are dense integers.
+    Dense { min: i64, first: Vec<u32> },
     Int(HashMap<i64, u32, IntHash>),
-    Bytes(HashMap<Vec<u8>, u32>),
+    Bytes(HashMap<Vec<u8>, u32, IntHash>),
 }
 
 /// Build side of a hash join: columns plus key -> first row, chained by `next`.
 struct JoinTable<'a> {
     probe_keys: Vec<usize>,
-    probe_types: Vec<DataType>,
-    build_types: Vec<DataType>,
+    /// Types of the output columns; `None` for those no later operator reads.
+    probe_types: Vec<Option<DataType>>,
+    build_types: Vec<Option<DataType>>,
     cols: Vec<Vector<'a>>,
     index: JoinIndex,
     next: Vec<u32>,
@@ -466,9 +493,8 @@ const END: u32 = u32::MAX;
 fn join_key(cols: &[Vector], keys: &[usize], i: usize, buf: &mut Vec<u8>) -> bool {
     buf.clear();
     keys.iter().all(|c| {
-        let v = cols[*c].value(i);
-        encode_key(&v, buf);
-        !v.is_null()
+        encode_key(&cols[*c], i, buf);
+        cols[*c].valid.as_ref().is_none_or(|v| get_bit(v, i))
     })
 }
 
@@ -486,6 +512,8 @@ fn int_at(v: &Vector, i: usize) -> Option<i64> {
 impl<'a> JoinTable<'a> {
     fn first(&self, cols: &[Vector], i: usize, buf: &mut Vec<u8>) -> u32 {
         let hit = match &self.index {
+            JoinIndex::Dense { min, first } => int_at(&cols[self.probe_keys[0]], i)
+                .and_then(|k| first.get((k as u64).wrapping_sub(*min as u64) as usize)),
             JoinIndex::Int(m) => int_at(&cols[self.probe_keys[0]], i).and_then(|k| m.get(&k)),
             JoinIndex::Bytes(m) => {
                 join_key(cols, &self.probe_keys, i, buf).then(|| m.get(buf)).flatten()
@@ -531,6 +559,12 @@ impl<'a> JoinTable<'a> {
 
 type Sink<'s, 'a> = &'s mut dyn FnMut(Batch<'a>) -> Result<()>;
 
+/// An owned, materialised piece of an intermediate result.
+struct Chunk<'a> {
+    len: usize,
+    cols: Vec<Vector<'a>>,
+}
+
 /// Physical plan: a source and a chain of streaming operators. Everything that
 /// must be materialised first (join builds, nested aggregates) already is, so a
 /// pipeline is immutable and any number of workers can run it.
@@ -540,8 +574,14 @@ struct Pipeline<'a> {
 }
 
 enum Source<'a> {
-    Table { cols: Vec<&'a Column>, rows: usize },
-    Rows { rows: Vec<Vec<Value>>, schema: Schema },
+    Table {
+        /// `None` for columns no operator reads.
+        cols: Vec<Option<&'a Column>>,
+        rows: usize,
+        /// Conjuncts that zone maps can refute without reading data.
+        prune: Vec<(&'a Column, CmpOp, &'a Value)>,
+    },
+    Chunks { chunks: Vec<Chunk<'a>>, batches: Vec<(usize, usize, usize)> },
 }
 
 enum Op<'a> {
@@ -550,32 +590,113 @@ enum Op<'a> {
     Probe(JoinTable<'a>),
 }
 
+/// Might any value within `[lo, hi]` satisfy `value op c`?
+fn may_match(op: CmpOp, lo: std::cmp::Ordering, hi: std::cmp::Ordering) -> bool {
+    match op {
+        CmpOp::Eq => lo.is_le() && hi.is_ge(),
+        CmpOp::Ne => lo.is_ne() || hi.is_ne(),
+        CmpOp::Lt => lo.is_lt(),
+        CmpOp::Le => lo.is_le(),
+        CmpOp::Gt => hi.is_gt(),
+        CmpOp::Ge => hi.is_ge(),
+    }
+}
+
+fn zones_may_match(c: &Column, op: CmpOp, v: &Value, start: usize, len: usize) -> bool {
+    let covered = start / ZONE_ROWS..(start + len).div_ceil(ZONE_ROWS);
+    match (c.zones(), v) {
+        (Zones::Int64(z), Value::Int64(v)) => {
+            z[covered].iter().flatten().any(|(lo, hi)| may_match(op, lo.cmp(v), hi.cmp(v)))
+        }
+        (Zones::Float64(z), Value::Float64(v)) => {
+            let hit = |(lo, hi): &(f64, f64)| may_match(op, cmp_f64(*lo, *v), cmp_f64(*hi, *v));
+            z[covered].iter().flatten().any(hit)
+        }
+        _ => true,
+    }
+}
+
+/// Integer arithmetic is the only expression that can fail. A predicate using it
+/// must run on every row, because skipping a zone could hide an error.
+fn infallible(e: &Expr) -> bool {
+    match e {
+        Expr::Column(_) | Expr::Literal(..) => true,
+        Expr::Arith(..) => false,
+        Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => infallible(a) && infallible(b),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) => infallible(a),
+    }
+}
+
+/// Collect `column op literal` conjuncts, which must all hold for a row to pass.
+fn conjuncts<'a>(e: &'a Expr, out: &mut Vec<(usize, CmpOp, &'a Value)>) {
+    match e {
+        Expr::And(a, b) => {
+            conjuncts(a, out);
+            conjuncts(b, out);
+        }
+        Expr::Compare(op, a, b) => match (&**a, &**b) {
+            (Expr::Column(c), Expr::Literal(_, v)) => out.push((*c, *op, v)),
+            (Expr::Literal(_, v), Expr::Column(c)) => out.push((*c, op.flip(), v)),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
 impl<'a> Pipeline<'a> {
-    fn rows(&self) -> usize {
+    fn chunks(chunks: Vec<Chunk<'a>>, batch: usize) -> Self {
+        let mut batches = Vec::new();
+        for (c, chunk) in chunks.iter().enumerate() {
+            let starts = (0..chunk.len).step_by(batch);
+            batches.extend(starts.map(|s| (c, s, batch.min(chunk.len - s))));
+        }
+        Pipeline { source: Source::Chunks { chunks, batches }, ops: vec![] }
+    }
+
+    fn batches(&self, batch: usize) -> usize {
         match &self.source {
-            Source::Table { rows, .. } => *rows,
-            Source::Rows { rows, .. } => rows.len(),
+            Source::Table { rows, .. } => rows.div_ceil(batch),
+            Source::Chunks { batches, .. } => batches.len(),
         }
     }
 
+    /// Read batch `i`, or `None` if zone maps prove that no row can qualify.
+    fn read(&self, i: usize, batch: usize) -> Option<Batch<'a>> {
+        let unused = || Vector { data: Data::Unused, valid: None };
+        let (len, cols) = match &self.source {
+            Source::Table { cols, rows, prune } => {
+                let (start, len) = (i * batch, batch.min(rows - i * batch));
+                if !prune.iter().all(|(c, op, v)| zones_may_match(c, *op, v, start, len)) {
+                    return None;
+                }
+                let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| read_column(c, start, len));
+                (len, cols.iter().map(read).collect())
+            }
+            Source::Chunks { chunks, batches } => {
+                let (c, start, len) = batches[i];
+                let words = start / 64..(start + len).div_ceil(64);
+                let cut = |v: &Vector<'a>| Vector {
+                    data: v.data.slice(start, len),
+                    valid: v.valid.as_ref().map(|b| b[words.clone()].to_vec().into()),
+                };
+                (len, chunks[c].cols.iter().map(cut).collect())
+            }
+        };
+        Some(Batch { len, cols, sel: ones(len).into() })
+    }
+
     /// Pull morsels from the shared cursor until the source is exhausted.
-    fn work(&self, cursor: &AtomicUsize, opts: VectorOptions, sink: Sink<'_, 'a>) -> Result<()> {
-        let (total, morsel) = (self.rows(), opts.batch * MORSEL_BATCHES);
+    fn work(&self, cursor: &AtomicUsize, o: VectorOptions, sink: Sink<'_, 'a>) -> Result<()> {
+        let total = self.batches(o.batch);
         loop {
-            let begin = cursor.fetch_add(morsel, Ordering::Relaxed);
+            let begin = cursor.fetch_add(MORSEL_BATCHES, Ordering::Relaxed);
             if begin >= total {
                 return Ok(());
             }
-            let end = (begin + morsel).min(total);
-            for start in (begin..end).step_by(opts.batch) {
-                let len = opts.batch.min(end - start);
-                let cols = match &self.source {
-                    Source::Table { cols, .. } => {
-                        cols.iter().map(|c| read_column(c, start, len)).collect()
-                    }
-                    Source::Rows { rows, schema } => rebatch(&rows[start..start + len], schema)?,
-                };
-                self.apply(0, Batch { len, cols, sel: ones(len).into() }, opts, sink)?;
+            for i in begin..(begin + MORSEL_BATCHES).min(total) {
+                if let Some(b) = self.read(i, o.batch) {
+                    self.apply(0, b, o, sink)?;
+                }
             }
         }
     }
@@ -595,6 +716,7 @@ impl<'a> Pipeline<'a> {
                 self.apply(at + 1, b, o, sink)
             }
             Op::Project(exprs) => {
+                // Unread outputs are still evaluated: they may raise errors.
                 b.cols = exprs.iter().map(|(_, e)| ev.eval(e)).collect::<Result<_>>()?;
                 self.apply(at + 1, b, o, sink)
             }
@@ -603,23 +725,32 @@ impl<'a> Pipeline<'a> {
     }
 }
 
-/// Turn materialised rows back into owned columns.
-fn rebatch<'a>(rows: &[Vec<Value>], schema: &Schema) -> Result<Vec<Vector<'a>>> {
-    let column = |(c, f): (usize, &nexus_types::Field)| {
-        let col = Column::from_values(f.ty, rows.iter().map(|r| r[c].clone()))?;
-        let valid = col.validity().map(|v| Cow::Owned(v.to_vec()));
-        let data = match col.data() {
-            ColumnData::Int64(d) => Data::I64(d.clone().into()),
-            ColumnData::Float64(d) => Data::F64(d.clone().into()),
-            ColumnData::Bool(b) => Data::Bool(b.clone().into()),
-            ColumnData::Utf8 { offsets, bytes } => {
-                let text = |w: &[usize]| Cow::Owned(bytes[w[0]..w[1]].to_string());
-                Data::Str(offsets.windows(2).map(text).collect())
-            }
-        };
-        Ok(Vector { data, valid })
+/// Build an owned vector from values of one type.
+fn from_values(ty: DataType, values: impl Iterator<Item = Value>) -> Result<Vector<'static>> {
+    let col = Column::from_values(ty, values)?;
+    let valid = col.validity().map(|v| Cow::Owned(v.to_vec()));
+    let data = match col.data() {
+        ColumnData::Int64(d) => Data::I64(d.clone().into()),
+        ColumnData::Float64(d) => Data::F64(d.clone().into()),
+        ColumnData::Bool(b) => Data::Bool(b.clone().into()),
+        ColumnData::Utf8 { offsets, bytes } => {
+            let text = |w: &[usize]| Cow::Owned(bytes[w[0]..w[1]].to_string());
+            Data::Str(offsets.windows(2).map(text).collect())
+        }
     };
-    schema.fields.iter().enumerate().map(column).collect()
+    Ok(Vector { data, valid })
+}
+
+fn mark(e: &Expr, used: &mut [bool]) {
+    match e {
+        Expr::Column(i) => used[*i] = true,
+        Expr::Literal(..) => {}
+        Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+            mark(a, used);
+            mark(b, used);
+        }
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) => mark(a, used),
+    }
 }
 
 struct Exec<'a> {
@@ -638,52 +769,102 @@ pub fn run(
     Exec { plan, db, limits, opts }.rows(plan.root())
 }
 
-/// Partial aggregation state of one worker.
+/// Partial result of one worker.
 trait Partial<'a>: Send {
     fn consume(&mut self, b: &Batch<'a>) -> Result<()>;
-    fn merge(&mut self, other: Self) -> Result<()>;
+}
+
+/// Run `f` on up to `threads` scoped threads, this one included.
+fn parallel<T: Send>(threads: usize, f: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+    if threads <= 1 {
+        return Ok(vec![f(0)?]);
+    }
+    std::thread::scope(|s| {
+        let f = &f;
+        let handles: Vec<_> = (1..threads).map(|i| s.spawn(move || f(i))).collect();
+        let mut out = vec![f(0)];
+        for h in handles {
+            out.push(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+        }
+        out.into_iter().collect()
+    })
 }
 
 impl<'a> Exec<'a> {
+    fn schema(&self, node: &Node) -> Result<Schema> {
+        node_schema(node, self.plan, self.db)
+    }
+
     fn types(&self, node: &Node) -> Result<Vec<DataType>> {
-        let s = node_schema(node, self.plan, self.db)?;
-        Ok(s.fields.iter().map(|f| f.ty).collect())
+        Ok(self.schema(node)?.fields.iter().map(|f| f.ty).collect())
     }
 
     /// Lower a logical sub-plan, running whatever has to be materialised.
-    fn pipeline(&self, node: &'a Node) -> Result<Pipeline<'a>> {
-        let (input, op) = match node {
+    /// `used` flags the output columns that the consumer reads.
+    fn pipeline(&self, node: &'a Node, used: &[bool]) -> Result<Pipeline<'a>> {
+        match node {
             Node::Scan { table, columns } => {
                 let t = self.db.table(table).expect("dependencies were checked");
-                let cols = columns.iter().map(|c| &t.columns()[*c]).collect();
-                return Ok(Pipeline { source: Source::Table { cols, rows: t.rows() }, ops: vec![] });
+                let col = |(c, used): (&usize, &bool)| used.then(|| &t.columns()[*c]);
+                let cols = columns.iter().zip(used).map(col).collect();
+                let source = Source::Table { cols, rows: t.rows(), prune: vec![] };
+                Ok(Pipeline { source, ops: vec![] })
             }
-            Node::Filter { predicate, input } => (input, Op::Filter(predicate)),
-            Node::Project { exprs, input } => (input, Op::Project(exprs)),
+            Node::Filter { predicate, input } => {
+                let mut below = used.to_vec();
+                mark(predicate, &mut below);
+                let mut p = self.pipeline(input, &below)?;
+                let only_safe_filters =
+                    p.ops.iter().all(|o| matches!(o, Op::Filter(e) if infallible(e)));
+                if let Source::Table { cols, prune, .. } = &mut p.source {
+                    if only_safe_filters && infallible(predicate) {
+                        let mut found = Vec::new();
+                        conjuncts(predicate, &mut found);
+                        prune.extend(found.into_iter().filter(|(_, _, v)| !v.is_null()).map(
+                            |(c, op, v)| (cols[c].expect("the predicate reads it"), op, v),
+                        ));
+                    }
+                }
+                p.ops.push(Op::Filter(predicate));
+                Ok(p)
+            }
+            Node::Project { exprs, input } => {
+                let mut below = vec![false; self.types(input)?.len()];
+                exprs.iter().for_each(|(_, e)| mark(e, &mut below));
+                let mut p = self.pipeline(input, &below)?;
+                p.ops.push(Op::Project(exprs));
+                Ok(p)
+            }
             Node::Join { on, left, right } => {
-                // Lower the probe side first so its errors are not skipped.
-                let mut p = self.pipeline(left)?;
-                p.ops.push(Op::Probe(self.build(on, left, right)?));
-                return Ok(p);
-            }
-            _ => {
-                let source = Source::Rows {
-                    rows: self.rows(node)?,
-                    schema: node_schema(node, self.plan, self.db)?,
+                let (lt, rt) = (self.types(left)?, self.types(right)?);
+                let (l, r) = used.split_at(lt.len());
+                let keep = |types: &[DataType], used: &[bool]| {
+                    types.iter().zip(used).map(|(t, u)| u.then_some(*t)).collect::<Vec<_>>()
                 };
-                return Ok(Pipeline { source, ops: vec![] });
+                let (probe_types, build_types) = (keep(&lt, l), keep(&rt, r));
+                let (mut l, mut r) = (l.to_vec(), r.to_vec());
+                on.iter().for_each(|(a, b)| (l[*a], r[*b]) = (true, true));
+                let mut p = self.pipeline(left, &l)?;
+                p.ops.push(Op::Probe(self.build(on, right, &rt, &r, probe_types, build_types)?));
+                Ok(p)
             }
-        };
-        let mut p = self.pipeline(input)?;
-        p.ops.push(op);
-        Ok(p)
+            _ => Ok(Pipeline::chunks(self.chunks(node)?, self.opts.batch)),
+        }
     }
 
-    fn build(&self, on: &[(usize, usize)], left: &Node, right: &'a Node) -> Result<JoinTable<'a>> {
-        let (probe_types, build_types) = (self.types(left)?, self.types(right)?);
-        let mut cols: Vec<Gathered> = build_types.iter().map(|t| Gathered::new(*t)).collect();
+    fn build(
+        &self,
+        on: &[(usize, usize)],
+        right: &'a Node,
+        types: &[DataType],
+        read: &[bool],
+        probe_types: Vec<Option<DataType>>,
+        build_types: Vec<Option<DataType>>,
+    ) -> Result<JoinTable<'a>> {
+        let gathered: Vec<_> = types.iter().zip(read).map(|(t, r)| r.then_some(*t)).collect();
+        let mut cols: Vec<Gathered> = gathered.iter().map(|t| Gathered::new(*t)).collect();
         let (mut rows, mut count) = (Vec::new(), 0usize);
-        self.pipeline(right)?.work(&AtomicUsize::new(0), self.opts, &mut |b| {
+        self.pipeline(right, read)?.work(&AtomicUsize::new(0), self.opts, &mut |b| {
             rows.clear();
             k::for_each_set(&b.sel, |i| rows.push(i as u32));
             count += rows.len();
@@ -694,19 +875,34 @@ impl<'a> Exec<'a> {
             cols.iter_mut().zip(&b.cols).for_each(|(g, c)| g.append(c, &rows));
             Ok(())
         })?;
-        let cols: Vec<Vector> = cols.into_iter().zip(&build_types).map(|(g, t)| g.finish(*t)).collect();
+        let cols: Vec<Vector> = cols.into_iter().zip(&gathered).map(|(g, t)| g.finish(*t)).collect();
         let build_keys: Vec<usize> = on.iter().map(|(_, r)| *r).collect();
         let mut next = vec![END; count];
-        let index = if on.len() == 1 && build_types[build_keys[0]] == DataType::Int64 {
-            let mut m = HashMap::with_capacity_and_hasher(count, IntHash::new());
-            for i in 0..count {
-                if let Some(key) = int_at(&cols[build_keys[0]], i) {
-                    next[i] = m.insert(key, i as u32).unwrap_or(END);
+        let index = if on.len() == 1 && types[build_keys[0]] == DataType::Int64 {
+            let key = |i: usize| int_at(&cols[build_keys[0]], i);
+            let keys = || (0..count).filter_map(key);
+            let (min, max) = (keys().min().unwrap_or(0), keys().max().unwrap_or(0));
+            let range = max as i128 - min as i128 + 1;
+            if range <= 4 * count as i128 + 1024 {
+                let mut first = vec![END; range as usize];
+                for i in 0..count {
+                    if let Some(key) = key(i) {
+                        let slot = &mut first[(key as i128 - min as i128) as usize];
+                        next[i] = std::mem::replace(slot, i as u32);
+                    }
                 }
+                JoinIndex::Dense { min, first }
+            } else {
+                let mut m = HashMap::with_capacity_and_hasher(count, IntHash::new());
+                for i in 0..count {
+                    if let Some(key) = key(i) {
+                        next[i] = m.insert(key, i as u32).unwrap_or(END);
+                    }
+                }
+                JoinIndex::Int(m)
             }
-            JoinIndex::Int(m)
         } else {
-            let (mut m, mut buf) = (HashMap::new(), Vec::new());
+            let (mut m, mut buf) = (HashMap::with_hasher(IntHash::new()), Vec::new());
             for i in 0..count {
                 if join_key(&cols, &build_keys, i, &mut buf) {
                     next[i] = m.insert(buf.clone(), i as u32).unwrap_or(END);
@@ -718,43 +914,74 @@ impl<'a> Exec<'a> {
         Ok(JoinTable { probe_keys, probe_types, build_types, cols, index, next })
     }
 
-    /// Materialise a sub-plan. Pipeline breakers and the final result end here.
+    /// Materialise a sub-plan as columns.
+    fn chunks(&self, node: &'a Node) -> Result<Vec<Chunk<'a>>> {
+        match node {
+            Node::Aggregate { keys, aggs, input } => self.aggregate(node, keys, aggs, input),
+            Node::Sort { .. } | Node::Limit { .. } => {
+                let (rows, types) = (self.rows(node)?, self.types(node)?);
+                let col = |(c, t): (usize, &DataType)| from_values(*t, rows.iter().map(|r| r[c].clone()));
+                let cols = types.iter().enumerate().map(col).collect::<Result<_>>()?;
+                Ok(vec![Chunk { len: rows.len(), cols }])
+            }
+            _ => {
+                let types: Vec<_> = self.types(node)?.into_iter().map(Some).collect();
+                let held = AtomicUsize::new(0);
+                let p = self.pipeline(node, &vec![true; types.len()])?;
+                let parts = self.fold(&p, || Collect {
+                    cols: types.iter().map(|t| Gathered::new(*t)).collect(),
+                    rows: vec![],
+                    held: &held,
+                    limits: self.limits,
+                })?;
+                let chunk = |p: Collect<'a, '_>| Chunk {
+                    len: p.cols[0].valid.len(),
+                    cols: p.cols.into_iter().zip(&types).map(|(g, t)| g.finish(*t)).collect(),
+                };
+                Ok(parts.into_iter().map(chunk).collect())
+            }
+        }
+    }
+
+    /// Materialise a sub-plan as rows, for sorting and for the final result.
     fn rows(&self, node: &'a Node) -> Result<Vec<Vec<Value>>> {
         match node {
-            Node::Aggregate { keys, aggs, input } => self.aggregate(keys, aggs, input),
             Node::Sort { keys, input } => {
                 let mut rows = self.rows(input)?;
                 sort_rows(&mut rows, keys);
                 Ok(rows)
             }
             Node::Limit { count, input } => {
-                let mut rows = self.rows(input)?;
-                rows.truncate(usize::try_from(*count).unwrap_or(usize::MAX));
+                let Node::Sort { keys, input } = &**input else { unreachable!("validated limit") };
+                let keep = usize::try_from(*count).unwrap_or(usize::MAX);
+                if keep > MAX_TOP_ROWS {
+                    let mut rows = self.rows(input)?;
+                    sort_rows(&mut rows, keys);
+                    rows.truncate(keep);
+                    return Ok(rows);
+                }
+                let p = self.pipeline(input, &vec![true; self.types(input)?.len()])?;
+                let parts = self.fold(&p, || TopRows { keys, keep, rows: vec![], full: false })?;
+                let mut rows: Vec<_> = parts.into_iter().flat_map(|p| p.rows).collect();
+                sort_rows(&mut rows, keys);
+                rows.truncate(keep);
                 Ok(rows)
             }
             _ => {
-                let mut out = Vec::new();
-                self.pipeline(node)?.work(&AtomicUsize::new(0), self.opts, &mut |b| {
-                    self.limits.check(out.len() + k::count(&b.sel) as usize)?;
-                    k::for_each_set(&b.sel, |i| {
-                        out.push(b.cols.iter().map(|c| c.value(i)).collect());
-                    });
-                    Ok(())
-                })?;
-                Ok(out)
+                let chunks = self.chunks(node)?;
+                let row = |c: &Chunk, i| c.cols.iter().map(|v| v.value(i)).collect();
+                Ok(chunks.iter().flat_map(|c| (0..c.len).map(move |i| row(c, i))).collect())
             }
         }
     }
 
-    /// Run a pipeline into partial states on up to `threads` workers and merge.
-    /// Every aggregate is order-independent (SUM(f64) is exact), so neither the
-    /// thread count nor scheduling can change the result.
-    fn fold<P: Partial<'a>>(&self, input: &'a Node, new: impl Fn() -> P + Sync) -> Result<P> {
-        let p = self.pipeline(input)?;
-        let morsels = p.rows().div_ceil(self.opts.batch * MORSEL_BATCHES);
-        let workers = self.opts.threads.min(morsels).max(1);
+    /// Run a pipeline into one partial state per worker. Every consumer is
+    /// order-independent (SUM(f64) is exact), so neither the thread count nor
+    /// scheduling can change the final result.
+    fn fold<P: Partial<'a>>(&self, p: &Pipeline<'a>, new: impl Fn() -> P + Sync) -> Result<Vec<P>> {
+        let morsels = p.batches(self.opts.batch).div_ceil(MORSEL_BATCHES);
         let cursor = AtomicUsize::new(0);
-        let work = || {
+        parallel(self.opts.threads.min(morsels), |_| {
             let mut state = new();
             let r = p.work(&cursor, self.opts, &mut |b| state.consume(&b));
             if r.is_err() {
@@ -762,43 +989,168 @@ impl<'a> Exec<'a> {
                 cursor.store(usize::MAX / 2, Ordering::Relaxed);
             }
             r.map(|()| state)
-        };
-        if workers == 1 {
-            return work();
-        }
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (1..workers).map(|_| s.spawn(&work)).collect();
-            let mut result = work();
-            for h in handles {
-                let other = h.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-                result = match (result, other) {
-                    (Ok(mut a), Ok(b)) => a.merge(b).map(|()| a),
-                    (Err(e), _) | (_, Err(e)) => Err(e),
-                };
-            }
-            result
         })
+    }
+
+    /// Bounds of an integer output column, if it is an unmodified table column.
+    fn int_bounds(&self, node: &Node, c: usize) -> Option<(i64, i64)> {
+        match node {
+            Node::Scan { table, columns } => {
+                let stats = self.db.table(table)?.columns()[columns[c]].stats();
+                match (&stats.min, &stats.max) {
+                    (Some(Value::Int64(a)), Some(Value::Int64(b))) => Some((*a, *b)),
+                    _ => None,
+                }
+            }
+            Node::Filter { input, .. } | Node::Sort { input, .. } | Node::Limit { input, .. } => {
+                self.int_bounds(input, c)
+            }
+            Node::Project { exprs, input } => match exprs[c].1 {
+                Expr::Column(i) => self.int_bounds(input, i),
+                _ => None,
+            },
+            Node::Join { left, right, .. } => {
+                let n = self.types(left).ok()?.len();
+                if c < n { self.int_bounds(left, c) } else { self.int_bounds(right, c - n) }
+            }
+            Node::Aggregate { .. } => None,
+        }
     }
 
     fn aggregate(
         &self,
+        node: &Node,
         keys: &'a [(String, Expr)],
         aggs: &'a [Aggregate],
         input: &'a Node,
-    ) -> Result<Vec<Vec<Value>>> {
-        let schema = node_schema(input, self.plan, self.db)?;
+    ) -> Result<Vec<Chunk<'a>>> {
+        let schema = self.schema(input)?;
         let float = |a: &Aggregate| match &a.arg {
             Some(e) => Ok(expr_field(e, &schema)?.0 == DataType::Float64),
             None => Ok(false),
         };
         let floats = aggs.iter().map(float).collect::<Result<Vec<bool>>>()?;
+        let mut used = vec![false; schema.fields.len()];
+        keys.iter().for_each(|(_, e)| mark(e, &mut used));
+        aggs.iter().filter_map(|a| a.arg.as_ref()).for_each(|e| mark(e, &mut used));
+        let p = self.pipeline(input, &used)?;
+        let types = self.types(node)?;
         let simd = self.opts.simd;
         if keys.is_empty() {
-            return self.fold(input, || Totals::new(aggs, &floats, simd))?.finish();
+            let mut parts = self.fold(&p, || Totals::new(aggs, &floats, simd))?.into_iter();
+            let mut total = parts.next().expect("at least one worker");
+            parts.for_each(|p| total.merge(p));
+            let one = |(v, t): (Value, &DataType)| from_values(*t, std::iter::once(v));
+            let cols = total.finish()?.into_iter().zip(&types).map(one).collect::<Result<_>>()?;
+            return Ok(vec![Chunk { len: 1, cols }]);
         }
         let single_int = keys.len() == 1 && expr_field(&keys[0].1, &schema)?.0 == DataType::Int64;
-        let new = || Groups::new(keys, aggs, &floats, single_int, self.limits, simd);
-        self.fold(input, new)?.finish()
+        // Direct indexing pays when the slots fit in cache, or when there are
+        // enough rows per slot to repay clearing one array per worker.
+        let bounds = match &keys[0].1 {
+            Expr::Column(c) if single_int => self.int_bounds(input, *c),
+            _ => None,
+        };
+        let input_rows = (p.batches(self.opts.batch) * self.opts.batch) as i128;
+        let dense = bounds.filter(|(lo, hi)| {
+            let range = *hi as i128 - *lo as i128 + 1;
+            range <= 1 << 16 || range * self.opts.threads as i128 <= input_rows
+        });
+        let new = |dense| Groups::new(keys, aggs, &floats, single_int, dense, self.limits, simd);
+        let parts = self.fold(&p, || new(dense))?;
+        if parts.len() == 1 {
+            return parts.into_iter().map(|g| g.finish(&types)).collect();
+        }
+        // Merge by key partition, so that workers never touch the same group.
+        let found: usize = parts.iter().map(Groups::len).sum();
+        let merged = if found < MIN_PARALLEL_MERGE { 1 } else { self.opts.threads };
+        let routes = parallel(merged, |w| {
+            let mine = parts.iter().skip(w).step_by(merged);
+            Ok(mine.map(|p| p.route(merged)).collect::<Vec<_>>())
+        })?;
+        let groups = AtomicUsize::new(0);
+        parallel(merged, |w| {
+            let mut g = new(None);
+            for (i, p) in parts.iter().enumerate() {
+                g.merge(p, &routes[i % merged][i / merged][w]);
+            }
+            self.limits.check(groups.fetch_add(g.len(), Ordering::Relaxed) + g.len())?;
+            g.finish(&types)
+        })
+    }
+}
+
+/// LIMIT up to this many rows keeps only the best rows while scanning.
+const MAX_TOP_ROWS: usize = 10_000;
+/// Fewer groups than this merge faster on one thread than on several.
+const MIN_PARALLEL_MERGE: usize = 20_000;
+
+/// Gathers selected rows as columns.
+struct Collect<'a, 'h> {
+    cols: Vec<Gathered<'a>>,
+    rows: Vec<u32>,
+    /// Rows held by all workers together, checked against the limit.
+    held: &'h AtomicUsize,
+    limits: Limits,
+}
+
+impl<'a> Partial<'a> for Collect<'a, '_> {
+    fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
+        self.rows.clear();
+        k::for_each_set(&b.sel, |i| self.rows.push(i as u32));
+        let n = self.rows.len();
+        self.limits.check(self.held.fetch_add(n, Ordering::Relaxed) + n)?;
+        self.cols.iter_mut().zip(&b.cols).for_each(|(g, c)| g.append(c, &self.rows));
+        Ok(())
+    }
+}
+
+/// Keeps the first `keep` rows in sort order, in bounded memory.
+struct TopRows<'a> {
+    keys: &'a [SortKey],
+    keep: usize,
+    rows: Vec<Vec<Value>>,
+    /// Once set, the last of the first `keep` rows is a bound for new ones.
+    full: bool,
+}
+
+impl TopRows<'_> {
+    fn trim(&mut self) {
+        sort_rows(&mut self.rows, self.keys);
+        self.rows.truncate(self.keep);
+        self.full = self.rows.len() == self.keep;
+    }
+
+    /// Cheap pre-check on the first key: is row `i` certainly not in the top?
+    fn loses(&self, b: &Batch, i: usize) -> bool {
+        let (true, Some(k)) = (self.full, self.keys.first()) else { return false };
+        let Some(bound) = self.keep.checked_sub(1).map(|n| &self.rows[n][k.column]) else {
+            return true;
+        };
+        let v = &b.cols[k.column];
+        if v.valid.as_ref().is_some_and(|v| !get_bit(v, i)) {
+            return false;
+        }
+        let o = match (&v.data, bound) {
+            (Data::I64(d), Value::Int64(x)) => d[i].cmp(x),
+            (Data::F64(d), Value::Float64(x)) => cmp_f64(d[i], *x),
+            _ => return false,
+        };
+        if k.descending { o.is_lt() } else { o.is_gt() }
+    }
+}
+
+impl<'a> Partial<'a> for TopRows<'a> {
+    fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
+        k::for_each_set(&b.sel, |i| {
+            if !self.loses(b, i) {
+                self.rows.push(b.cols.iter().map(|c| c.value(i)).collect());
+                if self.rows.len() >= 2 * self.keep + 256 {
+                    self.trim();
+                }
+            }
+        });
+        Ok(())
     }
 }
 
@@ -829,7 +1181,7 @@ impl<'a> Totals<'a> {
         Totals { aggs, states: aggs.iter().zip(floats).map(state).collect(), simd }
     }
 
-    fn finish(self) -> Result<Vec<Vec<Value>>> {
+    fn finish(self) -> Result<Vec<Value>> {
         let one = |(mut s, a): (Total, &Aggregate)| {
             Ok(match a.func {
                 AggFunc::Count => Value::Int64(s.rows as i64),
@@ -844,7 +1196,7 @@ impl<'a> Totals<'a> {
                 },
             })
         };
-        Ok(vec![self.states.into_iter().zip(self.aggs).map(one).collect::<Result<_>>()?])
+        self.states.into_iter().zip(self.aggs).map(one).collect()
     }
 }
 
@@ -874,8 +1226,10 @@ impl<'a> Partial<'a> for Totals<'a> {
         }
         Ok(())
     }
+}
 
-    fn merge(&mut self, other: Self) -> Result<()> {
+impl Totals<'_> {
+    fn merge(&mut self, other: Self) {
         for ((s, mut o), a) in self.states.iter_mut().zip(other.states).zip(self.aggs) {
             s.rows += o.rows;
             s.int += o.int;
@@ -885,7 +1239,6 @@ impl<'a> Partial<'a> for Totals<'a> {
             s.exact.merge(&o.exact);
             merge_best(&mut s.best, a.func, o.best);
         }
-        Ok(())
     }
 }
 
@@ -919,21 +1272,22 @@ fn improve(best: &mut Value, func: AggFunc, v: &Vector, i: usize) {
     }
 }
 
-/// Injective encoding of a key value; semantically equal floats encode equally.
-fn encode_key(v: &Value, out: &mut Vec<u8>) {
-    match v {
-        Value::Null => out.push(0),
-        Value::Bool(b) => out.extend([1, u8::from(*b)]),
-        Value::Int64(x) => {
-            out.push(1);
-            out.extend(x.to_le_bytes());
-        }
-        Value::Float64(x) => {
-            out.push(1);
-            out.extend(canonical_f64(*x).to_bits().to_le_bytes());
-        }
-        Value::Utf8(s) => {
-            out.push(1);
+/// Injective encoding of a key cell; semantically equal floats encode equally.
+#[inline]
+fn encode_key(v: &Vector, i: usize, out: &mut Vec<u8>) {
+    if v.valid.as_ref().is_some_and(|b| !get_bit(b, i)) {
+        out.push(0);
+        return;
+    }
+    out.push(1);
+    match &v.data {
+        Data::Bool(b) => out.push(u8::from(get_bit(b, i))),
+        Data::I64(d) => out.extend(d[i].to_le_bytes()),
+        Data::ConstI64(c) => out.extend(c.to_le_bytes()),
+        Data::F64(d) => out.extend(canonical_f64(d[i]).to_bits().to_le_bytes()),
+        Data::ConstF64(c) => out.extend(canonical_f64(*c).to_bits().to_le_bytes()),
+        d => {
+            let s = d.text(i);
             out.extend((s.len() as u64).to_le_bytes());
             out.extend(s.as_bytes());
         }
@@ -1011,17 +1365,38 @@ impl GroupState {
         }
     }
 
-    fn finish(&self, g: usize) -> Result<Value> {
+    fn finish(self, ty: DataType) -> Result<Vector<'static>> {
+        fn sums<S, T>(s: Vec<(S, bool)>, f: impl Fn(S) -> Result<T>) -> Result<(Vec<T>, Option<Bits<'static>>)> {
+            let valid = k::pack(s.len(), |i| s[i].1);
+            let valid = s.iter().any(|x| !x.1).then(|| valid.into());
+            Ok((s.into_iter().map(|x| f(x.0)).collect::<Result<_>>()?, valid))
+        }
         Ok(match self {
-            GroupState::Count(c) => Value::Int64(c[g]),
-            GroupState::SumInt(s) if s[g].1 => {
-                Value::Int64(i64::try_from(s[g].0).map_err(|_| Error::Overflow)?)
+            GroupState::Count(c) => Vector { data: Data::I64(c.into()), valid: None },
+            GroupState::SumInt(s) => {
+                let (d, valid) = sums(s, |x| i64::try_from(x).map_err(|_| Error::Overflow))?;
+                Vector { data: Data::I64(d.into()), valid }
             }
-            GroupState::SumFloat(s) if s[g].1 => Value::Float64(s[g].0.finish()),
-            GroupState::SumInt(_) | GroupState::SumFloat(_) => Value::Null,
-            GroupState::Best(_, b) => canonical(b[g].clone()),
+            GroupState::SumFloat(s) => {
+                let (d, valid) = sums(s, |x| Ok(x.finish()))?;
+                Vector { data: Data::F64(d.into()), valid }
+            }
+            GroupState::Best(_, b) => from_values(ty, b.into_iter().map(canonical))?,
         })
     }
+}
+
+enum GroupIndex {
+    /// Slot `key - min` holds the group id plus one; 0 is empty. NULL is last.
+    Dense { min: i64, slots: Vec<u32> },
+    Int(HashMap<Option<i64>, u32, IntHash>),
+    Bytes(HashMap<Box<[u8]>, u32, IntHash>),
+}
+
+enum GroupKeys {
+    Int(Vec<Option<i64>>),
+    /// Encoded form, for merging, and the values.
+    Rows(Vec<(Box<[u8]>, Vec<Value>)>),
 }
 
 struct Groups<'a> {
@@ -1029,10 +1404,8 @@ struct Groups<'a> {
     aggs: &'a [Aggregate],
     limits: Limits,
     simd: SimdLevel,
-    single_int: bool,
-    by_int: HashMap<Option<i64>, u32, IntHash>,
-    by_bytes: HashMap<Vec<u8>, u32>,
-    keys: Vec<Vec<Value>>,
+    index: GroupIndex,
+    keys: GroupKeys,
     states: Vec<GroupState>,
     ids: Vec<u32>,
 }
@@ -1043,6 +1416,7 @@ impl<'a> Groups<'a> {
         aggs: &'a [Aggregate],
         floats: &[bool],
         single_int: bool,
+        dense: Option<(i64, i64)>,
         limits: Limits,
         simd: SimdLevel,
     ) -> Self {
@@ -1052,52 +1426,116 @@ impl<'a> Groups<'a> {
             (AggFunc::Sum, false) => GroupState::SumInt(vec![]),
             (f, _) => GroupState::Best(f, vec![]),
         };
-        Groups {
-            key_exprs,
-            aggs,
-            limits,
-            simd,
-            single_int,
-            by_int: HashMap::with_hasher(IntHash::new()),
-            by_bytes: HashMap::new(),
-            keys: vec![],
-            states: aggs.iter().zip(floats).map(state).collect(),
-            ids: vec![],
+        let (index, keys) = match dense {
+            Some((min, max)) => {
+                let slots = vec![0; (max as i128 - min as i128) as usize + 2];
+                (GroupIndex::Dense { min, slots }, GroupKeys::Int(vec![]))
+            }
+            None if single_int => {
+                (GroupIndex::Int(HashMap::with_hasher(IntHash::new())), GroupKeys::Int(vec![]))
+            }
+            None => {
+                (GroupIndex::Bytes(HashMap::with_hasher(IntHash::new())), GroupKeys::Rows(vec![]))
+            }
+        };
+        let states = aggs.iter().zip(floats).map(state).collect();
+        Groups { key_exprs, aggs, limits, simd, index, keys, states, ids: vec![] }
+    }
+
+    fn len(&self) -> usize {
+        match &self.keys {
+            GroupKeys::Int(k) => k.len(),
+            GroupKeys::Rows(k) => k.len(),
         }
     }
 
-    /// Find or create the group of row `i` of the key columns.
-    fn locate(&mut self, kv: &[Vector], i: usize, buf: &mut Vec<u8>) -> u32 {
-        let fresh = self.keys.len() as u32;
-        let id = if self.single_int {
-            *self.by_int.entry(int_at(&kv[0], i)).or_insert(fresh)
-        } else {
-            buf.clear();
-            kv.iter().for_each(|c| encode_key(&c.value(i), buf));
-            match self.by_bytes.get(buf) {
-                Some(id) => *id,
-                None => {
-                    self.by_bytes.insert(buf.clone(), fresh);
-                    fresh
+    #[inline]
+    fn locate_int(&mut self, key: Option<i64>) -> u32 {
+        let GroupKeys::Int(keys) = &mut self.keys else { unreachable!("integer keys") };
+        let fresh = keys.len() as u32;
+        let id = match &mut self.index {
+            GroupIndex::Dense { min, slots } => {
+                let last = slots.len() - 1;
+                let slot = &mut slots[key.map_or(last, |k| (k as u64).wrapping_sub(*min as u64) as usize)];
+                if *slot == 0 {
+                    *slot = fresh + 1;
                 }
+                *slot - 1
             }
+            GroupIndex::Int(m) => *m.entry(key).or_insert(fresh),
+            GroupIndex::Bytes(_) => unreachable!("integer keys"),
         };
         if id == fresh {
-            self.keys.push(kv.iter().map(|c| canonical(c.value(i))).collect());
+            keys.push(key);
             self.states.iter_mut().for_each(GroupState::push);
         }
         id
     }
 
-    fn finish(self) -> Result<Vec<Vec<Value>>> {
-        let states = &self.states;
-        let row = |(g, mut key): (usize, Vec<Value>)| {
-            for s in states {
-                key.push(s.finish(g)?);
-            }
-            Ok(key)
+    #[inline]
+    fn locate_bytes(&mut self, key: &[u8], values: impl FnOnce() -> Vec<Value>) -> u32 {
+        let (GroupIndex::Bytes(m), GroupKeys::Rows(keys)) = (&mut self.index, &mut self.keys) else {
+            unreachable!("encoded keys")
         };
-        self.keys.into_iter().enumerate().map(row).collect()
+        if let Some(id) = m.get(key) {
+            return *id;
+        }
+        let id = keys.len() as u32;
+        m.insert(key.into(), id);
+        keys.push((key.into(), values()));
+        self.states.iter_mut().for_each(GroupState::push);
+        id
+    }
+
+    /// Group ids by partition. Equal keys land in equal partitions everywhere.
+    fn route(&self, partitions: usize) -> Vec<Vec<u32>> {
+        use std::hash::Hasher;
+        let mut out = vec![Vec::new(); partitions];
+        for g in 0..self.len() {
+            // A fixed seed, so all workers agree, unlike the tables' own seeds.
+            let mut h = IntHasher(0x2545_f491_4f6c_dd1d);
+            match &self.keys {
+                GroupKeys::Int(k) => {
+                    h.write_u64(k[g].unwrap_or(0) as u64);
+                    h.write_u64(u64::from(k[g].is_none()));
+                }
+                GroupKeys::Rows(k) => h.write(&k[g].0),
+            }
+            out[(h.finish() >> 32) as usize % partitions].push(g as u32);
+        }
+        out
+    }
+
+    /// Fold the listed groups of another worker into this table.
+    fn merge(&mut self, other: &Self, groups: &[u32]) {
+        for &g in groups {
+            let g = g as usize;
+            let id = match &other.keys {
+                GroupKeys::Int(k) => self.locate_int(k[g]),
+                GroupKeys::Rows(k) => self.locate_bytes(&k[g].0, || k[g].1.clone()),
+            };
+            for (s, o) in self.states.iter_mut().zip(&other.states) {
+                s.merge(id as usize, o, g);
+            }
+        }
+    }
+
+    fn finish(self, types: &[DataType]) -> Result<Chunk<'a>> {
+        let len = self.len();
+        let width = self.key_exprs.len();
+        let mut cols: Vec<Vector> = match self.keys {
+            GroupKeys::Int(k) => {
+                let valid = k.iter().any(Option::is_none).then(|| k::pack(len, |i| k[i].is_some()).into());
+                vec![Vector { data: Data::I64(k.iter().map(|k| k.unwrap_or(0)).collect()), valid }]
+            }
+            GroupKeys::Rows(k) => (0..width)
+                .map(|c| from_values(types[c], k.iter().map(|r| r.1[c].clone())))
+                .collect::<Result<_>>()?,
+        };
+        for (s, t) in self.states.into_iter().zip(&types[width..]) {
+            cols.push(s.finish(*t)?);
+        }
+        Ok(Chunk { len, cols })
     }
 }
 
@@ -1108,9 +1546,17 @@ impl<'a> Partial<'a> for Groups<'a> {
         let mut ids = std::mem::take(&mut self.ids);
         ids.clear();
         ids.resize(b.len, 0);
-        let mut buf = Vec::new();
-        k::for_each_set(&b.sel, |i| ids[i] = self.locate(&kv, i, &mut buf));
-        self.limits.check(self.keys.len())?;
+        if matches!(self.keys, GroupKeys::Int(_)) {
+            k::for_each_set(&b.sel, |i| ids[i] = self.locate_int(int_at(&kv[0], i)));
+        } else {
+            let mut buf = Vec::new();
+            k::for_each_set(&b.sel, |i| {
+                buf.clear();
+                kv.iter().for_each(|c| encode_key(c, i, &mut buf));
+                ids[i] = self.locate_bytes(&buf, || kv.iter().map(|c| canonical(c.value(i))).collect());
+            });
+        }
+        self.limits.check(self.len())?;
         for (state, a) in self.states.iter_mut().zip(self.aggs) {
             match &a.arg {
                 None => state.update(None, &b.sel, &ids),
@@ -1123,29 +1569,4 @@ impl<'a> Partial<'a> for Groups<'a> {
         self.ids = ids;
         Ok(())
     }
-
-    fn merge(&mut self, other: Self) -> Result<()> {
-        let mut buf = Vec::new();
-        for (g, key) in other.keys.iter().enumerate() {
-            let kv: Vec<Vector> = key.iter().map(constant).collect();
-            let id = self.locate(&kv, 0, &mut buf) as usize;
-            for (s, o) in self.states.iter_mut().zip(&other.states) {
-                s.merge(id, o, g);
-            }
-        }
-        self.limits.check(self.keys.len())
-    }
-}
-
-/// A one-row constant vector. An untyped NULL reads as a NULL integer, which
-/// encodes identically for every key type.
-fn constant(v: &Value) -> Vector<'static> {
-    let data = match v {
-        Value::Null => Data::ConstI64(0),
-        Value::Bool(b) => Data::Bool(vec![u64::from(*b)].into()),
-        Value::Int64(x) => Data::ConstI64(*x),
-        Value::Float64(x) => Data::ConstF64(*x),
-        Value::Utf8(s) => Data::Str(vec![s.clone().into()]),
-    };
-    Vector { data, valid: v.is_null().then(|| vec![0].into()) }
 }
