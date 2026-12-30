@@ -7,7 +7,8 @@
 //!
 //! Every query runs once uncounted, then all of them in turn, so that a short disturbance does not
 //! hit all runs of one query. The time of JSSDB goes from SQL to rows; that of DuckDB is `total_time` of its
-//! profile. With the feature `mimalloc`, JSSDB uses that allocator instead of the one of the system.
+//! profile. On Windows JSSDB uses mimalloc,
+//! unless built with the feature `system-allocator`.
 
 #[path = "../../jssdb-sql/tests/common/mod.rs"]
 mod common;
@@ -21,7 +22,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
-#[cfg(feature = "mimalloc")]
+#[cfg(all(windows, not(feature = "system-allocator")))]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -101,7 +102,7 @@ fn main() -> Result<(), Failure> {
     let exe = get("--duckdb").ok_or("--duckdb is missing")?;
     let dir = Path::new(&get("--dir").ok_or("--dir is missing")?).join(format!("sf{scale}"));
     let out = get("--out").ok_or("--out is missing")?;
-    let allocator = if cfg!(feature = "mimalloc") { "mimalloc" } else { "system" };
+    let allocator = if cfg!(all(windows, not(feature = "system-allocator"))) { "mimalloc" } else { "system" };
 
     let file = dir.join("queries.csv");
     if !file.exists() {

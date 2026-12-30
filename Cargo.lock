@@ -1042,6 +1042,7 @@ dependencies = [
  "jssdb-optimizer",
  "jssdb-storage",
  "jssdb-types",
+ "mimalloc",
 ]
 
 [[package]]

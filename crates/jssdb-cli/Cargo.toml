@@ -7,11 +7,10 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-# Only for `examples/measure_tpch.rs`.
-mimalloc = ["dep:mimalloc"]
+# Do without mimalloc, for comparing.
+system-allocator = []
 
 [dependencies]
-mimalloc = { version = "0.1", optional = true }
 jssdb-types.workspace = true
 jssdb-jqir.workspace = true
 jssdb-storage.workspace = true
@@ -24,6 +23,10 @@ jssdb-parquet.workspace = true
 jssdb-optimizer.workspace = true
 jssdb-engine.workspace = true
 jssdb-platform.workspace = true
+
+# The allocator of Windows makes threads wait for each other; see docs/decisions.md.
+[target.'cfg(windows)'.dependencies]
+mimalloc.workspace = true
 
 [[bin]]
 name = "jssdb"

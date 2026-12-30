@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-mimalloc = "0.1"
+mimalloc.workspace = true
 jssdb-types.workspace = true
 jssdb-jqir.workspace = true
 jssdb-storage.workspace = true

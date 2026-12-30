@@ -35,6 +35,12 @@ without Arrow, which leaves about 30 more crates and 14 s of building on 4 cores
 compiles the C code of Zstandard. The crate panics on some damaged files, which is caught. All of it is
 in `jssdb-parquet`, on which only the command line depends.
 
+**mimalloc on Windows.** Threads that grow many vectors at once made each other wait in the allocator of Windows. With mimalloc the
+22 queries of TPC-H took 0.6 instead of 2.6 s at scale 1 ([measured](../benchmarks/results/tpch-like.tsv)), and times
+varied less. Only the programs set it, the library crates leave the choice to whoever uses them. On Linux a first comparison showed no
+clear gain, so the allocator of the system stays. It is C code under the MIT license, like the crate around it. The feature
+`system-allocator` of `jssdb-cli` leaves it out, for comparing.
+
 **Dates are integers with a note.** The schema says what the integers stand for, and plans do not
 know. New types in plans would have meant changes in every backend for the same machine code. The price is that a
 plan written by hand sees integers, and that extracting a minute costs several integer operations.

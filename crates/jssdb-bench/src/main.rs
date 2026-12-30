@@ -14,6 +14,10 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const GROUPS: u64 = 1000;
 const REGIONS: [&str; 5] = ["africa", "america", "asia", "europe", "middle east"];
 

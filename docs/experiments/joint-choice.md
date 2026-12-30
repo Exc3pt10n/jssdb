@@ -116,7 +116,7 @@ One table, one machine, data in memory. No joins, no writes, no concurrent users
 
 ## Status of stage 1
 
-**The prototypes are ready, nothing that counts has been measured.** `crates/jssdb-experiment` holds the
+**There is no result yet: the controls have not passed, and the main measurement has never run.** `crates/jssdb-experiment` holds the
 layouts, both kernels, the workloads, the measuring and the rules as code.
 
 ```
@@ -147,3 +147,24 @@ Settled while building, before any measurement that counts:
 - Queries run without the memory limit of the engine, because the prototypes do not count their memory.
 - The controls were adjusted on another machine until they separated the strategies.
 - The conversion of a text column is measured for the whole table, not per column.
+
+### Attempts on 30 December 2026
+
+All on the machine named above. Every result agreed with DuckDB.
+
+| Attempt | Changed before it | Positive control | Negative control |
+|---|---|---|---|
+| 1 | | passed, drift -1.5% | does not count, drift -3.3% |
+| 2 | An uncounted round first | does not count, drift +8.9% | not run |
+| 3 | mimalloc, three uncounted rounds | passed, drift -0.1% | does not count, drift +12.7% |
+| 4 | Negative control with 100M rows | | does not count, drift +11.2% |
+| 5 | Runs in turn, 3 s pause per layout | **failed**, drift +0.5%, joint saves 0.0% | not run |
+
+- **The allocator of Windows** was the largest source of noise. With it *packed* took about 165 ms for the
+  grouping of the positive control and varied by up to 18% between medians of ten runs. With mimalloc it took 35 ms, with 3%. The vectorized backend gained too,
+  from about 88 to 67 ms. All kernels use mimalloc now.
+- **Short disturbances** of up to half a second hit all ten runs of a pair, because they ran one after the other. Now every
+  pair runs once, then all again, ten times. It is still one warm-up and the median of 10 runs.
+- **The positive control is built too tightly.** Separate choice should go for sorting by `a` first and stay there. With the vectorized
+  backend that layout was ahead by 1 to 4% in attempts 1 to 3, and behind by 5% in attempt 5. The control has to be designed anew before
+  the next attempt.
