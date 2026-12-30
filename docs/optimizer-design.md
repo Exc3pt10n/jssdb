@@ -49,7 +49,7 @@ fewer rows. Only i64 arithmetic can fail in an expression. Hence:
 An output expression is not folded if that would change its nullability. A moved predicate may
 grow to at most 256 nodes. If a rewritten plan fails validation, for example by being too deep,
 the original is used. A wrong estimate can put the larger input on the build side, which costs
-time and memory and may hit the row limit where the original plan would not have. The engine
+time and memory and may hit the memory limit where the original plan would not have. The engine
 then runs the original.
 
 ## Estimates

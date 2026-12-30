@@ -141,3 +141,20 @@ fn the_server_answers_and_stops() {
     child.stdin.take().unwrap().write_all(b"\n").unwrap();
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn a_query_that_needs_too_much_memory_is_stopped() {
+    let dir = fresh("memory");
+    let file = dir.join("t.csv");
+    let rows: String = (0..200_000).map(|i| format!("{i}\n")).collect();
+    std::fs::write(&file, format!("a:i64\n{rows}")).unwrap();
+    let table = format!("t={}", file.display());
+    let run = |b: &str, mib| {
+        jssdb(&["sql", "SELECT a FROM t ORDER BY a DESC", "--table", &table, "--backend", b, "--memory", mib])
+    };
+    for b in ["vectorized", "auto", "reference"] {
+        let e = run(b, "2").unwrap_err();
+        assert!(e.contains("more than 2097152 bytes of memory"), "{b}: {e}");
+        assert!(run(b, "200").unwrap().starts_with("a:i64\n199999\n"));
+    }
+}

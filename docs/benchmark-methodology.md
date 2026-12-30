@@ -14,7 +14,7 @@ It found a deliberately restored slowdown in 2 of 2 runs, but also raised one fa
 of an unchanged program. So repeat an alarm, best by alternating old and new program, before
 believing it. The check is not part of `cargo test`, since it needs a quiet machine.
 
-**Other modes**: `--clients 1,4` measures concurrent clients and row budgets, `--engine TELEMETRY`
+**Other modes**: `--clients 1,4` measures concurrent clients and memory limits, `--engine TELEMETRY`
 the automatic choice of backend, `--cluster COLUMN` a sorted table. The JIT, GPU, persistence and
 estimate measurements are `measure` and `estimate_quality` examples in their crates.
 

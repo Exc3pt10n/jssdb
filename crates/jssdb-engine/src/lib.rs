@@ -390,7 +390,6 @@ impl Engine {
 
     /// Apply the operators above the aggregate to its result.
     fn finish(&self, split: &Split, r: QueryResult, cancel: &Cancel) -> Result<QueryResult> {
-        self.options.limits.check(r.rows.len())?;
         let Some(above) = &split.above else { return Ok(r) };
         let mut db = Database::default();
         db.insert(INNER, Table::from_rows(r.schema.fields, &r.rows)?);

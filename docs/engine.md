@@ -21,7 +21,7 @@ let (result, trace) = engine.execute(&plan, &db)?;
    all rows and is charged for them.
 4. **Run.** A backend that refuses a plan is not asked again for it. A GPU failure switches the
    GPU off for the rest of the process, and the query runs elsewhere. If a rewritten plan
-   exceeds the row limit, the plan as written runs instead.
+   exceeds the memory limit, the plan as written runs instead.
    A trial of another backend has a time limit, which the learner derives from its budget. A trial
    that reaches it is stopped and counts as slow, and the usual backend answers the query.
 5. **Record** time and features for calibration and layout advice.

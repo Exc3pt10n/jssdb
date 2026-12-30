@@ -31,7 +31,7 @@ matter, and comparisons between two text columns. So are plans with more than 2,
 operations or 64 float sums, grouped float sums with more than 16,384 (group, sum) pairs,
 and hosts that Cranelift does not support or that are not 64-bit little-endian.
 
-There is no row limit parameter; the only materialised rows are the groups.
+There is no memory limit parameter; the only materialised rows are the groups.
 
 ## How it works
 

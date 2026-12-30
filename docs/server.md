@@ -64,7 +64,7 @@ reset instead of the message.
 | `write_timeout` | 30 s | for each write, not for the whole response |
 | `query_timeout` | 5 min | from the complete request to the finished result; `None` for no limit |
 | `max_result_rows` | 1,000,000 | more is an error, never a cut-off result |
-| `limits`, `backend` | engine defaults | |
+| `limits`, `backend` | engine defaults | 2 GiB of memory per query, `jssdb serve --memory MIB` |
 
 An announced size never causes an allocation by itself.
 
@@ -77,7 +77,7 @@ At most `max_running` queries are executed at once. Further ones wait in order o
 counts towards `query_timeout`, and leave the queue when they are stopped. A query that starts while
 `n` are running, itself included, gets one n-th of the threads and keeps them to its end. A `Runner`
 is told `n` and should do the same. `jssdb serve --running N` sets the limit. For the reasons see
-[measurements](performance-results.md#concurrent-clients-and-row-budgets).
+[measurements](performance-results.md#concurrent-clients-and-memory-limits).
 
 ## Stopping a query
 
@@ -98,8 +98,9 @@ already being sent are completed.
 - While a further request waits to be read, it hides that the client has closed the connection. The
   query then runs on until it ends or reaches the time limit.
 - Parsing, planning and sending the answer do not check the time limit.
-- The row limit is checked after execution, and there is no byte limit. Running out
-  of memory ends the process for everyone.
+- `max_result_rows` is checked after execution. The [memory limit](execution-engine.md#memory-limit)
+  holds per query and not for finished results, so plan for `max_running` times the limit, and more for
+  results being sent. Running out of memory ends the process for everyone.
 - There are no priorities: `max_running` long queries make all others wait, however short.
 - A client that reads slowly but steadily can hold its connection indefinitely.
 - Waiting connections check for a shutdown every 50 ms.

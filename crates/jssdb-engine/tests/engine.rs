@@ -132,9 +132,9 @@ fn appended_rows_are_seen_even_with_old_statistics() {
 }
 
 #[test]
-fn a_rewrite_never_causes_a_row_limit_error() {
+fn a_rewrite_never_causes_a_limit_error() {
     // The estimate is made to be wrong by replacing the table after `refresh`.
-    let options = EngineOptions { gpu: false, threads: 1, limits: Limits { max_materialized_rows: 500 }, ..Default::default() };
+    let options = EngineOptions { gpu: false, threads: 1, limits: Limits { max_bytes: 3_000 }, ..Default::default() };
     let e = Engine::new(options);
     let mut small = db(20);
     small.insert("u", table(2000, 0));
