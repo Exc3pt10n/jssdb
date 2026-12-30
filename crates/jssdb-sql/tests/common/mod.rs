@@ -2,7 +2,7 @@
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
 use jssdb_jqir::validate;
-use jssdb_sql::{Replacement, SqlError, Statement, compile, compile_statement};
+use jssdb_sql::{Defined, Replacement, SqlError, Statement, compile, compile_statement};
 use jssdb_storage::{Database, Table, load_csv};
 use jssdb_types::{DataType::*, Field, Result, Value};
 use std::io::{Read, Write};
@@ -84,6 +84,24 @@ pub fn added(d: &Database, sql: &str) -> Result<(String, Table)> {
         assert_eq!(show(&first), show(&on(Backend::Vectorized(b))), "{sql}");
     }
     first.map(|t| (i.table.clone(), t))
+}
+
+/// What a CREATE or DROP does, on every backend. The result comes from the vectorized one.
+pub fn defined(d: &Database, sql: &str) -> Result<(String, Defined)> {
+    let Statement::Define(c) = compile_statement(sql, d).unwrap_or_else(|e| panic!("{sql}\n{e}")) else { panic!("{sql}") };
+    let on = |b| c.prepare(d, |p, d| execute(p, d, b, Limits::default()).map(|r| r.rows));
+    // Without an order the rows may come in any.
+    let show = |r: &Result<Defined>| match r {
+        Ok(Defined::Created(t) | Defined::Replaced(t)) => {
+            let mut rows = table_rows(t);
+            rows.sort_by(|a, b| jssdb_execution::row_cmp(a, b));
+            format!("{:?} {rows:?}", t.schema())
+        }
+        r => format!("{r:?}"),
+    };
+    let first = on(Backend::Vectorized(VectorOptions::default()));
+    assert_eq!(show(&first), show(&on(Backend::Reference)), "{sql}");
+    first.map(|r| (c.table.clone(), r))
 }
 
 pub fn table_rows(t: &Table) -> Vec<Vec<Value>> {

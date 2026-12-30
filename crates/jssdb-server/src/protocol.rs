@@ -103,7 +103,7 @@ pub fn write_error(out: &mut impl Write, code: &str, message: &str) -> io::Resul
     out.write_all(&line)
 }
 
-/// The answer to a statement that changed a table.
+/// The answer to a statement that changes something.
 pub fn write_done(out: &mut impl Write, rows: usize, done: &str) -> io::Result<()> {
     writeln!(out, "DONE {rows} {done}")
 }

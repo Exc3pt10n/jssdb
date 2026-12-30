@@ -2,9 +2,10 @@
 
 mod common;
 use common::{changed, db, prepare};
-use jssdb_sql::{ErrorKind, compile, compile_statement};
+use jssdb_execution::{Backend, Limits, execute};
+use jssdb_sql::{ErrorKind, Statement, compile, compile_statement};
 use jssdb_storage::{Database, Table, load_csv};
-use jssdb_types::Value;
+use jssdb_types::{Schema, Value};
 
 fn lines(t: &Table) -> Vec<String> {
     let cell = |r: usize| move |(c, f): (&jssdb_storage::Column, &jssdb_types::Field)| f.show(&c.get(r));
@@ -128,4 +129,19 @@ fn rows_across_pieces() {
     assert_eq!(common::table_rows(&r.added), want);
     let all = prepare(&d, "DELETE FROM t").unwrap().1;
     assert_eq!((all.removed.len(), all.rows()), (1, n));
+}
+
+/// `prepare` notices a table that has changed since, also if it has the same columns in another order.
+#[test]
+fn a_changed_schema_is_refused() {
+    let d = db();
+    let old = d.table("t").unwrap();
+    let fields = old.schema().fields.iter().rev().cloned().collect();
+    let new = Table::new(Schema::new(fields), old.columns().iter().rev().cloned().collect()).unwrap();
+    for sql in ["DELETE FROM t WHERE id = 1", "UPDATE t SET n = id"] {
+        let Statement::Change(c) = compile_statement(sql, &d).unwrap() else { panic!() };
+        let run = |t: &Table| c.prepare(t, |p, d| execute(p, d, Backend::Reference, Limits::default()).map(|r| r.rows));
+        assert!(run(&new).unwrap_err().to_string().contains("'t' was changed"));
+        assert!(run(old).is_ok());
+    }
 }

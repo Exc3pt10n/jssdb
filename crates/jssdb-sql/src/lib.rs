@@ -1,9 +1,10 @@
-//! A limited SQL frontend for SELECT, INSERT, DELETE and UPDATE. It translates text into a JQIR
-//! plan, which must still pass `jssdb_jqir::validate`. The supported subset is in `docs/sql.md`.
+//! A limited SQL frontend for queries, changes of rows, and creating and dropping tables. It translates text
+//! into JQIR plans, which must still pass `jssdb_jqir::validate`. The supported subset is in `docs/sql.md`.
 #![forbid(unsafe_code)]
 
 mod change;
 mod compile;
+mod define;
 mod insert;
 mod lexer;
 mod params;
@@ -11,6 +12,7 @@ mod parser;
 mod types;
 
 pub use change::{Change, Replacement};
+pub use define::{Define, Defined};
 pub use insert::Insert;
 pub use params::ParamType;
 
@@ -98,6 +100,8 @@ pub enum Statement {
     Query(Query),
     Change(Change),
     Insert(Insert),
+    /// Creates, replaces or drops a table.
+    Define(Define),
     Begin { read_only: bool },
     Commit,
     Rollback,
@@ -138,7 +142,7 @@ impl Environment<'_> {
     }
 }
 
-/// Translate one SELECT, INSERT, DELETE or UPDATE statement, or one that begins or ends a transaction.
+/// Translate one statement.
 pub fn compile_statement(sql: &str, catalog: &dyn Catalog) -> Result<Statement, SqlError> {
     compile_with(sql, catalog, &Environment::default(), &[])
 }
@@ -177,6 +181,7 @@ fn translate(sql: &str, catalog: &dyn Catalog, env: &Environment, params: Params
         parser::Statement::Select(s) => compile::compile(&s, catalog).map(Statement::Query),
         parser::Statement::Edit(e) => change::compile_change(sql, e, catalog).map(Statement::Change),
         parser::Statement::Insert(i) => insert::compile_insert(i, catalog).map(Statement::Insert),
+        parser::Statement::Define(d) => define::compile_define(d, catalog).map(Statement::Define),
         parser::Statement::Begin { read_only } => Ok(Statement::Begin { read_only }),
         parser::Statement::Commit => Ok(Statement::Commit),
         parser::Statement::Rollback => Ok(Statement::Rollback),

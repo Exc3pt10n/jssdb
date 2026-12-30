@@ -19,7 +19,7 @@ pub type OnSync = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 /// A directory in memory that outlives its stores.
 #[derive(Clone, Default)]
 pub struct Disk {
-    files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    pub files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     on_sync: Arc<Mutex<Option<OnSync>>>,
 }
 

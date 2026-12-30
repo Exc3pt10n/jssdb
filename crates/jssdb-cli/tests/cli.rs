@@ -149,6 +149,35 @@ fn rows_are_deleted_and_updated() {
 }
 
 #[test]
+fn tables_are_created_replaced_and_dropped() {
+    let dir = fresh("define");
+    std::fs::create_dir(dir.join("db")).unwrap();
+    let data = dir.join("db");
+    let on = |args: &[&str]| jssdb(&[args, &["--data", data.to_str().unwrap()]].concat());
+    // An empty directory becomes a database.
+    assert_eq!(on(&["sql", "CREATE TABLE t (k BIGINT NOT NULL, s TEXT)"]).unwrap(), "t: created with 0 rows\n");
+    on(&["sql", "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'b')"]).unwrap();
+    assert_eq!(on(&["sql", "CREATE TABLE n AS SELECT s, count(*) AS n FROM t GROUP BY s ORDER BY s", "--check"]).unwrap(), "n: created with 2 rows\n");
+    assert_eq!(on(&["sql", "SELECT * FROM n ORDER BY s"]).unwrap(), "s:utf8\tn:i64\na\t1\nb\t2\n");
+    assert_eq!(on(&["sql", "CREATE OR REPLACE TABLE t AS SELECT k FROM t WHERE k > 1"]).unwrap(), "t: replaced, now with 2 rows\n");
+    assert!(on(&["sql", "CREATE TABLE t (k BIGINT)"]).unwrap_err().contains("exists"));
+    assert_eq!(on(&["sql", "DROP TABLE n"]).unwrap(), "n: dropped\n");
+    assert_eq!(on(&["sql", "DROP TABLE IF EXISTS n"]).unwrap(), "n: unchanged\n");
+    assert!(on(&["schema"]).unwrap().ends_with(" 2 rows\n  0 k:i64?\n"));
+    assert!(jssdb(&["sql", "CREATE TABLE t (k BIGINT)"]).unwrap_err().contains("need --data DIR"));
+
+    // SQL leaves a damaged table alone, 'drop' does not.
+    let file = std::fs::read_dir(&data).unwrap().map(|f| f.unwrap().path()).find(|p| p.extension().is_some_and(|e| e == "dat")).unwrap();
+    std::fs::write(&file, "x").unwrap();
+    for q in ["CREATE OR REPLACE TABLE t (k BIGINT)", "DROP TABLE IF EXISTS t"] {
+        assert!(on(&["sql", q, "--salvage"]).unwrap_err().contains("is damaged"));
+    }
+    assert!(file.exists());
+    on(&["drop", "t", "--salvage"]).unwrap();
+    assert!(!file.exists());
+}
+
+#[test]
 fn rows_are_inserted_completely_or_not_at_all() {
     let dir = fresh("inserts");
     let csv = dir.join("t.csv");

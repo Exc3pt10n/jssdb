@@ -410,6 +410,14 @@ fn answer(
                 Statement::Rollback => {
                     return session.rollback().map(|()| Answer::Changed { rows: 0, done: "rolled back" });
                 }
+                Statement::Define(d) => {
+                    session.check()?;
+                    if session.state() != session::State::Idle {
+                        let m = "CREATE TABLE and DROP TABLE cannot be part of a transaction yet";
+                        return Err(Failure::new("transaction", m));
+                    }
+                    return tables::define(shared, &d, &limited);
+                }
                 change @ (Statement::Change(_) | Statement::Insert(_)) => {
                     // The session could not change its own version in place while this holds it.
                     drop(db);
