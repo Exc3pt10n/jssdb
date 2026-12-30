@@ -73,11 +73,22 @@ on a cloud machine with 4 cores, best of three and two runs. DuckDB 2.0.1 loaded
 
 `Table::append` adds the rows of another table with the same column names and types, or
 changes nothing and fails. Statistics, zone maps and validity end up as if the whole table
-had been built at once. The other rows stay as they are. The table is changed in place: clone it
-first to keep the old version, which copies all of it.
+had been built at once. Appending changes the table itself, so clone it first to keep the old version.
 
-A clone of a `Database` is cheap, because both share their tables. `Database::replace_rows` removes and adds rows. It
-changes the table in place if nobody shares it and otherwise makes a new one, so a clone is a snapshot.
+**Clones share memory.** Numbers, codes and text are kept in arrays with room at the end (`jssdb-buffer`). A clone of a table refers to the
+same arrays and remembers how many rows it has. Appending writes behind them, where no older version looks, so neither version is
+copied, however many queries still read old ones. Three things do cost more:
+
+- Only one version can go on in the same place. If a table and its clone are both appended to, the second one gets a copy.
+- When the room is used up, all values move to a larger array, with a quarter more room than needed. Tables that were just loaded have
+  no room, so the first append copies them.
+- Bitmaps, for bool columns and for NULLs, are copied each time, one bit per row.
+
+This needs a few lines of `unsafe` code. They were also run under [Miri](https://github.com/rust-lang/miri), which finds
+forbidden memory accesses and data races: `cargo +nightly miri test -p jssdb-buffer`. The checks on GitHub do not do that.
+
+A clone of a `Database` is cheap, because both share their tables, so it is a snapshot. `Database::replace_rows` removes and adds rows and
+leaves older clones as they are.
 
 Codes of a dictionary-encoded column follow the sorted order, so a string that is not in the
 dictionary means renumbering the whole column. If the column would then break the rule of
