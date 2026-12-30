@@ -644,7 +644,7 @@ fn label(p: &Project, f: &Field) -> String {
 /// The name of a `Kennzahl` of a view with its unit.
 fn unit(p: &Project, view: &str, f: &Field) -> String {
     let tables = p.views[view].tables.iter().filter_map(|(t, _)| p.tables.get(t));
-    let unit = tables.flat_map(|t| &t.fields).find(|m| m.name == f.name).and_then(|m| m.unit.as_ref());
+    let unit = tables.flat_map(|t| &t.fields).find(|m| f.name.split(' ').next() == Some(&m.name)).and_then(|m| m.unit.as_ref());
     text(&unit.map_or(f.name.clone(), |u| format!("{} ({u})", f.name)))
 }
 

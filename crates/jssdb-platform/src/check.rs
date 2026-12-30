@@ -3,7 +3,7 @@
 use crate::access::EVERYTHING;
 use crate::build::{ERRORS, STATE, journal_schema, table_schema};
 use crate::database::{check_insert, describe, ident, query};
-use crate::model::{Journal, Kind, Problem, Project, Role, Rule, Selection, Table, Trait, Type, hint};
+use crate::model::{Journal, Kind, Planning, Problem, Project, Role, Rule, Selection, Table, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::Value;
@@ -50,6 +50,16 @@ impl Project {
             }
         }
         c
+    }
+
+    /// The `Merkmale` that say something about what is planned: its own, and their attributes unless
+    /// the tables of the view have their own values for these.
+    fn plan_traits(&self, plan: &Planning) -> Vec<String> {
+        let (mut known, stored) = (Columns::default(), self.stored_columns(&plan.view.0).traits);
+        known.traits = plan.traits.iter().map(|(t, _)| t.clone()).collect();
+        let more: Vec<_> = self.master_data(&known).into_iter().flat_map(|m| m.attributes).filter(|a| !stored.contains(a)).collect();
+        known.traits.extend(more);
+        known.traits
     }
 
     /// Where to find attributes of the `Merkmale` that the tables themselves lack, and attributes of these.
@@ -303,16 +313,20 @@ impl Checker<'_> {
                     self.problem(&file, line, format!("{what} '{n}' gibt es nicht{hint}"));
                     continue;
                 }
+                // The rows of a plan in a report are limited too.
+                let beside = p.reports.get(n).filter(|_| what == "den Bericht").into_iter().flat_map(|r| &r.plans);
+                for (plan, _, _) in beside {
+                    let Some(columns) = p.plannings.get(plan).map(|plan| p.plan_traits(plan)) else { continue };
+                    for (t, _) in r.values.iter().filter(|(t, _)| !columns.contains(t)) {
+                        self.problem(&file, line, format!(
+                            "'werte' beschränkt '{t}', aber die Planung '{plan}' im Bericht '{n}' kennt dieses Merkmal nicht. Damit wäre offen, was zu sehen ist"));
+                    }
+                }
                 for (t, _) in &r.values {
                     // Without the Merkmal nobody can tell which rows are allowed.
                     let limited = match (p.reports.get(n), p.plannings.get(n)) {
                         (Some(report), _) if what == "den Bericht" => p.view_columns(&report.view.0).traits.contains(t),
-                        (_, Some(plan)) => {
-                            let traits: Vec<_> = plan.traits.iter().map(|(t, _)| t.clone()).collect();
-                            let known = Columns { traits, measures: Vec::new() };
-                            known.traits.contains(t) || !p.stored_columns(&plan.view.0).traits.contains(t)
-                                && p.master_data(&known).iter().any(|m| m.attributes.contains(t))
-                        }
+                        (_, Some(plan)) => p.plan_traits(plan).contains(t),
                         _ => false,
                     };
                     if !limited {
@@ -381,6 +395,28 @@ impl Checker<'_> {
             if let Some((c, line)) = &r.column && r.rows.iter().any(|(n, _)| n == c) {
                 self.problem(&file, *line, format!("'{c}' kann nicht zugleich in Zeilen und Spalten stehen"));
             }
+            for (plan, line, versions) in &r.plans {
+                let Some(found) = p.plannings.get(plan) else {
+                    let hint = hint(plan, p.plannings.keys().map(String::as_str));
+                    self.problem(&file, *line, format!("die Planung '{plan}' gibt es nicht{hint}"));
+                    continue;
+                };
+                for (v, line) in versions {
+                    if !found.writable().any(|w| w == v) {
+                        let hint = hint(v, found.writable());
+                        self.problem(&file, *line, format!("die Planung '{plan}' hat keine Version '{v}'{hint}"));
+                    }
+                }
+                if found.view.0 != r.view.0 {
+                    self.problem(&file, *line, format!("die Planung '{plan}' baut auf der Sicht '{}' auf, der Bericht auf '{}'", found.view.0, r.view.0));
+                } else if !r.measures.iter().any(|m| m.0 == found.measure.0) {
+                    self.problem(&file, *line, format!("die Planung '{plan}' plant '{}', das fehlt in 'kennzahlen'", found.measure.0));
+                }
+                let known = p.plan_traits(found);
+                for (t, line) in r.rows.iter().chain(&r.column).filter(|t| !known.contains(&t.0)) {
+                    self.problem(&file, *line, format!("nach '{t}' lässt sich die Planung '{plan}' nicht aufteilen, sie kennt nur: {}", known.join(", ")));
+                }
+            }
         }
         for (name, plan) in &p.plannings {
             let file = format!("planungen/{name}.yaml");
@@ -441,9 +477,23 @@ pub fn texts(p: &Project, of: &str, day: i64, db: &Database) -> Result<HashMap<S
 /// SQL with the rows of a view, in parentheses, and at least the columns `needed`. Those that a
 /// table lacks are NULL, attributes come from the `Stammdaten` as they are on `day`.
 pub fn view_sql(p: &Project, view: &str, needed: &[&str], day: i64) -> String {
-    let all = p.view_columns(view);
     let stored = p.stored_columns(view);
-    let masters = p.master_data(&stored);
+    with_masters(p, union_sql(p, view, &stored), &stored, needed, day)
+}
+
+/// The differences of some versions of a planning in the column `differenz`, like `view_sql`.
+pub fn plan_sql(p: &Project, name: &str, plan: &Planning, layers: &[&str], needed: &[&str], day: i64) -> String {
+    let traits: Vec<_> = plan.traits.iter().map(|(t, _)| t.clone()).collect();
+    let stored = Columns { traits, measures: vec![Journal::DIFFERENCE.into()] };
+    let list: Vec<_> = stored.traits.iter().chain(&stored.measures).map(|c| ident(c)).collect();
+    // Names of versions in the model contain nothing to escape.
+    let layers: Vec<_> = layers.iter().map(|v| format!("'{v}'")).collect();
+    let base = format!("(SELECT {} FROM {} WHERE {} IN ({}))", list.join(", "), ident(&Journal::table(name)), ident(Journal::VERSION), layers.join(", "));
+    with_masters(p, base, &stored, needed, day)
+}
+
+fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], day: i64) -> String {
+    let masters = p.master_data(stored);
     // Attributes of attributes need the tables in between, from the last to the first.
     let mut wanted: Vec<&str> = needed.to_vec();
     let mut used = Vec::new();
@@ -453,7 +503,6 @@ pub fn view_sql(p: &Project, view: &str, needed: &[&str], day: i64) -> String {
             used.push(m);
         }
     }
-    let base = union_sql(p, view, &stored);
     if used.is_empty() {
         return base;
     }
@@ -469,7 +518,8 @@ pub fn view_sql(p: &Project, view: &str, needed: &[&str], day: i64) -> String {
     }
     let has = |c: &&String| stored.traits.contains(c) || stored.measures.contains(c) || places.contains_key(c.as_str());
     let column = |c: &String| format!("{}.{} AS {1}", places.get(c.as_str()).map_or("basis", String::as_str), ident(c));
-    let list: Vec<_> = all.traits.iter().chain(&all.measures).filter(has).map(column).collect();
+    let attributes = masters.iter().flat_map(|m| &m.attributes);
+    let list: Vec<_> = stored.traits.iter().chain(attributes).chain(&stored.measures).filter(has).map(column).collect();
     format!("(SELECT {} FROM {sql})", list.join(", "))
 }
 

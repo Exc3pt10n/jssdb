@@ -146,6 +146,9 @@ zeilen: [produktgruppe, produkt]
 spalten: monat               # freiwillig, genau ein Merkmal
 kennzahlen: [menge]
 zwischensummen: ja           # freiwillig: Summe je äußerem Merkmal
+plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
+  absatzplanung: [plan]
+abweichung: ja               # freiwillig: Ist minus Plan
 ```
 
 **Planung:** eine Maske im Browser. Das letzte Merkmal steht in den Spalten. `ist` gibt es immer.

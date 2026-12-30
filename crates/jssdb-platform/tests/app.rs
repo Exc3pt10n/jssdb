@@ -489,6 +489,126 @@ fn drafts_are_private_until_they_are_published() {
 }
 
 #[test]
+fn reports_show_what_is_planned() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    f.change("p/planungen/plan.yaml", "versionen: [plan]", "versionen: [plan]\nszenarien: {mehr: plan}");
+    f.change("p/rollen/nord.yaml", "[summe]", "[geheim]");
+    let with = |rows: &str, more: &str| {
+        f.write("p/berichte/summe.yaml", format!("bericht: summe\nsicht: s\nzeilen: {rows}\nkennzahlen: [menge]\n{more}"));
+        Project::read(&f.0.join("p")).unwrap().0
+    };
+    let p = with("[gruppe, monat]", "plan: {plan: [plan, mehr]}\nabweichung: ja\nzwischensummen: ja\n");
+    assert_eq!(jssdb_platform::check(&p, Vec::new()), []);
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let mut set = |version: &str, product: &str, month: &str, seen, new| {
+        let key = vec![Some(product.to_string()), Some(month.to_string())];
+        enter(&p, &Entry { planning: "plan", version, key, seen, new, user: "x" }, &Reach::All, &mut store).unwrap();
+    };
+    set("plan", "A", "1", "", "15");
+    set("plan", "B", "3", "", "40");
+    set("mehr", "A", "1", "15", "20");
+    // Nobody finds a draft in a report.
+    set("plan/x", "A", "1", "15", "999");
+    let show = |p: &Project, reach: &Reach| {
+        let r = report(p, "summe", reach, store.database()).unwrap();
+        let line = |(k, v): &(Vec<jssdb_types::Value>, Vec<jssdb_types::Value>)| {
+            let all = r.head(k).into_iter().chain(v.iter().map(|v| if *v == jssdb_types::Value::Null { "-".into() } else { v.to_string() }));
+            all.collect::<Vec<_>>().join(" ")
+        };
+        (r.measures.iter().map(|m| m.name.clone()).collect::<Vec<_>>().join(", "), r.lines.iter().map(line).collect::<Vec<_>>())
+    };
+    let (head, lines) = show(&p, &Reach::All);
+    assert_eq!(head, "menge, menge plan, menge Abweichung zu plan, menge mehr, menge Abweichung zu mehr");
+    assert_eq!(lines, [
+        "Brot 1 100 - 100 - 100", "Brot 2 1000 - 1000 - 1000", "Brot 3 - 40 -40 40 -40", "Brot Summe 1100 40 1060 40 1060",
+        "Obst 1 11 15 -4 20 -9", "Obst Summe 11 15 -4 20 -9",
+        "(leer) 1 10000 - 10000 - 10000", "(leer) Summe 10000 - 10000 - 10000",
+        "Summe  11111 55 11056 60 11051",
+    ]);
+    let few = Rights::of(&p, &["obst".into()]).report(&p, "summe");
+    assert_eq!(show(&p, &few).1, ["Obst 1 11 15 -4 20 -9", "Obst Summe 11 15 -4 20 -9", "Summe  11 15 -4 20 -9"]);
+    let p = with("[produkt]", "spalten: monat\nplan: {plan: plan}\n");
+    assert_eq!(show(&p, &Reach::All).1, ["A 11 15 - - - -", "B 100 - 1000 - - 40", "C 10000 - - - - -"]);
+
+    // This role is limited by a Merkmal that nobody plans by.
+    f.change("p/rollen/nord.yaml", "[geheim]", "[summe]");
+    for (rows, more, want) in [
+        ("[region]", "plan: {plan: [plan]}\n", "nach 'region' lässt sich die Planung 'plan' nicht aufteilen"),
+        ("[monat]", "plan: {plan: [plan]}\n", "'werte' beschränkt 'region', aber die Planung 'plan' im Bericht 'summe'"),
+        ("[monat]", "plan: {plan: [paln]}\n", "hat keine Version 'paln', meinst du 'plan'"),
+        ("[monat]", "plan: {pln: [plan]}\n", "die Planung 'pln' gibt es nicht"),
+        ("[monat]", "plan: [plan]\n", "'plan' muss so aussehen"),
+        ("[monat]", "abweichung: ja\n", "'abweichung' braucht 'plan'"),
+    ] {
+        with(rows, more);
+        let (p, problems) = Project::read(&f.0.join("p")).unwrap();
+        let problems = jssdb_platform::check(&p, problems);
+        assert!(problems.iter().any(|p| p.message.contains(want)), "{want}: {problems:?}");
+    }
+}
+
+/// Five people add to the same few cells at once, some in a draft that they publish. Whoever is
+/// refused looks again and repeats it. In the end nothing may be missing.
+#[test]
+fn no_entry_is_lost_when_many_plan_at_once() {
+    let f = sales();
+    f.ok(&["ausfuehren", "@p"]);
+    let root = f.0.join("p");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let store = Store::open(root.join("datenbank")).unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, Options::default()));
+    let ask = move |path: &str, body: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let (method, path, body) = if path == "GET" { ("GET", format!("/api/planung?{body}"), "") } else { ("POST", path.to_string(), body) };
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-JSSDB: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let at = "name=absatz_planung&version=plan";
+    let after = |answer: &str, mark: &str| answer.split_once(mark).unwrap().1.split('"').next().unwrap().to_string();
+    // The plan of one product in one month, which has the only cell with this `ist`.
+    let cell = move |answer: &str| after(answer, r#"["110",""#);
+    let number = |s: &str| s.replace('.', "").parse::<i64>().unwrap_or(0);
+    let refused = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for person in 0..5 {
+            let refused = &refused;
+            scope.spawn(move || {
+                // All drafts here belong to the same user, so only one of them works in it.
+                let mode = if person == 0 { "&entwurf=ja" } else { "" };
+                for _ in 0..20 {
+                    loop {
+                        let seen = cell(&ask("GET", &format!("{at}{mode}")));
+                        let new = number(&seen) + 1;
+                        let answer = ask("/api/planung", &format!("{at}{mode}&merkmal=0010&merkmal=202701&gesehen={seen}&neu={new}"));
+                        if answer.contains("200 OK") {
+                            break;
+                        }
+                        assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+                        refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    loop {
+                        if person > 0 {
+                            break;
+                        }
+                        let state = after(&ask("GET", &format!("{at}{mode}")), r#""stand":""#);
+                        let answer = ask("/api/veroeffentlichen", &format!("{at}{mode}&stand={state}"));
+                        if answer.contains("200 OK") {
+                            break;
+                        }
+                        assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(cell(&ask("GET", at)), "100", "refused: {refused:?}");
+}
+
+#[test]
 fn the_browser_is_served_and_other_pages_are_not() {
     let f = sales();
     f.ok(&["ausfuehren", "@p"]);

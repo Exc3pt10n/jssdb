@@ -38,6 +38,7 @@ main h2 { font-size: 21px; margin: 0; overflow-wrap: anywhere; }
 button, select, #aktionen input { font: inherit; padding: 5px 10px; border: 1px solid var(--linie); border-radius: 6px;
   background: var(--flaeche); color: inherit; }
 #aktionen input { width: 9em; }
+#aktionen input[type=checkbox] { width: auto; }
 button { cursor: pointer; }
 button:hover { border-color: var(--akzent); }
 button:disabled { opacity: .5; cursor: default; }

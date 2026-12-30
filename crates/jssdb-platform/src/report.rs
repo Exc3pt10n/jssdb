@@ -3,10 +3,12 @@
 use crate::access::Reach;
 use crate::check::{texts, view_sql};
 use crate::database::{ident, query};
-use crate::model::Project;
+use crate::model::{Project, Report};
+use crate::planning::{Key, planned_by};
+use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// `Merkmale` and `Kennzahlen` of a line.
 pub type Line = (Vec<Value>, Vec<Value>);
@@ -50,7 +52,10 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
     let read: Vec<_> = needed.iter().copied().chain(reach.traits()).collect();
     let within = if *reach == Reach::All { String::new() } else { format!(" WHERE {}", reach.condition(p)) };
     let sql = format!("SELECT {select} FROM {} AS sicht{within} GROUP BY {by} ORDER BY {by}", view_sql(p, &r.view.0, &read, day));
-    let result = query(&sql, db)?;
+    let mut result = query(&sql, db)?;
+    if !r.plans.is_empty() {
+        beside(p, r, &needed, reach, day, &mut result, db)?;
+    }
 
     let (rows, all) = (r.rows.len(), traits.len());
     let fields = &result.schema.fields;
@@ -66,7 +71,7 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
     } else {
         across.push(Value::Null);
     }
-    let count = r.measures.len();
+    let count = fields.len() - all;
     let mut lines: Vec<Line> = Vec::new();
     for l in &result.rows {
         if lines.last().is_none_or(|(k, _)| k[..] != l[..rows]) {
@@ -89,6 +94,55 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
         measures: fields[all..].to_vec(),
         lines,
     })
+}
+
+/// Put what is planned behind the `Kennzahl` that it is for. Lines that only a plan has are added.
+fn beside(p: &Project, r: &Report, needed: &[&str], reach: &Reach, day: i64, to: &mut QueryResult, db: &Database) -> Result<(), String> {
+    let all = needed.len();
+    let actual: BTreeMap<Key, Vec<Value>> = to.rows.drain(..).map(|mut l| {
+        let sums = l.split_off(all);
+        (Key(l), sums)
+    }).collect();
+    let mut plans = Vec::new();
+    for (name, _, versions) in &r.plans {
+        for (v, _) in versions {
+            plans.push((&p.plannings[name].measure.0, v, planned_by(p, name, v, needed, reach, day, db)?));
+        }
+    }
+    let mut keys: BTreeSet<&Key> = actual.keys().collect();
+    plans.iter().for_each(|(_, _, sums)| keys.extend(sums.keys()));
+    let of = |f: &Field| plans.iter().filter(|(of, _, _)| **of == f.name).collect::<Vec<_>>();
+    let measures = to.schema.fields.split_off(all);
+    for f in &measures {
+        let named = |name| Field { name, ..f.clone() };
+        to.schema.fields.push(f.clone());
+        for (_, v, _) in of(f) {
+            to.schema.fields.push(named(format!("{} {v}", f.name)));
+            if r.deviation {
+                to.schema.fields.push(named(format!("{} Abweichung zu {v}", f.name)));
+            }
+        }
+    }
+    let whole = |v: &Value| if let Value::Int64(v) = v { *v } else { 0 };
+    for key in keys {
+        let mut line = key.0.clone();
+        for (i, f) in measures.iter().enumerate() {
+            let is = actual.get(key).map_or(Value::Null, |l| l[i].clone());
+            line.push(is.clone());
+            for (_, _, sums) in of(f) {
+                let plan = sums.get(key).map_or(Value::Null, |v| Value::Int64(*v));
+                line.push(plan.clone());
+                // What is missing counts as 0, so that deviations add up like everything else.
+                if r.deviation {
+                    let nothing = is == Value::Null && plan == Value::Null;
+                    let difference = whole(&is).checked_sub(whole(&plan)).ok_or("eine Abweichung wird zu groß")?;
+                    line.push(if nothing { Value::Null } else { Value::Int64(difference) });
+                }
+            }
+        }
+        to.rows.push(line);
+    }
+    Ok(())
 }
 
 /// Behind each group of lines that agree in the outer `Merkmale` their sum, and one at the end.

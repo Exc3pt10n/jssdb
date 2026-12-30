@@ -2,7 +2,7 @@
 //! every entry says who made it and when.
 
 use crate::access::{Gate, Reach};
-use crate::check::{texts, view_sql};
+use crate::check::{plan_sql, texts, view_sql};
 use crate::csv::{self, Format};
 use crate::database::{ident, query};
 use crate::locks::Locks;
@@ -22,7 +22,7 @@ const MAX_ACROSS: usize = 200;
 
 /// Values of the `Merkmale`, ordered as they are shown.
 #[derive(Clone, Debug, PartialEq)]
-struct Key(Vec<Value>);
+pub struct Key(pub Vec<Value>);
 impl Eq for Key {}
 impl PartialOrd for Key {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -108,7 +108,12 @@ pub fn planning<'a>(p: &'a Project, name: &str, version: &str) -> Result<&'a Pla
 
 /// Sums by `Merkmale` that are not NULL.
 fn sums(plan: &Planning, measure: &str, from: &str, db: &Database) -> Result<(Vec<Field>, BTreeMap<Key, i64>), String> {
-    let traits: Vec<_> = plan.traits.iter().map(|(t, _)| ident(t)).collect();
+    let traits: Vec<_> = plan.traits.iter().map(|(t, _)| t.as_str()).collect();
+    grouped(&traits, measure, from, db)
+}
+
+fn grouped(traits: &[&str], measure: &str, from: &str, db: &Database) -> Result<(Vec<Field>, BTreeMap<Key, i64>), String> {
+    let traits: Vec<_> = traits.iter().map(|t| ident(t)).collect();
     let traits = traits.join(", ");
     let result = query(&format!("SELECT {traits}, SUM({}) AS summe FROM {from} GROUP BY {traits}", ident(measure)), db)?;
     let mut out = BTreeMap::new();
@@ -138,6 +143,15 @@ fn layer_sums(name: &str, plan: &Planning, layers: &[&str], db: &Database) -> Re
     let layers: Vec<_> = layers.iter().map(|v| format!("'{}'", v.replace('\'', "''"))).collect();
     let from = format!("{} WHERE {} IN ({})", ident(&table), ident(Journal::VERSION), layers.join(", "));
     sums(plan, Journal::DIFFERENCE, &from, db)
+}
+
+/// What a version plans, by `Merkmale` that need not be those of the planning.
+pub fn planned_by(p: &Project, name: &str, version: &str, by: &[&str], reach: &Reach, day: i64, db: &Database) -> Result<BTreeMap<Key, i64>, String> {
+    let plan = planning(p, name, version)?;
+    let needed: Vec<_> = by.iter().copied().chain(reach.traits()).collect();
+    let from = plan_sql(p, name, plan, &plan.layers(version), &needed, day);
+    let within = if *reach == Reach::All { String::new() } else { format!(" WHERE {}", reach.condition(p)) };
+    grouped(by, Journal::DIFFERENCE, &format!("{from} AS sicht{within}"), db).map(|r| r.1)
 }
 
 /// What a draft changes.

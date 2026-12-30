@@ -115,6 +115,14 @@ szenarien:                   # optional: versions that hold only what differs fr
   optimistisch: plan
 ```
 
+A report can show what is planned beside `ist`. The planning must build on the same view, and the rows and columns must be its `Merkmale` or attributes of them. Drafts are never shown. Whoever may see the report sees these values too, limited by the `werte` of their role.
+
+```yaml
+plan:
+  absatzplanung: [plan, optimistisch]
+abweichung: ja               # optional: ist minus plan, where a missing value counts as 0
+```
+
 YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is text, so `nein` stays `nein`.
 
 ### Master data
