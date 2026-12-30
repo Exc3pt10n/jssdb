@@ -1,6 +1,7 @@
 use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Select, Source, Window, WindowCall, clip, for_each_column};
 use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, JoinKind, MAX_NODES, Node, Plan, SortKey, WindowFunc, Windowed, build};
+use crate::params::Inferred;
 use crate::types::{Type, Unit};
 use jssdb_types::{Value, decimal, time};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -32,7 +33,7 @@ pub fn compile_rows(at: usize, select: &Select, types: &[Type], catalog: &dyn Ca
     let mut exprs = Vec::new();
     for (i, to) in types.iter().enumerate() {
         let ty = (!r.untyped.contains(&i)).then_some(r.columns[i].1);
-        exprs.push(c.cast(at, Bound { expr: build::col(i), ty, fallible: false, size: 1 }, *to)?.expr);
+        exprs.push(c.cast(at, Bound { expr: build::col(i), ty, fallible: false, size: 1, param: None }, *to)?.expr);
     }
     if exprs.iter().enumerate().all(|(i, e)| *e == build::col(i)) {
         return Ok(r.node.into_plan(catalog));
@@ -127,6 +128,18 @@ struct Bound {
     /// Contains integer arithmetic, also behind a decimal or date, the only thing that can raise an error.
     fallible: bool,
     size: usize,
+    /// A parameter without a value. If it has no type yet, it gets that of its use.
+    param: Option<(usize, Inferred)>,
+}
+
+impl Bound {
+    /// Give a type to a NULL literal or parameter that has none.
+    fn adopt(self, ty: Type) -> Bound {
+        if let Some((n, types)) = &self.param {
+            types.set(*n, ty);
+        }
+        Bound { expr: null(ty), ty: Some(ty), param: None, ..self }
+    }
 }
 
 /// Window functions over the same partitions in the same order.
@@ -529,7 +542,7 @@ impl Compiler<'_> {
         self.spend(pos, width * all.len())?;
         let of = |r: &Relation, c: usize| {
             let ty = (!r.untyped.contains(&c)).then_some(r.columns[c].1);
-            Bound { expr: build::col(c), ty, fallible: false, size: 1 }
+            Bound { expr: build::col(c), ty, fallible: false, size: 1, param: None }
         };
         let mut common = Vec::new();
         for c in 0..width {
@@ -701,7 +714,7 @@ impl Compiler<'_> {
         let mut add = |func, arg: Option<Expr>, ty| {
             funcs.push((next, func, arg));
             next += 1;
-            Bound { expr: build::col(WINDOW + next - 1), ty: Some(ty), fallible: false, size: 1 }
+            Bound { expr: build::col(WINDOW + next - 1), ty: Some(ty), fallible: false, size: 1, param: None }
         };
         let (func, running) = match (w.func, arg) {
             (WindowCall::Own(f), arg) => {
@@ -1212,7 +1225,7 @@ impl Compiler<'_> {
             let r = self.select(s, Some(outer))?;
             let names = unused(&[], r.columns.len() + r.hidden);
             let (_, ty) = self.only(pos, r.columns)?;
-            let value = Bound { expr: build::col(0), ty: Some(ty), fallible: false, size: 1 };
+            let value = Bound { expr: build::col(0), ty: Some(ty), fallible: false, size: 1, param: None };
             return Ok(Scalar { rows: Rows { node: r.node, names }, keys: vec![], value });
         }
         let (rows, scope, correlated) = self.rows(s, Some(outer))?;
@@ -1273,7 +1286,7 @@ impl Compiler<'_> {
             let r = self.select(s, Some(outer))?;
             let names = unused(&[], r.columns.len() + r.hidden);
             let y = x.map(|_| self.only(pos, r.columns)).transpose()?;
-            let y = y.map(|(_, ty)| Bound { expr: build::col(0), ty: Some(ty), fallible: false, size: 1 });
+            let y = y.map(|(_, ty)| Bound { expr: build::col(0), ty: Some(ty), fallible: false, size: 1, param: None });
             (Rows { node: r.node, names }, Scope { tables: vec![], columns: vec![], parent: None }, y)
         };
         // `x NOT IN (s)` is NULL and not true if x is NULL or a value of s is, unless s is empty.
@@ -1310,7 +1323,7 @@ impl Compiler<'_> {
         }
         if let Some((x, y)) = unknown {
             let y = moved(y, width);
-            let null = |b: &Bound| Bound { expr: build::is_null(b.expr.clone()), ty: Some(Type::Bool), size: b.size + 1, ..*b };
+            let null = |b: &Bound| Bound { expr: build::is_null(b.expr.clone()), ty: Some(Type::Bool), size: b.size + 1, fallible: b.fallible, param: None };
             conditions.push(chain(vec![null(&x), null(&y), compare(pos, CmpOp::Eq, x, y)?], build::or));
         }
         let condition = (!conditions.is_empty()).then(|| chain(conditions, build::and).expr);
@@ -1318,7 +1331,7 @@ impl Compiler<'_> {
         let right = right.beside(&left);
         let mut rows = Rows { node: left.node.join_as(kind, right.node, &on, condition), names: left.names };
         if let Some((node, x)) = counts {
-            let n = Bound { expr: build::col(0), ty: Some(Type::Int64), fallible: false, size: 1 };
+            let n = Bound { expr: build::col(0), ty: Some(Type::Int64), fallible: false, size: 1, param: None };
             let (joined, n) = rows.with(Scalar { rows: Rows { node, names: vec!["n".into(), "c".into()] }, keys: vec![], value: n });
             rows = joined;
             let c = moved(n.clone(), 1);
@@ -1450,7 +1463,7 @@ impl Compiler<'_> {
     fn bool(&mut self, a: &Ast, ctx: &mut Context) -> Res<Bound> {
         let b = self.bind(a, ctx)?;
         match b.ty {
-            None => Ok(Bound { expr: null(Type::Bool), ty: Some(Type::Bool), ..b }),
+            None => Ok(b.adopt(Type::Bool)),
             Some(Type::Bool) => Ok(b),
             Some(t) => semantic(a.pos, format!("expected a condition, found {t}")),
         }
@@ -1459,7 +1472,7 @@ impl Compiler<'_> {
     /// A column of the rows below, seen from the current context.
     fn column(&mut self, pos: usize, c: &Column, ctx: &mut Context) -> Res<Bound> {
         self.spend(pos, 1)?;
-        let b = Bound { expr: build::col(c.at), ty: Some(c.ty), fallible: false, size: 1 };
+        let b = Bound { expr: build::col(c.at), ty: Some(c.ty), fallible: false, size: 1, param: None };
         match ctx {
             Context::Rows { .. } | Context::Both { .. } => Ok(b),
             Context::Groups { keys, .. } => {
@@ -1489,7 +1502,7 @@ impl Compiler<'_> {
             let b = self.bind(a, &mut rows)?;
             self.spend(pos, keys.len() / 8)?;
             if let Some(i) = keys.iter().position(|k| same(&k.expr, &b.expr)) {
-                return Ok(Bound { expr: build::col(i), ty: b.ty, fallible: false, size: 1 });
+                return Ok(Bound { expr: build::col(i), ty: b.ty, fallible: false, size: 1, param: None });
             }
         }
         let new = |ty, expr, parts: &[&Bound]| Bound {
@@ -1497,6 +1510,7 @@ impl Compiler<'_> {
             ty: Some(ty),
             fallible: parts.iter().any(|b| b.fallible),
             size: 1 + parts.iter().map(|b| b.size).sum::<usize>(),
+            param: None,
         };
         Ok(match &a.kind {
             Kind::Column { table, name } => {
@@ -1523,7 +1537,14 @@ impl Compiler<'_> {
                 self.spend(pos, size)?;
                 let ty = v.data_type().map(Type::from);
                 let expr = Expr::Literal(ty.unwrap_or(Type::Int64).data(), v.clone());
-                Bound { expr, ty, fallible: false, size }
+                Bound { expr, ty, fallible: false, size, param: None }
+            }
+            Kind::Param(n, types) => {
+                let b = literal(Value::Null);
+                match types.get(*n) {
+                    Some(t) => Bound { expr: null(t), ty: Some(t), ..b },
+                    None => Bound { param: Some((*n, types.clone())), ..b },
+                }
             }
             Kind::Neg(x) => {
                 let x = self.bind(x, ctx)?;
@@ -1586,7 +1607,7 @@ impl Compiler<'_> {
             Kind::Text(f, x) => {
                 let x = self.bind(x, ctx)?;
                 let e = match x.ty {
-                    None => null(Type::Utf8),
+                    None => x.clone().adopt(Type::Utf8).expr,
                     Some(Type::Utf8) => x.expr.clone(),
                     Some(t) => return semantic(pos, format!("a text function or LIKE needs utf8, found {t}")),
                 };
@@ -1599,7 +1620,8 @@ impl Compiler<'_> {
             Kind::DatePart(part, x) => {
                 let x = self.bind(x, ctx)?;
                 let days = match x.ty {
-                    Some(Type::Date) | None => x,
+                    Some(Type::Date) => x,
+                    None => x.adopt(Type::Date),
                     Some(Type::Timestamp) => {
                         self.copies(pos, &x, 3)?;
                         whole_units(pos, x, Unit::Day)?
@@ -1613,7 +1635,7 @@ impl Compiler<'_> {
                 let x = match x.ty {
                     Some(Type::Date) => to_timestamp(pos, x)?,
                     Some(Type::Timestamp) => x,
-                    None => Bound { ty: Some(Type::Timestamp), ..x },
+                    None => x.adopt(Type::Timestamp),
                     Some(t) => return semantic(pos, format!("expected a date or timestamp, found {t}")),
                 };
                 self.copies(pos, &x, 6)?;
@@ -1650,7 +1672,7 @@ impl Compiler<'_> {
 
     fn cast(&mut self, pos: usize, x: Bound, to: Type) -> Res<Bound> {
         Ok(match (x.ty, to) {
-            (None, to) => Bound { expr: null(to), ty: Some(to), fallible: false, size: 1 },
+            (None, to) => x.adopt(to),
             (Some(from), to) if from == to => x,
             (Some(Type::Int64 | Type::Decimal(_)), Type::Float64) => to_f64(x),
             (Some(from), Type::Decimal(to)) => match (rescaled(&x, to), from) {
@@ -1712,6 +1734,7 @@ impl Compiler<'_> {
             out = Bound {
                 fallible: c.fallible || r.fallible || out.fallible,
                 size: 1 + c.size + r.size + out.size,
+                param: None,
                 expr: build::if_else(c.expr, r.expr, out.expr),
                 ty: common.ty,
             };
@@ -1741,7 +1764,7 @@ impl Compiler<'_> {
                 aggs.push((func, arg, ty));
                 aggs.len() - 1
             });
-            Bound { expr: build::col(keys + i), ty: Some(ty), fallible: false, size: 1 }
+            Bound { expr: build::col(keys + i), ty: Some(ty), fallible: false, size: 1, param: None }
         };
         self.aggregate_of(pos, func, arg, &mut add)
     }
@@ -1852,7 +1875,7 @@ fn apply_filters(parts: Vec<Bound>, mut node: Node) -> Node {
 
 fn literal(v: Value) -> Bound {
     let ty = v.data_type().map(Type::from);
-    Bound { expr: Expr::Literal(ty.unwrap_or(Type::Int64).data(), v), ty, fallible: false, size: 1 }
+    Bound { expr: Expr::Literal(ty.unwrap_or(Type::Int64).data(), v), ty, fallible: false, size: 1, param: None }
 }
 
 fn null(ty: Type) -> Expr {
@@ -1879,7 +1902,7 @@ fn shift(at: usize, b: Bound, months: i64, days: i64) -> Res<Bound> {
     let (ty, day) = match b.ty {
         Some(t @ Type::Date) => (t, 1),
         Some(t @ Type::Timestamp) => (t, time::MICROS_PER_DAY),
-        None => (Type::Date, 1),
+        None => return Ok(b.adopt(Type::Date)),
         Some(t) => return semantic(at, format!("expected a date or timestamp before INTERVAL, found {t}")),
     };
     let x = match b.expr {
@@ -1929,12 +1952,13 @@ fn whole_units(at: usize, b: Bound, unit: Unit) -> Res<Bound> {
     let below = arith(at, ArithOp::Sub, divided(arith(at, ArithOp::Add, x.clone(), int(1))?)?, int(1))?;
     let above = divided(x)?;
     let size = 1 + before.size + below.size + above.size;
-    Ok(Bound { expr: build::if_else(before.expr, below.expr, above.expr), ty: Some(Type::Int64), fallible: true, size })
+    Ok(Bound { expr: build::if_else(before.expr, below.expr, above.expr), ty: Some(Type::Int64), fallible: true, size, param: None })
 }
 
 fn typed(at: usize, b: Bound) -> Res<Bound> {
     match b.ty {
         Some(_) => Ok(b),
+        None if b.param.is_some() => Ok(b.adopt(Type::Utf8)),
         None => semantic(at, "NULL needs a type here; write CAST(NULL AS BIGINT) or similar"),
     }
 }
@@ -2098,14 +2122,14 @@ fn to_f64(b: Bound) -> Bound {
         Expr::Literal(_, Value::Int64(v)) => build::float(v as f64),
         e => build::to_f64(e),
     };
-    Bound { expr, ty: Some(Type::Float64), fallible: b.fallible, size: b.size + 1 }
+    Bound { expr, ty: Some(Type::Float64), fallible: b.fallible, size: b.size + 1, param: None }
 }
 
 /// Give both operands one type: NULL adopts the other side's, i64 meeting f64 and dates
 /// meeting timestamps are converted, and a text literal meeting either of those is parsed.
 fn unify(at: usize, a: Bound, b: Bound) -> Res<(Bound, Bound, Type)> {
     use Type::{Date, Float64, Int64, Timestamp, Utf8};
-    let null = |b: Bound, t| Bound { expr: null(t), ty: Some(t), ..b };
+    let null = Bound::adopt;
     Ok(match (a.ty, b.ty) {
         (None, None) => (null(a, Int64), null(b, Int64), Int64),
         (None, Some(t)) => (null(a, t), b, t),
@@ -2145,7 +2169,7 @@ fn arith(at: usize, op: ArithOp, a: Bound, b: Bound) -> Res<Bound> {
     }
     let fallible = ty != Type::Float64 || a.fallible || b.fallible;
     let size = a.size + b.size + 1;
-    Ok(Bound { expr: build::arith(op, a.expr, b.expr), ty: Some(ty), fallible, size })
+    Ok(Bound { expr: build::arith(op, a.expr, b.expr), ty: Some(ty), fallible, size, param: None })
 }
 
 /// An operand of the type that all of these get if they stand for the same thing. It has none if all are NULL.
@@ -2154,8 +2178,8 @@ fn common_type(pos: usize, results: &[Bound]) -> Res<Bound> {
     for r in results {
         // Literals stay, because a text may turn out to be a date.
         let sample = match r.expr {
-            Expr::Literal(..) => r.clone(),
-            _ => Bound { expr: build::col(0), ty: r.ty, fallible: false, size: 1 },
+            Expr::Literal(..) => Bound { param: None, ..r.clone() },
+            _ => Bound { expr: build::col(0), ty: r.ty, fallible: false, size: 1, param: None },
         };
         if common.ty.is_some() || r.ty.is_some() {
             let (a, b, ty) = unify(pos, common, sample)?;
@@ -2166,7 +2190,7 @@ fn common_type(pos: usize, results: &[Bound]) -> Res<Bound> {
     }
     if results.iter().any(is_decimal) {
         // Pairs do not settle this: one result may need more places than all others.
-        common = Bound { expr: build::col(0), ty: Some(common_decimal(results)), fallible: false, size: 1 };
+        common = Bound { expr: build::col(0), ty: Some(common_decimal(results)), fallible: false, size: 1, param: None };
     }
     Ok(common)
 }
@@ -2174,12 +2198,12 @@ fn common_type(pos: usize, results: &[Bound]) -> Res<Bound> {
 fn compare(at: usize, op: CmpOp, a: Bound, b: Bound) -> Res<Bound> {
     let (a, b, _) = unify(at, a, b)?;
     let (fallible, size) = (a.fallible || b.fallible, a.size + b.size + 1);
-    Ok(Bound { expr: build::cmp(op, a.expr, b.expr), ty: Some(Type::Bool), fallible, size })
+    Ok(Bound { expr: build::cmp(op, a.expr, b.expr), ty: Some(Type::Bool), fallible, size, param: None })
 }
 
 fn chain(parts: Vec<Bound>, join: fn(Expr, Expr) -> Expr) -> Bound {
     let fallible = parts.iter().any(|p| p.fallible);
     let size = parts.iter().map(|p| p.size + 1).sum();
     let expr = balanced(parts.into_iter().map(|p| p.expr).collect(), join);
-    Bound { expr, ty: Some(Type::Bool), fallible, size }
+    Bound { expr, ty: Some(Type::Bool), fallible, size, param: None }
 }
