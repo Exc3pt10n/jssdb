@@ -14,7 +14,7 @@ use cranelift_codegen::isa::OwnedTargetIsa;
 use jssdb_execution::{QueryResult, spread};
 use jssdb_jqir::ValidatedPlan;
 use jssdb_storage::{ColumnData, Database, ZONE_ROWS};
-use jssdb_types::{DataType, Result, Value};
+use jssdb_types::{Cancel, DataType, Result, Value};
 use kernel::{Kernel, State, Total, float_of_key};
 use program::{Decode, Lowered, Program};
 use std::collections::HashMap;
@@ -98,6 +98,19 @@ impl JitEngine {
         db: &Database,
         options: JitOptions,
     ) -> Result<JitOutcome> {
+        self.execute_with(plan, db, options, &Cancel::new())
+    }
+
+    /// Like `execute`, but stops with an error soon after `cancel` fires. It is
+    /// checked before every zone, while compiling cannot be interrupted.
+    pub fn execute_with(
+        &self,
+        plan: &ValidatedPlan,
+        db: &Database,
+        options: JitOptions,
+        cancel: &Cancel,
+    ) -> Result<JitOutcome> {
+        cancel.check()?;
         let start = Instant::now();
         plan.check_dependencies(db)?;
         let isa = match &self.isa {
@@ -120,7 +133,7 @@ impl JitEngine {
             Ok(k) => k,
             Err(e) => return Ok(JitOutcome::Unsupported(e.clone())),
         };
-        let state = run(kernel, &q, options.threads)?;
+        let state = run(kernel, &q, options.threads, cancel)?;
         let rows = rows(kernel, &q, state)?;
         let result = QueryResult { schema: plan.output_schema().clone(), rows, ordered: false };
         let cache_hit = compile_time.is_none();
@@ -154,7 +167,7 @@ impl JitEngine {
 /// Aggregate the table, one zone at a time, on up to `threads` threads. All
 /// accumulators are order-independent, so neither the number of threads nor the
 /// assignment of zones to them can change the result.
-fn run(kernel: &Kernel, q: &Lowered, threads: usize) -> Result<State> {
+fn run(kernel: &Kernel, q: &Lowered, threads: usize, cancel: &Cancel) -> Result<State> {
     let zones: Vec<usize> = (0..q.zones()).filter(|z| q.zone_may_match(*z)).collect();
     let (rows, slots) = (q.table.rows(), q.key.as_ref().map_or(1, |k| k.slots));
     let key_min = q.key.as_ref().map_or(0, |k| k.min);
@@ -164,7 +177,8 @@ fn run(kernel: &Kernel, q: &Lowered, threads: usize) -> Result<State> {
         while let Some(z) = zones.get(cursor.fetch_add(1, Ordering::Relaxed)) {
             let start = z * ZONE_ROWS;
             let range = start..(start + ZONE_ROWS).min(rows);
-            if let Err(e) = kernel.run(&q.columns, &q.params, key_min, &mut state, range) {
+            let zone = || kernel.run(&q.columns, &q.params, key_min, &mut state, range);
+            if let Err(e) = cancel.check().and_then(|()| zone()) {
                 // The query has failed; leave nothing for the other workers.
                 cursor.store(zones.len(), Ordering::Relaxed);
                 return Err(e);

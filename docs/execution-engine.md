@@ -1,7 +1,8 @@
 # Execution
 
 **Reference** is a row-at-a-time tree walker, kept naive on purpose. Its join is a nested
-loop. It shares two pieces of code with the vectorized backend: `sort_rows` and `ExactSum`.
+loop. It shares two pieces of code with the vectorized backend: `sort_rows` (there for top-N
+only) and `ExactSum`.
 Differential tests cannot expose a bug there, so both have direct tests; `ExactSum` is
 checked against 600 vectors from CPython's `math.fsum`.
 
@@ -14,6 +15,10 @@ steps. Join builds, aggregates and sorts are materialised first.
 - Workers claim 32 batches at a time from a shared counter. The worker count is capped by
   the work left after zone-map pruning.
 - Joins and groupings on dense integer keys index an array directly; others are hashed.
+- Workers build a join index together through atomics. If the keys are dense and unique, the build
+  columns are stored in key order instead, unless moving them costs more than the probes save. A build
+  side that is a whole table is not copied first.
+- Probes look up a whole batch at a time without branches on hits, so that cache misses overlap.
 - With many groups, workers first scatter rows by key, and then each key range is grouped by
   one worker alone.
 - Exact float sums split each value into two parts that add up without rounding error (after
@@ -23,11 +28,23 @@ steps. Join builds, aggregates and sorts are materialised first.
   do not pay for threads they cannot use.
 - Columns that nothing reads are not gathered.
 - Sort with a limit up to 10,000 keeps only the best rows.
+- Full sorts order 16-byte entries: the first key as an integer that sorts like the value, and
+  the row's position. Other columns are read only on ties. Sampled pivots split the entries into
+  buckets, which workers sort and write out independently, so there is no merge. Buckets past a
+  larger limit are skipped.
 
-Not parallel yet: join builds and full sorts.
+Not parallel yet: turning a result without a sort into rows.
 
 The [JIT](jit.md) and the [GPU](gpu.md) are separate backends for scans with filters, projections
 and one aggregation. The [engine](engine.md) chooses among the three.
 
 All `unsafe` code of this crate is in the AVX2 part of `kernels.rs`. It is reachable only after runtime
 CPU detection and is tested against the portable versions.
+
+## Stopping a query
+
+`execute_with` takes a `Cancel` token, which fires by hand or at a deadline. Every loop over
+rows checks it about once per 65,536 rows, and a join also for every batch it emits, because one
+input batch can match any number of rows. A check reads one flag and, if there is a deadline, the
+clock. The query then ends with `Cancelled` or `DeadlineExceeded`. The reference interpreter does not
+check while it sorts, and no backend while it frees memory.

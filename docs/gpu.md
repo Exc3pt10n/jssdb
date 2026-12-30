@@ -68,6 +68,11 @@ Columns are immutable, and only clones share the number, so it names the content
 replaced or re-encoded column always has a new one, whatever its address. The cache keeps a
 `Weak` to it, and before each query frees the chunks of columns that no longer exist.
 
+**Stopping.** `execute_with` takes a token that stops a query. It is checked at the start, after waiting
+for other queries, and before each chunk. A dispatch cannot be interrupted: up to five
+that were already submitted run to their end, which the next query has to wait for. Complete
+chunks stay in the cache.
+
 **Failures.** On an allocation failure the engine evicts everything and retries once. After
 any failure it empties the cache. If the device is lost or does not answer for 20 seconds,
 all later calls return `DeviceFailure`; create a new engine to recover.
@@ -137,6 +142,7 @@ above would reveal a misaligned output buffer.
 ## Limits
 
 - Tested on one GPU, driver and system. Integrated and virtual devices are untested.
+- A query that waits for another one notices its token only when its turn comes.
 - Zone maps are not used: every row is read, even where the CPU backend could skip.
 - This crate does not decide whether the GPU is worth using; [the engine](engine.md) does.
 - A real out-of-memory condition was not provoked, only simulated, as was a lost device.

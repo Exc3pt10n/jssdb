@@ -2,7 +2,9 @@
 //! The normative description of these semantics is `docs/jqir.md`.
 #![forbid(unsafe_code)]
 
+mod cancel;
 mod exact_sum;
+pub use cancel::Cancel;
 pub use exact_sum::{BinnedSum, ExactSum};
 
 use std::cmp::Ordering;
@@ -181,6 +183,10 @@ pub enum Error {
     DivisionByZero,
     /// A configured resource limit was hit.
     ResourceLimit(String),
+    /// The caller stopped the query.
+    Cancelled,
+    /// The query ran past its deadline.
+    DeadlineExceeded,
 }
 
 impl fmt::Display for Error {
@@ -192,6 +198,8 @@ impl fmt::Display for Error {
             Error::Overflow => f.write_str("integer overflow"),
             Error::DivisionByZero => f.write_str("integer division by zero"),
             Error::ResourceLimit(m) => write!(f, "resource limit exceeded: {m}"),
+            Error::Cancelled => f.write_str("the query was cancelled"),
+            Error::DeadlineExceeded => f.write_str("the query exceeded its time limit"),
         }
     }
 }

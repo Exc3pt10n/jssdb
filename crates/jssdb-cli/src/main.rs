@@ -2,16 +2,17 @@
 #![forbid(unsafe_code)]
 
 use jssdb_engine::{Engine, EngineOptions, calibration_run};
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
-use jssdb_persist::Store;
+use jssdb_persist::{Store, TableReport, TableState};
 use jssdb_storage::{Database, Table, load_csv};
+use jssdb_types::Cancel;
 use std::io::Write;
 use std::net::TcpListener;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 jssdb - JSSDB command line
@@ -30,11 +31,15 @@ jssdb - JSSDB command line
   jssdb append   NAME FILE.csv --data DIR   add rows durably
   jssdb drop     NAME --data DIR            delete a stored table
   jssdb checkpoint --data DIR               fold the log into table files
+  jssdb check    --data DIR                 report the state of every table, change nothing
 
 TABLES: --table NAME=FILE.csv (repeatable) or --data DIR, a database directory
+        --salvage with --data: work with the intact tables although others are damaged;
+        a damaged one is kept until 'drop' or 'import' names it
 RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectorized)
         --threads N   --time   --check (compare with the reference backend)
         --telemetry FILE (calibrates auto)
+        --timeout MS (stop a query after this time; 0: never, the default except for serve)
 
 CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8.";
 
@@ -59,9 +64,11 @@ struct Options {
     check: bool,
     time: bool,
     data: Option<String>,
+    salvage: bool,
     telemetry: Option<String>,
     port: u16,
     rows: Option<usize>,
+    timeout: Option<u64>,
 }
 
 fn options(args: &[String]) -> AnyResult<Options> {
@@ -81,7 +88,9 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--telemetry" => o.telemetry = Some(value()?.clone()),
             "--port" => o.port = value()?.parse()?,
             "--rows" => o.rows = Some(value()?.parse()?),
+            "--timeout" => o.timeout = Some(value()?.parse()?),
             "--check" => o.check = true,
+            "--salvage" => o.salvage = true,
             "--time" => o.time = true,
             f if f.starts_with("--") => return Err(format!("unknown option {f}").into()),
             _ => o.positional.push(a.clone()),
@@ -92,6 +101,9 @@ fn options(args: &[String]) -> AnyResult<Options> {
             return Err("use either --table or --data".into());
         }
         return Ok(o);
+    }
+    if o.salvage {
+        return Err("--salvage needs --data DIR".into());
     }
     // A physical choice only: results and fingerprints are unaffected.
     for r in o.db.encode_text() {
@@ -106,6 +118,16 @@ fn options(args: &[String]) -> AnyResult<Options> {
 }
 
 impl Options {
+    /// The time limit for one query; none if not given or 0.
+    fn limit(&self) -> Option<Duration> {
+        self.timeout.filter(|ms| *ms > 0).map(Duration::from_millis)
+    }
+
+    /// A token for a query that starts now.
+    fn cancel(&self) -> Cancel {
+        self.limit().map_or_else(Cancel::new, |t| Cancel::new().with_timeout(t))
+    }
+
     /// The tables to query. A stored database is copied out, which releases its lock.
     fn load(&mut self) -> AnyResult<Database> {
         Ok(match &self.data {
@@ -114,12 +136,27 @@ impl Options {
         })
     }
 
+    fn data_dir(&self) -> AnyResult<&String> {
+        Ok(self.data.as_ref().ok_or("this command needs --data DIR")?)
+    }
+
     fn store(&self, create: bool) -> AnyResult<Store> {
-        let dir = self.data.as_ref().ok_or("this command needs --data DIR")?;
+        let dir = self.data_dir()?;
         if !create && !std::path::Path::new(dir).is_dir() {
             return Err(format!("{dir}: no such directory").into());
         }
-        let store = Store::open(dir)?;
+        let store = match self.salvage {
+            true => Store::open_salvage(dir)?,
+            false => Store::open(dir).map_err(|e| match e {
+                jssdb_persist::Error::Corrupt(_) => {
+                    format!("{e}\n'jssdb check --data DIR' shows what is affected, --salvage opens the intact tables")
+                }
+                e => e.to_string(),
+            })?,
+        };
+        for t in store.damaged() {
+            eprintln!("warning: left out: {}", describe(t));
+        }
         let r = store.recovery();
         if r.discarded_bytes > 0 {
             eprintln!("recovery removed {} bytes of an unfinished append", r.discarded_bytes);
@@ -142,6 +179,35 @@ impl Options {
     }
 }
 
+fn describe(t: &TableReport) -> String {
+    let logged = if t.logged_rows > 0 { format!(" and {} in the log", t.logged_rows) } else { String::new() };
+    let state = match &t.state {
+        TableState::Intact => "intact".into(),
+        TableState::Damaged(m) => format!("DAMAGED: {m}"),
+        TableState::Unreadable(m) => format!("UNREADABLE, perhaps only for now: {m}"),
+    };
+    format!("{} ({}, {} rows{logged}): {state}", t.table, t.file, t.rows)
+}
+
+/// Fails if anything is damaged or unreadable.
+fn check_data(dir: &str) -> AnyResult<()> {
+    let check = Store::check(dir)?;
+    check.tables.iter().for_each(|t| println!("{}", describe(t)));
+    match &check.log {
+        Ok(r) if r.discarded_bytes > 0 => {
+            println!("log: intact, but opening will remove {} bytes of an unfinished append", r.discarded_bytes);
+        }
+        Ok(_) => println!("log: intact"),
+        Err(e) => println!("log: {e}"),
+    }
+    let bad = check.tables.iter().filter(|t| t.state != TableState::Intact).count();
+    match (check.is_intact(), bad) {
+        (true, _) => Ok(()),
+        (_, 0) => Err("the log is not usable, so the database cannot be opened".into()),
+        (_, n) => Err(format!("{n} of {} tables are not usable", check.tables.len()).into()),
+    }
+}
+
 fn read_csv(path: &str) -> AnyResult<Table> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     Ok(load_csv(&text).map_err(|e| format!("{path}: {e}"))?)
@@ -154,15 +220,16 @@ fn compile(sql: Option<&String>, db: &Database) -> AnyResult<jssdb_sql::Query> {
 fn run_plan(o: &Options, v: &ValidatedPlan, db: &Database) -> AnyResult<QueryResult> {
     let threads = |v: VectorOptions| o.threads.map_or(v, |t| v.with_threads(t));
     let r = match o.backend.as_deref().unwrap_or("vectorized") {
-        "vectorized" => timed(v, db, Backend::Vectorized(threads(VectorOptions::default())), o.time)?,
-        "portable" => timed(v, db, Backend::Vectorized(threads(VectorOptions::portable())), o.time)?,
-        "reference" => timed(v, db, Backend::Reference, o.time)?,
+        "vectorized" => timed(v, db, Backend::Vectorized(threads(VectorOptions::default())), o)?,
+        "portable" => timed(v, db, Backend::Vectorized(threads(VectorOptions::portable())), o)?,
+        "reference" => timed(v, db, Backend::Reference, o)?,
         name @ ("auto" | "jit" | "gpu") => {
             let engine = o.engine(db, name != "jit")?;
+            let cancel = o.cancel();
             let done = match name {
-                "auto" => Some(engine.execute(v, db)?),
-                "jit" => engine.execute_on(BackendKind::Jit, v, db)?,
-                _ => engine.execute_on(BackendKind::Gpu, v, db)?,
+                "auto" => Some(engine.execute_with(v, db, &cancel)?),
+                "jit" => engine.execute_on_with(BackendKind::Jit, v, db, &cancel)?,
+                _ => engine.execute_on_with(BackendKind::Gpu, v, db, &cancel)?,
             };
             let Some((r, t)) = done else {
                 let gpu = if name == "gpu" { format!(" (device: {})", engine.gpu_status()) } else { String::new() };
@@ -178,7 +245,7 @@ fn run_plan(o: &Options, v: &ValidatedPlan, db: &Database) -> AnyResult<QueryRes
         b => return Err(format!("unknown backend '{b}'").into()),
     };
     if o.check {
-        let want = timed(v, db, Backend::Reference, o.time)?;
+        let want = timed(v, db, Backend::Reference, o)?;
         if !r.same_as(&want) {
             return Err("result differs from the reference backend".into());
         }
@@ -188,16 +255,19 @@ fn run_plan(o: &Options, v: &ValidatedPlan, db: &Database) -> AnyResult<QueryRes
 }
 
 fn serve(o: &Options, db: Database) -> AnyResult<()> {
-    let options = jssdb_server::Options::default();
+    let mut options = jssdb_server::Options::default();
+    if o.timeout.is_some() {
+        options.query_timeout = o.limit();
+    }
     let listener = TcpListener::bind(("127.0.0.1", o.port))?;
     let run: jssdb_server::Runner = match o.backend.as_deref().unwrap_or("vectorized") {
         "auto" => {
             let engine = o.engine(&db, true)?;
-            Box::new(move |p, db| engine.execute(p, db).map(|r| r.0))
+            Box::new(move |p, db, cancel| engine.execute_with(p, db, cancel).map(|r| r.0))
         }
         "vectorized" => {
             let v = o.threads.map_or(VectorOptions::default(), |t| VectorOptions::default().with_threads(t));
-            Box::new(move |p, db| execute(p, db, Backend::Vectorized(v), Limits::default()))
+            Box::new(move |p, db, cancel| execute_with(p, db, Backend::Vectorized(v), Limits::default(), cancel))
         }
         b => return Err(format!("serve supports auto and vectorized, not '{b}'").into()),
     };
@@ -224,10 +294,10 @@ fn show(r: &QueryResult) {
     r.rows.iter().for_each(|row| line(row.iter().map(ToString::to_string).collect()));
 }
 
-fn timed(p: &ValidatedPlan, db: &Database, b: Backend, time: bool) -> AnyResult<QueryResult> {
+fn timed(p: &ValidatedPlan, db: &Database, b: Backend, o: &Options) -> AnyResult<QueryResult> {
     let t = Instant::now();
-    let r = execute(p, db, b, Limits::default())?;
-    if time {
+    let r = execute_with(p, db, b, Limits::default(), &o.cancel())?;
+    if o.time {
         eprintln!("{:.3} ms, {} rows", t.elapsed().as_secs_f64() * 1e3, r.rows.len());
     }
     Ok(r)
@@ -324,9 +394,10 @@ fn run(args: Vec<String>) -> AnyResult<()> {
                 one.insert(name, table);
                 one.encode_text();
                 let table = one.remove(name).ok_or("table vanished")?;
+                let damaged = store.damaged().iter().any(|d| d.table == *name);
                 match store.database().table(name) {
-                    Some(_) => store.replace_table(name, table)?,
-                    None => store.create_table(name, table)?,
+                    None if !damaged => store.create_table(name, table)?,
+                    _ => store.replace_table(name, table)?,
                 }
             }
             println!("{name}: {} rows", store.database().table(name).map_or(0, Table::rows));
@@ -335,6 +406,7 @@ fn run(args: Vec<String>) -> AnyResult<()> {
             let o = options(rest)?;
             o.store(false)?.drop_table(o.positional.first().ok_or("missing NAME")?)?;
         }
+        "check" => check_data(options(rest)?.data_dir()?)?,
         "checkpoint" => options(rest)?.store(false)?.checkpoint()?,
         c => return Err(format!("unknown command '{c}'\n\n{USAGE}").into()),
     }

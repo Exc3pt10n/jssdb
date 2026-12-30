@@ -288,6 +288,12 @@ fn large_input_paths_match_reference() {
     plans.push(all().aggregate(vec![("w", to_f64(col(4))), ("b", odd())], every()));
     plans.push(all().aggregate(vec![("i", col(0))], every()));
     plans.push(all().sort(vec![SortKey { column: 4, descending: true, nulls_first: true }]));
+    // Full sorts: by text, above the row count that top-N handles, with few distinct
+    // rows, and as input of another operator.
+    let key = |column, descending| SortKey { column, descending, nulls_first: descending };
+    plans.push(all().sort(vec![key(2, false), key(3, true)]).limit(15_000));
+    plans.push(all().project(vec![("b", odd()), ("n", is_null(col(3)))]).sort(vec![key(0, true)]));
+    plans.push(all().sort(vec![key(3, true)]).limit(70_000).aggregate(vec![("k", col(1))], every()));
     for &op in CmpOp::ALL {
         for c in [-1, 0, 65_535, 65_536, 131_072, ROWS - 1, ROWS] {
             plans.push(all().filter(cmp(op, col(0), int(c))).aggregate(vec![], count()));
@@ -341,5 +347,114 @@ fn large_input_paths_match_reference() {
         let v = validate(p.into_plan(&db), &db).unwrap();
         let got = execute(&v, &db, Backend::Vectorized(VectorOptions::default()), Limits::default()).unwrap();
         assert_eq!(got.rows, vec![vec![Value::Int64(pairs)]]);
+    }
+}
+
+/// Build sides large enough that several workers insert into one index: every kind of
+/// key, dense, sparse and repeated, with and without NULLs, filters and gaps.
+#[test]
+fn large_join_builds_match_reference() {
+    let cases = (env("JSSDB_CASES", 5_000) / 100).max(1);
+    let mut matched = 0;
+    for case in 0..cases {
+        let mut r = Rng(env("JSSDB_SEED", 1) << 40 | 9 << 32 | case);
+        let build = 2_100 + r.below(5_000);
+        // Distinct keys: as many as rows, some more, or fewer, so that keys repeat.
+        let (repeat, step) = (r.pick(&[1, 1, 1, 2, 40]), r.pick(&[1i64, 1, 2, 3, 1 << 40, -1000]));
+        let ty = r.pick(&[DataType::Int64, DataType::Int64, DataType::Float64, DataType::Utf8]);
+        let nulls = [r.pick(&[0, 10]), r.pick(&[0, 10])];
+        let key = |x: usize| {
+            let x = (x / repeat) as i64 * step;
+            match ty {
+                DataType::Float64 if x == 0 => Value::Float64(-0.0),
+                DataType::Float64 if x == step => Value::Float64(f64::NAN),
+                DataType::Float64 => Value::Float64(x as f64 / 4.0),
+                DataType::Utf8 => Value::Utf8(format!("key {x}")),
+                _ => Value::Int64(x),
+            }
+        };
+        let fields = |p: &str| vec![
+            Field::new(format!("{p}k"), ty, true), Field::new(format!("{p}n"), DataType::Int64, false),
+            Field::new(format!("{p}x"), DataType::Float64, true), Field::new(format!("{p}s"), DataType::Utf8, false),
+            Field::new(format!("{p}b"), DataType::Bool, true),
+        ];
+        // Half of the probes find nothing if `spread` is 2.
+        let spread = 1 + r.below(2);
+        let mut side = |p: &str, rows: usize, shuffled: bool| {
+            let rows: Vec<Vec<Value>> = (0..rows).map(|i| {
+                let k = if shuffled { i * 7919 % rows } else { r.below(build * spread) };
+                let null = r.chance(nulls[usize::from(shuffled)]);
+                vec![
+                    if null { Value::Null } else { key(k) }, Value::Int64(i as i64 % 97),
+                    if null { Value::Null } else { Value::Float64(i as f64) },
+                    Value::Utf8(format!("s{}", i % 5)), if i % 3 == 0 { Value::Null } else { Value::Bool(i % 2 == 0) },
+                ]
+            }).collect();
+            Table::from_rows(fields(p), &rows).unwrap()
+        };
+        let mut db = Database::default();
+        db.insert("t", side("t", 300, false));
+        db.insert("u", side("u", build, true));
+        let mut right = scan("u", &[0, 1, 2, 3, 4]);
+        if r.chance(40) { right = right.filter(cmp(CmpOp::Lt, col(1), int(r.pick(&[0, 90])))); }
+        let mut on = vec![(0, 0)];
+        if r.chance(20) { on.push(r.pick(&[(1, 1), (3, 3), (4, 4)])); }
+        let all = scan("t", &[0, 1, 2, 3, 4]).join(right, &on);
+        // Different output columns lead to different layouts of the build side.
+        let columns: &[usize] = r.pick(&[&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..], &[1, 6], &[0, 5], &[3, 2], &[7, 8], &[9, 4]]);
+        let p = all.project(columns.iter().map(|c| (["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"][*c], col(*c))).collect());
+        let coded = encoded(&db);
+        let v = validate(p.into_plan(&db), &db).unwrap();
+        let want = execute(&v, &db, Backend::Reference, Limits::default()).unwrap();
+        matched += usize::from(!want.rows.is_empty());
+        for (threads, batch, db) in [(1, 64, &db), (8, 64, &db), (3, 64, &coded), (1, 2048, &coded)] {
+            let o = VectorOptions::default().with_threads(threads).with_batch(batch);
+            let got = execute(&v, db, Backend::Vectorized(o), Limits::default()).unwrap();
+            assert!(want.same_as(&got), "case {case}, {threads} threads, batch {batch}: {ty:?} x{step} /{repeat}\n{}", print(v.plan()));
+        }
+    }
+    assert!(matched as u64 * 2 > cases);
+}
+
+/// The row limit counts the build side, wherever its rows come from.
+#[test]
+fn build_rows_count_against_the_limit() {
+    let mut r = Rng(5);
+    let mut db = Database::default();
+    for (name, n) in [("t", 10), ("u", 3_000)] {
+        let rows: Vec<_> = (0..n).map(|_| vec![Value::Int64(r.below(5_000) as i64)]).collect();
+        db.insert(name, Table::from_rows(vec![Field::new(name, DataType::Int64, false)], &rows).unwrap());
+    }
+    let every = cmp(CmpOp::Ge, col(0), int(0));
+    for right in [scan("u", &[0]), scan("u", &[0]).filter(every)] {
+        let p = scan("t", &[0]).join(right, &[(0, 0)]).aggregate(vec![], vec![agg("n", AggFunc::Count, None)]);
+        let v = validate(p.into_plan(&db), &db).unwrap();
+        for threads in [1, 4] {
+            let o = Backend::Vectorized(VectorOptions::default().with_batch(64).with_threads(threads));
+            let run = |rows| execute(&v, &db, o, Limits { max_materialized_rows: rows });
+            assert!(run(3_000).is_ok());
+            assert!(matches!(run(2_999), Err(Error::ResourceLimit(_))));
+        }
+    }
+}
+
+/// Many workers insert the same few keys at once; no row may get lost.
+#[test]
+fn contended_join_builds_keep_every_row() {
+    const ROWS: usize = 200_000;
+    let int = |name: &str| vec![Field::new(name, DataType::Int64, false)];
+    // Dense keys, and keys that have to be hashed.
+    for step in [1, 1 << 40] {
+        let rows = |n: usize| (0..n).map(|i| vec![Value::Int64((i % 5) as i64 * step)]).collect::<Vec<_>>();
+        let mut db = Database::default();
+        db.insert("t", Table::from_rows(int("t"), &rows(5)).unwrap());
+        db.insert("u", Table::from_rows(int("u"), &rows(ROWS)).unwrap());
+        let p = scan("t", &[0]).join(scan("u", &[0]), &[(0, 0)]).aggregate(vec![], vec![agg("n", AggFunc::Count, None)]);
+        let v = validate(p.into_plan(&db), &db).unwrap();
+        for _ in 0..5 {
+            let o = VectorOptions::default().with_batch(64).with_threads(8);
+            let got = execute(&v, &db, Backend::Vectorized(o), Limits::default()).unwrap();
+            assert_eq!(got.rows, [[Value::Int64(ROWS as i64)]]);
+        }
     }
 }

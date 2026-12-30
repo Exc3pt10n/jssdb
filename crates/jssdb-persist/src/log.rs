@@ -11,7 +11,7 @@
 
 use crate::dir::{Dir, DirFile};
 use crate::format::{Bytes, corrupt, crc32c};
-use crate::{Error, Result, VERSION, read_existing};
+use crate::{Error, Recovery, Result, VERSION, read_existing};
 use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
 use std::ops::Range;
@@ -67,6 +67,12 @@ pub(crate) struct Scan {
     end: usize,
 }
 
+impl Scan {
+    pub fn recovery(&self) -> Recovery {
+        Recovery { replayed: self.payloads.len(), discarded_bytes: self.discarded, sealed: self.sealed }
+    }
+}
+
 pub(crate) fn scan(log: &[u8], id: u64) -> Result<Scan> {
     let mut b = Bytes(log);
     if b.take(8)? != MAGIC {
@@ -112,19 +118,25 @@ pub(crate) fn read(dir: &dyn Dir, name: &str) -> Result<Vec<u8>> {
 }
 
 impl Log {
-    /// The caller must still sync the directory.
-    pub fn create(dir: &dyn Dir, name: &str, id: u64) -> Result<Log> {
+    /// Start a log with the entries of `kept`. The caller must still sync the
+    /// directory.
+    pub fn create(dir: &dyn Dir, name: &str, id: u64, kept: &[(u64, Vec<u8>)]) -> Result<Log> {
         let salt = RandomState::new().hash_one(id);
         let mut b = MAGIC.to_vec();
         b.extend(VERSION.to_le_bytes());
         b.extend(id.to_le_bytes());
         b.extend(salt.to_le_bytes());
         b.extend(crc32c(&b).to_le_bytes());
-        b.extend(make_head(SEAL, &[], salt, HEADER as u64));
+        for (_, payload) in kept {
+            b.extend(make_head(FRAME, payload, salt, b.len() as u64));
+            b.extend(payload);
+        }
+        let end = b.len() as u64;
+        b.extend(make_head(SEAL, &[], salt, end));
         let mut file = dir.create(name)?;
         file.write_at(0, &b)?;
         file.sync()?;
-        Ok(Log { file, salt, end: HEADER as u64 })
+        Ok(Log { file, salt, end })
     }
 
     /// Continue a scanned log.

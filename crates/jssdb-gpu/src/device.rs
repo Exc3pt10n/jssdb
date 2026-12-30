@@ -4,6 +4,7 @@
 use crate::lower::{Caps, GROUP_ROWS, Part, Program};
 use crate::{DeviceInfo, GpuOptions, Timings};
 use jssdb_storage::{Column, ColumnData};
+use jssdb_types::Cancel;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +26,8 @@ pub enum Fault {
     TooLarge(String),
     OutOfMemory(String),
     Failed(String),
+    /// Not a fault of the device: the caller stopped the query.
+    Stopped(jssdb_types::Error),
 }
 
 type Outcome<T> = std::result::Result<T, Fault>;
@@ -204,15 +207,15 @@ impl Device {
     }
 
     /// The program's totals: counters, then maxima.
-    pub fn run(&self, state: &mut State, p: &Program, t: &mut Timings) -> Outcome<Vec<u64>> {
+    pub fn run(&self, state: &mut State, p: &Program, t: &mut Timings, cancel: &Cancel) -> Outcome<Vec<u64>> {
         // Leftovers of an earlier query must not fail this one.
         let _ = self.reports.check();
-        let mut outcome = self.attempt(state, p, t);
+        let mut outcome = self.attempt(state, p, t, cancel);
         if matches!(outcome, Err(Fault::OutOfMemory(_))) {
             // Other programs may hold what we counted on. Give everything back, retry once.
             state.reset();
             self.wait(None)?;
-            outcome = self.attempt(state, p, t);
+            outcome = self.attempt(state, p, t, cancel);
         }
         if matches!(outcome, Err(Fault::OutOfMemory(_) | Fault::Failed(_))) {
             // Buffers of a failed query may lack their contents.
@@ -284,8 +287,11 @@ impl Device {
         Ok(p)
     }
 
-    fn attempt(&self, state: &mut State, p: &Program, t: &mut Timings) -> Outcome<Vec<u64>> {
+    /// Stopping between chunks leaves the cache intact: it holds only complete ones.
+    fn attempt(&self, state: &mut State, p: &Program, t: &mut Timings, cancel: &Cancel) -> Outcome<Vec<u64>> {
         self.reports.check()?;
+        // This query may have waited for others.
+        cancel.check().map_err(Fault::Stopped)?;
         let mut at = Instant::now();
         let pipeline = self.pipeline(state, &p.source)?;
         t.compile += lap(&mut at);
@@ -318,6 +324,7 @@ impl Device {
 
         let mut submissions = Vec::new();
         for c in 0..chunks {
+            cancel.check().map_err(Fault::Stopped)?;
             let columns = self.make_resident(state, p, c, t)?;
             at = Instant::now();
             let rows = chunk_rows.min(p.rows - c * chunk_rows);

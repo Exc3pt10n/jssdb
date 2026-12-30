@@ -39,9 +39,16 @@ byte is sent. A response without `END` or `ERROR` was cut off.
 | `execution` | Overflow, division by zero or an engine limit | stays open |
 | `limit` | Too many result rows | stays open |
 | `internal` | The query panicked | stays open |
+| `timeout` | The query ran longer than `query_timeout` | stays open |
+| `cancelled` | The client closed its sending side and the query took too long | stays open |
+| `shutdown` | The server stopped the query because it is shutting down | closed |
 | `request` | Bad header, or text that is not UTF-8 | closed after a bad header |
 | `too-large` | Announced size above the limit | closed |
 | `busy` | Too many connections | closed |
+
+**Keep the sending side open until the answer is there.** A client that closes only that side
+cannot be told apart from one that has left, so its query is stopped two seconds after the server
+notices. A shorter query is still answered.
 
 After `busy` the server closes at once, so a client that has already sent data may see a
 reset instead of the message.
@@ -54,20 +61,34 @@ reset instead of the message.
 | `max_connections` | 32 | one thread each |
 | `read_timeout` | 30 s | for a whole request, counted from the last response, so also for idling |
 | `write_timeout` | 30 s | for each write, not for the whole response |
+| `query_timeout` | 5 min | from the complete request to the finished result; `None` for no limit |
 | `max_result_rows` | 1,000,000 | more is an error, never a cut-off result |
 | `limits`, `backend` | engine defaults | |
 
 An announced size never causes an allocation by itself.
 
+`jssdb serve --timeout MS` sets `query_timeout`, and 0 removes it. Five minutes should not get in the
+way of a sensible query, while a join written by mistake does not occupy the machine for hours.
+
+## Stopping a query
+
+A query is stopped by its time limit, by a shutdown, and when its client leaves. For the last, one
+thread peeks at the connections of running queries every 50 ms, without consuming anything. A
+`Runner` given to `serve_with` gets a `Cancel` token and has to check it; one that does not
+cannot be stopped.
+
 ## Shutdown
 
-`shutdown` stops accepting, closes connections that are waiting for a request, lets
-running queries finish and answer, and returns when all are closed.
+`shutdown` stops accepting, closes connections that are waiting for a request, stops running
+queries, whose clients get `ERROR shutdown`, and returns when all are closed. Answers that are
+already being sent are completed.
 
 ## Known limits
 
-- A running query cannot be cancelled, not even by its client disconnecting, and shutdown
-  waits for it.
+- A query stops at its next check, see [execution](execution-engine.md#stopping-a-query).
+- While a further request waits to be read, it hides that the client has closed the connection. The
+  query then runs on until it ends or reaches the time limit.
+- Parsing, planning and sending the answer do not check the time limit.
 - The row limit is checked after execution, and there is no byte limit. Running out
   of memory ends the process for everyone.
 - Every query uses the engine's own worker threads. There is no scheduling between them.

@@ -117,8 +117,9 @@ The cheapest candidate by the cost model is the baseline. The rest is measuremen
 **Budget.** Before exploring, the whole time limit of the run is reserved. The time beyond the
 usual median is then charged, or all of it if the run was stopped. If callers stop runs at
 `time_limit`, total extra time, as measured against that median, never exceeds the budget. If
-they cannot, the runs in flight may overshoot, and then exploration ends. The budget covers the
-learner's lifetime and is not refilled. Runs of an adopted backend that turns slow are not
+they cannot, the runs in flight may overshoot, and then exploration ends. The engine stops them at the
+next check after the limit, and then asks `decide_again` for a choice that is no trial. The budget
+covers the learner's lifetime and is not refilled. Runs of an adopted backend that turns slow are not
 exploration: the guard limits them, the budget does not.
 
 Loaded telemetry never reaches the learner, so it can bias predictions but not the measured

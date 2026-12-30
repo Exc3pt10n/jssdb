@@ -234,6 +234,16 @@ impl Learner {
 
     /// Choose among `candidates`; `None` only if there are none.
     pub fn decide(&mut self, fingerprint: u64, candidates: &[Candidate]) -> Option<Decision> {
+        self.choose(fingerprint, candidates, true)
+    }
+
+    /// The choice without exploring, for a query whose exploring run was stopped.
+    /// The second attempt does not count as another run of the query.
+    pub fn decide_again(&mut self, fingerprint: u64, candidates: &[Candidate]) -> Option<Decision> {
+        self.choose(fingerprint, candidates, false)
+    }
+
+    fn choose(&mut self, fingerprint: u64, candidates: &[Candidate], explore: bool) -> Option<Decision> {
         let total = |c: &Candidate| {
             let t = c.execute + c.one_time;
             if t.is_finite() && c.execute >= 0.0 && c.one_time >= 0.0 { t } else { f64::INFINITY }
@@ -252,7 +262,7 @@ impl Learner {
         let available = c.budget.as_nanos() as f64 - self.spent - self.reserved;
         let q = self.queries.entry(fingerprint).or_default();
         q.last_used = self.clock;
-        q.runs += 1;
+        q.runs += u64::from(explore);
         q.baseline = Some(baseline.backend);
         // Backends no longer on offer, and a baseline that caught up, are no choice.
         let adopted = q.adopted.filter(|a| *a != baseline.backend);
@@ -261,6 +271,9 @@ impl Learner {
             Some(a) => run(a, Choice::Learned, 0.0),
             None => run(baseline.backend, Choice::Baseline, 0.0),
         };
+        if !explore {
+            return usual();
+        }
         let measured = q.arms.get(&baseline.backend).and_then(|a| a.median(c.min_samples));
         if let Some(a) = adopted {
             // Judge the adopted backend against a baseline that is not out of date.

@@ -194,8 +194,10 @@ fn schema_drift_and_limits_are_caught() {
     let mut d = db("a:i64\n1\n2\n");
     let plan = validate(scan("t", &[0]).into_plan(&d), &d).unwrap();
     let small = Limits { max_materialized_rows: 1 };
+    let sorted = validate(scan("t", &[0]).sort(vec![]).into_plan(&d), &d).unwrap();
     for b in backends() {
         assert!(matches!(execute(&plan, &d, b, small), Err(Error::ResourceLimit(_))));
+        assert!(matches!(execute(&sorted, &d, b, small), Err(Error::ResourceLimit(_))));
     }
     d.insert("t", Table::from_rows(vec![Field::new("a", Float64, false)], &[]).unwrap());
     for b in backends() {

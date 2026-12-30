@@ -76,7 +76,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// What opening found in the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Recovery {
-    /// Appends taken from the log.
+    /// Appends found in the log.
     pub replayed: usize,
     /// Bytes of an unfinished append that were removed.
     pub discarded_bytes: u64,
@@ -86,6 +86,43 @@ pub struct Recovery {
     pub sealed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableState {
+    Intact,
+    /// The file is missing or breaks a rule of the format.
+    Damaged(String),
+    /// The system could not read the file. That may pass, so it proves nothing.
+    Unreadable(String),
+}
+
+/// What the manifest, the log and a check of the file say about one table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableReport {
+    pub table: String,
+    pub file: String,
+    /// Rows the file should hold.
+    pub rows: u64,
+    /// Further rows that are in the log.
+    pub logged_rows: u64,
+    pub state: TableState,
+}
+
+/// What `Store::check` found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Check {
+    pub tables: Vec<TableReport>,
+    /// What opening would do with the log. If the log is damaged, `logged_rows`
+    /// is 0 everywhere.
+    pub log: Result<Recovery>,
+}
+
+impl Check {
+    /// Whether `Store::open` would accept these files.
+    pub fn is_intact(&self) -> bool {
+        self.log.is_ok() && self.tables.iter().all(|t| t.state == TableState::Intact)
+    }
+}
+
 /// An open database directory. All tables are held in memory.
 pub struct Store {
     dir: Box<dyn Dir>,
@@ -93,6 +130,11 @@ pub struct Store {
     log: Log,
     /// Tables with rows that are only in the log.
     logged: BTreeSet<String>,
+    /// Tables of the manifest that are not in `db`.
+    damaged: Vec<TableReport>,
+    /// Log entries of damaged tables, with the table's file id. A checkpoint
+    /// copies them, since they may be all that is left of the table.
+    kept: Vec<(u64, Vec<u8>)>,
     db: Database,
     recovery: Recovery,
     failed: bool,
@@ -115,57 +157,163 @@ fn is_ours(name: &str) -> bool {
     name == MANIFEST_TMP || id("table-", ".dat") || id("log-", ".wal")
 }
 
+fn within(file: &str, e: Error) -> Error {
+    match e {
+        Error::Corrupt(m) => Error::Corrupt(format!("{file}: {m}")),
+        Error::Io(m) => Error::Io(format!("{file}: {m}")),
+        e => e,
+    }
+}
+
+/// Whether there is no database yet. Fails if something else is there.
+fn is_new(names: &[String]) -> Result<bool> {
+    if names.iter().any(|n| n == MANIFEST) {
+        return Ok(false);
+    }
+    // A first start that was interrupted leaves only these.
+    let known = [LOCK, MANIFEST_TMP, &log_file(1)];
+    match names.iter().find(|n| !known.contains(&n.as_str())) {
+        Some(n) => format::corrupt(format!("no {MANIFEST}, but the directory contains '{n}'")),
+        None => Ok(true),
+    }
+}
+
+/// Read every table file. The database gets the intact ones. Changes no file.
+fn load_tables(dir: &dyn Dir, manifest: &Manifest) -> Result<(Database, Vec<TableReport>)> {
+    let (mut db, mut reports) = (Database::default(), Vec::new());
+    for (name, entry) in &manifest.tables {
+        let state = match entry.read(dir) {
+            Ok(table) => {
+                db.insert(name, table);
+                TableState::Intact
+            }
+            Err(Error::Corrupt(m)) => TableState::Damaged(m),
+            Err(Error::Io(m)) => TableState::Unreadable(m),
+            Err(e) => return Err(e),
+        };
+        let (table, file) = (name.clone(), table_file(entry.id));
+        reports.push(TableReport { table, file, rows: entry.rows, logged_rows: 0, state });
+    }
+    Ok((db, reports))
+}
+
+struct Replay {
+    bytes: Vec<u8>,
+    scan: log::Scan,
+    logged: BTreeSet<String>,
+    kept: Vec<(u64, Vec<u8>)>,
+}
+
+/// Apply the log to `db`. Entries of tables that are not there are checked as
+/// well, and kept. Changes no file.
+fn load_log(dir: &dyn Dir, manifest: &Manifest, db: &mut Database, reports: &mut [TableReport]) -> Result<Replay> {
+    let bytes = log::read(dir, &log_file(manifest.log))?;
+    let scan = log::scan(&bytes, manifest.log)?;
+    let (mut logged, mut kept) = (BTreeSet::new(), Vec::new());
+    for p in &scan.payloads {
+        let payload = &bytes[p.clone()];
+        let Some((name, id, batch)) = manifest.read_append(payload)? else { continue };
+        if let Some(r) = reports.iter_mut().find(|r| r.table == name) {
+            r.logged_rows = r.logged_rows.saturating_add(batch.rows() as u64);
+        }
+        if let Some(table) = db.table_mut(name) {
+            table.append(&batch).map_err(format::damaged)?;
+            logged.insert(name.into());
+        } else {
+            kept.push((id, payload.to_vec()));
+        }
+    }
+    Ok(Replay { bytes, scan, logged, kept })
+}
+
 impl Store {
     /// Open a database, or start one in a missing or empty directory. Takes an
     /// exclusive lock, reads and checks everything, and finishes recovery.
+    /// Fails, and leaves all files alone, if any table is damaged.
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
         Store::open_in(Box::new(dir::RealDir::open(path.as_ref())?))
     }
 
+    /// Like `open`, but set damaged tables aside instead of failing. They are
+    /// not in `database()`, so the caller must look at `damaged()`. Their names
+    /// stay taken, and their files and logged rows are kept, until
+    /// `replace_table` or `drop_table` names them. A file the system cannot
+    /// read is not proof of damage and still makes this fail, as does damage to
+    /// the manifest or the log.
+    pub fn open_salvage(path: impl AsRef<Path>) -> Result<Store> {
+        Store::open_salvage_in(Box::new(dir::RealDir::open(path.as_ref())?))
+    }
+
+    /// Report the state of every table without changing any file. Fails with
+    /// `Locked` while a store has the directory open.
+    pub fn check(path: impl AsRef<Path>) -> Result<Check> {
+        Store::check_in(&dir::RealDir::open_to_read(path.as_ref())?)
+    }
+
     /// Open on another `Dir`, which must see to locking itself.
     pub fn open_in(dir: Box<dyn Dir>) -> Result<Store> {
+        Store::start(dir, false)
+    }
+
+    /// `open_salvage` on another `Dir`.
+    pub fn open_salvage_in(dir: Box<dyn Dir>) -> Result<Store> {
+        Store::start(dir, true)
+    }
+
+    /// `check` on another `Dir`.
+    pub fn check_in(dir: &dyn Dir) -> Result<Check> {
+        if is_new(&dir.list()?)? {
+            return Ok(Check { tables: vec![], log: Ok(Recovery { sealed: true, ..Recovery::default() }) });
+        }
+        let manifest = Manifest::read(dir).map_err(|e| within(MANIFEST, e))?;
+        let (mut db, mut tables) = load_tables(dir, &manifest)?;
+        let log = load_log(dir, &manifest, &mut db, &mut tables)
+            .map(|r| r.scan.recovery())
+            .map_err(|e| within(&log_file(manifest.log), e));
+        if log.is_err() {
+            tables.iter_mut().for_each(|t| t.logged_rows = 0);
+        }
+        Ok(Check { tables, log })
+    }
+
+    fn start(dir: Box<dyn Dir>, salvage: bool) -> Result<Store> {
         let names = dir.list()?;
-        if !names.iter().any(|n| n == MANIFEST) {
-            // A first start that was interrupted leaves only these.
-            let known = [LOCK, MANIFEST_TMP, &log_file(1)];
-            if let Some(n) = names.iter().find(|n| !known.contains(&n.as_str())) {
-                return format::corrupt(format!("no {MANIFEST}, but the directory contains '{n}'"));
-            }
+        if is_new(&names)? {
             let manifest = Manifest { next_id: 2, log: 1, tables: Default::default() };
-            let log = Log::create(&*dir, &log_file(1), 1)?;
+            let log = Log::create(&*dir, &log_file(1), 1, &[])?;
             dir.sync()?;
             manifest.commit(&*dir)?;
             let recovery = Recovery { sealed: true, ..Recovery::default() };
-            let (db, logged) = (Database::default(), BTreeSet::new());
-            return Ok(Store { dir, manifest, log, logged, db, recovery, failed: false });
+            let (db, logged, damaged, kept) = Default::default();
+            return Ok(Store { dir, manifest, log, logged, damaged, kept, db, recovery, failed: false });
         }
 
-        let within = |file: &str, e: Error| match e {
-            Error::Corrupt(m) => Error::Corrupt(format!("{file}: {m}")),
-            Error::Io(m) => Error::Io(format!("{file}: {m}")),
-            e => e,
-        };
         let manifest = Manifest::read(&*dir).map_err(|e| within(MANIFEST, e))?;
-        let mut db = Database::default();
-        for (name, entry) in &manifest.tables {
-            let table = entry.read(&*dir).map_err(|e| within(&table_file(entry.id), e))?;
-            db.insert(name, table);
+        let (mut db, mut tables) = load_tables(&*dir, &manifest)?;
+        // Everything set aside may later be dropped by name, so it must be
+        // damaged for certain.
+        for t in &tables {
+            if let TableState::Unreadable(m) = &t.state {
+                return Err(Error::Io(format!("{} (table '{}'): {m}", t.file, t.table)));
+            }
+        }
+        let describe = |t: &TableReport| match &t.state {
+            TableState::Damaged(m) => Some(format!("{} (table '{}'): {m}", t.file, t.table)),
+            _ => None,
+        };
+        let damage: Vec<String> = tables.iter().filter_map(describe).collect();
+        if !salvage && !damage.is_empty() {
+            return format::corrupt(damage.join("; "));
         }
         let log_name = log_file(manifest.log);
         let mut replay = || {
-            let bytes = log::read(&*dir, &log_name)?;
-            let scan = log::scan(&bytes, manifest.log)?;
-            let mut logged = BTreeSet::new();
-            for p in &scan.payloads {
-                logged.extend(manifest.replay(&bytes[p.clone()], &mut db)?);
-            }
+            let r = load_log(&*dir, &manifest, &mut db, &mut tables)?;
             // The manifest may have been renamed, but not durably, before a crash.
             dir.sync()?;
-            Ok((Log::resume(&*dir, &log_name, &bytes, &scan)?, scan, logged))
+            Ok((Log::resume(&*dir, &log_name, &r.bytes, &r.scan)?, r))
         };
-        let (log, scan, logged) = replay().map_err(|e| within(&log_name, e))?;
-        let recovery =
-            Recovery { replayed: scan.payloads.len(), discarded_bytes: scan.discarded, sealed: scan.sealed };
+        let (log, Replay { scan, logged, kept, .. }) = replay().map_err(|e| within(&log_name, e))?;
+        // Including the files of damaged tables.
         let mut used: BTreeSet<String> = manifest.tables.values().map(|e| table_file(e.id)).collect();
         used.insert(log_name);
         // Left over from operations that did not finish. If one cannot be
@@ -173,19 +321,26 @@ impl Store {
         for n in names.iter().filter(|n| is_ours(n) && !used.contains(*n)) {
             let _ = dir.remove(n);
         }
-        Ok(Store { dir, manifest, log, logged, db, recovery, failed: false })
+        tables.retain(|t| t.state != TableState::Intact);
+        let recovery = scan.recovery();
+        Ok(Store { dir, manifest, log, logged, damaged: tables, kept, db, recovery, failed: false })
     }
 
-    /// All tables, with every acknowledged operation applied.
+    /// All tables but the damaged ones, with every acknowledged operation applied.
     pub fn database(&self) -> &Database {
         &self.db
+    }
+    /// The tables that `open_salvage` set aside and that still are.
+    pub fn damaged(&self) -> &[TableReport] {
+        &self.damaged
     }
     pub fn recovery(&self) -> Recovery {
         self.recovery
     }
     /// Size of the appends that a checkpoint would fold into table files.
     pub fn log_bytes(&self) -> u64 {
-        self.log.len()
+        // Entries of damaged tables stay in the log.
+        self.log.len() - self.kept.iter().map(|(_, p)| (log::HEAD + p.len()) as u64).sum::<u64>()
     }
 
     /// Run a write. After an error the files may or may not contain it, so no
@@ -201,22 +356,38 @@ impl Store {
         if self.failed {
             return Err(Error::Failed);
         }
-        self.db.table(name).ok_or_else(|| Error::Rejected(format!("no table '{name}'")))
+        self.db.table(name).ok_or_else(|| {
+            Error::Rejected(match self.manifest.tables.contains_key(name) {
+                true => format!("table '{name}' is damaged; it can only be replaced or dropped"),
+                false => format!("no table '{name}'"),
+            })
+        })
+    }
+
+    /// Whether the name is taken, be it by a damaged table.
+    fn exists(&self, name: &str) -> Result<bool> {
+        if self.failed { Err(Error::Failed) } else { Ok(self.manifest.tables.contains_key(name)) }
     }
 
     /// Store a new table in its current physical representation.
     pub fn create_table(&mut self, name: &str, table: Table) -> Result<()> {
-        match self.table(name) {
-            Ok(_) => Err(Error::Rejected(format!("table '{name}' exists"))),
-            Err(Error::Failed) => Err(Error::Failed),
-            Err(_) => self.write(|s| s.put(name, table)),
+        if self.exists(name)? {
+            // Says so if the table is damaged.
+            self.table(name)?;
+            return Err(Error::Rejected(format!("table '{name}' exists")));
         }
+        self.write(|s| s.put(name, table))
     }
 
-    /// Exchange all content of an existing table, including its schema.
+    /// Exchange all content of an existing table, including its schema. For a
+    /// damaged table this deletes its file and its logged rows.
     pub fn replace_table(&mut self, name: &str, table: Table) -> Result<()> {
-        self.table(name)?;
+        self.must_exist(name)?;
         self.write(|s| s.put(name, table))
+    }
+
+    fn must_exist(&self, name: &str) -> Result<()> {
+        if self.exists(name)? { Ok(()) } else { Err(Error::Rejected(format!("no table '{name}'"))) }
     }
 
     fn put(&mut self, name: &str, table: Table) -> Result<()> {
@@ -231,8 +402,9 @@ impl Store {
         Ok(())
     }
 
+    /// Delete a table. For a damaged one that includes its file and its logged rows.
     pub fn drop_table(&mut self, name: &str) -> Result<()> {
-        self.table(name)?;
+        self.must_exist(name)?;
         self.write(|s| {
             let mut next = s.manifest.clone();
             next.tables.remove(name);
@@ -252,6 +424,8 @@ impl Store {
             // Opening removes what stays behind.
             let _ = self.dir.remove(&table_file(e.id));
         }
+        self.kept.retain(|(id, _)| used.contains(id));
+        self.damaged.retain(|d| used.iter().any(|id| table_file(*id) == d.file));
         Ok(())
     }
 
@@ -277,12 +451,13 @@ impl Store {
     }
 
     /// Write tables with logged rows to new files and start an empty log. The
-    /// content does not change. Nothing calls this automatically.
+    /// content does not change. Logged rows of damaged tables move to the new
+    /// log as they are. Nothing calls this automatically.
     pub fn checkpoint(&mut self) -> Result<()> {
         if self.failed {
             return Err(Error::Failed);
         }
-        if self.log.len() == 0 {
+        if self.log_bytes() == 0 {
             return Ok(());
         }
         self.write(|s| {
@@ -294,7 +469,7 @@ impl Store {
             }
             let old_log = std::mem::replace(&mut next.log, next.next_id);
             next.next_id += 1;
-            let log = Log::create(&*s.dir, &log_file(next.log), next.log)?;
+            let log = Log::create(&*s.dir, &log_file(next.log), next.log, &s.kept)?;
             s.dir.sync()?;
             s.install(next)?;
             s.log = log;

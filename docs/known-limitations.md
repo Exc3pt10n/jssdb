@@ -10,15 +10,17 @@
   tables.
 - Crash recovery was tested by simulated failures and killed processes, never by cutting power,
   and only on NTFS.
-- One damaged table file makes the whole database directory unopenable. There is no repair tool.
+- A damaged manifest or log makes the whole database directory unopenable. Damaged table files can
+  be [set aside](storage-design.md#damaged-table-files), but nothing is recovered from them.
 
 **Resources**
 - Row limits exist (50M materialised rows by default), but no byte budget. Running out of
   memory aborts the process.
-- A running query cannot be cancelled. The learner's time limit is therefore not enforced.
+- A cancelled query stops at the next check, not at once: about every 65,536 rows on the CPU, and
+  between chunks on the GPU. Compiling, and a sort in the reference interpreter, run to their end.
 - No admission control: many clients with many threads each slow one another down.
 - Threads are not pinned, and the operating system may put them on slow cores.
-- Join builds and full sorts run on one thread. Full sorts and final results use boxed rows.
+- Top-N sorts and final results use boxed rows. Results without a sort are boxed on one thread.
 - Loading goes through boxed values and is slow. The CLI reads a whole CSV into memory.
 
 **Adaptivity**

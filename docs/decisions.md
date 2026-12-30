@@ -25,6 +25,9 @@ name was already taken by another database.
 and prices are in [jit.md](jit.md) and [gpu.md](gpu.md#why-wgpu). These two are the reason for nearly all
 third-party crates; the core crates have none.
 
+**Damage is an error by default.** Opening fails if any table is damaged, and working with the rest
+must be asked for. A query over a database with a table silently missing is worse than an error.
+
 **Fixed backend by default.** The CLI uses the vectorized backend unless told otherwise. The
 automatic choice needs repeated queries and a calibration to pay off.
 
@@ -79,7 +82,16 @@ a separate term for grouped rows, brought the median error from 3.2 to about 1.4
 
 **Rejected: four interleaved accumulators** for exact sums. No gain; splitting made them obsolete.
 
-**Rejected: storing the join's build side in key order.** 74 to 78 ms, against 71 ms.
+**Kept after all: storing the join's build side in key order.** First rejected with 74 to 78 ms against
+71 ms. It pays if the columns go straight from the table to their final place, with no gathering, no
+index and, if every key of the range occurs, no lookup either. With the parallel build and the new
+probes, the join fell from 72 to 23 ms on one thread and from 20 to 5.4 ms on 16.
+
+**Kept: sorting integer prefixes in buckets.** Full sorts moved boxed rows and merged them on one thread.
+`sort_1pct` fell from 26 to 15 ms on one thread and from 14 to 3.6 ms on 16.
+
+**Kept: probing the hash index in rounds.** Checking one row after the other, with a branch on each
+hit, took about 1.5 times as long on one thread (rough timing).
 
 **Rejected: other batch sizes.** 1024, 2048 and 4096 rows made no difference.
 

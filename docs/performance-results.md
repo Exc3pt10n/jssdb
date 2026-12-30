@@ -4,56 +4,60 @@
 repetitions unless noted. Medians in milliseconds; above 1 in the last column means JSSDB is
 faster. Every result matched DuckDB's. Read the
 [known biases](benchmark-methodology.md#known-biases) first: this is a small query set that
-JSSDB was tuned on. Raw numbers are in `benchmarks/results`.
+JSSDB was tuned on. Raw numbers are in `benchmarks/results`. The comparison with
+DuckDB and the concurrent clients were measured after the January 2027 sprint; the other sections are
+from before it, so their times for `join` and `sort_1pct` are out of date.
 
 ## Against DuckDB: one thread, pinned
 
-`final-1t.json`, vectorized backend.
+`sprint-2027-01-1t.json`, vectorized backend.
 
 | Query | JSSDB | p95 | DuckDB | p95 | DuckDB / JSSDB |
 |---|--:|--:|--:|--:|--:|
-| `sum_int` | 3.35 | 3.68 | 6.44 | 6.66 | 1.92 |
-| `sum_float` | 6.03 | 6.18 | 8.53 | 8.80 | 1.42 |
-| `filter_1pct` | 7.76 | 8.13 | 15.85 | 17.27 | 2.04 |
-| `filter_50pct` | 6.86 | 7.72 | 18.96 | 19.81 | 2.76 |
-| `filter_none_match` | 0.02 | 0.02 | 0.31 | 0.39 | 16.88 |
-| `filter_clustered` | 0.08 | 0.09 | 0.60 | 0.64 | 7.44 |
-| `q6_like` | 23.38 | 24.04 | 39.54 | 44.19 | 1.69 |
-| `group_1000_int` | 33.41 | 34.52 | 40.13 | 42.41 | 1.20 |
-| `group_5_text` | 41.37 | 42.02 | 211 | 223 | 5.09 |
-| `filter_text` | 8.27 | 8.83 | 98.02 | 108 | 11.85 |
-| `group_5_text_int` | 31.28 | 32.04 | 208 | 215 | 6.66 |
-| `group_many` | 155 | 176 | 303 | 345 | 1.95 |
-| `join` | 71.54 | 73.40 | 45.15 | 47.06 | 0.63 |
-| `top_10` | 6.41 | 6.72 | 20.84 | 21.47 | 3.25 |
-| `sort_1pct` | 26.29 | 26.97 | 33.12 | 34.51 | 1.26 |
+| `sum_int` | 4.12 | 4.21 | 6.41 | 6.52 | 1.56 |
+| `sum_float` | 7.00 | 7.19 | 8.39 | 8.48 | 1.20 |
+| `filter_1pct` | 7.71 | 7.86 | 16.31 | 16.56 | 2.12 |
+| `filter_50pct` | 6.79 | 6.91 | 18.15 | 18.48 | 2.67 |
+| `filter_none_match` | 0.02 | 0.02 | 0.27 | 0.30 | 15.23 |
+| `filter_clustered` | 0.08 | 0.11 | 0.54 | 0.57 | 6.57 |
+| `q6_like` | 23.06 | 23.41 | 37.89 | 39.55 | 1.64 |
+| `group_1000_int` | 32.99 | 33.51 | 39.45 | 41.27 | 1.20 |
+| `group_5_text` | 40.33 | 41.12 | 201 | 201 | 4.97 |
+| `filter_text` | 8.19 | 8.76 | 96.43 | 96.89 | 11.78 |
+| `group_5_text_int` | 30.80 | 31.45 | 201 | 201 | 6.52 |
+| `group_many` | 118 | 122 | 286 | 292 | 2.42 |
+| `join` | 23.35 | 25.06 | 43.53 | 44.86 | 1.86 |
+| `top_10` | 6.31 | 6.60 | 20.44 | 20.65 | 3.24 |
+| `sort_1pct` | 14.96 | 15.71 | 30.96 | 31.34 | 2.07 |
 
 ## Against DuckDB: 16 threads on 8 performance cores
 
-`final-parallel.json`, vectorized backend.
+`sprint-2027-01-parallel.json`, vectorized backend.
 
 | Query | JSSDB | p95 | DuckDB | p95 | DuckDB / JSSDB |
 |---|--:|--:|--:|--:|--:|
-| `sum_int` | 1.15 | 1.50 | 1.67 | 1.82 | 1.46 |
-| `sum_float` | 1.56 | 1.73 | 1.65 | 1.84 | 1.06 |
-| `filter_1pct` | 2.71 | 2.86 | 2.54 | 2.78 | 0.94 |
-| `filter_50pct` | 3.02 | 3.27 | 3.07 | 3.28 | 1.02 |
-| `filter_none_match` | 0.03 | 0.03 | 0.30 | 0.33 | 9.19 |
-| `filter_clustered` | 0.09 | 0.13 | 0.59 | 0.61 | 6.65 |
-| `q6_like` | 5.26 | 7.12 | 6.08 | 6.24 | 1.16 |
-| `group_1000_int` | 4.95 | 5.09 | 6.25 | 6.48 | 1.26 |
-| `group_5_text` | 5.17 | 5.30 | 19.11 | 20.56 | 3.69 |
-| `filter_text` | 1.72 | 1.94 | 9.82 | 10.09 | 5.71 |
-| `group_5_text_int` | 4.11 | 4.32 | 19.31 | 20.53 | 4.70 |
-| `group_many` | 30.73 | 34.80 | 42.52 | 43.70 | 1.38 |
-| `join` | 20.12 | 21.08 | 15.79 | 18.65 | 0.79 |
-| `top_10` | 1.58 | 1.97 | 3.38 | 3.57 | 2.14 |
-| `sort_1pct` | 14.04 | 14.63 | 8.33 | 8.75 | 0.59 |
+| `sum_int` | 1.37 | 1.47 | 1.62 | 1.82 | 1.18 |
+| `sum_float` | 1.53 | 1.87 | 1.60 | 1.67 | 1.05 |
+| `filter_1pct` | 1.93 | 2.06 | 2.60 | 2.82 | 1.35 |
+| `filter_50pct` | 1.99 | 2.05 | 3.09 | 3.18 | 1.55 |
+| `filter_none_match` | 0.03 | 0.03 | 0.30 | 0.31 | 9.66 |
+| `filter_clustered` | 0.10 | 0.14 | 0.59 | 0.70 | 5.65 |
+| `q6_like` | 4.58 | 4.72 | 6.00 | 6.14 | 1.31 |
+| `group_1000_int` | 5.02 | 5.18 | 6.27 | 6.50 | 1.25 |
+| `group_5_text` | 5.22 | 5.36 | 19.30 | 20.38 | 3.70 |
+| `filter_text` | 1.65 | 1.84 | 10.04 | 10.37 | 6.08 |
+| `group_5_text_int` | 4.14 | 4.30 | 20.07 | 20.72 | 4.84 |
+| `group_many` | 30.74 | 36.35 | 42.14 | 44.11 | 1.37 |
+| `join` | 5.39 | 5.82 | 17.09 | 18.79 | 3.17 |
+| `top_10` | 1.61 | 1.72 | 3.39 | 3.52 | 2.10 |
+| `sort_1pct` | 3.63 | 3.72 | 8.29 | 8.55 | 2.28 |
 
-- **Behind on both**: `join`. The hash table is built on one thread.
-- **Behind in parallel**: `sort_1pct`, because JSSDB sorts on one thread.
-- **Level in parallel**: `sum_float`, `filter_1pct`, `filter_50pct`. Differences this small
-  changed direction between runs.
+- **No longer behind**: `join` was at 0.63 on one thread and 0.79 on 16, `sort_1pct` at 0.59 on 16, before
+  the join build and the full sort were rewritten. A repeated run gave 1.64 and 2.92 for the join, and
+  2.34 for the sort.
+- **Level in parallel**: `sum_float`, 1.05 and 1.22 in two runs.
+- **Unchanged code moves too**: `filter_1pct` and `filter_50pct` were level with DuckDB in the runs before,
+  although their code hardly changed. Differences of this size depend on the program and the day.
 - **Text** queries win through the dictionary. DuckDB's column is a plain `VARCHAR`. An earlier
   one-thread run with an `ENUM` column took 28 ms for `group_5_text` and 16 ms for
   `filter_text` (`dictionary-experiment.txt`), so like for like JSSDB wins only the filter.
@@ -152,22 +156,22 @@ thread saves more than that.
 
 ## Concurrent clients and row budgets
 
-`final-clients.json`; a mix of all queries.
+`sprint-2027-01-clients.json`; a mix of all queries.
 
 | Clients | Threads each | Queries/s | Median | p95 |
 |--:|--:|--:|--:|--:|
-| 1 | 16 | 153 | 2.3 | 22 |
-| 4 | 16 | 270 | 7.0 | 49 |
-| 4 | 4 | 262 | 6.4 | 55 |
-| 8 | 16 | 253 | 15 | 96 |
-| 8 | 2 | 251 | 11 | 133 |
-| 16 | 16 | 97 | 29 | 1151 |
-| 16 | 1 | 185 | 21 | 596 |
+| 1 | 16 | 209 | 2.2 | 19 |
+| 4 | 16 | 325 | 8.9 | 38 |
+| 4 | 4 | 330 | 6.0 | 58 |
+| 8 | 16 | 287 | 17 | 97 |
+| 8 | 2 | 304 | 12 | 140 |
+| 16 | 16 | 120 | 22 | 945 |
+| 16 | 1 | 218 | 24 | 570 |
 
 Throughput peaks at 4 to 8 clients. With 16, giving each all threads halves it. There is no
 admission control that would prevent this.
 
-`group_many` (2M groups) takes 64 ms with the default budget of 50M rows, 140 ms at 4M, 171 ms at
+`group_many` (2M groups) takes 72 ms with the default budget of 50M rows, 148 ms at 4M, 170 ms at
 2.5M, and is refused at 1M.
 
 ## Persistence
@@ -184,5 +188,5 @@ distinct sketches. The worst case, 488, is a contradiction estimated at half a s
 
 - **A regression from a style fix.** Replacing `chunks_exact(4)` by the suggested `as_chunks`
   made `sum_int` 40% slower. It went unnoticed until the final run and was reverted.
-- **Unexplained spread.** `sum_int` on one thread is usually 3.3 ms, but 4.1 to 5.1 ms in some
-  runs of the same program. Placement in memory is a guess.
+- **Unexplained spread.** `sum_int` on one thread is often 3.3 ms, but 4.0 to 5.1 ms in other runs, also
+  of the same program: the one from before the sprint took 4.0 ms this time, like the new one. Placement in memory is a guess.

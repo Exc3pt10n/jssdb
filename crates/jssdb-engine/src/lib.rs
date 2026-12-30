@@ -7,7 +7,7 @@ mod calibration;
 
 pub use calibration::calibration_run;
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_gpu::{GpuEngine, GpuOutcome};
 use jssdb_jit::{JitEngine, JitOptions, JitOutcome};
 use jssdb_jqir::{Node, Plan, ValidatedPlan, build::scan, print, validate};
@@ -17,7 +17,7 @@ use jssdb_optimizer::{
     Statistics, TelemetryLog, calibrate, estimate, unpruned_features, rewrite,
 };
 use jssdb_storage::{Database, Table};
-use jssdb_types::{Error, Result};
+use jssdb_types::{Cancel, Error, Result};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
@@ -172,6 +172,18 @@ impl Engine {
     }
 
     pub fn execute(&self, plan: &ValidatedPlan, db: &Database) -> Result<(QueryResult, Trace)> {
+        self.execute_with(plan, db, &Cancel::new())
+    }
+
+    /// Like `execute`, but stops with an error soon after `cancel` fires.
+    pub fn execute_with(
+        &self,
+        plan: &ValidatedPlan,
+        db: &Database,
+        cancel: &Cancel,
+    ) -> Result<(QueryResult, Trace)> {
+        cancel.check()?;
+        let mut explored = false;
         let (better, e, on_gpu) = self.prepare(plan, db);
         let split = Split::new(&better, db);
         loop {
@@ -179,11 +191,17 @@ impl Engine {
                 let a = &mut *self.adaptive();
                 let mut candidates = self.candidates(a, &e, &on_gpu, split.is_some());
                 candidates.retain(|c| !a.refused.contains(&(e.fingerprint, c.backend.kind())));
-                a.learner.decide(e.fingerprint, &candidates).expect("one backend runs everything")
+                let choice = match explored {
+                    false => a.learner.decide(e.fingerprint, &candidates),
+                    true => a.learner.decide_again(e.fingerprint, &candidates),
+                };
+                choice.expect("one backend runs everything")
             };
             let (backend, choice) = (decision.backend(), decision.choice());
+            let limit = decision.time_limit();
             let start = Instant::now();
-            let attempt = self.attempt(backend, &better, split.as_ref(), db);
+            let limited = limit.map_or_else(|| cancel.clone(), |l| cancel.with_timeout(l));
+            let attempt = self.attempt(backend, &better, split.as_ref(), db, &limited);
             let elapsed = start.elapsed();
             let a = &mut *self.adaptive();
             match attempt {
@@ -199,11 +217,17 @@ impl Engine {
                     a.learner.observe(decision, Outcome::Discarded { elapsed });
                     remember(&mut a.refused, (e.fingerprint, backend.kind()));
                 }
+                // Both deadlines give the same error. It was the learner's if the
+                // caller's token has not fired.
+                Err(Error::DeadlineExceeded) if limit.is_some() && cancel.check().is_ok() => {
+                    a.learner.observe(decision, Outcome::Aborted { elapsed });
+                    explored = true;
+                }
                 // A wrong estimate may have put the larger join input on the build
                 // side. The plan as written must not fail because of that.
                 Err(Error::ResourceLimit(_)) if print(better.plan()) != print(plan.plan()) => {
                     a.learner.observe(decision, Outcome::Discarded { elapsed });
-                    let result = execute(plan, db, self.vectorized(), self.options.limits)?;
+                    let result = execute_with(plan, db, self.vectorized(), self.options.limits, cancel)?;
                     let execute = start.elapsed();
                     let trace = Trace {
                         backend, choice, estimated_rows: e.rows, one_time: Duration::ZERO, execute,
@@ -226,13 +250,25 @@ impl Engine {
         plan: &ValidatedPlan,
         db: &Database,
     ) -> Result<Option<(QueryResult, Trace)>> {
+        self.execute_on_with(kind, plan, db, &Cancel::new())
+    }
+
+    /// Like `execute_on`, but stops with an error soon after `cancel` fires.
+    pub fn execute_on_with(
+        &self,
+        kind: BackendKind,
+        plan: &ValidatedPlan,
+        db: &Database,
+        cancel: &Cancel,
+    ) -> Result<Option<(QueryResult, Trace)>> {
+        cancel.check()?;
         let (better, e, on_gpu) = self.prepare(plan, db);
         let split = Split::new(&better, db);
         let backend = self.id(kind, &e);
         if kind != BackendKind::Vectorized && split.is_none() {
             return Ok(None);
         }
-        Ok(match self.attempt(backend, &better, split.as_ref(), db)? {
+        Ok(match self.attempt(backend, &better, split.as_ref(), db, cancel)? {
             Attempt::Refused => None,
             Attempt::Done { result, one_time, execute } => {
                 let rows = result.rows.len() as u64;
@@ -300,23 +336,31 @@ impl Engine {
         out
     }
 
-    fn attempt(&self, b: BackendId, plan: &ValidatedPlan, split: Option<&Split>, db: &Database) -> Result<Attempt> {
+    fn attempt(
+        &self,
+        b: BackendId,
+        plan: &ValidatedPlan,
+        split: Option<&Split>,
+        db: &Database,
+        cancel: &Cancel,
+    ) -> Result<Attempt> {
         let start = Instant::now();
         let (result, one_time) = match (b, split) {
             (BackendId::Vectorized { .. }, _) | (_, None) => {
-                (execute(plan, db, self.vectorized(), self.options.limits)?, Duration::ZERO)
+                (execute_with(plan, db, self.vectorized(), self.options.limits, cancel)?, Duration::ZERO)
             }
             (BackendId::Jit { .. }, Some(s)) => {
-                match self.jit.execute(&s.aggregate, db, JitOptions { threads: self.options.threads })? {
-                    JitOutcome::Executed(r, stats) => (self.finish(s, r)?, stats.compile_time),
+                let o = JitOptions { threads: self.options.threads };
+                match self.jit.execute_with(&s.aggregate, db, o, cancel)? {
+                    JitOutcome::Executed(r, stats) => (self.finish(s, r, cancel)?, stats.compile_time),
                     JitOutcome::Unsupported(_) => return Ok(Attempt::Refused),
                 }
             }
             (BackendId::Gpu, Some(s)) => {
                 let Ok(gpu) = &self.gpu else { return Ok(Attempt::Refused) };
-                match gpu.execute(&s.aggregate, db)? {
+                match gpu.execute_with(&s.aggregate, db, cancel)? {
                     GpuOutcome::Done { result, timings: t } => {
-                        (self.finish(s, result)?, t.compile + t.prepare + t.transfer)
+                        (self.finish(s, result, cancel)?, t.compile + t.prepare + t.transfer)
                     }
                     GpuOutcome::Unsupported(_) => return Ok(Attempt::Refused),
                     GpuOutcome::DeviceFailure(_) => {
@@ -330,13 +374,14 @@ impl Engine {
     }
 
     /// Apply the operators above the aggregate to its result.
-    fn finish(&self, split: &Split, r: QueryResult) -> Result<QueryResult> {
+    fn finish(&self, split: &Split, r: QueryResult, cancel: &Cancel) -> Result<QueryResult> {
         self.options.limits.check(r.rows.len())?;
         let Some(above) = &split.above else { return Ok(r) };
         let mut db = Database::default();
         db.insert(INNER, Table::from_rows(r.schema.fields, &r.rows)?);
         let plan = validate(above.clone(), &db)?;
-        execute(&plan, &db, Backend::Vectorized(self.options.vectorized.with_threads(1)), self.options.limits)
+        let alone = Backend::Vectorized(self.options.vectorized.with_threads(1));
+        execute_with(&plan, &db, alone, self.options.limits, cancel)
     }
 }
 
@@ -395,5 +440,113 @@ fn replace_aggregate(n: &Node, with: &Node) -> Node {
         Node::Sort { keys, input } => Node::Sort { keys: keys.clone(), input: inner(input) },
         Node::Limit { count, input } => Node::Limit { count: *count, input: inner(input) },
         _ => with.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jssdb_jqir::{build::*, *};
+    use jssdb_types::{DataType, Field, Value};
+
+    /// What the uncalibrated model prefers for these queries, and what is tried instead.
+    const USUAL: BackendKind = BackendKind::Jit;
+    const TRIED: BackendKind = BackendKind::Vectorized;
+
+    /// An engine that tries the other backend in every run, with a time limit of 50
+    /// times `measured`, the time that the usual one seems to take.
+    fn exploring(measured: Duration, rows: usize, sums: i32) -> (Engine, Database, ValidatedPlan) {
+        let learner = LearnerConfig {
+            explore_every: 1, min_samples: 3, explore_factor: 50.0, block_runs: 1 << 40,
+            budget: Duration::from_secs(1 << 30), ..Default::default()
+        };
+        let engine = Engine::new(EngineOptions { gpu: false, threads: 1, learner, ..Default::default() });
+        let mut db = Database::default();
+        let fields = vec![Field::new("k", DataType::Int64, false), Field::new("x", DataType::Float64, false)];
+        let row = |r: usize| vec![Value::Int64(r as i64 % 7), Value::Float64(r as f64 * 0.1)];
+        db.insert("t", Table::from_rows(fields, &(0..rows).map(row).collect::<Vec<_>>()).unwrap());
+        engine.refresh(&db);
+        let sum = |i: i32| {
+            agg(&format!("s{i}"), AggFunc::Sum, Some(arith(ArithOp::Mul, col(1), float(f64::from(i) + 0.3))))
+        };
+        let n = scan("t", &[0, 1]).aggregate(vec![("k", col(0))], (0..sums).map(sum).collect());
+        let p = validate(n.into_plan(&db), &db).unwrap();
+        let (_, estimate, on_gpu) = engine.prepare(&p, &db);
+        let mut a = engine.adaptive();
+        // Without a one-time cost the limit depends on `measured` alone.
+        a.warm.insert((estimate.fingerprint, BackendKind::Jit));
+        let c = engine.candidates(&a, &estimate, &on_gpu, true);
+        for _ in 0..3 {
+            let d = a.learner.decide(estimate.fingerprint, &c).unwrap();
+            assert_eq!((d.backend().kind(), d.choice()), (USUAL, Choice::Baseline));
+            a.learner.observe(d, Outcome::Finished { one_time: Duration::ZERO, execute: measured });
+        }
+        drop(a);
+        (engine, db, p)
+    }
+
+    #[test]
+    fn a_trial_over_its_time_limit_is_stopped_and_counts_against_the_backend() {
+        // 50 ns are over before the first zone.
+        let (e, db, p) = exploring(Duration::from_nanos(1), 1000, 2);
+        let want = execute_with(&p, &db, Backend::Reference, Limits::default(), &Cancel::new()).unwrap();
+        let mut spent = vec![Duration::ZERO];
+        for _ in 0..10 {
+            let (r, trace) = e.execute(&p, &db).unwrap();
+            assert!(r.same_as(&want));
+            assert_eq!((trace.backend.kind(), trace.choice), (USUAL, Choice::Baseline));
+            spent.push(e.adaptive().learner.spent());
+        }
+        // Three stopped runs are enough to block the backend. Runs that taught nothing
+        // would be repeated, and charged, for ever.
+        assert!(spent[..4].is_sorted_by(|a, b| a < b), "{spent:?}");
+        assert!(spent[3..].iter().all(|s| *s == spent[3]), "{spent:?}");
+    }
+
+    #[test]
+    fn a_token_of_the_caller_ends_a_trial_with_an_error_and_teaches_nothing() {
+        // The learner would allow the trial 50 hours, and it takes about a second.
+        let (e, db, p) = exploring(Duration::from_secs(3600), 1 << 20, 60);
+        let start = Instant::now();
+        assert!(e.execute_on(TRIED, &p, &db).unwrap().is_some());
+        let full = start.elapsed();
+        let version = e.adaptive().learner.version();
+        let records = e.save_telemetry();
+        for i in 0..6 {
+            let cancel = Cancel::new();
+            let (limited, want) = match i % 2 {
+                0 => (cancel.with_timeout(full / 10), Error::DeadlineExceeded),
+                _ => (cancel.clone(), Error::Cancelled),
+            };
+            let before = e.adaptive().learner.spent();
+            let r = std::thread::scope(|s| {
+                s.spawn(|| {
+                    if i % 2 == 1 {
+                        std::thread::sleep(full / 10);
+                        cancel.cancel();
+                    }
+                });
+                e.execute_with(&p, &db, &limited)
+            });
+            assert_eq!(r.err(), Some(want));
+            // Only trials are charged, so this was one, and the backend is not judged
+            // after more than the three runs that would do it.
+            assert!(e.adaptive().learner.spent() > before, "run {i} was no trial");
+        }
+        assert_eq!(e.adaptive().learner.version(), version);
+        assert_eq!(e.save_telemetry(), records);
+        let (_, trace) = e.execute(&p, &db).unwrap();
+        assert_eq!((trace.backend.kind(), trace.choice), (TRIED, Choice::Explore));
+    }
+
+    #[test]
+    fn a_token_that_has_fired_never_reaches_the_learner() {
+        let (e, db, p) = exploring(Duration::from_secs(3600), 1000, 2);
+        let cancel = Cancel::new();
+        cancel.cancel();
+        assert_eq!(e.execute_with(&p, &db, &cancel).err(), Some(Error::Cancelled));
+        assert_eq!(e.execute_on_with(BackendKind::Jit, &p, &db, &cancel).err(), Some(Error::Cancelled));
+        assert_eq!(e.adaptive().learner.spent(), Duration::ZERO);
+        assert!(e.execute(&p, &db).is_ok());
     }
 }

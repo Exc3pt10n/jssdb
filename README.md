@@ -24,8 +24,8 @@ data you cannot lose. See [known limitations](docs/known-limitations.md).
 
 ## How fast
 
-On 10M rows and 15 queries it was tuned on, JSSDB is faster than DuckDB 2.0.1 in 14 on one thread. On 16
-threads it is clearly ahead in 10, about level in 3, and behind in 2: a join and a full sort. DuckDB does far
+On 10M rows and 15 queries it was tuned on, JSSDB is faster than DuckDB 2.0.1 in all on one thread. On 16
+threads it is ahead in 14 and level in one, an exact float sum. DuckDB does far
 more than JSSDB. Read the [results](docs/performance-results.md) with their
 [biases](docs/benchmark-methodology.md#known-biases).
 
@@ -43,8 +43,11 @@ cargo run --release --bin jssdb -- sql "SELECT count(*) FROM orders" --data mydb
 cargo run --release --bin jssdb -- run examples/revenue.jqir --table orders=examples/orders.csv --check
 ```
 
-`jssdb` without arguments lists all commands. `--backend auto` pays off only for repeated queries in
-one process, so mainly with `serve`; run `jssdb calibrate FILE` first and pass `--telemetry FILE`.
+`jssdb check --data DIR` reports damaged tables without changing anything, and `--salvage` lets other
+commands work with the intact ones. `jssdb` without arguments lists all commands.
+
+`--backend auto` pays off only for repeated queries in one process, so mainly with `serve`; run
+`jssdb calibrate FILE` first and pass `--telemetry FILE`.
 
 `cargo test --workspace` runs every test. `JSSDB_SEED` and `JSSDB_CASES` steer the
 random-plan tests, and `JSSDB_DUCKDB=PATH` adds a comparison of SQL results with DuckDB.

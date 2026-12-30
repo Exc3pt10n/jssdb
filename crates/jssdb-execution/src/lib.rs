@@ -12,7 +12,7 @@ pub use workers::spread;
 
 use jssdb_jqir::ValidatedPlan;
 use jssdb_storage::Database;
-use jssdb_types::{Error, Result, Schema, Value};
+use jssdb_types::{Cancel, Error, Result, Schema, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -83,10 +83,23 @@ pub fn execute(
     backend: Backend,
     limits: Limits,
 ) -> Result<QueryResult> {
+    execute_with(plan, db, backend, limits, &Cancel::new())
+}
+
+/// Like `execute`, but stops with an error soon after `cancel` fires. A query that
+/// finishes first returns its result.
+pub fn execute_with(
+    plan: &ValidatedPlan,
+    db: &Database,
+    backend: Backend,
+    limits: Limits,
+    cancel: &Cancel,
+) -> Result<QueryResult> {
+    cancel.check()?;
     plan.check_dependencies(db)?;
     let rows = match backend {
-        Backend::Reference => reference::run(plan.root(), db, limits)?,
-        Backend::Vectorized(o) => vectorized::run(plan, db, limits, o)?,
+        Backend::Reference => reference::run(plan.root(), db, limits, cancel)?,
+        Backend::Vectorized(o) => vectorized::run(plan, db, limits, o, cancel)?,
     };
     use jssdb_jqir::Node;
     let ordered = matches!(plan.root(), Node::Sort { .. } | Node::Limit { .. });
