@@ -77,7 +77,7 @@ pub enum Expr {
 macro_rules! named_enum {
     ($(#[$m:meta])* $name:ident { $($v:ident = $s:literal),+ $(,)? }) => {
         $(#[$m])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum $name { $($v),+ }
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$v),+];
