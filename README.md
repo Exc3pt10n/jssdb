@@ -60,8 +60,9 @@ random-plan tests, and `JSSDB_DUCKDB=PATH` adds a comparison of SQL results with
 Every pull request and every push to `main` is built, linted with Clippy and tested on Linux and
 Windows, including the comparison with DuckDB. The checks do not cover:
 
-- **The GPU backend.** The runners have no GPU, so its tests skip themselves and pass. Run
-  `cargo test -p jssdb-gpu -- --nocapture` on a machine with one; `SKIPPED` shows that none was found.
+- **The GPU backend on a real GPU.** On Linux its tests run on Mesa's software renderer, which shows
+  wrong results but no faults of a GPU's driver and nothing about speed. On Windows they skip themselves. Run
+  `cargo test -p jssdb-gpu -- --nocapture` on a machine with a GPU; `SKIPPED` shows that none was found.
 - **Speed.** Nothing is benchmarked. Four tests of how quickly a query stops are run, but their
   failure does not fail the checks, because shared runners are too uneven.
 - **Release builds** and formatting.

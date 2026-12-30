@@ -11,6 +11,8 @@ pub const SMALL: GpuOptions = GpuOptions { memory_budget: 256 << 20, chunk_rows:
 pub fn engine(o: GpuOptions) -> Option<GpuEngine> {
     match GpuEngine::with_options(o) {
         Ok(e) => Some(e),
+        // Whoever asks for a stand-in wants these tests to run.
+        Err(e) if std::env::var_os("JSSDB_SOFTWARE_GPU").is_some() => panic!("no GPU, not even a software renderer: {e}"),
         Err(e) => {
             println!("SKIPPED: GPU {e}");
             None

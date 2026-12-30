@@ -110,6 +110,10 @@ exclude the compilation of the shader, which is printed separately.
 Discrete GPUs are preferred over integrated and virtual ones. Software renderers and devices
 of unknown kind are rejected, as are devices without 64-bit integers and 64-bit atomics.
 
+With `JSSDB_SOFTWARE_GPU=1` a software renderer is accepted if there is nothing better. It is for
+tests on machines without a GPU, such as Mesa's `llvmpipe` in the automatic checks, and much slower
+than the CPU backends. The tests of this crate then fail, instead of skipping themselves, if there is no device.
+
 ## Why wgpu
 
 The alternatives were `ash` with `naga` as shader compiler, and hand-assembled SPIR-V. What
