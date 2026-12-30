@@ -1,4 +1,4 @@
-//! Measure loading a Parquet file: `cargo run --release -p jssdb-parquet --example measure -- FILE.parquet [RUNS]`
+//! Measure loading a Parquet file: `cargo run --release -p jssdb-parquet --example measure_parquet -- FILE.parquet [RUNS]`
 
 use jssdb_parquet::{Options, read_parquet_with};
 use std::fs::File;

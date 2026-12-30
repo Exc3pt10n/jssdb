@@ -67,7 +67,7 @@ a damaged value can go unnoticed.
 
 Loading 5M rows with six columns, two of them text, took 0.38 s from an 87 MB Parquet file and 0.46 s from the same data as 348 MB of CSV,
 on a cloud machine with 4 cores, best of three and two runs. DuckDB 2.0.1 loaded the Parquet file in 0.19 s, in one run.
-`cargo run --release -p jssdb-parquet --example measure -- FILE.parquet` repeats this.
+`cargo run --release -p jssdb-parquet --example measure_parquet -- FILE.parquet` repeats this.
 
 ## Appending rows
 
