@@ -5,11 +5,12 @@ use jssdb_engine::{Engine, EngineOptions, calibration_run};
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
-use jssdb_persist::{Store, TableReport, TableState};
+use jssdb_persist::{Store, TableReport, TableState, count};
 use jssdb_storage::{Database, Table, load_csv};
 use jssdb_types::Cancel;
 use std::io::Write;
 use std::net::TcpListener;
+use std::ops::Range;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,10 +35,15 @@ jssdb - JSSDB command line
   jssdb drop     NAME --data DIR            delete a stored table
   jssdb checkpoint --data DIR               fold the log into table files
   jssdb check    --data DIR                 report the state of every table, change nothing
+  jssdb recover  NAME --data DIR [--without COLUMN]... [--into NEW | --replace]
+                                            show which rows of a damaged table are intact;
+                                            --into stores them as another table and keeps the
+                                            damaged one, --replace gives up everything else;
+                                            --without leaves out a column, to save more rows
 
 TABLES: --table NAME=FILE.csv (repeatable) or --data DIR, a database directory
         --salvage with --data: work with the intact tables although others are damaged;
-        a damaged one is kept until 'drop' or 'import' names it
+        a damaged one is kept until 'drop', 'import' or 'recover --replace' names it
 RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectorized)
         --threads N   --time   --check (compare with the reference backend)
         --telemetry FILE (calibrates auto)
@@ -68,6 +74,9 @@ struct Options {
     time: bool,
     data: Option<String>,
     salvage: bool,
+    without: Vec<String>,
+    into: Option<String>,
+    replace: bool,
     telemetry: Option<String>,
     port: u16,
     rows: Option<usize>,
@@ -98,6 +107,9 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--running" => o.running = Some(value()?.parse()?),
             "--check" => o.check = true,
             "--salvage" => o.salvage = true,
+            "--without" => o.without.push(value()?.clone()),
+            "--into" => o.into = Some(value()?.clone()),
+            "--replace" => o.replace = true,
             "--time" => o.time = true,
             f if f.starts_with("--") => return Err(format!("unknown option {f}").into()),
             _ => o.positional.push(a.clone()),
@@ -160,7 +172,8 @@ impl Options {
             true => Store::open_salvage(dir)?,
             false => Store::open(dir).map_err(|e| match e {
                 jssdb_persist::Error::Corrupt(_) => {
-                    format!("{e}\n'jssdb check --data DIR' shows what is affected, --salvage opens the intact tables")
+                    format!("{e}\n'jssdb check --data DIR' shows what is affected, --salvage opens the intact tables, \
+                         'jssdb recover NAME --data DIR' shows what is left of a damaged one")
                 }
                 e => e.to_string(),
             })?,
@@ -217,6 +230,51 @@ fn check_data(dir: &str) -> AnyResult<()> {
         (_, 0) => Err("the log is not usable, so the database cannot be opened".into()),
         (_, n) => Err(format!("{n} of {} tables are not usable", check.tables.len()).into()),
     }
+}
+
+/// Row ranges for people, counted from 1.
+fn row_list(ranges: &[Range<u64>]) -> String {
+    let show = |r: &Range<u64>| match r.end - r.start {
+        1 => r.end.to_string(),
+        _ => format!("{}-{}", r.start + 1, r.end),
+    };
+    let more = if ranges.len() > 5 { format!(" and {} more ranges", ranges.len() - 5) } else { String::new() };
+    format!("{}{more}", ranges.iter().take(5).map(show).collect::<Vec<_>>().join(", "))
+}
+
+/// Show what is left of a damaged table and, if asked, store it.
+fn recover(mut o: Options) -> AnyResult<()> {
+    let [name] = &o.positional[..] else { return Err("expected NAME".into()) };
+    if o.into.is_some() && o.replace {
+        return Err("use either --into or --replace".into());
+    }
+    o.salvage = true;
+    let mut store = o.store(false)?;
+    let found = store.recover_table(name, &o.without.iter().map(String::as_str).collect::<Vec<_>>())?;
+    for (f, lost) in &found.columns {
+        let left_out = if o.without.contains(&f.name) { " (left out)" } else { "" };
+        match lost.is_empty() {
+            true => println!("  {}:{}{left_out} intact", f.name, f.ty),
+            false => println!("  {}:{}{left_out} lost in {} rows: {}", f.name, f.ty, count(lost), row_list(lost)),
+        }
+    }
+    let (kept, lost) = (found.table.rows(), found.lost_rows());
+    println!("{name}: {kept} rows can be recovered, {lost} are lost");
+    let target = match (&o.into, o.replace) {
+        (Some(new), _) => new,
+        (None, true) => name,
+        (None, false) => return Ok(()),
+    };
+    if kept == 0 && lost > 0 {
+        return Err("nothing was stored, since no row is intact; --without COLUMN may help".into());
+    }
+    if o.replace {
+        store.replace_table(target, found.table)?;
+    } else {
+        store.create_table(target, found.table)?;
+    }
+    println!("{target}: {kept} rows stored");
+    Ok(())
 }
 
 fn read_csv(path: &str) -> AnyResult<Table> {
@@ -423,6 +481,7 @@ fn run(args: Vec<String>) -> AnyResult<()> {
             o.store(false)?.drop_table(o.positional.first().ok_or("missing NAME")?)?;
         }
         "check" => check_data(options(rest)?.data_dir()?)?,
+        "recover" => recover(options(rest)?)?,
         "checkpoint" => options(rest)?.store(false)?.checkpoint()?,
         c => return Err(format!("unknown command '{c}'\n\n{USAGE}").into()),
     }

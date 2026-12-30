@@ -39,6 +39,10 @@ is reading the input once more for each count that has other aggregates beside i
 **Damage is an error by default.** Opening fails if any table is damaged, and working with the rest
 must be asked for. A query over a database with a table silently missing is worse than an error.
 
+**Recovering keeps only complete rows.** Filling lost values with NULL would save more, but a NULL that
+means "lost" cannot be told from a real one afterwards. Whoever wants the rows without a broken
+column has to leave that column out by name.
+
 **Fixed backend by default.** The CLI uses the vectorized backend unless told otherwise. The
 automatic choice needs repeated queries and a calibration to pay off.
 

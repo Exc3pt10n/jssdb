@@ -15,7 +15,7 @@
 
 The [sprint of January 2027](sprints/2027-01.md) brought parallel joins and sorts, cancellation and opening
 databases with damaged tables. Since then the server limits how many queries run at once, and each query
-has a memory limit in bytes.
+has a memory limit in bytes, and the intact rows of a damaged table can be recovered.
 
 ## Next, by measured need
 
