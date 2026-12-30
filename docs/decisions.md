@@ -31,7 +31,7 @@ slower. It brings four more crates, all widely used.
 
 **`parquet` for Parquet files.** The format has many encodings and two page versions, and writers differ, so a decoder
 of our own would be long and would fail on files nobody here has seen. The crate is the official one of Apache Arrow. It is used
-without Arrow, which leaves about 35 more crates and 14 s of building on 4 cores, under Apache-2.0, MIT and BSD licenses. One of them
+without Arrow, which leaves about 30 more crates and 14 s of building on 4 cores, under Apache-2.0, MIT and BSD licenses. One of them
 compiles the C code of Zstandard. The crate panics on some damaged files, which is caught. All of it is
 in `jssdb-parquet`, on which only the command line depends.
 
