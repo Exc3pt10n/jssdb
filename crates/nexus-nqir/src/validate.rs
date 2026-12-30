@@ -1,0 +1,243 @@
+use crate::*;
+use nexus_types::{Error, Field, Result};
+
+/// A plan that passed validation. The only way to build one is `validate`, and
+/// executors accept nothing else, so no component can bypass the checks.
+#[derive(Clone, Debug)]
+pub struct ValidatedPlan {
+    plan: Plan,
+    schema: Schema,
+}
+
+impl ValidatedPlan {
+    pub fn root(&self) -> &Node {
+        &self.plan.root
+    }
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+    pub fn output_schema(&self) -> &Schema {
+        &self.schema
+    }
+    /// Re-check schema dependencies: the catalog may have changed since.
+    pub fn check_dependencies(&self, catalog: &dyn Catalog) -> Result<()> {
+        check_tables(&self.plan, catalog)
+    }
+}
+
+fn bad<T>(m: impl Into<String>) -> Result<T> {
+    Err(Error::Validation(m.into()))
+}
+
+fn check_tables(plan: &Plan, catalog: &dyn Catalog) -> Result<()> {
+    for (name, fp) in &plan.tables {
+        let Some(s) = catalog.table_schema(name) else {
+            return bad(format!("unknown table '{name}'"));
+        };
+        if s.fingerprint() != *fp {
+            return bad(format!(
+                "schema of '{name}' changed: plan expects {fp:016x}, table has {:016x}",
+                s.fingerprint()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate(plan: Plan, catalog: &dyn Catalog) -> Result<ValidatedPlan> {
+    check_tables(&plan, catalog)?;
+    let mut v = Checker { catalog, tables: &plan.tables, count: 0 };
+    let schema = v.node(&plan.root, 0)?;
+    Ok(ValidatedPlan { schema, plan })
+}
+
+struct Checker<'a> {
+    catalog: &'a dyn Catalog,
+    tables: &'a [(String, u64)],
+    count: usize,
+}
+
+impl Checker<'_> {
+    fn enter(&mut self, depth: usize) -> Result<()> {
+        self.count += 1;
+        if depth > MAX_DEPTH {
+            return bad(format!("plan deeper than {MAX_DEPTH}"));
+        }
+        if self.count > MAX_NODES {
+            return bad(format!("plan has more than {MAX_NODES} nodes"));
+        }
+        Ok(())
+    }
+
+    fn named(&mut self, es: &[(String, Expr)], input: &Schema) -> Result<Vec<Field>> {
+        es.iter()
+            .map(|(n, e)| {
+                let (ty, nullable) = self.expr(e, input, 0)?;
+                Ok(Field::new(n.clone(), ty, nullable))
+            })
+            .collect()
+    }
+
+    fn node(&mut self, n: &Node, depth: usize) -> Result<Schema> {
+        self.enter(depth)?;
+        let schema = match n {
+            Node::Scan { table, columns } => {
+                if !self.tables.iter().any(|(t, _)| t == table) {
+                    return bad(format!("table '{table}' is not a declared dependency"));
+                }
+                let Some(s) = self.catalog.table_schema(table) else {
+                    return bad(format!("unknown table '{table}'"));
+                };
+                let mut fields = Vec::with_capacity(columns.len());
+                for c in columns {
+                    match s.fields.get(*c) {
+                        Some(f) => fields.push(f.clone()),
+                        None => return bad(format!("table '{table}' has no column {c}")),
+                    }
+                }
+                Schema::new(fields)
+            }
+            Node::Filter { predicate, input } => {
+                let s = self.node(input, depth + 1)?;
+                let (ty, _) = self.expr(predicate, &s, 0)?;
+                if ty != DataType::Bool {
+                    return bad(format!("filter predicate has type {ty}, expected bool"));
+                }
+                s
+            }
+            Node::Project { exprs, input } => {
+                let s = self.node(input, depth + 1)?;
+                Schema::new(self.named(exprs, &s)?)
+            }
+            Node::Aggregate { keys, aggs, input } => {
+                let s = self.node(input, depth + 1)?;
+                if aggs.is_empty() && keys.is_empty() {
+                    return bad("aggregate needs at least one key or aggregate");
+                }
+                let mut fields = self.named(keys, &s)?;
+                for a in aggs {
+                    let (ty, nullable) = match (&a.arg, a.func) {
+                        (None, AggFunc::Count) => (DataType::Int64, false),
+                        (None, f) => return bad(format!("{} needs an argument", f.name())),
+                        (Some(e), f) => {
+                            let (ty, nullable) = self.expr(e, &s, 0)?;
+                            // A global aggregate over no rows yields NULL.
+                            let nullable = nullable || keys.is_empty();
+                            match (f, ty) {
+                                (AggFunc::Count, _) => (DataType::Int64, false),
+                                (AggFunc::Sum, DataType::Bool | DataType::Utf8) => {
+                                    return bad(format!("cannot sum {ty}"));
+                                }
+                                _ => (ty, nullable),
+                            }
+                        }
+                    };
+                    fields.push(Field::new(a.name.clone(), ty, nullable));
+                }
+                Schema::new(fields)
+            }
+            Node::Join { on, left, right } => {
+                let (l, r) = (self.node(left, depth + 1)?, self.node(right, depth + 1)?);
+                if on.is_empty() {
+                    return bad("join needs at least one key pair");
+                }
+                for (a, b) in on {
+                    match (l.fields.get(*a), r.fields.get(*b)) {
+                        (Some(x), Some(y)) if x.ty == y.ty => {}
+                        (Some(x), Some(y)) => {
+                            return bad(format!("cannot join {} with {}", x.ty, y.ty));
+                        }
+                        _ => return bad(format!("join key ({a} {b}) out of range")),
+                    }
+                }
+                Schema::new(l.fields.into_iter().chain(r.fields).collect())
+            }
+            Node::Sort { keys, input } => {
+                let s = self.node(input, depth + 1)?;
+                if let Some(k) = keys.iter().find(|k| k.column >= s.fields.len()) {
+                    return bad(format!("sort key {} out of range", k.column));
+                }
+                s
+            }
+            Node::Limit { input, .. } => {
+                if !matches!(**input, Node::Sort { .. }) {
+                    return bad("limit must sit directly above sort: rows are otherwise unordered");
+                }
+                self.node(input, depth + 1)?
+            }
+        };
+        if schema.fields.is_empty() {
+            return bad("a relation needs at least one column");
+        }
+        for (i, f) in schema.fields.iter().enumerate() {
+            let repeated = schema.fields[..i].iter().any(|g| g.name == f.name);
+            if repeated {
+                return bad(format!("duplicate column name '{}'", f.name));
+            }
+        }
+        Ok(schema)
+    }
+
+    fn expr(&mut self, e: &Expr, input: &Schema, depth: usize) -> Result<(DataType, bool)> {
+        self.enter(depth)?;
+        let mut sub = |e: &Expr| self.expr(e, input, depth + 1);
+        Ok(match e {
+            Expr::Column(i) => match input.fields.get(*i) {
+                Some(f) => (f.ty, f.nullable),
+                None => return bad(format!("column ${i} out of range")),
+            },
+            Expr::Literal(ty, v) => match v.data_type() {
+                None => (*ty, true),
+                Some(t) if t == *ty => (*ty, false),
+                Some(t) => return bad(format!("literal of type {t} declared as {ty}")),
+            },
+            Expr::Arith(op, a, b) => {
+                let ((ta, na), (tb, nb)) = (sub(a)?, sub(b)?);
+                if ta != tb || !matches!(ta, DataType::Int64 | DataType::Float64) {
+                    return bad(format!("cannot {} {ta} and {tb}", op.name()));
+                }
+                (ta, na || nb)
+            }
+            Expr::Compare(op, a, b) => {
+                let ((ta, na), (tb, nb)) = (sub(a)?, sub(b)?);
+                if ta != tb {
+                    return bad(format!("cannot compare ({}) {ta} with {tb}", op.name()));
+                }
+                (DataType::Bool, na || nb)
+            }
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                let ((ta, na), (tb, nb)) = (sub(a)?, sub(b)?);
+                if ta != DataType::Bool || tb != DataType::Bool {
+                    return bad(format!("and/or need bool operands, found {ta} and {tb}"));
+                }
+                (DataType::Bool, na || nb)
+            }
+            Expr::Not(a) => match sub(a)? {
+                (DataType::Bool, n) => (DataType::Bool, n),
+                (t, _) => return bad(format!("not needs bool, found {t}")),
+            },
+            Expr::IsNull(a) => {
+                sub(a)?;
+                (DataType::Bool, false)
+            }
+            Expr::ToF64(a) => match sub(a)? {
+                (DataType::Int64, n) => (DataType::Float64, n),
+                (t, _) => return bad(format!("to-f64 needs i64, found {t}")),
+            },
+        })
+    }
+}
+
+/// Type and nullability of an expression over `input`.
+pub fn expr_field(e: &Expr, input: &Schema) -> Result<(DataType, bool)> {
+    struct Empty;
+    impl Catalog for Empty {
+        fn table_schema(&self, _: &str) -> Option<&Schema> { None }
+    }
+    Checker { catalog: &Empty, tables: &[], count: 0 }.expr(e, input, 0)
+}
+
+/// Output schema of a sub-plan of an already validated plan.
+pub fn node_schema(n: &Node, plan: &ValidatedPlan, catalog: &dyn Catalog) -> Result<Schema> {
+    Checker { catalog, tables: &plan.plan.tables, count: 0 }.node(n, 0)
+}

@@ -1,0 +1,292 @@
+//! Compact binary NQIR: magic, version, then a pre-order walk. Integers are
+//! LEB128 (signed ones zigzag-encoded) and strings are length-prefixed.
+
+use crate::*;
+use nexus_types::{Error, Result};
+
+const MAGIC: &[u8; 4] = b"NQIR";
+
+fn err<T>(m: &str) -> Result<T> {
+    Err(Error::Parse(m.into()))
+}
+
+pub fn encode(plan: &Plan) -> Vec<u8> {
+    let mut w = Writer(MAGIC.to_vec());
+    w.uint(u64::from(NQIR_VERSION));
+    w.uint(plan.tables.len() as u64);
+    for (n, fp) in &plan.tables {
+        w.text(n);
+        w.0.extend(fp.to_le_bytes());
+    }
+    w.node(&plan.root);
+    w.0
+}
+
+/// Decode untrusted bytes. The plan still has to pass `validate`.
+pub fn decode(bytes: &[u8]) -> Result<Plan> {
+    if bytes.len() > MAX_TEXT_BYTES {
+        return err("input too large");
+    }
+    let Some(rest) = bytes.strip_prefix(MAGIC) else { return err("not binary NQIR") };
+    let mut r = Reader { b: rest };
+    if r.uint()? != u64::from(NQIR_VERSION) {
+        return err("unsupported NQIR version");
+    }
+    let tables = r.many(|r| Ok((r.text()?, u64::from_le_bytes(r.array()?))))?;
+    let root = r.node(0)?;
+    if !r.b.is_empty() {
+        return err("trailing bytes after plan");
+    }
+    Ok(Plan { tables, root })
+}
+
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn uint(&mut self, mut v: u64) {
+        while v >= 0x80 {
+            self.0.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        self.0.push(v as u8);
+    }
+    fn text(&mut self, s: &str) {
+        self.uint(s.len() as u64);
+        self.0.extend(s.as_bytes());
+    }
+    fn named(&mut self, es: &[(String, Expr)]) {
+        self.uint(es.len() as u64);
+        for (n, e) in es {
+            self.text(n);
+            self.expr(e);
+        }
+    }
+    fn node(&mut self, n: &Node) {
+        match n {
+            Node::Scan { table, columns } => {
+                self.0.push(0);
+                self.text(table);
+                self.uint(columns.len() as u64);
+                columns.iter().for_each(|c| self.uint(*c as u64));
+            }
+            Node::Filter { predicate, input } => {
+                self.0.push(1);
+                self.expr(predicate);
+                self.node(input);
+            }
+            Node::Project { exprs, input } => {
+                self.0.push(2);
+                self.named(exprs);
+                self.node(input);
+            }
+            Node::Aggregate { keys, aggs, input } => {
+                self.0.push(3);
+                self.named(keys);
+                self.uint(aggs.len() as u64);
+                for a in aggs {
+                    self.text(&a.name);
+                    self.0.extend([a.func as u8, u8::from(a.arg.is_some())]);
+                    if let Some(e) = &a.arg {
+                        self.expr(e);
+                    }
+                }
+                self.node(input);
+            }
+            Node::Join { on, left, right } => {
+                self.0.push(4);
+                self.uint(on.len() as u64);
+                for (a, b) in on {
+                    self.uint(*a as u64);
+                    self.uint(*b as u64);
+                }
+                self.node(left);
+                self.node(right);
+            }
+            Node::Sort { keys, input } => {
+                self.0.push(5);
+                self.uint(keys.len() as u64);
+                for k in keys {
+                    self.uint(k.column as u64);
+                    self.0.push(u8::from(k.descending) | u8::from(k.nulls_first) << 1);
+                }
+                self.node(input);
+            }
+            Node::Limit { count, input } => {
+                self.0.push(6);
+                self.uint(*count);
+                self.node(input);
+            }
+        }
+    }
+    fn expr(&mut self, e: &Expr) {
+        let mut op = |tag: u8, subs: &[&Expr]| {
+            self.0.push(tag);
+            subs.iter().for_each(|s| self.expr(s));
+        };
+        match e {
+            Expr::And(a, b) => op(2, &[a, b]),
+            Expr::Or(a, b) => op(3, &[a, b]),
+            Expr::Not(a) => op(4, &[a]),
+            Expr::IsNull(a) => op(5, &[a]),
+            Expr::ToF64(a) => op(6, &[a]),
+            Expr::Arith(o, a, b) => op(16 + *o as u8, &[a, b]),
+            Expr::Compare(o, a, b) => op(32 + *o as u8, &[a, b]),
+            Expr::Column(i) => {
+                self.0.push(0);
+                self.uint(*i as u64);
+            }
+            Expr::Literal(ty, v) => {
+                self.0.extend([1, *ty as u8, u8::from(!v.is_null())]);
+                match v {
+                    Value::Null => {}
+                    Value::Bool(b) => self.0.push(u8::from(*b)),
+                    Value::Int64(x) => self.uint(((x << 1) ^ (x >> 63)) as u64),
+                    Value::Float64(x) => self.0.extend(x.to_bits().to_le_bytes()),
+                    Value::Utf8(s) => self.text(s),
+                }
+            }
+        }
+    }
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+}
+
+impl Reader<'_> {
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let Some((head, rest)) = self.b.split_first_chunk::<N>() else {
+            return err("unexpected end of input");
+        };
+        self.b = rest;
+        Ok(*head)
+    }
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.array::<1>()?[0])
+    }
+    fn flag(&mut self) -> Result<bool> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => err("bad flag"),
+        }
+    }
+    fn uint(&mut self) -> Result<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.byte()?;
+            // Reject overlong and overflowing forms: one value, one encoding.
+            if (shift == 63 && b > 1) || (shift > 0 && b == 0) {
+                return err("bad integer");
+            }
+            v |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return Ok(v);
+            }
+        }
+        err("bad integer")
+    }
+    fn index(&mut self) -> Result<usize> {
+        usize::try_from(self.uint()?).or_else(|_| err("index too large"))
+    }
+    fn text(&mut self) -> Result<String> {
+        let n = self.index()?;
+        let Some((s, rest)) = self.b.split_at_checked(n) else {
+            return err("unexpected end of input");
+        };
+        self.b = rest;
+        String::from_utf8(s.to_vec()).or_else(|_| err("invalid UTF-8"))
+    }
+    /// A counted list. Never pre-allocates from the untrusted count.
+    fn many<T>(&mut self, mut f: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let n = self.uint()?;
+        if n > MAX_NODES as u64 {
+            return err("list too long");
+        }
+        (0..n).map(|_| f(self)).collect()
+    }
+    fn named(&mut self) -> Result<Vec<(String, Expr)>> {
+        self.many(|r| Ok((r.text()?, r.expr(0)?)))
+    }
+    fn node(&mut self, depth: usize) -> Result<Node> {
+        if depth > MAX_DEPTH {
+            return err("plan nested too deeply");
+        }
+        let d = depth + 1;
+        Ok(match self.byte()? {
+            0 => Node::Scan { table: self.text()?, columns: self.many(Self::index)? },
+            1 => Node::Filter { predicate: self.expr(0)?, input: self.node(d)?.into() },
+            2 => Node::Project { exprs: self.named()?, input: self.node(d)?.into() },
+            3 => Node::Aggregate {
+                keys: self.named()?,
+                aggs: self.many(|r| {
+                    let name = r.text()?;
+                    let Some(func) = AggFunc::ALL.get(r.byte()? as usize) else {
+                        return err("unknown aggregate");
+                    };
+                    let arg = if r.flag()? { Some(r.expr(0)?) } else { None };
+                    Ok(Aggregate { name, func: *func, arg })
+                })?,
+                input: self.node(d)?.into(),
+            },
+            4 => Node::Join {
+                on: self.many(|r| Ok((r.index()?, r.index()?)))?,
+                left: self.node(d)?.into(),
+                right: self.node(d)?.into(),
+            },
+            5 => Node::Sort {
+                keys: self.many(|r| {
+                    let (column, flags) = (r.index()?, r.byte()?);
+                    if flags > 3 {
+                        return err("bad sort flags");
+                    }
+                    Ok(SortKey { column, descending: flags & 1 == 1, nulls_first: flags & 2 == 2 })
+                })?,
+                input: self.node(d)?.into(),
+            },
+            6 => Node::Limit { count: self.uint()?, input: self.node(d)?.into() },
+            _ => return err("unknown node tag"),
+        })
+    }
+    fn expr(&mut self, depth: usize) -> Result<Expr> {
+        if depth > MAX_DEPTH {
+            return err("expression nested too deeply");
+        }
+        let tag = self.byte()?;
+        if tag == 0 {
+            return Ok(Expr::Column(self.index()?));
+        }
+        if tag == 1 {
+            return self.literal();
+        }
+        let mut sub = || self.expr(depth + 1).map(Box::new);
+        Ok(match tag {
+            2 => Expr::And(sub()?, sub()?),
+            3 => Expr::Or(sub()?, sub()?),
+            4 => Expr::Not(sub()?),
+            5 => Expr::IsNull(sub()?),
+            6 => Expr::ToF64(sub()?),
+            16..=19 => Expr::Arith(ArithOp::ALL[tag as usize - 16], sub()?, sub()?),
+            32..=37 => Expr::Compare(CmpOp::ALL[tag as usize - 32], sub()?, sub()?),
+            _ => return err("unknown expression tag"),
+        })
+    }
+    fn literal(&mut self) -> Result<Expr> {
+        let types = [DataType::Bool, DataType::Int64, DataType::Float64, DataType::Utf8];
+        let Some(ty) = types.get(self.byte()? as usize) else { return err("unknown type") };
+        let v = if self.flag()? {
+            match ty {
+                DataType::Bool => Value::Bool(self.flag()?),
+                DataType::Int64 => {
+                    let z = self.uint()?;
+                    Value::Int64((z >> 1) as i64 ^ -((z & 1) as i64))
+                }
+                DataType::Float64 => Value::Float64(f64::from_le_bytes(self.array()?)),
+                DataType::Utf8 => Value::Utf8(self.text()?),
+            }
+        } else {
+            Value::Null
+        };
+        Ok(Expr::Literal(*ty, v))
+    }
+}

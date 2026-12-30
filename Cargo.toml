@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+[workspace.dependencies]
+nexus-types = { path = "crates/nexus-types" }
+nexus-nqir = { path = "crates/nexus-nqir" }
+nexus-storage = { path = "crates/nexus-storage" }
+nexus-execution = { path = "crates/nexus-execution" }
+nexus-hardware = { path = "crates/nexus-hardware" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = 1
+
+[profile.dev]
+opt-level = 1

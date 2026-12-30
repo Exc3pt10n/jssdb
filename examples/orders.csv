@@ -1,0 +1,6 @@
+id:i64,region:utf8,amount:f64?,quantity:i64
+1,north,10.10,3
+2,south,20.20,1
+3,north,,7
+4,east,5.05,2
+5,south,0.10,9

@@ -1,0 +1,13 @@
+[package]
+name = "nexus-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexus-types.workspace = true
+nexus-nqir.workspace = true
+nexus-storage.workspace = true
+nexus-execution.workspace = true
+nexus-hardware.workspace = true

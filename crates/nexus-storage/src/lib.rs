@@ -1,0 +1,217 @@
+//! Typed in-memory columnar storage. Columns are immutable once built.
+#![forbid(unsafe_code)]
+
+mod csv;
+pub use csv::load_csv;
+
+use nexus_nqir::Catalog;
+use nexus_types::{DataType, Error, Field, Result, Schema, Value};
+use std::collections::BTreeMap;
+
+/// Bit `i % 64` of word `i / 64` describes row `i`; unused high bits are zero.
+pub type Bits = Vec<u64>;
+
+#[inline]
+pub fn get_bit(bits: &[u64], i: usize) -> bool {
+    bits[i / 64] >> (i % 64) & 1 == 1
+}
+
+#[derive(Clone, Debug)]
+pub enum ColumnData {
+    Bool(Bits),
+    Int64(Vec<i64>),
+    Float64(Vec<f64>),
+    /// Row `i` is `bytes[offsets[i]..offsets[i + 1]]`.
+    Utf8 { offsets: Vec<usize>, bytes: String },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColumnStats {
+    pub null_count: usize,
+    /// Semantic minimum and maximum of the non-null values.
+    pub min: Option<Value>,
+    pub max: Option<Value>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Column {
+    data: ColumnData,
+    /// Set bits are non-null. Absent when the column holds no NULL.
+    validity: Option<Bits>,
+    len: usize,
+    stats: ColumnStats,
+}
+
+impl Column {
+    /// Build a column, checking each value's type. NULL slots hold a zero value.
+    pub fn from_values(ty: DataType, values: impl IntoIterator<Item = Value>) -> Result<Column> {
+        let mut data = match ty {
+            DataType::Bool => ColumnData::Bool(vec![]),
+            DataType::Int64 => ColumnData::Int64(vec![]),
+            DataType::Float64 => ColumnData::Float64(vec![]),
+            DataType::Utf8 => ColumnData::Utf8 { offsets: vec![0], bytes: String::new() },
+        };
+        let (mut validity, mut len, mut stats) = (Bits::new(), 0usize, ColumnStats::default());
+        for v in values {
+            if len % 64 == 0 {
+                validity.push(0);
+                if let ColumnData::Bool(b) = &mut data {
+                    b.push(0);
+                }
+            }
+            if v.data_type().is_some_and(|t| t != ty) {
+                return Err(Error::Storage(format!("value {v} at row {len} is not {ty}")));
+            }
+            validity[len / 64] |= u64::from(!v.is_null()) << (len % 64);
+            match (&mut data, &v) {
+                (ColumnData::Bool(b), v) => {
+                    b[len / 64] |= u64::from(matches!(v, Value::Bool(true))) << (len % 64);
+                }
+                (ColumnData::Int64(d), Value::Int64(x)) => d.push(*x),
+                (ColumnData::Int64(d), _) => d.push(0),
+                (ColumnData::Float64(d), Value::Float64(x)) => d.push(*x),
+                (ColumnData::Float64(d), _) => d.push(0.0),
+                (ColumnData::Utf8 { offsets, bytes }, v) => {
+                    if let Value::Utf8(s) = v {
+                        bytes.push_str(s);
+                    }
+                    offsets.push(bytes.len());
+                }
+            }
+            len += 1;
+            if v.is_null() {
+                stats.null_count += 1;
+            } else {
+                if stats.min.as_ref().is_none_or(|m| v.semantic_cmp(m).is_lt()) {
+                    stats.min = Some(v.clone());
+                }
+                if stats.max.as_ref().is_none_or(|m| v.semantic_cmp(m).is_gt()) {
+                    stats.max = Some(v);
+                }
+            }
+        }
+        let validity = (stats.null_count > 0).then_some(validity);
+        Ok(Column { data, validity, len, stats })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn data(&self) -> &ColumnData {
+        &self.data
+    }
+    pub fn validity(&self) -> Option<&[u64]> {
+        self.validity.as_deref()
+    }
+    pub fn stats(&self) -> &ColumnStats {
+        &self.stats
+    }
+    pub fn data_type(&self) -> DataType {
+        match self.data {
+            ColumnData::Bool(_) => DataType::Bool,
+            ColumnData::Int64(_) => DataType::Int64,
+            ColumnData::Float64(_) => DataType::Float64,
+            ColumnData::Utf8 { .. } => DataType::Utf8,
+        }
+    }
+    pub fn get(&self, row: usize) -> Value {
+        assert!(row < self.len);
+        if self.validity.as_ref().is_some_and(|v| !get_bit(v, row)) {
+            return Value::Null;
+        }
+        match &self.data {
+            ColumnData::Bool(b) => Value::Bool(get_bit(b, row)),
+            ColumnData::Int64(d) => Value::Int64(d[row]),
+            ColumnData::Float64(d) => Value::Float64(d[row]),
+            ColumnData::Utf8 { offsets, bytes } => {
+                Value::Utf8(bytes[offsets[row]..offsets[row + 1]].to_string())
+            }
+        }
+    }
+    pub fn heap_bytes(&self) -> usize {
+        let v = self.validity.as_ref().map_or(0, |v| v.len() * 8);
+        v + match &self.data {
+            ColumnData::Bool(b) => b.len() * 8,
+            ColumnData::Int64(d) => d.len() * 8,
+            ColumnData::Float64(d) => d.len() * 8,
+            ColumnData::Utf8 { offsets, bytes } => offsets.len() * 8 + bytes.len(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Table {
+    schema: Schema,
+    columns: Vec<Column>,
+    rows: usize,
+}
+
+impl Table {
+    pub fn new(schema: Schema, columns: Vec<Column>) -> Result<Table> {
+        let bad = |m: String| Err(Error::Storage(m));
+        if schema.fields.len() != columns.len() || columns.is_empty() {
+            return bad(format!("{} fields, {} columns", schema.fields.len(), columns.len()));
+        }
+        let rows = columns[0].len();
+        for (i, (f, c)) in schema.fields.iter().zip(&columns).enumerate() {
+            if f.ty != c.data_type() {
+                return bad(format!("column '{}' is {}, expected {}", f.name, c.data_type(), f.ty));
+            }
+            if c.len() != rows {
+                return bad(format!("column '{}' has {} rows, expected {rows}", f.name, c.len()));
+            }
+            if !f.nullable && c.stats.null_count > 0 {
+                return bad(format!("NULL in non-nullable column '{}'", f.name));
+            }
+            if schema.index_of(&f.name) != Some(i) {
+                return bad(format!("duplicate column '{}'", f.name));
+            }
+        }
+        Ok(Table { schema, columns, rows })
+    }
+
+    pub fn from_rows(fields: Vec<Field>, rows: &[Vec<Value>]) -> Result<Table> {
+        if let Some(r) = rows.iter().find(|r| r.len() != fields.len()) {
+            return Err(Error::Storage(format!("row has {} values, expected {}", r.len(), fields.len())));
+        }
+        let columns = fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| Column::from_values(f.ty, rows.iter().map(|r| r[i].clone())))
+            .collect::<Result<_>>()?;
+        Table::new(Schema::new(fields), columns)
+    }
+
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+}
+
+#[derive(Default)]
+pub struct Database {
+    tables: BTreeMap<String, Table>,
+}
+
+impl Database {
+    pub fn insert(&mut self, name: impl Into<String>, table: Table) {
+        self.tables.insert(name.into(), table);
+    }
+    pub fn table(&self, name: &str) -> Option<&Table> {
+        self.tables.get(name)
+    }
+}
+
+impl Catalog for Database {
+    fn table_schema(&self, name: &str) -> Option<&Schema> {
+        self.tables.get(name).map(|t| &t.schema)
+    }
+}

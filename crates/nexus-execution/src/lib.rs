@@ -1,0 +1,116 @@
+//! Query execution backends. Every backend accepts only `ValidatedPlan` and must
+//! agree with the reference interpreter on results and on error class.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod kernels;
+mod reference;
+mod vectorized;
+
+pub use vectorized::{BATCH, SimdLevel, VectorOptions};
+
+use nexus_nqir::ValidatedPlan;
+use nexus_storage::Database;
+use nexus_types::{Error, Result, Schema, Value};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Upper bound on rows held by any materialising step, and on groups.
+    pub max_materialized_rows: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { max_materialized_rows: 50_000_000 }
+    }
+}
+
+impl Limits {
+    pub(crate) fn check(&self, rows: usize) -> Result<()> {
+        if rows > self.max_materialized_rows {
+            let m = format!("more than {} materialised rows", self.max_materialized_rows);
+            return Err(Error::ResourceLimit(m));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Backend {
+    /// Row-at-a-time tree walker: slow, simple, the correctness oracle.
+    Reference,
+    Vectorized(VectorOptions),
+}
+
+/// Rows are an unordered bag unless `ordered` is set.
+#[derive(Clone, Debug)]
+pub struct QueryResult {
+    pub schema: Schema,
+    pub rows: Vec<Vec<Value>>,
+    pub ordered: bool,
+}
+
+pub fn row_cmp(a: &[Value], b: &[Value]) -> std::cmp::Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.tiebreak_cmp(y))
+        .find(|o| o.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
+impl QueryResult {
+    /// Semantic equality: bag comparison unless both results are ordered.
+    pub fn same_as(&self, other: &QueryResult) -> bool {
+        if self.schema != other.schema || self.ordered != other.ordered {
+            return false;
+        }
+        if self.ordered {
+            return self.rows == other.rows;
+        }
+        let sorted = |r: &QueryResult| {
+            let mut v = r.rows.clone();
+            v.sort_by(|a, b| row_cmp(a, b));
+            v
+        };
+        sorted(self) == sorted(other)
+    }
+}
+
+pub fn execute(
+    plan: &ValidatedPlan,
+    db: &Database,
+    backend: Backend,
+    limits: Limits,
+) -> Result<QueryResult> {
+    plan.check_dependencies(db)?;
+    let rows = match backend {
+        Backend::Reference => reference::run(plan.root(), db, limits)?,
+        Backend::Vectorized(o) => vectorized::run(plan, db, limits, o)?,
+    };
+    use nexus_nqir::Node;
+    let ordered = matches!(plan.root(), Node::Sort { .. } | Node::Limit { .. });
+    Ok(QueryResult { schema: plan.output_schema().clone(), rows, ordered })
+}
+
+/// Sort rows by the plan's keys, then by all columns ascending. The tie-break
+/// makes ORDER BY + LIMIT independent of physical input order.
+fn sort_rows(rows: &mut [Vec<Value>], keys: &[nexus_nqir::SortKey]) {
+    use std::cmp::Ordering;
+    rows.sort_by(|a, b| {
+        for k in keys {
+            let (x, y) = (&a[k.column], &b[k.column]);
+            let o = match (x.is_null(), y.is_null()) {
+                (true, true) => Ordering::Equal,
+                (true, false) if k.nulls_first => Ordering::Less,
+                (true, false) => Ordering::Greater,
+                (false, true) if k.nulls_first => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                _ if k.descending => y.semantic_cmp(x),
+                _ => x.semantic_cmp(y),
+            };
+            if o.is_ne() {
+                return o;
+            }
+        }
+        row_cmp(a, b)
+    });
+}
