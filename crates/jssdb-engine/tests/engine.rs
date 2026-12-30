@@ -2,7 +2,7 @@
 use jssdb_engine::{Engine, EngineOptions, calibration_run};
 use jssdb_execution::{Backend, Limits, QueryResult, execute};
 use jssdb_jqir::{ValidatedPlan, build::*, *};
-use jssdb_optimizer::{BackendId, BackendKind, LearnerConfig};
+use jssdb_optimizer::{BackendId, BackendKind, LearnerConfig, LoadReport, Loaded};
 use jssdb_storage::{Database, Table};
 use jssdb_types::{Cancel, DataType, Error, Field, Value};
 use std::collections::BTreeMap;
@@ -180,6 +180,39 @@ fn calibration_runs_and_its_telemetry_can_be_reloaded() {
     let other = Engine::new(EngineOptions { gpu: false, ..Default::default() });
     assert_eq!(other.load_telemetry(e.save_telemetry().as_bytes()).unwrap().fits.len(), 2);
     assert!(other.load_telemetry(b"nonsense").is_err());
+}
+
+#[test]
+fn a_new_engine_goes_on_with_what_another_learned() {
+    let options = EngineOptions { threads: 2, gpu: false, ..Default::default() };
+    let db = db(3000);
+    let p = plan("SELECT k, sum(x) FROM t GROUP BY k", &db);
+    let first = Engine::new(options);
+    first.refresh(&db);
+    let (want, _) = first.execute(&p, &db).unwrap();
+    (0..20).for_each(|_| _ = first.execute(&p, &db).unwrap());
+    let text = first.save_learned();
+
+    let second = Engine::new(options);
+    second.refresh(&db);
+    assert_eq!(second.load_learned(text.as_bytes()).unwrap(), Loaded::Used(LoadReport { accepted: 1, rejected: 0 }));
+    assert_eq!(second.save_learned(), text);
+    assert!(second.execute(&p, &db).unwrap().0.same_as(&want));
+    // The query was recognized, so there is still one.
+    assert_eq!(second.save_learned().lines().count(), text.lines().count());
+    assert_ne!(second.save_learned(), text);
+
+    // Another build, or other options that change times.
+    let environment = text.lines().nth(1).unwrap();
+    assert!(environment.starts_with("build ") && environment.contains("; cpu "), "{environment}");
+    let foreign = text.replacen("build ", "build 0", 1);
+    let third = Engine::new(options);
+    assert!(matches!(third.load_learned(foreign.as_bytes()).unwrap(), Loaded::Foreign(_)));
+    assert_eq!(third.save_learned().lines().count(), 2);
+    let small = jssdb_execution::VectorOptions::default().with_batch(64);
+    let other = Engine::new(EngineOptions { vectorized: small, ..options });
+    assert!(matches!(other.load_learned(text.as_bytes()).unwrap(), Loaded::Foreign(_)));
+    assert!(third.load_learned(first.save_telemetry().as_bytes()).is_err());
 }
 
 #[test]

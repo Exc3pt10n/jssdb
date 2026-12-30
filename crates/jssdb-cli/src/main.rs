@@ -1,6 +1,8 @@
 //! `jssdb`: load tables, run SQL queries and JQIR plans, manage stored tables.
 #![forbid(unsafe_code)]
 
+mod learned;
+
 use jssdb_engine::{Engine, EngineOptions, calibration_run};
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
@@ -8,6 +10,7 @@ use jssdb_optimizer::BackendKind;
 use jssdb_persist::{Store, TableReport, TableState};
 use jssdb_storage::{Database, Table, load_csv};
 use jssdb_types::Cancel;
+use learned::{LearnedFile, Saver};
 use std::io::Write;
 use std::net::TcpListener;
 use std::process::ExitCode;
@@ -41,6 +44,7 @@ TABLES: --table NAME=FILE.csv (repeatable) or --data DIR, a database directory
 RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectorized)
         --threads N   --time   --check (compare with the reference backend)
         --telemetry FILE (calibrates auto)
+        --learned FILE (auto goes on with what it learned before, and saves it there)
         --timeout MS (stop a query after this time; 0: never, the default except for serve)
         --memory MIB (stop a query that holds more; default 2048)
 
@@ -69,6 +73,7 @@ struct Options {
     data: Option<String>,
     salvage: bool,
     telemetry: Option<String>,
+    learned: Option<String>,
     port: u16,
     rows: Option<usize>,
     timeout: Option<u64>,
@@ -91,6 +96,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--threads" => o.threads = Some(value()?.parse()?),
             "--data" => o.data = Some(value()?.clone()),
             "--telemetry" => o.telemetry = Some(value()?.clone()),
+            "--learned" => o.learned = Some(value()?.clone()),
             "--port" => o.port = value()?.parse()?,
             "--rows" => o.rows = Some(value()?.parse()?),
             "--timeout" => o.timeout = Some(value()?.parse()?),
@@ -102,6 +108,9 @@ fn options(args: &[String]) -> AnyResult<Options> {
             f if f.starts_with("--") => return Err(format!("unknown option {f}").into()),
             _ => o.positional.push(a.clone()),
         }
+    }
+    if o.learned.is_some() && o.backend.as_deref() != Some("auto") {
+        return Err("--learned needs --backend auto".into());
     }
     if o.data.is_some() {
         if o.db.tables().next().is_some() {
@@ -188,6 +197,10 @@ impl Options {
         engine.refresh(db);
         Ok(engine)
     }
+
+    fn learned(&self, engine: &Engine) -> AnyResult<Option<LearnedFile>> {
+        self.learned.as_ref().map(|f| LearnedFile::load(f, engine)).transpose()
+    }
 }
 
 fn describe(t: &TableReport) -> String {
@@ -236,12 +249,16 @@ fn run_plan(o: &Options, v: &ValidatedPlan, db: &Database) -> AnyResult<QueryRes
         "reference" => timed(v, db, Backend::Reference, o)?,
         name @ ("auto" | "jit" | "gpu") => {
             let engine = o.engine(db, name != "jit")?;
+            let mut learned = o.learned(&engine)?;
             let cancel = o.cancel();
             let done = match name {
                 "auto" => Some(engine.execute_with(v, db, &cancel)?),
                 "jit" => engine.execute_on_with(BackendKind::Jit, v, db, &cancel)?,
                 _ => engine.execute_on_with(BackendKind::Gpu, v, db, &cancel)?,
             };
+            if let Some(f) = &mut learned {
+                f.save(&engine);
+            }
             let Some((r, t)) = done else {
                 let gpu = if name == "gpu" { format!(" (device: {})", engine.gpu_status()) } else { String::new() };
                 return Err(format!("the {name} backend does not support this query{gpu}").into());
@@ -272,9 +289,11 @@ fn serve(o: &Options, db: Database) -> AnyResult<()> {
     }
     options.max_running = o.running.unwrap_or(options.max_running);
     let listener = TcpListener::bind(("127.0.0.1", o.port))?;
+    let mut saver = None;
     let run: jssdb_server::Runner = match o.backend.as_deref().unwrap_or("vectorized") {
         "auto" => {
-            let engine = o.engine(&db, true)?;
+            let engine = Arc::new(o.engine(&db, true)?);
+            saver = o.learned(&engine)?.map(|f| Saver::start(f, engine.clone()));
             Box::new(move |p, db, running, cancel| engine.execute_beside(running, p, db, cancel).map(|r| r.0))
         }
         "vectorized" => {
@@ -291,6 +310,7 @@ fn serve(o: &Options, db: Database) -> AnyResult<()> {
     std::io::stdout().flush()?;
     std::io::stdin().read_line(&mut String::new())?;
     server.shutdown();
+    saver.into_iter().for_each(Saver::finish);
     Ok(())
 }
 
