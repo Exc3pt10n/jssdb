@@ -77,7 +77,7 @@ fn unsupported_constructs_are_named() {
         ("SELECT n % 2 FROM t", "'%'"),
         ("SELECT n // 2 FROM t", "'//'"),
         ("SELECT g || 'x' FROM t", "'||'"),
-        ("SELECT n::DOUBLE FROM t", "'::'"),
+        ("SELECT x::BIGINT FROM t", "CAST from f64 to i64"),
         ("SELECT CAST(x AS BIGINT) FROM t", "CAST from f64 to i64"),
         ("SELECT CAST(n AS DECIMAL) FROM t", "without digits"),
         ("SELECT CAST(n AS DECIMAL(19,2)) FROM t", "more than 18 digits"),
