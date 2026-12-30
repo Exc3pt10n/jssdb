@@ -6,7 +6,7 @@ use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with}
 use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
 use jssdb_persist::{Store, TableReport, TableState};
-use jssdb_storage::{Database, Table, load_csv};
+use jssdb_storage::{Database, Table, read_csv};
 use jssdb_types::Cancel;
 use std::io::Write;
 use std::net::TcpListener;
@@ -85,7 +85,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--table" => {
                 let v = value()?;
                 let (name, path) = v.split_once('=').ok_or("--table expects NAME=FILE")?;
-                o.db.insert(name, read_csv(path)?);
+                o.db.insert(name, load_file(path)?);
             }
             "--backend" => o.backend = Some(value()?.clone()),
             "--threads" => o.threads = Some(value()?.parse()?),
@@ -219,9 +219,9 @@ fn check_data(dir: &str) -> AnyResult<()> {
     }
 }
 
-fn read_csv(path: &str) -> AnyResult<Table> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    Ok(load_csv(&text).map_err(|e| format!("{path}: {e}"))?)
+fn load_file(path: &str) -> AnyResult<Table> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(read_csv(file).map_err(|e| format!("{path}: {e}"))?)
 }
 
 fn compile(sql: Option<&String>, db: &Database) -> AnyResult<jssdb_sql::Query> {
@@ -400,7 +400,7 @@ fn run(args: Vec<String>) -> AnyResult<()> {
         "import" | "append" => {
             let o = options(rest)?;
             let [name, file] = &o.positional[..] else { return Err("expected NAME FILE.csv".into()) };
-            let table = read_csv(file)?;
+            let table = load_file(file)?;
             let mut store = o.store(cmd == "import")?;
             if cmd == "append" {
                 store.append(name, &table)?;

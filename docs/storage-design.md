@@ -22,6 +22,15 @@ converted back.
 
 Not used by codes yet: join keys, multi-column groups and `min`/`max`, which read the strings.
 
+## Loading CSV
+
+`read_csv` reads the input in chunks of about 1 MiB, each ending where a record ends, and parses them on
+all threads straight into typed column parts, which are joined at the end. Finding the ends happens in
+order, because a line break inside quotes ends no record. Chunk size and thread count change neither
+the table nor the error: the first bad record of the file is reported, by number.
+
+The tests compare it with a simple loader on 30,000 randomly damaged files.
+
 ## Appending rows
 
 `Table::append` adds the rows of another table with the same column names and types, or
