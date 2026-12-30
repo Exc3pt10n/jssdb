@@ -27,9 +27,10 @@ jssdb - JSSDB command line
   jssdb plan     QUERY TABLES             show the JQIR plan of a SQL query
   jssdb encode   PLAN OUT                 convert a text plan to binary JQIR
   jssdb schema   TABLES                   show schemas and their fingerprints
-  jssdb serve    TABLES [--port N] [--running N] [RUN]
-                                          answer queries on 127.0.0.1 until Enter,
-                                          at most N at once (default 8)
+  jssdb serve    TABLES [--port N] [--running N] [--short MS] [RUN]
+                                          answer queries on 127.0.0.1 until Enter, at most N
+                                          at once (default 8), and beside them one that takes
+                                          less than MS (default 100; 0: none)
   jssdb hardware                          show the detected hardware profile
   jssdb calibrate OUT [--rows N]          measure all backends, for --telemetry
 
@@ -92,6 +93,7 @@ struct Options {
     rows: Option<usize>,
     timeout: Option<u64>,
     running: Option<usize>,
+    short: Option<u64>,
     memory: Option<usize>,
 }
 
@@ -116,6 +118,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--timeout" => o.timeout = Some(value()?.parse()?),
             "--memory" => o.memory = Some(value()?.parse()?),
             "--running" => o.running = Some(value()?.parse()?),
+            "--short" => o.short = Some(value()?.parse()?),
             "--check" => o.check = true,
             "--salvage" => o.salvage = true,
             "--without" => o.without.push(value()?.clone()),
@@ -420,6 +423,7 @@ fn serve(o: &Options, db: Database) -> AnyResult<()> {
         options.query_timeout = o.limit();
     }
     options.max_running = o.running.unwrap_or(options.max_running);
+    options.short_query = o.short.map_or(options.short_query, Duration::from_millis);
     let listener = TcpListener::bind(("127.0.0.1", o.port))?;
     let mut saver = None;
     let run: jssdb_server::Runner = match o.backend.as_deref().unwrap_or("vectorized") {

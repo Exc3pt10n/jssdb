@@ -191,6 +191,12 @@ Small tables would gain a little more from no limit, large ones from a lower one
 confined to the performance cores the gain at 10M rows is small: 331 against 297 to 314. All of this was measured
 inside one process with the server's gate, without the network. The automatic backend choice was not measured.
 
+Trials of [short queries](server.md#many-clients-at-once) came later and were **not measured on this machine**. A
+rough comparison on a shared cloud machine with 4 threads and 2M rows, one run of 10 s each: beside 12 clients
+with joins of about a second, `filter_clustered` took 935 ms at the median and 1,336 ms at p95 without trials,
+and 0.28 and 206 ms with them. The joins were not measurably slower, and neither was the mix of all queries
+with 16 clients. `--clients` now measures both ways.
+
 `group_many` (2M groups, 10M rows) takes 39 to 41 ms with a memory limit of 256 MiB or more and is refused at 128 MiB.
 
 Counting the memory costs little. Alternating the programs before and after at 10M rows, most queries

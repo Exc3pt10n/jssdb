@@ -60,6 +60,7 @@ reset instead of the message.
 | `max_request_bytes` | 1 MiB | |
 | `max_connections` | 32 | one thread each |
 | `max_running` | 8 | queries executed at once; others wait |
+| `short_query` | 100 ms | for one more query beside them, see below; zero for none |
 | `read_timeout` | 30 s | for a whole request, counted from the last response, so also for idling |
 | `write_timeout` | 30 s | for each write, not for the whole response |
 | `query_timeout` | 5 min | from the complete request to the finished result; `None` for no limit |
@@ -78,6 +79,20 @@ counts towards `query_timeout`, and leave the queue when they are stopped. A que
 `n` are running, itself included, gets one n-th of the threads and keeps them to its end. A `Runner`
 is told `n` and should do the same. `jssdb serve --running N` sets the limit. For the reasons see
 [measurements](performance-results.md#concurrent-clients-and-memory-limits).
+
+Long queries would make short ones wait, and nobody knows for sure beforehand which is which. So there is
+one more place for trials. A query is tried there once it has waited for `short_query`, or at once if
+that long no query got a turn. If it does not finish within `short_query`, it is stopped, keeps its place in
+the queue and starts again from the beginning at its regular turn. So:
+
+- Each query has at most one trial and long ones are still served in order of arrival, so none
+  waits for ever. While a query is being tried, later ones may take a place that becomes free.
+- The work of a failed trial is lost: at most `short_query`, plus the time to the query's next check, on
+  one of `max_running` + 1 places.
+- Trials take turns too. Behind many new long queries, a short one waits up to `short_query` for each.
+- A `Runner` may be called twice for one query, the first time with a token that fires early.
+
+`jssdb serve --short MS` sets `short_query`, and 0 switches trials off.
 
 ## Stopping a query
 
@@ -99,8 +114,8 @@ already being sent are completed.
   query then runs on until it ends or reaches the time limit.
 - Parsing, planning and sending the answer do not check the time limit.
 - `max_result_rows` is checked after execution. The [memory limit](execution-engine.md#memory-limit)
-  holds per query and not for finished results, so plan for `max_running` times the limit, and more for
+  holds per query and not for finished results, so plan for `max_running` + 1 times the limit, and more for
   results being sent. Running out of memory ends the process for everyone.
-- There are no priorities: `max_running` long queries make all others wait, however short.
+- A query that takes longer than `short_query` waits for its regular turn, and nothing else has priority.
 - A client that reads slowly but steadily can hold its connection indefinitely.
 - Waiting connections check for a shutdown every 50 ms.

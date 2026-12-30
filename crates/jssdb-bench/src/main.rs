@@ -4,7 +4,7 @@
 //! jssdb-bench [--engine TELEMETRY] [--clients N,N] [--plain] [--only NAME,NAME] [--rows N] [--reps N] [--threads N] [--batch N] [--cluster COLUMN] [--duckdb EXE] [--data DIR] [--out FILE] [--against FILE [--tolerance PERCENT]]
 #![forbid(unsafe_code)]
 
-use jssdb_execution::{BATCH, Backend, Gate, Limits, QueryResult, VectorOptions, execute};
+use jssdb_execution::{BATCH, Backend, Gate, Limits, QueryResult, VectorOptions, execute, execute_with};
 use jssdb_jqir::{build::*, *};
 use jssdb_storage::{Column, Database, Table};
 use jssdb_types::{Cancel, DataType, Field, Result, Schema, Value};
@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::hint::black_box;
 use std::io::Write as _;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const GROUPS: u64 = 1000;
 const REGIONS: [&str; 5] = ["africa", "america", "asia", "europe", "middle east"];
@@ -152,20 +152,22 @@ fn measure(text: &str, db: &Database, b: Backend, reps: usize) -> Result<(Vec<f6
 
 /// Clients that each run the whole query mix `passes` times, starting at
 /// different queries. Every result is checked. At most `running` queries run
-/// at once and, with `share`, split the threads. `None` if a query failed.
-fn concurrent(db: &Database, plans: &[(ValidatedPlan, QueryResult)], clients: usize, (running, share): (usize, bool), passes: usize, options: VectorOptions, limits: Limits) -> Option<(f64, Vec<f64>)> {
+/// at once and, with `share`, split the threads; `short` is the length of trials beside
+/// them. `None` if a query failed.
+fn concurrent(db: &Database, plans: &[(ValidatedPlan, QueryResult)], clients: usize, (running, share, short): (usize, bool, Duration), passes: usize, options: VectorOptions, limits: Limits) -> Option<(f64, Vec<f64>)> {
     let start = Instant::now();
-    let (gate, live) = (&Gate::new(running), &Cancel::new());
+    let (gate, live) = (&Gate::new(running).with_trials(short), &Cancel::new());
     let client = |c: usize| -> Option<Vec<f64>> {
         let mut latency = Vec::new();
         for i in 0..passes * plans.len() {
             let (plan, want) = &plans[(i + c) % plans.len()];
             let t = Instant::now();
             // Waiting counts, as it does for a client of the server.
-            let pass = gate.enter(live).ok()?;
-            let options = if share { options.split(pass.running) } else { options };
-            let got = execute(plan, db, Backend::Vectorized(options), limits).ok()?;
-            drop(pass);
+            let run = |running, token: &Cancel| {
+                let options = if share { options.split(running) } else { options };
+                execute_with(plan, db, Backend::Vectorized(options), limits, token)
+            };
+            let got = gate.run(live, run).ok()?;
             latency.push(t.elapsed().as_secs_f64() * 1e3);
             assert!(want.same_as(&got), "concurrency changed a result");
         }
@@ -180,6 +182,61 @@ fn concurrent(db: &Database, plans: &[(ValidatedPlan, QueryResult)], clients: us
     Some((all.len() as f64 / seconds, all))
 }
 
+/// The length of trials that the server uses by default.
+const SHORT: Duration = Duration::from_millis(100);
+
+/// One client with a short query beside `LONG` clients with a join that takes seconds, all
+/// at the gate of the server: how long the short one takes, and how many joins finish.
+fn beside_long(db: &Database, qs: &[Query], options: VectorOptions) -> std::result::Result<Vec<String>, Box<dyn std::error::Error>> {
+    const LONG: usize = 12;
+    const TIME: Duration = Duration::from_secs(10);
+    let Some(q) = qs.iter().find(|q| q.name == "filter_clustered") else { return Ok(vec![]) };
+    let short_plan = validate(q.node.clone().into_plan(db), db)?;
+    // Every row of the smaller input matches 1% of the table.
+    let rows = db.table("t").ok_or("no table")?.rows();
+    let some = scan("t", &[2, 0]).filter(cmp(CmpOp::Lt, col(1), int(20_000_000_000 / rows as i64)))
+        .project(vec![("other", col(0))]);
+    let node = scan("t", &[2]).join(some, &[(0, 0)])
+        .aggregate(vec![], vec![agg("n", AggFunc::Count, None)]);
+    let long_plan = validate(node.into_plan(db), db)?;
+    println!("\n{LONG} clients with long joins, 8 at once, and one with filter_clustered\n{:<11}{:>9}{:>10}{:>10}{:>10}{:>14}", "trials, ms", "queries", "median", "p95", "max", "joins/s");
+    let mut lines = Vec::new();
+    for short in [Duration::ZERO, SHORT] {
+        let (gate, stop) = (&Gate::new(8).with_trials(short), &Cancel::new());
+        let run = |plan: &ValidatedPlan| {
+            gate.run(stop, |n, token| execute_with(plan, db, Backend::Vectorized(options.split(n)), Limits::default(), token))
+        };
+        let start = Instant::now();
+        let (latency, joins) = std::thread::scope(|s| {
+            let long = || {
+                let mut done = 0;
+                while run(&long_plan).is_ok() {
+                    done += 1;
+                }
+                done
+            };
+            let long: Vec<_> = (0..LONG).map(|_| s.spawn(long)).collect();
+            // Until the joins hold all places.
+            std::thread::sleep(Duration::from_millis(50));
+            let mut latency = vec![0.0];
+            while start.elapsed() < TIME || latency.len() < 2 {
+                let t = Instant::now();
+                run(&short_plan).expect("the short query failed");
+                latency.push(t.elapsed().as_secs_f64() * 1e3);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stop.cancel();
+            let joins: usize = long.into_iter().map(|h| h.join().expect("client panicked")).sum();
+            (latency, joins)
+        });
+        let rate = joins as f64 / start.elapsed().as_secs_f64();
+        let (n, s) = (latency.len() - 1, stats(&latency));
+        println!("{:<11}{n:>9}{:>10.3}{:>10.3}{:>10.3}{rate:>14.2}", short.as_millis(), s.median, s.p95, s.max);
+        lines.push(format!("{{\"trial_ms\":{},\"queries\":{n},\"median_ms\":{:.4},\"p95_ms\":{:.4},\"max_ms\":{:.4},\"joins_per_second\":{rate:.3}}}", short.as_millis(), s.median, s.p95, s.max));
+    }
+    Ok(lines)
+}
+
 /// JSSDB only: the DuckDB command line runs one query at a time.
 fn concurrency_report(db: &Database, qs: &[Query], counts: &str, threads: usize, passes: usize) -> std::result::Result<String, Box<dyn std::error::Error>> {
     let options = VectorOptions::default().with_threads(threads);
@@ -190,31 +247,32 @@ fn concurrency_report(db: &Database, qs: &[Query], counts: &str, threads: usize,
         plans.push((plan, want));
     }
     let mut lines = Vec::new();
-    println!("\n{:<9}{:>9}{:>9}{:>7}{:>12}{:>10}{:>10}", "clients", "threads", "running", "split", "queries/s", "median", "p95");
+    println!("\n{:<9}{:>9}{:>9}{:>7}{:>8}{:>12}{:>10}{:>10}", "clients", "threads", "running", "split", "trials", "queries/s", "median", "p95");
     for clients in counts.split(',') {
         let clients: usize = clients.parse()?;
         // All at once with all or their share of the threads, then taking turns.
-        let mut ways = vec![(threads, clients, false), ((threads / clients.max(1)).max(1), clients, false)];
+        let mut ways = vec![(threads, clients, false, Duration::ZERO), ((threads / clients.max(1)).max(1), clients, false, Duration::ZERO)];
         if clients > 4 {
-            ways.push((threads, 4, false));
+            ways.push((threads, 4, false, Duration::ZERO));
         }
-        ways.extend([4, 8, 16, 32].into_iter().filter(|n| *n <= clients).map(|n| (threads, n, true)));
+        ways.extend([4, 8, 16, 32].into_iter().filter(|n| *n <= clients).flat_map(|n| [(threads, n, true, Duration::ZERO), (threads, n, true, SHORT)]));
         ways.dedup();
-        for (share, running, split) in ways {
-            let (rate, mut latency) = concurrent(db, &plans, clients, (running, split), passes, options.with_threads(share), Limits::default()).ok_or("a query failed")?;
+        for (share, running, split, short) in ways {
+            let (rate, mut latency) = concurrent(db, &plans, clients, (running, split, short), passes, options.with_threads(share), Limits::default()).ok_or("a query failed")?;
             latency.insert(0, 0.0);
             let s = stats(&latency);
-            println!("{clients:<9}{share:>9}{running:>9}{split:>7}{rate:>12.1}{:>10.3}{:>10.3}", s.median, s.p95);
-            lines.push(format!("{{\"clients\":{clients},\"threads_each\":{share},\"running\":{running},\"split\":{split},\"queries_per_second\":{rate:.2},\"median_ms\":{:.4},\"p95_ms\":{:.4}}}", s.median, s.p95));
+            println!("{clients:<9}{share:>9}{running:>9}{split:>7}{:>8}{rate:>12.1}{:>10.3}{:>10.3}", short.as_millis(), s.median, s.p95);
+            lines.push(format!("{{\"clients\":{clients},\"threads_each\":{share},\"running\":{running},\"split\":{split},\"trial_ms\":{},\"queries_per_second\":{rate:.2},\"median_ms\":{:.4},\"p95_ms\":{:.4}}}", short.as_millis(), s.median, s.p95));
         }
     }
+    let beside = beside_long(db, qs, options)?;
     // Same grouping with shrinking memory budgets.
     println!("\n{:<14}{:>12}", "budget, MiB", "group_many");
     let mut budgets = Vec::new();
     if let Some(i) = qs.iter().position(|q| q.name == "group_many") {
         for budget in [2048, 512, 256, 128, 64, 32] {
             let limits = Limits { max_bytes: budget << 20 };
-            let ms = concurrent(db, &plans[i..=i], 1, (1, false), passes.max(3), options, limits).map(|r| {
+            let ms = concurrent(db, &plans[i..=i], 1, (1, false, Duration::ZERO), passes.max(3), options, limits).map(|r| {
                 let mut l = r.1;
                 l.insert(0, 0.0);
                 stats(&l).median
@@ -223,7 +281,7 @@ fn concurrency_report(db: &Database, qs: &[Query], counts: &str, threads: usize,
             budgets.push(format!("{{\"mib\":{budget},\"median_ms\":{}}}", ms.map_or("null".into(), |m| format!("{m:.4}"))));
         }
     }
-    Ok(format!("{{\"threads\":{threads},\"clients\":[\n{}\n],\"memory_budgets\":[{}]}}\n", lines.join(",\n"), budgets.join(",")))
+    Ok(format!("{{\"threads\":{threads},\"clients\":[\n{}\n],\"beside_long\":[\n{}\n],\"memory_budgets\":[{}]}}\n", lines.join(",\n"), beside.join(",\n"), budgets.join(",")))
 }
 
 /// The adaptive engine against always using the vectorized backend: `runs` runs of
