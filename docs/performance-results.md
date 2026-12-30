@@ -191,6 +191,21 @@ Small tables would gain a little more from no limit, large ones from a lower one
 confined to the performance cores the gain at 10M rows is small: 331 against 297 to 314. All of this was measured
 inside one process with the server's gate, without the network. The automatic backend choice was not measured.
 
+Trials of [short queries](server.md#many-clients-at-once) came later and were **not measured on this machine**. A
+rough comparison on a shared cloud machine with 4 threads and 2M rows, one run of 10 to 12 s each: a short
+filter query every 70 ms, beside 12 clients with joins of about a second. Times in ms, the wait included:
+
+| | Trials | Median | p95 | Joins/s |
+|---|---|--:|--:|--:|
+| `filter_clustered`, only the gate | none | 773 | 1,208 | 5.7 |
+| | 100 ms | 129 | 317 | 5.1 |
+| similar SQL over TCP, `jssdb serve` | none | 701 | 1,042 | 6.3 |
+| | 100 ms | 118 | 324 | 5.3 |
+
+So a short query usually still waits its 100 ms, and the long ones pay for the failed trials: 10 to 16% fewer
+joins here. The mix of all queries with 16 clients did not change measurably. `--clients` now measures the
+gate both ways.
+
 `group_many` (2M groups, 10M rows) takes 39 to 41 ms with a memory limit of 256 MiB or more and is refused at 128 MiB.
 
 Counting the memory costs little. Alternating the programs before and after at 10M rows, most queries

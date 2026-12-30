@@ -26,9 +26,10 @@
 - Nothing is moved to disk: a query that needs more memory than allowed fails.
 - A cancelled query stops at the next check, not at once: about every 65,536 rows on the CPU, and
   between chunks on the GPU. Compiling, and a sort in the reference interpreter, run to their end.
-- The server runs at most 8 queries at once, in order of arrival. Eight long queries make all others
-  wait, however short, and a query keeps the threads it got at its start. Programs that call the engine
-  directly have to use `Gate` themselves.
+- The server runs at most 8 queries at once, in order of arrival, and [one more](server.md#many-clients-at-once)
+  for at most 100 ms, so that short ones need not wait for long ones. One that takes 200 ms still does, and
+  a query keeps the threads it got at its start. Programs that call the engine directly have to use
+  `Gate` themselves.
 - Threads are not pinned, and the operating system may put them on slow cores.
 - Top-N sorts and final results use boxed rows. Results without a sort are boxed on one thread.
 - While a CSV is loaded, its columns exist in parts that are then joined, so for a moment more memory is

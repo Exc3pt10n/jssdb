@@ -373,7 +373,7 @@ fn only_loopback_is_served() {
 
 #[test]
 fn a_query_waits_for_its_turn_and_can_be_stopped_while_it_waits() {
-    let (s, events) = observed(Options { max_running: 1, query_timeout: None, ..Options::default() });
+    let (s, events) = observed(Options { max_running: 1, short_query: Duration::ZERO, query_timeout: None, ..Options::default() });
     let endless = format!("SQL {}\n{ENDLESS}", ENDLESS.len());
     let mut first = Client::new(&s);
     first.send(endless.as_bytes());
@@ -392,6 +392,28 @@ fn a_query_waits_for_its_turn_and_can_be_stopped_while_it_waits() {
 }
 
 #[test]
+fn a_short_query_does_not_wait_for_long_ones() {
+    // Trials are long enough for a slow machine.
+    let short_query = Duration::from_millis(500);
+    let (s, events) = observed(Options { max_running: 2, short_query, query_timeout: None, ..Options::default() });
+    let endless = format!("SQL {}\n{ENDLESS}", ENDLESS.len());
+    let mut long: Vec<_> = (0..3).map(|_| Client::new(&s)).collect();
+    long.iter_mut().for_each(|c| c.send(endless.as_bytes()));
+    // Two hold the places, the third fails its trial and waits.
+    for want in [None, None, None, Some(Error::DeadlineExceeded)] {
+        assert_eq!(events.recv_timeout(SOON).unwrap(), want);
+    }
+    let mut c = Client::new(&s);
+    for _ in 0..3 {
+        assert_eq!(c.sql(PING), PONG);
+    }
+    s.shutdown();
+    for c in &mut long {
+        assert_eq!(c.receive(), ["ERROR shutdown the server is shutting down"]);
+    }
+}
+
+#[test]
 fn waiting_counts_towards_the_time_limit_and_ends_with_the_server() {
     let limit = Some(Duration::from_millis(300));
     let s = start(Options { max_running: 1, query_timeout: limit, ..Options::default() });
@@ -401,7 +423,7 @@ fn waiting_counts_towards_the_time_limit_and_ends_with_the_server() {
     for c in &mut clients {
         assert_eq!(c.receive(), ["ERROR timeout the query exceeded its time limit"]);
     }
-    let (s, events) = observed(Options { max_running: 1, query_timeout: None, ..Options::default() });
+    let (s, events) = observed(Options { max_running: 1, short_query: Duration::ZERO, query_timeout: None, ..Options::default() });
     let mut clients: Vec<_> = (0..4).map(|_| Client::new(&s)).collect();
     clients.iter_mut().for_each(|c| c.send(endless.as_bytes()));
     assert_eq!(events.recv_timeout(SOON).unwrap(), None);
