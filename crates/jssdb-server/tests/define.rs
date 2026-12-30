@@ -224,10 +224,4 @@ fn a_transaction_notices_that_its_table_was_replaced() {
     assert_eq!(b.sql("CREATE TABLE t (a BIGINT)"), ["DONE 0 created"]);
     assert_eq!(b.sql("CREATE TABLE IF NOT EXISTS big (a BIGINT)"), ["DONE 0 unchanged"]);
     assert_eq!(a.sql("COMMIT"), ["DONE 199998 committed"]);
-    // Not possible yet inside one, which then has failed.
-    assert_eq!(a.sql("BEGIN"), ["DONE 0 begun"]);
-    assert_error(&a.sql("DROP TABLE t"), "transaction");
-    assert_error(&a.sql("DROP TABLE t"), "aborted");
-    assert_eq!(a.sql("ROLLBACK"), ["DONE 0 rolled back"]);
-    assert_eq!(a.sql("DROP TABLE t"), ["DONE 0 dropped"]);
 }

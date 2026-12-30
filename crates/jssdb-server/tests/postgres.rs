@@ -380,10 +380,12 @@ fn tables_and_files() {
     assert_eq!(c.sql("COMMIT"), ["COMMIT", "ready I"]);
     assert_eq!(c.sql("SELECT count(*), sum(id) FROM n")[1], "row 4|6");
     for (sql, state) in [("CREATE TABLE n (id BIGINT)", "42P07"), ("DROP TABLE m", "42P01"), ("COPY n FROM 'x.csv'", "22P04"),
-        ("COPY n FROM STDIN", "0A000"), ("CREATE TABLE m (a BIGINT); SELECT 1", "25001")] {
+        ("COPY n FROM STDIN", "0A000"), ("CREATE TABLE m (a BIGINT); SELECT 1 / 0", "")] {
         let r = c.sql(sql);
-        assert!(r.len() == 2 && r[0].starts_with(&format!("ERROR {state}")) && r[1] == "ready I", "{sql}\n{r:?}");
+        assert!(r[r.len() - 2].starts_with(&format!("ERROR {state}")) && r[r.len() - 1] == "ready I", "{sql}\n{r:?}");
     }
+    // The table of the last text is gone with it. In a transaction, as drivers begin one:
+    assert_eq!(c.sql("CREATE TABLE m (a BIGINT); INSERT INTO m VALUES (1); SELECT a FROM m; DROP TABLE m")[4..], ["SELECT 1", "DROP TABLE", "ready I"]);
     // As drivers do it, with parameters.
     c.send(&whole("CREATE TABLE m AS SELECT id FROM n WHERE id > $1", &[Some("1")]));
     assert_eq!(c.sync(), ["1", "2", "CREATE TABLE", "ready I"]);

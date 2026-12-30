@@ -121,7 +121,7 @@ impl Writer {
     }
 
     /// A damaged table is not among those that statements see, so they would take it for missing.
-    fn refuse_damaged(&self, table: &str) -> Result<(), Failure> {
+    pub fn refuse_damaged(&self, table: &str) -> Result<(), Failure> {
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         if store.as_ref().is_some_and(|s| s.damaged().iter().any(|t| t.table == table)) {
             let m = format!("table '{table}' is damaged; first use 'jssdb recover' or 'jssdb drop' while the server is stopped");
@@ -283,7 +283,7 @@ pub(crate) fn write(shared: &Shared, statement: &Statement, cancel: &Cancel) -> 
     let Effect { change, rows, done } = find(shared, w, statement, &shared.tables.snapshot(), cancel)?;
     // The last chance to stop. From here on it is done exactly once.
     cancel.check().map_err(|e| stopped(shared, e))?;
-    store(shared, w, vec![(change, rows)])?;
+    store(shared, w, vec![(change, rows)], vec![])?;
     Ok(Answer::Changed { rows, done })
 }
 
@@ -302,7 +302,7 @@ pub(crate) fn define(shared: &Shared, d: &Define, cancel: &Cancel) -> Result<Ans
     let rows = table.as_ref().map_or(0, Table::rows);
     // The last chance to stop. From here on it is done exactly once.
     cancel.check().map_err(|e| stopped(shared, e))?;
-    switch(shared, w, vec![(d.table.clone(), table)])?;
+    store(shared, w, vec![], vec![(d.table.clone(), table)])?;
     Ok(Answer::Changed { rows, done })
 }
 
@@ -324,41 +324,23 @@ pub(crate) fn load(shared: &Shared, l: &Load, cancel: &Cancel) -> Result<Answer,
     let (table, done) = match placed {
         Loaded::Unchanged => return Ok(Answer::Changed { rows: 0, done: "unchanged" }),
         Loaded::Added(added) => {
-            store(shared, w, vec![(Change { table: l.table.clone(), removed: vec![], added }, rows)])?;
+            store(shared, w, vec![(Change { table: l.table.clone(), removed: vec![], added }, rows)], vec![])?;
             return Ok(Answer::Changed { rows, done: "loaded" });
         }
         Loaded::Created(t) => (t, "created"),
         Loaded::Replaced(t) => (t, "replaced"),
     };
-    switch(shared, w, vec![(l.table.clone(), Some(table))])?;
+    store(shared, w, vec![], vec![(l.table.clone(), Some(table))])?;
     Ok(Answer::Changed { rows, done })
 }
 
 /// Compute what a statement does to a table of `db`. This may be tried and repeated. Unlike the other
 /// statements that write, this one reads only whole tables, so it runs like any query.
-fn find_table(shared: &Shared, d: &Define, db: &Database, cancel: &Cancel) -> Result<Defined, Failure> {
+pub(crate) fn find_table(shared: &Shared, d: &Define, db: &Database, cancel: &Cancel) -> Result<Defined, Failure> {
     let defined = shared.gate.run(cancel, |running, token| {
         d.prepare(db, |p, db| (shared.run)(p, db, running, token).map(|r| r.rows))
     });
     defined.map_err(|e| stopped(shared, e))
-}
-
-/// Create or replace tables, or drop those with `None`, all or none, and let everybody see that. The
-/// caller has the writers' turn.
-fn switch(shared: &Shared, w: &Writer, changes: Vec<(String, Option<Table>)>) -> Result<(), Failure> {
-    let rows: Vec<_> = changes.iter().map(|(n, t)| (n.clone(), t.as_ref().map_or(0, Table::rows))).collect();
-    let mut store = w.store.lock().unwrap_or_else(PoisonError::into_inner);
-    let store = store.as_mut().ok_or_else(|| Failure::new("shutdown", "the server is shutting down"))?;
-    let stored = catch_unwind(AssertUnwindSafe(|| store.switch_tables(changes)));
-    stored.unwrap_or_else(|_| Err(Error::Io("storing crashed".into()))).map_err(|e| failure(e, store))?;
-    let now = Arc::new(store.database().clone());
-    let touched = rows.iter().map(|(n, _)| Touched { table: n.clone(), removed: None });
-    shared.tables.publish(now.clone(), touched.collect());
-    for (table, rows) in &rows {
-        // Stored, so whatever happens here must not look like a failure.
-        let _ = catch_unwind(AssertUnwindSafe(|| (w.changed)(&now, table, *rows)));
-    }
-    Ok(())
 }
 
 /// Compute what a statement does to `db`. This may be tried and repeated.
@@ -369,26 +351,38 @@ pub(crate) fn find(shared: &Shared, w: &Writer, s: &Statement, db: &Database, ca
     effect.map_err(|e| stopped(shared, e))
 }
 
-/// Make changes of the current version durable, all or none, and let everybody see them. The caller
-/// has the writers' turn. Each comes with the number of rows that its statements have changed.
-pub(crate) fn store(shared: &Shared, w: &Writer, changes: Vec<(Change, usize)>) -> Result<(), Failure> {
+/// Change rows of the current version, each with the number of rows that its statements have changed, and
+/// create or replace other tables, or drop those with `None`. That all becomes durable, or nothing, and then
+/// everybody sees it. The caller has the writers' turn.
+pub(crate) fn store(
+    shared: &Shared,
+    w: &Writer,
+    changes: Vec<(Change, usize)>,
+    switches: Vec<(String, Option<Table>)>,
+) -> Result<(), Failure> {
     let (changes, rows): (Vec<_>, Vec<_>) = changes.into_iter().unzip();
+    let changed = changes.iter().zip(rows).filter(|(_, n)| *n > 0).map(|(c, n)| (c.table.clone(), n));
+    let switched = switches.iter().map(|(n, t)| (n.clone(), t.as_ref().map_or(0, Table::rows)));
+    let tell: Vec<_> = changed.chain(switched).collect();
+    let removed = |c: &Change| c.removed.iter().map(|r| r.start as u64..r.end as u64).collect();
+    // Who changed nothing should not be in anybody's way.
+    let any = changes.iter().filter(|c| !c.removed.is_empty() || c.added.rows() > 0);
+    let changed = any.map(|c| Touched { table: c.table.clone(), removed: Some(removed(c)) });
+    let switched = switches.iter().map(|(n, _)| Touched { table: n.clone(), removed: None });
+    let touched = changed.chain(switched).collect();
+
     let mut store = w.store.lock().unwrap_or_else(PoisonError::into_inner);
     let store = store.as_mut().ok_or_else(|| Failure::new("shutdown", "the server is shutting down"))?;
-    let stored = catch_unwind(AssertUnwindSafe(|| store.commit(&changes)));
+    let stored = catch_unwind(AssertUnwindSafe(|| store.commit_with(&changes, switches)));
     stored.unwrap_or_else(|_| Err(Error::Io("storing crashed".into()))).map_err(|e| failure(e, store))?;
     if w.is_due(store) && let Some(wake) = &*w.wake.lock().unwrap_or_else(PoisonError::into_inner) {
         let _ = wake.send(());
     }
     let now = Arc::new(store.database().clone());
-    let touched = |c: &Change| {
-        let removed = c.removed.iter().map(|r| r.start as u64..r.end as u64).collect();
-        Touched { table: c.table.clone(), removed: Some(removed) }
-    };
-    shared.tables.publish(now.clone(), changes.iter().map(touched).collect());
-    for (c, rows) in changes.iter().zip(rows).filter(|(_, n)| *n > 0) {
+    shared.tables.publish(now.clone(), touched);
+    for (table, rows) in tell {
         // The change is stored, so whatever happens here must not look like a failure.
-        let _ = catch_unwind(AssertUnwindSafe(|| (w.changed)(&now, &c.table, rows)));
+        let _ = catch_unwind(AssertUnwindSafe(|| (w.changed)(&now, &table, rows)));
     }
     Ok(())
 }

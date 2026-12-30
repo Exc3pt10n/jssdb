@@ -43,8 +43,8 @@ byte is sent. A response without `END`, `DONE` or `ERROR` was cut off.
 | `read-only` | The server does not allow changes, or no longer since a write failed. Nothing was changed | stays open |
 | `file` | The [file](#loading-files) to load cannot be read, does not fit the table, or is none that may be loaded. Nothing was changed | stays open |
 | `storage` | Storing a change failed. The message says whether nothing was changed or [only a restart](#writing) shows whether it took effect | stays open |
-| `transaction` | There is no transaction to end, one is already open, or the statement cannot be part of one | stays open |
-| `conflict` | Another client has changed the same rows. The transaction is over and nothing was stored; repeat it | stays open |
+| `transaction` | There is no transaction to end, or one is already open | stays open |
+| `conflict` | Another client has changed the same rows, or a table that the transaction replaces. The transaction is over and nothing was stored; repeat it | stays open |
 | `aborted` | An earlier statement of the transaction failed. For `COMMIT`: nothing was stored, and the transaction is over | stays open |
 | `limit` | Too many result rows | stays open |
 | `internal` | The query panicked | stays open |
@@ -121,8 +121,8 @@ old versions stay in memory as long as a query uses them. Measured on a cloud ma
 - **Other writes wait** while the content is computed and stored, since it may depend on them.
 - **A statement that waited meanwhile may no longer fit**, because its table has got other columns or is gone. It then fails with
   `execution` and changes nothing. If the table has the same columns as before, it applies to the new table.
-- An open transaction that has changed the table gets `conflict` at `COMMIT`. `CREATE TABLE` and `DROP TABLE` cannot be part of a
-  transaction yet, so replacing two tables is two steps that others can see one after the other.
+- An open transaction that has changed the table gets `conflict` at `COMMIT`.
+- To replace several tables in one step, do it in a [transaction](#transactions).
 - With `--salvage`, damaged tables are left alone: no statement creates, replaces or drops one. That takes `jssdb recover` or `jssdb drop`.
 
 On a cloud machine with 4 cores, from a table with 5M rows of an integer key, another integer, a float and an encoded text, two or three runs each:
@@ -160,7 +160,7 @@ Everything else is as for other writes: all rows of a file are stored or none, a
   file has to fit into memory beside the tables, and with `COPY` the table exists twice for a moment.
 - `query_timeout` includes reading the file, so very large ones may need a higher `--timeout`.
 - In a [transaction](#transactions) `COPY` works like `INSERT`, so `DELETE` and `COPY` can exchange the rows of several tables at once.
-  `CREATE TABLE ... AS FROM` is not possible there yet.
+  So can `CREATE OR REPLACE TABLE ... AS FROM`, which does not need the log.
 
 On a cloud machine with 4 cores, a file with 5M rows of two integers, a float and a text (117 MiB as CSV), two or three runs each unless noted:
 
@@ -197,15 +197,18 @@ COMMIT                                    or   END
 ROLLBACK
 ```
 
-A transaction belongs to its connection. Between `BEGIN` and `COMMIT` it can read and change any number of tables.
+A transaction belongs to its connection. Between `BEGIN` and `COMMIT` it can read and change any number of tables,
+and also create, replace, [load](#loading-files) and drop them.
 
 - **It sees one version of the tables**, the one that was current at its first statement after `BEGIN`, plus its own changes.
   Others see nothing of it before `COMMIT`.
-- **`COMMIT` stores all changes or none**, in all tables at once, also if the machine crashes. They are one entry of the
-  [log](storage-design.md#database-directory), synced once. The answer has the number of rows that all statements have changed.
+- **`COMMIT` stores all changes or none**, in all tables at once, also if the machine crashes. Changed rows are one entry of the
+  [log](storage-design.md#database-directory), synced once. New tables are written to files of their own, as without a transaction. The answer has the number of rows that all statements have changed.
 - **The first one wins.** If another client has updated or deleted a row since then that the transaction also updates or
   deletes, `COMMIT` answers `conflict`, and nothing is stored. The client then repeats the whole transaction. Other rows of the same table
   do not matter, nor do inserted ones. A single statement outside a transaction never conflicts, since it waits for its turn instead.
+- **Whoever replaces or drops a table needs it unchanged.** If others have changed anything in it since the transaction began, `COMMIT` answers
+  `conflict`, because the new content may have been computed from the old one. The same holds if somebody else has created a table of that name.
 - **What a transaction has only read is not protected.** Two that each read what the other changes can both succeed,
   though one after the other they would have done something else (write skew). This is snapshot isolation, not serializability.
   No keys or unique columns exist, so two clients can also insert the same thing.

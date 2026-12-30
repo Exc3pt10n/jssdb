@@ -9,7 +9,7 @@ use crate::tables::{self, Effect, Tables, Touched, Writer};
 use crate::{Answer, Failure, Shared, stopped};
 use jssdb_persist::{Change, Rows, count, remove_more, renumber};
 use jssdb_jqir::Plan;
-use jssdb_sql::{Load, Loaded, Statement};
+use jssdb_sql::{Define, Defined, Load, Loaded, Statement};
 use jssdb_storage::{Database, Table};
 use jssdb_types::Cancel;
 use std::collections::BTreeMap;
@@ -40,6 +40,9 @@ struct View<'a> {
     /// What the transaction sees, except for rows in `Changed::pending`.
     db: Arc<Database>,
     changed: BTreeMap<String, Changed>,
+    /// Tables it has created, replaced or dropped, and how many rows its statements have changed in them.
+    /// They are stored as `db` has them, or not at all if it does not have them. None of them is in `changed`.
+    defined: BTreeMap<String, usize>,
 }
 
 /// What a transaction has done to a table: it took out rows and added some behind the others.
@@ -79,10 +82,6 @@ fn no_transaction() -> Failure {
     Failure::new("transaction", "there is no open transaction")
 }
 
-fn no_definitions() -> Failure {
-    Failure::new("transaction", "CREATE TABLE and DROP TABLE cannot be part of a transaction yet")
-}
-
 impl<'a> Session<'a> {
     pub fn new(shared: &'a Shared) -> Session<'a> {
         Session { shared, state: State::Idle, read_only: false, view: None }
@@ -101,7 +100,7 @@ impl<'a> Session<'a> {
         }
         let view = self.view.get_or_insert_with(|| {
             let (version, db) = tables.hold();
-            View { tables, version, db, changed: BTreeMap::new() }
+            View { tables, version, db, changed: BTreeMap::new(), defined: BTreeMap::new() }
         });
         view.db.clone()
     }
@@ -152,8 +151,7 @@ impl<'a> Session<'a> {
     pub fn write(&mut self, statement: &Statement, cancel: &Cancel) -> Result<Answer, Failure> {
         self.check()?;
         match statement {
-            Statement::Define(_) if self.state != State::Idle => return Err(no_definitions()),
-            Statement::Define(d) => return tables::define(self.shared, d, cancel),
+            Statement::Define(d) => return self.define(d, cancel),
             Statement::Load(l) => return self.load(l, cancel),
             _ => {}
         }
@@ -176,16 +174,59 @@ impl<'a> Session<'a> {
         if self.state == State::Idle {
             return tables::load(self.shared, l, cancel);
         }
-        if l.types().is_none() {
-            return Err(no_definitions());
-        }
         let (shared, writer) = (self.shared, self.writer()?);
+        writer.refuse_damaged(&l.table)?;
         let _loading = writer.loading(cancel).map_err(|e| stopped(shared, e))?;
+        if !l.is_needed(&self.snapshot()) {
+            return Ok(Answer::Changed { rows: 0, done: "unchanged" });
+        }
         let content = writer.read(shared, l, cancel)?;
         let placed = l.place(&self.snapshot(), content).map_err(|e| stopped(shared, e))?;
-        let Loaded::Added(added) = placed else { unreachable!("the statement creates no table") };
-        let rows = added.rows();
-        self.apply(Effect { change: Change { table: l.table.clone(), removed: vec![], added }, rows, done: "loaded" }, cancel)
+        let (table, done) = match placed {
+            Loaded::Unchanged => return Ok(Answer::Changed { rows: 0, done: "unchanged" }),
+            Loaded::Added(added) => {
+                let rows = added.rows();
+                let change = Change { table: l.table.clone(), removed: vec![], added };
+                return self.apply(Effect { change, rows, done: "loaded" }, cancel);
+            }
+            Loaded::Created(t) => (t, "created"),
+            Loaded::Replaced(t) => (t, "replaced"),
+        };
+        self.switch(&l.table, Some(table), done, cancel)
+    }
+
+    fn define(&mut self, d: &Define, cancel: &Cancel) -> Result<Answer, Failure> {
+        if self.state == State::Idle {
+            return tables::define(self.shared, d, cancel);
+        }
+        self.writer()?.refuse_damaged(&d.table)?;
+        drop(self.snapshot());
+        let view = self.view.as_mut().expect("made by snapshot");
+        view.settle(|t| d.reads(t))?;
+        let (table, done) = match tables::find_table(self.shared, d, &view.db, cancel)? {
+            Defined::Unchanged => return Ok(Answer::Changed { rows: 0, done: "unchanged" }),
+            Defined::Dropped => (None, "dropped"),
+            Defined::Created(t) => (Some(t), "created"),
+            Defined::Replaced(t) => (Some(t), "replaced"),
+        };
+        self.switch(&d.table, table, done, cancel)
+    }
+
+    /// Create, replace or drop a table in the transaction's own version.
+    fn switch(&mut self, name: &str, table: Option<Table>, done: &'static str, cancel: &Cancel) -> Result<Answer, Failure> {
+        let shared = self.shared;
+        cancel.check().map_err(|e| stopped(shared, e))?;
+        let view = self.view.as_mut().expect("made by snapshot");
+        let rows = table.as_ref().map_or(0, Table::rows);
+        let db = Arc::make_mut(&mut view.db);
+        match table {
+            Some(t) => db.insert(name, t),
+            None => drop(db.remove(name)),
+        }
+        // What it did to the old table does not matter any more.
+        let before = view.changed.remove(name).map_or(0, |c| c.rows);
+        *view.defined.entry(name.into()).or_insert(before) += rows;
+        Ok(Answer::Changed { rows, done })
     }
 
     /// Fails if the transaction must not write.
@@ -204,6 +245,14 @@ impl<'a> Session<'a> {
         let view = self.view.as_mut().expect("made by snapshot");
         let rows = view.db.table(&effect.change.table).map_or(0, |t| t.rows() as u64);
         let Change { table, removed, added } = &effect.change;
+        if removed.is_empty() && added.rows() == 0 {
+            return Ok(Answer::Changed { rows: effect.rows, done: effect.done });
+        }
+        if let Some(n) = view.defined.get_mut(table) {
+            Arc::make_mut(&mut view.db).replace_rows(table, removed, added).map_err(failed)?;
+            *n += effect.rows;
+            return Ok(Answer::Changed { rows: effect.rows, done: effect.done });
+        }
         let new = || Changed { old_rows: rows, removed: vec![], pending: None, rows: 0 };
         let changed = view.changed.entry(table.clone()).or_insert_with(new);
         changed.rows += effect.rows;
@@ -235,19 +284,24 @@ impl<'a> Session<'a> {
             }
             State::Open => {}
         }
-        let Some(mut view) = view.filter(|v| !v.changed.is_empty()) else { return Ok(0) };
+        let Some(mut view) = view.filter(|v| !v.changed.is_empty() || !v.defined.is_empty()) else { return Ok(0) };
         let shared = self.shared;
         let writer = shared.tables.writer()?;
         let _turn = writer.turn(cancel).map_err(|e| stopped(shared, e))?;
+        let conflict = |what: &str, table: &str| {
+            let m = format!("nothing was stored, because another client has changed {what} '{table}' meanwhile; repeat the transaction");
+            Err(Failure::new("conflict", m))
+        };
         for later in view.tables.since(view.version) {
             for Touched { table, removed } in later.iter() {
+                // The new content may come from the old one, and so miss what the others did.
+                if view.defined.contains_key(table) {
+                    return conflict("table", table);
+                }
                 let Some(mine) = view.changed.get_mut(table) else { continue };
                 match removed {
                     Some(theirs) if !overlap(&mine.removed, theirs) => mine.removed = renumber(&mine.removed, theirs),
-                    _ => {
-                        let m = format!("nothing was stored, because another client has changed the same rows of table '{table}' meanwhile; repeat the transaction");
-                        return Err(Failure::new("conflict", m));
-                    }
+                    _ => return conflict("the same rows of table", table),
                 }
             }
         }
@@ -263,10 +317,14 @@ impl<'a> Session<'a> {
             }
             changes.push((Change { table: table.clone(), removed: tables::positions(&c.removed), added }, c.rows));
         }
-        let rows = changes.iter().map(|(_, n)| n).sum();
-        drop(view);
+        let rows = changes.iter().map(|(_, n)| n).chain(view.defined.values()).sum();
+        let now = shared.tables.snapshot();
+        let switches = view.defined.keys().map(|n| (n.clone(), view.db.table(n).cloned()));
+        // One that it has created and dropped again never was there.
+        let switches: Vec<_> = switches.filter(|(n, t)| t.is_some() || now.table(n).is_some()).collect();
+        drop((view, now));
         cancel.check().map_err(|e| stopped(shared, e))?;
-        tables::store(shared, writer, changes)?;
+        tables::store(shared, writer, changes, switches)?;
         Ok(rows)
     }
 }

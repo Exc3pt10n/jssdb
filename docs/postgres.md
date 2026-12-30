@@ -91,8 +91,7 @@ tables of 25 columns, listing all 16,000 columns takes a quarter of a second in 
   `pg_backend_pid()`.
 - Columns without an alias are named as in PostgreSQL: `count`, `max`, `?column?`. A repeated name gets a number, `id` and `id_1`, where
   PostgreSQL repeats it.
-- [`CREATE TABLE` and `DROP TABLE`](sql.md#create-table-and-drop-table) only outside a transaction, so a driver that begins one by itself needs
-  its autocommit mode, and the statement has to be sent alone.
+- [`CREATE TABLE` and `DROP TABLE`](sql.md#create-table-and-drop-table), also in a transaction.
 - [`COPY`](sql.md#copy) reads files in the [directory of the server](server.md#loading-files) and expects a header.
   Without `COPY ... FROM STDIN`, `\copy` of psql does not work.
 - Not there: `LISTEN`, SQL cursors, `EXPLAIN`.

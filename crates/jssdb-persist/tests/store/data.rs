@@ -138,6 +138,8 @@ pub enum Op {
     Switch(Vec<(&'static str, Option<Table>)>),
     /// Changes of several tables at once.
     Commit(Vec<(&'static str, Vec<Range<usize>>, Table)>),
+    /// Changes of some tables together with switching others.
+    Both(Vec<(&'static str, Vec<Range<usize>>, Table)>, Vec<(&'static str, Option<Table>)>),
     Checkpoint,
 }
 
@@ -158,31 +160,34 @@ pub fn some_rows(r: &mut Rng, rows: usize) -> Vec<Range<usize>> {
     out
 }
 
+/// Some rows to take out of a table and some to add.
+fn change(r: &mut Rng, name: &'static str, t: &Table, max_rows: usize) -> (&'static str, Vec<Range<usize>>, Table) {
+    let gone = if r.below(3) == 0 { vec![] } else { some_rows(r, t.rows()) };
+    let fields = t.schema().fields.clone();
+    let new = r.below(max_rows + 1);
+    (name, gone, Table::from_rows(fields.clone(), &rows(r, &fields, new)).unwrap())
+}
+
 /// A valid next operation for a database in state `db`.
 pub fn op(r: &mut Rng, db: &Database, max_rows: usize) -> Op {
     let name = r.pick(&["a", "b", "c"]);
     match (db.table(name), r.below(10)) {
         (_, 0) => Op::Checkpoint,
         (_, 5) => {
-            let mut changes = Vec::new();
+            let (mut changes, mut switches) = (Vec::new(), Vec::new());
             for name in ["a", "b", "c"] {
-                match r.below(4) {
-                    0 => {}
-                    1 if db.table(name).is_some() => changes.push((name, None)),
-                    _ => changes.push((name, Some(table(r, max_rows)))),
+                match (db.table(name), r.below(6)) {
+                    (_, 0) => {}
+                    (Some(t), 1 | 2) => changes.push(change(r, name, t, max_rows)),
+                    (Some(_), 3) => switches.push((name, None)),
+                    _ => switches.push((name, Some(table(r, max_rows)))),
                 }
             }
-            Op::Switch(changes)
+            if changes.is_empty() { Op::Switch(switches) } else { Op::Both(changes, switches) }
         }
         (Some(_), 3 | 4) => {
             let tables = ["c", "a", "b"].into_iter().filter_map(|n| Some((n, db.table(n)?)));
-            let change = |(n, t): (_, &Table)| {
-                let gone = if r.below(3) == 0 { vec![] } else { some_rows(r, t.rows()) };
-                let fields = t.schema().fields.clone();
-                let new = r.below(max_rows + 1);
-                (n, gone, Table::from_rows(fields.clone(), &rows(r, &fields, new)).unwrap())
-            };
-            Op::Commit(tables.map(change).collect())
+            Op::Commit(tables.map(|(n, t)| change(r, n, t, max_rows)).collect())
         }
         (None, _) => Op::Create(name, table(r, max_rows)),
         (Some(_), 1) => Op::Drop(name),
@@ -203,16 +208,19 @@ pub fn op(r: &mut Rng, db: &Database, max_rows: usize) -> Op {
 
 impl Op {
     pub fn run(&self, s: &mut Store) -> Result<()> {
+        let change = |(n, removed, added): (&str, _, _)| Change { table: n.into(), removed, added };
+        let switch = |(n, t): (&str, _)| (n.into(), t);
         match self.clone() {
             Op::Create(n, t) => s.create_table(n, t),
             Op::Replace(n, t) => s.replace_table(n, t),
             Op::Drop(n) => s.drop_table(n),
             Op::Append(n, t) => s.append(n, &t),
             Op::ReplaceRows(n, gone, t) => s.replace_rows(n, &gone, &t),
-            Op::Switch(c) => s.switch_tables(c.into_iter().map(|(n, t)| (n.into(), t)).collect()),
-            Op::Commit(changes) => {
-                let change = |(n, removed, added): (&str, _, _)| Change { table: n.into(), removed, added };
-                s.commit(&changes.into_iter().map(change).collect::<Vec<_>>())
+            Op::Switch(c) => s.switch_tables(c.into_iter().map(switch).collect()),
+            Op::Commit(changes) => s.commit(&changes.into_iter().map(change).collect::<Vec<_>>()),
+            Op::Both(changes, switches) => {
+                let changes: Vec<_> = changes.into_iter().map(change).collect();
+                s.commit_with(&changes, switches.into_iter().map(switch).collect())
             }
             Op::Checkpoint => s.checkpoint(),
         }
@@ -224,6 +232,10 @@ impl Op {
             Op::Append(n, t) => db.table_mut(n).unwrap().append(&t).unwrap(),
             Op::Commit(changes) => {
                 changes.into_iter().for_each(|(n, gone, t)| Op::ReplaceRows(n, gone, t).model(db));
+            }
+            Op::Both(changes, switches) => {
+                Op::Commit(changes).model(db);
+                Op::Switch(switches).model(db);
             }
             Op::ReplaceRows(n, gone, t) => {
                 let table = db.table_mut(n).unwrap();
