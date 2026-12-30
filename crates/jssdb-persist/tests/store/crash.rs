@@ -1,0 +1,134 @@
+//! Every write, sync, rename and removal fails once in every way, and recovery
+//! must yield the acknowledged operations, or those and the interrupted one.
+
+use crate::data::{Op, Rng, dump, op};
+use crate::sim::{Fault, Sim};
+use jssdb_persist::{Error, Store};
+use jssdb_storage::Database;
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    /// The process dies.
+    Process,
+    /// The process dies and unsynced data is lost or torn.
+    Power,
+    /// One operation reports an error; the process goes on and reopens.
+    Error,
+}
+
+fn history(seed: u64, len: usize) -> Vec<Op> {
+    let (mut r, mut db) = (Rng(seed), Database::default());
+    (0..len)
+        .map(|_| {
+            // Some entries span several sectors, others share one.
+            let rows = [3, 60][r.below(2)];
+            let op = op(&mut r, &db, rows);
+            op.model(&mut db);
+            op
+        })
+        .collect()
+}
+
+fn restart(disk: &Sim, kind: Kind) {
+    match kind {
+        Kind::Power => disk.lose_power(),
+        _ => disk.restart_process(),
+    }
+}
+
+/// Open; sometimes recovery itself is interrupted first.
+fn reopen(disk: &Sim, r: &mut Rng, kind: Kind) -> Store {
+    while r.below(3) == 0 {
+        disk.fail_in(1 + r.below(6), if matches!(kind, Kind::Error) { Fault::Once } else { Fault::Crash });
+        match disk.open() {
+            Err(e) => assert!(matches!(e, Error::Io(_)), "{e}"),
+            Ok(s) => drop(s),
+        }
+        restart(disk, kind);
+    }
+    disk.open().unwrap()
+}
+
+/// Run `ops` with a fault at step `at`. Returns false if there are fewer steps.
+fn run(ops: &[Op], at: usize, kind: Kind, seed: u64) -> bool {
+    let context = format!("step {at} {kind:?} seed {seed}");
+    let disk = Sim::new(seed);
+    let mut r = Rng(seed ^ 0xabcd);
+    disk.fail_in(at, if matches!(kind, Kind::Error) { Fault::Once } else { Fault::Crash });
+    let mut model = Database::default();
+    let mut store = disk.open().ok();
+    let mut hit = store.is_none();
+    if hit {
+        restart(&disk, kind);
+        store = Some(reopen(&disk, &mut r, kind));
+    }
+    let mut store = store.unwrap();
+    let mut i = 0;
+    while i < ops.len() {
+        let result = ops[i].run(&mut store);
+        let before = dump(&model);
+        if result.is_ok() {
+            ops[i].model(&mut model);
+            i += 1;
+            continue;
+        }
+        assert!(!hit && matches!(result, Err(Error::Io(_))), "{context}: {result:?}");
+        hit = true;
+        assert_eq!(dump(store.database()), before, "{context}: reads after a failed write");
+        assert_eq!(store.checkpoint(), Err(Error::Failed), "{context}");
+        assert_eq!(ops[i].run(&mut store), Err(Error::Failed), "{context}");
+        drop(store);
+        restart(&disk, kind);
+        store = reopen(&disk, &mut r, kind);
+        let mut after = model.clone();
+        ops[i].model(&mut after);
+        let got = dump(store.database());
+        if got == dump(&after) {
+            model = after;
+            i += 1;
+        } else {
+            assert_eq!(got, before, "{context}: neither before nor after {:?}", ops[i]);
+        }
+    }
+    drop(store);
+    // A crash may also have hidden in an ignored removal.
+    let steps = disk.state().steps;
+    restart(&disk, kind);
+    disk.lose_power();
+    let store = disk.open().unwrap_or_else(|e| panic!("{context}: {e}"));
+    assert_eq!(dump(store.database()), dump(&model), "{context}: at the end");
+    assert_eq!(store.recovery().discarded_bytes, 0, "{context}");
+    drop(store);
+    // The log, the manifest and one file per table: nothing else is left over.
+    assert_eq!(disk.files().len(), 2 + model.tables().count(), "{context}: {:?}", disk.files());
+    steps >= at
+}
+
+fn every_step(kind: Kind, first_history: u64) {
+    let mut runs = 0;
+    for h in 0..6 {
+        let ops = history(first_history + h, 14);
+        let mut at = 1;
+        while (0..5).fold(false, |more, seed| run(&ops, at, kind, seed * 1000 + h) | more) {
+            at += 1;
+            runs += 5;
+        }
+        assert!(at > 40, "only {at} steps");
+    }
+    println!("{runs} faults of kind {kind:?}");
+}
+
+#[test]
+fn process_crash_at_every_step() {
+    every_step(Kind::Process, 0);
+}
+
+#[test]
+fn power_loss_at_every_step() {
+    every_step(Kind::Power, 100);
+}
+
+#[test]
+fn single_error_at_every_step() {
+    every_step(Kind::Error, 200);
+}

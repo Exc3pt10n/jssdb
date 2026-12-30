@@ -1,14 +1,18 @@
-//! Typed in-memory columnar storage. Columns are immutable once built.
+//! Typed in-memory columnar storage. Existing rows never change; tables grow by `Table::append`.
 #![forbid(unsafe_code)]
 
+mod append;
 mod csv;
 mod dictionary;
+mod parts;
 pub use csv::load_csv;
 pub use dictionary::{Dictionary, EncodingReport};
 
 use jssdb_jqir::Catalog;
 use jssdb_types::{DataType, Error, Field, Result, Schema, Value, cmp_f64};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// Bit `i % 64` of word `i / 64` describes row `i`; unused high bits are zero.
 pub type Bits = Vec<u64>;
@@ -50,20 +54,31 @@ pub enum Zones {
     None,
 }
 
+/// Smallest and largest non-null value of a run of rows. Of equal values the first wins.
+fn bounds<T: Copy>(
+    rows: Range<usize>,
+    validity: Option<&[u64]>,
+    get: impl Fn(usize) -> T,
+    cmp: impl Fn(T, T) -> Ordering,
+) -> Option<(T, T)> {
+    rows.filter(|r| validity.is_none_or(|v| get_bit(v, *r))).map(get).fold(None, |acc, x| {
+        let (lo, hi) = acc.unwrap_or((x, x));
+        Some((if cmp(x, lo).is_lt() { x } else { lo }, if cmp(x, hi).is_gt() { x } else { hi }))
+    })
+}
+
+/// Zone entries from zone `first` on.
 fn zones<T: Copy>(
     values: &[T],
     validity: Option<&[u64]>,
-    cmp: impl Fn(T, T) -> std::cmp::Ordering,
+    first: usize,
+    cmp: impl Fn(T, T) -> Ordering,
 ) -> Vec<Option<(T, T)>> {
-    let zone = |(z, vals): (usize, &[T])| {
-        let live = |i: &usize| validity.is_none_or(|v| get_bit(v, z * ZONE_ROWS + i));
-        (0..vals.len()).filter(live).fold(None, |acc, i| {
-            let x = vals[i];
-            let (lo, hi) = acc.unwrap_or((x, x));
-            Some((if cmp(x, lo).is_lt() { x } else { lo }, if cmp(x, hi).is_gt() { x } else { hi }))
-        })
+    let zone = |z| {
+        let rows = z * ZONE_ROWS..values.len().min((z + 1) * ZONE_ROWS);
+        bounds(rows, validity, |r| values[r], &cmp)
     };
-    values.chunks(ZONE_ROWS).enumerate().map(zone).collect()
+    (first..values.len().div_ceil(ZONE_ROWS)).map(zone).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -85,7 +100,7 @@ impl Column {
             DataType::Float64 => ColumnData::Float64(vec![]),
             DataType::Utf8 => ColumnData::Utf8 { offsets: vec![0], bytes: String::new() },
         };
-        let (mut validity, mut len, mut stats) = (Bits::new(), 0usize, ColumnStats::default());
+        let (mut validity, mut len, mut nulls) = (Bits::new(), 0usize, false);
         for v in values {
             if len % 64 == 0 {
                 validity.push(0);
@@ -114,24 +129,39 @@ impl Column {
                 (ColumnData::Dictionary { .. }, _) => unreachable!("built plain"),
             }
             len += 1;
-            if v.is_null() {
-                stats.null_count += 1;
-            } else {
-                if stats.min.as_ref().is_none_or(|m| v.semantic_cmp(m).is_lt()) {
-                    stats.min = Some(v.clone());
-                }
-                if stats.max.as_ref().is_none_or(|m| v.semantic_cmp(m).is_gt()) {
-                    stats.max = Some(v);
-                }
-            }
+            nulls |= v.is_null();
         }
-        let validity = (stats.null_count > 0).then_some(validity);
+        Ok(Column::assemble(data, nulls.then_some(validity), len))
+    }
+
+    /// Derive statistics and zones from well-formed values.
+    fn assemble(data: ColumnData, validity: Option<Bits>, len: usize) -> Column {
+        let live = validity.as_deref();
+        let pair = |lo, hi| (Some(lo), Some(hi));
+        let (min, max) = match &data {
+            ColumnData::Bool(b) => bounds(0..len, live, |r| get_bit(b, r), |a, b| a.cmp(&b))
+                .map_or((None, None), |(a, b)| pair(Value::Bool(a), Value::Bool(b))),
+            ColumnData::Int64(d) => bounds(0..len, live, |r| d[r], |a, b| a.cmp(&b))
+                .map_or((None, None), |(a, b)| pair(Value::Int64(a), Value::Int64(b))),
+            ColumnData::Float64(d) => bounds(0..len, live, |r| d[r], cmp_f64)
+                .map_or((None, None), |(a, b)| pair(Value::Float64(a), Value::Float64(b))),
+            ColumnData::Utf8 { offsets, bytes } => {
+                bounds(0..len, live, |r| &bytes[offsets[r]..offsets[r + 1]], |a, b| a.cmp(b))
+                    .map_or((None, None), |(a, b)| pair(Value::Utf8(a.into()), Value::Utf8(b.into())))
+            }
+            ColumnData::Dictionary { codes, dictionary: d } => {
+                bounds(0..len, live, |r| codes[r], |a, b| a.cmp(&b)).map_or((None, None), |(a, b)| {
+                    pair(Value::Utf8(d.get(a).into()), Value::Utf8(d.get(b).into()))
+                })
+            }
+        };
+        let valid = live.map_or(len, |v| v.iter().map(|w| w.count_ones() as usize).sum());
         let zones = match &data {
-            ColumnData::Int64(d) => Zones::Int64(zones(d, validity.as_deref(), |a, b| a.cmp(&b))),
-            ColumnData::Float64(d) => Zones::Float64(zones(d, validity.as_deref(), cmp_f64)),
+            ColumnData::Int64(d) => Zones::Int64(zones(d, live, 0, |a, b| a.cmp(&b))),
+            ColumnData::Float64(d) => Zones::Float64(zones(d, live, 0, cmp_f64)),
             _ => Zones::None,
         };
-        Ok(Column { data, validity, len, stats, zones })
+        Column { data, validity, len, stats: ColumnStats { null_count: len - valid, min, max }, zones }
     }
 
     pub fn len(&self) -> usize {
@@ -243,7 +273,7 @@ impl Table {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Database {
     tables: BTreeMap<String, Table>,
 }
@@ -254,6 +284,16 @@ impl Database {
     }
     pub fn table(&self, name: &str) -> Option<&Table> {
         self.tables.get(name)
+    }
+    pub fn table_mut(&mut self, name: &str) -> Option<&mut Table> {
+        self.tables.get_mut(name)
+    }
+    pub fn remove(&mut self, name: &str) -> Option<Table> {
+        self.tables.remove(name)
+    }
+    /// All tables in name order.
+    pub fn tables(&self) -> impl Iterator<Item = (&str, &Table)> {
+        self.tables.iter().map(|(n, t)| (n.as_str(), t))
     }
 }
 

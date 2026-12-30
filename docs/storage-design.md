@@ -1,6 +1,6 @@
 # Storage
 
-Tables are immutable sets of in-memory columns: `Vec<i64>`, `Vec<f64>`, bitmaps for bool,
+Tables are sets of in-memory columns: `Vec<i64>`, `Vec<f64>`, bitmaps for bool,
 and offsets plus bytes for text. A validity bitmap exists only if a column has NULLs.
 
 Each column records its NULL count, minimum and maximum. Integer and float columns also
@@ -21,6 +21,116 @@ This is a static rule based on the data. It does not look at the workload, and n
 converted back.
 
 Not used by codes yet: join keys, multi-column groups and `min`/`max`, which read the strings.
+
+## Appending rows
+
+`Table::append` adds the rows of another table with the same column names and types, or
+changes nothing and fails. Statistics, zone maps and validity end up as if the whole table
+had been built at once. Existing rows never change. The table is changed in place: clone it
+first to keep the old version, which copies all of it.
+
+Codes of a dictionary-encoded column follow the sorted order, so a string that is not in the
+dictionary means renumbering the whole column. If the column would then break the rule of
+`encode_text` and plain text takes no more memory, it becomes plain instead. Appending never
+turns a plain column into an encoded one.
+
+`Column::from_parts` builds a column from unchecked parts. It verifies lengths, offsets,
+codes, dictionary order, padding bits and that NULL slots hold zero, and derives statistics
+and zone maps from the values.
+
+## Database directory
+
+The crate `jssdb-persist` keeps tables in a directory. All tables are still held in memory;
+the directory exists so that they survive.
+
+| File | Content |
+|---|---|
+| `MANIFEST` | format version, and per table: name, schema, row count, representation of each column, block checksums, file id |
+| `table-N.dat` | the columns of one table as they are in memory, plain or dictionary; never modified |
+| `log-N.wal` | appends since the last checkpoint |
+| `LOCK` | locked while the directory is open |
+
+Checksums are CRC-32C: one per MiB of a table file, one for the manifest, and one each for
+the head and the content of a log entry. They detect accidental damage, not forgery.
+
+**Create, replace, drop.** The new table file is written and synced, then the directory is
+synced, then the manifest is replaced: write `MANIFEST.tmp`, sync it, rename it over
+`MANIFEST`, sync the directory. The rename is the commit point. Files no longer named are
+deleted afterwards, by the next open if necessary.
+
+**Append.** One log entry holds all rows of the call. It is written and synced before the
+call returns. Entries name the table's file id, so entries for a table that was since dropped
+or replaced are skipped. Small batches are expensive, because each one is synced.
+
+**Checkpoint.** Tables with logged rows are written to new files, a new empty log is created,
+and one manifest replacement switches to all of them. The old log is never emptied in place.
+Checkpoints happen only when `Store::checkpoint` is called; `log_bytes` helps to decide when.
+
+**Open.** Every file is read and checked completely, including all rules of
+`Column::from_parts`. Statistics and zone maps are not stored but computed again, so a file
+cannot supply a wrong one. Then the log is replayed. No memory is reserved for a size before
+that size has been compared with the length of the file.
+
+### What survives a crash
+
+The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`, or one
+`append` with all its rows. There is nothing that spans calls.
+
+- After a crash of the process, opening yields every call that had returned successfully, in
+  order, plus possibly the one that was running, completely or not at all.
+- The same holds after a crash of the operating system or loss of power, if the
+  system calls keep their word (next section).
+- If a call returns an I/O error, it is unknown whether it took effect. The handle then
+  refuses further writes. Reads show the state without that call. Reopening decides it.
+
+This is not ACID. There are no transactions over several calls, no isolation
+levels, and constraints other than types and NOT NULL do not exist. One `Store` may have the
+directory open; readers in other processes are locked out too.
+
+### What the platform provides
+
+- **Syncing a file** is `File::sync_all`: `FlushFileBuffers` on Windows, which
+  [writes all buffered data of the file to the device](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers).
+  A device that acknowledges a flush without performing it defeats every guarantee here.
+- **Renaming** is `std::fs::rename`: `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`, without
+  the write-through flag. Microsoft's
+  [documentation](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)
+  does not promise that replacing a file is atomic if the system crashes. JSSDB relies on
+  it. NTFS journals such metadata changes, which makes it plausible but is not a promise.
+- **Syncing a directory** opens it with `FILE_FLAG_BACKUP_SEMANTICS` and write access and calls
+  `FlushFileBuffers`. The documentation of that function speaks of files and volumes and does
+  not state that this makes a rename durable. So on Windows, durability of create, replace,
+  drop and checkpoint after a **power loss** rests on observed practice, not on a documented
+  guarantee. An `append` needs no rename and does not depend on this once the log it goes to
+  is durable. If a file system refuses the call, opening or writing fails with an error.
+- **The lock** is `File::try_lock`. Windows
+  [releases it](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex)
+  when the process ends, possibly with a delay. Network file systems were not considered.
+
+### Torn writes and damage
+
+Behind each synced entry the log carries an unsynced end mark, which the next entry
+overwrites. An intact mark or entry behind a broken one proves that the broken one had been
+acknowledged, so opening fails with `Corrupt`. A broken entry with nothing intact behind it is
+what an interrupted append leaves; it is cut off and `Recovery` reports the number of bytes.
+
+One case cannot be told apart: if the end of the log is cut off or overwritten together with
+its mark, acknowledged appends are lost and it looks like an interruption. `Recovery::sealed`
+is then false. It is also false after a real crash, so it is a hint and no proof.
+
+There is no repair tool. A damaged table file or manifest makes the whole directory
+unopenable, and there is no backup copy. Formats other than version 1 are refused.
+
+### How this was tested
+
+A simulated file system fails at each step of random histories, for process crashes, power
+loss (any unsynced 512-byte sectors and name changes lost) and single errors including failed
+syncs, also during recovery. On the real file system a child process is killed while it
+writes. Every byte of a small database was changed and every file cut at every length. No test
+cut the power of a real machine, and only NTFS on Windows was used.
+
+`cargo run --release -p jssdb-persist --example measure -- NEW_DIR` measures create, append,
+checkpoint and open.
 
 ## Next
 

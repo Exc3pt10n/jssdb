@@ -1,0 +1,256 @@
+//! Adding rows to the end of a table.
+
+use crate::dictionary::max_distinct;
+use crate::{Bits, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, get_bit, zones};
+use jssdb_types::{Error, Result, Value, cmp_f64};
+use std::collections::BTreeSet;
+
+fn push_bits(out: &mut Bits, len: usize, more: &[u64], n: usize) {
+    out.resize((len + n).div_ceil(64), 0);
+    for (i, w) in more.iter().enumerate() {
+        out[len / 64 + i] |= w << (len % 64);
+        if len % 64 > 0 && w >> (64 - len % 64) != 0 {
+            out[len / 64 + i + 1] |= w >> (64 - len % 64);
+        }
+    }
+}
+
+fn all_ones(len: usize) -> Bits {
+    (0..len.div_ceil(64)).map(|w| if (w + 1) * 64 <= len { !0 } else { !(!0 << (len % 64)) }).collect()
+}
+
+impl Column {
+    /// The text of a utf8 column; `None` for NULL.
+    pub(crate) fn text(&self, row: usize) -> Option<&str> {
+        if self.validity.as_ref().is_some_and(|v| !get_bit(v, row)) {
+            return None;
+        }
+        Some(match &self.data {
+            ColumnData::Utf8 { offsets, bytes } => &bytes[offsets[row]..offsets[row + 1]],
+            ColumnData::Dictionary { codes, dictionary } => dictionary.get(codes[row]),
+            _ => unreachable!("not a text column"),
+        })
+    }
+
+    /// This text column with a dictionary that also covers `more`. If that has
+    /// too many entries for `Table::encode_text` and saves no memory, in plain form.
+    fn widen_dictionary(&self, more: &Column) -> Option<ColumnData> {
+        let ColumnData::Dictionary { codes, dictionary } = &self.data else { return None };
+        // Without any value the only entry is a placeholder.
+        let known = if self.stats.min.is_some() { dictionary.len() as u32 } else { 0 };
+        let is_new = |s: &&str| known == 0 || !dictionary.lower_bound(s).1;
+        let new: BTreeSet<&str> = (0..more.len).filter_map(|r| more.text(r)).filter(is_new).collect();
+        if new.is_empty() {
+            return None;
+        }
+        let distinct = known as usize + new.len();
+        if distinct > max_distinct(self.len + more.len) {
+            let text = |c: &Column| (0..c.len).filter_map(|r| c.text(r)).map(|s| s.len() as u128).sum::<u128>();
+            let rows = (self.len + more.len) as u128;
+            let new_text: usize = new.iter().map(|s| s.len()).sum();
+            let encoded = rows * 4 + (distinct as u128 + 1) * 8 + (dictionary.bytes().len() + new_text) as u128;
+            if (rows + 1) * 8 + text(self) + text(more) <= encoded || distinct >= u32::MAX as usize {
+                return self.dictionary_decode().map(|c| c.data);
+            }
+        }
+        let live = |r: usize| self.validity.as_ref().is_none_or(|v| get_bit(v, r));
+        let mut entries: Vec<&str> = (0..known).map(|c| dictionary.get(c)).chain(new).collect();
+        entries.sort_unstable();
+        let merged = Dictionary::from_sorted(entries);
+        let rank: Vec<u32> = (0..known).map(|c| merged.lower_bound(dictionary.get(c)).0).collect();
+        let codes = codes.iter().enumerate().map(|(r, c)| if live(r) { rank[*c as usize] } else { 0 });
+        Some(ColumnData::Dictionary { codes: codes.collect(), dictionary: merged })
+    }
+
+    /// Append a column of the same type.
+    fn append(&mut self, more: &Column) {
+        if let Some(data) = self.widen_dictionary(more) {
+            self.data = data;
+        }
+        if self.validity.is_some() || more.validity.is_some() {
+            let v = self.validity.get_or_insert_with(|| all_ones(self.len));
+            match &more.validity {
+                Some(m) => push_bits(v, self.len, m, more.len),
+                None => push_bits(v, self.len, &all_ones(more.len), more.len),
+            }
+        }
+        match (&mut self.data, &more.data) {
+            (ColumnData::Bool(a), ColumnData::Bool(b)) => push_bits(a, self.len, b, more.len),
+            (ColumnData::Int64(a), ColumnData::Int64(b)) => a.extend_from_slice(b),
+            (ColumnData::Float64(a), ColumnData::Float64(b)) => a.extend_from_slice(b),
+            (ColumnData::Utf8 { offsets, bytes }, _) => {
+                for r in 0..more.len {
+                    bytes.push_str(more.text(r).unwrap_or(""));
+                    offsets.push(bytes.len());
+                }
+            }
+            (ColumnData::Dictionary { codes, dictionary }, _) => {
+                codes.extend((0..more.len).map(|r| more.text(r).map_or(0, |s| dictionary.lower_bound(s).0)));
+            }
+            _ => unreachable!("types were checked"),
+        }
+        // Only the last, partly filled zone and new ones change.
+        let first = self.len / ZONE_ROWS;
+        let live = self.validity.as_deref();
+        match (&mut self.zones, &self.data) {
+            (Zones::Int64(z), ColumnData::Int64(d)) => {
+                z.truncate(first);
+                z.extend(zones(d, live, first, |a, b| a.cmp(&b)));
+            }
+            (Zones::Float64(z), ColumnData::Float64(d)) => {
+                z.truncate(first);
+                z.extend(zones(d, live, first, cmp_f64));
+            }
+            _ => {}
+        }
+        self.len += more.len;
+        self.stats.null_count += more.stats.null_count;
+        let replace = |old: &mut Option<Value>, new: &Option<Value>, wanted: std::cmp::Ordering| {
+            if let Some(n) = new
+                && old.as_ref().is_none_or(|o| n.semantic_cmp(o) == wanted)
+            {
+                *old = Some(n.clone());
+            }
+        };
+        replace(&mut self.stats.min, &more.stats.min, std::cmp::Ordering::Less);
+        replace(&mut self.stats.max, &more.stats.max, std::cmp::Ordering::Greater);
+    }
+}
+
+impl Table {
+    /// Whether `append` would accept `more`: the same column names and types in
+    /// the same order, and no NULL where this table does not allow it.
+    pub fn check_append(&self, more: &Table) -> Result<()> {
+        let (a, b) = (&self.schema.fields, &more.schema.fields);
+        if a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.name != b.name || a.ty != b.ty) {
+            return Err(Error::Storage("appended rows have a different schema".into()));
+        }
+        match a.iter().zip(&more.columns).find(|(f, c)| !f.nullable && c.stats.null_count > 0) {
+            Some((f, _)) => Err(Error::Storage(format!("NULL in non-nullable column '{}'", f.name))),
+            None => Ok(()),
+        }
+    }
+
+    /// Add the rows of `more` at the end, or change nothing and fail. Clone the
+    /// table first to keep the old version.
+    ///
+    /// A dictionary-encoded column becomes plain when new strings give it more
+    /// distinct values than `encode_text` allows and plain takes no more memory.
+    /// Strings new to the dictionary cost a pass over the whole column; everything else costs
+    /// amortised time proportional to `more`, plus up to one zone.
+    pub fn append(&mut self, more: &Table) -> Result<()> {
+        self.check_append(more)?;
+        self.columns.iter_mut().zip(&more.columns).for_each(|(a, b)| a.append(b));
+        self.rows += more.rows;
+        Ok(())
+    }
+
+    pub fn append_rows(&mut self, rows: &[Vec<Value>]) -> Result<()> {
+        self.append(&Table::from_rows(self.schema.fields.clone(), rows)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jssdb_types::{DataType, Field};
+
+    fn next(seed: &mut u64) -> usize {
+        *seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        (*seed >> 40) as usize
+    }
+
+    fn row(s: &mut u64, words: usize) -> Vec<Value> {
+        let floats = [f64::NAN, -f64::NAN, f64::from_bits(0x7ff8_0000_0000_0abc), -0.0, 0.0, 1.5, f64::INFINITY];
+        let row = [
+            Value::Bool(next(s) % 2 == 0),
+            Value::Int64(next(s) as i64 - (1 << 23)),
+            Value::Float64(floats[next(s) % floats.len()]),
+            Value::Utf8(["", "é", "b", "日本", "a", "Z"][next(s) % 6].repeat(next(s) % words)),
+            Value::Int64(7),
+        ];
+        let null = |s: &mut u64, i| i < 4 && next(s) % 5 == 0;
+        row.into_iter().enumerate().map(|(i, v)| if null(s, i) { Value::Null } else { v }).collect()
+    }
+
+    fn fields() -> Vec<Field> {
+        use DataType::*;
+        let types = [Bool, Int64, Float64, Utf8, Int64];
+        types.iter().enumerate().map(|(i, t)| Field::new(format!("c{i}"), *t, i < 4)).collect()
+    }
+
+    fn encoded(t: &Table) -> Table {
+        let c = t.columns.iter().map(|c| c.dictionary_encode(usize::MAX).unwrap_or_else(|| c.clone()));
+        Table::new(t.schema.clone(), c.collect()).unwrap()
+    }
+
+    /// `t` must equal a table built from `rows` at once in all but representation.
+    fn check(t: &Table, rows: &[Vec<Value>]) {
+        let want = Table::from_rows(fields(), rows).unwrap();
+        assert_eq!(t.rows, want.rows);
+        for (a, b) in t.columns.iter().zip(&want.columns) {
+            assert_eq!(format!("{:?} {:?}", a.stats, a.zones), format!("{:?} {:?}", b.stats, b.zones));
+            assert_eq!((&a.validity, a.len), (&b.validity, b.len));
+            Column::from_parts(a.data.clone(), a.validity.clone(), a.len).unwrap();
+            for r in 0..a.len {
+                match (a.get(r), b.get(r)) {
+                    (Value::Float64(x), Value::Float64(y)) => assert_eq!(x.to_bits(), y.to_bits()),
+                    (x, y) => assert_eq!(x, y),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn appending_equals_building_at_once() {
+        let (mut kept, mut fell_back) = (0, 0);
+        for seed in 0..200u64 {
+            let s = &mut (seed * 7919 + 1);
+            let words = 2 + next(s) % 3;
+            let mut rows: Vec<_> = (0..[0, 1, 64, 500][next(s) % 4]).map(|_| row(s, words)).collect();
+            let mut t = Table::from_rows(fields(), &rows).unwrap();
+            if seed % 4 > 0 {
+                t = encoded(&t);
+            }
+            for _ in 0..4 {
+                let batch: Vec<_> = (0..next(s) % 140).map(|_| row(s, words)).collect();
+                let more = Table::from_rows(fields(), &batch).unwrap();
+                let (before, old) = (t.clone(), rows.clone());
+                let was = matches!(t.columns[3].data, ColumnData::Dictionary { .. });
+                t.append(&if seed % 2 == 0 { encoded(&more) } else { more }).unwrap();
+                rows.extend(batch);
+                check(&t, &rows);
+                check(&before, &old);
+                let is = matches!(t.columns[3].data, ColumnData::Dictionary { .. });
+                kept += usize::from(was && is);
+                fell_back += usize::from(was && !is);
+            }
+        }
+        assert!(kept > 50 && fell_back > 3, "{kept} {fell_back}");
+    }
+
+    #[test]
+    fn zones_across_boundaries() {
+        let s = &mut 5;
+        let mut rows: Vec<_> = (0..ZONE_ROWS - 3).map(|_| row(s, 2)).collect();
+        let mut t = encoded(&Table::from_rows(fields(), &rows).unwrap());
+        for n in [2, 1, 1, ZONE_ROWS + 5] {
+            let batch: Vec<_> = (0..n).map(|_| row(s, 2)).collect();
+            t.append_rows(&batch).unwrap();
+            rows.extend(batch);
+        }
+        check(&t, &rows);
+    }
+
+    #[test]
+    fn rejected_appends_change_nothing() {
+        let mut t = Table::from_rows(fields(), &[row(&mut 3, 2)]).unwrap();
+        let before = format!("{t:?}");
+        assert!(t.append_rows(&[vec![Value::Null; 5]]).is_err());
+        assert!(t.append_rows(&[vec![Value::Null; 4]]).is_err());
+        let mut renamed = fields();
+        renamed[1].name = "x".into();
+        assert!(t.append(&Table::from_rows(renamed, &[]).unwrap()).is_err());
+        assert_eq!(format!("{t:?}"), before);
+    }
+}

@@ -9,11 +9,30 @@ use std::time::{Duration, Instant};
 /// Never empty: a column without values gets the entry "".
 #[derive(Clone, Debug)]
 pub struct Dictionary {
-    offsets: Vec<usize>,
-    bytes: String,
+    pub(crate) offsets: Vec<usize>,
+    pub(crate) bytes: String,
 }
 
 impl Dictionary {
+    /// From entries in ascending order without duplicates.
+    pub(crate) fn from_sorted<'a>(entries: impl IntoIterator<Item = &'a str>) -> Dictionary {
+        let mut d = Dictionary { offsets: vec![0], bytes: String::new() };
+        for s in entries {
+            d.bytes.push_str(s);
+            d.offsets.push(d.bytes.len());
+        }
+        if d.is_empty() {
+            d.offsets.push(0);
+        }
+        d
+    }
+    /// Entry `c` is `bytes()[offsets()[c]..offsets()[c + 1]]`.
+    pub fn offsets(&self) -> &[usize] {
+        &self.offsets
+    }
+    pub fn bytes(&self) -> &str {
+        &self.bytes
+    }
     #[inline]
     pub fn get(&self, code: u32) -> &str {
         let c = code as usize;
@@ -74,15 +93,8 @@ impl Column {
         let mut sorted: Vec<(&str, u32)> = ids.into_iter().collect();
         sorted.sort_unstable();
         let mut rank = vec![0u32; sorted.len()];
-        let mut dictionary = Dictionary { offsets: vec![0], bytes: String::new() };
-        for (new, (s, old)) in sorted.iter().enumerate() {
-            rank[*old as usize] = new as u32;
-            dictionary.bytes.push_str(s);
-            dictionary.offsets.push(dictionary.bytes.len());
-        }
-        if sorted.is_empty() {
-            dictionary.offsets.push(0);
-        }
+        sorted.iter().enumerate().for_each(|(new, (_, old))| rank[*old as usize] = new as u32);
+        let dictionary = Dictionary::from_sorted(sorted.iter().map(|(s, _)| *s));
         for (r, c) in codes.iter_mut().enumerate() {
             if live(r) {
                 *c = rank[*c as usize];
@@ -90,6 +102,17 @@ impl Column {
         }
         let data = ColumnData::Dictionary { codes, dictionary };
         Some(Column { data, ..self.shell() })
+    }
+
+    /// The plain form of a dictionary-encoded column; `None` for any other.
+    pub fn dictionary_decode(&self) -> Option<Column> {
+        let ColumnData::Dictionary { .. } = &self.data else { return None };
+        let (mut offsets, mut bytes) = (vec![0], String::new());
+        for r in 0..self.len {
+            bytes.push_str(self.text(r).unwrap_or(""));
+            offsets.push(bytes.len());
+        }
+        Some(Column { data: ColumnData::Utf8 { offsets, bytes }, ..self.shell() })
     }
 
     /// Everything but the values, which are the same in any representation.
@@ -104,6 +127,11 @@ impl Column {
     }
 }
 
+/// Most distinct values worth encoding in a column of `rows` rows.
+pub(crate) fn max_distinct(rows: usize) -> usize {
+    (rows / 16).min(1 << 16)
+}
+
 impl Table {
     /// Dictionary-encode utf8 columns that have at least 16 rows per distinct
     /// value, at most 65,536 distinct values, and get smaller by it.
@@ -111,7 +139,7 @@ impl Table {
         let mut reports = Vec::new();
         for (field, column) in self.schema.fields.iter().zip(&mut self.columns) {
             let start = Instant::now();
-            let Some(new) = column.dictionary_encode((self.rows / 16).min(1 << 16)) else { continue };
+            let Some(new) = column.dictionary_encode(max_distinct(self.rows)) else { continue };
             let (bytes_before, bytes_after) = (column.heap_bytes(), new.heap_bytes());
             let ColumnData::Dictionary { dictionary, .. } = &new.data else { continue };
             if bytes_after >= bytes_before {
@@ -162,6 +190,7 @@ mod tests {
             assert_eq!(coded.data_type(), DataType::Utf8);
             assert_eq!((coded.len(), coded.stats()), (plain.len(), plain.stats()));
             (0..plain.len()).for_each(|r| assert_eq!(plain.get(r), coded.get(r)));
+            assert_eq!(format!("{:?}", coded.dictionary_decode().unwrap()), format!("{plain:?}"));
             let ColumnData::Dictionary { dictionary: d, .. } = coded.data() else { panic!() };
             assert!(!d.is_empty());
             assert!((1..d.len() as u32).all(|c| d.get(c - 1) < d.get(c)));
