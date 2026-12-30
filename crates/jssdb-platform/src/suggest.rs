@@ -1,0 +1,409 @@
+//! Proposes a model for a file that nobody has described yet. A proposal is a guess from the
+//! values of one file, so what cannot be known from them is asked.
+
+use crate::csv::{DateFormat, Format, Record, decode, plain_number, records, value};
+use crate::database::ident;
+use crate::model::{Kind, Project, Type, is_name};
+use crate::yaml::quote;
+use jssdb_types::{Meaning, Value};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+
+/// Files to add to a project, and what a person should confirm.
+#[derive(Clone, Debug, Default)]
+pub struct Suggestion {
+    /// Path within the project and content.
+    pub files: Vec<(String, String)>,
+    pub questions: Vec<String>,
+}
+
+struct Column {
+    heading: String,
+    /// In `Rohdaten`.
+    raw: String,
+    /// In the table: the same, unless the project uses that name for something else.
+    name: String,
+    ty: Type,
+    /// A `Merkmal`, not a `Kennzahl`.
+    is_trait: bool,
+    nulls: bool,
+    distinct: usize,
+    /// A number for each row, equal for equal values.
+    codes: Vec<u32>,
+}
+
+/// A valid name close to any text.
+pub fn name_of(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.trim().chars().flat_map(char::to_lowercase) {
+        match c {
+            'ä' => out.push_str("ae"),
+            'ö' => out.push_str("oe"),
+            'ü' => out.push_str("ue"),
+            'ß' => out.push_str("ss"),
+            'é' | 'è' | 'ê' => out.push('e'),
+            c if c.is_ascii_alphanumeric() => out.push(c),
+            _ if !out.is_empty() && !out.ends_with('_') => out.push('_'),
+            _ => {}
+        }
+    }
+    let mut out = out.trim_end_matches('_').to_string();
+    if !out.starts_with(|c: char| c.is_ascii_lowercase()) {
+        out = format!("spalte_{out}").trim_end_matches('_').into();
+    }
+    // Room for what is added to it.
+    out.truncate(40);
+    out
+}
+
+/// `name`, or with a number behind it if it is taken.
+fn free(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let numbered = (2..).map(|i| format!("{name}_{i}"));
+    std::iter::once(name.to_string()).chain(numbered).find(|n| !taken(n)).unwrap_or_default()
+}
+
+/// Whether some part of a name says that a number only names something.
+fn names_something(name: &str) -> bool {
+    const PARTS: [&str; 17] = [
+        "nr", "no", "nummer", "number", "id", "code", "schluessel", "key", "plz", "zip", "jahr", "year", "monat", "month", "quartal",
+        "quarter", "woche",
+    ];
+    name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel"].iter().any(|e| p.ends_with(e)))
+}
+
+/// Whether sums of a `Kennzahl` mean nothing.
+fn is_rate(name: &str) -> bool {
+    const ENDS: [&str; 13] = [
+        "preis", "price", "prozent", "percent", "quote", "rate", "kurs", "rabatt", "durchschnitt", "steuersatz", "zinssatz", "stundensatz",
+        "average",
+    ];
+    // Not every "satz": "umsatz" is what people sum most.
+    name.split('_').any(|p| p == "satz" || ENDS.iter().any(|e| p.ends_with(e)))
+}
+
+fn all(values: &[&str], ty: Type, format: &Format) -> bool {
+    values.iter().all(|v| value(v, ty, format).is_some())
+}
+
+fn number_type(values: &[&str], format: &Format) -> Option<Type> {
+    let leading_zero = |v: &&str| {
+        let v = v.trim().trim_start_matches('-');
+        v.len() > 1 && v.starts_with('0') && v.as_bytes()[1].is_ascii_digit()
+    };
+    if values.iter().any(leading_zero) {
+        return None;
+    }
+    if all(values, Type::INTEGER, format) {
+        return Some(Type::INTEGER);
+    }
+    let places = |v: &&str| plain_number(v.trim(), format.decimal).map(|n| n.split_once('.').map_or(0, |(_, p)| p.len()));
+    if let Some(scale) = values.iter().map(places).collect::<Option<Vec<_>>>().and_then(|p| p.into_iter().max()) {
+        let ty = Type::decimal(scale.clamp(2, 9) as u8);
+        if scale <= 9 && all(values, ty, format) {
+            return Some(ty);
+        }
+    }
+    all(values, Type::FLOAT, format).then_some(Type::FLOAT)
+}
+
+fn date_type(values: &[&str], format: &Format) -> Option<Type> {
+    let time = Type { ty: Type::INTEGER.ty, meaning: Meaning::Timestamp };
+    [Type::DATE, time].into_iter().find(|t| all(values, *t, format))
+}
+
+/// How the file is written, its records, and what remains unclear.
+fn detect(bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, Vec<Record>), String> {
+    let mut format = Format { latin: std::str::from_utf8(bytes).is_err(), ..Format::default() };
+    if format.latin {
+        questions.push("Die Datei ist kein UTF-8. Ich nehme windows-1252 an. Sind die Umlaute richtig?".into());
+    }
+    let text = decode(bytes, format.latin)?;
+    // The separator that cuts all records into the same number of values, the more the better.
+    let cut = |separator| -> Option<(usize, char, Vec<Record>)> {
+        let r = records(&text, separator).ok()?;
+        let width = r.first()?.values.len();
+        // A heading with separators in it means that some line has too many or too few values.
+        let alone = width > 1 || !r[0].values[0].contains([';', ',', '\t', '|']);
+        (alone && r.iter().all(|r| r.values.len() == width)).then_some((width, separator, r))
+    };
+    let best = [';', ',', '\t', '|'].into_iter().rev().filter_map(cut).max_by_key(|c| c.0);
+    let Some((width, separator, records)) = best else {
+        return Err("die Zeilen haben verschieden viele Werte, egal ob ; , | oder ein Tabulator trennt".into());
+    };
+    if width == 1 {
+        questions.push("Ich finde nur eine Spalte. Ist das richtig, oder trennt ein ungewöhnliches Zeichen die Werte?".into());
+    }
+    if records.len() < 2 {
+        return Err("die Datei braucht eine Zeile mit Überschriften und mindestens eine Zeile mit Werten".into());
+    }
+    format.separator = separator;
+    let columns: Vec<_> = (0..width).map(|i| filled(&records, i)).filter(|c| !c.is_empty()).collect();
+
+    let numbers = |decimal| {
+        let f = Format { decimal, ..format };
+        columns.iter().filter(|c| number_type(c, &f).is_some()).count()
+    };
+    let (comma, point) = (numbers(','), numbers('.'));
+    format.decimal = if comma > point || comma == point && separator == ';' { ',' } else { '.' };
+    // 1.234 is a number either way, but not the same one.
+    let unclear = |v: &&str| {
+        let read = |d| plain_number(v.trim(), d);
+        read(',').is_some() && read('.').is_some() && read(',') != read('.')
+    };
+    if comma == point && let Some(v) = columns.iter().flatten().find(|v| unclear(v)) {
+        let sign = if format.decimal == ',' { "Komma" } else { "Punkt" };
+        questions.push(format!("Zahlen wie {v} sind mehrdeutig. Ich nehme ein {sign} als Dezimalzeichen an. Stimmt das?"));
+    }
+
+    let dates = |date| columns.iter().filter(|c| date_type(c, &Format { date, ..format }).is_some()).count();
+    // The first one with the most.
+    format.date = DateFormat::ALL.into_iter().rev().max_by_key(|d| dates(*d)).unwrap_or(format.date);
+    if format.date == DateFormat::DayFirst && dates(DateFormat::MonthFirst) == dates(DateFormat::DayFirst) {
+        questions.push("Bei den Daten mit / ist unklar, ob zuerst der Tag oder der Monat steht. Ich nehme den Tag an. Stimmt das?".into());
+    }
+    Ok((format, records))
+}
+
+/// The values of a column that are not empty.
+fn filled(records: &[Record], i: usize) -> Vec<&str> {
+    records[1..].iter().map(|r| r.values[i].as_str()).filter(|v| !v.trim().is_empty()).collect()
+}
+
+/// Whether each value of `a` comes with only one value of `b`.
+fn determines(a: &Column, b: &Column) -> bool {
+    let mut seen = HashMap::new();
+    a.codes.iter().zip(&b.codes).all(|(a, b)| *seen.entry(a).or_insert(b) == b)
+}
+
+fn unique(columns: &[&Column]) -> bool {
+    let rows = columns.first().map_or(0, |c| c.codes.len());
+    let mut seen = HashSet::new();
+    (0..rows).all(|r| seen.insert(columns.iter().map(|c| c.codes[r]).collect::<Vec<_>>()))
+}
+
+fn list(names: &[&str]) -> String {
+    format!("[{}]", names.join(", "))
+}
+
+/// Propose a model for a file that will be at `file` in the project, with tables called after `name`.
+pub fn suggest(p: &Project, name: &str, file: &str, bytes: &[u8]) -> Result<Suggestion, String> {
+    if !is_name(name) || name.len() > 40 {
+        return Err(format!("'{name}' geht nicht als Name: höchstens 40 Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
+    }
+    let raw_table = format!("{name}_roh");
+    let view = format!("{name}_sicht");
+    let taken = |n: &String| p.tables.contains_key(n) || p.views.contains_key(n) || p.reports.contains_key(n);
+    if let Some(t) = [name.to_string(), raw_table.clone(), view.clone()].iter().find(|n| taken(n)) {
+        return Err(format!("'{t}' gibt es im Projekt schon. Gib mit --name einen anderen Namen an"));
+    }
+    let mut s = Suggestion::default();
+    let (format, records) = detect(bytes, &mut s.questions)?;
+    let mut columns = profile(p, name, &format, &records, &mut s.questions);
+
+    if let Some(c) = columns.iter().find(|c| columns.iter().filter(|o| o.heading == c.heading).count() > 1) {
+        return Err(format!("die Überschrift \"{}\" kommt in der Datei mehrfach vor oder ist leer", c.heading));
+    }
+    if !columns.iter().any(|c| c.is_trait) {
+        let Some(c) = columns.iter_mut().find(|c| c.ty != Type::FLOAT) else {
+            return Err("alle Spalten sind Gleitkommazahlen, daraus lässt sich kein Merkmal ableiten".into());
+        };
+        c.is_trait = true;
+        s.questions.push(format!("Keine Spalte sieht nach einem Merkmal aus. Ich nehme '{}'. Stimmt das?", c.name));
+    }
+    let traits: Vec<&Column> = columns.iter().filter(|c| c.is_trait).collect();
+    let measures: Vec<&Column> = columns.iter().filter(|c| !c.is_trait).collect();
+
+    // A trait that another one determines belongs to it: the name of a product to its number.
+    let determined = |i: usize| {
+        traits.iter().enumerate().any(|(j, a)| {
+            // Dates and answers determine others only by chance.
+            let can = i != j && !a.nulls && a.ty.meaning == Meaning::Plain && a.ty != Type::BOOL;
+            can && determines(a, traits[i]) && (j < i || traits[i].nulls || !determines(traits[i], a))
+        })
+    };
+    let (mut key, mut attributes) = (Vec::new(), Vec::new());
+    for (i, t) in traits.iter().enumerate() {
+        if t.nulls || determined(i) { attributes.push(*t) } else { key.push(*t) }
+    }
+    let kind = if !key.is_empty() && unique(&key) { Kind::State } else { Kind::Movements };
+    let names = |c: &[&Column]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+
+    // Reports by month are what most people want first.
+    let date = traits.iter().find(|t| matches!(t.ty.meaning, Meaning::Date | Meaning::Timestamp));
+    let month_free = p.traits.get("monat").is_none_or(|t| t.ty == Type::INTEGER) && !is_measure(p, "monat");
+    let month = date.filter(|_| month_free && !measures.is_empty() && !columns.iter().any(|c| c.name == "monat" || c.raw == "monat"));
+
+    for t in &traits {
+        if !p.traits.contains_key(&t.name) {
+            let text = format!("merkmal: {}\ntyp: {}\nbezeichnung: {}\n", t.name, t.ty.name(), quote(t.heading.trim()));
+            s.files.push((format!("merkmale/{}.yaml", t.name), text));
+        }
+    }
+    if month.is_some() && !p.traits.contains_key("monat") {
+        s.files.push(("merkmale/monat.yaml".into(), "merkmal: monat\ntyp: ganzzahl\nbezeichnung: \"Monat (JJJJMM)\"\n".into()));
+    }
+
+    let mut raw = format!("tabelle: {raw_table}\nart: rohdaten\ndatei: {}\n", quote(file));
+    let encoding = if format.latin { "windows-1252" } else { "utf-8" };
+    let _ = write!(
+        raw,
+        "trennzeichen: {}\ndezimalzeichen: \"{}\"\ndatumsformat: {}\nzeichensatz: {encoding}\nfelder:\n",
+        quote(&format.separator.to_string()), format.decimal, format.date.name()
+    );
+    for c in &columns {
+        // A flow map ends a plain scalar at a comma.
+        let _ = writeln!(raw, "  {}: {{typ: {}, spalte: {}}}", c.raw, quote(&c.ty.name()), quote(c.heading.trim()));
+    }
+    s.files.push((format!("tabellen/{raw_table}.yaml"), raw));
+
+    let sql_file = format!("umrechnungen/{name}.sql");
+    let (key_names, mut more) = (names(&key), names(&attributes));
+    more.extend(month.map(|_| "monat".to_string()));
+    let list_of = |n: &[String]| list(&n.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut table = format!("tabelle: {name}\n");
+    if kind == Kind::State {
+        let _ = write!(table, "art: bestand\nschluessel: {}\n", list_of(&key_names));
+        if !more.is_empty() {
+            let _ = writeln!(table, "felder: {}", list_of(&more));
+        }
+    } else {
+        let _ = write!(table, "art: bewegungen\nmerkmale: {}\n", list_of(&[key_names.clone(), more].concat()));
+    }
+    if !measures.is_empty() {
+        table.push_str("kennzahlen:\n");
+    } else if kind == Kind::Movements {
+        table.push_str("kennzahlen: {}\n");
+    }
+    for m in &measures {
+        let update = if kind == Kind::State { ", aktualisieren: ueberschreiben" } else { "" };
+        let _ = writeln!(table, "  {}: {{typ: {}{update}}}", m.name, quote(&m.ty.name()));
+    }
+    let _ = writeln!(table, "aus: {sql_file}");
+    s.files.push((format!("tabellen/{name}.yaml"), table));
+
+    let mut select: Vec<String> = Vec::new();
+    for c in &columns {
+        let alias = if c.raw == c.name { String::new() } else { format!(" AS {}", ident(&c.name)) };
+        select.push(format!("  {}{alias}", ident(&c.raw)));
+    }
+    if let Some(d) = month {
+        let d = ident(&d.raw);
+        select.push(format!("  EXTRACT(YEAR FROM {d}) * 100 + EXTRACT(MONTH FROM {d}) AS \"monat\""));
+    }
+    s.files.push((sql_file, format!("SELECT\n{}\nFROM {}\n", select.join(",\n"), ident(&raw_table))));
+    s.files.push((format!("sichten/{view}.yaml"), format!("sicht: {view}\nvereint: [{name}]\n")));
+
+    match kind {
+        Kind::State => s.questions.push(format!(
+            "Eine Zeile ist eindeutig durch: {}. Kommt sie noch einmal, ersetzt sie die alte. Stimmt das?", key_names.join(", "))),
+        _ => s.questions.push(
+            "Ich finde keinen eindeutigen Schlüssel. Deshalb zählt jede Zeile, auch wenn eine neue Lieferung alte Zeilen wiederholt. Stimmt das?".into()),
+    }
+    let rates: Vec<_> = measures.iter().filter(|m| is_rate(&m.name)).map(|m| m.name.as_str()).collect();
+    if !rates.is_empty() {
+        s.questions.push(format!("Summen über {} ergeben vermutlich keinen Sinn. Im Bericht fehlen sie deshalb. Stimmt das?", rates.join(", ")));
+    }
+    let sums: Vec<&&Column> = measures.iter().filter(|m| !is_rate(&m.name)).collect();
+
+    // Rows of a report: a trait with some, but not too many values, rather text than numbers.
+    let is_date = |t: &Column| matches!(t.ty.meaning, Meaning::Date | Meaning::Timestamp);
+    let fit = |t: &&&Column| (t.distinct < 2 || t.distinct > 50, is_date(t), t.ty != Type::TEXT);
+    let row = traits.iter().min_by_key(fit).filter(|t| !is_date(t) || month.is_none());
+    if let (Some(row), false) = (row, sums.is_empty()) {
+        let shown: Vec<_> = sums.iter().take(3).map(|m| m.name.as_str()).collect();
+        let column = if month.is_some() { "spalten: monat\n" } else { "" };
+        s.files.push((
+            format!("berichte/{name}_bericht.yaml"),
+            format!("bericht: {name}_bericht\nsicht: {view}\nzeilen: [{}]\n{column}kennzahlen: {}\n", row.name, list(&shown)),
+        ));
+        let reserved = ["version", "differenz", "nutzer", "zeit"].contains(&row.name.as_str());
+        if let Some(m) = sums.iter().find(|m| m.ty != Type::FLOAT).filter(|_| !reserved) {
+            let more = if month.is_some() { ", monat" } else { "" };
+            s.files.push((
+                format!("planungen/{name}_planung.yaml"),
+                format!("planung: {name}_planung\nbasis: {view}\nmerkmale: [{}{more}]\nkennzahl: {}\nversionen: [plan]\n", row.name, m.name),
+            ));
+        }
+    }
+    Ok(s)
+}
+
+fn is_measure(p: &Project, name: &str) -> bool {
+    p.tables.values().any(|t| t.kind != Kind::Raw && t.fields.iter().any(|f| f.name == name))
+}
+
+fn profile(p: &Project, table: &str, format: &Format, records: &[Record], questions: &mut Vec<String>) -> Vec<Column> {
+    let mut columns: Vec<Column> = Vec::new();
+    for (i, heading) in records[0].values.iter().enumerate() {
+        let values = filled(records, i);
+        let used = |n: &str| columns.iter().any(|c| c.raw == n || c.name == n) || ["ladung", "pruefsumme"].contains(&n);
+        let raw = free(&name_of(heading), used);
+        let is_bool = !values.is_empty() && all(&values, Type::BOOL, format);
+        let ty = match values.is_empty() {
+            true => Type::TEXT,
+            _ if is_bool => Type::BOOL,
+            _ => date_type(&values, format).or_else(|| number_type(&values, format)).unwrap_or(Type::TEXT),
+        };
+        if values.is_empty() {
+            questions.push(format!("Die Spalte \"{}\" ist leer. Ich nehme Text an. Was soll darin stehen?", heading.trim()));
+        }
+        let mut numbers = HashMap::new();
+        let mut code = |r: &Record| {
+            let v = value(&r.values[i], ty, format).unwrap_or(Value::Null).to_string();
+            let next = numbers.len() as u32;
+            *numbers.entry(v).or_insert(next)
+        };
+        let codes: Vec<u32> = records[1..].iter().map(&mut code).collect();
+        let nulls = values.len() < codes.len();
+        let distinct = numbers.len() - usize::from(nulls);
+
+        let plain = ty == Type::INTEGER;
+        let known = p.traits.get(&raw).is_some_and(|t| t.ty == ty);
+        let is_trait = known || !ty.is_number() || plain && names_something(&raw);
+        // The same name must mean the same everywhere.
+        let clash = match is_trait {
+            true => p.traits.get(&raw).is_some_and(|t| t.ty != ty) || is_measure(p, &raw),
+            false => p.traits.contains_key(&raw),
+        };
+        let name = if clash { free(&format!("{table}_{raw}"), |n| used(n) || p.traits.contains_key(n) || is_measure(p, n)) } else { raw.clone() };
+        if clash {
+            questions.push(format!("'{raw}' gibt es im Projekt schon mit anderer Bedeutung oder anderem Typ. Ich nenne die neue Spalte '{name}'. Passt das?"));
+        }
+        columns.push(Column { heading: heading.clone(), raw, name, ty, is_trait, nulls, distinct, codes });
+    }
+    columns
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_become_valid() {
+        for (text, name) in [("Umsatz (€)", "umsatz"), ("Größe in m²", "groesse_in_m"), ("2027", "spalte_2027"), ("€", "spalte"), ("", "spalte")] {
+            assert_eq!(name_of(text), name);
+            assert!(is_name(name));
+        }
+    }
+
+    #[test]
+    fn sums_of_rates_are_avoided() {
+        for (name, rate) in [("umsatz", false), ("absatz_stueck", false), ("einzelpreis_netto", true), ("steuersatz", true), ("strategie", false)] {
+            assert_eq!(is_rate(name), rate, "{name}");
+        }
+    }
+
+    #[test]
+    fn formats_are_recognized() {
+        let find = |s: &str| {
+            let mut q = Vec::new();
+            let f = detect(s.as_bytes(), &mut q).unwrap().0;
+            (f.separator, f.decimal, f.date, q.len())
+        };
+        assert_eq!(find("a;b;c\n1,5;x,y;01.02.2027\n"), (';', ',', DateFormat::German, 0));
+        assert_eq!(find("a,b\n1.5,2027-01-02\n"), (',', '.', DateFormat::Iso, 0));
+        assert_eq!(find("a,b\n\"1,234.5\",12/31/2027\n"), (',', '.', DateFormat::MonthFirst, 0));
+        assert_eq!(find("a\tb\n1.234\t1/2/2027\n"), ('\t', '.', DateFormat::DayFirst, 2));
+        assert!(detect(b"a,b\n1\n", &mut Vec::new()).is_err());
+    }
+}

@@ -18,6 +18,7 @@ jssdb-persist.workspace = true
 jssdb-parquet.workspace = true
 jssdb-optimizer.workspace = true
 jssdb-engine.workspace = true
+jssdb-platform.workspace = true
 
 [[bin]]
 name = "jssdb"

@@ -54,6 +54,9 @@ jssdb - JSSDB command line
                                             log is damaged; --into copies it to a new directory
                                             and leaves the damaged one as it is
 
+  jssdb app      COMMAND PROJECT ...        data models and reports from text files, in German;
+                                            'jssdb app' lists the commands
+
 TABLES: --table NAME=FILE (repeatable) [LOAD] or --data DIR, a database directory
         --salvage with --data: work with the intact tables although others are damaged;
         a damaged one is kept until 'drop', 'import' or 'recover --replace' names it
@@ -607,6 +610,7 @@ fn run(args: Vec<String>) -> AnyResult<()> {
     };
     match cmd.as_str() {
         "help" | "--help" | "-h" => println!("{USAGE}"),
+        "app" => jssdb_platform::run(rest, &mut std::io::stdout())?,
         "hardware" => {
             let h = jssdb_hardware::detect();
             println!("cpu       {}", h.cpu_name.as_deref().unwrap_or("unknown"));

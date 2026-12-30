@@ -19,6 +19,7 @@ data you cannot lose. See [known limitations](docs/known-limitations.md).
 - **Adaptive storage**: zone maps, dictionary-encoded text, and layout advice from the workload.
 - **Loading** [CSV](docs/storage-design.md#loading-csv) and [Parquet](docs/storage-design.md#loading-parquet) files.
 - **[Persistence](docs/storage-design.md)**: durable inserts, deletes and updates through a log, checkpoints, crash recovery.
+- **[Platform](docs/platform.md)**, first stage: data models and reports from text files, proposed from a CSV file.
 - **JQIR**, a typed, versioned, validated plan format with text and binary forms.
 - **Exact float sums**: `SUM(f64)` is correctly rounded, so row order, threads, layout and device cannot
   change any result.
@@ -74,6 +75,7 @@ Windows, including the comparison with DuckDB. The checks do not cover:
 [Engine](docs/engine.md) ·
 [SQL](docs/sql.md) ·
 [Server](docs/server.md) ·
+[Platform](docs/platform.md) ·
 [JQIR specification](docs/jqir-specification.md) ·
 [Execution](docs/execution-engine.md) ·
 [JIT](docs/jit.md) ·
