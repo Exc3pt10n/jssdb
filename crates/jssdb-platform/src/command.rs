@@ -5,6 +5,7 @@ use crate::check::check;
 use crate::model::Project;
 use crate::access::{EVERYTHING, Reach};
 use crate::report::report;
+use crate::tls::Tls;
 use crate::users::{User, Users, hash, new_password, user_name};
 use crate::runs::{Run, now, user};
 use crate::suggest::{name_of, suggest};
@@ -13,7 +14,7 @@ use jssdb_persist::Store;
 use jssdb_storage::Database;
 use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
@@ -30,6 +31,9 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app bericht    PROJEKT NAME               einen Bericht zeigen
   jssdb app starten    PROJEKT [--port N]         Berichte und Planung im Browser, nur auf diesem
                                                   Rechner, bis Strg+C (sonst Port 4080)
+           [--adresse IP --zertifikat DATEI --schluessel DATEI]
+                                                  verschlüsselt und auch für andere Rechner; dafür
+                                                  muss es Nutzer geben. 0.0.0.0 steht für alle Adressen
   jssdb app nutzer     PROJEKT                    zeigen, wer sich anmelden darf
   jssdb app nutzer     PROJEKT NAME [--rollen A,B] [--neues-passwort | --loeschen]
                                                   anlegen oder ändern. Sobald es Nutzer gibt, verlangt
@@ -52,7 +56,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let mut sheet = None;
     let mut port = None;
     let (mut anew, mut renew, mut delete) = (false, false, false);
-    let mut roles = None;
+    let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
@@ -61,6 +65,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             "--blatt" => &mut sheet,
             "--port" => &mut port,
             "--rollen" => &mut roles,
+            "--adresse" => &mut address,
+            "--zertifikat" => &mut certificate,
+            "--schluessel" => &mut key,
             "--neues-passwort" => {
                 renew = true;
                 continue;
@@ -89,8 +96,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if anew && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
         return Err("--neu gehört nur zu 'vorschau' und 'ausfuehren'".into());
     }
-    if port.is_some() && positional.first() != Some(&"starten") {
-        return Err("--port gehört nur zu 'starten'".into());
+    if [&port, &address, &certificate, &key].iter().any(|o| o.is_some()) && positional.first() != Some(&"starten") {
+        return Err("--port, --adresse, --zertifikat und --schluessel gehören nur zu 'starten'".into());
     }
     if (roles.is_some() || renew || delete) && !matches!(positional[..], ["nutzer", _, _]) {
         return Err("--rollen, --neues-passwort und --loeschen gehören nur zu 'nutzer PROJEKT NAME'".into());
@@ -153,16 +160,22 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         ["starten", project] => {
             let p = checked(project)?;
             let port: u16 = port.map_or(Ok(4080), |p| p.parse().map_err(|_| format!("'{p}' ist kein Port")))?;
+            let ip: IpAddr = address.map_or(Ok(Ipv4Addr::LOCALHOST.into()), |a| a.parse().map_err(|_| format!("'{a}' ist keine IP-Adresse")))?;
+            let tls = match (certificate, key) {
+                (None, None) => None,
+                (Some(c), Some(k)) => Some(Tls::read(Path::new(&c), Path::new(&k))?),
+                _ => return Err("--zertifikat und --schluessel gehören zusammen".into()),
+            };
             let mut s = open(&database(project))?;
             // Each start makes room for the entries to come.
             if s.log_bytes() > MAX_LOG {
                 s.checkpoint().map_err(|e| e.to_string())?;
             }
-            let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("Port {port}: {e}"))?;
-            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-            say(out, &format!("Läuft auf http://127.0.0.1:{port} bis Strg+C"))?;
+            let listener = TcpListener::bind((ip, port)).map_err(|e| format!("{ip}, Port {port}: {e}"))?;
+            let at = listener.local_addr().map_err(|e| e.to_string())?;
+            say(out, &format!("Läuft auf {}://{at} bis Strg+C", if tls.is_some() { "https" } else { "http" }))?;
             out.flush().map_err(|e| e.to_string())?;
-            serve(&listener, p, s).map_err(|e| e.to_string())
+            serve(&listener, p, s, tls).map_err(|e| e.to_string())
         }
         _ => Err(format!("so geht der Befehl nicht\n\n{USAGE}")),
     }

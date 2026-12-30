@@ -1,14 +1,17 @@
-//! Reports and planning forms in a browser on the same computer.
+//! Reports and planning forms in a browser.
 
-use crate::http::{self, Request, Response, list, text};
+use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::model::{Project, Trait};
 use crate::planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, enter, mask};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::build::compute;
 use crate::runs::{Run, last, next_due, now, show_time, user};
 use crate::report::{Pivot, report, show_measure, show_with, today};
+use crate::tls::Tls;
 use crate::users::{Sessions, User, Users};
 use jssdb_persist::Store;
+use rustls::{ServerConnection, StreamOwned};
+use std::io::{Read, Write};
 use jiff::tz::TimeZone;
 use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
@@ -38,24 +41,26 @@ struct Web {
     sessions: Sessions,
     /// There were users at the start. If their file disappears, nobody may do anything.
     closed: bool,
+    tls: Option<Tls>,
     connections: AtomicUsize,
     /// Held during a run, so that there is one at a time.
     running: Mutex<()>,
 }
 
-/// Answer until the program ends. The listener must be bound to the loopback interface, because
-/// passwords would cross a network unencrypted, and without users everybody may read and plan.
-pub fn serve(listener: &TcpListener, project: Project, store: Store) -> std::io::Result<()> {
+/// Answer until the program ends. Other computers can be let in only with encryption, because
+/// passwords cross the network, and with users, because otherwise everybody may read and plan.
+pub fn serve(listener: &TcpListener, project: Project, store: Store, tls: Option<Tls>) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
-    if !addr.ip().is_loopback() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "nur auf dem eigenen Rechner erlaubt"));
-    }
     let app = Mutex::new(App { project, store, actuals: HashMap::new() });
     let invalid = |e: String| std::io::Error::other(e);
     let users = Users::of(&app.lock().unwrap_or_else(PoisonError::into_inner).project.root);
     let closed = users.read().map_err(invalid)?.is_some();
+    if !addr.ip().is_loopback() && (tls.is_none() || !closed) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+            "für andere Rechner braucht es ein Zertifikat (--zertifikat und --schluessel) und Nutzer (jssdb app nutzer)"));
+    }
     let sessions = Sessions::new().map_err(invalid)?;
-    let web = Arc::new(Web { app, addr, user: user(), users, sessions, closed, connections: AtomicUsize::new(0), running: Mutex::new(()) });
+    let web = Arc::new(Web { app, addr, user: user(), users, sessions, closed, tls, connections: AtomicUsize::new(0), running: Mutex::new(()) });
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
     for stream in listener.incoming() {
@@ -189,19 +194,38 @@ impl Web {
 
     fn converse(&self, stream: &TcpStream) {
         // Whoever sends something else gets no answer, and errors here are theirs.
-        let Ok(request) = http::read(stream) else { return };
+        let mut plain = Hurried::new(stream);
+        let Some(tls) = &self.tls else { return self.exchange(&mut plain, Hurried::restart) };
+        let Ok(connection) = ServerConnection::new(tls.config()) else { return };
+        let mut stream = StreamOwned::new(connection, plain);
+        self.exchange(&mut stream, |s| s.sock.restart());
+        // Tells the browser that nothing was cut off.
+        stream.conn.send_close_notify();
+        let _ = stream.flush();
+    }
+
+    fn exchange<S: Read + Write>(&self, stream: &mut S, restart: impl Fn(&mut S)) {
+        let Ok(request) = http::read(&mut *stream) else { return };
         let response = match self.answer(&request) {
             Ok(response) => response,
             Err((status, message)) => {
                 Response { status, kind: "application/json", body: format!("{{\"fehler\":{}}}", text(&message)), cookie: None }
             }
         };
-        let _ = http::write(stream, &response);
+        restart(stream);
+        let _ = http::write(stream, &response, self.tls.is_some());
     }
 
     /// Whether this server's own page sent the request. Another page can make the browser send
     /// requests here too, or give its own name the address 127.0.0.1.
     fn is_ours(&self, r: &Request) -> bool {
+        if self.tls.is_some() {
+            // The certificate already proves the name, so it only has to be the same in both.
+            let own = r.header("host").map(|h| format!("https://{h}"));
+            return own.is_some()
+                && r.header("origin").is_none_or(|o| own.as_deref() == Some(o))
+                && (r.method == "GET" || r.header("x-jssdb") == Some("1"));
+        }
         let names = [format!("127.0.0.1:{}", self.addr.port()), format!("localhost:{}", self.addr.port())];
         let host = r.header("host").is_some_and(|h| names.iter().any(|n| n == h));
         let origin = r.header("origin").is_none_or(|o| names.iter().any(|n| o == format!("http://{n}")));

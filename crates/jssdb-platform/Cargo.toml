@@ -19,6 +19,8 @@ calamine = "0.41"
 jiff = "1.1"
 argon2 = "0.6"
 getrandom = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rust_xlsxwriter = "0.107"
