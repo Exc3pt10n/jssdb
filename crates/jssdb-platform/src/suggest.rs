@@ -267,9 +267,21 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
     let month_free = p.traits.get("monat").is_none_or(|t| t.ty == Type::INTEGER) && !is_measure(p, "monat");
     let month = date.filter(|_| month_free && !measures.is_empty() && !columns.iter().any(|c| c.name == "monat" || c.raw == "monat"));
 
+    // A table that only says more about one trait holds its master data.
+    let master = (kind == Kind::State && key.len() == 1 && measures.is_empty() && !attributes.is_empty()).then(|| {
+        let text = attributes.iter().filter(|a| a.ty == Type::TEXT).max_by_key(|a| a.distinct);
+        let text = text.map_or(String::new(), |t| format!("text: {}\n", t.name));
+        (key[0], format!("stammdaten: {name}\n{text}"))
+    });
+    if let Some((of, lines)) = master.as_ref().filter(|(of, _)| p.traits.contains_key(&of.name)) {
+        s.questions.push(format!(
+            "Die Datei beschreibt das Merkmal '{}'. Sollen Berichte ihre Spalten nutzen, dann ergänze merkmale/{}.yaml um: {}",
+            of.name, of.name, lines.trim_end().replace('\n', ", ")));
+    }
     for t in &traits {
         if !p.traits.contains_key(&t.name) {
-            let text = format!("merkmal: {}\ntyp: {}\nbezeichnung: {}\n", t.name, t.ty.name(), quote(t.heading.trim()));
+            let more = master.as_ref().filter(|(of, _)| of.name == t.name).map_or("", |(_, lines)| lines);
+            let text = format!("merkmal: {}\ntyp: {}\nbezeichnung: {}\n{more}", t.name, t.ty.name(), quote(t.heading.trim()));
             s.files.push((format!("merkmale/{}.yaml", t.name), text));
         }
     }

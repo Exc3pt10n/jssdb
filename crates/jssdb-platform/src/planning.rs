@@ -1,16 +1,16 @@
 //! Planning: what was planned is a journal of differences, so nothing is ever overwritten and
 //! every entry says who made it and when.
 
-use crate::check::view_sql;
+use crate::check::{texts, view_sql};
 use crate::csv::{self, Format};
 use crate::database::{ident, query};
 use crate::model::{Journal, Planning, Project, Type};
-use crate::report::{compare, show_measure};
+use crate::report::{compare, today, show_measure};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// More would fit neither a screen nor a browser.
@@ -57,6 +57,8 @@ pub struct Mask {
     pub rows: Vec<Field>,
     pub column: Option<Field>,
     pub measure: Field,
+    /// Texts for the values of `rows` and at the end of `column`.
+    pub texts: Vec<HashMap<String, String>>,
     pub across: Vec<Value>,
     /// The `Merkmale` of a row, a cell for each value of `across`, and their sum.
     pub lines: Vec<(Vec<Value>, Vec<Cell>, Cell)>,
@@ -112,18 +114,26 @@ fn planned(name: &str, plan: &Planning, version: &str, db: &Database) -> Result<
 
 /// The sums of `ist` for one planning. They stay right until the next run.
 #[derive(Debug)]
-pub struct Actual(BTreeMap<Key, i64>);
+pub struct Actual {
+    sums: BTreeMap<Key, i64>,
+    texts: Vec<HashMap<String, String>>,
+    /// The day of the `Stammdaten`. On another one both may differ.
+    pub day: i64,
+}
 
 pub fn actual(p: &Project, name: &str, db: &Database) -> Result<Actual, String> {
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
-    Ok(Actual(sums(plan, &plan.measure.0, &format!("{} AS sicht", view_sql(p, &plan.view.0)), db)?.1))
+    let (day, needed) = (today(), plan.traits.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>());
+    let from = format!("{} AS sicht", view_sql(p, &plan.view.0, &needed, day));
+    let texts = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
+    Ok(Actual { sums: sums(plan, &plan.measure.0, &from, db)?.1, texts, day })
 }
 
 pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, db: &Database) -> Result<Mask, String> {
     let plan = planning(p, name, version)?;
     let (mut fields, planned) = planned(name, plan, version, db)?;
     let mut cells: BTreeMap<Key, Cell> = BTreeMap::new();
-    for (key, v) in &actual.0 {
+    for (key, v) in &actual.sums {
         cells.entry(key.clone()).or_default().actual = Some(*v);
     }
     for (key, v) in planned {
@@ -159,7 +169,7 @@ pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, db: &Databa
         totals.0[at].add(cell)?;
         totals.1.add(cell)?;
     }
-    Ok(Mask { rows: fields, column, measure, across, lines, totals })
+    Ok(Mask { texts: actual.texts.clone(), rows: fields, column, measure, across, lines, totals })
 }
 
 /// One new value in a form.
@@ -237,7 +247,7 @@ pub fn copy_actual(p: &Project, name: &str, version: &str, user: &str, store: &m
     if !planned(name, plan, version, store.database())?.1.is_empty() {
         return Err(format!("in '{version}' steht schon etwas. Die Ist-Werte lassen sich nur in eine leere Version übernehmen"));
     }
-    let entries: Vec<_> = actual(p, name, store.database())?.0.into_iter().map(|(k, v)| (k.0, v)).collect();
+    let entries: Vec<_> = actual(p, name, store.database())?.sums.into_iter().map(|(k, v)| (k.0, v)).collect();
     if entries.is_empty() {
         return Err("es gibt keine Ist-Werte".into());
     }

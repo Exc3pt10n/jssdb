@@ -491,3 +491,63 @@ fn a_parquet_file_is_a_source() {
         "A1|2027-01-31|10|12.50", "A1|2027-02-28|NULL|0.00", "Ü2|2027-01-31|-3|1000.25",
     ]);
 }
+
+#[test]
+fn reports_use_master_data() {
+    let f = sales();
+    f.write("produkte.csv", "Produkt-Nr;Name;Gruppe\n0010;Schraube M4;Verbinder\n0020;Mutter M4;Verbinder\n0030;Hammer;Werkzeug\n");
+    let out = f.ok(&["vorschlag", "@p", "@produkte.csv"]);
+    assert!(out.contains("ergänze merkmale/produkt_nr.yaml um: stammdaten: produkte, text: name"), "{out}");
+    f.change("p/merkmale/produkt_nr.yaml", "typ:", "stammdaten: produkte\ntext: name\ntyp:");
+    // The group has master data of its own.
+    f.write("gruppen.csv", "Gruppe;Bereich\nVerbinder;Metall\nWerkzeug;Handel\n");
+    f.ok(&["vorschlag", "@p", "@gruppen.csv"]);
+    f.change("p/merkmale/gruppe.yaml", "typ:", "stammdaten: gruppen\ntyp:");
+    let report = "bericht: b\nsicht: absatz_sicht\nzeilen: [bereich, gruppe, produkt_nr]\nspalten: region\nkennzahlen: [menge]\nzwischensummen: ja\n";
+    f.write("p/berichte/b.yaml", report);
+    f.write("p/daten/absatz.csv", format!("{SALES}09.02.2027;0040;Neu;Nord;3;1,00\n"));
+    f.ok(&["ausfuehren", "@p"]);
+    let want = "\
+bereich  gruppe     produkt_nr        Nord  Süd
+Metall   Verbinder  0010 Schraube M4    95   10
+Metall   Verbinder  0020 Mutter M4      51  200
+Metall   Verbinder  Summe              146  210
+Metall   Summe                         146  210
+(leer)   (leer)     0040                 3
+(leer)   (leer)     Summe                3
+(leer)   Summe                           3
+Summe                                  149  210
+";
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), want);
+    // Planning on the group that only the master data know.
+    f.write("p/planungen/g.yaml", "planung: g\nbasis: absatz_sicht\nmerkmale: [gruppe, monat]\nkennzahl: menge\nversionen: [plan]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let m = mask(&p, "g", "plan", &actual(&p, "g", store.database()).unwrap(), store.database()).unwrap();
+    assert_eq!(m.lines.iter().map(|l| l.2.actual).collect::<Vec<_>>(), [Some(356), Some(3)]);
+    drop(store);
+
+    f.change("p/merkmale/produkt_nr.yaml", "text: name", "text: nam");
+    f.change("p/merkmale/gruppe.yaml", "stammdaten: gruppen", "stammdaten: absatz");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("'nam' steht nicht in 'felder' der Tabelle 'produkte', meinst du 'name'?"), "{e}");
+    assert!(e.contains("merkmale/gruppe.yaml:2: Stammdaten müssen ein Bestand mit dem Schlüssel [gruppe] sein"), "{e}");
+}
+
+#[test]
+fn master_data_change_over_time() {
+    let f = sales();
+    f.write("p/merkmale/gueltig_ab.yaml", "merkmal: gueltig_ab\ntyp: datum\n");
+    f.write("p/merkmale/leitung.yaml", "merkmal: leitung\ntyp: text\n");
+    f.write("p/tabellen/regionen_roh.yaml", "tabelle: regionen_roh\nart: rohdaten\ndatei: daten/r.csv\nfelder: {region: text, gueltig_ab: datum, leitung: text}\n");
+    f.write("p/daten/r.csv", "region,gueltig_ab,leitung\nNord,2020-01-01,Kim\nNord,2026-07-01,Lee\nNord,2999-01-01,Max\nSüd,2026-08-01,Kim\n");
+    f.write("p/tabellen/regionen.yaml", "tabelle: regionen\nart: bestand\nschluessel: [region, gueltig_ab]\nfelder: leitung\naus: r.sql\n");
+    f.write("p/r.sql", "SELECT * FROM (SELECT region, gueltig_ab, leitung FROM regionen_roh) AS r");
+    f.change("p/merkmale/region.yaml", "typ:", "stammdaten: regionen\ntyp:");
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: absatz_sicht\nzeilen: leitung\nkennzahlen: menge\n");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "leitung  menge\nKim        210\nLee        146\n");
+    f.change("p/berichte/b.yaml", "zeilen", "stichtag: 2026-06-30\nzeilen");
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "leitung  menge\nKim        146\n(leer)     210\n");
+}

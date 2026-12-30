@@ -77,6 +77,10 @@ impl Type {
 pub struct Trait {
     pub ty: Type,
     pub label: String,
+    /// The table that knows more about each value: `Stammdaten`.
+    pub master: Option<(String, usize)>,
+    /// The column of that table that is shown next to a value.
+    pub text: Option<(String, usize)>,
     pub line: usize,
 }
 
@@ -154,6 +158,10 @@ pub struct Report {
     pub rows: Vec<(String, usize)>,
     pub column: Option<(String, usize)>,
     pub measures: Vec<(String, usize)>,
+    /// Sums for each value of the outer `Merkmale`, and one of everything.
+    pub subtotals: bool,
+    /// The day for which `Stammdaten` that change over time are looked up, or today.
+    pub day: Option<i64>,
     pub line: usize,
 }
 
@@ -401,13 +409,17 @@ impl Project {
         let mut p = Project { root: root.into(), ..Project::default() };
         let mut problems = Vec::new();
         p.traits = each(root, TRAITS, &mut problems, |r| {
-            r.only(&["merkmal", "typ", "bezeichnung"]);
+            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text"]);
             let ty = r.ty("typ")?;
             if ty == Type::FLOAT {
                 r.problem(r.line, "ein Merkmal kann keine Gleitkommazahl sein, weil sich solche Werte nicht sicher vergleichen lassen");
             }
             let label = r.text("bezeichnung").map(|t| t.0);
-            Some(Trait { ty, label: label.unwrap_or_default(), line: r.line })
+            let (master, text) = (r.text("stammdaten"), r.text("text"));
+            if let (None, Some((_, line))) = (&master, &text) {
+                r.problem(*line, "'text' nennt eine Spalte der Stammdaten, aber 'stammdaten' fehlt");
+            }
+            Some(Trait { ty, label: label.unwrap_or_default(), master, text, line: r.line })
         })?;
         for (name, t) in &mut p.traits {
             if t.label.is_empty() {
@@ -420,14 +432,22 @@ impl Project {
             Some(View { tables: r.required_list("vereint"), line: r.line })
         })?;
         p.reports = each(root, REPORTS, &mut problems, |r| {
-            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen"]);
+            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
             }
             let (rows, measures) = (r.required_list("zeilen"), r.required_list("kennzahlen"));
             column.truncate(1);
-            Some(Report { view: r.required("sicht")?, rows, column: column.pop(), measures, line: r.line })
+            let subtotals = r.one_of("zwischensummen", &[("ja", true), ("nein", false)]).unwrap_or(false);
+            let day = r.text("stichtag").and_then(|(text, line)| {
+                let day = jssdb_types::time::parse_date(&text);
+                if day.is_none() {
+                    r.problem(line, "'stichtag' muss ein Datum wie 2027-01-31 sein");
+                }
+                day
+            });
+            Some(Report { view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
             r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen"]);

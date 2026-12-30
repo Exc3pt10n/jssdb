@@ -3,7 +3,7 @@
 use crate::http::{self, Request, Response, list, text};
 use crate::model::{Project, Trait};
 use crate::planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, enter, mask};
-use crate::report::{Pivot, report, show, show_measure};
+use crate::report::{Pivot, report, show_measure, show_with, today};
 use jssdb_persist::Store;
 use jssdb_types::{Field, Value};
 use std::collections::HashMap;
@@ -75,7 +75,7 @@ impl Web {
 
     fn mask(&self, name: &str, version: &str) -> Result<String, Failure> {
         let mut app = self.app();
-        if !app.actuals.contains_key(name) {
+        if app.actuals.get(name).is_none_or(|a| a.day != today()) {
             let new = actual(&app.project, name, app.store.database()).map_err(wrong)?;
             app.actuals.insert(name.into(), Arc::new(new));
         }
@@ -190,24 +190,25 @@ fn unit(p: &Project, f: &Field) -> String {
 }
 
 /// `[shown, value to send back]`, where the second is null for an empty `Merkmal`.
-fn trait_value(f: Option<&Field>, v: &Value) -> String {
-    match f {
-        Some(f) if *v != Value::Null => format!("[{},{}]", text(&show(f, v)), text(&f.show(v))),
+fn trait_value(f: Option<&Field>, v: &Value, texts: Option<&HashMap<String, String>>) -> String {
+    match (f, texts) {
+        (Some(f), Some(t)) if *v != Value::Null => format!("[{},{}]", text(&show_with(f, v, t)), text(&f.show(v))),
         _ => "[\"(leer)\",null]".into(),
     }
 }
 
 fn report_json(p: &Project, r: &Pivot) -> String {
     let line = |(keys, cells): &(Vec<Value>, Vec<Value>)| {
-        let keys = list(r.rows.iter().zip(keys).map(|(f, v)| trait_value(Some(f), v)));
+        let is_sum = keys.len() < r.rows.len();
+        let keys = list(r.head(keys).iter().map(|k| text(k)));
         let cells = list(r.measures.iter().cycle().zip(cells).map(|(f, v)| text(&show_measure(f, v))));
-        format!("[{keys},{cells}]")
+        format!("[{keys},{cells},{is_sum}]")
     };
     format!(
         "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{}}}",
         list(r.rows.iter().map(|f| label(p, f))),
         r.column.as_ref().map_or("null".into(), |c| label(p, c)),
-        list(r.across.iter().map(|v| trait_value(r.column.as_ref(), v))),
+        list(r.across.iter().map(|v| text(&r.over(v)))),
         list(r.measures.iter().map(|f| unit(p, f))),
         list(r.lines.iter().map(line)),
     )
@@ -219,14 +220,14 @@ fn mask_json(p: &Project, m: &Mask) -> String {
         format!("[{},{}]", number(c.actual), number(c.plan))
     };
     let line = |(keys, cells, sum): &(Vec<Value>, Vec<Cell>, Cell)| {
-        let keys = list(m.rows.iter().zip(keys).map(|(f, v)| trait_value(Some(f), v)));
+        let keys = list(m.rows.iter().zip(keys).zip(&m.texts).map(|((f, v), t)| trait_value(Some(f), v, Some(t))));
         format!("[{keys},{},{}]", list(cells.iter().map(cell)), cell(sum))
     };
     format!(
         "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahl\":{},\"daten\":{},\"summen\":{},\"gesamt\":{}}}",
         list(m.rows.iter().map(|f| label(p, f))),
         m.column.as_ref().map_or("null".into(), |c| label(p, c)),
-        list(m.across.iter().map(|v| trait_value(m.column.as_ref(), v))),
+        list(m.across.iter().map(|v| trait_value(m.column.as_ref(), v, m.texts.last()))),
         unit(p, &m.measure),
         list(m.lines.iter().map(line)),
         list(m.totals.0.iter().map(cell)),

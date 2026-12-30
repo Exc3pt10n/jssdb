@@ -108,6 +108,23 @@ versionen: [plan, forecast]  # 'ist' always exists and cannot be written
 
 YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is text, so `nein` stays `nein`.
 
+### Master data
+
+A `merkmal` can name a table that says more about each of its values:
+
+```yaml
+merkmal: produkt
+typ: text
+stammdaten: produkte         # a bestand with schluessel: [produkt]
+text: produktname            # one of its felder, shown next to the value
+```
+
+Its `felder` are then available in every report and planning whose `sicht` has the `merkmal`, as if the tables contained them: `zeilen: [produktgruppe, produkt]`. This goes on: if `produktgruppe` has `stammdaten` too, their columns are available as well. A column that the tables have themselves comes from there.
+
+If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one. A report uses the row of today (UTC), or of its `stichtag: 2027-01-31`; a planning always uses today. To keep what was true on the day of each booking, store the attribute with an `umrechnung`.
+
+**Hierarchies** are attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything. Hierarchies of unequal depth are not supported.
+
 ## What a run does
 
 1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. Columns that the model does not know are ignored; a missing one is an error.

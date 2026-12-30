@@ -85,11 +85,11 @@ function showReport(r) {
   if (!r.daten.length) return say("Der Bericht hat noch keine Daten.");
   const single = r.kennzahlen.length === 1;
   const top = el("tr", {}, ...r.zeilen.map((z) => head(z, { className: "links" })));
-  for (const [shown] of r.werte) {
+  for (const shown of r.werte) {
     for (const k of r.kennzahlen) top.append(head(!r.spalte ? k : single ? shown : `${shown} ${k}`));
   }
-  const lines = r.daten.map(([keys, cells]) =>
-    el("tr", {}, ...keys.map(([shown]) => rowHead(shown)), ...cells.map((c) => el("td", { textContent: c }))));
+  const lines = r.daten.map(([keys, cells, sum]) =>
+    el("tr", { className: sum ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c) => el("td", { textContent: c }))));
   $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines)));
 }
 

@@ -4,6 +4,7 @@
 use crate::check::{broken_sql, columns};
 use crate::csv;
 use crate::database::{query, rows_for};
+use crate::report::add;
 use crate::source;
 use crate::model::{Journal, Kind, Planning, Project, Table, Type, Update};
 use jssdb_persist::Store;
@@ -348,7 +349,7 @@ impl State<'_> {
             for (i, v) in row.into_iter().enumerate().skip(keys) {
                 let adds = i >= first_measure && self.t.fields[i - first_measure].update == Update::Add;
                 if adds {
-                    old[i] = sum(&old[i], &v).ok_or_else(|| format!("'{}' wird zu groß", self.schema[i].name))?;
+                    old[i] = add(&old[i], &v).ok_or_else(|| format!("'{}' wird zu groß", self.schema[i].name))?;
                 } else if last == delivery && old[i] != v {
                     let show = |v: &Value, i: usize| self.schema[i].show(v);
                     let key: Vec<_> = (0..keys).map(|k| format!("{} {}", self.schema[k].name, show(&old[k], k))).collect();
@@ -367,16 +368,6 @@ impl State<'_> {
         }
         Ok(())
     }
-}
-
-/// NULL counts as nothing. `None` on overflow.
-fn sum(a: &Value, b: &Value) -> Option<Value> {
-    Some(match (a, b) {
-        (Value::Null, v) | (v, Value::Null) => v.clone(),
-        (Value::Int64(a), Value::Int64(b)) => Value::Int64(a.checked_add(*b)?),
-        (Value::Float64(a), Value::Float64(b)) => Value::Float64(a + b),
-        _ => return None,
-    })
 }
 
 /// The rows of a stored `Bestand` whose keys occur in `new`: where they are, and what they say.
