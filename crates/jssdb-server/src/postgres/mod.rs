@@ -1,12 +1,13 @@
 //! The PostgreSQL protocol, so that its drivers and tools can be used: `docs/postgres.md`. What a statement does is
 //! decided where it is for the server's own protocol; this only translates.
 
+mod catalog;
 mod command;
 mod settings;
 mod types;
 mod wire;
 
-use crate::{Answer, Failure, Registration, Shared, discard, linger, run_plan};
+use crate::{Answer, Failure, Registration, Shared, discard, linger, run_plan, stopped};
 use crate::session::{Session, State};
 use command::{Command, classify, split};
 use jssdb_execution::{Backend, QueryResult, VectorOptions, execute_with};
@@ -277,20 +278,44 @@ fn constants(user: &str, database: &str, id: i32) -> Vec<(&'static str, Value)> 
     ]
 }
 
+/// A column of a result as the client gets to know it.
+#[derive(Clone)]
+struct Column {
+    name: String,
+    oid: u32,
+    /// In bytes, or negative if it varies.
+    size: i16,
+    modifier: i32,
+}
+
+impl From<&Field> for Column {
+    fn from(f: &Field) -> Column {
+        let (size, modifier) = types::size(f);
+        Column { name: f.name.clone(), oid: types::oid((f.ty, f.meaning)), size, modifier }
+    }
+}
+
+/// The parameters of a statement: for the SQL frontend, or for a query of system tables.
+enum Params {
+    Sql(Vec<(ParamType, Value)>),
+    System(Vec<(u32, catalog::V)>),
+}
+
 struct Prepared {
     sql: String,
     command: Command,
+    /// For the SQL frontend. A query of system tables has only the numbers below.
     params: Vec<ParamType>,
     /// The types as the client knows them.
     param_oids: Vec<u32>,
     /// What was announced as the columns of the result.
-    columns: Option<Vec<Field>>,
+    columns: Option<Vec<Column>>,
 }
 
 /// A prepared statement with its parameters.
 struct Portal {
     statement: Arc<Prepared>,
-    params: Vec<(ParamType, Value)>,
+    params: Params,
     /// For each column, or one for all, or none.
     binary: Vec<bool>,
     /// The result and how many of its rows were sent.
@@ -300,10 +325,39 @@ struct Portal {
 
 /// The rows of a query or of SHOW.
 struct Rows {
-    fields: Vec<Field>,
-    rows: Vec<Vec<Value>>,
+    columns: Vec<Column>,
+    cells: Cells,
     /// Behind it comes the number of rows, except for SHOW.
     tag: &'static str,
+}
+
+enum Cells {
+    Sql(Vec<Field>, Vec<Vec<Value>>),
+    System(Vec<Vec<catalog::V>>),
+}
+
+impl Rows {
+    fn sql(fields: Vec<Field>, rows: Vec<Vec<Value>>, tag: &'static str) -> Rows {
+        Rows { columns: fields.iter().map(Column::from).collect(), cells: Cells::Sql(fields, rows), tag }
+    }
+    fn len(&self) -> usize {
+        match &self.cells {
+            Cells::Sql(_, rows) => rows.len(),
+            Cells::System(rows) => rows.len(),
+        }
+    }
+    /// Without its rows.
+    fn emptied(self) -> Rows {
+        Rows { cells: Cells::System(vec![]), ..self }
+    }
+}
+
+/// Tells queries of system tables from others.
+fn command(sql: &str) -> Res<Command> {
+    Ok(match classify(sql)? {
+        Command::Query if catalog::concerns(sql) => Command::System,
+        c => c,
+    })
 }
 
 enum Outcome {
@@ -413,6 +467,8 @@ impl Connection<'_> {
                     let r = self.execute(&m, reader)?;
                     if let Err(p) = r {
                         self.problem(&p, &sql, 0)?;
+                        // The client may wait for this before it sends Sync.
+                        self.out.flush()?;
                         skip = true;
                     }
                 }
@@ -427,6 +483,7 @@ impl Connection<'_> {
                         Ok(r) => r.send(&mut self.out)?,
                         Err((p, sql)) => {
                             self.problem(&p, &sql, 0)?;
+                            self.out.flush()?;
                             skip = true;
                         }
                     }
@@ -461,11 +518,11 @@ impl Connection<'_> {
         let alone = parts.len() == 1;
         for r in parts {
             let sql = &text[r.clone()];
-            let done = classify(sql).and_then(|c| self.run(sql, &c, &[], alone));
+            let done = command(sql).and_then(|c| self.run(sql, &c, &Params::Sql(vec![]), alone));
             let sent = match done {
                 Ok(Outcome::Rows(rows)) => {
-                    row_description(&rows.fields, &[]).send(&mut self.out)?;
-                    self.send_rows(&rows, 0, usize::MAX, &rows.fields, &[])?
+                    row_description(&rows.columns, &[]).send(&mut self.out)?;
+                    self.send_rows(&rows, 0, usize::MAX, &rows.columns, &[])?
                 }
                 Ok(o) => {
                     self.complete(&o)?;
@@ -497,25 +554,29 @@ impl Connection<'_> {
         match o {
             Outcome::Empty => Reply::new(b'I').send(&mut self.out),
             Outcome::Tag(t) => Reply::new(b'C').text(t).send(&mut self.out),
-            Outcome::Rows(r) if r.tag == "SELECT" => Reply::new(b'C').text(&format!("SELECT {}", r.rows.len())).send(&mut self.out),
+            Outcome::Rows(r) if r.tag == "SELECT" => Reply::new(b'C').text(&format!("SELECT {}", r.len())).send(&mut self.out),
             Outcome::Rows(r) => Reply::new(b'C').text(r.tag).send(&mut self.out),
         }
     }
 
     /// Send up to `max` rows from `from` on, as columns of the types that were announced.
-    fn send_rows(&mut self, r: &Rows, from: usize, max: usize, announced: &[Field], binary: &[bool]) -> io::Result<Res<()>> {
-        let to = r.rows.len().min(from.saturating_add(max));
-        for row in &r.rows[from..to] {
-            let mut m = Reply::new(b'D').i16(row.len() as i16);
-            for (i, (v, f)) in row.iter().zip(&r.fields).enumerate() {
-                let oid = types::oid((announced[i].ty, announced[i].meaning));
-                if let Err(p) = m.value(|out| types::write(out, f, v, oid, format(binary, i))) {
+    fn send_rows(&mut self, r: &Rows, from: usize, max: usize, announced: &[Column], binary: &[bool]) -> io::Result<Res<()>> {
+        let to = r.len().min(from.saturating_add(max));
+        for row in from..to {
+            let mut m = Reply::new(b'D').i16(announced.len() as i16);
+            for (i, c) in announced.iter().enumerate() {
+                let binary = format(binary, i);
+                let sent = m.value(|out| match &r.cells {
+                    Cells::Sql(fields, rows) => types::write(out, &fields[i], &rows[row][i], c.oid, binary),
+                    Cells::System(rows) => catalog::write(out, &rows[row][i], c.oid, binary),
+                });
+                if let Err(p) = sent {
                     return Ok(Err(p));
                 }
             }
             m.send(&mut self.out)?;
         }
-        if to < r.rows.len() {
+        if to < r.len() {
             return Reply::new(b's').send(&mut self.out).map(Ok);
         }
         let tag = if r.tag == "SELECT" { format!("SELECT {}", to - from) } else { r.tag.into() };
@@ -531,7 +592,7 @@ impl Connection<'_> {
     }
 
     /// Execute one statement of any kind. `alone` tells that no other was sent with it.
-    fn run(&mut self, sql: &str, command: &Command, params: &[(ParamType, Value)], alone: bool) -> Res<Outcome> {
+    fn run(&mut self, sql: &str, command: &Command, params: &Params, alone: bool) -> Res<Outcome> {
         self.check(command)?;
         let tag = |t: &str| Ok(Outcome::Tag(t.into()));
         match command {
@@ -594,7 +655,7 @@ impl Connection<'_> {
             Command::Show(name) => {
                 let (name, value) = self.settings.get(name)?;
                 let fields = vec![Field::new(name, DataType::Utf8, false)];
-                Ok(Outcome::Rows(Rows { fields, rows: vec![vec![Value::Utf8(value.into())]], tag: "SHOW" }))
+                Ok(Outcome::Rows(Rows::sql(fields, vec![vec![Value::Utf8(value.into())]], "SHOW")))
             }
             Command::Deallocate(None) => {
                 self.prepared.clear();
@@ -623,6 +684,7 @@ impl Connection<'_> {
                 }
                 self.sql(sql, true, params)
             }
+            Command::System => self.system(sql, params),
             Command::Query | Command::Write => self.sql(sql, *command == Command::Write, params),
         }
     }
@@ -662,8 +724,24 @@ impl Connection<'_> {
         r.unwrap_or_else(|_| Err(Failure::new("internal", "the query crashed").into()))
     }
 
+    /// Execute a query of system tables. They are small, so that this waits for nobody.
+    fn system(&mut self, sql: &str, params: &Params) -> Res<Outcome> {
+        let params = if let Params::System(p) = params { &p[..] } else { &[] };
+        self.stoppable(|c, cancel| {
+            let db = c.transaction.snapshot();
+            let context = catalog::Context::new(&db, &c.constants, &c.settings, c.shared.tables.writable());
+            let check = || cancel.check().map_err(|e| stopped(c.shared, e).into());
+            let catalog::Answer { columns, rows, changes } = catalog::run(sql, &context, params, &check)?;
+            for catalog::Change { name, value, local } in changes {
+                c.run("", &Command::Set { name, value, local }, &Params::Sql(vec![]), true)?;
+            }
+            Ok(Outcome::Rows(Rows { columns, cells: Cells::System(rows), tag: "SELECT" }))
+        })
+    }
+
     /// Compile and execute a statement that concerns tables.
-    fn sql(&mut self, sql: &str, write: bool, params: &[(ParamType, Value)]) -> Res<Outcome> {
+    fn sql(&mut self, sql: &str, write: bool, params: &Params) -> Res<Outcome> {
+        let params = if let Params::Sql(p) = params { &p[..] } else { &[] };
         self.stoppable(|c, cancel| c.sql_with(sql, write, params, cancel))
     }
 
@@ -708,7 +786,7 @@ impl Connection<'_> {
             run_plan(shared, &db, &plan, cancel, &shared.run)?
         };
         q.strip_hidden(&mut r.schema, &mut r.rows);
-        Ok(Outcome::Rows(Rows { fields: r.schema.fields, rows: r.rows, tag: "SELECT" }))
+        Ok(Outcome::Rows(Rows::sql(r.schema.fields, r.rows, "SELECT")))
     }
 
     /// Find out the types of the parameters and the columns of the result.
@@ -717,8 +795,14 @@ impl Connection<'_> {
         if parts.len() > 1 {
             return fail("42601", "a prepared statement can only be one statement");
         }
-        let command = classify(sql)?;
+        let command = command(sql)?;
         self.check(&command)?;
+        if command == Command::System {
+            let db = self.transaction.snapshot();
+            let context = catalog::Context::new(&db, &self.constants, &self.settings, self.shared.tables.writable());
+            let (param_oids, columns) = catalog::describe(sql, &context, oids)?;
+            return Ok(Prepared { sql: sql.into(), command, params: vec![], param_oids, columns: Some(columns) });
+        }
         let declared = oids.iter().map(|o| types::declared(*o)).collect::<Res<Vec<_>>>()?;
         let (mut params, mut columns_) = (vec![], None);
         match &command {
@@ -729,10 +813,10 @@ impl Connection<'_> {
                 params = found;
                 if let Statement::Query(q) = s {
                     let plan = validate(q.plan.clone(), &tables).map_err(|e| Problem::new("42601", e.to_string()))?;
-                    columns_ = Some(columns(&q, plan.output_schema()));
+                    columns_ = Some(columns(&q, plan.output_schema()).iter().map(Column::from).collect());
                 }
             }
-            Command::Show(name) => columns_ = Some(vec![Field::new(self.settings.get(name)?.0, DataType::Utf8, false)]),
+            Command::Show(name) => columns_ = Some(vec![Column::from(&Field::new(self.settings.get(name)?.0, DataType::Utf8, false))]),
             _ => {}
         }
         let param_oids = params.iter().enumerate().map(|(i, p)| match oids.get(i) {
@@ -786,7 +870,7 @@ impl Connection<'_> {
             usize::try_from(len).ok().map(|n| f.bytes(n)).transpose()
         })?;
         let binary = f.list(is_binary)?;
-        let n = statement.params.len();
+        let n = statement.param_oids.len();
         if values.len() != n {
             return fail("08P01", format!("the statement has {n} parameters, but got {}", values.len()));
         }
@@ -797,15 +881,26 @@ impl Connection<'_> {
         if binary.len() > 1 && binary.len() != width {
             return fail("08P01", "the number of formats and that of columns differ");
         }
-        let mut params = Vec::with_capacity(n);
-        for (i, v) in values.iter().enumerate() {
-            let ty = statement.params[i];
-            params.push(match v {
-                None => (ty, Value::Null),
-                Some(b) => types::read(b, ty, statement.param_oids[i], format(&formats, i))
-                    .map_err(|p| Problem { message: format!("{} (${})", p.message, i + 1), ..p })?,
-            });
-        }
+        let named = |i: usize| move |p: Problem| Problem { message: format!("{} (${})", p.message, i + 1), ..p };
+        let params = if statement.command == Command::System {
+            let db = self.transaction.snapshot();
+            let context = catalog::Context::new(&db, &self.constants, &self.settings, self.shared.tables.writable());
+            let value = |(i, v): (usize, &Option<&[u8]>)| {
+                let oid = statement.param_oids[i];
+                let v = v.map(|b| catalog::read(b, oid, format(&formats, i), &context)).transpose().map_err(named(i))?;
+                Ok((oid, v.unwrap_or(catalog::V::Null)))
+            };
+            Params::System(values.iter().enumerate().map(value).collect::<Res<_>>()?)
+        } else {
+            let value = |(i, v): (usize, &Option<&[u8]>)| {
+                let ty = statement.params[i];
+                match v {
+                    None => Ok((ty, Value::Null)),
+                    Some(b) => types::read(b, ty, statement.param_oids[i], format(&formats, i)).map_err(named(i)),
+                }
+            };
+            Params::Sql(values.iter().enumerate().map(value).collect::<Res<_>>()?)
+        };
         if !portal.is_empty() && self.portals.contains_key(portal) {
             return fail("42P03", format!("there already is a portal \"{portal}\""));
         }
@@ -882,7 +977,7 @@ impl Connection<'_> {
                         return self.complete(&o).map(Ok);
                     }
                 };
-                if !p.statement.columns.as_ref().is_some_and(|c| fits(c, &rows.fields)) {
+                if !p.statement.columns.as_ref().is_some_and(|c| fits(c, &rows.columns)) {
                     return Ok(fail("0A000", "the columns of the result have changed since the statement was prepared"));
                 }
                 (rows, 0)
@@ -891,9 +986,9 @@ impl Connection<'_> {
         let announced = p.statement.columns.clone().unwrap_or_default();
         let sent = self.send_rows(&rows, from, max, &announced, &p.binary)?;
         if sent.is_ok() {
-            let at = rows.rows.len().min(from.saturating_add(max));
+            let at = rows.len().min(from.saturating_add(max));
             // A finished query can be asked again and has no more rows.
-            p.result = Some(if at < rows.rows.len() { (rows, at) } else { (Rows { rows: vec![], ..rows }, 0) });
+            p.result = Some(if at < rows.len() { (rows, at) } else { (rows.emptied(), 0) });
             self.portals.insert(name.into(), p);
         }
         Ok(sent)
@@ -917,20 +1012,19 @@ fn format(binary: &[bool], i: usize) -> bool {
 
 /// Whether these columns can be sent as those that were announced. A decimal may have become an f64 or the
 /// other way round, because that can depend on the digits of a parameter.
-fn fits(announced: &[Field], fields: &[Field]) -> bool {
-    let kind = |f: &Field| match types::oid((f.ty, f.meaning)) {
+fn fits(announced: &[Column], found: &[Column]) -> bool {
+    let kind = |c: &Column| match c.oid {
         types::NUMERIC => types::FLOAT8,
         o => o,
     };
-    announced.len() == fields.len() && announced.iter().zip(fields).all(|(a, b)| kind(a) == kind(b))
+    announced.len() == found.len() && announced.iter().zip(found).all(|(a, b)| kind(a) == kind(b))
 }
 
-fn row_description(fields: &[Field], binary: &[bool]) -> Reply {
-    let mut r = Reply::new(b'T').i16(fields.len() as i16);
-    for (i, f) in fields.iter().enumerate() {
-        let (size, modifier) = types::size(f);
+fn row_description(columns: &[Column], binary: &[bool]) -> Reply {
+    let mut r = Reply::new(b'T').i16(columns.len() as i16);
+    for (i, c) in columns.iter().enumerate() {
         // Table and column are not told.
-        r = r.text(&f.name).i32(0).i16(0).i32(types::oid((f.ty, f.meaning)) as i32).i16(size).i32(modifier);
+        r = r.text(&c.name).i32(0).i16(0).i32(c.oid as i32).i16(c.size).i32(c.modifier);
         r = r.i16(format(binary, i).into());
     }
     r

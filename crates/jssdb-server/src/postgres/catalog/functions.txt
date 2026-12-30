@@ -1,0 +1,142 @@
+31|byteaout|2275|17|1
+33|charout|2275|18|1
+34|namein|19|2275|1
+35|nameout|2275|19|1
+38|int2in|21|2275|1
+39|int2out|2275|21|1
+40|int2vectorin|22|2275|1
+41|int2vectorout|2275|22|1
+42|int4in|23|2275|1
+43|int4out|2275|23|1
+44|regprocin|24|2275|1
+45|regprocout|2275|24|1
+46|textin|25|2275|1
+47|textout|2275|25|1
+50|xidin|28|2275|1
+51|xidout|2275|28|1
+54|oidvectorin|30|2275|1
+55|oidvectorout|2275|30|1
+109|unknownin|705|2275|1
+110|unknownout|2275|705|1
+195|pg_node_tree_in|194|2275|1
+196|pg_node_tree_out|2275|194|1
+197|pg_node_tree_recv|194|2281|1
+198|pg_node_tree_send|17|194|1
+200|float4in|700|2275|1
+201|float4out|2275|700|1
+214|float8in|701|2275|1
+215|float8out|2275|701|1
+321|json_in|114|2275|1
+322|json_out|2275|114|1
+323|json_recv|114|2281|1
+324|json_send|17|114|1
+460|int8in|20|2275|1
+461|int8out|2275|20|1
+750|array_in|2277|2275 26 23|3
+751|array_out|2275|2277|1
+910|inet_in|869|2275|1
+911|inet_out|2275|869|1
+1031|aclitemin|1033|2275|1
+1032|aclitemout|2275|1033|1
+1044|bpcharin|1042|2275 26 23|3
+1045|bpcharout|2275|1042|1
+1046|varcharin|1043|2275 26 23|3
+1047|varcharout|2275|1043|1
+1084|date_in|1082|2275|1
+1085|date_out|2275|1082|1
+1150|timestamptz_in|1184|2275 26 23|3
+1151|timestamptz_out|2275|1184|1
+1160|interval_in|1186|2275 26 23|3
+1161|interval_out|2275|1186|1
+1242|boolin|16|2275|1
+1243|boolout|2275|16|1
+1244|byteain|17|2275|1
+1245|charin|18|2275|1
+1312|timestamp_in|1114|2275 26 23|3
+1313|timestamp_out|2275|1114|1
+1701|numeric_in|1700|2275 26 23|3
+1702|numeric_out|2275|1700|1
+1798|oidin|26|2275|1
+1799|oidout|2275|26|1
+2218|regclassin|2205|2275|1
+2219|regclassout|2275|2205|1
+2220|regtypein|2206|2275|1
+2221|regtypeout|2275|2206|1
+2290|record_in|2249|2275 26 23|3
+2291|record_out|2275|2249|1
+2296|anyarray_in|2277|2275|1
+2297|anyarray_out|2275|2277|1
+2400|array_recv|2277|2281 26 23|3
+2401|array_send|17|2277|1
+2402|record_recv|2249|2281 26 23|3
+2403|record_send|17|2249|1
+2404|int2recv|21|2281|1
+2405|int2send|17|21|1
+2406|int4recv|23|2281|1
+2407|int4send|17|23|1
+2408|int8recv|20|2281|1
+2409|int8send|17|20|1
+2410|int2vectorrecv|22|2281|1
+2411|int2vectorsend|17|22|1
+2412|bytearecv|17|2281|1
+2413|byteasend|17|17|1
+2414|textrecv|25|2281|1
+2415|textsend|17|25|1
+2416|unknownrecv|705|2281|1
+2417|unknownsend|17|705|1
+2418|oidrecv|26|2281|1
+2419|oidsend|17|26|1
+2420|oidvectorrecv|30|2281|1
+2421|oidvectorsend|17|30|1
+2422|namerecv|19|2281|1
+2423|namesend|17|19|1
+2424|float4recv|700|2281|1
+2425|float4send|17|700|1
+2426|float8recv|701|2281|1
+2427|float8send|17|701|1
+2430|bpcharrecv|1042|2281 26 23|3
+2431|bpcharsend|17|1042|1
+2432|varcharrecv|1043|2281 26 23|3
+2433|varcharsend|17|1043|1
+2434|charrecv|18|2281|1
+2435|charsend|17|18|1
+2436|boolrecv|16|2281|1
+2437|boolsend|17|16|1
+2440|xidrecv|28|2281|1
+2441|xidsend|17|28|1
+2444|regprocrecv|24|2281|1
+2445|regprocsend|17|24|1
+2452|regclassrecv|2205|2281|1
+2453|regclasssend|17|2205|1
+2454|regtyperecv|2206|2281|1
+2455|regtypesend|17|2206|1
+2460|numeric_recv|1700|2281 26 23|3
+2461|numeric_send|17|1700|1
+2468|date_recv|1082|2281|1
+2469|date_send|17|1082|1
+2474|timestamp_recv|1114|2281 26 23|3
+2475|timestamp_send|17|1114|1
+2476|timestamptz_recv|1184|2281 26 23|3
+2477|timestamptz_send|17|1184|1
+2478|interval_recv|1186|2281 26 23|3
+2479|interval_send|17|1186|1
+2496|inet_recv|869|2281|1
+2497|inet_send|17|869|1
+2502|anyarray_recv|2277|2281|1
+2503|anyarray_send|17|2277|1
+2952|uuid_in|2950|2275|1
+2953|uuid_out|2275|2950|1
+2961|uuid_recv|2950|2281|1
+2962|uuid_send|17|2950|1
+3229|pg_lsn_in|3220|2275|1
+3230|pg_lsn_out|2275|3220|1
+3238|pg_lsn_recv|3220|2281|1
+3239|pg_lsn_send|17|3220|1
+4084|regnamespacein|4089|2275|1
+4085|regnamespaceout|2275|4089|1
+4087|regnamespacerecv|4089|2281|1
+4088|regnamespacesend|17|4089|1
+4092|regroleout|2275|4096|1
+4094|regrolerecv|4096|2281|1
+4095|regrolesend|17|4096|1
+4098|regrolein|4096|2275|1
