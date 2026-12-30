@@ -17,7 +17,7 @@ pub const MAX_LINE_BYTES: usize = 1 << 17;
 pub const MAX_USES: usize = 64;
 const MAX_NAME_BYTES: usize = 256;
 /// No genuine count, byte size or nanosecond value is larger.
-const MAX_NUMBER: f64 = 1e18;
+pub(crate) const MAX_NUMBER: f64 = 1e18;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
@@ -105,7 +105,7 @@ impl Record {
     }
 }
 
-fn number(s: &str, max: f64) -> Option<f64> {
+pub(crate) fn number(s: &str, max: f64) -> Option<f64> {
     s.parse().ok().filter(|v| (0.0..=max).contains(v))
 }
 

@@ -204,6 +204,52 @@ fn the_server_answers_and_stops() {
 }
 
 #[test]
+fn what_auto_learned_is_kept_in_a_file() {
+    let dir = fresh("learned");
+    let file = dir.join("learned.txt");
+    let path = file.to_str().unwrap();
+    let sql = |f: &str, b: &str| {
+        jssdb(&["sql", "SELECT count(*) n FROM orders", "--table", ORDERS, "--backend", b, "--learned", f])
+    };
+    let read = || std::fs::read_to_string(&file).unwrap();
+    // Runs of the only query, from its line.
+    let runs = || read().lines().nth(2).unwrap().split(' ').nth(1).unwrap().to_string();
+    let answer = sql(path, "auto").unwrap();
+    assert_eq!(runs(), "1");
+    assert_eq!(sql(path, "auto").unwrap(), answer);
+    assert_eq!(runs(), "2");
+
+    // A server goes on with the same file.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jssdb"))
+        .args(["serve", "--table", ORDERS, "--backend", "auto", "--learned", path])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let mut c = std::net::TcpStream::connect(line.split([' ', ';']).nth(2).unwrap()).unwrap();
+    let query = "SELECT count(*) n FROM orders";
+    write!(c, "SQL {}\n{query}", query.len()).unwrap();
+    c.shutdown(std::net::Shutdown::Write).unwrap();
+    c.read_to_string(&mut String::new()).unwrap();
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(runs(), "3");
+
+    // Learned elsewhere: replaced by what is learned here.
+    std::fs::write(&file, read().replacen("build ", "build 0", 1)).unwrap();
+    assert_eq!(sql(path, "auto").unwrap(), answer);
+    assert_eq!(runs(), "1");
+
+    // Another file must not be overwritten.
+    std::fs::write(&file, "k:i64\n1\n").unwrap();
+    assert!(sql(path, "auto").unwrap_err().contains("jssdb-learned"));
+    assert_eq!(read(), "k:i64\n1\n");
+    assert!(sql(path, "jit").unwrap_err().contains("--backend auto"));
+    // The answer counts more than the file.
+    assert_eq!(sql(dir.join("none/x").to_str().unwrap(), "auto").unwrap(), answer);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+}
+
+#[test]
 fn a_query_that_needs_too_much_memory_is_stopped() {
     let dir = fresh("memory");
     let file = dir.join("t.csv");

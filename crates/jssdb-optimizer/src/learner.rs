@@ -10,6 +10,9 @@ use crate::{median, mix};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
+mod saved;
+pub use saved::Loaded;
+
 #[derive(Clone, Copy, Debug)]
 pub struct LearnerConfig {
     /// Off: always the baseline, and nothing is recorded.
@@ -181,6 +184,12 @@ impl Arm {
         let v: Vec<f64> = self.times.iter().copied().collect();
         median(v).filter(|_| self.times.len() >= min_samples)
     }
+    /// Looks at the last few runs only: a regression shows once `min_samples + 1` of
+    /// them are slow, while fewer disturbed runs in a row change nothing.
+    fn recent_median(&self, min_samples: usize) -> Option<f64> {
+        let recent = self.times.iter().rev().take(2 * min_samples + 1).copied().collect();
+        median(recent).filter(|_| self.times.len() >= min_samples)
+    }
     fn record(&mut self, time: f64, window: usize) {
         if self.times.len() == window {
             self.times.pop_front();
@@ -189,7 +198,7 @@ impl Arm {
     }
     fn block(&mut self, now: u64, runs: u64) {
         self.blocked_until = now.saturating_add(runs.saturating_mul(1 << self.blocks.min(16)));
-        self.blocks += 1;
+        self.blocks = self.blocks.saturating_add(1);
         // Old measurements must not decide what happens after the block.
         self.times.clear();
     }
@@ -356,19 +365,23 @@ impl Learner {
         let Some(q) = self.queries.get_mut(&fingerprint) else { return };
         let Some(base) = q.baseline else { return };
         let Some(base_time) = q.arms.get(&base).and_then(|a| a.median(c.min_samples)) else { return };
+        // Measured, but neither adopted nor blocked: it lost to an adopted backend that is
+        // gone now, or was the baseline until the predictions changed. That also happens
+        // when the adopted backend becomes the baseline, once its code is compiled.
+        let undecided = || {
+            let open = q.arms.iter().filter(|(b, a)| **b != base && a.blocked_until <= q.runs);
+            let timed = open.filter_map(|(b, a)| Some((*b, a.median(c.min_samples)?)));
+            timed.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(b, _)| b)
+        };
         // After the baseline itself ran, its new median may condemn the adopted one.
-        let subject = if backend == base { q.adopted } else { Some(backend) };
+        let rival = || q.adopted.filter(|a| *a != base).or_else(undecided);
+        let subject = if backend == base { rival() } else { Some(backend) };
         let Some(subject) = subject.filter(|s| *s != base) else { return };
         let adopted = q.adopted == Some(subject);
-        // Look at the last few runs only: a regression shows once `min_samples + 1` of
-        // them are slow, while fewer disturbed runs in a row change nothing.
         let Some(arm) = q.arms.get(&subject) else { return };
-        let recent: Vec<f64> = arm.times.iter().rev().take(2 * c.min_samples + 1).copied().collect();
         let blocked = arm.blocked_until > q.runs;
-        if !blocked && recent.len() < c.min_samples {
-            return;
-        }
-        let time = if blocked { f64::INFINITY } else { median(recent).unwrap_or(f64::INFINITY) };
+        let recent = arm.recent_median(c.min_samples);
+        let Some(time) = (if blocked { Some(f64::INFINITY) } else { recent }) else { return };
         let limit = base_time * if adopted { 1.0 + c.regression_margin } else { 1.0 - c.adopt_margin };
         if time > limit {
             if !blocked && let Some(arm) = q.arms.get_mut(&subject) {

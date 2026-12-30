@@ -11,6 +11,7 @@ jssdb-types.workspace = true
 jssdb-jqir.workspace = true
 jssdb-storage.workspace = true
 jssdb-execution.workspace = true
+jssdb-hardware.workspace = true
 jssdb-optimizer.workspace = true
 jssdb-jit.workspace = true
 jssdb-gpu.workspace = true
