@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod calibration;
+mod learned;
 
 pub use calibration::calibration_run;
 
@@ -66,6 +67,8 @@ pub struct Engine {
     jit: JitEngine,
     gpu: std::result::Result<GpuEngine, String>,
     gpu_failed: AtomicBool,
+    /// What measured times depend on besides the query and the backend.
+    environment: String,
     stats: RwLock<Statistics>,
     adaptive: Mutex<Adaptive>,
 }
@@ -103,6 +106,7 @@ impl Engine {
         Engine {
             options,
             jit: JitEngine::new(),
+            environment: learned::environment(&options, gpu.as_ref().ok()),
             gpu,
             gpu_failed: AtomicBool::new(false),
             stats: RwLock::default(),

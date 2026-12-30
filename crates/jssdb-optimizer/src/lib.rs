@@ -19,7 +19,7 @@ pub use cost::{
     ModelStore, PlanFeatures, Prediction, Rejection, calibrate,
 };
 pub use estimate::{ColumnUse, Estimate, estimate, q_error, unpruned_features};
-pub use learner::{Candidate, ChangeReason, Choice, Decision, Learner, LearnerConfig, Outcome, PolicyChange};
+pub use learner::{Candidate, ChangeReason, Choice, Decision, Learner, LearnerConfig, Loaded, Outcome, PolicyChange};
 pub use rewrite::rewrite;
 pub use stats::{CollectionCost, ColumnStatistics, Statistics, TableStatistics};
 pub use telemetry::{LoadReport, MAX_LINE_BYTES, MAX_USES, Record, TelemetryLog};

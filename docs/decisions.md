@@ -46,6 +46,10 @@ column has to leave that column out by name.
 **Fixed backend by default.** The CLI uses the vectorized backend unless told otherwise. The
 automatic choice needs repeated queries and a calibration to pay off.
 
+**Learned choices are bound to the exact build.** They are discarded after any change to the engine's
+source. A version number would have to be raised by hand whenever something gets faster, and forgetting
+it would keep choices that are no longer right. Learning again costs little.
+
 **The advisor only advises.** Changing a layout takes seconds and memory, so a caller decides.
 
 ## Experiments
