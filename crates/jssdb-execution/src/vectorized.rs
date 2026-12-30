@@ -1805,7 +1805,7 @@ impl Router {
         // A fixed seed, so all workers agree, unlike the tables' own seeds.
         let mut h = IntHasher(0x2545_f491_4f6c_dd1d);
         feed(&mut h);
-        ((h.0 >> 32) * partitions as u64 >> 32) as usize
+        (((h.0 >> 32) * partitions as u64) >> 32) as usize
     }
 }
 
