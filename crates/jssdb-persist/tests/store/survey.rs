@@ -72,7 +72,7 @@ fn the_copy_replaces_a_damaged_manifest() {
         assert_eq!(disk.state().steps, steps, "a refused opening wrote something");
         let (survey, new) = rescue(&disk);
         assert!(survey.manifest.is_some() && survey.log.damage.is_none() && survey.unknown.is_empty());
-        assert_eq!((survey.log.entries, &survey.log.lost[..], survey.log.sealed), (8, &[][..], true));
+        assert_eq!((survey.log.entries, &survey.log.lost[..], survey.log.sealed), (6, &[][..], true));
         assert!(new.open().is_err(), "the damaged table is still damaged");
         let s = new.open_salvage().unwrap();
         assert_eq!(dump(s.database()), dump(&model));

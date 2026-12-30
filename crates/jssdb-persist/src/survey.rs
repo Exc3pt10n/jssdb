@@ -6,7 +6,7 @@ use crate::dir::Dir;
 use crate::format::{BLOCK, corrupt};
 use crate::log::{self, Log};
 use crate::manifest::{Manifest, log_file};
-use crate::{Error, LOCK, MANIFEST, MANIFEST_COPY, Result, TableReport, TableState, count, is_new, load_tables, within};
+use crate::{Kept, Error, LOCK, MANIFEST, MANIFEST_COPY, Result, TableReport, TableState, count, is_new, load_tables, within};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::ops::Range;
@@ -56,7 +56,7 @@ pub(crate) struct Found {
     pub survey: Survey,
     manifest: Manifest,
     /// Intact log entries of existing tables, with the table's file id.
-    entries: Vec<(u64, Vec<u8>)>,
+    entries: Vec<Kept>,
 }
 
 /// Why a file is damaged. Other errors are passed on.
@@ -117,25 +117,30 @@ pub(crate) fn find(dir: &dyn Dir) -> Result<Found> {
     let (mut entries, mut intact) = (Vec::new(), 0);
     let (mut progress, mut unusable) = (BTreeMap::new(), BTreeMap::new());
     for p in found.payloads {
-        match manifest.read_entry(&bytes[p.clone()]) {
-            Ok(Some((name, id, entry))) => {
+        // All entries of a group are read before any is used.
+        let parts = Manifest::parts(&bytes[p.clone()]);
+        let read = |p| Ok((p, manifest.read_entry(p)?));
+        let parts = match parts.and_then(|parts| parts.into_iter().map(read).collect::<Result<Vec<_>>>()) {
+            Ok(parts) => parts,
+            Err(e) => {
+                log_damage.get_or_insert(reason(&file, e)?);
+                lost.push(p.start - log::HEAD..p.end);
+                continue;
+            }
+        };
+        for (payload, entry) in parts {
+            if let Some((name, id, entry)) = entry {
                 let done = progress.entry(name).or_insert_with(|| Progress::new(manifest.tables[name].rows));
                 if done.fits(&entry) {
                     done.apply(&entry);
                     let report = tables.iter_mut().find(|t| t.table == name).expect("every table has a report");
                     report.logged_rows = report.logged_rows.saturating_add(entry.added.rows() as u64);
                     report.removed_rows = count(&done.gone);
-                    entries.push((id, bytes[p].to_vec()));
+                    entries.push(Kept::alone(id, payload.to_vec()));
                 } else {
                     log_damage.get_or_insert_with(|| format!("an entry of table '{name}' is missing"));
                     *unusable.entry(name.to_string()).or_default() += 1;
                 }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                log_damage.get_or_insert(reason(&file, e)?);
-                lost.push(p.start - log::HEAD..p.end);
-                continue;
             }
         }
         intact += 1;

@@ -3,7 +3,7 @@
 
 use crate::data::{Rng, check_derived, dump, encoded, rows, special_tables, table};
 use crate::sim::Sim;
-use jssdb_persist::{Error, crc32c};
+use jssdb_persist::{Change, Error, crc32c};
 use jssdb_storage::{Column, Table};
 use jssdb_types::{DataType, Field, Schema, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -227,11 +227,22 @@ fn hostile_files_with_valid_checksums() {
     let t = s.database().table("mixed").unwrap().select(&[0..2, 9..10]).unwrap();
     s.replace_rows("mixed", &[1..2, 5..90, 97..98], &t).unwrap();
     drop(s);
+    // And one that begins with a group.
+    let grouped = disk.fork();
+    let mut s = grouped.open().unwrap();
+    s.checkpoint().unwrap();
+    let change = |(name, removed): (&str, _)| {
+        let added = s.database().table(name).unwrap().select(&[0..2, 9..10]).unwrap();
+        Change { table: name.into(), removed, added }
+    };
+    let changes = [("mixed", vec![1..2, 5..90]), ("full", vec![]), ("full encoded", vec![0..1])].map(change);
+    s.commit(&changes).unwrap();
+    drop(s);
     let mut r = Rng(99);
     let (mut opened, mut refused) = ([0; 3], [0; 3]);
     for i in 0..60_000 {
         let kind = i % 3;
-        let disk = if kind == 2 && i % 2 == 0 { &changed } else { &disk };
+        let disk = if kind == 2 { [&disk, &changed, &grouped][i / 3 % 3] } else { &disk };
         let copy = disk.fork();
         if kind == 0 {
             let mut m = manifest.clone();
