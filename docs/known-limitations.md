@@ -47,5 +47,5 @@
 
 **Evidence**
 - Tested only on Windows x86-64, on one machine with one GPU.
-- No comparison with PostgreSQL. Of TPC-H, two of 22 queries run; they were not measured. The ClickBench queries run and agree with DuckDB on 3,000
+- No comparison with PostgreSQL. Of TPC-H, 11 of 22 queries run; they were not measured. The ClickBench queries run and agree with DuckDB on 3,000
   made-up rows; they were not measured, nor run on the real data.

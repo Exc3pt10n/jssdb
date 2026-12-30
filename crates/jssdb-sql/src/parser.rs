@@ -1,21 +1,21 @@
 use crate::lexer::{Tok, Token};
 use crate::{Res, semantic, syntax, too_large, unsupported};
-use jssdb_jqir::{AggFunc, ArithOp, CmpOp, MAX_DEPTH, MAX_REGEXES, TextFn};
+use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, MAX_DEPTH, MAX_REGEXES, TextFn};
 use crate::types::{Type, Unit};
 use jssdb_types::{DataType, Meaning, Value};
 
 /// Words that cannot be used as identifiers without quotes.
-const RESERVED: [&str; 30] = [
+const RESERVED: [&str; 32] = [
     "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "BY", "LIMIT", "AS", "ON", "JOIN",
     "INNER", "AND", "OR", "NOT", "IN", "IS", "NULL", "BETWEEN", "TRUE", "FALSE", "CAST", "ASC",
-    "DESC", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE",
+    "DESC", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "CROSS", "INTERVAL",
 ];
 /// Also reserved: they start or join constructs that are not implemented.
-const UNSUPPORTED: [&str; 36] = [
-    "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL", "ASOF", "SEMI", "ANTI", "POSITIONAL",
+const UNSUPPORTED: [&str; 34] = [
+    "LEFT", "RIGHT", "FULL", "OUTER", "NATURAL", "ASOF", "SEMI", "ANTI", "POSITIONAL",
     "LATERAL", "USING", "DISTINCT", "ALL", "ANY", "SOME", "UNION", "INTERSECT", "EXCEPT", "OFFSET",
     "FETCH", "WITH", "WINDOW", "OVER", "FILTER", "QUALIFY", "ILIKE", "SIMILAR",
-    "GLOB", "EXISTS", "VALUES", "INTERVAL", "COLLATE", "TABLESAMPLE", "ISNULL", "NOTNULL",
+    "GLOB", "EXISTS", "VALUES", "COLLATE", "TABLESAMPLE", "ISNULL", "NOTNULL",
 ];
 
 #[derive(Debug)]
@@ -42,8 +42,9 @@ pub struct Source {
     pub input: Input,
     /// Alias, or else the table name.
     pub name: Option<String>,
+    /// New names for the first columns.
+    pub columns: Vec<String>,
     pub pos: usize,
-    /// `None` only for the first source.
     pub on: Option<Ast>,
 }
 
@@ -94,7 +95,10 @@ pub enum Kind {
     /// The operand, if any, pairs of condition and result, and the default.
     Case(Option<Box<Ast>>, Vec<(Ast, Ast)>, Option<Box<Ast>>),
     Text(TextFn, Box<Ast>),
+    /// A date or timestamp plus months and days.
+    Shift { from: Box<Ast>, months: i64, days: i64 },
     Extract(Unit, Box<Ast>),
+    DatePart(DatePart, Box<Ast>),
     Trunc(Unit, Box<Ast>),
     /// `None` is COUNT(*).
     Aggregate(Func, Option<Box<Ast>>),
@@ -105,7 +109,7 @@ impl Kind {
         match self {
             Kind::Column { .. } | Kind::Literal(_) | Kind::Aggregate(_, None) => vec![],
             Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::Text(_, a)
-            | Kind::Extract(_, a) | Kind::Trunc(_, a)
+            | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::Aggregate(_, Some(a)) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
             Kind::And(v) | Kind::Or(v) => v.iter().collect(),
@@ -242,9 +246,14 @@ impl Parser<'_> {
         self.need_word("FROM")?;
         let mut from = vec![self.source()?];
         loop {
-            let pos = self.pos();
             if self.sym(",") {
-                return unsupported(pos, "comma join; use JOIN ... ON");
+                from.push(self.source()?);
+                continue;
+            }
+            if self.word("CROSS") {
+                self.need_word("JOIN")?;
+                from.push(self.source()?);
+                continue;
             }
             if self.word("INNER") {
                 self.need_word("JOIN")?;
@@ -319,10 +328,15 @@ impl Parser<'_> {
             (Input::Table(t.clone()), Some(t))
         };
         let name = self.alias()?.or(default);
-        if matches!(self.tok(), Tok::Sym("(")) {
-            return unsupported(self.pos(), "column aliases on a table");
+        let mut columns = Vec::new();
+        if name.is_some() && self.sym("(") {
+            columns.push(self.ident("a column name")?);
+            while self.sym(",") {
+                columns.push(self.ident("a column name")?);
+            }
+            self.need_sym(")")?;
         }
-        Ok(Source { input, name, pos, on: None })
+        Ok(Source { input, name, columns, pos, on: None })
     }
 
     fn order(&mut self) -> Res<Order> {
@@ -506,9 +520,40 @@ impl Parser<'_> {
             } else {
                 return Ok(a);
             };
+            if self.is_word("INTERVAL") {
+                a = self.interval(pos, a, if op == ArithOp::Add { 1 } else { -1 })?;
+                continue;
+            }
             let b = self.product()?;
             a = self.node(pos, Kind::Arith(op, a.into(), b.into()))?;
         }
+    }
+
+    /// `INTERVAL '3' MONTH` or `INTERVAL 3 MONTH` after `from +` or `from -`.
+    fn interval(&mut self, pos: usize, from: Ast, sign: i64) -> Res<Ast> {
+        self.need_word("INTERVAL")?;
+        let at = self.pos();
+        let n = match self.tok() {
+            Tok::Number(n) | Tok::Str(n) => n.trim().parse::<i32>().ok(),
+            _ => return self.unexpected("a number"),
+        };
+        let Some(n) = n else { return unsupported(at, "INTERVAL with anything but a whole number and a unit") };
+        self.advance();
+        let at = self.pos();
+        let unit = self.ident("a unit of time")?;
+        let n = sign * i64::from(n);
+        let (months, days) = match unit.to_ascii_uppercase().as_str() {
+            "YEAR" | "YEARS" => (12 * n, 0),
+            "MONTH" | "MONTHS" => (n, 0),
+            "DAY" | "DAYS" => (0, n),
+            _ => return unsupported(at, format!("INTERVAL in '{}'", clip(&unit))),
+        };
+        // The number of digits, as in INTERVAL '90' DAY (3).
+        if self.sym("(") {
+            self.count("INTERVAL")?;
+            self.need_sym(")")?;
+        }
+        self.node(pos, Kind::Shift { from: from.into(), months, days })
     }
 
     fn product(&mut self) -> Res<Ast> {
@@ -680,8 +725,11 @@ impl Parser<'_> {
             self.need_word("FROM")?;
             let x = self.expr()?;
             self.need_sym(")")?;
+            if let Some(p) = DatePart::parse(&unit.to_ascii_lowercase()) {
+                return self.node(pos, Kind::DatePart(p, x.into()));
+            }
             return match Unit::parse(&unit) {
-                Some(u) if u != Unit::Day => self.node(pos, Kind::Extract(u, x.into())),
+                Some(u) => self.node(pos, Kind::Extract(u, x.into())),
                 _ => unsupported(at, format!("EXTRACT of '{}'", clip(&unit))),
             };
         }

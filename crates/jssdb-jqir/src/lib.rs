@@ -79,6 +79,8 @@ pub enum Expr {
     /// not chosen cannot raise an error.
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     Text(TextFn, Box<Expr>),
+    /// The i64 are days since 1970-01-01. Cannot fail.
+    DatePart(DatePart, Box<Expr>),
 }
 
 macro_rules! named_enum {
@@ -98,7 +100,19 @@ macro_rules! named_enum {
 
 named_enum!(ArithOp { Add = "add", Sub = "sub", Mul = "mul", Div = "div" });
 named_enum!(CmpOp { Eq = "eq", Ne = "ne", Lt = "lt", Le = "le", Gt = "gt", Ge = "ge" });
+named_enum!(DatePart { Year = "year", Month = "month", Day = "day" });
 named_enum!(AggFunc { Count = "count", Sum = "sum", Min = "min", Max = "max" });
+
+impl DatePart {
+    pub fn of(self, days: i64) -> i64 {
+        let (year, month, day) = jssdb_types::time::civil(days);
+        match self {
+            DatePart::Year => year,
+            DatePart::Month => month,
+            DatePart::Day => day,
+        }
+    }
+}
 
 impl CmpOp {
     #[inline]
@@ -141,6 +155,7 @@ pub mod build {
     pub fn is_null(a: Expr) -> Expr { Expr::IsNull(a.into()) }
     pub fn to_f64(a: Expr) -> Expr { Expr::ToF64(a.into()) }
     pub fn if_else(c: Expr, a: Expr, b: Expr) -> Expr { Expr::If(c.into(), a.into(), b.into()) }
+    pub fn date_part(p: DatePart, a: Expr) -> Expr { Expr::DatePart(p, a.into()) }
     pub fn text_fn(f: TextFn, a: Expr) -> Expr { Expr::Text(f, a.into()) }
     pub fn scan(table: &str, columns: &[usize]) -> Node {
         Node::Scan { table: table.into(), columns: columns.to_vec() }

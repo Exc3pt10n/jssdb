@@ -25,7 +25,7 @@ returns the same rows whatever the physical order.
 
 `$0` is a column. Literals: `(i64 5)`, `(f64 1.5)`, `(bool true)`, `(utf8 "x")`,
 `(null i64)`. Operators: `add sub mul div`, `eq ne lt le gt ge`, `and or not`,
-`is-null`, `to-f64`, `(if CONDITION THEN ELSE)`. On text: `byte-length`,
+`is-null`, `to-f64`, `year month day` of an i64 that counts days since 1970-01-01, `(if CONDITION THEN ELSE)`. On text: `byte-length`,
 `(like EXPR "pattern")` and `(regexp-replace EXPR "pattern" "replacement")`. There are no implicit conversions.
 
 Dates, timestamps and decimals are i64 in a plan, see [SQL](sql.md#rules).

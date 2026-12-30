@@ -142,6 +142,10 @@ fn eval(e: &Expr, row: &Row) -> Result<Value> {
             eval(chosen, row)?
         }
         Expr::Text(f, a) => f.apply(&eval(a, row)?),
+        Expr::DatePart(p, a) => match eval(a, row)? {
+            Value::Int64(d) => Value::Int64(p.of(d)),
+            _ => Value::Null,
+        },
         Expr::ToF64(a) => match eval(a, row)? {
             Value::Int64(v) => Value::Float64(v as f64),
             _ => Value::Null,

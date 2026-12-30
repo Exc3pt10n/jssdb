@@ -3,7 +3,7 @@ use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, MAX_NODES, Node, SortKey, build};
 use crate::types::{Type, Unit};
 use jssdb_types::{Value, decimal, time};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Bounds total work, including re-binding and the copies BETWEEN and IN make,
 /// so that a short query cannot expand exponentially.
@@ -75,7 +75,7 @@ fn node_weight(n: &Node) -> usize {
         1 + match e {
             Expr::Column(_) => 0,
             Expr::Literal(_, v) => weight(v),
-            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) => expr(a),
+            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) => expr(a),
             Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => expr(a) + expr(b),
             Expr::If(c, a, b) => expr(c) + expr(a) + expr(b),
         }
@@ -169,6 +169,61 @@ fn show(table: Option<&str>, name: &str) -> String {
     }
 }
 
+/// One part of the conditions on the joined rows.
+struct Condition<'a> {
+    ast: &'a Ast,
+    /// How many sources it may refer to.
+    tables: usize,
+    clause: &'static str,
+    /// The sources that both sides of an equality refer to, if it may become a join key.
+    sides: Option<(BTreeSet<usize>, BTreeSet<usize>)>,
+    /// It is a join key.
+    used: bool,
+    /// It follows from another part and need not be checked if it is no join key.
+    implied: bool,
+}
+
+impl<'a> Condition<'a> {
+    /// Whether one side refers to `source` alone and the other to `placed` ones.
+    fn connects(&self, source: usize, placed: &BTreeSet<usize>) -> bool {
+        let alone = |s: &BTreeSet<usize>| s.len() == 1 && s.contains(&source);
+        let before = |s: &BTreeSet<usize>| !s.is_empty() && s.is_subset(placed);
+        !self.used && self.sides.as_ref().is_some_and(|(a, b)| alone(a) && before(b) || alone(b) && before(a))
+    }
+    fn operands(&self) -> [&'a Ast; 2] {
+        match &self.ast.kind {
+            Kind::Compare(_, a, b) => [a, b],
+            _ => unreachable!("only equalities have sides"),
+        }
+    }
+}
+
+/// Equalities of two columns that occur in every branch of an OR and so hold whenever it does.
+fn shared_equalities(a: &Ast) -> Vec<&Ast> {
+    let Kind::Or(branches) = &a.kind else { return vec![] };
+    let columns = |a: &Ast| -> Option<[(Option<String>, String); 2]> {
+        let Kind::Compare(CmpOp::Eq, x, y) = &a.kind else { return None };
+        let name = |a: &Ast| match &a.kind {
+            Kind::Column { table, name } => Some((table.clone(), name.clone())),
+            _ => None,
+        };
+        let mut both = [name(x)?, name(y)?];
+        both.sort();
+        Some(both)
+    };
+    let mut parts = branches.iter().map(|b| {
+        let mut parts = Vec::new();
+        conjuncts(b, &mut parts);
+        parts.into_iter().filter_map(|p| Some((columns(p)?, p))).collect::<Vec<_>>()
+    });
+    let mut shared = parts.next().unwrap_or_default();
+    for p in parts {
+        let here: HashSet<_> = p.into_iter().map(|(c, _)| c).collect();
+        shared.retain(|(c, _)| here.contains(c));
+    }
+    shared.into_iter().map(|(_, p)| p).collect()
+}
+
 impl Scope {
     fn matches<'a>(&'a self, table: Option<&'a str>, name: &'a str, tables: usize) -> impl Iterator<Item = usize> + 'a {
         let hit = move |c: &Column| {
@@ -204,13 +259,9 @@ impl Compiler<'_> {
             inputs.push(self.open(src, &mut scope)?);
         }
         self.mark_used(s, &mut scope)?;
-        let mut node = self.join(&s.from, inputs, &mut scope)?;
+        let mut node = self.join(s, inputs, &mut scope)?;
         let scope = &scope;
         let all = s.from.len();
-        if let Some(f) = &s.filter {
-            let mut ctx = Context::Rows { scope, tables: all, clause: "WHERE" };
-            node = self.filter(f, &mut ctx, node)?;
-        }
 
         let in_items = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_aggregate);
         let grouped = !s.group.is_empty()
@@ -370,7 +421,7 @@ impl Compiler<'_> {
             return semantic(src.pos, format!("table name '{name}' is used twice; add an alias"));
         }
         let mut nullable = Vec::new();
-        let rel = match &src.input {
+        let mut rel = match &src.input {
             Input::Subquery(s) => self.select(s)?,
             Input::Table(t) => {
                 let Some(schema) = self.catalog.table_schema(t) else {
@@ -383,6 +434,14 @@ impl Compiler<'_> {
             }
         };
         self.spend(src.pos, rel.columns.len())?;
+        if src.columns.len() > rel.columns.len() {
+            return semantic(src.pos, format!("more column names than the {} columns", rel.columns.len()));
+        }
+        rel.columns.iter_mut().zip(&src.columns).for_each(|((n, _), new)| n.clone_from(new));
+        let mut seen = HashSet::new();
+        if let Some((n, _)) = rel.columns.iter().find(|(n, _)| !src.columns.is_empty() && !seen.insert(n)) {
+            return semantic(src.pos, format!("column name '{}' is used twice", clip(n)));
+        }
         scope.tables.push(src.name.clone());
         scope.columns.extend(rel.columns.iter().enumerate().map(|(i, (name, ty))| Column {
             source,
@@ -461,30 +520,48 @@ impl Compiler<'_> {
         (node, names)
     }
 
-    fn join(&mut self, from: &[Source], inputs: Vec<Relation>, scope: &mut Scope) -> Res<Node> {
-        let mut inputs = inputs.into_iter();
-        let first = inputs.next().expect("the parser requires a source");
-        let (mut left, mut left_names) = self.place(0, first, scope);
-        for (source, rel) in (1..).zip(inputs) {
+    /// Join all sources and apply the conditions of ON and WHERE. For inner joins these mean
+    /// the same, so an equality between two sources becomes a join key wherever it stands.
+    /// Sources are joined in the order written, but one that no key connects waits for others.
+    fn join(&mut self, s: &Select, inputs: Vec<Relation>, scope: &mut Scope) -> Res<Node> {
+        let mut conditions = self.conditions(s, scope)?;
+        let mut waiting: Vec<_> = inputs.into_iter().enumerate().rev().collect();
+        let (first, rel) = waiting.pop().expect("the parser requires a source");
+        let (mut left, mut left_names) = self.place(first, rel, scope);
+        let mut placed = BTreeSet::from([first]);
+        while !waiting.is_empty() {
+            self.spend(s.from[0].pos, waiting.len() * (1 + conditions.len()) / 8)?;
+            let connected = |i: usize| conditions.iter().any(|c| c.connects(i, &placed));
+            let next = waiting.iter().rposition(|(i, _)| connected(*i)).unwrap_or(waiting.len() - 1);
+            let (source, rel) = waiting.remove(next);
             let (mut right, mut right_names) = self.place(source, rel, scope);
             // Until the join is built, `at` is relative to the side a column is on.
             let mut on = Vec::new();
             let (mut left_extra, mut right_extra) = (Vec::new(), Vec::new());
-            let mut parts = Vec::new();
-            conjuncts(from[source].on.as_ref().expect("the parser requires ON"), &mut parts);
-            for p in parts {
-                let (l, r) = self.join_key(p, source, scope)?;
-                let index = |e: Expr, width: usize, extra: &mut Vec<Expr>| match e {
-                    Expr::Column(i) => i,
-                    e => {
-                        extra.push(e);
-                        width + extra.len() - 1
-                    }
-                };
+            let index = |e: Expr, width: usize, extra: &mut Vec<Expr>| match e {
+                Expr::Column(i) => i,
+                e => {
+                    extra.push(e);
+                    width + extra.len() - 1
+                }
+            };
+            for c in conditions.iter_mut().filter(|c| c.connects(source, &placed)) {
+                let [a, b] = c.operands();
+                let swapped = c.sides.as_ref().is_some_and(|(a, _)| a.contains(&source));
+                let (l, r) = if swapped { (b, a) } else { (a, b) };
+                let mut ctx = Context::Rows { scope, tables: c.tables, clause: c.clause };
+                let (l, r) = (self.bind(l, &mut ctx)?, self.bind(r, &mut ctx)?);
+                let (l, r, _) = unify(c.ast.pos, l, r)?;
                 on.push((
-                    index(l, left_names.len(), &mut left_extra),
-                    index(r, right_names.len(), &mut right_extra),
+                    index(l.expr, left_names.len(), &mut left_extra),
+                    index(r.expr, right_names.len(), &mut right_extra),
                 ));
+                c.used = true;
+            }
+            if on.is_empty() {
+                // Every row meets every other.
+                let l = index(build::int(1), left_names.len(), &mut left_extra);
+                on.push((l, index(build::int(1), right_names.len(), &mut right_extra)));
             }
             // Computed keys become extra columns. No source column starts with "on".
             let extend = |node: Node, names: &mut Vec<String>, extra: Vec<Expr>, side: &str| {
@@ -505,35 +582,53 @@ impl Compiler<'_> {
             }
             left_names.append(&mut right_names);
             left = Node::Join { on, left: left.into(), right: right.into() };
+            placed.insert(source);
         }
-        Ok(left)
+        let mut filters = Vec::new();
+        for c in conditions.iter().filter(|c| !c.used && !c.implied) {
+            filters.push(self.bool(c.ast, &mut Context::Rows { scope, tables: c.tables, clause: c.clause })?);
+        }
+        Ok(apply_filters(filters, left))
     }
 
-    /// One `left = right` of an ON condition, as (earlier tables, joined table).
-    fn join_key(&mut self, p: &Ast, source: usize, scope: &Scope) -> Res<(Expr, Expr)> {
-        let Kind::Compare(CmpOp::Eq, a, b) = &p.kind else {
-            return unsupported(p.pos, "ON conditions other than equalities joined by AND");
-        };
-        let mut side = |e: &Ast| -> Res<(Bound, bool, bool)> {
-            let bound = self.bind(e, &mut Context::Rows { scope, tables: source + 1, clause: "ON" })?;
-            let (mut earlier, mut joined) = (false, false);
-            for_each_column(e, &mut |t, n| {
-                if let Ok(c) = scope.resolve(e.pos, t, n, source + 1) {
-                    if c.source == source { joined = true } else { earlier = true }
-                }
-            });
-            Ok((bound, earlier, joined))
-        };
-        let (l, r) = match (side(a)?, side(b)?) {
-            ((a, true, false), (b, false, true)) => (a, b),
-            ((a, false, true), (b, true, false)) => (b, a),
-            _ => {
-                let m = "ON equality that does not compare the joined table with an earlier one";
-                return unsupported(p.pos, m);
+    /// The parts of ON, in the order of the sources, and then those of WHERE.
+    fn conditions<'s>(&mut self, s: &'s Select, scope: &Scope) -> Res<Vec<Condition<'s>>> {
+        let mut out = Vec::new();
+        let ons = s.from.iter().enumerate().filter_map(|(i, f)| Some((f.on.as_ref()?, i + 1, "ON")));
+        for (ast, tables, clause) in ons.chain(s.filter.iter().map(|f| (f, s.from.len(), "WHERE"))) {
+            let mut parts = Vec::new();
+            conjuncts(ast, &mut parts);
+            for p in parts {
+                let shared = if s.from.len() > 1 { shared_equalities(p) } else { vec![] };
+                self.spend(p.pos, 1 + shared.len())?;
+                out.push(Condition { ast: p, tables, clause, sides: None, used: false, implied: false });
+                let implied = |ast| Condition { ast, tables, clause, sides: None, used: false, implied: true };
+                out.extend(shared.into_iter().map(implied));
             }
-        };
-        let (l, r, _) = unify(p.pos, l, r)?;
-        Ok((l.expr, r.expr))
+        }
+        if s.from.len() == 1 {
+            return Ok(out);
+        }
+        for c in &mut out {
+            let Kind::Compare(CmpOp::Eq, a, b) = &c.ast.kind else { continue };
+            let mut ctx = Context::Rows { scope, tables: c.tables, clause: c.clause };
+            // Errors are reported when the condition is used.
+            let Ok(bound) = self.bind(c.ast, &mut ctx) else { continue };
+            // A key is computed for all rows of its side, but WHERE promises that a part
+            // sees only rows that passed those before it.
+            if bound.fallible && c.clause == "WHERE" {
+                continue;
+            }
+            let sources = |e: &Ast| {
+                let mut found = BTreeSet::new();
+                for_each_column(e, &mut |t, n| {
+                    found.extend(scope.resolve(e.pos, t, n, c.tables).ok().map(|c| c.source));
+                });
+                found
+            };
+            c.sides = Some((sources(a), sources(b)));
+        }
+        Ok(out)
     }
 
     fn group_key(&mut self, g: &Ast, s: &Select, scope: &Scope) -> Res<Bound> {
@@ -644,10 +739,6 @@ impl Compiler<'_> {
         }
         outputs.push(Output { name: "order".into(), bound });
         Ok(outputs.len() - 1)
-    }
-
-    fn filter(&mut self, a: &Ast, ctx: &mut Context, node: Node) -> Res<Node> {
-        Ok(apply_filters(self.predicates(a, ctx)?, node))
     }
 
     fn predicates(&mut self, a: &Ast, ctx: &mut Context) -> Res<Vec<Bound>> {
@@ -808,6 +899,22 @@ impl Compiler<'_> {
                     Some(t) => return semantic(pos, format!("a text function or LIKE needs utf8, found {t}")),
                 };
                 new(f.output().into(), build::text_fn(f.clone(), e), &[&x])
+            }
+            Kind::Shift { from, months, days } => {
+                let x = self.bind(from, ctx)?;
+                shift(pos, x, *months, *days)?
+            }
+            Kind::DatePart(part, x) => {
+                let x = self.bind(x, ctx)?;
+                let days = match x.ty {
+                    Some(Type::Date) | None => x,
+                    Some(Type::Timestamp) => {
+                        self.copies(pos, &x, 3)?;
+                        whole_units(pos, x, Unit::Day)?
+                    }
+                    Some(t) => return semantic(pos, format!("expected a date or timestamp, found {t}")),
+                };
+                new(Type::Int64, build::date_part(*part, days.expr.clone()), &[&days])
             }
             Kind::Extract(unit, x) | Kind::Trunc(unit, x) => {
                 let x = self.bind(x, ctx)?;
@@ -998,6 +1105,38 @@ fn parse_time(at: usize, b: Bound, ty: Type) -> Res<Bound> {
         Some(v) => Ok(Bound { ty: Some(ty), ..literal(Value::Int64(v)) }),
         None => semantic(at, format!("'{}' is not a {ty} of the form {form}", clip(s))),
     }
+}
+
+/// Months can only be added to constants: their length depends on the date.
+fn shift(at: usize, b: Bound, months: i64, days: i64) -> Res<Bound> {
+    let (ty, day) = match b.ty {
+        Some(t @ Type::Date) => (t, 1),
+        Some(t @ Type::Timestamp) => (t, time::MICROS_PER_DAY),
+        None => (Type::Date, 1),
+        Some(t) => return semantic(at, format!("expected a date or timestamp before INTERVAL, found {t}")),
+    };
+    let x = match b.expr {
+        Expr::Literal(_, Value::Int64(v)) if months != 0 => {
+            let (date, rest) = (v.div_euclid(day), v.rem_euclid(day));
+            match time::add_months(date, months) {
+                Some(d) => literal(Value::Int64(d * day + rest)),
+                None => return semantic(at, "the date leaves the years 0001 to 9999"),
+            }
+        }
+        Expr::Literal(_, Value::Null) => return Ok(Bound { expr: null(ty), ty: Some(ty), ..b }),
+        _ if months != 0 => return unsupported(at, "adding months or years to anything but a constant date"),
+        expr => Bound { expr, ty: Some(Type::Int64), ..b },
+    };
+    if days == 0 {
+        return Ok(Bound { ty: Some(ty), ..x });
+    }
+    // At most 2^31 days, which are fewer than 2^63 microseconds.
+    let by = days * day;
+    let moved = match x.expr {
+        Expr::Literal(_, Value::Int64(v)) if v.checked_add(by).is_some() => literal(Value::Int64(v + by)),
+        _ => arith(at, ArithOp::Add, x, literal(Value::Int64(by)))?,
+    };
+    Ok(Bound { ty: Some(ty), ..moved })
 }
 
 fn to_timestamp(at: usize, b: Bound) -> Res<Bound> {

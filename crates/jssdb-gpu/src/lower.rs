@@ -283,6 +283,7 @@ impl<'a> Emitter<'a> {
             Expr::Arith(..) => return no("arithmetic"),
             Expr::ToF64(_) => return no("to-f64"),
             Expr::If(..) => return no("if"),
+            Expr::DatePart(..) => return no("part of a date"),
             Expr::Text(..) => return no("a text function"),
         })
     }

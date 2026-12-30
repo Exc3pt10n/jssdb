@@ -23,6 +23,7 @@ fn sample() -> Plan {
         .project(vec![
             ("x", arith(ArithOp::Mul, to_f64(col(0)), float(1.5))),
             ("c", if_else(text_fn(TextFn::like("%a_\""), col(2)), col(2), null(Utf8))),
+            ("m", date_part(DatePart::Month, col(0))),
             ("l", text_fn(TextFn::ByteLength, text_fn(TextFn::replace("(a+)b", "\\1\n").unwrap(), col(2)))),
         ])
         .aggregate(vec![("c", col(1))], vec![agg("s", AggFunc::Sum, Some(col(0))), agg("n", AggFunc::Count, None)])

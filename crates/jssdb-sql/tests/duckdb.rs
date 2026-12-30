@@ -90,7 +90,7 @@ impl Gen<'_> {
     }
     fn int(&mut self, depth: usize) -> String {
         match self.r.below(if depth == 0 { 4 } else { 12 }) {
-            10 => format!("extract({} FROM {})", self.r.pick(&["second", "MINUTE", "hour"]), self.timestamp()),
+            10 => format!("extract({} FROM {})", self.r.pick(&["year", "MONTH", "day", "second", "MINUTE", "hour"]), self.timestamp()),
             11 => format!("({} - {})", self.date(), self.date()),
             8 => format!("strlen({})", self.text()),
             9 => format!("CASE {} WHEN 1 THEN {} WHEN 2 THEN 5 ELSE {} END", self.col(&["n", "k"]), self.int(0), self.int(0)),
@@ -211,7 +211,16 @@ impl Gen<'_> {
     }
 
     fn from(&mut self) -> String {
-        match self.r.below(5) {
+        match self.r.below(7) {
+            5 => {
+                // Some joins only by WHERE, see `query`.
+                self.tables = vec!["a", "b"];
+                self.r.pick(&["t a, u b", "t a CROSS JOIN u b", "t a, u AS b(id, k, n)", "t a JOIN u b ON a.id < b.id AND a.g = 'a'"]).into()
+            }
+            6 => {
+                self.tables = vec!["a", "b", "c"];
+                self.r.pick(&["t a, u b, t c", "u a, t b JOIN u c ON b.k = c.id"]).into()
+            }
             0 => {
                 self.tables = vec!["a", "b"];
                 let extra = self.r.pick(&["", " AND a.g = b.g", " AND b.x = a.n", " AND a.p = b.p", " AND a.p = b.k", " AND a.n + 1 = b.id"]);
@@ -236,7 +245,14 @@ impl Gen<'_> {
     fn query(&mut self) -> String {
         let from = self.from();
         let mut tail = String::new();
-        if self.r.below(3) > 0 {
+        if self.tables[0] == "a" && !from.contains('=') || from.contains("a.g = 'a'") || from.contains("c.id") && from.contains(',') {
+            let abc = self.r.pick(&["a.id = b.k AND c.id = a.k", "c.k = b.id AND b.g = a.g", "a.n = c.id AND b.id = a.id"]);
+            let ab = self.r.pick(&["a.id = b.id", "b.k = a.id AND a.b", "a.id = b.id AND a.k < 5 OR b.id = a.id AND b.x > 0", "a.p = b.k"]);
+            tail = format!(" WHERE ({})", if self.tables.len() == 3 { abc } else { ab });
+            if self.r.below(2) == 0 {
+                tail += &format!(" AND {}", self.bool(1));
+            }
+        } else if self.r.below(3) > 0 {
             tail += &format!(" WHERE {}", self.bool(2));
             if self.r.below(3) == 0 {
                 tail += &format!(" AND {}", self.bool(1));

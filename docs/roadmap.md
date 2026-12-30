@@ -21,5 +21,5 @@ has a memory limit in bytes, and the intact rows of a damaged table can be recov
 
 1. **Joint choice of layout and kernel**, the original question. Compare it with choosing each
    separately on one workload. Reject if the joint choice gains less than its search costs.
-2. **Standard benchmarks.** All ClickBench queries run now, but were not measured. Two of 22 TPC-H
+2. **Standard benchmarks.** All ClickBench queries run now, but were not measured. Half of the TPC-H
    queries run; the others need more SQL.
