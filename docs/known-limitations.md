@@ -11,10 +11,13 @@
   tables.
 - Crash recovery was tested by simulated failures and killed processes, never by cutting power,
   and only on NTFS.
-- A damaged manifest or log makes the whole database directory unopenable. Damaged table files can
-  be [set aside](storage-design.md#damaged-table-files) and their intact rows
+- Damaged table files can be [set aside](storage-design.md#damaged-table-files) and their intact rows
   [recovered](storage-design.md#recovering-rows). One wrong byte costs all values in its 1 MiB block, and
   the recovered table carries no mark that rows are missing.
+- A damaged manifest or log keeps the database from being opened until what is left was
+  [copied to a new directory](storage-design.md#recovering-a-database). That needs as much space again, and
+  the new database carries no mark either. If the manifest and its copy are both damaged, nothing can
+  be recovered. Both are on the same disk, so this is no backup.
 
 **Resources**
 - The [memory limit](execution-engine.md#memory-limit) holds per query, 2 GiB by default, not for all
@@ -35,7 +38,8 @@
 **Adaptivity**
 - What was learned is [kept](engine.md#keeping-what-was-learned) only on request, and every change to the
   engine's source discards it. Processes that share the file overwrite each other's findings.
-- Calibration does not always succeed and is not tied to the machine it was made on.
+- Calibration does not always succeed, and has to be repeated after every change to the engine's source.
+  It does not notice when it was made with another number of threads.
 - The automatic choice gains 9% on the repeated test workload, far less than an ideal choice
   would, and loses on queries that take microseconds.
 - Layout advice is not applied automatically, and its cost figures are not calibrated.

@@ -40,11 +40,13 @@ telemetry. `--backend auto --telemetry FILE` loads it. The model is installed on
 backend with telemetry gets an acceptable fit, because calibrated and guessed costs cannot be
 compared. Otherwise the uncalibrated defaults stay in use.
 
-A calibration is valid only for the machine and thread count it was made with, and this is not
-checked. On the development machine 11 of 16 runs were accepted. The others exceeded the limit
-of 1.5 for the median error of the vectorized backend, with 1.50 to 1.61, so a run may have to
-be repeated. [Results](performance-results.md) show what the
-choice gains.
+A calibration made in [another environment](#keeping-what-was-learned) is not used: the CLI says so
+and goes on with the default costs. So calibrate again after updating JSSDB. Files of the first
+format version do not name their environment and are treated the same way. The number of threads is
+not compared. Costs are fitted to the threads used, so calibrate with the same `--threads`. On the
+development machine 11 of 16 runs were accepted. The others exceeded the limit of 1.5 for the median
+error of the vectorized backend, with 1.50 to 1.61, so a run may have to be repeated.
+[Results](performance-results.md) show what the choice gains.
 
 ## Keeping what was learned
 

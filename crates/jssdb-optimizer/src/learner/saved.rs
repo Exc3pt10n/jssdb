@@ -6,8 +6,9 @@
 
 use super::{Arm, Learner, MAX_ARMS, Query};
 use crate::cost::BackendId;
+use crate::environment::{begin, body};
 use crate::telemetry::{LoadReport, MAX_NUMBER, number};
-use jssdb_types::{Error, Result};
+use jssdb_types::Result;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write;
 
@@ -19,11 +20,6 @@ pub enum Loaded {
     Used(LoadReport),
     /// Nothing was used, because it was learned in this other environment.
     Foreign(String),
-}
-
-/// The environment has a line of its own.
-fn one_line(s: &str) -> String {
-    s.replace(char::is_control, " ")
 }
 
 fn print(fingerprint: u64, q: &Query, out: &mut String) {
@@ -82,7 +78,7 @@ impl Learner {
     ///
     /// The budget and the history of changes are not part of it.
     pub fn save(&self, environment: &str) -> String {
-        let mut out = format!("{HEADER}\n{}\n", one_line(environment));
+        let mut out = begin(HEADER, environment);
         let mut queries: Vec<_> = self.queries.iter().collect();
         // The least recently used first, which is the order of forgetting.
         queries.sort_by_key(|(_, q)| q.last_used);
@@ -96,16 +92,12 @@ impl Learner {
     /// A saved choice is taken over only if the saved times still justify it. From then
     /// on it is watched like any other. `rollback_to` an earlier version undoes it.
     pub fn load(&mut self, input: &[u8], environment: &str) -> Result<Loaded> {
-        let mut lines = input.split(|b| *b == b'\n');
-        if lines.next() != Some(HEADER.as_bytes()) {
-            return Err(Error::Parse(format!("what was learned must start with '{HEADER}'")));
-        }
-        let saved = String::from_utf8_lossy(lines.next().unwrap_or_default());
-        if saved != one_line(environment) {
-            return Ok(Loaded::Foreign(one_line(&saved)));
-        }
+        let lines = match body(input, HEADER, environment)? {
+            Ok(lines) => lines,
+            Err(other) => return Ok(Loaded::Foreign(other)),
+        };
         let (mut queries, mut report) = (Vec::new(), LoadReport::default());
-        for line in lines.filter(|l| !l.is_empty()) {
+        for line in lines {
             match std::str::from_utf8(line).ok().and_then(parse) {
                 Some(q) => {
                     queries.push(q);

@@ -185,6 +185,54 @@ fn intact_rows_of_a_damaged_table_are_recovered() {
 }
 
 #[test]
+fn a_database_with_damaged_manifest_and_log_is_copied() {
+    let dir = fresh("remains");
+    let csv = dir.join("t.csv");
+    std::fs::write(&csv, "k:i64\n1\n2\n").unwrap();
+    let (data, new) = (dir.join("db"), dir.join("new"));
+    let [csv, data, new] = [&csv, &data, &new].map(|p| p.to_str().unwrap());
+    let on = |args: &[&str]| jssdb(&[args, &["--data", data]].concat());
+    for name in ["a", "b"] {
+        on(&["import", name, csv]).unwrap();
+        on(&["append", name, csv]).unwrap();
+    }
+    assert!(on(&["recover"]).unwrap().contains("neither the manifest nor the log is damaged"));
+    assert!(on(&["recover", "--into", new]).unwrap_err().contains("nothing was copied"));
+    assert!(!Path::new(new).exists());
+
+    let copy = Path::new(data).join("MANIFEST.copy");
+    let good = std::fs::read(&copy).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    assert!(on(&["check"]).unwrap().contains("copy of the manifest is missing"));
+    assert!(!copy.exists());
+    std::fs::write(&copy, good).unwrap();
+
+    // The first of two entries.
+    let log = Path::new(data).join("log-1.wal");
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes[60] ^= 1;
+    std::fs::write(&log, &bytes).unwrap();
+    assert!(on(&["sql", "SELECT sum(k) FROM b", "--salvage"]).is_err());
+    assert!(on(&["check"]).unwrap_err().contains("jssdb recover"));
+    std::fs::write(Path::new(data).join("MANIFEST"), "x").unwrap();
+    assert!(on(&["check"]).unwrap_err().contains("jssdb recover"));
+
+    assert!(on(&["recover", "--replace"]).unwrap_err().contains("NAME"));
+    let report = on(&["recover"]).unwrap();
+    for part in ["MANIFEST: DAMAGED", "a (table-2.dat, 2 rows): intact", "b (table-3.dat, 2 rows and 2 in the log)",
+        "log-1.wal: DAMAGED", "1 entries are intact", "any table may have lost"] {
+        assert!(report.contains(part), "{part}: {report}");
+    }
+    let copied = on(&["recover", "--into", new]).unwrap();
+    assert!(copied.contains("2 tables copied"), "{copied}");
+    assert_eq!(std::fs::read(&log).unwrap(), bytes, "the damaged database stays");
+    jssdb(&["check", "--data", new]).unwrap();
+    let sum = |t: &str| jssdb(&["sql", &format!("SELECT sum(k) FROM {t}"), "--data", new]).unwrap();
+    assert!(sum("a").ends_with("\n3\n") && sum("b").ends_with("\n6\n"));
+    assert!(on(&["recover", "--into", new]).unwrap_err().contains("not empty"));
+}
+
+#[test]
 fn the_server_answers_and_stops() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_jssdb"))
         .args(["serve", "--table", ORDERS, "--backend", "auto"])
@@ -201,6 +249,28 @@ fn the_server_answers_and_stops() {
     assert!(answer.starts_with("COLUMNS") && answer.contains("END"), "{answer}");
     child.stdin.take().unwrap().write_all(b"\n").unwrap();
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn a_calibration_from_elsewhere_is_not_used() {
+    let file = fresh("calibration").join("c.txt");
+    let path = file.to_str().unwrap();
+    jssdb(&["calibrate", path, "--rows", "2000"]).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let run = |backend: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_jssdb"))
+            .args(["sql", "SELECT count(*) n FROM orders", "--table", ORDERS, "--backend", backend, "--telemetry", path])
+            .output().unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (ok, message) = run("auto");
+    assert!(ok && !message.contains("another machine"), "{message}");
+    std::fs::write(&file, text.replacen("build ", "build 0", 1)).unwrap();
+    let (ok, message) = run("auto");
+    assert!(ok && message.contains("another machine"), "{message}");
+    assert_eq!(run("jit"), (true, String::new()));
+    std::fs::write(&file, "k:i64\n1\n").unwrap();
+    assert!(!run("auto").0);
 }
 
 #[test]

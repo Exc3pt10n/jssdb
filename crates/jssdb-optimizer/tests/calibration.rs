@@ -3,6 +3,7 @@
 
 use jssdb_optimizer::*;
 
+const HERE: &str = "build 1; cpu A";
 const V: BackendId = BackendId::Vectorized { threads: 4 };
 
 struct Rng(u64);
@@ -116,7 +117,7 @@ fn log_round_trips_and_is_bounded() {
     data.iter().cloned().for_each(|d| log.push(d));
     assert_eq!((log.len(), log.seen()), (30, 40));
     assert!(log.records().eq(&data[10..]));
-    let (loaded, report) = TelemetryLog::load(log.save().as_bytes(), 10).unwrap();
+    let (loaded, report) = TelemetryLog::load(log.save(HERE).as_bytes(), 10, HERE).unwrap().unwrap();
     assert_eq!(report, LoadReport { accepted: 30, rejected: 0 });
     assert!(loaded.records().eq(&data[30..]));
 }
@@ -126,12 +127,12 @@ fn loader_rejects_bad_fields() {
     let mut r = Rng(1);
     let mut log = TelemetryLog::new(9);
     log.push(records(&mut r, 1, &mut |_, f, t| truth(f, t)).remove(0));
-    let good = log.save();
-    let line = good.lines().nth(1).unwrap();
+    let good = log.save(HERE);
+    let line = good.lines().nth(2).unwrap();
     let words: Vec<&str> = line.split(' ').collect();
     let accepted = |line: &str| {
-        let text = format!("jssdb-telemetry 1\n{line}\n");
-        TelemetryLog::load(text.as_bytes(), 9).unwrap().1.accepted == 1
+        let text = format!("jssdb-telemetry 2\n{HERE}\n{line}\n");
+        TelemetryLog::load(text.as_bytes(), 9, HERE).unwrap().unwrap().1.accepted == 1
     };
     assert!(accepted(line));
     let bad = [
@@ -151,7 +152,22 @@ fn loader_rejects_bad_fields() {
     assert!(!accepted(&many));
     let long = format!("{line} {}:0:1:1:1:0", "a".repeat(MAX_LINE_BYTES));
     assert!(!accepted(&long));
-    assert!(TelemetryLog::load(b"", 9).is_err() && TelemetryLog::load(b"jssdb-telemetry 2\n", 9).is_err());
+    assert!(TelemetryLog::load(b"", 9, HERE).is_err() && TelemetryLog::load(b"jssdb-telemetry 3\n", 9, HERE).is_err());
+}
+
+#[test]
+fn times_from_elsewhere_are_not_used() {
+    let mut r = Rng(1);
+    let mut log = TelemetryLog::new(9);
+    records(&mut r, 1, &mut |_, f, t| truth(f, t)).into_iter().for_each(|d| log.push(d));
+    let text = log.save(HERE);
+    for other in ["build 2; cpu A", "build 1; cpu B", ""] {
+        assert!(TelemetryLog::load(text.as_bytes(), 9, other).unwrap().is_none());
+    }
+    // Files of the first version do not say where they are from.
+    let old = text.replacen(&format!("2\n{HERE}\n"), "1\n", 1);
+    assert!(old.starts_with("jssdb-telemetry 1\n"));
+    assert!(TelemetryLog::load(old.as_bytes(), 9, HERE).unwrap().is_none());
 }
 
 /// Mutated logs load without panic, and whatever is accepted can be used.
@@ -160,12 +176,13 @@ fn loader_fuzz() {
     let mut r = Rng(77);
     let mut log = TelemetryLog::new(100);
     records(&mut r, 3, &mut |_, f, t| truth(f, t)).into_iter().for_each(|d| log.push(d));
-    let good = log.save().into_bytes();
+    let good = log.save(HERE).into_bytes();
+    let start = "jssdb-telemetry 2\n".len() + HERE.len() + 1;
     let (mut accepted, mut rejected) = (0, 0);
     for _ in 0..20_000 {
         let mut b = good.clone();
         for _ in 0..1 + r.next() % 12 {
-            let at = 18 + r.next() as usize % (b.len() - 18);
+            let at = start + r.next() as usize % (b.len() - start);
             match r.next() % 4 {
                 0 => b[at] = r.next() as u8,
                 1 => _ = b.remove(at),
@@ -173,12 +190,12 @@ fn loader_fuzz() {
                 _ => b.truncate(at.max(b.len() / 2)),
             }
         }
-        let Ok((l, report)) = TelemetryLog::load(&b, 16) else { continue };
+        let Ok(Some((l, report))) = TelemetryLog::load(&b, 16, HERE) else { continue };
         accepted += report.accepted;
         rejected += report.rejected;
         assert!(l.len() <= 16);
-        let saved = l.save();
-        assert_eq!(TelemetryLog::load(saved.as_bytes(), 16).unwrap().0.save(), saved);
+        let saved = l.save(HERE);
+        assert_eq!(TelemetryLog::load(saved.as_bytes(), 16, HERE).unwrap().unwrap().0.save(HERE), saved);
         for x in l.records() {
             let p = CostModel::placeholder().predict(&x.features, x.backend, true);
             assert!(p.execute.is_finite() && p.execute >= 0.0);

@@ -50,6 +50,19 @@ fn reopen(disk: &Sim, r: &mut Rng, kind: Kind) -> Store {
     disk.open_salvage().unwrap()
 }
 
+/// What can be opened after losing the manifest. `None` if its copy is not usable.
+fn without_manifest(disk: &Sim) -> Option<Store> {
+    let (old, new) = (disk.fork(), Sim::new(0));
+    // The crash may have hidden in an ignored removal.
+    old.restart_process();
+    old.put("MANIFEST", None);
+    match Store::copy_remains_in(&old, Box::new(new.clone())) {
+        Ok(_) => Some(new.open_salvage().unwrap()),
+        Err(Error::Corrupt(m)) if m.contains("MANIFEST.copy") => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
 /// Run `ops` on a copy of `start`, whose intact content is `model`, with a fault
 /// at step `at`. Returns false if there are fewer steps.
 fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kind: Kind, seed: u64) -> bool {
@@ -75,6 +88,8 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
             ops[i].model(&mut model);
             lost.after(&ops[i]);
             lost.verify(&disk, &store, &context);
+            // Every acknowledged operation is in the copy of the manifest.
+            assert_eq!(dump(without_manifest(&disk).unwrap().database()), dump(&model), "{context}");
             i += 1;
             continue;
         }
@@ -86,9 +101,15 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
         lost.verify(&disk, &store, &context);
         drop(store);
         restart(&disk, kind);
-        store = reopen(&disk, &mut r, kind);
         let mut after = model.clone();
         ops[i].model(&mut after);
+        // Should the manifest be lost right after the fault, too, then the copy
+        // has one of the two states, or is itself incomplete and refused.
+        if let Some(s) = without_manifest(&disk) {
+            let got = dump(s.database());
+            assert!(got == before || got == dump(&after), "{context}: the copy after a fault");
+        }
+        store = reopen(&disk, &mut r, kind);
         let got = dump(store.database());
         if got == dump(&after) && lost.is_settled(&ops[i], &store) {
             model = after;
@@ -112,8 +133,9 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
     assert_eq!(dump(store.database()), dump(&model), "{context}: at the end");
     assert_eq!(store.recovery().discarded_bytes, 0, "{context}");
     drop(store);
-    // The log, the manifest and one file per table: nothing else is left over.
-    assert_eq!(disk.files().len(), 2 + model.tables().count(), "{context}: {:?}", disk.files());
+    // The log, the manifest, its copy and one file per table: nothing else is left over.
+    assert_eq!(disk.content("MANIFEST.copy"), disk.content("MANIFEST"), "{context}");
+    assert_eq!(disk.files().len(), 3 + model.tables().count(), "{context}: {:?}", disk.files());
     steps >= at
 }
 
