@@ -332,6 +332,9 @@ impl Database {
         let table = self.tables.get_mut(name).ok_or_else(|| Error::Storage(format!("no table '{name}'")))?;
         table.check_remove(removed)?;
         table.check_append(added)?;
+        if removed.is_empty() && added.rows == 0 {
+            return Ok(());
+        }
         match Arc::get_mut(table) {
             Some(t) => {
                 t.remove(removed)?;

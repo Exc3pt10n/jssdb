@@ -681,6 +681,9 @@ fn run(args: Vec<String>) -> AnyResult<()> {
                     match jssdb_sql::compile_statement(&sql, store.database())? {
                         Statement::Change(c) => return change_rows(&o, &c, &mut store),
                         Statement::Insert(i) => return insert_rows(&o, &i, &mut store),
+                        Statement::Begin { .. } | Statement::Commit | Statement::Rollback => {
+                            return Err("every call is a transaction of its own; one over several statements needs `jssdb serve --write`".into());
+                        }
                         Statement::Query(_) => {}
                     }
                     // Copied, so that the lock is released.

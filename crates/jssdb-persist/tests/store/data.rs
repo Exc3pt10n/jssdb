@@ -1,6 +1,6 @@
 //! Random tables and histories, and an exact textual form of a database.
 
-use jssdb_persist::{Result, Store};
+use jssdb_persist::{Change, Result, Store};
 use jssdb_storage::{Column, ColumnData, Database, Table};
 use jssdb_types::{DataType, Field, Meaning, Value};
 use std::fmt::Write;
@@ -134,6 +134,8 @@ pub enum Op {
     Drop(&'static str),
     Append(&'static str, Table),
     ReplaceRows(&'static str, Vec<Range<usize>>, Table),
+    /// Changes of several tables at once.
+    Commit(Vec<(&'static str, Vec<Range<usize>>, Table)>),
     Checkpoint,
 }
 
@@ -159,6 +161,16 @@ pub fn op(r: &mut Rng, db: &Database, max_rows: usize) -> Op {
     let name = r.pick(&["a", "b", "c"]);
     match (db.table(name), r.below(10)) {
         (_, 0) => Op::Checkpoint,
+        (Some(_), 3 | 4) => {
+            let tables = ["c", "a", "b"].into_iter().filter_map(|n| Some((n, db.table(n)?)));
+            let change = |(n, t): (_, &Table)| {
+                let gone = if r.below(3) == 0 { vec![] } else { some_rows(r, t.rows()) };
+                let fields = t.schema().fields.clone();
+                let new = r.below(max_rows + 1);
+                (n, gone, Table::from_rows(fields.clone(), &rows(r, &fields, new)).unwrap())
+            };
+            Op::Commit(tables.map(change).collect())
+        }
         (None, _) => Op::Create(name, table(r, max_rows)),
         (Some(_), 1) => Op::Drop(name),
         (Some(_), 2) => Op::Replace(name, table(r, max_rows)),
@@ -184,6 +196,10 @@ impl Op {
             Op::Drop(n) => s.drop_table(n),
             Op::Append(n, t) => s.append(n, &t),
             Op::ReplaceRows(n, gone, t) => s.replace_rows(n, &gone, &t),
+            Op::Commit(changes) => {
+                let change = |(n, removed, added): (&str, _, _)| Change { table: n.into(), removed, added };
+                s.commit(&changes.into_iter().map(change).collect::<Vec<_>>())
+            }
             Op::Checkpoint => s.checkpoint(),
         }
     }
@@ -192,6 +208,9 @@ impl Op {
             Op::Create(n, t) | Op::Replace(n, t) => db.insert(n, t),
             Op::Drop(n) => drop(db.remove(n)),
             Op::Append(n, t) => db.table_mut(n).unwrap().append(&t).unwrap(),
+            Op::Commit(changes) => {
+                changes.into_iter().for_each(|(n, gone, t)| Op::ReplaceRows(n, gone, t).model(db));
+            }
             Op::ReplaceRows(n, gone, t) => {
                 let table = db.table_mut(n).unwrap();
                 table.remove(&gone).unwrap();
