@@ -529,7 +529,7 @@ impl Compiler<'_> {
 
     /// A SELECT. In a UNION (`united`), a NULL may leave its type to the other parts.
     fn part(&mut self, s: &Select, parent: Option<&Scope>, united: bool) -> Res<Relation> {
-        let (Rows { mut node, .. }, scope, correlated) = self.rows(s, parent)?;
+        let (mut rows, scope, correlated) = self.rows(s, parent)?;
         if let Some(part) = correlated.first() {
             return unsupported(part.pos, "a reference to an outer query from this kind of subquery");
         }
@@ -545,6 +545,22 @@ impl Compiler<'_> {
                 keys.push(k);
             }
         }
+        // Subqueries used as values are joined to the rows, or to the groups if there are any.
+        let items = s.items.iter().filter_map(|i| match i { Item::Expr { ast, .. } => Some(ast), Item::Star { .. } => None });
+        let mut found = Vec::new();
+        items.chain(&s.having).chain(s.order.iter().map(|o| &o.ast)).for_each(|a| subqueries(a, &mut found));
+        found.retain(|(a, _)| matches!(a.kind, Kind::Scalar(_)));
+        let mut late = Vec::new();
+        if grouped {
+            late = self.late(&found, scope)?;
+        } else {
+            for (a, q) in &found {
+                let (joined, value) = rows.with(self.scalar(a.pos, q, scope)?);
+                rows = joined;
+                self.values.insert(a.pos, value);
+            }
+        }
+        let mut node = rows.node;
         let mut aggs = Vec::new();
         let mut ctx = if grouped {
             Context::Groups { scope, keys: &keys, aggs: &mut aggs }
@@ -555,9 +571,9 @@ impl Compiler<'_> {
         let untyped = (0..outputs.len()).filter(|i| outputs[*i].bound.ty.is_none()).collect();
         let visible = outputs.len();
         // Bound before the ORDER BY keys only to report errors in reading order.
-        let (mut having, mut late) = (Vec::new(), Vec::new());
+        let mut having = Vec::new();
         if let Some(h) = &s.having {
-            (having, late) = self.having(h, scope, &mut ctx)?;
+            having = self.predicates(h, &mut ctx)?;
         }
         let mut sort = Vec::new();
         for o in &s.order {
@@ -566,6 +582,10 @@ impl Compiler<'_> {
                 return semantic(o.ast.pos, "with SELECT DISTINCT, ORDER BY can only use what is selected");
             }
             sort.push(SortKey { column, descending: o.descending, nulls_first: o.nulls_first });
+        }
+
+        for (a, _) in found {
+            self.values.remove(&a.pos);
         }
 
         // Groups differ in their keys, so rows that contain all of them are distinct already.
@@ -581,7 +601,8 @@ impl Compiler<'_> {
                 rows = rows.with(l).0;
             }
             let settled = |i: usize| build::col(if i >= LATE { i - LATE + width } else { i });
-            having.iter_mut().for_each(|h| h.expr = replace_columns(h.expr.clone(), &settled));
+            let bounds = having.iter_mut().chain(outputs.iter_mut().map(|o| &mut o.bound));
+            bounds.for_each(|b| b.expr = replace_columns(b.expr.clone(), &settled));
             node = apply_filters(having, rows.node);
         }
         let columns: Vec<_> = distinct_names(outputs.iter().map(|o| o.name.clone()).collect())
@@ -1046,27 +1067,21 @@ impl Compiler<'_> {
         Ok(rows)
     }
 
-    /// The parts of HAVING. Subqueries used as values are to be joined to the groups; until
-    /// then their columns count from `LATE`.
-    fn having(&mut self, h: &Ast, scope: &Scope, ctx: &mut Context) -> Res<(Vec<Bound>, Vec<Scalar>)> {
-        let mut found = Vec::new();
-        subqueries(h, &mut found);
+    /// Subqueries used as values that are to be joined to the groups. Until then their columns
+    /// count from `LATE`.
+    fn late(&mut self, found: &[(&Ast, &Select)], scope: &Scope) -> Res<Vec<Scalar>> {
         let (mut late, mut at) = (Vec::new(), LATE);
-        for (a, s) in found.iter().filter(|(a, _)| matches!(a.kind, Kind::Scalar(_))) {
+        for (a, s) in found {
             let q = self.scalar(a.pos, s, scope)?;
             if !q.keys.is_empty() {
-                return unsupported(a.pos, "a reference to an outer query from a subquery in HAVING");
+                return unsupported(a.pos, "a reference from a subquery outside WHERE to the rows of a query with groups");
             }
             // Without keys `Rows::with` adds a constant to both sides.
             self.values.insert(a.pos, moved(q.value.clone(), at + 1));
             at += q.rows.names.len() + 2;
             late.push(q);
         }
-        let parts = self.predicates(h, ctx)?;
-        for (a, _) in found {
-            self.values.remove(&a.pos);
-        }
-        Ok((parts, late))
+        Ok(late)
     }
 
     /// A pair of expressions that a correlated part compares for equality: one over the rows
@@ -1524,7 +1539,7 @@ impl Compiler<'_> {
             }
             Kind::Scalar(_) => {
                 let Some(b) = self.values.get(&pos).cloned() else {
-                    return unsupported(pos, "a subquery as a value anywhere but in WHERE and HAVING");
+                    return unsupported(pos, "a subquery as a value anywhere but in SELECT, WHERE, HAVING and ORDER BY");
                 };
                 self.spend(pos, b.size)?;
                 b

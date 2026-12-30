@@ -497,6 +497,24 @@ fn subqueries_as_values() {
 }
 
 #[test]
+fn subqueries_in_select_and_order_by() {
+    assert_eq!(rows("SELECT id, (SELECT max(id) FROM u) - id FROM t WHERE id < 3"), ["1 8", "2 7"]);
+    assert_eq!(rows("SELECT id, (SELECT sum(w) FROM u WHERE u.id = t.id) AS s FROM t"), ["1 1.0", "2 NULL", "3 5.0", "4 NULL", "5 NULL"]);
+    assert_eq!(rows("SELECT id, (SELECT count(*) FROM u WHERE u.id = t.id) FROM t"), ["1 1", "2 0", "3 2", "4 0", "5 0"]);
+    assert_eq!(rows("SELECT *, (SELECT id FROM u WHERE id > 99 LIMIT 1) FROM m WHERE id = 1"), rows("SELECT *, CAST(NULL AS BIGINT) FROM m WHERE id = 1"));
+    // Together with one in WHERE, twice the same, and with DISTINCT.
+    let q = "SELECT (SELECT min(w) FROM u WHERE u.id = t.id), (SELECT min(w) FROM u WHERE u.id = t.id) + id FROM t WHERE id >= (SELECT min(id) + 2 FROM u)";
+    assert_eq!(rows(q), ["2.0 5.0", "NULL NULL", "NULL NULL"]);
+    assert_eq!(rows("SELECT DISTINCT (SELECT count(*) FROM u WHERE u.id = t.id) FROM t"), ["0", "1", "2"]);
+    // Joined to the groups, not to the rows.
+    assert_eq!(rows("SELECT count(*), sum(n) + (SELECT max(id) FROM u) FROM t"), ["5 139"]);
+    let q = "SELECT count(*) - (SELECT count(*) FROM u) AS d, (SELECT max(id) FROM u) FROM t GROUP BY b HAVING count(*) < (SELECT max(id) FROM u)";
+    assert_eq!(rows(q).len(), rows("SELECT b FROM t GROUP BY b").len());
+    assert_eq!(rows("SELECT id FROM t ORDER BY (SELECT count(*) FROM u WHERE u.id = t.id) DESC, id"), ["3", "1", "2", "4", "5"]);
+    assert_eq!(rows("SELECT id, (SELECT count(*) FROM u WHERE u.id = t.id) AS c FROM t ORDER BY c DESC, 1 LIMIT 2"), ["3 2", "1 1"]);
+}
+
+#[test]
 fn with_definitions() {
     let q = "WITH a AS (SELECT id, n FROM t WHERE id > 1), b(k) AS (SELECT id + 1 FROM a) SELECT a.id, k FROM a, b WHERE k = a.id";
     assert_eq!(rows(q), ["3 3", "4 4", "5 5"]);

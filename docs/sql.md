@@ -49,7 +49,7 @@ LIMIT n [OFFSET m]
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
 Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, `WITH RECURSIVE`, window functions, other scalar
-functions, subqueries in `SELECT`, `GROUP BY`, `ORDER BY` and `ON`, and `SELECT` without `FROM`.
+functions, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`.
 
 ## INSERT
 
@@ -167,11 +167,11 @@ first, by their own `ON` alone. An equality in `WHERE` is therefore no key for t
 **Subqueries** become joins, so none runs once per row.
 
 - `EXISTS` and `IN (SELECT ...)`, also with `NOT`, must be a whole part of `WHERE`, joined to the others by `AND`.
-- A subquery used as a value can stand anywhere in `WHERE` and `HAVING`. It must be known to have at most one row: it
+- A subquery used as a value can stand anywhere in `SELECT`, `WHERE`, `HAVING` and `ORDER BY`. It must be known to have at most one row: it
   aggregates without `GROUP BY`, or has `LIMIT 1`. Without a row the value is NULL.
 - The `WHERE` of a subquery may refer to the query around it, one level up. Then it can have no `GROUP BY`,
   `HAVING`, `ORDER BY` or `LIMIT`. Used as a value, it must aggregate, and only equalities may refer outwards. The parts
-  that do are checked after the others. In `HAVING`, subqueries cannot refer outwards.
+  that do are checked after the others. In a query with groups, only those in `WHERE` can refer outwards.
 - A name in a subquery means its own column if it has one of that name.
 - `x NOT IN (SELECT ...)` is never true if x or a selected value is NULL, unless nothing is selected. If a column can be
   NULL and the subquery refers outwards, all rows that agree in the other keys are compared one by one.

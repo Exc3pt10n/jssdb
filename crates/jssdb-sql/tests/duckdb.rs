@@ -266,6 +266,15 @@ impl Gen<'_> {
         }
     }
 
+    /// A subquery with one row for SELECT. With groups it cannot refer to the rows.
+    fn value(&mut self, grouped: bool) -> String {
+        let o = self.r.pick(&self.tables);
+        let value = self.r.pick(&["count(*)", "max(w.n)", "sum(w.x) / 2", "count(DISTINCT w.k) + 1", "min(w.p)", "max(w.d)"]);
+        let link = self.r.pick(&["w.k = OUTER.k", "w.id = OUTER.n AND OUTER.g = w.g", "w.k + 1 = OUTER.id", "w.n > 3"]);
+        let link = if grouped { "w.k > 2".into() } else { link.replace("OUTER", o) };
+        format!("(SELECT {value} FROM u w WHERE {link})")
+    }
+
     /// A part of WHERE with a subquery over `u w`, whose names never collide with others.
     fn subquery(&mut self) -> String {
         let source = self.r.pick(&["u w", "t w", "(SELECT * FROM u WHERE k > 3) AS w", "t w JOIN (SELECT id AS v FROM u) AS v ON w.id = v.v"]);
@@ -346,6 +355,9 @@ impl Gen<'_> {
                 .collect();
             items.extend(keys.iter().cloned());
             items.extend((0..1 + self.r.below(3)).map(|_| self.aggregate()));
+            if self.r.below(5) == 0 {
+                items.push(self.value(true));
+            }
             if !keys.is_empty() {
                 tail += &format!(" GROUP BY {}", keys.join(", "));
             }
@@ -360,6 +372,9 @@ impl Gen<'_> {
             }
         } else {
             items.extend((0..1 + self.r.below(4)).map(|_| self.any()));
+            if self.r.below(5) == 0 {
+                items.push(self.value(false));
+            }
             if self.r.below(2) == 0 {
                 order = format!("{} + 1 {}, ", self.col(&["id", "n", "x"]), self.r.pick(&["", "ASC", "DESC", "NULLS FIRST", "DESC NULLS LAST"]));
             }
