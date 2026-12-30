@@ -294,7 +294,7 @@ fn an_unreadable_file_is_not_damage() {
 #[test]
 fn a_damaged_manifest_or_log_is_always_refused() {
     let (disk, _, lost) = damaged_start(&mut Rng(11), 1);
-    for name in disk.files().into_iter().filter(|n| !n.starts_with("table-")) {
+    for name in disk.files().into_iter().filter(|n| !n.starts_with("table-") && n != "MANIFEST.copy") {
         let good = disk.content(&name);
         let harmless = if name == "MANIFEST" { 0 } else { 20 };
         for i in 0..good.len() {
@@ -330,7 +330,7 @@ fn a_damaged_manifest_or_log_is_always_refused() {
 fn a_check_reports_what_opening_would_do_and_does_not_do_it() {
     let empty = Sim::new(1);
     let check = empty.check().unwrap();
-    assert!(check.is_intact() && check.tables.is_empty());
+    assert!(check.is_intact() && check.manifest_copy && check.tables.is_empty());
     empty.put("letter.txt", Some(vec![1]));
     assert!(matches!(empty.check(), Err(Error::Corrupt(_))));
 

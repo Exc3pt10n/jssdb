@@ -8,11 +8,13 @@ mod format;
 mod log;
 mod manifest;
 mod recover;
+mod survey;
 
 pub use dir::{Dir, DirFile};
 #[doc(hidden)]
 pub use format::crc32c;
 pub use recover::{Recovered, count};
+pub use survey::{LogSurvey, Survey};
 
 use jssdb_storage::{Database, Table};
 use jssdb_types::Value;
@@ -27,6 +29,8 @@ use std::path::Path;
 pub const VERSION: u32 = 1;
 const MANIFEST: &str = "MANIFEST";
 const MANIFEST_TMP: &str = "MANIFEST.tmp";
+/// Has the same content as `MANIFEST`. Opening never uses it, only recovering does.
+const MANIFEST_COPY: &str = "MANIFEST.copy";
 const LOCK: &str = "LOCK";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -116,6 +120,9 @@ pub struct Check {
     /// What opening would do with the log. If the log is damaged, `logged_rows`
     /// is 0 everywhere.
     pub log: Result<Recovery>,
+    /// Whether `MANIFEST.copy` is there and up to date. If not, opening renews
+    /// it, but until then damage to `MANIFEST` could not be repaired.
+    pub manifest_copy: bool,
 }
 
 impl Check {
@@ -241,7 +248,7 @@ impl Store {
     /// stay taken, and their files and logged rows are kept, until
     /// `replace_table` or `drop_table` names them. A file the system cannot
     /// read is not proof of damage and still makes this fail, as does damage to
-    /// the manifest or the log.
+    /// the manifest or the log, for which there is `copy_remains`.
     pub fn open_salvage(path: impl AsRef<Path>) -> Result<Store> {
         Store::open_salvage_in(Box::new(dir::RealDir::open(path.as_ref())?))
     }
@@ -250,6 +257,31 @@ impl Store {
     /// `Locked` while a store has the directory open.
     pub fn check(path: impl AsRef<Path>) -> Result<Check> {
         Store::check_in(&dir::RealDir::open_to_read(path.as_ref())?)
+    }
+
+    /// Read what is left of a database whose manifest or log is damaged. Changes
+    /// no file. Works on an intact database too.
+    pub fn survey(path: impl AsRef<Path>) -> Result<Survey> {
+        Store::survey_in(&dir::RealDir::open_to_read(path.as_ref())?)
+    }
+
+    /// Start a new database in the missing or empty directory `to` with
+    /// everything that `survey` finds. The damaged one stays as it is. Damaged
+    /// table files are copied as they are, for `recover_table`. The new database
+    /// does not know that something is missing; only the result says so.
+    pub fn copy_remains(path: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<Survey> {
+        let from = dir::RealDir::open_to_read(path.as_ref())?;
+        survey::copy(&from, || Ok(Box::new(dir::RealDir::open(to.as_ref())?)))
+    }
+
+    /// `survey` on another `Dir`.
+    pub fn survey_in(dir: &dyn Dir) -> Result<Survey> {
+        Ok(survey::find(dir)?.survey)
+    }
+
+    /// `copy_remains` on other `Dir`s.
+    pub fn copy_remains_in(from: &dyn Dir, to: Box<dyn Dir>) -> Result<Survey> {
+        survey::copy(from, || Ok(to))
     }
 
     /// Open on another `Dir`, which must see to locking itself.
@@ -265,7 +297,8 @@ impl Store {
     /// `check` on another `Dir`.
     pub fn check_in(dir: &dyn Dir) -> Result<Check> {
         if is_new(&dir.list()?)? {
-            return Ok(Check { tables: vec![], log: Ok(Recovery { sealed: true, ..Recovery::default() }) });
+            let log = Ok(Recovery { sealed: true, ..Recovery::default() });
+            return Ok(Check { tables: vec![], log, manifest_copy: true });
         }
         let manifest = Manifest::read(dir).map_err(|e| within(MANIFEST, e))?;
         let (mut db, mut tables) = load_tables(dir, &manifest)?;
@@ -275,7 +308,7 @@ impl Store {
         if log.is_err() {
             tables.iter_mut().for_each(|t| t.logged_rows = 0);
         }
-        Ok(Check { tables, log })
+        Ok(Check { tables, log, manifest_copy: manifest.has_copy(dir) })
     }
 
     fn start(dir: Box<dyn Dir>, salvage: bool) -> Result<Store> {
@@ -315,6 +348,12 @@ impl Store {
             Ok((Log::resume(&*dir, &log_name, &r.bytes, &r.scan)?, r))
         };
         let (log, Replay { scan, logged, kept, .. }) = replay().map_err(|e| within(&log_name, e))?;
+        // Databases from before there was a copy have none, and a crash can leave
+        // an old one. Failing here must not keep anybody from reading the tables;
+        // the next commit writes it again.
+        if !manifest.has_copy(&*dir) {
+            let _ = manifest.write_copy(&*dir);
+        }
         // Including the files of damaged tables.
         let mut used: BTreeSet<String> = manifest.tables.values().map(|e| table_file(e.id)).collect();
         used.insert(log_name);

@@ -5,7 +5,7 @@ use crate::dir::Dir;
 use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c};
 use crate::format::{put_string, read_columns, total_size, write_columns};
 use crate::recover::{Recovered, Remains, recover};
-use crate::{Error, MANIFEST, MANIFEST_TMP, Result, VERSION, log, read_existing};
+use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log, read_existing};
 use jssdb_storage::Table;
 use jssdb_types::{DataType, Field, Meaning, Schema};
 use std::collections::{BTreeMap, BTreeSet};
@@ -223,14 +223,43 @@ impl Manifest {
         Manifest::decode(&log::read(dir, MANIFEST)?)
     }
 
-    /// Replace the manifest on disk. All files it names must be durable.
+    /// Read `MANIFEST` or its copy to recover from damage. A version counts as
+    /// unknown only if the checksum confirms it. Otherwise the file is damaged.
+    pub fn read_remains(dir: &dyn Dir, name: &str) -> Result<Manifest> {
+        let bytes = log::read(dir, name)?;
+        Manifest::decode(&bytes).map_err(|e| match (e, bytes.split_last_chunk()) {
+            (Error::Version(v), Some((body, crc))) if crc32c(body) != u32::from_le_bytes(*crc) => {
+                Error::Corrupt(format!("checksum mismatch, and it claims format version {v}"))
+            }
+            (e, _) => e,
+        })
+    }
+
+    /// Replace the manifest on disk, then its copy. All files it names must be
+    /// durable. Files that only the old one names must stay until this returns,
+    /// because a crash in between leaves the old copy.
     pub fn commit(&self, dir: &dyn Dir) -> Result<()> {
         let mut file = dir.create(MANIFEST_TMP)?;
         file.write_at(0, &self.encode())?;
         file.sync()?;
         drop(file);
         dir.rename(MANIFEST_TMP, MANIFEST)?;
+        dir.sync()?;
+        self.write_copy(dir)
+    }
+
+    /// Written in place: at no time are both files incomplete.
+    pub fn write_copy(&self, dir: &dyn Dir) -> Result<()> {
+        let mut file = dir.create(MANIFEST_COPY)?;
+        file.write_at(0, &self.encode())?;
+        file.sync()?;
+        drop(file);
         Ok(dir.sync()?)
+    }
+
+    /// Whether the copy is there and says the same.
+    pub fn has_copy(&self, dir: &dyn Dir) -> bool {
+        log::read(dir, MANIFEST_COPY).is_ok_and(|b| b == self.encode())
     }
 
     /// Payload of a log entry that adds the rows of `batch` to table `id`.
