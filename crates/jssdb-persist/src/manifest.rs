@@ -17,6 +17,11 @@ const MAGIC: &[u8; 8] = b"JSSDBMAN";
 /// Marks the table id of a log entry that removes rows. Builds from before there were such
 /// entries take it for an unknown table and refuse the log.
 const CHANGE: u64 = 1 << 63;
+/// Begins a log entry that consists of several, which happen together. No file has this id, so a
+/// build that does not know it refuses the log.
+const GROUP: u64 = u64::MAX;
+/// Bytes in front of each entry of a group.
+pub(crate) const PART_HEAD: usize = 8;
 /// The byte of a decimal type is this plus the scale.
 const DECIMAL: u8 = 6;
 
@@ -309,6 +314,37 @@ impl Manifest {
         Manifest::put_rows(out, added);
     }
 
+    /// Payload of a log entry that consists of several. Each of `parts` writes one.
+    pub fn put_group<T>(out: &mut Vec<u8>, parts: &[T], put: impl Fn(&mut Vec<u8>, &T)) {
+        out.extend(GROUP.to_le_bytes());
+        out.extend((parts.len() as u64).to_le_bytes());
+        for p in parts {
+            let at = out.len();
+            out.extend([0; PART_HEAD]);
+            put(out, p);
+            let len = (out.len() - at - PART_HEAD) as u64;
+            out[at..at + PART_HEAD].copy_from_slice(&len.to_le_bytes());
+        }
+    }
+
+    /// The entries in a group, or the payload itself if it is none.
+    pub fn parts(payload: &[u8]) -> Result<Vec<&[u8]>> {
+        let mut b = Bytes(payload);
+        if b.u64()? != GROUP {
+            return Ok(vec![payload]);
+        }
+        let n = b.u64()?;
+        let mut parts = Vec::new();
+        for _ in 0..n {
+            let len = b.u64()?;
+            parts.push(b.take(len)?);
+        }
+        if n < 2 || !b.0.is_empty() {
+            return corrupt("invalid group of log entries");
+        }
+        Ok(parts)
+    }
+
     fn put_rows(out: &mut Vec<u8>, batch: &Table) {
         out.extend((batch.rows() as u64).to_le_bytes());
         let plain = batch.columns().iter().map(|c| c.dictionary_decode().unwrap_or_else(|| c.clone()));
@@ -317,7 +353,7 @@ impl Manifest {
         write_columns(&batch, out).expect("writing to memory");
     }
 
-    /// The table name, file id and content of a log entry. `None` if that
+    /// The table name, file id and content of a log entry that is no group. `None` if that
     /// table was dropped or replaced after it.
     pub fn read_entry(&self, payload: &[u8]) -> Result<Option<(&str, u64, LogEntry)>> {
         let mut b = Bytes(payload);

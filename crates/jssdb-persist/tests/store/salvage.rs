@@ -2,7 +2,7 @@
 
 use crate::data::{Op, Rng, content, dump, op, rows, some_rows, table};
 use crate::sim::Sim;
-use jssdb_persist::{Error, Store, TableReport, TableState};
+use jssdb_persist::{Change, Error, Store, TableReport, TableState};
 use jssdb_storage::{Database, Table};
 use std::collections::BTreeMap;
 
@@ -86,17 +86,18 @@ fn sample(r: &mut Rng) -> (Sim, Database, BTreeMap<String, TableReport>) {
         let t = batch(r, s.database().table(name).unwrap(), 2);
         s.append(name, &t).unwrap();
     }
-    // Each table loses a row of its file, and one gets a row in return.
-    for name in ["c", "a", "b"] {
+    // Each table loses a row of its file, and one gets a row in return, all in one entry.
+    let changes = ["c", "a", "b"].map(|name| {
         let t = s.database().table(name).unwrap();
-        let (last, new) = (t.rows() - 1, batch(r, t, usize::from(name == "a")));
-        s.replace_rows(name, &[1..2, last..last + 1], &new).unwrap();
-    }
+        let (last, added) = (t.rows() - 1, batch(r, t, usize::from(name == "a")));
+        Change { table: name.into(), removed: vec![1..2, last..last + 1], added }
+    });
+    s.commit(&changes).unwrap();
     let model = s.database().clone();
     drop(s);
     let check = disk.check().unwrap();
     assert!(check.is_intact());
-    assert_eq!(check.log.unwrap().replayed, 8);
+    assert_eq!(check.log.unwrap().replayed, 6);
     let reports: BTreeMap<_, _> = check.tables.into_iter().map(|t| (t.table.clone(), t)).collect();
     for (name, r) in &reports {
         assert_eq!((r.logged_rows, r.removed_rows), ([5, 4, 2][name.as_bytes()[0] as usize - 97], 2));
@@ -146,12 +147,13 @@ pub fn history(r: &mut Rng, model: &Database, lost: &Lost, len: usize) -> Vec<Op
     let mut ops = Vec::new();
     while ops.len() < len {
         let next = if r.below(4) == 0 { Op::Checkpoint } else { op(r, &db, 8) };
-        if let Op::Append(n, _) | Op::ReplaceRows(n, ..) = &next
-            && lost.0.contains_key(*n)
-        {
-            continue;
-        }
-        if lost.concerns(&next) && ops.len() < len / 2 {
+        let concerned = |(n, ..): &(&str, _, _)| lost.0.contains_key(*n);
+        let changes_lost = match &next {
+            Op::Append(n, _) | Op::ReplaceRows(n, ..) => lost.0.contains_key(*n),
+            Op::Commit(changes) => changes.iter().any(concerned),
+            _ => false,
+        };
+        if changes_lost || lost.concerns(&next) && ops.len() < len / 2 {
             continue;
         }
         next.model(&mut db);
@@ -228,6 +230,8 @@ fn a_damaged_table_can_only_be_replaced_or_dropped() {
     let (disk, model, lost) = damaged_start(&mut r, 2);
     let mut s = disk.open_salvage().unwrap();
     let steps = disk.state().steps;
+    let (name, t) = model.tables().next().unwrap();
+    let intact = Change { table: name.into(), removed: vec![0..1], added: t.clone() };
     for (name, l) in &lost.0 {
         let one = l.content.clone();
         let none = Table::from_rows(one.schema().fields.clone(), &[]).unwrap();
@@ -237,6 +241,7 @@ fn a_damaged_table_can_only_be_replaced_or_dropped() {
             s.append(name, &none),
             s.append_rows(name, &[]),
             s.replace_rows(name, &some_rows(&mut r, one.rows()), &none),
+            s.commit(&[intact.clone(), Change { table: name.clone(), removed: vec![], added: one.clone() }]),
         ] {
             assert!(matches!(&result, Err(Error::Rejected(m)) if m.contains("damaged")), "{result:?}");
         }

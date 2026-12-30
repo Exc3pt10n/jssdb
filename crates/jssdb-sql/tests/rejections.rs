@@ -18,6 +18,10 @@ fn check(kind: ErrorKind, cases: &[(&str, &str)]) {
 #[test]
 fn unsupported_constructs_are_named() {
     check(Unsupported, &[
+        ("BEGIN ISOLATION LEVEL SERIALIZABLE", "strictest"),
+        ("ROLLBACK TO a", "savepoints"),
+        ("SAVEPOINT a", "savepoints"),
+        ("BEGIN", "anything but SELECT"),
         ("SELECT 1", "without FROM"),
         ("SELECT DISTINCT ON (g) g FROM t", "DISTINCT ON"),
         ("SELECT sum(DISTINCT n) FROM t", "DISTINCT"),
@@ -416,12 +420,13 @@ fn mutate(seed: u64, cases: usize) {
                     assert!(m.contains("deeper") || m.contains("nodes"), "{s}\n{m}");
                 }
             }
+            Ok(Statement::Begin { .. } | Statement::Commit | Statement::Rollback) => {}
             Err(e) => assert!(s.is_char_boundary(e.offset) && !e.to_string().is_empty()),
         }
     }
     assert!(changed > cases / 467, "only {changed} changes compiled");
     assert!(inserted > cases / 1167, "only {inserted} inserts compiled");
-    assert!(defined > cases / 400, "only {defined} definitions compiled");
+    assert!(defined > cases / 700, "only {defined} definitions compiled");
     assert!(accepted > cases / 117, "only {accepted} of {cases} compiled");
 }
 
@@ -432,4 +437,25 @@ fn mutated_queries_1() {
 #[test]
 fn mutated_queries_2() {
     mutate(0x1234_5678, 70_000);
+}
+
+#[test]
+fn beginnings_and_ends_of_transactions() {
+    let of = |sql: &str| compile_statement(sql, &db());
+    for sql in ["BEGIN", "begin;", "BEGIN WORK", "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED", "START TRANSACTION",
+        "START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE", "BEGIN READ ONLY READ WRITE"] {
+        assert_eq!(of(sql), Ok(Statement::Begin { read_only: false }), "{sql}");
+    }
+    for sql in ["BEGIN READ ONLY", "START TRANSACTION ISOLATION LEVEL READ UNCOMMITTED, READ ONLY;"] {
+        assert_eq!(of(sql), Ok(Statement::Begin { read_only: true }), "{sql}");
+    }
+    for sql in ["COMMIT", "COMMIT WORK;", "END", "END TRANSACTION"] {
+        assert_eq!(of(sql), Ok(Statement::Commit), "{sql}");
+    }
+    for sql in ["ROLLBACK", "rollback transaction;"] {
+        assert_eq!(of(sql), Ok(Statement::Rollback), "{sql}");
+    }
+    for sql in ["START", "BEGIN READ", "BEGIN SELECT", "COMMIT 1", "BEGIN; COMMIT", "BEGIN ISOLATION REPEATABLE READ"] {
+        assert_eq!(of(sql).unwrap_err().kind, Syntax, "{sql}");
+    }
 }

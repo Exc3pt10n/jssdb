@@ -8,15 +8,15 @@
   [rewrites the table in memory](storage-design.md#removing-rows), about 0.1 s for 10M rows of four columns, and logs updated
   rows with all their columns. They suit occasional corrections, not many small changes.
 - In the server every write copies the table it changes, also an `INSERT` of one row: [40 ms](server.md#writing) for 10M rows.
-- `INSERT` holds all new rows in memory as single values before it stores them. For much data, `append` with a CSV
+- `INSERT` and `CREATE TABLE ... AS` hold all new rows in memory as single values before it stores them. For much data, `append` with a CSV
   or Parquet file is the better way.
 - [Parquet files](storage-design.md#loading-parquet) are loaded, not queried in place. Nested values, times of day, UUIDs and
   decimals with more than 18 digits are refused. So are some columns of unsigned 32-bit integers in files that DuckDB wrote with
   `PARQUET_VERSION v2`, because the decoder does not accept how they are stored.
 
 **Durability**
-- Not ACID, and no ACID property is claimed: there are no transactions across operations or
-  tables.
+- [Transactions](server.md#transactions) have snapshot isolation, which is weaker than serializable: two of them can each
+  change what the other has read. There are no keys, unique columns or other constraints but types and NOT NULL.
 - Crash recovery was tested by simulated failures and killed processes, never by cutting power,
   and only on NTFS.
 - Damaged table files can be [set aside](storage-design.md#damaged-table-files) and their intact rows
@@ -61,7 +61,7 @@
 - While mapping a new block, a library below the JIT briefly has it empty, writable and
   executable; see [jit.md](jit.md).
 - The server listens on 127.0.0.1 only and has no authentication or encryption. With `--write`, every program and
-  user on the machine can change the tables.
+  user on the machine can change and drop the tables.
 - The parsers are fuzzed by mutation in the test suite, not by a coverage-guided fuzzer.
 
 **Evidence**

@@ -117,6 +117,7 @@ the head and the content of a log entry. They detect accidental damage, not forg
 synced, then the manifest is replaced: write `MANIFEST.tmp`, sync it, rename it over
 `MANIFEST`, sync the directory. The rename is the commit point. Then `MANIFEST.copy` is written in
 place and synced, and only after that are files no longer named deleted, by the next open if necessary.
+`Store::switch_tables` does this for any number of tables with one manifest, so all of them change or none.
 
 **Append.** One log entry holds all rows of the call. It is written and synced before the
 call returns. Entries name the table's file id, so entries for a table that was since dropped
@@ -132,6 +133,11 @@ that does not fit is damage and never applied.
 While the log is replayed, removed rows are only noted, and each table is rewritten once at the end.
 The entries are an addition to format version 1. Older databases open as before. A build from before
 this addition refuses a log with such entries as damaged and changes nothing; after a checkpoint it can open the database.
+
+**Change several tables.** `Store::commit` does what `replace_rows` does for any number of tables, each named once. All parts
+are in one log entry with one checksum, so after a crash all are there or none. A build from before this addition
+refuses a log with such an entry as damaged; after a checkpoint it can open the database. If one of the tables is damaged later,
+its part is kept like any [other entry](#damaged-table-files), while the other parts count.
 
 **What it costs**, on a cloud machine with 4 cores, 10M rows of two integers, a float and an encoded text, one run each:
 
@@ -160,8 +166,8 @@ that size has been compared with the length of the file.
 
 ### What survives a crash
 
-The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`, or one
-`append` or `replace_rows` with all its rows. There is nothing that spans calls.
+The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`, `switch_tables`, or one
+`append`, `replace_rows` or `commit` with all its rows. There is nothing that spans calls.
 
 - After a crash of the process, opening yields every call that had returned successfully, in
   order, plus possibly the one that was running, completely or not at all.
@@ -169,10 +175,10 @@ The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`
   system calls keep their word (next section).
 - If a call returns an I/O error, it is unknown whether it took effect. The handle then
   refuses further writes. Reads show the state without that call. Reopening decides it.
-- The exception is a checkpoint that fails before its commit. It changes nothing, and the handle goes on.
+- The exception is a checkpoint, or creating or replacing tables, that fails before its commit. It changes nothing, and the handle goes on.
 
-This is not ACID. There are no transactions over several calls, no isolation
-levels, and constraints other than types and NOT NULL do not exist. One `Store` may have the
+A `Store` itself knows no transactions over several calls. The [server](server.md#transactions) builds them on `commit`,
+with snapshot isolation. Constraints other than types and NOT NULL do not exist. One `Store` may have the
 directory open; readers in other processes are locked out too.
 
 ### What the platform provides
@@ -284,7 +290,8 @@ their rows can be [recovered](#recovering-rows) in the new directory.
   rows of the same table may be there. If the end of the log is cut off, nobody can say how much is missing.
 - **Deletes and updates behind a lost entry of the same table are not applied**, because it is unknown which rows
   they mean. Deleted rows are then back, and updated ones have their old values. The report says how many statements of
-  which table that concerns. Rows appended behind the loss are kept.
+  which table that concerns. Rows appended behind the loss are kept. Of a commit that
+  changed several tables, only the parts of the other tables are then applied.
 - If bytes were inserted or removed in the log, all entries behind that place are lost.
 - A file that cannot be read stops the copying, as it may be readable later.
 - **The new database does not know that it is incomplete.** Only the report says so.

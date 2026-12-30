@@ -98,6 +98,9 @@ pub enum Statement {
     Insert(Insert),
     /// Creates, replaces or drops a table.
     Define(Define),
+    Begin { read_only: bool },
+    Commit,
+    Rollback,
 }
 
 /// Translate one SELECT statement. Names are resolved against `catalog`.
@@ -105,7 +108,7 @@ pub fn compile(sql: &str, catalog: &dyn Catalog) -> Result<Query, SqlError> {
     match compile_statement(sql, catalog)? {
         Statement::Query(q) => Ok(q),
         _ => {
-            let message = "statements that change something, since tables can only be read here".into();
+            let message = "anything but SELECT, since tables can only be read here".into();
             Err(SqlError::new(sql, 0, ErrorKind::Unsupported, message))
         }
     }
@@ -123,6 +126,9 @@ pub fn compile_statement(sql: &str, catalog: &dyn Catalog) -> Result<Statement, 
         parser::Statement::Edit(e) => change::compile_change(sql, e, catalog).map(Statement::Change),
         parser::Statement::Insert(i) => insert::compile_insert(i, catalog).map(Statement::Insert),
         parser::Statement::Define(d) => define::compile_define(d, catalog).map(Statement::Define),
+        parser::Statement::Begin { read_only } => Ok(Statement::Begin { read_only }),
+        parser::Statement::Commit => Ok(Statement::Commit),
+        parser::Statement::Rollback => Ok(Statement::Rollback),
     });
     done.map_err(fail)
 }

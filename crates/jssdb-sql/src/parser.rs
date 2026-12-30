@@ -260,6 +260,9 @@ pub enum Statement {
     Edit(Edit),
     Insert(Insert),
     Define(Define),
+    Begin { read_only: bool },
+    Commit,
+    Rollback,
 }
 
 /// `name [(columns)] AS (SELECT ...)`.
@@ -297,6 +300,23 @@ pub fn parse(sql: &str, tokens: Vec<Token>) -> Res<Statement> {
         Statement::Define(p.create()?)
     } else if p.word("DROP") {
         Statement::Define(p.drop_table()?)
+    } else if p.word("BEGIN") {
+        let _ = p.word("TRANSACTION") || p.word("WORK");
+        Statement::Begin { read_only: p.modes()? }
+    } else if p.word("START") {
+        p.need_word("TRANSACTION")?;
+        Statement::Begin { read_only: p.modes()? }
+    } else if p.word("COMMIT") || p.word("END") {
+        let _ = p.word("TRANSACTION") || p.word("WORK");
+        Statement::Commit
+    } else if p.word("ROLLBACK") {
+        let _ = p.word("TRANSACTION") || p.word("WORK");
+        if p.is_word("TO") {
+            return unsupported(p.pos(), "savepoints");
+        }
+        Statement::Rollback
+    } else if p.is_word("SAVEPOINT") {
+        return unsupported(p.pos(), "savepoints");
     } else {
         Statement::Select(p.select()?)
     };
@@ -340,6 +360,35 @@ impl Parser<'_> {
             self.advance();
         }
         hit
+    }
+    /// The modes of a transaction. Returns whether it only reads.
+    fn modes(&mut self) -> Res<bool> {
+        let mut read_only = false;
+        loop {
+            if self.word("READ") {
+                read_only = self.word("ONLY");
+                if !read_only {
+                    self.need_word("WRITE")?;
+                }
+            } else if self.word("ISOLATION") {
+                self.need_word("LEVEL")?;
+                // All levels but this one are weaker than what a transaction has anyway.
+                if self.is_word("SERIALIZABLE") {
+                    return unsupported(self.pos(), "ISOLATION LEVEL SERIALIZABLE; the strictest one is REPEATABLE READ");
+                }
+                if self.word("REPEATABLE") {
+                    self.need_word("READ")?;
+                } else {
+                    self.need_word("READ")?;
+                    if !self.word("UNCOMMITTED") {
+                        self.need_word("COMMITTED")?;
+                    }
+                }
+            } else {
+                return Ok(read_only);
+            }
+            self.sym(",");
+        }
     }
     fn need_word(&mut self, w: &str) -> Res<()> {
         if self.word(w) { Ok(()) } else { self.unexpected(w) }

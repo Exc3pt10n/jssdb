@@ -1,5 +1,8 @@
 //! Tests of the store on a simulated and on the real file system.
 
+#![allow(clippy::single_range_in_vec_init)]
+
+mod commit;
 mod crash;
 mod damage;
 mod data;

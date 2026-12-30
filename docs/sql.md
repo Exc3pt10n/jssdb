@@ -1,6 +1,7 @@
 # SQL frontend
 
-`jssdb-sql` translates one `SELECT` statement into a JQIR plan. [`INSERT`](#insert), and [`DELETE` and `UPDATE`](#delete-and-update), use plans, too. The plan goes through the
+`jssdb-sql` translates one `SELECT` statement into a JQIR plan. [`INSERT`](#insert), [`DELETE` and `UPDATE`](#delete-and-update), and
+[`CREATE TABLE`](#create-table-and-drop-table) use plans, too. The plan goes through the
 same validator and backends as any other; no executor knows about SQL. The lexer and
 the recursive-descent parser are written by hand and have no dependencies.
 
@@ -97,6 +98,34 @@ it [if told to](server.md#writing). Tables from `--table` can only be read.
 Programs call `compile_statement`, let `Change::prepare` find the rows with a backend of their choice, and pass the
 result to `Store::replace_rows`. Rows are searched in pieces of 2^20, so the memory limit holds per piece. The positions and
 the new rows are not counted. [What it costs](storage-design.md#deleting-and-changing-rows).
+
+## Transactions
+
+`BEGIN`, `COMMIT` and `ROLLBACK` make several statements one. Only the server has connections that can hold a transaction;
+[its documentation](server.md#transactions) says what is guaranteed. With `jssdb sql` every call stands for itself.
+
+## CREATE TABLE and DROP TABLE
+
+```
+CREATE [OR REPLACE] TABLE [IF NOT EXISTS] table (column type [NOT NULL | NULL], ...)
+CREATE [OR REPLACE] TABLE [IF NOT EXISTS] table AS SELECT ...
+DROP TABLE [IF EXISTS] table
+```
+
+`jssdb sql "CREATE TABLE ..." --data DIR` makes, replaces or drops a stored table, completely or not at all, also if the machine
+crashes. DIR must exist, but may be empty. A server accepts these statements [if told to](server.md#creating-and-replacing-tables).
+
+- Types are `BIGINT`, `DOUBLE`, `VARCHAR` or `TEXT`, `BOOLEAN`, `DATE`, `TIMESTAMP` and `DECIMAL(digits, places)`. `INTEGER`, `FLOAT` and
+  `VARCHAR(20)` are refused, because the limits they promise would not be kept.
+- `AS SELECT` takes any query. Its output names become the column names. **Every column can then be NULL**, as in DuckDB and
+  PostgreSQL, even if the query yields none. To have `NOT NULL`, create the table with columns and fill it with `INSERT ... SELECT`.
+- `OR REPLACE` exchanges the table with all its rows and columns in one step. The query may read the table itself and sees its old rows.
+- Rows are stored in the order of `ORDER BY`, as for [`INSERT`](#insert), and text that repeats is [encoded](storage-design.md#dictionary-encoded-text).
+- `IF NOT EXISTS` does not run the query if there is such a table, whatever its columns.
+- Not possible: keys, `DEFAULT`, `CHECK` and other constraints, temporary tables, views, `ALTER TABLE`, and columns together with `AS`.
+
+Programs call `compile_statement`, let `Define::prepare` compute the table and pass it to `Store::switch_tables`. The memory
+limit holds for the query, but the rows are not counted once it has returned them.
 
 ## Rules
 

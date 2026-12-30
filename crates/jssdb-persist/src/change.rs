@@ -11,7 +11,7 @@ use jssdb_storage::Table;
 use std::ops::Range;
 
 /// Rows as ascending ranges that are not empty and do not overlap.
-pub(crate) type Rows = Vec<Range<u64>>;
+pub type Rows = Vec<Range<u64>>;
 
 /// One log entry: take out some rows, then add some at the end.
 pub(crate) struct LogEntry {
@@ -62,7 +62,7 @@ fn push(out: &mut Rows, r: Range<u64>) {
 }
 
 /// The places `gone` and those of the rows that are then at the positions `removed`.
-fn remove_more(gone: &[Range<u64>], removed: &[Range<u64>]) -> Rows {
+pub fn remove_more(gone: &[Range<u64>], removed: &[Range<u64>]) -> Rows {
     let mut out = Rows::new();
     let mut before = 0;
     let mut gone = gone.iter().peekable();
@@ -85,7 +85,7 @@ fn remove_more(gone: &[Range<u64>], removed: &[Range<u64>]) -> Rows {
 }
 
 /// `rows` without those in `removed`, counted as if the latter had never been there.
-pub(crate) fn renumber(rows: &[Range<u64>], removed: &[Range<u64>]) -> Rows {
+pub fn renumber(rows: &[Range<u64>], removed: &[Range<u64>]) -> Rows {
     let mut out = Rows::new();
     let (mut i, mut before) = (0, 0);
     // Called with ascending positions.

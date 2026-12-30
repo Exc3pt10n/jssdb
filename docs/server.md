@@ -23,6 +23,8 @@ success   COLUMNS name:type\tname:type\n     a nullable type ends in '?'
           ROW value\tvalue\n                 once per row
           END <rows> ordered|unordered\n
           DONE <rows> inserted|deleted|updated\n   instead, if the statement changed a table
+          DONE <rows> created|replaced|dropped|unchanged\n   instead, for CREATE and DROP TABLE
+          DONE <rows> begun|committed|rolled back\n   instead, for a transaction
 failure   ERROR <code> <message>\n
 ```
 
@@ -39,7 +41,10 @@ byte is sent. A response without `END`, `DONE` or `ERROR` was cut off.
 | `sql`, `plan` | The query is invalid | stays open |
 | `execution` | Overflow, division by zero or an engine limit | stays open |
 | `read-only` | The server does not allow changes, or no longer since a write failed. Nothing was changed | stays open |
-| `storage` | Storing a change failed. [Only a restart](#writing) shows whether it took effect | stays open |
+| `storage` | Storing a change failed. The message says whether nothing was changed or [only a restart](#writing) shows whether it took effect | stays open |
+| `transaction` | There is no transaction to end, one is already open, or the statement cannot be part of one | stays open |
+| `conflict` | Another client has changed the same rows. The transaction is over and nothing was stored; repeat it | stays open |
+| `aborted` | An earlier statement of the transaction failed. For `COMMIT`: nothing was stored, and the transaction is over | stays open |
 | `limit` | Too many result rows | stays open |
 | `internal` | The query panicked | stays open |
 | `timeout` | The query ran longer than `query_timeout` | stays open |
@@ -64,15 +69,16 @@ let writes = Writes { store, run, changed, checkpoint_at, checkpoint_failed };  
 let server = jssdb_server::serve_writes(listener, writes, options, run_queries)?;
 ```
 
-`jssdb serve --write --data DIR` also accepts [`INSERT`](sql.md#insert), [`DELETE` and `UPDATE`](sql.md#delete-and-update).
+`jssdb serve --write --data DIR` also accepts [`INSERT`](sql.md#insert), [`DELETE` and `UPDATE`](sql.md#delete-and-update), and
+[`CREATE TABLE` and `DROP TABLE`](sql.md#create-table-and-drop-table). An empty directory is a database without tables, so a server can start with one.
 Without `--write` they are refused with `read-only`. **Every program and every user on the machine can then
-change and delete all rows**, and there is no undo. The server keeps the database directory locked, so
+change and delete all rows and tables**, and there is no undo. The server keeps the database directory locked, so
 no other `jssdb` command can use it meanwhile. JQIR only reads.
 
 - **Queries see one version.** A query works on the tables as they were when it arrived, whatever is written while it
   waits or runs. Neither waits for the other, apart from sharing the processor and the places for queries.
 - **Writes take turns**, in order of arrival. Each sees the result of the one before, so two
-  `UPDATE t SET n = n + 1` add two. One statement is the unit: there are no transactions over several.
+  `UPDATE t SET n = n + 1` add two. One statement is the unit, unless a [transaction](#transactions) is open.
 - **`DONE` means durable.** The change is synced to the [log](storage-design.md#database-directory) first, then queries
   can see it, then the client is told. After a crash each statement is there completely or not at all, and one that was
   acknowledged is there.
@@ -98,6 +104,30 @@ integer, a float and an encoded text:
 
 Beside a client that inserted without a pause into the large table, a grouping of its 10M rows took 47 ms instead of 22.
 
+### Creating and replacing tables
+
+`CREATE TABLE`, `CREATE [OR REPLACE] TABLE ... AS SELECT` and `DROP TABLE` follow the rules above, so a table can be rebuilt while others read it:
+
+- **Queries see the old table or the new one, never a part or none.** One that runs keeps the old one to its end.
+- The new content is computed first and then written to a file of its own. Until that is durable, nothing has changed.
+  If it cannot be written, for example on a full disk, the answer is `storage` with the note that nothing was changed, and writing goes on.
+- **Other writes wait** while the content is computed and stored, since it may depend on them.
+- **A statement that waited meanwhile may no longer fit**, because its table has got other columns or is gone. It then fails with
+  `execution` and changes nothing. If the table has the same columns as before, it applies to the new table.
+- An open transaction that has changed the table gets `conflict` at `COMMIT`. `CREATE TABLE` and `DROP TABLE` cannot be part of a
+  transaction yet, so replacing two tables is two steps that others can see one after the other.
+- With `--salvage`, damaged tables are left alone: no statement creates, replaces or drops one. That takes `jssdb recover` or `jssdb drop`.
+
+On a cloud machine with 4 cores, from a table with 5M rows of an integer key, another integer, a float and an encoded text, two or three runs each:
+
+| `CREATE OR REPLACE TABLE a AS` | New rows | Time |
+|---|---|---|
+| `SELECT g, k, sum(x) ... GROUP BY g, k` | 1,000 | 0.07 s |
+| `SELECT * ... WHERE id < 1000000` | 1M | 0.4 to 0.5 s |
+| `SELECT *` | 5M | 2.1 to 2.2 s |
+
+For the last one the process grew from 0.4 to 1.5 GB, since the result exists as single values before it becomes a table.
+
 ### Checkpoints
 
 A thread of the server makes a [checkpoint](storage-design.md#database-directory), so that the log does not grow for ever and starting
@@ -115,6 +145,34 @@ have to be written completely. `jssdb serve --write --checkpoint MIB` sets the s
 
 On a cloud machine with 4 cores, three checkpoints of a table with 10M rows of two integers, a float and an encoded text (268 MB) took 0.51 to
 0.57 s each. A grouping of all rows, repeated all the time, never took longer than 42 ms meanwhile.
+
+## Transactions
+
+```
+BEGIN [TRANSACTION | WORK] [mode, ...]    or   START TRANSACTION [mode, ...]
+COMMIT                                    or   END
+ROLLBACK
+```
+
+A transaction belongs to its connection. Between `BEGIN` and `COMMIT` it can read and change any number of tables.
+
+- **It sees one version of the tables**, the one that was current at its first statement after `BEGIN`, plus its own changes.
+  Others see nothing of it before `COMMIT`.
+- **`COMMIT` stores all changes or none**, in all tables at once, also if the machine crashes. They are one entry of the
+  [log](storage-design.md#database-directory), synced once. The answer has the number of rows that all statements have changed.
+- **The first one wins.** If another client has updated or deleted a row since then that the transaction also updates or
+  deletes, `COMMIT` answers `conflict`, and nothing is stored. The client then repeats the whole transaction. Other rows of the same table
+  do not matter, nor do inserted ones. A single statement outside a transaction never conflicts, since it waits for its turn instead.
+- **What a transaction has only read is not protected.** Two that each read what the other changes can both succeed,
+  though one after the other they would have done something else (write skew). This is snapshot isolation, not serializability.
+  No keys or unique columns exist, so two clients can also insert the same thing.
+- **After any error only its end is accepted**, everything else is answered with `aborted`. `COMMIT` then stores nothing and
+  answers `aborted`, too. Nothing remains of a transaction whose connection ends, for example because the client was idle for longer than `read_timeout`.
+- **Modes:** `READ ONLY` refuses changes. `ISOLATION LEVEL` accepts `READ UNCOMMITTED`, `READ COMMITTED` and `REPEATABLE READ` and
+  means the same for all three. `SERIALIZABLE` is refused, and so are savepoints.
+
+An open transaction keeps its version of the tables in memory, and its own copy of every table it has changed. This is not limited by
+the memory limit of queries. The first change of a table in a transaction copies the table, later ones add rows in place, and `COMMIT` copies it once more.
 
 ## Web pages
 
