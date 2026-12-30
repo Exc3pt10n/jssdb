@@ -503,29 +503,48 @@ impl Store {
             self.table(name)?;
             return Err(Error::Rejected(format!("table '{name}' exists")));
         }
-        self.write(|s| s.put(name, table))
+        self.write(|s| s.put([(name.into(), table)].into()))
+    }
+
+    /// Store several tables at once, each new or in place of the one with its name, including the
+    /// schema: all of them, or none. Refused if one of the names belongs to a damaged table.
+    pub fn put_tables(&mut self, tables: BTreeMap<String, Table>) -> Result<()> {
+        for name in tables.keys() {
+            if self.exists(name)? {
+                self.table(name)?;
+            }
+        }
+        self.write(|s| s.put(tables))
     }
 
     /// Exchange all content of an existing table, including its schema. For a
     /// damaged table this deletes its file and its logged rows.
     pub fn replace_table(&mut self, name: &str, table: Table) -> Result<()> {
         self.must_exist(name)?;
-        self.write(|s| s.put(name, table))
+        self.write(|s| s.put([(name.into(), table)].into()))
     }
 
     fn must_exist(&self, name: &str) -> Result<()> {
         if self.exists(name)? { Ok(()) } else { Err(Error::Rejected(format!("no table '{name}'"))) }
     }
 
-    fn put(&mut self, name: &str, table: Table) -> Result<()> {
+    fn put(&mut self, tables: BTreeMap<String, Table>) -> Result<()> {
+        if tables.is_empty() {
+            return Ok(());
+        }
         let mut next = self.manifest.clone();
-        let entry = Entry::write(&*self.dir, next.next_id, &table)?;
-        next.next_id += 1;
+        for (name, table) in &tables {
+            let entry = Entry::write(&*self.dir, next.next_id, table)?;
+            next.next_id += 1;
+            next.tables.insert(name.clone(), entry);
+        }
         self.dir.sync()?;
-        next.tables.insert(name.into(), entry);
+        // One manifest names all new files, or none.
         self.install(next)?;
-        self.logged.remove(name);
-        self.db.insert(name, table);
+        for (name, table) in tables {
+            self.logged.remove(&name);
+            self.db.insert(&name, table);
+        }
         Ok(())
     }
 

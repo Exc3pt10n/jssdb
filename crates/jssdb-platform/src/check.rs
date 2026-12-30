@@ -1,6 +1,6 @@
 //! Checks what the files of a project say about each other, without any data.
 
-use crate::build::{journal_schema, table_schema};
+use crate::build::{STATE, journal_schema, table_schema};
 use crate::database::{check_insert, describe, ident};
 use crate::model::{Journal, Kind, Problem, Project, Table, hint};
 use jssdb_sql::SqlError;
@@ -170,6 +170,9 @@ impl Checker<'_> {
             for n in &names {
                 self.problem(&p.tables[n].sql.0, 1, format!("diese Tabellen lesen sich im Kreis: {}", names.join(", ")));
             }
+        }
+        if let Some(t) = p.tables.get(STATE) {
+            self.problem(format!("tabellen/{STATE}.yaml"), t.line, format!("den Namen '{STATE}' braucht die Plattform selbst"));
         }
         for (name, v) in &p.views {
             let file = format!("sichten/{name}.yaml");

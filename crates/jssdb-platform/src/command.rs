@@ -1,6 +1,6 @@
 //! `jssdb app`: what a person or an assistant does with a project.
 
-use crate::build::{Change, compute, store};
+use crate::build::{Change, MAX_LOG, compute, store};
 use crate::check::check;
 use crate::model::Project;
 use crate::report::report;
@@ -19,7 +19,8 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app vorschlag  PROJEKT CSV [--name NAME]  Modell für eine Datei vorschlagen und anlegen
   jssdb app pruefen    PROJEKT                    alle Dateien des Modells prüfen
   jssdb app vorschau   PROJEKT                    zeigen, was 'ausfuehren' ändern würde
-  jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen
+  jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen;
+                                                  bei beiden: --neu rechnet alles aus allen Lieferungen
   jssdb app bericht    PROJEKT NAME               einen Bericht zeigen
   jssdb app starten    PROJEKT [--port N]         Berichte und Planung im Browser, nur auf diesem
                                                   Rechner, bis Strg+C (sonst Port 4080)
@@ -30,20 +31,23 @@ Ohne Modell legt 'vorschlag' den Ordner an. Das Format steht in docs/platform.md
 /// Kept out of Git, because a project is shared and its data often must not be.
 const IGNORED: &str = "/daten/\n/datenbank/\n";
 
-const MAX_LOG: u64 = 64 << 20;
-
 type Done = Result<(), String>;
 
 /// Run one command. Results go to `out`, the error is for the user.
 pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
     let mut port = None;
+    let mut anew = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
             "--data" => &mut data,
             "--name" => &mut name,
             "--port" => &mut port,
+            "--neu" => {
+                anew = true;
+                continue;
+            }
             "--help" | "-h" => return say(out, USAGE),
             a if a.starts_with("--") => return Err(format!("unbekannte Angabe {a}\n\n{USAGE}")),
             _ => {
@@ -56,6 +60,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let database = |project: &str| data.clone().map_or(Path::new(project).join("datenbank"), PathBuf::from);
     if name.is_some() && positional.first() != Some(&"vorschlag") {
         return Err("--name gehört nur zu 'vorschlag'".into());
+    }
+    if anew && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
+        return Err("--neu gehört nur zu 'vorschau' und 'ausfuehren'".into());
     }
     if port.is_some() && positional.first() != Some(&"starten") {
         return Err("--port gehört nur zu 'starten'".into());
@@ -75,13 +82,13 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let dir = database(project);
             // Opening a database would create it.
             let db = if dir.is_dir() { open(&dir)?.database().clone() } else { Database::default() };
-            show(&compute(&p, &db)?, out)?;
+            show(&compute(&p, &db, anew)?, out)?;
             say(out, "Das ist nur eine Vorschau, es wurde nichts geändert.")
         }
         ["ausfuehren", project] => {
             let p = checked(project)?;
             let mut s = open(&database(project))?;
-            let changes = compute(&p, s.database())?;
+            let changes = compute(&p, s.database(), anew)?;
             show(&changes, out)?;
             store(changes, &mut s)?;
             say(out, "Gespeichert.")

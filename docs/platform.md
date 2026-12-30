@@ -105,10 +105,14 @@ YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is t
 ## What a run does
 
 1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. Columns that the model does not know are ignored; a missing one is an error. A value that does not fit its type stops the run and names the line.
-2. **Tables.** Every table with an `umrechnung` is computed anew, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
+2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
 
-Everything is computed before anything is stored. Storing goes table by table, so an interruption can leave some tables new and some old; the next run repairs that.
+**All or nothing.** Everything is computed first and then stored in one step. After an error or a crash all tables are as they were.
+
+**Only what is new.** The table `plattform_stand` remembers from which definition, deliveries and versions of other tables each table was computed. If only new deliveries have come, a table takes in just those. If its query, its columns or another table it reads have changed, it is computed anew from all deliveries. If nothing has changed, it is left alone. `--neu` computes everything anew; use it after changing tables of the platform with other tools. `vorschau` says for each table which case applies.
+
+If the description of a file changes, such as its decimal separator, the delivery that the file still holds is read again.
 
 A new column can be added to `rohdaten` later; old deliveries have no value there, unless the file still is the current one. Removing or changing a column is refused while old deliveries exist only in the database.
 
@@ -139,7 +143,8 @@ So planning is fast because the platform keeps the sums that cannot change, not 
 
 ## Limits
 
-- Tables are always computed in full. One million rows take about 3 seconds on a 4-core cloud machine, plus 3 seconds to load the file.
+- The first run over 1 million rows takes about 6 seconds on a 4-core cloud machine, half of that to load the file. A later delivery costs its own size plus one pass over the keys of each `bestand`.
+- A table that reads only tables, not `rohdaten`, is computed in full whenever one of them changes.
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
 - Deliveries are CSV files, one path per table. All rows pass through memory.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.

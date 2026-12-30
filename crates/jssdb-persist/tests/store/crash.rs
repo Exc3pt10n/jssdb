@@ -191,7 +191,7 @@ fn every_step_with_damage(kind: Kind) {
     for h in 0..8 {
         let mut r = Rng(300 + h);
         let (start, model, lost) = crate::salvage::damaged_start(&mut r, 1 + h as usize % 2);
-        let ops = crate::salvage::history(&mut r, &model, &lost, 10);
+        let ops = crate::salvage::history(&mut r, &model, &lost, 12);
         settled += ops.iter().filter(|op| lost.concerns(op)).count();
         let go = |at, seed| run(&start, &model, lost.clone(), &ops, at, kind, seed, &went_on);
         let mut at = 1;

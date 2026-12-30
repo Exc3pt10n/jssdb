@@ -35,7 +35,7 @@ fn main() {
     let (p, problems) = Project::read(dir).unwrap();
     assert_eq!(check(&p, problems), []);
     let mut store = Store::open(dir.join("datenbank")).unwrap();
-    let changes = jssdb_platform::compute(&p, store.database()).unwrap();
+    let changes = jssdb_platform::compute(&p, store.database(), false).unwrap();
     jssdb_platform::store(changes, &mut store).unwrap();
 
     let _: &Table = &p.tables["absatz"];

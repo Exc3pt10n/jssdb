@@ -148,6 +148,9 @@ pub fn history(r: &mut Rng, model: &Database, lost: &Lost, len: usize) -> Vec<Op
         if matches!(&next, Op::Commit(changes) if changes.iter().any(concerned)) {
             continue;
         }
+        if matches!(&next, Op::Put(tables) if tables.iter().any(|(n, _)| lost.0.contains_key(*n))) {
+            continue;
+        }
         if lost.0.contains_key(name) && (matches!(next, Op::Append(..) | Op::ReplaceRows(..)) || ops.len() < len / 2) {
             continue;
         }

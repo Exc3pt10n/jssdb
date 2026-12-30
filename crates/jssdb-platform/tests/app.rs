@@ -325,3 +325,79 @@ fn the_browser_is_served_and_other_pages_are_not() {
     assert!(ask("POST", "/api/ausfuehren", &ours, "").contains("200 OK"));
     assert!(ask("GET", "/api/bericht?name=absatz_bericht", &host, "").contains(r#""kennzahlen":["menge (Stück)"]"#));
 }
+
+/// Random deliveries taken in one by one must give what all of them together give.
+#[test]
+fn increments_equal_computing_anew() {
+    let mut seed = 1u64;
+    let mut random = move |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    for round in 0..12 {
+        let f = Folder::new("increments");
+        for (name, ty) in [("produkt", "text"), ("monat", "ganzzahl"), ("gruppe", "text")] {
+            f.write(&format!("p/merkmale/{name}.yaml"), format!("merkmal: {name}\ntyp: {ty}\n"));
+        }
+        let raw = "art: rohdaten\nfelder: {produkt: text, monat: ganzzahl, menge: ganzzahl, preis: \"dezimal(15,2)\"}\n";
+        f.write("p/tabellen/roh.yaml", format!("tabelle: roh\ndatei: a.csv\n{raw}"));
+        f.write("p/tabellen/gruppen_roh.yaml", "tabelle: gruppen_roh\nart: rohdaten\ndatei: g.csv\nfelder: {produkt: text, gruppe: text}\n");
+        f.write("p/tabellen/gruppen.yaml", "tabelle: gruppen\nart: bestand\nschluessel: produkt\nfelder: gruppe\naus: gruppen.sql\n");
+        f.write("p/gruppen.sql", "SELECT produkt, gruppe FROM gruppen_roh");
+        let measures = "kennzahlen: {menge: {typ: ganzzahl, aktualisieren: addieren}, preis: \"dezimal(15,2)\"}\n";
+        f.write("p/tabellen/stand.yaml", format!("tabelle: stand\nart: bestand\nschluessel: [produkt, monat]\nfelder: gruppe\n{measures}aus: stand.sql\n"));
+        // One query reads another table too, which changes now and then.
+        f.write("p/stand.sql", "SELECT r.produkt, monat, gruppe, SUM(menge) AS menge, MAX(preis) AS preis\nFROM roh r LEFT JOIN gruppen g ON g.produkt = r.produkt GROUP BY r.produkt, monat, gruppe");
+        f.write("p/tabellen/alle.yaml", "tabelle: alle\nart: bewegungen\nmerkmale: [produkt, monat]\nkennzahlen: {menge: ganzzahl}\naus: alle.sql\n");
+        f.write("p/alle.sql", "SELECT produkt, monat, menge FROM roh WHERE menge > 2");
+        f.write("p/tabellen/summe.yaml", "tabelle: summe\nart: bestand\nschluessel: gruppe\nkennzahlen: {menge: ganzzahl}\naus: summe.sql\n");
+        f.write("p/summe.sql", "SELECT CASE WHEN gruppe IS NULL THEN 'ohne' ELSE gruppe END AS gruppe, SUM(menge) AS menge FROM stand GROUP BY 1");
+
+        let content = |f: &Folder| {
+            let sql = |t: &str| f.query(&format!("SELECT * FROM {t}"));
+            ["roh", "gruppen", "stand", "alle", "summe"].map(|t| {
+                let mut rows = sql(t);
+                rows.sort();
+                rows
+            })
+        };
+        let mut partly = 0;
+        for step in 0..6 {
+            if step == 0 || random(4) == 0 {
+                let lines: String = (0..5).filter(|_| random(3) > 0).map(|p| format!("p{p},g{}\n", (p + step) % 3)).collect();
+                f.write("p/g.csv", format!("produkt,gruppe\n{lines}"));
+            }
+            let mut line = |_| format!("p{},{},{},{}.5\n", random(6), random(3), random(9), random(20));
+            f.write("p/a.csv", format!("produkt,monat,menge,preis\n{}", (0..round * 3).map(&mut line).collect::<String>()));
+            let out = f.ok(&["ausfuehren", "@p"]);
+            partly += usize::from(out.lines().any(|l| l.starts_with("stand:") && l.contains("Zeilen neu")));
+            let got = content(&f);
+            assert!(f.ok(&["ausfuehren", "@p"]).contains("stand: ") && content(&f) == got, "nothing new");
+            // Every other round compares only at the end, to have longer chains of increments.
+            if round % 2 == 0 || step == 5 {
+                f.ok(&["ausfuehren", "@p", "--neu"]);
+                assert_eq!(content(&f), got, "round {round} step {step}");
+            }
+        }
+        assert!(round == 0 || partly > 0);
+    }
+}
+
+#[test]
+fn a_run_stores_everything_or_nothing_and_only_what_is_new() {
+    let f = sales();
+    f.ok(&["ausfuehren", "@p"]);
+    let out = f.ok(&["vorschau", "@p"]);
+    assert!(out.contains("absatz: 6 Zeilen (vorher 6), unverändert") && !out.contains("plattform_stand"), "{out}");
+    f.write("p/daten/absatz.csv", SALES.replace("8.02.2027;0020", "8.02.2027;0030").replace("05.01.2027;0020;Mutter;Nord;50", "05.01.2027;0020;Mutter;Nord;51"));
+    let out = f.ok(&["ausfuehren", "@p"]);
+    assert!(out.contains("absatz: 7 Zeilen (vorher 6), 1 Zeilen neu, 5 geändert"), "{out}");
+    // How the file is written was wrong: what it still holds is read again.
+    f.change("p/tabellen/absatz_roh.yaml", "umsatz: {typ: \"dezimal(15,2)\"", "umsatz: {typ: text");
+    let e = f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert!(e.contains("SQL"), "{e}");
+    f.change("p/tabellen/absatz_roh.yaml", "umsatz: {typ: text", "umsatz: {typ: \"dezimal(15,2)\"");
+    f.change("p/umrechnungen/absatz.sql", "\"menge\"", "\"menge\" * 2 AS menge");
+    assert!(f.ok(&["ausfuehren", "@p"]).contains("absatz: 7 Zeilen (vorher 7), neu berechnet"));
+    assert_eq!(f.query("SELECT menge FROM absatz WHERE produkt_nr = '0030'"), ["2"]);
+}

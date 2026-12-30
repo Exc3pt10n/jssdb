@@ -165,7 +165,7 @@ that size has been compared with the length of the file.
 
 ### What survives a crash
 
-The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`, or one
+The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`, `put_tables` with all its tables, or one
 `append`, `replace_rows` or `commit` with all its rows. There is nothing that spans calls.
 
 - After a crash of the process, opening yields every call that had returned successfully, in
@@ -224,7 +224,7 @@ does not expect damage would otherwise run on with tables silently missing.
 `Store::open_salvage` opens the intact tables, with all guarantees above, and lists the others
 in `damaged()`: name, file, reason, rows expected in the file, rows in the log and rows that the log removes.
 
-- A damaged table is not in `database()`, but its name stays taken. `create_table`, `append`
+- A damaged table is not in `database()`, but its name stays taken. `create_table`, `put_tables`, `append`
   and `replace_rows` are refused.
 - `replace_table` and `drop_table` are the ways out. They commit like any other and then delete
   the damaged file and give up its logged rows for good. [Recover](#recovering-rows) what is intact first.

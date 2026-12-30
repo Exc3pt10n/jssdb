@@ -136,6 +136,8 @@ pub enum Op {
     ReplaceRows(&'static str, Vec<Range<usize>>, Table),
     /// Changes of several tables at once.
     Commit(Vec<(&'static str, Vec<Range<usize>>, Table)>),
+    /// New content for several tables at once, some of them new.
+    Put(Vec<(&'static str, Table)>),
     Checkpoint,
 }
 
@@ -161,6 +163,7 @@ pub fn op(r: &mut Rng, db: &Database, max_rows: usize) -> Op {
     let name = r.pick(&["a", "b", "c"]);
     match (db.table(name), r.below(10)) {
         (_, 0) => Op::Checkpoint,
+        (_, 5) => Op::Put(["b", "c", "a"][r.below(2)..].iter().map(|n| (*n, table(r, max_rows))).collect()),
         (Some(_), 3 | 4) => {
             let tables = ["c", "a", "b"].into_iter().filter_map(|n| Some((n, db.table(n)?)));
             let change = |(n, t): (_, &Table)| {
@@ -200,6 +203,7 @@ impl Op {
                 let change = |(n, removed, added): (&str, _, _)| Change { table: n.into(), removed, added };
                 s.commit(&changes.into_iter().map(change).collect::<Vec<_>>())
             }
+            Op::Put(tables) => s.put_tables(tables.into_iter().map(|(n, t)| (n.to_string(), t)).collect()),
             Op::Checkpoint => s.checkpoint(),
         }
     }
@@ -216,6 +220,7 @@ impl Op {
                 table.remove(&gone).unwrap();
                 table.append(&t).unwrap();
             }
+            Op::Put(tables) => tables.into_iter().for_each(|(n, t)| db.insert(n, t)),
             Op::Checkpoint => {}
         }
     }

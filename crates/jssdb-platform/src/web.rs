@@ -156,7 +156,7 @@ impl Web {
             ("POST", "/api/ausfuehren") => {
                 let mut app = self.app();
                 let project = crate::command::read(&app.project.root).map_err(wrong)?;
-                let changes = crate::build::compute(&project, app.store.database()).map_err(wrong)?;
+                let changes = crate::build::compute(&project, app.store.database(), false).map_err(wrong)?;
                 app.actuals.clear();
                 crate::build::store(changes, &mut app.store).map_err(wrong)?;
                 app.project = project;
