@@ -1091,6 +1091,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jssdb-experiment"
+version = "0.1.0"
+dependencies = [
+ "jssdb-engine",
+ "jssdb-execution",
+ "jssdb-jqir",
+ "jssdb-optimizer",
+ "jssdb-sql",
+ "jssdb-storage",
+ "jssdb-types",
+]
+
+[[package]]
 name = "jssdb-gpu"
 version = "0.1.0"
 dependencies = [

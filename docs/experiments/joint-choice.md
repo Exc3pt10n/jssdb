@@ -1,0 +1,149 @@
+# Experiment: choosing layout and kernel together
+
+Does JSSDB get faster if it chooses the storage layout and the code that runs a query *together*
+instead of one after the other, with all conversion costs counted?
+
+**The rules below were fixed on 30 December 2026, before any measurement that counts, and do not change
+afterwards.** Results go into this repository whatever they show.
+
+## What is already known
+
+| System | Layout and code together | While queries run | Costs and budget |
+|---|---|---|---|
+| [H2O](https://15721.courses.cs.cmu.edu/spring2016/papers/h2o.pdf) (2014) | Yes, per query | Yes | Conversion is in the cost model. Compiling is measured but not in the formula. No budget, no rollback |
+| [Peloton tiles](https://faculty.cc.gatech.edu/~jarulraj/papers/2016.tile.sigmod.pdf) (2016) | No, layout only | Yes | Converts step by step in the background |
+| [Castor](https://arxiv.org/pdf/1903.03229) (2019) | Yes | No, ahead of time | Conversion and compile costs not reported |
+| [Proteus](https://cs.uwaterloo.ca/~mtabebe/publications/abebeProteus2022TR.pdf) (2022) | One after the other, no generated code | Yes | Benefit against conversion cost |
+| [Excalibur](https://www.vldb.org/pvldb/vol16/p829-boncz.pdf) (2023) | No, code only | Yes | Budget for exploration |
+| [Bespoke OLAP](https://www.vldb.org/pvldb/vol19/p3759-wehrstein.pdf) (2026) | Yes, written by a language model | No, hours ahead | Reported separately |
+
+So the idea itself is not new. What may be left is counting compile time in the same sum, a fixed
+budget, and taking back bad decisions. The papers were searched for these points, not read in full.
+
+## Choices
+
+Every strategy chooses from the same layouts and kernels. Only the rule for deciding differs.
+
+**Layouts** of the one table:
+- row order: as loaded, or sorted by `CounterID`, `EventDate`, `UserID`, `RegionID` or `ClientIP`;
+- text: plain, dictionaries by the rule of `encode_text`, or dictionaries for all text columns;
+- integers: 64 bits only, or with an extra copy in 8, 16 or 32 bits of each column whose range fits.
+
+The extra copy is needed because the existing backends read only 64-bit integers. They keep their speed
+on such a layout, and its cost in time and memory is counted.
+
+**Kernels**: the vectorized backend, the JIT, and two new prototypes for grouping:
+- *packed*: all keys in one 64- or 128-bit word;
+- *ordered*: no hash table for the leading key. Runs only if the table is sorted by it.
+
+*Packed* also runs on layouts without narrow integers. That helps the separate strategies.
+The GPU is left out. It supports the same simple aggregations as the JIT.
+
+## Data and queries
+
+- Every tenth row of the ClickBench data set, in its original order, about 10M rows, with only the
+  columns that are needed.
+- The 36 of its 43 queries that JSSDB can run: 23 directly, once dates and times are integers, and 13
+  rewritten. Q21 to Q24, Q28, Q29 and Q40 need `LIKE`, `STRLEN`, `REGEXP_REPLACE` or `CASE`.
+- Rows, columns and queries differ from ClickBench, so **no result here is a ClickBench result.**
+
+## Stage 1: how much is there to gain?
+
+Prototypes live in `crates/jssdb-experiment`; the engine does not change. Every query is timed on every
+layout with every kernel that can run it, and so is every conversion. From this the cost of a strategy
+is computed for a number of passes over the 36 queries:
+
+> conversion + for each query: compiling + passes × time per run
+
+- **Start**: rows as loaded, dictionaries by the fixed rule, 64-bit integers, vectorized backend.
+- **Separate**: the layout is chosen for the kernels in use, then the kernels for that layout, and so on until
+  nothing changes. Both possible first steps are tried and only the final conversion is charged. The
+  result is the cheapest of these two, of the start, of choosing only the layout and of choosing only the kernels.
+- **Joint**: the cheapest pair of a layout and a kernel per query.
+
+**Decision, at 100 passes:**
+- **Go on to stage 2** if joint takes at least 15% less time than separate, and still at least 8%
+  less when the query that gains most is left out and both are chosen again.
+- **Otherwise stop.** The idea then counts as refuted for this workload and these choices. A second try with more
+  layouts or kernels would not count as a confirmation.
+
+10 and 1,000 passes are reported too but decide nothing.
+
+**Controls.** Two artificial workloads run through the same program. In one, joint must win by at
+least 10%. In the other, it must stay below 2%. If a control fails, the setup is repaired before the main
+measurement. The start layout is measured again at the end. If its total differs by more than 2%, the
+run does not count.
+
+## Stage 2: does it work while queries run?
+
+Built only after stage 1 says so. The time counted runs from the first query to the last result: planning,
+trying, compiling, converting and executing.
+
+| Strategy | Rule |
+|---|---|
+| F fixed | Vectorized, layout by today's rule |
+| L layout | Chooses the layout only |
+| C code | Chooses the kernel only |
+| S separate | Chooses both in turn, each for the other as it is |
+| H like H2O | Pairs, with conversion cost, without compile cost, budget or rollback |
+| J joint | Pairs, with all costs, a budget and rollback |
+
+H copies only H2O's rule for deciding, not its column groups. DuckDB is timed for orientation and decides nothing.
+Three sequences of 3,600 queries: steady (100 shuffled passes), shifting (four groups of queries, one
+after the other) and random, as in [DBA bandits](https://arxiv.org/pdf/2010.09208).
+
+| Outcome | Condition |
+|---|---|
+| Success | In the geometric mean over the sequences, J takes at least 10% less time than the best of F, L, C and S; the upper end of the 95% interval of that ratio is below 0.95; J is in no sequence more than 5% slower than F |
+| Own contribution | Also, over shifting and random, J takes at least 5% less than H, and the 95% interval excludes a tie |
+| Failure | Everything else, including an unclear result |
+
+In every case all results must be exact, and J must keep to its budget: 10% of the time F needs for
+the sequence, and one extra copy of the table.
+
+## Measuring
+
+- On the i7-13700KF only, 16 threads on the 8 performance cores, with nothing else running.
+- Stage 1: one warm-up and 10 runs per pair, median. Conversions three times, median.
+- Stage 2: five blocks, each with all strategies in random order on the same sequence. The interval comes from
+  paired logarithms of the ratios. The same strategy measured twice may differ by at most 2%. If a trial
+  run of F suggests that stage 2 takes more than 12 hours, it uses 3M rows; that is decided before.
+- All queries must agree with DuckDB on the same data before anything is timed.
+
+## What it cannot show
+
+One table, one machine, data in memory. No joins, no writes, no concurrent users, and almost no text search.
+
+## Status of stage 1
+
+**The prototypes are ready, nothing that counts has been measured.** `crates/jssdb-experiment` holds the
+layouts, both kernels, the workloads, the measuring and the rules as code.
+
+```
+duckdb hits.duckdb -c ".read prepare.sql"       # data, see benchmarks/experiment
+powershell -File benchmarks/experiment/run.ps1 -Exe .. -Data .. -DuckDb ..
+jssdb-experiment judge benchmarks/results/joint-choice-hits.tsv
+```
+
+`run.ps1` first compares every query on every kernel with DuckDB, then runs the controls, and starts the main
+measurement only if both pass. Every result is also compared between kernels and layouts while measuring.
+
+ClickBench is licensed for [non-commercial use only](https://github.com/ClickHouse/ClickBench/blob/main/LICENSE), so
+neither its data nor its queries, also rewritten ones, are in this repository. `queries.tsv` holds a name, the text
+for JSSDB and the text for DuckDB per line. In the text for JSSDB, dates are day numbers, times are seconds,
+`COUNT(DISTINCT)` is a grouping of a grouping, and `OFFSET n` is a limit higher by `n`.
+
+Settled while building, before any measurement that counts:
+- The prototypes read the columns of the scan through filters and projections, and support `count` and
+  sums over integers without NULLs. The plan above the grouping runs on the vectorized backend.
+- They are compiled ahead of time, so only the JIT has a compile time to count.
+- A plain text key goes into the word as a hash, and the strings are compared. A dry run on artificial data
+  made this necessary: *packed* first needed a dictionary, joint seemed to save 47%, and most of that came from
+  how slowly the vectorized backend groups plain text. With this change the same dry run showed 0%. A weak kernel on one layout must not look like a
+  gain of choosing together.
+- *Ordered* cuts work only between runs, so a very common key keeps one thread busy for long.
+- Sorting uses its own parallel code, because `cluster_table` moves boxed values and would have made
+  every conversion look too expensive.
+- Queries run without the memory limit of the engine, because the prototypes do not count their memory.
+- The controls were adjusted on another machine until they separated the strategies.
+- The conversion of a text column is measured for the whole table, not per column.

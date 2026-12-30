@@ -27,6 +27,7 @@ JQIR text/binary -> validate -> ValidatedPlan -> engine: rewrite, estimate, choo
 | `jssdb-engine` | Chooses a backend, runs the plan, learns |
 | `jssdb-server` | Queries, and writes if allowed, over a loopback connection, line-based or in the protocol of PostgreSQL |
 | `jssdb-hardware` | CPU, cache and GPU detection |
+| `jssdb-experiment` | Prototypes for the [experiment on joint choice](experiments/joint-choice.md); nothing depends on it |
 | `jssdb-cli`, `jssdb-bench` | The `jssdb` command; the benchmark harness |
 
 Only `jssdb-jit` (Cranelift), `jssdb-gpu` (`wgpu`, `bytemuck`), `jssdb-parquet` (`parquet`, `bytes`) and `jssdb-jqir` (`regex`) have direct third-party
