@@ -4,8 +4,11 @@
 mod append;
 mod csv;
 mod dictionary;
+mod parallel;
 mod parts;
-pub use csv::load_csv;
+#[doc(hidden)]
+pub use csv::read_csv_with;
+pub use csv::{load_csv, read_csv};
 pub use dictionary::{Dictionary, EncodingReport};
 
 use jssdb_jqir::Catalog;
@@ -33,6 +36,27 @@ pub enum ColumnData {
     Utf8 { offsets: Vec<usize>, bytes: String },
     /// Also logical utf8. Row `i` is entry `codes[i]`; NULL rows hold code 0.
     Dictionary { codes: Vec<u32>, dictionary: Dictionary },
+}
+
+impl ColumnData {
+    /// No rows, in plain form.
+    fn empty(ty: DataType) -> ColumnData {
+        match ty {
+            DataType::Bool => ColumnData::Bool(vec![]),
+            DataType::Int64 => ColumnData::Int64(vec![]),
+            DataType::Float64 => ColumnData::Float64(vec![]),
+            DataType::Utf8 => ColumnData::Utf8 { offsets: vec![0], bytes: String::new() },
+        }
+    }
+
+    fn data_type(&self) -> DataType {
+        match self {
+            ColumnData::Bool(_) => DataType::Bool,
+            ColumnData::Int64(_) => DataType::Int64,
+            ColumnData::Float64(_) => DataType::Float64,
+            ColumnData::Utf8 { .. } | ColumnData::Dictionary { .. } => DataType::Utf8,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -103,12 +127,7 @@ fn fresh_identity() -> Arc<u64> {
 impl Column {
     /// Build a column, checking each value's type. NULL slots hold a zero value.
     pub fn from_values(ty: DataType, values: impl IntoIterator<Item = Value>) -> Result<Column> {
-        let mut data = match ty {
-            DataType::Bool => ColumnData::Bool(vec![]),
-            DataType::Int64 => ColumnData::Int64(vec![]),
-            DataType::Float64 => ColumnData::Float64(vec![]),
-            DataType::Utf8 => ColumnData::Utf8 { offsets: vec![0], bytes: String::new() },
-        };
+        let mut data = ColumnData::empty(ty);
         let (mut validity, mut len, mut nulls) = (Bits::new(), 0usize, false);
         for v in values {
             if len % 64 == 0 {
@@ -198,12 +217,7 @@ impl Column {
         &self.stats
     }
     pub fn data_type(&self) -> DataType {
-        match self.data {
-            ColumnData::Bool(_) => DataType::Bool,
-            ColumnData::Int64(_) => DataType::Int64,
-            ColumnData::Float64(_) => DataType::Float64,
-            ColumnData::Utf8 { .. } | ColumnData::Dictionary { .. } => DataType::Utf8,
-        }
+        self.data.data_type()
     }
     pub fn get(&self, row: usize) -> Value {
         assert!(row < self.len);

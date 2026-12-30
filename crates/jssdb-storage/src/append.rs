@@ -5,7 +5,7 @@ use crate::{Bits, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, get_b
 use jssdb_types::{Error, Result, Value, cmp_f64};
 use std::collections::BTreeSet;
 
-fn push_bits(out: &mut Bits, len: usize, more: &[u64], n: usize) {
+pub(crate) fn push_bits(out: &mut Bits, len: usize, more: &[u64], n: usize) {
     out.resize((len + n).div_ceil(64), 0);
     for (i, w) in more.iter().enumerate() {
         out[len / 64 + i] |= w << (len % 64);
