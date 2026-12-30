@@ -17,6 +17,7 @@ data you cannot lose. See [known limitations](docs/known-limitations.md).
 - **[Automatic choice](docs/engine.md)** among them by a calibrated cost model that learns from measured
   times, within a fixed exploration budget.
 - **Adaptive storage**: zone maps, dictionary-encoded text, and layout advice from the workload.
+- **Loading** [CSV](docs/storage-design.md#loading-csv) and [Parquet](docs/storage-design.md#loading-parquet) files.
 - **[Persistence](docs/storage-design.md)**: durable appends, deletes and updates through a log, checkpoints, crash recovery.
 - **JQIR**, a typed, versioned, validated plan format with text and binary forms.
 - **Exact float sums**: `SUM(f64)` is correctly rounded, so row order, threads, layout and device cannot

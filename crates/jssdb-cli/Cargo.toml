@@ -15,6 +15,7 @@ jssdb-hardware.workspace = true
 jssdb-sql.workspace = true
 jssdb-server.workspace = true
 jssdb-persist.workspace = true
+jssdb-parquet.workspace = true
 jssdb-optimizer.workspace = true
 jssdb-engine.workspace = true
 

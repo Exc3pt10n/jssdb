@@ -31,6 +31,44 @@ the table nor the error: the first bad record of the file is reported, by number
 
 The tests compare it with a simple loader on 30,000 randomly damaged files.
 
+## Loading Parquet
+
+`read_parquet` loads a whole file into a table; files are not queried in place. One column of one row group is
+one piece of work for a thread, so a file with one row group and one large column gains nothing from threads.
+A column allows NULL if the file says so, and most writers say so for every column.
+
+| In the file | In the table |
+|---|---|
+| boolean, text, enum, date | bool, utf8, utf8, date |
+| integers of 8 to 64 bits, signed or not | i64; a larger value is an error |
+| float, double | f64 |
+| decimal with up to 18 digits | decimal |
+| timestamp without a time zone, in ms, us or ns | timestamp; a fraction of a microsecond is an error |
+
+Dates and times outside the years 0001 to 9999 are errors, also DuckDB's `infinity`. Everything else is refused, and the message names all
+such columns with the reason. `--without COLUMN` leaves one out. `--as COLUMN=TYPE` loads it nevertheless,
+where that has a clear meaning:
+
+| `--as` | For |
+|---|---|
+| `utf8` | bytes without a declared type, and JSON. `--binary-as-utf8` does it for all columns of bytes |
+| `timestamp` | points in time (`isAdjustedToUTC`), which become their UTC time, and INT96 as stored |
+| `date` | integers that count days since 1970-01-01 |
+| `timestamp_s`, `timestamp_ms`, `timestamp_us` | integers that count seconds, milli- or microseconds since then |
+
+Files with only the older `TIMESTAMP_MILLIS` or `TIMESTAMP_MICROS` note count as points in time, as the format defines it.
+DuckDB writes `HUGEINT`, which is also the type of its integer sums, as double, so such columns arrive as f64.
+
+The compressions Snappy, gzip, Zstandard, LZ4 and none are supported, Brotli and LZO are not, nor is encryption.
+
+The tests compare 26 columns of different types in five kinds of files with what DuckDB reads from them, load random files
+from another writer, and load 6,000 damaged ones, which must give an error or a table. Without checksums in the file, which are optional,
+a damaged value can go unnoticed.
+
+Loading 5M rows with six columns, two of them text, took 0.38 s from an 87 MB Parquet file and 0.46 s from the same data as 348 MB of CSV,
+on a cloud machine with 4 cores, best of three and two runs. DuckDB 2.0.1 loaded the Parquet file in 0.19 s, in one run.
+`cargo run --release -p jssdb-parquet --example measure -- FILE.parquet` repeats this.
+
 ## Appending rows
 
 `Table::append` adds the rows of another table with the same column names and types, or

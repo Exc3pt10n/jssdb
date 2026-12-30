@@ -21,6 +21,42 @@ fn check_bits(bits: &[u64], len: usize, what: &str) -> Result<()> {
     ensure(padding == 0, &format!("{what} padding is not zero"))
 }
 
+/// Check every invariant of plain or encoded values, and count the NULLs.
+pub(crate) fn check(data: &ColumnData, validity: Option<&[u64]>, len: usize) -> Result<usize> {
+    if let Some(v) = validity {
+        check_bits(v, len, "validity")?;
+    }
+    let nulls = len - validity.map_or(len, |v| v.iter().map(|w| w.count_ones() as usize).sum());
+    let null = |r: &usize| validity.is_some_and(|v| !get_bit(v, *r));
+    let blank = |zero: &dyn Fn(usize) -> bool| {
+        ensure(nulls == 0 || (0..len).filter(null).all(zero), "NULL slot is not zero")
+    };
+    match data {
+        ColumnData::Bool(b) => {
+            check_bits(b, len, "bool")?;
+            blank(&|r| !get_bit(b, r))?;
+        }
+        ColumnData::Int64(d) => {
+            ensure(d.len() == len, "wrong i64 length")?;
+            blank(&|r| d[r] == 0)?;
+        }
+        ColumnData::Float64(d) => {
+            ensure(d.len() == len, "wrong f64 length")?;
+            blank(&|r| d[r].to_bits() == 0)?;
+        }
+        ColumnData::Utf8 { offsets, bytes } => {
+            check_offsets(offsets, len, bytes)?;
+            blank(&|r| offsets[r] == offsets[r + 1])?;
+        }
+        ColumnData::Dictionary { codes, dictionary } => {
+            ensure(codes.len() == len, "wrong number of codes")?;
+            ensure(codes.iter().all(|c| (*c as usize) < dictionary.len()), "code outside dictionary")?;
+            blank(&|r| codes[r] == 0)?;
+        }
+    }
+    Ok(nulls)
+}
+
 impl Dictionary {
     pub fn from_parts(offsets: Vec<usize>, bytes: String) -> Result<Dictionary> {
         ensure(offsets.len() >= 2, "empty dictionary")?;
@@ -37,38 +73,8 @@ impl Column {
     /// zones from the values. NULL slots must hold the zero value (code 0 for
     /// dictionaries) and `validity` must be `None` if there is no NULL.
     pub fn from_parts(data: ColumnData, validity: Option<Bits>, len: usize) -> Result<Column> {
-        if let Some(v) = &validity {
-            check_bits(v, len, "validity")?;
-            let valid: usize = v.iter().map(|w| w.count_ones() as usize).sum();
-            ensure(valid < len, "validity without a NULL")?;
-        }
-        let null = |r: &usize| validity.as_ref().is_some_and(|v| !get_bit(v, *r));
-        let blank = |zero: &dyn Fn(usize) -> bool| {
-            ensure(validity.is_none() || (0..len).filter(null).all(zero), "NULL slot is not zero")
-        };
-        match &data {
-            ColumnData::Bool(b) => {
-                check_bits(b, len, "bool")?;
-                blank(&|r| !get_bit(b, r))?;
-            }
-            ColumnData::Int64(d) => {
-                ensure(d.len() == len, "wrong i64 length")?;
-                blank(&|r| d[r] == 0)?;
-            }
-            ColumnData::Float64(d) => {
-                ensure(d.len() == len, "wrong f64 length")?;
-                blank(&|r| d[r].to_bits() == 0)?;
-            }
-            ColumnData::Utf8 { offsets, bytes } => {
-                check_offsets(offsets, len, bytes)?;
-                blank(&|r| offsets[r] == offsets[r + 1])?;
-            }
-            ColumnData::Dictionary { codes, dictionary } => {
-                ensure(codes.len() == len, "wrong number of codes")?;
-                ensure(codes.iter().all(|c| (*c as usize) < dictionary.len()), "code outside dictionary")?;
-                blank(&|r| codes[r] == 0)?;
-            }
-        }
+        let nulls = check(&data, validity.as_deref(), len)?;
+        ensure(validity.is_none() || nulls > 0, "validity without a NULL")?;
         Ok(Column::assemble(data, validity, len))
     }
 }

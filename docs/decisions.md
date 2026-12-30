@@ -22,12 +22,18 @@ which must be revisited when tables become writable.
 name was already taken by another database.
 
 **Cranelift for the JIT, wgpu for the GPU.** Both are pure Rust to build and need no SDK. Details
-and prices are in [jit.md](jit.md) and [gpu.md](gpu.md#why-wgpu). These two are the reason for nearly all
+and prices are in [jit.md](jit.md) and [gpu.md](gpu.md#why-wgpu). These two are the reason for most
 third-party crates; the core crates have only `regex`.
 
 **`regex` for regular expressions.** Its matching time is linear in the text whatever the pattern, which
 matters for queries from outside. An engine of our own with that property would be a project of its own, and
 slower. It brings four more crates, all widely used.
+
+**`parquet` for Parquet files.** The format has many encodings and two page versions, and writers differ, so a decoder
+of our own would be long and would fail on files nobody here has seen. The crate is the official one of Apache Arrow. It is used
+without Arrow, which leaves about 35 more crates and 14 s of building on 4 cores, under Apache-2.0, MIT and BSD licenses. One of them
+compiles the C code of Zstandard. The crate panics on some damaged files, which is caught. All of it is
+in `jssdb-parquet`, on which only the command line depends.
 
 **Dates are integers with a note.** The schema says what the integers stand for, and plans do not
 know. New types in plans would have meant changes in every backend for the same machine code. The price is that a
