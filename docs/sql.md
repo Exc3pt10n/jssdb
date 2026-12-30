@@ -40,7 +40,7 @@ LIMIT n [OFFSET m]
   `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day', t)`, a date plus or
   minus days, the days between two dates, `t + INTERVAL '3' DAY` and, for constant dates, `MONTH` and `YEAR`.
 - `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals with fewer
-  places, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
+  places, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `x::type` means the same. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
   for a value that already has the type or for `NULL`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
 - `(SELECT ...)` as a value.
@@ -51,7 +51,8 @@ LIMIT n [OFFSET m]
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
 Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, `WITH RECURSIVE`, other window functions and frames, other scalar
-functions, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`.
+functions, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`, which only [clients of PostgreSQL](postgres.md) can use.
+Tables can be written as `public.name`, but there are no other schemas.
 
 ## INSERT
 

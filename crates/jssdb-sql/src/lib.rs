@@ -6,14 +6,18 @@ mod change;
 mod compile;
 mod insert;
 mod lexer;
+mod params;
 mod parser;
 mod types;
 
 pub use change::{Change, Replacement};
 pub use insert::Insert;
+pub use params::ParamType;
 
 use jssdb_jqir::{Catalog, Plan};
-use jssdb_types::{Meaning, Schema, Value};
+use jssdb_storage::Table;
+use jssdb_types::{DataType, Field, Meaning, Schema, Value};
+use params::{Inferred, Params};
 use std::fmt;
 
 /// Longest accepted query text.
@@ -110,13 +114,65 @@ pub fn compile(sql: &str, catalog: &dyn Catalog) -> Result<Query, SqlError> {
     }
 }
 
+/// The table that a SELECT without FROM reads. No statement can name it, and a catalog needs it only for
+/// `Environment::postgres`. It has one row, see `one_row`.
+pub const ONE_ROW: &str = "";
+
+pub fn one_row() -> Table {
+    let field = Field::new("x", DataType::Int64, false);
+    Table::from_rows(vec![field], &[vec![Value::Int64(0)]]).expect("one integer")
+}
+
+/// What a statement can refer to besides tables.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Environment<'a> {
+    /// Allow SELECT without FROM, and name columns without an alias as PostgreSQL does.
+    pub postgres: bool,
+    /// Values of functions without arguments and of words such as `current_user`, in lower case.
+    pub constants: &'a [(&'a str, Value)],
+}
+
+impl Environment<'_> {
+    fn constant(&self, name: &str) -> Option<&Value> {
+        self.constants.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v)
+    }
+}
+
 /// Translate one SELECT, INSERT, DELETE or UPDATE statement, or one that begins or ends a transaction.
 pub fn compile_statement(sql: &str, catalog: &dyn Catalog) -> Result<Statement, SqlError> {
+    compile_with(sql, catalog, &Environment::default(), &[])
+}
+
+/// Like `compile_statement`, for a statement with the parameters `$1`, `$2` and so on.
+pub fn compile_with(
+    sql: &str,
+    catalog: &dyn Catalog,
+    env: &Environment,
+    params: &[(ParamType, Value)],
+) -> Result<Statement, SqlError> {
+    translate(sql, catalog, env, Params::Known(params))
+}
+
+/// The types of all parameters, as far as they are not declared, and the statement with NULL in
+/// their place. It is good for finding out the columns of the result, not for being executed.
+/// With values, a column can turn from a decimal into f64 or back, or have other decimal places.
+pub fn describe(
+    sql: &str,
+    catalog: &dyn Catalog,
+    env: &Environment,
+    declared: &[Option<ParamType>],
+) -> Result<(Statement, Vec<ParamType>), SqlError> {
+    let types = Inferred::new(declared);
+    let statement = translate(sql, catalog, env, Params::Infer(types.clone()))?;
+    Ok((statement, types.types()))
+}
+
+fn translate(sql: &str, catalog: &dyn Catalog, env: &Environment, params: Params) -> Result<Statement, SqlError> {
     let fail = |(offset, kind, message)| SqlError::new(sql, offset, kind, message);
     if sql.len() > MAX_SQL_BYTES {
         return Err(fail((0, ErrorKind::TooLarge, format!("more than {MAX_SQL_BYTES} bytes"))));
     }
-    let statement = lexer::lex(sql).and_then(|t| parser::parse(sql, t));
+    let statement = lexer::lex(sql).and_then(|t| parser::parse(sql, t, env, params));
     let done = statement.and_then(|s| match s {
         parser::Statement::Select(s) => compile::compile(&s, catalog).map(Statement::Query),
         parser::Statement::Edit(e) => change::compile_change(sql, e, catalog).map(Statement::Change),
