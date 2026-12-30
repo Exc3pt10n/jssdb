@@ -11,8 +11,8 @@ mod parts;
 mod select;
 pub use chunks::Chunk;
 #[doc(hidden)]
-pub use csv::read_csv_with;
-pub use csv::{load_csv, read_csv};
+pub use csv::{read_csv_as_with, read_csv_with};
+pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as};
 pub use dictionary::{Dictionary, EncodingReport};
 
 use jssdb_jqir::Catalog;

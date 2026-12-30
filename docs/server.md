@@ -41,6 +41,7 @@ byte is sent. A response without `END`, `DONE` or `ERROR` was cut off.
 | `sql`, `plan` | The query is invalid | stays open |
 | `execution` | Overflow, division by zero or an engine limit | stays open |
 | `read-only` | The server does not allow changes, or no longer since a write failed. Nothing was changed | stays open |
+| `file` | The [file](#loading-files) to load cannot be read, does not fit the table, or is none that may be loaded. Nothing was changed | stays open |
 | `storage` | Storing a change failed. The message says whether nothing was changed or [only a restart](#writing) shows whether it took effect | stays open |
 | `transaction` | There is no transaction to end, one is already open, or the statement cannot be part of one | stays open |
 | `conflict` | Another client has changed the same rows. The transaction is over and nothing was stored; repeat it | stays open |
@@ -65,7 +66,7 @@ reset instead of the message.
 
 ```rust
 let checkpoint_at = Some(64 << 20);
-let writes = Writes { store, run, changed, checkpoint_at, checkpoint_failed };   // `run` executes the queries of the changes
+let writes = Writes { store, run, changed, checkpoint_at, checkpoint_failed, files: None };   // `run` executes the queries of the changes
 let server = jssdb_server::serve_writes(listener, writes, options, run_queries)?;
 ```
 
@@ -127,6 +128,42 @@ On a cloud machine with 4 cores, from a table with 5M rows of an integer key, an
 | `SELECT *` | 5M | 2.1 to 2.2 s |
 
 For the last one the process grew from 0.4 to 1.5 GB, since the result exists as single values before it becomes a table.
+
+### Loading files
+
+`jssdb serve --write --data DIR --files FILES` lets clients load the CSV and Parquet files in the directory FILES with
+[`COPY`](sql.md#copy) and `CREATE TABLE ... AS FROM`:
+
+```sql
+COPY orders FROM '2027/january.csv' (DELIMITER ';')
+CREATE OR REPLACE TABLE customers AS FROM 'customers.parquet'
+```
+
+**The server reads the file, with its own rights, and whoever loads a file can then read it.** So without `--files` no file is
+loaded, and with it only what lies in that directory or below:
+
+- A path is relative to the directory. Absolute paths, drives, `..` and, on Windows, any colon are refused.
+- A link is followed only if it ends in the directory. Pipes and devices are refused.
+- Whoever can write to the directory decides what is in it, so it should not be the database directory, or one that others can change.
+
+Everything else is as for other writes: all rows of a file are stored or none, and running queries keep the old table.
+
+- **Others can write while the file is read.** Only storing the rows takes a turn. If the table got other columns
+  meanwhile, the statement fails and changes nothing.
+- **Files are loaded one after the other**, since each uses all cores. `--memory` does not limit loading: the content of the
+  file has to fit into memory beside the tables, and with `COPY` the table exists twice for a moment.
+- `query_timeout` includes reading the file, so very large ones may need a higher `--timeout`.
+- In a [transaction](#transactions) `COPY` works like `INSERT`, so `DELETE` and `COPY` can exchange the rows of several tables at once.
+  `CREATE TABLE ... AS FROM` is not possible there yet.
+
+On a cloud machine with 4 cores, a file with 5M rows of two integers, a float and a text (117 MiB as CSV), two or three runs each unless noted:
+
+| Statement | CSV | Parquet, one run |
+|---|---|---|
+| `CREATE OR REPLACE TABLE ... AS FROM` | 0.7 s | 0.5 s |
+| `COPY` into a table that has 5M or 10M rows | 1.1 to 1.5 s | 0.9 s |
+
+A small query that another client repeated during the CSV runs never took longer than 9 ms.
 
 ### Checkpoints
 

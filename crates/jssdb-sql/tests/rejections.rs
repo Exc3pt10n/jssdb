@@ -324,6 +324,8 @@ fn mutate(seed: u64, cases: usize) {
         "CREATE TABLE new (a BIGINT NOT NULL, b DECIMAL(9,2) NULL, \"c d\" TEXT, e DOUBLE PRECISION)",
         "CREATE OR REPLACE TABLE t AS SELECT id, g AS n, sum(n) FROM t GROUP BY id, g ORDER BY 3 DESC, id LIMIT 3",
         "DROP TABLE IF EXISTS u;",
+        "COPY t FROM 'a.csv' WITH (FORMAT CSV, HEADER, DELIMITER ';')",
+        "CREATE TABLE IF NOT EXISTS new AS FROM 'a.parquet' (FORMAT 'parquet')",
     ];
     let words = [
         "DELETE FROM", "UPDATE", "SET", "INSERT INTO", "VALUES", "CREATE TABLE", "DROP TABLE", "IF NOT EXISTS", "OR REPLACE", "NOT NULL", "BIGINT", "TEXT", "(1, 2)", "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
@@ -402,6 +404,7 @@ fn mutate(seed: u64, cases: usize) {
                     Err(_) => {}
                 }
             }
+            Ok(Statement::Load(_)) => defined += 1,
             Ok(Statement::Define(c)) => {
                 defined += 1;
                 match c.prepare(&d, |p, d| execute(p, d, Backend::Reference, Limits::default()).map(|r| r.rows)) {

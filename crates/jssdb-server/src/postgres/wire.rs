@@ -43,8 +43,10 @@ impl From<Failure> for Problem {
             "sql" | "plan" => "42601",
             "read-only" => "25006",
             "storage" => "58030",
+            "file" => "22P04",
             "conflict" => "40001",
             "aborted" => "25P02",
+            "transaction" if f.message.contains("cannot be part") => "25001",
             "transaction" => "25P01",
             "limit" => "54000",
             "timeout" | "cancelled" => "57014",
@@ -72,9 +74,10 @@ impl From<jssdb_sql::SqlError> for Problem {
             Syntax => "42601",
             Unsupported => "0A000",
             TooLarge => "54000",
-            // Programs look for these two.
+            // Programs look for these.
             Semantic if e.message.starts_with("unknown table") => "42P01",
             Semantic if e.message.starts_with("unknown column") => "42703",
+            Semantic if e.message.starts_with("table '") && e.message.ends_with("' exists") => "42P07",
             Semantic => "42000",
         };
         let message = if e.kind == Unsupported { format!("not supported: {}", e.message) } else { e.message };

@@ -676,7 +676,12 @@ impl Connection<'_> {
             return match self.transaction.write(&statement, cancel)? {
                 Answer::Changed { rows, done: "inserted" } => Ok(Outcome::Tag(format!("INSERT 0 {rows}"))),
                 Answer::Changed { rows, done: "deleted" } => Ok(Outcome::Tag(format!("DELETE {rows}"))),
-                Answer::Changed { rows, .. } => Ok(Outcome::Tag(format!("UPDATE {rows}"))),
+                Answer::Changed { rows, done: "updated" } => Ok(Outcome::Tag(format!("UPDATE {rows}"))),
+                Answer::Changed { rows, done: "loaded" } => Ok(Outcome::Tag(format!("COPY {rows}"))),
+                Answer::Changed { .. } => {
+                    let drops = matches!(&statement, Statement::Define(d) if d.drops());
+                    Ok(Outcome::Tag(if drops { "DROP TABLE" } else { "CREATE TABLE" }.into()))
+                }
                 Answer::Rows(_) => fail("XX000", "a change returned rows"),
             };
         }

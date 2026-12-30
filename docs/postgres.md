@@ -68,7 +68,11 @@ statement was prepared. If the table has been given other columns since, the sta
   `pg_backend_pid()`.
 - Columns without an alias are named as in PostgreSQL: `count`, `max`, `?column?`. A repeated name gets a number, `id` and `id_1`, where
   PostgreSQL repeats it.
-- Not there: `COPY`, `LISTEN`, SQL cursors, `EXPLAIN`, `CREATE`.
+- [`CREATE TABLE` and `DROP TABLE`](sql.md#create-table-and-drop-table) only outside a transaction, so a driver that begins one by itself needs
+  its autocommit mode, and the statement has to be sent alone.
+- [`COPY`](sql.md#copy) reads files in the [directory of the server](server.md#loading-files) and expects a header.
+  Without `COPY ... FROM STDIN`, `\copy` of psql does not work.
+- Not there: `LISTEN`, SQL cursors, `EXPLAIN`.
 - Errors have an SQLSTATE and mostly a position. `42P01` is an unknown table, `42703` an unknown column, `0A000` something that JSSDB cannot do,
   `40001` a transaction to be repeated, `57014` a statement that was stopped.
 

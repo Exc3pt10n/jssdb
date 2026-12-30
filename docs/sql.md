@@ -128,6 +128,33 @@ crashes. DIR must exist, but may be empty. A server accepts these statements [if
 Programs call `compile_statement`, let `Define::prepare` compute the table and pass it to `Store::switch_tables`. The memory
 limit holds for the query, but the rows are not counted once it has returned them.
 
+## COPY
+
+```
+COPY table FROM 'file' [[WITH] (option, ...)]
+CREATE [OR REPLACE] TABLE [IF NOT EXISTS] table AS FROM 'file' [[WITH] (option, ...)]
+
+option: FORMAT CSV | FORMAT PARQUET | HEADER [TRUE | FALSE] | DELIMITER 'character'
+```
+
+`COPY` adds the rows of a CSV or Parquet file to a table, all or none. `CREATE TABLE ... AS FROM` makes a table with the columns
+of the file. `jssdb sql "COPY ..." --data DIR` reads any file that its user can read, a server only those in a
+[directory for them](server.md#loading-files).
+
+- Without `FORMAT`, a file is Parquet if its name ends in `.parquet` or its content begins like that, and CSV otherwise.
+- **The first line of a CSV file names the columns**, unless there is `HEADER FALSE`. In PostgreSQL it is the other way round.
+- `COPY` finds columns by name, in any order. Those that the file lacks become NULL, and a name that the table does not have is an error.
+  Without a header, the file must have all columns of the table in their order.
+- **Types come from the table**, so a CSV header needs only names. If it has [types](storage-design.md#loading-csv) as in `id:i64`, or the file is
+  Parquet, they must be those of the table. Nothing is converted.
+- For a new table, the header of a CSV file must have types. They are not guessed.
+- An empty CSV field is NULL, and `""` is empty text. Numbers have a decimal point, dates look like `2027-01-31`.
+  Text is UTF-8, with or without a byte order mark.
+- Not possible: `COPY ... TO`, a list of columns, and leaving out or converting Parquet columns, which
+  [`jssdb import`](storage-design.md#loading-parquet) can.
+
+Programs call `compile_statement`, read the file with `jssdb_server::read_file`, and ask `Load::place` what to do with the rows.
+
 ## Rules
 
 **Names** match exactly, including case, quoted or not. DuckDB and PostgreSQL ignore or
