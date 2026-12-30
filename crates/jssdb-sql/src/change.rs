@@ -101,7 +101,7 @@ pub(crate) fn compile_change(sql: &str, edit: Edit, catalog: &dyn Catalog) -> Re
         left: false,
     }];
     let (group, having, order, limit, offset) = (vec![], None, vec![], None, 0);
-    let select = Select { items, from, filter, group, having, order, limit, offset };
+    let select = Select { distinct: false, items, from, filter, group, having, order, limit, offset };
     let Query { plan, .. } = compile(&select, &One(&table, Schema::new(input)))?;
     Ok(Change { table, columns, reads, numbers, plan })
 }

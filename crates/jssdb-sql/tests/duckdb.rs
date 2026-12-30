@@ -327,6 +327,7 @@ impl Gen<'_> {
                 tail += &format!(" AND {}", self.bool(1));
             }
         }
+        let distinct = self.r.below(4) == 0;
         let mut items = Vec::new();
         let mut order = String::new();
         if self.r.below(2) == 0 {
@@ -356,6 +357,9 @@ impl Gen<'_> {
                 order = format!("{} + 1 {}, ", self.col(&["id", "n", "x"]), self.r.pick(&["", "ASC", "DESC", "NULLS FIRST", "DESC NULLS LAST"]));
             }
         }
+        if distinct {
+            order.clear();
+        }
         if self.r.below(2) == 0 {
             // Ties broken by every output column, so that both sides agree.
             let all: Vec<_> = (1..=items.len())
@@ -370,7 +374,7 @@ impl Gen<'_> {
             }
         }
         let items: Vec<_> = items.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
-        format!("SELECT {} FROM {from}{tail}", items.join(", "))
+        format!("SELECT {}{} FROM {from}{tail}", if distinct { "DISTINCT " } else { "" }, items.join(", "))
     }
     fn aggregate_number(&mut self) -> String {
         format!("{}({})", self.r.pick(&["sum", "count", "max", "avg"]), self.number(1))

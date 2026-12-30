@@ -24,7 +24,7 @@ offset, and a line and column. `Unsupported` means the query may be valid SQL.
 
 ```
 [WITH name [(column, ...)] AS (SELECT ...), ...]
-SELECT expr [[AS] name], *, table.*
+SELECT [DISTINCT] expr [[AS] name], *, table.*
 FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
 , ... | CROSS JOIN ... | [INNER] JOIN ... ON condition | LEFT [OUTER] JOIN ... ON condition
 WHERE, GROUP BY, HAVING
@@ -48,7 +48,7 @@ LIMIT n [OFFSET m]
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
 Everything else is an error. Notably missing: `RIGHT` and `FULL JOIN`,
-`SELECT DISTINCT`, set operations, `WITH RECURSIVE`, window functions, other scalar
+`DISTINCT ON`, set operations, `WITH RECURSIVE`, window functions, other scalar
 functions, subqueries in `SELECT`, `GROUP BY`, `ORDER BY` and `ON`, and `SELECT` without `FROM`.
 
 ## DELETE and UPDATE
@@ -159,6 +159,9 @@ total overflows, where DuckDB widens to 128 bits.
 **COUNT(DISTINCT x)** becomes two groupings, first by the keys and x, then by the keys. If there are other
 aggregates or a second such count, each gets a grouping of its own and joins put them together, so the
 input is read once for each.
+
+**SELECT DISTINCT** groups by all output columns, so NULLs count as equal. It applies after `GROUP BY` and `HAVING` and before
+`LIMIT`. `ORDER BY` can then use only what is selected.
 
 **GROUP BY** takes an expression, a position, or an output alias. A bare name that is both
 a column and the alias of a different expression is rejected as ambiguous.
