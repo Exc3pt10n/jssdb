@@ -2,7 +2,7 @@
 
 `jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
 
-State: on one computer, from CSV, Excel and Parquet files to reports and planning forms. Users, rights and operation on a server are missing.
+State: on one computer, from CSV, Excel and Parquet files to reports and planning forms. Users and their rights exist, operation on a server does not yet.
 
 ## First steps
 
@@ -13,6 +13,7 @@ jssdb app pruefen    verkauf                check all files, without data
 jssdb app vorschau   verkauf                show what a run would change
 jssdb app ausfuehren verkauf                load new deliveries, compute the tables
 jssdb app bericht    verkauf absatz_bericht show a report
+jssdb app nutzer     verkauf anna --rollen vertrieb   let somebody sign in, with a new password
 jssdb app starten    verkauf                reports and planning in the browser, until Ctrl+C
 ```
 
@@ -34,7 +35,9 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `sichten/` | Tables one below the other, for reports. Stores nothing |
 | `berichte/` | Rows, columns and sums |
 | `planungen/` | What can be planned |
+| `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
+| `zugang/` | Users with hashed passwords. Keeps itself out of Git |
 | `daten/`, `datenbank/` | Deliveries and the database. Kept out of Git by the `.gitignore` that `vorschlag` writes |
 
 Types are `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt` and `ja_nein`.
@@ -162,11 +165,11 @@ People can enter plans during a run. They wait only while its results are stored
 
 ## Reports and planning in the browser
 
-`starten` serves a page on `http://127.0.0.1:4080` (`--port` changes that). It is not reachable from other computers. There are no users yet, so every program and user of this computer can read and plan. Pages from elsewhere cannot, because the server checks where a request comes from.
+`starten` serves a page on `http://127.0.0.1:4080` (`--port` changes that). It is not reachable from other computers. Until there are [users](#users-and-roles), every program and user of this computer can read and plan. Pages from elsewhere cannot, because the server checks where a request comes from.
 
 A planning form shows the last `Merkmal` of the planning across and the others down. Each cell has the plan in the field and `ist` below. Every entry is saved when the field is left, and the answer brings all sums anew. New products or months are added by name.
 
-- **Nothing is overwritten.** An entry adds a row to `<name>_journal`: version, `Merkmale`, the difference to the value before, the user of the operating system and the time (UTC). The plan is the sum of the differences.
+- **Nothing is overwritten.** An entry adds a row to `<name>_journal`: version, `Merkmale`, the difference to the value before, the user and the time (UTC). The plan is the sum of the differences.
 - **Several windows.** The page sends the value it had shown. If the plan has changed since, the entry is refused and the page shows the new value.
 - **Ist-Werte übernehmen** starts a version with the values of `ist`. It is offered only while the version is empty.
 - **Modell und Daten laden** does what `ausfuehren` does and reads the model again. Use it while the page runs, because the other commands that need the database cannot open it then.
@@ -184,6 +187,32 @@ From a typed value to a form with new sums, without browser and network: 10 mill
 | Only checking and storing the entry | 6 to 8 ms | 8 to 10 ms |
 
 So planning is fast because the platform keeps the sums that cannot change, not because of the database. For grouping 10 million rows by a text and a number, DuckDB is about three times as fast. The programs are `measure_planning.rs` and `measure_planning.py` in `crates/jssdb-platform/examples`.
+
+## Users and roles
+
+Without users nobody has to sign in, and whoever uses this computer may do everything. The first `jssdb app nutzer PROJECT NAME --rollen ROLE,ROLE` changes that: from then on the page asks for name and password. The command prints a random password once; people change it on the page. `--rollen` alone changes the roles of somebody, `--neues-passwort` replaces the password, `--loeschen` removes them. All of this works while the platform runs and holds from the next request on.
+
+Roles belong to the model and into Git, users to one computer and not into Git:
+
+```yaml
+rolle: vertrieb_nord
+berichte: [absatz_bericht]   # or alle
+planungen: [absatzplanung]   # or alle; to see and to change
+werte:                       # optional: only rows with these values
+  region: [Nord]
+  produktgruppe: [Obst, Gemüse]
+laden: nein                  # ja: may load data and read messages of runs
+```
+
+- **What no role allows is refused.** The role `alles` always exists and may do everything.
+- **`werte` limit the rows before anything is added up**, so a sum never contains hidden rows. All `Merkmale` listed must fit. Those from `stammdaten` work too. A row without a value is hidden.
+- **Several roles add up.** Somebody sees a row if one of their roles allows both the report and the row.
+- **`pruefen` refuses a role** whose `werte` name a `Merkmal` that one of its reports or plannings lacks, because it would be open what may be seen. A planning needs it among its own `merkmale` or in their `stammdaten`.
+- **Ist-Werte übernehmen** needs a role without `werte` for the planning.
+
+Passwords are stored as Argon2id hashes. After five wrong ones a name has to wait, up to a minute. A session ends after 12 hours, when the platform stops, and with a new password.
+
+This protects the page, not the files: whoever can read the project folder can read the database with `jssdb sql`. `jssdb app bericht` shows everything, too. To go back to no users, stop the platform and delete the folder `zugang`.
 
 ## Limits
 

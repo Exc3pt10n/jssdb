@@ -3,7 +3,9 @@
 use crate::build::{Change, MAX_LOG, compute};
 use crate::check::check;
 use crate::model::Project;
+use crate::access::{EVERYTHING, Reach};
 use crate::report::report;
+use crate::users::{User, Users, hash, new_password, user_name};
 use crate::runs::{Run, now, user};
 use crate::suggest::{name_of, suggest};
 use crate::web::serve;
@@ -28,6 +30,10 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app bericht    PROJEKT NAME               einen Bericht zeigen
   jssdb app starten    PROJEKT [--port N]         Berichte und Planung im Browser, nur auf diesem
                                                   Rechner, bis Strg+C (sonst Port 4080)
+  jssdb app nutzer     PROJEKT                    zeigen, wer sich anmelden darf
+  jssdb app nutzer     PROJEKT NAME [--rollen A,B] [--neues-passwort | --loeschen]
+                                                  anlegen oder ändern. Sobald es Nutzer gibt, verlangt
+                                                  die Seite eine Anmeldung. Die Rolle 'alles' gibt es immer
 
 PROJEKT ist ein Ordner. Die Datenbank liegt darin unter 'datenbank', oder mit --data DIR woanders.
 Ohne Modell legt 'vorschlag' den Ordner an. Das Format steht in docs/platform.md.";
@@ -45,7 +51,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
     let mut sheet = None;
     let mut port = None;
-    let mut anew = false;
+    let (mut anew, mut renew, mut delete) = (false, false, false);
+    let mut roles = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
@@ -53,6 +60,15 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             "--name" => &mut name,
             "--blatt" => &mut sheet,
             "--port" => &mut port,
+            "--rollen" => &mut roles,
+            "--neues-passwort" => {
+                renew = true;
+                continue;
+            }
+            "--loeschen" => {
+                delete = true;
+                continue;
+            }
             "--neu" => {
                 anew = true;
                 continue;
@@ -75,6 +91,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     }
     if port.is_some() && positional.first() != Some(&"starten") {
         return Err("--port gehört nur zu 'starten'".into());
+    }
+    if (roles.is_some() || renew || delete) && !matches!(positional[..], ["nutzer", _, _]) {
+        return Err("--rollen, --neues-passwort und --loeschen gehören nur zu 'nutzer PROJEKT NAME'".into());
     }
     match positional[..] {
         [] => say(out, USAGE),
@@ -119,8 +138,18 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             if !dir.is_dir() {
                 return Err(format!("es gibt noch keine Daten. Zuerst: jssdb app ausfuehren {project}"));
             }
-            say(out, report(&p, name, open(&dir)?.database())?.to_text().trim_end())
+            say(out, report(&p, name, &Reach::All, open(&dir)?.database())?.to_text().trim_end())
         }
+        ["nutzer", project] => {
+            let Some(users) = Users::of(Path::new(project)).read()? else {
+                return say(out, "Es gibt keine Nutzer. Wer diesen Rechner benutzt, darf alles");
+            };
+            for (name, u) in &users {
+                say(out, &format!("{name}: {}", u.roles.join(", ")))?;
+            }
+            Ok(())
+        }
+        ["nutzer", project, name] => change_user(project, name, roles, renew, delete, out),
         ["starten", project] => {
             let p = checked(project)?;
             let port: u16 = port.map_or(Ok(4080), |p| p.parse().map_err(|_| format!("'{p}' ist kein Port")))?;
@@ -172,6 +201,48 @@ fn show(changes: &[Change], out: &mut dyn Write) -> Done {
         for w in &c.warnings {
             say(out, &format!("  Achtung: {w}"))?;
         }
+    }
+    Ok(())
+}
+
+fn change_user(project: &str, name: &str, roles: Option<String>, renew: bool, delete: bool, out: &mut dyn Write) -> Done {
+    let p = checked(project)?;
+    let name = user_name(name).ok_or("ein Name besteht aus Buchstaben, Ziffern und . - _ @".to_string())?;
+    if delete && (renew || roles.is_some()) {
+        return Err("--loeschen geht nur allein".into());
+    }
+    let roles: Option<Vec<String>> = roles.map(|r| r.split(',').map(|r| r.trim().to_string()).collect());
+    if let Some(r) = roles.iter().flatten().find(|r| *r != EVERYTHING && !p.roles.contains_key(*r)) {
+        let known: Vec<_> = p.roles.keys().map(String::as_str).chain([EVERYTHING]).collect();
+        return Err(format!("die Rolle '{r}' gibt es nicht. Vorhanden sind: {}", known.join(", ")));
+    }
+    let password = new_password()?;
+    let new = hash(&password)?;
+    let (message, told) = Users::of(Path::new(project)).change(|users| {
+        if delete {
+            users.remove(&name).ok_or(format!("den Nutzer '{name}' gibt es nicht"))?;
+            return Ok((format!("'{name}' ist gelöscht"), false));
+        }
+        if let Some(u) = users.get_mut(&name) {
+            if roles.is_none() && !renew {
+                return Err(format!("den Nutzer '{name}' gibt es schon. Ändern lässt er sich mit --rollen oder --neues-passwort"));
+            }
+            if let Some(r) = roles {
+                u.roles = r;
+            }
+            if renew {
+                u.hash = new;
+            }
+            return Ok((format!("'{name}' ist geändert, Rollen: {}", u.roles.join(", ")), renew));
+        }
+        let roles = roles.ok_or(format!("den Nutzer '{name}' gibt es noch nicht. Zum Anlegen fehlt --rollen, etwa --rollen {EVERYTHING}"))?;
+        let message = format!("'{name}' ist angelegt, Rollen: {}", roles.join(", "));
+        users.insert(name, User { hash: new, roles });
+        Ok((message, true))
+    })?;
+    say(out, &message)?;
+    if told {
+        say(out, &format!("Passwort: {password}\nEs wird nur jetzt gezeigt und lässt sich auf der Seite ändern."))?;
     }
     Ok(())
 }

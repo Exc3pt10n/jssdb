@@ -1,6 +1,7 @@
 //! Planning: what was planned is a journal of differences, so nothing is ever overwritten and
 //! every entry says who made it and when.
 
+use crate::access::{Gate, Reach};
 use crate::check::{texts, view_sql};
 use crate::csv::{self, Format};
 use crate::database::{ident, query};
@@ -129,8 +130,15 @@ pub fn actual(p: &Project, name: &str, db: &Database) -> Result<Actual, String> 
     Ok(Actual { sums: sums(plan, &plan.measure.0, &from, db)?.1, texts, day })
 }
 
-pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, db: &Database) -> Result<Mask, String> {
+fn gate<'a>(p: &Project, plan: &Planning, reach: &'a Reach, db: &Database) -> Result<Gate<'a>, String> {
+    let traits: Vec<_> = plan.traits.iter().map(|(t, _)| t.as_str()).collect();
+    Gate::new(reach, p, &traits, today(), db)
+}
+
+/// The form, with only the cells within `reach`.
+pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, reach: &Reach, db: &Database) -> Result<Mask, String> {
     let plan = planning(p, name, version)?;
+    let gate = gate(p, plan, reach, db)?;
     let (mut fields, planned) = planned(name, plan, version, db)?;
     let mut cells: BTreeMap<Key, Cell> = BTreeMap::new();
     for (key, v) in &actual.sums {
@@ -139,6 +147,7 @@ pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, db: &Databa
     for (key, v) in planned {
         cells.entry(key).or_default().plan = Some(v);
     }
+    cells.retain(|key, _| gate.admits(&key.0));
     let measure = Field { name: plan.measure.0.clone(), ..fields.pop().ok_or("die Kennzahl fehlt")? };
     let column = if fields.len() > 1 { fields.pop() } else { None };
     let rows = fields.len();
@@ -196,8 +205,9 @@ fn number(text: &str, f: &Field) -> Result<i64, String> {
 }
 
 /// Write the difference to what is planned now. Durable when it returns.
-pub fn enter(p: &Project, e: &Entry, store: &mut Store) -> Result<(), Refused> {
+pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result<(), Refused> {
     let plan = planning(p, e.planning, e.version)?;
+    let gate = gate(p, plan, reach, store.database())?;
     let (fields, planned) = planned(e.planning, plan, e.version, store.database())?;
     let (measure, traits) = fields.split_last().ok_or("die Kennzahl fehlt".to_string())?;
     if traits.len() != e.key.len() {
@@ -213,6 +223,10 @@ pub fn enter(p: &Project, e: &Entry, store: &mut Store) -> Result<(), Refused> {
             }
             Some((_, Some(v))) => v,
         });
+    }
+    // Before anything is said about the value.
+    if !gate.admits(&key) {
+        return Err(Refused::Wrong("für diese Merkmale hast du keine Rechte".into()));
     }
     let current = planned.get(&Key(key.clone())).copied().unwrap_or(0);
     if number(e.seen, measure)? != current {

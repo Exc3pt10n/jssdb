@@ -1,7 +1,7 @@
 //! Whole projects, from a file nobody described to reports.
 
 use jssdb_persist::Store;
-use jssdb_platform::{Entry, Project, Refused, actual, enter, mask};
+use jssdb_platform::{Reach, Rights, Users, report, Entry, Project, Refused, actual, enter, mask};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -261,7 +261,7 @@ fn assistants_get_a_guide_whose_examples_work() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), guide);
 
     let f = Folder::new("guide_examples");
-    assert_eq!(write_examples(&guide, &f), 13);
+    assert_eq!(write_examples(&guide, &f), 14);
     f.write("p/daten/produkte.csv", "produkt,produktname,produktgruppe\nA,Apfel,Obst\nB,Brot,Backwaren\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -279,7 +279,7 @@ fn entries_become_differences() {
     f.ok(&["ausfuehren", "@p"]);
     let p = Project::read(&f.0.join("p")).unwrap().0;
     let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
-    let mut put = |key, seen, new| enter(&p, &entry(key, seen, new), &mut store);
+    let mut put = |key, seen, new| enter(&p, &entry(key, seen, new), &Reach::All, &mut store);
     put(["0010", "202701"], "", "1.200").unwrap();
     put(["0010", "202701"], "1.200", "900").unwrap();
     put(["0010", "202701"], "900", "900").unwrap();
@@ -291,7 +291,7 @@ fn entries_become_differences() {
     for (key, seen, new) in [(["0010", "x"], "", "1"), (["0010", "202701"], "900", "1,5"), (["0010", "202701"], "900", "viel")] {
         assert!(matches!(put(key, seen, new), Err(Refused::Wrong(_))), "{key:?} {new}");
     }
-    let m = mask(&p, "absatz_planung", "plan", &actual(&p, "absatz_planung", store.database()).unwrap(), store.database()).unwrap();
+    let m = mask(&p, "absatz_planung", "plan", &actual(&p, "absatz_planung", store.database()).unwrap(), &Reach::All, store.database()).unwrap();
     let cells: Vec<Vec<_>> = m.lines.iter().map(|l| l.1.iter().map(|c| (c.actual, c.plan)).collect()).collect();
     assert_eq!(m.across.iter().map(ToString::to_string).collect::<Vec<_>>(), ["202701", "202702", "202712"]);
     let none = (None, None);
@@ -327,7 +327,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let ours = format!("{host}Origin: http://{addr}\r\nX-JSSDB: 1\r\n");
     let mask = "/api/planung?name=absatz_planung&version=plan";
     assert!(ask("GET", "/", &host, "").contains("<html lang=\"de\">"));
-    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","versionen":["plan"]}"#));
+    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","versionen":["plan"],"uebernehmen":true}"#));
     let report = ask("GET", "/api/bericht?name=absatz_bericht", &host, "");
     assert!(report.contains(r#""110""#), "{report}");
     assert!(ask("POST", "/api/uebernehmen", &ours, "name=absatz_planung&version=plan").contains("200 OK"));
@@ -554,7 +554,7 @@ Summe                                  149  210
     f.ok(&["ausfuehren", "@p"]);
     let p = Project::read(&f.0.join("p")).unwrap().0;
     let store = Store::open(f.0.join("p/datenbank")).unwrap();
-    let m = mask(&p, "g", "plan", &actual(&p, "g", store.database()).unwrap(), store.database()).unwrap();
+    let m = mask(&p, "g", "plan", &actual(&p, "g", store.database()).unwrap(), &Reach::All, store.database()).unwrap();
     assert_eq!(m.lines.iter().map(|l| l.2.actual).collect::<Vec<_>>(), [Some(356), Some(3)]);
     drop(store);
 
@@ -623,4 +623,190 @@ fn runs_are_written_down_and_start_by_themselves() {
     }
     let app = ask("/api/app");
     assert!(app.contains("in Ordnung") && !app.contains("\"naechster\":null"), "{app}");
+}
+
+/// Two regions, two product groups, and roles that are limited in different ways.
+fn with_roles() -> Folder {
+    let f = Folder::new("roles");
+    f.write("p/daten/a.csv", "produkt,region,monat,menge\nA,Nord,1,1\nA,West,1,10\nB,Nord,1,100\nB,West,2,1000\nC,Nord,1,10000\n");
+    f.write("p/daten/p.csv", "produkt,gruppe\nA,Obst\nB,Brot\n");
+    for (n, ty, more) in [("produkt", "text", "stammdaten: produkte\n"), ("region", "text", ""), ("gruppe", "text", ""), ("monat", "ganzzahl", "")] {
+        f.write(&format!("p/merkmale/{n}.yaml"), format!("merkmal: {n}\ntyp: {ty}\n{more}"));
+    }
+    f.write("p/tabellen/a_roh.yaml", "tabelle: a_roh\nart: rohdaten\ndatei: daten/a.csv\nfelder: {produkt: text, region: text, monat: ganzzahl, menge: ganzzahl}\n");
+    f.write("p/tabellen/p_roh.yaml", "tabelle: p_roh\nart: rohdaten\ndatei: daten/p.csv\nfelder: {produkt: text, gruppe: text}\n");
+    f.write("p/tabellen/a.yaml", "tabelle: a\nart: bestand\nschluessel: [produkt, region, monat]\nkennzahlen: {menge: ganzzahl}\naus: umrechnungen/a.sql\n");
+    f.write("p/tabellen/produkte.yaml", "tabelle: produkte\nart: bestand\nschluessel: [produkt]\nfelder: [gruppe]\naus: umrechnungen/produkte.sql\n");
+    f.write("p/umrechnungen/a.sql", "SELECT produkt, region, monat, menge FROM a_roh");
+    f.write("p/umrechnungen/produkte.sql", "SELECT produkt, gruppe FROM p_roh");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [a]\n");
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [monat]\nkennzahlen: [menge]\n");
+    f.write("p/berichte/geheim.yaml", "bericht: geheim\nsicht: s\nzeilen: [region]\nkennzahlen: [menge]\n");
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [produkt, monat]\nkennzahl: menge\nversionen: [plan]\n");
+    f.write("p/rollen/nord.yaml", "rolle: nord\nberichte: [summe]\nwerte: {region: [Nord]}\n");
+    f.write("p/rollen/obst.yaml", "rolle: obst\nberichte: [summe]\nplanungen: alle\nwerte: {gruppe: [Obst]}\n");
+    f.write("p/rollen/lader.yaml", "rolle: lader\nladen: ja\n");
+    f
+}
+
+#[test]
+fn roles_limit_the_rows_behind_every_sum() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let sums = |roles: &[&str], db: &jssdb_storage::Database| {
+        let roles: Vec<String> = roles.iter().map(|r| r.to_string()).collect();
+        let reach = Rights::of(&p, &roles).report(&p, "summe");
+        report(&p, "summe", &reach, db).unwrap().to_text().split_whitespace().skip(2).collect::<Vec<_>>().join(" ")
+    };
+    let db = store.database();
+    assert_eq!(sums(&["alles"], db), "1 10.111 2 1.000");
+    assert_eq!(sums(&["nord"], db), "1 10.101");
+    assert_eq!(sums(&["obst"], db), "1 11");
+    assert_eq!(sums(&["nord", "obst"], db), "1 10.111");
+    assert_eq!(sums(&["lader", "gibt_es_nicht"], db), "");
+    let rights = Rights::of(&p, &["nord".into()]);
+    assert_eq!((rights.report(&p, "geheim"), rights.planning(&p, "plan"), rights.load()), (Reach::Nothing, Reach::Nothing, false));
+
+    // In a planning, C has no group, so only those who see everything may see it.
+    let reach = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    let entry = |key: &'static str, seen, new| Entry {
+        planning: "plan", version: "plan", key: vec![Some(key.into()), Some("1".into())], seen, new, user: "x",
+    };
+    enter(&p, &entry("B", "", "7"), &Reach::All, &mut store).unwrap();
+    enter(&p, &entry("A", "", "5"), &reach, &mut store).unwrap();
+    for key in ["B", "C", "neu"] {
+        // Neither changed nor told what is there.
+        let e = enter(&p, &entry(key, "", "9"), &reach, &mut store).unwrap_err();
+        assert_eq!(e, Refused::Wrong("für diese Merkmale hast du keine Rechte".into()));
+    }
+    let m = mask(&p, "plan", "plan", &actual(&p, "plan", store.database()).unwrap(), &reach, store.database()).unwrap();
+    assert_eq!((m.lines.len(), m.across.len(), m.totals.1.actual, m.totals.1.plan), (1, 1, Some(11), Some(5)));
+}
+
+#[test]
+fn roles_that_leave_something_open_are_refused() {
+    let f = with_roles();
+    f.ok(&["pruefen", "@p"]);
+    let cases = [
+        ("planungen: [plan]\nwerte: {region: [Nord]}", "'werte' beschränkt 'region', aber die Planung 'plan'"),
+        ("berichte: [summe]\nwerte: {}", "'werte' muss Merkmale"),
+        ("berichte: [summe]\nwerte: {region: []}", "'region' fehlt oder ist leer"),
+        ("berichte: [summe]\nwerte: {regio: [Nord]}", "das Merkmal 'regio' gibt es nicht, meinst du 'region'?"),
+        ("berichte: [summe]\nwerte: {monat: [Januar]}", "'Januar' ist kein Wert vom Typ ganzzahl"),
+        ("berichte: [sume]", "den Bericht 'sume' gibt es nicht, meinst du 'summe'?"),
+        ("bericht: [summe]", "unbekannte Angabe 'bericht'"),
+    ];
+    for (text, want) in cases {
+        f.write("p/rollen/x.yaml", format!("rolle: x\n{text}\n"));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(want) && e.contains("rollen/x.yaml:"), "{text}: {e}");
+    }
+    fs::remove_file(f.0.join("p/rollen/x.yaml")).unwrap();
+    f.write("p/rollen/alles.yaml", "rolle: alles\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("gibt es immer"));
+}
+
+#[test]
+fn values_of_roles_are_only_values() {
+    let f = with_roles();
+    f.write("p/rollen/nord.yaml", "rolle: nord\nberichte: [summe]\nwerte: {region: [\"x' OR '1' = '1\"], monat: [1]}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let reach = Rights::of(&p, &["nord".into()]).report(&p, "summe");
+    assert!(report(&p, "summe", &reach, store.database()).unwrap().lines.is_empty());
+}
+
+#[test]
+fn users_sign_in_and_get_what_their_roles_allow() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    assert!(f.ok(&["nutzer", "@p"]).contains("keine Nutzer"));
+    assert!(f.app(&["nutzer", "@p", "anna"]).unwrap_err().contains("fehlt --rollen"));
+    assert!(f.app(&["nutzer", "@p", "anna", "--rollen", "nort"]).unwrap_err().contains("lader, nord, obst, alles"));
+    let password = |out: String| out.lines().find_map(|l| l.strip_prefix("Passwort: ")).unwrap().to_string();
+    let anna = password(f.ok(&["nutzer", "@p", "Anna", "--rollen", "nord, obst"]));
+    let chef = password(f.ok(&["nutzer", "@p", "chef", "--rollen", "alles"]));
+    assert_eq!(f.ok(&["nutzer", "@p"]), "anna: nord, obst\nchef: alles\n");
+    let file = f.read("p/zugang/nutzer.yaml");
+    assert!(file.contains("$argon2id$") && !file.contains(&anna));
+    assert_eq!(f.read("p/zugang/.gitignore"), "*\n");
+
+    let root = f.0.join("p");
+    let store = Store::open(root.join("datenbank")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let project = Project::read(&root).unwrap().0;
+    std::thread::spawn(move || jssdb_platform::serve(&listener, project, store));
+    let ask = |method: &str, path: &str, cookie: &str, body: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let head = format!("Host: {addr}\r\nX-JSSDB: 1\r\nCookie: a=b; {cookie}\r\nContent-Length: {}", body.len());
+        write!(s, "{method} {path} HTTP/1.1\r\n{head}\r\n\r\n{body}").unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        (answer[9..12].to_string(), answer)
+    };
+    let enter = |name: &str, password: &str| {
+        let (status, answer) = ask("POST", "/api/anmelden", "", &format!("name={name}&passwort={password}"));
+        let cookie = answer.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap_or("").to_string();
+        assert_eq!(status == "200", cookie.ends_with("; Path=/; HttpOnly; SameSite=Strict"), "{answer}");
+        cookie.split(';').next().unwrap().to_string()
+    };
+
+    // Without a session there is nothing but the page itself.
+    assert_eq!(ask("GET", "/", "", "").0, "200");
+    let all = [("GET", "/api/app"), ("GET", "/api/bericht?name=summe"), ("GET", "/api/planung?name=plan&version=plan"), ("POST", "/api/planung"),
+        ("POST", "/api/uebernehmen"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/anderes")];
+    let nobody = format!("jssdb_{}=", addr.port());
+    for (method, path) in all {
+        for cookie in ["", &nobody, &format!("{nobody}{}", "0".repeat(64))] {
+            assert_eq!(ask(method, path, cookie, "").0, "401", "{path}");
+        }
+    }
+    assert_eq!(enter("anna", "falsch"), "");
+    assert_eq!(enter("anna", &chef), "");
+
+    let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
+    let app = ask("GET", "/api/app", &a, "").1;
+    assert!(app.contains("\"nutzer\":\"anna\",\"laden\":false") && app.contains("\"berichte\":[\"summe\"]") && app.contains("\"uebernehmen\":false"), "{app}");
+    assert!(ask("GET", "/api/app", &c, "").1.contains("geheim"));
+    assert!(ask("GET", "/api/bericht?name=summe", &a, "").1.contains("10.111"));
+    assert!(ask("GET", "/api/bericht?name=summe", &c, "").1.contains("1.000"));
+    let (hidden, missing) = (ask("GET", "/api/bericht?name=geheim", &a, ""), ask("GET", "/api/bericht?name=fehlt0", &a, ""));
+    assert_eq!((hidden.0.as_str(), hidden.1.replace("geheim", "fehlt0")), ("403", missing.1));
+    assert_eq!(ask("POST", "/api/uebernehmen", &a, "name=plan&version=plan").0, "403");
+    assert_eq!(ask("POST", "/api/ausfuehren", &a, "").0, "403");
+    let mine = ask("GET", "/api/planung?name=plan&version=plan", &a, "").1;
+    assert!(mine.contains("\"A\"") && !mine.contains("\"B\"") && !mine.contains("\"C\""), "{mine}");
+    let entry = |product: &str| format!("name=plan&version=plan&merkmal={product}&merkmal=1&gesehen=&neu=3");
+    assert_eq!((ask("POST", "/api/planung", &a, &entry("A")).0, ask("POST", "/api/planung", &a, &entry("B")).0), ("200".into(), "400".into()));
+
+    // A new password ends the other sessions, and only the right old one lets it change.
+    let other = enter("anna", &anna);
+    assert_eq!(ask("POST", "/api/passwort", &a, "alt=falsch&neu=ein+neues+Passwort").0, "400");
+    assert_eq!(ask("POST", "/api/passwort", &a, &format!("alt={anna}&neu=kurz")).0, "400");
+    assert_eq!(ask("POST", "/api/passwort", &a, &format!("alt={anna}&neu=ein+neues+Passwort")).0, "200");
+    assert_eq!((ask("GET", "/api/app", &a, "").0, ask("GET", "/api/app", &other, "").0), ("200".into(), "401".into()));
+    assert_eq!(enter("anna", &anna), "");
+    assert_ne!(enter("anna", "ein+neues+Passwort"), "");
+
+    // Changes from the command line hold at once.
+    f.ok(&["nutzer", "@p", "anna", "--rollen", "lader"]);
+    assert_eq!((ask("GET", "/api/bericht?name=summe", &a, "").0, ask("POST", "/api/ausfuehren", &a, "").0), ("403".into(), "200".into()));
+    f.ok(&["nutzer", "@p", "anna", "--loeschen"]);
+    assert_eq!(ask("GET", "/api/app", &a, "").0, "401");
+    assert_eq!(ask("POST", "/api/abmelden", &c, "").0, "200");
+    assert_eq!(ask("GET", "/api/app", &c, "").0, "401");
+    // Neither a broken file nor none opens the door again.
+    let c = enter("chef", &chef);
+    let file = f.read("p/zugang/nutzer.yaml");
+    f.write("p/zugang/nutzer.yaml", "nutzer: {chef");
+    assert_eq!(ask("GET", "/api/app", &c, "").0, "500");
+    fs::remove_file(f.0.join("p/zugang/nutzer.yaml")).unwrap();
+    assert_eq!(ask("GET", "/api/app", "", "").0, "401");
+    f.write("p/zugang/nutzer.yaml", file);
+    assert_eq!(ask("GET", "/api/app", &c, "").0, "200");
+    assert!(Users::of(&f.0.join("p")).read().unwrap().is_some_and(|u| u.len() == 1));
 }

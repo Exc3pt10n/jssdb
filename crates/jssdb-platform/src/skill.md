@@ -161,11 +161,26 @@ versionen: [plan, forecast]
 
 **Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. Er wirkt nur, solange `jssdb app starten .` läuft.
 
+**Rolle** (freiwillig): was jemand sehen und tun darf. Was keine Rolle erlaubt, ist verboten. Die Rolle `alles` gibt es immer.
+
+```yaml
+# rollen/vertrieb.yaml
+rolle: vertrieb
+berichte: [absatz_bericht]   # oder alle
+planungen: [absatzplanung]   # oder alle
+werte:                       # freiwillig: nur Zeilen mit diesen Werten
+  produktgruppe: [Obst]
+laden: nein                  # ja: darf Daten laden
+```
+
+Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vertrieb`. Der Befehl zeigt ein Passwort, das nicht in den Chat gehört. Lies nie den Ordner `zugang/`.
+
 Gelten Stammdaten nur für eine Zeit, ist der Schlüssel `[produkt, gueltig_ab]` mit `gueltig_ab` als Merkmal vom Typ `datum`. Berichte nehmen den Stand von heute oder den von `stichtag: 2027-01-31`.
 
 ## Vorsicht
 
 - Eine Spalte aus Rohdaten zu entfernen oder ihren Typ zu ändern, wird abgelehnt, solange alte Lieferungen nur noch in der Datenbank stehen. Lösche dafür nie die Datenbank, sondern frag den Nutzer.
 - Ein anderer Schlüssel oder eine andere Umrechnung berechnet die Tabelle aus allen Lieferungen neu. Sag das vorher.
+- Eine Rolle zu erweitern oder ihre `werte` zu entfernen, zeigt Menschen mehr Daten. Frag vorher.
 - Planwerte stehen nur in der Datenbank. Eine Planung umzubenennen oder ihre Merkmale zu ändern, betrifft eingegebene Werte. Frag vorher.
 - Zeig einem Cloud-Modell keine echten Daten, wenn der Nutzer das nicht erlaubt hat.

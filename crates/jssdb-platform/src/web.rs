@@ -3,9 +3,11 @@
 use crate::http::{self, Request, Response, list, text};
 use crate::model::{Project, Trait};
 use crate::planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, enter, mask};
+use crate::access::{EVERYTHING, Reach, Rights};
 use crate::build::compute;
 use crate::runs::{Run, last, next_due, now, show_time, user};
 use crate::report::{Pivot, report, show_measure, show_with, today};
+use crate::users::{Sessions, User, Users};
 use jssdb_persist::Store;
 use jiff::tz::TimeZone;
 use jssdb_storage::Database;
@@ -30,21 +32,30 @@ struct App {
 struct Web {
     app: Mutex<App>,
     addr: SocketAddr,
+    /// The user of the operating system, for runs of the schedule and while nobody signs in.
     user: String,
+    users: Users,
+    sessions: Sessions,
+    /// There were users at the start. If their file disappears, nobody may do anything.
+    closed: bool,
     connections: AtomicUsize,
     /// Held during a run, so that there is one at a time.
     running: Mutex<()>,
 }
 
 /// Answer until the program ends. The listener must be bound to the loopback interface, because
-/// everybody who reaches it may read and plan.
+/// passwords would cross a network unencrypted, and without users everybody may read and plan.
 pub fn serve(listener: &TcpListener, project: Project, store: Store) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     if !addr.ip().is_loopback() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "nur auf dem eigenen Rechner erlaubt"));
     }
     let app = Mutex::new(App { project, store, actuals: HashMap::new() });
-    let web = Arc::new(Web { app, addr, user: user(), connections: AtomicUsize::new(0), running: Mutex::new(()) });
+    let invalid = |e: String| std::io::Error::other(e);
+    let users = Users::of(&app.lock().unwrap_or_else(PoisonError::into_inner).project.root);
+    let closed = users.read().map_err(invalid)?.is_some();
+    let sessions = Sessions::new().map_err(invalid)?;
+    let web = Arc::new(Web { app, addr, user: user(), users, sessions, closed, connections: AtomicUsize::new(0), running: Mutex::new(()) });
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
     for stream in listener.incoming() {
@@ -79,20 +90,57 @@ fn wrong(message: String) -> Failure {
     ("400 Bad Request", message)
 }
 
+fn forbidden(message: &str) -> Failure {
+    ("403 Forbidden", message.into())
+}
+
+/// The same whether it does not exist or may not be seen.
+fn hidden(what: &str, name: &str) -> Failure {
+    forbidden(&format!("{what} '{name}' gibt es nicht, oder du hast keine Rechte dafür"))
+}
+
+/// Who sent a request.
+struct Person {
+    name: String,
+    roles: Vec<String>,
+    /// Empty while nobody signs in.
+    token: String,
+}
+
 impl Web {
     fn app(&self) -> MutexGuard<'_, App> {
         self.app.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn mask(&self, name: &str, version: &str) -> Result<String, Failure> {
+    fn cookie(&self) -> String {
+        // Cookies do not tell ports apart.
+        format!("jssdb_{}", self.addr.port())
+    }
+
+    fn person(&self, r: &Request) -> Result<Person, Failure> {
+        let users = self.users.read().map_err(|e| ("500 Internal Server Error", e))?;
+        let users = match users {
+            None if !self.closed => {
+                return Ok(Person { name: self.user.clone(), roles: vec![EVERYTHING.into()], token: String::new() });
+            }
+            users => users.unwrap_or_default(),
+        };
+        let token = r.cookie(&self.cookie()).unwrap_or("");
+        let (name, User { roles, .. }) =
+            self.sessions.who(&users, token).ok_or(("401 Unauthorized", "bitte melde dich an".to_string()))?;
+        Ok(Person { name, roles, token: token.into() })
+    }
+
+    fn mask(&self, name: &str, version: &str, person: &Person) -> Result<String, Failure> {
         let mut app = self.app();
+        let reach = planning_reach(&app.project, name, person)?;
         if app.actuals.get(name).is_none_or(|a| a.day != today()) {
             let new = actual(&app.project, name, app.store.database()).map_err(wrong)?;
             app.actuals.insert(name.into(), Arc::new(new));
         }
         let (p, db, actual) = (app.project.clone(), app.store.database().clone(), app.actuals[name].clone());
         drop(app);
-        Ok(mask_json(&p, &mask(&p, name, version, &actual, &db).map_err(wrong)?))
+        Ok(mask_json(&p, &mask(&p, name, version, &actual, &reach, &db).map_err(wrong)?))
     }
 
     /// Runs that were due while the platform was not running start right away.
@@ -110,16 +158,16 @@ impl Web {
             // Errors are in the log and on the page.
             if due.is_some_and(|d| d <= now()) {
                 tried = now();
-                let _ = self.run("Zeitplan");
+                let _ = self.run("Zeitplan", &self.user);
             }
             std::thread::sleep(TICK);
         }
     }
 
     /// Read the model again and load. People go on working meanwhile, except while it is stored.
-    fn run(&self, reason: &str) -> Result<Vec<String>, String> {
+    fn run(&self, reason: &str, user: &str) -> Result<Vec<String>, String> {
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        let run = Run { begin: now(), reason, user: &self.user };
+        let run = Run { begin: now(), reason, user };
         let root = self.app().project.root.clone();
         let done = (|| {
             let project = crate::command::read(&root)?;
@@ -142,11 +190,13 @@ impl Web {
     fn converse(&self, stream: &TcpStream) {
         // Whoever sends something else gets no answer, and errors here are theirs.
         let Ok(request) = http::read(stream) else { return };
-        let (status, kind, body) = match self.answer(&request) {
-            Ok((kind, body)) => ("200 OK", kind, body),
-            Err((status, message)) => (status, "application/json", format!("{{\"fehler\":{}}}", text(&message))),
+        let response = match self.answer(&request) {
+            Ok(response) => response,
+            Err((status, message)) => {
+                Response { status, kind: "application/json", body: format!("{{\"fehler\":{}}}", text(&message)), cookie: None }
+            }
         };
-        let _ = http::write(stream, &Response { status, kind, body });
+        let _ = http::write(stream, &response);
     }
 
     /// Whether this server's own page sent the request. Another page can make the browser send
@@ -159,10 +209,35 @@ impl Web {
         host && origin && (r.method == "GET" || r.header("x-jssdb") == Some("1"))
     }
 
-    fn answer(&self, r: &Request) -> Result<(&'static str, String), Failure> {
+    fn answer(&self, r: &Request) -> Result<Response, Failure> {
         if !self.is_ours(r) {
-            return Err(("403 Forbidden", "diese Anfrage kommt nicht von der eigenen Seite".into()));
+            return Err(forbidden("diese Anfrage kommt nicht von der eigenen Seite"));
         }
+        let value = |name: &str| r.value(name).ok_or(wrong(format!("die Angabe '{name}' fehlt")));
+        let mut cookie = None;
+        let (kind, body) = match (r.method.as_str(), r.path.as_str()) {
+            // Without these nobody could sign in. They say nothing about the project.
+            ("GET", "/") => ("text/html", include_str!("web/index.html").into()),
+            ("GET", "/app.js") => ("text/javascript", include_str!("web/app.js").into()),
+            ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
+            ("POST", "/api/anmelden") => {
+                let users = self.users.read().map_err(wrong)?.unwrap_or_default();
+                let token = self.sessions.enter(&users, value("name")?, value("passwort")?).map_err(wrong)?;
+                cookie = Some((self.cookie(), token));
+                ("application/json", "{}".into())
+            }
+            ("POST", "/api/abmelden") => {
+                self.sessions.leave(r.cookie(&self.cookie()).unwrap_or(""));
+                cookie = Some((self.cookie(), String::new()));
+                ("application/json", "{}".into())
+            }
+            _ => self.answer_person(r, &self.person(r)?)?,
+        };
+        Ok(Response { status: "200 OK", kind, body, cookie })
+    }
+
+    /// Every request here must check the rights of `person`.
+    fn answer_person(&self, r: &Request, person: &Person) -> Result<(&'static str, String), Failure> {
         let value = |name: &str| r.value(name).ok_or(wrong(format!("die Angabe '{name}' fehlt")));
         const JSON: &str = "application/json";
         let snapshot = || {
@@ -170,18 +245,20 @@ impl Web {
             (app.project.clone(), app.store.database().clone())
         };
         Ok(match (r.method.as_str(), r.path.as_str()) {
-            ("GET", "/") => ("text/html", include_str!("web/index.html").into()),
-            ("GET", "/app.js") => ("text/javascript", include_str!("web/app.js").into()),
-            ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
             ("GET", "/api/app") => (JSON, {
                 let app = self.app();
-                overview(&app.project, app.store.database())
+                overview(&app.project, person, app.store.database())
             }),
             ("GET", "/api/bericht") => {
                 let (p, db) = snapshot();
-                (JSON, report_json(&p, &report(&p, value("name")?, &db).map_err(wrong)?))
+                let name = value("name")?;
+                let reach = Rights::of(&p, &person.roles).report(&p, name);
+                if reach == Reach::Nothing || !p.reports.contains_key(name) {
+                    return Err(hidden("den Bericht", name));
+                }
+                (JSON, report_json(&p, &report(&p, name, &reach, &db).map_err(wrong)?))
             }
-            ("GET", "/api/planung") => (JSON, self.mask(value("name")?, value("version")?)?),
+            ("GET", "/api/planung") => (JSON, self.mask(value("name")?, value("version")?, person)?),
             ("POST", "/api/planung") => {
                 let key = r.values.iter().filter_map(|(n, v)| match n.as_str() {
                     "merkmal" => Some(Some(v.clone())),
@@ -194,47 +271,80 @@ impl Web {
                     key: key.collect(),
                     seen: value("gesehen")?,
                     new: value("neu")?,
-                    user: &self.user,
+                    user: &person.name,
                 };
                 let mut app = self.app();
                 let App { project, store, .. } = &mut *app;
-                enter(project, &e, store).map_err(|e| match e {
+                let reach = planning_reach(project, e.planning, person)?;
+                enter(project, &e, &reach, store).map_err(|e| match e {
                     Refused::Changed(m) => ("409 Conflict", m),
                     Refused::Wrong(m) => wrong(m),
                 })?;
                 drop(app);
-                (JSON, self.mask(e.planning, e.version)?)
+                (JSON, self.mask(e.planning, e.version, person)?)
             }
             ("POST", "/api/uebernehmen") => {
                 let mut app = self.app();
                 let App { project, store, .. } = &mut *app;
-                copy_actual(project, value("name")?, value("version")?, &self.user, store).map_err(wrong)?;
+                // Whoever sees only a part cannot know whether the version is empty.
+                if planning_reach(project, value("name")?, person)? != Reach::All {
+                    return Err(forbidden("die Ist-Werte kann nur übernehmen, wer alle Werte der Planung sieht"));
+                }
+                copy_actual(project, value("name")?, value("version")?, &person.name, store).map_err(wrong)?;
                 (JSON, "{}".into())
             }
             ("POST", "/api/ausfuehren") => {
-                let warnings = self.run("Seite").map_err(wrong)?;
+                if !Rights::of(&self.app().project, &person.roles).load() {
+                    return Err(forbidden("du hast keine Rechte, Daten zu laden"));
+                }
+                let warnings = self.run("Seite", &person.name).map_err(wrong)?;
                 (JSON, format!("{{\"hinweise\":{}}}", list(warnings.iter().map(|w| text(w)))))
+            }
+            ("POST", "/api/passwort") => {
+                if person.token.is_empty() {
+                    return Err(wrong("es gibt keine Nutzer".into()));
+                }
+                self.sessions.change_password(&self.users, &person.token, &person.name, value("alt")?, value("neu")?).map_err(wrong)?;
+                (JSON, "{}".into())
             }
             _ => return Err(("404 Not Found", "das gibt es hier nicht".into())),
         })
     }
 }
 
-fn overview(p: &Project, db: &Database) -> String {
+fn planning_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Failure> {
+    let reach = Rights::of(p, &person.roles).planning(p, name);
+    if reach == Reach::Nothing || !p.plannings.contains_key(name) {
+        return Err(hidden("die Planung", name));
+    }
+    Ok(reach)
+}
+
+/// What the page needs to show what this person may see.
+fn overview(p: &Project, person: &Person, db: &Database) -> String {
+    let rights = Rights::of(p, &person.roles);
     let last = last(db);
     let zone = TimeZone::system();
     let next = p.schedule.as_ref().and_then(|s| next_due(s, last.as_ref().map_or_else(now, |l| l.0), &zone));
-    let last = last.map_or("null".into(), |(t, result, message)| list([text(&show_time(t)), text(&result), text(&message)]));
+    let last = last.map_or("null".into(), |(t, result, message)| {
+        // The message can contain values.
+        list([text(&show_time(t)), text(&result), text(if rights.load() { &message } else { "" })])
+    });
     let next = next.map_or("null".into(), |t| text(&show_time(t)));
     let root = p.root.canonicalize().unwrap_or_else(|_| p.root.clone());
     let name = root.file_name().map_or("JSSDB".into(), |n| n.to_string_lossy());
     let planning = |(n, plan): (&String, &crate::model::Planning)| {
         let versions = list(plan.versions.iter().map(|(v, _)| text(v)));
-        format!("{{\"name\":{},\"versionen\":{versions}}}", text(n))
+        let all = rights.planning(p, n) == Reach::All;
+        format!("{{\"name\":{},\"versionen\":{versions},\"uebernehmen\":{all}}}", text(n))
     };
     format!(
-        "{{\"name\":{},\"letzter\":{last},\"naechster\":{next},\"berichte\":{},\"planungen\":{}}}",
-        text(&name), list(p.reports.keys().map(|n| text(n))), list(p.plannings.iter().map(planning)))
+        "{{\"name\":{},\"nutzer\":{},\"laden\":{},\"letzter\":{last},\"naechster\":{next},\"berichte\":{},\"planungen\":{}}}",
+        text(&name),
+        if person.token.is_empty() { "null".into() } else { text(&person.name) },
+        rights.load(),
+        list(p.reports.keys().filter(|n| rights.report(p, n) != Reach::Nothing).map(|n| text(n))),
+        list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)))
 }
 
 fn label(p: &Project, f: &Field) -> String {

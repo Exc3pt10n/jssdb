@@ -20,6 +20,10 @@ impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        let pairs = self.header("cookie")?.split(';').filter_map(|p| p.trim().split_once('='));
+        pairs.filter(|(n, _)| *n == name).map(|(_, v)| v).next()
+    }
     pub fn value(&self, name: &str) -> Option<&str> {
         self.values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
@@ -29,6 +33,8 @@ pub struct Response {
     pub status: &'static str,
     pub kind: &'static str,
     pub body: String,
+    /// Name and value of a cookie to keep, or an empty value to forget it.
+    pub cookie: Option<(String, String)>,
 }
 
 fn bad(why: &str) -> io::Error {
@@ -99,11 +105,16 @@ pub fn read(stream: &TcpStream) -> io::Result<Request> {
 
 pub fn write(mut stream: &TcpStream, r: &Response) -> io::Result<()> {
     // Pages run only what this server sends, and no other page can frame them.
+    // Scripts cannot read the cookie, and requests from other pages do not carry it.
+    let cookie = r.cookie.as_ref().map_or(String::new(), |(n, v)| {
+        let end = if v.is_empty() { "; Max-Age=0" } else { "" };
+        format!("Set-Cookie: {n}={v}; Path=/; HttpOnly; SameSite=Strict{end}\r\n")
+    });
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
-         form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n\r\n",
+         form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n{cookie}\r\n",
         r.status, r.kind, r.body.len()
     );
     stream.write_all(&[head.as_bytes(), r.body.as_bytes()].concat())?;
