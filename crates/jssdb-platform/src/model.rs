@@ -122,8 +122,22 @@ pub struct Table {
     pub key: Vec<(String, usize)>,
     /// More `Merkmale` that depend on the key.
     pub attributes: Vec<(String, usize)>,
+    /// `Rohdaten`: rows with wrong values are set aside instead of stopping the run.
+    pub sort_out: bool,
+    /// What must hold for each row.
+    pub rules: Vec<Rule>,
     /// The file with the query that fills the table, and the query.
     pub sql: (String, String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rule {
+    pub name: String,
+    /// An SQL condition on the columns of the table. Rows for which it is false break the rule.
+    pub condition: String,
+    /// Report broken rows and go on, instead of stopping the run.
+    pub warn: bool,
+    pub line: usize,
 }
 
 /// `Sicht`: tables one below the other. Stores nothing.
@@ -337,6 +351,33 @@ impl Reader<'_> {
         }
         fields
     }
+
+    /// `name: bedingung` or `name: {bedingung: ..., bei_verstoss: ...}`.
+    fn rules(&mut self) -> Vec<Rule> {
+        let Some(node) = self.get("regeln") else { return Vec::new() };
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, "'regeln' muss Namen mit Bedingungen enthalten, etwa menge_positiv: menge >= 0");
+            return Vec::new();
+        };
+        let mut rules = Vec::new();
+        for (name, node) in entries {
+            let line = node.line;
+            if !is_name(&name) {
+                self.problem(line, name_rule(&name));
+            }
+            let entries = match node.value {
+                Value::Map(m) => m,
+                value => vec![("bedingung".to_string(), Node { line, value })],
+            };
+            let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+            inner.only(&["bedingung", "bei_verstoss"]);
+            let warn = inner.one_of("bei_verstoss", &[("abbrechen", false), ("warnen", true)]).unwrap_or(false);
+            if let Some((condition, line)) = inner.required("bedingung") {
+                rules.push(Rule { name, condition, warn, line });
+            }
+        }
+        rules
+    }
 }
 
 fn name_rule(name: &str) -> String {
@@ -415,10 +456,12 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         fields: Vec::new(),
         key: Vec::new(),
         attributes: Vec::new(),
+        sort_out: false,
+        rules: Vec::new(),
         sql: Default::default(),
     };
     if kind == Kind::Raw {
-        r.only(&["tabelle", "art", "datei", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder"]);
+        r.only(&["tabelle", "art", "datei", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen"]);
         if let Some((s, line)) = r.text("trennzeichen") {
             match s.chars().collect::<Vec<_>>()[..] {
                 [c] if c.is_ascii() && !matches!(c, '"' | '\n' | '\r') => t.format.separator = c,
@@ -431,6 +474,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         let dates = crate::csv::DateFormat::ALL.map(|d| (d.name(), d));
         t.format.date = r.one_of("datumsformat", &dates).unwrap_or(t.format.date);
         t.format.latin = r.one_of("zeichensatz", &[("utf-8", false), ("windows-1252", true)]).unwrap_or(false);
+        t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)]).unwrap_or(false);
         t.fields = r.fields("felder", &["typ", "spalte"]);
         for f in &t.fields {
             if [crate::build::DELIVERY, crate::build::CHECKSUM].contains(&f.name.as_str()) {
@@ -442,7 +486,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         return Some(t);
     }
     if kind == Kind::State {
-        r.only(&["tabelle", "art", "schluessel", "felder", "kennzahlen", "aus"]);
+        r.only(&["tabelle", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus"]);
         t.key = r.required_list("schluessel");
         t.attributes = r.list("felder");
         // Master data often has none.
@@ -450,10 +494,11 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
             t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit"]);
         }
     } else {
-        r.only(&["tabelle", "art", "merkmale", "kennzahlen", "aus"]);
+        r.only(&["tabelle", "art", "merkmale", "kennzahlen", "regeln", "aus"]);
         t.key = r.required_list("merkmale");
         t.fields = r.fields("kennzahlen", &["typ", "einheit"]);
     }
+    t.rules = r.rules();
     for f in &t.fields {
         if !f.ty.is_number() {
             r.problem(f.line, format!("die Kennzahl '{}' muss eine Zahl sein, nicht {}", f.name, f.ty.name()));

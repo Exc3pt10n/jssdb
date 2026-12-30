@@ -149,6 +149,9 @@ fn show(changes: &[Change], out: &mut dyn Write) -> Done {
     for c in changes {
         let before = c.before.map_or("neu".into(), |b| format!("vorher {b}"));
         say(out, &format!("{}: {} Zeilen ({before}), {}", c.table, c.after, c.note))?;
+        for w in &c.warnings {
+            say(out, &format!("  Achtung: {w}"))?;
+        }
     }
     Ok(())
 }

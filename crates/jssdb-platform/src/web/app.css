@@ -25,8 +25,8 @@ main h2 { font-size: 21px; margin: 0; overflow-wrap: anywhere; }
 #hinweis { margin: 4px 0 12px; color: var(--leise); }
 #aktionen { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
 #aktionen form { display: flex; gap: 6px; }
-#meldung { min-height: 1.5em; margin: 10px 0; }
-#meldung.fehler { color: var(--fehler); white-space: pre-wrap; }
+#meldung { min-height: 1.5em; margin: 10px 0; white-space: pre-wrap; }
+#meldung.fehler { color: var(--fehler); }
 button, select, #aktionen input { font: inherit; padding: 5px 10px; border: 1px solid var(--linie); border-radius: 6px;
   background: var(--flaeche); color: inherit; }
 #aktionen input { width: 9em; }

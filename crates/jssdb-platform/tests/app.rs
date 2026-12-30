@@ -401,3 +401,32 @@ fn a_run_stores_everything_or_nothing_and_only_what_is_new() {
     assert!(f.ok(&["ausfuehren", "@p"]).contains("absatz: 7 Zeilen (vorher 7), neu berechnet"));
     assert_eq!(f.query("SELECT menge FROM absatz WHERE produkt_nr = '0030'"), ["2"]);
 }
+
+#[test]
+fn wrong_lines_are_set_aside_and_rules_are_kept() {
+    let f = sales();
+    f.write("p/daten/absatz.csv", SALES.replace("1,60", "1,6O") + "zu;wenig\n");
+    f.change("p/tabellen/absatz_roh.yaml", "felder:", "falsche_zeilen: aussortieren\nfelder:");
+    f.change("p/tabellen/absatz.yaml", "aus:", "regeln:\n  region_da: region IS NOT NULL\n  menge_positiv: {bedingung: menge >= 0, bei_verstoss: warnen}\naus:");
+    let out = f.ok(&["ausfuehren", "@p"]);
+    assert!(out.contains("absatz_roh: 5 Zeilen (neu)") && out.contains("Achtung: 2 von 7 Zeilen aussortiert"), "{out}");
+    assert!(out.contains("Regel 'menge_positiv': 1 Zeilen verstoßen dagegen, zum Beispiel: buchungsdatum 2027-02-07, produkt_nr 0010"), "{out}");
+    let errors = "SELECT lieferung, zeile, spalte, wert, grund FROM plattform_fehler ORDER BY zeile";
+    assert_eq!(f.query(errors), ["1|7|Umsatz (€)|1,6O|ist kein Wert vom Typ dezimal(15,2)", "1|8|||2 Werte statt 6"]);
+    // A repaired file is another delivery, and the old errors stay with the old one.
+    f.write("p/daten/absatz.csv", SALES);
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query(errors).len(), 2);
+    assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["6"]);
+    // Reading a delivery again replaces its errors.
+    f.write("p/daten/absatz.csv", SALES.replace("1,60", "1,6O") + "zu;wenig\n");
+    f.ok(&["ausfuehren", "@p", "--neu"]);
+    assert_eq!(f.query(errors).len(), 2);
+
+    f.change("p/tabellen/absatz.yaml", ", bei_verstoss: warnen", "");
+    let e = f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert!(e.contains("tabellen/absatz.yaml:10: Regel 'menge_positiv'"), "{e}");
+    f.change("p/tabellen/absatz.yaml", "menge >= 0", "mege >= 0");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("tabellen/absatz.yaml:10: die Regel 'menge_positiv' geht nicht: SQL: "), "{e}");
+}

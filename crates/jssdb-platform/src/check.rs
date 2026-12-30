@@ -1,8 +1,8 @@
 //! Checks what the files of a project say about each other, without any data.
 
-use crate::build::{STATE, journal_schema, table_schema};
+use crate::build::{ERRORS, STATE, journal_schema, table_schema};
 use crate::database::{check_insert, describe, ident};
-use crate::model::{Journal, Kind, Problem, Project, Table, hint};
+use crate::model::{Journal, Kind, Problem, Project, Rule, Table, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use std::collections::{BTreeMap, BTreeSet};
@@ -142,6 +142,11 @@ impl Checker<'_> {
                 self.problem(file, 1, format!("die Umrechnung liefert '{c}' nicht, das die Tabelle '{name}' braucht"));
             }
         }
+        for r in &t.rules {
+            if db.table(name).is_some() && let Err(e) = describe(&broken_sql(name, r), &db) {
+                self.problem(format!("tabellen/{name}.yaml"), r.line, format!("die Regel '{}' geht nicht: SQL: {}", r.name, e.message));
+            }
+        }
         // Without its own table, a trait is missing, which was reported.
         if fits && db.table(name).is_some() && let Err(e) = check_insert(name, &found.columns, sql, &db) {
             self.sql_problem(file, &e);
@@ -171,8 +176,10 @@ impl Checker<'_> {
                 self.problem(&p.tables[n].sql.0, 1, format!("diese Tabellen lesen sich im Kreis: {}", names.join(", ")));
             }
         }
-        if let Some(t) = p.tables.get(STATE) {
-            self.problem(format!("tabellen/{STATE}.yaml"), t.line, format!("den Namen '{STATE}' braucht die Plattform selbst"));
+        for own in [STATE, ERRORS] {
+            if let Some(t) = p.tables.get(own) {
+                self.problem(format!("tabellen/{own}.yaml"), t.line, format!("den Namen '{own}' braucht die Plattform selbst"));
+            }
         }
         for (name, v) in &p.views {
             let file = format!("sichten/{name}.yaml");
@@ -235,6 +242,12 @@ impl Checker<'_> {
 pub fn columns(t: &Table) -> Vec<String> {
     let traits = t.key.iter().chain(&t.attributes).map(|(n, _)| n.clone());
     traits.chain(t.fields.iter().map(|f| f.name.clone())).collect()
+}
+
+/// SQL with the rows of a table that break a rule.
+pub fn broken_sql(table: &str, r: &Rule) -> String {
+    // The condition may end in a comment.
+    format!("SELECT * FROM {} WHERE NOT ({}\n)", ident(table), r.condition)
 }
 
 /// SQL with the rows of a view, in parentheses. Columns that a table lacks are NULL.

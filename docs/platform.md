@@ -51,6 +51,7 @@ trennzeichen: ";"            # default ","
 dezimalzeichen: ","          # default "."
 datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT; also TT/MM/JJJJ, MM/TT/JJJJ
 zeichensatz: windows-1252    # default utf-8
+falsche_zeilen: aussortieren # default abbrechen
 felder:
   datum: datum
   produkt: {typ: text, spalte: "Produkt-Nr"}   # spalte: heading in the file
@@ -65,6 +66,9 @@ schluessel: [produkt, monat]
 felder: []                   # more Merkmale, which depend on the key
 kennzahlen:
   menge: {typ: ganzzahl, aktualisieren: addieren, einheit: "Stück"}   # default ueberschreiben
+regeln:                      # SQL conditions on the columns
+  monat_gueltig: monat BETWEEN 200001 AND 209912
+  menge_positiv: {bedingung: menge >= 0, bei_verstoss: warnen}        # default abbrechen
 aus: umrechnungen/absatz.sql
 ```
 
@@ -104,9 +108,11 @@ YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is t
 
 ## What a run does
 
-1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. Columns that the model does not know are ignored; a missing one is an error. A value that does not fit its type stops the run and names the line.
+1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. Columns that the model does not know are ignored; a missing one is an error.
 2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
+
+**Wrong data.** A line of a file that does not fit, because a value has another type or a column is missing, stops the run. With `falsche_zeilen: aussortieren` it goes to the table `plattform_fehler` instead, with file line, column, value and reason, and the run continues with a warning. `regeln` are checked for every new or changed row of a table. A row breaks a rule if the condition is false; an unknown result (NULL) does not. The message counts the rows and shows one.
 
 **All or nothing.** Everything is computed first and then stored in one step. After an error or a crash all tables are as they were.
 

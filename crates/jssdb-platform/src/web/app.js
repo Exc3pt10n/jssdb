@@ -241,13 +241,14 @@ $("inhalt").addEventListener("keydown", (e) => {
 $("laden").addEventListener("click", () => attempt(async () => {
   $("laden").disabled = true;
   say("Lädt …");
+  let run;
   try {
-    await ask("/api/ausfuehren", {}, true);
+    run = await ask("/api/ausfuehren", {}, true);
   } finally {
     $("laden").disabled = false;
   }
   await start();
-  say("Modell und Daten sind geladen.");
+  say(["Modell und Daten sind geladen.", ...run.hinweise].join("\n"));
 }));
 
 addEventListener("hashchange", () => attempt(open));

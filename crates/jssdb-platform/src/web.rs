@@ -157,10 +157,11 @@ impl Web {
                 let mut app = self.app();
                 let project = crate::command::read(&app.project.root).map_err(wrong)?;
                 let changes = crate::build::compute(&project, app.store.database(), false).map_err(wrong)?;
+                let warnings: Vec<String> = changes.iter().flat_map(|c| c.warnings.clone()).collect();
                 app.actuals.clear();
                 crate::build::store(changes, &mut app.store).map_err(wrong)?;
                 app.project = project;
-                (JSON, "{}".into())
+                (JSON, format!("{{\"hinweise\":{}}}", list(warnings.iter().map(|w| text(w)))))
             }
             _ => return Err(("404 Not Found", "das gibt es hier nicht".into())),
         })
