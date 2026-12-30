@@ -1,0 +1,181 @@
+//! Dictionary encoding: an alternative physical representation of utf8 columns.
+//! The logical schema, and with it every plan and result, stays the same.
+
+use crate::{Column, ColumnData, Database, Table, get_bit};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// Distinct strings in ascending byte order, so codes compare like the strings.
+/// Never empty: a column without values gets the entry "".
+#[derive(Clone, Debug)]
+pub struct Dictionary {
+    offsets: Vec<usize>,
+    bytes: String,
+}
+
+impl Dictionary {
+    #[inline]
+    pub fn get(&self, code: u32) -> &str {
+        let c = code as usize;
+        &self.bytes[self.offsets[c]..self.offsets[c + 1]]
+    }
+    pub fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Codes below the result belong to strings less than `s`; the flag says
+    /// whether the result itself is the code of `s`.
+    pub fn lower_bound(&self, s: &str) -> (u32, bool) {
+        let (mut lo, mut hi) = (0u32, self.len() as u32);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.get(mid) < s { lo = mid + 1 } else { hi = mid }
+        }
+        (lo, (lo as usize) < self.len() && self.get(lo) == s)
+    }
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.offsets.len() * 8 + self.bytes.len()
+    }
+}
+
+/// What one encoding decision cost and saved.
+#[derive(Clone, Debug)]
+pub struct EncodingReport {
+    pub table: String,
+    pub column: String,
+    pub distinct: usize,
+    pub bytes_before: usize,
+    pub bytes_after: usize,
+    pub build_time: Duration,
+}
+
+impl Column {
+    /// Encode a plain utf8 column. `None` if it is not one, or if it has more
+    /// than `max_distinct` values; the scan stops as soon as that is known.
+    pub fn dictionary_encode(&self, max_distinct: usize) -> Option<Column> {
+        let ColumnData::Utf8 { offsets, bytes } = &self.data else { return None };
+        let live = |r: usize| self.validity.as_ref().is_none_or(|v| get_bit(v, r));
+        let mut ids: HashMap<&str, u32> = HashMap::new();
+        let mut codes = Vec::with_capacity(self.len);
+        for r in 0..self.len {
+            if !live(r) {
+                codes.push(0);
+                continue;
+            }
+            let fresh = ids.len() as u32;
+            codes.push(*ids.entry(&bytes[offsets[r]..offsets[r + 1]]).or_insert(fresh));
+            if ids.len() > max_distinct.min(u32::MAX as usize) {
+                return None;
+            }
+        }
+        // Renumber from first appearance to sorted order.
+        let mut sorted: Vec<(&str, u32)> = ids.into_iter().collect();
+        sorted.sort_unstable();
+        let mut rank = vec![0u32; sorted.len()];
+        let mut dictionary = Dictionary { offsets: vec![0], bytes: String::new() };
+        for (new, (s, old)) in sorted.iter().enumerate() {
+            rank[*old as usize] = new as u32;
+            dictionary.bytes.push_str(s);
+            dictionary.offsets.push(dictionary.bytes.len());
+        }
+        if sorted.is_empty() {
+            dictionary.offsets.push(0);
+        }
+        for (r, c) in codes.iter_mut().enumerate() {
+            if live(r) {
+                *c = rank[*c as usize];
+            }
+        }
+        let data = ColumnData::Dictionary { codes, dictionary };
+        Some(Column { data, ..self.shell() })
+    }
+
+    /// Everything but the values, which are the same in any representation.
+    fn shell(&self) -> Column {
+        Column {
+            data: ColumnData::Bool(vec![]),
+            validity: self.validity.clone(),
+            len: self.len,
+            stats: self.stats.clone(),
+            zones: self.zones.clone(),
+        }
+    }
+}
+
+impl Table {
+    /// Dictionary-encode utf8 columns that have at least 16 rows per distinct
+    /// value, at most 65,536 distinct values, and get smaller by it.
+    pub fn encode_text(&mut self, name: &str) -> Vec<EncodingReport> {
+        let mut reports = Vec::new();
+        for (field, column) in self.schema.fields.iter().zip(&mut self.columns) {
+            let start = Instant::now();
+            let Some(new) = column.dictionary_encode((self.rows / 16).min(1 << 16)) else { continue };
+            let (bytes_before, bytes_after) = (column.heap_bytes(), new.heap_bytes());
+            let ColumnData::Dictionary { dictionary, .. } = &new.data else { continue };
+            if bytes_after >= bytes_before {
+                continue;
+            }
+            reports.push(EncodingReport {
+                table: name.into(),
+                column: field.name.clone(),
+                distinct: dictionary.len(),
+                bytes_before,
+                bytes_after,
+                build_time: start.elapsed(),
+            });
+            *column = new;
+        }
+        reports
+    }
+}
+
+impl Database {
+    /// Apply `Table::encode_text` to every table.
+    pub fn encode_text(&mut self) -> Vec<EncodingReport> {
+        self.tables.iter_mut().flat_map(|(n, t)| t.encode_text(n)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jssdb_types::{DataType, Value};
+
+    fn column(values: &[Option<&str>]) -> Column {
+        let v = values.iter().map(|v| v.map_or(Value::Null, |s| Value::Utf8(s.into())));
+        Column::from_values(DataType::Utf8, v).unwrap()
+    }
+
+    #[test]
+    fn round_trips_in_sorted_order() {
+        let cases: [&[Option<&str>]; 4] = [
+            &[Some("b"), None, Some(""), Some("é"), Some("b"), Some("Z"), None],
+            &[None, None],
+            &[],
+            &[Some("only")],
+        ];
+        for values in cases {
+            let plain = column(values);
+            let coded = plain.dictionary_encode(100).unwrap();
+            assert_eq!(coded.data_type(), DataType::Utf8);
+            assert_eq!((coded.len(), coded.stats()), (plain.len(), plain.stats()));
+            (0..plain.len()).for_each(|r| assert_eq!(plain.get(r), coded.get(r)));
+            let ColumnData::Dictionary { dictionary: d, .. } = coded.data() else { panic!() };
+            assert!(!d.is_empty());
+            assert!((1..d.len() as u32).all(|c| d.get(c - 1) < d.get(c)));
+        }
+    }
+
+    #[test]
+    fn lower_bound_and_limits() {
+        let c = column(&[Some("b"), Some("d")]);
+        let coded = c.dictionary_encode(2).unwrap();
+        let ColumnData::Dictionary { dictionary: d, .. } = coded.data() else { panic!() };
+        let want = [("a", (0, false)), ("b", (0, true)), ("c", (1, false)), ("d", (1, true)), ("e", (2, false))];
+        want.iter().for_each(|(s, w)| assert_eq!(d.lower_bound(s), *w));
+        assert!(c.dictionary_encode(1).is_none());
+        assert!(coded.dictionary_encode(10).is_none(), "already encoded");
+    }
+}

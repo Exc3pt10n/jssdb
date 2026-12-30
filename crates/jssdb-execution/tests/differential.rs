@@ -135,6 +135,18 @@ fn plan(r: &mut Rng, db: &Database) -> Node {
     n
 }
 
+/// The same tables with every utf8 column dictionary-encoded, worthwhile or not.
+fn encoded(db: &Database) -> Database {
+    let mut out = Database::default();
+    for name in ["t", "u"] {
+        let Some(t) = db.table(name) else { continue };
+        let cols = t.columns().iter();
+        let cols = cols.map(|c| c.dictionary_encode(usize::MAX).unwrap_or_else(|| c.clone()));
+        out.insert(name, Table::new(t.schema().clone(), cols.collect()).unwrap());
+    }
+    out
+}
+
 fn agree(a: &Result<QueryResult, Error>, b: &Result<QueryResult, Error>) -> bool {
     match (a, b) {
         (Ok(a), Ok(b)) => a.same_as(b),
@@ -177,7 +189,11 @@ fn campaign(part: u64) {
             Ok(q) => { ok += 1; non_empty += u64::from(!q.rows.is_empty()); }
             Err(_) => failed += 1,
         }
+        let coded = encoded(&db);
+        assert!(agree(&want, &execute(&v, &coded, Backend::Reference, limits)), "case {id}");
         for (name, o) in backends {
+            let got = execute(&v, &coded, Backend::Vectorized(o), limits);
+            assert!(agree(&want, &got), "case {id} on {name}, encoded\n{}\nwant {want:?}\ngot {got:?}", print(&p));
             let got = execute(&v, &db, Backend::Vectorized(o), limits);
             assert!(agree(&want, &got), "case {id} on {name}\n{}\nwant {want:?}\ngot {got:?}", print(&p));
         }
@@ -265,14 +281,16 @@ fn large_input_paths_match_reference() {
             plans.push(all().filter(cmp(op, float(c), col(3))).aggregate(vec![], count()));
         }
     }
-    let results = |b| plans.iter().map(|p| {
-        let v = validate(p.clone().into_plan(&db), &db).unwrap();
-        execute(&v, &db, b, Limits::default())
+    let coded = encoded(&db);
+    let results = |db: &Database, b| plans.iter().map(|p| {
+        let v = validate(p.clone().into_plan(db), db).unwrap();
+        execute(&v, db, b, Limits::default())
     }).collect::<Vec<_>>();
     std::thread::scope(|s| {
-        let want = s.spawn(|| results(Backend::Reference));
-        let got: Vec<_> = [(1, 2048), (8, 2048), (24, 256), (3, 100_000)].map(|(threads, batch)| {
-            results(Backend::Vectorized(VectorOptions::default().with_threads(threads).with_batch(batch)))
+        let want = s.spawn(|| results(&db, Backend::Reference));
+        let runs = [(1, 2048, &db), (8, 2048, &db), (24, 256, &coded), (3, 100_000, &db), (1, 2048, &coded)];
+        let got: Vec<_> = runs.map(|(threads, batch, db)| {
+            results(db, Backend::Vectorized(VectorOptions::default().with_threads(threads).with_batch(batch)))
         }).into();
         let want = want.join().unwrap();
         assert!(want[7].is_err());

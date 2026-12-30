@@ -1,0 +1,74 @@
+﻿13th Gen Intel(R) Core(TM) i7-13700KF; 10000000 rows, 20 repetitions, 1 thread(s); milliseconds
+
+encoded t.s: 5 values, 141.1 to 38.1 MiB in 160 ms
+query                 jssdb      p95    first     duckdb      p95   ratio  result
+sum_int               3.268    3.374    3.628      6.305    6.526    1.93  equal, float gap 0.0e0
+sum_float            12.827   13.246   14.105      8.339    8.609    0.65  equal, float gap 3.0e-14
+filter_1pct           7.685    7.798    7.835     15.545   15.802    2.02  equal, float gap 0.0e0
+filter_50pct          6.798    7.002    7.239     18.060   18.344    2.66  equal, float gap 0.0e0
+filter_none_match     0.018    0.018    0.021      0.282    0.298   15.78  equal, float gap 0.0e0
+filter_clustered      0.184    0.190    0.221      0.559    0.593    3.03  equal, float gap 8.2e-15
+q6_like              26.737   26.921   26.800     37.996   38.637    1.42  equal, float gap 5.9e-14
+group_1000_int       33.099   34.415   34.036     38.561   39.753    1.17  equal, float gap 0.0e0
+group_5_text         49.651   50.182   49.555    199.470  200.349    4.02  equal, float gap 7.4e-14
+filter_text           8.066    8.249    8.124     95.733   96.352   11.87  equal, float gap 0.0e0
+group_5_text_int     31.334   31.979   31.032    200.091  201.179    6.39  equal, float gap 0.0e0
+group_many          118.208  122.341  118.223    288.059  300.590    2.44  equal, float gap 0.0e0
+join                110.418  112.216  112.421     44.440   47.048    0.40  equal, float gap 0.0e0
+top_10                6.502    6.617    6.804     20.543   22.605    3.16  equal, float gap 0.0e0
+
+backends at 50000 rows, 1 thread
+query               reference   portable       simd
+sum_int                 2.868      0.021      0.013
+sum_float               2.868      0.068      0.067
+filter_1pct             3.269      0.038      0.019
+filter_50pct            4.213      0.053      0.023
+filter_none_match       3.250      0.003      0.003
+filter_clustered        4.767      0.100      0.077
+q6_like                 7.849      0.249      0.118
+group_1000_int          9.264      0.213      0.211
+group_5_text            8.483      0.253      0.252
+filter_text             7.497      0.036      0.037
+group_5_text_int        8.431      0.157      0.156
+group_many             11.302      0.360      0.359
+join                  719.696      0.405      0.399
+top_10                  3.727      0.053      0.042
+
+q6_like plan: text 224 B parsed in 2.77 us, binary 76 B decoded in 0.69 us, validated in 0.97 us
+13th Gen Intel(R) Core(TM) i7-13700KF; 10000000 rows, 20 repetitions, 24 thread(s); milliseconds
+
+encoded t.s: 5 values, 141.1 to 38.1 MiB in 158 ms
+query                 jssdb      p95    first     duckdb      p95   ratio  result
+sum_int               1.186    1.550    2.312      1.733    2.042    1.46  equal, float gap 0.0e0
+sum_float             1.682    1.839    1.871      1.610    1.697    0.96  equal, float gap 6.7e-15
+filter_1pct           1.952    2.007    2.178      2.342    2.518    1.20  equal, float gap 0.0e0
+filter_50pct          2.265    2.308    2.260      3.032    3.109    1.34  equal, float gap 0.0e0
+filter_none_match     0.032    0.032    0.041      0.302    0.380    9.38  equal, float gap 0.0e0
+filter_clustered      0.156    0.166    0.213      0.615    0.684    3.95  equal, float gap 8.2e-15
+q6_like               4.610    4.669    4.712      5.677    6.030    1.23  equal, float gap 1.1e-15
+group_1000_int        4.852    4.947    4.863      5.610    5.868    1.16  equal, float gap 0.0e0
+group_5_text          4.483    4.544    4.438     15.020   15.520    3.35  equal, float gap 3.5e-15
+filter_text           1.721    1.792    1.859      7.621    7.862    4.43  equal, float gap 0.0e0
+group_5_text_int      2.970    3.049    3.014     14.920   15.384    5.02  equal, float gap 0.0e0
+group_many          118.822  126.073  117.444     43.640   45.530    0.37  equal, float gap 0.0e0
+join                 22.334   25.308   23.083     17.320   20.163    0.78  equal, float gap 0.0e0
+top_10                1.820    1.924    2.450      3.017    3.170    1.66  equal, float gap 0.0e0
+
+backends at 50000 rows, 1 thread
+query               reference   portable       simd
+sum_int                 2.971      0.021      0.014
+sum_float               3.069      0.068      0.069
+filter_1pct             3.448      0.043      0.024
+filter_50pct            4.574      0.059      0.027
+filter_none_match       3.363      0.003      0.003
+filter_clustered        5.367      0.105      0.082
+q6_like                 8.072      0.262      0.102
+group_1000_int          9.150      0.216      0.211
+group_5_text            9.216      0.257      0.257
+filter_text             7.743      0.040      0.041
+group_5_text_int        8.402      0.159      0.157
+group_many             11.251      0.237      0.233
+join                  707.982      0.410      0.404
+top_10                  3.746      0.053      0.037
+
+q6_like plan: text 224 B parsed in 2.90 us, binary 76 B decoded in 0.73 us, validated in 1.00 us

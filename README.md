@@ -13,7 +13,7 @@ persistence or learning yet. See [known limitations](docs/known-limitations.md).
   forms: scan, filter, project, aggregate, group, inner join, sort, limit.
 - A **reference interpreter** that serves as the correctness oracle.
 - A **vectorized backend**: AVX2 kernels with a portable fallback, parallel scans,
-  zone maps, dense-key tables, column pruning and bounded top-N.
+  zone maps, dictionary-encoded text, dense-key tables, column pruning and bounded top-N.
 - **Layout-independent results**: `SUM(f64)` is correctly rounded, so row order,
   batch size and thread count cannot change any result.
 

@@ -41,8 +41,18 @@ impl ExactSum {
         }
         let frac = bits & ((1 << 52) - 1);
         let mant = if exp == 0 { frac } else { frac | (1 << 52) };
-        let v = i128::from(mant);
-        self.add_scaled(if x.is_sign_negative() { -v } else { v }, exp.max(1) - 1);
+        // `add_scaled` for one value: always three chunks, without loop or branch.
+        let pos = exp.max(1) - 1;
+        let mag = u128::from(mant) << (pos % 32);
+        let sign = (bits as i64) >> 63;
+        let chunks = &mut self.chunks[pos / 32..pos / 32 + 3];
+        for (i, c) in chunks.iter_mut().enumerate() {
+            *c += (i64::from((mag >> (32 * i)) as u32) ^ sign) - sign;
+        }
+        self.pending += 1;
+        if self.pending >= MAX_PENDING {
+            self.normalise();
+        }
     }
 
     fn add_special(&mut self, x: f64) {

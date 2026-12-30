@@ -1,7 +1,7 @@
 //! Reproducible benchmark: JSSDB backends against each other and DuckDB.
 //! Method: docs/benchmark-methodology.md.
 //!
-//! jssdb-bench [--rows N] [--reps N] [--threads N] [--duckdb EXE] [--data DIR] [--out FILE]
+//! jssdb-bench [--plain] [--only NAME,NAME] [--rows N] [--reps N] [--threads N] [--duckdb EXE] [--data DIR] [--out FILE]
 #![forbid(unsafe_code)]
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
@@ -94,6 +94,10 @@ fn queries() -> Vec<Query> {
             scan("t", &[1, 2]).aggregate(vec![("k", col(0))], vec![sum("r", col(1)), count("n")])),
         q("group_5_text", "SELECT s, sum(p) r FROM t GROUP BY s",
             scan("t", &[6, 4]).aggregate(vec![("s", col(0))], vec![sum("r", col(1))])),
+        q("filter_text", "SELECT sum(k) r FROM t WHERE s = 'asia'",
+            scan("t", &[6, 1]).filter(cmp(CmpOp::Eq, col(0), text("asia"))).aggregate(vec![], vec![sum("r", col(1))])),
+        q("group_5_text_int", "SELECT s, sum(k) r FROM t GROUP BY s",
+            scan("t", &[6, 1]).aggregate(vec![("s", col(0))], vec![sum("r", col(1))])),
         q("group_many", "SELECT count(*) n, sum(c) r FROM (SELECT fk, count(*) c FROM t GROUP BY fk)",
             scan("t", &[3]).aggregate(vec![("fk", col(0))], vec![count("c")])
                 .aggregate(vec![], vec![count("n"), sum("r", col(1))])),
@@ -275,7 +279,19 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let cpu = hw.cpu_name.unwrap_or_default();
     println!("{cpu}; {rows} rows, {reps} repetitions, {threads} thread(s); milliseconds\n");
 
-    let (db, qs) = (dataset(rows), queries());
+    let (mut db, mut qs) = (dataset(rows), queries());
+    if let Some(only) = opt("--only") {
+        qs.retain(|q| only.split(',').any(|n| n == q.name));
+    }
+    let plain = args.iter().any(|a| a == "--plain");
+    let mut layout = Vec::new();
+    for r in if plain { vec![] } else { db.encode_text() } {
+        let (ms, mib) = (r.build_time.as_secs_f64() * 1e3, |b: usize| b as f64 / 1048576.0);
+        println!("encoded {}.{}: {} values, {:.1} to {:.1} MiB in {ms:.0} ms", r.table, r.column, r.distinct,
+            mib(r.bytes_before), mib(r.bytes_after));
+        layout.push(format!("{{\"column\":\"{}.{}\",\"distinct\":{},\"bytes_before\":{},\"bytes_after\":{},\"build_ms\":{ms:.1}}}",
+            r.table, r.column, r.distinct, r.bytes_before, r.bytes_after));
+    }
     let options = VectorOptions::default().with_threads(threads);
     let mut ours = Vec::new();
     for q in &qs {
@@ -311,7 +327,10 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // The interpreter is far too slow for the full size.
     // Its join is quadratic, so this size is what bounds the harness run time.
     let small_rows = rows.min(50_000);
-    let small = dataset(small_rows);
+    let mut small = dataset(small_rows);
+    if !plain {
+        small.encode_text();
+    }
     let mut internal = Vec::new();
     println!("\nbackends at {small_rows} rows, 1 thread\n{:<18}{:>11}{:>11}{:>11}", "query", "reference", "portable", "simd");
     for q in &qs {
@@ -331,7 +350,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
-    let plan = qs.iter().find(|q| q.name == "q6_like").unwrap().node.clone().into_plan(&small);
+    let plan = queries().iter().find(|q| q.name == "q6_like").unwrap().node.clone().into_plan(&small);
     let (text, bin) = (print(&plan), encode(&plan));
     let per_op = |f: &dyn Fn()| {
         let t = Instant::now();
@@ -347,8 +366,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if let Some(out) = opt("--out") {
         let version = duck.map_or(String::from("null"), |d| format!("\"{}\"", d.version));
         let body = format!(
-            "{{\n\"cpu\":\"{cpu}\",\"rows\":{rows},\"reps\":{reps},\"threads\":{threads},\"duckdb\":{version},\n\"jqir\":{{\"text_bytes\":{},\"binary_bytes\":{},\"parse_us\":{parse_us:.3},\"decode_us\":{decode_us:.3},\"validate_us\":{validate_us:.3}}},\n\"queries\":[\n{}\n],\n\"backend_rows\":{small_rows},\"backends\":[\n{}\n]\n}}\n",
-            text.len(), bin.len(), lines.join(",\n"), internal.join(",\n")
+            "{{\n\"cpu\":\"{cpu}\",\"rows\":{rows},\"reps\":{reps},\"threads\":{threads},\"duckdb\":{version},\"dictionaries\":[{}],\n\"jqir\":{{\"text_bytes\":{},\"binary_bytes\":{},\"parse_us\":{parse_us:.3},\"decode_us\":{decode_us:.3},\"validate_us\":{validate_us:.3}}},\n\"queries\":[\n{}\n],\n\"backend_rows\":{small_rows},\"backends\":[\n{}\n]\n}}\n",
+            layout.join(","), text.len(), bin.len(), lines.join(",\n"), internal.join(",\n")
         );
         std::fs::write(out, body)?;
     }

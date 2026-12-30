@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 mod csv;
+mod dictionary;
 pub use csv::load_csv;
+pub use dictionary::{Dictionary, EncodingReport};
 
 use jssdb_jqir::Catalog;
 use jssdb_types::{DataType, Error, Field, Result, Schema, Value, cmp_f64};
@@ -23,6 +25,8 @@ pub enum ColumnData {
     Float64(Vec<f64>),
     /// Row `i` is `bytes[offsets[i]..offsets[i + 1]]`.
     Utf8 { offsets: Vec<usize>, bytes: String },
+    /// Also logical utf8. Row `i` is entry `codes[i]`; NULL rows hold code 0.
+    Dictionary { codes: Vec<u32>, dictionary: Dictionary },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -107,6 +111,7 @@ impl Column {
                     }
                     offsets.push(bytes.len());
                 }
+                (ColumnData::Dictionary { .. }, _) => unreachable!("built plain"),
             }
             len += 1;
             if v.is_null() {
@@ -152,7 +157,7 @@ impl Column {
             ColumnData::Bool(_) => DataType::Bool,
             ColumnData::Int64(_) => DataType::Int64,
             ColumnData::Float64(_) => DataType::Float64,
-            ColumnData::Utf8 { .. } => DataType::Utf8,
+            ColumnData::Utf8 { .. } | ColumnData::Dictionary { .. } => DataType::Utf8,
         }
     }
     pub fn get(&self, row: usize) -> Value {
@@ -167,6 +172,9 @@ impl Column {
             ColumnData::Utf8 { offsets, bytes } => {
                 Value::Utf8(bytes[offsets[row]..offsets[row + 1]].to_string())
             }
+            ColumnData::Dictionary { codes, dictionary } => {
+                Value::Utf8(dictionary.get(codes[row]).to_string())
+            }
         }
     }
     pub fn heap_bytes(&self) -> usize {
@@ -176,6 +184,7 @@ impl Column {
             ColumnData::Int64(d) => d.len() * 8,
             ColumnData::Float64(d) => d.len() * 8,
             ColumnData::Utf8 { offsets, bytes } => offsets.len() * 8 + bytes.len(),
+            ColumnData::Dictionary { codes, dictionary } => codes.len() * 4 + dictionary.heap_bytes(),
         }
     }
 }

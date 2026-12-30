@@ -9,7 +9,7 @@ use crate::{Limits, kernels as k, sort_rows};
 use jssdb_jqir::{
     AggFunc, Aggregate, ArithOp, CmpOp, Expr, Node, SortKey, ValidatedPlan, expr_field, node_schema,
 };
-use jssdb_storage::{Column, ColumnData, Database, ZONE_ROWS, Zones, get_bit};
+use jssdb_storage::{Column, ColumnData, Database, Dictionary, ZONE_ROWS, Zones, get_bit};
 use jssdb_types::{
     BinnedSum, DataType, Error, ExactSum, Result, Schema, Value, canonical_f64, cmp_f64,
 };
@@ -75,6 +75,8 @@ enum Data<'a> {
     F64(Cow<'a, [f64]>),
     Bool(Bits<'a>),
     Str(Vec<Cow<'a, str>>),
+    /// Text as codes into a sorted dictionary.
+    Dict(Cow<'a, [u32]>, &'a Dictionary),
     ConstI64(i64),
     ConstF64(f64),
     ConstStr(&'a str),
@@ -90,6 +92,7 @@ impl<'a> Data<'a> {
             Data::F64(d) => Data::F64(d[range].to_vec().into()),
             Data::Bool(b) => Data::Bool(b[start / 64..range.end.div_ceil(64)].to_vec().into()),
             Data::Str(s) => Data::Str(s[range].to_vec()),
+            Data::Dict(c, d) => Data::Dict(c[range].to_vec().into(), d),
             constant => constant.clone(),
         }
     }
@@ -97,6 +100,7 @@ impl<'a> Data<'a> {
     fn text(&self, i: usize) -> &str {
         match self {
             Data::Str(s) => &s[i],
+            Data::Dict(c, d) => d.get(c[i]),
             Data::ConstStr(s) => s,
             _ => unreachable!("validated operand types"),
         }
@@ -153,6 +157,9 @@ fn read_column(c: &Column, start: usize, len: usize) -> Vector<'_> {
         ColumnData::Utf8 { offsets, bytes } => Data::Str(
             offsets[start..=start + len].windows(2).map(|w| bytes[w[0]..w[1]].into()).collect(),
         ),
+        ColumnData::Dictionary { codes, dictionary } => {
+            Data::Dict(codes[start..start + len].into(), dictionary)
+        }
     };
     Vector { data, valid: c.validity().map(|v| v[words].into()) }
 }
@@ -166,7 +173,7 @@ impl Vector<'_> {
             Data::I64(d) => Value::Int64(d[i]),
             Data::F64(d) => Value::Float64(d[i]),
             Data::Bool(b) => Value::Bool(get_bit(b, i)),
-            Data::Str(s) => Value::Utf8(s[i].to_string()),
+            Data::Str(_) | Data::Dict(..) => Value::Utf8(self.data.text(i).to_string()),
             Data::ConstI64(c) => Value::Int64(*c),
             Data::ConstF64(c) => Value::Float64(*c),
             Data::ConstStr(s) => Value::Utf8(s.to_string()),
@@ -199,6 +206,23 @@ macro_rules! operands {
             _ => unreachable!("validated operand types"),
         }
     };
+}
+
+/// Compare against a string by finding its place in the dictionary once.
+fn compare_codes(op: CmpOp, codes: &[u32], d: &Dictionary, s: &str) -> Vec<u64> {
+    let (at, found) = d.lower_bound(s);
+    let after = at + u32::from(found);
+    let n = codes.len();
+    match op {
+        CmpOp::Eq if !found => vec![0; n.div_ceil(64)],
+        CmpOp::Ne if !found => ones(n),
+        CmpOp::Eq => k::pack(n, |i| codes[i] == at),
+        CmpOp::Ne => k::pack(n, |i| codes[i] != at),
+        CmpOp::Lt => k::pack(n, |i| codes[i] < at),
+        CmpOp::Ge => k::pack(n, |i| codes[i] >= at),
+        CmpOp::Le => k::pack(n, |i| codes[i] < after),
+        CmpOp::Gt => k::pack(n, |i| codes[i] >= after),
+    }
 }
 
 struct Eval<'b, 'a> {
@@ -308,6 +332,12 @@ impl<'a> Eval<'_, 'a> {
             (Data::F64(_) | Data::ConstF64(_), _) => {
                 operands!(*a, *b, F64, ConstF64, |x, y| k::pack(n, |i| op
                     .matches(cmp_f64(x(i), y(i)))))
+            }
+            (Data::Dict(c, d), Data::ConstStr(s)) => compare_codes(op, c, d, s),
+            (Data::ConstStr(s), Data::Dict(c, d)) => compare_codes(op.flip(), c, d, s),
+            // One sorted dictionary: codes order exactly like their strings.
+            (Data::Dict(x, d), Data::Dict(y, e)) if std::ptr::eq(*d, *e) => {
+                k::pack(n, |i| op.matches(x[i].cmp(&y[i])))
             }
             _ => k::pack(n, |i| op.matches(a.text(i).cmp(b.text(i)))),
         }
@@ -439,6 +469,7 @@ impl<'a> Gathered<'a> {
             (Data::I64(o), Data::Bool(b)) => o.to_mut().extend(at.map(|i| i64::from(get_bit(b, i)))),
             (Data::F64(o), Data::F64(d)) => o.to_mut().extend(at.map(|i| d[i])),
             (Data::F64(o), Data::ConstF64(c)) => o.to_mut().extend(at.map(|_| *c)),
+            (Data::Str(o), Data::Dict(c, d)) => o.extend(at.map(|i| Cow::Borrowed(d.get(c[i])))),
             (Data::Str(o), Data::Str(d)) => o.extend(at.map(|i| d[i].clone())),
             (Data::Str(o), Data::ConstStr(c)) => o.extend(at.map(|_| Cow::Borrowed(*c))),
             _ => unreachable!("validated column types"),
@@ -750,6 +781,7 @@ fn from_values(ty: DataType, values: impl Iterator<Item = Value>) -> Result<Vect
             let text = |w: &[usize]| Cow::Owned(bytes[w[0]..w[1]].to_string());
             Data::Str(offsets.windows(2).map(text).collect())
         }
+        ColumnData::Dictionary { .. } => unreachable!("new columns are plain"),
     };
     Ok(Vector { data, valid })
 }
@@ -1296,7 +1328,7 @@ fn improve(best: &mut Value, func: AggFunc, v: &Vector, i: usize) {
         (Value::Null, _) => None,
         (Value::Int64(b), Data::I64(d)) => Some(d[i].cmp(b)),
         (Value::Float64(b), Data::F64(d)) => Some(cmp_f64(d[i], *b)),
-        (Value::Utf8(b), Data::Str(s)) => Some(s[i].as_ref().cmp(b.as_str())),
+        (Value::Utf8(b), Data::Str(_) | Data::Dict(..)) => Some(v.data.text(i).cmp(b.as_str())),
         (b, _) => Some(v.value(i).semantic_cmp(b)),
     };
     let better = order.is_none_or(|o| if func == AggFunc::Min { o.is_lt() } else { o.is_gt() });
@@ -1441,6 +1473,8 @@ struct Groups<'a> {
     keys: GroupKeys,
     states: Vec<GroupState>,
     ids: Vec<u32>,
+    /// Group id plus one for each code of a dictionary key; NULL is last.
+    by_code: Option<(&'a Dictionary, Vec<u32>)>,
 }
 
 impl<'a> Groups<'a> {
@@ -1472,7 +1506,7 @@ impl<'a> Groups<'a> {
             }
         };
         let states = aggs.iter().zip(floats).map(state).collect();
-        Groups { key_exprs, aggs, limits, simd, index, keys, states, ids: vec![] }
+        Groups { key_exprs, aggs, limits, simd, index, keys, states, ids: vec![], by_code: None }
     }
 
     fn len(&self) -> usize {
@@ -1581,6 +1615,24 @@ impl<'a> Partial<'a> for Groups<'a> {
         ids.resize(b.len, 0);
         if matches!(self.keys, GroupKeys::Int(_)) {
             k::for_each_set(&b.sel, |i| ids[i] = self.locate_int(int_at(&kv[0], i)));
+        } else if let [Vector { data: Data::Dict(codes, d), valid }] = &kv[..] {
+            // Look each distinct string up once, then group by code.
+            let mut slots = match self.by_code.take() {
+                Some((known, slots)) if std::ptr::eq(known, *d) => slots,
+                _ => vec![0; d.len() + 1],
+            };
+            let mut buf = Vec::new();
+            k::for_each_set(&b.sel, |i| {
+                let null = valid.as_ref().is_some_and(|v| !get_bit(v, i));
+                let slot = if null { d.len() } else { codes[i] as usize };
+                if slots[slot] == 0 {
+                    buf.clear();
+                    encode_key(&kv[0], i, &mut buf);
+                    slots[slot] = 1 + self.locate_bytes(&buf, || vec![kv[0].value(i)]);
+                }
+                ids[i] = slots[slot] - 1;
+            });
+            self.by_code = Some((d, slots));
         } else {
             let mut buf = Vec::new();
             k::for_each_set(&b.sel, |i| {

@@ -1,5 +1,7 @@
 # Benchmark methodology
 
+`--plain` switches dictionary encoding off and `--only` selects queries.
+
 `benchmarks/run.ps1` runs two configurations, one after the other: one thread pinned to a
 performance core, then all threads unpinned. Do not run anything else meanwhile.
 
@@ -17,6 +19,8 @@ performance core, then all threads unpinned. Do not run anything else meanwhile.
 - "First" is the first run in a warm process, not a cold start. Caches are not flushed.
 - DuckDB's profiler adds some overhead, which was not measured.
 - DuckDB's `sum(DOUBLE)` is not exact and ours is, so float sums do different work.
+- JSSDB encodes text columns before timing; the build time is reported separately. DuckDB's
+  in-memory `VARCHAR` column stays as declared. The results include an `ENUM` comparison.
 - DuckDB is general purpose and supports updates and transactions; JSSDB does not.
 - The queries were written for this project and are few. This is not TPC-H or ClickBench.
 - JSSDB was tuned on these queries. DuckDB ran with default settings.

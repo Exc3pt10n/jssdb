@@ -1,0 +1,9 @@
+Pinned to one performance core, 10M rows, medians in ms. t.s has 5 distinct values.
+JSSDB rows: 30 repetitions. ENUM: 20 repetitions, query.total_time.
+
+                                     group_5_text  group_5_text_int  filter_text
+JSSDB plain text                          278.10            233.28       102.57
+JSSDB dictionary                           75.99             30.68         8.14
+JSSDB dictionary, unrolled ExactSum        49.64             31.31            -
+DuckDB 2.0.1, VARCHAR                     200.50            200.03        96.17
+DuckDB 2.0.1, column declared ENUM         28.13             27.70        15.78

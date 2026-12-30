@@ -64,6 +64,15 @@ fn options(args: &[String]) -> AnyResult<Options> {
             _ => o.positional.push(a.clone()),
         }
     }
+    // A physical choice only: results and fingerprints are unaffected.
+    for r in o.db.encode_text() {
+        if o.time {
+            eprintln!(
+                "dictionary-encoded {}.{}: {} values, {} to {} bytes",
+                r.table, r.column, r.distinct, r.bytes_before, r.bytes_after
+            );
+        }
+    }
     Ok(o)
 }
 
