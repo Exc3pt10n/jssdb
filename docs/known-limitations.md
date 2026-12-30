@@ -2,8 +2,8 @@
 
 **Data and queries**
 - Types are bool, i64, f64, utf8, date, timestamp and decimal with up to 18 digits, whose sums and
-  products must fit as well. No time zones, months or intervals.
-- Joins are inner equi-joins. The [SQL subset](sql.md) is limited accordingly.
+  products must fit as well. No time zones, and months can only be added to constant dates.
+- Joins are inner joins. The [SQL subset](sql.md) is limited accordingly.
 - Tables can be created, appended to, replaced and dropped. No updates or deletes of rows.
 
 **Durability**
