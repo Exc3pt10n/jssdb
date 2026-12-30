@@ -60,6 +60,11 @@ pub(crate) fn compile_define(d: parser::Define, catalog: &dyn Catalog) -> Res<De
 }
 
 impl Define {
+    /// Whether this is a `DROP TABLE`.
+    pub fn drops(&self) -> bool {
+        matches!(self.action, Plan::Drop { .. })
+    }
+
     /// Compute the new content of the table. `run` executes a plan on a database and returns the rows
     /// of the result in their order. Fails if the statement no longer fits the tables of `db`.
     ///

@@ -10,7 +10,8 @@ data you cannot lose. See [known limitations](docs/known-limitations.md).
 ## What works
 
 - **SQL**: a [subset](docs/sql.md) with joins, grouping, `HAVING`, sorting, subqueries and window functions, from the command
-  line or a [local server](docs/server.md), which can also write if told to.
+  line or a [local server](docs/server.md), which can also write if told to,
+  and which [psql and PostgreSQL drivers](docs/postgres.md) can use.
 - **Three backends with identical results**: vectorized with AVX2 and threads, a
   [JIT](docs/jit.md) for scans with one aggregation, and an optional [GPU backend](docs/gpu.md) for the same.
   A naive reference interpreter is the oracle they are tested against.
@@ -74,6 +75,7 @@ Windows, including the comparison with DuckDB. The checks do not cover:
 [Engine](docs/engine.md) ·
 [SQL](docs/sql.md) ·
 [Server](docs/server.md) ·
+[PostgreSQL clients](docs/postgres.md) ·
 [JQIR specification](docs/jqir-specification.md) ·
 [Execution](docs/execution-engine.md) ·
 [JIT](docs/jit.md) ·

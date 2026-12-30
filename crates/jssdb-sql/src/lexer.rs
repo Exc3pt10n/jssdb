@@ -7,6 +7,8 @@ pub enum Tok {
     Quoted(String),
     Number(String),
     Str(String),
+    /// `$1` is 0.
+    Param(usize),
     Sym(&'static str),
     End,
 }
@@ -18,12 +20,15 @@ pub struct Token {
     pub end: usize,
 }
 
+/// As many as the PostgreSQL protocol can carry.
+const MAX_PARAMS: usize = 65_535;
+
 /// Longest first.
-const SYMBOLS: [&str; 16] =
-    ["<=", ">=", "<>", "!=", "(", ")", ",", ".", ";", "*", "+", "-", "/", "=", "<", ">"];
+const SYMBOLS: [&str; 17] =
+    ["::", "<=", ">=", "<>", "!=", "(", ")", ",", ".", ";", "*", "+", "-", "/", "=", "<", ">"];
 /// Checked before `SYMBOLS`, so that `a // b` or `a == b` is not misread.
-const UNSUPPORTED: [&str; 14] =
-    ["//", "::", "||", "->", "<<", ">>", "==", "%", "^", "|", "&", "~", "[", "?"];
+const UNSUPPORTED: [&str; 13] =
+    ["//", "||", "->", "<<", ">>", "==", "%", "^", "|", "&", "~", "[", "?"];
 
 pub fn lex(sql: &str) -> Res<Vec<Token>> {
     let mut out = Vec::new();
@@ -63,6 +68,13 @@ pub fn lex(sql: &str) -> Res<Vec<Token>> {
                 return syntax(start, "malformed number");
             }
             Tok::Number(sql[start..pos].to_string())
+        } else if c == '$' && rest[1..].starts_with(|c: char| c.is_ascii_digit()) {
+            let end = 1 + word_end(&rest[1..]);
+            pos += end;
+            match rest[1..end].parse::<usize>() {
+                Ok(n @ 1..=MAX_PARAMS) => Tok::Param(n - 1),
+                _ => return syntax(start, format!("parameters are $1 to ${MAX_PARAMS}")),
+            }
         } else if c.is_alphabetic() || c == '_' {
             pos += word_end(rest);
             Tok::Word(sql[start..pos].to_string())

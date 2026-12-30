@@ -763,3 +763,26 @@ fn copy_loads_what_duckdb_loads() {
     assert!(child.wait().unwrap().success());
     assert_eq!(on("SELECT count(*) FROM t").unwrap().lines().nth(1), Some((rows + 2).to_string().as_str()));
 }
+
+#[test]
+fn the_server_also_speaks_the_protocol_of_postgresql() {
+    // A port that was free a moment ago.
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jssdb"))
+        .args(["serve", "--table", ORDERS, "--postgres", &port.to_string()])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut lines = [String::new(), String::new()];
+    for l in &mut lines {
+        out.read_line(l).unwrap();
+    }
+    assert_eq!(lines[1].trim_end(), format!("clients of PostgreSQL: 127.0.0.1:{port}"));
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.write_all(b"\0\0\0\x11\0\x03\0\0user\0me\0\0").unwrap();
+    c.write_all(b"Q\0\0\0\x20SELECT count(*) FROM orders\0X\0\0\0\x04").unwrap();
+    let mut answer = Vec::new();
+    c.read_to_end(&mut answer).unwrap();
+    assert!(String::from_utf8_lossy(&answer).contains("SELECT 1\0"), "{answer:?}");
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    assert!(child.wait().unwrap().success());
+}

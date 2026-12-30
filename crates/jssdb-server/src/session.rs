@@ -60,6 +60,10 @@ fn no_transaction() -> Failure {
     Failure::new("transaction", "there is no open transaction")
 }
 
+fn no_definitions() -> Failure {
+    Failure::new("transaction", "CREATE TABLE and DROP TABLE cannot be part of a transaction yet")
+}
+
 impl<'a> Session<'a> {
     pub fn new(shared: &'a Shared) -> Session<'a> {
         Session { shared, state: State::Idle, read_only: false, view: None }
@@ -114,9 +118,15 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    /// Execute a statement that changes a table. Outside a transaction it is stored at once.
+    /// Execute a statement that changes rows or tables. Outside a transaction it is stored at once.
     pub fn write(&mut self, statement: &Statement, cancel: &Cancel) -> Result<Answer, Failure> {
         self.check()?;
+        match statement {
+            Statement::Define(_) if self.state != State::Idle => return Err(no_definitions()),
+            Statement::Define(d) => return tables::define(self.shared, d, cancel),
+            Statement::Load(l) => return self.load(l, cancel),
+            _ => {}
+        }
         if self.state == State::Idle {
             return tables::write(self.shared, statement, cancel);
         }
@@ -125,14 +135,12 @@ impl<'a> Session<'a> {
         self.apply(effect, cancel)
     }
 
-    /// Load a file into a table. Outside a transaction it is stored at once.
-    pub fn load(&mut self, l: &Load, cancel: &Cancel) -> Result<Answer, Failure> {
-        self.check()?;
+    fn load(&mut self, l: &Load, cancel: &Cancel) -> Result<Answer, Failure> {
         if self.state == State::Idle {
             return tables::load(self.shared, l, cancel);
         }
         if l.types().is_none() {
-            return Err(Failure::new("transaction", "CREATE TABLE cannot be part of a transaction yet"));
+            return Err(no_definitions());
         }
         let (shared, writer) = (self.shared, self.writer()?);
         let _loading = writer.loading(cancel).map_err(|e| stopped(shared, e))?;

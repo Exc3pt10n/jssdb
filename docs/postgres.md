@@ -1,0 +1,90 @@
+# Clients of PostgreSQL
+
+`jssdb serve ... --postgres PORT` also answers clients that speak the protocol of PostgreSQL, version 3, so that existing drivers and
+tools can be used. It is a second door to the same [server](server.md): same tables, same transactions, same limits.
+
+```
+jssdb serve --data DIR --postgres 5433
+psql "host=127.0.0.1 port=5433 user=me dbname=any"
+```
+
+In a program, `ServerHandle::serve_postgres(listener)` opens it. It is written with the standard library alone.
+
+**There is no password and no encryption**, so the port is only opened on a loopback address, and there is no option to change
+that. Any user name and database name are accepted, and a password is never asked for. Every program and user on the machine can
+connect. Changes need `--write`, as before.
+
+**The SQL is JSSDB's**, [described here](sql.md), and not PostgreSQL's. Only the forms below were added. Names are not folded to lower
+case, NULLs come last also with `DESC`, and `SUM` of integers fails where it leaves the i64 range.
+
+## What was tried
+
+By hand on Linux, with reading and writing all types, parameters, transactions and errors:
+
+| Client | Version | |
+|---|---|---|
+| psql | 16 | works; `\d` and the like do not |
+| psycopg 3, psycopg2, asyncpg, pg8000 for Python | 3.3.11, 2.9.13, 0.32, 1.31 | work, also pipelines, cursors and cancelling |
+| pgJDBC for Java | 42.7.15 | works, also batches and `setFetchSize`. With `preferQueryMode=simple` integer parameters do not |
+| pgx, lib/pq for Go | 5.14, 1.12 | work, also batches |
+| pg, postgres for Node.js | 8.23, 4.4.0 | work; the latter was tried with `fetch_types: false` |
+| Npgsql for .NET | 8 | works with `Server Compatibility Mode=NoTypeLoading` |
+| psqlODBC, SQLAlchemy | 16, 2.1 | **do not work yet**: they read system tables when they connect |
+
+**There are no system tables yet** (`pg_catalog`, `information_schema`). Tools that list tables and columns, as most for business
+intelligence do, fail there. Queries that are typed in work.
+
+## Types
+
+| JSSDB | PostgreSQL | |
+|---|---|---|
+| i64 | `int8` | parameters may also be `int2`, `int4` and `oid` |
+| f64 | `float8` | also `float4` |
+| bool, utf8, date | `bool`, `text`, `date` | also `varchar`, `bpchar`, `name` |
+| timestamp | `timestamp` | a parameter that is a `timestamptz` is converted to UTC |
+| decimal | `numeric` | up to 18 digits. A parameter with more is an error |
+
+Text and binary form are both supported, for parameters and results.
+
+## Parameters
+
+`$1`, `$2` and so on stand for values and can be used wherever a literal can, also behind `LIKE` and `LIMIT`. The type comes from the client
+or else from the first use in the statement; if nothing says anything, it is text. A statement is compiled again with the values each
+time it is executed, so preparing saves no time, and the plan fits the values.
+
+Whether a result is a decimal or an f64 can depend on the digits of a parameter. It is then sent as what was announced when the
+statement was prepared. If the table has been given other columns since, the statement fails.
+
+## Statements
+
+- Several statements in one text, and all up to a `Sync`, are stored together or not at all if they contain changes and no
+  transaction is open, as in PostgreSQL.
+- [Transactions](server.md#transactions) are those of the server. Their isolation is what PostgreSQL calls `REPEATABLE READ`, which is
+  therefore also what a client gets that asks for less. `SERIALIZABLE` is refused. There are no savepoints.
+- `SET`, `RESET` and `SHOW` know the settings that drivers use. `statement_timeout` works, up to the limit of the server.
+  `default_transaction_read_only` works, too. Others, such as `search_path`, `TimeZone` and `work_mem`, are kept and have no effect. Unknown ones
+  are an error.
+- `SELECT` without `FROM`, `x::type`, `public.t` for the table `t`, `version()`, `current_schema()`, `current_database()`, `current_user`,
+  `pg_backend_pid()`.
+- Columns without an alias are named as in PostgreSQL: `count`, `max`, `?column?`. A repeated name gets a number, `id` and `id_1`, where
+  PostgreSQL repeats it.
+- [`CREATE TABLE` and `DROP TABLE`](sql.md#create-table-and-drop-table) only outside a transaction, so a driver that begins one by itself needs
+  its autocommit mode, and the statement has to be sent alone.
+- [`COPY`](sql.md#copy) reads files in the [directory of the server](server.md#loading-files) and expects a header.
+  Without `COPY ... FROM STDIN`, `\copy` of psql does not work.
+- Not there: `LISTEN`, SQL cursors, `EXPLAIN`.
+- Errors have an SQLSTATE and mostly a position. `42P01` is an unknown table, `42703` an unknown column, `0A000` something that JSSDB cannot do,
+  `40001` a transaction to be repeated, `57014` a statement that was stopped.
+
+## Limits
+
+Those of the [server](server.md#limits) hold, with these differences. A connection may be idle as long as it likes, because pools
+keep theirs open; a message that has begun must arrive within `read_timeout`. So a client that begins a transaction and then does
+nothing holds the old versions of the tables in memory until it leaves. The connections of both protocols count together towards
+`max_connections`. The result of a query is computed completely before its first row is sent, also if the client asks for portions.
+
+## Web pages
+
+What [holds](server.md#web-pages) for the first port holds here: nothing that a page in a browser can send is executed. A connection has to
+begin with the length of its first message, at most 10,000. Read as a number, the beginning of HTTP, TLS or TURN is larger. The server then
+closes without a word. Tests send such beginnings. It was also tried with Chromium's `fetch`, forms, beacons, web sockets and WebRTC.

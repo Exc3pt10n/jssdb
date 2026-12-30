@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod files;
+mod postgres;
 mod protocol;
 mod running;
 mod session;
@@ -16,6 +17,7 @@ use jssdb_jqir::{MAX_TEXT_BYTES, ValidatedPlan, validate};
 use jssdb_sql::Statement;
 use jssdb_storage::Database;
 use jssdb_types::{Cancel, Error};
+use postgres::Sessions;
 use protocol::{Failure, Language};
 use running::Running;
 use session::Session;
@@ -112,11 +114,7 @@ pub fn serve_writes(listener: TcpListener, writes: Writes, options: Options, run
 }
 
 fn start(listener: TcpListener, tables: Tables, options: Options, run: Runner) -> io::Result<ServerHandle> {
-    let addr = listener.local_addr()?;
-    if !addr.ip().is_loopback() {
-        let m = format!("refusing to serve on {addr}: there is no authentication, so only loopback is allowed");
-        return Err(io::Error::new(ErrorKind::PermissionDenied, m));
-    }
+    let addr = local_only(&listener)?;
     let shared = Arc::new(Shared {
         tables,
         run,
@@ -126,25 +124,35 @@ fn start(listener: TcpListener, tables: Tables, options: Options, run: Runner) -
         gate: Gate::new(options.max_running).with_trials(options.short_query),
         connections: Mutex::new(0),
         closed: Condvar::new(),
+        sessions: Sessions::default(),
     });
     // From here on, dropping the handle ends whatever was started.
-    let mut handle = ServerHandle { addr, shared: shared.clone(), acceptor: None, watcher: None, checkpoints: None };
+    let mut handle = ServerHandle { addr, shared: shared.clone(), acceptors: vec![], watcher: None, checkpoints: None };
     let s = shared.clone();
     let watch = move || s.running.watch(POLL);
     handle.watcher = Some(thread::Builder::new().name("jssdb-watch".into()).spawn(watch)?);
     let s = shared.clone();
     let checkpoints = move || s.tables.make_checkpoints();
     handle.checkpoints = Some(thread::Builder::new().name("jssdb-checkpoint".into()).spawn(checkpoints)?);
-    let accept = move || accept(&listener, &shared);
-    handle.acceptor = Some(thread::Builder::new().name("jssdb-accept".into()).spawn(accept)?);
+    handle.listen(addr, move || accept(&listener, &shared))?;
     Ok(handle)
+}
+
+/// The address, if only programs on this machine can reach it.
+fn local_only(listener: &TcpListener) -> io::Result<SocketAddr> {
+    let addr = listener.local_addr()?;
+    if !addr.ip().is_loopback() {
+        let m = format!("refusing to serve on {addr}: there is no authentication, so only loopback is allowed");
+        return Err(io::Error::new(ErrorKind::PermissionDenied, m));
+    }
+    Ok(addr)
 }
 
 /// Dropping the handle also shuts the server down.
 pub struct ServerHandle {
     addr: SocketAddr,
     shared: Arc<Shared>,
-    acceptor: Option<thread::JoinHandle<()>>,
+    acceptors: Vec<(SocketAddr, thread::JoinHandle<()>)>,
     watcher: Option<thread::JoinHandle<()>>,
     checkpoints: Option<thread::JoinHandle<()>>,
 }
@@ -152,6 +160,20 @@ pub struct ServerHandle {
 impl ServerHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Also answer clients that speak the protocol of PostgreSQL, on a listener of their own. They see the
+    /// same tables and share all limits. Fails unless `listener` is bound to a loopback address.
+    pub fn serve_postgres(&mut self, listener: TcpListener) -> io::Result<SocketAddr> {
+        let addr = local_only(&listener)?;
+        let shared = self.shared.clone();
+        self.listen(addr, move || postgres::accept(&listener, &shared))?;
+        Ok(addr)
+    }
+
+    fn listen(&mut self, addr: SocketAddr, accept: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        self.acceptors.push((addr, thread::Builder::new().name("jssdb-accept".into()).spawn(accept)?));
+        Ok(())
     }
 
     /// Stop accepting, close connections that are waiting for a request, stop running
@@ -166,10 +188,10 @@ impl Drop for ServerHandle {
         self.shared.stopping.store(true, Ordering::SeqCst);
         self.shared.running.stop();
         self.shared.tables.stop_checkpoints();
-        if let Some(t) = self.acceptor.take() {
+        for (addr, t) in self.acceptors.drain(..) {
             // The acceptor blocks in accept(); a connection wakes it up.
             while !t.is_finished() {
-                let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+                let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
                 thread::sleep(Duration::from_millis(1));
             }
             let _ = t.join();
@@ -200,6 +222,8 @@ struct Shared {
     connections: Mutex<usize>,
     /// Signalled whenever a connection ends.
     closed: Condvar,
+    /// Those of the PostgreSQL protocol, whose queries can be cancelled from another connection.
+    sessions: Sessions,
 }
 
 impl Shared {
@@ -254,7 +278,8 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
 /// fails when the server stops.
 struct Input<'a> {
     stream: &'a TcpStream,
-    end: Instant,
+    /// `None` waits for ever.
+    end: Option<Instant>,
     shared: &'a Shared,
 }
 
@@ -264,7 +289,7 @@ impl Read for Input<'_> {
             if self.shared.stopping() {
                 return Err(ErrorKind::ConnectionAborted.into());
             }
-            let left = self.end.saturating_duration_since(Instant::now());
+            let left = self.end.map_or(POLL, |end| end.saturating_duration_since(Instant::now()));
             if left.is_zero() {
                 return Err(ErrorKind::TimedOut.into());
             }
@@ -288,7 +313,7 @@ fn converse(socket: &Arc<TcpStream>, shared: &Shared) -> io::Result<()> {
     stream.set_write_timeout(Some(options.write_timeout))?;
     let mut session = Session::new(shared);
     loop {
-        let mut input = Input { stream, end: Instant::now() + options.read_timeout, shared };
+        let mut input = Input { stream, end: Some(Instant::now() + options.read_timeout), shared };
         let request = protocol::read_request(&mut input, options.max_request_bytes)?;
         let mut out = BufWriter::new(stream);
         match request {
@@ -325,7 +350,7 @@ fn converse(socket: &Arc<TcpStream>, shared: &Shared) -> io::Result<()> {
 /// error message. So discard what is in flight, for a short time.
 fn linger(stream: &TcpStream, shared: &Shared) -> io::Result<()> {
     stream.shutdown(Shutdown::Write)?;
-    let mut input = Input { stream, end: Instant::now() + Duration::from_millis(500), shared };
+    let mut input = Input { stream, end: Some(Instant::now() + Duration::from_millis(500)), shared };
     let mut sink = [0; 4096];
     while input.read(&mut sink)? > 0 {}
     Ok(())
@@ -387,22 +412,10 @@ fn answer(
                 Statement::Rollback => {
                     return session.rollback().map(|()| Answer::Changed { rows: 0, done: "rolled back" });
                 }
-                Statement::Define(d) => {
-                    session.check()?;
-                    if session.state() != session::State::Idle {
-                        let m = "CREATE TABLE and DROP TABLE cannot be part of a transaction yet";
-                        return Err(Failure::new("transaction", m));
-                    }
-                    return tables::define(shared, &d, &limited);
-                }
-                Statement::Load(l) => {
-                    drop(db);
-                    return session.load(&l, &limited);
-                }
-                change @ (Statement::Change(_) | Statement::Insert(_)) => {
+                write => {
                     // The session could not change its own version in place while this holds it.
                     drop(db);
-                    return session.write(&change, &limited);
+                    return session.write(&write, &limited);
                 }
             }
         }
@@ -410,14 +423,20 @@ fn answer(
     };
     session.check()?;
     let plan = validate(plan, &*db).map_err(bad_plan)?;
-    let run = shared.gate.run(&limited, |running, token| (shared.run)(&plan, &db, running, token));
-    let mut r = run.map_err(|e| stopped(shared, e))?;
-    if r.rows.len() > options.max_result_rows {
-        let m = format!("the result has {} rows, the limit is {}", r.rows.len(), options.max_result_rows);
-        return Err(Failure::new("limit", m));
-    }
+    let mut r = run_plan(shared, &db, &plan, &limited, &shared.run)?;
     if let Some(q) = query {
         q.strip_hidden(&mut r.schema, &mut r.rows);
     }
     Ok(Answer::Rows(r))
+}
+
+/// Execute a query when it is its turn.
+fn run_plan(shared: &Shared, db: &Database, plan: &ValidatedPlan, cancel: &Cancel, run: &Runner) -> Result<QueryResult, Failure> {
+    let r = shared.gate.run(cancel, |running, token| run(plan, db, running, token));
+    let r = r.map_err(|e| stopped(shared, e))?;
+    let limit = shared.options.max_result_rows;
+    if r.rows.len() > limit {
+        return Err(Failure::new("limit", format!("the result has {} rows, the limit is {limit}", r.rows.len())));
+    }
+    Ok(r)
 }

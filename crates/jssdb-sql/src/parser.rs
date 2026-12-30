@@ -3,6 +3,8 @@ use crate::{Res, semantic, syntax, too_large, unsupported};
 use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, MAX_DEPTH, MAX_REGEXES, TextFn, WindowFunc};
 use crate::types::{Type, Unit};
 use jssdb_types::{DataType, Meaning, Value};
+use crate::params::{Inferred, Params};
+use crate::Environment;
 use std::rc::Rc;
 
 /// Words that cannot be used as identifiers without quotes.
@@ -106,6 +108,8 @@ pub enum Func {
 pub enum Kind {
     Column { table: Option<String>, name: String },
     Literal(Value),
+    /// A parameter without a value, whose type is to be found out.
+    Param(usize, Inferred),
     Neg(Box<Ast>),
     Arith(ArithOp, Box<Ast>, Box<Ast>),
     Compare(CmpOp, Box<Ast>, Box<Ast>),
@@ -158,7 +162,7 @@ impl Kind {
     /// Not those inside a subquery.
     pub fn children(&self) -> Vec<&Ast> {
         match self {
-            Kind::Column { .. } | Kind::Literal(_) | Kind::Aggregate(_, None) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
+            Kind::Column { .. } | Kind::Literal(_) | Kind::Param(..) | Kind::Aggregate(_, None) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
             Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::Text(_, a)
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::Aggregate(_, Some(a)) | Kind::InSelect(a, _) => vec![a],
@@ -293,6 +297,13 @@ pub enum Statement {
     Rollback,
 }
 
+impl Input {
+    /// Not the single row of a SELECT without FROM.
+    fn is_named(&self) -> bool {
+        !matches!(self, Input::Table(t) if t == crate::ONE_ROW)
+    }
+}
+
 /// `name [(columns)] AS (SELECT ...)`.
 struct Definition {
     name: String,
@@ -304,6 +315,8 @@ struct Definition {
 
 struct Parser<'a> {
     sql: &'a str,
+    env: &'a Environment<'a>,
+    params: Params<'a>,
     tokens: Vec<Token>,
     at: usize,
     depth: usize,
@@ -314,8 +327,8 @@ struct Parser<'a> {
     definitions: Vec<Definition>,
 }
 
-pub fn parse(sql: &str, tokens: Vec<Token>) -> Res<Statement> {
-    let mut p = Parser { sql, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![] };
+pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -> Res<Statement> {
+    let mut p = Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![] };
     let s = if p.word("DELETE") {
         p.need_word("FROM")?;
         Statement::Edit(p.edit(false)?)
@@ -439,6 +452,7 @@ impl Parser<'_> {
             Tok::Quoted(w) => format!("identifier \"{}\"", clip(w)),
             Tok::Number(n) => format!("number {}", clip(n)),
             Tok::Str(_) => "a string".into(),
+            Tok::Param(n) => format!("parameter ${}", n + 1),
             Tok::Sym(s) => format!("'{s}'"),
             Tok::End => "end of query".into(),
         };
@@ -467,6 +481,23 @@ impl Parser<'_> {
             None => self.unexpected(what),
         }
     }
+    /// The name of a table, which may have `public.` before it: all tables are in that schema.
+    fn table(&mut self, what: &str) -> Res<String> {
+        let pos = self.pos();
+        let name = self.ident(what)?;
+        if !self.is_sym(".") {
+            return Ok(name);
+        }
+        if name != "public" {
+            return unsupported(pos, "schema-qualified table names, except for the schema public");
+        }
+        self.advance();
+        let name = self.ident(what)?;
+        if self.is_sym(".") {
+            return unsupported(pos, "names with more than two parts");
+        }
+        Ok(name)
+    }
     /// `[AS] name`.
     fn alias(&mut self) -> Res<Option<String>> {
         if self.word("AS") { self.ident("an alias").map(Some) } else { Ok(self.try_ident()) }
@@ -486,10 +517,7 @@ impl Parser<'_> {
     /// What follows `DELETE FROM` or `UPDATE`.
     fn edit(&mut self, update: bool) -> Res<Edit> {
         let pos = self.pos();
-        let table = self.ident("a table name")?;
-        if matches!(self.tok(), Tok::Sym(".")) {
-            return unsupported(pos, "schema-qualified table names");
-        }
+        let table = self.table("a table name")?;
         // Neither is reserved, but none of them is meant as an alias here.
         let alias = if self.is_word("SET") || self.is_word("RETURNING") { None } else { self.alias()? };
         let mut set = Vec::new();
@@ -518,10 +546,7 @@ impl Parser<'_> {
     /// What follows `INSERT INTO`.
     fn insert(&mut self) -> Res<Insert> {
         let pos = self.pos();
-        let table = self.ident("a table name")?;
-        if matches!(self.tok(), Tok::Sym(".")) {
-            return unsupported(pos, "schema-qualified table names");
-        }
+        let table = self.table("a table name")?;
         // A parenthesis may also begin a query.
         let next = self.tokens.get(self.at + 1).map(|t| &t.tok);
         let query = match next {
@@ -852,10 +877,10 @@ impl Parser<'_> {
             }
         }
         if self.word("LIMIT") {
-            s.limit = Some(self.count("LIMIT")?);
+            s.limit = self.row_count("LIMIT")?;
         }
         if self.word("OFFSET") {
-            s.offset = self.count("OFFSET")?;
+            s.offset = self.row_count("OFFSET")?.unwrap_or(0);
         }
         Ok(s)
     }
@@ -883,13 +908,24 @@ impl Parser<'_> {
         while self.sym(",") {
             items.push(self.item()?);
         }
-        if matches!(self.tok(), Tok::End | Tok::Sym(";" | ")")) || self.is_word("UNION") {
-            return unsupported(self.pos(), "SELECT without FROM");
+        let at = self.pos();
+        let mut from = Vec::new();
+        if self.env.postgres && !self.is_word("FROM") {
+            if let Some(Item::Star { pos, .. }) = items.iter().find(|i| matches!(i, Item::Star { .. })) {
+                return syntax(*pos, "SELECT * needs FROM");
+            }
+            // One row, from a table that only the caller's catalog has.
+            let input = Input::Table(crate::ONE_ROW.into());
+            from.push(Source { input, name: None, columns: vec![], pos: at, on: None, join: Join::Inner });
+        } else {
+            if matches!(self.tok(), Tok::End | Tok::Sym(";" | ")")) || self.is_word("UNION") {
+                return unsupported(at, "SELECT without FROM");
+            }
+            self.need_word("FROM")?;
+            from.push(self.source()?);
         }
-        self.need_word("FROM")?;
-        let mut from = vec![self.source()?];
         let mut comma = false;
-        loop {
+        while from[0].input.is_named() {
             if self.sym(",") {
                 from.push(self.source()?);
                 comma = true;
@@ -946,16 +982,35 @@ impl Parser<'_> {
             self.at += 3;
             return Ok(Item::Star { table, pos });
         }
+        let first = self.at;
         let ast = self.expr()?;
         let end = self.tokens[self.at - 1].end;
         let alias = self.alias()?;
         let name = match (&alias, &ast.kind) {
             (Some(a), _) => a.clone(),
             (None, Kind::Column { name, .. }) => name.clone(),
+            _ if self.env.postgres => self.postgres_name(first, &ast.kind),
             // The expression as written.
             _ => self.sql[pos..end].to_string(),
         };
         Ok(Item::Expr { ast, alias, name })
+    }
+
+    /// What PostgreSQL calls a column without an alias. Programs look for `count` and the like.
+    fn postgres_name(&self, first: usize, kind: &Kind) -> String {
+        match kind {
+            Kind::Column { name, .. } => return name.clone(),
+            Kind::Case(..) => return "case".into(),
+            Kind::Cast(x, _) if !matches!(x.kind, Kind::Literal(_)) => return self.postgres_name(first, &x.kind),
+            _ => {}
+        }
+        let tok = |i: usize| self.tokens.get(first + i).map(|t| &t.tok);
+        let qualified = tok(1) == Some(&Tok::Sym("."));
+        match (tok(if qualified { 2 } else { 0 }), tok(if qualified { 3 } else { 1 })) {
+            (Some(Tok::Word(w)), Some(Tok::Sym("("))) if !matches!(kind, Kind::Arith(..) | Kind::Compare(..)) => w.to_ascii_lowercase(),
+            (Some(Tok::Word(w)), _) if self.at == first + 1 && self.env.constant(w).is_some() => w.to_ascii_lowercase(),
+            _ => "?column?".into(),
+        }
     }
 
     fn source(&mut self) -> Res<Source> {
@@ -966,13 +1021,12 @@ impl Parser<'_> {
             self.need_sym(")")?;
             (Input::Subquery(s.into()), None)
         } else {
-            let t = self.ident("a table name or subquery")?;
-            match self.tok() {
-                Tok::Sym(".") => return unsupported(pos, "schema-qualified table names"),
-                Tok::Sym("(") => return unsupported(pos, "table functions"),
-                _ => {}
+            let qualified = self.next_is(&Tok::Sym("."));
+            let t = self.table("a table name or subquery")?;
+            if self.is_sym("(") {
+                return unsupported(pos, "table functions");
             }
-            match self.definitions.iter().rfind(|d| d.name == t) {
+            match self.definitions.iter().rfind(|d| d.name == t && !qualified) {
                 Some(d) => {
                     let deepest = self.depth + d.height;
                     if deepest > MAX_DEPTH {
@@ -1009,6 +1063,21 @@ impl Parser<'_> {
             }
         }
         Ok(Order { ast, descending, nulls_first })
+    }
+
+    /// After LIMIT or OFFSET. NULL stands for none.
+    fn row_count(&mut self, what: &str) -> Res<Option<u64>> {
+        let pos = self.pos();
+        let Tok::Param(n) = *self.tok() else { return self.count(what).map(Some) };
+        self.advance();
+        match self.params.constant(n, Type::Int64).map_err(|m| semantic_at(pos, m))? {
+            Value::Null => Ok(None),
+            Value::Int64(n) => match u64::try_from(n) {
+                Ok(n) => Ok(Some(n)),
+                Err(_) => semantic(pos, format!("{what} must not be negative")),
+            },
+            _ => semantic(pos, format!("{what} needs an integer")),
+        }
     }
 
     fn count(&mut self, what: &str) -> Res<u64> {
@@ -1145,14 +1214,14 @@ impl Parser<'_> {
             self.node(pos, kind)?
         } else if self.word("LIKE") {
             let at = self.pos();
-            let pattern = self.sum()?;
-            let Kind::Literal(Value::Utf8(p)) = &pattern.kind else {
-                return unsupported(at, "LIKE with anything but a string literal");
-            };
+            let pattern = self.string("LIKE with anything but a string literal")?;
             if self.is_word("ESCAPE") {
                 return unsupported(self.pos(), "ESCAPE");
             }
-            self.node(pos, Kind::Text(TextFn::like(p), x.into()))?
+            match pattern {
+                Some(p) => self.node(pos, Kind::Text(TextFn::like(&p), x.into()))?,
+                None => self.node(at, Kind::Literal(Value::Null))?.cast(Type::Bool),
+            }
         } else if not {
             return self.unexpected("BETWEEN, IN or LIKE");
         } else {
@@ -1161,12 +1230,29 @@ impl Parser<'_> {
         if not { self.node(pos, Kind::Not(a.into())) } else { Ok(a) }
     }
 
+    /// A string literal or a parameter with a text, `None` if that is NULL.
+    fn string(&mut self, otherwise: &str) -> Res<Option<String>> {
+        let at = self.pos();
+        if let Tok::Param(n) = *self.tok() {
+            self.advance();
+            return match self.params.constant(n, Type::Utf8).map_err(|m| semantic_at(at, m))? {
+                Value::Utf8(s) => Ok(Some(s)),
+                Value::Null => Ok(None),
+                _ => unsupported(at, otherwise),
+            };
+        }
+        match self.sum()?.kind {
+            Kind::Literal(Value::Utf8(s)) => Ok(Some(s)),
+            _ => unsupported(at, otherwise),
+        }
+    }
+
     fn list_item(&mut self) -> Res<Ast> {
         let pos = self.pos();
         let a = self.sum()?;
         let constant = match &a.kind {
             Kind::Cast(x, _) => matches!(x.kind, Kind::Literal(_)),
-            k => matches!(k, Kind::Literal(_)),
+            k => matches!(k, Kind::Literal(_) | Kind::Param(..)),
         };
         if !constant {
             return unsupported(pos, "IN with anything but literals");
@@ -1248,12 +1334,23 @@ impl Parser<'_> {
         if self.sym("-") {
             // The sign belongs to the literal, which makes i64::MIN expressible.
             if matches!(self.tok(), Tok::Number(_)) {
-                return self.number(pos, true);
+                let n = self.number(pos, true)?;
+                return self.casts(pos, n);
             }
             let a = self.nested(Self::unary)?;
             return self.node(pos, Kind::Neg(a.into()));
         }
-        self.primary()
+        let a = self.primary()?;
+        self.casts(pos, a)
+    }
+
+    /// `a::type`, any number of times.
+    fn casts(&mut self, pos: usize, mut a: Ast) -> Res<Ast> {
+        while self.sym("::") {
+            let ty = self.data_type()?;
+            a = self.node(pos, Kind::Cast(a.into(), ty))?;
+        }
+        Ok(a)
     }
 
     fn number(&mut self, pos: usize, negative: bool) -> Res<Ast> {
@@ -1283,6 +1380,10 @@ impl Parser<'_> {
             let v = Value::Utf8(s.clone());
             self.advance();
             return self.node(pos, Kind::Literal(v));
+        }
+        if let Tok::Param(n) = *self.tok() {
+            self.advance();
+            return self.params.ast(n, pos).or_else(|m| semantic(pos, m));
         }
         if self.sym("(") {
             if self.at_select() {
@@ -1316,6 +1417,9 @@ impl Parser<'_> {
             self.need_sym(")")?;
             return self.node(pos, Kind::Exists(s.into()));
         }
+        if let Some(v) = self.constant() {
+            return self.node(pos, Kind::Literal(v));
+        }
         if matches!(self.tok(), Tok::Word(_)) && self.next_is(&Tok::Sym("(")) {
             // Before `ident`, so that e.g. LEFT(x, 1) is reported as a function.
             let Tok::Word(w) = self.tok().clone() else { unreachable!("matched above") };
@@ -1334,14 +1438,32 @@ impl Parser<'_> {
         }
         let kind = if self.sym(".") {
             let name = self.ident("a column name")?;
-            if matches!(self.tok(), Tok::Sym(".")) {
+            if first == "public" && self.sym(".") {
+                Kind::Column { table: Some(name), name: self.ident("a column name")? }
+            } else if self.is_sym(".") {
                 return unsupported(pos, "names with more than two parts");
+            } else {
+                Kind::Column { table: Some(first), name }
             }
-            Kind::Column { table: Some(first), name }
         } else {
             Kind::Column { table: None, name: first }
         };
         self.node(pos, kind)
+    }
+
+    /// `name`, `name()` or `pg_catalog.name()`, if the caller has given it a value.
+    fn constant(&mut self) -> Option<Value> {
+        let tok = |i: usize| self.tokens.get(self.at + i).map(|t| &t.tok);
+        let qualified = matches!(tok(0), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("pg_catalog")) && tok(1) == Some(&Tok::Sym("."));
+        let at = if qualified { 2 } else { 0 };
+        let Some(Tok::Word(w)) = tok(at) else { return None };
+        let value = self.env.constant(w)?.clone();
+        let call = tok(at + 1) == Some(&Tok::Sym("("));
+        if call && tok(at + 2) != Some(&Tok::Sym(")")) || !call && matches!(tok(at + 1), Some(Tok::Sym("."))) {
+            return None;
+        }
+        self.at += at + if call { 3 } else { 1 };
+        Some(value)
     }
 
     /// After `CASE`.
@@ -1552,8 +1674,9 @@ impl Parser<'_> {
                 self.word("PRECISION");
                 Type::Float64
             }
-            "BIGINT" => Type::Int64,
-            "BOOLEAN" => Type::Bool,
+            "FLOAT8" => Type::Float64,
+            "BIGINT" | "INT8" => Type::Int64,
+            "BOOLEAN" | "BOOL" => Type::Bool,
             "DATE" => Type::Date,
             "TIMESTAMP" => Type::Timestamp,
             "VARCHAR" | "TEXT" => Type::Utf8,
@@ -1577,6 +1700,10 @@ impl Parser<'_> {
             _ => return unsupported(pos, format!("type '{}'", clip(&name))),
         })
     }
+}
+
+fn semantic_at(at: usize, m: String) -> crate::Failure {
+    (at, crate::ErrorKind::Semantic, m)
 }
 
 /// Keeps error messages short whatever the input.
