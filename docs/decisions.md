@@ -82,7 +82,13 @@ a separate term for grouped rows, brought the median error from 3.2 to about 1.4
 
 **Rejected: four interleaved accumulators** for exact sums. No gain; splitting made them obsolete.
 
-**Rejected: storing the join's build side in key order.** 74 to 78 ms, against 71 ms.
+**Kept after all: storing the join's build side in key order.** First rejected with 74 to 78 ms against
+71 ms. It pays if the columns go straight from the table to their final place, with no gathering, no
+index and, if every key of the range occurs, no lookup either. Rough timings on a busy machine: 72 to
+27 ms with one thread, 21 to 7 ms with 16.
+
+**Kept: probing the hash index in rounds.** Checking one row after the other, with a branch on each
+hit, took about twice as long.
 
 **Rejected: other batch sizes.** 1024, 2048 and 4096 rows made no difference.
 

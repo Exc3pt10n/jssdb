@@ -15,6 +15,10 @@ steps. Join builds, aggregates and sorts are materialised first.
 - Workers claim 32 batches at a time from a shared counter. The worker count is capped by
   the work left after zone-map pruning.
 - Joins and groupings on dense integer keys index an array directly; others are hashed.
+- Workers build a join index together through atomics. If the keys are dense and unique, the build
+  columns are stored in key order instead, unless moving them costs more than the probes save. A build
+  side that is a whole table is not copied first.
+- Probes look up a whole batch at a time without branches on hits, so that cache misses overlap.
 - With many groups, workers first scatter rows by key, and then each key range is grouped by
   one worker alone.
 - Exact float sums split each value into two parts that add up without rounding error (after
@@ -29,7 +33,7 @@ steps. Join builds, aggregates and sorts are materialised first.
   buckets, which workers sort and write out independently, so there is no merge. Buckets past a
   larger limit are skipped.
 
-Not parallel yet: join builds.
+Not parallel yet: turning a result without a sort into rows.
 
 The [JIT](jit.md) and the [GPU](gpu.md) are separate backends for scans with filters, projections
 and one aggregation. The [engine](engine.md) chooses among the three.

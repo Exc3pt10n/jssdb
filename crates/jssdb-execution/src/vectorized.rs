@@ -507,22 +507,6 @@ impl<'a> Gathered<'a> {
         self.len += rows.len();
     }
 
-    fn concat(&mut self, other: Gathered<'a>) {
-        match (&mut self.data, other.data) {
-            (Data::Unused, _) => return,
-            (Data::I64(a), Data::I64(b)) => a.to_mut().extend_from_slice(&b),
-            (Data::F64(a), Data::F64(b)) => a.to_mut().extend_from_slice(&b),
-            (Data::Str(a), Data::Str(b)) => a.extend(b),
-            _ => unreachable!("workers share one plan"),
-        }
-        if !self.valid.is_empty() || !other.valid.is_empty() {
-            self.valid.resize(self.len, true);
-            self.valid.extend_from_slice(&other.valid);
-            self.valid.resize(self.len + other.len, true);
-        }
-        self.len += other.len;
-    }
-
     fn finish(self, ty: Option<DataType>) -> Vector<'a> {
         let n = self.len;
         let data = match (ty, self.data) {
@@ -532,12 +516,6 @@ impl<'a> Gathered<'a> {
         let valid = (!self.valid.is_empty()).then(|| k::pack(n, |i| self.valid[i]).into());
         Vector { data, valid }
     }
-}
-
-fn gather<'a>(v: &Vector<'a>, ty: Option<DataType>, rows: &[u32]) -> Vector<'a> {
-    let mut g = Gathered::new(ty);
-    g.append(v, rows);
-    g.finish(ty)
 }
 
 fn int_at(v: &Vector, i: usize) -> Option<i64> {
@@ -889,7 +867,8 @@ impl<'a> Exec<'a> {
                 let (mut l, mut r) = (l.to_vec(), r.to_vec());
                 on.iter().for_each(|(a, b)| (l[*a], r[*b]) = (true, true));
                 let mut p = self.pipeline(left, &l)?;
-                p.ops.push(Op::Probe(self.build(on, right, &rt, &r, probe_types, build_types)?));
+                let rows = p.batches(self.opts.batch) * self.opts.batch;
+                p.ops.push(Op::Probe(self.build(on, right, &r, rows, probe_types, build_types)?));
                 Ok(p)
             }
             _ => Ok(Pipeline::chunks(self.chunks(node)?, self.opts.batch)),

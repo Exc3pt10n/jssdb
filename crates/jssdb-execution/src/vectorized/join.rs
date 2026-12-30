@@ -1,169 +1,633 @@
 //! Hash join: building the index over the build side and probing it.
+//!
+//! Workers build together. They share arrays of relaxed atomics, which need no
+//! further ordering: an insert reads only its own slot and the finished columns, and
+//! probing starts after all inserts. Scheduling decides the order of rows with equal
+//! keys, which no result depends on: rows are bags until sorted, and sorting breaks
+//! ties by value.
 
 use super::*;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64};
+use std::sync::{Mutex, PoisonError};
 
+/// Finds the first build row for a key. Rows are stored plus one and 0 means none,
+/// because zeroed memory is free until it is used.
 enum JoinIndex {
+    /// Unique keys: the build columns themselves are stored in key order, so row
+    /// `key - min` has the key if `present`, which is empty if every row is there.
+    Direct { min: i64, rows: usize, present: Vec<u8> },
     /// First row for key `min + i`; used when build keys are dense integers.
     Dense { min: i64, first: Vec<u32> },
-    Int(HashMap<i64, u32, IntHash>),
-    Bytes(HashMap<Vec<u8>, u32, IntHash>),
+    /// Open addressing with one slot per distinct key: low half of the hash, first row.
+    Hash { slots: Vec<u64>, hash: IntHash },
 }
 
 /// Build side of a hash join: columns plus key -> first row, chained by `next`.
 pub(super) struct JoinTable<'a> {
     probe_keys: Vec<usize>,
+    build_keys: Vec<usize>,
     /// Types of the output columns; `None` for those no later operator reads.
     probe_types: Vec<Option<DataType>>,
     build_types: Vec<Option<DataType>>,
     cols: Vec<Vector<'a>>,
     index: JoinIndex,
+    /// Next row with the same key, stored like in the index.
     next: Vec<u32>,
     /// No key occurs twice, so `next` need not be followed.
     unique: bool,
 }
 
-const END: u32 = u32::MAX;
+/// Hash the keys of some rows, leaving out those with a NULL.
+fn hash_rows(cols: &[Vector], keys: &[usize], hash: &IntHash, rows: impl Iterator<Item = usize>, out: &mut Vec<(u32, u64)>) {
+    use std::hash::{BuildHasher, Hasher};
+    out.clear();
+    if let [k] = keys
+        && let Vector { data: Data::I64(d), valid: None } = &cols[*k]
+    {
+        out.extend(rows.map(|i| (i as u32, hash.hash_one(d[i]))));
+        return;
+    }
+    let one = |i: usize| {
+        let mut h = hash.build_hasher();
+        for k in keys {
+            if cols[*k].valid.as_ref().is_some_and(|v| !get_bit(v, i)) {
+                return None;
+            }
+            match &cols[*k].data {
+                Data::I64(d) => h.write_i64(d[i]),
+                Data::ConstI64(c) => h.write_i64(*c),
+                Data::F64(d) => h.write_u64(canonical_f64(d[i]).to_bits()),
+                Data::ConstF64(c) => h.write_u64(canonical_f64(*c).to_bits()),
+                Data::Bool(b) => h.write_u64(u64::from(get_bit(b, i))),
+                d => h.write(d.text(i).as_bytes()),
+            }
+        }
+        Some((i as u32, h.finish()))
+    };
+    out.extend(rows.filter_map(one));
+}
 
-/// Encode a join key, or return false if any part is NULL.
-fn join_key(cols: &[Vector], keys: &[usize], i: usize, buf: &mut Vec<u8>) -> bool {
-    buf.clear();
-    keys.iter().all(|c| {
-        encode_key(&cols[*c], i, buf);
-        cols[*c].valid.as_ref().is_none_or(|v| get_bit(v, i))
-    })
+/// Equality of two non-null key cells of one type. Equal cells have equal hashes.
+#[inline]
+fn same_cell(a: &Vector, i: usize, b: &Vector, j: usize) -> bool {
+    let float = |d: &Data, i: usize| match d {
+        Data::F64(d) => canonical_f64(d[i]).to_bits(),
+        Data::ConstF64(c) => canonical_f64(*c).to_bits(),
+        _ => unreachable!("validated key types"),
+    };
+    match (&a.data, &b.data) {
+        (Data::I64(_) | Data::ConstI64(_), _) => int_at(a, i) == int_at(b, j),
+        (Data::Bool(x), Data::Bool(y)) => get_bit(x, i) == get_bit(y, j),
+        (x @ (Data::F64(_) | Data::ConstF64(_)), y) => float(x, i) == float(y, j),
+        (x, y) => x.text(i) == y.text(j),
+    }
+}
+
+/// Rows of `v` as output of a join. `None` marks a column that nobody reads.
+fn gather<'a>(v: &Vector<'a>, ty: Option<DataType>, rows: &[u32]) -> Vector<'a> {
+    if let (Some(_), Data::Dict(codes, d)) = (ty, &v.data) {
+        let bits = |b: &Bits| k::pack(rows.len(), |i| get_bit(b, rows[i] as usize)).into();
+        let codes = rows.iter().map(|r| codes[*r as usize]).collect();
+        return Vector { data: Data::Dict(codes, d), valid: v.valid.as_ref().map(bits) };
+    }
+    let mut g = Gathered::with_capacity(ty, rows.len());
+    g.append(v, rows);
+    g.finish(ty)
 }
 
 impl<'a> JoinTable<'a> {
-    fn first(&self, cols: &[Vector], i: usize, buf: &mut Vec<u8>) -> u32 {
-        let hit = match &self.index {
-            JoinIndex::Dense { min, first } => int_at(&cols[self.probe_keys[0]], i)
-                .and_then(|k| first.get((k as u64).wrapping_sub(*min as u64) as usize)),
-            JoinIndex::Int(m) => int_at(&cols[self.probe_keys[0]], i).and_then(|k| m.get(&k)),
-            JoinIndex::Bytes(m) => {
-                join_key(cols, &self.probe_keys, i, buf).then(|| m.get(buf)).flatten()
+    fn matches(&self, cols: &[Vector], i: u32, row: u32) -> bool {
+        let mut keys = self.probe_keys.iter().zip(&self.build_keys);
+        keys.all(|(p, b)| same_cell(&cols[*p], i as usize, &self.cols[*b], row as usize))
+    }
+
+    /// Find a row slot by slot, checking keys. Only for rows that share half a hash
+    /// with a different key.
+    #[cold]
+    fn search(&self, slots: &[u64], h: u64, cols: &[Vector], i: u32) -> Option<u32> {
+        let mut at = home(h, slots.len());
+        loop {
+            let row = (slots[at] as u32).checked_sub(1)?;
+            if slots[at] >> 32 == h & LOW && self.matches(cols, i, row) {
+                return Some(row);
             }
+            at = (at + 1) & (slots.len() - 1);
+        }
+    }
+
+    /// Find the first build row for each live probe row; those without one are left
+    /// out. Hits are often unpredictable branches, which would also keep the CPU from
+    /// loading ahead, so write every candidate and advance only on a hit.
+    fn first_rows(&self, b: &Batch<'a>, left: &mut Vec<u32>, right: &mut Vec<u32>) {
+        let live = k::count(&b.sel) as usize;
+        left.resize(live + 1, 0);
+        right.resize(live + 1, 0);
+        // As slices, whose place in memory the compiler knows to be fixed.
+        let (to_left, to_right) = (&mut left[..], &mut right[..]);
+        let mut n = 0;
+        let mut put = |i: u32, row: u32, hit: bool| {
+            to_left[n] = i;
+            to_right[n] = row;
+            n += usize::from(hit);
         };
-        hit.copied().unwrap_or(END)
+        let place = |k: i64, min: i64| (k as u64).wrapping_sub(min as u64) as usize;
+        match &self.index {
+            JoinIndex::Direct { min, rows, present } if present.is_empty() => {
+                let (sel, d) = live_ints(b, self.probe_keys[0]);
+                k::for_each_set(&sel, |i| {
+                    let at = place(d[i], *min);
+                    put(i as u32, at as u32, at < *rows);
+                });
+            }
+            JoinIndex::Direct { min, present, .. } => {
+                let (sel, d) = live_ints(b, self.probe_keys[0]);
+                k::for_each_set(&sel, |i| {
+                    let at = place(d[i], *min);
+                    put(i as u32, at as u32, present.get(at).is_some_and(|p| *p != 0));
+                });
+            }
+            JoinIndex::Dense { min, first } => {
+                let (sel, d) = live_ints(b, self.probe_keys[0]);
+                k::for_each_set(&sel, |i| {
+                    let row = first.get(place(d[i], *min)).copied().unwrap_or(0);
+                    put(i as u32, row.wrapping_sub(1), row != 0);
+                });
+            }
+            JoinIndex::Hash { slots, hash } => {
+                let mut rows = Vec::with_capacity(live);
+                k::for_each_set(&b.sel, |i| rows.push(i));
+                let mut open = Vec::new();
+                hash_rows(&b.cols, &self.probe_keys, hash, rows.into_iter(), &mut open);
+                // Every round looks at the next slot of all undecided rows. A slot with
+                // the same half hash is taken for a hit and checked afterwards.
+                let (mut found, mut hits) = (vec![(0, 0, 0); live + 1], 0);
+                let mut step = 0;
+                while !open.is_empty() {
+                    let mut kept = 0;
+                    for j in 0..open.len() {
+                        let (i, h) = open[j];
+                        let slot = slots[(home(h, slots.len()) + step) & (slots.len() - 1)];
+                        let (used, alike) = (slot as u32 != 0, slot >> 32 == h & LOW);
+                        found[hits] = (i, slot as u32, h);
+                        hits += usize::from(used & alike);
+                        open[kept] = (i, h);
+                        kept += usize::from(used & !alike);
+                    }
+                    open.truncate(kept);
+                    step += 1;
+                }
+                for &(i, row, h) in &found[..hits] {
+                    if self.matches(&b.cols, i, row - 1) {
+                        put(i, row - 1, true);
+                    } else if let Some(row) = self.search(slots, h, &b.cols, i) {
+                        put(i, row, true);
+                    }
+                }
+            }
+        }
+        left.truncate(n);
+        right.truncate(n);
     }
 
     /// Join one probe batch, emitting output batches of bounded size.
     pub(super) fn probe(&self, b: &Batch<'a>, max: usize, emit: Sink<'_, 'a>) -> Result<()> {
-        let (mut left, mut right, mut buf) = (Vec::new(), Vec::new(), Vec::new());
-        let mut flush = |left: &mut Vec<u32>, right: &mut Vec<u32>| -> Result<()> {
+        // The hash index finds rows out of order; the others keep the order, so if
+        // every row has one match, the probe columns stay as they are.
+        let in_order = self.unique && !matches!(self.index, JoinIndex::Hash { .. });
+        let mut flush = |left: &[u32], right: &[u32]| -> Result<()> {
             if left.is_empty() {
                 return Ok(());
             }
-            let l = b.cols.iter().zip(&self.probe_types).map(|(c, t)| gather(c, *t, left));
+            let all = in_order && left.len() == b.len;
+            let l = b.cols.iter().zip(&self.probe_types).map(|(c, t)| match t {
+                Some(_) if all => c.clone(),
+                _ => gather(c, *t, left),
+            });
             let r = self.cols.iter().zip(&self.build_types).map(|(c, t)| gather(c, *t, right));
-            let cols = l.chain(r).collect();
-            let len = left.len();
-            left.clear();
-            right.clear();
+            let (cols, len) = (l.chain(r).collect(), left.len());
             emit(Batch { len, cols, sel: ones(len).into() })
         };
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        self.first_rows(b, &mut left, &mut right);
         if self.unique {
-            // At most one match per row: write every candidate and advance only on
-            // a hit, because hits are often unpredictable branches.
-            let live = k::count(&b.sel) as usize;
-            left.resize(live + 1, 0);
-            right.resize(live + 1, 0);
-            let mut n = 0;
-            let mut put = |i: usize, row: u32| {
-                left[n] = i as u32;
-                right[n] = row;
-                n += usize::from(row != END);
-            };
-            match (&self.index, &b.cols[self.probe_keys[0]]) {
-                (JoinIndex::Dense { min, first }, Vector { data: Data::I64(d), valid: None }) => {
-                    k::for_each_set(&b.sel, |i| {
-                        let at = (d[i] as u64).wrapping_sub(*min as u64) as usize;
-                        put(i, first.get(at).copied().unwrap_or(END));
-                    });
-                }
-                _ => k::for_each_set(&b.sel, |i| put(i, self.first(&b.cols, i, &mut buf))),
-            }
-            left.truncate(n);
-            right.truncate(n);
-            return flush(&mut left, &mut right);
+            return flush(&left, &right);
         }
-        for w in 0..b.sel.len() {
-            let mut m = b.sel[w];
-            while m != 0 {
-                let i = w * 64 + m.trailing_zeros() as usize;
-                m &= m - 1;
-                let mut row = self.first(&b.cols, i, &mut buf);
-                while row != END {
-                    left.push(i as u32);
-                    right.push(row);
-                    if left.len() == max {
-                        flush(&mut left, &mut right)?;
-                    }
-                    row = self.next[row as usize];
+        let (mut l, mut r) = (Vec::with_capacity(max), Vec::with_capacity(max));
+        for (i, first) in left.into_iter().zip(right) {
+            let mut row = first + 1;
+            while row != 0 {
+                l.push(i);
+                r.push(row - 1);
+                if l.len() == max {
+                    flush(&l, &r)?;
+                    l.clear();
+                    r.clear();
                 }
+                row = self.next[row as usize - 1];
             }
         }
-        flush(&mut left, &mut right)
+        flush(&l, &r)
     }
 }
 
+/// The live rows whose integer key is not NULL, and the keys. One loop over a plain
+/// slice then serves every case, which also keeps it small enough to be inlined.
+fn live_ints<'v>(b: &'v Batch, c: usize) -> (Cow<'v, [u64]>, Cow<'v, [i64]>) {
+    let keys = match &b.cols[c].data {
+        Data::I64(d) => Cow::Borrowed(&d[..]),
+        Data::ConstI64(c) => vec![*c; b.len].into(),
+        _ => unreachable!("integer key"),
+    };
+    (active(&b.sel, &b.cols[c].valid), keys)
+}
+
+/// The part of a hash that a slot keeps. Unit tests keep one bit, so that different
+/// keys often look alike.
+const LOW: u64 = if cfg!(test) { 1 } else { u32::MAX as u64 };
+
+/// Where to start looking for a hash among `slots`, a power of two of at least 2.
+/// The high bits depend on every bit of the key.
+#[inline]
+fn home(h: u64, slots: usize) -> usize {
+    (h >> (64 - slots.trailing_zeros())) as usize
+}
+
+/// Zeroed atomics. The memory is first touched, and so paid for, by the workers.
+macro_rules! atomics {
+    ($atomic:ident, $n:expr) => {
+        vec![0; $n].into_iter().map($atomic::new).collect::<Vec<_>>()
+    };
+}
+
+/// The plain values again; compiles to nothing.
+macro_rules! plain {
+    ($v:expr) => {
+        $v.into_iter().map(|x| x.into_inner()).collect::<Vec<_>>()
+    };
+}
+
+/// Swap a shared value. `alone` avoids the locked instruction, which costs more than
+/// the rest of an insert.
+macro_rules! swap {
+    ($slot:expr, $new:expr, $alone:expr) => {{
+        let (slot, new) = (&$slot, $new);
+        if $alone {
+            let old = slot.load(Ordering::Relaxed);
+            slot.store(new, Ordering::Relaxed);
+            old
+        } else {
+            slot.swap(new, Ordering::Relaxed)
+        }
+    }};
+}
+
+/// Call `f` with row and key for each row whose key is not NULL.
+#[inline(always)]
+fn each_int(v: &Vector, rows: Range<usize>, mut f: impl FnMut(usize, i64)) {
+    match v {
+        Vector { data: Data::I64(d), valid: None } => {
+            rows.clone().zip(&d[rows]).for_each(|(i, k)| f(i, *k));
+        }
+        _ => rows.for_each(|i| {
+            if let Some(k) = int_at(v, i) {
+                f(i, k);
+            }
+        }),
+    }
+}
+
+type Job<'j> = Box<dyn FnOnce() + Send + 'j>;
+
 impl<'a> Exec<'a> {
-    #[allow(clippy::needless_range_loop)] // Rows index several arrays at once.
+    /// Run `f` on pieces of `0..rows`, on several threads if that is worth it.
+    fn by_rows(&self, rows: usize, f: impl Fn(Range<usize>) + Sync) -> Result<()> {
+        let piece = self.opts.batch * MORSEL_BATCHES;
+        let next = AtomicUsize::new(0);
+        let work = || {
+            loop {
+                let begin = next.fetch_add(piece, Ordering::Relaxed);
+                if begin >= rows {
+                    return Ok(());
+                }
+                self.cancel.check()?;
+                f(begin..(begin + piece).min(rows));
+            }
+        };
+        spread(self.workers(rows), &|| next.load(Ordering::Relaxed) < rows, &work).into_iter().collect()
+    }
+
+    fn workers(&self, rows: usize) -> usize {
+        self.opts.threads.min(rows.div_ceil(self.opts.batch * MORSEL_BATCHES)).max(1)
+    }
+
+    /// The build side as whole columns, and its number of rows.
+    fn build_side(&self, right: &'a Node, types: &[Option<DataType>], read: &[bool]) -> Result<(Vec<Vector<'a>>, usize)> {
+        let p = self.pipeline(right, read)?;
+        if let (Source::Table { cols, rows, .. }, []) = (&p.source, &p.ops[..]) {
+            // A whole table is used where it is.
+            self.limits.check(*rows)?;
+            let unused = || Vector { data: Data::Unused, valid: None };
+            let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| read_column(c, 0, *rows));
+            return Ok((cols.iter().map(read).collect(), *rows));
+        }
+        let held = AtomicUsize::new(0);
+        let parts = self.fold(&p, || self.collector(types, &held))?;
+        let count = held.load(Ordering::Relaxed);
+        let mut by_col: Vec<Vec<Gathered>> = types.iter().map(|_| vec![]).collect();
+        for p in parts {
+            by_col.iter_mut().zip(p.cols).for_each(|(c, g)| c.push(g));
+        }
+        let cols = by_col.into_iter().zip(types).map(|(pieces, t)| Ok(self.concat(pieces, count)?.finish(*t)));
+        Ok((cols.collect::<Result<_>>()?, count))
+    }
+
+    /// Join the pieces of one column that the workers gathered.
+    fn concat(&self, mut pieces: Vec<Gathered<'a>>, count: usize) -> Result<Gathered<'a>> {
+        if pieces.len() == 1 {
+            return Ok(pieces.remove(0));
+        }
+        let valid = if pieces.iter().all(|p| p.valid.is_empty()) {
+            vec![]
+        } else {
+            let bits = |p: &Gathered| p.valid.iter().copied().chain(std::iter::repeat(true)).take(p.len).collect::<Vec<_>>();
+            pieces.iter().flat_map(bits).collect()
+        };
+        macro_rules! copy {
+            ($kind:ident, $zero:expr) => {{
+                let mut out = vec![$zero; count];
+                let mut rest = &mut out[..];
+                let mut jobs: Vec<Job> = vec![];
+                for p in &pieces {
+                    let Data::$kind(from) = &p.data else { unreachable!("workers share one plan") };
+                    let (to, more) = rest.split_at_mut(from.len());
+                    rest = more;
+                    jobs.push(Box::new(move || to.copy_from_slice(from)));
+                }
+                self.run_all(jobs)?;
+                Data::$kind(out.into())
+            }};
+        }
+        let data = match &pieces[0].data {
+            Data::I64(_) => copy!(I64, 0i64),
+            Data::F64(_) => copy!(F64, 0f64),
+            Data::Str(_) => {
+                let text = |p: Gathered<'a>| match p.data { Data::Str(s) => s, _ => unreachable!("workers share one plan") };
+                Data::Str(pieces.into_iter().flat_map(text).collect())
+            }
+            _ => Data::Unused,
+        };
+        Ok(Gathered { data, len: count, valid })
+    }
+
+    fn run_all(&self, jobs: Vec<Job>) -> Result<()> {
+        let jobs = Mutex::new(jobs);
+        let left = || jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        let work = || {
+            loop {
+                self.cancel.check()?;
+                let Some(job) = left().pop() else { return Ok(()) };
+                job();
+            }
+        };
+        spread(self.opts.threads, &|| !left().is_empty(), &work).into_iter().collect()
+    }
+
+    /// `probe_rows` is an upper bound, to judge which index pays.
     pub(super) fn build(
         &self,
         on: &[(usize, usize)],
         right: &'a Node,
-        types: &[DataType],
         read: &[bool],
+        probe_rows: usize,
         probe_types: Vec<Option<DataType>>,
         build_types: Vec<Option<DataType>>,
     ) -> Result<JoinTable<'a>> {
+        let types = self.types(right)?;
         let gathered: Vec<_> = types.iter().zip(read).map(|(t, r)| r.then_some(*t)).collect();
-        let held = AtomicUsize::new(0);
-        let p = self.pipeline(right, read)?;
-        let mut parts = self.fold(&p, || self.collector(&gathered, &held))?.into_iter();
-        let mut cols = parts.next().expect("at least one worker").cols;
-        parts.for_each(|p| cols.iter_mut().zip(p.cols).for_each(|(a, b)| a.concat(b)));
-        let count = held.into_inner();
-        if count >= END as usize {
+        let (cols, count) = self.build_side(right, &gathered, read)?;
+        if count >= u32::MAX as usize {
             return Err(Error::ResourceLimit("join build side exceeds 2^32 rows".into()));
         }
-        let cols: Vec<Vector> = cols.into_iter().zip(&gathered).map(|(g, t)| g.finish(*t)).collect();
-        let build_keys: Vec<usize> = on.iter().map(|(_, r)| *r).collect();
-        let mut next = vec![END; count];
-        let index = if on.len() == 1 && types[build_keys[0]] == DataType::Int64 {
-            let key = |i: usize| int_at(&cols[build_keys[0]], i);
-            let keys = || (0..count).filter_map(key);
-            let (min, max) = (keys().min().unwrap_or(0), keys().max().unwrap_or(0));
-            let range = max as i128 - min as i128 + 1;
-            if range <= 4 * count as i128 + 1024 {
-                let mut first = vec![END; range as usize];
-                for i in 0..count {
-                    if let Some(key) = key(i) {
-                        let slot = &mut first[(key as i128 - min as i128) as usize];
-                        next[i] = std::mem::replace(slot, i as u32);
-                    }
-                }
-                JoinIndex::Dense { min, first }
-            } else {
-                let mut m = HashMap::with_capacity_and_hasher(count, IntHash::new());
-                for i in 0..count {
-                    if let Some(key) = key(i) {
-                        next[i] = m.insert(key, i as u32).unwrap_or(END);
-                    }
-                }
-                JoinIndex::Int(m)
-            }
-        } else {
-            let (mut m, mut buf) = (HashMap::with_hasher(IntHash::new()), Vec::new());
-            for i in 0..count {
-                if join_key(&cols, &build_keys, i, &mut buf) {
-                    next[i] = m.insert(buf.clone(), i as u32).unwrap_or(END);
-                }
-            }
-            JoinIndex::Bytes(m)
-        };
         let probe_keys = on.iter().map(|(l, _)| *l).collect();
-        let unique = next.iter().all(|n| *n == END);
-        Ok(JoinTable { probe_keys, probe_types, build_types, cols, index, next, unique })
+        let build_keys: Vec<usize> = on.iter().map(|(_, r)| *r).collect();
+        let mut table = JoinTable {
+            probe_keys,
+            build_keys,
+            probe_types,
+            build_types,
+            cols,
+            index: JoinIndex::Dense { min: 0, first: vec![] },
+            next: vec![],
+            unique: true,
+        };
+        if on.len() == 1 && types[table.build_keys[0]] == DataType::Int64 {
+            let c = table.build_keys[0];
+            let known = self.int_bounds(right, c);
+            let (min, range) = match known.map(|b| (b.0, range(b))) {
+                Some((min, range)) if range <= 2 * count as i128 => (min, range),
+                _ => self.key_range(&table.cols[c], count)?,
+            };
+            // Reordering moves every output column once and saves a lookup per probe.
+            let moved = table.build_types.iter().flatten().count() * count;
+            let pays = range <= 2 * count as i128 + 1024 && moved <= probe_rows + count;
+            if pays && self.store_by_key(&mut table, count, min, range as usize)? {
+                return Ok(table);
+            }
+            if range <= 4 * count as i128 + 1024 {
+                self.index_dense(&mut table, count, min, range as usize)?;
+                return Ok(table);
+            }
+        }
+        self.index_hash(&mut table, count)?;
+        Ok(table)
+    }
+
+    /// Smallest key and the size of the range that all keys lie in.
+    fn key_range(&self, keys: &Vector, count: usize) -> Result<(i64, i128)> {
+        let (min, max) = (AtomicI64::new(i64::MAX), AtomicI64::new(i64::MIN));
+        self.by_rows(count, |rows| {
+            let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+            each_int(keys, rows, |_, k| (lo, hi) = (lo.min(k), hi.max(k)));
+            min.fetch_min(lo, Ordering::Relaxed);
+            max.fetch_max(hi, Ordering::Relaxed);
+        })?;
+        let (min, max) = (min.into_inner(), max.into_inner());
+        Ok(if min > max { (0, 1) } else { (min, range((min, max))) })
+    }
+
+    /// Bring the output columns into key order. False, with nothing changed, if a key
+    /// occurs twice or a column is not made of plain numbers.
+    fn store_by_key(&self, t: &mut JoinTable<'a>, count: usize, min: i64, range: usize) -> Result<bool> {
+        let simple = |(v, t): (&Vector, &Option<DataType>)| {
+            t.is_none() || v.valid.is_none() && matches!(v.data, Data::I64(_) | Data::F64(_))
+        };
+        if range >= u32::MAX as usize || !t.cols.iter().zip(&t.build_types).all(simple) {
+            return Ok(false);
+        }
+        let alone = self.workers(count) == 1;
+        let keys = &t.cols[t.build_keys[0]];
+        let present = atomics!(AtomicU8, range);
+        let new = |t: &Option<DataType>| if t.is_some() { atomics!(AtomicU64, range) } else { vec![] };
+        let new: Vec<_> = t.build_types.iter().map(new).collect();
+        let (twice, found) = (AtomicBool::new(false), AtomicUsize::new(0));
+        self.by_rows(count, |rows| {
+            if twice.load(Ordering::Relaxed) {
+                return;
+            }
+            // Pairs of row and place.
+            let mut to = Vec::with_capacity(rows.len());
+            let mut again = 0;
+            each_int(keys, rows, |i, k| {
+                let at = (k as u64).wrapping_sub(min as u64) as usize;
+                again |= swap!(present[at], 1, alone);
+                to.push((i as u32, at as u32));
+            });
+            if again != 0 {
+                return twice.store(true, Ordering::Relaxed);
+            }
+            found.fetch_add(to.len(), Ordering::Relaxed);
+            for (new, old) in new.iter().zip(&t.cols).filter(|(n, _)| !n.is_empty()) {
+                let put = |at: u32, x: u64| new[at as usize].store(x, Ordering::Relaxed);
+                match &old.data {
+                    Data::I64(d) => to.iter().for_each(|(i, at)| put(*at, d[*i as usize] as u64)),
+                    Data::F64(d) => to.iter().for_each(|(i, at)| put(*at, d[*i as usize].to_bits())),
+                    _ => unreachable!("checked above"),
+                }
+            }
+        })?;
+        if twice.into_inner() {
+            return Ok(false);
+        }
+        let back = |(new, ty): (Vec<AtomicU64>, &Option<DataType>)| {
+            let new = new.into_iter().map(AtomicU64::into_inner);
+            let data = match ty {
+                Some(DataType::Int64) => Data::I64(new.map(|x| x as i64).collect()),
+                Some(_) => Data::F64(new.map(f64::from_bits).collect()),
+                None => Data::Unused,
+            };
+            Vector { data, valid: None }
+        };
+        t.cols = new.into_iter().zip(&t.build_types).map(back).collect();
+        let present = if found.into_inner() == range { vec![] } else { plain!(present) };
+        t.index = JoinIndex::Direct { min, rows: range, present };
+        Ok(true)
+    }
+
+    fn index_dense(&self, t: &mut JoinTable<'a>, count: usize, min: i64, range: usize) -> Result<()> {
+        let alone = self.workers(count) == 1;
+        let (first, next) = (atomics!(AtomicU32, range), atomics!(AtomicU32, count));
+        let twice = AtomicBool::new(false);
+        self.by_rows(count, |rows| {
+            let mut again = false;
+            each_int(&t.cols[t.build_keys[0]], rows, |i, k| {
+                let at = (k as u64).wrapping_sub(min as u64) as usize;
+                let old = swap!(first[at], i as u32 + 1, alone);
+                if old != 0 {
+                    next[i].store(old, Ordering::Relaxed);
+                    again = true;
+                }
+            });
+            twice.fetch_or(again, Ordering::Relaxed);
+        })?;
+        t.index = JoinIndex::Dense { min, first: plain!(first) };
+        (t.next, t.unique) = (plain!(next), !twice.into_inner());
+        Ok(())
+    }
+
+    fn index_hash(&self, t: &mut JoinTable<'a>, count: usize) -> Result<()> {
+        let alone = self.workers(count) == 1;
+        // At most half full, so that searches are short and always end.
+        let size = (2 * count).next_power_of_two().max(2);
+        let (slots, next) = (atomics!(AtomicU64, size), atomics!(AtomicU32, count));
+        let (twice, hash) = (AtomicBool::new(false), IntHash::new());
+        self.by_rows(count, |rows| {
+            let (mut again, mut hashed) = (false, vec![]);
+            for start in rows.clone().step_by(BATCH) {
+                let piece = start..(start + BATCH).min(rows.end);
+                hash_rows(&t.cols, &t.build_keys, &hash, piece, &mut hashed);
+                // Load all slots first: these loads overlap, those between the
+                // unpredictable branches below would not.
+                let warm = hashed.iter().fold(0, |x, (_, h)| x ^ slots[home(*h, size)].load(Ordering::Relaxed));
+                std::hint::black_box(warm);
+                for (i, h) in &hashed {
+                    again |= insert(&slots, *h, *i, &next, alone, |row| {
+                        t.build_keys.iter().all(|c| same_cell(&t.cols[*c], *i as usize, &t.cols[*c], row))
+                    });
+                }
+            }
+            twice.fetch_or(again, Ordering::Relaxed);
+        })?;
+        t.index = JoinIndex::Hash { slots: plain!(slots), hash };
+        (t.next, t.unique) = (plain!(next), !twice.into_inner());
+        Ok(())
+    }
+}
+
+/// Make `row` the first of its key; true if the key was there already. `same` compares
+/// its key with that of another row. A slot never changes its key once it has one.
+#[inline]
+fn insert(slots: &[AtomicU64], h: u64, row: u32, next: &[AtomicU32], alone: bool, same: impl Fn(usize) -> bool) -> bool {
+    let new = (h & LOW) << 32 | (u64::from(row) + 1);
+    let mut at = home(h, slots.len());
+    let mut old = slots[at].load(Ordering::Relaxed);
+    loop {
+        let equal = old != 0 && old >> 32 == h & LOW && same(old as u32 as usize - 1);
+        if old != 0 && !equal {
+            at = (at + 1) & (slots.len() - 1);
+            old = slots[at].load(Ordering::Relaxed);
+            continue;
+        }
+        if equal {
+            next[row as usize].store(old as u32, Ordering::Relaxed);
+        }
+        if alone {
+            slots[at].store(new, Ordering::Relaxed);
+            return equal;
+        }
+        match slots[at].compare_exchange_weak(old, new, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return equal,
+            Err(now) => old = now,
+        }
+    }
+}
+
+/// Number of integers from the first to the second bound.
+fn range((min, max): (i64, i64)) -> i128 {
+    max as i128 - min as i128 + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Backend, Limits, VectorOptions, execute};
+    use jssdb_jqir::{AggFunc, build::*, validate};
+    use jssdb_storage::{Database, Table};
+    use jssdb_types::{DataType, Field, Value};
+
+    /// `LOW` is one bit here, so half of all occupied slots look like a match.
+    #[test]
+    fn keys_with_equal_half_hashes_are_told_apart() {
+        const N: i64 = 20_000;
+        let table = |name: &str, factor: i64| {
+            let fields = vec![Field::new(format!("{name}k"), DataType::Int64, false), Field::new(format!("{name}v"), DataType::Int64, false)];
+            let row = |i: i64| vec![Value::Int64((i * factor % N) << 30), Value::Int64(i * factor % N)];
+            Table::from_rows(fields, &(0..N).map(row).collect::<Vec<_>>()).unwrap()
+        };
+        let mut db = Database::default();
+        db.insert("t", table("t", 7));
+        db.insert("u", table("u", 11));
+        // Both the keys and the values must agree; a third of the build side is missing.
+        let right = scan("u", &[0, 1]).filter(cmp(jssdb_jqir::CmpOp::Ge, col(1), int(N / 3)));
+        let same = agg("same", AggFunc::Count, None);
+        let joined = scan("t", &[0, 1]).join(right, &[(0, 0)]);
+        for (equal, want) in [(jssdb_jqir::CmpOp::Eq, N - N / 3), (jssdb_jqir::CmpOp::Ne, 0)] {
+            let p = joined.clone().filter(cmp(equal, col(1), col(3))).aggregate(vec![], vec![same.clone()]);
+            let p = validate(p.into_plan(&db), &db).unwrap();
+            for threads in [1, 8] {
+                let o = VectorOptions::default().with_batch(64).with_threads(threads);
+                let got = execute(&p, &db, Backend::Vectorized(o), Limits::default()).unwrap();
+                assert_eq!(got.rows, [[Value::Int64(want)]]);
+            }
+        }
     }
 }

@@ -4,7 +4,7 @@
 |---|---|
 | 0 Environment and research | Done |
 | 1 Minimal engine | Done |
-| 2 Vectorized, SIMD, parallel | Done, except that join builds are single-threaded |
+| 2 Vectorized, SIMD, parallel | Done |
 | 3 JIT, kernel cache, fusion | Done for scans with one aggregation |
 | 4 Adaptive storage | Partly: zone maps and dictionaries by fixed rules; sorting and encoding are advised from the workload but not applied automatically |
 | 5 Optimizer, telemetry, learning | Done, except that learned choices are not saved |
