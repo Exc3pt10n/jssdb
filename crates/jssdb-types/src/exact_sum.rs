@@ -67,7 +67,7 @@ impl ExactSum {
 
     /// Add v * 2^(pos - 1074). Requires |v| < 2^96 and pos <= 2045.
     #[inline]
-    fn add_scaled(&mut self, v: i128, pos: usize) {
+    pub fn add_scaled(&mut self, v: i128, pos: usize) {
         let (idx, shift) = (pos / 32, pos % 32);
         let mut mag = v.unsigned_abs() << shift;
         let sign = if v < 0 { -1 } else { 1 };

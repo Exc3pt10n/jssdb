@@ -100,6 +100,7 @@ impl Column {
             len: self.len,
             stats: self.stats.clone(),
             zones: self.zones.clone(),
+            identity: crate::fresh_identity(),
         }
     }
 }
