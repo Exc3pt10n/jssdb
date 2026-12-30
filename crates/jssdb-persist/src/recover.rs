@@ -5,128 +5,248 @@
 
 use crate::Result;
 use crate::format::{Layout, corrupt, damaged};
-use jssdb_storage::{Column, Table};
-use jssdb_types::{DataType, Field, Schema, Value};
+use jssdb_storage::{Column, ColumnData, Dictionary, Table};
+use jssdb_types::{DataType, Field, Schema};
+use std::ops::Range;
 
-/// The intact rows of a damaged table.
+/// The intact rows of a damaged table. Rows are counted from 0 in their old
+/// order, first those of the file, then those of the log.
 #[derive(Clone, Debug)]
 pub struct Recovered {
-    /// The rows of which every chosen column is intact, in their old order. Logged
-    /// rows are included and are always intact.
+    /// The rows in which every chosen column is intact, in their old order.
+    /// Rows in the log are always intact.
     pub table: Table,
-    /// Rows that are missing in `table`.
-    pub lost_rows: u64,
-    /// Per column of the damaged table, chosen or not: its name and the number of
-    /// rows whose value in it is lost.
-    pub lost_values: Vec<(String, u64)>,
+    /// The rows that are missing in `table`, ascending and not adjacent.
+    pub lost: Vec<Range<u64>>,
+    /// Every column of the damaged table, chosen or not, and the rows whose
+    /// value in it is lost.
+    pub columns: Vec<(Field, Vec<Range<u64>>)>,
+}
+
+impl Recovered {
+    pub fn lost_rows(&self) -> u64 {
+        count(&self.lost)
+    }
+}
+
+/// Number of rows in ranges that do not overlap.
+pub fn count(ranges: &[Range<u64>]) -> u64 {
+    ranges.iter().map(|r| r.end - r.start).sum()
 }
 
 /// The bytes that a table file should have, as far as they can be trusted.
-pub(crate) struct Remains<'a> {
-    pub bytes: &'a [u8],
+pub(crate) struct Remains {
+    pub bytes: Vec<u8>,
     /// Size of the blocks, and whether each one is intact. Others are not.
     pub block: usize,
-    pub intact: &'a [bool],
+    pub intact: Vec<bool>,
 }
 
-impl Remains<'_> {
+/// One value as it is stored.
+enum Slot<'a> {
+    Null,
+    /// A bool, or the bits of a number.
+    Word(u64),
+    Text(&'a str),
+    /// Of a dictionary entry that is intact.
+    Code(u32),
+}
+
+impl Slot<'_> {
+    fn word(&self) -> u64 {
+        if let Slot::Word(w) = self { *w } else { 0 }
+    }
+    /// Whether this may stand in the place of a NULL.
+    fn is_blank(&self) -> bool {
+        matches!(self, Slot::Null | Slot::Word(0) | Slot::Text("") | Slot::Code(0))
+    }
+}
+
+impl Remains {
     fn get(&self, at: u64, len: u64) -> Option<&[u8]> {
         let at = usize::try_from(at).ok()?;
         let end = at.checked_add(usize::try_from(len).ok()?)?;
+        if len == 0 {
+            return Some(&[]);
+        }
         let bytes = self.bytes.get(at..end)?;
-        let mut blocks = at / self.block..end.div_ceil(self.block);
-        (len == 0 || blocks.all(|b| self.intact.get(b) == Some(&true))).then_some(bytes)
+        (at / self.block..end.div_ceil(self.block)).all(|b| self.intact.get(b) == Some(&true)).then_some(bytes)
     }
     fn u64(&self, at: u64, i: u64) -> Option<u64> {
         Some(u64::from_le_bytes(self.get(at + 8 * i, 8)?.try_into().ok()?))
     }
-    fn bit(&self, at: u64, i: u64) -> Option<bool> {
-        Some(self.u64(at, i / 64)? >> (i % 64) & 1 == 1)
+    /// Bit `i` of `n`.
+    fn bit(&self, at: u64, i: u64, n: u64) -> Option<bool> {
+        let word = self.u64(at, i / 64)?;
+        let padded = i / 64 == n / 64 && word >> (n % 64) != 0;
+        (!padded).then_some(word >> (i % 64) & 1 == 1)
     }
     /// Text `i` of `n`, whose offsets start at `at` and are followed by `size` bytes.
-    fn text(&self, at: u64, i: u64, n: u64, size: u64) -> Option<Value> {
+    fn text(&self, at: u64, i: u64, n: u64, size: u64) -> Option<&str> {
         let (from, to) = (self.u64(at, i)?, self.u64(at, i + 1)?);
-        let len = to.checked_sub(from).filter(|_| to <= size)?;
-        let text = self.get(at + 8 * (n + 1) + from, len)?;
-        Some(Value::Utf8(std::str::from_utf8(text).ok()?.into()))
+        if from > to || to > size || i == 0 && from != 0 || i + 1 == n && to != size {
+            return None;
+        }
+        std::str::from_utf8(self.get(at + 8 * (n + 1) + from, to - from)?).ok()
     }
 }
 
-/// Where one column lies in the file.
+/// One column in the file.
 struct Place<'a> {
+    file: &'a Remains,
     field: &'a Field,
     layout: &'a Layout,
+    rows: u64,
     start: u64,
 }
 
-impl Place<'_> {
+impl<'a> Place<'a> {
+    /// Where the part behind the validity bits starts.
+    fn data(&self) -> u64 {
+        self.start + if self.layout.validity { 8 * self.rows.div_ceil(64) } else { 0 }
+    }
+
     /// `None` if the value is lost.
-    fn value(&self, r: &Remains, row: u64, rows: u64) -> Option<Value> {
-        let mut at = self.start;
-        if self.layout.validity {
-            if !r.bit(at, row)? {
-                return self.field.nullable.then_some(Value::Null);
-            }
-            at += 8 * rows.div_ceil(64);
+    fn slot(&self, row: u64) -> Option<Slot<'a>> {
+        if self.layout.validity && !self.file.bit(self.start, row, self.rows)? {
+            // A NULL is known even if the place for its value is lost.
+            let blank = self.value(row).is_none_or(|v| v.is_blank());
+            return (self.field.nullable && blank).then_some(Slot::Null);
         }
+        self.value(row)
+    }
+
+    fn value(&self, row: u64) -> Option<Slot<'a>> {
+        let (file, at) = (self.file, self.data());
         Some(match (self.field.ty, self.layout.entries) {
-            (DataType::Bool, _) => Value::Bool(r.bit(at, row)?),
-            (DataType::Int64, _) => Value::Int64(r.u64(at, row)? as i64),
-            (DataType::Float64, _) => Value::Float64(f64::from_bits(r.u64(at, row)?)),
-            (DataType::Utf8, None) => r.text(at, row, rows, self.layout.text)?,
-            (DataType::Utf8, Some(n)) => {
-                let code = u64::from(u32::from_le_bytes(r.get(at + 4 * row, 4)?.try_into().ok()?));
-                if code >= n {
-                    return None;
-                }
-                r.text(at + 4 * rows, code, n, self.layout.text)?
+            (DataType::Bool, _) => Slot::Word(file.bit(at, row, self.rows)?.into()),
+            (DataType::Int64 | DataType::Float64, _) => Slot::Word(file.u64(at, row)?),
+            (DataType::Utf8, None) => Slot::Text(file.text(at, row, self.rows, self.layout.text)?),
+            (DataType::Utf8, Some(_)) => {
+                let code = u32::from_le_bytes(file.get(at + 4 * row, 4)?.try_into().ok()?);
+                self.entry(code)?;
+                Slot::Code(code)
             }
         })
     }
+
+    fn entry(&self, code: u32) -> Option<&'a str> {
+        let (n, at) = (self.layout.entries?, self.data() + 4 * self.rows);
+        if u64::from(code) < n { self.file.text(at, code.into(), n, self.layout.text) } else { None }
+    }
+
+    fn lost(&self) -> Vec<Range<u64>> {
+        let mut lost: Vec<Range<u64>> = Vec::new();
+        for row in (0..self.rows).filter(|r| self.slot(*r).is_none()) {
+            match lost.last_mut() {
+                Some(l) if l.end == row => l.end += 1,
+                _ => lost.push(row..row + 1),
+            }
+        }
+        lost
+    }
+
+    /// The column with only the rows `kept`, which must be intact, in the same
+    /// representation. A dictionary keeps only the entries that are used.
+    fn gather(&self, kept: impl Iterator<Item = u64> + Clone) -> Result<Column> {
+        let slots = || kept.clone().map(|r| self.slot(r).expect("intact"));
+        let bits = |f: fn(&Slot) -> bool| {
+            let (mut words, mut n) = (Vec::new(), 0usize);
+            for s in slots() {
+                if n % 64 == 0 {
+                    words.push(0u64);
+                }
+                words[n / 64] |= u64::from(f(&s)) << (n % 64);
+                n += 1;
+            }
+            (words, n)
+        };
+        let (valid, len) = bits(|s| !matches!(s, Slot::Null));
+        let nulls = valid.iter().map(|w| w.count_ones() as usize).sum::<usize>() < len;
+        let data = match (self.field.ty, self.layout.entries) {
+            (DataType::Bool, _) => ColumnData::Bool(bits(|s| s.word() == 1).0),
+            (DataType::Int64, _) => ColumnData::Int64(slots().map(|s| s.word() as i64).collect()),
+            (DataType::Float64, _) => ColumnData::Float64(slots().map(|s| f64::from_bits(s.word())).collect()),
+            (DataType::Utf8, None) => {
+                let (offsets, bytes) = join(slots().map(|s| if let Slot::Text(t) = s { t } else { "" }));
+                ColumnData::Utf8 { offsets, bytes }
+            }
+            (DataType::Utf8, Some(_)) => {
+                let code = |s| if let Slot::Code(c) = s { Some(c) } else { None };
+                let mut used: Vec<u32> = slots().filter_map(code).collect();
+                used.sort_unstable();
+                used.dedup();
+                let rank = |c| used.binary_search(&c).expect("collected above") as u32;
+                let codes = slots().map(|s| code(s).map_or(0, rank)).collect();
+                let (mut offsets, bytes) = join(used.iter().map(|c| self.entry(*c).expect("intact")));
+                if used.is_empty() {
+                    // A dictionary has at least one entry.
+                    offsets.push(0);
+                }
+                ColumnData::Dictionary { codes, dictionary: Dictionary::from_parts(offsets, bytes).map_err(damaged)? }
+            }
+        };
+        Column::from_parts(data, nulls.then_some(valid), len).map_err(damaged)
+    }
 }
 
-/// The rows of which all `columns` are intact. The caller has checked that the
-/// sizes of all columns add up.
-pub(crate) fn recover(schema: &Schema, layouts: &[Layout], rows: u64, columns: &[usize], r: &Remains) -> Result<Recovered> {
+fn join<'a>(texts: impl Iterator<Item = &'a str>) -> (Vec<usize>, String) {
+    let (mut offsets, mut bytes) = (vec![0], String::new());
+    for t in texts {
+        bytes.push_str(t);
+        offsets.push(bytes.len());
+    }
+    (offsets, bytes)
+}
+
+/// All rows that are in any of the ranges.
+fn union(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut out: Vec<Range<u64>> = Vec::new();
+    for r in ranges {
+        match out.last_mut() {
+            Some(l) if r.start <= l.end => l.end = l.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// The rows in which all of `chosen`, some columns of `schema`, are intact. The
+/// caller has checked that the sizes of all columns add up.
+pub(crate) fn recover(
+    schema: &Schema,
+    layouts: &[Layout],
+    rows: u64,
+    chosen: &[usize],
+    file: &Remains,
+) -> Result<Recovered> {
     let (mut places, mut start) = (Vec::new(), 0);
     for (field, layout) in schema.fields.iter().zip(layouts) {
-        places.push(Place { field, layout, start });
+        places.push(Place { file, field, layout, rows, start });
         let Some(size) = layout.size(field.ty, rows) else { return corrupt("too many rows") };
         start += size;
     }
-    let mut lost = vec![0; places.len()];
-    let mut kept = Vec::new();
-    for row in 0..rows {
-        let mut whole = true;
-        for (c, p) in places.iter().enumerate() {
-            if p.value(r, row, rows).is_none() {
-                lost[c] += 1;
-                whole &= !columns.contains(&c);
-            }
-        }
-        if whole {
-            kept.push(row);
-        }
-    }
-    let mut out = Vec::new();
-    for p in columns.iter().map(|c| &places[*c]) {
-        let values = kept.iter().map(|row| p.value(r, *row, rows).expect("intact"));
-        let plain = Column::from_values(p.field.ty, values).map_err(damaged)?;
-        let encoded = p.layout.is_encoded().then(|| plain.dictionary_encode(usize::MAX)).flatten();
-        out.push(encoded.unwrap_or(plain));
-    }
-    let fields = columns.iter().map(|c| schema.fields[*c].clone()).collect();
-    Ok(Recovered {
-        table: Table::new(Schema::new(fields), out).map_err(damaged)?,
-        lost_rows: rows - kept.len() as u64,
-        lost_values: schema.fields.iter().map(|f| f.name.clone()).zip(lost).collect(),
-    })
+    let columns: Vec<_> = places.iter().map(|p| (p.field.clone(), p.lost())).collect();
+    let lost = union(chosen.iter().flat_map(|c| columns[*c].1.clone()).collect());
+    // The gaps between the lost ranges.
+    let starts = std::iter::once(0).chain(lost.iter().map(|l| l.end));
+    let ends = lost.iter().map(|l| l.start).chain([rows]);
+    let kept = starts.zip(ends).flat_map(|(a, b)| a..b);
+    let out = chosen.iter().map(|c| places[*c].gather(kept.clone())).collect::<Result<_>>()?;
+    let table = Table::new(select(schema, chosen), out).map_err(damaged)?;
+    Ok(Recovered { table, lost, columns })
+}
+
+pub(crate) fn select(schema: &Schema, chosen: &[usize]) -> Schema {
+    Schema::new(chosen.iter().map(|c| schema.fields[*c].clone()).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::format::write_columns;
+    use jssdb_types::Value;
 
     fn sample(rows: usize, encoded: bool) -> Table {
         let field = |n: &str, ty, nullable| Field::new(n, ty, nullable);
@@ -156,75 +276,139 @@ mod tests {
         }).collect()
     }
 
-    /// Whatever is broken, a recovered row is one of the table's, in order, and only
-    /// rows that need a broken byte are missing.
-    #[test]
-    fn exactly_the_rows_that_need_a_broken_block_are_lost() {
-        for (rows, encoded) in [(0, false), (1, true), (150, false), (150, true)] {
-            let t = sample(rows, encoded);
-            let layouts: Vec<_> = t.columns().iter().map(Layout::of).collect();
-            let mut good = Vec::new();
-            write_columns(&t, &mut good).unwrap();
-            let all: Vec<_> = (0..6).collect();
-            let run = |bytes: &[u8], block, intact: &[bool], columns: &[usize]| {
-                recover(t.schema(), &layouts, rows as u64, columns, &Remains { bytes, block, intact }).unwrap()
+    /// Exactly the rows that need a broken block are lost.
+    fn break_every_block(rows: usize, encoded: bool) {
+        let t = sample(rows, encoded);
+        let layouts: Vec<_> = t.columns().iter().map(Layout::of).collect();
+        let mut good = Vec::new();
+        write_columns(&t, &mut good).unwrap();
+        let all: Vec<_> = (0..6).collect();
+        let run = |bytes: &[u8], block, intact: &[bool], columns: &[usize]| {
+            let file = Remains { bytes: bytes.to_vec(), block, intact: intact.to_vec() };
+            recover(t.schema(), &layouts, rows as u64, columns, &file).unwrap()
+        };
+        let text = |x: &Recovered| (0..x.table.rows()).map(|r| row(&x.table, r)).collect::<Vec<_>>();
+        // Where every value lies, worked out from the table instead of the file.
+        let mut needs: Vec<Vec<Vec<Range<usize>>>> = Vec::new();
+        let mut at = 0;
+        for c in t.columns() {
+            let words = 8 * rows.div_ceil(64);
+            let valid = c.validity().map(|_| at);
+            let start = at + valid.map_or(0, |_| words);
+            let entry = |start: usize, offsets: &[usize], i: usize| {
+                let text = start + 8 * offsets.len();
+                [start + 8 * i..start + 8 * i + 16, text + offsets[i]..text + offsets[i + 1]]
             };
-            for block in [1, 7, 64, 4096] {
-                let n = good.len().div_ceil(block);
-                let whole = run(&good, block, &vec![true; n], &all);
-                assert_eq!((whole.table.rows(), whole.lost_rows), (rows, 0));
-                for bad in 0..n {
-                    let mut intact = vec![true; n];
-                    intact[bad] = false;
-                    // The content of a broken block must not matter.
-                    let results = [0u8, 0xff, 0x35].map(|junk| {
-                        let mut bytes = good.clone();
-                        bytes.iter_mut().skip(bad * block).take(block).for_each(|b| *b = junk);
-                        run(&bytes, block, &intact, &all)
-                    });
-                    let got = &results[0];
-                    let text = |x: &Recovered| (0..x.table.rows()).map(|r| row(&x.table, r)).collect::<Vec<_>>();
-                    assert!(results.iter().all(|x| text(x) == text(got) && x.lost_values == got.lost_values));
-                    assert_eq!(got.table.rows() as u64 + got.lost_rows, rows as u64);
-                    let mut from = (0..rows).map(|r| row(&t, r));
-                    assert!(text(got).iter().all(|g| from.any(|w| w == *g)), "not in order");
-                    // A single byte belongs to one column and, in a word of bits, to 64 rows.
-                    // Only a dictionary entry can take more.
-                    if block == 1 {
-                        assert!(got.lost_values.iter().filter(|(_, n)| *n > 0).count() <= 1);
-                        assert!(encoded || got.lost_rows <= 64, "{}", got.lost_rows);
-                    }
-                    // Without the broken columns nothing is missing.
-                    let rest: Vec<_> = all.iter().copied().filter(|c| got.lost_values[*c].1 == 0).collect();
-                    if !rest.is_empty() {
-                        assert_eq!(run(&good, block, &intact, &rest).lost_rows, 0);
+            needs.push((0..rows).map(|r| {
+                let bits = |at: usize| at + r / 64 * 8..at + r / 64 * 8 + 8;
+                let mut n: Vec<_> = valid.map(bits).into_iter().collect();
+                match c.data() {
+                    _ if c.get(r).is_null() => {}
+                    ColumnData::Bool(_) => n.push(bits(start)),
+                    ColumnData::Int64(_) | ColumnData::Float64(_) => n.push(start + 8 * r..start + 8 * r + 8),
+                    ColumnData::Utf8 { offsets, .. } => n.extend(entry(start, offsets, r)),
+                    ColumnData::Dictionary { codes, dictionary: d } => {
+                        n.push(start + 4 * r..start + 4 * r + 4);
+                        n.extend(entry(start + 4 * rows, d.offsets(), codes[r] as usize));
                     }
                 }
-                // Cut off: what is behind the end is lost.
-                let cut = good.len() / 2;
-                let short = run(&good[..cut], block, &vec![true; n], &all);
-                assert!((0..short.table.rows()).all(|r| row(&short.table, r) == row(&t, r)) || encoded);
-                assert_eq!(run(&[], block, &[], &all).lost_rows, rows as u64);
+                n.retain(|n| !n.is_empty());
+                n
+            }).collect());
+            at += Layout::of(c).size(c.data_type(), rows as u64).unwrap() as usize;
+        }
+        assert_eq!(at, good.len());
+        // The result must be this, whatever the broken blocks hold.
+        let verify = |bytes: &[u8], block: usize, intact: &[bool], chosen: &[usize]| {
+            let got = run(bytes, block, intact, chosen);
+            let ok = |c: usize, r: usize| {
+                needs[c][r].iter().all(|n| n.end <= bytes.len() && (n.start / block..=(n.end - 1) / block).all(|b| intact[b]))
+            };
+            let listed = |ranges: &[Range<u64>]| {
+                assert!(ranges.iter().all(|r| r.start < r.end) && ranges.windows(2).all(|w| w[0].end < w[1].start));
+                ranges.iter().cloned().flatten().map(|r| r as usize).collect::<Vec<_>>()
+            };
+            for (c, (field, lost)) in got.columns.iter().enumerate() {
+                assert_eq!(*field, t.schema().fields[c]);
+                assert_eq!(listed(lost), (0..rows).filter(|r| !ok(c, *r)).collect::<Vec<_>>());
+            }
+            let (kept, lost): (Vec<usize>, Vec<usize>) =
+                (0..rows).partition(|r| chosen.iter().all(|c| ok(*c, *r)));
+            assert_eq!(listed(&got.lost), lost);
+            assert_eq!(got.lost_rows(), lost.len() as u64);
+            let columns = chosen.iter().map(|c| t.columns()[*c].clone()).collect();
+            let part = Table::new(select(t.schema(), chosen), columns).unwrap();
+            assert_eq!(text(&got), kept.iter().map(|r| row(&part, *r)).collect::<Vec<_>>());
+            for (a, b) in got.table.columns().iter().zip(part.columns()) {
+                assert_eq!(std::mem::discriminant(a.data()), std::mem::discriminant(b.data()));
+            }
+        };
+        for block in [1, 7, 64, 4096] {
+            let n = good.len().div_ceil(block);
+            verify(&good, block, &vec![true; n], &all);
+            verify(&[], block, &vec![false; n], &all);
+            verify(&good[..good.len() / 2], block, &vec![true; n], &all);
+            for bad in 0..n {
+                let mut intact = vec![true; n];
+                intact[bad] = false;
+                // Its content must not matter.
+                for junk in [0u8, 0xff, 0x35] {
+                    let mut bytes = good.clone();
+                    bytes.iter_mut().skip(bad * block).take(block).for_each(|b| *b = junk);
+                    verify(&bytes, block, &intact, &all);
+                }
+                verify(&good, block, &intact, &[bad % 6]);
+                verify(&good, block, &intact, &[0, 2, 5]);
+                // Several broken blocks.
+                intact.iter_mut().skip(bad % 3).step_by(3 + bad % 11).for_each(|b| *b = false);
+                verify(&good, block, &intact, &all);
             }
         }
     }
 
     #[test]
+    fn broken_blocks() {
+        break_every_block(0, false);
+        break_every_block(1, true);
+        break_every_block(150, false);
+    }
+
+    #[test]
+    fn broken_blocks_with_dictionaries() {
+        break_every_block(150, true);
+    }
+
+    /// Damage that no checksum shows.
+    #[test]
     fn values_that_break_the_format_are_lost() {
-        let t = Table::from_rows(vec![Field::new("s", DataType::Utf8, false)], &[
-            vec![Value::Utf8("ab".into())], vec![Value::Utf8("é".into())], vec![Value::Utf8("c".into())],
-        ]).unwrap();
-        let layouts = [Layout::of(&t.columns()[0])];
-        let mut good = Vec::new();
-        write_columns(&t, &mut good).unwrap();
-        for (offset, value, kept) in [(1, 3, "[c]"), (1, u64::MAX, "[c]"), (3, 6, "[ab, é]"), (2, 1, "[ab]")] {
-            let mut bytes = good.clone();
-            bytes[8 * offset..][..8].copy_from_slice(&u64::to_le_bytes(value));
-            let r = Remains { bytes: &bytes, block: 1 << 20, intact: &[true] };
-            let got = recover(t.schema(), &layouts, 3, &[0], &r).unwrap().table;
-            let texts: Vec<_> = (0..got.rows()).map(|r| got.columns()[0].get(r).to_string()).collect();
-            // A shifted border can also yield a neighbour's valid text; only checksums catch that.
-            assert!(texts.len() <= 3, "{texts:?} {kept}");
+        let texts = ["ab", "é", "c"].map(|s| vec![Value::Utf8(s.into())]);
+        let t = Table::from_rows(vec![Field::new("s", DataType::Utf8, false)], &texts).unwrap();
+        let encoded = Table::new(t.schema().clone(), vec![t.columns()[0].dictionary_encode(9).unwrap()]).unwrap();
+        let ints = vec![vec![Value::Int64(5)], vec![Value::Null], vec![Value::Int64(6)]];
+        let ints = Table::from_rows(vec![Field::new("i", DataType::Int64, true)], &ints).unwrap();
+        let put = |t: &Table, at: usize, new: &[u8]| {
+            let mut bytes = Vec::new();
+            write_columns(t, &mut bytes).unwrap();
+            bytes[at..at + new.len()].copy_from_slice(new);
+            let file = Remains { bytes, block: 1 << 20, intact: vec![true] };
+            recover(t.schema(), &[Layout::of(&t.columns()[0])], 3, &[0], &file).map(|got| {
+                let c = &got.table.columns()[0];
+                (0..c.len()).map(|r| c.get(r).to_string()).collect::<Vec<_>>().join(" ")
+            })
+        };
+        // Offsets are 0, 2, 4, 5 and the text is "abéc".
+        for (offset, value, kept) in [
+            (0, 1, "é c"), (1, 3, "c"), (1, u64::MAX, "c"), (2, 1, "ab béc"), (2, 3, "ab"), (3, 6, "ab é"), (3, 4, "ab é"),
+        ] {
+            let got = put(&t, 8 * offset, &value.to_le_bytes());
+            assert_eq!(got.unwrap(), kept, "offset {offset} = {value}");
         }
+        // Codes are 0, 2, 1 and the entries "ab", "c", "é".
+        assert_eq!(put(&encoded, 4, &3u32.to_le_bytes()).unwrap(), "ab c");
+        assert!(put(&encoded, 12 + 32, b"zz").is_err(), "not sorted");
+        // A validity word, then 5, 0, 6.
+        assert_eq!(put(&ints, 0, &[0b101]).unwrap(), "5 NULL 6");
+        assert_eq!(put(&ints, 0, &[0b1101]).unwrap(), "", "padding");
+        assert_eq!(put(&ints, 16, &[1]).unwrap(), "5 6", "a NULL with a value");
     }
 }

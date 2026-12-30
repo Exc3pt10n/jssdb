@@ -89,11 +89,11 @@ pub(crate) fn put_string(out: &mut Vec<u8>, s: &str) {
 /// to compute the sizes of its parts.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Layout {
-    validity: bool,
+    pub validity: bool,
     /// Bytes of text (utf8 only), of the dictionary if there is one.
-    text: u64,
+    pub text: u64,
     /// Number of dictionary entries.
-    entries: Option<u64>,
+    pub entries: Option<u64>,
 }
 
 impl Layout {
@@ -127,7 +127,7 @@ impl Layout {
     }
 
     /// Bytes this column takes; `None` if that overflows.
-    fn size(&self, ty: DataType, rows: u64) -> Option<u64> {
+    pub fn size(&self, ty: DataType, rows: u64) -> Option<u64> {
         let bitmap = rows.div_ceil(64).checked_mul(8)?;
         let offsets = |n: u64| n.checked_add(1)?.checked_mul(8)?.checked_add(self.text);
         let data = match (ty, self.entries) {
@@ -140,11 +140,16 @@ impl Layout {
     }
 }
 
+/// Bytes all columns take; `None` if that overflows.
+pub(crate) fn total_size(schema: &Schema, layouts: &[Layout], rows: u64) -> Option<u64> {
+    let mut sizes = schema.fields.iter().zip(layouts).map(|(f, l)| l.size(f.ty, rows));
+    sizes.try_fold(0u64, |sum, s| sum.checked_add(s?))
+}
+
 /// Fails unless the columns take exactly `available` bytes. This bounds `rows`
 /// and every size in the layouts.
 pub(crate) fn check_size(schema: &Schema, layouts: &[Layout], rows: u64, available: u64) -> Result<()> {
-    let mut sizes = schema.fields.iter().zip(layouts).map(|(f, l)| l.size(f.ty, rows));
-    if sizes.try_fold(0u64, |sum, s| sum.checked_add(s?)) != Some(available) {
+    if total_size(schema, layouts, rows) != Some(available) {
         return corrupt("size does not match the described columns");
     }
     Ok(())

@@ -135,8 +135,7 @@ in `damaged()`: name, file, reason, rows expected in the file and rows in the lo
 - A damaged table is not in `database()`, but its name stays taken. `create_table` and `append`
   are refused.
 - `replace_table` and `drop_table` are the ways out. They commit like any other and then delete
-  the damaged file and give up its logged rows for good. Copy the directory first if anything
-  might still be rescued.
+  the damaged file and give up its logged rows for good. [Recover](#recovering-rows) what is intact first.
 - Until then no operation touches the file or loses the logged rows. **A checkpoint copies the
   log entries of damaged tables into the new log** before the manifest switches to it. Refusing
   the checkpoint would have let the log grow without limit. Entries name a file id, so they
@@ -153,7 +152,26 @@ takes the lock only for shared reading and does not create a missing `LOCK`, so 
 a store that opens during the check could make it report damage that is not there. While a check
 runs, stores cannot open.
 
-Nothing is recovered from a damaged table itself, not even columns whose blocks are intact.
+### Recovering rows
+
+`Store::recover_table` reads what is left of a damaged table and changes nothing. It yields a table
+with the rows in which every column is intact, in their old order and followed by the rows in the log,
+and says which rows are missing and which rows each column has lost. `jssdb recover NAME` prints that;
+`--into NEW` stores the rows as another table, and `--replace` puts them in the place of the damaged one,
+which gives up the rest. Both are an ordinary create or replace, with the same guarantees after a crash.
+
+- Checksums cover 1 MiB, so one wrong byte costs all values in its block: 131,072 rows of an i64
+  column, 8 million of a bool. Files up to 1 MiB are lost completely, and only rows in the log remain.
+- A value is lost if any byte it needs is in a broken block or breaks a rule of the format. Text
+  needs its offsets too, encoded text its dictionary entry. A NULL needs only its validity bit.
+- Lost values are never filled in, neither with NULL nor with anything else, because later nobody
+  could tell them from real ones. If one column has lost much, leaving it out (`--without`) saves
+  the rows.
+- **The recovered table does not know that it is incomplete.** Only the report says so. The CLI
+  refuses to store a table if no row is intact.
+- If the file was cut off, everything in front of the cut is still used. If bytes were inserted or
+  removed, all blocks behind that place are lost. For a disk with bad sectors, copy the file with
+  a tool that fills them with zeros.
 
 ### How this was tested
 
@@ -163,7 +181,9 @@ syncs, also during recovery. On the real file system a child process is killed w
 writes. Every byte of a small database was changed and every file cut at every length. For table
 files, the other tables had to stay readable each time. The histories with failures at each step
 were repeated with one and two damaged tables; at the end the good files were put back and had to
-yield every row. No test cut the power of a real machine, and only NTFS on Windows was used.
+yield every row. For recovering, every block of small tables was broken, with blocks of 1 to 4096 bytes,
+and the result compared with the rows that can be intact according to the original table; files with
+wrong content but matching checksums had to yield valid tables or an error. No test cut the power of a real machine, and only NTFS on Windows was used.
 
 `cargo run --release -p jssdb-persist --example measure -- NEW_DIR` measures create, append,
 checkpoint and open.

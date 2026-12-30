@@ -124,6 +124,53 @@ fn a_damaged_table_is_reported_and_does_not_block_the_others() {
 }
 
 #[test]
+fn intact_rows_of_a_damaged_table_are_recovered() {
+    let dir = fresh("recover");
+    let (csv, more) = (dir.join("t.csv"), dir.join("more.csv"));
+    let rows: String = (0..200_000).map(|i| format!("{i},{}\n", i % 2)).collect();
+    std::fs::write(&csv, format!("k:i64,f:i64\n{rows}")).unwrap();
+    std::fs::write(&more, "k:i64,f:i64\n-5,7\n").unwrap();
+    let data = dir.join("db");
+    let [csv, more, data] = [&csv, &more, &data].map(|p| p.to_str().unwrap());
+    let on = |args: &[&str]| jssdb(&[args, &["--data", data]].concat());
+    on(&["import", "t", csv]).unwrap();
+    on(&["append", "t", more]).unwrap();
+    assert!(on(&["recover", "t"]).unwrap_err().contains("not damaged"));
+    // The first of four blocks: 131,072 values of k.
+    let file = Path::new(data).join("table-2.dat");
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[1000] ^= 1;
+    std::fs::write(&file, &bytes).unwrap();
+
+    assert!(on(&["check"]).is_err());
+    let report = "  k:i64 lost in 131072 rows: 1-131072\n  f:i64 intact\n";
+    let want = format!("{report}t: 68929 rows can be recovered, 131072 are lost\n");
+    assert_eq!(on(&["recover", "t"]).unwrap(), want);
+    assert_eq!(on(&["recover", "t", "--into", "rest"]).unwrap(), format!("{want}rest: 68929 rows stored\n"));
+    assert!(on(&["recover", "t", "--into", "rest"]).unwrap_err().contains("exists"));
+    assert!(on(&["recover", "t", "--into", "x", "--replace"]).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "the damaged file is kept");
+    let ends = |table: &str, columns: &str| on(&["sql", &format!("SELECT {columns} FROM {table}"), "--salvage"]).unwrap();
+    assert!(ends("rest", "count(*), min(k), max(k)").ends_with("\n68929\t-5\t199999\n"));
+
+    let all = on(&["recover", "t", "--without", "k", "--replace"]).unwrap();
+    assert!(all.contains("k:i64 (left out) lost in") && all.ends_with("t: 200001 rows stored\n"), "{all}");
+    assert!(!file.exists());
+    on(&["check"]).unwrap();
+    assert!(ends("t", "count(*), sum(f)").ends_with("\n200001\t100007\n"));
+
+    // Nothing left of a table must not look like a rescue.
+    on(&["import", "gone", csv]).unwrap();
+    let check = on(&["check"]).unwrap();
+    let file = check.split_once("gone (").unwrap().1.split_once(',').unwrap().0;
+    let file = Path::new(data).join(file);
+    std::fs::write(&file, "").unwrap();
+    assert!(on(&["recover", "gone"]).unwrap().contains("gone: 0 rows can be recovered, 200000 are lost"));
+    assert!(on(&["recover", "gone", "--replace"]).unwrap_err().contains("nothing was stored"));
+    assert!(file.exists());
+}
+
+#[test]
 fn the_server_answers_and_stops() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_jssdb"))
         .args(["serve", "--table", ORDERS, "--backend", "auto"])
