@@ -4,14 +4,17 @@
 //! no integer division, no integer errors, exactly summable floats, total orders.
 
 mod common;
-use common::{Rng, run};
+use common::{Rng, assert_agree, duckdb, run};
 use jssdb_storage::{Database, Table};
-use jssdb_types::{DataType::*, Field, Value};
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use jssdb_types::{DataType::*, Field, Meaning, Value};
 
-const T: [(&str, jssdb_types::DataType); 6] =
-    [("id", Int64), ("k", Int64), ("n", Int64), ("x", Float64), ("g", Utf8), ("b", Bool)];
+fn fields() -> Vec<Field> {
+    let plain = [("id", Int64), ("k", Int64), ("n", Int64), ("x", Float64), ("g", Utf8), ("b", Bool)];
+    let mut all: Vec<_> = plain.iter().map(|(n, t)| Field::new(*n, *t, true)).collect();
+    all.push(Field::new("d", Int64, true).meaning(Meaning::Date));
+    all.push(Field::new("ts", Int64, true).meaning(Meaning::Timestamp));
+    all
+}
 
 fn table(r: &mut Rng, rows: usize) -> Vec<Vec<Value>> {
     (0..rows as i64)
@@ -26,70 +29,36 @@ fn table(r: &mut Rng, rows: usize) -> Vec<Vec<Value>> {
             let g = Value::Utf8(r.pick(&["", "a", "b", "B", "ä", "z z"]).to_string());
             let b = Value::Bool(r.below(2) == 0);
             let k = Value::Int64(r.below(12) as i64);
-            vec![Value::Int64(id), k, null(r, n), null(r, Value::Float64(x)), null(r, g), null(r, b)]
+            let d = Value::Int64(r.below(7) as i64 - 3);
+            // Around 1970 and on both sides of full minutes, hours and days.
+            let ts = (r.below(5) as i64 - 2) * [60, 3600, 43_200][r.below(3)] * 1_000_000 + r.below(3) as i64 - 1;
+            let ts = Value::Int64(ts);
+            let x = Value::Float64(x);
+            vec![Value::Int64(id), k, null(r, n), null(r, x), null(r, g), null(r, b), null(r, d), null(r, ts)]
         })
         .collect()
 }
 
 fn setup(r: &mut Rng) -> (Database, String) {
     let mut db = Database::default();
-    let mut script = ".mode csv\n.nullvalue NULL\n".to_string();
+    let mut script = String::new();
     for (name, rows) in [("t", 60), ("u", 25)] {
         let data = table(r, rows);
-        script += &format!("CREATE TABLE {name}(id BIGINT, k BIGINT, n BIGINT, x DOUBLE, g VARCHAR, b BOOLEAN);\n");
+        script += &format!("CREATE TABLE {name}(id BIGINT, k BIGINT, n BIGINT, x DOUBLE, g VARCHAR, b BOOLEAN, d DATE, ts TIMESTAMP);\n");
         for row in &data {
             let cells: Vec<_> = row
                 .iter()
-                .map(|v| match v {
-                    Value::Utf8(_) | Value::Float64(_) => format!("'{v}'"),
-                    v => v.to_string(),
+                .zip(fields())
+                .map(|(v, f)| match v {
+                    Value::Null => "NULL".into(),
+                    v => format!("'{}'", f.show(v)),
                 })
                 .collect();
             script += &format!("INSERT INTO {name} VALUES ({});\n", cells.join(","));
         }
-        let fields = T.iter().map(|(n, t)| Field::new(*n, *t, true)).collect();
-        db.insert(name, Table::from_rows(fields, &data).unwrap());
+        db.insert(name, Table::from_rows(fields(), &data).unwrap());
     }
     (db, script)
-}
-
-/// Run all queries in one process; `None` if DuckDB is not configured.
-fn duckdb(mut script: String, queries: &[String]) -> Option<Vec<Vec<String>>> {
-    let Ok(exe) = std::env::var("JSSDB_DUCKDB") else {
-        println!("skipped: JSSDB_DUCKDB is not set");
-        return None;
-    };
-    for q in queries {
-        script += &format!(".print @@@\n{q};\n");
-    }
-    let mut child = Command::new(&exe)
-        .args(["-no-agent", "-batch", "-bail"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("{exe}: {e}"));
-    let mut stdin = child.stdin.take().unwrap();
-    // If DuckDB stops early the write fails; its error message is shown below.
-    let writer = std::thread::spawn(move || drop(stdin.write_all(script.as_bytes())));
-    let mut stderr = child.stderr.take().unwrap();
-    let errors = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
-    });
-    let mut out = String::new();
-    child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
-    writer.join().unwrap();
-    let errors = errors.join().unwrap();
-    let ok = child.wait().unwrap().success();
-    let results: Vec<Vec<String>> = out
-        .split("@@@")
-        .skip(1)
-        .map(|s| s.trim_start_matches(['\r', '\n']).lines().skip(1).map(str::to_string).collect())
-        .collect();
-    assert!(ok && results.len() == queries.len(), "{errors}\n{:?}", queries.get(results.len().max(1) - 1));
-    Some(results)
 }
 
 fn compare(db: &Database, script: String, queries: &[String]) {
@@ -97,26 +66,8 @@ fn compare(db: &Database, script: String, queries: &[String]) {
     let mut nonempty = 0;
     for (sql, theirs) in queries.iter().zip(theirs) {
         let ours = run(db, sql).unwrap_or_else(|e| panic!("{sql}\n{e}"));
-        let parse = |line: &String| -> Vec<Value> {
-            let cells: Vec<&str> = line.split(',').collect();
-            assert_eq!(cells.len(), ours.schema.fields.len(), "{sql}\n{line}");
-            let cell = |(c, f): (&str, &Field)| match f.ty {
-                _ if c == "NULL" => Value::Null,
-                Bool => Value::Bool(c.parse().unwrap()),
-                Int64 => Value::Int64(c.parse().unwrap_or_else(|_| panic!("{sql}\n{c}"))),
-                Float64 => Value::Float64(c.parse().unwrap()),
-                Utf8 => Value::Utf8(c.trim_matches('"').into()),
-            };
-            cells.into_iter().zip(&ours.schema.fields).map(cell).collect()
-        };
-        let mut theirs: Vec<_> = theirs.iter().map(parse).collect();
-        let mut rows = ours.rows.clone();
-        if !ours.ordered {
-            theirs.sort_by(|a, b| jssdb_execution::row_cmp(a, b));
-            rows.sort_by(|a, b| jssdb_execution::row_cmp(a, b));
-        }
-        assert_eq!(rows, theirs, "ours, then DuckDB's\n{sql}");
-        nonempty += usize::from(!rows.is_empty());
+        assert_agree(sql, &ours, &theirs);
+        nonempty += usize::from(!ours.rows.is_empty());
     }
     println!("{} queries agree with DuckDB, {nonempty} with a non-empty result", queries.len());
 }
@@ -136,7 +87,11 @@ impl Gen<'_> {
         }
     }
     fn int(&mut self, depth: usize) -> String {
-        match self.r.below(if depth == 0 { 4 } else { 8 }) {
+        match self.r.below(if depth == 0 { 4 } else { 12 }) {
+            10 => format!("extract({} FROM {})", self.r.pick(&["second", "MINUTE", "hour"]), self.timestamp()),
+            11 => format!("({} - {})", self.date(), self.date()),
+            8 => format!("strlen({})", self.text()),
+            9 => format!("CASE {} WHEN 1 THEN {} WHEN 2 THEN 5 ELSE {} END", self.col(&["n", "k"]), self.int(0), self.int(0)),
             0..3 => self.col(&["id", "k", "n"]),
             3 => (self.r.below(15) as i64 - 5).to_string(),
             4 => format!("-{}", self.col(&["id", "n"])),
@@ -159,16 +114,52 @@ impl Gen<'_> {
     fn number(&mut self, depth: usize) -> String {
         if self.r.below(2) == 0 { self.int(depth) } else { self.float(depth) }
     }
+    fn text(&mut self) -> String {
+        match self.r.below(6) {
+            0 => {
+                let g = self.col(&["g"]);
+                format!("CASE WHEN {} THEN {g} ELSE {} END", self.bool(0), self.r.pick(&["''", "'a'", &g]))
+            }
+            1 => {
+                let (p, w) = [("a", "xy"), ("^(.)(.?)", "\\\\2\\1"), (" ?z$", "\\0\\0"), ("[^a-z]", ""), ("", "-")][self.r.below(5)];
+                format!("regexp_replace({}, '{p}', '{w}')", self.col(&["g"]))
+            }
+            _ => self.col(&["g"]),
+        }
+    }
+    fn date(&mut self) -> String {
+        match self.r.below(4) {
+            0 => format!("({} + {})", self.col(&["d"]), self.r.below(4)),
+            1 => format!("CAST({} AS DATE)", self.col(&["d", "ts"])),
+            _ => self.col(&["d"]),
+        }
+    }
+    fn timestamp(&mut self) -> String {
+        match self.r.below(4) {
+            0 | 1 => format!("date_trunc('{}', {})", self.r.pick(&["second", "minute", "HOUR", "day"]), self.col(&["ts"])),
+            2 => format!("CAST({} AS TIMESTAMP)", self.col(&["d"])),
+            _ => self.col(&["ts"]),
+        }
+    }
     fn any(&mut self) -> String {
-        match self.r.below(5) {
-            0 => self.col(&["g"]),
+        match self.r.below(7) {
+            5 => self.date(),
+            6 => self.timestamp(),
+            0 => self.text(),
             1 => self.bool(1),
             _ => self.number(2),
         }
     }
     fn bool(&mut self, depth: usize) -> String {
         let not = if self.r.below(3) == 0 { "NOT " } else { "" };
-        match self.r.below(if depth == 0 { 6 } else { 9 }) {
+        match self.r.below(if depth == 0 { 9 } else { 12 }) {
+            7 => {
+                let day = self.r.pick(&["'1970-01-02'", "DATE '1969-12-31'", "TIMESTAMP '1970-01-01 01:00:00'"]);
+                let t = if day.starts_with('T') || self.r.below(2) == 0 { self.timestamp() } else { self.date() };
+                format!("{t} {} {day}", self.r.pick(&["=", "<", ">="]))
+            }
+            8 => format!("{} {not}BETWEEN {} AND '1970-01-03'", self.date(), self.date()),
+            6 => format!("{} {not}LIKE '{}'", self.text(), self.r.pick(&["%", "", "_", "a%", "%z", "%_z%", "ä", "z_z"])),
             0 => self.col(&["b"]),
             1 => {
                 let op = self.r.pick(&["=", "<>", "<", "<=", ">", ">="]);
@@ -176,15 +167,16 @@ impl Gen<'_> {
             }
             2 => format!("{} {} '{}'", self.col(&["g"]), self.r.pick(&["=", "<", ">="]), self.r.pick(&["a", "b", ""])),
             3 => format!("{} {not}BETWEEN {} AND {}", self.number(1), self.number(0), self.number(1)),
-            4 => format!("{} IS {not}NULL", self.col(&["n", "x", "g", "b"])),
+            4 => format!("{} IS {not}NULL", self.col(&["n", "x", "g", "b", "d"])),
             5 => format!("{} {not}IN (1, {}, -2)", self.number(1), self.r.pick(&["3", "NULL", "5e-1", "0"])),
-            6 => format!("NOT ({})", self.bool(depth - 1)),
-            7 => format!("({} OR {})", self.bool(depth - 1), self.bool(depth - 1)),
+            9 => format!("NOT ({})", self.bool(depth - 1)),
+            10 => format!("({} OR {})", self.bool(depth - 1), self.bool(depth - 1)),
             _ => format!("({} AND {})", self.bool(depth - 1), self.bool(depth - 1)),
         }
     }
     fn aggregate(&mut self) -> String {
-        match self.r.below(7) {
+        match self.r.below(8) {
+            7 => format!("count(DISTINCT {})", self.any()),
             0 => "count(*)".into(),
             1 => format!("COUNT({})", self.any()),
             2 => format!("SUM({})", self.number(1)),
@@ -232,7 +224,7 @@ impl Gen<'_> {
             let keys: Vec<_> = (0..self.r.below(3))
                 .map(|_| match self.r.below(3) {
                     0 => format!("{} + 1", self.col(&["n", "k"])),
-                    _ => self.col(&["k", "g", "b", "x"]),
+                    _ => self.col(&["k", "g", "b", "x", "d", "ts"]),
                 })
                 .collect();
             items.extend(keys.iter().cloned());
@@ -260,6 +252,9 @@ impl Gen<'_> {
             tail += &format!(" ORDER BY {order}{}", all.join(", "));
             if self.r.below(2) == 0 {
                 tail += &format!(" LIMIT {}", self.r.below(12));
+                if self.r.below(3) == 0 {
+                    tail += &format!(" OFFSET {}", self.r.below(9));
+                }
             }
         }
         let items: Vec<_> = items.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();

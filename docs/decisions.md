@@ -23,10 +23,25 @@ name was already taken by another database.
 
 **Cranelift for the JIT, wgpu for the GPU.** Both are pure Rust to build and need no SDK. Details
 and prices are in [jit.md](jit.md) and [gpu.md](gpu.md#why-wgpu). These two are the reason for nearly all
-third-party crates; the core crates have none.
+third-party crates; the core crates have only `regex`.
+
+**`regex` for regular expressions.** Its matching time is linear in the text whatever the pattern, which
+matters for queries from outside. An engine of our own with that property would be a project of its own, and
+slower. It brings four more crates, all widely used.
+
+**Dates are integers with a note.** The schema says what the integers stand for, and plans do not
+know. New types in plans would have meant changes in every backend for the same machine code. The price is that a
+plan written by hand sees integers, and that extracting a minute costs several integer operations.
+
+**Counting distinct values by grouping twice** instead of a new aggregate, for the same reason. The price
+is reading the input once more for each count that has other aggregates beside it.
 
 **Damage is an error by default.** Opening fails if any table is damaged, and working with the rest
 must be asked for. A query over a database with a table silently missing is worse than an error.
+
+**Recovering keeps only complete rows.** Filling lost values with NULL would save more, but a NULL that
+means "lost" cannot be told from a real one afterwards. Whoever wants the rows without a broken
+column has to leave that column out by name.
 
 **Fixed backend by default.** The CLI uses the vectorized backend unless told otherwise. The
 automatic choice needs repeated queries and a calibration to pay off.
@@ -98,6 +113,14 @@ from 59 to 340 queries/s at 10M rows. Splitting matters more than the limit: 4 a
 threads each reach only 151. A query keeps its first share, since taking threads away from a running one
 would need more coordination. The learner treats each share as a query of its own, because the fastest
 backend may depend on it.
+
+**Kept: a memory limit in bytes instead of rows.** A row says little: a group with one float sum takes
+about 600 bytes, so the 50M rows allowed before could mean 30 GB. Each query has its own limit. One for
+all together would make it depend on the neighbours whether a query fails.
+
+**Found by measuring memory: a result array 70 times too large.** `collect` reuses the allocation it reads
+from, here that of the exact sums, for one float each. Grouping 400,000 rows into as many groups on 8
+threads held 251 MiB at its peak, and holds 91 now.
 
 **Rejected: other batch sizes.** 1024, 2048 and 4096 rows made no difference.
 

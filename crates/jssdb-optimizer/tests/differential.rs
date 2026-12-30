@@ -61,8 +61,15 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
         return Expr::Literal(t, value(r, t, true));
     }
     let d = depth - 1;
+    if r.chance(10) {
+        return if_else(expr(r, s, DataType::Bool, d), expr(r, s, t, d), expr(r, s, t, d));
+    }
     match t {
-        DataType::Bool => match r.below(6) {
+        DataType::Bool => match r.below(7) {
+            6 => {
+                let p = r.pick(&["%", "", "a%", "%b", "_", "%a%", "%_b", "日_"]);
+                text_fn(TextFn::like(p), expr(r, s, DataType::Utf8, d))
+            }
             0 => and(expr(r, s, t, d), expr(r, s, t, d)),
             1 => or(expr(r, s, t, d), expr(r, s, t, d)),
             2 => not(expr(r, s, t, d)),
@@ -70,11 +77,16 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
             _ => { let u = r.pick(&TYPES); cmp(r.pick(CmpOp::ALL), expr(r, s, u, d), expr(r, s, u, d)) }
         },
         DataType::Float64 if r.chance(20) => to_f64(expr(r, s, DataType::Int64, d)),
+        DataType::Int64 if r.chance(15) => text_fn(TextFn::ByteLength, expr(r, s, DataType::Utf8, d)),
         DataType::Int64 | DataType::Float64 => {
             let op = if t == DataType::Int64 && !r.chance(15) {
                 r.pick(&[ArithOp::Add, ArithOp::Sub, ArithOp::Mul])
             } else { r.pick(ArithOp::ALL) };
             arith(op, expr(r, s, t, d), expr(r, s, t, d))
+        }
+        DataType::Utf8 if r.chance(40) => {
+            let (p, w) = r.pick(&[("a", "x"), ("^(.)b$", "\\1"), ("", "é"), ("[^a]+", "")]);
+            text_fn(TextFn::replace(p, w).unwrap(), expr(r, s, t, d))
         }
         DataType::Utf8 => expr(r, s, t, 0),
     }
@@ -140,7 +152,7 @@ fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
                     column: r.below(s.fields.len()), descending: r.chance(50), nulls_first: r.chance(50),
                 }).collect();
                 let sorted = n.sort(keys);
-                if r.chance(50) { sorted.limit(r.below(20) as u64) } else { sorted }
+                if r.chance(50) { sorted.slice(r.pick(&[0, 0, 1, 7]), r.below(20) as u64) } else { sorted }
             }
         };
     }
@@ -165,7 +177,7 @@ fn env(name: &str, default: u64) -> u64 {
 
 fn campaign(part: u64) {
     let (seed, cases) = (env("JSSDB_SEED", 1), env("JSSDB_CASES", 6_000));
-    let limits = Limits { max_materialized_rows: 200_000 };
+    let limits = Limits { max_bytes: 40 << 20 };
     let (mut ok, mut failed, mut non_empty, mut changed, mut skipped) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for case in 0..cases {
         let id = seed << 40 | part << 32 | case;
@@ -188,10 +200,11 @@ fn campaign(part: u64) {
         assert!(joins || e.rows <= input * (1.0 + 1e-9), "case {id}: {e:?}");
         let want = execute(&v, &db, Backend::Reference, limits);
         if matches!(want, Err(Error::ResourceLimit(_))) { skipped += 1; continue; }
-        let got = execute(&new, &db, Backend::Reference, limits);
+        // Rewritten plans and other backends may need more memory.
+        let got = execute(&new, &db, Backend::Reference, Limits::default());
         assert!(agree(&want, &got), "case {id}\n{}\nrewritten\n{}\nwant {want:?}\ngot {got:?}", print(&p), print(new.plan()));
         let options = VectorOptions::default().with_threads(r.pick(&[1, 3])).with_batch(r.pick(&[64, 2048]));
-        let fast = execute(&new, &db, Backend::Vectorized(options), limits);
+        let fast = execute(&new, &db, Backend::Vectorized(options), Limits::default());
         assert!(agree(&want, &fast), "vectorized, case {id}\n{}\nrewritten\n{}\nwant {want:?}\ngot {fast:?}", print(&p), print(new.plan()));
         match &want {
             Ok(q) => { ok += 1; non_empty += u64::from(!q.rows.is_empty()); }

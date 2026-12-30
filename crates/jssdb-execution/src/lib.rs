@@ -4,6 +4,7 @@
 
 mod gate;
 mod kernels;
+mod memory;
 mod reference;
 mod vectorized;
 mod workers;
@@ -14,27 +15,18 @@ pub use workers::spread;
 
 use jssdb_jqir::ValidatedPlan;
 use jssdb_storage::Database;
-use jssdb_types::{Cancel, Error, Result, Schema, Value};
+use jssdb_types::{Cancel, Result, Schema, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Upper bound on rows held by any materialising step, and on groups.
-    pub max_materialized_rows: usize,
+    /// Upper bound on the memory that a query holds at any time, besides the tables and
+    /// buffers of fixed size. While a large array grows, its old and new copy both count.
+    pub max_bytes: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_materialized_rows: 50_000_000 }
-    }
-}
-
-impl Limits {
-    pub fn check(&self, rows: usize) -> Result<()> {
-        if rows > self.max_materialized_rows {
-            let m = format!("more than {} materialised rows", self.max_materialized_rows);
-            return Err(Error::ResourceLimit(m));
-        }
-        Ok(())
+        Limits { max_bytes: 2 << 30 }
     }
 }
 
@@ -99,9 +91,10 @@ pub fn execute_with(
 ) -> Result<QueryResult> {
     cancel.check()?;
     plan.check_dependencies(db)?;
+    let memory = memory::Memory::new(limits);
     let rows = match backend {
-        Backend::Reference => reference::run(plan.root(), db, limits, cancel)?,
-        Backend::Vectorized(o) => vectorized::run(plan, db, limits, o, cancel)?,
+        Backend::Reference => reference::run(plan.root(), db, &memory, cancel)?.0,
+        Backend::Vectorized(o) => vectorized::run(plan, db, &memory, o, cancel)?,
     };
     use jssdb_jqir::Node;
     let ordered = matches!(plan.root(), Node::Sort { .. } | Node::Limit { .. });

@@ -2,7 +2,7 @@
 
 use jssdb_persist::{Result, Store};
 use jssdb_storage::{Column, ColumnData, Database, Table};
-use jssdb_types::{DataType, Field, Value};
+use jssdb_types::{DataType, Field, Meaning, Value};
 use std::fmt::Write;
 
 #[derive(Clone)]
@@ -52,8 +52,14 @@ pub fn encoded(t: &Table) -> Table {
 }
 
 pub fn table(r: &mut Rng, max_rows: usize) -> Table {
-    let field = |i| Field::new(format!("c{i}"), r.pick(&TYPES), r.below(3) > 0);
-    let fields: Vec<_> = (0..4).map(field).collect();
+    let field = |i| {
+        let f = Field::new(format!("c{i}"), r.pick(&TYPES), r.below(3) > 0);
+        if f.ty != DataType::Int64 {
+            return f;
+        }
+        f.meaning([Meaning::Plain, Meaning::Date, Meaning::Timestamp][i % 3])
+    };
+    let fields: Vec<_> = (0..4usize).map(field).collect();
     let n = r.below(max_rows + 1);
     let rows = rows(r, &fields, n);
     let t = Table::from_rows(fields, &rows).unwrap();

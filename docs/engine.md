@@ -14,14 +14,14 @@ let (result, trace) = engine.execute(&plan, &db)?;
    they can only mislead the choice.
 2. **Split.** The JIT and the GPU stop at an aggregate. A plan with filters, projections, sorts
    or limits above its topmost aggregate is cut there; the upper part runs on the vectorized
-   backend.
+   backend with the same number of threads.
 3. **Choose** with the [learner](optimizer-design.md#learning) among the vectorized backend,
    the JIT and the GPU. First runs carry their one-time cost: compiling, and for the GPU also
    moving the columns. CPU costs count only zones that zone maps leave over. The GPU reads
    all rows and is charged for them.
 4. **Run.** A backend that refuses a plan is not asked again for it. A GPU failure switches the
    GPU off for the rest of the process, and the query runs elsewhere. If a rewritten plan
-   exceeds the row limit, the plan as written runs instead.
+   exceeds the memory limit, the plan as written runs instead.
    A trial of another backend has a time limit, which the learner derives from its budget. A trial
    that reaches it is stopped and counts as slow, and the usual backend answers the query.
 5. **Record** time and features for calibration and layout advice.

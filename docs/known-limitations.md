@@ -1,7 +1,7 @@
 # Known limitations
 
 **Data and queries**
-- Types are bool, i64, f64 and utf8. No dates, decimals or implicit casts.
+- Types are bool, i64, f64, utf8, date and timestamp. No decimals, time zones, months or intervals.
 - Joins are inner equi-joins. The [SQL subset](sql.md) is limited accordingly.
 - Tables can be created, appended to, replaced and dropped. No updates or deletes of rows.
 
@@ -11,11 +11,15 @@
 - Crash recovery was tested by simulated failures and killed processes, never by cutting power,
   and only on NTFS.
 - A damaged manifest or log makes the whole database directory unopenable. Damaged table files can
-  be [set aside](storage-design.md#damaged-table-files), but nothing is recovered from them.
+  be [set aside](storage-design.md#damaged-table-files) and their intact rows
+  [recovered](storage-design.md#recovering-rows). One wrong byte costs all values in its 1 MiB block, and
+  the recovered table carries no mark that rows are missing.
 
 **Resources**
-- Row limits exist (50M materialised rows by default), but no byte budget. Running out of
-  memory aborts the process.
+- The [memory limit](execution-engine.md#memory-limit) holds per query, 2 GiB by default, not for all
+  together. Tables, finished results, loading and the bounded state of the JIT and the GPU are not
+  counted. Running out of memory still aborts the process.
+- Nothing is moved to disk: a query that needs more memory than allowed fails.
 - A cancelled query stops at the next check, not at once: about every 65,536 rows on the CPU, and
   between chunks on the GPU. Compiling, and a sort in the reference interpreter, run to their end.
 - The server runs at most 8 queries at once, in order of arrival. Eight long queries make all others
@@ -23,7 +27,9 @@
   directly have to use `Gate` themselves.
 - Threads are not pinned, and the operating system may put them on slow cores.
 - Top-N sorts and final results use boxed rows. Results without a sort are boxed on one thread.
-- Loading goes through boxed values and is slow. The CLI reads a whole CSV into memory.
+- While a CSV is loaded, its columns exist in parts that are then joined, so for a moment more memory is
+  needed than for the finished table. A quote that is never closed makes the loader read the rest of
+  the file into memory before it fails.
 
 **Adaptivity**
 - What was learned is lost when the process ends. Calibration does not always succeed and
@@ -36,9 +42,9 @@
 - While mapping a new block, a library below the JIT briefly has it empty, writable and
   executable; see [jit.md](jit.md).
 - The server listens on 127.0.0.1 only and has no authentication or encryption.
-- The parsers are fuzzed by mutation in the test suite, not by a coverage-guided fuzzer. The
-  CSV loader is not fuzzed.
+- The parsers are fuzzed by mutation in the test suite, not by a coverage-guided fuzzer.
 
 **Evidence**
 - Tested only on Windows x86-64, on one machine with one GPU.
-- No comparison with PostgreSQL, TPC-H or ClickBench.
+- No comparison with PostgreSQL or TPC-H. The ClickBench queries run and agree with DuckDB on 3,000
+  made-up rows; they were not measured, nor run on the real data.

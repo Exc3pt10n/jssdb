@@ -59,8 +59,15 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
         return Expr::Literal(t, value(r, t, true));
     }
     let d = depth - 1;
+    if r.chance(10) {
+        return if_else(expr(r, s, DataType::Bool, d), expr(r, s, t, d), expr(r, s, t, d));
+    }
     match t {
-        DataType::Bool => match r.below(6) {
+        DataType::Bool => match r.below(7) {
+            6 => {
+                let p = r.pick(&["%", "", "a%", "%b", "_", "%a%", "%_b", "日_"]);
+                text_fn(TextFn::like(p), expr(r, s, DataType::Utf8, d))
+            }
             0 => and(expr(r, s, t, d), expr(r, s, t, d)),
             1 => or(expr(r, s, t, d), expr(r, s, t, d)),
             2 => not(expr(r, s, t, d)),
@@ -68,11 +75,16 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
             _ => { let u = r.pick(&TYPES); cmp(r.pick(CmpOp::ALL), expr(r, s, u, d), expr(r, s, u, d)) }
         },
         DataType::Float64 if r.chance(20) => to_f64(expr(r, s, DataType::Int64, d)),
+        DataType::Int64 if r.chance(15) => text_fn(TextFn::ByteLength, expr(r, s, DataType::Utf8, d)),
         DataType::Int64 | DataType::Float64 => {
             let op = if t == DataType::Int64 && !r.chance(15) {
                 r.pick(&[ArithOp::Add, ArithOp::Sub, ArithOp::Mul])
             } else { r.pick(ArithOp::ALL) };
             arith(op, expr(r, s, t, d), expr(r, s, t, d))
+        }
+        DataType::Utf8 if r.chance(40) => {
+            let (p, w) = r.pick(&[("a", "x"), ("^(.)b$", "\\1"), ("", "é"), ("[^a]+", "")]);
+            text_fn(TextFn::replace(p, w).unwrap(), expr(r, s, t, d))
         }
         DataType::Utf8 => expr(r, s, t, 0),
     }
@@ -128,7 +140,7 @@ fn plan(r: &mut Rng, db: &Database) -> Node {
                     column: r.below(s.fields.len()), descending: r.chance(50), nulls_first: r.chance(50),
                 }).collect();
                 let sorted = n.sort(keys);
-                if r.chance(50) { sorted.limit(r.below(20) as u64) } else { sorted }
+                if r.chance(50) { sorted.slice(r.pick(&[0, 0, 1, 7, 100]), r.below(20) as u64) } else { sorted }
             }
         };
     }
@@ -292,6 +304,10 @@ fn large_input_paths_match_reference() {
     // rows, and as input of another operator.
     let key = |column, descending| SortKey { column, descending, nulls_first: descending };
     plans.push(all().sort(vec![key(2, false), key(3, true)]).limit(15_000));
+    for (skip, count) in [(9_990, 10), (9_995, 10), (30_000, 25_000), (0, u64::MAX), (u64::MAX, u64::MAX), (5, 0)] {
+        plans.push(all().sort(vec![key(2, false), key(3, true)]).slice(skip, count));
+        plans.push(all().sort(vec![key(3, true)]).slice(skip, count).aggregate(vec![], every()));
+    }
     plans.push(all().project(vec![("b", odd()), ("n", is_null(col(3)))]).sort(vec![key(0, true)]));
     plans.push(all().sort(vec![key(3, true)]).limit(70_000).aggregate(vec![("k", col(1))], every()));
     for &op in CmpOp::ALL {
@@ -322,13 +338,18 @@ fn large_input_paths_match_reference() {
         }
     });
 
-    // Too small a budget to scatter all rows: workers fall back, results stay.
-    let p = scan("t", &[0, 4]).aggregate(vec![("w", col(1))], vec![agg("n", AggFunc::Count, None)]);
-    let v = validate(p.into_plan(&db), &db).unwrap();
+    // The range of the keys promises many groups, so rows are scattered at once. That
+    // needs 3 MiB or more, but there are only two groups: workers fall back.
+    let rows2: Vec<_> = (0..ROWS).map(|i| vec![Value::Int64(i % 2 * ROWS), Value::Int64(i)]).collect();
+    let fields = vec![Field::new("g", DataType::Int64, false), Field::new("i", DataType::Int64, false)];
+    db.insert("two", Table::from_rows(fields, &rows2).unwrap());
+    let sum = vec![agg("s", AggFunc::Sum, Some(col(1)))];
+    let v = validate(scan("two", &[0, 1]).aggregate(vec![("g", col(0))], sum).into_plan(&db), &db).unwrap();
     let options = VectorOptions::default().with_threads(8).with_batch(256);
-    let tight = Limits { max_materialized_rows: 155_000 };
     let want = execute(&v, &db, Backend::Vectorized(options.with_threads(1)), Limits::default()).unwrap();
-    assert!(want.same_as(&execute(&v, &db, Backend::Vectorized(options), tight).unwrap()));
+    for tight in [1 << 20, 2 << 20, 4 << 20] {
+        assert!(want.same_as(&execute(&v, &db, Backend::Vectorized(options), Limits { max_bytes: tight }).unwrap()));
+    }
 
     // Joins against a hash-map model: the reference is quadratic.
     let mut model = std::collections::HashMap::<i64, i64>::new();
@@ -416,7 +437,7 @@ fn large_join_builds_match_reference() {
     assert!(matched as u64 * 2 > cases);
 }
 
-/// The row limit counts the build side, wherever its rows come from.
+/// The limit counts the build side, wherever its rows come from.
 #[test]
 fn build_rows_count_against_the_limit() {
     let mut r = Rng(5);
@@ -431,9 +452,9 @@ fn build_rows_count_against_the_limit() {
         let v = validate(p.into_plan(&db), &db).unwrap();
         for threads in [1, 4] {
             let o = Backend::Vectorized(VectorOptions::default().with_batch(64).with_threads(threads));
-            let run = |rows| execute(&v, &db, o, Limits { max_materialized_rows: rows });
-            assert!(run(3_000).is_ok());
-            assert!(matches!(run(2_999), Err(Error::ResourceLimit(_))));
+            let run = |bytes| execute(&v, &db, o, Limits { max_bytes: bytes });
+            assert!(run(1 << 20).is_ok());
+            assert!(matches!(run(12_000), Err(Error::ResourceLimit(_))));
         }
     }
 }

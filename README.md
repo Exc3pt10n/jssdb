@@ -44,13 +44,25 @@ cargo run --release --bin jssdb -- run examples/revenue.jqir --table orders=exam
 ```
 
 `jssdb check --data DIR` reports damaged tables without changing anything, and `--salvage` lets other
-commands work with the intact ones. `jssdb` without arguments lists all commands.
+commands work with the intact ones. `jssdb recover NAME --data DIR` shows which rows of a damaged table are
+intact and can store them. `jssdb` without arguments lists all commands.
 
 `--backend auto` pays off only for repeated queries in one process, so mainly with `serve`; run
 `jssdb calibrate FILE` first and pass `--telemetry FILE`.
 
 `cargo test --workspace` runs every test. `JSSDB_SEED` and `JSSDB_CASES` steer the
 random-plan tests, and `JSSDB_DUCKDB=PATH` adds a comparison of SQL results with DuckDB.
+
+### Automatic checks
+
+Every pull request and every push to `main` is built, linted with Clippy and tested on Linux and
+Windows, including the comparison with DuckDB. The checks do not cover:
+
+- **The GPU backend.** The runners have no GPU, so its tests skip themselves and pass. Run
+  `cargo test -p jssdb-gpu -- --nocapture` on a machine with one; `SKIPPED` shows that none was found.
+- **Speed.** Nothing is benchmarked. Four tests of how quickly a query stops are run, but their
+  failure does not fail the checks, because shared runners are too uneven.
+- **Release builds** and formatting.
 
 ## Documentation
 

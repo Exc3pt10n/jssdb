@@ -10,17 +10,19 @@ use std::sync::OnceLock;
 
 const KINDS: [BackendKind; 3] = [BackendKind::Vectorized, BackendKind::Jit, BackendKind::Gpu];
 
-/// One device for all tests of this file.
+/// Explores eagerly, so that choices vary.
+fn exploring_engine() -> Engine {
+    let learner = LearnerConfig { explore_every: 1, min_samples: 1, explore_factor: 50.0,
+        budget: std::time::Duration::from_secs(3600), ..Default::default() };
+    let e = Engine::new(EngineOptions { threads: 4, learner, ..Default::default() });
+    println!("GPU: {}", e.gpu_status());
+    e
+}
+
+/// Shared by the tests that do not care which backends were chosen.
 fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
-    ENGINE.get_or_init(|| {
-        // Explore eagerly, so that choices vary.
-        let learner = LearnerConfig { explore_every: 1, min_samples: 1, explore_factor: 50.0,
-            budget: std::time::Duration::from_secs(3600), ..Default::default() };
-        let e = Engine::new(EngineOptions { threads: 4, learner, ..Default::default() });
-        println!("GPU: {}", e.gpu_status());
-        e
-    })
+    ENGINE.get_or_init(exploring_engine)
 }
 
 fn table(rows: i64, offset: i64) -> Table {
@@ -80,7 +82,8 @@ fn agree(a: &Result<QueryResult, Error>, b: &Result<QueryResult, Error>) -> bool
 
 #[test]
 fn every_backend_and_every_choice_match_the_reference() {
-    let (e, db) = (engine(), db(3000));
+    // An engine of its own: what other tests had tried would not be tried again here.
+    let (e, db) = (exploring_engine(), db(3000));
     let mut supported: BTreeMap<BackendKind, usize> = BTreeMap::new();
     for sql in SQL {
         let p = plan(sql, &db);
@@ -132,9 +135,9 @@ fn appended_rows_are_seen_even_with_old_statistics() {
 }
 
 #[test]
-fn a_rewrite_never_causes_a_row_limit_error() {
+fn a_rewrite_never_causes_a_limit_error() {
     // The estimate is made to be wrong by replacing the table after `refresh`.
-    let options = EngineOptions { gpu: false, threads: 1, limits: Limits { max_materialized_rows: 500 }, ..Default::default() };
+    let options = EngineOptions { gpu: false, threads: 1, limits: Limits { max_bytes: 3_000 }, ..Default::default() };
     let e = Engine::new(options);
     let mut small = db(20);
     small.insert("u", table(2000, 0));
@@ -194,5 +197,26 @@ fn queries_that_run_at_once_share_the_threads() {
         assert!(r.same_as(&want));
         let (BackendId::Vectorized { threads } | BackendId::Jit { threads }) = trace.backend else { panic!("no GPU") };
         assert_eq!(threads, share, "{running} running");
+    }
+}
+
+/// Enough groups for the sort above the JIT's aggregate to run on several threads.
+#[test]
+fn many_groups_from_the_jit_are_sorted_like_the_reference() {
+    let e = Engine::new(EngineOptions { threads: 4, gpu: false, ..Default::default() });
+    let mut db = Database::default();
+    let fields = vec![Field::new("g", DataType::Int64, false), Field::new("v", DataType::Int64, false)];
+    let row = |i: i64| vec![Value::Int64(i * 7 % 50_000), Value::Int64(i * 31 % 101)];
+    db.insert("t", Table::from_rows(fields, &(0..100_000).map(row).collect::<Vec<_>>()).unwrap());
+    e.refresh(&db);
+    for sql in [
+        "SELECT g, sum(v) s FROM t GROUP BY g ORDER BY s DESC, g",
+        "SELECT g, sum(v) s FROM t GROUP BY g HAVING sum(v) > 20 ORDER BY s, g DESC LIMIT 30000",
+    ] {
+        let p = plan(sql, &db);
+        let want = execute(&p, &db, Backend::Reference, Limits::default()).unwrap();
+        assert!(want.ordered && want.rows.len() > 20_000);
+        let (got, _) = e.execute_on(BackendKind::Jit, &p, &db).unwrap().expect("the JIT runs this");
+        assert!(got.same_as(&want), "{sql}");
     }
 }

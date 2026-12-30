@@ -19,7 +19,7 @@ fn unsupported_constructs_are_named() {
     check(Unsupported, &[
         ("SELECT 1", "without FROM"),
         ("SELECT DISTINCT g FROM t", "DISTINCT"),
-        ("SELECT count(DISTINCT g) FROM t", "DISTINCT"),
+        ("SELECT sum(DISTINCT n) FROM t", "DISTINCT"),
         ("SELECT id FROM t LEFT JOIN u ON t.id = u.id", "LEFT"),
         ("SELECT id FROM t CROSS JOIN u", "CROSS"),
         ("SELECT id FROM t, u", "comma join"),
@@ -30,10 +30,12 @@ fn unsupported_constructs_are_named() {
         ("SELECT t.id FROM t JOIN u ON t.id = t.n", "ON equality"),
         ("SELECT t.id FROM t JOIN u ON t.id + u.id = u.id", "ON equality"),
         ("SELECT id FROM t UNION SELECT id FROM u", "UNION"),
-        ("SELECT id FROM t LIMIT 1 OFFSET 2", "OFFSET"),
         ("WITH a AS (SELECT id FROM t) SELECT id FROM a", "WITH"),
-        ("SELECT CASE WHEN b THEN 1 END FROM t", "CASE"),
-        ("SELECT id FROM t WHERE g LIKE 'a%'", "LIKE"),
+        ("SELECT id FROM t WHERE g LIKE 'a%' ESCAPE '!'", "ESCAPE"),
+        ("SELECT id FROM t WHERE g LIKE g", "string literal"),
+        ("SELECT regexp_replace(g, g, '') FROM t", "string literal"),
+        ("SELECT regexp_replace(g, 'a', '', 'g') FROM t", "options"),
+        ("SELECT length(g) FROM t", "function 'length'"),
         ("SELECT id FROM t WHERE id IN (SELECT id FROM u)", "subquery"),
         ("SELECT id FROM t WHERE id IN (n, 2)", "literals"),
         ("SELECT id FROM t WHERE id = (SELECT 1 FROM u)", "subquery"),
@@ -48,7 +50,11 @@ fn unsupported_constructs_are_named() {
         ("SELECT n::DOUBLE FROM t", "'::'"),
         ("SELECT CAST(x AS BIGINT) FROM t", "CAST from f64 to i64"),
         ("SELECT CAST(n AS DECIMAL) FROM t", "type 'DECIMAL'"),
-        ("SELECT DATE '2020-01-01' FROM t", "literal 'DATE'"),
+        ("SELECT TIME '10:00' FROM t", "literal 'TIME'"),
+        ("SELECT extract(year FROM DATE '2020-01-01') FROM t", "EXTRACT of 'year'"),
+        ("SELECT date_trunc('month', DATE '2020-01-01') FROM t", "DATE_TRUNC to 'month'"),
+        ("SELECT date_trunc(g, DATE '2020-01-01') FROM t", "string literal"),
+        ("SELECT CAST(g AS DATE) FROM t", "CAST from utf8 to date"),
         ("SELECT id FROM main.t", "schema-qualified"),
         ("SELECT id FROM range(3)", "table functions"),
         ("SELECT id FROM t AS s(a)", "column aliases"),
@@ -69,10 +75,15 @@ fn syntax_errors() {
         ("SELECT (id FROM t", "expected ')'"),
         ("SELECT id FROM t WHERE id = 1 = 2", "chained"),
         ("SELECT id FROM t WHERE id IN ()", "expected an expression"),
-        ("SELECT id FROM t WHERE id NOT 3", "BETWEEN or IN"),
+        ("SELECT id FROM t WHERE id NOT 3", "BETWEEN, IN or LIKE"),
         ("SELECT id FROM t LIMIT -1", "integer"),
         ("SELECT id FROM t LIMIT 1.5", "integer"),
+        ("SELECT id FROM t LIMIT 1 OFFSET n", "integer"),
+        ("SELECT count(DISTINCT *) FROM t", "expected an expression"),
         ("SELECT id FROM t LIMIT 9223372036854775808", "integer"),
+        ("SELECT CASE id END FROM t", "expected WHEN"),
+        ("SELECT CASE WHEN b THEN 1 FROM t", "expected END"),
+        ("SELECT regexp_replace(g, 'a') FROM t", "expected ','"),
         ("SELECT 'a FROM t", "unterminated"),
         ("SELECT id FROM t /* x", "unterminated"),
         ("SELECT 12ab FROM t", "malformed number"),
@@ -102,6 +113,24 @@ fn semantic_errors() {
         ("SELECT NULL FROM t", "NULL needs a type"),
         ("SELECT sum(g) FROM t", "cannot sum"),
         ("SELECT avg(b) FROM t", "cannot sum"),
+        ("SELECT strlen(id) FROM t", "needs utf8, found i64"),
+        ("SELECT id FROM t WHERE id LIKE '1'", "needs utf8"),
+        ("SELECT CASE WHEN id THEN 1 END FROM t", "expected a condition"),
+        ("SELECT CASE WHEN b THEN 1 ELSE g END FROM t", "cannot combine i64 with utf8"),
+        ("SELECT CASE id WHEN 'a' THEN 1 END FROM t", "cannot combine"),
+        ("SELECT CASE WHEN b THEN NULL END FROM t", "NULL needs a type"),
+        ("SELECT regexp_replace(g, '(', '') FROM t", "regular expression: unclosed group"),
+        ("SELECT regexp_replace(g, 'a', '\\1') FROM t", "group 1"),
+        ("SELECT DATE '2020-02-30' FROM t", "not a date"),
+        ("SELECT id FROM t WHERE DATE '2020-02-20' < 'x'", "not a date"),
+        ("SELECT TIMESTAMP '2020-02-20 25:00:00' FROM t", "not a timestamp"),
+        ("SELECT id FROM t WHERE DATE '2020-02-20' = g", "cannot combine date with utf8"),
+        ("SELECT id FROM t WHERE DATE '2020-02-20' = 5", "cannot combine date with i64"),
+        ("SELECT DATE '2020-02-20' * 2 FROM t", "cannot combine"),
+        ("SELECT DATE '2020-02-20' + DATE '2020-02-20' FROM t", "arithmetic on date"),
+        ("SELECT -DATE '2020-02-20' FROM t", "arithmetic on date"),
+        ("SELECT avg(DATE '2020-02-20') FROM t", "cannot sum or average date"),
+        ("SELECT extract(minute FROM id) FROM t", "expected a date or timestamp, found i64"),
         ("SELECT id FROM t WHERE sum(n) > 1", "not allowed in WHERE"),
         ("SELECT t.id FROM t JOIN u ON sum(t.id) = u.id", "not allowed in ON"),
         ("SELECT count(*) FROM t GROUP BY sum(n)", "not allowed in GROUP BY"),
@@ -134,6 +163,13 @@ fn size_limits() {
     let deep = |open: &str, close: &str, n| format!("SELECT {}id{} FROM t", open.repeat(n), close.repeat(n));
     let huge = " ".repeat(MAX_SQL_BYTES + 1);
     let wide = format!("SELECT {} FROM t", vec!["*"; 100_000].join(","));
+    // Each level doubles the plan below it.
+    let distinct = (0..30).fold("t".to_string(), |from, _| {
+        format!("(SELECT count(DISTINCT id) AS id, count(*) AS n FROM {from})")
+    });
+    let distinct = format!("SELECT id FROM {distinct}");
+    let regexes = format!("SELECT {} FROM t", vec!["regexp_replace(g, 'a', 'b')"; 65].join(","));
+    let whens = format!("SELECT CASE {} END FROM t", "WHEN b THEN 1 ".repeat(65));
     // Each BETWEEN doubles its operand.
     let mut between = "b".to_string();
     for _ in 0..40 {
@@ -148,6 +184,9 @@ fn size_limits() {
         format!("SELECT 1 FROM {}t", "(SELECT 1 FROM ".repeat(30_000)),
         format!("SELECT id FROM t WHERE {between}"),
         wide,
+        distinct,
+        regexes,
+        whens,
         huge,
     ] {
         let e = error(&sql);
@@ -164,12 +203,15 @@ fn mutate(seed: u64, cases: usize) {
         "SELECT a.id, b.*, w FROM t AS a JOIN u b ON a.id = b.id AND b.g = a.g JOIN (SELECT id AS q FROM t ORDER BY n LIMIT 3) c ON c.q = a.id ORDER BY a.x",
         "SELECT * FROM t WHERE x BETWEEN -1.5e0 AND 4 OR g IN ('a', 'ü''', NULL) AND NOT b IS NOT NULL -- end",
         "SELECT CAST(id AS DOUBLE) / 2, -x, id / 2 h FROM (SELECT * FROM t) /* c */ GROUP BY id, x, h",
+        "SELECT CASE WHEN id = 1 THEN g WHEN g LIKE '%a_' THEN regexp_replace(g, '(a)b?', '\\1') ELSE '' END c, CASE id WHEN 1 THEN 2 ELSE x END, count(*) FROM t WHERE g NOT LIKE 'b%' GROUP BY 1, id, x HAVING min(strlen(g)) > 0",
+        "SELECT g, count(DISTINCT n) c, count(DISTINCT x), sum(id) FROM t WHERE id > 1 GROUP BY g HAVING count(DISTINCT b) < 3 ORDER BY c LIMIT 2 OFFSET 1",
+        "SELECT date_trunc('hour', ts) h, extract(minute FROM ts), min(d), max(d - 3) FROM e WHERE d >= '2013-07-01' AND ts < CAST(d + 1 AS TIMESTAMP) GROUP BY h, ts, d = DATE '2013-07-02'",
     ];
     let words = [
         "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
-        "HAVING", "ORDER BY", "LIMIT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
+        "HAVING", "ORDER BY", "LIMIT", "OFFSET", "DISTINCT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
         "BETWEEN", "JOIN", "ON", "=", "<", "+", "-", "/", ".", "AS", "sum(", "avg(", "count(*)", "\"", "'",
-        "/*", "--", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "AS DOUBLE)", ";",
+        "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", ";",
     ];
     let d = db();
     let mut r = Rng(seed);

@@ -19,7 +19,7 @@ interpreter.
 ## What is supported
 
 - The plan's root is an aggregate over any chain of filters and projections over one scan.
-- All expressions on i64, f64 and bool.
+- All expressions on i64, f64 and bool except `if`.
 - Text: comparison of a dictionary-encoded column with a literal, `is-null`, `count`, and
   `min` / `max` of a dictionary-encoded column or a literal.
 - `count`, `sum`, `min`, `max` without keys, or with one key that is a plain integer or
@@ -27,11 +27,11 @@ interpreter.
 
 Everything else is `Unsupported` with a reason: joins, sorts, operators above the
 aggregate, computed, bool, f64 or multiple keys, plain text wherever its characters
-matter, and comparisons between two text columns. So are plans with more than 2,000
+matter, functions on text, and comparisons between two text columns. So are plans with more than 2,000
 operations or 64 float sums, grouped float sums with more than 16,384 (group, sum) pairs,
 and hosts that Cranelift does not support or that are not 64-bit little-endian.
 
-There is no row limit parameter; the only materialised rows are the groups.
+There is no memory limit parameter; the only materialised rows are the groups.
 
 ## How it works
 

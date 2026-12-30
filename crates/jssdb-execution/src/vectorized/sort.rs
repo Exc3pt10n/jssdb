@@ -7,7 +7,14 @@
 
 use super::*;
 use std::cmp::Ordering::{Equal, Greater, Less};
+use std::ops::Range;
 use std::sync::Mutex;
+
+/// The positions in sort order that a limit keeps.
+fn kept(count: u64, skip: u64) -> Range<usize> {
+    let at = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    at(skip)..at(skip.saturating_add(count))
+}
 
 /// LIMIT up to this many rows keeps only the best rows while scanning.
 const MAX_TOP_ROWS: usize = 10_000;
@@ -18,74 +25,96 @@ const BUCKET_ROWS: usize = 1 << 16;
 const SAMPLES: usize = 16;
 
 impl<'a> Exec<'a> {
-    /// The rows of a sort or limit, in order.
-    pub(super) fn rows(&self, node: &'a Node) -> Result<Vec<Vec<Value>>> {
+    /// The rows of a sort or limit, in order, and their memory.
+    pub(super) fn rows(&self, node: &'a Node) -> Result<(Vec<Vec<Value>>, Held<'a>)> {
         let row = |c: &Chunk, i| c.cols.iter().map(|v| v.value(i)).collect();
         let (keys, keep, input) = match node {
-            Node::Sort { keys, input } => (keys, usize::MAX, input),
-            Node::Limit { count, input } => {
+            Node::Sort { keys, input } => (keys, 0..usize::MAX, input),
+            Node::Limit { count, skip, input } => {
                 let Node::Sort { keys, input } = &**input else { unreachable!("validated limit") };
-                let keep = usize::try_from(*count).unwrap_or(usize::MAX);
-                if keep <= MAX_TOP_ROWS {
+                let keep = kept(*count, *skip);
+                if keep.end <= MAX_TOP_ROWS {
                     return self.top(input, keys, keep);
                 }
                 (keys, keep, input)
             }
             _ => unreachable!("only sorts and limits have an order"),
         };
-        let boxed = |chunks: &[Chunk<'a>], sorted: &[Entry]| -> Vec<Vec<Value>> {
-            sorted.iter().map(|e| row(&chunks[e.chunk as usize], e.row as usize)).collect()
+        let piece = |chunks: &[Chunk<'a>], sorted: &[Entry]| {
+            let mut out = Vec::with_capacity(sorted.len());
+            let mut held = self.memory.nothing();
+            for some in sorted.chunks(BOXED) {
+                let rows = some.iter().map(|e| row(&chunks[e.chunk as usize], e.row as usize));
+                held.join(boxed(self.memory, chunks[0].cols.len(), rows, &mut out)?);
+            }
+            Ok((out, held))
         };
-        let mut parts = self.sort(input, keys, keep, boxed)?;
+        let mut parts = self.sort(input, keys, keep, piece)?;
         if parts.len() == 1 {
             return Ok(parts.remove(0));
         }
-        let mut rows = Vec::with_capacity(parts.iter().map(Vec::len).sum());
-        parts.into_iter().for_each(|p| rows.extend(p));
-        Ok(rows)
+        let mut rows = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum());
+        let mut held = self.memory.nothing();
+        for (part, its) in parts {
+            rows.extend(part);
+            held.join(its);
+        }
+        Ok((rows, held))
     }
 
     /// The output of a sort or limit as columns, for a consumer other than the client.
     pub(super) fn sorted_chunks(&self, node: &'a Node) -> Result<Vec<Chunk<'a>>> {
         let types = self.types(node)?;
         let (keys, keep, input) = match node {
-            Node::Sort { keys, input } => (keys, usize::MAX, input),
-            Node::Limit { count, input } if *count > MAX_TOP_ROWS as u64 => {
+            Node::Sort { keys, input } => (keys, 0..usize::MAX, input),
+            Node::Limit { count, skip, input } if kept(*count, *skip).end > MAX_TOP_ROWS => {
                 let Node::Sort { keys, input } = &**input else { unreachable!("validated limit") };
-                (keys, usize::try_from(*count).unwrap_or(usize::MAX), input)
+                (keys, kept(*count, *skip), input)
             }
             _ => {
-                let rows = self.rows(node)?;
+                let (rows, held) = self.rows(node)?;
                 let col = |(c, t): (usize, &DataType)| from_values(*t, rows.iter().map(|r| r[c].clone()));
                 let cols = types.iter().enumerate().map(col).collect::<Result<_>>()?;
-                return Ok(vec![Chunk { len: rows.len(), cols }]);
+                // The columns need less than the rows did.
+                return Ok(vec![Chunk { len: rows.len(), cols, _held: held }]);
             }
         };
-        self.sort(input, keys, keep, |chunks, sorted| Chunk {
-            len: sorted.len(),
-            cols: types.iter().enumerate().map(|(c, t)| take(chunks, c, *t, sorted)).collect(),
+        self.sort(input, keys, keep, |chunks, sorted| {
+            let width: usize = types.iter().map(|t| Gathered::width(Some(*t))).sum();
+            let mut held = self.memory.hold(sorted.len() * width)?;
+            let cols: Vec<_> = types.iter().enumerate().map(|(c, t)| take(chunks, c, *t, sorted)).collect();
+            held.set(cols.iter().map(Vector::bytes).sum())?;
+            Ok(Chunk { len: sorted.len(), cols, _held: held })
         })
     }
 
-    fn top(&self, input: &'a Node, keys: &[SortKey], keep: usize) -> Result<Vec<Vec<Value>>> {
+    fn top(&self, input: &'a Node, keys: &'a [SortKey], keep: Range<usize>) -> Result<(Vec<Vec<Value>>, Held<'a>)> {
         let p = self.pipeline(input, &vec![true; self.types(input)?.len()])?;
-        let parts = self.fold(&p, || TopRows { keys, keep, rows: vec![], full: false })?;
-        let mut rows: Vec<_> = parts.into_iter().flat_map(|p| p.rows).collect();
+        let new = || TopRows { keys, keep: keep.end, rows: vec![], full: false, bytes: 0, held: self.memory.nothing() };
+        let (mut rows, mut held) = (vec![], self.memory.nothing());
+        for part in self.fold(&p, new)? {
+            rows.extend(part.rows);
+            held.join(part.held);
+        }
         sort_rows(&mut rows, keys);
-        rows.truncate(keep);
-        Ok(rows)
+        rows.truncate(keep.end);
+        rows.drain(..keep.start.min(rows.len()));
+        Ok((rows, held))
     }
 
-    /// Sort the output of `input` and pass the first `keep` rows to `finish`, cut into
+    /// Sort the output of `input` and pass the rows at `keep` to `finish`, cut into
     /// consecutive pieces. Returns the results in sort order.
     fn sort<T: Send>(
         &self,
         input: &'a Node,
         keys: &[SortKey],
-        keep: usize,
-        finish: impl Fn(&[Chunk<'a>], &[Entry]) -> T + Sync,
+        keep: Range<usize>,
+        finish: impl Fn(&[Chunk<'a>], &[Entry]) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
         let chunks = self.chunks(input)?;
+        // Up to twice their size, because the lists of the buckets grow.
+        let entries = 2 * size_of::<Entry>() * chunks.iter().map(|c| c.len).sum::<usize>();
+        let _entries = self.memory.hold(entries)?;
         sort_chunks(&chunks, keys, keep, self.opts.threads, self.cancel, |e| finish(&chunks, e))
     }
 }
@@ -103,10 +132,10 @@ struct Entry {
 fn sort_chunks<T: Send>(
     chunks: &[Chunk],
     keys: &[SortKey],
-    keep: usize,
+    keep: Range<usize>,
     threads: usize,
     cancel: &Cancel,
-    finish: impl Fn(&[Entry]) -> T + Sync,
+    finish: impl Fn(&[Entry]) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     let total: usize = chunks.iter().map(|c| c.len).sum();
     let threads = if total < MIN_PARALLEL_SORT { 1 } else { threads };
@@ -118,10 +147,10 @@ fn sort_chunks<T: Send>(
 fn sort_into<T: Send>(
     chunks: &[Chunk],
     keys: &[SortKey],
-    keep: usize,
+    keep: Range<usize>,
     (threads, buckets): (usize, usize),
     cancel: &Cancel,
-    finish: impl Fn(&[Entry]) -> T + Sync,
+    finish: impl Fn(&[Entry]) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     if chunks.iter().any(|c| u32::try_from(c.len).is_err()) {
         return Err(Error::ResourceLimit("sort input exceeds 2^32 rows per thread".into()));
@@ -157,7 +186,7 @@ fn sort_into<T: Send>(
         (start, Mutex::new(l))
     };
     let mut lists: Vec<_> = lists.into_iter().map(place).collect();
-    lists.truncate(lists.partition_point(|(start, _)| *start < keep).max(1));
+    lists.truncate(lists.partition_point(|(start, _)| *start < keep.end).max(1));
 
     let next = AtomicUsize::new(0);
     let done = spread(threads.min(lists.len()), &|| next.load(Ordering::Relaxed) < lists.len(), &|| {
@@ -169,8 +198,9 @@ fn sort_into<T: Send>(
             let mut list = std::mem::take(&mut *list.lock().expect("no worker panicked"));
             let mut sorted = if list.len() == 1 { list.remove(0) } else { list.concat() };
             sorted.sort_unstable_by(|a, b| order.compare(a, b));
-            sorted.truncate(keep - start);
-            out.push((i, finish(&sorted)));
+            sorted.truncate(keep.end - start);
+            sorted.drain(..keep.start.saturating_sub(*start).min(sorted.len()));
+            out.push((i, finish(&sorted)?));
         }
     });
     let mut done: Vec<_> = done.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
@@ -372,6 +402,13 @@ struct TopRows<'a> {
     rows: Vec<Vec<Value>>,
     /// Once set, the last of the first `keep` rows is a bound for new ones.
     full: bool,
+    /// The memory of `rows`, and how much of it is counted already.
+    bytes: usize,
+    held: Held<'a>,
+}
+
+fn bytes_of(row: &[Value]) -> usize {
+    row_bytes(row.len()) + row.iter().map(heap).sum::<usize>()
 }
 
 impl TopRows<'_> {
@@ -379,6 +416,7 @@ impl TopRows<'_> {
         sort_rows(&mut self.rows, self.keys);
         self.rows.truncate(self.keep);
         self.full = self.rows.len() == self.keep;
+        self.bytes = self.rows.iter().map(|r| bytes_of(r)).sum();
     }
 
     /// Cheap pre-check on the first key: is row `i` certainly not in the top?
@@ -404,13 +442,15 @@ impl<'a> Partial<'a> for TopRows<'a> {
     fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
         k::for_each_set(&b.sel, |i| {
             if !self.loses(b, i) {
-                self.rows.push(b.cols.iter().map(|c| c.value(i)).collect());
+                let row: Vec<_> = b.cols.iter().map(|c| c.value(i)).collect();
+                self.bytes += bytes_of(&row);
+                self.rows.push(row);
                 if self.rows.len() >= 2 * self.keep + 256 {
                     self.trim();
                 }
             }
         });
-        Ok(())
+        self.held.set(self.bytes)
     }
 }
 
@@ -488,7 +528,8 @@ mod tests {
                     v.valid = (*nulls > 0).then(|| k::pack(len, |_| !r.chance(*nulls)).into());
                     v
                 };
-                chunks.push(Chunk { len, cols: types.iter().zip(&nulls).map(&mut column).collect() });
+                let cols = types.iter().zip(&nulls).map(&mut column).collect();
+                chunks.push(Chunk { len, cols, _held: Held::default() });
             }
             let keys: Vec<_> = (0..r.below(4))
                 .map(|_| SortKey { column: r.below(types.len()), descending: r.chance(50), nulls_first: r.chance(50) })
@@ -497,14 +538,15 @@ mod tests {
             sort_rows(&mut want, &keys);
             let want = exact(&want);
             for (threads, buckets) in [(1, 1), (1, 7), (2, 3), (5, 40), (16, 64)] {
-                let keep = if r.chance(50) { usize::MAX } else { 1 + r.below(want.len() + 2) };
-                let columns = |rows: &[Entry]| Chunk {
-                    len: rows.len(),
-                    cols: types.iter().enumerate().map(|(c, t)| take(&chunks, c, *t, rows)).collect(),
+                let skip = if r.chance(50) { 0 } else { r.below(want.len() + 2) };
+                let keep = skip..if r.chance(50) { usize::MAX } else { skip + 1 + r.below(want.len() + 2) };
+                let columns = |rows: &[Entry]| {
+                    let cols = types.iter().enumerate().map(|(c, t)| take(&chunks, c, *t, rows)).collect();
+                    Ok(Chunk { len: rows.len(), cols, _held: Held::default() })
                 };
-                let got = sort_into(&chunks, &keys, keep, (threads, buckets), &Cancel::new(), columns).unwrap();
-                let setup = format!("case {case}, {types:?}, {keys:?}, keep {keep}, {threads} threads, {buckets} buckets");
-                assert!(exact(&boxed(&got)) == want[..keep.min(want.len())], "{setup}");
+                let got = sort_into(&chunks, &keys, keep.clone(), (threads, buckets), &Cancel::new(), columns).unwrap();
+                let setup = format!("case {case}, {types:?}, {keys:?}, keep {keep:?}, {threads} threads, {buckets} buckets");
+                assert!(exact(&boxed(&got)) == want[keep.start.min(want.len())..keep.end.min(want.len())], "{setup}");
             }
         }
     }
@@ -512,12 +554,13 @@ mod tests {
     #[test]
     fn equal_rows_are_split_evenly_and_a_fired_token_stops() {
         let cols = || vec![Vector { data: Data::I64(vec![7; 50_000].into()), valid: None }];
-        let chunks = [Chunk { len: 50_000, cols: cols() }, Chunk { len: 50_000, cols: cols() }];
+        let chunks = [(); 2].map(|()| Chunk { len: 50_000, cols: cols(), _held: Held::default() });
         let cancel = Cancel::new();
-        let sizes = sort_into(&chunks, &[], usize::MAX, (4, 16), &cancel, <[Entry]>::len).unwrap();
+        let size = |rows: &[Entry]| Ok(rows.len());
+        let sizes = sort_into(&chunks, &[], 0..usize::MAX, (4, 16), &cancel, size).unwrap();
         assert_eq!((sizes.len(), sizes.iter().sum::<usize>()), (16, 100_000));
         assert!(sizes.iter().all(|n| *n < 20_000), "{sizes:?}");
         cancel.cancel();
-        assert!(matches!(sort_into(&chunks, &[], usize::MAX, (4, 16), &cancel, <[Entry]>::len), Err(Error::Cancelled)));
+        assert!(matches!(sort_into(&chunks, &[], 0..usize::MAX, (4, 16), &cancel, size), Err(Error::Cancelled)));
     }
 }

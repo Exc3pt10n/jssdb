@@ -5,7 +5,7 @@ use crate::{Bits, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, get_b
 use jssdb_types::{Error, Result, Value, cmp_f64};
 use std::collections::BTreeSet;
 
-fn push_bits(out: &mut Bits, len: usize, more: &[u64], n: usize) {
+pub(crate) fn push_bits(out: &mut Bits, len: usize, more: &[u64], n: usize) {
     out.resize((len + n).div_ceil(64), 0);
     for (i, w) in more.iter().enumerate() {
         out[len / 64 + i] |= w << (len % 64);
@@ -124,7 +124,7 @@ impl Table {
     /// the same order, and no NULL where this table does not allow it.
     pub fn check_append(&self, more: &Table) -> Result<()> {
         let (a, b) = (&self.schema.fields, &more.schema.fields);
-        if a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.name != b.name || a.ty != b.ty) {
+        if a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.name != b.name || (a.ty, a.meaning) != (b.ty, b.meaning)) {
             return Err(Error::Storage("appended rows have a different schema".into()));
         }
         match a.iter().zip(&more.columns).find(|(f, c)| !f.nullable && c.stats.null_count > 0) {

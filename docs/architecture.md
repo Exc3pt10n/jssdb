@@ -27,7 +27,7 @@ JQIR text/binary -> validate -> ValidatedPlan -> engine: rewrite, estimate, choo
 | `jssdb-hardware` | CPU, cache and GPU detection |
 | `jssdb-cli`, `jssdb-bench` | The `jssdb` command; the benchmark harness |
 
-Only `jssdb-jit` (Cranelift) and `jssdb-gpu` (`wgpu`, `bytemuck`) have direct third-party
+Only `jssdb-jit` (Cranelift), `jssdb-gpu` (`wgpu`, `bytemuck`) and `jssdb-jqir` (`regex`) have direct third-party
 dependencies. `unsafe` code exists only in `jssdb-execution/src/kernels.rs` (AVX2) and
 `jssdb-jit/src/kernel.rs` (calling generated code); most crates forbid it.
 

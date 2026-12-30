@@ -3,15 +3,23 @@
 
 use crate::dir::Dir;
 use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c};
-use crate::format::{put_string, read_columns, write_columns};
+use crate::format::{put_string, read_columns, total_size, write_columns};
+use crate::recover::{Recovered, Remains, recover};
 use crate::{Error, MANIFEST, MANIFEST_TMP, Result, VERSION, log, read_existing};
 use jssdb_storage::Table;
-use jssdb_types::{DataType, Field, Schema};
+use jssdb_types::{DataType, Field, Meaning, Schema};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 
 const MAGIC: &[u8; 8] = b"JSSDBMAN";
-const TYPES: [DataType; 4] = [DataType::Bool, DataType::Int64, DataType::Float64, DataType::Utf8];
+const TYPES: [(DataType, Meaning); 6] = [
+    (DataType::Bool, Meaning::Plain),
+    (DataType::Int64, Meaning::Plain),
+    (DataType::Float64, Meaning::Plain),
+    (DataType::Utf8, Meaning::Plain),
+    (DataType::Int64, Meaning::Date),
+    (DataType::Int64, Meaning::Timestamp),
+];
 
 /// A table file: its id, and everything needed to check and decode it.
 #[derive(Clone)]
@@ -118,6 +126,29 @@ impl Entry {
         let mut r = BlockReader { file, blocks: self.blocks.iter(), buf: Vec::new(), pos: 0 };
         read_columns(&self.schema, &self.layouts, self.rows, &mut r)
     }
+
+    /// The rows of the file in which all `chosen` columns are intact. A missing
+    /// file has none.
+    pub fn recover(&self, dir: &dyn Dir, chosen: &[usize]) -> Result<Recovered> {
+        let size = total_size(&self.schema, &self.layouts, self.rows);
+        let Some(size) = size.filter(|s| s.div_ceil(BLOCK as u64) == self.blocks.len() as u64) else {
+            return corrupt("wrong number of blocks");
+        };
+        let mut bytes = Vec::new();
+        match dir.read(&table_file(self.id)) {
+            Ok((file, _)) => drop(file.take(size).read_to_end(&mut bytes)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let intact = self.blocks.iter().enumerate().map(|(i, crc)| {
+            let end = size.min((i as u64 + 1) * BLOCK as u64);
+            // A shorter block is not even compared.
+            let block = usize::try_from(end).ok().and_then(|end| bytes.get(i * BLOCK..end));
+            block.is_some_and(|b| crc32c(b) == *crc)
+        });
+        let intact = intact.collect();
+        recover(&self.schema, &self.layouts, self.rows, chosen, &Remains { bytes, block: BLOCK, intact })
+    }
 }
 
 impl Manifest {
@@ -136,7 +167,7 @@ impl Manifest {
             b.extend((t.layouts.len() as u64).to_le_bytes());
             for (f, l) in t.schema.fields.iter().zip(&t.layouts) {
                 put_string(&mut b, &f.name);
-                let ty = TYPES.iter().position(|t| *t == f.ty).expect("all types are listed");
+                let ty = TYPES.iter().position(|t| *t == (f.ty, f.meaning)).expect("all types are listed");
                 b.extend([ty as u8, u8::from(f.nullable)]);
                 l.put(&mut b);
             }
@@ -170,11 +201,11 @@ impl Manifest {
             for _ in 0..b.u64()? {
                 let name = b.string()?;
                 let (ty, nullable) = (b.u8()?, b.u8()?);
-                let Some(ty) = TYPES.get(ty as usize) else { return corrupt("unknown column type") };
+                let Some((ty, meaning)) = TYPES.get(ty as usize) else { return corrupt("unknown column type") };
                 if nullable > 1 {
                     return corrupt("invalid nullable flag");
                 }
-                fields.push(Field::new(name, *ty, nullable == 1));
+                fields.push(Field::new(name, *ty, nullable == 1).meaning(*meaning));
                 layouts.push(Layout::get(&mut b, *ty)?);
             }
             let entry = Entry { id, schema: Schema::new(fields), rows, layouts, blocks };

@@ -208,22 +208,22 @@ fn concurrency_report(db: &Database, qs: &[Query], counts: &str, threads: usize,
             lines.push(format!("{{\"clients\":{clients},\"threads_each\":{share},\"running\":{running},\"split\":{split},\"queries_per_second\":{rate:.2},\"median_ms\":{:.4},\"p95_ms\":{:.4}}}", s.median, s.p95));
         }
     }
-    // Same grouping with shrinking row budgets.
-    println!("\n{:<14}{:>12}", "row budget", "group_many");
+    // Same grouping with shrinking memory budgets.
+    println!("\n{:<14}{:>12}", "budget, MiB", "group_many");
     let mut budgets = Vec::new();
     if let Some(i) = qs.iter().position(|q| q.name == "group_many") {
-        for budget in [50_000_000, 8_000_000, 4_000_000, 2_500_000, 1_000_000] {
-            let limits = Limits { max_materialized_rows: budget };
+        for budget in [2048, 512, 256, 128, 64, 32] {
+            let limits = Limits { max_bytes: budget << 20 };
             let ms = concurrent(db, &plans[i..=i], 1, (1, false), passes.max(3), options, limits).map(|r| {
                 let mut l = r.1;
                 l.insert(0, 0.0);
                 stats(&l).median
             });
             println!("{budget:<14}{:>12}", ms.map_or("refused".into(), |m| format!("{m:.2}")));
-            budgets.push(format!("{{\"max_rows\":{budget},\"median_ms\":{}}}", ms.map_or("null".into(), |m| format!("{m:.4}"))));
+            budgets.push(format!("{{\"mib\":{budget},\"median_ms\":{}}}", ms.map_or("null".into(), |m| format!("{m:.4}"))));
         }
     }
-    Ok(format!("{{\"threads\":{threads},\"clients\":[\n{}\n],\"row_budgets\":[{}]}}\n", lines.join(",\n"), budgets.join(",")))
+    Ok(format!("{{\"threads\":{threads},\"clients\":[\n{}\n],\"memory_budgets\":[{}]}}\n", lines.join(",\n"), budgets.join(",")))
 }
 
 /// The adaptive engine against always using the vectorized backend: `runs` runs of

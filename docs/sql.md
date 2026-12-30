@@ -9,11 +9,13 @@ let query = jssdb_sql::compile(sql, &db)?;               // Err(SqlError)
 let plan = validate(query.plan.clone(), &db)?;
 let mut r = execute(&plan, &db, backend, limits)?;
 query.strip_hidden(&mut r.schema, &mut r.rows);
+let text = r.schema.fields[0].show(&r.rows[0][0]);
 ```
 
 **Do not skip `strip_hidden`.** `ORDER BY` on something that is not selected adds a
 trailing output column. JQIR orders only the outermost sort, so the plan cannot drop the
-column again and the caller has to.
+column again and the caller has to. It also marks the columns that hold dates or timestamps, whose
+values are integers; `Field::show` turns them into text.
 
 `SqlError` has a kind (`Syntax`, `Unsupported`, `Semantic`, `TooLarge`), a message, a byte
 offset, and a line and column. `Unsupported` means the query may be valid SQL.
@@ -26,18 +28,23 @@ FROM table [[AS] name] | (SELECT ...) [[AS] name]
 [INNER] JOIN ... ON a.x = b.y AND ...
 WHERE, GROUP BY, HAVING
 ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
-LIMIT n
+LIMIT n [OFFSET m]
 ```
 
 - Operators, loosest first: `OR`; `AND`; `NOT`; `IS [NOT] NULL`; `= <> != < <= > >=`;
-  `[NOT] BETWEEN`, `[NOT] IN (literals)`; `+ -`; `* /`; unary `-`.
-- `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`.
-- `CAST(x AS DOUBLE)` for i64. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
+  `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] LIKE 'pattern'`; `+ -`; `* /`; unary `-`.
+- `COUNT(*)`, `COUNT`, `COUNT(DISTINCT x)`, `SUM`, `MIN`, `MAX`, `AVG`.
+- Dates and timestamps: `DATE '2013-07-14'`, `TIMESTAMP '2013-07-14 20:38:47'`,
+  `EXTRACT(SECOND | MINUTE | HOUR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day', t)`, a date plus or
+  minus days, the days between two dates.
+- `CAST(x AS DOUBLE)` for i64, `CAST` between dates and timestamps and of text literals to them. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
   for a value that already has the type or for `NULL`.
+- `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
+- `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
 Everything else is an error. Notably missing: outer, cross and non-equality joins,
-`DISTINCT`, `OFFSET`, `CASE`, `LIKE`, set operations, `WITH`, window functions, scalar
+`SELECT DISTINCT`, set operations, `WITH`, window functions, other scalar
 functions, subqueries outside `FROM`, and `SELECT` without `FROM`.
 
 ## Rules
@@ -53,9 +60,27 @@ a comparison, `BETWEEN`, `IN` or a join key, the i64 side is converted with `to-
 which rounds beyond 2^53. Literals are converted at compile time. `IN` converts for each
 list element separately. No other types mix.
 
+**Dates and timestamps** are i64 columns with a note in the table's schema saying what the numbers stand
+for: days, or microseconds, since 1970-01-01, without a time zone. Only this frontend and whatever reads or shows
+values knows the note; in a plan they are integers, so every backend, zone maps included, handles them
+at full speed. They do not mix with integers in a comparison. A text literal that meets one is converted when the
+query is compiled, and a date that meets a timestamp becomes its midnight. Forms other than `YYYY-MM-DD` and
+`YYYY-MM-DD HH:MM[:SS[.ffffff]]` are errors, as are months, years and intervals. Sums that leave the i64 range
+are integer overflows.
+
 **Division.** `/` on two integers truncates, and dividing by zero is an error, as in
 PostgreSQL. In DuckDB `7 / 2` is 3.5 and `1 / 0` is infinity. Write
 `CAST(a AS DOUBLE) / b` for a query that means the same in both.
+
+**CASE** evaluates only the result it chooses, so `CASE WHEN b <> 0 THEN a / b END` is safe. The
+conditions are evaluated in order until one is true. The results get one type, i64 next to f64 being converted.
+
+**LIKE** is case-sensitive, `_` stands for one character, not one byte, and there is no `ESCAPE`.
+
+**REGEXP_REPLACE** replaces the first match, as in DuckDB and PostgreSQL. `\1` to `\9` are groups, `\0` is the
+whole match and `\\` a backslash. The syntax is that of the Rust crate `regex`, which is close to DuckDB's RE2, but
+`\d`, `\w` and `\s` also match characters beyond ASCII. Options such as `'g'` are unsupported. Matching takes
+time linear in the text, so no pattern can hang a query.
 
 **NULL** literals take the type of the other operand. Where there is none, as in
 `SELECT NULL`, use `CAST(NULL AS BIGINT)` or similar.
@@ -74,6 +99,10 @@ its side. `WHERE` runs after all joins; nothing is pushed below them.
 the count as f64. It is NULL without input and cannot overflow. `SUM` of i64 fails if the
 total overflows, where DuckDB widens to 128 bits.
 
+**COUNT(DISTINCT x)** becomes two groupings, first by the keys and x, then by the keys. If there are other
+aggregates or a second such count, each gets a grouping of its own and joins put them together, so the
+input is read once for each.
+
 **GROUP BY** takes an expression, a position, or an output alias. A bare name that is both
 a column and the alias of a different expression is rejected as ambiguous.
 
@@ -82,12 +111,12 @@ output; inside an expression, names are always input columns. NULLs come last by
 for `ASC` and `DESC`, as in DuckDB; PostgreSQL puts them first for `DESC`. Ties are broken by
 all output columns, then by hidden ones.
 
-**LIMIT without ORDER BY** sorts by all output columns, so the answer does not depend on the
+**LIMIT or OFFSET without ORDER BY** sorts by all output columns, so the answer does not depend on the
 physical row order. That costs a top-N pass over the input.
 
 ## Limits
 
-1 MiB of text, 64 levels of nesting, and a fixed amount of compilation work. The JQIR
+64 regular expressions per query, 1 MiB of text, 64 levels of nesting, and a fixed amount of compilation work. The JQIR
 limits of 64 levels and 10,000 nodes apply to the plan. Long `AND`, `OR` and `IN` chains
 become balanced trees, so they are bounded by node count: an `IN` list on a column holds
 about 2,500 values. A chain of `+` or `*` is limited to 64 levels.
@@ -98,5 +127,7 @@ Hand-computed results run on the reference and the vectorized backend. The parse
 fuzzed by mutation, and every accepted query must validate, apart from size limits.
 Random and fixed queries are compared with DuckDB, where the semantics match, if
 `JSSDB_DUCKDB` names its command line program; otherwise those tests print that they were
-skipped (visible with `--nocapture`). `JSSDB_SEED` and `JSSDB_CASES` steer them. DuckDB
+skipped (visible with `--nocapture`). `JSSDB_CLICKBENCH` adds the 43 queries of ClickBench on made-up rows. It names
+a directory with `create.sql` and `queries.sql` from the `duckdb` directory of its repository. They are not included
+here, because their license excludes commercial use. `JSSDB_SEED` and `JSSDB_CASES` steer them. DuckDB
 2.0.1 was used.
