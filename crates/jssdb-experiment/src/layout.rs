@@ -154,7 +154,7 @@ pub fn sorted(t: &Table, column: usize, threads: usize) -> Result<Table> {
                     b.push_str(&bytes[offsets[r]..offsets[r + 1]]);
                     o.push(b.len());
                 }
-                ColumnData::Utf8 { offsets: o, bytes: b }
+                ColumnData::Utf8 { offsets: o.into(), bytes: b.into() }
             }
             ColumnData::Bool(_) => return Err(bad("bool columns are not supported")),
         };
@@ -177,8 +177,8 @@ pub fn load_csv(mut from: impl BufRead, text: &[&str]) -> Result<Table> {
     let mut data: Vec<ColumnData> = fields
         .iter()
         .map(|f| match f.ty {
-            DataType::Utf8 => ColumnData::Utf8 { offsets: vec![0], bytes: String::new() },
-            _ => ColumnData::Int64(vec![]),
+            DataType::Utf8 => ColumnData::Utf8 { offsets: vec![0].into(), bytes: String::new().into() },
+            _ => ColumnData::Int64(vec![].into()),
         })
         .collect();
     let (mut record, mut value, mut rows) = (Vec::new(), Vec::new(), 0usize);

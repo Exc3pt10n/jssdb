@@ -127,8 +127,8 @@ impl Bench {
             *f = Field::new(f.name.clone(), DataType::Int64, f.nullable);
         }
         let build = |v: Values| match v {
-            Values::Int(d) => (d.len(), ColumnData::Int64(d)),
-            Values::Float(d) => (d.len(), ColumnData::Float64(d)),
+            Values::Int(d) => (d.len(), ColumnData::Int64(d.into())),
+            Values::Float(d) => (d.len(), ColumnData::Float64(d.into())),
             Values::Rows(c, rows) => (rows.len(), gather(&table.columns()[c], &rows)),
         };
         // One thread per column: deriving statistics reads every value.
@@ -176,7 +176,7 @@ fn gather(c: &Column, rows: &[u32]) -> ColumnData {
         b.push_str(&bytes[offsets[*r as usize]..offsets[*r as usize + 1]]);
         o.push(b.len());
     }
-    ColumnData::Utf8 { offsets: o, bytes: b }
+    ColumnData::Utf8 { offsets: o.into(), bytes: b.into() }
 }
 
 fn dictionary(c: &Column) -> Option<&Dictionary> {
@@ -188,7 +188,7 @@ fn lowest_aggregate(n: &Node) -> Option<&Node> {
     let input = match n {
         Node::Filter { input, .. } | Node::Project { input, .. } | Node::Aggregate { input, .. }
         | Node::Sort { input, .. } | Node::Limit { input, .. } => input,
-        Node::Scan { .. } | Node::Join { .. } => return None,
+        Node::Scan { .. } | Node::Join { .. } | Node::Union { .. } | Node::Window { .. } => return None,
     };
     lowest_aggregate(input).or_else(|| matches!(n, Node::Aggregate { .. }).then_some(n))
 }
@@ -217,7 +217,7 @@ fn replace(n: &Node, old: &Node, new: &Node) -> Node {
         }
         Node::Sort { keys, input } => Node::Sort { keys: keys.clone(), input: f(input) },
         Node::Limit { count, skip, input } => Node::Limit { count: *count, skip: *skip, input: f(input) },
-        Node::Scan { .. } | Node::Join { .. } => n.clone(),
+        Node::Scan { .. } | Node::Join { .. } | Node::Union { .. } | Node::Window { .. } => n.clone(),
     }
 }
 
@@ -258,6 +258,6 @@ fn trace_codes(n: &Node, scan: &[Option<usize>]) -> Option<Vec<Option<usize>>> {
             out.resize(out.len() + aggs.len(), None);
             Some(out)
         }
-        Node::Join { .. } => None,
+        Node::Join { .. } | Node::Union { .. } | Node::Window { .. } => None,
     }
 }
