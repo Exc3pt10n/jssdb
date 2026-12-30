@@ -2,7 +2,7 @@
 
 use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::model::{Project, Trait};
-use crate::planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, enter, mask};
+use crate::planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, enter, mask, spread};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::compute;
@@ -49,6 +49,17 @@ struct App {
     store: Store,
     /// By planning, until the next run. Entries do not change them.
     actuals: HashMap<String, Arc<Actual>>,
+}
+
+impl App {
+    fn actual(&mut self, planning: &str) -> Result<Arc<Actual>, String> {
+        if let Some(a) = self.actuals.get(planning).filter(|a| a.day == today()) {
+            return Ok(a.clone());
+        }
+        let new = Arc::new(actual(&self.project, planning, self.store.database())?);
+        self.actuals.insert(planning.into(), new.clone());
+        Ok(new)
+    }
 }
 
 struct Web {
@@ -167,11 +178,8 @@ impl Web {
     fn mask(&self, name: &str, version: &str, person: &Person) -> Result<String, Failure> {
         let mut app = self.app();
         let reach = planning_reach(&app.project, name, person)?;
-        if app.actuals.get(name).is_none_or(|a| a.day != today()) {
-            let new = actual(&app.project, name, app.store.database()).map_err(wrong)?;
-            app.actuals.insert(name.into(), Arc::new(new));
-        }
-        let (p, db, actual) = (app.project.clone(), app.store.database().clone(), app.actuals[name].clone());
+        let actual = app.actual(name).map_err(wrong)?;
+        let (p, db) = (app.project.clone(), app.store.database().clone());
         drop(app);
         let m = mask(&p, name, version, &actual, &reach, &db).map_err(wrong)?;
         Ok(mask_json(&p, &p.plannings[name].view.0, &m))
@@ -423,9 +431,11 @@ impl Web {
             ("POST", "/api/planung") => {
                 let key = r.values.iter().filter_map(|(n, v)| match n.as_str() {
                     "merkmal" => Some(Some(v.clone())),
-                    "leer" => Some(None),
+                    "leer" | "alle" => Some(None),
                     _ => None,
                 });
+                // A sum over all values of these.
+                let all: Vec<bool> = r.values.iter().filter(|(n, _)| ["merkmal", "leer", "alle"].contains(&n.as_str())).map(|(n, _)| n == "alle").collect();
                 let e = Entry {
                     planning: value("name")?,
                     version: value("version")?,
@@ -435,14 +445,19 @@ impl Web {
                     user: &person.name,
                 };
                 let mut app = self.app();
+                let reach = planning_reach(&app.project, e.planning, person)?;
+                let actual = if all.contains(&true) { Some(app.actual(e.planning).map_err(wrong)?) } else { None };
                 let App { project, store, .. } = &mut *app;
-                let reach = planning_reach(project, e.planning, person)?;
-                enter(project, &e, &reach, store).map_err(|e| match e {
+                let done = match actual {
+                    Some(actual) => spread(project, &e, &all, &actual, &reach, store),
+                    None => enter(project, &e, &reach, store).map(|()| "Gespeichert.".into()),
+                };
+                let done = done.map_err(|e| match e {
                     Refused::Changed(m) => ("409 Conflict", m),
                     Refused::Wrong(m) => wrong(m),
                 })?;
                 drop(app);
-                (JSON, self.mask(e.planning, e.version, person)?)
+                (JSON, format!("{{\"meldung\":{},\"maske\":{}}}", text(&done), self.mask(e.planning, e.version, person)?))
             }
             ("POST", "/api/uebernehmen") => {
                 let mut app = self.app();
