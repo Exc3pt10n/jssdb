@@ -29,6 +29,13 @@ third-party crates; the core crates have only `regex`.
 matters for queries from outside. An engine of our own with that property would be a project of its own, and
 slower. It brings four more crates, all widely used.
 
+**Dates are integers with a note.** The schema says what the integers stand for, and plans do not
+know. New types in plans would have meant changes in every backend for the same machine code. The price is that a
+plan written by hand sees integers, and that extracting a minute costs several integer operations.
+
+**Counting distinct values by grouping twice** instead of a new aggregate, for the same reason. The price
+is reading the input once more for each count that has other aggregates beside it.
+
 **Damage is an error by default.** Opening fails if any table is damaged, and working with the rest
 must be asked for. A query over a database with a table silently missing is worse than an error.
 

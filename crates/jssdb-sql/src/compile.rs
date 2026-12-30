@@ -1,7 +1,8 @@
 use crate::parser::{Ast, Func, Input, Item, Kind, Order, Select, Source, clip};
 use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, MAX_NODES, Node, SortKey, build};
-use jssdb_types::{DataType, Value};
+use crate::types::{Type, Unit};
+use jssdb_types::{Value, time};
 use std::collections::HashSet;
 
 /// Bounds total work, including re-binding and the copies BETWEEN and IN make,
@@ -11,20 +12,21 @@ const MAX_WORK: usize = 1_000_000;
 pub fn compile(select: &Select, catalog: &dyn Catalog) -> Res<Query> {
     let mut c = Compiler { catalog, work: 0 };
     let r = c.select(select)?;
-    Ok(Query { plan: r.node.into_plan(catalog), hidden: r.hidden })
+    let meanings = r.columns.iter().map(|(_, t)| t.meaning()).collect();
+    Ok(Query { plan: r.node.into_plan(catalog), hidden: r.hidden, meanings })
 }
 
 /// A compiled SELECT. The node's columns are `columns`, then `hidden` more.
 struct Relation {
     node: Node,
-    columns: Vec<(String, DataType)>,
+    columns: Vec<(String, Type)>,
     hidden: usize,
 }
 
 struct Column {
     source: usize,
     name: String,
-    ty: DataType,
+    ty: Type,
     nullable: bool,
     used: bool,
     /// Position in the node being built, once its source has been placed.
@@ -40,14 +42,14 @@ struct Scope {
 struct Bound {
     expr: Expr,
     /// `None` for a NULL literal whose type the context decides.
-    ty: Option<DataType>,
+    ty: Option<Type>,
     /// Contains integer arithmetic, the only thing that can raise an error.
     fallible: bool,
     size: usize,
 }
 
 /// `Avg` never gets here, since it is a sum and a count.
-type Agg = (Func, Option<Expr>, DataType);
+type Agg = (Func, Option<Expr>, Type);
 
 /// What column names refer to.
 enum Context<'a> {
@@ -241,7 +243,7 @@ impl Compiler<'_> {
 
         if grouped {
             if keys.is_empty() && aggs.is_empty() {
-                aggs.push((Func::Plain(AggFunc::Count), None, DataType::Int64));
+                aggs.push((Func::Plain(AggFunc::Count), None, Type::Int64));
             }
             node = self.grouping(s, keys, aggs, scope, node)?;
         }
@@ -316,10 +318,10 @@ impl Compiler<'_> {
                 continue;
             }
             let zero = match k.ty.expect("keys are typed") {
-                DataType::Bool => build::boolean(false),
-                DataType::Int64 => build::int(0),
-                DataType::Float64 => build::float(0.0),
-                DataType::Utf8 => build::text(""),
+                Type::Bool => build::boolean(false),
+                Type::Int64 | Type::Date | Type::Timestamp => build::int(0),
+                Type::Float64 => build::float(0.0),
+                Type::Utf8 => build::text(""),
             };
             on.push(build::is_null(build::col(i)));
             on.push(build::if_else(build::is_null(build::col(i)), zero, build::col(i)));
@@ -374,7 +376,7 @@ impl Compiler<'_> {
                 let Some(schema) = self.catalog.table_schema(t) else {
                     return semantic(src.pos, format!("unknown table '{}'", clip(t)));
                 };
-                let columns = schema.fields.iter().map(|f| (f.name.clone(), f.ty)).collect();
+                let columns = schema.fields.iter().map(|f| (f.name.clone(), Type::of(f.ty, f.meaning))).collect();
                 nullable = schema.fields.iter().map(|f| f.nullable).collect();
                 // The columns are filled in by `place`.
                 Relation { node: build::scan(t, &[]), columns, hidden: 0 }
@@ -657,8 +659,8 @@ impl Compiler<'_> {
     fn bool(&mut self, a: &Ast, ctx: &mut Context) -> Res<Bound> {
         let b = self.bind(a, ctx)?;
         match b.ty {
-            None => Ok(Bound { expr: build::null(DataType::Bool), ty: Some(DataType::Bool), ..b }),
-            Some(DataType::Bool) => Ok(b),
+            None => Ok(Bound { expr: null(Type::Bool), ty: Some(Type::Bool), ..b }),
+            Some(Type::Bool) => Ok(b),
             Some(t) => semantic(a.pos, format!("expected a condition, found {t}")),
         }
     }
@@ -717,17 +719,18 @@ impl Compiler<'_> {
             Kind::Literal(v) => {
                 let size = weight(v);
                 self.spend(pos, size)?;
-                let ty = v.data_type();
-                let expr = Expr::Literal(ty.unwrap_or(DataType::Int64), v.clone());
+                let ty = v.data_type().map(Type::from);
+                let expr = Expr::Literal(ty.unwrap_or(Type::Int64).data(), v.clone());
                 Bound { expr, ty, fallible: false, size }
             }
             Kind::Neg(x) => {
                 let x = self.bind(x, ctx)?;
                 match x.ty {
                     // 0 - x would turn 0.0 into +0.0 instead of -0.0.
-                    Some(DataType::Float64) => {
+                    Some(Type::Float64) => {
                         arith(pos, ArithOp::Mul, literal(Value::Float64(-1.0)), x)?
                     }
+                    Some(t @ (Type::Date | Type::Timestamp)) => return semantic(pos, format!("arithmetic on {t}")),
                     _ => arith(pos, ArithOp::Sub, literal(Value::Int64(0)), x)?,
                 }
             }
@@ -746,11 +749,11 @@ impl Compiler<'_> {
             }
             Kind::Not(x) => {
                 let x = self.bool(x, ctx)?;
-                new(DataType::Bool, build::not(x.expr.clone()), &[&x])
+                new(Type::Bool, build::not(x.expr.clone()), &[&x])
             }
             Kind::IsNull(x) => {
                 let x = self.bind(x, ctx)?;
-                new(DataType::Bool, build::is_null(x.expr.clone()), &[&x])
+                new(Type::Bool, build::is_null(x.expr.clone()), &[&x])
             }
             Kind::Between(v) => {
                 let [x, low, high] = &**v;
@@ -776,9 +779,17 @@ impl Compiler<'_> {
             Kind::Cast(x, to) => {
                 let x = self.bind(x, ctx)?;
                 match (x.ty, *to) {
-                    (None, to) => new(to, build::null(to), &[]),
+                    (None, to) => new(to, null(to), &[]),
                     (Some(from), to) if from == to => x,
-                    (Some(DataType::Int64), DataType::Float64) => to_f64(x),
+                    (Some(Type::Int64), Type::Float64) => to_f64(x),
+                    (Some(Type::Utf8), Type::Date | Type::Timestamp) if matches!(x.expr, Expr::Literal(..)) => {
+                        parse_time(pos, x, *to)?
+                    }
+                    (Some(Type::Date), Type::Timestamp) => to_timestamp(pos, x)?,
+                    (Some(Type::Timestamp), Type::Date) => {
+                        self.copies(pos, &x, 3)?;
+                        Bound { ty: Some(Type::Date), ..whole_units(pos, x, Unit::Day)? }
+                    }
                     (Some(from), to) => return unsupported(pos, format!("CAST from {from} to {to}")),
                 }
             }
@@ -786,11 +797,30 @@ impl Compiler<'_> {
             Kind::Text(f, x) => {
                 let x = self.bind(x, ctx)?;
                 let e = match x.ty {
-                    None => build::null(DataType::Utf8),
-                    Some(DataType::Utf8) => x.expr.clone(),
+                    None => null(Type::Utf8),
+                    Some(Type::Utf8) => x.expr.clone(),
                     Some(t) => return semantic(pos, format!("a text function or LIKE needs utf8, found {t}")),
                 };
-                new(f.output(), build::text_fn(f.clone(), e), &[&x])
+                new(f.output().into(), build::text_fn(f.clone(), e), &[&x])
+            }
+            Kind::Extract(unit, x) | Kind::Trunc(unit, x) => {
+                let x = self.bind(x, ctx)?;
+                let x = match x.ty {
+                    Some(Type::Date) => to_timestamp(pos, x)?,
+                    Some(Type::Timestamp) => x,
+                    None => Bound { ty: Some(Type::Timestamp), ..x },
+                    Some(t) => return semantic(pos, format!("expected a date or timestamp, found {t}")),
+                };
+                self.copies(pos, &x, 6)?;
+                let whole = whole_units(pos, x.clone(), *unit)?;
+                let int = |v| literal(Value::Int64(v));
+                if matches!(a.kind, Kind::Trunc(..)) {
+                    Bound { ty: Some(Type::Timestamp), ..arith(pos, ArithOp::Mul, whole, int(unit.micros()))? }
+                } else {
+                    let larger = if *unit == Unit::Hour { Unit::Day } else if *unit == Unit::Minute { Unit::Hour } else { Unit::Minute };
+                    let before = arith(pos, ArithOp::Mul, whole_units(pos, x, larger)?, int(larger.micros() / unit.micros()))?;
+                    arith(pos, ArithOp::Sub, whole, before)?
+                }
             }
             Kind::Aggregate(func, arg) => self.aggregate(pos, *func, arg.as_deref(), ctx)?,
         })
@@ -829,9 +859,14 @@ impl Compiler<'_> {
         // One operand of the common type decides the type of every result.
         let mut common = literal(Value::Null);
         for r in &results {
-            let sample = |ty: Option<DataType>| Bound { expr: build::null(DataType::Int64), ty, fallible: false, size: 1 };
+            // Literals stay, because a text may turn out to be a date.
+            let sample = match r.expr {
+                Expr::Literal(..) => r.clone(),
+                _ => Bound { expr: build::col(0), ty: r.ty, fallible: false, size: 1 },
+            };
             if common.ty.is_some() || r.ty.is_some() {
-                common = sample(Some(unify(pos, common, sample(r.ty))?.2));
+                let (a, _, ty) = unify(pos, common, sample)?;
+                common = Bound { ty: Some(ty), ..a };
             }
         }
         let mut results = results.into_iter().rev().map(|r| match common.ty {
@@ -867,7 +902,7 @@ impl Compiler<'_> {
             }
         };
         self.spend(pos, 1 + aggs.len() / 4)?;
-        let mut add = |func: Func, arg: Option<Expr>, ty: DataType| {
+        let mut add = |func: Func, arg: Option<Expr>, ty: Type| {
             let i = aggs.iter().position(|(f, a, _)| *f == func && same(a, &arg)).unwrap_or_else(|| {
                 aggs.push((func, arg, ty));
                 aggs.len() - 1
@@ -875,7 +910,7 @@ impl Compiler<'_> {
             Bound { expr: build::col(keys + i), ty: Some(ty), fallible: false, size: 1 }
         };
         let numeric = |b: &Bound| match b.ty {
-            Some(t @ (DataType::Bool | DataType::Utf8)) => {
+            Some(t) if !matches!(t, Type::Int64 | Type::Float64) => {
                 semantic(pos, format!("cannot sum or average {t}"))
             }
             _ => Ok(()),
@@ -884,9 +919,9 @@ impl Compiler<'_> {
             (Func::Avg, Some(x)) => {
                 numeric(&x)?;
                 self.copies(pos, &x, 2)?;
-                let count = add(Func::Plain(AggFunc::Count), Some(x.expr.clone()), DataType::Int64);
-                let x = if x.ty == Some(DataType::Int64) { to_f64(x) } else { x };
-                let sum = add(Func::Plain(AggFunc::Sum), Some(x.expr), DataType::Float64);
+                let count = add(Func::Plain(AggFunc::Count), Some(x.expr.clone()), Type::Int64);
+                let x = if x.ty == Some(Type::Int64) { to_f64(x) } else { x };
+                let sum = add(Func::Plain(AggFunc::Sum), Some(x.expr), Type::Float64);
                 // For no input the sum is NULL, and so is the quotient.
                 arith(pos, ArithOp::Div, sum, to_f64(count))?
             }
@@ -894,11 +929,11 @@ impl Compiler<'_> {
                 if f == AggFunc::Sum {
                     numeric(&x)?;
                 }
-                let ty = if f == AggFunc::Count { DataType::Int64 } else { x.ty.expect("typed") };
+                let ty = if f == AggFunc::Count { Type::Int64 } else { x.ty.expect("typed") };
                 add(func, Some(x.expr), ty)
             }
-            (Func::CountDistinct, Some(x)) => add(func, Some(x.expr), DataType::Int64),
-            (_, None) => add(Func::Plain(AggFunc::Count), None, DataType::Int64),
+            (Func::CountDistinct, Some(x)) => add(func, Some(x.expr), Type::Int64),
+            (_, None) => add(Func::Plain(AggFunc::Count), None, Type::Int64),
         })
     }
 
@@ -926,8 +961,53 @@ fn apply_filters(parts: Vec<Bound>, mut node: Node) -> Node {
 }
 
 fn literal(v: Value) -> Bound {
-    let ty = v.data_type();
-    Bound { expr: Expr::Literal(ty.unwrap_or(DataType::Int64), v), ty, fallible: false, size: 1 }
+    let ty = v.data_type().map(Type::from);
+    Bound { expr: Expr::Literal(ty.unwrap_or(Type::Int64).data(), v), ty, fallible: false, size: 1 }
+}
+
+fn null(ty: Type) -> Expr {
+    build::null(ty.data())
+}
+
+/// Turn a text literal into a date or timestamp.
+fn parse_time(at: usize, b: Bound, ty: Type) -> Res<Bound> {
+    let Expr::Literal(_, Value::Utf8(s)) = &b.expr else {
+        return Ok(Bound { expr: null(ty), ty: Some(ty), ..b });
+    };
+    let (v, form) = match ty {
+        Type::Date => (time::parse_date(s), "YYYY-MM-DD"),
+        _ => (time::parse_timestamp(s), "YYYY-MM-DD HH:MM:SS"),
+    };
+    match v {
+        Some(v) => Ok(Bound { ty: Some(ty), ..literal(Value::Int64(v)) }),
+        None => semantic(at, format!("'{}' is not a {ty} of the form {form}", clip(s))),
+    }
+}
+
+fn to_timestamp(at: usize, b: Bound) -> Res<Bound> {
+    let days = Bound { ty: Some(Type::Int64), ..b };
+    let micros = match days.expr {
+        Expr::Literal(_, Value::Int64(d)) if d.checked_mul(time::MICROS_PER_DAY).is_some() => {
+            literal(Value::Int64(d * time::MICROS_PER_DAY))
+        }
+        _ => arith(at, ArithOp::Mul, days, literal(Value::Int64(time::MICROS_PER_DAY)))?,
+    };
+    Ok(Bound { ty: Some(Type::Timestamp), ..micros })
+}
+
+/// How many whole units a timestamp is after 1970, rounded down also before it.
+fn whole_units(at: usize, b: Bound, unit: Unit) -> Res<Bound> {
+    let int = |v| literal(Value::Int64(v));
+    let x = Bound { ty: Some(Type::Int64), ..b };
+    if matches!(x.expr, Expr::Literal(_, Value::Null)) {
+        return Ok(x);
+    }
+    let divided = |x| arith(at, ArithOp::Div, x, int(unit.micros()));
+    let before = compare(at, CmpOp::Lt, x.clone(), int(0))?;
+    let below = arith(at, ArithOp::Sub, divided(arith(at, ArithOp::Add, x.clone(), int(1))?)?, int(1))?;
+    let above = divided(x)?;
+    let size = 1 + before.size + below.size + above.size;
+    Ok(Bound { expr: build::if_else(before.expr, below.expr, above.expr), ty: Some(Type::Int64), fallible: true, size })
 }
 
 fn typed(at: usize, b: Bound) -> Res<Bound> {
@@ -942,14 +1022,14 @@ fn to_f64(b: Bound) -> Bound {
         Expr::Literal(_, Value::Int64(v)) => build::float(v as f64),
         e => build::to_f64(e),
     };
-    Bound { expr, ty: Some(DataType::Float64), fallible: b.fallible, size: b.size + 1 }
+    Bound { expr, ty: Some(Type::Float64), fallible: b.fallible, size: b.size + 1 }
 }
 
-/// Give both operands one type: NULL adopts the other side's, and i64 meeting f64
-/// is converted.
-fn unify(at: usize, a: Bound, b: Bound) -> Res<(Bound, Bound, DataType)> {
-    use DataType::{Float64, Int64};
-    let null = |b: Bound, t| Bound { expr: build::null(t), ty: Some(t), ..b };
+/// Give both operands one type: NULL adopts the other side's, i64 meeting f64 and dates
+/// meeting timestamps are converted, and a text literal meeting either of those is parsed.
+fn unify(at: usize, a: Bound, b: Bound) -> Res<(Bound, Bound, Type)> {
+    use Type::{Date, Float64, Int64, Timestamp, Utf8};
+    let null = |b: Bound, t| Bound { expr: null(t), ty: Some(t), ..b };
     Ok(match (a.ty, b.ty) {
         (None, None) => (null(a, Int64), null(b, Int64), Int64),
         (None, Some(t)) => (null(a, t), b, t),
@@ -957,16 +1037,30 @@ fn unify(at: usize, a: Bound, b: Bound) -> Res<(Bound, Bound, DataType)> {
         (Some(Int64), Some(Float64)) => (to_f64(a), b, Float64),
         (Some(Float64), Some(Int64)) => (a, to_f64(b), Float64),
         (Some(x), Some(y)) if x == y => (a, b, x),
+        (Some(Date), Some(Timestamp)) => (to_timestamp(at, a)?, b, Timestamp),
+        (Some(Timestamp), Some(Date)) => (a, to_timestamp(at, b)?, Timestamp),
+        (Some(Utf8), Some(t @ (Date | Timestamp))) if matches!(a.expr, Expr::Literal(..)) => (parse_time(at, a, t)?, b, t),
+        (Some(t @ (Date | Timestamp)), Some(Utf8)) if matches!(b.expr, Expr::Literal(..)) => (a, parse_time(at, b, t)?, t),
         (Some(x), Some(y)) => return semantic(at, format!("cannot combine {x} with {y}")),
     })
 }
 
 fn arith(at: usize, op: ArithOp, a: Bound, b: Bound) -> Res<Bound> {
+    use Type::{Date, Int64};
+    // Days are added to and subtracted from dates like integers.
+    let int = |b: Bound| Bound { ty: Some(Int64), ..b };
+    match (a.ty, op, b.ty) {
+        (Some(Date), ArithOp::Add | ArithOp::Sub, Some(Int64)) | (Some(Int64), ArithOp::Add, Some(Date)) => {
+            return Ok(Bound { ty: Some(Date), ..arith(at, op, int(a), int(b))? });
+        }
+        (Some(Date), ArithOp::Sub, Some(Date)) => return arith(at, op, int(a), int(b)),
+        _ => {}
+    }
     let (a, b, ty) = unify(at, a, b)?;
-    if matches!(ty, DataType::Bool | DataType::Utf8) {
+    if !matches!(ty, Type::Int64 | Type::Float64) {
         return semantic(at, format!("arithmetic on {ty}"));
     }
-    let fallible = ty == DataType::Int64 || a.fallible || b.fallible;
+    let fallible = ty == Type::Int64 || a.fallible || b.fallible;
     let size = a.size + b.size + 1;
     Ok(Bound { expr: build::arith(op, a.expr, b.expr), ty: Some(ty), fallible, size })
 }
@@ -974,12 +1068,12 @@ fn arith(at: usize, op: ArithOp, a: Bound, b: Bound) -> Res<Bound> {
 fn compare(at: usize, op: CmpOp, a: Bound, b: Bound) -> Res<Bound> {
     let (a, b, _) = unify(at, a, b)?;
     let (fallible, size) = (a.fallible || b.fallible, a.size + b.size + 1);
-    Ok(Bound { expr: build::cmp(op, a.expr, b.expr), ty: Some(DataType::Bool), fallible, size })
+    Ok(Bound { expr: build::cmp(op, a.expr, b.expr), ty: Some(Type::Bool), fallible, size })
 }
 
 fn chain(parts: Vec<Bound>, join: fn(Expr, Expr) -> Expr) -> Bound {
     let fallible = parts.iter().any(|p| p.fallible);
     let size = parts.iter().map(|p| p.size + 1).sum();
     let expr = balanced(parts.into_iter().map(|p| p.expr).collect(), join);
-    Bound { expr, ty: Some(DataType::Bool), fallible, size }
+    Bound { expr, ty: Some(Type::Bool), fallible, size }
 }

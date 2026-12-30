@@ -91,7 +91,7 @@ impl Checker<'_> {
                 let mut fields = Vec::with_capacity(columns.len());
                 for c in columns {
                     match s.fields.get(*c) {
-                        Some(f) => fields.push(f.clone()),
+                        Some(f) => fields.push(Field::new(f.name.clone(), f.ty, f.nullable)),
                         None => return bad(format!("table '{table}' has no column {c}")),
                     }
                 }

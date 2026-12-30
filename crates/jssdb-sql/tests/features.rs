@@ -95,6 +95,23 @@ fn text_functions() {
 }
 
 #[test]
+fn dates_and_timestamps() {
+    assert_eq!(rows("SELECT * FROM e WHERE d >= '2013-07-01'"), ["2013-07-01 2013-07-01 10:59:59.5", "2013-07-02 NULL"]);
+    assert_eq!(rows("SELECT min(d), max(ts), count(DISTINCT d) FROM e"), ["1969-12-31 2013-07-01 10:59:59.5 3"]);
+    let one = |e: &str| rows(&format!("SELECT {e} FROM e WHERE d = '1969-12-31'")).remove(0);
+    // Rounded down, also before 1970.
+    assert_eq!(one("date_trunc('hour', ts), extract(minute FROM ts), extract(hour FROM ts)"), "1969-12-31 23:00:00 30 23");
+    assert_eq!(one("CAST(ts AS DATE), CAST(d AS TIMESTAMP), date_trunc('day', d)"), "1969-12-31 1969-12-31 00:00:00 1969-12-31 00:00:00");
+    assert_eq!(one("d + 1, 2 + d, d - 1, d - DATE '1969-12-01'"), "1970-01-01 1970-01-02 1969-12-30 30");
+    assert_eq!(one("CASE WHEN d IS NULL THEN d ELSE '2020-02-29' END"), "2020-02-29");
+    assert_eq!(one("d < CAST(NULL AS VARCHAR), extract(hour FROM NULL)"), "NULL NULL");
+    // A date meeting a timestamp is its midnight.
+    assert_eq!(rows("SELECT d FROM e WHERE ts > d AND d IN ('2013-07-01', DATE '2013-07-02')"), ["2013-07-01"]);
+    assert_eq!(rows("SELECT m FROM (SELECT max(d) AS m FROM e) WHERE m BETWEEN '2013-07-02' AND '2013-07-02'"), ["2013-07-02"]);
+    assert_eq!(rows("SELECT ts FROM e ORDER BY d DESC LIMIT 1 OFFSET 1"), ["2013-07-01 10:59:59.5"]);
+}
+
+#[test]
 fn case() {
     let all = |e: &str| rows(&format!("SELECT {e} AS v FROM t ORDER BY id")).join(" ");
     assert_eq!(all("CASE WHEN b THEN 'y' WHEN n > 20 THEN 'n' ELSE '' END"), "y  n y n");

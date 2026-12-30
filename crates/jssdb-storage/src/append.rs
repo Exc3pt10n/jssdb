@@ -124,7 +124,7 @@ impl Table {
     /// the same order, and no NULL where this table does not allow it.
     pub fn check_append(&self, more: &Table) -> Result<()> {
         let (a, b) = (&self.schema.fields, &more.schema.fields);
-        if a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.name != b.name || a.ty != b.ty) {
+        if a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.name != b.name || (a.ty, a.meaning) != (b.ty, b.meaning)) {
             return Err(Error::Storage("appended rows have a different schema".into()));
         }
         match a.iter().zip(&more.columns).find(|(f, c)| !f.nullable && c.stats.null_count > 0) {

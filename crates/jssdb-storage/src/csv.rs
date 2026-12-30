@@ -1,5 +1,5 @@
 use crate::{Column, Table};
-use jssdb_types::{DataType, Error, Field, Result, Schema, Value};
+use jssdb_types::{DataType, Error, Field, Meaning, Result, Schema, Value, time};
 
 /// Load CSV whose header is `name:type` or `name:type?` (nullable). An empty
 /// unquoted field is NULL; `""` is the empty string.
@@ -11,8 +11,8 @@ pub fn load_csv(text: &str) -> Result<Table> {
     for (h, _) in &header {
         let (name, ty) = h.rsplit_once(':').ok_or_else(|| bad(1, format!("'{h}' lacks a type")))?;
         let (ty, nullable) = ty.strip_suffix('?').map_or((ty, false), |t| (t, true));
-        let ty = DataType::parse(ty).ok_or_else(|| bad(1, format!("unknown type '{ty}'")))?;
-        fields.push(Field::new(name, ty, nullable));
+        let (ty, meaning) = Meaning::parse_type(ty).ok_or_else(|| bad(1, format!("unknown type '{ty}'")))?;
+        fields.push(Field::new(name, ty, nullable).meaning(meaning));
     }
     let mut cols: Vec<Vec<Value>> = vec![Vec::new(); fields.len()];
     for (i, rec) in records.enumerate() {
@@ -26,13 +26,15 @@ pub fn load_csv(text: &str) -> Result<Table> {
                 Some(Value::Null)
             } else {
                 match f.ty {
+                    _ if f.meaning == Meaning::Date => time::parse_date(&s).map(Value::Int64),
+                    _ if f.meaning == Meaning::Timestamp => time::parse_timestamp(&s).map(Value::Int64),
                     DataType::Bool => s.parse().ok().map(Value::Bool),
                     DataType::Int64 => s.parse().ok().map(Value::Int64),
                     DataType::Float64 => s.parse().ok().map(Value::Float64),
                     DataType::Utf8 => Some(Value::Utf8(s.clone())),
                 }
             };
-            col.push(parsed.ok_or_else(|| bad(line, format!("'{s}' is not {}", f.ty)))?);
+            col.push(parsed.ok_or_else(|| bad(line, format!("'{s}' is not {}", f.type_name())))?);
         }
     }
     let columns = fields.iter().zip(cols).map(|(f, c)| Column::from_values(f.ty, c)).collect::<Result<_>>()?;

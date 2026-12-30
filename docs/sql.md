@@ -9,11 +9,13 @@ let query = jssdb_sql::compile(sql, &db)?;               // Err(SqlError)
 let plan = validate(query.plan.clone(), &db)?;
 let mut r = execute(&plan, &db, backend, limits)?;
 query.strip_hidden(&mut r.schema, &mut r.rows);
+let text = r.schema.fields[0].show(&r.rows[0][0]);
 ```
 
 **Do not skip `strip_hidden`.** `ORDER BY` on something that is not selected adds a
 trailing output column. JQIR orders only the outermost sort, so the plan cannot drop the
-column again and the caller has to.
+column again and the caller has to. It also marks the columns that hold dates or timestamps, whose
+values are integers; `Field::show` turns them into text.
 
 `SqlError` has a kind (`Syntax`, `Unsupported`, `Semantic`, `TooLarge`), a message, a byte
 offset, and a line and column. `Unsupported` means the query may be valid SQL.
@@ -32,7 +34,10 @@ LIMIT n [OFFSET m]
 - Operators, loosest first: `OR`; `AND`; `NOT`; `IS [NOT] NULL`; `= <> != < <= > >=`;
   `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] LIKE 'pattern'`; `+ -`; `* /`; unary `-`.
 - `COUNT(*)`, `COUNT`, `COUNT(DISTINCT x)`, `SUM`, `MIN`, `MAX`, `AVG`.
-- `CAST(x AS DOUBLE)` for i64. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
+- Dates and timestamps: `DATE '2013-07-14'`, `TIMESTAMP '2013-07-14 20:38:47'`,
+  `EXTRACT(SECOND | MINUTE | HOUR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day', t)`, a date plus or
+  minus days, the days between two dates.
+- `CAST(x AS DOUBLE)` for i64, `CAST` between dates and timestamps and of text literals to them. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
   for a value that already has the type or for `NULL`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
@@ -54,6 +59,14 @@ An integer literal outside the i64 range is an error. Where i64 meets f64, in ar
 a comparison, `BETWEEN`, `IN` or a join key, the i64 side is converted with `to-f64`,
 which rounds beyond 2^53. Literals are converted at compile time. `IN` converts for each
 list element separately. No other types mix.
+
+**Dates and timestamps** are i64 columns with a note in the table's schema saying what the numbers stand
+for: days, or microseconds, since 1970-01-01, without a time zone. Only this frontend and whatever reads or shows
+values knows the note; in a plan they are integers, so every backend, zone maps included, handles them
+at full speed. They do not mix with integers in a comparison. A text literal that meets one is converted when the
+query is compiled, and a date that meets a timestamp becomes its midnight. Forms other than `YYYY-MM-DD` and
+`YYYY-MM-DD HH:MM[:SS[.ffffff]]` are errors, as are months, years and intervals. Sums that leave the i64 range
+are integer overflows.
 
 **Division.** `/` on two integers truncates, and dividing by zero is an error, as in
 PostgreSQL. In DuckDB `7 / 2` is 3.5 and `1 / 0` is infinity. Write
@@ -114,5 +127,7 @@ Hand-computed results run on the reference and the vectorized backend. The parse
 fuzzed by mutation, and every accepted query must validate, apart from size limits.
 Random and fixed queries are compared with DuckDB, where the semantics match, if
 `JSSDB_DUCKDB` names its command line program; otherwise those tests print that they were
-skipped (visible with `--nocapture`). `JSSDB_SEED` and `JSSDB_CASES` steer them. DuckDB
+skipped (visible with `--nocapture`). `JSSDB_CLICKBENCH` adds the 43 queries of ClickBench on made-up rows. It names
+a directory with `create.sql` and `queries.sql` from the `duckdb` directory of its repository. They are not included
+here, because their license excludes commercial use. `JSSDB_SEED` and `JSSDB_CASES` steer them. DuckDB
 2.0.1 was used.

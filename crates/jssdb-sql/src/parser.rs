@@ -1,7 +1,8 @@
 use crate::lexer::{Tok, Token};
 use crate::{Res, semantic, syntax, too_large, unsupported};
 use jssdb_jqir::{AggFunc, ArithOp, CmpOp, MAX_DEPTH, MAX_REGEXES, TextFn};
-use jssdb_types::{DataType, Value};
+use crate::types::{Type, Unit};
+use jssdb_types::Value;
 
 /// Words that cannot be used as identifiers without quotes.
 const RESERVED: [&str; 30] = [
@@ -89,10 +90,12 @@ pub enum Kind {
     /// Operand, low, high.
     Between(Box<[Ast; 3]>),
     In(Box<Ast>, Vec<Ast>),
-    Cast(Box<Ast>, DataType),
+    Cast(Box<Ast>, Type),
     /// The operand, if any, pairs of condition and result, and the default.
     Case(Option<Box<Ast>>, Vec<(Ast, Ast)>, Option<Box<Ast>>),
     Text(TextFn, Box<Ast>),
+    Extract(Unit, Box<Ast>),
+    Trunc(Unit, Box<Ast>),
     /// `None` is COUNT(*).
     Aggregate(Func, Option<Box<Ast>>),
 }
@@ -102,6 +105,7 @@ impl Kind {
         match self {
             Kind::Column { .. } | Kind::Literal(_) | Kind::Aggregate(_, None) => vec![],
             Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::Text(_, a)
+            | Kind::Extract(_, a) | Kind::Trunc(_, a)
             | Kind::Aggregate(_, Some(a)) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
             Kind::And(v) | Kind::Or(v) => v.iter().collect(),
@@ -481,7 +485,11 @@ impl Parser<'_> {
             return unsupported(pos, "IN with a subquery");
         }
         let a = self.sum()?;
-        if !matches!(a.kind, Kind::Literal(_)) {
+        let constant = match &a.kind {
+            Kind::Cast(x, _) => matches!(x.kind, Kind::Literal(_)),
+            k => matches!(k, Kind::Literal(_)),
+        };
+        if !constant {
             return unsupported(pos, "IN with anything but literals");
         }
         Ok(a)
@@ -600,6 +608,10 @@ impl Parser<'_> {
         }
         let first = self.ident("an expression")?;
         if matches!(self.tok(), Tok::Str(_)) {
+            if let Some(ty) = Type::typed_literal(&first) {
+                let text = self.primary()?;
+                return self.node(pos, Kind::Cast(text.into(), ty));
+            }
             return unsupported(pos, format!("prefixed or typed literal '{}'", clip(&first)));
         }
         let kind = if self.sym(".") {
@@ -662,6 +674,31 @@ impl Parser<'_> {
             self.need_sym(")")?;
             return self.node(pos, Kind::Text(f, arg.into()));
         }
+        if lower == "extract" {
+            let at = self.pos();
+            let unit = self.ident("a unit of time")?;
+            self.need_word("FROM")?;
+            let x = self.expr()?;
+            self.need_sym(")")?;
+            return match Unit::parse(&unit) {
+                Some(u) if u != Unit::Day => self.node(pos, Kind::Extract(u, x.into())),
+                _ => unsupported(at, format!("EXTRACT of '{}'", clip(&unit))),
+            };
+        }
+        if lower == "date_trunc" {
+            let at = self.pos();
+            let unit = match self.expr()?.kind {
+                Kind::Literal(Value::Utf8(s)) => s,
+                _ => return unsupported(at, "DATE_TRUNC with a unit that is no string literal"),
+            };
+            self.need_sym(",")?;
+            let x = self.expr()?;
+            self.need_sym(")")?;
+            return match Unit::parse(&unit) {
+                Some(u) => self.node(pos, Kind::Trunc(u, x.into())),
+                None => unsupported(at, format!("DATE_TRUNC to '{}'", clip(&unit))),
+            };
+        }
         let func = match lower.as_str() {
             "avg" => Func::Avg,
             n => match AggFunc::parse(n) {
@@ -688,17 +725,19 @@ impl Parser<'_> {
         self.node(pos, Kind::Aggregate(func, arg))
     }
 
-    fn data_type(&mut self) -> Res<DataType> {
+    fn data_type(&mut self) -> Res<Type> {
         let pos = self.pos();
         let name = self.ident("a type name")?;
         Ok(match name.to_ascii_uppercase().as_str() {
             "DOUBLE" => {
                 self.word("PRECISION");
-                DataType::Float64
+                Type::Float64
             }
-            "BIGINT" => DataType::Int64,
-            "BOOLEAN" => DataType::Bool,
-            "VARCHAR" | "TEXT" => DataType::Utf8,
+            "BIGINT" => Type::Int64,
+            "BOOLEAN" => Type::Bool,
+            "DATE" => Type::Date,
+            "TIMESTAMP" => Type::Timestamp,
+            "VARCHAR" | "TEXT" => Type::Utf8,
             _ => return unsupported(pos, format!("type '{}'", clip(&name))),
         })
     }

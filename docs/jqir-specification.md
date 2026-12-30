@@ -28,6 +28,8 @@ returns the same rows whatever the physical order.
 `is-null`, `to-f64`, `(if CONDITION THEN ELSE)`. On text: `byte-length`,
 `(like EXPR "pattern")` and `(regexp-replace EXPR "pattern" "replacement")`. There are no implicit conversions.
 
+Dates and timestamps are i64 in a plan, see [SQL](sql.md#rules).
+
 ## Semantics
 
 - **NULL**: arithmetic and comparison with NULL give NULL. `and`, `or` and `not` use
