@@ -7,7 +7,7 @@ State: first stage, on one computer, from CSV files to reports and planning form
 ## First steps
 
 ```
-jssdb app vorschlag  verkauf Absatz.csv     propose a model and create the project folder
+jssdb app vorschlag  verkauf Absatz.csv     (or Excel, Parquet) propose a model and create the project folder
 jssdb app pruefen    verkauf                check all files, without data
 jssdb app vorschau   verkauf                show what a run would change
 jssdb app ausfuehren verkauf                load new deliveries, compute the tables
@@ -72,6 +72,8 @@ regeln:                      # SQL conditions on the columns
 aus: umrechnungen/absatz.sql
 ```
 
+Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbooks and `.parquet` as Parquet. Neither has the four keys from `trennzeichen` to `zeichensatz`. A workbook can have `blatt: "Kosten 2027"`, otherwise the first sheet is read; with `vorschlag` that is `--blatt`. `kopfzeile: 3` says in which line the headings are, if not in the first one that has content. A cell counts as it is shown, so formulas deliver their last saved results.
+
 The third kind, `art: bewegungen`, has `merkmale` instead of `schluessel` and `felder`, and keeps all rows.
 
 ```sql
@@ -108,7 +110,7 @@ YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is t
 
 ## What a run does
 
-1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. Columns that the model does not know are ignored; a missing one is an error.
+1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. Columns that the model does not know are ignored; a missing one is an error.
 2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
 
@@ -152,6 +154,6 @@ So planning is fast because the platform keeps the sums that cannot change, not 
 - The first run over 1 million rows takes about 6 seconds on a 4-core cloud machine, half of that to load the file. A later delivery costs its own size plus one pass over the keys of each `bestand`.
 - A table that reads only tables, not `rohdaten`, is computed in full whenever one of them changes.
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
-- Deliveries are CSV files, one path per table. All rows pass through memory.
+- One path per table. All rows pass through memory as text, also those of Parquet files.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.
 - `einheit` is not shown yet.

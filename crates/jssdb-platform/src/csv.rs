@@ -167,7 +167,7 @@ pub fn value(s: &str, ty: Type, format: &Format) -> Option<Value> {
         }
         (DataType::Int64, Meaning::Date) => Value::Int64(format.date.parse(t)?),
         (DataType::Int64, Meaning::Timestamp) => {
-            let (day, clock) = t.split_once([' ', 'T'])?;
+            let (day, clock) = t.split_once([' ', 'T']).unwrap_or((t, "00:00"));
             Value::Int64(time::parse_timestamp(&format!("{} {clock}", time::format_date(format.date.parse(day)?)))?)
         }
         (DataType::Int64, Meaning::Decimal(scale)) => Value::Int64(decimal::parse(&plain_number(t, format.decimal)?, scale)?),
@@ -196,8 +196,8 @@ impl std::fmt::Display for Bad {
 
 /// The rows of a file with the columns of a table. Further columns in the file are ignored, so
 /// that a delivery with a new column still loads. Lines that do not fit come second.
-pub fn read(bytes: &[u8], format: &Format, fields: &[Field]) -> Result<(Vec<Vec<Value>>, Vec<Bad>), String> {
-    let mut records = records(&decode(bytes, format.latin)?, format.separator)?.into_iter();
+pub fn read(records: Vec<Record>, format: &Format, fields: &[Field]) -> Result<(Vec<Vec<Value>>, Vec<Bad>), String> {
+    let mut records = records.into_iter();
     let head = records.next().ok_or("die Datei ist leer")?;
     let place = |f: &Field| {
         let mut found = head.values.iter().enumerate().filter(|(_, h)| h.trim() == f.heading.trim());

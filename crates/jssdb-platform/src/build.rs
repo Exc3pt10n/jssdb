@@ -4,6 +4,7 @@
 use crate::check::{broken_sql, columns};
 use crate::csv;
 use crate::database::{query, rows_for};
+use crate::source;
 use crate::model::{Journal, Kind, Planning, Project, Table, Type, Update};
 use jssdb_persist::Store;
 use jssdb_storage::Table as Stored;
@@ -139,7 +140,7 @@ fn base_rows(bases: &Bases) -> Vec<Vec<Value>> {
 fn definition(t: &Table, schema: &[Field]) -> String {
     let columns: Vec<_> = t.fields.iter().map(|f| (&f.heading, f.update)).collect();
     let rules: Vec<_> = t.rules.iter().map(|r| (&r.name, &r.condition, r.warn)).collect();
-    checksum(format!("{RULES} {:?} {:?} {schema:?} {columns:?} {rules:?} {}", t.kind, (t.format, t.sort_out), t.sql.1).as_bytes())
+    checksum(format!("{RULES} {:?} {:?} {schema:?} {columns:?} {rules:?} {}", t.kind, (t.format, &t.part, t.sort_out), t.sql.1).as_bytes())
 }
 
 /// FNV-1a with 128 bits. Recognizes a file that was delivered before; it is no protection
@@ -219,12 +220,20 @@ fn load_delivery(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && old.is_some() => None,
         Err(e) => return Err(format!("{}: nicht lesbar: {e}", t.file)),
     };
-    let sum = bytes.as_ref().map(|b| checksum(b));
+    let sum = bytes.as_ref().map(|b| match source::kind(&t.file) {
+        // Excel writes other bytes each time it saves. What counts is the content of the sheet.
+        source::Kind::Excel => source::lines(&t.file, b, &t.part, &t.format)
+            .map(|(l, _)| checksum(format!("{:?}", l.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes()))
+            .map_err(|e| format!("{}: {e}", t.file)),
+        _ => Ok(checksum(b)),
+    });
+    let sum = sum.transpose()?;
     let before = old.map(Stored::rows);
     let known = old.map(deliveries).unwrap_or_default();
     let mut read = |number: i64| -> Result<Vec<Vec<Value>>, String> {
         let (Some(b), Some(s)) = (&bytes, &sum) else { return Ok(Vec::new()) };
-        let (rows, bad) = csv::read(b, &t.format, &t.fields).map_err(|e| format!("{}: {e}", t.file))?;
+        let lines = source::lines(&t.file, b, &t.part, &t.format);
+        let (rows, bad) = lines.and_then(|(l, format)| csv::read(l, &format, &t.fields)).map_err(|e| format!("{}: {e}", t.file))?;
         let key = (name.to_string(), number);
         errors.remove(&key);
         if let Some(first) = bad.first() {

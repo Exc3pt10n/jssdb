@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 pub const USAGE: &str = "\
 jssdb app - Anwendungen aus Textdateien
 
-  jssdb app vorschlag  PROJEKT CSV [--name NAME]  Modell für eine Datei vorschlagen und anlegen
+  jssdb app vorschlag  PROJEKT DATEI [--name NAME] Modell für eine Datei vorschlagen und anlegen
+                                                  (CSV, Excel mit --blatt NAME, oder Parquet)
   jssdb app pruefen    PROJEKT                    alle Dateien des Modells prüfen
   jssdb app vorschau   PROJEKT                    zeigen, was 'ausfuehren' ändern würde
   jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen;
@@ -36,6 +37,7 @@ type Done = Result<(), String>;
 /// Run one command. Results go to `out`, the error is for the user.
 pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
+    let mut sheet = None;
     let mut port = None;
     let mut anew = false;
     let mut it = args.iter();
@@ -43,6 +45,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         let slot = match a.as_str() {
             "--data" => &mut data,
             "--name" => &mut name,
+            "--blatt" => &mut sheet,
             "--port" => &mut port,
             "--neu" => {
                 anew = true;
@@ -58,8 +61,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         *slot = Some(it.next().ok_or(format!("{a} braucht einen Wert"))?.clone());
     }
     let database = |project: &str| data.clone().map_or(Path::new(project).join("datenbank"), PathBuf::from);
-    if name.is_some() && positional.first() != Some(&"vorschlag") {
-        return Err("--name gehört nur zu 'vorschlag'".into());
+    if (name.is_some() || sheet.is_some()) && positional.first() != Some(&"vorschlag") {
+        return Err("--name und --blatt gehören nur zu 'vorschlag'".into());
     }
     if anew && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
         return Err("--neu gehört nur zu 'vorschau' und 'ausfuehren'".into());
@@ -69,7 +72,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     }
     match positional[..] {
         [] => say(out, USAGE),
-        ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), name, out),
+        ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), name, sheet, out),
         ["pruefen", project] => {
             let p = checked(project)?;
             let raw = p.tables.values().filter(|t| t.kind == crate::model::Kind::Raw).count();
@@ -156,7 +159,7 @@ fn show(changes: &[Change], out: &mut dyn Write) -> Done {
     Ok(())
 }
 
-fn propose(project: &Path, csv: &Path, name: Option<String>, out: &mut dyn Write) -> Done {
+fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>, out: &mut dyn Write) -> Done {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     let bytes = fs::read(csv).map_err(|e| failed(csv, e))?;
     let p = if project.exists() { read(project)? } else { Project { root: project.into(), ..Project::default() } };
@@ -165,8 +168,11 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, out: &mut dyn Write
     // A file within the project stays where it is, any other one is copied into it.
     let inside = |root: PathBuf| Some(csv.canonicalize().ok()?.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/"));
     let within = project.canonicalize().ok().and_then(inside);
-    let file = within.clone().unwrap_or_else(|| format!("daten/{name}.csv"));
-    let s = suggest(&p, &name, &file, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
+    let file = within.clone().unwrap_or_else(|| {
+        let end = csv.extension().map_or("csv".into(), |e| e.to_string_lossy().to_lowercase());
+        format!("daten/{name}.{end}")
+    });
+    let s = suggest(&p, &name, &file, sheet, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
 
     let mut files: Vec<(PathBuf, &[u8])> = s.files.iter().map(|(f, text)| (project.join(f), text.as_bytes())).collect();
     if within.is_none() {

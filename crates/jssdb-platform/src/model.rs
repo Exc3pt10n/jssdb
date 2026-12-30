@@ -116,6 +116,7 @@ pub struct Table {
     /// `Rohdaten`: the file and how it is written.
     pub format: crate::csv::Format,
     pub file: String,
+    pub part: crate::source::Part,
     /// Columns of the file, or the `Kennzahlen`.
     pub fields: Vec<Field>,
     /// Names of `Merkmale`: the key, or all of them for `Bewegungen`.
@@ -453,6 +454,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         line: r.line,
         format: Default::default(),
         file: String::new(),
+        part: Default::default(),
         fields: Vec::new(),
         key: Vec::new(),
         attributes: Vec::new(),
@@ -461,7 +463,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         sql: Default::default(),
     };
     if kind == Kind::Raw {
-        r.only(&["tabelle", "art", "datei", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen"]);
+        r.only(&["tabelle", "art", "datei", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile"]);
         if let Some((s, line)) = r.text("trennzeichen") {
             match s.chars().collect::<Vec<_>>()[..] {
                 [c] if c.is_ascii() && !matches!(c, '"' | '\n' | '\r') => t.format.separator = c,
@@ -481,8 +483,26 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
                 r.problem(f.line, format!("den Namen '{}' vergibt die Plattform selbst", f.name));
             }
         }
+        t.part.sheet = r.text("blatt").map(|t| t.0);
+        if let Some((text, line)) = r.text("kopfzeile") {
+            match text.parse() {
+                Ok(n) if n > 0 => t.part.header = n,
+                _ => r.problem(line, "'kopfzeile' muss die Nummer der Zeile mit den Überschriften sein"),
+            }
+        }
         let (file, line) = r.required("datei")?;
         t.file = inside(r, file, line)?;
+        use crate::source::Kind::{Csv, Excel};
+        let kind = crate::source::kind(&t.file);
+        let mut only = |keys: &[&str], fits: bool, whose: &str| {
+            for (key, line) in r.entries.iter().map(|(k, n)| (k.clone(), n.line)).collect::<Vec<_>>() {
+                if !fits && keys.contains(&key.as_str()) {
+                    r.problem(line, format!("'{key}' gibt es nur für {whose}"));
+                }
+            }
+        };
+        only(&["trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz"], kind == Csv, "CSV-Dateien");
+        only(&["blatt"], kind == Excel, "Excel-Dateien");
         return Some(t);
     }
     if kind == Kind::State {

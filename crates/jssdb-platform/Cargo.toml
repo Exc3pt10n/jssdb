@@ -12,5 +12,10 @@ jssdb-jqir.workspace = true
 jssdb-storage.workspace = true
 jssdb-execution.workspace = true
 jssdb-sql.workspace = true
+jssdb-parquet.workspace = true
 jssdb-persist.workspace = true
 saphyr-parser = "0.5"
+calamine = "0.41.0"
+
+[dev-dependencies]
+rust_xlsxwriter = "0.107"

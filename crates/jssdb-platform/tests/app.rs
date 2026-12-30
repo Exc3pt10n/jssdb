@@ -430,3 +430,64 @@ fn wrong_lines_are_set_aside_and_rules_are_kept() {
     let e = f.app(&["pruefen", "@p"]).unwrap_err();
     assert!(e.contains("tabellen/absatz.yaml:10: die Regel 'menge_positiv' geht nicht: SQL: "), "{e}");
 }
+
+/// A workbook as people keep it: a title, an empty line, dates and sums of formulas.
+fn workbook(path: &std::path::Path, title: &str, last: f64) {
+    use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
+    let mut book = Workbook::new();
+    book.add_worksheet().set_name("Notizen").unwrap().write(0, 0, "nichts").unwrap();
+    let sheet = book.add_worksheet().set_name("Kosten 2027").unwrap();
+    sheet.write(0, 0, title).unwrap();
+    for (i, h) in ["Kostenstelle", "Datum", "Kosten (€)", "Geprüft"].iter().enumerate() {
+        sheet.write(2, i as u16, *h).unwrap();
+    }
+    let date = Format::new().set_num_format("dd.mm.yyyy");
+    for (i, (place, month, cost)) in [("K1", 1, 0.1 + 0.2), ("K1", 2, 1250.5), ("K2", 1, last)].into_iter().enumerate() {
+        let r = 3 + i as u32;
+        sheet.write(r, 0, place).unwrap();
+        sheet.write_with_format(r, 1, ExcelDateTime::from_ymd(2027, month, 15).unwrap(), &date).unwrap();
+        sheet.write(r, 2, cost).unwrap();
+        sheet.write(r, 3, i == 0).unwrap();
+    }
+    book.save(path).unwrap();
+}
+
+#[test]
+fn a_workbook_is_a_source() {
+    let f = Folder::new("excel");
+    let file = f.0.join("Kosten.xlsx");
+    workbook(&file, "Kosten je Monat", 7.0);
+    let e = f.app(&["vorschlag", "@p", "@Kosten.xlsx"]).unwrap_err();
+    assert!(e.contains("mindestens eine Zeile mit Werten"), "the first sheet has no table: {e}");
+    let out = f.ok(&["vorschlag", "@p", "@Kosten.xlsx", "--blatt", "Kosten 2027"]);
+    assert!(out.contains("Überschriften stehen vermutlich in Zeile 3"), "{out}");
+    let raw = f.read("p/tabellen/kosten_roh.yaml");
+    assert!(raw.contains("blatt: \"Kosten 2027\"\nkopfzeile: 3\nfelder:") && !raw.contains("trennzeichen"), "{raw}");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT kostenstelle, datum, kosten, geprueft, monat FROM kosten ORDER BY 1, 2"), [
+        "K1|2027-01-15|0.30|true|202701",
+        "K1|2027-02-15|1250.50|false|202702",
+        "K2|2027-01-15|7.00|false|202701",
+    ]);
+    // Saved again, with the same table, it is no new delivery.
+    workbook(&f.0.join("p/daten/kosten.xlsx"), "Kosten je Monat, Stand März", 7.0);
+    assert!(f.ok(&["ausfuehren", "@p"]).contains("Datei ist schon Lieferung 1"));
+    workbook(&f.0.join("p/daten/kosten.xlsx"), "Kosten je Monat", 8.0);
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT kosten FROM kosten WHERE kostenstelle = 'K2'"), ["8.00"]);
+
+    f.change("p/tabellen/kosten_roh.yaml", "kopfzeile: 3", "kopfzeile: 0\ntrennzeichen: \";\"");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("'trennzeichen' gibt es nur für CSV-Dateien") && e.contains("'kopfzeile' muss"), "{e}");
+}
+
+#[test]
+fn a_parquet_file_is_a_source() {
+    let f = Folder::new("parquet");
+    f.write("lager.parquet", include_bytes!("lager.parquet"));
+    f.ok(&["vorschlag", "@p", "@lager.parquet"]);
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT artikel, stichtag, bestand, wert FROM lager ORDER BY 1, 2"), [
+        "A1|2027-01-31|10|12.50", "A1|2027-02-28|NULL|0.00", "Ü2|2027-01-31|-3|1000.25",
+    ]);
+}
