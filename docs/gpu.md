@@ -138,6 +138,6 @@ above would reveal a misaligned output buffer.
 
 - Tested on one GPU, driver and system. Integrated and virtual devices are untested.
 - Zone maps are not used: every row is read, even where the CPU backend could skip.
-- The engine does not decide whether the GPU is worth using.
+- This crate does not decide whether the GPU is worth using; [the engine](engine.md) does.
 - A real out-of-memory condition was not provoked, only simulated, as was a lost device.
 - Dictionary codes and column statistics are trusted to be consistent, as `Column` ensures.

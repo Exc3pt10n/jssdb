@@ -1,0 +1,52 @@
+# Adaptive engine
+
+`jssdb-engine` joins the parts: it rewrites a plan, estimates it, picks a backend, runs it, and
+learns from the time it took. Every backend returns the exact result, so a wrong choice costs
+time and never correctness.
+
+```rust
+let engine = Engine::new(EngineOptions::default());
+engine.refresh(&db);                          // statistics; after table changes
+let (result, trace) = engine.execute(&plan, &db)?;
+```
+
+1. **Rewrite and estimate** with the statistics of the last `refresh`. Old statistics are safe:
+   they can only mislead the choice.
+2. **Split.** The JIT and the GPU stop at an aggregate. A plan with filters, projections, sorts
+   or limits above its topmost aggregate is cut there; the upper part runs on the vectorized
+   backend.
+3. **Choose** with the [learner](optimizer-design.md#learning) among the vectorized backend,
+   the JIT and the GPU. First runs carry their one-time cost: compiling, and for the GPU also
+   moving the columns. CPU costs count only zones that zone maps leave over. The GPU reads
+   all rows and is charged for them.
+4. **Run.** A backend that refuses a plan is not asked again for it. A GPU failure switches the
+   GPU off for the rest of the process, and the query runs elsewhere. If a rewritten plan
+   exceeds the row limit, the plan as written runs instead.
+5. **Record** time and features for calibration and layout advice.
+
+`execute_on(kind, ..)` forces a backend, `predictions` shows the predicted costs, and `advise`
+returns layout changes. The engine never applies advice itself.
+
+## Calibration
+
+`jssdb calibrate FILE` runs 12 query shapes at 4 sizes, 5 times on each backend, and saves the
+telemetry. `--backend auto --telemetry FILE` loads it. The model is installed only if every
+backend with telemetry gets an acceptable fit, because calibrated and guessed costs cannot be
+compared. Otherwise the uncalibrated defaults stay in use.
+
+A calibration is valid only for the machine and thread count it was made with, and this is not
+checked. On the development machine 11 of 16 runs were accepted. The others exceeded the limit
+of 1.5 for the median error of the vectorized backend, with 1.50 to 1.61, so a run may have to
+be repeated. [Results](performance-results.md) show what the
+choice gains.
+
+## Limits
+
+- What was learned is lost when the process ends; only telemetry can be saved.
+- The learner's time limit is not enforced, since a running query cannot be stopped. A slow
+  trial therefore runs to its end, after which exploring stops if the budget is used up.
+- Planning takes 0.1 to 0.2 ms, which dominates queries that zone maps answer at once.
+- The model does not distinguish integer from float sums, and `sum_float` is slower on the JIT.
+  The learner has to find that out by measuring.
+- Without calibration, compiling is assumed to cost 1 ms per operator. Measured compile times are
+  0.07 to 0.4 ms for a whole plan, so the JIT is then tried later than it should be.

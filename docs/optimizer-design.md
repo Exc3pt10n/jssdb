@@ -1,8 +1,8 @@
 # Optimizer
 
 The crate `jssdb-optimizer` rewrites plans, estimates their size and cost, records what
-queries did, learns which backend is fastest, and advises on storage layout. It is a library:
-nothing calls it until the engine is wired to it, so plans still run as written.
+queries did, learns which backend is fastest, and advises on storage layout. It is a library;
+[`jssdb-engine`](engine.md) uses it. With a fixed `--backend`, plans run as written.
 
 Only the rewriter touches a query, and its output is validated like any other plan. All other
 parts merely rank alternatives that return exact results.
@@ -49,7 +49,8 @@ fewer rows. Only i64 arithmetic can fail in an expression. Hence:
 An output expression is not folded if that would change its nullability. A moved predicate may
 grow to at most 256 nodes. If a rewritten plan fails validation, for example by being too deep,
 the original is used. A wrong estimate can put the larger input on the build side, which costs
-time and memory and may hit the row limit where the original plan would not have.
+time and memory and may hit the row limit where the original plan would not have. The engine
+then runs the original.
 
 ## Estimates
 
@@ -72,12 +73,13 @@ of 18 queries on generated data, with and without sketches.
 
 ## Cost model
 
-Per backend kind, predicted time is a sum of 13 non-negative coefficients times amounts of
-work: bytes and rows scanned, expression evaluations, groups, build and probe rows, and so on.
+Per backend kind, predicted time is a sum of 14 non-negative coefficients times amounts of
+work: bytes and rows scanned, expression evaluations, grouped rows, groups, build and probe rows, and so on.
 Shared work is divided by the thread count. Compilation is predicted separately, per operator.
 
 **The default coefficients are uncalibrated guesses.** `calibrate` fits them to telemetry by
-bounded least squares on relative errors, discounting outliers. It holds out a quarter of the
+bounded least squares on relative errors, discounting outliers and weighting rounds so that
+predicting too little counts as much as predicting too much. It holds out a quarter of the
 queries, with all their runs, and rejects a fit whose predictions for them are off by more than
 1.5 times at the median or 4 times at the 90th percentile, or which is no better than the
 calibrated model in use. Terms that never occurred are listed and keep their old coefficient.
@@ -85,6 +87,8 @@ A kind without an accepted fit stays as it was, so calibrate all kinds before co
 `ModelStore` keeps the last 16 versions for `rollback`.
 
 Dividing by the thread count is a simplification: memory bandwidth limits scans earlier.
+Rows in zones that zone maps skip cost nothing. `unpruned_features` gives the amounts for a
+backend that skips nothing.
 
 ## Telemetry
 

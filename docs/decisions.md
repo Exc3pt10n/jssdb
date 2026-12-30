@@ -21,8 +21,14 @@ which must be revisited when tables become writable.
 **Renamed.** The project was called NEXUS DB and its IR NQIR until 30 December 2026. The
 name was already taken by another database.
 
-**No JIT yet.** Published comparisons find compiled and vectorized engines close overall
-([research](research.md)). The largest losses here were algorithmic, and cheaper to fix.
+**Cranelift for the JIT, wgpu for the GPU.** Both are pure Rust to build and need no SDK. Details
+and prices are in [jit.md](jit.md) and [gpu.md](gpu.md#why-wgpu). These two are the reason for nearly all
+third-party crates; the core crates have none.
+
+**Fixed backend by default.** The CLI uses the vectorized backend unless told otherwise. The
+automatic choice needs repeated queries and a calibration to pay off.
+
+**The advisor only advises.** Changing a layout takes seconds and memory, so a caller decides.
 
 ## Experiments
 
@@ -46,10 +52,44 @@ run. Each worker saw most keys, so local aggregation reduced nothing.
 
 **Failed: five workers with dense arrays.** 142 ms, against 143 ms for one worker in the
 same unpinned setup. One worker is used because it costs less CPU for the same latency. The
-likely fix is to partition rows by key before aggregating.
+fix was to partition rows by key before aggregating, see below.
 
 **Tests of the tests**: two bugs planted in the dictionary code were caught as well.
 
 **Bugs found by the tests**: the differential tests caught an integer overflow in the first
 join and group hash function. Six bugs planted by hand (NaN order, NULL join keys, errors
 from filtered rows, NULL logic, merged counts, sort ties) were all caught.
+
+**Kept: scattering rows by key.** `group_many` on all threads fell from 119 to about 31 ms and
+now beats DuckDB.
+
+**Kept: error-free splitting for float sums.** One thread went from 14.3 to 6.0 ms.
+
+**Kept: helper threads on demand.** Summing 1M rows fell from 0.57 to 0.29 ms, and 10M rows did not
+change. Before, starting 15 threads cost more than the work.
+
+**Kept: typed min and max.** They no longer compare boxed values. The gain was not measured alone.
+
+**Kept: balanced cost fit.** Relative errors punish predicting a tenth far less than predicting
+tenfold, so fits came out about three times too low. Weighting by measured over predicted time, and
+a separate term for grouped rows, brought the median error from 3.2 to about 1.4.
+
+**Kept: no charge for skipped rows.** Predicates were charged for rows that zone maps skip.
+`filter_none_match` was predicted at 4.7 ms instead of 0.05 and went to the GPU.
+
+**Rejected: four interleaved accumulators** for exact sums. No gain; splitting made them obsolete.
+
+**Rejected: storing the join's build side in key order.** 74 to 78 ms, against 71 ms.
+
+**Rejected: other batch sizes.** 1024, 2048 and 4096 rows made no difference.
+
+**Reverted: `as_chunks` in the AVX2 kernels.** Suggested by the linter, it made `sum_int` 40% and
+two filters 20% slower with Rust 1.101. It passed all tests and was found only in the final
+measurements, which is why the benchmark now has `--against`.
+
+**Measurement errors of our own**: a sort that seemed 7 to 24 times faster than DuckDB's, because
+DuckDB's time included printing; and unpinned runs slowed by efficiency cores.
+
+**More tests of the tests**: ten bugs planted in the splitting, grouping, min and max, JIT and engine
+code were all caught. One engine test turned out to depend on the speed of the machine. It now
+runs until every supported backend was chosen.

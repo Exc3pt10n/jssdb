@@ -1,18 +1,40 @@
 # Known limitations
 
-- **Read-only and in-memory.** No updates, transactions, persistence or recovery, and no
-  ACID property is claimed.
-- **No SQL.** Plans are written as JQIR or built in Rust.
-- **No JIT, GPU backend, cost optimizer, telemetry or learning.**
-- Storage adapts to the data only, by one fixed rule for text, not to the workload.
+**Data and queries**
 - Types are bool, i64, f64 and utf8. No dates, decimals or implicit casts.
-- Joins are inner equi-joins only. The build side is always the right input and is built on
-  one thread.
-- Full sorts and final results use boxed rows, which is slow and memory-hungry.
+- Joins are inner equi-joins. The [SQL subset](sql.md) is limited accordingly.
+- Tables can be created, appended to, replaced and dropped. No updates or deletes of rows.
+
+**Durability**
+- Not ACID, and no ACID property is claimed: there are no transactions across operations or
+  tables.
+- Crash recovery was tested by simulated failures and killed processes, never by cutting power,
+  and only on NTFS.
+- One damaged table file makes the whole database directory unopenable. There is no repair tool.
+
+**Resources**
 - Row limits exist (50M materialised rows by default), but no byte budget. Running out of
-  memory aborts the process. A runaway query cannot be cancelled.
-- A grouped `sum` over f64 uses about 600 bytes per group.
+  memory aborts the process.
+- A running query cannot be cancelled. The learner's time limit is therefore not enforced.
+- No admission control: many clients with many threads each slow one another down.
+- Threads are not pinned, and the operating system may put them on slow cores.
+- Join builds and full sorts run on one thread. Full sorts and final results use boxed rows.
 - Loading goes through boxed values and is slow. The CLI reads a whole CSV into memory.
-- The parsers are fuzzed by mutation in the test suite, not by a coverage-guided fuzzer.
-  The CSV loader is not fuzzed.
-- Tested only on Windows x86-64, on one machine.
+
+**Adaptivity**
+- What was learned is lost when the process ends. Calibration does not always succeed and
+  is not tied to the machine it was made on.
+- The automatic choice gains 9% on the repeated test workload, far less than an ideal choice
+  would, and loses on queries that take microseconds.
+- Layout advice is not applied automatically, and its cost figures are not calibrated.
+
+**Security**
+- While mapping a new block, a library below the JIT briefly has it empty, writable and
+  executable; see [jit.md](jit.md).
+- The server listens on 127.0.0.1 only and has no authentication or encryption.
+- The parsers are fuzzed by mutation in the test suite, not by a coverage-guided fuzzer. The
+  CSV loader is not fuzzed.
+
+**Evidence**
+- Tested only on Windows x86-64, on one machine with one GPU.
+- No comparison with PostgreSQL, TPC-H or ClickBench.

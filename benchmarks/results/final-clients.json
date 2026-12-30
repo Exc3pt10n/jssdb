@@ -1,0 +1,9 @@
+{"threads":16,"clients":[
+{"clients":1,"threads_each":16,"queries_per_second":153.38,"median_ms":2.3199,"p95_ms":21.8537},
+{"clients":4,"threads_each":16,"queries_per_second":269.96,"median_ms":7.0449,"p95_ms":49.4015},
+{"clients":4,"threads_each":4,"queries_per_second":261.79,"median_ms":6.3970,"p95_ms":54.9066},
+{"clients":8,"threads_each":16,"queries_per_second":252.75,"median_ms":15.2698,"p95_ms":96.2963},
+{"clients":8,"threads_each":2,"queries_per_second":250.69,"median_ms":11.0565,"p95_ms":132.7888},
+{"clients":16,"threads_each":16,"queries_per_second":96.62,"median_ms":29.2059,"p95_ms":1151.2610},
+{"clients":16,"threads_each":1,"queries_per_second":184.70,"median_ms":21.4348,"p95_ms":596.2597}
+],"row_budgets":[{"max_rows":50000000,"median_ms":63.6883},{"max_rows":8000000,"median_ms":76.2759},{"max_rows":4000000,"median_ms":139.5726},{"max_rows":2500000,"median_ms":171.0623},{"max_rows":1000000,"median_ms":null}]}

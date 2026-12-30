@@ -14,11 +14,20 @@ steps. Join builds, aggregates and sorts are materialised first.
 - Workers claim 32 batches at a time from a shared counter. The worker count is capped by
   the work left after zone-map pruning.
 - Joins and groupings on dense integer keys index an array directly; others are hashed.
-- With many groups, worker results are merged in parallel by key partition.
+- With many groups, workers first scatter rows by key, and then each key range is grouped by
+  one worker alone.
+- Exact float sums split each value into two parts that add up without rounding error (after
+  [Rump, Ogita and Oishi](https://www.tuhh.de/ti3/paper/rump/RuOgOi07I.pdf)). Batches whose values
+  span too many magnitudes, or contain NaN or infinity, go to the exact accumulator instead.
+- Helper threads start one after another and only while work is left, so that short queries
+  do not pay for threads they cannot use.
 - Columns that nothing reads are not gathered.
 - Sort with a limit up to 10,000 keeps only the best rows.
 
 Not parallel yet: join builds and full sorts.
 
-All `unsafe` code is in the AVX2 part of `kernels.rs`. It is reachable only after runtime
+The [JIT](jit.md) and the [GPU](gpu.md) are separate backends for scans with filters, projections
+and one aggregation. The [engine](engine.md) chooses among the three.
+
+All `unsafe` code of this crate is in the AVX2 part of `kernels.rs`. It is reachable only after runtime
 CPU detection and is tested against the portable versions.

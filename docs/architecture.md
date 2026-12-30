@@ -1,9 +1,14 @@
 # Architecture
 
 ```
-text / binary JQIR -> parse -> validate -> ValidatedPlan -+-> reference interpreter -> rows
-                                  ^                       +-> lower -> pipelines    -> rows
-                               catalog                             (vectorized, parallel)
+SQL -> compile -+
+                v
+JQIR text/binary -> validate -> ValidatedPlan -> engine: rewrite, estimate, choose
+                       ^                           |          |          |
+                    catalog                   vectorized     JIT        GPU
+                       |                           +----------+----------+-> rows, time
+                 tables <- persistent store                                      |
+                                                 cost model, learner, advice <---+
 ```
 
 | Crate | Responsibility |
@@ -11,12 +16,20 @@ text / binary JQIR -> parse -> validate -> ValidatedPlan -+-> reference interpre
 | `jssdb-types` | Types, values, comparison rules, exact summation, errors |
 | `jssdb-jqir` | Logical plans, text and binary codecs, validator |
 | `jssdb-storage` | Immutable typed columns, statistics, zone maps, CSV loading |
+| `jssdb-persist` | Table files, manifest, write-ahead log, recovery |
+| `jssdb-sql` | SQL to JQIR |
+| `jssdb-optimizer` | Rewrites, estimates, cost model, telemetry, learning, layout advice |
 | `jssdb-execution` | Reference and vectorized backends, SIMD kernels |
+| `jssdb-jit` | Fused machine code through Cranelift, kernel cache |
+| `jssdb-gpu` | Vulkan compute through `wgpu`, cache of columns on the device |
+| `jssdb-engine` | Chooses a backend, runs the plan, learns |
+| `jssdb-server` | Line-based queries over a loopback connection |
 | `jssdb-hardware` | CPU, cache and GPU detection |
 | `jssdb-cli`, `jssdb-bench` | The `jssdb` command; the benchmark harness |
 
-Crates for JIT, optimizer, learning, GPU and SQL will be added with working code.
-There are no third-party dependencies so far.
+Only `jssdb-jit` (Cranelift) and `jssdb-gpu` (`wgpu`, `bytemuck`) have direct third-party
+dependencies. `unsafe` code exists only in `jssdb-execution/src/kernels.rs` (AVX2) and
+`jssdb-jit/src/kernel.rs` (calling generated code); most crates forbid it.
 
 ## Invariants
 
@@ -28,11 +41,15 @@ There are no third-party dependencies so far.
 6. An optimization may not hide a data-dependent error. Zone maps, for example,
    skip rows only if the predicate cannot fail.
 
-## Riskiest assumptions
+7. The learner, cost model and advisor rank alternatives. They cannot produce a result.
 
-| Assumption | How it will be tested |
+## What became of the riskiest assumptions
+
+| Assumption | Finding |
 |---|---|
-| Joint choice of layout and code beats choosing each separately | Phase 4: compare joint and separate selection on one workload |
-| A JIT pays for its compile time | Phase 3: break-even row counts per query |
-| The GPU wins despite PCIe transfer | Phase 6: end-to-end latency only |
-| Exact float sums are affordable | Measured: see [results](performance-results.md) |
+| Joint choice of layout and code beats choosing each separately | Open. Backends and layouts are chosen separately so far |
+| A JIT pays for its compile time | For arithmetic from about 0.1M rows; never for plain sums and filters |
+| The GPU wins despite PCIe transfer | Only once data is resident; including the transfer it is 5 to 11 times slower |
+| Exact float sums are affordable | Yes: faster than DuckDB's inexact sum on one thread, level on 16 |
+
+Numbers: [results](performance-results.md).

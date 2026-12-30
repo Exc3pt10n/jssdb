@@ -4,24 +4,23 @@
 |---|---|
 | 0 Environment and research | Done |
 | 1 Minimal engine | Done |
-| 2 Vectorized, SIMD, parallel scans | Done; join build and full sort are single-threaded |
-| 3 JIT, kernel cache, fusion | Not started |
-| 4 Adaptive storage | Begun: zone maps and dictionary-encoded text, chosen by fixed rules |
-| 5 Optimizer, telemetry, learning | Not started |
-| 6 GPU | Not started; device detected |
-| 7 Persistence | Not started |
-| 8 SQL | Not started |
-| 9 System optimization | Not started |
+| 2 Vectorized, SIMD, parallel | Done, except that join builds and full sorts are single-threaded |
+| 3 JIT, kernel cache, fusion | Done for scans with one aggregation |
+| 4 Adaptive storage | Partly: zone maps and dictionaries by fixed rules; sorting and encoding are advised from the workload but not applied automatically |
+| 5 Optimizer, telemetry, learning | Done, except that learned choices are not saved |
+| 6 GPU | Done for scans with one aggregation |
+| 7 Persistence | Done: create, append, replace, drop, crash recovery. No transactions |
+| 8 SQL and server | Done for a [subset](sql.md) and a [local server](server.md) |
+| 9 System optimization | Partly: concurrency and row budgets measured. NUMA does not apply to the one-socket machine |
 
 ## Next, by measured need
 
-1. **Partition before aggregating.** Hypothesis: `group_many` on all threads drops below
-   DuckDB's time. Reject if it slows small group counts.
-2. **Join.** Skip the duplicate chain for unique keys, prefetch probes, build in parallel.
-   Measure each separately.
-3. **Exact sum.** Use the faster binned accumulator when there are few groups, and try
-   interleaved accumulators against the store-to-load dependency.
-4. **JIT with Cranelift** for filter-and-arithmetic pipelines such as `q6_like`. Accept only
-   with a measured break-even row count, compile time included.
-5. **Workload-driven layout.** Record which columns are filtered and grouped, and encode only
-   when the expected saving repays the build time.
+1. **Join.** Build the index in parallel and prefetch probes. Goal: at least level with DuckDB on
+   both thread settings (now 0.63 and 0.79).
+2. **Parallel sort.** Goal: level with DuckDB on 16 threads (now 0.59).
+3. **Cancellation.** The learner's time limit needs it, and so does a server.
+4. **Admission control.** 16 clients with 16 threads each halve the throughput.
+5. **Memory budget in bytes** instead of rows.
+6. **Joint choice of layout and kernel**, the original question. Compare it with choosing each
+   separately on one workload. Reject if the joint choice gains less than its search costs.
+7. **Standard benchmarks.** TPC-H and ClickBench need dates, decimals and more SQL.

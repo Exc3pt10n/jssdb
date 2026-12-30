@@ -1,21 +1,33 @@
 # JSSDB
 
-An experimental analytical query engine in Rust. The question behind it: how much
+An experimental analytical database in Rust. The question behind it: how much
 hardware work per query can be avoided by choosing data representation, algorithms,
 generated code and device together, without ever changing the answer?
 
-**Status: early prototype.** In-memory and read-only, with no SQL, JIT, GPU backend,
-persistence or learning yet. See [known limitations](docs/known-limitations.md).
+**Status: research prototype**, tested on one Windows machine. It is not ACID and not meant for
+data you cannot lose. See [known limitations](docs/known-limitations.md).
 
 ## What works
 
-- **JQIR**, a typed, versioned, validated query representation with text and binary
-  forms: scan, filter, project, aggregate, group, inner join, sort, limit.
-- A **reference interpreter** that serves as the correctness oracle.
-- A **vectorized backend**: AVX2 kernels with a portable fallback, parallel scans,
-  zone maps, dictionary-encoded text, dense-key tables, column pruning and bounded top-N.
-- **Layout-independent results**: `SUM(f64)` is correctly rounded, so row order,
-  batch size and thread count cannot change any result.
+- **SQL**: a [subset](docs/sql.md) with joins, grouping, `HAVING`, sorting and subqueries, from the command
+  line or a [local server](docs/server.md).
+- **Three backends with identical results**: vectorized with AVX2 and threads, a
+  [JIT](docs/jit.md) for scans with one aggregation, and an optional [GPU backend](docs/gpu.md) for the same.
+  A naive reference interpreter is the oracle they are tested against.
+- **[Automatic choice](docs/engine.md)** among them by a calibrated cost model that learns from measured
+  times, within a fixed exploration budget.
+- **Adaptive storage**: zone maps, dictionary-encoded text, and layout advice from the workload.
+- **[Persistence](docs/storage-design.md)**: durable appends through a log, checkpoints, crash recovery.
+- **JQIR**, a typed, versioned, validated plan format with text and binary forms.
+- **Exact float sums**: `SUM(f64)` is correctly rounded, so row order, threads, layout and device cannot
+  change any result.
+
+## How fast
+
+On 10M rows and 15 queries it was tuned on, JSSDB is faster than DuckDB 2.0.1 in 14 on one thread. On 16
+threads it is clearly ahead in 10, about level in 3, and behind in 2: a join and a full sort. DuckDB does far
+more than JSSDB. Read the [results](docs/performance-results.md) with their
+[biases](docs/benchmark-methodology.md#known-biases).
 
 ## Build and run
 
@@ -25,18 +37,28 @@ case set `CARGO_TARGET_DIR` to a short directory.
 
 ```
 cargo build --release
+cargo run --release --bin jssdb -- sql "SELECT count(*) FROM orders" --table orders=examples/orders.csv
+cargo run --release --bin jssdb -- import orders examples/orders.csv --data mydb
+cargo run --release --bin jssdb -- sql "SELECT count(*) FROM orders" --data mydb --time
 cargo run --release --bin jssdb -- run examples/revenue.jqir --table orders=examples/orders.csv --check
 ```
 
+`jssdb` without arguments lists all commands. `--backend auto` pays off only for repeated queries in
+one process, so mainly with `serve`; run `jssdb calibrate FILE` first and pass `--telemetry FILE`.
+
 `cargo test --workspace` runs every test. `JSSDB_SEED` and `JSSDB_CASES` steer the
-random-plan tests. Benchmarks: [methodology](docs/benchmark-methodology.md),
-[results](docs/performance-results.md).
+random-plan tests, and `JSSDB_DUCKDB=PATH` adds a comparison of SQL results with DuckDB.
 
 ## Documentation
 
 [Architecture](docs/architecture.md) ·
+[Engine](docs/engine.md) ·
+[SQL](docs/sql.md) ·
+[Server](docs/server.md) ·
 [JQIR specification](docs/jqir-specification.md) ·
 [Execution](docs/execution-engine.md) ·
+[JIT](docs/jit.md) ·
+[GPU](docs/gpu.md) ·
 [Storage](docs/storage-design.md) ·
 [Optimizer](docs/optimizer-design.md) ·
 [Hardware](docs/hardware-backends.md) ·

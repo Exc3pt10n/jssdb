@@ -169,6 +169,9 @@ fn split_sum_body(xs: &[f64]) -> Option<[f64; 2]> {
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
+    // The suggested `as_chunks` makes `sum_i64` 40% slower with Rust 1.101; see
+    // docs/decisions.md.
+    #![allow(clippy::chunks_exact_to_as_chunks)]
     use super::*;
     use std::arch::x86_64::*;
 
@@ -187,7 +190,7 @@ mod avx2 {
             let tail = chunks.remainder();
             for c in chunks {
                 let mut word = 0u64;
-                for (j, q) in c.as_chunks::<4>().0.iter().enumerate() {
+                for (j, q) in c.chunks_exact(4).enumerate() {
                     // SAFETY: `q` has exactly four 8-byte elements.
                     let v = unsafe { $load(q.as_ptr()) };
                     word |= ($lanes(v) as u32 as u64) << (j * 4);
@@ -269,7 +272,7 @@ mod avx2 {
                 continue;
             }
             selected += u64::from(m.count_ones());
-            for (j, q) in c.as_chunks::<4>().0.iter().enumerate() {
+            for (j, q) in c.chunks_exact(4).enumerate() {
                 // SAFETY: `q` has exactly four elements.
                 let v = unsafe { load_i64(q.as_ptr()) };
                 let nibble = _mm256_set1_epi64x((m >> (j * 4)) as i64);

@@ -1,7 +1,7 @@
 //! Reproducible benchmark: JSSDB backends against each other and DuckDB.
 //! Method: docs/benchmark-methodology.md.
 //!
-//! jssdb-bench [--engine TELEMETRY] [--clients N,N] [--plain] [--only NAME,NAME] [--rows N] [--reps N] [--threads N] [--batch N] [--cluster COLUMN] [--duckdb EXE] [--data DIR] [--out FILE]
+//! jssdb-bench [--engine TELEMETRY] [--clients N,N] [--plain] [--only NAME,NAME] [--rows N] [--reps N] [--threads N] [--batch N] [--cluster COLUMN] [--duckdb EXE] [--data DIR] [--out FILE] [--against FILE [--tolerance PERCENT]]
 #![forbid(unsafe_code)]
 
 use jssdb_execution::{BATCH, Backend, Limits, QueryResult, VectorOptions, execute};
@@ -438,6 +438,29 @@ fn json(s: &Stats) -> String {
     )
 }
 
+/// Queries whose median and minimum both exceed those of an earlier `--out` file by
+/// more than `tolerance` percent. Noise rarely raises the minimum.
+fn regressions(ours: &[(&str, Stats)], earlier: &str, tolerance: f64) -> std::result::Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    let mut compared = 0;
+    for (name, now) in ours {
+        let Some((_, rest)) = earlier.split_once(&format!("\"query\":\"{name}\",\"jssdb_ms\":{{")) else { continue };
+        let field = |f: &str| -> Option<f64> {
+            rest.split_once(&format!("\"{f}\":"))?.1.split([',', '}']).next()?.parse().ok()
+        };
+        let (Some(median), Some(min)) = (field("median"), field("min")) else {
+            return Err(format!("no earlier times for {name}"));
+        };
+        compared += 1;
+        let limit = 1.0 + tolerance / 100.0;
+        // Times are stored in steps of 0.0001 ms.
+        if now.median > median * limit + 1e-3 && now.min > min * limit + 1e-3 {
+            found.push(format!("{name}: median {median:.3} -> {:.3} ms, minimum {min:.3} -> {:.3} ms", now.median, now.min));
+        }
+    }
+    if compared == 0 { Err("the earlier file has none of these queries".into()) } else { Ok(found) }
+}
+
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opt = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
@@ -518,6 +541,23 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         lines.push(line + "}");
     }
 
+    let mut slower = None;
+    if let Some(file) = opt("--against") {
+        let earlier = std::fs::read_to_string(&file)?;
+        let setup = format!("\"rows\":{rows},");
+        let same_threads = format!("\"threads\":{threads},");
+        if !earlier.contains(&setup) || !earlier.contains(&same_threads) {
+            return Err(format!("{file} was measured with other rows or threads").into());
+        }
+        let now: Vec<_> = qs.iter().zip(&ours).map(|(q, (samples, _))| (q.name, stats(samples))).collect();
+        let found = regressions(&now, &earlier, num("--tolerance", 25)? as f64)?;
+        if found.is_empty() {
+            println!("no regression against {file}");
+        } else {
+            slower = Some(format!("slower than {file}:\n  {}", found.join("\n  ")));
+        }
+    }
+
     // The interpreter is far too slow for the full size.
     // Its join is quadratic, so this size is what bounds the harness run time.
     let small_rows = rows.min(50_000);
@@ -565,5 +605,21 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         );
         std::fs::write(out, body)?;
     }
-    Ok(())
+    slower.map_or(Ok(()), |s| Err(s.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regressions_need_a_higher_median_and_minimum() {
+        let of = |median, min| Stats { median, min, p95: 9.0, max: 9.0, first: 9.0 };
+        let earlier = format!("{{\"query\":\"a\",\"jssdb_ms\":{}}}\n{{\"query\":\"b\",\"jssdb_ms\":{}}}", json(&of(2.0, 1.0)), json(&of(4.0, 3.0)));
+        let names = |ours: &[(&str, Stats)]| regressions(ours, &earlier, 15.0).map(|r| r.len());
+        assert_eq!(names(&[("a", of(2.2, 1.1)), ("b", of(4.0, 3.0))]), Ok(0));
+        assert_eq!(names(&[("a", of(2.9, 1.0)), ("b", of(4.1, 9.0))]), Ok(0), "one of the two is noise");
+        assert_eq!(names(&[("a", of(2.9, 1.4)), ("new", of(9.0, 9.0))]), Ok(1));
+        assert!(names(&[("new", of(9.0, 9.0))]).is_err());
+    }
 }

@@ -2,8 +2,21 @@
 
 `--plain` switches dictionary encoding off and `--only` selects queries.
 
-`benchmarks/run.ps1` runs two configurations, one after the other: one thread pinned to a
-performance core, then all threads unpinned. Do not run anything else meanwhile.
+`benchmarks/run.ps1` runs three configurations, one after the other: one thread pinned to a
+performance core, 16 threads confined to the 8 performance cores, and concurrent clients there.
+Do not run anything else meanwhile. Both engines get the same cores. Unpinned runs are not
+used, because Windows sometimes keeps all threads on efficiency cores, which made JSSDB
+2.3 times slower from one run to the next. Results before `final-*` were not confined.
+
+**Regressions.** `--against FILE` compares with an earlier `--out` file of the same size and thread
+count, and fails if the median and the minimum of a query are both 25% higher (`--tolerance`).
+It found a deliberately restored slowdown in 2 of 2 runs, but also raised one false alarm in 6 runs
+of an unchanged program. So repeat an alarm, best by alternating old and new program, before
+believing it. The check is not part of `cargo test`, since it needs a quiet machine.
+
+**Other modes**: `--clients 1,4` measures concurrent clients and row budgets, `--engine TELEMETRY`
+the automatic choice of backend, `--cluster COLUMN` a sorted table. The JIT, GPU, persistence and
+estimate measurements are `measure` and `estimate_quality` examples in their crates.
 
 - **Data**: generated deterministically. `t` has 10M rows and `d` 1M. DuckDB loads the same
   data from CSV into an in-memory database.
@@ -11,6 +24,8 @@ performance core, then all threads unpinned. Do not run anything else meanwhile.
   and execution. DuckDB reports `query.total_time` from its JSON profiler.
 - **Repetitions**: one first run, reported separately, then 20 measured runs. Median, p95,
   minimum and maximum are stored as JSON in `benchmarks/results`.
+- **Sorting**: for `sort_1pct`, DuckDB is timed while it stores the sorted rows in a temporary
+  table, since printing 100,000 rows would dominate.
 - **Checks**: integers and text must equal DuckDB's exactly, and floats within 1e-9
   relative. A mismatch aborts the run.
 
@@ -25,5 +40,6 @@ performance core, then all threads unpinned. Do not run anything else meanwhile.
 - The queries were written for this project and are few. This is not TPC-H or ClickBench.
 - JSSDB was tuned on these queries. DuckDB ran with default settings.
 - The Windows power plan was "Balanced". Clock speed was not fixed.
-- Memory use, energy, cache misses and concurrent queries are not measured. PostgreSQL
+- Memory use, energy and cache misses are not measured, and concurrent clients were not
+  compared with DuckDB. PostgreSQL
   was not installed and not compared.

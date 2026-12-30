@@ -17,6 +17,11 @@ count, NUMA layout and memory bandwidth are not detected.
 **CPU backends**: AVX2 or portable, chosen at runtime. Other architectures use the
 portable code, but only x86-64 has been compiled and tested.
 
-**GPU**: detected through `vulkaninfo`, never used. Vulkan Compute is the leading
-candidate, because a working driver is present while no HIP or ROCm tools were found. No
-shader compiler is installed.
+**JIT**: [Cranelift](jit.md), run only on x86-64 Windows so far.
+
+**GPU**: [optional](gpu.md), Vulkan compute through `wgpu`, which brings its own shader compiler.
+Without a suitable device everything runs on the CPU.
+
+**Thread placement**: threads are not pinned. Windows sometimes kept all of them on efficiency
+cores, which made a run 2.3 times slower. The machine has one socket, so NUMA placement could
+not be tested and is not implemented.

@@ -19,14 +19,17 @@ marked † are background knowledge that was not checked against a source for th
 | [DuckDB](https://duckdb.org/docs/current/internals/overview) | Push-based vectorized execution that keeps vectors compressed | Main comparison |
 | [HeavyDB](https://github.com/heavyai/heavydb) | LLVM code for CPU and NVIDIA GPUs | Does not cover the AMD GPU here |
 | [PostgreSQL](https://arxiv.org/pdf/2311.04692) | JIT for expressions since version 11 | |
+| [Rump, Ogita, Oishi 2008](https://www.tuhh.de/ti3/paper/rump/RuOgOi07I.pdf) | Splits floating-point numbers so that the high parts add up without error | Fast path of the exact sum |
 | MonetDB, ClickHouse, DataFusion, SAP HANA † | Full-column operators; vectorized with optional JIT; Arrow-based and modular; dictionary-encoded columns with a write-optimized delta | Not researched further yet |
 
 ## What could be new
 
-**Nothing implemented so far is novel.** Vectorization, zone maps, dense key tables and
-[superaccumulators](https://arxiv.org/abs/1505.05571) are all established. Each ingredient
+**Nothing implemented so far is novel.** Vectorization, zone maps, dense key tables,
+[superaccumulators](https://arxiv.org/abs/1505.05571), error-free splitting, fused kernels, GPU scans
+and learning on top of a cost model are all established. Each ingredient
 of the goal exists too, including joint layout and code optimization.
 
-A gap may remain in deciding online, with a budget and rollback, when a *layout and kernel
+The engine now decides online about backends, with a budget and rollback, and advises on layouts.
+It does not yet decide about pairs of layout and kernel. A gap may remain in deciding online, with a budget and rollback, when a *layout and kernel
 pair* is worth building, counting build, compile and transfer costs together. The search
 behind this page was short and does not show that nobody has done it.

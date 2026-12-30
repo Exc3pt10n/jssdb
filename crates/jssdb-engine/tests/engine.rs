@@ -82,29 +82,37 @@ fn agree(a: &Result<QueryResult, Error>, b: &Result<QueryResult, Error>) -> bool
 fn every_backend_and_every_choice_match_the_reference() {
     let (e, db) = (engine(), db(3000));
     let mut supported: BTreeMap<BackendKind, usize> = BTreeMap::new();
-    let mut used = std::collections::BTreeSet::new();
     for sql in SQL {
         let p = plan(sql, &db);
         let want = execute(&p, &db, Backend::Reference, Limits::default());
+        let mut open = std::collections::BTreeSet::new();
         for kind in KINDS {
             match e.execute_on(kind, &p, &db) {
                 Ok(None) => continue,
                 got => assert!(agree(&got.map(|r| r.unwrap().0), &want), "{kind:?}: {sql}"),
             }
             *supported.entry(kind).or_default() += 1;
+            open.insert(kind);
         }
-        for _ in 0..80 {
+        // An alternative is tried once the query has cost as much as compiling is
+        // thought to, so the number of runs needed depends on the machine's speed.
+        // Failing queries are never timed and stay with one backend.
+        let runs = if want.is_ok() { 50_000 } else { 80 };
+        for run in 0..runs {
+            if run >= 80 && open.is_empty() {
+                break;
+            }
             let got = e.execute(&p, &db).map(|(r, trace)| {
-                used.insert(trace.backend);
+                open.remove(&trace.backend.kind());
                 r
             });
             assert!(agree(&got, &want), "{sql}");
         }
+        assert!(want.is_err() || open.is_empty(), "never tried {open:?}: {sql}");
     }
-    println!("supported: {supported:?}, chosen: {used:?}");
+    println!("supported: {supported:?}");
     assert_eq!(supported[&BackendKind::Vectorized], SQL.len());
     assert!(supported[&BackendKind::Jit] >= 8, "operators above the aggregate must not rule the JIT out");
-    assert!(used.len() > 1, "alternatives are tried");
 }
 
 #[test]

@@ -1,0 +1,9 @@
+create table                            29.953 ms
+append, median                           2.088 ms
+append, 99th percentile                  3.501 ms
+log                                     589000 bytes
+open with log                           42.816 ms
+checkpoint                              34.517 ms
+open after checkpoint                   29.566 ms
+checkpoint                               0.000 ms
+1020000 rows in <temporary directory>; delete it when done

@@ -1,126 +1,96 @@
-GPU: DeviceInfo { name: "AMD Radeon RX 7900 XTX", driver: "AMD proprietary driver 26.12.1 (LLPC)", kind: "discrete" }, opened in 97ms
+GPU: DeviceInfo { name: "AMD Radeon RX 7900 XTX", driver: "AMD proprietary driver 26.12.1 (LLPC)", kind: "discrete" }, opened in 78ms
 CPU: VectorOptions { batch: 2048, threads: 24, simd: Avx2 }
 
     milliseconds      total |   prepare  transfer  dispatch    kernel  readback
 100000 rows, sum_int
-    cpu               0.053 | 100 runs
-    first run spent 15.138 compiling
-    gpu cold          0.369 |     0.006     0.146     0.203     0.072     0.003 |     0 MB sent, 100 runs
-    gpu resident      0.217 |     0.005     0.000     0.202     0.072     0.003 |     0 MB sent, 100 runs
+    cpu               0.041 | 100 runs
+    first run spent 0.737 compiling
+    gpu cold          0.372 |     0.006     0.149     0.205     0.072     0.003 |     0 MB sent, 100 runs
+    gpu resident      0.216 |     0.005     0.000     0.201     0.072     0.003 |     0 MB sent, 100 runs
 100000 rows, filter_1pct_sum
     cpu               0.064 | 100 runs
-    first run spent 16.264 compiling
-    gpu cold          0.557 |     0.008     0.260     0.274     0.114     0.003 |     1 MB sent, 100 runs
-    gpu resident      0.273 |     0.005     0.000     0.256     0.114     0.003 |     0 MB sent, 100 runs
+    first run spent 0.501 compiling
+    gpu cold          0.522 |     0.008     0.237     0.264     0.113     0.003 |     1 MB sent, 100 runs
+    gpu resident      0.279 |     0.005     0.000     0.261     0.113     0.003 |     0 MB sent, 100 runs
 100000 rows, filter_50pct_sum
-    cpu               0.067 | 100 runs
+    cpu               0.060 | 100 runs
     first run spent 0.001 compiling
-    gpu cold          0.551 |     0.008     0.236     0.295     0.148     0.003 |     1 MB sent, 100 runs
-    gpu resident      0.314 |     0.005     0.000     0.295     0.148     0.003 |     0 MB sent, 100 runs
+    gpu cold          0.552 |     0.008     0.237     0.296     0.147     0.003 |     1 MB sent, 100 runs
+    gpu resident      0.312 |     0.005     0.000     0.294     0.148     0.003 |     0 MB sent, 100 runs
 100000 rows, count_4_predicates
-    cpu               0.108 | 100 runs
-    first run spent 13.363 compiling
-    gpu cold          0.671 |     0.009     0.317     0.328     0.177     0.003 |     2 MB sent, 100 runs
-    gpu resident      0.347 |     0.005     0.000     0.326     0.177     0.003 |     0 MB sent, 100 runs
+    cpu               0.070 | 100 runs
+    first run spent 0.483 compiling
+    gpu cold          0.672 |     0.009     0.317     0.328     0.177     0.003 |     2 MB sent, 100 runs
+    gpu resident      0.354 |     0.005     0.000     0.335     0.176     0.003 |     0 MB sent, 100 runs
 100000 rows, sum_float_exact
-    cpu               0.114 | 100 runs
-    first run spent 15.800 compiling
-    gpu cold          0.626 |     0.007     0.165     0.443     0.283     0.004 |     0 MB sent, 100 runs
-    gpu resident      0.463 |     0.005     0.000     0.447     0.283     0.004 |     0 MB sent, 100 runs
+    cpu               0.065 | 100 runs
+    first run spent 0.389 compiling
+    gpu cold          0.628 |     0.006     0.167     0.443     0.283     0.005 |     0 MB sent, 100 runs
+    gpu resident      0.460 |     0.005     0.000     0.445     0.283     0.004 |     0 MB sent, 100 runs
 100000 rows, group_100_sum
-    cpu               0.245 | 100 runs
-    first run spent 13.287 compiling
-    gpu cold          0.539 |     0.008     0.239     0.273     0.124     0.007 |     1 MB sent, 100 runs
-    gpu resident      0.290 |     0.005     0.000     0.270     0.123     0.007 |     0 MB sent, 100 runs
+    cpu               0.241 | 100 runs
+    first run spent 0.462 compiling
+    gpu cold          0.559 |     0.008     0.241     0.286     0.123     0.008 |     1 MB sent, 100 runs
+    gpu resident      0.293 |     0.005     0.000     0.272     0.123     0.007 |     0 MB sent, 100 runs
 1000000 rows, sum_int
-    cpu               0.516 | 100 runs
+    cpu               0.267 | 100 runs
     first run spent 0.001 compiling
-    gpu cold          1.237 |     0.007     0.991     0.217     0.074     0.003 |     8 MB sent, 100 runs
-    gpu resident      0.223 |     0.005     0.000     0.208     0.074     0.003 |     0 MB sent, 100 runs
+    gpu cold          1.214 |     0.006     0.987     0.210     0.074     0.003 |     8 MB sent, 100 runs
+    gpu resident      0.219 |     0.005     0.000     0.203     0.074     0.003 |     0 MB sent, 100 runs
 1000000 rows, filter_1pct_sum
-    cpu               0.534 | 100 runs
+    cpu               0.365 | 100 runs
     first run spent 0.001 compiling
-    gpu cold          2.105 |     0.011     1.795     0.281     0.119     0.004 |    16 MB sent, 100 runs
-    gpu resident      0.286 |     0.005     0.000     0.268     0.119     0.003 |     0 MB sent, 100 runs
+    gpu cold          2.127 |     0.011     1.808     0.281     0.118     0.003 |    16 MB sent, 100 runs
+    gpu resident      0.274 |     0.005     0.000     0.257     0.118     0.003 |     0 MB sent, 100 runs
 1000000 rows, filter_50pct_sum
-    cpu               0.554 | 100 runs
+    cpu               0.387 | 100 runs
     first run spent 0.001 compiling
-    gpu cold          2.167 |     0.011     1.799     0.321     0.152     0.004 |    16 MB sent, 100 runs
-    gpu resident      0.331 |     0.005     0.000     0.313     0.152     0.003 |     0 MB sent, 100 runs
+    gpu cold          2.156 |     0.010     1.802     0.315     0.152     0.003 |    16 MB sent, 100 runs
+    gpu resident      0.308 |     0.005     0.000     0.291     0.152     0.003 |     0 MB sent, 100 runs
 1000000 rows, count_4_predicates
-    cpu               0.581 | 100 runs
+    cpu               0.512 | 100 runs
     first run spent 0.001 compiling
-    gpu cold          3.043 |     0.015     2.620     0.357     0.180     0.004 |    24 MB sent, 96 runs
-    gpu resident      0.351 |     0.005     0.000     0.331     0.180     0.003 |     0 MB sent, 100 runs
+    gpu cold          3.003 |     0.014     2.621     0.351     0.180     0.004 |    24 MB sent, 97 runs
+    gpu resident      0.352 |     0.005     0.000     0.331     0.180     0.003 |     0 MB sent, 100 runs
 1000000 rows, sum_float_exact
-    cpu               0.783 | 100 runs
+    cpu               0.356 | 100 runs
     first run spent 0.001 compiling
-    gpu cold          1.455 |     0.007     0.988     0.440     0.285     0.005 |     8 MB sent, 100 runs
-    gpu resident      0.463 |     0.005     0.000     0.447     0.285     0.004 |     0 MB sent, 100 runs
+    gpu cold          1.450 |     0.007     0.989     0.439     0.284     0.005 |     8 MB sent, 100 runs
+    gpu resident      0.462 |     0.005     0.000     0.446     0.284     0.004 |     0 MB sent, 100 runs
 1000000 rows, group_100_sum
-    cpu               0.777 | 100 runs
+    cpu               0.808 | 100 runs
     first run spent 0.001 compiling
-    gpu cold          2.144 |     0.011     1.804     0.293     0.125     0.008 |    16 MB sent, 100 runs
-    gpu resident      0.300 |     0.005     0.000     0.277     0.125     0.007 |     0 MB sent, 100 runs
+    gpu cold          2.209 |     0.010     1.816     0.291     0.125     0.009 |    16 MB sent, 100 runs
+    gpu resident      0.295 |     0.005     0.000     0.274     0.125     0.007 |     0 MB sent, 100 runs
 10000000 rows, sum_int
-    cpu               1.393 | 100 runs
+    cpu               1.216 | 100 runs
     first run spent 0.001 compiling
-    gpu cold          8.394 |     0.008     8.056     0.308     0.131     0.004 |    80 MB sent, 36 runs
-    gpu resident      0.236 |     0.005     0.000     0.220     0.077     0.003 |     0 MB sent, 100 runs
+    gpu cold          8.517 |     0.008     8.147     0.317     0.132     0.004 |    80 MB sent, 36 runs
+    gpu resident      0.234 |     0.005     0.000     0.218     0.077     0.003 |     0 MB sent, 100 runs
 10000000 rows, filter_1pct_sum
-    cpu               2.089 | 100 runs
+    cpu               2.015 | 100 runs
     first run spent 0.001 compiling
-    gpu cold         22.725 |     6.147    16.082     0.463     0.270     0.004 |   160 MB sent, 12 runs
-    gpu resident      0.285 |     0.005     0.000     0.267     0.129     0.003 |     0 MB sent, 100 runs
+    gpu cold         22.977 |     6.194    16.303     0.463     0.270     0.005 |   160 MB sent, 12 runs
+    gpu resident      0.308 |     0.005     0.000     0.291     0.152     0.003 |     0 MB sent, 100 runs
 10000000 rows, filter_50pct_sum
-    cpu               2.320 | 100 runs
+    cpu               2.205 | 100 runs
     first run spent 0.001 compiling
-    gpu cold         22.778 |     6.088    16.191     0.465     0.268     0.004 |   160 MB sent, 12 runs
-    gpu resident      0.358 |     0.005     0.000     0.340     0.201     0.003 |     0 MB sent, 100 runs
+    gpu cold         22.910 |     6.226    16.191     0.469     0.267     0.005 |   160 MB sent, 12 runs
+    gpu resident      0.356 |     0.005     0.000     0.339     0.201     0.003 |     0 MB sent, 100 runs
 10000000 rows, count_4_predicates
-    cpu               3.399 | 87 runs
+    cpu               3.177 | 93 runs
     first run spent 0.001 compiling
-    gpu cold         30.037 |     6.128    23.309     0.565     0.377     0.005 |   240 MB sent, 9 runs
-    gpu resident      0.435 |     0.005     0.000     0.416     0.275     0.003 |     0 MB sent, 100 runs
+    gpu cold         30.027 |     6.210    23.267     0.564     0.378     0.005 |   240 MB sent, 9 runs
+    gpu resident      0.431 |     0.005     0.000     0.412     0.273     0.003 |     0 MB sent, 100 runs
 10000000 rows, sum_float_exact
-    cpu               2.119 | 100 runs
+    cpu               1.367 | 100 runs
     first run spent 0.001 compiling
-    gpu cold          8.988 |     0.008     8.191     0.759     0.570     0.006 |    80 MB sent, 33 runs
-    gpu resident      0.734 |     0.006     0.000     0.717     0.569     0.004 |     0 MB sent, 100 runs
+    gpu cold          8.868 |     0.008     8.071     0.755     0.569     0.007 |    80 MB sent, 34 runs
+    gpu resident      0.728 |     0.005     0.000     0.712     0.568     0.005 |     0 MB sent, 100 runs
 10000000 rows, group_100_sum
-    cpu               3.431 | 85 runs
+    cpu               4.536 | 66 runs
     first run spent 0.001 compiling
-    gpu cold         22.693 |     6.095    16.036     0.548     0.364     0.011 |   160 MB sent, 12 runs
+    gpu cold         22.755 |     6.245    15.971     0.441     0.251     0.012 |   160 MB sent, 12 runs
     gpu resident      0.339 |     0.005     0.000     0.319     0.179     0.007 |     0 MB sent, 100 runs
-50000000 rows, sum_int
-    cpu               5.476 | 54 runs
-    first run spent 0.001 compiling
-    gpu cold         54.115 |    13.072    40.367     0.649     0.928     0.005 |   400 MB sent, 5 runs
-    gpu resident      0.738 |     0.006     0.000     0.721     0.470     0.003 |     0 MB sent, 100 runs
-50000000 rows, filter_1pct_sum
-    cpu               8.992 | 33 runs
-    first run spent 0.001 compiling
-    gpu cold         98.660 |    20.311    77.607     0.626     0.849     0.004 |   800 MB sent, 5 runs
-    gpu resident      0.809 |     0.005     0.000     0.791     0.549     0.003 |     0 MB sent, 100 runs
-50000000 rows, filter_50pct_sum
-    cpu              10.338 | 29 runs
-    first run spent 0.001 compiling
-    gpu cold         98.684 |    20.097    77.772     0.738     1.206     0.004 |   800 MB sent, 5 runs
-    gpu resident      1.209 |     0.009     0.000     1.179     0.900     0.003 |     0 MB sent, 100 runs
-50000000 rows, count_4_predicates
-    cpu              15.236 | 20 runs
-    first run spent 0.001 compiling
-    gpu cold        144.255 |    27.007   116.486     0.886     1.648     0.004 |  1200 MB sent, 5 runs
-    gpu resident      1.708 |     0.011     0.000     1.668     1.332     0.003 |     0 MB sent, 100 runs
-50000000 rows, sum_float_exact
-    cpu               7.031 | 41 runs
-    first run spent 0.001 compiling
-    gpu cold         54.222 |    13.295    39.773     1.243     2.566     0.007 |   400 MB sent, 5 runs
-    gpu resident      2.317 |     0.015     0.000     2.273     1.840     0.007 |     0 MB sent, 100 runs
-50000000 rows, group_100_sum
-    cpu              14.438 | 21 runs
-    first run spent 0.001 compiling
-    gpu cold         99.297 |    20.449    77.573     0.750     1.191     0.012 |   800 MB sent, 5 runs
-    gpu resident      1.187 |     0.008     0.000     1.157     0.894     0.008 |     0 MB sent, 100 runs
 
-measured in 13s
+measured in 6s
