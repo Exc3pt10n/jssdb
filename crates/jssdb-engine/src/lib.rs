@@ -159,13 +159,16 @@ impl Engine {
         report
     }
 
-    /// Use telemetry from an earlier run, and calibrate with it.
-    pub fn load_telemetry(&self, bytes: &[u8]) -> Result<CalibrationReport> {
-        self.adaptive().log = TelemetryLog::load(bytes, self.options.telemetry_records)?.0;
-        Ok(self.calibrate())
+    /// Use telemetry from an earlier run, and calibrate with it. `None`, and nothing
+    /// changes, if it is from another machine, GPU driver or build of the engine.
+    pub fn load_telemetry(&self, bytes: &[u8]) -> Result<Option<CalibrationReport>> {
+        let loaded = TelemetryLog::load(bytes, self.options.telemetry_records, &self.environment)?;
+        let Some((log, _)) = loaded else { return Ok(None) };
+        self.adaptive().log = log;
+        Ok(Some(self.calibrate()))
     }
     pub fn save_telemetry(&self) -> String {
-        self.adaptive().log.save()
+        self.adaptive().log.save(&self.environment)
     }
 
     /// Layout changes that would repay their cost for the queries seen so far.

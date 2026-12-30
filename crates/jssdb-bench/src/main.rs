@@ -236,7 +236,9 @@ fn engine_report(db: &mut Database, qs: &[Query], telemetry: &str, threads: usiz
     let options = EngineOptions { threads, ..Default::default() };
     let new = |db: &Database| -> std::result::Result<Engine, Box<dyn std::error::Error>> {
         let e = Engine::new(options);
-        if e.load_telemetry(&std::fs::read(telemetry)?)?.model.is_none() {
+        let report = e.load_telemetry(&std::fs::read(telemetry)?)?;
+        let report = report.ok_or("the telemetry is from another machine or build; run 'jssdb calibrate' again")?;
+        if report.model.is_none() {
             return Err("the telemetry gives no usable cost model".into());
         }
         e.refresh(db);

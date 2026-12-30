@@ -204,6 +204,28 @@ fn the_server_answers_and_stops() {
 }
 
 #[test]
+fn a_calibration_from_elsewhere_is_not_used() {
+    let file = fresh("calibration").join("c.txt");
+    let path = file.to_str().unwrap();
+    jssdb(&["calibrate", path, "--rows", "2000"]).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let run = |backend: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_jssdb"))
+            .args(["sql", "SELECT count(*) n FROM orders", "--table", ORDERS, "--backend", backend, "--telemetry", path])
+            .output().unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (ok, message) = run("auto");
+    assert!(ok && !message.contains("another machine"), "{message}");
+    std::fs::write(&file, text.replacen("build ", "build 0", 1)).unwrap();
+    let (ok, message) = run("auto");
+    assert!(ok && message.contains("another machine"), "{message}");
+    assert_eq!(run("jit"), (true, String::new()));
+    std::fs::write(&file, "k:i64\n1\n").unwrap();
+    assert!(!run("auto").0);
+}
+
+#[test]
 fn what_auto_learned_is_kept_in_a_file() {
     let dir = fresh("learned");
     let file = dir.join("learned.txt");

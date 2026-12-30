@@ -201,10 +201,16 @@ impl Options {
         let mut e = EngineOptions { gpu, limits: self.limits(), ..EngineOptions::default() };
         e.threads = self.threads.unwrap_or(e.threads);
         let engine = Engine::new(e);
-        if let Some(f) = &self.telemetry {
-            let report = engine.load_telemetry(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?;
-            if report.model.is_none() {
-                eprintln!("{f}: not enough or unsuitable measurements, using default costs");
+        // Costs matter only if there is a choice.
+        if let Some(f) = self.telemetry.as_ref().filter(|_| self.backend.as_deref() == Some("auto")) {
+            let bytes = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
+            match engine.load_telemetry(&bytes).map_err(|e| format!("{f}: {e}"))? {
+                None => eprintln!("{f}: measured on another machine or by another build, using default costs; \
+                    run 'jssdb calibrate' again"),
+                Some(r) if r.model.is_none() => {
+                    eprintln!("{f}: not enough or unsuitable measurements, using default costs");
+                }
+                Some(_) => {}
             }
         }
         engine.refresh(db);

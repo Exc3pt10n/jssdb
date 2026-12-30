@@ -100,7 +100,8 @@ The fingerprint ignores output names, literal values and the order of commutativ
 includes rough estimated sizes and dictionary encoding. So queries that differ in constants
 share what was learned unless their sizes differ a lot. A collision can only cost time.
 
-The text form has a header and one line per record. When loading, every field is range-checked
+The text form has a header, a line that names the environment, and one line per record. In another
+environment it is not used, because its times say nothing there. When loading, every field is range-checked
 and bad lines are skipped and counted. The file size is for the caller to limit.
 
 ## Learning

@@ -34,7 +34,8 @@
 **Adaptivity**
 - What was learned is [kept](engine.md#keeping-what-was-learned) only on request, and every change to the
   engine's source discards it. Processes that share the file overwrite each other's findings.
-- Calibration does not always succeed and is not tied to the machine it was made on.
+- Calibration does not always succeed, and has to be repeated after every change to the engine's source.
+  It does not notice when it was made with another number of threads.
 - The automatic choice gains 9% on the repeated test workload, far less than an ideal choice
   would, and loses on queries that take microseconds.
 - Layout advice is not applied automatically, and its cost figures are not calibrated.
