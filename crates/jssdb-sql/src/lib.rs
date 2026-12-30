@@ -1,0 +1,107 @@
+//! A limited SQL SELECT frontend. It translates text into a JQIR plan, which must
+//! still pass `jssdb_jqir::validate`. The supported subset is in `docs/sql.md`.
+#![forbid(unsafe_code)]
+
+mod compile;
+mod lexer;
+mod parser;
+
+use jssdb_jqir::{Catalog, Plan};
+use jssdb_types::{Schema, Value};
+use std::fmt;
+
+/// Longest accepted query text.
+pub const MAX_SQL_BYTES: usize = 1 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    Syntax,
+    /// Possibly valid SQL that this frontend does not implement.
+    Unsupported,
+    /// Unknown or ambiguous names, type errors, misplaced aggregates.
+    Semantic,
+    TooLarge,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqlError {
+    pub kind: ErrorKind,
+    pub message: String,
+    /// Byte offset into the query, always on a character boundary.
+    pub offset: usize,
+    /// One-based; the column counts characters.
+    pub line: usize,
+    pub column: usize,
+}
+
+impl SqlError {
+    fn new(sql: &str, offset: usize, kind: ErrorKind, message: String) -> Self {
+        let before = &sql[..offset];
+        let start = before.rfind('\n').map_or(0, |i| i + 1);
+        SqlError {
+            kind,
+            message,
+            offset,
+            line: before.matches('\n').count() + 1,
+            column: before[start..].chars().count() + 1,
+        }
+    }
+}
+
+impl fmt::Display for SqlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            ErrorKind::Syntax => "syntax error",
+            ErrorKind::Unsupported => "unsupported",
+            ErrorKind::Semantic => "error",
+            ErrorKind::TooLarge => "query too large",
+        };
+        write!(f, "{kind} at line {}, column {}: {}", self.line, self.column, self.message)
+    }
+}
+impl std::error::Error for SqlError {}
+
+/// A compiled query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Query {
+    pub plan: Plan,
+    /// Number of trailing output columns that exist only because ORDER BY uses
+    /// them. A projection above the sort would lose the order, so the caller
+    /// removes them from the result with `strip_hidden`.
+    pub hidden: usize,
+}
+
+impl Query {
+    pub fn strip_hidden(&self, schema: &mut Schema, rows: &mut [Vec<Value>]) {
+        let keep = schema.fields.len() - self.hidden;
+        schema.fields.truncate(keep);
+        rows.iter_mut().for_each(|r| r.truncate(keep));
+    }
+}
+
+/// Translate one SELECT statement. Names are resolved against `catalog`.
+pub fn compile(sql: &str, catalog: &dyn Catalog) -> Result<Query, SqlError> {
+    let fail = |(offset, kind, message)| SqlError::new(sql, offset, kind, message);
+    if sql.len() > MAX_SQL_BYTES {
+        return Err(fail((0, ErrorKind::TooLarge, format!("more than {MAX_SQL_BYTES} bytes"))));
+    }
+    let select = lexer::lex(sql).and_then(|t| parser::parse(sql, t)).map_err(fail)?;
+    compile::compile(&select, catalog).map_err(fail)
+}
+
+/// Offset, kind and message; `compile` adds line and column.
+type Failure = (usize, ErrorKind, String);
+type Res<T> = Result<T, Failure>;
+
+fn syntax<T>(at: usize, m: impl Into<String>) -> Res<T> {
+    Err((at, ErrorKind::Syntax, m.into()))
+}
+fn unsupported<T>(at: usize, m: impl Into<String>) -> Res<T> {
+    Err((at, ErrorKind::Unsupported, m.into()))
+}
+fn semantic<T>(at: usize, m: impl Into<String>) -> Res<T> {
+    Err((at, ErrorKind::Semantic, m.into()))
+}
+fn too_large<T>(at: usize, m: impl Into<String>) -> Res<T> {
+    Err((at, ErrorKind::TooLarge, m.into()))
+}
