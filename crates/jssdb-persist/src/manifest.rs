@@ -181,6 +181,12 @@ impl Entry {
 }
 
 impl Manifest {
+    /// An id for a new file.
+    pub fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id - 1
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut b = MAGIC.to_vec();
         b.extend(VERSION.to_le_bytes());

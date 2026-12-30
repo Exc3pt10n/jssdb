@@ -33,7 +33,7 @@ fn changes_are_visible_to_all_and_stay() {
     assert_error(&a.sql("INSERT INTO t (k, v) VALUES (7, 1), (8, NULL)"), "execution storage error: NULL in non-nullable column 'v'");
     assert_error(&a.sql("UPDATE t SET v = 1 / (k - 16)"), "execution integer division by zero");
     assert_error(&a.sql("DELETE FROM nope"), "sql error");
-    assert_error(&a.sql("DROP TABLE t"), "sql");
+    assert_error(&a.sql("DROP TABLE nope"), "sql");
     assert_eq!(b.sql(ALL)[1..], want);
     s.shutdown();
     let s = start(&disk, Options::default());
@@ -45,7 +45,7 @@ fn a_server_without_writes_refuses_them() {
     let db = Arc::new(disk().store().database().clone());
     let s = serve(TcpListener::bind("127.0.0.1:0").unwrap(), db, Options::default()).unwrap();
     let mut c = Client::new(&s);
-    for q in ["DELETE FROM t", "UPDATE t SET v = 0", "INSERT INTO t VALUES (5, 5, NULL)"] {
+    for q in ["DELETE FROM t", "UPDATE t SET v = 0", "INSERT INTO t VALUES (5, 5, NULL)", "DROP TABLE t", "CREATE TABLE IF NOT EXISTS t (a BIGINT)"] {
         assert_error(&c.sql(q), "read-only");
     }
     assert_eq!(c.sql(SUM)[1], "ROW 4\t400");

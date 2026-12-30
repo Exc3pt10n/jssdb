@@ -503,43 +503,92 @@ impl Store {
             self.table(name)?;
             return Err(Error::Rejected(format!("table '{name}' exists")));
         }
-        self.write(|s| s.put(name, table))
+        self.switch_tables(vec![(name.into(), Some(table))])
     }
 
     /// Exchange all content of an existing table, including its schema. For a
     /// damaged table this deletes its file and its logged rows.
     pub fn replace_table(&mut self, name: &str, table: Table) -> Result<()> {
         self.must_exist(name)?;
-        self.write(|s| s.put(name, table))
+        self.switch_tables(vec![(name.into(), Some(table))])
+    }
+
+    /// Delete a table. For a damaged one that includes its file and its logged rows.
+    pub fn drop_table(&mut self, name: &str) -> Result<()> {
+        self.switch_tables(vec![(name.into(), None)])
     }
 
     fn must_exist(&self, name: &str) -> Result<()> {
         if self.exists(name)? { Ok(()) } else { Err(Error::Rejected(format!("no table '{name}'"))) }
     }
 
-    fn put(&mut self, name: &str, table: Table) -> Result<()> {
-        let mut next = self.manifest.clone();
-        let entry = Entry::write(&*self.dir, next.next_id, &table)?;
-        next.next_id += 1;
-        self.dir.sync()?;
-        next.tables.insert(name.into(), entry);
-        self.install(next)?;
-        self.logged.remove(name);
-        self.db.insert(name, table);
-        Ok(())
-    }
-
-    /// Delete a table. For a damaged one that includes its file and its logged rows.
-    pub fn drop_table(&mut self, name: &str) -> Result<()> {
-        self.must_exist(name)?;
+    /// Create or replace each named table, or delete it if it comes with `None`: all of them or none,
+    /// also after a crash. For damaged tables this deletes their files and logged rows.
+    ///
+    /// Like `checkpoint`, an error while the new files are written leaves everything as it was, and
+    /// writing goes on.
+    pub fn switch_tables(&mut self, changes: Vec<(String, Option<Table>)>) -> Result<()> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
+        let mut names = BTreeSet::new();
+        for (name, table) in &changes {
+            if !names.insert(name) {
+                return Err(Error::Rejected(format!("table '{name}' is named twice")));
+            }
+            if table.is_none() {
+                self.must_exist(name)?;
+            }
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let (next, ()) = self.write_files(|s, next| {
+            for (name, table) in &changes {
+                match table {
+                    Some(t) => {
+                        let entry = Entry::write(&*s.dir, next.new_id(), t)?;
+                        next.tables.insert(name.clone(), entry);
+                    }
+                    None => drop(next.tables.remove(name)),
+                }
+            }
+            Ok(())
+        })?;
         self.write(|s| {
-            let mut next = s.manifest.clone();
-            next.tables.remove(name);
             s.install(next)?;
-            s.logged.remove(name);
-            s.db.remove(name);
+            for (name, table) in changes {
+                s.logged.remove(&name);
+                match table {
+                    Some(t) => s.db.insert(name, t),
+                    None => drop(s.db.remove(&name)),
+                }
+            }
             Ok(())
         })
+    }
+
+    /// Let `f` write new files and name them in a copy of the manifest, and make them durable. After an
+    /// error nothing has changed.
+    fn write_files<T>(&mut self, f: impl FnOnce(&Store, &mut Manifest) -> Result<T>) -> Result<(Manifest, T)> {
+        let mut next = self.manifest.clone();
+        let done = f(self, &mut next).and_then(|t| {
+            self.dir.sync()?;
+            Ok(t)
+        });
+        match done {
+            Ok(t) => Ok((next, t)),
+            Err(e) => {
+                // No manifest names these files. What cannot be removed now, opening removes. Their
+                // names are not used again: after a failed sync nobody knows what is durable under them.
+                for id in self.manifest.next_id..next.next_id {
+                    let _ = self.dir.remove(&table_file(id));
+                    let _ = self.dir.remove(&log_file(id));
+                }
+                self.manifest.next_id = next.next_id;
+                Err(e)
+            }
+        }
     }
 
     /// Commit a manifest and delete the table files it no longer uses.
@@ -634,16 +683,7 @@ impl Store {
         if self.log_bytes() == 0 {
             return Ok(());
         }
-        let mut next = self.manifest.clone();
-        let log = self.write_checkpoint(&mut next).inspect_err(|_| {
-            // No manifest names these files. What cannot be removed now, opening removes. Their
-            // names are not used again: after a failed sync nobody knows what is durable under them.
-            for id in self.manifest.next_id..next.next_id {
-                let _ = self.dir.remove(&table_file(id));
-                let _ = self.dir.remove(&log_file(id));
-            }
-            self.manifest.next_id = next.next_id;
-        })?;
+        let (next, log) = self.write_files(Store::write_checkpoint)?;
         self.write(|s| {
             let old_log = s.manifest.log;
             s.install(next)?;
@@ -656,20 +696,15 @@ impl Store {
         })
     }
 
-    /// Write the files of a checkpoint and make them durable. `next` becomes the manifest that names them.
+    /// Write the files of a checkpoint. `next` becomes the manifest that names them.
     fn write_checkpoint(&self, next: &mut Manifest) -> Result<Log> {
-        let mut new_id = || {
-            next.next_id += 1;
-            next.next_id - 1
-        };
         for name in self.logged.keys() {
             let table = self.db.table(name).expect("logged tables exist");
-            next.tables.insert(name.clone(), Entry::write(&*self.dir, new_id(), table)?);
+            let entry = Entry::write(&*self.dir, next.new_id(), table)?;
+            next.tables.insert(name.clone(), entry);
         }
-        next.log = new_id();
-        let log = Log::create(&*self.dir, &log_file(next.log), next.log, &self.kept)?;
-        self.dir.sync()?;
-        Ok(log)
+        next.log = next.new_id();
+        Log::create(&*self.dir, &log_file(next.log), next.log, &self.kept)
     }
 
     /// About how many bytes a checkpoint would write.

@@ -23,6 +23,7 @@ success   COLUMNS name:type\tname:type\n     a nullable type ends in '?'
           ROW value\tvalue\n                 once per row
           END <rows> ordered|unordered\n
           DONE <rows> inserted|deleted|updated\n   instead, if the statement changed a table
+          DONE <rows> created|replaced|dropped|unchanged\n   instead, for CREATE and DROP TABLE
           DONE <rows> begun|committed|rolled back\n   instead, for a transaction
 failure   ERROR <code> <message>\n
 ```
@@ -40,8 +41,8 @@ byte is sent. A response without `END`, `DONE` or `ERROR` was cut off.
 | `sql`, `plan` | The query is invalid | stays open |
 | `execution` | Overflow, division by zero or an engine limit | stays open |
 | `read-only` | The server does not allow changes, or no longer since a write failed. Nothing was changed | stays open |
-| `storage` | Storing a change failed. [Only a restart](#writing) shows whether it took effect | stays open |
-| `transaction` | There is no transaction to end, or one is already open | stays open |
+| `storage` | Storing a change failed. The message says whether nothing was changed or [only a restart](#writing) shows whether it took effect | stays open |
+| `transaction` | There is no transaction to end, one is already open, or the statement cannot be part of one | stays open |
 | `conflict` | Another client has changed the same rows. The transaction is over and nothing was stored; repeat it | stays open |
 | `aborted` | An earlier statement of the transaction failed. For `COMMIT`: nothing was stored, and the transaction is over | stays open |
 | `limit` | Too many result rows | stays open |
@@ -68,9 +69,10 @@ let writes = Writes { store, run, changed, checkpoint_at, checkpoint_failed };  
 let server = jssdb_server::serve_writes(listener, writes, options, run_queries)?;
 ```
 
-`jssdb serve --write --data DIR` also accepts [`INSERT`](sql.md#insert), [`DELETE` and `UPDATE`](sql.md#delete-and-update).
+`jssdb serve --write --data DIR` also accepts [`INSERT`](sql.md#insert), [`DELETE` and `UPDATE`](sql.md#delete-and-update), and
+[`CREATE TABLE` and `DROP TABLE`](sql.md#create-table-and-drop-table). An empty directory is a database without tables, so a server can start with one.
 Without `--write` they are refused with `read-only`. **Every program and every user on the machine can then
-change and delete all rows**, and there is no undo. The server keeps the database directory locked, so
+change and delete all rows and tables**, and there is no undo. The server keeps the database directory locked, so
 no other `jssdb` command can use it meanwhile. JQIR only reads.
 
 - **Queries see one version.** A query works on the tables as they were when it arrived, whatever is written while it
@@ -101,6 +103,30 @@ integer, a float and an encoded text:
 | `UPDATE` of 1 row | 1.6 ms | 158 ms |
 
 Beside a client that inserted without a pause into the large table, a grouping of its 10M rows took 47 ms instead of 22.
+
+### Creating and replacing tables
+
+`CREATE TABLE`, `CREATE [OR REPLACE] TABLE ... AS SELECT` and `DROP TABLE` follow the rules above, so a table can be rebuilt while others read it:
+
+- **Queries see the old table or the new one, never a part or none.** One that runs keeps the old one to its end.
+- The new content is computed first and then written to a file of its own. Until that is durable, nothing has changed.
+  If it cannot be written, for example on a full disk, the answer is `storage` with the note that nothing was changed, and writing goes on.
+- **Other writes wait** while the content is computed and stored, since it may depend on them.
+- **A statement that waited meanwhile may no longer fit**, because its table has got other columns or is gone. It then fails with
+  `execution` and changes nothing. If the table has the same columns as before, it applies to the new table.
+- An open transaction that has changed the table gets `conflict` at `COMMIT`. `CREATE TABLE` and `DROP TABLE` cannot be part of a
+  transaction yet, so replacing two tables is two steps that others can see one after the other.
+- With `--salvage`, damaged tables are left alone: no statement creates, replaces or drops one. That takes `jssdb recover` or `jssdb drop`.
+
+On a cloud machine with 4 cores, from a table with 5M rows of an integer key, another integer, a float and an encoded text, two or three runs each:
+
+| `CREATE OR REPLACE TABLE a AS` | New rows | Time |
+|---|---|---|
+| `SELECT g, k, sum(x) ... GROUP BY g, k` | 1,000 | 0.07 s |
+| `SELECT * ... WHERE id < 1000000` | 1M | 0.4 to 0.5 s |
+| `SELECT *` | 5M | 2.1 to 2.2 s |
+
+For the last one the process grew from 0.4 to 1.5 GB, since the result exists as single values before it becomes a table.
 
 ### Checkpoints
 
