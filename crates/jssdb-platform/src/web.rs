@@ -8,6 +8,7 @@ use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::compute;
 use crate::runs::{Run, last, next_due, now, show_time, user};
 use crate::report::{Pivot, report, show_measure, show_with, today};
+use crate::ship;
 use crate::tls::Tls;
 use crate::users::{Sessions, User, Users};
 use jssdb_persist::Store;
@@ -24,6 +25,8 @@ use std::time::Duration;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const MAX_CONNECTIONS: usize = 64;
+/// Where a model is sent to.
+pub const SHIP: &str = "/api/ausliefern";
 /// How often the schedule is looked at.
 const TICK: Duration = Duration::from_secs(5);
 
@@ -243,10 +246,14 @@ impl Web {
     /// Read the model again and load. People go on working meanwhile, except while it is stored.
     fn run(&self, reason: &str, user: &str) -> Result<Vec<String>, String> {
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        let run = Run { begin: now(), reason, user };
         let root = self.app().project.root.clone();
+        self.run_model(&Run { begin: now(), reason, user }, || crate::command::read(&root))
+    }
+
+    /// The caller holds `running`.
+    fn run_model(&self, run: &Run, model: impl FnOnce() -> Result<Project, String>) -> Result<Vec<String>, String> {
         let done = (|| {
-            let project = crate::command::read(&root)?;
+            let project = model()?;
             loop {
                 let db = self.app().store.database().clone();
                 let changes = compute(&project, &db, false)?;
@@ -263,6 +270,60 @@ impl Web {
         done.inspect_err(|e: &String| run.failed(e, &mut self.app().store))
     }
 
+    /// Check a sent model and say what it would change. With the fingerprint from that answer it
+    /// takes the place of the present one, after a backup.
+    fn ship(&self, r: &Request, user: &str) -> Result<String, String> {
+        let mut sent = Vec::new();
+        for (n, v) in &r.values {
+            match (n.as_str(), sent.last_mut()) {
+                ("datei", _) => sent.push((v.clone(), String::new())),
+                ("inhalt", Some((_, text))) => text.clone_from(v),
+                _ => {}
+            }
+        }
+        let new = ship::received(sent)?;
+        let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = self.app().project.root.clone();
+        let old = ship::files(&root)?;
+        let stage = ship::stage(&root);
+        let staged = ship::write_new(&stage, &new).and_then(|()| crate::command::read(&stage));
+        let _ = std::fs::remove_dir_all(&stage);
+        // Deliveries are where they always are.
+        let project = Project { root: root.clone(), ..staged? };
+        if project.tables.is_empty() {
+            return Err("das Modell enthält keine Tabellen".into());
+        }
+        let db = self.app().store.database().clone();
+        let changes = compute(&project, &db, false)?;
+        let mut text = format!("Dateien:\n{}Daten:\n", ship::differences(&old, &new)).into_bytes();
+        crate::command::show(&changes, &mut text)?;
+        drop(changes);
+        let text = String::from_utf8_lossy(&text).into_owned();
+        let print = ship::fingerprint(&old, &new);
+        let Some(agreed) = r.value("zustimmung") else {
+            return Ok(format!("Noch ist nichts geändert.\n{text}Zum Ausliefern denselben Befehl mit: --ja {print}"));
+        };
+        if agreed != print {
+            return Err("seit der Vorschau hat sich das Modell hier oder auf dem Server geändert. Sieh dir die Vorschau noch einmal an".into());
+        }
+        let into = self.backups.as_ref().ok_or("der Server muss mit --sicherungen laufen, damit es einen Weg zurück gibt")?;
+        let backup = back_up(&root, &db, into)?;
+        drop(db);
+        let version: String = r.value("version").unwrap_or("").chars().filter(char::is_ascii_alphanumeric).take(40).collect();
+        let run = Run { begin: now(), reason: &format!("Auslieferung {version}"), user };
+        let done = ship::replace(&root, &new).and_then(|()| self.run_model(&run, || Ok(project)));
+        if let Err(e) = done {
+            ship::undo(&root).map_err(|u| format!("{e}\nDas alte Modell ließ sich nicht zurückholen: {u}\nDie Sicherung davor: {}", backup.display()))?;
+            return Err(format!("{e}\nEs gilt weiter das alte Modell."));
+        }
+        // The new model is in force by now, whatever happens to the old files.
+        let warning = ship::keep(&root).err().map_or(String::new(), |e| {
+            format!("Achtung: Das alte Modell ließ sich nicht wegräumen ({e}). Lösche im Projekt auf dem Server den Ordner .alt, \
+                     sonst kommt es beim nächsten Start zurück.\n")
+        });
+        Ok(format!("Ausgeliefert.\n{text}{warning}Die Sicherung davor: {}", backup.display()))
+    }
+
     fn converse(&self, stream: &TcpStream) {
         // Whoever sends something else gets no answer, and errors here are theirs.
         let mut plain = Hurried::new(stream);
@@ -276,9 +337,12 @@ impl Web {
     }
 
     fn exchange<S: Read + Write>(&self, stream: &mut S, restart: impl Fn(&mut S)) {
-        let Ok(request) = http::read(&mut *stream) else { return };
+        let Ok(request) = http::read(&mut *stream, |r| self.is_ours(r) && self.person(r).is_ok_and(|p| !p.token.is_empty())) else { return };
         let response = match self.answer(&request) {
             Ok(response) => response,
+            Err((status, message)) if request.header("accept") == Some("text/plain") => {
+                Response { status, kind: "text/plain", body: message, cookie: None }
+            }
             Err((status, message)) => {
                 Response { status, kind: "application/json", body: format!("{{\"fehler\":{}}}", text(&message)), cookie: None }
             }
@@ -396,6 +460,13 @@ impl Web {
                 }
                 let warnings = self.run("Seite", &person.name).map_err(wrong)?;
                 (JSON, format!("{{\"hinweise\":{}}}", list(warnings.iter().map(|w| text(w)))))
+            }
+            ("POST", SHIP) => {
+                // Without users this would let every program here replace the model.
+                if person.token.is_empty() || !matches!(Rights::of(&self.app().project, &person.roles), Rights::Everything) {
+                    return Err(forbidden("ausliefern darf nur, wer sich anmeldet und die Rolle 'alles' hat"));
+                }
+                ("text/plain", self.ship(r, &person.name).map_err(wrong)?)
             }
             ("POST", "/api/passwort") => {
                 if person.token.is_empty() {

@@ -183,4 +183,5 @@ Gelten Stammdaten nur für eine Zeit, ist der Schlüssel `[produkt, gueltig_ab]`
 - Ein anderer Schlüssel oder eine andere Umrechnung berechnet die Tabelle aus allen Lieferungen neu. Sag das vorher.
 - Eine Rolle zu erweitern oder ihre `werte` zu entfernen, zeigt Menschen mehr Daten. Frag vorher.
 - Planwerte stehen nur in der Datenbank. Eine Planung umzubenennen oder ihre Merkmale zu ändern, betrifft eingegebene Werte. Frag vorher.
+- Auf einen Server bringt `jssdb app ausliefern . https://SERVER --nutzer NAME` den letzten Commit. Ohne `--ja` zeigt der Befehl nur, was sich ändern würde. Den Befehl mit `--ja` führst du erst aus, wenn der Nutzer die Vorschau gesehen und zugestimmt hat. Das Passwort gibt nur der Nutzer selbst ein, nie im Chat.
 - Zeig einem Cloud-Modell keine echten Daten, wenn der Nutzer das nicht erlaubt hat.

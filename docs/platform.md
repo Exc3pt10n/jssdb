@@ -2,7 +2,7 @@
 
 `jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
 
-State: on one computer, from CSV, Excel and Parquet files to reports and planning forms. It can serve other computers, encrypted and with users and rights. Shipping an application to a server is missing.
+State: on one computer, from CSV, Excel and Parquet files to reports and planning forms. It can serve other computers, encrypted and with users and rights. Models are shipped to a server from Git.
 
 ## First steps
 
@@ -134,7 +134,7 @@ If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row h
 
 ## What a run does
 
-1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. Columns that the model does not know are ignored; a missing one is an error.
+1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
 2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
 
@@ -208,6 +208,7 @@ laden: nein                  # ja: may load data and read messages of runs
 - **`werte` limit the rows before anything is added up**, so a sum never contains hidden rows. All `Merkmale` listed must fit. Those from `stammdaten` work too. A row without a value is hidden.
 - **Several roles add up.** Somebody sees a row if one of their roles allows both the report and the row.
 - **`pruefen` refuses a role** whose `werte` name a `Merkmal` that one of its reports or plannings lacks, because it would be open what may be seen. A planning needs it among its own `merkmale` or in their `stammdaten`.
+- **A changed role file counts from the next successful run on**, or from the next start. While the model has an error the old roles stay in force. To take a right away at once, change the roles of the person with `jssdb app nutzer`.
 - **Ist-Werte übernehmen** needs a role without `werte` for the planning.
 
 Passwords are stored as Argon2id hashes. After five wrong ones a name has to wait, up to a minute. A session ends after 12 hours, when the platform stops, and with a new password.
@@ -241,6 +242,31 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 - **The last 14 stay.** Older ones are deleted, but only folders named like a backup of this project whose `sicherung.txt` contains its full path. So projects of the same name can share a folder. After a project has moved, its older backups are neither counted nor deleted.
 - **Put them on another disk or computer.** They contain all data and the hashed passwords, unencrypted, so not everybody should be able to read that folder.
 - **Not included** are the `.git` folder and files that the model or the certificate need from outside the project.
+
+## Developing with AICA
+
+[AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds the guide in `.agents/skills/jssdb-modell` by itself and asks once whether it may use it, and again whenever `jssdb app anleitung` has changed it. `jssdb` must be in the search path (`PATH`), because AICA calls it like any other command.
+
+- **Undo in AICA takes back the model, not the data.** The database is left out, so entries of others stay. The next run computes what the older model needs. A file in `daten` is taken back too if Git does not ignore that folder.
+- **AICA can read and change every file in the project,** also in `zugang` and `datenbank`; only the guide tells it not to. Do not work on a project with real users in it: develop in one project and [ship](#shipping-to-a-server) to the other.
+- **Tried** with AICA 0.59.0 on Linux and fixed instructions in place of a language model: the guide is found, approved and loaded, and all commands run. How well a certain model follows the guide is not known yet.
+
+## Shipping to a server
+
+```sh
+jssdb app ausliefern verkauf https://server.firma.de:4080 --nutzer chef                          # only show
+jssdb app ausliefern verkauf https://server.firma.de:4080 --nutzer chef --ja 19f229e479112b4f    # do it
+```
+
+The first command sends the model to the server, which checks it, computes it with its own data and answers which files and tables would change. Nothing is stored. The second one, with the code from that answer, does it: the server makes a backup, puts the files in place and computes the tables. If the model here or on the server has changed since the preview, it refuses. If the run fails or the computer stops in the middle, the old model stays; after a stop, `jssdb app starten` brings it back, and until then the other commands refuse the project.
+
+- **Only a commit.** The project must be in Git without open changes. The log of runs on the server names the commit.
+- **What is sent:** the files `.yaml` and `.sql`. Deliveries, database, users and plan values belong to each computer and stay there.
+- **What the server needs:** a first copy of the project (from a backup, for example), `--sicherungen`, and a user with the role `alles`. Without users nobody can ship.
+- **What it can reach:** a model can load every file in the project folder except those in `zugang` and `datenbank`. Keep the key of the certificate and other secrets outside.
+- **Password:** asked for, or taken from the environment variable `JSSDB_PASSWORT`. It is only sent encrypted, except to the own computer.
+- **Own certificate authority:** `--ca DATEI` trusts the certificates in that file instead of those that the system trusts.
+- **The way back:** check out the earlier commit and ship it. Plan values entered since then stay. The backup is for the case that the data is wrong too; it goes back to a new folder, without what was entered later.
 
 ## Limits
 

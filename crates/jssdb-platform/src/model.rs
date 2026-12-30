@@ -673,6 +673,12 @@ fn inside(r: &mut Reader, file: String, line: usize) -> Option<String> {
     if !parts_ok {
         r.problem(line, format!("'{file}' muss ein Pfad innerhalb des Projekts sein, etwa daten/absatz.csv"));
     }
+    // Otherwise a report could show hashed passwords.
+    let first = file.split('/').next().unwrap_or("").trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    if ["zugang", "datenbank"].contains(&first.as_str()) {
+        r.problem(line, format!("der Ordner '{first}' gehört der Plattform"));
+        return None;
+    }
     parts_ok.then_some(file)
 }
 

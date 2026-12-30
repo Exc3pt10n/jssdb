@@ -116,9 +116,16 @@ fn name(project: &Path) -> Result<String, String> {
 
 /// Make a backup in the folder `into` and say how it is called.
 pub fn back_up(project: &Path, db: &Database, into: &Path) -> Result<PathBuf, String> {
-    let time = Timestamp::from_microsecond(now()).map_err(|e| e.to_string())?.to_zoned_datetime(TimeZone::UTC);
     let name = name(project)?;
-    let to = into.join(format!("{name}-{}", time.strftime("%Y-%m-%d-%H%M%S")));
+    let (time, to) = loop {
+        let time = Timestamp::from_microsecond(now()).map_err(|e| e.to_string())?.to_zoned_datetime(TimeZone::UTC);
+        let to = into.join(format!("{name}-{}", time.strftime("%Y-%m-%d-%H%M%S")));
+        if !to.exists() {
+            break (time, to);
+        }
+        // Another one was made in this second, for example the daily one just before a shipment.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
     let mark = format!("Sicherung von {name}\n{}\n{} UTC\nZurückholen: jssdb app wiederherstellen DIESER_ORDNER NEUER_ORDNER\n", origin(project)?, time.strftime("%Y-%m-%d %H:%M:%S"));
     copy(project, db, Some(&mark), &to)?;
     Ok(to)

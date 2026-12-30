@@ -126,6 +126,7 @@ fn deliveries_replace_add_and_are_not_loaded_twice() {
     f.change("p/tabellen/absatz.yaml", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: ueberschreiben}", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: addieren}");
     f.ok(&["ausfuehren", "@p"]);
     assert!(f.ok(&["ausfuehren", "@p"]).contains("Datei ist schon Lieferung 1"));
+    let first = f.read("p/daten/absatz.csv");
     f.write(
         "p/daten/absatz.csv",
         "Region;Produkt-Nr;Produktname;Buchungsdatum;Menge;Umsatz (€);Neu\nNord;0010;Schraube;05.01.2027;90;1,00;x\nOst;0010;Schraube;05.01.2027;7;2,00;x\n",
@@ -134,6 +135,13 @@ fn deliveries_replace_add_and_are_not_loaded_twice() {
     assert!(out.contains("absatz_roh: 8 Zeilen (vorher 6), Lieferung 2") && out.contains("absatz: 7 Zeilen (vorher 6)"), "{out}");
     let sql = "SELECT region, menge, umsatz FROM absatz WHERE produkt_nr = '0010' AND monat = 202701 ORDER BY region";
     assert_eq!(f.query(sql), ["Nord|90|1251.50", "Ost|7|2.00", "Süd|10|125.05"]);
+    // The first file again changes nothing, and that is said.
+    let second = f.read("p/daten/absatz.csv");
+    f.write("p/daten/absatz.csv", &first);
+    assert!(f.ok(&["ausfuehren", "@p"]).contains("gleicht wieder Lieferung 1, danach kam aber Lieferung 2"));
+    assert_eq!(f.query(sql).len(), 3);
+    f.write("p/daten/absatz.csv", &second);
+    assert!(!f.ok(&["ausfuehren", "@p"]).contains("Achtung"));
     // The database holds all deliveries, so the file may go.
     fs::remove_file(f.0.join("p/daten/absatz.csv")).unwrap();
     f.ok(&["ausfuehren", "@p"]);
@@ -1005,4 +1013,90 @@ fn only_the_tables_of_a_view_decide_about_its_types() {
         drop(store);
         assert_eq!(f.ok(&["bericht", "@p", "b"]), "region  umsatz  koepfe\nNord     12,50       3\n");
     }
+}
+
+#[test]
+fn a_model_is_shipped_to_a_server() {
+    let f = with_roles();
+    let git = |args: &[&str]| {
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        assert!(std::process::Command::new("git").arg("-C").arg(f.0.join("p")).args(id).args(args).output().unwrap().status.success());
+    };
+    f.write("p/.gitignore", "/daten/\n/datenbank/\n");
+    f.ok(&["ausfuehren", "@p"]);
+    // The server begins as a copy.
+    f.ok(&["sichern", "@p", "@s"]);
+    let made = fs::read_dir(f.0.join("s")).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
+    f.ok(&["wiederherstellen", &format!("@s/{made}"), "@server"]);
+    let password = |out: String| out.lines().find_map(|l| l.strip_prefix("Passwort: ")).unwrap().to_string();
+    let chef = password(f.ok(&["nutzer", "@server", "chef", "--rollen", "alles"]));
+    let anna = password(f.ok(&["nutzer", "@server", "anna", "--rollen", "lader"]));
+    let root = f.0.join("server");
+    let store = Store::open(root.join("datenbank")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let options = Options { tls: None, backups: Some(f.0.join("vorher")) };
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
+    let ship = |user: &str, password: &str, more: &[&str]| {
+        let version = jssdb_platform::shipping::version(&f.0.join("p"))?;
+        let files = jssdb_platform::shipping::files(&f.0.join("p"))?;
+        jssdb_platform::shipping::Client::new(&url, None)?.ship(user, password, &version, &files, more.first().copied())
+    };
+
+    assert!(ship("chef", &chef, &[]).unwrap_err().contains("nur ein Stand aus Git"));
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "1"]);
+    assert!(ship("chef", &chef, &[]).unwrap().contains("keine Datei ist anders"));
+    // Twice as much, a new report, and one less.
+    f.write("p/umrechnungen/a.sql", "SELECT produkt, region, monat, menge * 2 AS menge FROM a_roh");
+    assert!(ship("chef", &chef, &[]).unwrap_err().contains("noch nicht in Git"));
+    f.write("p/berichte/neu.yaml", "bericht: neu\nsicht: s\nzeilen: [produkt]\nkennzahlen: [menge]\n");
+    fs::remove_file(f.0.join("p/berichte/geheim.yaml")).unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "2"]);
+    assert!(ship("anna", &anna, &[]).unwrap_err().contains("die Rolle 'alles'"));
+    assert!(ship("chef", "falsch", &[]).unwrap_err().contains("stimmt nicht"));
+    let preview = ship("chef", &chef, &[]).unwrap();
+    for part in ["umrechnungen/a.sql: geändert", "berichte/neu.yaml: neu", "berichte/geheim.yaml: gelöscht", "a: 5 Zeilen (vorher 5), neu berechnet"] {
+        assert!(preview.contains(part), "{preview}");
+    }
+    assert!(f.read("server/umrechnungen/a.sql").ends_with("menge FROM a_roh") && !f.read("server/umrechnungen/a.sql").contains('*'));
+    let print = preview.rsplit("--ja ").next().unwrap().trim();
+    assert!(ship("chef", &chef, &["0"]).unwrap_err().contains("noch einmal an"));
+    let done = ship("chef", &chef, &[print]).unwrap();
+    assert!(done.starts_with("Ausgeliefert."), "{done}");
+    assert!(f.read("server/umrechnungen/a.sql").contains('*') && !f.0.join("server/berichte/geheim.yaml").exists());
+    assert!(!f.0.join("server/.alt").exists() && !f.0.join("server/.neu").exists() && f.0.join("server/zugang/nutzer.yaml").exists());
+
+    // A backup from before is there, and it has the old model and the old data.
+    let before = fs::read_dir(f.0.join("vorher")).unwrap().map(|e| e.unwrap().path()).max().unwrap();
+    assert!(before.join("berichte/geheim.yaml").exists() && Store::check(before.join("datenbank")).unwrap().is_intact());
+    // A model that does not work changes nothing.
+    f.write("p/umrechnungen/a.sql", "SELECT produkt FROM a_roh");
+    git(&["commit", "-qam", "3"]);
+    assert!(ship("chef", &chef, &[]).unwrap_err().contains("liefert 'region' nicht"));
+    assert!(f.read("server/umrechnungen/a.sql").contains('*'));
+}
+
+#[test]
+fn git_never_sees_the_database() {
+    let f = with_roles();
+    // A project that had a file of its own already.
+    f.write("p/.gitignore", "*.pyc\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(f.0.join("p")).args(args).output().unwrap();
+    assert!(git(&["init", "-q"]).status.success());
+    let seen = String::from_utf8(git(&["status", "--porcelain", "-uall"]).stdout).unwrap();
+    assert!(seen.contains("tabellen/") && !seen.contains("datenbank"), "{seen}");
+}
+
+#[test]
+fn two_backups_in_one_second_do_not_collide() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    for _ in 0..3 {
+        f.ok(&["sichern", "@p", "@s"]);
+    }
+    assert_eq!(fs::read_dir(f.0.join("s")).unwrap().count(), 3);
 }

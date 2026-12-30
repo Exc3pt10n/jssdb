@@ -9,6 +9,7 @@ use crate::report::report;
 use crate::tls::Tls;
 use crate::users::{User, Users, hash, new_password, user_name};
 use crate::runs::{Run, now, user};
+use crate::ship;
 use crate::suggest::{name_of, suggest};
 use crate::web::{Options, serve};
 use jssdb_persist::Store;
@@ -42,6 +43,10 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app nutzer     PROJEKT NAME [--rollen A,B] [--neues-passwort | --loeschen]
                                                   anlegen oder ändern. Sobald es Nutzer gibt, verlangt
                                                   die Seite eine Anmeldung. Die Rolle 'alles' gibt es immer
+  jssdb app ausliefern PROJEKT https://SERVER:PORT --nutzer NAME [--ca DATEI] [--ja STAND]
+                                                  zeigen, was dieser Stand aus Git auf dem Server ändern
+                                                  würde, und mit --ja und dem gezeigten STAND ändern.
+                                                  Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
 
 PROJEKT ist ein Ordner. Die Datenbank liegt darin unter 'datenbank', oder mit --data DIR woanders.
 Ohne Modell legt 'vorschlag' den Ordner an. Das Format steht in docs/platform.md.";
@@ -60,7 +65,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let mut sheet = None;
     let mut port = None;
     let (mut anew, mut renew, mut delete) = (false, false, false);
-    let mut into = None;
+    let (mut into, mut login, mut authority, mut agreed) = (None, None, None, None);
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -70,6 +75,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             "--blatt" => &mut sheet,
             "--port" => &mut port,
             "--rollen" => &mut roles,
+            "--nutzer" => &mut login,
+            "--ca" => &mut authority,
+            "--ja" => &mut agreed,
             "--sicherungen" => &mut into,
             "--adresse" => &mut address,
             "--zertifikat" => &mut certificate,
@@ -107,6 +115,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     }
     if (roles.is_some() || renew || delete) && !matches!(positional[..], ["nutzer", _, _]) {
         return Err("--rollen, --neues-passwort und --loeschen gehören nur zu 'nutzer PROJEKT NAME'".into());
+    }
+    if [&login, &authority, &agreed].iter().any(|o| o.is_some()) && positional.first() != Some(&"ausliefern") {
+        return Err("--nutzer, --ca und --ja gehören nur zu 'ausliefern'".into());
     }
     match positional[..] {
         [] => say(out, USAGE),
@@ -163,6 +174,19 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             Ok(())
         }
         ["nutzer", project, name] => change_user(project, name, roles, renew, delete, out),
+        ["ausliefern", project, url] => {
+            checked(project)?;
+            let root = Path::new(project);
+            let mut client = ship::Client::new(url, authority.as_deref().map(Path::new))?;
+            let (version, files) = (ship::version(root)?, ship::files(root)?);
+            let login = login.ok_or("es fehlt --nutzer NAME, jemand mit der Rolle 'alles' auf dem Server")?;
+            let password = match std::env::var("JSSDB_PASSWORT") {
+                Ok(p) => p,
+                Err(_) => rpassword::prompt_password(format!("Passwort von {login}: "))
+                    .map_err(|e| format!("kein Passwort: {e}. Es kann auch in der Umgebungsvariable JSSDB_PASSWORT stehen"))?,
+            };
+            say(out, client.ship(&login, &password, &version, &files, agreed.as_deref())?.trim_end())
+        }
         ["sichern", project, into] => {
             let dir = existing(&database(project))?;
             let made = back_up(Path::new(project), open(&dir)?.database(), Path::new(into))?;
@@ -174,6 +198,11 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             say(out, &format!("Wiederhergestellt und geprüft: {to}\nWeiter mit: jssdb app starten {to}"))
         }
         ["starten", project] => {
+            if ship::whole(Path::new(project)).is_err() {
+                // Fails while a server has the database, which may be replacing the files right now.
+                let _alone = open(&existing(&database(project))?)?;
+                ship::undo(Path::new(project))?;
+            }
             let p = checked(project)?;
             let port: u16 = port.map_or(Ok(4080), |p| p.parse().map_err(|_| format!("'{p}' ist kein Port")))?;
             let ip: IpAddr = address.map_or(Ok(Ipv4Addr::LOCALHOST.into()), |a| a.parse().map_err(|_| format!("'{a}' ist keine IP-Adresse")))?;
@@ -207,10 +236,18 @@ fn existing(dir: &Path) -> Result<PathBuf, String> {
 }
 
 fn open(dir: &Path) -> Result<Store, String> {
-    Store::open(dir).map_err(|e| format!("Datenbank {}: {e}", dir.display()))
+    let store = Store::open(dir).map_err(|e| format!("Datenbank {}: {e}", dir.display()))?;
+    // Tools that go back to an earlier state of a project, such as the undo of AICA, leave out what
+    // Git ignores. Otherwise they would take entries out of the database, or damage it.
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        std::fs::write(&ignore, "*\n").map_err(|e| format!("{}: {e}", ignore.display()))?;
+    }
+    Ok(store)
 }
 
 pub fn read(project: &Path) -> Result<Project, String> {
+    ship::whole(project)?;
     let (p, problems) = Project::read(project).map_err(|e| format!("{}: {e}", project.display()))?;
     let problems = check(&p, problems);
     if problems.is_empty() {
@@ -228,7 +265,7 @@ fn checked(project: &str) -> Result<Project, String> {
     Ok(p)
 }
 
-fn show(changes: &[Change], out: &mut dyn Write) -> Done {
+pub fn show(changes: &[Change], out: &mut dyn Write) -> Done {
     for c in changes {
         let before = c.before.map_or("neu".into(), |b| format!("vorher {b}"));
         say(out, &format!("{}: {} Zeilen ({before}), {}", c.table, c.after, c.note))?;
