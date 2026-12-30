@@ -78,7 +78,7 @@ pub fn sum_i64(a: &[i64], mask: &[u64], simd: SimdLevel) -> i128 {
 pub fn sum_f64(a: &[f64], mask: &[u64], bins: &mut BinnedSum, special: &mut ExactSum) {
     for_each_set(mask, |i| {
         let x = a[i];
-        if x.is_finite() { bins.add(x) } else { special.add(x) }
+        if x.is_finite() { bins.add(x, i) } else { special.add(x) }
     });
 }
 

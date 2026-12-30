@@ -246,6 +246,7 @@ fn large_input_paths_match_reference() {
     let fields = vec![
         Field::new("id", DataType::Int64, false), Field::new("k", DataType::Int64, true),
         Field::new("s", DataType::Utf8, false), Field::new("x", DataType::Float64, true),
+        Field::new("wide", DataType::Int64, true),
     ];
     let rows: Vec<Vec<Value>> = (0..ROWS).map(|i| {
         let k = r.below(60_000) as i64;
@@ -253,12 +254,13 @@ fn large_input_paths_match_reference() {
         let x = if (65_536..131_072).contains(&i) {
             if r.chance(50) { Value::Null } else { Value::Float64(f64::NAN) }
         } else { Value::Float64(i as f64 / 8.0) };
-        vec![Value::Int64(i), if k == 0 { Value::Null } else { Value::Int64(k) }, Value::Utf8(format!("s{k}")), x]
+        let wide = if r.chance(3) { Value::Null } else { Value::Int64(r.below(150_000) as i64 - 70_000) };
+        vec![Value::Int64(i), if k == 0 { Value::Null } else { Value::Int64(k) }, Value::Utf8(format!("s{k}")), x, wide]
     }).collect();
     let mut db = Database::default();
     db.insert("t", Table::from_rows(fields, &rows).unwrap());
     let count = || vec![agg("n", AggFunc::Count, None), agg("hi", AggFunc::Max, Some(col(0)))];
-    let all = || scan("t", &[0, 1, 2, 3]);
+    let all = || scan("t", &[0, 1, 2, 3, 4]);
     let mut plans = vec![
         all().aggregate(vec![("k", col(1))], count()),
         all().aggregate(vec![("k", arith(ArithOp::Mul, col(1), int(1 << 30)))], count()),
@@ -273,6 +275,19 @@ fn large_input_paths_match_reference() {
             cmp(CmpOp::Gt, arith(ArithOp::Div, int(1), arith(ArithOp::Sub, col(0), int(150_000))), int(5)),
         )),
     ];
+    // Many groups per worker: scattering by range, and adaptively by hash.
+    let every = || vec![
+        agg("n", AggFunc::Count, None), agg("m", AggFunc::Count, Some(col(3))),
+        agg("s", AggFunc::Sum, Some(col(0))), agg("f", AggFunc::Sum, Some(col(3))),
+        agg("lo", AggFunc::Min, Some(col(2))), agg("c", AggFunc::Sum, Some(int(2))),
+    ];
+    let odd = || cmp(CmpOp::Ne, arith(ArithOp::Div, col(0), int(3)), int(5));
+    plans.push(all().aggregate(vec![("w", col(4))], every()));
+    plans.push(all().filter(odd()).aggregate(vec![("w", col(4))], every()));
+    plans.push(all().aggregate(vec![("w", arith(ArithOp::Mul, col(4), int(1 << 30)))], every()));
+    plans.push(all().aggregate(vec![("w", to_f64(col(4))), ("b", odd())], every()));
+    plans.push(all().aggregate(vec![("i", col(0))], every()));
+    plans.push(all().sort(vec![SortKey { column: 4, descending: true, nulls_first: true }]));
     for &op in CmpOp::ALL {
         for c in [-1, 0, 65_535, 65_536, 131_072, ROWS - 1, ROWS] {
             plans.push(all().filter(cmp(op, col(0), int(c))).aggregate(vec![], count()));
@@ -300,6 +315,14 @@ fn large_input_paths_match_reference() {
             }
         }
     });
+
+    // Too small a budget to scatter all rows: workers fall back, results stay.
+    let p = scan("t", &[0, 4]).aggregate(vec![("w", col(1))], vec![agg("n", AggFunc::Count, None)]);
+    let v = validate(p.into_plan(&db), &db).unwrap();
+    let options = VectorOptions::default().with_threads(8).with_batch(256);
+    let tight = Limits { max_materialized_rows: 155_000 };
+    let want = execute(&v, &db, Backend::Vectorized(options.with_threads(1)), Limits::default()).unwrap();
+    assert!(want.same_as(&execute(&v, &db, Backend::Vectorized(options), tight).unwrap()));
 
     // Joins against a hash-map model: the reference is quadratic.
     let mut model = std::collections::HashMap::<i64, i64>::new();

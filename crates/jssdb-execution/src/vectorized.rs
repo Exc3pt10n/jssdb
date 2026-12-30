@@ -164,7 +164,14 @@ fn read_column(c: &Column, start: usize, len: usize) -> Vector<'_> {
     Vector { data, valid: c.validity().map(|v| v[words].into()) }
 }
 
-impl Vector<'_> {
+impl<'a> Vector<'a> {
+    /// Rows `start..start + len`; `start` must be a multiple of 64.
+    fn slice(&self, start: usize, len: usize) -> Vector<'a> {
+        let words = start / 64..(start + len).div_ceil(64);
+        let valid = self.valid.as_ref().map(|b| b[words].to_vec().into());
+        Vector { data: self.data.slice(start, len), valid }
+    }
+
     fn value(&self, i: usize) -> Value {
         if self.valid.as_ref().is_some_and(|v| !get_bit(v, i)) {
             return Value::Null;
@@ -440,15 +447,16 @@ impl std::hash::Hasher for IntHasher {
 /// Growable owned column used for join build sides and join output.
 struct Gathered<'a> {
     data: Data<'a>,
+    len: usize,
+    /// Empty until a batch with a validity bitmap arrives.
     valid: Vec<bool>,
-    nulls: bool,
 }
 
 impl<'a> Gathered<'a> {
     /// `None` marks a column nobody reads, which gathers nothing.
     fn new(ty: Option<DataType>) -> Self {
         let Some(ty) = ty else {
-            return Gathered { data: Data::Unused, valid: vec![], nulls: false };
+            return Gathered { data: Data::Unused, len: 0, valid: vec![] };
         };
         let data = match ty {
             DataType::Int64 => Data::I64(vec![].into()),
@@ -457,7 +465,7 @@ impl<'a> Gathered<'a> {
             // Unpacked while gathering, because bits cannot be appended cheaply.
             DataType::Bool => Data::I64(vec![].into()),
         };
-        Gathered { data, valid: vec![], nulls: false }
+        Gathered { data, len: 0, valid: vec![] }
     }
 
     fn append(&mut self, v: &Vector<'a>, rows: &[u32]) {
@@ -474,22 +482,38 @@ impl<'a> Gathered<'a> {
             (Data::Str(o), Data::ConstStr(c)) => o.extend(at.map(|_| Cow::Borrowed(*c))),
             _ => unreachable!("validated column types"),
         }
-        match &v.valid {
-            None => self.valid.resize(self.valid.len() + rows.len(), true),
-            Some(bits) => {
-                self.valid.extend(rows.iter().map(|r| get_bit(bits, *r as usize)));
-                self.nulls = true;
-            }
+        if let Some(bits) = &v.valid {
+            self.valid.resize(self.len, true);
+            self.valid.extend(rows.iter().map(|r| get_bit(bits, *r as usize)));
+        } else if !self.valid.is_empty() {
+            self.valid.resize(self.len + rows.len(), true);
         }
+        self.len += rows.len();
+    }
+
+    fn concat(&mut self, other: Gathered<'a>) {
+        match (&mut self.data, other.data) {
+            (Data::Unused, _) => return,
+            (Data::I64(a), Data::I64(b)) => a.to_mut().extend_from_slice(&b),
+            (Data::F64(a), Data::F64(b)) => a.to_mut().extend_from_slice(&b),
+            (Data::Str(a), Data::Str(b)) => a.extend(b),
+            _ => unreachable!("workers share one plan"),
+        }
+        if !self.valid.is_empty() || !other.valid.is_empty() {
+            self.valid.resize(self.len, true);
+            self.valid.extend_from_slice(&other.valid);
+            self.valid.resize(self.len + other.len, true);
+        }
+        self.len += other.len;
     }
 
     fn finish(self, ty: Option<DataType>) -> Vector<'a> {
-        let n = self.valid.len();
+        let n = self.len;
         let data = match (ty, self.data) {
             (Some(DataType::Bool), Data::I64(d)) => Data::Bool(k::pack(n, |i| d[i] != 0).into()),
             (_, d) => d,
         };
-        let valid = self.nulls.then(|| k::pack(n, |i| self.valid[i]).into());
+        let valid = (!self.valid.is_empty()).then(|| k::pack(n, |i| self.valid[i]).into());
         Vector { data, valid }
     }
 }
@@ -516,6 +540,8 @@ struct JoinTable<'a> {
     cols: Vec<Vector<'a>>,
     index: JoinIndex,
     next: Vec<u32>,
+    /// No key occurs twice, so `next` need not be followed.
+    unique: bool,
 }
 
 const END: u32 = u32::MAX;
@@ -568,6 +594,31 @@ impl<'a> JoinTable<'a> {
             right.clear();
             emit(Batch { len, cols, sel: ones(len).into() })
         };
+        if self.unique {
+            // At most one match per row: write every candidate and advance only on
+            // a hit, because hits are often unpredictable branches.
+            let live = k::count(&b.sel) as usize;
+            left.resize(live + 1, 0);
+            right.resize(live + 1, 0);
+            let mut n = 0;
+            let mut put = |i: usize, row: u32| {
+                left[n] = i as u32;
+                right[n] = row;
+                n += usize::from(row != END);
+            };
+            match (&self.index, &b.cols[self.probe_keys[0]]) {
+                (JoinIndex::Dense { min, first }, Vector { data: Data::I64(d), valid: None }) => {
+                    k::for_each_set(&b.sel, |i| {
+                        let at = (d[i] as u64).wrapping_sub(*min as u64) as usize;
+                        put(i, first.get(at).copied().unwrap_or(END));
+                    });
+                }
+                _ => k::for_each_set(&b.sel, |i| put(i, self.first(&b.cols, i, &mut buf))),
+            }
+            left.truncate(n);
+            right.truncate(n);
+            return flush(&mut left, &mut right);
+        }
         for w in 0..b.sel.len() {
             let mut m = b.sel[w];
             while m != 0 {
@@ -718,12 +769,7 @@ impl<'a> Pipeline<'a> {
             }
             Source::Chunks { chunks, batches } => {
                 let (c, start, len) = batches[i];
-                let words = start / 64..(start + len).div_ceil(64);
-                let cut = |v: &Vector<'a>| Vector {
-                    data: v.data.slice(start, len),
-                    valid: v.valid.as_ref().map(|b| b[words.clone()].to_vec().into()),
-                };
-                (len, chunks[c].cols.iter().map(cut).collect())
+                (len, chunks[c].cols.iter().map(|v| v.slice(start, len)).collect())
             }
         };
         Some(Batch { len, cols, sel: ones(len).into() })
@@ -909,19 +955,15 @@ impl<'a> Exec<'a> {
         build_types: Vec<Option<DataType>>,
     ) -> Result<JoinTable<'a>> {
         let gathered: Vec<_> = types.iter().zip(read).map(|(t, r)| r.then_some(*t)).collect();
-        let mut cols: Vec<Gathered> = gathered.iter().map(|t| Gathered::new(*t)).collect();
-        let (mut rows, mut count) = (Vec::new(), 0usize);
-        self.pipeline(right, read)?.work(&AtomicUsize::new(0), self.opts, &mut |b| {
-            rows.clear();
-            k::for_each_set(&b.sel, |i| rows.push(i as u32));
-            count += rows.len();
-            self.limits.check(count)?;
-            if count >= END as usize {
-                return Err(Error::ResourceLimit("join build side exceeds 2^32 rows".into()));
-            }
-            cols.iter_mut().zip(&b.cols).for_each(|(g, c)| g.append(c, &rows));
-            Ok(())
-        })?;
+        let held = AtomicUsize::new(0);
+        let p = self.pipeline(right, read)?;
+        let mut parts = self.fold(&p, || self.collector(&gathered, &held))?.into_iter();
+        let mut cols = parts.next().expect("at least one worker").cols;
+        parts.for_each(|p| cols.iter_mut().zip(p.cols).for_each(|(a, b)| a.concat(b)));
+        let count = held.into_inner();
+        if count >= END as usize {
+            return Err(Error::ResourceLimit("join build side exceeds 2^32 rows".into()));
+        }
         let cols: Vec<Vector> = cols.into_iter().zip(&gathered).map(|(g, t)| g.finish(*t)).collect();
         let build_keys: Vec<usize> = on.iter().map(|(_, r)| *r).collect();
         let mut next = vec![END; count];
@@ -958,7 +1000,13 @@ impl<'a> Exec<'a> {
             JoinIndex::Bytes(m)
         };
         let probe_keys = on.iter().map(|(l, _)| *l).collect();
-        Ok(JoinTable { probe_keys, probe_types, build_types, cols, index, next })
+        let unique = next.iter().all(|n| *n == END);
+        Ok(JoinTable { probe_keys, probe_types, build_types, cols, index, next, unique })
+    }
+
+    fn collector<'h>(&self, types: &[Option<DataType>], held: &'h AtomicUsize) -> Collect<'a, 'h> {
+        let cols = types.iter().map(|t| Gathered::new(*t)).collect();
+        Collect { cols, rows: vec![], held, limits: self.limits }
     }
 
     /// Materialise a sub-plan as columns.
@@ -975,14 +1023,9 @@ impl<'a> Exec<'a> {
                 let types: Vec<_> = self.types(node)?.into_iter().map(Some).collect();
                 let held = AtomicUsize::new(0);
                 let p = self.pipeline(node, &vec![true; types.len()])?;
-                let parts = self.fold(&p, || Collect {
-                    cols: types.iter().map(|t| Gathered::new(*t)).collect(),
-                    rows: vec![],
-                    held: &held,
-                    limits: self.limits,
-                })?;
+                let parts = self.fold(&p, || self.collector(&types, &held))?;
                 let chunk = |p: Collect<'a, '_>| Chunk {
-                    len: p.cols[0].valid.len(),
+                    len: p.cols[0].len,
                     cols: p.cols.into_iter().zip(&types).map(|(g, t)| g.finish(*t)).collect(),
                 };
                 Ok(parts.into_iter().map(chunk).collect())
@@ -995,7 +1038,7 @@ impl<'a> Exec<'a> {
         match node {
             Node::Sort { keys, input } => {
                 let mut rows = self.rows(input)?;
-                sort_rows(&mut rows, keys);
+                self.sort(&mut rows, keys);
                 Ok(rows)
             }
             Node::Limit { count, input } => {
@@ -1003,7 +1046,7 @@ impl<'a> Exec<'a> {
                 let keep = usize::try_from(*count).unwrap_or(usize::MAX);
                 if keep > MAX_TOP_ROWS {
                     let mut rows = self.rows(input)?;
-                    sort_rows(&mut rows, keys);
+                    self.sort(&mut rows, keys);
                     rows.truncate(keep);
                     return Ok(rows);
                 }
@@ -1022,21 +1065,25 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// Sort pieces in parallel. The standard sort then merges the sorted runs.
+    fn sort(&self, rows: &mut [Vec<Value>], keys: &[SortKey]) {
+        if self.opts.threads > 1 && rows.len() >= MIN_PARALLEL_SORT {
+            let piece = rows.len().div_ceil(self.opts.threads);
+            std::thread::scope(|s| {
+                rows.chunks_mut(piece).for_each(|c| {
+                    s.spawn(|| sort_rows(c, keys));
+                });
+            });
+        }
+        sort_rows(rows, keys);
+    }
+
     /// Run a pipeline into one partial state per worker. Every consumer is
     /// order-independent (SUM(f64) is exact), so neither the thread count nor
     /// scheduling can change the final result.
     fn fold<P: Partial<'a>>(&self, p: &Pipeline<'a>, new: impl Fn() -> P + Sync) -> Result<Vec<P>> {
-        self.fold_with(self.opts.threads, p, new)
-    }
-
-    fn fold_with<P: Partial<'a>>(
-        &self,
-        max_workers: usize,
-        p: &Pipeline<'a>,
-        new: impl Fn() -> P + Sync,
-    ) -> Result<Vec<P>> {
         let cursor = AtomicUsize::new(0);
-        let workers = if max_workers > 1 { max_workers.min(p.morsels(self.opts.batch)) } else { 1 };
+        let workers = if self.opts.threads > 1 { self.opts.threads.min(p.morsels(self.opts.batch)) } else { 1 };
         parallel(workers, |_| {
             let mut state = new();
             let r = p.work(&cursor, self.opts, &mut |b| state.consume(&b));
@@ -1102,51 +1149,85 @@ impl<'a> Exec<'a> {
         }
         let single_int = keys.len() == 1 && expr_field(&keys[0].1, &schema)?.0 == DataType::Int64;
         // Direct indexing pays when the slots fit in cache, or when there are
-        // enough rows per slot to repay clearing one array per worker.
+        // enough rows per slot to repay clearing the array.
         let bounds = match &keys[0].1 {
             Expr::Column(c) if single_int => self.int_bounds(input, *c),
             _ => None,
         };
         let input_rows = (p.batches(self.opts.batch) * self.opts.batch) as i128;
-        // Every worker needs its own array. With few rows per key, extra workers
-        // each see most groups, reduce nothing and leave a costly merge: on 10M
-        // rows and 2M keys, 5 workers were no faster than 1 (docs/decisions.md).
-        let mut workers = self.opts.threads;
-        let dense = bounds.filter(|(lo, hi)| {
-            let range = *hi as i128 - *lo as i128 + 1;
-            if range > 1 << 16 {
-                let useful = usize::try_from(input_rows / (8 * range)).unwrap_or(usize::MAX);
-                workers = workers.min(useful.max(1));
-            }
-            range <= 1 << 16 || range <= input_rows
-        });
-        let workers = if dense.is_some() { workers } else { self.opts.threads };
+        let range = bounds.map_or(i128::MAX, |(lo, hi)| hi as i128 - lo as i128 + 1);
+        let (threads, small) = (self.opts.threads, range <= 1 << 16);
+        let router = if !small && threads > 1 && range <= 4 * input_rows {
+            Router::range(bounds.expect("range is known"), 4 * threads)
+        } else {
+            Router::Hash { partitions: 2 * threads }
+        };
         let new = |dense| Groups::new(keys, aggs, &floats, single_int, dense, self.limits, simd);
-        let parts = self.fold_with(workers, &p, || new(dense))?;
-        if parts.len() == 1 {
-            return parts.into_iter().map(|g| g.finish(&types)).collect();
+        let local = bounds.filter(|_| small || threads == 1 && range <= input_rows);
+        let key_types: Vec<_> = types[..keys.len()].iter().map(|t| Some(*t)).collect();
+        let arg_types = aggs.iter().map(|a| a.arg.as_ref().map(|e| expr_field(e, &schema)).transpose());
+        let arg_types: Vec<_> = arg_types.map(|t| Ok(t?.map(|t| t.0))).collect::<Result<_>>()?;
+        let held = AtomicUsize::new(0);
+        let mut parts = self.fold(&p, || Spread {
+            groups: new(local),
+            seen: 0,
+            adaptive: threads > 1 && !small,
+            scattering: matches!(router, Router::Range { .. }),
+            router,
+            types: key_types.iter().chain(&arg_types).copied().collect(),
+            parts: vec![],
+            lists: vec![],
+            held: &held,
+        })?;
+        if parts.len() == 1 && parts[0].parts.is_empty() {
+            return Ok(vec![parts.remove(0).groups.finish(&types)?]);
         }
         // Merge by key partition, so that workers never touch the same group.
-        let found: usize = parts.iter().map(Groups::len).sum();
-        let merged = if found < MIN_PARALLEL_MERGE { 1 } else { self.opts.threads };
-        let routes = parallel(merged, |w| {
-            let mine = parts.iter().skip(w).step_by(merged);
-            Ok(mine.map(|p| p.route(merged)).collect::<Vec<_>>())
+        let found: usize = parts.iter().map(|p| p.groups.len()).sum();
+        let scattered = parts.iter().any(|p| !p.parts.is_empty());
+        let router = if scattered || found >= MIN_PARALLEL_MERGE {
+            router
+        } else {
+            Router::Hash { partitions: 1 }
+        };
+        let n = router.partitions();
+        let mut rows: Vec<Vec<Vec<Gathered>>> = (0..n).map(|_| vec![]).collect();
+        for p in &mut parts {
+            p.parts.drain(..).zip(&mut rows).for_each(|(cols, r)| r.push(cols));
+        }
+        let rows: Vec<_> = rows.into_iter().map(std::sync::Mutex::new).collect();
+        let workers = threads.min(n);
+        let routes = parallel(workers, |w| {
+            let mine = parts.iter().skip(w).step_by(workers);
+            Ok(mine.map(|p| p.groups.route(router)).collect::<Vec<_>>())
         })?;
-        let groups = AtomicUsize::new(0);
-        parallel(merged, |w| {
-            let mut g = new(None);
-            for (i, p) in parts.iter().enumerate() {
-                g.merge(p, &routes[i % merged][i / merged][w]);
+        let (next, total) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let done = parallel(workers, |_| {
+            let mut out = Vec::new();
+            loop {
+                let part = next.fetch_add(1, Ordering::Relaxed);
+                if part >= n {
+                    return Ok(out);
+                }
+                let mut g = new(router.bounds(part));
+                for (i, p) in parts.iter().enumerate() {
+                    g.merge(&p.groups, &routes[i % workers][i / workers][part]);
+                }
+                let mine = std::mem::take(&mut *rows[part].lock().expect("no worker panicked"));
+                for cols in mine {
+                    g.absorb(cols, &key_types, &arg_types, self.opts.batch)?;
+                }
+                self.limits.check(total.fetch_add(g.len(), Ordering::Relaxed) + g.len())?;
+                out.push(g.finish(&types)?);
             }
-            self.limits.check(groups.fetch_add(g.len(), Ordering::Relaxed) + g.len())?;
-            g.finish(&types)
-        })
+        })?;
+        Ok(done.into_iter().flatten().collect())
     }
 }
 
 /// LIMIT up to this many rows keeps only the best rows while scanning.
 const MAX_TOP_ROWS: usize = 10_000;
+const MIN_PARALLEL_SORT: usize = 20_000;
 /// Fewer groups than this merge faster on one thread than on several.
 const MIN_PARALLEL_MERGE: usize = 20_000;
 
@@ -1555,20 +1636,14 @@ impl<'a> Groups<'a> {
     }
 
     /// Group ids by partition. Equal keys land in equal partitions everywhere.
-    fn route(&self, partitions: usize) -> Vec<Vec<u32>> {
-        use std::hash::Hasher;
-        let mut out = vec![Vec::new(); partitions];
+    fn route(&self, router: Router) -> Vec<Vec<u32>> {
+        let mut out = vec![Vec::new(); router.partitions()];
         for g in 0..self.len() {
-            // A fixed seed, so all workers agree, unlike the tables' own seeds.
-            let mut h = IntHasher(0x2545_f491_4f6c_dd1d);
-            match &self.keys {
-                GroupKeys::Int(k) => {
-                    h.write_u64(k[g].unwrap_or(0) as u64);
-                    h.write_u64(u64::from(k[g].is_none()));
-                }
-                GroupKeys::Rows(k) => h.write(&k[g].0),
-            }
-            out[(h.finish() >> 32) as usize % partitions].push(g as u32);
+            let part = match &self.keys {
+                GroupKeys::Int(k) => router.int(k[g]),
+                GroupKeys::Rows(k) => router.bytes(&k[g].0),
+            };
+            out[part].push(g as u32);
         }
         out
     }
@@ -1587,7 +1662,7 @@ impl<'a> Groups<'a> {
         }
     }
 
-    fn finish(self, types: &[DataType]) -> Result<Chunk<'a>> {
+    fn finish(self, types: &[DataType]) -> Result<Chunk<'static>> {
         let len = self.len();
         let width = self.key_exprs.len();
         let mut cols: Vec<Vector> = match self.keys {
@@ -1606,15 +1681,23 @@ impl<'a> Groups<'a> {
     }
 }
 
-impl<'a> Partial<'a> for Groups<'a> {
-    fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
+type Inputs<'a> = (Vec<Vector<'a>>, Vec<Option<Vector<'a>>>);
+
+impl<'a> Groups<'a> {
+    /// Evaluate the keys and aggregate arguments of a batch.
+    fn inputs(&self, b: &Batch<'a>) -> Result<Inputs<'a>> {
         let ev = Eval { batch: b, simd: self.simd };
-        let kv = self.key_exprs.iter().map(|(_, e)| ev.eval(e)).collect::<Result<Vec<_>>>()?;
+        let keys = self.key_exprs.iter().map(|(_, e)| ev.eval(e)).collect::<Result<_>>()?;
+        let args = self.aggs.iter().map(|a| a.arg.as_ref().map(|e| ev.eval(e)).transpose());
+        Ok((keys, args.collect::<Result<_>>()?))
+    }
+
+    fn update(&mut self, len: usize, sel: &[u64], (kv, args): &Inputs<'a>) -> Result<()> {
         let mut ids = std::mem::take(&mut self.ids);
         ids.clear();
-        ids.resize(b.len, 0);
+        ids.resize(len, 0);
         if matches!(self.keys, GroupKeys::Int(_)) {
-            k::for_each_set(&b.sel, |i| ids[i] = self.locate_int(int_at(&kv[0], i)));
+            k::for_each_set(sel, |i| ids[i] = self.locate_int(int_at(&kv[0], i)));
         } else if let [Vector { data: Data::Dict(codes, d), valid }] = &kv[..] {
             // Look each distinct string up once, then group by code.
             let mut slots = match self.by_code.take() {
@@ -1622,7 +1705,7 @@ impl<'a> Partial<'a> for Groups<'a> {
                 _ => vec![0; d.len() + 1],
             };
             let mut buf = Vec::new();
-            k::for_each_set(&b.sel, |i| {
+            k::for_each_set(sel, |i| {
                 let null = valid.as_ref().is_some_and(|v| !get_bit(v, i));
                 let slot = if null { d.len() } else { codes[i] as usize };
                 if slots[slot] == 0 {
@@ -1635,23 +1718,160 @@ impl<'a> Partial<'a> for Groups<'a> {
             self.by_code = Some((d, slots));
         } else {
             let mut buf = Vec::new();
-            k::for_each_set(&b.sel, |i| {
+            k::for_each_set(sel, |i| {
                 buf.clear();
                 kv.iter().for_each(|c| encode_key(c, i, &mut buf));
                 ids[i] = self.locate_bytes(&buf, || kv.iter().map(|c| canonical(c.value(i))).collect());
             });
         }
         self.limits.check(self.len())?;
-        for (state, a) in self.states.iter_mut().zip(self.aggs) {
-            match &a.arg {
-                None => state.update(None, &b.sel, &ids),
-                Some(e) => {
-                    let v = ev.eval(e)?;
-                    state.update(Some(&v), &active(&b.sel, &v.valid), &ids);
-                }
+        for (state, arg) in self.states.iter_mut().zip(args) {
+            match arg {
+                None => state.update(None, sel, &ids),
+                Some(v) => state.update(Some(v), &active(sel, &v.valid), &ids),
             }
         }
         self.ids = ids;
+        Ok(())
+    }
+
+    /// Aggregate rows that a worker scattered into this partition.
+    fn absorb(
+        &mut self,
+        cols: Vec<Gathered<'a>>,
+        keys: &[Option<DataType>],
+        args: &[Option<DataType>],
+        batch: usize,
+    ) -> Result<()> {
+        let len = cols[0].len;
+        let types = keys.iter().chain(args);
+        let cols: Vec<Vector> = cols.into_iter().zip(types).map(|(g, t)| g.finish(*t)).collect();
+        for start in (0..len).step_by(batch) {
+            let n = batch.min(len - start);
+            let (k, a) = cols.split_at(keys.len());
+            let k = k.iter().map(|v| v.slice(start, n)).collect();
+            let a = a.iter().zip(args).map(|(v, t)| t.map(|_| v.slice(start, n))).collect();
+            self.update(n, &ones(n), &(k, a))?;
+        }
+        Ok(())
+    }
+}
+
+/// Assigns keys to partitions, identically on every worker.
+#[derive(Clone, Copy)]
+enum Router {
+    Hash { partitions: usize },
+    /// Partition `(key - min) >> shift`, so each covers a small dense range.
+    Range { min: i64, max: i64, shift: u32 },
+}
+
+impl Router {
+    fn range((min, max): (i64, i64), at_most: usize) -> Self {
+        let span = max.wrapping_sub(min) as u64;
+        let shift = (0..64).find(|s| (span >> s) < at_most as u64).expect("span >> 63 < 2");
+        Router::Range { min, max, shift }
+    }
+    fn partitions(self) -> usize {
+        match self {
+            Router::Hash { partitions } => partitions,
+            Router::Range { min, max, shift } => (max.wrapping_sub(min) as u64 >> shift) as usize + 1,
+        }
+    }
+    /// Key bounds of a partition, for direct indexing.
+    fn bounds(self, part: usize) -> Option<(i64, i64)> {
+        let Router::Range { min, max, shift } = self else { return None };
+        let low = min as i128 + ((part as i128) << shift);
+        let high = (low + (1i128 << shift) - 1).min(max as i128);
+        Some((low as i64, high as i64))
+    }
+    #[inline]
+    fn int(self, key: Option<i64>) -> usize {
+        match self {
+            Router::Hash { partitions } => {
+                Self::hash(partitions, |h| {
+                    std::hash::Hasher::write_u64(h, key.unwrap_or(0) as u64 ^ u64::from(key.is_none()));
+                })
+            }
+            Router::Range { min, shift, .. } => {
+                key.map_or(0, |k| (k.wrapping_sub(min) as u64 >> shift) as usize)
+            }
+        }
+    }
+    fn bytes(self, key: &[u8]) -> usize {
+        Self::hash(self.partitions(), |h| std::hash::Hasher::write(h, key))
+    }
+    #[inline]
+    fn hash(partitions: usize, feed: impl Fn(&mut IntHasher)) -> usize {
+        // A fixed seed, so all workers agree, unlike the tables' own seeds.
+        let mut h = IntHasher(0x2545_f491_4f6c_dd1d);
+        feed(&mut h);
+        ((h.0 >> 32) * partitions as u64 >> 32) as usize
+    }
+}
+
+/// Grouping state of one worker. It aggregates locally while that reduces the
+/// data. With about as many groups as rows it does not; rows are then only
+/// scattered by key partition, and each partition is aggregated once.
+struct Spread<'a, 'h> {
+    groups: Groups<'a>,
+    seen: usize,
+    adaptive: bool,
+    scattering: bool,
+    router: Router,
+    /// Keys, then aggregate arguments; `None` for COUNT(*).
+    types: Vec<Option<DataType>>,
+    parts: Vec<Vec<Gathered<'a>>>,
+    lists: Vec<Vec<u32>>,
+    /// Rows scattered by all workers together.
+    held: &'h AtomicUsize,
+}
+
+/// Local groups must at least outgrow the cache before scattering is considered.
+const MIN_SCATTER_GROUPS: usize = 32_768;
+
+impl<'a> Partial<'a> for Spread<'a, '_> {
+    fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
+        let inputs = self.groups.inputs(b)?;
+        let n = k::count(&b.sel) as usize;
+        self.seen += n;
+        // Scattered rows count as materialised. Out of budget, group locally.
+        let budget = self.groups.limits.max_materialized_rows;
+        if !self.scattering || self.held.fetch_add(n, Ordering::Relaxed) + n > budget {
+            self.groups.update(b.len, &b.sel, &inputs)?;
+            let groups = self.groups.len();
+            self.scattering |=
+                self.adaptive && groups > MIN_SCATTER_GROUPS && groups * 2 > self.seen;
+            return Ok(());
+        }
+        if self.parts.is_empty() {
+            let row = || self.types.iter().map(|t| Gathered::new(*t)).collect();
+            self.parts = (0..self.router.partitions()).map(|_| row()).collect();
+            self.lists = vec![vec![]; self.parts.len()];
+        }
+        let (kv, args) = &inputs;
+        let (router, lists) = (self.router, &mut self.lists);
+        if matches!(self.groups.keys, GroupKeys::Int(_)) {
+            k::for_each_set(&b.sel, |i| lists[router.int(int_at(&kv[0], i))].push(i as u32));
+        } else {
+            let mut buf = Vec::new();
+            k::for_each_set(&b.sel, |i| {
+                buf.clear();
+                kv.iter().for_each(|c| encode_key(c, i, &mut buf));
+                lists[router.bytes(&buf)].push(i as u32);
+            });
+        }
+        for (rows, cols) in lists.iter_mut().zip(&mut self.parts) {
+            if rows.is_empty() {
+                continue;
+            }
+            let vectors = kv.iter().map(Some).chain(args.iter().map(Option::as_ref));
+            for (g, v) in cols.iter_mut().zip(vectors) {
+                if let Some(v) = v {
+                    g.append(v, rows);
+                }
+            }
+            rows.clear();
+        }
         Ok(())
     }
 }

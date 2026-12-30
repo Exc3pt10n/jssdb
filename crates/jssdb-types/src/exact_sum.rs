@@ -154,37 +154,41 @@ impl ExactSum {
 }
 
 /// Accumulator with one wide bin per exponent: less work per value than
-/// `ExactSum` but 32 KiB of state, so it only suits ungrouped aggregation.
+/// `ExactSum` but 128 KiB of state, so it only suits ungrouped aggregation.
 /// Bins are i128 and need no overflow checks below 2^43 rows.
 pub struct BinnedSum {
-    bins: Box<[i128; 2048]>,
+    /// Four lanes per exponent. Consecutive values often share an exponent;
+    /// spreading them avoids waiting for the previous store to the same bin.
+    bins: Box<[[i128; 4]; 2048]>,
 }
 
 impl Default for BinnedSum {
     fn default() -> Self {
-        BinnedSum { bins: Box::new([0; 2048]) }
+        BinnedSum { bins: Box::new([[0; 4]; 2048]) }
     }
 }
 
 impl BinnedSum {
+    /// Any `lane` is correct; pass a running index for speed.
     #[inline(always)]
-    pub fn add(&mut self, x: f64) {
+    pub fn add(&mut self, x: f64, lane: usize) {
         let bits = x.to_bits();
         let exp = ((bits >> 52) & 0x7ff) as usize;
         let mant = ((bits & ((1 << 52) - 1)) | (u64::from(exp != 0) << 52)) as i64;
         let sign = (bits as i64) >> 63;
         // Bin 2047 is garbage for inf/NaN; callers route those to `add_special`.
-        self.bins[exp] += i128::from((mant ^ sign) - sign);
+        self.bins[exp][lane % 4] += i128::from((mant ^ sign) - sign);
     }
 
     /// Drain into `out`. Bin 2047 must never have been touched.
     pub fn drain_into(&mut self, out: &mut ExactSum) {
-        for (exp, b) in self.bins.iter_mut().enumerate() {
-            if *b != 0 {
+        for (exp, lanes) in self.bins.iter_mut().enumerate() {
+            let b: i128 = lanes.iter().sum();
+            if b != 0 {
                 debug_assert!(exp != 2047);
-                out.add_scaled(*b, exp.max(1) - 1);
-                *b = 0;
+                out.add_scaled(b, exp.max(1) - 1);
             }
+            *lanes = [0; 4];
         }
     }
 }
@@ -195,9 +199,9 @@ mod tests {
 
     fn both(xs: &[f64]) -> f64 {
         let (mut a, mut b, mut out) = (ExactSum::new(), BinnedSum::default(), ExactSum::new());
-        for &x in xs {
+        for (i, &x) in xs.iter().enumerate() {
             a.add(x);
-            if x.is_finite() { b.add(x) } else { out.add(x) }
+            if x.is_finite() { b.add(x, i) } else { out.add(x) }
         }
         b.drain_into(&mut out);
         let (r, s) = (a.finish(), out.finish());
