@@ -135,6 +135,8 @@ synced, then the manifest is replaced: write `MANIFEST.tmp`, sync it, rename it 
 `MANIFEST`, sync the directory. The rename is the commit point. Then `MANIFEST.copy` is written in
 place and synced, and only after that are files no longer named deleted, by the next open if necessary.
 `Store::switch_tables` does this for any number of tables with one manifest, so all of them change or none.
+`Store::commit_with` also changes rows of other tables in the same step: it copies the log, adds the entry for these rows, and lets the
+manifest name the new log together with the new tables.
 
 **Append.** One log entry holds all rows of the call. It is written and synced before the
 call returns. Entries name the table's file id, so entries for a table that was since dropped
@@ -183,7 +185,7 @@ that size has been compared with the length of the file.
 
 ### What survives a crash
 
-The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`, `switch_tables`, or one
+The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`, `switch_tables`, `commit_with`, or one
 `append`, `replace_rows` or `commit` with all its rows. There is nothing that spans calls.
 
 - After a crash of the process, opening yields every call that had returned successfully, in
@@ -194,7 +196,7 @@ The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`
   refuses further writes. Reads show the state without that call. Reopening decides it.
 - The exception is a checkpoint, or creating or replacing tables, that fails before its commit. It changes nothing, and the handle goes on.
 
-A `Store` itself knows no transactions over several calls. The [server](server.md#transactions) builds them on `commit`,
+A `Store` itself knows no transactions over several calls. The [server](server.md#transactions) builds them on `commit_with`,
 with snapshot isolation. Constraints other than types and NOT NULL do not exist. One `Store` may have the
 directory open; readers in other processes are locked out too.
 

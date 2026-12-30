@@ -56,7 +56,7 @@ impl Lost {
 fn settles(op: &Op) -> Vec<&'static str> {
     match op {
         Op::Replace(n, _) | Op::Drop(n) => vec![*n],
-        Op::Switch(changes) => changes.iter().map(|(n, _)| *n).collect(),
+        Op::Switch(changes) | Op::Both(_, changes) => changes.iter().map(|(n, _)| *n).collect(),
         _ => vec![],
     }
 }
@@ -150,7 +150,7 @@ pub fn history(r: &mut Rng, model: &Database, lost: &Lost, len: usize) -> Vec<Op
         let concerned = |(n, ..): &(&str, _, _)| lost.0.contains_key(*n);
         let changes_lost = match &next {
             Op::Append(n, _) | Op::ReplaceRows(n, ..) => lost.0.contains_key(*n),
-            Op::Commit(changes) => changes.iter().any(concerned),
+            Op::Commit(changes) | Op::Both(changes, _) => changes.iter().any(concerned),
             _ => false,
         };
         if changes_lost || lost.concerns(&next) && ops.len() < len / 2 {

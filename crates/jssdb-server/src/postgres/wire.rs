@@ -46,7 +46,6 @@ impl From<Failure> for Problem {
             "file" => "22P04",
             "conflict" => "40001",
             "aborted" => "25P02",
-            "transaction" if f.message.contains("cannot be part") => "25001",
             "transaction" => "25P01",
             "limit" => "54000",
             "timeout" | "cancelled" => "57014",
