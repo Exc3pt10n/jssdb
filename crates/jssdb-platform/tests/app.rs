@@ -315,6 +315,75 @@ fn entries_become_differences() {
 }
 
 #[test]
+fn sums_are_spread_over_the_cells_below() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "plan", store.database()).unwrap();
+    // None stands for the sum.
+    let put = |key: [Option<&str>; 2], seen, new, reach: &Reach, store: &mut Store| {
+        let e = Entry { planning: "plan", version: "plan", key: key.map(|k| k.map(String::from)).to_vec(), seen, new, user: "x" };
+        jssdb_platform::spread(&p, &e, &key.map(|k| k.is_none()), &ist, reach, store)
+    };
+    let plan = |store: &Store| {
+        let m = mask(&p, "plan", "plan", &ist, &Reach::All, store.database()).unwrap();
+        m.lines.iter().map(|l| l.1.iter().map(|c| c.plan.unwrap_or(0)).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    // Ist: A 11 and 0, B 100 and 1000, C 10000 and 0.
+    let done = put([None, Some("1")], "", "20.222", &Reach::All, &mut store).unwrap();
+    assert_eq!((done.as_str(), plan(&store)), ("Verteilt wie das Ist. Geänderte Werte: 3.", vec![vec![22, 0], vec![200, 0], vec![20000, 0]]));
+    // Now along the plan, although ist is different.
+    assert!(put([None, None], "20.222", "10.111", &Reach::All, &mut store).unwrap().contains("wie der bisherige Plan"));
+    assert_eq!(plan(&store), [[11, 0], [100, 0], [10000, 0]]);
+    assert!(matches!(put([None, None], "20.222", "1", &Reach::All, &mut store), Err(Refused::Changed(m)) if m.contains("auf 10.111 ")));
+    // A month that nobody has planned yet, with the shares of the others.
+    let done = put([None, Some("3")], "", "1.011", &Reach::All, &mut store).unwrap();
+    assert!(done.contains("mit den Anteilen der übrigen"), "{done}");
+    assert_eq!(plan(&store), [[11, 0, 1], [100, 0, 10], [10000, 0, 1000]]);
+    // Nothing goes to cells that somebody may not see, nor does the sum tell of them.
+    let reach = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    assert!(matches!(put([None, Some("1")], "10.111", "5", &reach, &mut store), Err(Refused::Changed(m)) if m.contains("auf 11 ")));
+    put([None, None], "12", "24", &reach, &mut store).unwrap();
+    assert_eq!(plan(&store), [[22, 0, 2], [100, 0, 10], [10000, 0, 1000]]);
+    for key in ["B", "neu"] {
+        assert!(matches!(put([Some(key), None], "", "5", &reach, &mut store), Err(Refused::Wrong(m)) if m.contains("keine Werte")));
+    }
+    // To nothing.
+    put([None, None], "11.134", "", &Reach::All, &mut store).unwrap();
+    assert!(plan(&store).iter().flatten().all(|v| *v == 0));
+}
+
+#[test]
+fn scenarios_build_on_versions() {
+    let f = with_roles();
+    f.change("p/planungen/plan.yaml", "versionen: [plan]\n", "versionen: [plan, forecast]\nszenarien: {gut: plan, sehr_gut: gut}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "plan", store.database()).unwrap();
+    let mut put = |version, seen, new| {
+        let e = Entry { planning: "plan", version, key: vec![Some("A".into()), Some("1".into())], seen, new, user: "x" };
+        enter(&p, &e, &Reach::All, &mut store).unwrap();
+        ["plan", "forecast", "gut", "sehr_gut"].map(|v| mask(&p, "plan", v, &ist, &Reach::All, store.database()).unwrap().totals.1.plan)
+    };
+    assert_eq!(put("plan", "", "100"), [Some(100), None, Some(100), Some(100)]);
+    assert_eq!(put("gut", "100", "120"), [Some(100), None, Some(120), Some(120)]);
+    assert_eq!(put("sehr_gut", "120", "150"), [Some(100), None, Some(120), Some(150)]);
+    // What changes below comes through.
+    assert_eq!(put("plan", "100", "90"), [Some(90), None, Some(110), Some(140)]);
+    assert_eq!(put("forecast", "", "1"), [Some(90), Some(1), Some(110), Some(140)]);
+    drop(store);
+    assert_eq!(f.query("SELECT version, differenz FROM plan_journal ORDER BY zeit"), ["plan|100", "gut|20", "sehr_gut|30", "plan|-10", "forecast|1"]);
+    for (wrong, message) in [("{a: b, b: plan}", "braucht eine Version"), ("{plan: forecast}", "gibt es schon"), ("{ist: plan}", "gibt es schon"), ("{a: a}", "braucht eine Version"), ("[a]", "muss so aussehen")] {
+        f.change("p/planungen/plan.yaml", "{gut: plan, sehr_gut: gut}", wrong);
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains("plan.yaml:6") && e.contains(message), "{e}");
+        f.change("p/planungen/plan.yaml", wrong, "{gut: plan, sehr_gut: gut}");
+    }
+}
+
+#[test]
 fn the_browser_is_served_and_other_pages_are_not() {
     let f = sales();
     f.ok(&["ausfuehren", "@p"]);
@@ -335,7 +404,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let ours = format!("{host}Origin: http://{addr}\r\nX-JSSDB: 1\r\n");
     let mask = "/api/planung?name=absatz_planung&version=plan";
     assert!(ask("GET", "/", &host, "").contains("<html lang=\"de\">"));
-    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","versionen":["plan"],"uebernehmen":true}"#));
+    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","versionen":["plan"],"szenarien":{},"uebernehmen":true}"#));
     let report = ask("GET", "/api/bericht?name=absatz_bericht", &host, "");
     assert!(report.contains(r#""110""#), "{report}");
     assert!(ask("POST", "/api/uebernehmen", &ours, "name=absatz_planung&version=plan").contains("200 OK"));
@@ -344,6 +413,9 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let answer = ask("POST", "/api/planung", &ours, &format!("{cell}1.000"));
     assert!(answer.contains(r#""gesamt":["356","1.246"]"#), "{answer}");
     assert!(ask("POST", "/api/planung", &ours, &format!("{cell}5")).starts_with("HTTP/1.1 409"));
+    let sum = "name=absatz_planung&version=plan&alle=&alle=&gesehen=1.246&neu=2.492";
+    let answer = ask("POST", "/api/planung", &ours, sum);
+    assert!(answer.contains(r#""meldung":"Verteilt"#) && answer.contains(r#""gesamt":["356","2.492"]"#), "{answer}");
 
     // Another page, another name for this computer, a form without the header.
     for headers in [

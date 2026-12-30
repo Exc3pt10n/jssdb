@@ -83,7 +83,7 @@ impl From<String> for Refused {
 
 pub fn planning<'a>(p: &'a Project, name: &str, version: &str) -> Result<&'a Planning, String> {
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
-    if !plan.versions.iter().any(|(v, _)| v == version) {
+    if !plan.writable().any(|v| v == version) {
         return Err(format!("die Planung '{name}' hat keine Version '{version}', in die man schreiben kann"));
     }
     Ok(plan)
@@ -109,7 +109,8 @@ fn planned(name: &str, plan: &Planning, version: &str, db: &Database) -> Result<
         return Err("für diese Planung gibt es noch keine Daten. Zuerst: jssdb app ausfuehren".into());
     }
     // Names of versions contain nothing to escape.
-    let from = format!("{} WHERE {} = '{version}'", ident(&table), ident(Journal::VERSION));
+    let layers: Vec<_> = plan.layers(version).iter().map(|v| format!("'{v}'")).collect();
+    let from = format!("{} WHERE {} IN ({})", ident(&table), ident(Journal::VERSION), layers.join(", "));
     sums(plan, Journal::DIFFERENCE, &from, db)
 }
 
@@ -204,35 +205,120 @@ fn number(text: &str, f: &Field) -> Result<i64, String> {
     }
 }
 
+/// The values of an entry. Where `all` is true there is none.
+fn values(traits: &[Field], key: &[Option<String>], all: &[bool]) -> Result<Vec<Option<Value>>, String> {
+    if traits.len() != key.len() || traits.len() != all.len() {
+        return Err("die Merkmale der Planung haben sich geändert. Lade die Seite neu".into());
+    }
+    let mut out = Vec::new();
+    for ((f, text), all) in traits.iter().zip(key).zip(all) {
+        let ty = Type { ty: f.ty, meaning: f.meaning };
+        out.push(match text.as_deref().map(|t| (t, csv::value(t, ty, &Format::default()))) {
+            _ if *all => None,
+            None => Some(Value::Null),
+            Some((t, None | Some(Value::Null))) => return Err(format!("'{t}' ist kein Wert vom Typ {} für '{}'", ty.name(), f.name)),
+            Some((_, v)) => v,
+        });
+    }
+    Ok(out)
+}
+
+/// Refuse an entry if the user has seen something else than `current`.
+fn unchanged(seen: &str, measure: &Field, current: i64) -> Result<(), Refused> {
+    if number(seen, measure)? == current {
+        return Ok(());
+    }
+    let now = show_measure(measure, &Value::Int64(current));
+    Err(Refused::Changed(format!("jemand hat den Wert inzwischen auf {now} geändert. Deine Eingabe wurde nicht gespeichert")))
+}
+
+/// Split a total in proportion to weights, exactly to the last digit. `None` if they say nothing
+/// about proportions: all are 0, or some are negative and others positive.
+fn split(total: i64, weights: &[i64]) -> Option<Vec<i64>> {
+    let sum: i128 = weights.iter().map(|w| i128::from(*w)).sum();
+    if sum == 0 || weights.iter().any(|w| (*w < 0) != (sum < 0) && *w != 0) {
+        return None;
+    }
+    // Each share is rounded down. What is left goes to those that lost most.
+    let (sum, sign) = (sum.abs(), sum.signum());
+    let exact = |w: &i64| i128::from(total) * i128::from(*w) * sign;
+    let mut shares: Vec<i128> = weights.iter().map(|w| exact(w).div_euclid(sum)).collect();
+    let left = i128::from(total) - shares.iter().sum::<i128>();
+    let mut order: Vec<usize> = (0..weights.len()).filter(|i| weights[*i] != 0).collect();
+    order.sort_by_key(|i| std::cmp::Reverse(exact(&weights[*i]).rem_euclid(sum)));
+    for i in order.into_iter().take(usize::try_from(left).ok()?) {
+        shares[i] += 1;
+    }
+    shares.into_iter().map(|s| i64::try_from(s).ok()).collect()
+}
+
+/// Set a sum and spread it over the cells below, all or nothing. `all` tells over which `Merkmale`
+/// the sum goes. The shares follow the plan, or `ist` where nothing is planned. If there are no
+/// cells yet, as in a new month, they follow those of the other months. Says what was done.
+pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Reach, store: &mut Store) -> Result<String, Refused> {
+    let plan = planning(p, e.planning, e.version)?;
+    let gate = gate(p, plan, reach, store.database())?;
+    let (fields, planned) = planned(e.planning, plan, e.version, store.database())?;
+    let (measure, traits) = fields.split_last().ok_or("die Kennzahl fehlt".to_string())?;
+    let wanted = values(traits, &e.key, all)?;
+    let mut cells: BTreeMap<&Key, (i64, i64)> = BTreeMap::new();
+    for (key, v) in &planned {
+        cells.entry(key).or_default().0 = *v;
+    }
+    for (key, v) in &actual.sums {
+        cells.entry(key).or_default().1 = *v;
+    }
+    cells.retain(|key, _| gate.admits(&key.0));
+    let fits = |key: &Key| key.0.iter().zip(&wanted).all(|(v, w)| w.as_ref().is_none_or(|w| w == v));
+    let mut below: BTreeMap<Key, (i64, i64)> = cells.iter().filter(|(k, _)| fits(k)).map(|(k, c)| ((*k).clone(), *c)).collect();
+    let current = below.keys().filter_map(|k| planned.get(k)).try_fold(0i64, |a, b| a.checked_add(*b)).ok_or("eine Summe wird zu groß".to_string())?;
+    unchanged(e.seen, measure, current)?;
+    let new = below.is_empty();
+    if new {
+        for (key, c) in cells {
+            let moved = Key(key.0.iter().zip(&wanted).map(|(v, w)| w.as_ref().unwrap_or(v).clone()).collect());
+            if gate.admits(&moved.0) {
+                let sum = below.entry(moved).or_default();
+                *sum = sum.0.checked_add(c.0).zip(sum.1.checked_add(c.1)).ok_or("eine Summe wird zu groß".to_string())?;
+            }
+        }
+    }
+    if below.is_empty() {
+        return Err(Refused::Wrong("hier gibt es keine Werte, auf die sich die Summe verteilen ließe".into()));
+    }
+    let total = number(e.new, measure)?;
+    let (plans, actuals): (Vec<i64>, Vec<i64>) = below.values().copied().unzip();
+    let ways = [(plans, "wie der bisherige Plan"), (actuals, "wie das Ist"), (vec![1; below.len()], "gleichmäßig")];
+    let (shares, how) = ways.iter().find_map(|(w, how)| Some((split(total, w)?, how))).ok_or("der Wert ist zu groß".to_string())?;
+    let mut entries = Vec::new();
+    for (key, share) in below.into_keys().zip(shares) {
+        let before = planned.get(&key).copied().unwrap_or(0);
+        let difference = share.checked_sub(before).ok_or("der Wert ist zu groß".to_string())?;
+        if difference != 0 {
+            entries.push((key.0, difference));
+        }
+    }
+    let count = entries.len();
+    if count > 0 {
+        append(e.planning, e.version, entries, e.user, store)?;
+    }
+    let other = if new { ", mit den Anteilen der übrigen Zeilen oder Spalten" } else { "" };
+    Ok(format!("Verteilt {how}{other}. Geänderte Werte: {count}."))
+}
+
 /// Write the difference to what is planned now. Durable when it returns.
 pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result<(), Refused> {
     let plan = planning(p, e.planning, e.version)?;
     let gate = gate(p, plan, reach, store.database())?;
     let (fields, planned) = planned(e.planning, plan, e.version, store.database())?;
     let (measure, traits) = fields.split_last().ok_or("die Kennzahl fehlt".to_string())?;
-    if traits.len() != e.key.len() {
-        return Err(Refused::Wrong("die Merkmale der Planung haben sich geändert. Lade die Seite neu".into()));
-    }
-    let mut key = Vec::new();
-    for (f, text) in traits.iter().zip(&e.key) {
-        let ty = Type { ty: f.ty, meaning: f.meaning };
-        key.push(match text.as_deref().map(|t| (t, csv::value(t, ty, &Format::default()))) {
-            None => Value::Null,
-            Some((t, None | Some(Value::Null))) => {
-                return Err(Refused::Wrong(format!("'{t}' ist kein Wert vom Typ {} für '{}'", ty.name(), f.name)));
-            }
-            Some((_, Some(v))) => v,
-        });
-    }
+    let key: Vec<Value> = values(traits, &e.key, &vec![false; e.key.len()])?.into_iter().flatten().collect();
     // Before anything is said about the value.
     if !gate.admits(&key) {
         return Err(Refused::Wrong("für diese Merkmale hast du keine Rechte".into()));
     }
     let current = planned.get(&Key(key.clone())).copied().unwrap_or(0);
-    if number(e.seen, measure)? != current {
-        let now = show_measure(measure, &Value::Int64(current));
-        return Err(Refused::Changed(format!("jemand hat den Wert inzwischen auf {now} geändert. Deine Eingabe wurde nicht gespeichert")));
-    }
+    unchanged(e.seen, measure, current)?;
     let difference = number(e.new, measure)?.checked_sub(current).ok_or("der Wert ist zu groß".to_string())?;
     if difference != 0 {
         append(e.planning, e.version, vec![(key, difference)], e.user, store)?;
@@ -262,4 +348,35 @@ pub fn copy_actual(p: &Project, name: &str, version: &str, user: &str, store: &m
         return Err("es gibt keine Ist-Werte".into());
     }
     append(name, version, entries, user, store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split;
+
+    #[test]
+    fn shares_add_up_to_the_total() {
+        assert_eq!(split(100, &[1, 1, 1]).unwrap(), [34, 33, 33]);
+        assert_eq!(split(100, &[-1, -3, 0]).unwrap(), [25, 75, 0]);
+        assert_eq!(split(0, &[5, 7]).unwrap(), [0, 0]);
+        assert_eq!((split(5, &[0, 0]), split(5, &[1, -1]), split(5, &[3, -1])), (None, None, None));
+        let mut seed = 7u64;
+        let mut random = |limit: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % limit
+        };
+        for _ in 0..2000 {
+            let weights: Vec<i64> = (0..=random(9)).map(|_| random(1000) as i64).collect();
+            let total = random(1 << 30) as i64 - (1 << 29);
+            let Some(shares) = split(total, &weights) else { continue };
+            let sum: i64 = weights.iter().sum();
+            assert_eq!(shares.iter().sum::<i64>(), total);
+            for (s, w) in shares.iter().zip(&weights) {
+                let exact = total as f64 * *w as f64 / sum as f64;
+                assert!((*s as f64 - exact).abs() < 1.0 && (*w != 0 || *s == 0), "{total} {weights:?} {shares:?}");
+            }
+        }
+        // Nothing overflows on the way.
+        assert_eq!(split(i64::MAX, &[i64::MAX, i64::MAX]).unwrap().iter().map(|s| i128::from(*s)).sum::<i128>(), i128::from(i64::MAX));
+    }
 }

@@ -111,6 +111,8 @@ basis: absatz_sicht
 merkmale: [produkt, monat]
 kennzahl: menge
 versionen: [plan, forecast]  # 'ist' always exists and cannot be written
+szenarien:                   # optional: versions that hold only what differs from another
+  optimistisch: plan
 ```
 
 YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is text, so `nein` stays `nein`.
@@ -170,6 +172,8 @@ People can enter plans during a run. They wait only while its results are stored
 A planning form shows the last `Merkmal` of the planning across and the others down. Each cell has the plan in the field and `ist` below. Every entry is saved when the field is left, and the answer brings all sums anew. New products or months are added by name.
 
 - **Nothing is overwritten.** An entry adds a row to `<name>_journal`: version, `Merkmale`, the difference to the value before, the user and the time (UTC). The plan is the sum of the differences.
+- **Sums can be entered too.** A new sum of a row, a column or everything is spread over the values below it, in one step and exact to the last digit. The shares follow the plan; where nothing is planned yet, `ist`; if that says nothing either, all get the same. In a new month or for a new product, which have no values yet, the shares are those of the other columns or rows. Mixed signs count as saying nothing. The message says which way it was.
+- **A scenario** shows the version that it builds on plus its own differences, without a copy. If the value below changes from 100 to 90, a scenario that had made 120 of it shows 110. Scenarios can build on scenarios that stand above them.
 - **Several windows.** The page sends the value it had shown. If the plan has changed since, the entry is refused and the page shows the new value.
 - **Ist-Werte übernehmen** starts a version with the values of `ist`. It is offered only while the version is empty.
 - **Modell und Daten laden** does what `ausfuehren` does and reads the model again. Use it while the page runs, because the other commands that need the database cannot open it then.

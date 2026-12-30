@@ -135,7 +135,7 @@ async function open() {
   } else {
     const planning = app.planungen.find((p) => p.name === name);
     if (!planning) throw new Error(`Die Planung '${name}' gibt es nicht.`);
-    const at = { name, version: version || planning.versionen[0], versions: planning.versionen, copy: planning.uebernehmen };
+    const at = { name, version: version || planning.versionen[0], versions: planning.versionen, scenarios: planning.szenarien, copy: planning.uebernehmen };
     const data = await ask("/api/planung", { name, version: at.version });
     if (mine === turn) showMask(at, data);
   }
@@ -158,6 +158,8 @@ function showReport(r) {
 }
 
 const EMPTY = ["", ""];
+/** In place of a value: the sum over all of them. */
+const ALL = ["Summe", { alle: true }];
 const same = (a, b) => JSON.stringify(a.map((v) => v[1])) === JSON.stringify(b.map((v) => v[1]));
 
 /** Add to the answer of the server what the user added and nobody has filled yet. */
@@ -179,9 +181,9 @@ function showMask(at, m) {
   const empty = !m.gesamt[1];
   const mine = withAdded(at, m);
   const again = () => attempt(async () => showMask(at, await ask("/api/planung", { name: at.name, version: at.version })));
-  $("hinweis").textContent = `${m.kennzahl}. Im Feld steht der Plan, darunter das Ist.`;
+  $("hinweis").textContent = `${m.kennzahl}. Im Feld steht der Plan, darunter das Ist. Eine neue Summe wird auf die Werte verteilt.`;
 
-  const version = el("select", {}, ...at.versions.map((v) => el("option", { value: v, textContent: v, selected: v === at.version })));
+  const version = el("select", {}, ...at.versions.map((v) => el("option", { value: v, textContent: at.scenarios[v] ? `${v} (baut auf ${at.scenarios[v]} auf)` : v, selected: v === at.version })));
   version.addEventListener("change", () => { location.hash = address("planung", at.name, version.value); });
   const adder = (label, names, add) => {
     const fields = names.map((n) => el("input", { required: true, placeholder: n, ariaLabel: n }));
@@ -212,30 +214,33 @@ function showMask(at, m) {
   }
   $("aktionen").replaceChildren(...actions);
 
-  const sum = ([actual, plan]) => el("td", { className: "summe" }, plan || "–", el("span", { className: "ist", textContent: actual }));
+  const field = ([actual, plan], key, row, column) => {
+    const input = el("input", { value: plan, inputMode: "decimal", autocomplete: "off" });
+    input.ariaLabel = `Plan ${key.map((k) => k[0]).join(", ")}`;
+    input.dataset.at = `${row}/${column}`;
+    input.dataset.key = JSON.stringify(key.map((k) => k[1]));
+    input.seen = plan;
+    input.sent = plan;
+    // A field that was filled again after an answer sends no "change", so leaving it counts too.
+    for (const event of ["change", "blur"]) input.addEventListener(event, () => save(at, key, input));
+    const className = key.includes(ALL) ? "plan summe" : "plan";
+    return el("td", { className }, input, el("span", { className: "ist", textContent: actual }));
+  };
   const top = el("tr", {}, ...m.zeilen.map((z) => head(z, { className: "links" })));
   for (const [shown] of m.werte) top.append(head(m.spalte ? shown : m.kennzahl));
   if (m.spalte) top.append(head("Summe"));
   const lines = m.daten.map(([keys, cells, total], row) => {
     const line = el("tr", {}, ...keys.map(([shown]) => rowHead(shown)));
-    cells.forEach(([actual, plan], column) => {
-      const key = m.spalte ? [...keys, m.werte[column]] : keys;
-      const input = el("input", { value: plan, inputMode: "decimal", autocomplete: "off" });
-      input.ariaLabel = `Plan ${key.map((k) => k[0]).join(", ")}`;
-      input.dataset.at = `${row}/${column}`;
-      input.dataset.key = JSON.stringify(key.map((k) => k[1]));
-      input.seen = plan;
-      input.sent = plan;
-      // A field that was filled again after an answer sends no "change", so leaving it counts too.
-      for (const event of ["change", "blur"]) input.addEventListener(event, () => save(at, key, input));
-      line.append(el("td", { className: "plan" }, input, el("span", { className: "ist", textContent: actual })));
+    cells.forEach((cell, column) => {
+      line.append(field(cell, m.spalte ? [...keys, m.werte[column]] : keys, row, column));
     });
-    if (m.spalte) line.append(sum(total));
+    if (m.spalte) line.append(field(total, [...keys, ALL], row, cells.length));
     return line;
   });
   const bottom = el("tr", {}, ...m.zeilen.map((_, i) => el("th", { className: "summe links", textContent: i ? "" : "Summe" })));
-  bottom.append(...m.summen.map(sum));
-  if (m.spalte) bottom.append(sum(m.gesamt));
+  const every = m.zeilen.map(() => ALL);
+  m.summen.forEach((cell, column) => bottom.append(field(cell, m.spalte ? [...every, m.werte[column]] : every, m.daten.length, column)));
+  if (m.spalte) bottom.append(field(m.gesamt, [...every, ALL], m.daten.length, m.summen.length));
 
   // The table is new, but the user is still in the same place of it, perhaps while typing.
   const old = document.activeElement?.dataset?.key ? document.activeElement : null;
@@ -267,10 +272,11 @@ function save(at, key, input) {
   say("Speichert …");
   queue = queue.then(() => attempt(async () => {
     const values = [["name", at.name], ["version", at.version], ["gesehen", input.seen], ["neu", entry]];
-    for (const [, v] of key) values.push(v === null ? ["leer", ""] : ["merkmal", v]);
+    for (const [, v] of key) values.push(v === null ? ["leer", ""] : v.alle ? ["alle", ""] : ["merkmal", v]);
     let mask = null;
+    let done = "";
     try {
-      mask = await ask("/api/planung", values, true);
+      ({ meldung: done, maske: mask } = await ask("/api/planung", values, true));
       input.seen = entry;
       input.removeAttribute("aria-invalid");
     } catch (e) {
@@ -285,7 +291,7 @@ function save(at, key, input) {
     if (waiting > 0) return;
     if (mask && mine === turn) showMask(at, mask);
     if (failures.length) say(failures.join("\n"), true);
-    else say("Gespeichert.");
+    else say(done);
     failures = [];
   }));
 }
