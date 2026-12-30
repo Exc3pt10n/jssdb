@@ -44,7 +44,8 @@ cargo run --release --bin jssdb -- run examples/revenue.jqir --table orders=exam
 ```
 
 `jssdb check --data DIR` reports damaged tables without changing anything, and `--salvage` lets other
-commands work with the intact ones. `jssdb` without arguments lists all commands.
+commands work with the intact ones. `jssdb recover NAME --data DIR` shows which rows of a damaged table are
+intact and can store them. `jssdb` without arguments lists all commands.
 
 `--backend auto` pays off only for repeated queries in one process, so mainly with `serve`; run
 `jssdb calibrate FILE` first and pass `--telemetry FILE`. With `--learned FILE` the next process goes on with

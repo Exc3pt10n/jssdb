@@ -371,7 +371,7 @@ impl Engine {
             (BackendId::Jit { .. }, Some(s)) => {
                 let o = JitOptions { threads };
                 match self.jit.execute_with(&s.aggregate, db, o, cancel)? {
-                    JitOutcome::Executed(r, stats) => (self.finish(s, r, cancel)?, stats.compile_time),
+                    JitOutcome::Executed(r, stats) => (self.finish(s, r, threads, cancel)?, stats.compile_time),
                     JitOutcome::Unsupported(_) => return Ok(Attempt::Refused),
                 }
             }
@@ -379,7 +379,7 @@ impl Engine {
                 let Ok(gpu) = &self.gpu else { return Ok(Attempt::Refused) };
                 match gpu.execute_with(&s.aggregate, db, cancel)? {
                     GpuOutcome::Done { result, timings: t } => {
-                        (self.finish(s, result, cancel)?, t.compile + t.prepare + t.transfer)
+                        (self.finish(s, result, threads, cancel)?, t.compile + t.prepare + t.transfer)
                     }
                     GpuOutcome::Unsupported(_) => return Ok(Attempt::Refused),
                     GpuOutcome::DeviceFailure(_) => {
@@ -392,14 +392,14 @@ impl Engine {
         Ok(Attempt::Done { result, one_time, execute: start.elapsed().saturating_sub(one_time) })
     }
 
-    /// Apply the operators above the aggregate to its result.
-    fn finish(&self, split: &Split, r: QueryResult, cancel: &Cancel) -> Result<QueryResult> {
+    /// Apply the operators above the aggregate to its result, with the same threads as
+    /// the vectorized backend would. It starts them only if there are enough groups.
+    fn finish(&self, split: &Split, r: QueryResult, threads: usize, cancel: &Cancel) -> Result<QueryResult> {
         let Some(above) = &split.above else { return Ok(r) };
         let mut db = Database::default();
         db.insert(INNER, Table::from_rows(r.schema.fields, &r.rows)?);
         let plan = validate(above.clone(), &db)?;
-        let alone = Backend::Vectorized(self.options.vectorized.with_threads(1));
-        execute_with(&plan, &db, alone, self.options.limits, cancel)
+        execute_with(&plan, &db, self.vectorized(threads), self.options.limits, cancel)
     }
 }
 
