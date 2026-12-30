@@ -28,8 +28,7 @@ pub struct Pivot {
 
 /// Today in UTC, in days since 1970-01-01.
 pub fn today() -> i64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    since.map_or(0, |d| (d.as_secs() / 86400) as i64)
+    crate::runs::now().div_euclid(86_400_000_000)
 }
 
 /// More would fit neither a screen nor a reader.

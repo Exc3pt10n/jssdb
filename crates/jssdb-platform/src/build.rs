@@ -202,6 +202,21 @@ fn own_table(name: &str, fields: Vec<Field>, rows: &[Vec<Value>], db: &Database,
     Ok(Change { table: name.into(), before, after: rows.len(), note: note.into(), warnings: Vec::new(), what })
 }
 
+/// The change that adds a row to a table of the platform itself.
+pub fn append_own(name: &str, fields: Vec<Field>, row: Vec<Value>, db: &Database) -> Result<Change, String> {
+    let table = Stored::from_rows(fields, &[row]).map_err(storage)?;
+    let before = db.table(name).filter(|t| t.schema() == table.schema()).map(Stored::rows);
+    let what = if before.is_some() { What::Part(Vec::new(), table) } else { What::All(table) };
+    Ok(Change { table: name.into(), before, after: before.unwrap_or(0) + 1, note: String::new(), warnings: Vec::new(), what })
+}
+
+/// Whether the changed tables still have as many rows as when the changes were computed. Only
+/// runs change most of them, one after the other, but people enter plans at any time.
+pub fn fits(changes: &[Change], db: &Database) -> bool {
+    let same = |c: &Change| matches!(c.what, What::Nothing) || db.table(&c.table).map_or(0, Stored::rows) == c.before.unwrap_or(0);
+    changes.iter().all(same)
+}
+
 /// Add a delivery to the `Rohdaten`, if it is new, and follow changes of the model.
 fn load_raw(p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors) -> Result<Change, String> {
     let mut warnings = Vec::new();
@@ -535,6 +550,10 @@ pub fn compute(p: &Project, db: &Database, anew: bool) -> Result<Vec<Change>, St
 /// Store what was computed for the present content of `store`: everything or, after an error, nothing.
 pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
     let failed = |e: jssdb_persist::Error| format!("nicht gespeichert: {e}");
+    // It would be taken for a table that does not exist yet, and what it held would be lost.
+    if let Some(d) = store.damaged().first() {
+        return Err(format!("nicht gespeichert: die Tabelle '{}' ist beschädigt, siehe 'jssdb verify' und 'jssdb recover'", d.table));
+    }
     if changes.iter().any(|c| matches!(c.what, What::All(_))) {
         let mut db = Database::default();
         for c in changes.iter().filter(|c| !matches!(c.what, What::Nothing)) {
@@ -545,8 +564,8 @@ pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
         }
         db.encode_text();
         let names: Vec<_> = db.tables().map(|(n, _)| n.to_string()).collect();
-        let tables = names.into_iter().filter_map(|n| db.remove(&n).map(|t| (n, t))).collect();
-        store.put_tables(tables).map_err(failed)?;
+        let tables = names.into_iter().filter_map(|n| db.remove(&n).map(|t| (n, Some(t)))).collect();
+        store.switch_tables(tables).map_err(failed)?;
     } else {
         let part = |c: Change| match c.what {
             What::Part(removed, added) => Some(jssdb_persist::Change { table: c.table, removed, added }),

@@ -13,6 +13,7 @@ mod http;
 mod model;
 mod planning;
 mod report;
+mod runs;
 mod source;
 mod suggest;
 mod web;

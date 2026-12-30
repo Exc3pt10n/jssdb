@@ -20,6 +20,7 @@ nav a { display: block; padding: 6px 8px; border-radius: 6px; color: inherit; te
 nav a:hover { background: var(--boden); }
 nav a[aria-current] { background: var(--auswahl); font-weight: 600; }
 #laden { margin: 26px 8px 0; }
+#lauf { margin: 10px 8px 0; font-size: 13px; color: var(--leise); white-space: pre-line; }
 main { flex: 1; min-width: 0; padding: 24px 28px; }
 main h2 { font-size: 21px; margin: 0; overflow-wrap: anywhere; }
 #hinweis { margin: 4px 0 12px; color: var(--leise); }

@@ -5,13 +5,13 @@ use crate::check::{texts, view_sql};
 use crate::csv::{self, Format};
 use crate::database::{ident, query};
 use crate::model::{Journal, Planning, Project, Type};
+use crate::runs::now;
 use crate::report::{compare, today, show_measure};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// More would fit neither a screen nor a browser.
 const MAX_ROWS: usize = 2000;
@@ -183,10 +183,6 @@ pub struct Entry<'a> {
     pub seen: &'a str,
     pub new: &'a str,
     pub user: &'a str,
-}
-
-fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
 }
 
 fn number(text: &str, f: &Field) -> Result<i64, String> {

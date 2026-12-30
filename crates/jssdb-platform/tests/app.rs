@@ -551,3 +551,46 @@ fn master_data_change_over_time() {
     f.change("p/berichte/b.yaml", "zeilen", "stichtag: 2026-06-30\nzeilen");
     assert_eq!(f.ok(&["bericht", "@p", "b"]), "leitung  menge\nKim        146\n(leer)     210\n");
 }
+
+#[test]
+fn runs_are_written_down_and_start_by_themselves() {
+    let f = sales();
+    f.write("p/zeitplan.yaml", "taeglich: [\"6:30\", \"24:00\"]\nalle_minuten: 0\n");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("zeitplan.yaml:1: '24:00' ist keine Uhrzeit") && e.contains("zeitplan.yaml:2: 'alle_minuten' muss"), "{e}");
+    f.write("p/zeitplan.yaml", "alle_minuten: 1\n");
+    f.ok(&["ausfuehren", "@p"]);
+    f.write("p/daten/absatz.csv", "leer");
+    f.app(&["ausfuehren", "@p"]).unwrap_err();
+    let log = "SELECT anlass, ergebnis, meldung FROM plattform_laeufe ORDER BY beginn";
+    let got = f.query(log);
+    assert_eq!(got[0], "Befehl|in Ordnung|");
+    assert!(got[1].starts_with("Befehl|Fehler|daten/absatz.csv: die Spalte"), "{got:?}");
+
+    // As if the last run were long ago: one is overdue when the platform starts.
+    let root = f.0.join("p");
+    let mut store = Store::open(root.join("datenbank")).unwrap();
+    let rows = store.database().table("plattform_laeufe").unwrap().clone();
+    let old: Vec<_> = rows.columns().iter().map(|c| c.get(0)).collect();
+    let old = [vec![jssdb_types::Value::Int64(0); 2], old[2..].to_vec()].concat();
+    let old = jssdb_storage::Table::from_rows(rows.schema().fields.clone(), &[old]).unwrap();
+    store.replace_table("plattform_laeufe", old).unwrap();
+    f.write("p/daten/absatz.csv", SALES.replace(";Nord;1;", ";West;1;"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store));
+    let ask = |path: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let begin = std::time::Instant::now();
+    while ask("/api/app").contains("01.01.1970") {
+        assert!(begin.elapsed().as_secs() < 60, "the run did not start: {}", ask("/api/app"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let app = ask("/api/app");
+    assert!(app.contains("in Ordnung") && !app.contains("\"naechster\":null"), "{app}");
+}

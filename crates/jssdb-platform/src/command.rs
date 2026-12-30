@@ -1,9 +1,10 @@
 //! `jssdb app`: what a person or an assistant does with a project.
 
-use crate::build::{Change, MAX_LOG, compute, store};
+use crate::build::{Change, MAX_LOG, compute};
 use crate::check::check;
 use crate::model::Project;
 use crate::report::report;
+use crate::runs::{Run, now, user};
 use crate::suggest::{name_of, suggest};
 use crate::web::serve;
 use jssdb_persist::Store;
@@ -91,9 +92,12 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         ["ausfuehren", project] => {
             let p = checked(project)?;
             let mut s = open(&database(project))?;
-            let changes = compute(&p, s.database(), anew)?;
-            show(&changes, out)?;
-            store(changes, &mut s)?;
+            let user = user();
+            let run = Run { begin: now(), reason: "Befehl", user: &user };
+            run.alone(&p, &mut s, anew, &mut |changes| {
+                // Whoever closed the output still wants the run.
+                let _ = show(changes, out);
+            })?;
             say(out, "Gespeichert.")
         }
         ["bericht", project, name] => {

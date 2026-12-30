@@ -175,6 +175,15 @@ pub struct Planning {
     pub line: usize,
 }
 
+/// When runs start by themselves while the platform is running.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Schedule {
+    /// Hour and minute on the clock of the computer.
+    pub daily: Vec<(i8, i8)>,
+    /// Minutes from one run to the next.
+    pub every: Option<u32>,
+}
+
 /// Columns of the table that keeps what was planned, besides the `Merkmale`.
 pub struct Journal;
 
@@ -197,6 +206,7 @@ pub struct Project {
     pub views: BTreeMap<String, View>,
     pub reports: BTreeMap<String, Report>,
     pub plannings: BTreeMap<String, Planning>,
+    pub schedule: Option<Schedule>,
 }
 
 /// Lower-case ASCII letters, digits and underscores, starting with a letter.
@@ -462,8 +472,45 @@ impl Project {
             let (view, measure) = (r.required("basis"), r.required("kennzahl"));
             Some(Planning { view: view?, traits, measure: measure?, versions, line: r.line })
         })?;
+        p.schedule = read_schedule(root, &mut problems)?;
         Ok((p, problems))
     }
+}
+
+fn read_schedule(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<Option<Schedule>> {
+    const FILE: &str = "zeitplan.yaml";
+    let text = match std::fs::read_to_string(root.join(FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        text => text?,
+    };
+    let (line, entries) = match yaml::parse(text.trim_start_matches('\u{feff}')) {
+        Ok(Node { line, value: Value::Map(entries) }) => (line, entries),
+        Ok(n) => (n.line, Vec::new()),
+        Err((line, message)) => {
+            problems.push(Problem { file: FILE.into(), line, message });
+            return Ok(None);
+        }
+    };
+    let mut r = Reader { file: FILE.into(), entries, line, problems };
+    r.only(&["taeglich", "alle_minuten"]);
+    let mut s = Schedule::default();
+    for (text, line) in r.list("taeglich") {
+        let time = text.split_once(':').and_then(|(h, m)| Some((h.parse().ok()?, m.parse().ok()?)));
+        match time {
+            Some((h @ 0..=23, m @ 0..=59)) => s.daily.push((h, m)),
+            _ => r.problem(line, format!("'{text}' ist keine Uhrzeit wie \"06:30\"")),
+        }
+    }
+    if let Some((text, line)) = r.text("alle_minuten") {
+        s.every = text.parse().ok().filter(|m| (1..=10_080).contains(m));
+        if s.every.is_none() {
+            r.problem(line, "'alle_minuten' muss eine Zahl von 1 bis 10080 sein");
+        }
+    }
+    if r.entries.is_empty() {
+        r.problem(line, "die Datei braucht 'taeglich' oder 'alle_minuten'");
+    }
+    Ok(Some(s))
 }
 
 fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {

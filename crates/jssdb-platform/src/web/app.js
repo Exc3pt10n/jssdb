@@ -45,6 +45,11 @@ async function start() {
   app = await ask("/api/app");
   document.title = app.name;
   $("projekt").textContent = app.name;
+  const lines = [];
+  if (app.letzter) lines.push(`Letzter Lauf: ${app.letzter[0]}, ${app.letzter[1]}`);
+  if (app.naechster) lines.push(`Nächster Lauf: ${app.naechster}`);
+  $("lauf").textContent = lines.join("\n");
+  $("lauf").title = app.letzter?.[2] ?? "";
   const links = (names, kind) => names.map((n) => el("li", {}, el("a", { href: address(kind, n), textContent: n })));
   $("berichte").replaceChildren(...links(app.berichte, "bericht"));
   $("planungen").replaceChildren(...links(app.planungen.map((p) => p.name), "planung"));
@@ -244,6 +249,9 @@ $("laden").addEventListener("click", () => attempt(async () => {
   let run;
   try {
     run = await ask("/api/ausfuehren", {}, true);
+  } catch (e) {
+    await start();
+    throw e;
   } finally {
     $("laden").disabled = false;
   }
