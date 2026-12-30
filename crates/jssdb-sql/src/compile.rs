@@ -1421,6 +1421,10 @@ impl Compiler<'_> {
                 common = Bound { ty: Some(ty), ..kept };
             }
         }
+        if results.iter().any(is_decimal) {
+            // Pairs do not settle this: one result may need more places than all others.
+            common = Bound { expr: build::col(0), ty: Some(common_decimal(&results)), fallible: false, size: 1 };
+        }
         let mut results = results.into_iter().rev().map(|r| match common.ty {
             Some(_) => unify(pos, r, common.clone()).map(|(r, ..)| r),
             None => Ok(r),
@@ -1714,6 +1718,18 @@ fn unify_decimals(at: usize, a: Bound, b: Bound) -> Res<(Bound, Bound, Type)> {
         }
     }
     Ok((to_f64(a), to_f64(b), Type::Float64))
+}
+
+/// The type `unify_decimals` would give to all of these numbers and NULLs at once.
+fn common_decimal(all: &[Bound]) -> Type {
+    let typed = all.iter().filter(|b| b.ty.is_some());
+    let Some(all) = typed.map(as_decimal).collect::<Option<Vec<_>>>() else { return Type::Float64 };
+    let scale = all.iter().map(|(_, s)| *s).max().unwrap_or(0);
+    let fits = |(b, from): &(Bound, u8)| match &b.expr {
+        Expr::Literal(_, Value::Int64(v)) => scale_up(*v, scale - from).is_some(),
+        _ => true,
+    };
+    if all.iter().all(fits) { Type::Decimal(scale) } else { Type::Float64 }
 }
 
 /// `*` and `/` where one operand is a decimal. A quotient is an f64.

@@ -115,8 +115,15 @@ impl Gen<'_> {
         }
     }
     fn decimal(&mut self, depth: usize) -> String {
-        match self.r.below(if depth == 0 { 3 } else { 6 }) {
+        match self.r.below(if depth == 0 { 3 } else { 7 }) {
             0..2 => self.col(&["p"]),
+            6 => {
+                let mut one = || self.r.pick(&["0.005", "0.5", "1", "-0.25", "p", "k", "NULL"]);
+                let (a, b, c) = (one(), one(), one());
+                let of = self.col(&["k"]);
+                format!("CASE {of} WHEN 1 THEN {a} WHEN 2 THEN {b} WHEN 3 THEN {c} ELSE p END")
+                    .replace('p', &self.col(&["p"])).replace(" k ", &format!(" {} ", self.col(&["k"])))
+            }
             2 => format!("({} + {})", self.col(&["p"]), self.r.pick(&["0.5", "1", "-1.125"])),
             3 => format!("({} * {})", self.decimal(depth - 1), self.r.pick(&["0.1", "3", "(1 - 0.05)", "k"]).replace('k', &self.col(&["k"]))),
             4 => format!("CASE WHEN {} THEN {} ELSE 0 END", self.bool(0), self.decimal(depth - 1)),

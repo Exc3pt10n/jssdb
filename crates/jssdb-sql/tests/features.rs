@@ -127,6 +127,13 @@ fn decimals() {
     assert_eq!(one("CAST('1.5' AS DECIMAL(3,2)), CAST(id AS NUMERIC(3,1)), CAST(p AS DECIMAL(9,3)), CAST(p AS DOUBLE)"), "1.50 1.0 10.500 10.5");
     assert_eq!(one("CASE WHEN r > 1 THEN p ELSE 0 END, CASE id WHEN 1 THEN 0.5 WHEN 2 THEN r ELSE p END"), "0.00 0.500");
     assert_eq!(one("CASE id WHEN 1 THEN 0.5 WHEN 2 THEN 1e0 / id ELSE p END, NULL / p, p + NULL"), "0.5 NULL NULL");
+    // Every result counts for the common scale, wherever it stands.
+    let each = |e: &str| rows(&format!("SELECT {e} FROM m ORDER BY id")).join(" ");
+    assert_eq!(each("CASE id WHEN 1 THEN 0.005 WHEN 2 THEN 0.05 ELSE p END"), "0.005 0.050 10.500");
+    assert_eq!(each("CASE id WHEN 1 THEN p WHEN 2 THEN 0.005 ELSE 1 END"), "10.500 0.005 1.000");
+    assert_eq!(each("CASE id WHEN 1 THEN id WHEN 2 THEN 0.125 ELSE p END"), "1.000 0.125 10.500");
+    assert_eq!(each("CASE id WHEN 1 THEN p WHEN 2 THEN 1000000000000000000 ELSE 0.5 END"), "10.5 1e18 0.5");
+    assert_eq!(each("CASE id WHEN 1 THEN 0.005 WHEN 2 THEN NULL ELSE 1e-30 + p END"), "0.005 NULL 10.5");
     let ids = |c: &str| rows(&format!("SELECT id FROM m WHERE {c}")).join("");
     assert_eq!(ids("p = 10.5"), "13");
     assert_eq!(ids("p > 10.499"), "13");
