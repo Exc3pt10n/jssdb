@@ -227,6 +227,21 @@ Without `--adresse` only this computer can connect. Any other address is refused
 - **Only the platform** listens there. The server of the database and its PostgreSQL port stay on 127.0.0.1.
 - **For a company network or a VPN.** The page answers at most 64 connections at a time and has not been examined by outside security testers, so do not put it on the open internet.
 
+## Backups
+
+```
+jssdb app sichern          verkauf E:/sicherungen                    make a backup now
+jssdb app starten          verkauf --sicherungen E:/sicherungen      make one every day
+jssdb app wiederherstellen E:/sicherungen/verkauf-2027-01-31-020000 verkauf
+```
+
+A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
+
+- **While the platform runs,** `sichern` cannot open the database; use `--sicherungen`. The first backup is made at the start unless the last one is less than a day old. People go on working meanwhile. After a failure it is tried again every hour, and those who may load see the error on the page.
+- **The last 14 stay.** Older ones are deleted, but only folders with the name of a backup of this project and the file `sicherung.txt` in them.
+- **Put them on another disk or computer.** They contain all data and the hashed passwords, unencrypted, so not everybody should be able to read that folder.
+- **Not included** are the `.git` folder and files that the model or the certificate need from outside the project.
+
 ## Limits
 
 - The first run over 1 million rows takes about 6 seconds on a 4-core cloud machine, half of that to load the file. A later delivery costs its own size plus one pass over the keys of each `bestand`.

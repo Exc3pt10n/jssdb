@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod access;
+mod backup;
 mod build;
 mod check;
 mod command;
@@ -33,4 +34,4 @@ pub use report::{Pivot, report};
 pub use suggest::{Suggestion, suggest};
 pub use tls::Tls;
 pub use users::Users;
-pub use web::serve;
+pub use web::{Options, serve};

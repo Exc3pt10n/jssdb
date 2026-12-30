@@ -1,5 +1,6 @@
 //! `jssdb app`: what a person or an assistant does with a project.
 
+use crate::backup::{DATABASE, back_up, copy};
 use crate::build::{Change, MAX_LOG, compute};
 use crate::check::check;
 use crate::model::Project;
@@ -9,7 +10,7 @@ use crate::tls::Tls;
 use crate::users::{User, Users, hash, new_password, user_name};
 use crate::runs::{Run, now, user};
 use crate::suggest::{name_of, suggest};
-use crate::web::serve;
+use crate::web::{Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
 use std::fs;
@@ -34,6 +35,9 @@ jssdb app - Anwendungen aus Textdateien
            [--adresse IP --zertifikat DATEI --schluessel DATEI]
                                                   verschlüsselt und auch für andere Rechner; dafür
                                                   muss es Nutzer geben. 0.0.0.0 steht für alle Adressen
+           [--sicherungen ORDNER]                 jeden Tag dort sichern, die letzten 14 bleiben
+  jssdb app sichern    PROJEKT ORDNER             jetzt eine Sicherung in diesem Ordner anlegen
+  jssdb app wiederherstellen SICHERUNG PROJEKT    aus einer Sicherung ein neues Projekt machen
   jssdb app nutzer     PROJEKT                    zeigen, wer sich anmelden darf
   jssdb app nutzer     PROJEKT NAME [--rollen A,B] [--neues-passwort | --loeschen]
                                                   anlegen oder ändern. Sobald es Nutzer gibt, verlangt
@@ -56,6 +60,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let mut sheet = None;
     let mut port = None;
     let (mut anew, mut renew, mut delete) = (false, false, false);
+    let mut into = None;
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -65,6 +70,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             "--blatt" => &mut sheet,
             "--port" => &mut port,
             "--rollen" => &mut roles,
+            "--sicherungen" => &mut into,
             "--adresse" => &mut address,
             "--zertifikat" => &mut certificate,
             "--schluessel" => &mut key,
@@ -96,8 +102,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if anew && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
         return Err("--neu gehört nur zu 'vorschau' und 'ausfuehren'".into());
     }
-    if [&port, &address, &certificate, &key].iter().any(|o| o.is_some()) && positional.first() != Some(&"starten") {
-        return Err("--port, --adresse, --zertifikat und --schluessel gehören nur zu 'starten'".into());
+    if [&port, &address, &certificate, &key, &into].iter().any(|o| o.is_some()) && positional.first() != Some(&"starten") {
+        return Err("--port, --adresse, --zertifikat, --schluessel und --sicherungen gehören nur zu 'starten'".into());
     }
     if (roles.is_some() || renew || delete) && !matches!(positional[..], ["nutzer", _, _]) {
         return Err("--rollen, --neues-passwort und --loeschen gehören nur zu 'nutzer PROJEKT NAME'".into());
@@ -157,6 +163,16 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             Ok(())
         }
         ["nutzer", project, name] => change_user(project, name, roles, renew, delete, out),
+        ["sichern", project, into] => {
+            let dir = existing(&database(project))?;
+            let made = back_up(Path::new(project), open(&dir)?.database(), Path::new(into))?;
+            say(out, &format!("Gesichert und geprüft: {}", made.display()))
+        }
+        ["wiederherstellen", from, to] => {
+            let dir = existing(&Path::new(from).join(DATABASE))?;
+            copy(Path::new(from), open(&dir)?.database(), None, Path::new(to))?;
+            say(out, &format!("Wiederhergestellt und geprüft: {to}\nWeiter mit: jssdb app starten {to}"))
+        }
         ["starten", project] => {
             let p = checked(project)?;
             let port: u16 = port.map_or(Ok(4080), |p| p.parse().map_err(|_| format!("'{p}' ist kein Port")))?;
@@ -175,7 +191,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let at = listener.local_addr().map_err(|e| e.to_string())?;
             say(out, &format!("Läuft auf {}://{at} bis Strg+C", if tls.is_some() { "https" } else { "http" }))?;
             out.flush().map_err(|e| e.to_string())?;
-            serve(&listener, p, s, tls).map_err(|e| e.to_string())
+            serve(&listener, p, s, Options { tls, backups: into.map(PathBuf::from) }).map_err(|e| e.to_string())
         }
         _ => Err(format!("so geht der Befehl nicht\n\n{USAGE}")),
     }
@@ -183,6 +199,11 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
 
 fn say(out: &mut dyn Write, text: &str) -> Done {
     writeln!(out, "{text}").map_err(|e| e.to_string())
+}
+
+/// Opening would create a database that is not there.
+fn existing(dir: &Path) -> Result<PathBuf, String> {
+    if dir.is_dir() { Ok(dir.into()) } else { Err(format!("{} gibt es nicht", dir.display())) }
 }
 
 fn open(dir: &Path) -> Result<Store, String> {

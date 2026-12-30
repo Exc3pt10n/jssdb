@@ -106,6 +106,7 @@ async function start() {
   const lines = [];
   if (app.letzter) lines.push(`Letzter Lauf: ${app.letzter[0]}, ${app.letzter[1]}`);
   if (app.naechster) lines.push(`Nächster Lauf: ${app.naechster}`);
+  if (app.sicherung) lines.push(app.sicherung[1] ? `Sicherung fehlgeschlagen: ${app.sicherung[1]}` : `Letzte Sicherung: ${app.sicherung[0]}`);
   $("lauf").textContent = lines.join("\n");
   $("lauf").title = app.letzter?.[2] ?? "";
   const links = (names, kind) => names.map((n) => el("li", {}, el("a", { href: address(kind, n), textContent: n })));
