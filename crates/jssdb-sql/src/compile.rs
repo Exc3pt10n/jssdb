@@ -1,6 +1,6 @@
 use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Select, Source, Window, WindowCall, clip, for_each_column};
 use crate::{Query, Res, semantic, too_large, unsupported};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, JoinKind, MAX_NODES, Node, Plan, SortKey, WindowFunc, Windowed, build};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, JoinKind, MAX_NODES, Node, Plan, SortKey, WindowFunc, Windowed, build};
 use crate::params::Inferred;
 use crate::types::{Type, Unit};
 use jssdb_types::{Value, decimal, time};
@@ -1628,7 +1628,8 @@ impl Compiler<'_> {
                     }
                     Some(t) => return semantic(pos, format!("expected a date or timestamp, found {t}")),
                 };
-                new(Type::Int64, build::date_part(*part, days.expr.clone()), &[&days])
+                let ty = if matches!(part, DatePart::Year | DatePart::Month | DatePart::Day) { Type::Int64 } else { Type::Date };
+                new(ty, build::date_part(*part, days.expr.clone()), &[&days])
             }
             Kind::Extract(unit, x) | Kind::Trunc(unit, x) => {
                 let x = self.bind(x, ctx)?;

@@ -23,6 +23,8 @@ fn sample() -> Plan {
         .project(vec![
             ("x", arith(ArithOp::Mul, to_f64(col(0)), float(1.5))),
             ("c", if_else(text_fn(TextFn::like("%a_\""), col(2)), col(2), null(Utf8))),
+            ("w", text_fn(TextFn::ByteLength, text_fn(TextFn::Lower, text_fn(TextFn::Upper, col(2))))),
+            ("q", date_part(DatePart::QuarterStart, date_part(DatePart::WeekStart, col(0)))),
             ("m", date_part(DatePart::Month, col(0))),
             ("l", text_fn(TextFn::ByteLength, text_fn(TextFn::Substring { skip: 1, take: 300 }, col(2)))),
             ("r", text_fn(TextFn::ByteLength, text_fn(TextFn::replace("(a+)b", "\\1\n").unwrap(), col(2)))),

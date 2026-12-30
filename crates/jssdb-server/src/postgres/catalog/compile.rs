@@ -92,6 +92,8 @@ pub struct Plan {
     /// What the client gets. Behind it the rows can have more, to sort by.
     pub columns: Vec<(String, u32)>,
     pub order: Vec<Sort>,
+    /// Only the first of all rows that are equal in these columns counts.
+    pub first_of: Vec<usize>,
     pub limit: Option<E>,
     pub offset: Option<E>,
     /// Whether it needs a row of a query around it.
@@ -161,7 +163,8 @@ pub enum Source {
     Plan(Rc<Plan>, usize),
     /// The last rows of a recursive query.
     Last(usize),
-    Set(&'static str, Vec<E>),
+    /// With a number behind each row or without.
+    Set(&'static str, Vec<E>, bool),
     /// A single row with this value.
     One(E),
 }
@@ -171,6 +174,8 @@ struct Relation {
     name: String,
     start: usize,
     columns: Vec<(String, u32)>,
+    /// The number of a system table that is no view.
+    oid: Option<u32>,
 }
 
 /// The tables of one SELECT.
@@ -214,6 +219,9 @@ const ANY_ARRAY: u32 = 2277;
 const NAMES: u32 = 1003;
 const TEXTS: u32 = 1009;
 const EXPANDED: u32 = 2287;
+/// Stands for the records of `aclexplode`. No type has this number.
+const ACL: u32 = 1;
+const ACL_FIELDS: [(&str, u32); 4] = [("grantor", OID), ("grantee", OID), ("privilege_type", TEXT), ("is_grantable", BOOL)];
 
 /// Functions with the type of the result, those of the arguments and how many of them are needed. The last one can be repeated
 /// if the number is followed by `true`.
@@ -269,12 +277,14 @@ const FUNCTIONS: &[(&str, u32, &[u32], usize, bool)] = &[
     ("pg_has_role", BOOL, &[ANY], 2, true),
     ("pg_indexes_size", INT8, &[REGCLASS], 1, false),
     ("pg_is_other_temp_schema", BOOL, &[OID], 1, false),
+    ("pg_is_wal_replay_paused", BOOL, &[], 0, false),
     ("pg_my_temp_schema", OID, &[], 0, false),
     ("pg_relation_is_publishable", BOOL, &[REGCLASS], 1, false),
     ("pg_relation_size", INT8, &[REGCLASS, TEXT], 1, false),
     ("pg_size_pretty", TEXT, &[INT8], 1, false),
     ("pg_table_is_visible", BOOL, &[OID], 1, false),
     ("pg_table_size", INT8, &[REGCLASS], 1, false),
+    ("pg_tablespace_location", TEXT, &[OID], 1, false),
     ("pg_total_relation_size", INT8, &[REGCLASS], 1, false),
     ("pg_type_is_visible", BOOL, &[OID], 1, false),
     ("position", INT4, &[TEXT, TEXT], 2, false),
@@ -289,6 +299,7 @@ const FUNCTIONS: &[(&str, u32, &[u32], usize, bool)] = &[
     ("strpos", INT4, &[TEXT, TEXT], 2, false),
     ("substr", TEXT, &[TEXT, INT4, INT4], 2, false),
     ("substring", TEXT, &[TEXT, INT4, INT4], 2, false),
+    ("substring_match", TEXT, &[TEXT, TEXT], 2, false),
     ("to_regclass", REGCLASS, &[TEXT], 1, false),
     ("to_regnamespace", REGNAMESPACE, &[TEXT], 1, false),
     ("to_regtype", REGTYPE, &[TEXT], 1, false),
@@ -297,12 +308,12 @@ const FUNCTIONS: &[(&str, u32, &[u32], usize, bool)] = &[
 
 /// Those of `FUNCTIONS` that JSSDB's own frontend has as well, so that they tell nothing about where a query belongs.
 const EVERYWHERE: [&str; 8] = ["abs", "concat", "length", "lower", "replace", "substr", "substring", "upper"];
-const SETS: [&str; 4] = ["_pg_expandarray", "generate_series", "generate_subscripts", "unnest"];
+const SETS: [&str; 5] = ["_pg_expandarray", "aclexplode", "generate_series", "generate_subscripts", "unnest"];
 const AGGREGATES: [&str; 9] = ["array_agg", "bool_and", "bool_or", "count", "every", "max", "min", "string_agg", "sum"];
 
 /// Whether a query without tables is one for here because it has this name in it.
 pub fn is_system_name(name: &str) -> bool {
-    matches!(name, "pg_catalog" | "information_schema" | "current_schemas" | "generate_series" | "unnest")
+    matches!(name, "pg_catalog" | "information_schema" | "current_schemas" | "generate_series" | "pg_show_all_settings" | "unnest")
         || by_name(name).is_some_and(|t| is_reg(t.oid))
         || FUNCTIONS.iter().any(|f| f.0 == name && !EVERYWHERE.contains(&name))
 }
@@ -413,11 +424,11 @@ impl<'a> Compiler<'a> {
         let correlated = !self.scopes.is_empty();
         self.scopes.iter_mut().for_each(|s| s.correlated = true);
         let parts = if used { vec![(Part::Recursive(first, next, number), last.1)] } else { vec![(Part::Plan(first), true), (Part::Plan(next), last.1)] };
-        Ok(Rc::new(Plan { parts, columns, order: vec![], limit: None, offset: None, correlated }))
+        Ok(Rc::new(Plan { parts, columns, order: vec![], first_of: vec![], limit: None, offset: None, correlated }))
     }
 
     fn parts(&mut self, q: &Query) -> Res<Plan> {
-        let mut plan = Plan { parts: vec![], columns: vec![], order: vec![], limit: None, offset: None, correlated: false };
+        let mut plan = Plan { parts: vec![], columns: vec![], order: vec![], first_of: vec![], limit: None, offset: None, correlated: false };
         // Only a single SELECT can be sorted by what is not in its result.
         let alone = q.parts.len() == 1;
         for (body, all) in &q.parts {
@@ -429,8 +440,11 @@ impl<'a> Compiler<'a> {
                     (Part::Plan(p), columns)
                 }
                 Body::Select(s) => {
+                    if !alone && !s.distinct_on.is_empty() {
+                        return Err(Problem::unsupported("DISTINCT ON in a UNION in a query of system tables"));
+                    }
                     self.scopes.push(Scope::default());
-                    let r = self.select(s, if alone { &q.order } else { &[] }, &mut plan.order);
+                    let r = self.select(s, if alone { &q.order } else { &[] }, &mut plan.order, &mut plan.first_of);
                     plan.correlated |= self.scopes.pop().is_some_and(|s| s.correlated);
                     let (sel, columns) = r?;
                     (Part::Select(Box::new(sel)), columns)
@@ -490,7 +504,7 @@ impl<'a> Compiler<'a> {
         Ok((Part::Values(out), types.into_iter().enumerate().map(|(i, t)| (format!("column{}", i + 1), t)).collect()))
     }
 
-    fn select(&mut self, s: &Select, order: &[Order], sorts: &mut Vec<Sort>) -> Res<(Sel, Vec<(String, u32)>)> {
+    fn select(&mut self, s: &Select, order: &[Order], sorts: &mut Vec<Sort>, first_of: &mut Vec<usize>) -> Res<(Sel, Vec<(String, u32)>)> {
         let mut sel = Sel { distinct: s.distinct, ..Sel::default() };
         let mut filters = vec![];
         for f in &s.from {
@@ -525,6 +539,16 @@ impl<'a> Compiler<'a> {
                     columns.push((name.clone().unwrap_or_else(|| name_of(e).0), ty));
                 }
             }
+        }
+        for e in &s.distinct_on {
+            first_of.push(match output(e, &columns)? {
+                Some(i) => i,
+                None => {
+                    let (e, _) = self.expr(e)?;
+                    sel.items.push(e);
+                    sel.items.len() - 1
+                }
+            });
         }
         for o in order {
             // An alias goes before a column of a table.
@@ -589,13 +613,15 @@ impl<'a> Compiler<'a> {
     }
 
     fn from(&mut self, f: &From, steps: &mut Vec<Step>, filters: &mut Vec<(E, usize)>) -> Res<()> {
+        let mut oid = None;
         let (source, schema, name, columns, alias) = match f {
             From::Join { left, right, outer, on } => {
                 self.from(left, steps, filters)?;
                 if *outer && matches!(**right, From::Join { .. }) {
-                    return Err(Problem::unsupported("LEFT JOIN with a join in brackets in a query of system tables"));
+                    self.bracket(right, steps)?;
+                } else {
+                    self.from(right, steps, filters)?;
                 }
-                self.from(right, steps, filters)?;
                 let mut conditions = vec![];
                 if let Some(on) = on {
                     self.conditions(on, &mut conditions)?;
@@ -632,6 +658,7 @@ impl<'a> Compiler<'a> {
                         return Err(no_such("table", name, "42P01", *at));
                     };
                     let columns = def.columns.iter().map(|(n, t)| (n.to_string(), *t)).collect();
+                    oid = (def.kind == "r").then_some(def.oid);
                     (Source::Table(def), Some(def.schema.to_string()), name.clone(), columns, alias)
                 }
             }
@@ -645,16 +672,23 @@ impl<'a> Compiler<'a> {
                 let columns = plan.columns.clone();
                 (Source::Plan(plan, 0), None, String::new(), columns, alias)
             }
-            From::Call { call, alias } => {
+            From::Call { call, ordinality, alias } => {
                 if let Some(name) = SETS.iter().find(|n| **n == call.name) {
                     let (args, ty) = self.set(call)?;
-                    let columns = match ty {
+                    let mut columns = match ty {
+                        ACL => ACL_FIELDS.map(|(n, t)| (n.into(), t)).to_vec(),
                         RECORD => vec![("x".into(), INT2), ("n".into(), INT4)],
                         // `unnest(...) x` names the column as well.
                         _ => vec![(alias.as_ref().map_or(call.name.clone(), |a| a.0.clone()), ty)],
                     };
-                    (Source::Set(name, args), None, call.name.clone(), columns, alias)
+                    if *ordinality {
+                        columns.push(("ordinality".into(), INT8));
+                    }
+                    (Source::Set(name, args, *ordinality), None, call.name.clone(), columns, alias)
                 } else {
+                    if *ordinality {
+                        return unsupported("WITH ORDINALITY for a function with a single row", call.at);
+                    }
                     let (e, ty) = self.call(call)?;
                     let column = alias.as_ref().map_or(call.name.clone(), |a| a.0.clone());
                     (Source::One(e), None, call.name.clone(), vec![(column, ty)], alias)
@@ -667,10 +701,48 @@ impl<'a> Compiler<'a> {
         let (start, width) = (scope.width, columns.len());
         // A table with an alias is only known by that.
         let schema = schema.filter(|_| alias.is_none());
-        scope.relations.push(Relation { schema, name, start, columns });
+        scope.relations.push(Relation { schema, name, start, columns, oid });
         scope.width += width;
         steps.push(Step { source, start, width, outer: None, filters: vec![], keys: vec![] });
         Ok(())
+    }
+
+    /// `a LEFT JOIN (b JOIN c ON ...)`: what is in the brackets is computed for itself, but its tables keep their names.
+    fn bracket(&mut self, f: &From, steps: &mut Vec<Step>) -> Res<()> {
+        let hidden = std::mem::take(&mut self.scope().relations);
+        self.scopes.push(Scope::default());
+        let mut sel = Sel::default();
+        let mut filters = vec![];
+        let done = self.from(f, &mut sel.steps, &mut filters);
+        let inner = self.scopes.pop().expect("pushed above");
+        self.scope().relations = hidden;
+        done?;
+        place(filters, &mut sel);
+        sel.items = (0..inner.width).map(|i| E::Col(0, i)).collect();
+        let columns = inner.relations.iter().flat_map(|r| r.columns.iter().cloned()).collect();
+        let parts = vec![(Part::Select(Box::new(sel)), true)];
+        let plan = Plan { parts, columns, order: vec![], first_of: vec![], limit: None, offset: None, correlated: inner.correlated };
+        let scope = self.scope();
+        let start = scope.width;
+        scope.relations.extend(inner.relations.into_iter().map(|r| Relation { start: r.start + start, ..r }));
+        scope.width += inner.width;
+        steps.push(Step { source: Source::Plan(Rc::new(plan), 0), start, width: inner.width, outer: None, filters: vec![], keys: vec![] });
+        Ok(())
+    }
+
+    /// `t.tableoid`, the number of the table that a row is from.
+    fn table_number(&mut self, table: &str) -> Option<(E, u32)> {
+        let levels = self.scopes.len();
+        let (up, start, oid) = (0..levels).find_map(|up| {
+            let r = self.scopes[levels - 1 - up].relations.iter().find(|r| r.name == table)?;
+            Some((up, r.start, r.oid?))
+        })?;
+        self.scopes[levels - up..].iter_mut().for_each(|s| s.correlated = true);
+        let scope = &mut self.scopes[levels - 1 - up];
+        scope.used = scope.used.max(start + 1);
+        // The first column of these tables is only NULL where a LEFT JOIN has found nothing.
+        let missing = E::IsNull(Box::new(E::Col(up, start)));
+        Some((E::Case(None, vec![(missing, E::Const(V::Null))], Box::new(E::Const(V::Int(oid.into())))), OID))
     }
 
     fn column(&mut self, names: &[String], at: usize) -> Res<(E, u32)> {
@@ -697,6 +769,11 @@ impl<'a> Compiler<'a> {
                 scope.used = scope.used.max(i + 1);
                 return Ok((E::Col(up, i), ty));
             }
+        }
+        if let ([.., table], "tableoid") = (of, name.as_str())
+            && let Some(found) = self.table_number(table)
+        {
+            return Ok(found);
         }
         if of.is_empty()
             && ["current_user", "session_user", "user", "current_role", "current_catalog", "current_schema"].contains(&name.as_str())
@@ -769,6 +846,10 @@ impl<'a> Compiler<'a> {
             Expr::Member(e, name) => {
                 let (e, ty) = self.expr(e)?;
                 match name.as_str() {
+                    n if ty == ACL => match ACL_FIELDS.iter().position(|(f, _)| *f == n) {
+                        Some(i) => (E::Member(Box::new(e), i), ACL_FIELDS[i].1),
+                        None => return fail("42703", format!("unknown column '{name}'")),
+                    },
                     "x" if ty == RECORD => (E::Member(Box::new(e), 0), INT2),
                     "n" if ty == RECORD => (E::Member(Box::new(e), 1), INT4),
                     _ => return fail("42703", format!("unknown column '{name}'")),
@@ -953,6 +1034,7 @@ impl<'a> Compiler<'a> {
         let ty = match (c.name.as_str(), types.len()) {
             ("unnest", 1) if array => element(types[0]).expect("checked"),
             ("_pg_expandarray", 1) if array => RECORD,
+            ("aclexplode", 1) if types[0] == UNKNOWN || element(types[0]).is_some() => ACL,
             ("generate_subscripts", 2) if array => INT4,
             ("generate_series", 2 | 3) => types.iter().try_fold(INT4, |t, a| common(t, *a))?,
             _ => return Err(at_offset(Problem::new("42883", format!("wrong arguments for {}", c.name)), c.at)),
@@ -1034,6 +1116,17 @@ impl<'a> Compiler<'a> {
         if c.args.is_empty() && constant(name, self.context).is_some() {
             return self.constant(name, c.at);
         }
+        if let ("row_to_json", [Expr::Column(names, _)]) = (name, &c.args[..])
+            && let [table] = &names[..]
+            && let Some(r) = self.scope().relations.iter().find(|r| r.name == *table)
+        {
+            let end = r.start + r.columns.len();
+            let pairs = r.columns.iter().enumerate().flat_map(|(i, (n, t))| [(E::Const(text(n)), TEXT), (E::Col(0, r.start + i), *t)]);
+            let (args, types) = pairs.unzip();
+            let scope = self.scope();
+            scope.used = scope.used.max(end);
+            return Ok((E::Call("row_to_json", args, types), JSON));
+        }
         let args = c.args.iter().map(|a| self.expr(a)).collect::<Res<Vec<_>>>()?;
         let mut types: Vec<u32> = args.iter().map(|a| a.1).collect();
         if let Some(name) = ["coalesce", "nullif", "greatest", "least"].iter().find(|n| **n == name) {
@@ -1044,6 +1137,11 @@ impl<'a> Compiler<'a> {
             let args = args.into_iter().map(|(e, t)| self.to(e, t, ty)).collect::<Res<_>>()?;
             return Ok((E::Call(name, args, types), ty));
         }
+        // `substring(text FROM 'pattern')`
+        let name = match (name, &args[..]) {
+            ("substring", [_, (e, t)]) if kind(*t) == Kind::Text && !matches!(e, E::Const(V::Text(s)) if s.parse::<i32>().is_ok()) => "substring_match",
+            _ => name,
+        };
         let Some((name, ty, wanted, needed, repeated)) = FUNCTIONS.iter().find(|f| f.0 == name).copied() else {
             return Err(no_such("function", name, "42883", c.at));
         };

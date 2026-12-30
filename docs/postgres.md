@@ -32,8 +32,11 @@ By hand on Linux, with reading and writing all types, parameters, transactions a
 | Npgsql for .NET | 8 | works, also `GetSchema` |
 | psqlODBC | 16 | works, also listing tables and columns |
 | SQLAlchemy | 2.1 | works with psycopg 3, psycopg2 and pg8000, also inspecting and reflecting tables |
+| Apache Superset | 6.1.0 | works: finding tables, datasets, charts with groups, filters, time grains and top series, SQL Lab |
+| pgAdmin | 9.20 | works: the tree down to columns, table data, properties and SQL of a table, dashboard (without figures on transactions and rows read). Its query tool and statistics tab were not tried |
 
-No tool for business intelligence was tried itself, only the drivers that they use.
+The charts in Superset returned the same as with PostgreSQL 16 for the same table of 20,000 rows. Power BI, Tableau, DBeaver and Metabase
+were not tried, only the drivers that they use.
 
 ## Types
 
@@ -59,11 +62,12 @@ statement was prepared. If the table has been given other columns since, the sta
 ## System tables
 
 `pg_catalog` and `information_schema` tell drivers and tools what there is. All tables of `pg_catalog` in PostgreSQL 16 exist with
-all their columns, and those of its views that describe tables, roles and settings, but not the statistics of `pg_stat_...`. All
+all their columns, and those of its views that describe tables, roles and settings. All
 documented views of `information_schema` are there except `sql_...`.
 
 - Filled are those about tables, columns, types, schemas, the database, the one user and settings. What JSSDB does not have, such as
-  indexes, keys, constraints and comments, is empty.
+  indexes, keys, constraints and comments, is empty. So are the statistics of `pg_stat_...`, except for the number of rows and
+  the client's own connection in `pg_stat_activity`.
 - They show the tables as the transaction sees them. The number (`oid`) of a table follows from its name, so a table that is
   dropped and created again keeps it.
 - `reltuples` is the number of rows, and `pg_table_size` the bytes in memory.
@@ -73,10 +77,10 @@ Queries of system tables are read by [their own small interpreter](../crates/jss
 frontend. It follows PostgreSQL, also in folding names to lower case, and knows much that `sql.md` lacks: arrays, `regclass`, regular
 expressions, subqueries that depend on the outer query, `LATERAL`, `WITH RECURSIVE`, `string_agg` and some 80 functions. It takes any query
 that names a system table, and those without a table that call a function such as `current_setting`. **System tables and other tables cannot be
-in the same query.** Missing are `RIGHT`, `FULL` and `NATURAL JOIN`, `USING`, `INTERSECT`, `EXCEPT`, `DISTINCT ON` and window functions
+in the same query.** Missing are `RIGHT`, `FULL` and `NATURAL JOIN`, `USING`, `INTERSECT`, `EXCEPT` and window functions
 other than `row_number`. Unlike PostgreSQL, it does not complain about a column that is neither grouped nor aggregated.
 
-About 140 queries, among them those of psql, pgJDBC, Npgsql and SQLAlchemy, are compared in a test with what PostgreSQL 16 answers. With 600
+About 190 queries, among them those of psql, pgJDBC, Npgsql, SQLAlchemy and pgAdmin, are compared in a test with what PostgreSQL 16 answers. With 600
 tables of 25 columns, listing all 16,000 columns takes a quarter of a second in the cloud.
 
 ## Statements
@@ -96,7 +100,7 @@ tables of 25 columns, listing all 16,000 columns takes a quarter of a second in 
 - [`CREATE TABLE` and `DROP TABLE`](sql.md#create-table-and-drop-table), also in a transaction.
 - [`COPY`](sql.md#copy) reads files in the [directory of the server](server.md#loading-files) and expects a header.
   Without `COPY ... FROM STDIN`, `\copy` of psql does not work.
-- Not there: `LISTEN`, SQL cursors, `EXPLAIN`.
+- Not there: `LISTEN`, SQL cursors, `EXPLAIN`, so Superset cannot estimate the cost of a query.
 - Errors have an SQLSTATE and mostly a position. `42P01` is an unknown table, `42703` an unknown column, `0A000` something that JSSDB cannot do,
   `40001` a transaction to be repeated, `57014` a statement that was stopped.
 

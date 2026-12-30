@@ -1151,11 +1151,19 @@ impl Parser<'_> {
         let mut a = self.comparison()?;
         while self.word("IS") {
             let not = self.word("NOT");
-            if matches!(self.tok(), Tok::Word(w) if !w.eq_ignore_ascii_case("NULL")) {
-                return unsupported(pos, "IS other than IS [NOT] NULL");
+            let (yes, no) = (self.word("TRUE"), self.word("FALSE"));
+            if yes || no {
+                // Never NULL, as CASE takes ELSE for it.
+                let when = if yes { a } else { self.node(pos, Kind::Not(a.into()))? };
+                let of = |p: &mut Self, b| p.node(pos, Kind::Literal(Value::Bool(b)));
+                let (then, other) = (of(self, true)?, of(self, false)?);
+                a = self.node(pos, Kind::Case(None, vec![(when, then)], Some(other.into())))?;
+            } else if matches!(self.tok(), Tok::Word(w) if !w.eq_ignore_ascii_case("NULL")) {
+                return unsupported(pos, "IS other than IS [NOT] NULL, TRUE or FALSE");
+            } else {
+                self.need_word("NULL")?;
+                a = self.node(pos, Kind::IsNull(a.into()))?;
             }
-            self.need_word("NULL")?;
-            a = self.node(pos, Kind::IsNull(a.into()))?;
             if not {
                 a = self.node(pos, Kind::Not(a.into()))?;
             }
@@ -1212,13 +1220,19 @@ impl Parser<'_> {
             };
             self.need_sym(")")?;
             self.node(pos, kind)?
-        } else if self.word("LIKE") {
+        } else if self.is_word("LIKE") || self.is_word("ILIKE") {
+            let any_case = self.is_word("ILIKE");
+            self.advance();
             let at = self.pos();
             let pattern = self.string("LIKE with anything but a string literal")?;
             if self.is_word("ESCAPE") {
                 return unsupported(self.pos(), "ESCAPE");
             }
             match pattern {
+                Some(p) if any_case => {
+                    let x = self.node(pos, Kind::Text(TextFn::Lower, x.into()))?;
+                    self.node(pos, Kind::Text(TextFn::like(&jssdb_jqir::lower(&p)), x.into()))?
+                }
                 Some(p) => self.node(pos, Kind::Text(TextFn::like(&p), x.into()))?,
                 None => self.node(at, Kind::Literal(Value::Null))?.cast(Type::Bool),
             }
@@ -1516,9 +1530,14 @@ impl Parser<'_> {
     /// After `name(`.
     fn call(&mut self, pos: usize, name: &str) -> Res<Ast> {
         let lower = name.to_ascii_lowercase();
-        if let "strlen" | "regexp_replace" = lower.as_str() {
+        if let "strlen" | "regexp_replace" | "lower" | "upper" = lower.as_str() {
             let arg = self.expr()?;
-            let f = if lower == "strlen" { TextFn::ByteLength } else { self.regex()? };
+            let f = match lower.as_str() {
+                "strlen" => TextFn::ByteLength,
+                "lower" => TextFn::Lower,
+                "upper" => TextFn::Upper,
+                _ => self.regex()?,
+            };
             self.need_sym(")")?;
             return self.node(pos, Kind::Text(f, arg.into()));
         }
@@ -1544,7 +1563,13 @@ impl Parser<'_> {
             self.need_word("FROM")?;
             let x = self.expr()?;
             self.need_sym(")")?;
-            if let Some(p) = DatePart::parse(&unit.to_ascii_lowercase()) {
+            let part = match unit.to_ascii_lowercase().as_str() {
+                "year" => Some(DatePart::Year),
+                "month" => Some(DatePart::Month),
+                "day" => Some(DatePart::Day),
+                _ => None,
+            };
+            if let Some(p) = part {
                 return self.node(pos, Kind::DatePart(p, x.into()));
             }
             return match Unit::parse(&unit) {
@@ -1561,10 +1586,39 @@ impl Parser<'_> {
             self.need_sym(",")?;
             let x = self.expr()?;
             self.need_sym(")")?;
+            let start = match unit.to_ascii_lowercase().as_str() {
+                "week" => Some(DatePart::WeekStart),
+                "month" => Some(DatePart::MonthStart),
+                "quarter" => Some(DatePart::QuarterStart),
+                "year" => Some(DatePart::YearStart),
+                _ => None,
+            };
+            if let Some(p) = start {
+                let day = self.node(pos, Kind::DatePart(p, x.into()))?;
+                return self.node(pos, Kind::Cast(day.into(), Type::Timestamp));
+            }
             return match Unit::parse(&unit) {
                 Some(u) => self.node(pos, Kind::Trunc(u, x.into())),
                 None => unsupported(at, format!("DATE_TRUNC to '{}'", clip(&unit))),
             };
+        }
+        if let "to_timestamp" | "to_date" = lower.as_str() {
+            let at = self.pos();
+            let text = self.expr()?.kind;
+            self.need_sym(",")?;
+            let format = self.expr()?.kind;
+            self.need_sym(")")?;
+            let (Kind::Literal(Value::Utf8(text)), Kind::Literal(Value::Utf8(format))) = (text, format) else {
+                return unsupported(at, format!("{} of anything but string literals", clip(name)));
+            };
+            let ty = if lower == "to_date" { Type::Date } else { Type::Timestamp };
+            let v = match crate::types::parse_format(&text, &format) {
+                Ok(t) if ty == Type::Date => t.get(..10).unwrap_or(&t).to_string(),
+                Ok(t) => t,
+                Err(m) => return unsupported(at, m),
+            };
+            let text = self.node(pos, Kind::Literal(Value::Utf8(v)))?;
+            return self.node(pos, Kind::Cast(text.into(), ty));
         }
         let own = match lower.as_str() {
             "row_number" => Some(WindowFunc::RowNumber),

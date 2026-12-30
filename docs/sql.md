@@ -34,11 +34,12 @@ ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
 LIMIT n [OFFSET m]
 ```
 
-- Operators, loosest first: `OR`; `AND`; `NOT`; `IS [NOT] NULL`; `= <> != < <= > >=`;
-  `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`, `[NOT] LIKE 'pattern'`; `+ -`; `* /`; unary `-`.
+- Operators, loosest first: `OR`; `AND`; `NOT`; `IS [NOT] NULL`, `IS [NOT] TRUE`, `IS [NOT] FALSE`; `= <> != < <= > >=`;
+  `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`, `[NOT] LIKE 'pattern'`, `[NOT] ILIKE 'pattern'`; `+ -`; `* /`; unary `-`.
 - `COUNT(*)`, `COUNT`, `COUNT(DISTINCT x)`, `SUM`, `MIN`, `MAX`, `AVG`.
 - Dates and timestamps: `DATE '2013-07-14'`, `TIMESTAMP '2013-07-14 20:38:47'`,
-  `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day', t)`, a date plus or
+  `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year', t)`,
+  `TO_DATE('text', 'format')` and `TO_TIMESTAMP('text', 'format')` of constants, a date plus or
   minus days, the days between two dates, `t + INTERVAL '3' DAY` and, for constant dates, `MONTH` and `YEAR`.
 - `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals with fewer
   places, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `x::type` means the same. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
@@ -47,6 +48,7 @@ LIMIT n [OFFSET m]
 - `(SELECT ...)` as a value.
 - Window functions in `SELECT` and `ORDER BY`: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG(x [, rows])`, `LEAD(x [, rows])` and
   `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each with `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS UNBOUNDED PRECEDING])`.
+- `LOWER(s)`, `UPPER(s)`.
 - `SUBSTRING(s FROM a FOR b)` or `SUBSTRING(s, a, b)`, the length being optional, for constant positions from 1.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
@@ -193,6 +195,10 @@ PostgreSQL. In DuckDB `7 / 2` is 3.5 and `1 / 0` is infinity. Write
 conditions are evaluated in order until one is true. The results get one type, i64 next to f64 being converted.
 
 **LIKE** is case-sensitive, `_` stands for one character, not one byte, and there is no `ESCAPE`.
+**ILIKE** ignores case: it compares `LOWER` of both sides.
+
+**LOWER** and **UPPER** change one character at a time. A character whose other case is several characters stays as it
+is, so `UPPER('Straße')` is `STRAßE`.
 
 **REGEXP_REPLACE** replaces the first match, as in DuckDB and PostgreSQL. `\1` to `\9` are groups, `\0` is the
 whole match and `\\` a backslash. The syntax is that of the Rust crate `regex`, which is close to DuckDB's RE2, but

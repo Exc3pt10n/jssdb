@@ -168,7 +168,8 @@ pub type Alias = Option<(String, Vec<String>)>;
 pub enum From {
     Table { schema: Option<String>, name: String, alias: Alias, at: usize },
     Query { query: Box<Query>, lateral: bool, alias: Alias },
-    Call { call: Call, alias: Alias },
+    /// With a number behind each row or without.
+    Call { call: Call, ordinality: bool, alias: Alias },
     Join { left: Box<From>, right: Box<From>, outer: bool, on: Option<Expr> },
 }
 
@@ -182,6 +183,8 @@ pub enum Item {
 #[derive(Clone, Debug, Default)]
 pub struct Select {
     pub distinct: bool,
+    /// DISTINCT ON
+    pub distinct_on: Vec<Expr>,
     pub items: Vec<Item>,
     pub from: Vec<From>,
     pub filter: Option<Expr>,
@@ -313,8 +316,15 @@ impl Parser {
         Ok(out)
     }
 
+    /// Whether a query begins here, and not an expression such as `(SELECT ...)::text`.
     fn starts_query(&self) -> bool {
-        let mut n = 0;
+        let end = if self.is_op("(") { self.after_bracket(0) } else { 0 };
+        let whole = matches!(self.peek_at(end), Tok::Op(")") | Tok::End) || ["union", "order", "limit", "offset"].iter().any(|w| self.is_at(end, w));
+        (end == 0 || whole) && self.starts_query_in(0)
+    }
+
+    /// Whether a query begins after `n` tokens, perhaps in brackets.
+    fn starts_query_in(&self, mut n: usize) -> bool {
         while matches!(self.peek_at(n), Tok::Op("(")) {
             n += 1;
         }
@@ -387,10 +397,12 @@ impl Parser {
         self.need_word("select")?;
         let mut s = Select::default();
         if self.word("distinct") {
-            if self.is("on") {
-                return self.unsupported("DISTINCT ON");
+            s.distinct = !self.word("on");
+            if !s.distinct {
+                self.need("(")?;
+                s.distinct_on = self.list(Self::expr)?;
+                self.need(")")?;
             }
-            s.distinct = true;
         } else {
             let _ = self.word("all");
         }
@@ -496,7 +508,7 @@ impl Parser {
         let lateral = self.word("lateral");
         let at = self.pos();
         if self.is_op("(") {
-            if self.starts_query() && !self.nested_join() {
+            if self.starts_query_in(1) && !self.nested_join() {
                 self.next();
                 let query = Box::new(self.query()?);
                 self.need(")")?;
@@ -515,10 +527,14 @@ impl Parser {
         let schema = names.pop();
         if self.is_op("(") {
             let call = self.call(schema, name, at)?;
-            if self.is("with") {
-                return self.unsupported("WITH ORDINALITY");
+            if call.name == "pg_show_all_settings" && call.args.is_empty() {
+                return Ok(From::Table { schema: None, name: "pg_settings".into(), alias: self.alias()?, at });
             }
-            return Ok(From::Call { call, alias: self.alias()? });
+            let ordinality = self.word("with");
+            if ordinality {
+                self.need_word("ordinality")?;
+            }
+            return Ok(From::Call { call, ordinality, alias: self.alias()? });
         }
         Ok(From::Table { schema, name, alias: self.alias()?, at })
     }
@@ -528,17 +544,23 @@ impl Parser {
         if !matches!(self.peek_at(1), Tok::Op("(")) {
             return false;
         }
-        let (mut n, mut open) = (1, 0);
+        let n = self.after_bracket(1);
+        !matches!(self.peek_at(n), Tok::Op(")") | Tok::End) && !["union", "order", "limit"].iter().any(|w| self.is_at(n, w))
+    }
+
+    /// Where it goes on after the bracket that opens at `n`.
+    fn after_bracket(&self, mut n: usize) -> usize {
+        let mut open = 0;
         loop {
             match self.peek_at(n) {
                 Tok::Op("(") => open += 1,
                 Tok::Op(")") => open -= 1,
-                Tok::End => return false,
+                Tok::End => return n,
                 _ => {}
             }
             n += 1;
             if open == 0 {
-                return !matches!(self.peek_at(n), Tok::Op(")")) && !["union", "order", "limit"].iter().any(|w| self.is_at(n, w));
+                return n;
             }
         }
     }
