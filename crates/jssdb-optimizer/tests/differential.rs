@@ -114,7 +114,32 @@ fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
     let mut joins = joins;
     for step in 0..r.below(6) {
         let s = schema_of(&n, db);
-        n = match r.below(13) {
+        n = match r.below(14) {
+            13 => {
+                let column = |r: &mut Rng| r.below(s.fields.len());
+                let partition: Vec<_> = (0..r.below(3)).map(|_| column(r)).collect();
+                let order = (0..r.below(3)).map(|_| SortKey { column: column(r), descending: r.chance(50), nulls_first: r.chance(50) }).collect();
+                let funcs = (0..1 + r.below(3)).map(|i| {
+                    let c = column(r);
+                    let f = r.pick(AggFunc::ALL);
+                    let f = if f == AggFunc::Sum && matches!(s.fields[c].ty, DataType::Bool | DataType::Utf8) { AggFunc::Max } else { f };
+                    let (func, arg) = match r.below(8) {
+                        0 => (WindowFunc::RowNumber, None),
+                        1 => (WindowFunc::Rank, None),
+                        2 => (WindowFunc::DenseRank, None),
+                        3 => (WindowFunc::Lag(r.pick(&[0, 1, 3, u64::MAX])), Some(c)),
+                        4 => (WindowFunc::Lead(r.pick(&[0, 1, 3, u64::MAX])), Some(c)),
+                        5 => (WindowFunc::Running(f), Some(c)),
+                        6 if r.chance(20) => (WindowFunc::Aggregate(AggFunc::Count), None),
+                        _ => (WindowFunc::Aggregate(f), Some(c)),
+                    };
+                    Windowed { name: format!("{tag}w{step}_{i}"), func, arg }
+                }).collect();
+                // The reference needs quadratic time.
+                let joined = format!("{n:?}").contains("Join");
+                let n = if joined { n.sort(vec![]).slice(0, 200) } else { n };
+                n.window(&partition, order, funcs)
+            }
             12 => {
                 let other = plan(r, db, &format!("{tag}{step}"), 0);
                 let os = schema_of(&other, db);

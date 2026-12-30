@@ -8,7 +8,8 @@ checked against 600 vectors from CPython's `math.fsum`.
 
 **Vectorized** lowers a logical plan to pipelines: a source plus filter, project and probe
 steps. Join builds, aggregates, sorts and unions are materialised first, a union
-only with the columns that are read.
+only with the columns that are read. Window functions sort their input with all threads and are then computed
+by one thread, in one pass per function.
 
 - Batches hold 2048 rows. Filters mark rows in a bitmap instead of copying them.
 - Integer arithmetic runs on whole batches and tracks overflow. Only if a batch overflows
@@ -49,7 +50,7 @@ threads of a query share one counter. Arrays are counted before they are allocat
 grows, the old and the new copy both count. Texts are counted after each batch. When dropped,
 memory is given back. Tables are not counted, nor are buffers of fixed size per thread, about 1 MiB each.
 
-`tests/memory.rs` compares this with what the allocator hands out, for ten query shapes, 1 and 8 threads
+`tests/memory.rs` compares this with what the allocator hands out, for eleven query shapes, 1 and 8 threads
 and limits from 1 MiB to 1 GiB. The worst peak, less 1 MiB per thread and one more, was 1.25 times the
 limit; the test allows twice.
 

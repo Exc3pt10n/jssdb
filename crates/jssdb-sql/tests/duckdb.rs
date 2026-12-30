@@ -219,6 +219,37 @@ impl Gen<'_> {
         }
     }
 
+    /// A window function over the rows of FROM. Where peers are not alike, the ids of all tables
+    /// settle their order.
+    fn window(&mut self) -> String {
+        let partition: Vec<_> = (0..self.r.below(3)).map(|_| self.col(&["k", "g", "b", "d", "n"])).collect();
+        let mut order: Vec<_> = (0..self.r.below(3))
+            .map(|_| format!("{}{}", self.col(&["n", "x", "g", "p", "ts", "k"]), self.r.pick(&["", " DESC", " NULLS FIRST", " DESC NULLS LAST"])))
+            .collect();
+        let settled = self.r.below(2) == 0;
+        let (call, frame) = if settled {
+            order.extend(self.tables.iter().map(|t| format!("{t}.id")));
+            let n = self.r.below(4);
+            match self.r.below(3) {
+                0 => ("row_number()".into(), ""),
+                1 => (format!("{}({}{})", self.r.pick(&["lag", "LEAD"]), self.any(), if n == 1 { String::new() } else { format!(", {n}") }), ""),
+                _ => (self.aggregate(), self.r.pick(&[" ROWS UNBOUNDED PRECEDING", " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"])),
+            }
+        } else {
+            let frame = if order.is_empty() { "" } else { self.r.pick(&["", "", " RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"]) };
+            (if self.r.below(3) == 0 { self.r.pick(&["rank()", "DENSE_RANK()"]).into() } else { self.aggregate() }, frame)
+        };
+        let mut over = String::new();
+        if !partition.is_empty() {
+            over += &format!("PARTITION BY {} ", partition.join(", "));
+        }
+        if !order.is_empty() {
+            over += &format!("ORDER BY {}", order.join(", "));
+        }
+        let call = if call.contains("DISTINCT") || call.contains(" + count(*)") { "count(*)".into() } else { call };
+        format!("{call} OVER ({over}{frame})")
+    }
+
     fn from(&mut self) -> String {
         match self.r.below(7) {
             5 => {
@@ -264,6 +295,15 @@ impl Gen<'_> {
                 "t".into()
             }
         }
+    }
+
+    /// A subquery with one row for SELECT. With groups it cannot refer to the rows.
+    fn value(&mut self, grouped: bool) -> String {
+        let o = self.r.pick(&self.tables);
+        let value = self.r.pick(&["count(*)", "max(w.n)", "sum(w.x) / 2", "count(DISTINCT w.k) + 1", "min(w.p)", "max(w.d)"]);
+        let link = self.r.pick(&["w.k = OUTER.k", "w.id = OUTER.n AND OUTER.g = w.g", "w.k + 1 = OUTER.id", "w.n > 3"]);
+        let link = if grouped { "w.k > 2".into() } else { link.replace("OUTER", o) };
+        format!("(SELECT {value} FROM u w WHERE {link})")
     }
 
     /// A part of WHERE with a subquery over `u w`, whose names never collide with others.
@@ -346,6 +386,16 @@ impl Gen<'_> {
                 .collect();
             items.extend(keys.iter().cloned());
             items.extend((0..1 + self.r.below(3)).map(|_| self.aggregate()));
+            if self.r.below(5) == 0 {
+                items.push(self.value(true));
+            }
+            if self.r.below(5) == 0 {
+                // Groups that agree in the order are peers, so all of these are determined.
+                let call = self.r.pick(&["rank()", "dense_rank()", "sum(count(*))", "max(min(id))", "avg(sum(k))"]);
+                let call = call.replace("(id)", &format!("({}.id)", self.tables[0])).replace("(k)", &format!("({}.k)", self.tables[0]));
+                let by = if keys.is_empty() || self.r.below(2) == 0 { String::new() } else { format!("PARTITION BY {} ", keys[0]) };
+                items.push(format!("{call} OVER ({by}ORDER BY {} DESC)", self.aggregate_number()));
+            }
             if !keys.is_empty() {
                 tail += &format!(" GROUP BY {}", keys.join(", "));
             }
@@ -360,6 +410,12 @@ impl Gen<'_> {
             }
         } else {
             items.extend((0..1 + self.r.below(4)).map(|_| self.any()));
+            if self.r.below(5) == 0 {
+                items.push(self.value(false));
+            }
+            if self.r.below(4) == 0 {
+                items.extend((0..1 + self.r.below(3)).map(|_| self.window()));
+            }
             if self.r.below(2) == 0 {
                 order = format!("{} + 1 {}, ", self.col(&["id", "n", "x"]), self.r.pick(&["", "ASC", "DESC", "NULLS FIRST", "DESC NULLS LAST"]));
             }

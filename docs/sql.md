@@ -44,12 +44,14 @@ LIMIT n [OFFSET m]
   for a value that already has the type or for `NULL`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
 - `(SELECT ...)` as a value.
+- Window functions in `SELECT` and `ORDER BY`: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG(x [, rows])`, `LEAD(x [, rows])` and
+  `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each with `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS UNBOUNDED PRECEDING])`.
 - `SUBSTRING(s FROM a FOR b)` or `SUBSTRING(s, a, b)`, the length being optional, for constant positions from 1.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
-Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, `WITH RECURSIVE`, window functions, other scalar
-functions, subqueries in `SELECT`, `GROUP BY`, `ORDER BY` and `ON`, and `SELECT` without `FROM`.
+Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, `WITH RECURSIVE`, other window functions and frames, other scalar
+functions, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`.
 
 ## INSERT
 
@@ -164,14 +166,19 @@ the right side without a match, so both of its sides are evaluated twice. The ta
 first, by their own `ON` alone. An equality in `WHERE` is therefore no key for them: write
 `a JOIN b ON a.x = b.x RIGHT JOIN c ...`. Behind a comma (`a, b RIGHT JOIN c`) they are refused.
 
+**Window functions** see the rows after `WHERE`, `GROUP BY` and `HAVING`, and before `DISTINCT` and `LIMIT`. To filter by one, put it into a
+subquery in `FROM`. An aggregate with `ORDER BY` covers the rows up to the current one and all that are equal to it in
+the order; with `ROWS UNBOUNDED PRECEDING` it ends at the current row. Rows that the order leaves equal are ordered by the
+other columns the query reads, so that results do not change from run to run, but better name a column that settles it.
+
 **Subqueries** become joins, so none runs once per row.
 
 - `EXISTS` and `IN (SELECT ...)`, also with `NOT`, must be a whole part of `WHERE`, joined to the others by `AND`.
-- A subquery used as a value can stand anywhere in `WHERE` and `HAVING`. It must be known to have at most one row: it
+- A subquery used as a value can stand anywhere in `SELECT`, `WHERE`, `HAVING` and `ORDER BY`. It must be known to have at most one row: it
   aggregates without `GROUP BY`, or has `LIMIT 1`. Without a row the value is NULL.
 - The `WHERE` of a subquery may refer to the query around it, one level up. Then it can have no `GROUP BY`,
   `HAVING`, `ORDER BY` or `LIMIT`. Used as a value, it must aggregate, and only equalities may refer outwards. The parts
-  that do are checked after the others. In `HAVING`, subqueries cannot refer outwards.
+  that do are checked after the others. In a query with groups, only those in `WHERE` can refer outwards.
 - A name in a subquery means its own column if it has one of that name.
 - `x NOT IN (SELECT ...)` is never true if x or a selected value is NULL, unless nothing is selected. If a column can be
   NULL and the subquery refers outwards, all rows that agree in the other keys are compared one by one.

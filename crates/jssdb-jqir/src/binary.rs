@@ -115,10 +115,31 @@ impl Writer {
             }
             Node::Sort { keys, input } => {
                 self.0.push(5);
-                self.uint(keys.len() as u64);
-                for k in keys {
-                    self.uint(k.column as u64);
-                    self.0.push(u8::from(k.descending) | u8::from(k.nulls_first) << 1);
+                self.sort_keys(keys);
+                self.node(input);
+            }
+            Node::Window { partition, order, funcs, input } => {
+                self.0.push(10);
+                self.uint(partition.len() as u64);
+                partition.iter().for_each(|c| self.uint(*c as u64));
+                self.sort_keys(order);
+                self.uint(funcs.len() as u64);
+                for w in funcs {
+                    self.text(&w.name);
+                    let tag = |f: &AggFunc| AggFunc::ALL.iter().position(|g| g == f).expect("listed") as u64;
+                    let (kind, more) = match &w.func {
+                        WindowFunc::RowNumber => (0, None),
+                        WindowFunc::Rank => (1, None),
+                        WindowFunc::DenseRank => (2, None),
+                        WindowFunc::Lag(n) => (3, Some(*n)),
+                        WindowFunc::Lead(n) => (4, Some(*n)),
+                        WindowFunc::Aggregate(f) => (5, Some(tag(f))),
+                        WindowFunc::Running(f) => (6, Some(tag(f))),
+                    };
+                    self.0.push(kind);
+                    more.into_iter().for_each(|n| self.uint(n));
+                    self.0.push(u8::from(w.arg.is_some()));
+                    w.arg.into_iter().for_each(|c| self.uint(c as u64));
                 }
                 self.node(input);
             }
@@ -130,6 +151,13 @@ impl Writer {
                 }
                 self.node(input);
             }
+        }
+    }
+    fn sort_keys(&mut self, keys: &[SortKey]) {
+        self.uint(keys.len() as u64);
+        for k in keys {
+            self.uint(k.column as u64);
+            self.0.push(u8::from(k.descending) | u8::from(k.nulls_first) << 1);
         }
     }
     fn expr(&mut self, e: &Expr) {
@@ -284,13 +312,7 @@ impl Reader<'_> {
                 }
             }
             5 => Node::Sort {
-                keys: self.many(|r| {
-                    let (column, flags) = (r.index()?, r.byte()?);
-                    if flags > 3 {
-                        return err("bad sort flags");
-                    }
-                    Ok(SortKey { column, descending: flags & 1 == 1, nulls_first: flags & 2 == 2 })
-                })?,
+                keys: self.many(Self::sort_key)?,
                 input: self.node(d)?.into(),
             },
             tag @ (6 | 7) => {
@@ -302,8 +324,38 @@ impl Reader<'_> {
                 self.node(d)?.slice(skip, count)
             }
             9 => Node::Union { inputs: self.many(|r| r.node(d))? },
+            10 => Node::Window {
+                partition: self.many(|r| r.index())?,
+                order: self.many(Self::sort_key)?,
+                funcs: self.many(|r| {
+                    let name = r.text()?;
+                    let kind = r.byte()?;
+                    let func = match kind {
+                        0 => WindowFunc::RowNumber,
+                        1 => WindowFunc::Rank,
+                        2 => WindowFunc::DenseRank,
+                        3 => WindowFunc::Lag(r.uint()?),
+                        4 => WindowFunc::Lead(r.uint()?),
+                        5 | 6 => match AggFunc::ALL.get(r.index()?) {
+                            Some(f) if kind == 5 => WindowFunc::Aggregate(*f),
+                            Some(f) => WindowFunc::Running(*f),
+                            None => return err("unknown aggregate"),
+                        },
+                        _ => return err("unknown window function"),
+                    };
+                    Ok(Windowed { name, func, arg: if r.flag()? { Some(r.index()?) } else { None } })
+                })?,
+                input: self.node(d)?.into(),
+            },
             _ => return err("unknown node tag"),
         })
+    }
+    fn sort_key(&mut self) -> Result<SortKey> {
+        let (column, flags) = (self.index()?, self.byte()?);
+        if flags > 3 {
+            return err("bad sort flags");
+        }
+        Ok(SortKey { column, descending: flags & 1 == 1, nulls_first: flags & 2 == 2 })
     }
     fn expr(&mut self, depth: usize) -> Result<Expr> {
         if depth > MAX_DEPTH {

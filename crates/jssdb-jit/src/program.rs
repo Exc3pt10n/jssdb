@@ -170,6 +170,7 @@ fn scanned(n: &Node) -> Lowering<&str> {
         Node::Aggregate { .. } => Err("nested aggregate".into()),
         Node::Join { .. } => Err("join".into()),
         Node::Union { .. } => Err("union".into()),
+        Node::Window { .. } => Err("window function".into()),
         Node::Sort { .. } | Node::Limit { .. } => Err("sort or limit below an aggregate".into()),
     }
 }

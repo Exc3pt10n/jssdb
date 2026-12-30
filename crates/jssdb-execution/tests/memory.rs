@@ -2,7 +2,7 @@
 //! own with a single test, because the allocator counts for the whole process.
 
 use jssdb_execution::{Backend, Limits, VectorOptions, execute};
-use jssdb_jqir::{AggFunc, SortKey, build::*, validate};
+use jssdb_jqir::{AggFunc, SortKey, WindowFunc, Windowed, build::*, validate};
 use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType, Error, Field, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -67,6 +67,11 @@ fn queries_stay_near_their_limit() {
         ("sort", some().sort(vec![SortKey { column: 1, descending: false, nulls_first: false }])),
         ("sort, then count", some().sort(vec![SortKey { column: 3, descending: false, nulls_first: false }]).limit(300_000).aggregate(vec![], count())),
         ("top", some().sort(vec![SortKey { column: 3, descending: false, nulls_first: false }]).limit(9_000)),
+        ("window", some().window(&[1], vec![SortKey { column: 0, descending: false, nulls_first: false }], vec![
+            Windowed { name: "wn".into(), func: WindowFunc::RowNumber, arg: None },
+            Windowed { name: "wm".into(), func: WindowFunc::Aggregate(AggFunc::Max), arg: Some(3) },
+            Windowed { name: "ws".into(), func: WindowFunc::Running(AggFunc::Sum), arg: Some(2) },
+        ])),
         ("groups", some().aggregate(vec![("g", col(1))], vec![agg("s", AggFunc::Sum, Some(col(2)))])),
         ("dense groups", all().aggregate(vec![("g", col(0))], vec![agg("s", AggFunc::Sum, Some(col(2)))])),
         ("text groups", some().aggregate(vec![("g", col(3))], vec![agg("m", AggFunc::Max, Some(col(3)))])),

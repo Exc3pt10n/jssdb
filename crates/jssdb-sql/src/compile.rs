@@ -1,6 +1,6 @@
-use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Select, Source, clip, for_each_column};
+use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Select, Source, Window, WindowCall, clip, for_each_column};
 use crate::{Query, Res, semantic, too_large, unsupported};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, JoinKind, MAX_NODES, Node, Plan, SortKey, build};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, JoinKind, MAX_NODES, Node, Plan, SortKey, WindowFunc, Windowed, build};
 use crate::types::{Type, Unit};
 use jssdb_types::{Value, decimal, time};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -11,6 +11,8 @@ const MAX_WORK: usize = 1_000_000;
 
 /// Where the columns of subqueries in HAVING start until the grouping has been built.
 const LATE: usize = 1 << 32;
+/// From here on, columns stand for the results of window functions.
+const WINDOW: usize = 1 << 33;
 
 pub fn compile(select: &Select, catalog: &dyn Catalog) -> Res<Query> {
     let mut c = Compiler { catalog, work: 0, values: HashMap::new() };
@@ -127,6 +129,22 @@ struct Bound {
     size: usize,
 }
 
+/// Window functions over the same partitions in the same order.
+struct Over {
+    partition: Vec<Expr>,
+    /// With whether it is descending and whether NULL comes first.
+    order: Vec<(Expr, bool, bool)>,
+    /// Each with its number among all window functions of the query.
+    funcs: Vec<(usize, WindowFunc, Option<Expr>)>,
+}
+
+impl Over {
+    fn exprs(&mut self) -> impl Iterator<Item = &mut Expr> {
+        let order = self.order.iter_mut().map(|(e, ..)| e);
+        self.partition.iter_mut().chain(order).chain(self.funcs.iter_mut().filter_map(|(_, _, a)| a.as_mut()))
+    }
+}
+
 /// `Avg` never gets here, since it is a sum and a count.
 type Agg = (Func, Option<Expr>, Type);
 
@@ -176,6 +194,7 @@ fn node_weight(n: &Node) -> usize {
             on.len() + condition.as_ref().map_or(0, expr) + node_weight(left) + node_weight(right)
         }
         Node::Union { inputs } => inputs.iter().map(node_weight).sum(),
+        Node::Window { partition, order, funcs, input } => partition.len() + order.len() + funcs.len() + node_weight(input),
         Node::Sort { keys, input } => keys.len() + node_weight(input),
         Node::Limit { input, .. } => node_weight(input),
     }
@@ -225,6 +244,17 @@ fn subqueries<'a>(a: &'a Ast, out: &mut Vec<(&'a Ast, &'a Select)>) {
     a.kind.children().into_iter().for_each(|c| subqueries(c, out));
 }
 
+/// The window functions in an expression, without those inside subqueries.
+fn windows<'a>(a: &'a Ast, out: &mut Vec<(usize, &'a Window)>) {
+    if !a.has_window {
+        return;
+    }
+    if let Kind::Window(w) = &a.kind {
+        out.push((a.pos, w));
+    }
+    a.kind.children().into_iter().for_each(|c| windows(c, out));
+}
+
 fn is_grouped(s: &Select) -> bool {
     let in_items = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_aggregate);
     !s.group.is_empty() || s.having.is_some() || s.items.iter().any(in_items) || s.order.iter().any(|o| o.ast.has_aggregate)
@@ -233,7 +263,8 @@ fn is_grouped(s: &Select) -> bool {
 /// Whether all but SELECT, FROM and WHERE is missing, apart from grouping. DISTINCT does not
 /// count, since it changes neither what EXISTS and IN find nor a single row.
 fn is_plain(s: &Select) -> bool {
-    s.group.is_empty() && s.having.is_none() && s.order.is_empty() && s.limit.is_none() && s.offset == 0
+    let window = |i: &Item| matches!(i, Item::Expr { ast, .. } if ast.has_window);
+    !s.items.iter().any(window) && s.group.is_empty() && s.having.is_none() && s.order.is_empty() && s.limit.is_none() && s.offset == 0
 }
 
 fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
@@ -529,7 +560,7 @@ impl Compiler<'_> {
 
     /// A SELECT. In a UNION (`united`), a NULL may leave its type to the other parts.
     fn part(&mut self, s: &Select, parent: Option<&Scope>, united: bool) -> Res<Relation> {
-        let (Rows { mut node, .. }, scope, correlated) = self.rows(s, parent)?;
+        let (mut rows, scope, correlated) = self.rows(s, parent)?;
         if let Some(part) = correlated.first() {
             return unsupported(part.pos, "a reference to an outer query from this kind of subquery");
         }
@@ -545,19 +576,42 @@ impl Compiler<'_> {
                 keys.push(k);
             }
         }
+        // Subqueries used as values are joined to the rows, or to the groups if there are any.
+        let items = s.items.iter().filter_map(|i| match i { Item::Expr { ast, .. } => Some(ast), Item::Star { .. } => None });
+        let mut found = Vec::new();
+        items.chain(&s.having).chain(s.order.iter().map(|o| &o.ast)).for_each(|a| subqueries(a, &mut found));
+        found.retain(|(a, _)| matches!(a.kind, Kind::Scalar(_)));
+        let mut late = Vec::new();
+        if grouped {
+            late = self.late(&found, scope)?;
+        } else {
+            for (a, q) in &found {
+                let (joined, value) = rows.with(self.scalar(a.pos, q, scope)?);
+                rows = joined;
+                self.values.insert(a.pos, value);
+            }
+        }
         let mut aggs = Vec::new();
         let mut ctx = if grouped {
             Context::Groups { scope, keys: &keys, aggs: &mut aggs }
         } else {
             Context::Rows { scope, tables: all, clause: "SELECT" }
         };
+        let items = s.items.iter().filter_map(|i| match i { Item::Expr { ast, .. } => Some(ast), Item::Star { .. } => None });
+        let mut calls = Vec::new();
+        items.chain(s.order.iter().map(|o| &o.ast)).for_each(|a| windows(a, &mut calls));
+        let mut over = Vec::new();
+        for (pos, w) in &calls {
+            let value = self.window(*pos, w, &mut ctx, &mut over)?;
+            self.values.insert(*pos, value);
+        }
         let mut outputs = self.outputs(s, scope, &mut ctx, united)?;
         let untyped = (0..outputs.len()).filter(|i| outputs[*i].bound.ty.is_none()).collect();
         let visible = outputs.len();
         // Bound before the ORDER BY keys only to report errors in reading order.
-        let (mut having, mut late) = (Vec::new(), Vec::new());
+        let mut having = Vec::new();
         if let Some(h) = &s.having {
-            (having, late) = self.having(h, scope, &mut ctx)?;
+            having = self.predicates(h, &mut ctx)?;
         }
         let mut sort = Vec::new();
         for o in &s.order {
@@ -568,6 +622,10 @@ impl Compiler<'_> {
             sort.push(SortKey { column, descending: o.descending, nulls_first: o.nulls_first });
         }
 
+        found.iter().map(|(a, _)| a.pos).chain(calls.iter().map(|c| c.0)).for_each(|pos| {
+            self.values.remove(&pos);
+        });
+
         // Groups differ in their keys, so rows that contain all of them are distinct already.
         let repeats = !grouped || (0..keys.len()).any(|i| !outputs.iter().any(|o| o.bound.expr == build::col(i)));
         if grouped {
@@ -575,15 +633,25 @@ impl Compiler<'_> {
                 aggs.push((Func::Plain(AggFunc::Count), None, Type::Int64));
             }
             let names = (0..keys.len()).map(|i| format!("k{i}")).chain((0..aggs.len()).map(|i| format!("a{i}"))).collect();
-            let mut rows = Rows { node: self.grouping(s, keys, aggs, scope, node)?, names };
+            rows = Rows { node: self.grouping(s, keys, aggs, scope, rows.node)?, names };
             let width = rows.names.len();
             for l in late {
                 rows = rows.with(l).0;
             }
             let settled = |i: usize| build::col(if i >= LATE { i - LATE + width } else { i });
-            having.iter_mut().for_each(|h| h.expr = replace_columns(h.expr.clone(), &settled));
-            node = apply_filters(having, rows.node);
+            let settled = |i: usize| if i >= WINDOW { build::col(i) } else { settled(i) };
+            let settle = |e: &mut Expr| *e = replace_columns(std::mem::replace(e, build::int(0)), &settled);
+            having.iter_mut().chain(outputs.iter_mut().map(|o| &mut o.bound)).for_each(|b| settle(&mut b.expr));
+            over.iter_mut().flat_map(Over::exprs).for_each(settle);
+            rows.node = apply_filters(having, rows.node);
         }
+        if !over.is_empty() {
+            let place;
+            (rows, place) = apply_windows(rows, over);
+            let settled = |i: usize| build::col(if i >= WINDOW { place[i - WINDOW] } else { i });
+            outputs.iter_mut().for_each(|o| o.bound.expr = replace_columns(o.bound.expr.clone(), &settled));
+        }
+        let mut node = rows.node;
         let columns: Vec<_> = distinct_names(outputs.iter().map(|o| o.name.clone()).collect())
             .into_iter()
             .zip(&outputs)
@@ -604,6 +672,49 @@ impl Compiler<'_> {
             node = node.slice(s.offset, s.limit.unwrap_or(u64::MAX));
         }
         Ok(Relation { node, columns: columns.into_iter().take(visible).collect(), hidden, untyped })
+    }
+
+    /// The value of a window function, whose columns count from `WINDOW` until they are placed.
+    fn window(&mut self, pos: usize, w: &Window, ctx: &mut Context, over: &mut Vec<Over>) -> Res<Bound> {
+        let mut bind = |a: &Ast| {
+            let b = self.bind(a, ctx)?;
+            typed(a.pos, b)
+        };
+        let partition = w.partition.iter().map(|a| Ok(bind(a)?.expr)).collect::<Res<Vec<_>>>()?;
+        let mut order = Vec::new();
+        for o in &w.order {
+            if let Kind::Literal(_) = o.ast.kind {
+                return unsupported(o.ast.pos, "a constant in the ORDER BY of a window");
+            }
+            order.push((bind(&o.ast)?.expr, o.descending, o.nulls_first));
+        }
+        let arg = w.arg.as_ref().map(&mut bind).transpose()?;
+        self.spend(pos, 1 + over.iter().map(|o| 1 + o.funcs.len()).sum::<usize>())?;
+        let id = over.iter().map(|o| o.funcs.len()).sum::<usize>();
+        let known = over.iter().position(|o| same(&o.partition, &partition) && same(&o.order, &order));
+        let at = known.unwrap_or_else(|| {
+            over.push(Over { partition, order, funcs: vec![] });
+            over.len() - 1
+        });
+        let funcs = &mut over[at].funcs;
+        let mut next = id;
+        let mut add = |func, arg: Option<Expr>, ty| {
+            funcs.push((next, func, arg));
+            next += 1;
+            Bound { expr: build::col(WINDOW + next - 1), ty: Some(ty), fallible: false, size: 1 }
+        };
+        let (func, running) = match (w.func, arg) {
+            (WindowCall::Own(f), arg) => {
+                let ty = arg.as_ref().map_or(Type::Int64, |b| b.ty.expect("typed"));
+                return Ok(add(f, arg.map(|b| b.expr), ty));
+            }
+            (WindowCall::Aggregate(f), arg) => ((f, arg), false),
+            (WindowCall::Running(f), arg) => ((f, arg), true),
+        };
+        self.aggregate_of(pos, func.0, func.1, &mut |f, arg, ty| {
+            let Func::Plain(f) = f else { unreachable!("the parser refuses DISTINCT") };
+            add(if running { WindowFunc::Running(f) } else { WindowFunc::Aggregate(f) }, arg, ty)
+        })
     }
 
     /// Group `input`. The output has the columns `k0`, `k1`, ... and then `a0`, `a1`, ...
@@ -1046,27 +1157,21 @@ impl Compiler<'_> {
         Ok(rows)
     }
 
-    /// The parts of HAVING. Subqueries used as values are to be joined to the groups; until
-    /// then their columns count from `LATE`.
-    fn having(&mut self, h: &Ast, scope: &Scope, ctx: &mut Context) -> Res<(Vec<Bound>, Vec<Scalar>)> {
-        let mut found = Vec::new();
-        subqueries(h, &mut found);
+    /// Subqueries used as values that are to be joined to the groups. Until then their columns
+    /// count from `LATE`.
+    fn late(&mut self, found: &[(&Ast, &Select)], scope: &Scope) -> Res<Vec<Scalar>> {
         let (mut late, mut at) = (Vec::new(), LATE);
-        for (a, s) in found.iter().filter(|(a, _)| matches!(a.kind, Kind::Scalar(_))) {
+        for (a, s) in found {
             let q = self.scalar(a.pos, s, scope)?;
             if !q.keys.is_empty() {
-                return unsupported(a.pos, "a reference to an outer query from a subquery in HAVING");
+                return unsupported(a.pos, "a reference from a subquery outside WHERE to the rows of a query with groups");
             }
             // Without keys `Rows::with` adds a constant to both sides.
             self.values.insert(a.pos, moved(q.value.clone(), at + 1));
             at += q.rows.names.len() + 2;
             late.push(q);
         }
-        let parts = self.predicates(h, ctx)?;
-        for (a, _) in found {
-            self.values.remove(&a.pos);
-        }
-        Ok((parts, late))
+        Ok(late)
     }
 
     /// A pair of expressions that a correlated part compares for equality: one over the rows
@@ -1524,7 +1629,7 @@ impl Compiler<'_> {
             }
             Kind::Scalar(_) => {
                 let Some(b) = self.values.get(&pos).cloned() else {
-                    return unsupported(pos, "a subquery as a value anywhere but in WHERE and HAVING");
+                    return unsupported(pos, "a subquery as a value anywhere but in SELECT, WHERE, HAVING and ORDER BY");
                 };
                 self.spend(pos, b.size)?;
                 b
@@ -1533,6 +1638,13 @@ impl Compiler<'_> {
                 return unsupported(pos, "EXISTS or IN with a subquery anywhere but as a whole part of WHERE, joined by AND");
             }
             Kind::Aggregate(func, arg) => self.aggregate(pos, *func, arg.as_deref(), ctx)?,
+            Kind::Window(_) => match self.values.get(&pos).cloned() {
+                Some(b) => {
+                    self.spend(pos, b.size)?;
+                    b
+                }
+                None => return semantic(pos, "window functions are only allowed in SELECT and ORDER BY"),
+            },
         })
     }
 
@@ -1631,6 +1743,17 @@ impl Compiler<'_> {
             });
             Bound { expr: build::col(keys + i), ty: Some(ty), fallible: false, size: 1 }
         };
+        self.aggregate_of(pos, func, arg, &mut add)
+    }
+
+    /// An aggregate of `arg` made of those that `add` can compute.
+    fn aggregate_of(
+        &mut self,
+        pos: usize,
+        func: Func,
+        arg: Option<Bound>,
+        add: &mut dyn FnMut(Func, Option<Expr>, Type) -> Bound,
+    ) -> Res<Bound> {
         let numeric = |b: &Bound| match b.ty {
             Some(t) if !matches!(t, Type::Int64 | Type::Float64 | Type::Decimal(_)) => {
                 semantic(pos, format!("cannot sum or average {t}"))
@@ -1676,6 +1799,43 @@ impl Compiler<'_> {
 /// Conjuncts apply left to right: one that can fail sees only rows that passed all
 /// earlier ones. Those that cannot fail share a filter with their predecessors,
 /// which gives the same result with fewer nodes.
+/// Compute the window functions. Returns also where the column of each is.
+fn apply_windows(mut rows: Rows, over: Vec<Over>) -> (Rows, Vec<usize>) {
+    let mut place = vec![0; over.iter().map(|o| o.funcs.len()).sum()];
+    // All expressions become columns first, so that no window sees the results of another in them.
+    let mut exprs: Vec<Expr> = Vec::new();
+    let mut at = |e: &Expr| {
+        exprs.iter().position(|x| same(x, e)).unwrap_or_else(|| {
+            exprs.push(e.clone());
+            exprs.len() - 1
+        })
+    };
+    let mut specs = Vec::new();
+    for o in over {
+        let partition: Vec<_> = o.partition.iter().map(&mut at).collect();
+        let order: Vec<_> = o.order.iter().map(|(e, d, n)| (at(e), *d, *n)).collect();
+        let funcs: Vec<_> = o.funcs.into_iter().map(|(id, f, arg)| (id, f, arg.as_ref().map(&mut at))).collect();
+        specs.push((partition, order, funcs));
+    }
+    let mut columns = Vec::new();
+    if !exprs.is_empty() {
+        (rows, columns) = rows.keyed(exprs);
+    }
+    for (partition, order, funcs) in specs {
+        let names = unused(&rows.names, funcs.len());
+        let key = |(c, descending, nulls_first): (usize, bool, bool)| SortKey { column: columns[c], descending, nulls_first };
+        let mut calls = Vec::new();
+        for (name, (id, func, arg)) in names.iter().zip(funcs) {
+            place[id] = rows.names.len() + calls.len();
+            calls.push(Windowed { name: name.clone(), func, arg: arg.map(|c| columns[c]) });
+        }
+        let partition: Vec<_> = partition.into_iter().map(|c| columns[c]).collect();
+        rows.node = rows.node.window(&partition, order.into_iter().map(key).collect(), calls);
+        rows.names.extend(names);
+    }
+    (rows, place)
+}
+
 fn apply_filters(parts: Vec<Bound>, mut node: Node) -> Node {
     let mut stages: Vec<Vec<Expr>> = Vec::new();
     for p in parts {
