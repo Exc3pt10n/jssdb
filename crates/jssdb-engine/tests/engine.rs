@@ -2,9 +2,9 @@
 use jssdb_engine::{Engine, EngineOptions, calibration_run};
 use jssdb_execution::{Backend, Limits, QueryResult, execute};
 use jssdb_jqir::{ValidatedPlan, build::*, *};
-use jssdb_optimizer::{BackendKind, LearnerConfig};
+use jssdb_optimizer::{BackendId, BackendKind, LearnerConfig};
 use jssdb_storage::{Database, Table};
-use jssdb_types::{DataType, Error, Field, Value};
+use jssdb_types::{Cancel, DataType, Error, Field, Value};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -180,4 +180,19 @@ fn calibration_runs_and_its_telemetry_can_be_reloaded() {
     let other = Engine::new(EngineOptions { gpu: false, ..Default::default() });
     assert_eq!(other.load_telemetry(e.save_telemetry().as_bytes()).unwrap().fits.len(), 2);
     assert!(other.load_telemetry(b"nonsense").is_err());
+}
+
+#[test]
+fn queries_that_run_at_once_share_the_threads() {
+    let e = Engine::new(EngineOptions { threads: 4, gpu: false, ..Default::default() });
+    let db = db(300_000);
+    e.refresh(&db);
+    let p = plan("SELECT k, count(*), sum(x) FROM t GROUP BY k", &db);
+    let want = execute(&p, &db, Backend::Reference, Limits::default()).unwrap();
+    for (running, share) in [(0, 4), (1, 4), (2, 2), (3, 1), (9, 1)] {
+        let (r, trace) = e.execute_beside(running, &p, &db, &Cancel::new()).unwrap();
+        assert!(r.same_as(&want));
+        let (BackendId::Vectorized { threads } | BackendId::Jit { threads }) = trace.backend else { panic!("no GPU") };
+        assert_eq!(threads, share, "{running} running");
+    }
 }

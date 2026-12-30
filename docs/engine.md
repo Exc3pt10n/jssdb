@@ -48,6 +48,7 @@ choice gains.
 
 ## Limits
 
+- In the server, queries share the threads, and the learner starts anew for each size of the share.
 - What was learned is lost when the process ends; only telemetry can be saved.
 - A trial can overshoot its time limit by the time to the next check. Compiling and a dispatch on the
   GPU cannot be interrupted.

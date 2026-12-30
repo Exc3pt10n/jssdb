@@ -23,7 +23,9 @@ jssdb - JSSDB command line
   jssdb plan     QUERY TABLES             show the JQIR plan of a SQL query
   jssdb encode   PLAN OUT                 convert a text plan to binary JQIR
   jssdb schema   TABLES                   show schemas and their fingerprints
-  jssdb serve    TABLES [--port N] [RUN]  answer queries on 127.0.0.1 until Enter
+  jssdb serve    TABLES [--port N] [--running N] [RUN]
+                                          answer queries on 127.0.0.1 until Enter,
+                                          at most N at once (default 8)
   jssdb hardware                          show the detected hardware profile
   jssdb calibrate OUT [--rows N]          measure all backends, for --telemetry
 
@@ -69,6 +71,7 @@ struct Options {
     port: u16,
     rows: Option<usize>,
     timeout: Option<u64>,
+    running: Option<usize>,
 }
 
 fn options(args: &[String]) -> AnyResult<Options> {
@@ -89,6 +92,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--port" => o.port = value()?.parse()?,
             "--rows" => o.rows = Some(value()?.parse()?),
             "--timeout" => o.timeout = Some(value()?.parse()?),
+            "--running" => o.running = Some(value()?.parse()?),
             "--check" => o.check = true,
             "--salvage" => o.salvage = true,
             "--time" => o.time = true,
@@ -259,15 +263,18 @@ fn serve(o: &Options, db: Database) -> AnyResult<()> {
     if o.timeout.is_some() {
         options.query_timeout = o.limit();
     }
+    options.max_running = o.running.unwrap_or(options.max_running);
     let listener = TcpListener::bind(("127.0.0.1", o.port))?;
     let run: jssdb_server::Runner = match o.backend.as_deref().unwrap_or("vectorized") {
         "auto" => {
             let engine = o.engine(&db, true)?;
-            Box::new(move |p, db, cancel| engine.execute_with(p, db, cancel).map(|r| r.0))
+            Box::new(move |p, db, running, cancel| engine.execute_beside(running, p, db, cancel).map(|r| r.0))
         }
         "vectorized" => {
             let v = o.threads.map_or(VectorOptions::default(), |t| VectorOptions::default().with_threads(t));
-            Box::new(move |p, db, cancel| execute_with(p, db, Backend::Vectorized(v), Limits::default(), cancel))
+            Box::new(move |p, db, running, cancel| {
+                execute_with(p, db, Backend::Vectorized(v.split(running)), Limits::default(), cancel)
+            })
         }
         b => return Err(format!("serve supports auto and vectorized, not '{b}'").into()),
     };

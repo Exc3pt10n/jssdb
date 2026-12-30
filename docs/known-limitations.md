@@ -18,7 +18,9 @@
   memory aborts the process.
 - A cancelled query stops at the next check, not at once: about every 65,536 rows on the CPU, and
   between chunks on the GPU. Compiling, and a sort in the reference interpreter, run to their end.
-- No admission control: many clients with many threads each slow one another down.
+- The server runs at most 8 queries at once, in order of arrival. Eight long queries make all others
+  wait, however short, and a query keeps the threads it got at its start. Programs that call the engine
+  directly have to use `Gate` themselves.
 - Threads are not pinned, and the operating system may put them on slow cores.
 - Top-N sorts and final results use boxed rows. Results without a sort are boxed on one thread.
 - Loading goes through boxed values and is slow. The CLI reads a whole CSV into memory.
