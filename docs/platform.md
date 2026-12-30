@@ -205,7 +205,7 @@ So planning is fast because the platform keeps the sums that cannot change, not 
 
 ## Users and roles
 
-Without users nobody has to sign in, and whoever uses this computer may do everything. The first `jssdb app nutzer PROJECT NAME --rollen ROLE,ROLE` changes that: from then on the page asks for name and password. The command prints a random password once; people change it on the page. `--rollen` alone changes the roles of somebody, `--neues-passwort` replaces the password, `--loeschen` removes them. All of this works while the platform runs and holds from the next request on.
+Without users nobody has to sign in, and whoever uses this computer may do everything. The first `jssdb app nutzer PROJECT NAME --rollen ROLE,ROLE` changes that: from then on the page asks for name and password. The command prints a random password once; people change it on the page. `--rollen` alone changes the roles of somebody, `--neues-passwort` replaces the password, `--loeschen` removes them. What they planned stays, also a draft that they never published: whoever gets the same name later finds it, so give a name to one person only. All of this works while the platform runs and holds from the next request on.
 
 Roles belong to the model and into Git, users to one computer and not into Git:
 
