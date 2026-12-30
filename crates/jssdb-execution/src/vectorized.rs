@@ -12,7 +12,7 @@ use crate::workers::spread;
 use crate::memory::{Held, Memory, heap, reserve, row_bytes};
 use crate::{kernels as k, sort_rows};
 use jssdb_jqir::{
-    AggFunc, Aggregate, ArithOp, CmpOp, Expr, Node, SortKey, ValidatedPlan, expr_field, node_schema,
+    AggFunc, Aggregate, ArithOp, CmpOp, Expr, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
 };
 use jssdb_storage::{Column, ColumnData, Database, Dictionary, ZONE_ROWS, Zones, get_bit};
 use jssdb_types::{
@@ -112,6 +112,16 @@ impl<'a> Data<'a> {
             Data::Str(s) => &s[i],
             Data::Dict(c, d) => d.get(c[i]),
             Data::ConstStr(s) => s,
+            _ => unreachable!("validated operand types"),
+        }
+    }
+
+    /// Like `text`, but it outlives the batch.
+    fn shared(&self, i: usize) -> Cow<'a, str> {
+        match self {
+            Data::Str(s) => s[i].clone(),
+            Data::Dict(c, d) => d.get(c[i]).into(),
+            Data::ConstStr(s) => (*s).into(),
             _ => unreachable!("validated operand types"),
         }
     }
@@ -261,6 +271,8 @@ fn compare_codes(op: CmpOp, codes: &[u32], d: &Dictionary, s: &str) -> Vec<u64> 
 
 struct Eval<'b, 'a> {
     batch: &'b Batch<'a>,
+    /// Rows whose errors count: the live ones, or fewer inside an `if`.
+    sel: &'b [u64],
     simd: SimdLevel,
 }
 
@@ -315,7 +327,71 @@ impl<'a> Eval<'_, 'a> {
                 };
                 Vector { data, valid: a.valid }
             }
+            Expr::If(c, a, b) => {
+                let c = self.eval(c)?;
+                let yes = active(self.bools(&c), &c.valid);
+                let part = |e, sel: Vec<u64>| Eval { sel: &sel, ..*self }.eval(e);
+                let a = part(a, zip(self.sel, &yes, |s, y| s & y))?;
+                let b = part(b, zip(self.sel, &yes, |s, y| s & !y))?;
+                self.choose(&yes, a, b)
+            }
+            Expr::Text(f, a) => {
+                let a = self.eval(a)?;
+                Vector { data: self.text_fn(f, &a.data), valid: a.valid }
+            }
         })
+    }
+
+    /// Row by row `a` where the bit in `yes` is set, else `b`.
+    fn choose(&self, yes: &[u64], a: Vector<'a>, b: Vector<'a>) -> Vector<'a> {
+        let n = self.batch.len;
+        let bits = |a: &[u64], b: &[u64]| -> Bits<'a> {
+            let picked = yes.iter().zip(a).zip(b).map(|((y, a), b)| y & a | !y & b);
+            picked.collect::<Vec<_>>().into()
+        };
+        let data = match (&a.data, &b.data) {
+            (Data::Bool(x), Data::Bool(y)) => Data::Bool(bits(x, y)),
+            (Data::I64(_) | Data::ConstI64(_), _) => operands!(a.data, b.data, I64, ConstI64, |x, y| {
+                Data::I64((0..n).map(|i| if get_bit(yes, i) { x(i) } else { y(i) }).collect())
+            }),
+            (Data::F64(_) | Data::ConstF64(_), _) => operands!(a.data, b.data, F64, ConstF64, |x, y| {
+                Data::F64((0..n).map(|i| if get_bit(yes, i) { x(i) } else { y(i) }).collect())
+            }),
+            (x, y) => {
+                let pick = |i| if get_bit(yes, i) { x.shared(i) } else { y.shared(i) };
+                Data::Str((0..n).map(pick).collect())
+            }
+        };
+        let valid = (a.valid.is_some() || b.valid.is_some()).then(|| {
+            let all = ones(n);
+            bits(&active(&all, &a.valid), &active(&all, &b.valid))
+        });
+        Vector { data, valid }
+    }
+
+    /// These cannot fail, so rows that do not count are skipped.
+    fn text_fn(&self, f: &TextFn, a: &Data<'a>) -> Data<'a> {
+        let n = self.batch.len;
+        match f {
+            TextFn::ByteLength => Data::I64((0..n).map(|i| a.text(i).len() as i64).collect()),
+            TextFn::Like(l) => Data::Bool(match a {
+                // Try each entry of a small dictionary once instead of each row.
+                Data::Dict(codes, d) if d.len() <= n => {
+                    let hits: Vec<bool> = (0..d.len()).map(|c| l.matches(d.get(c as u32))).collect();
+                    k::pack(n, |i| hits[codes[i] as usize]).into()
+                }
+                _ => k::pack(n, |i| get_bit(self.sel, i) && l.matches(a.text(i))).into(),
+            }),
+            TextFn::Replace(r) => {
+                let mut slots = r.slots();
+                let mut one = |i| match a.shared(i) {
+                    _ if !get_bit(self.sel, i) => "".into(),
+                    Cow::Borrowed(s) => r.replace(s, &mut slots),
+                    Cow::Owned(s) => r.replace(&s, &mut slots).into_owned().into(),
+                };
+                Data::Str((0..n).map(&mut one).collect())
+            }
+        }
     }
 
     fn bools<'v>(&self, v: &'v Vector<'a>) -> &'v [u64] {
@@ -389,7 +465,7 @@ impl<'a> Eval<'_, 'a> {
             });
             return Ok(Vector { data: Data::F64(out.into()), valid });
         }
-        let live = active(&self.batch.sel, &valid);
+        let live = active(self.sel, &valid);
         let mut out = vec![0i64; n];
         operands!(a.data, b.data, I64, ConstI64, |x, y| {
             // Compute every row and note whether any overflowed. Only if one did,
@@ -665,7 +741,8 @@ fn infallible(e: &Expr) -> bool {
         Expr::Column(_) | Expr::Literal(..) => true,
         Expr::Arith(..) => false,
         Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => infallible(a) && infallible(b),
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) => infallible(a),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) => infallible(a),
+        Expr::If(c, a, b) => infallible(c) && infallible(a) && infallible(b),
     }
 }
 
@@ -761,7 +838,7 @@ impl<'a> Pipeline<'a> {
         sink: Sink<'_, 'a>,
     ) -> Result<()> {
         let Some(op) = self.ops.get(at) else { return sink(b) };
-        let ev = Eval { batch: &b, simd: o.simd };
+        let ev = Eval { batch: &b, sel: &b.sel, simd: o.simd };
         match op {
             Op::Filter(p) => {
                 let p = ev.eval(p)?;
@@ -825,7 +902,8 @@ fn mark(e: &Expr, used: &mut [bool]) {
             mark(a, used);
             mark(b, used);
         }
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) => mark(a, used),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) => mark(a, used),
+        Expr::If(c, a, b) => [c, a, b].into_iter().for_each(|e| mark(e, used)),
     }
 }
 
@@ -1226,7 +1304,7 @@ impl<'a> Partial<'a> for Totals<'a> {
                 s.rows += k::count(&b.sel);
                 continue;
             };
-            let v = Eval { batch: b, simd }.eval(e)?;
+            let v = Eval { batch: b, sel: &b.sel, simd }.eval(e)?;
             let live = active(&b.sel, &v.valid);
             let n = k::count(&live);
             s.rows += n;
@@ -1754,7 +1832,7 @@ type Inputs<'a> = (Vec<Vector<'a>>, Vec<Option<Vector<'a>>>);
 impl<'a> Groups<'a> {
     /// Evaluate the keys and aggregate arguments of a batch.
     fn inputs(&self, b: &Batch<'a>) -> Result<Inputs<'a>> {
-        let ev = Eval { batch: b, simd: self.simd };
+        let ev = Eval { batch: b, sel: &b.sel, simd: self.simd };
         let keys = self.key_exprs.iter().map(|(_, e)| ev.eval(e)).collect::<Result<_>>()?;
         let args = self.aggs.iter().map(|a| a.arg.as_ref().map(|e| ev.eval(e)).transpose());
         Ok((keys, args.collect::<Result<_>>()?))

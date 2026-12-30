@@ -1,6 +1,6 @@
 //! The CSV loader against a simple one that builds a value per field.
 use jssdb_storage::{Column, Table, load_csv, read_csv_with};
-use jssdb_types::{DataType, Field, Schema, Value};
+use jssdb_types::{DataType, Field, Meaning, Schema, Value, time};
 use std::io::{self, Read};
 
 type Loaded = Result<Table, String>;
@@ -14,8 +14,8 @@ fn simple(text: &str) -> Loaded {
     for (h, _) in &header {
         let (name, ty) = h.rsplit_once(':').ok_or_else(|| bad(1, format!("'{h}' lacks a type")))?;
         let (ty, nullable) = ty.strip_suffix('?').map_or((ty, false), |t| (t, true));
-        let ty = DataType::parse(ty).ok_or_else(|| bad(1, format!("unknown type '{ty}'")))?;
-        fields.push(Field::new(name, ty, nullable));
+        let (ty, meaning) = Meaning::parse_type(ty).ok_or_else(|| bad(1, format!("unknown type '{ty}'")))?;
+        fields.push(Field::new(name, ty, nullable).meaning(meaning));
     }
     let mut cols: Vec<Vec<Value>> = vec![Vec::new(); fields.len()];
     for (i, rec) in records.enumerate() {
@@ -32,13 +32,15 @@ fn simple(text: &str) -> Loaded {
                 Some(Value::Null)
             } else {
                 match f.ty {
+                    _ if f.meaning == Meaning::Date => time::parse_date(&s).map(Value::Int64),
+                    _ if f.meaning == Meaning::Timestamp => time::parse_timestamp(&s).map(Value::Int64),
                     DataType::Bool => s.parse().ok().map(Value::Bool),
                     DataType::Int64 => s.parse().ok().map(Value::Int64),
                     DataType::Float64 => s.parse().ok().map(Value::Float64),
                     DataType::Utf8 => Some(Value::Utf8(s.clone())),
                 }
             };
-            col.push(parsed.ok_or_else(|| bad(line, format!("'{s}' is not {}", f.ty)))?);
+            col.push(parsed.ok_or_else(|| bad(line, format!("'{s}' is not {}", f.type_name())))?);
         }
     }
     let columns = fields.iter().zip(cols).map(|(f, c)| Column::from_values(f.ty, c).unwrap()).collect();
@@ -121,7 +123,7 @@ fn random(seed: u64) -> impl FnMut() -> usize {
 
 /// Mostly valid files with every type, NULLs, quoting and line breaks in text.
 fn file(next: &mut impl FnMut() -> usize) -> String {
-    let types = ["bool?", "i64", "f64?", "utf8?", "utf8", "i64?"];
+    let types = ["bool?", "i64", "f64?", "utf8?", "utf8", "i64?", "date?", "timestamp"];
     let columns: Vec<&str> = (0..1 + next() % 4).map(|_| types[next() % types.len()]).collect();
     let header: Vec<String> = columns.iter().enumerate().map(|(i, t)| format!("c{i}:{t}")).collect();
     let mut out = header.join(",");
@@ -136,6 +138,9 @@ fn file(next: &mut impl FnMut() -> usize) -> String {
                 "bool" => ["true", "false", "\"true\""][next() % 3].to_string(),
                 "i64" => ["0", "-7", "+3", "9223372036854775807", "\"12\""][next() % 5].to_string(),
                 "f64" => ["0.5", "-0", "NaN", "-inf", "1e300", "\"2.5\""][next() % 6].to_string(),
+                "date" => ["2013-07-14", "0001-01-01", "\"2000-02-29\""][next() % 3].to_string(),
+                "timestamp" => ["2013-07-14 20:38:47", "1969-12-31T23:59", "\"2000-02-29\"", "1970-01-01 00:00:00.5"]
+                    [next() % 4].to_string(),
                 _ => ["\"\"", "é", "\"a,b\"", "\"x\ny\"", "\"\"\"\"", "\"say \"\"日本\"\"\"", "p\"q\"", "long text"]
                     [next() % 8].to_string(),
             };
@@ -215,7 +220,9 @@ fn errors_name_the_record() {
     };
     assert_eq!(error(b""), "1: missing header");
     assert_eq!(error(b"a\n1\n"), "1: 'a' lacks a type");
-    assert_eq!(error(b"a:date\n"), "1: unknown type 'date'");
+    assert_eq!(error(b"a:day\n"), "1: unknown type 'day'");
+    assert_eq!(error(b"a:date\n2013-02-29\n"), "2: '2013-02-29' is not date");
+    assert_eq!(error(b"a:timestamp\n2013-02-28 24:00\n"), "2: '2013-02-28 24:00' is not timestamp");
     assert_eq!(error(b"a:utf8\xff\n1\n"), "1: not valid UTF-8");
     assert_eq!(error(b"a:utf8\nx\n\xff\n"), "3: not valid UTF-8");
     assert_eq!(error(b"a:utf8\nx\n\"\n\xff\"\n"), "3: not valid UTF-8");

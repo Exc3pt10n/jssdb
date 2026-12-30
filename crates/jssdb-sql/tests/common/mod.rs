@@ -4,7 +4,9 @@ use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
 use jssdb_jqir::validate;
 use jssdb_sql::{SqlError, compile};
 use jssdb_storage::{Database, load_csv};
-use jssdb_types::{Result, Value};
+use jssdb_types::{DataType::*, Field, Meaning, Result, Value, time};
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
 
 pub const T: &str = "id:i64,g:utf8?,n:i64?,x:f64?,b:bool?\n\
     1,a,10,0.5,true\n2,b,,1.5,false\n3,a,30,,\n4,,40,-2.0,true\n5,b,50,4.0,false\n";
@@ -15,6 +17,8 @@ pub fn db() -> Database {
     d.insert("t", load_csv(T).unwrap());
     d.insert("u", load_csv(U).unwrap());
     d.insert("empty", load_csv("id:i64,x:f64?\n").unwrap());
+    let e = "d:date,ts:timestamp?\n2013-07-01,2013-07-01 10:59:59.5\n2013-07-02,\n1969-12-31,1969-12-31T23:30\n";
+    d.insert("e", load_csv(e).unwrap());
     d.insert("Odd Name", load_csv("select:i64,a\"b:i64\n7,8\n").unwrap());
     d
 }
@@ -47,7 +51,7 @@ pub fn run(d: &Database, sql: &str) -> Result<QueryResult> {
 /// Rows as text, one string per row; sorted unless the query orders them.
 pub fn rows(sql: &str) -> Vec<String> {
     let r = run(&db(), sql).unwrap_or_else(|e| panic!("{sql}\n{e}"));
-    let line = |r: &Vec<Value>| r.iter().map(Value::to_string).collect::<Vec<_>>().join(" ");
+    let line = |row: &Vec<Value>| row.iter().zip(&r.schema.fields).map(|(v, f)| f.show(v)).collect::<Vec<_>>().join(" ");
     let mut out: Vec<_> = r.rows.iter().map(line).collect();
     if !r.ordered {
         out.sort();
@@ -81,4 +85,80 @@ impl Rng {
     pub fn pick<'a, T: ?Sized>(&mut self, xs: &[&'a T]) -> &'a T {
         xs[self.below(xs.len())]
     }
+}
+
+/// Run all queries in one process; `None` if DuckDB is not configured.
+pub fn duckdb(mut script: String, queries: &[String]) -> Option<Vec<Vec<String>>> {
+    let Ok(exe) = std::env::var("JSSDB_DUCKDB") else {
+        println!("skipped: JSSDB_DUCKDB is not set");
+        return None;
+    };
+    script.insert_str(0, ".mode csv\n.nullvalue NULL\n");
+    for q in queries {
+        script += &format!(".print @@@\n{q};\n");
+    }
+    let mut child = Command::new(&exe)
+        .args(["-no-agent", "-batch", "-bail"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{exe}: {e}"));
+    let mut stdin = child.stdin.take().unwrap();
+    // If DuckDB stops early the write fails; its error message is shown below.
+    let writer = std::thread::spawn(move || drop(stdin.write_all(script.as_bytes())));
+    let mut stderr = child.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let mut out = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+    writer.join().unwrap();
+    let errors = errors.join().unwrap();
+    let ok = child.wait().unwrap().success();
+    let results: Vec<Vec<String>> = out
+        .split("@@@")
+        .skip(1)
+        .map(|s| s.trim_start_matches(['\r', '\n']).lines().skip(1).map(str::to_string).collect())
+        .collect();
+    assert!(ok && results.len() == queries.len(), "{errors}\n{:?}", queries.get(results.len().max(1) - 1));
+    Some(results)
+}
+
+/// Compare a result with the lines DuckDB printed. Averages may differ in the last digits,
+/// because DuckDB does not round its sums exactly.
+pub fn assert_agree(sql: &str, ours: &QueryResult, theirs: &[String]) {
+    let parse = |line: &String| -> Vec<Value> {
+        let cells: Vec<&str> = line.split(',').collect();
+        assert_eq!(cells.len(), ours.schema.fields.len(), "{sql}\n{line}");
+        let int = |v: Option<i64>, c: &str| Value::Int64(v.unwrap_or_else(|| panic!("{sql}\n{c}")));
+        let cell = |(c, f): (&str, &Field)| match f.ty {
+            _ if c == "NULL" => Value::Null,
+            Bool => Value::Bool(c.parse().unwrap()),
+            Int64 => match f.meaning {
+                Meaning::Plain => int(c.parse().ok(), c),
+                Meaning::Date => int(time::parse_date(c), c),
+                Meaning::Timestamp => int(time::parse_timestamp(c), c),
+            },
+            Float64 => Value::Float64(c.parse().unwrap()),
+            Utf8 => Value::Utf8(c.trim_matches('"').into()),
+        };
+        cells.into_iter().zip(&ours.schema.fields).map(cell).collect()
+    };
+    let mut theirs: Vec<_> = theirs.iter().map(parse).collect();
+    let mut rows = ours.rows.clone();
+    if !ours.ordered {
+        theirs.sort_by(|a, b| jssdb_execution::row_cmp(a, b));
+        rows.sort_by(|a, b| jssdb_execution::row_cmp(a, b));
+    }
+    for (a, b) in rows.iter().zip(&mut theirs).flat_map(|(a, b)| a.iter().zip(b)) {
+        if let (Value::Float64(x), Value::Float64(y)) = (a, &mut *b)
+            && (*x - *y).abs() <= x.abs() * 1e-14
+        {
+            *y = *x;
+        }
+    }
+    assert_eq!(rows, theirs, "ours, then DuckDB's\n{sql}");
 }

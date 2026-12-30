@@ -16,7 +16,7 @@ A relation is an unordered bag of rows with uniquely named, typed columns. Only
 | Aggregate | `(aggregate (keys ("k" EXPR) ...) (aggs ("s" sum EXPR) ("n" count)) NODE)` |
 | Join | `(join ((LEFT RIGHT) ...) NODE NODE)`: inner equi-join, left columns first |
 | Sort | `(sort ((0 desc nulls-last) ...) NODE)` |
-| Limit | `(limit 10 (sort ...))`: only directly above a sort |
+| Limit | `(limit 10 (sort ...))`, or `(limit 10 5 (sort ...))` to skip 5 rows first: only directly above a sort |
 
 Sort ties are broken by all columns in ascending order, NULL last. `limit` therefore
 returns the same rows whatever the physical order.
@@ -25,7 +25,10 @@ returns the same rows whatever the physical order.
 
 `$0` is a column. Literals: `(i64 5)`, `(f64 1.5)`, `(bool true)`, `(utf8 "x")`,
 `(null i64)`. Operators: `add sub mul div`, `eq ne lt le gt ge`, `and or not`,
-`is-null`, `to-f64`. There are no implicit conversions.
+`is-null`, `to-f64`, `(if CONDITION THEN ELSE)`. On text: `byte-length`,
+`(like EXPR "pattern")` and `(regexp-replace EXPR "pattern" "replacement")`. There are no implicit conversions.
+
+Dates and timestamps are i64 in a plan, see [SQL](sql.md#rules).
 
 ## Semantics
 
@@ -36,10 +39,15 @@ returns the same rows whatever the physical order.
   row that reaches its node. `and` and `or` evaluate both sides and do not guard; put
   the guard in a filter below. If several rows fail, which error is reported is
   unspecified.
+- **if** gives THEN where the condition is true and ELSE where it is false or NULL. An error
+  in the one not chosen does not count.
 - **f64**: IEEE 754 arithmetic. For comparison, grouping and joins NaN equals NaN and is
   above every number, and -0 equals +0. Aggregates and group keys return +0 and one
   canonical NaN.
 - **utf8**: compared by bytes, which is code point order. There is no collation.
+- **like**: `%` matches any text, `_` any one character, everything else itself. No escape.
+- **regexp-replace** replaces the first match, or nothing. In the replacement `\0` to `\9` are groups and
+  `\\` is a backslash. A bad pattern is an error when the plan is read. A plan holds at most 64.
 - **to-f64**: rounds to nearest, ties to even.
 - **sum**: over i64, an error only if the final total overflows. Over f64, the exact real
   sum rounded once.

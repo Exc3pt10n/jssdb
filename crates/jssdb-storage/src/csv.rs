@@ -4,7 +4,7 @@
 
 use crate::append::push_bits;
 use crate::{Bits, Column, ColumnData, Table, parallel};
-use jssdb_types::{DataType, Error, Field, Result, Schema};
+use jssdb_types::{DataType, Error, Field, Meaning, Result, Schema, time};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -75,8 +75,8 @@ fn header(records: &mut Records) -> std::result::Result<Vec<Field>, String> {
         let h = s.text(records.text);
         let (name, ty) = h.rsplit_once(':').ok_or_else(|| format!("'{h}' lacks a type"))?;
         let (ty, nullable) = ty.strip_suffix('?').map_or((ty, false), |t| (t, true));
-        let ty = DataType::parse(ty).ok_or_else(|| format!("unknown type '{ty}'"))?;
-        Ok(Field::new(name, ty, nullable))
+        let (ty, meaning) = Meaning::parse_type(ty).ok_or_else(|| format!("unknown type '{ty}'"))?;
+        Ok(Field::new(name, ty, nullable).meaning(meaning))
     };
     records.spans.iter().map(field).collect()
 }
@@ -295,12 +295,16 @@ impl Part {
             ColumnData::Bool(b) if !null => s.parse().map(|v: bool| b[word] |= u64::from(v) << bit).is_ok(),
             ColumnData::Bool(_) => true,
             ColumnData::Int64(d) if null => push(d, Some(0)),
-            ColumnData::Int64(d) => push(d, s.parse().ok()),
+            ColumnData::Int64(d) => push(d, match field.meaning {
+                Meaning::Plain => s.parse().ok(),
+                Meaning::Date => time::parse_date(s),
+                Meaning::Timestamp => time::parse_timestamp(s),
+            }),
             ColumnData::Float64(d) if null => push(d, Some(0.0)),
             ColumnData::Float64(d) => push(d, s.parse().ok()),
             ColumnData::Utf8 { .. } | ColumnData::Dictionary { .. } => unreachable!("handled or never built"),
         };
-        if ok { Ok(()) } else { Err(format!("'{}' is not {}", span.text(text), field.ty)) }
+        if ok { Ok(()) } else { Err(format!("'{}' is not {}", span.text(text), field.type_name())) }
     }
 
     /// Parts wait for the end of the file, so they should not hold spare memory.

@@ -462,7 +462,7 @@ fn replace_aggregate(n: &Node, with: &Node) -> Node {
         Node::Filter { predicate, input } => Node::Filter { predicate: predicate.clone(), input: inner(input) },
         Node::Project { exprs, input } => Node::Project { exprs: exprs.clone(), input: inner(input) },
         Node::Sort { keys, input } => Node::Sort { keys: keys.clone(), input: inner(input) },
-        Node::Limit { count, input } => Node::Limit { count: *count, input: inner(input) },
+        Node::Limit { count, skip, input } => Node::Limit { count: *count, skip: *skip, input: inner(input) },
         _ => with.clone(),
     }
 }

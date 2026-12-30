@@ -5,9 +5,10 @@
 mod compile;
 mod lexer;
 mod parser;
+mod types;
 
 use jssdb_jqir::{Catalog, Plan};
-use jssdb_types::{Schema, Value};
+use jssdb_types::{Meaning, Schema, Value};
 use std::fmt;
 
 /// Longest accepted query text.
@@ -69,12 +70,16 @@ pub struct Query {
     /// them. A projection above the sort would lose the order, so the caller
     /// removes them from the result with `strip_hidden`.
     pub hidden: usize,
+    /// What the integers in the other output columns stand for. The plan does not know
+    /// that, so `strip_hidden` adds it to the schema of the result.
+    pub meanings: Vec<Meaning>,
 }
 
 impl Query {
     pub fn strip_hidden(&self, schema: &mut Schema, rows: &mut [Vec<Value>]) {
         let keep = schema.fields.len() - self.hidden;
         schema.fields.truncate(keep);
+        schema.fields.iter_mut().zip(&self.meanings).for_each(|(f, m)| f.meaning = *m);
         rows.iter_mut().for_each(|r| r.truncate(keep));
     }
 }

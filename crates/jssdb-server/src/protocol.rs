@@ -104,18 +104,18 @@ pub fn write_result(out: &mut impl Write, r: &QueryResult) -> io::Result<()> {
     for (i, f) in r.schema.fields.iter().enumerate() {
         out.write_all(if i == 0 { b" " } else { b"\t" })?;
         write_escaped(out, &f.name)?;
-        write!(out, ":{}{}", f.ty, if f.nullable { "?" } else { "" })?;
+        write!(out, ":{}{}", f.type_name(), if f.nullable { "?" } else { "" })?;
     }
     out.write_all(b"\n")?;
     for row in &r.rows {
         out.write_all(b"ROW")?;
-        for (i, v) in row.iter().enumerate() {
+        for (i, (v, f)) in row.iter().zip(&r.schema.fields).enumerate() {
             out.write_all(if i == 0 { b" " } else { b"\t" })?;
             match v {
                 // Distinct from the text `\N`, which is written `\\N`.
                 Value::Null => out.write_all(b"\\N")?,
                 Value::Utf8(s) => write_escaped(out, s)?,
-                v => write!(out, "{v}")?,
+                v => out.write_all(f.show(v).as_bytes())?,
             }
         }
         out.write_all(b"\n")?;

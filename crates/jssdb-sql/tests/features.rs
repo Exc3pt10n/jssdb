@@ -77,6 +77,58 @@ fn conditions() {
 }
 
 #[test]
+fn text_functions() {
+    let ids = |c: &str| rows(&format!("SELECT id FROM t WHERE {c}")).join("");
+    assert_eq!(ids("g LIKE 'a'"), "13");
+    assert_eq!(ids("g LIKE '%'"), "1235");
+    assert_eq!(ids("g LIKE '_' AND g NOT LIKE '%a%'"), "25");
+    assert_eq!(ids("g LIKE '' OR g LIKE '__'"), "");
+    assert_eq!(ids("CAST(NULL AS TEXT) LIKE 'a'"), "");
+    // LIKE binds like BETWEEN and IN, tighter than a comparison.
+    assert_eq!(ids("g LIKE 'a' = FALSE"), "25");
+    let one = |e: &str| rows(&format!("SELECT {e} AS v FROM t WHERE id = 1")).remove(0);
+    assert_eq!(one("strlen('aé')"), "3");
+    assert_eq!(one("STRLEN(NULL)"), "NULL");
+    assert_eq!(one("REGEXP_REPLACE('http://www.a.de/b', '^https?://(?:www\\.)?([^/]+)/.*$', '\\1')"), "a.de");
+    let q = "SELECT regexp_replace(g, '[ab]', 'x') AS k, avg(strlen(g)), count(*) FROM t GROUP BY k";
+    assert_eq!(rows(q), ["NULL NULL 1", "x 1.0 4"]);
+}
+
+#[test]
+fn dates_and_timestamps() {
+    assert_eq!(rows("SELECT * FROM e WHERE d >= '2013-07-01'"), ["2013-07-01 2013-07-01 10:59:59.5", "2013-07-02 NULL"]);
+    assert_eq!(rows("SELECT min(d), max(ts), count(DISTINCT d) FROM e"), ["1969-12-31 2013-07-01 10:59:59.5 3"]);
+    let one = |e: &str| rows(&format!("SELECT {e} FROM e WHERE d = '1969-12-31'")).remove(0);
+    // Rounded down, also before 1970.
+    assert_eq!(one("date_trunc('hour', ts), extract(minute FROM ts), extract(hour FROM ts)"), "1969-12-31 23:00:00 30 23");
+    assert_eq!(one("CAST(ts AS DATE), CAST(d AS TIMESTAMP), date_trunc('day', d)"), "1969-12-31 1969-12-31 00:00:00 1969-12-31 00:00:00");
+    assert_eq!(one("d + 1, 2 + d, d - 1, d - DATE '1969-12-01'"), "1970-01-01 1970-01-02 1969-12-30 30");
+    assert_eq!(one("CASE WHEN d IS NULL THEN d ELSE '2020-02-29' END"), "2020-02-29");
+    assert_eq!(one("d < CAST(NULL AS VARCHAR), extract(hour FROM NULL)"), "NULL NULL");
+    // A date meeting a timestamp is its midnight.
+    assert_eq!(rows("SELECT d FROM e WHERE ts > d AND d IN ('2013-07-01', DATE '2013-07-02')"), ["2013-07-01"]);
+    assert_eq!(rows("SELECT m FROM (SELECT max(d) AS m FROM e) WHERE m BETWEEN '2013-07-02' AND '2013-07-02'"), ["2013-07-02"]);
+    assert_eq!(rows("SELECT ts FROM e ORDER BY d DESC LIMIT 1 OFFSET 1"), ["2013-07-01 10:59:59.5"]);
+}
+
+#[test]
+fn case() {
+    let all = |e: &str| rows(&format!("SELECT {e} AS v FROM t ORDER BY id")).join(" ");
+    assert_eq!(all("CASE WHEN b THEN 'y' WHEN n > 20 THEN 'n' ELSE '' END"), "y  n y n");
+    // Without ELSE the default is NULL, and a condition that is NULL does not hold.
+    assert_eq!(all("CASE WHEN n > 20 THEN id END"), "NULL NULL 3 4 5");
+    assert_eq!(all("CASE id WHEN 1 THEN 10 WHEN 2.0 THEN 0.5 WHEN NULL THEN 7 END"), "10.0 0.5 NULL NULL NULL");
+    assert_eq!(all("CASE g WHEN 'a' THEN NULL ELSE b END"), "NULL false NULL true false");
+    // Unlike AND, it guards: only the chosen result is evaluated.
+    assert_eq!(all("CASE WHEN id = 1 THEN 0 ELSE 10 / (id - 1) END"), "0 10 5 3 2");
+    assert_eq!(all("CASE WHEN id <> 1 THEN 10 / (id - 1) ELSE 0 END"), "0 10 5 3 2");
+    let q = "SELECT CASE WHEN g = 'a' THEN g ELSE '' END AS s, sum(CASE WHEN b THEN n ELSE 0 END) FROM t GROUP BY s";
+    assert_eq!(rows(q), [" 40", "a 10"]);
+    let e = run(&db(), "SELECT CASE WHEN 1 / (id - 1) = 0 THEN 1 ELSE 2 END FROM t").unwrap_err();
+    assert_eq!(e, Error::DivisionByZero);
+}
+
+#[test]
 fn where_conjuncts_guard_left_to_right() {
     let d = db();
     let div = "10 / (id - 1) > 2";
@@ -162,6 +214,31 @@ fn grouping() {
     assert_eq!(rows("SELECT count(*) AS n FROM t GROUP BY n"), ["1"; 5]);
     // An alias that shadows a column by the same column is not ambiguous.
     assert_eq!(rows("SELECT t.g AS g FROM t GROUP BY g"), ["NULL", "a", "b"]);
+}
+
+#[test]
+fn count_distinct() {
+    assert_eq!(rows("SELECT count(DISTINCT g) FROM t"), ["2"]);
+    assert_eq!(rows("SELECT count(DISTINCT g), count(DISTINCT id / 2), count(*), avg(x) FROM t"), ["2 3 5 1.0"]);
+    assert_eq!(rows("SELECT count(DISTINCT id), count(*) FROM empty"), ["0 0"]);
+    assert_eq!(rows("SELECT count(DISTINCT id) FROM empty GROUP BY x"), Vec::<String>::new());
+    let q = "SELECT g, count(DISTINCT b), sum(n), count(DISTINCT id + 1) + 1 FROM t GROUP BY g";
+    // The group whose key is NULL survives the join of the parts.
+    assert_eq!(rows(q), ["NULL 1 40 2", "a 1 40 3", "b 1 50 3"]);
+    assert_eq!(rows("SELECT id / 3 AS k, x > 0 AS p, count(DISTINCT g), max(g) FROM t GROUP BY k, p"),
+        ["0 true 2 b", "1 NULL 1 a", "1 false 0 NULL", "1 true 1 b"]);
+    assert_eq!(rows("SELECT g FROM t GROUP BY g HAVING count(DISTINCT n) > 1 ORDER BY count(DISTINCT id), g"), ["a"]);
+    assert_eq!(rows("SELECT a.g, count(DISTINCT b.w), count(*) FROM t a JOIN u b ON a.id = b.id GROUP BY a.g"), ["a 3 3"]);
+    let e = run(&db(), "SELECT count(DISTINCT 1 / (id - 1)) FROM t").unwrap_err();
+    assert_eq!(e, Error::DivisionByZero);
+}
+
+#[test]
+fn offset() {
+    assert_eq!(rows("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1"), ["2", "3"]);
+    assert_eq!(rows("SELECT id FROM t ORDER BY id DESC OFFSET 3"), ["2", "1"]);
+    assert_eq!(rows("SELECT id FROM t LIMIT 3 OFFSET 9"), Vec::<String>::new());
+    assert_eq!(rows("SELECT sum(id) FROM (SELECT id FROM t ORDER BY id LIMIT 3 OFFSET 1)"), ["9"]);
 }
 
 #[test]

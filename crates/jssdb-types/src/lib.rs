@@ -4,6 +4,7 @@
 
 mod cancel;
 mod exact_sum;
+pub mod time;
 pub use cancel::Cancel;
 pub use exact_sum::{BinnedSum, ExactSum};
 
@@ -132,11 +133,59 @@ pub struct Field {
     pub name: String,
     pub ty: DataType,
     pub nullable: bool,
+    pub meaning: Meaning,
+}
+
+/// What the integers of an i64 column stand for. Plans ignore it: only what reads
+/// and shows values, and the SQL frontend, need to know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Meaning {
+    #[default]
+    Plain,
+    /// Days since 1970-01-01.
+    Date,
+    /// Microseconds since 1970-01-01 00:00:00, without a time zone.
+    Timestamp,
+}
+
+impl Meaning {
+    /// The name of `ty` with this meaning.
+    pub fn type_name(self, ty: DataType) -> &'static str {
+        match self {
+            Meaning::Plain => ty.name(),
+            Meaning::Date => "date",
+            Meaning::Timestamp => "timestamp",
+        }
+    }
+    /// The inverse of `type_name`.
+    pub fn parse_type(s: &str) -> Option<(DataType, Meaning)> {
+        match s {
+            "date" => Some((DataType::Int64, Meaning::Date)),
+            "timestamp" => Some((DataType::Int64, Meaning::Timestamp)),
+            s => DataType::parse(s).map(|t| (t, Meaning::Plain)),
+        }
+    }
 }
 
 impl Field {
     pub fn new(name: impl Into<String>, ty: DataType, nullable: bool) -> Self {
-        Field { name: name.into(), ty, nullable }
+        Field { name: name.into(), ty, nullable, meaning: Meaning::Plain }
+    }
+    /// Panics if a type other than i64 gets a meaning.
+    pub fn meaning(self, meaning: Meaning) -> Self {
+        assert!(meaning == Meaning::Plain || self.ty == DataType::Int64, "only integers have a meaning");
+        Field { meaning, ..self }
+    }
+    pub fn type_name(&self) -> &'static str {
+        self.meaning.type_name(self.ty)
+    }
+    /// How to show a value of this column.
+    pub fn show(&self, v: &Value) -> String {
+        match (self.meaning, v) {
+            (Meaning::Date, Value::Int64(d)) => time::format_date(*d),
+            (Meaning::Timestamp, Value::Int64(t)) => time::format_timestamp(*t),
+            _ => v.to_string(),
+        }
     }
 }
 
@@ -165,6 +214,9 @@ impl Schema {
             eat(&(f.name.len() as u64).to_le_bytes());
             eat(f.name.as_bytes());
             eat(&[f.ty as u8, u8::from(f.nullable)]);
+            if f.meaning != Meaning::Plain {
+                eat(f.type_name().as_bytes());
+            }
         }
         h
     }
