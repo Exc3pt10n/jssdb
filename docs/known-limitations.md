@@ -27,7 +27,9 @@
   directly have to use `Gate` themselves.
 - Threads are not pinned, and the operating system may put them on slow cores.
 - Top-N sorts and final results use boxed rows. Results without a sort are boxed on one thread.
-- Loading goes through boxed values and is slow. The CLI reads a whole CSV into memory.
+- While a CSV is loaded, its columns exist in parts that are then joined, so for a moment more memory is
+  needed than for the finished table. A quote that is never closed makes the loader read the rest of
+  the file into memory before it fails.
 
 **Adaptivity**
 - What was learned is lost when the process ends. Calibration does not always succeed and
@@ -40,8 +42,7 @@
 - While mapping a new block, a library below the JIT briefly has it empty, writable and
   executable; see [jit.md](jit.md).
 - The server listens on 127.0.0.1 only and has no authentication or encryption.
-- The parsers are fuzzed by mutation in the test suite, not by a coverage-guided fuzzer. The
-  CSV loader is not fuzzed.
+- The parsers are fuzzed by mutation in the test suite, not by a coverage-guided fuzzer.
 
 **Evidence**
 - Tested only on Windows x86-64, on one machine with one GPU.

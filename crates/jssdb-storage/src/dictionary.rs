@@ -1,7 +1,7 @@
 //! Dictionary encoding: an alternative physical representation of utf8 columns.
 //! The logical schema, and with it every plan and result, stays the same.
 
-use crate::{Column, ColumnData, Database, Table, get_bit};
+use crate::{Column, ColumnData, Database, Table, ZONE_ROWS, get_bit, parallel};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -137,10 +137,16 @@ impl Table {
     /// Dictionary-encode utf8 columns that have at least 16 rows per distinct
     /// value, at most 65,536 distinct values, and get smaller by it.
     pub fn encode_text(&mut self, name: &str) -> Vec<EncodingReport> {
-        let mut reports = Vec::new();
-        for (field, column) in self.schema.fields.iter().zip(&mut self.columns) {
+        let text = |c: &&Column| matches!(c.data, ColumnData::Utf8 { .. });
+        let threads = parallel::available().min(self.columns.iter().filter(text).count());
+        let threads = if self.rows < ZONE_ROWS { 1 } else { threads };
+        let encoded = parallel::map(self.columns.iter(), threads, |c| {
             let start = Instant::now();
-            let Some(new) = column.dictionary_encode(max_distinct(self.rows)) else { continue };
+            Some((c.dictionary_encode(max_distinct(self.rows))?, start.elapsed()))
+        });
+        let mut reports = Vec::new();
+        for ((field, column), new) in self.schema.fields.iter().zip(&mut self.columns).zip(encoded) {
+            let Some((new, build_time)) = new else { continue };
             let (bytes_before, bytes_after) = (column.heap_bytes(), new.heap_bytes());
             let ColumnData::Dictionary { dictionary, .. } = &new.data else { continue };
             if bytes_after >= bytes_before {
@@ -152,7 +158,7 @@ impl Table {
                 distinct: dictionary.len(),
                 bytes_before,
                 bytes_after,
-                build_time: start.elapsed(),
+                build_time,
             });
             *column = new;
         }
