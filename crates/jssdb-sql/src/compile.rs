@@ -665,8 +665,73 @@ impl Compiler<'_> {
                     (Some(from), to) => return unsupported(pos, format!("CAST from {from} to {to}")),
                 }
             }
+            Kind::Case(operand, whens, other) => self.case(pos, operand.as_deref(), whens, other.as_deref(), ctx)?,
+            Kind::Text(f, x) => {
+                let x = self.bind(x, ctx)?;
+                let e = match x.ty {
+                    None => build::null(DataType::Utf8),
+                    Some(DataType::Utf8) => x.expr.clone(),
+                    Some(t) => return semantic(pos, format!("a text function or LIKE needs utf8, found {t}")),
+                };
+                new(f.output(), build::text_fn(f.clone(), e), &[&x])
+            }
             Kind::Aggregate(func, arg) => self.aggregate(pos, *func, arg.as_deref(), ctx)?,
         })
+    }
+
+    /// The results get one type: NULL adopts that of the others, and i64 next to
+    /// f64 is converted.
+    fn case(
+        &mut self,
+        pos: usize,
+        operand: Option<&Ast>,
+        whens: &[(Ast, Ast)],
+        other: Option<&Ast>,
+        ctx: &mut Context,
+    ) -> Res<Bound> {
+        let operand = operand.map(|x| self.bind(x, ctx)).transpose()?;
+        if let Some(x) = &operand {
+            self.copies(pos, x, whens.len())?;
+        }
+        let mut conditions = Vec::new();
+        let mut results = Vec::new();
+        for (when, then) in whens {
+            conditions.push(match &operand {
+                None => self.bool(when, ctx)?,
+                Some(x) => {
+                    let when = self.bind(when, ctx)?;
+                    compare(pos, CmpOp::Eq, x.clone(), when)?
+                }
+            });
+            results.push(self.bind(then, ctx)?);
+        }
+        results.push(match other {
+            Some(e) => self.bind(e, ctx)?,
+            None => literal(Value::Null),
+        });
+        // One operand of the common type decides the type of every result.
+        let mut common = literal(Value::Null);
+        for r in &results {
+            let sample = |ty: Option<DataType>| Bound { expr: build::null(DataType::Int64), ty, fallible: false, size: 1 };
+            if common.ty.is_some() || r.ty.is_some() {
+                common = sample(Some(unify(pos, common, sample(r.ty))?.2));
+            }
+        }
+        let mut results = results.into_iter().rev().map(|r| match common.ty {
+            Some(_) => unify(pos, r, common.clone()).map(|(r, ..)| r),
+            None => Ok(r),
+        });
+        let mut out = results.next().expect("there is always a default")?;
+        for (c, r) in conditions.into_iter().rev().zip(results) {
+            let r = r?;
+            out = Bound {
+                fallible: c.fallible || r.fallible || out.fallible,
+                size: 1 + c.size + r.size + out.size,
+                expr: build::if_else(c.expr, r.expr, out.expr),
+                ty: common.ty,
+            };
+        }
+        Ok(out)
     }
 
     fn aggregate(&mut self, pos: usize, func: Func, arg: Option<&Ast>, ctx: &mut Context) -> Res<Bound> {

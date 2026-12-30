@@ -224,6 +224,18 @@ impl Checker<'_> {
                 (DataType::Int64, n) => (DataType::Float64, n),
                 (t, _) => return bad(format!("to-f64 needs i64, found {t}")),
             },
+            Expr::If(c, a, b) => {
+                let (tc, _) = sub(c)?;
+                let ((ta, na), (tb, nb)) = (sub(a)?, sub(b)?);
+                if tc != DataType::Bool || ta != tb {
+                    return bad(format!("if needs a bool and two equal types, found {tc}, {ta} and {tb}"));
+                }
+                (ta, na || nb)
+            }
+            Expr::Text(f, a) => match sub(a)? {
+                (DataType::Utf8, n) => (f.output(), n),
+                (t, _) => return bad(format!("a text function needs utf8, found {t}")),
+            },
         })
     }
 }

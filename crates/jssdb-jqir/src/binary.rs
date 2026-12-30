@@ -28,7 +28,7 @@ pub fn decode(bytes: &[u8]) -> Result<Plan> {
         return err("input too large");
     }
     let Some(rest) = bytes.strip_prefix(MAGIC) else { return err("not binary JQIR") };
-    let mut r = Reader { b: rest };
+    let mut r = Reader { b: rest, regexes: 0 };
     if r.uint()? != u64::from(JQIR_VERSION) {
         return err("unsupported JQIR version");
     }
@@ -131,6 +131,22 @@ impl Writer {
             Expr::ToF64(a) => op(6, &[a]),
             Expr::Arith(o, a, b) => op(16 + *o as u8, &[a, b]),
             Expr::Compare(o, a, b) => op(32 + *o as u8, &[a, b]),
+            Expr::If(c, a, b) => op(7, &[c, a, b]),
+            Expr::Text(f, a) => {
+                match f {
+                    TextFn::ByteLength => self.0.push(8),
+                    TextFn::Like(l) => {
+                        self.0.push(9);
+                        self.text(l.pattern());
+                    }
+                    TextFn::Replace(r) => {
+                        self.0.push(10);
+                        self.text(r.pattern());
+                        self.text(r.with());
+                    }
+                }
+                self.expr(a);
+            }
             Expr::Column(i) => {
                 self.0.push(0);
                 self.uint(*i as u64);
@@ -151,6 +167,7 @@ impl Writer {
 
 struct Reader<'a> {
     b: &'a [u8],
+    regexes: usize,
 }
 
 impl Reader<'_> {
@@ -259,6 +276,21 @@ impl Reader<'_> {
         if tag == 1 {
             return self.literal();
         }
+        let function = match tag {
+            8 => Some(TextFn::ByteLength),
+            9 => Some(TextFn::like(&self.text()?)),
+            10 => {
+                self.regexes += 1;
+                if self.regexes > MAX_REGEXES {
+                    return err("too many regular expressions");
+                }
+                Some(TextFn::replace(&self.text()?, &self.text()?)?)
+            }
+            _ => None,
+        };
+        if let Some(f) = function {
+            return Ok(Expr::Text(f, self.expr(depth + 1)?.into()));
+        }
         let mut sub = || self.expr(depth + 1).map(Box::new);
         Ok(match tag {
             2 => Expr::And(sub()?, sub()?),
@@ -266,6 +298,7 @@ impl Reader<'_> {
             4 => Expr::Not(sub()?),
             5 => Expr::IsNull(sub()?),
             6 => Expr::ToF64(sub()?),
+            7 => Expr::If(sub()?, sub()?, sub()?),
             16..=19 => Expr::Arith(ArithOp::ALL[tag as usize - 16], sub()?, sub()?),
             32..=37 => Expr::Compare(CmpOp::ALL[tag as usize - 32], sub()?, sub()?),
             _ => return err("unknown expression tag"),

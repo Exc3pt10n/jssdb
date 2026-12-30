@@ -296,6 +296,8 @@ fn fold(e: &Expr, input: &Schema) -> Expr {
                 return Expr::Literal(ty, Value::Null);
             }
         }
+        // The branch not chosen would not have been evaluated either.
+        Expr::If(c, a, b) if literal(c) => return if is_bool(c, true) { &**a } else { &**b }.clone(),
         Expr::IsNull(a) if safe(a) => {
             if let Ok((_, false)) = expr_field(a, input) {
                 return Expr::Literal(DataType::Bool, Value::Bool(false));

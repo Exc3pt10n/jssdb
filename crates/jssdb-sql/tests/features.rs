@@ -77,6 +77,41 @@ fn conditions() {
 }
 
 #[test]
+fn text_functions() {
+    let ids = |c: &str| rows(&format!("SELECT id FROM t WHERE {c}")).join("");
+    assert_eq!(ids("g LIKE 'a'"), "13");
+    assert_eq!(ids("g LIKE '%'"), "1235");
+    assert_eq!(ids("g LIKE '_' AND g NOT LIKE '%a%'"), "25");
+    assert_eq!(ids("g LIKE '' OR g LIKE '__'"), "");
+    assert_eq!(ids("CAST(NULL AS TEXT) LIKE 'a'"), "");
+    // LIKE binds like BETWEEN and IN, tighter than a comparison.
+    assert_eq!(ids("g LIKE 'a' = FALSE"), "25");
+    let one = |e: &str| rows(&format!("SELECT {e} AS v FROM t WHERE id = 1")).remove(0);
+    assert_eq!(one("strlen('aé')"), "3");
+    assert_eq!(one("STRLEN(NULL)"), "NULL");
+    assert_eq!(one("REGEXP_REPLACE('http://www.a.de/b', '^https?://(?:www\\.)?([^/]+)/.*$', '\\1')"), "a.de");
+    let q = "SELECT regexp_replace(g, '[ab]', 'x') AS k, avg(strlen(g)), count(*) FROM t GROUP BY k";
+    assert_eq!(rows(q), ["NULL NULL 1", "x 1.0 4"]);
+}
+
+#[test]
+fn case() {
+    let all = |e: &str| rows(&format!("SELECT {e} AS v FROM t ORDER BY id")).join(" ");
+    assert_eq!(all("CASE WHEN b THEN 'y' WHEN n > 20 THEN 'n' ELSE '' END"), "y  n y n");
+    // Without ELSE the default is NULL, and a condition that is NULL does not hold.
+    assert_eq!(all("CASE WHEN n > 20 THEN id END"), "NULL NULL 3 4 5");
+    assert_eq!(all("CASE id WHEN 1 THEN 10 WHEN 2.0 THEN 0.5 WHEN NULL THEN 7 END"), "10.0 0.5 NULL NULL NULL");
+    assert_eq!(all("CASE g WHEN 'a' THEN NULL ELSE b END"), "NULL false NULL true false");
+    // Unlike AND, it guards: only the chosen result is evaluated.
+    assert_eq!(all("CASE WHEN id = 1 THEN 0 ELSE 10 / (id - 1) END"), "0 10 5 3 2");
+    assert_eq!(all("CASE WHEN id <> 1 THEN 10 / (id - 1) ELSE 0 END"), "0 10 5 3 2");
+    let q = "SELECT CASE WHEN g = 'a' THEN g ELSE '' END AS s, sum(CASE WHEN b THEN n ELSE 0 END) FROM t GROUP BY s";
+    assert_eq!(rows(q), [" 40", "a 10"]);
+    let e = run(&db(), "SELECT CASE WHEN 1 / (id - 1) = 0 THEN 1 ELSE 2 END FROM t").unwrap_err();
+    assert_eq!(e, Error::DivisionByZero);
+}
+
+#[test]
 fn where_conjuncts_guard_left_to_right() {
     let d = db();
     let div = "10 / (id - 1) > 2";

@@ -30,14 +30,16 @@ LIMIT n
 ```
 
 - Operators, loosest first: `OR`; `AND`; `NOT`; `IS [NOT] NULL`; `= <> != < <= > >=`;
-  `[NOT] BETWEEN`, `[NOT] IN (literals)`; `+ -`; `* /`; unary `-`.
+  `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] LIKE 'pattern'`; `+ -`; `* /`; unary `-`.
 - `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`.
 - `CAST(x AS DOUBLE)` for i64. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
   for a value that already has the type or for `NULL`.
+- `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
+- `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
 Everything else is an error. Notably missing: outer, cross and non-equality joins,
-`DISTINCT`, `OFFSET`, `CASE`, `LIKE`, set operations, `WITH`, window functions, scalar
+`DISTINCT`, `OFFSET`, set operations, `WITH`, window functions, other scalar
 functions, subqueries outside `FROM`, and `SELECT` without `FROM`.
 
 ## Rules
@@ -56,6 +58,16 @@ list element separately. No other types mix.
 **Division.** `/` on two integers truncates, and dividing by zero is an error, as in
 PostgreSQL. In DuckDB `7 / 2` is 3.5 and `1 / 0` is infinity. Write
 `CAST(a AS DOUBLE) / b` for a query that means the same in both.
+
+**CASE** evaluates only the result it chooses, so `CASE WHEN b <> 0 THEN a / b END` is safe. The
+conditions are evaluated in order until one is true. The results get one type, i64 next to f64 being converted.
+
+**LIKE** is case-sensitive, `_` stands for one character, not one byte, and there is no `ESCAPE`.
+
+**REGEXP_REPLACE** replaces the first match, as in DuckDB and PostgreSQL. `\1` to `\9` are groups, `\0` is the
+whole match and `\\` a backslash. The syntax is that of the Rust crate `regex`, which is close to DuckDB's RE2, but
+`\d`, `\w` and `\s` also match characters beyond ASCII. Options such as `'g'` are unsupported. Matching takes
+time linear in the text, so no pattern can hang a query.
 
 **NULL** literals take the type of the other operand. Where there is none, as in
 `SELECT NULL`, use `CAST(NULL AS BIGINT)` or similar.
@@ -87,7 +99,7 @@ physical row order. That costs a top-N pass over the input.
 
 ## Limits
 
-1 MiB of text, 64 levels of nesting, and a fixed amount of compilation work. The JQIR
+64 regular expressions per query, 1 MiB of text, 64 levels of nesting, and a fixed amount of compilation work. The JQIR
 limits of 64 levels and 10,000 nodes apply to the plan. Long `AND`, `OR` and `IN` chains
 become balanced trees, so they are bounded by node count: an `IN` list on a column holds
 about 2,500 values. A chain of `+` or `*` is limited to 64 levels.

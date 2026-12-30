@@ -85,7 +85,7 @@ pub fn run<'m>(node: &Node, db: &Database, memory: &'m Memory, cancel: &Cancel) 
     Ok((rows, held))
 }
 
-/// Both operands of every operator are evaluated, AND and OR included, so
+/// Except for `if`, all operands are evaluated, those of AND and OR included, so
 /// whether an error is raised never depends on evaluation order.
 fn eval(e: &Expr, row: &Row) -> Result<Value> {
     Ok(match e {
@@ -135,6 +135,11 @@ fn eval(e: &Expr, row: &Row) -> Result<Value> {
             _ => Value::Null,
         },
         Expr::IsNull(a) => Value::Bool(eval(a, row)?.is_null()),
+        Expr::If(c, a, b) => {
+            let chosen = if matches!(eval(c, row)?, Value::Bool(true)) { a } else { b };
+            eval(chosen, row)?
+        }
+        Expr::Text(f, a) => f.apply(&eval(a, row)?),
         Expr::ToF64(a) => match eval(a, row)? {
             Value::Int64(v) => Value::Float64(v as f64),
             _ => Value::Null,

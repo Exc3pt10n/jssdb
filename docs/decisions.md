@@ -23,7 +23,11 @@ name was already taken by another database.
 
 **Cranelift for the JIT, wgpu for the GPU.** Both are pure Rust to build and need no SDK. Details
 and prices are in [jit.md](jit.md) and [gpu.md](gpu.md#why-wgpu). These two are the reason for nearly all
-third-party crates; the core crates have none.
+third-party crates; the core crates have only `regex`.
+
+**`regex` for regular expressions.** Its matching time is linear in the text whatever the pattern, which
+matters for queries from outside. An engine of our own with that property would be a project of its own, and
+slower. It brings four more crates, all widely used.
 
 **Damage is an error by default.** Opening fails if any table is damaged, and working with the rest
 must be asked for. A query over a database with a table silently missing is worse than an error.

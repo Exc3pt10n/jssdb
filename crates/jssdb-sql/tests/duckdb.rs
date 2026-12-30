@@ -136,7 +136,9 @@ impl Gen<'_> {
         }
     }
     fn int(&mut self, depth: usize) -> String {
-        match self.r.below(if depth == 0 { 4 } else { 8 }) {
+        match self.r.below(if depth == 0 { 4 } else { 10 }) {
+            8 => format!("strlen({})", self.text()),
+            9 => format!("CASE {} WHEN 1 THEN {} WHEN 2 THEN 5 ELSE {} END", self.col(&["n", "k"]), self.int(0), self.int(0)),
             0..3 => self.col(&["id", "k", "n"]),
             3 => (self.r.below(15) as i64 - 5).to_string(),
             4 => format!("-{}", self.col(&["id", "n"])),
@@ -159,16 +161,30 @@ impl Gen<'_> {
     fn number(&mut self, depth: usize) -> String {
         if self.r.below(2) == 0 { self.int(depth) } else { self.float(depth) }
     }
+    fn text(&mut self) -> String {
+        match self.r.below(6) {
+            0 => {
+                let g = self.col(&["g"]);
+                format!("CASE WHEN {} THEN {g} ELSE {} END", self.bool(0), self.r.pick(&["''", "'a'", &g]))
+            }
+            1 => {
+                let (p, w) = [("a", "xy"), ("^(.)(.?)", "\\\\2\\1"), (" ?z$", "\\0\\0"), ("[^a-z]", ""), ("", "-")][self.r.below(5)];
+                format!("regexp_replace({}, '{p}', '{w}')", self.col(&["g"]))
+            }
+            _ => self.col(&["g"]),
+        }
+    }
     fn any(&mut self) -> String {
         match self.r.below(5) {
-            0 => self.col(&["g"]),
+            0 => self.text(),
             1 => self.bool(1),
             _ => self.number(2),
         }
     }
     fn bool(&mut self, depth: usize) -> String {
         let not = if self.r.below(3) == 0 { "NOT " } else { "" };
-        match self.r.below(if depth == 0 { 6 } else { 9 }) {
+        match self.r.below(if depth == 0 { 7 } else { 10 }) {
+            6 => format!("{} {not}LIKE '{}'", self.text(), self.r.pick(&["%", "", "_", "a%", "%z", "%_z%", "ä", "z_z"])),
             0 => self.col(&["b"]),
             1 => {
                 let op = self.r.pick(&["=", "<>", "<", "<=", ">", ">="]);
@@ -178,8 +194,8 @@ impl Gen<'_> {
             3 => format!("{} {not}BETWEEN {} AND {}", self.number(1), self.number(0), self.number(1)),
             4 => format!("{} IS {not}NULL", self.col(&["n", "x", "g", "b"])),
             5 => format!("{} {not}IN (1, {}, -2)", self.number(1), self.r.pick(&["3", "NULL", "5e-1", "0"])),
-            6 => format!("NOT ({})", self.bool(depth - 1)),
-            7 => format!("({} OR {})", self.bool(depth - 1), self.bool(depth - 1)),
+            7 => format!("NOT ({})", self.bool(depth - 1)),
+            8 => format!("({} OR {})", self.bool(depth - 1), self.bool(depth - 1)),
             _ => format!("({} AND {})", self.bool(depth - 1), self.bool(depth - 1)),
         }
     }

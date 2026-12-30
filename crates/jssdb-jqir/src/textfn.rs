@@ -1,0 +1,257 @@
+//! Functions on text. Their patterns are checked and compiled when they are built,
+//! so an expression can only hold working ones.
+
+use jssdb_types::{DataType, Error, Result, Value};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+/// Regular expressions a plan read from outside may contain; each takes memory.
+pub const MAX_REGEXES: usize = 64;
+const MAX_REGEX_BYTES: usize = 1 << 20;
+
+/// One text in, one value out, and NULL for NULL. None of them can fail.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TextFn {
+    /// Length in bytes of UTF-8.
+    ByteLength,
+    Like(Arc<Like>),
+    Replace(Arc<Replace>),
+}
+
+impl TextFn {
+    pub fn like(pattern: &str) -> Self {
+        TextFn::Like(Like::new(pattern).into())
+    }
+    pub fn replace(pattern: &str, with: &str) -> Result<Self> {
+        Ok(TextFn::Replace(Replace::new(pattern, with)?.into()))
+    }
+    pub fn output(&self) -> DataType {
+        match self {
+            TextFn::ByteLength => DataType::Int64,
+            TextFn::Like(_) => DataType::Bool,
+            TextFn::Replace(_) => DataType::Utf8,
+        }
+    }
+    /// The result for one value, NULL included.
+    pub fn apply(&self, v: &Value) -> Value {
+        let Value::Utf8(s) = v else { return Value::Null };
+        match self {
+            TextFn::ByteLength => Value::Int64(s.len() as i64),
+            TextFn::Like(l) => Value::Bool(l.matches(s)),
+            TextFn::Replace(r) => Value::Utf8(r.replace(s, &mut r.slots()).into_owned()),
+        }
+    }
+}
+
+/// A SQL `LIKE` pattern: `%` is any text, `_` any one character. There is no escape.
+#[derive(Debug)]
+pub struct Like {
+    pattern: String,
+    /// The texts between the `%`.
+    parts: Vec<Part>,
+}
+
+impl PartialEq for Like {
+    fn eq(&self, o: &Self) -> bool {
+        self.pattern == o.pattern
+    }
+}
+
+#[derive(Debug)]
+struct Part {
+    text: String,
+    /// Contains `_`.
+    wild: bool,
+}
+
+impl Part {
+    /// What follows this part at the start of `s`.
+    fn strip_prefix<'s>(&self, s: &'s str) -> Option<&'s str> {
+        if !self.wild {
+            return s.strip_prefix(self.text.as_str());
+        }
+        let mut rest = s.chars();
+        self.text.chars().all(|p| rest.next().is_some_and(|c| p == '_' || p == c)).then_some(rest.as_str())
+    }
+    fn is_suffix(&self, s: &str) -> bool {
+        if !self.wild {
+            return s.ends_with(self.text.as_str());
+        }
+        let mut rest = s.chars().rev();
+        self.text.chars().rev().all(|p| rest.next().is_some_and(|c| p == '_' || p == c))
+    }
+    /// What follows the first occurrence in `s`.
+    fn after<'s>(&self, s: &'s str) -> Option<&'s str> {
+        if !self.wild {
+            return s.find(self.text.as_str()).map(|i| &s[i + self.text.len()..]);
+        }
+        s.char_indices().find_map(|(i, _)| self.strip_prefix(&s[i..]))
+    }
+}
+
+impl Like {
+    pub fn new(pattern: &str) -> Self {
+        let part = |t: &str| Part { text: t.into(), wild: t.contains('_') };
+        Like { pattern: pattern.into(), parts: pattern.split('%').map(part).collect() }
+    }
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+    pub fn matches(&self, s: &str) -> bool {
+        match &self.parts[..] {
+            [all] => all.strip_prefix(s) == Some(""),
+            // `contains` is faster than `find`.
+            [a, b, c] if a.text.is_empty() && c.text.is_empty() && !b.wild => s.contains(b.text.as_str()),
+            [first, middle @ .., last] => {
+                // Taking the first occurrence of each part leaves the most for the next ones.
+                let rest = first.strip_prefix(s).and_then(|s| middle.iter().try_fold(s, |s, p| p.after(s)));
+                rest.is_some_and(|r| last.is_suffix(r))
+            }
+            [] => unreachable!("splitting yields at least one part"),
+        }
+    }
+}
+
+/// Replaces the first match of a regular expression.
+#[derive(Debug)]
+pub struct Replace {
+    pattern: String,
+    with: String,
+    regex: regex::Regex,
+    pieces: Vec<Piece>,
+}
+
+impl PartialEq for Replace {
+    fn eq(&self, o: &Self) -> bool {
+        (&self.pattern, &self.with) == (&o.pattern, &o.with)
+    }
+}
+
+/// A piece of the replacement.
+#[derive(Debug)]
+enum Piece {
+    Text(String),
+    Group(usize),
+}
+
+/// Reusable memory for the positions of one match.
+pub struct Slots(regex::CaptureLocations);
+
+impl Replace {
+    /// In `with`, `\1` to `\9` are the groups, `\0` is the whole match and `\\` a backslash.
+    pub fn new(pattern: &str, with: &str) -> Result<Self> {
+        let bad = |m: String| Error::Parse(format!("regular expression: {m}"));
+        let built = regex::RegexBuilder::new(pattern).size_limit(MAX_REGEX_BYTES).build();
+        let regex = built.map_err(|e| {
+            // The library draws a picture over several lines; its last line says it all.
+            let m = e.to_string();
+            bad(m.lines().last().unwrap_or_default().trim_start_matches("error: ").into())
+        })?;
+        let mut pieces = Vec::new();
+        let mut text = String::new();
+        let mut chars = with.chars();
+        while let Some(c) = chars.next() {
+            let next = if c == '\\' { chars.next() } else { Some(c) };
+            match next {
+                Some(d) if c == '\\' && d.is_ascii_digit() => {
+                    let group = d as usize - '0' as usize;
+                    if group >= regex.captures_len() {
+                        return Err(bad(format!("the replacement uses group {group}, which does not exist")));
+                    }
+                    if !text.is_empty() {
+                        pieces.push(Piece::Text(std::mem::take(&mut text)));
+                    }
+                    pieces.push(Piece::Group(group));
+                }
+                Some(d) if c != '\\' || d == '\\' => text.push(d),
+                _ => return Err(bad("a backslash in the replacement needs a digit or a backslash after it".into())),
+            }
+        }
+        if !text.is_empty() {
+            pieces.push(Piece::Text(text));
+        }
+        Ok(Replace { pattern: pattern.into(), with: with.into(), regex, pieces })
+    }
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+    pub fn with(&self) -> &str {
+        &self.with
+    }
+    pub fn slots(&self) -> Slots {
+        Slots(self.regex.capture_locations())
+    }
+    /// Borrows from `s` where the result is a part of it.
+    pub fn replace<'s>(&self, s: &'s str, slots: &mut Slots) -> Cow<'s, str> {
+        let Some(hit) = self.regex.captures_read(&mut slots.0, s) else { return s.into() };
+        // A group that took no part in the match is empty.
+        let group = |i: usize| slots.0.get(i).map_or("", |(a, b)| &s[a..b]);
+        if let ([Piece::Group(i)], 0) = (&self.pieces[..], s.len() - hit.len()) {
+            return group(*i).into();
+        }
+        let mut out = String::from(&s[..hit.start()]);
+        for p in &self.pieces {
+            out.push_str(match p {
+                Piece::Text(t) => t,
+                Piece::Group(i) => group(*i),
+            });
+        }
+        out.push_str(&s[hit.end()..]);
+        out.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The definition of LIKE, without any cleverness.
+    fn naive(p: &[char], s: &[char]) -> bool {
+        match (p.first(), s.first()) {
+            (None, _) => s.is_empty(),
+            (Some('%'), _) => (0..=s.len()).any(|i| naive(&p[1..], &s[i..])),
+            (Some(a), Some(b)) => (*a == '_' || a == b) && naive(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn like_follows_its_definition() {
+        let words = |alphabet: &[char], longest: usize| {
+            let mut all = vec![vec![]];
+            let mut last = all.clone();
+            for _ in 0..longest {
+                last = last.iter().flat_map(|w: &Vec<char>| alphabet.iter().map(move |c| [&w[..], &[*c]].concat())).collect();
+                all.extend(last.iter().cloned());
+            }
+            all
+        };
+        let texts = words(&['a', 'é'], 5);
+        for p in words(&['a', 'é', '%', '_'], 5) {
+            let like = Like::new(&p.iter().collect::<String>());
+            for s in &texts {
+                assert_eq!(like.matches(&s.iter().collect::<String>()), naive(&p, s), "{s:?} like {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn replacement() {
+        let run = |p: &str, w: &str, s: &str| {
+            let r = Replace::new(p, w).unwrap();
+            r.replace(s, &mut r.slots()).into_owned()
+        };
+        let host = r"^https?://(?:www\.)?([^/]+)/.*$";
+        assert_eq!(run(host, r"\1", "http://www.example.com/a/b"), "example.com");
+        assert_eq!(run(host, r"\1", "http://example.com"), "http://example.com");
+        assert_eq!(run("/", "-", "a/b/c"), "a-b/c");
+        assert_eq!(run("(a)(b)", r"<\2\1\0\\>", "xaby"), r"x<baab\>y");
+        assert_eq!(run("a|(b)", r"[\1]", "a"), "[]");
+        assert_eq!(run("é", "", "aéb"), "ab");
+        assert_eq!(run("", "x", "ab"), "xab");
+        for (p, w) in [("(", ""), ("a", r"\1"), ("a", r"\x"), ("a", r"\"), ("(((a{1000}){1000}){1000})", "")] {
+            let e = Replace::new(p, w).unwrap_err().to_string();
+            assert!(e.contains("regular expression: ") && !e.contains('\n'), "{e}");
+        }
+    }
+}

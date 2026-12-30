@@ -4,10 +4,12 @@
 
 mod binary;
 mod text;
+mod textfn;
 mod validate;
 
 pub use binary::{decode, encode};
 pub use text::{parse, print};
+pub use textfn::{Like, MAX_REGEXES, Replace, Slots, TextFn};
 pub use validate::{ValidatedPlan, expr_field, node_schema, validate};
 
 use jssdb_types::{DataType, Schema, Value};
@@ -72,6 +74,10 @@ pub enum Expr {
     IsNull(Box<Expr>),
     /// i64 -> f64, rounding to nearest even.
     ToF64(Box<Expr>),
+    /// The second if the first is true, the third if it is false or NULL. The one
+    /// not chosen cannot raise an error.
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
+    Text(TextFn, Box<Expr>),
 }
 
 macro_rules! named_enum {
@@ -133,6 +139,8 @@ pub mod build {
     pub fn not(a: Expr) -> Expr { Expr::Not(a.into()) }
     pub fn is_null(a: Expr) -> Expr { Expr::IsNull(a.into()) }
     pub fn to_f64(a: Expr) -> Expr { Expr::ToF64(a.into()) }
+    pub fn if_else(c: Expr, a: Expr, b: Expr) -> Expr { Expr::If(c.into(), a.into(), b.into()) }
+    pub fn text_fn(f: TextFn, a: Expr) -> Expr { Expr::Text(f, a.into()) }
     pub fn scan(table: &str, columns: &[usize]) -> Node {
         Node::Scan { table: table.into(), columns: columns.to_vec() }
     }

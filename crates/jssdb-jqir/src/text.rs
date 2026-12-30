@@ -19,6 +19,7 @@ struct Reader<'a> {
     s: &'a str,
     pos: usize,
     items: usize,
+    regexes: usize,
 }
 
 impl Reader<'_> {
@@ -70,7 +71,12 @@ impl Reader<'_> {
                 }) {
                     self.pos += 1;
                 }
-                Ok(Sexp::Atom(self.s[start..self.pos].to_string()))
+                let atom = &self.s[start..self.pos];
+                self.regexes += usize::from(atom == "regexp-replace");
+                if self.regexes > MAX_REGEXES {
+                    return err("too many regular expressions");
+                }
+                Ok(Sexp::Atom(atom.to_string()))
             }
         }
     }
@@ -140,7 +146,7 @@ pub fn parse(input: &str) -> Result<Plan> {
     if input.len() > MAX_TEXT_BYTES {
         return err("input too large");
     }
-    let mut r = Reader { s: input, pos: 0, items: 0 };
+    let mut r = Reader { s: input, pos: 0, items: 0, regexes: 0 };
     let top = r.read(0)?;
     r.skip_space();
     if r.pos != input.len() {
@@ -272,6 +278,12 @@ fn expr(s: &Sexp) -> Result<Expr> {
         ("not", [a]) => Expr::Not(expr(a)?.into()),
         ("is-null", [a]) => Expr::IsNull(expr(a)?.into()),
         ("to-f64", [a]) => Expr::ToF64(expr(a)?.into()),
+        ("if", [c, a, b]) => build::if_else(expr(c)?, expr(a)?, expr(b)?),
+        ("byte-length", [a]) => build::text_fn(TextFn::ByteLength, expr(a)?),
+        ("like", [a, p]) => build::text_fn(TextFn::like(&p.string()?), expr(a)?),
+        ("regexp-replace", [a, p, w]) => {
+            build::text_fn(TextFn::replace(&p.string()?, &w.string()?)?, expr(a)?)
+        }
         ("i64", [a]) => build::int(a.number()?),
         ("f64", [a]) => build::float(a.number()?),
         ("bool", [a]) => build::boolean(a.number()?),
@@ -313,6 +325,14 @@ fn show(e: &Expr) -> String {
         Expr::Not(a) => format!("(not {})", show(a)),
         Expr::IsNull(a) => format!("(is-null {})", show(a)),
         Expr::ToF64(a) => format!("(to-f64 {})", show(a)),
+        Expr::If(c, a, b) => format!("(if {} {} {})", show(c), show(a), show(b)),
+        Expr::Text(f, a) => match f {
+            TextFn::ByteLength => format!("(byte-length {})", show(a)),
+            TextFn::Like(l) => format!("(like {} {})", show(a), quote(l.pattern())),
+            TextFn::Replace(r) => {
+                format!("(regexp-replace {} {} {})", show(a), quote(r.pattern()), quote(r.with()))
+            }
+        },
     }
 }
 

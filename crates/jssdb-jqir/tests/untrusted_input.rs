@@ -20,7 +20,11 @@ fn sample() -> Plan {
     let key = SortKey { column: 1, descending: true, nulls_first: false };
     scan("t", &[0, 1, 2])
         .filter(and(cmp(CmpOp::Ge, col(0), int(-5)), not(is_null(cmp(CmpOp::Eq, col(2), text("q\"\\\n"))))))
-        .project(vec![("x", arith(ArithOp::Mul, to_f64(col(0)), float(1.5))), ("c", col(2))])
+        .project(vec![
+            ("x", arith(ArithOp::Mul, to_f64(col(0)), float(1.5))),
+            ("c", if_else(text_fn(TextFn::like("%a_\""), col(2)), col(2), null(Utf8))),
+            ("l", text_fn(TextFn::ByteLength, text_fn(TextFn::replace("(a+)b", "\\1\n").unwrap(), col(2)))),
+        ])
         .aggregate(vec![("c", col(1))], vec![agg("s", AggFunc::Sum, Some(col(0))), agg("n", AggFunc::Count, None)])
         .join(scan("t", &[2, 0]).project(vec![("d", col(0)), ("e", null(Int64))]), &[(0, 0)])
         .sort(vec![key])
@@ -53,6 +57,10 @@ fn validator_rejects_bad_plans() {
     assert!(rejects(s().join(s(), &[(0, 0)])).contains("duplicate"));
     assert!(rejects(s().join(s(), &[(0, 1)])).contains("cannot join"));
     assert!(rejects(s().join(s(), &[])).contains("at least one key"));
+    let like = || text_fn(TextFn::like("a"), col(0));
+    assert!(rejects(s().filter(like())).contains("needs utf8"));
+    assert!(rejects(s().project(vec![("x", if_else(boolean(true), col(0), col(1)))])).contains("equal types"));
+    assert!(rejects(s().project(vec![("x", if_else(col(0), col(0), col(0)))])).contains("if needs a bool"));
     let wrong = Expr::Literal(Int64, jssdb_types::Value::Bool(true));
     assert!(rejects(s().project(vec![("x", wrong)])).contains("declared as"));
     let deep = (0..200).fold(boolean(true), |e, _| not(e));
@@ -76,6 +84,20 @@ fn parsers_reject_garbage() {
     assert!(decode(&nested).is_err());
     // A huge declared list length must not cause a huge allocation.
     assert!(decode(b"JQIR\x01\xff\xff\xff\xff\xff\xff\xff\xff\x7f").is_err());
+}
+
+#[test]
+fn regular_expressions_are_checked_and_counted() {
+    let c = catalog();
+    let f = |n: usize| {
+        let one = |i| (format!("x{i}"), text_fn(TextFn::replace("a", "b").unwrap(), col(0)));
+        Node::Project { exprs: (0..n).map(one).collect(), input: scan("t", &[2]).into() }.into_plan(&c)
+    };
+    assert_eq!(parse(&print(&f(MAX_REGEXES))).unwrap(), f(MAX_REGEXES));
+    assert_eq!(decode(&encode(&f(MAX_REGEXES))).unwrap(), f(MAX_REGEXES));
+    assert!(parse(&print(&f(MAX_REGEXES + 1))).is_err());
+    assert!(decode(&encode(&f(MAX_REGEXES + 1))).is_err());
+    assert!(parse(&print(&f(1)).replace("\"a\"", "\"(\"")).unwrap_err().to_string().contains("regular expression"));
 }
 
 /// Deterministic mutation fuzzing of both parsers plus the validator.

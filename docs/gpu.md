@@ -19,8 +19,8 @@ A scan, any number of filters, then one aggregate.
 
 | | Supported | Unsupported |
 |---|---|---|
-| Predicates | all comparisons of i64, f64 and bool columns, literals and boolean expressions; `is-null`, `and`, `or`, `not` | arithmetic, `to-f64` |
-| Text | a dictionary-encoded column against a literal or itself; `is-null` and `count` of any text | other uses of plain text, comparing two text columns |
+| Predicates | all comparisons of i64, f64 and bool columns, literals and boolean expressions; `is-null`, `and`, `or`, `not` | arithmetic, `to-f64`, `if` |
+| Text | a dictionary-encoded column against a literal or itself; `is-null` and `count` of any text | other uses of plain text, functions on text, comparing two text columns |
 | Aggregates | `count`; `sum`, `min`, `max` of i64; `sum` of an f64 column; `min`, `max` of f64 and of dictionary text | `min`, `max` of bool |
 | Keys | none, or bool, i64 and dictionary columns whose combined value range fits workgroup memory | f64 or plain text keys, wide ranges |
 
