@@ -10,17 +10,19 @@ use std::sync::OnceLock;
 
 const KINDS: [BackendKind; 3] = [BackendKind::Vectorized, BackendKind::Jit, BackendKind::Gpu];
 
-/// One device for all tests of this file.
+/// Explores eagerly, so that choices vary.
+fn exploring_engine() -> Engine {
+    let learner = LearnerConfig { explore_every: 1, min_samples: 1, explore_factor: 50.0,
+        budget: std::time::Duration::from_secs(3600), ..Default::default() };
+    let e = Engine::new(EngineOptions { threads: 4, learner, ..Default::default() });
+    println!("GPU: {}", e.gpu_status());
+    e
+}
+
+/// Shared by the tests that do not care which backends were chosen.
 fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
-    ENGINE.get_or_init(|| {
-        // Explore eagerly, so that choices vary.
-        let learner = LearnerConfig { explore_every: 1, min_samples: 1, explore_factor: 50.0,
-            budget: std::time::Duration::from_secs(3600), ..Default::default() };
-        let e = Engine::new(EngineOptions { threads: 4, learner, ..Default::default() });
-        println!("GPU: {}", e.gpu_status());
-        e
-    })
+    ENGINE.get_or_init(exploring_engine)
 }
 
 fn table(rows: i64, offset: i64) -> Table {
@@ -80,7 +82,8 @@ fn agree(a: &Result<QueryResult, Error>, b: &Result<QueryResult, Error>) -> bool
 
 #[test]
 fn every_backend_and_every_choice_match_the_reference() {
-    let (e, db) = (engine(), db(3000));
+    // An engine of its own: what other tests had tried would not be tried again here.
+    let (e, db) = (exploring_engine(), db(3000));
     let mut supported: BTreeMap<BackendKind, usize> = BTreeMap::new();
     for sql in SQL {
         let p = plan(sql, &db);

@@ -1,19 +1,20 @@
 use crate::lexer::{Tok, Token};
 use crate::{Res, semantic, syntax, too_large, unsupported};
-use jssdb_jqir::{AggFunc, ArithOp, CmpOp, MAX_DEPTH};
-use jssdb_types::{DataType, Value};
+use jssdb_jqir::{AggFunc, ArithOp, CmpOp, MAX_DEPTH, MAX_REGEXES, TextFn};
+use crate::types::{Type, Unit};
+use jssdb_types::Value;
 
 /// Words that cannot be used as identifiers without quotes.
-const RESERVED: [&str; 28] = [
+const RESERVED: [&str; 30] = [
     "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "BY", "LIMIT", "AS", "ON", "JOIN",
     "INNER", "AND", "OR", "NOT", "IN", "IS", "NULL", "BETWEEN", "TRUE", "FALSE", "CAST", "ASC",
-    "DESC", "WHEN", "THEN", "ELSE", "END",
+    "DESC", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE",
 ];
 /// Also reserved: they start or join constructs that are not implemented.
-const UNSUPPORTED: [&str; 38] = [
+const UNSUPPORTED: [&str; 36] = [
     "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL", "ASOF", "SEMI", "ANTI", "POSITIONAL",
     "LATERAL", "USING", "DISTINCT", "ALL", "ANY", "SOME", "UNION", "INTERSECT", "EXCEPT", "OFFSET",
-    "FETCH", "WITH", "WINDOW", "OVER", "FILTER", "QUALIFY", "CASE", "LIKE", "ILIKE", "SIMILAR",
+    "FETCH", "WITH", "WINDOW", "OVER", "FILTER", "QUALIFY", "ILIKE", "SIMILAR",
     "GLOB", "EXISTS", "VALUES", "INTERVAL", "COLLATE", "TABLESAMPLE", "ISNULL", "NOTNULL",
 ];
 
@@ -26,6 +27,7 @@ pub struct Select {
     pub having: Option<Ast>,
     pub order: Vec<Order>,
     pub limit: Option<u64>,
+    pub offset: u64,
 }
 
 #[derive(Debug)]
@@ -70,6 +72,7 @@ pub struct Ast {
 pub enum Func {
     Plain(AggFunc),
     Avg,
+    CountDistinct,
 }
 
 #[derive(Debug)]
@@ -87,7 +90,12 @@ pub enum Kind {
     /// Operand, low, high.
     Between(Box<[Ast; 3]>),
     In(Box<Ast>, Vec<Ast>),
-    Cast(Box<Ast>, DataType),
+    Cast(Box<Ast>, Type),
+    /// The operand, if any, pairs of condition and result, and the default.
+    Case(Option<Box<Ast>>, Vec<(Ast, Ast)>, Option<Box<Ast>>),
+    Text(TextFn, Box<Ast>),
+    Extract(Unit, Box<Ast>),
+    Trunc(Unit, Box<Ast>),
     /// `None` is COUNT(*).
     Aggregate(Func, Option<Box<Ast>>),
 }
@@ -96,11 +104,16 @@ impl Kind {
     pub fn children(&self) -> Vec<&Ast> {
         match self {
             Kind::Column { .. } | Kind::Literal(_) | Kind::Aggregate(_, None) => vec![],
-            Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _)
+            Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::Text(_, a)
+            | Kind::Extract(_, a) | Kind::Trunc(_, a)
             | Kind::Aggregate(_, Some(a)) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
             Kind::And(v) | Kind::Or(v) => v.iter().collect(),
             Kind::Between(v) => v.iter().collect(),
+            Kind::Case(x, whens, other) => {
+                let whens = whens.iter().flat_map(|(a, b)| [a, b]);
+                x.iter().chain(other).map(|a| &**a).chain(whens).collect()
+            }
             Kind::In(a, v) => std::iter::once(&**a).chain(v).collect(),
         }
     }
@@ -111,10 +124,11 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     at: usize,
     depth: usize,
+    regexes: usize,
 }
 
 pub fn parse(sql: &str, tokens: Vec<Token>) -> Res<Select> {
-    let mut p = Parser { sql, tokens, at: 0, depth: 0 };
+    let mut p = Parser { sql, tokens, at: 0, depth: 0, regexes: 0 };
     let s = p.select()?;
     p.sym(";");
     if *p.tok() != Tok::End {
@@ -260,8 +274,9 @@ impl Parser<'_> {
                 order.push(self.order()?);
             }
         }
-        let limit = if self.word("LIMIT") { Some(self.limit()?) } else { None };
-        Ok(Select { items, from, filter, group, having, order, limit })
+        let limit = if self.word("LIMIT") { Some(self.count("LIMIT")?) } else { None };
+        let offset = if self.word("OFFSET") { self.count("OFFSET")? } else { 0 };
+        Ok(Select { items, from, filter, group, having, order, limit, offset })
     }
 
     fn item(&mut self) -> Res<Item> {
@@ -326,11 +341,11 @@ impl Parser<'_> {
         Ok(Order { ast, descending, nulls_first })
     }
 
-    fn limit(&mut self) -> Res<u64> {
+    fn count(&mut self, what: &str) -> Res<u64> {
         let pos = self.pos();
         let Tok::Number(n) = self.tok() else { return self.unexpected("an integer") };
         let Ok(n) = n.parse::<i64>() else {
-            return syntax(pos, "LIMIT needs an integer in the i64 range");
+            return syntax(pos, format!("{what} needs an integer in the i64 range"));
         };
         self.advance();
         Ok(n as u64)
@@ -338,7 +353,9 @@ impl Parser<'_> {
 
     fn node(&self, pos: usize, kind: Kind) -> Res<Ast> {
         let children = kind.children();
-        let height = 1 + children.iter().map(|c| c.height).max().unwrap_or(0);
+        // Each WHEN nests one level deeper in the plan.
+        let own = if let Kind::Case(_, whens, _) = &kind { whens.len() } else { 1 };
+        let height = own + children.iter().map(|c| c.height).max().unwrap_or(0);
         let nested_aggregate = children.iter().any(|c| c.has_aggregate);
         let aggregate = matches!(kind, Kind::Aggregate(..));
         if aggregate && nested_aggregate {
@@ -426,7 +443,7 @@ impl Parser<'_> {
         Some(op)
     }
 
-    /// `x [NOT] BETWEEN a AND b` and `x [NOT] IN (...)`.
+    /// `x [NOT] BETWEEN a AND b`, `x [NOT] IN (...)` and `x [NOT] LIKE pattern`.
     fn range(&mut self) -> Res<Ast> {
         let pos = self.pos();
         let x = self.sum()?;
@@ -444,8 +461,18 @@ impl Parser<'_> {
             }
             self.need_sym(")")?;
             self.node(pos, Kind::In(x.into(), list))?
+        } else if self.word("LIKE") {
+            let at = self.pos();
+            let pattern = self.sum()?;
+            let Kind::Literal(Value::Utf8(p)) = &pattern.kind else {
+                return unsupported(at, "LIKE with anything but a string literal");
+            };
+            if self.is_word("ESCAPE") {
+                return unsupported(self.pos(), "ESCAPE");
+            }
+            self.node(pos, Kind::Text(TextFn::like(p), x.into()))?
         } else if not {
-            return self.unexpected("BETWEEN or IN");
+            return self.unexpected("BETWEEN, IN or LIKE");
         } else {
             return Ok(x);
         };
@@ -458,7 +485,11 @@ impl Parser<'_> {
             return unsupported(pos, "IN with a subquery");
         }
         let a = self.sum()?;
-        if !matches!(a.kind, Kind::Literal(_)) {
+        let constant = match &a.kind {
+            Kind::Cast(x, _) => matches!(x.kind, Kind::Literal(_)),
+            k => matches!(k, Kind::Literal(_)),
+        };
+        if !constant {
             return unsupported(pos, "IN with anything but literals");
         }
         Ok(a)
@@ -564,6 +595,9 @@ impl Parser<'_> {
             self.need_sym(")")?;
             return self.node(pos, Kind::Cast(a.into(), ty));
         }
+        if self.word("CASE") {
+            return self.nested(|p| p.case(pos));
+        }
         if matches!(self.tok(), Tok::Word(_)) && self.next_is(&Tok::Sym("(")) {
             // Before `ident`, so that e.g. LEFT(x, 1) is reported as a function.
             let Tok::Word(w) = self.tok().clone() else { unreachable!("matched above") };
@@ -574,6 +608,10 @@ impl Parser<'_> {
         }
         let first = self.ident("an expression")?;
         if matches!(self.tok(), Tok::Str(_)) {
+            if let Some(ty) = Type::typed_literal(&first) {
+                let text = self.primary()?;
+                return self.node(pos, Kind::Cast(text.into(), ty));
+            }
             return unsupported(pos, format!("prefixed or typed literal '{}'", clip(&first)));
         }
         let kind = if self.sym(".") {
@@ -588,16 +626,91 @@ impl Parser<'_> {
         self.node(pos, kind)
     }
 
+    /// After `CASE`.
+    fn case(&mut self, pos: usize) -> Res<Ast> {
+        let operand = if self.is_word("WHEN") { None } else { Some(self.expr()?.into()) };
+        let mut whens = Vec::new();
+        while self.word("WHEN") {
+            let condition = self.expr()?;
+            self.need_word("THEN")?;
+            whens.push((condition, self.expr()?));
+        }
+        if whens.is_empty() {
+            return self.unexpected("WHEN");
+        }
+        let other = if self.word("ELSE") { Some(self.expr()?.into()) } else { None };
+        self.need_word("END")?;
+        self.node(pos, Kind::Case(operand, whens, other))
+    }
+
+    /// The remaining arguments `, 'pattern', 'replacement'` of REGEXP_REPLACE.
+    fn regex(&mut self) -> Res<TextFn> {
+        let mut at = self.pos();
+        let mut literal = |p: &mut Self| -> Res<String> {
+            p.need_sym(",")?;
+            at = p.pos();
+            match p.expr()?.kind {
+                Kind::Literal(Value::Utf8(s)) => Ok(s),
+                _ => unsupported(at, "REGEXP_REPLACE with a pattern or replacement that is no string literal"),
+            }
+        };
+        let (pattern, with) = (literal(self)?, literal(self)?);
+        if matches!(self.tok(), Tok::Sym(",")) {
+            return unsupported(self.pos(), "options of REGEXP_REPLACE");
+        }
+        self.regexes += 1;
+        if self.regexes > MAX_REGEXES {
+            return too_large(at, format!("more than {MAX_REGEXES} regular expressions"));
+        }
+        TextFn::replace(&pattern, &with).or_else(|e| semantic(at, e.to_string()))
+    }
+
     /// After `name(`.
     fn call(&mut self, pos: usize, name: &str) -> Res<Ast> {
-        let func = match name.to_ascii_lowercase().as_str() {
+        let lower = name.to_ascii_lowercase();
+        if let "strlen" | "regexp_replace" = lower.as_str() {
+            let arg = self.expr()?;
+            let f = if lower == "strlen" { TextFn::ByteLength } else { self.regex()? };
+            self.need_sym(")")?;
+            return self.node(pos, Kind::Text(f, arg.into()));
+        }
+        if lower == "extract" {
+            let at = self.pos();
+            let unit = self.ident("a unit of time")?;
+            self.need_word("FROM")?;
+            let x = self.expr()?;
+            self.need_sym(")")?;
+            return match Unit::parse(&unit) {
+                Some(u) if u != Unit::Day => self.node(pos, Kind::Extract(u, x.into())),
+                _ => unsupported(at, format!("EXTRACT of '{}'", clip(&unit))),
+            };
+        }
+        if lower == "date_trunc" {
+            let at = self.pos();
+            let unit = match self.expr()?.kind {
+                Kind::Literal(Value::Utf8(s)) => s,
+                _ => return unsupported(at, "DATE_TRUNC with a unit that is no string literal"),
+            };
+            self.need_sym(",")?;
+            let x = self.expr()?;
+            self.need_sym(")")?;
+            return match Unit::parse(&unit) {
+                Some(u) => self.node(pos, Kind::Trunc(u, x.into())),
+                None => unsupported(at, format!("DATE_TRUNC to '{}'", clip(&unit))),
+            };
+        }
+        let func = match lower.as_str() {
             "avg" => Func::Avg,
             n => match AggFunc::parse(n) {
                 Some(f) => Func::Plain(f),
                 None => return unsupported(pos, format!("function '{}'", clip(name))),
             },
         };
-        let arg = if self.sym("*") {
+        let func = match func {
+            Func::Plain(AggFunc::Count) if self.word("DISTINCT") => Func::CountDistinct,
+            f => f,
+        };
+        let arg = if func != Func::CountDistinct && self.sym("*") {
             if func != Func::Plain(AggFunc::Count) {
                 return syntax(pos, format!("{}(*) is only valid for COUNT", clip(name)));
             }
@@ -612,17 +725,19 @@ impl Parser<'_> {
         self.node(pos, Kind::Aggregate(func, arg))
     }
 
-    fn data_type(&mut self) -> Res<DataType> {
+    fn data_type(&mut self) -> Res<Type> {
         let pos = self.pos();
         let name = self.ident("a type name")?;
         Ok(match name.to_ascii_uppercase().as_str() {
             "DOUBLE" => {
                 self.word("PRECISION");
-                DataType::Float64
+                Type::Float64
             }
-            "BIGINT" => DataType::Int64,
-            "BOOLEAN" => DataType::Bool,
-            "VARCHAR" | "TEXT" => DataType::Utf8,
+            "BIGINT" => Type::Int64,
+            "BOOLEAN" => Type::Bool,
+            "DATE" => Type::Date,
+            "TIMESTAMP" => Type::Timestamp,
+            "VARCHAR" | "TEXT" => Type::Utf8,
             _ => return unsupported(pos, format!("type '{}'", clip(&name))),
         })
     }

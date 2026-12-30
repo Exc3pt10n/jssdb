@@ -33,6 +33,20 @@ fn plans_and_sql_run_on_every_backend() {
 }
 
 #[test]
+fn dates_survive_import_and_are_shown() {
+    let dir = fresh("dates");
+    let file = dir.join("e.csv");
+    std::fs::write(&file, "d:date,t:timestamp?\n2013-07-14,2013-07-14 20:38:47\n2013-07-15,\n").unwrap();
+    let data = dir.join("db");
+    let data = data.to_str().unwrap();
+    jssdb(&["import", "e", file.to_str().unwrap(), "--data", data]).unwrap();
+    let out = jssdb(&["sql", "SELECT d, t, d - DATE '2013-07-01' AS n FROM e ORDER BY d", "--data", data]).unwrap();
+    assert_eq!(out, "d:date\tt:timestamp\tn:i64\n2013-07-14\t2013-07-14 20:38:47\t13\n2013-07-15\tNULL\t14\n");
+    std::fs::write(&file, "d:i64,t:i64?\n1,2\n").unwrap();
+    assert!(jssdb(&["append", "e", file.to_str().unwrap(), "--data", data]).unwrap_err().contains("schema"));
+}
+
+#[test]
 fn a_time_limit_stops_a_query() {
     let dir = fresh("timeout");
     let file = dir.join("t.csv");

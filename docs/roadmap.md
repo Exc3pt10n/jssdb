@@ -22,4 +22,4 @@ database whose manifest or log is damaged.
 
 1. **Joint choice of layout and kernel**, the original question. Compare it with choosing each
    separately on one workload. Reject if the joint choice gains less than its search costs.
-2. **Standard benchmarks.** TPC-H and ClickBench need dates, decimals and more SQL.
+2. **Standard benchmarks.** All ClickBench queries run now, but were not measured. TPC-H needs decimals and more SQL.

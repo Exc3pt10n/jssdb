@@ -7,12 +7,19 @@ use crate::format::{put_string, read_columns, total_size, write_columns};
 use crate::recover::{Recovered, Remains, recover};
 use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log, read_existing};
 use jssdb_storage::Table;
-use jssdb_types::{DataType, Field, Schema};
+use jssdb_types::{DataType, Field, Meaning, Schema};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 
 const MAGIC: &[u8; 8] = b"JSSDBMAN";
-const TYPES: [DataType; 4] = [DataType::Bool, DataType::Int64, DataType::Float64, DataType::Utf8];
+const TYPES: [(DataType, Meaning); 6] = [
+    (DataType::Bool, Meaning::Plain),
+    (DataType::Int64, Meaning::Plain),
+    (DataType::Float64, Meaning::Plain),
+    (DataType::Utf8, Meaning::Plain),
+    (DataType::Int64, Meaning::Date),
+    (DataType::Int64, Meaning::Timestamp),
+];
 
 /// A table file: its id, and everything needed to check and decode it.
 #[derive(Clone)]
@@ -160,7 +167,7 @@ impl Manifest {
             b.extend((t.layouts.len() as u64).to_le_bytes());
             for (f, l) in t.schema.fields.iter().zip(&t.layouts) {
                 put_string(&mut b, &f.name);
-                let ty = TYPES.iter().position(|t| *t == f.ty).expect("all types are listed");
+                let ty = TYPES.iter().position(|t| *t == (f.ty, f.meaning)).expect("all types are listed");
                 b.extend([ty as u8, u8::from(f.nullable)]);
                 l.put(&mut b);
             }
@@ -194,11 +201,11 @@ impl Manifest {
             for _ in 0..b.u64()? {
                 let name = b.string()?;
                 let (ty, nullable) = (b.u8()?, b.u8()?);
-                let Some(ty) = TYPES.get(ty as usize) else { return corrupt("unknown column type") };
+                let Some((ty, meaning)) = TYPES.get(ty as usize) else { return corrupt("unknown column type") };
                 if nullable > 1 {
                     return corrupt("invalid nullable flag");
                 }
-                fields.push(Field::new(name, *ty, nullable == 1));
+                fields.push(Field::new(name, *ty, nullable == 1).meaning(*meaning));
                 layouts.push(Layout::get(&mut b, *ty)?);
             }
             let entry = Entry { id, schema: Schema::new(fields), rows, layouts, blocks };

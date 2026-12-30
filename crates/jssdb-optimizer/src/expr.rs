@@ -7,7 +7,8 @@ pub fn children(e: &Expr) -> Vec<&Expr> {
     match e {
         Expr::Column(_) | Expr::Literal(..) => vec![],
         Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => vec![a, b],
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) => vec![a],
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) => vec![a],
+        Expr::If(c, a, b) => vec![c, a, b],
     }
 }
 
@@ -23,6 +24,8 @@ pub fn map_children(e: &Expr, f: &mut impl FnMut(&Expr) -> Expr) -> Expr {
         Expr::Not(a) => Expr::Not(g(a)),
         Expr::IsNull(a) => Expr::IsNull(g(a)),
         Expr::ToF64(a) => Expr::ToF64(g(a)),
+        Expr::If(c, a, b) => Expr::If(g(c), g(a), g(b)),
+        Expr::Text(f, a) => Expr::Text(f.clone(), g(a)),
     }
 }
 
@@ -116,6 +119,8 @@ pub fn eval(e: &Expr, row: &[Value]) -> Option<Value> {
         }),
         Expr::Not(a) => from3(bool3(&eval(a, row)?).map(|b| !b)),
         Expr::IsNull(a) => Value::Bool(eval(a, row)?.is_null()),
+        Expr::If(c, a, b) => eval(if bool3(&eval(c, row)?) == Some(true) { a } else { b }, row)?,
+        Expr::Text(f, a) => f.apply(&eval(a, row)?),
         Expr::ToF64(a) => match eval(a, row)? {
             Value::Int64(v) => Value::Float64(v as f64),
             _ => Value::Null,
