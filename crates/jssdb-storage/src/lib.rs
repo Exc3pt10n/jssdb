@@ -13,6 +13,8 @@ use jssdb_types::{DataType, Error, Field, Result, Schema, Value, cmp_f64};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 /// Bit `i % 64` of word `i / 64` describes row `i`; unused high bits are zero.
 pub type Bits = Vec<u64>;
@@ -89,6 +91,13 @@ pub struct Column {
     len: usize,
     stats: ColumnStats,
     zones: Zones,
+    identity: Arc<u64>,
+}
+
+/// A number no other column of this process has or will have.
+fn fresh_identity() -> Arc<u64> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    Arc::new(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
 impl Column {
@@ -161,7 +170,8 @@ impl Column {
             ColumnData::Float64(d) => Zones::Float64(zones(d, live, 0, cmp_f64)),
             _ => Zones::None,
         };
-        Column { data, validity, len, stats: ColumnStats { null_count: len - valid, min, max }, zones }
+        let stats = ColumnStats { null_count: len - valid, min, max };
+        Column { data, validity, len, stats, zones, identity: fresh_identity() }
     }
 
     pub fn len(&self) -> usize {
@@ -175,6 +185,11 @@ impl Column {
     }
     pub fn validity(&self) -> Option<&[u64]> {
         self.validity.as_deref()
+    }
+    /// Names this column's immutable contents, for caches of derived data. Only clones
+    /// share it. A `Weak` to it tells when the last of them is gone.
+    pub fn identity(&self) -> &Arc<u64> {
+        &self.identity
     }
     pub fn zones(&self) -> &Zones {
         &self.zones

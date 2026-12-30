@@ -104,6 +104,8 @@ impl Column {
             _ => {}
         }
         self.len += more.len;
+        // Copies cached under the old identity no longer match.
+        self.identity = crate::fresh_identity();
         self.stats.null_count += more.stats.null_count;
         let replace = |old: &mut Option<Value>, new: &Option<Value>, wanted: std::cmp::Ordering| {
             if let Some(n) = new

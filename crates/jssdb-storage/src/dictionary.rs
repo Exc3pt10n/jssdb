@@ -123,6 +123,7 @@ impl Column {
             len: self.len,
             stats: self.stats.clone(),
             zones: self.zones.clone(),
+            identity: crate::fresh_identity(),
         }
     }
 }
@@ -190,7 +191,8 @@ mod tests {
             assert_eq!(coded.data_type(), DataType::Utf8);
             assert_eq!((coded.len(), coded.stats()), (plain.len(), plain.stats()));
             (0..plain.len()).for_each(|r| assert_eq!(plain.get(r), coded.get(r)));
-            assert_eq!(format!("{:?}", coded.dictionary_decode().unwrap()), format!("{plain:?}"));
+            let content = |c: &Column| format!("{:?} {:?} {} {:?} {:?}", c.data, c.validity, c.len, c.stats, c.zones);
+            assert_eq!(content(&coded.dictionary_decode().unwrap()), content(&plain));
             let ColumnData::Dictionary { dictionary: d, .. } = coded.data() else { panic!() };
             assert!(!d.is_empty());
             assert!((1..d.len() as u32).all(|c| d.get(c - 1) < d.get(c)));
