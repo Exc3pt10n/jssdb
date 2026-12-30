@@ -11,7 +11,7 @@ server.shutdown(); // dropping the handle does the same
 
 **There is no authentication or encryption.** `serve` therefore refuses a listener that is
 not bound to a loopback address. Every program and user on the machine can still connect
-and read all tables. The data is read-only.
+and read all tables. The data is read-only, unless [writing is switched on](#writing).
 
 ## Protocol
 
@@ -22,6 +22,7 @@ request   SQL <bytes>\n   or   JQIR <bytes>\n   then exactly that many bytes of 
 success   COLUMNS name:type\tname:type\n     a nullable type ends in '?'
           ROW value\tvalue\n                 once per row
           END <rows> ordered|unordered\n
+          DONE <rows> inserted|deleted|updated\n   instead, if the statement changed a table
 failure   ERROR <code> <message>\n
 ```
 
@@ -31,12 +32,14 @@ text `\N` is `\\N`. A column name may contain `:`, so split at the last one. Flo
 written so that they parse back to the same value, including `NaN`, `inf` and `-0.0`.
 
 A response is either complete or an error: the result is computed before the first
-byte is sent. A response without `END` or `ERROR` was cut off.
+byte is sent. A response without `END`, `DONE` or `ERROR` was cut off.
 
 | Code | Meaning | Connection |
 |---|---|---|
 | `sql`, `plan` | The query is invalid | stays open |
 | `execution` | Overflow, division by zero or an engine limit | stays open |
+| `read-only` | The server does not allow changes, or no longer since a write failed. Nothing was changed | stays open |
+| `storage` | Storing a change failed. [Only a restart](#writing) shows whether it took effect | stays open |
 | `limit` | Too many result rows | stays open |
 | `internal` | The query panicked | stays open |
 | `timeout` | The query ran longer than `query_timeout` | stays open |
@@ -52,6 +55,59 @@ notices. A shorter query is still answered.
 
 After `busy` the server closes at once, so a client that has already sent data may see a
 reset instead of the message.
+
+## Writing
+
+```rust
+let writes = Writes { store, run, changed };         // `run` executes the queries of the changes
+let server = jssdb_server::serve_writes(listener, writes, options, run_queries)?;
+```
+
+`jssdb serve --write --data DIR` also accepts [`INSERT`](sql.md#insert), [`DELETE` and `UPDATE`](sql.md#delete-and-update).
+Without `--write` they are refused with `read-only`. **Every program and every user on the machine can then
+change and delete all rows**, and there is no undo. The server keeps the database directory locked, so
+no other `jssdb` command can use it meanwhile. JQIR only reads.
+
+- **Queries see one version.** A query works on the tables as they were when it arrived, whatever is written while it
+  waits or runs. Neither waits for the other, apart from sharing the processor and the places for queries.
+- **Writes take turns**, in order of arrival. Each sees the result of the one before, so two
+  `UPDATE t SET n = n + 1` add two. One statement is the unit: there are no transactions over several.
+- **`DONE` means durable.** The change is synced to the [log](storage-design.md#database-directory) first, then queries
+  can see it, then the client is told. After a crash each statement is there completely or not at all, and one that was
+  acknowledged is there.
+- **A change is stored at most once.** Finding the rows is a query like any other: it waits for a place, may be
+  [tried](#many-clients-at-once) and repeated, and can be stopped. Storing comes after that, once, and nothing stops it.
+  So `timeout`, `cancelled` and `shutdown` mean that nothing was changed.
+- **If the connection breaks before the answer**, the client cannot know whether the change was stored. Look before
+  repeating it.
+- **If storing fails**, for example on a full disk, the answer is `storage`. It is unknown whether the change will be there
+  after a restart. Until then queries see the state without it, and further writes are refused.
+
+**Many small writes are slow on large tables.** A write copies the table it changes, since running queries may
+still read the old one. So for a moment it exists twice, and old versions stay in memory as long as a query uses them.
+Measured on a cloud machine with 4 cores and one client, median of 20 to 40 statements, with an integer key, another
+integer, a float and an encoded text:
+
+| Statement | 100,000 rows | 10M rows |
+|---|---|---|
+| `INSERT` of 1 row | 0.6 ms | 40 ms |
+| `INSERT` of 1000 rows | 2.2 ms | 42 ms |
+| `DELETE` of 1 row | 1.4 ms | 157 ms |
+| `UPDATE` of 1 row | 1.6 ms | 158 ms |
+
+Beside a client that inserted without a pause into the large table, a grouping of its 10M rows took 47 ms instead of 22.
+
+## Web pages
+
+A page in a browser can send requests to any port of the machine it runs on, also to this one. None of them is executed:
+
+- A request has to begin with `SQL` or `JQIR`, a space and a number. What a browser sends begins with an HTTP method and
+  a path or address, or with the binary start of TLS or TURN, and a page cannot change that.
+- After a wrong beginning the server answers with one `ERROR` line and closes the connection. The rest, which a page can choose
+  freely, is thrown away.
+
+Tests send such requests. It was also tried with Chromium's `fetch`, forms, beacons, web sockets and WebRTC. This
+protects from pages, not from programs, and a proxy that puts HTTP in front of the server would remove the protection.
 
 ## Limits
 
@@ -103,12 +159,15 @@ cannot be stopped.
 
 ## Shutdown
 
-`shutdown` stops accepting, closes connections that are waiting for a request, stops running
+`shutdown` lets a change that is already being stored finish and answers it. It stops accepting, closes connections that are waiting for a request, stops running
 queries, whose clients get `ERROR shutdown`, and returns when all are closed. Answers that are
 already being sent are completed.
 
 ## Known limits
 
+- Nothing makes a [checkpoint](storage-design.md#database-directory) while the server runs, so the log grows with every write.
+  Stop the server now and then and run `jssdb checkpoint --data DIR`.
+- `max_result_rows` does not hold for the rows of a change. The memory limit holds for finding them.
 - A query stops at its next check, see [execution](execution-engine.md#stopping-a-query).
 - While a further request waits to be read, it hides that the client has closed the connection. The
   query then runs on until it ends or reaches the time limit.

@@ -59,7 +59,7 @@ INSERT INTO table [(column, ...)] SELECT ...
 ```
 
 `jssdb sql "INSERT INTO t ..." --data DIR` adds rows to a stored table, all or none, also if the machine crashes: they
-are one [append](storage-design.md) to the log. The server and tables from `--table` can only be read.
+are one [append](storage-design.md) to the log. A server accepts it [if told to](server.md#writing). Tables from `--table` can only be read.
 
 - Columns that are not named become NULL. If one cannot be NULL, that is an error.
 - A value is converted as by `CAST` to the type of its column. What `CAST` refuses, such as f64 to i64 or a decimal with
@@ -82,8 +82,8 @@ UPDATE table [[AS] name] SET column = expr, ... [WHERE condition]
 ```
 
 `jssdb sql "DELETE FROM t WHERE ..." --data DIR` changes a stored table. A statement takes effect completely or not at all,
-also if the machine crashes. **Without `WHERE` it applies to every row**, and nothing can be undone. The server and
-tables from `--table` can only be read.
+also if the machine crashes. **Without `WHERE` it applies to every row**, and nothing can be undone. A server accepts
+it [if told to](server.md#writing). Tables from `--table` can only be read.
 
 - A row is changed if the condition is true for it, not if it is NULL.
 - Expressions see the old values, so `SET a = b, b = a` swaps two columns. A new value is converted as by

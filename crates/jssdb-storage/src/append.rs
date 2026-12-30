@@ -62,8 +62,34 @@ impl Column {
         Some(ColumnData::Dictionary { codes: codes.collect(), dictionary: merged })
     }
 
+    /// A clone that has room to append `more`. A plain clone has none, so appending one row
+    /// would copy everything a second time and reserve twice the memory.
+    pub(crate) fn clone_with_room(&self, more: &Column) -> Column {
+        fn copy<T: Copy>(v: &[T], more: usize) -> Vec<T> {
+            let mut out = Vec::with_capacity(v.len() + more);
+            out.extend_from_slice(v);
+            out
+        }
+        let data = match &self.data {
+            ColumnData::Bool(b) => ColumnData::Bool(b.clone()),
+            ColumnData::Int64(d) => ColumnData::Int64(copy(d, more.len)),
+            ColumnData::Float64(d) => ColumnData::Float64(copy(d, more.len)),
+            ColumnData::Utf8 { offsets, bytes } => {
+                let text: usize = (0..more.len).filter_map(|r| more.text(r)).map(str::len).sum();
+                let mut copied = String::with_capacity(bytes.len() + text);
+                copied.push_str(bytes);
+                ColumnData::Utf8 { offsets: copy(offsets, more.len), bytes: copied }
+            }
+            ColumnData::Dictionary { codes, dictionary } => {
+                ColumnData::Dictionary { codes: copy(codes, more.len), dictionary: dictionary.clone() }
+            }
+        };
+        let (validity, stats, zones) = (self.validity.clone(), self.stats.clone(), self.zones.clone());
+        Column { data, validity, len: self.len, stats, zones, identity: self.identity.clone() }
+    }
+
     /// Append a column of the same type.
-    fn append(&mut self, more: &Column) {
+    pub(crate) fn append(&mut self, more: &Column) {
         if let Some(data) = self.widen_dictionary(more) {
             self.data = data;
         }
@@ -155,6 +181,7 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Database;
     use jssdb_types::{DataType, Field};
 
     fn next(seed: &mut u64) -> usize {
@@ -299,8 +326,18 @@ mod tests {
                 }
                 let more: Vec<_> = (0..next(s) % 40).map(|_| row(s, words)).collect();
                 t.append_rows(&more).unwrap();
-                rows.extend(more);
+                rows.extend(more.iter().cloned());
                 check(&t, &rows);
+                // Both at once, in place and beside a snapshot, which stays as it is.
+                let more = Table::from_rows(fields(), &more).unwrap();
+                for shared in [false, true] {
+                    let mut db = Database::default();
+                    db.insert("t", old.clone());
+                    let snapshot = shared.then(|| db.clone());
+                    db.replace_rows("t", &gone, &more).unwrap();
+                    check(db.table("t").unwrap(), &rows);
+                    snapshot.iter().for_each(|d| check(d.table("t").unwrap(), &before));
+                }
             }
         }
     }

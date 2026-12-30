@@ -7,6 +7,7 @@
 - `DELETE` and `UPDATE` change one table each and cannot look at others. Each statement
   [rewrites the table in memory](storage-design.md#removing-rows), about 0.1 s for 10M rows of four columns, and logs updated
   rows with all their columns. They suit occasional corrections, not many small changes.
+- In the server every write copies the table it changes, also an `INSERT` of one row: [40 ms](server.md#writing) for 10M rows.
 - `INSERT` holds all new rows in memory as single values before it stores them. For much data, `append` with a CSV file
   is the better way.
 
@@ -55,7 +56,8 @@
 **Security**
 - While mapping a new block, a library below the JIT briefly has it empty, writable and
   executable; see [jit.md](jit.md).
-- The server listens on 127.0.0.1 only and has no authentication or encryption.
+- The server listens on 127.0.0.1 only and has no authentication or encryption. With `--write`, every program and
+  user on the machine can change the tables.
 - The parsers are fuzzed by mutation in the test suite, not by a coverage-guided fuzzer.
 
 **Evidence**

@@ -360,6 +360,111 @@ fn the_server_answers_and_stops() {
     assert!(child.wait().unwrap().success());
 }
 
+/// A server for this directory, and its address.
+fn serve_writes(data: &str, options: &[&str]) -> (std::process::Child, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jssdb"))
+        .args(["serve", "--write", "--data", data]).args(options)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let addr = line.split([' ', ';']).nth(2).expect("the server did not start").to_string();
+    (child, addr)
+}
+
+/// The last line of the answer; `None` once the server is gone.
+fn ask(c: &mut BufReader<std::net::TcpStream>, sql: &str) -> Option<String> {
+    write!(c.get_mut(), "SQL {}\n{sql}", sql.len()).ok()?;
+    loop {
+        let mut line = String::new();
+        if c.read_line(&mut line).ok()? == 0 || !line.ends_with('\n') {
+            return None;
+        }
+        if ["END ", "DONE ", "ERROR "].iter().any(|s| line.starts_with(s)) {
+            return Some(line.trim_end().into());
+        }
+    }
+}
+
+#[test]
+fn the_server_changes_stored_tables_only_if_told_to() {
+    let dir = fresh("serve-write");
+    let csv = dir.join("t.csv");
+    std::fs::write(&csv, "k:i64,s:utf8?\n1,x\n2,y\n").unwrap();
+    let data = dir.join("db");
+    let [csv, data] = [&csv, &data].map(|p| p.to_str().unwrap());
+    let on = |args: &[&str]| jssdb(&[args, &["--data", data]].concat());
+    on(&["import", "t", csv]).unwrap();
+    assert!(jssdb(&["serve", "--write", "--table", ORDERS]).unwrap_err().contains("--write needs --data"));
+    // Enough changes to refresh what the automatic choice knows about the table.
+    for backend in ["vectorized", "auto"] {
+        let (mut child, addr) = serve_writes(data, &["--backend", backend]);
+        let mut c = BufReader::new(std::net::TcpStream::connect(&addr).unwrap());
+        for k in 10..30 {
+            let mut ask = |sql: &str| ask(&mut c, sql).unwrap();
+            assert_eq!(ask(&format!("INSERT INTO t VALUES ({k}, 'new')")), "DONE 1 inserted");
+            assert_eq!(ask("SELECT s, count(*) AS n FROM t GROUP BY s"), "END 3 unordered");
+            assert_eq!(ask("UPDATE t SET s = 'z' WHERE k >= 10"), "DONE 1 updated");
+            assert_eq!(ask("DELETE FROM t WHERE k >= 10"), "DONE 1 deleted");
+        }
+        assert_eq!(ask(&mut c, "INSERT INTO t SELECT k + 2, s FROM t WHERE k < 3").unwrap(), "DONE 2 inserted");
+        // Nobody else can change the tables meanwhile.
+        assert!(on(&["sql", "DELETE FROM t"]).unwrap_err().contains("open elsewhere"));
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(on(&["sql", "DELETE FROM t WHERE k = 4"]).unwrap(), "t: 1 rows deleted\n");
+        assert_eq!(on(&["sql", "DELETE FROM t WHERE k = 3"]).unwrap(), "t: 1 rows deleted\n");
+    }
+    assert_eq!(on(&["sql", "SELECT * FROM t ORDER BY k"]).unwrap(), "k:i64\ts:utf8\n1\tx\n2\ty\n");
+}
+
+#[test]
+fn a_killed_server_has_stored_what_it_acknowledged_and_no_half_statement() {
+    const CLIENTS: usize = 4;
+    let dir = fresh("serve-kill");
+    let csv = dir.join("t.csv");
+    std::fs::write(&csv, "client:i64,n:i64\n").unwrap();
+    let data = dir.join("db");
+    let [csv, data] = [&csv, &data].map(|p| p.to_str().unwrap());
+    jssdb(&["import", "t", csv, "--data", data]).unwrap();
+    for round in 1..=5u64 {
+        let (mut child, addr) = serve_writes(data, &[]);
+        let acknowledged: Vec<usize> = std::thread::scope(|s| {
+            let clients: Vec<_> = (0..CLIENTS).map(|i| {
+                let addr = &addr;
+                s.spawn(move || {
+                    let mut c = BufReader::new(std::net::TcpStream::connect(addr).unwrap());
+                    if ask(&mut c, &format!("DELETE FROM t WHERE client = {i}")).is_none() {
+                        return 0;
+                    }
+                    // Statement n adds three rows with that number.
+                    for n in 1.. {
+                        let rows: Vec<_> = (0..3).map(|_| format!("({i}, {n})")).collect();
+                        match ask(&mut c, &format!("INSERT INTO t VALUES {}", rows.join(", "))) {
+                            Some(a) => assert_eq!(a, "DONE 3 inserted"),
+                            None => return n - 1,
+                        }
+                    }
+                    unreachable!()
+                })
+            }).collect();
+            std::thread::sleep(std::time::Duration::from_millis(100 + 37 * round));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            clients.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        assert!(acknowledged.iter().sum::<usize>() > 0, "killed before anything was written");
+        let sql = "SELECT client, count(*) AS n, count(DISTINCT n) AS statements, max(n) AS last FROM t GROUP BY client ORDER BY client";
+        let found = jssdb(&["sql", sql, "--data", data]).unwrap();
+        for (i, told) in acknowledged.into_iter().enumerate().filter(|(_, told)| *told > 0) {
+            let line = found.lines().find(|l| l.starts_with(&format!("{i}\t"))).expect("rows are lost");
+            let n: Vec<usize> = line.split('\t').map(|x| x.parse().unwrap()).collect();
+            // The last statement may have been stored without an answer.
+            assert!(n[3] == told || n[3] == told + 1, "{told} acknowledged, {line}");
+            assert_eq!((n[1], n[2]), (3 * n[3], n[3]), "{line}");
+        }
+    }
+}
+
 #[test]
 fn a_calibration_from_elsewhere_is_not_used() {
     let file = fresh("calibration").join("c.txt");

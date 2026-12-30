@@ -591,6 +591,7 @@ version = "0.1.0"
 dependencies = [
  "jssdb-execution",
  "jssdb-jqir",
+ "jssdb-persist",
  "jssdb-sql",
  "jssdb-storage",
  "jssdb-types",

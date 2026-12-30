@@ -1,5 +1,5 @@
 //! Request: `SQL <bytes>\n` or `JQIR <bytes>\n`, then that many bytes.
-//! Response: `COLUMNS`, `ROW`* and `END` lines, or one `ERROR` line. Values are
+//! Response: `COLUMNS`, `ROW`* and `END` lines, or one `DONE` or `ERROR` line. Values are
 //! escaped, so data never contains a raw tab or line break.
 
 use jssdb_execution::QueryResult;
@@ -27,6 +27,10 @@ const MAX_ERROR_CHARS: usize = 1000;
 
 type Request = Result<(Language, Vec<u8>), Failure>;
 
+/// Nothing that a browser sends for a web page is a request: its first line starts with a method, and
+/// what follows the space is never a number. The connection must be closed then, since
+/// the rest of the input may be chosen by the page.
+///
 /// `Ok(None)` at a clean end of input. An inner error means that the framing is lost.
 pub fn read_request(input: &mut impl Read, max_bytes: usize) -> io::Result<Option<Request>> {
     let mut header = Vec::new();
@@ -97,6 +101,11 @@ pub fn write_error(out: &mut impl Write, code: &str, message: &str) -> io::Resul
     write_escaped(&mut line, &message[..end])?;
     line.push(b'\n');
     out.write_all(&line)
+}
+
+/// The answer to a statement that changed a table.
+pub fn write_done(out: &mut impl Write, rows: usize, done: &str) -> io::Result<()> {
+    writeln!(out, "DONE {rows} {done}")
 }
 
 pub fn write_result(out: &mut impl Write, r: &QueryResult) -> io::Result<()> {

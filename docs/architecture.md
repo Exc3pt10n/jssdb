@@ -23,7 +23,7 @@ JQIR text/binary -> validate -> ValidatedPlan -> engine: rewrite, estimate, choo
 | `jssdb-jit` | Fused machine code through Cranelift, kernel cache |
 | `jssdb-gpu` | Vulkan compute through `wgpu`, cache of columns on the device |
 | `jssdb-engine` | Chooses a backend, runs the plan, learns |
-| `jssdb-server` | Line-based queries over a loopback connection |
+| `jssdb-server` | Line-based queries, and writes if allowed, over a loopback connection |
 | `jssdb-hardware` | CPU, cache and GPU detection |
 | `jssdb-cli`, `jssdb-bench` | The `jssdb` command; the benchmark harness |
 

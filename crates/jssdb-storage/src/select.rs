@@ -80,6 +80,15 @@ impl Column {
     }
 }
 
+/// The rows that are left without `removed`, and how many.
+fn others(removed: &[Range<usize>], rows: usize) -> (Vec<Range<usize>>, usize) {
+    let starts = std::iter::once(0).chain(removed.iter().map(|r| r.end));
+    let ends = removed.iter().map(|r| r.start).chain([rows]);
+    let kept: Vec<_> = starts.zip(ends).filter(|(a, b)| a < b).map(|(a, b)| a..b).collect();
+    let n = kept.iter().map(Range::len).sum();
+    (kept, n)
+}
+
 /// Fails unless the ranges are ascending, not empty, do not overlap and end by `rows`.
 fn check_ranges(ranges: &[Range<usize>], rows: usize) -> Result<()> {
     let ordered = ranges.windows(2).all(|w| w[0].end <= w[1].start);
@@ -111,14 +120,29 @@ impl Table {
         if removed.is_empty() {
             return Ok(());
         }
-        let starts = std::iter::once(0).chain(removed.iter().map(|r| r.end));
-        let ends = removed.iter().map(|r| r.start).chain([self.rows]);
-        let kept: Vec<_> = starts.zip(ends).filter(|(a, b)| a < b).map(|(a, b)| a..b).collect();
-        let rows = kept.iter().map(Range::len).sum();
-        let threads = if self.rows < ZONE_ROWS { 1 } else { parallel::available().min(self.columns.len()) };
+        let (kept, rows) = others(removed, self.rows);
+        let threads = self.copy_threads();
         // Each column replaces its old form at once, so that few exist twice.
         parallel::map(self.columns.iter_mut(), threads, |c| *c = c.select(&kept, rows));
         self.rows = rows;
         Ok(())
+    }
+
+    fn copy_threads(&self) -> usize {
+        if self.rows < ZONE_ROWS { 1 } else { parallel::available().min(self.columns.len()) }
+    }
+
+    /// What `remove` and then `append` would make of a clone, copying each column only once.
+    /// The caller has checked both.
+    pub(crate) fn replaced(&self, removed: &[Range<usize>], added: &Table) -> Table {
+        let (kept, rows) = others(removed, self.rows);
+        let columns = parallel::map(self.columns.iter().zip(&added.columns), self.copy_threads(), |(old, more)| {
+            let mut c = if removed.is_empty() { old.clone_with_room(more) } else { old.select(&kept, rows) };
+            if !more.is_empty() {
+                c.append(more);
+            }
+            c
+        });
+        Table { schema: self.schema.clone(), columns, rows: rows + added.rows }
     }
 }
