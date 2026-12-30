@@ -17,6 +17,8 @@ jssdb-persist.workspace = true
 saphyr-parser = "0.5"
 calamine = "0.41"
 jiff = "1.1"
+argon2 = "0.6"
+getrandom = "0.4"
 
 [dev-dependencies]
 rust_xlsxwriter = "0.107"

@@ -21,6 +21,13 @@ nav a:hover { background: var(--boden); }
 nav a[aria-current] { background: var(--auswahl); font-weight: 600; }
 #laden { margin: 26px 8px 0; }
 #lauf { margin: 10px 8px 0; font-size: 13px; color: var(--leise); white-space: pre-line; }
+#konto { margin: 22px 8px 0; display: grid; gap: 6px; justify-items: start; }
+#konto p { margin: 0; overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
+body.anmeldung nav { display: none; }
+form.karte { display: grid; gap: 12px; max-width: 320px; }
+form.karte label { display: grid; gap: 4px; }
+form.karte input { font: inherit; padding: 7px 10px; border: 1px solid var(--linie); border-radius: 6px; background: var(--flaeche); color: inherit; }
 main { flex: 1; min-width: 0; padding: 24px 28px; }
 main h2 { font-size: 21px; margin: 0; overflow-wrap: anywhere; }
 #hinweis { margin: 4px 0 12px; color: var(--leise); }

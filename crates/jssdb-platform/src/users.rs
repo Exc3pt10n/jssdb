@@ -1,0 +1,313 @@
+//! Who may sign in: names, hashed passwords and roles in a file that never belongs into Git,
+//! and the sessions of those who did.
+
+use crate::model::is_name;
+use crate::yaml::{self, Value};
+use argon2::Argon2;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+pub const MIN_PASSWORD: usize = 12;
+/// Hashing takes longer the longer the password is.
+const MAX_PASSWORD: usize = 200;
+const SESSION: Duration = Duration::from_secs(12 * 60 * 60);
+const MAX_SESSIONS: usize = 1000;
+/// Wrong passwords for one name before it has to wait.
+const FREE_TRIES: u32 = 5;
+const MAX_WAIT: Duration = Duration::from_secs(60);
+/// After this time without a try, wrong passwords are forgotten.
+const FORGET: Duration = Duration::from_secs(15 * 60);
+const MAX_NAMES: usize = 10_000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct User {
+    /// As Argon2 writes it, with its parameters and salt.
+    pub hash: String,
+    pub roles: Vec<String>,
+}
+
+/// The users of a project. Without the file nobody has to sign in.
+#[derive(Clone, Debug)]
+pub struct Users {
+    dir: PathBuf,
+}
+
+/// How somebody is called who signs in: like a person or an address, in lower case.
+pub fn user_name(text: &str) -> Option<String> {
+    let name = text.trim().to_lowercase();
+    let fits = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '@');
+    (!name.is_empty() && name.chars().count() <= 60 && name.chars().all(fits)).then_some(name)
+}
+
+impl Users {
+    pub fn of(project: &Path) -> Users {
+        Users { dir: project.join("zugang") }
+    }
+
+    fn file(&self) -> PathBuf {
+        self.dir.join("nutzer.yaml")
+    }
+
+    /// Everybody, or `None` if there is no file. One that cannot be understood is an error, so
+    /// that nobody gets in by breaking it.
+    pub fn read(&self) -> Result<Option<BTreeMap<String, User>>, String> {
+        let failed = |m: String| format!("{}: {m}", self.file().display());
+        let text = match fs::read_to_string(self.file()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            text => text.map_err(|e| failed(e.to_string()))?,
+        };
+        let node = yaml::parse(&text).map_err(|(line, m)| failed(format!("Zeile {line}: {m}")))?;
+        let Value::Map(entries) = node.value else { return Err(failed("keine Liste von Nutzern".into())) };
+        let mut users = BTreeMap::new();
+        for (key, node) in entries {
+            if key == "nutzer" {
+                let Value::Map(all) = node.value else { return Err(failed("keine Liste von Nutzern".into())) };
+                for (name, node) in all {
+                    let user = user(node.value).ok_or_else(|| failed(format!("die Angaben zu '{name}' sind unvollständig")))?;
+                    users.insert(name, user);
+                }
+            }
+        }
+        Ok(Some(users))
+    }
+
+    /// Change the users, one change after the other also between programs.
+    pub fn change<T>(&self, f: impl FnOnce(&mut BTreeMap<String, User>) -> Result<T, String>) -> Result<T, String> {
+        let failed = |e: io::Error| format!("{}: {e}", self.dir.display());
+        if !self.dir.is_dir() {
+            create_private_dir(&self.dir).map_err(failed)?;
+        }
+        // Hashed passwords do not belong into Git, whatever the project ignores.
+        let ignore = self.dir.join(".gitignore");
+        if !ignore.exists() {
+            fs::write(&ignore, "*\n").map_err(failed)?;
+        }
+        let lock = File::create(self.dir.join("sperre")).map_err(failed)?;
+        lock.lock().map_err(failed)?;
+        let mut users = self.read()?.unwrap_or_default();
+        let done = f(&mut users)?;
+        let mut text = String::from("# Geschrieben von 'jssdb app nutzer'. Gehört nicht in Git.\nnutzer: {\n");
+        for (name, u) in &users {
+            text.push_str(&format!("  \"{name}\": {{passwort: \"{}\", rollen: [{}]}},\n", u.hash, u.roles.join(", ")));
+        }
+        text.push_str("}\n");
+        // The new file takes the place of the old one in one step.
+        let new = self.dir.join("nutzer.neu");
+        let mut file = create_private(&new).map_err(failed)?;
+        file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)?;
+        drop(file);
+        fs::rename(&new, self.file()).map_err(failed)?;
+        Ok(done)
+    }
+}
+
+fn user(v: Value) -> Option<User> {
+    let Value::Map(entries) = v else { return None };
+    let (mut hash, mut roles) = (None, None);
+    for (key, node) in entries {
+        match (key.as_str(), node.value) {
+            ("passwort", Value::Text(t)) => hash = Some(t),
+            ("rollen", Value::List(items)) => {
+                let name = |n: yaml::Node| match n.value {
+                    Value::Text(t) if is_name(&t) => Some(t),
+                    _ => None,
+                };
+                roles = Some(items.into_iter().map(name).collect::<Option<Vec<_>>>()?);
+            }
+            _ => return None,
+        }
+    }
+    Some(User { hash: hash?, roles: roles? })
+}
+
+#[cfg(unix)]
+fn create_private(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = fs::remove_file(path);
+    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+/// Elsewhere the folder of the project decides who can read it.
+#[cfg(not(unix))]
+fn create_private(path: &Path) -> io::Result<File> {
+    File::create(path)
+}
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir(path)
+}
+
+fn random<const N: usize>() -> Result<[u8; N], String> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|e| format!("keine Zufallszahlen: {e}"))?;
+    Ok(bytes)
+}
+
+/// A password nobody can guess, without characters that look alike.
+pub fn new_password() -> Result<String, String> {
+    const LETTERS: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+    let letters: Vec<char> = random::<20>()?.iter().map(|b| char::from(LETTERS[usize::from(b % 32)])).collect();
+    Ok(letters.chunks(5).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-"))
+}
+
+pub fn hash(password: &str) -> Result<String, String> {
+    if password.chars().count() < MIN_PASSWORD {
+        return Err(format!("das Passwort braucht mindestens {MIN_PASSWORD} Zeichen"));
+    }
+    if password.len() > MAX_PASSWORD {
+        return Err("das Passwort ist zu lang".into());
+    }
+    let hash = Argon2::default().hash_password(password.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(hash.to_string())
+}
+
+fn is_right(password: &str, hash: &str) -> bool {
+    password.len() <= MAX_PASSWORD
+        && PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
+}
+
+struct Session {
+    user: String,
+    /// The hash at the time of signing in. A new password ends all older sessions.
+    hash: String,
+    since: Instant,
+}
+
+struct Tries {
+    wrong: u32,
+    last: Instant,
+}
+
+/// Everybody who is signed in. Ends with the program.
+pub struct Sessions {
+    open: Mutex<HashMap<String, Session>>,
+    /// Held while a password is checked, so that many at once cannot take all memory.
+    tries: Mutex<HashMap<String, Tries>>,
+    /// Checked for unknown names, which then take as long as known ones.
+    nobody: String,
+}
+
+const WRONG: &str = "Name oder Passwort stimmt nicht";
+
+impl Sessions {
+    pub fn new() -> Result<Sessions, String> {
+        let nobody = hash(&new_password()?)?;
+        Ok(Sessions { open: Mutex::default(), tries: Mutex::default(), nobody })
+    }
+
+    fn open(&self) -> MutexGuard<'_, HashMap<String, Session>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the password is right. The same answer for a wrong name and a wrong password.
+    fn verify(&self, users: &BTreeMap<String, User>, name: &str, password: &str) -> Result<(), String> {
+        let mut tries = self.tries.lock().unwrap_or_else(PoisonError::into_inner);
+        tries.retain(|_, t| t.last.elapsed() < FORGET);
+        if let Some(t) = tries.get(name) {
+            let wait = Duration::from_secs(1 << t.wrong.saturating_sub(FREE_TRIES).min(6)).min(MAX_WAIT);
+            if t.wrong >= FREE_TRIES && t.last.elapsed() < wait {
+                return Err(format!("zu viele falsche Versuche. Warte {} Sekunden", wait.as_secs()));
+            }
+        } else if tries.len() >= MAX_NAMES {
+            return Err("zu viele falsche Versuche. Warte einige Minuten".into());
+        }
+        let user = users.get(name);
+        let right = is_right(password, user.map_or(&self.nobody, |u| &u.hash));
+        if right && user.is_some() {
+            tries.remove(name);
+            return Ok(());
+        }
+        let t = tries.entry(name.into()).or_insert(Tries { wrong: 0, last: Instant::now() });
+        *t = Tries { wrong: t.wrong.saturating_add(1), last: Instant::now() };
+        Err(WRONG.into())
+    }
+
+    /// Sign in. Returns the secret that the browser sends along from then on.
+    pub fn enter(&self, users: &BTreeMap<String, User>, name: &str, password: &str) -> Result<String, String> {
+        let name = user_name(name).ok_or(WRONG)?;
+        self.verify(users, &name, password)?;
+        let user = users.get(&name).ok_or(WRONG)?;
+        let token: String = random::<32>()?.iter().map(|b| format!("{b:02x}")).collect();
+        let mut open = self.open();
+        open.retain(|_, s| s.since.elapsed() < SESSION);
+        if open.len() >= MAX_SESSIONS {
+            return Err("zu viele Anmeldungen. Versuche es später noch einmal".into());
+        }
+        open.insert(token.clone(), Session { user: name, hash: user.hash.clone(), since: Instant::now() });
+        Ok(token)
+    }
+
+    /// Whose session it is, if they may still sign in.
+    pub fn who(&self, users: &BTreeMap<String, User>, token: &str) -> Option<(String, User)> {
+        let open = self.open();
+        let s = open.get(token).filter(|s| s.since.elapsed() < SESSION)?;
+        let user = users.get(&s.user).filter(|u| u.hash == s.hash)?;
+        Some((s.user.clone(), user.clone()))
+    }
+
+    pub fn leave(&self, token: &str) {
+        self.open().remove(token);
+    }
+
+    /// Give somebody another password. Only this session of theirs goes on.
+    pub fn change_password(&self, all: &Users, token: &str, name: &str, old: &str, new: &str) -> Result<(), String> {
+        let users = all.read()?.unwrap_or_default();
+        self.verify(&users, name, old).map_err(|e| if e == WRONG { "das alte Passwort stimmt nicht".into() } else { e })?;
+        let (before, new) = (users.get(name).map(|u| u.hash.clone()), hash(new)?);
+        all.change(|users| {
+            let user = users.get_mut(name).filter(|u| Some(&u.hash) == before.as_ref()).ok_or("das Passwort wurde inzwischen geändert")?;
+            user.hash.clone_from(&new);
+            Ok(())
+        })?;
+        let mut open = self.open();
+        open.retain(|t, s| s.user != name || t == token);
+        if let Some(s) = open.get_mut(token) {
+            s.hash = new;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrong_passwords_have_to_wait() {
+        let s = Sessions::new().unwrap();
+        let users = BTreeMap::from([("anna".to_string(), User { hash: hash("ein gutes Passwort").unwrap(), roles: vec![] })]);
+        for name in ["anna", "niemand"] {
+            for _ in 0..FREE_TRIES {
+                assert_eq!(s.enter(&users, name, "falsch"), Err(WRONG.into()));
+            }
+            assert!(s.enter(&users, name, "ein gutes Passwort").unwrap_err().starts_with("zu viele"));
+        }
+        assert_eq!(s.enter(&users, "a b", "x"), Err(WRONG.into()));
+        let s = Sessions::new().unwrap();
+        let token = s.enter(&users, " Anna", "ein gutes Passwort").unwrap();
+        assert_eq!(s.who(&users, &token).unwrap().0, "anna");
+        assert!(s.who(&users, "").is_none() && s.who(&BTreeMap::new(), &token).is_none());
+        s.leave(&token);
+        assert!(s.who(&users, &token).is_none());
+    }
+
+    #[test]
+    fn names_and_passwords() {
+        assert_eq!(user_name(" Jörg.M@firma.de "), Some("jörg.m@firma.de".into()));
+        for n in ["", "a b", "a\"b", "a\nb", "a/b", &"x".repeat(61)] {
+            assert_eq!(user_name(n), None, "{n:?}");
+        }
+        let p = new_password().unwrap();
+        assert!(p.len() == 23 && p != new_password().unwrap() && is_right(&p, &hash(&p).unwrap()));
+        assert!(hash("zu kurz").is_err() && hash(&"x".repeat(201)).is_err());
+    }
+}

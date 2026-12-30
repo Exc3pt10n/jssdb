@@ -1,8 +1,9 @@
 //! Checks what the files of a project say about each other, without any data.
 
+use crate::access::EVERYTHING;
 use crate::build::{ERRORS, STATE, journal_schema, table_schema};
 use crate::database::{check_insert, describe, ident, query};
-use crate::model::{Journal, Kind, Problem, Project, Rule, Table, Trait, Type, hint};
+use crate::model::{Journal, Kind, Problem, Project, Role, Rule, Selection, Table, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::Value;
@@ -94,6 +95,50 @@ impl Project {
             out.push((name, reads));
         }
         Ok(out)
+    }
+}
+
+/// What `Stammdaten` say about the values of some `Merkmale` on a day.
+pub struct Attributes {
+    traits: Vec<jssdb_types::Field>,
+    masters: Vec<Lookup>,
+}
+
+/// Rows of one table by the value of its `Merkmal`, as `Field::show` writes it.
+struct Lookup {
+    of: String,
+    key: jssdb_types::Field,
+    names: Vec<String>,
+    rows: HashMap<String, Vec<Value>>,
+}
+
+impl Attributes {
+    pub fn read(p: &Project, traits: &[&str], day: i64, db: &Database) -> Result<Attributes, String> {
+        let columns = Columns { traits: traits.iter().map(|t| t.to_string()).collect(), measures: Vec::new() };
+        let mut masters = Vec::new();
+        for m in p.master_data(&columns) {
+            let mut r = query(&format!("SELECT * FROM {} AS stamm", master_sql(m.table, &m.of, m.since, &m.attributes, day)), db)?;
+            let key = r.schema.fields.remove(0);
+            let rows = r.rows.into_iter().map(|mut row| (key.show(&row.remove(0)), row)).collect();
+            masters.push(Lookup { of: m.of, key, names: m.attributes, rows });
+        }
+        let field = |t: &&str| p.traits.get(*t).map(|m| m.ty.field(t, true)).ok_or(format!("das Merkmal '{t}' gibt es nicht"));
+        Ok(Attributes { traits: traits.iter().map(field).collect::<Result<_, _>>()?, masters })
+    }
+
+    /// All that is known about these values of the `Merkmale`, themselves included. Never NULL.
+    pub fn of(&self, key: &[Value]) -> HashMap<&str, Value> {
+        let mut known: HashMap<&str, Value> = self.traits.iter().map(|f| f.name.as_str()).zip(key.iter().cloned()).collect();
+        known.retain(|_, v| *v != Value::Null);
+        for m in &self.masters {
+            let row = known.get(m.of.as_str()).and_then(|v| m.rows.get(&m.key.show(v)));
+            for (name, v) in m.names.iter().zip(row.into_iter().flatten()) {
+                if *v != Value::Null {
+                    known.insert(name, v.clone());
+                }
+            }
+        }
+        known
     }
 }
 
@@ -227,8 +272,69 @@ impl Checker<'_> {
         }
     }
 
+    fn role(&mut self, name: &str, r: &Role) {
+        let p = self.p;
+        let file = format!("rollen/{name}.yaml");
+        if name == EVERYTHING {
+            self.problem(&file, r.line, format!("die Rolle '{EVERYTHING}' gibt es immer, und sie darf alles"));
+        }
+        for (t, values) in &r.values {
+            let line = values.first().map_or(r.line, |v| v.1);
+            let Some(known) = p.traits.get(t) else {
+                let hint = hint(t, p.traits.keys().map(String::as_str));
+                self.problem(&file, line, format!("das Merkmal '{t}' gibt es nicht{hint}"));
+                continue;
+            };
+            for (v, line) in values {
+                if crate::access::value(v, known.ty).is_none() {
+                    self.problem(&file, *line, format!("'{v}' ist kein Wert vom Typ {} für '{t}'", known.ty.name()));
+                }
+            }
+        }
+        let (reports, plannings): (Vec<_>, Vec<_>) = (p.reports.keys().collect(), p.plannings.keys().collect());
+        for (what, selection, all) in [("den Bericht", &r.reports, reports), ("die Planung", &r.plannings, plannings)] {
+            let names: Vec<(&String, usize)> = match selection {
+                Selection::All(line) => all.iter().map(|n| (*n, *line)).collect(),
+                Selection::These(names) => names.iter().map(|(n, l)| (n, *l)).collect(),
+            };
+            for (n, line) in names {
+                if !all.contains(&n) {
+                    let hint = hint(n, all.iter().map(|n| n.as_str()));
+                    self.problem(&file, line, format!("{what} '{n}' gibt es nicht{hint}"));
+                    continue;
+                }
+                for (t, _) in &r.values {
+                    // Without the Merkmal nobody can tell which rows are allowed.
+                    let limited = match (p.reports.get(n), p.plannings.get(n)) {
+                        (Some(report), _) if what == "den Bericht" => p.view_columns(&report.view.0).traits.contains(t),
+                        (_, Some(plan)) => {
+                            let traits: Vec<_> = plan.traits.iter().map(|(t, _)| t.clone()).collect();
+                            let known = Columns { traits, measures: Vec::new() };
+                            known.traits.contains(t) || !p.stored_columns(&plan.view.0).traits.contains(t)
+                                && p.master_data(&known).iter().any(|m| m.attributes.contains(t))
+                        }
+                        _ => false,
+                    };
+                    if !limited {
+                        self.problem(&file, line, format!(
+                            "'werte' beschränkt '{t}', aber {what} '{n}' kennt dieses Merkmal nicht. Damit wäre offen, was zu sehen ist"));
+                    }
+                }
+            }
+        }
+    }
+
     fn others(&mut self) {
         let p = self.p;
+        for (name, r) in &p.roles {
+            self.role(name, r);
+        }
+        let named_all = [("berichte", p.reports.get(Selection::ALL).map(|r| r.line)), ("planungen", p.plannings.get(Selection::ALL).map(|r| r.line))];
+        for (folder, line) in named_all {
+            if let Some(line) = line {
+                self.problem(format!("{folder}/{0}.yaml", Selection::ALL), line, format!("'{}' bedeutet in Rollen alles und kann kein Name sein", Selection::ALL));
+            }
+        }
         if let Err(names) = p.order() {
             for n in &names {
                 self.problem(&p.tables[n].sql.0, 1, format!("diese Tabellen lesen sich im Kreis: {}", names.join(", ")));

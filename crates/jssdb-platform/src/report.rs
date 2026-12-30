@@ -1,5 +1,6 @@
 //! Runs a report: rows and columns of `Merkmale`, with sums of `Kennzahlen`.
 
+use crate::access::Reach;
 use crate::check::{texts, view_sql};
 use crate::database::{ident, query};
 use crate::model::Project;
@@ -34,7 +35,8 @@ pub fn today() -> i64 {
 /// More would fit neither a screen nor a reader.
 const MAX_ACROSS: usize = 500;
 
-pub fn report(p: &Project, name: &str, db: &Database) -> Result<Pivot, String> {
+/// Only the rows within `reach` are read, so that no sum contains more.
+pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<Pivot, String> {
     let r = p.reports.get(name).ok_or_else(|| {
         let names: Vec<_> = p.reports.keys().map(String::as_str).collect();
         format!("den Bericht '{name}' gibt es nicht. Vorhanden sind: {}", names.join(", "))
@@ -45,7 +47,9 @@ pub fn report(p: &Project, name: &str, db: &Database) -> Result<Pivot, String> {
     let (select, by) = (select.join(", "), traits.join(", "));
     let day = r.day.unwrap_or_else(today);
     let needed: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| t.as_str()).collect();
-    let sql = format!("SELECT {select} FROM {} AS sicht GROUP BY {by} ORDER BY {by}", view_sql(p, &r.view.0, &needed, day));
+    let read: Vec<_> = needed.iter().copied().chain(reach.traits()).collect();
+    let within = if *reach == Reach::All { String::new() } else { format!(" WHERE {}", reach.condition(p)) };
+    let sql = format!("SELECT {select} FROM {} AS sicht{within} GROUP BY {by} ORDER BY {by}", view_sql(p, &r.view.0, &read, day));
     let result = query(&sql, db)?;
 
     let (rows, all) = (r.rows.len(), traits.len());
