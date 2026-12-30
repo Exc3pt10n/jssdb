@@ -2,7 +2,7 @@
 
 `jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
 
-State: on one computer, from CSV, Excel and Parquet files to reports and planning forms. It can serve other computers, encrypted and with users and rights. Shipping an application to a server is missing.
+State: on one computer, from CSV, Excel and Parquet files to reports and planning forms. It can serve other computers, encrypted and with users and rights. Models are shipped to a server from Git.
 
 ## First steps
 
@@ -208,6 +208,7 @@ laden: nein                  # ja: may load data and read messages of runs
 - **`werte` limit the rows before anything is added up**, so a sum never contains hidden rows. All `Merkmale` listed must fit. Those from `stammdaten` work too. A row without a value is hidden.
 - **Several roles add up.** Somebody sees a row if one of their roles allows both the report and the row.
 - **`pruefen` refuses a role** whose `werte` name a `Merkmal` that one of its reports or plannings lacks, because it would be open what may be seen. A planning needs it among its own `merkmale` or in their `stammdaten`.
+- **A changed role file counts from the next successful run on**, or from the next start. While the model has an error the old roles stay in force. To take a right away at once, change the roles of the person with `jssdb app nutzer`.
 - **Ist-Werte übernehmen** needs a role without `werte` for the planning.
 
 Passwords are stored as Argon2id hashes. After five wrong ones a name has to wait, up to a minute. A session ends after 12 hours, when the platform stops, and with a new password.
@@ -241,6 +242,22 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 - **The last 14 stay.** Older ones are deleted, but only folders with the name of a backup of this project and the file `sicherung.txt` in them.
 - **Put them on another disk or computer.** They contain all data and the hashed passwords, unencrypted, so not everybody should be able to read that folder.
 - **Not included** are the `.git` folder and files that the model or the certificate need from outside the project.
+
+## Shipping to a server
+
+```sh
+jssdb app ausliefern verkauf https://server.firma.de:4080 --nutzer chef                          # only show
+jssdb app ausliefern verkauf https://server.firma.de:4080 --nutzer chef --ja 19f229e479112b4f    # do it
+```
+
+The first command sends the model to the server, which checks it, computes it with its own data and answers which files and tables would change. Nothing is stored. The second one, with the code from that answer, does it: the server makes a backup, puts the files in place and computes the tables. If the model here or on the server has changed since the preview, it refuses. If the run fails or the computer stops in the middle, the old model stays.
+
+- **Only a commit.** The project must be in Git without open changes. The log of runs on the server names the commit.
+- **What is sent:** the files `.yaml` and `.sql`. Deliveries, database, users and plan values belong to each computer and stay there.
+- **What the server needs:** a first copy of the project (from a backup, for example), `--sicherungen`, and a user with the role `alles`. Without users nobody can ship.
+- **Password:** asked for, or taken from the environment variable `JSSDB_PASSWORT`. It is only sent encrypted, except to the own computer.
+- **Own certificate authority:** `--ca DATEI` trusts the certificates in that file instead of those that the system trusts.
+- **The way back:** check out the earlier commit and ship it. Plan values entered since then stay. The backup is for the case that the data is wrong too; it goes back to a new folder, without what was entered later.
 
 ## Limits
 

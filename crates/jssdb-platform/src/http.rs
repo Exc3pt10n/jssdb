@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 const MAX_HEAD: u64 = 16 << 10;
 const MAX_BODY: usize = 64 << 10;
+/// A whole model.
+const MAX_MODEL: usize = 8 << 20;
 /// For a whole request, and again for its answer. Otherwise a few slow senders could keep everybody out.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -128,7 +130,7 @@ pub fn read(stream: impl Read) -> io::Result<Request> {
     r.values = form(query)?;
     if let Some(length) = r.header("content-length") {
         let length: usize = length.parse().map_err(|_| bad("bad length"))?;
-        if length > MAX_BODY {
+        if length > if r.path == crate::web::SHIP { MAX_MODEL } else { MAX_BODY } {
             return Err(bad("body too long"));
         }
         let mut body = vec![0; length];

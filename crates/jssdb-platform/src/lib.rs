@@ -16,6 +16,7 @@ mod model;
 mod planning;
 mod report;
 mod runs;
+mod ship;
 mod source;
 mod suggest;
 mod tls;
@@ -34,4 +35,8 @@ pub use report::{Pivot, report};
 pub use suggest::{Suggestion, suggest};
 pub use tls::Tls;
 pub use users::Users;
+/// Sending a model to a server.
+pub mod shipping {
+    pub use crate::ship::{Client, Files, files, version};
+}
 pub use web::{Options, serve};

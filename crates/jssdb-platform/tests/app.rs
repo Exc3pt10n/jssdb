@@ -947,3 +947,67 @@ fn the_running_platform_makes_backups_and_keeps_some() {
     assert!(names[0] == "p-2026-01-01-000000" && names[1] == "p-2026-01-17-000000" && names[15].starts_with("p-alt"), "{names:?}");
     assert!(Store::check(into.join(&names[14]).join("datenbank")).unwrap().is_intact());
 }
+
+#[test]
+fn a_model_is_shipped_to_a_server() {
+    let f = with_roles();
+    let git = |args: &[&str]| {
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        assert!(std::process::Command::new("git").arg("-C").arg(f.0.join("p")).args(id).args(args).output().unwrap().status.success());
+    };
+    f.write("p/.gitignore", "/daten/\n/datenbank/\n");
+    f.ok(&["ausfuehren", "@p"]);
+    // The server begins as a copy.
+    f.ok(&["sichern", "@p", "@s"]);
+    let made = fs::read_dir(f.0.join("s")).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
+    f.ok(&["wiederherstellen", &format!("@s/{made}"), "@server"]);
+    let password = |out: String| out.lines().find_map(|l| l.strip_prefix("Passwort: ")).unwrap().to_string();
+    let chef = password(f.ok(&["nutzer", "@server", "chef", "--rollen", "alles"]));
+    let anna = password(f.ok(&["nutzer", "@server", "anna", "--rollen", "lader"]));
+    let root = f.0.join("server");
+    let store = Store::open(root.join("datenbank")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let options = Options { tls: None, backups: Some(f.0.join("vorher")) };
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
+    let ship = |user: &str, password: &str, more: &[&str]| {
+        let version = jssdb_platform::shipping::version(&f.0.join("p"))?;
+        let files = jssdb_platform::shipping::files(&f.0.join("p"))?;
+        jssdb_platform::shipping::Client::new(&url, None)?.ship(user, password, &version, &files, more.first().copied())
+    };
+
+    assert!(ship("chef", &chef, &[]).unwrap_err().contains("nur ein Stand aus Git"));
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "1"]);
+    assert!(ship("chef", &chef, &[]).unwrap().contains("keine Datei ist anders"));
+    // Twice as much, a new report, and one less.
+    f.write("p/umrechnungen/a.sql", "SELECT produkt, region, monat, menge * 2 AS menge FROM a_roh");
+    assert!(ship("chef", &chef, &[]).unwrap_err().contains("noch nicht in Git"));
+    f.write("p/berichte/neu.yaml", "bericht: neu\nsicht: s\nzeilen: [produkt]\nkennzahlen: [menge]\n");
+    fs::remove_file(f.0.join("p/berichte/geheim.yaml")).unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "2"]);
+    assert!(ship("anna", &anna, &[]).unwrap_err().contains("die Rolle 'alles'"));
+    assert!(ship("chef", "falsch", &[]).unwrap_err().contains("stimmt nicht"));
+    let preview = ship("chef", &chef, &[]).unwrap();
+    for part in ["umrechnungen/a.sql: geändert", "berichte/neu.yaml: neu", "berichte/geheim.yaml: gelöscht", "a: 5 Zeilen (vorher 5), neu berechnet"] {
+        assert!(preview.contains(part), "{preview}");
+    }
+    assert!(f.read("server/umrechnungen/a.sql").ends_with("menge FROM a_roh") && !f.read("server/umrechnungen/a.sql").contains('*'));
+    let print = preview.rsplit("--ja ").next().unwrap().trim();
+    assert!(ship("chef", &chef, &["0"]).unwrap_err().contains("noch einmal an"));
+    let done = ship("chef", &chef, &[print]).unwrap();
+    assert!(done.starts_with("Ausgeliefert."), "{done}");
+    assert!(f.read("server/umrechnungen/a.sql").contains('*') && !f.0.join("server/berichte/geheim.yaml").exists());
+    assert!(!f.0.join("server/.alt").exists() && !f.0.join("server/.neu").exists() && f.0.join("server/zugang/nutzer.yaml").exists());
+
+    // A backup from before is there, and it has the old model and the old data.
+    let before = fs::read_dir(f.0.join("vorher")).unwrap().map(|e| e.unwrap().path()).max().unwrap();
+    assert!(before.join("berichte/geheim.yaml").exists() && Store::check(before.join("datenbank")).unwrap().is_intact());
+    // A model that does not work changes nothing.
+    f.write("p/umrechnungen/a.sql", "SELECT produkt FROM a_roh");
+    git(&["commit", "-qam", "3"]);
+    assert!(ship("chef", &chef, &[]).unwrap_err().contains("liefert 'region' nicht"));
+    assert!(f.read("server/umrechnungen/a.sql").contains('*'));
+}
