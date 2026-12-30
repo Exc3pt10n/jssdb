@@ -16,6 +16,11 @@ use jssdb_types::Value;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
+/// The allocator of Windows makes 16 threads that grow many small vectors wait for each other. That
+/// slowed the kernels down unequally and made their times jump.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 type Failure = Box<dyn std::error::Error>;
 
 struct Args(Vec<String>);
@@ -172,7 +177,12 @@ fn measure(args: &Args) -> Result<(), Failure> {
     let path = args.need("--out")?;
     let mut expected: Vec<QueryResult> = vec![];
 
+    let clock = Instant::now();
+    let mut runs = String::new();
     let mut time = |bench: &Bench, layout: &str, kernels: &[Kernel], out: &mut String| -> Result<(), Failure> {
+        // Memory freed while converting keeps the system busy for a moment.
+        std::thread::sleep(Duration::from_secs(3));
+        let mut pairs = vec![];
         for (i, q) in qs.iter().enumerate() {
             let (_, plan) = compile(&q.sql, bench)?;
             for k in kernels {
@@ -183,26 +193,34 @@ fn measure(args: &Args) -> Result<(), Failure> {
                 } else if !result.same_as(&expected[i]) {
                     return Err(format!("{} on {layout}, {}: wrong result", q.name, k.name()).into());
                 }
-                let mut times = vec![];
-                for _ in 0..reps {
-                    let (_, _, elapsed) = bench.run(*k, &plan)?.ok_or("a kernel changed its mind")?;
-                    times.push(ms(elapsed));
-                }
-                let (least, most) = times.iter().fold((f64::MAX, 0f64), |(a, b), t| (a.min(*t), b.max(*t)));
-                let (c, m) = (ms(compiling), median(times));
-                writeln!(out, "time\t{layout}\t{}\t{}\t{c:.4}\t{m:.4}\t{least:.4}\t{most:.4}", q.name, k.name())?;
+                pairs.push((q, *k, plan.clone(), ms(compiling), vec![]));
             }
+        }
+        // Every pair once, then all again, so that a short disturbance hits few runs of each.
+        for _ in 0..reps {
+            for (q, k, plan, _, times) in &mut pairs {
+                let at = ms(clock.elapsed());
+                let (_, _, elapsed) = bench.run(*k, plan)?.ok_or("a kernel changed its mind")?;
+                times.push(ms(elapsed));
+                writeln!(runs, "{at:.1}\t{layout}\t{}\t{}\t{:.4}", q.name, k.name(), ms(elapsed))?;
+            }
+        }
+        std::fs::write(format!("{path}.runs"), &runs)?;
+        for (q, k, _, c, times) in pairs {
+            let (least, most) = times.iter().fold((f64::MAX, 0f64), |(a, b), t| (a.min(*t), b.max(*t)));
+            let m = median(times);
+            writeln!(out, "time\t{layout}\t{}\t{}\t{c:.4}\t{m:.4}\t{least:.4}\t{most:.4}", q.name, k.name())?;
         }
         Ok(())
     };
 
-    let old = [Kernel::Vectorized, Kernel::Jit];
-    let new = [Kernel::Packed, Kernel::Ordered];
-    // A round over all queries that is not counted. Without it the first queries run in a cold
-    // process, and the start layout looks slower at the beginning than at the end.
+    let narrow = [Kernel::Packed, Kernel::Ordered];
+    // Three rounds over all queries that are not counted. Without them the first queries run in a
+    // cold process, and the start layout looks slower at the beginning than at the end.
     let warm = Bench::new(name, start.clone(), None, threads);
-    time(&warm, "warm-up", &old, &mut String::new())?;
-    time(&warm, "warm-up", &new, &mut String::new())?;
+    for _ in 0..3 {
+        time(&warm, "warm-up", &Kernel::ALL, &mut String::new())?;
+    }
     drop(warm);
     for text in texts {
         let (encoded, text_ms) = match text {
@@ -221,21 +239,19 @@ fn measure(args: &Args) -> Result<(), Failure> {
             let build = text_ms + sort_ms;
             eprintln!("{label}: converted in {build:.0} ms");
             writeln!(out, "layout\t{label}/64\t{build:.4}\t{bytes}")?;
-            time(&bench, &format!("{label}/64"), &old, &mut out)?;
-            time(&bench, &format!("{label}/64"), &new, &mut out)?;
+            time(&bench, &format!("{label}/64"), &Kernel::ALL, &mut out)?;
             let ((), narrow_ms) = thrice(|| {
                 bench.set_narrow(true);
                 Ok(())
             })?;
             writeln!(out, "layout\t{label}/narrow\t{:.4}\t{}", build + narrow_ms, bytes + bench.narrow_bytes())?;
-            time(&bench, &format!("{label}/narrow"), &new, &mut out)?;
+            time(&bench, &format!("{label}/narrow"), &narrow, &mut out)?;
             // What there is so far survives an interruption, but `judge` wants the end.
             std::fs::write(path, &out)?;
         }
     }
     let bench = Bench::new(name, start, None, threads);
-    time(&bench, "again", &old, &mut out)?;
-    time(&bench, "again", &new, &mut out)?;
+    time(&bench, "again", &Kernel::ALL, &mut out)?;
     out.push_str("end\n");
     std::fs::write(path, &out)?;
     print!("{}", report(&out)?);
