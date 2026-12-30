@@ -15,8 +15,8 @@
   `PARQUET_VERSION v2`, because the decoder does not accept how they are stored.
 
 **Durability**
-- Not ACID, and no ACID property is claimed: there are no transactions across operations or
-  tables.
+- [Transactions](server.md#transactions) have snapshot isolation, which is weaker than serializable: two of them can each
+  change what the other has read. There are no keys, unique columns or other constraints but types and NOT NULL.
 - Crash recovery was tested by simulated failures and killed processes, never by cutting power,
   and only on NTFS.
 - Damaged table files can be [set aside](storage-design.md#damaged-table-files) and their intact rows

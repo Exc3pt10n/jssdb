@@ -98,6 +98,11 @@ Programs call `compile_statement`, let `Change::prepare` find the rows with a ba
 result to `Store::replace_rows`. Rows are searched in pieces of 2^20, so the memory limit holds per piece. The positions and
 the new rows are not counted. [What it costs](storage-design.md#deleting-and-changing-rows).
 
+## Transactions
+
+`BEGIN`, `COMMIT` and `ROLLBACK` make several statements one. Only the server has connections that can hold a transaction;
+[its documentation](server.md#transactions) says what is guaranteed. With `jssdb sql` every call stands for itself.
+
 ## Rules
 
 **Names** match exactly, including case, quoted or not. DuckDB and PostgreSQL ignore or
