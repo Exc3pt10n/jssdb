@@ -1,0 +1,483 @@
+//! Turns deliveries into the tables of the model. Everything is computed first and stored last, in
+//! one step. A table takes in only new deliveries as long as nothing else has changed that it depends on.
+
+use crate::check::columns;
+use crate::csv;
+use crate::database::rows_for;
+use crate::model::{Journal, Kind, Planning, Project, Table, Type, Update};
+use jssdb_persist::Store;
+use jssdb_storage::Table as Stored;
+use jssdb_storage::Database;
+use jssdb_types::{DataType, Field, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+
+/// Columns that `Rohdaten` have besides those of the file.
+pub const DELIVERY: &str = "ladung";
+pub const CHECKSUM: &str = "pruefsumme";
+
+/// The table that says from what every other one was computed.
+pub const STATE: &str = "plattform_stand";
+
+/// Part of every definition. Raise it when the same model leads to other content than before.
+const RULES: u32 = 1;
+
+/// A larger log is folded into table files after a run.
+pub const MAX_LOG: u64 = 64 << 20;
+
+/// The columns of a table. `None` if it uses an unknown `Merkmal`.
+pub fn table_schema(p: &Project, t: &Table) -> Option<Vec<Field>> {
+    if t.kind == Kind::Raw {
+        let own = [Type::INTEGER.field(DELIVERY, false), Type::TEXT.field(CHECKSUM, false)];
+        return Some(own.into_iter().chain(t.fields.iter().map(|f| f.ty.field(&f.name, true))).collect());
+    }
+    let mut fields = Vec::new();
+    for (names, nullable) in [(&t.key, t.kind == Kind::Movements), (&t.attributes, true)] {
+        for (n, _) in names {
+            fields.push(p.traits.get(n)?.ty.field(n, nullable));
+        }
+    }
+    fields.extend(t.fields.iter().map(|f| f.ty.field(&f.name, true)));
+    Some(fields)
+}
+
+/// The columns of the table with what was entered. `None` if the model is not valid.
+pub fn journal_schema(p: &Project, plan: &Planning) -> Option<Vec<Field>> {
+    let mut fields = vec![Type::TEXT.field(Journal::VERSION, false)];
+    for (n, _) in &plan.traits {
+        fields.push(p.traits.get(n)?.ty.field(n, true));
+    }
+    let measure = |t: &Table| t.fields.iter().find(|f| f.name == plan.measure.0).map(|f| f.ty);
+    let mut tables = p.views.get(&plan.view.0)?.tables.iter().filter_map(|(t, _)| p.tables.get(t));
+    fields.push(tables.find_map(measure)?.field(Journal::DIFFERENCE, false));
+    fields.push(Type::TEXT.field(Journal::USER, false));
+    let time = Type { ty: DataType::Int64, meaning: jssdb_types::Meaning::Timestamp };
+    fields.push(time.field(Journal::TIME, false));
+    Some(fields)
+}
+
+/// What a run does to one table.
+#[derive(Debug)]
+pub struct Change {
+    pub table: String,
+    /// Rows before, or `None` if the table is new.
+    pub before: Option<usize>,
+    pub after: usize,
+    pub note: String,
+    what: What,
+}
+
+#[derive(Debug)]
+enum What {
+    Nothing,
+    /// New content as a whole.
+    All(Stored),
+    /// Rows to take out and rows to add at the end.
+    Part(Vec<Range<usize>>, Stored),
+}
+
+impl What {
+    fn apply(&self, name: &str, db: &mut Database) -> Result<(), String> {
+        match self {
+            What::Nothing => Ok(()),
+            What::All(t) => {
+                db.insert(name, t.clone());
+                Ok(())
+            }
+            What::Part(removed, added) => db.replace_rows(name, removed, added).map_err(storage),
+        }
+    }
+}
+
+/// From what a table was computed.
+#[derive(Clone, Debug, PartialEq)]
+struct Basis {
+    /// Hash of all that the model says about it.
+    definition: String,
+    /// Changes with the content, except when `Rohdaten` only got another delivery.
+    version: i64,
+    /// The last delivery it contains.
+    delivery: i64,
+    /// Tables it was computed from, with their versions.
+    reads: String,
+    /// If this differs, somebody else has changed the table.
+    rows: i64,
+}
+
+type Bases = BTreeMap<String, Basis>;
+
+fn state_schema() -> Vec<Field> {
+    let (text, number) = (|n| Type::TEXT.field(n, false), |n| Type::INTEGER.field(n, false));
+    vec![text("tabelle"), text("definition"), number("version"), number("lieferung"), text("gelesen"), number("zeilen")]
+}
+
+fn read_bases(db: &Database) -> Bases {
+    let Some(t) = db.table(STATE).filter(|t| t.schema().fields == state_schema()) else { return Bases::new() };
+    let row = |r: usize| {
+        let mut v = t.columns().iter().map(|c| c.get(r));
+        let (Value::Utf8(name), Value::Utf8(definition)) = (v.next()?, v.next()?) else { return None };
+        let (Value::Int64(version), Value::Int64(delivery)) = (v.next()?, v.next()?) else { return None };
+        let (Value::Utf8(reads), Value::Int64(rows)) = (v.next()?, v.next()?) else { return None };
+        Some((name, Basis { definition, version, delivery, reads, rows }))
+    };
+    (0..t.rows()).filter_map(row).collect()
+}
+
+fn write_bases(bases: &Bases) -> Result<Stored, String> {
+    let text = |s: &str| Value::Utf8(s.into());
+    let row = |(n, b): (&String, &Basis)| {
+        vec![text(n), text(&b.definition), Value::Int64(b.version), Value::Int64(b.delivery), text(&b.reads), Value::Int64(b.rows)]
+    };
+    Stored::from_rows(state_schema(), &bases.iter().map(row).collect::<Vec<_>>()).map_err(storage)
+}
+
+fn definition(t: &Table, schema: &[Field]) -> String {
+    let columns: Vec<_> = t.fields.iter().map(|f| (&f.heading, f.update)).collect();
+    checksum(format!("{RULES} {:?} {:?} {schema:?} {columns:?} {}", t.kind, t.format, t.sql.1).as_bytes())
+}
+
+/// FNV-1a with 128 bits. Recognizes a file that was delivered before; it is no protection
+/// against someone who makes up a file with the same sum.
+fn checksum(bytes: &[u8]) -> String {
+    let mix = |h: u128, b: &u8| (h ^ u128::from(*b)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    format!("{:032x}", bytes.iter().fold(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d, mix))
+}
+
+/// Rows, delivery number and checksum of each delivery.
+fn deliveries(t: &jssdb_storage::Table) -> Vec<(Range<usize>, i64, String)> {
+    let column = |n| t.schema().index_of(n).map(|i| &t.columns()[i]);
+    let (Some(numbers), Some(sums)) = (column(DELIVERY), column(CHECKSUM)) else { return Vec::new() };
+    let mut out: Vec<(Range<usize>, i64, String)> = Vec::new();
+    for row in 0..t.rows() {
+        let Value::Int64(n) = numbers.get(row) else { continue };
+        match out.last_mut() {
+            Some((rows, last, _)) if *last == n => rows.end = row + 1,
+            _ => out.push((row..row + 1, n, sums.get(row).to_string())),
+        }
+    }
+    out
+}
+
+fn storage(e: jssdb_types::Error) -> String {
+    e.to_string()
+}
+
+/// Add a delivery to the `Rohdaten`, if it is new, and follow changes of the model.
+fn load_raw(p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases) -> Result<Change, String> {
+    let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
+    let path = p.root.join(&t.file);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => Some(b),
+        // Old deliveries remain usable when the file is gone.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && old.is_some() => None,
+        Err(e) => return Err(format!("{}: nicht lesbar: {e}", t.file)),
+    };
+    let sum = bytes.as_ref().map(|b| checksum(b));
+    let before = old.map(Stored::rows);
+    let known = old.map(deliveries).unwrap_or_default();
+    let read = |number: i64| -> Result<Vec<Vec<Value>>, String> {
+        let (Some(b), Some(s)) = (&bytes, &sum) else { return Ok(Vec::new()) };
+        let rows = csv::read(b, &t.format, &t.fields).map_err(|e| format!("{}: {e}", t.file))?;
+        let own = [Value::Int64(number), Value::Utf8(s.clone())];
+        Ok(rows.into_iter().map(|r| own.iter().cloned().chain(r).collect()).collect())
+    };
+    let same = known.iter().find(|d| Some(&d.2) == sum.as_ref()).map(|d| d.1);
+    let next = known.iter().map(|d| d.1).max().unwrap_or(0) + 1;
+    let new_definition = definition(t, &fields);
+    let basis = bases.get(name).cloned();
+    // A file without rows leaves no trace, so it is no delivery.
+    let new = if same.is_none() && sum.is_some() { read(next)? } else { Vec::new() };
+    let is_new = !new.is_empty();
+    let mut done = |note: String, version: i64, after: usize, what: What| {
+        let delivery = if is_new { next } else { next - 1 };
+        let (definition, reads) = (new_definition.clone(), String::new());
+        bases.insert(name.into(), Basis { definition, version, delivery, reads, rows: after as i64 });
+        Ok(Change { table: name.into(), before, after, note, what })
+    };
+    let version = basis.as_ref().map_or(1, |b| b.version);
+    let Some(old) = old else {
+        let table = Stored::from_rows(fields, &new).map_err(storage)?;
+        return done("erste Lieferung".into(), version + 1, table.rows(), What::All(table));
+    };
+    if old.schema().fields == fields && basis.is_some_and(|b| b.definition == new_definition && b.rows == old.rows() as i64) {
+        return match (&sum, same) {
+            (None, _) => done("keine Datei da, bisherige Lieferungen bleiben".into(), version, old.rows(), What::Nothing),
+            _ if !is_new && same.is_none() => done("die Datei hat keine Zeilen".into(), version, old.rows(), What::Nothing),
+            (_, Some(n)) => done(format!("Datei ist schon Lieferung {n}"), version, old.rows(), What::Nothing),
+            _ => {
+                let added = Stored::from_rows(fields, &new).map_err(storage)?;
+                done(format!("Lieferung {next}"), version, old.rows() + added.rows(), What::Part(Vec::new(), added))
+            }
+        };
+    }
+    // The model has changed. What the file still holds is read anew, the rest must fit.
+    let mut rows = Vec::new();
+    for (range, number, _) in &known {
+        if same == Some(*number) {
+            rows.extend(read(*number)?);
+            continue;
+        }
+        for f in &old.schema().fields {
+            if !fields.contains(f) {
+                return Err(format!(
+                    "{name}: die Spalte '{}' ({}) wurde entfernt oder geändert, aber Lieferung {number} liegt nur noch in \
+                     der Datenbank und ginge verloren. Lass die Spalte, wie sie war, oder gib der Tabelle einen neuen Namen",
+                    f.name, f.type_name()));
+            }
+        }
+        let place = |f: &Field| old.schema().index_of(&f.name).map(|i| &old.columns()[i]);
+        let places: Vec<_> = fields.iter().map(place).collect();
+        rows.extend(range.clone().map(|r| places.iter().map(|c| c.map_or(Value::Null, |c| c.get(r))).collect()));
+    }
+    rows.extend(new);
+    let table = Stored::from_rows(fields, &rows).map_err(storage)?;
+    done("Beschreibung geändert".into(), version + 1, table.rows(), What::All(table))
+}
+
+/// A value of a key. Keys hold no floating-point numbers.
+#[derive(PartialEq, Eq, Hash)]
+enum Part {
+    Number(i64),
+    Text(String),
+    Bool(bool),
+    Other,
+}
+
+fn part(v: &Value) -> Part {
+    match v {
+        Value::Int64(n) => Part::Number(*n),
+        Value::Utf8(s) => Part::Text(s.clone()),
+        Value::Bool(b) => Part::Bool(*b),
+        _ => Part::Other,
+    }
+}
+
+/// The rows of a `Bestand`, one per key.
+struct State<'a> {
+    t: &'a Table,
+    schema: Vec<Field>,
+    rows: Vec<Vec<Value>>,
+    /// Row and the delivery that wrote it last.
+    places: HashMap<Vec<Part>, (usize, usize)>,
+}
+
+impl State<'_> {
+    fn add(&mut self, new: &jssdb_storage::Table, delivery: usize) -> Result<(), String> {
+        let keys = self.t.key.len();
+        let first_measure = keys + self.t.attributes.len();
+        for r in 0..new.rows() {
+            let row: Vec<Value> = new.columns().iter().map(|c| c.get(r)).collect();
+            let key = row[..keys].iter().map(part).collect();
+            let (at, last) = *self.places.entry(key).or_insert((self.rows.len(), delivery));
+            if at == self.rows.len() {
+                self.rows.push(row);
+                continue;
+            }
+            let old = &mut self.rows[at];
+            for (i, v) in row.into_iter().enumerate().skip(keys) {
+                let adds = i >= first_measure && self.t.fields[i - first_measure].update == Update::Add;
+                if adds {
+                    old[i] = sum(&old[i], &v).ok_or_else(|| format!("'{}' wird zu groß", self.schema[i].name))?;
+                } else if last == delivery && old[i] != v {
+                    let show = |v: &Value, i: usize| self.schema[i].show(v);
+                    let key: Vec<_> = (0..keys).map(|k| format!("{} {}", self.schema[k].name, show(&old[k], k))).collect();
+                    return Err(format!(
+                        "in einer Lieferung stehen zu {} zwei Werte für '{}': {} und {}. Entweder fehlt dem Schlüssel ein \
+                         Merkmal, oder die Kennzahl gehört auf 'addieren'",
+                        key.join(", "), self.schema[i].name, show(&old[i], i), show(&v, i)));
+                } else {
+                    old[i] = v;
+                }
+            }
+            // A later value of the same delivery must agree with this one.
+            if let Some(p) = self.places.get_mut(&self.rows[at][..keys].iter().map(part).collect::<Vec<_>>()) {
+                p.1 = delivery;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// NULL counts as nothing. `None` on overflow.
+fn sum(a: &Value, b: &Value) -> Option<Value> {
+    Some(match (a, b) {
+        (Value::Null, v) | (v, Value::Null) => v.clone(),
+        (Value::Int64(a), Value::Int64(b)) => Value::Int64(a.checked_add(*b)?),
+        (Value::Float64(a), Value::Float64(b)) => Value::Float64(a + b),
+        _ => return None,
+    })
+}
+
+/// The rows of a stored `Bestand` whose keys occur in `new`: where they are, and what they say.
+fn affected(old: &Stored, keys: usize, new: &[Stored]) -> (Vec<Range<usize>>, Vec<Vec<Value>>) {
+    let key = |t: &Stored, r: usize| t.columns()[..keys].iter().map(|c| part(&c.get(r))).collect::<Vec<_>>();
+    let wanted: HashSet<Vec<Part>> = new.iter().flat_map(|t| (0..t.rows()).map(move |r| key(t, r))).collect();
+    let (mut places, mut rows): (Vec<Range<usize>>, _) = (Vec::new(), Vec::new());
+    for r in 0..old.rows() {
+        if wanted.contains(&key(old, r)) {
+            match places.last_mut() {
+                Some(p) if p.end == r => p.end += 1,
+                _ => places.push(r..r + 1),
+            }
+            rows.push(old.columns().iter().map(|c| c.get(r)).collect());
+        }
+    }
+    (places, rows)
+}
+
+/// Fill a table from its query, which runs once for each delivery in turn.
+fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, bases: &mut Bases) -> Result<Change, String> {
+    let schema = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
+    let (file, sql) = &t.sql;
+    let wrong = |m: String| format!("{file}: {m}");
+    let raw = reads.iter().find(|r| p.tables.get(*r).is_some_and(|t| t.kind == Kind::Raw));
+    let old = db.table(name).filter(|t| t.schema().fields == schema);
+
+    let version = |r: &String| format!("{r}@{}", bases.get(r).map_or(0, |b| b.version));
+    let last = bases.get(name);
+    let mut now = Basis {
+        definition: definition(t, &schema),
+        version: last.map_or(1, |b| b.version + 1),
+        delivery: raw.and_then(|r| bases.get(r)).map_or(0, |b| b.delivery),
+        reads: reads.iter().map(version).collect::<Vec<_>>().join(" "),
+        rows: 0,
+    };
+    let fits = |b: &&Basis| b.definition == now.definition && b.reads == now.reads && old.is_some_and(|t| t.rows() as i64 == b.rows);
+    let last = last.filter(fits);
+    let before = db.table(name).map(Stored::rows);
+    if let (Some(b), Some(old)) = (last, old) && b.delivery == now.delivery {
+        return Ok(Change { table: name.into(), before, after: old.rows(), note: "unverändert".into(), what: What::Nothing });
+    }
+
+    // Run the query for all deliveries that the table lacks.
+    let empty = Stored::from_rows(schema.clone(), &[]).map_err(storage)?;
+    let mut input = db.clone();
+    input.insert(name, empty.clone());
+    let names = crate::database::describe(sql, &input).map_err(|e| wrong(e.to_string()))?.columns;
+    debug_assert_eq!(names.len(), columns(t).len());
+    let mut new = Vec::new();
+    match raw.and_then(|r| db.table(r).map(|t| (r, t))) {
+        None => new.push(rows_for(name, &names, sql, &input).map_err(wrong)?),
+        Some((r, source)) => {
+            let done = last.map_or(0, |b| b.delivery);
+            for (rows, ..) in deliveries(source).into_iter().filter(|d| d.1 > done) {
+                input.insert(r, source.select(&[rows]).map_err(storage)?);
+                new.push(rows_for(name, &names, sql, &input).map_err(wrong)?);
+            }
+        }
+    }
+
+    let base = old.filter(|_| last.is_some());
+    let (mut removed, mut added) = (Vec::new(), empty);
+    if t.kind == Kind::State {
+        let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new() };
+        if let Some(old) = base {
+            let (places, rows) = affected(old, t.key.len(), &new);
+            removed = places;
+            let key = |r: &Vec<Value>| r[..t.key.len()].iter().map(part).collect();
+            state.places = rows.iter().enumerate().map(|(i, r)| (key(r), (i, usize::MAX))).collect();
+            state.rows = rows;
+        }
+        for (i, rows) in new.iter().enumerate() {
+            state.add(rows, i).map_err(wrong)?;
+        }
+        added = Stored::from_rows(schema, &state.rows).map_err(storage)?;
+    } else {
+        for rows in &new {
+            added.append(rows).map_err(storage)?;
+        }
+    }
+    let gone: usize = removed.iter().map(Range::len).sum();
+    let after = base.map_or(0, |t| t.rows() - gone) + added.rows();
+    now.rows = after as i64;
+    bases.insert(name.into(), now);
+    let (note, what) = match base {
+        None => ("neu berechnet".into(), What::All(added)),
+        Some(_) => (format!("{} Zeilen neu, {gone} geändert", added.rows() - gone), What::Part(removed, added)),
+    };
+    Ok(Change { table: name.into(), before, after, note, what })
+}
+
+/// Compute what a run would change. The project must have passed `check`. With `anew`, all tables
+/// are computed from all deliveries, as if they were empty.
+pub fn compute(p: &Project, db: &Database, anew: bool) -> Result<Vec<Change>, String> {
+    let (stored, mut db) = (read_bases(db), db.clone());
+    let mut bases = stored.clone();
+    if anew {
+        // Another version than any before, and no known content.
+        bases.values_mut().for_each(|b| *b = Basis { definition: String::new(), version: b.version + 1, ..b.clone() });
+    }
+    let mut changes = Vec::new();
+    for (name, t) in p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw) {
+        let c = load_raw(p, name, t, db.table(name), &mut bases)?;
+        c.what.apply(name, &mut db)?;
+        changes.push(c);
+    }
+    for (name, reads) in p.order().map_err(|n| format!("diese Tabellen lesen sich im Kreis: {}", n.join(", ")))? {
+        let c = derive(p, name, &p.tables[name], &reads, &db, &mut bases)?;
+        c.what.apply(name, &mut db)?;
+        changes.push(c);
+    }
+    for (name, plan) in &p.plannings {
+        let (journal, schema) = (Journal::table(name), journal_schema(p, plan).ok_or("das Modell ist nicht gültig")?);
+        match db.table(&journal) {
+            None => {
+                let what = What::All(Stored::from_rows(schema, &[]).map_err(storage)?);
+                changes.push(Change { table: journal, before: None, after: 0, note: "für Eingaben".into(), what });
+            }
+            Some(t) if t.schema().fields != schema && t.rows() > 0 => {
+                return Err(format!(
+                    "planungen/{name}.yaml: die Merkmale oder der Typ der Kennzahl passen nicht mehr zu den {} Eingaben, die es \
+                     schon gibt. Nimm die Änderung zurück oder gib der Planung einen neuen Namen", t.rows()));
+            }
+            Some(t) if t.schema().fields != schema => {
+                let what = What::All(Stored::from_rows(schema, &[]).map_err(storage)?);
+                changes.push(Change { table: journal, before: Some(0), after: 0, note: "Spalten geändert".into(), what });
+            }
+            Some(_) => {}
+        }
+    }
+    if bases != stored {
+        let table = write_bases(&bases)?;
+        let before = db.table(STATE).filter(|t| t.schema() == table.schema()).map(Stored::rows);
+        let what = match before {
+            Some(0) | None => What::All(table),
+            Some(n) => What::Part(vec![Range { start: 0, end: n }], table),
+        };
+        changes.push(Change { table: STATE.into(), before, after: bases.len(), note: "merkt sich, was verarbeitet ist".into(), what });
+    }
+    Ok(changes)
+}
+
+/// Store what was computed for the present content of `store`: everything or, after an error, nothing.
+pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
+    let failed = |e: jssdb_persist::Error| format!("nicht gespeichert: {e}");
+    // It would be taken for a table that does not exist yet, and what it held would be lost.
+    if let Some(d) = store.damaged().first() {
+        return Err(format!("nicht gespeichert: die Tabelle '{}' ist beschädigt, siehe 'jssdb verify' und 'jssdb recover'", d.table));
+    }
+    if changes.iter().any(|c| matches!(c.what, What::All(_))) {
+        let mut db = Database::default();
+        for c in changes.iter().filter(|c| !matches!(c.what, What::Nothing)) {
+            if let Some(t) = store.database().table(&c.table) {
+                db.insert(&c.table, t.clone());
+            }
+            c.what.apply(&c.table, &mut db)?;
+        }
+        db.encode_text();
+        let names: Vec<_> = db.tables().map(|(n, _)| n.to_string()).collect();
+        let tables = names.into_iter().filter_map(|n| db.remove(&n).map(|t| (n, Some(t)))).collect();
+        store.switch_tables(tables).map_err(failed)?;
+    } else {
+        let part = |c: Change| match c.what {
+            What::Part(removed, added) => Some(jssdb_persist::Change { table: c.table, removed, added }),
+            _ => None,
+        };
+        store.commit(&changes.into_iter().filter_map(part).collect::<Vec<_>>()).map_err(failed)?;
+    }
+    if store.log_bytes() > MAX_LOG {
+        // Everything is stored already.
+        let _ = store.checkpoint();
+    }
+    Ok(())
+}

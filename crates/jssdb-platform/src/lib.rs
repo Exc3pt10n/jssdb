@@ -1,0 +1,28 @@
+//! The platform on top of the database: data models as text files, from a delivered file to
+//! reports. The database knows nothing of it. See `docs/platform.md`.
+//!
+//! Names and messages of the model format are German, as is everything its users read.
+#![forbid(unsafe_code)]
+
+mod build;
+mod check;
+mod command;
+mod csv;
+mod database;
+mod http;
+mod model;
+mod planning;
+mod report;
+mod suggest;
+mod web;
+mod yaml;
+
+pub use build::{Change, compute, store};
+pub use check::check;
+pub use command::{USAGE, run};
+pub use database::query;
+pub use model::{Field, Journal, Kind, Planning, Problem, Project, Report, Table, Trait, Type, Update, View};
+pub use planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, enter, mask};
+pub use report::{Pivot, report};
+pub use suggest::{Suggestion, suggest};
+pub use web::serve;

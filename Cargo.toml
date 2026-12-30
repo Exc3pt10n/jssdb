@@ -24,6 +24,7 @@ jssdb-optimizer = { path = "crates/jssdb-optimizer" }
 jssdb-jit = { path = "crates/jssdb-jit" }
 jssdb-gpu = { path = "crates/jssdb-gpu" }
 jssdb-engine = { path = "crates/jssdb-engine" }
+jssdb-platform = { path = "crates/jssdb-platform" }
 
 [profile.release]
 lto = "thin"

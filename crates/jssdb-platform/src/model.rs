@@ -1,0 +1,561 @@
+//! What a project contains, and reading it from its files.
+
+use crate::yaml::{self, Node, Value};
+use jssdb_types::{DataType, Meaning};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// Something wrong in a file of the project, for people and for an assistant that corrects it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Problem {
+    /// Relative to the project, with `/`.
+    pub file: String,
+    pub line: usize,
+    pub message: String,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}: {}", self.file, self.line, self.message)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Type {
+    pub ty: DataType,
+    pub meaning: Meaning,
+}
+
+impl Type {
+    pub const TEXT: Type = Type { ty: DataType::Utf8, meaning: Meaning::Plain };
+    pub const INTEGER: Type = Type { ty: DataType::Int64, meaning: Meaning::Plain };
+    pub const FLOAT: Type = Type { ty: DataType::Float64, meaning: Meaning::Plain };
+    pub const BOOL: Type = Type { ty: DataType::Bool, meaning: Meaning::Plain };
+    pub const DATE: Type = Type { ty: DataType::Int64, meaning: Meaning::Date };
+    const NAMES: &str = "text, ganzzahl, gleitkomma, dezimal(Stellen,Nachkommastellen), datum, zeitpunkt oder ja_nein";
+
+    pub fn decimal(scale: u8) -> Type {
+        Type { ty: DataType::Int64, meaning: Meaning::Decimal(scale) }
+    }
+    pub fn parse(s: &str) -> Option<Type> {
+        Some(match s {
+            "text" => Type::TEXT,
+            "ganzzahl" => Type::INTEGER,
+            "gleitkomma" => Type::FLOAT,
+            "ja_nein" => Type::BOOL,
+            "datum" => Type::DATE,
+            "zeitpunkt" => Type { ty: DataType::Int64, meaning: Meaning::Timestamp },
+            s => {
+                let (digits, scale) = s.strip_prefix("dezimal(")?.strip_suffix(')')?.split_once(',')?;
+                let meaning = Meaning::decimal(digits.trim().parse().ok()?, scale.trim().parse().ok()?)?;
+                Type { ty: DataType::Int64, meaning }
+            }
+        })
+    }
+    pub fn name(self) -> String {
+        match (self.ty, self.meaning) {
+            (_, Meaning::Date) => "datum".into(),
+            (_, Meaning::Timestamp) => "zeitpunkt".into(),
+            (_, Meaning::Decimal(scale)) => format!("dezimal({},{scale})", 15.max(scale)),
+            (DataType::Int64, _) => "ganzzahl".into(),
+            (DataType::Float64, _) => "gleitkomma".into(),
+            (DataType::Bool, _) => "ja_nein".into(),
+            (DataType::Utf8, _) => "text".into(),
+        }
+    }
+    pub fn field(self, name: &str, nullable: bool) -> jssdb_types::Field {
+        jssdb_types::Field::new(name, self.ty, nullable).meaning(self.meaning)
+    }
+    pub fn is_number(self) -> bool {
+        matches!(self.meaning, Meaning::Plain | Meaning::Decimal(_)) && matches!(self.ty, DataType::Int64 | DataType::Float64)
+    }
+}
+
+/// `Merkmal`: something that values are told apart by, described once for all tables.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trait {
+    pub ty: Type,
+    pub label: String,
+    pub line: usize,
+}
+
+/// How a new value of a `Bestand` meets the old one with the same key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Update {
+    Overwrite,
+    Add,
+}
+
+/// A column of a delivered file, or a `Kennzahl`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    pub name: String,
+    pub ty: Type,
+    pub line: usize,
+    /// The heading in the file; only for `Rohdaten`.
+    pub heading: String,
+    pub update: Update,
+    pub unit: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// `rohdaten`: every delivery as it came.
+    Raw,
+    /// `bestand`: one row per key.
+    State,
+    /// `bewegungen`: all rows, without a key.
+    Movements,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Table {
+    pub kind: Kind,
+    pub line: usize,
+    /// `Rohdaten`: the file and how it is written.
+    pub format: crate::csv::Format,
+    pub file: String,
+    /// Columns of the file, or the `Kennzahlen`.
+    pub fields: Vec<Field>,
+    /// Names of `Merkmale`: the key, or all of them for `Bewegungen`.
+    pub key: Vec<(String, usize)>,
+    /// More `Merkmale` that depend on the key.
+    pub attributes: Vec<(String, usize)>,
+    /// The file with the query that fills the table, and the query.
+    pub sql: (String, String),
+}
+
+/// `Sicht`: tables one below the other. Stores nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    pub tables: Vec<(String, usize)>,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    pub view: (String, usize),
+    pub rows: Vec<(String, usize)>,
+    pub column: Option<(String, usize)>,
+    pub measures: Vec<(String, usize)>,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Planning {
+    pub view: (String, usize),
+    pub traits: Vec<(String, usize)>,
+    pub measure: (String, usize),
+    /// Those that can be written. `ist` always exists and never can.
+    pub versions: Vec<(String, usize)>,
+    pub line: usize,
+}
+
+/// Columns of the table that keeps what was planned, besides the `Merkmale`.
+pub struct Journal;
+
+impl Journal {
+    pub const VERSION: &str = "version";
+    pub const DIFFERENCE: &str = "differenz";
+    pub const USER: &str = "nutzer";
+    pub const TIME: &str = "zeit";
+
+    pub fn table(planning: &str) -> String {
+        format!("{planning}_journal")
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Project {
+    pub root: PathBuf,
+    pub traits: BTreeMap<String, Trait>,
+    pub tables: BTreeMap<String, Table>,
+    pub views: BTreeMap<String, View>,
+    pub reports: BTreeMap<String, Report>,
+    pub plannings: BTreeMap<String, Planning>,
+}
+
+/// Lower-case ASCII letters, digits and underscores, starting with a letter.
+pub fn is_name(s: &str) -> bool {
+    s.len() <= 60
+        && s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The candidate that is closest to `name`, if it may be a slip of the pen.
+pub fn similar<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let distance = |other: &str| {
+        let other: Vec<char> = other.chars().collect();
+        let mut row: Vec<usize> = (0..=other.len()).collect();
+        for (i, a) in name.chars().enumerate() {
+            let mut before = row[0];
+            row[0] = i + 1;
+            for (j, b) in other.iter().enumerate() {
+                let new = (before + usize::from(a != *b)).min(row[j] + 1).min(row[j + 1] + 1);
+                before = std::mem::replace(&mut row[j + 1], new);
+            }
+        }
+        row[other.len()]
+    };
+    let best = candidates.into_iter().map(|c| (distance(c), c)).min()?;
+    (best.0 <= 2.max(name.chars().count() / 4)).then_some(best.1)
+}
+
+/// The end of a sentence that names something unknown: `", meinst du 'x'?"` or `"."`.
+pub fn hint<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> String {
+    similar(name, candidates).map_or(".".into(), |s| format!(", meinst du '{s}'?"))
+}
+
+/// One YAML file being read. Collects problems instead of stopping at the first.
+struct Reader<'a> {
+    file: String,
+    entries: Vec<(String, Node)>,
+    line: usize,
+    problems: &'a mut Vec<Problem>,
+}
+
+impl Reader<'_> {
+    fn problem(&mut self, line: usize, message: impl Into<String>) {
+        self.problems.push(Problem { file: self.file.clone(), line, message: message.into() });
+    }
+
+    /// Report all keys that nobody asks for.
+    fn only(&mut self, known: &[&str]) {
+        for (key, line) in self.entries.iter().map(|(k, n)| (k.clone(), n.line)).collect::<Vec<_>>() {
+            if !known.contains(&key.as_str()) {
+                let hint = hint(&key, known.iter().copied());
+                self.problem(line, format!("unbekannte Angabe '{key}'{hint} Erlaubt sind: {}", known.join(", ")));
+            }
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Node> {
+        self.entries.iter().find(|(k, _)| k == key).map(|(_, n)| n.clone())
+    }
+
+    fn text(&mut self, key: &str) -> Option<(String, usize)> {
+        let node = self.get(key)?;
+        match node.value {
+            Value::Text(t) if !t.is_empty() => Some((t, node.line)),
+            _ => {
+                self.problem(node.line, format!("'{key}' muss ein Text sein"));
+                None
+            }
+        }
+    }
+
+    fn required(&mut self, key: &str) -> Option<(String, usize)> {
+        if self.get(key).is_none() {
+            self.problem(self.line, format!("die Angabe '{key}' fehlt"));
+        }
+        self.text(key)
+    }
+
+    /// A list of different texts, or a single text. Empty if missing.
+    fn list(&mut self, key: &str) -> Vec<(String, usize)> {
+        let Some(node) = self.get(key) else { return Vec::new() };
+        let items = match node.value {
+            Value::List(items) => items,
+            Value::Text(_) => vec![node],
+            Value::Map(_) => {
+                self.problem(node.line, format!("'{key}' muss eine Liste sein, etwa [a, b]"));
+                return Vec::new();
+            }
+        };
+        let mut out: Vec<(String, usize)> = Vec::new();
+        for item in items {
+            match item.value {
+                Value::Text(t) if out.iter().any(|(o, _)| *o == t) => {
+                    self.problem(item.line, format!("'{t}' steht in '{key}' doppelt"));
+                }
+                Value::Text(t) => out.push((t, item.line)),
+                _ => self.problem(item.line, format!("'{key}' darf nur Namen enthalten")),
+            }
+        }
+        out
+    }
+
+    fn required_list(&mut self, key: &str) -> Vec<(String, usize)> {
+        let list = self.list(key);
+        if list.is_empty() {
+            let line = self.get(key).map_or(self.line, |n| n.line);
+            self.problem(line, format!("'{key}' fehlt oder ist leer"));
+        }
+        list
+    }
+
+    fn one_of<T: Copy>(&mut self, key: &str, choices: &[(&str, T)]) -> Option<T> {
+        let (text, line) = self.text(key)?;
+        let found = choices.iter().find(|(n, _)| *n == text).map(|(_, t)| *t);
+        if found.is_none() {
+            let names: Vec<_> = choices.iter().map(|(n, _)| *n).collect();
+            self.problem(line, format!("'{key}' kann nicht '{text}' sein. Erlaubt sind: {}", names.join(", ")));
+        }
+        found
+    }
+
+    fn ty(&mut self, key: &str) -> Option<Type> {
+        let (text, line) = self.required(key)?;
+        let ty = Type::parse(&text);
+        if ty.is_none() {
+            self.problem(line, format!("unbekannter Typ '{text}'. Erlaubt sind: {}", Type::NAMES));
+        }
+        ty
+    }
+
+    /// `name: typ` or `name: {typ: ..., ...}` for each column of a file or each `Kennzahl`.
+    fn fields(&mut self, key: &str, known: &[&str]) -> Vec<Field> {
+        let Some(node) = self.get(key) else {
+            self.problem(self.line, format!("die Angabe '{key}' fehlt"));
+            return Vec::new();
+        };
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, format!("'{key}' muss Namen mit Angaben enthalten, etwa menge: {{typ: ganzzahl}}"));
+            return Vec::new();
+        };
+        let mut fields = Vec::new();
+        for (name, node) in entries {
+            let line = node.line;
+            if !is_name(&name) {
+                self.problem(line, name_rule(&name));
+            }
+            let entries = match node.value {
+                Value::Map(m) => m,
+                value => vec![("typ".to_string(), Node { line, value })],
+            };
+            let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+            inner.only(known);
+            let ty = inner.ty("typ");
+            let heading = inner.text("spalte").map_or(name.clone(), |t| t.0);
+            let unit = inner.text("einheit").map(|t| t.0);
+            let update = inner.one_of("aktualisieren", &[("ueberschreiben", Update::Overwrite), ("addieren", Update::Add)]);
+            let update = update.unwrap_or(Update::Overwrite);
+            if let Some(ty) = ty {
+                fields.push(Field { name, ty, line, heading, update, unit });
+            }
+        }
+        fields
+    }
+}
+
+fn name_rule(name: &str) -> String {
+    format!("der Name '{name}' darf nur aus Kleinbuchstaben ohne Umlaute, Ziffern und _ bestehen und muss mit einem Buchstaben beginnen")
+}
+
+/// Folder and leading key of each kind of file.
+pub const TRAITS: (&str, &str) = ("merkmale", "merkmal");
+pub const TABLES: (&str, &str) = ("tabellen", "tabelle");
+pub const VIEWS: (&str, &str) = ("sichten", "sicht");
+pub const REPORTS: (&str, &str) = ("berichte", "bericht");
+pub const PLANNINGS: (&str, &str) = ("planungen", "planung");
+
+impl Project {
+    /// Read all files. The problems found may leave parts of the project out.
+    pub fn read(root: &Path) -> std::io::Result<(Project, Vec<Problem>)> {
+        if !root.is_dir() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "diesen Ordner gibt es nicht"));
+        }
+        let mut p = Project { root: root.into(), ..Project::default() };
+        let mut problems = Vec::new();
+        p.traits = each(root, TRAITS, &mut problems, |r| {
+            r.only(&["merkmal", "typ", "bezeichnung"]);
+            let ty = r.ty("typ")?;
+            if ty == Type::FLOAT {
+                r.problem(r.line, "ein Merkmal kann keine Gleitkommazahl sein, weil sich solche Werte nicht sicher vergleichen lassen");
+            }
+            let label = r.text("bezeichnung").map(|t| t.0);
+            Some(Trait { ty, label: label.unwrap_or_default(), line: r.line })
+        })?;
+        for (name, t) in &mut p.traits {
+            if t.label.is_empty() {
+                t.label.clone_from(name);
+            }
+        }
+        p.tables = each(root, TABLES, &mut problems, |r| read_table(root, r))?;
+        p.views = each(root, VIEWS, &mut problems, |r| {
+            r.only(&["sicht", "vereint"]);
+            Some(View { tables: r.required_list("vereint"), line: r.line })
+        })?;
+        p.reports = each(root, REPORTS, &mut problems, |r| {
+            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen"]);
+            let mut column = r.list("spalten");
+            if let Some((_, line)) = column.get(1) {
+                r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
+            }
+            let (rows, measures) = (r.required_list("zeilen"), r.required_list("kennzahlen"));
+            column.truncate(1);
+            Some(Report { view: r.required("sicht")?, rows, column: column.pop(), measures, line: r.line })
+        })?;
+        p.plannings = each(root, PLANNINGS, &mut problems, |r| {
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen"]);
+            let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
+            for (v, line) in &versions {
+                if v == "ist" {
+                    r.problem(*line, "die Version 'ist' gibt es immer, sie steht nicht in 'versionen'");
+                } else if !is_name(v) {
+                    r.problem(*line, name_rule(v));
+                }
+            }
+            let (view, measure) = (r.required("basis"), r.required("kennzahl"));
+            Some(Planning { view: view?, traits, measure: measure?, versions, line: r.line })
+        })?;
+        Ok((p, problems))
+    }
+}
+
+fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
+    r.required("art")?;
+    let kind = r.one_of("art", &[("rohdaten", Kind::Raw), ("bestand", Kind::State), ("bewegungen", Kind::Movements)])?;
+    let mut t = Table {
+        kind,
+        line: r.line,
+        format: Default::default(),
+        file: String::new(),
+        fields: Vec::new(),
+        key: Vec::new(),
+        attributes: Vec::new(),
+        sql: Default::default(),
+    };
+    if kind == Kind::Raw {
+        r.only(&["tabelle", "art", "datei", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder"]);
+        if let Some((s, line)) = r.text("trennzeichen") {
+            match s.chars().collect::<Vec<_>>()[..] {
+                [c] if c.is_ascii() && !matches!(c, '"' | '\n' | '\r') => t.format.separator = c,
+                _ => r.problem(line, "'trennzeichen' muss ein einzelnes Zeichen sein, etwa \";\""),
+            }
+        }
+        if let Some(c) = r.one_of("dezimalzeichen", &[(",", ','), (".", '.')]) {
+            t.format.decimal = c;
+        }
+        let dates = crate::csv::DateFormat::ALL.map(|d| (d.name(), d));
+        t.format.date = r.one_of("datumsformat", &dates).unwrap_or(t.format.date);
+        t.format.latin = r.one_of("zeichensatz", &[("utf-8", false), ("windows-1252", true)]).unwrap_or(false);
+        t.fields = r.fields("felder", &["typ", "spalte"]);
+        for f in &t.fields {
+            if [crate::build::DELIVERY, crate::build::CHECKSUM].contains(&f.name.as_str()) {
+                r.problem(f.line, format!("den Namen '{}' vergibt die Plattform selbst", f.name));
+            }
+        }
+        let (file, line) = r.required("datei")?;
+        t.file = inside(r, file, line)?;
+        return Some(t);
+    }
+    if kind == Kind::State {
+        r.only(&["tabelle", "art", "schluessel", "felder", "kennzahlen", "aus"]);
+        t.key = r.required_list("schluessel");
+        t.attributes = r.list("felder");
+        // Master data often has none.
+        if r.get("kennzahlen").is_some() {
+            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit"]);
+        }
+    } else {
+        r.only(&["tabelle", "art", "merkmale", "kennzahlen", "aus"]);
+        t.key = r.required_list("merkmale");
+        t.fields = r.fields("kennzahlen", &["typ", "einheit"]);
+    }
+    for f in &t.fields {
+        if !f.ty.is_number() {
+            r.problem(f.line, format!("die Kennzahl '{}' muss eine Zahl sein, nicht {}", f.name, f.ty.name()));
+        }
+    }
+    let (file, line) = r.required("aus")?;
+    let file = inside(r, file, line)?;
+    match std::fs::read_to_string(root.join(&file)) {
+        Ok(sql) => t.sql = (file, sql),
+        Err(e) => {
+            r.problem(line, format!("{file} ist nicht lesbar: {e}"));
+            return None;
+        }
+    }
+    Some(t)
+}
+
+/// A path that stays inside the project, also on Windows.
+fn inside(r: &mut Reader, file: String, line: usize) -> Option<String> {
+    let file = file.replace('\\', "/");
+    let parts_ok = file.split('/').all(|p| !matches!(p, "" | "." | "..") && !p.contains(':'));
+    if !parts_ok {
+        r.problem(line, format!("'{file}' muss ein Pfad innerhalb des Projekts sein, etwa daten/absatz.csv"));
+    }
+    parts_ok.then_some(file)
+}
+
+/// Read every YAML file of a folder. A missing folder is an empty one.
+fn each<T>(
+    root: &Path,
+    (folder, key): (&str, &str),
+    problems: &mut Vec<Problem>,
+    mut read: impl FnMut(&mut Reader) -> Option<T>,
+) -> std::io::Result<BTreeMap<String, T>> {
+    let mut found = BTreeMap::new();
+    let dir = root.join(folder);
+    if !dir.is_dir() {
+        return Ok(found);
+    }
+    let mut paths = std::fs::read_dir(dir)?.map(|e| e.map(|e| e.path())).collect::<Result<Vec<_>, _>>()?;
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let file = format!("{folder}/{name}");
+        let Some(stem) = name.strip_suffix(".yaml") else {
+            if name.ends_with(".yml") {
+                problems.push(Problem { file, line: 1, message: "die Endung muss .yaml sein".into() });
+            }
+            continue;
+        };
+        let mut fail = |line, message| problems.push(Problem { file: file.clone(), line, message });
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                fail(1, format!("nicht lesbar: {e}"));
+                continue;
+            }
+        };
+        let node = match yaml::parse(text.trim_start_matches('\u{feff}')) {
+            Ok(n) => n,
+            Err((line, m)) => {
+                fail(line, m);
+                continue;
+            }
+        };
+        let Value::Map(entries) = node.value else {
+            fail(node.line, format!("die Datei muss mit '{key}: {stem}' beginnen"));
+            continue;
+        };
+        let mut r = Reader { file, entries, line: node.line, problems };
+        if let Some((n, line)) = r.required(key) {
+            if !is_name(&n) {
+                r.problem(line, name_rule(&n));
+            } else if n != stem {
+                r.problem(line, format!("'{n}' muss so heißen wie die Datei, also '{stem}'"));
+            }
+        }
+        if let Some(t) = read(&mut r) {
+            found.insert(stem.into(), t);
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slips_are_recognized() {
+        assert_eq!(similar("schlussel", ["schluessel", "art"]), Some("schluessel"));
+        assert_eq!(similar("xyzabc", ["schluessel", "art"]), None);
+        assert_eq!(similar("a", []), None);
+    }
+
+    #[test]
+    fn types_have_one_name() {
+        for n in ["text", "ganzzahl", "gleitkomma", "ja_nein", "datum", "zeitpunkt", "dezimal(15,2)", "dezimal(18,18)"] {
+            assert_eq!(Type::parse(n).unwrap().name(), n);
+        }
+        for n in ["", "Text", "dezimal", "dezimal(19,2)", "dezimal(2,3)"] {
+            assert_eq!(Type::parse(n), None, "{n}");
+        }
+    }
+}

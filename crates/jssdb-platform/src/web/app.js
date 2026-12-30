@@ -1,0 +1,254 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+
+/** An element with properties and children. Text never becomes HTML. */
+function el(tag, props = {}, ...children) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children);
+  return e;
+}
+
+function say(text, failed = false) {
+  $("meldung").textContent = text;
+  $("meldung").className = failed ? "fehler" : "";
+}
+
+async function ask(path, values, post = false) {
+  const body = new URLSearchParams(values);
+  const answer = post
+    ? await fetch(path, { method: "POST", body, headers: { "X-JSSDB": "1" } })
+    : await fetch(`${path}?${body}`);
+  const data = await answer.json();
+  if (!answer.ok) throw Object.assign(new Error(data.fehler), { status: answer.status });
+  return data;
+}
+
+/** Run something the user asked for and show what goes wrong. */
+async function attempt(work) {
+  try {
+    await work();
+  } catch (e) {
+    say(e instanceof TypeError ? "Die Plattform antwortet nicht. Läuft 'jssdb app starten' noch?" : e.message, true);
+  }
+}
+
+let app = { berichte: [], planungen: [] };
+/** Rows and columns that the user added and that have no value yet, by planning and version. */
+const added = new Map();
+/** Only the answer to the latest request is shown. */
+let turn = 0;
+
+const address = (...parts) => "#" + parts.map(encodeURIComponent).join("/");
+
+async function start() {
+  app = await ask("/api/app");
+  document.title = app.name;
+  $("projekt").textContent = app.name;
+  const links = (names, kind) => names.map((n) => el("li", {}, el("a", { href: address(kind, n), textContent: n })));
+  $("berichte").replaceChildren(...links(app.berichte, "bericht"));
+  $("planungen").replaceChildren(...links(app.planungen.map((p) => p.name), "planung"));
+  await open();
+}
+
+async function open() {
+  const mine = ++turn;
+  let [kind, name, version] = location.hash.slice(1).split("/").map(decodeURIComponent);
+  if (!name) [kind, name] = app.berichte.length ? ["bericht", app.berichte[0]] : ["planung", app.planungen[0]?.name];
+  for (const a of document.querySelectorAll("nav a")) {
+    if (a.getAttribute("href") === address(kind, name ?? "")) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
+  say("");
+  $("titel").textContent = name ?? "Noch nichts da";
+  $("hinweis").textContent = name ? "" : "Das Modell hat weder Berichte noch Planungen.";
+  $("aktionen").replaceChildren();
+  $("inhalt").replaceChildren();
+  if (!name) return;
+  if (kind === "bericht") {
+    const data = await ask("/api/bericht", { name });
+    if (mine === turn) showReport(data);
+  } else {
+    const planning = app.planungen.find((p) => p.name === name);
+    if (!planning) throw new Error(`Die Planung '${name}' gibt es nicht.`);
+    const at = { name, version: version || planning.versionen[0], versions: planning.versionen };
+    const data = await ask("/api/planung", { name, version: at.version });
+    if (mine === turn) showMask(at, data);
+  }
+}
+
+const head = (text, props = {}) => el("th", { scope: "col", textContent: text, ...props });
+const rowHead = (text) => el("th", { scope: "row", textContent: text });
+
+function showReport(r) {
+  $("hinweis").textContent = r.kennzahlen.join(", ") + (r.spalte ? ` nach ${r.spalte}` : "");
+  if (!r.daten.length) return say("Der Bericht hat noch keine Daten.");
+  const single = r.kennzahlen.length === 1;
+  const top = el("tr", {}, ...r.zeilen.map((z) => head(z, { className: "links" })));
+  for (const [shown] of r.werte) {
+    for (const k of r.kennzahlen) top.append(head(!r.spalte ? k : single ? shown : `${shown} ${k}`));
+  }
+  const lines = r.daten.map(([keys, cells]) =>
+    el("tr", {}, ...keys.map(([shown]) => rowHead(shown)), ...cells.map((c) => el("td", { textContent: c }))));
+  $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines)));
+}
+
+const EMPTY = ["", ""];
+const same = (a, b) => JSON.stringify(a.map((v) => v[1])) === JSON.stringify(b.map((v) => v[1]));
+
+/** Add to the answer of the server what the user added and nobody has filled yet. */
+function withAdded(at, m) {
+  const id = `${at.name}/${at.version}`;
+  if (!added.has(id)) added.set(id, { rows: [], columns: [] });
+  const mine = added.get(id);
+  mine.columns = mine.columns.filter((c) => !m.werte.some((w) => same([w], [c])));
+  mine.rows = mine.rows.filter((r) => !m.daten.some(([keys]) => same(keys, r)));
+  const more = mine.columns.map(() => EMPTY);
+  m.werte.push(...mine.columns);
+  m.summen.push(...more);
+  for (const line of m.daten) line[1].push(...more);
+  for (const r of mine.rows) m.daten.push([r, m.werte.map(() => EMPTY), EMPTY]);
+  return mine;
+}
+
+function showMask(at, m) {
+  const empty = !m.gesamt[1];
+  const mine = withAdded(at, m);
+  const again = () => attempt(async () => showMask(at, await ask("/api/planung", { name: at.name, version: at.version })));
+  $("hinweis").textContent = `${m.kennzahl}. Im Feld steht der Plan, darunter das Ist.`;
+
+  const version = el("select", {}, ...at.versions.map((v) => el("option", { value: v, textContent: v, selected: v === at.version })));
+  version.addEventListener("change", () => { location.hash = address("planung", at.name, version.value); });
+  const adder = (label, names, add) => {
+    const fields = names.map((n) => el("input", { required: true, placeholder: n, ariaLabel: n }));
+    const form = el("form", {}, ...fields, el("button", { textContent: label }));
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      add(fields.map((f) => [f.value.trim(), f.value.trim()]));
+      again();
+    });
+    return form;
+  };
+  const actions = [el("label", {}, "Version ", version)];
+  actions.push(adder("Zeile hinzufügen", m.zeilen, (key) => mine.rows.push(key)));
+  if (m.spalte) actions.push(adder("Spalte hinzufügen", [m.spalte], (key) => mine.columns.push(key[0])));
+  if (empty && m.gesamt[0]) {
+    const copy = el("button", { type: "button", textContent: "Ist-Werte übernehmen" });
+    copy.addEventListener("click", () => attempt(async () => {
+      copy.disabled = true;
+      try {
+        await ask("/api/uebernehmen", { name: at.name, version: at.version }, true);
+      } finally {
+        copy.disabled = false;
+      }
+      showMask(at, await ask("/api/planung", { name: at.name, version: at.version }));
+      say("Die Ist-Werte stehen jetzt im Plan.");
+    }));
+    actions.push(copy);
+  }
+  $("aktionen").replaceChildren(...actions);
+
+  const sum = ([actual, plan]) => el("td", { className: "summe" }, plan || "–", el("span", { className: "ist", textContent: actual }));
+  const top = el("tr", {}, ...m.zeilen.map((z) => head(z, { className: "links" })));
+  for (const [shown] of m.werte) top.append(head(m.spalte ? shown : m.kennzahl));
+  if (m.spalte) top.append(head("Summe"));
+  const lines = m.daten.map(([keys, cells, total], row) => {
+    const line = el("tr", {}, ...keys.map(([shown]) => rowHead(shown)));
+    cells.forEach(([actual, plan], column) => {
+      const key = m.spalte ? [...keys, m.werte[column]] : keys;
+      const input = el("input", { value: plan, inputMode: "decimal", autocomplete: "off" });
+      input.ariaLabel = `Plan ${key.map((k) => k[0]).join(", ")}`;
+      input.dataset.at = `${row}/${column}`;
+      input.dataset.key = JSON.stringify(key.map((k) => k[1]));
+      input.seen = plan;
+      input.sent = plan;
+      // A field that was filled again after an answer sends no "change", so leaving it counts too.
+      for (const event of ["change", "blur"]) input.addEventListener(event, () => save(at, key, input));
+      line.append(el("td", { className: "plan" }, input, el("span", { className: "ist", textContent: actual })));
+    });
+    if (m.spalte) line.append(sum(total));
+    return line;
+  });
+  const bottom = el("tr", {}, ...m.zeilen.map((_, i) => el("th", { className: "summe links", textContent: i ? "" : "Summe" })));
+  bottom.append(...m.summen.map(sum));
+  if (m.spalte) bottom.append(sum(m.gesamt));
+
+  // The table is new, but the user is still in the same place of it, perhaps while typing.
+  const old = document.activeElement?.dataset?.key ? document.activeElement : null;
+  const typed = old && old.value !== old.sent ? old.value : null;
+  const scrolled = [$("inhalt").scrollLeft, $("inhalt").scrollTop];
+  replacing = true;
+  $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines, bottom)));
+  replacing = false;
+  [$("inhalt").scrollLeft, $("inhalt").scrollTop] = scrolled;
+  const input = old && [...document.querySelectorAll("input[data-key]")].find((i) => i.dataset.key === old.dataset.key);
+  if (!input) return;
+  input.focus({ preventScroll: true });
+  if (typed === null) input.select();
+  else input.value = typed;
+}
+
+/** Entries are saved one after the other, in the order in which they were made. */
+let queue = Promise.resolve();
+let waiting = 0;
+let failures = [];
+let replacing = false;
+
+function save(at, key, input) {
+  const entry = input.value.trim();
+  if (replacing || entry === input.sent) return;
+  input.sent = entry;
+  const mine = turn;
+  waiting += 1;
+  say("Speichert …");
+  queue = queue.then(() => attempt(async () => {
+    const values = [["name", at.name], ["version", at.version], ["gesehen", input.seen], ["neu", entry]];
+    for (const [, v] of key) values.push(v === null ? ["leer", ""] : ["merkmal", v]);
+    let mask = null;
+    try {
+      mask = await ask("/api/planung", values, true);
+      input.seen = entry;
+      input.removeAttribute("aria-invalid");
+    } catch (e) {
+      if (!e.status) throw e;
+      input.setAttribute("aria-invalid", "true");
+      failures.push(`${key.map((k) => k[0]).join(", ")}: ${e.message}`);
+      if (e.status === 409) mask = await ask("/api/planung", { name: at.name, version: at.version });
+    } finally {
+      waiting -= 1;
+    }
+    // While more entries wait, a new table would wipe them out.
+    if (waiting > 0) return;
+    if (mask && mine === turn) showMask(at, mask);
+    if (failures.length) say(failures.join("\n"), true);
+    else say("Gespeichert.");
+    failures = [];
+  }));
+}
+
+$("inhalt").addEventListener("keydown", (e) => {
+  const at = e.target.dataset?.at;
+  if (e.key !== "Enter" || !at) return;
+  e.preventDefault();
+  const [row, column] = at.split("/").map(Number);
+  const next = document.querySelector(`input[data-at="${row + (e.shiftKey ? -1 : 1)}/${column}"]`);
+  // Leaving the field saves it.
+  if (next) next.focus();
+  else e.target.blur();
+  next?.select();
+});
+
+$("laden").addEventListener("click", () => attempt(async () => {
+  $("laden").disabled = true;
+  say("Lädt …");
+  try {
+    await ask("/api/ausfuehren", {}, true);
+  } finally {
+    $("laden").disabled = false;
+  }
+  await start();
+  say("Modell und Daten sind geladen.");
+}));
+
+addEventListener("hashchange", () => attempt(open));
+attempt(start);

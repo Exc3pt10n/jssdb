@@ -1,0 +1,151 @@
+# Platform
+
+`jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
+
+State: first stage, on one computer, from CSV files to reports and planning forms. Users, rights and operation on a server are missing.
+
+## First steps
+
+```
+jssdb app vorschlag  verkauf Absatz.csv     propose a model and create the project folder
+jssdb app pruefen    verkauf                check all files, without data
+jssdb app vorschau   verkauf                show what a run would change
+jssdb app ausfuehren verkauf                load new deliveries, compute the tables
+jssdb app bericht    verkauf absatz_bericht show a report
+jssdb app starten    verkauf                reports and planning in the browser, until Ctrl+C
+```
+
+`vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. It never overwrites a file. Run it again with another file and the same project to add tables; `Merkmale` with the same name and type are shared.
+
+An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1.
+
+## Files
+
+Every file is called like the thing it describes. Names consist of lower-case ASCII letters, digits and `_`.
+
+| Folder | Contains |
+|---|---|
+| `merkmale/` | What values are told apart by (product, month), described once for all tables |
+| `tabellen/` | Stored tables |
+| `umrechnungen/` | One `SELECT` per table that fills it |
+| `sichten/` | Tables one below the other, for reports. Stores nothing |
+| `berichte/` | Rows, columns and sums |
+| `planungen/` | What can be planned |
+| `daten/`, `datenbank/` | Deliveries and the database. Kept out of Git by the `.gitignore` that `vorschlag` writes |
+
+Types are `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt` and `ja_nein`.
+
+```yaml
+# merkmale/produkt.yaml
+merkmal: produkt
+typ: text
+bezeichnung: "Produkt"
+```
+
+```yaml
+# tabellen/absatz_roh.yaml: every delivery as it came
+tabelle: absatz_roh
+art: rohdaten
+datei: daten/absatz.csv
+trennzeichen: ";"            # default ","
+dezimalzeichen: ","          # default "."
+datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT; also TT/MM/JJJJ, MM/TT/JJJJ
+zeichensatz: windows-1252    # default utf-8
+felder:
+  datum: datum
+  produkt: {typ: text, spalte: "Produkt-Nr"}   # spalte: heading in the file
+  menge: ganzzahl
+```
+
+```yaml
+# tabellen/absatz.yaml: one row per key
+tabelle: absatz
+art: bestand
+schluessel: [produkt, monat]
+felder: []                   # more Merkmale, which depend on the key
+kennzahlen:
+  menge: {typ: ganzzahl, aktualisieren: addieren, einheit: "Stück"}   # default ueberschreiben
+aus: umrechnungen/absatz.sql
+```
+
+The third kind, `art: bewegungen`, has `merkmale` instead of `schluessel` and `felder`, and keeps all rows.
+
+```sql
+-- umrechnungen/absatz.sql: yields exactly the columns of the table, in any order
+SELECT produkt, EXTRACT(YEAR FROM datum) * 100 + EXTRACT(MONTH FROM datum) AS monat, SUM(menge) AS menge
+FROM absatz_roh GROUP BY 1, 2
+```
+
+```yaml
+# sichten/absatz_sicht.yaml
+sicht: absatz_sicht
+vereint: [absatz]            # several tables; columns that one lacks are empty
+```
+
+```yaml
+# berichte/absatz_bericht.yaml
+bericht: absatz_bericht
+sicht: absatz_sicht
+zeilen: [produkt]
+spalten: monat               # optional, one Merkmal
+kennzahlen: [menge]
+```
+
+```yaml
+# planungen/absatzplanung.yaml
+planung: absatzplanung
+basis: absatz_sicht
+merkmale: [produkt, monat]
+kennzahl: menge
+versionen: [plan, forecast]  # 'ist' always exists and cannot be written
+```
+
+YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is text, so `nein` stays `nein`.
+
+## What a run does
+
+1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. Columns that the model does not know are ignored; a missing one is an error. A value that does not fit its type stops the run and names the line.
+2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
+3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
+
+**All or nothing.** Everything is computed first and then stored in one step. After an error or a crash all tables are as they were.
+
+**Only what is new.** The table `plattform_stand` remembers from which definition, deliveries and versions of other tables each table was computed. If only new deliveries have come, a table takes in just those. If its query, its columns or another table it reads have changed, it is computed anew from all deliveries. If nothing has changed, it is left alone. `--neu` computes everything anew; use it after changing tables of the platform with other tools. `vorschau` says for each table which case applies.
+
+If the description of a file changes, such as its decimal separator, the delivery that the file still holds is read again.
+
+A new column can be added to `rohdaten` later; old deliveries have no value there, unless the file still is the current one. Removing or changing a column is refused while old deliveries exist only in the database.
+
+## Reports and planning in the browser
+
+`starten` serves a page on `http://127.0.0.1:4080` (`--port` changes that). It is not reachable from other computers. There are no users yet, so every program and user of this computer can read and plan. Pages from elsewhere cannot, because the server checks where a request comes from.
+
+A planning form shows the last `Merkmal` of the planning across and the others down. Each cell has the plan in the field and `ist` below. Every entry is saved when the field is left, and the answer brings all sums anew. New products or months are added by name.
+
+- **Nothing is overwritten.** An entry adds a row to `<name>_journal`: version, `Merkmale`, the difference to the value before, the user of the operating system and the time (UTC). The plan is the sum of the differences.
+- **Several windows.** The page sends the value it had shown. If the plan has changed since, the entry is refused and the page shows the new value.
+- **Ist-Werte übernehmen** starts a version with the values of `ist`. It is offered only while the version is empty.
+- **Modell und Daten laden** does what `ausfuehren` does and reads the model again. Use it while the page runs, because the other commands that need the database cannot open it then.
+
+A form is limited to 2,000 rows and 200 columns.
+
+### Time of an entry
+
+From a typed value to a form with new sums, without browser and network: 10 million rows of `ist`, 500 products, 12 months, median of 50 entries, two runs each on a shared 4-core cloud machine (2026-12-30).
+
+| | JSSDB | DuckDB 2.0.1 |
+|---|---|---|
+| Sums of `ist` kept until the next run, as the page does it | 18 to 19 ms | 15 to 17 ms |
+| All sums computed anew | 174 to 178 ms | 62 to 63 ms |
+| Only checking and storing the entry | 6 to 8 ms | 8 to 10 ms |
+
+So planning is fast because the platform keeps the sums that cannot change, not because of the database. For grouping 10 million rows by a text and a number, DuckDB is about three times as fast. The programs are `measure_planning.rs` and `measure_planning.py` in `crates/jssdb-platform/examples`.
+
+## Limits
+
+- The first run over 1 million rows takes about 6 seconds on a 4-core cloud machine, half of that to load the file. A later delivery costs its own size plus one pass over the keys of each `bestand`.
+- A table that reads only tables, not `rohdaten`, is computed in full whenever one of them changes.
+- An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
+- Deliveries are CSV files, one path per table. All rows pass through memory.
+- A database is used by one command at a time, and not while `jssdb serve` has it open.
+- `einheit` is not shown yet.

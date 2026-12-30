@@ -1,0 +1,16 @@
+[package]
+name = "jssdb-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+jssdb-types.workspace = true
+jssdb-jqir.workspace = true
+jssdb-storage.workspace = true
+jssdb-execution.workspace = true
+jssdb-sql.workspace = true
+jssdb-persist.workspace = true
+saphyr-parser = "0.5"
