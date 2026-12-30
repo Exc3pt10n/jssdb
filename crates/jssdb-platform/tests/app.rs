@@ -434,6 +434,61 @@ fn locks_hold_and_entries_can_be_taken_back() {
 }
 
 #[test]
+fn drafts_are_private_until_they_are_published() {
+    use jssdb_platform::{discard, draft, lock, publish, take_back};
+    use jssdb_types::Value;
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "plan", store.database()).unwrap();
+    // A name that would end a text in SQL.
+    let (anna, ben) = (draft("plan", "o'anna"), draft("plan", "ben"));
+    let set = |version: &str, product: &str, month: &str, seen, new, store: &mut Store| {
+        let key = vec![Some(product.to_string()), Some(month.to_string())];
+        enter(&p, &Entry { planning: "plan", version, key, seen, new, user: "x" }, &Reach::All, store)
+    };
+    let see = |version: &str, reach: &Reach, store: &Store| mask(&p, "plan", version, &ist, reach, store.database()).unwrap();
+    let total = |version: &str, store: &Store| see(version, &Reach::All, store).totals.1.plan.unwrap_or(0);
+    let all = &Reach::All;
+    set("plan", "A", "1", "", "10", &mut store).unwrap();
+    set(&anna, "A", "1", "10", "15", &mut store).unwrap();
+    set(&anna, "B", "2", "", "100", &mut store).unwrap();
+    set(&ben, "A", "1", "10", "11", &mut store).unwrap();
+    assert_eq!([&*anna, &ben, "plan"].map(|v| total(v, &store)), [115, 11, 10]);
+    assert_eq!(see(&anna, all, &store).lines.iter().flat_map(|l| &l.1).filter(|c| c.draft).count(), 2);
+
+    // Somebody else changes a value below. Nobody publishes a sum that they have not seen.
+    let seen = see(&anna, all, &store).state;
+    set("plan", "A", "1", "10", "20", &mut store).unwrap();
+    assert!(matches!(publish(&p, "plan", &anna, &seen, all, "x", &mut store), Err(Refused::Changed(_))));
+    assert_eq!((total(&anna, &store), total("plan", &store)), (125, 20));
+
+    // What is locked meanwhile stays in the draft, and so does what is beyond the rights.
+    let plan = &p.plannings["plan"];
+    lock("plan", plan, "plan", Some(&Value::Int64(1)), true, "x", &mut store).unwrap();
+    assert!(set(&anna, "A", "1", "25", "5", &mut store).is_err());
+    let few = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    let state = see(&anna, &few, &store).state;
+    assert!(matches!(publish(&p, "plan", &anna, &state, &few, "x", &mut store), Err(Refused::Wrong(_))));
+    let state = see(&anna, all, &store).state;
+    let done = publish(&p, "plan", &anna, &state, all, "x", &mut store).unwrap();
+    assert!(done.message.ends_with("Rechte: 1."), "{done:?}");
+    assert_eq!([&*anna, &ben, "plan"].map(|v| total(v, &store)), [125, 121, 120]);
+    take_back(&p, "plan", "plan", &done, all, "x", &mut store).unwrap();
+    assert_eq!((total(&anna, &store), total("plan", &store)), (25, 20));
+
+    // Drafts outlive a run. An empty one has nothing to publish.
+    drop(store);
+    f.ok(&["ausfuehren", "@p"]);
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    discard(&p, "plan", &anna, "x", &mut store).unwrap();
+    assert_eq!([&*anna, &ben, "plan"].map(|v| total(v, &store)), [20, 21, 20]);
+    let state = see(&anna, all, &store).state;
+    assert!(matches!(publish(&p, "plan", &anna, &state, all, "x", &mut store), Err(Refused::Wrong(m)) if m.contains("ändert nichts")));
+}
+
+#[test]
 fn the_browser_is_served_and_other_pages_are_not() {
     let f = sales();
     f.ok(&["ausfuehren", "@p"]);
@@ -475,6 +530,23 @@ fn the_browser_is_served_and_other_pages_are_not() {
     assert!(ask("POST", "/api/sperren", &ours, &format!("{at}&sperren=ja&merkmal=202702")).contains(r#""spalten_gesperrt":[false,true]"#));
     assert!(ask("POST", "/api/uebernehmen", &ours, at).contains("ist etwas gesperrt"));
     assert!(ask("POST", "/api/sperren", &ours, &format!("{at}&sperren=nein&merkmal=202702")).contains(r#""spalten_gesperrt":[false,false]"#));
+    // The copy was taken back, so it can be made again.
+    assert!(ask("POST", "/api/uebernehmen", &ours, at).contains(r#""gesamt":["356","356"]"#));
+    let entry = ask("POST", "/api/planung", &ours, &format!("{cell}1.110&entwurf=ja"));
+    assert!(entry.contains(r#"["110","1.110",true]"#) && entry.contains(r#""gesamt":["356","1.356"]"#), "{entry}");
+    assert!(ask("GET", mask, &host, "").contains(r#""gesamt":["356","356"]"#));
+    let state = |answer: &str| answer.split(r#""stand":""#).nth(1).unwrap()[..16].to_string();
+    assert!(ask("POST", "/api/veroeffentlichen", &ours, &format!("{at}&entwurf=ja&stand=0")).starts_with("HTTP/1.1 409"));
+    let answer = ask("POST", "/api/veroeffentlichen", &ours, &format!("{at}&entwurf=ja&stand={}", state(&entry)));
+    assert!(answer.contains(r#""rueckgaengig":false"#) && !answer.contains(",true]"), "{answer}");
+    assert!(ask("GET", mask, &host, "").contains(r#""gesamt":["356","1.356"]"#));
+    // Not the draft of somebody else.
+    for path in ["/api/planung", "/api/verwerfen", "/api/rueckgaengig"] {
+        let method = if path == "/api/planung" { "GET" } else { "POST" };
+        let other = "name=absatz_planung&version=plan/anna";
+        let answer = if method == "GET" { ask(method, &format!("{path}?{other}"), &host, "") } else { ask(method, path, &ours, other) };
+        assert!(answer.starts_with("HTTP/1.1 400") && answer.contains("gibt es nicht"), "{answer}");
+    }
 
     // Another page, another name for this computer, a form without the header.
     for headers in [

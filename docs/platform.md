@@ -176,8 +176,9 @@ A planning form shows the last `Merkmal` of the planning across and the others d
 - **A scenario** shows the version that it builds on plus its own differences, without a copy. If the value below changes from 100 to 90, a scenario that had made 120 of it shows 110. Scenarios can build on scenarios that stand above them.
 - **Rückgängig** takes back your latest entry, a spread sum as a whole, and then the one before. It is refused if somebody has changed one of its values since. It writes new differences, so the journal keeps both. The page forgets what can be taken back when the platform stops.
 - **Locks.** Whoever has a role with `sperren: ja` can lock a version, or single values of the last `Merkmal`, such as the closed months. Then nobody can enter anything there, and a new sum goes to the open values only. A scenario is not locked with the version that it builds on. The table `plattform_sperren` tells who locked what and when.
+- **A draft** is a version with changes that only you see. Tick `Entwurf`, enter values and sums as usual, and publish everything in one step, or discard it. The values below stay live: if somebody else changes one, your draft moves with it, and publishing is refused once so that you look at the new sums first. What has been locked meanwhile stays in the draft. The journal keeps a draft as the version `plan/<user>`, so whoever reads that table with SQL sees it, and a sum over a version must name it exactly.
 - **Several windows.** The page sends the value it had shown. If the plan has changed since, the entry is refused and the page shows the new value.
-- **Ist-Werte übernehmen** starts a version with the values of `ist`. It is offered only while the version is empty.
+- **Ist-Werte übernehmen** starts a version with the values of `ist`. It is offered only while the version is empty or all 0.
 - **Modell und Daten laden** does what `ausfuehren` does and reads the model again. Use it while the page runs, because the other commands that need the database cannot open it then.
 
 A form is limited to 2,000 rows and 200 columns.

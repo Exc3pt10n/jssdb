@@ -117,7 +117,7 @@ async function start() {
 
 async function open() {
   const mine = ++turn;
-  let [kind, name, version] = location.hash.slice(1).split("/").map(decodeURIComponent);
+  let [kind, name, version, draft] = location.hash.slice(1).split("/").map(decodeURIComponent);
   if (!name) [kind, name] = app.berichte.length ? ["bericht", app.berichte[0]] : ["planung", app.planungen[0]?.name];
   for (const a of document.querySelectorAll("nav a")) {
     if (a.getAttribute("href") === address(kind, name ?? "")) a.setAttribute("aria-current", "page");
@@ -135,11 +135,14 @@ async function open() {
   } else {
     const planning = app.planungen.find((p) => p.name === name);
     if (!planning) throw new Error(`Die Planung '${name}' gibt es nicht.`);
-    const at = { name, version: version || planning.versionen[0], versions: planning.versionen, scenarios: planning.szenarien, copy: planning.uebernehmen };
-    const data = await ask("/api/planung", { name, version: at.version });
+    const at = { name, version: version || planning.versionen[0], draft: draft === "entwurf", versions: planning.versionen, scenarios: planning.szenarien, copy: planning.uebernehmen };
+    const data = await ask("/api/planung", asked(at));
     if (mine === turn) showMask(at, data);
   }
 }
+
+/** Which version of a planning is asked for, and whether as the user's own draft. */
+const asked = (at) => ({ name: at.name, version: at.version, ...(at.draft ? { entwurf: "ja" } : {}) });
 
 const head = (text, props = {}) => el("th", { scope: "col", textContent: text, ...props });
 const rowHead = (text) => el("th", { scope: "row", textContent: text });
@@ -164,7 +167,7 @@ const same = (a, b) => JSON.stringify(a.map((v) => v[1])) === JSON.stringify(b.m
 
 /** Add to the answer of the server what the user added and nobody has filled yet. */
 function withAdded(at, m) {
-  const id = `${at.name}/${at.version}`;
+  const id = address(at.name, at.version, ...(at.draft ? ["entwurf"] : []));
   if (!added.has(id)) added.set(id, { rows: [], columns: [] });
   const mine = added.get(id);
   mine.columns = mine.columns.filter((c) => !m.werte.some((w) => same([w], [c])));
@@ -178,13 +181,17 @@ function withAdded(at, m) {
 }
 
 function showMask(at, m) {
-  const empty = !m.gesamt[1];
+  const empty = m.daten.every(([, cells]) => cells.every(([, plan]) => /^[0,]*$/.test(plan)));
   const mine = withAdded(at, m);
-  const again = () => attempt(async () => showMask(at, await ask("/api/planung", { name: at.name, version: at.version })));
-  $("hinweis").textContent = `${m.kennzahl}. Im Feld steht der Plan, darunter das Ist. Eine neue Summe wird auf die Werte verteilt.`;
+  at.stand = m.stand;
+  const again = () => attempt(async () => showMask(at, await ask("/api/planung", asked(at))));
+  $("hinweis").textContent = `${m.kennzahl}. Im Feld steht der Plan, darunter das Ist. Eine neue Summe wird auf die Werte verteilt.${at.draft ? " Das ist dein Entwurf. Andere sehen ihn erst, wenn du ihn veröffentlichst." : ""}`;
 
+  const go = (version, draft) => { location.hash = address("planung", at.name, version, ...(draft ? ["entwurf"] : [])); };
   const version = el("select", {}, ...at.versions.map((v) => el("option", { value: v, textContent: at.scenarios[v] ? `${v} (baut auf ${at.scenarios[v]} auf)` : v, selected: v === at.version })));
-  version.addEventListener("change", () => { location.hash = address("planung", at.name, version.value); });
+  version.addEventListener("change", () => { go(version.value, at.draft); });
+  const draft = el("input", { type: "checkbox", checked: at.draft });
+  draft.addEventListener("change", () => go(at.version, draft.checked));
   const adder = (label, names, add) => {
     const fields = names.map((n) => el("input", { required: true, placeholder: n, ariaLabel: n }));
     const form = el("form", {}, ...fields, el("button", { textContent: label }));
@@ -195,7 +202,14 @@ function showMask(at, m) {
     });
     return form;
   };
-  const actions = [el("label", {}, "Version ", version)];
+  const actions = [el("label", {}, "Version ", version), el("label", { title: "Deine Änderungen siehst nur du, bis du sie veröffentlichst" }, draft, " Entwurf")];
+  if (at.draft && m.daten.some(([, cells]) => cells.some((c) => c[2]))) {
+    const publish = el("button", { type: "button", textContent: "Veröffentlichen", title: "Alle sehen dann deine Änderungen" });
+    publish.addEventListener("click", () => change(at, "/api/veroeffentlichen", {}));
+    const discard = el("button", { type: "button", textContent: "Entwurf verwerfen" });
+    discard.addEventListener("click", () => change(at, "/api/verwerfen", {}));
+    actions.push(publish, discard);
+  }
   actions.push(adder("Zeile hinzufügen", m.zeilen, (key) => mine.rows.push(key)));
   if (m.spalte) actions.push(adder("Spalte hinzufügen", [m.spalte], (key) => mine.columns.push(key[0])));
   if (m.rueckgaengig) {
@@ -217,7 +231,7 @@ function showMask(at, m) {
   }
   $("aktionen").replaceChildren(...actions);
 
-  const field = ([actual, plan], key, row, column) => {
+  const field = ([actual, plan, drafted], key, row, column) => {
     const input = el("input", { value: plan, inputMode: "decimal", autocomplete: "off" });
     input.ariaLabel = `Plan ${key.map((k) => k[0]).join(", ")}`;
     input.dataset.at = `${row}/${column}`;
@@ -227,7 +241,7 @@ function showMask(at, m) {
     input.sent = plan;
     // A field that was filled again after an answer sends no "change", so leaving it counts too.
     for (const event of ["change", "blur"]) input.addEventListener(event, () => save(at, key, input));
-    const className = key.includes(ALL) ? "plan summe" : "plan";
+    const className = key.includes(ALL) ? "plan summe" : drafted ? "plan entwurf" : "plan";
     return el("td", { className }, input, el("span", { className: "ist", textContent: actual }));
   };
   const top = el("tr", {}, ...m.zeilen.map((z) => head(z, { className: "links" })));
@@ -277,12 +291,12 @@ function change(at, path, values) {
   const mine = turn;
   queue = queue.then(() => attempt(async () => {
     try {
-      const { meldung, maske } = await ask(path, { name: at.name, version: at.version, ...values }, true);
+      const { meldung, maske } = await ask(path, { ...asked(at), ...values, ...(at.draft ? { stand: at.stand } : {}) }, true);
       if (mine !== turn) return;
       showMask(at, maske);
       say(meldung);
     } catch (e) {
-      if (e.status === 409 && mine === turn) showMask(at, await ask("/api/planung", { name: at.name, version: at.version }));
+      if (e.status === 409 && mine === turn) showMask(at, await ask("/api/planung", asked(at)));
       throw e;
     }
   }));
@@ -302,7 +316,7 @@ function save(at, key, input) {
   waiting += 1;
   say("Speichert …");
   queue = queue.then(() => attempt(async () => {
-    const values = [["name", at.name], ["version", at.version], ["gesehen", input.seen], ["neu", entry]];
+    const values = [...Object.entries(asked(at)), ["gesehen", input.seen], ["neu", entry]];
     for (const [, v] of key) values.push(v === null ? ["leer", ""] : v.alle ? ["alle", ""] : ["merkmal", v]);
     let mask = null;
     let done = "";
@@ -314,7 +328,7 @@ function save(at, key, input) {
       if (!e.status) throw e;
       input.setAttribute("aria-invalid", "true");
       failures.push(`${key.map((k) => k[0]).join(", ")}: ${e.message}`);
-      if (e.status === 409) mask = await ask("/api/planung", { name: at.name, version: at.version });
+      if (e.status === 409) mask = await ask("/api/planung", asked(at));
     } finally {
       waiting -= 1;
     }

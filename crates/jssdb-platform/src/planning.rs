@@ -14,6 +14,7 @@ use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// More would fit neither a screen nor a browser.
 const MAX_ROWS: usize = 2000;
@@ -40,6 +41,8 @@ impl Ord for Key {
 pub struct Cell {
     pub actual: Option<i64>,
     pub plan: Option<i64>,
+    /// Whether the shown draft changes it. Sums do not say.
+    pub draft: bool,
 }
 
 impl Cell {
@@ -48,7 +51,7 @@ impl Cell {
             (Some(a), Some(b)) => a.checked_add(b).map(Some).ok_or("eine Summe wird zu groß".to_string()),
             (a, b) => Ok(a.or(b)),
         };
-        *self = Cell { actual: sum(self.actual, other.actual)?, plan: sum(self.plan, other.plan)? };
+        *self = Cell { actual: sum(self.actual, other.actual)?, plan: sum(self.plan, other.plan)?, draft: false };
         Ok(())
     }
 }
@@ -66,6 +69,8 @@ pub struct Mask {
     pub lines: Vec<(Vec<Value>, Vec<Cell>, Cell)>,
     /// Sums below the columns, and of everything.
     pub totals: (Vec<Cell>, Cell),
+    /// Tells whether anything planned has changed since.
+    pub state: String,
 }
 
 /// Why an entry was not made.
@@ -82,9 +87,20 @@ impl From<String> for Refused {
     }
 }
 
+/// The name under which the journal keeps what `user` has changed in a version for themselves. It
+/// stands for the version with these changes wherever a version is asked for.
+pub fn draft(version: &str, user: &str) -> String {
+    format!("{version}/{user}")
+}
+
+/// The version that everybody sees.
+pub fn base(version: &str) -> &str {
+    version.split_once('/').map_or(version, |(v, _)| v)
+}
+
 pub fn planning<'a>(p: &'a Project, name: &str, version: &str) -> Result<&'a Planning, String> {
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
-    if !plan.writable().any(|v| v == version) {
+    if !plan.writable().any(|v| v == base(version)) {
         return Err(format!("die Planung '{name}' hat keine Version '{version}', in die man schreiben kann"));
     }
     Ok(plan)
@@ -109,10 +125,39 @@ fn planned(name: &str, plan: &Planning, version: &str, db: &Database) -> Result<
     if db.table(&table).is_none() {
         return Err("für diese Planung gibt es noch keine Daten. Zuerst: jssdb app ausfuehren".into());
     }
-    // Names of versions contain nothing to escape.
-    let layers: Vec<_> = plan.layers(version).iter().map(|v| format!("'{v}'")).collect();
+    let mut layers = plan.layers(base(version));
+    if version != base(version) {
+        layers.push(version);
+    }
+    layer_sums(name, plan, &layers, db)
+}
+
+/// The sums of only these layers.
+fn layer_sums(name: &str, plan: &Planning, layers: &[&str], db: &Database) -> Result<(Vec<Field>, BTreeMap<Key, i64>), String> {
+    let table = Journal::table(name);
+    let layers: Vec<_> = layers.iter().map(|v| format!("'{}'", v.replace('\'', "''"))).collect();
     let from = format!("{} WHERE {} IN ({})", ident(&table), ident(Journal::VERSION), layers.join(", "));
     sums(plan, Journal::DIFFERENCE, &from, db)
+}
+
+/// What a draft changes.
+fn drafted(name: &str, plan: &Planning, version: &str, db: &Database) -> Result<BTreeMap<Key, i64>, String> {
+    if version == base(version) {
+        return Ok(BTreeMap::new());
+    }
+    let mut out = layer_sums(name, plan, &[version], db)?.1;
+    out.retain(|_, v| *v != 0);
+    Ok(out)
+}
+
+/// A short name for what is planned in the cells that somebody sees.
+fn state<'a>(planned: impl Iterator<Item = (&'a Key, &'a i64)>) -> String {
+    let mut hash = DefaultHasher::new();
+    // Something that adds up to 0 looks different from nothing, but reads the same.
+    for (key, v) in planned.filter(|(_, v)| **v != 0) {
+        format!("{key:?}{v}").hash(&mut hash);
+    }
+    format!("{:016x}", hash.finish())
 }
 
 /// The sums of `ist` for one planning. They stay right until the next run.
@@ -146,8 +191,12 @@ pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, reach: &Rea
     for (key, v) in &actual.sums {
         cells.entry(key.clone()).or_default().actual = Some(*v);
     }
+    let state = state(planned.iter().filter(|(k, _)| gate.admits(&k.0)));
     for (key, v) in planned {
         cells.entry(key).or_default().plan = Some(v);
+    }
+    for key in drafted(name, plan, version, db)?.into_keys() {
+        cells.entry(key).or_default().draft = true;
     }
     cells.retain(|key, _| gate.admits(&key.0));
     let measure = Field { name: plan.measure.0.clone(), ..fields.pop().ok_or("die Kennzahl fehlt")? };
@@ -180,15 +229,17 @@ pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, reach: &Rea
         totals.0[at].add(cell)?;
         totals.1.add(cell)?;
     }
-    Ok(Mask { texts: actual.texts.clone(), rows: fields, column, measure, across, lines, totals })
+    Ok(Mask { texts: actual.texts.clone(), rows: fields, column, measure, across, lines, totals, state })
 }
+
+/// One line of the journal: the `Merkmale`, the difference, and the value after it.
+pub type Written = (Vec<Value>, i64, i64);
 
 /// What an entry did.
 #[derive(Clone, Debug)]
 pub struct Done {
     pub message: String,
-    /// The `Merkmale`, the difference, and the value after it.
-    pub entries: Vec<(Vec<Value>, i64, i64)>,
+    pub entries: Vec<Written>,
 }
 
 const LOCKED: &str = "hier ist die Planung gesperrt";
@@ -392,25 +443,83 @@ pub fn take_back(p: &Project, name: &str, version: &str, done: &Done, reach: &Re
     Ok(Done { message: format!("Zurückgenommen. Geänderte Werte: {}.", entries.len()), entries })
 }
 
-fn append(name: &str, version: &str, entries: &[(Vec<Value>, i64, i64)], user: &str, store: &mut Store) -> Result<(), String> {
+fn append(name: &str, version: &str, entries: &[Written], user: &str, store: &mut Store) -> Result<(), String> {
+    append_to(name, &[(version, entries)], user, store)
+}
+
+/// Entries of several versions, all or nothing.
+fn append_to(name: &str, all: &[(&str, &[Written])], user: &str, store: &mut Store) -> Result<(), String> {
     let time = Value::Int64(now());
     let text = |s: &str| Value::Utf8(s.into());
-    let row = |(key, difference, _): &(Vec<Value>, i64, i64)| {
+    let row = |version: &str, (key, difference, _): &Written| {
         let end = [Value::Int64(*difference), text(user), time.clone()];
         std::iter::once(text(version)).chain(key.iter().cloned()).chain(end).collect::<Vec<_>>()
     };
-    let rows: Vec<_> = entries.iter().map(row).collect();
+    let rows: Vec<_> = all.iter().flat_map(|(v, entries)| entries.iter().map(|e| row(v, e))).collect();
     store.append_rows(&Journal::table(name), &rows).map_err(|e| format!("nicht gespeichert: {e}"))
 }
 
-/// Start a version with the values of `ist`. Only an untouched version, so that no entry is lost.
+/// The entries that take everything out of a draft again, and what is planned then.
+fn emptied(own: &BTreeMap<Key, i64>, planned: &BTreeMap<Key, i64>) -> Result<Vec<Written>, String> {
+    let entry = |(key, v): (&Key, &i64)| {
+        let back = v.checked_neg()?;
+        Some((key.0.clone(), back, planned.get(key).copied().unwrap_or(0).checked_add(back)?))
+    };
+    own.iter().map(entry).collect::<Option<_>>().ok_or("der Wert ist zu groß".into())
+}
+
+/// Give what a draft changes to everybody, all or nothing. `seen` is the `state` of the form that
+/// the user looked at: with other values below, they would publish sums that they never saw. What
+/// is locked or beyond their rights by now stays in the draft. The entries are those of the
+/// version that everybody sees.
+pub fn publish(p: &Project, name: &str, version: &str, seen: &str, reach: &Reach, user: &str, store: &mut Store) -> Result<Done, Refused> {
+    let plan = planning(p, name, version)?;
+    let gate = gate(p, plan, reach, store.database())?;
+    let (_, planned) = planned(name, plan, version, store.database())?;
+    let mut own = drafted(name, plan, version, store.database())?;
+    if own.is_empty() {
+        return Err(Refused::Wrong("dein Entwurf ändert nichts".into()));
+    }
+    if state(planned.iter().filter(|(k, _)| gate.admits(&k.0))) != seen {
+        return Err(Refused::Changed("inzwischen hat sich etwas geändert. Sieh dir die Werte an und veröffentliche dann noch einmal".into()));
+    }
+    let locks = Locks::read(name, plan, version, store.database());
+    let all = own.len();
+    own.retain(|key, _| gate.admits(&key.0) && !locks.holds(&key.0));
+    if own.is_empty() {
+        return Err(Refused::Wrong("alles, was dein Entwurf ändert, ist gesperrt oder außerhalb deiner Rechte".into()));
+    }
+    let entries: Vec<_> = own.iter().map(|(k, v)| (k.0.clone(), *v, planned.get(k).copied().unwrap_or(0))).collect();
+    append_to(name, &[(base(version), &entries), (version, &emptied(&own, &planned)?)], user, store)?;
+    let kept = match all - own.len() {
+        0 => String::new(),
+        n => format!(" Im Entwurf geblieben, weil gesperrt oder außerhalb deiner Rechte: {n}."),
+    };
+    Ok(Done { message: format!("Veröffentlicht. Geänderte Werte: {}.{kept}", own.len()), entries })
+}
+
+/// Empty a draft.
+pub fn discard(p: &Project, name: &str, version: &str, user: &str, store: &mut Store) -> Result<Done, Refused> {
+    let plan = planning(p, name, version)?;
+    let (_, planned) = planned(name, plan, version, store.database())?;
+    let own = drafted(name, plan, version, store.database())?;
+    if own.is_empty() {
+        return Err(Refused::Wrong("dein Entwurf ändert nichts".into()));
+    }
+    let entries = emptied(&own, &planned)?;
+    append(name, version, &entries, user, store)?;
+    Ok(Done { message: format!("Entwurf verworfen. Zurückgesetzte Werte: {}.", entries.len()), entries })
+}
+
+/// Start a version with the values of `ist`. Only one without any value but 0, so that no entry is
+/// lost, but the copy can be made again after it was taken back.
 pub fn copy_actual(p: &Project, name: &str, version: &str, user: &str, store: &mut Store) -> Result<Done, String> {
     let plan = planning(p, name, version)?;
     if Locks::read(name, plan, version, store.database()).any() {
-        return Err(format!("in '{version}' ist etwas gesperrt. Die Ist-Werte lassen sich nur in eine offene Version übernehmen"));
+        return Err(format!("in '{}' ist etwas gesperrt. Die Ist-Werte lassen sich nur in eine offene Version übernehmen", base(version)));
     }
-    if !planned(name, plan, version, store.database())?.1.is_empty() {
-        return Err(format!("in '{version}' steht schon etwas. Die Ist-Werte lassen sich nur in eine leere Version übernehmen"));
+    if !planned(name, plan, version, store.database())?.1.values().all(|v| *v == 0) {
+        return Err(format!("in '{}' steht schon etwas. Die Ist-Werte lassen sich nur in eine leere Version übernehmen", base(version)));
     }
     let entries: Vec<_> = actual(p, name, store.database())?.sums.into_iter().map(|(k, v)| (k.0, v, v)).collect();
     if entries.is_empty() {
