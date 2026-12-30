@@ -360,3 +360,75 @@ fn subqueries_in_from() {
     assert_eq!(rows("SELECT * FROM (SELECT id FROM t ORDER BY n DESC LIMIT 2)"), ["4", "5"]);
     assert_eq!(rows("SELECT id_1 FROM (SELECT id, n AS id FROM t) WHERE id = 1"), ["10"]);
 }
+
+#[test]
+fn exists_and_in_with_subqueries() {
+    let ids = |c: &str| rows(&format!("SELECT id FROM t WHERE {c}")).join("");
+    // u has the ids 1, 3, 3, 9 and the texts a, c, d, NULL.
+    assert_eq!(ids("EXISTS (SELECT 1 FROM u WHERE u.id = t.id)"), "13");
+    assert_eq!(ids("NOT EXISTS (SELECT * FROM u WHERE t.id = u.id)"), "245");
+    assert_eq!(ids("EXISTS (SELECT 1 FROM u WHERE u.id = t.id AND w > 1)"), "3");
+    assert_eq!(ids("EXISTS (SELECT 1 FROM u WHERE u.id = t.id AND w > x)"), "1");
+    assert_eq!(ids("EXISTS (SELECT 1 FROM u WHERE u.id <> t.id AND u.g = t.g)"), "3");
+    assert_eq!(ids("EXISTS (SELECT 1 FROM u)"), "12345");
+    assert_eq!(ids("NOT EXISTS (SELECT 1 FROM empty)"), "12345");
+    // Without GROUP BY there is always a group.
+    assert_eq!(ids("EXISTS (SELECT count(*) FROM empty)"), "12345");
+    assert_eq!(ids("id IN (SELECT id FROM u)"), "13");
+    assert_eq!(ids("id NOT IN (SELECT id FROM u) AND b"), "4");
+    assert_eq!(ids("id + 6 IN (SELECT id FROM u)"), "3");
+    assert_eq!(ids("id IN (SELECT id FROM u GROUP BY id HAVING count(*) > 1)"), "3");
+    assert_eq!(ids("n IN (SELECT 10 * id FROM u WHERE u.g <> t.g)"), "3");
+    // A NULL in the list makes NOT IN fail or be unknown, and so does one before it.
+    assert_eq!(ids("g NOT IN (SELECT g FROM u)"), "");
+    assert_eq!(ids("g NOT IN (SELECT g FROM u WHERE g IS NOT NULL)"), "25");
+    assert_eq!(ids("g NOT IN (SELECT g FROM u WHERE id > 99)"), "12345");
+    assert_eq!(ids("g NOT IN (SELECT g FROM u WHERE u.id = t.id + 4)"), "1234");
+    assert_eq!(ids("g NOT IN (SELECT g FROM u WHERE u.id = t.id)"), "2345");
+    // Earlier parts still guard later ones, on either side of a subquery.
+    assert_eq!(ids("id > 3 AND id IN (SELECT n / 10 FROM t) AND 1 / (id - 3) = 1"), "4");
+    assert_eq!(ids("id IN (SELECT id FROM t WHERE id > 3) AND 1 / (id - 3) = 1"), "4");
+    // The inner name wins.
+    assert_eq!(ids("EXISTS (SELECT 1 FROM u WHERE id = 9 AND t.id = 2)"), "2");
+}
+
+#[test]
+fn subqueries_as_values() {
+    let ids = |c: &str| rows(&format!("SELECT id FROM t WHERE {c}")).join("");
+    assert_eq!(ids("id > (SELECT avg(id) FROM u)"), "5");
+    assert_eq!(ids("id = (SELECT max(id) FROM u WHERE id < 5) OR id = (SELECT min(id) FROM u)"), "13");
+    assert_eq!(ids("id = (SELECT id FROM u ORDER BY w LIMIT 1)"), "1");
+    // No row is NULL.
+    assert_eq!(ids("(SELECT id FROM u WHERE id > 99 LIMIT 1) IS NULL"), "12345");
+    assert_eq!(ids("(SELECT max(id) FROM u HAVING count(*) > 9) IS NULL"), "12345");
+    assert_eq!(ids("(SELECT sum(w) FROM u WHERE u.id = t.id) > 1"), "3");
+    assert_eq!(ids("(SELECT sum(w) FROM u WHERE u.id = t.id) IS NULL"), "245");
+    // Where nothing matches a count is 0, also inside an expression.
+    assert_eq!(ids("(SELECT count(*) FROM u WHERE u.id = t.id) = 0"), "245");
+    assert_eq!(ids("(SELECT count(*) + count(DISTINCT g) FROM u WHERE u.id = t.id) * 5 = 2 * id + 14"), "3");
+    assert_eq!(ids("(SELECT CASE WHEN count(*) = 0 THEN 7 ELSE max(id) END FROM u WHERE u.id = t.id) = 7"), "245");
+    assert_eq!(rows("SELECT g, count(*) FROM t GROUP BY g HAVING count(*) > (SELECT min(id) FROM u) AND g < (SELECT max(g) FROM u)"), ["a 2", "b 2"]);
+    // Subqueries inside subqueries.
+    assert_eq!(ids("id IN (SELECT id FROM u WHERE w < (SELECT max(w) FROM u v WHERE v.id = u.id))"), "3");
+}
+
+#[test]
+fn with_definitions() {
+    let q = "WITH a AS (SELECT id, n FROM t WHERE id > 1), b(k) AS (SELECT id + 1 FROM a) SELECT a.id, k FROM a, b WHERE k = a.id";
+    assert_eq!(rows(q), ["3 3", "4 4", "5 5"]);
+    // A definition hides a table, but not from itself.
+    assert_eq!(rows("WITH t AS (SELECT id FROM t WHERE id = 2) SELECT * FROM t"), ["2"]);
+    assert_eq!(rows("WITH a AS (SELECT id FROM t) SELECT count(*) FROM (WITH a AS (SELECT id FROM u) SELECT * FROM a) q"), ["4"]);
+    assert_eq!(rows("WITH a(p, q) AS (SELECT id, n FROM t) SELECT z, q FROM a AS b(z) WHERE z = (SELECT max(p) FROM a)"), ["5 50"]);
+    assert_eq!(names("WITH a(p) AS (SELECT id, n FROM t) SELECT * FROM a"), ["p", "n"]);
+}
+
+#[test]
+fn substrings() {
+    let one = |e: &str| rows(&format!("SELECT {e} AS v FROM t WHERE id = 1")).remove(0);
+    assert_eq!(one("substring('größer' FROM 3 FOR 2)"), "öß");
+    assert_eq!(one("SUBSTRING('größer', 5)"), "er");
+    assert_eq!(one("substr('ab' FROM 9) = ''"), "true");
+    assert_eq!(one("substring(CAST(NULL AS VARCHAR), 1, 1)"), "NULL");
+    assert_eq!(rows("SELECT id FROM t WHERE substring(g, 1, 1) IN ('b', 'c')"), ["2", "5"]);
+}
