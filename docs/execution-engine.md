@@ -41,6 +41,21 @@ and one aggregation. The [engine](engine.md) chooses among the three.
 All `unsafe` code of this crate is in the AVX2 part of `kernels.rs`. It is reachable only after runtime
 CPU detection and is tested against the portable versions.
 
+## Memory limit
+
+A query that would hold more than `Limits::max_bytes`, 2 GiB by default, fails with `ResourceLimit`. All
+threads of a query share one counter. Arrays are counted before they are allocated, and while one
+grows, the old and the new copy both count. Texts are counted after each batch. When dropped,
+memory is given back. Tables are not counted, nor are buffers of fixed size per thread, about 1 MiB each.
+
+`tests/memory.rs` compares this with what the allocator hands out, for ten query shapes, 1 and 8 threads
+and limits from 1 MiB to 1 GiB. The worst peak, less 1 MiB per thread and one more, was 1.25 times the
+limit; the test allows twice.
+
+A grouping that scatters rows leaves half of the limit free. Beyond that it groups locally, which needs less
+memory if there are few groups. The reference interpreter counts its boxed rows, so it needs other
+limits than the vectorized backend. JIT and GPU keep at most 65,536 groups and do not count them.
+
 ## Stopping a query
 
 `execute_with` takes a `Cancel` token, which fires by hand or at a deadline. Every loop over

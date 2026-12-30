@@ -36,6 +36,8 @@ pub(super) struct JoinTable<'a> {
     next: Vec<u32>,
     /// No key occurs twice, so `next` need not be followed.
     unique: bool,
+    /// The memory of all of this.
+    held: Held<'a>,
 }
 
 /// Hash the keys of some rows, leaving out those with a NULL.
@@ -321,25 +323,37 @@ impl<'a> Exec<'a> {
         self.opts.threads.min(rows.div_ceil(self.opts.batch * MORSEL_BATCHES)).max(1)
     }
 
-    /// The build side as whole columns, and its number of rows.
-    fn build_side(&self, right: &'a Node, types: &[Option<DataType>], read: &[bool]) -> Result<(Vec<Vector<'a>>, usize)> {
+    /// The build side as whole columns with their memory, and its number of rows.
+    fn build_side(&self, right: &'a Node, types: &[Option<DataType>], read: &[bool]) -> Result<(Vec<Vector<'a>>, Held<'a>, usize)> {
         let p = self.pipeline(right, read)?;
         if let (Source::Table { cols, rows, .. }, []) = (&p.source, &p.ops[..]) {
             // A whole table is used where it is.
-            self.limits.check(*rows)?;
             let unused = || Vector { data: Data::Unused, valid: None };
             let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| read_column(c, 0, *rows));
-            return Ok((cols.iter().map(read).collect(), *rows));
+            // Except for texts, for which it needs an array of references.
+            let texts = cols.iter().flatten().filter(|c| matches!(c.data(), ColumnData::Utf8 { .. })).count();
+            let held = self.memory.hold(texts * rows * size_of::<Cow<str>>())?;
+            return Ok((cols.iter().map(read).collect(), held, *rows));
         }
-        let held = AtomicUsize::new(0);
-        let parts = self.fold(&p, || self.collector(types, &held))?;
-        let count = held.load(Ordering::Relaxed);
+        let parts = self.fold(&p, || self.collector(types))?;
+        let count = parts.iter().map(|p| p.len).sum();
+        let mut held = self.memory.nothing();
         let mut by_col: Vec<Vec<Gathered>> = types.iter().map(|_| vec![]).collect();
         for p in parts {
             by_col.iter_mut().zip(p.cols).for_each(|(c, g)| c.push(g));
+            held.join(p.held);
         }
-        let cols = by_col.into_iter().zip(types).map(|(pieces, t)| Ok(self.concat(pieces, count)?.finish(*t)));
-        Ok((cols.collect::<Result<_>>()?, count))
+        let mut cols = vec![];
+        for (pieces, t) in by_col.into_iter().zip(types) {
+            // The pieces are freed once they are copied, except for the texts.
+            let copied = if pieces.len() > 1 { pieces.iter().map(|p| p.bytes() - p.text).sum() } else { 0 };
+            if copied > 0 {
+                held.add(count * Gathered::width(*t))?;
+            }
+            cols.push(self.concat(pieces, count)?.finish(*t));
+            held.sub(copied);
+        }
+        Ok((cols, held, count))
     }
 
     /// Join the pieces of one column that the workers gathered.
@@ -347,6 +361,7 @@ impl<'a> Exec<'a> {
         if pieces.len() == 1 {
             return Ok(pieces.remove(0));
         }
+        let text = pieces.iter().map(|p| p.text).sum();
         let valid = if pieces.iter().all(|p| p.valid.is_empty()) {
             vec![]
         } else {
@@ -377,7 +392,7 @@ impl<'a> Exec<'a> {
             }
             _ => Data::Unused,
         };
-        Ok(Gathered { data, len: count, valid })
+        Ok(Gathered { data, len: count, valid, text })
     }
 
     fn run_all(&self, jobs: Vec<Job>) -> Result<()> {
@@ -405,7 +420,7 @@ impl<'a> Exec<'a> {
     ) -> Result<JoinTable<'a>> {
         let types = self.types(right)?;
         let gathered: Vec<_> = types.iter().zip(read).map(|(t, r)| r.then_some(*t)).collect();
-        let (cols, count) = self.build_side(right, &gathered, read)?;
+        let (cols, held, count) = self.build_side(right, &gathered, read)?;
         if count >= u32::MAX as usize {
             return Err(Error::ResourceLimit("join build side exceeds 2^32 rows".into()));
         }
@@ -420,6 +435,7 @@ impl<'a> Exec<'a> {
             index: JoinIndex::Dense { min: 0, first: vec![] },
             next: vec![],
             unique: true,
+            held,
         };
         if on.len() == 1 && types[table.build_keys[0]] == DataType::Int64 {
             let c = table.build_keys[0];
@@ -457,7 +473,7 @@ impl<'a> Exec<'a> {
     }
 
     /// Bring the output columns into key order. False, with nothing changed, if a key
-    /// occurs twice or a column is not made of plain numbers.
+    /// occurs twice, a column is not made of plain numbers or the memory is too small.
     fn store_by_key(&self, t: &mut JoinTable<'a>, count: usize, min: i64, range: usize) -> Result<bool> {
         let simple = |(v, t): (&Vector, &Option<DataType>)| {
             t.is_none() || v.valid.is_none() && matches!(v.data, Data::I64(_) | Data::F64(_))
@@ -465,6 +481,9 @@ impl<'a> Exec<'a> {
         if range >= u32::MAX as usize || !t.cols.iter().zip(&t.build_types).all(simple) {
             return Ok(false);
         }
+        let Ok(mut held) = self.memory.hold(range * (1 + 8 * t.build_types.iter().flatten().count())) else {
+            return Ok(false);
+        };
         let alone = self.workers(count) == 1;
         let keys = &t.cols[t.build_keys[0]];
         let present = atomics!(AtomicU8, range);
@@ -510,12 +529,15 @@ impl<'a> Exec<'a> {
         };
         t.cols = new.into_iter().zip(&t.build_types).map(back).collect();
         let present = if found.into_inner() == range { vec![] } else { plain!(present) };
+        held.sub(range - present.len());
+        t.held = held;
         t.index = JoinIndex::Direct { min, rows: range, present };
         Ok(true)
     }
 
     fn index_dense(&self, t: &mut JoinTable<'a>, count: usize, min: i64, range: usize) -> Result<()> {
         let alone = self.workers(count) == 1;
+        t.held.add(4 * (range + count))?;
         let (first, next) = (atomics!(AtomicU32, range), atomics!(AtomicU32, count));
         let twice = AtomicBool::new(false);
         self.by_rows(count, |rows| {
@@ -539,6 +561,7 @@ impl<'a> Exec<'a> {
         let alone = self.workers(count) == 1;
         // At most half full, so that searches are short and always end.
         let size = (2 * count).next_power_of_two().max(2);
+        t.held.add(8 * size + 4 * count)?;
         let (slots, next) = (atomics!(AtomicU64, size), atomics!(AtomicU32, count));
         let (twice, hash) = (AtomicBool::new(false), IntHash::new());
         self.by_rows(count, |rows| {

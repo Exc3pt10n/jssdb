@@ -126,7 +126,7 @@ fn a_join_stops_although_one_batch_yields_billions_of_rows() {
 #[test]
 fn a_nested_loop_of_the_reference_stops() {
     let db = db(200_000);
-    // Without a match, so the row limit does not end it either.
+    // Without a match, so the memory limit does not end it either.
     let n = scan("t", &[0]).join(scan("t", &[1]).filter(cmp(CmpOp::Gt, col(0), int(1))), &[(0, 0)]);
     assert_endless_query_stops(n.aggregate(vec![], count()), &db, Backend::Reference);
 }

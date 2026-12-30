@@ -11,14 +11,14 @@
 | 6 GPU | Done for scans with one aggregation |
 | 7 Persistence | Done: create, append, replace, drop, crash recovery. No transactions |
 | 8 SQL and server | Done for a [subset](sql.md) and a [local server](server.md) |
-| 9 System optimization | Partly: concurrency and row budgets measured. NUMA does not apply to the one-socket machine |
+| 9 System optimization | Partly: concurrency and memory limits. NUMA does not apply to the one-socket machine |
 
 The [sprint of January 2027](sprints/2027-01.md) brought parallel joins and sorts, cancellation and opening
-databases with damaged tables. Since then the server limits how many queries run at once.
+databases with damaged tables. Since then the server limits how many queries run at once, and each query
+has a memory limit in bytes.
 
 ## Next, by measured need
 
-1. **Memory budget in bytes** instead of rows.
-2. **Joint choice of layout and kernel**, the original question. Compare it with choosing each
+1. **Joint choice of layout and kernel**, the original question. Compare it with choosing each
    separately on one workload. Reject if the joint choice gains less than its search costs.
-3. **Standard benchmarks.** TPC-H and ClickBench need dates, decimals and more SQL.
+2. **Standard benchmarks.** TPC-H and ClickBench need dates, decimals and more SQL.

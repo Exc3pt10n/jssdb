@@ -14,8 +14,10 @@
   be [set aside](storage-design.md#damaged-table-files), but nothing is recovered from them.
 
 **Resources**
-- Row limits exist (50M materialised rows by default), but no byte budget. Running out of
-  memory aborts the process.
+- The [memory limit](execution-engine.md#memory-limit) holds per query, 2 GiB by default, not for all
+  together. Tables, finished results, loading and the bounded state of the JIT and the GPU are not
+  counted. Running out of memory still aborts the process.
+- Nothing is moved to disk: a query that needs more memory than allowed fails.
 - A cancelled query stops at the next check, not at once: about every 65,536 rows on the CPU, and
   between chunks on the GPU. Compiling, and a sort in the reference interpreter, run to their end.
 - The server runs at most 8 queries at once, in order of arrival. Eight long queries make all others

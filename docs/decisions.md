@@ -99,6 +99,14 @@ threads each reach only 151. A query keeps its first share, since taking threads
 would need more coordination. The learner treats each share as a query of its own, because the fastest
 backend may depend on it.
 
+**Kept: a memory limit in bytes instead of rows.** A row says little: a group with one float sum takes
+about 600 bytes, so the 50M rows allowed before could mean 30 GB. Each query has its own limit. One for
+all together would make it depend on the neighbours whether a query fails.
+
+**Found by measuring memory: a result array 70 times too large.** `collect` reuses the allocation it reads
+from, here that of the exact sums, for one float each. Grouping 400,000 rows into as many groups on 8
+threads held 251 MiB at its peak, and holds 91 now.
+
 **Rejected: other batch sizes.** 1024, 2048 and 4096 rows made no difference.
 
 **Reverted: `as_chunks` in the AVX2 kernels.** Suggested by the linter, it made `sum_int` 40% and

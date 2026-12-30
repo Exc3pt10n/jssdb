@@ -1,6 +1,7 @@
 //! The reference interpreter. Optimised for being obviously right, not fast.
 
-use crate::{Limits, sort_rows};
+use crate::memory::{Held, Memory, heap, row_bytes};
+use crate::sort_rows;
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Expr, Node};
 use jssdb_storage::Database;
 use jssdb_types::{Cancel, Error, ExactSum, Result, Value, canonical_f64};
@@ -8,22 +9,30 @@ use std::collections::BTreeMap;
 
 type Row = Vec<Value>;
 
+/// Count a row and return it.
+fn keep(row: Row, held: &mut Held) -> Result<Row> {
+    held.add(row_bytes(row.len()) + row.iter().map(heap).sum::<usize>())?;
+    Ok(row)
+}
+
 /// `cancel` is checked in every loop over rows, but not within a sort.
-pub fn run(node: &Node, db: &Database, limits: Limits, cancel: &Cancel) -> Result<Vec<Row>> {
-    let run = |input: &Node| run(input, db, limits, cancel);
+pub fn run<'m>(node: &Node, db: &Database, memory: &'m Memory, cancel: &Cancel) -> Result<(Vec<Row>, Held<'m>)> {
+    let run = |input: &Node| run(input, db, memory, cancel);
+    let mut held = memory.nothing();
     let rows = match node {
         Node::Scan { table, columns } => {
             let t = db.table(table).expect("dependencies were checked");
-            limits.check(t.rows())?;
             let row = |r| {
                 cancel.check_at(r)?;
-                Ok(columns.iter().map(|c| t.columns()[*c].get(r)).collect())
+                keep(columns.iter().map(|c| t.columns()[*c].get(r)).collect(), &mut held)
             };
             (0..t.rows()).map(row).collect::<Result<_>>()?
         }
         Node::Filter { predicate, input } => {
+            let (rows, all) = run(input)?;
+            held = all;
             let mut out = Vec::new();
-            for (i, row) in run(input)?.into_iter().enumerate() {
+            for (i, row) in rows.into_iter().enumerate() {
                 cancel.check_at(i)?;
                 if matches!(eval(predicate, &row)?, Value::Bool(true)) {
                     out.push(row);
@@ -34,15 +43,17 @@ pub fn run(node: &Node, db: &Database, limits: Limits, cancel: &Cancel) -> Resul
         Node::Project { exprs, input } => {
             let project = |(i, row): (usize, &Row)| {
                 cancel.check_at(i)?;
-                exprs.iter().map(|(_, e)| eval(e, row)).collect()
+                keep(exprs.iter().map(|(_, e)| eval(e, row)).collect::<Result<_>>()?, &mut held)
             };
-            run(input)?.iter().enumerate().map(project).collect::<Result<_>>()?
+            let (rows, _input) = run(input)?;
+            rows.iter().enumerate().map(project).collect::<Result<_>>()?
         }
         Node::Aggregate { keys, aggs, input } => {
-            aggregate(keys, aggs, &run(input)?, limits, cancel)?
+            let (rows, _input) = run(input)?;
+            aggregate(keys, aggs, &rows, &mut held, cancel)?
         }
         Node::Join { on, left, right } => {
-            let (l, r) = (run(left)?, run(right)?);
+            let ((l, _left), (r, _right)) = (run(left)?, run(right)?);
             let hit = |a: &Row, b: &Row| {
                 on.iter().all(|(i, j)| !a[*i].is_null() && !b[*j].is_null() && a[*i] == b[*j])
             };
@@ -52,25 +63,26 @@ pub fn run(node: &Node, db: &Database, limits: Limits, cancel: &Cancel) -> Resul
                     cancel.check_at(pairs)?;
                     pairs += 1;
                     if hit(a, b) {
-                        out.push([a.as_slice(), b.as_slice()].concat());
+                        out.push(keep([a.as_slice(), b.as_slice()].concat(), &mut held)?);
                     }
                 }
-                limits.check(out.len())?;
             }
             out
         }
         Node::Sort { keys, input } => {
-            let mut rows = run(input)?;
+            let (mut rows, all) = run(input)?;
+            held = all;
             sort_rows(&mut rows, keys);
             rows
         }
         Node::Limit { count, input } => {
-            let mut rows = run(input)?;
+            let (mut rows, all) = run(input)?;
+            held = all;
             rows.truncate(usize::try_from(*count).unwrap_or(usize::MAX));
             rows
         }
     };
-    Ok(rows)
+    Ok((rows, held))
 }
 
 /// Both operands of every operator are evaluated, AND and OR included, so
@@ -161,7 +173,7 @@ fn aggregate(
     keys: &[(String, Expr)],
     aggs: &[Aggregate],
     rows: &[Row],
-    limits: Limits,
+    held: &mut Held,
     cancel: &Cancel,
 ) -> Result<Vec<Row>> {
     let mut groups: BTreeMap<Key, Vec<Vec<Value>>> = BTreeMap::new();
@@ -171,15 +183,19 @@ fn aggregate(
     for (i, row) in rows.iter().enumerate() {
         cancel.check_at(i)?;
         let key = keys.iter().map(|(_, e)| eval(e, row).map(canonical)).collect::<Result<_>>()?;
+        let before = groups.len();
         let group = groups.entry(Key(key)).or_insert_with(|| vec![Vec::new(); aggs.len()]);
         for (a, seen) in aggs.iter().zip(group) {
             // COUNT(*) counts rows; everything else ignores NULL inputs.
             let v = a.arg.as_ref().map_or(Ok(Value::Bool(true)), |e| eval(e, row))?;
             if !v.is_null() {
+                held.add(size_of::<Value>() + heap(&v))?;
                 seen.push(v);
             }
         }
-        limits.check(groups.len())?;
+        if groups.len() > before {
+            held.add(row_bytes(keys.len()) + aggs.len() * size_of::<Row>())?;
+        }
     }
     groups
         .into_iter()

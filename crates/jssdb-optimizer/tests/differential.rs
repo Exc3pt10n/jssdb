@@ -165,7 +165,7 @@ fn env(name: &str, default: u64) -> u64 {
 
 fn campaign(part: u64) {
     let (seed, cases) = (env("JSSDB_SEED", 1), env("JSSDB_CASES", 6_000));
-    let limits = Limits { max_materialized_rows: 200_000 };
+    let limits = Limits { max_bytes: 40 << 20 };
     let (mut ok, mut failed, mut non_empty, mut changed, mut skipped) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for case in 0..cases {
         let id = seed << 40 | part << 32 | case;
@@ -188,10 +188,11 @@ fn campaign(part: u64) {
         assert!(joins || e.rows <= input * (1.0 + 1e-9), "case {id}: {e:?}");
         let want = execute(&v, &db, Backend::Reference, limits);
         if matches!(want, Err(Error::ResourceLimit(_))) { skipped += 1; continue; }
-        let got = execute(&new, &db, Backend::Reference, limits);
+        // Rewritten plans and other backends may need more memory.
+        let got = execute(&new, &db, Backend::Reference, Limits::default());
         assert!(agree(&want, &got), "case {id}\n{}\nrewritten\n{}\nwant {want:?}\ngot {got:?}", print(&p), print(new.plan()));
         let options = VectorOptions::default().with_threads(r.pick(&[1, 3])).with_batch(r.pick(&[64, 2048]));
-        let fast = execute(&new, &db, Backend::Vectorized(options), limits);
+        let fast = execute(&new, &db, Backend::Vectorized(options), Limits::default());
         assert!(agree(&want, &fast), "vectorized, case {id}\n{}\nrewritten\n{}\nwant {want:?}\ngot {fast:?}", print(&p), print(new.plan()));
         match &want {
             Ok(q) => { ok += 1; non_empty += u64::from(!q.rows.is_empty()); }

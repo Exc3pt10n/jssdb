@@ -42,6 +42,7 @@ RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectoriz
         --threads N   --time   --check (compare with the reference backend)
         --telemetry FILE (calibrates auto)
         --timeout MS (stop a query after this time; 0: never, the default except for serve)
+        --memory MIB (stop a query that holds more; default 2048)
 
 CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8.";
 
@@ -72,6 +73,7 @@ struct Options {
     rows: Option<usize>,
     timeout: Option<u64>,
     running: Option<usize>,
+    memory: Option<usize>,
 }
 
 fn options(args: &[String]) -> AnyResult<Options> {
@@ -92,6 +94,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--port" => o.port = value()?.parse()?,
             "--rows" => o.rows = Some(value()?.parse()?),
             "--timeout" => o.timeout = Some(value()?.parse()?),
+            "--memory" => o.memory = Some(value()?.parse()?),
             "--running" => o.running = Some(value()?.parse()?),
             "--check" => o.check = true,
             "--salvage" => o.salvage = true,
@@ -125,6 +128,10 @@ impl Options {
     /// The time limit for one query; none if not given or 0.
     fn limit(&self) -> Option<Duration> {
         self.timeout.filter(|ms| *ms > 0).map(Duration::from_millis)
+    }
+
+    fn limits(&self) -> Limits {
+        self.memory.map_or(Limits::default(), |mib| Limits { max_bytes: mib.saturating_mul(1 << 20) })
     }
 
     /// A token for a query that starts now.
@@ -169,7 +176,7 @@ impl Options {
     }
 
     fn engine(&self, db: &Database, gpu: bool) -> AnyResult<Engine> {
-        let mut e = EngineOptions { gpu, ..EngineOptions::default() };
+        let mut e = EngineOptions { gpu, limits: self.limits(), ..EngineOptions::default() };
         e.threads = self.threads.unwrap_or(e.threads);
         let engine = Engine::new(e);
         if let Some(f) = &self.telemetry {
@@ -272,8 +279,9 @@ fn serve(o: &Options, db: Database) -> AnyResult<()> {
         }
         "vectorized" => {
             let v = o.threads.map_or(VectorOptions::default(), |t| VectorOptions::default().with_threads(t));
+            let limits = o.limits();
             Box::new(move |p, db, running, cancel| {
-                execute_with(p, db, Backend::Vectorized(v.split(running)), Limits::default(), cancel)
+                execute_with(p, db, Backend::Vectorized(v.split(running)), limits, cancel)
             })
         }
         b => return Err(format!("serve supports auto and vectorized, not '{b}'").into()),
@@ -303,7 +311,7 @@ fn show(r: &QueryResult) {
 
 fn timed(p: &ValidatedPlan, db: &Database, b: Backend, o: &Options) -> AnyResult<QueryResult> {
     let t = Instant::now();
-    let r = execute_with(p, db, b, Limits::default(), &o.cancel())?;
+    let r = execute_with(p, db, b, o.limits(), &o.cancel())?;
     if o.time {
         eprintln!("{:.3} ms, {} rows", t.elapsed().as_secs_f64() * 1e3, r.rows.len());
     }

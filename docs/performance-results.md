@@ -154,7 +154,7 @@ passes. The advisor rejected it in the 200-pass run, which was right for that le
 Dictionary-encoding `t.s` shrinks it from 141 to 38 MiB in 0.16 s. One `group_5_text` on one
 thread saves more than that.
 
-## Concurrent clients and row budgets
+## Concurrent clients and memory limits
 
 `sprint-2027-01-clients.json`; a mix of all queries.
 
@@ -191,8 +191,11 @@ Small tables would gain a little more from no limit, large ones from a lower one
 confined to the performance cores the gain at 10M rows is small: 331 against 297 to 314. All of this was measured
 inside one process with the server's gate, without the network. The automatic backend choice was not measured.
 
-`group_many` (2M groups) takes 72 ms with the default budget of 50M rows, 148 ms at 4M, 170 ms at
-2.5M, and is refused at 1M.
+`group_many` (2M groups, 10M rows) takes 39 to 41 ms with a memory limit of 256 MiB or more and is refused at 128 MiB.
+
+Counting the memory costs little. Alternating the programs before and after at 10M rows, most queries
+changed by less than 2%, `sort_1pct` got 2 to 9% slower on one thread and 6% on 16, and `group_many` 4%
+on one thread. Larger differences came and went with both programs.
 
 ## Persistence
 

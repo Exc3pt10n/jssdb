@@ -322,13 +322,18 @@ fn large_input_paths_match_reference() {
         }
     });
 
-    // Too small a budget to scatter all rows: workers fall back, results stay.
-    let p = scan("t", &[0, 4]).aggregate(vec![("w", col(1))], vec![agg("n", AggFunc::Count, None)]);
-    let v = validate(p.into_plan(&db), &db).unwrap();
+    // The range of the keys promises many groups, so rows are scattered at once. That
+    // needs 3 MiB or more, but there are only two groups: workers fall back.
+    let rows2: Vec<_> = (0..ROWS).map(|i| vec![Value::Int64(i % 2 * ROWS), Value::Int64(i)]).collect();
+    let fields = vec![Field::new("g", DataType::Int64, false), Field::new("i", DataType::Int64, false)];
+    db.insert("two", Table::from_rows(fields, &rows2).unwrap());
+    let sum = vec![agg("s", AggFunc::Sum, Some(col(1)))];
+    let v = validate(scan("two", &[0, 1]).aggregate(vec![("g", col(0))], sum).into_plan(&db), &db).unwrap();
     let options = VectorOptions::default().with_threads(8).with_batch(256);
-    let tight = Limits { max_materialized_rows: 155_000 };
     let want = execute(&v, &db, Backend::Vectorized(options.with_threads(1)), Limits::default()).unwrap();
-    assert!(want.same_as(&execute(&v, &db, Backend::Vectorized(options), tight).unwrap()));
+    for tight in [1 << 20, 2 << 20, 4 << 20] {
+        assert!(want.same_as(&execute(&v, &db, Backend::Vectorized(options), Limits { max_bytes: tight }).unwrap()));
+    }
 
     // Joins against a hash-map model: the reference is quadratic.
     let mut model = std::collections::HashMap::<i64, i64>::new();
@@ -416,7 +421,7 @@ fn large_join_builds_match_reference() {
     assert!(matched as u64 * 2 > cases);
 }
 
-/// The row limit counts the build side, wherever its rows come from.
+/// The limit counts the build side, wherever its rows come from.
 #[test]
 fn build_rows_count_against_the_limit() {
     let mut r = Rng(5);
@@ -431,9 +436,9 @@ fn build_rows_count_against_the_limit() {
         let v = validate(p.into_plan(&db), &db).unwrap();
         for threads in [1, 4] {
             let o = Backend::Vectorized(VectorOptions::default().with_batch(64).with_threads(threads));
-            let run = |rows| execute(&v, &db, o, Limits { max_materialized_rows: rows });
-            assert!(run(3_000).is_ok());
-            assert!(matches!(run(2_999), Err(Error::ResourceLimit(_))));
+            let run = |bytes| execute(&v, &db, o, Limits { max_bytes: bytes });
+            assert!(run(1 << 20).is_ok());
+            assert!(matches!(run(12_000), Err(Error::ResourceLimit(_))));
         }
     }
 }
