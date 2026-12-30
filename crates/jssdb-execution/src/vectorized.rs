@@ -327,6 +327,15 @@ impl<'a> Eval<'_, 'a> {
                 };
                 Vector { data, valid: a.valid }
             }
+            Expr::DatePart(p, a) => {
+                let a = self.eval(a)?;
+                let data = match &a.data {
+                    Data::I64(d) => Data::I64(d.iter().map(|x| p.of(*x)).collect()),
+                    Data::ConstI64(c) => Data::ConstI64(p.of(*c)),
+                    _ => unreachable!("validated operand types"),
+                };
+                Vector { data, valid: a.valid }
+            }
             Expr::If(c, a, b) => {
                 let c = self.eval(c)?;
                 let yes = active(self.bools(&c), &c.valid);
@@ -741,7 +750,7 @@ fn infallible(e: &Expr) -> bool {
         Expr::Column(_) | Expr::Literal(..) => true,
         Expr::Arith(..) => false,
         Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => infallible(a) && infallible(b),
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) => infallible(a),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) => infallible(a),
         Expr::If(c, a, b) => infallible(c) && infallible(a) && infallible(b),
     }
 }
@@ -902,7 +911,7 @@ fn mark(e: &Expr, used: &mut [bool]) {
             mark(a, used);
             mark(b, used);
         }
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) => mark(a, used),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) => mark(a, used),
         Expr::If(c, a, b) => [c, a, b].into_iter().for_each(|e| mark(e, used)),
     }
 }

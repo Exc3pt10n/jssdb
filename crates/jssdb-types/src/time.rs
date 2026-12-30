@@ -11,19 +11,48 @@ pub fn parse_date(s: &str) -> Option<i64> {
         return None;
     }
     let (y, m, d) = (digits(&s[..4])?, digits(&s[5..7])?, digits(&s[8..])?);
-    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-    let last = match m {
-        2 => 28 + i64::from(leap),
-        4 | 6 | 9 | 11 => 30,
-        1..=12 => 31,
-        _ => return None,
-    };
-    if y == 0 || !(1..=last).contains(&d) {
+    if y == 0 || !(1..=12).contains(&m) || !(1..=month_length(y, m)).contains(&d) {
         return None;
     }
+    Some(days_until(y, m, d))
+}
+
+/// Days from 1970-01-01 to a day of the years 0001 to 9999.
+fn days_until(y: i64, m: i64, d: i64) -> i64 {
     // Years starting in March, so that the leap day comes last.
     let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
-    Some(y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 1 - 719_468)
+    y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 1 - 719_468
+}
+
+/// The last day of a month.
+fn month_length(y: i64, m: i64) -> i64 {
+    match m {
+        2 => 28 + i64::from(y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)),
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Year, month and day.
+pub fn civil(days: i64) -> (i64, i64, i64) {
+    // Whole cycles of 400 years keep the sum in range for the largest numbers.
+    let (days, before) = if days > 0 { (days - 5 * 146_097, 5) } else { (days, 0) };
+    let z = days + 719_468;
+    let (era, day) = (z.div_euclid(146_097) + before, z.rem_euclid(146_097));
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let m = (5 * day + 2) / 153;
+    let d = day - (153 * m + 2) / 5 + 1;
+    if m < 10 { (era * 400 + year, m + 3, d) } else { (era * 400 + year + 1, m - 9, d) }
+}
+
+/// The same day some months later, or the last day of a shorter month. `None` if that is
+/// outside the years 0001 to 9999.
+pub fn add_months(days: i64, months: i64) -> Option<i64> {
+    let (y, m, d) = civil(days);
+    let months = y.checked_mul(12)?.checked_add(m - 1)?.checked_add(months)?;
+    let (y, m) = (months.div_euclid(12), months.rem_euclid(12) + 1);
+    (1..=9999).contains(&y).then(|| days_until(y, m, d.min(month_length(y, m))))
 }
 
 /// A date, alone or followed by a space or `T` and `HH:MM[:SS[.ffffff]]`.
@@ -58,14 +87,7 @@ fn digits(s: &str) -> Option<i64> {
 }
 
 pub fn format_date(days: i64) -> String {
-    // Wider, because any i64 may be stored.
-    let z = i128::from(days) + 719_468;
-    let (era, day) = (z.div_euclid(146_097), z.rem_euclid(146_097));
-    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
-    let day = day - (365 * year + year / 4 - year / 100);
-    let m = (5 * day + 2) / 153;
-    let d = day - (153 * m + 2) / 5 + 1;
-    let (y, m) = if m < 10 { (era * 400 + year, m + 3) } else { (era * 400 + year + 1, m - 9) };
+    let (y, m, d) = civil(days);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
@@ -95,8 +117,20 @@ mod tests {
             assert!(parse_date(&s) == Some(d) && s > before, "{d} {s}");
             before = s;
         }
-        format_date(i64::MIN);
+        assert_eq!(format_date(i64::MIN), "-25252734927764585-06-07");
+        assert_eq!(format_date(i64::MAX), "25252734927768524-07-27");
         format_timestamp(i64::MAX);
+    }
+
+    #[test]
+    fn months() {
+        let add = |d: &str, m| add_months(parse_date(d).unwrap(), m).map(format_date);
+        for (d, m, want) in [("1994-01-01", 12, "1995-01-01"), ("1995-12-31", 2, "1996-02-29"), ("1995-12-31", -10, "1995-02-28"),
+            ("2000-03-15", -3, "1999-12-15"), ("0001-01-01", 0, "0001-01-01"), ("9999-11-30", 1, "9999-12-30")] {
+            assert_eq!(add(d, m).unwrap(), want);
+        }
+        assert_eq!((add("0001-01-01", -1), add("9999-12-01", 1), add("2000-01-01", i64::MAX)), (None, None, None));
+        assert_eq!(add_months(i64::MAX, i64::MIN), None);
     }
 
     #[test]

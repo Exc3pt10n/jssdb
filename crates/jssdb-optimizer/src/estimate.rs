@@ -546,6 +546,7 @@ fn shape_expr(e: &Expr) -> u64 {
             TextFn::Like(_) => (12, false),
             TextFn::Replace(_) => (13, false),
         },
+        Expr::DatePart(p, _) => (hash(14, &[*p as u64]), false),
     };
     if commutes {
         kids.sort_unstable();

@@ -232,6 +232,10 @@ impl Checker<'_> {
                 }
                 (ta, na || nb)
             }
+            Expr::DatePart(p, a) => match sub(a)? {
+                (DataType::Int64, n) => (DataType::Int64, n),
+                (t, _) => return bad(format!("{} needs i64, found {t}", p.name())),
+            },
             Expr::Text(f, a) => match sub(a)? {
                 (DataType::Utf8, n) => (f.output(), n),
                 (t, _) => return bad(format!("a text function needs utf8, found {t}")),

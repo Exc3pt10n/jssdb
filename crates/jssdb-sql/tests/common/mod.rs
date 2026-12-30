@@ -4,7 +4,7 @@ use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
 use jssdb_jqir::validate;
 use jssdb_sql::{SqlError, compile};
 use jssdb_storage::{Database, load_csv};
-use jssdb_types::{DataType::*, Field, Meaning, Result, Value, time};
+use jssdb_types::{DataType::*, Field, Result, Value};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
@@ -19,6 +19,7 @@ pub fn db() -> Database {
     d.insert("empty", load_csv("id:i64,x:f64?\n").unwrap());
     let e = "d:date,ts:timestamp?\n2013-07-01,2013-07-01 10:59:59.5\n2013-07-02,\n1969-12-31,1969-12-31T23:30\n";
     d.insert("e", load_csv(e).unwrap());
+    d.insert("m", load_csv("id:i64,\"p:decimal(15,2)\",\"r:decimal(4,3)?\"\n1,10.50,0.125\n2,-0.05,\n3,10.50,1.000\n").unwrap());
     d.insert("Odd Name", load_csv("select:i64,a\"b:i64\n7,8\n").unwrap());
     d
 }
@@ -127,25 +128,41 @@ pub fn duckdb(mut script: String, queries: &[String]) -> Option<Vec<Vec<String>>
     Some(results)
 }
 
+/// The fields of a line of CSV.
+pub fn cells(line: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut quoted = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => {
+                // The second quote of a doubled one.
+                if !quoted && line[..i].ends_with('"') {
+                    out.last_mut().unwrap().push('"');
+                }
+                quoted = !quoted;
+            }
+            ',' if !quoted => out.push(String::new()),
+            c => out.last_mut().unwrap().push(c),
+        }
+    }
+    out
+}
+
 /// Compare a result with the lines DuckDB printed. Averages may differ in the last digits,
 /// because DuckDB does not round its sums exactly.
 pub fn assert_agree(sql: &str, ours: &QueryResult, theirs: &[String]) {
     let parse = |line: &String| -> Vec<Value> {
-        let cells: Vec<&str> = line.split(',').collect();
+        let cells = cells(line);
         assert_eq!(cells.len(), ours.schema.fields.len(), "{sql}\n{line}");
         let int = |v: Option<i64>, c: &str| Value::Int64(v.unwrap_or_else(|| panic!("{sql}\n{c}")));
-        let cell = |(c, f): (&str, &Field)| match f.ty {
+        let cell = |(c, f): (&String, &Field)| match f.ty {
             _ if c == "NULL" => Value::Null,
             Bool => Value::Bool(c.parse().unwrap()),
-            Int64 => match f.meaning {
-                Meaning::Plain => int(c.parse().ok(), c),
-                Meaning::Date => int(time::parse_date(c), c),
-                Meaning::Timestamp => int(time::parse_timestamp(c), c),
-            },
+            Int64 => int(f.meaning.parse_int(c), c),
             Float64 => Value::Float64(c.parse().unwrap()),
-            Utf8 => Value::Utf8(c.trim_matches('"').into()),
+            Utf8 => Value::Utf8(c.clone()),
         };
-        cells.into_iter().zip(&ours.schema.fields).map(cell).collect()
+        cells.iter().zip(&ours.schema.fields).map(cell).collect()
     };
     let mut theirs: Vec<_> = theirs.iter().map(parse).collect();
     let mut rows = ours.rows.clone();

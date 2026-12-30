@@ -7,19 +7,38 @@ use crate::format::{put_string, read_columns, total_size, write_columns};
 use crate::recover::{Recovered, Remains, recover};
 use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log, read_existing};
 use jssdb_storage::Table;
-use jssdb_types::{DataType, Field, Meaning, Schema};
+use jssdb_types::{DataType, Field, Meaning, Schema, decimal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 
 const MAGIC: &[u8; 8] = b"JSSDBMAN";
-const TYPES: [(DataType, Meaning); 6] = [
-    (DataType::Bool, Meaning::Plain),
-    (DataType::Int64, Meaning::Plain),
-    (DataType::Float64, Meaning::Plain),
-    (DataType::Utf8, Meaning::Plain),
-    (DataType::Int64, Meaning::Date),
-    (DataType::Int64, Meaning::Timestamp),
-];
+/// The byte of a decimal type is this plus the scale.
+const DECIMAL: u8 = 6;
+
+fn type_byte(f: &Field) -> u8 {
+    match (f.ty, f.meaning) {
+        (DataType::Bool, _) => 0,
+        (DataType::Int64, Meaning::Plain) => 1,
+        (DataType::Float64, _) => 2,
+        (DataType::Utf8, _) => 3,
+        (DataType::Int64, Meaning::Date) => 4,
+        (DataType::Int64, Meaning::Timestamp) => 5,
+        (DataType::Int64, Meaning::Decimal(scale)) => DECIMAL + scale,
+    }
+}
+
+/// The inverse of `type_byte`.
+fn type_of(byte: u8) -> Option<(DataType, Meaning)> {
+    Some(match byte {
+        0 => (DataType::Bool, Meaning::Plain),
+        1 => (DataType::Int64, Meaning::Plain),
+        2 => (DataType::Float64, Meaning::Plain),
+        3 => (DataType::Utf8, Meaning::Plain),
+        4 => (DataType::Int64, Meaning::Date),
+        5 => (DataType::Int64, Meaning::Timestamp),
+        _ => (DataType::Int64, Meaning::Decimal(byte.checked_sub(DECIMAL).filter(|s| *s <= decimal::MAX_SCALE)?)),
+    })
+}
 
 /// A table file: its id, and everything needed to check and decode it.
 #[derive(Clone)]
@@ -167,8 +186,7 @@ impl Manifest {
             b.extend((t.layouts.len() as u64).to_le_bytes());
             for (f, l) in t.schema.fields.iter().zip(&t.layouts) {
                 put_string(&mut b, &f.name);
-                let ty = TYPES.iter().position(|t| *t == (f.ty, f.meaning)).expect("all types are listed");
-                b.extend([ty as u8, u8::from(f.nullable)]);
+                b.extend([type_byte(f), u8::from(f.nullable)]);
                 l.put(&mut b);
             }
         }
@@ -201,12 +219,12 @@ impl Manifest {
             for _ in 0..b.u64()? {
                 let name = b.string()?;
                 let (ty, nullable) = (b.u8()?, b.u8()?);
-                let Some((ty, meaning)) = TYPES.get(ty as usize) else { return corrupt("unknown column type") };
+                let Some((ty, meaning)) = type_of(ty) else { return corrupt("unknown column type") };
                 if nullable > 1 {
                     return corrupt("invalid nullable flag");
                 }
-                fields.push(Field::new(name, *ty, nullable == 1).meaning(*meaning));
-                layouts.push(Layout::get(&mut b, *ty)?);
+                fields.push(Field::new(name, ty, nullable == 1).meaning(meaning));
+                layouts.push(Layout::get(&mut b, ty)?);
             }
             let entry = Entry { id, schema: Schema::new(fields), rows, layouts, blocks };
             if !ids.insert(id) || tables.insert(name, entry).is_some() {
@@ -290,5 +308,21 @@ impl Manifest {
         check_size(&entry.schema, &layouts, rows, b.0.len() as u64)?;
         let batch = read_columns(&entry.schema, &layouts, rows, &mut b.0)?;
         Ok(Some((name, id, batch)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Files outlive this code, so the bytes must never change.
+    #[test]
+    fn type_bytes() {
+        let bytes = |b: u8| type_of(b).map(|(ty, m)| type_byte(&Field::new("a", ty, true).meaning(m)));
+        for b in 0..=u8::MAX {
+            assert_eq!(bytes(b), (b < 25).then_some(b));
+        }
+        assert_eq!(type_of(8), Some((DataType::Int64, Meaning::Decimal(2))));
+        assert_eq!(type_of(4), Some((DataType::Int64, Meaning::Date)));
     }
 }

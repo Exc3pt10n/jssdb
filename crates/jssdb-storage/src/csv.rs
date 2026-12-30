@@ -4,7 +4,7 @@
 
 use crate::append::push_bits;
 use crate::{Bits, Column, ColumnData, Table, parallel};
-use jssdb_types::{DataType, Error, Field, Meaning, Result, Schema, time};
+use jssdb_types::{DataType, Error, Field, Meaning, Result, Schema};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,7 +16,8 @@ pub fn load_csv(text: &str) -> Result<Table> {
     read_csv(text.as_bytes())
 }
 
-/// Load CSV whose header is `name:type` or `name:type?` (nullable). An empty
+/// Load CSV whose header is `name:type` or `name:type?` (nullable). As it
+/// contains a comma, `"price:decimal(15,2)"` needs quotes. An empty
 /// unquoted field is NULL; `""` is the empty string.
 ///
 /// Besides the table, this holds about 1 MiB of input per thread, or twice the
@@ -295,11 +296,7 @@ impl Part {
             ColumnData::Bool(b) if !null => s.parse().map(|v: bool| b[word] |= u64::from(v) << bit).is_ok(),
             ColumnData::Bool(_) => true,
             ColumnData::Int64(d) if null => push(d, Some(0)),
-            ColumnData::Int64(d) => push(d, match field.meaning {
-                Meaning::Plain => s.parse().ok(),
-                Meaning::Date => time::parse_date(s),
-                Meaning::Timestamp => time::parse_timestamp(s),
-            }),
+            ColumnData::Int64(d) => push(d, field.meaning.parse_int(s)),
             ColumnData::Float64(d) if null => push(d, Some(0.0)),
             ColumnData::Float64(d) => push(d, s.parse().ok()),
             ColumnData::Utf8 { .. } | ColumnData::Dictionary { .. } => unreachable!("handled or never built"),

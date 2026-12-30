@@ -279,6 +279,9 @@ fn expr(s: &Sexp) -> Result<Expr> {
         ("not", [a]) => Expr::Not(expr(a)?.into()),
         ("is-null", [a]) => Expr::IsNull(expr(a)?.into()),
         ("to-f64", [a]) => Expr::ToF64(expr(a)?.into()),
+        ("year" | "month" | "day", [a]) => {
+            build::date_part(DatePart::parse(head).expect("the names listed here"), expr(a)?)
+        }
         ("if", [c, a, b]) => build::if_else(expr(c)?, expr(a)?, expr(b)?),
         ("byte-length", [a]) => build::text_fn(TextFn::ByteLength, expr(a)?),
         ("like", [a, p]) => build::text_fn(TextFn::like(&p.string()?), expr(a)?),
@@ -326,6 +329,7 @@ fn show(e: &Expr) -> String {
         Expr::Not(a) => format!("(not {})", show(a)),
         Expr::IsNull(a) => format!("(is-null {})", show(a)),
         Expr::ToF64(a) => format!("(to-f64 {})", show(a)),
+        Expr::DatePart(p, a) => format!("({} {})", p.name(), show(a)),
         Expr::If(c, a, b) => format!("(if {} {} {})", show(c), show(a), show(b)),
         Expr::Text(f, a) => match f {
             TextFn::ByteLength => format!("(byte-length {})", show(a)),
