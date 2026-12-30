@@ -49,7 +49,8 @@ intact and can store them; without a name it does the same for a database whose 
 damaged. `jssdb` without arguments lists all commands.
 
 `--backend auto` pays off only for repeated queries in one process, so mainly with `serve`; run
-`jssdb calibrate FILE` first and pass `--telemetry FILE`.
+`jssdb calibrate FILE` first and pass `--telemetry FILE`. With `--learned FILE` the next process goes on with
+[what this one learned](docs/engine.md#keeping-what-was-learned).
 
 `cargo test --workspace` runs every test. `JSSDB_SEED` and `JSSDB_CASES` steer the
 random-plan tests, and `JSSDB_DUCKDB=PATH` adds a comparison of SQL results with DuckDB.
