@@ -13,14 +13,13 @@
 | 8 SQL and server | Done for a [subset](sql.md) and a [local server](server.md) |
 | 9 System optimization | Partly: concurrency and row budgets measured. NUMA does not apply to the one-socket machine |
 
+The [sprint of January 2027](sprints/2027-01.md) brought parallel joins and sorts, cancellation and opening
+databases with damaged tables.
+
 ## Next, by measured need
 
-1. **Join.** Build the index in parallel and prefetch probes. Goal: at least level with DuckDB on
-   both thread settings (now 0.63 and 0.79).
-2. **Parallel sort.** Goal: level with DuckDB on 16 threads (now 0.59).
-3. **Cancellation.** The learner's time limit needs it, and so does a server.
-4. **Admission control.** 16 clients with 16 threads each halve the throughput.
-5. **Memory budget in bytes** instead of rows.
-6. **Joint choice of layout and kernel**, the original question. Compare it with choosing each
+1. **Admission control.** 16 clients with 16 threads each cut the throughput to little more than a third of its peak.
+2. **Memory budget in bytes** instead of rows.
+3. **Joint choice of layout and kernel**, the original question. Compare it with choosing each
    separately on one workload. Reject if the joint choice gains less than its search costs.
-7. **Standard benchmarks.** TPC-H and ClickBench need dates, decimals and more SQL.
+4. **Standard benchmarks.** TPC-H and ClickBench need dates, decimals and more SQL.

@@ -84,8 +84,11 @@ a separate term for grouped rows, brought the median error from 3.2 to about 1.4
 
 **Kept after all: storing the join's build side in key order.** First rejected with 74 to 78 ms against
 71 ms. It pays if the columns go straight from the table to their final place, with no gathering, no
-index and, if every key of the range occurs, no lookup either. Rough timings on a busy machine: 72 to
-27 ms with one thread, 21 to 7 ms with 16.
+index and, if every key of the range occurs, no lookup either. With the parallel build and the new
+probes, the join fell from 72 to 23 ms on one thread and from 20 to 5.4 ms on 16.
+
+**Kept: sorting integer prefixes in buckets.** Full sorts moved boxed rows and merged them on one thread.
+`sort_1pct` fell from 26 to 15 ms on one thread and from 14 to 3.6 ms on 16.
 
 **Kept: probing the hash index in rounds.** Checking one row after the other, with a branch on each
 hit, took about 1.5 times as long on one thread (rough timing).

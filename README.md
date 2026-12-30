@@ -24,8 +24,8 @@ data you cannot lose. See [known limitations](docs/known-limitations.md).
 
 ## How fast
 
-On 10M rows and 15 queries it was tuned on, JSSDB is faster than DuckDB 2.0.1 in 14 on one thread. On 16
-threads it is clearly ahead in 10, about level in 3, and behind in 2: a join and a full sort. DuckDB does far
+On 10M rows and 15 queries it was tuned on, JSSDB is faster than DuckDB 2.0.1 in all on one thread. On 16
+threads it is ahead in 14 and level in one, an exact float sum. DuckDB does far
 more than JSSDB. Read the [results](docs/performance-results.md) with their
 [biases](docs/benchmark-methodology.md#known-biases).
 
