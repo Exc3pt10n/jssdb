@@ -691,8 +691,7 @@ impl Connection<'_> {
             return Err(Problem::unsupported("this statement"));
         };
         let one_used = tables.used.get();
-        drop(db);
-        let db = self.transaction.tables_for(&q.plan)?;
+        let db = self.transaction.tables_for(db, &q.plan)?;
         let bad = |e: jssdb_types::Error| Problem::new("42601", e.to_string());
         let mut r: QueryResult = if one_used {
             let mut db = (*db).clone();

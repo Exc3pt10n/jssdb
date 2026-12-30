@@ -106,10 +106,10 @@ impl<'a> Session<'a> {
         view.db.clone()
     }
 
-    /// The tables on which a query runs. Fails if the transaction has failed.
-    pub fn tables_for(&mut self, plan: &Plan) -> Result<Arc<Database>, Failure> {
+    /// The tables on which a query runs that was compiled with `db`, a snapshot of this session. Outside a
+    /// transaction these are the same, as others may have replaced a table since. Fails if the transaction has failed.
+    pub fn tables_for(&mut self, db: Arc<Database>, plan: &Plan) -> Result<Arc<Database>, Failure> {
         self.check()?;
-        let db = self.snapshot();
         let Some(view) = &mut self.view else { return Ok(db) };
         drop(db);
         view.settle(|t| plan.tables.iter().any(|(name, _)| name == t))?;

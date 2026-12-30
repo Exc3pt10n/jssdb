@@ -421,8 +421,7 @@ fn answer(
         }
         Language::Jqir => (jssdb_jqir::parse(text).map_err(bad_plan)?, None),
     };
-    drop(db);
-    let db = session.tables_for(&plan)?;
+    let db = session.tables_for(db, &plan)?;
     let plan = validate(plan, &*db).map_err(bad_plan)?;
     let mut r = run_plan(shared, &db, &plan, &limited, &shared.run)?;
     if let Some(q) = query {
