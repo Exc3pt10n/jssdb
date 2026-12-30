@@ -2,11 +2,14 @@
 #![forbid(unsafe_code)]
 
 mod append;
+mod chunks;
 mod csv;
 mod dictionary;
-mod parallel;
+#[doc(hidden)]
+pub mod parallel;
 mod parts;
 mod select;
+pub use chunks::Chunk;
 #[doc(hidden)]
 pub use csv::read_csv_with;
 pub use csv::{load_csv, read_csv};

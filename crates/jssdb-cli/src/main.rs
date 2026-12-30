@@ -7,12 +7,13 @@ use jssdb_engine::{Engine, EngineOptions, calibration_run};
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
+use jssdb_parquet::{ReadAs, is_parquet, read_parquet};
 use jssdb_persist::{Store, Survey, TableReport, TableState, count};
 use jssdb_sql::{Change, Insert, Statement};
 use jssdb_storage::{Database, Table, read_csv};
 use jssdb_types::{Cancel, Value};
 use learned::{LearnedFile, Saver};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::net::TcpListener;
 use std::ops::Range;
 use std::process::ExitCode;
@@ -35,8 +36,8 @@ jssdb - JSSDB command line
   jssdb hardware                          show the detected hardware profile
   jssdb calibrate OUT [--rows N]          measure all backends, for --telemetry
 
-  jssdb import   NAME FILE.csv --data DIR   store a table, replacing an old one
-  jssdb append   NAME FILE.csv --data DIR   add rows durably
+  jssdb import   NAME FILE --data DIR [LOAD] store a table, replacing an old one
+  jssdb append   NAME FILE --data DIR [LOAD] add rows durably
   jssdb drop     NAME --data DIR            delete a stored table
   jssdb checkpoint --data DIR               fold the log into table files
   jssdb check    --data DIR                 report the state of every table, change nothing
@@ -50,9 +51,15 @@ jssdb - JSSDB command line
                                             log is damaged; --into copies it to a new directory
                                             and leaves the damaged one as it is
 
-TABLES: --table NAME=FILE.csv (repeatable) or --data DIR, a database directory
+TABLES: --table NAME=FILE (repeatable) [LOAD] or --data DIR, a database directory
         --salvage with --data: work with the intact tables although others are damaged;
         a damaged one is kept until 'drop', 'import' or 'recover --replace' names it
+LOAD:   for Parquet files, whose columns are otherwise refused if JSSDB lacks their type
+        --without COLUMN   leave a column out
+        --as COLUMN=TYPE   load binary or json as utf8, points in time as timestamp (then in UTC),
+                           integers as date (days since 1970) or as timestamp_s, timestamp_ms
+                           or timestamp_us (seconds, milli- or microseconds since 1970)
+        --binary-as-utf8   load all columns without a declared type for their bytes as utf8
 RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectorized)
         --threads N   --time   --check (compare with the reference backend)
         --telemetry FILE (calibrates auto)
@@ -60,7 +67,7 @@ RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectoriz
         --timeout MS (stop a query after this time; 0: never, the default except for serve)
         --memory MIB (stop a query that holds more; default 2048)
 
-CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8, date, timestamp,
+FILE is CSV or Parquet. CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8, date, timestamp,
 and decimal(DIGITS,PLACES), which needs quotes: \"price:decimal(15,2)\".";
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -86,6 +93,8 @@ struct Options {
     data: Option<String>,
     salvage: bool,
     without: Vec<String>,
+    read_as: Vec<(String, ReadAs)>,
+    binary_as_utf8: bool,
     into: Option<String>,
     replace: bool,
     telemetry: Option<String>,
@@ -100,14 +109,14 @@ struct Options {
 
 fn options(args: &[String]) -> AnyResult<Options> {
     let mut o = Options::default();
+    let mut tables = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
         match a.as_str() {
             "--table" => {
                 let v = value()?;
-                let (name, path) = v.split_once('=').ok_or("--table expects NAME=FILE")?;
-                o.db.insert(name, load_file(path)?);
+                tables.push(v.split_once('=').ok_or("--table expects NAME=FILE")?);
             }
             "--backend" => o.backend = Some(value()?.clone()),
             "--threads" => o.threads = Some(value()?.parse()?),
@@ -123,6 +132,13 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--check" => o.check = true,
             "--salvage" => o.salvage = true,
             "--without" => o.without.push(value()?.clone()),
+            "--as" => {
+                let v = value()?;
+                let (column, ty) = v.rsplit_once('=').ok_or("--as expects COLUMN=TYPE")?;
+                let ty = ReadAs::parse(ty).ok_or(format!("--as cannot load a column as '{ty}'"))?;
+                o.read_as.push((column.into(), ty));
+            }
+            "--binary-as-utf8" => o.binary_as_utf8 = true,
             "--into" => o.into = Some(value()?.clone()),
             "--replace" => o.replace = true,
             "--time" => o.time = true,
@@ -134,13 +150,17 @@ fn options(args: &[String]) -> AnyResult<Options> {
         return Err("--learned needs --backend auto".into());
     }
     if o.data.is_some() {
-        if o.db.tables().next().is_some() {
+        if !tables.is_empty() {
             return Err("use either --table or --data".into());
         }
         return Ok(o);
     }
     if o.salvage {
         return Err("--salvage needs --data DIR".into());
+    }
+    for (name, path) in tables {
+        let table = load_file(path, &o)?;
+        o.db.insert(name, table);
     }
     // A physical choice only: results and fingerprints are unaffected.
     for r in o.db.encode_text() {
@@ -375,8 +395,19 @@ fn recover(mut o: Options) -> AnyResult<()> {
     Ok(())
 }
 
-fn load_file(path: &str) -> AnyResult<Table> {
+fn load_file(path: &str, o: &Options) -> AnyResult<Table> {
     let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let named = std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
+    // What cannot be searched, such as a pipe, can still be CSV.
+    if named || is_parquet(&file).unwrap_or(false) {
+        let (without, read_as) = (o.without.clone(), o.read_as.clone());
+        let options = jssdb_parquet::Options { without, read_as, binary_as_utf8: o.binary_as_utf8 };
+        return Ok(read_parquet(file, &options).map_err(|e| format!("{path}: {e}"))?);
+    }
+    if !o.without.is_empty() || !o.read_as.is_empty() || o.binary_as_utf8 {
+        return Err(format!("{path}: --without, --as and --binary-as-utf8 are for Parquet files only").into());
+    }
+    (&file).rewind().or_else(|e| if e.kind() == std::io::ErrorKind::NotSeekable { Ok(()) } else { Err(e) })?;
     Ok(read_csv(file).map_err(|e| format!("{path}: {e}"))?)
 }
 
@@ -630,8 +661,8 @@ fn run(args: Vec<String>) -> AnyResult<()> {
         }
         "import" | "append" => {
             let o = options(rest)?;
-            let [name, file] = &o.positional[..] else { return Err("expected NAME FILE.csv".into()) };
-            let table = load_file(file)?;
+            let [name, file] = &o.positional[..] else { return Err("expected NAME FILE".into()) };
+            let table = load_file(file, &o)?;
             let mut store = o.store(cmd == "import")?;
             if cmd == "append" {
                 store.append(name, &table)?;
