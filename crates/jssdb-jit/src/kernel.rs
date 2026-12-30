@@ -386,13 +386,18 @@ mod tests {
             accs: vec![Acc::SumInt(0)],
             ..Program::default()
         };
-        let kernel = Kernel::compile(&host_isa().unwrap(), &program).unwrap();
-        let mut state = kernel.new_state(1);
-        kernel.run(&[], &[7], 0, &mut state, 0..6).unwrap();
-        assert!(matches!(kernel.finish(&mut state, 0, 0), Ok(Total::Int(42))));
-        let code = kernel.entry as *const u8;
-        assert_eq!(query(code).protect, EXECUTE_READ);
-        drop(kernel);
-        assert_eq!(query(code).state, FREE);
+        // Another thread may be given the freed address at once, but hardly every time.
+        // Memory that is never freed fails all attempts.
+        let freed = (0..20).any(|_| {
+            let kernel = Kernel::compile(&host_isa().unwrap(), &program).unwrap();
+            let mut state = kernel.new_state(1);
+            kernel.run(&[], &[7], 0, &mut state, 0..6).unwrap();
+            assert!(matches!(kernel.finish(&mut state, 0, 0), Ok(Total::Int(42))));
+            let code = kernel.entry as *const u8;
+            assert_eq!(query(code).protect, EXECUTE_READ);
+            drop(kernel);
+            query(code).state == FREE
+        });
+        assert!(freed, "the code of a dropped kernel stays in memory");
     }
 }
