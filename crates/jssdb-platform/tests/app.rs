@@ -948,10 +948,14 @@ fn a_backup_becomes_a_project_again() {
 fn the_running_platform_makes_backups_and_keeps_some() {
     let f = with_roles();
     f.ok(&["ausfuehren", "@p"]);
+    let mark = |project: &str| format!("Projekt: {}\n", f.0.canonicalize().unwrap().join(project).display());
     for i in 10..30 {
-        f.write(&format!("s/p-2026-01-{i}-000000/sicherung.txt"), "alt");
+        f.write(&format!("s/p-2026-01-{i}-000000/sicherung.txt"), mark("p"));
     }
-    // Neither of these is one of its backups.
+    // Another project of the same name uses the same folder. Its backups do not replace this one's.
+    f.write("s/p-2026-01-02-000000/sicherung.txt", mark("anderswo/p"));
+    f.write("s/p-2999-01-01-000000/sicherung.txt", mark("anderswo/p"));
+    // Neither of these is a backup of this project.
     f.write("s/p-2026-01-01-000000/wichtig.txt", "x");
     f.write("s/p-alt-2026-01-01-000000/sicherung.txt", "x");
     let root = f.0.join("p");
@@ -966,13 +970,13 @@ fn the_running_platform_makes_backups_and_keeps_some() {
         n
     };
     let begin = std::time::Instant::now();
-    while names().len() != 16 {
+    while names().len() != 18 {
         assert!(begin.elapsed().as_secs() < 60, "{:?}", names());
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let names = names();
-    assert!(names[0] == "p-2026-01-01-000000" && names[1] == "p-2026-01-17-000000" && names[15].starts_with("p-alt"), "{names:?}");
-    assert!(Store::check(into.join(&names[14]).join("datenbank")).unwrap().is_intact());
+    assert!(names[..3] == ["p-2026-01-01-000000", "p-2026-01-02-000000", "p-2026-01-17-000000"] && names[16] == "p-2999-01-01-000000" && names[17].starts_with("p-alt"), "{names:?}");
+    assert!(Store::check(into.join(&names[15]).join("datenbank")).unwrap().is_intact());
 }
 
 /// Another table may call a column like a `Kennzahl` and store it in another way.
