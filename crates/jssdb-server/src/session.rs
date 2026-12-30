@@ -31,6 +31,17 @@ pub(crate) struct Session<'a> {
     read_only: bool,
     /// From the first statement of a transaction to its end.
     view: Option<View<'a>>,
+    savepoints: Vec<Savepoint>,
+}
+
+/// More would keep too many versions of the tables.
+const MAX_SAVEPOINTS: usize = 1000;
+
+/// What a `View` was at some time.
+struct Savepoint {
+    db: Arc<Database>,
+    changed: BTreeMap<String, Changed>,
+    defined: BTreeMap<String, usize>,
 }
 
 struct View<'a> {
@@ -46,6 +57,7 @@ struct View<'a> {
 }
 
 /// What a transaction has done to a table: it took out rows and added some behind the others.
+#[derive(Clone)]
 struct Changed {
     /// Rows in the version it began with, and those of them that are gone.
     old_rows: u64,
@@ -84,7 +96,7 @@ fn no_transaction() -> Failure {
 
 impl<'a> Session<'a> {
     pub fn new(shared: &'a Shared) -> Session<'a> {
-        Session { shared, state: State::Idle, read_only: false, view: None }
+        Session { shared, state: State::Idle, read_only: false, view: None, savepoints: vec![] }
     }
 
     pub fn state(&self) -> State {
@@ -123,11 +135,44 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// To be called after any failure of a statement. An open transaction can then no longer be stored.
+    /// To be called after any failure of a statement. An open transaction can then no longer be stored, unless it
+    /// goes back to a savepoint.
     pub fn fail(&mut self) {
         if self.state == State::Open {
-            (self.state, self.view) = (State::Failed, None);
+            self.state = State::Failed;
+            if self.savepoints.is_empty() {
+                self.view = None;
+            }
         }
+    }
+
+    /// Remember what the open transaction has done so far. Savepoints are counted from 0.
+    pub fn savepoint(&mut self) -> Result<(), Failure> {
+        self.check()?;
+        if self.state == State::Idle {
+            return Err(no_transaction());
+        }
+        if self.savepoints.len() >= MAX_SAVEPOINTS {
+            return Err(Failure::new("limit", format!("more than {MAX_SAVEPOINTS} savepoints")));
+        }
+        let db = self.snapshot();
+        let view = self.view.as_ref().expect("made by snapshot");
+        self.savepoints.push(Savepoint { db, changed: view.changed.clone(), defined: view.defined.clone() });
+        Ok(())
+    }
+
+    /// Undo everything since a savepoint, also a failure. It stays, and later ones are gone.
+    pub fn rollback_to(&mut self, savepoint: usize) {
+        self.savepoints.truncate(savepoint + 1);
+        let s = self.savepoints.last().expect("there is this savepoint");
+        let view = self.view.as_mut().expect("kept because there are savepoints");
+        (view.db, view.changed, view.defined) = (s.db.clone(), s.changed.clone(), s.defined.clone());
+        self.state = State::Open;
+    }
+
+    /// Forget a savepoint and all later ones, but not what was done since.
+    pub fn release(&mut self, savepoint: usize) {
+        self.savepoints.truncate(savepoint);
     }
 
     pub fn begin(&mut self, read_only: bool) -> Result<(), Failure> {
@@ -144,6 +189,7 @@ impl<'a> Session<'a> {
             return Err(no_transaction());
         }
         (self.state, self.view) = (State::Idle, None);
+        self.savepoints.clear();
         Ok(())
     }
 
@@ -276,6 +322,7 @@ impl<'a> Session<'a> {
     /// that after `storage` nobody knows. Returns how many rows its statements have changed.
     pub fn commit(&mut self, cancel: &Cancel) -> Result<usize, Failure> {
         let view = self.view.take();
+        self.savepoints.clear();
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => return Err(no_transaction()),
             State::Failed => {

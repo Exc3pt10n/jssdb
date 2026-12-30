@@ -16,6 +16,9 @@ pub enum Command {
     Begin { read_only: Option<bool> },
     Commit,
     Rollback,
+    Savepoint(String),
+    RollbackTo(String),
+    Release(String),
     Set { name: String, value: String, local: bool },
     /// `None` resets everything.
     Reset(Option<String>),
@@ -118,7 +121,14 @@ pub fn classify(sql: &str) -> Res<Command> {
         }
         ["commit" | "end"] | ["commit" | "end", "work" | "transaction"] => Command::Commit,
         ["rollback" | "abort"] | ["rollback" | "abort", "work" | "transaction"] => Command::Rollback,
-        ["savepoint" | "release", ..] | ["rollback", ..] => return Err(Problem::unsupported("savepoints")),
+        ["savepoint", _] => Command::Savepoint(name(tokens.last())?),
+        ["release", _] | ["release", "savepoint", _] => Command::Release(name(tokens.last())?),
+        ["rollback" | "abort", "to", _]
+        | ["rollback" | "abort", "to", "savepoint", _]
+        | ["rollback" | "abort", "work" | "transaction", "to", _]
+        | ["rollback" | "abort", "work" | "transaction", "to", "savepoint", _] => Command::RollbackTo(name(tokens.last())?),
+        ["savepoint" | "release", ..] => return fail("42601", "expected the name of a savepoint"),
+        ["rollback", ..] => return Err(Problem::unsupported("this form of ending a transaction")),
         ["commit" | "end" | "abort", ..] => return Err(Problem::unsupported("this form of ending a transaction")),
         ["set", ..] => return set(&tokens[1..]),
         ["reset", "all"] => Command::Reset(None),
@@ -140,6 +150,13 @@ pub fn classify(sql: &str) -> Res<Command> {
         ["unlisten", ..] => Command::Nothing("UNLISTEN"),
         _ => Command::Query,
     })
+}
+
+fn name(t: Option<&Token>) -> Res<String> {
+    match t {
+        Some(Token::Word(w) | Token::Quoted(w)) => Ok(w.clone()),
+        _ => fail("42601", "expected a name"),
+    }
 }
 
 /// `ISOLATION LEVEL ...`, `READ ONLY` and the like. Returns whether it is to be read only, if that is said.
@@ -243,6 +260,11 @@ mod tests {
             ("START TRANSACTION ISOLATION LEVEL REPEATABLE READ READ WRITE", Command::Begin { read_only: Some(false) }),
             ("COMMIT WORK", Command::Commit),
             ("abort", Command::Rollback),
+            ("SAVEPOINT Sa_1", Command::Savepoint("sa_1".into())),
+            ("RELEASE \"_Pg\"", Command::Release("_Pg".into())),
+            ("RELEASE SAVEPOINT a;", Command::Release("a".into())),
+            ("ROLLBACK TO \"savepoint\"", Command::RollbackTo("savepoint".into())),
+            ("ROLLBACK WORK TO SAVEPOINT a", Command::RollbackTo("a".into())),
             ("SET extra_float_digits = 3", set("extra_float_digits", "3", false)),
             ("SET SESSION application_name TO 'My ''App'", set("application_name", "My 'App", false)),
             ("SET LOCAL statement_timeout=-1", set("statement_timeout", "-1", true)),
@@ -262,7 +284,7 @@ mod tests {
         ] {
             assert_eq!(classify(sql).unwrap(), want, "{sql}");
         }
-        for (sql, state) in [("SAVEPOINT a", "0A000"), ("ROLLBACK TO SAVEPOINT a", "0A000"), ("BEGIN ISOLATION LEVEL SERIALIZABLE", "0A000"),
+        for (sql, state) in [("SAVEPOINT", "42601"), ("RELEASE a b", "42601"), ("ROLLBACK TO ;", "0A000"), ("ROLLBACK PREPARED 'a'", "0A000"), ("BEGIN ISOLATION LEVEL SERIALIZABLE", "0A000"),
             ("SET", "42601"), ("SET TRANSACTION READ ONLY", "0A000"), ("SET x", "42601"), ("SET x =", "42601"), ("SET x = (1)", "42601"), ("SET ROLE a", "0A000"),
             ("SET SESSION AUTHORIZATION a", "0A000"), ("BEGIN nonsense", "42601"), ("DEALLOCATE", "42601"), ("SET LOCAL", "42601")] {
             assert_eq!(classify(sql).unwrap_err().state, state, "{sql}");

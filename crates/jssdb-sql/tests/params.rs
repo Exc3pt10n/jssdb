@@ -76,6 +76,7 @@ fn the_use_of_a_parameter_gives_it_a_type() {
         ("SELECT CASE WHEN id = 1 THEN $1 WHEN id = 2 THEN 1 ELSE x END FROM t", vec![FLOAT]),
         ("SELECT $1", vec![TEXT]),
         ("SELECT $1::bigint, CAST($2 AS DATE)", vec![INT, DATE]),
+        ("SELECT $1::INTEGER, CAST($2 AS smallint)", vec![INT, INT]),
         ("SELECT id FROM t WHERE id = $1 OR x = $1", vec![INT]),
         ("SELECT id FROM t WHERE id = $2", vec![TEXT, INT]),
         ("SELECT id FROM t GROUP BY id HAVING count(*) > $1", vec![INT]),
@@ -106,6 +107,7 @@ fn values_count_like_literals() {
     // More places than the column has.
     assert_eq!(rows("SELECT id FROM m WHERE p > $1 ORDER BY id", &[(decimal(3), Value::Int64(10499))]), ["1", "3"]);
     assert_eq!(rows("SELECT $1, $2::text", &[(decimal(3), Value::Int64(1500)), text("é")]), ["1.500 é"]);
+    assert_eq!(rows("SELECT $1::INTEGER, $2::bigint::int2, -7::int, CAST(NULL AS INT4)", &[int(i32::MIN as i64), int(32767)]), ["-2147483648 32767 -7 NULL"]);
     // Not the position of a column.
     assert_eq!(rows("SELECT id, n FROM t ORDER BY $1, id DESC LIMIT 1", &[int(2)]), ["5 50"]);
     for (sql, params, part) in [
@@ -113,6 +115,11 @@ fn values_count_like_literals() {
         ("SELECT id FROM t LIMIT $1", vec![int(-1)], "negative"),
         ("SELECT id FROM t LIMIT $1", vec![text("1")], "integer"),
         ("SELECT id FROM t WHERE id = $1", vec![text("1")], "cannot combine"),
+        ("SELECT $1::INTEGER", vec![int(1 << 31)], "2147483648 is out of range for INTEGER"),
+        ("SELECT CAST(-32769 AS SMALLINT)", vec![], "-32769 is out of range for SMALLINT"),
+        ("SELECT id::INTEGER FROM t", vec![], "write BIGINT"),
+        ("SELECT $1::INTEGER", vec![text("1")], "write BIGINT"),
+        ("SELECT 1.5::INTEGER", vec![], "write BIGINT"),
         ("SELECT $0", vec![], "$1 to $65535"),
         ("SELECT $1a", vec![int(1)], "$1 to $65535"),
         ("SELECT $99999999999999999999", vec![], "$1 to $65535"),
