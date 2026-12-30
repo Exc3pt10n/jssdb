@@ -1,7 +1,7 @@
 //! Reproducible benchmark: JSSDB backends against each other and DuckDB.
 //! Method: docs/benchmark-methodology.md.
 //!
-//! jssdb-bench [--plain] [--only NAME,NAME] [--rows N] [--reps N] [--threads N] [--duckdb EXE] [--data DIR] [--out FILE]
+//! jssdb-bench [--clients N,N] [--plain] [--only NAME,NAME] [--rows N] [--reps N] [--threads N] [--duckdb EXE] [--data DIR] [--out FILE]
 #![forbid(unsafe_code)]
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
@@ -107,6 +107,9 @@ fn queries() -> Vec<Query> {
         q("top_10", "SELECT p, id FROM t WHERE q = 7 ORDER BY p DESC, id LIMIT 10",
             scan("t", &[4, 0, 2]).filter(cmp(CmpOp::Eq, col(2), int(7))).project(vec![("p", col(0)), ("id", col(1))])
                 .sort(vec![SortKey { column: 0, descending: true, nulls_first: false }]).limit(10)),
+        q("sort_1pct", "SELECT p, id FROM t WHERE q = 7 ORDER BY p, id",
+            scan("t", &[4, 0, 2]).filter(cmp(CmpOp::Eq, col(2), int(7))).project(vec![("p", col(0)), ("id", col(1))])
+                .sort(vec![SortKey { column: 0, descending: false, nulls_first: false }])),
     ]
 }
 
@@ -145,6 +148,71 @@ fn measure(text: &str, db: &Database, b: Backend, reps: usize) -> Result<(Vec<f6
         last = Some(r);
     }
     Ok((samples, last.unwrap()))
+}
+
+/// Clients that each run the whole query mix `passes` times, starting at
+/// different queries. Every result is checked. `None` if a query failed.
+fn concurrent(db: &Database, plans: &[(ValidatedPlan, QueryResult)], clients: usize, passes: usize, options: VectorOptions, limits: Limits) -> Option<(f64, Vec<f64>)> {
+    let start = Instant::now();
+    let client = |c: usize| -> Option<Vec<f64>> {
+        let mut latency = Vec::new();
+        for i in 0..passes * plans.len() {
+            let (plan, want) = &plans[(i + c) % plans.len()];
+            let t = Instant::now();
+            let got = execute(plan, db, Backend::Vectorized(options), limits).ok()?;
+            latency.push(t.elapsed().as_secs_f64() * 1e3);
+            assert!(want.same_as(&got), "concurrency changed a result");
+        }
+        Some(latency)
+    };
+    let all: Option<Vec<_>> = std::thread::scope(|s| {
+        let running: Vec<_> = (0..clients).map(|c| s.spawn(move || client(c))).collect();
+        running.into_iter().map(|h| h.join().expect("client panicked")).collect()
+    });
+    let seconds = start.elapsed().as_secs_f64();
+    let all = all?.concat();
+    Some((all.len() as f64 / seconds, all))
+}
+
+/// JSSDB only: the DuckDB command line runs one query at a time.
+fn concurrency_report(db: &Database, qs: &[Query], counts: &str, threads: usize, passes: usize) -> std::result::Result<String, Box<dyn std::error::Error>> {
+    let options = VectorOptions::default().with_threads(threads);
+    let mut plans = Vec::new();
+    for q in qs {
+        let plan = validate(q.node.clone().into_plan(db), db)?;
+        let want = execute(&plan, db, Backend::Vectorized(options), Limits::default())?;
+        plans.push((plan, want));
+    }
+    let mut lines = Vec::new();
+    println!("\n{:<9}{:>9}{:>12}{:>10}{:>10}", "clients", "threads", "queries/s", "median", "p95");
+    for clients in counts.split(',') {
+        let clients: usize = clients.parse()?;
+        let mut shares = vec![threads, (threads / clients.max(1)).max(1)];
+        shares.dedup();
+        for share in shares {
+            let (rate, mut latency) = concurrent(db, &plans, clients, passes, options.with_threads(share), Limits::default()).ok_or("a query failed")?;
+            latency.insert(0, 0.0);
+            let s = stats(&latency);
+            println!("{clients:<9}{share:>9}{rate:>12.1}{:>10.3}{:>10.3}", s.median, s.p95);
+            lines.push(format!("{{\"clients\":{clients},\"threads_each\":{share},\"queries_per_second\":{rate:.2},\"median_ms\":{:.4},\"p95_ms\":{:.4}}}", s.median, s.p95));
+        }
+    }
+    // Same grouping with shrinking row budgets.
+    println!("\n{:<14}{:>12}", "row budget", "group_many");
+    let mut budgets = Vec::new();
+    if let Some(i) = qs.iter().position(|q| q.name == "group_many") {
+        for budget in [50_000_000, 8_000_000, 4_000_000, 2_500_000, 1_000_000] {
+            let limits = Limits { max_materialized_rows: budget };
+            let ms = concurrent(db, &plans[i..=i], 1, passes.max(3), options, limits).map(|r| {
+                let mut l = r.1;
+                l.insert(0, 0.0);
+                stats(&l).median
+            });
+            println!("{budget:<14}{:>12}", ms.map_or("refused".into(), |m| format!("{m:.2}")));
+            budgets.push(format!("{{\"max_rows\":{budget},\"median_ms\":{}}}", ms.map_or("null".into(), |m| format!("{m:.4}"))));
+        }
+    }
+    Ok(format!("{{\"threads\":{threads},\"clients\":[\n{}\n],\"row_budgets\":[{}]}}\n", lines.join(",\n"), budgets.join(",")))
 }
 
 fn write_csv(path: &Path, t: &Table) -> std::io::Result<()> {
@@ -291,6 +359,13 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             mib(r.bytes_before), mib(r.bytes_after));
         layout.push(format!("{{\"column\":\"{}.{}\",\"distinct\":{},\"bytes_before\":{},\"bytes_after\":{},\"build_ms\":{ms:.1}}}",
             r.table, r.column, r.distinct, r.bytes_before, r.bytes_after));
+    }
+    if let Some(counts) = opt("--clients") {
+        let report = concurrency_report(&db, &qs, &counts, threads, reps)?;
+        if let Some(out) = opt("--out") {
+            std::fs::write(out, report)?;
+        }
+        return Ok(());
     }
     let options = VectorOptions::default().with_threads(threads);
     let mut ours = Vec::new();
