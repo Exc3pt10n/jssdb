@@ -176,9 +176,27 @@ pub struct Edit {
 }
 
 #[derive(Debug)]
+pub struct Insert {
+    pub table: String,
+    pub pos: usize,
+    /// Position and name of each column that gets a value; `None` means all in their order.
+    pub columns: Option<Vec<(usize, String)>>,
+    pub from: InsertFrom,
+}
+
+#[derive(Debug)]
+pub enum InsertFrom {
+    /// Each row with its position.
+    Values(Vec<(usize, Vec<Ast>)>),
+    /// A query and its position.
+    Select(usize, Box<Select>),
+}
+
+#[derive(Debug)]
 pub enum Statement {
     Select(Select),
     Edit(Edit),
+    Insert(Insert),
 }
 
 /// `name [(columns)] AS (SELECT ...)`.
@@ -209,6 +227,9 @@ pub fn parse(sql: &str, tokens: Vec<Token>) -> Res<Statement> {
         Statement::Edit(p.edit(false)?)
     } else if p.word("UPDATE") {
         Statement::Edit(p.edit(true)?)
+    } else if p.word("INSERT") {
+        p.need_word("INTO")?;
+        Statement::Insert(p.insert()?)
     } else {
         Statement::Select(p.select()?)
     };
@@ -343,6 +364,71 @@ impl Parser<'_> {
             return unsupported(self.pos(), "RETURNING");
         }
         Ok(Edit { table, alias, pos, set, filter })
+    }
+
+    /// What follows `INSERT INTO`.
+    fn insert(&mut self) -> Res<Insert> {
+        let pos = self.pos();
+        let table = self.ident("a table name")?;
+        if matches!(self.tok(), Tok::Sym(".")) {
+            return unsupported(pos, "schema-qualified table names");
+        }
+        // A parenthesis may also begin a query.
+        let next = self.tokens.get(self.at + 1).map(|t| &t.tok);
+        let query = match next {
+            Some(Tok::Word(w)) => ["SELECT", "WITH"].iter().any(|s| w.eq_ignore_ascii_case(s)),
+            Some(t) => *t == Tok::Sym("("),
+            None => false,
+        };
+        let mut columns = None;
+        if !query && self.sym("(") {
+            let mut names = Vec::new();
+            loop {
+                names.push((self.pos(), self.ident("a column name")?));
+                if !self.sym(",") {
+                    break;
+                }
+            }
+            self.need_sym(")")?;
+            columns = Some(names);
+        }
+        if self.is_word("DEFAULT") {
+            return unsupported(self.pos(), "DEFAULT VALUES");
+        }
+        let at = self.pos();
+        let from = if self.word("VALUES") {
+            let mut rows = vec![self.row()?];
+            while self.sym(",") {
+                rows.push(self.row()?);
+            }
+            InsertFrom::Values(rows)
+        } else if self.at_select() || matches!(self.tok(), Tok::Sym("(")) {
+            InsertFrom::Select(at, self.select()?.into())
+        } else {
+            return self.unexpected("VALUES or SELECT");
+        };
+        if let Some(w) = ["ON", "RETURNING"].into_iter().find(|w| self.is_word(w)) {
+            return unsupported(self.pos(), format!("{w} in INSERT"));
+        }
+        Ok(Insert { table, pos, columns, from })
+    }
+
+    /// `(value, ...)`.
+    fn row(&mut self) -> Res<(usize, Vec<Ast>)> {
+        let pos = self.pos();
+        self.need_sym("(")?;
+        let mut values = Vec::new();
+        loop {
+            if self.is_word("DEFAULT") && (self.next_is(&Tok::Sym(",")) || self.next_is(&Tok::Sym(")"))) {
+                return unsupported(self.pos(), "DEFAULT; leave out the column to get NULL");
+            }
+            values.push(self.expr()?);
+            if !self.sym(",") {
+                break;
+            }
+        }
+        self.need_sym(")")?;
+        Ok((pos, values))
     }
 
     fn at_select(&self) -> bool {

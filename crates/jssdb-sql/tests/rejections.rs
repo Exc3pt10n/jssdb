@@ -280,7 +280,7 @@ fn mutate(seed: u64, cases: usize) {
         "SELECT c.id, extract(year FROM d + INTERVAL 3 DAY) y FROM t c, u, e CROSS JOIN m AS q(k, v) WHERE (c.id = u.id AND n > 1 OR u.id = c.id AND k = 1) AND k = c.id AND d < DATE '1995-01-31' + INTERVAL '1' MONTH",
         "SELECT a.id, b.w, c.p FROM t a LEFT JOIN u b ON a.id = b.id AND a.n > 10 AND b.w < 3 LEFT OUTER JOIN m c ON b.id = c.id + 1, e WHERE b.g IS NULL",
         "WITH q(k) AS (SELECT id FROM t), r AS (SELECT k + 1 j FROM q) SELECT substring(g FROM 1 FOR 2), a.id FROM t a, r WHERE a.id = r.j AND EXISTS (SELECT * FROM u WHERE u.id = a.id AND w > x) AND a.id NOT IN (SELECT id FROM m WHERE p > 1) ORDER BY 2",
-        "SELECT g, sum(n) FROM t WHERE n NOT IN (SELECT id FROM u WHERE u.g = t.g) AND x < (SELECT 2 * avg(w) + count(*) FROM u WHERE t.id = u.id) OR b GROUP BY g HAVING sum(n) > (SELECT min(id) FROM u) + (SELECT count(*) FROM m)",
+        "SELECT g, sum(n) FROM t WHERE n NOT IN (SELECT id FROM u WHERE u.g = t.g) AND (x < (SELECT 2 * avg(w) + count(*) FROM u WHERE t.id = u.id) OR b) GROUP BY g HAVING sum(n) > (SELECT min(id) FROM u) + (SELECT count(*) FROM m)",
         "SELECT g, id + 1 AS k, NULL AS z FROM t UNION ALL (SELECT DISTINCT g, w, id FROM u ORDER BY w LIMIT 2) UNION SELECT g, r, 3 FROM t, m ORDER BY k, 1 LIMIT 4",
         "SELECT count(*) FROM (SELECT id FROM t UNION SELECT id FROM u) q WHERE id IN (SELECT n FROM t UNION ALL SELECT id FROM m)",
         "SELECT DISTINCT g, n + 1 AS m, b FROM t WHERE id IN (SELECT DISTINCT id FROM u) ORDER BY m DESC, 1 LIMIT 2",
@@ -288,20 +288,25 @@ fn mutate(seed: u64, cases: usize) {
     ];
     let changes = [
         "DELETE FROM t AS a WHERE a.id > 1 AND NOT b OR g LIKE 'a%' AND 10 / n > 2;",
-        "UPDATE m q SET p = q.p * 2, r = CASE WHEN id = 1 THEN NULL ELSE 0.5 END, id = id + 1 WHERE p BETWEEN 0 AND 20",
+        "UPDATE m q SET p = q.p * 2, r = CASE WHEN id = 1 THEN NULL ELSE r END, id = id + 1 WHERE p BETWEEN 0 AND 20",
+        "INSERT INTO t (g, id, x) VALUES ('a', 1 + 2, NULL), (NULL, -7, 1), ('b', 10 / 3, CASE WHEN TRUE THEN 0.5 END);",
+        "INSERT INTO m SELECT id, p, NULL FROM m WHERE p > 1 UNION ALL (SELECT id, n, 0 FROM t WHERE n > 0) ORDER BY 2 DESC LIMIT 3",
         "UPDATE e SET d = ts, ts = '2013-07-02 10:00:00' WHERE extract(hour FROM ts) = 10",
     ];
     let words = [
-        "DELETE FROM", "UPDATE", "SET", "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
+        "DELETE FROM", "UPDATE", "SET", "INSERT INTO", "VALUES", "(1, 2)", "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
         "HAVING", "ORDER BY", "LIMIT", "OFFSET", "DISTINCT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
         "BETWEEN", "JOIN", "ON", "=", "<", "+", "-", "/", ".", "AS", "sum(", "avg(", "count(*)", "\"", "'",
         "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "INTERVAL 1 DAY", "extract(year FROM", "CROSS JOIN", "LEFT JOIN", "EXISTS (SELECT 1 FROM u WHERE u.id = t.id)", "(SELECT max(id) FROM u)", "IN (SELECT id FROM u)", "UNION", "UNION ALL", "UNION SELECT id FROM u", "WITH q AS (", "substring(g, 1, 2)", "t.id", "u.id", "WHERE NOT", ", u", "AS DECIMAL(9,1))", "p", "r", "m", ";",
     ];
     let d = db();
+    for s in seeds.iter().chain(&changes) {
+        compile_statement(s, &d).unwrap_or_else(|e| panic!("{s}\n{e}"));
+    }
     let mut r = Rng(seed);
-    let (mut accepted, mut changed) = (0, 0);
+    let (mut accepted, mut changed, mut inserted) = (0, 0, 0);
     for _ in 0..cases {
-        let mut s: String = if r.below(5) == 0 { r.pick(&changes) } else { r.pick(&seeds) }.to_string();
+        let mut s: String = if r.below(3) == 0 { r.pick(&changes) } else { r.pick(&seeds) }.to_string();
         for _ in 0..1 + r.below(3) {
             let cut = |r: &mut Rng, s: &str| {
                 let mut i = r.below(s.len() + 1);
@@ -350,6 +355,17 @@ fn mutate(seed: u64, cases: usize) {
                     Err(_) => {}
                 }
             }
+            Ok(Statement::Insert(i)) => {
+                inserted += 1;
+                match i.prepare(&d, |p, d| execute(p, d, Backend::Reference, Limits::default()).map(|r| r.rows)) {
+                    Ok(t) => assert_eq!(t.schema(), d.table(&i.table).unwrap().schema(), "{s}"),
+                    Err(e @ (jssdb_types::Error::Validation(_) | jssdb_types::Error::Storage(_))) => {
+                        let m = e.to_string();
+                        assert!(["deeper", "nodes", "NULL in non-nullable"].iter().any(|p| m.contains(p)), "{s}\n{m}");
+                    }
+                    Err(_) => {}
+                }
+            }
             Ok(Statement::Query(q)) => {
                 accepted += 1;
                 if let Err(e) = validate(q.plan, &d) {
@@ -361,6 +377,7 @@ fn mutate(seed: u64, cases: usize) {
         }
     }
     assert!(changed > cases / 400, "only {changed} changes compiled");
+    assert!(inserted > cases / 1000, "only {inserted} inserts compiled");
     assert!(accepted > cases / 100, "only {accepted} of {cases} compiled");
 }
 

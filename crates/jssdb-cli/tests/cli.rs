@@ -147,6 +147,57 @@ fn rows_are_deleted_and_updated() {
 }
 
 #[test]
+fn rows_are_inserted_completely_or_not_at_all() {
+    let dir = fresh("inserts");
+    let csv = dir.join("t.csv");
+    std::fs::write(&csv, "k:i64,s:utf8?,\"p:decimal(9,2)?\"\n1,x,1.00\n").unwrap();
+    let data = dir.join("db");
+    let [csv, data] = [&csv, &data].map(|p| p.to_str().unwrap());
+    let on = |args: &[&str]| jssdb(&[args, &["--data", data]].concat());
+    let all = || on(&["sql", "SELECT * FROM t ORDER BY k, s"]).unwrap().lines().skip(1).collect::<Vec<_>>().join("; ");
+    on(&["import", "t", csv]).unwrap();
+    assert_eq!(on(&["sql", "INSERT INTO t VALUES (2, 'y', 0.5), (1 + 2, NULL, 3)", "--check"]).unwrap(), "t: 2 rows inserted\n");
+    let before = "1\tx\t1.00; 2\ty\t0.50; 3\tNULL\t3.00";
+    assert_eq!(all(), before);
+    let log = Path::new(data).join("log-1.wal");
+    let start = std::fs::read(&log).unwrap().len();
+    // It reads the table that it changes.
+    assert_eq!(on(&["sql", "INSERT INTO t (k, s) SELECT k + 10, s FROM t"]).unwrap(), "t: 3 rows inserted\n");
+    let after = format!("{before}; 11\tx\tNULL; 12\ty\tNULL; 13\tNULL\tNULL");
+    assert_eq!(all(), after);
+
+    // A crash while the entry was written leaves a part of it.
+    let whole = std::fs::read(&log).unwrap();
+    assert!(whole.len() > start + 40);
+    for cut in (start..whole.len()).step_by(7) {
+        std::fs::write(&log, &whole[..cut]).unwrap();
+        let found = all();
+        // The entry ends before the mark that follows it.
+        assert!(found == before || found == after && cut >= whole.len() - 20, "{cut} of {}: {found}", whole.len());
+    }
+    std::fs::write(&log, &whole).unwrap();
+
+    // Nothing that fails changes anything.
+    for (args, part) in [
+        (&["sql", "INSERT INTO t (k) VALUES (4), (NULL)"][..], "NULL in non-nullable column 'k'"),
+        (&["sql", "INSERT INTO t (k) SELECT 1 / (k - 3) FROM t"], "division by zero"),
+        (&["sql", "INSERT INTO t (s) VALUES ('a')"], "'k' needs a value"),
+        (&["sql", "INSERT INTO t (k) VALUES (4)", "--backend", "gpu"], "backend 'gpu'"),
+        (&["sql", "INSERT INTO t SELECT * FROM t", "--memory", "0"], "memory"),
+        (&["plan", "INSERT INTO t (k) VALUES (4)"], "only be read"),
+    ] {
+        let e = on(args).unwrap_err();
+        assert!(e.contains(part), "{args:?}: {e}");
+    }
+    let e = jssdb(&["sql", "INSERT INTO orders SELECT * FROM orders", "--table", ORDERS]).unwrap_err();
+    assert!(e.contains("--data"), "{e}");
+    assert_eq!(all(), after);
+    on(&["checkpoint"]).unwrap();
+    assert_eq!(on(&["sql", "INSERT INTO t SELECT * FROM t WHERE k > 100"]).unwrap(), "t: 0 rows inserted\n");
+    assert_eq!(all(), after);
+}
+
+#[test]
 fn a_damaged_table_is_reported_and_does_not_block_the_others() {
     let dir = fresh("damaged");
     let csv = dir.join("t.csv");

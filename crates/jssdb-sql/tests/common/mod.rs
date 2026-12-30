@@ -65,12 +65,39 @@ pub fn prepare(d: &Database, sql: &str) -> Result<(String, Replacement)> {
     first.map(|r| (c.table.clone(), r))
 }
 
+/// The rows that an INSERT adds, on every backend.
+pub fn added(d: &Database, sql: &str) -> Result<(String, Table)> {
+    let Statement::Insert(i) = compile_statement(sql, d).unwrap_or_else(|e| panic!("{sql}\n{e}")) else { panic!("{sql}") };
+    let v = VectorOptions::default();
+    let on = |b| i.prepare(d, |p, d| execute(p, d, b, Limits::default()).map(|r| r.rows));
+    // Without an order the rows may come in any.
+    let show = |r: &Result<Table>| match r {
+        Ok(t) => {
+            let mut rows = table_rows(t);
+            rows.sort_by(|a, b| jssdb_execution::row_cmp(a, b));
+            format!("{rows:?}")
+        }
+        Err(e) => e.to_string(),
+    };
+    let first = on(Backend::Reference);
+    for b in [v, VectorOptions::portable().with_threads(1), v.with_batch(64).with_threads(3)] {
+        assert_eq!(show(&first), show(&on(Backend::Vectorized(b))), "{sql}");
+    }
+    first.map(|t| (i.table.clone(), t))
+}
+
 pub fn table_rows(t: &Table) -> Vec<Vec<Value>> {
     (0..t.rows()).map(|r| t.columns().iter().map(|c| c.get(r)).collect()).collect()
 }
 
-/// The table after a DELETE or UPDATE.
+/// The table after an INSERT, DELETE or UPDATE.
 pub fn changed(d: &Database, sql: &str) -> Result<Table> {
+    if sql.starts_with("INSERT") {
+        let (name, rows) = added(d, sql)?;
+        let mut t = d.table(&name).unwrap().clone();
+        t.append(&rows)?;
+        return Ok(t);
+    }
     let (name, r) = prepare(d, sql)?;
     let mut t = d.table(&name).unwrap().clone();
     t.remove(&r.removed)?;

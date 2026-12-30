@@ -9,9 +9,9 @@ use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
 use jssdb_parquet::{ReadAs, is_parquet, read_parquet};
 use jssdb_persist::{Store, Survey, TableReport, TableState, count};
-use jssdb_sql::{Change, Statement};
+use jssdb_sql::{Change, Insert, Statement};
 use jssdb_storage::{Database, Table, read_csv};
-use jssdb_types::Cancel;
+use jssdb_types::{Cancel, Value};
 use learned::{LearnedFile, Saver};
 use std::io::{Seek, Write};
 use std::net::TcpListener;
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "\
 jssdb - JSSDB command line
 
-  jssdb sql      QUERY TABLES [RUN]       run a SQL query, or with --data also DELETE or UPDATE
+  jssdb sql      QUERY TABLES [RUN]       run a SQL query, or with --data INSERT, DELETE, UPDATE
   jssdb run      PLAN TABLES [RUN]        run a JQIR plan, text or binary
   jssdb validate PLAN TABLES              check a plan and show its output schema
   jssdb plan     QUERY TABLES             show the JQIR plan of a SQL query
@@ -456,32 +456,54 @@ fn run_plan(o: &Options, v: &ValidatedPlan, db: &Database) -> AnyResult<QueryRes
     Ok(r)
 }
 
-/// Run a DELETE or UPDATE. The time limit holds for finding the rows, not for storing them.
-fn change_rows(o: &Options, c: &Change, store: &mut Store) -> AnyResult<()> {
+/// Runs the queries of statements that change a table. The time limit holds for these, not for
+/// storing the result.
+fn change_runner(o: &Options) -> AnyResult<impl Fn(&ValidatedPlan, &Database) -> AnyResult<Vec<Vec<Value>>>> {
     let threads = |v: VectorOptions| o.threads.map_or(v, |t| v.with_threads(t));
     let backend = match o.backend.as_deref().unwrap_or("vectorized") {
-        // The other backends only run aggregations, so there is nothing to choose.
+        // The other backends only run aggregations, so there is little to choose.
         "vectorized" | "auto" => Backend::Vectorized(threads(VectorOptions::default())),
         "portable" => Backend::Vectorized(threads(VectorOptions::portable())),
         "reference" => Backend::Reference,
-        b => return Err(format!("DELETE and UPDATE do not run on backend '{b}'").into()),
+        b => return Err(format!("INSERT, DELETE and UPDATE do not run on backend '{b}'").into()),
     };
-    let (start, cancel) = (Instant::now(), o.cancel());
-    let table = store.database().table(&c.table).ok_or("table vanished")?;
-    let new = c.prepare(table, |plan, db| -> AnyResult<_> {
+    let cancel = o.cancel();
+    Ok(move |plan: &ValidatedPlan, db: &Database| {
         let r = execute_with(plan, db, backend, o.limits(), &cancel)?;
         if o.check && !r.same_as(&execute_with(plan, db, Backend::Reference, o.limits(), &cancel)?) {
             return Err("result differs from the reference backend, so nothing was changed".into());
         }
         Ok(r.rows)
-    })?;
-    let found = start.elapsed();
-    store.replace_rows(&c.table, &new.removed, &new.added)?;
+    })
+}
+
+fn show_times(o: &Options, start: Instant, found: Duration) {
     if o.time {
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
         eprintln!("{:.3} ms to find the rows, {:.3} ms to store the change", ms(found), ms(start.elapsed() - found));
     }
+}
+
+/// Run a DELETE or UPDATE.
+fn change_rows(o: &Options, c: &Change, store: &mut Store) -> AnyResult<()> {
+    let run = change_runner(o)?;
+    let start = Instant::now();
+    let new = c.prepare(store.database().table(&c.table).ok_or("table vanished")?, run)?;
+    let found = start.elapsed();
+    store.replace_rows(&c.table, &new.removed, &new.added)?;
+    show_times(o, start, found);
     println!("{}: {} rows {}", c.table, new.rows(), if c.columns.is_empty() { "deleted" } else { "updated" });
+    Ok(())
+}
+
+fn insert_rows(o: &Options, i: &Insert, store: &mut Store) -> AnyResult<()> {
+    let run = change_runner(o)?;
+    let start = Instant::now();
+    let rows = i.prepare(store.database(), run)?;
+    let found = start.elapsed();
+    store.append(&i.table, &rows)?;
+    show_times(o, start, found);
+    println!("{}: {} rows inserted", i.table, rows.rows());
     Ok(())
 }
 
@@ -604,15 +626,17 @@ fn run(args: Vec<String>) -> AnyResult<()> {
                 None => o.load()?,
                 Some(_) => {
                     let mut store = o.store(false)?;
-                    if let Statement::Change(c) = jssdb_sql::compile_statement(&sql, store.database())? {
-                        return change_rows(&o, &c, &mut store);
+                    match jssdb_sql::compile_statement(&sql, store.database())? {
+                        Statement::Change(c) => return change_rows(&o, &c, &mut store),
+                        Statement::Insert(i) => return insert_rows(&o, &i, &mut store),
+                        Statement::Query(_) => {}
                     }
                     // Copied, so that the lock is released.
                     store.database().clone()
                 }
             };
             let Statement::Query(q) = jssdb_sql::compile_statement(&sql, &db)? else {
-                return Err("DELETE and UPDATE need --data DIR, because tables from --table are not stored".into());
+                return Err("INSERT, DELETE and UPDATE need --data DIR, because tables from --table are not stored".into());
             };
             let mut r = run_plan(&o, &validate(q.plan.clone(), &db)?, &db)?;
             q.strip_hidden(&mut r.schema, &mut r.rows);
