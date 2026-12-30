@@ -3,7 +3,7 @@
 **Data and queries**
 - Types are bool, i64, f64, utf8, date, timestamp and decimal with up to 18 digits, whose sums and
   products must fit as well. No time zones, and months can only be added to constant dates.
-- Joins are inner joins. The [SQL subset](sql.md) is limited accordingly.
+- There are no right or full outer joins. The [SQL subset](sql.md) is limited accordingly.
 - Tables can be created, appended to, replaced and dropped. No updates or deletes of rows.
 
 **Durability**
@@ -53,5 +53,5 @@
 
 **Evidence**
 - Tested only on Windows x86-64, on one machine with one GPU.
-- No comparison with PostgreSQL. Of TPC-H, 11 of 22 queries run; they were not measured. The ClickBench queries run and agree with DuckDB on 3,000
+- No comparison with PostgreSQL. Of TPC-H, 12 of 22 queries run; they were not measured. The ClickBench queries run and agree with DuckDB on 3,000
   made-up rows; they were not measured, nor run on the real data.

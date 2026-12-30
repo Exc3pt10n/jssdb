@@ -24,7 +24,8 @@ fn sample() -> Plan {
             ("x", arith(ArithOp::Mul, to_f64(col(0)), float(1.5))),
             ("c", if_else(text_fn(TextFn::like("%a_\""), col(2)), col(2), null(Utf8))),
             ("m", date_part(DatePart::Month, col(0))),
-            ("l", text_fn(TextFn::ByteLength, text_fn(TextFn::replace("(a+)b", "\\1\n").unwrap(), col(2)))),
+            ("l", text_fn(TextFn::ByteLength, text_fn(TextFn::Substring { skip: 1, take: 300 }, col(2)))),
+            ("r", text_fn(TextFn::ByteLength, text_fn(TextFn::replace("(a+)b", "\\1\n").unwrap(), col(2)))),
         ])
         .aggregate(vec![("c", col(1))], vec![agg("s", AggFunc::Sum, Some(col(0))), agg("n", AggFunc::Count, None)])
         .join(scan("t", &[2, 0]).project(vec![("d", col(0)), ("e", null(Int64))]), &[(0, 0)])

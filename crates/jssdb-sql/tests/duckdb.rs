@@ -223,12 +223,16 @@ impl Gen<'_> {
             }
             0 => {
                 self.tables = vec!["a", "b"];
+                let left = self.r.below(2) == 0;
                 let extra = self.r.pick(&["", " AND a.g = b.g", " AND b.x = a.n", " AND a.p = b.p", " AND a.p = b.k", " AND a.n + 1 = b.id"]);
-                format!("t a {}JOIN u b ON {}{extra}", self.r.pick(&["", "INNER "]), self.r.pick(&["a.k = b.k", "b.k = a.n", "a.id = b.id"]))
+                format!("t a {}JOIN u b ON {}{extra}{}", if left { "LEFT " } else { "" }, self.r.pick(&["a.k = b.k", "b.k = a.n", "a.id = b.id"]), if left && self.r.below(2) == 0 { format!(" AND {}", self.bool(1)) } else { String::new() })
             }
             1 => {
                 self.tables = vec!["a", "b", "c"];
-                "t a JOIN u b ON a.k = b.k JOIN t c ON c.id = b.id AND a.g = c.g".into()
+                self.r.pick(&["t a JOIN u b ON a.k = b.k JOIN t c ON c.id = b.id AND a.g = c.g",
+                    "t a LEFT JOIN u b ON a.id = b.k AND b.n > 0 JOIN t c ON c.id = a.k AND b.b",
+                    "t a LEFT JOIN u b ON a.id = b.k LEFT JOIN t c ON c.id = b.id AND a.x > 1",
+                    "t a JOIN t c ON a.k = c.id LEFT JOIN u b ON a.id = b.k AND c.n > b.n"]).into()
             }
             2 => {
                 self.tables = vec!["s"];

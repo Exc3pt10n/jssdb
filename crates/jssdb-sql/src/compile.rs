@@ -1,6 +1,6 @@
 use crate::parser::{Ast, Func, Input, Item, Kind, Order, Select, Source, clip};
 use crate::{Query, Res, semantic, too_large, unsupported};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, MAX_NODES, Node, SortKey, build};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, Expr, JoinKind, MAX_NODES, Node, SortKey, build};
 use crate::types::{Type, Unit};
 use jssdb_types::{Value, decimal, time};
 use std::collections::{BTreeSet, HashSet};
@@ -89,7 +89,9 @@ fn node_weight(n: &Node) -> usize {
             let aggs = aggs.iter().map(|a| 1 + a.arg.as_ref().map_or(0, expr)).sum::<usize>();
             named(keys) + aggs + node_weight(input)
         }
-        Node::Join { on, left, right } => on.len() + node_weight(left) + node_weight(right),
+        Node::Join { on, condition, left, right, .. } => {
+            on.len() + condition.as_ref().map_or(0, expr) + node_weight(left) + node_weight(right)
+        }
         Node::Sort { keys, input } => keys.len() + node_weight(input),
         Node::Limit { input, .. } => node_weight(input),
     }
@@ -175,6 +177,10 @@ struct Condition<'a> {
     /// How many sources it may refer to.
     tables: usize,
     clause: &'static str,
+    /// The source whose LEFT JOIN it belongs to.
+    outer: Option<usize>,
+    /// The sources it refers to.
+    sources: BTreeSet<usize>,
     /// The sources that both sides of an equality refer to, if it may become a join key.
     sides: Option<(BTreeSet<usize>, BTreeSet<usize>)>,
     /// It is a join key.
@@ -184,11 +190,13 @@ struct Condition<'a> {
 }
 
 impl<'a> Condition<'a> {
-    /// Whether one side refers to `source` alone and the other to `placed` ones.
-    fn connects(&self, source: usize, placed: &BTreeSet<usize>) -> bool {
+    /// Whether one side refers to `source` alone and the other to `placed` ones. A LEFT JOIN
+    /// has only its own condition, which no other join may use.
+    fn connects(&self, source: usize, left: bool, placed: &BTreeSet<usize>) -> bool {
         let alone = |s: &BTreeSet<usize>| s.len() == 1 && s.contains(&source);
         let before = |s: &BTreeSet<usize>| !s.is_empty() && s.is_subset(placed);
-        !self.used && self.sides.as_ref().is_some_and(|(a, b)| alone(a) && before(b) || alone(b) && before(a))
+        let here = self.outer == left.then_some(source);
+        !self.used && here && self.sides.as_ref().is_some_and(|(a, b)| alone(a) && before(b) || alone(b) && before(a))
     }
     fn operands(&self) -> [&'a Ast; 2] {
         match &self.ast.kind {
@@ -196,6 +204,13 @@ impl<'a> Condition<'a> {
             _ => unreachable!("only equalities have sides"),
         }
     }
+}
+
+/// The sources that an expression refers to. Unknown names are reported when it is bound.
+fn sources(a: &Ast, scope: &Scope, tables: usize) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    for_each_column(a, &mut |t, n| found.extend(scope.resolve(a.pos, t, n, tables).ok().map(|c| c.source)));
+    found
 }
 
 /// Equalities of two columns that occur in every branch of an OR and so hold whenever it does.
@@ -523,6 +538,8 @@ impl Compiler<'_> {
     /// Join all sources and apply the conditions of ON and WHERE. For inner joins these mean
     /// the same, so an equality between two sources becomes a join key wherever it stands.
     /// Sources are joined in the order written, but one that no key connects waits for others.
+    /// A LEFT JOIN only needs the sources its own condition refers to. It commutes with the inner
+    /// joins that do not refer to its columns, and all others come later.
     fn join(&mut self, s: &Select, inputs: Vec<Relation>, scope: &mut Scope) -> Res<Node> {
         let mut conditions = self.conditions(s, scope)?;
         let mut waiting: Vec<_> = inputs.into_iter().enumerate().rev().collect();
@@ -531,7 +548,10 @@ impl Compiler<'_> {
         let mut placed = BTreeSet::from([first]);
         while !waiting.is_empty() {
             self.spend(s.from[0].pos, waiting.len() * (1 + conditions.len()) / 8)?;
-            let connected = |i: usize| conditions.iter().any(|c| c.connects(i, &placed));
+            let connected = |i: usize| match s.from[i].left {
+                false => conditions.iter().any(|c| c.connects(i, false, &placed)),
+                true => conditions.iter().filter(|c| c.outer == Some(i)).all(|c| c.sources.iter().all(|x| *x == i || placed.contains(x))),
+            };
             let next = waiting.iter().rposition(|(i, _)| connected(*i)).unwrap_or(waiting.len() - 1);
             let (source, rel) = waiting.remove(next);
             let (mut right, mut right_names) = self.place(source, rel, scope);
@@ -545,7 +565,8 @@ impl Compiler<'_> {
                     width + extra.len() - 1
                 }
             };
-            for c in conditions.iter_mut().filter(|c| c.connects(source, &placed)) {
+            let outer = s.from[source].left;
+            for c in conditions.iter_mut().filter(|c| c.connects(source, outer, &placed)) {
                 let [a, b] = c.operands();
                 let swapped = c.sides.as_ref().is_some_and(|(a, _)| a.contains(&source));
                 let (l, r) = if swapped { (b, a) } else { (a, b) };
@@ -557,6 +578,20 @@ impl Compiler<'_> {
                     index(r.expr, right_names.len(), &mut right_extra),
                 ));
                 c.used = true;
+            }
+            // The rest of the condition of a LEFT JOIN. What concerns only the joined table and
+            // cannot fail may as well remove its rows before.
+            let mut rest = Vec::new();
+            for c in conditions.iter_mut().filter(|c| c.outer == Some(source) && !c.used && !c.implied) {
+                c.used = true;
+                if c.sources.iter().all(|x| *x == source) {
+                    let p = self.bool(c.ast, &mut Context::Rows { scope, tables: c.tables, clause: c.clause })?;
+                    if !p.fallible {
+                        right = right.filter(p.expr);
+                        continue;
+                    }
+                }
+                rest.push((c.ast, c.tables));
             }
             if on.is_empty() {
                 // Every row meets every other.
@@ -579,9 +614,17 @@ impl Compiler<'_> {
             right = extend(right, &mut right_names, right_extra, "r");
             for c in scope.columns.iter_mut().filter(|c| c.source == source) {
                 c.at += left_names.len();
+                c.nullable |= outer;
             }
             left_names.append(&mut right_names);
-            left = Node::Join { on, left: left.into(), right: right.into() };
+            left = if outer {
+                let bind = |(a, tables): (&Ast, usize)| self.bool(a, &mut Context::Rows { scope, tables, clause: "ON" });
+                let rest = rest.into_iter().map(bind).collect::<Res<Vec<_>>>()?;
+                let condition = (!rest.is_empty()).then(|| chain(rest, build::and).expr);
+                left.join_as(JoinKind::Left, right, &on, condition)
+            } else {
+                left.join(right, &on)
+            };
             placed.insert(source);
         }
         let mut filters = Vec::new();
@@ -601,9 +644,13 @@ impl Compiler<'_> {
             for p in parts {
                 let shared = if s.from.len() > 1 { shared_equalities(p) } else { vec![] };
                 self.spend(p.pos, 1 + shared.len())?;
-                out.push(Condition { ast: p, tables, clause, sides: None, used: false, implied: false });
-                let implied = |ast| Condition { ast, tables, clause, sides: None, used: false, implied: true };
-                out.extend(shared.into_iter().map(implied));
+                let outer = (clause == "ON" && s.from[tables - 1].left).then_some(tables - 1);
+                let new = |ast, implied| {
+                    let sources = sources(ast, scope, tables);
+                    Condition { ast, tables, clause, outer, sources, sides: None, used: false, implied }
+                };
+                out.push(new(p, false));
+                out.extend(shared.into_iter().map(|p| new(p, true)));
             }
         }
         if s.from.len() == 1 {
@@ -619,14 +666,7 @@ impl Compiler<'_> {
             if bound.fallible && c.clause == "WHERE" {
                 continue;
             }
-            let sources = |e: &Ast| {
-                let mut found = BTreeSet::new();
-                for_each_column(e, &mut |t, n| {
-                    found.extend(scope.resolve(e.pos, t, n, c.tables).ok().map(|c| c.source));
-                });
-                found
-            };
-            c.sides = Some((sources(a), sources(b)));
+            c.sides = Some((sources(a, scope, c.tables), sources(b, scope, c.tables)));
         }
         Ok(out)
     }

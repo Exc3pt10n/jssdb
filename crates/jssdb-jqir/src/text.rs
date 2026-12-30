@@ -201,7 +201,9 @@ fn node(s: &Sexp) -> Result<Node> {
             aggs: aggs.tagged("aggs")?.iter().map(aggregate).collect::<Result<_>>()?,
             input: node(n)?.into(),
         },
-        ("join", [on, l, r]) => Node::Join {
+        (kind @ ("join" | "left-join" | "semi-join" | "anti-join"), [on, condition @ .., l, r]) if condition.len() <= 1 => Node::Join {
+            kind: JoinKind::parse(kind).expect("the names listed here"),
+            condition: condition.first().map(expr).transpose()?,
             on: on
                 .list()?
                 .iter()
@@ -285,6 +287,10 @@ fn expr(s: &Sexp) -> Result<Expr> {
         ("if", [c, a, b]) => build::if_else(expr(c)?, expr(a)?, expr(b)?),
         ("byte-length", [a]) => build::text_fn(TextFn::ByteLength, expr(a)?),
         ("like", [a, p]) => build::text_fn(TextFn::like(&p.string()?), expr(a)?),
+        ("substring", [a, skip, take]) => {
+            let f = TextFn::Substring { skip: skip.number()?, take: take.number()? };
+            build::text_fn(f, expr(a)?)
+        }
         ("regexp-replace", [a, p, w]) => {
             build::text_fn(TextFn::replace(&p.string()?, &w.string()?)?, expr(a)?)
         }
@@ -334,6 +340,7 @@ fn show(e: &Expr) -> String {
         Expr::Text(f, a) => match f {
             TextFn::ByteLength => format!("(byte-length {})", show(a)),
             TextFn::Like(l) => format!("(like {} {})", show(a), quote(l.pattern())),
+            TextFn::Substring { skip, take } => format!("(substring {} {skip} {take})", show(a)),
             TextFn::Replace(r) => {
                 format!("(regexp-replace {} {} {})", show(a), quote(r.pattern()), quote(r.with()))
             }
@@ -384,9 +391,12 @@ fn show_node(n: &Node, indent: usize, o: &mut String) {
             o.push(')');
             &[input]
         }
-        Node::Join { on, left, right } => {
+        Node::Join { kind, on, condition, left, right } => {
             let on: Vec<_> = on.iter().map(|(a, b)| format!("({a} {b})")).collect();
-            let _ = write!(o, "(join ({})", on.join(" "));
+            let _ = write!(o, "({} ({})", kind.name(), on.join(" "));
+            if let Some(c) = condition {
+                let _ = write!(o, " {}", show(c));
+            }
             &[left, right]
         }
         Node::Sort { keys, input } => {

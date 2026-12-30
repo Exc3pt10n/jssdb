@@ -20,7 +20,8 @@ fn unsupported_constructs_are_named() {
         ("SELECT 1", "without FROM"),
         ("SELECT DISTINCT g FROM t", "DISTINCT"),
         ("SELECT sum(DISTINCT n) FROM t", "DISTINCT"),
-        ("SELECT id FROM t LEFT JOIN u ON t.id = u.id", "LEFT"),
+        ("SELECT id FROM t RIGHT JOIN u ON t.id = u.id", "RIGHT"),
+        ("SELECT id FROM t FULL JOIN u ON t.id = u.id", "FULL"),
         ("SELECT id FROM t JOIN u USING (id)", "USING"),
         ("SELECT id FROM t UNION SELECT id FROM u", "UNION"),
         ("WITH a AS (SELECT id FROM t) SELECT id FROM a", "WITH"),
@@ -89,6 +90,7 @@ fn syntax_errors() {
         ("SELECT id FROM t /* x", "unterminated"),
         ("SELECT 12ab FROM t", "malformed number"),
         ("SELECT sum(*) FROM t", "COUNT"),
+        ("SELECT id FROM t LEFT JOIN u", "expected ON"),
         ("SELECT INTERVAL 1 DAY FROM t", "expected an expression"),
         ("SELECT id FROM t, WHERE b", "expected a table name"),
         ("SELECT id FROM t WHERE \u{1} = 1", "unexpected character"),
@@ -223,13 +225,14 @@ fn mutate(seed: u64, cases: usize) {
         "SELECT g, count(DISTINCT n) c, count(DISTINCT x), sum(id) FROM t WHERE id > 1 GROUP BY g HAVING count(DISTINCT b) < 3 ORDER BY c LIMIT 2 OFFSET 1",
         "SELECT date_trunc('hour', ts) h, extract(minute FROM ts), min(d), max(d - 3) FROM e WHERE d >= '2013-07-01' AND ts < CAST(d + 1 AS TIMESTAMP) GROUP BY h, ts, d = DATE '2013-07-02'",
         "SELECT c.id, extract(year FROM d + INTERVAL 3 DAY) y FROM t c, u, e CROSS JOIN m AS q(k, v) WHERE (c.id = u.id AND n > 1 OR u.id = c.id AND k = 1) AND k = c.id AND d < DATE '1995-01-31' + INTERVAL '1' MONTH",
+        "SELECT a.id, b.w, c.p FROM t a LEFT JOIN u b ON a.id = b.id AND a.n > 10 AND b.w < 3 LEFT OUTER JOIN m c ON b.id = c.id + 1, e WHERE b.g IS NULL",
         "SELECT p * (1 - r), sum(CASE WHEN p > 0.05 THEN p ELSE 0 END) / sum(p), CAST(id AS DECIMAL(9,2)) FROM m WHERE r BETWEEN 0.06 - 0.01 AND 1 GROUP BY p, r, id HAVING avg(r) < 2e0",
     ];
     let words = [
         "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
         "HAVING", "ORDER BY", "LIMIT", "OFFSET", "DISTINCT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
         "BETWEEN", "JOIN", "ON", "=", "<", "+", "-", "/", ".", "AS", "sum(", "avg(", "count(*)", "\"", "'",
-        "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "INTERVAL 1 DAY", "extract(year FROM", "CROSS JOIN", ", u", "AS DECIMAL(9,1))", "p", "r", "m", ";",
+        "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "INTERVAL 1 DAY", "extract(year FROM", "CROSS JOIN", "LEFT JOIN", ", u", "AS DECIMAL(9,1))", "p", "r", "m", ";",
     ];
     let d = db();
     let mut r = Rng(seed);

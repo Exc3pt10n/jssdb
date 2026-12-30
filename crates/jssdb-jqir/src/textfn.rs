@@ -16,6 +16,8 @@ pub enum TextFn {
     ByteLength,
     Like(Arc<Like>),
     Replace(Arc<Replace>),
+    /// At most `take` characters after the first `skip`.
+    Substring { skip: u64, take: u64 },
 }
 
 impl TextFn {
@@ -29,7 +31,7 @@ impl TextFn {
         match self {
             TextFn::ByteLength => DataType::Int64,
             TextFn::Like(_) => DataType::Bool,
-            TextFn::Replace(_) => DataType::Utf8,
+            TextFn::Replace(_) | TextFn::Substring { .. } => DataType::Utf8,
         }
     }
     /// The result for one value, NULL included.
@@ -39,8 +41,24 @@ impl TextFn {
             TextFn::ByteLength => Value::Int64(s.len() as i64),
             TextFn::Like(l) => Value::Bool(l.matches(s)),
             TextFn::Replace(r) => Value::Utf8(r.replace(s, &mut r.slots()).into_owned()),
+            TextFn::Substring { skip, take } => Value::Utf8(substring(s, *skip, *take).into()),
         }
     }
+}
+
+/// At most `take` characters after the first `skip`.
+pub fn substring(s: &str, skip: u64, take: u64) -> &str {
+    let after = |s: &str, chars: u64| {
+        let n = usize::try_from(chars).unwrap_or(usize::MAX);
+        // Often the part before the cut is ASCII, where characters are bytes.
+        match s.as_bytes().get(..n) {
+            None if s.len() <= n => s.len(),
+            Some(b) if b.is_ascii() => n,
+            _ => s.char_indices().nth(n).map_or(s.len(), |(i, _)| i),
+        }
+    };
+    let rest = &s[after(s, skip)..];
+    &rest[..after(rest, take)]
 }
 
 /// A SQL `LIKE` pattern: `%` is any text, `_` any one character. There is no escape.
@@ -231,6 +249,18 @@ mod tests {
             let like = Like::new(&p.iter().collect::<String>());
             for s in &texts {
                 assert_eq!(like.matches(&s.iter().collect::<String>()), naive(&p, s), "{s:?} like {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn substrings() {
+        for s in ["", "abc", "aéb", "日本語", "ab語"] {
+            for skip in 0..5 {
+                for take in [0, 1, 2, 9, u64::MAX] {
+                    let want: String = s.chars().skip(skip as usize).take(take.min(99) as usize).collect();
+                    assert_eq!(substring(s, skip, take), want, "{s} {skip} {take}");
+                }
             }
         }
     }
