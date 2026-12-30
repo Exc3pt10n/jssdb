@@ -112,7 +112,8 @@ impl<'a> Session<'a> {
         Ok(view.db.clone())
     }
 
-    fn check(&self) -> Result<(), Failure> {
+    /// Fails if the transaction has failed.
+    pub fn check(&self) -> Result<(), Failure> {
         match self.state {
             State::Failed => Err(Failure::new("aborted", "an earlier statement of this transaction failed; end it with ROLLBACK")),
             _ => Ok(()),
