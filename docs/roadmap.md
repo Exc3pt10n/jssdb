@@ -7,7 +7,7 @@
 | 2 Vectorized, SIMD, parallel | Done |
 | 3 JIT, kernel cache, fusion | Done for scans with one aggregation |
 | 4 Adaptive storage | Partly: zone maps and dictionaries by fixed rules; sorting and encoding are advised from the workload but not applied automatically |
-| 5 Optimizer, telemetry, learning | Done, except that learned choices are not saved |
+| 5 Optimizer, telemetry, learning | Done; learned choices can be saved per machine and build |
 | 6 GPU | Done for scans with one aggregation |
 | 7 Persistence | Done: create, append, replace, drop, crash recovery. No transactions |
 | 8 SQL and server | Done for a [subset](sql.md) and a [local server](server.md) |
