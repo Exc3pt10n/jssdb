@@ -343,6 +343,42 @@ fn select_distinct() {
 }
 
 #[test]
+fn union() {
+    assert_eq!(rows("SELECT id FROM t UNION SELECT id FROM u"), ["1", "2", "3", "4", "5", "9"]);
+    assert_eq!(rows("SELECT id FROM u UNION ALL SELECT id FROM u WHERE id = 3"), ["1", "3", "3", "3", "3", "9"]);
+    assert_eq!(rows("SELECT g FROM u UNION DISTINCT SELECT g FROM t"), ["NULL", "a", "b", "c", "d"]);
+    assert_eq!(rows("SELECT id FROM empty UNION SELECT id FROM empty"), [""; 0]);
+    // From left to right: UNION drops repeated rows of everything before it.
+    let one = "SELECT 1 AS x FROM t";
+    assert_eq!(rows(&format!("{one} UNION ALL {one} UNION {one}")), ["1"]);
+    assert_eq!(rows(&format!("{one} UNION {one} UNION ALL {one} WHERE id < 3")), ["1", "1", "1"]);
+    assert_eq!(rows(&format!("{one} WHERE id = 1 UNION ALL ({one} UNION {one})")), ["1", "1"]);
+    // Names come from the first part, and ORDER BY and LIMIT apply to the whole.
+    assert_eq!(names("SELECT id AS k, g FROM t UNION SELECT id AS z, g FROM u"), ["k", "g"]);
+    assert_eq!(names("SELECT id, id FROM t UNION SELECT id, id FROM u"), ["id", "id_1"]);
+    assert_eq!(rows("SELECT id AS k FROM t UNION SELECT id FROM u ORDER BY k DESC LIMIT 2 OFFSET 1"), ["5", "4"]);
+    assert_eq!(rows("SELECT id, g FROM t WHERE id < 3 UNION ALL SELECT id, g FROM u WHERE id = 1 ORDER BY 2, id + 1"), ["1 a", "1 a", "2 b"]);
+    // In parentheses each part has its own.
+    assert_eq!(rows("(SELECT id FROM t ORDER BY n DESC LIMIT 1) UNION ALL (SELECT id FROM t ORDER BY x LIMIT 1) ORDER BY id"), ["4", "5"]);
+    assert_eq!(rows("(SELECT id FROM t ORDER BY id DESC LIMIT 3) ORDER BY id LIMIT 2"), ["3", "4"]);
+    assert_eq!(rows("((SELECT id FROM t LIMIT 1))"), ["1"]);
+    // Columns get common types.
+    assert_eq!(rows("SELECT id FROM t WHERE id = 1 UNION SELECT w FROM u"), ["1.0", "2.0", "3.0", "4.0"]);
+    assert_eq!(rows("SELECT p FROM m UNION SELECT id FROM t WHERE id = 1 UNION SELECT r FROM m"), ["-0.050", "0.125", "1.000", "10.500", "NULL"]);
+    assert_eq!(rows("SELECT d FROM e WHERE d < '2000-01-01' UNION ALL SELECT ts FROM e WHERE ts IS NULL"), ["1969-12-31 00:00:00", "NULL"]);
+    assert_eq!(rows("SELECT id, NULL AS g FROM t WHERE id = 1 UNION ALL SELECT NULL, g FROM t WHERE id = 1"), ["1 NULL", "NULL a"]);
+    assert_eq!(rows("SELECT NULL AS d FROM t UNION SELECT d FROM e WHERE d > '2013-07-01' UNION SELECT NULL FROM t"), ["2013-07-02", "NULL"]);
+    // Wherever a subquery can stand.
+    assert_eq!(rows("SELECT count(*), sum(k) FROM (SELECT id AS k FROM t UNION ALL SELECT id FROM u) q WHERE k > 2"), ["6 27"]);
+    assert_eq!(rows("SELECT id FROM m WHERE id IN (SELECT id FROM u UNION SELECT 2 FROM t)"), ["1", "2", "3"]);
+    assert_eq!(rows("SELECT id FROM m WHERE id NOT IN (SELECT id FROM u UNION SELECT n FROM t WHERE id = 1)"), ["2"]);
+    assert_eq!(rows("SELECT id FROM m WHERE EXISTS (SELECT id FROM empty UNION ALL SELECT id FROM t)"), ["1", "2", "3"]);
+    assert_eq!(rows("WITH a AS (SELECT id FROM t WHERE id < 2), b(z) AS (SELECT id FROM a UNION ALL SELECT id FROM a) SELECT z FROM b UNION ALL SELECT id FROM a"), ["1", "1", "1"]);
+    // An error in one part is one of the whole.
+    assert_eq!(run(&db(), "SELECT id FROM t UNION ALL SELECT 1 / (id - 1) FROM t").unwrap_err(), Error::DivisionByZero);
+}
+
+#[test]
 fn offset() {
     assert_eq!(rows("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1"), ["2", "3"]);
     assert_eq!(rows("SELECT id FROM t ORDER BY id DESC OFFSET 3"), ["2", "1"]);

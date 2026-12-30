@@ -89,6 +89,15 @@ pub fn run<'m>(node: &Node, db: &Database, memory: &'m Memory, cancel: &Cancel) 
             }
             out
         }
+        Node::Union { inputs } => {
+            let mut out = Vec::new();
+            for input in inputs {
+                let (rows, all) = run(input)?;
+                out.extend(rows);
+                held.join(all);
+            }
+            out
+        }
         Node::Sort { keys, input } => {
             let (mut rows, all) = run(input)?;
             held = all;

@@ -376,29 +376,83 @@ impl Gen<'_> {
         let items: Vec<_> = items.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
         format!("SELECT {}{} FROM {from}{tail}", if distinct { "DISTINCT " } else { "" }, items.join(", "))
     }
+    /// Several queries joined by UNION, their columns having kinds of types that mix.
+    fn union(&mut self) -> String {
+        let kinds: Vec<_> = (0..1 + self.r.below(3)).map(|_| self.r.below(5)).collect();
+        let parts = 2 + self.r.below(3);
+        let mut sql = String::new();
+        for i in 0..parts {
+            let from = self.from();
+            let items: Vec<_> = kinds
+                .iter()
+                .enumerate()
+                .map(|(c, kind)| {
+                    // Not in the first two parts alike, so that some part decides the type.
+                    if i > 0 && self.r.below(8) == 0 {
+                        return format!("NULL AS c{c}");
+                    }
+                    let e = match (kind, self.r.below(3)) {
+                        (0, 0) => self.col(&["p"]),
+                        (0, 1) => self.col(&["x"]),
+                        (0 | 1, _) => self.int(1),
+                        (2, _) => self.text(),
+                        (3, 0) => self.timestamp(),
+                        (3, _) => self.date(),
+                        _ => self.bool(1),
+                    };
+                    format!("{e} AS c{c}")
+                })
+                .collect();
+            let distinct = if self.r.below(5) == 0 { "DISTINCT " } else { "" };
+            // Joins by WHERE only would pair every row with every other.
+            let filter = if self.tables.len() > 1 { "a.id = b.k AND a.k < 9" } else { &self.bool(1) };
+            let mut part = format!("SELECT {distinct}{} FROM {from} WHERE {filter}", items.join(", "));
+            if self.r.below(5) == 0 {
+                let all: Vec<_> = (1..=kinds.len()).map(|i| i.to_string()).collect();
+                part = format!("({part} ORDER BY {} LIMIT {})", all.join(", "), self.r.below(20));
+            }
+            if i > 0 {
+                sql += self.r.pick(&[" UNION ", " UNION ALL ", " UNION DISTINCT "]);
+            }
+            sql += &part;
+        }
+        match self.r.below(4) {
+            0 => format!("SELECT c0, count(*) FROM ({sql}) AS q WHERE c0 IS NOT NULL GROUP BY c0"),
+            1 => format!("SELECT id, k FROM t WHERE k IN (SELECT id FROM u UNION ALL SELECT k FROM u WHERE n > 0) AND EXISTS ({sql})"),
+            2 => {
+                let all: Vec<_> = (1..=kinds.len()).map(|i| format!("{i} {}", self.r.pick(&["", "DESC"]))).collect();
+                format!("{sql} ORDER BY {} LIMIT {} OFFSET {}", all.join(", "), self.r.below(30), self.r.below(5))
+            }
+            _ => sql,
+        }
+    }
     fn aggregate_number(&mut self) -> String {
         format!("{}({})", self.r.pick(&["sum", "count", "max", "avg"]), self.number(1))
     }
 }
 
-fn random(offset: u64) {
+fn random(offset: u64, query: fn(&mut Gen) -> String) {
     let env = |n: &str| std::env::var(n).ok().and_then(|v| v.parse::<u64>().ok());
     let seed = env("JSSDB_SEED").unwrap_or(0x5EED) * 4 + offset;
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     println!("seed {seed}");
     let (db, script) = setup(&mut r);
     let cases = env("JSSDB_CASES").unwrap_or(1000);
-    let queries: Vec<_> = (0..cases).map(|_| Gen { r: &mut r, tables: vec![] }.query()).collect();
+    let queries: Vec<_> = (0..cases).map(|_| query(&mut Gen { r: &mut r, tables: vec![] })).collect();
     compare(&db, script, &queries);
 }
 
 #[test]
 fn random_queries_1() {
-    random(0);
+    random(0, |g| g.query());
 }
 #[test]
 fn random_queries_2() {
-    random(1);
+    random(1, |g| g.query());
+}
+#[test]
+fn random_unions() {
+    random(2, |g| g.union());
 }
 
 impl Gen<'_> {

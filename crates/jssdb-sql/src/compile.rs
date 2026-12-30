@@ -24,6 +24,8 @@ struct Relation {
     node: Node,
     columns: Vec<(String, Type)>,
     hidden: usize,
+    /// Columns that are only NULL, whose type is a mere default. See `Compiler::part`.
+    untyped: Vec<usize>,
 }
 
 struct Column {
@@ -116,6 +118,7 @@ fn node_weight(n: &Node) -> usize {
         Node::Join { on, condition, left, right, .. } => {
             on.len() + condition.as_ref().map_or(0, expr) + node_weight(left) + node_weight(right)
         }
+        Node::Union { inputs } => inputs.iter().map(node_weight).sum(),
         Node::Sort { keys, input } => keys.len() + node_weight(input),
         Node::Limit { input, .. } => node_weight(input),
     }
@@ -421,6 +424,54 @@ impl Compiler<'_> {
     }
 
     fn select(&mut self, s: &Select, parent: Option<&Scope>) -> Res<Relation> {
+        self.part(s, parent, false)
+    }
+
+    /// Give the columns of all parts common types and the names of the first part.
+    fn union(&mut self, pos: usize, parts: &[Select], distinct: usize, parent: Option<&Scope>) -> Res<Relation> {
+        let mut all = Vec::new();
+        for s in parts {
+            self.spend(pos, 1)?;
+            all.push(self.part(s, parent, true)?);
+        }
+        let width = all[0].columns.len();
+        if let Some(r) = all.iter().find(|r| r.columns.len() != width) {
+            return semantic(pos, format!("the parts of a UNION have {width} and {} columns", r.columns.len()));
+        }
+        self.spend(pos, width * all.len())?;
+        let of = |r: &Relation, c: usize| {
+            let ty = (!r.untyped.contains(&c)).then_some(r.columns[c].1);
+            Bound { expr: build::col(c), ty, fallible: false, size: 1 }
+        };
+        let mut common = Vec::new();
+        for c in 0..width {
+            let columns: Vec<_> = all.iter().map(|r| of(r, c)).collect();
+            common.push(typed(pos, common_type(pos, &columns)?)?);
+        }
+        let columns: Vec<_> = all[0].columns.iter().zip(&common).map(|((n, _), t)| (n.clone(), t.ty.expect("typed"))).collect();
+        let mut nodes = Vec::new();
+        for r in all {
+            let mut exprs = Vec::new();
+            for (c, to) in common.iter().enumerate() {
+                let (b, ..) = unify(pos, of(&r, c), to.clone())?;
+                exprs.push((columns[c].0.clone(), b.expr));
+            }
+            let same = r.hidden == 0 && exprs.iter().enumerate().all(|(i, (_, e))| *e == build::col(i));
+            nodes.push(if same { r.node } else { Node::Project { exprs, input: r.node.into() } });
+        }
+        let names = || columns.iter().map(|(n, _)| n.clone()).collect();
+        let together = |mut nodes: Vec<Node>| if nodes.len() == 1 { nodes.remove(0) } else { Node::Union { inputs: nodes } };
+        if distinct > 0 {
+            let rest = nodes.split_off(distinct);
+            let keys = columns_in_order(names());
+            nodes = vec![Node::Aggregate { keys, aggs: vec![], input: together(nodes).into() }];
+            nodes.extend(rest);
+        }
+        Ok(Relation { node: together(nodes), columns, hidden: 0, untyped: vec![] })
+    }
+
+    /// A SELECT. In a UNION (`united`), a NULL may leave its type to the other parts.
+    fn part(&mut self, s: &Select, parent: Option<&Scope>, united: bool) -> Res<Relation> {
         let (Rows { mut node, .. }, scope, correlated) = self.rows(s, parent)?;
         if let Some(part) = correlated.first() {
             return unsupported(part.pos, "a reference to an outer query from this kind of subquery");
@@ -443,7 +494,8 @@ impl Compiler<'_> {
         } else {
             Context::Rows { scope, tables: all, clause: "SELECT" }
         };
-        let mut outputs = self.outputs(s, scope, &mut ctx)?;
+        let mut outputs = self.outputs(s, scope, &mut ctx, united)?;
+        let untyped = (0..outputs.len()).filter(|i| outputs[*i].bound.ty.is_none()).collect();
         let visible = outputs.len();
         // Bound before the ORDER BY keys only to report errors in reading order.
         let (mut having, mut late) = (Vec::new(), Vec::new());
@@ -478,7 +530,7 @@ impl Compiler<'_> {
         let columns: Vec<_> = distinct_names(outputs.iter().map(|o| o.name.clone()).collect())
             .into_iter()
             .zip(&outputs)
-            .map(|(n, o)| (n, o.bound.ty.expect("outputs are typed")))
+            .map(|(n, o)| (n, o.bound.ty.unwrap_or(Type::Int64)))
             .collect();
         let exprs = columns.iter().map(|(n, _)| n.clone()).zip(outputs.into_iter().map(|o| o.bound.expr));
         node = if s.distinct && repeats {
@@ -494,7 +546,7 @@ impl Compiler<'_> {
         if s.limit.is_some() || s.offset > 0 {
             node = node.slice(s.offset, s.limit.unwrap_or(u64::MAX));
         }
-        Ok(Relation { node, columns: columns.into_iter().take(visible).collect(), hidden })
+        Ok(Relation { node, columns: columns.into_iter().take(visible).collect(), hidden, untyped })
     }
 
     /// Group `input`. The output has the columns `k0`, `k1`, ... and then `a0`, `a1`, ...
@@ -601,6 +653,7 @@ impl Compiler<'_> {
         let mut nullable = Vec::new();
         let mut rel = match &src.input {
             Input::Subquery(s) => self.select(s, scope.parent)?,
+            Input::Union { parts, distinct } => self.union(src.pos, parts, *distinct, scope.parent)?,
             Input::Table(t) => {
                 let Some(schema) = self.catalog.table_schema(t) else {
                     return semantic(src.pos, format!("unknown table '{}'", clip(t)));
@@ -608,7 +661,7 @@ impl Compiler<'_> {
                 let columns = schema.fields.iter().map(|f| (f.name.clone(), Type::of(f.ty, f.meaning))).collect();
                 nullable = schema.fields.iter().map(|f| f.nullable).collect();
                 // The columns are filled in by `place`.
-                Relation { node: build::scan(t, &[]), columns, hidden: 0 }
+                Relation { node: build::scan(t, &[]), columns, hidden: 0, untyped: vec![] }
             }
         };
         self.spend(src.pos, rel.columns.len())?;
@@ -954,7 +1007,7 @@ impl Compiler<'_> {
         }
         // Without the keys, because a column is no aggregate just because it is compared.
         let mut aggs = Vec::new();
-        let outputs = self.outputs(s, &scope, &mut Context::Groups { scope: &scope, keys: &[], aggs: &mut aggs })?;
+        let outputs = self.outputs(s, &scope, &mut Context::Groups { scope: &scope, keys: &[], aggs: &mut aggs }, false)?;
         let value = self.only(pos, outputs)?.bound;
         self.copies(pos, &value, 4)?;
         let n = own.len();
@@ -994,7 +1047,7 @@ impl Compiler<'_> {
                 }
             }
             let all = s.from.len();
-            let outputs = self.outputs(s, &scope, &mut Context::Rows { scope: &scope, tables: all, clause: "SELECT" })?;
+            let outputs = self.outputs(s, &scope, &mut Context::Rows { scope: &scope, tables: all, clause: "SELECT" }, false)?;
             let y = x.map(|_| self.only(pos, outputs)).transpose()?.map(|o| o.bound);
             (inner, scope, y)
         } else {
@@ -1111,13 +1164,15 @@ impl Compiler<'_> {
         }
     }
 
-    fn outputs(&mut self, s: &Select, scope: &Scope, ctx: &mut Context) -> Res<Vec<Output>> {
+    /// `untyped` allows NULLs without a type.
+    fn outputs(&mut self, s: &Select, scope: &Scope, ctx: &mut Context, untyped: bool) -> Res<Vec<Output>> {
         let mut out = Vec::new();
         for item in &s.items {
             match item {
                 Item::Expr { ast, name, .. } => {
                     let b = self.bind(ast, ctx)?;
-                    out.push(Output { name: name.clone(), bound: typed(ast.pos, b)? });
+                    let bound = if untyped { b } else { typed(ast.pos, b)? };
+                    out.push(Output { name: name.clone(), bound });
                 }
                 Item::Star { table, pos } => {
                     if table.is_some() && !scope.tables.contains(table) {
@@ -1416,25 +1471,7 @@ impl Compiler<'_> {
             Some(e) => self.bind(e, ctx)?,
             None => literal(Value::Null),
         });
-        // One operand of the common type decides the type of every result.
-        let mut common = literal(Value::Null);
-        for r in &results {
-            // Literals stay, because a text may turn out to be a date.
-            let sample = match r.expr {
-                Expr::Literal(..) => r.clone(),
-                _ => Bound { expr: build::col(0), ty: r.ty, fallible: false, size: 1 },
-            };
-            if common.ty.is_some() || r.ty.is_some() {
-                let (a, b, ty) = unify(pos, common, sample)?;
-                // A literal must not hide that something else decided on f64.
-                let kept = if matches!(a.expr, Expr::Literal(..)) { b } else { a };
-                common = Bound { ty: Some(ty), ..kept };
-            }
-        }
-        if results.iter().any(is_decimal) {
-            // Pairs do not settle this: one result may need more places than all others.
-            common = Bound { expr: build::col(0), ty: Some(common_decimal(&results)), fallible: false, size: 1 };
-        }
+        let common = common_type(pos, &results)?;
         let mut results = results.into_iter().rev().map(|r| match common.ty {
             Some(_) => unify(pos, r, common.clone()).map(|(r, ..)| r),
             None => Ok(r),
@@ -1831,6 +1868,29 @@ fn arith(at: usize, op: ArithOp, a: Bound, b: Bound) -> Res<Bound> {
     let fallible = ty != Type::Float64 || a.fallible || b.fallible;
     let size = a.size + b.size + 1;
     Ok(Bound { expr: build::arith(op, a.expr, b.expr), ty: Some(ty), fallible, size })
+}
+
+/// An operand of the type that all of these get if they stand for the same thing. It has none if all are NULL.
+fn common_type(pos: usize, results: &[Bound]) -> Res<Bound> {
+    let mut common = literal(Value::Null);
+    for r in results {
+        // Literals stay, because a text may turn out to be a date.
+        let sample = match r.expr {
+            Expr::Literal(..) => r.clone(),
+            _ => Bound { expr: build::col(0), ty: r.ty, fallible: false, size: 1 },
+        };
+        if common.ty.is_some() || r.ty.is_some() {
+            let (a, b, ty) = unify(pos, common, sample)?;
+            // A literal must not hide that something else decided on f64.
+            let kept = if matches!(a.expr, Expr::Literal(..)) { b } else { a };
+            common = Bound { ty: Some(ty), ..kept };
+        }
+    }
+    if results.iter().any(is_decimal) {
+        // Pairs do not settle this: one result may need more places than all others.
+        common = Bound { expr: build::col(0), ty: Some(common_decimal(results)), fallible: false, size: 1 };
+    }
+    Ok(common)
 }
 
 fn compare(at: usize, op: CmpOp, a: Bound, b: Bound) -> Res<Bound> {

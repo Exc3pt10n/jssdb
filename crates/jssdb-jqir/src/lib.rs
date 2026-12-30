@@ -43,6 +43,9 @@ pub enum Node {
     /// and then the right ones, and is evaluated for all rows with equal keys. An inner
     /// join has none, since a filter above does the same.
     Join { kind: JoinKind, on: Vec<(usize, usize)>, condition: Option<Expr>, left: Box<Node>, right: Box<Node> },
+    /// The rows of all inputs, repeated ones included. The columns have equal types and get
+    /// the names of the first input.
+    Union { inputs: Vec<Node> },
     Sort { keys: Vec<SortKey>, input: Box<Node> },
     /// Drop `skip` rows, then keep `count`. Only valid directly above `Sort`;
     /// otherwise the result is not determined.
@@ -196,6 +199,9 @@ pub mod build {
         pub fn join_as(self, kind: JoinKind, right: Node, on: &[(usize, usize)], condition: Option<Expr>) -> Node {
             Node::Join { kind, on: on.to_vec(), condition, left: self.into(), right: right.into() }
         }
+        pub fn union(self, other: Node) -> Node {
+            Node::Union { inputs: vec![self, other] }
+        }
         pub fn sort(self, keys: Vec<SortKey>) -> Node {
             Node::Sort { keys, input: self.into() }
         }
@@ -217,6 +223,7 @@ pub mod build {
                         tables(left, out);
                         tables(right, out);
                     }
+                    Node::Union { inputs } => inputs.iter().for_each(|n| tables(n, out)),
                     Node::Filter { input, .. } | Node::Project { input, .. }
                     | Node::Aggregate { input, .. } | Node::Sort { input, .. }
                     | Node::Limit { input, .. } => tables(input, out),

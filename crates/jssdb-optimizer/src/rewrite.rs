@@ -104,6 +104,9 @@ impl Rewriter<'_> {
                     right: self.node(right, false)?.into(),
                 }
             }
+            Node::Union { inputs } => {
+                Node::Union { inputs: inputs.iter().map(|n| self.node(n, false)).collect::<Result<_>>()? }
+            }
             // Order is lost above anything but a limit.
             Node::Sort { input, .. } if !keep_order => self.node(input, false)?,
             Node::Sort { keys, input } => self.node(input, false)?.sort(keys.clone()),
@@ -157,6 +160,10 @@ impl Rewriter<'_> {
                 let (left, right) = (self.push(*left, l)?.into(), self.push(*right, r)?.into());
                 Ok(filter_all(Node::Join { kind, on, condition, left, right }, above))
             }
+            Node::Union { inputs } => {
+                let push = |n| self.push(n, preds.clone());
+                Ok(Node::Union { inputs: inputs.into_iter().map(push).collect::<Result<_>>()? })
+            }
             n => Ok(filter_all(n, preds)),
         }
     }
@@ -174,6 +181,9 @@ impl Rewriter<'_> {
             Node::Filter { predicate, input } => Node::Filter { predicate, input: sub(input)? },
             Node::Project { exprs, input } => Node::Project { exprs, input: sub(input)? },
             Node::Aggregate { keys, aggs, input } => Node::Aggregate { keys, aggs, input: sub(input)? },
+            Node::Union { inputs } => {
+                Node::Union { inputs: inputs.into_iter().map(|n| Ok(*sub(n.into())?)).collect::<Result<_>>()? }
+            }
             Node::Sort { keys, input } => Node::Sort { keys, input: sub(input)? },
             Node::Limit { count, skip, input } => Node::Limit { count, skip, input: sub(input)? },
             Node::Join { kind, on, condition, left, right } => {
@@ -227,6 +237,7 @@ fn merge_projections(n: Node) -> Node {
             Node::Aggregate { keys: through(keys, &with), aggs, input }
         }
         Node::Filter { predicate, input } => Node::Filter { predicate, input: merge_projections(*input).into() },
+        Node::Union { inputs } => Node::Union { inputs: inputs.into_iter().map(merge_projections).collect() },
         Node::Sort { keys, input } => Node::Sort { keys, input: merge_projections(*input).into() },
         Node::Limit { count, skip, input } => Node::Limit { count, skip, input: merge_projections(*input).into() },
         Node::Join { kind, on, condition, left, right } => Node::Join {

@@ -168,6 +168,25 @@ impl Checker<'_> {
                 }
                 both
             }
+            Node::Union { inputs } => {
+                if inputs.len() < 2 {
+                    return bad("union needs at least two inputs");
+                }
+                let mut all = self.node(&inputs[0], depth + 1)?;
+                for n in &inputs[1..] {
+                    let s = self.node(n, depth + 1)?;
+                    if s.fields.len() != all.fields.len() {
+                        return bad(format!("cannot unite {} columns with {}", all.fields.len(), s.fields.len()));
+                    }
+                    for (a, b) in all.fields.iter_mut().zip(s.fields) {
+                        if a.ty != b.ty {
+                            return bad(format!("cannot unite {} with {}", a.ty, b.ty));
+                        }
+                        a.nullable |= b.nullable;
+                    }
+                }
+                all
+            }
             Node::Sort { keys, input } => {
                 let s = self.node(input, depth + 1)?;
                 if let Some(k) = keys.iter().find(|k| k.column >= s.fields.len()) {
@@ -277,6 +296,7 @@ pub fn node_width(n: &Node) -> usize {
         Node::Aggregate { keys, aggs, .. } => keys.len() + aggs.len(),
         Node::Join { kind: JoinKind::Semi | JoinKind::Anti, left, .. } => node_width(left),
         Node::Join { left, right, .. } => node_width(left) + node_width(right),
+        Node::Union { inputs } => inputs.first().map_or(0, node_width),
         Node::Filter { input, .. } | Node::Sort { input, .. } | Node::Limit { input, .. } => node_width(input),
     }
 }

@@ -114,7 +114,14 @@ fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
     let mut joins = joins;
     for step in 0..r.below(6) {
         let s = schema_of(&n, db);
-        n = match r.below(12) {
+        n = match r.below(13) {
+            12 => {
+                let other = plan(r, db, &format!("{tag}{step}"), 0);
+                let os = schema_of(&other, db);
+                let exprs = s.fields.iter().enumerate().map(|(i, f)| (format!("{tag}{step}o{i}"), expr(r, &os, f.ty, 1)));
+                let other = Node::Project { exprs: exprs.collect(), input: other.into() };
+                n.union(other)
+            }
             0..=4 => n.filter(expr(r, &s, DataType::Bool, 3)),
             5..=6 => {
                 let k = 1 + r.below(3);
@@ -203,7 +210,9 @@ fn campaign(part: u64) {
         let input: f64 = e.features.rows_scanned.max(1.0);
         assert!(e.rows.is_finite() && e.rows >= 0.0 && e.features.to_array().iter().all(|f| f.is_finite() && *f >= 0.0), "case {id}: {e:?}");
         let joins = print(&p).contains("join (");
-        assert!(joins || e.rows <= input * (1.0 + 1e-9), "case {id}: {e:?}");
+        // In a union, each aggregate without keys may add a row that was not scanned.
+        let single = print(&p).matches("(aggregate (keys) ").count() as f64;
+        assert!(joins || e.rows <= (input + single) * (1.0 + 1e-9), "case {id}: {e:?}");
         let want = execute(&v, &db, Backend::Reference, limits);
         if matches!(want, Err(Error::ResourceLimit(_))) { skipped += 1; continue; }
         // Rewritten plans and other backends may need more memory.

@@ -16,6 +16,7 @@ A relation is an unordered bag of rows with uniquely named, typed columns. Only
 | Aggregate | `(aggregate (keys ("k" EXPR) ...) (aggs ("s" sum EXPR) ("n" count)) NODE)` |
 | Join | `(join ((LEFT RIGHT) ...) NODE NODE)`: inner equi-join, left columns first |
 | Other joins | `(left-join ((LEFT RIGHT) ...) CONDITION NODE NODE)`, and the same with `semi-join` and `anti-join` |
+| Union | `(union NODE NODE ...)`: all rows of two or more inputs with equal column types; names come from the first |
 | Sort | `(sort ((0 desc nulls-last) ...) NODE)` |
 | Limit | `(limit 10 (sort ...))`, or `(limit 10 5 (sort ...))` to skip 5 rows first: only directly above a sort |
 

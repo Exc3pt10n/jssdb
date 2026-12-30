@@ -28,6 +28,7 @@ SELECT [DISTINCT] expr [[AS] name], *, table.*
 FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
 , ... | CROSS JOIN ... | [INNER] JOIN ... ON condition | LEFT [OUTER] JOIN ... ON condition
 WHERE, GROUP BY, HAVING
+UNION [ALL] SELECT ...
 ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
 LIMIT n [OFFSET m]
 ```
@@ -48,7 +49,7 @@ LIMIT n [OFFSET m]
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
 Everything else is an error. Notably missing: `RIGHT` and `FULL JOIN`,
-`DISTINCT ON`, set operations, `WITH RECURSIVE`, window functions, other scalar
+`DISTINCT ON`, `INTERSECT`, `EXCEPT`, `WITH RECURSIVE`, window functions, other scalar
 functions, subqueries in `SELECT`, `GROUP BY`, `ORDER BY` and `ON`, and `SELECT` without `FROM`.
 
 ## DELETE and UPDATE
@@ -162,6 +163,11 @@ input is read once for each.
 
 **SELECT DISTINCT** groups by all output columns, so NULLs count as equal. It applies after `GROUP BY` and `HAVING` and before
 `LIMIT`. `ORDER BY` can then use only what is selected.
+
+**UNION** takes the columns by position and their names from the first part. A column gets one type for all parts, as
+the results of a `CASE` do; a plain `NULL` adopts that of the others. Parts are joined from left to right, so `UNION`
+drops repeated rows of everything before it, and a later `UNION ALL` adds its rows whatever they are. `ORDER BY` and `LIMIT` at the end
+apply to the whole and know only its output columns. A part in parentheses can have its own.
 
 **GROUP BY** takes an expression, a position, or an output alias. A bare name that is both
 a column and the alias of a different expression is rejected as ambiguous.

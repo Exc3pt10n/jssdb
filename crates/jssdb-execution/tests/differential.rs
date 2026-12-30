@@ -106,7 +106,19 @@ fn plan(r: &mut Rng, db: &Database) -> Node {
     let mut joined = false;
     for step in 0..r.below(5) {
         let s = schema_of(&n, db);
-        n = match r.below(10) {
+        n = match r.below(11) {
+            10 => {
+                // With a filtered or recomputed copy of itself, or with columns of `u`.
+                let mut both = vec![n.clone()];
+                for _ in 0..1 + r.below(2) {
+                    let other = if r.chance(50) { n.clone().filter(expr(r, &s, DataType::Bool, 2)) } else { scan("u", &all("u")) };
+                    let os = schema_of(&other, db);
+                    let exprs = s.fields.iter().map(|f| (format!("o{}", f.name), expr(r, &os, f.ty, 1))).collect();
+                    let project = os.fields.len() != s.fields.len() || r.chance(50) || other == scan("u", &all("u"));
+                    both.push(if project { Node::Project { exprs, input: other.into() } } else { other });
+                }
+                Node::Union { inputs: both }
+            }
             0..=2 => n.filter(expr(r, &s, DataType::Bool, 3)),
             3..=4 => {
                 let k = 1 + r.below(3);
