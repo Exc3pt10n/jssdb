@@ -43,8 +43,11 @@ cargo run --release --bin jssdb -- sql "SELECT count(*) FROM orders" --data mydb
 cargo run --release --bin jssdb -- run examples/revenue.jqir --table orders=examples/orders.csv --check
 ```
 
-`jssdb` without arguments lists all commands. `--backend auto` pays off only for repeated queries in
-one process, so mainly with `serve`; run `jssdb calibrate FILE` first and pass `--telemetry FILE`.
+`jssdb check --data DIR` reports damaged tables without changing anything, and `--salvage` lets other
+commands work with the intact ones. `jssdb` without arguments lists all commands.
+
+`--backend auto` pays off only for repeated queries in one process, so mainly with `serve`; run
+`jssdb calibrate FILE` first and pass `--telemetry FILE`.
 
 `cargo test --workspace` runs every test. `JSSDB_SEED` and `JSSDB_CASES` steer the
 random-plan tests, and `JSSDB_DUCKDB=PATH` adds a comparison of SQL results with DuckDB.

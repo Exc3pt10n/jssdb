@@ -5,7 +5,7 @@ use jssdb_engine::{Engine, EngineOptions, calibration_run};
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
 use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
-use jssdb_persist::Store;
+use jssdb_persist::{Store, TableReport, TableState};
 use jssdb_storage::{Database, Table, load_csv};
 use std::io::Write;
 use std::net::TcpListener;
@@ -30,8 +30,11 @@ jssdb - JSSDB command line
   jssdb append   NAME FILE.csv --data DIR   add rows durably
   jssdb drop     NAME --data DIR            delete a stored table
   jssdb checkpoint --data DIR               fold the log into table files
+  jssdb check    --data DIR                 report the state of every table, change nothing
 
 TABLES: --table NAME=FILE.csv (repeatable) or --data DIR, a database directory
+        --salvage with --data: work with the intact tables although others are damaged;
+        a damaged one is kept until 'drop' or 'import' names it
 RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectorized)
         --threads N   --time   --check (compare with the reference backend)
         --telemetry FILE (calibrates auto)
@@ -59,6 +62,7 @@ struct Options {
     check: bool,
     time: bool,
     data: Option<String>,
+    salvage: bool,
     telemetry: Option<String>,
     port: u16,
     rows: Option<usize>,
@@ -82,6 +86,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--port" => o.port = value()?.parse()?,
             "--rows" => o.rows = Some(value()?.parse()?),
             "--check" => o.check = true,
+            "--salvage" => o.salvage = true,
             "--time" => o.time = true,
             f if f.starts_with("--") => return Err(format!("unknown option {f}").into()),
             _ => o.positional.push(a.clone()),
@@ -92,6 +97,9 @@ fn options(args: &[String]) -> AnyResult<Options> {
             return Err("use either --table or --data".into());
         }
         return Ok(o);
+    }
+    if o.salvage {
+        return Err("--salvage needs --data DIR".into());
     }
     // A physical choice only: results and fingerprints are unaffected.
     for r in o.db.encode_text() {
@@ -114,12 +122,27 @@ impl Options {
         })
     }
 
+    fn data_dir(&self) -> AnyResult<&String> {
+        Ok(self.data.as_ref().ok_or("this command needs --data DIR")?)
+    }
+
     fn store(&self, create: bool) -> AnyResult<Store> {
-        let dir = self.data.as_ref().ok_or("this command needs --data DIR")?;
+        let dir = self.data_dir()?;
         if !create && !std::path::Path::new(dir).is_dir() {
             return Err(format!("{dir}: no such directory").into());
         }
-        let store = Store::open(dir)?;
+        let store = match self.salvage {
+            true => Store::open_salvage(dir)?,
+            false => Store::open(dir).map_err(|e| match e {
+                jssdb_persist::Error::Corrupt(_) => {
+                    format!("{e}\n'jssdb check --data DIR' shows what is affected, --salvage opens the intact tables")
+                }
+                e => e.to_string(),
+            })?,
+        };
+        for t in store.damaged() {
+            eprintln!("warning: left out: {}", describe(t));
+        }
         let r = store.recovery();
         if r.discarded_bytes > 0 {
             eprintln!("recovery removed {} bytes of an unfinished append", r.discarded_bytes);
@@ -139,6 +162,35 @@ impl Options {
         }
         engine.refresh(db);
         Ok(engine)
+    }
+}
+
+fn describe(t: &TableReport) -> String {
+    let logged = if t.logged_rows > 0 { format!(" and {} in the log", t.logged_rows) } else { String::new() };
+    let state = match &t.state {
+        TableState::Intact => "intact".into(),
+        TableState::Damaged(m) => format!("DAMAGED: {m}"),
+        TableState::Unreadable(m) => format!("UNREADABLE, perhaps only for now: {m}"),
+    };
+    format!("{} ({}, {} rows{logged}): {state}", t.table, t.file, t.rows)
+}
+
+/// Fails if anything is damaged or unreadable.
+fn check_data(dir: &str) -> AnyResult<()> {
+    let check = Store::check(dir)?;
+    check.tables.iter().for_each(|t| println!("{}", describe(t)));
+    match &check.log {
+        Ok(r) if r.discarded_bytes > 0 => {
+            println!("log: intact, but opening will remove {} bytes of an unfinished append", r.discarded_bytes);
+        }
+        Ok(_) => println!("log: intact"),
+        Err(e) => println!("log: {e}"),
+    }
+    let bad = check.tables.iter().filter(|t| t.state != TableState::Intact).count();
+    match (check.is_intact(), bad) {
+        (true, _) => Ok(()),
+        (_, 0) => Err("the log is not usable, so the database cannot be opened".into()),
+        (_, n) => Err(format!("{n} of {} tables are not usable", check.tables.len()).into()),
     }
 }
 
@@ -324,9 +376,10 @@ fn run(args: Vec<String>) -> AnyResult<()> {
                 one.insert(name, table);
                 one.encode_text();
                 let table = one.remove(name).ok_or("table vanished")?;
+                let damaged = store.damaged().iter().any(|d| d.table == *name);
                 match store.database().table(name) {
-                    Some(_) => store.replace_table(name, table)?,
-                    None => store.create_table(name, table)?,
+                    None if !damaged => store.create_table(name, table)?,
+                    _ => store.replace_table(name, table)?,
                 }
             }
             println!("{name}: {} rows", store.database().table(name).map_or(0, Table::rows));
@@ -335,6 +388,7 @@ fn run(args: Vec<String>) -> AnyResult<()> {
             let o = options(rest)?;
             o.store(false)?.drop_table(o.positional.first().ok_or("missing NAME")?)?;
         }
+        "check" => check_data(options(rest)?.data_dir()?)?,
         "checkpoint" => options(rest)?.store(false)?.checkpoint()?,
         c => return Err(format!("unknown command '{c}'\n\n{USAGE}").into()),
     }

@@ -57,6 +57,55 @@ fn stored_tables_survive_between_processes() {
 }
 
 #[test]
+fn a_damaged_table_is_reported_and_does_not_block_the_others() {
+    let dir = fresh("damaged");
+    let csv = dir.join("t.csv");
+    std::fs::write(&csv, "k:i64\n1\n2\n").unwrap();
+    let data = dir.join("db");
+    let [csv, data] = [&csv, &data].map(|p| p.to_str().unwrap());
+    let on = |args: &[&str]| jssdb(&[args, &["--data", data]].concat());
+    assert!(on(&["check"]).is_err());
+    assert!(!Path::new(data).exists());
+    for name in ["bad", "good"] {
+        on(&["import", name, csv]).unwrap();
+        on(&["append", name, csv]).unwrap();
+    }
+    assert_eq!(on(&["check"]).unwrap().matches("intact").count(), 3);
+    let file = Path::new(data).join("table-2.dat");
+    std::fs::write(&file, "short").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_jssdb")).args(["check", "--data", data]).output().unwrap();
+    assert!(!out.status.success());
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(report.contains("bad (table-2.dat, 2 rows and 2 in the log): DAMAGED"), "{report}");
+    assert!(report.contains("good (table-3.dat, 2 rows and 2 in the log): intact"), "{report}");
+
+    let sum = ["sql", "SELECT sum(k) FROM good"];
+    assert!(on(&sum).unwrap_err().contains("--salvage"));
+    assert!(on(&["drop", "bad"]).is_err());
+    assert!(on(&["sql", "SELECT sum(k) FROM good", "--salvage"]).unwrap().ends_with("\n6\n"));
+    let e = on(&["sql", "SELECT sum(k) FROM bad", "--salvage"]).unwrap_err();
+    assert!(e.contains("warning: left out: bad"), "{e}");
+    assert!(on(&["append", "bad", csv, "--salvage"]).unwrap_err().contains("is damaged"));
+    on(&["checkpoint", "--salvage"]).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"short");
+    assert!(on(&["check"]).is_err());
+    on(&["import", "bad", csv, "--salvage"]).unwrap();
+    assert!(!file.exists());
+    on(&["check"]).unwrap();
+    assert!(on(&sum).unwrap().ends_with("\n6\n"));
+    // Dropping is the other way out.
+    let file = std::fs::read_dir(data).unwrap().map(|e| e.unwrap().path()).max_by_key(|p| {
+        let name = p.file_name().unwrap().to_str().unwrap();
+        name.strip_prefix("table-").map(|n| n.trim_end_matches(".dat").parse::<u64>().unwrap())
+    });
+    std::fs::remove_file(file.unwrap()).unwrap();
+    assert!(on(&["check"]).is_err());
+    on(&["drop", "bad", "--salvage"]).unwrap();
+    on(&["check"]).unwrap();
+}
+
+#[test]
 fn the_server_answers_and_stops() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_jssdb"))
         .args(["serve", "--table", ORDERS, "--backend", "auto"])
