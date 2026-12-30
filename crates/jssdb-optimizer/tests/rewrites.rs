@@ -73,6 +73,39 @@ fn filter_splits_into_join_sides() {
     check(kept(), kept());
 }
 
+/// Conditions that all branches of an OR share, and what the branches say about one side.
+#[test]
+fn conditions_inside_or_move_below_a_join() {
+    let on: &[(usize, usize)] = &[(0, 0)];
+    let key = || cmp(CmpOp::Eq, col(3), col(0));
+    let (cheap, near) = (|| lt(1, 150), |c, v| cmp(CmpOp::Gt, col(c), float(v)));
+    // The key is checked by the join itself.
+    let branch = |b, y| and(and(key(), cheap()), and(lt(0, b), near(4, y)));
+    let either = || or(and(lt(0, 5), near(4, 1.0)), and(lt(0, 7), near(4, 2.0)));
+    let want = |across| {
+        big().filter(and(cheap(), or(lt(0, 5), lt(0, 7)))).join(small().filter(or(near(1, 1.0), near(1, 2.0))), on).filter(across)
+    };
+    check(big().join(small(), on).filter(or(branch(5, 1.0), branch(7, 2.0))), want(either()));
+    // Nothing is derived twice.
+    let above = || cmp(CmpOp::Lt, col(2), col(4));
+    check(
+        big().join(small(), on).filter(or(branch(5, 1.0), branch(7, 2.0))).filter(above()),
+        want(and(either(), above())),
+    );
+    // One branch says nothing about the right side, and `x or (x and y)` is `x`.
+    check(
+        big().join(small(), on).filter(or(lt(1, 9), and(lt(1, 8), near(4, 1.0)))),
+        big().filter(or(lt(1, 9), lt(1, 8))).join(small(), on).filter(or(lt(1, 9), and(lt(1, 8), near(4, 1.0)))),
+    );
+    check(big().filter(or(lt(0, 5), and(lt(1, 6), lt(0, 5)))), big().filter(lt(0, 5)));
+    // Rows without a partner would appear if the right side of a left join lost some.
+    let left = |r: Node| big().join_as(JoinKind::Left, r, on, None);
+    check(left(small()).filter(either()), big().filter(or(lt(0, 5), lt(0, 7))).join_as(JoinKind::Left, small(), on, None).filter(either()));
+    // An error must not depend on where a condition is checked.
+    let kept = || big().join(small(), on).filter(or(and(lt(0, 5), lt(1, 9)), and(lt(0, 5), cmp(CmpOp::Lt, plus_one(0), int(9)))));
+    check(kept(), kept());
+}
+
 #[test]
 fn smaller_join_input_moves_to_the_right() {
     let names = || vec![("k", col(3)), ("y", col(4)), ("a", col(0)), ("b", col(1)), ("x", col(2))];

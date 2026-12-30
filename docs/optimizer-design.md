@@ -28,6 +28,9 @@ turns into a new table. Tell the advisor with `applied`, and collect statistics 
 
 - Constants are folded, `not` is pushed into comparisons, neutral operands are dropped.
 - Filters are split into conjuncts, moved through projections and into join inputs, and merged.
+- What all branches of an OR share becomes a conjunct of its own: `(a and b) or (a and c)` is `a and (b or c)`,
+  also with NULL. An OR that needs both inputs of a join stays above it, but if every branch says something about
+  one input alone, those parts filter that input as well. A comparison of two join keys is dropped above the join.
 - Sorts whose order nothing can see are dropped.
 - The join input estimated to be smaller goes to the right, where the hash table is built, if
   the other is at least 1.5 times larger. A projection restores the column order and is
@@ -44,6 +47,7 @@ fewer rows. Only i64 arithmetic can fail in an expression. Hence:
 | Move a conjunct into a join input | No conjunct of that filter can fail |
 | Merge two filters | Neither can fail; `and` evaluates both sides on every row |
 | Drop an operand, as in `x and false` | The operand cannot fail |
+| Take apart an OR | No conjunct of that filter can fail |
 | Fold a constant | Evaluating it does not fail; `1 / 0` stays |
 
 An output expression is not folded if that would change its nullability. A moved predicate may

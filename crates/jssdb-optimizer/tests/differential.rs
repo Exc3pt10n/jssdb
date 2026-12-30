@@ -148,7 +148,13 @@ fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
                 let other = Node::Project { exprs: exprs.collect(), input: other.into() };
                 n.union(other)
             }
-            0..=4 => n.filter(expr(r, &s, DataType::Bool, 3)),
+            0..=1 => {
+                let mut part = |d| expr(r, &s, DataType::Bool, d);
+                let (shared, a, b, c) = (part(1), part(1), part(1), part(1));
+                let first = if r.chance(20) { shared.clone() } else { and(shared.clone(), a) };
+                n.filter(or(first, if r.chance(50) { and(shared, b) } else { and(b, and(c, shared)) }))
+            }
+            2..=4 => n.filter(expr(r, &s, DataType::Bool, 3)),
             5..=6 => {
                 let k = 1 + r.below(3);
                 let mut exprs = named(r, &s, k, &format!("{tag}p{step}_"));

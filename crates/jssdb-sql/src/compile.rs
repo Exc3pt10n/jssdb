@@ -513,13 +513,14 @@ impl Compiler<'_> {
     }
 
     /// FROM and WHERE. Returns also the parts of WHERE that refer to the query around this one.
-    fn rows<'s, 'p>(&mut self, s: &'s Select, parent: Option<&'p Scope<'p>>) -> Res<(Rows, Scope<'p>, Vec<&'s Ast>)> {
+    /// The rows have the columns that SELECT names only if `selected`.
+    fn rows<'s, 'p>(&mut self, s: &'s Select, parent: Option<&'p Scope<'p>>, selected: bool) -> Res<(Rows, Scope<'p>, Vec<&'s Ast>)> {
         let mut scope = Scope { tables: vec![], columns: vec![], parent };
         let mut inputs = Vec::new();
         for src in &s.from {
             inputs.push(self.open(src, &mut scope)?);
         }
-        self.mark_used(s, &mut scope)?;
+        self.mark_used(s, &mut scope, selected)?;
         let (rows, correlated) = self.join(s, inputs, &mut scope)?;
         Ok((rows, scope, correlated))
     }
@@ -573,7 +574,7 @@ impl Compiler<'_> {
 
     /// A SELECT. In a UNION (`united`), a NULL may leave its type to the other parts.
     fn part(&mut self, s: &Select, parent: Option<&Scope>, united: bool) -> Res<Relation> {
-        let (mut rows, scope, correlated) = self.rows(s, parent)?;
+        let (mut rows, scope, correlated) = self.rows(s, parent, true)?;
         if let Some(part) = correlated.first() {
             return unsupported(part.pos, "a reference to an outer query from this kind of subquery");
         }
@@ -868,9 +869,9 @@ impl Compiler<'_> {
     }
 
     /// Resolution errors are ignored here; binding reports them with a position.
-    fn mark_used(&mut self, s: &Select, scope: &mut Scope) -> Res<()> {
+    fn mark_used(&mut self, s: &Select, scope: &mut Scope, selected: bool) -> Res<()> {
         let mut asts: Vec<&Ast> = Vec::new();
-        for item in &s.items {
+        for item in s.items.iter().filter(|_| selected) {
             match item {
                 Item::Star { table, pos } => {
                     self.spend(*pos, scope.columns.len())?;
@@ -1228,7 +1229,7 @@ impl Compiler<'_> {
             let value = Bound { expr: build::col(0), ty: Some(ty), fallible: false, size: 1, param: None };
             return Ok(Scalar { rows: Rows { node: r.node, names }, keys: vec![], value });
         }
-        let (rows, scope, correlated) = self.rows(s, Some(outer))?;
+        let (rows, scope, correlated) = self.rows(s, Some(outer), true)?;
         let (mut keys, mut own) = (Vec::new(), Vec::new());
         for part in correlated {
             let Some((theirs, ours)) = self.correlation(part, &scope)? else {
@@ -1271,7 +1272,8 @@ impl Compiler<'_> {
         let mut pairs = Vec::new();
         let mut others = Vec::new();
         let (inner, scope, y) = if is_plain(s) && !is_grouped(s) {
-            let (inner, scope, correlated) = self.rows(s, Some(outer))?;
+            // EXISTS does not look at what is selected.
+            let (inner, scope, correlated) = self.rows(s, Some(outer), x.is_some())?;
             for part in correlated {
                 match self.correlation(part, &scope)? {
                     Some(p) => pairs.push(p),
