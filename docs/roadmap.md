@@ -19,6 +19,6 @@ databases with damaged tables. Since then the server limits how many queries run
 ## Next, by measured need
 
 1. **Memory budget in bytes** instead of rows.
-2. **Joint choice of layout and kernel**, the original question. Compare it with choosing each
-   separately on one workload. Reject if the joint choice gains less than its search costs.
+2. **Joint choice of layout and kernel**, the original question. [Rules and stages](experiments/joint-choice.md)
+   are fixed; the prototypes of stage 1 come first.
 3. **Standard benchmarks.** TPC-H and ClickBench need dates, decimals and more SQL.
