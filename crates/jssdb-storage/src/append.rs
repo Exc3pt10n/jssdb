@@ -1,7 +1,7 @@
 //! Adding rows to the end of a table.
 
 use crate::dictionary::max_distinct;
-use crate::{Bits, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, bounds, get_bit, parallel, zones};
+use crate::{Bits, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, bounds, float_bounds, get_bit, int_bounds, parallel, zones};
 use jssdb_types::{Error, Result, Value, cmp_f64};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -27,6 +27,7 @@ fn extend_zones<T: Copy>(
     validity: Option<&[u64]>,
     old: usize,
     cmp: impl Fn(T, T) -> Ordering,
+    whole: impl Fn(&[T]) -> Option<(T, T)>,
 ) {
     let full = old.next_multiple_of(ZONE_ROWS);
     if let Some(last) = out.last_mut().filter(|_| old < full)
@@ -37,7 +38,7 @@ fn extend_zones<T: Copy>(
             (if cmp(lo, a).is_lt() { lo } else { a }, if cmp(hi, b).is_gt() { hi } else { b })
         }));
     }
-    out.extend(zones(values, validity, full / ZONE_ROWS, cmp));
+    out.extend(zones(values, validity, full / ZONE_ROWS, cmp, whole));
 }
 
 impl Column {
@@ -128,10 +129,10 @@ impl Column {
         let live = self.validity.as_deref();
         match (&mut self.zones, &self.data) {
             (Zones::Int64(z), ColumnData::Int64(d)) => {
-                extend_zones(z, d, live, self.len, |a, b| a.cmp(&b));
+                extend_zones(z, d, live, self.len, |a, b| a.cmp(&b), int_bounds);
             }
             (Zones::Float64(z), ColumnData::Float64(d)) => {
-                extend_zones(z, d, live, self.len, cmp_f64);
+                extend_zones(z, d, live, self.len, cmp_f64, float_bounds);
             }
             _ => {}
         }
@@ -348,6 +349,38 @@ mod tests {
                     snapshot.iter().for_each(|d| check(d.table("t").unwrap(), &before));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn slices_equal_building_from_their_rows() {
+        let s = &mut 11;
+        let rows: Vec<_> = (0..2 * ZONE_ROWS + 10).map(|_| row(s, 2)).collect();
+        let plain = Table::from_rows(fields(), &rows).unwrap();
+        let ranges = [0..0, 0..rows.len(), 3..70, 0..ZONE_ROWS, 5..ZONE_ROWS + 5, ZONE_ROWS..rows.len(), ZONE_ROWS..2 * ZONE_ROWS + 1];
+        for t in [&encoded(&plain), &plain] {
+            for r in &ranges {
+                let columns = t.columns.iter().map(|c| c.slice(r.clone()).unwrap()).collect();
+                let mut piece = Table::new(t.schema.clone(), columns).unwrap();
+                check(&piece, &rows[r.clone()]);
+                piece.append_rows(&rows[..2]).unwrap();
+                check(&piece, &[&rows[r.clone()], &rows[..2]].concat());
+            }
+            assert!(t.columns[1].slice(1..rows.len() + 1).is_err());
+            check(t, &rows);
+        }
+    }
+
+    #[test]
+    fn fast_bounds_equal_comparing_one_by_one() {
+        let s = &mut 21;
+        let some = [0.0, -0.0, 1.5, -2.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN];
+        for _ in 0..5000 {
+            let (n, kinds) = (next(s) % 40, 1 + next(s) % some.len());
+            let skip = next(s) % some.len();
+            let v: Vec<f64> = (0..n).map(|_| some[(skip + next(s) % kinds) % some.len()]).collect();
+            let bits = |b: Option<(f64, f64)>| b.map(|(a, b)| (a.to_bits(), b.to_bits()));
+            assert_eq!(bits(float_bounds(&v)), bits(bounds(0..n, None, |r| v[r], cmp_f64)), "{v:?}");
         }
     }
 

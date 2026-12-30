@@ -9,7 +9,7 @@
 //! latest    1 2 3 4 5           len = 5
 //! ```
 //!
-//! Only who holds all values that were ever written may go on in the same memory. Everybody else,
+//! A slice is a clone that also begins later. Only who holds the last value that was ever written may go on in the same memory. Everybody else,
 //! here the clone, gets memory of its own when it grows.
 //!
 //! This crate exists to keep the unsafe code for that in one small place.
@@ -17,7 +17,7 @@
 
 use std::fmt;
 use std::mem::ManuallyDrop;
-use std::ops::Deref;
+use std::ops::{Deref, Range};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,8 +27,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Rules on which all unsafe code here relies:
 /// 1. The first `taken` places belong to somebody, and `taken` only grows. A place belongs to the call of
 ///    `extend_from_slice` that raised `taken` past it, and only that call writes to it, once.
-/// 2. A `Buffer` with length `len` exists only once the first `len` places are written. Nobody
-///    writes to them afterwards.
+/// 2. A `Buffer` exists only once the places from `from` to `end` are written. Nobody writes to them afterwards.
 struct Memory<T> {
     start: NonNull<T>,
     capacity: usize,
@@ -52,12 +51,14 @@ impl<T> Drop for Memory<T> {
 /// An array that only grows. Reads like a slice.
 pub struct Buffer<T: Copy> {
     memory: Arc<Memory<T>>,
-    len: usize,
+    /// Its places in the memory, `from <= end <= capacity`.
+    from: usize,
+    end: usize,
 }
 
 impl<T: Copy> Clone for Buffer<T> {
     fn clone(&self) -> Self {
-        Buffer { memory: self.memory.clone(), len: self.len }
+        Buffer { memory: self.memory.clone(), ..*self }
     }
 }
 
@@ -67,7 +68,7 @@ impl<T: Copy> From<Vec<T>> for Buffer<T> {
         let mut values = ManuallyDrop::new(values);
         let (len, capacity) = (values.len(), values.capacity());
         let start = NonNull::new(values.as_mut_ptr()).expect("the pointer of a Vec is never null");
-        Buffer { memory: Arc::new(Memory { start, capacity, taken: AtomicUsize::new(len) }), len }
+        Buffer { memory: Arc::new(Memory { start, capacity, taken: AtomicUsize::new(len) }), from: 0, end: len }
     }
 }
 
@@ -76,7 +77,7 @@ impl<T: Copy> Deref for Buffer<T> {
     #[inline]
     fn deref(&self) -> &[T] {
         // SAFETY: by rule 2 these places are written and stay as they are. The memory lives as long as `self`.
-        unsafe { std::slice::from_raw_parts(self.memory.start.as_ptr(), self.len) }
+        unsafe { std::slice::from_raw_parts(self.memory.start.as_ptr().add(self.from), self.end - self.from) }
     }
 }
 
@@ -88,7 +89,7 @@ impl<T: Copy> Buffer<T> {
         }
         // Some more, so that growing step by step copies each value only a few times. The system
         // provides memory for large arrays only as it is used.
-        let needed = self.len.checked_add(more).expect("capacity overflow");
+        let needed = self.len().checked_add(more).expect("capacity overflow");
         let mut values = Vec::with_capacity(needed.saturating_add(needed / 4));
         values.extend_from_slice(self);
         *self = values.into();
@@ -96,8 +97,7 @@ impl<T: Copy> Buffer<T> {
 
     /// Whether `more` values can be added without copying those that are there, unless a clone adds some first.
     pub fn has_room(&self, more: usize) -> bool {
-        // `len` is never above `capacity`.
-        self.memory.taken.load(Ordering::Relaxed) == self.len && more <= self.memory.capacity - self.len
+        self.memory.taken.load(Ordering::Relaxed) == self.end && more <= self.memory.capacity - self.end
     }
 
     pub fn extend_from_slice(&mut self, more: &[T]) {
@@ -105,10 +105,11 @@ impl<T: Copy> Buffer<T> {
             return;
         }
         self.reserve(more.len());
-        let (len, new) = (self.len, self.len + more.len());
+        let (end, new) = (self.end, self.end + more.len());
         // A clone may have been faster. The values themselves reach other threads together with a
-        // `Buffer` that has the new length, so this needs no ordering.
-        if self.memory.taken.compare_exchange(len, new, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        // `Buffer` that has the new end, so this needs no ordering.
+        if self.memory.taken.compare_exchange(end, new, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            let new = self.len() + more.len();
             let mut values = Vec::with_capacity(new.saturating_add(new / 4));
             values.extend_from_slice(self);
             values.extend_from_slice(more);
@@ -116,10 +117,10 @@ impl<T: Copy> Buffer<T> {
             return;
         }
         // SAFETY: `reserve` has seen to `new <= capacity`, and has not been followed by a change of `memory`. By rule 1
-        // the places from `len` to `new` now belong to this call. `more` cannot overlap them, since it
+        // the places from `end` to `new` now belong to this call. `more` cannot overlap them, since it
         // consists of values that exist, and by rule 2 no `Buffer` reaches there.
-        unsafe { std::ptr::copy_nonoverlapping(more.as_ptr(), self.memory.start.as_ptr().add(len), more.len()) };
-        self.len = new;
+        unsafe { std::ptr::copy_nonoverlapping(more.as_ptr(), self.memory.start.as_ptr().add(end), more.len()) };
+        self.end = new;
     }
 
     pub fn push(&mut self, value: T) {
@@ -128,7 +129,13 @@ impl<T: Copy> Buffer<T> {
 
     /// Whether both have the same values because they share them.
     pub fn is_same(&self, other: &Buffer<T>) -> bool {
-        Arc::ptr_eq(&self.memory, &other.memory) && self.len == other.len
+        Arc::ptr_eq(&self.memory, &other.memory) && (self.from, self.end) == (other.from, other.end)
+    }
+
+    /// Some of the values, without copying them. All memory stays in use as long as the slice.
+    pub fn slice(&self, range: Range<usize>) -> Buffer<T> {
+        assert!(range.start <= range.end && range.end <= self.len(), "{range:?} of {} values", self.len());
+        Buffer { memory: self.memory.clone(), from: self.from + range.start, end: self.from + range.end }
     }
 }
 
@@ -249,6 +256,33 @@ mod tests {
         z.push(());
         assert_eq!((z.len(), old.len()), (4, 3));
         assert_eq!(Buffer::from_iter([1.5, 2.5])[..], [1.5, 2.5]);
+    }
+
+    #[test]
+    fn slices_share_and_grow_on_their_own() {
+        let mut a = Buffer::from(vec![1, 2, 3, 4]);
+        a.reserve(10);
+        let (mut middle, mut tail, none) = (a.slice(1..3), a.slice(2..4), a.slice(4..4));
+        assert_eq!((middle.as_ptr(), &middle[..], none.len()), (a[1..].as_ptr(), &[2, 3][..], 0));
+        assert_eq!(middle.slice(1..2)[..], [3]);
+        assert!(a.is_same(&a.slice(0..4)) && !a.is_same(&middle) && !middle.has_room(1));
+        // The tail holds the last value, so it goes on in place and `a` cannot any more.
+        let start = tail.as_ptr();
+        tail.push(5);
+        a.push(6);
+        middle.push(7);
+        assert_eq!((tail.as_ptr(), &tail[..], &a[..], &middle[..]), (start, &[3, 4, 5][..], &[1, 2, 3, 4, 6][..], &[2, 3, 7][..]));
+        // Beyond the capacity.
+        let mut tail = tail.slice(1..3);
+        tail.extend_from_slice(&[8; 40]);
+        assert_eq!((tail.len(), &tail[..3]), (42, &[4, 5, 8][..]));
+    }
+
+    #[test]
+    #[should_panic(expected = "2..4 of 3 values")]
+    fn a_slice_stays_within_the_buffer() {
+        // Four values are there, but not for this one.
+        Buffer::from(vec![1, 2, 3, 4]).slice(0..3).slice(2..4);
     }
 
     #[test]

@@ -121,9 +121,11 @@ impl Change {
     ) -> Result<Replacement, E> {
         let mut removed: Vec<Range<usize>> = Vec::new();
         let mut added = table.select(&[])?;
+        // Counted from the start of a piece, so that all pieces share them.
+        let numbers = (0..table.rows().min(PIECE) as i64).collect();
+        let numbers = Column::from_parts(ColumnData::Int64(numbers), None, table.rows().min(PIECE))?;
         for from in (0..table.rows()).step_by(PIECE) {
             let piece = from..table.rows().min(from + PIECE);
-            let numbers = ColumnData::Int64((piece.start as i64..piece.end as i64).collect());
             let mut fields = Vec::new();
             let mut columns = Vec::new();
             for i in &self.reads {
@@ -131,13 +133,13 @@ impl Change {
                 columns.push(table.columns()[*i].slice(piece.clone())?);
             }
             fields.push(Field::new(&self.numbers, DataType::Int64, false));
-            columns.push(Column::from_parts(numbers, None, piece.len())?);
+            columns.push(numbers.slice(0..piece.len())?);
             let mut db = Database::default();
             db.insert(&self.table, Table::new(Schema::new(fields), columns)?);
             let mut rows = run(&validate(self.plan.clone(), &db)?, &db)?;
             drop(db);
 
-            let number = |r: &Vec<Value>| if let Some(Value::Int64(n)) = r.first() { *n as usize } else { usize::MAX };
+            let number = |r: &Vec<Value>| if let Some(Value::Int64(n)) = r.first() { from + *n as usize } else { usize::MAX };
             rows.sort_unstable_by_key(number);
             let mut found: Vec<Range<usize>> = Vec::new();
             for n in rows.iter().map(number) {
