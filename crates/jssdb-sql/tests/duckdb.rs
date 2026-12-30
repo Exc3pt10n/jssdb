@@ -234,14 +234,21 @@ impl Gen<'_> {
                 self.tables = vec!["a", "b"];
                 let left = self.r.below(2) == 0;
                 let extra = self.r.pick(&["", " AND a.g = b.g", " AND b.x = a.n", " AND a.p = b.p", " AND a.p = b.k", " AND a.n + 1 = b.id"]);
-                format!("t a {}JOIN u b ON {}{extra}{}", if left { "LEFT " } else { "" }, self.r.pick(&["a.k = b.k", "b.k = a.n", "a.id = b.id"]), if left && self.r.below(2) == 0 { format!(" AND {}", self.bool(1)) } else { String::new() })
+                let kind = if left { self.r.pick(&["LEFT ", "RIGHT ", "FULL ", "FULL OUTER "]) } else { "" };
+                format!("t a {kind}JOIN u b ON {}{extra}{}", self.r.pick(&["a.k = b.k", "b.k = a.n", "a.id = b.id"]), if left && self.r.below(2) == 0 { format!(" AND {}", self.bool(1)) } else { String::new() })
             }
             1 => {
                 self.tables = vec!["a", "b", "c"];
                 self.r.pick(&["t a JOIN u b ON a.k = b.k JOIN t c ON c.id = b.id AND a.g = c.g",
                     "t a LEFT JOIN u b ON a.id = b.k AND b.n > 0 JOIN t c ON c.id = a.k AND b.b",
                     "t a LEFT JOIN u b ON a.id = b.k LEFT JOIN t c ON c.id = b.id AND a.x > 1",
-                    "t a JOIN t c ON a.k = c.id LEFT JOIN u b ON a.id = b.k AND c.n > b.n"]).into()
+                    "t a JOIN t c ON a.k = c.id LEFT JOIN u b ON a.id = b.k AND c.n > b.n",
+                    "t a RIGHT JOIN u b ON a.id = b.k AND b.n > 0 JOIN t c ON c.id = b.id",
+                    "t a JOIN u b ON a.k = b.k AND a.n > 0 RIGHT JOIN t c ON c.id = b.id AND a.x > 1",
+                    "t a FULL JOIN u b ON a.id = b.k AND a.n > b.n LEFT JOIN t c ON c.id = b.id",
+                    "t a LEFT JOIN u b ON a.id = b.k FULL JOIN t c ON c.id = b.id AND a.x > c.x",
+                    "t a FULL JOIN u b ON a.id = b.k FULL JOIN t c ON c.id = a.k",
+                    "t a CROSS JOIN u b RIGHT JOIN t c ON c.id = b.id AND c.k = a.id"]).into()
             }
             2 => {
                 self.tables = vec!["s"];
@@ -601,6 +608,9 @@ fn fixed_queries() {
         "SELECT * FROM t",
         "SELECT id, id, n AS id_1 FROM t",
         "SELECT * FROM t JOIN u ON t.id = u.id",
+        "SELECT * FROM t RIGHT JOIN u ON t.id = u.k",
+        "SELECT * FROM t FULL JOIN u ON t.id = u.k",
+        "SELECT count(*) FROM t FULL JOIN u ON t.id = u.k + 5",
         "SELECT id_1 FROM (SELECT id, n AS id FROM t)",
         "SELECT g AS key, count(*) FROM t GROUP BY key",
         "SELECT g, count(*) FROM t GROUP BY 1 HAVING count(*) > 2 AND max(x) > 1.5",
