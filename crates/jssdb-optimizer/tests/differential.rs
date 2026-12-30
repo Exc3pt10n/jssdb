@@ -1,0 +1,209 @@
+//! Random plans over edge-case-heavy data: the rewritten plan must have the same
+//! schema and return the same rows, or fail when the original fails, on the
+//! reference interpreter. The generators follow jssdb-execution/tests/differential.rs,
+//! with more nesting. Set JSSDB_SEED / JSSDB_CASES to explore further.
+
+use jssdb_execution::{VectorOptions, Backend, Limits, QueryResult, execute};
+use jssdb_jqir::{build::*, *};
+use jssdb_optimizer::{Statistics, estimate, rewrite};
+use jssdb_storage::{Database, Table};
+use jssdb_types::{DataType, Error, Field, Schema, Value};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize { (self.next() % n as u64) as usize }
+    fn chance(&mut self, pct: usize) -> bool { self.below(100) < pct }
+    fn pick<T: Copy>(&mut self, xs: &[T]) -> T { xs[self.below(xs.len())] }
+}
+
+const TYPES: [DataType; 4] = [DataType::Bool, DataType::Int64, DataType::Float64, DataType::Utf8];
+
+fn value(r: &mut Rng, t: DataType, tame: bool) -> Value {
+    match t {
+        DataType::Bool => Value::Bool(r.chance(50)),
+        DataType::Int64 if tame || r.chance(80) => Value::Int64(r.below(9) as i64 - 3),
+        DataType::Int64 => Value::Int64(r.pick(&[i64::MIN, i64::MAX, i64::MAX - 1, 1 << 53, -(1 << 40)])),
+        DataType::Float64 if tame || r.chance(60) => Value::Float64(r.below(9) as f64 / 4.0 - 1.0),
+        DataType::Float64 => Value::Float64(r.pick(&[
+            f64::NAN, -f64::NAN, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY,
+            f64::MAX, f64::MIN, 5e-324, 0.1, 1e100, -1e100, 1e16,
+        ])),
+        DataType::Utf8 => Value::Utf8(r.pick(&["", "a", "ab", "b", "Z", "é", "日本", "\u{0}"]).into()),
+    }
+}
+
+fn table(r: &mut Rng, prefix: &str) -> Table {
+    let fields: Vec<_> = (0..1 + r.below(5))
+        .map(|i| Field::new(format!("{prefix}{i}"), r.pick(&TYPES), r.chance(60)))
+        .collect();
+    let rows = match r.below(10) { 0 => 0, 1 => 64, 2..=6 => r.below(70), _ => r.below(400) };
+    let tame = r.chance(60);
+    let rows: Vec<Vec<Value>> = (0..rows)
+        .map(|_| fields.iter().map(|f| {
+            if f.nullable && r.chance(20) { Value::Null } else { value(r, f.ty, tame) }
+        }).collect())
+        .collect();
+    Table::from_rows(fields, &rows).unwrap()
+}
+
+fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
+    let cols: Vec<usize> = (0..s.fields.len()).filter(|i| s.fields[*i].ty == t).collect();
+    if depth == 0 || r.chance(30) {
+        if !cols.is_empty() && r.chance(80) { return col(r.pick(&cols)); }
+        if r.chance(8) { return null(t); }
+        return Expr::Literal(t, value(r, t, true));
+    }
+    let d = depth - 1;
+    match t {
+        DataType::Bool => match r.below(6) {
+            0 => and(expr(r, s, t, d), expr(r, s, t, d)),
+            1 => or(expr(r, s, t, d), expr(r, s, t, d)),
+            2 => not(expr(r, s, t, d)),
+            3 => { let u = r.pick(&TYPES); is_null(expr(r, s, u, d)) }
+            _ => { let u = r.pick(&TYPES); cmp(r.pick(CmpOp::ALL), expr(r, s, u, d), expr(r, s, u, d)) }
+        },
+        DataType::Float64 if r.chance(20) => to_f64(expr(r, s, DataType::Int64, d)),
+        DataType::Int64 | DataType::Float64 => {
+            let op = if t == DataType::Int64 && !r.chance(15) {
+                r.pick(&[ArithOp::Add, ArithOp::Sub, ArithOp::Mul])
+            } else { r.pick(ArithOp::ALL) };
+            arith(op, expr(r, s, t, d), expr(r, s, t, d))
+        }
+        DataType::Utf8 => expr(r, s, t, 0),
+    }
+}
+
+fn named(r: &mut Rng, s: &Schema, n: usize, p: &str) -> Vec<(String, Expr)> {
+    (0..n).map(|i| { let t = r.pick(&TYPES); (format!("{p}{i}"), expr(r, s, t, 2)) }).collect()
+}
+
+fn schema_of(n: &Node, db: &Database) -> Schema {
+    validate(n.clone().into_plan(db), db).expect("generator emits valid plans").output_schema().clone()
+}
+
+/// A sub-plan. Column names carry `tag`, so that joined sides never clash.
+fn plan(r: &mut Rng, db: &Database, tag: &str, joins: usize) -> Node {
+    let source = r.pick(&["t", "u"]);
+    let all: Vec<_> = (0..db.table(source).unwrap().columns().len()).collect();
+    let mut n = scan(source, &all);
+    let names: Vec<String> = all.iter().map(|c| format!("{tag}s{c}")).collect();
+    if joins > 0 || r.chance(30) || tag.len() > 1 {
+        n = n.project(names.iter().map(String::as_str).zip(all.iter().map(|c| col(*c))).collect());
+    }
+    let mut joins = joins;
+    for step in 0..r.below(6) {
+        let s = schema_of(&n, db);
+        n = match r.below(12) {
+            0..=4 => n.filter(expr(r, &s, DataType::Bool, 3)),
+            5..=6 => {
+                let k = 1 + r.below(3);
+                let mut exprs = named(r, &s, k, &format!("{tag}p{step}_"));
+                if r.chance(50) {
+                    // Plain columns let predicates through.
+                    exprs.iter_mut().for_each(|(_, e)| *e = col(r.below(s.fields.len())));
+                }
+                Node::Project { exprs, input: n.into() }
+            }
+            7 => {
+                let k = r.below(3);
+                let keys = named(r, &s, k, &format!("{tag}k{step}_"));
+                let aggs = (0..1 + r.below(3)).map(|i| {
+                    let func = r.pick(AggFunc::ALL);
+                    let t = if func == AggFunc::Sum { r.pick(&TYPES[1..3]) } else { r.pick(&TYPES) };
+                    let star = func == AggFunc::Count && r.chance(50);
+                    let arg = (!star).then(|| expr(r, &s, t, 2));
+                    agg(&format!("{tag}a{step}_{i}"), func, arg)
+                }).collect();
+                Node::Aggregate { keys, aggs, input: n.into() }
+            }
+            8..=10 if joins > 0 => {
+                joins -= 1;
+                let right = plan(r, db, &format!("{tag}{step}"), joins);
+                let rs = schema_of(&right, db);
+                let pairs: Vec<_> = (0..s.fields.len())
+                    .flat_map(|a| (0..rs.fields.len()).map(move |b| (a, b)))
+                    .filter(|(a, b)| s.fields[*a].ty == rs.fields[*b].ty)
+                    .collect();
+                if pairs.is_empty() { continue; }
+                let on: Vec<_> = (0..1 + r.below(2)).map(|_| r.pick(&pairs)).collect();
+                n.join(right, &on)
+            }
+            _ => {
+                let keys = (0..r.below(3)).map(|_| SortKey {
+                    column: r.below(s.fields.len()), descending: r.chance(50), nulls_first: r.chance(50),
+                }).collect();
+                let sorted = n.sort(keys);
+                if r.chance(50) { sorted.limit(r.below(20) as u64) } else { sorted }
+            }
+        };
+    }
+    n
+}
+
+fn agree(a: &Result<QueryResult, Error>, b: &Result<QueryResult, Error>) -> bool {
+    match (a, b) {
+        (Ok(a), Ok(b)) => a.same_as(b),
+        // Which of several failing rows is reported first is unspecified.
+        (Err(a), Err(b)) => {
+            let data = |e: &Error| matches!(e, Error::Overflow | Error::DivisionByZero);
+            data(a) && data(b)
+        }
+        _ => false,
+    }
+}
+
+fn env(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn campaign(part: u64) {
+    let (seed, cases) = (env("JSSDB_SEED", 1), env("JSSDB_CASES", 6_000));
+    let limits = Limits { max_materialized_rows: 200_000 };
+    let (mut ok, mut failed, mut non_empty, mut changed, mut skipped) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for case in 0..cases {
+        let id = seed << 40 | part << 32 | case;
+        let mut r = Rng(id);
+        let mut db = Database::default();
+        db.insert("t", table(&mut r, "t"));
+        db.insert("u", table(&mut r, "u"));
+        let mut stats = Statistics::new(r.pick(&[1, 16, 1024]));
+        stats.collect("t", db.table("t").unwrap());
+        if r.chance(90) { stats.collect("u", db.table("u").unwrap()); }
+        let p = plan(&mut r, &db, "x", 2).into_plan(&db);
+        let v = validate(p.clone(), &db).unwrap();
+        let new = rewrite(&v, &db, &stats);
+        assert_eq!(v.output_schema(), new.output_schema(), "case {id}");
+        changed += u64::from(print(new.plan()) != print(&p));
+        let e = estimate(&v, &stats);
+        let input: f64 = e.features.rows_scanned.max(1.0);
+        assert!(e.rows.is_finite() && e.rows >= 0.0 && e.features.to_array().iter().all(|f| f.is_finite() && *f >= 0.0), "case {id}: {e:?}");
+        let joins = print(&p).contains("(join");
+        assert!(joins || e.rows <= input * (1.0 + 1e-9), "case {id}: {e:?}");
+        let want = execute(&v, &db, Backend::Reference, limits);
+        if matches!(want, Err(Error::ResourceLimit(_))) { skipped += 1; continue; }
+        let got = execute(&new, &db, Backend::Reference, limits);
+        assert!(agree(&want, &got), "case {id}\n{}\nrewritten\n{}\nwant {want:?}\ngot {got:?}", print(&p), print(new.plan()));
+        let options = VectorOptions::default().with_threads(r.pick(&[1, 3])).with_batch(r.pick(&[64, 2048]));
+        let fast = execute(&new, &db, Backend::Vectorized(options), limits);
+        assert!(agree(&want, &fast), "vectorized, case {id}\n{}\nrewritten\n{}\nwant {want:?}\ngot {fast:?}", print(&p), print(new.plan()));
+        match &want {
+            Ok(q) => { ok += 1; non_empty += u64::from(!q.rows.is_empty()); }
+            Err(_) => failed += 1,
+        }
+    }
+    println!("part {part}: {cases} plans, {changed} rewritten, {ok} succeeded ({non_empty} non-empty), {failed} raised errors, {skipped} too large");
+    assert!(non_empty * 3 > cases && failed > cases / 50 && changed * 3 > cases);
+}
+
+// Independent parts, so the test runner executes them in parallel.
+#[test] fn random_plans_0() { campaign(0) }
+#[test] fn random_plans_1() { campaign(1) }
+#[test] fn random_plans_2() { campaign(2) }
+#[test] fn random_plans_3() { campaign(3) }
