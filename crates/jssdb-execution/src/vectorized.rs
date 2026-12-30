@@ -391,6 +391,14 @@ impl<'a> Eval<'_, 'a> {
                 }
                 _ => k::pack(n, |i| get_bit(self.sel, i) && l.matches(a.text(i))).into(),
             }),
+            TextFn::Substring { skip, take } => {
+                let one = |i| match a.shared(i) {
+                    _ if !get_bit(self.sel, i) => "".into(),
+                    Cow::Borrowed(s) => jssdb_jqir::substring(s, *skip, *take).into(),
+                    Cow::Owned(s) => jssdb_jqir::substring(&s, *skip, *take).to_string().into(),
+                };
+                Data::Str((0..n).map(one).collect())
+            }
             TextFn::Replace(r) => {
                 let mut slots = r.slots();
                 let mut one = |i| match a.shared(i) {

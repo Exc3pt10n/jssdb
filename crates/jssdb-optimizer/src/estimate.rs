@@ -568,6 +568,7 @@ fn shape_expr(e: &Expr) -> u64 {
             TextFn::ByteLength => (11, false),
             TextFn::Like(_) => (12, false),
             TextFn::Replace(_) => (13, false),
+            TextFn::Substring { .. } => (15, false),
         },
         Expr::DatePart(p, _) => (hash(14, &[*p as u64]), false),
     };

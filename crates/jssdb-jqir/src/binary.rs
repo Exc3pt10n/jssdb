@@ -149,6 +149,11 @@ impl Writer {
                         self.0.push(9);
                         self.text(l.pattern());
                     }
+                    TextFn::Substring { skip, take } => {
+                        self.0.push(14);
+                        self.uint(*skip);
+                        self.uint(*take);
+                    }
                     TextFn::Replace(r) => {
                         self.0.push(10);
                         self.text(r.pattern());
@@ -315,6 +320,7 @@ impl Reader<'_> {
                 }
                 Some(TextFn::replace(&self.text()?, &self.text()?)?)
             }
+            14 => Some(TextFn::Substring { skip: self.uint()?, take: self.uint()? }),
             _ => None,
         };
         if let Some(f) = function {

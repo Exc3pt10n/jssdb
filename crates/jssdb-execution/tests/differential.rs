@@ -83,6 +83,7 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
             } else { r.pick(ArithOp::ALL) };
             arith(op, expr(r, s, t, d), expr(r, s, t, d))
         }
+        DataType::Utf8 if r.chance(8) => text_fn(TextFn::Substring { skip: r.below(3) as u64, take: r.pick(&[0, 1, 2, u64::MAX]) }, expr(r, s, DataType::Utf8, d)),
         DataType::Utf8 if r.chance(40) => {
             let (p, w) = r.pick(&[("a", "x"), ("^(.)b$", "\\1"), ("", "é"), ("[^a]+", "")]);
             text_fn(TextFn::replace(p, w).unwrap(), expr(r, s, t, d))

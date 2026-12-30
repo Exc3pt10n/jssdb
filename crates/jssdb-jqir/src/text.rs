@@ -287,6 +287,10 @@ fn expr(s: &Sexp) -> Result<Expr> {
         ("if", [c, a, b]) => build::if_else(expr(c)?, expr(a)?, expr(b)?),
         ("byte-length", [a]) => build::text_fn(TextFn::ByteLength, expr(a)?),
         ("like", [a, p]) => build::text_fn(TextFn::like(&p.string()?), expr(a)?),
+        ("substring", [a, skip, take]) => {
+            let f = TextFn::Substring { skip: skip.number()?, take: take.number()? };
+            build::text_fn(f, expr(a)?)
+        }
         ("regexp-replace", [a, p, w]) => {
             build::text_fn(TextFn::replace(&p.string()?, &w.string()?)?, expr(a)?)
         }
@@ -336,6 +340,7 @@ fn show(e: &Expr) -> String {
         Expr::Text(f, a) => match f {
             TextFn::ByteLength => format!("(byte-length {})", show(a)),
             TextFn::Like(l) => format!("(like {} {})", show(a), quote(l.pattern())),
+            TextFn::Substring { skip, take } => format!("(substring {} {skip} {take})", show(a)),
             TextFn::Replace(r) => {
                 format!("(regexp-replace {} {} {})", show(a), quote(r.pattern()), quote(r.with()))
             }
