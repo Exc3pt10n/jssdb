@@ -2,8 +2,8 @@
 //! straight into typed column parts on all threads and joined at the end. Only
 //! finding the cuts needs a single pass in order, because of quoted line breaks.
 
-use crate::chunks::{Chunk, join};
-use crate::{ColumnData, Table, parallel};
+use crate::chunks::{Chunk, Plain, join};
+use crate::{Table, parallel};
 use jssdb_types::{Error, Field, Meaning, Result, Schema};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -262,7 +262,7 @@ impl Chunk {
         let (word, bit) = (self.len / 64, self.len % 64);
         if bit == 0 {
             self.validity.push(0);
-            if let ColumnData::Bool(b) = &mut self.data {
+            if let Plain::Bool(b) = &mut self.data {
                 b.push(0);
             }
         }
@@ -273,7 +273,7 @@ impl Chunk {
         }
         self.nulls |= null;
         self.validity[word] |= u64::from(!null) << bit;
-        if let ColumnData::Utf8 { offsets, bytes } = &mut self.data {
+        if let Plain::Utf8 { offsets, bytes } = &mut self.data {
             bytes.push_str(&span.text(text));
             offsets.push(bytes.len());
             return Ok(());
@@ -281,13 +281,13 @@ impl Chunk {
         // Doubled quotes are never part of the types that are left.
         let s = &text[span.start..span.end];
         let ok = match &mut self.data {
-            ColumnData::Bool(b) if !null => s.parse().map(|v: bool| b[word] |= u64::from(v) << bit).is_ok(),
-            ColumnData::Bool(_) => true,
-            ColumnData::Int64(d) if null => push(d, Some(0)),
-            ColumnData::Int64(d) => push(d, field.meaning.parse_int(s)),
-            ColumnData::Float64(d) if null => push(d, Some(0.0)),
-            ColumnData::Float64(d) => push(d, s.parse().ok()),
-            ColumnData::Utf8 { .. } | ColumnData::Dictionary { .. } => unreachable!("handled or never built"),
+            Plain::Bool(b) if !null => s.parse().map(|v: bool| b[word] |= u64::from(v) << bit).is_ok(),
+            Plain::Bool(_) => true,
+            Plain::Int64(d) if null => push(d, Some(0)),
+            Plain::Int64(d) => push(d, field.meaning.parse_int(s)),
+            Plain::Float64(d) if null => push(d, Some(0.0)),
+            Plain::Float64(d) => push(d, s.parse().ok()),
+            Plain::Utf8 { .. } => unreachable!("handled"),
         };
         if ok { Ok(()) } else { Err(format!("'{}' is not {}", span.text(text), field.type_name())) }
     }

@@ -9,12 +9,14 @@ mod dictionary;
 pub mod parallel;
 mod parts;
 mod select;
-pub use chunks::Chunk;
+pub use chunks::{Chunk, Plain};
+pub use jssdb_buffer::{Buffer, Text};
 #[doc(hidden)]
 pub use csv::read_csv_with;
 pub use csv::{load_csv, read_csv};
 pub use dictionary::{Dictionary, EncodingReport};
 
+use chunks::View;
 use jssdb_jqir::Catalog;
 use jssdb_types::{DataType, Error, Field, Result, Schema, Value, cmp_f64};
 use std::cmp::Ordering;
@@ -34,22 +36,22 @@ pub fn get_bit(bits: &[u64], i: usize) -> bool {
 #[derive(Clone, Debug)]
 pub enum ColumnData {
     Bool(Bits),
-    Int64(Vec<i64>),
-    Float64(Vec<f64>),
+    Int64(Buffer<i64>),
+    Float64(Buffer<f64>),
     /// Row `i` is `bytes[offsets[i]..offsets[i + 1]]`.
-    Utf8 { offsets: Vec<usize>, bytes: String },
+    Utf8 { offsets: Buffer<usize>, bytes: Text },
     /// Also logical utf8. Row `i` is entry `codes[i]`; NULL rows hold code 0.
-    Dictionary { codes: Vec<u32>, dictionary: Dictionary },
+    Dictionary { codes: Buffer<u32>, dictionary: Dictionary },
 }
 
 impl ColumnData {
-    /// No rows, in plain form.
-    fn empty(ty: DataType) -> ColumnData {
-        match ty {
-            DataType::Bool => ColumnData::Bool(vec![]),
-            DataType::Int64 => ColumnData::Int64(vec![]),
-            DataType::Float64 => ColumnData::Float64(vec![]),
-            DataType::Utf8 => ColumnData::Utf8 { offsets: vec![0], bytes: String::new() },
+    fn view(&self) -> View<'_> {
+        match self {
+            ColumnData::Bool(b) => View::Bool(b),
+            ColumnData::Int64(d) => View::Int64(d),
+            ColumnData::Float64(d) => View::Float64(d),
+            ColumnData::Utf8 { offsets, bytes } => View::Utf8 { offsets, bytes },
+            ColumnData::Dictionary { codes, dictionary } => View::Dictionary { codes, dictionary },
         }
     }
 
@@ -131,12 +133,12 @@ fn fresh_identity() -> Arc<u64> {
 impl Column {
     /// Build a column, checking each value's type. NULL slots hold a zero value.
     pub fn from_values(ty: DataType, values: impl IntoIterator<Item = Value>) -> Result<Column> {
-        let mut data = ColumnData::empty(ty);
+        let mut data = Plain::empty(ty);
         let (mut validity, mut len, mut nulls) = (Bits::new(), 0usize, false);
         for v in values {
             if len % 64 == 0 {
                 validity.push(0);
-                if let ColumnData::Bool(b) = &mut data {
+                if let Plain::Bool(b) = &mut data {
                     b.push(0);
                 }
             }
@@ -145,25 +147,24 @@ impl Column {
             }
             validity[len / 64] |= u64::from(!v.is_null()) << (len % 64);
             match (&mut data, &v) {
-                (ColumnData::Bool(b), v) => {
+                (Plain::Bool(b), v) => {
                     b[len / 64] |= u64::from(matches!(v, Value::Bool(true))) << (len % 64);
                 }
-                (ColumnData::Int64(d), Value::Int64(x)) => d.push(*x),
-                (ColumnData::Int64(d), _) => d.push(0),
-                (ColumnData::Float64(d), Value::Float64(x)) => d.push(*x),
-                (ColumnData::Float64(d), _) => d.push(0.0),
-                (ColumnData::Utf8 { offsets, bytes }, v) => {
+                (Plain::Int64(d), Value::Int64(x)) => d.push(*x),
+                (Plain::Int64(d), _) => d.push(0),
+                (Plain::Float64(d), Value::Float64(x)) => d.push(*x),
+                (Plain::Float64(d), _) => d.push(0.0),
+                (Plain::Utf8 { offsets, bytes }, v) => {
                     if let Value::Utf8(s) = v {
                         bytes.push_str(s);
                     }
                     offsets.push(bytes.len());
                 }
-                (ColumnData::Dictionary { .. }, _) => unreachable!("built plain"),
             }
             len += 1;
             nulls |= v.is_null();
         }
-        Ok(Column::assemble(data, nulls.then_some(validity), len))
+        Ok(Column::assemble(data.into(), nulls.then_some(validity), len))
     }
 
     /// Derive statistics and zones from well-formed values.
@@ -319,7 +320,7 @@ impl Database {
     pub fn table(&self, name: &str) -> Option<&Table> {
         self.tables.get(name).map(|t| &**t)
     }
-    /// Copies the table first if a clone of the database shares it.
+    /// Makes a clone of the table first if a clone of the database shares it.
     pub fn table_mut(&mut self, name: &str) -> Option<&mut Table> {
         self.tables.get_mut(name).map(Arc::make_mut)
     }
@@ -327,7 +328,8 @@ impl Database {
         self.tables.remove(name).map(Arc::unwrap_or_clone)
     }
     /// Take the rows at `removed` out of a table and add those of `added` at its end, or change
-    /// nothing and fail. Clones of the database keep the old version, which costs a copy of the table.
+    /// nothing and fail. Clones of the database keep the old version. Adding rows costs little even
+    /// then, see `Table::append`.
     pub fn replace_rows(&mut self, name: &str, removed: &[Range<usize>], added: &Table) -> Result<()> {
         let table = self.tables.get_mut(name).ok_or_else(|| Error::Storage(format!("no table '{name}'")))?;
         table.check_remove(removed)?;
@@ -335,14 +337,9 @@ impl Database {
         if removed.is_empty() && added.rows == 0 {
             return Ok(());
         }
-        match Arc::get_mut(table) {
-            Some(t) => {
-                t.remove(removed)?;
-                t.append(added)?;
-            }
-            None => *table = Arc::new(table.replaced(removed, added)),
-        }
-        Ok(())
+        let table = Arc::make_mut(table);
+        table.remove(removed)?;
+        table.append(added)
     }
     /// All tables in name order.
     pub fn tables(&self) -> impl Iterator<Item = (&str, &Table)> {

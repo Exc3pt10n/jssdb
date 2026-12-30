@@ -101,6 +101,11 @@ fn values(rows: Vec<Vec<(Expr, usize)>>) -> From {
 }
 
 impl Insert {
+    /// Whether the rows depend on what is in the table `name`.
+    pub fn reads(&self, name: &str) -> bool {
+        matches!(&self.from, From::Query(p) if p.tables.iter().any(|(t, _)| t == name))
+    }
+
     /// Compute the rows to add, with all columns of the table. `run` executes a plan on a
     /// database and returns the rows of the result. Fails if a row breaks a rule of the
     /// table, such as NOT NULL.

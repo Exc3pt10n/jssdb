@@ -2,12 +2,72 @@
 
 use crate::append::push_bits;
 use crate::parts::check;
-use crate::{Bits, Column, ColumnData};
+use crate::{Bits, Column, ColumnData, Dictionary};
 use jssdb_types::{DataType, Error, Result};
+
+/// Values of a column under construction. NULL slots hold a zero value.
+pub enum Plain {
+    Bool(Bits),
+    Int64(Vec<i64>),
+    Float64(Vec<f64>),
+    /// As in `ColumnData`.
+    Utf8 { offsets: Vec<usize>, bytes: String },
+}
+
+impl Plain {
+    /// No rows.
+    pub(crate) fn empty(ty: DataType) -> Plain {
+        match ty {
+            DataType::Bool => Plain::Bool(vec![]),
+            DataType::Int64 => Plain::Int64(vec![]),
+            DataType::Float64 => Plain::Float64(vec![]),
+            DataType::Utf8 => Plain::Utf8 { offsets: vec![0], bytes: String::new() },
+        }
+    }
+
+    fn data_type(&self) -> DataType {
+        match self {
+            Plain::Bool(_) => DataType::Bool,
+            Plain::Int64(_) => DataType::Int64,
+            Plain::Float64(_) => DataType::Float64,
+            Plain::Utf8 { .. } => DataType::Utf8,
+        }
+    }
+
+    pub(crate) fn view(&self) -> View<'_> {
+        match self {
+            Plain::Bool(b) => View::Bool(b),
+            Plain::Int64(d) => View::Int64(d),
+            Plain::Float64(d) => View::Float64(d),
+            Plain::Utf8 { offsets, bytes } => View::Utf8 { offsets, bytes },
+        }
+    }
+}
+
+impl From<Plain> for ColumnData {
+    /// Copies nothing.
+    fn from(p: Plain) -> ColumnData {
+        match p {
+            Plain::Bool(b) => ColumnData::Bool(b),
+            Plain::Int64(d) => ColumnData::Int64(d.into()),
+            Plain::Float64(d) => ColumnData::Float64(d.into()),
+            Plain::Utf8 { offsets, bytes } => ColumnData::Utf8 { offsets: offsets.into(), bytes: bytes.into() },
+        }
+    }
+}
+
+/// Values, whether they are finished or not.
+pub(crate) enum View<'a> {
+    Bool(&'a [u64]),
+    Int64(&'a [i64]),
+    Float64(&'a [f64]),
+    Utf8 { offsets: &'a [usize], bytes: &'a str },
+    Dictionary { codes: &'a [u32], dictionary: &'a Dictionary },
+}
 
 /// Some successive rows of a column, without the statistics that a `Column` has.
 pub struct Chunk {
-    pub(crate) data: ColumnData,
+    pub(crate) data: Plain,
     pub(crate) validity: Bits,
     pub(crate) nulls: bool,
     pub(crate) len: usize,
@@ -15,16 +75,12 @@ pub struct Chunk {
 
 impl Chunk {
     pub(crate) fn empty(ty: DataType) -> Chunk {
-        Chunk { data: ColumnData::empty(ty), validity: vec![], nulls: false, len: 0 }
+        Chunk { data: Plain::empty(ty), validity: vec![], nulls: false, len: 0 }
     }
 
     /// Check values like `Column::from_parts`, except that `validity` is needed in any case.
-    /// Dictionaries are refused, since those of several chunks would differ.
-    pub fn from_parts(data: ColumnData, validity: Bits, len: usize) -> Result<Chunk> {
-        if matches!(data, ColumnData::Dictionary { .. }) {
-            return Err(Error::Storage("a chunk cannot have a dictionary".into()));
-        }
-        let nulls = check(&data, Some(&validity), len)? > 0;
+    pub fn from_parts(data: Plain, validity: Bits, len: usize) -> Result<Chunk> {
+        let nulls = check(data.view(), Some(&validity), len)? > 0;
         let mut chunk = Chunk { data, validity, nulls, len };
         chunk.shrink();
         Ok(chunk)
@@ -34,14 +90,13 @@ impl Chunk {
     pub(crate) fn shrink(&mut self) {
         self.validity.shrink_to_fit();
         match &mut self.data {
-            ColumnData::Bool(b) => b.shrink_to_fit(),
-            ColumnData::Int64(d) => d.shrink_to_fit(),
-            ColumnData::Float64(d) => d.shrink_to_fit(),
-            ColumnData::Utf8 { offsets, bytes } => {
+            Plain::Bool(b) => b.shrink_to_fit(),
+            Plain::Int64(d) => d.shrink_to_fit(),
+            Plain::Float64(d) => d.shrink_to_fit(),
+            Plain::Utf8 { offsets, bytes } => {
                 offsets.shrink_to_fit();
                 bytes.shrink_to_fit();
             }
-            ColumnData::Dictionary { .. } => {}
         }
     }
 }
@@ -63,22 +118,21 @@ impl Column {
 pub(crate) fn join(mut parts: Vec<Chunk>) -> Column {
     if parts.len() == 1 {
         let p = parts.remove(0);
-        return Column::assemble(p.data, p.nulls.then_some(p.validity), p.len);
+        return Column::assemble(p.data.into(), p.nulls.then_some(p.validity), p.len);
     }
     let rows: usize = parts.iter().map(|p| p.len).sum();
     let nulls = parts.iter().any(|p| p.nulls);
-    let text = |p: &Chunk| if let ColumnData::Utf8 { bytes, .. } = &p.data { bytes.len() } else { 0 };
+    let text = |p: &Chunk| if let Plain::Utf8 { bytes, .. } = &p.data { bytes.len() } else { 0 };
     let text: usize = parts.iter().map(text).sum();
-    let mut data = ColumnData::empty(parts[0].data.data_type());
+    let mut data = Plain::empty(parts[0].data.data_type());
     match &mut data {
-        ColumnData::Bool(b) => b.reserve_exact(rows.div_ceil(64)),
-        ColumnData::Int64(d) => d.reserve_exact(rows),
-        ColumnData::Float64(d) => d.reserve_exact(rows),
-        ColumnData::Utf8 { offsets, bytes } => {
+        Plain::Bool(b) => b.reserve_exact(rows.div_ceil(64)),
+        Plain::Int64(d) => d.reserve_exact(rows),
+        Plain::Float64(d) => d.reserve_exact(rows),
+        Plain::Utf8 { offsets, bytes } => {
             offsets.reserve_exact(rows);
             bytes.reserve_exact(text);
         }
-        ColumnData::Dictionary { .. } => {}
     }
     let (mut validity, mut len) = (Bits::with_capacity(if nulls { rows.div_ceil(64) } else { 0 }), 0);
     for p in parts {
@@ -86,10 +140,10 @@ pub(crate) fn join(mut parts: Vec<Chunk>) -> Column {
             push_bits(&mut validity, len, &p.validity, p.len);
         }
         match (&mut data, p.data) {
-            (ColumnData::Bool(a), ColumnData::Bool(b)) => push_bits(a, len, &b, p.len),
-            (ColumnData::Int64(a), ColumnData::Int64(b)) => a.extend(b),
-            (ColumnData::Float64(a), ColumnData::Float64(b)) => a.extend(b),
-            (ColumnData::Utf8 { offsets, bytes }, ColumnData::Utf8 { offsets: o, bytes: b }) => {
+            (Plain::Bool(a), Plain::Bool(b)) => push_bits(a, len, &b, p.len),
+            (Plain::Int64(a), Plain::Int64(b)) => a.extend(b),
+            (Plain::Float64(a), Plain::Float64(b)) => a.extend(b),
+            (Plain::Utf8 { offsets, bytes }, Plain::Utf8 { offsets: o, bytes: b }) => {
                 let base = bytes.len();
                 offsets.extend(o[1..].iter().map(|o| base + o));
                 bytes.push_str(&b);
@@ -98,5 +152,5 @@ pub(crate) fn join(mut parts: Vec<Chunk>) -> Column {
         }
         len += p.len;
     }
-    Column::assemble(data, nulls.then_some(validity), len)
+    Column::assemble(data.into(), nulls.then_some(validity), len)
 }

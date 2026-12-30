@@ -169,7 +169,7 @@ impl<'a> Place<'a> {
             (DataType::Float64, _) => ColumnData::Float64(slots().map(|s| f64::from_bits(s.word())).collect()),
             (DataType::Utf8, None) => {
                 let (offsets, bytes) = join(slots().map(|s| if let Slot::Text(t) = s { t } else { "" }));
-                ColumnData::Utf8 { offsets, bytes }
+                ColumnData::Utf8 { offsets: offsets.into(), bytes: bytes.into() }
             }
             (DataType::Utf8, Some(_)) => {
                 let code = |s| if let Slot::Code(c) = s { Some(c) } else { None };
