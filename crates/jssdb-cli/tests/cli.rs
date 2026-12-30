@@ -2,6 +2,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const ORDERS: &str = concat!("orders=", env!("CARGO_MANIFEST_DIR"), "/../../examples/orders.csv");
 const PLAN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/revenue.jqir");
@@ -448,20 +450,21 @@ fn the_server_changes_stored_tables_only_if_told_to() {
 
 #[test]
 fn a_killed_server_has_stored_what_it_acknowledged_and_no_half_statement() {
-    kill_servers("serve-kill", 3, &[]);
+    kill_servers("serve-kill", 3, 10, &[]);
 }
 
 #[test]
 fn a_server_killed_among_checkpoints_has_stored_what_it_acknowledged() {
-    // Some 30 KB per statement, so there are several checkpoints before each kill.
-    kill_servers("serve-kill-checkpoint", 2000, &["--checkpoint", "1"]);
+    // Some 30 KB per statement, so there is a checkpoint before each kill.
+    kill_servers("serve-kill-checkpoint", 2000, 40, &["--checkpoint", "1"]);
     let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("serve-kill-checkpoint/db");
     assert!(!data.join("log-1.wal").exists(), "there was no checkpoint");
     jssdb(&["check", "--data", data.to_str().unwrap()]).unwrap();
 }
 
-/// Four clients add `rows` rows per statement until the server is killed, several times.
-fn kill_servers(name: &str, rows: usize, options: &[&str]) {
+/// Four clients add `rows` rows per statement until the server is killed, several times. That
+/// happens while they go on, soon after `statements` answers, however long these take.
+fn kill_servers(name: &str, rows: usize, statements: usize, options: &[&str]) {
     const CLIENTS: usize = 4;
     let dir = fresh(name);
     let csv = dir.join("t.csv");
@@ -471,9 +474,10 @@ fn kill_servers(name: &str, rows: usize, options: &[&str]) {
     jssdb(&["import", "t", csv, "--data", data]).unwrap();
     for round in 1..=5u64 {
         let (mut child, addr) = serve_writes(data, options);
+        let answers = AtomicUsize::new(0);
         let acknowledged: Vec<usize> = std::thread::scope(|s| {
             let clients: Vec<_> = (0..CLIENTS).map(|i| {
-                let addr = &addr;
+                let (addr, answers) = (&addr, &answers);
                 s.spawn(move || {
                     let mut c = BufReader::new(std::net::TcpStream::connect(addr).unwrap());
                     if ask(&mut c, &format!("DELETE FROM t WHERE client = {i}")).is_none() {
@@ -486,16 +490,21 @@ fn kill_servers(name: &str, rows: usize, options: &[&str]) {
                             Some(a) => assert_eq!(a, format!("DONE {rows} inserted")),
                             None => return n - 1,
                         }
+                        answers.fetch_add(1, Ordering::SeqCst);
                     }
                     unreachable!()
                 })
             }).collect();
-            std::thread::sleep(std::time::Duration::from_millis(100 + 37 * round));
+            let start = Instant::now();
+            while answers.load(Ordering::SeqCst) < statements && start.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(3 * round));
             child.kill().unwrap();
             child.wait().unwrap();
             clients.into_iter().map(|c| c.join().unwrap()).collect()
         });
-        assert!(acknowledged.iter().sum::<usize>() > 0, "killed before anything was written");
+        assert!(acknowledged.iter().sum::<usize>() >= statements, "too slow: {acknowledged:?}");
         let sql = "SELECT client, count(*) AS n, count(DISTINCT n) AS statements, max(n) AS last FROM t GROUP BY client ORDER BY client";
         let found = jssdb(&["sql", sql, "--data", data]).unwrap();
         for (i, told) in acknowledged.into_iter().enumerate().filter(|(_, told)| *told > 0) {
