@@ -35,7 +35,9 @@ jssdb - JSSDB command line
                                           at once (default 8), and beside them one that takes
                                           less than MS (default 100; 0: none);
                                           --write with --data: also INSERT, DELETE and UPDATE,
-                                          from every program and user on this computer
+                                          from every program and user on this computer;
+                                          [--checkpoint MIB] folds the log into the table files
+                                          when it has this size (default 64; 0: never)
   jssdb hardware                          show the detected hardware profile
   jssdb calibrate OUT [--rows N]          measure all backends, for --telemetry
 
@@ -107,6 +109,7 @@ struct Options {
     learned: Option<String>,
     port: u16,
     write: bool,
+    checkpoint: Option<u64>,
     rows: Option<usize>,
     timeout: Option<u64>,
     running: Option<usize>,
@@ -150,12 +153,16 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--replace" => o.replace = true,
             "--time" => o.time = true,
             "--write" => o.write = true,
+            "--checkpoint" => o.checkpoint = Some(value()?.parse()?),
             f if f.starts_with("--") => return Err(format!("unknown option {f}").into()),
             _ => o.positional.push(a.clone()),
         }
     }
     if o.learned.is_some() && o.backend.as_deref() != Some("auto") {
         return Err("--learned needs --backend auto".into());
+    }
+    if o.checkpoint.is_some() && !o.write {
+        return Err("--checkpoint needs --write".into());
     }
     if o.data.is_some() {
         if !tables.is_empty() {
@@ -566,7 +573,13 @@ fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
         None => jssdb_server::serve_with(listener, Arc::new(db), options, run)?,
         Some(store) => {
             eprintln!("every program and user on this computer can change the tables");
-            let writes = jssdb_server::Writes { store, run: vectorized(v, limits), changed };
+            let writes = jssdb_server::Writes {
+                store,
+                run: vectorized(v, limits),
+                changed,
+                checkpoint_at: Some(o.checkpoint.unwrap_or(64)).filter(|m| *m > 0).map(|m| m.saturating_mul(1 << 20)),
+                checkpoint_failed: Box::new(|e| eprintln!("checkpoint failed: {e}")),
+            };
             jssdb_server::serve_writes(listener, writes, options, run)?
         }
     };
