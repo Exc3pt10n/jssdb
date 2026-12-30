@@ -4,6 +4,7 @@
 
 mod protocol;
 mod running;
+mod session;
 mod tables;
 
 pub use tables::{Listener, Writes};
@@ -15,6 +16,7 @@ use jssdb_storage::Database;
 use jssdb_types::{Cancel, Error};
 use protocol::{Failure, Language};
 use running::Running;
+use session::Session;
 use tables::Tables;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -282,6 +284,7 @@ fn converse(socket: &Arc<TcpStream>, shared: &Shared) -> io::Result<()> {
     let options = &shared.options;
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(options.write_timeout))?;
+    let mut session = Session::new(shared);
     loop {
         let mut input = Input { stream, end: Instant::now() + options.read_timeout, shared };
         let request = protocol::read_request(&mut input, options.max_request_bytes)?;
@@ -297,8 +300,11 @@ fn converse(socket: &Arc<TcpStream>, shared: &Shared) -> io::Result<()> {
             }
             Some(Ok((language, text))) => {
                 // A bug in a query must not take the connection down silently.
-                let answer = catch_unwind(AssertUnwindSafe(|| answer(shared, socket, language, &text)))
+                let answer = catch_unwind(AssertUnwindSafe(|| answer(shared, socket, &mut session, language, &text)))
                     .unwrap_or_else(|_| Err(Failure::new("internal", "the query crashed")));
+                if answer.is_err() {
+                    session.fail();
+                }
                 match answer {
                     Ok(Answer::Rows(r)) => protocol::write_result(&mut out, &r)?,
                     Ok(Answer::Changed { rows, done }) => protocol::write_done(&mut out, rows, done)?,
@@ -348,10 +354,16 @@ fn stopped(shared: &Shared, e: Error) -> Failure {
     }
 }
 
-fn answer(shared: &Shared, socket: &Arc<TcpStream>, language: Language, text: &[u8]) -> Result<Answer, Failure> {
+fn answer(
+    shared: &Shared,
+    socket: &Arc<TcpStream>,
+    session: &mut Session,
+    language: Language,
+    text: &[u8],
+) -> Result<Answer, Failure> {
     let options = &shared.options;
     // The query sees this version to its end, also if it starts twice.
-    let db = &*shared.tables.snapshot();
+    let db = session.snapshot();
     let cancel = Cancel::new();
     let limited = options.query_timeout.map_or_else(|| cancel.clone(), |t| cancel.with_timeout(t));
     // Until the end of this function, a shutdown or a client that leaves fires the token.
@@ -362,15 +374,29 @@ fn answer(shared: &Shared, socket: &Arc<TcpStream>, language: Language, text: &[
     let bad_plan = |e: jssdb_types::Error| Failure::new("plan", e.to_string());
     let (plan, query) = match language {
         Language::Sql => {
-            match jssdb_sql::compile_statement(text, db).map_err(|e| Failure::new("sql", e.to_string()))? {
+            match jssdb_sql::compile_statement(text, &*db).map_err(|e| Failure::new("sql", e.to_string()))? {
                 Statement::Query(q) => (q.plan.clone(), Some(q)),
-                change => return tables::write(shared, &change, &limited),
+                Statement::Begin { read_only } => {
+                    return session.begin(read_only).map(|()| Answer::Changed { rows: 0, done: "begun" });
+                }
+                Statement::Commit => {
+                    return session.commit(&limited).map(|rows| Answer::Changed { rows, done: "committed" });
+                }
+                Statement::Rollback => {
+                    return session.rollback().map(|()| Answer::Changed { rows: 0, done: "rolled back" });
+                }
+                change @ (Statement::Change(_) | Statement::Insert(_)) => {
+                    // The session could not change its own version in place while this holds it.
+                    drop(db);
+                    return session.write(&change, &limited);
+                }
             }
         }
         Language::Jqir => (jssdb_jqir::parse(text).map_err(bad_plan)?, None),
     };
-    let plan = validate(plan, db).map_err(bad_plan)?;
-    let run = shared.gate.run(&limited, |running, token| (shared.run)(&plan, db, running, token));
+    session.check()?;
+    let plan = validate(plan, &*db).map_err(bad_plan)?;
+    let run = shared.gate.run(&limited, |running, token| (shared.run)(&plan, &db, running, token));
     let mut r = run.map_err(|e| stopped(shared, e))?;
     if r.rows.len() > options.max_result_rows {
         let m = format!("the result has {} rows, the limit is {}", r.rows.len(), options.max_result_rows);

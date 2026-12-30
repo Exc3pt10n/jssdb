@@ -1,4 +1,6 @@
 //! A client that fails instead of hanging.
+#![allow(dead_code)]
+
 use jssdb_server::ServerHandle;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;

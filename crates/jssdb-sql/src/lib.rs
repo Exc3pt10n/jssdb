@@ -94,20 +94,23 @@ pub enum Statement {
     Query(Query),
     Change(Change),
     Insert(Insert),
+    Begin { read_only: bool },
+    Commit,
+    Rollback,
 }
 
 /// Translate one SELECT statement. Names are resolved against `catalog`.
 pub fn compile(sql: &str, catalog: &dyn Catalog) -> Result<Query, SqlError> {
     match compile_statement(sql, catalog)? {
         Statement::Query(q) => Ok(q),
-        Statement::Change(_) | Statement::Insert(_) => {
-            let message = "INSERT, DELETE and UPDATE, since tables can only be read here".into();
+        _ => {
+            let message = "anything but SELECT, since tables can only be read here".into();
             Err(SqlError::new(sql, 0, ErrorKind::Unsupported, message))
         }
     }
 }
 
-/// Translate one SELECT, INSERT, DELETE or UPDATE statement.
+/// Translate one SELECT, INSERT, DELETE or UPDATE statement, or one that begins or ends a transaction.
 pub fn compile_statement(sql: &str, catalog: &dyn Catalog) -> Result<Statement, SqlError> {
     let fail = |(offset, kind, message)| SqlError::new(sql, offset, kind, message);
     if sql.len() > MAX_SQL_BYTES {
@@ -118,6 +121,9 @@ pub fn compile_statement(sql: &str, catalog: &dyn Catalog) -> Result<Statement, 
         parser::Statement::Select(s) => compile::compile(&s, catalog).map(Statement::Query),
         parser::Statement::Edit(e) => change::compile_change(sql, e, catalog).map(Statement::Change),
         parser::Statement::Insert(i) => insert::compile_insert(i, catalog).map(Statement::Insert),
+        parser::Statement::Begin { read_only } => Ok(Statement::Begin { read_only }),
+        parser::Statement::Commit => Ok(Statement::Commit),
+        parser::Statement::Rollback => Ok(Statement::Rollback),
     });
     done.map_err(fail)
 }
