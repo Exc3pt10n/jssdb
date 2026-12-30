@@ -10,6 +10,7 @@ mod environment;
 mod estimate;
 mod expr;
 mod learner;
+mod reduce;
 mod rewrite;
 mod stats;
 mod telemetry;
@@ -21,7 +22,7 @@ pub use cost::{
 };
 pub use estimate::{ColumnUse, Estimate, estimate, q_error, unpruned_features};
 pub use learner::{Candidate, ChangeReason, Choice, Decision, Learner, LearnerConfig, Loaded, Outcome, PolicyChange};
-pub use rewrite::rewrite;
+pub use rewrite::{rewrite, rewrite_eagerly};
 pub use stats::{CollectionCost, ColumnStatistics, Statistics, TableStatistics};
 pub use telemetry::{LoadReport, MAX_LINE_BYTES, MAX_USES, Record, TelemetryLog};
 

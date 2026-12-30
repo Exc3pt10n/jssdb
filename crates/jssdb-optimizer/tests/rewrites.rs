@@ -172,3 +172,66 @@ fn predicates_do_not_explode() {
     let new = rewrite(&v, &db, &stats);
     assert!(print(new.plan()).len() < 20_000);
 }
+
+/// `fact(k i64, v i64, w i64)` has 100,000 rows with 10,000 keys, and a sum over `w` can
+/// overflow. `dim(id i64, tag i64)` has 10,000 rows.
+fn check_reduced(plan: Node, want: Node) {
+    let table = |rows: i64, names: &[&str], row: fn(i64) -> Vec<i64>| {
+        let fields = names.iter().map(|n| Field::new(*n, DataType::Int64, false)).collect();
+        let rows: Vec<Vec<Value>> = (0..rows).map(|i| row(i).into_iter().map(Value::Int64).collect()).collect();
+        Table::from_rows(fields, &rows).unwrap()
+    };
+    let mut db = Database::default();
+    db.insert("fact", table(100_000, &["k", "v", "w"], |i| vec![i % 10_000, i, i64::MAX - i]));
+    db.insert("dim", table(10_000, &["id", "tag"], |i| vec![i, i * 7919 % 1000]));
+    let mut stats = Statistics::default();
+    ["fact", "dim"].iter().for_each(|t| _ = stats.collect(t, db.table(t).unwrap()));
+    let new = rewrite(&validate(plan.into_plan(&db), &db).unwrap(), &db, &stats);
+    let want = Plan { root: want, tables: new.plan().tables.clone() };
+    assert_eq!(print(new.plan()), print(&want));
+}
+
+fn few() -> Node { scan("dim", &[0, 1]).filter(lt(1, 10)) }
+fn sums(column: usize) -> Vec<Aggregate> { vec![agg("s", AggFunc::Sum, Some(col(column)))] }
+
+#[test]
+fn only_groups_that_a_join_needs_are_built() {
+    let on: &[(usize, usize)] = &[(0, 0)];
+    let grouped = |input: Node, c| input.aggregate(vec![("g", col(0))], sums(c));
+    let fact = || scan("fact", &[0, 1, 2]);
+    let keys = || few().project(vec![("reduced", col(0))]);
+    let reduced = || fact().join_as(JoinKind::Semi, keys(), on, None);
+    for kind in [JoinKind::Left, JoinKind::Semi, JoinKind::Anti] {
+        check_reduced(few().join_as(kind, grouped(fact(), 1), on, None), few().join_as(kind, grouped(reduced(), 1), on, None));
+        // A group that nobody asks for may overflow, and the error must stay.
+        let kept = || few().join_as(kind, grouped(fact(), 2), on, None);
+        check_reduced(kept(), kept());
+        let kept = || few().join_as(kind, grouped(fact(), 1).filter(cmp(CmpOp::Lt, plus_one(1), int(5))), on, None);
+        check_reduced(kept(), kept());
+    }
+    // The left rows of a left join all stay, whatever the right side has.
+    let kept = || grouped(fact(), 1).join_as(JoinKind::Left, few(), on, None);
+    check_reduced(kept(), kept());
+    // All keys are needed.
+    let kept = || scan("dim", &[0, 1]).join_as(JoinKind::Left, grouped(fact(), 1), on, None);
+    check_reduced(kept(), kept());
+}
+
+#[test]
+fn a_semi_join_moves_to_where_its_key_comes_from() {
+    let on: &[(usize, usize)] = &[(0, 0)];
+    let fact = || scan("fact", &[0, 1]);
+    let dim = || scan("dim", &[0, 1]);
+    for kind in [JoinKind::Semi, JoinKind::Anti] {
+        let some = || if kind == JoinKind::Semi { few() } else { dim().filter(cmp(CmpOp::Ge, col(1), int(10))) };
+        let want = |n: Node| n.join_as(kind, some().project(vec![("x", col(0))]), on, None);
+        let all = || some().project(vec![("x", col(0))]);
+        check_reduced(
+            fact().aggregate(vec![("g", col(0))], sums(1)).join_as(kind, all(), on, None),
+            want(fact()).aggregate(vec![("g", col(0))], sums(1)),
+        );
+        // On the right side of a left join, NULL would take the place of what is removed.
+        let kept = || dim().join_as(JoinKind::Left, fact(), on, None).join_as(kind, all(), &[(3, 0)], None);
+        check_reduced(kept(), kept());
+    }
+}

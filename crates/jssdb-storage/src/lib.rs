@@ -405,4 +405,13 @@ impl Catalog for Database {
     fn table_schema(&self, name: &str) -> Option<&Schema> {
         self.tables.get(name).map(|t| &t.schema)
     }
+    fn largest_sum(&self, table: &str, column: usize) -> Option<u128> {
+        let t = self.tables.get(table)?;
+        match t.columns.get(column).map(|c| (&c.stats().min, &c.stats().max))? {
+            (Some(Value::Int64(lo)), Some(Value::Int64(hi))) => {
+                Some(t.rows as u128 * u128::from(lo.unsigned_abs().max(hi.unsigned_abs())))
+            }
+            _ => None,
+        }
+    }
 }

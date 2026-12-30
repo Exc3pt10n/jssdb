@@ -5,7 +5,7 @@
 
 use jssdb_execution::{VectorOptions, Backend, Limits, QueryResult, execute};
 use jssdb_jqir::{build::*, *};
-use jssdb_optimizer::{Statistics, estimate, rewrite};
+use jssdb_optimizer::{Statistics, estimate, rewrite, rewrite_eagerly};
 use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType, Error, Field, Schema, Value};
 
@@ -223,6 +223,7 @@ fn env(name: &str, default: u64) -> u64 {
 fn campaign(part: u64) {
     let (seed, cases) = (env("JSSDB_SEED", 1), env("JSSDB_CASES", 6_000));
     let limits = Limits { max_bytes: 40 << 20 };
+    let mut reduced = 0u64;
     let (mut ok, mut failed, mut non_empty, mut changed, mut skipped) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for case in 0..cases {
         let id = seed << 40 | part << 32 | case;
@@ -235,7 +236,9 @@ fn campaign(part: u64) {
         if r.chance(90) { stats.collect("u", db.table("u").unwrap()); }
         let p = plan(&mut r, &db, "x", 2).into_plan(&db);
         let v = validate(p.clone(), &db).unwrap();
-        let new = rewrite(&v, &db, &stats);
+        // The tables are too small for reductions to pay.
+        let new = if case % 4 == 0 { rewrite(&v, &db, &stats) } else { rewrite_eagerly(&v, &db, &stats, id) };
+        reduced += u64::from(print(new.plan()).contains("reduced"));
         assert_eq!(v.output_schema(), new.output_schema(), "case {id}");
         changed += u64::from(print(new.plan()) != print(&p));
         let e = estimate(&v, &stats);
@@ -258,7 +261,7 @@ fn campaign(part: u64) {
             Err(_) => failed += 1,
         }
     }
-    println!("part {part}: {cases} plans, {changed} rewritten, {ok} succeeded ({non_empty} non-empty), {failed} raised errors, {skipped} too large");
+    println!("part {part}: {cases} plans, {changed} rewritten, {reduced} reduced, {ok} succeeded ({non_empty} non-empty), {failed} raised errors, {skipped} too large");
     assert!(non_empty * 3 > cases && failed > cases / 50 && changed * 3 > cases);
 }
 
