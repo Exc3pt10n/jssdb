@@ -173,6 +173,7 @@ planungen: [absatzplanung]   # oder alle
 werte:                       # freiwillig: nur Zeilen mit diesen Werten
   produktgruppe: [Obst]
 laden: nein                  # ja: darf Daten laden
+sperren: nein                # ja: darf Planungen sperren, die die Rolle ganz sieht
 ```
 
 Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vertrieb`. Der Befehl zeigt ein Passwort, das nicht in den Chat gehört. Lies nie den Ordner `zugang/`.

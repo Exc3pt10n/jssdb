@@ -12,6 +12,7 @@ mod command;
 mod csv;
 mod database;
 mod http;
+mod locks;
 mod model;
 mod planning;
 mod report;
@@ -30,10 +31,11 @@ pub use check::check;
 pub use command::{USAGE, run};
 pub use database::query;
 pub use model::{Field, Journal, Kind, Planning, Problem, Project, Report, Role, Table, Trait, Type, Update, View};
-pub use planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, enter, mask, spread};
+pub use planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, enter, mask, spread, take_back};
 pub use report::{Pivot, report};
 pub use suggest::{Suggestion, suggest};
 pub use tls::Tls;
+pub use locks::{Locks, lock};
 pub use users::Users;
 /// Sending a model to a server.
 pub mod shipping {

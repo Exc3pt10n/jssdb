@@ -198,18 +198,21 @@ function showMask(at, m) {
   const actions = [el("label", {}, "Version ", version)];
   actions.push(adder("Zeile hinzufügen", m.zeilen, (key) => mine.rows.push(key)));
   if (m.spalte) actions.push(adder("Spalte hinzufügen", [m.spalte], (key) => mine.columns.push(key[0])));
-  if (at.copy && empty && m.gesamt[0]) {
+  if (m.rueckgaengig) {
+    const undo = el("button", { type: "button", textContent: "Rückgängig", title: "Nimmt deine letzte Eingabe zurück" });
+    undo.addEventListener("click", () => change(at, "/api/rueckgaengig", {}));
+    actions.push(undo);
+  }
+  if (m.sperren) {
+    const lock = el("button", { type: "button", textContent: m.gesperrt ? "Version entsperren" : "Version sperren" });
+    lock.addEventListener("click", () => change(at, "/api/sperren", { sperren: m.gesperrt ? "nein" : "ja" }));
+    actions.push(lock);
+  } else if (m.gesperrt) {
+    actions.push(el("span", { textContent: "Diese Version ist gesperrt." }));
+  }
+  if (at.copy && !m.gesperrt && !m.spalten_gesperrt.includes(true) && empty && m.gesamt[0]) {
     const copy = el("button", { type: "button", textContent: "Ist-Werte übernehmen" });
-    copy.addEventListener("click", () => attempt(async () => {
-      copy.disabled = true;
-      try {
-        await ask("/api/uebernehmen", { name: at.name, version: at.version }, true);
-      } finally {
-        copy.disabled = false;
-      }
-      showMask(at, await ask("/api/planung", { name: at.name, version: at.version }));
-      say("Die Ist-Werte stehen jetzt im Plan.");
-    }));
+    copy.addEventListener("click", () => change(at, "/api/uebernehmen", {}));
     actions.push(copy);
   }
   $("aktionen").replaceChildren(...actions);
@@ -219,6 +222,7 @@ function showMask(at, m) {
     input.ariaLabel = `Plan ${key.map((k) => k[0]).join(", ")}`;
     input.dataset.at = `${row}/${column}`;
     input.dataset.key = JSON.stringify(key.map((k) => k[1]));
+    input.disabled = m.gesperrt || m.spalten_gesperrt[column] === true;
     input.seen = plan;
     input.sent = plan;
     // A field that was filled again after an answer sends no "change", so leaving it counts too.
@@ -227,7 +231,18 @@ function showMask(at, m) {
     return el("td", { className }, input, el("span", { className: "ist", textContent: actual }));
   };
   const top = el("tr", {}, ...m.zeilen.map((z) => head(z, { className: "links" })));
-  for (const [shown] of m.werte) top.append(head(m.spalte ? shown : m.kennzahl));
+  m.werte.forEach(([shown, value], column) => {
+    const th = head(m.spalte ? shown : m.kennzahl);
+    top.append(th);
+    const locked = m.spalten_gesperrt[column] === true;
+    if (!m.spalte || m.gesperrt || !(m.sperren || locked)) return;
+    const lock = el("button", { type: "button", className: locked ? "schloss zu" : "schloss", textContent: locked ? "gesperrt" : "offen", disabled: !m.sperren });
+    lock.ariaLabel = `${shown} ${locked ? "entsperren" : "sperren"}`;
+    lock.title = lock.ariaLabel;
+    const which = value === null ? { leer: "" } : { merkmal: value };
+    lock.addEventListener("click", () => change(at, "/api/sperren", { sperren: locked ? "nein" : "ja", ...which }));
+    th.append(lock);
+  });
   if (m.spalte) top.append(head("Summe"));
   const lines = m.daten.map(([keys, cells, total], row) => {
     const line = el("tr", {}, ...keys.map(([shown]) => rowHead(shown)));
@@ -255,6 +270,22 @@ function showMask(at, m) {
   input.focus({ preventScroll: true });
   if (typed === null) input.select();
   else input.value = typed;
+}
+
+/** Something else than an entry that changes the planning. It waits for the entries before it. */
+function change(at, path, values) {
+  const mine = turn;
+  queue = queue.then(() => attempt(async () => {
+    try {
+      const { meldung, maske } = await ask(path, { name: at.name, version: at.version, ...values }, true);
+      if (mine !== turn) return;
+      showMask(at, maske);
+      say(meldung);
+    } catch (e) {
+      if (e.status === 409 && mine === turn) showMask(at, await ask("/api/planung", { name: at.name, version: at.version }));
+      throw e;
+    }
+  }));
 }
 
 /** Entries are saved one after the other, in the order in which they were made. */

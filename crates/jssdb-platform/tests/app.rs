@@ -324,7 +324,7 @@ fn sums_are_spread_over_the_cells_below() {
     // None stands for the sum.
     let put = |key: [Option<&str>; 2], seen, new, reach: &Reach, store: &mut Store| {
         let e = Entry { planning: "plan", version: "plan", key: key.map(|k| k.map(String::from)).to_vec(), seen, new, user: "x" };
-        jssdb_platform::spread(&p, &e, &key.map(|k| k.is_none()), &ist, reach, store)
+        jssdb_platform::spread(&p, &e, &key.map(|k| k.is_none()), &ist, reach, store).map(|d| d.message)
     };
     let plan = |store: &Store| {
         let m = mask(&p, "plan", "plan", &ist, &Reach::All, store.database()).unwrap();
@@ -384,6 +384,56 @@ fn scenarios_build_on_versions() {
 }
 
 #[test]
+fn locks_hold_and_entries_can_be_taken_back() {
+    use jssdb_platform::{lock, spread, take_back};
+    use jssdb_types::Value;
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let plan = &p.plannings["plan"];
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "plan", store.database()).unwrap();
+    let entry = |product: Option<&str>, month: Option<&str>, seen, new| Entry {
+        planning: "plan", version: "plan", key: vec![product.map(String::from), month.map(String::from)], seen, new, user: "x",
+    };
+    let total = |store: &Store| mask(&p, "plan", "plan", &ist, &Reach::All, store.database()).unwrap().totals.1.plan.unwrap_or(0);
+    let all = &Reach::All;
+    let whole = spread(&p, &entry(None, None, "", "11.111"), &[true, true], &ist, all, &mut store).unwrap();
+    assert_eq!(whole.entries.len(), 4);
+
+    // The first month is closed. A new total goes to the others alone.
+    lock("plan", plan, "plan", Some(&Value::Int64(1)), true, "x", &mut store).unwrap();
+    assert!(matches!(enter(&p, &entry(Some("A"), Some("1"), "11", "5"), all, &mut store), Err(Refused::Wrong(m)) if m.contains("gesperrt")));
+    assert!(matches!(spread(&p, &entry(None, Some("1"), "10.111", "5"), &[true, false], &ist, all, &mut store), Err(Refused::Wrong(m)) if m.contains("gesperrt")));
+    let done = spread(&p, &entry(None, None, "11.111", "12.111"), &[true, true], &ist, all, &mut store).unwrap();
+    assert!(done.message.ends_with("Gesperrte Werte sind geblieben.") && done.entries.len() == 1, "{done:?}");
+    assert!(matches!(take_back(&p, "plan", "plan", &whole, all, "x", &mut store), Err(Refused::Wrong(m)) if m.contains("gesperrt")));
+    take_back(&p, "plan", "plan", &done, all, "x", &mut store).unwrap();
+    assert_eq!(total(&store), 11111);
+    // It outlives the program, and a run.
+    drop(store);
+    f.ok(&["ausfuehren", "@p"]);
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    assert!(enter(&p, &entry(Some("A"), Some("1"), "11", "5"), all, &mut store).is_err());
+    lock("plan", plan, "plan", Some(&Value::Int64(1)), false, "x", &mut store).unwrap();
+    let mine = enter(&p, &entry(Some("A"), Some("1"), "11", "5"), all, &mut store).unwrap();
+    lock("plan", plan, "plan", None, true, "x", &mut store).unwrap();
+    assert!(enter(&p, &entry(Some("B"), Some("2"), "1.000", "5"), all, &mut store).is_err());
+    lock("plan", plan, "plan", None, false, "x", &mut store).unwrap();
+
+    // Not over the head of somebody who changed it since, nor without rights.
+    let reach = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    assert!(matches!(take_back(&p, "plan", "plan", &whole, &reach, "x", &mut store), Err(Refused::Wrong(m)) if m.contains("keine Rechte")));
+    enter(&p, &entry(Some("A"), Some("1"), "5", "6"), all, &mut store).unwrap();
+    assert!(matches!(take_back(&p, "plan", "plan", &mine, all, "x", &mut store), Err(Refused::Changed(_))));
+    assert_eq!(total(&store), 11106);
+
+    // Only who sees everything may lock.
+    let may = |roles: &[&str]| Rights::of(&p, &roles.iter().map(|r| r.to_string()).collect::<Vec<_>>()).lock(&p, "plan");
+    assert!(may(&["alles"]) && !may(&["obst"]) && !may(&["nord"]));
+}
+
+#[test]
 fn the_browser_is_served_and_other_pages_are_not() {
     let f = sales();
     f.ok(&["ausfuehren", "@p"]);
@@ -416,6 +466,15 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let sum = "name=absatz_planung&version=plan&alle=&alle=&gesehen=1.246&neu=2.492";
     let answer = ask("POST", "/api/planung", &ours, sum);
     assert!(answer.contains(r#""meldung":"Verteilt"#) && answer.contains(r#""gesamt":["356","2.492"]"#), "{answer}");
+    let at = "name=absatz_planung&version=plan";
+    let answer = ask("POST", "/api/rueckgaengig", &ours, at);
+    assert!(answer.contains(r#""gesamt":["356","1.246"]"#) && answer.contains(r#""rueckgaengig":true"#), "{answer}");
+    assert!(ask("POST", "/api/rueckgaengig", &ours, at).contains(r#""gesamt":["356","356"]"#));
+    assert!(ask("POST", "/api/rueckgaengig", &ours, at).contains(r#""rueckgaengig":false"#));
+    assert!(ask("POST", "/api/rueckgaengig", &ours, at).starts_with("HTTP/1.1 400"));
+    assert!(ask("POST", "/api/sperren", &ours, &format!("{at}&sperren=ja&merkmal=202702")).contains(r#""spalten_gesperrt":[false,true]"#));
+    assert!(ask("POST", "/api/uebernehmen", &ours, at).contains("ist etwas gesperrt"));
+    assert!(ask("POST", "/api/sperren", &ours, &format!("{at}&sperren=nein&merkmal=202702")).contains(r#""spalten_gesperrt":[false,false]"#));
 
     // Another page, another name for this computer, a form without the header.
     for headers in [
@@ -884,6 +943,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let (hidden, missing) = (ask("GET", "/api/bericht?name=geheim", &a, ""), ask("GET", "/api/bericht?name=fehlt0", &a, ""));
     assert_eq!((hidden.0.as_str(), hidden.1.replace("geheim", "fehlt0")), ("403", missing.1));
     assert_eq!(ask("POST", "/api/uebernehmen", &a, "name=plan&version=plan").0, "403");
+    assert_eq!(ask("POST", "/api/sperren", &a, "name=plan&version=plan&sperren=ja").0, "403");
     assert_eq!(ask("POST", "/api/ausfuehren", &a, "").0, "403");
     let mine = ask("GET", "/api/planung?name=plan&version=plan", &a, "").1;
     assert!(mine.contains("\"A\"") && !mine.contains("\"B\"") && !mine.contains("\"C\""), "{mine}");

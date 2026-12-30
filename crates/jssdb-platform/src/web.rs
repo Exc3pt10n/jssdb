@@ -1,8 +1,9 @@
 //! Reports and planning forms in a browser.
 
 use crate::http::{self, Hurried, Request, Response, list, text};
+use crate::locks::{Locks, lock};
 use crate::model::{Project, Trait};
-use crate::planning::{Actual, Cell, Entry, Mask, Refused, actual, copy_actual, enter, mask, spread};
+use crate::planning::{Actual, Cell, Done, Entry, Mask, Refused, actual, copy_actual, enter, mask, planning, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::compute;
@@ -49,9 +50,27 @@ struct App {
     store: Store,
     /// By planning, until the next run. Entries do not change them.
     actuals: HashMap<String, Arc<Actual>>,
+    /// What each user can take back, the latest last, by planning, version and user. Only since
+    /// the start of the program.
+    undo: HashMap<[String; 3], Vec<Done>>,
 }
 
+/// How many entries somebody can take back.
+const MAX_UNDO: usize = 50;
+
 impl App {
+    /// Keep what was done, so that it can be taken back. Returns the message.
+    fn remember(&mut self, planning: &str, version: &str, person: &Person, done: Done) -> String {
+        if !done.entries.is_empty() {
+            let list = self.undo.entry([planning, version, &person.name].map(String::from)).or_default();
+            if list.len() == MAX_UNDO {
+                list.remove(0);
+            }
+            list.push(Done { message: String::new(), entries: done.entries });
+        }
+        done.message
+    }
+
     fn actual(&mut self, planning: &str) -> Result<Arc<Actual>, String> {
         if let Some(a) = self.actuals.get(planning).filter(|a| a.day == today()) {
             return Ok(a.clone());
@@ -85,7 +104,7 @@ struct Web {
 pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Options) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     let Options { tls, backups } = options;
-    let app = Mutex::new(App { project, store, actuals: HashMap::new() });
+    let app = Mutex::new(App { project, store, actuals: HashMap::new(), undo: HashMap::new() });
     let invalid = |e: String| std::io::Error::other(e);
     let users = Users::of(&app.lock().unwrap_or_else(PoisonError::into_inner).project.root);
     let closed = users.read().map_err(invalid)?.is_some();
@@ -180,9 +199,21 @@ impl Web {
         let reach = planning_reach(&app.project, name, person)?;
         let actual = app.actual(name).map_err(wrong)?;
         let (p, db) = (app.project.clone(), app.store.database().clone());
+        let undo = app.undo.get(&[name, version, &person.name].map(String::from)).is_some_and(|l| !l.is_empty());
         drop(app);
         let m = mask(&p, name, version, &actual, &reach, &db).map_err(wrong)?;
-        Ok(mask_json(&p, &p.plannings[name].view.0, &m))
+        let plan = &p.plannings[name];
+        let locks = Locks::read(name, plan, version, &db);
+        let columns = list(m.across.iter().map(|v| (m.column.is_some() && locks.value(v)).to_string()));
+        Ok(format!(
+            "{{\"gesperrt\":{},\"spalten_gesperrt\":{columns},\"sperren\":{},\"rueckgaengig\":{undo},{}",
+            locks.whole, Rights::of(&p, &person.roles).lock(&p, name), &mask_json(&p, &plan.view.0, &m)[1..]
+        ))
+    }
+
+    /// The answer to something that changed a planning.
+    fn changed(&self, message: &str, name: &str, version: &str, person: &Person) -> Result<String, Failure> {
+        Ok(format!("{{\"meldung\":{},\"maske\":{}}}", text(message), self.mask(name, version, person)?))
     }
 
     /// A backup right after the start if the last one is a day old, then every day.
@@ -450,24 +481,63 @@ impl Web {
                 let App { project, store, .. } = &mut *app;
                 let done = match actual {
                     Some(actual) => spread(project, &e, &all, &actual, &reach, store),
-                    None => enter(project, &e, &reach, store).map(|()| "Gespeichert.".into()),
+                    None => enter(project, &e, &reach, store),
                 };
-                let done = done.map_err(|e| match e {
-                    Refused::Changed(m) => ("409 Conflict", m),
-                    Refused::Wrong(m) => wrong(m),
-                })?;
+                let done = done.map_err(refused)?;
+                let done = app.remember(e.planning, e.version, person, done);
                 drop(app);
-                (JSON, format!("{{\"meldung\":{},\"maske\":{}}}", text(&done), self.mask(e.planning, e.version, person)?))
+                (JSON, self.changed(&done, e.planning, e.version, person)?)
+            }
+            ("POST", "/api/rueckgaengig") => {
+                let (name, version) = (value("name")?, value("version")?);
+                let mut app = self.app();
+                let reach = planning_reach(&app.project, name, person)?;
+                let App { project, store, undo, .. } = &mut *app;
+                let nothing = || wrong("es gibt nichts, das du zurücknehmen kannst".into());
+                let list = undo.get_mut(&[name, version, &person.name].map(String::from)).ok_or_else(nothing)?;
+                let done = take_back(project, name, version, list.last().ok_or_else(nothing)?, &reach, &person.name, store);
+                // What has changed since cannot be taken back later either.
+                if matches!(done, Ok(_) | Err(Refused::Changed(_))) {
+                    list.pop();
+                }
+                let done = done.map_err(refused)?;
+                drop(app);
+                (JSON, self.changed(&done.message, name, version, person)?)
+            }
+            ("POST", "/api/sperren") => {
+                let (name, version) = (value("name")?, value("version")?);
+                let locked = match value("sperren")? {
+                    "ja" => true,
+                    "nein" => false,
+                    _ => return Err(wrong("'sperren' ist ja oder nein".into())),
+                };
+                let mut app = self.app();
+                planning_reach(&app.project, name, person)?;
+                if !Rights::of(&app.project, &person.roles).lock(&app.project, name) {
+                    return Err(forbidden("du hast keine Rechte, diese Planung zu sperren"));
+                }
+                let App { project, store, .. } = &mut *app;
+                let plan = planning(project, name, version).map_err(wrong)?;
+                let column = match (r.value("merkmal"), plan.traits.last()) {
+                    (Some(v), Some((t, _))) => Some(typed(project, t, v).map_err(wrong)?),
+                    _ => r.value("leer").map(|_| Value::Null),
+                };
+                lock(name, plan, version, column.as_ref(), locked, &person.name, store).map_err(wrong)?;
+                drop(app);
+                (JSON, self.changed(if locked { "Gesperrt." } else { "Entsperrt." }, name, version, person)?)
             }
             ("POST", "/api/uebernehmen") => {
+                let (name, version) = (value("name")?, value("version")?);
                 let mut app = self.app();
                 let App { project, store, .. } = &mut *app;
                 // Whoever sees only a part cannot know whether the version is empty.
-                if planning_reach(project, value("name")?, person)? != Reach::All {
+                if planning_reach(project, name, person)? != Reach::All {
                     return Err(forbidden("die Ist-Werte kann nur übernehmen, wer alle Werte der Planung sieht"));
                 }
-                copy_actual(project, value("name")?, value("version")?, &person.name, store).map_err(wrong)?;
-                (JSON, "{}".into())
+                let done = copy_actual(project, name, version, &person.name, store).map_err(wrong)?;
+                let done = app.remember(name, version, person, done);
+                drop(app);
+                (JSON, self.changed(&done, name, version, person)?)
             }
             ("POST", "/api/ausfuehren") => {
                 if !Rights::of(&self.app().project, &person.roles).load() {
@@ -492,6 +562,13 @@ impl Web {
             }
             _ => return Err(("404 Not Found", "das gibt es hier nicht".into())),
         })
+    }
+}
+
+fn refused(e: Refused) -> Failure {
+    match e {
+        Refused::Changed(m) => ("409 Conflict", m),
+        Refused::Wrong(m) => wrong(m),
     }
 }
 

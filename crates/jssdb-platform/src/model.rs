@@ -209,6 +209,8 @@ pub struct Role {
     pub values: Vec<Allowed>,
     /// To load data and to read what went wrong with it.
     pub load: bool,
+    /// To lock and unlock the plannings that they see completely.
+    pub lock: bool,
     pub line: usize,
 }
 
@@ -568,14 +570,15 @@ impl Project {
             Some(Planning { view: view?, traits, measure: measure?, versions, scenarios, line: r.line })
         })?;
         p.roles = each(root, ROLES, &mut problems, |r| {
-            r.only(&["rolle", "berichte", "planungen", "werte", "laden"]);
+            r.only(&["rolle", "berichte", "planungen", "werte", "laden", "sperren"]);
             let mut selection = |key| match r.list(key) {
                 names if names.len() == 1 && names[0].0 == Selection::ALL => Selection::All(names[0].1),
                 names => Selection::These(names),
             };
             let (reports, plannings) = (selection("berichte"), selection("planungen"));
             let load = r.one_of("laden", &[("ja", true), ("nein", false)]).unwrap_or(false);
-            Some(Role { reports, plannings, values: r.role_values()?, load, line: r.line })
+            let lock = r.one_of("sperren", &[("ja", true), ("nein", false)]).unwrap_or(false);
+            Some(Role { reports, plannings, values: r.role_values()?, load, lock, line: r.line })
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
         Ok((p, problems))
