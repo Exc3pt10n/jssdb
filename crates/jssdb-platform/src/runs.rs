@@ -1,6 +1,7 @@
 //! Runs: carrying them out, writing them down, and when the next one is due.
 
-use crate::build::{Change, Load, write_own, compute, fits, store};
+use crate::build::{Change, Load, compute, edit_own, fits, store};
+use crate::steps::{self, Progress};
 use crate::model::{Project, Schedule, Type};
 use jiff::{Timestamp, ToSpan, tz::TimeZone};
 use jssdb_persist::Store;
@@ -31,22 +32,36 @@ pub struct Run<'a> {
     pub begin: i64,
     pub reason: &'a str,
     pub user: &'a str,
+    pub progress: &'a Progress,
 }
 
 /// The reason of runs that only ask databases for new rows.
 pub const QUICK: &str = "Neue Zeilen";
 
-const OK: &str = "in Ordnung";
-const FAILED: &str = "Fehler";
+/// More lines than this are cut, the oldest first.
+const MOST: usize = 10_000;
+
+pub const OK: &str = "in Ordnung";
+pub const NOTES: &str = "mit Hinweisen";
+pub const FAILED: &str = "Fehler";
 
 impl Run<'_> {
-    /// Runs that ask for new rows every few seconds share a line as long as they say the same.
-    fn line(&self, result: &str, message: &str, db: &Database) -> Result<Change, String> {
+    /// Its line in the log, and the `beginn` in there. Runs that ask for new rows every few seconds
+    /// share a line as long as they say the same.
+    fn line(&self, result: &str, message: &str, db: &Database) -> Result<(Change, i64), String> {
         let text = |s: &str| Value::Utf8(s.into());
         let same = last(db).filter(|l| self.reason == QUICK && l.reason == QUICK && l.result == result && l.message == message);
         let begin = same.as_ref().map_or(self.begin, |l| l.begin);
         let row = vec![Value::Int64(begin), Value::Int64(now()), text(self.reason), text(self.user), text(result), text(message)];
-        write_own(RUNS, schema(), row, same.is_some(), db)
+        let rows = db.table(RUNS).filter(|t| t.schema().fields == schema()).map_or(0, |t| t.rows());
+        let mut gone: Vec<usize> = Vec::new();
+        if rows > MOST + MOST / 10 {
+            // The schedule needs the last whole run, however long ago it was.
+            let whole = past(db).position(|l| l.reason != QUICK).map(|back| rows - 1 - back);
+            gone.extend((0..rows - MOST).filter(|r| Some(*r) != whole));
+        }
+        gone.extend(same.map(|_| rows - 1));
+        Ok((edit_own(RUNS, schema(), steps::ranges(gone), &[row], db)?, begin))
     }
 
     /// Write down that the run failed. That it could not be written down is worth no second error.
@@ -55,8 +70,13 @@ impl Run<'_> {
         if self.reason == QUICK && last(to.database()).is_some_and(|l| l.reason == QUICK && l.result == FAILED && l.message == message) {
             return;
         }
-        if let Ok(line) = self.line(FAILED, message, to.database()) {
-            let _ = store(vec![line], to);
+        let write = |db: &Database| {
+            let (line, begin) = self.line(FAILED, message, db)?;
+            let step = steps::write(begin, &[], self.progress.failed(message, db), db)?;
+            Ok::<_, String>([line].into_iter().chain(step).collect())
+        };
+        if let Ok(changes) = write(to.database()) {
+            let _ = store(changes, to);
         }
     }
 
@@ -72,14 +92,16 @@ impl Run<'_> {
             return Ok(Some(()));
         }
         let warnings: Vec<_> = changes.iter().flat_map(|c| &c.warnings).cloned().collect();
-        let result = if warnings.is_empty() { OK } else { "mit Hinweisen" };
-        changes.push(self.line(result, &warnings.join("\n"), to.database())?);
+        let result = if warnings.is_empty() { OK } else { NOTES };
+        let (line, begin) = self.line(result, &warnings.join("\n"), to.database())?;
+        let steps = steps::write(begin, &changes, None, to.database())?;
+        changes.extend([line].into_iter().chain(steps));
         store(changes, to).map(Some)
     }
 
     /// The whole run, for somebody who has the database alone.
     pub fn alone(&self, p: &Project, to: &mut Store, load: Load, show: &mut dyn FnMut(&[Change])) -> Result<(), String> {
-        let done = compute(p, to.database(), load).and_then(|changes| {
+        let done = compute(p, to.database(), load, self.progress).and_then(|changes| {
             show(&changes);
             self.finish(changes, to)
         });
@@ -94,22 +116,24 @@ impl Run<'_> {
 }
 
 /// A line of the log.
+#[derive(Clone)]
 pub struct Past {
     pub begin: i64,
     pub end: i64,
     pub reason: String,
+    pub user: String,
     pub result: String,
     pub message: String,
 }
 
 /// All runs, the last one first.
-fn past(db: &Database) -> impl Iterator<Item = Past> {
+pub fn past(db: &Database) -> impl Iterator<Item = Past> {
     let t = db.table(RUNS).filter(|t| t.schema().fields == schema());
     t.into_iter().flat_map(|t| (0..t.rows()).rev().filter_map(|r| {
         let at = |c: usize| t.columns()[c].get(r);
-        match (at(0), at(1), at(2), at(4), at(5)) {
-            (Value::Int64(begin), Value::Int64(end), Value::Utf8(reason), Value::Utf8(result), Value::Utf8(message)) => {
-                Some(Past { begin, end, reason, result, message })
+        match (at(0), at(1), at(2), at(3), at(4), at(5)) {
+            (Value::Int64(begin), Value::Int64(end), Value::Utf8(reason), Value::Utf8(user), Value::Utf8(result), Value::Utf8(message)) => {
+                Some(Past { begin, end, reason, user, result, message })
             }
             _ => None,
         }
@@ -123,6 +147,11 @@ fn last(db: &Database) -> Option<Past> {
 /// The last run that looked at everything.
 pub fn last_whole(db: &Database) -> Option<Past> {
     past(db).find(|l| l.reason != QUICK)
+}
+
+/// When the last run began that worked, a whole one or, with `quick`, any.
+pub fn last_good(db: &Database, quick: bool) -> i64 {
+    past(db).find(|l| (quick || l.reason != QUICK) && l.result != FAILED).map_or(0, |l| if l.reason == QUICK { l.end } else { l.begin })
 }
 
 /// The last run that only asked for new rows, unless a whole one came after it.
