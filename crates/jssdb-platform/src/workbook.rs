@@ -9,6 +9,7 @@ use crate::functions::rounded;
 use crate::locks::Locks;
 use crate::model::{Limit, Project, Type};
 use crate::planning::{self, Actual, Done, Key, Mask, Refused, base};
+use crate::structure::Form;
 use crate::report::{show_measure, show_with};
 use calamine::{Data, DataRef, Reader, Xlsx};
 use jssdb_persist::Store;
@@ -241,6 +242,8 @@ pub fn load(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Ac
     let gate = planning::gate(p, plan, reach, db)?;
     let (fields, planned) = planning::planned(name, plan, version, db)?;
     let (measure, traits) = fields.split_last().ok_or("die Kennzahl fehlt".to_string())?;
+    // The file has the signs of the form.
+    let form = Form::read(p, plan, db)?;
     let mut book: Xlsx<_> = Xlsx::new(Cursor::new(file)).map_err(|e| format!("das ist keine lesbare Excel-Datei (.xlsx): {e}"))?;
     let (sheet, before) = (cells(&mut book, PLAN)?, cells(&mut book, BEFORE)?);
 
@@ -251,9 +254,11 @@ pub fn load(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Ac
     let width = u32::try_from(traits.len()).map_err(|e| e.to_string())?;
     let mut old = BTreeMap::new();
     for row in 1..=before.keys().next_back().map_or(0, |k| k.0) {
-        let key = (0..width).zip(traits).map(|(c, f)| key_value(before.get(&(row, c)), (row, c), f)).collect::<Result<_, _>>()
+        let key = (0..width).zip(traits).map(|(c, f)| key_value(before.get(&(row, c)), (row, c), f)).collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("das Blatt '{BEFORE}' wurde verändert: {e}"))?;
-        old.insert(Key(key), plan_value(before.get(&(row, width)), (row, width), measure)?);
+        let value = plan_value(before.get(&(row, width)), (row, width), measure)?;
+        let turned = form.as_ref().is_some_and(|f| f.turned(&key));
+        old.insert(Key(key), if turned { value.checked_neg().ok_or("ein Wert ist zu groß".to_string())? } else { value });
     }
 
     // Columns are found by their headings, wherever somebody moved them.
@@ -302,8 +307,10 @@ pub fn load(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Ac
         if let Some(other) = rows.insert(Key(key.clone()), row) {
             return Err(Refused::Wrong(format!("die Zeilen {} und {} haben dieselben Merkmale", other + 1, row + 1)));
         }
+        let turned = form.as_ref().is_some_and(|f| f.turned(&key));
         for (c, v) in &values {
             let new = plan_value(sheet.get(&(row, *c)), (row, *c), measure)?;
+            let new = if turned { new.checked_neg().ok_or("ein Wert ist zu groß".to_string())? } else { new };
             let key = Key(key.iter().chain(v).cloned().collect());
             let old = old.get(&key).copied().unwrap_or(0);
             if new == old {

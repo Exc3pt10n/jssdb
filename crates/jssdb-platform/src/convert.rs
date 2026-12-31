@@ -3,6 +3,7 @@
 
 use crate::access::literal;
 use crate::database::ident;
+use crate::structure::conditions;
 use crate::model::{Convert, Project, Type};
 use jssdb_types::{Meaning, Value};
 
@@ -14,7 +15,12 @@ impl Convert {
     /// The `Merkmale` that decide on the rate of a row.
     pub fn needs<'a>(&'a self, p: &'a Project) -> Vec<&'a str> {
         let Some(rates) = p.rates.get(&self.rates.0) else { return Vec::new() };
-        rates.same(p).into_iter().chain([rates.of.0.as_str()]).chain(self.at.as_ref().map(|a| a.0.as_str())).collect()
+        rates.same(p).into_iter().chain([rates.of.0.as_str()]).chain(self.at.as_ref().filter(|_| rates.since.is_some()).map(|a| a.0.as_str())).collect()
+    }
+
+    /// The same for what is planned, which can have rates of its own.
+    pub fn planned(&self) -> Convert {
+        Convert { rates: self.plan.clone().unwrap_or_else(|| self.rates.clone()), ..self.clone() }
     }
 
     /// The rows of `base`, SQL in parentheses, with the `columns` as they are and `UNIT`. `values`
@@ -39,7 +45,8 @@ impl Convert {
             let at = self.at.as_ref().map_or_else(|| literal(&Value::Int64(day), Type::DATE), |(at, _)| format!("basis.{}", ident(at)));
             on.push(format!("kurse.jssdb_ab <= {at} AND (kurse.jssdb_bis IS NULL OR {at} < kurse.jssdb_bis)"));
         }
-        let table = format!("(SELECT {} FROM {} WHERE {} = {to} AND {factor} IS NOT NULL)", read.join(", "), ident(&rates.table.0), ident(&rates.to.0));
+        let only: String = conditions(p, &rates.only)?.iter().map(|c| format!(" AND {c}")).collect();
+        let table = format!("(SELECT {} FROM {} WHERE {} = {to} AND {factor} IS NOT NULL{only})", read.join(", "), ident(&rates.table.0), ident(&rates.to.0));
         let mut out: Vec<String> = Vec::new();
         for c in columns {
             let column = format!("basis.{0} AS {0}", ident(c));

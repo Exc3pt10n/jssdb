@@ -18,7 +18,9 @@ kennzahl: menge
 versionen: [plan, forecast]
 zeigen: {von: 202601, bis: 202712}   # freiwillig: nur diese Spalten, eine Grenze genügt
 planen: {von: 202701, bis: 202712}   # freiwillig: nur diese lassen sich ändern
+filter: {produktgruppe: [Obst, Gemüse]}   # freiwillig: nur diese Werte gehören zur Planung
 hierarchie: sortiment        # freiwillig: Knoten mit Summen, die man verteilen kann
+# statt hierarchie: struktur: ergebnis, dann plant man in den Zeilen einer Struktur mit `einzeln`
 szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
   optimistisch: plan
 freigabe: vier_augen         # freiwillig: einreichen und freigeben, mit ja auch durch dieselbe Person
@@ -68,3 +70,5 @@ Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vert
 - Frag, bevor du eine Planung umbenennst oder ihre Merkmale änderst: Das betrifft eingegebene Werte.
 - Auf einen Server bringt `jssdb app ausliefern . https://SERVER --nutzer NAME` den letzten Commit. Ohne `--ja` ist das nur eine Vorschau. Mit `--ja` erst, wenn der Nutzer sie gesehen und zugestimmt hat. Das Passwort gibt nur er selbst ein, nie im Chat.
 - Planwerte stehen nur in der Datenbank. Ändere nie etwas im Ordner `datenbank/`.
+
+**Kurse für Geplantes** (freiwillig): In der `umrechnung` eines Berichts nimmt `plankurse: NAME` für Geplantes andere Kurse, `NAME` ist eine Datei in `kurse/`. Stehen mehrere Kursarten in einer Tabelle, wählt `filter: {kurstyp: M}` in dieser Datei eine.
