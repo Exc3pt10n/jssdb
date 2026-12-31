@@ -5,7 +5,7 @@
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
 use jssdb_jqir::{build::*, *};
 use jssdb_storage::{Database, Table};
-use jssdb_types::{DataType, Error, Field, Meaning, Schema, Value};
+use jssdb_types::{DataType, Error, Field, Meaning, Reading, Schema, Value};
 
 struct Rng(u64);
 impl Rng {
@@ -77,6 +77,12 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
         DataType::Float64 if r.chance(20) => to_f64(expr(r, s, DataType::Int64, d)),
         DataType::Int64 if r.chance(10) => date_part(r.pick(DatePart::ALL), expr(r, s, DataType::Int64, d)),
         DataType::Int64 if r.chance(15) => text_fn(TextFn::ByteLength, expr(r, s, DataType::Utf8, d)),
+        // Mostly texts of numbers, so that not every query fails.
+        t if t != DataType::Utf8 && r.chance(6) => {
+            let meaning = if t == DataType::Int64 { r.pick(&[Meaning::Plain, Meaning::Plain, Meaning::Date, Meaning::Decimal(1)]) } else { Meaning::Plain };
+            let of = if r.chance(70) { to_text(meaning, expr(r, s, t, d)) } else { expr(r, s, DataType::Utf8, d) };
+            from_text(Reading { ty: t, meaning, strict: r.chance(50) }, of)
+        }
         DataType::Int64 | DataType::Float64 => {
             let op = if t == DataType::Int64 && !r.chance(15) {
                 r.pick(&[ArithOp::Add, ArithOp::Sub, ArithOp::Mul])
@@ -214,7 +220,7 @@ fn agree(a: &Result<QueryResult, Error>, b: &Result<QueryResult, Error>) -> bool
         (Ok(a), Ok(b)) => a.same_as(b),
         // Which of several failing rows is reported first is unspecified.
         (Err(a), Err(b)) => {
-            let data = |e: &Error| matches!(e, Error::Overflow | Error::DivisionByZero);
+            let data = |e: &Error| matches!(e, Error::Overflow | Error::DivisionByZero | Error::Unreadable(_));
             data(a) && data(b)
         }
         _ => false,
@@ -624,6 +630,30 @@ fn contended_join_builds_keep_every_row() {
             let o = VectorOptions::default().with_batch(64).with_threads(8);
             let got = execute(&v, &db, Backend::Vectorized(o), Limits::default()).unwrap();
             assert_eq!(got.rows, [[Value::Int64(ROWS as i64)]]);
+        }
+    }
+}
+
+/// A few keys far apart, looked up by many rows, get an array with mostly gaps.
+#[test]
+fn few_scattered_keys_match_reference() {
+    let mut r = Rng(3);
+    let mut db = Database::default();
+    for (name, n) in [("t", 90_000), ("u", 40)] {
+        let mut key = || if r.chance(5) { Value::Null } else { Value::Int64(r.below(9_000) as i64 * 1_000_000_007 % 9_001 - 4_000) };
+        let rows: Vec<_> = (0..n).map(|i| vec![key(), Value::Int64(i)]).collect();
+        let fields = vec![Field::new(format!("{name}k"), DataType::Int64, true), Field::new(format!("{name}v"), DataType::Int64, false)];
+        db.insert(name, Table::from_rows(fields, &rows).unwrap());
+    }
+    for kind in JoinKind::ALL.iter().copied() {
+        let p = scan("t", &[0, 1]).join_as(kind, scan("u", &[0, 1]), &[(0, 0)], None);
+        let last = if matches!(kind, JoinKind::Inner | JoinKind::Left) { 3 } else { 1 };
+        let p = p.aggregate(vec![], vec![agg("n", AggFunc::Count, Some(col(last))), agg("s", AggFunc::Sum, Some(col(last))), agg("v", AggFunc::Sum, Some(col(1)))]);
+        let v = validate(p.into_plan(&db), &db).unwrap();
+        let want = execute(&v, &db, Backend::Reference, Limits::default()).unwrap();
+        for threads in [1, 4] {
+            let got = execute(&v, &db, Backend::Vectorized(VectorOptions::default().with_threads(threads)), Limits::default()).unwrap();
+            assert!(want.same_as(&got), "{kind:?}, {threads} threads: {want:?} {got:?}");
         }
     }
 }

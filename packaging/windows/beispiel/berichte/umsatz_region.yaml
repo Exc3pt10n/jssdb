@@ -1,0 +1,7 @@
+bericht: umsatz_region
+titel: Umsatz nach Region und Kunde
+sicht: vertrieb
+zeilen: [region, kunde]
+spalten: jahr
+kennzahlen: [umsatz]
+zwischensummen: ja

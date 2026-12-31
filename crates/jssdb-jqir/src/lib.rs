@@ -12,7 +12,7 @@ pub use text::{parse, print};
 pub use textfn::{Like, MAX_REGEXES, Replace, Slots, TextFn, lower, substring, upper};
 pub use validate::{ValidatedPlan, expr_field, node_schema, node_width, validate};
 
-use jssdb_types::{DataType, Meaning, Schema, Value};
+use jssdb_types::{DataType, Meaning, Reading, Schema, Value};
 
 pub const JQIR_VERSION: u32 = 1;
 /// Hard limits applied to untrusted input before anything is executed.
@@ -157,6 +157,8 @@ pub enum Expr {
     Concat(Box<Expr>, Box<Expr>),
     /// As `jssdb_types::to_text`. Only an i64 has another meaning than `Plain`. Cannot fail.
     ToText(Meaning, Box<Expr>),
+    /// As `Reading::read`. Fails if it is strict.
+    FromText(Reading, Box<Expr>),
 }
 
 macro_rules! named_enum {
@@ -259,6 +261,7 @@ pub mod build {
     pub fn if_else(c: Expr, a: Expr, b: Expr) -> Expr { Expr::If(c.into(), a.into(), b.into()) }
     pub fn concat(a: Expr, b: Expr) -> Expr { Expr::Concat(a.into(), b.into()) }
     pub fn to_text(m: Meaning, a: Expr) -> Expr { Expr::ToText(m, a.into()) }
+    pub fn from_text(r: Reading, a: Expr) -> Expr { Expr::FromText(r, a.into()) }
     pub fn date_part(p: DatePart, a: Expr) -> Expr { Expr::DatePart(p, a.into()) }
     pub fn text_fn(f: TextFn, a: Expr) -> Expr { Expr::Text(f, a.into()) }
     pub fn scan(table: &str, columns: &[usize]) -> Node {

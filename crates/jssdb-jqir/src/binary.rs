@@ -2,7 +2,7 @@
 //! LEB128 (signed ones zigzag-encoded) and strings are length-prefixed.
 
 use crate::*;
-use jssdb_types::{Error, Meaning, Result};
+use jssdb_types::{Error, Meaning, Reading, Result};
 
 const MAGIC: &[u8; 4] = b"JQIR";
 
@@ -196,6 +196,18 @@ impl Writer {
                     Meaning::Date => self.0.push(1),
                     Meaning::Timestamp => self.0.push(2),
                     Meaning::Decimal(scale) => self.0.extend([3, *scale]),
+                }
+                self.expr(a);
+            }
+            Expr::FromText(r, a) => {
+                self.0.extend([28, r.strict.into()]);
+                match (r.ty, r.meaning) {
+                    (DataType::Bool, _) => self.0.push(4),
+                    (DataType::Float64, _) => self.0.push(5),
+                    (_, Meaning::Plain) => self.0.push(0),
+                    (_, Meaning::Date) => self.0.push(1),
+                    (_, Meaning::Timestamp) => self.0.push(2),
+                    (_, Meaning::Decimal(scale)) => self.0.extend([3, scale]),
                 }
                 self.expr(a);
             }
@@ -424,6 +436,19 @@ impl Reader<'_> {
                 _ => return err("unknown meaning"),
             };
             return Ok(Expr::ToText(meaning, self.expr(depth + 1)?.into()));
+        }
+        if tag == 28 {
+            let strict = self.flag()?;
+            let (ty, meaning) = match self.byte()? {
+                0 => (DataType::Int64, Meaning::Plain),
+                1 => (DataType::Int64, Meaning::Date),
+                2 => (DataType::Int64, Meaning::Timestamp),
+                3 => (DataType::Int64, Meaning::Decimal(self.byte()?)),
+                4 => (DataType::Bool, Meaning::Plain),
+                5 => (DataType::Float64, Meaning::Plain),
+                _ => return err("unknown type of a text"),
+            };
+            return Ok(Expr::FromText(Reading { ty, meaning, strict }, self.expr(depth + 1)?.into()));
         }
         let mut sub = || self.expr(depth + 1).map(Box::new);
         if let Some(p) = DATE_PARTS.iter().position(|t| *t == tag) {

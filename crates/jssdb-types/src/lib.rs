@@ -203,6 +203,48 @@ pub fn to_text(meaning: Meaning, v: &Value) -> Value {
     })
 }
 
+/// How a text becomes another type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Reading {
+    /// Any type but text.
+    pub ty: DataType,
+    /// Other than `Plain` only for i64.
+    pub meaning: Meaning,
+    /// A text that is no such value is an error, otherwise NULL.
+    pub strict: bool,
+}
+
+impl Reading {
+    /// The value written in `s`, spaces around it aside. A decimal with too many places is rounded, a half away
+    /// from zero. NULL if `s` is no such value and the reading is not strict.
+    pub fn read(self, s: &str) -> Result<Value> {
+        let t = s.trim_matches(' ');
+        let found = match (self.ty, self.meaning) {
+            (DataType::Bool, _) => match t.to_ascii_lowercase().as_str() {
+                "true" | "t" | "1" => Some(Value::Bool(true)),
+                "false" | "f" | "0" => Some(Value::Bool(false)),
+                _ => None,
+            },
+            // Digits beyond the range must not become infinite, only the word may.
+            (DataType::Float64, _) => {
+                t.parse().ok().filter(|x: &f64| x.is_finite() || !t.contains(|c: char| c.is_ascii_digit())).map(Value::Float64)
+            }
+            (DataType::Int64, Meaning::Decimal(scale)) => decimal::parse_rounded(t, scale).map(Value::Int64),
+            (DataType::Int64, m) => m.parse_int(t).map(Value::Int64),
+            (DataType::Utf8, _) => unreachable!("validated type"),
+        };
+        match found {
+            Some(v) => Ok(v),
+            None if self.strict => {
+                let short: String = s.chars().take(40).collect();
+                let more = if short.len() < s.len() { "..." } else { "" };
+                Err(Error::Unreadable(format!("'{short}{more}' is no {}", self.meaning.type_name(self.ty))))
+            }
+            None => Ok(Value::Null),
+        }
+    }
+}
+
 /// The shortest digits that read back as `x`, with exponents as in `1e+20` and `1e-05`.
 pub fn f64_text(x: f64) -> String {
     let s = match canonical_f64(x) {
@@ -285,6 +327,8 @@ pub enum Error {
     /// Data-dependent errors, which are part of query semantics.
     Overflow,
     DivisionByZero,
+    /// A text that is not the number or date it was to be read as.
+    Unreadable(String),
     /// A configured resource limit was hit.
     ResourceLimit(String),
     /// The caller stopped the query.
@@ -301,6 +345,7 @@ impl fmt::Display for Error {
             Error::Storage(m) => write!(f, "storage error: {m}"),
             Error::Overflow => f.write_str("integer overflow"),
             Error::DivisionByZero => f.write_str("integer division by zero"),
+            Error::Unreadable(m) => f.write_str(m),
             Error::ResourceLimit(m) => write!(f, "resource limit exceeded: {m}"),
             Error::Cancelled => f.write_str("the query was cancelled"),
             Error::DeadlineExceeded => f.write_str("the query exceeded its time limit"),

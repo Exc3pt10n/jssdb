@@ -1,0 +1,7 @@
+tabelle: artikel
+art: bestand
+schluessel: [artikel_nr]
+felder: [artikelname, warengruppe]
+kennzahlen:
+  einkaufspreis: {typ: "dezimal(15,2)", aktualisieren: ueberschreiben, einheit: "€"}
+aus: umrechnungen/artikel.sql

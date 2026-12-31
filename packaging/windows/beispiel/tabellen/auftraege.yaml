@@ -1,0 +1,9 @@
+tabelle: auftraege
+art: bestand
+schluessel: [auftrag, position]
+felder: [monat, kunde, artikel_nr]
+kennzahlen:
+  menge: {typ: ganzzahl, einheit: "Stück", bezeichnung: "Menge"}
+  umsatz: {typ: "dezimal(15,2)", einheit: "€", bezeichnung: "Umsatz"}
+  einsatz: {typ: "dezimal(15,2)", einheit: "€", bezeichnung: "Wareneinsatz"}
+aus: umrechnungen/auftraege.sql

@@ -50,6 +50,7 @@ impl From<Failure> for Problem {
             "limit" => "54000",
             "timeout" | "cancelled" => "57014",
             "shutdown" => "57P01",
+            "execution" if f.message.contains("' is no ") => "22P02",
             "execution" if f.message.contains("division by zero") => "22012",
             "execution" if f.message.contains("overflow") => "22003",
             "execution" if f.message.contains("resource limit") => "53200",

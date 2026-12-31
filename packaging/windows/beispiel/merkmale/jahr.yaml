@@ -1,0 +1,3 @@
+merkmal: jahr
+zeit: {aus: monat, teil: jahr}
+bezeichnung: "Jahr"
