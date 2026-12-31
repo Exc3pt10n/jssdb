@@ -16,6 +16,8 @@ Ein Projekt ist ein Ordner mit Textdateien. JSSDB prüft sie, lädt damit Daten 
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
 6. `jssdb app bericht . NAME` zeigt einen Bericht. Vergleiche eine Summe mit der Quelle.
 
+Gibt es die Werkzeuge `modell` und `datei` des MCP-Servers `jssdb`, zeigen sie das Modell auf einen Blick, auch wenn es Fehler hat. `bericht`, `tabellen` und `abfrage` gibt es nur, wenn der Nutzer Daten freigegeben hat. Trag `--rollen` nie selbst in `.mcp.json` ein, denn damit gingen echte Daten an das Sprachmodell.
+
 Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app starten`. Dann lädt der Nutzer mit "Modell und Daten laden" auf der Seite.
 
 Ändere nie etwas im Ordner `datenbank/`. Erfinde keine Schlüssel in den YAML-Dateien, es gibt nur die hier gezeigten.

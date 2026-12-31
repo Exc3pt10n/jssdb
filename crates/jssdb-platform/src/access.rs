@@ -12,6 +12,15 @@ use jssdb_types::{DataType, Meaning, Value};
 /// The role that may do everything. It exists in every project.
 pub const EVERYTHING: &str = "alles";
 
+impl Project {
+    /// Fails if one of the roles does not exist.
+    pub fn known_roles(&self, roles: &[String]) -> Result<(), String> {
+        let Some(r) = roles.iter().find(|r| *r != EVERYTHING && !self.roles.contains_key(*r)) else { return Ok(()) };
+        let known: Vec<_> = self.roles.keys().map(String::as_str).chain([EVERYTHING]).collect();
+        Err(format!("die Rolle '{r}' gibt es nicht. Vorhanden sind: {}", known.join(", ")))
+    }
+}
+
 /// The rows somebody may see: those that meet all conditions of at least one role.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reach {

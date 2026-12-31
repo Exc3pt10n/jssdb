@@ -9,6 +9,7 @@ State: on one computer, from CSV, Excel and Parquet files to reports and plannin
 ```
 jssdb app vorschlag  verkauf Absatz.csv     (or Excel, Parquet) propose a model and create the project folder
 jssdb app anleitung  verkauf                write or renew the guide for AI assistants
+jssdb app mcp        verkauf                read access for AI assistants, which start it themselves
 jssdb app pruefen    verkauf                check all files, without data
 jssdb app vorschau   verkauf                show what a run would change
 jssdb app ausfuehren verkauf                load new deliveries, compute the tables
@@ -377,6 +378,25 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 - **Undo in AICA takes back the model, not the data.** The database is left out, so entries of others stay. The next run computes what the older model needs. A file in `daten` is taken back too if Git does not ignore that folder.
 - **AICA can read and change every file in the project,** also in `zugang` and `datenbank`; only the guide tells it not to. Do not work on a project with real users in it: develop in one project and [ship](#shipping-to-a-server) to the other.
 - **Tried** with AICA 0.59.0 on Linux and fixed instructions in place of a language model: the guide is found, approved and loaded, and all commands run. How well a certain model follows the guide is not known yet.
+
+### Read access (MCP)
+
+`jssdb app mcp` lets an assistant look at a project through the [Model Context Protocol](https://modelcontextprotocol.io), over standard input and output. It works with AICA and other programs that start such servers. How much it gives out is up to who sets it up:
+
+| Started with | Tools |
+|---|---|
+| nothing | `modell`: overview of all parts and the mistakes in them. `datei`: the text of one model file |
+| `--rollen vertrieb` | also `bericht`, with the reports and rows that the [role](#users-and-roles) allows |
+| `--rollen alles` | also `tabellen` and `abfrage`: one `SELECT` on any table, for at most 45 seconds |
+
+**Setting it up in AICA:** `vorschlag` and `anleitung` write a `.mcp.json` for the first line of the table, unless there is one. AICA shows it under Einstellungen → Erweiterungen → MCP-Server, and it counts once you accept it there. For data, enter a server there yourself with the command `jssdb` and the arguments `app mcp C:\Projekte\verkauf --rollen vertrieb`. The path must be complete, because AICA starts such programs in a folder of its own. AICA asks before every call unless you allow a tool for good.
+
+- **Whatever a tool returns goes to the language model.** If that runs in the cloud, so does the data. Without `--rollen` the database is not even opened; but model files can contain values too, such as the `werte` of a role or a constant in a query.
+- **Never given out:** `zugang/`, deliveries in `daten/`, files that do not belong to the model, the names of users in the tables of the platform, and drafts. Names of people in your own data are data like any other.
+- **It cannot write.** Only `SELECT` is understood, and the files of the database are opened for reading.
+- **It does not lock an assistant in.** One that may also read files or run commands gets everything with those, `jssdb sql` for example. The roles count for assistants that have only this access.
+- **Not while the platform runs.** `starten` keeps the database to itself, so then only `modell` and `datei` answer. The other way round, a command can fail with "the database is open elsewhere" in the moment in which a tool reads the tables.
+- **Every call reads the whole database.** Answers end after 18,000 characters, with a note.
 
 ## Shipping to a server
 
