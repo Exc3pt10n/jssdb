@@ -18,7 +18,7 @@ Die Befehle gibst du in einem Terminal ein, und zwar in dem Ordner, in dem `JSSD
 
 ## Installieren
 
-Einen öffentlichen Download gibt es noch nicht. Für Windows lässt sich ein [Installer](../windows-installer.md) bauen, der keine Administratorrechte braucht. Das Programm darin lief auf einem echten Windows-PC: prüfen, laden, Bericht zeigen. Die Installation selbst ist bisher nur in Wine erprobt, einer Nachbildung von Windows unter Linux. Für Linux [baust du das Programm](../../README.md#build-and-run) selbst. Danach muss `jssdb version` in einem neuen Terminal die Version nennen.
+Einen öffentlichen Download gibt es noch nicht. Für Windows lässt sich ein [Installer](../windows-installer.md) bauen, der keine Administratorrechte braucht. Er ist auf einem Windows-PC erprobt: installieren, dann das Beispiel mit AICA laden und als Bericht zeigen. Für Linux [baust du das Programm](../../README.md#build-and-run) selbst. Danach muss `jssdb version` in einem neuen Terminal die Version nennen.
 
 ## Wörter
 
