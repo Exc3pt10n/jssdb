@@ -191,7 +191,7 @@ FROM absatz_roh GROUP BY 1, 2
 SELECT produkt, produktname, produktgruppe FROM produkte_roh
 ```
 
-`COALESCE` und `NULLIF` gibt es nicht. Nimm `CASE WHEN x IS NULL THEN 0 ELSE x END`.
+`COALESCE(x, 0)` ersetzt leere Werte, `a || '-' || b` verbindet Texte, Zahlen und Daten zu einem Text.
 
 Text wird auch mit `CAST` nicht zur Zahl oder zum Datum. Gib der Spalte in den Rohdaten den richtigen Typ. Monate wie `01.2027` sind dort `typ: datum` mit `datumsformat: MM.JJJJ`, `EXTRACT` wie oben macht daraus 202701.
 
