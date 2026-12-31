@@ -548,6 +548,9 @@ impl Checker<'_> {
             for (n, line) in r.drawn.iter().filter(|d| !r.measures.iter().any(|m| m.0 == d.0) && !r.computed.iter().any(|c| c.name == d.0)) {
                 self.problem(&file, *line, format!("'{n}' steht weder in 'kennzahlen' noch in 'berechnet' und kann nicht ins Diagramm"));
             }
+            if let (Some(sort), Err(m)) = (&r.sort, crate::report::sortable(p, r)) {
+                self.problem(&file, sort.line, m);
+            }
             for (i, (t, line)) in r.more.iter().enumerate() {
                 if r.rows.iter().chain(&r.column).chain(&r.more[..i]).any(|(n, _)| n == t) {
                     self.problem(&file, *line, format!("'{t}' steht schon im Bericht und gehört nicht noch einmal in 'aufriss'"));
@@ -590,6 +593,12 @@ impl Checker<'_> {
                     self.problem(&file, t.report.1, format!("den Bericht '{}' gibt es nicht{hint}", t.report.0));
                     continue;
                 };
+                // A tile that a filter does not reach would show other numbers than its neighbours.
+                for (f, line) in &o.filters {
+                    if !r.rows.iter().chain(&r.column).chain(&r.more).any(|(n, _)| p.base(n) == f) {
+                        self.problem(&file, *line, format!("nach '{f}' lässt sich der Bericht '{}' nicht filtern. Es muss dort in 'zeilen', 'spalten' oder 'aufriss' stehen", t.report.0));
+                    }
+                }
                 if t.show == Show::Total && let Some(m) = r.computed.iter().find_map(|c| running(p, &r.total(), c).err()) {
                     self.problem(&file, t.report.1, m);
                 }

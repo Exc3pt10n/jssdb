@@ -1513,7 +1513,8 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let f = with_roles();
     f.write("p/funktionen/anheben.yaml", RAISE);
     f.write("p/funktionen/anheben.sql", "SELECT produkt, monat, menge + :prozent AS menge FROM ist");
-    f.write("p/uebersichten/alle.yaml", "uebersicht: alle\ntitel: Alles\nkacheln: [{bericht: summe, als: zahl, breite: ganz}, geheim, summe]\n");
+    f.write("p/uebersichten/alle.yaml", "uebersicht: alle\ntitel: Alles\nfilter: [monat]\nkacheln: [{bericht: summe, als: zahl, breite: ganz}, geheim, summe]\n");
+    f.change("p/berichte/geheim.yaml", "zeilen", "aufriss: [monat]\nzeilen");
     f.write("p/uebersichten/chef.yaml", "uebersicht: chef\nkacheln: [geheim]\n");
     f.change("p/berichte/summe.yaml", "sicht", "diagramm: linien\nsicht");
     f.ok(&["ausfuehren", "@p"]);
@@ -1565,11 +1566,19 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
     let app = ask("GET", "/api/app", &a, "").1;
     assert!(app.contains("\"nutzer\":\"anna\",\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
-    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true],["summe","linien",false]]]]"#), "{app}");
-    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false],["summe","linien",false]]],["chef","chef",[["geheim","tabelle",false]]]]"#));
+    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true],["summe","linien",false]],[["monat","monat","bereich"]]]]"#), "{app}");
+    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false],["summe","linien",false]],[["monat","monat","bereich"]]],["chef","chef",[["geheim","tabelle",false]],[]]]"#));
     // The sum of everything has only the rows that somebody may see.
     let total = |cookie: &str| ask("GET", "/api/gesamt?name=summe", cookie, "").1;
     assert!(total(&a).ends_with(r#""summen":[["menge","10.111"]]}"#) && total(&c).ends_with(r#""summen":[["menge","11.111"]]}"#), "{}", total(&a));
+    let filtered = ask("GET", "/api/gesamt?name=summe&filter=monat&von=2", &c, "").1;
+    assert!(filtered.ends_with(r#""filter":["monat: von 2"],"summen":[["menge","1.000"]]}"#), "{filtered}");
+    assert_eq!(ask("GET", "/api/gesamt?name=summe&filter=produkt&wert=A", &c, "").0, "400");
+    let ranked = ask("GET", "/api/bericht?name=summe&sortiert=menge&richtung=absteigend&hoechstens=1", &c, "").1;
+    assert!(ranked.contains(r#""sortierung":["menge","absteigend",1]"#), "{ranked}");
+    for wrong in ["richtung=absteigend", "sortiert=menge&richtung=quer", "sortiert=menge&hoechstens=0", "sortiert=produkt"] {
+        assert_eq!(ask("GET", &format!("/api/bericht?name=summe&{wrong}"), &c, "").0, "400", "{wrong}");
+    }
     assert_eq!(ask("GET", "/api/gesamt?name=geheim", &a, "").0, "403");
     assert!(ask("GET", "/api/bericht?name=summe", &a, "").1.contains("10.111"));
     assert!(ask("GET", "/api/bericht?name=summe", &c, "").1.contains("1.000"));
@@ -2164,7 +2173,7 @@ fn readers_lay_out_and_filter_a_report() {
     let rows = |rows: &[&str]| Some(rows.iter().map(|r| r.to_string()).collect::<Vec<_>>());
     let show = |rows, column: Option<Option<&str>>, filters: &[(&str, Limit)], reach: &Reach| {
         let filters = filters.iter().map(|(n, l)| (n.to_string(), l.clone())).collect();
-        chosen_report(&f, &Choice { rows, column: column.map(|c| c.map(String::from)), filters }, reach)
+        chosen_report(&f, &Choice { rows, column: column.map(|c| c.map(String::from)), filters, sort: None }, reach)
     };
     let all = Reach::All;
     assert_eq!(show(None, None, &[], &all).unwrap(), "monat menge/1 10.111/2 1.000");
@@ -2325,6 +2334,7 @@ fn charts_and_overviews_are_checked() {
         ("kacheln: [sume]", "uebersichten/u.yaml:2: den Bericht 'sume' gibt es nicht, meinst du 'summe'?"),
         ("kacheln: [{bericht: summe, als: bild}]", "'als' kann nicht 'bild' sein"),
         ("kacheln: [{als: zahl}]", "'bericht' fehlt"),
+        ("kacheln: [summe]\nfilter: [monat, region]", "u.yaml:3: nach 'region' lässt sich der Bericht 'summe' nicht filtern"),
     ] {
         f.write("p/uebersichten/u.yaml", format!("uebersicht: u\n{tiles}\n"));
         let e = f.app(&["pruefen", "@p"]).unwrap_err();
@@ -2616,6 +2626,47 @@ fn comments_are_seen_by_those_who_see_the_value() {
     assert_eq!(seen(&all, &store), [r#"["A","1"]"Neu" & <b>"#, r#"["B","1"]geheim"#]);
     assert_eq!(seen(&some, &store), [r#"["A","1"]"Neu" & <b>"#]);
     assert!(comments_in("plan", "forecast", &all, store.database()).is_empty());
+}
+
+#[test]
+fn reports_are_sorted_and_cut_to_the_largest() {
+    let f = with_roles();
+    f.change("p/berichte/summe.yaml", "zeilen: [monat]", "zeilen: [produkt]\naufriss: [region, monat, gruppe]\nberechnet: {halb: {formel: 100 / menge}, lauf: {kumuliert: menge}}");
+    f.ok(&["ausfuehren", "@p"]);
+    let sort = |by: &str, descending, most| Some(Some(jssdb_platform::Sort { by: by.into(), descending, most, line: 0 }));
+    let show = |rows: &[&str], column: Option<&str>, sort| {
+        let rows = Some(rows.iter().map(|r| r.to_string()).collect());
+        chosen_report(&f, &Choice { rows, column: Some(column.map(String::from)), sort, ..Choice::default() }, &Reach::All)
+    };
+    let head = "produkt menge halb lauf";
+    assert_eq!(show(&["produkt"], None, sort("menge", true, None)).unwrap(), format!("{head}/C 10.000 0,01 10.000/B 1.100 0,09 11.100/A 11 9,09 11.111"));
+    // By a computed figure, and what is left out is computed for itself.
+    assert_eq!(show(&["produkt"], None, sort("halb", true, Some(1))).unwrap(), format!("{head}/A 11 9,09 11/Übrige (2) 11.100 0,01 11.111"));
+    assert_eq!(show(&["produkt"], None, sort("menge", false, Some(3))).unwrap(), format!("{head}/A 11 9,09 11/B 1.100 0,09 1.111/C 10.000 0,01 11.111"));
+    // Groups by their own sums, then the lines within them.
+    let head = "region produkt menge halb lauf";
+    assert_eq!(show(&["region", "produkt"], None, sort("menge", true, None)).unwrap(),
+        format!("{head}/Nord C 10.000 0,01 10.000/Nord B 100 1,00 10.100/Nord A 1 100,00 10.101/West B 1.000 0,10 1.000/West A 10 10,00 1.010"));
+    assert_eq!(show(&["region", "produkt"], None, sort("menge", false, Some(1))).unwrap(),
+        format!("{head}/West A 10 10,00 10/West B 1.000 0,10 1.010/Übrige (1) Summe 10.101 0,01 10.101"));
+    // With columns the sum over them counts: A has 1 and 10, B 100 and 1.000.
+    let lines = show(&["produkt"], Some("monat"), sort("menge", true, Some(1))).unwrap();
+    assert!(lines.contains("/C 10.000 0,01 10.000 10.000/Übrige (2) 111 0,90 111 1.000 0,10 1.111"), "{lines}");
+    // The sum of everything holds what is left out, too.
+    f.change("p/berichte/summe.yaml", "kennzahlen", "zwischensummen: ja\nsortierung: {nach: menge, hoechstens: 1}\nkennzahlen");
+    let lines = show(&["region", "produkt"], None, None).unwrap();
+    assert!(lines.ends_with("/Nord Summe 10.101 0,01 10.101/Übrige (1) Summe 1.010 0,10 1.010/Summe 11.111 0,01 11.111"), "{lines}");
+    // A missing figure is neither large nor small.
+    assert!(show(&["gruppe"], None, sort("menge", true, Some(1))).unwrap().contains("/(leer) 10.000 "));
+    for (by, message) in [("lauf", "laufende Summe"), ("umsatz", "nur nach: menge, halb")] {
+        assert!(show(&["produkt"], None, sort(by, true, None)).unwrap_err().contains(message), "{message}");
+    }
+    for (from, to, message) in [("hoechstens: 1", "hoechstens: 0", "ganze Zahl von 1 bis 1000"), ("nach: menge", "nach: mange", "nur nach: menge, halb")] {
+        f.change("p/berichte/summe.yaml", from, to);
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{e}");
+        f.change("p/berichte/summe.yaml", to, from);
+    }
 }
 
 #[test]
