@@ -269,6 +269,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             // Opening a database would create it.
             let db = if dir.is_dir() { open(&dir)?.database().clone() } else { Database::default() };
             show(&compute(&p, &db, load)?, out)?;
+            if let Some(text) = since_last_run(&p).filter(|t| !t.is_empty()) {
+                say(out, &format!("\n{text}"))?;
+            }
             say(out, "Das ist nur eine Vorschau, es wurde nichts geändert.")
         }
         ["ausfuehren", project] => {
@@ -640,6 +643,16 @@ fn unknown_beside(project: &Path, csv: &Path) -> Result<Vec<PathBuf>, String> {
     }).collect();
     left.sort();
     Ok(left)
+}
+
+/// What is different from the model of the last run. `None` if that is not known.
+fn since_last_run(p: &Project) -> Option<String> {
+    let old = protocol::last_model(&p.root)?;
+    // Beside the secrets, because other users of the computer cannot read there.
+    let dir = p.root.join("zugang").join(format!("vergleich-{}", std::process::id()));
+    let before = crate::ship::write_new(&dir, &old).ok().and_then(|()| Project::read(&dir).ok());
+    let _ = fs::remove_dir_all(&dir);
+    Some(crate::impact::report((&before?.0, &old), (p, &model_files(&p.root))))
 }
 
 /// Write the files of a proposal and `more`, unless one of them exists.

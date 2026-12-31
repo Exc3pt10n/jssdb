@@ -47,6 +47,11 @@ pub fn model_files(root: &Path) -> Files {
     files(root).unwrap_or_else(|e| Files::from([("(nicht lesbar)".to_string(), e)]))
 }
 
+/// The files of the model of the last run, if one was written down.
+pub fn last_model(root: &Path) -> Option<Files> {
+    serde_json::from_str(&std::fs::read_to_string(root.join("zugang").join(MODEL)).ok()?).ok()
+}
+
 /// Write down how the model that is in force from now on differs from the one before, if it does.
 pub fn model(root: &Path, new: &Files, user: &str, reason: &str) -> Result<(), String> {
     let dir = root.join("zugang");

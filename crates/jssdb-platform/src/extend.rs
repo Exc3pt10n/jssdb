@@ -112,13 +112,34 @@ pub fn select(sql: &str, columns: &[String]) -> Option<String> {
     Some(format!("{},\n  {}{}", &sql[..from], columns.join(",\n  "), &sql[from..]))
 }
 
-/// How a query that is a single `SELECT` computes each column, written the same way whatever the
-/// spaces, capitals and names of tables are. A sum counts as what it adds up.
-pub fn recipes(sql: &str) -> Option<Vec<String>> {
-    let all: Vec<(String, i32)> = pieces(sql).into_iter().map(|(at, depth)| {
-        let word = &sql[at];
-        (if word.starts_with('\'') { word.to_string() } else { word.trim_matches('"').to_lowercase() }, depth)
-    }).collect();
+/// The words of a query as they count, whatever its spaces and capitals are.
+fn words(sql: &str) -> Vec<(String, i32)> {
+    let word = |w: &str| if w.starts_with('\'') { w.to_string() } else { w.trim_matches('"').to_lowercase() };
+    pieces(sql).into_iter().map(|(at, depth)| (word(&sql[at]), depth)).collect()
+}
+
+/// Everything from the first `FROM` on: which rows a query yields.
+pub fn rest(sql: &str) -> Vec<String> {
+    words(sql).into_iter().skip_while(|(w, d)| *d != 0 || w != "from").map(|w| w.0).filter(|w| w != ";").collect()
+}
+
+/// Whether [`join`] made the second query from the first. Then its columns stay as they were.
+pub fn joins_to(old: &str, new: &str) -> bool {
+    let all = |s: &str| words(s).into_iter().map(|w| w.0).filter(|w| w != ";").collect::<Vec<_>>();
+    let (old, new) = (all(old), all(new));
+    let start = ["from", "("].map(String::from);
+    let Some(at) = new.windows(2).position(|w| w == start) else { return false };
+    let Some(end) = new[at + 2..].strip_prefix(&old[..]) else { return false };
+    let [close, as_, bisher, left, join, table, as2, neu, on, a, d1, k1, eq, b, d2, k2] = end else { return false };
+    let own = |c: &[String]| matches!(c, [t, dot, _] if dot == "." && (t == "bisher" || t == "neu"));
+    [close, as_, bisher, left, join, as2, neu, on, a, d1, eq, b, d2] == [")", "as", "bisher", "left", "join", "as", "neu", "on", "neu", ".", "=", "bisher", "."]
+        && k1 == k2 && !table.is_empty() && new[1..at].split(|w| w == ",").all(own)
+}
+
+/// How a query that is a single `SELECT` computes each column: its name, and the way written the same
+/// whatever the spaces, capitals and names of tables are. A sum counts as what it adds up.
+pub fn recipes(sql: &str) -> Option<Vec<(String, String)>> {
+    let all = words(sql);
     let top = |w: &str| all.iter().filter(|(t, d)| *d == 0 && t == w).count();
     if top("select") != 1 || all[0].0 != "select" || top("union") + top("intersect") + top("except") > 0 {
         return None;
@@ -139,7 +160,8 @@ pub fn recipes(sql: &str) -> Option<Vec<String>> {
         if words.len() > 3 && words[..2] == ["sum", "("] && item[..named].iter().skip(1).rposition(|(_, d)| *d == 0).is_some_and(|i| i + 2 == named) && item[1..named - 1].iter().all(|(_, d)| *d > 0) {
             words = words[2..words.len() - 1].to_vec();
         }
-        out.push(words.join(" ").replace(" . ", "."));
+        let name = item.last().filter(|_| named < item.len() || words.len() == 1).map_or(String::new(), |w| w.0.clone());
+        out.push((name, words.join(" ").replace(" . ", ".")));
     }
     Some(out)
 }
@@ -200,8 +222,18 @@ mod tests {
     }
 
     #[test]
+    fn a_joined_query_is_known_again() {
+        let old = "SELECT kunde, name FROM k_roh WHERE a = 1;\n";
+        let new = join(old, &["kunde".into(), "name".into()], "kunde", "mehr", &["ort".into()]);
+        assert!(joins_to(old, &new));
+        assert!(!joins_to("SELECT kunde, name FROM k_roh", &new));
+        assert!(!joins_to(old, &new.replace("LEFT", "INNER")) && !joins_to(old, &new.replace("neu.\"kunde\"", "neu.\"ort\"")));
+        assert!(!joins_to(old, &new.replace("bisher.\"name\"", "'x'")));
+    }
+
+    #[test]
     fn recipes_do_not_depend_on_how_they_are_written() {
-        let of = |s: &str| recipes(s).unwrap();
+        let of = |s: &str| recipes(s).unwrap().into_iter().map(|r| r.1).collect::<Vec<_>>();
         assert_eq!(of("SELECT b.Betrag AS umsatz, SUM(\"betrag\") AS s, betrag*1.19 -- mit Steuer\n FROM b"), ["betrag", "betrag", "betrag * 1.19"]);
         assert_eq!(of("select sum(a) - sum(b) as x, 'As, From' as t from r"), ["sum ( a ) - sum ( b )", "'As, From'"]);
         assert_eq!(recipes("SELECT a FROM x UNION ALL SELECT a FROM y"), None);

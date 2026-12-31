@@ -436,6 +436,7 @@ impl Web {
         let changes = compute(&project, &db, Load::All)?;
         let mut text = format!("Dateien:\n{}Daten:\n", ship::differences(&old, &new)).into_bytes();
         crate::command::show(&changes, &mut text)?;
+        text.extend(crate::impact::report((&self.app().project, &old), (&project, &new)).into_bytes());
         drop(changes);
         let text = String::from_utf8_lossy(&text).into_owned();
         let print = ship::fingerprint(&old, &new);

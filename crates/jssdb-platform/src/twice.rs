@@ -113,9 +113,7 @@ fn figures(p: &Project, uses: &Uses) -> Vec<Problem> {
         let read: Vec<_> = p.tables.iter().filter(|(n, t)| t.kind != Kind::Raw && uses.tables_of(n).contains(&raw.as_str())).filter_map(|(n, t)| {
             let from: BTreeMap<String, BTreeSet<String>> = origins(&t.sql.1, &db)?.columns.into_iter()
                 .map(|(c, all)| (c, all.into_iter().map(|(t, c)| if t == *raw { c } else { format!("{t}.{c}") }).collect())).collect();
-            let recipes = recipes(&t.sql.1).filter(|r| r.len() == from.len());
-            let names = origins(&t.sql.1, &db)?.columns.into_iter().map(|c| c.0);
-            let how: BTreeMap<String, String> = names.zip(recipes.into_iter().flatten()).collect();
+            let how: BTreeMap<String, String> = recipes(&t.sql.1).into_iter().flatten().collect();
             Some((n, t, from, how))
         }).collect();
         for (a, b) in pairs(read.iter()) {
