@@ -354,11 +354,12 @@ impl Database {
     /// those that were not used for the longest time, until they take less. Says whether it did that. Clones of
     /// the database keep the values, so the memory is free once these are gone.
     pub fn release(&mut self, limit: usize) -> bool {
-        let mut held = self.releasable_bytes();
+        // Asked only once, because queries on clones load further columns meanwhile.
+        let mut all: Vec<_> = self.releasable().map(|(n, i, used, bytes)| (used, n.to_string(), i, bytes)).collect();
+        let mut held: usize = all.iter().map(|(.., bytes)| bytes).sum();
         if held <= limit {
             return false;
         }
-        let mut all: Vec<_> = self.releasable().map(|(n, i, used, bytes)| (used, n.to_string(), i, bytes)).collect();
         all.sort_unstable();
         for (_, table, i, bytes) in all {
             if held <= limit {

@@ -22,9 +22,11 @@ jssdb app starten    verkauf                reports and planning in the browser,
 
 It also looks for columns that mean the same under another name, such as `Kunde` in the orders and `Kunden-Nr` in the file of the customers, by comparing the values with those in the files of the project. If at least three values and nine tenths of the smaller set are equal and the names are similar, the column gets the name of the `Merkmal`, and `vorschlag` says so. If only the values or only the names speak for it, or two columns match the same `Merkmal`, it asks and says what to change. Not compared are `Kennzahlen`, dates, tables from databases (there only similar names lead to a question) and files with more than 100 MB altogether.
 
-An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1.
+Months in text, such as `02.2027` or `2027-02`, become numbers like 202702 under the name `monat`, as those side by side do. At the end `vorschlag` names up to ten other files with data in the same folder that no table reads yet.
 
-`vorschlag` also writes a guide for assistants to `.agents/skills/jssdb-modell/SKILL.md`: the steps, the format with examples, and what to ask before doing. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds it by itself and asks once whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces it with the one of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
+An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1. A line that begins with `Hinweis:` is no error: the model works, but a chart in it would be hard to read, or a name may mean something else than you think.
+
+`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
 
 ## Files
 
@@ -65,7 +67,7 @@ art: rohdaten
 datei: daten/absatz.csv
 trennzeichen: ";"            # default ","
 dezimalzeichen: ","          # default "."
-datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT; also TT/MM/JJJJ, MM/TT/JJJJ
+datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT; also TT/MM/JJJJ, MM/TT/JJJJ; months only: MM.JJJJ, MM/JJJJ, JJJJ-MM (their first day)
 zeichensatz: windows-1252    # default utf-8
 falsche_zeilen: aussortieren # default abbrechen
 felder:
@@ -293,6 +295,8 @@ diagramm: linien             # in a report; also saeulen or balken
 diagramm: {art: linien, kennzahlen: [umsatz]}   # or only some of kennzahlen and berechnet
 ```
 
+For the course of something over time put it in `zeilen`, for a comparison the `Merkmal`, both without `spalten`. `pruefen` advises against `balken` in a report with `spalten`, and `jssdb app bericht` says when a chart would leave out series. It also prints the sums of everything, to be compared with the source.
+
 The chart stands above the table, and readers can choose another one or none. Lines and columns run along the `Merkmal` in `spalten`, with a series for each row. Without one, and always with `balken`, they run along the rows.
 
 - Each `Kennzahl` has a plot of its own, because amounts and prices do not share an axis. Plan values stand beside what they plan, on the same scale.
@@ -305,7 +309,7 @@ uebersicht: vertrieb
 titel: Vertrieb              # optional
 filter: [monat]              # optional: Merkmale by which readers filter all tiles at once
 kacheln:                     # one tile per report, in this order
-  - {bericht: absatz_bericht, als: zahl, breite: ganz}   # only the sums of everything
+  - {bericht: absatz_bericht, als: zahl, breite: ganz, titel: Gesamt}   # only the sums of everything, under a title of its own
   - absatz_bericht           # its chart, or its table if it has none
   - {bericht: absatz_bericht, als: balken}               # or tabelle, linien, saeulen
 ```
@@ -537,13 +541,13 @@ Everything said above about copies, `neu_ab`, passwords and backups holds here t
 
 **All or nothing.** Everything is computed first and then stored in one step. After an error or a crash all tables are as they were.
 
-**Only what is new.** The table `plattform_stand` remembers from which definition, deliveries and versions of other tables each table was computed. If only new deliveries have come, a table takes in just those. If its query, its columns or another table it reads have changed, it is computed anew from all deliveries. If nothing has changed, it is left alone. `--neu` computes everything anew; use it after changing tables of the platform with other tools. `vorschau` says for each table which case applies.
+**Only what is new.** The table `plattform_stand` remembers from which definition, deliveries and versions of other tables each table was computed. If only new deliveries have come, a table takes in just those. If its query or its columns have changed, it is computed anew from all deliveries. A table that reads only other tables [follows their changes](#following-changes). If nothing has changed, it is left alone. `--neu` computes everything anew; use it after changing tables of the platform with other tools. `vorschau` says for each table which case applies.
 
 If the description of a file changes, such as its decimal separator, the delivery that the file still holds is read again.
 
 A new column can be added to `rohdaten` later; old deliveries have no value there, unless the file still is the current one. Removing or changing a column is refused while old deliveries exist only in the database.
 
-**The log.** The table `plattform_laeufe` gets a row for every run: `beginn` and `ende` (UTC), `anlass` (`Befehl`, `Seite` or `Zeitplan`), `nutzer`, `ergebnis` (`in Ordnung`, `mit Hinweisen` or `Fehler`) and `meldung`. The row of a successful run is stored together with its data. A run that was killed leaves no row.
+**The log.** The table `plattform_laeufe` gets a row for every run: `beginn` and `ende` (UTC), `anlass` (`Befehl`, `Seite`, `Zeitplan` or `Neue Zeilen`), `nutzer`, `ergebnis` (`in Ordnung`, `mit Hinweisen` or `Fehler`) and `meldung`. The row of a successful run is stored together with its data. A run that was killed leaves no row.
 
 ### Schedule
 
@@ -552,15 +556,41 @@ A new column can be added to `rohdaten` later; old deliveries have no value ther
 ```yaml
 taeglich: ["06:30", "18:00"]   # clock of this computer
 alle_minuten: 15               # counted from the beginning of the last run
+alle_sekunden: 10              # only new rows from databases, 5 to 3600
 ```
 
-One of the two is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
+One of them is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
+
+**New rows within seconds.** `alle_sekunden` asks only the databases of tables with [`neu_ab`](#databases-as-sources), and only for new rows, then computes what follows from them. So it needs at least one such table. Everything else waits for the next whole run: files, copies of tables without `neu_ab`, and changes of the model. Give the project a whole run too, for example `taeglich`. The seconds count from the end of one look to the beginning of the next, so a slow source is not asked without a pause. The database needs an index on the column in `neu_ab`; otherwise it reads the whole table each time.
+
+In the log these runs have the `anlass` `Neue Zeilen`. If nothing is new, no row is written, and runs one after the other that say the same share one, with the `beginn` of the first and the `ende` of the last. If the source cannot be reached, the page says since when, and the platform goes on asking.
+
+Measured in the cloud (4 cores, 2026-12-31): 100 new rows from PostgreSQL into 3 million, with three tables computed from them, took 0.1 seconds from the question to the stored result.
 
 People can enter plans during a run. They wait only while its results are stored.
+
+### Following changes
+
+A table that reads no `rohdaten`, only other computed tables, is not computed as a whole when some of their rows have changed. A run looks for columns that the query takes from the changed tables and passes on as they are, such as `kunde` and `monat` in
+
+```sql
+SELECT kunde, monat, SUM(betrag) AS betrag FROM einzeln GROUP BY kunde, monat
+```
+
+All rows of the result for one customer and month depend only on the rows of `einzeln` for the same ones. So the run computes just the combinations that occur in changed rows, and replaces them. The result is the same as that of computing everything; the tests compare both for joins, unions, window functions and subqueries. `vorschau` and `ausfuehren` say `100 Zeilen neu berechnet, 3 davon anders`. Rows that come out as before are left alone, and so are tables that read only those.
+
+Everything is computed as before if
+
+- no column is passed on, as in the sum of everything, a share of a total, `LIMIT`, or a grouping only by something computed. For a `bestand` it must be a column of the `schluessel`;
+- a `kommazahl` is added up, because the last digits depend on the order. Use a decimal type for amounts;
+- a table that is read was itself computed as a whole, or more than half of the rows would be needed anyway;
+- the table reads `rohdaten` as well as another table that has changed.
 
 ## Reports and planning in the browser
 
 `starten` serves a page on `http://127.0.0.1:4080` (`--port` changes that). It is not reachable from other computers unless you [open it to them](#for-other-computers). Until there are [users](#users-and-roles), every program and user of this computer can read and plan. Pages from elsewhere cannot, because the server checks where a request comes from.
+
+**Pages follow what changes.** An open page asks every three seconds whether anything that it shows has changed: by a run, by an entry of somebody else, or in the model. Only then it gets the new values, only for the tiles, the report or the planning concerned. Filters, scroll position, folded lines and whatever somebody is typing stay. If somebody else changes the very value that you are typing, yours is refused with a message, as always. While text is marked in a report, it waits. A page in the background asks again once it is looked at. If the platform does not answer, the page says from when its values are.
 
 A planning form shows the last `Merkmal` of the planning across and the others down. Each cell has the plan in the field and `ist` below. Every entry is saved when the field is left, and the answer brings all sums anew. New products or months are added by name.
 
@@ -667,11 +697,12 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 
 ## Developing with AICA
 
-[AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds the guide in `.agents/skills/jssdb-modell` by itself and asks once whether it may use it, and again whenever `jssdb app anleitung` has changed it. `jssdb` must be in the search path (`PATH`), because AICA calls it like any other command.
+[AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds the two parts of the guide in `.agents/skills` by itself and asks once for each whether it may use it, and again whenever `jssdb app anleitung` has changed it. `jssdb` must be in the search path (`PATH`), because AICA calls it like any other command.
 
 - **Undo in AICA takes back the model, not the data.** The database is left out, so entries of others stay. The next run computes what the older model needs. A file in `daten` is taken back too if Git does not ignore that folder.
-- **AICA can read and change every file in the project,** also in `zugang` and `datenbank`; only the guide tells it not to. Do not work on a project with real users in it: develop in one project and [ship](#shipping-to-a-server) to the other.
-- **Tried** with AICA 0.59.0 on Linux and fixed instructions in place of a language model: the guide is found, approved and loaded, and all commands run. How well a certain model follows the guide is not known yet.
+- **`zugang` and `datenbank` are closed to the model** since AICA 0.60.0, also when its JSSDB plugin is switched off. This is no sandbox: a script that the model writes and starts can still reach both, and a database elsewhere (`--data`) is not recognized. Older versions close neither. So do not work on a project with real users in it: develop in one project and [ship](#shipping-to-a-server) to the other.
+- **The plugin** that comes with 0.60.0 runs `pruefen` after each change and has tools for proposal, preview, run and report. It asks before every run.
+- **Tried** with AICA 0.60.0 on Windows and a local language model (muse-glimmer-1.5 in Ollama): from one sentence that names three files and three figures, it built model, reports and a dashboard, in 3 to 5 minutes including its questions. All sums by month, article, customer and cost centre were those computed apart from JSSDB. These were two sets of made-up files and few runs; other models may do worse. AICA 0.60.0 does not list Excel files in its overview of a project, so once the model said one was missing. `vorschlag` therefore names what else lies in the folder.
 
 ### Read access (MCP)
 
