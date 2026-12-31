@@ -84,6 +84,24 @@ pub struct Trait {
     pub line: usize,
 }
 
+/// A database that `Rohdaten` come from, instead of a file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Origin {
+    pub source: String,
+    /// The file with the query for the source, and the query.
+    pub sql: (String, String),
+    /// Load only rows that are new by this column, one of the `felder`. Otherwise the table is a
+    /// copy of what the query yields.
+    pub since: Option<Since>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Since {
+    pub field: String,
+    /// How far to go back behind the last known value: in numbers, days or minutes.
+    pub overlap: u32,
+}
+
 /// How a new value of a `Bestand` meets the old one with the same key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Update {
@@ -121,6 +139,8 @@ pub struct Table {
     pub format: crate::csv::Format,
     pub file: String,
     pub part: crate::source::Part,
+    /// `Rohdaten` from a database. Then there is no file.
+    pub origin: Option<Origin>,
     /// Columns of the file, or the `Kennzahlen`.
     pub fields: Vec<Field>,
     /// Names of `Merkmale`: the key, or all of them for `Bewegungen`.
@@ -208,6 +228,27 @@ pub struct Planning {
     /// Nodes above the values of one of the `Merkmale`, each with its sum.
     pub hierarchy: Option<(String, usize)>,
     pub line: usize,
+}
+
+/// Something that computes new values for a planning: a query and what the user types for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Function {
+    pub planning: (String, usize),
+    pub label: String,
+    pub inputs: Vec<Input>,
+    /// The file with the query, and the query.
+    pub sql: (String, String),
+    pub line: usize,
+}
+
+/// Stands as `:name` in the query of a function.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Input {
+    pub name: String,
+    pub label: String,
+    pub ty: Type,
+    /// What the field shows before anybody types: the text of the model, and its value.
+    pub default: Option<(String, jssdb_types::Value)>,
 }
 
 /// The reports or plannings of a role.
@@ -298,6 +339,7 @@ pub struct Project {
     pub hierarchies: BTreeMap<String, Hierarchy>,
     pub reports: BTreeMap<String, Report>,
     pub plannings: BTreeMap<String, Planning>,
+    pub functions: BTreeMap<String, Function>,
     pub roles: BTreeMap<String, Role>,
     pub schedule: Option<Schedule>,
 }
@@ -365,6 +407,14 @@ impl Reader<'_> {
 
     fn get(&self, key: &str) -> Option<Node> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, n)| n.clone())
+    }
+
+    /// The keys within a map.
+    fn names(&self, key: &str) -> Vec<String> {
+        match self.get(key).map(|n| n.value) {
+            Some(Value::Map(entries)) => entries.into_iter().map(|(k, _)| k).collect(),
+            _ => Vec::new(),
+        }
     }
 
     fn text(&mut self, key: &str) -> Option<(String, usize)> {
@@ -535,6 +585,39 @@ impl Reader<'_> {
         fields
     }
 
+    /// `eingaben: {prozent: "dezimal(5,2)"}` or with `typ`, `vorgabe` and `bezeichnung`.
+    fn inputs(&mut self) -> Vec<Input> {
+        let Some(node) = self.get("eingaben") else { return Vec::new() };
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, "'eingaben' muss Namen mit Angaben enthalten, etwa prozent: {typ: \"dezimal(5,2)\", vorgabe: 5}");
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (name, node) in entries {
+            let line = node.line;
+            if !is_name(&name) {
+                self.problem(line, name_rule(&name));
+            }
+            let entries = match node.value {
+                Value::Map(m) => m,
+                value => vec![("typ".to_string(), Node { line, value })],
+            };
+            let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+            inner.only(&["typ", "vorgabe", "bezeichnung"]);
+            let label = inner.text("bezeichnung").map_or(name.clone(), |t| t.0);
+            let Some(ty) = inner.ty("typ") else { continue };
+            let default = inner.text("vorgabe").and_then(|(text, line)| {
+                let value = crate::access::value(&text, ty);
+                if value.is_none() {
+                    inner.problem(line, format!("'{text}' ist kein Wert vom Typ {}", ty.name()));
+                }
+                Some((text, value?))
+            });
+            out.push(Input { name, label, ty, default });
+        }
+        out
+    }
+
     /// `merkmal: [wert, ...]`. `None` if it cannot be read, because a role without limits would
     /// allow more than one with them.
     fn role_values(&mut self) -> Option<Vec<Allowed>> {
@@ -590,6 +673,7 @@ pub const VIEWS: (&str, &str) = ("sichten", "sicht");
 pub const HIERARCHIES: (&str, &str) = ("hierarchien", "hierarchie");
 pub const REPORTS: (&str, &str) = ("berichte", "bericht");
 pub const PLANNINGS: (&str, &str) = ("planungen", "planung");
+pub const FUNCTIONS: (&str, &str) = ("funktionen", "funktion");
 pub const ROLES: (&str, &str) = ("rollen", "rolle");
 
 impl Project {
@@ -678,6 +762,17 @@ impl Project {
             let (view, measure) = (r.required("basis"), r.required("kennzahl"));
             Some(Planning { view: view?, traits, measure: measure?, versions, scenarios, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
+        p.functions = each(root, FUNCTIONS, &mut problems, |r| {
+            r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);
+            let (planning, label) = (r.required("planung"), r.text("bezeichnung").map(|t| t.0));
+            let (inputs, sql) = (r.inputs(), read_sql(root, r, "aus"));
+            Some(Function { planning: planning?, label: label.unwrap_or_default(), inputs, sql: sql?, line: r.line })
+        })?;
+        for (name, f) in &mut p.functions {
+            if f.label.is_empty() {
+                f.label.clone_from(name);
+            }
+        }
         p.roles = each(root, ROLES, &mut problems, |r| {
             r.only(&["rolle", "berichte", "planungen", "werte", "laden", "sperren"]);
             let mut selection = |key| match r.list(key) {
@@ -739,6 +834,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         format: Default::default(),
         file: String::new(),
         part: Default::default(),
+        origin: None,
         fields: Vec::new(),
         key: Vec::new(),
         attributes: Vec::new(),
@@ -747,7 +843,12 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         sql: Default::default(),
     };
     if kind == Kind::Raw {
-        r.only(&["tabelle", "art", "datei", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile"]);
+        let from_database = r.get("quelle").is_some();
+        if from_database {
+            r.only(&["tabelle", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen"]);
+        } else {
+            r.only(&["tabelle", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile"]);
+        }
         if let Some((s, line)) = r.text("trennzeichen") {
             match s.chars().collect::<Vec<_>>()[..] {
                 [c] if c.is_ascii() && !matches!(c, '"' | '\n' | '\r') => t.format.separator = c,
@@ -766,6 +867,10 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
             if [crate::build::DELIVERY, crate::build::CHECKSUM].contains(&f.name.as_str()) {
                 r.problem(f.line, format!("den Namen '{}' vergibt die Plattform selbst", f.name));
             }
+        }
+        if from_database {
+            t.origin = Some(read_origin(root, r, &t)?);
+            return Some(t);
         }
         t.part.sheet = r.text("blatt").map(|t| t.0);
         if let Some((text, line)) = r.text("kopfzeile") {
@@ -808,16 +913,55 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
             r.problem(f.line, format!("die Kennzahl '{}' muss eine Zahl sein, nicht {}", f.name, f.ty.name()));
         }
     }
-    let (file, line) = r.required("aus")?;
+    t.sql = read_sql(root, r, "aus")?;
+    Some(t)
+}
+
+/// The file that `key` names, and the SQL in it.
+fn read_sql(root: &Path, r: &mut Reader, key: &str) -> Option<(String, String)> {
+    let (file, line) = r.required(key)?;
     let file = inside(r, file, line)?;
     match std::fs::read_to_string(root.join(&file)) {
-        Ok(sql) => t.sql = (file, sql),
+        Ok(sql) => Some((file, sql)),
         Err(e) => {
             r.problem(line, format!("{file} ist nicht lesbar: {e}"));
-            return None;
+            None
         }
     }
-    Some(t)
+}
+
+fn read_origin(root: &Path, r: &mut Reader, t: &Table) -> Option<Origin> {
+    let (source, line) = r.required("quelle")?;
+    if !is_name(&source) {
+        // Not quoted, because somebody may have put an address with a password here.
+        r.problem(line, "'quelle' ist nur ein Name aus Kleinbuchstaben, Ziffern und _. Adresse und Passwort gehören nicht in das Modell, \
+                         sondern werden eingerichtet mit: jssdb app quelle PROJEKT NAME ADRESSE");
+    }
+    let mut since = None;
+    if let Some((name, line)) = r.text("neu_ab") {
+        // Of a column whose type is wrong there is a message already.
+        if let Some(f) = t.fields.iter().find(|f| f.name == name) {
+            if f.ty.ty != DataType::Int64 || matches!(f.ty.meaning, Meaning::Decimal(_)) {
+                r.problem(line, format!("'neu_ab' braucht eine Spalte vom Typ ganzzahl, datum oder zeitpunkt, '{name}' ist {}", f.ty.name()));
+            }
+        } else if !r.names("felder").contains(&name) {
+            let hint = hint(&name, t.fields.iter().map(|f| f.name.as_str()));
+            r.problem(line, format!("'neu_ab' muss eine Spalte aus 'felder' nennen, '{name}' steht dort nicht{hint}"));
+        }
+        if t.sort_out {
+            let line = r.get("falsche_zeilen").map_or(line, |n| n.line);
+            r.problem(line, "mit 'neu_ab' lassen sich falsche Zeilen nicht aussortieren. Lass sie in der Abfrage weg");
+        }
+        since = Some(Since { field: name, overlap: 0 });
+    }
+    if let Some((text, line)) = r.text("ueberlappung") {
+        match (text.parse(), &mut since) {
+            (_, None) => r.problem(line, "'ueberlappung' braucht 'neu_ab'"),
+            (Ok(n), Some(s)) => s.overlap = n,
+            _ => r.problem(line, "'ueberlappung' muss eine ganze Zahl sein: Nummern, Tage oder Minuten, je nach Typ von 'neu_ab'"),
+        }
+    }
+    Some(Origin { source, sql: read_sql(root, r, "abfrage")?, since })
 }
 
 /// A path that stays inside the project, also on Windows.

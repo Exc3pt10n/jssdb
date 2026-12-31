@@ -303,6 +303,27 @@ impl Store {
         Store::open_salvage_in(Box::new(dir::RealDir::open(path.as_ref())?))
     }
 
+    /// All tables as they are now, for somebody who only looks: changes no file. Fails if any
+    /// table is damaged, and with `Locked` while a store has the directory open. The directory
+    /// is free again on return.
+    pub fn read(path: impl AsRef<Path>) -> Result<Database> {
+        let dir = dir::RealDir::open_to_read(path.as_ref())?;
+        if is_new(&Dir::list(&dir)?)? {
+            return Ok(Database::default());
+        }
+        let manifest = Manifest::read(&dir).map_err(|e| within(MANIFEST, e))?;
+        let (mut db, mut tables) = load_tables(&dir, &manifest)?;
+        for t in &tables {
+            match &t.state {
+                TableState::Intact => {}
+                TableState::Damaged(m) => return format::corrupt(format!("{} (table '{}'): {m}", t.file, t.table)),
+                TableState::Unreadable(m) => return Err(Error::Io(format!("{} (table '{}'): {m}", t.file, t.table))),
+            }
+        }
+        load_log(&dir, &manifest, &mut db, &mut tables).map_err(|e| within(&log_file(manifest.log), e))?;
+        Ok(db)
+    }
+
     /// Report the state of every table without changing any file. Fails with
     /// `Locked` while a store has the directory open.
     pub fn check(path: impl AsRef<Path>) -> Result<Check> {

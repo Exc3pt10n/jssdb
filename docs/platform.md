@@ -2,13 +2,14 @@
 
 `jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
 
-State: on one computer, from CSV, Excel and Parquet files to reports and planning forms. It can serve other computers, encrypted and with users and rights. Models are shipped to a server from Git.
+State: on one computer, from CSV, Excel and Parquet files and PostgreSQL databases to reports and planning forms. It can serve other computers, encrypted and with users and rights. Models are shipped to a server from Git.
 
 ## First steps
 
 ```
 jssdb app vorschlag  verkauf Absatz.csv     (or Excel, Parquet) propose a model and create the project folder
 jssdb app anleitung  verkauf                write or renew the guide for AI assistants
+jssdb app mcp        verkauf                read access for AI assistants, which start it themselves
 jssdb app pruefen    verkauf                check all files, without data
 jssdb app vorschau   verkauf                show what a run would change
 jssdb app ausfuehren verkauf                load new deliveries, compute the tables
@@ -32,13 +33,15 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `merkmale/` | What values are told apart by (product, month), described once for all tables |
 | `tabellen/` | Stored tables |
 | `umrechnungen/` | One `SELECT` per table that fills it |
+| `abfragen/` | One `SELECT` per table that comes from a [database](#databases-as-sources) |
 | `sichten/` | Tables one below the other, for reports. Stores nothing |
 | `hierarchien/` | Trees over the values of a `merkmal`, optional |
 | `berichte/` | Rows, columns and sums |
 | `planungen/` | What can be planned |
+| `funktionen/` | Queries that compute planned values, optional |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
-| `zugang/` | Users with hashed passwords. Keeps itself out of Git |
+| `zugang/` | Users with hashed passwords, and the databases with theirs. Keeps itself out of Git |
 | `daten/`, `datenbank/` | Deliveries and the database. Kept out of Git by the `.gitignore` that `vorschlag` writes |
 
 Types are `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt` and `ja_nein`.
@@ -145,6 +148,31 @@ If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row h
 
 **Levels** can simply be attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything.
 
+### Planning functions
+
+A function computes new values for a planning, such as last year with some percent more. The page offers it above the form, with a field for each of its `eingaben`.
+
+```yaml
+# funktionen/vorjahr_plus.yaml
+funktion: vorjahr_plus
+planung: absatzplanung
+bezeichnung: Vorjahr plus Prozent
+eingaben:                    # optional: typed on the page, ':name' in the query
+  prozent: {typ: "dezimal(5,2)", vorgabe: 5, bezeichnung: Prozent}
+aus: funktionen/vorjahr_plus.sql
+```
+
+```sql
+-- funktionen/vorjahr_plus.sql
+SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FROM ist
+```
+
+- The query yields the `Merkmale` of the planning and its `Kennzahl`, at most one row for each combination. It may read `ist`, `aktuell` (the version that is being edited, with the draft if it is one) and every version by its name. These hide tables of the model with the same names.
+- A row sets the value of its cell. Cells without a row, or with NULL, stay as they are. All values are stored in one step, or none, and **Rückgängig** takes them back together.
+- Results are rounded to the decimal places of the `Kennzahl`, half away from zero. So a sum can differ from the exact one by the rounding of its parts. An integer divided by an integer is cut off by the database before that; divide by `100.0`.
+- Whoever may plan may use the functions of the planning. `ist` and the versions contain only what they may see, and other cells are not changed. **Other tables of the model are read in full**, so a query could show somebody values that their role does not allow.
+- Locked values stay, and the message says how many.
+
 ### Hierarchies
 
 A hierarchy is a tree of any depth over the values of one `merkmal`. Branches can be of different length, and a `merkmal` can have several hierarchies.
@@ -162,15 +190,62 @@ baum:
 
 Large ones can come from a table instead, which is loaded like any other: `tabelle: kostenstellen_baum` in place of `baum`. It must be a `bestand` with `schluessel: [knoten]` and `felder: [eltern]`, or `[eltern, bezeichnung]`, all of the type `text`. A row without `eltern` stands at the top, and so does a parent that has no row. A row that nothing is below is a value. One with something below it can be both: what is booked on it stands below it as a line of its own. Nodes in a circle are an error in every report that uses the hierarchy.
 
-- **In a report** the name of the hierarchy stands in `zeilen` in place of the `merkmal`: `zeilen: [sortiment]`. Each node gets a line with its sum, and its values follow below it. Only one per report, and not in `spalten`.
+- **In a report** the name of the hierarchy stands in `zeilen` in place of the `merkmal`: `zeilen: [sortiment]`. Each node gets a line with its sum, and its values follow below it. On the page nodes can be folded. Only one per report, and not in `spalten`.
 - **In a planning** `hierarchie: sortiment` adds the nodes to the form. The `merkmal` must be in `merkmale`, but not as the last one, which runs across. A sum entered on a node is spread over the values below it, like every other sum.
 - **In a role** a node allows all values below it: `werte: {sortiment: [Obst]}`. This needs a `baum`, because the content of a table would change rights unnoticed.
 
 Values that no node contains stand under `(nicht zugeordnet)`, so that nothing is missing from a sum. Nodes without data are left out. A value can stand in a tree only once. There is one state of a hierarchy, for all points in time.
 
+## Databases as sources
+
+`Rohdaten` can come from a table or query in a PostgreSQL database instead of a file. Other databases are not supported yet.
+
+```
+jssdb app quelle    verkauf erp postgresql://leser@db.firma.de:5432/erp   set up, asks for the password
+jssdb app quelle    verkauf erp                                           list its tables
+jssdb app vorschlag verkauf vertrieb.auftrag --quelle erp                 propose a model for one of them
+```
+
+The model only names the source. Address and password are in `zugang/quellen.yaml` on each computer, so a test and a live server can read from different databases, and nobody who changes a model can have the password sent elsewhere.
+
+In `tabellen/auftrag_roh.yaml`:
+
+```yaml
+tabelle: auftrag_roh
+art: rohdaten
+quelle: erp
+abfrage: abfragen/auftrag_roh.sql   # one SELECT in the SQL of the source
+neu_ab: geaendert_am                # optional: load only new rows
+ueberlappung: 30                    # optional, with neu_ab
+felder:
+  auftrag: {typ: ganzzahl, spalte: "id"}   # spalte: column of the query
+  geaendert_am: zeitpunkt
+  betrag: dezimal(15,2)
+```
+
+**Without `neu_ab` the table is a copy.** Each run reads the whole result and, if it differs, replaces the table with it. So rows that were changed or deleted in the source are right here too, and everything computed from them is computed anew.
+
+**With `neu_ab` each run adds what is new** by a column that only grows: a number, a date or a time. Use it for large tables, and know what it cannot see:
+
+- **Deleted rows stay,** and so do changes that leave the column as it was. `ausfuehren --neu` reads the source anew and puts both right.
+- **Changed rows come again** if the column is the time of the change. A `bestand` with `ueberschreiben` then has the new value; with `addieren` both would count.
+- **Rows that were committed late** can have a smaller value than one that is loaded already. `ueberlappung` goes back a little in every run: minutes for a `zeitpunkt`, days for a `datum`, otherwise numbers. Choose it longer than transactions in the source take. Rows that are here already are not added twice.
+- **A new column or another query** reads the source anew. This is refused if the source does not go back as far as the table, because the older rows would be lost.
+- An empty value in the column stops the run, and `falsche_zeilen: aussortieren` is not possible.
+
+**Reading does not disturb or change the source.** All tables of a run are read in one read-only transaction, so they fit together. Still, set up a user of its own for it that may only `SELECT` what is needed. A run stops with an error, and the old data stay, if the source does not answer, a table stays locked for a minute or a query takes longer than an hour.
+
+**Encryption.** Another computer must have a certificate that this one trusts; `--ca DATEI` accepts those of your own authority instead. If the database offers no encryption, `--unverschluesselt` allows that: then others in the network can read the data. Connections to the own computer are not encrypted.
+
+**The password** is stored as it is, because the database asks for it. On Linux only the owner can read the file; on Windows the rights of the folder decide. Backups leave the file out, so set up the sources again after `wiederherstellen` and before the first run on a server. `--loeschen` forgets a source.
+
+**Time.** 1 million rows with four columns take about 5 seconds until all tables are stored, 2 seconds if nothing has changed, and 0.4 seconds with `neu_ab` and 1,000 new rows (one run each, PostgreSQL 16 on the same 4-core cloud machine, 2026-12-31). The first run needed 0.6 GB of memory.
+
+Times with a time zone arrive in UTC. Types that do not exist here, such as `uuid` or `json`, arrive as `text`.
+
 ## What a run does
 
-1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
+1. **Deliveries.** [Databases](#databases-as-sources) are read as described above. If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
 2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
 
@@ -278,7 +353,7 @@ jssdb app starten          verkauf --sicherungen E:/sicherungen      make one ev
 jssdb app wiederherstellen E:/sicherungen/verkauf-2027-01-31-020000 verkauf
 ```
 
-A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
+A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. The passwords of [databases](#databases-as-sources) are left out. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
 
 - **While the platform runs,** `sichern` cannot open the database; use `--sicherungen`. The first backup is made at the start unless the last one is less than a day old. People go on working meanwhile. After a failure it is tried again every hour, and those who may load see the error on the page.
 - **The last 14 stay.** Older ones are deleted, but only folders named like a backup of this project whose `sicherung.txt` contains its full path. So projects of the same name can share a folder. After a project has moved, its older backups are neither counted nor deleted.
@@ -293,6 +368,25 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 - **AICA can read and change every file in the project,** also in `zugang` and `datenbank`; only the guide tells it not to. Do not work on a project with real users in it: develop in one project and [ship](#shipping-to-a-server) to the other.
 - **Tried** with AICA 0.59.0 on Linux and fixed instructions in place of a language model: the guide is found, approved and loaded, and all commands run. How well a certain model follows the guide is not known yet.
 
+### Read access (MCP)
+
+`jssdb app mcp` lets an assistant look at a project through the [Model Context Protocol](https://modelcontextprotocol.io), over standard input and output. It works with AICA and other programs that start such servers. How much it gives out is up to who sets it up:
+
+| Started with | Tools |
+|---|---|
+| nothing | `modell`: overview of all parts and the mistakes in them. `datei`: the text of one model file |
+| `--rollen vertrieb` | also `bericht`, with the reports and rows that the [role](#users-and-roles) allows |
+| `--rollen alles` | also `tabellen` and `abfrage`: one `SELECT` on any table, for at most 45 seconds |
+
+**Setting it up in AICA:** `vorschlag` and `anleitung` write a `.mcp.json` for the first line of the table, unless there is one. AICA shows it under Einstellungen → Erweiterungen → MCP-Server, and it counts once you accept it there. For data, enter a server there yourself with the command `jssdb` and the arguments `app mcp C:\Projekte\verkauf --rollen vertrieb`. The path must be complete, because AICA starts such programs in a folder of its own. AICA asks before every call unless you allow a tool for good.
+
+- **Whatever a tool returns goes to the language model.** If that runs in the cloud, so does the data. Without `--rollen` the database is not even opened; but model files can contain values too, such as the `werte` of a role or a constant in a query.
+- **Never given out:** `zugang/`, deliveries in `daten/`, files that do not belong to the model, the names of users in the tables of the platform, and drafts. Names of people in your own data are data like any other.
+- **It cannot write.** Only `SELECT` is understood, and the files of the database are opened for reading.
+- **It does not lock an assistant in.** One that may also read files or run commands gets everything with those, `jssdb sql` for example. The roles count for assistants that have only this access.
+- **Not while the platform runs.** `starten` keeps the database to itself, so then only `modell` and `datei` answer. The other way round, a command can fail with "the database is open elsewhere" in the moment in which a tool reads the tables.
+- **Every call reads the whole database.** Answers end after 18,000 characters, with a note.
+
 ## Shipping to a server
 
 ```sh
@@ -304,8 +398,8 @@ The first command sends the model to the server, which checks it, computes it wi
 
 - **Only a commit.** The project must be in Git without open changes. The log of runs on the server names the commit.
 - **What is sent:** the files `.yaml` and `.sql`. Deliveries, database, users and plan values belong to each computer and stay there.
-- **What the server needs:** a first copy of the project (from a backup, for example), `--sicherungen`, and a user with the role `alles`. Without users nobody can ship.
-- **What it can reach:** a model can load every file in the project folder except those in `zugang` and `datenbank`. Keep the key of the certificate and other secrets outside.
+- **What the server needs:** a first copy of the project (from a backup, for example), its own [databases](#databases-as-sources) if the model names some, `--sicherungen`, and a user with the role `alles`. Without users nobody can ship.
+- **What it can reach:** a model can load every file in the project folder except those in `zugang` and `datenbank`, and send any query to the databases set up on the server. Keep the key of the certificate and other secrets outside.
 - **Password:** asked for, or taken from the environment variable `JSSDB_PASSWORT`. It is only sent encrypted, except to the own computer.
 - **Own certificate authority:** `--ca DATEI` trusts the certificates in that file instead of those that the system trusts.
 - **The way back:** check out the earlier commit and ship it. Plan values entered since then stay. The backup is for the case that the data is wrong too; it goes back to a new folder, without what was entered later.
@@ -315,6 +409,6 @@ The first command sends the model to the server, which checks it, computes it wi
 - The first run over 1 million rows takes about 6 seconds on a 4-core cloud machine, half of that to load the file. A later delivery costs its own size plus one pass over the keys of each `bestand`.
 - A table that reads only tables, not `rohdaten`, is computed in full whenever one of them changes.
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
-- One path per table. All rows pass through memory as text, also those of Parquet files.
+- One path per table. All rows pass through memory as text, also those of Parquet files and databases.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.
 - `einheit` is shown on the page, not by `jssdb app bericht`.

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+const FILE: &str = "nutzer.yaml";
 pub const MIN_PASSWORD: usize = 12;
 /// Hashing takes longer the longer the password is.
 const MAX_PASSWORD: usize = 200;
@@ -51,7 +52,7 @@ impl Users {
     }
 
     fn file(&self) -> PathBuf {
-        self.dir.join("nutzer.yaml")
+        self.dir.join(FILE)
     }
 
     /// Everybody, or `None` if there is no file. One that cannot be understood is an error, so
@@ -79,32 +80,45 @@ impl Users {
 
     /// Change the users, one change after the other also between programs.
     pub fn change<T>(&self, f: impl FnOnce(&mut BTreeMap<String, User>) -> Result<T, String>) -> Result<T, String> {
-        let failed = |e: io::Error| format!("{}: {e}", self.dir.display());
-        if !self.dir.is_dir() {
-            create_private_dir(&self.dir).map_err(failed)?;
-        }
-        // Hashed passwords do not belong into Git, whatever the project ignores.
-        let ignore = self.dir.join(".gitignore");
-        if !ignore.exists() {
-            fs::write(&ignore, "*\n").map_err(failed)?;
-        }
-        let lock = File::create(self.dir.join("sperre")).map_err(failed)?;
-        lock.lock().map_err(failed)?;
-        let mut users = self.read()?.unwrap_or_default();
-        let done = f(&mut users)?;
-        let mut text = String::from("# Geschrieben von 'jssdb app nutzer'. Gehört nicht in Git.\nnutzer: {\n");
-        for (name, u) in &users {
-            text.push_str(&format!("  \"{name}\": {{passwort: \"{}\", rollen: [{}]}},\n", u.hash, u.roles.join(", ")));
-        }
-        text.push_str("}\n");
-        // The new file takes the place of the old one in one step.
-        let new = self.dir.join("nutzer.neu");
-        let mut file = create_private(&new).map_err(failed)?;
-        file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)?;
-        drop(file);
-        fs::rename(&new, self.file()).map_err(failed)?;
-        Ok(done)
+        guarded(&self.dir, || {
+            let mut users = self.read()?.unwrap_or_default();
+            let done = f(&mut users)?;
+            let mut text = String::from("# Geschrieben von 'jssdb app nutzer'. Gehört nicht in Git.\nnutzer: {\n");
+            for (name, u) in &users {
+                text.push_str(&format!("  \"{name}\": {{passwort: \"{}\", rollen: [{}]}},\n", u.hash, u.roles.join(", ")));
+            }
+            text.push_str("}\n");
+            write_private(&self.dir, FILE, &text)?;
+            Ok(done)
+        })
     }
+}
+
+/// Do something in the folder with the secrets while no other program does. Makes the folder if
+/// there is none.
+pub fn guarded<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let failed = |e: io::Error| format!("{}: {e}", dir.display());
+    if !dir.is_dir() {
+        create_private_dir(dir).map_err(failed)?;
+    }
+    // Passwords do not belong into Git, whatever the project ignores.
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        fs::write(&ignore, "*\n").map_err(failed)?;
+    }
+    let lock = File::create(dir.join("sperre")).map_err(failed)?;
+    lock.lock().map_err(failed)?;
+    f()
+}
+
+/// Write a file that only its owner can read. It takes the place of the old one in one step.
+pub fn write_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
+    let failed = |e: io::Error| format!("{}: {e}", dir.display());
+    let new = dir.join(name).with_extension("neu");
+    let mut file = create_private(&new).map_err(failed)?;
+    file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)?;
+    drop(file);
+    fs::rename(&new, dir.join(name)).map_err(failed)
 }
 
 fn user(v: Value) -> Option<User> {

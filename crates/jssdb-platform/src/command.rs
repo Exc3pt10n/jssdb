@@ -3,14 +3,16 @@
 use crate::backup::{DATABASE, back_up, copy};
 use crate::build::{Change, MAX_LOG, compute};
 use crate::check::check;
-use crate::model::Project;
+use crate::model::{Project, is_name};
 use crate::access::{EVERYTHING, Reach};
+use crate::assistant::Assistant;
 use crate::report::report;
 use crate::tls::Tls;
 use crate::users::{User, Users, hash, new_password, user_name};
 use crate::runs::{Run, now, user};
 use crate::ship;
-use crate::suggest::{name_of, suggest};
+use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
+use crate::suggest::{Sample, Suggestion, name_of, suggest, suggest_table};
 use crate::web::{Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -24,8 +26,19 @@ jssdb app - Anwendungen aus Textdateien
 
   jssdb app vorschlag  PROJEKT DATEI [--name NAME] Modell für eine Datei vorschlagen und anlegen
                                                   (CSV, Excel mit --blatt NAME, oder Parquet)
+  jssdb app vorschlag  PROJEKT TABELLE --quelle NAME [--name NAME]
+                                                  dasselbe für eine Tabelle in einer Datenbank
+  jssdb app quelle     PROJEKT                    zeigen, welche Datenbanken dieser Rechner kennt
+  jssdb app quelle     PROJEKT NAME               deren Tabellen zeigen
+  jssdb app quelle     PROJEKT NAME postgresql://NUTZER@SERVER:5432/DATENBANK
+           [--ca DATEI | --unverschluesselt]      eine Datenbank einrichten oder ändern, nachdem die
+                                                  Verbindung geklappt hat; mit --loeschen vergessen.
+                                                  Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
   jssdb app anleitung  PROJEKT                    die Anleitung für AICA und andere KI-Assistenten
                                                   in das Projekt schreiben oder erneuern
+  jssdb app mcp        PROJEKT [--rollen A,B]     lesender Zugang für KI-Assistenten (MCP), den sie selbst
+                                                  starten. Ohne --rollen sehen sie nur das Modell, sonst
+                                                  auch die Daten, die diese Rollen sehen dürfen
   jssdb app pruefen    PROJEKT                    alle Dateien des Modells prüfen
   jssdb app vorschau   PROJEKT                    zeigen, was 'ausfuehren' ändern würde
   jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen;
@@ -57,14 +70,21 @@ const IGNORED: &str = "/daten/\n/datenbank/\n";
 /// Tells an assistant how to work on a project. It matches this version of the program.
 const SKILL: (&str, &str) = (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md"));
 
+/// Lets assistants that know MCP offer the access to the model. Data takes a role, which only the
+/// user should add.
+const ACCESS: (&str, &str) = (
+    ".mcp.json",
+    "{\n  \"mcpServers\": {\n    \"jssdb\": {\"command\": \"jssdb\", \"args\": [\"app\", \"mcp\", \".\"]}\n  }\n}\n",
+);
+
 type Done = Result<(), String>;
 
 /// Run one command. Results go to `out`, the error is for the user.
 pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
-    let mut sheet = None;
+    let (mut sheet, mut source) = (None, None);
     let mut port = None;
-    let (mut anew, mut renew, mut delete) = (false, false, false);
+    let (mut anew, mut renew, mut delete, mut open_line) = (false, false, false, false);
     let (mut into, mut login, mut authority, mut agreed) = (None, None, None, None);
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
     let mut it = args.iter();
@@ -73,6 +93,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             "--data" => &mut data,
             "--name" => &mut name,
             "--blatt" => &mut sheet,
+            "--quelle" => &mut source,
             "--port" => &mut port,
             "--rollen" => &mut roles,
             "--nutzer" => &mut login,
@@ -84,6 +105,10 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             "--schluessel" => &mut key,
             "--neues-passwort" => {
                 renew = true;
+                continue;
+            }
+            "--unverschluesselt" => {
+                open_line = true;
                 continue;
             }
             "--loeschen" => {
@@ -104,8 +129,12 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         *slot = Some(it.next().ok_or(format!("{a} braucht einen Wert"))?.clone());
     }
     let database = |project: &str| data.clone().map_or(Path::new(project).join("datenbank"), PathBuf::from);
-    if (name.is_some() || sheet.is_some()) && positional.first() != Some(&"vorschlag") {
-        return Err("--name und --blatt gehören nur zu 'vorschlag'".into());
+    if (name.is_some() || sheet.is_some() || source.is_some()) && positional.first() != Some(&"vorschlag") {
+        return Err("--name, --blatt und --quelle gehören nur zu 'vorschlag'".into());
+    }
+    let connects = matches!(positional[..], ["quelle", _, _, _]);
+    if open_line && !connects {
+        return Err("--unverschluesselt gehört nur zu 'quelle PROJEKT NAME ADRESSE'".into());
     }
     if anew && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
         return Err("--neu gehört nur zu 'vorschau' und 'ausfuehren'".into());
@@ -113,14 +142,59 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if [&port, &address, &certificate, &key, &into].iter().any(|o| o.is_some()) && positional.first() != Some(&"starten") {
         return Err("--port, --adresse, --zertifikat, --schluessel und --sicherungen gehören nur zu 'starten'".into());
     }
-    if (roles.is_some() || renew || delete) && !matches!(positional[..], ["nutzer", _, _]) {
-        return Err("--rollen, --neues-passwort und --loeschen gehören nur zu 'nutzer PROJEKT NAME'".into());
+    if roles.is_some() && !matches!(positional[..], ["nutzer", _, _] | ["mcp", _]) {
+        return Err("--rollen gehört nur zu 'nutzer PROJEKT NAME' und 'mcp PROJEKT'".into());
     }
-    if [&login, &authority, &agreed].iter().any(|o| o.is_some()) && positional.first() != Some(&"ausliefern") {
-        return Err("--nutzer, --ca und --ja gehören nur zu 'ausliefern'".into());
+    if renew && !matches!(positional[..], ["nutzer", _, _]) {
+        return Err("--neues-passwort gehört nur zu 'nutzer PROJEKT NAME'".into());
+    }
+    if delete && !matches!(positional[..], ["nutzer" | "quelle", _, _]) {
+        return Err("--loeschen gehört nur zu 'nutzer PROJEKT NAME' und 'quelle PROJEKT NAME'".into());
+    }
+    if (login.is_some() || agreed.is_some()) && positional.first() != Some(&"ausliefern") {
+        return Err("--nutzer und --ja gehören nur zu 'ausliefern'".into());
+    }
+    if authority.is_some() && !connects && positional.first() != Some(&"ausliefern") {
+        return Err("--ca gehört nur zu 'ausliefern' und 'quelle PROJEKT NAME ADRESSE'".into());
     }
     match positional[..] {
         [] => say(out, USAGE),
+        ["vorschlag", project, table] if source.is_some() => {
+            if sheet.is_some() {
+                return Err("--blatt geht nicht zusammen mit --quelle".into());
+            }
+            propose_table(Path::new(project), table, source.unwrap_or_default(), name, out)
+        }
+        ["quelle", project] => {
+            let all = Sources::of(Path::new(project)).read()?;
+            if all.is_empty() {
+                return say(out, "Auf diesem Rechner ist keine Datenbank als Quelle eingerichtet");
+            }
+            for (name, a) in all {
+                let how = if a.trust == Trust::Unencrypted { " (unverschlüsselt)" } else { "" };
+                say(out, &format!("{name}: {}{how}", a.address))?;
+            }
+            Ok(())
+        }
+        ["quelle", project, name] if delete => {
+            Sources::of(&existing(Path::new(project))?).change(|all| all.remove(name).map(|_| ()).ok_or(format!("die Quelle '{name}' gibt es nicht")))?;
+            say(out, &format!("'{name}' ist gelöscht. Geladene Daten bleiben"))
+        }
+        ["quelle", project, name] => {
+            for (table, rows) in Links::of(Path::new(project)).get(name)?.tables()? {
+                say(out, &format!("{table}: etwa {rows} Zeilen"))?;
+            }
+            Ok(())
+        }
+        ["quelle", project, name, address] => {
+            let trust = match (authority, open_line) {
+                (Some(_), true) => return Err("--ca und --unverschluesselt widersprechen sich".into()),
+                (Some(file), _) => Trust::Authority(fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?),
+                (None, true) => Trust::Unencrypted,
+                (None, false) => Trust::System,
+            };
+            add_source(Path::new(project), name, address, trust, out)
+        }
         ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), name, sheet, out),
         ["anleitung", project] => {
             let root = Path::new(project);
@@ -128,7 +202,17 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
                 return Err(format!("den Ordner {project} gibt es nicht"));
             }
             write_all(&[(root.join(SKILL.0), SKILL.1.as_bytes())])?;
-            say(out, &format!("Geschrieben: {}\nAICA fragt einmal, ob die Anleitung gelten soll.", SKILL.0))
+            say(out, &format!("Geschrieben: {}\nAICA fragt einmal, ob die Anleitung gelten soll.", SKILL.0))?;
+            // It may name servers of others too.
+            if root.join(ACCESS.0).exists() {
+                return Ok(());
+            }
+            write_all(&[(root.join(ACCESS.0), ACCESS.1.as_bytes())])?;
+            say(out, &format!("Geschrieben: {}\nDamit lässt sich in AICA der lesende Zugang zum Modell übernehmen.", ACCESS.0))
+        }
+        ["mcp", project] => {
+            let roles = roles.map_or(Vec::new(), |r| role_names(&r));
+            Assistant::new(Path::new(project), Some(&database(project)), roles)?.serve(std::io::stdin().lock(), out)
         }
         ["pruefen", project] => {
             let p = checked(project)?;
@@ -180,11 +264,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let mut client = ship::Client::new(url, authority.as_deref().map(Path::new))?;
             let (version, files) = (ship::version(root)?, ship::files(root)?);
             let login = login.ok_or("es fehlt --nutzer NAME, jemand mit der Rolle 'alles' auf dem Server")?;
-            let password = match std::env::var("JSSDB_PASSWORT") {
-                Ok(p) => p,
-                Err(_) => rpassword::prompt_password(format!("Passwort von {login}: "))
-                    .map_err(|e| format!("kein Passwort: {e}. Es kann auch in der Umgebungsvariable JSSDB_PASSWORT stehen"))?,
-            };
+            let password = ask_password(&login)?;
             say(out, client.ship(&login, &password, &version, &files, agreed.as_deref())?.trim_end())
         }
         ["sichern", project, into] => {
@@ -276,17 +356,18 @@ pub fn show(changes: &[Change], out: &mut dyn Write) -> Done {
     Ok(())
 }
 
+fn role_names(list: &str) -> Vec<String> {
+    list.split(',').map(|r| r.trim().to_string()).collect()
+}
+
 fn change_user(project: &str, name: &str, roles: Option<String>, renew: bool, delete: bool, out: &mut dyn Write) -> Done {
     let p = checked(project)?;
     let name = user_name(name).ok_or("ein Name besteht aus Buchstaben, Ziffern und . - _ @".to_string())?;
     if delete && (renew || roles.is_some()) {
         return Err("--loeschen geht nur allein".into());
     }
-    let roles: Option<Vec<String>> = roles.map(|r| r.split(',').map(|r| r.trim().to_string()).collect());
-    if let Some(r) = roles.iter().flatten().find(|r| *r != EVERYTHING && !p.roles.contains_key(*r)) {
-        let known: Vec<_> = p.roles.keys().map(String::as_str).chain([EVERYTHING]).collect();
-        return Err(format!("die Rolle '{r}' gibt es nicht. Vorhanden sind: {}", known.join(", ")));
-    }
+    let roles = roles.map(|r| role_names(&r));
+    p.known_roles(roles.as_deref().unwrap_or_default())?;
     let password = new_password()?;
     let new = hash(&password)?;
     let (message, told) = Users::of(Path::new(project)).change(|users| {
@@ -329,6 +410,51 @@ fn write_all(files: &[(PathBuf, &[u8])]) -> Done {
     Ok(())
 }
 
+fn ask_password(whose: &str) -> Result<String, String> {
+    match std::env::var("JSSDB_PASSWORT") {
+        Ok(p) => Ok(p),
+        Err(_) => rpassword::prompt_password(format!("Passwort von {whose}: "))
+            .map_err(|e| format!("kein Passwort: {e}. Es kann auch in der Umgebungsvariable JSSDB_PASSWORT stehen")),
+    }
+}
+
+/// Remember a database once it has answered.
+fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut dyn Write) -> Done {
+    if !is_name(name) {
+        return Err(format!("'{name}' geht nicht als Name: nur Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
+    }
+    check_address(address)?;
+    let password = Some(ask_password(name)?).filter(|p| !p.is_empty());
+    let access = Access { address: address.into(), password, trust };
+    let tables = connect(&access)?.tables()?.len();
+    fs::create_dir_all(project).map_err(|e| format!("{}: {e}", project.display()))?;
+    Sources::of(project).change(|all| {
+        all.insert(name.into(), access);
+        Ok(())
+    })?;
+    say(out, &format!(
+        "'{name}' ist eingerichtet, {tables} Tabellen sind lesbar. Adresse und Passwort stehen nur auf diesem Rechner, in zugang/quellen.yaml.\n\
+         Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} TABELLE --quelle {name}", project.display()))
+}
+
+/// So many rows tell what a table is like.
+const SAMPLE: u32 = 10_000;
+
+fn propose_table(project: &Path, table: &str, source: String, name: Option<String>, out: &mut dyn Write) -> Done {
+    let p = read(project)?;
+    let mut links = Links::of(project);
+    let link = links.get(&source)?;
+    let described = link.describe(table)?;
+    let last = table.rsplit('.').next().unwrap_or(table);
+    let name = name.unwrap_or_else(|| name_of(last));
+    let mut rows = Vec::new();
+    let columns: Vec<&str> = described.columns.iter().map(|c| c.0.as_str()).collect();
+    link.read(&described.sql, &columns, None, Some(SAMPLE), &mut |r| rows.push(r))?;
+    let complete = rows.len() < SAMPLE as usize;
+    let s = suggest_table(&p, &name, Sample { source, table: described, rows, complete }).map_err(|e| format!("{table}: {e}"))?;
+    write_suggestion(project, &s, Vec::new(), out)
+}
+
 fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>, out: &mut dyn Write) -> Done {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     let bytes = fs::read(csv).map_err(|e| failed(csv, e))?;
@@ -344,10 +470,13 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
     });
     let s = suggest(&p, &name, &file, sheet, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
 
-    let mut files: Vec<(PathBuf, &[u8])> = s.files.iter().map(|(f, text)| (project.join(f), text.as_bytes())).collect();
-    if within.is_none() {
-        files.push((project.join(&file), &bytes));
-    }
+    let copy = if within.is_none() { vec![(project.join(&file), &bytes[..])] } else { Vec::new() };
+    write_suggestion(project, &s, copy, out)
+}
+
+/// Write the files of a proposal and `more`, unless one of them exists.
+fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>, out: &mut dyn Write) -> Done {
+    let mut files: Vec<(PathBuf, &[u8])> = s.files.iter().map(|(f, text)| (project.join(f), text.as_bytes())).chain(more).collect();
     if let Some((path, _)) = files.iter().find(|(f, _)| f.exists()) {
         return Err(format!("{} gibt es schon, deshalb wurde nichts angelegt. Gib mit --name einen anderen Namen an", path.display()));
     }
@@ -358,6 +487,10 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
     let skill = project.join(SKILL.0);
     if !skill.exists() {
         files.push((skill, SKILL.1.as_bytes()));
+    }
+    let access = project.join(ACCESS.0);
+    if !access.exists() {
+        files.push((access, ACCESS.1.as_bytes()));
     }
     write_all(&files)?;
     read(project)?;

@@ -16,6 +16,8 @@ Ein Projekt ist ein Ordner mit Textdateien. JSSDB prüft sie, lädt damit Daten 
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
 6. `jssdb app bericht . NAME` zeigt einen Bericht. Vergleiche eine Summe mit der Quelle.
 
+Gibt es die Werkzeuge `modell` und `datei` des MCP-Servers `jssdb`, zeigen sie das Modell auf einen Blick, auch wenn es Fehler hat. `bericht`, `tabellen` und `abfrage` gibt es nur, wenn der Nutzer Daten freigegeben hat. Trag `--rollen` nie selbst in `.mcp.json` ein, denn damit gingen echte Daten an das Sprachmodell.
+
 Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app starten`. Dann lädt der Nutzer mit "Modell und Daten laden" auf der Seite.
 
 Ändere nie etwas im Ordner `datenbank/`. Erfinde keine Schlüssel in den YAML-Dateien, es gibt nur die hier gezeigten.
@@ -83,6 +85,23 @@ felder:
   produktname: text
   produktgruppe: text
 ```
+
+**Rohdaten aus einer Datenbank** (PostgreSQL): `quelle` und `abfrage` statt `datei`. Beginne mit `jssdb app vorschlag . SCHEMA.TABELLE --quelle erp`; welche Tabellen es gibt, zeigt `jssdb app quelle . erp`.
+
+```yaml
+tabelle: auftrag_roh
+art: rohdaten
+quelle: erp                         # nur der Name
+abfrage: abfragen/auftrag_roh.sql   # ein SELECT im SQL der Quelle
+neu_ab: geaendert_am                # freiwillig: nur neue Zeilen laden, Spalte aus felder, die nur wächst
+ueberlappung: 30                    # freiwillig dazu: so viele Minuten (Tage, Nummern) zurückgehen
+felder:
+  auftrag: {typ: ganzzahl, spalte: "id"}
+  geaendert_am: zeitpunkt
+```
+
+Ohne `neu_ab` ist die Tabelle ein Abbild der Quelle, auch bei gelöschten Zeilen. Mit `neu_ab` fallen gelöschte Zeilen nicht auf, und mit `addieren` zählen geänderte doppelt. Frag den Nutzer, bevor du es verwendest.
+Eine Quelle richtet nur der Nutzer selbst ein, mit `jssdb app quelle . erp postgresql://NUTZER@SERVER:5432/DATENBANK`. Adresse und Passwort gehören weder in das Modell noch in den Chat.
 
 Bei Excel (`.xlsx`, `.xls`, `.ods`) und `.parquet` entfallen `trennzeichen`, `dezimalzeichen`, `datumsformat` und `zeichensatz`. Excel kennt dafür `blatt: "Name"` und `kopfzeile: 3`.
 
@@ -179,6 +198,26 @@ hierarchie: sortiment        # freiwillig: Knoten mit Summen, die man verteilen 
 szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
   optimistisch: plan
 ```
+
+**Funktion** (freiwillig): rechnet auf Knopfdruck neue Planwerte aus, etwa Vorjahr plus Prozent.
+
+```yaml
+# funktionen/vorjahr_plus.yaml
+funktion: vorjahr_plus
+planung: absatzplanung
+bezeichnung: Vorjahr plus Prozent
+eingaben:                    # freiwillig: Felder auf der Seite, in der Abfrage :name
+  prozent: {typ: "dezimal(5,2)", vorgabe: 5, bezeichnung: Prozent}
+aus: funktionen/vorjahr_plus.sql
+```
+
+```sql
+-- funktionen/vorjahr_plus.sql
+SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FROM ist
+```
+
+Die Abfrage liefert genau die Merkmale der Planung und ihre Kennzahl, höchstens eine Zeile je Kombination. `ist`, `aktuell` (die Version, die der Nutzer gerade bearbeitet) und jede Version unter ihrem Namen sind Tabellen mit diesen Spalten. Andere Tabellen des Modells gehen auch, aber ohne die Rechte des Nutzers.
+Was die Abfrage nicht liefert, bleibt. Die Plattform rundet das Ergebnis auf die Stellen der Kennzahl. Ganzzahl durch Ganzzahl schneidet ab, teile dann durch `100.0`.
 
 **Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. Er wirkt nur, solange `jssdb app starten .` läuft.
 

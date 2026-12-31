@@ -5,17 +5,21 @@
 #![forbid(unsafe_code)]
 
 mod access;
+mod assistant;
 mod backup;
 mod build;
 mod check;
 mod command;
+mod connect;
 mod csv;
 mod database;
+mod functions;
 mod hierarchy;
 mod http;
 mod locks;
 mod model;
 mod planning;
+mod postgres;
 mod report;
 mod runs;
 mod ship;
@@ -27,12 +31,14 @@ mod web;
 mod yaml;
 
 pub use access::{Reach, Rights};
+pub use assistant::Assistant;
 pub use build::{Change, compute, store};
 pub use check::check;
 pub use command::{USAGE, run};
 pub use database::query;
-pub use model::{Field, Hierarchy, Item, Journal, Kind, Planning, Problem, Project, Report, Role, Source, Table, Trait, Type, Update, View};
-pub use planning::{Actual, Cell, Entry, Mask, NodeLine, Place, Refused, actual, copy_actual, discard, draft, enter, mask, publish, spread, take_back};
+pub use functions::{Call, run as run_function};
+pub use model::{Field, Function, Hierarchy, Input, Item, Journal, Kind, Planning, Problem, Project, Report, Role, Source, Table, Trait, Type, Update, View};
+pub use planning::{Actual, Cell, Done, Entry, Mask, NodeLine, Place, Refused, actual, copy_actual, discard, draft, enter, mask, publish, spread, take_back};
 pub use report::{Pivot, report};
 pub use suggest::{Suggestion, suggest};
 pub use tls::Tls;
