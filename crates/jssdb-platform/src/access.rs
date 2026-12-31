@@ -57,9 +57,18 @@ impl<'a> Rights<'a> {
 
     /// Whether they may lock a planning. A lock holds for everybody, so they must see all of it.
     pub fn lock(&self, p: &Project, name: &str) -> bool {
+        self.whole(p, name, |r| r.lock)
+    }
+
+    /// Whether they may approve a planning. That needs a view of all of it, too.
+    pub fn approve(&self, p: &Project, name: &str) -> bool {
+        self.whole(p, name, |r| r.approve)
+    }
+
+    fn whole(&self, p: &Project, name: &str, right: impl Fn(&Role) -> bool) -> bool {
         let may = match self {
             Rights::Everything => true,
-            Rights::Roles(roles) => roles.iter().any(|r| r.lock && r.plannings.has(name)),
+            Rights::Roles(roles) => roles.iter().any(|r| right(r) && r.plannings.has(name)),
         };
         may && self.planning(p, name) == Reach::All
     }

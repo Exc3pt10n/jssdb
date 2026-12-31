@@ -1,5 +1,6 @@
 //! What a project contains, and reading it from its files.
 
+use crate::allowed::{Domain, Span};
 use crate::yaml::{self, Node, Value};
 use jssdb_types::{DataType, Meaning};
 use std::collections::BTreeMap;
@@ -81,6 +82,8 @@ pub struct Trait {
     pub master: Option<(String, usize)>,
     /// The column of that table that is shown next to a value.
     pub text: Option<(String, usize)>,
+    /// The values it may have. `None` allows all.
+    pub allowed: Option<Domain>,
     pub line: usize,
 }
 
@@ -285,6 +288,14 @@ pub struct Report {
     pub line: usize,
 }
 
+/// Who can approve a version that was submitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Approval {
+    Anybody,
+    /// Not the person who submitted it.
+    FourEyes,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Planning {
     pub title: String,
@@ -295,8 +306,14 @@ pub struct Planning {
     pub versions: Vec<(String, usize)>,
     /// Versions that hold only what differs from another one, which stands before them.
     pub scenarios: Vec<(String, String)>,
+    /// Whether versions are submitted and approved.
+    pub approval: Option<Approval>,
     /// Nodes above the values of one of the `Merkmale`, each with its sum.
     pub hierarchy: Option<(String, usize)>,
+    /// The values of the last `Merkmal` that the form shows.
+    pub shown: Option<(Span, usize)>,
+    /// Those that can be planned, if not all that are shown.
+    pub open: Option<(Span, usize)>,
     pub line: usize,
 }
 
@@ -387,6 +404,8 @@ pub struct Role {
     pub load: bool,
     /// To lock and unlock the plannings that they see completely.
     pub lock: bool,
+    /// Whether they may approve plannings.
+    pub approve: bool,
     pub line: usize,
 }
 
@@ -403,6 +422,16 @@ pub struct Schedule {
 pub struct Journal;
 
 impl Planning {
+    /// Whether the form shows the column of these values.
+    pub fn shows(&self, key: &[jssdb_types::Value]) -> bool {
+        self.shown.as_ref().is_none_or(|(s, _)| key.last().is_some_and(|v| s.has(v)))
+    }
+
+    /// The values of the last `Merkmal` that can be planned. `None` stands for all.
+    pub fn open(&self) -> Option<&Span> {
+        self.open.as_ref().or(self.shown.as_ref()).map(|(s, _)| s)
+    }
+
     /// Everything that one can write to.
     pub fn writable(&self) -> impl Iterator<Item = &str> {
         self.versions.iter().map(|(v, _)| v.as_str()).chain(self.scenarios.iter().map(|(s, _)| s.as_str()))
@@ -847,6 +876,67 @@ impl Reader<'_> {
         out
     }
 
+    /// `{von: 202701, bis: 202712}`, where one of both can be missing.
+    fn span(&mut self, key: &str, node: Node, of: &str, ty: Type) -> Option<Span> {
+        let line = node.line;
+        let Value::Map(entries) = node.value else {
+            self.problem(line, format!("'{key}' muss Grenzen enthalten, etwa {{von: 202701, bis: 202712}}"));
+            return None;
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["von", "bis"]);
+        let mut end = |name| {
+            let (text, line) = inner.text(name)?;
+            let v = crate::access::value(&text, ty);
+            if v.is_none() {
+                inner.problem(line, format!("'{text}' ist kein Wert vom Typ {} für '{of}'", ty.name()));
+            }
+            v
+        };
+        let span = Span { from: end("von"), to: end("bis") };
+        match (&span.from, &span.to) {
+            (None, None) => inner.problem(line, format!("'{key}' braucht 'von' oder 'bis'")),
+            (Some(a), Some(b)) if crate::report::compare(a, b).is_gt() => inner.problem(line, format!("in '{key}' liegt 'von' hinter 'bis'")),
+            _ => return Some(span),
+        }
+        None
+    }
+
+    /// `erlaubt: monate`, `stammdaten`, a list of values or `{von: ..., bis: ...}`.
+    fn allowed(&mut self, ty: Type, master: bool) -> Option<Domain> {
+        let node = self.get("erlaubt")?;
+        let line = node.line;
+        match &node.value {
+            Value::Map(_) => self.span("erlaubt", node, "erlaubt", ty).map(Domain::Range),
+            Value::List(_) => {
+                let mut values = Vec::new();
+                for (text, line) in self.required_list("erlaubt") {
+                    match crate::access::value(&text, ty) {
+                        Some(v) => values.push(v),
+                        None => self.problem(line, format!("'{text}' ist kein Wert vom Typ {}", ty.name())),
+                    }
+                }
+                Some(Domain::Values(values))
+            }
+            Value::Text(t) if t == "monate" => {
+                if ty != Type::INTEGER {
+                    self.problem(line, "'monate' heißt Zahlen wie 202701 und braucht 'typ: ganzzahl'");
+                }
+                Some(Domain::Months)
+            }
+            Value::Text(t) if t == "stammdaten" => {
+                if !master {
+                    self.problem(line, "'erlaubt: stammdaten' braucht die Angabe 'stammdaten' mit einer Tabelle");
+                }
+                Some(Domain::Master)
+            }
+            Value::Text(_) => {
+                self.problem(line, "'erlaubt' ist monate, stammdaten, eine Liste wie [Nord, Süd] oder {von: 2020, bis: 2040}");
+                None
+            }
+        }
+    }
+
     /// `merkmal: [wert, ...]`. `None` if it cannot be read, because a role without limits would
     /// allow more than one with them.
     fn role_values(&mut self) -> Option<Vec<Allowed>> {
@@ -915,7 +1005,7 @@ impl Project {
         let mut p = Project { root: root.into(), ..Project::default() };
         let mut problems = Vec::new();
         p.traits = each(root, TRAITS, &mut problems, |r| {
-            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text"]);
+            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt"]);
             let ty = r.ty("typ")?;
             if ty == Type::FLOAT {
                 r.problem(r.line, "ein Merkmal kann keine Gleitkommazahl sein, weil sich solche Werte nicht sicher vergleichen lassen");
@@ -925,7 +1015,8 @@ impl Project {
             if let (None, Some((_, line))) = (&master, &text) {
                 r.problem(*line, "'text' nennt eine Spalte der Stammdaten, aber 'stammdaten' fehlt");
             }
-            Some(Trait { ty, label: label.unwrap_or_default(), master, text, line: r.line })
+            let allowed = r.allowed(ty, master.is_some());
+            Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, line: r.line })
         })?;
         for (name, t) in &mut p.traits {
             if t.label.is_empty() {
@@ -986,7 +1077,7 @@ impl Project {
             Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
-            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "titel"]);
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "zeigen", "planen", "titel", "freigabe"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
                 if v == "ist" {
@@ -996,8 +1087,32 @@ impl Project {
                 }
             }
             let scenarios = r.scenarios(&versions);
+            let approval = r.one_of("freigabe", &[("ja", Some(Approval::Anybody)), ("vier_augen", Some(Approval::FourEyes)), ("nein", None)]).flatten();
             let (view, measure) = (r.required("basis"), r.required("kennzahl"));
-            Some(Planning { title: r.title("planung"), view: view?, traits, measure: measure?, versions, scenarios, hierarchy: r.text("hierarchie"), line: r.line })
+            let last = traits.last().filter(|_| traits.len() > 1).and_then(|(t, _)| Some((t, p.traits.get(t)?.ty)));
+            let mut span = |key: &str| {
+                let node = r.get(key)?;
+                let Some((of, ty)) = last else {
+                    if traits.len() == 1 {
+                        r.problem(node.line, format!("'{key}' begrenzt die Spalten, aber mit nur einem Merkmal gibt es keine"));
+                    }
+                    return None;
+                };
+                Some((r.span(key, node.clone(), of, ty)?, node.line))
+            };
+            let (shown, open) = (span("zeigen"), span("planen"));
+            if let (Some((shown, _)), Some((open, line))) = (&shown, &open) {
+                let ends = |s: &Span, o: &Span| match (&o.from, &o.to) {
+                    (Some(a), Some(b)) => s.has(a) && s.has(b),
+                    (Some(a), None) => s.has(a) && s.to.is_none(),
+                    (None, Some(b)) => s.has(b) && s.from.is_none(),
+                    (None, None) => true,
+                };
+                if !ends(shown, open) {
+                    r.problem(*line, "'planen' muss innerhalb von 'zeigen' liegen, sonst wäre nicht zu sehen, was geplant wird");
+                }
+            }
+            Some(Planning { title: r.title("planung"), shown, open, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
         p.functions = each(root, FUNCTIONS, &mut problems, |r| {
             r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);
@@ -1011,7 +1126,7 @@ impl Project {
             }
         }
         p.roles = each(root, ROLES, &mut problems, |r| {
-            r.only(&["rolle", "berichte", "planungen", "werte", "laden", "sperren"]);
+            r.only(&["rolle", "berichte", "planungen", "werte", "laden", "sperren", "freigeben"]);
             let mut selection = |key| match r.list(key) {
                 names if names.len() == 1 && names[0].0 == Selection::ALL => Selection::All(names[0].1),
                 names => Selection::These(names),
@@ -1019,7 +1134,8 @@ impl Project {
             let (reports, plannings) = (selection("berichte"), selection("planungen"));
             let load = r.one_of("laden", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let lock = r.one_of("sperren", &[("ja", true), ("nein", false)]).unwrap_or(false);
-            Some(Role { reports, plannings, values: r.role_values()?, load, lock, line: r.line })
+            let approve = r.one_of("freigeben", &[("ja", true), ("nein", false)]).unwrap_or(false);
+            Some(Role { reports, plannings, values: r.role_values()?, load, lock, approve, line: r.line })
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
         Ok((p, problems))

@@ -4,6 +4,7 @@
 use crate::connect::{Described, Texts};
 use crate::csv::{DateFormat, Format, Record, decode, plain_number, records, value};
 use crate::database::ident;
+use crate::meaning::{Fresh, comparable, matches};
 use crate::model::{Kind, Project, Table, Type, is_name};
 use crate::source::{Kind as FileKind, Part, fits, kind as file_kind, lines};
 use crate::yaml::quote;
@@ -450,6 +451,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     let mut s = Suggestion::default();
     let found = find(&mut s.questions)?;
     let mut columns = profile(p, name, &found, &mut s.questions);
+    share(p, name, &found, &mut columns, &mut s.questions);
 
     if let Some(c) = columns.iter().find(|c| columns.iter().filter(|o| o.heading == c.heading).count() > 1) {
         return Err(format!("die Überschrift \"{}\" kommt mehrfach vor oder ist leer", c.heading));
@@ -476,6 +478,14 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     for (i, t) in traits.iter().enumerate() {
         let belongs = if found.key.is_empty() { t.nulls || determined(i) } else { !found.key.contains(&t.heading) };
         if belongs { attributes.push(*t) } else { key.push(*t) }
+    }
+    // If the first numbers of a file, such as order and position, are unique, they are the whole
+    // key. With the product in it as well, a corrected line would count beside the wrong one.
+    if found.key.is_empty() && unique(&key) {
+        let numbers = key.iter().take_while(|t| names_something(&t.raw)).count();
+        if let Some(n) = (1..=numbers.min(key.len())).find(|n| unique(&key[..*n])) {
+            attributes.extend(key.drain(n..));
+        }
     }
     let kind = if !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
     let names = |c: &[&Column]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
@@ -504,7 +514,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         }
     }
     if month.is_some() && !p.traits.contains_key("monat") {
-        s.files.push(("merkmale/monat.yaml".into(), "merkmal: monat\ntyp: ganzzahl\nbezeichnung: \"Monat (JJJJMM)\"\n".into()));
+        s.files.push(("merkmale/monat.yaml".into(), "merkmal: monat\ntyp: ganzzahl\nbezeichnung: \"Monat (JJJJMM)\"\nerlaubt: monate\n".into()));
     }
 
     let mut raw = format!("tabelle: {raw_table}\nart: rohdaten\n{}", found.raw);
@@ -663,6 +673,41 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
         columns.push(Column { heading: heading.clone(), raw, name, ty, is_trait, nulls, distinct, codes });
     }
     columns
+}
+
+/// Give columns the name of the `Merkmal` that they are under another name, or ask whether they are.
+fn share(p: &Project, table: &str, found: &Found, columns: &mut [Column], questions: &mut Vec<String>) {
+    let candidate = |c: &Column| c.is_trait && comparable(c.ty) && !p.traits.contains_key(&c.name) && !(found.turned.is_some() && c.heading == MONTH);
+    let which: Vec<usize> = (0..columns.len()).filter(|i| candidate(&columns[*i])).collect();
+    let fresh: Vec<Fresh> = which.iter().map(|i| {
+        let at = found.records[0].values.iter().position(|h| *h == columns[*i].heading).unwrap_or(*i);
+        let values = filled(&found.records, at).iter().filter_map(|v| value(v, columns[*i].ty, &found.format)).map(|v| v.to_string()).collect();
+        Fresh { name: &columns[*i].raw, ty: columns[*i].ty, values }
+    }).collect();
+    let matches = matches(p, &fresh);
+    for (i, m) in which.into_iter().zip(matches) {
+        // A table has each Merkmal once.
+        let Some(m) = m.filter(|m| columns.iter().all(|c| c.name != m.of)) else { continue };
+        let c = &mut columns[i];
+        let (heading, old, of) = (c.heading.trim(), &c.name, &m.of);
+        let values = match m.values {
+            None => "Die Namen ähneln sich, die Werte konnte ich nicht vergleichen".into(),
+            Some((here, there, both)) => format!(
+                "{both} Werte kommen {}in beiden vor (hier gibt es {here} verschiedene, dort {there})",
+                if m.other_type { "ohne führende Nullen " } else { "" }),
+        };
+        if m.certain {
+            questions.push(format!("Die Spalte \"{heading}\" halte ich für das Merkmal '{of}' und nenne sie so: {values}. Stimmt das?"));
+            c.name = m.of;
+            continue;
+        }
+        let convert = if m.other_type { " Weil die Typen verschieden sind, muss vorher eine der beiden Spalten umgewandelt werden." } else { "" };
+        questions.push(format!(
+            "Ist die Spalte \"{heading}\" dasselbe wie das Merkmal '{of}'? {values}. Nur mit gleichem Namen lassen sich die Daten verbinden. Wenn ja: \
+             Schreib in umrechnungen/{table}.sql {} AS {}, ersetze in den anderen neuen Dateien außer tabellen/{table}_roh.yaml '{old}' durch '{of}' und lösche \
+             merkmale/{old}.yaml. Zeilen mit 'stammdaten' und 'text' darin gehören dann in merkmale/{of}.yaml.{convert}",
+            ident(&c.raw), ident(of)));
+    }
 }
 
 #[cfg(test)]
