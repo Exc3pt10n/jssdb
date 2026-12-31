@@ -2,7 +2,8 @@
 
 An experimental analytical database in Rust. The question behind it: how much
 hardware work per query can be avoided by choosing data representation, algorithms,
-generated code and device together, without ever changing the answer?
+generated code and device to fit, without ever changing the answer? Choosing them *together* is not
+an advantage so far: in [our experiment](docs/experiments/joint-choice.md) it gained nothing over choosing one after the other.
 
 **Status: research prototype**, tested on one Windows machine. It is not ACID and not meant for
 data you cannot lose. See [known limitations](docs/known-limitations.md).

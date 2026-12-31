@@ -31,5 +31,6 @@ of the goal exists too, including joint layout and code optimization.
 
 The engine now decides online about backends, with a budget and rollback, and advises on layouts.
 It does not yet decide about pairs of layout and kernel. A gap may remain in deciding online, with a budget and rollback, when a *layout and kernel
-pair* is worth building, counting build, compile and transfer costs together. The search
+pair* is worth building, counting build, compile and transfer costs together. On the one workload measured, choosing pairs
+[gained nothing](experiments/joint-choice.md) over choosing separately, so this is not pursued. The search
 behind this page was short and does not show that nobody has done it.

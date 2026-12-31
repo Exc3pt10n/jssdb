@@ -146,21 +146,61 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// Do something three times; the last result and the median time.
-fn thrice<T>(mut f: impl FnMut() -> Result<T, Failure>) -> Result<(T, f64), Failure> {
-    let mut times = vec![];
-    loop {
-        let start = Instant::now();
-        let result = f()?;
-        times.push(ms(start.elapsed()));
-        if times.len() == 3 {
-            return Ok((result, median(times)));
+/// What a pass found out about one layout or pair, in the order of the first pass.
+#[derive(Default)]
+struct Found {
+    layouts: Vec<(String, Vec<f64>, usize)>,
+    pairs: Vec<Pair>,
+}
+
+struct Pair {
+    layout: String,
+    query: String,
+    kernel: Kernel,
+    compiling: Vec<f64>,
+    times: Vec<f64>,
+}
+
+impl Found {
+    fn layout(&mut self, name: String, build: f64, bytes: usize) {
+        match self.layouts.iter_mut().find(|l| l.0 == name) {
+            Some(l) => l.1.push(build),
+            None => self.layouts.push((name, vec![build], bytes)),
         }
+    }
+
+    fn pair(&mut self, layout: &str, query: &str, kernel: Kernel) -> &mut Pair {
+        let at = self.pairs.iter().position(|p| p.layout == layout && p.query == query && p.kernel == kernel);
+        let at = at.unwrap_or_else(|| {
+            self.pairs.push(Pair { layout: layout.into(), query: query.into(), kernel, compiling: vec![], times: vec![] });
+            self.pairs.len() - 1
+        });
+        &mut self.pairs[at]
+    }
+
+    /// The file for `judge`. Conversions count with the median of the first three.
+    fn write(&self, meta: &str) -> Result<String, Failure> {
+        let mut out = meta.to_string();
+        let pairs = |layout: &str| -> Result<String, Failure> {
+            let mut s = String::new();
+            for p in self.pairs.iter().filter(|p| p.layout == layout) {
+                let (least, most) = p.times.iter().fold((f64::MAX, 0f64), |(a, b), t| (a.min(*t), b.max(*t)));
+                let (c, m) = (median(p.compiling.clone()), median(p.times.clone()));
+                writeln!(s, "time\t{layout}\t{}\t{}\t{c:.4}\t{m:.4}\t{least:.4}\t{most:.4}", p.query, p.kernel.name())?;
+            }
+            Ok(s)
+        };
+        for (name, builds, bytes) in &self.layouts {
+            writeln!(out, "layout\t{name}\t{:.4}\t{bytes}", median(builds.iter().copied().take(3).collect()))?;
+            out += &pairs(name)?;
+        }
+        Ok(out + &pairs("again")? + "end\n")
     }
 }
 
 fn measure(args: &Args) -> Result<(), Failure> {
     let (threads, reps) = (args.number("--threads", 16)?, args.number("--reps", 10)?.max(1));
+    let mut found = Found::default();
     let workload = args.need("--workload")?;
     let (name, start, qs, sorts): (_, _, Vec<Query>, &[&str]) = match workload {
         "hits" => ("hits", hits(args)?, hits_queries(args)?, &queries::HITS_SORTS),
@@ -173,15 +213,16 @@ fn measure(args: &Args) -> Result<(), Failure> {
     };
     // Without text there is nothing to choose about it.
     let texts: &[Text] = if name == "hits" { &Text::ALL } else { &Text::ALL[..1] };
-    let mut out = format!("meta\t{workload}\t{}\t{threads}\t{reps}\n", start.rows());
+    let meta = format!("meta\t{workload}\t{}\t{threads}\t{reps}\n", start.rows());
     let path = args.need("--out")?;
     let mut expected: Vec<QueryResult> = vec![];
 
     let clock = Instant::now();
     let mut runs = String::new();
-    let mut time = |bench: &Bench, layout: &str, kernels: &[Kernel], out: &mut String| -> Result<(), Failure> {
+    let mut time = |bench: &Bench, layout: &str, kernels: &[Kernel], found: &mut Found| -> Result<(), Failure> {
         // Memory freed while converting keeps the system busy for a moment.
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_secs(1));
+        let begin = Instant::now();
         let mut pairs = vec![];
         for (i, q) in qs.iter().enumerate() {
             let (_, plan) = compile(&q.sql, bench)?;
@@ -193,25 +234,24 @@ fn measure(args: &Args) -> Result<(), Failure> {
                 } else if !result.same_as(&expected[i]) {
                     return Err(format!("{} on {layout}, {}: wrong result", q.name, k.name()).into());
                 }
-                pairs.push((q, *k, plan.clone(), ms(compiling), vec![]));
+                pairs.push((q, *k, plan.clone(), ms(compiling)));
             }
         }
-        // Every pair once, then all again, so that a short disturbance hits few runs of each.
-        for _ in 0..reps {
-            for (q, k, plan, _, times) in &mut pairs {
-                let at = ms(clock.elapsed());
-                let (_, _, elapsed) = bench.run(*k, plan)?.ok_or("a kernel changed its mind")?;
-                times.push(ms(elapsed));
-                writeln!(runs, "{at:.1}\t{layout}\t{}\t{}\t{:.4}", q.name, k.name(), ms(elapsed))?;
+        // After a pause the processor needs a moment to get back to speed. The controls would be over by then.
+        while !pairs.is_empty() && begin.elapsed() < Duration::from_secs(1) {
+            for (_, k, plan, _) in &pairs {
+                bench.run(*k, plan)?;
             }
         }
-        std::fs::write(format!("{path}.runs"), &runs)?;
-        for (q, k, _, c, times) in pairs {
-            let (least, most) = times.iter().fold((f64::MAX, 0f64), |(a, b), t| (a.min(*t), b.max(*t)));
-            let m = median(times);
-            writeln!(out, "time\t{layout}\t{}\t{}\t{c:.4}\t{m:.4}\t{least:.4}\t{most:.4}", q.name, k.name())?;
+        for (q, k, plan, compiling) in pairs {
+            let at = ms(clock.elapsed());
+            let (_, _, elapsed) = bench.run(k, &plan)?.ok_or("a kernel changed its mind")?;
+            let pair = found.pair(layout, &q.name, k);
+            pair.compiling.push(compiling);
+            pair.times.push(ms(elapsed));
+            writeln!(runs, "{at:.1}\t{layout}\t{}\t{}\t{:.4}", q.name, k.name(), ms(elapsed))?;
         }
-        Ok(())
+        Ok(std::fs::write(format!("{path}.runs"), &runs)?)
     };
 
     let narrow = [Kernel::Packed, Kernel::Ordered];
@@ -219,40 +259,46 @@ fn measure(args: &Args) -> Result<(), Failure> {
     // cold process, and the start layout looks slower at the beginning than at the end.
     let warm = Bench::new(name, start.clone(), None, threads);
     for _ in 0..3 {
-        time(&warm, "warm-up", &Kernel::ALL, &mut String::new())?;
+        time(&warm, "warm-up", &Kernel::ALL, &mut Found::default())?;
     }
     drop(warm);
-    for text in texts {
-        let (encoded, text_ms) = match text {
-            Text::Rule => (start.clone(), 0.0),
-            t => thrice(|| Ok(with_text(&start, *t, threads)?))?,
-        };
-        for sort in std::iter::once(None).chain(sorts.iter().map(Some)) {
-            let column = sort.map(|s| start.schema().index_of(s).ok_or("no such sort column")).transpose()?;
-            let (table, sort_ms) = match column {
-                None => (encoded.clone(), 0.0),
-                Some(c) => thrice(|| Ok(sorted(&encoded, c, threads)?))?,
-            };
-            let bytes: usize = table.columns().iter().map(|c| c.heap_bytes()).sum();
-            let mut bench = Bench::new(name, table, column, threads);
-            let label = format!("{}/{}", sort.unwrap_or(&"loaded"), text.name());
-            let build = text_ms + sort_ms;
-            eprintln!("{label}: converted in {build:.0} ms");
-            writeln!(out, "layout\t{label}/64\t{build:.4}\t{bytes}")?;
-            time(&bench, &format!("{label}/64"), &Kernel::ALL, &mut out)?;
-            let ((), narrow_ms) = thrice(|| {
+    // One counted run per pass, not ten in a row: the time of a pair can stay on another level for as
+    // long as a layout is in use, so runs next to each other say little more than one. Each pass starts
+    // with another layout, so that none always has the same place.
+    for pass in 1..=reps {
+        for text in texts.iter().cycle().skip(pass - 1).take(texts.len()) {
+            let sorts = std::iter::once(None).chain(sorts.iter().map(Some));
+            for sort in sorts.clone().cycle().skip(pass - 1).take(sorts.count()) {
+                let column = sort.map(|s| start.schema().index_of(s).ok_or("no such sort column")).transpose()?;
+                // Converted anew for every order: keeping the table in between needs too much memory.
+                let since = Instant::now();
+                let encoded = if matches!(text, Text::Rule) { None } else { Some(with_text(&start, *text, threads)?) };
+                let text_ms = if encoded.is_some() { ms(since.elapsed()) } else { 0.0 };
+                let since = Instant::now();
+                let (table, sort_ms) = match (column, encoded) {
+                    (None, None) => (start.clone(), 0.0),
+                    (None, Some(t)) => (t, 0.0),
+                    (Some(c), t) => (sorted(t.as_ref().unwrap_or(&start), c, threads)?, ms(since.elapsed())),
+                };
+                let bytes: usize = table.columns().iter().map(|c| c.heap_bytes()).sum();
+                let mut bench = Bench::new(name, table, column, threads);
+                let label = format!("{}/{}", sort.unwrap_or(&"loaded"), text.name());
+                let build = text_ms + sort_ms;
+                found.layout(format!("{label}/64"), build, bytes);
+                time(&bench, &format!("{label}/64"), &Kernel::ALL, &mut found)?;
+                let since = Instant::now();
                 bench.set_narrow(true);
-                Ok(())
-            })?;
-            writeln!(out, "layout\t{label}/narrow\t{:.4}\t{}", build + narrow_ms, bytes + bench.narrow_bytes())?;
-            time(&bench, &format!("{label}/narrow"), &narrow, &mut out)?;
-            // What there is so far survives an interruption, but `judge` wants the end.
-            std::fs::write(path, &out)?;
+                let narrow_ms = ms(since.elapsed());
+                found.layout(format!("{label}/narrow"), build + narrow_ms, bytes + bench.narrow_bytes());
+                time(&bench, &format!("{label}/narrow"), &narrow, &mut found)?;
+            }
         }
+        let bench = Bench::new(name, start.clone(), None, threads);
+        time(&bench, "again", &Kernel::ALL, &mut found)?;
+        let sum = |l: &str| found.pairs.iter().filter(|p| p.layout == l).filter_map(|p| p.times.last()).sum::<f64>();
+        eprintln!("pass {pass}: start layout {:.1} ms, again {:.1} ms", sum(&found.layouts[0].0), sum("again"));
     }
-    let bench = Bench::new(name, start, None, threads);
-    time(&bench, "again", &Kernel::ALL, &mut out)?;
-    out.push_str("end\n");
+    let out = found.write(&meta)?;
     std::fs::write(path, &out)?;
     print!("{}", report(&out)?);
     Ok(())
@@ -305,7 +351,7 @@ fn report(text: &str) -> Result<String, Failure> {
     let first: f64 = layouts.first().ok_or_else(broken)?.times.iter().flat_map(|q| q.values()).map(|t| t.1).sum();
     let drift = (again / first - 1.0) * 100.0;
     let quiet = drift.abs() <= 2.0;
-    writeln!(s, "start layout measured again at the end: {drift:+.1}%{}", if quiet { "" } else { "  TOO NOISY, DOES NOT COUNT" })?;
+    writeln!(s, "start layout measured again at the end of every pass: {drift:+.1}%{}", if quiet { "" } else { "  TOO NOISY, DOES NOT COUNT" })?;
     for passes in [10.0, 100.0, 1000.0] {
         let v = judge(&layouts, names.len(), passes);
         writeln!(s, "\n{passes} passes, seconds including conversion")?;

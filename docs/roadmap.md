@@ -21,7 +21,8 @@ database whose manifest or log is damaged.
 
 ## Next, by measured need
 
-1. **Joint choice of layout and kernel**, the original question. Compare it with choosing each
-   separately on one workload. Reject if the joint choice gains less than its search costs.
+1. **Two pieces of the [experiment](experiments/joint-choice.md)** that paid off: grouping keys packed into up to 128 bits, and
+   dictionaries for text with many different values. The joint choice of layout and kernel, the original question, gained nothing there and
+   is not pursued.
 2. **Standard benchmarks.** The queries of ClickBench and TPC-H run now, but were
    not measured.

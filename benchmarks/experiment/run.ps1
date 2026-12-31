@@ -8,6 +8,7 @@ $all = $self.ProcessorAffinity
 try {
     # Children inherit this: the logical processors of the performance cores.
     $self.ProcessorAffinity = $CoreMask
+    $env:MIMALLOC_PURGE_DELAY = "1000"  # giving memory back at once makes times jump, keeping it all needs too much
     & $Exe check --csv "$Data\hits.csv" --queries "$Data\queries.tsv" --db "$Data\hits.duckdb" --duckdb $DuckDb --threads $Threads
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     foreach ($w in "positive", "negative") {
