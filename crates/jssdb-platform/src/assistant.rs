@@ -303,6 +303,7 @@ fn overview(p: &Project, problems: &[String], files: &Files) -> String {
     let mut o = String::new();
     if problems.is_empty() {
         o.push_str("Das Modell ist in Ordnung.\n");
+        crate::check::hints(p).iter().for_each(|h| o.push_str(&format!("{h}\n")));
     } else {
         let _ = writeln!(o, "{} Fehler im Modell, deshalb kann unten etwas fehlen:\n{}", problems.len(), problems.join("\n"));
     }
@@ -310,7 +311,8 @@ fn overview(p: &Project, problems: &[String], files: &Files) -> String {
     for (name, t) in &p.traits {
         let master = t.master.as_ref().map_or(String::new(), |(m, _)| format!(", Stammdaten: {m}"));
         let time = t.derived.as_ref().map_or(String::new(), |d| format!(", folgt aus {}", d.of.0));
-        let _ = writeln!(o, "  {name} {}: {}{master}{time}", t.ty.name(), t.label);
+        let attribute = t.attribute.as_ref().map_or(String::new(), |a| format!(", {} von {}", a.field.0, a.of.0));
+        let _ = writeln!(o, "  {name} {}: {}{master}{time}{attribute}", t.ty.name(), t.label);
     }
     o.push_str("\nHierarchien:\n");
     for (name, h) in &p.hierarchies {

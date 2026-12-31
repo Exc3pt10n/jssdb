@@ -87,7 +87,18 @@ pub struct Trait {
     pub allowed: Option<Domain>,
     /// `zeit`: it follows from another one.
     pub derived: Option<Derived>,
+    /// `attribut`: it is a column of the `Stammdaten` of another one, under its own name.
+    pub attribute: Option<Attribute>,
     pub line: usize,
+}
+
+/// Such as the country of the supplier, beside that of the customer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attribute {
+    /// The `Merkmal` that it says something about.
+    pub of: (String, usize),
+    /// The column of the `Stammdaten` of `of`. The `Merkmal` of that name says what the values are.
+    pub field: (String, usize),
 }
 
 /// Columns side by side, such as months, that become rows one below the other.
@@ -126,6 +137,26 @@ pub enum Update {
     Add,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fold {
+    Average,
+    Max,
+    Min,
+    /// The value of the last day, for example.
+    Last,
+    Sum,
+    /// How many different values a `Merkmal` has where there is a figure at all.
+    Distinct,
+}
+
+/// `zusammenfassen`: how a `Kennzahl` becomes one value for several rows, other than by a sum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Total {
+    pub fold: Fold,
+    /// The `Merkmal` that it goes over, such as the day. Everything else is summed before.
+    pub over: Option<(String, usize)>,
+}
+
 /// A column of a delivered file, or a `Kennzahl`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
@@ -140,6 +171,9 @@ pub struct Field {
     pub label: String,
     pub update: Update,
     pub unit: Option<String>,
+    /// The `Merkmal` that says the unit, if rows have different ones.
+    pub unit_of: Option<(String, usize)>,
+    pub total: Option<Total>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -503,6 +537,13 @@ impl Project {
     pub fn base<'a>(&'a self, name: &'a str) -> &'a str {
         self.hierarchies.get(name).map_or(name, |h| &h.of.0)
     }
+
+    /// The `Merkmal` whose values and `Stammdaten` this one shares because of `attribut`, or the name itself.
+    pub fn refers<'a>(&'a self, name: &'a str) -> &'a str {
+        let next = |n: &&'a str| self.traits.get(*n)?.attribute.as_ref().map(|a| a.field.0.as_str());
+        // Files can go round in a circle.
+        std::iter::successors(Some(name), next).take(10).last().unwrap_or(name)
+    }
 }
 
 /// Lower-case ASCII letters, digits and underscores, starting with a letter.
@@ -839,6 +880,51 @@ impl Reader<'_> {
         found
     }
 
+    /// `einheit: kg` or `{merkmal: einheit}`.
+    fn unit(&mut self) -> (Option<String>, Option<(String, usize)>) {
+        let Some(Node { value: Value::Map(entries), line }) = self.get("einheit") else { return (self.text("einheit").map(|t| t.0), None) };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["merkmal"]);
+        (None, inner.required("merkmal"))
+    }
+
+    /// `zusammenfassen: maximum` or `{letzter: stichtag}`.
+    fn total(&mut self) -> Option<Total> {
+        const NAMES: [(&str, Option<Fold>); 6] = [
+            ("summe", None), ("durchschnitt", Some(Fold::Average)), ("maximum", Some(Fold::Max)), ("minimum", Some(Fold::Min)), ("letzter", Some(Fold::Last)),
+            ("verschiedene", Some(Fold::Distinct)),
+        ];
+        let node = self.get("zusammenfassen")?;
+        let line = node.line;
+        let (name, over) = match node.value {
+            Value::Text(name) => (name, None),
+            Value::Map(mut one) if one.len() == 1 && matches!(one[0].1.value, Value::Text(_)) => {
+                let (name, of) = one.remove(0);
+                let Value::Text(t) = of.value else { return None };
+                (name, Some((t, of.line)))
+            }
+            _ => {
+                self.problem(line, "'zusammenfassen' ist summe, durchschnitt, maximum oder minimum, oder nennt dazu ein Merkmal, etwa {letzter: stichtag} oder {verschiedene: person}");
+                return None;
+            }
+        };
+        let Some((_, fold)) = NAMES.iter().find(|n| n.0 == name) else {
+            let names: Vec<_> = NAMES.iter().map(|n| n.0).collect();
+            self.problem(line, format!("'zusammenfassen' kann nicht '{name}' sein. Erlaubt sind: {}", names.join(", ")));
+            return None;
+        };
+        if *fold == Some(Fold::Last) && over.is_none() {
+            self.problem(line, "'letzter' braucht ein Merkmal, etwa {letzter: stichtag}");
+        }
+        if *fold == Some(Fold::Distinct) && over.is_none() {
+            self.problem(line, "'verschiedene' braucht das Merkmal, dessen Werte gezählt werden, etwa {verschiedene: person}");
+        }
+        if fold.is_none() && over.is_some() {
+            self.problem(line, "eine Summe geht immer über alles und nennt kein Merkmal");
+        }
+        Some(Total { fold: (*fold)?, over })
+    }
+
     fn ty(&mut self, key: &str) -> Option<Type> {
         let (text, line) = self.required(key)?;
         let ty = Type::parse(&text);
@@ -876,12 +962,13 @@ impl Reader<'_> {
                 inner.problem(n.line, "'spalte' und 'aus_dateiname' gehen nicht zusammen");
             }
             let heading = inner.text("spalte").map_or(name.clone(), |t| t.0);
-            let unit = inner.text("einheit").map(|t| t.0);
+            let (unit, unit_of) = inner.unit();
+            let total = inner.total();
             let label = inner.text("bezeichnung").map_or(String::new(), |t| t.0);
             let update = inner.one_of("aktualisieren", &[("ueberschreiben", Update::Overwrite), ("addieren", Update::Add)]);
             let update = update.unwrap_or(Update::Overwrite);
             if let Some(ty) = ty {
-                fields.push(Field { name, ty, line, heading, label, from_name, update, unit });
+                fields.push(Field { name, ty, line, heading, label, from_name, update, unit, unit_of, total });
             }
         }
         fields
@@ -955,10 +1042,43 @@ impl Reader<'_> {
             return None;
         };
         let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-        inner.only(&["aus", "teil"]);
+        inner.only(&["aus", "teil", "beginnt", "benannt_nach"]);
         let of = inner.required("aus");
         let part = if inner.get("teil").is_some() { inner.one_of("teil", &Part::NAMES) } else { inner.required("teil").and(None) };
-        Some(Derived { of: of?, part: part? })
+        let begins = inner.text("beginnt").map(|(text, line)| {
+            let month = text.parse::<i64>().ok().filter(|m| (1..=12).contains(m));
+            if month.is_none() {
+                inner.problem(line, "'beginnt' ist der Monat, in dem das Jahr anfängt, von 1 bis 12");
+            } else if part.is_some_and(|p| !p.of_year()) {
+                inner.problem(line, "'beginnt' passt nur zu jahr, quartal, kalenderquartal und kalendermonat");
+            }
+            month.unwrap_or(1)
+        });
+        let by_end = inner.one_of("benannt_nach", &[("anfang", false), ("ende", true)]);
+        if let Some(n) = inner.get("benannt_nach").filter(|_| begins.is_none()) {
+            inner.problem(n.line, "'benannt_nach' braucht 'beginnt'");
+        }
+        let begins = begins.unwrap_or(1);
+        Some(Derived { of: of?, part: part?, begins, by_end: by_end == Some(true) && begins > 1 })
+    }
+
+    /// `attribut: {von: lieferant, feld: land}`.
+    fn attribute(&mut self) -> Option<Attribute> {
+        let node = self.get("attribut")?;
+        let line = node.line;
+        let Value::Map(entries) = node.value else {
+            self.problem(line, "'attribut' muss so aussehen: {von: lieferant, feld: land}");
+            return None;
+        };
+        for other in ["typ", "stammdaten", "text", "zeit"] {
+            if let Some(n) = self.get(other) {
+                self.problem(n.line, format!("'{other}' und 'attribut' gehen nicht zusammen. Was für die Werte gilt, steht bei dem Merkmal, das 'feld' nennt"));
+            }
+        }
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["von", "feld"]);
+        let (of, field) = (inner.required("von"), inner.required("feld"));
+        Some(Attribute { of: of?, field: field? })
     }
 
     /// `erlaubt: monate`, `stammdaten`, a list of values or `{von: ..., bis: ...}`.
@@ -1064,9 +1184,11 @@ impl Project {
         let mut p = Project { root: root.into(), ..Project::default() };
         let mut problems = Vec::new();
         p.traits = each(root, TRAITS, &mut problems, |r| {
-            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt", "zeit"]);
+            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt", "zeit", "attribut"]);
             let time = r.get("zeit").map(|n| n.line);
-            let ty = if time.is_some() && r.get("typ").is_none() { Type::INTEGER } else { r.ty("typ")? };
+            let (derived, attribute) = (r.derived(), r.attribute());
+            let implied = derived.as_ref().map_or(Type::INTEGER, |d| d.part.ty());
+            let ty = if (time.is_some() || r.get("attribut").is_some()) && r.get("typ").is_none() { implied } else { r.ty("typ")? };
             if ty == Type::FLOAT {
                 r.problem(r.line, "ein Merkmal kann keine Gleitkommazahl sein, weil sich solche Werte nicht sicher vergleichen lassen");
             }
@@ -1075,18 +1197,27 @@ impl Project {
             if let (None, Some((_, line))) = (&master, &text) {
                 r.problem(*line, "'text' nennt eine Spalte der Stammdaten, aber 'stammdaten' fehlt");
             }
-            let (derived, mut allowed) = (r.derived(), r.allowed(ty, master.is_some()));
+            let mut allowed = r.allowed(ty, master.is_some());
             if let Some(line) = time {
-                if ty != Type::INTEGER {
-                    r.problem(line, "'zeit' ergibt ganze Zahlen und braucht 'typ: ganzzahl' oder keine Angabe");
+                if ty != implied {
+                    r.problem(line, format!("dieser Teil der Zeit hat den Typ {0}. Schreib 'typ: {0}' oder lass die Angabe weg", implied.name()));
                 }
                 if master.is_some() {
                     r.problem(line, "'zeit' und 'stammdaten' gehen nicht zusammen");
                 }
             }
-            allowed = allowed.or_else(|| derived.as_ref().map(|d| d.part.allowed()));
-            Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, derived, line: r.line })
+            allowed = allowed.or_else(|| derived.as_ref().and_then(|d| d.part.allowed()));
+            Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, derived, attribute, line: r.line })
         })?;
+        let own: Vec<_> = p.traits.iter().filter(|(_, t)| t.attribute.is_some()).filter_map(|(n, _)| {
+            let of = p.traits.get(p.refers(n))?;
+            Some((n.clone(), of.ty, of.master.clone(), of.text.clone()))
+        }).collect();
+        for (name, ty, master, text) in own {
+            if let Some(t) = p.traits.get_mut(&name) {
+                (t.ty, t.master, t.text) = (ty, master, text);
+            }
+        }
         for (name, t) in &mut p.traits {
             if t.label.is_empty() {
                 t.label.clone_from(name);
@@ -1332,12 +1463,12 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         t.attributes = r.list("felder");
         // Master data often has none.
         if r.get("kennzahlen").is_some() {
-            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit", "bezeichnung"]);
+            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit", "bezeichnung", "zusammenfassen"]);
         }
     } else {
         r.only(&["tabelle", "art", "merkmale", "kennzahlen", "regeln", "aus"]);
         t.key = r.required_list("merkmale");
-        t.fields = r.fields("kennzahlen", &["typ", "einheit", "bezeichnung"]);
+        t.fields = r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "zusammenfassen"]);
     }
     t.rules = r.rules();
     for f in &t.fields {

@@ -86,6 +86,28 @@ regeln:                      # SQL conditions on the columns
 aus: umrechnungen/absatz.sql
 ```
 
+**Figures that do not add up.** A `Kennzahl` is summed unless `zusammenfassen` says otherwise:
+
+```yaml
+kennzahlen:
+  bestand: {typ: ganzzahl, zusammenfassen: {letzter: tag}}         # a stock: the one of the last day
+  leistung: {typ: "dezimal(15,1)", zusammenfassen: {maximum: zeitpunkt}}  # the peak of a plant
+  temperatur: {typ: "dezimal(5,1)", zusammenfassen: durchschnitt}  # of all rows
+  personen: {typ: ganzzahl, zusammenfassen: {verschiedene: person}}  # each person once
+```
+
+- `maximum`, `minimum` and `durchschnitt` look at every row. With a `merkmal`, the values are first summed for each of its values, for example over all warehouses of a day, and then the largest, smallest, average or last of these sums counts. `letzter` always needs one.
+- `letzter` takes the last value of the `merkmal` that has any value in the line. So each delivery should contain the whole stock, not only what changed.
+- `verschiedene` counts the values of the `merkmal` in the rows that have the figure at all, whatever it is. So let the SQL write `1 AS personen`. Rows without a value of the `merkmal` do not count.
+- Subtotals, nodes, `hoechstens`, tiles and formulas compute such figures from all rows behind a line, not from the lines above it. An average of whole numbers has 2 decimal places.
+- They cannot be planned or used with `kumuliert`. All tables of a `sicht` must say the same about a figure.
+
+**Different units.** If rows of one figure have different units or currencies, a `Merkmal` says which: `einheit: {merkmal: mengeneinheit}` instead of `einheit: kg`. It can be a column of the table or come from master data, such as the unit of a material.
+
+- Each cell of a report shows its unit. Where several come together stands `*` instead of a sum, and formulas with it stay empty. An unknown unit differs from every other one. Rows without a value do not count.
+- In the Excel file the unit is part of the number format, so the cell stays a number. The CSV file has only the numbers, so put the unit into `zeilen` there. A chart draws each unit by itself.
+- Nothing is converted. Do that in the SQL of the table, for example with a table of exchange rates. Such a figure cannot be planned or used with `kumuliert`.
+
 Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbooks and `.parquet` as Parquet. Neither has the four keys from `trennzeichen` to `zeichensatz`. A workbook can have `blatt: "Kosten 2027"`, otherwise the first sheet is read; with `vorschlag` that is `--blatt`. `kopfzeile: 3` says in which line the headings are, if not in the first one that has content. A cell counts as it is shown, so formulas deliver their last saved results.
 
 **Several files of one kind.** `datei: daten/absatz_*.csv` loads every file whose name fits, each as a delivery, in the order of the names. `*` stands for any text, may occur once and only in the name of the file, and capitals make no difference. A new file only has to be put into the folder. If it comes later than one that sorts behind it, it still counts as the later delivery. A file that was changed after it was loaded is another delivery, as always. `vorschlag` proposes such a pattern for files with a year at the end of the name. If a file only is another delivery of a table that is there, `vorschlag` says so.
@@ -248,15 +270,25 @@ Its `felder` are then available in every report and planning whose `sicht` has t
 
 If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one. A report uses the row of today (UTC), or of its `stichtag: 2027-01-31`; a planning always uses today. To keep what was true on the day of each booking, store the attribute with an `umrechnung`.
 
+**The same column of two tables.** Customers and suppliers both have a `land`. The plain name stands for one of them, and `pruefen` gives a hint. A `merkmal` of its own reaches the other one:
+
+```yaml
+merkmal: lieferland
+bezeichnung: Land des Lieferanten
+attribut: {von: lieferant, feld: land}
+```
+
+It has the type, `stammdaten` and texts of `land`, so these are not repeated. Its attributes need such a `merkmal` too: `{von: lieferland, feld: kontinent}`.
+
 **Levels** can simply be attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything.
 
-### Year and quarter
+### Year, quarter and other parts of a time
 
 A `merkmal` with `zeit` follows from another one, so no table has to compute it:
 
 ```yaml
 merkmal: jahr
-zeit: {aus: monat, teil: jahr}
+zeit: {aus: monat, teil: jahr}   # a financial year from April: {aus: monat, teil: jahr, beginnt: 4}
 ```
 
 | `teil` | Values |
@@ -265,13 +297,16 @@ zeit: {aus: monat, teil: jahr}
 | `quartal` | 20271, the first quarter of 2027 |
 | `monat` | 202701 |
 | `kalenderquartal`, `kalendermonat` | 1 to 4, 1 to 12: with `spalten: jahr` they put years side by side |
+| `tag`, `stunde` | 2027-01-31, 0 to 23; only from a `zeitpunkt` |
+| `wochentag` | 1 to 7, from Monday; from a `datum` or `zeitpunkt` |
 
-`aus` is a `datum`, a `zeitpunkt` or a month like 202701 with `erlaubt: monate`. The last one cannot give a `monat`. `typ` can be left out.
+`aus` is a `datum`, a `zeitpunkt` or a month like 202701 with `erlaubt: monate`. The last one gives only the parts of a year. `typ` can be left out.
 
 - Every report, filter, `werte` of a role and planning whose `sicht` has the month can use them. So a planning by month can stand beside `ist` by year.
 - If a table has a column of that name itself, it counts only in rows without the month, for example costs that are known only by year.
-- A planning takes only one of them, because year and month typed separately could contradict each other. To plan by month and read by quarter, plan by `monat`.
-- `vorschlag` adds `jahr` and `quartal` when it adds a month. A financial year that begins in another month is not possible yet.
+- A planning takes only one of them, because year and month typed separately could contradict each other. Only `stunde` goes with all others, and `wochentag` with all but the day. To plan by month and read by quarter, plan by `monat`.
+- `vorschlag` adds `jahr` and `quartal` when it adds a month.
+- With `beginnt: 4` a year begins in April. That goes for `jahr`, `quartal`, `kalenderquartal` and `kalendermonat`, which then count from there: April is 1. The year from April 2027 to March 2028 is 2027, or 2028 with `benannt_nach: ende`. Calendar and financial year can be two `merkmale` of the same month.
 
 ### Allowed values
 
