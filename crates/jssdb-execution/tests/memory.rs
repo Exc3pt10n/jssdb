@@ -1,10 +1,10 @@
 //! Compares the memory that queries really take with their limit. This is a file of its
 //! own with a single test, because the allocator counts for the whole process.
 
-use jssdb_execution::{Backend, Limits, VectorOptions, execute};
-use jssdb_jqir::{AggFunc, SortKey, WindowFunc, Windowed, build::*, validate};
+use jssdb_execution::{Backend, Limits, VectorOptions, execute, share};
+use jssdb_jqir::{AggFunc, JoinKind, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, build::*, validate};
 use jssdb_storage::{Database, Table};
-use jssdb_types::{DataType, Error, Field, Value};
+use jssdb_types::{Cancel, DataType, Error, Field, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -62,7 +62,11 @@ fn queries_stay_near_their_limit() {
     let count = || vec![agg("n", AggFunc::Count, None)];
     let renamed = || some().project(vec![("a", col(0)), ("b", col(1)), ("c", col(2)), ("d", col(3))]);
     let joined = |on| all().join(renamed(), &[on]).filter(cmp(jssdb_jqir::CmpOp::Lt, col(3), col(7))).aggregate(vec![], count());
+    let part = some().aggregate(vec![("g", col(3))], vec![agg("s", AggFunc::Sum, Some(col(2)))]);
+    let twice = part.clone().join_as(JoinKind::Semi, part.clone(), &[(0, 0)], None).aggregate(vec![], count());
     let shapes = [
+        ("shared", twice),
+        ("recursion", scan("r", &[0]).aggregate(vec![], count())),
         ("rows", some()),
         ("sort", some().sort(vec![SortKey { column: 1, descending: false, nulls_first: false }])),
         ("sort, then count", some().sort(vec![SortKey { column: 3, descending: false, nulls_first: false }]).limit(300_000).aggregate(vec![], count())),
@@ -81,14 +85,28 @@ fn queries_stay_near_their_limit() {
     ];
     let mut worst: f64 = 0.0;
     for (name, node) in shapes {
-        let plan = validate(node.into_plan(&db), &db).unwrap();
+        let plan = if name == "recursion" {
+            let step = scan("r", &[0, 1, 2, 3]).filter(cmp(jssdb_jqir::CmpOp::Lt, col(0), int(0)));
+            let recursions = vec![Recursion { name: "r".into(), distinct: true, first: some(), step }];
+            Plan { recursions, root: node, ..all().into_plan(&db) }
+        } else {
+            node.into_plan(&db)
+        };
+        let plan = validate(plan, &db).unwrap();
+        let parts: Vec<Node> = (name == "shared").then(|| part.clone()).into_iter().collect();
         for threads in [1, 8] {
             let mut finished = 0;
             for limit in [1, 4, 16, 32, 64, 128, 256, 1024].map(|m| m * MIB) {
                 let before = NOW.load(Relaxed);
                 PEAK.store(before, Relaxed);
-                let options = VectorOptions::default().with_threads(threads);
-                let r = execute(&plan, &db, Backend::Vectorized(options), Limits { max_bytes: limit });
+                let (backend, limits) = (Backend::Vectorized(VectorOptions::default().with_threads(threads)), Limits { max_bytes: limit });
+                let r = match share(&plan, &parts, &db, backend, limits, &Cancel::new()).unwrap() {
+                    Some(p) => {
+                        assert!(p.limits.max_bytes < limit - 10 * MIB, "what is kept counts");
+                        execute(&p.plan, &p.db, backend, p.limits)
+                    }
+                    None => execute(&plan, &db, backend, limits),
+                };
                 let peak = PEAK.load(Relaxed) - before;
                 let ok = match r {
                     Ok(_) => true,

@@ -1,16 +1,14 @@
 //! Parts of a plan that are computed once and used several times.
 
-use crate::{Backend, Limits, execute_with};
+use crate::memory::{heap, rows_bytes, table_bytes};
+use crate::{Backend, Limits, Prepared, execute_with};
 use jssdb_jqir::{Node, Plan, ValidatedPlan, validate};
 use jssdb_storage::{Database, Table};
 use jssdb_types::{Cancel, Error, Result};
 
-/// More rows than this are not kept, since nothing counts the memory they take.
-const MAX_ROWS: usize = 1_000_000;
-
 /// Compute `parts` of a plan. The rest is then a plan on a database that has them as tables. `None` if
-/// that is no use: the plan as a whole then also gives the right error, if there is one.
-pub fn share(plan: &ValidatedPlan, parts: &[Node], db: &Database, backend: Backend, limits: Limits, cancel: &Cancel) -> Result<Option<(ValidatedPlan, Database)>> {
+/// that fails, also for lack of memory: the plan as a whole then gives the result or the right error.
+pub fn share(plan: &ValidatedPlan, parts: &[Node], db: &Database, backend: Backend, limits: Limits, cancel: &Cancel) -> Result<Option<Prepared>> {
     if parts.is_empty() || !plan.plan().recursions.is_empty() {
         return Ok(None);
     }
@@ -18,26 +16,29 @@ pub fn share(plan: &ValidatedPlan, parts: &[Node], db: &Database, backend: Backe
     match compute(plan, parts, db, backend, limits, cancel) {
         Err(e @ (Error::Cancelled | Error::DeadlineExceeded)) => Err(e),
         Err(_) => Ok(None),
-        done => done,
+        Ok(p) => Ok(Some(p)),
     }
 }
 
-fn compute(plan: &ValidatedPlan, parts: &[Node], db: &Database, backend: Backend, limits: Limits, cancel: &Cancel) -> Result<Option<(ValidatedPlan, Database)>> {
+fn compute(plan: &ValidatedPlan, parts: &[Node], db: &Database, backend: Backend, limits: Limits, cancel: &Cancel) -> Result<Prepared> {
+    let mut kept = 0;
     let (mut db, mut tables, mut scans) = (db.clone(), plan.plan().tables.clone(), Vec::new());
     for part in parts {
         let p = validate(Plan { root: part.clone(), ..plan.plan().clone() }, &db)?;
         let schema = p.output_schema().clone();
-        let rows = execute_with(&p, &db, backend, limits, cancel)?.rows;
-        if rows.len() > MAX_ROWS {
-            return Ok(None);
-        }
+        let rows = execute_with(&p, &db, backend, limits.less(kept)?, cancel)?.rows;
+        // For a moment there are both. No value takes more than 9 bytes, besides its text.
+        let size: usize = rows.iter().flatten().map(|v| 9 + heap(v)).sum();
+        limits.less(kept + rows_bytes(&rows) + size)?;
+        let table = Table::from_rows(schema.fields.clone(), &rows)?;
+        kept += table_bytes(&table);
         let name = (0..).map(|i| format!("shared {i}")).find(|n| db.table(n).is_none()).expect("there are fewer tables");
         tables.push((name.clone(), schema.fingerprint()));
         scans.push(Node::Scan { table: name.clone(), columns: (0..schema.fields.len()).collect() });
-        db.insert(name, Table::from_rows(schema.fields, &rows)?);
+        db.insert(name, table);
     }
     let root = replace(plan.root(), parts, &scans);
-    Ok(Some((validate(Plan { tables, root, recursions: vec![] }, &db)?, db)))
+    Ok(Prepared { plan: validate(Plan { tables, root, recursions: vec![] }, &db)?, db, limits: limits.less(kept)? })
 }
 
 fn replace(n: &Node, parts: &[Node], scans: &[Node]) -> Node {

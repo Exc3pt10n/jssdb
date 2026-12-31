@@ -122,9 +122,12 @@ begin
   begin
     if CompareText(Pfad, Alt) <> 0 then
       Exit;                               { steht schon darin }
-    if (Pfad <> '') and (Pfad[Length(Pfad)] <> ';') then
-      Pfad := Pfad + ';';
-    Pfad := Pfad + Ordner;
+    if Pfad = '' then
+      Pfad := Ordner
+    else if Pfad[Length(Pfad)] = ';' then
+      Pfad := Pfad + Ordner + ';'         { damit beim Deinstallieren das alte Semikolon am Ende bleibt }
+    else
+      Pfad := Pfad + ';' + Ordner;
   end;
   if Pfad = Alt then
     Exit;
@@ -149,6 +152,15 @@ begin
   if not Startet then
     SuppressibleMsgBox('JSSDB wurde kopiert, startet auf diesem Rechner aber nicht (' + Grund + ').'#13#10#13#10 +
       'So ist es nicht benutzbar. Bitte melde diesen Text und deinstalliere JSSDB wieder.', mbCriticalError, MB_OK, IDOK);
+end;
+
+{ Auch wer ohne Fenster installiert, soll es merken. }
+function GetCustomSetupExitCode: Integer;
+begin
+  if Startet then
+    Result := 0
+  else
+    Result := 100;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
