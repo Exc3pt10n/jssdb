@@ -93,10 +93,12 @@ kennzahlen:
   bestand: {typ: ganzzahl, zusammenfassen: {letzter: tag}}         # a stock: the one of the last day
   leistung: {typ: "dezimal(15,1)", zusammenfassen: {maximum: zeitpunkt}}  # the peak of a plant
   temperatur: {typ: "dezimal(5,1)", zusammenfassen: durchschnitt}  # of all rows
+  personen: {typ: ganzzahl, zusammenfassen: {verschiedene: person}}  # each person once
 ```
 
 - `maximum`, `minimum` and `durchschnitt` look at every row. With a `merkmal`, the values are first summed for each of its values, for example over all warehouses of a day, and then the largest, smallest, average or last of these sums counts. `letzter` always needs one.
 - `letzter` takes the last value of the `merkmal` that has any value in the line. So each delivery should contain the whole stock, not only what changed.
+- `verschiedene` counts the values of the `merkmal` in the rows that have the figure at all, whatever it is. So let the SQL write `1 AS personen`. Rows without a value of the `merkmal` do not count.
 - Subtotals, nodes, `hoechstens`, tiles and formulas compute such figures from all rows behind a line, not from the lines above it. An average of whole numbers has 2 decimal places.
 - They cannot be planned or used with `kumuliert`. All tables of a `sicht` must say the same about a figure.
 
@@ -267,6 +269,16 @@ text: produktname            # one of its felder, shown next to the value
 Its `felder` are then available in every report and planning whose `sicht` has the `merkmal`, as if the tables contained them: `zeilen: [produktgruppe, produkt]`. This goes on: if `produktgruppe` has `stammdaten` too, their columns are available as well. A column that the tables have themselves comes from there.
 
 If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one. A report uses the row of today (UTC), or of its `stichtag: 2027-01-31`; a planning always uses today. To keep what was true on the day of each booking, store the attribute with an `umrechnung`.
+
+**The same column of two tables.** Customers and suppliers both have a `land`. The plain name stands for one of them, and `pruefen` gives a hint. A `merkmal` of its own reaches the other one:
+
+```yaml
+merkmal: lieferland
+bezeichnung: Land des Lieferanten
+attribut: {von: lieferant, feld: land}
+```
+
+It has the type, `stammdaten` and texts of `land`, so these are not repeated. Its attributes need such a `merkmal` too: `{von: lieferland, feld: kontinent}`.
 
 **Levels** can simply be attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything.
 

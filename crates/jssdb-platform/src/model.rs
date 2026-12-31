@@ -87,7 +87,18 @@ pub struct Trait {
     pub allowed: Option<Domain>,
     /// `zeit`: it follows from another one.
     pub derived: Option<Derived>,
+    /// `attribut`: it is a column of the `Stammdaten` of another one, under its own name.
+    pub attribute: Option<Attribute>,
     pub line: usize,
+}
+
+/// Such as the country of the supplier, beside that of the customer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attribute {
+    /// The `Merkmal` that it says something about.
+    pub of: (String, usize),
+    /// The column of the `Stammdaten` of `of`. The `Merkmal` of that name says what the values are.
+    pub field: (String, usize),
 }
 
 /// Columns side by side, such as months, that become rows one below the other.
@@ -134,6 +145,8 @@ pub enum Fold {
     /// The value of the last day, for example.
     Last,
     Sum,
+    /// How many different values a `Merkmal` has where there is a figure at all.
+    Distinct,
 }
 
 /// `zusammenfassen`: how a `Kennzahl` becomes one value for several rows, other than by a sum.
@@ -524,6 +537,13 @@ impl Project {
     pub fn base<'a>(&'a self, name: &'a str) -> &'a str {
         self.hierarchies.get(name).map_or(name, |h| &h.of.0)
     }
+
+    /// The `Merkmal` whose values and `Stammdaten` this one shares because of `attribut`, or the name itself.
+    pub fn refers<'a>(&'a self, name: &'a str) -> &'a str {
+        let next = |n: &&'a str| self.traits.get(*n)?.attribute.as_ref().map(|a| a.field.0.as_str());
+        // Files can go round in a circle.
+        std::iter::successors(Some(name), next).take(10).last().unwrap_or(name)
+    }
 }
 
 /// Lower-case ASCII letters, digits and underscores, starting with a letter.
@@ -870,8 +890,9 @@ impl Reader<'_> {
 
     /// `zusammenfassen: maximum` or `{letzter: stichtag}`.
     fn total(&mut self) -> Option<Total> {
-        const NAMES: [(&str, Option<Fold>); 5] = [
+        const NAMES: [(&str, Option<Fold>); 6] = [
             ("summe", None), ("durchschnitt", Some(Fold::Average)), ("maximum", Some(Fold::Max)), ("minimum", Some(Fold::Min)), ("letzter", Some(Fold::Last)),
+            ("verschiedene", Some(Fold::Distinct)),
         ];
         let node = self.get("zusammenfassen")?;
         let line = node.line;
@@ -883,7 +904,7 @@ impl Reader<'_> {
                 (name, Some((t, of.line)))
             }
             _ => {
-                self.problem(line, "'zusammenfassen' ist summe, durchschnitt, maximum oder minimum, oder nennt dazu ein Merkmal, etwa {letzter: stichtag}");
+                self.problem(line, "'zusammenfassen' ist summe, durchschnitt, maximum oder minimum, oder nennt dazu ein Merkmal, etwa {letzter: stichtag} oder {verschiedene: person}");
                 return None;
             }
         };
@@ -894,6 +915,9 @@ impl Reader<'_> {
         };
         if *fold == Some(Fold::Last) && over.is_none() {
             self.problem(line, "'letzter' braucht ein Merkmal, etwa {letzter: stichtag}");
+        }
+        if *fold == Some(Fold::Distinct) && over.is_none() {
+            self.problem(line, "'verschiedene' braucht das Merkmal, dessen Werte gezählt werden, etwa {verschiedene: person}");
         }
         if fold.is_none() && over.is_some() {
             self.problem(line, "eine Summe geht immer über alles und nennt kein Merkmal");
@@ -1038,6 +1062,25 @@ impl Reader<'_> {
         Some(Derived { of: of?, part: part?, begins, by_end: by_end == Some(true) && begins > 1 })
     }
 
+    /// `attribut: {von: lieferant, feld: land}`.
+    fn attribute(&mut self) -> Option<Attribute> {
+        let node = self.get("attribut")?;
+        let line = node.line;
+        let Value::Map(entries) = node.value else {
+            self.problem(line, "'attribut' muss so aussehen: {von: lieferant, feld: land}");
+            return None;
+        };
+        for other in ["typ", "stammdaten", "text", "zeit"] {
+            if let Some(n) = self.get(other) {
+                self.problem(n.line, format!("'{other}' und 'attribut' gehen nicht zusammen. Was für die Werte gilt, steht bei dem Merkmal, das 'feld' nennt"));
+            }
+        }
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["von", "feld"]);
+        let (of, field) = (inner.required("von"), inner.required("feld"));
+        Some(Attribute { of: of?, field: field? })
+    }
+
     /// `erlaubt: monate`, `stammdaten`, a list of values or `{von: ..., bis: ...}`.
     fn allowed(&mut self, ty: Type, master: bool) -> Option<Domain> {
         let node = self.get("erlaubt")?;
@@ -1141,11 +1184,11 @@ impl Project {
         let mut p = Project { root: root.into(), ..Project::default() };
         let mut problems = Vec::new();
         p.traits = each(root, TRAITS, &mut problems, |r| {
-            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt", "zeit"]);
+            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt", "zeit", "attribut"]);
             let time = r.get("zeit").map(|n| n.line);
-            let derived = r.derived();
+            let (derived, attribute) = (r.derived(), r.attribute());
             let implied = derived.as_ref().map_or(Type::INTEGER, |d| d.part.ty());
-            let ty = if time.is_some() && r.get("typ").is_none() { implied } else { r.ty("typ")? };
+            let ty = if (time.is_some() || r.get("attribut").is_some()) && r.get("typ").is_none() { implied } else { r.ty("typ")? };
             if ty == Type::FLOAT {
                 r.problem(r.line, "ein Merkmal kann keine Gleitkommazahl sein, weil sich solche Werte nicht sicher vergleichen lassen");
             }
@@ -1164,8 +1207,17 @@ impl Project {
                 }
             }
             allowed = allowed.or_else(|| derived.as_ref().and_then(|d| d.part.allowed()));
-            Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, derived, line: r.line })
+            Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, derived, attribute, line: r.line })
         })?;
+        let own: Vec<_> = p.traits.iter().filter(|(_, t)| t.attribute.is_some()).filter_map(|(n, _)| {
+            let of = p.traits.get(p.refers(n))?;
+            Some((n.clone(), of.ty, of.master.clone(), of.text.clone()))
+        }).collect();
+        for (name, ty, master, text) in own {
+            if let Some(t) = p.traits.get_mut(&name) {
+                (t.ty, t.master, t.text) = (ty, master, text);
+            }
+        }
         for (name, t) in &mut p.traits {
             if t.label.is_empty() {
                 t.label.clone_from(name);

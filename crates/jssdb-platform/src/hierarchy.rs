@@ -93,7 +93,7 @@ impl Tree {
                 let label = t.attributes.iter().any(|(a, _)| a == LABEL);
                 let since = t.key.get(1).map(|k| k.0.as_str());
                 let columns: Vec<_> = [PARENT, LABEL].into_iter().take(1 + usize::from(label)).map(String::from).collect();
-                normal(&from_table(name, table, &master_sql(table, NODE, since, &columns, day), db)?, ty)
+                normal(&from_table(name, table, &master_sql(table, NODE, since, &columns, &columns, day), db)?, ty)
             }
         };
         // Files are checked with the model, but the rows of a table can say '1' and '01'.

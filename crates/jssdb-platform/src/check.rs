@@ -9,7 +9,7 @@ use crate::calendar::{Derived, Part};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Computed, Fold, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, hint};
+use crate::model::{Attribute, Computed, Fold, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::{Meaning, Value};
@@ -27,8 +27,12 @@ pub struct Columns {
 struct Master<'a> {
     of: String,
     table: &'a str,
+    /// The first part of the key of the table.
+    key: &'a str,
     /// The second part of the key, if values change over time: the day from which they hold.
     since: Option<&'a str>,
+    columns: Vec<String>,
+    /// What the columns are called outside the table.
     attributes: Vec<String>,
 }
 
@@ -118,10 +122,20 @@ impl Project {
             at += 1;
             let Some(master) = self.traits.get(&name).and_then(|t| t.master.as_ref()) else { continue };
             let Some((table, t)) = self.tables.get_key_value(&master.0) else { continue };
-            let attributes: Vec<_> = t.attributes.iter().map(|(a, _)| a).filter(|a| !known.contains(a)).cloned().collect();
-            if !attributes.is_empty() {
+            // The key as it lives in the model, not in `known`.
+            let key = self.traits.get_key_value(self.refers(&name)).map_or("", |k| k.0);
+            // With `attribut` the columns of the other table would say something else than elsewhere.
+            let mut all: Vec<(String, String)> = Vec::new();
+            if key == name {
+                all.extend(t.attributes.iter().filter(|(a, _)| !known.contains(a)).map(|(a, _)| (a.clone(), a.clone())));
+            }
+            let own = self.traits.iter().filter_map(|(n, o)| Some((n, o.attribute.as_ref().filter(|a| a.of.0 == name)?)));
+            all.extend(own.filter(|(n, _)| !known.contains(n)).map(|(n, a)| (a.field.0.clone(), n.clone())));
+            all.retain(|(c, _)| t.attributes.iter().any(|(a, _)| a == c));
+            if !all.is_empty() {
+                let (columns, attributes): (Vec<_>, Vec<_>) = all.into_iter().unzip();
                 known.extend(attributes.iter().cloned());
-                out.push(Master { of: name, table, since: t.key.get(1).map(|k| k.0.as_str()), attributes });
+                out.push(Master { of: name, table, key, since: t.key.get(1).map(|k| k.0.as_str()), columns, attributes });
             }
         }
         out
@@ -180,7 +194,7 @@ impl Attributes {
         let mut names = columns.traits.clone();
         for m in p.master_data(&columns) {
             names.extend(m.attributes.iter().cloned());
-            let mut r = query(&format!("SELECT * FROM {} AS stamm", master_sql(m.table, &m.of, m.since, &m.attributes, day)), db)?;
+            let mut r = query(&format!("SELECT * FROM {} AS stamm", master_sql(m.table, m.key, m.since, &m.columns, &m.attributes, day)), db)?;
             let key = r.schema.fields.remove(0);
             let rows = r.rows.into_iter().map(|mut row| (key.show(&row.remove(0)), row)).collect();
             masters.push(Lookup { of: m.of, key, names: m.attributes, rows });
@@ -210,6 +224,34 @@ impl Attributes {
         }
         known
     }
+}
+
+/// What is allowed but perhaps not meant: two `Stammdaten` of a view with a column of the same name.
+pub fn hints(p: &Project) -> Vec<Problem> {
+    let mut out = BTreeMap::new();
+    for view in p.views.keys() {
+        let mut from: BTreeMap<String, String> = BTreeMap::new();
+        for m in p.master_data(&p.stored_columns(view)) {
+            m.attributes.iter().for_each(|a| drop(from.insert(a.clone(), m.of.clone())));
+        }
+        for name in p.view_columns(view).traits {
+            let Some(t) = p.traits.get(&name).filter(|t| t.attribute.is_none()) else { continue };
+            let Some((master, line)) = &t.master else { continue };
+            for (a, _) in p.tables.get(master).into_iter().flat_map(|t| &t.attributes) {
+                // The text stands next to the value anyway.
+                let shown = t.text.as_ref().is_some_and(|t| t.0 == *a);
+                let named = p.traits.values().filter_map(|t| t.attribute.as_ref()).any(|o| o.of.0 == name && o.field.0 == *a);
+                let Some(other) = from.get(a).filter(|o| **o != name && !shown && !named) else { continue };
+                out.entry((name.clone(), a.clone())).or_insert_with(|| Problem {
+                    file: format!("merkmale/{name}.yaml"),
+                    line: *line,
+                    message: format!(
+                        "Hinweis: '{a}' kommt in der Sicht '{view}' aus den Stammdaten von '{other}'. Für das von '{name}' braucht es ein eigenes Merkmal, etwa '{name}_{a}' mit 'attribut: {{von: {name}, feld: {a}}}'"),
+                });
+            }
+        }
+    }
+    out.into_values().collect()
 }
 
 /// Everything that is wrong, in the order of files and lines.
@@ -358,8 +400,11 @@ impl Checker<'_> {
     }
 
     fn master(&mut self, name: &str, t: &Trait) {
-        let Some((master, line)) = &t.master else { return };
         let file = format!("merkmale/{name}.yaml");
+        if let Some(a) = &t.attribute {
+            return self.attribute(&file, a);
+        }
+        let Some((master, line)) = &t.master else { return };
         let Some(table) = self.p.tables.get(master) else {
             let hint = hint(master, self.p.tables.keys().map(String::as_str));
             return self.problem(&file, *line, format!("die Tabelle '{master}' gibt es nicht{hint}"));
@@ -378,6 +423,26 @@ impl Checker<'_> {
         if let Some((text, line)) = &t.text && !table.attributes.iter().any(|(a, _)| a == text) {
             let hint = hint(text, table.attributes.iter().map(|(a, _)| a.as_str()));
             self.problem(&file, *line, format!("'{text}' steht nicht in 'felder' der Tabelle '{master}'{hint}"));
+        }
+    }
+
+    /// `attribut: {von: lieferant, feld: land}`.
+    fn attribute(&mut self, file: &str, a: &Attribute) {
+        let p = self.p;
+        let Some(of) = p.traits.get(&a.of.0) else {
+            let hint = hint(&a.of.0, p.traits.keys().map(String::as_str));
+            return self.problem(file, a.of.1, format!("das Merkmal '{}' gibt es nicht{hint}", a.of.0));
+        };
+        let Some(table) = of.master.as_ref().map(|m| p.tables.get(&m.0)) else {
+            return self.problem(file, a.of.1, format!("'{}' hat keine Stammdaten, also auch keine Attribute", a.of.0));
+        };
+        // Another message says that the table is missing.
+        let Some(table) = table else { return };
+        if !table.attributes.iter().any(|(n, _)| *n == a.field.0) {
+            let hint = hint(&a.field.0, table.attributes.iter().map(|(n, _)| n.as_str()));
+            self.problem(file, a.field.1, format!("'{}' steht nicht in 'felder' der Stammdaten von '{}'{hint}", a.field.0, a.of.0));
+        } else if p.traits.get(p.refers(&a.field.0)).is_none_or(|t| t.attribute.is_some()) {
+            self.problem(file, a.field.1, format!("was '{}' bedeutet, dreht sich im Kreis oder ist unbekannt", a.field.0));
         }
     }
 
@@ -540,6 +605,9 @@ impl Checker<'_> {
                             };
                             if p.measure(name, &f.name).is_some_and(|first| how(first) != how(f)) {
                                 self.problem(&file, *line, format!("die Kennzahl '{}' hat in den Tabellen verschiedene Angaben bei 'zusammenfassen' oder 'einheit'", f.name));
+                            }
+                            if let Some(Total { fold: Fold::Distinct, over: Some((_, at)) }) = &f.total && f.ty != Type::INTEGER {
+                                self.problem(format!("tabellen/{table}.yaml"), *at, format!("'{}' zählt Werte und braucht 'typ: ganzzahl'", f.name));
                             }
                             for (of, at) in f.total.iter().filter_map(|t| t.over.as_ref()).chain(&f.unit_of).filter(|t| !known.contains(&t.0)) {
                                 let hint = hint(of, known.iter().map(String::as_str));
@@ -753,15 +821,17 @@ pub fn broken_sql(table: &str, r: &Rule) -> String {
     format!("SELECT * FROM {} WHERE NOT ({}\n)", ident(table), r.condition)
 }
 
-/// SQL with one row per value of a `Merkmal`: what its `Stammdaten` say on a day.
-pub fn master_sql(table: &str, of: &str, since: Option<&str>, columns: &[String], day: i64) -> String {
-    let columns: Vec<_> = std::iter::once(ident(of)).chain(columns.iter().map(|c| ident(c))).collect();
-    let (columns, table) = (columns.join(", "), ident(table));
+/// SQL with one row per value of a `Merkmal`: what its `Stammdaten` say on a day, with other `names` for their `columns`.
+pub fn master_sql(table: &str, of: &str, since: Option<&str>, columns: &[String], names: &[String], day: i64) -> String {
+    let (of, table) = (ident(of), ident(table));
+    let all = |name: &dyn Fn((&String, &String)) -> String| std::iter::once(of.clone()).chain(columns.iter().zip(names).map(name)).collect::<Vec<_>>().join(", ");
+    let columns = all(&|(c, n)| if c == n { ident(c) } else { format!("{} AS {}", ident(c), ident(n)) });
+    let names = all(&|(_, n)| ident(n));
     let Some(since) = since.map(ident) else { return format!("(SELECT {columns} FROM {table})") };
     format!(
-        "(SELECT {columns} FROM (SELECT {columns}, ROW_NUMBER() OVER (PARTITION BY {} ORDER BY {since} DESC) AS jssdb_rang \
+        "(SELECT {names} FROM (SELECT {columns}, ROW_NUMBER() OVER (PARTITION BY {of} ORDER BY {since} DESC) AS jssdb_rang \
          FROM {table} WHERE {since} <= DATE '{}') AS alle WHERE jssdb_rang = 1)",
-        ident(of), format_date(day))
+        format_date(day))
 }
 
 /// The texts to show next to the values of a `Merkmal`, by value as `Field::show` writes it.
@@ -769,7 +839,7 @@ pub fn texts(p: &Project, of: &str, day: i64, db: &Database) -> Result<HashMap<S
     let Some(t) = p.traits.get(of) else { return Ok(HashMap::new()) };
     let (Some((master, _)), Some((text, _))) = (&t.master, &t.text) else { return Ok(HashMap::new()) };
     let since = p.tables.get(master).and_then(|t| t.key.get(1)).map(|k| k.0.as_str());
-    let r = query(&format!("SELECT * FROM {} AS texte", master_sql(master, of, since, std::slice::from_ref(text), day)), db)?;
+    let r = query(&format!("SELECT * FROM {} AS texte", master_sql(master, p.refers(of), since, std::slice::from_ref(text), std::slice::from_ref(text), day)), db)?;
     let show = |row: &Vec<Value>| (row[1] != Value::Null).then(|| (r.schema.fields[0].show(&row[0]), r.schema.fields[1].show(&row[1])));
     Ok(r.rows.iter().filter_map(show).collect())
 }
@@ -824,8 +894,8 @@ fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], da
     for (i, m) in used.iter().rev().enumerate() {
         let (alias, of) = (format!("stamm{i}"), ident(&m.of));
         let from = places.get(m.of.as_str()).cloned().unwrap_or_else(|| format!("basis.{of}"));
-        let table = master_sql(m.table, &m.of, m.since, &m.attributes, day);
-        sql.push_str(&format!(" LEFT JOIN {table} AS {alias} ON {alias}.{of} = {from}"));
+        let table = master_sql(m.table, m.key, m.since, &m.columns, &m.attributes, day);
+        sql.push_str(&format!(" LEFT JOIN {table} AS {alias} ON {alias}.{} = {from}", ident(m.key)));
         m.attributes.iter().for_each(|a| drop(places.insert(a, format!("{alias}.{}", ident(a)))));
     }
     for (name, d) in &derived {

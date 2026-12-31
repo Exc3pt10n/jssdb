@@ -2723,8 +2723,9 @@ fn stocks(rows: &str) -> Folder {
   mittel: {typ: ganzzahl, zusammenfassen: {durchschnitt: tag}}
   kleinster: {typ: ganzzahl, zusammenfassen: minimum}
   grad: {typ: \"dezimal(9,1)\", zusammenfassen: durchschnitt}
+  orte: {typ: ganzzahl, zusammenfassen: {verschiedene: ort}}
 aus: umrechnungen/lager.sql\n");
-    f.write("p/umrechnungen/lager.sql", "SELECT tag, ort, ware, bestand AS menge, bestand, bestand AS spitze, bestand AS mittel, bestand AS kleinster, grad FROM lager_roh");
+    f.write("p/umrechnungen/lager.sql", "SELECT tag, ort, ware, bestand AS menge, bestand, bestand AS spitze, bestand AS mittel, bestand AS kleinster, grad, bestand AS orte FROM lager_roh");
     f.write("p/merkmale/tag.yaml", "merkmal: tag\ntyp: datum\n");
     f.write("p/merkmale/monat.yaml", "merkmal: monat\nzeit: {aus: tag, teil: monat}\n");
     f.write("p/merkmale/ort.yaml", "merkmal: ort\ntyp: text\n");
@@ -2776,6 +2777,8 @@ Summe           27   14,33
     wrong("p/tabellen/lager.yaml", "{letzter: tag}", "letzter", "'letzter' braucht ein Merkmal");
     wrong("p/tabellen/lager.yaml", "{letzter: tag}", "{letzter: tagg}", "meinst du 'tag'");
     wrong("p/tabellen/lager.yaml", "{letzter: tag}", "{summe: tag}", "nennt kein Merkmal");
+    wrong("p/tabellen/lager.yaml", "{verschiedene: ort}", "verschiedene", "braucht das Merkmal, dessen Werte");
+    wrong("p/tabellen/lager.yaml", "orte: {typ: ganzzahl", "orte: {typ: \"dezimal(9,2)\"", "braucht 'typ: ganzzahl'");
     wrong("p/tabellen/lager.yaml", "{letzter: tag}", "median", "Erlaubt sind: summe");
     f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nzeilen: [tag]\nkennzahlen: [bestand]\nberechnet: {lauf: {kumuliert: bestand}}\n");
     assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("nicht aufsummieren"));
@@ -2836,6 +2839,77 @@ Alles                   *
     assert!(e.contains("das 'menge' braucht, meinst du 'einheit'"), "{e}");
 }
 
+/// Customer and supplier both have a country, and countries have a continent.
+#[test]
+fn the_same_column_of_two_master_data() {
+    let f = Folder::new("attributes");
+    let table = |name: &str, key: &str, fields: &str, data: &str| {
+        let all: Vec<&str> = key.split(", ").chain(fields.split(", ")).collect();
+        let list: String = all.iter().map(|c| format!("  {c}: {}\n", if *c == "gueltig_ab" { "datum" } else { "text" })).collect();
+        f.write(&format!("p/daten/{name}.csv"), format!("{}\n{data}", all.join(",")));
+        f.write(&format!("p/tabellen/{name}_roh.yaml"), format!("tabelle: {name}_roh\nart: rohdaten\ndatei: daten/{name}.csv\nfelder:\n{list}"));
+        f.write(&format!("p/tabellen/{name}.yaml"), format!("tabelle: {name}\nart: bestand\nschluessel: [{key}]\nfelder: [{fields}]\naus: umrechnungen/{name}.sql\n"));
+        f.write(&format!("p/umrechnungen/{name}.sql"), format!("SELECT {} FROM {name}_roh", all.join(", ")));
+    };
+    table("kunden", "kunde", "land", "K1,DE\nK2,US\n");
+    table("lieferanten", "lieferant, gueltig_ab", "land", "L1,2020-01-01,US\nL1,2021-01-01,FR\nL2,2020-01-01,US\n");
+    table("laender", "land", "landname, kontinent", "DE,Deutschland,Europa\nFR,Frankreich,Europa\nUS,USA,Amerika\n");
+    f.write("p/daten/v.csv", "kunde,lieferant,wert\nK1,L1,1\nK1,L2,2\nK2,L1,4\nK2,L9,8\n");
+    f.write("p/tabellen/v_roh.yaml", "tabelle: v_roh\nart: rohdaten\ndatei: daten/v.csv\nfelder: {kunde: text, lieferant: text, wert: ganzzahl}\n");
+    f.write("p/tabellen/v.yaml", "tabelle: v\nart: bewegungen\nmerkmale: [kunde, lieferant]\nkennzahlen: {wert: ganzzahl}\naus: umrechnungen/v.sql\n");
+    f.write("p/umrechnungen/v.sql", "SELECT kunde, lieferant, wert FROM v_roh");
+    f.write("p/merkmale/kunde.yaml", "merkmal: kunde\ntyp: text\nstammdaten: kunden\n");
+    f.write("p/merkmale/lieferant.yaml", "merkmal: lieferant\ntyp: text\nstammdaten: lieferanten\n");
+    f.write("p/merkmale/land.yaml", "merkmal: land\ntyp: text\nstammdaten: laender\ntext: landname\n");
+    f.write("p/merkmale/gueltig_ab.yaml", "merkmal: gueltig_ab\ntyp: datum\n");
+    f.write("p/merkmale/landname.yaml", "merkmal: landname\ntyp: text\n");
+    f.write("p/merkmale/kontinent.yaml", "merkmal: kontinent\ntyp: text\n");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [v]\n");
+    let checked = f.ok(&["pruefen", "@p"]);
+    assert!(checked.contains("\nmerkmale/lieferant.yaml:3: Hinweis: 'land' kommt in der Sicht 's' aus den Stammdaten von 'kunde'"), "{checked}");
+
+    f.write("p/merkmale/lieferland.yaml", "merkmal: lieferland\nattribut: {von: lieferant, feld: land}\n");
+    f.write("p/merkmale/lieferkontinent.yaml", "merkmal: lieferkontinent\nattribut: {von: lieferland, feld: kontinent}\n");
+    let checked = f.ok(&["pruefen", "@p"]);
+    assert!(!checked.contains("Hinweis"), "{checked}");
+    f.ok(&["ausfuehren", "@p"]);
+    let report = |more: &str| {
+        f.write("p/berichte/b.yaml", format!("bericht: b\nsicht: s\nkennzahlen: [wert]\n{more}\n"));
+        f.ok(&["bericht", "@p", "b"])
+    };
+    assert_eq!(report("zeilen: [land, lieferland]"), "\
+land            lieferland     wert
+DE Deutschland  FR Frankreich     1
+DE Deutschland  US USA            2
+US USA          FR Frankreich     4
+US USA          (leer)            8
+");
+    assert_eq!(report("zeilen: [kontinent, lieferkontinent]\nfilter: {lieferkontinent: [Europa]}"), "\
+kontinent  lieferkontinent  wert
+Amerika    Europa              4
+Europa     Europa              1
+");
+    assert_eq!(report("zeilen: [lieferland]\nstichtag: 2020-06-01"), "\
+lieferland  wert
+US USA         7
+(leer)         8
+");
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [lieferland]\nkennzahl: wert\nversionen: [plan]\n");
+    f.ok(&["pruefen", "@p"]);
+
+    let wrong = |text: &str, says: &str| {
+        f.write("p/merkmale/falsch.yaml", format!("merkmal: falsch\n{text}\n"));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains("merkmale/falsch.yaml:") && e.contains(says), "{text}: {e}");
+    };
+    wrong("attribut: {von: lieferannt, feld: land}", "meinst du 'lieferant'");
+    wrong("attribut: {von: lieferant, feld: lannd}", "meinst du 'land'");
+    wrong("attribut: {von: kontinent, feld: land}", "keine Stammdaten");
+    wrong("attribut: {von: lieferant}", "'feld' fehlt");
+    wrong("attribut: lieferant", "muss so aussehen");
+    wrong("typ: text\nattribut: {von: lieferant, feld: land}", "gehen nicht zusammen");
+}
+
 /// Every line of random reports against the rows that it stands for.
 #[test]
 fn totals_agree_with_the_rows_behind_them() {
@@ -2851,7 +2925,7 @@ fn totals_agree_with_the_rows_behind_them() {
     }
     let text: String = rows.iter().map(|(t, o, w, v)| format!("{t},{o},{w},{},\n", v.map_or(String::new(), |v| v.to_string()))).collect();
     let f = stocks(&text);
-    let (kinds, dims) = (["menge", "bestand", "spitze", "mittel", "kleinster"], ["monat", "ort", "ware", "baum", "tag"]);
+    let (kinds, dims) = (["menge", "bestand", "spitze", "mittel", "kleinster", "orte"], ["monat", "ort", "ware", "baum", "tag"]);
     let mut checked = 0;
     for _ in 0..60 {
         let mut order: Vec<usize> = (0..5).collect();
@@ -2906,6 +2980,10 @@ fn totals_agree_with_the_rows_behind_them() {
                     days.values().max().copied(),
                     (!days.is_empty()).then(|| mean(days.values().sum(), days.len() as i64)),
                     values.iter().min().copied(),
+                    (!values.is_empty()).then(|| {
+                        let places: std::collections::BTreeSet<_> = inside.iter().filter(|r| r.3.is_some() && !r.1.is_empty()).map(|r| r.1).collect();
+                        places.len() as i64
+                    }),
                 ];
                 for (i, want) in want.iter().enumerate() {
                     let got = &cells[c * kinds.len() + i];

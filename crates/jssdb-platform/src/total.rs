@@ -97,6 +97,7 @@ fn level(name: &str, total: &Total, traits: &[String], keep: usize, down: usize,
     let (list, by) = grouped(&keys);
     let (from, m) = match &total.over {
         None => (from.to_string(), m),
+        Some((over, _)) if total.fold == Fold::Distinct => (format!("{from} AND {m} IS NOT NULL"), ident(over)),
         Some((over, _)) => {
             let over = ident(over);
             let mut fine = keys.clone();
@@ -116,6 +117,7 @@ fn level(name: &str, total: &Total, traits: &[String], keep: usize, down: usize,
         Fold::Average => format!("COUNT({m}) AS jssdb_anzahl, SUM({m}) AS jssdb_ergebnis"),
         Fold::Min => format!("MIN({m}) AS jssdb_ergebnis"),
         Fold::Sum => format!("SUM({m}) AS jssdb_ergebnis"),
+        Fold::Distinct => format!("COUNT(DISTINCT {m}) AS jssdb_ergebnis"),
         Fold::Max | Fold::Last => format!("MAX({m}) AS jssdb_ergebnis"),
     };
     let found = query(&format!("SELECT {list}{figure} FROM {from}{by}"), db)?;
@@ -153,6 +155,8 @@ fn behind(name: &str, total: &Total, traits: &[String], rows: &[Vec<Value>], fro
     for mut r in found {
         let Some(v) = r.pop().filter(|v| *v != Value::Null) else { continue };
         let n = match place {
+            // Nobody can say whether it is one more.
+            Some(at) if total.fold == Fold::Distinct && r[at] == Value::Null => continue,
             Some(at) => order.partition_point(|o| before(o, &r[at]).is_lt()) as u32,
             None => if let Some(Value::Int64(n)) = r.pop() { u32::try_from(n).map_err(|_| TOO_LARGE)? } else { 0 },
         };
@@ -340,6 +344,7 @@ impl Parts {
         match self.fold {
             Fold::Max => Ok(largest(&sums, true)),
             Fold::Min => Ok(largest(&sums, false)),
+            Fold::Distinct => Ok(Value::Int64(sums.len() as i64)),
             Fold::Last => Ok(sums.pop().map_or(Value::Null, |s| s.1)),
             _ => mean(sums.iter().map(|s| &s.1), sums.len() as i64, more),
         }

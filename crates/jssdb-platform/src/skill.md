@@ -59,6 +59,8 @@ merkmal: produktgruppe
 typ: text
 ```
 
+Haben zwei Stammdaten eine gleichnamige Spalte, etwa `land` bei `kunde` und `lieferant`, dann meint `land` nur eine davon, und `pruefen` gibt einen Hinweis. Für die andere: Merkmal `lieferland` mit `attribut: {von: lieferant, feld: land}`, ohne `typ`, `stammdaten` und `text`.
+
 **Jahr und Quartal** folgen aus dem Monat oder einem Datum. Rechne sie nicht in jeder Umrechnung aus:
 
 ```yaml
@@ -142,7 +144,7 @@ regeln:                      # freiwillig: SQL-Bedingungen für jede Zeile
 aus: umrechnungen/absatz.sql
 ```
 
-Kennzahlen werden summiert. Bei Beständen, Preisen, Temperaturen und Spitzenwerten ist das falsch, dort steht `zusammenfassen`: `durchschnitt`, `maximum` oder `minimum` über alle Zeilen, oder über ein Merkmal, etwa `{letzter: tag}` für einen Bestand und `{maximum: zeitpunkt}` für die Spitze einer Anlage aus mehreren Zählern. Frag den Nutzer, wenn es nicht klar ist. Planen und `kumuliert` gehen damit nicht.
+Kennzahlen werden summiert. Bei Beständen, Preisen, Temperaturen und Spitzenwerten ist das falsch, dort steht `zusammenfassen`: `durchschnitt`, `maximum` oder `minimum` über alle Zeilen, oder über ein Merkmal, etwa `{letzter: tag}` für einen Bestand und `{maximum: zeitpunkt}` für die Spitze einer Anlage aus mehreren Zählern. `{verschiedene: person}` zählt jede Person einmal, im SQL steht dann `1 AS personen`. Frag den Nutzer, wenn es nicht klar ist. Planen und `kumuliert` gehen damit nicht.
 
 Haben die Zeilen einer Kennzahl verschiedene Einheiten oder Währungen, dann steht dort `einheit: {merkmal: mengeneinheit}` mit dem Merkmal, das sie nennt, auch aus Stammdaten. Im Bericht steht dann `*`, wo sonst verschiedene Einheiten summiert würden. Umgerechnet wird nur im SQL der Tabelle.
 
