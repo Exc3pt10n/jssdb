@@ -70,6 +70,16 @@ function fitted(text, width) {
   return `${text.slice(0, n)}…`;
 }
 
+/** Points in time without what is the same for all: seconds, hours or the day. */
+function shortTimes(names) {
+  const parts = names.map((n) => /^(\d{4}-\d\d-\d\d) (\d\d:\d\d)(:\d\d(?:\.\d+)?)$/.exec(n));
+  if (!parts.length || parts.includes(null)) return names;
+  const [seconds, clock] = [parts.some((p) => !/^:[0.]+$/.test(p[3])), parts.some((p) => p[2] !== "00:00")];
+  if (!seconds && !clock) return parts.map((p) => p[1]);
+  const oneDay = new Set(parts.map((p) => p[1])).size === 1;
+  return parts.map((p) => `${oneDay ? "" : `${p[1]} `}${p[2]}${seconds ? p[3] : ""}`);
+}
+
 const compact = new Intl.NumberFormat("de-DE", { notation: "compact", maximumFractionDigits: 2 });
 const plain = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 6 });
 
@@ -230,12 +240,17 @@ function draw(kind, plot, slots, width) {
       back.append(text(left - 8, y(t) + 4, "end", labels[i]));
     });
     // As many names as have room, each at least partly readable.
-    const most = Math.max(...along.map(widthOf));
-    const every = Math.max(1, Math.ceil((Math.min(most, 60) + 12) / band));
+    const names = shortTimes(along);
+    const most = Math.max(...names.map(widthOf));
+    // The beginning of a time or number says something wrong, that of another name helps.
+    const least = names.every((n) => /^-?\d/.test(n)) ? Math.min(most, span / 2) : Math.min(most, 60);
+    const every = Math.max(1, Math.ceil((least + 12) / band));
     along.forEach((name, i) => {
       if (i % every) return;
-      const own = Math.min(band * every - 8, 2 * Math.min(middle(i), width - middle(i)));
-      back.append(text(middle(i), height - 8, "middle", fitted(name, Math.max(own, 24)), name));
+      // At the edges a name stands beside its place rather than being cut off.
+      const half = Math.min(widthOf(names[i]), band * every - 8) / 2;
+      const x = Math.max(half, Math.min(width - half, middle(i)));
+      back.append(text(x, height - 8, "middle", fitted(names[i], Math.max(2 * half, 24) + 1), name));
     });
     if (kind === "linien") {
       series.forEach((s, k) => {
