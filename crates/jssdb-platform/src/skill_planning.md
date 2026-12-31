@@ -1,0 +1,70 @@
+---
+name: jssdb-planung
+description: Planungen mit Eingabemaske, Rechenfunktionen, Szenarien, Rollen und Rechte dieses JSSDB-Projekts anlegen oder ändern, Projekt auf einen Server bringen
+---
+<!-- Geschrieben von "jssdb app anleitung". Dieser Befehl ersetzt die Datei, eigene Regeln gehören nach .aica/regeln.md oder AGENTS.md. -->
+# Planungen und Rechte in einem JSSDB-Projekt
+
+Tabellen, Sichten und Berichte und wie du vorgehst, beschreibt die Anleitung `jssdb-modell`. Lies sie zuerst. Auch hier gilt: nach jeder Änderung `jssdb app pruefen .`, und keine Schlüssel erfinden.
+
+**Planung:** eine Maske im Browser. Das letzte Merkmal steht in den Spalten. `ist` gibt es immer.
+
+```yaml
+# planungen/absatzplanung.yaml
+planung: absatzplanung
+basis: absatz_sicht
+merkmale: [produkt, monat]
+kennzahl: menge
+versionen: [plan, forecast]
+zeigen: {von: 202601, bis: 202712}   # freiwillig: nur diese Spalten, eine Grenze genügt
+planen: {von: 202701, bis: 202712}   # freiwillig: nur diese lassen sich ändern
+hierarchie: sortiment        # freiwillig: Knoten mit Summen, die man verteilen kann
+szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
+  optimistisch: plan
+freigabe: vier_augen         # freiwillig: einreichen und freigeben, mit ja auch durch dieselbe Person
+```
+
+**Funktion** (freiwillig): rechnet auf Knopfdruck neue Planwerte aus, etwa Vorjahr plus Prozent.
+
+```yaml
+# funktionen/vorjahr_plus.yaml
+funktion: vorjahr_plus
+planung: absatzplanung
+bezeichnung: Vorjahr plus Prozent
+eingaben:                    # freiwillig: Felder auf der Seite, in der Abfrage :name
+  prozent: {typ: "dezimal(5,2)", vorgabe: 5, bezeichnung: Prozent}
+aus: funktionen/vorjahr_plus.sql
+```
+
+```sql
+-- funktionen/vorjahr_plus.sql
+SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FROM ist
+```
+
+Die Abfrage liefert genau die Merkmale der Planung und ihre Kennzahl, höchstens eine Zeile je Kombination. `ist`, `aktuell` (die Version, die der Nutzer gerade bearbeitet) und jede Version unter ihrem Namen sind Tabellen mit diesen Spalten. Andere Tabellen des Modells gehen auch, aber ohne die Rechte des Nutzers.
+Was die Abfrage nicht liefert, bleibt. Gerundet wird auf die Stellen der Kennzahl. Ganzzahl durch Ganzzahl schneidet ab, teile dann durch `100.0`.
+
+**Rolle** (freiwillig): was jemand sehen und tun darf. Was keine Rolle erlaubt, ist verboten. Die Rolle `alles` gibt es immer.
+
+```yaml
+# rollen/vertrieb.yaml
+rolle: vertrieb
+berichte: [absatz_bericht]   # oder alle
+planungen: [absatzplanung]   # oder alle: ansehen und ändern
+ansehen: []                  # Planungen nur zum Ansehen, oder alle
+verborgen: []                # etwa [marge]: fehlt überall, auch was daraus berechnet ist
+werte:                       # freiwillig: nur Zeilen mit diesen Werten
+  produktgruppe: [Obst]
+laden: nein                  # ja: darf Daten laden
+freigeben: nein              # ja: darf Planungen freigeben, die sie ganz sieht
+sperren: nein                # ebenso
+```
+
+Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vertrieb`. Das Passwort, das er zeigt, gehört nicht in den Chat. Lies nie den Ordner `zugang/`.
+
+## Vorsicht
+
+- Frag, bevor du eine Rolle erweiterst oder ihre `werte` oder `verborgen` entfernst: Dann sehen Menschen mehr Daten.
+- Frag, bevor du eine Planung umbenennst oder ihre Merkmale änderst: Das betrifft eingegebene Werte.
+- Auf einen Server bringt `jssdb app ausliefern . https://SERVER --nutzer NAME` den letzten Commit. Ohne `--ja` ist das nur eine Vorschau. Mit `--ja` erst, wenn der Nutzer sie gesehen und zugestimmt hat. Das Passwort gibt nur er selbst ein, nie im Chat.
+- Planwerte stehen nur in der Datenbank. Ändere nie etwas im Ordner `datenbank/`.

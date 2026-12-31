@@ -6,7 +6,7 @@ use crate::database::{ident, query};
 use crate::convert::{UNIT, decimals};
 use crate::formula;
 use crate::hierarchy::Tree;
-use crate::model::{Convert, How, Limit, Project, Report, Sort, Type};
+use crate::model::{Chart, Convert, How, Limit, Project, Report, Sort, Type};
 use crate::planning::{Key, planned_by, planned_with_unit};
 use crate::structure::{Across, DEVIATION, Filled, Look, Rows, Spot, with_needs};
 use crate::total::{Figure, Totals, Unit};
@@ -161,6 +161,46 @@ pub fn values(p: &Project, name: &str, of: &str, reach: &Reach, db: &Database) -
 pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<Pivot, String> {
     run(p, find(p, name)?, reach, db)
 }
+
+/// The report as text. The sums of everything follow, to be compared with the source, and
+/// what a chart of it would leave out: whoever builds it cannot always look at the page.
+pub fn as_text(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<String, String> {
+    let r = find(p, name)?;
+    let shown = run(p, r, reach, db)?;
+    let mut out = shown.to_text();
+    let summed = shown.lines.last().is_none_or(|(keys, _)| keys.is_empty()) && r.column.is_none();
+    // A figure that runs along the columns has no sum.
+    let own = r.rows.iter().chain(&r.column).any(|(t, _)| p.structures.contains_key(t));
+    if !summed && !own && let Ok(total) = run(p, &r.total(), reach, db)
+        && total.lines.last().is_some_and(|(keys, _)| keys.is_empty())
+    {
+        let sums = total.measures.iter().enumerate().map(|(i, f)| (&f.name, total.cell(total.lines.len() - 1, i)));
+        let sums: Vec<_> = sums.filter(|(_, v)| !v.is_empty()).map(|(name, v)| format!("{name} {v}")).collect();
+        if !sums.is_empty() {
+            out.push_str(&format!("Gesamt: {}\n", sums.join(", ")));
+        }
+    }
+    if r.column.is_none() {
+        return Ok(out);
+    }
+    let tiles = p.overviews.values().flat_map(|o| &o.tiles).filter(|t| t.report.0 == name);
+    let mut charts: Vec<_> = tiles.filter_map(|t| t.chart(r)).chain(r.chart).collect();
+    charts.sort_by_key(|c| c.name());
+    charts.dedup();
+    for c in charts {
+        let upper = |i: usize| shown.places.get(i).is_none_or(|(level, _)| *level == 0);
+        let rows = shown.lines.iter().enumerate().filter(|(i, (keys, _))| keys.len() == shown.rows.len() && upper(*i)).count();
+        let series = if c == Chart::Bars { shown.across.len() } else { rows };
+        if series > MAX_SERIES {
+            out.push_str(&format!(
+                "Hinweis: Als '{}' zeigt das Diagramm nur die {MAX_SERIES} größten von {series} Reihen. Lesbarer ist ein eigener Bericht ohne 'spalten'\n", c.name()));
+        }
+    }
+    Ok(out)
+}
+
+/// As many as `chart.js` draws.
+const MAX_SERIES: usize = 8;
 
 impl Report {
     /// How a `Kennzahl` is converted, if it is.

@@ -353,9 +353,22 @@ pub enum Show {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
     pub report: (String, usize),
+    /// In place of the title of the report.
+    pub title: Option<String>,
     pub show: Show,
     /// As wide as the page.
     pub wide: bool,
+}
+
+impl Tile {
+    /// The chart that it draws of its report `r`, if any.
+    pub fn chart(&self, r: &Report) -> Option<Chart> {
+        match self.show {
+            Show::Chart(c) => Some(c),
+            Show::Usual => r.chart,
+            Show::Table | Show::Total => None,
+        }
+    }
 }
 
 /// Several reports on one page.
@@ -547,6 +560,8 @@ pub struct Schedule {
     pub daily: Vec<(i8, i8)>,
     /// Minutes from one run to the next.
     pub every: Option<u32>,
+    /// Seconds from the end of one look for new rows to the next, with the line that says so.
+    pub quick: Option<(u32, usize)>,
 }
 
 /// Columns of the table that keeps what was planned, besides the `Merkmale`.
@@ -960,13 +975,14 @@ impl Reader<'_> {
                 value => vec![("bericht".to_string(), Node { line, value })],
             };
             let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-            inner.only(&["bericht", "als", "breite"]);
+            inner.only(&["bericht", "als", "breite", "titel"]);
             let mut choices = vec![("tabelle", Show::Table), ("zahl", Show::Total)];
             choices.extend(Chart::ALL.map(|(n, c)| (n, Show::Chart(c))));
             let show = inner.one_of("als", &choices).unwrap_or(Show::Usual);
             let wide = inner.one_of("breite", &[("ganz", true), ("halb", false)]).unwrap_or(false);
+            let title = inner.text("titel").map(|t| t.0);
             if let Some(report) = inner.required("bericht") {
-                out.push(Tile { report, show, wide });
+                out.push(Tile { report, title, show, wide });
             }
         }
         out
@@ -1550,7 +1566,7 @@ fn read_schedule(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<Op
         }
     };
     let mut r = Reader { file: FILE.into(), entries, line, problems };
-    r.only(&["taeglich", "alle_minuten"]);
+    r.only(&["taeglich", "alle_minuten", "alle_sekunden"]);
     let mut s = Schedule::default();
     for (text, line) in r.list("taeglich") {
         let time = text.split_once(':').and_then(|(h, m)| Some((h.parse().ok()?, m.parse().ok()?)));
@@ -1565,8 +1581,14 @@ fn read_schedule(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<Op
             r.problem(line, "'alle_minuten' muss eine Zahl von 1 bis 10080 sein");
         }
     }
+    if let Some((text, line)) = r.text("alle_sekunden") {
+        s.quick = text.parse().ok().filter(|m| (5..=3600).contains(m)).map(|n| (n, line));
+        if s.quick.is_none() {
+            r.problem(line, "'alle_sekunden' muss eine Zahl von 5 bis 3600 sein");
+        }
+    }
     if r.entries.is_empty() {
-        r.problem(line, "die Datei braucht 'taeglich' oder 'alle_minuten'");
+        r.problem(line, "die Datei braucht 'taeglich', 'alle_minuten' oder 'alle_sekunden'");
     }
     Ok(Some(s))
 }
