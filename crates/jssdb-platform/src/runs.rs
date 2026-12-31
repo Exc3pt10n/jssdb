@@ -1,6 +1,6 @@
 //! Runs: carrying them out, writing them down, and when the next one is due.
 
-use crate::build::{Change, append_own, compute, fits, store};
+use crate::build::{Change, Load, write_own, compute, fits, store};
 use crate::model::{Project, Schedule, Type};
 use jiff::{Timestamp, ToSpan, tz::TimeZone};
 use jssdb_persist::Store;
@@ -33,16 +33,29 @@ pub struct Run<'a> {
     pub user: &'a str,
 }
 
+/// The reason of runs that only ask databases for new rows.
+pub const QUICK: &str = "Neue Zeilen";
+
+const OK: &str = "in Ordnung";
+const FAILED: &str = "Fehler";
+
 impl Run<'_> {
+    /// Runs that ask for new rows every few seconds share a line as long as they say the same.
     fn line(&self, result: &str, message: &str, db: &Database) -> Result<Change, String> {
         let text = |s: &str| Value::Utf8(s.into());
-        let row = vec![Value::Int64(self.begin), Value::Int64(now()), text(self.reason), text(self.user), text(result), text(message)];
-        append_own(RUNS, schema(), row, db)
+        let same = last(db).filter(|l| self.reason == QUICK && l.reason == QUICK && l.result == result && l.message == message);
+        let begin = same.as_ref().map_or(self.begin, |l| l.begin);
+        let row = vec![Value::Int64(begin), Value::Int64(now()), text(self.reason), text(self.user), text(result), text(message)];
+        write_own(RUNS, schema(), row, same.is_some(), db)
     }
 
     /// Write down that the run failed. That it could not be written down is worth no second error.
     pub fn failed(&self, message: &str, to: &mut Store) {
-        if let Ok(line) = self.line("Fehler", message, to.database()) {
+        // A database that is down for hours is worth one line and no writing every few seconds.
+        if self.reason == QUICK && last(to.database()).is_some_and(|l| l.reason == QUICK && l.result == FAILED && l.message == message) {
+            return;
+        }
+        if let Ok(line) = self.line(FAILED, message, to.database()) {
             let _ = store(vec![line], to);
         }
     }
@@ -53,15 +66,20 @@ impl Run<'_> {
         if !fits(&changes, to.database()) {
             return Ok(None);
         }
+        // That nothing is new is worth a line only if it did not work before.
+        let worked = || last(to.database()).is_none_or(|l| l.reason != QUICK || l.result != FAILED);
+        if self.reason == QUICK && changes.iter().all(Change::is_nothing) && worked() {
+            return Ok(Some(()));
+        }
         let warnings: Vec<_> = changes.iter().flat_map(|c| &c.warnings).cloned().collect();
-        let result = if warnings.is_empty() { "in Ordnung" } else { "mit Hinweisen" };
+        let result = if warnings.is_empty() { OK } else { "mit Hinweisen" };
         changes.push(self.line(result, &warnings.join("\n"), to.database())?);
         store(changes, to).map(Some)
     }
 
     /// The whole run, for somebody who has the database alone.
-    pub fn alone(&self, p: &Project, to: &mut Store, anew: bool, show: &mut dyn FnMut(&[Change])) -> Result<(), String> {
-        let done = compute(p, to.database(), anew).and_then(|changes| {
+    pub fn alone(&self, p: &Project, to: &mut Store, load: Load, show: &mut dyn FnMut(&[Change])) -> Result<(), String> {
+        let done = compute(p, to.database(), load).and_then(|changes| {
             show(&changes);
             self.finish(changes, to)
         });
@@ -75,14 +93,41 @@ impl Run<'_> {
     }
 }
 
-/// Beginning, result and message of the last run.
-pub fn last(db: &Database) -> Option<(i64, String, String)> {
-    let t = db.table(RUNS).filter(|t| t.schema().fields == schema() && t.rows() > 0)?;
-    let at = |c: usize| t.columns()[c].get(t.rows() - 1);
-    match (at(0), at(4), at(5)) {
-        (Value::Int64(begin), Value::Utf8(result), Value::Utf8(message)) => Some((begin, result, message)),
-        _ => None,
-    }
+/// A line of the log.
+pub struct Past {
+    pub begin: i64,
+    pub end: i64,
+    pub reason: String,
+    pub result: String,
+    pub message: String,
+}
+
+/// All runs, the last one first.
+fn past(db: &Database) -> impl Iterator<Item = Past> {
+    let t = db.table(RUNS).filter(|t| t.schema().fields == schema());
+    t.into_iter().flat_map(|t| (0..t.rows()).rev().filter_map(|r| {
+        let at = |c: usize| t.columns()[c].get(r);
+        match (at(0), at(1), at(2), at(4), at(5)) {
+            (Value::Int64(begin), Value::Int64(end), Value::Utf8(reason), Value::Utf8(result), Value::Utf8(message)) => {
+                Some(Past { begin, end, reason, result, message })
+            }
+            _ => None,
+        }
+    }))
+}
+
+fn last(db: &Database) -> Option<Past> {
+    past(db).next()
+}
+
+/// The last run that looked at everything.
+pub fn last_whole(db: &Database) -> Option<Past> {
+    past(db).find(|l| l.reason != QUICK)
+}
+
+/// The last run that only asked for new rows, unless a whole one came after it.
+pub fn last_quick(db: &Database) -> Option<Past> {
+    last(db).filter(|l| l.reason == QUICK)
 }
 
 /// A point in time as the clock on the wall shows it.
@@ -112,7 +157,7 @@ mod tests {
         let berlin = TimeZone::get("Europe/Berlin").unwrap();
         let next = |daily: &[(i8, i8)], every, after: &str| {
             let after = format!("{after}[Europe/Berlin]").parse::<jiff::ZonedDateTime>().unwrap().timestamp().as_microsecond();
-            let due = next_due(&Schedule { daily: daily.to_vec(), every }, after, &berlin).unwrap();
+            let due = next_due(&Schedule { daily: daily.to_vec(), every, quick: None }, after, &berlin).unwrap();
             Timestamp::from_microsecond(due).unwrap().to_zoned_datetime(berlin.clone()).strftime("%Y-%m-%d %H:%M").to_string()
         };
         let two = [(18, 0), (6, 30)];
