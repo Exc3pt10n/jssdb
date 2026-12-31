@@ -2,7 +2,7 @@
 
 use crate::backup::{DATABASE, back_up, copy};
 use crate::build::{Change, MAX_LOG, compute};
-use crate::check::{advice, check};
+use crate::check::{check, hints};
 use crate::model::{Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
@@ -12,6 +12,7 @@ use crate::users::{User, Users, hash, new_password, user_name};
 use crate::runs::{Run, now, user};
 use crate::ship;
 use crate::source::fits;
+use crate::odbc::{advice, parts};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
 use crate::suggest::{Sample, Suggestion, name_of, series, suggest, suggest_table};
 use crate::web::{Options, serve};
@@ -32,6 +33,7 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app quelle     PROJEKT                    zeigen, welche Datenbanken dieser Rechner kennt
   jssdb app quelle     PROJEKT NAME               deren Tabellen zeigen
   jssdb app quelle     PROJEKT NAME postgresql://NUTZER@SERVER:5432/DATENBANK
+  jssdb app quelle     PROJEKT NAME \"odbc:Driver={NAME};Server=SERVER;UID=NUTZER\"
            [--ca DATEI | --unverschluesselt]      eine Datenbank einrichten oder ändern, nachdem die
                                                   Verbindung geklappt hat; mit --loeschen vergessen.
                                                   Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
@@ -183,7 +185,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         }
         ["quelle", project, name] => {
             for (table, rows) in Links::of(Path::new(project)).get(name)?.tables()? {
-                say(out, &format!("{table}: etwa {rows} Zeilen"))?;
+                say(out, &rows.map_or(table.clone(), |n| format!("{table}: etwa {n} Zeilen")))?;
             }
             Ok(())
         }
@@ -221,7 +223,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             say(out, &format!(
                 "In Ordnung: {} Merkmale, {} Rohdaten, {} Tabellen, {} Sichten, {} Berichte, {} Übersichten, {} Planungen",
                 p.traits.len(), raw, p.tables.len() - raw, p.views.len(), p.reports.len(), p.overviews.len(), p.plannings.len()))?;
-            advice(&p).iter().try_for_each(|a| say(out, a))
+            hints(&p).iter().try_for_each(|a| say(out, a))
         }
         ["vorschau", project] => {
             let p = checked(project)?;
@@ -428,6 +430,9 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
     check_address(address)?;
     let password = Some(ask_password(name)?).filter(|p| !p.is_empty());
     let access = Access { address: address.into(), password, trust };
+    if let Some(a) = advice(address) {
+        say(out, &a)?;
+    }
     let tables = connect(&access)?.tables()?.len();
     fs::create_dir_all(project).map_err(|e| format!("{}: {e}", project.display()))?;
     Sources::of(project).change(|all| {
@@ -447,7 +452,9 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
     let mut links = Links::of(project);
     let link = links.get(&source)?;
     let described = link.describe(table)?;
-    let last = table.rsplit('.').next().unwrap_or(table);
+    // Names in SAP systems look like /BIC/AZSALES2.
+    let parts = parts(table);
+    let last = parts.last().and_then(|p| p.rsplit('/').next()).unwrap_or(table);
     let name = name.unwrap_or_else(|| name_of(last));
     let mut rows = Vec::new();
     let columns: Vec<&str> = described.columns.iter().map(|c| c.0.as_str()).collect();

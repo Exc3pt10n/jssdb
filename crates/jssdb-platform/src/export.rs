@@ -35,7 +35,11 @@ pub fn filters_text(p: &Project, r: &Report) -> Vec<String> {
         };
         format!("{}: {what}", trait_label(p, of))
     };
-    r.filters.iter().map(one).collect()
+    let cut = r.sort.as_ref().and_then(|s| s.most.map(|most| {
+        let order = if s.descending { "größte" } else { "kleinste" };
+        format!("{}: höchstens {most}, {order} zuerst nach {}", trait_label(p, &r.rows[0].0), measure_label(p, &r.view.0, &r.computed, &s.by))
+    }));
+    r.filters.iter().map(one).chain(cut).collect()
 }
 
 fn headings(p: &Project, of: &Report, r: &Pivot) -> Vec<String> {

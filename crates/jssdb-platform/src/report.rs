@@ -5,7 +5,7 @@ use crate::check::{limit_sql, running, texts, view_sql};
 use crate::database::{ident, query};
 use crate::formula;
 use crate::hierarchy::Tree;
-use crate::model::{Chart, Limit, Project, Report, Type};
+use crate::model::{Chart, How, Limit, Project, Report, Sort, Type};
 use crate::planning::{Key, planned_by};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
@@ -51,6 +51,8 @@ pub struct Choice {
     pub column: Option<Option<String>>,
     /// Hold together with the filters of the model.
     pub filters: Vec<(String, Limit)>,
+    /// `Some(None)` means the order of the `Merkmale`.
+    pub sort: Option<Option<Sort>>,
 }
 
 /// The report with what a reader chose. They get only `Merkmale` that the model names for it,
@@ -82,6 +84,14 @@ pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String
     if r.column.as_ref().is_some_and(|c| p.hierarchies.contains_key(&c.0)) {
         return Err("eine Hierarchie kann nicht in den Spalten stehen".into());
     }
+    if let Some(sort) = &choice.sort {
+        r.sort.clone_from(sort);
+    }
+    if r.rows.iter().any(|(t, _)| p.hierarchies.contains_key(t)) {
+        // Whoever puts a hierarchy into the rows wants its order.
+        r.sort = None;
+    }
+    sortable(p, &r)?;
     for (t, limit) in &choice.filters {
         if !known.iter().any(|k| p.base(k) == t) {
             return Err(format!("nach '{t}' lässt sich dieser Bericht nicht filtern"));
@@ -105,8 +115,8 @@ const MAX_CHOICES: usize = 1000;
 /// The values of a `Merkmal` that a report has, as one writes and as one reads them, and whether
 /// there are more.
 pub fn values(p: &Project, name: &str, of: &str, reach: &Reach, db: &Database) -> Result<(Vec<(String, String)>, bool), String> {
-    let choice = Choice { rows: Some(vec![of.into()]), column: Some(None), filters: Vec::new() };
-    let r = Report { subtotals: false, computed: Vec::new(), ..chosen(p, name, &choice)? };
+    let choice = Choice { rows: Some(vec![of.into()]), column: Some(None), ..Choice::default() };
+    let r = Report { subtotals: false, sort: None, computed: Vec::new(), ..chosen(p, name, &choice)? };
     if p.hierarchies.contains_key(of) {
         return Err("filtern lässt sich nur nach Merkmalen".into());
     }
@@ -123,21 +133,22 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
     run(p, find(p, name)?, reach, db)
 }
 
-/// The report as text. Its columns seldom fit a terminal, so the sums of everything follow, and
+/// The report as text. The sums of everything follow, to be compared with the source, and
 /// what a chart of it would leave out: whoever builds it cannot always look at the page.
 pub fn as_text(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<String, String> {
     let r = find(p, name)?;
     let shown = run(p, r, reach, db)?;
     let mut out = shown.to_text();
-    if r.column.is_none() {
-        return Ok(out);
-    }
+    let summed = shown.lines.last().is_none_or(|(keys, _)| keys.is_empty()) && r.column.is_none();
     // A figure that runs along the columns has no sum.
-    if let Ok(total) = run(p, &r.total(), reach, db)
+    if !summed && let Ok(total) = run(p, &r.total(), reach, db)
         && let Some((_, cells)) = total.lines.last().filter(|(keys, _)| keys.is_empty())
     {
         let sums: Vec<_> = total.measures.iter().zip(cells).map(|(f, v)| format!("{} {}", f.name, show_measure(f, v))).collect();
-        out.push_str(&format!("Gesamt über alle Spalten: {}\n", sums.join(", ")));
+        out.push_str(&format!("Gesamt: {}\n", sums.join(", ")));
+    }
+    if r.column.is_none() {
+        return Ok(out);
     }
     let tiles = p.overviews.values().flat_map(|o| &o.tiles).filter(|t| t.report.0 == name);
     let mut charts: Vec<_> = tiles.filter_map(|t| t.chart(r)).chain(r.chart).collect();
@@ -161,8 +172,83 @@ const MAX_SERIES: usize = 8;
 impl Report {
     /// The same report with nothing across, and a last line that has the sum of everything.
     pub fn total(&self) -> Report {
-        Report { column: None, subtotals: true, ..self.clone() }
+        Report { column: None, subtotals: true, sort: None, ..self.clone() }
     }
+}
+
+/// Whether the rows of a report can have the order that it asks for.
+pub fn sortable(p: &Project, r: &Report) -> Result<(), String> {
+    let Some(sort) = &r.sort else { return Ok(()) };
+    if r.rows.iter().any(|(t, _)| p.hierarchies.contains_key(t)) {
+        return Err("mit einer Hierarchie in den Zeilen lässt sich ein Bericht nicht sortieren".into());
+    }
+    let mut names: Vec<String> = Vec::new();
+    for (m, _) in &r.measures {
+        names.push(m.clone());
+        for (plan, _, versions) in &r.plans {
+            for (v, _) in versions.iter().filter(|_| p.plannings.get(plan).is_some_and(|p| p.measure.0 == *m)) {
+                names.push(format!("{m} {v}"));
+                if r.deviation {
+                    names.push(format!("{m} Abweichung zu {v}"));
+                }
+            }
+        }
+    }
+    let mut running: Vec<&str> = Vec::new();
+    for c in &r.computed {
+        if matches!(c.how, How::Running(_)) || formula::names(c).iter().any(|n| running.contains(n)) {
+            running.push(&c.name);
+        } else {
+            names.push(c.name.clone());
+        }
+    }
+    if running.contains(&sort.by.as_str()) {
+        return Err(format!("nach '{}' lässt sich nicht sortieren, weil eine laufende Summe selbst von der Reihenfolge abhängt", sort.by));
+    }
+    if !names.contains(&sort.by) {
+        return Err(format!("nach '{}' lässt sich nicht sortieren, nur nach: {}", sort.by, names.join(", ")));
+    }
+    Ok(())
+}
+
+/// Lines in the order of a `Kennzahl`. Each value of an outer `Merkmal` stands where its sum
+/// belongs. What `most` leaves out becomes one line whose first key is a text, the last one.
+fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>) -> Result<(Vec<Line>, bool), String> {
+    let (rows, count) = (r.rows.len(), fields.len());
+    // The figures of each group. Computed ones do not add up, so they are computed for the group.
+    let once = lines.iter().map(|(k, cells)| Ok((k.clone(), sum(cells.chunks(count))?))).collect::<Result<_, String>>()?;
+    let mut groups = Arranged { rows, subtotals: true, tree: None, lines: Vec::new(), places: Vec::new(), starts: Vec::new() };
+    groups.add(once, 0, (0, false))?;
+    let mut fields = fields.to_vec();
+    let mut layout = formula::Layout { across: false, rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields };
+    r.computed.iter().try_for_each(|c| layout.add(c))?;
+    let at = fields.iter().position(|f| f.name == sort.by).ok_or_else(|| format!("'{}' fehlt", sort.by))?;
+    // One map for each length, because keys compare only what both have.
+    let mut figures = vec![BTreeMap::new(); rows + 1];
+    for (k, mut cells) in groups.lines {
+        figures[k.len()].insert(Key(k), cells.swap_remove(at));
+    }
+    let mut lines: Vec<(Vec<Value>, Line)> = lines.into_iter().map(|l| {
+        let of = |n: usize| figures[n].get(&Key(l.0[..n].to_vec())).cloned().unwrap_or(Value::Null);
+        ((1..=rows).map(of).collect(), l)
+    }).collect();
+    lines.sort_by(|(a, (ka, _)), (b, (kb, _))| {
+        let one = |i: usize| {
+            let (x, y) = (&a[i], &b[i]);
+            let order = if sort.descending && *x != Value::Null && *y != Value::Null { compare(y, x) } else { compare(x, y) };
+            order.then_with(|| compare(&ka[i], &kb[i]))
+        };
+        (0..rows).map(one).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut lines: Vec<Line> = lines.into_iter().map(|l| l.1).collect();
+    let Some(most) = sort.most else { return Ok((lines, false)) };
+    let starts: Vec<usize> = (0..lines.len()).filter(|&i| i == 0 || lines[i - 1].0[0] != lines[i].0[0]).collect();
+    let Some(&first) = starts.get(most) else { return Ok((lines, false)) };
+    let rest = lines.split_off(first);
+    let mut key = vec![Value::Null; rows];
+    key[0] = Value::Utf8(format!("Übrige ({})", starts.len() - most));
+    lines.push((key, sum(rest.iter().map(|l| &l.1[..]))?));
+    Ok((lines, true))
 }
 
 /// Which `Kennzahlen` a chart shows: for each a number that those have in common which can share
@@ -242,16 +328,35 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     }
     let mut texts: Vec<_> = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
     let mut fields = fields.clone();
+    let mut rest_of = None;
+    if let Some(sort) = &r.sort {
+        sortable(p, r)?;
+        let rest;
+        (lines, rest) = sorted(r, sort, &fields[all..], lines)?;
+        if rest {
+            // Its name is no value of the `Merkmal`, so all of them are texts from here on.
+            let count = lines.len() - 1;
+            lines[..count].iter_mut().for_each(|(k, _)| k[0] = Value::Utf8(show_with(&fields[0], &k[0], &texts[0])));
+            fields[0] = Type::TEXT.field(&fields[0].name, true);
+            texts[0] = HashMap::new();
+            rest_of = lines.last().map(|l| l.0[0].clone());
+        }
+    }
     let hierarchy = r.rows.iter().position(|(t, _)| p.hierarchies.contains_key(t));
-    let mut places = Vec::new();
-    if hierarchy.is_some() || r.subtotals {
-        let tree = match hierarchy {
-            Some(at) => Some((at, Tree::read(p, &r.rows[at].0, day, db)?, &fields[at], &texts[at])),
-            None => None,
-        };
-        let mut out = Arranged { rows, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new() };
-        out.add(lines, 0, (0, false))?;
-        (lines, places) = (out.lines, out.places);
+    let tree = match hierarchy {
+        Some(at) => Some((at, Tree::read(p, &r.rows[at].0, day, db)?, &fields[at], &texts[at])),
+        None => None,
+    };
+    let mut out = Arranged { rows, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new(), starts: Vec::new() };
+    out.add(lines, 0, (0, false))?;
+    let Arranged { mut lines, mut places, starts, .. } = out;
+    if let Some(rest) = rest_of && rows > 1 {
+        // One line is enough for what is left out.
+        if r.subtotals {
+            lines.retain(|(k, _)| k.len() < 2 || k[0] != rest);
+        } else if let Some((k, _)) = lines.last_mut() {
+            k.truncate(1);
+        }
     }
     if let Some(at) = hierarchy {
         fields[at] = Type::TEXT.field(&r.rows[at].0, true);
@@ -260,7 +365,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         places.clear();
     }
     let mut measures = fields[all..].to_vec();
-    let mut layout = formula::Layout { across: r.column.is_some(), rows, lines: &mut lines, fields: &mut measures };
+    let mut layout = formula::Layout { across: r.column.is_some(), rows, starts: &starts, lines: &mut lines, fields: &mut measures };
     r.computed.iter().try_for_each(|c| layout.add(c))?;
     hidden.iter().for_each(|m| layout.remove(m));
     Ok(Pivot {
@@ -333,6 +438,9 @@ struct Arranged<'a> {
     tree: Option<(usize, Tree, &'a Field, &'a HashMap<String, String>)>,
     lines: Vec<Line>,
     places: Vec<(usize, bool)>,
+    /// Where lines begin that differ only in the last `Merkmal`. Their keys do not tell, because a
+    /// node and a value can have the same name.
+    starts: Vec<usize>,
 }
 
 impl Arranged<'_> {
@@ -343,7 +451,10 @@ impl Arranged<'_> {
             self.lines.extend(lines);
             return Ok(());
         }
-        let total = if self.subtotals { Some((lines[0].0[..depth].to_vec(), sum(lines.iter().map(|l| &l.1))?)) } else { None };
+        if depth + 1 == self.rows {
+            self.starts.push(self.lines.len());
+        }
+        let total = if self.subtotals { Some((lines[0].0[..depth].to_vec(), sum(lines.iter().map(|l| &l.1[..]))?)) } else { None };
         let mut groups: Vec<Vec<Line>> = Vec::new();
         for l in lines {
             match groups.last_mut() {
@@ -371,7 +482,7 @@ impl Arranged<'_> {
                             below.entry(Key(key)).or_default().push(cells);
                         }
                     }
-                    let lines = below.into_iter().map(|(k, all)| Ok((k.0, sum(all.into_iter())?))).collect::<Result<Vec<_>, String>>()?;
+                    let lines = below.into_iter().map(|(k, all)| Ok((k.0, sum(all.into_iter().map(|c| &c[..]))?))).collect::<Result<Vec<_>, String>>()?;
                     open.push((lines, (step.level, step.node.is_some())));
                 }
                 open.into_iter().try_for_each(|(lines, place)| self.add(lines, depth + 1, place))?;
@@ -385,8 +496,8 @@ impl Arranged<'_> {
     }
 }
 
-fn sum<'a>(mut all: impl Iterator<Item = &'a Vec<Value>>) -> Result<Vec<Value>, String> {
-    let mut out = all.next().cloned().unwrap_or_default();
+fn sum<'a>(mut all: impl Iterator<Item = &'a [Value]>) -> Result<Vec<Value>, String> {
+    let mut out = all.next().map(<[_]>::to_vec).unwrap_or_default();
     for cells in all {
         for (s, c) in out.iter_mut().zip(cells) {
             *s = add(s, c).ok_or("eine Summe wird zu groß")?;
@@ -422,6 +533,7 @@ pub fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Int64(a), Value::Int64(b)) => a.cmp(b),
         (Value::Utf8(a), Value::Utf8(b)) => a.cmp(b),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (Value::Float64(a), Value::Float64(b)) => a.total_cmp(b),
         (a, b) => (*a == Value::Null).cmp(&(*b == Value::Null)),
     }
 }

@@ -1557,6 +1557,20 @@ impl Parser<'_> {
             }
             return self.node(pos, Kind::Text(TextFn::Substring { skip: first - 1, take }, arg.into()));
         }
+        if lower == "round" {
+            let x = self.expr()?;
+            let at = self.pos();
+            let places = match self.sym(",") {
+                false => 0,
+                true if matches!(self.tok(), Tok::Number(_)) => self.count("ROUND")?,
+                true => return unsupported(at, "ROUND to a number of places that is no non-negative integer literal"),
+            };
+            self.need_sym(")")?;
+            let Some(places) = u8::try_from(places).ok().filter(|p| *p <= 18) else {
+                return unsupported(at, "ROUND to more than 18 places");
+            };
+            return self.node(pos, Kind::Cast(x.into(), Type::Decimal(places)));
+        }
         if lower == "extract" {
             let at = self.pos();
             let unit = self.ident("a unit of time")?;

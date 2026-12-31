@@ -11,12 +11,12 @@ Ein Projekt ist ein Ordner mit Textdateien. JSSDB prüft sie, lädt damit Daten 
 
 1. Lies zuerst die Dateien, die es schon gibt. Verwende vorhandene Merkmale wieder.
 2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Das legt ein passendes Modell an und überschreibt nichts. Stell dem Nutzer die Fragen, die der Befehl ausgibt, und rate die Antworten nicht. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
-3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Die Meldungen nennen Datei und Zeile. Behebe alle. Ein `Hinweis` ist kein Fehler, aber meist ist das Ergebnis sonst schwer zu lesen.
-4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde. Zeig dem Nutzer das Ergebnis.
+3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Die Meldungen nennen Datei und Zeile. Behebe alle. Ein `Hinweis` ist kein Fehler, macht das Ergebnis aber lesbarer.
+4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde. Zeig es dem Nutzer.
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
 6. `jssdb app bericht . NAME` zeigt einen Bericht. Vergleiche eine Summe mit der Quelle.
 
-Gibt es die Werkzeuge `modell` und `datei` des MCP-Servers `jssdb`, zeigen sie das Modell auf einen Blick, auch wenn es Fehler hat. `bericht`, `tabellen` und `abfrage` gibt es nur, wenn der Nutzer Daten freigegeben hat. Trag `--rollen` nie selbst in `.mcp.json` ein, denn damit gingen echte Daten an das Sprachmodell.
+Die Werkzeuge `modell` und `datei` des MCP-Servers `jssdb` zeigen das Modell auf einen Blick, auch mit Fehlern. `bericht`, `tabellen` und `abfrage` gibt es nur, wenn der Nutzer Daten freigegeben hat. Trag `--rollen` nie selbst in `.mcp.json` ein, denn damit gingen echte Daten an das Sprachmodell.
 
 Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app starten`. Dann lädt der Nutzer mit "Modell und Daten laden" auf der Seite.
 
@@ -24,21 +24,18 @@ Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app st
 
 ## Vom Wunsch zum Dashboard
 
-Oft nennt der Nutzer nur Tabellen und Kennzahlen:
-
-1. Übernimm jede Tabelle mit `jssdb app vorschlag`. Stell alle Fragen gesammelt, auch wie sich jede gewünschte Kennzahl berechnet, wenn es dafür keine Spalte gibt.
-2. **Verbinden:** Merkmale mit demselben Namen gehören zusammen. Hat eine Tabelle zu jedem Kunden eine Zeile, trag sie in `merkmale/kunde.yaml` als `stammdaten` ein.
-3. **Rechnen je Zeile** (Menge mal Preis aus den Stammdaten) gehört in die Umrechnung. Lies den Preis dort mit `LEFT JOIN` aus dem Bestand dazu, nicht aus dessen Rohdaten. Sag dem Nutzer, bei wie vielen Zeilen der Preis fehlt.
+1. Übernimm jede Tabelle mit `jssdb app vorschlag`. Stell alle Fragen gesammelt, auch nach der Formel jeder Kennzahl ohne eigene Spalte.
+2. **Verbinden:** Gleiche Namen verbinden Tabellen. Hat eine zu jedem Kunden eine Zeile, trag sie in `merkmale/kunde.yaml` als `stammdaten` ein.
+3. **Rechnen je Zeile** (Menge mal Preis aus den Stammdaten) gehört in die Umrechnung, mit `LEFT JOIN` auf den Bestand, nicht auf dessen Rohdaten. Sag dem Nutzer, bei wie vielen Zeilen der Preis fehlt.
 4. **Teil einer Summe** (nur Energiekosten): eigene Kennzahl in der Umrechnung, `SUM(CASE WHEN kostenart = '4200' THEN betrag ELSE 0 END)`.
-5. **Verhältnisse** (Marge in Prozent, Kosten je Stunde) gehören in `berechnet` des Berichts. Als gespeicherte Spalte würden sie falsch summiert.
-6. Stehen Zähler und Nenner in verschiedenen Tabellen, vereint eine Sicht beide. Teile Berichte dann nur nach Merkmalen auf, die beide Tabellen haben, oder nach deren Stammdaten.
+5. **Verhältnisse** (Marge in Prozent, Kosten je Stunde) gehören in `berechnet` des Berichts. Gespeichert würden sie falsch summiert.
+6. Stehen Zähler und Nenner in verschiedenen Tabellen, vereint eine Sicht beide. Teile dann nur nach Merkmalen auf, die beide haben, oder nach deren Stammdaten.
 7. **Ein Bericht je Frage**, mit nur den Kennzahlen, die gewünscht sind. Für ein Diagramm ohne `spalten`:
    - Verlauf: `zeilen: [monat]` und `diagramm: linien`
-   - Vergleich: `zeilen: [produktgruppe]` und `diagramm: balken`
-   - Mit `spalten` entsteht eine Linie je Zeile. Das ist nur bis etwa 5 Zeilen lesbar.
+   - Vergleich: `zeilen: [produktgruppe]` und `diagramm: balken`, ab 10 Balken mit `sortierung`
 8. In die Übersicht: oben eine Kachel `als: zahl, breite: ganz, titel: Gesamt`, darunter die Diagramme. Gib jedem Bericht einen kurzen `titel` und jeder Kennzahl `bezeichnung` und `einheit`.
 9. Lösche vorgeschlagene Berichte und Planungen, die niemand wollte, solange noch keine Daten geladen sind.
-10. Nach dem Laden: Vergleiche die Zeile `Gesamt` aus `jssdb app bericht` mit einer Summe, die du selbst aus der Quelldatei rechnest. Nenne dem Nutzer beide und den Befehl `jssdb app starten .`, der die Seite öffnet.
+10. Nach dem Laden: Vergleiche die Zeile `Gesamt` aus `jssdb app bericht` mit einer Summe, die du aus der Quelldatei rechnest. Nenne dem Nutzer beide und `jssdb app starten .`, das die Seite öffnet.
 
 ## Dateien
 
@@ -77,7 +74,17 @@ merkmal: produktgruppe
 typ: text
 ```
 
-**Rohdaten:** jede Lieferung, wie sie kam. Eine Datei, eine Tabelle.
+**Jahr und Quartal** folgen aus Monat oder Datum, nicht aus der Umrechnung:
+
+```yaml
+# merkmale/jahr.yaml
+merkmal: jahr
+zeit: {aus: monat, teil: jahr}   # teil: jahr, quartal (20271), monat (nur aus einem Datum), kalenderquartal (1 bis 4), kalendermonat (1 bis 12)
+```
+
+`monat` braucht dafür `erlaubt: monate`. Danach kennen Berichte, Filter, Rollen und Planungen auf jeder Sicht mit `monat` auch `jahr`.
+
+**Rohdaten:** jede Lieferung, wie sie kam.
 
 ```yaml
 # tabellen/absatz_roh.yaml
@@ -106,7 +113,7 @@ felder:
   produktgruppe: text
 ```
 
-**Mehrere Dateien einer Art:** `datei: daten/absatz_*.csv` lädt jede passende Datei als eigene Lieferung, in der Reihenfolge der Namen. Neue Dateien legt der Nutzer nur in den Ordner. `jahr: {typ: ganzzahl, aus_dateiname: ja}` in `felder` nimmt den Text, für den `*` steht.
+**Mehrere Dateien einer Art:** `datei: daten/absatz_*.csv` lädt jede passende Datei als eigene Lieferung, in der Reihenfolge der Namen. `jahr: {typ: ganzzahl, aus_dateiname: ja}` in `felder` nimmt den Text, für den `*` steht.
 
 **Monate nebeneinander** werden beim Lesen zu Zeilen, also kein `UNION ALL`. Beide Felder stehen auch in `felder`:
 
@@ -114,15 +121,15 @@ felder:
 spalten_zu_zeilen: {feld: monat, wert: betrag, spalten: {Jan: 202701, Feb: 202702}}
 ```
 
-**Rohdaten aus einer Datenbank** (PostgreSQL): `quelle` und `abfrage` statt `datei`. Beginne mit `jssdb app vorschlag . SCHEMA.TABELLE --quelle erp`; welche Tabellen es gibt, zeigt `jssdb app quelle . erp`.
+**Rohdaten aus einer Datenbank** (PostgreSQL, andere über ihren ODBC-Treiber; die Abfrage steht im SQL der Quelle, Eingabeparameter von SAP-HANA-Views als `(PLACEHOLDER."$$P_JAHR$$" => '2027')` hinter dem Namen): `quelle` und `abfrage` statt `datei`. Beginne mit `jssdb app vorschlag . SCHEMA.TABELLE --quelle erp`; welche Tabellen es gibt, zeigt `jssdb app quelle . erp`.
 
 ```yaml
 tabelle: auftrag_roh
 art: rohdaten
 quelle: erp                         # nur der Name
 abfrage: abfragen/auftrag_roh.sql   # ein SELECT im SQL der Quelle
-neu_ab: geaendert_am                # freiwillig: nur neue Zeilen laden, Spalte aus felder, die nur wächst
-ueberlappung: 30                    # freiwillig dazu: so viele Minuten (Tage, Nummern) zurückgehen
+neu_ab: geaendert_am                # freiwillig: nur neue Zeilen, Spalte aus felder, die nur wächst
+ueberlappung: 30                    # dazu: so viele Minuten (Tage, Nummern) zurück
 felder:
   auftrag: {typ: ganzzahl, spalte: "id"}
   geaendert_am: zeitpunkt
@@ -133,7 +140,7 @@ Eine Quelle richtet nur der Nutzer selbst ein, mit `jssdb app quelle . erp postg
 
 Bei Excel (`.xlsx`, `.xls`, `.ods`) und `.parquet` entfallen `trennzeichen`, `dezimalzeichen`, `datumsformat` und `zeichensatz`. Excel kennt dafür `blatt: "Name"` und `kopfzeile: 3`.
 
-**Bestand:** eine Zeile je Schlüssel. Kommt der Schlüssel in einer neuen Lieferung wieder, wird die Kennzahl ersetzt (`ueberschreiben`, der Normalfall) oder dazugezählt (`addieren`). Welches von beiden stimmt, weiß nur der Nutzer.
+**Bestand:** eine Zeile je Schlüssel. Kommt der Schlüssel in einer neuen Lieferung wieder, wird die Kennzahl ersetzt (`ueberschreiben`, der Normalfall) oder dazugezählt (`addieren`). Was stimmt, weiß nur der Nutzer.
 
 ```yaml
 # tabellen/absatz.yaml
@@ -185,7 +192,7 @@ sicht: absatz_sicht
 vereint: [absatz]            # mehrere möglich; fehlende Spalten bleiben leer
 ```
 
-**Hierarchie** (freiwillig): Knoten in beliebiger Tiefe über den Werten eines Merkmals. Frag den Nutzer nach der Gliederung.
+**Hierarchie** (freiwillig): Knoten über den Werten eines Merkmals. Frag den Nutzer nach der Gliederung.
 
 ```yaml
 # hierarchien/sortiment.yaml
@@ -197,7 +204,7 @@ baum:
     - B                      # Wert direkt unter Lebensmittel
 ```
 
-Statt `baum` geht `tabelle: NAME`: ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`. Ändert sich der Baum mit der Zeit, ist der Schlüssel `[knoten, gueltig_ab]` mit einem `datum`.
+Statt `baum` geht `tabelle: NAME`, ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`. Ändert sich der Baum mit der Zeit, ist der Schlüssel `[knoten, gueltig_ab]` mit einem `datum`.
 Im Bericht steht die Hierarchie statt des Merkmals in den Zeilen: `zeilen: [sortiment]`. In einer Rolle erlaubt `werte: {sortiment: [Obst]}` alles unter dem Knoten, nur mit `baum`. Was fehlt, steht unter `(nicht zugeordnet)`.
 
 **Bericht:** Felder der Stammdaten stehen zur Verfügung, als stünden sie in der Sicht.
@@ -210,19 +217,20 @@ zeilen: [produktgruppe, produkt]
 spalten: monat               # freiwillig, genau ein Merkmal
 kennzahlen: [menge]
 zwischensummen: ja           # freiwillig: Summe je äußerem Merkmal
-titel: Absatz nach Produkt   # freiwillig, auch bei Planungen: Name auf der Seite
-aufriss: [produktname]       # freiwillig: weitere Merkmale, nach denen Leser aufteilen und filtern dürfen
-filter:                      # freiwillig: gilt immer, Leser können nur weiter einschränken
+titel: Absatz nach Produkt   # freiwillig, auch bei Planungen
+aufriss: [produktname]       # freiwillig: danach dürfen Leser aufteilen und filtern
+filter:                      # freiwillig: gilt immer
   monat: {von: 202601, bis: 202712}   # oder eine Liste: region: [Nord, West]
 plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
   absatzplanung: [plan]
 abweichung: ja               # freiwillig: Ist minus Plan
-berechnet:                   # freiwillig: rechnet mit den Summen des Berichts, nicht je Zeile der Tabelle
+sortierung: {nach: menge, richtung: absteigend, hoechstens: 10}   # freiwillig; der Rest wird die Zeile "Übrige"
+berechnet:                   # freiwillig: rechnet mit den Summen des Berichts
   erreicht: {formel: 100 * menge / menge.plan, nachkommastellen: 1, einheit: "%", bezeichnung: Planerfüllung}
   menge_kumuliert: {kumuliert: menge}   # über die Spalten, sonst über das letzte Merkmal der Zeilen
 ```
 
-**Diagramm** (freiwillig): `diagramm: linien` in einem Bericht, auch `saeulen` oder `balken`. Mit der Zeit in `spalten` gibt es eine Linie je Zeile, höchstens 8. `diagramm: {art: linien, kennzahlen: [menge]}` zeigt nur diese Kennzahlen.
+**Diagramm** (freiwillig): `diagramm: linien` in einem Bericht, auch `saeulen` oder `balken`. Mit `spalten` gibt es eine Linie je Zeile, höchstens 8, lesbar bis etwa 5. `diagramm: {art: linien, kennzahlen: [menge]}` zeigt nur diese Kennzahlen.
 
 **Übersicht** (freiwillig): mehrere Berichte auf einer Seite. Die erste nach dem Namen ist die Startseite.
 
@@ -230,10 +238,11 @@ berechnet:                   # freiwillig: rechnet mit den Summen des Berichts, 
 # uebersichten/vertrieb.yaml
 uebersicht: vertrieb
 titel: Vertrieb
+filter: [monat]              # freiwillig: für alle Kacheln. Jeder Bericht braucht es in zeilen, spalten oder aufriss
 kacheln:
   - {bericht: absatz_bericht, als: zahl, breite: ganz, titel: Gesamt}   # nur die Summen
   - absatz_bericht           # sein Diagramm, sonst seine Tabelle
-  - {bericht: absatz_bericht, als: tabelle}              # oder linien, saeulen; balken nur für Berichte ohne spalten
+  - {bericht: absatz_bericht, als: tabelle}              # oder linien, saeulen, balken
 ```
 
 **Planung:** eine Maske im Browser. Das letzte Merkmal steht in den Spalten. `ist` gibt es immer.
@@ -250,7 +259,7 @@ planen: {von: 202701, bis: 202712}   # freiwillig: nur diese lassen sich ändern
 hierarchie: sortiment        # freiwillig: Knoten mit Summen, die man verteilen kann
 szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
   optimistisch: plan
-freigabe: vier_augen         # freiwillig: Versionen werden eingereicht und freigegeben, mit ja auch von derselben Person
+freigabe: vier_augen         # freiwillig: einreichen und freigeben, mit ja auch durch dieselbe Person
 ```
 
 **Funktion** (freiwillig): rechnet auf Knopfdruck neue Planwerte aus, etwa Vorjahr plus Prozent.
@@ -271,7 +280,7 @@ SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FR
 ```
 
 Die Abfrage liefert genau die Merkmale der Planung und ihre Kennzahl, höchstens eine Zeile je Kombination. `ist`, `aktuell` (die Version, die der Nutzer gerade bearbeitet) und jede Version unter ihrem Namen sind Tabellen mit diesen Spalten. Andere Tabellen des Modells gehen auch, aber ohne die Rechte des Nutzers.
-Was die Abfrage nicht liefert, bleibt. Die Plattform rundet das Ergebnis auf die Stellen der Kennzahl. Ganzzahl durch Ganzzahl schneidet ab, teile dann durch `100.0`.
+Was die Abfrage nicht liefert, bleibt. Gerundet wird auf die Stellen der Kennzahl. Ganzzahl durch Ganzzahl schneidet ab, teile dann durch `100.0`.
 
 **Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. Er wirkt nur, solange `jssdb app starten .` läuft.
 
@@ -285,19 +294,19 @@ planungen: [absatzplanung]   # oder alle
 werte:                       # freiwillig: nur Zeilen mit diesen Werten
   produktgruppe: [Obst]
 laden: nein                  # ja: darf Daten laden
-freigeben: nein              # ja: darf Planungen freigeben, die die Rolle ganz sieht
-sperren: nein                # ja: darf Planungen sperren, die die Rolle ganz sieht
+freigeben: nein              # ja: darf Planungen freigeben, die sie ganz sieht
+sperren: nein                # ebenso
 ```
 
-Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vertrieb`. Der Befehl zeigt ein Passwort, das nicht in den Chat gehört. Lies nie den Ordner `zugang/`.
+Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vertrieb`. Das Passwort, das er zeigt, gehört nicht in den Chat. Lies nie den Ordner `zugang/`.
 
 Gelten Stammdaten nur für eine Zeit, ist der Schlüssel `[produkt, gueltig_ab]` mit `gueltig_ab` als Merkmal vom Typ `datum`. Berichte nehmen den Stand von heute oder den von `stichtag: 2027-01-31`.
 
 ## Vorsicht
 
-- Eine Spalte aus Rohdaten zu entfernen oder ihren Typ zu ändern, wird abgelehnt, solange alte Lieferungen nur noch in der Datenbank stehen. Lösche dafür nie die Datenbank, sondern frag den Nutzer.
+- Stehen alte Lieferungen nur noch in der Datenbank, lässt sich eine Spalte der Rohdaten weder entfernen noch im Typ ändern. Lösche dafür nie die Datenbank, sondern frag den Nutzer.
 - Ein anderer Schlüssel oder eine andere Umrechnung berechnet die Tabelle aus allen Lieferungen neu. Sag das vorher.
-- Eine Rolle zu erweitern oder ihre `werte` zu entfernen, zeigt Menschen mehr Daten. Frag vorher.
-- Planwerte stehen nur in der Datenbank. Eine Planung umzubenennen oder ihre Merkmale zu ändern, betrifft eingegebene Werte. Frag vorher.
-- Auf einen Server bringt `jssdb app ausliefern . https://SERVER --nutzer NAME` den letzten Commit. Ohne `--ja` zeigt der Befehl nur, was sich ändern würde. Den Befehl mit `--ja` führst du erst aus, wenn der Nutzer die Vorschau gesehen und zugestimmt hat. Das Passwort gibt nur der Nutzer selbst ein, nie im Chat.
+- Frag, bevor du eine Rolle erweiterst oder ihre `werte` entfernst: Dann sehen Menschen mehr Daten.
+- Frag, bevor du eine Planung umbenennst oder ihre Merkmale änderst: Das betrifft eingegebene Werte.
+- Auf einen Server bringt `jssdb app ausliefern . https://SERVER --nutzer NAME` den letzten Commit. Ohne `--ja` ist das nur eine Vorschau. Mit `--ja` erst, wenn der Nutzer sie gesehen und zugestimmt hat. Das Passwort gibt nur er selbst ein, nie im Chat.
 - Zeig einem Cloud-Modell keine echten Daten, wenn der Nutzer das nicht erlaubt hat.

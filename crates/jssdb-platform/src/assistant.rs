@@ -308,7 +308,8 @@ fn overview(p: &Project, problems: &[String], files: &Files) -> String {
     o.push_str("\nMerkmale:\n");
     for (name, t) in &p.traits {
         let master = t.master.as_ref().map_or(String::new(), |(m, _)| format!(", Stammdaten: {m}"));
-        let _ = writeln!(o, "  {name} {}: {}{master}", t.ty.name(), t.label);
+        let time = t.derived.as_ref().map_or(String::new(), |d| format!(", folgt aus {}", d.of.0));
+        let _ = writeln!(o, "  {name} {}: {}{master}{time}", t.ty.name(), t.label);
     }
     o.push_str("\nHierarchien:\n");
     for (name, h) in &p.hierarchies {

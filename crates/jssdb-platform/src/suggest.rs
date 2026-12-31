@@ -93,6 +93,16 @@ fn names_something(name: &str) -> bool {
     THINGS.contains(&name) || name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel"].iter().any(|e| p.ends_with(e)))
 }
 
+/// Whether whole numbers rather name something, as those of materials do: all have the same length,
+/// and they are unique in the first column or come again and again.
+fn looks_like_numbers_of_things(values: &[&str], distinct: usize, first: bool) -> bool {
+    let length = values.first().map_or(0, |v| v.trim().len());
+    let alike = values.iter().all(|v| v.trim().len() == length && v.trim().bytes().all(|b| b.is_ascii_digit()));
+    // Amounts such as 1000 and 2500 come again too, but they are round.
+    let round = values.iter().all(|v| v.trim().ends_with("00"));
+    alike && length >= 4 && values.len() >= 3 && (first && distinct == values.len() || !round && distinct > 1 && values.len() >= 5 * distinct)
+}
+
 /// Whether sums of a `Kennzahl` mean nothing.
 fn is_rate(name: &str) -> bool {
     const ENDS: [&str; 13] = [
@@ -363,6 +373,8 @@ struct Turned {
     fields: String,
     sql: String,
     this_year_only: bool,
+    /// Whether the month is one like 202701, not only a number from 1 to 12.
+    dated: bool,
 }
 
 /// Headings of the two columns that a table with months side by side gets instead of them.
@@ -448,6 +460,7 @@ fn turn(records: &mut Vec<Record>, year: Option<&str>, only_year: bool, question
         raw: format!("spalten_zu_zeilen:\n  feld: {field}\n  wert: wert\n  spalten: {{{}}}\n", list.join(", ")),
         fields: if from_name { "  jahr: {typ: ganzzahl, aus_dateiname: ja}\n  monat_nr: ganzzahl\n".into() } else { "  monat: ganzzahl\n".into() },
         sql: if from_name { "\"jahr\" * 100 + \"monat_nr\"".into() } else { "\"monat\"".into() },
+        dated: with_year > 0 || only_year || named_year.is_some(),
         this_year_only: with_year == 0 && !only_year && named_year.is_some(),
     })
 }
@@ -511,7 +524,8 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
 
     // A table that only says more about one trait holds its master data.
     let master = (kind == Kind::State && key.len() == 1 && measures.is_empty() && !attributes.is_empty()).then(|| {
-        let text = attributes.iter().filter(|a| a.ty == Type::TEXT).max_by_key(|a| a.distinct);
+        // A name is rarely shared. What many have in common is a group.
+        let text = attributes.iter().filter(|a| a.ty == Type::TEXT && a.distinct * 2 > key[0].distinct).max_by_key(|a| a.distinct);
         let text = text.map_or(String::new(), |t| format!("text: {}\n", t.name));
         (key[0], format!("stammdaten: {name}\n{text}"))
     });
@@ -520,16 +534,25 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
             "Die Datei beschreibt das Merkmal '{}'. Sollen Berichte ihre Spalten nutzen, dann ergänze merkmale/{}.yaml um: {}",
             of.name, of.name, lines.trim_end().replace('\n', ", ")));
     }
+    let months = |t: &Column| t.heading == MONTH && t.ty == Type::INTEGER && found.turned.as_ref().is_some_and(|f| f.dated);
     for t in &traits {
         if !p.traits.contains_key(&t.name) {
-            let more = master.as_ref().filter(|(of, _)| of.name == t.name).map_or("", |(_, lines)| lines);
-            let more = if t.month { "erlaubt: monate\n" } else { more };
+            let more = if t.month || months(t) { "erlaubt: monate\n" } else { "" };
+            let more = master.as_ref().filter(|(of, _)| of.name == t.name).map_or(more, |(_, lines)| lines);
             let text = format!("merkmal: {}\ntyp: {}\nbezeichnung: {}\n{more}", t.name, t.ty.name(), quote(t.heading.trim()));
             s.files.push((format!("merkmale/{}.yaml", t.name), text));
         }
     }
     if month.is_some() && !p.traits.contains_key("monat") {
         s.files.push(("merkmale/monat.yaml".into(), "merkmal: monat\ntyp: ganzzahl\nbezeichnung: \"Monat (JJJJMM)\"\nerlaubt: monate\n".into()));
+    }
+    // What follows from the month, so that a report can show it too.
+    let new_month = month.map(|_| "monat").or(traits.iter().find(|t| months(t)).map(|t| t.name.as_str())).filter(|m| !p.traits.contains_key(*m));
+    for (part, label) in [("jahr", "Jahr"), ("quartal", "Quartal (JJJJQ)")] {
+        let used = p.traits.contains_key(part) || p.hierarchies.contains_key(part) || is_measure(p, part) || columns.iter().any(|c| c.name == part);
+        if let Some(m) = new_month.filter(|_| !used) {
+            s.files.push((format!("merkmale/{part}.yaml"), format!("merkmal: {part}\nbezeichnung: \"{label}\"\nzeit: {{aus: {m}, teil: {part}}}\n")));
+        }
     }
 
     let mut raw = format!("tabelle: {raw_table}\nart: rohdaten\n{}", found.raw);
@@ -630,7 +653,15 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     if let (Some(row), false) = (row, sums.is_empty()) {
         let shown: Vec<_> = sums.iter().take(3).map(|m| m.name.as_str()).collect();
         let column = month.is_some().then(|| "monat".to_string()).or(turned.clone().filter(|m| *m != row.name));
-        let column = column.map_or(String::new(), |m| format!("spalten: {m}\ndiagramm: linien\n"));
+        let follows = |m: &str, part: &&str| {
+            let known = p.traits.get(*part).and_then(|t| t.derived.as_ref()).is_some_and(|d| d.of.0 == m);
+            known || s.files.iter().any(|f| f.0 == format!("merkmale/{part}.yaml") && f.1.contains(&format!("zeit: {{aus: {m},")))
+        };
+        let column = column.map_or(String::new(), |m| {
+            let more: Vec<_> = ["quartal", "jahr"].into_iter().filter(|part| follows(&m, part)).collect();
+            let more = if more.is_empty() { String::new() } else { format!("aufriss: [{}]\n", more.join(", ")) };
+            format!("spalten: {m}\n{more}diagramm: linien\n")
+        });
         s.files.push((
             format!("berichte/{name}_bericht.yaml"),
             format!("bericht: {name}_bericht\nsicht: {view}\nzeilen: [{}]\n{column}kennzahlen: {}\n", row.name, list(&shown)),
@@ -691,7 +722,11 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
 
         let plain = ty == Type::INTEGER;
         let known = p.traits.get(&wanted).is_some_and(|t| t.ty == ty);
-        let is_trait = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || month || plain && names_something(&raw);
+        let sure = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || month || plain && names_something(&raw);
+        let is_trait = sure || plain && looks_like_numbers_of_things(&values, distinct, i == 0);
+        if is_trait && !sure {
+            questions.push(format!("In \"{}\" stehen lauter Zahlen mit gleich vielen Ziffern. Ich halte sie für Nummern, nicht für Mengen. Stimmt das?", heading.trim()));
+        }
         // The same name must mean the same everywhere.
         let clash = match is_trait {
             true => p.traits.get(&wanted).is_some_and(|t| t.ty != ty) || is_measure(p, &wanted),
@@ -771,6 +806,17 @@ mod tests {
             ("Menge", ("Menge", None)), ("€", ("€", None)), ("(€)", ("(€)", None)), ("Umsatz (nur Inland, netto)", ("Umsatz (nur Inland, netto)", None))] {
             assert_eq!(labelled(heading), want);
         }
+    }
+
+    #[test]
+    fn numbers_of_things_are_told_from_amounts() {
+        let is = |values: &[&str], first| {
+            let distinct = values.iter().collect::<std::collections::BTreeSet<_>>().len();
+            looks_like_numbers_of_things(values, distinct, first)
+        };
+        assert!(is(&["10010", "10020", "10030"], true) && is(&["4711", "4712"].repeat(5), false));
+        assert!(!is(&["10010", "10020", "10030"], false) && !is(&["1000", "2500"].repeat(5), false));
+        assert!(!is(&["900", "1200", "1500"], true) && !is(&["10", "12", "15"], true) && !is(&["-100", "-200", "-300"], true));
     }
 
     #[test]

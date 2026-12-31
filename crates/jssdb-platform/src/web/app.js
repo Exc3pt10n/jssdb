@@ -138,7 +138,7 @@ async function open() {
   if (!name) return;
   if (kind === "uebersicht") {
     if (!page) throw new Error(`Die Übersicht '${name}' gibt es nicht.`);
-    showOverview(page[2]);
+    showOverview(page, new URLSearchParams(version ?? ""));
   } else if (kind === "bericht") {
     // Behind the name stands what the reader chose, as it is sent.
     const chosen = new URLSearchParams(version ?? "");
@@ -225,7 +225,8 @@ function choiceOf(chosen) {
     if (n === "filter") filters.set(v, (last = []));
     else if (["wert", "von", "bis"].includes(n)) last?.push([n, v]);
   }
-  return { kind: chosen.get("diagramm"), layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
+  const order = [...chosen].filter(([n]) => ["sortiert", "richtung", "hoechstens"].includes(n));
+  return { kind: chosen.get("diagramm"), order, layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
 }
 
 /** A button that saves an answer of the server as a file. */
@@ -284,12 +285,12 @@ function showComments(at, key, about) {
 
 /** Fields to lay out and filter a report, and buttons to take it along. */
 function reportActions(name, chosen, r) {
-  const { kind, layout, filters } = choiceOf(chosen);
-  const go = (layout, shown = kind) => {
-    const all = [...(shown ? [["diagramm", shown]] : []), ...layout, ...[...filters].flatMap(([of, limits]) => [["filter", of], ...limits])];
+  const { kind, layout, filters, order } = choiceOf(chosen);
+  const go = (layout, shown = kind, sort = order) => {
+    const all = [...(shown ? [["diagramm", shown]] : []), ...layout, ...sort, ...sent(filters)];
     location.hash = address("bericht", name, ...(all.length ? [new URLSearchParams(all).toString()] : []));
   };
-  const box = el("details", { className: "aufriss", open: layout.length > 0 || filters.size > 0 }, el("summary", { textContent: "Aufteilen und filtern" }));
+  const box = el("details", { className: "aufriss", open: layout.length > 0 || filters.size > 0 || order.length > 0 }, el("summary", { textContent: "Aufteilen, filtern und sortieren" }));
   const place = (of, to) => {
     const rows = r.merkmale.filter((m) => typeof m[2] === "number" && m[0] !== of).sort((a, b) => a[2] - b[2]).map((m) => m[0]);
     const column = r.merkmale.find((m) => m[2] === "spalte" && m[0] !== of)?.[0] ?? "";
@@ -303,8 +304,23 @@ function reportActions(name, chosen, r) {
     const select = el("select", { ariaLabel: `${label} zeigen` }, ...choices.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
     select.addEventListener("change", () => place(of, select.value));
     const line = el("div", { className: "merkmal" }, el("strong", { textContent: label }), select);
-    if (filter) line.append(filterBox(name, of, label, filter === "bereich", filters, () => go(layout)));
+    if (filter) line.append(filterBox([name], of, label, filter === "bereich", filters, () => go(layout)));
     box.append(line);
+  }
+  const names = r.namen.flatMap((n, i) => (n ? [[n, r.kennzahlen[i]]] : []));
+  if (names.length) {
+    const [by = "", way = "absteigend", most = null] = r.sortierung ?? [];
+    const select = (label, choices, now) => el("select", { ariaLabel: label }, ...choices.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
+    const field = select("Sortieren nach", [["", "wie die Merkmale"], ...names], by);
+    const direction = select("Richtung", [["absteigend", "größte zuerst"], ["aufsteigend", "kleinste zuerst"]], way);
+    const limit = el("input", { type: "number", min: 1, max: 1000, placeholder: "alle", ariaLabel: `Wie viele Werte von ${r.zeilen[0]}`, value: most ?? "" });
+    const sort = () => {
+      if (!limit.reportValidity()) return;
+      go(layout, kind, field.value ? [["sortiert", field.value], ["richtung", direction.value], ...(limit.value ? [["hoechstens", limit.value]] : [])] : [["sortiert", ""]]);
+    };
+    for (const input of [field, direction, limit]) input.addEventListener("change", sort);
+    direction.disabled = limit.disabled = !by;
+    box.append(el("div", { className: "merkmal" }, el("strong", { textContent: "Sortieren" }), field, el("div", {}, direction, el("label", {}, " nur die ersten ", limit))));
   }
   if (chosen.size) {
     const reset = el("button", { type: "button", textContent: "Zurück zum Bericht wie im Modell" });
@@ -319,14 +335,21 @@ function reportActions(name, chosen, r) {
   return [el("label", {}, "Diagramm ", select), save("xlsx", "Als Excel-Datei"), save("csv", "Als CSV-Datei"), box];
 }
 
-/** The filter for one `Merkmal`. Its values are asked for when it is opened. */
-function filterBox(name, of, label, range, filters, go) {
+/** Filters as they are sent. */
+const sent = (filters) => [...filters].flatMap(([of, limits]) => [["filter", of], ...limits]);
+
+/** The filter for one `Merkmal`. Its values in all these reports are asked for when it is opened. */
+function filterBox(names, of, label, range, filters, go) {
   const now = filters.get(of) ?? [];
   const box = el("details", { className: "filter" }, el("summary", { textContent: now.length ? "Filter (aktiv)" : "Filter" }));
   box.addEventListener("toggle", () => attempt(async () => {
     if (!box.open || box.children.length > 1) return;
-    const { werte, mehr } = await ask("/api/werte", { name, merkmal: of });
+    const answers = await Promise.all(names.map((name) => ask("/api/werte", { name, merkmal: of })));
     if (box.children.length > 1) return;
+    const mehr = answers.some((a) => a.mehr);
+    const werte = [...new Map(answers.flatMap((a) => a.werte))];
+    // One report has them in order already.
+    if (names.length > 1) werte.sort(([a, x], [b, y]) => (a === "(leer)") - (b === "(leer)") || x.localeCompare(y, "de", { numeric: true }));
     const ends = range ? ["von", "bis"].map((end) => el("input", { name: end, placeholder: end, ariaLabel: `${label} ${end}`, value: now.find(([n]) => n === end)?.[1] ?? "" })) : [];
     const boxes = werte.map(([value, shown]) => {
       const tick = el("input", { type: "checkbox", value, checked: now.some(([n, v]) => n === "wert" && v === value) });
@@ -356,30 +379,41 @@ const KINDS = ["linien", "saeulen", "balken"];
 /** Which chart is shown: what the reader chose, or what the model says. */
 const kindOf = (chosen, r) => [chosen.get("diagramm"), r.diagramm].find((k) => k === "tabelle" || KINDS.includes(k)) ?? "tabelle";
 
-function tableOf(r) {
+/** The browser takes seconds to lay out tens of thousands of lines, and nobody reads them all. */
+const LINES = 1000;
+
+/** The table of a report with at most `most` lines and the last one, which can be the sum. A hierarchy is always whole. */
+function tableOf(r, most = LINES) {
+  const data = r.hierarchie !== null || r.daten.length <= most + 1 ? r.daten : [...r.daten.slice(0, most), r.daten.at(-1)];
   const single = r.kennzahlen.length === 1;
   const top = el("tr", {}, ...r.zeilen.map((z) => head(z, { className: "links" })));
   for (const shown of r.werte) {
     for (const k of r.kennzahlen) top.append(head(!r.spalte ? k : single ? shown : `${shown} ${k}`));
   }
-  const lines = r.daten.map(([keys, cells, sum, , node]) =>
+  const lines = data.map(([keys, cells, sum, , node]) =>
     el("tr", { className: sum || node ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c) => el("td", { textContent: c }))));
   const table = el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines));
-  foldable(r.daten.map((d, i) => [lines[i], d]), r.hierarchie);
+  foldable(data.map((d, i) => [lines[i], d]), r.hierarchie);
   return table;
 }
 
 /** Several reports on one page. Each tile is asked for by itself, so one that fails or takes long does not hold up the others. */
-function showOverview(tiles) {
+function showOverview([page, , tiles, limits], chosen) {
+  const { filters } = choiceOf(chosen);
+  const now = sent(filters);
+  const go = () => { location.hash = address("uebersicht", page, ...(filters.size ? [new URLSearchParams(sent(filters)).toString()] : [])); };
+  const reports = [...new Set(tiles.map(([name]) => name))];
+  $("aktionen").replaceChildren(...limits.map(([of, label, kind]) =>
+    el("div", { className: "merkmal schmal" }, el("strong", { textContent: label }), filterBox(reports, of, label, kind === "bereich", filters, go))));
   $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide, own]) => {
     const title = own ?? app.berichte.find(([n]) => n === name)?.[1] ?? name;
     const body = el("div", { className: "leise", textContent: "Wird geladen …" });
     const about = el("p", { className: "leise" });
     const tile = el("section", { className: `kachel${wide ? " ganz" : ""}` },
-      el("h3", {}, el("a", { href: address("bericht", name), textContent: title })), about, body);
+      el("h3", {}, el("a", { href: address("bericht", name, ...(now.length ? [new URLSearchParams(now).toString()] : [])), textContent: title })), about, body);
     (async () => {
       const total = kind === "zahl";
-      const r = await ask(total ? "/api/gesamt" : "/api/bericht", { name });
+      const r = await ask(total ? "/api/gesamt" : "/api/bericht", [["name", name], ...now]);
       about.textContent = r.filter.join(" · ");
       if (!(total ? r.summen : r.daten).length) body.textContent = "Noch keine Daten.";
       else if (total) body.replaceWith(el("dl", {}, ...r.summen.map(([label, sum]) => el("div", {}, el("dt", { textContent: label }), el("dd", { textContent: sum || "–" })))));
@@ -397,9 +431,24 @@ function showReport(name, chosen, r) {
   $("aktionen").replaceChildren(...reportActions(name, chosen, r));
   if (!r.daten.length) return say("Der Bericht hat noch keine Daten.");
   const kind = kindOf(chosen, r);
-  const table = el("div", { className: "rahmen" }, tableOf(r));
-  $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r)]), table);
-  pin(table);
+  const table = el("div", { className: "rahmen" });
+  const count = (n) => n.toLocaleString("de-DE");
+  const more = el("button", { type: "button", textContent: `Weitere ${count(LINES)} Zeilen zeigen` });
+  const rest = el("p", { className: "leise" });
+  let most = LINES;
+  const draw = () => {
+    table.replaceChildren(tableOf(r, most));
+    pin(table);
+    const left = r.hierarchie !== null ? 0 : r.daten.length - most - 1;
+    if (left <= 0) return rest.remove();
+    rest.replaceChildren(`Zu sehen sind die ersten ${count(most)} von ${count(r.daten.length)} Zeilen und die letzte. Alle stehen in der Excel- und der CSV-Datei. `, more);
+  };
+  more.addEventListener("click", () => {
+    most += LINES;
+    draw();
+  });
+  $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r)]), rest, table);
+  draw();
 }
 
 const EMPTY = ["", ""];
