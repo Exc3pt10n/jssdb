@@ -86,6 +86,20 @@ regeln:                      # SQL conditions on the columns
 aus: umrechnungen/absatz.sql
 ```
 
+**Figures that do not add up.** A `Kennzahl` is summed unless `zusammenfassen` says otherwise:
+
+```yaml
+kennzahlen:
+  bestand: {typ: ganzzahl, zusammenfassen: {letzter: tag}}         # a stock: the one of the last day
+  leistung: {typ: "dezimal(15,1)", zusammenfassen: {maximum: zeitpunkt}}  # the peak of a plant
+  temperatur: {typ: "dezimal(5,1)", zusammenfassen: durchschnitt}  # of all rows
+```
+
+- `maximum`, `minimum` and `durchschnitt` look at every row. With a `merkmal`, the values are first summed for each of its values, for example over all warehouses of a day, and then the largest, smallest, average or last of these sums counts. `letzter` always needs one.
+- `letzter` takes the last value of the `merkmal` that has any value in the line. So each delivery should contain the whole stock, not only what changed.
+- Subtotals, nodes, `hoechstens`, tiles and formulas compute such figures from all rows behind a line, not from the lines above it. An average of whole numbers has 2 decimal places.
+- They cannot be planned or used with `kumuliert`. All tables of a `sicht` must say the same about a figure.
+
 Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbooks and `.parquet` as Parquet. Neither has the four keys from `trennzeichen` to `zeichensatz`. A workbook can have `blatt: "Kosten 2027"`, otherwise the first sheet is read; with `vorschlag` that is `--blatt`. `kopfzeile: 3` says in which line the headings are, if not in the first one that has content. A cell counts as it is shown, so formulas deliver their last saved results.
 
 **Several files of one kind.** `datei: daten/absatz_*.csv` loads every file whose name fits, each as a delivery, in the order of the names. `*` stands for any text, may occur once and only in the name of the file, and capitals make no difference. A new file only has to be put into the folder. If it comes later than one that sorts behind it, it still counts as the later delivery. A file that was changed after it was loaded is another delivery, as always. `vorschlag` proposes such a pattern for files with a year at the end of the name. If a file only is another delivery of a table that is there, `vorschlag` says so.

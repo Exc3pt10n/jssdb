@@ -8,7 +8,7 @@ use crate::calendar::{Derived, Part};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Computed, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Trait, Type, hint};
+use crate::model::{Computed, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::{Meaning, Value};
@@ -59,6 +59,13 @@ impl Project {
     /// Whether a `Merkmal` holds days, not months like 202701.
     fn is_day(&self, name: &str) -> bool {
         self.traits.get(name).is_some_and(|t| matches!(t.ty.meaning, Meaning::Date | Meaning::Timestamp))
+    }
+
+    /// How a `Kennzahl` of a view becomes one value for several rows, if not by a sum.
+    pub fn total(&self, view: &str, measure: &str) -> Option<&Total> {
+        let tables = self.views.get(view).into_iter().flat_map(|v| &v.tables);
+        let mut fields = tables.filter_map(|(t, _)| self.tables.get(t)).flat_map(|t| &t.fields);
+        fields.find(|f| f.name == measure)?.total.as_ref()
     }
 
     fn stored_columns(&self, view: &str) -> Columns {
@@ -488,7 +495,9 @@ impl Checker<'_> {
                 self.problem(&file, v.line, format!("'{name}' heißt schon eine Tabelle"));
             }
             let mut types = BTreeMap::new();
-            for (t, line) in &v.tables {
+            let known = p.view_columns(name).traits;
+            for (table, line) in &v.tables {
+                let t = table;
                 match p.tables.get(t) {
                     None => {
                         let hint = hint(t, p.tables.keys().map(String::as_str));
@@ -501,6 +510,14 @@ impl Checker<'_> {
                         for f in &t.fields {
                             if *types.entry(&f.name).or_insert(f.ty) != f.ty {
                                 self.problem(&file, *line, format!("die Kennzahl '{}' hat in den Tabellen verschiedene Typen", f.name));
+                            }
+                            let same = |t: Option<&Total>| t.map(|t| (t.fold, t.over.as_ref().map(|o| o.0.clone())));
+                            if same(p.total(name, &f.name)) != same(f.total.as_ref()) {
+                                self.problem(&file, *line, format!("die Kennzahl '{}' wird in den Tabellen verschieden zusammengefasst", f.name));
+                            }
+                            if let Some((over, at)) = f.total.as_ref().and_then(|t| t.over.as_ref()) && !known.contains(over) {
+                                let hint = hint(over, known.iter().map(String::as_str));
+                                self.problem(format!("tabellen/{table}.yaml"), *at, format!("die Sicht '{name}' kennt das Merkmal '{over}' nicht, über das '{}' zusammengefasst wird{hint}", f.name));
                             }
                         }
                     }
@@ -633,6 +650,9 @@ impl Checker<'_> {
                 }
             }
             self.known(&file, "die Kennzahl", &plan.measure, &c.measures);
+            if p.total(&plan.view.0, &plan.measure.0).is_some() {
+                self.problem(&file, plan.measure.1, format!("'{}' lässt sich nicht planen, weil es sich nicht als Summe zusammenfasst und Eingaben verteilt würden", plan.measure.0));
+            }
             if let Some(f) = journal_schema(p, plan).as_ref().and_then(|s| s.iter().find(|f| f.name == Journal::DIFFERENCE))
                 && f.ty != jssdb_types::DataType::Int64
             {
@@ -667,6 +687,9 @@ pub fn columns(t: &Table) -> Vec<String> {
 /// Whether there is an order in which a running sum can run.
 pub fn running(p: &Project, r: &Report, c: &Computed) -> Result<(), String> {
     let nodes = r.rows.last().is_some_and(|(t, _)| p.hierarchies.contains_key(t));
+    if let How::Running(of) = &c.how && p.total(&r.view.0, of).is_some() {
+        return Err(format!("'{}' kann '{of}' nicht aufsummieren, weil sich '{of}' nicht als Summe zusammenfasst", c.name));
+    }
     if matches!(c.how, How::Running(_)) && r.column.is_none() && nodes {
         return Err(format!("'{}' läuft über das letzte Merkmal der Zeilen, und das kann keine Hierarchie sein. Setze ein Merkmal in die Spalten", c.name));
     }

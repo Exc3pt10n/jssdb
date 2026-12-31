@@ -126,6 +126,23 @@ pub enum Update {
     Add,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fold {
+    Average,
+    Max,
+    Min,
+    /// The value of the last day, for example.
+    Last,
+}
+
+/// `zusammenfassen`: how a `Kennzahl` becomes one value for several rows, other than by a sum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Total {
+    pub fold: Fold,
+    /// The `Merkmal` that it goes over, such as the day. Everything else is summed before.
+    pub over: Option<(String, usize)>,
+}
+
 /// A column of a delivered file, or a `Kennzahl`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
@@ -140,6 +157,7 @@ pub struct Field {
     pub label: String,
     pub update: Update,
     pub unit: Option<String>,
+    pub total: Option<Total>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -839,6 +857,39 @@ impl Reader<'_> {
         found
     }
 
+    /// `zusammenfassen: maximum` or `{letzter: stichtag}`.
+    fn total(&mut self) -> Option<Total> {
+        const NAMES: [(&str, Option<Fold>); 5] = [
+            ("summe", None), ("durchschnitt", Some(Fold::Average)), ("maximum", Some(Fold::Max)), ("minimum", Some(Fold::Min)), ("letzter", Some(Fold::Last)),
+        ];
+        let node = self.get("zusammenfassen")?;
+        let line = node.line;
+        let (name, over) = match node.value {
+            Value::Text(name) => (name, None),
+            Value::Map(mut one) if one.len() == 1 && matches!(one[0].1.value, Value::Text(_)) => {
+                let (name, of) = one.remove(0);
+                let Value::Text(t) = of.value else { return None };
+                (name, Some((t, of.line)))
+            }
+            _ => {
+                self.problem(line, "'zusammenfassen' ist summe, durchschnitt, maximum oder minimum, oder nennt dazu ein Merkmal, etwa {letzter: stichtag}");
+                return None;
+            }
+        };
+        let Some((_, fold)) = NAMES.iter().find(|n| n.0 == name) else {
+            let names: Vec<_> = NAMES.iter().map(|n| n.0).collect();
+            self.problem(line, format!("'zusammenfassen' kann nicht '{name}' sein. Erlaubt sind: {}", names.join(", ")));
+            return None;
+        };
+        if *fold == Some(Fold::Last) && over.is_none() {
+            self.problem(line, "'letzter' braucht ein Merkmal, etwa {letzter: stichtag}");
+        }
+        if fold.is_none() && over.is_some() {
+            self.problem(line, "eine Summe geht immer über alles und nennt kein Merkmal");
+        }
+        Some(Total { fold: (*fold)?, over })
+    }
+
     fn ty(&mut self, key: &str) -> Option<Type> {
         let (text, line) = self.required(key)?;
         let ty = Type::parse(&text);
@@ -877,11 +928,12 @@ impl Reader<'_> {
             }
             let heading = inner.text("spalte").map_or(name.clone(), |t| t.0);
             let unit = inner.text("einheit").map(|t| t.0);
+            let total = inner.total();
             let label = inner.text("bezeichnung").map_or(String::new(), |t| t.0);
             let update = inner.one_of("aktualisieren", &[("ueberschreiben", Update::Overwrite), ("addieren", Update::Add)]);
             let update = update.unwrap_or(Update::Overwrite);
             if let Some(ty) = ty {
-                fields.push(Field { name, ty, line, heading, label, from_name, update, unit });
+                fields.push(Field { name, ty, line, heading, label, from_name, update, unit, total });
             }
         }
         fields
@@ -1332,12 +1384,12 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         t.attributes = r.list("felder");
         // Master data often has none.
         if r.get("kennzahlen").is_some() {
-            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit", "bezeichnung"]);
+            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit", "bezeichnung", "zusammenfassen"]);
         }
     } else {
         r.only(&["tabelle", "art", "merkmale", "kennzahlen", "regeln", "aus"]);
         t.key = r.required_list("merkmale");
-        t.fields = r.fields("kennzahlen", &["typ", "einheit", "bezeichnung"]);
+        t.fields = r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "zusammenfassen"]);
     }
     t.rules = r.rules();
     for f in &t.fields {

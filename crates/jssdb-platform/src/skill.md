@@ -141,6 +141,8 @@ regeln:                      # freiwillig: SQL-Bedingungen für jede Zeile
 aus: umrechnungen/absatz.sql
 ```
 
+Kennzahlen werden summiert. Bei Beständen, Preisen, Temperaturen und Spitzenwerten ist das falsch, dort steht `zusammenfassen`: `durchschnitt`, `maximum` oder `minimum` über alle Zeilen, oder über ein Merkmal, etwa `{letzter: tag}` für einen Bestand und `{maximum: zeitpunkt}` für die Spitze einer Anlage aus mehreren Zählern. Frag den Nutzer, wenn es nicht klar ist. Planen und `kumuliert` gehen damit nicht.
+
 ```yaml
 # tabellen/produkte.yaml
 tabelle: produkte

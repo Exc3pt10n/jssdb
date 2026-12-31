@@ -2697,3 +2697,159 @@ fn an_excel_form_keeps_to_the_allowed_values() {
     assert_eq!(enter("Neuu", "202701"), Err(Refused::Wrong("kunde: 'Neuu' steht nicht in den Stammdaten 'kunden', meinst du 'Neu'?".into())));
     assert!(matches!(enter("A", "202612"), Err(Refused::Wrong(m)) if m.contains("außerhalb")));
 }
+
+/// Stocks by day: they must not be summed over days, but over places.
+fn stocks(rows: &str) -> Folder {
+    let f = Folder::new("totals");
+    f.write("p/daten/lager.csv", format!("tag,ort,ware,bestand,grad\n{rows}"));
+    f.write("p/tabellen/lager_roh.yaml", "tabelle: lager_roh\nart: rohdaten\ndatei: daten/lager.csv\nfelder:\n  tag: datum\n  ort: text\n  ware: text\n  bestand: ganzzahl\n  grad: \"dezimal(9,1)\"\n");
+    f.write("p/tabellen/lager.yaml", "tabelle: lager\nart: bewegungen\nmerkmale: [tag, ort, ware]\nkennzahlen:
+  menge: ganzzahl
+  bestand: {typ: ganzzahl, zusammenfassen: {letzter: tag}}
+  spitze: {typ: ganzzahl, zusammenfassen: {maximum: tag}}
+  mittel: {typ: ganzzahl, zusammenfassen: {durchschnitt: tag}}
+  kleinster: {typ: ganzzahl, zusammenfassen: minimum}
+  grad: {typ: \"dezimal(9,1)\", zusammenfassen: durchschnitt}
+aus: umrechnungen/lager.sql\n");
+    f.write("p/umrechnungen/lager.sql", "SELECT tag, ort, ware, bestand AS menge, bestand, bestand AS spitze, bestand AS mittel, bestand AS kleinster, grad FROM lager_roh");
+    f.write("p/merkmale/tag.yaml", "merkmal: tag\ntyp: datum\n");
+    f.write("p/merkmale/monat.yaml", "merkmal: monat\nzeit: {aus: tag, teil: monat}\n");
+    f.write("p/merkmale/ort.yaml", "merkmal: ort\ntyp: text\n");
+    f.write("p/merkmale/ware.yaml", "merkmal: ware\ntyp: text\n");
+    f.write("p/hierarchien/baum.yaml", "hierarchie: baum\nmerkmal: ware\nbaum: {Alles: {Obst: [A, B], Rest: [C]}}\n");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [lager]\n");
+    f
+}
+
+#[test]
+fn stocks_and_temperatures_are_not_summed() {
+    let f = stocks("2027-01-01,N,A,10,20.0\n2027-01-01,S,A,5,10.0\n2027-01-02,N,A,20,21.0\n2027-01-02,S,A,,\n2027-01-02,N,B,7,0.5\n2027-02-01,S,B,1,1.0\n");
+    let report = |more: &str| {
+        f.write("p/berichte/b.yaml", format!("bericht: b\nsicht: s\n{more}\n"));
+        f.ok(&["ausfuehren", "@p"]);
+        f.ok(&["bericht", "@p", "b"])
+    };
+    let all = "kennzahlen: [menge, bestand, spitze, mittel, kleinster, grad]";
+    assert_eq!(report(&format!("zeilen: [monat, ort]\nzwischensummen: ja\n{all}")), "\
+monat   ort    menge  bestand  spitze  mittel  kleinster   grad
+202701  N         37       27      27   18,50          7  13,83
+202701  S          5        5       5    5,00          5  10,00
+202701  Summe     42       27      27   21,00          5  12,88
+202702  S          1        1       1    1,00          1   1,00
+202702  Summe      1        1       1    1,00          1   1,00
+Summe             43        1      27   14,33          1  10,50
+");
+    // A formula uses the totals of its line. Nodes and what is left out go back to the rows too.
+    assert_eq!(report("zeilen: [baum]\nkennzahlen: [bestand, spitze]\nberechnet:\n  anteil: {formel: 100 * bestand / spitze, nachkommastellen: 0}"), "\
+baum    bestand  spitze  anteil
+Alles         1      27       4
+  Obst        1      27       4
+    A        20      20     100
+    B         1       7      14
+");
+    assert_eq!(report("zeilen: [tag]\nkennzahlen: [spitze, mittel]\nsortierung: {nach: spitze, hoechstens: 1}\nzwischensummen: ja"), "\
+tag         spitze  mittel
+2027-01-02      27   27,00
+Übrige (2)      15    8,00
+Summe           27   14,33
+");
+    let wrong = |file: &str, from: &str, to: &str, says: &str| {
+        let old = f.read(file);
+        f.change(file, from, to);
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(says), "{to}: {e}");
+        f.write(file, old);
+    };
+    wrong("p/tabellen/lager.yaml", "{letzter: tag}", "letzter", "'letzter' braucht ein Merkmal");
+    wrong("p/tabellen/lager.yaml", "{letzter: tag}", "{letzter: tagg}", "meinst du 'tag'");
+    wrong("p/tabellen/lager.yaml", "{letzter: tag}", "{summe: tag}", "nennt kein Merkmal");
+    wrong("p/tabellen/lager.yaml", "{letzter: tag}", "median", "Erlaubt sind: summe");
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nzeilen: [tag]\nkennzahlen: [bestand]\nberechnet: {lauf: {kumuliert: bestand}}\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("nicht aufsummieren"));
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nzeilen: [tag]\nkennzahlen: [bestand]\n");
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [ort, tag]\nkennzahl: bestand\nversionen: [plan]\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("lässt sich nicht planen"));
+}
+
+/// Every line of random reports against the rows that it stands for.
+#[test]
+fn totals_agree_with_the_rows_behind_them() {
+    let mut state = 0x5EED_1234_u64;
+    let mut next = |n: u64| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    };
+    let mut rows = Vec::new();
+    for _ in 0..400 {
+        let value = (next(6) > 0).then(|| next(200) as i64 - 60);
+        rows.push((format!("2027-0{}-{:02}", 1 + next(3), 1 + next(12)), ["N", "S", ""][next(3) as usize], ["A", "B", "C", "D"][next(4) as usize], value));
+    }
+    let text: String = rows.iter().map(|(t, o, w, v)| format!("{t},{o},{w},{},\n", v.map_or(String::new(), |v| v.to_string()))).collect();
+    let f = stocks(&text);
+    let (kinds, dims) = (["menge", "bestand", "spitze", "mittel", "kleinster"], ["monat", "ort", "ware", "baum", "tag"]);
+    let mut checked = 0;
+    for _ in 0..60 {
+        let mut order: Vec<usize> = (0..5).collect();
+        (0..5).for_each(|i| order.swap(i, next(5) as usize));
+        // The tree replaces the goods, so only one of both.
+        order.retain(|d| *d != if next(2) == 0 { 2 } else { 3 });
+        let mut order: Vec<&str> = order.iter().map(|d| dims[*d]).collect();
+        if order.contains(&"ware") && order.contains(&"baum") {
+            order.retain(|d| *d != "ware");
+        }
+        let count = 1 + next(3) as usize;
+        let across = (next(2) == 0 && order[count.min(order.len() - 1)] != "baum").then(|| order[count.min(order.len() - 1)]);
+        let down: Vec<&str> = order[..count].iter().copied().filter(|d| Some(*d) != across).collect();
+        if down.is_empty() {
+            continue;
+        }
+        let columns = across.map_or(String::new(), |a| format!("spalten: {a}\n"));
+        let text = format!("bericht: b\nsicht: s\nzeilen: [{}]\n{columns}zwischensummen: ja\nkennzahlen: [{}]\n", down.join(", "), kinds.join(", "));
+        f.write("p/berichte/b.yaml", &text);
+        f.ok(&["ausfuehren", "@p"]);
+        let (p, problems) = Project::read(&f.0.join("p")).unwrap();
+        assert!(problems.is_empty(), "{text}: {problems:?}");
+        let store = Store::open(f.0.join("p/datenbank")).unwrap();
+        let found = report(&p, "b", &Reach::All, store.database()).unwrap();
+        // Whether a row belongs to a value that a line or column shows.
+        let fits = |dim: &str, shown: &str, r: &(String, &str, &str, Option<i64>)| match dim {
+            "monat" => r.0[..7].replace('-', "") == shown,
+            "tag" => r.0 == shown,
+            "ort" => r.1 == shown || r.1.is_empty() && shown == "NULL",
+            "ware" => r.2 == shown,
+            _ => match shown {
+                "Alles" => r.2 != "D",
+                "Obst" => r.2 == "A" || r.2 == "B",
+                "Rest" => r.2 == "C",
+                "(nicht zugeordnet)" => r.2 == "D",
+                leaf => r.2 == leaf,
+            },
+        };
+        for (keys, cells) in &found.lines {
+            for (c, column) in found.across.iter().enumerate() {
+                let inside: Vec<_> = rows.iter().filter(|r| {
+                    let line = keys.iter().zip(&down).zip(&found.rows).all(|((k, d), field)| fits(d, field.show(k).as_str(), r));
+                    line && across.is_none_or(|a| fits(a, found.column.as_ref().unwrap().show(column).as_str(), r))
+                }).collect();
+                let mut days: std::collections::BTreeMap<&str, i64> = Default::default();
+                inside.iter().filter_map(|r| Some((r.0.as_str(), r.3?))).for_each(|(t, v)| *days.entry(t).or_default() += v);
+                let values: Vec<i64> = inside.iter().filter_map(|r| r.3).collect();
+                let mean = |sum: i64, n: i64| ((sum * 100) as f64 / n as f64).round() as i64;
+                let want = [
+                    values.iter().copied().reduce(|a, b| a + b),
+                    days.values().last().copied(),
+                    days.values().max().copied(),
+                    (!days.is_empty()).then(|| mean(days.values().sum(), days.len() as i64)),
+                    values.iter().min().copied(),
+                ];
+                for (i, want) in want.iter().enumerate() {
+                    let got = &cells[c * kinds.len() + i];
+                    let want = want.map_or("NULL".to_string(), |w| w.to_string());
+                    assert_eq!(got.to_string(), want, "{} in {keys:?} {column:?} of\n{text}", kinds[i]);
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 5000, "{checked}");
+}
