@@ -10,15 +10,19 @@ mod narrow;
 pub mod parallel;
 mod parts;
 mod piece;
+mod scratch;
 mod select;
+mod spool;
 mod stored;
 pub use chunks::{Chunk, Plain};
 pub use jssdb_buffer::{Buffer, Text};
 #[doc(hidden)]
 pub use csv::{read_csv_as_with, read_csv_with};
-pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as};
+pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as, read_csv_in};
 pub use dictionary::{Dictionary, EncodingReport};
 pub use narrow::{Codes, Decimals, Narrow, NarrowReport};
+pub use scratch::Scratch;
+pub use spool::{Coder, Part, Room, Spool};
 pub use stored::{LoadError, Rows, Source, Streamed, remove_more};
 #[doc(hidden)]
 pub use stored::push;
@@ -433,10 +437,13 @@ impl Database {
     /// nothing and fail. Clones of the database keep the old version. Adding rows costs little even
     /// then, see `Table::append`.
     pub fn replace_rows(&mut self, name: &str, removed: &[Range<usize>], added: &Table) -> Result<()> {
-        let table = self.tables.get_mut(name).ok_or_else(|| Error::Storage(format!("no table '{name}'")))?;
+        let table = self.tables.get(name).ok_or_else(|| Error::Storage(format!("no table '{name}'")))?;
         table.check_remove(removed)?;
         table.check_append(added)?;
-        added.load()?;
+        if !self.is_too_large(added) {
+            added.load()?;
+        }
+        let table = self.tables.get_mut(name).expect("just found");
         if removed.is_empty() && added.rows == 0 {
             return Ok(());
         }

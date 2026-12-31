@@ -586,6 +586,11 @@ impl Store {
         self.switch_tables(vec![(name.into(), None)])
     }
 
+    /// The size from which on a column that is not in memory is written without being there.
+    fn piecewise(&self) -> usize {
+        self.db.room() / 4
+    }
+
     fn must_exist(&self, name: &str) -> Result<()> {
         if self.exists(name)? { Ok(()) } else { Err(Error::Rejected(format!("no table '{name}'"))) }
     }
@@ -607,16 +612,30 @@ impl Store {
         if self.failed {
             return Err(Error::Failed);
         }
-        let mut names = BTreeSet::new();
+        let mut names = BTreeSet::<String>::new();
         for (name, table) in &switches {
-            if !names.insert(&**name) {
+            if !names.insert(name.clone()) {
                 return Err(Error::Rejected(format!("table '{name}' is named twice")));
             }
             if table.is_none() {
                 self.must_exist(name)?;
             }
         }
-        let changes: Vec<_> = changes.iter().map(|c| (&*c.table, &*c.removed, &c.added)).collect();
+        // Rows that are too many for the log go into a new file, together with those that are there already.
+        let (large, small): (Vec<_>, Vec<_>) = changes.iter().partition(|c| self.db.is_too_large(&c.added));
+        let mut switches = switches;
+        for c in large {
+            let mut table = self.table(&c.table)?.clone();
+            if names.contains(&*c.table) || small.iter().any(|s| s.table == c.table)
+            {
+                return Err(Error::Rejected(format!("table '{}' is changed twice in one commit", c.table)));
+            }
+            table.check_remove(&c.removed).and_then(|()| table.check_append(&c.added)).map_err(rejected)?;
+            table.remove(&c.removed).and_then(|()| table.append(&c.added)).map_err(rejected)?;
+            names.insert(c.table.clone());
+            switches.push((c.table.clone(), Some(table)));
+        }
+        let changes: Vec<_> = small.iter().map(|c| (&*c.table, &*c.removed, &c.added)).collect();
         let changes = self.check_changes(&changes, |n| names.contains(n))?;
         if switches.is_empty() {
             return self.change(&changes);
@@ -625,7 +644,7 @@ impl Store {
             for (name, table) in &switches {
                 match table {
                     Some(t) => {
-                        let entry = Entry::write(&*s.dir, next.new_id(), t)?;
+                        let entry = Entry::write(&*s.dir, next.new_id(), t, s.piecewise())?;
                         next.tables.insert(name.clone(), entry);
                     }
                     None => drop(next.tables.remove(name)),
@@ -714,12 +733,16 @@ impl Store {
     /// `removed` consists of ascending ranges that are not empty and do not overlap. The log
     /// takes 2 to 20 bytes per range, but every column in memory is written anew.
     pub fn replace_rows(&mut self, name: &str, removed: &[Range<usize>], added: &Table) -> Result<()> {
+        if self.db.is_too_large(added) {
+            return self.commit(&[Change { table: name.into(), removed: removed.to_vec(), added: added.clone() }]);
+        }
         let changes = self.check_changes(&[(name, removed, added)], |_| false)?;
         self.change(&changes)
     }
 
     /// Like `replace_rows` for several tables, each named once: all changes happen, or none.
-    /// Together they are one entry of the log and are synced once.
+    /// Together they are one entry of the log and are synced once. Only added rows that are too many to be in memory, see
+    /// `Database::is_too_large`, make a new table file.
     pub fn commit(&mut self, changes: &[Change]) -> Result<()> {
         self.commit_with(changes, vec![])
     }
@@ -831,7 +854,7 @@ impl Store {
         for name in self.logged.keys() {
             let table = self.db.table(name).expect("logged tables exist");
             let id = next.new_id();
-            match Entry::write(&*self.dir, id, table) {
+            match Entry::write(&*self.dir, id, table, self.piecewise()) {
                 Ok(entry) => drop(next.tables.insert(name.clone(), entry)),
                 Err(e @ Error::Corrupt(_)) => {
                     // If this fails, opening removes it.

@@ -113,7 +113,8 @@ impl Writer {
         let Some(files) = &self.files else {
             return Err(Failure::new("file", "this server has no directory for files, so it cannot load any"));
         };
-        let table = files.open(&l.file.path).and_then(|f| read_file(f, l, cancel));
+        let db = shared.tables.snapshot();
+        let table = files.open(&l.file.path).and_then(|f| read_file(f, l, db.loading_room(), cancel));
         table.map_err(|e| match e {
             jssdb_types::Error::Storage(m) => Failure::new("file", m),
             e => stopped(shared, e),

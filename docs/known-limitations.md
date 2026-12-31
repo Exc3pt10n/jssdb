@@ -46,7 +46,7 @@
 - Threads are not pinned, and the operating system may put them on slow cores.
 - Top-N sorts and final results use boxed rows. Results without a sort are boxed on one thread.
 - While a CSV or Parquet file is loaded, its columns exist in parts that are then joined, so for a moment more memory is
-  needed than for the finished table. A quote that is never closed makes the loader read the rest of
+  needed than for the finished table. Beyond a [limit](storage-design.md#loading-on-demand) the parts are on disk instead. A quote that is never closed makes the loader read the rest of
   the file into memory before it fails.
 
 **Adaptivity**

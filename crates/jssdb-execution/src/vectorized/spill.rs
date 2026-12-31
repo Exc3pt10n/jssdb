@@ -7,11 +7,10 @@
 
 use super::group::{Router, SHARED, each_key, hash_cells};
 use super::*;
-use std::fs::{File, OpenOptions};
 use std::io;
+use jssdb_storage::Scratch;
 use std::path::Path;
 use std::sync::Condvar;
-use std::sync::atomic::AtomicU64;
 
 /// Partitions are written in turn, so with many each piece is small.
 const MAX_PARTITIONS: usize = 1024;
@@ -20,79 +19,6 @@ const SMALLEST_BLOCK: usize = 4 << 10;
 
 fn failed(e: io::Error) -> Error {
     Error::Storage(format!("cannot use a temporary file: {e}"))
-}
-
-/// Gone as soon as it is closed, whatever ends the process.
-struct Temporary {
-    file: File,
-    end: AtomicU64,
-}
-
-impl Temporary {
-    fn new(dir: Option<&Path>) -> Result<Self> {
-        // Somebody may only be allowed to read the database.
-        let own = dir.map(Temporary::create);
-        let file = match own {
-            Some(Ok(f)) => f,
-            _ => Temporary::create(&std::env::temp_dir()).map_err(failed)?,
-        };
-        Ok(Temporary { file, end: AtomicU64::new(0) })
-    }
-
-    fn create(dir: &Path) -> io::Result<File> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = dir.join(format!("spill-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            /// To read, write and delete it.
-            const ACCESS: u32 = 0x8000_0000 | 0x4000_0000 | 0x0001_0000;
-            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-            options.access_mode(ACCESS).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
-        }
-        let file = options.open(&path)?;
-        #[cfg(not(windows))]
-        std::fs::remove_file(&path)?;
-        Ok(file)
-    }
-
-    /// Returns where the bytes are.
-    fn write(&self, mut bytes: &[u8]) -> Result<u64> {
-        let start = self.end.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        let mut at = start;
-        while !bytes.is_empty() {
-            #[cfg(unix)]
-            let n = std::os::unix::fs::FileExt::write_at(&self.file, bytes, at);
-            #[cfg(windows)]
-            let n = std::os::windows::fs::FileExt::seek_write(&self.file, bytes, at);
-            match n {
-                Ok(0) => return Err(failed(io::ErrorKind::WriteZero.into())),
-                Ok(n) => (bytes, at) = (&bytes[n..], at + n as u64),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(failed(e)),
-            }
-        }
-        Ok(start)
-    }
-
-    fn read(&self, mut at: u64, len: usize) -> Result<Vec<u8>> {
-        let (mut out, mut done) = (vec![0; len], 0);
-        while done < len {
-            #[cfg(unix)]
-            let n = std::os::unix::fs::FileExt::read_at(&self.file, &mut out[done..], at);
-            #[cfg(windows)]
-            let n = std::os::windows::fs::FileExt::seek_read(&self.file, &mut out[done..], at);
-            match n {
-                Ok(0) => return Err(failed(io::ErrorKind::UnexpectedEof.into())),
-                Ok(n) => (done, at) = (done + n, at + n as u64),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(failed(e)),
-            }
-        }
-        Ok(out)
-    }
 }
 
 /// How the values of a column were written.
@@ -116,13 +42,13 @@ struct Block<'a> {
 
 /// Rows in a temporary file, by partition.
 pub(super) struct Spilled<'a> {
-    file: Temporary,
+    file: Scratch,
     parts: Vec<Mutex<Vec<Block<'a>>>>,
 }
 
 impl<'a> Spilled<'a> {
     fn new(dir: Option<&Path>, parts: usize) -> Result<Self> {
-        Ok(Spilled { file: Temporary::new(dir)?, parts: (0..parts).map(|_| Mutex::default()).collect() })
+        Ok(Spilled { file: Scratch::new(dir)?, parts: (0..parts).map(|_| Mutex::default()).collect() })
     }
 
     fn blocks(&self, part: usize) -> std::sync::MutexGuard<'_, Vec<Block<'a>>> {
