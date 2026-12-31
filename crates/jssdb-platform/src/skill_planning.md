@@ -70,3 +70,5 @@ Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vert
 - Frag, bevor du eine Planung umbenennst oder ihre Merkmale änderst: Das betrifft eingegebene Werte.
 - Auf einen Server bringt `jssdb app ausliefern . https://SERVER --nutzer NAME` den letzten Commit. Ohne `--ja` ist das nur eine Vorschau. Mit `--ja` erst, wenn der Nutzer sie gesehen und zugestimmt hat. Das Passwort gibt nur er selbst ein, nie im Chat.
 - Planwerte stehen nur in der Datenbank. Ändere nie etwas im Ordner `datenbank/`.
+
+**Kurse für Geplantes** (freiwillig): In der `umrechnung` eines Berichts nimmt `plankurse: NAME` für Geplantes andere Kurse, `NAME` ist eine Datei in `kurse/`. Stehen mehrere Kursarten in einer Tabelle, wählt `filter: {kurstyp: M}` in dieser Datei eine.
