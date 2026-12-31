@@ -7,6 +7,8 @@ description: Datenmodell, Berichte und Dashboards dieses JSSDB-Projekts anlegen 
 
 Ein Projekt ist ein Ordner mit Textdateien. JSSDB prüft sie, lädt damit Daten und zeigt Berichte und Planungen.
 
+**Geht es um Planung, Planwerte, Szenarien, Rechenfunktionen, Rollen, Nutzer oder einen Server, dann lade zuerst auch die Anleitung `jssdb-planung`** (`.agents/skills/jssdb-planung/SKILL.md`). Hier steht dazu nichts.
+
 ## So gehst du vor
 
 1. Lies zuerst die Dateien, die es schon gibt. Verwende vorhandene Merkmale wieder.
@@ -255,8 +257,6 @@ kacheln:
 **Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. `alle_sekunden: 10` holt dazwischen neue Zeilen für Tabellen mit `neu_ab`. Er wirkt nur, solange `jssdb app starten .` läuft.
 
 Gelten Stammdaten nur für eine Zeit, ist der Schlüssel `[produkt, gueltig_ab]` mit `gueltig_ab` als Merkmal vom Typ `datum`. Berichte nehmen den Stand von heute oder den von `stichtag: 2027-01-31`.
-
-**Planungen, Funktionen, Rollen, Nutzer und Server** beschreibt die Anleitung `jssdb-planung`. Lies sie, bevor du davon etwas anlegst oder änderst.
 
 ## Vorsicht
 
