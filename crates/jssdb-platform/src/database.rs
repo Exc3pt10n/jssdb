@@ -1,26 +1,31 @@
 //! The narrow way to the database: SQL text in, rows out. Everything else of the platform goes
 //! through here, so that another database could take its place.
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{ValidatedPlan, validate};
 use jssdb_sql::{SqlError, Statement};
 use jssdb_storage::{Database, Table};
-use jssdb_types::{Field, Value};
+use jssdb_types::{Cancel, Field, Value};
 
 /// A name in SQL. Names of models contain nothing that needs escaping.
 pub fn ident(name: &str) -> String {
     format!("\"{name}\"")
 }
 
-fn execute_plan(plan: &ValidatedPlan, db: &Database) -> jssdb_types::Result<QueryResult> {
-    execute(plan, db, Backend::Vectorized(VectorOptions::default()), Limits::default())
+fn execute_plan(plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> jssdb_types::Result<QueryResult> {
+    execute_with(plan, db, Backend::Vectorized(VectorOptions::default()), Limits::default(), cancel)
 }
 
 /// Run a query.
 pub fn query(sql: &str, db: &Database) -> Result<QueryResult, String> {
+    query_within(sql, db, &Cancel::new())
+}
+
+/// Run a query that can be stopped.
+pub fn query_within(sql: &str, db: &Database, cancel: &Cancel) -> Result<QueryResult, String> {
     let q = jssdb_sql::compile(sql, db).map_err(|e| e.to_string())?;
     let plan = validate(q.plan.clone(), db).map_err(|e| e.to_string())?;
-    let mut r = execute_plan(&plan, db).map_err(|e| e.to_string())?;
+    let mut r = execute_plan(&plan, db, cancel).map_err(|e| e.to_string())?;
     q.strip_hidden(&mut r.schema, &mut r.rows);
     Ok(r)
 }
@@ -69,6 +74,6 @@ pub fn check_insert(table: &str, columns: &[String], sql: &str, db: &Database) -
 
 /// The rows that `sql` yields, with the columns and types of `table`.
 pub fn rows_for(table: &str, columns: &[String], sql: &str, db: &Database) -> Result<Table, String> {
-    let run = |p: &ValidatedPlan, db: &Database| -> jssdb_types::Result<Vec<Vec<Value>>> { Ok(execute_plan(p, db)?.rows) };
+    let run = |p: &ValidatedPlan, db: &Database| -> jssdb_types::Result<Vec<Vec<Value>>> { Ok(execute_plan(p, db, &Cancel::new())?.rows) };
     insert(table, columns, sql, db).map_err(|e| e.to_string())?.prepare(db, run).map_err(|e| e.to_string())
 }

@@ -6,10 +6,12 @@
 
 mod access;
 mod allowed;
+mod assistant;
 mod backup;
 mod build;
 mod check;
 mod command;
+mod connect;
 mod csv;
 mod database;
 mod functions;
@@ -18,6 +20,7 @@ mod http;
 mod locks;
 mod model;
 mod planning;
+mod postgres;
 mod report;
 mod runs;
 mod ship;
@@ -30,6 +33,7 @@ mod yaml;
 
 pub use access::{Reach, Rights};
 pub use allowed::{Domain, Span};
+pub use assistant::Assistant;
 pub use build::{Change, compute, store};
 pub use check::check;
 pub use command::{USAGE, run};

@@ -16,6 +16,8 @@ Ein Projekt ist ein Ordner mit Textdateien. JSSDB prüft sie, lädt damit Daten 
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
 6. `jssdb app bericht . NAME` zeigt einen Bericht. Vergleiche eine Summe mit der Quelle.
 
+Gibt es die Werkzeuge `modell` und `datei` des MCP-Servers `jssdb`, zeigen sie das Modell auf einen Blick, auch wenn es Fehler hat. `bericht`, `tabellen` und `abfrage` gibt es nur, wenn der Nutzer Daten freigegeben hat. Trag `--rollen` nie selbst in `.mcp.json` ein, denn damit gingen echte Daten an das Sprachmodell.
+
 Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app starten`. Dann lädt der Nutzer mit "Modell und Daten laden" auf der Seite.
 
 Ändere nie etwas im Ordner `datenbank/`. Erfinde keine Schlüssel in den YAML-Dateien, es gibt nur die hier gezeigten.
@@ -85,6 +87,23 @@ felder:
   produktname: text
   produktgruppe: text
 ```
+
+**Rohdaten aus einer Datenbank** (PostgreSQL): `quelle` und `abfrage` statt `datei`. Beginne mit `jssdb app vorschlag . SCHEMA.TABELLE --quelle erp`; welche Tabellen es gibt, zeigt `jssdb app quelle . erp`.
+
+```yaml
+tabelle: auftrag_roh
+art: rohdaten
+quelle: erp                         # nur der Name
+abfrage: abfragen/auftrag_roh.sql   # ein SELECT im SQL der Quelle
+neu_ab: geaendert_am                # freiwillig: nur neue Zeilen laden, Spalte aus felder, die nur wächst
+ueberlappung: 30                    # freiwillig dazu: so viele Minuten (Tage, Nummern) zurückgehen
+felder:
+  auftrag: {typ: ganzzahl, spalte: "id"}
+  geaendert_am: zeitpunkt
+```
+
+Ohne `neu_ab` ist die Tabelle ein Abbild der Quelle, auch bei gelöschten Zeilen. Mit `neu_ab` fallen gelöschte Zeilen nicht auf, und mit `addieren` zählen geänderte doppelt. Frag den Nutzer, bevor du es verwendest.
+Eine Quelle richtet nur der Nutzer selbst ein, mit `jssdb app quelle . erp postgresql://NUTZER@SERVER:5432/DATENBANK`. Adresse und Passwort gehören weder in das Modell noch in den Chat.
 
 Bei Excel (`.xlsx`, `.xls`, `.ods`) und `.parquet` entfallen `trennzeichen`, `dezimalzeichen`, `datumsformat` und `zeichensatz`. Excel kennt dafür `blatt: "Name"` und `kopfzeile: 3`.
 

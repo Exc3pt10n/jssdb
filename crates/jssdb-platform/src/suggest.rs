@@ -1,6 +1,7 @@
 //! Proposes a model for a file that nobody has described yet. A proposal is a guess from the
 //! values of one file, so what cannot be known from them is asked.
 
+use crate::connect::{Described, Texts};
 use crate::csv::{DateFormat, Format, Record, decode, plain_number, records, value};
 use crate::database::ident;
 use crate::model::{Kind, Project, Type, is_name};
@@ -224,8 +225,86 @@ fn list(names: &[&str]) -> String {
     format!("[{}]", names.join(", "))
 }
 
+/// A table in a database that a model is proposed for.
+pub struct Sample {
+    pub source: String,
+    pub table: Described,
+    pub rows: Vec<Texts>,
+    /// Whether these are all rows.
+    pub complete: bool,
+}
+
 /// Propose a model for a file that will be at `file` in the project, with tables called after `name`.
 pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes: &[u8]) -> Result<Suggestion, String> {
+    propose(p, name, |questions| {
+        let (format, part, records) = detect(file, sheet, bytes, questions)?;
+        // The next delivery of a table that is there already needs no model of its own.
+        let headings: HashSet<&str> = records[0].values.iter().map(|h| h.trim()).collect();
+        let mut same = p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw && t.origin.is_none() && t.fields.len() == headings.len());
+        if let Some((known, t)) = same.find(|(_, t)| t.fields.iter().all(|f| headings.contains(f.heading.trim()))) {
+            questions.push(format!(
+                "Die Datei hat dieselben Spalten wie die Tabelle '{known}'. Ist sie deren nächste Lieferung? Dann lösche die neuen Dateien wieder, lege sie als {} ab und führe das Projekt aus. Die alten Zeilen bleiben.",
+                t.file));
+        }
+        let mut raw = format!("datei: {}\n", quote(file));
+        let encoding = if format.latin { "windows-1252" } else { "utf-8" };
+        if file_kind(file) == FileKind::Csv {
+            let _ = write!(
+                raw,
+                "trennzeichen: {}\ndezimalzeichen: \"{}\"\ndatumsformat: {}\nzeichensatz: {encoding}\n",
+                quote(&format.separator.to_string()), format.decimal, format.date.name()
+            );
+        }
+        if let Some(sheet) = &part.sheet {
+            let _ = writeln!(raw, "blatt: {}", quote(sheet));
+        }
+        if part.header > 0 {
+            let _ = writeln!(raw, "kopfzeile: {}", part.header);
+        }
+        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: true, query: None })
+    })
+}
+
+/// Propose a model for a table of a source.
+pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, String> {
+    let file = format!("abfragen/{name}_roh.sql");
+    propose(p, name, |questions| {
+        if s.rows.is_empty() && s.table.key.is_empty() {
+            return Err("die Tabelle ist leer und hat keinen Primärschlüssel, daraus lässt sich nichts ableiten".into());
+        }
+        questions.push("Jeder Lauf liest die Tabelle ganz und übernimmt ihren Stand, auch gelöschte Zeilen. Ist sie groß und \
+                        hat sie eine Spalte, die nur wächst, etwa eine Nummer oder eine Änderungszeit? Dann lädt 'neu_ab' nur neue Zeilen".into());
+        let head = s.table.columns.iter().map(|c| c.0.clone()).collect();
+        let rows = s.rows.into_iter().map(|r| r.into_iter().map(Option::unwrap_or_default).collect());
+        let records = std::iter::once(head).chain(rows).enumerate().map(|(i, values)| Record { line: i + 1, values }).collect();
+        Ok(Found {
+            raw: format!("quelle: {}\nabfrage: {file}\n", s.source),
+            format: Format::default(),
+            records,
+            types: s.table.columns.iter().map(|c| c.1).collect(),
+            key: s.table.key,
+            complete: s.complete,
+            query: Some((file, s.table.sql)),
+        })
+    })
+}
+
+/// What is known before the columns are looked at.
+struct Found {
+    /// The lines of the `Rohdaten` that say where they come from.
+    raw: String,
+    format: Format,
+    records: Vec<Record>,
+    /// Those that need no guess, by column.
+    types: Vec<Option<Type>>,
+    /// The headings of the primary key, if there is one.
+    key: Vec<String>,
+    complete: bool,
+    /// File and text.
+    query: Option<(String, String)>,
+}
+
+fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Result<Found, String>) -> Result<Suggestion, String> {
     if !is_name(name) || name.len() > 40 {
         return Err(format!("'{name}' geht nicht als Name: höchstens 40 Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
     }
@@ -236,19 +315,11 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
         return Err(format!("'{t}' gibt es im Projekt schon. Gib mit --name einen anderen Namen an"));
     }
     let mut s = Suggestion::default();
-    let (format, part, records) = detect(file, sheet, bytes, &mut s.questions)?;
-    // The next delivery of a table that is there already needs no model of its own.
-    let headings: HashSet<&str> = records[0].values.iter().map(|h| h.trim()).collect();
-    let mut same = p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw && t.fields.len() == headings.len());
-    if let Some((known, t)) = same.find(|(_, t)| t.fields.iter().all(|f| headings.contains(f.heading.trim()))) {
-        s.questions.push(format!(
-            "Die Datei hat dieselben Spalten wie die Tabelle '{known}'. Ist sie deren nächste Lieferung? Dann lösche die neuen Dateien wieder, lege sie als {} ab und führe das Projekt aus. Die alten Zeilen bleiben.",
-            t.file));
-    }
-    let mut columns = profile(p, name, &format, &records, &mut s.questions);
+    let found = find(&mut s.questions)?;
+    let mut columns = profile(p, name, &found, &mut s.questions);
 
     if let Some(c) = columns.iter().find(|c| columns.iter().filter(|o| o.heading == c.heading).count() > 1) {
-        return Err(format!("die Überschrift \"{}\" kommt in der Datei mehrfach vor oder ist leer", c.heading));
+        return Err(format!("die Überschrift \"{}\" kommt mehrfach vor oder ist leer", c.heading));
     }
     if !columns.iter().any(|c| c.is_trait) {
         let Some(c) = columns.iter_mut().find(|c| c.ty != Type::FLOAT) else {
@@ -270,9 +341,10 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
     };
     let (mut key, mut attributes) = (Vec::new(), Vec::new());
     for (i, t) in traits.iter().enumerate() {
-        if t.nulls || determined(i) { attributes.push(*t) } else { key.push(*t) }
+        let belongs = if found.key.is_empty() { t.nulls || determined(i) } else { !found.key.contains(&t.heading) };
+        if belongs { attributes.push(*t) } else { key.push(*t) }
     }
-    let kind = if !key.is_empty() && unique(&key) { Kind::State } else { Kind::Movements };
+    let kind = if !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
     let names = |c: &[&Column]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
 
     // Reports by month are what most people want first.
@@ -302,27 +374,15 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
         s.files.push(("merkmale/monat.yaml".into(), "merkmal: monat\ntyp: ganzzahl\nbezeichnung: \"Monat (JJJJMM)\"\nerlaubt: monate\n".into()));
     }
 
-    let mut raw = format!("tabelle: {raw_table}\nart: rohdaten\ndatei: {}\n", quote(file));
-    let encoding = if format.latin { "windows-1252" } else { "utf-8" };
-    if file_kind(file) == FileKind::Csv {
-        let _ = write!(
-            raw,
-            "trennzeichen: {}\ndezimalzeichen: \"{}\"\ndatumsformat: {}\nzeichensatz: {encoding}\n",
-            quote(&format.separator.to_string()), format.decimal, format.date.name()
-        );
-    }
-    if let Some(sheet) = &part.sheet {
-        let _ = writeln!(raw, "blatt: {}", quote(sheet));
-    }
-    if part.header > 0 {
-        let _ = writeln!(raw, "kopfzeile: {}", part.header);
-    }
+    let mut raw = format!("tabelle: {raw_table}\nart: rohdaten\n{}", found.raw);
     raw.push_str("felder:\n");
     for c in &columns {
         // A flow map ends a plain scalar at a comma.
         let _ = writeln!(raw, "  {}: {{typ: {}, spalte: {}}}", c.raw, quote(&c.ty.name()), quote(c.heading.trim()));
     }
     s.files.push((format!("tabellen/{raw_table}.yaml"), raw));
+
+    s.files.extend(found.query);
 
     let sql_file = format!("umrechnungen/{name}.sql");
     let (key_names, mut more) = (names(&key), names(&attributes));
@@ -361,7 +421,11 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
     s.files.push((sql_file, format!("SELECT\n{}\nFROM {}\n", select.join(",\n"), ident(&raw_table))));
     s.files.push((format!("sichten/{view}.yaml"), format!("sicht: {view}\nvereint: [{name}]\n")));
 
+    if !found.complete && found.key.is_empty() {
+        s.questions.push("Die Tabelle hat keinen Primärschlüssel, und ich habe nur ihre ersten Zeilen gelesen. Der Vorschlag kann deshalb falsch sein".into());
+    }
     match kind {
+        Kind::State if !found.key.is_empty() => {}
         Kind::State => s.questions.push(format!(
             "Eine Zeile ist eindeutig durch: {}. Kommt sie noch einmal, ersetzt sie die alte. Stimmt das?", key_names.join(", "))),
         _ => s.questions.push(
@@ -400,19 +464,21 @@ fn is_measure(p: &Project, name: &str) -> bool {
     p.tables.values().any(|t| t.kind != Kind::Raw && t.fields.iter().any(|f| f.name == name))
 }
 
-fn profile(p: &Project, table: &str, format: &Format, records: &[Record], questions: &mut Vec<String>) -> Vec<Column> {
+fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>) -> Vec<Column> {
+    let (format, records) = (&found.format, &found.records);
     let mut columns: Vec<Column> = Vec::new();
     for (i, heading) in records[0].values.iter().enumerate() {
         let values = filled(records, i);
         let used = |n: &str| columns.iter().any(|c| c.raw == n || c.name == n) || ["ladung", "pruefsumme"].contains(&n);
         let raw = free(&name_of(heading), used);
         let is_bool = !values.is_empty() && all(&values, Type::BOOL, format);
-        let ty = match values.is_empty() {
-            true => Type::TEXT,
-            _ if is_bool => Type::BOOL,
-            _ => date_type(&values, format).or_else(|| number_type(&values, format)).unwrap_or(Type::TEXT),
+        let ty = match found.types.get(i).copied().flatten() {
+            Some(ty) => ty,
+            None if values.is_empty() => Type::TEXT,
+            None if is_bool => Type::BOOL,
+            None => date_type(&values, format).or_else(|| number_type(&values, format)).unwrap_or(Type::TEXT),
         };
-        if values.is_empty() {
+        if values.is_empty() && found.types.get(i).copied().flatten().is_none() {
             questions.push(format!("Die Spalte \"{}\" ist leer. Ich nehme Text an. Was soll darin stehen?", heading.trim()));
         }
         let mut numbers = HashMap::new();
@@ -427,7 +493,7 @@ fn profile(p: &Project, table: &str, format: &Format, records: &[Record], questi
 
         let plain = ty == Type::INTEGER;
         let known = p.traits.get(&raw).is_some_and(|t| t.ty == ty);
-        let is_trait = known || !ty.is_number() || plain && names_something(&raw);
+        let is_trait = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || plain && names_something(&raw);
         // The same name must mean the same everywhere.
         let clash = match is_trait {
             true => p.traits.get(&raw).is_some_and(|t| t.ty != ty) || is_measure(p, &raw),

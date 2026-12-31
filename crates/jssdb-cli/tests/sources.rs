@@ -1,0 +1,377 @@
+//! Databases as sources of the platform, against a real PostgreSQL that each test starts for
+//! itself. `JSSDB_POSTGRES` names the folder with its programs; without it the tests are skipped.
+use postgres::{Client, Config, NoTls};
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// With everything that could end a text somewhere.
+const PASSWORD: &str = "ge\"he\\im 'ä: #{";
+
+struct Server {
+    bin: PathBuf,
+    dir: PathBuf,
+    port: u16,
+}
+
+/// PostgreSQL refuses to run as root, which is what containers often are.
+fn postgres_command(program: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::{fs::MetadataExt, process::CommandExt};
+        if fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0) {
+            c.uid(65534).gid(65534);
+        }
+    }
+    c.stdin(Stdio::null()).stdout(Stdio::null()).env("LC_ALL", "C").current_dir(std::env::temp_dir());
+    c
+}
+
+impl Server {
+    /// `None` without PostgreSQL.
+    fn start(name: &str) -> Option<Server> {
+        let Some(bin) = std::env::var_os("JSSDB_POSTGRES").map(PathBuf::from) else {
+            eprintln!("SKIPPED: JSSDB_POSTGRES does not name the folder with initdb and pg_ctl");
+            return None;
+        };
+        let dir = std::env::temp_dir().join(format!("jssdb-pg-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        if fs::metadata("/proc/self").is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0) {
+            std::os::unix::fs::chown(&dir, Some(65534), Some(65534)).unwrap();
+        }
+        fs::write(dir.join("pw"), "admin").unwrap();
+        let data = dir.join("data");
+        let done = postgres_command(&bin.join("initdb"))
+            .args(["-U", "admin", "-A", "scram-sha-256", "-E", "UTF8", "--locale=C", "--no-sync", "--pwfile"])
+            .arg(dir.join("pw")).arg("-D").arg(&data).status().unwrap();
+        assert!(done.success());
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let s = Server { bin, dir, port };
+        s.append("postgresql.conf", &format!("\nport = {port}\nlisten_addresses = '127.0.0.1,127.0.0.2'\nunix_socket_directories = ''\nfsync = off\n"));
+        s.append("pg_hba.conf", "\nhost all all 127.0.0.2/32 scram-sha-256\nhost all all 127.0.0.1/32 scram-sha-256\n");
+        s.control(&["start", "-w"]);
+        s.sql(&format!("CREATE ROLE leser LOGIN PASSWORD '{}'", PASSWORD.replace('\'', "''")));
+        Some(s)
+    }
+
+    fn append(&self, file: &str, text: &str) {
+        let path = self.dir.join("data").join(file);
+        let old = fs::read_to_string(&path).unwrap();
+        fs::write(path, old + text).unwrap();
+    }
+
+    fn control(&self, args: &[&str]) {
+        let mut c = postgres_command(&self.bin.join("pg_ctl"));
+        c.args(args).arg("-D").arg(self.dir.join("data")).arg("-l").arg(self.dir.join("log")).stderr(Stdio::null());
+        assert!(c.status().unwrap().success(), "{}", fs::read_to_string(self.dir.join("log")).unwrap_or_default());
+    }
+
+    fn client(&self) -> Client {
+        Config::new().host("127.0.0.1").port(self.port).user("admin").password("admin").dbname("postgres").connect(NoTls).unwrap()
+    }
+
+    fn sql(&self, sql: &str) {
+        self.client().batch_execute(sql).unwrap();
+    }
+
+    fn address(&self, host: &str) -> String {
+        format!("postgresql://leser@{host}:{}/postgres", self.port)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = postgres_command(&self.bin.join("pg_ctl")).args(["stop", "-m", "immediate", "-w", "-D"]).arg(self.dir.join("data")).status();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Project(PathBuf);
+
+impl Project {
+    fn new(name: &str) -> Project {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sources-{name}"));
+        let _ = fs::remove_dir_all(&dir);
+        Project(dir)
+    }
+
+    fn run(&self, password: &str, args: &[&str]) -> Result<String, String> {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_jssdb"));
+        let project = self.0.display().to_string();
+        let args = args.iter().map(|a| a.replace("PROJEKT", &project));
+        let out = c.args(args).env("JSSDB_PASSWORT", password).stdin(Stdio::null()).output().unwrap();
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap().replace('\r', "");
+        let (good, bad) = (text(out.stdout), text(out.stderr));
+        assert!(!good.contains(PASSWORD) && !bad.contains(PASSWORD));
+        if out.status.success() { Ok(good) } else { Err(bad) }
+    }
+
+    fn app(&self, args: &[&str]) -> Result<String, String> {
+        self.run(PASSWORD, &[&["app"], args].concat())
+    }
+
+    #[track_caller]
+    fn ok(&self, args: &[&str]) -> String {
+        self.app(args).unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    /// The end of what went wrong.
+    #[track_caller]
+    fn fails(&self, args: &[&str], with: &str) {
+        let e = self.app(args).unwrap_err();
+        assert!(e.contains(with), "{e}");
+    }
+
+    fn load(&self) -> String {
+        self.ok(&["ausfuehren", "PROJEKT"])
+    }
+
+    fn query(&self, sql: &str) -> Vec<String> {
+        let out = self.run("", &["sql", sql, "--data", "PROJEKT/datenbank"]).unwrap();
+        out.lines().skip(1).map(|l| l.replace('\t', "|")).collect()
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        let path = self.0.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.0.join(file)).unwrap()
+    }
+}
+
+const SHOP: &str = "
+CREATE SCHEMA laden;
+CREATE TABLE laden.\"Auftrag\" (id bigint PRIMARY KEY, kunde char(6) NOT NULL, tag date NOT NULL, \"Betrag €\" numeric(12,2), offen boolean);
+INSERT INTO laden.\"Auftrag\" VALUES (1, '0010', '2027-01-05', 10.50, true), (2, '0020', '2027-01-06', 1234.00, false), (3, '0010', '2027-02-01', NULL, NULL);
+CREATE TABLE laden.geheim (x int);
+GRANT USAGE ON SCHEMA laden TO leser; GRANT SELECT ON laden.\"Auftrag\" TO leser;";
+
+#[test]
+fn a_table_becomes_a_model_and_stays_a_copy() {
+    let Some(s) = Server::start("copy") else { return };
+    s.sql(SHOP);
+    let (p, at) = (Project::new("copy"), s.address("127.0.0.1"));
+    let e = p.run("falsch", &["app", "quelle", "PROJEKT", "shop", &at]).unwrap_err();
+    assert!(e.contains("password authentication failed"), "{e}");
+    assert!(!p.0.exists(), "only what works is remembered");
+    p.fails(&["quelle", "PROJEKT", "shop", &at.replace("leser", "leser:x")], "gehört nicht in die Adresse");
+    p.ok(&["quelle", "PROJEKT", "shop", &at]);
+    assert_eq!(p.ok(&["quelle", "PROJEKT"]), format!("shop: {at}\n"));
+    let tables = p.ok(&["quelle", "PROJEKT", "shop"]);
+    assert!(tables.starts_with("laden.\"Auftrag\": etwa") && tables.lines().count() == 1, "{tables}");
+
+    p.fails(&["vorschlag", "PROJEKT", "laden.auftrag", "--quelle", "shop"], "gibt es dort nicht");
+    p.fails(&["vorschlag", "PROJEKT", "laden.\"Auftrag\"", "--quelle", "schop"], "meinst du 'shop'?");
+    p.ok(&["vorschlag", "PROJEKT", "laden.\"Auftrag\"", "--quelle", "shop"]);
+    let raw = p.read("tabellen/auftrag_roh.yaml");
+    assert!(raw.contains("quelle: shop\nabfrage: abfragen/auftrag_roh.sql\n") && raw.contains("betrag: {typ: \"dezimal(15,2)\", spalte: \"Betrag €\"}"), "{raw}");
+    assert!(p.read("tabellen/auftrag.yaml").contains("schluessel: [id]\n"));
+    assert!(p.read("merkmale/kunde.yaml").contains("typ: text"));
+
+    let sum = "SELECT kunde, COUNT(*), SUM(betrag) FROM auftrag GROUP BY kunde ORDER BY kunde";
+    p.load();
+    assert_eq!(p.query(sum), ["0010|2|10.50", "0020|1|1234.00"]);
+    // The same rows in another order are nothing new.
+    s.sql("CREATE TABLE x AS TABLE laden.\"Auftrag\"; TRUNCATE laden.\"Auftrag\"; INSERT INTO laden.\"Auftrag\" SELECT * FROM x ORDER BY id DESC");
+    let out = p.load();
+    assert!(out.contains("die Quelle ist unverändert") && out.contains("auftrag: 3 Zeilen (vorher 3), unverändert"), "{out}");
+    // Exchanged values are, although each of them is still there.
+    s.sql("UPDATE laden.\"Auftrag\" SET kunde = CASE id WHEN 1 THEN '0020' ELSE '0010' END WHERE id < 3");
+    p.load();
+    assert_eq!(p.query(sum), ["0010|2|1234.00", "0020|1|10.50"]);
+    // What is deleted there disappears here.
+    s.sql("DELETE FROM laden.\"Auftrag\" WHERE id = 1");
+    p.load();
+    assert_eq!(p.query(sum), ["0010|2|1234.00"]);
+    s.sql("DELETE FROM laden.\"Auftrag\"");
+    assert!(p.load().contains("liefert keine Zeilen mehr"));
+    assert!(p.query(sum).is_empty());
+    assert!(p.load().contains("die Quelle ist unverändert"));
+
+    // The password is in one file, which others cannot read, Git does not see and backups lack.
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(p.0.join("zugang/quellen.yaml")).unwrap().permissions()) & 0o777, 0o600);
+    assert_eq!(p.read("zugang/.gitignore"), "*\n");
+    let copies = Project::new("copy-backup");
+    p.ok(&["sichern", "PROJEKT", copies.0.to_str().unwrap()]);
+    let copy = fs::read_dir(&copies.0).unwrap().next().unwrap().unwrap().path();
+    assert!(copy.join("abfragen/auftrag_roh.sql").exists() && !copy.join("zugang/quellen.yaml").exists());
+    let copy = Project(copy);
+    copy.fails(&["ausfuehren", "PROJEKT"], "ist auf diesem Rechner nicht eingerichtet");
+
+    p.ok(&["quelle", "PROJEKT", "shop", "--loeschen"]);
+    p.fails(&["ausfuehren", "PROJEKT"], "tabellen/auftrag_roh.yaml");
+}
+
+/// A model with one table that keeps all rows, and one that adds them up.
+fn postings(p: &Project, more: &str) {
+    p.write("merkmale/konto.yaml", "merkmal: konto\ntyp: text\n");
+    p.write("tabellen/buchung_roh.yaml", &format!("tabelle: buchung_roh\nart: rohdaten\nquelle: fibu\nabfrage: abfragen/b.sql\n{more}"));
+    p.write("abfragen/b.sql", "-- alles\nSELECT * FROM buchung;\n");
+    p.write("tabellen/saldo.yaml", "tabelle: saldo\nart: bestand\nschluessel: [konto]\nkennzahlen:\n  betrag: {typ: \"dezimal(15,2)\", aktualisieren: addieren}\naus: umrechnungen/saldo.sql\n");
+    p.write("umrechnungen/saldo.sql", "SELECT konto, SUM(betrag) AS betrag FROM buchung_roh GROUP BY konto");
+}
+
+const FIELDS: &str = "felder:\n  konto: text\n  betrag: dezimal(15,2)\n  zeit: zeitpunkt\n";
+
+#[test]
+fn only_new_rows_are_loaded_and_each_once() {
+    let Some(s) = Server::start("new") else { return };
+    s.sql("CREATE TABLE buchung (konto text, betrag numeric(15,2), zeit timestamptz); GRANT SELECT ON buchung TO leser;
+        INSERT INTO buchung VALUES ('a', 1, '2027-01-05 12:00+01'), ('a', 1, '2027-01-05 12:00+01'), ('b', 5, '2027-01-05 10:00+00')");
+    let p = Project::new("new");
+    p.ok(&["quelle", "PROJEKT", "fibu", &s.address("localhost")]);
+    postings(&p, &format!("neu_ab: zeit\nueberlappung: 10\n{FIELDS}"));
+    let sums = || p.query("SELECT konto, betrag FROM saldo ORDER BY konto");
+    p.load();
+    assert_eq!(sums(), ["a|2.00", "b|5.00"]);
+    assert!(p.load().contains("nichts Neues in der Quelle"));
+    // One more of the same, a later one, and one that was committed late, within the ten minutes.
+    s.sql("INSERT INTO buchung VALUES ('a', 1, '2027-01-05 11:00+00'), ('b', 7, '2027-01-05 11:05+00'), ('c', 9, '2027-01-05 10:51+00')");
+    let out = p.load();
+    assert!(out.contains("Lieferung 2 aus der Quelle, neu ab 2027-01-05 10:50:00, 10 Minuten zurück"), "{out}");
+    assert_eq!(sums(), ["a|3.00", "b|12.00", "c|9.00"]);
+    assert!(p.load().contains("saldo: 3 Zeilen (vorher 3), unverändert"));
+
+    // An empty value would never be new.
+    s.sql("INSERT INTO buchung VALUES ('d', 1, NULL)");
+    p.fails(&["ausfuehren", "PROJEKT"], "ist aber in manchen Zeilen leer");
+    s.sql("DELETE FROM buchung WHERE zeit IS NULL");
+
+    // Another description reads the source anew, as long as it still has everything.
+    s.sql("ALTER TABLE buchung ADD beleg int; UPDATE buchung SET beleg = 7");
+    let with_more = format!("neu_ab: zeit\n{FIELDS}  beleg: ganzzahl\n");
+    postings(&p, &with_more);
+    assert!(p.load().contains("neu aus der Quelle gelesen"));
+    assert_eq!(p.query("SELECT COUNT(*), SUM(beleg), MIN(ladung) FROM buchung_roh"), ["6|42|3"]);
+    assert_eq!(sums(), ["a|3.00", "b|12.00", "c|9.00"]);
+    s.sql("DELETE FROM buchung WHERE konto = 'b'");
+    p.load();
+    assert_eq!(sums(), ["a|3.00", "b|12.00", "c|9.00"], "what is deleted stays");
+    p.fails(&["ausfuehren", "PROJEKT", "--neu"], "reicht nur noch bis 2027-01-05 10:51:00 zurück");
+    assert_eq!(p.query("SELECT COUNT(*) FROM buchung_roh"), ["6"]);
+    s.sql("INSERT INTO buchung VALUES ('e', 2, '2027-01-05 10:00+00', 7)");
+    p.ok(&["ausfuehren", "PROJEKT", "--neu"]);
+    assert_eq!(sums(), ["a|3.00", "c|9.00", "e|2.00"]);
+}
+
+#[test]
+fn values_arrive_as_they_are_and_nothing_is_changed_there() {
+    let Some(s) = Server::start("values") else { return };
+    s.sql("CREATE DOMAIN geld AS numeric(18,4);
+        CREATE TABLE buchung (konto text, betrag geld, zeit timestamp, tag date, ja boolean, zahl bigint, x double precision);
+        INSERT INTO buchung VALUES (E'a\\tb\\\\N\\n\"c\"', 1.2500, '2027-01-05 01:02:03.000004', '2020-02-29', true, 9223372036854775807, 1e-7),
+          ('', -0.0100, NULL, NULL, false, -1, 0.1), (NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+        CREATE FUNCTION public.schreibt() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'INSERT INTO buchung VALUES (''z''); SELECT 1';
+        GRANT SELECT ON buchung TO leser");
+    let p = Project::new("values");
+    p.ok(&["quelle", "PROJEKT", "fibu", &s.address("127.0.0.1")]);
+    let all = format!("{FIELDS}  tag: datum\n  ja: ja_nein\n  zahl: ganzzahl\n  x: gleitkomma\n");
+    postings(&p, &all);
+    p.write("umrechnungen/saldo.sql", "SELECT konto, SUM(betrag) AS betrag FROM buchung_roh WHERE konto IS NOT NULL GROUP BY konto");
+    p.load();
+    assert_eq!(p.query("SELECT konto, betrag, zeit, tag, ja, zahl, x FROM buchung_roh WHERE zahl < 0 OR zahl IS NULL OR konto = 'a\tb\\N\n\"c\"' ORDER BY zahl DESC"), [
+        "a|b\\N", "\"c\"|1.25|2027-01-05 01:02:03.000004|2020-02-29|true|9223372036854775807|1e-7",
+        "|-0.01|NULL|NULL|false|-1|0.1",
+        "NULL|NULL|NULL|NULL|NULL|NULL|NULL",
+    ]);
+
+    // Whoever writes an address into the model does not find it in messages.
+    let raw = p.read("tabellen/buchung_roh.yaml");
+    p.write("tabellen/buchung_roh.yaml", &raw.replace("quelle: fibu", "quelle: \"postgresql://a:streng@b/c\""));
+    let e = p.app(&["pruefen", "PROJEKT"]).unwrap_err();
+    assert!(e.contains("jssdb app quelle") && !e.contains("streng"), "{e}");
+    p.write("tabellen/buchung_roh.yaml", &raw);
+    p.write("abfragen/b.sql", "SELECT *\nFROM buchungen");
+    p.fails(&["ausfuehren", "PROJEKT"], "abfragen/b.sql:2: die Datenbank meldet: relation \"buchungen\" does not exist");
+    p.write("abfragen/b.sql", "SELECT konto, betrag FROM buchung");
+    p.fails(&["ausfuehren", "PROJEKT"], "die Spalte \"zeit\" fehlt im Ergebnis");
+    p.write("abfragen/b.sql", "SELECT b.*, schreibt() AS y FROM buchung b");
+    p.fails(&["ausfuehren", "PROJEKT"], "read-only transaction");
+    p.write("abfragen/b.sql", "SELECT 1; COMMIT; DROP TABLE buchung");
+    p.fails(&["ausfuehren", "PROJEKT"], "multiple commands");
+    p.write("abfragen/b.sql", "SELECT 1) AS q) TO STDOUT; --");
+    p.fails(&["ausfuehren", "PROJEKT"], "syntax error");
+
+    p.write("abfragen/b.sql", "SELECT * FROM buchung");
+    s.sql("UPDATE buchung SET betrag = 0.001 WHERE konto = ''");
+    p.fails(&["ausfuehren", "PROJEKT"], "Quelle 'fibu', abfragen/b.sql: Zeile ");
+    postings(&p, &format!("falsche_zeilen: aussortieren\n{all}"));
+    p.write("umrechnungen/saldo.sql", "SELECT konto, SUM(betrag) AS betrag FROM buchung_roh WHERE konto IS NOT NULL GROUP BY konto");
+    assert!(p.load().contains("1 von 3 Zeilen aussortiert"));
+    assert_eq!(p.query("SELECT spalte, wert FROM plattform_fehler"), ["betrag|0.001"]);
+    s.sql("UPDATE buchung SET betrag = 3 WHERE konto = ''");
+    p.load();
+    assert!(p.query("SELECT spalte, wert FROM plattform_fehler").is_empty());
+    assert_eq!(s.client().query_one("SELECT count(*) FROM buchung", &[]).unwrap().get::<_, i64>(0), 3);
+
+    // Rows of a file are not replaced by those of a source.
+    let file = Project::new("values-file");
+    postings(&file, "");
+    file.write("daten/b.csv", "konto,betrag\na,1\n");
+    file.write("tabellen/buchung_roh.yaml", "tabelle: buchung_roh\nart: rohdaten\ndatei: daten/b.csv\nfelder:\n  konto: text\n  betrag: dezimal(15,2)\n");
+    file.load();
+    file.ok(&["quelle", "PROJEKT", "fibu", &s.address("127.0.0.1")]);
+    postings(&file, FIELDS);
+    file.fails(&["ausfuehren", "PROJEKT"], "Lieferungen aus einer Datei");
+}
+
+#[test]
+fn other_computers_must_prove_who_they_are() {
+    let Some(s) = Server::start("tls") else { return };
+    let issue = |names: Vec<String>| {
+        let mut ca = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(names).unwrap().signed_by(&key, &rcgen::Issuer::new(ca, ca_key)).unwrap();
+        (ca_pem, cert.pem(), key.serialize_pem())
+    };
+    let p = Project::new("tls");
+    // Counts as another computer.
+    let at = s.address("127.0.0.2");
+    p.fails(&["quelle", "PROJEKT", "fibu", &at], "server does not support TLS");
+
+    let (ca, cert, key) = issue(vec!["127.0.0.2".into()]);
+    fs::write(s.dir.join("data/server.crt"), cert).unwrap();
+    let key_file = s.dir.join("data/server.key");
+    fs::write(&key_file, key).unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&key_file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let owner = fs::metadata(s.dir.join("data")).unwrap();
+        std::os::unix::fs::chown(&key_file, Some(std::os::unix::fs::MetadataExt::uid(&owner)), None).unwrap();
+    }
+    s.append("postgresql.conf", "ssl = on\n");
+    s.control(&["restart", "-w", "-m", "fast"]);
+
+    p.fails(&["quelle", "PROJEKT", "fibu", &at], "certificate");
+    let file = |name: &str, pem: &str| {
+        let path = s.dir.join(name);
+        fs::write(&path, pem).unwrap();
+        path.display().to_string()
+    };
+    p.fails(&["quelle", "PROJEKT", "fibu", &at, "--ca", &file("other.pem", &issue(Vec::new()).0)], "certificate");
+    p.fails(&["quelle", "PROJEKT", "fibu", &at, "--ca", &file("none.pem", "x")], "kein Zertifikat");
+    let ca = file("ca.pem", &ca);
+    p.ok(&["quelle", "PROJEKT", "fibu", &at, "--ca", &ca]);
+    // It was copied.
+    fs::remove_file(ca).unwrap();
+    postings(&p, "felder:\n  konto: text\n  betrag: dezimal(15,2)\n");
+    p.write("abfragen/b.sql", "SELECT ssl::text AS konto, 1 AS betrag FROM pg_stat_ssl WHERE pid = pg_backend_pid()");
+    p.load();
+    assert_eq!(p.query("SELECT konto FROM saldo"), ["true"]);
+    p.ok(&["quelle", "PROJEKT", "fibu", &at, "--unverschluesselt"]);
+    assert!(p.ok(&["quelle", "PROJEKT"]).ends_with("(unverschlüsselt)\n"));
+    p.load();
+    assert_eq!(p.query("SELECT konto FROM saldo"), ["false"]);
+}
