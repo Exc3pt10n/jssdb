@@ -32,6 +32,14 @@ impl Folder {
     }
 }
 
+/// Runs a command with these answers at the keyboard, and gives all it says and how it ended.
+fn answered(f: &Folder, args: &[&str], answers: &str) -> (String, Result<(), String>) {
+    let path = |a: &&str| a.strip_prefix('@').map_or(a.to_string(), |p| f.0.join(p).display().to_string());
+    let mut out = Vec::new();
+    let done = jssdb_platform::run_asking(&args.iter().map(path).collect::<Vec<_>>(), &mut answers.as_bytes(), &mut out);
+    (String::from_utf8(out).unwrap(), done)
+}
+
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -431,4 +439,42 @@ fn people_come_back_from_a_provider() {
     assert!(session(&back(&seven, "richtig", &cookie).1).is_some());
     // A name and a password work only for local users.
     assert!(enter(addr, "anna@firma.test", "x").unwrap_err().contains("Name oder Passwort"));
+}
+
+#[test]
+fn questions_set_up_the_sign_in_and_a_backup_tells_what_it_lacks() {
+    let f = project("guided");
+    let at = directory(&f, Arc::new(Mutex::new(Vec::new())));
+    let set_up = &["anmeldung", "@p", "--einrichten"];
+    // Not before somebody can get in without the directory.
+    assert!(answered(&f, set_up, "").1.unwrap_err().contains("notfall --rollen alles"));
+    f.app(&["nutzer", "@p", "notfall", "--rollen", "alles"]).unwrap();
+    assert!(answered(&f, set_up, "active-directory\n").1.unwrap_err().contains("abgebrochen"));
+    let answers = |server: &str| format!("active-directory\n{server}\nDC=firma,DC=test\nleser@firma.test\n{}\nvertrieb\nnord\nFehlt\nalles\n\n", f.0.join("ca.pem").display());
+    // SAFETY: everything in this program reads the environment through std, which locks it.
+    unsafe { std::env::set_var("JSSDB_PASSWORT", "Lesergeheimnis") };
+    let file = f.0.join("p/zugang/anmeldung.yaml");
+    let (out, done) = answered(&f, set_up, &(answers("127.0.0.1:1") + "\n"));
+    assert!(out.contains("Das hat nicht geklappt") && done.is_err() && !file.exists(), "{out}");
+    let (out, done) = answered(&f, set_up, &answers(&at.to_string()));
+    assert!(done.is_ok() && out.contains("Diese Gruppe gibt es im Verzeichnis nicht") && !out.contains("Lesergeheimnis"), "{out} {done:?}");
+    assert!(!fs::read_to_string(&file).unwrap().contains("Lesergeheimnis"));
+    assert!(f.app(&["anmeldung", "@p"]).unwrap().contains("vertrieb: nord"));
+    assert!(answered(&f, set_up, "").1.unwrap_err().contains("gibt es schon"));
+    assert!(f.app(&["einrichten", "@p"]).unwrap().contains("Es fehlt nichts"));
+
+    let way = "Nachrichten 'it' eingerichtet: Mail an a@firma.test, b@firma.test, über smtp://mail.firma.test, von c@firma.test (unverschlüsselt)";
+    let note = |time: u8, text: &str| format!("{}\n", serde_json::json!({"zeit": time, "nutzer": "x", "art": "daten", "text": text}));
+    f.write("p/zugang/protokoll.jsonl", &(note(1, way) + &note(2, "Quelle 'erp' eingerichtet: postgresql://leser@db.firma.test:5432/erp") + &note(3, "Nachrichten 'alt' eingerichtet: Teams") + &note(4, "Nachrichten 'alt' gelöscht")));
+    f.write("p/tabellen/b_roh.yaml", "tabelle: b_roh\nart: rohdaten\nquelle: erp\nabfrage: b.sql\nfelder: {x: text}\n");
+    f.write("p/b.sql", "SELECT x FROM b");
+    let out = f.app(&["sichern", "@p", "@sicherungen"]).unwrap();
+    let from = out.trim_end().split_once(": ").unwrap().1.to_string();
+    let out = f.app(&["wiederherstellen", &from, "@q"]).unwrap();
+    let to = f.0.join("q").display().to_string();
+    for line in [format!("    jssdb app quelle {to} erp postgresql://leser@db.firma.test:5432/erp\n"), format!("    jssdb app anmeldung {to} --geheimnis\n"),
+        format!("    jssdb app nachricht {to} it smtp://mail.firma.test --an a@firma.test,b@firma.test --von c@firma.test --unverschluesselt\n")] {
+        assert!(out.contains(&line), "{line} is not in {out}");
+    }
+    assert!(!out.contains("'alt'") && !out.contains("Lesergeheimnis"), "{out}");
 }

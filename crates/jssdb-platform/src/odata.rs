@@ -278,7 +278,7 @@ impl Stream for OData {
         Ok(names.map(|n| (n.to_string(), None)).collect())
     }
 
-    fn sample(&mut self, set: &str, most: usize) -> Result<Vec<Message>, String> {
+    fn sample(&mut self, _: &str, set: &str, most: usize) -> Result<Vec<Message>, String> {
         check_set(set)?;
         // Without asking for changes, so that the service does not begin to collect them.
         let v = self.json(set, &format!("$top={most}"), &format!("odata.maxpagesize={most}"))?;

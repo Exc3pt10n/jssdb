@@ -49,7 +49,7 @@ pub struct OpenId {
     /// What stands on the button.
     pub button: String,
     /// The authority of the company, if this computer does not trust it.
-    authority: Option<PathBuf>,
+    pub authority: Option<PathBuf>,
 }
 
 /// What the browser has to bring back.
@@ -90,12 +90,12 @@ fn field(v: &Value, name: &str) -> Result<String, Failed> {
     v[name].as_str().map(String::from).ok_or_else(|| down(format!("in der Antwort des Anbieters fehlt '{name}'")))
 }
 
-fn is_guid(text: &str) -> bool {
+pub fn is_guid(text: &str) -> bool {
     text.len() == 36 && text.char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() })
 }
 
 /// An address without a path.
-fn is_page(text: &str) -> bool {
+pub fn is_page(text: &str) -> bool {
     let host = |h: &str| {
         let (name, port) = h.split_once(':').unwrap_or((h, "443"));
         !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) && port.parse::<u16>().is_ok()

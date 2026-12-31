@@ -17,7 +17,7 @@ Alles im [Entra Admin Center](https://entra.microsoft.com) unter **Entra ID**.
 
 ## Auf dem Server
 
-Lege im Projekt die Datei `zugang/anmeldung.yaml` an:
+Am einfachsten fragt dich `jssdb app anmeldung verkauf --einrichten` nach allem, nachdem der lokale Administrator von unten angelegt ist. Von Hand legst du im Projekt die Datei `zugang/anmeldung.yaml` an:
 
 ```
 art: entra

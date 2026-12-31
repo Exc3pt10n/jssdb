@@ -206,7 +206,7 @@ impl Way {
     /// Without secrets.
     pub fn show(&self) -> String {
         match self {
-            Way::Mail(m) => format!("Mail an {}, über {}", m.to.join(", "), m.address),
+            Way::Mail(m) => format!("Mail an {}, über {}, von {}{}", m.to.join(", "), m.address, m.from, m.trust.shown()),
             Way::Teams(_) => "Teams".into(),
         }
     }

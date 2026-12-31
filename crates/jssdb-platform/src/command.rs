@@ -13,6 +13,7 @@ use crate::users::{User, Users, guarded, hash, new_password, refuse_foreign, use
 use crate::runs::{Run, now, past, reason, show_time, user};
 use crate::notify::{self, Ways};
 use crate::post::{self, Mail, check_webhook};
+use crate::setup;
 use crate::ship;
 use crate::source::fits;
 use crate::steps::{Progress, fresh, set_aside, show_millis, steps};
@@ -26,7 +27,7 @@ use crate::web::{FOR_OTHERS, Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 
@@ -80,6 +81,8 @@ jssdb app - Anwendungen aus Textdateien
            [--sicherungen ORDNER]                 jeden Tag dort sichern, die letzten 14 bleiben
   jssdb app sichern    PROJEKT ORDNER             jetzt eine Sicherung in diesem Ordner anlegen
   jssdb app wiederherstellen SICHERUNG PROJEKT    aus einer Sicherung ein neues Projekt machen
+  jssdb app einrichten PROJEKT                    zeigen, was auf diesem Rechner noch fehlt, etwa nach dem
+                                                  Wiederherstellen: Quellen, Nachrichten, Geheimnisse
   jssdb app nutzer     PROJEKT                    zeigen, wer sich anmelden darf
   jssdb app nutzer     PROJEKT NAME [--rollen A,B] [--neues-passwort | --loeschen]
                                                   anlegen oder ändern. Sobald es Nutzer gibt, verlangt
@@ -87,6 +90,8 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app anmeldung  PROJEKT [NAME]             zeigen, ob die Anmeldung mit dem Firmenkonto geht, die in
                                                   zugang/anmeldung.yaml steht, und wer sich so angemeldet
                                                   hat; mit NAME, welche Rollen jemand bekommt
+           [--einrichten]                         fragt nach allem, was die Datei braucht, probiert es aus
+                                                  und schreibt sie
            [--geheimnis | NAME --loeschen]        nach dem Passwort des lesenden Kontos oder dem Geheimnis
                                                   der Anwendung fragen; den Namen für jemand anderen freigeben
   jssdb app protokoll  PROJEKT                    zeigen, wer wann Rechte, Modell und Daten geändert hat
@@ -125,6 +130,12 @@ type Done = Result<(), String>;
 
 /// Run one command. Results go to `out`, the error is for the user.
 pub fn run(args: &[String], out: &mut dyn Write) -> Done {
+    // Does not hold the lock of the input, which others take too.
+    run_asking(args, &mut BufReader::new(std::io::stdin()), out)
+}
+
+/// The same with `input` in place of the keyboard, except for passwords.
+pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
     let (mut sheet, mut source, mut area): (Option<String>, Option<String>, Option<String>) = (None, None, None);
     let mut port = None;
@@ -132,7 +143,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut on_day, mut table): (Option<String>, Option<String>) = (None, None);
     let (mut into, mut login, mut authority, mut agreed) = (None, None, None, None);
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
-    let (mut to, mut from, mut trial) = (None, None, false);
+    let (mut to, mut from, mut trial, mut guided) = (None, None, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
@@ -160,6 +171,10 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             }
             "--neues-passwort" => {
                 renew = true;
+                continue;
+            }
+            "--einrichten" => {
+                guided = true;
                 continue;
             }
             "--geheimnis" => {
@@ -226,8 +241,11 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if delete && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht" | "anmeldung", _, _]) {
         return Err("--loeschen gehört nur zu 'nutzer', 'quelle', 'nachricht' und 'anmeldung' mit PROJEKT NAME".into());
     }
-    if secret && !matches!(positional[..], ["anmeldung", _]) {
-        return Err("--geheimnis gehört nur zu 'anmeldung PROJEKT'".into());
+    if (secret || guided) && !matches!(positional[..], ["anmeldung", _]) {
+        return Err("--geheimnis und --einrichten gehören nur zu 'anmeldung PROJEKT'".into());
+    }
+    if secret && guided {
+        return Err("--einrichten fragt schon nach dem Geheimnis. Nimm eines von beiden".into());
     }
     if (login.is_some() || agreed.is_some()) && positional.first() != Some(&"ausliefern") {
         return Err("--nutzer und --ja gehören nur zu 'ausliefern'".into());
@@ -430,6 +448,14 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             Ok(())
         }
         ["nutzer", project, name] => change_user(project, name, roles, renew, delete, out),
+        ["einrichten", project] => {
+            let all = setup::missing(&read(&existing(Path::new(project))?)?)?;
+            if all.is_empty() {
+                return say(out, "Es fehlt nichts: Alles, was das Modell und das Protokoll nennen, ist auf diesem Rechner eingerichtet");
+            }
+            say_missing(&all, out)
+        }
+        ["anmeldung", project] if guided => set_up_company(project, input, out),
         ["anmeldung", project] => company_login(project, secret, out),
         ["anmeldung", project, name] => {
             let (c, _) = company(project)?;
@@ -464,7 +490,14 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             copy(Path::new(from), open(&dir)?.database(), None, Path::new(to))?;
             let access = Path::new(to).join("zugang");
             guarded(&access, || protocol::note(&access, &user(), "daten", &format!("Wiederhergestellt aus der Sicherung {from}")))?;
-            say(out, &format!("Wiederhergestellt und geprüft: {to}\nWeiter mit: jssdb app starten {to}"))
+            say(out, &format!("Wiederhergestellt und geprüft: {to}"))?;
+            // A model with mistakes is restored too, and then only they matter.
+            match read(Path::new(to)).and_then(|p| setup::missing(&p)) {
+                Ok(all) if all.is_empty() => {}
+                Ok(all) => say_missing(&all, out)?,
+                Err(e) => say(out, &format!("Achtung: Was noch einzurichten ist, ließ sich nicht feststellen: {e}"))?,
+            }
+            say(out, &format!("Weiter mit: jssdb app starten {to}"))
         }
         ["starten", project] => {
             if ship::whole(Path::new(project)).is_err() {
@@ -635,7 +668,7 @@ fn role_names(list: &str) -> Vec<String> {
 fn company(project: &str) -> Result<(Company, Project), String> {
     let p = read(&existing(Path::new(project))?)?;
     let c = Company::read(Path::new(project))?.ok_or(format!(
-        "die Anmeldung mit dem Firmenkonto ist nicht eingerichtet. Lege {} an, siehe docs/platform.md", Path::new(project).join("zugang").join(company::FILE).display()))?;
+        "die Anmeldung mit dem Firmenkonto ist nicht eingerichtet. Fragen dazu stellt: jssdb app anmeldung {project} --einrichten"))?;
     Ok((c, p))
 }
 
@@ -647,14 +680,67 @@ fn why(e: company::Failed) -> String {
 /// Whether signing in with the account of the company works, and who has done so.
 fn company_login(project: &str, new: bool, out: &mut dyn Write) -> Done {
     let (c, p) = company(project)?;
-    let secret = if new { ask_password(if matches!(c.way, Way::Directory(_)) { "dem lesenden Konto" } else { "der Anwendung beim Anbieter" })? } else { c.secret()? };
-    let missing = match &c.way {
-        Way::Directory(d) => d.check(&c, &secret),
-        Way::OpenId(o) => o.check(&secret).map(|()| Vec::new()),
-    }.map_err(why)?;
+    let secret = if new { ask_company(&c)? } else { c.secret()? };
+    let missing = check_company(&c, &secret)?;
     if new {
         c.keep_secret(&user(), &secret)?;
     }
+    tell_company(&c, &p, &missing, out)?;
+    company::prepare(Path::new(project), &user())
+}
+
+/// Whether the directory or provider answers and accepts the secret, and which groups it does not have.
+fn check_company(c: &Company, secret: &str) -> Result<Vec<String>, String> {
+    match &c.way {
+        Way::Directory(d) => d.check(c, secret),
+        Way::OpenId(o) => o.check(secret).map(|()| Vec::new()),
+    }.map_err(why)
+}
+
+/// Ask for everything, try it, and only then write it down.
+fn set_up_company(project: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> Done {
+    let root = &existing(Path::new(project))?;
+    let p = read(root)?;
+    let file = root.join("zugang").join(company::FILE);
+    if file.exists() {
+        return Err(format!("{} gibt es schon. Ändere die Datei selbst, und prüfe sie mit: jssdb app anmeldung {project}", file.display()));
+    }
+    if !company::has_administrator(&Users::of(root).read()?.unwrap_or_default()) {
+        return Err(format!("zuerst braucht es einen lokalen Nutzer, der auch dann hineinkommt, wenn der Anbieter nicht antwortet: jssdb app nutzer {project} notfall --rollen {EVERYTHING}"));
+    }
+    let mut asker = setup::Asker { input, out };
+    let answers = setup::company(&p, &mut asker)?;
+    let c = answers.read(root)?;
+    let secret = ask_company(&c)?;
+    match check_company(&c, &secret) {
+        Ok(missing) => {
+            answers.keep(root)?;
+            c.keep_secret(&user(), &secret)?;
+            tell_company(&c, &p, &missing, out)?;
+            say(out, &format!("Eingerichtet. Die Angaben stehen in {}, das Geheimnis daneben, und dieses kommt weder in Git noch in Sicherungen", file.display()))?;
+        }
+        Err(e) => {
+            writeln!(asker.out, "Das hat nicht geklappt: {e}").map_err(|e| e.to_string())?;
+            if !asker.yes("Die Angaben trotzdem speichern, ohne das Geheimnis? Dann kannst du sie in der Datei berichtigen (ja/nein)")? {
+                return Err("es ist nichts eingerichtet".into());
+            }
+            answers.keep(root)?;
+            say(out, &format!("Gespeichert in {}. Danach weiter mit: jssdb app anmeldung {project} --geheimnis", file.display()))?;
+        }
+    }
+    company::prepare(root, &user())
+}
+
+fn ask_company(c: &Company) -> Result<String, String> {
+    ask_secret(if matches!(c.way, Way::Directory(_)) { "Passwort von dem lesenden Konto: " } else { "Geheimnis der Anwendung beim Anbieter (Client Secret): " })
+}
+
+fn say_missing(all: &[String], out: &mut dyn Write) -> Done {
+    say(out, "Auf diesem Rechner ist noch einzurichten, denn es steht weder in Git noch in Sicherungen:")?;
+    all.iter().try_for_each(|m| say(out, &format!("  {m}")))
+}
+
+fn tell_company(c: &Company, p: &Project, missing: &[String], out: &mut dyn Write) -> Done {
     say(out, &match &c.way {
         Way::Directory(_) => "Das Firmenverzeichnis antwortet, und das lesende Konto stimmt.".to_string(),
         Way::OpenId(o) => format!("Der Anbieter antwortet und lehnt das Geheimnis nicht ab. Bei ihm muss als Umleitung eingetragen sein: {}{}", o.page, crate::openid::BACK),
@@ -675,7 +761,7 @@ fn company_login(project: &str, new: bool, out: &mut dyn Write) -> Done {
     for (name, k) in people {
         say(out, &format!("  {name}: {}", if k.roles.is_empty() { "keine".into() } else { k.roles.join(", ") }))?;
     }
-    company::prepare(Path::new(project), &user())
+    Ok(())
 }
 
 fn change_user(project: &str, name: &str, roles: Option<String>, renew: bool, delete: bool, out: &mut dyn Write) -> Done {
@@ -796,18 +882,37 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
     let p = read(project)?;
     let mut links = Links::of(project);
     if is_stream(&links.access(&source)?.address) {
-        let messages = links.stream(&source)?.sample(table, SAMPLE as usize)?;
-        if messages.is_empty() {
-            return Err(format!("in '{table}' ist nichts, daraus lässt sich nichts ableiten. Bei MQTT wartet der Befehl 10 Sekunden auf welche"));
-        }
-        let link = links.stream(&source)?;
-        let key = if link.read_again() { Some(link.key(table)?) } else { None };
         // The gateway of SAP puts before each name what kind of data it is.
         let short = ["AttrOf", "FactsOf", "TextsOf", "EntityOf"].iter().find_map(|p| table.strip_prefix(p)).unwrap_or(table);
         let name = name.unwrap_or_else(|| name_of(short));
-        let s = suggest_stream(&p, &name, (&source, table), &messages, key).map_err(|e| format!("{table}: {e}"))?;
-        write_suggestion(project, &s, Vec::new())?;
-        return tell(project, &s, out);
+        let link = links.stream(&source)?;
+        let raw = crate::suggest::raw_table(&name);
+        if p.tables.contains_key(&raw) {
+            return Err(format!("'{raw}' gibt es im Projekt schon. Gib mit --name einen anderen Namen an"));
+        }
+        let mut proposed = || {
+            let messages = link.sample(&raw, table, SAMPLE as usize)?;
+            if messages.is_empty() {
+                return Err(format!("in '{table}' ist nichts, daraus lässt sich nichts ableiten. Bei MQTT wartet der Befehl 10 Sekunden auf welche"));
+            }
+            let key = if link.read_again() { Some(link.key(table)?) } else { None };
+            let mut s = suggest_stream(&crate::area::within(&p, area), &name, (&source, table), &messages, key).map_err(|e| format!("{table}: {e}"))?;
+            crate::area::put(&p, &mut s, area);
+            write_suggestion(project, &s, Vec::new())?;
+            Ok((s, messages.len()))
+        };
+        let (s, count) = match proposed() {
+            Ok(done) => done,
+            Err(e) => {
+                link.forget(&raw, table);
+                return Err(e);
+            }
+        };
+        tell(project, &s, out)?;
+        if links.access(&source)?.address.starts_with(crate::mqtt::PREFIX) {
+            say(out, &format!("Die {count} Nachrichten, die gerade kamen, sind aufgehoben. Der erste Lauf lädt sie und alles, was der Broker bis dahin sammelt"))?;
+        }
+        return Ok(());
     }
     let link = links.get(&source)?;
     let described = link.describe(table)?;
