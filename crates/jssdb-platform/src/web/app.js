@@ -40,12 +40,26 @@ let app = { uebersichten: [], berichte: [], planungen: [] };
 const added = new Map();
 /** Only the answer to the latest request is shown. */
 let turn = 0;
+/** What `app` says about the open page. */
+let page = null;
+/** What the open page shows, each with the `kind` and `name` to ask for, the `state` it shows, and how to `refresh` it. */
+let parts = [];
+
+/** Remember an answer as what `part` shows. Whether it says anything new. */
+function renewed(part, { zustand, ...rest }) {
+  const text = JSON.stringify(rest);
+  const is = text !== part.text;
+  Object.assign(part, { state: zustand, text });
+  return is;
+}
 
 const address = (...parts) => "#" + parts.map(encodeURIComponent).join("/");
 
 /** A form in place of the content. `fields` are label, name and what the browser may fill in. */
 function card(title, button, fields, work) {
   turn += 1;
+  page = null;
+  parts = [];
   $("titel").textContent = title;
   $("hinweis").textContent = "";
   $("aktionen").replaceChildren();
@@ -100,6 +114,12 @@ $("passwort").addEventListener("click", () => {
 
 async function start() {
   app = await ask("/api/app");
+  showApp();
+  await open();
+}
+
+/** Everything around the page. */
+function showApp() {
   $("konto").hidden = !app.nutzer;
   $("nutzer").textContent = app.nutzer ?? "";
   $("laden").hidden = !app.laden;
@@ -116,20 +136,34 @@ async function start() {
   $("uebersichten").replaceChildren(...links(app.uebersichten, "uebersicht"));
   $("berichte").replaceChildren(...links(app.berichte, "bericht"));
   $("planungen").replaceChildren(...links(app.planungen.map((p) => [p.name, p.titel]), "planung"));
-  await open();
+  mark();
 }
 
-async function open() {
-  const mine = ++turn;
-  let [kind, name, version, draft] = location.hash.slice(1).split("/").map(decodeURIComponent);
+/** Which page the address names, and what `app` says about it. */
+function place() {
+  let [kind, name, ...more] = location.hash.slice(1).split("/").map(decodeURIComponent);
   if (!name) [kind, name] = app.uebersichten.length ? ["uebersicht", app.uebersichten[0][0]] : app.berichte.length ? ["bericht", app.berichte[0][0]] : ["planung", app.planungen[0]?.name];
+  const entry = kind === "planung" ? app.planungen.find((p) => p.name === name) : app[kind === "bericht" ? "berichte" : "uebersichten"].find(([n]) => n === name);
+  return { kind, name, more, entry };
+}
+
+/** Mark the open page among the links. */
+function mark() {
+  const { kind, name } = place();
   for (const a of document.querySelectorAll("nav a")) {
     if (a.getAttribute("href") === address(kind, name ?? "")) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
+}
+
+async function open() {
+  const mine = ++turn;
+  const { kind, name, more: [version, draft], entry } = place();
+  page = JSON.stringify(entry ?? "");
+  parts = [];
+  mark();
   say("");
-  const page = app.uebersichten.find(([n]) => n === name);
-  const title = kind === "uebersicht" ? page?.[1] : kind === "bericht" ? app.berichte.find(([n]) => n === name)?.[1] : app.planungen.find((p) => p.name === name)?.titel;
+  const title = kind === "planung" ? entry?.titel : entry?.[1];
   $("titel").textContent = title ?? name ?? "Noch nichts da";
   $("hinweis").textContent = name ? "" : "Es gibt keine Berichte oder Planungen, die du sehen darfst.";
   $("aktionen").replaceChildren();
@@ -137,19 +171,27 @@ async function open() {
   $("kommentare").replaceChildren();
   if (!name) return;
   if (kind === "uebersicht") {
-    if (!page) throw new Error(`Die Übersicht '${name}' gibt es nicht.`);
-    showOverview(page[2]);
+    if (!entry) throw new Error(`Die Übersicht '${name}' gibt es nicht.`);
+    showOverview(entry[2]);
   } else if (kind === "bericht") {
     // Behind the name stands what the reader chose, as it is sent.
     const chosen = new URLSearchParams(version ?? "");
     const data = await ask("/api/bericht", [["name", name], ...chosen]);
     if (mine === turn) showReport(name, chosen, data);
   } else {
-    const planning = app.planungen.find((p) => p.name === name);
-    if (!planning) throw new Error(`Die Planung '${name}' gibt es nicht.`);
-    const at = { name, version: version || planning.versionen[0], draft: draft === "entwurf", versions: planning.versionen, scenarios: planning.szenarien, copy: planning.uebernehmen, functions: planning.funktionen, typed: new Map() };
+    if (!entry) throw new Error(`Die Planung '${name}' gibt es nicht.`);
+    const at = { name, version: version || entry.versionen[0], draft: draft === "entwurf", typed: new Map() };
+    at.part = {
+      kind, name, box: $("inhalt"),
+      // The page stays, so what the model says about the planning is taken over here.
+      take: (p) => Object.assign(at, { versions: p.versionen, scenarios: p.szenarien, copy: p.uebernehmen, functions: p.funktionen }),
+      refresh: () => refreshMask(at, mine),
+    };
+    at.part.take(entry);
     const data = await ask("/api/planung", asked(at));
-    if (mine === turn) showMask(at, data);
+    if (mine !== turn) return;
+    parts = [at.part];
+    showMask(at, data);
   }
 }
 
@@ -369,37 +411,86 @@ function tableOf(r) {
   return table;
 }
 
+/** Put something new in place of what `box` holds. Whoever reads there finds everything where it was. */
+function redraw(box, work) {
+  const frames = () => [box, ...box.querySelectorAll(".rahmen")];
+  const focusable = () => [...box.querySelectorAll("button, [tabindex]")];
+  const scrolled = frames().map((f) => [f.scrollLeft, f.scrollTop]);
+  const focus = focusable().indexOf(document.activeElement);
+  // Charts are drawn once they are on the page. Until then it must not become shorter.
+  box.style.minHeight = `${box.offsetHeight}px`;
+  tip.hidden = true;
+  work();
+  frames().forEach((f, i) => { if (scrolled[i]) [f.scrollLeft, f.scrollTop] = scrolled[i]; });
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    box.style.minHeight = "";
+    if (focus >= 0 && document.activeElement === document.body) focusable()[focus]?.focus({ preventScroll: true });
+  }));
+}
+
 /** Several reports on one page. Each tile is asked for by itself, so one that fails or takes long does not hold up the others. */
 function showOverview(tiles) {
+  const mine = turn;
   $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide]) => {
     const title = app.berichte.find(([n]) => n === name)?.[1] ?? name;
-    const body = el("div", { className: "leise", textContent: "Wird geladen …" });
+    let body = el("div", { className: "leise", textContent: "Wird geladen …" });
     const about = el("p", { className: "leise" });
     const tile = el("section", { className: `kachel${wide ? " ganz" : ""}` },
       el("h3", {}, el("a", { href: address("bericht", name), textContent: title })), about, body);
-    (async () => {
-      const total = kind === "zahl";
-      const r = await ask(total ? "/api/gesamt" : "/api/bericht", { name });
-      about.textContent = r.filter.join(" · ");
-      if (!(total ? r.summen : r.daten).length) body.textContent = "Noch keine Daten.";
-      else if (total) body.replaceWith(el("dl", {}, ...r.summen.map(([label, sum]) => el("div", {}, el("dt", { textContent: label }), el("dd", { textContent: sum || "–" })))));
-      else body.replaceWith(kind === "tabelle" ? el("div", { className: "rahmen" }, tableOf(r)) : chart(kind, name, r));
-    })().catch((e) => {
-      body.className = "fehler";
-      body.textContent = e instanceof TypeError ? "Die Plattform antwortet nicht." : e.message;
-    });
+    const put = (next) => {
+      body.replaceWith(next);
+      body = next;
+    };
+    const total = kind === "zahl";
+    const part = { kind: "bericht", name, box: tile };
+    part.refresh = async () => {
+      try {
+        const r = await ask(total ? "/api/gesamt" : "/api/bericht", { name });
+        if (mine !== turn || !renewed(part, r)) return;
+        redraw(tile, () => {
+          about.textContent = r.filter.join(" · ");
+          if (!(total ? r.summen : r.daten).length) put(el("div", { className: "leise", textContent: "Noch keine Daten." }));
+          else if (total) put(el("dl", {}, ...r.summen.map(([label, sum]) => el("div", {}, el("dt", { textContent: label }), el("dd", { textContent: sum || "–" })))));
+          else put(kind === "tabelle" ? el("div", { className: "rahmen" }, tableOf(r)) : chart(kind, name, r));
+        });
+      } catch (e) {
+        // Without a connection, what is there stays.
+        if (!e.status && part.text) throw e;
+        part.text = "";
+        put(el("div", { className: "fehler", textContent: e instanceof TypeError ? "Die Plattform antwortet nicht." : e.message }));
+        throw e;
+      }
+    };
+    parts.push(part);
+    renew(part);
     return tile;
   })));
 }
 
-function showReport(name, chosen, r) {
-  $("hinweis").textContent = [r.kennzahlen.join(", ") + (r.spalte ? ` nach ${r.spalte}` : ""), ...r.filter].join(" · ");
-  $("aktionen").replaceChildren(...reportActions(name, chosen, r));
-  if (!r.daten.length) return say("Der Bericht hat noch keine Daten.");
-  const kind = kindOf(chosen, r);
-  const table = el("div", { className: "rahmen" }, tableOf(r));
-  $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r)]), table);
-  pin(table);
+function showReport(name, chosen, first) {
+  const mine = turn;
+  const part = { kind: "bericht", name, box: $("inhalt") };
+  let fields = "";
+  const show = (r) => {
+    $("hinweis").textContent = [r.kennzahlen.join(", ") + (r.spalte ? ` nach ${r.spalte}` : ""), ...r.filter].join(" · ");
+    // A filter that somebody is choosing stays.
+    const now = JSON.stringify([r.merkmale, r.diagramm]);
+    if (now !== fields) $("aktionen").replaceChildren(...reportActions(name, chosen, r));
+    fields = now;
+    say(r.daten.length ? "" : "Der Bericht hat noch keine Daten.");
+    if (!r.daten.length) return $("inhalt").replaceChildren();
+    const kind = kindOf(chosen, r);
+    const table = el("div", { className: "rahmen" }, tableOf(r));
+    $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r)]), table);
+    pin(table);
+  };
+  part.refresh = async () => {
+    const r = await ask("/api/bericht", [["name", name], ...chosen]);
+    if (mine === turn && renewed(part, r)) redraw(part.box, () => show(r));
+  };
+  parts = [part];
+  renewed(part, first);
+  show(first);
 }
 
 const EMPTY = ["", ""];
@@ -446,7 +537,55 @@ function functionList(at) {
   return box;
 }
 
-function showMask(at, m) {
+/** Do `work`, which makes the fields in `box` anew, and put back what was typed there. */
+function keepFields(box, work) {
+  const fields = () => {
+    const seen = new Map();
+    for (const f of box.querySelectorAll("input:not([type=checkbox], [type=file]), details")) {
+      const name = `${f.closest("form")?.textContent ?? ""}/${f.ariaLabel ?? f.parentElement.textContent}/${f.tagName}`;
+      seen.set(seen.has(name) ? `${name}/${seen.size}` : name, f);
+    }
+    return seen;
+  };
+  const before = fields();
+  const focus = document.activeElement;
+  work();
+  for (const [name, f] of fields()) {
+    const old = before.get(name);
+    if (!old) continue;
+    if (f.tagName === "DETAILS") f.open = old.open;
+    else f.value = old.value;
+    if (old !== focus || f === focus) continue;
+    f.focus({ preventScroll: true });
+    f.setSelectionRange?.(old.selectionStart, old.selectionEnd);
+  }
+}
+
+/** Show what others have changed. It waits for the user's own entries, and then nothing of theirs is lost. */
+function refreshMask(at, mine) {
+  const busy = () => mine !== turn || waiting > 0 || changing > 0;
+  const done = queue.then(async () => {
+    if (busy()) return;
+    const m = await ask("/api/planung", asked(at));
+    // Otherwise the next look comes back to it.
+    if (!busy() && renewed(at.part, m)) showMask(at, m, true);
+  });
+  queue = done.catch(() => {});
+  return done;
+}
+
+/** With `unasked` the user did nothing, so everything that they are doing goes on. */
+function showMask(at, m, unasked = false) {
+  renewed(at.part, m);
+  const unsaved = unasked ? [...$("inhalt").querySelectorAll("input[data-key]")].filter((i) => i.value.trim() !== i.seen) : [];
+  for (const { key } of unsaved) {
+    // Somebody else has removed the last value of the line or column in which the user is typing.
+    const mine = added.get(address(at.name, at.version, ...(at.draft ? ["entwurf"] : [])));
+    const row = m.spalte ? key.slice(0, -1) : key;
+    if (!isSum(row) && !m.daten.some(([keys]) => same(keys, row)) && !mine.rows.some((r) => same(r, row))) mine.rows.push(row);
+    const column = [key.at(-1)];
+    if (m.spalte && !isSum(column) && !m.werte.some((w) => same([w], column)) && !mine.columns.some((c) => same([c], column))) mine.columns.push(column[0]);
+  }
   const empty = m.daten.every(([, cells]) => cells.every(([, plan]) => /^[0,]*$/.test(plan)));
   const mine = withAdded(at, m);
   at.stand = m.stand;
@@ -509,7 +648,11 @@ function showMask(at, m) {
     actions.push(load, pick);
   }
   if (at.functions.length && !m.gesperrt) actions.push(functionList(at));
-  $("aktionen").replaceChildren(...actions);
+  const drafts = m.daten.some(([, cells]) => cells.some((c) => c[2]));
+  const possible = JSON.stringify([m.zeilen, m.spalte, m.vollstaendig, m.rueckgaengig, m.freigabe, m.sperren, m.gesperrt, m.spalten_gesperrt, m.spalten_fest, drafts, empty, at.versions, at.scenarios, at.copy, at.functions]);
+  if (!unasked) $("aktionen").replaceChildren(...actions);
+  else if (possible !== at.possible) keepFields($("aktionen"), () => $("aktionen").replaceChildren(...actions));
+  at.possible = possible;
 
   const field = ([actual, plan, drafted], key, row, column) => {
     const input = el("input", { value: plan, inputMode: "decimal", autocomplete: "off" });
@@ -521,6 +664,7 @@ function showMask(at, m) {
     const id = input.dataset.key;
     const about = m.kommentare.filter(([of]) => JSON.stringify(of) === id);
     if (!isSum(key)) input.addEventListener("focus", () => showComments(at, key, about));
+    input.key = key;
     input.seen = plan;
     input.sent = plan;
     // A field that was filled again after an answer sends no "change", so leaving it counts too.
@@ -560,7 +704,9 @@ function showMask(at, m) {
   const commented = $("kommentare").of;
   if ($("kommentare").firstChild && commented) {
     const id = JSON.stringify(commented.map((k) => k[1]));
-    showComments(at, commented, m.kommentare.filter(([of]) => JSON.stringify(of) === id));
+    const show = () => showComments(at, commented, m.kommentare.filter(([of]) => JSON.stringify(of) === id));
+    if (unasked) keepFields($("kommentare"), show);
+    else show();
   }
 
   // The table is new, but the user is still in the same place of it, perhaps while typing.
@@ -576,9 +722,19 @@ function showMask(at, m) {
   if (!at.shown && open > 0) scrolled[0] = top.cells[m.zeilen.length + open].offsetLeft - top.cells[0].offsetLeft - pinned;
   at.shown = true;
   [$("inhalt").scrollLeft, $("inhalt").scrollTop] = scrolled;
-  const input = old && [...document.querySelectorAll("input[data-key]")].find((i) => i.dataset.key === old.dataset.key);
+  const fieldOf = (old) => [...document.querySelectorAll("input[data-key]")].find((i) => i.dataset.key === old.dataset.key);
+  for (const old of unsaved) {
+    const input = fieldOf(old);
+    if (!input) continue;
+    // The user has not seen a new value below, so saving must be refused if there is one.
+    Object.assign(input, { value: old.value, seen: old.seen });
+    // This one was refused already. It is not sent again by itself.
+    if (old.ariaInvalid) Object.assign(input, { sent: old.sent, ariaInvalid: "true" });
+  }
+  const input = old && fieldOf(old);
   if (!input) return;
   input.focus({ preventScroll: true });
+  if (unasked) return input.setSelectionRange(old.selectionStart, old.selectionEnd);
   if (typed === null) input.select();
   else input.value = typed;
 }
@@ -586,6 +742,7 @@ function showMask(at, m) {
 /** Something else than an entry that changes the planning. It waits for the entries before it. */
 function change(at, path, values, file) {
   const mine = turn;
+  changing += 1;
   queue = queue.then(() => attempt(async () => {
     try {
       const { meldung, maske } = await ask(path, [...Object.entries(asked(at)), ...(at.draft ? [["stand", at.stand]] : []), ...(Array.isArray(values) ? values : Object.entries(values))], true, file);
@@ -595,6 +752,8 @@ function change(at, path, values, file) {
     } catch (e) {
       if (e.status === 409 && mine === turn) showMask(at, await ask("/api/planung", asked(at)));
       throw e;
+    } finally {
+      changing -= 1;
     }
   }));
 }
@@ -602,6 +761,8 @@ function change(at, path, values, file) {
 /** Entries are saved one after the other, in the order in which they were made. */
 let queue = Promise.resolve();
 let waiting = 0;
+/** Other changes that are under way or wait. */
+let changing = 0;
 let failures = [];
 let replacing = false;
 
@@ -669,6 +830,77 @@ $("laden").addEventListener("click", () => attempt(async () => {
   await start();
   say(["Modell und Daten sind geladen.", ...run.hinweise].join("\n"));
 }));
+
+/** From one look for something new to the next, in milliseconds. */
+const LOOK = 3000;
+/** When the server answered last. */
+let answered = new Date();
+let looking = false;
+
+/** Whether somebody has marked text in `box`, perhaps to copy it. */
+const marked = (box) => {
+  const s = getSelection();
+  return !s.isCollapsed && box.contains(s.anchorNode);
+};
+
+/** Get a part of the page anew. */
+async function renew(part) {
+  if (part.busy) return;
+  Object.assign(part, { busy: true, error: null });
+  try {
+    await part.refresh();
+  } catch (e) {
+    // Whatever comes after the error is new.
+    if (e.status) Object.assign(part, { error: e.message, text: "" });
+  } finally {
+    part.busy = false;
+  }
+}
+
+/** Look whether anything on the page is out of date, and get only that anew. */
+async function look() {
+  if (looking || document.hidden || !app.zustand || document.body.className === "anmeldung") return;
+  looking = true;
+  try {
+    const mine = turn;
+    const now = parts.filter((p) => !p.busy);
+    const { app: state, teile } = await ask("/api/zustand", now.map((p) => [p.kind, p.name]));
+    answered = new Date();
+    $("verbindung").hidden = true;
+    if (mine !== turn) return;
+    if (state !== app.zustand) {
+      const next = await ask("/api/app");
+      if (mine !== turn) return;
+      app = next;
+      showApp();
+      const { kind, entry } = place();
+      const is = JSON.stringify(entry ?? "");
+      if (page !== null && is !== page) {
+        // Other tiles, another title, or it is gone.
+        if (kind !== "planung" || !entry || !parts.length) return attempt(open);
+        page = is;
+        $("titel").textContent = entry.titel;
+        parts[0].take(entry);
+        parts[0].text = "";
+      }
+    }
+    await Promise.all(now.map(async (part, i) => {
+      if (!teile[i] || teile[i] === part.state || marked(part.box)) return;
+      await renew(part);
+      // What the server refuses is tried again only after the next change.
+      if (part.error) part.state = teile[i];
+      if (part.error && part.kind === "bericht" && part.box === $("inhalt") && mine === turn) say(part.error, true);
+    }));
+  } catch (e) {
+    if (e.status) return;
+    $("verbindung").textContent = `Keine Verbindung zur Plattform. Die Daten sind von ${answered.toLocaleTimeString("de-DE")}.`;
+    $("verbindung").hidden = false;
+  } finally {
+    looking = false;
+  }
+}
+setInterval(look, LOOK);
+document.addEventListener("visibilitychange", look);
 
 addEventListener("hashchange", () => attempt(open));
 attempt(start);

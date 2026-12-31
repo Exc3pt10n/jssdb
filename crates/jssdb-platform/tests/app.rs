@@ -1043,6 +1043,63 @@ fn the_browser_is_served_and_other_pages_are_not() {
     assert!(ask("GET", "/api/bericht?name=absatz_bericht", &host, "").contains(r#""kennzahlen":["menge (Stück)"]"#));
 }
 
+/// An open page asks for the state of what it shows. It has to change with everything that the
+/// page shows, and should not with anything else.
+#[test]
+fn the_state_changes_with_what_a_page_shows() {
+    let f = sales();
+    f.ok(&["ausfuehren", "@p"]);
+    let root = f.0.join("p");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let store = Store::open(root.join("datenbank")).unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, Options::default()));
+    let ask = |method: &str, path: &str, body: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-JSSDB: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        assert!(answer.contains("200 OK"), "{path}: {answer}");
+        answer
+    };
+    // App, report and planning.
+    let states = || {
+        let answer = ask("GET", "/api/zustand?bericht=absatz_bericht&planung=absatz_planung&bericht=x", "");
+        let found: Vec<_> = answer.split('"').filter(|p| p.len() == 32 && p.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from).collect();
+        assert!(answer.ends_with(",null]}") && found.len() == 3, "{answer}");
+        // The same as with the data.
+        for (path, state) in ["app", "bericht?name=absatz_bericht", "planung?name=absatz_planung&version=plan"].iter().zip(&found) {
+            assert!(ask("GET", &format!("/api/{path}"), "").contains(&format!("{{\"zustand\":\"{state}\"")), "{path}");
+        }
+        assert!(ask("GET", "/api/gesamt?name=absatz_bericht", "").contains(&found[1]));
+        found
+    };
+    let mut before = states();
+    let mut changed = || {
+        let now = states();
+        let changed: Vec<_> = now.iter().zip(&before).map(|(a, b)| a != b).collect();
+        before = now;
+        changed
+    };
+    assert_eq!(changed(), [false; 3]);
+    let at = "name=absatz_planung&version=plan";
+    ask("POST", "/api/planung", &format!("{at}&merkmal=0010&merkmal=202701&gesehen=&neu=5"));
+    assert_eq!(changed(), [false, false, true]);
+    ask("POST", "/api/kommentar", &format!("{at}&merkmal=0010&merkmal=202701&text=gut"));
+    assert_eq!(changed(), [false, false, true]);
+    ask("POST", "/api/sperren", &format!("{at}&sperren=ja"));
+    assert_eq!(changed(), [false, false, true]);
+    // A run with nothing new is only a line in the log.
+    ask("POST", "/api/ausfuehren", "");
+    assert_eq!(changed(), [true, false, false]);
+    f.write("p/daten/absatz.csv", SALES.replace("8.02.2027;0020", "8.02.2027;0030"));
+    ask("POST", "/api/ausfuehren", "");
+    assert_eq!(changed(), [true, true, true]);
+    f.change("p/berichte/absatz_bericht.yaml", "[menge, umsatz]", "[menge]");
+    ask("POST", "/api/ausfuehren", "");
+    assert_eq!(changed(), [true, true, true]);
+}
+
 /// Random deliveries taken in one by one must give what all of them together give.
 #[test]
 fn increments_equal_computing_anew() {

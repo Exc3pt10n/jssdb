@@ -2,16 +2,16 @@
 
 use crate::functions;
 use crate::http::{self, Hurried, Request, Response, list, text};
-use crate::locks::{Locks, lock};
+use crate::locks::{LOCKS, Locks, lock};
 use crate::export::{self, filters_text, measure_label, trait_label};
-use crate::model::{Chart, Input, Limit, Overview, Project, Report, Show};
+use crate::model::{Chart, Input, Journal, Limit, Overview, Project, Report, Show};
 use crate::planning::{Actual, Cell, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, planning, publish, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
-use crate::build::compute;
-use crate::runs::{Run, last, next_due, now, show_time, user};
+use crate::build::{checksum, compute};
+use crate::runs::{RUNS, Run, last, next_due, now, show_time, user};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, today};
-use crate::review::{Reviewer, Said, Step, comment, comments_in, history, refusal, take};
+use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
 use crate::ship;
 use crate::tls::Tls;
 use crate::workbook;
@@ -53,6 +53,8 @@ const BACKUP_AGAIN: i64 = 60 * 60 * 1_000_000;
 
 struct App {
     project: Project,
+    /// Tells this model in this start of the program from every other.
+    print: String,
     store: Store,
     /// By planning, until the next run. Entries do not change them.
     actuals: HashMap<String, Arc<Actual>>,
@@ -63,6 +65,12 @@ struct App {
 
 /// How many entries somebody can take back.
 const MAX_UNDO: usize = 50;
+
+/// What tells one model in one start of the program from every other. The numbers that columns of
+/// tables have begin anew with each start.
+fn print(p: &Project, start: i64) -> String {
+    checksum(format!("{start} {p:?}").as_bytes())
+}
 
 impl App {
     /// Keep what was done, so that it can be taken back. Returns the message.
@@ -90,6 +98,8 @@ impl App {
 struct Web {
     app: Mutex<App>,
     addr: SocketAddr,
+    /// When the program started.
+    start: i64,
     /// The user of the operating system, for runs of the schedule and while nobody signs in.
     user: String,
     users: Users,
@@ -110,7 +120,8 @@ struct Web {
 pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Options) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     let Options { tls, backups } = options;
-    let app = Mutex::new(App { project, store, actuals: HashMap::new(), undo: HashMap::new() });
+    let start = now();
+    let app = Mutex::new(App { print: print(&project, start), project, store, actuals: HashMap::new(), undo: HashMap::new() });
     let invalid = |e: String| std::io::Error::other(e);
     let users = Users::of(&app.lock().unwrap_or_else(PoisonError::into_inner).project.root);
     let closed = users.read().map_err(invalid)?.is_some();
@@ -119,7 +130,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
             "für andere Rechner braucht es ein Zertifikat (--zertifikat und --schluessel) und Nutzer (jssdb app nutzer)"));
     }
     let sessions = Sessions::new().map_err(invalid)?;
-    let web = Arc::new(Web { app, addr, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()) });
+    let web = Arc::new(Web { app, addr, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()) });
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
     let keeper = web.clone();
@@ -207,6 +218,7 @@ impl Web {
         let reach = planning_reach(&app.project, name, person)?;
         let actual = app.actual(name).map_err(wrong)?;
         let (p, db) = (app.project.clone(), app.store.database().clone());
+        let state = planning_state(&app, name, person);
         let undo = app.undo.get(&[name, version, &person.name].map(String::from)).is_some_and(|l| !l.is_empty());
         drop(app);
         let m = mask(&p, name, version, &actual, &reach, &db).map_err(wrong)?;
@@ -225,7 +237,7 @@ impl Web {
         };
         let fixed = list(m.across.iter().map(|v| (m.column.is_some() && locks.fixed(v)).to_string()));
         Ok(format!(
-            "{{\"kommentare\":{comments},\"freigabe\":{approval},\"gesperrt\":{},\"vollstaendig\":{},\"spalten_fest\":{fixed},\"spalten_gesperrt\":{columns},\"sperren\":{},\"rueckgaengig\":{undo},{}",
+            "{{\"zustand\":\"{state}\",\"kommentare\":{comments},\"freigabe\":{approval},\"gesperrt\":{},\"vollstaendig\":{},\"spalten_fest\":{fixed},\"spalten_gesperrt\":{columns},\"sperren\":{},\"rueckgaengig\":{undo},{}",
             locks.whole, m.complete, Rights::of(&p, &person.roles).lock(&p, name), &mask_json(&p, &plan.view.0, &m)[1..]
         ))
     }
@@ -320,6 +332,7 @@ impl Web {
                 let mut app = self.app();
                 if run.finish(changes, &mut app.store)?.is_some() {
                     app.actuals.clear();
+                    app.print = print(&project, self.start);
                     app.project = project;
                     return Ok(warnings);
                 }
@@ -464,20 +477,23 @@ impl Web {
     }
 
     /// A report as `person` may see it, with what they chose for it.
-    fn report<'a>(&self, r: &'a Request, person: &Person) -> Result<(Project, &'a str, Report, Pivot), Failure> {
-        let (p, db) = {
-            let app = self.app();
-            (app.project.clone(), app.store.database().clone())
-        };
-        let name = r.value("name").ok_or(wrong("die Angabe 'name' fehlt".into()))?;
-        let reach = report_reach(&p, name, person)?;
+    fn report(&self, r: &Request, person: &Person) -> Result<(Project, Report, Pivot, String), Failure> {
+        let name = needed(r, "name")?;
+        let (p, db, state, reach) = self.report_now(name, person)?;
         let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?;
         let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
-        Ok((p, name, shown, found))
+        Ok((p, shown, found, state))
+    }
+
+    /// Model, data and state of a report, and the rows that `person` may see.
+    fn report_now(&self, name: &str, person: &Person) -> Result<(Project, Database, String, Reach), Failure> {
+        let app = self.app();
+        let reach = report_reach(&app.project, name, person)?;
+        Ok((app.project.clone(), app.store.database().clone(), report_state(&app, name, person), reach))
     }
 
     fn export(&self, r: &Request, person: &Person) -> Result<(&'static str, Vec<u8>), Failure> {
-        let (p, _, shown, found) = self.report(r, person)?;
+        let (p, shown, found, _) = self.report(r, person)?;
         let failed = |e: String| ("500 Internal Server Error", e);
         match r.value("format") {
             Some("csv") => Ok(("text/csv", export::csv(&p, &shown, &found).into_bytes())),
@@ -504,36 +520,46 @@ impl Web {
         let value = |name: &str| needed(r, name);
         let version = || version(r, person);
         const JSON: &str = "application/json";
-        let snapshot = || {
-            let app = self.app();
-            (app.project.clone(), app.store.database().clone())
-        };
         Ok(match (r.method.as_str(), r.path.as_str()) {
             ("GET", "/api/app") => (JSON, {
                 let backup = self.backup_json();
                 let app = self.app();
-                overview(&app.project, person, &backup, app.store.database())
+                let state = app_state(&app, person, &backup);
+                overview(&app.project, person, &backup, &state, app.store.database())
             }),
+            // What an open page asks every few seconds. It computes nothing.
+            ("GET", "/api/zustand") => {
+                let backup = self.backup_json();
+                let app = self.app();
+                let one = |(n, v): &(String, String)| {
+                    let state = match n.as_str() {
+                        "bericht" => report_reach(&app.project, v, person).ok().map(|_| report_state(&app, v, person)),
+                        "planung" => planning_reach(&app.project, v, person).ok().map(|_| planning_state(&app, v, person)),
+                        _ => return None,
+                    };
+                    Some(state.map_or("null".into(), |s| text(&s)))
+                };
+                (JSON, format!("{{\"app\":{},\"teile\":{}}}", text(&app_state(&app, person, &backup)), list(r.values.iter().filter_map(one))))
+            }
             ("GET", "/api/bericht") => {
-                let (p, name, shown, found) = self.report(r, person)?;
-                (JSON, report_json(&p, name, &shown, &found))
+                let (p, shown, found, state) = self.report(r, person)?;
+                (JSON, report_json(&p, value("name")?, &shown, &found, &state))
             }
             // Only the sums of everything, for a tile.
             ("GET", "/api/gesamt") => {
-                let (p, db) = snapshot();
                 let name = value("name")?;
-                let reach = report_reach(&p, name, person)?;
+                let (p, db, state, reach) = self.report_now(name, person)?;
                 let shown = p.reports[name].total();
                 let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
                 let sums = found.lines.last().map_or(&[][..], |(_, cells)| cells);
                 let one = |(f, v)| list([text(&measure_label(&p, &shown.view.0, &shown.computed, &Field::clone(f).name)), text(&show_measure(f, v))]);
-                (JSON, format!("{{\"titel\":{},\"filter\":{},\"summen\":{}}}", text(&shown.title),
+                (JSON, format!("{{\"zustand\":\"{state}\",\"titel\":{},\"filter\":{},\"summen\":{}}}", text(&shown.title),
                     list(filters_text(&p, &shown).iter().map(|f| text(f))), list(found.measures.iter().zip(sums).map(one))))
             }
             ("GET", "/api/werte") => {
-                let (p, db) = snapshot();
                 let name = value("name")?;
-                let (found, more) = values(&p, name, value("merkmal")?, &report_reach(&p, name, person)?, &db).map_err(wrong)?;
+                let (p, db, _, reach) = self.report_now(name, person)?;
+                let (found, more) = values(&p, name, value("merkmal")?, &reach, &db).map_err(wrong)?;
                 (JSON, format!("{{\"werte\":{},\"mehr\":{more}}}", list(found.iter().map(|(v, shown)| list([text(v), text(shown)])))))
             }
             ("GET", "/api/planung") => (JSON, self.mask(value("name")?, &version()?, person)?),
@@ -788,8 +814,37 @@ fn planning_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Fai
     Ok(reach)
 }
 
+/// Differs whenever the rows of the tables do that `read` names, the model, the rights or the day.
+fn state(app: &App, person: &Person, read: impl Fn(&str) -> bool) -> String {
+    let mut text = format!("{} {:?} {}", app.print, person.roles, today());
+    for (name, t) in app.store.database().tables().filter(|(n, _)| read(n)) {
+        // A table without columns has no rows.
+        let columns: Vec<u64> = t.columns().iter().map(|c| **c.identity()).collect();
+        text.push_str(&format!(" {name} {columns:?}"));
+    }
+    checksum(text.as_bytes())
+}
+
+/// A report reads tables of the model, and entries of the plannings beside it.
+fn report_state(app: &App, name: &str, person: &Person) -> String {
+    let p = &app.project;
+    let plans: Vec<_> = p.reports[name].plans.iter().map(|(n, ..)| Journal::table(n)).collect();
+    state(app, person, |t| p.tables.contains_key(t) || plans.iter().any(|j| j == t))
+}
+
+/// A planning reads tables of the model, its own entries, and locks, comments and approvals.
+fn planning_state(app: &App, name: &str, person: &Person) -> String {
+    let (p, own) = (&app.project, Journal::table(name));
+    state(app, person, |t| p.tables.contains_key(t) || t == own || [LOCKS, COMMENTS, STEPS].contains(&t))
+}
+
+/// What stands beside every page: the last run, the last backup and what there is to see.
+fn app_state(app: &App, person: &Person, backup: &str) -> String {
+    checksum(format!("{} {backup}", state(app, person, |t| t == RUNS)).as_bytes())
+}
+
 /// What the page needs to show what this person may see.
-fn overview(p: &Project, person: &Person, backup: &str, db: &Database) -> String {
+fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Database) -> String {
     let rights = Rights::of(p, &person.roles);
     let last = last(db);
     let zone = TimeZone::system();
@@ -831,7 +886,7 @@ fn overview(p: &Project, person: &Person, backup: &str, db: &Database) -> String
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen)]))
     };
     format!(
-        "{{\"name\":{},\"nutzer\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
+        "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
         text(&name),
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
         rights.load(),
@@ -874,7 +929,7 @@ fn report_traits(p: &Project, name: &str, shown: &Report) -> String {
     }))
 }
 
-fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
+fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) -> String {
     let view = &shown.view.0;
     let line = |(i, (keys, cells)): (usize, &(Vec<Value>, Vec<Value>))| {
         let is_sum = keys.len() < r.rows.len();
@@ -884,7 +939,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{}}}",
+        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{}}}",
         text(&shown.title),
         report_traits(p, name, shown),
         list(filters_text(p, shown).iter().map(|f| text(f))),
