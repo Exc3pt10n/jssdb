@@ -16,9 +16,11 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: "1.101.0"
   CARGO_TERM_COLOR: always
-  # Nobody debugs here, and on Windows linking every test with it took most of the time.
+  # Nobody debugs here, and it makes building, linking and caching slower.
   # Messages of failed tests name file and line without it too.
   CARGO_PROFILE_DEV_DEBUG: "0"
+  # Rust brings this linker along. It is faster than the one of Visual Studio.
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
   # These tests compare how fast a query stops with its whole running time, which
   # a shared runner can upset. They run in a step of their own that blocks nothing.
   TIMING_TESTS: >-
@@ -61,7 +63,7 @@ jobs:
       # Without AVX2 the engine falls back silently and its AVX2 code goes untested.
       - name: Require AVX2
         run: |
-          cargo run --quiet --locked --bin jssdb -- hardware | tee hardware.txt
+          target/debug/jssdb hardware | tee hardware.txt
           grep -qw avx2 hardware.txt
 
       - name: Install DuckDB
@@ -107,4 +109,4 @@ jobs:
 
       - name: Timing tests (do not block)
         continue-on-error: true
-        run: cargo test --locked -p jssdb-execution -p jssdb-jit --test cancel --no-fail-fast -- --test-threads 1 $TIMING_TESTS
+        run: cargo test --workspace --locked --test cancel --no-fail-fast -- --test-threads 1 $TIMING_TESTS
