@@ -31,3 +31,4 @@ tokio-postgres-rustls = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }

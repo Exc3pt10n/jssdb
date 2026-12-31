@@ -99,6 +99,23 @@ fn is_rate(name: &str) -> bool {
     name.split('_').any(|p| p == "satz" || ENDS.iter().any(|e| p.ends_with(e)))
 }
 
+/// How a `Kennzahl` probably becomes one value for several rows, if not by a sum. `over` is the time.
+fn total_of(name: &str, over: Option<&str>) -> Option<String> {
+    let any = |starts: &[&str], ends: &[&str]| name.split('_').any(|p| starts.iter().any(|s| p.starts_with(s)) || ends.iter().any(|e| p.ends_with(e)));
+    if any(&["bestand", "saldo", "stock", "inventory", "balance"], &["bestand", "saldo", "stand"]) {
+        return over.map(|o| format!("{{letzter: {o}}}"));
+    }
+    if any(&["spitze", "peak", "hoechst"], &["spitze"]) || name.split('_').any(|p| p == "max") {
+        return Some("maximum".into());
+    }
+    (is_rate(name) || any(&["temperatur", "feuchte"], &["temperatur", "feuchte", "auslastung"])).then(|| "durchschnitt".into())
+}
+
+/// Whether a column says in what the numbers beside it are measured.
+fn says_unit(name: &str) -> bool {
+    name.split('_').any(|p| p.ends_with("einheit") || p.ends_with("waehrung") || ["unit", "uom", "currency"].contains(&p))
+}
+
 fn all(values: &[&str], ty: Type, format: &Format) -> bool {
     values.iter().all(|v| value(v, ty, format).is_some())
 }
@@ -585,9 +602,14 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     } else if kind == Kind::Movements {
         table.push_str("kennzahlen: {}\n");
     }
+    let over = date.map(|d| d.name.as_str()).or(traits.iter().find(|t| months(t)).map(|t| t.name.as_str()));
+    let mut folded = Vec::new();
     for m in &measures {
+        let total = total_of(&m.name, over).filter(|_| m.ty.is_number());
+        folded.extend(total.iter().map(|t| (m.name.as_str(), t.clone())));
+        let total = total.map_or(String::new(), |t| format!(", zusammenfassen: {t}"));
         let update = if kind == Kind::State { ", aktualisieren: ueberschreiben" } else { "" };
-        let _ = writeln!(table, "  {}: {{typ: {}{update}}}", m.name, quote(&m.ty.name()));
+        let _ = writeln!(table, "  {}: {{typ: {}{update}{total}}}", m.name, quote(&m.ty.name()));
     }
     let _ = writeln!(table, "aus: {sql_file}");
     s.files.push((format!("tabellen/{name}.yaml"), table));
@@ -618,9 +640,17 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         _ => s.questions.push(
             "Ich finde keinen eindeutigen Schlüssel. Deshalb zählt jede Zeile, auch wenn eine neue Lieferung alte Zeilen wiederholt. Stimmt das?".into()),
     }
+    let others: Vec<_> = folded.iter().filter(|(n, _)| !is_rate(n)).map(|(n, t)| format!("{n} ({t})")).collect();
+    if !others.is_empty() {
+        s.questions.push(format!("Nicht jede Zahl darf man über die Zeit summieren. Deshalb fasse ich so zusammen: {}. Stimmt das?", others.join(", ")));
+    }
     let rates: Vec<_> = measures.iter().filter(|m| is_rate(&m.name)).map(|m| m.name.as_str()).collect();
     if !rates.is_empty() {
-        s.questions.push(format!("Summen über {} ergeben vermutlich keinen Sinn. Im Bericht fehlen sie deshalb. Stimmt das?", rates.join(", ")));
+        s.questions.push(format!("Summen über {} ergeben vermutlich keinen Sinn. Ich nehme den Durchschnitt, und im Bericht fehlen sie. Stimmt das?", rates.join(", ")));
+    }
+    let units: Vec<_> = traits.iter().filter(|t| t.ty == Type::TEXT && says_unit(&t.name)).map(|t| t.name.as_str()).collect();
+    if let [unit] = units[..] && !measures.is_empty() {
+        s.questions.push(format!("'{unit}' nennt vermutlich eine Einheit. Für welche Zahlen gilt sie? Mit 'einheit: {{merkmal: {unit}}}' bei der Kennzahl werden verschiedene Einheiten nicht zusammengezählt"));
     }
     let sums: Vec<&&Column> = measures.iter().filter(|m| !is_rate(&m.name)).collect();
 
@@ -648,7 +678,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
             format!("bericht: {name}_bericht\nsicht: {view}\nzeilen: [{}]\n{column}kennzahlen: {}\n", row.name, list(&shown)),
         ));
         let reserved = ["version", "differenz", "nutzer", "zeit"].contains(&row.name.as_str());
-        if let Some(m) = sums.iter().find(|m| m.ty != Type::FLOAT).filter(|_| !reserved) {
+        if let Some(m) = sums.iter().find(|m| m.ty != Type::FLOAT && !folded.iter().any(|f| f.0 == m.name)).filter(|_| !reserved) {
             let more = month.map(|_| "monat".to_string()).or(turned.clone().filter(|m| *m != row.name)).map_or(String::new(), |m| format!(", {m}"));
             s.files.push((
                 format!("planungen/{name}_planung.yaml"),
@@ -779,6 +809,20 @@ mod tests {
         assert!(is(&["10010", "10020", "10030"], true) && is(&["4711", "4712"].repeat(5), false));
         assert!(!is(&["10010", "10020", "10030"], false) && !is(&["1000", "2500"].repeat(5), false));
         assert!(!is(&["900", "1200", "1500"], true) && !is(&["10", "12", "15"], true) && !is(&["-100", "-200", "-300"], true));
+    }
+
+    #[test]
+    fn stocks_and_peaks_are_recognized() {
+        let of = |name| total_of(name, Some("tag")).unwrap_or_default();
+        assert_eq!([of("lagerbestand"), of("zaehlerstand"), of("bestandswert")], ["{letzter: tag}"; 3]);
+        assert_eq!([of("spitze_kw"), of("temperatur_c"), of("einzelpreis"), of("umsatz"), of("gegenstaende")], ["maximum", "durchschnitt", "durchschnitt", "", ""]);
+        assert_eq!(total_of("bestand", None), None);
+    }
+
+    #[test]
+    fn units_are_recognized() {
+        let found = ["einheit", "mengeneinheit", "waehrung", "unit", "einheitspreis", "unit_price_eur", "community"].map(says_unit);
+        assert_eq!(found, [true, true, true, true, false, true, false]);
     }
 
     #[test]
