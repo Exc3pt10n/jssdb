@@ -71,7 +71,7 @@ impl Request {
 pub struct Response {
     pub status: &'static str,
     pub kind: &'static str,
-    pub body: String,
+    pub body: Vec<u8>,
     /// Name and value of a cookie to keep, or an empty value to forget it.
     pub cookie: Option<(String, String)>,
 }
@@ -149,14 +149,15 @@ pub fn write(mut stream: impl Write, r: &Response, encrypted: bool) -> io::Resul
         let end = if v.is_empty() { "; Max-Age=0" } else { "" };
         format!("Set-Cookie: {n}={v}; Path=/; HttpOnly; SameSite=Strict{secure}{end}\r\n")
     });
+    let kind = if r.kind.starts_with("text/") || r.kind == "application/json" { format!("{}; charset=utf-8", r.kind) } else { r.kind.into() };
     let head = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
          form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n{cookie}\r\n",
-        r.status, r.kind, r.body.len()
+        r.status, kind, r.body.len()
     );
-    stream.write_all(&[head.as_bytes(), r.body.as_bytes()].concat())?;
+    stream.write_all(&[head.as_bytes(), &r.body].concat())?;
     stream.flush()
 }
 

@@ -110,7 +110,7 @@ fn misfits(found: &[Field], wanted: &[Field]) -> Vec<String> {
 }
 
 /// A number with the decimal places of `measure`, rounded half away from zero.
-fn rounded(v: &Value, from: &Field, measure: &Field) -> Option<i64> {
+pub fn rounded(v: &Value, from: &Field, measure: &Field) -> Option<i64> {
     let places = |f: &Field| if let Meaning::Decimal(s) = f.meaning { u32::from(s) } else { 0 };
     let (from, to) = (places(from), places(measure));
     match v {
