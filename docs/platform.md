@@ -81,7 +81,19 @@ Queries are followed column by column. A column in a condition or in a join deci
 
 It only adds lines to files and prints each of them under `Ergänzt:`. If the model would have mistakes afterwards, everything stays as it was, and a question says what to add by hand. That is also so for queries that sum up, because only a person knows how the new column goes along. A delivery in `daten/` is never replaced. `--name` with another name leads to a model of its own.
 
-**Numbers that begin again.** If a file belongs to a series, such as `Ausleihen 2025.csv`, and its key is a running number that starts at 1, the file of the next year may start at 1 as well and would replace the rows of this one. So the year from the name of the file becomes part of the key. In any table of the kind `bestand`, a run warns if at least half of the rows of a delivery meet a key of an earlier one and most of them say something else in more than half of the `felder`.
+### What a change touches
+
+After the rows, `jssdb app vorschau` tells how the model differs from that of the last run, and so does the preview of `jssdb app ausliefern`:
+
+```
+Geändert seit dem letzten Lauf:
+  Tabelle bestellungen: neu gewicht_kg; anders berechnet umsatz
+Davon betroffen, bitte ansehen:
+  Tabelle monatswerte, nur umsatz: umrechnungen/monatswerte.sql:1
+  Bericht nach_region: berichte/nach_region.yaml:6 (über shop)
+```
+
+Columns that are only new touch nothing that is there. A query is compared column by column if just its `SELECT` list changed. If something behind `FROM` changed, all its columns count as others. Loaded data and entered plan values stay: a run refuses a change that would lose deliveries which are only in the database, or entries of a planning. What is taken out of the model stays in the database.
 
 ### What is there twice
 
@@ -184,6 +196,8 @@ Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbo
 **Several files of one kind.** `datei: daten/absatz_*.csv` loads every file whose name fits, each as a delivery, in the order of the names. `*` stands for any text, may occur once and only in the name of the file, and capitals make no difference. A new file only has to be put into the folder. If it comes later than one that sorts behind it, it still counts as the later delivery. A file that was changed after it was loaded is another delivery, as always. `vorschlag` proposes such a pattern for files with a year at the end of the name. If a file only is another delivery of a table that is there, `vorschlag` says so.
 
 What the `*` stands for can be a column: `jahr: {typ: ganzzahl, aus_dateiname: ja}`.
+
+**Numbers that begin again.** If each file counts from 1 and the key is only that number, a later file replaces the rows of the earlier ones. So `vorschlag` puts the year or month from the name of such a file into the key and asks. For models that exist already, a run gives a warning: with several files, if most of the rows of a later file that meet a known key differ from the old ones in more than half of their columns, and with a single source, if that also holds for at least three rows and half of the delivery. Files that correct earlier rows rarely look like that.
 
 **Complete extracts.** Every delivery is added to those before it. If a file has everything each time, a row that is missing in the new one must go, such as a relation that ended or was deleted. `lieferung: vollstaendig` in the file of the table says so: the new file takes the place of what came before, and tables that read it are computed anew. Of several files that fit a pattern only the last one by name counts. An older file that comes back counts again. A file without any usable row is refused, because it would empty the table.
 
@@ -630,6 +644,18 @@ If the description of a file changes, such as its decimal separator, the deliver
 A new column can be added to `rohdaten` later; old deliveries have no value there, unless the file still is the current one. Removing or changing a column is refused while old deliveries exist only in the database.
 
 **The log.** The table `plattform_laeufe` gets a row for every run: `beginn` and `ende` (UTC), `anlass` (`Befehl`, `Seite`, `Zeitplan` or `Neue Zeilen`), `nutzer`, `ergebnis` (`in Ordnung`, `mit Hinweisen` or `Fehler`) and `meldung`. The row of a successful run is stored together with its data. A run that was killed leaves no row.
+
+The table `plattform_schritte` says what each run did to each table: `lauf` (the `beginn` of the run), `tabelle`, `quelle` (file or database), `beginn`, `dauer_ms`, the rows `gelesen`, `neu`, `geaendert`, `entfernt` and `aussortiert`, the `zeilen` afterwards, `ergebnis` and `meldung`. Tables without news get no row. If a run fails, only the table where it failed has one, because nothing else was stored. A table that is read or computed as a whole counts all its rows as `neu` and those before as `entfernt`.
+
+```
+jssdb app laeufe verkauf               the last 20 runs, and how fresh each table is
+jssdb app laeufe verkauf absatz_roh    the same for one table, with the rows that are set aside
+jssdb app ausfuehren verkauf --tabelle absatz_roh    load this one anew, and compute what follows from it
+```
+
+How fresh a table is: when it last changed, how far the column in `neu_ab` reaches, how many rows are set aside, and since when loading it fails. While `starten` runs, it has the database, so the command line cannot read it.
+
+About 10,000 runs and 20,000 rows of `plattform_schritte` are kept. Then the oldest go, except the last whole run and the last good step of each table. `jssdb app protokoll` shows only the runs that are left, too.
 
 ### Schedule
 

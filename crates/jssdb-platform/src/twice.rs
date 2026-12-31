@@ -2,7 +2,7 @@
 //! compute in different ways, lead to reports that contradict each other.
 
 use crate::database::origins;
-use crate::extend::{pieces, recipes};
+use crate::extend::{choose_others, pieces, recipes};
 use crate::meaning::{comparable, similar};
 use crate::model::{How, Kind, Problem, Project, Table};
 use crate::source::fits;
@@ -92,7 +92,7 @@ fn tables(p: &Project, uses: &Uses) -> Vec<Problem> {
         let both: Vec<String> = crate::check::columns(x).into_iter().filter(|c| there.contains(c)).collect();
         // The time is in most tables, and two sources can each have their own turnover.
         let telling = both.iter().any(|c| p.traits.get(c).is_some_and(|t| comparable(t.ty) && t.derived.is_none() && t.allowed.is_none()));
-        let one_source = uses.tables_of(a).iter().any(|t| uses.tables_of(b).contains(t) && p.tables[*t].kind == Kind::Raw);
+        let one_source = !choose_others(&x.sql.1, &y.sql.1) && uses.tables_of(a).iter().any(|t| uses.tables_of(b).contains(t) && p.tables[*t].kind == Kind::Raw);
         if telling || one_source {
             let keys = y.key.iter().map(|k| k.0.as_str()).collect::<Vec<_>>().join(", ");
             let both = if both.is_empty() { String::new() } else { format!(" und haben beide {}", both.join(", ")) };
@@ -136,6 +136,10 @@ fn figures(p: &Project, uses: &Uses) -> Vec<Problem> {
                 out.push(Problem { file: format!("tabellen/{b}.yaml"), line: f.line, message: format!(
                     "'{0}' wird zweimal verschieden berechnet: {differ}. Rechne '{0}' an einer Stelle und lies es von dort, oder gib einem davon einen anderen Namen. \
                      Ist beides gewollt, dann nenne '{a}' in der 'beschreibung' von '{0}' in '{b}'", f.name) });
+            }
+            // One file can have different things in one column, such as units and persons.
+            if choose_others(&x.sql.1, &y.sql.1) {
+                continue;
             }
             let plain = |how: &BTreeMap<String, String>, n: &str| how.get(n).filter(|w| !w.contains([' ', '\'']) && !w.starts_with(|c: char| c.is_ascii_digit())).cloned();
             for (n, line) in y.key.iter().chain(&y.attributes) {

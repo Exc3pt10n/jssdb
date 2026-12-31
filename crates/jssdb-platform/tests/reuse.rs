@@ -24,6 +24,9 @@ impl Folder {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
+    fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.0.join(file)).unwrap()
+    }
     fn change(&self, file: &str, from: &str, to: &str) {
         let text = fs::read_to_string(self.0.join(file)).unwrap();
         assert!(text.contains(from), "{file} lacks {from}:\n{text}");
@@ -176,9 +179,6 @@ impl Folder {
         fs::write(folder.join(name), text).unwrap();
         folder.join(name).display().to_string()
     }
-    fn read(&self, file: &str) -> String {
-        fs::read_to_string(self.0.join(file)).unwrap()
-    }
     /// All files of the model.
     fn model(&self) -> Vec<(String, String)> {
         let mut all = Vec::new();
@@ -282,32 +282,100 @@ fn a_model_that_would_break_stays_as_it_is() {
     }
 }
 
-fn loans(year: i32) -> String {
-    let who = if year == 2025 { ["K1", "K2", "K1", "K3"] } else { ["K2", "K1", "K3", "K1"] };
-    let lines: Vec<String> = who.iter().enumerate().map(|(i, k)| format!("{},{k},{year}-0{}-05,3\n", i + 1, i + 1)).collect();
-    format!("Nummer,kunde,datum,tage\n{}", lines.concat())
+fn repairs(first: i64, year: i32, who: &[&str]) -> String {
+    let line = |(i, k): (usize, &&str)| format!("{};{k};0{}.03.{year};{},50\n", first + i as i64, i % 9 + 1, 10 * (i + 1) + year as usize % 7);
+    format!("Auftragsnummer;Werkstatt;Datum;Kosten\n{}", who.iter().enumerate().map(line).collect::<String>())
 }
 
 #[test]
 fn numbers_that_begin_again_replace_nothing() {
     let f = Folder::new(SHOP);
-    let said = f.suggest("Ausleihen 2025.csv", &loans(2025));
-    has(&said, &["Die Nummern in 'nummer' beginnen bei 1", "eindeutig durch: dateijahr, nummer", "Sicht 'shop' zeigen? Gemeinsam ist: kunde"]);
+    let suggest = |name: &str, text: &str| {
+        f.write(&format!("daten/{name}"), text);
+        f.ok(&["vorschlag", f.0.join("daten").join(name).to_str().unwrap()])
+    };
+    let said = suggest("Reparaturen 2030.csv", &repairs(1, 2030, &["Ost", "West", "Ost", "Mitte", "West"]));
+    assert!(said.contains("Die Nummern in 'auftragsnummer' beginnen bei 1") && said.contains("eindeutig durch: dateijahr, auftragsnummer"), "{said}");
     f.ok(&["ausfuehren"]);
-    f.write("daten/ausleihen_2026.csv", &loans(2026));
+    f.write("daten/Reparaturen 2031.csv", &repairs(1, 2031, &["West", "Mitte"]));
     let run = f.ok(&["ausfuehren"]);
-    has(&run, &["ausleihen: 8 Zeilen (vorher 4), 4 Zeilen neu, 0 geändert"]);
-    assert!(!run.contains("Beginnen die Nummern"), "{run}");
+    assert!(run.contains("reparaturen: 7 Zeilen (vorher 5), 2 Zeilen neu, 0 geändert") && !run.contains("Beginnen die Nummern"), "{run}");
 
-    // Without the year, a run tells what happens. With corrections it does not.
-    f.change("tabellen/ausleihen_roh.yaml", "  dateijahr: {typ: ganzzahl, aus_dateiname: ja}\n", "");
-    f.change("tabellen/ausleihen.yaml", "dateijahr, ", "");
-    f.change("umrechnungen/ausleihen.sql", "  \"dateijahr\",\n", "");
-    has(&f.ok(&["ausfuehren"]), &["4 von 4 Zeilen einer Lieferung ersetzen ältere mit demselben Schlüssel (nummer)"]);
-    f.write("daten/ausleihen_2027.csv", &loans(2026).replace("K1", "K9"));
+    // A model without the year tells what happens, at once and with a file that comes later.
+    f.change("tabellen/reparaturen_roh.yaml", "  dateijahr: {typ: ganzzahl, aus_dateiname: ja}\n", "");
+    f.change("tabellen/reparaturen.yaml", "dateijahr, ", "");
+    f.change("umrechnungen/reparaturen.sql", "  \"dateijahr\",\n", "");
     let run = f.ok(&["ausfuehren"]);
-    has(&run, &["0 Zeilen neu, 4 geändert"]);
-    assert!(!run.contains("Beginnen die Nummern"), "{run}");
+    assert!(run.contains("2 Zeilen späterer Lieferungen haben ältere mit demselben Schlüssel (auftragsnummer) ersetzt"), "{run}");
+    f.write("daten/Reparaturen 2032.csv", &repairs(1, 2032, &["Nord", "Ost", "West", "Nord", "Mitte", "Ost", "Ost", "West", "Ost", "Ost", "West", "Ost"]));
+    let run = f.ok(&["ausfuehren"]);
+    assert!(run.contains("5 Zeilen späterer Lieferungen haben"), "{run}");
+    // One more file that corrects a row and brings new ones is as usual.
+    let old = repairs(1, 2032, &["Nord", "Ost", "West", "Nord", "Mitte", "Ost", "Ost", "West", "Ost", "Ost", "West", "Süd", "Ost"]);
+    f.write("daten/Reparaturen 2033.csv", &old);
+    let run = f.ok(&["ausfuehren"]);
+    assert!(run.contains("1 Zeilen neu, 12 geändert") && !run.contains("Beginnen die Nummern"), "{run}");
+
+    // Months, a text before the number, and numbers that go on.
+    let said = suggest("Pannen_2030-04.csv", "Fall;Ort;Tag\nP-001;Ulm;01.04.2030\nP-002;Kiel;02.04.2030\nP-003;Ulm;02.04.2030\n");
+    assert!(said.contains("eindeutig durch: dateizeitraum, fall"), "{said}");
+    // A list of things may be the same ones in each file.
+    let said = suggest("Teile 2030.csv", "Teile-Nr;Bezeichnung\n1;Rahmen\n2;Sattel\n3;Klingel\n");
+    assert!(said.contains("Meint die nächste Datei mit denselben Nummern dasselbe?") && f.read("merkmale/teile_nr.yaml").contains("stammdaten: teile"), "{said}");
+    let said = suggest("Kontrollen 2030.csv", &repairs(5001, 2030, &["Ost", "West", "Ost"]).replace("Auftragsnummer", "Kontrolle"));
+    assert!(!said.contains("beginnen bei 1"), "{said}");
+    f.ok(&["pruefen"]);
+    f.ok(&["ausfuehren"]);
+}
+
+#[test]
+fn a_preview_tells_what_a_change_touches() {
+    let f = Folder::new(SHOP);
+    assert!(!f.ok(&["vorschau"]).contains("Geändert seit"), "nothing to compare with");
+    f.ok(&["ausfuehren"]);
+    assert!(!f.ok(&["vorschau"]).contains("Geändert seit"));
+    let after = |f: &Folder| f.ok(&["vorschau"]).split_once("\nGeändert seit dem letzten Lauf:\n").expect("a change").1.to_string();
+
+    // Only one column is computed in another way.
+    f.change("umrechnungen/bestellungen.sql", "betrag AS umsatz", "betrag * 2 AS umsatz");
+    assert_eq!(after(&f), "  \
+Tabelle bestellungen: anders berechnet umsatz
+Davon betroffen, bitte ansehen:
+  Tabelle monatswerte, nur umsatz: umrechnungen/monatswerte.sql:1
+  Sicht monate, nur umsatz: sichten/monate.yaml:2 (über monatswerte)
+  Sicht shop, nur umsatz: sichten/shop.yaml:2
+  Bericht nach_region: berichte/nach_region.yaml:6 (über shop)
+  Bericht verlauf: berichte/verlauf.yaml:4 (über monate)
+  Übersicht start: uebersichten/start.yaml:4 (über nach_region)
+  Planung umsatzplan: planungen/umsatzplan.yaml:4 (über shop)
+  Rolle vertrieb: rollen/vertrieb.yaml:2 (über nach_region)
+
+Das ist nur eine Vorschau, es wurde nichts geändert.
+");
+    // Other rows change everything, and spaces nothing.
+    f.change("umrechnungen/bestellungen.sql", "WHERE status <> 'storniert'", "");
+    assert!(after(&f).starts_with("  Tabelle bestellungen: andere Zeilen\n"));
+    f.write("umrechnungen/bestellungen.sql", "select bestellung, kunde,\nEXTRACT(YEAR FROM datum) * 100 + EXTRACT(MONTH FROM datum) AS monat, betrag umsatz, preis FROM bestellungen_roh WHERE status <> 'storniert' -- so\n");
+    let text = f.ok(&["vorschau"]);
+    assert!(!text.contains("andere Zeilen"), "{text}");
+
+    // What extends the model touches nothing that was there.
+    let f = Folder::new(SHOP);
+    f.ok(&["ausfuehren"]);
+    f.suggest("bestellungen.csv", MORE);
+    f.write("daten/bestellungen.csv", MORE);
+    f.suggest("branchen.csv", "kunde,branche\nK1,Handel\nK2,Bau\nK4,Handel\n");
+    let text = after(&f);
+    has(&text, &["Tabelle bestellungen: neu liefertermin, gewicht_kg\n", "Tabelle kunden: neu branche\n", "Davon ist nichts betroffen, was es schon gab."]);
+    f.ok(&["ausfuehren"]);
+    assert!(!f.ok(&["vorschau"]).contains("Geändert seit"));
+
+    // Removed parts.
+    fs::remove_file(f.0.join("planungen/umsatzplan.yaml")).unwrap();
+    f.change("sichten/monate.yaml", "[monatswerte]", "[monatswerte, bestellungen]");
+    let text = after(&f);
+    has(&text, &["Planung umsatzplan: entfernt. Was dort eingegeben wurde, bleibt gespeichert", "Sicht monate: neu bei 'vereint' bestellungen", "Bericht verlauf: "]);
+    assert!(!text.contains("Bericht nach_region"), "{text}");
 }
 
 #[test]
@@ -352,6 +420,9 @@ fn what_is_there_twice_is_pointed_out() {
     f.write("umrechnungen/summen.sql", &sums("betrag").replace("SELECT kunde", "SELECT kunde AS kunden_nr"));
     f.change("tabellen/summen.yaml", "[kunde]", "[kunden_nr]");
     only(&f, &["die Spalte 'kunde' aus 'bestellungen_roh' heißt hier 'kunden_nr' und in 'bestellungen' 'kunde'"]);
+    // Rows that the other table leaves out can be about something else.
+    f.write("umrechnungen/summen.sql", &sums("betrag").replace("SELECT kunde", "SELECT kunde AS kunden_nr").replace("GROUP", "WHERE status = 'storniert' GROUP"));
+    only(&f, &["klingen nach demselben Merkmal"]);
     fs::remove_file(f.0.join("tabellen/summen.yaml")).unwrap();
     fs::remove_file(f.0.join("umrechnungen/summen.sql")).unwrap();
     only(&f, &["'kunden_nr' und 'kunde' klingen nach demselben Merkmal"]);
@@ -362,4 +433,12 @@ fn what_is_there_twice_is_pointed_out() {
     assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
     f.change("berichte/zwei.yaml", "100*", "");
     only(&f, &["In berichte/zwei.yaml, Zeile 6: 'anteil' rechnet hier anders als im Bericht 'nach_region'"]);
+}
+
+#[test]
+fn new_figures_can_join_a_view_that_is_there() {
+    let f = Folder::new(SHOP);
+    let said = f.suggest("rueckgaben.csv", "Vorgang;kunde;Gewicht\nR7;K1;1,5\nR9;K3;2,5\n");
+    has(&said, &["neben denen aus der Sicht 'shop' zeigen? Gemeinsam ist: kunde. Dann ergänze in sichten/shop.yaml bei 'vereint' die Tabelle 'rueckgaben'"]);
+    has(&f.suggest("kreditrahmen.csv", "kunde;Betrag\nK1;100,50\nK2;20,50\nK3;70,00\n"), &["Beschreiben ihre Zahlen 'kunde' selbst"]);
 }

@@ -1,11 +1,17 @@
 use crate::lexer::{Tok, Token};
 use crate::{Res, semantic, syntax, too_large, unsupported};
-use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, MAX_DEPTH, MAX_REGEXES, TextFn, WindowFunc};
-use crate::types::{Type, Unit};
+use jssdb_jqir::{AggFunc, ArithOp, CmpOp, DatePart, MAX_DEPTH, MAX_PAD, MAX_REGEXES, TextFn, WindowFunc};
+use crate::types::{Step, Type, Unit};
 use jssdb_types::{DataType, Meaning, Value};
 use crate::params::{Inferred, Params};
 use crate::Environment;
 use std::rc::Rc;
+
+
+
+/// For everything that people try instead.
+pub const BETWEEN_TIMES: &str = "for the time between two points in time write EXTRACT(EPOCH FROM later - earlier), which gives seconds, \
+                                 or DATE_DIFF('hour', earlier, later), which counts how many hours have begun in between";
 
 /// Words that cannot be used as identifiers without quotes.
 const RESERVED: [&str; 34] = [
@@ -159,6 +165,10 @@ pub enum Kind {
     Extract(Unit, Box<Ast>),
     DatePart(DatePart, Box<Ast>),
     Trunc(Unit, Box<Ast>),
+    /// How many units begin after the first and up to the second.
+    DateDiff(Step, Box<[Ast; 2]>),
+    /// Seconds since 1970, or between two points in time if it is their difference.
+    Epoch(Box<Ast>),
     /// `None` is COUNT(*).
     Aggregate(Func, Option<Box<Ast>>),
     Window(Box<Window>),
@@ -188,13 +198,13 @@ impl Kind {
     pub fn children(&self) -> Vec<&Ast> {
         match self {
             Kind::Column { .. } | Kind::Literal(_) | Kind::Param(..) | Kind::Aggregate(_, None) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
-            Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::TryCast(a, _) | Kind::Stored(a, _) | Kind::Text(_, a)
+            Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::TryCast(a, _) | Kind::Stored(a, _) | Kind::Epoch(a) | Kind::Text(_, a)
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::Aggregate(_, Some(a)) | Kind::InSelect(a, _) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
             Kind::And(v) | Kind::Or(v) | Kind::Coalesce(v) | Kind::Concat(v, _) => v.iter().collect(),
             Kind::Between(v) => v.iter().collect(),
-            Kind::NullIf(v) => v.iter().collect(),
+            Kind::NullIf(v) | Kind::DateDiff(_, v) => v.iter().collect(),
             Kind::Case(x, whens, other) => {
                 let whens = whens.iter().flat_map(|(a, b)| [a, b]);
                 x.iter().chain(other).map(|a| &**a).chain(whens).collect()
@@ -1521,7 +1531,7 @@ impl Parser<'_> {
             self.need_sym("(")?;
             let a = self.expr()?;
             self.need_word("AS")?;
-            let ty = self.data_type()?;
+            let ty = self.cast_type(&a)?;
             self.need_sym(")")?;
             return self.node(pos, Kind::TryCast(a.into(), ty));
         }
@@ -1704,10 +1714,69 @@ impl Parser<'_> {
             if let Some(p) = part {
                 return self.node(pos, Kind::DatePart(p, x.into()));
             }
+            if unit.eq_ignore_ascii_case("epoch") {
+                return self.node(pos, Kind::Epoch(x.into()));
+            }
             return match Unit::parse(&unit) {
                 Some(u) => self.node(pos, Kind::Extract(u, x.into())),
                 _ => unsupported(at, format!("EXTRACT of '{}'", clip(&unit))),
             };
+        }
+        if lower == "epoch" {
+            let x = self.expr()?;
+            self.need_sym(")")?;
+            return self.node(pos, Kind::Epoch(x.into()));
+        }
+        if let "date_diff" | "datediff" = lower.as_str() {
+            let at = self.pos();
+            // Some systems write the unit without quotes.
+            let unit = match self.tok().clone() {
+                Tok::Word(w) if Step::parse(&w).is_some() && self.tokens.get(self.at + 1).is_some_and(|t| t.tok == Tok::Sym(",")) => {
+                    self.at += 1;
+                    w
+                }
+                _ => match self.expr()?.kind {
+                    Kind::Literal(Value::Utf8(s)) => s,
+                    _ => return unsupported(at, format!("{} without a unit; write DATE_DIFF('day', beginning, end)", clip(name))),
+                },
+            };
+            let Some(step) = Step::parse(&unit) else {
+                return unsupported(at, format!("DATE_DIFF in '{}'; there are second, minute, hour, day, week, month, quarter and year", clip(&unit)));
+            };
+            self.need_sym(",")?;
+            let from = self.expr()?;
+            self.need_sym(",")?;
+            let to = self.expr()?;
+            self.need_sym(")")?;
+            return self.node(pos, Kind::DateDiff(step, [from, to].into()));
+        }
+        if let "lpad" | "rpad" = lower.as_str() {
+            let arg = self.expr()?;
+            self.need_sym(",")?;
+            let at = self.pos();
+            if !matches!(self.tok(), Tok::Number(_)) {
+                return unsupported(at, format!("{} to a length that is no non-negative integer literal", clip(name)));
+            }
+            let to = self.count(name)?;
+            if to > MAX_PAD {
+                return unsupported(at, format!("{} to more than {MAX_PAD} characters", clip(name)));
+            }
+            let with = match self.sym(",") {
+                false => " ".to_string(),
+                true => match self.expr()?.kind {
+                    Kind::Literal(Value::Utf8(s)) if !s.is_empty() => s,
+                    _ => return unsupported(at, format!("{} with anything but a string literal that is not empty", clip(name))),
+                },
+            };
+            self.need_sym(")")?;
+            // Mostly numbers get zeros in front.
+            let text = self.node(pos, Kind::Cast(arg.into(), Type::Utf8))?;
+            return self.node(pos, Kind::Text(TextFn::Pad { left: lower == "lpad", to, with: with.into() }, text.into()));
+        }
+        if let "julianday" | "timestampdiff" | "age" | "date_sub" | "datesub" | "to_seconds" | "time_to_sec" | "seconds_between" | "hours_between" | "days_between" | "unix_timestamp" =
+            lower.as_str()
+        {
+            return unsupported(pos, format!("function '{name}'; {BETWEEN_TIMES}"));
         }
         if lower == "date_trunc" {
             let at = self.pos();
@@ -1853,7 +1922,7 @@ impl Parser<'_> {
     }
 
     /// The type after `CAST(a AS` or `a::`. Drivers write smaller integers behind their parameters. For single values
-    /// these are accepted, because their range can be checked here. The result has 64 bits like all integers.
+    /// the range is checked here. `INTEGER` is accepted for all others too. The result has 64 bits like all integers.
     fn cast_type(&mut self, a: &Ast) -> Res<Type> {
         let pos = self.pos();
         let Tok::Word(name) = self.tok() else { return self.data_type() };
@@ -1871,6 +1940,8 @@ impl Parser<'_> {
             Kind::Param(..) | Kind::Literal(Value::Null) => {}
             Kind::Literal(Value::Int64(v)) if range.contains(v) => {}
             Kind::Literal(Value::Int64(v)) => return semantic(pos, format!("{v} is out of range for {name}")),
+            // The same as BIGINT for all other values.
+            _ if name.starts_with("INT") && name != "INT2" => {}
             _ => return self.data_type(),
         }
         self.at += 1;

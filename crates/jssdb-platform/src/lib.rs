@@ -40,6 +40,7 @@ mod relations;
 mod sap;
 mod ship;
 mod source;
+mod steps;
 mod suggest;
 mod tls;
 mod total;
@@ -62,6 +63,7 @@ pub use model::{Computed, Field, Function, Hierarchy, Input, Item, Journal, Kind
 pub use planning::{Actual, Cell, CellUnit, Done, Entry, Mask, NodeLine, Place, Refused, actual, copy_actual, discard, draft, enter, mask, publish, spread, take_back};
 pub use review::{Reviewer, Said, Step, comment, comments_in, history, refusal, take};
 pub use report::{Choice, Pivot, chosen, report, run as run_report, values};
+pub use steps::Progress;
 pub use suggest::{Suggestion, suggest};
 pub use tls::Tls;
 pub use locks::{Locks, lock};

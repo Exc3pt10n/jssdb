@@ -90,7 +90,9 @@ fn merkmal(a: &Trait, b: &Trait) -> Vec<&'static str> {
 /// What is different and what that touches, for people. Empty if it is nothing that others are built on.
 pub fn report((old, old_files): (&Project, &Files), (new, new_files): (&Project, &Files)) -> String {
     let (mut said, mut gone, mut changed) = (String::new(), Vec::new(), Vec::new());
-    let mut line = |what: What, name: &str, text: &str| drop(writeln!(said, "  {} {name}: {text}", what.name()));
+    let mut line = |what: What, name: &str, text: &str| {
+        let _ = writeln!(said, "  {} {name}: {text}", what.name());
+    };
     for (name, a) in &old.traits {
         let part = Part::new(What::Trait, name);
         let Some(b) = new.traits.get(name) else {

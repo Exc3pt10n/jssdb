@@ -123,6 +123,16 @@ pub fn rest(sql: &str) -> Vec<String> {
     words(sql).into_iter().skip_while(|(w, d)| *d != 0 || w != "from").map(|w| w.0).filter(|w| w != ";").collect()
 }
 
+/// Whether both queries leave out rows, and not the same ones. Then they are about different things.
+pub fn choose_others(a: &str, b: &str) -> bool {
+    let only = |sql: &str| {
+        let all = words(sql).into_iter().skip_while(|(w, d)| *d != 0 || w != "where");
+        all.take_while(|(w, d)| *d != 0 || !["group", "order", "limit", "having"].contains(&w.as_str())).map(|w| w.0).filter(|w| w != ";").collect::<Vec<_>>()
+    };
+    let (a, b) = (only(a), only(b));
+    !a.is_empty() && !b.is_empty() && a != b
+}
+
 /// Whether [`join`] made the second query from the first. Then its columns stay as they were.
 pub fn joins_to(old: &str, new: &str) -> bool {
     let all = |s: &str| words(s).into_iter().map(|w| w.0).filter(|w| w != ";").collect::<Vec<_>>();

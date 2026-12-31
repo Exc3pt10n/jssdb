@@ -1,7 +1,7 @@
 //! `jssdb app`: what a person or an assistant does with a project.
 
 use crate::backup::{DATABASE, back_up, copy};
-use crate::build::{Change, Load, MAX_LOG, compute};
+use crate::build::{Change, ERRORS, Load, MAX_LOG, compute};
 use crate::check::{check, hints};
 use crate::model::{Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
@@ -10,9 +10,10 @@ use crate::report::as_text;
 use jssdb_types::time::parse_date;
 use crate::tls::Tls;
 use crate::users::{User, Users, guarded, hash, new_password, refuse_foreign, user_name};
-use crate::runs::{Run, now, show_time, user};
+use crate::runs::{Run, now, past, show_time, user};
 use crate::ship;
 use crate::source::fits;
+use crate::steps::{Progress, fresh, show_millis, steps};
 use crate::protocol::{self, model_files};
 use crate::odbc::{advice, parts};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
@@ -52,7 +53,11 @@ jssdb app - Anwendungen aus Textdateien
                                                   absatz.menge abhängt, bevor jemand sie ändert
   jssdb app vorschau   PROJEKT                    zeigen, was 'ausfuehren' ändern würde
   jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen;
-                                                  bei beiden: --neu rechnet alles aus allen Lieferungen
+                                                  bei beiden: --neu rechnet alles aus allen Lieferungen,
+                                                  --tabelle NAME nur diese und was auf ihr aufbaut
+  jssdb app laeufe     PROJEKT [TABELLE]          zeigen, was die letzten Läufe geladen haben, wie lange
+                                                  es dauerte und wie frisch die Daten sind; mit TABELLE
+                                                  nur zu dieser, auch ihre aussortierten Zeilen
   jssdb app bericht    PROJEKT NAME               einen Bericht zeigen, mit --stichtag 2027-01-31 für diesen Tag
   jssdb app starten    PROJEKT [--port N]         Berichte und Planung im Browser, nur auf diesem
                                                   Rechner, bis Strg+C (sonst Port 4080)
@@ -102,7 +107,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut sheet, mut source) = (None, None);
     let mut port = None;
     let (mut anew, mut renew, mut delete, mut open_line) = (false, false, false, false);
-    let mut on_day: Option<String> = None;
+    let (mut on_day, mut table): (Option<String>, Option<String>) = (None, None);
     let (mut into, mut login, mut authority, mut agreed) = (None, None, None, None);
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
     let mut it = args.iter();
@@ -113,6 +118,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             "--blatt" => &mut sheet,
             "--quelle" => &mut source,
             "--port" => &mut port,
+            "--tabelle" => &mut table,
             "--rollen" => &mut roles,
             "--nutzer" => &mut login,
             "--ca" => &mut authority,
@@ -155,9 +161,14 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if open_line && !connects {
         return Err("--unverschluesselt gehört nur zu 'quelle PROJEKT NAME ADRESSE'".into());
     }
-    let load = if anew { Load::Anew } else { Load::All };
-    if anew && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
-        return Err("--neu gehört nur zu 'vorschau' und 'ausfuehren'".into());
+    let load = match &table {
+        Some(_) if anew => return Err("--neu rechnet schon alles, --tabelle nur eine. Nimm eines von beiden".into()),
+        Some(t) => Load::Table(t),
+        None if anew => Load::Anew,
+        None => Load::All,
+    };
+    if load != Load::All && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
+        return Err("--neu und --tabelle gehören nur zu 'vorschau' und 'ausfuehren'".into());
     }
     if [&port, &address, &certificate, &key, &into].iter().any(|o| o.is_some()) && positional.first() != Some(&"starten") {
         return Err("--port, --adresse, --zertifikat, --schluessel und --sicherungen gehören nur zu 'starten'".into());
@@ -268,7 +279,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let dir = database(project);
             // Opening a database would create it.
             let db = if dir.is_dir() { open(&dir)?.database().clone() } else { Database::default() };
-            show(&compute(&p, &db, load)?, out)?;
+            show(&compute(&p, &db, load, &Progress::default())?, out)?;
             if let Some(text) = since_last_run(&p).filter(|t| !t.is_empty()) {
                 say(out, &format!("\n{text}"))?;
             }
@@ -279,7 +290,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let p = checked(project)?;
             let mut s = open(&database(project))?;
             let user = user();
-            let run = Run { begin: now(), reason: "Befehl", user: &user };
+            let run = Run { begin: now(), reason: "Befehl", user: &user, progress: &Progress::default() };
             run.alone(&p, &mut s, load, &mut |changes| {
                 // Whoever closed the output still wants the run.
                 let _ = show(changes, out);
@@ -298,6 +309,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let day = on_day.as_deref().map(|d| parse_date(d).ok_or_else(|| format!("'{d}' ist kein Tag wie 2027-01-31"))).transpose()?;
             say(out, as_text(&p, name, day, &Reach::All, open(&dir)?.database())?.trim_end())
         }
+        ["laeufe", project] => show_runs(&checked(project)?, open(&existing(&database(project))?)?.database(), None, out),
+        ["laeufe", project, name] => show_runs(&checked(project)?, open(&existing(&database(project))?)?.database(), Some(name), out),
         ["protokoll", project] => {
             let dir = database(project);
             // While the platform runs, it has the database.
@@ -430,6 +443,68 @@ pub fn show(changes: &[Change], out: &mut dyn Write) -> Done {
         for w in &c.warnings {
             say(out, &format!("  Achtung: {w}"))?;
         }
+    }
+    Ok(())
+}
+
+/// How many runs and set-aside rows are shown.
+const SHOWN: usize = 20;
+
+/// The last runs with what they did to each table, or to one, and how fresh the tables are.
+fn show_runs(p: &Project, db: &Database, only: Option<&str>, out: &mut dyn Write) -> Done {
+    crate::build::load_own(db)?;
+    if let Some(n) = only.filter(|n| !p.tables.contains_key(*n)) {
+        return Err(format!("die Tabelle '{n}' gibt es im Modell nicht"));
+    }
+    let steps: Vec<_> = steps(db).into_iter().filter(|s| only.is_none_or(|n| n == s.table)).collect();
+    let runs: Vec<_> = past(db).filter(|r| only.is_none() || steps.iter().any(|s| s.run == r.begin)).take(SHOWN).collect();
+    say(out, "Läufe, der letzte zuerst:")?;
+    if runs.is_empty() {
+        say(out, "  noch keiner")?;
+    }
+    let indented = |text: &str, by: usize| text.replace('\n', &format!("\n{}", " ".repeat(by)));
+    for r in &runs {
+        // Runs for new rows share a line, so its length is no duration.
+        let took = if r.reason == crate::runs::QUICK { format!("bis {}", show_time(r.end)) } else { show_millis((r.end - r.begin) / 1000) };
+        say(out, &format!("  {}  {} ({}): {}, {took}", show_time(r.begin), r.reason, r.user, r.result))?;
+        let own: Vec<_> = steps.iter().filter(|s| s.run == r.begin).collect();
+        for s in &own {
+            let from = if s.work.from.is_empty() { String::new() } else { format!(" aus {}", s.work.from) };
+            say(out, &format!("    {}{from}: {}, {}", s.table, s.counts(), show_millis(s.work.millis)))?;
+            say(out, &format!("      {}", indented(&s.message, 6)))?;
+        }
+        // The step says it already.
+        if own.is_empty() && !r.message.is_empty() {
+            say(out, &format!("    {}", indented(&r.message, 4)))?;
+        }
+    }
+    say(out, "Stand der Tabellen:")?;
+    for f in fresh(p, db)?.iter().filter(|f| only.is_none_or(|n| n == f.table)) {
+        let from = if f.from.is_empty() { String::new() } else { format!(" aus {}", f.from) };
+        let mut line = format!("  {}{from}: {} Zeilen", f.table, f.rows);
+        if let Some(s) = &f.changed {
+            line += &format!(", zuletzt geändert {}", show_time(s.end()));
+        }
+        if let Some((column, value)) = &f.reached {
+            line += &format!(", {column} bis {value}");
+        }
+        if f.aside > 0 {
+            line += &format!(", {} aussortiert", f.aside);
+        }
+        if let Some(s) = &f.failed {
+            line += &format!(", Fehler seit {}: {}", show_time(s.work.begin), indented(&s.message, 4));
+        }
+        say(out, &line)?;
+    }
+    let Some(name) = only else { return Ok(()) };
+    let Some(errors) = db.table(ERRORS) else { return Ok(()) };
+    let rows: Vec<Vec<jssdb_types::Value>> = (0..errors.rows()).map(|r| errors.columns().iter().map(|c| c.get(r)).collect()).collect();
+    let rows: Vec<_> = rows.into_iter().filter(|r| matches!(&r[0], jssdb_types::Value::Utf8(n) if n == name)).collect();
+    if !rows.is_empty() {
+        say(out, &format!("Aussortiert, {} von {}:", rows.len().min(SHOWN), rows.len()))?;
+    }
+    for r in rows.iter().take(SHOWN) {
+        say(out, &format!("  Lieferung {}, Zeile {}, {}: '{}': {}", r[1], r[2], r[3], r[4], r[5]))?;
     }
     Ok(())
 }

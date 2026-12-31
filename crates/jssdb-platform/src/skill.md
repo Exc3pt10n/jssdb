@@ -5,16 +5,14 @@ description: Datenmodell, Berichte und Dashboards dieses JSSDB-Projekts anlegen 
 <!-- Geschrieben von "jssdb app anleitung". Dieser Befehl ersetzt die Datei, eigene Regeln gehören nach .aica/regeln.md oder AGENTS.md. -->
 # Ein JSSDB-Projekt bearbeiten
 
-Ein Projekt ist ein Ordner mit Textdateien. JSSDB prüft sie, lädt damit Daten und zeigt Berichte und Planungen.
-
-**Geht es um Planung, Planwerte, Szenarien, Rechenfunktionen, Rollen, Nutzer oder einen Server, dann lade zuerst auch die Anleitung `jssdb-planung`** (`.agents/skills/jssdb-planung/SKILL.md`). Hier steht dazu nichts.
+**Geht es um Planung, Planwerte, Szenarien, Rechenfunktionen, Rollen, Nutzer oder einen Server, dann lade zuerst auch die Anleitung `jssdb-planung`** (`.agents/skills/jssdb-planung/SKILL.md`).
 
 ## So gehst du vor
 
 1. Such zuerst, was es schon gibt: `jssdb app suche . Umsatz Region Monat` mit den Wörtern des Wunsches (alles zeigt `jssdb app katalog .`). Erweitere das Vorhandene nach den Schritten, die sie nennt, statt daneben Neues zu bauen. Bevor du etwas änderst oder löschst, zeigt `jssdb app verwendung . NAME`, was davon abhängt.
-2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Bei SAP-Dateien wie HRP1001 und PA0002 im selben Ordner genügt ein Aufruf für alle. Das legt ein passendes Modell an, auch mit Gültigkeit, Hierarchien und Ketten von Beziehungen. Passt die Datei zu dem, was es gibt, erweitert es das. Stell dem Nutzer die Fragen, die der Befehl ausgibt, und rate die Antworten nicht. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
-3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Die Meldungen nennen Datei und Zeile. Behebe alle. Ein `Hinweis` ist kein Fehler, macht das Ergebnis aber lesbarer.
-4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde. Zeig es dem Nutzer.
+2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Bei SAP-Dateien wie HRP1001 und PA0002 im selben Ordner genügt ein Aufruf für alle. Das legt ein passendes Modell an, auch mit Gültigkeit, Hierarchien und Ketten von Beziehungen. Passt die Datei zu dem, was es gibt, erweitert es das. Stell dem Nutzer die Fragen des Befehls, statt zu raten. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
+3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Behebe alle Meldungen. Ein `Hinweis` ist kein Fehler, macht das Ergebnis aber lesbarer.
+4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde und welche Berichte das trifft. Zeig es dem Nutzer.
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
 6. `jssdb app bericht . NAME` zeigt einen Bericht. Vergleiche eine Summe mit der Quelle.
 
@@ -202,7 +200,9 @@ FROM absatz_roh GROUP BY 1, 2
 SELECT produkt, produktname, produktgruppe FROM produkte_roh
 ```
 
-`COALESCE(x, 0)` ersetzt leere Werte, `a || '-' || b` verbindet Texte, Zahlen und Daten zu einem Text.
+`COALESCE(x, 0)` ersetzt leere Werte, `a || '-' || b` verbindet Texte, Zahlen und Daten zu einem Text, `LPAD(nr, 4, '0')` füllt auf.
+
+Dauer zwischen zwei Zeitpunkten: `EXTRACT(EPOCH FROM ende - beginn) / 3600` in Stunden. `DATE_DIFF('day', beginn, ende)` zählt Kalendertage.
 
 Gib Zahlen und Daten schon in den Rohdaten den richtigen Typ. Geht das nicht, macht `CAST(x AS BIGINT)`, `DECIMAL(18, 2)` oder `DATE` sie aus Text, `TRY_CAST` lässt Unlesbares leer. Monate wie `01.2027` sind dort `typ: datum` mit `datumsformat: MM.JJJJ`, `EXTRACT` wie oben macht daraus 202701.
 

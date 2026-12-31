@@ -603,6 +603,20 @@ pub fn series(stem: &str) -> Option<(&str, &str)> {
     (at > 0).then(|| stem.split_at(at))
 }
 
+/// Whether values are numbers that begin at 0 or 1, all with the same text before them, as `RE-0001`.
+fn running<'a>(values: impl Iterator<Item = &'a str>) -> bool {
+    let (mut before, mut first) = (None, i64::MAX);
+    for v in values {
+        let (text, number) = v.split_at(v.trim_end_matches(|c: char| c.is_ascii_digit()).len());
+        let Ok(n) = number.parse::<i64>() else { return false };
+        if *before.get_or_insert(text) != text {
+            return false;
+        }
+        first = first.min(n);
+    }
+    first <= 1
+}
+
 /// The month that a heading names, with a year if there is one.
 fn month_of(heading: &str) -> Option<(u32, Option<u32>)> {
     const NAMES: [&[&str]; 12] = [
@@ -803,8 +817,25 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     let month_free = p.traits.get("monat").is_none_or(|t| t.ty == Type::INTEGER) && !is_measure(p, "monat");
     let month = date.filter(|_| gilt.is_none() && month_free && !measures.is_empty() && !columns.iter().any(|c| c.name == "monat" || c.raw == "monat"));
 
+    // Running numbers may begin again in the next file, and would replace rows of this one.
+    let restarts = found.star.filter(|_| {
+        let plain = kind == Kind::State && gilt.is_none() && found.turned.is_none() && !key.is_empty() && !key[0].month;
+        plain && columns.iter().position(|c| c.name == key[0].name).is_some_and(|i| running(found.records[1..].iter().map(|r| r.values[i].trim())))
+    }).map(|ty| {
+        let used = |n: &str| columns.iter().any(|c| c.name == n || c.raw == n) || p.traits.get(n).is_some_and(|t| t.ty != ty) || is_measure(p, n);
+        (free(if ty == Type::INTEGER { "dateijahr" } else { "dateizeitraum" }, used), ty)
+    });
+    // Without figures and days, it is rather a list of things that each file has again.
+    let events = !measures.is_empty() || attributes.iter().any(|a| matches!(a.ty.meaning, Meaning::Date | Meaning::Timestamp));
+    if let Some((field, ty)) = restarts.as_ref().filter(|_| !events) {
+        s.questions.push(format!(
+            "Die Nummern in '{0}' beginnen bei 1. Meint die nächste Datei mit denselben Nummern dasselbe? Wenn nicht, würde sie die alten Zeilen ersetzen. Ergänze dann \
+             '{field}: {{typ: {1}, aus_dateiname: ja}}' in tabellen/{raw_table}.yaml und nimm '{field}' in den 'schluessel' und in die Umrechnung auf", key[0].name, ty.name()));
+    }
+    let restarts = restarts.filter(|_| events);
+
     // A table that only says more about one trait holds its master data.
-    let master = (kind == Kind::State && key.len() == 1 + usize::from(gilt.is_some()) && measures.is_empty() && attributes.len() > usize::from(gilt.is_some())).then(|| {
+    let master = (restarts.is_none() && kind == Kind::State && key.len() == 1 + usize::from(gilt.is_some()) && measures.is_empty() && attributes.len() > usize::from(gilt.is_some())).then(|| {
         // A name is rarely shared. What many have in common is a group.
         let names = attributes.iter().filter(|a| a.ty == Type::TEXT && a.distinct * 2 > key[0].distinct);
         let text = names.clone().find(|a| a.raw == "nachname").or(names.max_by_key(|a| a.distinct));
@@ -819,15 +850,6 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         s.changes.extend(changes);
         s.questions.push(question);
     }
-    // Running numbers may begin again in the next file, and would replace rows of this one.
-    let restarts = found.star.filter(|_| {
-        let numbers = kind == Kind::State && gilt.is_none() && found.turned.is_none() && key.iter().all(|k| k.ty == Type::INTEGER && !k.month);
-        let at = key.first().filter(|_| numbers).and_then(|k| columns.iter().position(|c| c.name == k.name));
-        at.is_some_and(|i| found.records[1..].iter().filter_map(|r| r.values[i].trim().parse::<i64>().ok()).min().is_some_and(|n| n <= 1))
-    }).map(|ty| {
-        let used = |n: &str| columns.iter().any(|c| c.name == n || c.raw == n) || p.traits.get(n).is_some_and(|t| t.ty != ty) || is_measure(p, n);
-        (free("dateijahr", used), ty)
-    });
     let months = |t: &Column| t.heading == MONTH && t.ty == Type::INTEGER && found.turned.as_ref().is_some_and(|f| f.dated);
     for t in &traits {
         if !p.traits.contains_key(&t.name) {
@@ -867,11 +889,13 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     if let Some((field, ty)) = &restarts {
         let _ = writeln!(raw, "  {field}: {{typ: {}, aus_dateiname: ja}}", ty.name());
         if !p.traits.contains_key(field) {
-            s.files.push((format!("merkmale/{field}.yaml"), format!("merkmal: {field}\ntyp: {}\nbezeichnung: \"Jahr der Datei\"\n", ty.name())));
+            let label = if *ty == Type::INTEGER { "Jahr der Datei" } else { "Zeitraum der Datei" };
+            s.files.push((format!("merkmale/{field}.yaml"), format!("merkmal: {field}\ntyp: {}\nbezeichnung: {label}\n", ty.name())));
         }
         s.questions.push(format!(
-            "Die Nummern in '{}' beginnen bei 1. Falls sie in der nächsten Datei wieder bei 1 beginnen, würde diese die alten Zeilen ersetzen. Deshalb gehört '{field}' aus dem \
-             Namen der Datei mit zum Schlüssel. Das schadet nicht, wenn sie weiterzählen. Nur wenn spätere Dateien Zeilen aus früheren berichtigen, muss es dort heraus. Stimmt das?", key[0].name));
+            "Die Nummern in '{}' beginnen bei 1. Beginnen sie in der nächsten Datei wieder bei 1? Dann würde diese die alten Zeilen ersetzen. Deshalb gehört '{field}' aus dem \
+             Namen der Datei mit zum Schlüssel. Es schadet nicht, wenn sie weiterzählen. Nur wenn spätere Dateien Zeilen aus früheren berichtigen, muss es aus dem \
+             'schluessel' heraus", key[0].name));
     }
     for c in &columns {
         if let Some(t) = &found.turned {

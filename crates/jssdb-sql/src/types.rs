@@ -74,6 +74,31 @@ pub enum Unit {
     Day,
 }
 
+/// The unit of DATE_DIFF.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    Time(Unit),
+    Week,
+    Month,
+    Quarter,
+    Year,
+}
+
+impl Step {
+    /// Also in the plural.
+    pub fn parse(s: &str) -> Option<Step> {
+        let s = s.to_ascii_lowercase();
+        let one = s.strip_suffix('s').unwrap_or(&s);
+        Some(match one {
+            "week" => Step::Week,
+            "month" => Step::Month,
+            "quarter" => Step::Quarter,
+            "year" => Step::Year,
+            _ => Step::Time(Unit::parse(one)?),
+        })
+    }
+}
+
 impl Unit {
     pub fn parse(s: &str) -> Option<Unit> {
         Some(match s.to_ascii_lowercase().as_str() {
