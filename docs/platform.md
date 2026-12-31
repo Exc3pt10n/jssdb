@@ -160,7 +160,7 @@ baum:
 
 Large ones can come from a table instead, which is loaded like any other: `tabelle: kostenstellen_baum` in place of `baum`. It must be a `bestand` with `schluessel: [knoten]` and `felder: [eltern]`, or `[eltern, bezeichnung]`, all of the type `text`. A row without `eltern` stands at the top, and so does a parent that has no row. A row that nothing is below is a value. One with something below it can be both: what is booked on it stands below it as a line of its own. Nodes in a circle are an error in every report that uses the hierarchy.
 
-- **In a report** the name of the hierarchy stands in `zeilen` in place of the `merkmal`: `zeilen: [sortiment]`. Each node gets a line with its sum, and its values follow below it. Only one per report, and not in `spalten`.
+- **In a report** the name of the hierarchy stands in `zeilen` in place of the `merkmal`: `zeilen: [sortiment]`. Each node gets a line with its sum, and its values follow below it. On the page nodes can be folded. Only one per report, and not in `spalten`.
 - **In a planning** `hierarchie: sortiment` adds the nodes to the form. The `merkmal` must be in `merkmale`, but not as the last one, which runs across. A sum entered on a node is spread over the values below it, like every other sum.
 - **In a role** a node allows all values below it: `werte: {sortiment: [Obst]}`. This needs a `baum`, because the content of a table would change rights unnoticed.
 

@@ -50,6 +50,7 @@ th, td { padding: 6px 12px; border-bottom: 1px solid var(--linie); text-align: r
 thead th { position: sticky; top: 0; background: var(--flaeche); color: var(--leise); font-weight: 600; z-index: 1; }
 th[scope=row], th.links { text-align: left; }
 tbody th { font-weight: 500; }
+button.falten { border: 0; background: none; padding: 0 4px; margin: 0 2px 0 -18px; width: 16px; color: var(--leise); }
 /* Whoever scrolls to the right still sees what a line is about. */
 tr > th:first-child { position: sticky; left: 0; background: var(--flaeche); }
 thead tr > th:first-child { z-index: 2; }

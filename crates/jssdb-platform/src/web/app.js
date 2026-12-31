@@ -145,12 +145,49 @@ async function open() {
 const asked = (at) => ({ name: at.name, version: at.version, ...(at.draft ? { entwurf: "ja" } : {}) });
 
 const head = (text, props = {}) => el("th", { scope: "col", textContent: text, ...props });
-/** `level` is the depth in a hierarchy. */
-const rowHead = (text, level = 0) => {
-  const th = el("th", { scope: "row", textContent: text });
-  if (level) th.style.paddingLeft = `${12 + 18 * level}px`;
-  return th;
-};
+const rowHead = (text) => el("th", { scope: "row", textContent: text });
+
+/** Nodes of hierarchies that the user has folded, by page and by the names in their line. */
+const folded = new Set();
+
+/** Indent the lines of a hierarchy and add buttons that fold its nodes. `rows` are pairs of a line and its data, `at` is the column of the hierarchy. */
+function foldable(rows, at) {
+  if (at === null) return;
+  const page = location.hash;
+  const names = ([keys]) => keys.slice(0, at + 1).map((k) => (Array.isArray(k) ? k[0] : k));
+  const id = (data) => JSON.stringify([page, ...names(data)]);
+  const show = () => {
+    // Below a folded node everything is hidden that is deeper than it.
+    let below = Infinity;
+    for (const { line, data, level, node } of all) {
+      if (level <= below) below = Infinity;
+      line.hidden = level > below;
+      if (node && !line.hidden && folded.has(id(data))) below = level;
+    }
+  };
+  const all = rows.map(([line, data]) => ({ line, data, level: data[3] ?? 0, node: data[4] === true }));
+  all.forEach(({ line, data, level, node }, i) => {
+    line.children[at].style.paddingLeft = `${28 + 18 * level}px`;
+    const next = all.slice(i + 1).find((r) => id(r.data) !== id(data));
+    // Of several lines for the same node only the first gets the button.
+    if (!node || (i > 0 && id(all[i - 1].data) === id(data)) || !next || next.level <= level) return;
+    const button = el("button", { type: "button", className: "falten" });
+    const label = () => {
+      const is = folded.has(id(data));
+      button.textContent = is ? "▸" : "▾";
+      button.ariaExpanded = String(!is);
+      button.ariaLabel = `${names(data).at(-1)} ${is ? "aufklappen" : "zuklappen"}`;
+    };
+    button.addEventListener("click", () => {
+      if (!folded.delete(id(data))) folded.add(id(data));
+      label();
+      show();
+    });
+    label();
+    line.children[at].prepend(button);
+  });
+  show();
+}
 
 function showReport(r) {
   $("hinweis").textContent = r.kennzahlen.join(", ") + (r.spalte ? ` nach ${r.spalte}` : "");
@@ -160,9 +197,10 @@ function showReport(r) {
   for (const shown of r.werte) {
     for (const k of r.kennzahlen) top.append(head(!r.spalte ? k : single ? shown : `${shown} ${k}`));
   }
-  const lines = r.daten.map(([keys, cells, sum, level, node]) =>
-    el("tr", { className: sum || node ? "summe" : "" }, ...keys.map((k, i) => rowHead(k, i === r.hierarchie ? level : 0)), ...cells.map((c) => el("td", { textContent: c }))));
+  const lines = r.daten.map(([keys, cells, sum, , node]) =>
+    el("tr", { className: sum || node ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c) => el("td", { textContent: c }))));
   $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines)));
+  foldable(r.daten.map((d, i) => [lines[i], d]), r.hierarchie);
 }
 
 const EMPTY = ["", ""];
@@ -265,8 +303,8 @@ function showMask(at, m) {
     th.append(lock);
   });
   if (m.spalte) top.append(head("Summe"));
-  const lines = m.daten.map(([keys, cells, total, level, node], row) => {
-    const line = el("tr", {}, ...keys.map(([shown], i) => rowHead(shown, i === m.hierarchie ? level : 0)));
+  const lines = m.daten.map(([keys, cells, total, , node], row) => {
+    const line = el("tr", {}, ...keys.map(([shown]) => rowHead(shown)));
     if (node) line.className = "summe";
     cells.forEach((cell, column) => {
       line.append(field(cell, m.spalte ? [...keys, m.werte[column]] : keys, row, column));
@@ -274,6 +312,7 @@ function showMask(at, m) {
     if (m.spalte) line.append(field(total, [...keys, ALL], row, cells.length));
     return line;
   });
+  foldable(m.daten.map((d, i) => [lines[i], d]), m.hierarchie);
   const bottom = el("tr", {}, ...m.zeilen.map((_, i) => el("th", { className: "summe links", textContent: i ? "" : "Summe" })));
   const every = m.zeilen.map(() => ALL);
   m.summen.forEach((cell, column) => bottom.append(field(cell, m.spalte ? [...every, m.werte[column]] : every, m.daten.length, column)));
@@ -354,7 +393,11 @@ $("inhalt").addEventListener("keydown", (e) => {
   if (e.key !== "Enter" || !at) return;
   e.preventDefault();
   const [row, column] = at.split("/").map(Number);
-  const next = document.querySelector(`input[data-at="${row + (e.shiftKey ? -1 : 1)}/${column}"]`);
+  const step = e.shiftKey ? -1 : 1;
+  const field = (row) => document.querySelector(`input[data-at="${row}/${column}"]`);
+  let to = row + step;
+  while (field(to)?.closest("tr").hidden) to += step;
+  const next = field(to);
   // Leaving the field saves it.
   if (next) next.focus();
   else e.target.blur();
