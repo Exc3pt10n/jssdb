@@ -474,6 +474,32 @@ What was slow is the exact accumulator of about 600 bytes that each group had fo
 **Packed keys of up to 128 bits were not built.** The [experiment](experiments/joint-choice.md) had suggested them for these queries. Without the average the first query
 takes 590 to 637 ms, and the prototype of the experiment, which packs both keys into 128 bits, takes 831 to 857 ms on the same machine. For smaller results it is up to 70 ms faster.
 
+## Codes for text with many different values
+
+31 December 2026, a cloud machine with 4 threads, 10M made-up page views in memory: addresses (3.9M different ones, 802 MiB) and search texts (0.7M different ones,
+87 % of the rows have none, 115 MiB). In ms. "With codes" is after queries have grouped by the column for [long enough](storage-design.md#codes-for-text-with-many-different-values).
+
+| Query | Before | With codes |
+|---|--:|--:|
+| Count by address, the 10 most frequent | 567 to 690 | 43 to 63 |
+| Count by search text, without those that have none | 98 | 14 |
+| Number of different search texts | 176 | 40 |
+| Count by user and search text | 376 | 190 to 300 |
+
+The codes are held next to the plain text and take 352 MiB for the addresses and 63 MiB for the search texts. For the addresses they were made by the 4th or 5th query, which
+took 2.1 to 3.3 s for that instead of 0.6 to 0.9. Loading takes as long as before, and files stay the same.
+
+Only groupings use the codes, because other queries would get slower. Forced to use them, with 4M rows, 1.9M different texts of about 60 bytes and 4 threads, in ms:
+
+| Query | Plain text | Codes |
+|---|--:|--:|
+| Count of a text `<> '77'` | 19 | 1 |
+| Count of `LIKE '%77%'` | 11 | 364 |
+| The same, grouped by the text | 39 | 349 |
+| The 5 first texts in order | 42 | 276 |
+
+Making these codes takes 0.86 s and 296 MiB on the way, for which 437 MiB are counted.
+
 ## Joins and LIKE
 
 31 December 2026, a cloud machine with 4 threads, TPC-H-like queries (`measure_tpch`), medians of 5 to 9 runs in ms. The machine was
