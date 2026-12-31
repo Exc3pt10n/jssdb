@@ -1,0 +1,7 @@
+hierarchie: sortiment
+merkmal: produkt
+bezeichnung: Sortiment
+baum:
+  Frisches:
+    - Kernobst: [A, B]
+    - K

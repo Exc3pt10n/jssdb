@@ -1,0 +1,6 @@
+bericht: sortiment_bericht
+titel: Umsatz nach Sortiment
+sicht: verkauf
+zeilen: [sortiment]
+kennzahlen: [umsatz]
+aufriss: [region]

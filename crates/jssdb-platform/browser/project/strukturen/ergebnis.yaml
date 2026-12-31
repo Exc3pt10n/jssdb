@@ -1,0 +1,7 @@
+struktur: ergebnis
+bezeichnung: Ergebnisrechnung
+einzeln: produkt
+zeilen:
+  obst: {bezeichnung: Obst, auswahl: {gruppe: Obst}}
+  gemuese: {bezeichnung: Gemüse, auswahl: {gruppe: Gemüse}}
+  anteil: {bezeichnung: Obst je Gemüse, formel: 100 * obst / gemuese, nachkommastellen: 1, einheit: "%"}

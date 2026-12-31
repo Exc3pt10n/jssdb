@@ -1,5 +1,6 @@
 //! Reports and planning forms in a browser.
 
+use crate::answers::Answers;
 use crate::functions;
 use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::locks::{LOCKS, Locks, lock};
@@ -25,7 +26,9 @@ use crate::workbook;
 use crate::company::{self, Company, Failed, Way};
 use crate::openid::BACK;
 use crate::users::{Sessions, Users, user_name};
+use jssdb_execution::{Gate, Pass};
 use jssdb_persist::Store;
+use jssdb_types::Cancel;
 use rustls::{ServerConnection, StreamOwned};
 use std::io::{Read, Write};
 use jiff::tz::TimeZone;
@@ -39,7 +42,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-const MAX_CONNECTIONS: usize = 64;
+/// Each open page asks every few seconds, and an overview for all its tiles at once. Most systems let
+/// a program have 1,024 files and connections open, and the tables need some of them.
+const MAX_CONNECTIONS: usize = 512;
+/// How many more can wait until they are let in.
+const WAITING: i32 = 4096;
 /// Where a model is sent to.
 pub const SHIP: &str = "/api/ausliefern";
 /// Where a filled form is sent to.
@@ -70,6 +77,8 @@ struct App {
     store: Store,
     /// By planning, until the next run. Entries do not change them.
     actuals: HashMap<String, Arc<Actual>>,
+    /// How many runs have changed something.
+    runs: u64,
     /// What each user can take back, the latest last, by planning, version and user. Only since
     /// the start of the program.
     undo: HashMap<[String; 3], Vec<Done>>,
@@ -97,8 +106,18 @@ impl App {
         done.message
     }
 
+    /// Forget what a run has changed.
+    fn renew(&mut self) {
+        self.actuals.clear();
+        self.runs += 1;
+    }
+
+    fn known_actual(&self, planning: &str) -> Option<&Arc<Actual>> {
+        self.actuals.get(planning).filter(|a| a.day == today())
+    }
+
     fn actual(&mut self, planning: &str) -> Result<Arc<Actual>, String> {
-        if let Some(a) = self.actuals.get(planning).filter(|a| a.day == today()) {
+        if let Some(a) = self.known_actual(planning) {
             return Ok(a.clone());
         }
         let new = Arc::new(actual(&self.project, planning, self.store.database())?);
@@ -125,6 +144,12 @@ struct Web {
     /// When the last backup was tried, and what went wrong.
     backup: Mutex<Option<(i64, Result<(), String>)>>,
     connections: AtomicUsize,
+    /// Reports as they were sent, for everybody else who asks for the same.
+    answers: Answers,
+    /// Lets only some reports be computed at once. More would take longer all together, and more memory.
+    gate: Gate,
+    /// Held while the sums of a planning are computed, so that others do not begin the same.
+    summing: Mutex<()>,
     /// Held during a run, so that there is one at a time.
     running: Mutex<()>,
     /// The run that is under way, for others to look at. Not those that only ask for new rows.
@@ -146,7 +171,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let start = now();
     let mut store = store;
     store.verify_in_background(|e| eprintln!("Die Datenbank ist beschädigt: {e}. Siehe 'jssdb check'"));
-    let app = Mutex::new(App { print: print(&project, start), project, store, actuals: HashMap::new(), undo: HashMap::new() });
+    let app = Mutex::new(App { print: print(&project, start), project, store, actuals: HashMap::new(), runs: 0, undo: HashMap::new() });
     let invalid = |e: String| std::io::Error::other(e);
     let root = app.lock().unwrap_or_else(PoisonError::into_inner).project.root.clone();
     protocol::model(&root, &protocol::model_files(&root), &user(), "Start").map_err(invalid)?;
@@ -158,7 +183,8 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     }
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
-    let web = Arc::new(Web { app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let gate = Gate::new(std::thread::available_parallelism().map_or(2, usize::from));
+    let web = Arc::new(Web { app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -170,12 +196,17 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
     let keeper = web.clone();
     std::thread::Builder::new().spawn(move || keeper.keep_backups())?;
+    // By itself Rust lets 128 wait. With more at once, Linux 6.18 lost the first bytes of some requests.
+    let _ = socket2::SockRef::from(listener).listen(WAITING);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        if web.connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
-            web.connections.fetch_sub(1, Ordering::Relaxed);
-            continue;
+        // The system keeps others waiting meanwhile, which is better than sending them away.
+        while web.connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+            std::thread::sleep(Duration::from_millis(5));
         }
+        web.connections.fetch_add(1, Ordering::Relaxed);
+        // Otherwise the end of an answer waits up to 40 ms for the other side.
+        let _ = stream.set_nodelay(true);
         let shared = web.clone();
         let work = move || {
             let _counted = Counted(&shared.connections);
@@ -220,6 +251,8 @@ impl Drop for Counted<'_> {
 
 const SPREADSHEET: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
+/// Model and data of a report, its state, and which rows somebody may see.
+type Now = (Project, Database, String, Reach);
 type Failure = (&'static str, String);
 
 fn wrong(message: String) -> Failure {
@@ -248,6 +281,32 @@ struct Person {
 impl Web {
     fn app(&self) -> MutexGuard<'_, App> {
         self.app.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The same with the sums of a planning at hand. Nobody has to wait while they are computed.
+    fn app_with(&self, planning: &str) -> MutexGuard<'_, App> {
+        let missing = |app: &App| app.project.plannings.contains_key(planning) && app.known_actual(planning).is_none();
+        // Runs that follow each other closely must not make this go on for ever.
+        for _ in 0..3 {
+            if !missing(&self.app()) {
+                break;
+            }
+            let _alone = self.summing.lock().unwrap_or_else(PoisonError::into_inner);
+            let (project, db, runs) = {
+                let app = self.app();
+                if !missing(&app) {
+                    break;
+                }
+                (app.project.clone(), app.store.database().clone(), app.runs)
+            };
+            // Whoever needs it will compute it again and tell what is wrong.
+            let Ok(new) = actual(&project, planning, &db) else { break };
+            let mut app = self.app();
+            if app.runs == runs {
+                app.actuals.insert(planning.into(), Arc::new(new));
+            }
+        }
+        self.app()
     }
 
     /// Give back columns that were read from files, if they take more than `cache` bytes.
@@ -300,7 +359,7 @@ impl Web {
     }
 
     fn mask(&self, name: &str, version: &str, person: &Person) -> Result<String, Failure> {
-        let mut app = self.app();
+        let mut app = self.app_with(name);
         let reach = planning_reach(&app.project, name, person, app.store.database())?;
         let change = Rights::of(&app.project, &person.roles, &person.name, app.store.database()).change(&app.project, name);
         let actual = app.actual(name).map_err(wrong)?;
@@ -483,7 +542,7 @@ impl Web {
                 let mut app = self.app();
                 if run.finish(changes, &mut app.store)?.is_some() {
                     if !nothing {
-                        app.actuals.clear();
+                        app.renew();
                     }
                     return Ok(());
                 }
@@ -503,7 +562,7 @@ impl Web {
                 let mut warnings: Vec<String> = changes.iter().flat_map(|c| c.warnings.clone()).collect();
                 let mut app = self.app();
                 if run.finish(changes, &mut app.store)?.is_some() {
-                    app.actuals.clear();
+                    app.renew();
                     app.print = print(&project, self.start);
                     app.project = project;
                     let root = app.project.root.clone();
@@ -746,14 +805,35 @@ impl Web {
     /// A report as `person` may see it, with what they chose for it.
     fn report(&self, r: &Request, person: &Person) -> Result<(Project, Report, Pivot, String), Failure> {
         let name = needed(r, "name")?;
-        let (p, db, state, reach) = self.report_now(name, person)?;
+        let now = self.report_now(name, person)?;
+        self.compute(r, name, now)
+    }
+
+    fn compute(&self, r: &Request, name: &str, (p, db, state, reach): Now) -> Result<(Project, Report, Pivot, String), Failure> {
         let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?;
+        let _turn = self.turn()?;
         let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
         Ok((p, shown, found, state))
     }
 
+    /// Wait until not too many others compute something.
+    fn turn(&self) -> Result<Pass<'_>, Failure> {
+        self.gate.enter(&Cancel::new()).map_err(|e| wrong(e.to_string()))
+    }
+
+    /// What a report answers to somebody, computed only if nobody has asked for the same since the
+    /// data, the model or the day changed. `make` gets the model with what `person` may see of it.
+    fn same_for_all(&self, r: &Request, person: &Person, make: impl FnOnce(&str, Now) -> Result<String, Failure>) -> Result<String, Failure> {
+        let name = needed(r, "name")?;
+        let now = self.report_now(name, person)?;
+        // All of it and no checksum, because a wrong answer could show rows of others. The state names the data, the model, the roles and the day. People with the same roles can still see different
+        // rows, and the report has only the figures that they may see.
+        let key = format!("{} {} {:?} {:?} {:?}", r.path, now.2, now.3, now.0.reports[name], r.values);
+        self.answers.get(key, || make(name, now)).map(|a| a.to_string())
+    }
+
     /// Model and data of a report with what `person` may see of it, its state, and the rows that they may see.
-    fn report_now(&self, name: &str, person: &Person) -> Result<(Project, Database, String, Reach), Failure> {
+    fn report_now(&self, name: &str, person: &Person) -> Result<Now, Failure> {
         let app = self.app();
         let mut p = app.project.clone();
         let reach = report_reach(&mut p, name, person, app.store.database())?;
@@ -835,7 +915,7 @@ impl Web {
     /// A planning form as an Excel file.
     fn form(&self, r: &Request, person: &Person) -> Result<Vec<u8>, Failure> {
         let (name, version) = (needed(r, "name")?, version(r, person)?);
-        let mut app = self.app();
+        let mut app = self.app_with(name);
         let reach = planning_reach(&app.project, name, person, app.store.database())?;
         let actual = app.actual(name).map_err(wrong)?;
         let (p, db) = (app.project.clone(), app.store.database().clone());
@@ -872,28 +952,26 @@ impl Web {
                 };
                 (JSON, format!("{{\"app\":{},\"teile\":{}}}", text(&app_state(&app, person, &backup)), list(r.values.iter().filter_map(one))))
             }
-            ("GET", "/api/bericht") => {
-                let (p, shown, found, state) = self.report(r, person)?;
-                (JSON, report_json(&p, value("name")?, &shown, &found, &state))
-            }
+            ("GET", "/api/bericht") => (JSON, self.same_for_all(r, person, |name, now| {
+                let (p, shown, found, state) = self.compute(r, name, now)?;
+                Ok(report_json(&p, name, &shown, &found, &state))
+            })?),
             // Only the sums of everything, for a tile.
-            ("GET", "/api/gesamt") => {
-                let name = value("name")?;
-                let (p, db, state, reach) = self.report_now(name, person)?;
+            ("GET", "/api/gesamt") => (JSON, self.same_for_all(r, person, |name, (p, db, state, reach)| {
                 let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?.figures(&p);
+                let _turn = self.turn()?;
                 let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
                 let last = found.lines.len().checked_sub(1);
                 let labels = found.headings(|f| measure_label(&p, &shown.view.0, &shown.computed, &f.name)).split_off(found.rows.len());
                 let one = |(i, label): (usize, &String)| last.map(|l| list([text(label), text(&found.cell(l, i))]));
-                (JSON, format!("{{\"zustand\":\"{state}\",\"titel\":{},\"filter\":{},\"summen\":{}}}", text(&shown.title),
+                Ok(format!("{{\"zustand\":\"{state}\",\"titel\":{},\"filter\":{},\"summen\":{}}}", text(&shown.title),
                     list(filters_text(&p, &shown).iter().map(|f| text(f))), list(labels.iter().enumerate().filter_map(one))))
-            }
-            ("GET", "/api/werte") => {
-                let name = value("name")?;
-                let (p, db, _, reach) = self.report_now(name, person)?;
+            })?),
+            ("GET", "/api/werte") => (JSON, self.same_for_all(r, person, |name, (p, db, _, reach)| {
+                let _turn = self.turn()?;
                 let (found, more) = values(&p, name, value("merkmal")?, choice(&r.values)?.day, &reach, &db).map_err(wrong)?;
-                (JSON, format!("{{\"werte\":{},\"mehr\":{more}}}", list(found.iter().map(|(v, shown)| list([text(v), text(shown)])))))
-            }
+                Ok(format!("{{\"werte\":{},\"mehr\":{more}}}", list(found.iter().map(|(v, shown)| list([text(v), text(shown)])))))
+            })?),
             ("GET", "/api/planung") => (JSON, self.mask(value("name")?, &version()?, person)?),
             ("POST", "/api/planung") => {
                 let key = r.values.iter().filter_map(|(n, v)| match n.as_str() {
@@ -918,7 +996,7 @@ impl Web {
                     Some(b) => Some(Basis::ALL.into_iter().find(|a| a.name() == b).ok_or_else(|| wrong(format!("die Grundlage '{b}' gibt es nicht")))?),
                     None => None,
                 };
-                let mut app = self.app();
+                let mut app = if all.contains(&true) { self.app_with(e.planning) } else { self.app() };
                 let reach = change_reach(&app.project, e.planning, person, app.store.database())?;
                 let actual = if all.contains(&true) { Some(app.actual(e.planning).map_err(wrong)?) } else { None };
                 let App { project, store, .. } = &mut *app;
@@ -977,7 +1055,7 @@ impl Web {
             }
             ("POST", "/api/kommentar") => {
                 let (name, version) = (value("name")?, &*version()?);
-                let mut app = self.app();
+                let mut app = self.app_with(name);
                 let reach = planning_reach(&app.project, name, person, app.store.database())?;
                 let actual = app.actual(name).map_err(wrong)?;
                 let App { project, store, .. } = &mut *app;
@@ -1025,7 +1103,7 @@ impl Web {
             ("POST", "/api/funktion") => {
                 let (version, function) = (&*version()?, value("funktion")?);
                 let inputs: Vec<_> = r.values.iter().filter(|(n, _)| n == "eingabe").map(|(_, v)| v.clone()).collect();
-                let mut app = self.app();
+                let mut app = self.app_with(value("name")?);
                 let of = app.project.functions.get(function).map(|f| f.planning.0.clone());
                 // Rights belong to the planning, so it must be the one of the function.
                 let name = of.filter(|n| Ok(n.as_str()) == value("name")).ok_or_else(|| hidden("die Funktion", function))?;
@@ -1040,7 +1118,7 @@ impl Web {
             }
             ("POST", LOAD) => {
                 let (name, version) = (value("name")?, &*version()?);
-                let mut app = self.app();
+                let mut app = self.app_with(name);
                 let reach = change_reach(&app.project, name, person, app.store.database())?;
                 let actual = app.actual(name).map_err(wrong)?;
                 let App { project, store, .. } = &mut *app;

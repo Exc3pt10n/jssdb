@@ -56,4 +56,12 @@ const rows = (page) => page.locator("#inhalt table tbody tr");
 const expectRows = async (page, expected) =>
   expect.poll(() => rows(page).evaluateAll((all) => all.map((row) => [...row.cells].map((c) => c.textContent.trim())))).toEqual(expected);
 
-module.exports = { test, expect, fillLogin, rows, expectRows };
+/** Open the filter of a Merkmal in the box of a report. */
+async function filter(page, label, value) {
+  const line = page.locator("#aktionen .merkmal").filter({ has: page.locator("strong", { hasText: label }) });
+  await line.locator("summary").click();
+  await line.getByRole("checkbox", { name: value }).check();
+  await line.getByRole("button", { name: "Anwenden" }).click();
+}
+
+module.exports = { test, expect, fillLogin, rows, expectRows, filter };
