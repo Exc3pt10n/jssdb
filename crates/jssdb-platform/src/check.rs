@@ -2,7 +2,7 @@
 
 use crate::access::{EVERYTHING, Reach};
 use crate::build::{ERRORS, STATE, journal_schema, table_schema};
-use crate::database::{check_insert, describe, ident, query};
+use crate::database::{check_insert, describe, ident, output, query};
 use crate::allowed::Domain;
 use crate::total::Figure;
 use crate::calendar::{Derived, Part};
@@ -12,7 +12,7 @@ use crate::hierarchy;
 use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Rates, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, Validity, ViewQuery, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
-use jssdb_types::{Meaning, Value};
+use jssdb_types::{DataType, Meaning, Value};
 use jssdb_types::time::format_date;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -383,7 +383,8 @@ impl Checker<'_> {
                 "die Umrechnung liest mehrere Rohdaten ({}). Erlaubt ist eine, weil sie je Lieferung läuft. \
                  Lade jede in eine eigene Tabelle und verbinde diese", names.join(", ")));
         }
-        let wanted = columns(t);
+        let guides = guides(t);
+        let wanted: Vec<_> = columns(t).into_iter().chain(guides.iter().cloned()).collect();
         let mut fits = true;
         for c in &found.columns {
             if !wanted.contains(c) {
@@ -404,8 +405,25 @@ impl Checker<'_> {
             }
         }
         // Without its own table, a trait is missing, which was reported.
-        if fits && db.table(name).is_some() && let Err(e) = check_insert(name, &found.columns, sql, &db) {
-            self.sql_problem(file, &e);
+        if !fits {
+            return;
+        }
+        let fields = output(sql, &db).unwrap_or_default();
+        let is = |c: &(String, usize)| fields.iter().find(|f| f.name == c.0).cloned();
+        let yaml = format!("tabellen/{name}.yaml");
+        if let Some((c, f)) = t.order.as_ref().and_then(|c| Some((c, is(c)?)))
+            && (f.ty != DataType::Int64 || matches!(f.meaning, Meaning::Decimal(_)))
+        {
+            self.problem(&yaml, c.1, format!("'reihenfolge' braucht eine Spalte vom Typ ganzzahl, datum oder zeitpunkt, '{}' ist {}", c.0, Type { ty: f.ty, meaning: f.meaning }.name()));
+        }
+        if let Some((c, f)) = t.deleted.as_ref().and_then(|c| Some((c, is(c)?))) && f.ty != DataType::Bool {
+            self.problem(&yaml, c.1, format!("'geloescht' braucht eine Spalte, die wahr oder falsch ist, etwa aenderung = 'D' AS {0}. '{0}' ist {1}", c.0, Type { ty: f.ty, meaning: f.meaning }.name()));
+        }
+        if db.table(name).is_some() {
+            let db = crate::build::with_guides(name, &fields, &guides, &db);
+            if let Err(e) = check_insert(name, &found.columns, sql, &db) {
+                self.sql_problem(file, &e);
+            }
         }
     }
 
@@ -1053,6 +1071,14 @@ impl Checker<'_> {
 pub fn columns(t: &Table) -> Vec<String> {
     let traits = t.key.iter().chain(&t.attributes).map(|(n, _)| n.clone());
     traits.chain(t.fields.iter().map(|f| f.name.clone())).collect()
+}
+
+/// Columns that the query of a `Bestand` yields only to say which row counts.
+pub fn guides(t: &Table) -> Vec<String> {
+    let own = columns(t);
+    let mut out: Vec<String> = t.order.iter().chain(&t.deleted).map(|c| c.0.clone()).filter(|c| !own.contains(c)).collect();
+    out.dedup();
+    out
 }
 
 /// Whether there is an order in which a running sum can run.

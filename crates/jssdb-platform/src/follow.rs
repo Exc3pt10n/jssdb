@@ -208,7 +208,8 @@ pub fn affected(sql: &str, columns: &[String], old: &Table, may_split: usize, de
     // Column of the table, and for each changed table the column that it comes from.
     let mut key: Vec<(usize, Vec<usize>)> = Vec::new();
     for (at, name) in columns.iter().enumerate() {
-        let own = old.schema().index_of(name)?;
+        // Some only say which row counts, and are not stored.
+        let Some(own) = old.schema().index_of(name) else { continue };
         let field = &old.schema().fields[own];
         let same = |(t, _, p): &(&str, &Delta, Vec<Option<usize>>)| {
             let c = p[at]?;
