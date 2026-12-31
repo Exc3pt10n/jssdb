@@ -107,6 +107,26 @@ Davon hängt ab:
     assert!(some.starts_with("Achtung: Das Modell hat") && some.contains("Bericht nach_region"), "{some}");
 }
 
+/// Lines of their own select by `Merkmale` that the report does not name itself.
+#[test]
+fn lines_of_a_structure_depend_on_what_they_select() {
+    let f = Folder::new(SHOP);
+    f.write("strukturen/gebiete.yaml", "struktur: gebiete\nbezeichnung: Gebiete\nzeilen:\n  norden: {auswahl: {region: Nord}}\n  rest: {auswahl: {monat: 202601}}\n  alles: {formel: norden + rest}\n");
+    f.write("berichte/gebiete_bericht.yaml", "bericht: gebiete_bericht\nsicht: shop\nzeilen: [gebiete]\nkennzahlen: [umsatz]\n");
+    f.ok(&["pruefen"]);
+    assert_eq!(f.ok(&["verwendung", "gebiete"]), "\
+Struktur gebiete: strukturen/gebiete.yaml
+Beruht auf: Merkmal monat, Merkmal region
+Davon hängt ab:
+  Bericht gebiete_bericht: berichte/gebiete_bericht.yaml:3
+");
+    let region = f.ok(&["verwendung", "kunden.region"]);
+    assert!(region.contains("  Bericht gebiete_bericht: berichte/gebiete_bericht.yaml:3 (über shop)\n"), "{region}");
+    assert!(f.ok(&["verwendung", "region"]).contains("  Struktur gebiete: strukturen/gebiete.yaml:4\n"));
+    let all = f.ok(&["katalog"]);
+    assert!(all.contains("\nStrukturen:\n  gebiete über monat, region: Gebiete; Zeilen: norden, rest, alles\n"), "{all}");
+}
+
 #[test]
 fn a_wish_is_compared_with_the_model() {
     let f = Folder::new(SHOP);

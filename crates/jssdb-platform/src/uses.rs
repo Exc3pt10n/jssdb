@@ -16,6 +16,7 @@ pub enum What {
     Table,
     View,
     Hierarchy,
+    Structure,
     Rates,
     Report,
     Overview,
@@ -25,8 +26,8 @@ pub enum What {
 }
 
 impl What {
-    const ALL: [What; 10] =
-        [What::Trait, What::Table, What::View, What::Hierarchy, What::Rates, What::Report, What::Overview, What::Planning, What::Function, What::Role];
+    const ALL: [What; 11] =
+        [What::Trait, What::Table, What::View, What::Hierarchy, What::Structure, What::Rates, What::Report, What::Overview, What::Planning, What::Function, What::Role];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -34,6 +35,7 @@ impl What {
             What::Table => "Tabelle",
             What::View => "Sicht",
             What::Hierarchy => "Hierarchie",
+            What::Structure => "Struktur",
             What::Rates => "Kurse",
             What::Report => "Bericht",
             What::Overview => "Übersicht",
@@ -44,12 +46,13 @@ impl What {
     }
 
     pub fn folder(self) -> &'static str {
-        use crate::model::{FUNCTIONS, HIERARCHIES, OVERVIEWS, PLANNINGS, RATES, REPORTS, ROLES, TABLES, TRAITS, VIEWS};
+        use crate::model::{FUNCTIONS, HIERARCHIES, OVERVIEWS, PLANNINGS, RATES, REPORTS, ROLES, STRUCTURES, TABLES, TRAITS, VIEWS};
         match self {
             What::Trait => TRAITS.0,
             What::Table => TABLES.0,
             What::View => VIEWS.0,
             What::Hierarchy => HIERARCHIES.0,
+            What::Structure => STRUCTURES.0,
             What::Rates => RATES.0,
             What::Report => REPORTS.0,
             What::Overview => OVERVIEWS.0,
@@ -130,12 +133,20 @@ impl<'a> Uses<'a> {
                 }
             }
         }
+        for (name, s) in &p.structures {
+            let (by, file) = (Part::new(What::Structure, name), format!("strukturen/{name}.yaml"));
+            for (of, line) in s.conditions() {
+                let what = if p.hierarchies.contains_key(of) { What::Hierarchy } else { What::Trait };
+                u.add(Part::new(what, of), &by, &file, line);
+            }
+        }
         for (name, r) in &p.rates {
             let (by, file) = (Part::new(What::Rates, name), format!("kurse/{name}.yaml"));
             u.add(Part::new(What::Trait, &r.of.0), &by, &file, r.of.1);
             for (c, line) in [&r.from, &r.to, &r.factor].into_iter().chain(&r.since) {
                 u.add(Part::column(What::Table, &r.table.0, c), &by, &file, *line);
             }
+            r.only.iter().for_each(|(c, line, _)| u.add(Part::column(What::Table, &r.table.0, c), &by, &file, *line));
         }
         u.reports();
         for (name, o) in &p.overviews {
@@ -248,6 +259,11 @@ impl<'a> Uses<'a> {
     /// A `Merkmal` or hierarchy that is shown, with the text beside its values.
     fn shown(&mut self, view: &str, (name, line): &(String, usize), by: &Part, file: &str) {
         let p = self.p;
+        if let Some(s) = p.structures.get(name) {
+            self.add(Part::new(What::Structure, name), by, file, *line);
+            s.conditions().for_each(|(of, _)| self.shown(view, &(of.clone(), *line), by, file));
+            return;
+        }
         if p.hierarchies.contains_key(name) {
             self.add(Part::new(What::Hierarchy, name), by, file, *line);
         }
@@ -275,7 +291,7 @@ impl<'a> Uses<'a> {
                 self.add(Part::new(What::Planning, plan), &by, &file, *line);
             }
             if let Some(c) = &r.convert {
-                self.add(Part::new(What::Rates, &c.rates.0), &by, &file, c.rates.1);
+                c.plan.iter().chain([&c.rates]).for_each(|(r, line)| self.add(Part::new(What::Rates, r), &by, &file, *line));
                 c.at.iter().for_each(|(at, line)| self.add(Part::column(What::View, view, at), &by, &file, *line));
             }
         }
@@ -288,6 +304,9 @@ impl<'a> Uses<'a> {
             self.add(Part::new(What::View, view), &by, &file, l.view.1);
             l.traits.iter().for_each(|t| self.shown(view, t, &by, &file));
             self.add(Part::column(What::View, view, &l.measure.0), &by, &file, l.measure.1);
+            // The conditions of the structure are among the filters.
+            l.structure.iter().for_each(|s| self.shown(view, s, &by, &file));
+            l.filters.iter().for_each(|(t, line, _)| self.shown(view, &(t.clone(), *line), &by, &file));
             l.hierarchy.iter().for_each(|(h, line)| self.add(Part::new(What::Hierarchy, h), &by, &file, *line));
         }
         for (name, f) in &p.functions {
@@ -436,11 +455,12 @@ impl<'a> Uses<'a> {
             }
             return Ok(found);
         }
-        let keys: [(What, Vec<&String>); 10] = [
+        let keys: [(What, Vec<&String>); 11] = [
             (What::Trait, p.traits.keys().collect()),
             (What::Table, p.tables.keys().collect()),
             (What::View, p.views.keys().collect()),
             (What::Hierarchy, p.hierarchies.keys().collect()),
+            (What::Structure, p.structures.keys().collect()),
             (What::Rates, p.rates.keys().collect()),
             (What::Report, p.reports.keys().collect()),
             (What::Overview, p.overviews.keys().collect()),
