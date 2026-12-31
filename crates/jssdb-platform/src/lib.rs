@@ -19,6 +19,7 @@ mod functions;
 mod hierarchy;
 mod http;
 mod locks;
+mod meaning;
 mod model;
 mod planning;
 mod postgres;
