@@ -1,0 +1,7 @@
+uebersicht: vertrieb
+titel: Vertrieb
+kacheln:
+  - {bericht: umsatz_monat, als: zahl, breite: ganz, titel: Gesamt}
+  - umsatz_monat
+  - {bericht: umsatz_warengruppe, als: saeulen}
+  - {bericht: umsatz_region, als: tabelle}

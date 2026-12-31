@@ -1,0 +1,6 @@
+merkmal: kunde
+typ: text
+bezeichnung: "Kunde"
+stammdaten: kunden
+text: kundenname
+erlaubt: stammdaten

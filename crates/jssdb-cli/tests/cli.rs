@@ -23,6 +23,42 @@ fn fresh(name: &str) -> PathBuf {
 }
 
 #[test]
+fn the_version_names_the_build() {
+    let v = jssdb(&["version"]).unwrap();
+    assert!(v.starts_with(concat!("jssdb ", env!("CARGO_PKG_VERSION"), " (")) && v.lines().count() == 1, "{v}");
+    assert_eq!(jssdb(&["--version"]).unwrap(), v);
+}
+
+/// The example that the installer for Windows brings along, and the sums its guide promises.
+#[test]
+fn the_example_of_the_installer_gives_the_sums_in_its_guide() {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+            let to = to.join(e.file_name());
+            if e.path().is_dir() { copy(&e.path(), &to) } else { drop(std::fs::copy(e.path(), to).unwrap()) }
+        }
+    }
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/windows");
+    let project = fresh("installer-example");
+    copy(&source.join("beispiel"), &project);
+    let project = project.to_str().unwrap();
+    jssdb(&["app", "pruefen", project]).unwrap();
+    jssdb(&["app", "ausfuehren", project]).unwrap();
+    let report = jssdb(&["app", "bericht", project, "umsatz_warengruppe"]).unwrap();
+    let guide = std::fs::read_to_string(source.join("Anleitung.html")).unwrap();
+    for group in ["Espresso", "Filterkaffee", "Tee", "Zubehör"] {
+        let line: Vec<&str> = report.lines().find(|l| l.starts_with(group)).unwrap().split_whitespace().collect();
+        let row = format!("<td>{group}</td><td>{} €</td><td>{} €</td>", line[1], line[4]);
+        assert!(guide.contains(&row), "{row} is not in the guide\n{report}");
+    }
+    // Not part of the model yet, and proposed without trouble.
+    let costs = format!("{project}/daten/Kosten_2026.csv");
+    jssdb(&["app", "vorschlag", project, &costs]).unwrap();
+    jssdb(&["app", "pruefen", project]).unwrap();
+}
+
+#[test]
 fn plans_and_sql_run_on_every_backend() {
     let want = jssdb(&["run", PLAN, "--table", ORDERS, "--backend", "reference"]).unwrap();
     for b in ["vectorized", "portable", "auto"] {

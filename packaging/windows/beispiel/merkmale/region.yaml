@@ -1,0 +1,4 @@
+merkmal: region
+typ: text
+bezeichnung: "Region"
+erlaubt: [Nord, Süd, West, Ost]
