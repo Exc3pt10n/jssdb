@@ -21,7 +21,7 @@ use jssdb_jqir::{
 };
 use jssdb_storage::{Column, ColumnData, Database, Decimals, Dictionary, Narrow, each_width, ZONE_ROWS, Zones, get_bit};
 use jssdb_types::{
-    BinnedSum, Cancel, DataType, Error, ExactSum, Result, Schema, Value, canonical_f64, cmp_f64,
+    BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Result, Schema, Value, canonical_f64, cmp_f64, to_text,
 };
 use join::JoinTable;
 use std::borrow::Cow;
@@ -311,6 +311,9 @@ fn compare_codes(op: CmpOp, codes: &[u32], d: &Dictionary, s: &str) -> Vec<u64> 
     }
 }
 
+/// Bytes that joining texts may give in one batch.
+const MAX_JOINED: usize = 1 << 28;
+
 struct Eval<'b, 'a> {
     batch: &'b Batch<'a>,
     /// Rows whose errors count: the live ones, or fewer inside an `if`.
@@ -386,11 +389,54 @@ impl<'a> Eval<'_, 'a> {
                 let b = part(b, zip(self.sel, &yes, |s, y| s & !y))?;
                 self.choose(&yes, a, b)
             }
+            Expr::Concat(..) => self.concat(e)?,
+            Expr::ToText(m, a) => {
+                let a = self.eval(a)?;
+                Vector { data: self.to_text(*m, &a), valid: a.valid }
+            }
             Expr::Text(f, a) => {
                 let a = self.eval(a)?;
                 Vector { data: self.text_fn(f, &a.data), valid: a.valid }
             }
         })
+    }
+
+    /// All texts of a chain at once, so that each is copied once.
+    fn concat(&self, e: &'a Expr) -> Result<Vector<'a>> {
+        fn chain<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+            match e {
+                Expr::Concat(a, b) => [a, b].into_iter().for_each(|e| chain(e, out)),
+                _ => out.push(e),
+            }
+        }
+        let mut parts = Vec::new();
+        chain(e, &mut parts);
+        let parts = parts.into_iter().map(|e| self.eval(e)).collect::<Result<Vec<_>>>()?;
+        let valid = parts.iter().fold(None, |all, p| both_valid(all, p.valid.clone()));
+        let some = active(self.sel, &valid);
+        let len = |i| if get_bit(&some, i) { parts.iter().map(|p| p.data.text(i).len()).sum() } else { 0 };
+        let lens: Vec<usize> = (0..self.batch.len).map(len).collect();
+        // Before it is built: a text joined with itself again and again soon exceeds any memory.
+        if lens.iter().sum::<usize>() > MAX_JOINED {
+            return Err(Error::ResourceLimit(format!("the query joins texts to more than {MAX_JOINED} bytes at once")));
+        }
+        let one = |(i, len): (usize, usize)| {
+            let mut s = String::with_capacity(len);
+            if get_bit(&some, i) {
+                parts.iter().for_each(|p| s.push_str(p.data.text(i)));
+            }
+            s.into()
+        };
+        Ok(Vector { data: Data::Str(lens.into_iter().enumerate().map(one).collect()), valid })
+    }
+
+    fn to_text(&self, m: Meaning, a: &Vector<'a>) -> Data<'a> {
+        let some = active(self.sel, &a.valid);
+        let one = |i| match get_bit(&some, i).then(|| to_text(m, &a.value(i))) {
+            Some(Value::Utf8(s)) => s.into(),
+            _ => "".into(),
+        };
+        Data::Str((0..self.batch.len).map(one).collect())
     }
 
     /// Row by row `a` where the bit in `yes` is set, else `b`.
@@ -857,8 +903,8 @@ fn infallible(e: &Expr) -> bool {
     match e {
         Expr::Column(_) | Expr::Literal(..) => true,
         Expr::Arith(..) => false,
-        Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => infallible(a) && infallible(b),
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) => infallible(a),
+        Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => infallible(a) && infallible(b),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => infallible(a),
         Expr::If(c, a, b) => infallible(c) && infallible(a) && infallible(b),
     }
 }
@@ -1055,11 +1101,11 @@ fn mark(e: &Expr, used: &mut [bool]) {
     match e {
         Expr::Column(i) => used[*i] = true,
         Expr::Literal(..) => {}
-        Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+        Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => {
             mark(a, used);
             mark(b, used);
         }
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) => mark(a, used),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => mark(a, used),
         Expr::If(c, a, b) => [c, a, b].into_iter().for_each(|e| mark(e, used)),
     }
 }

@@ -1,0 +1,7 @@
+# Wer sich mit welchem Namen anmeldet
+tabelle: nutzer_personen
+art: bestand
+schluessel: [nutzer, gueltig_ab]
+felder: [gueltig_bis, person]
+gilt: {von: gueltig_ab, bis: gueltig_bis}
+aus: umrechnungen/nutzer_personen.sql

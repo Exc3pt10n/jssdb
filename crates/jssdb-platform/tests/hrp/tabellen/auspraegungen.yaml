@@ -1,0 +1,6 @@
+tabelle: auspraegungen
+art: bestand
+schluessel: [zusatz]
+kennzahlen:
+  stufe: ganzzahl
+aus: umrechnungen/auspraegungen.sql

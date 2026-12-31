@@ -271,7 +271,8 @@ impl Client {
         Ok(Client { server, tls: config.map(Arc::new), cookie: String::new() })
     }
 
-    fn post(&mut self, path: &str, values: &[(&str, &str)]) -> Result<String, String> {
+    /// The answer of the server, which may be a refusal, or why there is none.
+    fn post(&mut self, path: &str, values: &[(&str, &str)]) -> Result<Result<String, String>, String> {
         let at = format!("{}:{}", self.server.name, self.server.port);
         let lost = |e: std::io::Error| format!("{at}: {e}");
         let stream = TcpStream::connect(&at).map_err(lost)?;
@@ -293,12 +294,12 @@ impl Client {
         if let Some(cookie) = head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")) {
             self.cookie = cookie.split(';').next().unwrap_or("").into();
         }
-        if head.starts_with("HTTP/1.1 200 ") { Ok(body.into()) } else { Err(body.into()) }
+        Ok(if head.starts_with("HTTP/1.1 200 ") { Ok(body.into()) } else { Err(body.into()) })
     }
 
     /// Send the model. Without `agreed` the server only says what would change.
     pub fn ship(&mut self, user: &str, password: &str, version: &str, files: &Files, agreed: Option<&str>) -> Result<String, String> {
-        self.post("/api/anmelden", &[("name", user), ("passwort", password)])?;
+        self.post("/api/anmelden", &[("name", user), ("passwort", password)])??;
         let mut values = vec![("version", version)];
         values.extend(agreed.map(|a| ("zustimmung", a)));
         for (name, text) in files {
@@ -307,7 +308,11 @@ impl Client {
         let done = self.post(SHIP, &values);
         // The session would end by itself, only later.
         let _ = self.post("/api/abmelden", &[]);
-        done
+        done.map_err(|e| match agreed {
+            Some(_) => format!("die Verbindung ist abgebrochen ({e}). Der Server kann trotzdem fertig geworden sein. \
+                                Derselbe Befehl ohne --ja zeigt, ob noch etwas zu ändern ist"),
+            None => e,
+        })?
     }
 }
 

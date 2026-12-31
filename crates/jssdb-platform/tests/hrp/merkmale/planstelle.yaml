@@ -1,0 +1,5 @@
+merkmal: planstelle
+typ: text
+bezeichnung: "Planstelle"
+stammdaten: planstellen
+text: planstelle_name

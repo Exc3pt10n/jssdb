@@ -24,7 +24,7 @@ offset, and a line and column. `Unsupported` means the query may be valid SQL.
 ## Supported
 
 ```
-[WITH name [(column, ...)] AS (SELECT ...), ...]
+[WITH [RECURSIVE] name [(column, ...)] AS (SELECT ...), ...]
 SELECT [DISTINCT] expr [[AS] name], *, table.*
 FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
 , ... | CROSS JOIN ... | [INNER] JOIN ... ON condition | LEFT | RIGHT | FULL [OUTER] JOIN ... ON condition
@@ -41,19 +41,27 @@ LIMIT n [OFFSET m]
   `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year', t)`,
   `TO_DATE('text', 'format')` and `TO_TIMESTAMP('text', 'format')` of constants, a date plus or
   minus days, the days between two dates, `t + INTERVAL '3' DAY` and, for constant dates, `MONTH` and `YEAR`.
-- `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `x::type` means the same. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
+- `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `x::type` means the same. `BIGINT` and `BOOLEAN` are accepted only
   for a value that already has the type or for `NULL`.
+- `CAST(x AS VARCHAR)` or `TEXT` of every type: `2027-01-31`, `2027-01-31 10:00:00.25`, `1.50` for a decimal with two places, `true`, `1.0` and `1e+20` for f64.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
+- `COALESCE(x, ...)` and `NULLIF(x, y)`.
 - `(SELECT ...)` as a value.
 - Window functions in `SELECT` and `ORDER BY`: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG(x [, rows])`, `LEAD(x [, rows])` and
   `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each with `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS UNBOUNDED PRECEDING])`.
 - `ROUND(x, places)` of i64 and decimals, the same as `CAST(x AS DECIMAL(18, places))`. With fewer places a half is rounded away from zero, as in PostgreSQL and DuckDB.
+- `a || b` joins texts and converts other types as `CAST(x AS VARCHAR)` does. It is NULL if one part is, and binds weaker than `+`, stronger than comparisons.
+  `CONCAT(a, b, ...)` leaves out what is NULL.
 - `LOWER(s)`, `UPPER(s)`.
 - `SUBSTRING(s FROM a FOR b)` or `SUBSTRING(s, a, b)`, the length being optional, for constant positions from 1.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
+- `WITH RECURSIVE r AS (SELECT ... UNION [ALL] SELECT ... FROM r JOIN ...)`: the last part runs again and again on the rows that
+  the round before added, until there are none. It reads `r` once, in `FROM`, and has no grouping, window function, outer join, `ORDER BY` or `LIMIT`.
+  The first part decides the types. `UNION` drops rows that came before, so it also ends with relations that go in a circle;
+  with `UNION ALL` such a query fails after 10,000 rounds.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
-Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, `WITH RECURSIVE`, other window functions and frames, other scalar
+Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, other window functions and frames, other scalar
 functions, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`, which only [clients of PostgreSQL](postgres.md) can use.
 Tables can be written as `public.name`, but there are no other schemas.
 
@@ -196,6 +204,9 @@ conditions are evaluated in order until one is true. The results get one type, i
 
 **LIKE** is case-sensitive, `_` stands for one character, not one byte, and there is no `ESCAPE`.
 **ILIKE** ignores case: it compares `LOWER` of both sides.
+
+**Zeros as text**: equal values give equal texts, so -0.0 becomes `0.0`, where DuckDB writes `-0.0`. A query that joins texts
+to more than 256 MiB in one batch of rows fails.
 
 **LOWER** and **UPPER** change one character at a time. A character whose other case is several characters stays as it
 is, so `UPPER('Straße')` is `STRAßE`.

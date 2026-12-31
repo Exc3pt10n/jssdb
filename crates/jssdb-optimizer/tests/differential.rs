@@ -7,7 +7,7 @@ use jssdb_execution::{VectorOptions, Backend, Limits, QueryResult, execute};
 use jssdb_jqir::{build::*, *};
 use jssdb_optimizer::{Statistics, estimate, rewrite, rewrite_eagerly};
 use jssdb_storage::{Database, Table};
-use jssdb_types::{DataType, Error, Field, Schema, Value};
+use jssdb_types::{DataType, Error, Field, Meaning, Schema, Value};
 
 struct Rng(u64);
 impl Rng {
@@ -87,6 +87,15 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
         }
         DataType::Utf8 if r.chance(8) => text_fn(if r.chance(50) { TextFn::Lower } else { TextFn::Upper }, expr(r, s, DataType::Utf8, d)),
         DataType::Utf8 if r.chance(8) => text_fn(TextFn::Substring { skip: r.below(3) as u64, take: r.pick(&[0, 1, 2, u64::MAX]) }, expr(r, s, DataType::Utf8, d)),
+        DataType::Utf8 if r.chance(12) => concat(expr(r, s, t, d), expr(r, s, t, d)),
+        DataType::Utf8 if r.chance(8) => {
+            let m = r.pick(&[Meaning::Plain, Meaning::Date, Meaning::Timestamp, Meaning::Decimal(2)]);
+            to_text(m, expr(r, s, DataType::Int64, d))
+        }
+        DataType::Utf8 if r.chance(8) => {
+            let from = r.pick(&[DataType::Bool, DataType::Float64]);
+            to_text(Meaning::Plain, expr(r, s, from, d))
+        }
         DataType::Utf8 if r.chance(40) => {
             let (p, w) = r.pick(&[("a", "x"), ("^(.)b$", "\\1"), ("", "é"), ("[^a]+", "")]);
             text_fn(TextFn::replace(p, w).unwrap(), expr(r, s, t, d))

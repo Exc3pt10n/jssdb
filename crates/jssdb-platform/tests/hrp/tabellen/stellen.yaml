@@ -1,0 +1,6 @@
+tabelle: stellen
+art: bestand
+schluessel: [stelle, gueltig_ab]
+felder: [gueltig_bis, stelle_name]
+gilt: {von: gueltig_ab, bis: gueltig_bis}
+aus: umrechnungen/stellen.sql

@@ -42,25 +42,39 @@ pub fn copy(project: &Path, db: &Database, mark: Option<&str>, to: &Path) -> Res
     if new.exists() {
         fs::remove_dir_all(&new).map_err(|e| failed(&new, &e))?;
     }
-    create_private_dir(&new).map_err(|e| failed(&new, &e))?;
+    let done = write_copy(&outer, db, mark, &new).and_then(|()| fs::rename(&new, to).map_err(|e| failed(to, &e)));
+    if done.is_err() {
+        // Tried again every hour, incomplete copies would fill the disk.
+        let _ = fs::remove_dir_all(&new);
+    }
+    done
+}
+
+fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Result<(), String> {
+    create_private_dir(new).map_err(|e| failed(new, &e))?;
+    // First, so that it is known whose copy was cut off.
+    if let Some(text) = mark {
+        fs::write(new.join(MARK), text).map_err(|e| failed(new, &e))?;
+    }
     let access = Path::new("zugang").join(crate::connect::FILE);
     let left_out = [Path::new(DATABASE), Path::new(".git"), Path::new(MARK), &access].map(|p| outer.join(p));
-    copy_files(&outer, &new, &left_out)?;
-    if let Some(text) = mark {
-        fs::write(new.join(MARK), text).map_err(|e| failed(&new, &e))?;
-    }
+    copy_files(outer, new, &left_out)?;
     let dir = new.join(DATABASE);
     let store = |e: jssdb_persist::Error| failed(&dir, &e);
     let mut copy = Store::open(&dir).map_err(store)?;
-    copy.switch_tables(db.tables().map(|(n, t)| (n.to_string(), Some(t.clone()))).collect()).map_err(store)?;
+    copy.switch_tables(db.tables().map(|(n, t)| (n.to_string(), Some(t.clone()))).collect()).map_err(|e| match e {
+        // Found while reading what is to be copied.
+        jssdb_persist::Error::Corrupt(what) => failed(outer, &format!("die Datenbank ist beschädigt: {what}")),
+        e => store(e),
+    })?;
     drop(copy);
     let check = Store::check(&dir).map_err(store)?;
     let rows = |name: &str| db.table(name).map(|t| t.rows() as u64);
     let same = check.tables.len() == db.tables().count() && check.tables.iter().all(|t| Some(t.rows + t.logged_rows) == rows(&t.table));
     if !check.is_intact() || !same {
-        return Err(failed(&new, &"die Kopie lässt sich nicht fehlerfrei lesen"));
+        return Err(failed(new, &"die Kopie lässt sich nicht fehlerfrei lesen"));
     }
-    fs::rename(&new, to).map_err(|e| failed(to, &e))
+    Ok(())
 }
 
 /// Everything but some paths: the database, which is copied otherwise, what belongs to Git, and
@@ -120,6 +134,10 @@ fn name(project: &Path) -> Result<String, String> {
 /// Make a backup in the folder `into` and say how it is called.
 pub fn back_up(project: &Path, db: &Database, into: &Path) -> Result<PathBuf, String> {
     let name = name(project)?;
+    // Left over from backups during which the platform was stopped.
+    for cut_off in folders(project, into, UNFINISHED)? {
+        fs::remove_dir_all(&cut_off).map_err(|e| failed(&cut_off, &e))?;
+    }
     let (time, to) = loop {
         let time = Timestamp::from_microsecond(now()).map_err(|e| e.to_string())?.to_zoned_datetime(TimeZone::UTC);
         let to = into.join(format!("{name}-{}", time.strftime("%Y-%m-%d-%H%M%S")));
@@ -136,6 +154,11 @@ pub fn back_up(project: &Path, db: &Database, into: &Path) -> Result<PathBuf, St
 
 /// Finished backups of the project, the oldest first.
 pub fn backups(project: &Path, into: &Path) -> Result<Vec<PathBuf>, String> {
+    folders(project, into, "")
+}
+
+/// Folders with the names of backups of the project and `end`.
+fn folders(project: &Path, into: &Path, end: &str) -> Result<Vec<PathBuf>, String> {
     let (name, origin) = (name(project)?, origin(project)?);
     let entries = match fs::read_dir(into) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -143,7 +166,7 @@ pub fn backups(project: &Path, into: &Path) -> Result<Vec<PathBuf>, String> {
     };
     let is_time = |s: &str| s.len() == 17 && s.bytes().enumerate().all(|(i, b)| if [4, 7, 10].contains(&i) { b == b'-' } else { b.is_ascii_digit() });
     let mut found: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).filter(|p| {
-        let own = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&name)?.strip_prefix('-'));
+        let own = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&name)?.strip_prefix('-')?.strip_suffix(end));
         own.is_some_and(is_time) && fs::read_to_string(p.join(MARK)).is_ok_and(|t| t.lines().any(|l| l == origin))
     }).collect();
     found.sort();

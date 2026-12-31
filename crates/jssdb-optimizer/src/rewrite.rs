@@ -67,7 +67,7 @@ fn run(plan: &ValidatedPlan, catalog: &dyn Catalog, stats: &Statistics, eager: O
             // An always-true filter was all that made the result unordered.
             root = root.filter(Expr::Literal(DataType::Bool, Value::Bool(true)));
         }
-        let new = validate(Plan { tables: plan.plan().tables.clone(), root }, catalog);
+        let new = validate(Plan { root, ..plan.plan().clone() }, catalog);
         if let Ok(new) = new
             && new.output_schema() == plan.output_schema()
         {

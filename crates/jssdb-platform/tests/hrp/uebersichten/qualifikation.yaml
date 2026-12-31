@@ -1,0 +1,9 @@
+uebersicht: qualifikation
+titel: Qualifikationen
+stichtag: waehlbar
+filter: [organisation]
+kacheln:
+  - {bericht: qualifikationen, als: zahl, breite: ganz}
+  - {bericht: verlauf, breite: ganz}
+  - qualifikationen
+  - luecken
