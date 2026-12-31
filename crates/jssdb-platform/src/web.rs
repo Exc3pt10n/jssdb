@@ -426,6 +426,13 @@ impl Web {
             return Err("das Modell enthält keine Tabellen".into());
         }
         let db = self.app().store.database().clone();
+        let missing: Vec<&str> = project.tables.iter().filter(|(n, t)| {
+            !t.file.is_empty() && db.table(n).is_none() && crate::source::find(&root, &t.file).is_ok_and(|f| f.is_empty())
+        }).map(|(_, t)| t.file.as_str()).collect();
+        if !missing.is_empty() {
+            return Err(format!("auf dem Server fehlen noch Lieferungen, denn sie werden nicht mitgeschickt: {}. Lege sie dort in den Ordner {}",
+                missing.join(", "), root.display()));
+        }
         let changes = compute(&project, &db, Load::All)?;
         let mut text = format!("Dateien:\n{}Daten:\n", ship::differences(&old, &new)).into_bytes();
         crate::command::show(&changes, &mut text)?;

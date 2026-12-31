@@ -1867,11 +1867,11 @@ fn figures_are_hidden_everywhere() {
     let users = [("max", "ohne"), ("eva", "ohne,obst"), ("ole", "ohne,voll"), ("ida", "nord,obst"), ("chef", "alles")];
     let (addr, who) = served(&f, &users);
     let get = |cookie: &str, path: &str| request(addr, "GET", path, cookie, "");
-    // The checksum in `zustand` can have any digits.
+    // Fingerprints have any digits, by chance also these.
+    let fingerprint = |t: &str| t.len() >= 16 && t.bytes().all(|b| b.is_ascii_hexdigit());
     let secret = |text: &str| {
-        let (before, state) = text.split_once("\"zustand\":\"").unwrap_or((text, ""));
-        let text = format!("{before}{}", state.split_once('"').map_or("", |s| s.1));
-        ["777", "888", "999", "543", "arge", "uote", "doppelt", "rest"].iter().any(|s| text.contains(s))
+        let mut parts = text.split('"').filter(|t| !fingerprint(t));
+        parts.any(|t| ["777", "888", "999", "543", "arge", "uote", "doppelt", "rest"].iter().any(|s| t.contains(s)))
     };
     assert!(told[0].0.contains("menge") && !secret(&told[0].0), "{told:?}");
     assert!(told[1].0.contains("nicht freigegeben. Freigegeben sind: summe"), "{told:?}");
@@ -2125,7 +2125,19 @@ fn other_computers_need_encryption_and_users() {
     assert!(ask(&first, "erster.test", page).is_err());
     std::thread::sleep(std::time::Duration::from_millis(50));
     f.write("cert.pem", "kaputt");
-    assert!(ask(&second, "zweiter.test", "GET / HTTP/1.1\r\nHost: zweiter.test").is_ok());
+    let again = "GET / HTTP/1.1\r\nHost: zweiter.test";
+    assert!(ask(&second, "zweiter.test", again).is_ok());
+    // What was in the way may be put right without a new time of the file, such as its rights.
+    let third = make("dritter.test");
+    let (secret, time) = (fs::read(&key).unwrap(), fs::metadata(&key).unwrap().modified().unwrap());
+    let key_file = |bytes: &[u8]| {
+        fs::write(&key, bytes).unwrap();
+        fs::File::options().append(true).open(&key).unwrap().set_modified(time).unwrap();
+    };
+    key_file(b"kaputt");
+    assert!(ask(&second, "zweiter.test", again).is_ok());
+    key_file(&secret);
+    assert!(ask(&third, "dritter.test", "GET / HTTP/1.1\r\nHost: dritter.test").is_ok());
 }
 
 #[test]
@@ -2164,8 +2176,23 @@ fn a_backup_becomes_a_project_again() {
     let middle = bytes.len() / 2;
     bytes[middle] ^= 1;
     fs::write(&table, bytes).unwrap();
-    f.app(&["wiederherstellen", &format!("@s/{made}"), "@neu"]).unwrap_err();
-    assert!(!f.0.join("neu").exists());
+    let refused = f.app(&["wiederherstellen", &format!("@s/{made}"), "@neu"]).unwrap_err();
+    assert!(refused.contains("damaged") && refused.contains(&made), "{refused}");
+    // Nothing is left of it, for it may be tried often.
+    assert!(!f.0.join("neu").exists() && !f.0.join("neu.unfertig").exists());
+}
+
+#[test]
+fn a_backup_that_was_cut_off_is_cleared_away() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let mark = |project: &str| format!("Projekt: {}\n", f.0.canonicalize().unwrap().join(project).display());
+    f.write("s/p-2026-01-01-000000.unfertig/sicherung.txt", mark("p"));
+    f.write("s/p-2026-01-02-000000.unfertig/sicherung.txt", mark("anderswo/p"));
+    f.ok(&["sichern", "@p", "@s"]);
+    let left = |name: &str| f.0.join("s").join(name).exists();
+    assert!(!left("p-2026-01-01-000000.unfertig") && left("p-2026-01-02-000000.unfertig"));
+    assert_eq!(fs::read_dir(f.0.join("s")).unwrap().count(), 2);
 }
 
 #[test]
@@ -2293,6 +2320,58 @@ fn a_model_is_shipped_to_a_server() {
     git(&["commit", "-qam", "3"]);
     assert!(ship("chef", &chef, &[]).unwrap_err().contains("liefert 'region' nicht"));
     assert!(f.read("server/umrechnungen/a.sql").contains('*'));
+}
+
+#[test]
+fn a_server_can_begin_with_nothing_but_users() {
+    let f = with_roles();
+    assert!(f.app(&["nutzer", "@server", "chef", "--rollen", "alles"]).unwrap_err().contains("gibt es nicht"));
+    let root = f.0.join("server");
+    fs::create_dir(&root).unwrap();
+    assert!(f.app(&["starten", "@server", "--port", "0"]).is_err());
+    let out = f.ok(&["nutzer", "@server", "chef", "--rollen", "alles"]);
+    let password = out.lines().find_map(|l| l.strip_prefix("Passwort: ")).unwrap();
+    let store = Store::open(root.join("datenbank")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let options = Options { tls: None, backups: Some(f.0.join("vorher")) };
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
+    let files = jssdb_platform::shipping::files(&f.0.join("p")).unwrap();
+    let ship = |agreed: Option<&str>| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("chef", password, "1", &files, agreed);
+    let missing = ship(None).unwrap_err();
+    assert!(missing.contains("fehlen noch Lieferungen") && missing.contains("daten/"), "{missing}");
+    fs::create_dir(f.0.join("server/daten")).unwrap();
+    for file in fs::read_dir(f.0.join("p/daten")).unwrap().map(|e| e.unwrap().path()) {
+        fs::copy(&file, f.0.join("server/daten").join(file.file_name().unwrap())).unwrap();
+    }
+    let preview = ship(None).unwrap();
+    let print = preview.rsplit("--ja ").next().unwrap().trim();
+    assert!(ship(Some(print)).unwrap().starts_with("Ausgeliefert."));
+    assert!(f.0.join("server/umrechnungen/a.sql").exists());
+}
+
+#[test]
+fn whoever_ships_learns_that_the_end_is_unknown() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    // Signs in, and is gone when the model comes.
+    std::thread::spawn(move || {
+        for (n, stream) in listener.incoming().enumerate() {
+            let mut stream = stream.unwrap();
+            let mut got: Vec<u8> = Vec::new();
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut some = [0; 1000];
+                let n = stream.read(&mut some).unwrap();
+                got.extend(&some[..n]);
+            }
+            if n % 3 == 0 {
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n{}").unwrap();
+            }
+        }
+    });
+    let ship = |agreed| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("a", "b", "1", &std::collections::BTreeMap::default(), agreed).unwrap_err();
+    assert!(ship(Some("0")).contains("ohne --ja"));
+    assert!(!ship(None).contains("--ja"));
 }
 
 #[test]
