@@ -54,6 +54,10 @@ Models grow by extending them. `jssdb app katalog` lists what a project has: eac
 - **What is missing**, with names that sound similar.
 - **On what a report can be built**: the view that has most of it, how it gets the rest, for example by one more table in `vereint` or by `stammdaten`, and reports that show some of it already.
 
+Common other words lead to a name, too, such as `Einnahmen` to a figure called `erloes`. The answer says that it is called differently, because only people know whether both mean the same. A quarter or a weekday that is no `Merkmal` yet but follows from one comes with the file to write.
+
+`vorschlag` and `pruefen` give the same help by themselves: a proposal asks whether a new name means a known figure or `Merkmal`, and an error about an unknown name suggests the one that means the same or how to compute the part of the time.
+
 It changes nothing. Files above 20 MB are not searched. Assistants with [read access](#read-access-mcp) get the same without a look into the files.
 
 `jssdb app verwendung verkauf NAME` shows what a part is built on and everything that follows from it, with file and line. `NAME` is anything that has a name, or a single column:
@@ -135,6 +139,10 @@ Columns that are only new touch nothing that is there. A query is compared colum
 - reports on one view that give two formulas the same name.
 
 If both are there on purpose, name the one in the `beschreibung` of the other and say how they differ. Then the hint disappears, and whoever reads the model next knows why. At most ten are shown. Two queries that differ only in which rows they leave out are not found.
+
+### What nothing uses
+
+`pruefen` also hints at tables that nobody reads and at views without a report or planning, such as those left behind by a proposal. A table with a `beschreibung`, or named in that of another, is there on purpose. At most five are shown, and none before the model has a first report. Figures that are loaded but in no report yet are named in one line that is no hint: they can stay, and the next report can begin with them. `vorschlag` says which reports and plannings it only added as a suggestion.
 
 ## Files
 
@@ -248,6 +256,8 @@ What the `*` stands for can be a column: `jahr: {typ: ganzzahl, aus_dateiname: j
 **Numbers that begin again.** If each file counts from 1 and the key is only that number, a later file replaces the rows of the earlier ones. So `vorschlag` puts the year or month from the name of such a file into the key and asks. For models that exist already, a run gives a warning: with several files, if most of the rows of a later file that meet a known key differ from the old ones in more than half of their columns, and with a single source, if that also holds for at least three rows and half of the delivery. Files that correct earlier rows rarely look like that.
 
 **Complete extracts.** Every delivery is added to those before it. If a file has everything each time, a row that is missing in the new one must go, such as a relation that ended or was deleted. `lieferung: vollstaendig` in the file of the table says so: the new file takes the place of what came before, and tables that read it are computed anew. Of several files that fit a pattern only the last one by name counts. An older file that comes back counts again. A file without any usable row is refused, because it would empty the table.
+
+**Rows that come again.** Without that line, such a file is counted twice wherever its rows are added up: in `bewegungen` and in figures with `addieren`. No single row looks wrong, so preview, run and monitor give a warning if a delivery repeats at least half of one of the four before it. They name both ways out: `lieferung: vollstaendig` if each file has everything, or a `bestand` with a key if the files only overlap. Up to 4,096 rows of each earlier delivery are compared, so large files cost little more. Equal rows can be normal, such as two sales of the same thing on one day. If rows occur so often within the new file that as many equal ones could be chance, there is no warning. There is none either if a column comes from the name of the file, because then the rows differ.
 
 **Months side by side.** Columns that say the same thing about different months, versions or regions become rows while the file is read:
 

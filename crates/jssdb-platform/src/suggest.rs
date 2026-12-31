@@ -1207,7 +1207,11 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
             "Eine Zeile ist eindeutig durch: {}. Kommt sie noch einmal, ersetzt sie die alte. Stimmt das?", key_names.join(", "))),
         _ if found.stream.is_some() => {}
         _ => s.questions.push(
-            "Ich finde keinen eindeutigen Schlüssel. Deshalb zählt jede Zeile, auch wenn eine neue Lieferung alte Zeilen wiederholt. Stimmt das?".into()),
+            match found.raw.contains("datei: ") {
+                true => format!("Ich finde keinen eindeutigen Schlüssel. Deshalb zählt jede Zeile. Enthält eine neue Datei auch die alten Zeilen wieder? Dann ergänze \
+                                 tabellen/{raw_table}.yaml um 'lieferung: vollstaendig', sonst zählen sie doppelt"),
+                false => "Ich finde keinen eindeutigen Schlüssel. Deshalb zählt jede Zeile, auch wenn eine neue Lieferung alte Zeilen wiederholt. Stimmt das?".into(),
+            }),
     }
     if let ([k], None, Kind::State) = (&key[..], &master, kind) && p.traits.contains_key(&k.name) && !measures.is_empty() {
         s.questions.push(format!(

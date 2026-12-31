@@ -3,7 +3,7 @@
 
 use crate::database::origins;
 use crate::extend::{choose_others, pieces, recipes};
-use crate::meaning::{comparable, similar};
+use crate::meaning::{comparable, same_sense, similar};
 use crate::model::{How, Kind, Problem, Project, Table};
 use crate::source::fits;
 use crate::uses::Uses;
@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const MOST: usize = 10;
 
 /// Whether a description tells the reader about the other thing, so that both are there on purpose.
-fn names(about: &str, other: &str) -> bool {
+pub fn names(about: &str, other: &str) -> bool {
     about.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case(other))
 }
 
@@ -157,14 +157,14 @@ fn figures(p: &Project, uses: &Uses) -> Vec<Problem> {
     out
 }
 
-/// `Merkmale` with names that differ only in their ending.
+/// `Merkmale` with names that differ only in their ending, or are other words for the same.
 fn traits(p: &Project) -> Vec<(&String, &String, Problem)> {
     let own = p.traits.iter().filter(|(_, t)| t.derived.is_none() && t.attribute.is_none() && comparable(t.ty));
     let together = |a: &str, b: &str| p.tables.values().any(|t| {
         let has = |n: &str| t.key.iter().chain(&t.attributes).any(|k| k.0 == n);
         has(a) && has(b)
     });
-    pairs(own).into_iter().filter(|((a, x), (b, y))| x.ty == y.ty && similar(a, b) && !together(a, b) && !meant((a, &x.about), (b, &y.about))).map(|((a, _), (b, t))| (a, b, Problem {
+    pairs(own).into_iter().filter(|((a, x), (b, y))| x.ty == y.ty && (similar(a, b) || same_sense(a, b)) && !together(a, b) && !meant((a, &x.about), (b, &y.about))).map(|((a, _), (b, t))| (a, b, Problem {
         file: format!("merkmale/{b}.yaml"),
         line: t.line,
         message: format!("'{b}' und '{a}' klingen nach demselben Merkmal. Dann nimm überall eines davon, sonst können Berichte die Tabellen nicht verbinden. {}", purpose(b, a)),

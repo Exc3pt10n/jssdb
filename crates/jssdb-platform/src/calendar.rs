@@ -1,7 +1,7 @@
 //! `Merkmale` that follow from another one: the year of a month, the month of a day.
 
 use crate::allowed::{Domain, Span};
-use crate::model::Type;
+use crate::model::{Project, Trait, Type};
 use jssdb_types::time::civil;
 use jssdb_types::{Meaning, Value};
 
@@ -71,6 +71,26 @@ pub struct Derived {
     pub begins: i64,
     /// Whether a year is named after the one in which it ends.
     pub by_end: bool,
+}
+
+impl Project {
+    /// The `Merkmal` from which a part of the time follows that the model does not have yet, with the name of the part.
+    pub fn follows_from(&self, part: &str) -> Option<(&'static str, &str)> {
+        let (name, part) = Part::NAMES.into_iter().find(|(n, _)| *n == part || part.strip_prefix(n).is_some_and(|rest| ["e", "s"].contains(&rest)))?;
+        if self.traits.contains_key(name) || self.hierarchies.contains_key(name) || self.tables.values().any(|t| t.fields.iter().any(|f| f.name == name)) {
+            return None;
+        }
+        let stored = |n: &str| self.tables.values().filter(|t| t.key.iter().chain(&t.attributes).any(|k| k.0 == n)).count();
+        let can = |n: &str, t: &Trait| match part {
+            Part::Day | Part::Hour => t.ty.meaning == Meaning::Timestamp,
+            Part::Weekday | Part::Month => self.is_day(n),
+            _ => self.is_day(n) || t.derived.as_ref().map_or(t.allowed == Some(Domain::Months), |d| d.part == Part::Month),
+        };
+        // What most tables have helps most reports, and a month rather than one of many days.
+        let all = self.traits.iter().filter(|(n, t)| can(n, t)).map(|(n, t)| ((stored(n), !self.is_day(n), t.derived.is_none()), n));
+        let ((stored, ..), of) = all.max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(a.1)))?;
+        (stored > 0).then_some((name, of.as_str()))
+    }
 }
 
 /// In microseconds.

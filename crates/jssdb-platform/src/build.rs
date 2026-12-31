@@ -24,6 +24,7 @@ use std::time::SystemTime;
 
 mod buckets;
 mod gather;
+mod repeated;
 pub mod stream;
 
 /// Columns that `Rohdaten` have besides those of the file.
@@ -375,6 +376,17 @@ fn load_raw(
         Some(o) => load_from_database(p, name, t, o, old, bases, errors, &mut notes, links, room)?,
         None => load_delivery(p, name, t, old, bases, errors, &mut notes, room)?,
     };
+    if let (None, false) = (&t.origin, t.whole) {
+        // With a changed model all deliveries are new.
+        let (before, added) = match &c.what {
+            What::Nothing => (None, None),
+            What::All(all) => (None, Some(all)),
+            What::Part(_, added) => (old, Some(added)),
+        };
+        if let Some(added) = added {
+            notes.warnings.extend(repeated::warnings(p, name, t, before, added)?);
+        }
+    }
     c.warnings.extend(notes.warnings);
     c.work = Work { read: Some(notes.read as i64), aside: notes.aside as i64, ..Work::default() };
     Ok(c)
