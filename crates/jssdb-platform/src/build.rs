@@ -724,6 +724,12 @@ pub fn compute(p: &Project, db: &Database, anew: bool) -> Result<Vec<Change>, St
         c.what.apply(name, &mut db)?;
         changes.push(c);
     }
+    // Only now, because Stammdaten may be computed after the tables that need them.
+    for c in changes.iter_mut().filter(|c| !matches!(c.what, What::Nothing)) {
+        if let Some(t) = p.tables.get(&c.table) {
+            c.warnings.extend(crate::allowed::warnings(p, &c.table, t, &db)?);
+        }
+    }
     for (name, plan) in &p.plannings {
         let (journal, schema) = (Journal::table(name), journal_schema(p, plan).ok_or("das Modell ist nicht gültig")?);
         match db.table(&journal) {
