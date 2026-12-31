@@ -317,6 +317,34 @@ time. The first `INSERT ... SELECT` of a whole row took 264 ms instead of 53, as
 Entries of the platform's planning (`measure_planning`, 5M rows, four runs of each program in turn) take as long as before: medians of
 20.1 to 23.0 ms against 19.3 to 22.9 with all sums anew, and 11.7 to 13.0 against 11.5 to 12.3 with the sums of the actual values kept.
 
+## Tables larger than memory
+
+31 December 2026, a cloud machine with 4 threads. A made-up table of goods movements with 60M rows and 8 columns (3.5 GB as CSV), 5,000 articles
+and 2M customers. A control group limits each process to 1 GiB, *with* the pages that the system keeps of files, and the
+files were dropped from memory before each run. JSSDB with `--cache 400 --memory 400`, DuckDB 2.0.1 with `memory_limit` 700 MB. One run each, in seconds.
+
+| | JSSDB | DuckDB |
+|---|--:|--:|
+| Import of the CSV file | 20.5 | 13.3 |
+| Size of the database | 4.3 GB | 0.9 GB |
+| Three sums by region | 1.15 | 0.40 |
+| Sum since a date | 0.49 | 0.14 |
+| Sum of a range of ids | 0.35 | 0.12 |
+| Sums by year, month and article group (join) | 1.39 | 0.46 |
+| Sums by country (join with 2M customers) | 0.97 | 1.49 |
+| Sums of 2M customers, the 5 largest | 5.7 | 3.5 |
+| The 5 largest rows | 2.0 | 0.3 |
+| Count of 60M different texts | 15.5 | 4.8 |
+| The table joined with itself | 4.5 | 3.7 |
+
+Before, the import and all queries with large groupings and joins failed under this limit. DuckDB is ahead mostly because it compresses its file, which then fits
+into the limit, while JSSDB reads 8 bytes per number.
+
+Appending the same 60M rows once more took 34 s, a checkpoint of the then 120M rows (8.5 GB) 24 s, and four aggregates over them, one of them
+`count(DISTINCT kunde)`, 5.4 s, all with the same limit.
+
+With 5M rows, which fit, eight of these queries take as long as before (best of 9 to 12 runs, differences in both directions within the spread of 5 to 10 %).
+
 ## Joins and LIKE
 
 31 December 2026, a cloud machine with 4 threads, TPC-H-like queries (`measure_tpch`), medians of 5 to 9 runs in ms. The machine was

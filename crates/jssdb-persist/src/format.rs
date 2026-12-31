@@ -3,7 +3,7 @@
 //! with the bytes really present before memory is reserved for them.
 
 use crate::{Error, Result};
-use jssdb_storage::{Column, ColumnData, Dictionary, Table};
+use jssdb_storage::{Coder, Column, ColumnData, Dictionary, Table, ZONE_ROWS, parallel};
 use jssdb_types::{DataType, Schema};
 use std::io::{self, Read, Write};
 
@@ -171,11 +171,15 @@ fn each_piece(rows: usize, f: impl FnMut(std::ops::Range<usize>) -> io::Result<(
 
 /// Validity words if present, then bool words, values, or (codes and) text offsets and text.
 pub(crate) fn write_column(c: &Column, out: &mut dyn Write) -> io::Result<()> {
+    write_array(out, c.validity().unwrap_or(&[]), u64::to_le_bytes)?;
+    write_values(c, out)
+}
+
+fn write_values(c: &Column, out: &mut dyn Write) -> io::Result<()> {
     let text = |out: &mut dyn Write, offsets: &[usize], bytes: &str| {
         write_array(out, offsets, |o| (o as u64).to_le_bytes())?;
         out.write_all(bytes.as_bytes())
     };
-    write_array(out, c.validity().unwrap_or(&[]), u64::to_le_bytes)?;
     match c.data() {
         ColumnData::Bool(b) => write_array(out, b, u64::to_le_bytes),
         ColumnData::Int64(d) => write_array(out, d, i64::to_le_bytes),
@@ -194,6 +198,75 @@ pub(crate) fn write_column(c: &Column, out: &mut dyn Write) -> io::Result<()> {
             text(out, d.offsets(), d.bytes())
         }
     }
+}
+
+/// `write_column` for a column that is not loaded, without loading it. Returns its layout.
+pub(crate) fn write_in_pieces(c: &Column, out: &mut dyn Write) -> Result<Layout> {
+    let threads = parallel::available();
+    // Pass on what `f` makes of each piece, in order.
+    fn pass<T: Send>(c: &Column, threads: usize, f: impl Fn(&Column) -> T + Sync, mut take: impl FnMut(T) -> io::Result<()>) -> Result<()> {
+        let pieces: Vec<_> = (0..c.len()).step_by(ZONE_ROWS).map(|at| at..c.len().min(at + ZONE_ROWS)).collect();
+        for some in pieces.chunks(4 * threads) {
+            for done in parallel::map(some.iter(), threads, |r| c.piece((*r).clone()).map(|p| f(&p))) {
+                take(done?)?;
+            }
+        }
+        Ok(())
+    }
+    let bytes = |p: &Column| {
+        let mut v = Vec::new();
+        match p.data() {
+            ColumnData::Dictionary { codes, .. } => write_array(&mut v, codes, u32::to_le_bytes),
+            _ => write_values(p, &mut v),
+        }
+        .expect("nothing fails in memory");
+        v
+    };
+    let coder = c.whole_dictionary()?.map(Coder::new);
+
+    let (mut validity, mut any) = (Vec::new(), false);
+    if c.may_have_nulls() {
+        pass(c, threads, |p| (p.len(), p.validity().map(<[u64]>::to_vec)), |(n, v)| {
+            any |= v.is_some();
+            // All pieces but the last fill their words.
+            validity.extend(v.unwrap_or_else(|| (0..n.div_ceil(64)).map(|w| !0 >> (64 - (n - 64 * w).min(64))).collect()));
+            Ok(())
+        })?;
+        if any {
+            write_array(out, &validity, u64::to_le_bytes)?;
+        }
+    }
+    let (mut text, mut entries) = (0, None);
+    match coder {
+        Some(coder) => {
+            pass(c, threads, |p| bytes(&coder.encode(p)), |b| out.write_all(&b))?;
+            let d = coder.dictionary();
+            write_array(out, d.offsets(), |o| (o as u64).to_le_bytes())?;
+            out.write_all(d.bytes().as_bytes())?;
+            (text, entries) = (d.bytes().len() as u64, Some(d.len() as u64));
+        }
+        None if c.data_type() == DataType::Utf8 => {
+            write_array(out, &[0u64], u64::to_le_bytes)?;
+            // The ends of the texts, counted from the beginning of the piece.
+            let ends = |p: &Column| {
+                let mut at = 0;
+                let one = |r| {
+                    at += p.text(r).map_or(0, str::len) as u64;
+                    at
+                };
+                (0..p.len()).map(one).collect::<Vec<u64>>()
+            };
+            pass(c, threads, ends, |mut e| {
+                e.iter_mut().for_each(|e| *e += text);
+                text = e.last().copied().unwrap_or(text);
+                write_array(out, &e, u64::to_le_bytes)
+            })?;
+            let texts = |p: &Column| (0..p.len()).filter_map(|r| p.text(r)).collect::<String>();
+            pass(c, threads, texts, |t| out.write_all(t.as_bytes()))?;
+        }
+        None => pass(c, threads, bytes, |b| out.write_all(&b))?,
+    }
+    Ok(Layout { validity: any, text, entries })
 }
 
 fn reserve<T>(n: u64) -> Result<Vec<T>> {

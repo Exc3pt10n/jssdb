@@ -295,6 +295,8 @@ fn campaign(part: u64) {
         ("simd", base),
         ("portable/1 thread", VectorOptions::portable().with_threads(1)),
         ("batch 64/3 threads", base.with_batch(64).with_threads(3)),
+        ("temporary files", base.with_threads(2).with_spill(0)),
+        ("temporary files, some in memory", base.with_batch(64).with_threads(1).with_spill(3_000)),
     ];
     let (mut ok, mut failed, mut non_empty) = (0u64, 0u64, 0u64);
     for case in 0..cases {
@@ -539,7 +541,10 @@ fn large_input_paths_match_reference() {
         }).into();
         let want = want.join().unwrap();
         assert!(want[7].is_err());
-        for got in &got {
+        let spilled = [(3, 0, &db), (4, 200_000, codes), (1, 3_000_000, plain)].map(|(threads, share, db)| {
+            results(db, Backend::Vectorized(VectorOptions::default().with_threads(threads).with_spill(share)))
+        });
+        for got in got.iter().chain(&spilled) {
             for (i, (a, b)) in want.iter().zip(got).enumerate() {
                 assert!(agree(a, b), "plan {i}: {}", print(&plans[i].clone().into_plan(&db)));
             }
@@ -674,8 +679,10 @@ fn build_rows_count_against_the_limit() {
         for threads in [1, 4] {
             let o = Backend::Vectorized(VectorOptions::default().with_batch(64).with_threads(threads));
             let run = |bytes| execute(&v, &db, o, Limits { max_bytes: bytes });
-            assert!(run(1 << 20).is_ok());
-            assert!(matches!(run(12_000), Err(Error::ResourceLimit(_))));
+            let want = run(1 << 20).unwrap();
+            // Partitions are smaller, but need memory, too.
+            assert!(run(12_000).unwrap().same_as(&want));
+            assert!(matches!(run(1_000), Err(Error::ResourceLimit(_))));
         }
     }
 }

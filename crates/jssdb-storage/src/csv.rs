@@ -2,8 +2,8 @@
 //! straight into typed column parts on all threads and joined at the end. Only
 //! finding the cuts needs a single pass in order, because of quoted line breaks.
 
-use crate::chunks::{Chunk, Plain, join};
-use crate::{Table, parallel};
+use crate::chunks::{Chunk, Plain};
+use crate::{Part, Room, Spool, Table, parallel};
 use jssdb_types::{Error, Field, Meaning, Result, Schema};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,13 +32,13 @@ pub fn read_csv(input: impl Read + Send) -> Result<Table> {
 /// affects the result.
 #[doc(hidden)]
 pub fn read_csv_with(input: impl Read + Send, chunk_bytes: usize, threads: usize) -> Result<Table> {
-    load(input, chunk_bytes, threads, &CsvOptions::default())
+    load(input, chunk_bytes, threads, &CsvOptions::default(), Room::default())
 }
 
-/// `read_csv_as` with a chosen chunk size and thread count.
+/// `read_csv_in` with a chosen chunk size and thread count.
 #[doc(hidden)]
-pub fn read_csv_as_with(input: impl Read + Send, chunk_bytes: usize, threads: usize, options: &CsvOptions) -> Result<Table> {
-    load(input, chunk_bytes, threads, options)
+pub fn read_csv_as_with(input: impl Read + Send, chunk_bytes: usize, threads: usize, options: &CsvOptions, room: Room) -> Result<Table> {
+    load(input, chunk_bytes, threads, options, room)
 }
 
 /// How a CSV file is written, and what its columns are.
@@ -62,13 +62,18 @@ impl Default for CsvOptions<'_> {
 /// `read_csv` for other kinds of CSV. The table has the columns that the file has. A byte order
 /// mark at the beginning is skipped.
 pub fn read_csv_as(input: impl Read + Send, options: &CsvOptions) -> Result<Table> {
+    read_csv_in(input, options, Room::default())
+}
+
+/// `read_csv_as`, but what there is no room for in memory goes to a temporary file. The columns of the table then stay there.
+pub fn read_csv_in(input: impl Read + Send, options: &CsvOptions, room: Room) -> Result<Table> {
     if !options.delimiter.is_ascii() || matches!(options.delimiter, b'"' | b'\n' | b'\r') {
         return Err(Error::Storage("this character cannot separate csv fields".into()));
     }
-    load(input, CHUNK_BYTES, parallel::available(), options)
+    load(input, CHUNK_BYTES, parallel::available(), options, room)
 }
 
-fn load(input: impl Read + Send, chunk_bytes: usize, threads: usize, options: &CsvOptions) -> Result<Table> {
+fn load(input: impl Read + Send, chunk_bytes: usize, threads: usize, options: &CsvOptions, room: Room) -> Result<Table> {
     let delimiter = options.delimiter;
     let mut chunks = Chunks { input, size: chunk_bytes.max(1), delimiter, rest: Vec::new(), ended: false };
     let mut first = chunks.next().unwrap_or(Ok(Vec::new())).map_err(unreadable)?;
@@ -85,27 +90,30 @@ fn load(input: impl Read + Send, chunk_bytes: usize, threads: usize, options: &C
     let body = first[records.at..].to_vec();
 
     let threads = if chunks.ended { 1 } else { threads };
-    let failed = AtomicBool::new(false);
+    let (failed, spool) = (AtomicBool::new(false), Spool::new(room));
     // Chunks are taken in order and always finished, so the first error in the
     // file is found even if a later one stops the reading.
     let chunks = std::iter::once(Ok(body)).chain(chunks).take_while(|_| !failed.load(Ordering::Relaxed));
     let parsed = parallel::map(chunks, threads, |chunk| {
-        let parsed = chunk.map(|c| parse(&c, &fields, delimiter));
-        if !matches!(parsed, Ok(Ok(_))) {
+        let parsed = chunk.map(|c| {
+            let parts = parse(&c, &fields, delimiter)?;
+            let rows = parts[0].len;
+            Ok((rows, parts.into_iter().map(|p| spool.put(p)).collect::<Result<Vec<_>>>()))
+        });
+        if !matches!(parsed, Ok(Ok((_, Ok(_))))) {
             failed.store(true, Ordering::Relaxed);
         }
         parsed
     });
 
-    let mut columns: Vec<Vec<Chunk>> = fields.iter().map(|_| Vec::with_capacity(parsed.len())).collect();
+    let mut columns: Vec<Vec<Part>> = fields.iter().map(|_| Vec::with_capacity(parsed.len())).collect();
     let mut rows = 0;
     for chunk in parsed {
-        let parts = chunk.map_err(unreadable)?.map_err(|(row, m)| bad_record(rows + row + 1 + headers, m))?;
-        rows += parts[0].len;
-        columns.iter_mut().zip(parts).for_each(|(c, p)| c.push(p));
+        let (n, parts) = chunk.map_err(unreadable)?.map_err(|(row, m)| bad_record(rows + row + 1 + headers, m))?;
+        rows += n;
+        columns.iter_mut().zip(parts?).for_each(|(c, p)| c.push(p));
     }
-    let columns = parallel::map(columns.into_iter(), threads.min(fields.len()), join);
-    Table::new(Schema::new(fields), columns)
+    spool.table(fields, columns, threads)
 }
 
 fn unreadable(e: io::Error) -> Error {

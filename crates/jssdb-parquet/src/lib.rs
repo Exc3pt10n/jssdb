@@ -7,8 +7,8 @@ mod types;
 pub use types::ReadAs;
 
 use decode::Values;
-use jssdb_storage::{Chunk, Column, Table, parallel};
-use jssdb_types::{Error, Field, Result, Schema};
+use jssdb_storage::{Part, Room, Spool, Table, parallel};
+use jssdb_types::{Error, Field, Result};
 use parquet::basic::Compression;
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader};
 use std::collections::BTreeMap;
@@ -48,12 +48,21 @@ pub fn is_parquet(mut input: impl Read + Seek) -> io::Result<bool> {
 ///
 /// Besides the table, this holds one compressed column chunk per thread.
 pub fn read_parquet(input: impl Read + Seek + Send, options: &Options) -> Result<Table> {
-    read_parquet_with(input, options, parallel::available())
+    read_parquet_in(input, options, Room::default())
+}
+
+/// `read_parquet`, but what there is no room for in memory goes to a temporary file. The columns of the table then stay there.
+pub fn read_parquet_in(input: impl Read + Seek + Send, options: &Options, room: Room) -> Result<Table> {
+    load(input, options, parallel::available(), room)
 }
 
 /// `read_parquet` with a chosen thread count, which does not affect the result.
 #[doc(hidden)]
-pub fn read_parquet_with(mut input: impl Read + Seek + Send, options: &Options, threads: usize) -> Result<Table> {
+pub fn read_parquet_with(input: impl Read + Seek + Send, options: &Options, threads: usize) -> Result<Table> {
+    load(input, options, threads, Room::default())
+}
+
+fn load(mut input: impl Read + Seek + Send, options: &Options, threads: usize, room: Room) -> Result<Table> {
     let (meta, data_end) = metadata(&mut input)?;
     let columns = columns(&meta, options)?;
     let mut groups = Vec::new();
@@ -69,7 +78,7 @@ pub fn read_parquet_with(mut input: impl Read + Seek + Send, options: &Options, 
 
     // One piece of work is one column of one row group. They are taken in order and always
     // finished, so the first error is found even if a later one stops the reading.
-    let failed = AtomicBool::new(false);
+    let (failed, spool) = (AtomicBool::new(false), Spool::new(room));
     let work = groups.iter().flat_map(|g| columns.iter().map(move |c| (g, c)));
     let work = work.take_while(|_| !failed.load(Ordering::Relaxed)).map(|((group, first, rows), column)| {
         let chunk = group.column(column.leaf);
@@ -84,20 +93,19 @@ pub fn read_parquet_with(mut input: impl Read + Seek + Send, options: &Options, 
                 Error::Storage(format!("column '{}'{row}: {m}", column.field.name))
             })
         });
+        let done = done.and_then(|c| spool.put(c));
         if done.is_err() {
             failed.store(true, Ordering::Relaxed);
         }
         done
     });
 
-    let mut chunks: Vec<Vec<Chunk>> = columns.iter().map(|_| Vec::with_capacity(groups.len())).collect();
+    let mut chunks: Vec<Vec<Part>> = columns.iter().map(|_| Vec::with_capacity(groups.len())).collect();
     for (i, chunk) in decoded.into_iter().enumerate() {
         chunks[i % columns.len()].push(chunk?);
     }
     let fields: Vec<Field> = columns.into_iter().map(|c| c.field).collect();
-    let work = fields.iter().map(|f| f.ty).zip(chunks);
-    let joined = parallel::map(work, threads.min(fields.len()), |(ty, chunks)| Column::from_chunks(ty, chunks));
-    Table::new(Schema::new(fields), joined.into_iter().collect::<Result<_>>()?)
+    spool.table(fields, chunks, threads)
 }
 
 fn damaged(what: impl std::fmt::Display) -> Error {

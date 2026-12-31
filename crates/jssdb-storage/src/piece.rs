@@ -11,7 +11,8 @@ use crate::{Bits, Column, ColumnData, ColumnStats, Dictionary, Zones};
 use jssdb_types::{DataType, Result};
 use std::ops::Range;
 
-fn bare(data: ColumnData, validity: Option<Bits>, len: usize) -> Column {
+/// Without statistics and zones.
+pub(crate) fn bare(data: ColumnData, validity: Option<Bits>, len: usize) -> Column {
     let count = |v: &Bits| v.iter().map(|w| w.count_ones() as usize).sum::<usize>();
     let validity = validity.filter(|v| count(v) < len);
     Column::own(Values { data, validity, len, stats: ColumnStats::default(), zones: Zones::None })
