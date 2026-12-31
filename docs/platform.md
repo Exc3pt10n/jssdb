@@ -11,6 +11,9 @@ jssdb app vorschlag  verkauf Absatz.csv     (or Excel, Parquet) propose a model 
 jssdb app anleitung  verkauf                write or renew the guide for AI assistants
 jssdb app mcp        verkauf                read access for AI assistants, which start it themselves
 jssdb app pruefen    verkauf                check all files, without data
+jssdb app katalog    verkauf                show what the model has already
+jssdb app suche      verkauf Umsatz Region  show what of it is there, and how to extend the model by the rest
+jssdb app verwendung verkauf absatz.menge   show what depends on a part or column of it
 jssdb app vorschau   verkauf                show what a run would change
 jssdb app ausfuehren verkauf                load new deliveries, compute the tables
 jssdb app bericht    verkauf absatz_bericht show a report
@@ -34,7 +37,35 @@ Months in text, such as `02.2027` or `2027-02`, become numbers like 202702 under
 
 An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1. A line that begins with `Hinweis:` is no error: the model works, but a chart in it would be hard to read, or a name may mean something else than you think.
 
-`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `stichtage.md` tells about relations and key dates, and `strukturen.md` about lines of your own. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
+`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `quellen.md` tells about databases as sources, `stichtage.md` tells about relations and key dates, and `strukturen.md` about lines of your own. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
+
+## Finding what there is
+
+Models grow by extending them. `jssdb app katalog` lists what a project has: each `Merkmal` and each `Kennzahl` with type, unit, how it is summed up and which tables have it, tables with what one row stands for and where they come from, views, reports, plannings.
+
+`beschreibung` says what something means and what else people call it, in one sentence. A `Merkmal`, a table, a column of a table and a report can have one. It changes no data.
+
+`jssdb app suche verkauf Umsatz Region Versandart` begins with a wish instead. It compares the words with names, headings and `beschreibung` and answers in four parts:
+
+- **What is there**, also under another name, such as a column of a file that a table calls differently.
+- **What the model can be extended by**: columns that a delivered file has and the model does not read, or that go no further than the `rohdaten`. It names each file to change, step by step.
+- **What is missing**, with names that sound similar.
+- **On what a report can be built**: the view that has most of it, how it gets the rest, for example by one more table in `vereint` or by `stammdaten`, and reports that show some of it already.
+
+It changes nothing. Files above 20 MB are not searched. Assistants with [read access](#read-access-mcp) get the same without a look into the files.
+
+`jssdb app verwendung verkauf NAME` shows what a part is built on and everything that follows from it, with file and line. `NAME` is anything that has a name, or a single column:
+
+```
+$ jssdb app verwendung verkauf bestellungen_roh.betrag
+Spalte betrag in: Tabelle bestellungen_roh
+Davon hängt ab:
+  Tabelle bestellungen, nur umsatz: umrechnungen/bestellungen.sql:2
+  Sicht shop, nur umsatz: sichten/shop.yaml:2 (über bestellungen)
+  Bericht nach_region: berichte/nach_region.yaml:6 (über shop)
+```
+
+Queries are followed column by column. A column in a condition or in a join decides which rows there are, so everything that comes from the table depends on it. Roles that may see all reports (`alle`) are not listed. All three also work while the model has mistakes, and say so.
 
 ## Files
 
@@ -128,6 +159,8 @@ Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbo
 **Several files of one kind.** `datei: daten/absatz_*.csv` loads every file whose name fits, each as a delivery, in the order of the names. `*` stands for any text, may occur once and only in the name of the file, and capitals make no difference. A new file only has to be put into the folder. If it comes later than one that sorts behind it, it still counts as the later delivery. A file that was changed after it was loaded is another delivery, as always. `vorschlag` proposes such a pattern for files with a year at the end of the name. If a file only is another delivery of a table that is there, `vorschlag` says so.
 
 What the `*` stands for can be a column: `jahr: {typ: ganzzahl, aus_dateiname: ja}`.
+
+**Numbers that begin again.** If each file counts from 1 and the key is only that number, a later file replaces the rows of the earlier ones. So `vorschlag` puts the year or month from the name of such a file into the key and asks. For models that exist already, a run gives a warning: with several files, if most of the rows of a later file that meet a known key differ from the old ones in more than half of their columns, and with a single source, if that also holds for at least three rows and half of the delivery. Files that correct earlier rows rarely look like that.
 
 **Complete extracts.** Every delivery is added to those before it. If a file has everything each time, a row that is missing in the new one must go, such as a relation that ended or was deleted. `lieferung: vollstaendig` in the file of the table says so: the new file takes the place of what came before, and tables that read it are computed anew. Of several files that fit a pattern only the last one by name counts. An older file that comes back counts again. A file without any usable row is refused, because it would empty the table.
 
@@ -827,7 +860,7 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 
 | Started with | Tools |
 |---|---|
-| nothing | `modell`: overview of all parts and the mistakes in them. `datei`: the text of one model file |
+| nothing | `modell`: overview of all parts and the mistakes in them. `suche`: what fits a wish. `verwendung`: what depends on a part. `datei`: the text of one model file |
 | `--rollen vertrieb` | also `bericht`, with the reports and rows that the [role](#users-and-roles) allows |
 | `--rollen alles` | also `tabellen` and `abfrage`: one `SELECT` on any table, for at most 45 seconds |
 
@@ -837,7 +870,7 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 - **Never given out:** `zugang/`, deliveries in `daten/`, files that do not belong to the model, the names of users in the tables of the platform, and drafts. Names of people in your own data are data like any other.
 - **It cannot write.** Only `SELECT` is understood, and the files of the database are opened for reading.
 - **It does not lock an assistant in.** One that may also read files or run commands gets everything with those, `jssdb sql` for example. The roles count for assistants that have only this access.
-- **Not while the platform runs.** `starten` keeps the database to itself, so then only `modell` and `datei` answer. The other way round, a command can fail with "the database is open elsewhere" in the moment in which a tool reads the tables.
+- **Not while the platform runs.** `starten` keeps the database to itself, so then only `modell`, `suche`, `verwendung` and `datei` answer. The other way round, a command can fail with "the database is open elsewhere" in the moment in which a tool reads the tables.
 - **Every call reads the whole database.** Answers end after 18,000 characters, with a note.
 
 ## Shipping to a server

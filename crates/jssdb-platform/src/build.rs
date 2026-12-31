@@ -694,12 +694,18 @@ struct State<'a> {
     rows: Vec<Vec<Value>>,
     /// Row and the delivery that wrote it last.
     places: HashMap<Vec<Part>, (usize, usize)>,
+    /// Each delivery is a file of its own, such as one per year.
+    series: bool,
+    /// What looks as if numbers began again: how many rows of a delivery replaced others.
+    restarted: Option<usize>,
 }
 
 impl State<'_> {
     fn add(&mut self, new: &jssdb_storage::Table, delivery: usize) -> Result<(), String> {
         let keys = self.t.key.len();
         let first_measure = keys + self.t.attributes.len();
+        let kept: Vec<usize> = (keys..self.schema.len()).filter(|i| *i < first_measure || self.t.fields[i - first_measure].update != Update::Add).collect();
+        let (mut met, mut others) = (0, 0);
         for r in 0..new.rows() {
             let row: Vec<Value> = new.columns().iter().map(|c| c.get(r)).collect();
             let key = row[..keys].iter().map(part).collect();
@@ -709,6 +715,15 @@ impl State<'_> {
                 continue;
             }
             let old = &mut self.rows[at];
+            if last != delivery {
+                let differ = |all: &[usize]| all.iter().filter(|i| old[**i] != row[**i]).count();
+                let (attributes, all) = (differ(&kept[..first_measure - keys]), differ(&kept));
+                met += 1;
+                others += usize::from(match self.series {
+                    true => attributes > 0 && all > 1 && all * 2 > kept.len(),
+                    false => attributes > 1 && attributes * 2 > first_measure - keys,
+                });
+            }
             for (i, v) in row.into_iter().enumerate().skip(keys) {
                 let adds = i >= first_measure && self.t.fields[i - first_measure].update == Update::Add;
                 if adds {
@@ -729,7 +744,20 @@ impl State<'_> {
                 p.1 = delivery;
             }
         }
+        // Corrections change some rows, or little of each. Without files to tell apart it takes more to be sure.
+        if others * 2 > met && (self.series || others >= 3 && met * 2 >= new.rows()) {
+            self.restarted = Some(self.restarted.unwrap_or(0) + others);
+        }
         Ok(())
+    }
+
+    fn warning(&self) -> Option<String> {
+        let others = self.restarted?;
+        let key: Vec<&str> = self.t.key.iter().map(|k| k.0.as_str()).collect();
+        Some(format!(
+            "{others} {} ältere mit demselben Schlüssel ({}) ersetzt, obwohl fast alles andere darin anders ist. Beginnen die Nummern dort neu? Dann fehlen \
+             jetzt die älteren Zeilen, und in den 'schluessel' gehört noch etwas, zum Beispiel ein Feld mit 'aus_dateiname: ja'",
+            if others == 1 { "Zeile einer späteren Lieferung hat eine" } else { "Zeilen späterer Lieferungen haben" }, key.join(", ")))
     }
 }
 
@@ -845,7 +873,8 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
             let rows = rows_for(name, &names, sql, &a.input).and_then(|r| a.counted(&r).map_err(storage)).map_err(wrong)?;
             let mut rows = match t.kind {
                 Kind::State => {
-                    let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new() };
+                    let series = false;
+                    let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new(), series, restarted: None };
                     state.add(&rows, 0).map_err(wrong)?;
                     state.rows
                 }
@@ -885,8 +914,10 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
 
     let base = old.filter(|_| last.is_some());
     let (mut removed, mut added) = (Vec::new(), empty);
+    let mut restarted = None;
     if t.kind == Kind::State {
-        let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new() };
+        let series = raw.is_some_and(|r| p.tables[r].file.contains('*'));
+        let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new(), series, restarted: None };
         if let Some(old) = base {
             let (places, rows) = affected(old, t.key.len(), &new)?;
             removed = places;
@@ -897,13 +928,15 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         for (i, rows) in new.iter().enumerate() {
             state.add(rows, i).map_err(wrong)?;
         }
+        restarted = state.warning();
         added = Stored::from_rows(schema, &state.rows).map_err(storage)?;
     } else {
         for rows in &new {
             added.append(rows).map_err(storage)?;
         }
     }
-    let warnings = broken(name, t, &added, &input)?;
+    let mut warnings = broken(name, t, &added, &input)?;
+    warnings.extend(restarted);
     let gone: usize = removed.iter().map(Range::len).sum();
     let after = base.map_or(0, |t| t.rows() - gone) + added.rows();
     now.rows = after as i64;
