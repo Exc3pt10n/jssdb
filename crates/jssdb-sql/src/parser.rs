@@ -149,6 +149,8 @@ pub enum Kind {
     Scalar(Box<Select>),
     Cast(Box<Ast>, Type),
     TryCast(Box<Ast>, Type),
+    /// To so many decimal places.
+    Round(Box<Ast>, u8),
     /// The new value of a column of this type.
     Stored(Box<Ast>, Type),
     /// The operand, if any, pairs of condition and result, and the default.
@@ -198,7 +200,7 @@ impl Kind {
     pub fn children(&self) -> Vec<&Ast> {
         match self {
             Kind::Column { .. } | Kind::Literal(_) | Kind::Param(..) | Kind::Aggregate(_, None) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
-            Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::TryCast(a, _) | Kind::Stored(a, _) | Kind::Epoch(a) | Kind::Text(_, a)
+            Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::TryCast(a, _) | Kind::Stored(a, _) | Kind::Epoch(a) | Kind::Round(a, _) | Kind::Text(_, a)
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::Aggregate(_, Some(a)) | Kind::InSelect(a, _) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
@@ -1697,7 +1699,7 @@ impl Parser<'_> {
             let Some(places) = u8::try_from(places).ok().filter(|p| *p <= 18) else {
                 return unsupported(at, "ROUND to more than 18 places");
             };
-            return self.node(pos, Kind::Cast(x.into(), Type::Decimal(places)));
+            return self.node(pos, Kind::Round(x.into(), places));
         }
         if lower == "extract" {
             let at = self.pos();

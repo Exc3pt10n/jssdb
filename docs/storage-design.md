@@ -223,7 +223,13 @@ well, but panics if that fails.
 - **Memory can be given back.** `Store::release(limit)` forgets the columns that were not used for the longest time, until those
   that are the same in a file take at most `limit` bytes. Older clones keep theirs until they are gone. Columns that were changed while
   they were in memory stay until the next checkpoint, since the file lacks the change. The [server](server.md#limits) and the platform do this
-  between queries. A query itself needs all columns that it reads in memory at once.
+  between queries.
+- **What does not fit is read in pieces.** `Store::set_room` says how many bytes queries may load, by default half of the memory.
+  If a query needs more, `Database::load_within` leaves its largest columns in the file, and the vectorized backend reads those 65,536
+  rows at a time, on every thread for itself, and keeps nothing but dictionaries and the zones below. Such a query always reads the
+  file, so it is slower. The other backends are not used for it. Every block is checked when it is read, as usual.
+- **Zones of a column in pieces** (the smallest and largest number of every 65,536 rows) are not in the file. The first query that
+  filters, joins or groups by a number column reads it once completely to find them. They stay in memory until the file is closed.
 - **At most 400 files stay open.** Tables beyond that are read when the database is opened.
 - **Statistics of the optimizer** cover a column from the first query on that reads it.
 

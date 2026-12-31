@@ -10,6 +10,7 @@ license.workspace = true
 jssdb-types.workspace = true
 jssdb-jqir.workspace = true
 jssdb-storage.workspace = true
+jssdb-optimizer.workspace = true
 jssdb-execution.workspace = true
 jssdb-sql.workspace = true
 jssdb-parquet.workspace = true
@@ -26,6 +27,8 @@ getrandom = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 rustls-platform-verifier = "0.7"
 rpassword = "8.0.0"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls", "aws-lc-rs", "rustls-platform-verifier"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 postgres = { version = "0.19", default-features = false }
 tokio-postgres-rustls = { version = "0.14", default-features = false }
 

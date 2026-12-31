@@ -9,12 +9,14 @@ use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused,
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::{Change, Load, checksum, compute, load_own};
-use crate::runs::{QUICK, RUNS, Past, Run, last_quick, last_whole, next_due, now, past, show_time, user};
+use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_of, last_quick, last_whole, next_due, now, past, reason, show_time, user};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
+use crate::notify::{Sender, Situation, Ways, missed, troubles};
 use crate::ship;
 use crate::steps::{Fresh, Progress, STEPS as LOADED, Step as Loaded, fresh, set_aside, show_millis, steps};
 use crate::structure::Look;
+use crate::period::Period;
 use crate::protocol::{self, KINDS, Line};
 use crate::tls::Tls;
 use crate::workbook;
@@ -119,6 +121,8 @@ struct Web {
     running: Mutex<()>,
     /// The run that is under way, for others to look at. Not those that only ask for new rows.
     current: Mutex<Option<Current>>,
+    /// Whom to tell about failed runs, by name and kind, and why somebody could not be reached.
+    told: Mutex<Vec<(String, String, String)>>,
     /// How many bytes of the table files stay in memory between requests.
     cache: usize,
 }
@@ -145,7 +149,14 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     }
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
-    let web = Arc::new(Web { app, addr, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()), current: Mutex::default(), cache });
+    let web = Arc::new(Web { app, addr, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    // Before the run that makes up for it.
+    let before = {
+        let app = web.app();
+        load_own(app.store.database()).ok().and_then(|()| missed(&app.project, app.store.database(), start, &TimeZone::system()))
+    };
+    let teller = web.clone();
+    std::thread::Builder::new().spawn(move || teller.keep_telling(before))?;
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
     let keeper = web.clone();
@@ -349,27 +360,71 @@ impl Web {
         }
     }
 
+    /// Tell people when data do not come as planned.
+    fn keep_telling(&self, missed: Option<i64>) {
+        let root = self.app().project.root.clone();
+        let mut sender = Sender::default();
+        let mut said = String::new();
+        loop {
+            let done = Ways::of(&root).read().and_then(|all| {
+                let current = self.current().as_ref().filter(|c| is_whole(&c.reason)).map(|c| c.begin);
+                let found = if all.is_empty() { Vec::new() } else {
+                    let (p, db) = {
+                        let app = self.app();
+                        load_own(app.store.database())?;
+                        (app.project.clone(), app.store.database().clone())
+                    };
+                    troubles(&p, &db, &Situation { now: now(), start: self.start, running: current, missed }, &TimeZone::system())
+                };
+                let done = sender.tell(&root, &all, &found, now());
+                *self.told() = all.iter().map(|(n, w)| (n.clone(), w.show(), sender.failed.get(n).cloned().unwrap_or_default())).collect();
+                done
+            });
+            let problem = done.err().unwrap_or_default();
+            if problem != said && !problem.is_empty() {
+                eprintln!("Nachrichten: {problem}");
+            }
+            said = problem;
+            std::thread::sleep(TICK);
+        }
+    }
+
+    fn told(&self) -> MutexGuard<'_, Vec<(String, String, String)>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Runs that were due while the platform was not running start right away.
     fn keep_schedule(&self) {
         // The last time at which nothing was missed.
         let start = now();
         // If a run could not even be written down, the log does not know that it was tried.
         let mut tried = 0;
+        let mut tried_area: HashMap<String, i64> = HashMap::new();
         // When the last look for new rows ended.
         let mut looked = 0;
         loop {
-            let (due, every) = {
+            let (due, every, areas) = {
                 let app = self.app();
                 // Without the log nobody knows what was missed.
-                let last = load_own(app.store.database()).ok().and_then(|()| last_whole(app.store.database()));
+                let db = app.store.database();
+                let known = load_own(db).is_ok();
+                let own = app.project.areas.iter().filter_map(|(name, a)| {
+                    let last = last_of(db, name).filter(|_| known).map_or(start, |l| l.begin).max(tried_area.get(name).copied().unwrap_or(0));
+                    next_due(a.schedule.as_ref()?, last, &TimeZone::system()).filter(|d| *d <= now()).map(|_| name.clone())
+                });
+                let areas: Vec<String> = own.collect();
+                let last = last_whole(db).filter(|_| known);
                 let last = last.map_or(start, |l| l.begin).max(tried);
                 let s = app.project.schedule.as_ref();
-                (s.and_then(|s| next_due(s, last, &TimeZone::system())), s.and_then(|s| s.quick))
+                (s.and_then(|s| next_due(s, last, &TimeZone::system())), s.and_then(|s| s.quick), areas)
             };
             // Errors are in the log and on the page.
             if due.is_some_and(|d| d <= now()) {
                 tried = now();
                 let _ = self.run("Zeitplan", &self.user, Load::All);
+            } else if let Some(area) = areas.first() {
+                tried_area.insert(area.clone(), now());
+                let _ = self.run("Zeitplan", &self.user, Load::Area(area));
             } else if every.is_some_and(|(s, _)| looked + i64::from(s) * 1_000_000 <= now()) {
                 let _ = self.look_for_rows();
                 looked = now();
@@ -379,7 +434,8 @@ impl Web {
     }
 
     /// Read the model again and load. People go on working meanwhile, except while it is stored.
-    fn run(&self, reason: &str, user: &str, load: Load) -> Result<Vec<String>, String> {
+    fn run(&self, why: &str, user: &str, load: Load) -> Result<Vec<String>, String> {
+        let reason = &reason(why, load);
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let root = self.app().project.root.clone();
         let begin = now();
@@ -452,13 +508,22 @@ impl Web {
                 _ => {}
             }
         }
-        let new = ship::received(sent)?;
+        let mut new = ship::received(sent)?;
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let root = self.app().project.root.clone();
         let old = ship::files(&root)?;
         let stage = ship::stage(&root);
+        let area = r.value("bereich");
+        if let Some(area) = area {
+            let sent = ship::write_new(&stage, &new).and_then(|()| Project::read(&stage).map_err(|e| e.to_string()));
+            let _ = std::fs::remove_dir_all(&stage);
+            new = crate::area::replaced(area, (&self.app().project, &old), (&sent?.0, &new))?;
+        }
         let staged = ship::write_new(&stage, &new).and_then(|()| crate::command::read(&stage));
         let _ = std::fs::remove_dir_all(&stage);
+        let staged = staged.map_err(|e| area.map_or(e.clone(), |a| format!(
+            "der Bereich '{a}' passt nicht zu dem, was auf dem Server ist. Geändert ist nichts. Fehlt etwas Gemeinsames, dann liefere es zuerst aus, mit \
+             --bereich {}\n{e}", crate::area::SHARED)));
         // Deliveries are where they always are.
         let project = Project { root: root.clone(), ..staged? };
         if project.tables.is_empty() {
@@ -475,6 +540,7 @@ impl Web {
         let changes = compute(&project, &db, Load::All, &Progress::default())?;
         let mut text = format!("Dateien:\n{}Daten:\n", ship::differences(&old, &new)).into_bytes();
         crate::command::show(&changes, &mut text)?;
+        text.extend(crate::impact::report((&self.app().project, &old), (&project, &new)).into_bytes());
         drop(changes);
         let text = String::from_utf8_lossy(&text).into_owned();
         let print = ship::fingerprint(&old, &new);
@@ -655,9 +721,9 @@ impl Web {
         let fresh = fresh(&p, &db).map_err(wrong)?;
         let table = |f: &Fresh| {
             let time = |s: &Option<Loaded>| s.as_ref().map_or("null".into(), |s| text(&show_time(s.end())));
-            format!("{{\"tabelle\":{},\"roh\":{},\"quelle\":{},\"zeilen\":{},\"geaendert\":{},\"fehler_seit\":{},\"fehler\":{},\"bis\":{},\"aussortiert\":{}}}",
+            format!("{{\"tabelle\":{},\"roh\":{},\"quelle\":{},\"zeilen\":{},\"geaendert\":{},\"fehler_seit\":{},\"fehler\":{},\"bis\":{},\"zu_alt\":{},\"aussortiert\":{}}}",
                 text(&f.table), f.raw, text(&f.from), f.rows, time(&f.changed), time(&f.failed), text(f.failed.as_ref().map_or("", |s| &s.message)),
-                f.reached.as_ref().map_or("null".into(), |(c, v)| text(&format!("{c} {v}"))), f.aside)
+                f.reached.as_ref().map_or("null".into(), |(c, v)| text(&format!("{c} {v}"))), f.too_old.as_ref().map_or("null".into(), |m| text(m)), f.aside)
         };
         let current = self.current().clone().map_or("null".into(), |c| {
             let now_at = c.progress.now();
@@ -667,8 +733,8 @@ impl Web {
                 now_at.table.map_or("null".into(), |(t, w)| list([text(&t), text(&w.from), took(w.begin)])))
         });
         let (aside, all) = only.map_or((Vec::new(), 0), |t| set_aside(t, ASIDE_SHOWN, &db));
-        Ok(format!("{{\"zustand\":\"{state}\",\"laufend\":{current},\"laeufe\":{},\"mehr\":{more},\"tabellen\":{},\"aussortiert\":{},\"aussortiert_alle\":{all}}}",
-            list(found.iter().map(line)), list(fresh.iter().filter(|f| only.is_none_or(|t| t == f.table)).map(table)),
+        Ok(format!("{{\"zustand\":\"{state}\",\"laufend\":{current},\"laeufe\":{},\"mehr\":{more},\"nachrichten\":{},\"tabellen\":{},\"aussortiert\":{},\"aussortiert_alle\":{all}}}",
+            list(found.iter().map(line)), list(self.told().iter().map(|(name, way, failed)| list([text(name), text(way), text(failed)]))), list(fresh.iter().filter(|f| only.is_none_or(|t| t == f.table)).map(table)),
             list(aside.iter().map(|r| list(r.iter().map(|v| text(v)))))))
     }
 
@@ -679,7 +745,7 @@ impl Web {
             // While a table takes long, its time goes on.
             (c.begin, at.done.len(), at.table.map(|(t, w)| (t, (now() - w.begin) / 1_000_000)))
         });
-        checksum(format!("{} {current:?}", state(app, person, |t| t == RUNS || t == LOADED || app.project.tables.contains_key(t))).as_bytes())
+        checksum(format!("{} {current:?} {:?}", state(app, person, |t| t == RUNS || t == LOADED || app.project.tables.contains_key(t)), self.told()).as_bytes())
     }
 
     fn export(&self, r: &Request, person: &Person) -> Result<(&'static str, Vec<u8>), Failure> {
@@ -740,12 +806,13 @@ impl Web {
             ("GET", "/api/gesamt") => {
                 let name = value("name")?;
                 let (p, db, state, reach) = self.report_now(name, person)?;
-                let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?.total();
+                let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?.figures(&p);
                 let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
                 let last = found.lines.len().checked_sub(1);
-                let one = |(i, f): (usize, &Field)| last.map(|l| list([text(&measure_label(&p, &shown.view.0, &shown.computed, &f.name)), text(&found.cell(l, i))]));
+                let labels = found.headings(|f| measure_label(&p, &shown.view.0, &shown.computed, &f.name)).split_off(found.rows.len());
+                let one = |(i, label): (usize, &String)| last.map(|l| list([text(label), text(&found.cell(l, i))]));
                 (JSON, format!("{{\"zustand\":\"{state}\",\"titel\":{},\"filter\":{},\"summen\":{}}}", text(&shown.title),
-                    list(filters_text(&p, &shown).iter().map(|f| text(f))), list(found.measures.iter().enumerate().filter_map(one))))
+                    list(filters_text(&p, &shown).iter().map(|f| text(f))), list(labels.iter().enumerate().filter_map(one))))
             }
             ("GET", "/api/werte") => {
                 let name = value("name")?;
@@ -991,7 +1058,8 @@ fn report_reach(p: &mut Project, name: &str, person: &Person, db: &Database) -> 
 }
 
 /// `zeile` for each `Merkmal` in the rows, `spalte`, which may be empty, and after each `filter`
-/// either every `wert` or `von` and `bis`. After `sortiert`, which may be empty, `richtung` and `hoechstens`.
+/// either every `wert`, or `von` and `bis`, or `zeitraum` with `bis`, `vor` and `letzte`. After `sortiert`,
+/// which may be empty, `sortspalte` for a structure in the columns, `richtung` and `hoechstens`.
 fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
     let mut out = Choice::default();
     for (n, v) in sent {
@@ -1001,14 +1069,23 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
             ("spalte", _) => out.column = Some(Some(v().0).filter(|c| !c.is_empty())),
             ("filter", _) => out.filters.push((v().0, Limit::Values(Vec::new()))),
             ("wert", Some(Limit::Values(all))) => all.push(v()),
+            ("zeitraum", Some(limit)) => *limit = Limit::Period(Period { of: v(), so_far: false, back: 0, count: 1 }),
+            ("bis", Some(Limit::Period(period))) if v().0 == Period::DAY => period.so_far = true,
+            ("vor" | "letzte", Some(Limit::Period(period))) => {
+                let least = i64::from(n == "letzte");
+                let number = Period::number(&v().0, least).ok_or_else(|| wrong(format!("'{n}' ist eine Zahl von {least} bis 1000")))?;
+                *(if n == "vor" { &mut period.back } else { &mut period.count }) = number;
+            }
+            ("von" | "bis", Some(Limit::Period(_))) => return Err(wrong(format!("'{n}' passt nicht zu 'zeitraum'"))),
             ("von", Some(limit)) => *limit = Limit::Range(Some(v()), if let Limit::Range(_, to) = limit { to.take() } else { None }),
             ("bis", Some(limit)) => *limit = Limit::Range(if let Limit::Range(from, _) = limit { from.take() } else { None }, Some(v())),
             ("in", _) => out.unit = Some(v().0),
-            ("sortiert", _) => out.sort = Some(Some(Sort { by: v().0, descending: true, most: None, line: 0 }).filter(|s| !s.by.is_empty())),
-            ("richtung" | "hoechstens", _) => {
+            ("sortiert", _) => out.sort = Some(Some(Sort { by: v().0, across: None, descending: true, most: None, line: 0 }).filter(|s| !s.by.is_empty())),
+            ("sortspalte" | "richtung" | "hoechstens", _) => {
                 let Some(Some(sort)) = &mut out.sort else { return Err(wrong(format!("'{n}' braucht 'sortiert' davor"))) };
                 let failed = || wrong(format!("'{}' passt nicht zu '{n}'", v().0));
                 match n.as_str() {
+                    "sortspalte" => sort.across = Some(v().0),
                     "richtung" => sort.descending = match v().0.as_str() { "absteigend" => true, "aufsteigend" => false, _ => return Err(failed()) },
                     _ => sort.most = Some(v().0.parse().ok().filter(|m| (1..=Sort::MAX).contains(m)).ok_or_else(failed)?),
                 }
@@ -1017,7 +1094,7 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
                 let day = jssdb_types::time::parse_date(&v().0);
                 out.day = Some(day.ok_or_else(|| wrong(format!("'{}' ist kein Tag wie 2027-01-31", v().0)))?);
             }
-            ("wert" | "von" | "bis", _) => return Err(wrong(format!("'{n}' passt nicht zu dem, was davor steht"))),
+            ("wert" | "von" | "bis" | "zeitraum" | "vor" | "letzte", _) => return Err(wrong(format!("'{n}' passt nicht zu dem, was davor steht"))),
             _ => {}
         }
     }
@@ -1115,6 +1192,11 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
             text(n), text(&plan.title), scenarios.join(","))
     };
     // Tiles that somebody may not see are left out, and so are pages without any others.
+    // What somebody may not see is not named here either.
+    let areas = |folder: &str, kind: &str, seen: Vec<&String>| {
+        let labels = seen.into_iter().filter_map(|n| Some((n, p.areas.get(p.area(folder, n)?)?)));
+        labels.map(|(n, a)| format!("{}:{}", text(&format!("{kind}/{n}")), text(&a.label))).collect::<Vec<_>>()
+    };
     let tiles = |(n, o): (&String, &Overview)| {
         let seen: Vec<_> = o.tiles.iter().filter(|t| rights.report(p, &t.report.0) != Reach::Nothing).map(|t| {
             let show = match t.show {
@@ -1123,13 +1205,14 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
                 Show::Table => "tabelle",
                 Show::Usual => p.reports[&t.report.0].chart.map_or("tabelle", Chart::name),
             };
-            list([text(&t.report.0), text(show), t.wide.to_string(), t.title.as_ref().map_or("null".into(), |t| text(t))])
+            let own = t.filters.iter().flat_map(|(f, _, limit)| std::iter::once(("filter", f.clone())).chain(limit.sent())).map(|(n, v)| list([text(n), text(&v)]));
+            list([text(&t.report.0), text(show), t.wide.to_string(), t.title.as_ref().map_or("null".into(), |t| text(t)), list(own)])
         }).collect();
-        let filters = o.filters.iter().map(|(f, _)| list([text(f), text(trait_label(p, f)), text(filter_kind(p, f))]));
+        let filters = o.filters.iter().map(|(f, _)| list([text(f), text(trait_label(p, f)), text(filter_kind(p, f)), periods(p, f)]));
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
+        "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
         text(&name),
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
         matches!(rights, Rights::Everything),
@@ -1137,7 +1220,12 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
         if rights.load() { backup } else { "null" },
         list(p.overviews.iter().filter_map(tiles)),
         list(p.reports.iter().filter(|(n, _)| rights.report(p, n) != Reach::Nothing).map(|(n, r)| list([text(n), text(&r.title)]))),
-        list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)))
+        list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)),
+        [
+            areas("uebersichten", "uebersicht", p.overviews.iter().filter(|(_, o)| o.tiles.iter().any(|t| rights.report(p, &t.report.0) != Reach::Nothing)).map(|o| o.0).collect()),
+            areas("berichte", "bericht", p.reports.keys().filter(|n| rights.report(p, n) != Reach::Nothing).collect()),
+            areas("planungen", "planung", p.plannings.keys().filter(|n| rights.planning(p, n) != Reach::Nothing).collect()),
+        ].concat().join(","))
 }
 
 fn label(p: &Project, f: &Field) -> String {
@@ -1169,14 +1257,36 @@ fn filter_kind(p: &Project, of: &str) -> &'static str {
     }
 }
 
+/// Periods that readers choose from in a filter, each with what to send for it.
+fn periods(p: &Project, of: &str) -> String {
+    let one = |(label, limit): (String, Limit)| list([text(&label), list(limit.sent().iter().map(|(n, v)| list([text(n), text(v)])))]);
+    list(Period::offered(p, of, today()).into_iter().map(one))
+}
+
 /// The `Merkmale` of a report: name, label, where it stands now, and how one can filter by it.
 fn report_traits(p: &Project, name: &str, shown: &Report) -> String {
     let of = &p.reports[name];
     list(of.rows.iter().chain(&of.column).chain(&of.more).map(|(t, _)| {
         let place = if let Some(at) = shown.rows.iter().position(|r| r.0 == *t) { at.to_string() }
             else if shown.column.as_ref().is_some_and(|c| c.0 == *t) { "\"spalte\"".into() } else { "null".into() };
-        list([text(t), text(trait_label(p, t)), place, text(filter_kind(p, t))])
+        list([text(t), text(trait_label(p, t)), place, text(filter_kind(p, t)), periods(p, t)])
     }))
+}
+
+/// What the rows can be sorted by, each with the column of a structure, or nothing, and its label.
+fn orders(p: &Project, shown: &Report, r: &Pivot) -> Vec<String> {
+    let columns: Vec<_> = match shown.column.as_ref().and_then(|c| p.structures.get(&c.0)) {
+        Some(s) => s.lines.iter().map(|l| Some((&l.name, &l.label))).collect(),
+        None => vec![None],
+    };
+    let one = |f: &Field, column: Option<(&String, &String)>| {
+        let by = Sort { by: f.name.clone(), across: column.map(|c| c.0.clone()), descending: true, most: None, line: 0 };
+        sortable(p, &Report { sort: Some(by), ..shown.clone() }).ok()?;
+        let label = measure_label(p, &shown.view.0, &shown.computed, &f.name);
+        let label = column.map_or(label.clone(), |(_, of)| if r.measures.len() == 1 { of.clone() } else { format!("{of} {label}") });
+        Some(list([text(&f.name), text(column.map_or("", |c| c.0)), text(&label)]))
+    };
+    columns.into_iter().flat_map(|c| r.measures.iter().filter_map(move |f| one(f, c))).collect()
 }
 
 fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) -> String {
@@ -1202,13 +1312,9 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         r.structure,
         shown.chart.map_or("null".into(), |c| text(c.name())),
         list(axes(shown, &r.measures).iter().map(|a| a.map_or("null".into(), |a| a.to_string()))),
-        list(r.measures.iter().map(|f| {
-            let by = Sort { by: f.name.clone(), descending: true, most: None, line: 0 };
-            // Empty for what the rows cannot be sorted by.
-            text(sortable(p, &Report { sort: Some(by), ..shown.clone() }).map_or("", |()| &f.name))
-        })),
+        list(orders(p, shown, r)),
         shown.sort.as_ref().map_or("null".into(), |s| {
-            list([text(&s.by), text(if s.descending { "absteigend" } else { "aufsteigend" }), s.most.map_or("null".into(), |n| n.to_string())])
+            list([text(&s.by), text(if s.descending { "absteigend" } else { "aufsteigend" }), s.most.map_or("null".into(), |n| n.to_string()), text(s.across.as_deref().unwrap_or(""))])
         }),
         // The unit now, and all that the model names.
         p.reports.get(name).and_then(|r| r.convert.as_ref()).map_or("null".into(), |c| {

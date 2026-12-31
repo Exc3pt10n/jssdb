@@ -4,7 +4,7 @@ use crate::chunks::View;
 use crate::{Bits, Column, ColumnData, Dictionary, get_bit};
 use jssdb_types::{Error, Result};
 
-fn ensure(ok: bool, message: &str) -> Result<()> {
+pub(crate) fn ensure(ok: bool, message: &str) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::Storage(message.into())) }
 }
 

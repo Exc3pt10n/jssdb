@@ -32,9 +32,13 @@ turns into a new table. Tell the advisor with `applied`, and collect statistics 
   also with NULL. An OR that needs both inputs of a join stays above it, but if every branch says something about
   one input alone, those parts filter that input as well. A comparison of two join keys is dropped above the join.
 - Sorts whose order nothing can see are dropped.
+- A left join becomes an inner one if a filter above it, or the key of another join, is never true for a row without a
+  partner (`strict.rs`), and nothing in between can fail. Its columns stay nullable in the output: `if(true, x, null)`.
 - Trees of 3 to 12 inner joins on equal keys are put into the order with the least estimated work (`reorder.rs`), if that
   saves 10%. Projections that only pick columns and filters that cannot fail may lie in between. Keys that are equal
   through a third table count as equal. All connected sets of tables are tried, unless there are more than 300.
+  Left joins between them are done last, unless one of the inner joins needs a column that they add. With them, two
+  inputs are enough.
 - The input of a join whose hash table takes less work goes to the right, where the table is built, if that saves a sixth. A
   table that is used as it is costs less to build on than an equally large result that has to be copied first, and dense
   integer keys less than others. A projection restores the column order and is absorbed by a projection or aggregate above.
@@ -48,7 +52,7 @@ The two about semi joins (`reduce.rs`) are chosen by estimated work in rows: a m
 and both 50,000 rows. They are not tried if no table has 20,000 rows or one lacks statistics. `rewrite_eagerly` does
 all that is legal, so that the random tests reach them with small tables.
 
-Other joins than inner ones keep their order, and filters stay above aggregates.
+Apart from that, other joins than inner ones keep their order, and filters stay above aggregates.
 
 Errors are part of the result, so no rewrite may evaluate a fallible expression on more or on
 fewer rows. Only i64 arithmetic can fail in an expression. Hence:

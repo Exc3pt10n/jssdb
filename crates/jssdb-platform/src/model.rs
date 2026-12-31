@@ -1,5 +1,6 @@
 //! What a project contains, and reading it from its files.
 
+use crate::period::Period;
 use crate::allowed::{Domain, Span};
 use crate::calendar::{Derived, Part};
 use crate::yaml::{self, Node, Value};
@@ -214,12 +215,18 @@ pub struct Table {
     pub whole: bool,
     /// `Rohdaten`: rows with wrong values are set aside instead of stopping the run.
     pub sort_out: bool,
+    /// Without a change for longer than this its data are too old.
+    pub max_age: Option<MaxAge>,
     /// What must hold for each row.
     pub rules: Vec<Rule>,
     /// The file with the query that fills the table, and the query.
     pub sql: (String, String),
     /// Rows count only from one day to another.
     pub valid: Option<Validity>,
+    /// `Bestand`: the column of the query by which the last of several rows with one key counts.
+    pub order: Option<(String, usize)>,
+    /// `Bestand`: the column of the query that says that a key is gone.
+    pub deleted: Option<(String, usize)>,
 }
 
 /// The columns with the first and the last day on which a row counts. No last day means forever.
@@ -427,6 +434,8 @@ pub struct Tile {
     pub show: Show,
     /// As wide as the page.
     pub wide: bool,
+    /// Hold for this tile, beside those of its report.
+    pub filters: Vec<(String, usize, Limit)>,
 }
 
 impl Tile {
@@ -457,6 +466,8 @@ pub struct Overview {
 pub struct Sort {
     /// As in the heading of a column, so also `menge plan`.
     pub by: String,
+    /// The one that counts of a structure in the columns.
+    pub across: Option<String>,
     pub descending: bool,
     /// How many values of the first `Merkmal` are shown. The others become one row.
     pub most: Option<usize>,
@@ -564,9 +575,25 @@ pub enum Limit {
     Values(Vec<(String, usize)>),
     /// From one to another, both included.
     Range(Option<(String, usize)>, Option<(String, usize)>),
+    /// `zeitraum`: a range that moves with the key date.
+    Period(Period),
 }
 
 impl Limit {
+    /// As the page sends it.
+    pub fn sent(&self) -> Vec<(&'static str, String)> {
+        let end = |name, end: &Option<(String, usize)>| end.as_ref().map(|e| (name, e.0.clone()));
+        match self {
+            Limit::Values(all) => all.iter().map(|v| ("wert", v.0.clone())).collect(),
+            Limit::Range(from, to) => end("von", from).into_iter().chain(end("bis", to)).collect(),
+            Limit::Period(p) => {
+                let number = |name, n: i64, usual| (n != usual).then(|| (name, n.to_string()));
+                let so_far = p.so_far.then(|| ("bis", Period::DAY.to_string()));
+                std::iter::once(("zeitraum", p.of.0.clone())).chain(so_far).chain(number("vor", p.back, 0)).chain(number("letzte", p.count, 1)).collect()
+            }
+        }
+    }
+
     pub const NOTHING: &str = "(leer)";
 
     /// Whether it lets a value of a `Merkmal` through, the same as `limit_sql` says. `None` stands
@@ -580,6 +607,8 @@ impl Limit {
                 let meets = |end: &Option<(String, usize)>, not| end.as_ref().is_none_or(|e| meant(e).is_some_and(|e| crate::report::compare(v, &e) != not));
                 meets(from, std::cmp::Ordering::Less) && meets(to, std::cmp::Ordering::Greater)
             }
+            // `check` allows it in reports only, which leave this to SQL.
+            Limit::Period(_) => false,
         }
     }
 }
@@ -660,6 +689,33 @@ pub struct Role {
     pub line: usize,
 }
 
+/// How long a table may stay as it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaxAge {
+    pub minutes: u32,
+    /// As it is written in the model.
+    pub text: String,
+}
+
+impl MaxAge {
+    /// Whether it is over for a table that `last` has changed.
+    pub fn is_over(&self, last: &crate::steps::Step, now: i64) -> bool {
+        last.end() + i64::from(self.minutes) * 60_000_000 < now
+    }
+
+    fn read(text: String) -> Option<MaxAge> {
+        let (n, unit) = text.split_once(' ')?;
+        let factor = match unit.trim() {
+            "Minute" | "Minuten" => 1,
+            "Stunde" | "Stunden" => 60,
+            "Tag" | "Tage" => 1440,
+            _ => return None,
+        };
+        let minutes = n.parse::<u32>().ok()?.checked_mul(factor).filter(|m| (5..=525_600).contains(m))?;
+        Some(MaxAge { minutes, text })
+    }
+}
+
 /// When runs start by themselves while the platform is running.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Schedule {
@@ -734,6 +790,23 @@ pub struct Project {
     pub functions: BTreeMap<String, Function>,
     pub roles: BTreeMap<String, Role>,
     pub schedule: Option<Schedule>,
+    pub areas: BTreeMap<String, Area>,
+    /// The area of each part that has one, by folder and name, with the line that says so.
+    pub belongs: Belongs,
+}
+
+pub type Belongs = BTreeMap<(String, String), (String, usize)>;
+
+/// A subject with tables and reports of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Area {
+    pub label: String,
+    pub about: String,
+    /// What other areas may use.
+    pub released: Vec<(String, usize)>,
+    /// When its own sources are loaded, besides the runs of the whole project.
+    pub schedule: Option<Schedule>,
+    pub line: usize,
 }
 
 impl Project {
@@ -823,6 +896,25 @@ impl Reader<'_> {
 
     fn get(&self, key: &str) -> Option<Node> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, n)| n.clone())
+    }
+
+    /// When whole runs or those of an area start.
+    fn times(&mut self) -> Schedule {
+        let mut s = Schedule::default();
+        for (text, line) in self.list("taeglich") {
+            let time = text.split_once(':').and_then(|(h, m)| Some((h.parse().ok()?, m.parse().ok()?)));
+            match time {
+                Some((h @ 0..=23, m @ 0..=59)) => s.daily.push((h, m)),
+                _ => self.problem(line, format!("'{text}' ist keine Uhrzeit wie \"06:30\"")),
+            }
+        }
+        if let Some((text, line)) = self.text("alle_minuten") {
+            s.every = text.parse().ok().filter(|m| (1..=10_080).contains(m));
+            if s.every.is_none() {
+                self.problem(line, "'alle_minuten' muss eine Zahl von 1 bis 10080 sein");
+            }
+        }
+        s
     }
 
     /// What something means, in the words of people.
@@ -915,8 +1007,8 @@ impl Reader<'_> {
             let line = node.line;
             let limit = if let Value::Map(entries) = node.value {
                 let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-                inner.only(&["von", "bis"]);
-                Limit::Range(inner.text("von"), inner.text("bis"))
+                inner.only(&["von", "bis", "zeitraum", "vor", "letzte"]);
+                inner.period().map_or_else(|| Limit::Range(inner.text("von"), inner.text("bis")), Limit::Period)
             } else {
                 let entries = vec![(name.clone(), node)];
                 let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
@@ -927,7 +1019,30 @@ impl Reader<'_> {
         out
     }
 
-    /// `berechnet: {marge: umsatz - kosten, menge_kumuliert: {kumuliert: menge}}`.
+    /// `{zeitraum: jahr, bis: stichtag, vor: 1}`.
+    fn period(&mut self) -> Option<Period> {
+        let of = self.text("zeitraum");
+        for key in ["vor", "letzte"] {
+            if let Some(n) = self.get(key).filter(|_| of.is_none()) {
+                self.problem(n.line, format!("'{key}' braucht 'zeitraum', etwa {{zeitraum: monat, {key}: 12}}"));
+            }
+        }
+        let of = of?;
+        let mut number = |key: &str, least: i64| {
+            let Some((text, line)) = self.text(key) else { return least };
+            Period::number(&text, least).unwrap_or_else(|| {
+                self.problem(line, format!("'{key}' ist eine Zahl von {least} bis 1000"));
+                least
+            })
+        };
+        let (back, count) = (number("vor", 0), number("letzte", 1));
+        if let Some(n) = self.get("von") {
+            self.problem(n.line, "'von' und 'zeitraum' gehen nicht zusammen. Der Zeitraum sagt selbst, wo er anfängt");
+        }
+        let so_far = self.one_of("bis", &[(Period::DAY, true)]).unwrap_or(false);
+        Some(Period { of, so_far, back, count })
+    }
+
     /// The lines of a structure.
     fn structure_lines(&mut self) -> Vec<Line> {
         let Some(node) = self.get("zeilen") else { return Vec::new() };
@@ -1067,8 +1182,9 @@ impl Reader<'_> {
             value => vec![("nach".to_string(), Node { line, value })],
         };
         let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-        inner.only(&["nach", "richtung", "hoechstens"]);
+        inner.only(&["nach", "spalte", "richtung", "hoechstens"]);
         let by = inner.required("nach");
+        let across = inner.text("spalte").map(|t| t.0);
         let descending = inner.one_of("richtung", &[("absteigend", true), ("aufsteigend", false)]).unwrap_or(true);
         let most = inner.text("hoechstens").and_then(|(text, line)| {
             let most = text.parse().ok().filter(|n| (1..=Sort::MAX).contains(n));
@@ -1077,7 +1193,7 @@ impl Reader<'_> {
             }
             most
         });
-        by.map(|(by, line)| Sort { by, descending, most, line })
+        by.map(|(by, line)| Sort { by, across, descending, most, line })
     }
 
     /// `gilt: {von: gueltig_ab, bis: gueltig_bis}`.
@@ -1133,14 +1249,15 @@ impl Reader<'_> {
                 value => vec![("bericht".to_string(), Node { line, value })],
             };
             let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-            inner.only(&["bericht", "als", "breite", "titel"]);
+            inner.only(&["bericht", "als", "breite", "titel", "filter"]);
             let mut choices = vec![("tabelle", Show::Table), ("zahl", Show::Total)];
             choices.extend(Chart::ALL.map(|(n, c)| (n, Show::Chart(c))));
             let show = inner.one_of("als", &choices).unwrap_or(Show::Usual);
             let wide = inner.one_of("breite", &[("ganz", true), ("halb", false)]).unwrap_or(false);
             let title = inner.text("titel").map(|t| t.0);
+            let filters = inner.filters();
             if let Some(report) = inner.required("bericht") {
-                out.push(Tile { report, title, show, wide });
+                out.push(Tile { report, title, show, wide, filters });
             }
         }
         out
@@ -1547,6 +1664,7 @@ pub const OVERVIEWS: (&str, &str) = ("uebersichten", "uebersicht");
 pub const PLANNINGS: (&str, &str) = ("planungen", "planung");
 pub const FUNCTIONS: (&str, &str) = ("funktionen", "funktion");
 pub const ROLES: (&str, &str) = ("rollen", "rolle");
+pub const AREAS: (&str, &str) = ("bereiche", "bereich");
 
 impl Project {
     /// Read all files. The problems found may leave parts of the project out.
@@ -1556,7 +1674,17 @@ impl Project {
         }
         let mut p = Project { root: root.into(), ..Project::default() };
         let mut problems = Vec::new();
-        p.traits = each(root, TRAITS, &mut problems, |r| {
+        let mut belongs = Belongs::new();
+        p.areas = each(root, AREAS, (&mut problems, &mut Belongs::new()), |r| {
+            r.only(&["bereich", "bezeichnung", "beschreibung", "freigabe", "taeglich", "alle_minuten"]);
+            let label = r.text("bezeichnung").map(|t| t.0);
+            let schedule = Some(r.times()).filter(|s| *s != Schedule::default());
+            Some(Area { label: label.unwrap_or_default(), about: r.about(), released: r.list("freigabe"), schedule, line: r.line })
+        })?;
+        for (name, a) in p.areas.iter_mut().filter(|(_, a)| a.label.is_empty()) {
+            a.label.clone_from(name);
+        }
+        p.traits = each(root, TRAITS, (&mut problems, &mut belongs), |r| {
             r.only(&["merkmal", "typ", "bezeichnung", "beschreibung", "stammdaten", "text", "erlaubt", "zeit", "attribut"]);
             let time = r.get("zeit").map(|n| n.line);
             let (derived, attribute) = (r.derived(), r.attribute());
@@ -1596,8 +1724,8 @@ impl Project {
                 t.label.clone_from(name);
             }
         }
-        p.tables = each(root, TABLES, &mut problems, |r| read_table(root, r))?;
-        p.views = each(root, VIEWS, &mut problems, |r| {
+        p.tables = each(root, TABLES, (&mut problems, &mut belongs), |r| read_table(root, r))?;
+        p.views = each(root, VIEWS, (&mut problems, &mut belongs), |r| {
             r.only(&["sicht", "vereint", "aus", "merkmale", "kennzahlen"]);
             if r.get("aus").is_none() {
                 for key in ["merkmale", "kennzahlen"] {
@@ -1615,7 +1743,7 @@ impl Project {
             let measures = if r.get("kennzahlen").is_some() { r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "beschreibung", "zusammenfassen", "nachkommastellen"]) } else { Vec::new() };
             Some(View { tables: Vec::new(), query: Some(ViewQuery { sql: read_sql(root, r, "aus")?, traits, measures }), line: r.line })
         })?;
-        p.hierarchies = each(root, HIERARCHIES, &mut problems, |r| {
+        p.hierarchies = each(root, HIERARCHIES, (&mut problems, &mut belongs), |r| {
             r.only(&["hierarchie", "merkmal", "bezeichnung", "baum", "tabelle"]);
             let source = match (r.get("baum"), r.text("tabelle")) {
                 (Some(n), None) => Source::Items(r.items(n)),
@@ -1633,7 +1761,7 @@ impl Project {
                 h.label.clone_from(name);
             }
         }
-        p.structures = each(root, STRUCTURES, &mut problems, |r| {
+        p.structures = each(root, STRUCTURES, (&mut problems, &mut belongs), |r| {
             r.only(&["struktur", "bezeichnung", "umfang", "einzeln", "zeilen"]);
             let scope = r.get("umfang").map_or(Vec::new(), |n| r.conditions("umfang", n));
             let label = r.text("bezeichnung").or(r.text("struktur")).map_or(String::new(), |t| t.0);
@@ -1643,12 +1771,12 @@ impl Project {
             }
             Some(Structure { label, scope, detail: r.text("einzeln"), lines, line: r.line })
         })?;
-        p.rates = each(root, RATES, &mut problems, |r| {
+        p.rates = each(root, RATES, (&mut problems, &mut belongs), |r| {
             r.only(&["kurse", "merkmal", "tabelle", "von", "nach", "faktor", "ab", "filter"]);
             let [of, table, from, to, factor] = ["merkmal", "tabelle", "von", "nach", "faktor"].map(|k| r.required(k));
             Some(Rates { of: of?, table: table?, from: from?, to: to?, factor: factor?, since: r.text("ab"), only: r.filters(), line: r.line })
         })?;
-        p.reports = each(root, REPORTS, &mut problems, |r| {
+        p.reports = each(root, REPORTS, (&mut problems, &mut belongs), |r| {
             r.only(&["bericht", "beschreibung", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "verlauf", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung", "umrechnung"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
@@ -1683,12 +1811,12 @@ impl Project {
             let convert = r.convert();
             Some(Report { title, about: r.about(), chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, any_day, course, plans, deviation, convert, line: r.line })
         })?;
-        p.overviews = each(root, OVERVIEWS, &mut problems, |r| {
+        p.overviews = each(root, OVERVIEWS, (&mut problems, &mut belongs), |r| {
             r.only(&["uebersicht", "titel", "kacheln", "filter", "stichtag"]);
             let any_day = r.one_of("stichtag", &[(CHOOSE, true)]).unwrap_or(false);
             Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), any_day, line: r.line })
         })?;
-        p.plannings = each(root, PLANNINGS, &mut problems, |r| {
+        p.plannings = each(root, PLANNINGS, (&mut problems, &mut belongs), |r| {
             r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "struktur", "filter", "zeigen", "planen", "titel", "freigabe"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
@@ -1730,7 +1858,7 @@ impl Project {
             }
             Some(Planning { title: r.title("planung"), filters, structure, shown, open, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
-        p.functions = each(root, FUNCTIONS, &mut problems, |r| {
+        p.functions = each(root, FUNCTIONS, (&mut problems, &mut belongs), |r| {
             r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);
             let (planning, label) = (r.required("planung"), r.text("bezeichnung").map(|t| t.0));
             let (inputs, sql) = (r.inputs(), read_sql(root, r, "aus"));
@@ -1741,7 +1869,7 @@ impl Project {
                 f.label.clone_from(name);
             }
         }
-        p.roles = each(root, ROLES, &mut problems, |r| {
+        p.roles = each(root, ROLES, (&mut problems, &mut belongs), |r| {
             r.only(&["rolle", "berichte", "planungen", "ansehen", "verborgen", "werte", "laden", "sperren", "freigeben"]);
             let mut selection = |key| match r.list(key) {
                 names if names.len() == 1 && names[0].0 == Selection::ALL => Selection::All(names[0].1),
@@ -1755,6 +1883,8 @@ impl Project {
             Some(Role { reports, plannings, views, hidden, values: r.role_values()?, load, lock, approve, line: r.line })
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
+        p.belongs = belongs;
+        crate::area::limit_roles(&mut p);
         Ok((p, problems))
     }
 }
@@ -1775,20 +1905,7 @@ fn read_schedule(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<Op
     };
     let mut r = Reader { file: FILE.into(), entries, line, problems };
     r.only(&["taeglich", "alle_minuten", "alle_sekunden"]);
-    let mut s = Schedule::default();
-    for (text, line) in r.list("taeglich") {
-        let time = text.split_once(':').and_then(|(h, m)| Some((h.parse().ok()?, m.parse().ok()?)));
-        match time {
-            Some((h @ 0..=23, m @ 0..=59)) => s.daily.push((h, m)),
-            _ => r.problem(line, format!("'{text}' ist keine Uhrzeit wie \"06:30\"")),
-        }
-    }
-    if let Some((text, line)) = r.text("alle_minuten") {
-        s.every = text.parse().ok().filter(|m| (1..=10_080).contains(m));
-        if s.every.is_none() {
-            r.problem(line, "'alle_minuten' muss eine Zahl von 1 bis 10080 sein");
-        }
-    }
+    let mut s = r.times();
     if let Some((text, line)) = r.text("alle_sekunden") {
         s.quick = text.parse().ok().filter(|m| (5..=3600).contains(m)).map(|n| (n, line));
         if s.quick.is_none() {
@@ -1818,16 +1935,19 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         attributes: Vec::new(),
         whole: false,
         sort_out: false,
+        max_age: None,
         rules: Vec::new(),
         sql: Default::default(),
         valid: None,
+        order: None,
+        deleted: None,
     };
     if kind == Kind::Raw {
         let from_database = r.get("quelle").is_some();
         if from_database {
-            r.only(&["tabelle", "beschreibung", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen"]);
+            r.only(&["tabelle", "beschreibung", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen", "hoechstens_alt"]);
         } else {
-            r.only(&["tabelle", "beschreibung", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung"]);
+            r.only(&["tabelle", "beschreibung", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung", "hoechstens_alt"]);
         }
         if let Some((s, line)) = r.text("trennzeichen") {
             match s.chars().collect::<Vec<_>>()[..] {
@@ -1844,6 +1964,12 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         t.format.date = r.one_of("datumsformat", &dates).unwrap_or(t.format.date);
         t.format.latin = r.one_of("zeichensatz", &[("utf-8", false), ("windows-1252", true)]).unwrap_or(false);
         t.whole = r.one_of("lieferung", &[("ergaenzend", false), ("vollstaendig", true)]).unwrap_or(false);
+        if let Some((text, line)) = r.text("hoechstens_alt") {
+            t.max_age = MaxAge::read(text);
+            if t.max_age.is_none() {
+                r.problem(line, "'hoechstens_alt' muss so aussehen: 30 Minuten, 26 Stunden oder 7 Tage");
+            }
+        }
         t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)]).unwrap_or(false);
         let known: &[&str] = if from_database { &["typ", "spalte", "beschreibung"] } else { &["typ", "spalte", "beschreibung", "aus_dateiname"] };
         t.fields = r.fields("felder", known);
@@ -1887,8 +2013,10 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         return Some(t);
     }
     if kind == Kind::State {
-        r.only(&["tabelle", "beschreibung", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus", "gilt"]);
+        r.only(&["tabelle", "beschreibung", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus", "gilt", "reihenfolge", "geloescht"]);
         t.key = r.required_list("schluessel");
+        t.order = r.text("reihenfolge");
+        t.deleted = r.text("geloescht");
         t.attributes = r.list("felder");
         // Master data often has none.
         if r.get("kennzahlen").is_some() {
@@ -2017,7 +2145,7 @@ fn inside(r: &mut Reader, file: String, line: usize) -> Option<String> {
 fn each<T>(
     root: &Path,
     (folder, key): (&str, &str),
-    problems: &mut Vec<Problem>,
+    (problems, belongs): (&mut Vec<Problem>, &mut Belongs),
     mut read: impl FnMut(&mut Reader) -> Option<T>,
 ) -> std::io::Result<BTreeMap<String, T>> {
     let mut found = BTreeMap::new();
@@ -2055,7 +2183,13 @@ fn each<T>(
             fail(node.line, format!("die Datei muss mit '{key}: {stem}' beginnen"));
             continue;
         };
-        let mut r = Reader { file, entries, line: node.line, problems };
+        // Every part can have one, so their readers need not know about it.
+        let (own, entries): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(k, _)| k == AREAS.1 && key != AREAS.1);
+        let mut r = Reader { file, entries: own, line: node.line, problems };
+        if let Some((area, line)) = r.text(AREAS.1).filter(|(a, _)| a != crate::area::SHARED) {
+            belongs.insert((folder.into(), stem.into()), (area, line));
+        }
+        r.entries = entries;
         if let Some((n, line)) = r.required(key) {
             if !is_name(&n) {
                 r.problem(line, name_rule(&n));

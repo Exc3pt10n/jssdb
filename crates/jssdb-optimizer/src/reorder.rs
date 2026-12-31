@@ -5,6 +5,9 @@
 //! else is a leaf. Keys that are equal through others count as equal too, so leaves can be
 //! joined that the query relates only through a third.
 //!
+//! Left joins below an inner join move above all of them if no inner join needs their
+//! columns: they neither drop rows nor change those of their left side.
+//!
 //! All ways to join connected leaves are compared by estimated work. As everywhere, the
 //! estimates only decide what is faster.
 
@@ -12,7 +15,7 @@ use crate::estimate::{Estimator, Rel};
 use crate::expr::{for_each_column, infallible};
 use crate::reduce::{Reducer, has_join, map_inputs, rename};
 use jssdb_jqir::{Expr, JoinKind, Node, node_width};
-use jssdb_types::Result;
+use jssdb_types::{Result, Schema};
 use std::collections::{BTreeMap, HashSet};
 
 /// Queries with more leaves keep their order.
@@ -68,7 +71,20 @@ struct Tree {
     starts: Vec<usize>,
     equal: Vec<(usize, usize)>,
     filters: Vec<Expr>,
+    outers: Vec<Outer>,
+    /// Filters that read what those add.
+    late: Vec<Expr>,
 }
+
+/// A left join that comes after the inner ones. Its columns are numbered from `OUTER` on.
+struct Outer {
+    on: Vec<(usize, usize)>,
+    condition: Option<Expr>,
+    right: Node,
+    start: usize,
+}
+
+const OUTER: usize = 1 << 32;
 
 /// The best way found to join a set of leaves.
 struct Part {
@@ -120,24 +136,40 @@ impl Reducer<'_, '_> {
             return Ok(n);
         }
         let mut tree = Tree::default();
-        let (shape, cols) = self.flatten(&n, &mut tree)?;
-        if !(3..=MAX_LEAVES).contains(&tree.leaves.len()) {
+        let (mut shape, mut cols) = self.flatten(&n, &mut tree, true)?;
+        if tree.equal.iter().any(|(a, b)| *a.max(b) >= OUTER) {
+            tree = Tree::default();
+            (shape, cols) = self.flatten(&n, &mut tree, false)?;
+        }
+        (tree.late, tree.filters) = std::mem::take(&mut tree.filters).into_iter().partition(reads_outer);
+        let least = if tree.outers.is_empty() { 3 } else { 2 };
+        if !(least..=MAX_LEAVES).contains(&tree.leaves.len()) {
             return Ok(n);
         }
         Ok(self.best_order(&n, &tree, &shape, &cols, used)?.unwrap_or(n))
     }
 
-    /// Take a tree apart. Returns the numbers of its columns.
-    fn flatten(&self, n: &Node, out: &mut Tree) -> Result<(Shape, Vec<usize>)> {
+    /// Take a tree apart, with the left joins in it if `outer`. Returns the numbers of its columns.
+    fn flatten(&self, n: &Node, out: &mut Tree, outer: bool) -> Result<(Shape, Vec<usize>)> {
+        let is_tree = |n: &Node| if outer { opens(n) } else { is_tree(n) };
         match n {
-            Node::Join { on, left, right, .. } if is_tree(n) => {
-                let ((l, mut cols), (r, more)) = (self.flatten(left, out)?, self.flatten(right, out)?);
+            Node::Join { kind: JoinKind::Left, on, condition, left, right } if outer && self.never_fails_on(condition, left, right)? => {
+                let (shape, mut cols) = self.flatten(left, out, outer)?;
+                let start = out.outers.last().map_or(OUTER, |o| o.start + node_width(&o.right));
+                let on = on.iter().map(|(a, b)| (cols[*a], start + b)).collect();
+                cols.extend(start..start + node_width(right));
+                let condition = condition.as_ref().map(|c| rename(c, &|c| cols[c]));
+                out.outers.push(Outer { on, condition, right: (**right).clone(), start });
+                return Ok((shape, cols));
+            }
+            Node::Join { kind: JoinKind::Inner, on, left, right, .. } => {
+                let ((l, mut cols), (r, more)) = (self.flatten(left, out, outer)?, self.flatten(right, out, outer)?);
                 out.equal.extend(on.iter().map(|(a, b)| (cols[*a], more[*b])));
                 cols.extend(more);
                 return Ok((Shape::Join(l.into(), r.into()), cols));
             }
             Node::Project { exprs, input } if is_tree(n) => {
-                let (shape, cols) = self.flatten(input, out)?;
+                let (shape, cols) = self.flatten(input, out, outer)?;
                 let one = |(_, e): &(String, Expr)| match e {
                     Expr::Column(c) => cols[*c],
                     _ => unreachable!("only picks columns"),
@@ -145,7 +177,7 @@ impl Reducer<'_, '_> {
                 return Ok((shape, exprs.iter().map(one).collect()));
             }
             Node::Filter { predicate, input } if is_tree(n) && infallible(predicate, &self.schema(input)?) => {
-                let (shape, cols) = self.flatten(input, out)?;
+                let (shape, cols) = self.flatten(input, out, outer)?;
                 out.filters.push(rename(predicate, &|c| cols[c]));
                 return Ok((shape, cols));
             }
@@ -155,6 +187,12 @@ impl Reducer<'_, '_> {
         out.starts.push(start);
         out.leaves.push(n.clone());
         Ok((Shape::Leaf(out.leaves.len() - 1), (start..start + node_width(n)).collect()))
+    }
+
+    fn never_fails_on(&self, condition: &Option<Expr>, left: &Node, right: &Node) -> Result<bool> {
+        let Some(c) = condition else { return Ok(true) };
+        let both = self.schema(left)?.fields.into_iter().chain(self.schema(right)?.fields).collect();
+        Ok(infallible(c, &Schema::new(both)))
     }
 
     fn best_order(&mut self, n: &Node, tree: &Tree, shape: &Shape, out: &[usize], used: &[bool]) -> Result<Option<Node>> {
@@ -171,7 +209,12 @@ impl Reducer<'_, '_> {
         if !self.est.complete {
             return Ok(None);
         }
-        let read: HashSet<usize> = out.iter().zip(used).filter(|(_, u)| **u).map(|(c, _)| *c).collect();
+        let mut read: HashSet<usize> = out.iter().zip(used).filter(|(_, u)| **u).map(|(c, _)| *c).collect();
+        for o in &tree.outers {
+            read.extend(o.on.iter().map(|p| p.0));
+            o.condition.iter().for_each(|c| for_each_column(c, &mut |c| _ = read.insert(c)));
+        }
+        tree.late.iter().for_each(|f| for_each_column(f, &mut |c| _ = read.insert(c)));
         for size in 2..=tree.leaves.len() as u32 {
             let sets: Vec<Set> = parts.keys().copied().collect();
             for (a, b) in sets.iter().flat_map(|a| sets.iter().map(move |b| (*a, *b))) {
@@ -212,16 +255,27 @@ impl Reducer<'_, '_> {
         let Some(best) = parts.get(&all) else { return Ok(None) };
         // Whoever joins without keys has no work to compare with.
         let now = self.work_of(tree, &keys, &from, &read, &parts, shape).map_or(f64::INFINITY, |w| w.1);
-        if self.eager.is_none() && best.work > now * MAX_WORK {
+        if self.eager.is_none() && tree.outers.is_empty() && best.work > now * MAX_WORK {
             return Ok(None);
         }
         let mut names = HashSet::new();
-        for leaf in &tree.leaves {
+        let inputs = || tree.leaves.iter().chain(tree.outers.iter().map(|o| &o.right));
+        for leaf in inputs() {
             names.extend(self.schema(leaf)?.fields.into_iter().map(|f| f.name));
         }
         // Projections between the joins may have made names unique.
-        let unique = names.len() == tree.leaves.iter().map(node_width).sum::<usize>();
-        let (joined, cols) = tree.build(&parts, &keys, &from, unique, all);
+        let unique = names.len() == inputs().map(node_width).sum::<usize>();
+        let (mut joined, mut cols) = tree.build(&parts, &keys, &from, unique, all);
+        for o in &tree.outers {
+            let more = o.start..o.start + node_width(&o.right);
+            let right = if unique { o.right.clone() } else { numbered(o.right.clone(), more.clone()) };
+            let on: Vec<_> = o.on.iter().map(|(a, b)| (place(&cols, *a), b - o.start)).collect();
+            cols.extend(more);
+            joined = joined.join_as(JoinKind::Left, right, &on, o.condition.as_ref().map(|c| rename(c, &|c| place(&cols, c))));
+        }
+        for f in &tree.late {
+            joined = joined.filter(rename(f, &|c| place(&cols, c)));
+        }
         let fields = self.schema(n)?.fields;
         let exprs = fields.into_iter().zip(out).map(|(f, c)| (f.name, Expr::Column(place(&cols, *c)))).collect();
         Ok(Some(Node::Project { exprs, input: joined.into() }))
@@ -308,8 +362,7 @@ impl Tree {
             if unique {
                 return (leaf, part.cols.clone());
             }
-            let exprs = part.cols.iter().enumerate().map(|(i, c)| (format!("c{c}"), Expr::Column(i))).collect();
-            return (Node::Project { exprs, input: leaf.into() }, part.cols.clone());
+            return (numbered(leaf, part.cols.iter().copied()), part.cols.clone());
         };
         let (left, mut cols) = self.build(parts, keys, from, unique, a);
         let (right, more) = self.build(parts, keys, from, unique, b);
@@ -332,6 +385,19 @@ fn place(cols: &[usize], c: usize) -> usize {
     cols.iter().position(|x| *x == c).expect("no column is lost")
 }
 
+/// With names that no other input has.
+fn numbered(n: Node, columns: impl Iterator<Item = usize>) -> Node {
+    let exprs = columns.enumerate().map(|(i, c)| (format!("c{c}"), Expr::Column(i))).collect();
+    Node::Project { exprs, input: n.into() }
+}
+
+/// Does a filter read what a left join adds?
+fn reads_outer(f: &Expr) -> bool {
+    let mut late = false;
+    for_each_column(f, &mut |c| late |= c >= OUTER);
+    late
+}
+
 fn mentions(e: &Expr, column: usize) -> bool {
     let mut found = false;
     for_each_column(e, &mut |c| found |= c == column);
@@ -352,6 +418,22 @@ fn is_tree(n: &Node) -> bool {
     }
 }
 
+/// The same with left joins among them.
+fn opens(n: &Node) -> bool {
+    match n {
+        Node::Join { kind: JoinKind::Inner | JoinKind::Left, .. } => true,
+        Node::Project { exprs, input } => picks(exprs) && opens(input),
+        Node::Filter { input, .. } => opens(input),
+        _ => false,
+    }
+}
+
 fn map_leaves(n: Node, f: &mut dyn FnMut(Node) -> Node) -> Node {
-    if is_tree(&n) { map_inputs(n, &mut |c| map_leaves(c, f)) } else { f(n) }
+    match n {
+        Node::Join { kind: JoinKind::Left, on, condition, left, right } => {
+            Node::Join { kind: JoinKind::Left, on, condition, left: map_leaves(*left, f).into(), right: f(*right).into() }
+        }
+        n if opens(&n) => map_inputs(n, &mut |c| map_leaves(c, f)),
+        n => f(n),
+    }
 }

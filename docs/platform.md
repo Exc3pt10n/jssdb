@@ -21,7 +21,7 @@ jssdb app nutzer     verkauf anna --rollen vertrieb   let somebody sign in, with
 jssdb app starten    verkauf                reports and planning in the browser, until Ctrl+C
 ```
 
-`vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. It never overwrites a file. Run it again with another file and the same project to add tables; `Merkmale` with the same name and type are shared.
+`vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. Run it again with another file and the same project to add tables, or to [extend those that are there](#new-files-for-a-model-that-is-there); `Merkmale` with the same name and type are shared.
 
 It also looks for columns that mean the same under another name, such as `Kunde` in the orders and `Kunden-Nr` in the file of the customers, by comparing the values with those in the files of the project. If at least three values and nine tenths of the smaller set are equal and the names are similar, the column gets the name of the `Merkmal`, and `vorschlag` says so. If only the values or only the names speak for it, or two columns match the same `Merkmal`, it asks and says what to change. Not compared are `Kennzahlen`, dates, tables from databases (there only similar names lead to a question) and files with more than 100 MB altogether.
 
@@ -37,7 +37,7 @@ Months in text, such as `02.2027` or `2027-02`, become numbers like 202702 under
 
 An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1. A line that begins with `Hinweis:` is no error: the model works, but a chart in it would be hard to read, or a name may mean something else than you think.
 
-`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `quellen.md` tells about databases as sources, `stichtage.md` tells about relations and key dates, and `strukturen.md` about lines of your own. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
+`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `quellen.md` tells about databases as sources, `bereiche.md` about areas, `stichtage.md` tells about relations and key dates, and `strukturen.md` about lines of your own. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
 
 ## Finding what there is
 
@@ -66,6 +66,69 @@ Davon hängt ab:
 ```
 
 Queries are followed column by column. A column in a condition or in a join decides which rows there are, so everything that comes from the table depends on it. Roles that may see all reports (`alle`) are not listed. All three also work while the model has mistakes, and say so.
+
+### New files for a model that is there
+
+`vorschlag` first looks whether a file belongs to something that the model has:
+
+| The file | What `vorschlag` does |
+|---|---|
+| fits a table of the kind `rohdaten`, with the same columns | says so and creates nothing: it is one more delivery |
+| fits one and has more columns | adds them to it, to the table computed from it and to the query between them |
+| has one row per value of a `Merkmal` that has no `stammdaten` | makes the new table its `stammdaten` |
+| the same, but there are `stammdaten` already | adds the new columns to them, with a `LEFT JOIN` around their query |
+| has figures and shares a `Merkmal` with a view | creates tables and asks whether they belong into that view, so that one report shows both |
+
+It only adds lines to files and prints each of them under `Ergänzt:`. If the model would have mistakes afterwards, everything stays as it was, and a question says what to add by hand. That is also so for queries that sum up, because only a person knows how the new column goes along. A delivery in `daten/` is never replaced. `--name` with another name leads to a model of its own.
+
+### Areas
+
+One project can hold several subjects, such as sales and logistics, that share customers, plants and employees. Each subject can be an area, described in `bereiche/logistik.yaml`:
+
+```yaml
+bereich: logistik
+bezeichnung: Logistik
+beschreibung: Transporte und Lager   # optional
+freigabe: [bestaende]                # what other areas may use, nothing without it
+alle_minuten: 15                     # optional, or taeglich: ["05:00"]: loads only this area
+```
+
+Every other file of the model can say `bereich: logistik`. Without it a part is shared: everybody may use it. A project without areas stays as it is.
+
+- **An area uses from another one only what that one releases.** `pruefen` refuses everything else and names both ways out, to release the part or to share it. A released table or `sicht` brings its `Merkmale` along, and a `Merkmal` its `stammdaten`. So an area can rebuild everything else without breaking others.
+- **What is shared depends on no area.** The exception are shared roles, for people who work with several areas.
+- **Rights:** in a role with `bereich`, `alle` means all reports or plannings of that area, also those to come.
+- **Load times:** `jssdb app ausfuehren verkauf --bereich logistik` and the times in its file load the sources of the area and compute what follows from them, in other areas too. `gemeinsam` stands for all that is shared. Runs of the whole project still load everything.
+- **Shipping:** `jssdb app ausliefern ... --bereich logistik` replaces only the files of this area on the server. The server checks the result as a whole first, so an area that no longer fits to the others is refused and nothing changes. Ship what is shared first, with `--bereich gemeinsam`; it includes `zeitplan.yaml`. To move a part from one area to another, ship both or everything.
+- **New files:** `vorschlag --bereich logistik` puts tables, view, report and planning into the area. New `Merkmale` and the tables that describe them stay shared, so that others find them.
+
+`katalog`, `verwendung` and `vorschau` name the area of each part, so whoever changes a table sees which subjects it concerns.
+
+### What a change touches
+
+After the rows, `jssdb app vorschau` tells how the model differs from that of the last run, and so does the preview of `jssdb app ausliefern`:
+
+```
+Geändert seit dem letzten Lauf:
+  Tabelle bestellungen: neu gewicht_kg; anders berechnet umsatz
+Davon betroffen, bitte ansehen:
+  Tabelle monatswerte, nur umsatz: umrechnungen/monatswerte.sql:1
+  Bericht nach_region: berichte/nach_region.yaml:6 (über shop)
+```
+
+Columns that are only new touch nothing that is there. A query is compared column by column if just its `SELECT` list changed. If something behind `FROM` changed, all its columns count as others. Loaded data and entered plan values stay: a run refuses a change that would lose deliveries which are only in the database, or entries of a planning. What is taken out of the model stays in the database.
+
+### What is there twice
+
+`pruefen` and `katalog` point out, as hints and not as errors:
+
+- two tables of the kind `rohdaten` that read the same file or ask a database the same,
+- two tables with the same key that say the same about it, unless one is computed from the other,
+- a figure that two tables compute in different ways from the same `rohdaten`, such as with and without tax,
+- one column that is a `Merkmal` here and another one there, and `Merkmale` with names such as `kunde` and `kunden_nr`,
+- reports on one view that give two formulas the same name.
+
+If both are there on purpose, name the one in the `beschreibung` of the other and say how they differ. Then the hint disappears, and whoever reads the model next knows why. At most ten are shown. Two queries that differ only in which rows they leave out are not found.
 
 ## Files
 
@@ -109,6 +172,7 @@ dezimalzeichen: ","          # default "."
 datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT, which also reads 20270131; also TT/MM/JJJJ, MM/TT/JJJJ; months only: MM.JJJJ, MM/JJJJ, JJJJ-MM (their first day)
 zeichensatz: windows-1252    # default utf-8
 falsche_zeilen: aussortieren # default abbrechen
+hoechstens_alt: 26 Stunden    # tell people if it stays unchanged for longer, see below
 felder:
   datum: datum
   produkt: {typ: text, spalte: "Produkt-Nr"}   # spalte: heading in the file
@@ -128,6 +192,21 @@ regeln:                      # SQL conditions on the columns
   menge_positiv: {bedingung: menge >= 0, bei_verstoss: warnen}        # default abbrechen
 aus: umrechnungen/absatz.sql
 ```
+
+**Changes instead of rows.** Some sources deliver every change of a row, several of them at once, and also that a row is gone. Two columns of the query tell a `bestand` what that means. They are not stored, unless they are columns of the table as well:
+
+```yaml
+reihenfolge: nr       # the row with the largest value counts: a whole number, date or time
+geloescht: weg        # true: there is no row with this key any more
+```
+
+```sql
+SELECT auftrag, kunde, menge, nr, aenderung = 'D' AS weg FROM auftrag_roh
+```
+
+- `reihenfolge` holds within a delivery. Of two deliveries the later one counts, whatever its numbers say. Two different rows for one key with the same number are an error, and so is an empty number.
+- With `aktualisieren: addieren` every row is added, in this order. If a key comes back after it was deleted, it begins anew.
+- A deleted row needs only its key. That a key is deleted that is not there is no error. Tables that [follow](#following-changes) this one lose the row too.
 
 **Figures that do not add up.** A `Kennzahl` is summed unless `zusammenfassen` says otherwise:
 
@@ -352,16 +431,18 @@ In a report its name stands in `zeilen` in place of a `merkmal`: `zeilen: [guv]`
 - A `formel` knows the lines above it. It is computed anew in each column, for plan values and in subtotals, so a margin is always that of the sums. The deviation of a computed line is its value minus the planned one, for a margin the difference in percentage points.
 - **What no line selects stands in a last line `(nicht zugeordnet)`,** so a new account cannot get lost. Use `umfang` for what does not belong into it at all.
 - **A row can stand in several lines,** for lines such as "of which". Selections that overlap by mistake count twice in a formula that adds both.
-- Lines without data stay in the report, unless other `Merkmale` stand behind the structure in the rows. There is no sum over all lines, so such a report cannot be a tile with `als: zahl`.
+- Lines without data stay in the report, unless other `Merkmale` stand behind the structure in the rows. There is no sum over all lines, so with a structure in the rows a report cannot be a tile with `als: zahl`.
+- A row can count in several lines, such as `davon Nord` below the revenue. `pruefen` gives a hint if a formula adds two lines that share an account or another value, because such rows count twice. It sees only what the selections themselves say.
 - Only one hierarchy or structure in the rows, at most 60 lines, and with their own order they cannot be sorted.
 
-**In the columns** a structure compares what no single `merkmal` can, with `spalten: vergleich`:
+**In the columns** a structure compares what no single `merkmal` can, with `spalten: vergleich`. The [periods](#periods-that-move-with-the-key-date) here follow the key date:
 
 ```yaml
 struktur: vergleich
 zeilen:
-  vorjahr: {auswahl: {monat: {von: 202501, bis: 202512}}}
-  jahr: {auswahl: {monat: {von: 202601, bis: 202612}}}
+  monat: {auswahl: {monat: {zeitraum: monat}}}
+  jahr: {bezeichnung: Seit Jahresbeginn, auswahl: {monat: {zeitraum: jahr, bis: stichtag}}}
+  vorjahr: {bezeichnung: Vorjahr bis dahin, auswahl: {monat: {zeitraum: jahr, bis: stichtag, vor: 1}}}
   mehr: {formel: 100 * (jahr - vorjahr) / vorjahr, nachkommastellen: 1, einheit: "%"}
 ```
 
@@ -391,6 +472,27 @@ versionen: [plan]
 - **People see and enter the signs of the lines,** also in the Excel file. A value has the sign of the first line that selects it. The journal and the queries of functions keep the signs of the bookings.
 - The structure stands below each value of the `merkmale` before `einzeln`. For one statement over all companies put `konto` first. There is no sum over all lines.
 
+### Periods that move with the key date
+
+A `filter` of a report and an `auswahl` or `umfang` in a structure can name a period instead of fixed values. It follows the `stichtag` of the report, or today (UTC), so nobody has to change the model each month:
+
+```yaml
+filter:
+  monat: {zeitraum: monat}                          # this month
+  # {zeitraum: jahr, bis: stichtag}                 this year so far
+  # {zeitraum: jahr, bis: stichtag, vor: 1}         last year up to the same day
+  # {zeitraum: jahr, vor: 1}                        all of last year
+  # {zeitraum: monat, letzte: 12}                   twelve months, the last one being this month
+  # {zeitraum: monat, letzte: 12, vor: 1}           the twelve months before this one
+```
+
+- `zeitraum` is `tag`, `woche` (from Monday), `monat`, `quartal` or `jahr`. It can also be a `Merkmal` with `zeit`, and then its year begins where that one says: with `gj: {aus: monat, teil: jahr, beginnt: 4}`, `{zeitraum: gj, bis: stichtag}` counts from April. If the model has a `Merkmal` called `jahr`, `zeitraum: jahr` means that one. `pruefen` gives a hint if a year begins in January although the model only knows a financial year.
+- `vor` goes back that many periods from the key date. The 31st becomes the last day of a shorter month.
+- The filtered `Merkmal` is a day, a time, a month, a quarter or a year. A whole number such as 202701 counts as a month if `erlaubt: monate` says so or if another `Merkmal` follows from it with `zeit`. A month counts as a whole: up to 10 March, `{zeitraum: jahr, bis: stichtag}` takes all of March if the filter is on the month, and ten days of it if it is on the day. A `Merkmal` that is too coarse for the period is refused.
+- For a `Merkmal` of time, the filters on the page offer such periods beside `von`, `bis` and single values: this month, the last twelve, the year up to the key date and the year before, also for a financial year of the model. A bookmark with one of them follows the key date, too.
+- With `stichtag: waehlbar` readers move all periods at once, and in a `verlauf` each day has its own. The page and the files say from when to when a filter goes.
+- Plannings, rates and roles have no periods.
+
 ### Laying out, filtering and sorting a report
 
 On the page readers put `Merkmale` into rows or columns, filter by them, and save what they see as an Excel or CSV file. What they chose is in the address, so it can be bookmarked and sent. The report itself does not change.
@@ -408,7 +510,7 @@ sortierung: umsatz           # optional: the largest first, instead of the order
 sortierung: {nach: umsatz, richtung: aufsteigend, hoechstens: 10}
 ```
 
-- `sortierung` takes any figure in the report, also `umsatz plan` and those in `berechnet`, but no running sum, because that depends on the order itself. Values without a figure come last. With several `Merkmale` in the rows, each group stands where its own figure belongs, and its lines are sorted within it. With `spalten` the sum over all columns counts.
+- `sortierung` takes any figure in the report, also `umsatz plan` and those in `berechnet`, but no running sum, because that depends on the order itself. Values without a figure come last. With several `Merkmale` in the rows, each group stands where its own figure belongs, and its lines are sorted within it. With `spalten` the sum over all columns counts. With a structure there it means nothing, so say which column counts: `{nach: umsatz, spalte: vorjahr}`. That can be a computed one too, for example to see the largest changes first.
 - `hoechstens` keeps that many values of the first `Merkmal`. The others become one line `Übrige (12)`, so the sums still hold all of them, and formulas are computed for it as for a group. In an Excel file the first column is then text.
 - Readers can choose the order and the number, too. A hierarchy in the rows keeps its own order.
 - Readers choose only from `zeilen`, `spalten` and `aufriss`. Everything else in the view stays closed to them, because a report by month may be meant to say nothing about single customers.
@@ -444,6 +546,18 @@ kacheln:                     # one tile per report, in this order
   - absatz_bericht           # its chart, or its table if it has none
   - {bericht: absatz_bericht, als: balken}               # or tabelle, linien, saeulen
 ```
+
+A tile can have a `filter` of its own, so one report serves several of them:
+
+```yaml
+kacheln:
+  - {bericht: umsatz, als: zahl, titel: Dieser Monat, filter: {monat: {zeitraum: monat}}}
+  - {bericht: umsatz, titel: Letzte 12 Monate, filter: {monat: {zeitraum: monat, letzte: 12}}}
+```
+
+It holds beside the filters of the report and those that readers choose for the page, and goes along when somebody opens the report from there, where they can change it. So its `Merkmal` must be among the `zeilen`, `spalten` or `aufriss` of the report, too. What everybody must keep to belongs into the `filter` of the report.
+
+With `als: zahl` a [structure](#lines-of-your-own) in the `spalten` gives one number for each of its columns, such as this month, the year so far, last year and the change in percent.
 
 Every report of an overview must have the `Merkmale` in `filter` among its `zeilen`, `spalten` or `aufriss`. Otherwise a tile would silently show other numbers than its neighbours. The choice is in the address, and a tile takes it along to its report.
 
@@ -666,7 +780,7 @@ Everything said above about copies, `neu_ab`, passwords and backups holds here t
 ## What a run does
 
 1. **Deliveries.** [Databases](#databases-as-sources) are read as described above. If a file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
-2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
+2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing, unless `reihenfolge` names a column that gives it.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
 
 **Wrong data.** A line of a file that does not fit, because a value has another type or a column is missing, stops the run. With `falsche_zeilen: aussortieren` it goes to the table `plattform_fehler` instead, with file line, column, value and reason, and the run continues with a warning. `regeln` are checked for every new or changed row of a table. A row breaks a rule if the condition is false; an unknown result (NULL) does not. The message counts the rows and shows one.
@@ -694,6 +808,37 @@ The page **Ladeläufe** shows the same to everybody with `laden: ja`: the run th
 How fresh a table is: when it last changed, how far the column in `neu_ab` reaches, how many rows are set aside, and since when loading it fails. While `starten` runs, it has the database, so the command line cannot read it; use the page then.
 
 About 10,000 runs and 20,000 rows of `plattform_schritte` are kept. Then the oldest go, except the last whole run and the last good step of each table. `jssdb app protokoll` shows only the runs that are left, too.
+
+### Messages when data do not load
+
+Whoever looks after the data can be told by mail or in a channel of Microsoft Teams:
+
+```
+jssdb app nachricht verkauf team teams                     asks for the address of the webhook
+jssdb app nachricht verkauf it smtp://lader@mail.firma.de:587 --an it@firma.de,chef@firma.de --von jssdb@firma.de
+jssdb app nachricht verkauf it --testen                    send a trial
+jssdb app nachricht verkauf it --loeschen                  no more messages
+```
+
+A message goes out while `starten` runs, when
+
+- **a run fails,** also one that somebody started on the page. A run of one table (`--tabelle`) does not count, one of an area is told with the name of the area, and a source that is asked every few seconds only after five minutes.
+- **a run did not begin** 15 minutes after its time, or two hours if another one is still under way. This looks at `zeitplan.yaml`, not at the times of areas. If the platform was not running then, the message comes with its next start, which makes up for the run.
+- **data are too old.** `hoechstens_alt` in a table of `rohdaten` says how long it may stay without a change: `30 Minuten`, `26 Stunden` or `7 Tage`. The page and `jssdb app laeufe` show it, too.
+
+**Once for each trouble, and once when it is over.** If the same comes back soon, it is told again after 15 minutes at the earliest, then after 30, up to 12 hours; after a calm day it counts as new. If a message cannot be sent, the page **Ladeläufe** says why, and it is tried again after 1, 2, 4 and up to 60 minutes.
+
+**What is in it:** the project, the computer, the table with its file or source, and since when. No values from the data and no text of an error, because that can quote a row. The page shows those.
+
+**Secrets.** Addresses, recipients and passwords are only in `zugang/nachrichten.yaml` on each computer: not in Git, not in backups, not in the protocol. So a test server does not write to the people of the live one. Whoever knows the address of a webhook can write to its channel. The password or the address can also come from the environment variable `JSSDB_PASSWORT`.
+
+**Teams.** In the channel choose *Workflows* and the template that posts to a channel when a webhook request is received, and copy its address. The old connectors (*Incoming Webhook*) were retired by Microsoft in May 2026. An HTTPS proxy is taken from `HTTPS_PROXY`.
+
+**Mail.** `smtp://` asks for encryption before anything else and gives up without it, `smtps://` is encrypted from the beginning (port 465). `--ca DATEI` trusts another certificate authority besides those of the system. `--unverschluesselt` is for a server in the own network that wants no password. Microsoft 365 turns off signing in with a password for sending mail, for existing customers by default from the end of December 2026; use a mail relay of the company or Teams there. OAuth is not built.
+
+**Not noticed:** the platform cannot tell anybody that it is not running itself. Let the monitoring of the server watch its port.
+
+Tried with stand-ins for a mail server and a webhook, not with Teams or Exchange themselves.
 
 ### Schedule
 
@@ -768,6 +913,8 @@ From a typed value to a form with new sums, without browser and network: 10 mill
 | Only checking and storing the entry | 3 ms | 6 to 7 ms |
 
 Before [grouping by packed keys](decisions.md#experiments), computing all sums anew took 146 ms on this machine. Keeping the sums that cannot change still saves more than half of the time. The programs are `measure_planning.rs` and `measure_planning.py` in `crates/jssdb-platform/examples`.
+
+Queries of reports, forms and rules that join a table of at least 20,000 rows go through the [optimizer](optimizer-design.md#rewrites). A report over 5M rows with five small tables of master data (4 threads, cloud) took 15 instead of 112 ms with a filter on two of them, and about as long as before without a filter. What fills a table is run as it is written, because the order of its rows is kept.
 
 ## Users and roles
 

@@ -332,7 +332,7 @@ pub fn actual(p: &Project, name: &str, db: &Database) -> Result<Actual, String> 
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
     let (day, needed) = (today(), plan.traits.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>());
     let read: Vec<_> = needed.iter().copied().chain(plan.filters.iter().map(|f| f.0.as_str())).collect();
-    let limits = conditions(p, &plan.filters)?.into_iter().map(|c| format!(" AND {c}")).collect::<String>();
+    let limits = conditions(p, &plan.filters, day)?.into_iter().map(|c| format!(" AND {c}")).collect::<String>();
     let from = format!("{} AS sicht WHERE 1 = 1{limits}", view_sql(p, &plan.view.0, &read, day, &Reach::All));
     let texts = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
     Ok(Actual { sums: sums(plan, &plan.measure.0, &from, db)?.1, texts, day })
