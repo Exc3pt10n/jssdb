@@ -108,9 +108,15 @@ impl Drop for Server {
 
 struct Project(PathBuf);
 
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 impl Project {
     fn new(name: &str) -> Project {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sources-{name}"));
+        let dir = std::env::temp_dir().join(format!("jssdb-sources-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         Project(dir)
     }
