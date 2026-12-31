@@ -5,7 +5,7 @@ use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::locks::{Locks, lock};
 use crate::export::{self, filters_text, measure_label, trait_label};
 use crate::model::{Chart, Input, Limit, Overview, Project, Report, Show, Sort};
-use crate::planning::{Actual, Cell, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, planning, publish, spread, take_back, trait_value as typed};
+use crate::planning::{Actual, Cell, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, mask_of, planning, publish, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::compute;
@@ -210,11 +210,12 @@ impl Web {
     fn mask(&self, name: &str, version: &str, person: &Person) -> Result<String, Failure> {
         let mut app = self.app();
         let reach = planning_reach(&app.project, name, person)?;
+        let change = Rights::of(&app.project, &person.roles).change(&app.project, name);
         let actual = app.actual(name).map_err(wrong)?;
         let (p, db) = (app.project.clone(), app.store.database().clone());
         let undo = app.undo.get(&[name, version, &person.name].map(String::from)).is_some_and(|l| !l.is_empty());
         drop(app);
-        let m = mask(&p, name, version, &actual, &reach, &db).map_err(wrong)?;
+        let m = mask_of(&p, name, version, &actual, (&reach, &change), &db).map_err(wrong)?;
         let plan = &p.plannings[name];
         let locks = Locks::read(name, plan, version, &db);
         let columns = list(m.across.iter().map(|v| (m.column.is_some() && locks.value(v)).to_string()));
@@ -222,7 +223,7 @@ impl Web {
         let comments = list(comments_in(name, base(version), &m, &db).iter().map(|c| said(c, c.what.clone())));
         let approval = if plan.approval.is_some() {
             let history = history(name, plan, base(version), &db);
-            let who = reviewer(&p, name, person, &reach);
+            let who = reviewer(&p, name, person);
             let may = Step::ALL.iter().filter(|(_, s)| refusal(plan, &history, *s, &who).is_none()).map(|(n, _)| text(n));
             format!("{{\"moeglich\":{},\"verlauf\":{}}}", list(may), list(history.iter().map(|s| said(s, text(&s.what)))))
         } else {
@@ -570,7 +571,7 @@ impl Web {
                     user: &person.name,
                 };
                 let mut app = self.app();
-                let reach = planning_reach(&app.project, e.planning, person)?;
+                let reach = change_reach(&app.project, e.planning, person)?;
                 let actual = if all.contains(&true) { Some(app.actual(e.planning).map_err(wrong)?) } else { None };
                 let App { project, store, .. } = &mut *app;
                 let done = match actual {
@@ -585,7 +586,7 @@ impl Web {
             ("POST", "/api/rueckgaengig") => {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
-                let reach = planning_reach(&app.project, name, person)?;
+                let reach = change_reach(&app.project, name, person)?;
                 let App { project, store, undo, .. } = &mut *app;
                 let nothing = || wrong("es gibt nichts, das du zurücknehmen kannst".into());
                 let list = undo.get_mut(&[name, version, &person.name].map(String::from)).ok_or_else(nothing)?;
@@ -640,10 +641,10 @@ impl Web {
                 let (name, version) = (value("name")?, &*version()?);
                 let step = Step::parse(value("schritt")?).ok_or(wrong("diesen Schritt gibt es nicht".into()))?;
                 let mut app = self.app();
-                let reach = planning_reach(&app.project, name, person)?;
+                planning_reach(&app.project, name, person)?;
                 let App { project, store, .. } = &mut *app;
                 let plan = planning(project, name, version).map_err(wrong)?;
-                let who = reviewer(project, name, person, &reach);
+                let who = reviewer(project, name, person);
                 take(name, plan, base(version), step, value("bemerkung")?, &who, store).map_err(wrong)?;
                 drop(app);
                 let message = match step {
@@ -659,8 +660,8 @@ impl Web {
                 let mut app = self.app();
                 let App { project, store, .. } = &mut *app;
                 // Whoever sees only a part cannot know whether the version is empty.
-                if planning_reach(project, name, person)? != Reach::All {
-                    return Err(forbidden("die Ist-Werte kann nur übernehmen, wer alle Werte der Planung sieht"));
+                if change_reach(project, name, person)? != Reach::All {
+                    return Err(forbidden("die Ist-Werte kann nur übernehmen, wer alle Werte der Planung ändern darf"));
                 }
                 let done = copy_actual(project, name, version, &person.name, store).map_err(wrong)?;
                 let done = app.remember(name, version, person, done);
@@ -674,7 +675,7 @@ impl Web {
                 let of = app.project.functions.get(function).map(|f| f.planning.0.clone());
                 // Rights belong to the planning, so it must be the one of the function.
                 let name = of.filter(|n| Ok(n.as_str()) == value("name")).ok_or_else(|| hidden("die Funktion", function))?;
-                let reach = planning_reach(&app.project, &name, person)?;
+                let reach = change_reach(&app.project, &name, person)?;
                 let actual = app.actual(&name).map_err(wrong)?;
                 let App { project, store, .. } = &mut *app;
                 let call = functions::Call { function, version, inputs: &inputs, user: &person.name };
@@ -686,7 +687,7 @@ impl Web {
             ("POST", LOAD) => {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
-                let reach = planning_reach(&app.project, name, person)?;
+                let reach = change_reach(&app.project, name, person)?;
                 let actual = app.actual(name).map_err(wrong)?;
                 let App { project, store, .. } = &mut *app;
                 let done = workbook::load(project, (name, version), &r.file, &actual, &reach, &person.name, store).map_err(refused)?;
@@ -698,8 +699,9 @@ impl Web {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
                 let reach = planning_reach(&app.project, name, person)?;
+                let change = change_reach(&app.project, name, person)?;
                 let App { project, store, undo, .. } = &mut *app;
-                let done = publish(project, name, version, value("stand")?, &reach, &person.name, store).map_err(refused)?;
+                let done = publish(project, name, version, value("stand")?, (&reach, &change), &person.name, store).map_err(refused)?;
                 undo.remove(&[name, version, &person.name].map(String::from));
                 let done = app.remember(name, base(version), person, done);
                 drop(app);
@@ -708,7 +710,7 @@ impl Web {
             ("POST", "/api/verwerfen") => {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
-                planning_reach(&app.project, name, person)?;
+                change_reach(&app.project, name, person)?;
                 let App { project, store, .. } = &mut *app;
                 let done = discard(project, name, version, &person.name, store).map_err(refused)?;
                 let done = app.remember(name, version, person, done);
@@ -810,8 +812,9 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
     Ok(out)
 }
 
-fn reviewer<'a>(p: &Project, name: &str, person: &'a Person, reach: &Reach) -> Reviewer<'a> {
-    Reviewer { name: &person.name, all: *reach == Reach::All, approves: Rights::of(p, &person.roles).approve(p, name) }
+fn reviewer<'a>(p: &Project, name: &str, person: &'a Person) -> Reviewer<'a> {
+    let rights = Rights::of(p, &person.roles);
+    Reviewer { name: &person.name, all: rights.change(p, name) == Reach::All, approves: rights.approve(p, name) }
 }
 
 fn planning_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Failure> {
@@ -820,6 +823,15 @@ fn planning_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Fai
         return Err(hidden("die Planung", name));
     }
     Ok(reach)
+}
+
+/// The part of a planning that this person may change.
+fn change_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Failure> {
+    planning_reach(p, name, person)?;
+    match Rights::of(p, &person.roles).change(p, name) {
+        Reach::Nothing => Err(forbidden("diese Planung kannst du ansehen, aber nicht ändern")),
+        reach => Ok(reach),
+    }
 }
 
 /// What the page needs to show what this person may see.
@@ -838,7 +850,8 @@ fn overview(p: &Project, person: &Person, backup: &str, db: &Database) -> String
     let planning = |(n, plan): (&String, &crate::model::Planning)| {
         let versions = list(plan.writable().map(text));
         let scenarios: Vec<_> = plan.scenarios.iter().map(|(s, base)| format!("{}:{}", text(s), text(base))).collect();
-        let all = rights.planning(p, n) == Reach::All;
+        let change = rights.change(p, n);
+        let (some, all) = (change != Reach::Nothing, change == Reach::All);
         let input = |i: &Input| {
             let default = i.default.as_ref().map_or("", |d| &d.0);
             // People type a comma, the model has a point.
@@ -848,7 +861,7 @@ fn overview(p: &Project, person: &Person, backup: &str, db: &Database) -> String
         let functions = p.functions.iter().filter(|(_, f)| f.planning.0 == *n);
         let functions = list(functions.map(|(name, f)| format!("[{},{},{}]", text(name), text(&f.label), list(f.inputs.iter().map(input)))));
         format!(
-            "{{\"name\":{},\"titel\":{},\"versionen\":{versions},\"szenarien\":{{{}}},\"uebernehmen\":{all},\"funktionen\":{functions}}}",
+            "{{\"name\":{},\"titel\":{},\"versionen\":{versions},\"szenarien\":{{{}}},\"aendern\":{some},\"uebernehmen\":{all},\"funktionen\":{functions}}}",
             text(n), text(&plan.title), scenarios.join(","))
     };
     // Tiles that somebody may not see are left out, and so are pages without any others.
@@ -949,7 +962,13 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
 fn mask_json(p: &Project, view: &str, m: &Mask) -> String {
     let cell = |c: &Cell| {
         let number = |v: Option<i64>| text(&v.map_or(String::new(), |v| show_measure(&m.measure, &Value::Int64(v))));
-        format!("[{},{}{}]", number(c.actual), number(c.plan), if c.draft { ",true" } else { "" })
+        let more = match (c.draft, c.fixed) {
+            (false, false) => "",
+            (true, false) => ",true",
+            (false, true) => ",false,true",
+            (true, true) => ",true,true",
+        };
+        format!("[{},{}{more}]", number(c.actual), number(c.plan))
     };
     let shown = |keys: &[Value]| m.rows.iter().zip(keys).zip(&m.texts).map(|((f, v), t)| trait_value(Some(f), v, Some(t))).collect::<Vec<_>>();
     let line = |(keys, cells, sum): &(Vec<Value>, Vec<Cell>, Cell), more: &str| {

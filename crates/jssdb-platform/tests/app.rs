@@ -629,7 +629,7 @@ fn drafts_are_private_until_they_are_published() {
     // Somebody else changes a value below. Nobody publishes a sum that they have not seen.
     let seen = see(&anna, all, &store).state;
     set("plan", "A", "1", "10", "20", &mut store).unwrap();
-    assert!(matches!(publish(&p, "plan", &anna, &seen, all, "x", &mut store), Err(Refused::Changed(_))));
+    assert!(matches!(publish(&p, "plan", &anna, &seen, (all, all), "x", &mut store), Err(Refused::Changed(_))));
     assert_eq!((total(&anna, &store), total("plan", &store)), (125, 20));
 
     // What is locked meanwhile stays in the draft, and so does what is beyond the rights.
@@ -638,9 +638,9 @@ fn drafts_are_private_until_they_are_published() {
     assert!(set(&anna, "A", "1", "25", "5", &mut store).is_err());
     let few = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
     let state = see(&anna, &few, &store).state;
-    assert!(matches!(publish(&p, "plan", &anna, &state, &few, "x", &mut store), Err(Refused::Wrong(_))));
+    assert!(matches!(publish(&p, "plan", &anna, &state, (&few, &few), "x", &mut store), Err(Refused::Wrong(_))));
     let state = see(&anna, all, &store).state;
-    let done = publish(&p, "plan", &anna, &state, all, "x", &mut store).unwrap();
+    let done = publish(&p, "plan", &anna, &state, (all, all), "x", &mut store).unwrap();
     assert!(done.message.ends_with("Rechte: 1."), "{done:?}");
     assert_eq!([&*anna, &ben, "plan"].map(|v| total(v, &store)), [125, 121, 120]);
     take_back(&p, "plan", "plan", &done, all, "x", &mut store).unwrap();
@@ -653,7 +653,7 @@ fn drafts_are_private_until_they_are_published() {
     discard(&p, "plan", &anna, "x", &mut store).unwrap();
     assert_eq!([&*anna, &ben, "plan"].map(|v| total(v, &store)), [20, 21, 20]);
     let state = see(&anna, all, &store).state;
-    assert!(matches!(publish(&p, "plan", &anna, &state, all, "x", &mut store), Err(Refused::Wrong(m)) if m.contains("ändert nichts")));
+    assert!(matches!(publish(&p, "plan", &anna, &state, (all, all), "x", &mut store), Err(Refused::Wrong(m)) if m.contains("ändert nichts")));
 }
 
 /// The tree `sortiment` over the products A and B; C is in no node.
@@ -990,7 +990,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let ours = format!("{host}Origin: http://{addr}\r\nX-JSSDB: 1\r\n");
     let mask = "/api/planung?name=absatz_planung&version=plan";
     assert!(ask("GET", "/", &host, "").contains("<html lang=\"de\">"));
-    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","titel":"absatz_planung","versionen":["plan"],"szenarien":{},"uebernehmen":true,"funktionen":[]}"#));
+    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","titel":"absatz_planung","versionen":["plan"],"szenarien":{},"aendern":true,"uebernehmen":true,"funktionen":[]}"#));
     let report = ask("GET", "/api/bericht?name=absatz_bericht", &host, "");
     assert!(report.contains(r#""110""#), "{report}");
     assert!(ask("POST", "/api/uebernehmen", &ours, "name=absatz_planung&version=plan").contains("200 OK"));
@@ -1556,6 +1556,87 @@ fn changes_of_rights_and_models_are_written_down() {
     fs::create_dir(f.0.join("p/zugang/protokoll.jsonl")).unwrap();
     f.app(&["nutzer", "@p", "max", "--rollen", "nord"]).unwrap_err();
     assert_eq!(f.ok(&["nutzer", "@p"]).matches("max").count(), 0);
+}
+
+/// A running platform with a user for each of `users`, and their sessions.
+fn served(f: &Folder, users: &[(&str, &str)]) -> (std::net::SocketAddr, Vec<String>) {
+    let passwords: Vec<_> = users.iter().map(|(name, roles)| {
+        let out = f.ok(&["nutzer", "@p", name, "--rollen", roles]);
+        out.lines().find_map(|l| l.strip_prefix("Passwort: ")).unwrap().to_string()
+    }).collect();
+    let root = f.0.join("p");
+    let (store, project) = (Store::open(root.join("datenbank")).unwrap(), Project::read(&root).unwrap().0);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, project, store, Options::default()));
+    let sessions = users.iter().zip(passwords).map(|((name, _), password)| {
+        let answer = request(addr, "POST", "/api/anmelden", "", &format!("name={name}&passwort={password}")).1;
+        answer.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap().to_string()
+    }).collect();
+    (addr, sessions)
+}
+
+fn request(addr: std::net::SocketAddr, method: &str, path: &str, cookie: &str, body: &str) -> (String, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-JSSDB: 1\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).unwrap();
+    (answer[9..12].to_string(), answer)
+}
+
+#[test]
+fn some_only_look_at_a_planning() {
+    let f = with_roles();
+    f.write("p/rollen/schau.yaml", "rolle: schau\nansehen: [plan]\nfreigeben: ja\n");
+    f.change("p/planungen/plan.yaml", "versionen", "freigabe: ja\nversionen");
+    f.write("p/funktionen/anheben.yaml", RAISE);
+    f.write("p/funktionen/anheben.sql", "SELECT produkt, monat, menge + :prozent AS menge FROM ist");
+    f.ok(&["ausfuehren", "@p"]);
+    let (addr, who) = served(&f, &[("max", "schau"), ("eva", "obst,schau"), ("ole", "obst"), ("chef", "alles")]);
+    let [max, eva, ole, chef] = &who[..] else { panic!() };
+    let mask = |cookie: &str| request(addr, "GET", "/api/planung?name=plan&version=plan", cookie, "").1;
+    let post = |cookie: &str, path: &str, more: &str| request(addr, "POST", path, cookie, &format!("name=plan&version=plan&{more}"));
+
+    // Looking shows everything, and nothing can be changed by any way.
+    for product in ["A", "B", "C"] {
+        assert!(mask(max).contains(&format!("\"{product}\"")), "{}", mask(max));
+    }
+    assert!(request(addr, "GET", "/api/app", max, "").1.contains("\"aendern\":false,\"uebernehmen\":false"));
+    let ways = [("/api/planung", "merkmal=A&merkmal=1&gesehen=&neu=3"), ("/api/planung", "alle=&alle=&gesehen=&neu=3"), ("/api/rueckgaengig", ""), ("/api/uebernehmen", ""),
+        ("/api/funktion", "funktion=anheben&eingabe=2"), ("/api/einlesen?name=plan&version=plan", ""), ("/api/veroeffentlichen", "stand=0&entwurf=ja"), ("/api/verwerfen", "entwurf=ja")];
+    for (path, more) in ways {
+        assert_eq!(post(max, path, more).0, "403", "{path}");
+    }
+    assert!(post(max, "/api/freigabe", "schritt=eingereicht&bemerkung=").1.contains("ändern darf"));
+    assert_eq!(post(max, "/api/kommentar", "merkmal=A&merkmal=1&text=Warum").0, "200");
+    let before = mask(chef);
+
+    // With both roles: all is there, but only fruit can be changed, and no sum with more in it.
+    let mine = mask(eva);
+    assert!(mine.contains(r#"["11",""]"#), "{mine}");
+    assert!(mine.contains(r#"["100","",false,true]"#) && mine.contains(r#""gesamt":["11.111","",false,true]"#), "{mine}");
+    assert_eq!(post(eva, "/api/planung", "merkmal=B&merkmal=1&gesehen=&neu=3").0, "400");
+    assert_eq!(before, mask(chef));
+    assert_eq!(post(eva, "/api/planung", "merkmal=A&merkmal=1&gesehen=&neu=3").0, "200");
+    assert_eq!(post(chef, "/api/planung", "merkmal=B&merkmal=1&gesehen=&neu=50").0, "200");
+    // The sum of the month is 53, of which only 3 are hers.
+    assert_eq!(post(eva, "/api/planung", "alle=&merkmal=1&gesehen=53&neu=60").0, "409");
+    assert_eq!(post(eva, "/api/planung", "merkmal=A&alle=&gesehen=3&neu=8").0, "200");
+    // A function works on what she may change.
+    let done = post(eva, "/api/funktion", "funktion=anheben&eingabe=2").1;
+    assert!(done.contains("geänderte Werte: 1.") && done.contains(r#"["100","50",false,true]"#), "{done}");
+    // Others with a part still see only that.
+    assert!(!mask(ole).contains("\"B\"") && !mask(ole).contains("false,true"), "{}", mask(ole));
+    // Her draft shows the values of others, and is published although they are not hers.
+    let draft = post(eva, "/api/planung", "entwurf=ja&merkmal=A&merkmal=1&gesehen=13&neu=20").1;
+    let state = draft.split("\"stand\":\"").nth(1).unwrap().split('"').next().unwrap();
+    assert!(post(eva, "/api/veroeffentlichen", &format!("entwurf=ja&stand={state}")).1.contains("Veröffentlicht. Geänderte Werte: 1."), "{draft}");
+    // Submitting needs all of it, approving only a look.
+    assert!(post(eva, "/api/freigabe", "schritt=eingereicht&bemerkung=").1.contains("ändern darf"));
+    assert_eq!((post(chef, "/api/freigabe", "schritt=eingereicht&bemerkung=").0, post(max, "/api/freigabe", "schritt=freigegeben&bemerkung=").0), ("200".into(), "200".into()));
+
+    f.write("p/rollen/schau.yaml", "rolle: schau\nansehen: [plam]\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("rollen/schau.yaml:2: die Planung 'plam' gibt es nicht"));
 }
 
 #[test]

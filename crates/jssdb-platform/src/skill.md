@@ -280,7 +280,8 @@ Was die Abfrage nicht liefert, bleibt. Die Plattform rundet das Ergebnis auf die
 # rollen/vertrieb.yaml
 rolle: vertrieb
 berichte: [absatz_bericht]   # oder alle
-planungen: [absatzplanung]   # oder alle
+planungen: [absatzplanung]   # oder alle: ansehen und ändern
+ansehen: []                  # Planungen, die man nur ansehen darf, oder alle
 werte:                       # freiwillig: nur Zeilen mit diesen Werten
   produktgruppe: [Obst]
 laden: nein                  # ja: darf Daten laden

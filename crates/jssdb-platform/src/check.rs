@@ -515,7 +515,7 @@ impl Checker<'_> {
             }
         }
         let (reports, plannings): (Vec<_>, Vec<_>) = (p.reports.keys().collect(), p.plannings.keys().collect());
-        for (what, selection, all) in [("den Bericht", &r.reports, reports), ("die Planung", &r.plannings, plannings)] {
+        for (what, selection, all) in [("den Bericht", &r.reports, reports), ("die Planung", &r.plannings, plannings.clone()), ("die Planung", &r.views, plannings)] {
             let names: Vec<(&String, usize)> = match selection {
                 Selection::All(line) => all.iter().map(|n| (*n, *line)).collect(),
                 Selection::These(names) => names.iter().map(|(n, l)| (n, *l)).collect(),

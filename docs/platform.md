@@ -463,7 +463,7 @@ A planning form shows the last `Merkmal` of the planning across and the others d
 - **A scenario** shows the version that it builds on plus its own differences, without a copy. If the value below changes from 100 to 90, a scenario that had made 120 of it shows 110. Scenarios can build on scenarios that stand above them.
 - **Rückgängig** takes back your latest entry, a spread sum as a whole, and then the one before. It is refused if somebody has changed one of its values since. It writes new differences, so the journal keeps both. The page forgets what can be taken back when the platform stops.
 - **Locks.** Whoever has a role with `sperren: ja` can lock a version, or single values of the last `Merkmal`, such as the closed months. Then nobody can enter anything there, and a new sum goes to the open values only. A scenario is not locked with the version that it builds on. The table `plattform_sperren` tells who locked what and when.
-- **Approval.** With `freigabe` in the planning, whoever sees all of it can submit a version. From then on nobody can change it, by whatever way. Somebody with `freigeben: ja` in a role approves it or returns it with a remark, also later if it has to be opened again. Until then the person who submitted can withdraw. A scenario has an approval of its own, but goes on moving with the version that it builds on, so approve that first. The table `plattform_freigaben` keeps all steps.
+- **Approval.** With `freigabe` in the planning, whoever may change all of it can submit a version. From then on nobody can change it, by whatever way. Somebody with `freigeben: ja` in a role approves it or returns it with a remark, also later if it has to be opened again. Until then the person who submitted can withdraw. A scenario has an approval of its own, but goes on moving with the version that it builds on, so approve that first. The table `plattform_freigaben` keeps all steps.
 - **Comments.** Choose a value and write below the table. A mark in the corner shows where comments are. Everybody who sees the value sees them, also while the version is locked. They cannot be changed or deleted, and stand in the table `plattform_kommentare`.
 - **A draft** is a version with changes that only you see. Tick `Entwurf`, enter values and sums as usual, and publish everything in one step, or discard it. The values below stay live: if somebody else changes one, your draft moves with it, and publishing is refused once so that you look at the new sums first. What has been locked meanwhile stays in the draft. The journal keeps a draft as the version `plan/<user>`, so whoever reads that table with SQL sees it, and a sum over a version must name it exactly.
 - **Excel.** `Als Excel-Datei` saves the form with its values, `ist` on a second sheet and formulas for the sums of the rows. Change the plan there, also with formulas, add lines or months, and `Excel-Datei einlesen` enters everything that you changed in one step, which `Rückgängig` takes back as one. Text instead of a number is refused, results with too many decimal places are rounded, and an emptied cell counts as 0. Lines that are missing in the file stay as they are, and so do gray columns, which are locked. If somebody has meanwhile changed a value that you changed too, nothing is entered and the message names the cells; save the form anew then. A file fits only the planning and version that it was saved from, or a draft of that version.
@@ -497,6 +497,7 @@ Roles belong to the model and into Git, users to one computer and not into Git:
 rolle: vertrieb_nord
 berichte: [absatz_bericht]   # or alle
 planungen: [absatzplanung]   # or alle; to see and to change
+ansehen: [kostenplanung]     # or alle; plannings to see only
 werte:                       # optional: only rows with these values
   region: [Nord]
   produktgruppe: [Obst, Gemüse]
@@ -508,9 +509,10 @@ sperren: nein                # ja: may lock and unlock the plannings of which th
 - **What no role allows is refused.** The role `alles` always exists and may do everything.
 - **`werte` limit the rows before anything is added up**, so a sum never contains hidden rows. All `Merkmale` listed must fit. Those from `stammdaten` work too. A row without a value is hidden.
 - **Several roles add up.** Somebody sees a row if one of their roles allows both the report and the row.
+- **Seeing more than changing** takes two roles, or one with both keys: with `planungen` and `werte` for one region and a second role with `ansehen` for all, somebody plans their region and sees the others beside it. Fields they may not change are fixed, and so are sums that contain one of them. A function computes only with the values that they may change.
 - **`pruefen` refuses a role** whose `werte` name a `Merkmal` that one of its reports or plannings lacks, because it would be open what may be seen. A planning needs it among its own `merkmale` or in their `stammdaten`.
 - **A changed role file counts from the next successful run on**, or from the next start. While the model has an error the old roles stay in force. To take a right away at once, change the roles of the person with `jssdb app nutzer`.
-- **Ist-Werte übernehmen** needs a role without `werte` for the planning.
+- **Ist-Werte übernehmen** and submitting need a role without `werte` that may change the planning. For `freigeben` and `sperren`, `ansehen` is enough.
 
 Passwords are stored as Argon2id hashes. After five wrong ones a name has to wait, up to a minute. A session ends after 12 hours, when the platform stops, and with a new password.
 

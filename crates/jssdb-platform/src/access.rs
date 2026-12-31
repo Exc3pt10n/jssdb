@@ -5,7 +5,7 @@ use crate::check::Attributes;
 use crate::csv::{self, Format};
 use crate::database::ident;
 use crate::hierarchy::values_below;
-use crate::model::{Project, Role, Selection, Source, Type};
+use crate::model::{Project, Role, Source, Type};
 use jssdb_storage::Database;
 use jssdb_types::{DataType, Meaning, Value};
 
@@ -68,23 +68,29 @@ impl<'a> Rights<'a> {
     fn whole(&self, p: &Project, name: &str, right: impl Fn(&Role) -> bool) -> bool {
         let may = match self {
             Rights::Everything => true,
-            Rights::Roles(roles) => roles.iter().any(|r| right(r) && r.plannings.has(name)),
+            Rights::Roles(roles) => roles.iter().any(|r| right(r) && (r.plannings.has(name) || r.views.has(name))),
         };
         may && self.planning(p, name) == Reach::All
     }
 
     pub fn report(&self, p: &Project, name: &str) -> Reach {
-        self.reach(p, name, |r| &r.reports)
+        self.reach(p, |r| r.reports.has(name))
     }
 
+    /// What they may see of a planning.
     pub fn planning(&self, p: &Project, name: &str) -> Reach {
-        self.reach(p, name, |r| &r.plannings)
+        self.reach(p, |r| r.plannings.has(name) || r.views.has(name))
     }
 
-    fn reach(&self, p: &Project, name: &str, which: impl Fn(&Role) -> &Selection) -> Reach {
+    /// What they may change in a planning. They see at least that.
+    pub fn change(&self, p: &Project, name: &str) -> Reach {
+        self.reach(p, |r| r.plannings.has(name))
+    }
+
+    fn reach(&self, p: &Project, grants: impl Fn(&Role) -> bool) -> Reach {
         let Rights::Roles(roles) = self else { return Reach::All };
         let mut some = Vec::new();
-        for r in roles.iter().filter(|r| which(r).has(name)) {
+        for r in roles.iter().filter(|r| grants(r)) {
             if r.values.is_empty() {
                 return Reach::All;
             }
