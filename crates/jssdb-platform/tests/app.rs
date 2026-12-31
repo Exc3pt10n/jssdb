@@ -2088,8 +2088,8 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
     let app = ask("GET", "/api/app", &a, "").1;
     assert!(app.contains("\"nutzer\":\"anna\",\"protokoll\":false,\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
-    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true,"Zusammen"],["summe","linien",false,null]],[["monat","monat","bereich"]],null]]"#), "{app}");
-    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false,null],["summe","linien",false,null]],[["monat","monat","bereich"]],null],["chef","chef",[["geheim","tabelle",false,null]],[],null]]"#));
+    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true,"Zusammen",[]],["summe","linien",false,null,[]]],[["monat","monat","bereich",[]]],null]]"#), "{app}");
+    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false,null,[]],["summe","linien",false,null,[]]],[["monat","monat","bereich",[]]],null],["chef","chef",[["geheim","tabelle",false,null,[]]],[],null]]"#));
     // The sum of everything has only the rows that somebody may see.
     let total = |cookie: &str| ask("GET", "/api/gesamt?name=summe", cookie, "").1;
     assert!(total(&a).ends_with(r#""summen":[["menge","10.111"]]}"#) && total(&c).ends_with(r#""summen":[["menge","11.111"]]}"#), "{}", total(&a));
@@ -4411,6 +4411,48 @@ fn filters_and_columns_follow_the_key_date() {
     write("zeilen: [ort]\nverlauf: {schritt: monat, anzahl: 3}\nfilter: {tag: {zeitraum: jahr, bis: stichtag}}");
     let shown = f.grid("b");
     assert_eq!(shown.lines().nth(1).unwrap().split_whitespace().collect::<Vec<_>>(), ["A", "90", "120", "130"], "{shown}");
+
+    // Tiles have filters of their own, and a structure in the columns gives several numbers.
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nkennzahlen: [tage]\nstichtag: 2027-05-10\nzeilen: [ort]\naufriss: [tag, monat]\n");
+    f.write("p/berichte/v.yaml", "bericht: v\nsicht: s\nkennzahlen: [tage]\nstichtag: 2027-05-10\nzeilen: [ort]\nspalten: v\n");
+    let tiles = |tile: &str| f.write("p/uebersichten/u.yaml", format!("uebersicht: u\nkacheln:\n  - {{bericht: v, als: zahl}}\n  - {tile}\n"));
+    for (tile, message) in [
+        ("{bericht: b, filter: {gj: {zeitraum: gj}}}", "u.yaml:4: nach 'gj' lässt sich der Bericht 'b' nicht filtern"),
+        ("{bericht: b, filter: {monat: {zeitraum: tag}}}", "u.yaml:4: 'monat' ist zu grob"),
+    ] {
+        tiles(tile);
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{e}");
+    }
+    tiles("{bericht: b, als: zahl, filter: {monat: {zeitraum: gj, bis: stichtag, vor: 1}}}");
+    f.ok(&["pruefen", "@p"]);
+    let (p, store) = (Project::read(&f.0.join("p")).unwrap().0, Store::open(f.0.join("p/datenbank")).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, p, store, Options::default()));
+    let get = |path: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let app = get("/api/app");
+    assert!(app.contains(r#"["b","zahl",false,null,[["filter","monat"],["zeitraum","gj"],["bis","stichtag"],["vor","1"]]]"#), "{app}");
+    let sums = get("/api/gesamt?name=v");
+    assert!(sums.contains(r#""summen":[["Monat","10"],["Jahr","40"],["Vorjahr","40"],["Mehr","0"]]"#), "{sums}");
+    // April and May of the year before, then with a second filter, as from the page.
+    let sums = |more: &str| get(&format!("/api/gesamt?name=b&{more}"));
+    let year = "filter=monat&zeitraum=gj&bis=stichtag&vor=1";
+    assert!(sums(year).contains(r#"[["tage","61"]]"#), "{}", sums(year));
+    assert!(sums(&format!("{year}&filter=monat&wert=202604")).contains(r#"[["tage","30"]]"#));
+    assert!(sums("filter=tag&zeitraum=monat&letzte=2").contains(r#"[["tage","61"]]"#));
+    for wrong in ["filter=tag&zeitraum=monat&letzte=0", "filter=tag&zeitraum=monat&bis=2027-01-01", "filter=tag&vor=1", "filter=gj&zeitraum=gj"] {
+        assert!(sums(wrong).starts_with("HTTP/1.1 400"), "{wrong}");
+    }
+    let page = get("/api/bericht?name=b");
+    assert!(page.contains(r#"["gj bis zum Stichtag",[["zeitraum","gj"],["bis","stichtag"]]]"#), "{page}");
+    assert!(page.contains(r#"["ort","ort",0,"werte",[]]"#), "{page}");
 
     f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [ort, periode]\nkennzahl: tage\nversionen: [plan]\nfilter: {ort: {zeitraum: monat}}\n");
     assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("'zeitraum' gibt es nur in Berichten"));

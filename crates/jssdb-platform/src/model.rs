@@ -428,6 +428,8 @@ pub struct Tile {
     pub show: Show,
     /// As wide as the page.
     pub wide: bool,
+    /// Hold for this tile, beside those of its report.
+    pub filters: Vec<(String, usize, Limit)>,
 }
 
 impl Tile {
@@ -570,6 +572,20 @@ pub enum Limit {
 }
 
 impl Limit {
+    /// As the page sends it.
+    pub fn sent(&self) -> Vec<(&'static str, String)> {
+        let end = |name, end: &Option<(String, usize)>| end.as_ref().map(|e| (name, e.0.clone()));
+        match self {
+            Limit::Values(all) => all.iter().map(|v| ("wert", v.0.clone())).collect(),
+            Limit::Range(from, to) => end("von", from).into_iter().chain(end("bis", to)).collect(),
+            Limit::Period(p) => {
+                let number = |name, n: i64, usual| (n != usual).then(|| (name, n.to_string()));
+                let so_far = p.so_far.then(|| ("bis", Period::DAY.to_string()));
+                std::iter::once(("zeitraum", p.of.0.clone())).chain(so_far).chain(number("vor", p.back, 0)).chain(number("letzte", p.count, 1)).collect()
+            }
+        }
+    }
+
     pub const NOTHING: &str = "(leer)";
 
     /// Whether it lets a value of a `Merkmal` through, the same as `limit_sql` says. `None` stands
@@ -943,7 +959,7 @@ impl Reader<'_> {
         let of = of?;
         let mut number = |key: &str, least: i64| {
             let Some((text, line)) = self.text(key) else { return least };
-            text.parse().ok().filter(|n| (least..=1000).contains(n)).unwrap_or_else(|| {
+            Period::number(&text, least).unwrap_or_else(|| {
                 self.problem(line, format!("'{key}' ist eine Zahl von {least} bis 1000"));
                 least
             })
@@ -1161,14 +1177,15 @@ impl Reader<'_> {
                 value => vec![("bericht".to_string(), Node { line, value })],
             };
             let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-            inner.only(&["bericht", "als", "breite", "titel"]);
+            inner.only(&["bericht", "als", "breite", "titel", "filter"]);
             let mut choices = vec![("tabelle", Show::Table), ("zahl", Show::Total)];
             choices.extend(Chart::ALL.map(|(n, c)| (n, Show::Chart(c))));
             let show = inner.one_of("als", &choices).unwrap_or(Show::Usual);
             let wide = inner.one_of("breite", &[("ganz", true), ("halb", false)]).unwrap_or(false);
             let title = inner.text("titel").map(|t| t.0);
+            let filters = inner.filters();
             if let Some(report) = inner.required("bericht") {
-                out.push(Tile { report, title, show, wide });
+                out.push(Tile { report, title, show, wide, filters });
             }
         }
         out

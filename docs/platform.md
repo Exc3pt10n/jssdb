@@ -352,7 +352,7 @@ In a report its name stands in `zeilen` in place of a `merkmal`: `zeilen: [guv]`
 - A `formel` knows the lines above it. It is computed anew in each column, for plan values and in subtotals, so a margin is always that of the sums. The deviation of a computed line is its value minus the planned one, for a margin the difference in percentage points.
 - **What no line selects stands in a last line `(nicht zugeordnet)`,** so a new account cannot get lost. Use `umfang` for what does not belong into it at all.
 - **A row can stand in several lines,** for lines such as "of which". Selections that overlap by mistake count twice in a formula that adds both.
-- Lines without data stay in the report, unless other `Merkmale` stand behind the structure in the rows. There is no sum over all lines, so such a report cannot be a tile with `als: zahl`.
+- Lines without data stay in the report, unless other `Merkmale` stand behind the structure in the rows. There is no sum over all lines, so with a structure in the rows a report cannot be a tile with `als: zahl`.
 - Only one hierarchy or structure in the rows, at most 60 lines, and with their own order they cannot be sorted.
 
 **In the columns** a structure compares what no single `merkmal` can, with `spalten: vergleich`. The [periods](#periods-that-move-with-the-key-date) here follow the key date:
@@ -409,6 +409,7 @@ filter:
 - `zeitraum` is `tag`, `woche` (from Monday), `monat`, `quartal` or `jahr`. It can also be a `Merkmal` with `zeit`, and then its year begins where that one says: with `gj: {aus: monat, teil: jahr, beginnt: 4}`, `{zeitraum: gj, bis: stichtag}` counts from April. If the model has a `Merkmal` called `jahr`, `zeitraum: jahr` means that one. `pruefen` gives a hint if a year begins in January although the model only knows a financial year.
 - `vor` goes back that many periods from the key date. The 31st becomes the last day of a shorter month.
 - The filtered `Merkmal` is a day, a time, a month, a quarter or a year. A whole number such as 202701 counts as a month if `erlaubt: monate` says so or if another `Merkmal` follows from it with `zeit`. A month counts as a whole: up to 10 March, `{zeitraum: jahr, bis: stichtag}` takes all of March if the filter is on the month, and ten days of it if it is on the day. A `Merkmal` that is too coarse for the period is refused.
+- For a `Merkmal` of time, the filters on the page offer such periods beside `von`, `bis` and single values: this month, the last twelve, the year up to the key date and the year before, also for a financial year of the model. A bookmark with one of them follows the key date, too.
 - With `stichtag: waehlbar` readers move all periods at once, and in a `verlauf` each day has its own. The page and the files say from when to when a filter goes.
 - Plannings, rates and roles have no periods.
 
@@ -465,6 +466,18 @@ kacheln:                     # one tile per report, in this order
   - absatz_bericht           # its chart, or its table if it has none
   - {bericht: absatz_bericht, als: balken}               # or tabelle, linien, saeulen
 ```
+
+A tile can have a `filter` of its own, so one report serves several of them:
+
+```yaml
+kacheln:
+  - {bericht: umsatz, als: zahl, titel: Dieser Monat, filter: {monat: {zeitraum: monat}}}
+  - {bericht: umsatz, titel: Letzte 12 Monate, filter: {monat: {zeitraum: monat, letzte: 12}}}
+```
+
+It holds beside the filters of the report and those that readers choose for the page, and goes along when somebody opens the report from there, where they can change it. So its `Merkmal` must be among the `zeilen`, `spalten` or `aufriss` of the report, too. What everybody must keep to belongs into the `filter` of the report.
+
+With `als: zahl` a [structure](#lines-of-your-own) in the `spalten` gives one number for each of its columns, such as this month, the year so far, last year and the change in percent.
 
 Every report of an overview must have the `Merkmale` in `filter` among its `zeilen`, `spalten` or `aufriss`. Otherwise a tile would silently show other numbers than its neighbours. The choice is in the address, and a tile takes it along to its report.
 

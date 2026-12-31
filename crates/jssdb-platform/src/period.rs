@@ -79,6 +79,38 @@ fn grain<'a>(p: &'a Project, name: &str) -> Option<(Unit, i64, Option<&'a Derive
 }
 
 impl Period {
+    /// `vor` or `letzte`.
+    pub fn number(text: &str, least: i64) -> Option<i64> {
+        text.parse().ok().filter(|n| (least..=1000).contains(n))
+    }
+
+    /// Those that readers choose from for a `Merkmal`, with what the page calls them.
+    pub fn offered(p: &Project, name: &str, day: i64) -> Vec<(String, Limit)> {
+        let mut out = Vec::new();
+        let mut add = |of: &str, label: String, so_far, back, count| {
+            let period = Period { of: (of.into(), 0), so_far, back, count };
+            if period.limit(p, name, day).is_ok() {
+                out.push((label, Limit::Period(period)));
+            }
+        };
+        add("tag", "Dieser Tag".into(), false, 0, 1);
+        add("tag", "Letzte 7 Tage".into(), false, 0, 7);
+        add("monat", "Dieser Monat".into(), false, 0, 1);
+        add("monat", "Voriger Monat".into(), false, 1, 1);
+        add("monat", "Letzte 12 Monate".into(), false, 0, 12);
+        add("quartal", "Dieses Quartal".into(), false, 0, 1);
+        // A Merkmal called `jahr` can be a financial year itself. It comes with its own name.
+        let own = |n: &str| matches!(grain(p, n), Some((Unit::Year, begins, _)) if begins > 1);
+        let years = (!own("jahr")).then(|| ("jahr", "Jahr".to_string())).into_iter();
+        for (of, label) in years.chain(p.traits.iter().filter(|(n, _)| own(n)).map(|(n, t)| (n.as_str(), t.label.clone()))) {
+            add(of, format!("{label} bis zum Stichtag"), true, 0, 1);
+            add(of, format!("{label} davor bis zum selben Tag"), true, 1, 1);
+            add(of, format!("{label} ganz"), false, 0, 1);
+            add(of, format!("{label} davor ganz"), false, 1, 1);
+        }
+        out
+    }
+
     /// The word for the key date behind `bis`.
     pub const DAY: &str = "stichtag";
 

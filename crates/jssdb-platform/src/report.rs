@@ -290,6 +290,11 @@ impl Report {
     pub fn total(&self) -> Report {
         Report { column: None, course: None, subtotals: true, sort: None, ..self.clone() }
     }
+
+    /// The same for a tile. A structure stays in the columns, because its sums say more than the one of everything.
+    pub fn figures(&self, p: &Project) -> Report {
+        Report { column: self.column.clone().filter(|c| p.structures.contains_key(&c.0)), ..self.total() }
+    }
 }
 
 /// Whether the rows of a report can have the order that it asks for.

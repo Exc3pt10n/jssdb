@@ -15,6 +15,7 @@ use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in,
 use crate::ship;
 use crate::steps::{Fresh, Progress, STEPS as LOADED, Step as Loaded, fresh, set_aside, show_millis, steps};
 use crate::structure::Look;
+use crate::period::Period;
 use crate::protocol::{self, KINDS, Line};
 use crate::tls::Tls;
 use crate::workbook;
@@ -740,12 +741,13 @@ impl Web {
             ("GET", "/api/gesamt") => {
                 let name = value("name")?;
                 let (p, db, state, reach) = self.report_now(name, person)?;
-                let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?.total();
+                let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?.figures(&p);
                 let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
                 let last = found.lines.len().checked_sub(1);
-                let one = |(i, f): (usize, &Field)| last.map(|l| list([text(&measure_label(&p, &shown.view.0, &shown.computed, &f.name)), text(&found.cell(l, i))]));
+                let labels = found.headings(|f| measure_label(&p, &shown.view.0, &shown.computed, &f.name)).split_off(found.rows.len());
+                let one = |(i, label): (usize, &String)| last.map(|l| list([text(label), text(&found.cell(l, i))]));
                 (JSON, format!("{{\"zustand\":\"{state}\",\"titel\":{},\"filter\":{},\"summen\":{}}}", text(&shown.title),
-                    list(filters_text(&p, &shown).iter().map(|f| text(f))), list(found.measures.iter().enumerate().filter_map(one))))
+                    list(filters_text(&p, &shown).iter().map(|f| text(f))), list(labels.iter().enumerate().filter_map(one))))
             }
             ("GET", "/api/werte") => {
                 let name = value("name")?;
@@ -991,7 +993,7 @@ fn report_reach(p: &mut Project, name: &str, person: &Person, db: &Database) -> 
 }
 
 /// `zeile` for each `Merkmal` in the rows, `spalte`, which may be empty, and after each `filter`
-/// either every `wert` or `von` and `bis`. After `sortiert`, which may be empty, `richtung` and `hoechstens`.
+/// either every `wert`, or `von` and `bis`, or `zeitraum` with `bis`, `vor` and `letzte`. After `sortiert`, which may be empty, `richtung` and `hoechstens`.
 fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
     let mut out = Choice::default();
     for (n, v) in sent {
@@ -1001,6 +1003,14 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
             ("spalte", _) => out.column = Some(Some(v().0).filter(|c| !c.is_empty())),
             ("filter", _) => out.filters.push((v().0, Limit::Values(Vec::new()))),
             ("wert", Some(Limit::Values(all))) => all.push(v()),
+            ("zeitraum", Some(limit)) => *limit = Limit::Period(Period { of: v(), so_far: false, back: 0, count: 1 }),
+            ("bis", Some(Limit::Period(period))) if v().0 == Period::DAY => period.so_far = true,
+            ("vor" | "letzte", Some(Limit::Period(period))) => {
+                let least = i64::from(n == "letzte");
+                let number = Period::number(&v().0, least).ok_or_else(|| wrong(format!("'{n}' ist eine Zahl von {least} bis 1000")))?;
+                *(if n == "vor" { &mut period.back } else { &mut period.count }) = number;
+            }
+            ("von" | "bis", Some(Limit::Period(_))) => return Err(wrong(format!("'{n}' passt nicht zu 'zeitraum'"))),
             ("von", Some(limit)) => *limit = Limit::Range(Some(v()), if let Limit::Range(_, to) = limit { to.take() } else { None }),
             ("bis", Some(limit)) => *limit = Limit::Range(if let Limit::Range(from, _) = limit { from.take() } else { None }, Some(v())),
             ("in", _) => out.unit = Some(v().0),
@@ -1017,7 +1027,7 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
                 let day = jssdb_types::time::parse_date(&v().0);
                 out.day = Some(day.ok_or_else(|| wrong(format!("'{}' ist kein Tag wie 2027-01-31", v().0)))?);
             }
-            ("wert" | "von" | "bis", _) => return Err(wrong(format!("'{n}' passt nicht zu dem, was davor steht"))),
+            ("wert" | "von" | "bis" | "zeitraum" | "vor" | "letzte", _) => return Err(wrong(format!("'{n}' passt nicht zu dem, was davor steht"))),
             _ => {}
         }
     }
@@ -1123,9 +1133,10 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
                 Show::Table => "tabelle",
                 Show::Usual => p.reports[&t.report.0].chart.map_or("tabelle", Chart::name),
             };
-            list([text(&t.report.0), text(show), t.wide.to_string(), t.title.as_ref().map_or("null".into(), |t| text(t))])
+            let own = t.filters.iter().flat_map(|(f, _, limit)| std::iter::once(("filter", f.clone())).chain(limit.sent())).map(|(n, v)| list([text(n), text(&v)]));
+            list([text(&t.report.0), text(show), t.wide.to_string(), t.title.as_ref().map_or("null".into(), |t| text(t)), list(own)])
         }).collect();
-        let filters = o.filters.iter().map(|(f, _)| list([text(f), text(trait_label(p, f)), text(filter_kind(p, f))]));
+        let filters = o.filters.iter().map(|(f, _)| list([text(f), text(trait_label(p, f)), text(filter_kind(p, f)), periods(p, f)]));
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
@@ -1169,13 +1180,19 @@ fn filter_kind(p: &Project, of: &str) -> &'static str {
     }
 }
 
+/// Periods that readers choose from in a filter, each with what to send for it.
+fn periods(p: &Project, of: &str) -> String {
+    let one = |(label, limit): (String, Limit)| list([text(&label), list(limit.sent().iter().map(|(n, v)| list([text(n), text(v)])))]);
+    list(Period::offered(p, of, today()).into_iter().map(one))
+}
+
 /// The `Merkmale` of a report: name, label, where it stands now, and how one can filter by it.
 fn report_traits(p: &Project, name: &str, shown: &Report) -> String {
     let of = &p.reports[name];
     list(of.rows.iter().chain(&of.column).chain(&of.more).map(|(t, _)| {
         let place = if let Some(at) = shown.rows.iter().position(|r| r.0 == *t) { at.to_string() }
             else if shown.column.as_ref().is_some_and(|c| c.0 == *t) { "\"spalte\"".into() } else { "null".into() };
-        list([text(t), text(trait_label(p, t)), place, text(filter_kind(p, t))])
+        list([text(t), text(trait_label(p, t)), place, text(filter_kind(p, t)), periods(p, t)])
     }))
 }
 
