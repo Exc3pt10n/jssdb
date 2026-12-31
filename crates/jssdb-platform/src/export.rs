@@ -41,7 +41,8 @@ pub fn filters_text(p: &Project, r: &Report) -> Vec<String> {
     }));
     let converted = r.convert.as_ref().map(|c| {
         let at = c.at.as_ref().map_or(String::new(), |a| format!(", Kurs nach {}", trait_label(p, &a.0)));
-        format!("umgerechnet in {}{at}", c.to[0].0)
+        let plan = c.plan.as_ref().map_or(String::new(), |n| format!(", Plan mit den Kursen '{}'", n.0));
+        format!("umgerechnet in {}{at}{plan}", c.to[0].0)
     });
     r.filters.iter().map(one).chain(cut).chain(converted).collect()
 }

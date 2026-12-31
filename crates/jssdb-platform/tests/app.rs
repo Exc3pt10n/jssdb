@@ -3227,6 +3227,20 @@ monat umsatz umsatz plan umsatz Abweichung zu plan doppelt
 3 0,80 EUR 4,00 EUR -3,20 EUR 1,60
 Summe 36,90 EUR 84,00 EUR -47,10 EUR 73,80
 ");
+    // A budget has rates of its own, which stand beside others in a table and hold for all months.
+    f.write("p/daten/b.csv", "von,nach,art,kurs\nUSD,EUR,B,0.5\nUSD,EUR,X,9\n");
+    raw("b", "von: text, nach: text, art: text, kurs: \"dezimal(12,4)\"");
+    f.write("p/tabellen/b.yaml", "tabelle: b\nart: bestand\nschluessel: [von, nach, art]\nkennzahlen: {kurs: \"dezimal(12,4)\"}\naus: umrechnungen/b.sql\n");
+    f.write("p/umrechnungen/b.sql", "SELECT von, nach, art, kurs FROM b_roh");
+    f.write("p/merkmale/art.yaml", "merkmal: art\ntyp: text\n");
+    f.write("p/kurse/budget.yaml", "kurse: budget\nmerkmal: waehrung\ntabelle: b\nvon: von\nnach: nach\nfaktor: kurs\nfilter: {art: B}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(report("zeilen: [monat]\nkennzahlen: [umsatz]\nfilter: {waehrung: [EUR, USD]}\nplan: {plan: [plan]}\numrechnung: {kurse: geld, in: [EUR], zum: monat, plankurse: budget}"), "\
+monat umsatz umsatz plan
+1 28,10 EUR
+2 8,00 EUR 50,00 EUR
+3 0,80 EUR 2,50 EUR
+");
     // A factor for each article. What is in kg already stays.
     assert_eq!(report("zeilen: [ware]\nkennzahlen: [menge]\nzwischensummen: ja\numrechnung: {kurse: gewicht, in: kg}"), "\
 ware menge
@@ -3253,6 +3267,9 @@ Summe 24 kg
     wrong("p/berichte/summe.yaml", "kurse: geld", "kurse: gelt", "berichte/summe.yaml:6: die Kurse 'gelt' gibt es nicht, meinst du 'geld'");
     wrong("p/berichte/summe.yaml", ", zum: monat", "", "die Kurse gelten ab 'ab'. Nenne mit 'zum'");
     wrong("p/berichte/summe.yaml", "zum: monat", "zum: ware", "braucht denselben Typ wie 'ab'");
+    wrong("p/berichte/summe.yaml", TO, "umrechnung: {kurse: geld, in: EUR, zum: monat, plankurse: gewicht}\nplan: {plan: [plan]}", "'gewicht' rechnet 'mass' um, 'geld' aber 'waehrung'");
+    wrong("p/berichte/summe.yaml", TO, "umrechnung: {kurse: geld, in: EUR, zum: monat, plankurse: budget}", "'plankurse' braucht 'plan'");
+    wrong("p/kurse/budget.yaml", "{art: B}", "{art: [B, X]}", "genau einen Wert");
     wrong("p/berichte/summe.yaml", TO, "umrechnung: EUR", "'umrechnung' muss so aussehen");
     wrong("p/berichte/summe.yaml", TO, "umrechnung: {kurse: gewicht, in: kg}\nplan: {plan: [paln]}", "hat keine Version");
     wrong("p/kurse/geld.yaml", "faktor: kurs", "faktor: kurz", "kurse/geld.yaml:6: eine Dezimalzahl oder ganze Zahl 'kurz' gibt es dort nicht, meinst du 'kurs'");

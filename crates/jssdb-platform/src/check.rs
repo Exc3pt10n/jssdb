@@ -544,6 +544,15 @@ impl Checker<'_> {
         if r.from.0 == r.to.0 || r.since.as_ref().is_some_and(|s| s.0 == r.from.0 || s.0 == r.to.0) {
             self.problem(&file, r.line, "'von', 'nach' und 'ab' müssen verschiedene Spalten sein");
         }
+        for (of, line, limit) in &r.only {
+            self.known(&file, "im Schlüssel der Tabelle das Merkmal", &(of.clone(), *line), &keys);
+            if [Some(&r.from), Some(&r.to), r.since.as_ref()].into_iter().flatten().any(|c| c.0 == *of) || !matches!(limit, Limit::Values(v) if v.len() == 1) {
+                self.problem(&file, *line, format!("'filter' nennt für '{of}' genau einen Wert, und 'von', 'nach' und 'ab' stehen dort nicht. Sonst gäbe es mehrere Kurse zugleich"));
+            }
+            if p.traits.contains_key(of) && let Err((at, m)) = limit_sql(p, of, limit) {
+                self.problem(&file, at.max(*line), m);
+            }
+        }
         let numbers: Vec<String> = t.fields.iter().filter(|f| crate::convert::decimals(f.ty).is_some()).map(|f| f.name.clone()).collect();
         self.known(&file, "eine Dezimalzahl oder ganze Zahl", &r.factor, &numbers);
     }
@@ -561,24 +570,45 @@ impl Checker<'_> {
                 self.problem(file, *line, format!("'{to}' ist kein Wert für '{}'", rates.of.0));
             }
         }
-        match (&rates.since, &c.at) {
-            (Some((since, _)), None) if ty(since) != Some(Type::DATE) => {
-                self.problem(file, c.rates.1, format!("die Kurse gelten ab '{since}'. Nenne mit 'zum' das Merkmal der Sicht, dessen Wert zählt"));
+        let planned = match &c.plan {
+            None => rates,
+            Some((name, line)) => {
+                let Some(found) = p.rates.get(name) else {
+                    let hint = hint(name, p.rates.keys().map(String::as_str));
+                    return self.problem(file, *line, format!("die Kurse '{name}' gibt es nicht{hint}"));
+                };
+                if found.of.0 != rates.of.0 {
+                    self.problem(file, *line, format!("'{name}' rechnet '{}' um, '{}' aber '{}'", found.of.0, c.rates.0, rates.of.0));
+                }
+                if r.plans.is_empty() {
+                    self.problem(file, *line, "'plankurse' braucht 'plan'");
+                }
+                found
             }
-            (Some((since, _)), Some((at, line))) if ty(since) != ty(at) => {
-                self.problem(file, *line, format!("'{at}' braucht denselben Typ wie '{since}', ab dem die Kurse gelten"));
+        };
+        if let (Some((_, line)), None, None) = (&c.at, &rates.since, &planned.since) {
+            self.problem(file, *line, "'zum' geht nur mit Kursen, die ein 'ab' haben");
+        }
+        for (name, rates) in [Some((&c.rates, rates)), c.plan.as_ref().map(|n| (n, planned))].into_iter().flatten() {
+            match (&rates.since, &c.at) {
+                (Some((since, _)), None) if ty(since) != Some(Type::DATE) => {
+                    self.problem(file, name.1, format!("die Kurse gelten ab '{since}'. Nenne mit 'zum' das Merkmal der Sicht, dessen Wert zählt"));
+                }
+                (Some((since, _)), Some((at, line))) if ty(since) != ty(at) => {
+                    self.problem(file, *line, format!("'{at}' braucht denselben Typ wie '{since}', ab dem die Kurse gelten"));
+                }
+                _ => {}
             }
-            (None, Some((_, line))) => self.problem(file, *line, "'zum' geht nur mit Kursen, die ein 'ab' haben"),
-            _ => {}
         }
-        let needs: Vec<String> = c.needs(p).into_iter().map(String::from).collect();
-        for n in &needs {
-            self.known(file, "für die Umrechnung das Merkmal", &(n.clone(), c.rates.1), &columns.traits);
+        for n in c.needs(p) {
+            self.known(file, "für die Umrechnung das Merkmal", &(n.to_string(), c.rates.1), &columns.traits);
         }
+        let plan = c.planned();
+        let needs = plan.needs(p);
         for (plan, line, _) in &r.plans {
             let Some(found) = p.plannings.get(plan) else { continue };
             let has = p.plan_traits(found);
-            if p.figure(&r.view.0, &found.measure.0).is_some_and(|f| f.unit.as_ref() == Some(&rates.of.0)) && let Some(n) = needs.iter().find(|n| !has.contains(n)) {
+            if p.figure(&r.view.0, &found.measure.0).is_some_and(|f| f.unit.as_ref() == Some(&rates.of.0)) && let Some(n) = needs.iter().find(|n| !has.iter().any(|h| h == *n)) {
                 self.problem(file, *line, format!("die Planung '{plan}' kennt '{n}' nicht, das die Umrechnung braucht"));
             }
         }

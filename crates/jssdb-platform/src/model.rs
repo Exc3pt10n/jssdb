@@ -295,13 +295,15 @@ pub struct Rates {
     pub factor: (String, usize),
     /// Since when a rate holds, until the next one.
     pub since: Option<(String, usize)>,
+    /// Which rates of the table count, each time one value of a key.
+    pub only: Vec<(String, usize, Limit)>,
     pub line: usize,
 }
 
 impl Rates {
     /// Other keys of the table, such as a material. A row needs the rate with the same values.
     pub fn same<'a>(&'a self, p: &'a Project) -> Vec<&'a str> {
-        let own = |k: &str| k == self.from.0 || k == self.to.0 || self.since.as_ref().is_some_and(|s| s.0 == k);
+        let own = |k: &str| k == self.from.0 || k == self.to.0 || self.since.as_ref().is_some_and(|s| s.0 == k) || self.only.iter().any(|o| o.0 == k);
         p.tables.get(&self.table.0).into_iter().flat_map(|t| &t.key).map(|(k, _)| k.as_str()).filter(|k| !own(k)).collect()
     }
 }
@@ -314,6 +316,8 @@ pub struct Convert {
     pub to: Vec<(String, usize)>,
     /// The `Merkmal` with the time of the rate.
     pub at: Option<(String, usize)>,
+    /// Other rates for what is planned.
+    pub plan: Option<(String, usize)>,
 }
 
 /// A planning, its line, and the versions of it that a report shows.
@@ -1052,9 +1056,10 @@ impl Reader<'_> {
             return None;
         };
         let mut inner = Reader { file: self.file.clone(), entries, line: node.line, problems: self.problems };
-        inner.only(&["kurse", "in", "zum"]);
+        inner.only(&["kurse", "in", "zum", "plankurse"]);
+        let plan = inner.text("plankurse");
         let (rates, to, at) = (inner.required("kurse"), inner.required_list("in"), inner.text("zum"));
-        rates.filter(|_| !to.is_empty()).map(|rates| Convert { rates, to, at })
+        rates.filter(|_| !to.is_empty()).map(|rates| Convert { rates, to, at, plan })
     }
 
     /// `zusammenfassen: maximum` or `{letzter: stichtag}`.
@@ -1428,9 +1433,9 @@ impl Project {
             Some(Structure { label, scope, detail: r.text("einzeln"), lines, line: r.line })
         })?;
         p.rates = each(root, RATES, &mut problems, |r| {
-            r.only(&["kurse", "merkmal", "tabelle", "von", "nach", "faktor", "ab"]);
+            r.only(&["kurse", "merkmal", "tabelle", "von", "nach", "faktor", "ab", "filter"]);
             let [of, table, from, to, factor] = ["merkmal", "tabelle", "von", "nach", "faktor"].map(|k| r.required(k));
-            Some(Rates { of: of?, table: table?, from: from?, to: to?, factor: factor?, since: r.text("ab"), line: r.line })
+            Some(Rates { of: of?, table: table?, from: from?, to: to?, factor: factor?, since: r.text("ab"), only: r.filters(), line: r.line })
         })?;
         p.reports = each(root, REPORTS, &mut problems, |r| {
             r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung", "umrechnung"]);

@@ -198,6 +198,8 @@ ab: gueltig_ab               # optional: a rate holds from here until the next o
 A report then has `umrechnung: {kurse: wechselkurse, in: EUR, zum: buchungsdatum}`. With `in: [EUR, USD]` readers can choose, and also see the figures unconverted.
 
 - `zum` is the `merkmal` of the view whose value picks the rate, a day or a month of the same type as `ab`. Without it, and only if `ab` is a date, the rate of the `stichtag` or of today counts.
+- `plankurse: budgetkurse` names other rates for what is planned, such as the ones that a budget was made with. The deviation then contains the change of the rates.
+- `filter: {kurstyp: M}` in the file of the rates chooses one value of a key, if a table holds several kinds of rates.
 - Other keys of the table must match too. With `[material, von, nach]` each material has its own weight per piece.
 - All figures of the report with their unit in this `merkmal` are converted, also planned ones, maxima and averages. The planning must know the `merkmale` that are needed.
 - **Each row is converted and rounded by itself,** to the decimal places of the figure, so the sums are the same in every layout. Against a sum that is converted at once they can differ by cents.

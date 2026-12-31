@@ -513,9 +513,9 @@ fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), day
         for (v, _) in versions {
             let of = &p.plannings[name].measure.0;
             let figure = p.figure(&r.view.0, of);
-            let convert = figure.as_ref().and_then(|f| r.converts(p, f));
+            let convert = figure.as_ref().and_then(|f| r.converts(p, f)).map(Convert::planned);
             let sums = match figure.and_then(|f| f.unit) {
-                Some(unit) => planned_with_unit(p, name, v, (needed, if convert.is_some() { UNIT } else { &unit }, convert), within, day, db)?,
+                Some(unit) => planned_with_unit(p, name, v, (needed, if convert.is_some() { UNIT } else { &unit }, convert.as_ref()), within, day, db)?,
                 None => planned_by(p, name, v, needed, within, day, db)?.into_iter().map(|(k, v)| (k, (v, Unit::Nothing))).collect(),
             };
             plans.push((of, v, sums));
