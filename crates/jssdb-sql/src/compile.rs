@@ -192,8 +192,8 @@ fn node_weight(n: &Node) -> usize {
         1 + match e {
             Expr::Column(_) => 0,
             Expr::Literal(_, v) => weight(v),
-            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) => expr(a),
-            Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => expr(a) + expr(b),
+            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => expr(a),
+            Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => expr(a) + expr(b),
             Expr::If(c, a, b) => expr(c) + expr(a) + expr(b),
         }
     }
@@ -298,6 +298,8 @@ fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
         Expr::If(c, a, b) => Expr::If(g(c), g(a), g(b)),
         Expr::Text(t, a) => Expr::Text(t, g(a)),
         Expr::DatePart(p, a) => Expr::DatePart(p, g(a)),
+        Expr::Concat(a, b) => Expr::Concat(g(a), g(b)),
+        Expr::ToText(m, a) => Expr::ToText(m, g(a)),
     }
 }
 
@@ -1684,6 +1686,21 @@ impl Compiler<'_> {
                 }
                 choose(pos, conditions, values)?
             }
+            Kind::Concat(parts, null) => {
+                let mut texts = Vec::new();
+                for p in parts {
+                    let x = self.bind(p, ctx)?;
+                    let x = self.cast(pos, x, Type::Utf8)?;
+                    texts.push(if *null {
+                        x
+                    } else {
+                        self.copies(pos, &x, 1)?;
+                        let missing = new(Type::Bool, build::is_null(x.expr.clone()), &[&x]);
+                        choose(pos, vec![missing], vec![literal(Value::Utf8(String::new())), x])?
+                    });
+                }
+                Bound { ty: Some(Type::Utf8), ..chain(texts, build::concat) }
+            }
             Kind::NullIf(both) => {
                 let [a, b] = &**both;
                 let (a, b) = (self.bind(a, ctx)?, self.bind(b, ctx)?);
@@ -1775,6 +1792,9 @@ impl Compiler<'_> {
             },
             (Some(Type::Utf8), Type::Date | Type::Timestamp) if matches!(x.expr, Expr::Literal(..)) => {
                 parse_time(pos, x, to)?
+            }
+            (Some(from), Type::Utf8) => {
+                Bound { ty: Some(Type::Utf8), size: x.size + 1, expr: build::to_text(from.meaning(), x.expr), ..x }
             }
             (Some(Type::Date), Type::Timestamp) => to_timestamp(pos, x)?,
             (Some(Type::Timestamp), Type::Date) => {

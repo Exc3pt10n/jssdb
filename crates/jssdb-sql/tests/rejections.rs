@@ -82,7 +82,7 @@ fn unsupported_constructs_are_named() {
         ("SELECT abs(n) FROM t", "function 'abs'"),
         ("SELECT n % 2 FROM t", "'%'"),
         ("SELECT n // 2 FROM t", "'//'"),
-        ("SELECT g || 'x' FROM t", "'||'"),
+        ("SELECT CAST('5' AS BIGINT) FROM t", "CAST from utf8 to i64"),
         ("SELECT x::BIGINT FROM t", "CAST from f64 to i64"),
         ("SELECT CAST(x AS BIGINT) FROM t", "CAST from f64 to i64"),
         ("SELECT CAST(n AS DECIMAL) FROM t", "without digits"),

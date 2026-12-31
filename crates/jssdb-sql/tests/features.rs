@@ -2,6 +2,7 @@
 
 mod common;
 use common::{db, names, rows, run};
+use jssdb_execution::{Backend, Limits, VectorOptions, execute};
 use jssdb_sql::compile;
 use jssdb_types::Error;
 
@@ -587,6 +588,29 @@ fn with_definitions() {
     assert_eq!(rows("WITH a AS (SELECT id FROM t) SELECT count(*) FROM (WITH a AS (SELECT id FROM u) SELECT * FROM a) q"), ["4"]);
     assert_eq!(rows("WITH a(p, q) AS (SELECT id, n FROM t) SELECT z, q FROM a AS b(z) WHERE z = (SELECT max(p) FROM a)"), ["5 50"]);
     assert_eq!(names("WITH a(p) AS (SELECT id, n FROM t) SELECT * FROM a"), ["p", "n"]);
+}
+
+#[test]
+fn joined_texts() {
+    let one = |e: &str| rows(&format!("SELECT {e} AS v FROM t WHERE id = 1")).remove(0);
+    assert_eq!(one("'a' || 1 + 2 || TRUE || DATE '2027-01-31'"), "a3true2027-01-31");
+    assert_eq!(one("CAST(1.5 AS DECIMAL(9,2)) || ' EUR'"), "1.50 EUR");
+    assert_eq!(one("TIMESTAMP '2027-01-31 10:00:00.25'::VARCHAR"), "2027-01-31 10:00:00.25");
+    assert_eq!(one("1e20::VARCHAR || (0.0 * -1)::VARCHAR"), "1e+200.0");
+    assert_eq!(one("'a' || NULL"), "NULL");
+    assert_eq!(one("concat('a', NULL, 7)"), "a7");
+    // `||` binds stronger than comparisons.
+    assert_eq!(one("'a' || 'b' = 'ab' AND 'a' || 'b' LIKE 'a_' AND 'a' || 'b' IN ('ab')"), "true");
+}
+
+#[test]
+fn texts_that_double_fail_before_the_memory_ends() {
+    let doubled = |n: usize| (0..n).fold("SELECT g AS s FROM t".to_string(), |q, _| format!("SELECT s || s AS s FROM ({q}) q"));
+    assert_eq!(rows(&format!("SELECT max(strlen(s)) AS v FROM ({}) q", doubled(10))), ["1024"]);
+    let d = db();
+    let plan = jssdb_jqir::validate(compile(&doubled(30), &d).unwrap().plan, &d).unwrap();
+    let e = execute(&plan, &d, Backend::Vectorized(VectorOptions::default()), Limits::default()).unwrap_err();
+    assert!(e.to_string().contains("joins texts to more than"), "{e}");
 }
 
 #[test]

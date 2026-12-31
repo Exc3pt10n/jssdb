@@ -152,6 +152,14 @@ impl Gen<'_> {
                 let (p, w) = [("a", "xy"), ("^(.)(.?)", "\\\\2\\1"), (" ?z$", "\\0\\0"), ("[^a-z]", ""), ("", "-")][self.r.below(5)];
                 format!("regexp_replace({}, '{p}', '{w}')", self.col(&["g"]))
             }
+            2 if self.r.below(2) == 0 => {
+                let (a, b) = (self.col(&["g", "n", "d", "ts", "p", "b"]), self.col(&["g", "id"]));
+                match self.r.below(3) {
+                    0 => format!("({a} || '-' || {b})"),
+                    1 => format!("concat({a}, {b})"),
+                    _ => format!("CAST({a} AS VARCHAR)"),
+                }
+            }
             2 => format!("{}({})", self.r.pick(&["lower", "UPPER"]), self.col(&["g"])),
             _ => self.col(&["g"]),
         }
@@ -709,6 +717,13 @@ fn fixed_queries() {
         "SELECT CAST(-7 AS DOUBLE) / 2, x / 0, 7 - 2 - 1, 2 + 3 * 4 FROM t",
         "SELECT id FROM t WHERE n NOT IN (1, NULL)",
         "SELECT sum(n), avg(x) FROM t HAVING count(*) > 1000",
+        "SELECT id || '/' || g || d, 'a' || n + 1, concat(g, '-', n, NULL, p), concat(NULL) FROM t",
+        "SELECT CAST(id AS VARCHAR), n::TEXT, CAST(d AS VARCHAR), ts::VARCHAR, p::VARCHAR, b::VARCHAR FROM t",
+        "SELECT CAST(x + 0.0 AS VARCHAR) FROM t WHERE x <> 0",
+        "SELECT (1e0)::DOUBLE::VARCHAR, (1e15)::DOUBLE::VARCHAR, (1e16)::DOUBLE::VARCHAR, (1e20)::DOUBLE::VARCHAR, (-2.5e-5)::DOUBLE::VARCHAR, (0.0001e0)::DOUBLE::VARCHAR, (1e-300)::DOUBLE::VARCHAR, (1.7976931348623157e308)::DOUBLE::VARCHAR FROM t LIMIT 1",
+        "SELECT g || '-' || k AS key, count(*), min(d::VARCHAR) FROM t WHERE g || k LIKE '%1' OR g || k > 'b' GROUP BY key",
+        "SELECT t.id, u.id FROM t JOIN u ON t.g || t.k = u.g || u.k",
+        "WITH RECURSIVE r(id, path) AS (SELECT id, '/' || id FROM t WHERE id < 5 UNION ALL SELECT r.id + 1, path || '/' || r.id + 1 FROM r WHERE r.id < 8) SELECT * FROM r",
         "SELECT a.id, s.m FROM t a JOIN (SELECT k, max(n) AS m FROM u GROUP BY k) s ON s.k = a.k ORDER BY s.m, 1",
     ];
     compare(&db, script, &queries.map(String::from));

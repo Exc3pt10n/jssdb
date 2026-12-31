@@ -1,5 +1,5 @@
 use crate::*;
-use jssdb_types::{Error, Field, Result};
+use jssdb_types::{Error, Field, Meaning, decimal::MAX_SCALE, Result};
 
 /// A plan that passed validation. The only way to build one is `validate`, and
 /// executors accept nothing else, so no component can bypass the checks.
@@ -318,6 +318,18 @@ impl Checker<'_> {
             Expr::DatePart(p, a) => match sub(a)? {
                 (DataType::Int64, n) => (DataType::Int64, n),
                 (t, _) => return bad(format!("{} needs i64, found {t}", p.name())),
+            },
+            Expr::Concat(a, b) => match (sub(a)?, sub(b)?) {
+                ((DataType::Utf8, na), (DataType::Utf8, nb)) => (DataType::Utf8, na || nb),
+                ((ta, _), (tb, _)) => return bad(format!("concat needs utf8 operands, found {ta} and {tb}")),
+            },
+            Expr::ToText(m, a) => match sub(a)? {
+                (DataType::Utf8, _) => return bad("to-text of a text"),
+                (t, _) if t != DataType::Int64 && *m != Meaning::Plain => {
+                    return bad(format!("{} needs i64, found {t}", m.type_name(DataType::Int64)));
+                }
+                _ if matches!(m, Meaning::Decimal(s) if *s > MAX_SCALE) => return bad("too many decimal places"),
+                (_, n) => (DataType::Utf8, n),
             },
             Expr::Text(f, a) => match sub(a)? {
                 (DataType::Utf8, n) => (f.output(), n),

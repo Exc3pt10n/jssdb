@@ -1,6 +1,6 @@
 //! Malformed input must be rejected with an error, never a panic.
 use jssdb_jqir::{build::*, *};
-use jssdb_types::{DataType::*, Field, Schema};
+use jssdb_types::{DataType::*, Field, Meaning, Schema};
 
 struct One(Schema);
 impl Catalog for One {
@@ -26,6 +26,8 @@ fn sample() -> Plan {
             ("w", text_fn(TextFn::ByteLength, text_fn(TextFn::Lower, text_fn(TextFn::Upper, col(2))))),
             ("q", date_part(DatePart::QuarterStart, date_part(DatePart::WeekStart, col(0)))),
             ("m", date_part(DatePart::Month, col(0))),
+            ("t", concat(concat(to_text(Meaning::Plain, float(1.5)), to_text(Meaning::Date, col(0))),
+                concat(to_text(Meaning::Timestamp, col(0)), to_text(Meaning::Decimal(18), col(0))))),
             ("l", text_fn(TextFn::ByteLength, text_fn(TextFn::Substring { skip: 1, take: 300 }, col(2)))),
             ("r", text_fn(TextFn::ByteLength, text_fn(TextFn::replace("(a+)b", "\\1\n").unwrap(), col(2)))),
         ])

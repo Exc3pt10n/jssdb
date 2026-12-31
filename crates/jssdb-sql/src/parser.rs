@@ -146,6 +146,8 @@ pub enum Kind {
     Case(Option<Box<Ast>>, Vec<(Ast, Ast)>, Option<Box<Ast>>),
     /// The first value that is not NULL.
     Coalesce(Vec<Ast>),
+    /// The texts one after the other. If true, NULL as soon as one is NULL, else without those.
+    Concat(Vec<Ast>, bool),
     /// NULL if both are equal, else the first.
     NullIf(Box<[Ast; 2]>),
     Text(TextFn, Box<Ast>),
@@ -187,7 +189,7 @@ impl Kind {
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::Aggregate(_, Some(a)) | Kind::InSelect(a, _) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
-            Kind::And(v) | Kind::Or(v) | Kind::Coalesce(v) => v.iter().collect(),
+            Kind::And(v) | Kind::Or(v) | Kind::Coalesce(v) | Kind::Concat(v, _) => v.iter().collect(),
             Kind::Between(v) => v.iter().collect(),
             Kind::NullIf(v) => v.iter().collect(),
             Kind::Case(x, whens, other) => {
@@ -1069,7 +1071,7 @@ impl Parser<'_> {
         let tok = |i: usize| self.tokens.get(first + i).map(|t| &t.tok);
         let qualified = tok(1) == Some(&Tok::Sym("."));
         match (tok(if qualified { 2 } else { 0 }), tok(if qualified { 3 } else { 1 })) {
-            (Some(Tok::Word(w)), Some(Tok::Sym("("))) if !matches!(kind, Kind::Arith(..) | Kind::Compare(..)) => w.to_ascii_lowercase(),
+            (Some(Tok::Word(w)), Some(Tok::Sym("("))) if !matches!(kind, Kind::Arith(..) | Kind::Compare(..) | Kind::Concat(_, true)) => w.to_ascii_lowercase(),
             (Some(Tok::Word(w)), _) if self.at == first + 1 && self.env.constant(w).is_some() => w.to_ascii_lowercase(),
             _ => "?column?".into(),
         }
@@ -1273,12 +1275,12 @@ impl Parser<'_> {
     /// `x [NOT] BETWEEN a AND b`, `x [NOT] IN (...)` and `x [NOT] LIKE pattern`.
     fn range(&mut self) -> Res<Ast> {
         let pos = self.pos();
-        let x = self.sum()?;
+        let x = self.joined()?;
         let not = self.word("NOT");
         let a = if self.word("BETWEEN") {
-            let low = self.sum()?;
+            let low = self.joined()?;
             self.need_word("AND")?;
-            let high = self.sum()?;
+            let high = self.joined()?;
             self.node(pos, Kind::Between([x, low, high].into()))?
         } else if self.word("IN") {
             self.need_sym("(")?;
@@ -1328,7 +1330,7 @@ impl Parser<'_> {
                 _ => unsupported(at, otherwise),
             };
         }
-        match self.sum()?.kind {
+        match self.joined()?.kind {
             Kind::Literal(Value::Utf8(s)) => Ok(Some(s)),
             _ => unsupported(at, otherwise),
         }
@@ -1336,7 +1338,7 @@ impl Parser<'_> {
 
     fn list_item(&mut self) -> Res<Ast> {
         let pos = self.pos();
-        let a = self.sum()?;
+        let a = self.joined()?;
         let constant = match &a.kind {
             Kind::Cast(x, _) => matches!(x.kind, Kind::Literal(_)),
             k => matches!(k, Kind::Literal(_) | Kind::Param(..)),
@@ -1345,6 +1347,16 @@ impl Parser<'_> {
             return unsupported(pos, "IN with anything but literals");
         }
         Ok(a)
+    }
+
+    /// `a || b`, which binds weaker than `+`, as in PostgreSQL and DuckDB.
+    fn joined(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        let mut parts = vec![self.sum()?];
+        while self.sym("||") {
+            parts.push(self.sum()?);
+        }
+        if parts.len() > 1 { self.node(pos, Kind::Concat(parts, true)) } else { Ok(parts.remove(0)) }
     }
 
     fn sum(&mut self) -> Res<Ast> {
@@ -1630,13 +1642,13 @@ impl Parser<'_> {
             }
             return self.node(pos, Kind::Text(TextFn::Substring { skip: first - 1, take }, arg.into()));
         }
-        if lower == "coalesce" {
+        if let "coalesce" | "concat" = lower.as_str() {
             let mut values = vec![self.expr()?];
             while self.sym(",") {
                 values.push(self.expr()?);
             }
             self.need_sym(")")?;
-            return self.node(pos, Kind::Coalesce(values));
+            return self.node(pos, if lower == "concat" { Kind::Concat(values, false) } else { Kind::Coalesce(values) });
         }
         if lower == "nullif" {
             let a = self.expr()?;

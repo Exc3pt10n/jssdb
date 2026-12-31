@@ -1,7 +1,7 @@
 //! Canonical S-expression encoding of JQIR. `parse(print(p)) == p`.
 
 use crate::*;
-use jssdb_types::{Error, Result};
+use jssdb_types::{Error, Meaning, Result};
 use std::fmt::Write;
 
 #[derive(Debug)]
@@ -313,6 +313,7 @@ fn expr(s: &Sexp) -> Result<Expr> {
         }
         match head {
             "and" => return two().map(|(a, b)| Expr::And(a, b)),
+            "concat" => return two().map(|(a, b)| Expr::Concat(a, b)),
             "or" => return two().map(|(a, b)| Expr::Or(a, b)),
             _ => {}
         }
@@ -325,6 +326,10 @@ fn expr(s: &Sexp) -> Result<Expr> {
             build::date_part(DatePart::parse(head).expect("the names listed here"), expr(a)?)
         }
         ("if", [c, a, b]) => build::if_else(expr(c)?, expr(a)?, expr(b)?),
+        ("to-text", [a]) => build::to_text(Meaning::Plain, expr(a)?),
+        ("date-to-text", [a]) => build::to_text(Meaning::Date, expr(a)?),
+        ("timestamp-to-text", [a]) => build::to_text(Meaning::Timestamp, expr(a)?),
+        ("decimal-to-text", [a, scale]) => build::to_text(Meaning::Decimal(scale.number()?), expr(a)?),
         ("byte-length", [a]) => build::text_fn(TextFn::ByteLength, expr(a)?),
         ("lower", [a]) => build::text_fn(TextFn::Lower, expr(a)?),
         ("upper", [a]) => build::text_fn(TextFn::Upper, expr(a)?),
@@ -379,6 +384,13 @@ fn show(e: &Expr) -> String {
         Expr::ToF64(a) => format!("(to-f64 {})", show(a)),
         Expr::DatePart(p, a) => format!("({} {})", p.name(), show(a)),
         Expr::If(c, a, b) => format!("(if {} {} {})", show(c), show(a), show(b)),
+        Expr::Concat(a, b) => format!("(concat {} {})", show(a), show(b)),
+        Expr::ToText(m, a) => match m {
+            Meaning::Plain => format!("(to-text {})", show(a)),
+            Meaning::Date => format!("(date-to-text {})", show(a)),
+            Meaning::Timestamp => format!("(timestamp-to-text {})", show(a)),
+            Meaning::Decimal(scale) => format!("(decimal-to-text {} {scale})", show(a)),
+        },
         Expr::Text(f, a) => match f {
             TextFn::ByteLength => format!("(byte-length {})", show(a)),
             TextFn::Lower => format!("(lower {})", show(a)),
