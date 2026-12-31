@@ -33,8 +33,14 @@ main h2 { font-size: 21px; margin: 0; overflow-wrap: anywhere; }
 #hinweis { margin: 4px 0 12px; color: var(--leise); }
 #aktionen { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
 #aktionen form { display: flex; gap: 6px; }
+.aufriss { flex-basis: 100%; }
+.aufriss > button { margin-top: 8px; }
+summary { cursor: pointer; width: fit-content; }
+.merkmal { display: grid; grid-template-columns: 11em 9em 1fr; gap: 10px; align-items: start; margin-top: 8px; }
+.merkmal strong, .filter summary { padding-top: 5px; }
+#aktionen .filter form { flex-wrap: wrap; align-items: center; margin-top: 6px; }
+.filter .werte { flex-basis: 100%; max-height: 180px; overflow: auto; display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .funktionen { flex-basis: 100%; }
-.funktionen summary { cursor: pointer; width: fit-content; }
 #aktionen .funktionen form { flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 8px; }
 #meldung { min-height: 1.5em; margin: 10px 0; white-space: pre-wrap; }
 #meldung.fehler { color: var(--fehler); }

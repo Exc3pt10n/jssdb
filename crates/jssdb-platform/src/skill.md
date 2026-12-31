@@ -95,7 +95,7 @@ art: bestand
 schluessel: [produkt, monat]
 felder: []                   # weitere Merkmale, die vom Schlüssel abhängen
 kennzahlen:
-  menge: {typ: ganzzahl, aktualisieren: addieren, einheit: "Stück"}
+  menge: {typ: ganzzahl, aktualisieren: addieren, einheit: "Stück", bezeichnung: Menge}
 regeln:                      # freiwillig: SQL-Bedingungen für jede Zeile
   monat_gueltig: monat BETWEEN 200001 AND 209912
   menge_positiv: {bedingung: menge >= 0, bei_verstoss: warnen}   # sonst abbrechen
@@ -161,6 +161,10 @@ zeilen: [produktgruppe, produkt]
 spalten: monat               # freiwillig, genau ein Merkmal
 kennzahlen: [menge]
 zwischensummen: ja           # freiwillig: Summe je äußerem Merkmal
+titel: Absatz nach Produkt   # freiwillig, auch bei Planungen: Name auf der Seite
+aufriss: [produktname]       # freiwillig: weitere Merkmale, nach denen Leser aufteilen und filtern dürfen
+filter:                      # freiwillig: gilt immer, Leser können nur weiter einschränken
+  monat: {von: 202601, bis: 202712}   # oder eine Liste: region: [Nord, West]
 plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
   absatzplanung: [plan]
 abweichung: ja               # freiwillig: Ist minus Plan

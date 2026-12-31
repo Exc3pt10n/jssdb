@@ -168,13 +168,13 @@ fn layer_sums(name: &str, plan: &Planning, layers: &[&str], db: &Database) -> Re
     sums(plan, Journal::DIFFERENCE, &from, db)
 }
 
-/// What a version plans, by `Merkmale` that need not be those of the planning.
-pub fn planned_by(p: &Project, name: &str, version: &str, by: &[&str], reach: &Reach, day: i64, db: &Database) -> Result<BTreeMap<Key, i64>, String> {
+/// What a version plans, by `Merkmale` that need not be those of the planning. Only the rows that
+/// meet the SQL condition `within` count, which reads the `Merkmale` in `more`.
+pub fn planned_by(p: &Project, name: &str, version: &str, by: &[&str], (within, more): (&str, &[&str]), day: i64, db: &Database) -> Result<BTreeMap<Key, i64>, String> {
     let plan = planning(p, name, version)?;
-    let needed: Vec<_> = by.iter().copied().chain(reach.traits()).collect();
+    let needed: Vec<_> = by.iter().chain(more).copied().collect();
     let from = plan_sql(p, name, plan, &plan.layers(version), &needed, day);
-    let within = if *reach == Reach::All { String::new() } else { format!(" WHERE {}", reach.condition(p)) };
-    grouped(by, Journal::DIFFERENCE, &format!("{from} AS sicht{within}"), db).map(|r| r.1)
+    grouped(by, Journal::DIFFERENCE, &format!("{from} AS sicht WHERE {within}"), db).map(|r| r.1)
 }
 
 /// What a draft changes.

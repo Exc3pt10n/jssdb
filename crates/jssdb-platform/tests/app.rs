@@ -1,7 +1,7 @@
 //! Whole projects, from a file nobody described to reports.
 
 use jssdb_persist::Store;
-use jssdb_platform::{Call, Place, Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask, run_function};
+use jssdb_platform::{Call, Choice, Limit, Place, Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask, run_function};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -772,7 +772,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let ours = format!("{host}Origin: http://{addr}\r\nX-JSSDB: 1\r\n");
     let mask = "/api/planung?name=absatz_planung&version=plan";
     assert!(ask("GET", "/", &host, "").contains("<html lang=\"de\">"));
-    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","versionen":["plan"],"szenarien":{},"uebernehmen":true,"funktionen":[]}"#));
+    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","titel":"absatz_planung","versionen":["plan"],"szenarien":{},"uebernehmen":true,"funktionen":[]}"#));
     let report = ask("GET", "/api/bericht?name=absatz_bericht", &host, "");
     assert!(report.contains(r#""110""#), "{report}");
     assert!(ask("POST", "/api/uebernehmen", &ours, "name=absatz_planung&version=plan").contains("200 OK"));
@@ -1273,7 +1273,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
 
     let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
     let app = ask("GET", "/api/app", &a, "").1;
-    assert!(app.contains("\"nutzer\":\"anna\",\"laden\":false") && app.contains("\"berichte\":[\"summe\"]") && app.contains("\"uebernehmen\":false"), "{app}");
+    assert!(app.contains("\"nutzer\":\"anna\",\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
     assert!(ask("GET", "/api/app", &c, "").1.contains("geheim"));
     assert!(ask("GET", "/api/bericht?name=summe", &a, "").1.contains("10.111"));
     assert!(ask("GET", "/api/bericht?name=summe", &c, "").1.contains("1.000"));
@@ -1710,4 +1710,124 @@ fn wrong_functions_are_found() {
     // Two rows for one cell: which one counts would be chance.
     f.write("p/funktionen/anheben.sql", "SELECT produkt, 1 AS monat, menge FROM ist");
     assert!(matches!(Planned::of(&f).run("plan", &["1"], &Reach::All), Err(Refused::Wrong(m)) if m.contains("für B, 1 mehrere Werte")));
+}
+
+fn chosen_report(f: &Folder, choice: &Choice, reach: &Reach) -> Result<String, String> {
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let r = jssdb_platform::chosen(&p, "summe", choice)?;
+    let text = jssdb_platform::run_report(&p, &r, reach, store.database())?.to_text();
+    Ok(text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("/"))
+}
+
+fn values_of(all: &[&str]) -> Limit {
+    Limit::Values(all.iter().map(|v| (v.to_string(), 0)).collect())
+}
+
+#[test]
+fn readers_lay_out_and_filter_a_report() {
+    let f = with_roles();
+    f.change("p/berichte/summe.yaml", "kennzahlen", "aufriss: [region, gruppe]\nkennzahlen");
+    f.ok(&["ausfuehren", "@p"]);
+    let rows = |rows: &[&str]| Some(rows.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+    let show = |rows, column: Option<Option<&str>>, filters: &[(&str, Limit)], reach: &Reach| {
+        let filters = filters.iter().map(|(n, l)| (n.to_string(), l.clone())).collect();
+        chosen_report(&f, &Choice { rows, column: column.map(|c| c.map(String::from)), filters }, reach)
+    };
+    let all = Reach::All;
+    assert_eq!(show(None, None, &[], &all).unwrap(), "monat menge/1 10.111/2 1.000");
+    assert_eq!(show(rows(&["gruppe"]), Some(Some("region")), &[], &all).unwrap(), "gruppe Nord West/Brot 100 1.000/Obst 1 10/(leer) 10.000");
+    assert_eq!(show(None, None, &[("region", values_of(&["Nord"]))], &all).unwrap(), "monat menge/1 10.101");
+    assert_eq!(show(None, None, &[("gruppe", values_of(&["(leer)", "Obst"]))], &all).unwrap(), "monat menge/1 10.011");
+    let range = |from: Option<&str>, to: Option<&str>| Limit::Range(from.map(|v| (v.into(), 0)), to.map(|v| (v.into(), 0)));
+    assert_eq!(show(None, None, &[("monat", range(Some("2"), None))], &all).unwrap(), "monat menge/2 1.000");
+    assert_eq!(show(None, None, &[("monat", range(None, Some("1"))), ("region", values_of(&["West"]))], &all).unwrap(), "monat menge/1 10");
+    // Rights and filters hold together.
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let nord = Rights::of(&p, &["nord".into()]).report(&p, "summe");
+    assert_eq!(show(rows(&["region"]), None, &[("gruppe", values_of(&["Obst", "Brot"]))], &nord).unwrap(), "region menge/Nord 101");
+    // What the model does not name for the report could show more than it is meant to.
+    for (r, column, filters, message) in [
+        (rows(&["produkt"]), None, vec![], "nach 'produkt' lässt sich dieser Bericht nicht aufteilen"),
+        (None, Some(Some("produkt")), vec![], "nicht aufteilen"),
+        (None, None, vec![("produkt", values_of(&["A"]))], "nach 'produkt' lässt sich dieser Bericht nicht filtern"),
+        (None, Some(Some("monat")), vec![], "nur einmal"),
+        (rows(&[]), None, vec![], "mindestens ein Merkmal"),
+        (None, None, vec![("monat", values_of(&["x' OR 1=1"]))], "kein Wert vom Typ ganzzahl"),
+        (None, None, vec![("monat", range(None, None))], "braucht 'von' oder 'bis'"),
+    ] {
+        assert!(show(r, column, &filters, &all).unwrap_err().contains(message), "{message}");
+    }
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let found = jssdb_platform::values(&p, "summe", "region", &nord, store.database()).unwrap();
+    assert_eq!(found, (vec![("Nord".to_string(), "Nord".to_string())], false));
+    assert!(jssdb_platform::values(&p, "summe", "produkt", &all, store.database()).is_err());
+}
+
+#[test]
+fn filters_of_the_model_hold_for_plans_too() {
+    let f = with_roles();
+    fs::remove_file(f.0.join("p/rollen/nord.yaml")).unwrap();
+    let report = f.read("p/berichte/summe.yaml");
+    f.change("p/berichte/summe.yaml", "kennzahlen", "filter: {gruppe: Obst, monat: {bis: 1}}\nplan: {plan: plan}\nkennzahlen");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    {
+        let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+        for (product, month) in [("A", "1"), ("A", "2"), ("B", "1")] {
+            let key = vec![Some(product.into()), Some(month.into())];
+            enter(&p, &Entry { planning: "plan", version: "plan", key, seen: "", new: "7", user: "x" }, &Reach::All, &mut store).unwrap();
+        }
+    }
+    assert_eq!(chosen_report(&f, &Choice::default(), &Reach::All).unwrap(), "monat menge menge plan/1 11 7");
+    for (filter, message) in [
+        ("filter: {regoin: Nord}", "berichte/summe.yaml:4: das Merkmal 'regoin' gibt es dort nicht, meinst du 'region'?"),
+        ("filter: {monat: Januar}", "'Januar' ist kein Wert vom Typ ganzzahl"),
+        ("filter: {monat: {}}", "braucht 'von' oder 'bis'"),
+        ("filter: {monat: {ab: 1}}", "unbekannte Angabe 'ab'"),
+        ("aufriss: [monat]", "'monat' steht schon im Bericht"),
+        ("plan: {plan: plan}\naufriss: [region]", "nach 'region' lässt sich die Planung 'plan' nicht aufteilen"),
+    ] {
+        f.write("p/berichte/summe.yaml", report.replacen("kennzahlen", &format!("{filter}\nkennzahlen"), 1));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{filter}: {e}");
+    }
+}
+
+#[test]
+fn a_report_is_exported() {
+    use calamine::{Data, Reader};
+    let f = with_roles();
+    f.change("p/berichte/summe.yaml", "sicht", "titel: Absatz; je Monat\naufriss: [region]\nsicht");
+    f.change("p/tabellen/a.yaml", "{menge: ganzzahl}", "{menge: {typ: \"dezimal(15,2)\", bezeichnung: Menge, einheit: Stück}}");
+    
+    f.write("p/umrechnungen/a.sql", "SELECT produkt, region, monat, CAST(menge AS DECIMAL(15,2)) AS menge FROM a_roh");
+    f.write("p/merkmale/region.yaml", "merkmal: region\ntyp: text\nbezeichnung: \"Region; Land\"\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let project = Project::read(&f.0.join("p")).unwrap().0;
+    std::thread::spawn(move || jssdb_platform::serve(&listener, project, store, Options::default()));
+    let get = |path: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let mut answer = Vec::new();
+        s.read_to_end(&mut answer).unwrap();
+        let at = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        (String::from_utf8(answer[..at].to_vec()).unwrap(), answer[at..].to_vec())
+    };
+    let choice = "name=summe&zeile=region&zeile=monat&spalte=&filter=monat&von=1&bis=1";
+    let (_, body) = get(&format!("/api/export?format=csv&{choice}"));
+    assert_eq!(String::from_utf8(body).unwrap(), "\u{feff}\"Region; Land\";monat;Menge (Stück)\r\nNord;1;10101,00\r\nWest;1;10,00\r\n");
+    let (head, body) = get(&format!("/api/export?format=xlsx&{choice}"));
+    assert!(head.contains("spreadsheetml.sheet\r\n"), "{head}");
+    let mut book: calamine::Xlsx<_> = calamine::open_workbook_from_rs(std::io::Cursor::new(body)).unwrap();
+    let sheet = book.worksheet_range("Bericht").unwrap();
+    assert_eq!(sheet.rows().nth(1).unwrap(), [Data::String("Nord".into()), Data::Float(1.0), Data::Float(10101.0)]);
+    let about: Vec<_> = book.worksheet_range("Angaben").unwrap().rows().map(|r| r[0].to_string()).collect();
+    assert_eq!((about[0].as_str(), about[2].as_str()), ("Absatz; je Monat", "monat: von 1 bis 1"));
+    assert!(get("/api/export?format=csv&name=summe&zeile=produkt").0.starts_with("HTTP/1.1 400"));
+    assert!(get("/api/export?format=pdf&name=summe").0.starts_with("HTTP/1.1 400"));
+    assert!(String::from_utf8(get("/api/werte?name=summe&merkmal=region").1).unwrap().contains(r#"{"werte":[["Nord","Nord"],["West","West"]],"mehr":false}"#));
 }

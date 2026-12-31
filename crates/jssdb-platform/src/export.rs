@@ -1,0 +1,117 @@
+//! Reports as files for spreadsheets, and the names that people read.
+
+use crate::model::{Limit, Project, Report};
+use crate::report::{Pivot, show};
+use jssdb_types::{Field, Meaning, Value};
+use rust_xlsxwriter::{Format, Workbook, XlsxError};
+
+/// What people read for a `Merkmal` or a hierarchy.
+pub fn trait_label<'a>(p: &'a Project, name: &'a str) -> &'a str {
+    p.traits.get(name).map(|t| &t.label).or(p.hierarchies.get(name).map(|h| &h.label)).map_or(name, String::as_str)
+}
+
+/// The heading of a `Kennzahl` of a view with its unit. Behind the name may stand which plan it is.
+pub fn measure_label(p: &Project, view: &str, name: &str) -> String {
+    let (own, more) = name.split_once(' ').map_or((name, String::new()), |(n, m)| (n, format!(" {m}")));
+    let tables = p.views[view].tables.iter().filter_map(|(t, _)| p.tables.get(t));
+    let found: Vec<_> = tables.flat_map(|t| &t.fields).filter(|f| f.name == own).collect();
+    let label = found.iter().map(|f| f.label.as_str()).find(|l| !l.is_empty()).unwrap_or(own);
+    let unit = found.iter().find_map(|f| f.unit.as_ref()).map_or(String::new(), |u| format!(" ({u})"));
+    format!("{label}{more}{unit}")
+}
+
+/// What a report is limited to, one text for each filter.
+pub fn filters_text(p: &Project, r: &Report) -> Vec<String> {
+    let one = |(of, _, limit): &(String, usize, Limit)| {
+        let what = match limit {
+            Limit::Values(all) => all.iter().map(|v| v.0.as_str()).collect::<Vec<_>>().join(", "),
+            Limit::Range(from, to) => {
+                let end = |word: &str, v: &Option<(String, usize)>| v.as_ref().map(|v| format!("{word} {}", v.0));
+                [end("von", from), end("bis", to)].into_iter().flatten().collect::<Vec<_>>().join(" ")
+            }
+        };
+        format!("{}: {what}", trait_label(p, of))
+    };
+    r.filters.iter().map(one).collect()
+}
+
+fn headings(p: &Project, of: &Report, r: &Pivot) -> Vec<String> {
+    r.headings(|f| if r.rows.contains(f) { trait_label(p, &f.name).into() } else { measure_label(p, &of.view.0, &f.name) })
+}
+
+/// With semicolons and commas in numbers, as German spreadsheets expect it.
+pub fn csv(p: &Project, of: &Report, r: &Pivot) -> String {
+    let quoted = |s: &str| if s.contains([';', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.into() };
+    // Tells Excel that it is UTF-8.
+    let mut out = String::from('\u{feff}');
+    let mut line = |cells: Vec<String>| {
+        out.push_str(&cells.iter().map(|c| quoted(c)).collect::<Vec<_>>().join(";"));
+        out.push_str("\r\n");
+    };
+    line(headings(p, of, r));
+    for (keys, cells) in &r.lines {
+        let number = |(f, v): (&Field, &Value)| if *v == Value::Null { String::new() } else { f.show(v).replace('.', ",") };
+        line(r.head(keys).into_iter().chain(r.measures.iter().cycle().zip(cells).map(number)).collect());
+    }
+    out
+}
+
+/// A workbook with the report as a table, and a second sheet that says what it is.
+pub fn xlsx(p: &Project, of: &Report, r: &Pivot) -> Result<Vec<u8>, String> {
+    write(p, of, r).map_err(|e| format!("die Excel-Datei ließ sich nicht erstellen: {e}"))
+}
+
+fn write(p: &Project, of: &Report, r: &Pivot) -> Result<Vec<u8>, XlsxError> {
+    let mut book = Workbook::new();
+    let sheet = book.add_worksheet();
+    sheet.set_name("Bericht")?;
+    let at = |i: usize| u16::try_from(i).map_err(|_| XlsxError::RowColumnLimitError);
+    let head = Format::new().set_bold();
+    for (i, h) in headings(p, of, r).iter().enumerate() {
+        sheet.write_string_with_format(0, at(i)?, h, &head)?;
+    }
+    for (n, (keys, cells)) in r.lines.iter().enumerate() {
+        let row = u32::try_from(n + 1).map_err(|_| XlsxError::RowColumnLimitError)?;
+        let (level, node) = r.places.get(n).copied().unwrap_or_default();
+        let bold = |f: Format| if node || keys.len() < r.rows.len() { f.set_bold() } else { f };
+        for (i, shown) in r.head(keys).iter().enumerate() {
+            let indent = if r.hierarchy == Some(i) { u8::try_from(level.min(15)).unwrap_or(15) } else { 0 };
+            let format = bold(Format::new().set_indent(indent));
+            let value = keys.get(i).filter(|v| r.text_of(i, v).is_none());
+            match (value, r.rows[i].meaning) {
+                (Some(Value::Int64(v)), Meaning::Plain) => sheet.write_number_with_format(row, at(i)?, *v as f64, &format)?,
+                // Spreadsheets count days from 1899-12-30.
+                (Some(Value::Int64(v)), Meaning::Date) => sheet.write_number_with_format(row, at(i)?, (*v + 25_569) as f64, &format.set_num_format("dd.mm.yyyy"))?,
+                _ => sheet.write_string_with_format(row, at(i)?, shown, &format)?,
+            };
+        }
+        for (i, (f, v)) in r.measures.iter().cycle().zip(cells).enumerate() {
+            let column = at(r.rows.len() + i)?;
+            let (number, format) = match (v, f.meaning) {
+                (Value::Int64(v), Meaning::Decimal(places)) => {
+                    let format = if places == 0 { "#,##0".into() } else { format!("#,##0.{}", "0".repeat(places.into())) };
+                    (*v as f64 / 10f64.powi(places.into()), format)
+                }
+                (Value::Int64(v), _) => (*v as f64, "#,##0".into()),
+                (Value::Float64(v), _) if v.is_finite() => (*v, "General".into()),
+                (Value::Null, _) => continue,
+                _ => {
+                    sheet.write_string(row, column, show(f, v))?;
+                    continue;
+                }
+            };
+            sheet.write_number_with_format(row, column, number, &bold(Format::new().set_num_format(format)))?;
+        }
+    }
+    sheet.set_freeze_panes(1, at(r.rows.len())?)?;
+    sheet.autofit();
+    let about = book.add_worksheet();
+    about.set_name("Angaben")?;
+    about.write_string_with_format(0, 0, &of.title, &head)?;
+    about.write_string(1, 0, format!("Stand: {}", crate::runs::show_time(crate::runs::now())))?;
+    for (row, f) in (2..).zip(filters_text(p, of)) {
+        about.write_string(row, 0, f)?;
+    }
+    about.autofit();
+    book.save_to_buffer()
+}

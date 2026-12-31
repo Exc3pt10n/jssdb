@@ -125,6 +125,23 @@ plan:
 abweichung: ja               # optional: ist minus plan, where a missing value counts as 0
 ```
 
+### Laying out and filtering a report
+
+On the page readers put `Merkmale` into rows or columns, filter by them, and save what they see as an Excel or CSV file. What they chose is in the address, so it can be bookmarked and sent. The report itself does not change.
+
+```yaml
+titel: Absatz nach Region    # optional, also for plannings: what the page shows instead of the name
+aufriss: [region, kunde]     # optional: more Merkmale to choose from
+filter:                      # optional: always holds, readers can only narrow it further
+  region: [Nord, West]       # '(leer)' stands for rows without a value
+  monat: {von: 202601, bis: 202612}
+```
+
+- Readers choose only from `zeilen`, `spalten` and `aufriss`. Everything else in the view stays closed to them, because a report by month may be meant to say nothing about single customers.
+- A filter counts for plan values too. Plannings beside a report must know all `Merkmale` in `aufriss` and `filter`.
+- The Excel file has numbers and dates as such, and a second sheet with title, time and filters. The CSV file has semicolons and decimal commas. Its texts are exactly those of the data, so a text that begins with `=` is a formula for a spreadsheet; the Excel file keeps it a text.
+- `bezeichnung` of a `Merkmal` or `Kennzahl` and `einheit` are the headings on the page and in the files. `jssdb app bericht` prints the names of the model.
+
 YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is text, so `nein` stays `nein`.
 
 ### Master data
@@ -341,4 +358,3 @@ The first command sends the model to the server, which checks it, computes it wi
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
 - One path per table. All rows pass through memory as text, also those of Parquet files.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.
-- `einheit` is not shown yet.
