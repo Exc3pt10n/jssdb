@@ -579,7 +579,7 @@ mod tests {
                     let (a, b) = (next(s) as usize % 5, 5 + next(s) as usize % 5);
                     check(&t.columns[0].slice(a..b).unwrap(), &rows[a..b]);
                     let old = t.clone();
-                    t.remove(&[a..b]).unwrap();
+                    t.remove(std::slice::from_ref(&(a..b))).unwrap();
                     check(&old.columns[0], &rows);
                     rows.drain(a..b);
                     check(&t.columns[0], &rows);

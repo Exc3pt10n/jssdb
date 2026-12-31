@@ -340,6 +340,8 @@ mod tests {
             let part = Table::new(select(t.schema(), chosen), columns).unwrap();
             assert_eq!(text(&got), kept.iter().map(|r| row(&part, *r)).collect::<Vec<_>>());
             for (a, b) in got.table.columns().iter().zip(part.columns()) {
+                // Files hold numbers in plain form, so that is what comes back.
+                let b = b.widen().unwrap_or_else(|| b.clone());
                 assert_eq!(std::mem::discriminant(a.data()), std::mem::discriminant(b.data()));
             }
         };

@@ -407,7 +407,7 @@ fn narrow_numbers_of_every_width_and_base() {
             let narrow = coded(&plain);
             let forms: Vec<_> = narrow.table("t").unwrap().columns().iter().map(|c| c.widen().is_some()).collect();
             // From here on 0, the value of a NULL's slot, is too far away, or the floats have no exact cents.
-            let far = lo > 1 << 32 || lo < -(1 << 32);
+            let far = lo.unsigned_abs() > 1 << 32;
             assert_eq!(forms[0], !(null && far), "{lo} {null}");
             assert_eq!(forms[1], !(null && far) && lo != i64::MIN, "{lo} {null}");
             let mid = lo + (hi - lo) / 2;

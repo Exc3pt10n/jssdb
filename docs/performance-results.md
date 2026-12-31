@@ -240,6 +240,32 @@ and slightly with 12 groups of one integer. The 22 TPC-H-like queries at scale 1
 total, against 609 for DuckDB. **None of this was measured on the machine of the other sections**, whose tables
 show the older grouping.
 
+## Narrow numbers
+
+31 December 2026, the same cloud machine, 4 threads, before and after numbers are stored in 1, 2 or 4 bytes. Two runs of each program
+in turn, medians of 15 (`jssdb-bench`, 5M rows) and 9 (`measure_grouping`, 10M rows) executions, in ms.
+
+The number columns of `jssdb-bench` shrink from 237 to 80 MiB. One column takes 8 to 36 ms to convert, on one thread.
+
+| Query | Before | Now |
+|---|--:|--:|
+| `sum_int` | 0.65 to 0.85 | 0.73 to 0.74 |
+| `sum_float` | 1.16 to 1.23 | 1.65 to 1.68 |
+| `filter_1pct` | 1.19 to 1.21 | 1.02 |
+| `filter_clustered` | 0.10 | 0.13 |
+| `q6_like` | 5.7 to 6.0 | 5.5 to 5.8 |
+| `group_5_text` | 5.7 to 5.8 | 6.3 |
+| `join` in `jssdb-bench` | 8.5 to 8.8 | 8.1 to 9.5 |
+| `top_10` | 1.08 to 1.24 | 1.12 to 1.22 |
+| `sort_1pct` | 2.9 to 3.0 | 2.6 to 2.7 |
+| `text_int` | 13.4 to 13.6 | 10.6 to 11.2 |
+| `filtered` | 12.7 to 13.2 | 7.6 to 7.8 |
+| `float` | 22.7 to 23.5 | 21.6 to 23.3 |
+| `report` | 23.7 | 19.3 to 20.0 |
+
+The remaining queries are within the noise or faster. The clear losses are the sum of one float column, which now needs a division per
+row, `filter_clustered` and `group_5_text`. JIT and GPU speed were not measured.
+
 ## Persistence
 
 `persist.txt`; 1M rows, one run: create 30 ms, durable append of 100 rows 2.1 ms at the median and
