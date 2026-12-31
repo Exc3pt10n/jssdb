@@ -73,7 +73,7 @@ jssdb app nutzer verkauf notfall --rollen alles
 jssdb app anmeldung verkauf --einrichten
 ```
 
-JSSDB fragt nach dem Anbieter, der Adresse eurer Seite und danach, welche Gruppe welche Rollen bekommt. Zuletzt kommt das Geheimnis, das du beim Tippen nicht siehst. Erst wenn der Anbieter antwortet, wird gespeichert. Die Angaben stehen danach lesbar in `zugang/anmeldung.yaml`, hier für Keycloak:
+JSSDB fragt nach dem Anbieter, der Adresse eurer Seite und danach, welche Gruppe welche Rollen bekommt. Zuletzt kommt das Geheimnis, das du beim Tippen nicht siehst. Erst wenn der Anbieter antwortet, wird gespeichert. Klappt es nicht, gehst du die Fragen noch einmal durch, und die Eingabetaste übernimmt jeweils die vorige Antwort. Die Angaben stehen danach lesbar in `zugang/anmeldung.yaml`, hier für Keycloak:
 
 ```sh
 # zugang/anmeldung.yaml
@@ -89,9 +89,11 @@ gruppen:
 
 Du darfst die Datei ändern, etwa für eine neue Gruppe. `jssdb app anmeldung verkauf` prüft sie und zeigt, wer sich bisher angemeldet hat. Beim Anbieter muss `https://jssdb.firma.de/anmeldung/zurueck` als erlaubte Rücksprungadresse stehen, und er muss Namen und Gruppen mitschicken.
 
+**Keycloak** schickt die Gruppen erst, wenn du es einrichtest: Öffne dort den Client, unter *Client scopes* den Eintrag, der auf `-dedicated` endet, und lege mit *Configure a new mapper* eine *Group Membership* an. *Token Claim Name* ist `groups`, *Add to ID token* ist an, und *Full group path* ist aus. Sonst heißt die Gruppe `/Vertrieb Nord` statt `Vertrieb Nord`.
+
 ![Anmeldung mit dem Knopf für das Firmenkonto](bilder/anmelden.png)
 
-- **Wer in keiner der Gruppen ist,** wird abgewiesen, mit einem Satz, der den Grund nennt.
+- **Wer in keiner der Gruppen ist,** wird abgewiesen. Die Meldung nennt die Gruppen, die der Anbieter geschickt hat. So siehst du, ob eine anders heißt als in der Datei.
 - **Verlässt jemand die Firma oder die Gruppe,** wirkt das nach höchstens 15 Minuten auch in offenen Sitzungen.
 - **Läuft das Geheimnis ab,** trägst du das neue mit `jssdb app anmeldung verkauf --geheimnis` ein.
 - **Meldet der Befehl eine abgebrochene Verbindung** und nennt einen Proxy, dann trage den Namen des Anbieters in die Umgebungsvariable `NO_PROXY` ein.
@@ -141,6 +143,8 @@ JSSDB schreibt eine Mail oder in einen Kanal von Teams, wenn ein Lauf scheitert,
 jssdb app nachricht verkauf it smtp://lader@mail.firma.de:587 --an it@firma.de --von jssdb@firma.de
 jssdb app nachricht verkauf it --testen
 ```
+
+Wann Daten zu alt sind, sagst du in der Tabelle mit den Rohdaten, zum Beispiel `hoechstens_alt: 26 Stunden`. Klappt es wieder, kommt noch eine Nachricht.
 
 Die Nachricht nennt Projekt, Rechner und Tabelle, aber keine Werte aus den Daten. Ohne Angaben zeigt der Befehl, wer benachrichtigt wird:
 

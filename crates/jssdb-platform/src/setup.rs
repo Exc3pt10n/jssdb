@@ -101,14 +101,30 @@ pub fn missing(p: &Project) -> Result<Vec<String>, String> {
 pub struct Asker<'a> {
     pub input: &'a mut dyn BufRead,
     pub out: &'a mut dyn Write,
+    /// Questions and answers so far, and those of the time before, which are proposed again.
+    given: Vec<(String, String)>,
+    before: Vec<(String, String)>,
 }
 
-impl Asker<'_> {
+impl<'a> Asker<'a> {
+    pub fn new(input: &'a mut dyn BufRead, out: &'a mut dyn Write) -> Asker<'a> {
+        Asker { input, out, given: Vec::new(), before: Vec::new() }
+    }
+
+    /// Begin again, with the answers given so far as proposals.
+    pub fn again(&mut self) {
+        self.before = std::mem::take(&mut self.given);
+    }
+
     /// An answer that `right` accepts. Without one it is `usual`, if there is that.
     pub fn ask(&mut self, question: &str, usual: Option<&str>, right: &dyn Fn(&str) -> Result<(), String>) -> Result<String, String> {
         let failed = |e: std::io::Error| e.to_string();
+        let last = self.before.get(self.given.len()).filter(|(q, a)| q == question && !a.is_empty()).map(|(_, a)| a.clone());
+        // Whatever may be empty must be so again if somebody wants that.
+        let can_go = last.is_some() && usual == Some("");
+        let usual = last.as_deref().or(usual);
         loop {
-            let hint = usual.filter(|u| !u.is_empty()).map_or(String::new(), |u| format!(" [{u}]"));
+            let hint = usual.filter(|u| !u.is_empty()).map_or(String::new(), |u| format!(" [{u}]{}", if can_go { " (- für leer)" } else { "" }));
             write!(self.out, "{question}{hint}: ").and_then(|()| self.out.flush()).map_err(failed)?;
             let mut line = String::new();
             if self.input.read_line(&mut line).map_err(failed)? == 0 {
@@ -116,6 +132,7 @@ impl Asker<'_> {
             }
             let answer = match (line.trim(), usual) {
                 ("", Some(u)) => u.to_string(),
+                ("-", _) if can_go => String::new(),
                 (a, _) => a.to_string(),
             };
             let wrong = match answer.as_str() {
@@ -123,14 +140,17 @@ impl Asker<'_> {
                 a if a.chars().any(char::is_control) => Err("darin steht ein Zeichen, das hier nicht geht".into()),
                 a => right(a),
             };
-            let Err(e) = wrong else { return Ok(answer) };
+            let Err(e) = wrong else {
+                self.given.push((question.into(), answer.clone()));
+                return Ok(answer);
+            };
             writeln!(self.out, "  {e}").map_err(failed)?;
         }
     }
 
-    pub fn yes(&mut self, question: &str) -> Result<bool, String> {
+    pub fn yes(&mut self, question: &str, usual: bool) -> Result<bool, String> {
         let right = |a: &str| if ["ja", "nein"].contains(&a.to_lowercase().as_str()) { Ok(()) } else { Err("antworte mit ja oder nein".into()) };
-        Ok(self.ask(question, Some("nein"), &right)?.to_lowercase() == "ja")
+        Ok(self.ask(question, Some(if usual { "ja" } else { "nein" }), &right)?.to_lowercase() == "ja")
     }
 }
 
@@ -139,6 +159,8 @@ pub struct Answers {
     pub text: String,
     /// The name in `zugang` and the content.
     pub authority: Option<(String, String)>,
+    /// Whether that was not there before.
+    placed: bool,
 }
 
 /// Ask for all that `anmeldung.yaml` needs. Secrets are not among it.
@@ -176,6 +198,9 @@ pub fn company(p: &Project, a: &mut Asker) -> Result<Answers, String> {
             put("gruppen_feld", &a.ask("Feld im ID-Token, in dem die Gruppen stehen", Some("groups"), &any)?);
         }
         writeln!(a.out, "  Beim Anbieter muss als Umleitung eingetragen sein: {}{}", page.trim_end_matches('/').to_lowercase(), crate::openid::BACK).map_err(|e| e.to_string())?;
+        if art == "oidc" {
+            writeln!(a.out, "  Und er muss die Gruppen im ID-Token mitschicken. Keycloak tut das erst, wenn du es dort einrichtest").map_err(|e| e.to_string())?;
+        }
     }
     let mut authority = None;
     if art != "entra" {
@@ -219,17 +244,25 @@ pub fn company(p: &Project, a: &mut Asker) -> Result<Answers, String> {
         let _ = writeln!(text, "  {}: [{}]", quote(&group), split(&roles).join(", "));
         groups.push(group);
     }
-    Ok(Answers { text, authority })
+    Ok(Answers { text, authority, placed: false })
 }
 
 impl Answers {
     /// Put the certificate in its place, and read the rest as if it were there too.
-    pub fn read(&self, project: &Path) -> Result<Company, String> {
+    pub fn read(&mut self, project: &Path) -> Result<Company, String> {
         let dir = project.join("zugang");
         if let Some((name, content)) = &self.authority {
+            self.placed = !dir.join(name).exists();
             guarded(&dir, || write_private(&dir, name, content))?;
         }
         Company::parse(dir, &self.text)
+    }
+
+    /// Take the certificate away again.
+    pub fn forget(&self, project: &Path) {
+        if let Some((name, _)) = self.authority.as_ref().filter(|_| self.placed) {
+            let _ = fs::remove_file(project.join("zugang").join(name));
+        }
     }
 
     pub fn keep(&self, project: &Path) -> Result<(), String> {
@@ -261,7 +294,7 @@ mod tests {
     fn answers_become_a_file_that_can_be_read() {
         let p = Project::default();
         let mut out = Vec::new();
-        let mut ask = |text: &str| company(&p, &mut Asker { input: &mut text.as_bytes(), out: &mut out }).map(|a| a.text);
+        let mut ask = |text: &str| company(&p, &mut Asker::new(&mut text.as_bytes(), &mut out)).map(|a| a.text);
         let text = ask("ldap\nactive-directory\nldaps://dc1\ndc1.firma.local, dc2.firma.local:636\n\nleser@firma.local\n\n\nVertrieb: \"Nord\"\nchef\nalles\nVertrieb: \"Nord\"\nLeitung\nalles\n\n").unwrap();
         assert!(text.contains("basis: \"DC=firma,DC=local\"\n"), "{text}");
         let c = Company::parse("x".into(), &text).unwrap();
