@@ -72,9 +72,9 @@ impl Locks {
         self.open.as_ref().is_some_and(|s| !s.has(v))
     }
 
-    /// What to call values that stay as they are.
-    pub fn closed(&self) -> &'static str {
-        if self.open.is_some() { "Gesperrt oder nicht zu planen" } else { "Gesperrt" }
+    /// Whether somebody has locked `key`, which the model leaves open.
+    pub fn by_hand(&self, key: &[Value]) -> bool {
+        self.holds(key) && !key.last().is_some_and(|v| self.fixed(v))
     }
 
     /// Says why nothing can be entered at `key`.

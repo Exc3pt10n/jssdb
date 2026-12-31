@@ -239,8 +239,10 @@ pub fn run(p: &Project, call: &Call, actual: &Actual, reach: &Reach, store: &mut
         planning::append(name, call.version, &entries, call.user, store)?;
     }
     let mut message = format!("{}: geänderte Werte: {}.", f.label, entries.len());
-    if !locked.is_empty() {
-        message.push_str(&format!(" {} und deshalb geblieben: {}.", locks.closed(), locked.len()));
+    // The form shows which columns the model closes, but a lock may surprise.
+    let locked = locked.iter().filter(|k| locks.by_hand(&k.0)).count();
+    if locked > 0 {
+        message.push_str(&format!(" Gesperrt und deshalb geblieben: {locked}."));
     }
     if beyond > 0 {
         message.push_str(" Werte außerhalb deiner Rechte sind geblieben.");

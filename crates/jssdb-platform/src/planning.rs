@@ -454,15 +454,16 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
     // What is locked stays, and the others make up the rest.
     let locks = Locks::read(e.planning, plan, e.version, store.database());
     let (found, first) = (below.len(), below.keys().next().cloned());
-    let mut fixed = 0i64;
+    let (mut fixed, mut kept) = (0i64, 0);
     below.retain(|key, _| {
         let locked = locks.holds(&key.0);
         if locked {
             fixed = fixed.saturating_add(planned.get(key).copied().unwrap_or(0));
+            kept += usize::from(locks.by_hand(&key.0));
         }
         !locked
     });
-    let kept = if below.len() < found { format!(" {} und deshalb geblieben: {}.", locks.closed(), found - below.len()) } else { String::new() };
+    let kept = if kept > 0 { format!(" Gesperrt und deshalb geblieben: {kept}.") } else { String::new() };
     let new = below.is_empty();
     if new {
         // The columns to fill: the one that was asked for, or all that the model names.
