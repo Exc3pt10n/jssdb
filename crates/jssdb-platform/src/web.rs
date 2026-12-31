@@ -9,7 +9,7 @@ use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused,
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::{Change, Load, checksum, compute, load_own};
-use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_quick, last_whole, next_due, now, past, reason, show_time, user};
+use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_of, last_quick, last_whole, next_due, now, past, reason, show_time, user};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
 use crate::notify::{Sender, Situation, Ways, missed, troubles};
@@ -399,21 +399,32 @@ impl Web {
         let start = now();
         // If a run could not even be written down, the log does not know that it was tried.
         let mut tried = 0;
+        let mut tried_area: HashMap<String, i64> = HashMap::new();
         // When the last look for new rows ended.
         let mut looked = 0;
         loop {
-            let (due, every) = {
+            let (due, every, areas) = {
                 let app = self.app();
                 // Without the log nobody knows what was missed.
-                let last = load_own(app.store.database()).ok().and_then(|()| last_whole(app.store.database()));
+                let db = app.store.database();
+                let known = load_own(db).is_ok();
+                let own = app.project.areas.iter().filter_map(|(name, a)| {
+                    let last = last_of(db, name).filter(|_| known).map_or(start, |l| l.begin).max(tried_area.get(name).copied().unwrap_or(0));
+                    next_due(a.schedule.as_ref()?, last, &TimeZone::system()).filter(|d| *d <= now()).map(|_| name.clone())
+                });
+                let areas: Vec<String> = own.collect();
+                let last = last_whole(db).filter(|_| known);
                 let last = last.map_or(start, |l| l.begin).max(tried);
                 let s = app.project.schedule.as_ref();
-                (s.and_then(|s| next_due(s, last, &TimeZone::system())), s.and_then(|s| s.quick))
+                (s.and_then(|s| next_due(s, last, &TimeZone::system())), s.and_then(|s| s.quick), areas)
             };
             // Errors are in the log and on the page.
             if due.is_some_and(|d| d <= now()) {
                 tried = now();
                 let _ = self.run("Zeitplan", &self.user, Load::All);
+            } else if let Some(area) = areas.first() {
+                tried_area.insert(area.clone(), now());
+                let _ = self.run("Zeitplan", &self.user, Load::Area(area));
             } else if every.is_some_and(|(s, _)| looked + i64::from(s) * 1_000_000 <= now()) {
                 let _ = self.look_for_rows();
                 looked = now();
@@ -497,13 +508,22 @@ impl Web {
                 _ => {}
             }
         }
-        let new = ship::received(sent)?;
+        let mut new = ship::received(sent)?;
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let root = self.app().project.root.clone();
         let old = ship::files(&root)?;
         let stage = ship::stage(&root);
+        let area = r.value("bereich");
+        if let Some(area) = area {
+            let sent = ship::write_new(&stage, &new).and_then(|()| Project::read(&stage).map_err(|e| e.to_string()));
+            let _ = std::fs::remove_dir_all(&stage);
+            new = crate::area::replaced(area, (&self.app().project, &old), (&sent?.0, &new))?;
+        }
         let staged = ship::write_new(&stage, &new).and_then(|()| crate::command::read(&stage));
         let _ = std::fs::remove_dir_all(&stage);
+        let staged = staged.map_err(|e| area.map_or(e.clone(), |a| format!(
+            "der Bereich '{a}' passt nicht zu dem, was auf dem Server ist. Geändert ist nichts. Fehlt etwas Gemeinsames, dann liefere es zuerst aus, mit \
+             --bereich {}\n{e}", crate::area::SHARED)));
         // Deliveries are where they always are.
         let project = Project { root: root.clone(), ..staged? };
         if project.tables.is_empty() {
@@ -1172,6 +1192,11 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
             text(n), text(&plan.title), scenarios.join(","))
     };
     // Tiles that somebody may not see are left out, and so are pages without any others.
+    // What somebody may not see is not named here either.
+    let areas = |folder: &str, kind: &str, seen: Vec<&String>| {
+        let labels = seen.into_iter().filter_map(|n| Some((n, p.areas.get(p.area(folder, n)?)?)));
+        labels.map(|(n, a)| format!("{}:{}", text(&format!("{kind}/{n}")), text(&a.label))).collect::<Vec<_>>()
+    };
     let tiles = |(n, o): (&String, &Overview)| {
         let seen: Vec<_> = o.tiles.iter().filter(|t| rights.report(p, &t.report.0) != Reach::Nothing).map(|t| {
             let show = match t.show {
@@ -1187,7 +1212,7 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
+        "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
         text(&name),
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
         matches!(rights, Rights::Everything),
@@ -1195,7 +1220,12 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
         if rights.load() { backup } else { "null" },
         list(p.overviews.iter().filter_map(tiles)),
         list(p.reports.iter().filter(|(n, _)| rights.report(p, n) != Reach::Nothing).map(|(n, r)| list([text(n), text(&r.title)]))),
-        list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)))
+        list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)),
+        [
+            areas("uebersichten", "uebersicht", p.overviews.iter().filter(|(_, o)| o.tiles.iter().any(|t| rights.report(p, &t.report.0) != Reach::Nothing)).map(|o| o.0).collect()),
+            areas("berichte", "bericht", p.reports.keys().filter(|n| rights.report(p, n) != Reach::Nothing).collect()),
+            areas("planungen", "planung", p.plannings.keys().filter(|n| rights.planning(p, n) != Reach::Nothing).collect()),
+        ].concat().join(","))
 }
 
 fn label(p: &Project, f: &Field) -> String {

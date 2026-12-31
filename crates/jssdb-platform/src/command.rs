@@ -32,7 +32,8 @@ pub const USAGE: &str = "\
 jssdb app - Anwendungen aus Textdateien
 
   jssdb app vorschlag  PROJEKT DATEI [--name NAME] Modell für eine Datei vorschlagen und anlegen
-                                                  (CSV, Excel mit --blatt NAME, oder Parquet)
+                                                  (CSV, Excel mit --blatt NAME, oder Parquet);
+                                                  mit --bereich NAME in diesem Bereich
   jssdb app vorschlag  PROJEKT TABELLE --quelle NAME [--name NAME]
                                                   dasselbe für eine Tabelle in einer Datenbank
   jssdb app quelle     PROJEKT                    zeigen, welche Datenbanken dieser Rechner kennt
@@ -63,7 +64,8 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app vorschau   PROJEKT                    zeigen, was 'ausfuehren' ändern würde
   jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen;
                                                   bei beiden: --neu rechnet alles aus allen Lieferungen,
-                                                  --tabelle NAME nur diese und was auf ihr aufbaut
+                                                  --tabelle NAME nur diese und was auf ihr aufbaut,
+                                                  --bereich NAME lädt nur dessen Quellen
   jssdb app laeufe     PROJEKT [TABELLE]          zeigen, was die letzten Läufe geladen haben, wie lange
                                                   es dauerte und wie frisch die Daten sind; mit TABELLE
                                                   nur zu dieser, auch ihre aussortierten Zeilen
@@ -84,6 +86,7 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app ausliefern PROJEKT https://SERVER:PORT --nutzer NAME [--ca DATEI] [--ja STAND]
                                                   zeigen, was dieser Stand aus Git auf dem Server ändern
                                                   würde, und mit --ja und dem gezeigten STAND ändern.
+                                                  Mit --bereich NAME nur diesen Bereich
                                                   Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
 
 PROJEKT ist ein Ordner. Die Datenbank liegt darin unter 'datenbank', oder mit --data DIR woanders.
@@ -94,11 +97,12 @@ const IGNORED: &str = "/daten/\n/datenbank/\n";
 
 /// Tells an assistant how to work on a project. It matches this version of the program.
 /// Two parts, because AICA loads at most 16,000 characters of one at once.
-const SKILLS: [(&str, &str); 5] = [
+const SKILLS: [(&str, &str); 6] = [
     (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md")),
     // What only some projects need.
     (".agents/skills/jssdb-modell/quellen.md", include_str!("quellen.md")),
     (".agents/skills/jssdb-modell/stichtage.md", include_str!("stichtage.md")),
+    (".agents/skills/jssdb-modell/bereiche.md", include_str!("bereiche.md")),
     (".agents/skills/jssdb-modell/strukturen.md", include_str!("strukturen.md")),
     (".agents/skills/jssdb-planung/SKILL.md", include_str!("skill_planning.md")),
 ];
@@ -115,7 +119,7 @@ type Done = Result<(), String>;
 /// Run one command. Results go to `out`, the error is for the user.
 pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
-    let (mut sheet, mut source) = (None, None);
+    let (mut sheet, mut source, mut area): (Option<String>, Option<String>, Option<String>) = (None, None, None);
     let mut port = None;
     let (mut anew, mut renew, mut delete, mut open_line) = (false, false, false, false);
     let (mut on_day, mut table): (Option<String>, Option<String>) = (None, None);
@@ -127,6 +131,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         let slot = match a.as_str() {
             "--data" => &mut data,
             "--name" => &mut name,
+            "--bereich" => &mut area,
             "--blatt" => &mut sheet,
             "--quelle" => &mut source,
             "--port" => &mut port,
@@ -172,6 +177,12 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         *slot = Some(it.next().ok_or(format!("{a} braucht einen Wert"))?.clone());
     }
     let database = |project: &str| data.clone().map_or(Path::new(project).join("datenbank"), PathBuf::from);
+    if area.as_ref().is_some_and(|a| !crate::model::is_name(a)) {
+        return Err("--bereich ist ein Name aus Kleinbuchstaben, Ziffern und _, etwa logistik".into());
+    }
+    if area.is_some() && positional.first() != Some(&"vorschlag") && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren" | &"ausliefern")) {
+        return Err("--bereich gehört nur zu 'vorschlag', 'vorschau', 'ausfuehren' und 'ausliefern'".into());
+    }
     if (name.is_some() || sheet.is_some() || source.is_some()) && positional.first() != Some(&"vorschlag") {
         return Err("--name, --blatt und --quelle gehören nur zu 'vorschlag'".into());
     }
@@ -183,10 +194,11 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         return Err("--unverschluesselt gehört nur zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
     }
     let load = match &table {
+        _ if area.is_some() && (anew || table.is_some()) => return Err("--bereich geht nicht zusammen mit --neu und --tabelle".into()),
         Some(_) if anew => return Err("--neu rechnet schon alles, --tabelle nur eine. Nimm eines von beiden".into()),
         Some(t) => Load::Table(t),
         None if anew => Load::Anew,
-        None => Load::All,
+        None => area.as_deref().filter(|_| !matches!(positional.first(), Some(&"vorschlag" | &"ausliefern"))).map_or(Load::All, Load::Area),
     };
     if load != Load::All && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
         return Err("--neu und --tabelle gehören nur zu 'vorschau' und 'ausfuehren'".into());
@@ -222,7 +234,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             if sheet.is_some() {
                 return Err("--blatt geht nicht zusammen mit --quelle".into());
             }
-            propose_table(Path::new(project), table, source.unwrap_or_default(), name, out)
+            propose_table(Path::new(project), table, source.unwrap_or_default(), name, area.as_deref(), out)
         }
         ["quelle", project] => {
             let all = Sources::of(Path::new(project)).read()?;
@@ -297,7 +309,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             })?;
             say(out, &format!("'{name}' ist eingerichtet: {shown}. Das steht nur auf diesem Rechner, in zugang/{}.\nProbe schicken: jssdb app nachricht {project} {name} --testen", notify::FILE))
         }
-        ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), name, sheet, out),
+        ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), (name, sheet, area.as_deref()), out),
         ["anleitung", project] => {
             let root = Path::new(project);
             if !root.is_dir() {
@@ -340,6 +352,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         }
         ["vorschau", project] => {
             let p = checked(project)?;
+            known_area(&p, load)?;
             let dir = database(project);
             // Opening a database would create it.
             let db = if dir.is_dir() { open(&dir)?.database().clone() } else { Database::default() };
@@ -352,6 +365,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         ["ausfuehren", project] => {
             let files = model_files(Path::new(project));
             let p = checked(project)?;
+            known_area(&p, load)?;
             let mut s = open(&database(project))?;
             let user = user();
             let run = Run { begin: now(), reason: &reason("Befehl", load), user: &user, progress: &Progress::default() };
@@ -402,7 +416,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let (version, files) = (ship::version(root)?, ship::files(root)?);
             let login = login.ok_or("es fehlt --nutzer NAME, jemand mit der Rolle 'alles' auf dem Server")?;
             let password = ask_password(&login)?;
-            say(out, client.ship(&login, &password, &version, &files, agreed.as_deref())?.trim_end())
+            say(out, client.ship(&login, &password, &version, (&files, area.as_deref()), agreed.as_deref())?.trim_end())
         }
         ["sichern", project, into] => {
             let dir = existing(&database(project))?;
@@ -675,7 +689,7 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
 /// So many rows tell what a table is like.
 const SAMPLE: u32 = 10_000;
 
-fn propose_table(project: &Path, table: &str, source: String, name: Option<String>, out: &mut dyn Write) -> Done {
+fn propose_table(project: &Path, table: &str, source: String, name: Option<String>, area: Option<&str>, out: &mut dyn Write) -> Done {
     let p = read(project)?;
     let mut links = Links::of(project);
     let link = links.get(&source)?;
@@ -688,13 +702,14 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
     let columns: Vec<&str> = described.columns.iter().map(|c| c.0.as_str()).collect();
     link.read(&described.sql, &columns, None, Some(SAMPLE), &mut |r| rows.push(r))?;
     let complete = rows.len() < SAMPLE as usize;
-    let s = suggest_table(&p, &name, Sample { source, table: described, rows, complete }).map_err(|e| format!("{table}: {e}"))?;
+    let mut s = suggest_table(&crate::area::within(&p, area), &name, Sample { source, table: described, rows, complete }).map_err(|e| format!("{table}: {e}"))?;
+    crate::area::put(&p, &mut s, area);
     write_suggestion(project, &s, Vec::new())?;
     tell(project, &s, out)
 }
 
 /// A file, and those beside it that only say something together with it, such as the names of what it connects.
-fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>, out: &mut dyn Write) -> Done {
+fn propose(project: &Path, csv: &Path, (name, sheet, area): (Option<String>, Option<String>, Option<&str>), out: &mut dyn Write) -> Done {
     let part = |f: &Path| sap_part(&f.to_string_lossy(), &fs::read(f).ok()?);
     let mut files = vec![(part(csv), csv.to_path_buf())];
     if files[0].0.is_some() {
@@ -715,7 +730,7 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
     let mut all = Suggestion::default();
     for (_, f) in &files {
         let (name, sheet) = if f == csv { (name.clone(), sheet.clone()) } else { (None, None) };
-        let s = propose_file(project, f, name, sheet)?;
+        let s = propose_file(project, f, name, sheet, area)?;
         all.files.extend(s.files);
         all.changes.extend(s.changes);
         for q in s.questions {
@@ -734,11 +749,19 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
     Ok(())
 }
 
+fn known_area(p: &Project, load: Load) -> Done {
+    let Load::Area(a) = load else { return Ok(()) };
+    if a == crate::area::SHARED || p.areas.contains_key(a) {
+        return Ok(());
+    }
+    Err(format!("den Bereich '{a}' gibt es nicht{}", crate::model::hint(a, p.areas.keys().map(String::as_str))))
+}
+
 fn project_read(project: &Path) -> Result<Project, String> {
     if project.exists() { read(project) } else { Ok(Project { root: project.into(), ..Project::default() }) }
 }
 
-fn propose_file(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>) -> Result<Suggestion, String> {
+fn propose_file(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>, area: Option<&str>) -> Result<Suggestion, String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     let bytes = fs::read(csv).map_err(|e| failed(csv, e))?;
     let p = project_read(project)?;
@@ -756,11 +779,11 @@ fn propose_file(project: &Path, csv: &Path, name: Option<String>, sheet: Option<
         let end = csv.extension().map_or("csv".into(), |e| e.to_string_lossy().to_lowercase());
         format!("daten/{file_name}.{end}")
     });
-    let s = suggest(&p, &name, &file, sheet, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
+    let mut s = suggest(&crate::area::within(&p, area), &name, &file, sheet, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
+    crate::area::put(&p, &mut s, area);
 
     let target = project.join(&file);
     let mut copy = if within.is_none() { vec![(target.clone(), &bytes[..])] } else { Vec::new() };
-    let mut s = s;
     // Only a person may replace a delivery that is there.
     if !s.changes.is_empty() && !copy.is_empty() && target.exists() {
         copy.clear();

@@ -38,13 +38,15 @@ pub struct Run<'a> {
 /// The reason of runs that only ask databases for new rows.
 pub const QUICK: &str = "Neue Zeilen";
 
-/// Between the reason and the table of a run that loaded only this one.
+/// Between the reason and the table or area of a run that loaded only this one.
 const ONLY: &str = ", nur ";
 
-/// The reason of a run, with the table if it loads only one.
+/// The reason of a run, with the table or area if it loads only one.
 pub fn reason(why: &str, load: Load) -> String {
     match load {
         Load::Table(t) => format!("{why}{ONLY}{t}"),
+        // No table has a capital letter in its name.
+        Load::Area(a) => format!("{why}{ONLY}Bereich {a}"),
         _ => why.into(),
     }
 }
@@ -168,6 +170,12 @@ fn last(db: &Database) -> Option<Past> {
 /// The last run that looked at everything.
 pub fn last_whole(db: &Database) -> Option<Past> {
     past(db).find(whole)
+}
+
+/// The last run that looked at the sources of this area.
+pub fn last_of(db: &Database, area: &str) -> Option<Past> {
+    let own = reason("", Load::Area(area));
+    past(db).find(|l| whole(l) || l.reason.ends_with(&own))
 }
 
 /// When the last run began that worked, a whole one or, with `quick`, also one that asked for new rows.

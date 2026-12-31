@@ -6,6 +6,7 @@
 
 mod access;
 mod allowed;
+mod area;
 mod assistant;
 mod backup;
 mod build;

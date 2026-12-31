@@ -37,7 +37,7 @@ Months in text, such as `02.2027` or `2027-02`, become numbers like 202702 under
 
 An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1. A line that begins with `Hinweis:` is no error: the model works, but a chart in it would be hard to read, or a name may mean something else than you think.
 
-`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `quellen.md` tells about databases as sources, `stichtage.md` tells about relations and key dates, and `strukturen.md` about lines of your own. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
+`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `quellen.md` tells about databases as sources, `bereiche.md` about areas, `stichtage.md` tells about relations and key dates, and `strukturen.md` about lines of your own. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
 
 ## Finding what there is
 
@@ -80,6 +80,29 @@ Queries are followed column by column. A column in a condition or in a join deci
 | has figures and shares a `Merkmal` with a view | creates tables and asks whether they belong into that view, so that one report shows both |
 
 It only adds lines to files and prints each of them under `Ergänzt:`. If the model would have mistakes afterwards, everything stays as it was, and a question says what to add by hand. That is also so for queries that sum up, because only a person knows how the new column goes along. A delivery in `daten/` is never replaced. `--name` with another name leads to a model of its own.
+
+### Areas
+
+One project can hold several subjects, such as sales and logistics, that share customers, plants and employees. Each subject can be an area, described in `bereiche/logistik.yaml`:
+
+```yaml
+bereich: logistik
+bezeichnung: Logistik
+beschreibung: Transporte und Lager   # optional
+freigabe: [bestaende]                # what other areas may use, nothing without it
+alle_minuten: 15                     # optional, or taeglich: ["05:00"]: loads only this area
+```
+
+Every other file of the model can say `bereich: logistik`. Without it a part is shared: everybody may use it. A project without areas stays as it is.
+
+- **An area uses from another one only what that one releases.** `pruefen` refuses everything else and names both ways out, to release the part or to share it. A released table or `sicht` brings its `Merkmale` along, and a `Merkmal` its `stammdaten`. So an area can rebuild everything else without breaking others.
+- **What is shared depends on no area.** The exception are shared roles, for people who work with several areas.
+- **Rights:** in a role with `bereich`, `alle` means all reports or plannings of that area, also those to come.
+- **Load times:** `jssdb app ausfuehren verkauf --bereich logistik` and the times in its file load the sources of the area and compute what follows from them, in other areas too. `gemeinsam` stands for all that is shared. Runs of the whole project still load everything.
+- **Shipping:** `jssdb app ausliefern ... --bereich logistik` replaces only the files of this area on the server. The server checks the result as a whole first, so an area that no longer fits to the others is refused and nothing changes. Ship what is shared first, with `--bereich gemeinsam`; it includes `zeitplan.yaml`. To move a part from one area to another, ship both or everything.
+- **New files:** `vorschlag --bereich logistik` puts tables, view, report and planning into the area. New `Merkmale` and the tables that describe them stay shared, so that others find them.
+
+`katalog`, `verwendung` and `vorschau` name the area of each part, so whoever changes a table sees which subjects it concerns.
 
 ### What a change touches
 
@@ -799,8 +822,8 @@ jssdb app nachricht verkauf it --loeschen                  no more messages
 
 A message goes out while `starten` runs, when
 
-- **a run fails,** also one that somebody started on the page. A run of one table (`--tabelle`) does not count, and a source that is asked every few seconds only after five minutes.
-- **a run did not begin** 15 minutes after its time, or two hours if another one is still under way. If the platform was not running then, the message comes with its next start, which makes up for the run.
+- **a run fails,** also one that somebody started on the page. A run of one table (`--tabelle`) does not count, one of an area is told with the name of the area, and a source that is asked every few seconds only after five minutes.
+- **a run did not begin** 15 minutes after its time, or two hours if another one is still under way. This looks at `zeitplan.yaml`, not at the times of areas. If the platform was not running then, the message comes with its next start, which makes up for the run.
 - **data are too old.** `hoechstens_alt` in a table of `rohdaten` says how long it may stay without a change: `30 Minuten`, `26 Stunden` or `7 Tage`. The page and `jssdb app laeufe` show it, too.
 
 **Once for each trouble, and once when it is over.** If the same comes back soon, it is told again after 15 minutes at the earliest, then after 30, up to 12 hours; after a calm day it counts as new. If a message cannot be sent, the page **Ladeläufe** says why, and it is tried again after 1, 2, 4 and up to 60 minutes.

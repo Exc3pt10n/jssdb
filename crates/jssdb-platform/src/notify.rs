@@ -7,7 +7,7 @@ use crate::connect::Trust;
 use crate::model::{Kind, Project};
 use crate::post::{Letter, Mail, Way, computer};
 use crate::protocol::note;
-use crate::runs::{FAILED, Past, last_quick, last_whole, next_due, past, show_time, whole};
+use crate::runs::{FAILED, Past, last_of, last_quick, last_whole, next_due, past, show_time, whole};
 use crate::steps::{origin, steps};
 use crate::users::{guarded, write_private};
 use crate::yaml::{self, quote};
@@ -175,6 +175,12 @@ pub fn troubles(p: &Project, db: &Database, s: &Situation, zone: &TimeZone) -> V
         let since = if first == last.begin { String::new() } else { format!(" Der erste Fehler war am {}.", show_time(first)) };
         add("lauf".into(), false, format!(
             "Der Lauf vom {} ({}) ist fehlgeschlagen{}. Alle Tabellen sind wie vor dem Lauf.{since}", show_time(last.begin), last.reason, place(&last)));
+    }
+    for (name, a) in &p.areas {
+        // Failures of whole runs are told above.
+        let Some(last) = last_of(db, name).filter(|l| l.result == FAILED && !whole(l)) else { continue };
+        add(format!("lauf {name}"), false, format!(
+            "Der Lauf vom {} für den Bereich {} ist fehlgeschlagen{}. Alle Tabellen sind wie vor dem Lauf.", show_time(last.begin), a.label, place(&last)));
     }
     if let Some(quick) = last_quick(db).filter(|l| l.result == FAILED && l.begin + AWAY <= s.now) {
         add("neue_zeilen".into(), false, format!("Seit {} lassen sich keine neuen Zeilen laden{}.", show_time(quick.begin), place(&quick)));
@@ -400,6 +406,25 @@ mod tests {
         let (p, db) = state();
         let all = troubles(&p, &db, &Situation { now: crate::runs::now(), start: begin, running: None, missed: None }, &zone);
         assert!(all.len() == 1 && all[0].text.contains("(Befehl) ist fehlgeschlagen, an der Tabelle roh aus daten/a.csv.") && !all[0].text.contains("geheim"), "{all:?}");
+
+        // An area that fails by itself is named, and is over with its next run.
+        write("daten/a.csv", "x\n1\n");
+        write("daten/b.csv", "y\n1\n");
+        write("bereiche/lager.yaml", "bereich: lager\nbezeichnung: Lager\n");
+        write("tabellen/lager_roh.yaml", "tabelle: lager_roh\nart: rohdaten\ndatei: daten/b.csv\nbereich: lager\nfelder: {y: ganzzahl}\n");
+        load().unwrap();
+        let area = || crate::command::run(&["ausfuehren", &dir.display().to_string(), "--bereich", "lager"].map(String::from), &mut Vec::new());
+        let texts = || {
+            let (p, db) = state();
+            troubles(&p, &db, &Situation { now: crate::runs::now(), start: begin, running: None, missed: None }, &zone).into_iter().map(|t| t.text).collect::<Vec<_>>()
+        };
+        write("daten/b.csv", "y\ngeheim\n");
+        area().unwrap_err();
+        let all = texts();
+        assert!(all.len() == 1 && all[0].contains("für den Bereich Lager ist fehlgeschlagen, an der Tabelle lager_roh aus daten/b.csv."), "{all:?}");
+        write("daten/b.csv", "y\n2\n");
+        area().unwrap();
+        assert!(texts().is_empty());
 
         for wrong in ["2", "2 Jahre", "0 Tage", "x Tage", "1 Minute"] {
             write("tabellen/roh.yaml", &table.replace("2 Tage", wrong));

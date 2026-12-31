@@ -137,7 +137,17 @@ function showApp() {
   if (app.sicherung) lines.push(app.sicherung[1] ? `Sicherung fehlgeschlagen: ${app.sicherung[1]}` : `Letzte Sicherung: ${app.sicherung[0]}`);
   $("lauf").textContent = lines.join("\n");
   $("lauf").title = [app.letzter?.[2], app.neue_zeilen?.[1]?.[2]].filter(Boolean).join("\n");
-  const links = (names, kind) => names.map(([n, title]) => el("li", {}, el("a", { href: address(kind, n), textContent: title })));
+  /** What belongs to an area stands below its name, behind everything that is shared. */
+  const links = (names, kind) => {
+    const groups = new Map([["", []]]);
+    for (const [n, title] of names) {
+      const area = app.bereiche[`${kind}/${n}`] ?? "";
+      if (!groups.has(area)) groups.set(area, []);
+      groups.get(area).push(el("li", {}, el("a", { href: address(kind, n), textContent: title })));
+    }
+    const sorted = [...groups].sort(([a], [b]) => a.localeCompare(b, "de"));
+    return sorted.flatMap(([area, items]) => (area ? [el("li", { className: "bereich", textContent: area }), ...items] : items));
+  };
   for (const kind of ["uebersichten", "berichte", "planungen"]) $(`kopf_${kind}`).hidden = !app[kind].length;
   $("uebersichten").replaceChildren(...links(app.uebersichten, "uebersicht"));
   $("berichte").replaceChildren(...links(app.berichte, "bericht"));

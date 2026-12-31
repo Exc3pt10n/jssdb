@@ -484,7 +484,7 @@ fn assistants_get_a_guide_whose_examples_work() {
     let planning = std::fs::read_to_string(f.0.join("p/.agents/skills/jssdb-planung/SKILL.md")).unwrap();
     let beside = |file: &str| std::fs::read_to_string(path.with_file_name(file)).unwrap();
     // AICA loads at most this many characters at once.
-    assert!([&guide, &planning, &beside("quellen.md"), &beside("stichtage.md"), &beside("strukturen.md")].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
+    assert!([&guide, &planning, &beside("bereiche.md"), &beside("quellen.md"), &beside("stichtage.md"), &beside("strukturen.md")].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
     f.write(&format!("p/{GUIDE}"), "alt");
     f.write("noch.csv", "Kunde,Betrag\nA,1\n");
     f.ok(&["vorschlag", "@p", "@noch.csv"]);
@@ -2382,7 +2382,7 @@ fn a_model_is_shipped_to_a_server() {
     let ship = |user: &str, password: &str, more: &[&str]| {
         let version = jssdb_platform::shipping::version(&f.0.join("p"))?;
         let files = jssdb_platform::shipping::files(&f.0.join("p"))?;
-        jssdb_platform::shipping::Client::new(&url, None)?.ship(user, password, &version, &files, more.first().copied())
+        jssdb_platform::shipping::Client::new(&url, None)?.ship(user, password, &version, (&files, None), more.first().copied())
     };
 
     assert!(ship("chef", &chef, &[]).unwrap_err().contains("nur ein Stand aus Git"));
@@ -2436,7 +2436,7 @@ fn a_server_can_begin_with_nothing_but_users() {
     let options = Options { tls: None, backups: Some(f.0.join("vorher")) };
     std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
     let files = jssdb_platform::shipping::files(&f.0.join("p")).unwrap();
-    let ship = |agreed: Option<&str>| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("chef", password, "1", &files, agreed);
+    let ship = |agreed: Option<&str>| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("chef", password, "1", (&files, None), agreed);
     let missing = ship(None).unwrap_err();
     assert!(missing.contains("fehlen noch Lieferungen") && missing.contains("daten/"), "{missing}");
     fs::create_dir(f.0.join("server/daten")).unwrap();
@@ -2491,7 +2491,7 @@ fn whoever_ships_learns_that_the_end_is_unknown() {
             }
         }
     });
-    let ship = |agreed| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("a", "b", "1", &std::collections::BTreeMap::default(), agreed).unwrap_err();
+    let ship = |agreed| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("a", "b", "1", (&std::collections::BTreeMap::default(), None), agreed).unwrap_err();
     assert!(ship(Some("0")).contains("ohne --ja"));
     assert!(!ship(None).contains("--ja"));
 }
