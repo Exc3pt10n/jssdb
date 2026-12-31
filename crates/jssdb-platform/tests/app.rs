@@ -1,7 +1,7 @@
 //! Whole projects, from a file nobody described to reports.
 
 use jssdb_persist::Store;
-use jssdb_platform::Assistant;
+use jssdb_platform::{Assistant, Locks, Reviewer, Step, comment, comments_in, load, lock, save, take};
 use jssdb_platform::{Call, Choice, Limit, Place, Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask, run_function};
 use std::fs;
 use std::io::{Read, Write};
@@ -1519,7 +1519,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     // Without a session there is nothing but the page itself.
     assert_eq!(ask("GET", "/", "", "").0, "200");
     let all = [("GET", "/api/app"), ("GET", "/api/bericht?name=summe"), ("GET", "/api/gesamt?name=summe"), ("GET", "/api/planung?name=plan&version=plan"), ("POST", "/api/planung"),
-        ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/anderes")];
+        ("GET", "/api/vorlage?name=plan&version=plan"), ("POST", "/api/einlesen?name=plan&version=plan"), ("POST", "/api/kommentar"), ("POST", "/api/freigabe"), ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/anderes")];
     let nobody = format!("jssdb_{}=", addr.port());
     for (method, path) in all {
         for cookie in ["", &nobody, &format!("{nobody}{}", "0".repeat(64))] {
@@ -2299,4 +2299,228 @@ fn charts_and_overviews_are_checked() {
     }
     f.write("p/uebersichten/u.yaml", "uebersicht: u\nkacheln: [summe, {bericht: geheim, als: balken}]\n");
     assert!(f.ok(&["pruefen", "@p"]).contains("2 Berichte, 1 Übersichten, 1 Planungen"));
+}
+
+/// The sheets of a workbook as lines of cells, changed by `edit` and written again, as another program would.
+fn edited(file: &[u8], edit: impl Fn(&str, &mut Vec<Vec<calamine::Data>>)) -> Vec<u8> {
+    use calamine::{Data, Reader};
+    let mut book: calamine::Xlsx<_> = calamine::open_workbook_from_rs(std::io::Cursor::new(file)).unwrap();
+    let mut out = rust_xlsxwriter::Workbook::new();
+    for name in book.sheet_names() {
+        let mut rows: Vec<Vec<Data>> = book.worksheet_range(&name).unwrap().rows().map(<[Data]>::to_vec).collect();
+        edit(&name, &mut rows);
+        let sheet = out.add_worksheet();
+        sheet.set_name(&name).unwrap();
+        for (r, row) in rows.iter().enumerate() {
+            for (c, cell) in row.iter().enumerate() {
+                let (r, c) = (r as u32, c as u16);
+                match cell {
+                    Data::Empty => {}
+                    Data::Float(v) => drop(sheet.write_number(r, c, *v).unwrap()),
+                    other => drop(sheet.write_string(r, c, other.to_string()).unwrap()),
+                }
+            }
+        }
+    }
+    out.save_to_buffer().unwrap()
+}
+
+#[test]
+fn a_planning_form_goes_to_excel_and_back() {
+    use calamine::Data;
+    let f = with_roles();
+    f.change("p/tabellen/a.yaml", "{menge: ganzzahl}", "{menge: \"dezimal(15,2)\"}");
+    f.write("p/umrechnungen/a.sql", "SELECT produkt, region, monat, CAST(menge AS DECIMAL(15,2)) AS menge FROM a_roh");
+    f.change("p/merkmale/produkt.yaml", "stammdaten: produkte", "bezeichnung: Produkt\nstammdaten: produkte\ntext: gruppe");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let one = |product: &str, month: &str, seen: &str, new: &str, store: &mut Store| {
+        let key = vec![Some(product.into()), Some(month.into())];
+        enter(&p, &Entry { planning: "plan", version: "plan", key, seen, new, user: "x" }, &Reach::All, store).map(drop)
+    };
+    one("A", "1", "", "0,10", &mut store).unwrap();
+    one("B", "2", "", "1234,56", &mut store).unwrap();
+    let ist = actual(&p, "plan", store.database()).unwrap();
+    let file = |store: &Store, reach: &Reach| {
+        let m = mask(&p, "plan", "plan", &ist, reach, store.database()).unwrap();
+        save(&p, "plan", "plan", &m, &Locks::read("plan", &p.plannings["plan"], "plan", store.database())).unwrap()
+    };
+    let shown = |store: &Store| {
+        let m = mask(&p, "plan", "plan", &ist, &Reach::All, store.database()).unwrap();
+        m.lines.iter().map(|(k, cells, _)| format!("{:?} {:?}", k[0], cells.iter().map(|c| c.plan).collect::<Vec<_>>())).collect::<Vec<_>>().join("/")
+    };
+    let read = |bytes: &[u8], reach: &Reach, store: &mut Store| load(&p, ("plan", "plan"), bytes, &ist, reach, "x", store);
+    let set = |rows: &mut Vec<Vec<Data>>, row: usize, column: usize, v: f64| rows[row][column] = Data::Float(v);
+
+    // Produkt, its text, the months 1 and 2, and the sum.
+    let first = file(&store, &Reach::All);
+    edited(&first, |sheet, rows| if sheet == "Planung" {
+        let line: Vec<_> = rows[1].iter().map(ToString::to_string).collect();
+        assert_eq!((rows[0][1].to_string(), line.join("|")), ("Produkt (Text)".into(), "A|Obst|0.1||0.1".into()));
+    });
+    assert!(read(&first, &Reach::All, &mut store).unwrap().entries.is_empty(), "nothing was changed");
+    // Lines and columns in another order, a new line, a new month, a result with too many places, and an emptied cell.
+    let new = edited(&first, |sheet, rows| if sheet == "Planung" {
+        set(rows, 1, 2, 0.1 * 3.0 + 0.004);
+        rows[2][3] = Data::Empty;
+        rows[0].push(Data::Float(3.0));
+        rows[1].push(Data::Float(7.0));
+        rows.push(vec![Data::String("Neu".into()), Data::Empty, Data::Float(5.0)]);
+        rows[1..].reverse();
+        rows.iter_mut().for_each(|r| r.swap(0, 2));
+    });
+    let done = read(&new, &Reach::All, &mut store).unwrap();
+    assert_eq!(done.message, "Eingelesen, geänderte Werte: 4. Davon bisher ohne Wert: 2, etwa A, 3.");
+    let after = r#"Utf8("A") [Some(30), None, Some(700)]/Utf8("B") [None, Some(0), None]/Utf8("C") [None, None, None]/Utf8("Neu") [Some(500), None, None]"#;
+    assert_eq!(shown(&store), after);
+    // The same file again changes nothing, though it was saved before these values.
+    assert!(read(&new, &Reach::All, &mut store).unwrap().entries.is_empty());
+
+    // Somebody else was faster with one value: nothing at all is entered.
+    let second = file(&store, &Reach::All);
+    one("A", "1", "0,30", "9", &mut store).unwrap();
+    let both = edited(&second, |sheet, rows| if sheet == "Planung" { set(rows, 1, 2, 1.0); set(rows, 2, 2, 2.0); });
+    let e = read(&both, &Reach::All, &mut store).unwrap_err();
+    assert!(matches!(&e, Refused::Changed(m) if m.contains("seit die Datei gespeichert wurde: C2 (9,00). Nichts")), "{e:?}");
+    // What they did not touch is no conflict.
+    let other = edited(&second, |sheet, rows| if sheet == "Planung" { set(rows, 2, 2, 2.0); });
+    assert_eq!(read(&other, &Reach::All, &mut store).unwrap().entries.len(), 1);
+
+    // Rights and locks hold as in the form.
+    let fruit = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    let third = file(&store, &Reach::All);
+    edited(&file(&store, &fruit), |_, rows| assert!(!rows.iter().flatten().any(|c| *c == "B")));
+    let two = edited(&third, |sheet, rows| if sheet == "Planung" { set(rows, 1, 2, 1.0); set(rows, 2, 2, 3.0); });
+    let done = read(&two, &fruit, &mut store).unwrap();
+    assert_eq!(done.message, "Eingelesen, geänderte Werte: 1. Werte außerhalb deiner Rechte sind geblieben.");
+    lock("plan", &p.plannings["plan"], "plan", Some(&jssdb_types::Value::Int64(1)), true, "x", &mut store).unwrap();
+    let e = read(&edited(&third, |s, rows| if s == "Planung" { set(rows, 2, 2, 4.0) }), &Reach::All, &mut store).unwrap_err();
+    assert_eq!(e, Refused::Wrong("hier ist die Planung gesperrt".into()));
+
+    let text = |s: &str| Data::String(s.into());
+    type Edit<'a> = &'a dyn Fn(&mut Vec<Vec<Data>>);
+    let wrong: [(&str, Edit, &str); 7] = [
+        ("Planung", &|r| r[2][3] = text("1.234"), "in D3 steht '1.234' statt einer Zahl"),
+        ("Planung", &|r| r[0][0] = text("Artikel"), "in A1 steht 'Artikel', das ist kein Wert vom Typ ganzzahl"),
+        ("Planung", &|r| r[0][3] = Data::Float(1.0), "die Spalte '1' steht doppelt"),
+        ("Planung", &|r| r[2][0] = text("A"), "die Zeilen 2 und 3 haben dieselben Merkmale"),
+        ("Planung", &|r| r[2][0] = Data::Empty, "in A3 fehlt ein Wert für 'produkt'"),
+        ("Planung", &|r| r[1][2] = Data::Float(1e300), "die Zahl in C2 ist zu groß"),
+        ("Stand", &|r| r[0][1] = text("forecast"), "die Datei gehört zur Planung 'plan', Version 'forecast'"),
+    ];
+    let before = shown(&store);
+    for (of, change, message) in wrong {
+        let bad = edited(&third, |sheet, rows| if sheet == of { change(rows) });
+        let e = format!("{:?}", read(&bad, &Reach::All, &mut store).unwrap_err());
+        assert!(e.contains(message), "{message}: {e}");
+    }
+    assert!(read(b"no workbook", &Reach::All, &mut store).is_err());
+    assert_eq!(shown(&store), before);
+}
+
+#[test]
+fn a_submitted_version_is_closed_until_somebody_decides() {
+    let f = with_roles();
+    f.change("p/planungen/plan.yaml", "versionen", "freigabe: vier_augen\nversionen");
+    f.write("p/rollen/chef.yaml", "rolle: chef\nplanungen: [plan]\nfreigeben: ja\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let plan = &p.plannings["plan"];
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    // Whoever sees only some values can neither submit nor approve.
+    let may = |role: &str| Rights::of(&p, &[role.into()]).approve(&p, "plan");
+    assert!(may("alles") && may("chef") && !may("obst") && !may("nord"));
+    let who = |name, all, approves| Reviewer { name, all, approves };
+    let (anna, chef, part) = (who("anna", true, false), who("chef", true, true), who("teil", false, false));
+    let write = |store: &mut Store, version: &str| {
+        let key = vec![Some("A".into()), Some("1".into())];
+        enter(&p, &Entry { planning: "plan", version, key, seen: "", new: "0", user: "anna" }, &Reach::All, store).map(drop)
+    };
+    let mut go = |step, said: &str, who: &Reviewer| {
+        take("plan", plan, "plan", step, said, who, &mut store)?;
+        // Closed for everything that writes, drafts too.
+        Ok::<_, String>((write(&mut store, "plan").is_err(), write(&mut store, "plan/anna").is_err()))
+    };
+    let mut refused = |step, said: &str, who: &Reviewer, why: &str| {
+        let e = go(step, said, who).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(Step::Approve, "", &chef, "nicht eingereicht");
+    refused(Step::Submit, "", &part, "alle Werte");
+    assert_eq!(go(Step::Submit, " fertig ", &anna), Ok((true, true)));
+    let mut refused = |step, said: &str, who: &Reviewer, why: &str| {
+        let e = go(step, said, who).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(Step::Submit, "", &anna, "schon eingereicht");
+    refused(Step::Approve, "", &anna, "keine Rechte");
+    refused(Step::Approve, "", &who("anna", true, true), "jemand anderes");
+    refused(Step::Withdraw, "", &chef, "nur, wer eingereicht hat");
+    refused(Step::Return, " ", &chef, "schreib dazu");
+    assert_eq!(go(Step::Return, "Bitte noch einmal", &chef), Ok((false, false)));
+    assert_eq!(go(Step::Submit, "", &anna), Ok((true, true)));
+    assert_eq!(go(Step::Withdraw, "", &anna), Ok((false, false)));
+    assert_eq!(go(Step::Submit, "", &anna), Ok((true, true)));
+    assert_eq!(go(Step::Approve, "", &chef), Ok((true, true)));
+    // Only whoever approves can open it again.
+    assert!(go(Step::Withdraw, "", &anna).is_err());
+    assert_eq!(go(Step::Return, "Neue Preise", &chef), Ok((false, false)));
+    drop(store);
+    let rows = f.query("SELECT schritt, bemerkung, nutzer FROM plattform_freigaben ORDER BY zeit LIMIT 2");
+    assert_eq!(rows, ["eingereicht|fertig|anna", "zurueckgegeben|Bitte noch einmal|chef"]);
+    f.change("p/planungen/plan.yaml", "vier_augen", "drei_augen");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("Erlaubt sind: ja, vier_augen, nein"));
+}
+
+#[test]
+fn comments_are_seen_by_those_who_see_the_value() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "plan", store.database()).unwrap();
+    let fruit = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    let form = |reach: &Reach, store: &Store| mask(&p, "plan", "plan", &ist, reach, store.database()).unwrap();
+    let (all, some) = (form(&Reach::All, &store), form(&fruit, &store));
+    comment("plan", "plan", &[Some("A"), Some("1")], " \"Neu\" & <b> ", &all, "anna", &mut store).unwrap();
+    comment("plan", "plan", &[Some("B"), Some("1")], "geheim", &all, "anna", &mut store).unwrap();
+    for (key, said, why) in [(vec![Some("B"), Some("1")], "x", "nur einzelne Werte"), (vec![Some("A")], "x", "nur einzelne Werte"), (vec![Some("A"), Some("1")], " ", "leer")] {
+        let e = comment("plan", "plan", &key, said, &some, "otto", &mut store).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+    assert!(comment("plan", "plan", &[Some("A"), Some("1")], &"ä".repeat(1001), &all, "anna", &mut store).is_err());
+    let seen = |m, store: &Store| comments_in("plan", "plan", m, store.database()).into_iter().map(|c| c.what + &c.text).collect::<Vec<_>>();
+    assert_eq!(seen(&all, &store), [r#"["A","1"]"Neu" & <b>"#, r#"["B","1"]geheim"#]);
+    assert_eq!(seen(&some, &store), [r#"["A","1"]"Neu" & <b>"#]);
+    assert!(comments_in("plan", "forecast", &all, store.database()).is_empty());
+}
+
+#[test]
+fn an_excel_form_keeps_to_the_allowed_values() {
+    use calamine::Data;
+    let f = next_year();
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "p", store.database()).unwrap();
+    let m = mask(&p, "p", "plan", &ist, &Reach::All, store.database()).unwrap();
+    let file = save(&p, "p", "plan", &m, &Locks::read("p", &p.plannings["p"], "plan", store.database())).unwrap();
+    // The value of a cell in the column of a month, in the line of X or a new one.
+    let mut enter = |customer: &str, month: &str| {
+        let file = edited(&file, |sheet, rows| if sheet == "Planung" {
+            let column = rows[0].iter().position(|c| format!("{c}") == month).unwrap();
+            let mut line = vec![Data::Empty; rows[0].len()];
+            line[0] = Data::String(customer.into());
+            line[column] = Data::Float(5.0);
+            rows.retain(|r| r[0] != customer);
+            rows.push(line);
+        });
+        load(&p, ("p", "plan"), &file, &ist, &Reach::All, "u", &mut store).map(|d| d.entries.len())
+    };
+    // X is not in the master data, but in the actuals, so it can be planned.
+    assert_eq!(enter("X", "202701"), Ok(1));
+    assert_eq!(enter("Neu", "202702"), Ok(1));
+    assert_eq!(enter("Neuu", "202701"), Err(Refused::Wrong("kunde: 'Neuu' steht nicht in den Stammdaten 'kunden', meinst du 'Neu'?".into())));
+    assert!(matches!(enter("A", "202612"), Err(Refused::Wrong(m)) if m.contains("außerhalb")));
 }

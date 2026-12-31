@@ -112,7 +112,7 @@ fn sheet(bytes: &[u8], name: Option<&str>) -> Result<Vec<Record>, String> {
     Ok(rows.filter(|r| r.values.iter().any(|v| !v.is_empty())).collect())
 }
 
-fn cell(c: &Data) -> String {
+pub fn cell(c: &Data) -> String {
     match c {
         Data::Empty => String::new(),
         Data::String(s) | Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
