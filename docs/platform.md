@@ -923,7 +923,7 @@ From a typed value to a form with new sums, without browser and network: 10 mill
 
 Before [grouping by packed keys](decisions.md#experiments), computing all sums anew took 146 ms on this machine. Keeping the sums that cannot change still saves more than half of the time. The programs are `measure_planning.rs` and `measure_planning.py` in `crates/jssdb-platform/examples`.
 
-Queries of reports, forms and rules that join a table of at least 20,000 rows go through the [optimizer](optimizer-design.md#rewrites). A report over 5M rows with five small tables of master data (4 threads, cloud) took 15 instead of 112 ms with a filter on two of them, and about as long as before without a filter. What fills a table is run as it is written, because the order of its rows is kept.
+Queries of reports, forms and rules that read a table of at least 20,000 rows and do more than filter and group it go through the [optimizer](optimizer-design.md#rewrites). A report over 5M rows with five small tables of master data (4 threads, cloud) took 15 instead of 112 ms with a filter on two of them, and about as long as before without a filter. What fills a table is run as it is written, because the order of its rows is kept.
 
 ### How many people it serves
 

@@ -2,7 +2,11 @@
 
 The crate `jssdb-optimizer` rewrites plans, estimates their size and cost, records what
 queries did, learns which backend is fastest, and advises on storage layout. It is a library;
-[`jssdb-engine`](engine.md) uses it. With a fixed `--backend`, plans run as written.
+[`jssdb-engine`](engine.md), which also chooses the backend, uses all of it. `Planner` only rewrites and runs the plan on a given
+backend: `jssdb sql` and `run`, the server with both protocols, statements that store the result of a query, and the platform go
+through it. It leaves plans alone that read no table of at least 20,000 rows, or one table without anything to improve. What it
+learns about tables it keeps by name and collects again when a table has changed by a tenth. If a rewritten plan takes too
+much memory, the plan as written runs. `--backend reference`, and so `--check`, always runs the plan as written.
 
 Only the rewriter touches a query, and its output is validated like any other plan. All other
 parts merely rank alternatives that return exact results.

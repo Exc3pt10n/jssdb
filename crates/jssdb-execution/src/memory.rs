@@ -35,6 +35,12 @@ impl Memory {
         Ok(h)
     }
 
+    /// The error for a query that cannot go on with what it may hold.
+    pub fn refuse(&self) -> Error {
+        self.refused.store(true, Ordering::Relaxed);
+        Error::ResourceLimit(format!("the query needs more than {} bytes of memory", self.limit))
+    }
+
     pub fn nothing(&self) -> Held<'_> {
         Held { memory: Some(self), bytes: 0 }
     }
@@ -58,9 +64,7 @@ impl Held<'_> {
         let Some(m) = self.memory.filter(|_| bytes > 0) else { return Ok(()) };
         let fits = |used: usize| used.checked_add(bytes).filter(|sum| *sum <= m.limit);
         if m.used.try_update(Ordering::Relaxed, Ordering::Relaxed, fits).is_err() {
-            m.refused.store(true, Ordering::Relaxed);
-            let m = format!("the query needs more than {} bytes of memory", m.limit);
-            return Err(Error::ResourceLimit(m));
+            return Err(m.refuse());
         }
         self.bytes += bytes;
         Ok(())

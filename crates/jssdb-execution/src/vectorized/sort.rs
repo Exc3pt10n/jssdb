@@ -5,10 +5,12 @@
 //! buckets by sampled pivots, so that each bucket can be sorted and written out by
 //! one thread alone, and nothing has to be merged.
 
+use super::join::Nothing;
 use super::*;
 use std::cmp::Ordering::{Equal, Greater, Less};
 use std::ops::Range;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 
 /// The positions in sort order that a limit keeps.
 fn kept(count: u64, skip: u64) -> Range<usize> {
@@ -99,8 +101,17 @@ impl<'a> Exec<'a> {
     }
 
     fn top(&self, input: &'a Node, keys: &'a [SortKey], keep: Range<usize>) -> Result<(Vec<Vec<Value>>, Held<'a>)> {
-        let p = self.pipelines(input, &vec![true; self.types(input)?.len()])?;
-        let new = || TopRows { keys, keep: keep.end, simd: self.opts.simd, rows: vec![], full: false, bytes: 0, held: self.memory.nothing() };
+        if keep.end == 0 {
+            // What can fail must be computed nevertheless.
+            self.fold(&self.pipelines(input, &vec![false; self.types(input)?.len()])?, || Nothing)?;
+            return Ok((vec![], self.memory.nothing()));
+        }
+        let mut p = self.pipelines(input, &vec![true; self.types(input)?.len()])?;
+        let bound = Arc::new(AtomicU64::new(u64::MAX));
+        if let Some(k) = keys.first() {
+            p.iter_mut().for_each(|p| p.top = Top::new(p, k, bound.clone(), self.opts.batch));
+        }
+        let new = || TopRows { keys, keep: keep.end, simd: self.opts.simd, rows: vec![], bound: &bound, last: None, bytes: 0, held: self.memory.nothing() };
         let (mut rows, mut held) = (vec![], self.memory.nothing());
         for part in self.fold(&p, new)? {
             rows.extend(part.rows);
@@ -250,13 +261,7 @@ impl<'c, 'a> RowOrder<'c, 'a> {
     }
 
     fn entry(&self, chunk: usize, row: usize) -> Entry {
-        let v = &self.chunks[chunk].cols[self.first.column];
-        let prefix = if is_null(v, row) {
-            if self.first.nulls_first { 0 } else { u64::MAX }
-        } else {
-            let p = prefix(&v.data, row);
-            if self.first.descending { !p } else { p }
-        };
+        let prefix = place(&self.first, &self.chunks[chunk].cols[self.first.column], row);
         Entry { prefix, chunk: chunk as u32, row: row as u32 }
     }
 
@@ -342,6 +347,16 @@ pub(super) fn float(d: &Data, i: usize) -> f64 {
     }
 }
 
+/// A number that is not larger than that of any row which comes later by this key.
+#[inline]
+fn place(k: &SortKey, v: &Vector, i: usize) -> u64 {
+    if is_null(v, i) {
+        return if k.nulls_first { 0 } else { u64::MAX };
+    }
+    let p = prefix(&v.data, i);
+    if k.descending { !p } else { p }
+}
+
 /// A number that is not larger than that of any larger value of the column.
 fn prefix(d: &Data, i: usize) -> u64 {
     let unsigned = |k: i64| k as u64 ^ 1 << 63;
@@ -386,6 +401,11 @@ pub(super) fn take<'a>(chunks: &[Chunk<'a>], c: usize, ty: DataType, rows: &[Ent
             };
             Data::Bool(k::pack(rows.len(), bit).into())
         }
+        DataType::Utf8 if chunks.iter().any(|k| matches!(k.cols[c].data, Data::Flat(..))) => {
+            let mut texts = Flat::default();
+            data.for_each(|(d, i)| texts.push(d.text(i)));
+            texts.into()
+        }
         DataType::Utf8 => Data::Str(data.map(|(d, i)| d.shared(i)).collect()),
     };
     let nulls = chunks.iter().any(|k| k.cols[c].valid.is_some());
@@ -396,14 +416,84 @@ pub(super) fn take<'a>(chunks: &[Chunk<'a>], c: usize, ty: DataType, rows: &[Ent
     Vector { data, valid: nulls.then(|| k::pack(rows.len(), valid).into()) }
 }
 
+/// What is known about the first rows while a table is still being read for them.
+pub(super) struct Top {
+    /// The column of the table that is the first key.
+    pub(super) column: usize,
+    key: SortKey,
+    /// Rows with a larger `place` are none of them, as some worker has enough others.
+    bound: Arc<AtomicU64>,
+    /// Morsels with the smallest `place` that a row in them can have. The most promising come first.
+    order: Vec<(u64, u32)>,
+}
+
+impl Top {
+    /// For the rows that `p` yields. `None` if dropping rows of the table early could hide an error or does not help.
+    fn new(p: &Pipeline, key: &SortKey, bound: Arc<AtomicU64>, batch: usize) -> Option<Top> {
+        let Source::Table { cols, rows, .. } = &p.source else { return None };
+        let mut column = key.column;
+        for op in p.ops.iter().rev() {
+            match op {
+                Op::Filter(e) if infallible(e) => {}
+                Op::Project(exprs) if exprs.iter().flatten().all(|e| infallible(e)) => {
+                    let Some(Expr::Column(c)) = exprs[column] else { return None };
+                    column = *c;
+                }
+                _ => return None,
+            }
+        }
+        let c = cols[column]?;
+        let size = batch * MORSEL_BATCHES;
+        let best = |start: usize| {
+            if key.nulls_first && c.column.may_have_nulls() {
+                return 0;
+            }
+            let (mut best, mut parts, mut unknown) = (u64::MAX, 0, false);
+            c.zones(start, size.min(rows - start), |zones, covered| {
+                let mut add = |lo: Data, hi: Data| best = best.min(if key.descending { !prefix(&hi, 0) } else { prefix(&lo, 0) });
+                parts += 1;
+                match zones {
+                    Zones::Int64(z) => z[covered].iter().flatten().for_each(|(a, b)| add(Data::ConstI64(*a), Data::ConstI64(*b))),
+                    Zones::Float64(z) => z[covered].iter().flatten().for_each(|(a, b)| add(Data::ConstF64(*a), Data::ConstF64(*b))),
+                    Zones::None => unknown = true,
+                }
+            });
+            if parts == 0 || unknown { 0 } else { best }
+        };
+        let mut order: Vec<_> = (0..*rows).step_by(size).enumerate().map(|(i, start)| (best(start), i as u32)).collect();
+        order.sort_unstable();
+        Some(Top { column, key: *key, bound, order })
+    }
+
+    /// The morsel to read as the `at`th one, if it can have any of the rows.
+    pub(super) fn morsel(&self, at: usize) -> Option<usize> {
+        let (best, i) = self.order[at];
+        (best <= self.bound.load(Ordering::Relaxed)).then_some(i as usize)
+    }
+
+    /// Keep only live rows that can be among the first. Says whether there are any.
+    pub(super) fn keep(&self, b: &mut Batch, simd: SimdLevel) -> bool {
+        let bound = self.bound.load(Ordering::Relaxed);
+        if bound == u64::MAX {
+            return true;
+        }
+        let v = b.cols[self.column].settle(b.len, Some(&b.sel), simd);
+        b.sel = k::pack(b.len, |i| get_bit(&b.sel, i) && place(&self.key, &v, i) <= bound).into();
+        b.sel.iter().any(|w| *w != 0)
+    }
+}
+
 /// Keeps the first `keep` rows in sort order, in bounded memory.
-struct TopRows<'a> {
+struct TopRows<'a, 's> {
     keys: &'a [SortKey],
+    /// At least one.
     keep: usize,
     simd: SimdLevel,
     rows: Vec<Vec<Value>>,
-    /// Once set, the last of the first `keep` rows is a bound for new ones.
-    full: bool,
+    /// See `Top`.
+    bound: &'s AtomicU64,
+    /// The `place` of the last of the first `keep` rows, once there are so many.
+    last: Option<u64>,
     /// The memory of `rows`, and how much of it is counted already.
     bytes: usize,
     held: Held<'a>,
@@ -413,46 +503,83 @@ fn bytes_of(row: &[Value]) -> usize {
     row_bytes(row.len()) + row.iter().map(heap).sum::<usize>()
 }
 
-impl TopRows<'_> {
-    fn trim(&mut self) {
-        sort_rows(&mut self.rows, self.keys);
-        self.rows.truncate(self.keep);
-        self.full = self.rows.len() == self.keep;
-        self.bytes = self.rows.iter().map(|r| bytes_of(r)).sum();
-    }
-
-    /// Cheap pre-check on the first key: is row `i` certainly not in the top?
-    fn loses(&self, first: Option<&Vector>, i: usize) -> bool {
-        let (true, Some(k), Some(v)) = (self.full, self.keys.first(), first) else { return false };
-        let Some(bound) = self.keep.checked_sub(1).map(|n| &self.rows[n][k.column]) else {
-            return true;
-        };
-        if v.valid.as_ref().is_some_and(|v| !get_bit(v, i)) {
-            return false;
-        }
-        let o = match (&v.data, bound) {
-            (Data::I64(d), Value::Int64(x)) => d[i].cmp(x),
-            (Data::F64(d), Value::Float64(x)) => cmp_f64(d[i], *x),
-            _ => return false,
-        };
-        if k.descending { o.is_lt() } else { o.is_gt() }
+/// Compare a cell that is not NULL with a value that is not NULL, like `semantic_cmp`.
+fn compare_cell(v: &Vector, i: usize, x: &Value) -> std::cmp::Ordering {
+    match (&v.data, x) {
+        (Data::I64(d), Value::Int64(x)) => d[i].cmp(x),
+        (Data::NarrowI64(n, start), Value::Int64(x)) => n.get(start + i).cmp(x),
+        (Data::F64(d), Value::Float64(x)) => cmp_f64(d[i], *x),
+        (Data::NarrowF64(d, start), Value::Float64(x)) => cmp_f64(d.get(start + i), *x),
+        (Data::Str(_) | Data::Texts(..) | Data::Flat(..) | Data::Dict(..), Value::Utf8(x)) => v.data.text(i).as_bytes().cmp(x.as_bytes()),
+        _ => v.value(i).semantic_cmp(x),
     }
 }
 
-impl<'a> Partial<'a> for TopRows<'a> {
+impl TopRows<'_, '_> {
+    fn trim(&mut self) {
+        sort_rows(&mut self.rows, self.keys);
+        self.rows.truncate(self.keep);
+        self.bytes = self.rows.iter().map(|r| bytes_of(r)).sum();
+        if let (Some(k), Some(row)) = (self.keys.first(), self.rows.get(self.keep - 1)) {
+            let place = match &row[k.column] {
+                Value::Null => if k.nulls_first { 0 } else { u64::MAX },
+                x => {
+                    let p = match x {
+                        Value::Int64(x) => prefix(&Data::ConstI64(*x), 0),
+                        Value::Float64(x) => prefix(&Data::ConstF64(*x), 0),
+                        Value::Utf8(x) => prefix(&Data::ConstStr(x), 0),
+                        Value::Bool(x) => u64::from(*x),
+                        Value::Null => unreachable!("handled above"),
+                    };
+                    if k.descending { !p } else { p }
+                }
+            };
+            self.last = Some(place);
+            self.bound.fetch_min(place, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a row whose first key looks like that of the last row kept comes later by the keys.
+    fn loses(&self, b: &Batch, i: usize) -> bool {
+        let last = &self.rows[self.keep - 1];
+        for k in self.keys {
+            let (v, x) = (&b.cols[k.column], &last[k.column]);
+            let o = match (is_null(v, i), x.is_null()) {
+                (true, true) => Equal,
+                (true, false) => if k.nulls_first { Less } else { Greater },
+                (false, true) => if k.nulls_first { Greater } else { Less },
+                _ if k.descending => compare_cell(v, i, x).reverse(),
+                _ => compare_cell(v, i, x),
+            };
+            if o.is_ne() {
+                return o.is_gt();
+            }
+        }
+        // The other columns decide.
+        false
+    }
+}
+
+impl<'a> Partial<'a> for TopRows<'a, '_> {
     fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
         let first = self.keys.first().map(|k| {
             let v = &b.cols[k.column];
-            if v.is_narrow() { Cow::Owned(v.settle(b.len, Some(&b.sel), self.simd)) } else { Cow::Borrowed(v) }
+            (k, if v.is_narrow() { Cow::Owned(v.settle(b.len, Some(&b.sel), self.simd)) } else { Cow::Borrowed(v) })
         });
+        let mut bound = self.bound.load(Ordering::Relaxed);
         k::for_each_set(&b.sel, |i| {
-            if !self.loses(first.as_deref(), i) {
-                let row: Vec<_> = b.cols.iter().map(|c| c.value(i)).collect();
-                self.bytes += bytes_of(&row);
-                self.rows.push(row);
-                if self.rows.len() >= 2 * self.keep + 256 {
-                    self.trim();
+            if let Some((k, v)) = &first {
+                let p = place(k, v, i);
+                if p > bound || self.last == Some(p) && self.loses(b, i) {
+                    return;
                 }
+            }
+            let row: Vec<_> = b.cols.iter().map(|c| c.value(i)).collect();
+            self.bytes += bytes_of(&row);
+            self.rows.push(row);
+            if self.rows.len() >= 2 * self.keep + 256 {
+                self.trim();
+                bound = self.bound.load(Ordering::Relaxed);
             }
         });
         self.held.set(self.bytes)

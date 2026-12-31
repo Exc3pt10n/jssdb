@@ -1,14 +1,13 @@
 //! The narrow way to the database: SQL text in, rows out. Everything else of the platform goes
 //! through here, so that another database could take its place.
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, collect, execute_with, share};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, collect, execute_with};
 use jssdb_jqir::{AggFunc, Aggregate, Expr, JoinKind, Node, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
-use jssdb_optimizer::{Statistics, repeated, rewrite};
+use jssdb_optimizer::Planner;
 use jssdb_sql::{Content, SqlError, Statement};
 use jssdb_storage::{Database, Room, Table};
 use jssdb_types::{Cancel, DataType, Error, Field};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{PoisonError, RwLock};
 
 /// A name in SQL. Names of models contain nothing that needs escaping.
 pub fn ident(name: &str) -> String {
@@ -25,86 +24,7 @@ fn limits(db: &Database) -> Limits {
     Limits { max_bytes: usual.max_bytes.min((db.room() / 2).max(64 << 20)) }
 }
 
-/// Smaller tables are joined in less time than it takes to find a better way.
-const MIN_ROWS: usize = 20_000;
-
-/// What is known about tables, by name. It only decides how fast a query is, so it may be out of
-/// date or belong to a table of the same name in another project.
-static STATISTICS: RwLock<Option<Statistics>> = RwLock::new(None);
-
-/// A faster plan with the same result, if the query joins large tables, and parts that occur in it
-/// more than once. Other queries gain nothing.
-fn improve(plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> jssdb_types::Result<Option<(ValidatedPlan, Vec<Node>)>> {
-    let mut large = false;
-    plan.root().each_scan(&mut |table, _| large |= db.table(table).is_some_and(|t| t.rows() >= MIN_ROWS));
-    if !large || !plan.plan().recursions.is_empty() || !joins(plan.root()) {
-        return Ok(None);
-    }
-    // Nothing is known about columns that are not loaded.
-    if !db.load_within(plan.root(), cancel)?.is_empty() {
-        return Ok(None);
-    }
-    let outdated = |s: &Option<Statistics>| {
-        let mut out = Vec::new();
-        plan.root().each_scan(&mut |name, columns| {
-            let Some(t) = db.table(name) else { return };
-            let fits = s.as_ref().and_then(|s| s.table(name)).is_some_and(|s| {
-                s.schema_fingerprint == t.schema().fingerprint()
-                    && s.rows.abs_diff(t.rows()) <= s.rows / 10
-                    && columns.iter().all(|c| s.columns.get(*c).is_some_and(|c| c.known))
-            });
-            if !fits {
-                out.push(name.to_string());
-            }
-        });
-        out
-    };
-    let mut known = STATISTICS.read().unwrap_or_else(PoisonError::into_inner);
-    let missing = outdated(&known);
-    if !missing.is_empty() {
-        drop(known);
-        let mut all = STATISTICS.write().unwrap_or_else(PoisonError::into_inner);
-        let s = all.get_or_insert_default();
-        for name in missing {
-            if let Some(t) = db.table(&name) {
-                s.collect(&name, t);
-            }
-        }
-        drop(all);
-        known = STATISTICS.read().unwrap_or_else(PoisonError::into_inner);
-    }
-    Ok(known.as_ref().map(|s| {
-        let better = rewrite(plan, db, s);
-        let parts = repeated(&better, db, s);
-        (better, parts)
-    }))
-}
-
-fn joins(n: &Node) -> bool {
-    match n {
-        Node::Join { .. } => true,
-        Node::Scan { .. } => false,
-        Node::Union { inputs } => inputs.iter().any(joins),
-        Node::Filter { input, .. }
-        | Node::Project { input, .. }
-        | Node::Aggregate { input, .. }
-        | Node::Window { input, .. }
-        | Node::Sort { input, .. }
-        | Node::Limit { input, .. } => joins(input),
-    }
-}
-
-fn run_shared(plan: &ValidatedPlan, parts: &[Node], db: &Database, cancel: &Cancel) -> jssdb_types::Result<QueryResult> {
-    let backend = Backend::Vectorized(VectorOptions::default());
-    match share(plan, parts, db, backend, limits(db), cancel)? {
-        Some(p) => match execute_with(&p.plan, &p.db, backend, p.limits, cancel) {
-            // Without what is kept there is more room.
-            Err(Error::ResourceLimit(_)) => execute_plan(plan, db, cancel),
-            done => done,
-        },
-        None => execute_plan(plan, db, cancel),
-    }
-}
+static PLANNER: Planner = Planner::new();
 
 fn message(e: &Error) -> String {
     match e {
@@ -122,13 +42,8 @@ pub fn query(sql: &str, db: &Database) -> Result<QueryResult, String> {
 pub fn query_within(sql: &str, db: &Database, cancel: &Cancel) -> Result<QueryResult, String> {
     let q = jssdb_sql::compile(sql, db).map_err(|e| e.to_string())?;
     let plan = validate(q.plan.clone(), db).map_err(|e| e.to_string())?;
-    let better = improve(&plan, db, cancel).map_err(|e| e.to_string())?;
-    let mut r = match better.map(|(p, parts)| run_shared(&p, &parts, db, cancel)) {
-        // The plan may take more memory than the one that was asked for.
-        None | Some(Err(Error::ResourceLimit(_))) => execute_plan(&plan, db, cancel),
-        Some(r) => r,
-    }
-    .map_err(|e| message(&e))?;
+    let backend = Backend::Vectorized(VectorOptions::default());
+    let mut r = PLANNER.execute(&plan, db, backend, limits(db), cancel).map_err(|e| message(&e))?;
     q.strip_hidden(&mut r.schema, &mut r.rows);
     Ok(r)
 }
@@ -402,11 +317,11 @@ mod improved {
             SELECT a.product, a.total, b.total AS other FROM m AS a LEFT JOIN m AS b ON b.product = a.product AND b.country = 2 \
             WHERE a.country = 1 ORDER BY a.product, a.total";
         let plan = validate(jssdb_sql::compile(sql, &db).unwrap().plan, &db).unwrap();
-        let (better, parts) = improve(&plan, &db, &Cancel::new()).unwrap().unwrap();
+        let (better, parts) = PLANNER.improve(&plan, &db, &Cancel::new()).unwrap();
         assert_eq!(parts.len(), 1);
         let want = execute_plan(&plan, &db, &Cancel::new()).unwrap().rows;
         assert!(want.len() > 40);
-        assert_eq!(run_shared(&better, &parts, &db, &Cancel::new()).unwrap().rows, want);
+        assert_eq!(execute_plan(&better, &db, &Cancel::new()).unwrap().rows, want);
         assert_eq!(query(sql, &db).unwrap().rows, want);
     }
 
@@ -426,7 +341,7 @@ mod improved {
             let db = sales(shift);
             for f in filters {
                 let plan = validate(jssdb_sql::compile(&star(f), &db).unwrap().plan, &db).unwrap();
-                let (better, _) = improve(&plan, &db, &Cancel::new()).unwrap().unwrap();
+                let (better, _) = PLANNER.improve(&plan, &db, &Cancel::new()).unwrap();
                 assert_eq!(better.output_schema(), plan.output_schema());
                 let run = |p| execute_plan(p, &db, &Cancel::new()).unwrap().rows;
                 assert_eq!(run(&better), run(&plan), "{f}");

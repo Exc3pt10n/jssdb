@@ -10,6 +10,7 @@ mod environment;
 mod estimate;
 mod expr;
 mod learner;
+mod planner;
 mod reduce;
 mod reorder;
 mod rewrite;
@@ -25,6 +26,7 @@ pub use cost::{
 };
 pub use estimate::{ColumnUse, Estimate, estimate, q_error, unpruned_features};
 pub use learner::{Candidate, ChangeReason, Choice, Decision, Learner, LearnerConfig, Loaded, Outcome, PolicyChange};
+pub use planner::Planner;
 pub use rewrite::{rewrite, rewrite_eagerly};
 pub use shared::{repeated, repeated_eagerly};
 pub use stats::{CollectionCost, ColumnStatistics, Statistics, TableStatistics};

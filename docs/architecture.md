@@ -21,7 +21,7 @@ JQIR text/binary -> validate -> ValidatedPlan -> engine: rewrite, estimate, choo
 | `jssdb-parquet` | Loading Parquet files |
 | `jssdb-persist` | Table files, manifest, write-ahead log, recovery |
 | `jssdb-sql` | SQL to JQIR |
-| `jssdb-optimizer` | Rewrites, estimates, cost model, telemetry, learning, layout advice |
+| `jssdb-optimizer` | Rewrites plans and runs them on a given backend; estimates, cost model, telemetry, learning, layout advice |
 | `jssdb-execution` | Reference and vectorized backends, SIMD kernels |
 | `jssdb-jit` | Fused machine code through Cranelift, kernel cache |
 | `jssdb-gpu` | Vulkan compute through `wgpu`, cache of columns on the device |

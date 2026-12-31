@@ -6,7 +6,7 @@ mod learned;
 use jssdb_engine::{Engine, EngineOptions, calibration_run};
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
-use jssdb_optimizer::BackendKind;
+use jssdb_optimizer::{BackendKind, Planner};
 use jssdb_parquet::{ReadAs, is_parquet, read_parquet_in};
 use jssdb_persist::{Store, Survey, TableReport, TableState, count};
 use jssdb_sql::{Content, Change, Define, Defined, Insert, Load, Loaded, Statement};
@@ -536,18 +536,25 @@ fn change_runner(o: &Options) -> AnyResult<impl Fn(&ValidatedPlan, &Database) ->
         b => return Err(format!("statements that change something do not run on backend '{b}'").into()),
     };
     let cancel = o.cancel();
+    let planner = Planner::new();
     Ok(move |plan: &ValidatedPlan, db: &Database| {
-        let r = match (execute_with(plan, db, backend, o.limits(), &cancel), backend) {
-            // Too many rows to have them all at once.
-            (Err(jssdb_types::Error::ResourceLimit(_)), Backend::Vectorized(v)) if !o.check => {
-                return Ok(Content::Columns(jssdb_execution::collect(plan, db, v, o.limits(), db.loading_room(), &cancel)?));
-            }
-            (r, _) => r?,
+        let Backend::Vectorized(v) = backend else {
+            return Ok(execute_with(plan, db, backend, o.limits(), &cancel)?.rows.into());
         };
-        if o.check && !r.same_as(&execute_with(plan, db, Backend::Reference, o.limits(), &cancel)?) {
-            return Err("result differs from the reference backend, so nothing was changed".into());
+        if o.check {
+            let r = planner.execute(plan, db, backend, o.limits(), &cancel)?;
+            if !r.same_as(&execute_with(plan, db, Backend::Reference, o.limits(), &cancel)?) {
+                return Err("result differs from the reference backend, so nothing was changed".into());
+            }
+            return Ok(r.rows.into());
         }
-        Ok(r.rows.into())
+        Ok(planner.run(plan, db, backend, o.limits(), &cancel, |p, db, limits| match execute_with(p, db, backend, limits, &cancel) {
+            // Too many rows to have them all at once.
+            Err(jssdb_types::Error::ResourceLimit(_)) => {
+                jssdb_execution::collect(p, db, v, limits, db.loading_room(), &cancel).map(Content::Columns)
+            }
+            r => r.map(|r| r.rows.into()),
+        })?)
     })
 }
 
@@ -699,7 +706,8 @@ fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
     let v = o.threads.map_or(VectorOptions::default(), |t| VectorOptions::default().with_threads(t));
     let limits = o.limits();
     let vectorized: fn(VectorOptions, Limits) -> jssdb_server::Runner = |v, limits| {
-        Box::new(move |p, db, running, cancel| execute_with(p, db, Backend::Vectorized(v.split(running)), limits, cancel))
+        let planner = Planner::new();
+        Box::new(move |p, db, running, cancel| planner.execute(p, db, Backend::Vectorized(v.split(running)), limits, cancel))
     };
     let run: jssdb_server::Runner = match o.backend.as_deref().unwrap_or("vectorized") {
         "auto" => {
@@ -760,7 +768,11 @@ fn show(r: &QueryResult) {
 
 fn timed(p: &ValidatedPlan, db: &Database, b: Backend, o: &Options) -> AnyResult<QueryResult> {
     let t = Instant::now();
-    let r = execute_with(p, db, b, o.limits(), &o.cancel())?;
+    let r = match b {
+        // What the others are compared with.
+        Backend::Reference => execute_with(p, db, b, o.limits(), &o.cancel())?,
+        b => Planner::new().execute(p, db, b, o.limits(), &o.cancel())?,
+    };
     if o.time {
         eprintln!("{:.3} ms, {} rows", t.elapsed().as_secs_f64() * 1e3, r.rows.len());
     }

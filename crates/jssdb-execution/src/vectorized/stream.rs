@@ -30,6 +30,17 @@ impl Input<'_> {
     }
 }
 
+impl<'a> Input<'a> {
+    /// Give `f` the bounds of the values of each zone with some of these rows, or nothing if they are not known.
+    pub(super) fn zones(&self, start: usize, len: usize, mut f: impl FnMut(&Zones, Range<usize>)) {
+        if !self.streamed {
+            f(self.column.zones(), start / ZONE_ROWS..(start + len).div_ceil(ZONE_ROWS));
+        } else if let Ok(zones) = self.column.stored_zones(start..start + len) {
+            zones.into_iter().for_each(|(z, covered)| f(z, covered));
+        }
+    }
+}
+
 /// The bounds of a streamed integer column, as in `Exec::span`.
 pub(super) fn span(c: &Column) -> Option<(i64, i64)> {
     if c.data_type() != DataType::Int64 {
@@ -84,8 +95,10 @@ impl Window {
             ColumnData::Int64(d) => Data::I64(d[rows].to_vec().into()),
             ColumnData::Float64(d) => Data::F64(d[rows].to_vec().into()),
             ColumnData::Utf8 { offsets, bytes } => {
-                let text = |w: &[usize]| Cow::Owned(bytes[w[0]..w[1]].to_string());
-                Data::Str(offsets[start..=start + len].windows(2).map(text).collect())
+                let mut texts = Flat { offsets: Vec::with_capacity(len + 1), ..Flat::default() };
+                texts.offsets.push(0);
+                texts.extend(&offsets[start..=start + len], bytes);
+                texts.into()
             }
             ColumnData::Dictionary { codes, .. } => {
                 Data::Dict(codes[rows].to_vec().into(), c.stored_dictionary()?.expect("the piece has its codes"))
