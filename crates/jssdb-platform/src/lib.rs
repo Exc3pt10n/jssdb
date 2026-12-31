@@ -9,6 +9,7 @@ mod allowed;
 mod assistant;
 mod backup;
 mod build;
+mod calendar;
 mod check;
 mod command;
 mod connect;
