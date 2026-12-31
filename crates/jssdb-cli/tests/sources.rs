@@ -297,6 +297,10 @@ fn new_rows_come_every_few_seconds() {
     // One line for everything before the failure, and one for everything after it.
     let runs = runs();
     assert_eq!(runs.iter().filter(|r| r.starts_with("Neue Zeilen|in Ordnung|2")).count(), 1, "{runs:?}");
+    // The same goes for what they did, added up.
+    assert_eq!(p.query("SELECT neu, ergebnis FROM plattform_schritte WHERE tabelle = 'buchung_roh' ORDER BY beginn"), ["1|in Ordnung", "2|in Ordnung", "0|Fehler"]);
+    let all = p.ok(&["laeufe", "PROJEKT", "buchung_roh"]);
+    assert!(all.contains("buchung_roh aus Quelle 'fibu': 3 Zeilen, zuletzt geändert") && all.contains("zeit bis 2027-01-05 13:00:00") && !all.contains("Fehler seit"), "{all}");
     assert!(p.load().contains("klein_roh: 2 Zeilen"));
 }
 
