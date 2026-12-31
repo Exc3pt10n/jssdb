@@ -20,6 +20,8 @@ jssdb app starten    verkauf                reports and planning in the browser,
 
 `vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. It never overwrites a file. Run it again with another file and the same project to add tables; `Merkmale` with the same name and type are shared.
 
+It also looks for columns that mean the same under another name, such as `Kunde` in the orders and `Kunden-Nr` in the file of the customers, by comparing the values with those in the files of the project. If at least three values and nine tenths of the smaller set are equal and the names are similar, the column gets the name of the `Merkmal`, and `vorschlag` says so. If only the values or only the names speak for it, or two columns match the same `Merkmal`, it asks and says what to change. Not compared are `Kennzahlen`, dates, tables from databases (there only similar names lead to a question) and files with more than 100 MB altogether.
+
 An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1.
 
 `vorschlag` also writes a guide for assistants to `.agents/skills/jssdb-modell/SKILL.md`: the steps, the format with examples, and what to ask before doing. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds it by itself and asks once whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces it with the one of the new version. Rules of your own belong into another file, such as `AGENTS.md`.

@@ -10,7 +10,7 @@ Ein Projekt ist ein Ordner mit Textdateien. JSSDB prüft sie, lädt damit Daten 
 ## So gehst du vor
 
 1. Lies zuerst die Dateien, die es schon gibt. Verwende vorhandene Merkmale wieder.
-2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Das legt ein passendes Modell an und überschreibt nichts. Stell dem Nutzer die Fragen, die der Befehl ausgibt, und rate die Antworten nicht.
+2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Das legt ein passendes Modell an und überschreibt nichts. Stell dem Nutzer die Fragen, die der Befehl ausgibt, und rate die Antworten nicht. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
 3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Die Meldungen nennen Datei und Zeile. Behebe alle.
 4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde. Zeig dem Nutzer das Ergebnis.
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.

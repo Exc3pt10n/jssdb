@@ -143,6 +143,35 @@ fn numbers_that_name_something_are_not_summed() {
 }
 
 #[test]
+fn columns_that_mean_the_same_get_one_name() {
+    let f = Folder::new("same");
+    f.write("Auftraege.csv", "Auftrag;Kunde;Datum;Umsatz\n1;K10;01.02.2026;5,00\n2;K11;01.02.2026;6,00\n3;K12;02.02.2026;7,00\n4;K10;03.02.2026;8,00\n");
+    f.ok(&["vorschlag", "@p", "@Auftraege.csv"]);
+    let customers = "Kunden-Nr;Ort\nK10;Bonn\nK11;Kiel\nK12;Ulm\nK13;Bonn\n";
+    f.write("Kunden.csv", customers);
+    let out = f.ok(&["vorschlag", "@p", "@Kunden.csv"]);
+    assert!(out.contains("halte ich für das Merkmal 'kunde'") && out.contains("3 Werte kommen in beiden vor (hier gibt es 4 verschiedene, dort 3)"), "{out}");
+    assert!(out.contains("ergänze merkmale/kunde.yaml um: stammdaten: kunden"), "{out}");
+    assert!(f.read("p/umrechnungen/kunden.sql").contains("\"kunden_nr\" AS \"kunde\"") && !f.0.join("p/merkmale/kunden_nr.yaml").exists());
+
+    // Only the values say so: that is a question, and its answer works as described.
+    f.write("Mahnungen.csv", "Debitor;Stufe\nK10;hoch\nK11;hoch\nK13;tief\n");
+    let out = f.ok(&["vorschlag", "@p", "@Mahnungen.csv"]);
+    assert!(out.contains("Ist die Spalte \"Debitor\" dasselbe wie das Merkmal 'kunde'?") && out.contains("\"debitor\" AS \"kunde\""), "{out}");
+    f.change("p/umrechnungen/mahnungen.sql", "\"debitor\"", "\"debitor\" AS \"kunde\"");
+    f.change("p/tabellen/mahnungen.yaml", "debitor", "kunde");
+    fs::remove_file(f.0.join("p/merkmale/debitor.yaml")).unwrap();
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT COUNT(*) FROM mahnungen m JOIN kunden k ON m.kunde = k.kunde"), ["3"]);
+
+    // Two columns for one Merkmal play different roles.
+    f.write("Transporte.csv", "Transport;Kunden-ID;Kunden-Nummer\nT1;K10;K11\nT2;K11;K12\nT3;K12;K10\n");
+    let out = f.ok(&["vorschlag", "@p", "@Transporte.csv"]);
+    assert_eq!(out.matches("dasselbe wie das Merkmal 'kunde'").count(), 2, "{out}");
+    assert!(f.0.join("p/merkmale/kunden_id.yaml").exists());
+}
+
+#[test]
 fn a_report_shows_only_what_has_values() {
     let f = Folder::new("sparse");
     f.write("erloese.csv", "kunde,monat,umsatz\nA,202601,5\n");
