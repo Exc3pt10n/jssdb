@@ -1,6 +1,7 @@
 //! What a project contains, and reading it from its files.
 
 use crate::allowed::{Domain, Span};
+use crate::calendar::{Derived, Part};
 use crate::yaml::{self, Node, Value};
 use jssdb_types::{DataType, Meaning};
 use std::collections::BTreeMap;
@@ -84,6 +85,8 @@ pub struct Trait {
     pub text: Option<(String, usize)>,
     /// The values it may have. `None` allows all.
     pub allowed: Option<Domain>,
+    /// `zeit`: it follows from another one.
+    pub derived: Option<Derived>,
     pub line: usize,
 }
 
@@ -258,7 +261,25 @@ pub struct Tile {
 pub struct Overview {
     pub title: String,
     pub tiles: Vec<Tile>,
+    /// `Merkmale` by which readers filter all tiles at once.
+    pub filters: Vec<(String, usize)>,
     pub line: usize,
+}
+
+/// Rows in the order of a `Kennzahl`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sort {
+    /// As in the heading of a column, so also `menge plan`.
+    pub by: String,
+    pub descending: bool,
+    /// How many values of the first `Merkmal` are shown. The others become one row.
+    pub most: Option<usize>,
+    pub line: usize,
+}
+
+impl Sort {
+    /// More would not be a selection.
+    pub const MAX: usize = 1000;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -279,6 +300,7 @@ pub struct Report {
     pub measures: Vec<(String, usize)>,
     /// Sums for each value of the outer `Merkmale`, and one of everything.
     pub subtotals: bool,
+    pub sort: Option<Sort>,
     /// The day for which `Stammdaten` that change over time are looked up, or today.
     pub day: Option<i64>,
     /// Plannings with the versions whose values stand beside their `Kennzahl`.
@@ -696,6 +718,28 @@ impl Reader<'_> {
         (inner.one_of("art", &Chart::ALL), inner.list("kennzahlen"))
     }
 
+    /// `sortierung: umsatz` or `sortierung: {nach: umsatz, richtung: absteigend, hoechstens: 10}`.
+    fn sort(&mut self) -> Option<Sort> {
+        let node = self.get("sortierung")?;
+        let line = node.line;
+        let entries = match node.value {
+            Value::Map(m) => m,
+            value => vec![("nach".to_string(), Node { line, value })],
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["nach", "richtung", "hoechstens"]);
+        let by = inner.required("nach");
+        let descending = inner.one_of("richtung", &[("absteigend", true), ("aufsteigend", false)]).unwrap_or(true);
+        let most = inner.text("hoechstens").and_then(|(text, line)| {
+            let most = text.parse().ok().filter(|n| (1..=Sort::MAX).contains(n));
+            if most.is_none() {
+                inner.problem(line, format!("'hoechstens' muss eine ganze Zahl von 1 bis {} sein", Sort::MAX));
+            }
+            most
+        });
+        by.map(|(by, line)| Sort { by, descending, most, line })
+    }
+
     /// `kacheln: [absatz_bericht, {bericht: kosten, als: zahl, breite: ganz}]`.
     fn tiles(&mut self) -> Vec<Tile> {
         let node = self.get("kacheln");
@@ -902,6 +946,21 @@ impl Reader<'_> {
         None
     }
 
+    /// `zeit: {aus: monat, teil: jahr}`.
+    fn derived(&mut self) -> Option<Derived> {
+        let node = self.get("zeit")?;
+        let line = node.line;
+        let Value::Map(entries) = node.value else {
+            self.problem(line, "'zeit' muss so aussehen: {aus: monat, teil: jahr}");
+            return None;
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["aus", "teil"]);
+        let of = inner.required("aus");
+        let part = if inner.get("teil").is_some() { inner.one_of("teil", &Part::NAMES) } else { inner.required("teil").and(None) };
+        Some(Derived { of: of?, part: part? })
+    }
+
     /// `erlaubt: monate`, `stammdaten`, a list of values or `{von: ..., bis: ...}`.
     fn allowed(&mut self, ty: Type, master: bool) -> Option<Domain> {
         let node = self.get("erlaubt")?;
@@ -1005,8 +1064,9 @@ impl Project {
         let mut p = Project { root: root.into(), ..Project::default() };
         let mut problems = Vec::new();
         p.traits = each(root, TRAITS, &mut problems, |r| {
-            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt"]);
-            let ty = r.ty("typ")?;
+            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt", "zeit"]);
+            let time = r.get("zeit").map(|n| n.line);
+            let ty = if time.is_some() && r.get("typ").is_none() { Type::INTEGER } else { r.ty("typ")? };
             if ty == Type::FLOAT {
                 r.problem(r.line, "ein Merkmal kann keine Gleitkommazahl sein, weil sich solche Werte nicht sicher vergleichen lassen");
             }
@@ -1015,8 +1075,17 @@ impl Project {
             if let (None, Some((_, line))) = (&master, &text) {
                 r.problem(*line, "'text' nennt eine Spalte der Stammdaten, aber 'stammdaten' fehlt");
             }
-            let allowed = r.allowed(ty, master.is_some());
-            Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, line: r.line })
+            let (derived, mut allowed) = (r.derived(), r.allowed(ty, master.is_some()));
+            if let Some(line) = time {
+                if ty != Type::INTEGER {
+                    r.problem(line, "'zeit' ergibt ganze Zahlen und braucht 'typ: ganzzahl' oder keine Angabe");
+                }
+                if master.is_some() {
+                    r.problem(line, "'zeit' und 'stammdaten' gehen nicht zusammen");
+                }
+            }
+            allowed = allowed.or_else(|| derived.as_ref().map(|d| d.part.allowed()));
+            Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, derived, line: r.line })
         })?;
         for (name, t) in &mut p.traits {
             if t.label.is_empty() {
@@ -1047,7 +1116,7 @@ impl Project {
             }
         }
         p.reports = each(root, REPORTS, &mut problems, |r| {
-            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm"]);
+            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
@@ -1070,11 +1139,11 @@ impl Project {
             let (title, more, filters) = (r.title("bericht"), r.list("aufriss"), r.filters());
             let computed = r.computed();
             let (chart, drawn) = r.chart();
-            Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, plans, deviation, line: r.line })
+            Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, plans, deviation, line: r.line })
         })?;
         p.overviews = each(root, OVERVIEWS, &mut problems, |r| {
-            r.only(&["uebersicht", "titel", "kacheln"]);
-            Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), line: r.line })
+            r.only(&["uebersicht", "titel", "kacheln", "filter"]);
+            Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
             r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "zeigen", "planen", "titel", "freigabe"]);

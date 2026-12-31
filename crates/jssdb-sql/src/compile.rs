@@ -1682,6 +1682,10 @@ impl Compiler<'_> {
                 (Some(x), _) => x,
                 (None, Type::Int64) => rescale(pos, x, 0, to)?,
                 (None, Type::Decimal(from)) if from < to => rescale(pos, x, from, to)?,
+                (None, Type::Decimal(from)) => {
+                    self.copies(pos, &x, 3)?;
+                    rounded(pos, x, from - to, to)?
+                }
                 _ => return unsupported(pos, format!("this CAST from {from} to {}", Type::Decimal(to))),
             },
             (Some(Type::Utf8), Type::Date | Type::Timestamp) if matches!(x.expr, Expr::Literal(..)) => {
@@ -2033,6 +2037,17 @@ fn rescale(at: usize, b: Bound, from: u8, to: u8) -> Res<Bound> {
     }
     let x = Bound { ty: Some(Type::Int64), ..b };
     Ok(Bound { ty, ..arith(at, ArithOp::Mul, x, literal(Value::Int64(decimal::power(to - from))))? })
+}
+
+/// Integers without their last digits, as a decimal of scale `to`. A half is rounded away from zero.
+fn rounded(at: usize, b: Bound, digits: u8, to: u8) -> Res<Bound> {
+    let int = |v| literal(Value::Int64(v));
+    let (x, power) = (Bound { ty: Some(Type::Int64), ..b }, decimal::power(digits));
+    let whole = arith(at, ArithOp::Div, x.clone(), int(power))?;
+    // At most 18 digits are cut off, so twice the rest still fits.
+    let rest = arith(at, ArithOp::Sub, x, arith(at, ArithOp::Mul, whole.clone(), int(power))?)?;
+    let up = arith(at, ArithOp::Div, arith(at, ArithOp::Mul, rest, int(2))?, int(power))?;
+    Ok(Bound { ty: Some(Type::Decimal(to)), ..arith(at, ArithOp::Add, whole, up)? })
 }
 
 /// The integer and the scale of an operand that meets a decimal; `None` if it is an f64

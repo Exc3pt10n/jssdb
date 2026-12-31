@@ -3,13 +3,15 @@
 use crate::access::EVERYTHING;
 use crate::build::{ERRORS, STATE, journal_schema, table_schema};
 use crate::database::{check_insert, describe, ident, query};
+use crate::allowed::Domain;
+use crate::calendar::{Derived, Part};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
 use crate::model::{Computed, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
-use jssdb_types::Value;
+use jssdb_types::{Meaning, Value};
 use jssdb_types::time::format_date;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -34,7 +36,29 @@ impl Project {
         let mut c = self.stored_columns(view);
         let more: Vec<_> = self.master_data(&c).into_iter().flat_map(|m| m.attributes).collect();
         c.traits.extend(more);
+        let more: Vec<_> = self.derived(&c.traits).into_iter().map(|d| d.0.to_string()).filter(|d| !c.traits.contains(d)).collect();
+        c.traits.extend(more);
         c
+    }
+
+    /// The `Merkmale` that follow from the `known` ones, each behind the one that it follows from.
+    fn derived(&self, known: &[String]) -> Vec<(&str, &Derived)> {
+        let mut out: Vec<(&str, &Derived)> = Vec::new();
+        // Only a month has more that follows from it.
+        for months in [true, false] {
+            for (name, t) in &self.traits {
+                let Some(d) = t.derived.as_ref().filter(|d| (d.part == Part::Month) == months) else { continue };
+                if known.contains(&d.of.0) || out.iter().any(|o| o.0 == d.of.0) {
+                    out.push((name, d));
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a `Merkmal` holds days, not months like 202701.
+    fn is_day(&self, name: &str) -> bool {
+        self.traits.get(name).is_some_and(|t| matches!(t.ty.meaning, Meaning::Date | Meaning::Timestamp))
     }
 
     fn stored_columns(&self, view: &str) -> Columns {
@@ -61,6 +85,9 @@ impl Project {
         let (mut known, stored) = (Columns::default(), self.stored_columns(&plan.view.0).traits);
         known.traits = plan.traits.iter().map(|(t, _)| t.clone()).collect();
         let more: Vec<_> = self.master_data(&known).into_iter().flat_map(|m| m.attributes).filter(|a| !stored.contains(a)).collect();
+        known.traits.extend(more);
+        // These are computed the same way everywhere, so what the tables have does not matter.
+        let more: Vec<_> = self.derived(&known.traits).into_iter().map(|d| d.0.to_string()).filter(|d| !known.traits.contains(d)).collect();
         known.traits.extend(more);
         known.traits
     }
@@ -115,6 +142,8 @@ impl Project {
 pub struct Attributes {
     traits: Vec<jssdb_types::Field>,
     masters: Vec<Lookup>,
+    /// What follows from another `Merkmal`: both names, and the type of the other one.
+    derived: Vec<(String, Derived, Meaning)>,
 }
 
 /// Rows of one table by the value of its `Merkmal`, as `Field::show` writes it.
@@ -129,14 +158,18 @@ impl Attributes {
     pub fn read(p: &Project, traits: &[&str], day: i64, db: &Database) -> Result<Attributes, String> {
         let columns = Columns { traits: traits.iter().map(|t| t.to_string()).collect(), measures: Vec::new() };
         let mut masters = Vec::new();
+        let mut names = columns.traits.clone();
         for m in p.master_data(&columns) {
+            names.extend(m.attributes.iter().cloned());
             let mut r = query(&format!("SELECT * FROM {} AS stamm", master_sql(m.table, &m.of, m.since, &m.attributes, day)), db)?;
             let key = r.schema.fields.remove(0);
             let rows = r.rows.into_iter().map(|mut row| (key.show(&row.remove(0)), row)).collect();
             masters.push(Lookup { of: m.of, key, names: m.attributes, rows });
         }
+        let meaning = |n: &str| p.traits.get(n).map_or(Meaning::Plain, |t| t.ty.meaning);
+        let derived = p.derived(&names).into_iter().map(|(n, d)| (n.to_string(), d.clone(), meaning(&d.of.0))).collect();
         let field = |t: &&str| p.traits.get(*t).map(|m| m.ty.field(t, true)).ok_or(format!("das Merkmal '{t}' gibt es nicht"));
-        Ok(Attributes { traits: traits.iter().map(field).collect::<Result<_, _>>()?, masters })
+        Ok(Attributes { traits: traits.iter().map(field).collect::<Result<_, _>>()?, masters, derived })
     }
 
     /// All that is known about these values of the `Merkmale`, themselves included. Never NULL.
@@ -149,6 +182,11 @@ impl Attributes {
                 if *v != Value::Null {
                     known.insert(name, v.clone());
                 }
+            }
+        }
+        for (name, d, meaning) in &self.derived {
+            if let Some(v) = known.get(d.of.0.as_str()).and_then(|v| d.part.of(v, *meaning)) {
+                known.insert(name, v);
             }
         }
         known
@@ -259,6 +297,34 @@ impl Checker<'_> {
             return None;
         }
         Some(self.p.view_columns(name))
+    }
+
+    fn derived(&mut self, name: &str, t: &Trait) {
+        let Some(d) = &t.derived else { return };
+        let (p, file, (of, line)) = (self.p, format!("merkmale/{name}.yaml"), &d.of);
+        let Some(from) = p.traits.get(of) else {
+            let hint = hint(of, p.traits.keys().map(String::as_str));
+            return self.problem(&file, *line, format!("das Merkmal '{of}' gibt es nicht{hint}"));
+        };
+        let month = from.derived.as_ref().map_or(from.allowed == Some(Domain::Months), |f| f.part == Part::Month);
+        if d.part == Part::Month && !p.is_day(of) {
+            self.problem(&file, *line, format!("ein Monat folgt nur aus einem Datum oder Zeitpunkt, und das ist '{of}' nicht"));
+        } else if !p.is_day(of) && !month {
+            self.problem(&file, *line, format!("'{of}' muss ein Datum, ein Zeitpunkt oder ein Monat sein, also 'erlaubt: monate' haben"));
+        }
+    }
+
+    /// Two `Merkmale` of a planning that follow from the same one could contradict each other.
+    fn independent(&mut self, file: &str, plan: &Planning) {
+        let above = |n: &String| self.p.traits.get(n).and_then(|t| t.derived.as_ref()).map(|d| d.of.0.clone());
+        let root = |n: &String| above(n).map_or(n.clone(), |a| above(&a).unwrap_or(a));
+        let roots: Vec<_> = plan.traits.iter().map(|(t, _)| root(t)).collect();
+        for (i, (t, line)) in plan.traits.iter().enumerate() {
+            if let Some(j) = roots[..i].iter().position(|r| *r == roots[i]) {
+                let other = plan.traits[j].0.clone();
+                self.problem(file, *line, format!("'{t}' und '{other}' hängen über 'zeit' zusammen und können sich in einer Planung widersprechen. Nimm nur das genauere, Berichte kennen das andere trotzdem"));
+            }
+        }
     }
 
     fn master(&mut self, name: &str, t: &Trait) {
@@ -414,6 +480,7 @@ impl Checker<'_> {
         }
         for (name, t) in &p.traits {
             self.master(name, t);
+            self.derived(name, t);
         }
         for (name, v) in &p.views {
             let file = format!("sichten/{name}.yaml");
@@ -481,6 +548,9 @@ impl Checker<'_> {
             for (n, line) in r.drawn.iter().filter(|d| !r.measures.iter().any(|m| m.0 == d.0) && !r.computed.iter().any(|c| c.name == d.0)) {
                 self.problem(&file, *line, format!("'{n}' steht weder in 'kennzahlen' noch in 'berechnet' und kann nicht ins Diagramm"));
             }
+            if let (Some(sort), Err(m)) = (&r.sort, crate::report::sortable(p, r)) {
+                self.problem(&file, sort.line, m);
+            }
             for (i, (t, line)) in r.more.iter().enumerate() {
                 if r.rows.iter().chain(&r.column).chain(&r.more[..i]).any(|(n, _)| n == t) {
                     self.problem(&file, *line, format!("'{t}' steht schon im Bericht und gehört nicht noch einmal in 'aufriss'"));
@@ -523,6 +593,12 @@ impl Checker<'_> {
                     self.problem(&file, t.report.1, format!("den Bericht '{}' gibt es nicht{hint}", t.report.0));
                     continue;
                 };
+                // A tile that a filter does not reach would show other numbers than its neighbours.
+                for (f, line) in &o.filters {
+                    if !r.rows.iter().chain(&r.column).chain(&r.more).any(|(n, _)| p.base(n) == f) {
+                        self.problem(&file, *line, format!("nach '{f}' lässt sich der Bericht '{}' nicht filtern. Es muss dort in 'zeilen', 'spalten' oder 'aufriss' stehen", t.report.0));
+                    }
+                }
                 if t.show == Show::Total && let Some(m) = r.computed.iter().find_map(|c| running(p, &r.total(), c).err()) {
                     self.problem(&file, t.report.1, m);
                 }
@@ -541,6 +617,7 @@ impl Checker<'_> {
             }
             let Some(c) = self.view(&file, &plan.view) else { continue };
             plan.traits.iter().for_each(|t| self.known(&file, "das Merkmal", t, &c.traits));
+            self.independent(&file, plan);
             if let Some((h, line)) = &plan.hierarchy {
                 // The last one runs across, unless it is the only one.
                 let down = &plan.traits[..plan.traits.len().saturating_sub(1).max(1).min(plan.traits.len())];
@@ -670,6 +747,18 @@ fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], da
     let masters = p.master_data(stored);
     // Attributes of attributes need the tables in between, from the last to the first.
     let mut wanted: Vec<&str> = needed.to_vec();
+    let mut names = stored.traits.clone();
+    names.extend(masters.iter().flat_map(|m| m.attributes.iter().cloned()));
+    let mut derived = p.derived(&names);
+    derived.reverse();
+    derived.retain(|(name, d)| {
+        let used = wanted.contains(name);
+        if used {
+            wanted.push(&d.of.0);
+        }
+        used
+    });
+    derived.reverse();
     let mut used = Vec::new();
     for m in masters.iter().rev() {
         if m.attributes.iter().any(|a| wanted.contains(&a.as_str())) {
@@ -677,23 +766,35 @@ fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], da
             used.push(m);
         }
     }
-    if used.is_empty() {
+    if used.is_empty() && derived.is_empty() {
         return base;
     }
     let mut sql = format!("{base} AS basis");
-    // Which part of the join has a column.
+    // Where a column comes from, if not from the tables themselves.
     let mut places: HashMap<&str, String> = HashMap::new();
     for (i, m) in used.iter().rev().enumerate() {
         let (alias, of) = (format!("stamm{i}"), ident(&m.of));
-        let from = places.get(m.of.as_str()).map_or("basis", String::as_str);
+        let from = places.get(m.of.as_str()).cloned().unwrap_or_else(|| format!("basis.{of}"));
         let table = master_sql(m.table, &m.of, m.since, &m.attributes, day);
-        sql.push_str(&format!(" LEFT JOIN {table} AS {alias} ON {alias}.{of} = {from}.{of}"));
-        m.attributes.iter().for_each(|a| drop(places.insert(a, alias.clone())));
+        sql.push_str(&format!(" LEFT JOIN {table} AS {alias} ON {alias}.{of} = {from}"));
+        m.attributes.iter().for_each(|a| drop(places.insert(a, format!("{alias}.{}", ident(a)))));
+    }
+    for (name, d) in &derived {
+        let place = |n: &str| places.get(n).cloned().or_else(|| stored.traits.iter().any(|t| t == n).then(|| format!("basis.{}", ident(n))));
+        let Some(from) = place(&d.of.0) else { continue };
+        let part = d.part.sql(&from, p.is_day(&d.of.0));
+        // A table that lacks the month can still have the year.
+        let sql = place(name).map_or(part.clone(), |own| format!("CASE WHEN {from} IS NULL THEN {own} ELSE {part} END"));
+        places.insert(name, sql);
     }
     let has = |c: &&String| stored.traits.contains(c) || stored.measures.contains(c) || places.contains_key(c.as_str());
-    let column = |c: &String| format!("{}.{} AS {1}", places.get(c.as_str()).map_or("basis", String::as_str), ident(c));
+    let column = |c: &String| {
+        let name = ident(c);
+        format!("{} AS {name}", places.get(c.as_str()).cloned().unwrap_or_else(|| format!("basis.{name}")))
+    };
     let attributes = masters.iter().flat_map(|m| &m.attributes);
-    let list: Vec<_> = stored.traits.iter().chain(attributes).chain(&stored.measures).filter(has).map(column).collect();
+    let more: Vec<String> = derived.iter().map(|d| d.0.to_string()).filter(|d| !names.contains(d)).collect();
+    let list: Vec<_> = stored.traits.iter().chain(attributes).chain(&more).chain(&stored.measures).filter(has).map(column).collect();
     format!("(SELECT {} FROM {sql})", list.join(", "))
 }
 
