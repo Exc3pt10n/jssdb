@@ -113,8 +113,8 @@ fn free(name: &str, taken: impl Fn(&str) -> bool) -> String {
 
 /// Whether some part of a name says that a number only names something.
 fn names_something(name: &str) -> bool {
-    const PARTS: [&str; 17] = [
-        "nr", "no", "nummer", "number", "id", "code", "schluessel", "key", "plz", "zip", "jahr", "year", "monat", "month", "quartal",
+    const PARTS: [&str; 16] = [
+        "nr", "no", "nummer", "number", "id", "code", "schluessel", "key", "plz", "zip", "halbjahr", "monat", "month", "quartal",
         "quarter", "woche",
     ];
     // Only in the singular: "kunden" and "auftraege" are rather counted.
@@ -122,7 +122,16 @@ fn names_something(name: &str) -> bool {
         "konto", "kostenstelle", "kostenart", "auftrag", "beleg", "position", "pos", "filiale", "kunde", "artikel", "lieferant", "rechnung",
         "werk", "account", "order", "customer",
     ];
-    THINGS.contains(&name) || name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel", "jahr"].iter().any(|e| p.ends_with(e)))
+    ["jahr", "year"].contains(&name) || THINGS.contains(&name) || name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel"].iter().any(|e| p.ends_with(e)))
+}
+
+/// Whether a name speaks of a year, as `baujahr` does. `umsatz_lfd_jahr` does too, so only the values tell.
+fn names_year(name: &str) -> bool {
+    name.split('_').any(|p| p == "year" || p.ends_with("jahr") && p != "vorjahr")
+}
+
+fn are_years(values: &[&str]) -> bool {
+    values.iter().all(|v| v.trim().parse().is_ok_and(|y: i64| (1800..=2200).contains(&y)))
 }
 
 /// Whether whole numbers rather name something, as those of materials do: all have the same length,
@@ -137,9 +146,10 @@ fn looks_like_numbers_of_things(values: &[&str], distinct: usize, first: bool) -
 
 /// Whether a number says how a thing is, such as its size, and not what happened to it.
 fn describes(name: &str) -> bool {
-    const ENDS: [&str; 20] = [
-        "flaeche", "groesse", "zimmer", "raeume", "etage", "stockwerk", "laenge", "breite", "hoehe", "tiefe", "gewicht", "volumen", "kapazitaet",
-        "plaetze", "sitze", "leistung", "area", "size", "weight", "capacity",
+    // Not weight, volume and power: those are summed over deliveries too.
+    const ENDS: [&str; 15] = [
+        "flaeche", "groesse", "zimmer", "raeume", "etage", "stockwerk", "laenge", "breite", "hoehe", "kapazitaet",
+        "plaetze", "sitze", "area", "size", "capacity",
     ];
     name.split('_').any(|p| ENDS.iter().any(|e| p.ends_with(e)))
 }
@@ -859,7 +869,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     // If the first numbers of a file, such as order and position, are unique, they are the whole
     // key. With the product in it as well, a corrected line would count beside the wrong one.
     if found.key.is_empty() && unique(&key) {
-        let numbers = key.iter().take_while(|t| names_something(&t.raw)).count();
+        let numbers = key.iter().take_while(|t| names_something(&t.raw) || names_year(&t.raw)).count();
         if let Some(n) = (1..=numbers.min(key.len())).find(|n| unique(&key[..*n])) {
             attributes.extend(key.drain(n..));
         }
@@ -1354,7 +1364,7 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
 
         let plain = ty == Type::INTEGER;
         let known = p.traits.get(&wanted).is_some_and(|t| t.ty == ty);
-        let sure = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || month || plain && names_something(&raw);
+        let sure = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || month || plain && (names_something(&raw) || names_year(&raw) && are_years(&values));
         let is_trait = sure || plain && looks_like_numbers_of_things(&values, distinct, i == 0);
         if is_trait && !sure {
             questions.push(format!("In \"{}\" stehen lauter Zahlen mit gleich vielen Ziffern. Ich halte sie für Nummern, nicht für Mengen. Stimmt das?", heading.trim()));

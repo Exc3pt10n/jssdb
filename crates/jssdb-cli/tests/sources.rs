@@ -187,7 +187,10 @@ fn a_table_becomes_a_model_and_stays_a_copy() {
     p.ok(&["quelle", "PROJEKT", "shop", &at]);
     assert_eq!(p.ok(&["quelle", "PROJEKT"]), format!("shop: {at}\n"));
     let tables = p.ok(&["quelle", "PROJEKT", "shop"]);
-    assert!(tables.starts_with("laden.\"Auftrag\": etwa") && tables.lines().count() == 1, "{tables}");
+    assert!(tables.starts_with("laden.\"Auftrag\"") && tables.lines().count() == 1 && !tables.contains("etwa 0"), "{tables}");
+    // Before that nobody has counted.
+    s.sql("ANALYZE laden.\"Auftrag\"");
+    assert_eq!(p.ok(&["quelle", "PROJEKT", "shop"]), "laden.\"Auftrag\": etwa 3 Zeilen\n");
 
     p.fails(&["vorschlag", "PROJEKT", "laden.auftrag", "--quelle", "shop"], "gibt es dort nicht");
     p.fails(&["vorschlag", "PROJEKT", "laden.\"Auftrag\"", "--quelle", "schop"], "meinst du 'shop'?");
