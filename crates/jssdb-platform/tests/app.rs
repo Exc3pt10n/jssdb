@@ -2480,11 +2480,11 @@ fn an_excel_form_keeps_to_the_allowed_values() {
     // The value of a cell in the column of a month, in the line of X or a new one.
     let mut enter = |customer: &str, month: &str| {
         let file = edited(&file, |sheet, rows| if sheet == "Planung" {
-            let column = rows[0].iter().position(|c| c.to_string() == month).unwrap();
+            let column = rows[0].iter().position(|c| format!("{c}") == month).unwrap();
             let mut line = vec![Data::Empty; rows[0].len()];
             line[0] = Data::String(customer.into());
             line[column] = Data::Float(5.0);
-            rows.retain(|r| r[0].to_string() != customer);
+            rows.retain(|r| r[0] != customer);
             rows.push(line);
         });
         load(&p, ("p", "plan"), &file, &ist, &Reach::All, "u", &mut store).map(|d| d.entries.len())
