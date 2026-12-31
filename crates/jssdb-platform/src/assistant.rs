@@ -135,6 +135,9 @@ impl Assistant {
         if !self.roles.is_empty() {
             tools.push(tool("bericht", "Bericht zeigen", "Einen Bericht mit den Daten rechnen, die für diesen Zugang freigegeben sind.",
                 Some(("name", "Name des Berichts", true))));
+            if let Some(t) = tools.last_mut() {
+                t["inputSchema"]["properties"]["stichtag"] = json!({"type": "string", "description": "Freiwillig, ein Tag wie 2027-01-31. Nur für Berichte mit 'stichtag: waehlbar', sonst gilt heute"});
+            }
         }
         if self.everything() {
             tools.push(tool("tabellen", "Tabellen zeigen", "Alle Tabellen der Datenbank mit Spalten, Typen und Zahl der Zeilen.", None));
@@ -165,13 +168,18 @@ impl Assistant {
             }
             "bericht" => {
                 let (mut p, name) = (read(&self.root)?, argument("name")?);
-                let rights = Rights::of(&p, &self.roles);
+                let db = self.data()?;
+                let rights = Rights::of(&p, &self.roles, "", &db);
                 let Some((shown, reach)) = rights.open(&p, name) else {
                     let open: Vec<_> = p.reports.keys().filter(|r| rights.report(&p, r) != Reach::Nothing).map(String::as_str).collect();
                     return Err(format!("den Bericht '{name}' gibt es nicht, oder er ist nicht freigegeben. Freigegeben sind: {}", open.join(", ")));
                 };
                 p.reports.insert(name.into(), shown);
-                Ok(as_text(&p, name, &reach, &self.data()?)?)
+                let day = match &arguments["stichtag"] {
+                    Value::Null => None,
+                    d => Some(d.as_str().and_then(jssdb_types::time::parse_date).ok_or("'stichtag' ist ein Tag wie 2027-01-31")?),
+                };
+                Ok(as_text(&p, name, day, &reach, &db)?)
             }
             "tabellen" => {
                 let db = self.public_data()?;
@@ -335,7 +343,8 @@ fn overview(p: &Project, problems: &[String], files: &Files) -> String {
     o.push_str("\nSichten:\n");
     for (name, v) in &p.views {
         let c = p.view_columns(name);
-        let _ = writeln!(o, "  {name} vereint {}; Merkmale: {}; Kennzahlen: {}", names(&v.tables), c.traits.join(", "), c.measures.join(", "));
+        let from = v.query.as_ref().map_or_else(|| format!("vereint {}", names(&v.tables)), |q| format!("aus {}", q.sql.0));
+        let _ = writeln!(o, "  {name} {from}; Merkmale: {}; Kennzahlen: {}", c.traits.join(", "), c.measures.join(", "));
     }
     o.push_str("\nBerichte:\n");
     for (name, r) in &p.reports {

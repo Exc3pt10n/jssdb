@@ -1,5 +1,5 @@
 use crate::*;
-use jssdb_types::{Error, Field, Result};
+use jssdb_types::{Error, Field, Meaning, decimal::MAX_SCALE, Result};
 
 /// A plan that passed validation. The only way to build one is `validate`, and
 /// executors accept nothing else, so no component can bypass the checks.
@@ -46,7 +46,21 @@ fn check_tables(plan: &Plan, catalog: &dyn Catalog) -> Result<()> {
 
 pub fn validate(plan: Plan, catalog: &dyn Catalog) -> Result<ValidatedPlan> {
     check_tables(&plan, catalog)?;
-    let mut v = Checker { catalog, tables: &plan.tables, count: 0 };
+    let mut v = Checker { catalog, tables: &plan.tables, recursions: vec![], count: 0 };
+    for r in &plan.recursions {
+        let known = plan.tables.iter().map(|t| &t.0).chain(v.recursions.iter().map(|r| &r.0)).any(|n| *n == r.name);
+        if known || catalog.table_schema(&r.name).is_some() {
+            return bad(format!("'{}' already is a table", r.name));
+        }
+        let mut schema = v.node(&r.first, 0)?;
+        schema.fields.iter_mut().for_each(|f| f.nullable = true);
+        let types = |s: &Schema| s.fields.iter().map(|f| f.ty).collect::<Vec<_>>();
+        let first = types(&schema);
+        v.recursions.push((r.name.clone(), schema));
+        if types(&v.node(&r.step, 0)?) != first {
+            return bad(format!("the two parts of '{}' have different columns", r.name));
+        }
+    }
     let schema = v.node(&plan.root, 0)?;
     Ok(ValidatedPlan { schema, plan })
 }
@@ -54,6 +68,7 @@ pub fn validate(plan: Plan, catalog: &dyn Catalog) -> Result<ValidatedPlan> {
 struct Checker<'a> {
     catalog: &'a dyn Catalog,
     tables: &'a [(String, u64)],
+    recursions: Vec<(String, Schema)>,
     count: usize,
 }
 
@@ -82,10 +97,11 @@ impl Checker<'_> {
         self.enter(depth)?;
         let schema = match n {
             Node::Scan { table, columns } => {
-                if !self.tables.iter().any(|(t, _)| t == table) {
+                let own = self.recursions.iter().find(|(n, _)| n == table).map(|r| &r.1);
+                if own.is_none() && !self.tables.iter().any(|(t, _)| t == table) {
                     return bad(format!("table '{table}' is not a declared dependency"));
                 }
-                let Some(s) = self.catalog.table_schema(table) else {
+                let Some(s) = own.or_else(|| self.catalog.table_schema(table)) else {
                     return bad(format!("unknown table '{table}'"));
                 };
                 let mut fields = Vec::with_capacity(columns.len());
@@ -303,6 +319,18 @@ impl Checker<'_> {
                 (DataType::Int64, n) => (DataType::Int64, n),
                 (t, _) => return bad(format!("{} needs i64, found {t}", p.name())),
             },
+            Expr::Concat(a, b) => match (sub(a)?, sub(b)?) {
+                ((DataType::Utf8, na), (DataType::Utf8, nb)) => (DataType::Utf8, na || nb),
+                ((ta, _), (tb, _)) => return bad(format!("concat needs utf8 operands, found {ta} and {tb}")),
+            },
+            Expr::ToText(m, a) => match sub(a)? {
+                (DataType::Utf8, _) => return bad("to-text of a text"),
+                (t, _) if t != DataType::Int64 && *m != Meaning::Plain => {
+                    return bad(format!("{} needs i64, found {t}", m.type_name(DataType::Int64)));
+                }
+                _ if matches!(m, Meaning::Decimal(s) if *s > MAX_SCALE) => return bad("too many decimal places"),
+                (_, n) => (DataType::Utf8, n),
+            },
             Expr::Text(f, a) => match sub(a)? {
                 (DataType::Utf8, n) => (f.output(), n),
                 (t, _) => return bad(format!("a text function needs utf8, found {t}")),
@@ -317,7 +345,7 @@ pub fn expr_field(e: &Expr, input: &Schema) -> Result<(DataType, bool)> {
     impl Catalog for Empty {
         fn table_schema(&self, _: &str) -> Option<&Schema> { None }
     }
-    Checker { catalog: &Empty, tables: &[], count: 0 }.expr(e, input, 0)
+    Checker { catalog: &Empty, tables: &[], recursions: vec![], count: 0 }.expr(e, input, 0)
 }
 
 /// Number of output columns.
@@ -336,5 +364,11 @@ pub fn node_width(n: &Node) -> usize {
 
 /// Output schema of a sub-plan of an already validated plan.
 pub fn node_schema(n: &Node, plan: &ValidatedPlan, catalog: &dyn Catalog) -> Result<Schema> {
-    Checker { catalog, tables: &plan.plan.tables, count: 0 }.node(n, 0)
+    let mut c = Checker { catalog, tables: &plan.plan.tables, recursions: vec![], count: 0 };
+    for r in &plan.plan.recursions {
+        let mut schema = c.node(&r.first, 0)?;
+        schema.fields.iter_mut().for_each(|f| f.nullable = true);
+        c.recursions.push((r.name.clone(), schema));
+    }
+    c.node(n, 0)
 }

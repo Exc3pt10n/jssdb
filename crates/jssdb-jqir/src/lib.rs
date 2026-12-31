@@ -12,7 +12,7 @@ pub use text::{parse, print};
 pub use textfn::{Like, MAX_REGEXES, Replace, Slots, TextFn, lower, substring, upper};
 pub use validate::{ValidatedPlan, expr_field, node_schema, node_width, validate};
 
-use jssdb_types::{DataType, Schema, Value};
+use jssdb_types::{DataType, Meaning, Schema, Value};
 
 pub const JQIR_VERSION: u32 = 1;
 /// Hard limits applied to untrusted input before anything is executed.
@@ -34,7 +34,21 @@ pub trait Catalog {
 pub struct Plan {
     /// Schema dependencies: table name and expected schema fingerprint.
     pub tables: Vec<(String, u64)>,
+    /// Computed one after the other, before `root`.
+    pub recursions: Vec<Recursion>,
     pub root: Node,
+}
+
+/// A table that a plan computes by itself. Whatever comes after it can scan it. Every column can be NULL.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recursion {
+    pub name: String,
+    /// Whether repeated rows are dropped.
+    pub distinct: bool,
+    pub first: Node,
+    /// Runs again and again until it adds nothing. A scan of `name` in it yields the rows that the
+    /// run before added, at first those of `first`.
+    pub step: Node,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -139,6 +153,10 @@ pub enum Expr {
     Text(TextFn, Box<Expr>),
     /// The i64 are days since 1970-01-01. Cannot fail.
     DatePart(DatePart, Box<Expr>),
+    /// One text after the other, NULL if one of them is. Cannot fail, except for want of memory.
+    Concat(Box<Expr>, Box<Expr>),
+    /// As `jssdb_types::to_text`. Only an i64 has another meaning than `Plain`. Cannot fail.
+    ToText(Meaning, Box<Expr>),
 }
 
 macro_rules! named_enum {
@@ -239,6 +257,8 @@ pub mod build {
     pub fn is_null(a: Expr) -> Expr { Expr::IsNull(a.into()) }
     pub fn to_f64(a: Expr) -> Expr { Expr::ToF64(a.into()) }
     pub fn if_else(c: Expr, a: Expr, b: Expr) -> Expr { Expr::If(c.into(), a.into(), b.into()) }
+    pub fn concat(a: Expr, b: Expr) -> Expr { Expr::Concat(a.into(), b.into()) }
+    pub fn to_text(m: Meaning, a: Expr) -> Expr { Expr::ToText(m, a.into()) }
     pub fn date_part(p: DatePart, a: Expr) -> Expr { Expr::DatePart(p, a.into()) }
     pub fn text_fn(f: TextFn, a: Expr) -> Expr { Expr::Text(f, a.into()) }
     pub fn scan(table: &str, columns: &[usize]) -> Node {
@@ -304,7 +324,7 @@ pub mod build {
                 .into_iter()
                 .map(|n| { let fp = catalog.table_schema(&n).map_or(0, Schema::fingerprint); (n, fp) })
                 .collect();
-            Plan { tables, root: self }
+            Plan { tables, recursions: vec![], root: self }
         }
     }
 }

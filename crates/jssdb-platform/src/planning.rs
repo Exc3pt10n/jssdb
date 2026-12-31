@@ -175,11 +175,11 @@ fn layer_sums(name: &str, plan: &Planning, layers: &[&str], db: &Database) -> Re
 
 /// What a version plans, by `Merkmale` that need not be those of the planning. Only the rows that
 /// meet the SQL condition `within` count, which reads the `Merkmale` in `more`.
-pub fn planned_by(p: &Project, name: &str, version: &str, by: &[&str], (within, more): (&str, &[&str]), day: i64, db: &Database) -> Result<BTreeMap<Key, i64>, String> {
+pub fn planned_by(p: &Project, name: &str, version: &str, by: &[&str], (within, more): (&str, &[&str]), (day, reach): (i64, &Reach), db: &Database) -> Result<BTreeMap<Key, i64>, String> {
     let plan = planning(p, name, version)?;
     let needed: Vec<_> = by.iter().chain(more).copied().collect();
-    let from = plan_sql(p, name, plan, &plan.layers(version), &needed, day);
-    grouped(by, Journal::DIFFERENCE, &format!("{from} AS sicht WHERE {within}"), db).map(|r| r.1)
+    let from = plan_sql(p, name, plan, &plan.layers(version), &needed, day, reach);
+    grouped(by, Journal::DIFFERENCE, &format!("{from} AS sicht WHERE {within}"), &reach.with_lists(p, db)?).map(|r| r.1)
 }
 
 /// What a draft changes.
@@ -214,7 +214,7 @@ pub struct Actual {
 pub fn actual(p: &Project, name: &str, db: &Database) -> Result<Actual, String> {
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
     let (day, needed) = (today(), plan.traits.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>());
-    let from = format!("{} AS sicht", view_sql(p, &plan.view.0, &needed, day));
+    let from = format!("{} AS sicht", view_sql(p, &plan.view.0, &needed, day, &Reach::All));
     let texts = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
     Ok(Actual { sums: sums(plan, &plan.measure.0, &from, db)?.1, texts, day })
 }

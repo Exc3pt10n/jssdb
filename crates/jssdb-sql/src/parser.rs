@@ -78,6 +78,22 @@ pub enum Input {
     Subquery(Rc<Select>),
     /// The rows of all parts. Repeated rows of the first `distinct` parts together are dropped.
     Union { parts: Vec<Select>, distinct: usize },
+    /// Defined by WITH RECURSIVE.
+    Recursive(Rc<Recursive>),
+    /// In the second part of such a definition, with its number: the rows that the last round added.
+    Working(usize),
+}
+
+/// `first UNION [ALL] step`, where `step` reads what is being defined.
+#[derive(Debug)]
+pub struct Recursive {
+    /// Different for each definition of a statement.
+    pub number: usize,
+    /// New names for the first columns.
+    pub columns: Vec<String>,
+    pub distinct: bool,
+    pub first: Select,
+    pub step: Select,
 }
 
 #[derive(Debug)]
@@ -128,6 +144,12 @@ pub enum Kind {
     Cast(Box<Ast>, Type),
     /// The operand, if any, pairs of condition and result, and the default.
     Case(Option<Box<Ast>>, Vec<(Ast, Ast)>, Option<Box<Ast>>),
+    /// The first value that is not NULL.
+    Coalesce(Vec<Ast>),
+    /// The texts one after the other. If true, NULL as soon as one is NULL, else without those.
+    Concat(Vec<Ast>, bool),
+    /// NULL if both are equal, else the first.
+    NullIf(Box<[Ast; 2]>),
     Text(TextFn, Box<Ast>),
     /// A date or timestamp plus months and days.
     Shift { from: Box<Ast>, months: i64, days: i64 },
@@ -167,8 +189,9 @@ impl Kind {
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::Aggregate(_, Some(a)) | Kind::InSelect(a, _) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
-            Kind::And(v) | Kind::Or(v) => v.iter().collect(),
+            Kind::And(v) | Kind::Or(v) | Kind::Coalesce(v) | Kind::Concat(v, _) => v.iter().collect(),
             Kind::Between(v) => v.iter().collect(),
+            Kind::NullIf(v) => v.iter().collect(),
             Kind::Case(x, whens, other) => {
                 let whens = whens.iter().flat_map(|(a, b)| [a, b]);
                 x.iter().chain(other).map(|a| &**a).chain(whens).collect()
@@ -308,7 +331,8 @@ impl Input {
 struct Definition {
     name: String,
     columns: Vec<String>,
-    select: Rc<Select>,
+    /// `None` within the recursive definition of this number, which is not complete yet.
+    select: Result<Rc<Select>, usize>,
     /// How deeply the definition nests.
     height: usize,
 }
@@ -325,10 +349,12 @@ struct Parser<'a> {
     regexes: usize,
     /// What WITH has defined for the current position, the innermost last.
     definitions: Vec<Definition>,
+    /// For each definition after WITH RECURSIVE, how often it reads itself.
+    recursions: Vec<usize>,
 }
 
 pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -> Res<Statement> {
-    let mut p = Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![] };
+    let mut p = Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![] };
     let s = if p.word("DELETE") {
         p.need_word("FROM")?;
         Statement::Edit(p.edit(false)?)
@@ -803,9 +829,14 @@ impl Parser<'_> {
     fn select(&mut self) -> Res<Select> {
         let outer = self.definitions.len();
         if self.word("WITH") {
-            self.definition(outer)?;
+            // As a name of its own, `recursive` stands before AS or a list of columns.
+            let recursive = self.is_word("RECURSIVE") && matches!(self.tokens.get(self.at + 1).map(|t| &t.tok), Some(Tok::Word(w) | Tok::Quoted(w)) if !w.eq_ignore_ascii_case("AS"));
+            if recursive {
+                self.at += 1;
+            }
+            self.definition(outer, recursive)?;
             while self.sym(",") {
-                self.definition(outer)?;
+                self.definition(outer, recursive)?;
             }
         }
         let s = self.union();
@@ -813,12 +844,9 @@ impl Parser<'_> {
         s
     }
 
-    fn definition(&mut self, first: usize) -> Res<()> {
+    fn definition(&mut self, first: usize, recursive: bool) -> Res<()> {
         let pos = self.pos();
         let name = self.ident("a name")?;
-        if name.eq_ignore_ascii_case("RECURSIVE") && !self.is_word("AS") {
-            return unsupported(pos, "WITH RECURSIVE");
-        }
         if self.definitions[first..].iter().any(|d| d.name == name) {
             return semantic(pos, format!("WITH defines '{}' twice", clip(&name)));
         }
@@ -827,11 +855,47 @@ impl Parser<'_> {
         self.need_sym("(")?;
         // Its depth counts where it is used.
         let before = std::mem::replace(&mut self.deepest, self.depth);
-        let select = self.nested(Self::select)?.into();
+        let number = self.recursions.len();
+        if recursive {
+            self.recursions.push(0);
+            self.definitions.push(Definition { name: name.clone(), columns: columns.clone(), select: Err(number), height: 0 });
+        }
+        let mut select = self.nested(Self::select)?;
         let height = std::mem::replace(&mut self.deepest, before) - self.depth;
         self.need_sym(")")?;
-        self.definitions.push(Definition { name, columns, select, height });
+        if recursive {
+            self.definitions.pop();
+            if self.recursions[number] > 0 {
+                select = self.recursive(pos, number, &columns, select)?;
+            }
+        }
+        self.definitions.push(Definition { name, columns, select: Ok(select.into()), height });
         Ok(())
+    }
+
+    /// A definition that reads itself.
+    fn recursive(&self, pos: usize, number: usize, columns: &[String], select: Select) -> Res<Select> {
+        let reads = |s: &Select| s.from.iter().filter(|f| matches!(f.input, Input::Working(n) if n == number)).count();
+        let plain = select.order.is_empty() && select.limit.is_none() && select.offset == 0;
+        let Some(Source { input: Input::Union { mut parts, distinct }, .. }) = select.from.into_iter().next().filter(|_| plain) else {
+            return unsupported(pos, "a recursive definition that is not SELECT ... UNION [ALL] SELECT ... without ORDER BY and LIMIT");
+        };
+        let step = parts.pop().expect("two or more parts");
+        if self.recursions[number] != 1 || reads(&step) != 1 {
+            return unsupported(pos, "a recursive definition that reads itself anywhere but once in FROM of its last part");
+        }
+        if step.from.iter().any(|f| f.join != Join::Inner) {
+            return unsupported(pos, "an outer join in the recursive part of a definition");
+        }
+        let grouped = |a: &Ast| a.has_aggregate || a.has_window;
+        let items = |i: &Item| matches!(i, Item::Expr { ast, .. } if grouped(ast));
+        if !step.group.is_empty() || step.having.is_some() || step.items.iter().any(items) || !step.order.is_empty() || step.limit.is_some() || step.offset > 0 {
+            return unsupported(pos, "grouping, window functions, ORDER BY or LIMIT in the recursive part of a definition");
+        }
+        let (all, before) = (parts.len() + 1, distinct.min(parts.len()));
+        let first = if parts.len() == 1 { parts.remove(0) } else { Select::all_of(Input::Union { parts, distinct: before }, pos) };
+        let r = Recursive { number, columns: columns.to_vec(), distinct: distinct == all, first, step };
+        Ok(Select::all_of(Input::Recursive(r.into()), pos))
     }
 
     /// `(name, ...)`, if there is one.
@@ -1007,7 +1071,7 @@ impl Parser<'_> {
         let tok = |i: usize| self.tokens.get(first + i).map(|t| &t.tok);
         let qualified = tok(1) == Some(&Tok::Sym("."));
         match (tok(if qualified { 2 } else { 0 }), tok(if qualified { 3 } else { 1 })) {
-            (Some(Tok::Word(w)), Some(Tok::Sym("("))) if !matches!(kind, Kind::Arith(..) | Kind::Compare(..)) => w.to_ascii_lowercase(),
+            (Some(Tok::Word(w)), Some(Tok::Sym("("))) if !matches!(kind, Kind::Arith(..) | Kind::Compare(..) | Kind::Concat(_, true)) => w.to_ascii_lowercase(),
             (Some(Tok::Word(w)), _) if self.at == first + 1 && self.env.constant(w).is_some() => w.to_ascii_lowercase(),
             _ => "?column?".into(),
         }
@@ -1034,7 +1098,14 @@ impl Parser<'_> {
                     }
                     self.deepest = self.deepest.max(deepest);
                     columns.clone_from(&d.columns);
-                    (Input::Subquery(d.select.clone()), Some(t))
+                    let input = match &d.select {
+                        Ok(s) => Input::Subquery(s.clone()),
+                        Err(number) => {
+                            self.recursions[*number] += 1;
+                            Input::Working(*number)
+                        }
+                    };
+                    (input, Some(t))
                 }
                 None => (Input::Table(t.clone()), Some(t)),
             }
@@ -1093,7 +1164,11 @@ impl Parser<'_> {
     fn node(&self, pos: usize, kind: Kind) -> Res<Ast> {
         let children = kind.children();
         // Each WHEN nests one level deeper in the plan.
-        let own = if let Kind::Case(_, whens, _) = &kind { whens.len() } else { 1 };
+        let own = match &kind {
+            Kind::Case(_, whens, _) => whens.len(),
+            Kind::Coalesce(v) => v.len(),
+            _ => 1,
+        };
         let height = own + children.iter().map(|c| c.height).max().unwrap_or(0);
         let nested_aggregate = children.iter().any(|c| c.has_aggregate);
         let aggregate = matches!(kind, Kind::Aggregate(..));
@@ -1200,12 +1275,12 @@ impl Parser<'_> {
     /// `x [NOT] BETWEEN a AND b`, `x [NOT] IN (...)` and `x [NOT] LIKE pattern`.
     fn range(&mut self) -> Res<Ast> {
         let pos = self.pos();
-        let x = self.sum()?;
+        let x = self.joined()?;
         let not = self.word("NOT");
         let a = if self.word("BETWEEN") {
-            let low = self.sum()?;
+            let low = self.joined()?;
             self.need_word("AND")?;
-            let high = self.sum()?;
+            let high = self.joined()?;
             self.node(pos, Kind::Between([x, low, high].into()))?
         } else if self.word("IN") {
             self.need_sym("(")?;
@@ -1255,7 +1330,7 @@ impl Parser<'_> {
                 _ => unsupported(at, otherwise),
             };
         }
-        match self.sum()?.kind {
+        match self.joined()?.kind {
             Kind::Literal(Value::Utf8(s)) => Ok(Some(s)),
             _ => unsupported(at, otherwise),
         }
@@ -1263,7 +1338,7 @@ impl Parser<'_> {
 
     fn list_item(&mut self) -> Res<Ast> {
         let pos = self.pos();
-        let a = self.sum()?;
+        let a = self.joined()?;
         let constant = match &a.kind {
             Kind::Cast(x, _) => matches!(x.kind, Kind::Literal(_)),
             k => matches!(k, Kind::Literal(_) | Kind::Param(..)),
@@ -1272,6 +1347,16 @@ impl Parser<'_> {
             return unsupported(pos, "IN with anything but literals");
         }
         Ok(a)
+    }
+
+    /// `a || b`, which binds weaker than `+`, as in PostgreSQL and DuckDB.
+    fn joined(&mut self) -> Res<Ast> {
+        let pos = self.pos();
+        let mut parts = vec![self.sum()?];
+        while self.sym("||") {
+            parts.push(self.sum()?);
+        }
+        if parts.len() > 1 { self.node(pos, Kind::Concat(parts, true)) } else { Ok(parts.remove(0)) }
     }
 
     fn sum(&mut self) -> Res<Ast> {
@@ -1556,6 +1641,21 @@ impl Parser<'_> {
                 return unsupported(at, "SUBSTRING from before the first character");
             }
             return self.node(pos, Kind::Text(TextFn::Substring { skip: first - 1, take }, arg.into()));
+        }
+        if let "coalesce" | "concat" = lower.as_str() {
+            let mut values = vec![self.expr()?];
+            while self.sym(",") {
+                values.push(self.expr()?);
+            }
+            self.need_sym(")")?;
+            return self.node(pos, if lower == "concat" { Kind::Concat(values, false) } else { Kind::Coalesce(values) });
+        }
+        if lower == "nullif" {
+            let a = self.expr()?;
+            self.need_sym(",")?;
+            let b = self.expr()?;
+            self.need_sym(")")?;
+            return self.node(pos, Kind::NullIf([a, b].into()));
         }
         if lower == "round" {
             let x = self.expr()?;

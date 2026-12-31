@@ -8,6 +8,11 @@ nodes. Any other version number is rejected.
 A relation is an unordered bag of rows with uniquely named, typed columns. Only
 `sort`, optionally under `limit`, yields an ordered result.
 
+A plan can also compute tables by itself: `(recursive "r" distinct FIRST STEP)`, or `all` in place of `distinct`, stands between
+the tables and the plan, any number of times. FIRST runs once. STEP runs until it yields nothing, and a scan of `"r"` in it has
+the rows that the round before added. Later parts of the plan scan `"r"` like any table and find the rows of all rounds.
+`distinct` drops rows that are there already. Both parts have the same column types, and every column can be NULL.
+
 | Node | Text form |
 |---|---|
 | Scan | `(scan "t" 0 2)` |
@@ -39,7 +44,7 @@ returns the same rows whatever the physical order.
 
 `$0` is a column. Literals: `(i64 5)`, `(f64 1.5)`, `(bool true)`, `(utf8 "x")`,
 `(null i64)`. Operators: `add sub mul div`, `eq ne lt le gt ge`, `and or not`,
-`is-null`, `to-f64`, `year month day` of an i64 that counts days since 1970-01-01, `week-start month-start quarter-start year-start`, the first day of the period that such a day is in, `(if CONDITION THEN ELSE)`. On text: `byte-length`, `lower`, `upper`,
+`is-null`, `to-f64`, `(concat A B)` of two texts, `(to-text EXPR)` of bool, i64 or f64, `(date-to-text EXPR)`, `(timestamp-to-text EXPR)` and `(decimal-to-text EXPR SCALE)` of an i64, `year month day` of an i64 that counts days since 1970-01-01, `week-start month-start quarter-start year-start`, the first day of the period that such a day is in, `(if CONDITION THEN ELSE)`. On text: `byte-length`, `lower`, `upper`,
 `(like EXPR "pattern")`, `(substring EXPR SKIP TAKE)` and `(regexp-replace EXPR "pattern" "replacement")`. There are no implicit conversions.
 
 Dates, timestamps and decimals are i64 in a plan, see [SQL](sql.md#rules).

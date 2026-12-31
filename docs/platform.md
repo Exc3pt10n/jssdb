@@ -26,7 +26,7 @@ Months in text, such as `02.2027` or `2027-02`, become numbers like 202702 under
 
 An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1. A line that begins with `Hinweis:` is no error: the model works, but a chart in it would be hard to read, or a name may mean something else than you think.
 
-`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
+`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `stichtage.md` tells about relations and key dates. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
 
 ## Files
 
@@ -65,7 +65,7 @@ art: rohdaten
 datei: daten/absatz.csv
 trennzeichen: ";"            # default ","
 dezimalzeichen: ","          # default "."
-datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT; also TT/MM/JJJJ, MM/TT/JJJJ; months only: MM.JJJJ, MM/JJJJ, JJJJ-MM (their first day)
+datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT, which also reads 20270131; also TT/MM/JJJJ, MM/TT/JJJJ; months only: MM.JJJJ, MM/JJJJ, JJJJ-MM (their first day)
 zeichensatz: windows-1252    # default utf-8
 falsche_zeilen: aussortieren # default abbrechen
 felder:
@@ -115,6 +115,8 @@ Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbo
 **Several files of one kind.** `datei: daten/absatz_*.csv` loads every file whose name fits, each as a delivery, in the order of the names. `*` stands for any text, may occur once and only in the name of the file, and capitals make no difference. A new file only has to be put into the folder. If it comes later than one that sorts behind it, it still counts as the later delivery. A file that was changed after it was loaded is another delivery, as always. `vorschlag` proposes such a pattern for files with a year at the end of the name. If a file only is another delivery of a table that is there, `vorschlag` says so.
 
 What the `*` stands for can be a column: `jahr: {typ: ganzzahl, aus_dateiname: ja}`.
+
+**Complete extracts.** Every delivery is added to those before it. If a file has everything each time, a row that is missing in the new one must go, such as a relation that ended or was deleted. `lieferung: vollstaendig` in the file of the table says so: the new file takes the place of what came before, and tables that read it are computed anew. Of several files that fit a pattern only the last one by name counts. An older file that comes back counts again. A file without any usable row is refused, because it would empty the table.
 
 **Months side by side.** Columns that say the same thing about different months, versions or regions become rows while the file is read:
 
@@ -187,6 +189,52 @@ plan:
   absatzplanung: [plan, optimistisch]
 abweichung: ja               # optional: ist minus plan, where a missing value counts as 0
 ```
+
+### Rows that hold for a time
+
+Contracts, prices or relations between objects hold from one day to another. `gilt` names both days in a `bestand` or a table with `bewegungen`:
+
+```yaml
+tabelle: beziehungen
+art: bestand
+schluessel: [von_objekt, zu_objekt, gueltig_ab]
+felder: [gueltig_bis]
+gilt: {von: gueltig_ab, bis: gueltig_bis}   # both days count; an empty gueltig_bis has no end
+aus: umrechnungen/beziehungen.sql
+```
+
+Whatever reads the table through a `sicht`, as `stammdaten` or as a hierarchy then gets only the rows of one day, the `stichtag` of the report or today (UTC). An `umrechnung` reads all of them.
+
+**Chains.** A `sicht` can be a query instead of `vereint`. Every table with `gilt` holds only the rows of the day there, so a chain counts only while each of its links does, without a condition for it:
+
+```yaml
+sicht: besetzung
+aus: sichten/besetzung.sql
+merkmale: [abteilung, stelle, person]
+kennzahlen:
+  stellen: {typ: ganzzahl}
+  personen: {typ: ganzzahl, zusammenfassen: {verschiedene: person}}
+```
+
+```sql
+-- sichten/besetzung.sql: yields exactly these columns
+SELECT a.von_objekt AS abteilung, a.zu_objekt AS stelle, p.zu_objekt AS person, 1 AS stellen, 1 AS personen
+FROM beziehungen AS a JOIN beziehungen AS p ON p.von_objekt = a.zu_objekt
+```
+
+Relations over any number of steps, such as units below units, need no hierarchy: `WITH RECURSIVE` in the query [follows them](sql.md#supported). `:stichtag` stands for the day, for example to compute an age. A person with two positions has two rows: shares such as 60 and 40 per cent add up to 100, and `personen` counts them once. Such a view is computed for every report, so what does not depend on the day belongs into an `umrechnung`. It cannot read `rohdaten`.
+
+**Any day.** `stichtag: waehlbar` in a report puts a date field on the page, with today as its default. The day is in the address, in the files and in `jssdb app bericht PROJECT NAME --stichtag 2026-06-30`. In an overview the same key moves all tiles at once; each of their reports needs it too.
+
+**A course over time.**
+
+```yaml
+verlauf: {schritt: monat, anzahl: 12}   # in a report, in place of spalten; also quartal or jahr, 2 to 120
+```
+
+The columns are the last days of the months before the `stichtag`, and that day itself. Each is computed as a report of its own, so nothing is added up over days. Names and the tree of a hierarchy are those of the last day in all columns, so that a line stays the same unit. With `sortierung` the last day counts. `verlauf` does not go with `plan` or `kumuliert`.
+
+An example with units, positions, jobs, persons and qualifications, in the format of the SAP tables HRP1000 and HRP1001 and with made-up data, is in `crates/jssdb-platform/tests/hrp`.
 
 ### Computed figures
 
@@ -272,7 +320,7 @@ text: produktname            # one of its felder, shown next to the value
 
 Its `felder` are then available in every report and planning whose `sicht` has the `merkmal`, as if the tables contained them: `zeilen: [produktgruppe, produkt]`. This goes on: if `produktgruppe` has `stammdaten` too, their columns are available as well. A column that the tables have themselves comes from there.
 
-If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one. A report uses the row of today (UTC), or of its `stichtag: 2027-01-31`; a planning always uses today. To keep what was true on the day of each booking, store the attribute with an `umrechnung`.
+If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one. With [`gilt`](#rows-that-hold-for-a-time) a row can also end without a next one. A report uses the row of today (UTC), or of its `stichtag: 2027-01-31`; a planning always uses today. To keep what was true on the day of each booking, store the attribute with an `umrechnung`.
 
 **The same column of two tables.** Customers and suppliers both have a `land`. The plain name stands for one of them, and `pruefen` gives a hint. A `merkmal` of its own reaches the other one:
 
@@ -367,13 +415,14 @@ baum:
 
 Large ones can come from a table instead, which is loaded like any other: `tabelle: kostenstellen_baum` in place of `baum`. It must be a `bestand` with `schluessel: [knoten]` and `felder: [eltern]`, or `[eltern, bezeichnung]`, all of the type `text`. A row without `eltern` stands at the top, and so does a parent that has no row. A row that nothing is below is a value. One with something below it can be both: what is booked on it stands below it as a line of its own.
 
-A table can also keep how the tree changes: with `schluessel: [knoten, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one of the same node. An empty `eltern` moves the node to the top from then on. A report takes the tree of today (UTC) or of its `stichtag`, for all its columns; a planning takes the one of today. A `baum` in a file has one state.
+A table can also keep how the tree changes: with `schluessel: [knoten, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one of the same node. An empty `eltern` moves the node to the top from then on. `gilt` works here too. Without `bezeichnung` a node shows the text of the `merkmal`. A report takes the tree of today (UTC) or of its `stichtag`, for all its columns; a planning takes the one of today. A `baum` in a file has one state.
 
 Nodes in a circle are an error in every report that uses the hierarchy, and so is a value that stands there twice, such as `1` and `01` for a number.
 
 - **In a report** the name of the hierarchy stands in `zeilen` in place of the `merkmal`: `zeilen: [sortiment]`. Each node gets a line with its sum, and its values follow below it. On the page nodes can be folded. Only one per report, and not in `spalten`.
 - **In a planning** `hierarchie: sortiment` adds the nodes to the form. The `merkmal` must be in `merkmale`, but not as the last one, which runs across. A sum entered on a node is spread over the values below it, like every other sum.
-- **In a role** a node allows all values below it: `werte: {sortiment: [Obst]}`. This needs a `baum`, because the content of a table would change rights unnoticed.
+- **In a role** a node allows all values below it: `werte: {sortiment: [Obst]}`. With a `tabelle` a new delivery can change who sees what, see [Users and roles](#users-and-roles).
+- **As a filter** in `filter`, `aufriss` or the `filter` of an overview a node stands for everything below it.
 
 Values that no node contains stand under `(nicht zugeordnet)`, so that nothing is missing from a sum. Nodes without data are left out. A value can stand in a tree only once.
 
@@ -586,6 +635,10 @@ sperren: nein                # ja: may lock and unlock the plannings of which th
 
 - **What no role allows is refused.** The role `alles` always exists and may do everything.
 - **`werte` limit the rows before anything is added up**, so a sum never contains hidden rows. All `Merkmale` listed must fit. Those from `stammdaten` work too. A row without a value is hidden.
+- **A node of a hierarchy** in `werte` stands for all values below it: `werte: {organisation: [Produktion]}`. Whoever leads a unit sees what belongs to it.
+- **Values from a table.** `werte: {organisation: {aus: zustaendig}}` takes the values from a table or `sicht` with the columns `nutzer` and the `Merkmal`, so one role is enough for all who lead a unit. Somebody without a row there sees nothing.
+- **Rights are those of today**, whatever `stichtag` a report shows: the tree, the `stammdaten` and the table with the values are read for today. Who leads a unit sees the past of what belongs to it now. Units that have left it stay hidden, also for the time when they were part of it.
+- **Data can change rights.** If a role uses a hierarchy from a `tabelle`, attributes from `stammdaten` or `aus`, the next delivery can change who sees what, without a change in Git. Let only those deliver these tables who may decide about rights. With a `baum` in a file and values in the role this cannot happen.
 - **Several roles add up.** Somebody sees a row if one of their roles allows both the report and the row.
 - **Seeing more than changing** takes two roles, or one with both keys: with `planungen` and `werte` for one region and a second role with `ansehen` for all, somebody plans their region and sees the others beside it. Fields they may not change are fixed, and so are sums that contain one of them. A function computes only with the values that they may change.
 - **`verborgen` hides a figure everywhere:** in reports, tiles, charts, exports, plan values and AICA's read access, together with every computed figure made from it, because that would give it away. A report sorted by it loses that order, and a planning of it cannot be opened. With several roles a figure shows only if a role that shows it covers all the rows of the roles that hide it. Three things it cannot do: a figure is hidden by its name, so hide a copy under another name too; whoever sees revenue and costs can work out the margin; and with `laden: ja` somebody reads the messages of runs, which can contain any value.
@@ -686,6 +739,7 @@ The first command sends the model to the server, which checks it, computes it wi
 - The first run over 1 million rows takes about 6 seconds on a 4-core cloud machine, half of that to load the file. A later delivery costs its own size plus one pass over the keys of each `bestand`.
 - A table that reads only tables, not `rohdaten`, is computed in full whenever one of them changes.
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
+- A `sicht` with a query is computed for every report and every day of a `verlauf`. With 400,000 relations of 20,000 made-up persons a report for one day took 0.5 seconds on a 4-core cloud machine, and 12 days of a course 1.7 seconds.
 - One path per table. All rows pass through memory as text, also those of Parquet files and databases.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.
 - Columns of large tables are read from the database when a request needs them. Between requests they take at most half of the memory, see [loading on demand](storage-design.md#loading-on-demand).
