@@ -56,11 +56,11 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
     if let Some(text) = mark {
         fs::write(new.join(MARK), text).map_err(|e| failed(new, &e))?;
     }
-    let zugang = Path::new("zugang");
+    let access = Path::new("zugang");
     // Two copies must not answer to the same name at a broker, so what it sent stays here too.
-    let secret = [crate::connect::FILE, crate::notify::FILE, crate::notify::TOLD, crate::mqtt::FOLDER].map(|f| zugang.join(f));
-    let mut left_out = [Path::new(DATABASE), Path::new(".git"), Path::new(MARK)].map(|p| outer.join(p)).to_vec();
-    left_out.extend(secret.iter().map(|p| outer.join(p)));
+    // Each also as it is before it takes the place of the old one.
+    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::notify::FILE, crate::notify::TOLD, crate::mqtt::FOLDER].map(|f| [access.join(f), access.join(f).with_extension("neu")]);
+    let left_out: Vec<_> = [DATABASE, ".git", MARK].iter().map(Path::new).chain(secrets.iter().flatten().map(PathBuf::as_path)).map(|p| outer.join(p)).collect();
     copy_files(outer, new, &left_out)?;
     let dir = new.join(DATABASE);
     let store = |e: jssdb_persist::Error| failed(&dir, &e);
@@ -81,7 +81,7 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
 }
 
 /// Everything but some paths: the database, which is copied otherwise, what belongs to Git, and
-/// the passwords of sources, which would lie in the backup for everybody to read.
+/// the passwords of sources and of the directory, which would lie in the backup for everybody to read.
 fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String> {
     for entry in fs::read_dir(from).map_err(|e| failed(from, &e))? {
         let entry = entry.map_err(|e| failed(from, &e))?;

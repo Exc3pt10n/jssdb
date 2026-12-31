@@ -25,7 +25,7 @@ impl Plain {
         }
     }
 
-    fn data_type(&self) -> DataType {
+    pub(crate) fn data_type(&self) -> DataType {
         match self {
             Plain::Bool(_) => DataType::Bool,
             Plain::Int64(_) => DataType::Int64,
@@ -86,6 +86,16 @@ impl Chunk {
         let mut chunk = Chunk { data, validity, nulls, len };
         chunk.shrink();
         Ok(chunk)
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        let values = match &self.data {
+            Plain::Bool(b) => 8 * b.len(),
+            Plain::Int64(d) => 8 * d.len(),
+            Plain::Float64(d) => 8 * d.len(),
+            Plain::Utf8 { offsets, bytes } => 8 * offsets.len() + bytes.len(),
+        };
+        8 * self.validity.len() + values
     }
 
     /// Chunks wait for the end of the file, so they should not hold spare memory.

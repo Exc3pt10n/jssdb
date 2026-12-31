@@ -5,7 +5,7 @@ use crate::sim::Sim;
 use jssdb_execution::{Backend, Limits, execute};
 use jssdb_jqir::{AggFunc, build::*, validate};
 use jssdb_persist::{Change, Error, Store};
-use jssdb_storage::{Database, Table};
+use jssdb_storage::{CsvOptions, Database, Room, Table, read_csv_as_with};
 use jssdb_types::{DataType, Field, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -103,6 +103,8 @@ fn random_histories_with_snapshots_match_a_model() {
         let (mut model, mut snapshots) = (Database::default(), Vec::new());
         let mut s = disk.open().unwrap();
         for _ in 0..30 {
+            // Without room, files are written in pieces.
+            s.set_room(if r.below(2) == 0 { 0 } else { usize::MAX });
             let op = op(&mut r, &model, 12);
             op.run(&mut s).unwrap();
             op.model(&mut model);
@@ -371,4 +373,70 @@ fn what_is_only_copied_is_not_kept_in_memory() {
     }
     drop(copy);
     assert_eq!(dump(to.open().unwrap().database()), dump(s.database()));
+}
+
+/// A table that a loader has left on disk becomes a table file, alone or behind the rows of another one.
+#[test]
+fn what_is_larger_than_the_room_is_stored_without_loading_it() {
+    let load = |from: usize, n: usize, room: usize| {
+        let mut text = String::from("a:i64,few:utf8?,many:utf8?,f:f64?,b:bool\n");
+        for i in from..from + n {
+            let few = if i % 5 == 0 { String::new() } else { format!("x{}", i % (n / 100)) };
+            let f = if i % 11 == 0 { String::new() } else { format!("{}.25", i % 77) };
+            text += &format!("{i},{few},\"some text {}\",{f},{}\n", i * 7, i % 3 == 0);
+        }
+        let room = Room { bytes: room, dir: None };
+        read_csv_as_with(text.as_bytes(), 10_000, 2, &CsvOptions::default(), room).unwrap()
+    };
+    for seed in 0..12 {
+        let mut r = Rng(seed);
+        let (disk, n) = (lazy(seed), 70_000);
+        let (mut model, mut s) = (Database::default(), disk.open().unwrap());
+        s.set_room(4000);
+        let first = r.pick(&[0, 1000, n]);
+        s.create_table("t", load(0, first.max(200), r.pick(&[0, usize::MAX]))).unwrap();
+        model.insert("t", load(0, first.max(200), usize::MAX));
+        for step in 1..4 {
+            let (from, room) = (step * n, r.pick(&[0, 1 << 20]));
+            let removed: Vec<_> = std::iter::once(10..20 + r.below(100)).filter(|_| r.below(2) == 0).collect();
+            let added = load(from, n, room);
+            assert!(s.database().is_too_large(&added));
+            let snapshot = s.database().clone();
+            let rows = snapshot.table("t").unwrap().rows();
+            if r.below(2) == 0 {
+                s.replace_rows("t", &removed, &added).unwrap();
+            } else {
+                // The same in a transaction, which looks at it before.
+                let mut db = snapshot.clone();
+                db.replace_rows("t", &removed, &added).unwrap();
+                in_pieces(&db, &{ let mut m = model.clone(); m.replace_rows("t", &removed, &load(from, n, usize::MAX)).unwrap(); m }, &mut r);
+                let one = Change { table: "u".into(), removed: vec![], added: numbers(0, 3) };
+                if s.database().table("u").is_none() {
+                    s.create_table("u", numbers(5, 1)).unwrap();
+                    model.insert("u", numbers(5, 1));
+                }
+                s.commit(&[one, Change { table: "t".into(), removed: removed.clone(), added }]).unwrap();
+                model.replace_rows("u", &[], &numbers(0, 3)).unwrap();
+            }
+            model.replace_rows("t", &removed, &load(from, n, usize::MAX)).unwrap();
+            assert_eq!(snapshot.table("t").unwrap().rows(), rows, "it stays as it was");
+            assert_eq!(loaded(s.database(), "t"), [false; 5]);
+            if r.below(2) == 0 {
+                s.append("t", &load(3, 200, usize::MAX)).unwrap();
+                model.replace_rows("t", &[], &load(3, 200, usize::MAX)).unwrap();
+                s.checkpoint().unwrap();
+                assert_eq!(loaded(s.database(), "t"), [false; 5]);
+            }
+            in_pieces(s.database(), &model, &mut r);
+        }
+        let twice = Change { table: "t".into(), removed: vec![], added: load(0, n, 0) };
+        assert!(matches!(s.commit(&[twice.clone(), twice]), Err(Error::Rejected(_))));
+        drop(s);
+        let s = disk.open().unwrap();
+        in_pieces(s.database(), &model, &mut r);
+        assert_eq!(content(s.database()), content(&model), "seed {seed}");
+        check_derived(s.database());
+        let few = s.database().table("t").unwrap().columns()[1].dictionary().is_some();
+        assert!(few, "it pays");
+    }
 }

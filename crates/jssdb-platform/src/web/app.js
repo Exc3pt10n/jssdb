@@ -84,7 +84,8 @@ function card(title, button, fields, work) {
   form.querySelector("input").focus();
 }
 
-function showLogin() {
+/** With `again` the provider of the company asks for the password in any case, because another person may sit here now. */
+function showLogin(again = false) {
   if (document.body.className === "anmeldung") return;
   document.body.className = "anmeldung";
   // The next person must not find what this one saw or typed.
@@ -94,11 +95,20 @@ function showLogin() {
     document.body.className = "";
     await start();
   });
+  const form = document.querySelector("form.karte");
+  attempt(async () => {
+    const { knopf } = await ask("/api/anmeldung");
+    if (!knopf || !form.isConnected) return;
+    const link = el("a", { href: `/anmeldung/firma${again ? "?neu=ja" : ""}`, textContent: knopf, className: "firma" });
+    // The way back leads to the beginning, so remember the open page.
+    link.addEventListener("click", () => sessionStorage.setItem("jssdb_seite", location.hash));
+    form.before(link);
+  });
 }
 
 $("abmelden").addEventListener("click", () => attempt(async () => {
   await ask("/api/abmelden", {}, true);
-  showLogin();
+  showLogin(true);
   say("Du bist abgemeldet.");
 }));
 
@@ -115,6 +125,9 @@ $("passwort").addEventListener("click", () => {
 
 async function start() {
   app = await ask("/api/app");
+  const before = sessionStorage.getItem("jssdb_seite");
+  sessionStorage.removeItem("jssdb_seite");
+  if (before && !location.hash) history.replaceState(null, "", before);
   showApp();
   await open();
 }
@@ -122,6 +135,7 @@ async function start() {
 /** Everything around the page. */
 function showApp() {
   $("konto").hidden = !app.nutzer;
+  $("passwort").hidden = app.firma;
   $("nutzer").textContent = app.nutzer ?? "";
   $("laden").hidden = !app.laden;
   $("zum_protokoll").hidden = !app.protokoll;

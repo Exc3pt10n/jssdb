@@ -949,15 +949,70 @@ sperren: nein                # ja: may lock and unlock the plannings of which th
 - **A changed role file counts from the next successful run on**, or from the next start. While the model has an error the old roles stay in force. To take a right away at once, change the roles of the person with `jssdb app nutzer`.
 - **Ist-Werte übernehmen** and submitting need a role without `werte` that may change the planning. For `freigeben` and `sperren`, `ansehen` is enough.
 
-Passwords are stored as Argon2id hashes. After five wrong ones a name has to wait, up to a minute. A session ends after 12 hours, when the platform stops, and with a new password.
+Passwords are stored as Argon2id hashes. After five wrong ones a name has to wait, up to a minute. A session ends after 12 hours, when the platform stops, and with a new password. People can also [sign in with the account of their company](#signing-in-with-the-account-of-the-company).
 
 This protects the page, not the files: whoever can read the project folder can read the database with `jssdb sql`. `jssdb app bericht` shows everything, too. To go back to no users, stop the platform and delete the file `zugang/nutzer.yaml`.
+
+### Signing in with the account of the company
+
+People can sign in with the account of their company: from an Active Directory in the own network, from Microsoft Entra ID, or from another provider that speaks OpenID Connect. Nobody has to be created here, because the groups there decide about the roles. `zugang/anmeldung.yaml`, written by hand, sets it up. For an Active Directory:
+
+```
+art: active-directory
+server: [dc1.firma.local, dc2.firma.local]   # the next one is asked if one does not answer
+basis: DC=firma,DC=local                     # where people and groups are searched
+konto: jssdb-leser@firma.local               # an account that may only read
+ca: firma-ca.pem                             # optional: the authority of the company, beside this file
+name: sAMAccountName                         # optional, or userPrincipalName: what people are called here
+pruefung_minuten: 15                         # optional, 1 to 60
+gruppen:
+  JSSDB Vertrieb: [vertrieb_nord]            # name of a security group, or its distinguished name
+  JSSDB Leitung: [alles]
+```
+
+```
+jssdb app nutzer    verkauf notfall --rollen alles   a local administrator, without whom nothing starts
+jssdb app anmeldung verkauf --geheimnis              asks for the password of the account, or the secret of the provider, tries it and keeps it
+jssdb app anmeldung verkauf                          whether it works, groups that do not exist, who has signed in
+jssdb app anmeldung verkauf anna                     which groups and roles somebody has
+```
+
+For **Entra ID** there is a [guide in German](anmeldung-entra.md). For **another provider**:
+
+```
+art: oidc
+aussteller: https://sso.firma.de/realms/firma     # as the provider calls itself (issuer)
+anwendung: jssdb                                  # client id; with a secret, for the authorization code flow
+seite: https://jssdb.firma.de                     # where people open the platform
+bereiche: [groups]                                # optional: more scopes than openid and profile
+name: preferred_username                          # optional: the claim with the name
+gruppen_feld: groups                              # optional: the claim with the groups, in the ID token
+knopf: Mit dem Firmenkonto anmelden               # optional: text of the button
+gruppen:
+  Vertrieb: [vertrieb_nord]
+```
+
+The provider has to know `https://jssdb.firma.de/anmeldung/zurueck` as the address to send people back to. `ca` and `pruefung_minuten` are as above. What follows holds for all of them, unless it says otherwise.
+
+- **Providers** get people through their browser, with PKCE, and the platform never sees a password. It checks signature, issuer, audience, time and nonce of the ID token. The name `email` is taken only if the provider says that it has checked the address. **People must not be able to change the claim in `name` at the provider themselves:** rights in tables hang on it, and Keycloak, for example, can allow it. Names of groups count with their capitals. To be asked again later, a provider has to give a refresh token; otherwise people sign in again after about an hour. If it then answers without a new ID token, they sign in again after `pruefung_minuten`. `ausliefern` needs a local user, because it sends a password.
+- **Encryption of the directory.** Only LDAPS (port 636, or `server: dc1.firma.local:PORT`), with a certificate that this computer or `ca` trusts. The directory checks the passwords; the platform does not keep them.
+- **Groups within groups** count in an Active Directory, as Windows counts them. A provider decides itself what it sends. Several groups add up like [several roles](#users-and-roles). Whoever has none of the groups is refused.
+- **Everything else stays as with local users:** limited rows, hidden figures, `aus` a table with the column `nutzer`, and the log, all by the name of the person.
+- **Leaving the company or a group** counts after `pruefung_minuten` at the latest, also in an open session: the platform then asks the directory again. A blocked, expired or deleted account and another name end the session, and in an Active Directory a new password, too. A new sign-in is refused at once. A change of `gruppen` counts from the next request on, so removing a group there is the quickest way for all in it. With another `basis` or `aussteller` everybody has to sign in again; other lines count from the next question to the directory on.
+- **If the directory does not answer,** nobody can sign in with it, and whoever is signed in can go on for about an hour after the last answer. Local users are not affected: at most 16 requests at a time wait for the directory, 10 seconds at most, and then nobody asks for 20 seconds. Keep the password of the local administrator where it can be found without the platform.
+- **A name belongs to one person.** Who has signed in stands in `zugang/personen.yaml` with the identifier that the directory never gives twice. Somebody else who gets the same name later is refused, because drafts and rights in tables hang on it. `jssdb app anmeldung PROJEKT NAME --loeschen` gives it free. A name that a local user has cannot come from the directory, and the other way round.
+- **The log** has the first sign-in of everybody, changes of their roles and changed lines of `anmeldung.yaml`.
+- **Another directory** has other identifiers for the same people. After such a change stop the platform and delete `zugang/personen.yaml`, or everybody is refused.
+- **Wrong passwords** in an Active Directory make a person wait here as with local users, whichever of their names they type. The directory counts them too, and may lock the account.
+- **Secret.** The password of the account is in `zugang/anmeldung-geheimnis.yaml`, on Linux readable only for the owner. Backups leave it out: run `--geheimnis` again after restoring.
+
+Tried on 2026-12-31 with Samba 4.19 as the Active Directory and made-up people: groups within groups, a second server when the first one hangs, blocked accounts, changed groups and passwords. With Keycloak 26 as the provider, in a browser: signing in, a refused person, a code in another browser or used twice, a blocked account, a changed group, and another account after signing out. **Not tried:** Entra ID, an Active Directory of Microsoft, and one with several domains; people and groups must be in the domain of `basis`.
 
 ### Who changed what
 
 **Protokoll** on the page, for people with the role `alles`, and `jssdb app protokoll PROJEKT` list who changed what and when:
 
-- **Rechte:** users created, deleted or given other roles, new passwords (never the passwords themselves), and changed lines in `rollen/`.
+- **Rechte:** users created, deleted or given other roles, new passwords (never the passwords themselves), changed lines in `rollen/`, and what the [company sign-in](#signing-in-with-the-account-of-the-company) changes.
 - **Modell:** every changed line of the model, from the run on that put it in force. Shipping counts as such a run, starting the platform too.
 - **Daten:** runs, sources of data set up, changed or deleted, and restored backups.
 - **Planung:** changed values per entry, locks, submissions and approvals. Private drafts stay out until they are published.

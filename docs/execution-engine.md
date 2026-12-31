@@ -58,7 +58,8 @@ CPU detection and is tested against the portable versions.
 
 ## Memory limit
 
-A query that would hold more than `Limits::max_bytes`, 2 GiB by default, fails with `ResourceLimit`. All
+A query that would hold more than `Limits::max_bytes`, 2 GiB by default, is run again with
+[temporary files](#temporary-files), and fails with `ResourceLimit` if that does not help either. All
 threads of a query share one counter. Arrays are counted before they are allocated, and while one
 grows, the old and the new copy both count. Texts are counted after each batch. When dropped,
 memory is given back. Tables are not counted, nor are buffers of fixed size per thread, about 1 MiB each.
@@ -70,6 +71,25 @@ limit; the test allows twice.
 A grouping that scatters rows leaves half of the limit free. Beyond that it groups locally, which needs less
 memory if there are few groups. The reference interpreter counts its boxed rows, so it needs other
 limits than the vectorized backend. JIT and GPU keep at most 65,536 groups and do not count them.
+
+## Temporary files
+
+Only the vectorized backend uses them, and only after a query was refused memory: it starts again, and everything that
+fits runs as before. Groupings with keys, joins on keys and window functions with `PARTITION BY` then work as follows (`vectorized/spill.rs`):
+
+- Workers divide rows by the hash of their key into 16 to 1024 partitions and write them to a file when their share
+  of the limit, an eighth to a quarter divided by the threads, is used up. A grouping first collects groups in memory, so with few
+  groups nothing is written. A join whose right side turns out to be small stays in memory, too.
+- Rows with equal keys are in the same partition. So each partition is grouped, joined or passed to the window functions as if it was all there is, and only when the
+  operators above ask for its rows. They filter, count or keep the first rows without ever having all groups in memory.
+  Partitions run side by side as long as they are expected to take half of the limit together.
+- The file is in the directory of the database, or in that of the system for temporary files if there is none or it cannot be
+  written. It has no name on Linux and is deleted by Windows when it is closed, so nothing is left if the process
+  is killed. There is no limit for its size; a full disk ends the query with an error.
+
+What still has to fit into the limit: the rows of a result, sorts without a small `LIMIT`, window functions without `PARTITION BY`, and all rows of a partition, which can be too many if one value of the key is very frequent.
+
+`VectorOptions::with_spill` makes tests use the files at once. The random plans of `tests/differential.rs` run with it, too.
 
 ## Stopping a query
 

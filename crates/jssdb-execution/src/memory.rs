@@ -5,17 +5,27 @@
 
 use crate::Limits;
 use jssdb_types::{Error, Result, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// What one query holds, over all its threads.
 pub struct Memory {
     limit: usize,
     used: AtomicUsize,
+    /// Whether anybody could not get what they asked for.
+    refused: AtomicBool,
 }
 
 impl Memory {
     pub fn new(limits: Limits) -> Self {
-        Memory { limit: limits.max_bytes, used: AtomicUsize::new(0) }
+        Memory { limit: limits.max_bytes, used: AtomicUsize::new(0), refused: AtomicBool::new(false) }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn has_refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
     }
 
     pub fn hold(&self, bytes: usize) -> Result<Held<'_>> {
@@ -47,11 +57,16 @@ impl Held<'_> {
         let Some(m) = self.memory.filter(|_| bytes > 0) else { return Ok(()) };
         let fits = |used: usize| used.checked_add(bytes).filter(|sum| *sum <= m.limit);
         if m.used.try_update(Ordering::Relaxed, Ordering::Relaxed, fits).is_err() {
+            m.refused.store(true, Ordering::Relaxed);
             let m = format!("the query needs more than {} bytes of memory", m.limit);
             return Err(Error::ResourceLimit(m));
         }
         self.bytes += bytes;
         Ok(())
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub fn sub(&mut self, bytes: usize) {
