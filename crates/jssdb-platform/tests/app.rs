@@ -397,7 +397,7 @@ fn write_examples(text: &str, f: &Folder) -> usize {
 #[test]
 fn the_documented_example_works() {
     let f = Folder::new("docs");
-    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 10);
+    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 11);
     f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -447,6 +447,20 @@ fn assistants_get_a_guide_whose_examples_work() {
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
     assert!(report.contains("A Apfel") && report.contains("1.001") && report.contains("Summe"), "{report}");
+
+    // The second part has relations: a unit with two positions, one person on both.
+    let days = std::fs::read_to_string(path.with_file_name("stichtage.md")).unwrap();
+    assert_eq!(write_examples(&days, &f), 4);
+    for (name, ty) in [("objekt", "text"), ("ziel", "text"), ("gueltig_ab", "datum"), ("gueltig_bis", "datum"), ("abteilung", "text"), ("stelle", "text"), ("person", "text")] {
+        f.write(&format!("p/merkmale/{name}.yaml"), &format!("merkmal: {name}\ntyp: {ty}\n"));
+    }
+    f.write("p/tabellen/beziehungen_roh.yaml", "tabelle: beziehungen_roh\nart: rohdaten\ndatei: daten/b.csv\nlieferung: vollstaendig\nfelder: {objekt: text, ziel: text, gueltig_ab: datum, gueltig_bis: datum}\n");
+    f.write("p/umrechnungen/beziehungen.sql", "SELECT objekt, ziel, gueltig_ab, gueltig_bis FROM beziehungen_roh");
+    f.write("p/daten/b.csv", "objekt,ziel,gueltig_ab,gueltig_bis\nE,S1,20260101,99991231\nE,S2,20260101,99991231\nS1,P,20260101,\nS2,P,20260101,20260531\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let show = |day: &str| f.ok(&["bericht", "@p", "besetzung_verlauf", "--stichtag", day]);
+    let last = |text: String| text.lines().last().unwrap().split_whitespace().rev().take(2).collect::<Vec<_>>().join(" ");
+    assert_eq!((last(show("2026-05-31")), last(show("2026-06-01"))), ("1 2".into(), "1 1".into()));
 }
 
 fn entry<'a>(key: [&str; 2], seen: &'a str, new: &'a str) -> Entry<'a> {

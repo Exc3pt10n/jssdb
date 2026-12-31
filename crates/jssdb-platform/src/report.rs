@@ -11,6 +11,7 @@ use crate::total::{Figure, Totals, Unit};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// `Merkmale` and `Kennzahlen` of a line.
@@ -434,17 +435,27 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
 }
 
 /// The rows of a query for each of the days, with the day behind the first `rows` columns.
-fn several(days: &[i64], rows: usize, on: impl Fn(i64) -> Result<(QueryResult, Totals), String>) -> Result<(QueryResult, Totals), String> {
+fn several(days: &[i64], rows: usize, on: impl Fn(i64) -> Result<(QueryResult, Totals), String> + Sync) -> Result<(QueryResult, Totals), String> {
     let mut out: Option<(QueryResult, Totals)> = None;
-    for day in days {
-        let (mut found, totals) = on(*day)?;
+    // Most of such a query runs on one core, so several of them side by side take little longer than one.
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let next = AtomicUsize::new(0);
+    let work = || std::iter::from_fn(|| days.get(next.fetch_add(1, Ordering::Relaxed)).map(|day| (*day, on(*day)))).collect::<Vec<_>>();
+    let mut found: Vec<_> = std::thread::scope(|s| {
+        let others: Vec<_> = (1..cores.min(days.len())).map(|_| s.spawn(work)).collect();
+        let own = work();
+        own.into_iter().chain(others.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))).collect()
+    });
+    found.sort_by_key(|f| f.0);
+    for (day, one) in found {
+        let (mut found, totals) = one?;
         let (all, known) = out.get_or_insert_with(|| {
             let mut schema = found.schema.clone();
             schema.fields.insert(rows, Type::DATE.field(Course::DAY, false));
             (QueryResult { schema, rows: Vec::new(), ordered: true }, Totals::default())
         });
-        known.append(totals, *day, &mut found.rows);
-        found.rows.iter_mut().for_each(|l| l.insert(rows, Value::Int64(*day)));
+        known.append(totals, day, &mut found.rows);
+        found.rows.iter_mut().for_each(|l| l.insert(rows, Value::Int64(day)));
         all.rows.append(&mut found.rows);
     }
     let (mut out, totals) = out.ok_or("ein Verlauf braucht Tage")?;

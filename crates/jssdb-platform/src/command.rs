@@ -72,6 +72,8 @@ const IGNORED: &str = "/daten/\n/datenbank/\n";
 
 /// Tells an assistant how to work on a project. It matches this version of the program.
 const SKILL: (&str, &str) = (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md"));
+/// What only some projects need, because assistants load the guide as a whole.
+const DAYS: (&str, &str) = (".agents/skills/jssdb-modell/stichtage.md", include_str!("stichtage.md"));
 
 /// Lets assistants that know MCP offer the access to the model. Data takes a role, which only the
 /// user should add.
@@ -206,7 +208,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             if !root.is_dir() {
                 return Err(format!("den Ordner {project} gibt es nicht"));
             }
-            write_all(&[(root.join(SKILL.0), SKILL.1.as_bytes())])?;
+            write_all(&[(root.join(SKILL.0), SKILL.1.as_bytes()), (root.join(DAYS.0), DAYS.1.as_bytes())])?;
             say(out, &format!("Geschrieben: {}\nAICA fragt einmal, ob die Anleitung gelten soll.", SKILL.0))?;
             // It may name servers of others too.
             if root.join(ACCESS.0).exists() {
@@ -502,13 +504,11 @@ fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>,
     if !ignore.exists() {
         files.push((ignore, IGNORED.as_bytes()));
     }
-    let skill = project.join(SKILL.0);
-    if !skill.exists() {
-        files.push((skill, SKILL.1.as_bytes()));
-    }
-    let access = project.join(ACCESS.0);
-    if !access.exists() {
-        files.push((access, ACCESS.1.as_bytes()));
+    for (path, text) in [SKILL, DAYS, ACCESS] {
+        let path = project.join(path);
+        if !path.exists() {
+            files.push((path, text.as_bytes()));
+        }
     }
     write_all(&files)?;
     read(project)?;

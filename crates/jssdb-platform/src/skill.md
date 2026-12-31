@@ -81,7 +81,7 @@ art: rohdaten
 datei: daten/absatz.csv
 trennzeichen: ";"            # sonst ","
 dezimalzeichen: ","          # sonst "."
-datumsformat: TT.MM.JJJJ     # sonst JJJJ-MM-TT; auch TT/MM/JJJJ, MM/TT/JJJJ
+datumsformat: TT.MM.JJJJ     # sonst JJJJ-MM-TT, liest auch 20270131; auch TT/MM/JJJJ, MM/TT/JJJJ
 zeichensatz: windows-1252    # sonst utf-8
 falsche_zeilen: aussortieren # sonst abbrechen; aussortierte stehen in plattform_fehler
 felder:
@@ -102,6 +102,8 @@ felder:
 ```
 
 **Mehrere Dateien einer Art:** `datei: daten/absatz_*.csv` lädt jede passende Datei als eigene Lieferung, in der Reihenfolge der Namen. Neue Dateien legt der Nutzer nur in den Ordner. `jahr: {typ: ganzzahl, aus_dateiname: ja}` in `felder` nimmt den Text, für den `*` steht.
+
+**Enthält eine Datei jedes Mal alles**, etwa ein Tabellenabzug, gehört `lieferung: vollstaendig` dazu. Sonst bleiben gelöschte Zeilen stehen.
 
 **Monate nebeneinander** werden beim Lesen zu Zeilen, also kein `UNION ALL`. Beide Felder stehen auch in `felder`:
 
@@ -182,6 +184,8 @@ sicht: absatz_sicht
 vereint: [absatz]            # mehrere möglich; fehlende Spalten bleiben leer
 ```
 
+Ändern sich Stammdaten, Hierarchien oder Beziehungen (Abteilung, Stelle, Person) mit der Zeit, zeigt ein Bericht verschiedene Stichtage oder nimmt eine Rolle ihre Werte aus einer Tabelle, dann lies zuerst `stichtage.md` in diesem Ordner.
+
 **Hierarchie** (freiwillig): Knoten in beliebiger Tiefe über den Werten eines Merkmals. Frag den Nutzer nach der Gliederung.
 
 ```yaml
@@ -194,8 +198,8 @@ baum:
     - B                      # Wert direkt unter Lebensmittel
 ```
 
-Statt `baum` geht `tabelle: NAME`: ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`. Ändert sich der Baum mit der Zeit, ist der Schlüssel `[knoten, gueltig_ab]` mit einem `datum`.
-Im Bericht steht die Hierarchie statt des Merkmals in den Zeilen: `zeilen: [sortiment]`. In einer Rolle erlaubt `werte: {sortiment: [Obst]}` alles unter dem Knoten, nur mit `baum`. Was fehlt, steht unter `(nicht zugeordnet)`.
+Statt `baum` geht `tabelle: NAME`: ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`.
+Im Bericht steht die Hierarchie statt des Merkmals in den Zeilen: `zeilen: [sortiment]`. In einer Rolle erlaubt `werte: {sortiment: [Obst]}` alles unter dem Knoten. Was fehlt, steht unter `(nicht zugeordnet)`.
 
 **Bericht:** Felder der Stammdaten stehen zur Verfügung, als stünden sie in der Sicht.
 
@@ -289,8 +293,6 @@ sperren: nein                # ja: darf Planungen sperren, die die Rolle ganz si
 ```
 
 Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vertrieb`. Der Befehl zeigt ein Passwort, das nicht in den Chat gehört. Lies nie den Ordner `zugang/`.
-
-Gelten Stammdaten nur für eine Zeit, ist der Schlüssel `[produkt, gueltig_ab]` mit `gueltig_ab` als Merkmal vom Typ `datum`. Berichte nehmen den Stand von heute oder den von `stichtag: 2027-01-31`.
 
 ## Vorsicht
 
