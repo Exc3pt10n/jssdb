@@ -153,20 +153,23 @@ Läuft JSSDB selbst nicht, kann es das niemandem melden. Lass die Adresse deshal
 
 ## Viele Daten
 
-Berichte brauchen nicht alle Daten im Arbeitsspeicher. JSSDB liest nur die Spalten, die ein Bericht braucht, und behält sie, solange Platz ist. Laden braucht deutlich mehr. Gemessen am 31. Dezember 2026 unter Linux mit 4 Kernen und erfundenen Messwerten, fünf Spalten, 12 Millionen Zeilen:
+Tabellen dürfen größer sein als der Arbeitsspeicher. JSSDB liest CSV- und Parquet-Dateien und Datenbanken stückweise und legt beim Rechnen Zwischenstände auf die Platte. Gemessen am 31. Dezember 2026 unter Linux mit 4 Kernen, mit einer einzigen Datei aus 12 Millionen erfundenen Messwerten (424 MB, fünf Spalten) und höchstens 1 GB Speicher für JSSDB:
 
 | Was | Speicher | Dauer |
 |---|---|---|
-| 6 Dateien mit je 2 Millionen Zeilen, eine je Lauf | 1,4 bis 3 GB | 11 bis 24 Sekunden je Lauf |
-| alles neu berechnen mit `--neu` | 7,2 GB | nicht gemessen |
-| ein Bericht über alle Zeilen, mit nur 500 MB Speicher | 0,45 GB | 0,7 Sekunden |
-| eine einzige Datei mit 12 Millionen Zeilen | | **scheitert** |
+| `vorschlag` für die Datei | 115 MB | 2 Sekunden |
+| erster Lauf | 597 MB | 39 Sekunden |
+| alles neu berechnen mit `--neu` | 727 MB | 51 Sekunden |
+| Lauf ohne neue Daten | 189 MB | 1 Sekunde |
+| Bericht über alle Zeilen nach Monaten | 287 MB | 0,5 Sekunden |
 
-Daraus folgt:
+Ist mehr Speicher da, nimmt JSSDB ihn auch: `--neu` brauchte ohne Grenze 4,3 GB und 46 Sekunden.
 
-- **Teile große Dateien,** etwa nach Monaten. Bis 2 Millionen Zeilen je Datei gingen glatt.
-- **Rechne für `--neu` mit mehr Speicher** als für den täglichen Lauf. Dasselbe gilt, wenn du die Umrechnung einer großen Tabelle änderst, denn auch dann wird alles neu berechnet.
-- **Eine Abfrage darf höchstens 2 GiB belegen.** Braucht sie mehr, bricht sie mit einer Meldung ab, und nichts ist verändert. Bei Berichten hilft dann ein Filter.
+Darauf kommt es an:
+
+- **Prüfe bei großen Dateien den Vorschlag genauer.** Ab 32 MB sieht sich `vorschlag` nur Stellen aus der ganzen Datei an und sagt das. Was nicht passt, meldet der erste Lauf.
+- **In den Speicher passen muss weiterhin,** was ein Lauf aus Excel-Dateien oder laufenden Nachrichten liest, was er aussortiert, gespeicherte Zeilen, die mit `ueberlappung` noch einmal kommen, und die Zeilen eines Berichts. Teile sehr große Excel-Dateien auf oder speichere sie als CSV. Bei Berichten hilft ein Filter.
+- **Reicht der Speicher für eine Abfrage nicht,** bricht sie mit einer Meldung ab, und nichts ist verändert.
 - **Geht dem Rechner der Speicher aus,** beendet das Betriebssystem JSSDB mitten im Lauf. Die Tabellen bleiben dabei, wie sie vorher waren.
 
 ## Sichern und wiederherstellen
@@ -209,7 +212,7 @@ Geschrieben: …
 AICA fragt einmal je Anleitung, ob sie gelten soll.
 ```
 
-Gibt es Probleme, geh zum alten Programm zurück. Kann es die Datenbank nicht mehr öffnen, nimm die Sicherung von vorher.
+Gibt es Probleme, geh zum alten Programm zurück. Meldet es `unsupported storage format version 2`, hat die neue Version die Datenbank schon komprimiert gespeichert. Dann nimm die Sicherung von vorher.
 
 ## Wer hat was geändert
 
@@ -229,7 +232,7 @@ Auf der Seite kann niemand das Protokoll ändern. Es ist aber eine Datei im Proj
 |---|---|
 | `the database is open elsewhere` | Die Seite oder ein anderer Befehl benutzt die Datenbank. Lade auf der Seite oder beende sie |
 | `für andere Rechner braucht es ein Zertifikat …` | `--adresse` verlangt Zertifikat, Schlüssel und mindestens einen Nutzer |
-| `dafür reicht der Speicher nicht …` | Eine Datei ist zu groß oder ein Bericht zu breit, siehe [Viele Daten](#viele-daten) |
+| `dafür reicht der Speicher nicht …` | Ein Lauf liest zu viel auf einmal oder ein Bericht hat zu viele Zeilen, siehe [Viele Daten](#viele-daten) |
 | Ein Lauf scheitert | Nichts ist gespeichert. Die Seite **Ladeläufe** nennt Tabelle, Datei und Zeile. Behebe die Ursache und wiederhole den Lauf |
 | Berichte zeigen keine Namen | Der Lauf warnt mit „stehen nicht in den Stammdaten“. Meist schreiben zwei Systeme Nummern verschieden, etwa mit und ohne führende Nullen |
 | Alle Nutzer haben ihr Passwort verloren | `jssdb app nutzer PROJEKT NAME --neues-passwort` auf dem Rechner, auf dem JSSDB läuft |
