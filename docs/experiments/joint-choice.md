@@ -182,11 +182,13 @@ Same machine, same engine. Version 2 of mimalloc from here on, because version 3
 |---|---|---|---|---|
 | 6 | New positive control, mimalloc 2 | passed, drift +0.1%, joint saves 18.4% | passed, drift +0.2%, joint saves 0.0% | does not count, drift -5.1% |
 | 7 | mimalloc keeps freed memory | does not count, drift -8.3% | not run | not run |
+| 8 | Runs spread over ten passes, see below | passed, drift -0.1%, joint saves 16.8% | passed, drift -0.1%, joint saves 0.0% | stopped after 94 s, too little memory |
 
 - **The main measurement of attempt 6 showed that joint saves 0.0%** at 10, 100 and 1,000 passes. It decides nothing, but it was
   seen before the changes below were made. They are the same for all kernels and layouts.
 - **Returning memory to Windows** makes times longer and less even. In a separate run of six queries, `MIMALLOC_PURGE_DELAY=-1` made
-  most groupings about 20% faster and cut their spread. All runs use it from attempt 7 on.
+  most groupings about 20% faster and cut their spread. Attempts 7 and 8 used it. With it the main measurement needed more than
+  the 32 GB of the machine, so later attempts do without.
 - **Some pairs stay on another level** for as long as a layout is in use, while others in the same rounds do not. In attempt 7 one
   grouping took 42 instead of 36 ms in all ten runs and caused nearly all of the drift. The cause is not known.
   Ten runs in a row are then little more than one sample.
