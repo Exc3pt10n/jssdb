@@ -100,15 +100,41 @@ pub fn guarded<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T
     let failed = |e: io::Error| format!("{}: {e}", dir.display());
     if !dir.is_dir() {
         create_private_dir(dir).map_err(failed)?;
+        same_owner(dir, dir.parent()).map_err(failed)?;
     }
     // Passwords do not belong into Git, whatever the project ignores.
     let ignore = dir.join(".gitignore");
     if !ignore.exists() {
-        fs::write(&ignore, "*\n").map_err(failed)?;
+        fs::write(&ignore, "*\n").and_then(|()| same_owner(&ignore, Some(dir))).map_err(failed)?;
     }
     let lock = File::create(dir.join("sperre")).map_err(failed)?;
+    same_owner(&dir.join("sperre"), Some(dir)).map_err(failed)?;
     lock.lock().map_err(failed)?;
     f()
+}
+
+/// An administrator may change users while the platform runs under a name of its own. Without this
+/// it could not read the files any longer, and nobody could sign in.
+#[cfg(unix)]
+fn same_owner(path: &Path, like: Option<&Path>) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, chown};
+    let like = match like {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let (is, wanted) = (fs::metadata(path)?, fs::metadata(like)?);
+    if (is.uid(), is.gid()) == (wanted.uid(), wanted.gid()) {
+        return Ok(());
+    }
+    match chown(path, Some(wanted.uid()), Some(wanted.gid())) {
+        // Only an administrator can, and others need not.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        done => done,
+    }
+}
+#[cfg(not(unix))]
+fn same_owner(_: &Path, _: Option<&Path>) -> io::Result<()> {
+    Ok(())
 }
 
 /// Write a file that only its owner can read. It takes the place of the old one in one step.
@@ -118,6 +144,7 @@ pub fn write_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     let mut file = create_private(&new).map_err(failed)?;
     file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)?;
     drop(file);
+    same_owner(&new, Some(dir)).map_err(failed)?;
     fs::rename(&new, dir.join(name)).map_err(failed)
 }
 
