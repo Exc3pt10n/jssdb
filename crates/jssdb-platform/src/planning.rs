@@ -14,7 +14,7 @@ use jssdb_persist::Store;
 use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// More would fit neither a screen nor a browser.
@@ -148,7 +148,7 @@ fn grouped(traits: &[&str], measure: &str, from: &str, db: &Database) -> Result<
     Ok((result.schema.fields, out))
 }
 
-fn planned(name: &str, plan: &Planning, version: &str, db: &Database) -> Result<(Vec<Field>, BTreeMap<Key, i64>), String> {
+pub fn planned(name: &str, plan: &Planning, version: &str, db: &Database) -> Result<(Vec<Field>, BTreeMap<Key, i64>), String> {
     let table = Journal::table(name);
     if db.table(&table).is_none() {
         return Err("für diese Planung gibt es noch keine Daten. Zuerst: jssdb app ausfuehren".into());
@@ -200,7 +200,7 @@ fn state<'a>(planned: impl Iterator<Item = (&'a Key, &'a i64)>) -> String {
 /// The sums of `ist` for one planning. They stay right until the next run.
 #[derive(Debug)]
 pub struct Actual {
-    sums: BTreeMap<Key, i64>,
+    pub sums: BTreeMap<Key, i64>,
     texts: Vec<HashMap<String, String>>,
     /// The day of the `Stammdaten`. On another one both may differ.
     pub day: i64,
@@ -214,9 +214,24 @@ pub fn actual(p: &Project, name: &str, db: &Database) -> Result<Actual, String> 
     Ok(Actual { sums: sums(plan, &plan.measure.0, &from, db)?.1, texts, day })
 }
 
-fn gate<'a>(p: &Project, plan: &Planning, reach: &'a Reach, db: &Database) -> Result<Gate<'a>, String> {
+pub fn gate<'a>(p: &Project, plan: &Planning, reach: &'a Reach, db: &Database) -> Result<Gate<'a>, String> {
     let traits: Vec<_> = plan.traits.iter().map(|(t, _)| t.as_str()).collect();
     Gate::new(reach, p, &traits, today(), db)
+}
+
+/// Whether a form with these keys can be shown, where the first `traits` values make a row.
+pub fn fits_form<'a>(keys: impl Iterator<Item = &'a Vec<Value>>, traits: usize) -> Result<(), String> {
+    let down = traits.saturating_sub(1).max(1);
+    let (mut rows, mut across) = (BTreeSet::new(), BTreeSet::new());
+    for key in keys {
+        rows.insert(Key(key[..down].to_vec()));
+        across.insert(Key(key[down..].to_vec()));
+    }
+    if rows.len() > MAX_ROWS || across.len() > MAX_ACROSS {
+        return Err(format!(
+            "danach hätte die Planung {} Zeilen und {} Spalten. Höchstens {MAX_ROWS} und {MAX_ACROSS} lassen sich anzeigen", rows.len(), across.len()));
+    }
+    Ok(())
 }
 
 /// The form, with only the cells within `reach`.
@@ -314,7 +329,7 @@ pub struct Done {
     pub entries: Vec<Written>,
 }
 
-const LOCKED: &str = "hier ist die Planung gesperrt";
+pub const LOCKED: &str = "hier ist die Planung gesperrt";
 
 /// One new value in a form.
 #[derive(Clone, Debug)]
@@ -528,7 +543,7 @@ pub fn take_back(p: &Project, name: &str, version: &str, done: &Done, reach: &Re
     Ok(Done { message: format!("Zurückgenommen. Geänderte Werte: {}.", entries.len()), entries })
 }
 
-fn append(name: &str, version: &str, entries: &[Written], user: &str, store: &mut Store) -> Result<(), String> {
+pub fn append(name: &str, version: &str, entries: &[Written], user: &str, store: &mut Store) -> Result<(), String> {
     append_to(name, &[(version, entries)], user, store)
 }
 

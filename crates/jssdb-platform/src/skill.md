@@ -205,6 +205,26 @@ szenarien:                   # freiwillig: speichert nur die Abweichung von eine
   optimistisch: plan
 ```
 
+**Funktion** (freiwillig): rechnet auf Knopfdruck neue Planwerte aus, etwa Vorjahr plus Prozent.
+
+```yaml
+# funktionen/vorjahr_plus.yaml
+funktion: vorjahr_plus
+planung: absatzplanung
+bezeichnung: Vorjahr plus Prozent
+eingaben:                    # freiwillig: Felder auf der Seite, in der Abfrage :name
+  prozent: {typ: "dezimal(5,2)", vorgabe: 5, bezeichnung: Prozent}
+aus: funktionen/vorjahr_plus.sql
+```
+
+```sql
+-- funktionen/vorjahr_plus.sql
+SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FROM ist
+```
+
+Die Abfrage liefert genau die Merkmale der Planung und ihre Kennzahl, höchstens eine Zeile je Kombination. `ist`, `aktuell` (die Version, die der Nutzer gerade bearbeitet) und jede Version unter ihrem Namen sind Tabellen mit diesen Spalten. Andere Tabellen des Modells gehen auch, aber ohne die Rechte des Nutzers.
+Was die Abfrage nicht liefert, bleibt. Die Plattform rundet das Ergebnis auf die Stellen der Kennzahl. Ganzzahl durch Ganzzahl schneidet ab, teile dann durch `100.0`.
+
 **Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. Er wirkt nur, solange `jssdb app starten .` läuft.
 
 **Rolle** (freiwillig): was jemand sehen und tun darf. Was keine Rolle erlaubt, ist verboten. Die Rolle `alles` gibt es immer.

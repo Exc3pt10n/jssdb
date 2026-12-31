@@ -3,6 +3,7 @@
 use crate::access::EVERYTHING;
 use crate::build::{ERRORS, STATE, journal_schema, table_schema};
 use crate::database::{check_insert, describe, ident, query};
+use crate::functions;
 use crate::hierarchy;
 use crate::model::{Hierarchy, Journal, Kind, Planning, Problem, Project, Role, Rule, Selection, Source, Table, Trait, Type, hint};
 use jssdb_sql::SqlError;
@@ -508,6 +509,22 @@ impl Checker<'_> {
                 && f.ty != jssdb_types::DataType::Int64
             {
                 self.problem(&file, plan.measure.1, "geplant werden können nur ganze Zahlen und Dezimalzahlen, weil Summen genau stimmen müssen");
+            }
+        }
+        for (name, f) in &p.functions {
+            let (file, (of, line)) = (format!("funktionen/{name}.yaml"), &f.planning);
+            let Some(plan) = p.plannings.get(of) else {
+                let hint = hint(of, p.plannings.keys().map(String::as_str));
+                self.problem(&file, *line, format!("die Planung '{of}' gibt es nicht{hint}"));
+                continue;
+            };
+            if plan.writable().any(|v| v == functions::CURRENT) {
+                self.problem(&file, *line, format!("in Funktionen heißt '{0}' die Version, die gerade bearbeitet wird. Die Version '{0}' von '{of}' braucht einen anderen Namen", functions::CURRENT));
+            }
+            // Without the columns, something is wrong with the planning, which was reported.
+            let Some(fields) = functions::fields(p, plan) else { continue };
+            for (line, m) in functions::problems(f, plan, &fields, p.empty_database()) {
+                self.problem(&f.sql.0, line, m);
             }
         }
     }

@@ -37,6 +37,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `hierarchien/` | Trees over the values of a `merkmal`, optional |
 | `berichte/` | Rows, columns and sums |
 | `planungen/` | What can be planned |
+| `funktionen/` | Queries that compute planned values, optional |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
 | `zugang/` | Users with hashed passwords, and the databases with theirs. Keeps itself out of Git |
@@ -166,6 +167,31 @@ If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row h
 
 **Levels** can simply be attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything.
 
+### Planning functions
+
+A function computes new values for a planning, such as last year with some percent more. The page offers it above the form, with a field for each of its `eingaben`.
+
+```yaml
+# funktionen/vorjahr_plus.yaml
+funktion: vorjahr_plus
+planung: absatzplanung
+bezeichnung: Vorjahr plus Prozent
+eingaben:                    # optional: typed on the page, ':name' in the query
+  prozent: {typ: "dezimal(5,2)", vorgabe: 5, bezeichnung: Prozent}
+aus: funktionen/vorjahr_plus.sql
+```
+
+```sql
+-- funktionen/vorjahr_plus.sql
+SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FROM ist
+```
+
+- The query yields the `Merkmale` of the planning and its `Kennzahl`, at most one row for each combination. It may read `ist`, `aktuell` (the version that is being edited, with the draft if it is one) and every version by its name. These hide tables of the model with the same names.
+- A row sets the value of its cell. Cells without a row, or with NULL, stay as they are. All values are stored in one step, or none, and **Rückgängig** takes them back together.
+- Results are rounded to the decimal places of the `Kennzahl`, half away from zero. So a sum can differ from the exact one by the rounding of its parts. An integer divided by an integer is cut off by the database before that; divide by `100.0`.
+- Whoever may plan may use the functions of the planning. `ist` and the versions contain only what they may see, and other cells are not changed. **Other tables of the model are read in full**, so a query could show somebody values that their role does not allow.
+- Locked values stay, and the message says how many.
+
 ### Hierarchies
 
 A hierarchy is a tree of any depth over the values of one `merkmal`. Branches can be of different length, and a `merkmal` can have several hierarchies.
@@ -183,7 +209,7 @@ baum:
 
 Large ones can come from a table instead, which is loaded like any other: `tabelle: kostenstellen_baum` in place of `baum`. It must be a `bestand` with `schluessel: [knoten]` and `felder: [eltern]`, or `[eltern, bezeichnung]`, all of the type `text`. A row without `eltern` stands at the top, and so does a parent that has no row. A row that nothing is below is a value. One with something below it can be both: what is booked on it stands below it as a line of its own. Nodes in a circle are an error in every report that uses the hierarchy.
 
-- **In a report** the name of the hierarchy stands in `zeilen` in place of the `merkmal`: `zeilen: [sortiment]`. Each node gets a line with its sum, and its values follow below it. Only one per report, and not in `spalten`.
+- **In a report** the name of the hierarchy stands in `zeilen` in place of the `merkmal`: `zeilen: [sortiment]`. Each node gets a line with its sum, and its values follow below it. On the page nodes can be folded. Only one per report, and not in `spalten`.
 - **In a planning** `hierarchie: sortiment` adds the nodes to the form. The `merkmal` must be in `merkmale`, but not as the last one, which runs across. A sum entered on a node is spread over the values below it, like every other sum.
 - **In a role** a node allows all values below it: `werte: {sortiment: [Obst]}`. This needs a `baum`, because the content of a table would change rights unnoticed.
 
