@@ -27,7 +27,7 @@ pub enum What {
 }
 
 impl What {
-    const ALL: [What; 11] =
+    pub const ALL: [What; 11] =
         [What::Trait, What::Table, What::View, What::Hierarchy, What::Structure, What::Rates, What::Report, What::Overview, What::Planning, What::Function, What::Role];
 
     pub fn name(self) -> &'static str {
@@ -104,6 +104,8 @@ pub struct Affected {
     pub columns: BTreeSet<String>,
     pub file: String,
     pub line: usize,
+    /// The area that it belongs to.
+    pub area: Option<String>,
     /// What it depends on itself, if not what was asked for.
     pub through: Option<Part>,
 }
@@ -403,6 +405,11 @@ impl<'a> Uses<'a> {
         names.iter().map(|c| Part::column(part.what, &part.name, c)).collect()
     }
 
+    /// What is built on what directly, with the file and line that say so.
+    pub fn direct(&self) -> impl Iterator<Item = (&Part, &Part, &str, usize)> {
+        self.all.iter().map(|u| (&u.of, &u.by, u.file.as_str(), u.line))
+    }
+
     /// Everything that changes if one of these does, in the order of `What`.
     pub fn affected(&self, start: &[Part]) -> Vec<Affected> {
         let mut by_origin: HashMap<&Part, Vec<&Use>> = HashMap::new();
@@ -427,6 +434,7 @@ impl<'a> Uses<'a> {
                 if !asked.contains(&whole) {
                     let entry = out.entry(whole.clone()).or_insert_with(|| Affected {
                         part: whole.clone(),
+                        area: self.p.area_of(&whole).map(String::from),
                         columns: u.by.column.iter().cloned().collect(),
                         file: u.file.clone(),
                         line: u.line,
@@ -474,19 +482,7 @@ impl<'a> Uses<'a> {
             }
             return Ok(found);
         }
-        let keys: [(What, Vec<&String>); 11] = [
-            (What::Trait, p.traits.keys().collect()),
-            (What::Table, p.tables.keys().collect()),
-            (What::View, p.views.keys().collect()),
-            (What::Hierarchy, p.hierarchies.keys().collect()),
-            (What::Structure, p.structures.keys().collect()),
-            (What::Rates, p.rates.keys().collect()),
-            (What::Report, p.reports.keys().collect()),
-            (What::Overview, p.overviews.keys().collect()),
-            (What::Planning, p.plannings.keys().collect()),
-            (What::Function, p.functions.keys().collect()),
-            (What::Role, p.roles.keys().collect()),
-        ];
+        let keys = What::ALL.map(|w| (w, p.names(w)));
         let mut found: Vec<_> = keys.iter().filter(|(_, all)| all.iter().any(|n| *n == name)).map(|(w, _)| Part::new(*w, name)).collect();
         // A Merkmal reaches its columns by itself. A Kennzahl is nothing but its columns.
         if !p.traits.contains_key(name) {
@@ -501,6 +497,25 @@ impl<'a> Uses<'a> {
     }
 }
 
+impl Project {
+    /// The names of all parts of a kind.
+    pub fn names(&self, what: What) -> Vec<&String> {
+        match what {
+            What::Trait => self.traits.keys().collect(),
+            What::Table => self.tables.keys().collect(),
+            What::View => self.views.keys().collect(),
+            What::Hierarchy => self.hierarchies.keys().collect(),
+            What::Structure => self.structures.keys().collect(),
+            What::Rates => self.rates.keys().collect(),
+            What::Report => self.reports.keys().collect(),
+            What::Overview => self.overviews.keys().collect(),
+            What::Planning => self.plannings.keys().collect(),
+            What::Function => self.functions.keys().collect(),
+            What::Role => self.roles.keys().collect(),
+        }
+    }
+}
+
 fn listed(all: impl IntoIterator<Item = String>) -> String {
     all.into_iter().collect::<Vec<_>>().join(", ")
 }
@@ -511,7 +526,8 @@ pub fn show(all: &[Affected]) -> String {
     for a in all {
         let columns = if a.columns.is_empty() { String::new() } else { format!(", nur {}", listed(a.columns.iter().cloned())) };
         let through = a.through.as_ref().map_or(String::new(), |t| format!(" (über {})", t.name));
-        let _ = writeln!(o, "  {} {}{columns}: {}:{}{through}", a.part.what.name(), a.part.name, a.file, a.line);
+        let area = a.area.as_ref().map_or(String::new(), |a| format!(" [Bereich {a}]"));
+        let _ = writeln!(o, "  {} {}{columns}: {}:{}{through}{area}", a.part.what.name(), a.part.name, a.file, a.line);
     }
     o
 }
@@ -523,7 +539,8 @@ pub fn report(p: &Project, name: &str) -> Result<String, String> {
     let mut o = String::new();
     let wholes: Vec<_> = start.iter().filter(|s| s.column.is_none()).collect();
     for s in &wholes {
-        let _ = writeln!(o, "{} {}: {}/{}.yaml", s.what.name(), s.name, s.what.folder(), s.name);
+        let area = p.area_of(s).map_or(String::new(), |a| format!(" [Bereich {a}]"));
+        let _ = writeln!(o, "{} {}: {}/{}.yaml{area}", s.what.name(), s.name, s.what.folder(), s.name);
     }
     let columns: Vec<_> = start.iter().filter(|s| s.column.is_some()).map(|s| format!("{} {}", s.what.name(), s.name)).collect();
     if !columns.is_empty() {

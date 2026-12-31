@@ -150,7 +150,7 @@ fn an_english_ticket_file_becomes_another_model() {
     f.ok(&["ausfuehren", "@p"]);
     let sql = "SELECT a.team, SUM(t.minutes) FROM tickets t JOIN agenten a ON a.agent = t.agent GROUP BY a.team ORDER BY a.team";
     assert_eq!(f.query(sql), ["A|42", "B|45"]);
-    assert!(f.app(&["vorschlag", "@p", "@agenten.csv"]).unwrap_err().contains("gibt es im Projekt schon"));
+    assert!(f.app(&["vorschlag", "@p", "@agenten.csv"]).unwrap_err().contains("weitere Lieferung der Tabelle 'agenten_roh'"));
 }
 
 #[test]
@@ -183,7 +183,7 @@ fn columns_that_mean_the_same_get_one_name() {
     f.write("Kunden.csv", customers);
     let out = f.ok(&["vorschlag", "@p", "@Kunden.csv"]);
     assert!(out.contains("halte ich für das Merkmal 'kunde'") && out.contains("3 Werte kommen in beiden vor (hier gibt es 4 verschiedene, dort 3)"), "{out}");
-    assert!(out.contains("ergänze merkmale/kunde.yaml um: stammdaten: kunden"), "{out}");
+    assert!(f.read("p/merkmale/kunde.yaml").contains("\nstammdaten: kunden\n"), "{out}");
     assert!(f.read("p/umrechnungen/kunden.sql").contains("\"kunden_nr\" AS \"kunde\"") && !f.0.join("p/merkmale/kunden_nr.yaml").exists());
 
     // Only the values say so: that is a question, and its answer works as described.
@@ -484,7 +484,7 @@ fn assistants_get_a_guide_whose_examples_work() {
     let planning = std::fs::read_to_string(f.0.join("p/.agents/skills/jssdb-planung/SKILL.md")).unwrap();
     let beside = |file: &str| std::fs::read_to_string(path.with_file_name(file)).unwrap();
     // AICA loads at most this many characters at once.
-    assert!([&guide, &planning, &beside("quellen.md"), &beside("stichtage.md"), &beside("strukturen.md")].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
+    assert!([&guide, &planning, &beside("bereiche.md"), &beside("quellen.md"), &beside("stichtage.md"), &beside("strukturen.md")].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
     f.write(&format!("p/{GUIDE}"), "alt");
     f.write("noch.csv", "Kunde,Betrag\nA,1\n");
     f.ok(&["vorschlag", "@p", "@noch.csv"]);
@@ -1160,7 +1160,7 @@ fn the_page_shows_what_runs_did() {
     assert!(ask("POST", "/api/ausfuehren", "tabelle=absatz_roh").contains("200 OK"));
     assert_ne!(state(), before);
     let all = ask("GET", "/api/laeufe", "");
-    assert!(all.contains("\"anlass\":\"Seite\"") && all.contains("neu eingelesen"), "{all}");
+    assert!(all.contains("\"anlass\":\"Seite, nur absatz_roh\"") && all.contains("neu eingelesen"), "{all}");
     assert!(ask("GET", "/api/laeufe?anzahl=1", "").contains("\"mehr\":true"));
     assert!(ask("POST", "/api/ausfuehren", "tabelle=nichts").contains("'nichts' gibt es im Modell nicht"));
 
@@ -1581,12 +1581,12 @@ fn reports_use_master_data() {
     let f = sales();
     f.write("produkte.csv", "Produkt-Nr;Name;Gruppe\n0010;Schraube M4;Verbinder\n0020;Mutter M4;Verbinder\n0030;Hammer;Werkzeug\n");
     let out = f.ok(&["vorschlag", "@p", "@produkte.csv"]);
-    assert!(out.contains("ergänze merkmale/produkt_nr.yaml um: stammdaten: produkte, text: name"), "{out}");
-    f.change("p/merkmale/produkt_nr.yaml", "typ:", "stammdaten: produkte\ntext: name\ntyp:");
+    assert!(f.read("p/merkmale/produkt_nr.yaml").contains("\nstammdaten: produkte\ntext: name\n") && out.contains("steht in Berichten jetzt 'name'"), "{out}");
     // The group has master data of its own.
     f.write("gruppen.csv", "Gruppe;Bereich\nVerbinder;Metall\nWerkzeug;Handel\n");
     f.ok(&["vorschlag", "@p", "@gruppen.csv"]);
-    f.change("p/merkmale/gruppe.yaml", "typ:", "stammdaten: gruppen\ntyp:");
+    let group = f.read("p/merkmale/gruppe.yaml");
+    f.write("p/merkmale/gruppe.yaml", group.replace("text: bereich\n", ""));
     let report = "bericht: b\nsicht: absatz_sicht\nzeilen: [bereich, gruppe, produkt_nr]\nspalten: region\nkennzahlen: [menge]\nzwischensummen: ja\n";
     f.write("p/berichte/b.yaml", report);
     f.write("p/daten/absatz.csv", format!("{SALES}09.02.2027;0040;Neu;Nord;3;1,00\n"));
@@ -1617,7 +1617,7 @@ Gesamt: menge 359
     f.change("p/merkmale/gruppe.yaml", "stammdaten: gruppen", "stammdaten: absatz");
     let e = f.app(&["pruefen", "@p"]).unwrap_err();
     assert!(e.contains("'nam' steht nicht in 'felder' der Tabelle 'produkte', meinst du 'name'?"), "{e}");
-    assert!(e.contains("merkmale/gruppe.yaml:2: Stammdaten müssen ein Bestand mit dem Schlüssel [gruppe] sein"), "{e}");
+    assert!(e.contains("merkmale/gruppe.yaml:4: Stammdaten müssen ein Bestand mit dem Schlüssel [gruppe] sein"), "{e}");
 }
 
 #[test]
@@ -2382,7 +2382,7 @@ fn a_model_is_shipped_to_a_server() {
     let ship = |user: &str, password: &str, more: &[&str]| {
         let version = jssdb_platform::shipping::version(&f.0.join("p"))?;
         let files = jssdb_platform::shipping::files(&f.0.join("p"))?;
-        jssdb_platform::shipping::Client::new(&url, None)?.ship(user, password, &version, &files, more.first().copied())
+        jssdb_platform::shipping::Client::new(&url, None)?.ship(user, password, &version, (&files, None), more.first().copied())
     };
 
     assert!(ship("chef", &chef, &[]).unwrap_err().contains("nur ein Stand aus Git"));
@@ -2436,7 +2436,7 @@ fn a_server_can_begin_with_nothing_but_users() {
     let options = Options { tls: None, backups: Some(f.0.join("vorher")) };
     std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
     let files = jssdb_platform::shipping::files(&f.0.join("p")).unwrap();
-    let ship = |agreed: Option<&str>| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("chef", password, "1", &files, agreed);
+    let ship = |agreed: Option<&str>| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("chef", password, "1", (&files, None), agreed);
     let missing = ship(None).unwrap_err();
     assert!(missing.contains("fehlen noch Lieferungen") && missing.contains("daten/"), "{missing}");
     fs::create_dir(f.0.join("server/daten")).unwrap();
@@ -2491,7 +2491,7 @@ fn whoever_ships_learns_that_the_end_is_unknown() {
             }
         }
     });
-    let ship = |agreed| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("a", "b", "1", &std::collections::BTreeMap::default(), agreed).unwrap_err();
+    let ship = |agreed| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("a", "b", "1", (&std::collections::BTreeMap::default(), None), agreed).unwrap_err();
     assert!(ship(Some("0")).contains("ohne --ja"));
     assert!(!ship(None).contains("--ja"));
 }

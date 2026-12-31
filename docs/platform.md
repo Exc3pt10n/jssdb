@@ -21,7 +21,7 @@ jssdb app nutzer     verkauf anna --rollen vertrieb   let somebody sign in, with
 jssdb app starten    verkauf                reports and planning in the browser, until Ctrl+C
 ```
 
-`vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. It never overwrites a file. Run it again with another file and the same project to add tables; `Merkmale` with the same name and type are shared.
+`vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. Run it again with another file and the same project to add tables, or to [extend those that are there](#new-files-for-a-model-that-is-there); `Merkmale` with the same name and type are shared.
 
 It also looks for columns that mean the same under another name, such as `Kunde` in the orders and `Kunden-Nr` in the file of the customers, by comparing the values with those in the files of the project. If at least three values and nine tenths of the smaller set are equal and the names are similar, the column gets the name of the `Merkmal`, and `vorschlag` says so. If only the values or only the names speak for it, or two columns match the same `Merkmal`, it asks and says what to change. Not compared are `Kennzahlen`, dates, tables from databases (there only similar names lead to a question) and files with more than 100 MB altogether.
 
@@ -37,7 +37,7 @@ Months in text, such as `02.2027` or `2027-02`, become numbers like 202702 under
 
 An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1. A line that begins with `Hinweis:` is no error: the model works, but a chart in it would be hard to read, or a name may mean something else than you think.
 
-`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `quellen.md` tells about databases as sources, `stichtage.md` tells about relations and key dates, and `strukturen.md` about lines of your own. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
+`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `quellen.md` tells about databases as sources, `bereiche.md` about areas, `stichtage.md` tells about relations and key dates, and `strukturen.md` about lines of your own. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
 
 ## Finding what there is
 
@@ -66,6 +66,69 @@ Davon hängt ab:
 ```
 
 Queries are followed column by column. A column in a condition or in a join decides which rows there are, so everything that comes from the table depends on it. Roles that may see all reports (`alle`) are not listed. All three also work while the model has mistakes, and say so.
+
+### New files for a model that is there
+
+`vorschlag` first looks whether a file belongs to something that the model has:
+
+| The file | What `vorschlag` does |
+|---|---|
+| fits a table of the kind `rohdaten`, with the same columns | says so and creates nothing: it is one more delivery |
+| fits one and has more columns | adds them to it, to the table computed from it and to the query between them |
+| has one row per value of a `Merkmal` that has no `stammdaten` | makes the new table its `stammdaten` |
+| the same, but there are `stammdaten` already | adds the new columns to them, with a `LEFT JOIN` around their query |
+| has figures and shares a `Merkmal` with a view | creates tables and asks whether they belong into that view, so that one report shows both |
+
+It only adds lines to files and prints each of them under `Ergänzt:`. If the model would have mistakes afterwards, everything stays as it was, and a question says what to add by hand. That is also so for queries that sum up, because only a person knows how the new column goes along. A delivery in `daten/` is never replaced. `--name` with another name leads to a model of its own.
+
+### Areas
+
+One project can hold several subjects, such as sales and logistics, that share customers, plants and employees. Each subject can be an area, described in `bereiche/logistik.yaml`:
+
+```yaml
+bereich: logistik
+bezeichnung: Logistik
+beschreibung: Transporte und Lager   # optional
+freigabe: [bestaende]                # what other areas may use, nothing without it
+alle_minuten: 15                     # optional, or taeglich: ["05:00"]: loads only this area
+```
+
+Every other file of the model can say `bereich: logistik`. Without it a part is shared: everybody may use it. A project without areas stays as it is.
+
+- **An area uses from another one only what that one releases.** `pruefen` refuses everything else and names both ways out, to release the part or to share it. A released table or `sicht` brings its `Merkmale` along, and a `Merkmal` its `stammdaten`. So an area can rebuild everything else without breaking others.
+- **What is shared depends on no area.** The exception are shared roles, for people who work with several areas.
+- **Rights:** in a role with `bereich`, `alle` means all reports or plannings of that area, also those to come.
+- **Load times:** `jssdb app ausfuehren verkauf --bereich logistik` and the times in its file load the sources of the area and compute what follows from them, in other areas too. `gemeinsam` stands for all that is shared. Runs of the whole project still load everything.
+- **Shipping:** `jssdb app ausliefern ... --bereich logistik` replaces only the files of this area on the server. The server checks the result as a whole first, so an area that no longer fits to the others is refused and nothing changes. Ship what is shared first, with `--bereich gemeinsam`; it includes `zeitplan.yaml`. To move a part from one area to another, ship both or everything.
+- **New files:** `vorschlag --bereich logistik` puts tables, view, report and planning into the area. New `Merkmale` and the tables that describe them stay shared, so that others find them.
+
+`katalog`, `verwendung` and `vorschau` name the area of each part, so whoever changes a table sees which subjects it concerns.
+
+### What a change touches
+
+After the rows, `jssdb app vorschau` tells how the model differs from that of the last run, and so does the preview of `jssdb app ausliefern`:
+
+```
+Geändert seit dem letzten Lauf:
+  Tabelle bestellungen: neu gewicht_kg; anders berechnet umsatz
+Davon betroffen, bitte ansehen:
+  Tabelle monatswerte, nur umsatz: umrechnungen/monatswerte.sql:1
+  Bericht nach_region: berichte/nach_region.yaml:6 (über shop)
+```
+
+Columns that are only new touch nothing that is there. A query is compared column by column if just its `SELECT` list changed. If something behind `FROM` changed, all its columns count as others. Loaded data and entered plan values stay: a run refuses a change that would lose deliveries which are only in the database, or entries of a planning. What is taken out of the model stays in the database.
+
+### What is there twice
+
+`pruefen` and `katalog` point out, as hints and not as errors:
+
+- two tables of the kind `rohdaten` that read the same file or ask a database the same,
+- two tables with the same key that say the same about it, unless one is computed from the other,
+- a figure that two tables compute in different ways from the same `rohdaten`, such as with and without tax,
+- one column that is a `Merkmal` here and another one there, and `Merkmale` with names such as `kunde` and `kunden_nr`,
+- reports on one view that give two formulas the same name.
+
+If both are there on purpose, name the one in the `beschreibung` of the other and say how they differ. Then the hint disappears, and whoever reads the model next knows why. At most ten are shown. Two queries that differ only in which rows they leave out are not found.
 
 ## Files
 
@@ -109,6 +172,7 @@ dezimalzeichen: ","          # default "."
 datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT, which also reads 20270131; also TT/MM/JJJJ, MM/TT/JJJJ; months only: MM.JJJJ, MM/JJJJ, JJJJ-MM (their first day)
 zeichensatz: windows-1252    # default utf-8
 falsche_zeilen: aussortieren # default abbrechen
+hoechstens_alt: 26 Stunden    # tell people if it stays unchanged for longer, see below
 felder:
   datum: datum
   produkt: {typ: text, spalte: "Produkt-Nr"}   # spalte: heading in the file
@@ -729,6 +793,37 @@ The page **Ladeläufe** shows the same to everybody with `laden: ja`: the run th
 How fresh a table is: when it last changed, how far the column in `neu_ab` reaches, how many rows are set aside, and since when loading it fails. While `starten` runs, it has the database, so the command line cannot read it; use the page then.
 
 About 10,000 runs and 20,000 rows of `plattform_schritte` are kept. Then the oldest go, except the last whole run and the last good step of each table. `jssdb app protokoll` shows only the runs that are left, too.
+
+### Messages when data do not load
+
+Whoever looks after the data can be told by mail or in a channel of Microsoft Teams:
+
+```
+jssdb app nachricht verkauf team teams                     asks for the address of the webhook
+jssdb app nachricht verkauf it smtp://lader@mail.firma.de:587 --an it@firma.de,chef@firma.de --von jssdb@firma.de
+jssdb app nachricht verkauf it --testen                    send a trial
+jssdb app nachricht verkauf it --loeschen                  no more messages
+```
+
+A message goes out while `starten` runs, when
+
+- **a run fails,** also one that somebody started on the page. A run of one table (`--tabelle`) does not count, one of an area is told with the name of the area, and a source that is asked every few seconds only after five minutes.
+- **a run did not begin** 15 minutes after its time, or two hours if another one is still under way. This looks at `zeitplan.yaml`, not at the times of areas. If the platform was not running then, the message comes with its next start, which makes up for the run.
+- **data are too old.** `hoechstens_alt` in a table of `rohdaten` says how long it may stay without a change: `30 Minuten`, `26 Stunden` or `7 Tage`. The page and `jssdb app laeufe` show it, too.
+
+**Once for each trouble, and once when it is over.** If the same comes back soon, it is told again after 15 minutes at the earliest, then after 30, up to 12 hours; after a calm day it counts as new. If a message cannot be sent, the page **Ladeläufe** says why, and it is tried again after 1, 2, 4 and up to 60 minutes.
+
+**What is in it:** the project, the computer, the table with its file or source, and since when. No values from the data and no text of an error, because that can quote a row. The page shows those.
+
+**Secrets.** Addresses, recipients and passwords are only in `zugang/nachrichten.yaml` on each computer: not in Git, not in backups, not in the protocol. So a test server does not write to the people of the live one. Whoever knows the address of a webhook can write to its channel. The password or the address can also come from the environment variable `JSSDB_PASSWORT`.
+
+**Teams.** In the channel choose *Workflows* and the template that posts to a channel when a webhook request is received, and copy its address. The old connectors (*Incoming Webhook*) were retired by Microsoft in May 2026. An HTTPS proxy is taken from `HTTPS_PROXY`.
+
+**Mail.** `smtp://` asks for encryption before anything else and gives up without it, `smtps://` is encrypted from the beginning (port 465). `--ca DATEI` trusts another certificate authority besides those of the system. `--unverschluesselt` is for a server in the own network that wants no password. Microsoft 365 turns off signing in with a password for sending mail, for existing customers by default from the end of December 2026; use a mail relay of the company or Teams there. OAuth is not built.
+
+**Not noticed:** the platform cannot tell anybody that it is not running itself. Let the monitoring of the server watch its port.
+
+Tried with stand-ins for a mail server and a webhook, not with Teams or Exchange themselves.
 
 ### Schedule
 
