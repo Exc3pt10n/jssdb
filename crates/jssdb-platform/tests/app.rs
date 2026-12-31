@@ -131,6 +131,11 @@ fn numbers_that_name_something_are_not_summed() {
     assert!(!f.ok(&["vorschlag", "@p", "@Auftraege_1.csv"]).contains("nächste Lieferung"));
     let table = f.read("p/tabellen/auftraege_1.yaml");
     assert!(table.contains("schluessel: [auftrag, position]\nfelder: [kunde]\nkennzahlen:\n  menge:"), "{table}");
+    // The product belongs to the line of the order, not to the key.
+    f.write("Lieferscheine.csv", "Auftrag;Position;Artikel-Nr;Menge\n1;1;0010;5\n1;2;0020;7\n2;1;0020;5\n2;2;0020;5\n");
+    f.ok(&["vorschlag", "@p", "@Lieferscheine.csv"]);
+    let table = f.read("p/tabellen/lieferscheine.yaml");
+    assert!(table.contains("schluessel: [auftrag, position]\nfelder: [artikel_nr]"), "{table}");
     f.ok(&["vorschlag", "@p", "@Stellen.csv"]);
     assert!(f.read("p/merkmale/kostenstelle.yaml").contains("stammdaten: stellen"));
     let out = f.ok(&["vorschlag", "@p", "@Auftraege_2.csv"]);
