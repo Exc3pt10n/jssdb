@@ -946,7 +946,7 @@ The times vary with the load of the shared machine: a second run of 200 people w
 
 - **What decides is the computing of reports.** It grows with the rows that a report reads. As many reports are computed at once as there are cores, and the others wait. Equal ones are computed once: an answer is kept until the data, the model or the day changes, for everybody who may see the same rows and figures. All kept answers together take at most 64 MB.
 - **At most 512 connections at a time.** Further ones wait until one is free. A page needs one only while it asks for something.
-- **Signing in** takes about 22 ms of computing for each person, one after another, because passwords are made slow to guess. 500 people at the same moment waited up to 11 seconds.
+- **Signing in** takes about 22 ms of one core and 19 MB for each person, because passwords are made slow to guess. All cores but one check them at the same time, as long as that needs at most a sixteenth of the memory. When 500 people signed in at the same moment, half of them were in after 2.6 seconds and the last one after 4.7. Whoever was already in opened a planning in 13 ms meanwhile. For one name passwords are checked one after another, so many tries at once do not get around the wait after five wrong ones.
 - **Not measured:** more rows with many people, other machines, real browsers in this number, a slow network, and longer than a minute at a time.
 
 ## Users and roles
