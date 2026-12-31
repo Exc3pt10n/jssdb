@@ -152,6 +152,30 @@ pub struct View {
     pub line: usize,
 }
 
+/// Part of a hierarchy, with its line in the file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    /// A value of the `Merkmal`, as somebody wrote it.
+    Value(String, usize),
+    Node { name: String, label: String, items: Vec<Item>, line: usize },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    Items(Vec<Item>),
+    /// A `Bestand` with the columns `knoten` and `eltern`.
+    Table((String, usize)),
+}
+
+/// `Hierarchie`: nodes above the values of a `Merkmal`, in any depth.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hierarchy {
+    pub of: (String, usize),
+    pub label: String,
+    pub source: Source,
+    pub line: usize,
+}
+
 /// A planning, its line, and the versions of it that a report shows.
 pub type Beside = (String, usize, Vec<(String, usize)>);
 
@@ -181,6 +205,8 @@ pub struct Planning {
     pub versions: Vec<(String, usize)>,
     /// Versions that hold only what differs from another one, which stands before them.
     pub scenarios: Vec<(String, String)>,
+    /// Nodes above the values of one of the `Merkmale`, each with its sum.
+    pub hierarchy: Option<(String, usize)>,
     pub line: usize,
 }
 
@@ -269,10 +295,18 @@ pub struct Project {
     pub traits: BTreeMap<String, Trait>,
     pub tables: BTreeMap<String, Table>,
     pub views: BTreeMap<String, View>,
+    pub hierarchies: BTreeMap<String, Hierarchy>,
     pub reports: BTreeMap<String, Report>,
     pub plannings: BTreeMap<String, Planning>,
     pub roles: BTreeMap<String, Role>,
     pub schedule: Option<Schedule>,
+}
+
+impl Project {
+    /// The `Merkmal` that a hierarchy is about, or the name itself.
+    pub fn base<'a>(&'a self, name: &'a str) -> &'a str {
+        self.hierarchies.get(name).map_or(name, |h| &h.of.0)
+    }
 }
 
 /// Lower-case ASCII letters, digits and underscores, starting with a letter.
@@ -349,6 +383,24 @@ impl Reader<'_> {
             self.problem(self.line, format!("die Angabe '{key}' fehlt"));
         }
         self.text(key)
+    }
+
+    /// Nodes with a list of values or with more nodes: `{Obst: [A, B], Rest: {Brot: [C]}}`. A list
+    /// can contain nodes too.
+    fn items(&mut self, node: Node) -> Vec<Item> {
+        let mut out = Vec::new();
+        match node.value {
+            Value::Text(t) if !t.is_empty() => out.push(Item::Value(t, node.line)),
+            Value::Text(_) => self.problem(node.line, "hier fehlen Werte oder Knoten, etwa [A, B]"),
+            Value::List(all) => all.into_iter().for_each(|n| out.extend(self.items(n))),
+            Value::Map(all) => {
+                for (name, n) in all {
+                    let line = n.line;
+                    out.push(Item::Node { label: name.clone(), name, items: self.items(n), line });
+                }
+            }
+        }
+        out
     }
 
     /// `plan: {absatzplanung: [plan, forecast]}`.
@@ -535,6 +587,7 @@ fn name_rule(name: &str) -> String {
 pub const TRAITS: (&str, &str) = ("merkmale", "merkmal");
 pub const TABLES: (&str, &str) = ("tabellen", "tabelle");
 pub const VIEWS: (&str, &str) = ("sichten", "sicht");
+pub const HIERARCHIES: (&str, &str) = ("hierarchien", "hierarchie");
 pub const REPORTS: (&str, &str) = ("berichte", "bericht");
 pub const PLANNINGS: (&str, &str) = ("planungen", "planung");
 pub const ROLES: (&str, &str) = ("rollen", "rolle");
@@ -570,6 +623,24 @@ impl Project {
             r.only(&["sicht", "vereint"]);
             Some(View { tables: r.required_list("vereint"), line: r.line })
         })?;
+        p.hierarchies = each(root, HIERARCHIES, &mut problems, |r| {
+            r.only(&["hierarchie", "merkmal", "bezeichnung", "baum", "tabelle"]);
+            let source = match (r.get("baum"), r.text("tabelle")) {
+                (Some(n), None) => Source::Items(r.items(n)),
+                (None, Some(t)) => Source::Table(t),
+                _ => {
+                    r.problem(r.line, "eine Hierarchie braucht entweder 'baum' oder 'tabelle'");
+                    return None;
+                }
+            };
+            let label = r.text("bezeichnung").map(|t| t.0);
+            Some(Hierarchy { of: r.required("merkmal")?, label: label.unwrap_or_default(), source, line: r.line })
+        })?;
+        for (name, h) in &mut p.hierarchies {
+            if h.label.is_empty() {
+                h.label.clone_from(name);
+            }
+        }
         p.reports = each(root, REPORTS, &mut problems, |r| {
             r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung"]);
             let mut column = r.list("spalten");
@@ -594,7 +665,7 @@ impl Project {
             Some(Report { view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, plans, deviation, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
-            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien"]);
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
                 if v == "ist" {
@@ -605,7 +676,7 @@ impl Project {
             }
             let scenarios = r.scenarios(&versions);
             let (view, measure) = (r.required("basis"), r.required("kennzahl"));
-            Some(Planning { view: view?, traits, measure: measure?, versions, scenarios, line: r.line })
+            Some(Planning { view: view?, traits, measure: measure?, versions, scenarios, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
         p.roles = each(root, ROLES, &mut problems, |r| {
             r.only(&["rolle", "berichte", "planungen", "werte", "laden", "sperren"]);

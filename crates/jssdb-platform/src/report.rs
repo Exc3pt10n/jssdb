@@ -3,7 +3,8 @@
 use crate::access::Reach;
 use crate::check::{texts, view_sql};
 use crate::database::{ident, query};
-use crate::model::{Project, Report};
+use crate::hierarchy::Tree;
+use crate::model::{Project, Report, Type};
 use crate::planning::{Key, planned_by};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
@@ -27,6 +28,10 @@ pub struct Pivot {
     pub lines: Vec<Line>,
     /// Texts for the values of `rows` and at the end of `column`.
     texts: Vec<HashMap<String, String>>,
+    /// The place of a hierarchy among `rows`. Its keys are texts, ready to be shown.
+    pub hierarchy: Option<usize>,
+    /// For each line its depth in the hierarchy, and whether it is a node. Empty without one.
+    pub places: Vec<(usize, bool)>,
 }
 
 /// Today in UTC, in days since 1970-01-01.
@@ -43,12 +48,12 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
         let names: Vec<_> = p.reports.keys().map(String::as_str).collect();
         format!("den Bericht '{name}' gibt es nicht. Vorhanden sind: {}", names.join(", "))
     })?;
-    let traits: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| ident(t)).collect();
+    let traits: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| ident(p.base(t))).collect();
     let sums = r.measures.iter().map(|(m, _)| format!("SUM({0}) AS {0}", ident(m)));
     let select: Vec<_> = traits.iter().cloned().chain(sums).collect();
     let (select, by) = (select.join(", "), traits.join(", "));
     let day = r.day.unwrap_or_else(today);
-    let needed: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| t.as_str()).collect();
+    let needed: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| p.base(t)).collect();
     let read: Vec<_> = needed.iter().copied().chain(reach.traits()).collect();
     let within = if *reach == Reach::All { String::new() } else { format!(" WHERE {}", reach.condition(p)) };
     let sql = format!("SELECT {select} FROM {} AS sicht{within} GROUP BY {by} ORDER BY {by}", view_sql(p, &r.view.0, &read, day));
@@ -82,10 +87,25 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
             cells[at * count..][..count].clone_from_slice(&l[all..]);
         }
     }
-    if r.subtotals {
-        lines = with_sums(lines, rows)?;
+    let mut texts: Vec<_> = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
+    let mut fields = fields.clone();
+    let hierarchy = r.rows.iter().position(|(t, _)| p.hierarchies.contains_key(t));
+    let mut places = Vec::new();
+    if hierarchy.is_some() || r.subtotals {
+        let tree = match hierarchy {
+            Some(at) => Some((at, Tree::read(p, &r.rows[at].0, db)?, &fields[at], &texts[at])),
+            None => None,
+        };
+        let mut out = Arranged { rows, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new() };
+        out.add(lines, 0, (0, false))?;
+        (lines, places) = (out.lines, out.places);
     }
-    let texts = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
+    if let Some(at) = hierarchy {
+        fields[at] = Type::TEXT.field(&r.rows[at].0, true);
+        texts[at] = HashMap::new();
+    } else {
+        places.clear();
+    }
     Ok(Pivot {
         texts,
         rows: fields[..rows].to_vec(),
@@ -93,6 +113,8 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
         across,
         measures: fields[all..].to_vec(),
         lines,
+        hierarchy,
+        places,
     })
 }
 
@@ -145,26 +167,74 @@ fn beside(p: &Project, r: &Report, needed: &[&str], reach: &Reach, day: i64, to:
     Ok(())
 }
 
-/// Behind each group of lines that agree in the outer `Merkmale` their sum, and one at the end.
-fn with_sums(lines: Vec<Line>, rows: usize) -> Result<Vec<Line>, String> {
-    let mut out: Vec<Line> = Vec::new();
-    // The open sum of everything, of the first Merkmal, and so on.
-    let mut open: Vec<Line> = Vec::new();
-    for (key, cells) in lines {
-        while open.last().is_some_and(|(k, _)| k[..] != key[..k.len()]) {
-            out.extend(open.pop());
+/// Lines with sums between them.
+struct Arranged<'a> {
+    rows: usize,
+    /// Behind each group of lines that agree in the outer `Merkmale` their sum, and one at the end.
+    subtotals: bool,
+    /// A hierarchy in place of a `Merkmal`, with the field and the texts of that.
+    tree: Option<(usize, Tree, &'a Field, &'a HashMap<String, String>)>,
+    lines: Vec<Line>,
+    places: Vec<(usize, bool)>,
+}
+
+impl Arranged<'_> {
+    /// Lines in order that agree in the first `depth` `Merkmale`.
+    fn add(&mut self, lines: Vec<Line>, depth: usize, place: (usize, bool)) -> Result<(), String> {
+        if depth == self.rows || lines.is_empty() {
+            self.places.extend(lines.iter().map(|_| place));
+            self.lines.extend(lines);
+            return Ok(());
         }
-        while open.len() < rows {
-            open.push((key[..open.len()].to_vec(), vec![Value::Null; cells.len()]));
-        }
-        for (_, sums) in &mut open {
-            for (s, c) in sums.iter_mut().zip(&cells) {
-                *s = add(s, c).ok_or("eine Summe wird zu groß")?;
+        let total = if self.subtotals { Some((lines[0].0[..depth].to_vec(), sum(lines.iter().map(|l| &l.1))?)) } else { None };
+        let mut groups: Vec<Vec<Line>> = Vec::new();
+        for l in lines {
+            match groups.last_mut() {
+                Some(g) if g[0].0[depth] == l.0[depth] => g.push(l),
+                _ => groups.push(vec![l]),
             }
         }
-        out.push((key, cells));
+        match self.tree.as_ref().filter(|t| t.0 == depth) {
+            None => groups.into_iter().try_for_each(|g| self.add(g, depth + 1, place))?,
+            Some((_, tree, field, texts)) => {
+                let present: Vec<Value> = groups.iter().map(|g| g[0].0[depth].clone()).collect();
+                let mut open = Vec::new();
+                for step in tree.steps(&present) {
+                    let name = match &step.node {
+                        Some((_, label)) => label.clone(),
+                        None => show_with(field, &step.values[0], texts),
+                    };
+                    // Lines that agree in everything else become one.
+                    let mut below: BTreeMap<Key, Vec<&Vec<Value>>> = BTreeMap::new();
+                    for v in &step.values {
+                        let group = present.iter().position(|p| p == v).map(|i| &groups[i]);
+                        for (key, cells) in group.into_iter().flatten() {
+                            let mut key = key.clone();
+                            key[depth] = Value::Utf8(name.clone());
+                            below.entry(Key(key)).or_default().push(cells);
+                        }
+                    }
+                    let lines = below.into_iter().map(|(k, all)| Ok((k.0, sum(all.into_iter())?))).collect::<Result<Vec<_>, String>>()?;
+                    open.push((lines, (step.level, step.node.is_some())));
+                }
+                open.into_iter().try_for_each(|(lines, place)| self.add(lines, depth + 1, place))?;
+            }
+        }
+        if let Some(total) = total {
+            self.places.push(place);
+            self.lines.push(total);
+        }
+        Ok(())
     }
-    out.extend(open.into_iter().rev());
+}
+
+fn sum<'a>(mut all: impl Iterator<Item = &'a Vec<Value>>) -> Result<Vec<Value>, String> {
+    let mut out = all.next().cloned().unwrap_or_default();
+    for cells in all {
+        for (s, c) in out.iter_mut().zip(cells) {
+            *s = add(s, c).ok_or("eine Summe wird zu groß")?;
+        }
+    }
     Ok(out)
 }
 
@@ -263,8 +333,12 @@ impl Pivot {
             }
         }
         let mut table = vec![head];
-        for (keys, cells) in &self.lines {
-            table.push(self.head(keys).into_iter().chain(self.measures.iter().cycle().zip(cells).map(|(f, v)| show_measure(f, v))).collect());
+        for (i, (keys, cells)) in self.lines.iter().enumerate() {
+            let mut head = self.head(keys);
+            if let (Some(at), Some((level, _))) = (self.hierarchy.filter(|at| *at < keys.len()), self.places.get(i)) {
+                head[at].insert_str(0, &"  ".repeat(*level));
+            }
+            table.push(head.into_iter().chain(self.measures.iter().cycle().zip(cells).map(|(f, v)| show_measure(f, v))).collect());
         }
         let width = |i: usize| table.iter().map(|l: &Vec<String>| l[i].chars().count()).max().unwrap_or(0);
         let widths: Vec<_> = (0..table[0].len()).map(width).collect();

@@ -34,6 +34,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `tabellen/` | Stored tables |
 | `umrechnungen/` | One `SELECT` per table that fills it |
 | `sichten/` | Tables one below the other, for reports. Stores nothing |
+| `hierarchien/` | Trees over the values of a `merkmal`, optional |
 | `berichte/` | Rows, columns and sums |
 | `planungen/` | What can be planned |
 | `rollen/` | Who may see and do what, optional |
@@ -141,7 +142,30 @@ Its `felder` are then available in every report and planning whose `sicht` has t
 
 If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one. A report uses the row of today (UTC), or of its `stichtag: 2027-01-31`; a planning always uses today. To keep what was true on the day of each booking, store the attribute with an `umrechnung`.
 
-**Hierarchies** are attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything. Hierarchies of unequal depth are not supported.
+**Levels** can simply be attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything.
+
+### Hierarchies
+
+A hierarchy is a tree of any depth over the values of one `merkmal`. Branches can be of different length, and a `merkmal` can have several hierarchies.
+
+```yaml
+hierarchie: sortiment        # in hierarchien/sortiment.yaml
+merkmal: produkt
+bezeichnung: "Sortiment"     # optional
+baum:
+  Lebensmittel:
+    - Obst: [A, B]           # a node with values
+    - C                      # a value directly below Lebensmittel
+  Technik: [D]
+```
+
+Large ones can come from a table instead, which is loaded like any other: `tabelle: kostenstellen_baum` in place of `baum`. It must be a `bestand` with `schluessel: [knoten]` and `felder: [eltern]`, or `[eltern, bezeichnung]`, all of the type `text`. A row without `eltern` stands at the top, and so does a parent that has no row. A row that nothing is below is a value. One with something below it can be both: what is booked on it stands below it as a line of its own. Nodes in a circle are an error in every report that uses the hierarchy.
+
+- **In a report** the name of the hierarchy stands in `zeilen` in place of the `merkmal`: `zeilen: [sortiment]`. Each node gets a line with its sum, and its values follow below it. Only one per report, and not in `spalten`.
+- **In a planning** `hierarchie: sortiment` adds the nodes to the form. The `merkmal` must be in `merkmale`, but not as the last one, which runs across. A sum entered on a node is spread over the values below it, like every other sum.
+- **In a role** a node allows all values below it: `werte: {sortiment: [Obst]}`. This needs a `baum`, because the content of a table would change rights unnoticed.
+
+Values that no node contains stand under `(nicht zugeordnet)`, so that nothing is missing from a sum. Nodes without data are left out. A value can stand in a tree only once. There is one state of a hierarchy, for all points in time.
 
 ## What a run does
 

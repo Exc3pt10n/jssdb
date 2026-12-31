@@ -138,6 +138,21 @@ sicht: absatz_sicht
 vereint: [absatz]            # mehrere möglich; fehlende Spalten bleiben leer
 ```
 
+**Hierarchie** (freiwillig): Knoten in beliebiger Tiefe über den Werten eines Merkmals. Frag den Nutzer nach der Gliederung.
+
+```yaml
+# hierarchien/sortiment.yaml
+hierarchie: sortiment
+merkmal: produkt
+baum:
+  Lebensmittel:
+    - Obst: [A]              # Knoten mit Werten
+    - B                      # Wert direkt unter Lebensmittel
+```
+
+Statt `baum` geht `tabelle: NAME`: ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`.
+Im Bericht steht die Hierarchie statt des Merkmals in den Zeilen: `zeilen: [sortiment]`. In einer Rolle erlaubt `werte: {sortiment: [Obst]}` alles unter dem Knoten, nur mit `baum`. Was fehlt, steht unter `(nicht zugeordnet)`.
+
 **Bericht:** Felder der Stammdaten stehen zur Verfügung, als stünden sie in der Sicht.
 
 ```yaml
@@ -162,6 +177,7 @@ basis: absatz_sicht
 merkmale: [produkt, monat]
 kennzahl: menge
 versionen: [plan, forecast]
+hierarchie: sortiment        # freiwillig: Knoten mit Summen, die man verteilen kann
 szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
   optimistisch: plan
 ```

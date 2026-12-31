@@ -145,7 +145,12 @@ async function open() {
 const asked = (at) => ({ name: at.name, version: at.version, ...(at.draft ? { entwurf: "ja" } : {}) });
 
 const head = (text, props = {}) => el("th", { scope: "col", textContent: text, ...props });
-const rowHead = (text) => el("th", { scope: "row", textContent: text });
+/** `level` is the depth in a hierarchy. */
+const rowHead = (text, level = 0) => {
+  const th = el("th", { scope: "row", textContent: text });
+  if (level) th.style.paddingLeft = `${12 + 18 * level}px`;
+  return th;
+};
 
 function showReport(r) {
   $("hinweis").textContent = r.kennzahlen.join(", ") + (r.spalte ? ` nach ${r.spalte}` : "");
@@ -155,14 +160,16 @@ function showReport(r) {
   for (const shown of r.werte) {
     for (const k of r.kennzahlen) top.append(head(!r.spalte ? k : single ? shown : `${shown} ${k}`));
   }
-  const lines = r.daten.map(([keys, cells, sum]) =>
-    el("tr", { className: sum ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c) => el("td", { textContent: c }))));
+  const lines = r.daten.map(([keys, cells, sum, level, node]) =>
+    el("tr", { className: sum || node ? "summe" : "" }, ...keys.map((k, i) => rowHead(k, i === r.hierarchie ? level : 0)), ...cells.map((c) => el("td", { textContent: c }))));
   $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines)));
 }
 
 const EMPTY = ["", ""];
 /** In place of a value: the sum over all of them. */
 const ALL = ["Summe", { alle: true }];
+/** Whether a field is a sum: over everything, or below a node of a hierarchy. */
+const isSum = (key) => key.some(([, v]) => v?.alle || v?.knoten !== undefined);
 const same = (a, b) => JSON.stringify(a.map((v) => v[1])) === JSON.stringify(b.map((v) => v[1]));
 
 /** Add to the answer of the server what the user added and nobody has filled yet. */
@@ -241,7 +248,7 @@ function showMask(at, m) {
     input.sent = plan;
     // A field that was filled again after an answer sends no "change", so leaving it counts too.
     for (const event of ["change", "blur"]) input.addEventListener(event, () => save(at, key, input));
-    const className = key.includes(ALL) ? "plan summe" : drafted ? "plan entwurf" : "plan";
+    const className = isSum(key) ? "plan summe" : drafted ? "plan entwurf" : "plan";
     return el("td", { className }, input, el("span", { className: "ist", textContent: actual }));
   };
   const top = el("tr", {}, ...m.zeilen.map((z) => head(z, { className: "links" })));
@@ -258,8 +265,9 @@ function showMask(at, m) {
     th.append(lock);
   });
   if (m.spalte) top.append(head("Summe"));
-  const lines = m.daten.map(([keys, cells, total], row) => {
-    const line = el("tr", {}, ...keys.map(([shown]) => rowHead(shown)));
+  const lines = m.daten.map(([keys, cells, total, level, node], row) => {
+    const line = el("tr", {}, ...keys.map(([shown], i) => rowHead(shown, i === m.hierarchie ? level : 0)));
+    if (node) line.className = "summe";
     cells.forEach((cell, column) => {
       line.append(field(cell, m.spalte ? [...keys, m.werte[column]] : keys, row, column));
     });
@@ -317,7 +325,7 @@ function save(at, key, input) {
   say("Speichert …");
   queue = queue.then(() => attempt(async () => {
     const values = [...Object.entries(asked(at)), ["gesehen", input.seen], ["neu", entry]];
-    for (const [, v] of key) values.push(v === null ? ["leer", ""] : v.alle ? ["alle", ""] : ["merkmal", v]);
+    for (const [, v] of key) values.push(v === null ? ["leer", ""] : v.alle ? ["alle", ""] : v.knoten !== undefined ? ["knoten", v.knoten] : ["merkmal", v]);
     let mask = null;
     let done = "";
     try {

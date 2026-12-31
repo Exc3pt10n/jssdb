@@ -50,6 +50,10 @@ th, td { padding: 6px 12px; border-bottom: 1px solid var(--linie); text-align: r
 thead th { position: sticky; top: 0; background: var(--flaeche); color: var(--leise); font-weight: 600; z-index: 1; }
 th[scope=row], th.links { text-align: left; }
 tbody th { font-weight: 500; }
+/* Whoever scrolls to the right still sees what a line is about. */
+tr > th:first-child { position: sticky; left: 0; background: var(--flaeche); }
+thead tr > th:first-child { z-index: 2; }
+tr.summe > th:first-child, tr > th.summe:first-child { background: var(--boden); }
 tr:last-child > * { border-bottom: 0; }
 .summe { font-weight: 600; background: var(--boden); }
 .ist { display: block; font-size: 12px; font-weight: 400; color: var(--leise); min-height: 1.45em; }
