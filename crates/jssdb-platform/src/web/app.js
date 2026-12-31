@@ -10,7 +10,8 @@ function el(tag, props = {}, ...children) {
 }
 
 function say(text, failed = false) {
-  $("meldung").textContent = text;
+  // Messages of the server go on behind a file and line in the terminal, so they begin small.
+  $("meldung").textContent = text.replace(/^[a-zäöü]+(?= )/, (word) => word[0].toUpperCase() + word.slice(1));
   $("meldung").className = failed ? "fehler" : "";
 }
 
@@ -124,7 +125,6 @@ function showApp() {
   $("nutzer").textContent = app.nutzer ?? "";
   $("laden").hidden = !app.laden;
   $("zum_protokoll").hidden = !app.protokoll;
-  document.title = app.name;
   $("projekt").textContent = app.name;
   const lines = [];
   if (app.letzter) lines.push(`Letzter Lauf: ${app.letzter[0]}, ${app.letzter[1]}`);
@@ -137,7 +137,7 @@ function showApp() {
   $("lauf").textContent = lines.join("\n");
   $("lauf").title = [app.letzter?.[2], app.neue_zeilen?.[1]?.[2]].filter(Boolean).join("\n");
   const links = (names, kind) => names.map(([n, title]) => el("li", {}, el("a", { href: address(kind, n), textContent: title })));
-  $("kopf_uebersichten").hidden = !app.uebersichten.length;
+  for (const kind of ["uebersichten", "berichte", "planungen"]) $(`kopf_${kind}`).hidden = !app[kind].length;
   $("uebersichten").replaceChildren(...links(app.uebersichten, "uebersicht"));
   $("berichte").replaceChildren(...links(app.berichte, "bericht"));
   $("planungen").replaceChildren(...links(app.planungen.map((p) => [p.name, p.titel]), "planung"));
@@ -161,7 +161,39 @@ function mark() {
   }
 }
 
+/** On a small screen the links are only there when asked for. */
+function menu(open) {
+  document.querySelector("nav").classList.toggle("offen", open);
+  $("menue").ariaExpanded = String(open);
+}
+$("menue").addEventListener("click", () => menu($("menue").ariaExpanded !== "true"));
+document.querySelector("nav").addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || $("menue").ariaExpanded !== "true") return;
+  menu(false);
+  $("menue").focus();
+});
+// The address of the open page leads nowhere new, but the reader wants to see it.
+$("ziele").addEventListener("click", (e) => { if (e.target.closest("a")) menu(false); });
+$("zum_inhalt").addEventListener("click", () => document.querySelector("main").focus());
+
+/** What stands in place of a page that cannot be shown. */
+function instead(e) {
+  if (e.status === 401 || document.body.className === "anmeldung") return;
+  const first = [...document.querySelectorAll("#ziele li a")].find((a) => !a.hasAttribute("aria-current"));
+  $("inhalt").replaceChildren(...(first ? [el("p", {}, "Weiter zu ", el("a", { href: first.getAttribute("href"), textContent: first.textContent }), " oder einer anderen Seite im Menü.")] : []));
+}
+
 async function open() {
+  const mine = turn + 1;
+  try {
+    await openPage();
+  } catch (e) {
+    if (mine === turn) instead(e);
+    throw e;
+  }
+}
+
+async function openPage() {
   const mine = ++turn;
   const { kind, name, more: [version, draft], entry } = place();
   page = JSON.stringify(entry ?? "");
@@ -170,6 +202,11 @@ async function open() {
   say("");
   const title = kind === "protokoll" ? "Protokoll" : kind === "planung" ? entry?.titel : entry?.[1];
   $("titel").textContent = title ?? name ?? "Noch nichts da";
+  document.title = title ? `${title} · ${app.name}` : app.name;
+  menu(false);
+  // Most answers come at once, and a flicker helps nobody.
+  const waits = el("p", { className: "leise", textContent: "Wird geladen …" });
+  setTimeout(() => { if (mine === turn && !$("inhalt").firstChild && !$("meldung").textContent) $("inhalt").append(waits); }, 300);
   $("hinweis").textContent = name ? "" : "Es gibt keine Berichte oder Planungen, die du sehen darfst.";
   $("aktionen").replaceChildren();
   $("inhalt").replaceChildren();
@@ -350,6 +387,29 @@ function showComments(at, key, about) {
     ...about.map(([, text, user, time]) => el("p", {}, `${text} `, el("span", { className: "leise", textContent: `${user}, ${time}` }))), form);
 }
 
+/** Open a report with a filter for each of `keys`, pairs of a Merkmal and its value as the report shows them. `given` is what is chosen already. */
+async function drill(name, given, r, keys) {
+  const chosen = new URLSearchParams(given);
+  const { filters } = choiceOf(chosen);
+  const day = chosen.get("stichtag");
+  await Promise.all(keys.map(async ([label, shown]) => {
+    const [of, , , filter] = r.merkmale.find((m) => m[1] === label) ?? [];
+    // The days of a course are no Merkmal. Such a day becomes the one that is looked at.
+    if (of === "stichtag" && r.stichtag) return chosen.set("stichtag", shown);
+    if (!filter) return;
+    const { werte } = await ask("/api/werte", { name, merkmal: of, ...(day ? { stichtag: day } : {}) });
+    const value = werte.find((w) => w[1].trim() === shown)?.[0];
+    if (value !== undefined) filters.set(of, [["wert", value]]);
+  }));
+  const all = [...[...chosen].filter(([n]) => !["filter", "wert", "von", "bis"].includes(n)), ...sent(filters)];
+  location.hash = address("bericht", name, ...(all.length ? [new URLSearchParams(all).toString()] : []));
+}
+/** What a chart does with the mark that somebody clicks. */
+const drills = (name, given, r) => (keys) => {
+  const mine = turn;
+  attempt(async () => { if (mine === turn) await drill(name, given, r, keys); });
+};
+
 /** Fields to lay out and filter a report, and buttons to take it along. */
 function reportActions(name, chosen, r) {
   const { kind, day, layout, filters, order } = choiceOf(chosen);
@@ -432,7 +492,7 @@ function together(lists) {
 /** The filter for one `Merkmal`. Its values in all these reports are asked for when it is opened. */
 function filterBox(names, of, label, kind, filters, day, go) {
   const now = filters.get(of) ?? [];
-  const box = el("details", { className: "filter" }, el("summary", { textContent: now.length ? "Filter (aktiv)" : "Filter" }));
+  const box = el("details", { className: "filter" }, el("summary", { textContent: now.length ? "Filter (aktiv)" : "Filter", className: now.length ? "aktiv" : "" }));
   box.addEventListener("toggle", () => attempt(async () => {
     if (!box.open || box.children.length > 1) return;
     const answers = await Promise.all(names.map((name) => ask("/api/werte", { name, merkmal: of, ...(day ? { stichtag: day } : {}) })));
@@ -505,6 +565,12 @@ function redraw(box, work) {
   }));
 }
 
+/** A large number is read faster without its decimals. */
+function short(shown) {
+  const [value, unit] = [number(shown), unitOf(shown)];
+  return value === null || Math.abs(value) < 10_000 ? shown : `${plain.format(Math.round(value))}${unit ? ` ${unit}` : ""}`;
+}
+
 /** Several reports on one page. Each tile is asked for by itself, so one that fails or takes long does not hold up the others. */
 function showOverview([page, , tiles, limits, today], chosen) {
   const mine = turn;
@@ -516,7 +582,7 @@ function showOverview([page, , tiles, limits, today], chosen) {
   const date = today ? [dayField(day ?? today, (value) => { on = value ? [["stichtag", value]] : []; go(); })] : [];
   $("aktionen").replaceChildren(...date, ...limits.map(([of, label, kind]) =>
     el("div", { className: "merkmal schmal" }, el("strong", { textContent: label }), filterBox(reports, of, label, kind, filters, day, go))));
-  $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide, own]) => {
+  $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide, own], at) => {
     const title = own ?? app.berichte.find(([n]) => n === name)?.[1] ?? name;
     let body = el("div", { className: "leise", textContent: "Wird geladen …" });
     const about = el("p", { className: "leise" });
@@ -534,9 +600,9 @@ function showOverview([page, , tiles, limits, today], chosen) {
         if (mine !== turn || !renewed(part, r)) return;
         redraw(tile, () => {
           about.textContent = r.filter.join(" · ");
-          if (!(total ? r.summen : r.daten).length) put(el("div", { className: "leise", textContent: "Noch keine Daten." }));
-          else if (total) put(el("dl", {}, ...r.summen.map(([label, sum]) => el("div", {}, el("dt", { textContent: label }), el("dd", { textContent: sum || "–" })))));
-          else put(kind === "tabelle" ? el("div", { className: "rahmen" }, tableOf(r)) : chart(kind, name, r));
+          if (!(total ? r.summen : r.daten).length) put(el("div", { className: "leise", textContent: now.length ? "Dazu gibt es keine Daten." : "Noch keine Daten." }));
+          else if (total) put(el("dl", {}, ...r.summen.map(([label, sum]) => el("div", {}, el("dt", { textContent: label }), el("dd", { textContent: short(sum) || "–", title: sum })))));
+          else put(kind === "tabelle" ? el("div", { className: "rahmen" }, tableOf(r)) : chart(kind, name, r, { open: drills(name, now, r), one: JSON.stringify([page, at]) }));
         });
       } catch (e) {
         // Without a connection, what is there stays.
@@ -593,8 +659,8 @@ function showReport(name, chosen, first) {
     const now = JSON.stringify({ ...r, zustand: null, filter: null, werte: null, daten: null });
     if (now !== fields) $("aktionen").replaceChildren(...reportActions(name, chosen, r));
     fields = now;
-    say(r.daten.length ? "" : "Der Bericht hat noch keine Daten.");
-    if (!r.daten.length) return $("inhalt").replaceChildren();
+    say("");
+    if (!r.daten.length) return $("inhalt").replaceChildren(el("p", { textContent: choiceOf(chosen).filters.size ? "Mit diesen Filtern gibt es keine Daten." : "Der Bericht hat noch keine Daten." }));
     const kind = kindOf(chosen, r);
     const table = el("div", { className: "rahmen" });
     const more = el("button", { type: "button", textContent: `Weitere ${count(LINES)} Zeilen zeigen` });
@@ -610,7 +676,7 @@ function showReport(name, chosen, first) {
       most += LINES;
       draw();
     });
-    $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r)]), rest, table);
+    $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r, { open: drills(name, chosen, r) })]), rest, table);
     draw();
   };
   part.refresh = async () => {

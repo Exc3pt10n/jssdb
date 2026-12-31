@@ -6,6 +6,7 @@ use crate::csv::{DateFormat, Format, Record, decode, plain_number, records, valu
 use crate::database::ident;
 use crate::meaning::{Fresh, comparable, matches};
 use crate::model::{Kind, Project, Table, Type, is_name};
+use crate::sap;
 use crate::source::{Kind as FileKind, Part, fits, kind as file_kind, lines};
 use crate::yaml::quote;
 use jssdb_types::{Meaning, Value};
@@ -22,6 +23,8 @@ pub struct Suggestion {
 
 struct Column {
     heading: String,
+    /// What it is called in reports.
+    label: String,
     /// In `Rohdaten`.
     raw: String,
     /// In the table: the same, unless the project uses that name for something else.
@@ -128,6 +131,42 @@ fn total_of(name: &str, over: Option<&str>) -> Option<String> {
 /// Whether a column says in what the numbers beside it are measured.
 fn says_unit(name: &str) -> bool {
     name.split('_').any(|p| p.ends_with("einheit") || p.ends_with("waehrung") || ["unit", "uom", "currency"].contains(&p))
+}
+
+/// Whether a name says that something begins (or ends) on a day.
+fn is_end(name: &str, end: bool) -> bool {
+    const BEGIN: [&str; 9] = ["von", "ab", "beginn", "begda", "datab", "start", "begin", "from", "anfang"];
+    const END: [&str; 7] = ["bis", "ende", "endda", "datbi", "end", "to", "until"];
+    let words: &[&str] = if end { &END } else { &BEGIN };
+    name.split('_').any(|p| words.contains(&["datum", "date"].iter().find_map(|d| p.strip_suffix(d)).unwrap_or(p)))
+}
+
+/// The columns with the first and the last day on which a row holds, and whether names and values
+/// both say so. Else a person should be asked: a project also has a beginning and an end, but does
+/// not disappear with it.
+fn validity(columns: &[Column], found: &Found) -> Option<(usize, usize, bool)> {
+    let one = |end: bool| {
+        let mut all = (0..columns.len()).filter(|i| columns[*i].ty == Type::DATE && columns[*i].is_trait && is_end(&columns[*i].raw, end));
+        all.next().filter(|_| all.next().is_none())
+    };
+    let (from, to) = (one(false)?, one(true)?);
+    let day = |r: &Record, i: usize| value(&r.values[i], Type::DATE, &found.format);
+    let rows = &found.records[1..];
+    let far = jssdb_types::time::parse_date("2900-01-01").map(Value::Int64)?;
+    let mut open = false;
+    for r in rows {
+        let (Some(a), b) = (day(r, from).filter(|v| !v.is_null()), day(r, to).filter(|v| !v.is_null())) else { return None };
+        let Some(b) = b else {
+            open = true;
+            continue;
+        };
+        if b.semantic_cmp(&a).is_lt() {
+            return None;
+        }
+        open |= b.semantic_cmp(&far).is_gt();
+    }
+    let says = |i: usize| columns[i].raw.split('_').any(|p| ["gueltig", "valid"].contains(&p));
+    Some((from, to, open || says(from) && says(to)))
 }
 
 fn all(values: &[&str], ty: Type, format: &Format) -> bool {
@@ -330,6 +369,12 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
     })
 }
 
+/// What a file has to do with SAP HR, if it can be read.
+pub fn sap_part(file: &str, bytes: &[u8]) -> Option<sap::Part> {
+    let (_, _, records) = detect(file, None, bytes, &mut Vec::new()).ok()?;
+    sap::part(&records[0].values)
+}
+
 /// The `Rohdaten` whose files have just these headings.
 fn same_columns<'a>(p: &'a Project, head: &Record) -> Option<(&'a String, &'a Table)> {
     let there: HashSet<&str> = head.values.iter().map(|h| h.trim()).collect();
@@ -493,9 +538,23 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         return Err(format!("'{t}' gibt es im Projekt schon. Gib mit --name einen anderen Namen an"));
     }
     let mut s = Suggestion::default();
-    let found = find(&mut s.questions)?;
+    let mut found = find(&mut s.questions)?;
+    let known = sap::fields(&found.records[0].values);
+    found.types.resize(known.len(), None);
+    for (ty, known) in found.types.iter_mut().zip(&known) {
+        match known {
+            // Databases of SAP keep dates as texts.
+            Some((_, None)) if *ty == Some(Type::TEXT) => *ty = None,
+            Some((_, Some(text))) => *ty = Some(*text),
+            _ => {}
+        }
+    }
+    let part = sap::part(&found.records[0].values);
     let mut columns = profile(p, name, &found, &mut s.questions);
-    share(p, name, &found, &mut columns, &mut s.questions);
+    // Any object can stand there, so the values say nothing.
+    if !matches!(part, Some(sap::Part::Objects | sap::Part::Relations)) {
+        share(p, name, &found, &mut columns, &mut s.questions);
+    }
 
     if let Some(c) = columns.iter().find(|c| columns.iter().filter(|o| o.heading == c.heading).count() > 1) {
         return Err(format!("die Überschrift \"{}\" kommt mehrfach vor oder ist leer", c.heading));
@@ -507,6 +566,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         c.is_trait = true;
         s.questions.push(format!("Keine Spalte sieht nach einem Merkmal aus. Ich nehme '{}'. Stimmt das?", c.name));
     }
+    let valid = validity(&columns, &found);
     let traits: Vec<&Column> = columns.iter().filter(|c| c.is_trait).collect();
     let measures: Vec<&Column> = columns.iter().filter(|c| !c.is_trait).collect();
 
@@ -531,18 +591,49 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
             attributes.extend(key.drain(n..));
         }
     }
+    // Rows that hold for a time: what they are about, and the first day. The same may come again later.
+    let mut gilt = None;
+    if let Some((from, to, sure)) = valid {
+        let (from, to) = (&columns[from], &columns[to]);
+        let (mut about, mut rest): (Vec<&Column>, Vec<&Column>) = (Vec::new(), Vec::new());
+        for t in traits.iter().filter(|t| ![&from.name, &to.name].contains(&&t.name)) {
+            let in_key = match part {
+                Some(sap::Part::Relations) => sap::RELATION.contains(&t.raw.as_str()),
+                _ if !found.key.is_empty() => found.key.contains(&t.heading),
+                _ => !t.nulls && t.distinct > 1,
+            };
+            if in_key { about.push(*t) } else { rest.push(*t) }
+        }
+        let holds = |about: &[&Column]| unique(&[about, &[from][..]].concat());
+        if part != Some(sap::Part::Relations) && found.key.is_empty()
+            && let Some(n) = (1..=about.len()).find(|n| holds(&about[..*n]))
+        {
+            rest.extend(about.drain(n..));
+        }
+        if sure && !about.is_empty() && (holds(&about) || !found.key.is_empty()) {
+            let order = |c: &&Column| columns.iter().position(|o| o.name == c.name);
+            rest.sort_by_key(order);
+            key = [about, vec![from]].concat();
+            attributes = [vec![to], rest].concat();
+            gilt = Some((from, to));
+        } else {
+            s.questions.push(format!(
+                "Gilt eine Zeile nur von '{0}' bis '{1}', sodass Berichte sie an anderen Tagen nicht zeigen sollen? Dann ergänze tabellen/{name}.yaml um                  'gilt: {{von: {0}, bis: {1}}}'. '{0}' gehört dann in den 'schluessel' und '{1}' in die 'felder'", from.name, to.name));
+        }
+    }
     let kind = if !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
     let names = |c: &[&Column]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
 
     // Reports by month are what most people want first.
     let date = traits.iter().find(|t| matches!(t.ty.meaning, Meaning::Date | Meaning::Timestamp));
     let month_free = p.traits.get("monat").is_none_or(|t| t.ty == Type::INTEGER) && !is_measure(p, "monat");
-    let month = date.filter(|_| month_free && !measures.is_empty() && !columns.iter().any(|c| c.name == "monat" || c.raw == "monat"));
+    let month = date.filter(|_| gilt.is_none() && month_free && !measures.is_empty() && !columns.iter().any(|c| c.name == "monat" || c.raw == "monat"));
 
     // A table that only says more about one trait holds its master data.
-    let master = (kind == Kind::State && key.len() == 1 && measures.is_empty() && !attributes.is_empty()).then(|| {
+    let master = (kind == Kind::State && key.len() == 1 + usize::from(gilt.is_some()) && measures.is_empty() && attributes.len() > usize::from(gilt.is_some())).then(|| {
         // A name is rarely shared. What many have in common is a group.
-        let text = attributes.iter().filter(|a| a.ty == Type::TEXT && a.distinct * 2 > key[0].distinct).max_by_key(|a| a.distinct);
+        let names = attributes.iter().filter(|a| a.ty == Type::TEXT && a.distinct * 2 > key[0].distinct);
+        let text = names.clone().find(|a| a.raw == "nachname").or(names.max_by_key(|a| a.distinct));
         let text = text.map_or(String::new(), |t| format!("text: {}\n", t.name));
         (key[0], format!("stammdaten: {name}\n{text}"))
     });
@@ -556,7 +647,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         if !p.traits.contains_key(&t.name) {
             let more = if t.month || months(t) { "erlaubt: monate\n" } else { "" };
             let more = master.as_ref().filter(|(of, _)| of.name == t.name).map_or(more, |(_, lines)| lines);
-            let text = format!("merkmal: {}\ntyp: {}\nbezeichnung: {}\n{more}", t.name, t.ty.name(), quote(t.heading.trim()));
+            let text = format!("merkmal: {}\ntyp: {}\nbezeichnung: {}\n{more}", t.name, t.ty.name(), quote(&t.label));
             s.files.push((format!("merkmale/{}.yaml", t.name), text));
         }
     }
@@ -575,6 +666,16 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     let mut raw = format!("tabelle: {raw_table}\nart: rohdaten\n{}", found.raw);
     if let Some(t) = &found.turned {
         raw.push_str(&t.raw);
+    }
+    if gilt.is_some() && found.query.is_none() {
+        if part.is_some() {
+            raw.push_str("lieferung: vollstaendig\n");
+            s.questions.push("Ich nehme an, dass jede neue Datei wieder alles enthält und die vorige ersetzt. Stimmt das? Enthält sie nur Änderungen, dann lösche die Zeile \
+                              'lieferung: vollstaendig'".into());
+        } else {
+            s.questions.push(format!("Enthält jede neue Datei wieder alles? Dann ergänze tabellen/{raw_table}.yaml um 'lieferung: vollstaendig', sonst bleiben \
+                                      gelöschte Zeilen stehen"));
+        }
     }
     raw.push_str("felder:\n");
     for c in &columns {
@@ -598,6 +699,15 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
 
     s.files.extend(found.query);
 
+    let names_of: Vec<&str> = columns.iter().map(|c| c.raw.as_str()).collect();
+    let mut rows = sap::Rows::new(&names_of, found.records[1..].iter().map(|r| &r.values[..]));
+    if part == Some(sap::Part::Objects) && let Some(m) = sap::objects(p, &raw_table, &mut rows) {
+        // Its columns become those of other tables.
+        s.files.retain(|f| !f.0.starts_with("merkmale/"));
+        s.files.extend(m.files);
+        s.questions.extend(m.questions);
+        return Ok(s);
+    }
     let sql_file = format!("umrechnungen/{name}.sql");
     let (key_names, mut more) = (names(&key), names(&attributes));
     more.extend(month.map(|_| "monat".to_string()));
@@ -611,12 +721,15 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     } else {
         let _ = write!(table, "art: bewegungen\nmerkmale: {}\n", list_of(&[key_names.clone(), more].concat()));
     }
+    if let Some((from, to)) = gilt {
+        let _ = writeln!(table, "gilt: {{von: {}, bis: {}}}", from.name, to.name);
+    }
     if !measures.is_empty() {
         table.push_str("kennzahlen:\n");
     } else if kind == Kind::Movements {
         table.push_str("kennzahlen: {}\n");
     }
-    let over = date.map(|d| d.name.as_str()).or(traits.iter().find(|t| months(t)).map(|t| t.name.as_str()));
+    let over = date.filter(|_| gilt.is_none()).map(|d| d.name.as_str()).or(traits.iter().find(|t| months(t)).map(|t| t.name.as_str()));
     let mut folded = Vec::new();
     for m in &measures {
         let total = total_of(&m.name, over).filter(|_| m.ty.is_number());
@@ -646,14 +759,27 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     if let Some(d) = month {
         select.push(format!("  {} AS \"monat\"", month_number(&d.raw)));
     }
-    s.files.push((sql_file, format!("SELECT\n{}\nFROM {}\n", select.join(",\n"), ident(&raw_table))));
-    s.files.push((format!("sichten/{view}.yaml"), format!("sicht: {view}\nvereint: [{name}]\n")));
+    let more = (part == Some(sap::Part::Relations) && gilt.is_some()).then(|| sap::relations(p, name, &mut rows));
+    let only = more.as_ref().filter(|m| !m.only.is_empty()).map_or(String::new(), |m| format!("WHERE {}\n", m.only.join(" AND ")));
+    s.files.push((sql_file, format!("SELECT\n{}\nFROM {}\n{only}", select.join(",\n"), ident(&raw_table))));
+    if let Some(m) = more {
+        let new = m.files.into_iter().filter(|f| !s.files.iter().any(|o| o.0 == f.0)).collect::<Vec<_>>();
+        s.files.extend(new);
+        s.questions.extend(m.questions);
+        return Ok(s);
+    }
+    // Levels only say more about relations.
+    if part != Some(sap::Part::Levels) {
+        s.files.push((format!("sichten/{view}.yaml"), format!("sicht: {view}\nvereint: [{name}]\n")));
+    }
 
     if !found.complete && found.key.is_empty() {
         s.questions.push("Die Tabelle hat keinen Primärschlüssel, und ich habe nur ihre ersten Zeilen gelesen. Der Vorschlag kann deshalb falsch sein".into());
     }
     match kind {
         Kind::State if !found.key.is_empty() => {}
+        Kind::State if gilt.is_some() => s.questions.push(format!(
+            "Eine Zeile gilt von '{}' bis '{}' und ist eindeutig durch: {}. Berichte zeigen nur, was am Stichtag gilt. Stimmt das?", key[key.len() - 1].name, attributes[0].name, key_names.join(", "))),
         Kind::State => s.questions.push(format!(
             "Eine Zeile ist eindeutig durch: {}. Kommt sie noch einmal, ersetzt sie die alte. Stimmt das?", key_names.join(", "))),
         _ => s.questions.push(
@@ -673,6 +799,9 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     }
     let sums: Vec<&&Column> = measures.iter().filter(|m| !is_rate(&m.name)).collect();
 
+    if part == Some(sap::Part::Levels) {
+        return Ok(s);
+    }
     // The month that is one already.
     let turned = columns.iter().find(|c| c.month || found.turned.is_some() && c.heading == MONTH).map(|c| c.name.clone());
 
@@ -694,10 +823,10 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         });
         s.files.push((
             format!("berichte/{name}_bericht.yaml"),
-            format!("bericht: {name}_bericht\nsicht: {view}\nzeilen: [{}]\n{column}kennzahlen: {}\n", row.name, list(&shown)),
+            format!("bericht: {name}_bericht\nsicht: {view}\n{}zeilen: [{}]\n{column}kennzahlen: {}\n", if gilt.is_some() { "stichtag: waehlbar\n" } else { "" }, row.name, list(&shown)),
         ));
         let reserved = ["version", "differenz", "nutzer", "zeit"].contains(&row.name.as_str());
-        if let Some(m) = sums.iter().find(|m| m.ty != Type::FLOAT && !folded.iter().any(|f| f.0 == m.name)).filter(|_| !reserved) {
+        if let Some(m) = sums.iter().find(|m| gilt.is_none() && m.ty != Type::FLOAT && !folded.iter().any(|f| f.0 == m.name)).filter(|_| !reserved) {
             let more = month.map(|_| "monat".to_string()).or(turned.clone().filter(|m| *m != row.name)).map_or(String::new(), |m| format!(", {m}"));
             s.files.push((
                 format!("planungen/{name}_planung.yaml"),
@@ -721,10 +850,18 @@ fn is_measure(p: &Project, name: &str) -> bool {
 fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>) -> Vec<Column> {
     let (format, records) = (&found.format, &found.records);
     let mut columns: Vec<Column> = Vec::new();
+    let known_names = sap::fields(&records[0].values);
     for (i, heading) in records[0].values.iter().enumerate() {
         let values = filled(records, i);
         let used = |n: &str| columns.iter().any(|c| c.raw == n || c.name == n) || ["ladung", "pruefsumme"].contains(&n);
-        let raw = free(&name_of(heading), used);
+        let of_sap = known_names[i].map(|k| k.0);
+        let raw = free(&of_sap.map_or_else(|| name_of(heading), String::from), used);
+        let label = match of_sap {
+            Some("gueltig_ab") => "Gültig ab".into(),
+            Some("gueltig_bis") => "Gültig bis".into(),
+            Some(n) => n[..1].to_uppercase() + &n[1..].replace('_', " "),
+            None => heading.trim().to_string(),
+        };
         let is_bool = !values.is_empty() && all(&values, Type::BOOL, format);
         let ty = match found.types.get(i).copied().flatten() {
             Some(ty) => ty,
@@ -766,7 +903,7 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
         if clash {
             questions.push(format!("'{wanted}' gibt es im Projekt schon mit anderer Bedeutung oder anderem Typ. Ich nenne die neue Spalte '{name}'. Passt das?"));
         }
-        columns.push(Column { heading: heading.clone(), raw, name, ty, month, is_trait, nulls, distinct, codes });
+        columns.push(Column { heading: heading.clone(), label, raw, name, ty, month, is_trait, nulls, distinct, codes });
     }
     columns
 }

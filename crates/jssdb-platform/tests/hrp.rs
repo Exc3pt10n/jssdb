@@ -402,3 +402,106 @@ fn the_last_row_says_which_unit_somebody_leads() {
     let reach = Rights::of(&p, &["leitung".into()], "Berg", store.database()).report(&p, "luecken");
     assert_eq!(by_unit(&p, "2026-12-01", &reach, Choice::default(), &store), "11 4/3");
 }
+
+/// A folder with only the files, and what `vorschlag` makes of them.
+fn proposed(csv: &str, change: impl Fn(&str, String) -> String) -> (Hr, String) {
+    let f = Hr::new();
+    let files = f.0.join("neu");
+    fs::create_dir_all(&files).unwrap();
+    for e in fs::read_dir(f.0.join("daten")).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name().into_string().unwrap();
+        fs::write(files.join(&name), change(&name, fs::read_to_string(e.path()).unwrap())).unwrap();
+    }
+    let args = ["vorschlag".to_string(), f.0.join("p").display().to_string(), files.join(csv).display().to_string()];
+    let mut out = Vec::new();
+    jssdb_platform::run(&args, &mut out).unwrap();
+    (f, String::from_utf8(out).unwrap())
+}
+
+fn on_proposed(f: &Hr, args: &[&str]) -> String {
+    let mut out = Vec::new();
+    let args = [args[0].to_string(), f.0.join("p").display().to_string()].into_iter().chain(args[1..].iter().map(|a| a.to_string()));
+    jssdb_platform::run(&args.collect::<Vec<_>>(), &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+/// Persons, required, met.
+fn totals(f: &Hr, day: &str) -> String {
+    let text = on_proposed(f, &["bericht", "qualifikationen", "--stichtag", day]);
+    text.lines().last().unwrap().split_whitespace().skip(1).take(3).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn one_command_proposes_the_whole_model_for_files_from_sap() {
+    let (f, said) = proposed("HRP1000.csv", |_, text| text);
+    assert!(said.contains("gemeinsam ein Modell: HRPAD31.csv, HRP1000.csv, PA0002.csv, HRP1001.csv") && said.contains("ohne Modell: PA0105.csv"), "{said}");
+    assert!(said.contains("Planvarianten: '01', '02'. Ich nehme nur '01'") && !said.contains("dasselbe wie das Merkmal"), "{said}");
+    assert_eq!(said.matches("wieder alles enthält").count(), 1);
+    on_proposed(&f, &["ausfuehren"]);
+    // The same as the model that was written by hand says.
+    assert_eq!(["2026-03-31", "2026-05-01", "2026-06-01", "2026-08-15", "2026-09-01", "2026-11-01"].map(|d| totals(&f, d)), ["4 7 5", "3 5 3", "4 8 6", "4 8 7", "4 9 8", "4 9 7"]);
+    let gaps = on_proposed(&f, &["bericht", "luecken", "--stichtag", "2026-06-01"]);
+    assert!(gaps.contains("00001002 Lang") && gaps.contains("50003002 Arbeitsschutz"), "{gaps}");
+    assert!(on_proposed(&f, &["bericht", "besetzungen", "--stichtag", "2026-06-01"]).contains("50001003 Montageplatz 2      00001004 Winter"));
+    // A model that asks for the next file does no harm.
+    let again = [f.0.join("p"), f.0.join("neu/HRP1001.csv")].map(|p| p.display().to_string());
+    let mut out = Vec::new();
+    jssdb_platform::run(&["vorschlag".into(), again[0].clone(), again[1].clone()], &mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("Es ist nichts zu tun"));
+}
+
+#[test]
+fn a_proposal_needs_neither_both_directions_nor_zeros_in_front() {
+    // Only what belongs to the upper object, as many extracts have it, and only the lower one for the tree.
+    let (f, _) = proposed("HRP1001.csv", |name, text| match name {
+        "HRP1001.csv" => text.lines().filter(|l| {
+            let v: Vec<_> = l.split(';').collect();
+            let (from, sign, art) = (v[0], v[3], v[4]);
+            !(art == "003" && from == "O" || art == "008" && from == "S" || art == "002" && sign == "B" || art == "007" && from == "S")
+        }).map(|l| l.replacen(";002;", ";2;", 1).replacen(";003;", ";3;", 1).replacen(";008;", ";8;", 1).replacen(";01;", ";1;", 1) + "\n").collect(),
+        _ => text,
+    });
+    on_proposed(&f, &["ausfuehren"]);
+    assert_eq!(["2026-03-31", "2026-06-01", "2026-11-01"].map(|d| totals(&f, d)), ["4 7 5", "4 8 6", "4 9 7"]);
+    let tree = on_proposed(&f, &["bericht", "qualifikationen", "--stichtag", "2026-06-01"]);
+    assert!(tree.contains("\n    50000011 Montage"), "{tree}");
+}
+
+#[test]
+fn a_proposal_without_levels_or_qualifications_says_so() {
+    let (f, said) = proposed("HRP1001.csv", |name, text| if name == "HRPAD31.csv" { "a;b\n1;2\n".into() } else { text });
+    assert!(said.contains("Die Stufen stehen in HRPAD31"), "{said}");
+    on_proposed(&f, &["ausfuehren"]);
+    // The levels of 1005 no longer matter.
+    assert_eq!(totals(&f, "2026-06-01"), "4 8 7");
+    let (f, said) = proposed("HRP1001.csv", |name, text| if name == "HRP1001.csv" { text.lines().filter(|l| !l.contains(";032;")).map(|l| l.to_string() + "\n").collect() } else { text });
+    assert!(said.contains("zeigt der Bericht nur die Besetzung"), "{said}");
+    on_proposed(&f, &["ausfuehren"]);
+    assert!(on_proposed(&f, &["bericht", "besetzungen", "--stichtag", "2026-06-01"]).contains("Lagerplatz"));
+}
+
+#[test]
+fn rows_that_hold_for_a_time_are_recognized() {
+    let f = Hr::new();
+    let propose = |name: &str, text: &str| {
+        fs::create_dir_all(f.0.join(name)).unwrap();
+        fs::write(f.0.join(name).join("neu.csv"), text).unwrap();
+        let args = [f.0.join(name).join("p"), f.0.join(name).join("neu.csv")].map(|p| p.display().to_string());
+        let mut out = Vec::new();
+        jssdb_platform::run(&["vorschlag".into(), args[0].clone(), args[1].clone()], &mut out).unwrap();
+        let table = fs::read_to_string(f.0.join(name).join("p/tabellen/neu.yaml")).unwrap();
+        (table, String::from_utf8(out).unwrap())
+    };
+    let (table, said) = propose("preise", "Produkt;Preisliste;gültig von;gültig bis;Preis\nA;Nord;01.01.2026;30.06.2026;1,50\nA;Nord;01.07.2026;;1,60\nA;Süd;01.01.2026;;1,70\nB;Nord;01.01.2026;;2,50\n");
+    assert!(table.contains("schluessel: [produkt, preisliste, gueltig_von]\nfelder: [gueltig_bis]\ngilt: {von: gueltig_von, bis: gueltig_bis}"), "{table}");
+    assert!(said.contains("Enthält jede neue Datei wieder alles?") && said.contains("eindeutig durch: produkt, preisliste, gueltig_von"), "{said}");
+    // A project has a beginning and an end, and still counts afterwards.
+    let (table, said) = propose("projekte", "Projekt;Beginn;Ende;Kosten\nA;2026-01-01;2026-03-31;100,5\nB;2026-02-01;2026-05-31;200,5\n");
+    assert!(!table.contains("gilt") && said.contains("Gilt eine Zeile nur von 'beginn' bis 'ende'"), "{table}{said}");
+    // The end comes before the beginning, and dates with other names are only dates.
+    let (table, said) = propose("falsch", "Projekt;Beginn;Ende;Kosten\nA;2026-04-01;2026-03-31;100,5\nB;2026-02-01;;200,5\n");
+    assert!(!table.contains("gilt") && !said.contains("Gilt eine Zeile"), "{table}{said}");
+    let (_, said) = propose("auftrag", "Auftrag;Bestelldatum;Lieferdatum;Wert\nA;2026-04-01;2026-04-05;100,5\nB;2026-02-01;;200,5\n");
+    assert!(!said.contains("Gilt eine Zeile"), "{said}");
+}
