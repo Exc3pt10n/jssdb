@@ -10,10 +10,17 @@ pub enum DateFormat {
     German,
     DayFirst,
     MonthFirst,
+    /// Months only. They are read as their first day.
+    GermanMonth,
+    SlashMonth,
+    IsoMonth,
 }
 
 impl DateFormat {
-    pub const ALL: [DateFormat; 4] = [DateFormat::Iso, DateFormat::German, DateFormat::DayFirst, DateFormat::MonthFirst];
+    pub const ALL: [DateFormat; 7] = [
+        DateFormat::Iso, DateFormat::German, DateFormat::DayFirst, DateFormat::MonthFirst, DateFormat::GermanMonth, DateFormat::SlashMonth,
+        DateFormat::IsoMonth,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -21,13 +28,30 @@ impl DateFormat {
             DateFormat::German => "TT.MM.JJJJ",
             DateFormat::DayFirst => "TT/MM/JJJJ",
             DateFormat::MonthFirst => "MM/TT/JJJJ",
+            DateFormat::GermanMonth => "MM.JJJJ",
+            DateFormat::SlashMonth => "MM/JJJJ",
+            DateFormat::IsoMonth => "JJJJ-MM",
         }
+    }
+
+    /// Whether there are no days in it.
+    pub fn is_month(self) -> bool {
+        matches!(self, DateFormat::GermanMonth | DateFormat::SlashMonth | DateFormat::IsoMonth)
     }
 
     /// Days since 1970-01-01.
     pub fn parse(self, s: &str) -> Option<i64> {
         if self == DateFormat::Iso {
             return time::parse_date(s);
+        }
+        if self.is_month() {
+            let (month, year) = match self {
+                DateFormat::GermanMonth => s.split_once('.')?,
+                DateFormat::SlashMonth => s.split_once('/')?,
+                _ => s.split_once('-').map(|(year, month)| (month, year))?,
+            };
+            let digits = |p: &str, len| p.len() == len && p.bytes().all(|b| b.is_ascii_digit());
+            return (digits(month, 2) && digits(year, 4)).then(|| time::parse_date(&format!("{year}-{month}-01")))?;
         }
         let mut parts = s.split(if self == DateFormat::German { '.' } else { '/' });
         let (a, b, year) = (parts.next()?, parts.next()?, parts.next()?);
@@ -312,6 +336,14 @@ mod tests {
             assert_eq!(value(s, ty, &german), want, "{s:?}");
         }
         assert_eq!(DateFormat::MonthFirst.parse("2/1/2027"), DateFormat::DayFirst.parse("1/2/2027"));
+        let first = time::parse_date("2027-02-01");
+        for (format, s, want) in [
+            (DateFormat::GermanMonth, "02.2027", first), (DateFormat::SlashMonth, "02/2027", first), (DateFormat::IsoMonth, "2027-02", first),
+            (DateFormat::GermanMonth, "13.2027", None), (DateFormat::GermanMonth, "2.2027", None), (DateFormat::GermanMonth, "01.02.2027", None),
+            (DateFormat::IsoMonth, "2027-02-01", None), (DateFormat::Iso, "2027-02", None),
+        ] {
+            assert_eq!(format.parse(s), want, "{s:?}");
+        }
     }
 
     #[test]
