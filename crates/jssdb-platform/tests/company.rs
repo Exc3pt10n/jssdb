@@ -102,7 +102,14 @@ fn answer(people: &People, tag: u8, content: &[u8]) -> Vec<Vec<u8>> {
             let password = read(rest).1;
             let right = (name, password) == (b"leser@firma.test", b"Lesergeheimnis")
                 || people.iter().any(|p| name == format!("CN={},DC=firma,DC=test", p.name).as_bytes() && password == p.password.as_bytes());
-            vec![result(0x61, if right { 0 } else { 49 })]
+            vec![result(0x61, match password {
+                b"seltsam" => 53,
+                b"beschaeftigt" => 51,
+                // A careless directory takes these for empty ones, and lets everybody in as nobody.
+                p if p.contains(&0) || p.len() > 256 => 0,
+                _ if right => 0,
+                _ => 49,
+            })]
         }
         0x63 => {
             let has = |part: &[u8]| content.windows(part.len()).any(|w| w == part);
@@ -244,6 +251,12 @@ fn people_of_the_directory_sign_in_with_the_roles_of_their_groups() {
         assert!(e.contains(wrong), "{name}: {e}");
     }
     assert!(enter(addr, "dieter", "Dieters+Passwort").unwrap_err().contains("keine deiner Gruppen"));
+    // Passwords that a directory could take for none, and one that makes it answer something else.
+    for password in ["%00", "%00Claras+Passwort", &"x".repeat(257), "seltsam"] {
+        assert!(enter(addr, "clara", password).unwrap_err().contains(wrong));
+    }
+    assert!(enter(addr, "clara", "beschaeftigt").unwrap_err().contains("antwortet nicht"));
+    // None of it keeps others out.
     let (anna, clara) = (enter(addr, "FIRMA%5CAnna", "Annas+Passwort").unwrap(), enter(addr, "clara", "Claras+Passwort").unwrap());
     let report = |cookie: &str| request(addr, "GET", "/api/bericht?name=summe", cookie, "");
     assert!(report(&anna).1.contains("Nord") && !report(&anna).1.contains("West"));

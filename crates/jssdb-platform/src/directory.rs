@@ -18,6 +18,10 @@ const DISABLED: i64 = 2;
 const TO_1970: u64 = 11_644_473_600;
 /// The account or the password is wrong.
 const INVALID: u32 = 49;
+const BUSY: u32 = 51;
+const UNAVAILABLE: u32 = 52;
+/// Active Directory allows no longer ones.
+const MAX_PASSWORD: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct Directory {
@@ -162,8 +166,8 @@ impl Directory {
     /// Whether the password is right, and who it is. `counted` can refuse to try it.
     pub fn enter(&self, c: &Company, name: &str, password: &str, counted: impl FnOnce(&Found) -> Result<(), String>) -> Result<Found, Failed> {
         let wrong = || Failed::Refused(crate::users::WRONG.into());
-        // With an empty one the directory would let everybody in as nobody.
-        if password.is_empty() {
+        // With an empty one the directory would let everybody in as nobody, and some end a text at a zero.
+        if password.is_empty() || password.contains('\0') || password.chars().count() > MAX_PASSWORD {
             return Err(wrong());
         }
         let mut conn = self.connect(&c.secret().map_err(Failed::Unknown)?)?;
@@ -177,7 +181,9 @@ impl Directory {
         if let Some(f) = &found {
             counted(f).map_err(Failed::Refused)?;
         }
-        let r = conn.with_timeout(PATIENCE).simple_bind(&at, password).map_err(down)?;
+        // It has just answered, so whatever happens now is only about this person. Otherwise somebody
+        // who finds a password that confuses it could keep everybody out.
+        let r = conn.with_timeout(PATIENCE).simple_bind(&at, password).map_err(|e| Failed::Unknown(e.to_string()))?;
         match r.rc {
             0 => found.ok_or_else(wrong),
             // Active Directory says so only if the password is right.
@@ -185,7 +191,12 @@ impl Directory {
                 Err(Failed::Refused("dein Passwort ist abgelaufen. Ändere es an einem Rechner der Firma und melde dich dann hier an".into()))
             }
             INVALID => Err(wrong()),
-            _ => Err(down(r)),
+            // It could not try the password.
+            BUSY | UNAVAILABLE => Err(Failed::Unknown(r.to_string())),
+            _ => {
+                eprintln!("Firmenanmeldung: das Verzeichnis nimmt '{name}' nicht an: {r}");
+                Err(wrong())
+            }
         }
     }
 
