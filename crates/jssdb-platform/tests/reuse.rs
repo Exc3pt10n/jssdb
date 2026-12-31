@@ -465,3 +465,64 @@ fn new_figures_can_join_a_view_that_is_there() {
     has(&said, &["neben denen aus der Sicht 'shop' zeigen? Gemeinsam ist: kunde. Dann ergänze in sichten/shop.yaml bei 'vereint' die Tabelle 'rueckgaben'"]);
     has(&f.suggest("kreditrahmen.csv", "kunde;Betrag\nK1;100,50\nK2;20,50\nK3;70,00\n"), &["Beschreiben ihre Zahlen 'kunde' selbst"]);
 }
+
+/// An animal shelter: what its files have in common is found, though they write it in different ways.
+#[test]
+fn things_are_known_again_however_a_file_writes_them() {
+    let f = Folder::new("");
+    let suggest = |file: &str, text: &str| f.suggest(file, text);
+    suggest("pfleger.csv", "Pfleger;Name\n00101;Ada\n00102;Ben\n00103;Cem\n00104;Dora\n");
+    // Codes of stations are texts, because one of them has a letter.
+    suggest("stationen.csv", "Station;Haus\nE10;Nord\n410;Nord\n420;Ost\n430;Ost\n");
+    let out = suggest("boxen.csv", "Box;Bezeichnung;Station;Fläche\nB1;Eingang links;410;4,5\nB2;Eingang rechts;420;5\nB3;Garten;430;5\n");
+    // These numbers are stations, and a name of a box is not the name of anything else.
+    assert!(f.read("tabellen/boxen_roh.yaml").contains("station: {typ: \"text\"") && !out.contains("anderer Bedeutung"), "{out}");
+    assert!(f.read("merkmale/box.yaml").contains("stammdaten: boxen\ntext: boxen_bezeichnung\n"));
+    assert!(f.read("merkmale/pfleger.yaml").contains("stammdaten: pfleger\ntext: pfleger_name\n"));
+    let out = suggest("tiere.csv", "Tier;Bezeichnung;Gewicht\nT1;Kater Leo;4,5\nT2;Hündin Mia;20\n");
+    assert!(!out.contains("Gemeinsam ist"), "{out}");
+
+    let feeding = "Datum;Tier;Betreuer-Nr;Menge\n01.03.2030;T1;101;200\n01.03.2030;T2;102;900\n02.03.2030;T1;103;210\n02.03.2030;T2;104;880\n";
+    let out = suggest("fuetterung.csv", feeding);
+    has(&out, &["\"Betreuer-Nr\" dasselbe wie das Merkmal 'pfleger'", "LPAD(\"betreuer_nr\", 5, '0') AS \"pfleger\""]);
+    // Nobody answered, so the next file with it asks again.
+    let out = suggest("dienste.csv", "Datum;Betreuer-Nr;Stunden\n01.03.2030;101;8,5\n01.03.2030;102;4\n02.03.2030;103;8\n02.03.2030;104;7,5\n");
+    has(&out, &["Das Merkmal 'betreuer_nr' gibt es schon, aber ohne Stammdaten. Ist es dasselbe wie 'pfleger'?"]);
+    // What it says works.
+    for (table, view) in [("fuetterung", "fuetterung_sicht"), ("dienste", "dienste_sicht")] {
+        f.change(&format!("umrechnungen/{table}.sql"), "\"betreuer_nr\"", "LPAD(\"betreuer_nr\", 5, '0') AS \"pfleger\"");
+        f.change(&format!("tabellen/{table}.yaml"), "betreuer_nr", "pfleger");
+        f.write("berichte/wer.yaml", &format!("bericht: wer\nsicht: {view}\nzeilen: [pfleger]\nkennzahlen: [{}]\n", if table == "dienste" { "stunden" } else { "menge" }));
+        let _ = fs::remove_file(f.0.join(format!("berichte/{table}_bericht.yaml")));
+        let _ = fs::remove_file(f.0.join(format!("planungen/{table}_planung.yaml")));
+    }
+    fs::remove_file(f.0.join("merkmale/betreuer_nr.yaml")).unwrap();
+    f.ok(&["ausfuehren"]);
+    has(&f.ok(&["bericht", "wer"]), &["00101 Ada", "8,5"]);
+    has(&f.ok(&["suche", "Zeichnung"]), &["Zeichnung: Merkmal 'boxen_bezeichnung' in boxen"]);
+}
+
+/// A proposal never leaves a project behind that does not work.
+#[test]
+fn a_proposal_that_does_not_fit_leaves_nothing() {
+    let f = Folder::new(SHOP);
+    f.write("berichte/monatsenden.yaml", "bericht: monatsenden\nsicht: shop\nzeilen: [region]\nkennzahlen: [umsatz]\nverlauf: {schritt: monat, anzahl: 3}\n");
+    f.ok(&["pruefen"]);
+    let out = f.suggest("inventur.csv", "Stichtag;Regal;Menge\n31.01.2030;R1;5\n28.02.2030;R1;6\n31.01.2030;R2;7\n");
+    has(&out, &["Deshalb nenne ich die neue Spalte 'inventur_stichtag'", "menge ({letzter: inventur_stichtag})"]);
+    f.ok(&["pruefen"]);
+
+    // A name that the model uses for something else, which only the whole model knows.
+    f.write("hierarchien/lage.yaml", "hierarchie: lage\nmerkmal: region\nbaum:\n  Alle: [Nord]\n");
+    f.ok(&["pruefen"]);
+    let files = |f: &Folder| ["merkmale", "tabellen", "umrechnungen", "sichten", "berichte", "planungen", "daten"].map(|d| fs::read_dir(f.0.join(d)).map_or(0, Iterator::count));
+    let before = files(&f);
+    let from = f.0.with_extension("neu");
+    fs::create_dir_all(&from).unwrap();
+    fs::write(from.join("flaechen.csv"), "Lage;Miete\nMitte;5\nRand;3\n").unwrap();
+    let e = f.app(&["vorschlag", &from.join("flaechen.csv").display().to_string()]).unwrap_err();
+    fs::remove_dir_all(&from).unwrap();
+    has(&e, &["deshalb wurde nichts angelegt"]);
+    assert_eq!(files(&f), before);
+    f.ok(&["pruefen"]);
+}
