@@ -57,8 +57,9 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
         fs::write(new.join(MARK), text).map_err(|e| failed(new, &e))?;
     }
     let access = Path::new("zugang");
-    let secrets = [crate::connect::FILE, crate::company::SECRET].map(|f| access.join(f));
-    let left_out = [Path::new(DATABASE), Path::new(".git"), Path::new(MARK), &secrets[0], &secrets[1]].map(|p| outer.join(p));
+    // Each also as it is before it takes the place of the old one.
+    let secrets = [crate::connect::FILE, crate::company::SECRET].map(|f| [access.join(f), access.join(f).with_extension("neu")]);
+    let left_out: Vec<_> = [DATABASE, ".git", MARK].iter().map(Path::new).chain(secrets.iter().flatten().map(PathBuf::as_path)).map(|p| outer.join(p)).collect();
     copy_files(outer, new, &left_out)?;
     let dir = new.join(DATABASE);
     let store = |e: jssdb_persist::Error| failed(&dir, &e);

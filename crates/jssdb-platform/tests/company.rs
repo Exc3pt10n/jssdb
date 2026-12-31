@@ -239,7 +239,7 @@ fn people_of_the_directory_sign_in_with_the_roles_of_their_groups() {
     let addr = served(&f).unwrap();
     let wrong = "Name oder Passwort stimmt nicht";
     // Also with the right password, and with that of somebody who has the name of a local user.
-    for (name, password) in [("anna", "falsch"), ("anna", ""), ("bernd", "Bernds+Passwort"), ("niemand", "x"), ("*", "Annas+Passwort"), ("notfall", "Passwort+im+Verzeichnis")] {
+    for (name, password) in [("anna", "falsch"), ("anna", ""), ("bernd", "Bernds+Passwort"), ("niemand", "x"), ("*", "Annas+Passwort"), ("notfall", "Passwort+im+Verzeichnis"), ("FIRMA%5Cnotfall", "Passwort+im+Verzeichnis")] {
         let e = enter(addr, name, password).unwrap_err();
         assert!(e.contains(wrong), "{name}: {e}");
     }
@@ -255,6 +255,11 @@ fn people_of_the_directory_sign_in_with_the_roles_of_their_groups() {
     let log = request(addr, "GET", "/api/protokoll?art=rechte", &chef, "").1;
     assert!(log.contains("\"anna\",\"rechte\",\"'anna' zum ersten Mal mit dem Firmenkonto angemeldet, Rollen: nord\"") && !log.contains("dieter") && !log.contains("Lesergeheimnis"), "{log}");
 
+    // Another spelling of the name does not give more tries.
+    for name in ["clara", "FIRMA%5Cclara", "clara", "clara", "clara"] {
+        assert!(enter(addr, name, "falsch").unwrap_err().contains(wrong));
+    }
+    assert!(enter(addr, "clara", "Claras+Passwort").unwrap_err().contains("zu viele"));
     // Nobody can become one of them, and a backup has everything but the secret.
     assert!(f.app(&["nutzer", "@p", "anna", "--rollen", "alles"]).unwrap_err().contains("mit dem Firmenkonto"));
     // The file counts from the next request on.
@@ -263,22 +268,23 @@ fn people_of_the_directory_sign_in_with_the_roles_of_their_groups() {
     assert!(request(addr, "GET", "/api/protokoll?art=rechte", &chef, "").1.contains("-   vertrieb: nord"));
     f.write("p/zugang/anmeldung.yaml", "art: [");
     assert_eq!((report(&clara).0, report(&chef).0), ("500".into(), "200".into()));
-    assert!(enter(addr, "clara", "Claras+Passwort").unwrap_err().contains("falsch eingerichtet") && enter(addr, "notfall", &password).is_ok());
+    assert!(enter(addr, "dieter", "x").unwrap_err().contains("falsch eingerichtet") && enter(addr, "notfall", &password).is_ok());
     fs::remove_file(f.0.join("p/zugang/anmeldung.yaml")).unwrap();
     assert_eq!((report(&clara).0, report(&chef).0), ("401".into(), "200".into()));
     // The name is free only after somebody says so.
     f.write("p/zugang/anmeldung.yaml", &file);
     f.app(&["anmeldung", "@p", "anna", "--loeschen"]).unwrap();
     f.app(&["nutzer", "@p", "anna", "--rollen", "nord"]).unwrap();
+    f.app(&["nutzer", "@p", "anna", "--loeschen"]).unwrap();
 }
 
 #[test]
 fn a_backup_leaves_out_the_secret_of_the_company() {
     let f = project("backup");
-    for name in ["anmeldung.yaml", "anmeldung-geheimnis.yaml", "personen.yaml"] {
+    for name in ["anmeldung.yaml", "anmeldung-geheimnis.yaml", "anmeldung-geheimnis.neu", "quellen.neu", "personen.yaml"] {
         f.write(&format!("p/zugang/{name}"), "{}\n");
     }
     let out = f.app(&["sichern", "@p", "@sicherungen"]).unwrap();
     let access = PathBuf::from(out.trim_end().split_once(": ").unwrap().1).join("zugang");
-    assert!(access.join("anmeldung.yaml").exists() && access.join("personen.yaml").exists() && !access.join("anmeldung-geheimnis.yaml").exists());
+    assert!(access.join("anmeldung.yaml").exists() && access.join("personen.yaml").exists() && !["anmeldung-geheimnis.yaml", "anmeldung-geheimnis.neu", "quellen.neu"].iter().any(|n| access.join(n).exists()));
 }

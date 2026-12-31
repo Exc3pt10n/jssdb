@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Written by people, in the folder `zugang`. Contains no secrets.
@@ -43,8 +44,71 @@ pub struct Found {
 pub enum Failed {
     /// Wrong password, or the directory does not let them in. For the one who signs in.
     Refused(String),
-    /// Nobody can tell right now. For the administrator.
+    /// Nobody can tell about this person right now. For the administrator.
     Unknown(String),
+    /// Nor about anybody else.
+    Down(String),
+}
+
+/// Lets only some requests wait for the directory, and none for long. Otherwise one that hangs would
+/// take all connections, and local users could not get in either.
+#[derive(Default)]
+pub struct Gate {
+    now: Mutex<Waiting>,
+    less: Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    requests: usize,
+    /// When it last did not answer.
+    down: Option<Instant>,
+}
+
+/// Requests to the directory at the same time.
+const MAX_WAITING: usize = 16;
+/// How long one waits to become one of them.
+const QUEUE: Duration = Duration::from_secs(1);
+/// For all steps of a request together, also to find the address of the server.
+const DEADLINE: Duration = Duration::from_secs(10);
+/// How long nobody asks after it did not answer.
+const PAUSE: Duration = Duration::from_secs(20);
+
+impl Gate {
+    fn now(&self) -> MutexGuard<'_, Waiting> {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn ask<T: Send + 'static>(self: &Arc<Gate>, work: impl FnOnce() -> Result<T, Failed> + Send + 'static) -> Result<T, Failed> {
+        let (mut now, _) = self.less.wait_timeout_while(self.now(), QUEUE, |w| w.requests >= MAX_WAITING).unwrap_or_else(PoisonError::into_inner);
+        if now.down.is_some_and(|d| d.elapsed() < PAUSE) {
+            return Err(Failed::Unknown("das Verzeichnis hat eben nicht geantwortet".into()));
+        }
+        if now.requests >= MAX_WAITING {
+            return Err(Failed::Unknown("zu viele fragen gleichzeitig das Verzeichnis".into()));
+        }
+        now.requests += 1;
+        drop(now);
+        let (send, answer) = std::sync::mpsc::channel();
+        // Counts down when the work ends, however it does, and not when nobody waits for it any longer.
+        let place = Place(self.clone());
+        let work = move || {
+            let _place = place;
+            let _ = send.send(work());
+        };
+        std::thread::Builder::new().spawn(work).map_err(|e| Failed::Unknown(e.to_string()))?;
+        let done = answer.recv_timeout(DEADLINE).unwrap_or_else(|_| Err(Failed::Down("das Verzeichnis antwortet nicht rechtzeitig".into())));
+        self.now().down = matches!(done, Err(Failed::Down(_))).then(Instant::now);
+        done
+    }
+}
+
+struct Place(Arc<Gate>);
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.now().requests -= 1;
+        self.0.less.notify_one();
+    }
 }
 
 /// How a company signs in, as its file says.
@@ -300,12 +364,19 @@ impl Checked {
     }
 
     /// The roles they have now, or `None` if they have to sign in again. Asks the directory from
-    /// time to time. A change of the file counts at once.
-    pub fn roles(&mut self, c: &Company) -> Option<Vec<String>> {
-        self.roles_with(c, |id| c.directory.look(c, id))
+    /// time to time. Changed groups in the file count at once.
+    pub fn roles(&mut self, c: &Company, gate: &Arc<Gate>) -> Option<Vec<String>> {
+        self.roles_with(c, |id| {
+            let (c, id) = (c.clone(), id.to_string());
+            gate.ask(move || c.directory.look(&c, &id))
+        })
     }
 
     fn roles_with(&mut self, c: &Company, look: impl FnOnce(&str) -> Result<Found, Failed>) -> Option<Vec<String>> {
+        // The name can have been given free, and somebody else can have it by now.
+        if c.people().ok()?.get(&self.found.name).is_none_or(|k| k.id != self.found.id) {
+            return None;
+        }
         let waits = self.failed.is_some_and(|f| f.elapsed() < AGAIN);
         if self.last.elapsed() >= c.every && !waits {
             match look(&self.found.id) {
@@ -315,7 +386,7 @@ impl Checked {
                     known.ok()?;
                 }
                 Ok(_) | Err(Failed::Refused(_)) => return None,
-                Err(Failed::Unknown(e)) => {
+                Err(Failed::Unknown(e) | Failed::Down(e)) => {
                     eprintln!("Firmenanmeldung: {e}");
                     self.failed = Some(Instant::now());
                 }
@@ -410,10 +481,36 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_that_hangs_does_not_stop_everything() {
+        let gate = Arc::new(Gate::default());
+        let begin = Instant::now();
+        // Nobody gets an answer from work that never ends, but only some wait for it.
+        let all: Vec<_> = (0..MAX_WAITING + 20).map(|_| {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let asked = gate.ask(|| { std::thread::sleep(DEADLINE * 2); Ok(()) });
+                (asked, begin.elapsed())
+            })
+        }).collect();
+        let all: Vec<_> = all.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(all.iter().filter(|(r, _)| matches!(r, Err(Failed::Down(_)))).count(), MAX_WAITING);
+        assert_eq!(all.iter().filter(|(r, t)| matches!(r, Err(Failed::Unknown(_))) && *t < DEADLINE / 2).count(), 20);
+        // Work that has not ended still counts.
+        assert_eq!(gate.now().requests, MAX_WAITING);
+
+        let gate = Arc::new(Gate::default());
+        assert_eq!(gate.ask(|| Err::<(), _>(Failed::Unknown("nur bei dieser Person".into()))), Err(Failed::Unknown("nur bei dieser Person".into())));
+        assert_eq!(gate.ask(|| Ok(1)), Ok(1));
+        assert_eq!(gate.ask(|| Err::<(), _>(Failed::Down("weg".into()))), Err(Failed::Down("weg".into())));
+        assert!(matches!(gate.ask(|| -> Result<(), _> { panic!("asked too soon") }), Err(Failed::Unknown(_))));
+    }
+
+    #[test]
     fn the_directory_is_asked_again() {
         let (_f, c) = folder("again");
         let long_ago = |s: u64| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
         let anna = found("anna", "1", &["JSSDB Vertrieb"]);
+        c.admit(&anna).unwrap();
         let new = |minutes: u64| Checked { last: long_ago(minutes * 60), ..Checked::new(anna.clone()) };
         let all = Some(vec!["nord".to_string(), "obst".to_string()]);
         let unknown = |_: &str| Err(Failed::Unknown("antwortet nicht".into()));
@@ -433,6 +530,13 @@ mod tests {
         assert_eq!(s.roles_with(&c, unknown), all);
         assert_eq!(s.roles_with(&c, |_| panic!("asked too soon")), all);
         assert_eq!(new(62).roles_with(&c, unknown), None);
+        // Somebody else has the name.
+        c.forget("chef", "anna").unwrap();
+        assert_eq!(new(1).roles_with(&c, unknown), None);
+        c.admit(&found("anna", "2", &["JSSDB Vertrieb"])).unwrap();
+        assert_eq!(new(1).roles_with(&c, unknown), None);
+        c.forget("chef", "anna").unwrap();
+        c.admit(&anna).unwrap();
         // The file counts at once.
         let less = Company { groups: vec![("JSSDB Vertrieb".into(), vec!["nord".into()])], ..c.clone() };
         assert_eq!(new(1).roles_with(&less, unknown), Some(vec!["nord".into()]));

@@ -511,7 +511,7 @@ fn company(project: &str) -> Result<(Company, Project), String> {
 }
 
 fn why(e: company::Failed) -> String {
-    let (company::Failed::Refused(m) | company::Failed::Unknown(m)) = e;
+    let (company::Failed::Refused(m) | company::Failed::Unknown(m) | company::Failed::Down(m)) = e;
     m
 }
 
@@ -551,13 +551,13 @@ fn change_user(project: &str, name: &str, roles: Option<String>, renew: bool, de
     }
     let roles = roles.map(|r| role_names(&r));
     p.known_roles(roles.as_deref().unwrap_or_default())?;
-    if company::is_taken(Path::new(project), &name)? {
-        return Err(format!("unter dem Namen '{name}' meldet sich schon jemand mit dem Firmenkonto an"));
-    }
     let signs_in = Path::new(project).join("zugang").join(company::FILE).exists();
     let password = new_password()?;
     let new = hash(&password)?;
     let (message, told) = Users::of(Path::new(project)).change(&user(), |users| {
+        if !users.contains_key(&name) && company::is_taken(Path::new(project), &name)? {
+            return Err(format!("unter dem Namen '{name}' meldet sich schon jemand mit dem Firmenkonto an"));
+        }
         let mut without = users.clone();
         without.remove(&name);
         let stays = !delete && roles.as_ref().is_none_or(|r| r.iter().any(|r| r == EVERYTHING));

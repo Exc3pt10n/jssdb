@@ -33,8 +33,8 @@ pub struct Directory {
     authority: Option<PathBuf>,
 }
 
-fn unknown(e: impl std::fmt::Display) -> Failed {
-    Failed::Unknown(e.to_string())
+fn down(e: impl std::fmt::Display) -> Failed {
+    Failed::Down(e.to_string())
 }
 
 /// All values of an attribute. Bytes that happen to be text are among the texts.
@@ -103,16 +103,16 @@ impl Directory {
                 Ok(c) => return Ok(c),
                 // Asking others too could lock the account.
                 Err(LdapError::LdapResult { result }) if result.rc == INVALID => {
-                    return Err(Failed::Unknown(format!("{server} nimmt Name oder Passwort des Kontos '{}' nicht an", self.account)));
+                    return Err(Failed::Down(format!("{server} nimmt Name oder Passwort des Kontos '{}' nicht an", self.account)));
                 }
                 Err(e) => problems.push(format!("{server}: {e}")),
             }
         }
-        Err(Failed::Unknown(problems.join("; ")))
+        Err(Failed::Down(problems.join("; ")))
     }
 
     fn search(&self, c: &mut LdapConn, base: &str, scope: Scope, filter: &str, attributes: &[&str]) -> Result<Vec<SearchEntry>, Failed> {
-        let (found, _) = c.with_timeout(PATIENCE).search(base, scope, filter, attributes).and_then(|r| r.success()).map_err(unknown)?;
+        let (found, _) = c.with_timeout(PATIENCE).search(base, scope, filter, attributes).and_then(|r| r.success()).map_err(down)?;
         // Other parts of the directory are named, too. People there are not from here.
         Ok(found.into_iter().filter(|e| !e.is_ref() && !e.is_intermediate()).map(SearchEntry::construct).collect())
     }
@@ -126,7 +126,7 @@ impl Directory {
         let unreadable = |what: &str| Failed::Unknown(format!("das Konto '{}' darf bei {} das Feld {what} nicht lesen", self.account, e.dn));
         let control = text(&e, "userAccountControl").and_then(|t| t.parse().ok()).ok_or_else(|| unreadable("userAccountControl"))?;
         let expires = text(&e, "accountExpires").and_then(|t| t.parse().ok()).unwrap_or(0);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(unknown)?.as_secs();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(down)?.as_secs();
         if !is_open(control, expires, now) {
             return Err(Failed::Refused("das Konto ist im Firmenverzeichnis gesperrt oder abgelaufen".into()));
         }
@@ -159,8 +159,8 @@ impl Directory {
         format!("(|(sAMAccountName={0})(userPrincipalName={0}))", ldap_escape(name))
     }
 
-    /// Whether the password is right, and who it is.
-    pub fn enter(&self, c: &Company, name: &str, password: &str) -> Result<Found, Failed> {
+    /// Whether the password is right, and who it is. `counted` can refuse to try it.
+    pub fn enter(&self, c: &Company, name: &str, password: &str, counted: impl FnOnce(&Found) -> Result<(), String>) -> Result<Found, Failed> {
         let wrong = || Failed::Refused(crate::users::WRONG.into());
         // With an empty one the directory would let everybody in as nobody.
         if password.is_empty() {
@@ -174,7 +174,10 @@ impl Directory {
             Err(Failed::Refused(_)) => (format!("CN=jssdb-niemand,{}", self.base), None),
             other => other.map(|(at, f)| (at, Some(f)))?,
         };
-        let r = conn.with_timeout(PATIENCE).simple_bind(&at, password).map_err(unknown)?;
+        if let Some(f) = &found {
+            counted(f).map_err(Failed::Refused)?;
+        }
+        let r = conn.with_timeout(PATIENCE).simple_bind(&at, password).map_err(down)?;
         match r.rc {
             0 => found.ok_or_else(wrong),
             // Active Directory says so only if the password is right.
@@ -182,7 +185,7 @@ impl Directory {
                 Err(Failed::Refused("dein Passwort ist abgelaufen. Ändere es an einem Rechner der Firma und melde dich dann hier an".into()))
             }
             INVALID => Err(wrong()),
-            _ => Err(unknown(r)),
+            _ => Err(down(r)),
         }
     }
 

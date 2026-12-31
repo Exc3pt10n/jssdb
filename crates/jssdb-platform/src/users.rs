@@ -1,7 +1,7 @@
 //! Who may sign in: names, hashed passwords and roles in a file that never belongs into Git,
 //! and the sessions of those who did.
 
-use crate::company::{Checked, Company, Failed, Found};
+use crate::company::{Checked, Company, Failed, Found, Gate};
 use crate::model::is_name;
 use crate::protocol::note;
 use crate::yaml::{self, Value};
@@ -278,7 +278,8 @@ struct Tries {
 pub struct Sessions {
     open: Mutex<HashMap<String, Session>>,
     /// Held while a password is checked, so that many at once cannot take all memory.
-    tries: Mutex<HashMap<String, Tries>>,
+    tries: Arc<Mutex<HashMap<String, Tries>>>,
+    gate: Arc<Gate>,
     /// Checked for unknown names, which then take as long as known ones.
     nobody: String,
 }
@@ -288,7 +289,7 @@ pub const WRONG: &str = "Name oder Passwort stimmt nicht";
 impl Sessions {
     pub fn new() -> Result<Sessions, String> {
         let nobody = hash(&new_password()?)?;
-        Ok(Sessions { open: Mutex::default(), tries: Mutex::default(), nobody })
+        Ok(Sessions { open: Mutex::default(), tries: Arc::default(), gate: Arc::default(), nobody })
     }
 
     fn open(&self) -> MutexGuard<'_, HashMap<String, Session>> {
@@ -340,21 +341,40 @@ impl Sessions {
 
     /// Sign in with a password that the directory of the company checks. A local user of the same
     /// name comes first, so that the directory cannot become one of them.
-    pub fn enter_company(&self, c: &Company, name: &str, password: &str) -> Result<String, String> {
+    pub fn enter_company(&self, users: &BTreeMap<String, User>, c: &Company, name: &str, password: &str) -> Result<String, String> {
         // Windows shows people their name with that of the domain.
         let name = user_name(name.rsplit('\\').next().unwrap_or(name)).ok_or(WRONG)?;
         // Counted before the answer, so that many at once cannot try more, or lock an account of the company.
         Self::count(&mut self.tries(), &name)?;
-        match c.directory.enter(c, &name, password) {
+        if users.contains_key(&name) {
+            return Err(WRONG.into());
+        }
+        // The directory knows people by more than one name. No name begins with a space.
+        let one = |id: &str| format!(" {id}");
+        let person = Arc::new(Mutex::new(None));
+        let (all, whose) = (self.tries.clone(), person.clone());
+        let (company, typed, password) = (c.clone(), name.clone(), password.to_string());
+        let answer = self.gate.ask(move || {
+            company.directory.enter(&company, &typed, &password, |f| {
+                Self::count(&mut all.lock().unwrap_or_else(PoisonError::into_inner), &one(&f.id))?;
+                *whose.lock().unwrap_or_else(PoisonError::into_inner) = Some(one(&f.id));
+                Ok(())
+            })
+        });
+        let counted = [Some(name), person.lock().unwrap_or_else(PoisonError::into_inner).take()];
+        match answer {
             Ok(found) => {
-                self.tries().remove(&name);
-                self.admit(c, found)
+                let token = self.admit(c, found)?;
+                counted.iter().flatten().for_each(|n| { self.tries().remove(n); });
+                Ok(token)
             }
             Err(Failed::Refused(m)) => Err(m),
-            Err(Failed::Unknown(e)) => {
+            Err(Failed::Unknown(e) | Failed::Down(e)) => {
                 // Nobody has tried the password.
-                if let Some(t) = self.tries().get_mut(&name) {
-                    t.wrong = t.wrong.saturating_sub(1);
+                for n in counted.iter().flatten() {
+                    if let Some(t) = self.tries().get_mut(n) {
+                        t.wrong = t.wrong.saturating_sub(1);
+                    }
                 }
                 eprintln!("Firmenanmeldung: {e}");
                 Err("das Firmenverzeichnis antwortet nicht. Versuche es später noch einmal".into())
@@ -391,7 +411,7 @@ impl Sessions {
         // Asking the directory can take a while, in which others go on.
         drop(open);
         let roles = match company()? {
-            Some(c) if local.is_none() => checked.lock().unwrap_or_else(PoisonError::into_inner).roles(&c),
+            Some(c) if local.is_none() => checked.lock().unwrap_or_else(PoisonError::into_inner).roles(&c, &self.gate),
             _ => None,
         };
         if roles.is_none() {

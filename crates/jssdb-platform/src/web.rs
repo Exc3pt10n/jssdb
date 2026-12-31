@@ -269,9 +269,10 @@ impl Web {
             None if !self.closed.load(Ordering::Relaxed) => {
                 return Ok(Person { name: self.user.clone(), roles: vec![EVERYTHING.into()], token: String::new(), company: false });
             }
-            users => {
+            None => return Err(("401 Unauthorized", "bitte melde dich an".into())),
+            Some(users) => {
                 self.closed.store(true, Ordering::Relaxed);
-                users.unwrap_or_default()
+                users
             }
         };
         let token = r.cookie(&self.cookie()).unwrap_or("");
@@ -586,7 +587,7 @@ impl Web {
                     })?
                 };
                 let token = match company {
-                    Some(c) => self.sessions.enter_company(&c, name, password),
+                    Some(c) => self.sessions.enter_company(&users, &c, name, password),
                     None => self.sessions.enter(&users, name, password),
                 }.map_err(wrong)?;
                 cookie = Some((self.cookie(), token));
