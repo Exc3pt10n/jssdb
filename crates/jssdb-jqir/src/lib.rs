@@ -12,7 +12,7 @@ pub use text::{parse, print};
 pub use textfn::{Like, MAX_PAD, MAX_REGEXES, Replace, Slots, TextFn, lower, pad, substring, upper};
 pub use validate::{ValidatedPlan, expr_field, node_schema, node_width, validate};
 
-use jssdb_types::{DataType, Meaning, Reading, Schema, Value};
+use jssdb_types::{DataType, Meaning, Reading, Rounding, Schema, Value};
 
 pub const JQIR_VERSION: u32 = 1;
 /// Hard limits applied to untrusted input before anything is executed.
@@ -159,6 +159,8 @@ pub enum Expr {
     ToText(Meaning, Box<Expr>),
     /// As `Reading::read`. Fails if it is strict.
     FromText(Reading, Box<Expr>),
+    /// As `Rounding::apply`.
+    Round(Rounding, Box<Expr>),
 }
 
 macro_rules! named_enum {
@@ -262,6 +264,7 @@ pub mod build {
     pub fn concat(a: Expr, b: Expr) -> Expr { Expr::Concat(a.into(), b.into()) }
     pub fn to_text(m: Meaning, a: Expr) -> Expr { Expr::ToText(m, a.into()) }
     pub fn from_text(r: Reading, a: Expr) -> Expr { Expr::FromText(r, a.into()) }
+    pub fn round(r: Rounding, a: Expr) -> Expr { Expr::Round(r, a.into()) }
     pub fn date_part(p: DatePart, a: Expr) -> Expr { Expr::DatePart(p, a.into()) }
     pub fn text_fn(f: TextFn, a: Expr) -> Expr { Expr::Text(f, a.into()) }
     pub fn scan(table: &str, columns: &[usize]) -> Node {

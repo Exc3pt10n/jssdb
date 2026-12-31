@@ -181,6 +181,8 @@ fn decimals() {
         }
     }
     assert_eq!(rows("SELECT round(p / r, 1), round(id / r, 2) FROM m ORDER BY id"), ["84.0 8.00", "NULL NULL", "10.5 3.00"]);
+    assert_eq!(rows("SELECT round(p / r, 1), CAST(p / r AS DECIMAL(9,1)) FROM m WHERE id = 1 GROUP BY p / r"), ["84.0 84.0"]);
+    assert_eq!(rows("SELECT round(p / r, 1) FROM m WHERE id = 1 GROUP BY p, r"), ["84.0"]);
     // Every result counts for the common scale, wherever it stands.
     let each = |e: &str| rows(&format!("SELECT {e} FROM m ORDER BY id")).join(" ");
     assert_eq!(each("CASE id WHEN 1 THEN 0.005 WHEN 2 THEN 0.05 ELSE p END"), "0.005 0.050 10.500");
@@ -664,6 +666,19 @@ fn time_between_two_points() {
     assert_eq!(one(&format!("date_diff('day', {a}, NULL)")), "NULL");
     assert_eq!(one("extract(epoch FROM DATE '2026-03-02' - DATE '2026-03-01')"), "86400.0");
     assert_eq!(one("lpad(7, 3, '0') || rpad('a', 2) || '.'"), "007a .");
+}
+
+#[test]
+fn numbers_lose_decimal_places() {
+    let one = |e: &str| rows(&format!("SELECT {e} AS v FROM t WHERE id = 1")).remove(0);
+    // Not constants: computed for each row.
+    assert_eq!(one("round(id * 2.5::DOUBLE)"), "3.0");
+    assert_eq!(one("CAST(id * 2.5::DOUBLE AS BIGINT) + CAST(id * 3.5::DOUBLE AS INTEGER)"), "6");
+    assert_eq!(one("CAST(id * 2.5::DOUBLE AS DECIMAL(5, 0))"), "3");
+    assert_eq!(one("round(extract(epoch FROM TIMESTAMP '2026-01-01 12:50:00' - TIMESTAMP '2026-01-01 10:00:00') / 3600, 2)"), "2.83");
+    for e in ["CAST(id * 1e19 AS BIGINT)", "CAST(id * 1e17 AS DECIMAL(18, 2))", "CAST(id * CAST('nan' AS DOUBLE) AS BIGINT)"] {
+        assert_eq!(run(&db(), &format!("SELECT {e} FROM t WHERE id = 1")).unwrap_err(), jssdb_types::Error::Overflow, "{e}");
+    }
 }
 
 #[test]

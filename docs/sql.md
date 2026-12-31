@@ -43,8 +43,11 @@ LIMIT n [OFFSET m]
   `EXTRACT(EPOCH FROM b - a)`, the seconds between two points in time as f64, and `EXTRACT(EPOCH FROM t)` or `EPOCH(t)`, those since 1970,
   `TO_DATE('text', 'format')` and `TO_TIMESTAMP('text', 'format')` of constants, a date plus or
   minus days, the days between two dates, `t + INTERVAL '3' DAY` and, for constant dates, `MONTH` and `YEAR`.
-- `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `x::type` means the same. `INTEGER` is read as `BIGINT`. Except for texts, `BIGINT` and `BOOLEAN`
-  are accepted only for a value that already has the type or for `NULL`.
+- `CAST(x AS DOUBLE)`, `BIGINT` and `DECIMAL(digits, places)` between all numbers, and `CAST` between dates and timestamps and of text literals to them.
+  `x::type` means the same. `INTEGER` is read as `BIGINT`. `BOOLEAN` is accepted only for texts, for a value that already has the type and for `NULL`.
+- **Rounding.** A half is rounded away from zero, so 2.5 becomes 3 and -2.5 becomes -3, with one exception: `CAST` of an f64 to `BIGINT` takes the even one, 2.
+  `ROUND(x, places)` of an f64 stays an f64 and looks at its exact value: 2.675 as an f64 is a little less, so it becomes 2.67. `CAST` to
+  `DECIMAL(18, 2)` multiplies first and gives 2.68. All of this is the same in DuckDB. A result that does not fit is an integer overflow.
 - `CAST(x AS VARCHAR)` or `TEXT` of every type: `2027-01-31`, `2027-01-31 10:00:00.25`, `1.50` for a decimal with two places, `true`, `1.0` and `1e+20` for f64.
 - `CAST(text AS type)` to `BIGINT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIMESTAMP` and `BOOLEAN`, spaces around it aside. Too many decimal
   places are rounded. A text that is no such value stops the query and is named in the message; `TRY_CAST` gives NULL instead.
@@ -54,7 +57,8 @@ LIMIT n [OFFSET m]
 - `(SELECT ...)` as a value.
 - Window functions in `SELECT` and `ORDER BY`: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG(x [, rows])`, `LEAD(x [, rows])` and
   `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each with `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS UNBOUNDED PRECEDING])`.
-- `ROUND(x, places)` of i64 and decimals, the same as `CAST(x AS DECIMAL(18, places))`. With fewer places a half is rounded away from zero, as in PostgreSQL and DuckDB. A division of decimals directly inside of it, such as `ROUND(amount * part / total, 2)`, is computed on integers and exact.
+- `ROUND(x, places)`; for i64 and decimals it is the same as `CAST(x AS DECIMAL(18, places))`.
+  A division of decimals directly inside of either, such as `ROUND(amount * part / total, 2)`, is computed on integers and exact.
 - `a || b` joins texts and converts other types as `CAST(x AS VARCHAR)` does. It is NULL if one part is, and binds weaker than `+`, stronger than comparisons.
   `CONCAT(a, b, ...)` leaves out what is NULL.
 - `LOWER(s)`, `UPPER(s)`.
@@ -83,7 +87,7 @@ are one [append](storage-design.md) to the log. A server accepts it [if told to]
 
 - Columns that are not named become NULL. If one cannot be NULL, that is an error.
 - A value is converted as by `CAST` to the type of its column. A decimal with more places than the column has is rounded;
-  what `CAST` refuses, such as f64 to i64, is an error, and so is a text for a number without a written `CAST`, where DuckDB rounds. In `VALUES`, a literal such as `0.5` or
+  what would lose decimal places, such as f64 to i64, is an error without a written `CAST` or `ROUND`, and so is a text for a number, where DuckDB rounds. In `VALUES`, a literal such as `0.5` or
   `'2020-02-29'` fits a decimal or a date. In a `SELECT` it is an f64 or a text, so write `DATE '2020-02-29'`.
 - The query is any that is described above, also with `WITH` and `UNION`. It may read the table itself and sees its old rows.
 - Rows are stored in the order of `ORDER BY`, if there is one. Sorting by a column that is often filtered makes that
@@ -107,7 +111,7 @@ it [if told to](server.md#writing). Tables from `--table` can only be read.
 
 - A row is changed if the condition is true for it, not if it is NULL.
 - Expressions see the old values, so `SET a = b, b = a` swaps two columns. A new value is converted as by
-  `CAST` to the type of the column. What `CAST` refuses, such as f64 to i64, is an error.
+  `CAST` to the type of the column. What would lose decimal places, such as f64 to i64, is an error.
 - If anything fails, such as a division by zero or a NULL in a column that allows none, nothing is changed.
 - Updated rows move to the end of the table. No result depends on that, only [speed](storage-design.md#removing-rows).
 - Not possible: other tables in the statement (`USING`, `FROM`, subqueries), `RETURNING`, `ORDER BY` and `LIMIT`.
