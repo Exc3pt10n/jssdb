@@ -38,7 +38,7 @@ pack=$(mktemp -d)
 trap 'rm -rf "$pack"' EXIT
 llvm-strip-18 -o "$pack/jssdb.exe" "$exe" 2> /dev/null || llvm-strip -o "$pack/jssdb.exe" "$exe"
 
-version=$($wine "$pack/jssdb.exe" version | tr -d '\r')
+version=$($wine "$pack/jssdb.exe" version | tr -d '\r') || { echo "jssdb.exe does not start (code $?)" >&2; exit 1; }
 [[ $version =~ ^jssdb\ ([0-9.]+)\ \((([0-9a-f]+),\ [0-9-]+.*)\) ]] || { echo "unexpected: $version" >&2; exit 1; }
 number=${BASH_REMATCH[1]} build=${BASH_REMATCH[2]} commit=${BASH_REMATCH[3]}
 if [[ $build == *changed* && -z ${ALLOW_CHANGED:-} ]]; then
