@@ -199,7 +199,7 @@ fn next_year() -> Folder {
 
 #[test]
 fn a_planning_has_its_own_months() {
-    use jssdb_platform::{Done, spread};
+    use jssdb_platform::{Done, spread, take_back};
     use jssdb_types::Value;
     let f = next_year();
     f.ok(&["ausfuehren", "@p"]);
@@ -227,6 +227,9 @@ fn a_planning_has_its_own_months() {
     }
     assert_eq!(refused(plan(["Neuu", "202701"], [false; 2], "1", &mut store)), "kunde: 'Neuu' steht nicht in den Stammdaten 'kunden', meinst du 'Neu'?");
     assert!(refused(plan(["Neuu", ""], [false, true], "1", &mut store)).contains("Stammdaten"));
+    // X is not in the master data, but in the actuals, so its line can be planned.
+    let done = plan(["X", "202702"], [false; 2], "3", &mut store).unwrap();
+    take_back(&p, "p", "plan", &done, &Reach::All, "u", &mut store).unwrap();
     // A sum of everything goes to all open months, with the shares of the rows.
     plan(["", ""], [true; 2], "82", &mut store).unwrap();
     let m = show(&store);
@@ -2475,12 +2478,28 @@ fn edited(file: &[u8], edit: impl Fn(&str, &mut Vec<Vec<calamine::Data>>)) -> Ve
                 match cell {
                     Data::Empty => {}
                     Data::Float(v) => drop(sheet.write_number(r, c, *v).unwrap()),
+                    Data::String(s) if s.starts_with('=') => drop(sheet.write_formula(r, c, rust_xlsxwriter::Formula::new(s)).unwrap()),
                     other => drop(sheet.write_string(r, c, other.to_string()).unwrap()),
                 }
             }
         }
     }
     out.save_to_buffer().unwrap()
+}
+
+/// The workbook with its formulas as programs write them that do not compute.
+fn without_results(file: &[u8]) -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+    let mut book = zip::ZipArchive::new(Cursor::new(file)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..book.len() {
+        let mut part = book.by_index(i).unwrap();
+        let mut text = String::new();
+        part.read_to_string(&mut text).unwrap();
+        out.start_file(part.name().unwrap(), zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(text.replace("</f><v>0</v>", "</f><v></v>").as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
 }
 
 #[test]
@@ -2553,6 +2572,10 @@ fn a_planning_form_goes_to_excel_and_back() {
     let done = read(&two, &fruit, &mut store).unwrap();
     assert_eq!(done.message, "Eingelesen, geänderte Werte: 1. Werte außerhalb deiner Rechte sind geblieben.");
     lock("plan", &p.plannings["plan"], "plan", Some(&jssdb_types::Value::Int64(1)), true, "x", &mut store).unwrap();
+    // Some programs write formulas without computing them. They must not count as 0.
+    let formula = edited(&third, |s, rows| if s == "Planung" { rows[2][3] = Data::String("=1+1".into()) });
+    let e = read(&without_results(&formula), &Reach::All, &mut store).unwrap_err();
+    assert!(matches!(&e, Refused::Wrong(m) if m.contains("die Formel in D3 hat noch kein Ergebnis")), "{e:?}");
     let e = read(&edited(&third, |s, rows| if s == "Planung" { set(rows, 2, 2, 4.0) }), &Reach::All, &mut store).unwrap_err();
     assert_eq!(e, Refused::Wrong("hier ist die Planung gesperrt".into()));
 
