@@ -5,6 +5,7 @@ use crate::build::{Change, MAX_LOG, compute};
 use crate::check::check;
 use crate::model::{Project, is_name};
 use crate::access::{EVERYTHING, Reach};
+use crate::assistant::Assistant;
 use crate::report::report;
 use crate::tls::Tls;
 use crate::users::{User, Users, hash, new_password, user_name};
@@ -35,6 +36,9 @@ jssdb app - Anwendungen aus Textdateien
                                                   Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
   jssdb app anleitung  PROJEKT                    die Anleitung für AICA und andere KI-Assistenten
                                                   in das Projekt schreiben oder erneuern
+  jssdb app mcp        PROJEKT [--rollen A,B]     lesender Zugang für KI-Assistenten (MCP), den sie selbst
+                                                  starten. Ohne --rollen sehen sie nur das Modell, sonst
+                                                  auch die Daten, die diese Rollen sehen dürfen
   jssdb app pruefen    PROJEKT                    alle Dateien des Modells prüfen
   jssdb app vorschau   PROJEKT                    zeigen, was 'ausfuehren' ändern würde
   jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen;
@@ -65,6 +69,13 @@ const IGNORED: &str = "/daten/\n/datenbank/\n";
 
 /// Tells an assistant how to work on a project. It matches this version of the program.
 const SKILL: (&str, &str) = (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md"));
+
+/// Lets assistants that know MCP offer the access to the model. Data takes a role, which only the
+/// user should add.
+const ACCESS: (&str, &str) = (
+    ".mcp.json",
+    "{\n  \"mcpServers\": {\n    \"jssdb\": {\"command\": \"jssdb\", \"args\": [\"app\", \"mcp\", \".\"]}\n  }\n}\n",
+);
 
 type Done = Result<(), String>;
 
@@ -131,8 +142,11 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if [&port, &address, &certificate, &key, &into].iter().any(|o| o.is_some()) && positional.first() != Some(&"starten") {
         return Err("--port, --adresse, --zertifikat, --schluessel und --sicherungen gehören nur zu 'starten'".into());
     }
-    if (roles.is_some() || renew) && !matches!(positional[..], ["nutzer", _, _]) {
-        return Err("--rollen und --neues-passwort gehören nur zu 'nutzer PROJEKT NAME'".into());
+    if roles.is_some() && !matches!(positional[..], ["nutzer", _, _] | ["mcp", _]) {
+        return Err("--rollen gehört nur zu 'nutzer PROJEKT NAME' und 'mcp PROJEKT'".into());
+    }
+    if renew && !matches!(positional[..], ["nutzer", _, _]) {
+        return Err("--neues-passwort gehört nur zu 'nutzer PROJEKT NAME'".into());
     }
     if delete && !matches!(positional[..], ["nutzer" | "quelle", _, _]) {
         return Err("--loeschen gehört nur zu 'nutzer PROJEKT NAME' und 'quelle PROJEKT NAME'".into());
@@ -188,7 +202,17 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
                 return Err(format!("den Ordner {project} gibt es nicht"));
             }
             write_all(&[(root.join(SKILL.0), SKILL.1.as_bytes())])?;
-            say(out, &format!("Geschrieben: {}\nAICA fragt einmal, ob die Anleitung gelten soll.", SKILL.0))
+            say(out, &format!("Geschrieben: {}\nAICA fragt einmal, ob die Anleitung gelten soll.", SKILL.0))?;
+            // It may name servers of others too.
+            if root.join(ACCESS.0).exists() {
+                return Ok(());
+            }
+            write_all(&[(root.join(ACCESS.0), ACCESS.1.as_bytes())])?;
+            say(out, &format!("Geschrieben: {}\nDamit lässt sich in AICA der lesende Zugang zum Modell übernehmen.", ACCESS.0))
+        }
+        ["mcp", project] => {
+            let roles = roles.map_or(Vec::new(), |r| role_names(&r));
+            Assistant::new(Path::new(project), Some(&database(project)), roles)?.serve(std::io::stdin().lock(), out)
         }
         ["pruefen", project] => {
             let p = checked(project)?;
@@ -332,17 +356,18 @@ pub fn show(changes: &[Change], out: &mut dyn Write) -> Done {
     Ok(())
 }
 
+fn role_names(list: &str) -> Vec<String> {
+    list.split(',').map(|r| r.trim().to_string()).collect()
+}
+
 fn change_user(project: &str, name: &str, roles: Option<String>, renew: bool, delete: bool, out: &mut dyn Write) -> Done {
     let p = checked(project)?;
     let name = user_name(name).ok_or("ein Name besteht aus Buchstaben, Ziffern und . - _ @".to_string())?;
     if delete && (renew || roles.is_some()) {
         return Err("--loeschen geht nur allein".into());
     }
-    let roles: Option<Vec<String>> = roles.map(|r| r.split(',').map(|r| r.trim().to_string()).collect());
-    if let Some(r) = roles.iter().flatten().find(|r| *r != EVERYTHING && !p.roles.contains_key(*r)) {
-        let known: Vec<_> = p.roles.keys().map(String::as_str).chain([EVERYTHING]).collect();
-        return Err(format!("die Rolle '{r}' gibt es nicht. Vorhanden sind: {}", known.join(", ")));
-    }
+    let roles = roles.map(|r| role_names(&r));
+    p.known_roles(roles.as_deref().unwrap_or_default())?;
     let password = new_password()?;
     let new = hash(&password)?;
     let (message, told) = Users::of(Path::new(project)).change(|users| {
@@ -467,6 +492,10 @@ fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>,
     let skill = project.join(SKILL.0);
     if !skill.exists() {
         files.push((skill, SKILL.1.as_bytes()));
+    }
+    let access = project.join(ACCESS.0);
+    if !access.exists() {
+        files.push((access, ACCESS.1.as_bytes()));
     }
     write_all(&files)?;
     read(project)?;

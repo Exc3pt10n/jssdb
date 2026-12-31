@@ -336,6 +336,8 @@ fn checking_and_salvaging_a_real_directory() {
     }
     s.append("mixed", &tables[0].1).unwrap();
     assert_eq!(Store::check(&dir.0), Err(Error::Locked));
+    assert_eq!(Store::read(&dir.0).err(), Some(Error::Locked));
+    let all = dump(s.database());
     drop(s);
     let content = || {
         let files = std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap());
@@ -350,12 +352,14 @@ fn checking_and_salvaging_a_real_directory() {
     let before = content();
     let check = Store::check(&dir.0).unwrap();
     assert!(check.is_intact());
+    assert_eq!(dump(&Store::read(&dir.0).unwrap()), all);
     assert_eq!(content(), before);
     let file = |name: &str| check.tables.iter().find(|t| t.table == name).unwrap().file.clone();
     std::fs::remove_file(dir.0.join(file("full"))).unwrap();
     std::fs::write(dir.0.join(file("mixed")), "short").unwrap();
     let before = content();
     assert!(!Store::check(&dir.0).unwrap().is_intact());
+    assert!(matches!(Store::read(&dir.0), Err(Error::Corrupt(_))));
     assert_eq!(content(), before);
     assert!(matches!(Store::open(&dir.0), Err(Error::Corrupt(_))));
 
