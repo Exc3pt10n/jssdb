@@ -309,3 +309,57 @@ fn numbers_that_begin_again_replace_nothing() {
     has(&run, &["0 Zeilen neu, 4 geändert"]);
     assert!(!run.contains("Beginnen die Nummern"), "{run}");
 }
+
+#[test]
+fn what_is_there_twice_is_pointed_out() {
+    let f = Folder::new(SHOP);
+    assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
+    let only = |f: &Folder, parts: &[&str]| {
+        let out = f.ok(&["pruefen"]);
+        assert_eq!(out.matches("Hinweis: In ").count(), 1, "{out}");
+        has(&out, parts);
+    };
+
+    // The same file, whatever its capitals are.
+    let raw = f.read("tabellen/kunden_roh.yaml");
+    f.write("tabellen/zweite.yaml", &raw.replace("kunden_roh", "zweite").replace("kunden.csv", "K*.csv"));
+    only(&f, &["Hinweis: In tabellen/zweite.yaml, Zeile 1: 'zweite' lädt dasselbe wie 'kunden_roh'"]);
+    // Who says how they differ, means it.
+    f.write("tabellen/zweite.yaml", &(raw.replace("kunden_roh", "zweite") + "beschreibung: Wie kunden_roh, aber nur zum Vergleich\n"));
+    assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
+    fs::remove_file(f.0.join("tabellen/zweite.yaml")).unwrap();
+
+    // A second table for the customers.
+    f.write("tabellen/adressen.yaml", "tabelle: adressen\nart: bestand\nschluessel: [kunde]\nfelder: [region]\naus: umrechnungen/adressen.sql\n");
+    f.write("umrechnungen/adressen.sql", "SELECT kunde, region FROM kunden_roh\n");
+    only(&f, &["'adressen' und 'kunden' haben beide eine Zeile je kunde und haben beide region"]);
+    // It is no second one if it is computed from the first.
+    f.write("umrechnungen/adressen.sql", "SELECT kunde, region FROM kunden\n");
+    assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
+    fs::remove_file(f.0.join("tabellen/adressen.yaml")).unwrap();
+    fs::remove_file(f.0.join("umrechnungen/adressen.sql")).unwrap();
+
+    // The same figure in another way, and the same column under another name.
+    let sums = |how: &str| format!("SELECT kunde, SUM({how}) AS umsatz FROM bestellungen_roh AS b GROUP BY kunde\n");
+    f.write("tabellen/summen.yaml", "tabelle: summen\nart: bestand\nschluessel: [kunde]\nkennzahlen:\n  umsatz: {typ: \"dezimal(15,2)\", aktualisieren: addieren}\naus: umrechnungen/summen.sql\n");
+    f.write("umrechnungen/summen.sql", &sums("b.betrag"));
+    assert!(!f.ok(&["pruefen"]).contains("Hinweis"), "a sum of the same is the same");
+    f.write("umrechnungen/summen.sql", &sums("betrag * 1.19"));
+    only(&f, &["In tabellen/summen.yaml, Zeile 5: 'umsatz' wird zweimal verschieden berechnet: 'bestellungen' mit betrag, 'summen' mit betrag * 1.19"]);
+    f.write("umrechnungen/summen.sql", &sums("betrag - preis"));
+    only(&f, &["'bestellungen' aus betrag, 'summen' aus betrag, preis"]);
+    f.write("merkmale/kunden_nr.yaml", "merkmal: kunden_nr\ntyp: text\n");
+    f.write("umrechnungen/summen.sql", &sums("betrag").replace("SELECT kunde", "SELECT kunde AS kunden_nr"));
+    f.change("tabellen/summen.yaml", "[kunde]", "[kunden_nr]");
+    only(&f, &["die Spalte 'kunde' aus 'bestellungen_roh' heißt hier 'kunden_nr' und in 'bestellungen' 'kunde'"]);
+    fs::remove_file(f.0.join("tabellen/summen.yaml")).unwrap();
+    fs::remove_file(f.0.join("umrechnungen/summen.sql")).unwrap();
+    only(&f, &["'kunden_nr' und 'kunde' klingen nach demselben Merkmal"]);
+    fs::remove_file(f.0.join("merkmale/kunden_nr.yaml")).unwrap();
+
+    // One name for two formulas.
+    f.write("berichte/zwei.yaml", "bericht: zwei\nsicht: shop\nzeilen: [region]\nkennzahlen: [umsatz]\nberechnet:\n  anteil: 100*umsatz/umsatz\n");
+    assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
+    f.change("berichte/zwei.yaml", "100*", "");
+    only(&f, &["In berichte/zwei.yaml, Zeile 6: 'anteil' rechnet hier anders als im Bericht 'nach_region'"]);
+}

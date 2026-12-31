@@ -83,6 +83,18 @@ It only adds lines to files and prints each of them under `Ergänzt:`. If the mo
 
 **Numbers that begin again.** If a file belongs to a series, such as `Ausleihen 2025.csv`, and its key is a running number that starts at 1, the file of the next year may start at 1 as well and would replace the rows of this one. So the year from the name of the file becomes part of the key. In any table of the kind `bestand`, a run warns if at least half of the rows of a delivery meet a key of an earlier one and most of them say something else in more than half of the `felder`.
 
+### What is there twice
+
+`pruefen` and `katalog` point out, as hints and not as errors:
+
+- two tables of the kind `rohdaten` that read the same file or ask a database the same,
+- two tables with the same key that say the same about it, unless one is computed from the other,
+- a figure that two tables compute in different ways from the same `rohdaten`, such as with and without tax,
+- one column that is a `Merkmal` here and another one there, and `Merkmale` with names such as `kunde` and `kunden_nr`,
+- reports on one view that give two formulas the same name.
+
+If both are there on purpose, name the one in the `beschreibung` of the other and say how they differ. Then the hint disappears, and whoever reads the model next knows why. At most ten are shown. Two queries that differ only in which rows they leave out are not found.
+
 ## Files
 
 Every file is called like the thing it describes. Names consist of lower-case ASCII letters, digits and `_`.

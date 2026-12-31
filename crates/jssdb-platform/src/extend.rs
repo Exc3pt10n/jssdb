@@ -60,46 +60,88 @@ fn shape(v: &Value) -> Vec<String> {
     }
 }
 
-/// A query that yields more columns of the table that it reads. `None` unless it is a single `SELECT`
-/// that keeps the rows as they are.
-pub fn select(sql: &str, columns: &[String]) -> Option<String> {
-    let (mut depth, mut at, mut end, mut from) = (0i32, 0, 0, None);
-    let mut selects = 0;
-    while at < sql.len() {
+/// The words, texts and signs of a query without spaces and comments: where each begins and ends, and
+/// in how many brackets it stands. An opening bracket counts as within.
+pub fn pieces(sql: &str) -> Vec<(std::ops::Range<usize>, i32)> {
+    let (mut depth, mut at, mut out) = (0i32, 0, Vec::new());
+    while let Some(c) = sql[at..].chars().next() {
         let rest = &sql[at..];
-        let c = rest.chars().next()?;
         let until = |end: &str, from: usize| rest.get(from..).and_then(|r| r.find(end)).map_or(rest.len(), |i| from + i + end.len());
+        let word = |c: char| c.is_alphanumeric() || c == '_';
         let (length, code) = match c {
             '\'' => (until("'", 1), true),
             '"' => (until("\"", 1), true),
             '-' if rest.starts_with("--") => (until("\n", 2), false),
             '/' if rest.starts_with("/*") => (until("*/", 2), false),
-            c if c.is_alphabetic() || c == '_' => (rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(rest.len()), true),
+            c if word(c) => (rest.find(|c| !word(c)).unwrap_or(rest.len()), true),
             c => {
                 depth += i32::from(c == '(') - i32::from(c == ')');
                 (c.len_utf8(), !c.is_whitespace())
             }
         };
-        let word = rest[..length].to_ascii_lowercase();
-        if depth == 0 {
+        if code {
+            out.push((at..at + length, depth));
+        }
+        at += length;
+    }
+    out
+}
+
+/// A query that yields more columns of the table that it reads. `None` unless it is a single `SELECT`
+/// that keeps the rows as they are.
+pub fn select(sql: &str, columns: &[String]) -> Option<String> {
+    let all = pieces(sql);
+    let (mut selects, mut from) = (0, None);
+    for (i, (at, depth)) in all.iter().enumerate() {
+        let word = sql[at.clone()].to_ascii_lowercase();
+        if *depth == 0 {
             match word.as_str() {
                 "select" => selects += 1,
-                "from" if from.is_none() && selects == 1 => from = Some(end),
+                "from" if from.is_none() && selects == 1 => from = Some(all[i - 1].0.end),
                 "group" | "union" | "distinct" | "having" | "limit" | "intersect" | "except" => return None,
                 _ => {}
             }
         }
         // Sums of everything have no GROUP BY.
-        if ["sum", "count", "min", "max", "avg", "over"].contains(&word.as_str()) && sql[at + length..].trim_start().starts_with('(') {
+        let called = all.get(i + 1).is_some_and(|n| &sql[n.0.clone()] == "(");
+        if called && ["sum", "count", "min", "max", "avg", "over"].contains(&word.as_str()) {
             return None;
-        }
-        at += length;
-        if code {
-            end = at;
         }
     }
     let from = from.filter(|_| selects == 1)?;
     Some(format!("{},\n  {}{}", &sql[..from], columns.join(",\n  "), &sql[from..]))
+}
+
+/// How a query that is a single `SELECT` computes each column, written the same way whatever the
+/// spaces, capitals and names of tables are. A sum counts as what it adds up.
+pub fn recipes(sql: &str) -> Option<Vec<String>> {
+    let all: Vec<(String, i32)> = pieces(sql).into_iter().map(|(at, depth)| {
+        let word = &sql[at];
+        (if word.starts_with('\'') { word.to_string() } else { word.trim_matches('"').to_lowercase() }, depth)
+    }).collect();
+    let top = |w: &str| all.iter().filter(|(t, d)| *d == 0 && t == w).count();
+    if top("select") != 1 || all[0].0 != "select" || top("union") + top("intersect") + top("except") > 0 {
+        return None;
+    }
+    let end = all.iter().position(|(t, d)| *d == 0 && t == "from")?;
+    let mut out = Vec::new();
+    for item in all[1..end].split(|(t, d)| *d == 0 && t == ",") {
+        let named = item.iter().rposition(|(t, d)| *d == 0 && t == "as").unwrap_or(item.len());
+        let mut words: Vec<&str> = Vec::new();
+        for (i, (w, _)) in item[..named].iter().enumerate() {
+            // `b.betrag` is `betrag`, but 1.5 stays.
+            let table = |w: &str| w.starts_with(|c: char| c.is_alphabetic() || c == '_');
+            if item[..named].get(i + 1).is_some_and(|n| n.0 == ".") && table(w) || w == "." && i > 0 && table(&item[i - 1].0) {
+                continue;
+            }
+            words.push(w);
+        }
+        if words.len() > 3 && words[..2] == ["sum", "("] && item[..named].iter().skip(1).rposition(|(_, d)| *d == 0).is_some_and(|i| i + 2 == named) && item[1..named - 1].iter().all(|(_, d)| *d > 0) {
+            words = words[2..words.len() - 1].to_vec();
+        }
+        out.push(words.join(" ").replace(" . ", "."));
+    }
+    Some(out)
 }
 
 /// A query with more columns that another table has for the same `key`.
@@ -155,5 +197,13 @@ mod tests {
         for sql in ["SELECT a, SUM(b) FROM t GROUP BY a", "SELECT DISTINCT a FROM t", "SELECT a FROM t UNION ALL SELECT a FROM u", "SELECT MAX(a) FROM t"] {
             assert_eq!(add(sql), None, "{sql}");
         }
+    }
+
+    #[test]
+    fn recipes_do_not_depend_on_how_they_are_written() {
+        let of = |s: &str| recipes(s).unwrap();
+        assert_eq!(of("SELECT b.Betrag AS umsatz, SUM(\"betrag\") AS s, betrag*1.19 -- mit Steuer\n FROM b"), ["betrag", "betrag", "betrag * 1.19"]);
+        assert_eq!(of("select sum(a) - sum(b) as x, 'As, From' as t from r"), ["sum ( a ) - sum ( b )", "'As, From'"]);
+        assert_eq!(recipes("SELECT a FROM x UNION ALL SELECT a FROM y"), None);
     }
 }
