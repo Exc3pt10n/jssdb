@@ -299,7 +299,7 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
         }
     }
     if month.is_some() && !p.traits.contains_key("monat") {
-        s.files.push(("merkmale/monat.yaml".into(), "merkmal: monat\ntyp: ganzzahl\nbezeichnung: \"Monat (JJJJMM)\"\n".into()));
+        s.files.push(("merkmale/monat.yaml".into(), "merkmal: monat\ntyp: ganzzahl\nbezeichnung: \"Monat (JJJJMM)\"\nerlaubt: monate\n".into()));
     }
 
     let mut raw = format!("tabelle: {raw_table}\nart: rohdaten\ndatei: {}\n", quote(file));

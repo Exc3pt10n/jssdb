@@ -278,7 +278,7 @@ function showMask(at, m) {
     actions.push(publish, discard);
   }
   actions.push(adder("Zeile hinzufügen", m.zeilen, (key) => mine.rows.push(key)));
-  if (m.spalte) actions.push(adder("Spalte hinzufügen", [m.spalte], (key) => mine.columns.push(key[0])));
+  if (m.spalte && !m.vollstaendig) actions.push(adder("Spalte hinzufügen", [m.spalte], (key) => mine.columns.push(key[0])));
   if (m.rueckgaengig) {
     const undo = el("button", { type: "button", textContent: "Rückgängig", title: "Nimmt deine letzte Eingabe zurück" });
     undo.addEventListener("click", () => change(at, "/api/rueckgaengig", {}));
@@ -291,7 +291,7 @@ function showMask(at, m) {
   } else if (m.gesperrt) {
     actions.push(el("span", { textContent: "Diese Version ist gesperrt." }));
   }
-  if (at.copy && !m.gesperrt && !m.spalten_gesperrt.includes(true) && empty && m.gesamt[0]) {
+  if (at.copy && !m.gesperrt && !m.spalten_gesperrt.includes(true) && empty && m.summen.some(([actual], column) => actual && !m.spalten_fest[column])) {
     const copy = el("button", { type: "button", textContent: "Ist-Werte übernehmen" });
     copy.addEventListener("click", () => change(at, "/api/uebernehmen", {}));
     actions.push(copy);
@@ -304,7 +304,7 @@ function showMask(at, m) {
     input.ariaLabel = `Plan ${key.map((k) => k[0]).join(", ")}`;
     input.dataset.at = `${row}/${column}`;
     input.dataset.key = JSON.stringify(key.map((k) => k[1]));
-    input.disabled = m.gesperrt || m.spalten_gesperrt[column] === true;
+    input.disabled = m.gesperrt || m.spalten_gesperrt[column] === true || m.spalten_fest[column] === true;
     input.seen = plan;
     input.sent = plan;
     // A field that was filled again after an answer sends no "change", so leaving it counts too.
@@ -317,7 +317,7 @@ function showMask(at, m) {
     const th = head(m.spalte ? shown : m.kennzahl);
     top.append(th);
     const locked = m.spalten_gesperrt[column] === true;
-    if (!m.spalte || m.gesperrt || !(m.sperren || locked)) return;
+    if (!m.spalte || m.gesperrt || m.spalten_fest[column] || !(m.sperren || locked)) return;
     const lock = el("button", { type: "button", className: locked ? "schloss zu" : "schloss", textContent: locked ? "gesperrt" : "offen", disabled: !m.sperren });
     lock.ariaLabel = `${shown} ${locked ? "entsperren" : "sperren"}`;
     lock.title = lock.ariaLabel;

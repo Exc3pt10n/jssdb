@@ -149,6 +149,82 @@ fn a_report_shows_only_what_has_values() {
     assert_eq!(f.ok(&["bericht", "@p", "b"]), "stelle  202602\nX            7\n");
 }
 
+/// Plans 2027 beside the orders of 2026. The orders name a customer that the master data lack.
+fn next_year() -> Folder {
+    let f = Folder::new("year");
+    f.write("umsatz.csv", "kunde,monat,umsatz\nA,202511,5\nA,202612,10\nB,202612,30\nX,202612,1\n");
+    f.write("kunden.csv", "kunde,ort\nA,Ulm\nB,Bonn\nNeu,Kiel\n");
+    f.ok(&["vorschlag", "@p", "@umsatz.csv"]);
+    f.ok(&["vorschlag", "@p", "@kunden.csv"]);
+    f.write("p/merkmale/kunde.yaml", "merkmal: kunde\ntyp: text\nstammdaten: kunden\nerlaubt: stammdaten\n");
+    f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\nerlaubt: monate\n");
+    f.write("p/planungen/p.yaml", "planung: p\nbasis: umsatz_sicht\nmerkmale: [kunde, monat]\nkennzahl: umsatz\nversionen: [plan]\nzeigen: {von: 202612, bis: 202702}\nplanen: {von: 202701, bis: 202702}\n");
+    f
+}
+
+#[test]
+fn a_planning_has_its_own_months() {
+    use jssdb_platform::{Done, spread};
+    use jssdb_types::Value;
+    let f = next_year();
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let plan = |key: [&str; 2], all: [bool; 2], new: &str, store: &mut Store| {
+        let ist = actual(&p, "p", store.database()).unwrap();
+        let mut e = Entry { planning: "p", version: "plan", key: Vec::new(), seen: "", new, user: "u" };
+        e.key = key.iter().zip(all).map(|(k, a)| (!a).then(|| k.to_string())).collect();
+        if all == [false; 2] { enter(&p, &e, &Reach::All, store) } else { spread(&p, &e, &all, &ist, &Reach::All, store) }
+    };
+    let show = |store: &Store| {
+        let ist = actual(&p, "p", store.database()).unwrap();
+        mask(&p, "p", "plan", &ist, &Reach::All, store.database()).unwrap()
+    };
+    let m = show(&store);
+    // The months are offered although nothing is planned, and those outside do not count.
+    assert_eq!(m.across, [Value::Int64(202_612), Value::Int64(202_701), Value::Int64(202_702)]);
+    assert!(m.complete && m.lines.len() == 3 && m.totals.1.actual == Some(41));
+
+    let refused = |r: Result<Done, Refused>| if let Err(Refused::Wrong(m)) = r { m } else { panic!("{r:?}") };
+    for month in ["202511", "202612", "202703"] {
+        assert!(refused(plan(["A", month], [false; 2], "1", &mut store)).contains("außerhalb"));
+        assert!(refused(plan(["", month], [true, false], "1", &mut store)).contains("außerhalb"));
+    }
+    assert_eq!(refused(plan(["Neuu", "202701"], [false; 2], "1", &mut store)), "kunde: 'Neuu' steht nicht in den Stammdaten 'kunden', meinst du 'Neu'?");
+    assert!(refused(plan(["Neuu", ""], [false, true], "1", &mut store)).contains("Stammdaten"));
+    // A sum of everything goes to all open months, with the shares of the rows.
+    plan(["", ""], [true; 2], "82", &mut store).unwrap();
+    let m = show(&store);
+    assert_eq!(m.lines.iter().map(|l| l.1.iter().map(|c| c.plan).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        [[None, Some(10), Some(10)], [None, Some(30), Some(30)], [None, Some(1), Some(1)]]);
+    // A new customer that the master data know, and the row of one customer.
+    plan(["Neu", "202701"], [false; 2], "7", &mut store).unwrap();
+    assert_eq!(show(&store).totals.0[1].plan, Some(48));
+}
+
+#[test]
+fn a_run_names_values_that_the_master_data_lack() {
+    let f = next_year();
+    let out = f.ok(&["ausfuehren", "@p"]);
+    assert!(out.contains("Achtung: kunde: 'X' steht nicht in den Stammdaten 'kunden'. Betroffene Zeilen in 'umsatz': 1."), "{out}");
+    // Nothing is said again about what has not changed.
+    assert!(!f.ok(&["ausfuehren", "@p"]).contains("Achtung"));
+}
+
+#[test]
+fn wrong_limits_of_values_are_found() {
+    let f = next_year();
+    f.change("p/planungen/p.yaml", "bis: 202702}\nplanen", "bis: 202701}\nplanen");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("'planen' muss innerhalb von 'zeigen' liegen"));
+    f.change("p/planungen/p.yaml", "von: 202612", "von: 202712");
+    f.change("p/merkmale/monat.yaml", "monate", "[202701, x]");
+    f.change("p/merkmale/kunde.yaml", "stammdaten: kunden\n", "");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    for part in ["in 'zeigen' liegt 'von' hinter 'bis'", "'x' ist kein Wert vom Typ ganzzahl", "'erlaubt: stammdaten' braucht"] {
+        assert!(e.contains(part), "{e}");
+    }
+}
+
 #[test]
 fn deliveries_replace_add_and_are_not_loaded_twice() {
     let f = sales();
@@ -435,7 +511,7 @@ fn locks_hold_and_entries_can_be_taken_back() {
     assert!(matches!(enter(&p, &entry(Some("A"), Some("1"), "11", "5"), all, &mut store), Err(Refused::Wrong(m)) if m.contains("gesperrt")));
     assert!(matches!(spread(&p, &entry(None, Some("1"), "10.111", "5"), &[true, false], &ist, all, &mut store), Err(Refused::Wrong(m)) if m.contains("gesperrt")));
     let done = spread(&p, &entry(None, None, "11.111", "12.111"), &[true, true], &ist, all, &mut store).unwrap();
-    assert!(done.message.ends_with("Gesperrte Werte sind geblieben.") && done.entries.len() == 1, "{done:?}");
+    assert!(done.message.ends_with("Gesperrt und deshalb geblieben: 1.") && done.entries.len() == 1, "{done:?}");
     assert!(matches!(take_back(&p, "plan", "plan", &whole, all, "x", &mut store), Err(Refused::Wrong(m)) if m.contains("gesperrt")));
     take_back(&p, "plan", "plan", &done, all, "x", &mut store).unwrap();
     assert_eq!(total(&store), 11111);

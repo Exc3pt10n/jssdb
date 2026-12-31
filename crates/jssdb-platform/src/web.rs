@@ -206,9 +206,10 @@ impl Web {
         let plan = &p.plannings[name];
         let locks = Locks::read(name, plan, version, &db);
         let columns = list(m.across.iter().map(|v| (m.column.is_some() && locks.value(v)).to_string()));
+        let fixed = list(m.across.iter().map(|v| (m.column.is_some() && locks.fixed(v)).to_string()));
         Ok(format!(
-            "{{\"gesperrt\":{},\"spalten_gesperrt\":{columns},\"sperren\":{},\"rueckgaengig\":{undo},{}",
-            locks.whole, Rights::of(&p, &person.roles).lock(&p, name), &mask_json(&p, &plan.view.0, &m)[1..]
+            "{{\"gesperrt\":{},\"vollstaendig\":{},\"spalten_fest\":{fixed},\"spalten_gesperrt\":{columns},\"sperren\":{},\"rueckgaengig\":{undo},{}",
+            locks.whole, m.complete, Rights::of(&p, &person.roles).lock(&p, name), &mask_json(&p, &plan.view.0, &m)[1..]
         ))
     }
 

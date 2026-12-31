@@ -34,6 +34,7 @@ typ: text
 bezeichnung: "Produkt"
 stammdaten: produkte         # freiwillig: Tabelle mit schluessel: [produkt]
 text: produktname            # freiwillig: Feld daraus, das neben dem Wert steht
+erlaubt: stammdaten          # freiwillig, verhindert Tippfehler: monate, eine Liste oder {von: 2020, bis: 2040} gehen auch
 ```
 
 ```yaml
@@ -41,6 +42,7 @@ text: produktname            # freiwillig: Feld daraus, das neben dem Wert steht
 merkmal: monat
 typ: ganzzahl
 bezeichnung: "Monat (JJJJMM)"
+erlaubt: monate              # nur Werte wie 202701
 ```
 
 ```yaml
@@ -175,6 +177,8 @@ basis: absatz_sicht
 merkmale: [produkt, monat]
 kennzahl: menge
 versionen: [plan, forecast]
+zeigen: {von: 202601, bis: 202712}   # freiwillig: nur diese Spalten, eine Grenze genügt
+planen: {von: 202701, bis: 202712}   # freiwillig: nur diese lassen sich ändern
 hierarchie: sortiment        # freiwillig: Knoten mit Summen, die man verteilen kann
 szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
   optimistisch: plan
