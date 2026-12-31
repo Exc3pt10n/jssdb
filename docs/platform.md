@@ -116,6 +116,8 @@ szenarien:                   # optional: versions that hold only what differs fr
   optimistisch: plan
 ```
 
+A report leaves out rows and columns in which every `Kennzahl` is missing, such as the customers of the orders in a report of the costs from the same `sicht`.
+
 A report can show what is planned beside `ist`. The planning must build on the same view, and the rows and columns must be its `Merkmale` or attributes of them. Drafts are never shown. Whoever may see the report sees these values too, limited by the `werte` of their role.
 
 ```yaml
@@ -315,4 +317,4 @@ The first command sends the model to the server, which checks it, computes it wi
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
 - One path per table. All rows pass through memory as text, also those of Parquet files.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.
-- `einheit` is not shown yet.
+- `einheit` is shown on the page, not by `jssdb app bericht`.

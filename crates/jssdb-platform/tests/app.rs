@@ -121,6 +121,35 @@ fn an_english_ticket_file_becomes_another_model() {
 }
 
 #[test]
+fn numbers_that_name_something_are_not_summed() {
+    let f = Folder::new("names");
+    let orders = "Auftrag;Position;Kunde;Menge\n50001;1;K1;5\n50001;2;K1;7\n50002;1;K2;5\n";
+    f.write("Auftraege_1.csv", orders);
+    f.write("Auftraege_2.csv", orders.replace("5000", "6000"));
+    f.write("Stellen.csv", "Kostenstelle;Bezeichnung\n1000;Lager\n2000;Verkauf\n");
+    assert!(!f.ok(&["vorschlag", "@p", "@Auftraege_1.csv"]).contains("nächste Lieferung"));
+    let table = f.read("p/tabellen/auftraege_1.yaml");
+    assert!(table.contains("schluessel: [auftrag, position]\nfelder: [kunde]\nkennzahlen:\n  menge:"), "{table}");
+    f.ok(&["vorschlag", "@p", "@Stellen.csv"]);
+    assert!(f.read("p/merkmale/kostenstelle.yaml").contains("stammdaten: stellen"));
+    let out = f.ok(&["vorschlag", "@p", "@Auftraege_2.csv"]);
+    assert!(out.contains("dieselben Spalten wie die Tabelle 'auftraege_1_roh'") && out.contains("daten/auftraege_1.csv"), "{out}");
+}
+
+#[test]
+fn a_report_shows_only_what_has_values() {
+    let f = Folder::new("sparse");
+    f.write("erloese.csv", "kunde,monat,umsatz\nA,202601,5\n");
+    f.write("kosten.csv", "stelle,monat,kosten\nX,202602,7\n");
+    f.ok(&["vorschlag", "@p", "@erloese.csv"]);
+    f.ok(&["vorschlag", "@p", "@kosten.csv"]);
+    f.write("p/sichten/alles.yaml", "sicht: alles\nvereint: [erloese, kosten]\n");
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: alles\nzeilen: [stelle]\nspalten: monat\nkennzahlen: [kosten]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "stelle  202602\nX            7\n");
+}
+
+#[test]
 fn deliveries_replace_add_and_are_not_loaded_twice() {
     let f = sales();
     f.change("p/tabellen/absatz.yaml", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: ueberschreiben}", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: addieren}");
