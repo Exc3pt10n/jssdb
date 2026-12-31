@@ -207,6 +207,7 @@ filter:                      # freiwillig: gilt immer, Leser können nur weiter 
 plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
   absatzplanung: [plan]
 abweichung: ja               # freiwillig: Ist minus Plan
+sortierung: {nach: menge, richtung: absteigend, hoechstens: 10}   # freiwillig: nach einer Kennzahl; der Rest wird die Zeile "Übrige"
 berechnet:                   # freiwillig: rechnet mit den Summen des Berichts, nicht je Zeile der Tabelle
   erreicht: {formel: 100 * menge / menge.plan, nachkommastellen: 1, einheit: "%", bezeichnung: Planerfüllung}
   menge_kumuliert: {kumuliert: menge}   # über die Spalten, sonst über das letzte Merkmal der Zeilen
@@ -220,6 +221,7 @@ berechnet:                   # freiwillig: rechnet mit den Summen des Berichts, 
 # uebersichten/vertrieb.yaml
 uebersicht: vertrieb
 titel: Vertrieb
+filter: [monat]              # freiwillig: Leser filtern alle Kacheln zugleich. Jeder Bericht braucht das Merkmal in zeilen, spalten oder aufriss
 kacheln:
   - {bericht: absatz_bericht, als: zahl, breite: ganz}   # nur die Gesamtsummen
   - absatz_bericht           # sein Diagramm, sonst seine Tabelle
