@@ -8,9 +8,10 @@ use crate::expr::{
     substituted_size,
 };
 use crate::reduce::{Reducer, has_join};
+use crate::reorder::{build_work, is_table};
 use crate::stats::Statistics;
 use jssdb_jqir::{
-    Aggregate, Catalog, CmpOp, Expr, JoinKind, Node, Plan, ValidatedPlan, expr_field, node_schema, validate,
+    Aggregate, Catalog, CmpOp, Expr, JoinKind, Node, Plan, ValidatedPlan, expr_field, node_schema, node_width, validate,
 };
 use jssdb_types::{DataType, Result, Schema, Value};
 
@@ -18,8 +19,8 @@ use jssdb_types::{DataType, Result, Schema, Value};
 const MAX_PUSHED_SIZE: usize = 256;
 /// Rows are reduced early only if a table has so many.
 const MIN_REDUCED: usize = 20_000;
-/// Swap join inputs only if the left one is estimated smaller by this factor.
-const SWAP_FACTOR: f64 = 1.5;
+/// Swap join inputs only if that is estimated to be faster by this factor.
+const SWAP_FACTOR: f64 = 1.2;
 
 /// Fold constants, push filters down, drop useless sorts, reduce rows before they are
 /// grouped or joined and put the smaller join input on the right, where it becomes the hash table. The result has the same
@@ -47,7 +48,13 @@ fn run(plan: &ValidatedPlan, catalog: &dyn Catalog, stats: &Statistics, eager: O
         let r = Rewriter { plan, catalog };
         let root = r.node(plan.root(), true).and_then(|root| {
             let mut reducer = Reducer::new(plan, catalog, Estimator::new(stats, tables), eager);
-            let root = if reduce { reducer.node(root)? } else { root };
+            let root = if reduce {
+                let all = vec![true; node_width(&root)];
+                let root = reducer.reorder(root, &all)?;
+                reducer.node(root)?
+            } else {
+                root
+            };
             if !swap {
                 return Ok(root);
             }
@@ -240,7 +247,14 @@ impl Rewriter<'_> {
                 Node::Join { kind, on, condition, left: sub(left)?, right: sub(right)? }
             }
         };
-        let swap = matches!(&inputs[..], [l, r] if l.rows * SWAP_FACTOR < r.rows);
+        let swap = match (&n, &inputs[..]) {
+            (Node::Join { on, left, right, .. }, [l, r]) => {
+                let (a, b): (Vec<_>, Vec<_>) = on.iter().copied().unzip();
+                let work = |rel, keys: &[usize], n: &Node| build_work(&known.est, rel, keys, is_table(n), node_width(n));
+                (work(l, &a, left) + r.rows) * SWAP_FACTOR < work(r, &b, right) + l.rows
+            }
+            _ => false,
+        };
         let rel = known.est.derive(&n, inputs);
         match n {
             Node::Join { kind: JoinKind::Inner, on, left, right, .. } if swap && known.est.complete => {

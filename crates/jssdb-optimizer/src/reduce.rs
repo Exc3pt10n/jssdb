@@ -76,12 +76,12 @@ impl<'a, 's> Reducer<'a, 's> {
         }
     }
 
-    fn schema(&self, n: &Node) -> Result<Schema> {
+    pub fn schema(&self, n: &Node) -> Result<Schema> {
         node_schema(n, self.plan, self.catalog)
     }
 
     /// One of the numbers that decide in tests.
-    fn pick(&mut self, n: usize) -> Option<usize> {
+    pub fn pick(&mut self, n: usize) -> Option<usize> {
         let r = self.eager.as_mut()?;
         *r = r.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
         Some((*r >> 33) as usize % n.max(1))
@@ -89,7 +89,7 @@ impl<'a, 's> Reducer<'a, 's> {
 
     /// An estimate of `n` and of the work it takes, in rows read. `None` once there was
     /// too much to estimate.
-    fn cost(&mut self, n: &Node) -> Option<(Rel, f64)> {
+    pub fn cost(&mut self, n: &Node) -> Option<(Rel, f64)> {
         let key = (!has_join(n)).then(|| format!("{n:?}"));
         if let Some(found) = key.as_ref().and_then(|k| self.known.get(k)) {
             return Some((found.0.without_sample(), found.1));
@@ -379,7 +379,7 @@ fn expression(e: &Expr) -> f64 {
     own + children(e).into_iter().map(expression).sum::<f64>()
 }
 
-fn rename(e: &Expr, to: &impl Fn(usize) -> usize) -> Expr {
+pub(crate) fn rename(e: &Expr, to: &impl Fn(usize) -> usize) -> Expr {
     match e {
         Expr::Column(c) => Expr::Column(to(*c)),
         _ => map_children(e, &mut |c| rename(c, to)),
@@ -404,7 +404,7 @@ fn inputs(n: &Node) -> Vec<&Node> {
     }
 }
 
-fn map_inputs(mut n: Node, f: &mut impl FnMut(Node) -> Node) -> Node {
+pub(crate) fn map_inputs(mut n: Node, f: &mut impl FnMut(Node) -> Node) -> Node {
     let mut replace = |n: &mut Node| *n = f(std::mem::replace(n, Node::Union { inputs: vec![] }));
     match &mut n {
         Node::Scan { .. } => {}

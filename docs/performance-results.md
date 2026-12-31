@@ -317,17 +317,28 @@ time. The first `INSERT ... SELECT` of a whole row took 264 ms instead of 53, as
 Entries of the platform's planning (`measure_planning`, 5M rows, four runs of each program in turn) take as long as before: medians of
 20.1 to 23.0 ms against 19.3 to 22.9 with all sums anew, and 11.7 to 13.0 against 11.5 to 12.3 with the sums of the actual values kept.
 
-## Smaller build sides and faster LIKE
+## Joins and LIKE
 
-31 December 2026, a cloud machine with 4 threads, TPC-H-like queries at scale 1, medians in ms. The columns before and now come from
-separate runs on a noisy machine, so differences below about 20 % say nothing.
+31 December 2026, a cloud machine with 4 threads, TPC-H-like queries (`measure_tpch`), medians of 5 to 9 runs in ms. The machine was
+faster in the last run than in the first, for both databases, so compare each time only with that of DuckDB beside it.
 
-| | Before | Now | DuckDB, both runs |
-|---|--:|--:|--:|
-| `LIKE '%a%b%'` over 1.5M plain texts | 77 | 13 | |
-| q13 (left join of a small with a large table) | 168 | 33 | 84, 79 |
-| q21 (`EXISTS` over the largest table) | 144 | 95 | 87, 84 |
-| all 22 queries | 1122 | 944 | 1057, 974 |
+Before: joins built on the right side however large it was, inner joins kept the order of the query apart from swapped sides,
+columns that nobody read went through all joins, and `LIKE` with several `%` started anew in each row.
+
+| | Before | DuckDB then | Now | DuckDB now |
+|---|--:|--:|--:|--:|
+| Scale 1, all 22 queries | 1122 | 1057 | 504 | 664 |
+| Scale 1, geometric mean of the ratios | 0.89 | | 0.74 | |
+| Scale 5, all 22 queries | 5949 | 4208 | 2678 | 3256 |
+| Scale 5, geometric mean of the ratios | 1.11 | | 0.81 | |
+| Scale 5, q5 | 427 | 172 | 146 | 106 |
+| Scale 5, q9 | 1007 | 476 | 330 | 345 |
+| Scale 5, q13 | 893 | 294 | 120 | 271 |
+| Scale 5, q17 | 244 | 108 | 118 | 80 |
+| Scale 5, q21 | 901 | 391 | 314 | 271 |
+
+At scale 5 DuckDB stays ahead in 9 queries, most of all in q2 (42 against 27), q17, q5 and q15, which computes the same grouping twice.
+`LIKE '%a%b%'` over 1.5M plain texts fell from 77 to 13 ms.
 
 ## Estimates
 
