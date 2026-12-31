@@ -1,0 +1,6 @@
+bericht: umsatz_monat
+titel: Umsatz je Monat
+sicht: vertrieb
+zeilen: [monat]
+kennzahlen: [umsatz]
+diagramm: linien

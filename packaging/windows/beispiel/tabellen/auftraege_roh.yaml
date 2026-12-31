@@ -1,0 +1,14 @@
+tabelle: auftraege_roh
+art: rohdaten
+datei: "daten/Auftraege_*.csv"
+trennzeichen: ";"
+dezimalzeichen: ","
+datumsformat: TT.MM.JJJJ
+felder:
+  auftrag: {typ: ganzzahl, spalte: "Auftrag"}
+  position: {typ: ganzzahl, spalte: "Position"}
+  datum: {typ: datum, spalte: "Datum"}
+  kunde: {typ: text, spalte: "Kunde"}
+  artikel_nr: {typ: text, spalte: "Artikel-Nr"}
+  menge: {typ: ganzzahl, spalte: "Menge"}
+  umsatz: {typ: "dezimal(15,2)", spalte: "Umsatz €"}

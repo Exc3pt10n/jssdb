@@ -48,6 +48,7 @@ jssdb - JSSDB command line
                                           when it has this size (default 64; 0: never);
                                           [--cache MIB] keeps so much of the table files in
                                           memory between queries (default: half of the memory)
+  jssdb version                           show which build this is
   jssdb hardware                          show the detected hardware profile
   jssdb calibrate OUT [--rows N]          measure all backends, for --telemetry
 
@@ -87,6 +88,10 @@ RUN:    --backend auto|vectorized|jit|gpu|portable|reference   (default vectoriz
 
 FILE is CSV or Parquet. CSV headers are name:type, with '?' if nullable; types are bool, i64, f64, utf8, date, timestamp,
 and decimal(DIGITS,PLACES), which needs quotes: \"price:decimal(15,2)\".";
+
+/// The commit and its date tell builds apart, because the version number rarely changes.
+const VERSION: &str =
+    concat!("jssdb ", env!("CARGO_PKG_VERSION"), " (", env!("JSSDB_COMMIT"), ") ", env!("JSSDB_TARGET"));
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -728,6 +733,7 @@ fn run(args: Vec<String>) -> AnyResult<()> {
     };
     match cmd.as_str() {
         "help" | "--help" | "-h" => println!("{USAGE}"),
+        "version" | "--version" | "-V" => println!("{VERSION}"),
         "app" => jssdb_platform::run(rest, &mut std::io::stdout())?,
         "hardware" => {
             let h = jssdb_hardware::detect();

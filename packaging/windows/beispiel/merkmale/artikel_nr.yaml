@@ -1,0 +1,6 @@
+merkmal: artikel_nr
+typ: text
+bezeichnung: "Artikel"
+stammdaten: artikel
+text: artikelname
+erlaubt: stammdaten
