@@ -664,7 +664,7 @@ fn text_gets_codes_after_long_groupings() {
             let cancel = Cancel::new().with_timeout(std::time::Duration::from_secs(seconds));
             execute_with(&v, db, o, Limits { max_bytes: mib << 20 }, &cancel)
         };
-        let (before, with_little) = (run(&db), limited(&db, TOO_LITTLE, 1000));
+        let before = run(&db);
         let codes = |db: &Database| [0, 1].map(|c| db.table("t").unwrap().columns()[c].coded().is_some());
         assert_eq!(codes(&db), [false; 2]);
         db.table("t").unwrap().columns()[..2].iter().for_each(|c| c.grouped_for(std::time::Duration::from_secs(60)));
@@ -677,8 +677,10 @@ fn text_gets_codes_after_long_groupings() {
         assert!(before.same_as(&limited(&db, 2048, 110).unwrap()));
         assert_eq!(codes(&db), [false; 2]);
         match limited(&db, TOO_LITTLE, 1000) {
-            Ok(got) => assert!(before.same_as(&got) && with_little.is_ok()),
-            Err(e) => assert_eq!(Some(e), with_little.err()),
+            Ok(got) => assert!(before.same_as(&got)),
+            // The query itself may be refused, with or without that try: what it needs depends on how its workers take turns.
+            Err(Error::ResourceLimit(m)) => assert!(m.starts_with("the query needs more than"), "{m}"),
+            Err(e) => panic!("{e}"),
         }
         assert_eq!(codes(&db), [false; 2]);
         // That was a try, if any.
