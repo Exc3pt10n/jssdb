@@ -30,7 +30,7 @@ function Setup([string]$exe, [string]$log) {
 }
 
 # The exit code counts, and the text as one string.
-function Jssdb([string]$exe, [string[]]$arguments) {
+function Call([string]$exe, [string[]]$arguments) {
     $text = & $exe @arguments 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { throw ("FAILED: {0} {1} ended with 0x{2:x}`n{3}" -f $exe, "$arguments", $LASTEXITCODE, $text) }
     $text.Trim()
@@ -76,24 +76,24 @@ Check ((Get-FileHash $exe).Hash -eq (Get-FileHash $bare[0].FullName).Hash) 'the 
 Check ((Files) -eq $mine) 'the example project is untouched'
 Check ((InPath) -eq 1) 'the program is in Path once'
 $commit = $bare[0].BaseName.Split('-')[-1]
-$version = Jssdb $exe 'version'
+$version = Call $exe 'version'
 Write-Host $version
 Check ($version.Contains($commit)) 'the version names the commit'
 # Windows chooses the address once per file, so copies get others.
 foreach ($n in 1..8) {
     Copy-Item $exe "$temp\copy$n.exe"
     foreach ($again in 1..2) {
-        if ((Jssdb "$temp\copy$n.exe" 'version') -ne $version) { throw 'FAILED: another version' }
+        if ((Call "$temp\copy$n.exe" 'version') -ne $version) { throw 'FAILED: another version' }
     }
 }
 Check $true '8 copies of the program start, twice each'
 
 # As a new window finds it.
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
-Check ((Get-Command jssdb).Source -eq $exe) 'a new window finds the program'
-Jssdb 'jssdb' 'app', 'pruefen', $example | Out-Host
-Jssdb 'jssdb' 'app', 'ausfuehren', $example | Out-Host
-$report = Jssdb 'jssdb' 'app', 'bericht', $example, 'umsatz_warengruppe'
+Check ((Get-Command jssdb -CommandType Application).Source -eq $exe) 'a new window finds the program'
+Call 'jssdb' 'app', 'pruefen', $example | Out-Host
+Call 'jssdb' 'app', 'ausfuehren', $example | Out-Host
+$report = Call 'jssdb' 'app', 'bericht', $example, 'umsatz_warengruppe'
 Write-Host $report
 Check ($report.Contains('164.084,70')) 'the report of the example is right'
 
