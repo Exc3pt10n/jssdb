@@ -39,6 +39,8 @@ by one thread, in one pass per function.
 - Exact float sums split each value into two parts that add up without rounding error (after
   [Rump, Ogita and Oishi](https://www.tuhh.de/ti3/paper/rump/RuOgOi07I.pdf)). Batches whose values
   span too many magnitudes, or contain NaN or infinity, go to the exact accumulator instead.
+- With more than 64 groups, each float sum is a pair of numbers whose sum is exact, 17 bytes in all. Only sums with more digits than
+  a pair holds, and those of NaN or infinity, get an exact accumulator of their own, which takes about 600 bytes.
 - Helper threads start one after another and only while work is left, so that short queries
   do not pay for threads they cannot use.
 - Columns that nothing reads are not gathered.

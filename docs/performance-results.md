@@ -457,6 +457,23 @@ its own that finds nothing of the table in memory. The better of two runs with a
 - DuckDB took 6.1 s for the count in earlier runs on the same machine, so its lead there is not certain.
 - The 22 TPC-H-like queries as commands take 3.8 s in total before and 3.7 s after.
 
+## Averages and float sums of many groups
+
+31 December 2026, a cloud machine with 4 threads. The first three group 10M made-up page views, median of 2 runs, in ms. The last is the query with 2M customers of
+[Many different texts](#many-different-texts-and-the-largest-rows), with its columns in memory.
+
+| Query | Before | Now |
+|---|--:|--:|
+| Count, sum and average by visit and address, 10M groups | 4665 | 841 |
+| The same for the 13 % of rows with a search text | 543 | 220 |
+| By search engine and address, the same rows | 482 | 134 |
+| Float sums of 2M customers in 60M rows, the 5 largest | 2461 | 1218 |
+
+What was slow is the exact accumulator of about 600 bytes that each group had for its sum. An average of integers is such a sum, too.
+
+**Packed keys of up to 128 bits were not built.** The [experiment](experiments/joint-choice.md) had suggested them for these queries. Without the average the first query
+takes 590 to 637 ms, and the prototype of the experiment, which packs both keys into 128 bits, takes 831 to 857 ms on the same machine. For smaller results it is up to 70 ms faster.
+
 ## Joins and LIKE
 
 31 December 2026, a cloud machine with 4 threads, TPC-H-like queries (`measure_tpch`), medians of 5 to 9 runs in ms. The machine was

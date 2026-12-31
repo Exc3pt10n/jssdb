@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::memory::heap;
+use std::collections::HashMap;
 
 /// Per-aggregate state, indexed by group id.
 pub(super) enum GroupState {
@@ -42,10 +43,15 @@ impl IntSums {
     }
 }
 
-/// Exact sums per group. While there are few groups, values are first collected
-/// per group, because a full buffer is much cheaper to add than single values.
+/// Exact sums per group. Two numbers hold nearly every one of them, and the rest is stored apart. While there are few
+/// groups, values are first collected per group, because a full buffer is much cheaper to add than single values.
 pub(super) struct FloatSums {
-    sums: Vec<(ExactSum, bool)>,
+    /// The sum of the two is exact. The first is NaN if the group is in `large`.
+    pairs: Vec<(f64, f64)>,
+    /// Whether there was a value.
+    some: Vec<bool>,
+    /// Sums with more digits than a pair holds, and those of NaN and infinity.
+    large: HashMap<u32, Box<ExactSum>>,
     /// `PENDING` slots per group and how many are filled. Empty once unused.
     pending: Vec<f64>,
     filled: Vec<usize>,
@@ -55,15 +61,25 @@ pub(super) struct FloatSums {
 const PENDING: usize = 512;
 const MAX_PENDING_GROUPS: usize = 64;
 
+/// The rounded sum and what rounding lost, which is exact unless the sum is not finite (Knuth, The Art of Computer
+/// Programming, volume 2, 4.2.2).
+#[inline(always)]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let part = sum - a;
+    (sum, (a - (sum - part)) + (b - part))
+}
+
 impl FloatSums {
     fn new(simd: SimdLevel) -> Self {
-        FloatSums { sums: vec![], pending: vec![], filled: vec![], simd }
+        FloatSums { pairs: vec![], some: vec![], large: HashMap::new(), pending: vec![], filled: vec![], simd }
     }
 
     fn push(&mut self) {
-        self.sums.push((ExactSum::new(), false));
-        if self.sums.len() <= MAX_PENDING_GROUPS {
-            self.pending.resize(self.sums.len() * PENDING, 0.0);
+        self.pairs.push((0.0, 0.0));
+        self.some.push(false);
+        if self.pairs.len() <= MAX_PENDING_GROUPS {
+            self.pending.resize(self.pairs.len() * PENDING, 0.0);
             self.filled.push(0);
         } else if !self.filled.is_empty() {
             self.settle();
@@ -73,8 +89,8 @@ impl FloatSums {
 
     #[inline]
     fn add(&mut self, g: usize, x: f64) {
-        self.sums[g].1 = true;
-        let Some(n) = self.filled.get_mut(g) else { return self.sums[g].0.add(x) };
+        self.some[g] = true;
+        let Some(n) = self.filled.get_mut(g) else { return self.put(g, x) };
         self.pending[g * PENDING + *n] = x;
         *n += 1;
         if *n == PENDING {
@@ -82,19 +98,67 @@ impl FloatSums {
         }
     }
 
-    fn flush(&mut self, g: usize) {
-        let n = std::mem::take(&mut self.filled[g]);
-        let values = &self.pending[g * PENDING..][..n];
-        let sum = &mut self.sums[g].0;
-        match k::split_sum(values, self.simd) {
-            Some(parts) => parts.into_iter().for_each(|x| sum.add(x)),
-            None => values.iter().for_each(|x| sum.add(*x)),
+    #[inline]
+    fn put(&mut self, g: usize, x: f64) {
+        let pair = &mut self.pairs[g];
+        let (high, lost) = two_sum(pair.0, x);
+        let (low, lost) = two_sum(pair.1, lost);
+        // NaN is not equal to anything, so it ends up there, too.
+        if lost == 0.0 {
+            *pair = (high, low);
+        } else {
+            self.large(g).add(x);
         }
     }
 
-    /// Move everything into `sums`; needed before they are read.
+    /// Where the group is if its pair does not hold the sum.
+    #[cold]
+    fn large(&mut self, g: usize) -> &mut ExactSum {
+        let pair = &mut self.pairs[g];
+        self.large.entry(g as u32).or_insert_with(|| {
+            let mut s = Box::new(ExactSum::new());
+            s.add(pair.0);
+            s.add(pair.1);
+            *pair = (f64::NAN, 0.0);
+            s
+        })
+    }
+
+    fn flush(&mut self, g: usize) {
+        let n = std::mem::take(&mut self.filled[g]);
+        let values = &self.pending[g * PENDING..][..n];
+        match k::split_sum(values, self.simd) {
+            Some(parts) => parts.into_iter().for_each(|x| self.put(g, x)),
+            None => (g * PENDING..g * PENDING + n).for_each(|i| self.put(g, self.pending[i])),
+        }
+    }
+
+    /// Empty the buffers; needed before sums are read.
     pub(super) fn settle(&mut self) {
         (0..self.filled.len()).for_each(|g| self.flush(g));
+    }
+
+    fn merge(&mut self, id: usize, other: &FloatSums, g: usize) {
+        debug_assert!(other.filled.iter().all(|n| *n == 0), "settled first");
+        self.some[id] |= other.some[g];
+        let (high, low) = other.pairs[g];
+        if high.is_nan() {
+            self.large(id).merge(&other.large[&(g as u32)]);
+        } else {
+            self.put(id, high);
+            self.put(id, low);
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        let large = self.large.len() * size_of::<ExactSum>() + self.large.capacity() * size_of::<(u32, usize)>();
+        self.pairs.capacity() * size_of::<(f64, f64)>() + self.some.capacity() + self.pending.capacity() * 8 + large
+    }
+
+    /// Correctly rounded.
+    fn get(&self, g: usize) -> f64 {
+        let (high, low) = self.pairs[g];
+        if high.is_nan() { self.large[&(g as u32)].finish() } else { high + low }
     }
 }
 
@@ -116,7 +180,7 @@ impl GroupState {
     pub(super) fn width(a: &Aggregate, arg: Option<DataType>) -> usize {
         match (a.func, arg) {
             (AggFunc::Count, _) => 8,
-            (AggFunc::Sum, Some(DataType::Float64)) => size_of::<(ExactSum, bool)>(),
+            (AggFunc::Sum, Some(DataType::Float64)) => size_of::<(f64, f64)>() + 1,
             (_, Some(DataType::Utf8 | DataType::Bool)) => size_of::<Value>(),
             _ => 9,
         }
@@ -148,7 +212,10 @@ impl GroupState {
                 reserve(v, groups, held)?;
                 reserve(some, groups, held)
             }
-            GroupState::SumFloat(s) => reserve(&mut s.sums, groups, held),
+            GroupState::SumFloat(s) => {
+                reserve(&mut s.pairs, groups, held)?;
+                reserve(&mut s.some, groups, held)
+            }
             GroupState::Best(_, v, _) => reserve(v, groups, held),
         }
     }
@@ -162,7 +229,7 @@ impl GroupState {
             GroupState::Count(v) => array(v),
             GroupState::SumInt(s) => array(&s.low) + array(&s.carry) + array(&s.some),
             GroupState::BestNumber { best, some, .. } => array(best) + array(some),
-            GroupState::SumFloat(s) => array(&s.sums) + array(&s.pending),
+            GroupState::SumFloat(s) => s.bytes(),
             GroupState::Best(_, v, text) => array(v) + text,
         }
     }
@@ -224,11 +291,7 @@ impl GroupState {
                     Some(n) => a.carry(id, *n),
                 }
             }
-            (GroupState::SumFloat(a), GroupState::SumFloat(b)) => {
-                debug_assert!(b.filled.iter().all(|n| *n == 0), "settled first");
-                a.sums[id].0.merge(&b.sums[g].0);
-                a.sums[id].1 |= b.sums[g].1;
-            }
+            (GroupState::SumFloat(a), GroupState::SumFloat(b)) => a.merge(id, b, g),
             (GroupState::BestNumber { func, best, some, .. }, GroupState::BestNumber { best: b, some: s, .. }) => {
                 best[id] = if *func == AggFunc::Min { best[id].min(b[g]) } else { best[id].max(b[g]) };
                 some[id] |= s[g];
@@ -254,14 +317,12 @@ impl GroupState {
             }
             GroupState::SumFloat(mut s) => {
                 s.settle();
-                let some: Vec<bool> = s.sums.iter().map(|s| s.1).collect();
-                // `collect` would reuse the allocation, which is up to 70 times too large.
-                let mut out = Vec::with_capacity(some.len());
-                for (i, (x, _)) in s.sums.into_iter().enumerate() {
-                    cancel.check_at(i)?;
-                    out.push(x.finish());
+                let mut out = Vec::with_capacity(s.some.len());
+                for g in 0..s.some.len() {
+                    cancel.check_at(g)?;
+                    out.push(s.get(g));
                 }
-                Vector { data: Data::F64(out.into()), valid: valid(&some) }
+                Vector { data: Data::F64(out.into()), valid: valid(&s.some) }
             }
             GroupState::BestNumber { float, best, some, .. } => {
                 let valid = valid(&some);
@@ -306,6 +367,46 @@ mod tests {
                 all.merge(0, &sum(&values[cut..]), 0);
                 let got = all.finish(DataType::Int64, &Cancel::new()).map(|v| v.value(0));
                 assert_eq!(got, want, "{values:?} cut at {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn pairs_of_floats_are_as_exact_as_many_digits() {
+        let mut seed = 1u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            seed ^ seed >> 29
+        };
+        let special = [0.0, -0.0, f64::MAX, -f64::MAX, f64::MIN_POSITIVE, 5e-324, -5e-324, 1e16, -1e16, 1e308, 0.1, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+        for case in 0..20_000 {
+            let n = next() as usize % 12;
+            let values: Vec<f64> = (0..n).map(|_| match case % 5 {
+                0 => special[next() as usize % special.len()],
+                1 => special[next() as usize % 11],
+                2 => (next() % 100_000) as f64 / 100.0 - 300.0,
+                3 => f64::from_bits(next()),
+                // Similar sizes, so that much cancels.
+                _ => f64::from_bits(next() & !(0x7ff << 52) | (1000 + next() % 80) << 52),
+            }).collect();
+            let mut want = ExactSum::new();
+            values.iter().for_each(|x| want.add(*x));
+            for few in [true, false] {
+                let sums = |values: &[f64]| {
+                    let mut s = FloatSums::new(SimdLevel::Portable);
+                    // With many groups there are no buffers.
+                    (0..if few { 1 } else { MAX_PENDING_GROUPS + 1 }).for_each(|_| s.push());
+                    values.iter().for_each(|x| s.add(0, *x));
+                    s.settle();
+                    s
+                };
+                let (left, right) = values.split_at(n / 3);
+                let mut merged = sums(left);
+                merged.merge(0, &sums(right), 0);
+                for s in [sums(&values), merged] {
+                    assert_eq!(s.get(0).to_bits(), want.finish().to_bits(), "{values:?}");
+                    assert_eq!(s.some[0], n > 0);
+                }
             }
         }
     }
