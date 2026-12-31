@@ -317,7 +317,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
                 let _alone = open(&existing(&database(project))?)?;
                 ship::undo(Path::new(project))?;
             }
-            let p = checked(project)?;
+            // A new server has only users until somebody ships a model to it.
+            let waits = Users::of(Path::new(project)).read()?.is_some();
+            let p = if waits { read(Path::new(project))? } else { checked(project)? };
             let port: u16 = port.map_or(Ok(4080), |p| p.parse().map_err(|_| format!("'{p}' ist kein Port")))?;
             let ip: IpAddr = address.map_or(Ok(Ipv4Addr::LOCALHOST.into()), |a| a.parse().map_err(|_| format!("'{a}' ist keine IP-Adresse")))?;
             let tls = match (certificate, key) {
@@ -333,6 +335,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let listener = TcpListener::bind((ip, port)).map_err(|e| format!("{ip}, Port {port}: {e}"))?;
             let at = listener.local_addr().map_err(|e| e.to_string())?;
             say(out, &format!("Läuft auf {}://{at} bis Strg+C", if tls.is_some() { "https" } else { "http" }))?;
+            if p.tables.is_empty() {
+                say(out, "Hier ist noch kein Modell. Es kommt mit: jssdb app ausliefern")?;
+            }
             out.flush().map_err(|e| e.to_string())?;
             serve(&listener, p, s, Options { tls, backups: into.map(PathBuf::from) }).map_err(|e| e.to_string())
         }
@@ -395,7 +400,7 @@ fn role_names(list: &str) -> Vec<String> {
 }
 
 fn change_user(project: &str, name: &str, roles: Option<String>, renew: bool, delete: bool, out: &mut dyn Write) -> Done {
-    let p = checked(project)?;
+    let p = read(&existing(Path::new(project))?)?;
     let name = user_name(name).ok_or("ein Name besteht aus Buchstaben, Ziffern und . - _ @".to_string())?;
     if delete && (renew || roles.is_some()) {
         return Err("--loeschen geht nur allein".into());
