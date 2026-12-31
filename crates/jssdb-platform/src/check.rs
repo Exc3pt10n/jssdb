@@ -9,7 +9,7 @@ use crate::calendar::{Derived, Part};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Rates, Report, Role, Rule, Selected, Selection, Show, Source, Structure, Table, Total, Trait, Type, ViewQuery, hint};
+use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Rates, Report, Role, Rule, Selected, Selection, Show, Source, Structure, Table, Total, Trait, Type, Validity, ViewQuery, hint};
 use crate::structure::{with_columns, with_needs};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
@@ -32,8 +32,8 @@ struct Master<'a> {
     key: &'a str,
     /// The second part of the key, if values change over time: the day from which they hold.
     since: Option<&'a str>,
-    /// The last day on which a row holds, if the table says so.
-    until: Option<&'a str>,
+    /// The first and the last day on which a row holds, if the table says so.
+    valid: Option<&'a Validity>,
     columns: Vec<String>,
     /// What the columns are called outside the table.
     attributes: Vec<String>,
@@ -127,7 +127,7 @@ impl Project {
             at += 1;
             let Some(master) = self.traits.get(&name).and_then(|t| t.master.as_ref()) else { continue };
             let Some((table, t)) = self.tables.get_key_value(&master.0) else { continue };
-            let until = until(t);
+            let until = t.valid.as_ref().map(|v| v.to.0.as_str());
             // The key as it lives in the model, not in `known`.
             let key = self.traits.get_key_value(self.refers(&name)).map_or("", |k| k.0);
             // With `attribut` the columns of the other table would say something else than elsewhere.
@@ -142,7 +142,7 @@ impl Project {
             if !all.is_empty() {
                 let (columns, attributes): (Vec<_>, Vec<_>) = all.into_iter().unzip();
                 known.extend(attributes.iter().cloned());
-                out.push(Master { of: name, table, key, since: t.key.get(1).map(|k| k.0.as_str()), until, columns, attributes });
+                out.push(Master { of: name, table, key, since: t.key.get(1).map(|k| k.0.as_str()), valid: t.valid.as_ref(), columns, attributes });
             }
         }
         out
@@ -201,7 +201,7 @@ impl Attributes {
         let mut names = columns.traits.clone();
         for m in p.master_data(&columns) {
             names.extend(m.attributes.iter().cloned());
-            let mut r = query(&format!("SELECT * FROM {} AS stamm", master_sql(m.table, m.key, (m.since, m.until), &m.columns, &m.attributes, day)), db)?;
+            let mut r = query(&format!("SELECT * FROM {} AS stamm", master_sql(m.table, m.key, (m.since, m.valid), &m.columns, &m.attributes, day)), db)?;
             let key = r.schema.fields.remove(0);
             let rows = r.rows.into_iter().map(|mut row| (key.show(&row.remove(0)), row)).collect();
             masters.push(Lookup { of: m.of, key, names: m.attributes, rows });
@@ -1196,35 +1196,34 @@ pub fn broken_sql(table: &str, r: &Rule) -> String {
     format!("SELECT * FROM {} WHERE NOT ({}\n)", ident(table), r.condition)
 }
 
-/// The column with the last day on which a row holds.
-pub fn until(t: &Table) -> Option<&str> {
-    t.valid.as_ref().map(|v| v.to.0.as_str())
-}
-
 /// SQL with the rows of a table that count on a day.
 pub fn rows_on(name: &str, t: &Table, day: i64) -> String {
-    let valid = t.valid.as_ref().map_or(String::new(), |v| format!(" WHERE {}", valid_sql(&v.from.0, &v.to.0, day)));
+    let valid = t.valid.as_ref().map_or(String::new(), |v| format!(" WHERE {}", valid_sql(v, day)));
     format!("{}{valid}", ident(name))
 }
 
 /// The condition for rows that count on a day.
-fn valid_sql(from: &str, to: &str, day: i64) -> String {
-    let (to, day) = (ident(to), format_date(day));
-    format!("{} <= DATE '{day}' AND ({to} IS NULL OR {to} >= DATE '{day}')", ident(from))
+fn valid_sql(v: &Validity, day: i64) -> String {
+    let (from, to, day) = (ident(&v.from.0), ident(&v.to.0), format_date(day));
+    format!("{from} <= DATE '{day}' AND ({to} IS NULL OR {to} >= DATE '{day}')")
 }
 
 /// SQL with one row per value of a `Merkmal`: what its `Stammdaten` say on a day, with other `names` for their `columns`.
-pub fn master_sql(table: &str, of: &str, (since, until): (Option<&str>, Option<&str>), columns: &[String], names: &[String], day: i64) -> String {
+pub fn master_sql(table: &str, of: &str, (since, valid): (Option<&str>, Option<&Validity>), columns: &[String], names: &[String], day: i64) -> String {
     let (of, table) = (ident(of), ident(table));
     let all = |name: &dyn Fn((&String, &String)) -> String| std::iter::once(of.clone()).chain(columns.iter().zip(names).map(name)).collect::<Vec<_>>().join(", ");
     let columns = all(&|(c, n)| if c == n { ident(c) } else { format!("{} AS {}", ident(c), ident(n)) });
     let names = all(&|(_, n)| ident(n));
-    let Some(from) = since else { return format!("(SELECT {columns} FROM {table})") };
-    let since = ident(from);
+    let valid = valid.map(|v| valid_sql(v, day));
+    let Some(since) = since.map(ident) else {
+        // A table without older states can still say how long its rows hold.
+        return format!("(SELECT {columns} FROM {table}{})", valid.map_or(String::new(), |v| format!(" WHERE {v}")));
+    };
+    let valid = valid.map_or(String::new(), |v| format!(" AND {v}"));
     format!(
         "(SELECT {names} FROM (SELECT {columns}, ROW_NUMBER() OVER (PARTITION BY {of} ORDER BY {since} DESC) AS jssdb_rang \
-         FROM {table} WHERE {}) AS alle WHERE jssdb_rang = 1)",
-        until.map_or_else(|| format!("{since} <= DATE '{}'", format_date(day)), |to| valid_sql(from, to, day)))
+         FROM {table} WHERE {since} <= DATE '{}'{valid}) AS alle WHERE jssdb_rang = 1)",
+        format_date(day))
 }
 
 /// The texts to show next to the values of a `Merkmal`, by value as `Field::show` writes it.
@@ -1232,7 +1231,7 @@ pub fn texts(p: &Project, of: &str, day: i64, db: &Database) -> Result<HashMap<S
     let Some(t) = p.traits.get(of) else { return Ok(HashMap::new()) };
     let (Some((master, _)), Some((text, _))) = (&t.master, &t.text) else { return Ok(HashMap::new()) };
     let table = p.tables.get(master);
-    let since = (table.and_then(|t| t.key.get(1)).map(|k| k.0.as_str()), table.and_then(until));
+    let since = (table.and_then(|t| t.key.get(1)).map(|k| k.0.as_str()), table.and_then(|t| t.valid.as_ref()));
     let r = query(&format!("SELECT * FROM {} AS texte", master_sql(master, p.refers(of), since, std::slice::from_ref(text), std::slice::from_ref(text), day)), db)?;
     let show = |row: &Vec<Value>| (row[1] != Value::Null).then(|| (r.schema.fields[0].show(&row[0]), r.schema.fields[1].show(&row[1])));
     Ok(r.rows.iter().filter_map(show).collect())
@@ -1280,7 +1279,7 @@ fn query_sql(p: &Project, q: &ViewQuery, all: &Columns, day: i64) -> String {
     let sql = view_query(q, day).unwrap_or_else(|_| q.sql.1.clone());
     let of_day = |(name, t): (&String, &Table)| {
         let v = t.valid.as_ref().filter(|_| sql.contains(name.as_str()))?;
-        Some(format!("{0} AS (SELECT * FROM {0} WHERE {1})", ident(name), valid_sql(&v.from.0, &v.to.0, day)))
+        Some(format!("{0} AS (SELECT * FROM {0} WHERE {1})", ident(name), valid_sql(v, day)))
     };
     let tables: Vec<_> = p.tables.iter().filter_map(of_day).collect();
     let with = if tables.is_empty() { String::new() } else { format!("WITH {} ", tables.join(", ")) };
@@ -1334,7 +1333,7 @@ fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], da
     for (i, m) in used.iter().rev().enumerate() {
         let (alias, of) = (format!("stamm{i}"), ident(&m.of));
         let from = places.get(m.of.as_str()).cloned().unwrap_or_else(|| format!("basis.{of}"));
-        let table = master_sql(m.table, m.key, (m.since, m.until), &m.columns, &m.attributes, day);
+        let table = master_sql(m.table, m.key, (m.since, m.valid), &m.columns, &m.attributes, day);
         sql.push_str(&format!(" LEFT JOIN {table} AS {alias} ON {alias}.{} = {from}", ident(m.key)));
         m.attributes.iter().for_each(|a| drop(places.insert(a, format!("{alias}.{}", ident(a)))));
     }
