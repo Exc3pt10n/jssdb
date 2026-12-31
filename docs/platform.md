@@ -20,6 +20,8 @@ jssdb app starten    verkauf                reports and planning in the browser,
 
 `vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. It never overwrites a file. Run it again with another file and the same project to add tables; `Merkmale` with the same name and type are shared.
 
+It also looks for columns that mean the same under another name, such as `Kunde` in the orders and `Kunden-Nr` in the file of the customers, by comparing the values with those in the files of the project. If at least three values and nine tenths of the smaller set are equal and the names are similar, the column gets the name of the `Merkmal`, and `vorschlag` says so. If only the values or only the names speak for it, or two columns match the same `Merkmal`, it asks and says what to change. Not compared are `Kennzahlen`, dates, tables from databases (there only similar names lead to a question) and files with more than 100 MB altogether.
+
 An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1.
 
 `vorschlag` also writes a guide for assistants to `.agents/skills/jssdb-modell/SKILL.md`: the steps, the format with examples, and what to ask before doing. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds it by itself and asks once whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces it with the one of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
@@ -140,9 +142,19 @@ kennzahl: menge
 versionen: [plan, forecast]  # 'ist' always exists and cannot be written
 szenarien:                   # optional: versions that hold only what differs from another
   optimistisch: plan
+freigabe: vier_augen         # optional: versions are submitted and approved; ja lets people approve their own
 ```
 
 A report leaves out rows and columns in which every `Kennzahl` is missing, such as the customers of the orders in a report of the costs from the same `sicht`.
+
+A planning can be limited to some values of its last `Merkmal`, which stands in the columns:
+
+```yaml
+zeigen: {von: 202601, bis: 202712}
+planen: {von: 202701, bis: 202712}
+```
+
+`zeigen` leaves out all other columns, also from the sums. `planen` closes those outside of it for entries, sums that are spread, functions, Excel files and **Ist-Werte übernehmen**; it must lie within `zeigen`. Without `planen`, all that is shown can be planned. One of the two ends is enough. With both ends, and if the `merkmal` has `erlaubt: monate`, a list or `{von, bis}`, all these columns are there from the beginning, and a sum of everything can be spread over a year that is still empty. A change of the limits deletes nothing.
 
 A report can show what is planned beside `ist`. The planning must build on the same view, and the rows and columns must be its `Merkmale` or attributes of them. Drafts are never shown. Whoever may see the report sees these values too, limited by the `werte` of their role.
 
@@ -226,6 +238,19 @@ Its `felder` are then available in every report and planning whose `sicht` has t
 If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one. A report uses the row of today (UTC), or of its `stichtag: 2027-01-31`; a planning always uses today. To keep what was true on the day of each booking, store the attribute with an `umrechnung`.
 
 **Levels** can simply be attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything.
+
+### Allowed values
+
+`erlaubt` says which values a `merkmal` can have, so that a typing error does not become a new month or region:
+
+```yaml
+erlaubt: monate              # whole numbers like 202701
+```
+
+Instead of `monate` it can be `stammdaten` (only what is in the table that `stammdaten` names), a list such as `[Nord, Süd]`, or `{von: 2020, bis: 2040}`. A missing value is always allowed.
+
+- **In a planning** a value that is not allowed is refused, whether somebody types it or a function computes it. What `ist` or the plan has already can still be planned and corrected.
+- **In a run** it is only a warning, once for each changed table, with one of the values and the number of rows. The rows stay, because without them the sums would be wrong. A rule in `regeln` can stop the run.
 
 ### Planning functions
 
@@ -369,10 +394,15 @@ A planning form shows the last `Merkmal` of the planning across and the others d
 - **A scenario** shows the version that it builds on plus its own differences, without a copy. If the value below changes from 100 to 90, a scenario that had made 120 of it shows 110. Scenarios can build on scenarios that stand above them.
 - **Rückgängig** takes back your latest entry, a spread sum as a whole, and then the one before. It is refused if somebody has changed one of its values since. It writes new differences, so the journal keeps both. The page forgets what can be taken back when the platform stops.
 - **Locks.** Whoever has a role with `sperren: ja` can lock a version, or single values of the last `Merkmal`, such as the closed months. Then nobody can enter anything there, and a new sum goes to the open values only. A scenario is not locked with the version that it builds on. The table `plattform_sperren` tells who locked what and when.
+- **Approval.** With `freigabe` in the planning, whoever sees all of it can submit a version. From then on nobody can change it, by whatever way. Somebody with `freigeben: ja` in a role approves it or returns it with a remark, also later if it has to be opened again. Until then the person who submitted can withdraw. A scenario has an approval of its own, but goes on moving with the version that it builds on, so approve that first. The table `plattform_freigaben` keeps all steps.
+- **Comments.** Choose a value and write below the table. A mark in the corner shows where comments are. Everybody who sees the value sees them, also while the version is locked. They cannot be changed or deleted, and stand in the table `plattform_kommentare`.
 - **A draft** is a version with changes that only you see. Tick `Entwurf`, enter values and sums as usual, and publish everything in one step, or discard it. The values below stay live: if somebody else changes one, your draft moves with it, and publishing is refused once so that you look at the new sums first. What has been locked meanwhile stays in the draft. The journal keeps a draft as the version `plan/<user>`, so whoever reads that table with SQL sees it, and a sum over a version must name it exactly.
+- **Excel.** `Als Excel-Datei` saves the form with its values, `ist` on a second sheet and formulas for the sums of the rows. Change the plan there, also with formulas, add lines or months, and `Excel-Datei einlesen` enters everything that you changed in one step, which `Rückgängig` takes back as one. Text instead of a number is refused, results with too many decimal places are rounded, and an emptied cell counts as 0. Lines that are missing in the file stay as they are, and so do gray columns, which are locked. If somebody has meanwhile changed a value that you changed too, nothing is entered and the message names the cells; save the form anew then. A file fits only the planning and version that it was saved from, or a draft of that version.
 - **Several windows.** The page sends the value it had shown. If the plan has changed since, the entry is refused and the page shows the new value.
 - **Ist-Werte übernehmen** starts a version with the values of `ist`. It is offered only while the version is empty or all 0.
 - **Modell und Daten laden** does what `ausfuehren` does and reads the model again. Use it while the page runs, because the other commands that need the database cannot open it then.
+
+- **Rows and columns with nothing but zeros** in the plan and nothing in `ist` are left out, such as a mistyped product whose entry was taken back.
 
 A form is limited to 2,000 rows and 200 columns.
 
@@ -402,6 +432,7 @@ werte:                       # optional: only rows with these values
   region: [Nord]
   produktgruppe: [Obst, Gemüse]
 laden: nein                  # ja: may load data and read messages of runs
+freigeben: nein              # ja: may approve the plannings of which they see all
 sperren: nein                # ja: may lock and unlock the plannings of which they see all
 ```
 

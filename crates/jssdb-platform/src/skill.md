@@ -10,7 +10,7 @@ Ein Projekt ist ein Ordner mit Textdateien. JSSDB prüft sie, lädt damit Daten 
 ## So gehst du vor
 
 1. Lies zuerst die Dateien, die es schon gibt. Verwende vorhandene Merkmale wieder.
-2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Das legt ein passendes Modell an und überschreibt nichts. Stell dem Nutzer die Fragen, die der Befehl ausgibt, und rate die Antworten nicht.
+2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Das legt ein passendes Modell an und überschreibt nichts. Stell dem Nutzer die Fragen, die der Befehl ausgibt, und rate die Antworten nicht. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
 3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Die Meldungen nennen Datei und Zeile. Behebe alle.
 4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde. Zeig dem Nutzer das Ergebnis.
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
@@ -36,6 +36,7 @@ typ: text
 bezeichnung: "Produkt"
 stammdaten: produkte         # freiwillig: Tabelle mit schluessel: [produkt]
 text: produktname            # freiwillig: Feld daraus, das neben dem Wert steht
+erlaubt: stammdaten          # freiwillig, verhindert Tippfehler: monate, eine Liste oder {von: 2020, bis: 2040} gehen auch
 ```
 
 ```yaml
@@ -43,6 +44,7 @@ text: produktname            # freiwillig: Feld daraus, das neben dem Wert steht
 merkmal: monat
 typ: ganzzahl
 bezeichnung: "Monat (JJJJMM)"
+erlaubt: monate              # nur Werte wie 202701
 ```
 
 ```yaml
@@ -223,9 +225,12 @@ basis: absatz_sicht
 merkmale: [produkt, monat]
 kennzahl: menge
 versionen: [plan, forecast]
+zeigen: {von: 202601, bis: 202712}   # freiwillig: nur diese Spalten, eine Grenze genügt
+planen: {von: 202701, bis: 202712}   # freiwillig: nur diese lassen sich ändern
 hierarchie: sortiment        # freiwillig: Knoten mit Summen, die man verteilen kann
 szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
   optimistisch: plan
+freigabe: vier_augen         # freiwillig: Versionen werden eingereicht und freigegeben, mit ja auch von derselben Person
 ```
 
 **Funktion** (freiwillig): rechnet auf Knopfdruck neue Planwerte aus, etwa Vorjahr plus Prozent.
@@ -260,6 +265,7 @@ planungen: [absatzplanung]   # oder alle
 werte:                       # freiwillig: nur Zeilen mit diesen Werten
   produktgruppe: [Obst]
 laden: nein                  # ja: darf Daten laden
+freigeben: nein              # ja: darf Planungen freigeben, die die Rolle ganz sieht
 sperren: nein                # ja: darf Planungen sperren, die die Rolle ganz sieht
 ```
 
