@@ -2,7 +2,8 @@
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::ServerConfig;
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls_platform_verifier::ConfigVerifierExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -58,4 +59,24 @@ fn load(certificate: &Path, key: &Path) -> Result<Arc<ServerConfig>, String> {
         .and_then(|b| b.with_no_client_auth().with_single_cert(chain, secret))
         .map_err(|e| format!("Zertifikat und Schlüssel gehen nicht: {e}"))?;
     Ok(Arc::new(config))
+}
+
+/// For connections to others, who must have a certificate that the system trusts, or one of the
+/// `authority` in PEM format.
+pub fn client(authority: Option<&[u8]>) -> Result<ClientConfig, String> {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let Some(pem) = authority else {
+        // Another part of the program may have done so already.
+        let _ = provider.install_default();
+        return ClientConfig::with_platform_verifier().map_err(|e| e.to_string());
+    };
+    let mut roots = RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(pem) {
+        roots.add(c.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    }
+    if roots.is_empty() {
+        return Err("darin steht kein Zertifikat im PEM-Format".into());
+    }
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions();
+    Ok(builder.map_err(|e| e.to_string())?.with_root_certificates(roots).with_no_client_auth())
 }

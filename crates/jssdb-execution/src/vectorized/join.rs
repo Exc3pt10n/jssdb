@@ -24,6 +24,8 @@ enum JoinIndex {
     Hash { slots: Vec<u64>, hash: IntHash },
 }
 
+type RowsByCode<'a> = (&'a Dictionary, Arc<Vec<u32>>);
+
 /// Build side of a hash join: columns plus key -> first row, chained by `next`.
 pub(super) struct JoinTable<'a> {
     probe_keys: Vec<usize>,
@@ -37,7 +39,7 @@ pub(super) struct JoinTable<'a> {
     next: Vec<u32>,
     /// For a text key: the first build row for each code of a dictionary, stored like in
     /// the index.
-    by_code: Mutex<Vec<(&'a Dictionary, Arc<Vec<u32>>)>>,
+    by_code: Mutex<Vec<RowsByCode<'a>>>,
     /// Largest dictionary for which that pays.
     max_codes: usize,
     /// No key occurs twice, so `next` need not be followed.

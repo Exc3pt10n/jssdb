@@ -212,6 +212,34 @@ Counting the memory costs little. Alternating the programs before and after at 1
 changed by less than 2%, `sort_1pct` got 2 to 9% slower on one thread and 6% on 16, and `group_many` 4%
 on one thread. Larger differences came and went with both programs.
 
+## Grouping
+
+31 December 2026, a shared 4-core cloud machine (Xeon, 2.3 GHz, Linux), 4 threads, 10M rows, medians of 5 to 7
+runs in ms. The program is `measure_grouping.rs` in `crates/jssdb-cli/examples`; its results matched DuckDB's.
+
+| Query | Before | Now | DuckDB 2.0.1 |
+|---|--:|--:|--:|
+| `text_int` | 109 | 15 | 50 |
+| `text` | 14 | 9 | 41 |
+| `int` | 23 | 15 | 12 |
+| `three_keys` | 127 | 25 | 81 |
+| `filtered` | 17 | 14 | 39 |
+| `float` | 144 | 35 | 51 |
+| `min_max` | 125 | 22 | 54 |
+| `join` | 149 | 23 | 94 |
+| `report` | 117 | 28 | 90 |
+| `union` | 110 | 15 | 57 |
+| `customers` | 51 | 24 | 72 |
+| `many_two` | 669 | 145 | 418 |
+| `many_one` | 4489 | 192 | 163 |
+| `plain_text` | 995 | 294 | 178 |
+
+`report` and `union` have no true starting value: theirs is from after keys were packed, but before unions were
+read in place, from 3 runs. DuckDB stays ahead with nearly unique keys (`many_one`), with 2M plain texts (`plain_text`)
+and slightly with 12 groups of one integer. The 22 TPC-H-like queries at scale 1 fell from 1039 to 816 ms in
+total, against 609 for DuckDB. **None of this was measured on the machine of the other sections**, whose tables
+show the older grouping.
+
 ## Persistence
 
 `persist.txt`; 1M rows, one run: create 30 ms, durable append of 100 rows 2.1 ms at the median and

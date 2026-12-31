@@ -38,7 +38,12 @@ const QUERIES: [(&str, &str); 14] = [
     ("plain_text", "SELECT COUNT(*), SUM(n) FROM (SELECT sku, SUM(amount) AS n FROM sales GROUP BY sku) AS g"),
 ];
 
-fn table(rows: usize, columns: Vec<(&str, DataType, Box<dyn Fn(i64) -> Value>)>) -> Result<Table, Failure> {
+/// Name, type and the value in each row.
+type Made<'a> = (&'a str, DataType, Box<dyn Fn(i64) -> Value>);
+/// Time in ms, number of rows and sum of the last column.
+type Measured = (f64, (usize, f64));
+
+fn table(rows: usize, columns: Vec<Made>) -> Result<Table, Failure> {
     let field = |(name, ty, _): &(&str, DataType, _)| Field::new(*name, *ty, false);
     let schema = Schema { fields: columns.iter().map(field).collect() };
     let data = columns.iter().map(|(_, ty, f)| Column::from_values(*ty, (0..rows as i64).map(f)));
@@ -55,7 +60,7 @@ fn sum(rows: impl Iterator<Item = f64>) -> (usize, f64) {
 }
 
 /// Median time in ms, number of rows and sum of the last column for each query.
-fn duckdb(exe: &str, rows: usize, reps: usize, threads: usize) -> Result<Vec<(f64, (usize, f64))>, Failure> {
+fn duckdb(exe: &str, rows: usize, reps: usize, threads: usize) -> Result<Vec<Measured>, Failure> {
     let dir = std::env::temp_dir().join(format!("measure-grouping-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let path = |name: String| dir.join(name).to_string_lossy().replace('\\', "/");

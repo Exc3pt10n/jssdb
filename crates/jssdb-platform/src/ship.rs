@@ -1,10 +1,10 @@
 //! A model on its way to a server: which files belong to it, putting them in place there so
 //! that a crash leaves either the old or the new ones, and the client that sends them.
 
+use crate::tls::client;
 use crate::web::SHIP;
-use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-use rustls_platform_verifier::ConfigVerifierExt;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -260,22 +260,12 @@ impl Client {
     /// `authority` is a certificate to trust besides those that the system does.
     pub fn new(url: &str, authority: Option<&Path>) -> Result<Client, String> {
         let server = server(url)?;
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls = |e: rustls::Error| e.to_string();
         let config = match authority {
             _ if !server.encrypted => None,
-            None => {
-                // Another part of the program may have done so already.
-                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-                Some(ClientConfig::with_platform_verifier().map_err(tls)?)
-            }
+            None => Some(client(None)?),
             Some(path) => {
-                let mut roots = RootCertStore::empty();
-                for c in CertificateDer::pem_file_iter(path).map_err(|e| failed(path, &e))? {
-                    roots.add(c.map_err(|e| failed(path, &e))?).map_err(|e| failed(path, &e))?;
-                }
-                let builder = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(tls)?;
-                Some(builder.with_root_certificates(roots).with_no_client_auth())
+                let pem = fs::read(path).map_err(|e| failed(path, &e))?;
+                Some(client(Some(&pem)).map_err(|e| failed(path, &e))?)
             }
         };
         Ok(Client { server, tls: config.map(Arc::new), cookie: String::new() })

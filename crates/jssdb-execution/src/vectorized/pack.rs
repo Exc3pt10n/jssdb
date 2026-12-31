@@ -29,6 +29,7 @@ impl<'a> Seen<'a> {
     const SLOTS: usize = 1024;
 
     #[inline]
+    #[allow(clippy::ptr_arg)]
     fn code(&mut self, s: &Cow<'a, str>, find: impl Fn(&str) -> u32) -> u32 {
         let Cow::Borrowed(s) = s else { return find(s) };
         if self.0.is_empty() {
