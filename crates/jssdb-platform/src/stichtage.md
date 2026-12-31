@@ -54,4 +54,8 @@ kennzahlen: [stellen, personen]
 
 Auf der Befehlszeile: `jssdb app bericht . besetzung_verlauf --stichtag 2026-06-30`.
 
+**Übersicht zu jedem Zeitpunkt:** `stichtag: waehlbar` gehört in die Übersicht und in jeden ihrer Berichte. Nimm einen Bericht mit `verlauf`, `diagramm: linien` und einer einzigen Kennzahl für die Entwicklung, und je Frage einen ohne `verlauf` für den Stand am Tag. Gibt es Einheiten unter Einheiten, leg eine Hierarchie mit `tabelle` an und nimm sie in `zeilen`, dann zählt jede Einheit alles darunter mit.
+
+Steht eine Beziehung in den Daten zweimal, einmal von jeder Seite, nimm nur eine Richtung. Zähl in `vorschau` die Zeilen jeder Tabelle nach: 0 Zeilen heißt meist, dass eine Bedingung nicht zu den Daten passt.
+
 **Rollen:** `werte: {organisation: {aus: zustaendig}}` nimmt die Werte aus einer Tabelle oder Sicht mit den Merkmalen `nutzer` und dem genannten, etwa wer welche Abteilung leitet. Rechte gelten immer nach dem Stand von heute, auch für alte Stichtage. Kommen sie aus Tabellen, auch über eine Hierarchie mit `tabelle`, kann eine neue Lieferung ändern, wer was sieht. Sag das dem Nutzer.

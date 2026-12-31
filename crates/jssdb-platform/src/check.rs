@@ -234,7 +234,7 @@ impl Attributes {
 
 /// What is allowed but perhaps not meant or hard to read. Not in the form of mistakes, which programs look for.
 pub fn hints(p: &Project) -> Vec<String> {
-    let all = same_names(p).into_iter().chain(crowded_charts(p));
+    let all = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p));
     all.map(|h| format!("Hinweis: In {}, Zeile {}: {}", h.file, h.line, h.message)).collect()
 }
 
@@ -251,6 +251,32 @@ fn crowded_charts(p: &Project) -> Vec<Problem> {
     let tiles = p.overviews.iter().flat_map(|(name, o)| o.tiles.iter().map(move |t| (name, t))).filter(|(_, t)| t.show == Show::Chart(Chart::Bars));
     let of_reports = reports.filter_map(|(name, r)| bars(format!("berichte/{name}.yaml"), r.line, r));
     of_reports.chain(tiles.filter_map(|(name, t)| bars(format!("uebersichten/{name}.yaml"), t.report.1, p.reports.get(&t.report.0)?))).collect()
+}
+
+/// Overviews whose readers cannot choose the day although every report allows it, and tiles with
+/// tables that are far wider than the page.
+fn hard_to_use(p: &Project) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for (name, o) in &p.overviews {
+        let file = format!("uebersichten/{name}.yaml");
+        let reports: Vec<_> = o.tiles.iter().filter_map(|t| Some((t, p.reports.get(&t.report.0)?))).collect();
+        if !o.any_day && !reports.is_empty() && reports.iter().all(|(_, r)| r.any_day) {
+            let message = "jeder Bericht lässt den Tag wählen, die Übersicht nicht. Mit 'stichtag: waehlbar' auch hier wählt ihn der Leser \
+                           für alle Kacheln zugleich".into();
+            out.push(Problem { file: file.clone(), line: o.line, message });
+        }
+        for (t, r) in reports {
+            let figures = r.measures.len() + r.computed.len();
+            if t.show == Show::Usual && r.chart.is_none() && r.column.is_some() && figures > 2 {
+                let of = &t.report.0;
+                out.push(Problem { file: file.clone(), line: t.report.1, message: format!(
+                    "'{of}' hat {figures} Kennzahlen in jeder Spalte und kein Diagramm. Die Tabelle wird viel breiter als die Seite. Gib \
+                     berichte/{of}.yaml ein Diagramm mit einer davon, etwa: diagramm: {{art: linien, kennzahlen: [{}]}}",
+                    r.computed.last().map_or(&r.measures[0].0, |c| &c.name)) });
+            }
+        }
+    }
+    out
 }
 
 /// Two `Stammdaten` of a view with a column of the same name.
