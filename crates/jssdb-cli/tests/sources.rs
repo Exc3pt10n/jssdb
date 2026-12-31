@@ -222,6 +222,84 @@ fn postings(p: &Project, more: &str) {
 
 const FIELDS: &str = "felder:\n  konto: text\n  betrag: dezimal(15,2)\n  zeit: zeitpunkt\n";
 
+/// The platform while it serves the page.
+struct Running(std::process::Child, u16);
+
+impl Running {
+    fn start(p: &Project) -> Running {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let child = Command::new(env!("CARGO_BIN_EXE_jssdb")).args(["app", "starten"]).arg(&p.0).args(["--port", &port.to_string()])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        Running(child, port)
+    }
+
+    fn get(&self, path: &str) -> String {
+        use std::io::{Read, Write};
+        let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", self.1)) else { return String::new() };
+        write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", self.1).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    }
+
+    /// Wait until the answer contains something.
+    fn until(&self, path: &str, what: &str) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        while !self.get(path).contains(what) {
+            assert!(std::time::Instant::now() < end, "{what} is not in {}", self.get(path));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn new_rows_come_every_few_seconds() {
+    let Some(s) = Server::start("quick") else { return };
+    s.sql("CREATE TABLE buchung (konto text, betrag numeric(15,2), zeit timestamptz); GRANT SELECT ON buchung TO leser;
+        INSERT INTO buchung VALUES ('a', 1, '2027-01-05 12:00+01')");
+    let p = Project::new("quick");
+    p.ok(&["quelle", "PROJEKT", "fibu", &s.address("localhost")]);
+    postings(&p, &format!("neu_ab: zeit\n{FIELDS}"));
+    p.write("tabellen/klein_roh.yaml", "tabelle: klein_roh\nart: rohdaten\ndatei: klein.csv\nfelder: {konto: text}\n");
+    p.write("klein.csv", "konto\na\n");
+    p.write("tabellen/gesamt.yaml", "tabelle: gesamt\nart: bewegungen\nmerkmale: [konto]\nkennzahlen: {betrag: \"dezimal(15,2)\"}\naus: umrechnungen/gesamt.sql\n");
+    p.write("umrechnungen/gesamt.sql", "SELECT konto, betrag FROM saldo");
+    p.write("sichten/konten.yaml", "sicht: konten\nvereint: [gesamt]\n");
+    p.write("berichte/konten.yaml", "bericht: konten\nsicht: konten\nzeilen: [konto]\nkennzahlen: [betrag]\n");
+    p.write("zeitplan.yaml", "taeglich: [\"03:00\"]\nalle_sekunden: 5\n");
+    p.load();
+    let runs = || p.query("SELECT anlass, ergebnis, COUNT(*) FROM plattform_laeufe GROUP BY anlass, ergebnis ORDER BY anlass, ergebnis");
+    {
+        let web = Running::start(&p);
+        web.until("/api/bericht?name=konten", "\"1,00\"");
+        for (row, want) in [("('b', 5, '2027-01-05 13:00+01')", "5,00"), ("('a', 6, '2027-01-05 14:00+01')", "7,00")] {
+            // Not a delivery now.
+            p.write("klein.csv", "konto\nb\n");
+            s.sql(&format!("INSERT INTO buchung VALUES {row}"));
+            web.until("/api/bericht?name=konten", &format!("\"{want}\""));
+        }
+        assert!(web.get("/api/app").contains("\"neue_zeilen\":[5,["));
+        s.control(&["stop", "-m", "immediate", "-w"]);
+        web.until("/api/app", "\"Fehler\"");
+        // Another failure that says the same.
+        std::thread::sleep(std::time::Duration::from_secs(7));
+        s.control(&["start", "-w"]);
+        web.until("/api/app", "\"in Ordnung\",\"\"]],");
+    }
+    assert_eq!(p.query("SELECT konto FROM klein_roh"), ["a"]);
+    // One line for everything before the failure, and one for everything after it.
+    let runs = runs();
+    assert_eq!(runs.iter().filter(|r| r.starts_with("Neue Zeilen|in Ordnung|2")).count(), 1, "{runs:?}");
+    assert!(p.load().contains("klein_roh: 2 Zeilen"));
+}
+
 #[test]
 fn only_new_rows_are_loaded_and_each_once() {
     let Some(s) = Server::start("new") else { return };

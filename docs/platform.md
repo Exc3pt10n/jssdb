@@ -478,13 +478,13 @@ Everything said above about copies, `neu_ab`, passwords and backups holds here t
 
 **All or nothing.** Everything is computed first and then stored in one step. After an error or a crash all tables are as they were.
 
-**Only what is new.** The table `plattform_stand` remembers from which definition, deliveries and versions of other tables each table was computed. If only new deliveries have come, a table takes in just those. If its query, its columns or another table it reads have changed, it is computed anew from all deliveries. If nothing has changed, it is left alone. `--neu` computes everything anew; use it after changing tables of the platform with other tools. `vorschau` says for each table which case applies.
+**Only what is new.** The table `plattform_stand` remembers from which definition, deliveries and versions of other tables each table was computed. If only new deliveries have come, a table takes in just those. If its query or its columns have changed, it is computed anew from all deliveries. A table that reads only other tables [follows their changes](#following-changes). If nothing has changed, it is left alone. `--neu` computes everything anew; use it after changing tables of the platform with other tools. `vorschau` says for each table which case applies.
 
 If the description of a file changes, such as its decimal separator, the delivery that the file still holds is read again.
 
 A new column can be added to `rohdaten` later; old deliveries have no value there, unless the file still is the current one. Removing or changing a column is refused while old deliveries exist only in the database.
 
-**The log.** The table `plattform_laeufe` gets a row for every run: `beginn` and `ende` (UTC), `anlass` (`Befehl`, `Seite` or `Zeitplan`), `nutzer`, `ergebnis` (`in Ordnung`, `mit Hinweisen` or `Fehler`) and `meldung`. The row of a successful run is stored together with its data. A run that was killed leaves no row.
+**The log.** The table `plattform_laeufe` gets a row for every run: `beginn` and `ende` (UTC), `anlass` (`Befehl`, `Seite`, `Zeitplan` or `Neue Zeilen`), `nutzer`, `ergebnis` (`in Ordnung`, `mit Hinweisen` or `Fehler`) and `meldung`. The row of a successful run is stored together with its data. A run that was killed leaves no row.
 
 ### Schedule
 
@@ -493,15 +493,41 @@ A new column can be added to `rohdaten` later; old deliveries have no value ther
 ```yaml
 taeglich: ["06:30", "18:00"]   # clock of this computer
 alle_minuten: 15               # counted from the beginning of the last run
+alle_sekunden: 10              # only new rows from databases, 5 to 3600
 ```
 
-One of the two is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
+One of them is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
+
+**New rows within seconds.** `alle_sekunden` asks only the databases of tables with [`neu_ab`](#databases-as-sources), and only for new rows, then computes what follows from them. So it needs at least one such table. Everything else waits for the next whole run: files, copies of tables without `neu_ab`, and changes of the model. Give the project a whole run too, for example `taeglich`. The seconds count from the end of one look to the beginning of the next, so a slow source is not asked without a pause. The database needs an index on the column in `neu_ab`; otherwise it reads the whole table each time.
+
+In the log these runs have the `anlass` `Neue Zeilen`. If nothing is new, no row is written, and runs one after the other that say the same share one, with the `beginn` of the first and the `ende` of the last. If the source cannot be reached, the page says since when, and the platform goes on asking.
+
+Measured in the cloud (4 cores, 2026-12-31): 100 new rows from PostgreSQL into 3 million, with three tables computed from them, took 0.1 seconds from the question to the stored result.
 
 People can enter plans during a run. They wait only while its results are stored.
+
+### Following changes
+
+A table that reads no `rohdaten`, only other computed tables, is not computed as a whole when some of their rows have changed. A run looks for columns that the query takes from the changed tables and passes on as they are, such as `kunde` and `monat` in
+
+```sql
+SELECT kunde, monat, SUM(betrag) AS betrag FROM einzeln GROUP BY kunde, monat
+```
+
+All rows of the result for one customer and month depend only on the rows of `einzeln` for the same ones. So the run computes just the combinations that occur in changed rows, and replaces them. The result is the same as that of computing everything; the tests compare both for joins, unions, window functions and subqueries. `vorschau` and `ausfuehren` say `100 Zeilen neu berechnet, 3 davon anders`. Rows that come out as before are left alone, and so are tables that read only those.
+
+Everything is computed as before if
+
+- no column is passed on, as in the sum of everything, a share of a total, `LIMIT`, or a grouping only by something computed. For a `bestand` it must be a column of the `schluessel`;
+- a `kommazahl` is added up, because the last digits depend on the order. Use a decimal type for amounts;
+- a table that is read was itself computed as a whole, or more than half of the rows would be needed anyway;
+- the table reads `rohdaten` as well as another table that has changed.
 
 ## Reports and planning in the browser
 
 `starten` serves a page on `http://127.0.0.1:4080` (`--port` changes that). It is not reachable from other computers unless you [open it to them](#for-other-computers). Until there are [users](#users-and-roles), every program and user of this computer can read and plan. Pages from elsewhere cannot, because the server checks where a request comes from.
+
+**Pages follow what changes.** An open page asks every three seconds whether anything that it shows has changed: by a run, by an entry of somebody else, or in the model. Only then it gets the new values, only for the tiles, the report or the planning concerned. Filters, scroll position, folded lines and whatever somebody is typing stay. If somebody else changes the very value that you are typing, yours is refused with a message, as always. While text is marked in a report, it waits. A page in the background asks again once it is looked at. If the platform does not answer, the page says from when its values are.
 
 A planning form shows the last `Merkmal` of the planning across and the others down. Each cell has the plan in the field and `ist` below. Every entry is saved when the field is left, and the answer brings all sums anew. New products or months are added by name.
 
