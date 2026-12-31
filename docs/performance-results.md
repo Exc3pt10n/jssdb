@@ -438,6 +438,25 @@ also loads its columns, best of 3 runs in ms:
 With `--memory 300 --cache 60`, so that large columns are read in pieces, no query got more than 20 ms slower, and most joins got faster (q10 2370 to 308 ms, q21 2563 to 1109).
 A query on a small table still takes 4 ms as a command.
 
+## Many different texts, and the largest rows
+
+31 December 2026, the goods movements of [Compressed table files](#compressed-table-files) (60M rows, 2M customers), 4 threads. Each query is a command of
+its own that finds nothing of the table in memory. The better of two runs with a limit of 1 GiB for each process and its pages, `--cache 400 --memory 400`, DuckDB 2.0.0 with
+`memory_limit` 700 MB; then the best of three without that limit and with the defaults of `jssdb sql`. In seconds.
+
+| | Before | Now | DuckDB | Before, no limit | Now, no limit |
+|---|--:|--:|--:|--:|--:|
+| Count of 60M different texts | 15.0 | 3.7 | 3.4 | 16.9 | 6.3 |
+| The 5 largest rows | 1.4 | 0.25 | 0.25 | 2.5 | 2.4 |
+| Sums of 2M customers, the 5 largest | 3.4 | 3.2 | 2.3 | 3.6 | 3.3 |
+| The table joined with itself | 4.0 | 2.0 | 3.2 | 1.0 | 0.8 |
+| Three sums by region | 0.72 | 0.71 | 0.53 | 1.3 | 1.3 |
+
+- Without the limit most of the time of the 5 largest rows is spent on loading three whole columns, which later queries then find in memory.
+- The join varies: with the limit, runs of both versions now and then take 6 to 19 s, when the system gives pages back.
+- DuckDB took 6.1 s for the count in earlier runs on the same machine, so its lead there is not certain.
+- The 22 TPC-H-like queries as commands take 3.8 s in total before and 3.7 s after.
+
 ## Joins and LIKE
 
 31 December 2026, a cloud machine with 4 threads, TPC-H-like queries (`measure_tpch`), medians of 5 to 9 runs in ms. The machine was

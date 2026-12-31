@@ -46,6 +46,9 @@ impl<'a> Exec<'a> {
         };
         let new = |dense| shape.groups(dense);
         let local = (small || threads == 1 && range <= input_rows as u64).then_some(bounds);
+        // Scattering all rows would take more than it may, see `consume`.
+        let width: usize = key_types.iter().chain(arg_types).map(|t| Gathered::width(*t)).sum();
+        let too_many = matches!(router, Router::Hash { .. }) && input_rows.saturating_mul(width) > self.memory.limit() / 2;
         let mut parts = self.fold(&p, || Spread {
             groups: new(local),
             seen: 0,
@@ -59,6 +62,7 @@ impl<'a> Exec<'a> {
             memory: self.memory,
             held: self.memory.nothing(),
             expected: input_rows / threads / router.partitions() * 9 / 8,
+            check_at: if too_many { input_rows / threads / 8 } else { usize::MAX },
         })?;
         if parts.len() == 1 && parts[0].parts.is_empty() {
             return Ok(vec![parts.remove(0).groups.finish(types)?]);
@@ -102,6 +106,7 @@ impl<'a> Exec<'a> {
                     g.merge(&p.groups, k, &routes[i % workers][i / workers][part])?;
                 }
                 let mine = std::mem::take(&mut *rows[part].lock().expect("no worker panicked"));
+                g.expect(mine.iter().map(|(cols, _)| cols[0].len).sum());
                 for (cols, _held) in mine {
                     g.absorb(cols, key_types, arg_types, self.opts.batch)?;
                 }
@@ -619,6 +624,17 @@ impl<'a> Groups<'a> {
         self.count()
     }
 
+    /// Before `rows` rows are absorbed. They were scattered because about every second one is a new group.
+    pub(super) fn expect(&mut self, rows: usize) {
+        let size = Slots::size_for(rows);
+        if let Store::Ints { index, .. } | Store::Cells { index, .. } = &mut self.store
+            && index.slots.len() < size
+            && self.held.add(8 * size).is_ok()
+        {
+            index.grow(size);
+        }
+    }
+
     /// Aggregate rows that a worker scattered into this partition.
     pub(super) fn absorb(
         &mut self,
@@ -630,13 +646,6 @@ impl<'a> Groups<'a> {
         let len = cols[0].len;
         let types = keys.iter().chain(args);
         let cols: Vec<Vector> = cols.into_iter().zip(types).map(|(g, t)| g.finish(*t)).collect();
-        // Rows were scattered because about every second one is a new group.
-        if let Store::Ints { index, .. } | Store::Cells { index, .. } = &mut self.store
-            && index.slots.len() < Slots::size_for(len)
-            && self.held.add(8 * Slots::size_for(len)).is_ok()
-        {
-            index.grow(Slots::size_for(len));
-        }
         for start in (0..len).step_by(batch) {
             self.cancel.check()?;
             let n = batch.min(len - start);
@@ -713,10 +722,38 @@ struct Spread<'a> {
     held: Held<'a>,
     /// Rows to expect per partition and worker.
     expected: usize,
+    /// Look then whether the groups will fit, if the rows do not.
+    check_at: usize,
 }
 
 /// Local groups must at least outgrow the cache before scattering is considered.
 const MIN_SCATTER_GROUPS: usize = 32_768;
+
+impl Spread<'_> {
+    /// How many different keys there are per row that was scattered, by looking at one partition.
+    fn share_of_new(&self) -> f64 {
+        let part = &self.parts[0];
+        let (keys, rows) = (&part[..part.len() - self.groups.aggs.len()], part[0].len);
+        let mut seen = std::collections::HashSet::with_capacity(rows);
+        let mut hash = |i: usize| {
+            use std::hash::Hasher;
+            let mut h = SHARED.0;
+            for k in keys {
+                let mut one = IntHasher(h);
+                match &k.data {
+                    _ if k.valid.get(i) == Some(&false) => one.write_u64(1),
+                    Data::I64(d) => one.write_i64(d[i]),
+                    Data::F64(d) => one.write_u64(canonical_f64(d[i]).to_bits()),
+                    d => one.write(d.text(i).as_bytes()),
+                }
+                h = one.finish();
+            }
+            seen.insert(h);
+        };
+        (0..rows).for_each(&mut hash);
+        seen.len() as f64 / rows.max(1) as f64
+    }
+}
 
 impl<'a> Partial<'a> for Spread<'a> {
     fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
@@ -728,6 +765,14 @@ impl<'a> Partial<'a> for Spread<'a> {
         let width: usize = self.types.iter().map(|t| Gathered::width(*t)).sum();
         let first = if self.parts.is_empty() { self.router.partitions() * self.expected * width } else { 0 };
         let room = self.memory.has_plenty(first) && (first == 0 || self.held.set(first).is_ok());
+        if self.seen >= self.check_at && !self.parts.is_empty() {
+            self.check_at = usize::MAX;
+            // If hardly any key has come back so far, there is no room for all groups either. Do not find
+            // that out by filling it.
+            if self.share_of_new() > 0.875 {
+                return Err(self.memory.refuse());
+            }
+        }
         if !self.scattering || !room {
             self.groups.update(b.len, &b.sel, &inputs)?;
             let groups = self.groups.len();
@@ -762,6 +807,7 @@ impl<'a> Partial<'a> for Spread<'a> {
             let vectors = kv.iter().map(Some).chain(args.iter().map(Option::as_ref));
             for (g, v) in cols.iter_mut().zip(vectors) {
                 if let Some(v) = v {
+                    g.pack_text(v);
                     g.append(v, rows);
                 }
             }

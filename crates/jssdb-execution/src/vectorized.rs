@@ -27,6 +27,7 @@ use jssdb_types::{
     BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Reading, Result, Rounding, Schema, Value, canonical_f64, cmp_f64, to_text,
 };
 use join::JoinTable;
+use sort::Top;
 use stream::{Input, Window};
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -106,6 +107,8 @@ enum Data<'a> {
     Str(Vec<Cow<'a, str>>),
     /// Rows of a plain text column: one more offset than rows, into the text.
     Texts(&'a [usize], &'a str),
+    /// Owned texts in one piece, from the given one on.
+    Flat(Arc<Flat>, usize),
     /// Text as codes into a sorted dictionary.
     Dict(Cow<'a, [u32]>, &'a Dictionary),
     /// Rows of a narrow table column from the given one on. Only in the columns of a `Batch`:
@@ -119,6 +122,48 @@ enum Data<'a> {
     Unused,
 }
 
+/// Texts one behind the other, which takes less time and memory than one `String` for each.
+#[derive(Clone)]
+struct Flat {
+    /// One more than texts, beginning with 0.
+    offsets: Vec<usize>,
+    bytes: String,
+}
+
+impl Default for Flat {
+    fn default() -> Self {
+        Flat { offsets: vec![0], bytes: String::new() }
+    }
+}
+
+impl Flat {
+    fn get(&self, i: usize) -> &str {
+        &self.bytes[self.offsets[i]..self.offsets[i + 1]]
+    }
+
+    fn push(&mut self, s: &str) {
+        self.bytes.push_str(s);
+        self.offsets.push(self.bytes.len());
+    }
+
+    /// Append texts whose ends in `bytes` follow the first of `offsets`.
+    fn extend(&mut self, offsets: &[usize], bytes: &str) {
+        let (from, at) = (offsets[0], self.bytes.len());
+        self.bytes.push_str(&bytes[from..offsets[offsets.len() - 1]]);
+        self.offsets.extend(offsets[1..].iter().map(|o| o - from + at));
+    }
+
+    fn heap(&self) -> usize {
+        self.offsets.capacity() * size_of::<usize>() + self.bytes.capacity()
+    }
+}
+
+impl<'a> From<Flat> for Data<'a> {
+    fn from(f: Flat) -> Self {
+        Data::Flat(Arc::new(f), 0)
+    }
+}
+
 impl<'a> Data<'a> {
     fn slice(&self, start: usize, len: usize) -> Data<'a> {
         let range = start..start + len;
@@ -128,6 +173,7 @@ impl<'a> Data<'a> {
             Data::Bool(b) => Data::Bool(b[start / 64..range.end.div_ceil(64)].to_vec().into()),
             Data::Str(s) => Data::Str(s[range].to_vec()),
             Data::Texts(o, t) => Data::Texts(&o[start..=start + len], t),
+            Data::Flat(f, from) => Data::Flat(f.clone(), from + start),
             Data::Dict(c, d) => Data::Dict(c[range].to_vec().into(), d),
             constant => constant.clone(),
         }
@@ -137,6 +183,7 @@ impl<'a> Data<'a> {
         match self {
             Data::Str(s) => &s[i],
             Data::Texts(o, t) => &t[o[i]..o[i + 1]],
+            Data::Flat(f, from) => f.get(from + i),
             Data::Dict(c, d) => d.get(c[i]),
             Data::ConstStr(s) => s,
             _ => unreachable!("validated operand types"),
@@ -148,6 +195,7 @@ impl<'a> Data<'a> {
         match self {
             Data::Str(s) => s[i].clone(),
             Data::Texts(o, t) => t[o[i]..o[i + 1]].into(),
+            Data::Flat(f, from) => f.get(from + i).to_string().into(),
             Data::Dict(c, d) => d.get(c[i]).into(),
             Data::ConstStr(s) => (*s).into(),
             _ => unreachable!("validated operand types"),
@@ -167,6 +215,16 @@ struct Batch<'a> {
     cols: Vec<Vector<'a>>,
     /// Live rows. Bits at or beyond `len` are zero.
     sel: Bits<'a>,
+}
+
+impl<'a> Batch<'a> {
+    /// Keep the live rows for which the predicate holds. Says whether there are any.
+    fn keep(&mut self, predicate: &'a Expr, simd: SimdLevel) -> Result<bool> {
+        let p = Eval { batch: self, sel: &self.sel, simd }.eval(predicate)?;
+        let Data::Bool(bits) = &p.data else { unreachable!("validated predicate") };
+        self.sel = zip(&active(&self.sel, &p.valid), bits, |x, y| x & y).into();
+        Ok(self.sel.iter().any(|w| *w != 0))
+    }
 }
 
 fn ones(len: usize) -> Vec<u64> {
@@ -251,6 +309,7 @@ impl<'a> Vector<'a> {
             Data::Bool(d) => array(d),
             Data::Dict(d, _) => array(d),
             Data::Str(s) => s.capacity() * size_of::<Cow<str>>() + s.iter().map(owned).sum::<usize>(),
+            Data::Flat(f, _) => f.heap(),
             _ => 0,
         };
         data + self.valid.as_ref().map_or(0, array)
@@ -273,7 +332,7 @@ impl<'a> Vector<'a> {
             Data::NarrowI64(n, start) => Value::Int64(n.get(start + i)),
             Data::NarrowF64(d, start) => Value::Float64(d.get(start + i)),
             Data::Bool(b) => Value::Bool(get_bit(b, i)),
-            Data::Str(_) | Data::Texts(..) | Data::Dict(..) => Value::Utf8(self.data.text(i).to_string()),
+            Data::Str(_) | Data::Texts(..) | Data::Flat(..) | Data::Dict(..) => Value::Utf8(self.data.text(i).to_string()),
             Data::ConstI64(c) => Value::Int64(*c),
             Data::ConstF64(c) => Value::Float64(*c),
             Data::ConstStr(s) => Value::Utf8(s.to_string()),
@@ -758,6 +817,9 @@ impl std::hash::Hasher for IntHasher {
     }
 }
 
+/// Copies of texts up to this size take about as much memory as references to them.
+const SHORT_TEXT: usize = 24;
+
 /// Growable owned column used for join build sides and join output.
 struct Gathered<'a> {
     data: Data<'a>,
@@ -810,6 +872,7 @@ impl<'a> Gathered<'a> {
             Data::I64(d) => reserve(d.to_mut(), rows, held),
             Data::F64(d) => reserve(d.to_mut(), rows, held),
             Data::Str(s) => reserve(s, rows, held),
+            Data::Flat(f, _) => reserve(&mut own(f).offsets, rows, held),
             Data::Dict(c, _) => reserve(c.to_mut(), rows, held),
             _ => Ok(()),
         }
@@ -821,20 +884,36 @@ impl<'a> Gathered<'a> {
             Data::I64(Cow::Owned(d)) => d.capacity() * 8,
             Data::F64(Cow::Owned(d)) => d.capacity() * 8,
             Data::Str(s) => s.capacity() * size_of::<Cow<str>>(),
+            Data::Flat(f, _) => f.heap(),
             Data::Dict(Cow::Owned(c), _) => c.capacity() * 4,
             _ => 0,
         };
         data + self.valid.capacity() + self.text
     }
 
-    /// Text stays in codes as long as all of it comes from one dictionary.
+    /// Text stays in codes as long as all of it comes from one dictionary, and in one piece once some comes that way.
     fn choose_text(&mut self, v: &Vector<'a>) {
         match (&mut self.data, &v.data) {
             (Data::Str(_), Data::Dict(_, d)) if self.len == 0 => self.data = Data::Dict(vec![].into(), d),
+            (Data::Str(_) | Data::Dict(..), Data::Flat(..)) => {
+                let mut texts = Flat::default();
+                (0..self.len).for_each(|i| texts.push(self.data.text(i)));
+                (self.data, self.text) = (texts.into(), 0);
+            }
             (Data::Dict(_, d), Data::Dict(_, e)) if std::ptr::eq(*d, *e) => {}
             (Data::Dict(..), Data::ConstStr(_)) if v.valid.as_ref().is_some_and(|v| v.iter().all(|w| *w == 0)) => {}
             (Data::Dict(..), _) => self.spell_out(),
             _ => {}
+        }
+    }
+
+    /// Before the first rows of `v`: copy its texts if they are short. Rows that are taken from here and there and
+    /// then used one after the other are much faster to read that way.
+    fn pack_text(&mut self, v: &Vector<'a>) {
+        if let (0, Data::Str(_), Data::Texts(o, _)) = (self.len, &self.data, &v.data)
+            && o[o.len() - 1] - o[0] <= (o.len() - 1) * SHORT_TEXT
+        {
+            self.data = Flat::default().into();
         }
     }
 
@@ -874,6 +953,15 @@ impl<'a> Gathered<'a> {
                     d[i].clone()
                 }));
             }
+            (Data::Flat(o, _), Data::Flat(f, from)) => {
+                let o = own(o);
+                at.for_each(|i| o.push(f.get(from + i)));
+            }
+            // A NULL may stand for anything.
+            (Data::Flat(o, _), d) => {
+                let o = own(o);
+                at.for_each(|i| o.push(d.text(i)));
+            }
             (Data::Str(o), Data::Texts(..)) => o.extend(at.map(|i| v.data.shared(i))),
             (Data::Str(o), Data::ConstStr(c)) => o.extend(at.map(|_| Cow::Borrowed(*c))),
             _ => unreachable!("validated column types"),
@@ -903,6 +991,10 @@ impl<'a> Gathered<'a> {
                 (0..n).filter(|i| null(*i)).for_each(|i| d[i] = 0.0);
                 Plain::Float64(d)
             }
+            (_, Data::Flat(f, 0)) if self.valid.is_empty() => {
+                let Flat { offsets, bytes } = Arc::unwrap_or_clone(f);
+                Plain::Utf8 { offsets, bytes }
+            }
             (_, d) => {
                 let (mut offsets, mut bytes) = (Vec::with_capacity(n + 1), String::new());
                 offsets.push(0);
@@ -925,6 +1017,11 @@ impl<'a> Gathered<'a> {
         let valid = (!self.valid.is_empty()).then(|| k::pack(n, |i| self.valid[i]).into());
         Vector { data, valid }
     }
+}
+
+/// What nobody else has yet.
+fn own(f: &mut Arc<Flat>) -> &mut Flat {
+    Arc::make_mut(f)
 }
 
 #[allow(clippy::ptr_arg)]
@@ -964,6 +1061,8 @@ struct Pipeline<'a> {
     ops: Vec<Op<'a>>,
     /// It may only start once all pipelines of earlier stages have ended.
     stage: usize,
+    /// Only the first rows in some order are wanted.
+    top: Option<Top>,
 }
 
 enum Source<'a> {
@@ -1052,7 +1151,7 @@ impl<'a> Pipeline<'a> {
             let starts = (0..chunk.len).step_by(batch);
             batches.extend(starts.map(|s| (c, s, batch.min(chunk.len - s))));
         }
-        Pipeline { source: Source::Chunks { chunks, batches }, ops: vec![], stage: 0 }
+        Pipeline { source: Source::Chunks { chunks, batches }, ops: vec![], stage: 0, top: None }
     }
 
     fn filter(&mut self, predicate: &'a Expr) {
@@ -1106,8 +1205,22 @@ impl<'a> Pipeline<'a> {
         !prune.iter().all(|(c, op, v)| c.may_match(*op, v, start, len))
     }
 
-    /// Read batch `i`, or `None` if zone maps prove that no row can qualify.
-    fn read(&self, i: usize, o: VectorOptions, window: &mut Window) -> Result<Option<Batch<'a>>> {
+    /// If reading takes time: which columns decide about the rows, so that others need not be read for all rows, and
+    /// how many operators at the beginning do that.
+    fn early(&self) -> Option<(Vec<bool>, usize)> {
+        let Source::Table { cols, .. } = &self.source else { return None };
+        let filters = self.ops.iter().take_while(|o| matches!(o, Op::Filter(_))).count();
+        if filters == 0 && self.top.is_none() || cols.iter().flatten().all(|c| !c.streamed) {
+            return None;
+        }
+        let mut used = vec![false; cols.len()];
+        self.ops[..filters].iter().for_each(|o| if let Op::Filter(e) = o { mark(e, &mut used) });
+        self.top.iter().for_each(|t| used[t.column] = true);
+        Some((used, filters))
+    }
+
+    /// Read batch `i`, or `None` if no row can qualify. The operators that `early` counts are done then.
+    fn read(&self, i: usize, o: VectorOptions, window: &mut Window, early: Option<&(Vec<bool>, usize)>) -> Result<Option<Batch<'a>>> {
         let batch = o.batch;
         if self.pruned(i, batch) {
             return Ok(None);
@@ -1119,12 +1232,30 @@ impl<'a> Pipeline<'a> {
             Source::Table { cols, rows, .. } => {
                 let (start, len) = (i * batch, batch.min(rows - i * batch));
                 window.go_to(cols, *rows, start, len)?;
-                let read = |(at, c): (usize, &Option<Input<'a>>)| match c {
+                let mut read = |(at, c): (usize, &Option<Input<'a>>)| match c {
                     None => Ok(unused()),
                     Some(c) if c.streamed => window.read(at, c.column, start, len),
                     Some(c) => Ok(read_column(c.column, start, len)),
                 };
-                (len, cols.iter().enumerate().map(read).collect::<Result<_>>()?)
+                let Some((early, filters)) = early else {
+                    let cols = cols.iter().enumerate().map(read).collect::<Result<_>>()?;
+                    return Ok(Some(Batch { len, cols, sel: ones(len).into() }));
+                };
+                let first = cols.iter().enumerate().map(|(at, c)| if early[at] { read((at, c)) } else { Ok(unused()) });
+                let mut b = Batch { len, cols: first.collect::<Result<_>>()?, sel: ones(len).into() };
+                for op in &self.ops[..*filters] {
+                    let Op::Filter(p) = op else { unreachable!("counted as filters") };
+                    if !b.keep(p, o.simd)? {
+                        return Ok(None);
+                    }
+                }
+                if self.top.as_ref().is_some_and(|t| !t.keep(&mut b, o.simd)) {
+                    return Ok(None);
+                }
+                for (at, c) in cols.iter().enumerate().filter(|(at, _)| !early[*at]) {
+                    b.cols[at] = read((at, c))?;
+                }
+                return Ok(Some(b));
             }
             Source::Chunks { chunks, batches } => {
                 let (c, start, len) = batches[i];
@@ -1138,12 +1269,20 @@ impl<'a> Pipeline<'a> {
     fn work(&self, cursor: &AtomicUsize, o: VectorOptions, cancel: &Cancel, sink: Sink<'_, 'a>) -> Result<()> {
         let total = self.batches(o.batch);
         let mut window = Window::default();
+        let early = self.early();
+        let done = early.as_ref().map_or(0, |e| e.1);
         loop {
-            let begin = cursor.fetch_add(MORSEL_BATCHES, Ordering::Relaxed);
+            let mut begin = cursor.fetch_add(MORSEL_BATCHES, Ordering::Relaxed);
             if begin >= total {
                 return Ok(());
             }
             cancel.check()?;
+            if let Some(t) = &self.top {
+                match t.morsel(begin / MORSEL_BATCHES) {
+                    Some(m) => begin = m * MORSEL_BATCHES,
+                    None => continue,
+                }
+            }
             if let Source::Parts(p) = &self.source {
                 p.run(begin / MORSEL_BATCHES, o, &mut |b| {
                     cancel.check()?;
@@ -1152,8 +1291,8 @@ impl<'a> Pipeline<'a> {
                 continue;
             }
             for i in begin..(begin + MORSEL_BATCHES).min(total) {
-                if let Some(b) = self.read(i, o, &mut window)? {
-                    self.apply(0, b, o, cancel, sink)?;
+                if let Some(b) = self.read(i, o, &mut window, early.as_ref())? {
+                    self.apply(done, b, o, cancel, sink)?;
                 }
             }
         }
@@ -1170,16 +1309,7 @@ impl<'a> Pipeline<'a> {
         let Some(op) = self.ops.get(at) else { return sink(b) };
         let ev = Eval { batch: &b, sel: &b.sel, simd: o.simd };
         match op {
-            Op::Filter(p) => {
-                let p = ev.eval(p)?;
-                let Data::Bool(bits) = &p.data else { unreachable!("validated predicate") };
-                let keep = zip(&active(&b.sel, &p.valid), bits, |x, y| x & y);
-                if keep.iter().all(|w| *w == 0) {
-                    return Ok(());
-                }
-                b.sel = keep.into();
-                self.apply(at + 1, b, o, cancel, sink)
-            }
+            Op::Filter(p) => if b.keep(p, o.simd)? { self.apply(at + 1, b, o, cancel, sink) } else { Ok(()) },
             Op::Project(exprs) => {
                 let one = |e: &Option<&'a Expr>| match e {
                     None => Ok(Vector { data: Data::Unused, valid: None }),
@@ -1211,8 +1341,7 @@ fn from_values(ty: DataType, values: impl Iterator<Item = Value>) -> Result<Vect
         ColumnData::Float64(d) => Data::F64(d.to_vec().into()),
         ColumnData::Bool(b) => Data::Bool(b.clone().into()),
         ColumnData::Utf8 { offsets, bytes } => {
-            let text = |w: &[usize]| Cow::Owned(bytes[w[0]..w[1]].to_string());
-            Data::Str(offsets.windows(2).map(text).collect())
+            Flat { offsets: offsets.to_vec(), bytes: bytes.to_string() }.into()
         }
         _ => unreachable!("new columns are plain"),
     };
@@ -1436,7 +1565,7 @@ impl<'a> Exec<'a> {
                 let col = |(c, used): (&usize, &bool)| used.then(|| self.input(&t.columns()[*c]));
                 let cols = columns.iter().zip(used).map(col).collect();
                 let source = Source::Table { cols, rows: t.rows(), prune: vec![] };
-                Ok(vec![Pipeline { source, ops: vec![], stage: 0 }])
+                Ok(vec![Pipeline { source, ops: vec![], stage: 0, top: None }])
             }
             Node::Filter { predicate, input } => {
                 let mut below = used.to_vec();
@@ -1871,7 +2000,7 @@ fn improve(best: &mut Value, func: AggFunc, v: &Vector, i: usize) {
         (Value::Null, _) => None,
         (Value::Int64(b), Data::I64(d)) => Some(d[i].cmp(b)),
         (Value::Float64(b), Data::F64(d)) => Some(cmp_f64(d[i], *b)),
-        (Value::Utf8(b), Data::Str(_) | Data::Texts(..) | Data::Dict(..)) => Some(v.data.text(i).cmp(b.as_str())),
+        (Value::Utf8(b), Data::Str(_) | Data::Texts(..) | Data::Flat(..) | Data::Dict(..)) => Some(v.data.text(i).cmp(b.as_str())),
         (b, _) => Some(v.value(i).semantic_cmp(b)),
     };
     let better = order.is_none_or(|o| if func == AggFunc::Min { o.is_lt() } else { o.is_gt() });

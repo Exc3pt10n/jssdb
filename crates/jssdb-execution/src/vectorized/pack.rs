@@ -157,7 +157,7 @@ impl<'a> Packing<'a> {
                 // Only NULLs, which outer joins add.
                 (Digit::Code(_), Data::ConstStr(_)) => push!(|_i| 0i64),
                 // Plain text, or some that was spelled out on the way here.
-                (Digit::Text(_) | Digit::Code(_), text @ (Data::Str(_) | Data::Texts(..))) => {
+                (Digit::Text(_) | Digit::Code(_), text @ (Data::Str(_) | Data::Texts(..) | Data::Flat(..))) => {
                     let find = |s: &str| match digit {
                         Digit::Code(d) => d.lower_bound(s).0,
                         Digit::Text(m) => m.find(s),
@@ -166,6 +166,7 @@ impl<'a> Packing<'a> {
                     let valid = active(live, &v.valid);
                     let mut code = |i| match text {
                         Data::Str(s) => seen.code(&s[i], find),
+                        Data::Flat(..) => find(text.text(i)),
                         _ => seen.code(&text.shared(i), find),
                     };
                     push!(|i| if get_bit(&valid, i) { i64::from(code(i)) } else { 0 })
