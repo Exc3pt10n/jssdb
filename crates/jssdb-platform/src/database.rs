@@ -160,6 +160,32 @@ pub fn origins(sql: &str, db: &Database) -> Option<Origins> {
     Some(Origins { columns: names.zip(found).collect(), rows: t.rows, tables })
 }
 
+/// The columns of a query that computes each row from one row of the only table it reads, in the same
+/// order: with the column of the table where it only passes that on. `None` for all other queries.
+pub fn row_by_row(sql: &str, db: &Database) -> Option<Vec<(String, Option<String>)>> {
+    fn node(n: &Node, db: &Database) -> Option<Vec<Option<String>>> {
+        match n {
+            Node::Scan { table, columns } => {
+                let fields = &db.table(table)?.schema().fields;
+                Some(columns.iter().map(|c| fields.get(*c).map(|f| f.name.clone())).collect())
+            }
+            Node::Filter { input, .. } => node(input, db),
+            Node::Project { exprs, input } => {
+                let from = node(input, db)?;
+                Some(exprs.iter().map(|(_, e)| if let Expr::Column(c) = e { from.get(*c)?.clone() } else { None }).collect())
+            }
+            _ => None,
+        }
+    }
+    let q = jssdb_sql::compile(sql, db).ok()?;
+    if !q.plan.recursions.is_empty() {
+        return None;
+    }
+    let found = node(&q.plan.root, db)?;
+    let plan = validate(q.plan, db).ok()?;
+    Some(plan.output_schema().fields.iter().map(|f| f.name.clone()).zip(found).collect())
+}
+
 struct Tracer<'a> {
     db: &'a Database,
     /// Tables that the query computes by itself.
