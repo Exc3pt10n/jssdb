@@ -4,7 +4,8 @@
 use crate::check::Attributes;
 use crate::csv::{self, Format};
 use crate::database::ident;
-use crate::model::{Project, Role, Selection, Type};
+use crate::hierarchy::values_below;
+use crate::model::{Project, Role, Selection, Source, Type};
 use jssdb_storage::Database;
 use jssdb_types::{DataType, Meaning, Value};
 
@@ -71,7 +72,14 @@ impl<'a> Rights<'a> {
             }
             // A value that cannot be read allows nothing.
             let limit = |(name, values): &(String, Vec<(String, usize)>)| {
-                let ty = p.traits.get(name).map(|t| t.ty);
+                let ty = p.traits.get(p.base(name)).map(|t| t.ty);
+                if let Some(h) = p.hierarchies.get(name) {
+                    let values = match (&h.source, ty) {
+                        (Source::Items(items), Some(ty)) => values_below(items, values, ty),
+                        _ => Vec::new(),
+                    };
+                    return (h.of.0.clone(), values);
+                }
                 let values = values.iter().filter_map(|(v, _)| value(v, ty?)).collect();
                 (name.clone(), values)
             };

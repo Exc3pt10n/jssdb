@@ -3,7 +3,8 @@
 use crate::access::EVERYTHING;
 use crate::build::{ERRORS, STATE, journal_schema, table_schema};
 use crate::database::{check_insert, describe, ident, query};
-use crate::model::{Journal, Kind, Planning, Problem, Project, Role, Rule, Selection, Table, Trait, Type, hint};
+use crate::hierarchy;
+use crate::model::{Hierarchy, Journal, Kind, Planning, Problem, Project, Role, Rule, Selection, Source, Table, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::Value;
@@ -282,6 +283,38 @@ impl Checker<'_> {
         }
     }
 
+    fn hierarchy(&mut self, name: &str, h: &Hierarchy) {
+        let (p, file) = (self.p, format!("hierarchien/{name}.yaml"));
+        if p.traits.contains_key(name) || p.tables.values().flat_map(|t| &t.fields).any(|f| f.name == *name) {
+            self.problem(&file, h.line, format!("'{name}' heißt schon ein Merkmal oder eine Spalte"));
+        }
+        let Some(t) = p.traits.get(&h.of.0) else {
+            let hint = hint(&h.of.0, p.traits.keys().map(String::as_str));
+            return self.problem(&file, h.of.1, format!("das Merkmal '{}' gibt es nicht{hint}", h.of.0));
+        };
+        match &h.source {
+            Source::Items(items) => {
+                if items.is_empty() {
+                    self.problem(&file, h.line, "'baum' ist leer");
+                }
+                hierarchy::problems(items, t.ty).into_iter().for_each(|(line, m)| self.problem(&file, line, m));
+            }
+            Source::Table((table, line)) => {
+                let Some(t) = p.tables.get(table) else {
+                    let hint = hint(table, p.tables.keys().map(String::as_str));
+                    return self.problem(&file, *line, format!("die Tabelle '{table}' gibt es nicht{hint}"));
+                };
+                let has = |n: &str| t.attributes.iter().any(|(a, _)| a == n);
+                let text = |n: &str| p.traits.get(n).is_none_or(|t| t.ty == Type::TEXT);
+                let key = matches!(&t.key[..], [(k, _)] if k == hierarchy::NODE);
+                if t.kind != Kind::State || !key || !has(hierarchy::PARENT) || ![hierarchy::NODE, hierarchy::PARENT, hierarchy::LABEL].into_iter().all(text) {
+                    self.problem(&file, *line, "die Tabelle einer Hierarchie muss ein Bestand mit schluessel: [knoten] und felder: [eltern] oder \
+                                                [eltern, bezeichnung] sein, alle vom Typ text");
+                }
+            }
+        }
+    }
+
     fn role(&mut self, name: &str, r: &Role) {
         let p = self.p;
         let file = format!("rollen/{name}.yaml");
@@ -290,6 +323,18 @@ impl Checker<'_> {
         }
         for (t, values) in &r.values {
             let line = values.first().map_or(r.line, |v| v.1);
+            if let Some(h) = p.hierarchies.get(t) {
+                match &h.source {
+                    Source::Table(_) => self.problem(&file, line, format!(
+                        "nach '{t}' lassen sich Rechte nicht vergeben, weil die Hierarchie aus einer Tabelle kommt. Das geht nur mit einem 'baum' im Modell")),
+                    Source::Items(items) => {
+                        for (v, line) in values.iter().filter(|(v, _)| !hierarchy::has_node(items, v)) {
+                            self.problem(&file, *line, format!("die Hierarchie '{t}' hat keinen Knoten '{v}'"));
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(known) = p.traits.get(t) else {
                 let hint = hint(t, p.traits.keys().map(String::as_str));
                 self.problem(&file, line, format!("das Merkmal '{t}' gibt es nicht{hint}"));
@@ -317,13 +362,14 @@ impl Checker<'_> {
                 let beside = p.reports.get(n).filter(|_| what == "den Bericht").into_iter().flat_map(|r| &r.plans);
                 for (plan, _, _) in beside {
                     let Some(columns) = p.plannings.get(plan).map(|plan| p.plan_traits(plan)) else { continue };
-                    for (t, _) in r.values.iter().filter(|(t, _)| !columns.contains(t)) {
+                    for (t, _) in r.values.iter().filter(|(t, _)| !columns.iter().any(|c| c == p.base(t))) {
                         self.problem(&file, line, format!(
                             "'werte' beschränkt '{t}', aber die Planung '{plan}' im Bericht '{n}' kennt dieses Merkmal nicht. Damit wäre offen, was zu sehen ist"));
                     }
                 }
                 for (t, _) in &r.values {
                     // Without the Merkmal nobody can tell which rows are allowed.
+                    let t = &p.base(t).to_string();
                     let limited = match (p.reports.get(n), p.plannings.get(n)) {
                         (Some(report), _) if what == "den Bericht" => p.view_columns(&report.view.0).traits.contains(t),
                         (_, Some(plan)) => p.plan_traits(plan).contains(t),
@@ -387,10 +433,22 @@ impl Checker<'_> {
                 }
             }
         }
+        for (name, h) in &p.hierarchies {
+            self.hierarchy(name, h);
+        }
         for (name, r) in &p.reports {
             let file = format!("berichte/{name}.yaml");
             let Some(c) = self.view(&file, &r.view) else { continue };
-            r.rows.iter().chain(&r.column).for_each(|t| self.known(&file, "das Merkmal", t, &c.traits));
+            let base = |(t, line): &(String, usize)| (p.base(t).to_string(), *line);
+            r.rows.iter().for_each(|t| self.known(&file, "das Merkmal", &base(t), &c.traits));
+            r.column.iter().for_each(|t| self.known(&file, "das Merkmal", t, &c.traits));
+            let nodes: Vec<_> = r.rows.iter().filter(|(t, _)| p.hierarchies.contains_key(t)).collect();
+            if let Some((t, line)) = nodes.get(1) {
+                self.problem(&file, *line, format!("'{t}' ist die zweite Hierarchie in 'zeilen'. Erlaubt ist eine"));
+            }
+            if let Some((h, line)) = nodes.first() && r.rows.iter().chain(&r.column).any(|(t, _)| t == p.base(h)) {
+                self.problem(&file, *line, format!("unter den Knoten von '{h}' steht '{}' schon, es kann nicht noch einmal vorkommen", p.base(h)));
+            }
             r.measures.iter().for_each(|m| self.known(&file, "die Kennzahl", m, &c.measures));
             if let Some((c, line)) = &r.column && r.rows.iter().any(|(n, _)| n == c) {
                 self.problem(&file, *line, format!("'{c}' kann nicht zugleich in Zeilen und Spalten stehen"));
@@ -413,8 +471,8 @@ impl Checker<'_> {
                     self.problem(&file, *line, format!("die Planung '{plan}' plant '{}', das fehlt in 'kennzahlen'", found.measure.0));
                 }
                 let known = p.plan_traits(found);
-                for (t, line) in r.rows.iter().chain(&r.column).filter(|t| !known.contains(&t.0)) {
-                    self.problem(&file, *line, format!("nach '{t}' lässt sich die Planung '{plan}' nicht aufteilen, sie kennt nur: {}", known.join(", ")));
+                for (t, line) in r.rows.iter().chain(&r.column).map(base).filter(|t| !known.contains(&t.0)) {
+                    self.problem(&file, line, format!("nach '{t}' lässt sich die Planung '{plan}' nicht aufteilen, sie kennt nur: {}", known.join(", ")));
                 }
             }
         }
@@ -431,6 +489,20 @@ impl Checker<'_> {
             }
             let Some(c) = self.view(&file, &plan.view) else { continue };
             plan.traits.iter().for_each(|t| self.known(&file, "das Merkmal", t, &c.traits));
+            if let Some((h, line)) = &plan.hierarchy {
+                // The last one runs across, unless it is the only one.
+                let down = &plan.traits[..plan.traits.len().saturating_sub(1).max(1).min(plan.traits.len())];
+                match p.hierarchies.get(h) {
+                    None => {
+                        let hint = hint(h, p.hierarchies.keys().map(String::as_str));
+                        self.problem(&file, *line, format!("die Hierarchie '{h}' gibt es nicht{hint}"));
+                    }
+                    Some(h) if !down.iter().any(|(t, _)| *t == h.of.0) => {
+                        self.problem(&file, *line, format!("die Hierarchie ordnet '{}', das hier nicht in den Zeilen steht", h.of.0));
+                    }
+                    Some(_) => {}
+                }
+            }
             self.known(&file, "die Kennzahl", &plan.measure, &c.measures);
             if let Some(f) = journal_schema(p, plan).as_ref().and_then(|s| s.iter().find(|f| f.name == Journal::DIFFERENCE))
                 && f.ty != jssdb_types::DataType::Int64

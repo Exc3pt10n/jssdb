@@ -3,7 +3,7 @@
 use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::locks::{Locks, lock};
 use crate::model::{Project, Trait};
-use crate::planning::{Actual, Cell, Done, Entry, Mask, Refused, actual, base, copy_actual, discard, draft, enter, mask, planning, publish, spread, take_back, trait_value as typed};
+use crate::planning::{Actual, Cell, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, planning, publish, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::compute;
@@ -468,11 +468,13 @@ impl Web {
             ("POST", "/api/planung") => {
                 let key = r.values.iter().filter_map(|(n, v)| match n.as_str() {
                     "merkmal" => Some(Some(v.clone())),
+                    // The sum over the values below a node of the hierarchy.
+                    "knoten" => Some(Some(v.clone())),
                     "leer" | "alle" => Some(None),
                     _ => None,
                 });
                 // A sum over all values of these.
-                let all: Vec<bool> = r.values.iter().filter(|(n, _)| ["merkmal", "leer", "alle"].contains(&n.as_str())).map(|(n, _)| n == "alle").collect();
+                let all: Vec<bool> = r.values.iter().filter(|(n, _)| ["merkmal", "leer", "alle", "knoten"].contains(&n.as_str())).map(|(n, _)| n == "alle" || n == "knoten").collect();
                 let version = version()?;
                 let e = Entry {
                     planning: value("name")?,
@@ -638,7 +640,8 @@ fn overview(p: &Project, person: &Person, backup: &str, db: &Database) -> String
 }
 
 fn label(p: &Project, f: &Field) -> String {
-    text(p.traits.get(&f.name).map_or(&f.name, |t: &Trait| &t.label))
+    let hierarchy = p.hierarchies.get(&f.name).map(|h| &h.label);
+    text(p.traits.get(&f.name).map(|t: &Trait| &t.label).or(hierarchy).unwrap_or(&f.name))
 }
 
 /// The name of a `Kennzahl` of a view with its unit.
@@ -657,19 +660,21 @@ fn trait_value(f: Option<&Field>, v: &Value, texts: Option<&HashMap<String, Stri
 }
 
 fn report_json(p: &Project, view: &str, r: &Pivot) -> String {
-    let line = |(keys, cells): &(Vec<Value>, Vec<Value>)| {
+    let line = |(i, (keys, cells)): (usize, &(Vec<Value>, Vec<Value>))| {
         let is_sum = keys.len() < r.rows.len();
         let keys = list(r.head(keys).iter().map(|k| text(k)));
         let cells = list(r.measures.iter().cycle().zip(cells).map(|(f, v)| text(&show_measure(f, v))));
-        format!("[{keys},{cells},{is_sum}]")
+        let place = r.places.get(i).map_or(String::new(), |(level, node)| format!(",{level},{node}"));
+        format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{}}}",
+        "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{}}}",
         list(r.rows.iter().map(|f| label(p, f))),
         r.column.as_ref().map_or("null".into(), |c| label(p, c)),
         list(r.across.iter().map(|v| text(&r.over(v)))),
         list(r.measures.iter().map(|f| unit(p, view, f))),
-        list(r.lines.iter().map(line)),
+        list(r.lines.iter().enumerate().map(line)),
+        r.hierarchy.map_or("null".into(), |at| at.to_string()),
     )
 }
 
@@ -678,19 +683,32 @@ fn mask_json(p: &Project, view: &str, m: &Mask) -> String {
         let number = |v: Option<i64>| text(&v.map_or(String::new(), |v| show_measure(&m.measure, &Value::Int64(v))));
         format!("[{},{}{}]", number(c.actual), number(c.plan), if c.draft { ",true" } else { "" })
     };
-    let line = |(keys, cells, sum): &(Vec<Value>, Vec<Cell>, Cell)| {
-        let keys = list(m.rows.iter().zip(keys).zip(&m.texts).map(|((f, v), t)| trait_value(Some(f), v, Some(t))));
-        format!("[{keys},{},{}]", list(cells.iter().map(cell)), cell(sum))
+    let shown = |keys: &[Value]| m.rows.iter().zip(keys).zip(&m.texts).map(|((f, v), t)| trait_value(Some(f), v, Some(t))).collect::<Vec<_>>();
+    let line = |(keys, cells, sum): &(Vec<Value>, Vec<Cell>, Cell), more: &str| {
+        format!("[{},{},{}{more}]", list(shown(keys)), list(cells.iter().map(cell)), cell(sum))
+    };
+    let lines = match &m.hierarchy {
+        None => list(m.lines.iter().map(|l| line(l, ""))),
+        Some((_, places)) => list(places.iter().map(|place| match place {
+            Place::Line(i, level) => line(&m.lines[*i], &format!(",{level},false")),
+            Place::Node(n) => {
+                let mut keys = shown(&n.before);
+                keys.push(format!("[{},{{\"knoten\":{}}}]", text(&n.label), text(&n.name)));
+                keys.resize(m.rows.len(), "[\"Summe\",{\"alle\":true}]".into());
+                format!("[{},{},{},{},true]", list(keys), list(n.cells.iter().map(cell)), cell(&n.total), n.level)
+            }
+        })),
     };
     format!(
-        "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahl\":{},\"daten\":{},\"summen\":{},\"gesamt\":{},\"stand\":\"{}\"}}",
+        "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahl\":{},\"daten\":{},\"summen\":{},\"gesamt\":{},\"stand\":\"{}\",\"hierarchie\":{}}}",
         list(m.rows.iter().map(|f| label(p, f))),
         m.column.as_ref().map_or("null".into(), |c| label(p, c)),
         list(m.across.iter().map(|v| trait_value(m.column.as_ref(), v, m.texts.last()))),
         unit(p, view, &m.measure),
-        list(m.lines.iter().map(line)),
+        lines,
         list(m.totals.0.iter().map(cell)),
         cell(&m.totals.1),
         m.state,
+        m.hierarchy.as_ref().map_or("null".into(), |(at, _)| at.to_string()),
     )
 }
