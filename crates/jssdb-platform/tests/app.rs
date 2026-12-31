@@ -429,7 +429,7 @@ fn assistants_get_a_guide_whose_examples_work() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), guide);
 
     let f = Folder::new("guide_examples");
-    assert_eq!(write_examples(&guide, &f), 18);
+    assert_eq!(write_examples(&guide, &f), 19);
     f.write("p/daten/produkte.csv", "produkt,produktname,produktgruppe\nA,Apfel,Obst\nB,Brot,Backwaren\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -2368,6 +2368,95 @@ fn charts_and_overviews_are_checked() {
     }
     f.write("p/uebersichten/u.yaml", "uebersicht: u\nkacheln: [summe, {bericht: geheim, als: balken}]\n");
     assert!(f.ok(&["pruefen", "@p"]).contains("2 Berichte, 1 Übersichten, 1 Planungen"));
+}
+
+/// Revenue by month, costs by year, and a planning by month.
+fn calendar() -> Folder {
+    let f = Folder::new("calendar");
+    f.write("umsatz.csv", "Tag;Region;Umsatz\n31.12.2026;Nord;5\n15.01.2027;Nord;10\n01.04.2027;Süd;20\n30.06.2027;Süd;1\n");
+    f.write("miete.csv", "Jahr;Region;Miete\n2026;Nord;3\n2027;Nord;4\n");
+    f.ok(&["vorschlag", "@p", "@umsatz.csv"]);
+    f.ok(&["vorschlag", "@p", "@miete.csv"]);
+    f.write("p/sichten/alles.yaml", "sicht: alles\nvereint: [umsatz, miete]\n");
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: alles\nmerkmale: [region, monat]\nkennzahl: umsatz\nversionen: [plan]\n");
+    f
+}
+
+#[test]
+fn year_and_quarter_follow_from_the_month() {
+    let f = calendar();
+    f.write("p/berichte/je_jahr.yaml", "bericht: je_jahr\nsicht: alles\nzeilen: [jahr]\nkennzahlen: [umsatz, miete]\nplan: {plan: [plan]}\n");
+    f.write("p/berichte/je_quartal.yaml", "bericht: je_quartal\nsicht: alles\nzeilen: [quartal]\nfilter: {jahr: [2027]}\nkennzahlen: [umsatz]\nplan: {plan: [plan]}\n");
+    f.write("p/merkmale/wochenmonat.yaml", "merkmal: wochenmonat\nzeit: {aus: tag, teil: monat}\n");
+    f.write("p/merkmale/kalendermonat.yaml", "merkmal: kalendermonat\nzeit: {aus: wochenmonat, teil: kalendermonat}\n");
+    f.write("p/berichte/vergleich.yaml", "bericht: vergleich\nsicht: umsatz_sicht\nzeilen: [kalendermonat]\nspalten: jahr\nkennzahlen: [umsatz]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let (p, _) = Project::read(&f.0.join("p")).unwrap();
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    enter(&p, &Entry { planning: "plan", version: "plan", key: vec![Some("Nord".into()), Some("202702".into())], seen: "", new: "7", user: "test" }, &Reach::All, &mut store).unwrap();
+    drop(store);
+    // The costs know only the year, and the plan only the month.
+    assert_eq!(f.ok(&["bericht", "@p", "je_jahr"]), "\
+jahr  umsatz  umsatz plan  miete
+2026       5                   3
+2027      31            7      4
+");
+    assert_eq!(f.ok(&["bericht", "@p", "je_quartal"]), "\
+quartal  umsatz  umsatz plan
+20271        10            7
+20272        21
+");
+    assert_eq!(f.ok(&["bericht", "@p", "vergleich"]), "\
+kalendermonat  2026  2027
+1                      10
+4                      20
+6                       1
+12                5
+");
+
+    // A role can be limited by the year, in a planning too.
+    f.write("p/rollen/neu.yaml", "rolle: neu\nberichte: [je_quartal]\nplanungen: [plan]\nwerte: {jahr: [2027]}\n");
+    f.ok(&["pruefen", "@p"]);
+    let (p, _) = Project::read(&f.0.join("p")).unwrap();
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let reach = Rights::of(&p, &["neu".to_string()]).planning(&p, "plan");
+    let m = mask(&p, "plan", "plan", &actual(&p, "plan", store.database()).unwrap(), &reach, store.database()).unwrap();
+    assert!(!format!("{m:?}").contains("202612"), "{m:?}");
+}
+
+#[test]
+fn numbers_of_materials_are_no_amounts() {
+    let f = Folder::new("stock");
+    f.write("material.csv", "Material;Bezeichnung;Gruppe\n10010;Blech;Metall\n10020;Schraube;Metall\n10030;Lack;Farbe\n");
+    let out = f.ok(&["vorschlag", "@p", "@material.csv"]);
+    assert!(out.contains("Ich halte sie für Nummern"), "{out}");
+    assert!(f.read("p/tabellen/material.yaml").contains("schluessel: [material]"));
+    assert!(f.read("p/merkmale/material.yaml").contains("text: bezeichnung"));
+    f.write("zaehler.csv", "Zähler;Anlage\nA1;Presse\nA2;Presse\nB1;Ofen\nB2;Ofen\n");
+    f.ok(&["vorschlag", "@p", "@zaehler.csv"]);
+    assert!(!f.read("p/merkmale/zaehler.yaml").contains("text:"), "a machine is no name of a meter");
+}
+
+#[test]
+fn wrong_times_are_reported() {
+    let f = calendar();
+    let wrong = |text: &str, says: &str| {
+        f.write("p/merkmale/teil.yaml", format!("merkmal: teil\n{text}\n"));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains("merkmale/teil.yaml") && e.contains(says), "{text}: {e}");
+    };
+    wrong("zeit: {aus: monatt, teil: jahr}", "meinst du 'monat'");
+    wrong("zeit: {aus: monat, teil: woche}", "kalendermonat");
+    wrong("zeit: {aus: monat}", "'teil' fehlt");
+    wrong("zeit: {aus: monat, teil: monat}", "ein Monat folgt nur aus");
+    wrong("zeit: {aus: region, teil: jahr}", "erlaubt: monate");
+    wrong("zeit: {aus: jahr, teil: quartal}", "erlaubt: monate");
+    wrong("typ: text\nzeit: {aus: monat, teil: jahr}", "ganzzahl");
+    f.write("p/merkmale/teil.yaml", "merkmal: teil\nzeit: {aus: monat, teil: jahr}\n");
+    f.change("p/planungen/plan.yaml", "[region, monat]", "[region, jahr, monat]");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("können sich in einer Planung widersprechen"));
+    f.change("p/planungen/plan.yaml", "[region, jahr, monat]", "[region, quartal]");
+    f.ok(&["pruefen", "@p"]);
 }
 
 /// The sheets of a workbook as lines of cells, changed by `edit` and written again, as another program would.

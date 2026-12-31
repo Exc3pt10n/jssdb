@@ -1251,6 +1251,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "jssdb-odbc"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "jssdb-optimizer"
 version = "0.1.0"
 dependencies = [
@@ -1291,6 +1298,7 @@ dependencies = [
  "jssdb-execution",
  "jssdb-hardware",
  "jssdb-jqir",
+ "jssdb-odbc",
  "jssdb-parquet",
  "jssdb-persist",
  "jssdb-sql",

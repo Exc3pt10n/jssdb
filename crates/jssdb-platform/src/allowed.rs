@@ -31,12 +31,18 @@ pub enum Domain {
     Master,
     /// Whole numbers like 202701.
     Months,
+    /// Whole numbers like 20271.
+    Quarters,
     Values(Vec<Value>),
     Range(Span),
 }
 
 fn is_month(v: i64) -> bool {
     (100_001..=999_912).contains(&v) && (1..=12).contains(&(v % 100))
+}
+
+fn is_quarter(v: i64) -> bool {
+    (10_001..=99_994).contains(&v) && (1..=4).contains(&(v % 10))
 }
 
 impl Domain {
@@ -50,11 +56,13 @@ impl Domain {
         }
         let (Some(Value::Int64(from)), Some(Value::Int64(to))) = (&span.from, &span.to) else { return None };
         let step = |v: &i64| match self {
+            Domain::Quarters if v % 10 >= 4 => (v / 10 + 1).checked_mul(10)?.checked_add(1),
             Domain::Months if v % 100 >= 12 => (v / 100 + 1).checked_mul(100)?.checked_add(1),
             _ => v.checked_add(1),
         };
         let fits = |v: &i64| match self {
             Domain::Months => is_month(*v),
+            Domain::Quarters => is_quarter(*v),
             Domain::Range(all) => all.has(&Value::Int64(*v)),
             _ => false,
         };
@@ -73,6 +81,7 @@ pub fn refused(p: &Project, name: &str, values: impl IntoIterator<Item = Value>,
     match &t.allowed {
         None => open.clear(),
         Some(Domain::Months) => open.retain(|k| !matches!(k.0[..], [Value::Int64(v)] if is_month(v))),
+        Some(Domain::Quarters) => open.retain(|k| !matches!(k.0[..], [Value::Int64(v)] if is_quarter(v))),
         Some(Domain::Values(all)) => open.retain(|k| !all.contains(&k.0[0])),
         Some(Domain::Range(span)) => open.retain(|k| !span.has(&k.0[0])),
         Some(Domain::Master) => {
@@ -107,6 +116,7 @@ pub fn reason(p: &Project, name: &str, v: &Value, typed: bool, db: &Database) ->
             format!("steht nicht in den Stammdaten '{master}'{}", near(all))
         }
         Some(Domain::Months) => "ist kein Monat. Monate stehen als JJJJMM, etwa 202701.".into(),
+        Some(Domain::Quarters) => "ist kein Quartal. Quartale stehen als JJJJQ, etwa 20271.".into(),
         _ => format!("ist nicht erlaubt{}", near(match &t.allowed {
             Some(Domain::Values(all)) => all.iter().map(|v| field.show(v)).collect(),
             _ => Vec::new(),
@@ -148,6 +158,8 @@ mod tests {
         let months = |from, to| Domain::Months.within(&span(from, to), 13).map(|v| v.len());
         assert_eq!((months(202611, 202702), months(202701, 202712), months(202701, 202802)), (Some(4), Some(12), None));
         assert_eq!((months(202600, 202702), months(202702, 202701)), (None, Some(0)));
+        let quarters = Domain::Quarters.within(&span(20263, 20272), 13).map(|v| v.len());
+        assert_eq!(quarters, Some(4));
         let years = Domain::Range(Span { from: Some(Value::Int64(2020)), to: None });
         assert_eq!(years.within(&span(2027, 2029), 13).map(|v| v.len()), Some(3));
         assert_eq!(years.within(&span(2019, 2029), 13), None);

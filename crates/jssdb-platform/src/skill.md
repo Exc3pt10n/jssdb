@@ -59,6 +59,16 @@ merkmal: produktgruppe
 typ: text
 ```
 
+**Jahr und Quartal** folgen aus dem Monat oder einem Datum. Rechne sie nicht in jeder Umrechnung aus:
+
+```yaml
+# merkmale/jahr.yaml
+merkmal: jahr
+zeit: {aus: monat, teil: jahr}   # teil: jahr, quartal (20271), monat (nur aus einem Datum), kalenderquartal (1 bis 4), kalendermonat (1 bis 12)
+```
+
+`monat` braucht dafür `erlaubt: monate`. Danach kennen Berichte, Filter, Rollen und Planungen auf jeder Sicht mit `monat` auch `jahr`. Eine Planung nach `monat` lässt sich so nach `jahr` neben dem Ist zeigen.
+
 **Rohdaten:** jede Lieferung, wie sie kam. Eine Datei, eine Tabelle.
 
 ```yaml
@@ -96,7 +106,7 @@ felder:
 spalten_zu_zeilen: {feld: monat, wert: betrag, spalten: {Jan: 202701, Feb: 202702}}
 ```
 
-**Rohdaten aus einer Datenbank** (PostgreSQL): `quelle` und `abfrage` statt `datei`. Beginne mit `jssdb app vorschlag . SCHEMA.TABELLE --quelle erp`; welche Tabellen es gibt, zeigt `jssdb app quelle . erp`.
+**Rohdaten aus einer Datenbank** (PostgreSQL, andere über ihren ODBC-Treiber; die Abfrage steht im SQL der Quelle, Eingabeparameter von SAP-HANA-Views als `(PLACEHOLDER."$$P_JAHR$$" => '2027')` hinter dem Namen): `quelle` und `abfrage` statt `datei`. Beginne mit `jssdb app vorschlag . SCHEMA.TABELLE --quelle erp`; welche Tabellen es gibt, zeigt `jssdb app quelle . erp`.
 
 ```yaml
 tabelle: auftrag_roh
