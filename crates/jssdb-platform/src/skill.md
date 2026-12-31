@@ -226,7 +226,7 @@ baum:
 Statt `baum` geht `tabelle: NAME`, ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`. Ändert sich der Baum mit der Zeit, ist der Schlüssel `[knoten, gueltig_ab]` mit einem `datum`.
 Im Bericht steht die Hierarchie statt des Merkmals in den Zeilen: `zeilen: [sortiment]`. In einer Rolle erlaubt `werte: {sortiment: [Obst]}` alles unter dem Knoten, nur mit `baum`. Was fehlt, steht unter `(nicht zugeordnet)`.
 
-**Struktur** (freiwillig): Zeilen in eigener Reihenfolge, jede mit einer Auswahl oder einer Formel, etwa eine Gewinn- und Verlustrechnung. Im Bericht: `zeilen: [ergebnis]`.
+**Struktur** (freiwillig): Zeilen in eigener Reihenfolge, jede mit einer Auswahl oder einer Formel, etwa eine Gewinn- und Verlustrechnung. Im Bericht: `zeilen: [ergebnis]` oder `spalten: ergebnis`.
 
 ```yaml
 struktur: ergebnis           # strukturen/ergebnis.yaml
