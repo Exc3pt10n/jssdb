@@ -35,7 +35,8 @@
 - The [memory limit](execution-engine.md#memory-limit) holds per query, 2 GiB by default, not for all
   together. Tables, finished results, loading and the bounded state of the JIT and the GPU are not
   counted. On Windows the allocator keeps [up to about 2 GiB more](decisions.md) than JSSDB asked for in a test with TPC-H. Running out of memory still aborts the process.
-- Nothing is moved to disk: a query that needs more memory than allowed fails.
+- Groupings and joins that need more memory than allowed use [temporary files](execution-engine.md#temporary-files). Results, full sorts
+  and window functions do not, and fail. So does a join whose key has one value in too many rows. The JIT and GPU backends never use them.
 - A cancelled query stops at the next check, not at once: about every 65,536 rows on the CPU, and
   between chunks on the GPU. Compiling, and a sort in the reference interpreter, run to their end.
 - The server runs at most 8 queries at once, in order of arrival, and [one more](server.md#many-clients-at-once)

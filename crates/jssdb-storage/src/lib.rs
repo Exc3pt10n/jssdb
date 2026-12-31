@@ -30,6 +30,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use stored::{Held, Values};
@@ -396,15 +397,25 @@ pub struct Database {
     tables: BTreeMap<String, Arc<Table>>,
     /// See `set_room`.
     room: usize,
+    /// See `set_scratch`.
+    scratch: Option<Arc<Path>>,
 }
 
 impl Default for Database {
     fn default() -> Self {
-        Database { tables: BTreeMap::new(), room: usize::MAX }
+        Database { tables: BTreeMap::new(), room: usize::MAX, scratch: None }
     }
 }
 
 impl Database {
+    /// Where queries that run out of memory write temporary files. By default, and if that fails, they
+    /// use the directory of the system for such files.
+    pub fn set_scratch(&mut self, dir: &Path) {
+        self.scratch = Some(dir.into());
+    }
+    pub fn scratch(&self) -> Option<&Path> {
+        self.scratch.as_deref()
+    }
     pub fn insert(&mut self, name: impl Into<String>, table: Table) {
         self.tables.insert(name.into(), Arc::new(table));
     }

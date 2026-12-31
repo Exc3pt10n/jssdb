@@ -328,7 +328,7 @@ impl Store {
     /// Of a large table only the size of the file is compared. Its columns are read and checked when
     /// somebody loads them, which then fails if they are damaged. `check` and `open_salvage` look at everything.
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
-        Store::open_in(Box::new(dir::RealDir::open(path.as_ref())?))
+        Store::at(path.as_ref(), false)
     }
 
     /// Like `open`, but read and check all files, and set damaged tables aside instead of failing. They are
@@ -338,7 +338,13 @@ impl Store {
     /// read is not proof of damage and still makes this fail, as does damage to
     /// the manifest or the log, for which there is `copy_remains`.
     pub fn open_salvage(path: impl AsRef<Path>) -> Result<Store> {
-        Store::open_salvage_in(Box::new(dir::RealDir::open(path.as_ref())?))
+        Store::at(path.as_ref(), true)
+    }
+
+    fn at(path: &Path, salvage: bool) -> Result<Store> {
+        let mut store = Store::start(Box::new(dir::RealDir::open(path)?), salvage)?;
+        store.db.set_scratch(path);
+        Ok(store)
     }
 
     /// All tables as they are now, for somebody who only looks: changes no file. Finds damage like `open`. Fails if any

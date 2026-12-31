@@ -112,6 +112,16 @@ impl GroupState {
         }
     }
 
+    /// Bytes per group.
+    pub(super) fn width(a: &Aggregate, arg: Option<DataType>) -> usize {
+        match (a.func, arg) {
+            (AggFunc::Count, _) => 8,
+            (AggFunc::Sum, Some(DataType::Float64)) => size_of::<(ExactSum, bool)>(),
+            (_, Some(DataType::Utf8 | DataType::Bool)) => size_of::<Value>(),
+            _ => 9,
+        }
+    }
+
     pub(super) fn push(&mut self) {
         match self {
             GroupState::Count(v) => v.push(0),
