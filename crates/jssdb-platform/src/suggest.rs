@@ -479,6 +479,14 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         let belongs = if found.key.is_empty() { t.nulls || determined(i) } else { !found.key.contains(&t.heading) };
         if belongs { attributes.push(*t) } else { key.push(*t) }
     }
+    // If the first numbers of a file, such as order and position, are unique, they are the whole
+    // key. With the product in it as well, a corrected line would count beside the wrong one.
+    if found.key.is_empty() && unique(&key) {
+        let numbers = key.iter().take_while(|t| names_something(&t.raw)).count();
+        if let Some(n) = (1..=numbers.min(key.len())).find(|n| unique(&key[..*n])) {
+            attributes.extend(key.drain(n..));
+        }
+    }
     let kind = if !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
     let names = |c: &[&Column]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
 
@@ -506,7 +514,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         }
     }
     if month.is_some() && !p.traits.contains_key("monat") {
-        s.files.push(("merkmale/monat.yaml".into(), "merkmal: monat\ntyp: ganzzahl\nbezeichnung: \"Monat (JJJJMM)\"\n".into()));
+        s.files.push(("merkmale/monat.yaml".into(), "merkmal: monat\ntyp: ganzzahl\nbezeichnung: \"Monat (JJJJMM)\"\nerlaubt: monate\n".into()));
     }
 
     let mut raw = format!("tabelle: {raw_table}\nart: rohdaten\n{}", found.raw);

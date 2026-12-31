@@ -1,9 +1,10 @@
 //! Locks on a version of a planning: all of it, or single values of its last `Merkmal`, such as
 //! the months that are closed. They are lines in a table, and the latest line counts.
 
+use crate::allowed::Span;
 use crate::build::{append_own, store};
 use crate::model::{Planning, Type};
-use crate::planning::base;
+use crate::planning::{Key, base};
 use crate::runs::now;
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -26,6 +27,8 @@ pub struct Locks {
     pub whole: bool,
     /// Values of the last `Merkmal`, as they are shown. `None` is the missing value.
     values: BTreeMap<Option<String>, bool>,
+    /// The values of the last `Merkmal` that the model leaves open. `None` stands for all.
+    open: Option<Span>,
 }
 
 fn shown(v: &Value) -> Option<String> {
@@ -41,7 +44,7 @@ impl Locks {
     pub fn read(name: &str, plan: &Planning, version: &str, db: &Database) -> Locks {
         // A draft is locked with its version.
         let version = base(version);
-        let mut out = Locks::default();
+        let mut out = Locks { open: plan.open().cloned(), ..Locks::default() };
         let Some(t) = db.table(LOCKS).filter(|t| t.schema().fields == schema()) else { return out };
         let is = |c: usize, row: usize, s: &str| matches!(t.columns()[c].get(row), Value::Utf8(v) if v == s);
         for row in (0..t.rows()).filter(|r| is(0, *r, name) && is(1, *r, version)) {
@@ -61,7 +64,25 @@ impl Locks {
     }
 
     pub fn holds(&self, key: &[Value]) -> bool {
-        self.whole || key.last().is_some_and(|v| self.value(v))
+        self.whole || key.last().is_some_and(|v| self.value(v) || self.fixed(v))
+    }
+
+    /// Whether the model says that this value of the last `Merkmal` is not planned.
+    pub fn fixed(&self, v: &Value) -> bool {
+        self.open.as_ref().is_some_and(|s| !s.has(v))
+    }
+
+    /// Whether somebody has locked `key`, which the model leaves open.
+    pub fn by_hand(&self, key: &[Value]) -> bool {
+        self.holds(key) && !key.last().is_some_and(|v| self.fixed(v))
+    }
+
+    /// Says why nothing can be entered at `key`.
+    pub fn reason(&self, key: Option<&Key>) -> &'static str {
+        match key.and_then(|k| k.0.last()) {
+            Some(v) if self.fixed(v) => "das liegt außerhalb dessen, was diese Planung zu planen erlaubt",
+            _ => "hier ist die Planung gesperrt",
+        }
     }
 
     pub fn any(&self) -> bool {

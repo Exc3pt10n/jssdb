@@ -138,6 +138,7 @@ fn main() -> Result<(), Failure> {
         db.insert(t, table);
     }
     db.encode_text();
+    db.narrow_numbers();
     println!("loaded in {:.1} s", start.elapsed().as_secs_f64());
     let engine = Engine::new(EngineOptions { threads, gpu: false, ..Default::default() });
     engine.refresh(&db);

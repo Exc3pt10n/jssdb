@@ -146,6 +146,15 @@ szenarien:                   # optional: versions that hold only what differs fr
 
 A report leaves out rows and columns in which every `Kennzahl` is missing, such as the customers of the orders in a report of the costs from the same `sicht`.
 
+A planning can be limited to some values of its last `Merkmal`, which stands in the columns:
+
+```yaml
+zeigen: {von: 202601, bis: 202712}
+planen: {von: 202701, bis: 202712}
+```
+
+`zeigen` leaves out all other columns, also from the sums. `planen` closes those outside of it for entries, sums that are spread, functions and **Ist-Werte übernehmen**; it must lie within `zeigen`. Without `planen`, all that is shown can be planned. One of the two ends is enough. With both ends, and if the `merkmal` has `erlaubt: monate`, a list or `{von, bis}`, all these columns are there from the beginning, and a sum of everything can be spread over a year that is still empty. A change of the limits deletes nothing.
+
 A report can show what is planned beside `ist`. The planning must build on the same view, and the rows and columns must be its `Merkmale` or attributes of them. Drafts are never shown. Whoever may see the report sees these values too, limited by the `werte` of their role.
 
 ```yaml
@@ -228,6 +237,19 @@ Its `felder` are then available in every report and planning whose `sicht` has t
 If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one. A report uses the row of today (UTC), or of its `stichtag: 2027-01-31`; a planning always uses today. To keep what was true on the day of each booking, store the attribute with an `umrechnung`.
 
 **Levels** can simply be attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything.
+
+### Allowed values
+
+`erlaubt` says which values a `merkmal` can have, so that a typing error does not become a new month or region:
+
+```yaml
+erlaubt: monate              # whole numbers like 202701
+```
+
+Instead of `monate` it can be `stammdaten` (only what is in the table that `stammdaten` names), a list such as `[Nord, Süd]`, or `{von: 2020, bis: 2040}`. A missing value is always allowed.
+
+- **In a planning** a value that is not allowed is refused, whether somebody types it or a function computes it. What `ist` or the plan has already can still be planned and corrected.
+- **In a run** it is only a warning, once for each changed table, with one of the values and the number of rows. The rows stay, because without them the sums would be wrong. A rule in `regeln` can stop the run.
 
 ### Planning functions
 
@@ -374,6 +396,8 @@ A planning form shows the last `Merkmal` of the planning across and the others d
 - **Several windows.** The page sends the value it had shown. If the plan has changed since, the entry is refused and the page shows the new value.
 - **Ist-Werte übernehmen** starts a version with the values of `ist`. It is offered only while the version is empty or all 0.
 - **Modell und Daten laden** does what `ausfuehren` does and reads the model again. Use it while the page runs, because the other commands that need the database cannot open it then.
+
+- **Rows and columns with nothing but zeros** in the plan and nothing in `ist` are left out, such as a mistyped product whose entry was taken back.
 
 A form is limited to 2,000 rows and 200 columns.
 

@@ -1,7 +1,8 @@
 //! Keeping only some rows of a table.
 
 use crate::append::push_bits;
-use crate::{Bits, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, get_bit, parallel};
+use crate::narrow::same_width;
+use crate::{Bits, Codes, Narrow, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, get_bit, parallel};
 use jssdb_types::{Error, Result};
 use std::ops::Range;
 
@@ -72,6 +73,8 @@ impl Column {
         let data = match &self.data {
             ColumnData::Int64(d) => ColumnData::Int64(d.slice(rows.clone())),
             ColumnData::Float64(d) => ColumnData::Float64(d.slice(rows.clone())),
+            ColumnData::NarrowInt64(n) => ColumnData::NarrowInt64(n.slice(rows.clone())),
+            ColumnData::NarrowFloat64(d) => ColumnData::NarrowFloat64(d.with(d.numbers.slice(rows.clone()))),
             ColumnData::Dictionary { codes, dictionary } => {
                 ColumnData::Dictionary { codes: codes.slice(rows.clone()), dictionary: dictionary.clone() }
             }
@@ -95,10 +98,13 @@ impl Column {
     /// `removed` are all other rows, if the caller has them. That saves time if they are few.
     fn select(&self, kept: &[Range<usize>], len: usize, room: usize, removed: Option<&[Range<usize>]>) -> Column {
         let validity = self.select_validity(kept, len);
+        let narrow = |n: &Narrow| n.with(same_width!(&n.codes, d => select_values(d, kept, len, room).into()));
         let data = match &self.data {
             ColumnData::Bool(b) => ColumnData::Bool(select_bits(b, kept)),
             ColumnData::Int64(d) => ColumnData::Int64(select_values(d, kept, len, room).into()),
             ColumnData::Float64(d) => ColumnData::Float64(select_values(d, kept, len, room).into()),
+            ColumnData::NarrowInt64(n) => ColumnData::NarrowInt64(narrow(n)),
+            ColumnData::NarrowFloat64(d) => ColumnData::NarrowFloat64(d.with(narrow(&d.numbers))),
             ColumnData::Utf8 { offsets, bytes } => {
                 let size: usize = kept.iter().map(|r| offsets[r.end] - offsets[r.start]).sum();
                 let (mut to, mut text) = (Vec::with_capacity(len + 1 + room), String::with_capacity(size + size.checked_div(len).unwrap_or(0) * room));

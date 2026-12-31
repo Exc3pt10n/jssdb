@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod access;
+mod allowed;
 mod assistant;
 mod backup;
 mod build;
@@ -34,6 +35,7 @@ mod web;
 mod yaml;
 
 pub use access::{Reach, Rights};
+pub use allowed::{Domain, Span};
 pub use assistant::Assistant;
 pub use build::{Change, compute, store};
 pub use check::check;

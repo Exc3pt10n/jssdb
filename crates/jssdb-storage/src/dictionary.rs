@@ -117,7 +117,7 @@ impl Column {
     }
 
     /// Everything but the values, which are the same in any representation.
-    fn shell(&self) -> Column {
+    pub(crate) fn shell(&self) -> Column {
         Column {
             data: ColumnData::Bool(vec![]),
             validity: self.validity.clone(),
