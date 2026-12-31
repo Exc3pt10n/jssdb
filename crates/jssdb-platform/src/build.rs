@@ -320,6 +320,9 @@ fn load_from_database(
     };
     // `check` has made sure that the field exists.
     let since = o.since.as_ref().and_then(|s| Some((s, t.fields.iter().position(|f| f.name == s.field)?)));
+    if let Some((_, at)) = since {
+        link.ordered(&o.sql.1, &t.fields[at].heading).map_err(|e| wrong(format!("{}: {e}", o.sql.0)))?;
+    }
     let rows_of = |t: &Stored| (0..t.rows()).map(|r| t.columns()[own..].iter().map(|c| c.get(r)).collect()).collect::<Vec<Vec<Value>>>();
     let old_bounds = |old: &Stored, at: usize| {
         let column = &old.columns()[at];

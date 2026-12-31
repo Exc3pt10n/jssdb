@@ -295,7 +295,7 @@ Large ones can come from a table instead, which is loaded like any other: `tabel
 
 A table can also keep how the tree changes: with `schluessel: [knoten, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one of the same node. An empty `eltern` moves the node to the top from then on. A report takes the tree of today (UTC) or of its `stichtag`, for all its columns; a planning takes the one of today. A `baum` in a file has one state.
 
-Nodes in a circle are an error in every report that uses the hierarchy.
+Nodes in a circle are an error in every report that uses the hierarchy, and so is a value that stands there twice, such as `1` and `01` for a number.
 
 - **In a report** the name of the hierarchy stands in `zeilen` in place of the `merkmal`: `zeilen: [sortiment]`. Each node gets a line with its sum, and its values follow below it. On the page nodes can be folded. Only one per report, and not in `spalten`.
 - **In a planning** `hierarchie: sortiment` adds the nodes to the form. The `merkmal` must be in `merkmale`, but not as the last one, which runs across. A sum entered on a node is spread over the values below it, like every other sum.
@@ -338,6 +338,7 @@ felder:
 - **Changed rows come again** if the column is the time of the change. A `bestand` with `ueberschreiben` then has the new value; with `addieren` both would count.
 - **Rows that were committed late** can have a smaller value than one that is loaded already. `ueberlappung` goes back a little in every run: minutes for a `zeitpunkt`, days for a `datum`, otherwise numbers. Choose it longer than transactions in the source take. Rows that are here already are not added twice.
 - **A new column or another query** reads the source anew. This is refused if the source does not go back as far as the table, because the older rows would be lost.
+- The column must be a number, a date or a time in the source too, not a text with numbers in it, because `'10'` comes before `'9'` there. Convert it in the query, for example `CAST(nr AS bigint) AS nr`.
 - An empty value in the column stops the run, and `falsche_zeilen: aussortieren` is not possible.
 
 **Reading does not disturb or change the source.** All tables of a run are read in one read-only transaction, so they fit together. Still, set up a user of its own for it that may only `SELECT` what is needed. A run stops with an error, and the old data stay, if the source does not answer, a table stays locked for a minute or a query takes longer than an hour.
