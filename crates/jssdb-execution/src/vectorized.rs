@@ -819,7 +819,8 @@ enum Source<'a> {
 
 enum Op<'a> {
     Filter(&'a Expr),
-    Project(&'a [(String, Expr)]),
+    /// `None` for outputs that nobody reads and that cannot fail.
+    Project(Vec<Option<&'a Expr>>),
     /// Shared, since several inputs of a union may probe the same table.
     Probe(Arc<JoinTable<'a>>),
 }
@@ -901,6 +902,20 @@ impl<'a> Pipeline<'a> {
             prune.extend(found.map(bind));
         }
         self.ops.push(Op::Filter(predicate));
+    }
+
+    /// `None` for outputs that nobody needs.
+    fn project(&mut self, exprs: &[Option<&'a Expr>]) {
+        // Picking columns of a table leaves it a table, which a join can use where it is.
+        if let Source::Table { cols, .. } = &mut self.source
+            && self.ops.is_empty()
+            && exprs.iter().flatten().all(|e| matches!(e, Expr::Column(_)))
+        {
+            let pick = |e: &Option<&Expr>| if let Some(Expr::Column(c)) = e { cols[*c] } else { None };
+            *cols = exprs.iter().map(pick).collect();
+            return;
+        }
+        self.ops.push(Op::Project(exprs.to_vec()));
     }
 
     fn batches(&self, batch: usize) -> usize {
@@ -985,11 +1000,11 @@ impl<'a> Pipeline<'a> {
                 self.apply(at + 1, b, o, cancel, sink)
             }
             Op::Project(exprs) => {
-                // Unread outputs are still evaluated: they may raise errors.
-                let one = |(_, e): &'a (String, Expr)| match e {
+                let one = |e: &Option<&'a Expr>| match e {
+                    None => Ok(Vector { data: Data::Unused, valid: None }),
                     // Moved as it is, narrow or not.
-                    Expr::Column(c) => Ok(b.cols[*c].clone()),
-                    e => ev.eval(e),
+                    Some(Expr::Column(c)) => Ok(b.cols[*c].clone()),
+                    Some(e) => ev.eval(e),
                 };
                 b.cols = exprs.iter().map(one).collect::<Result<_>>()?;
                 self.apply(at + 1, b, o, cancel, sink)
@@ -1173,9 +1188,12 @@ impl<'a> Exec<'a> {
             }
             Node::Project { exprs, input } => {
                 let mut below = vec![false; self.types(input)?.len()];
-                exprs.iter().for_each(|(_, e)| mark(e, &mut below));
+                // Unread outputs are still evaluated if they may raise errors.
+                let needed = |((_, e), used): (&'a (String, Expr), &bool)| (*used || !infallible(e)).then_some(e);
+                let exprs: Vec<_> = exprs.iter().zip(used).map(needed).collect();
+                exprs.iter().flatten().for_each(|e| mark(e, &mut below));
                 let mut all = self.pipelines(input, &below)?;
-                all.iter_mut().for_each(|p| p.ops.push(Op::Project(exprs)));
+                all.iter_mut().for_each(|p| p.project(&exprs));
                 Ok(all)
             }
             Node::Join { kind, on, condition, left, right } => {

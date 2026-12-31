@@ -270,3 +270,84 @@ fn campaign(part: u64) {
 #[test] fn random_plans_1() { campaign(1) }
 #[test] fn random_plans_2() { campaign(2) }
 #[test] fn random_plans_3() { campaign(3) }
+
+/// Trees of inner joins with picked columns and filters in between, in any order.
+#[test]
+fn join_orders_keep_the_rows() {
+    let cases = env("JSSDB_CASES", 6_000) / 4;
+    let (mut reordered, mut filled) = (0u64, 0u64);
+    for case in 0..cases {
+        let id = env("JSSDB_SEED", 1) << 40 | 7 << 32 | case;
+        let mut r = Rng(id);
+        let mut db = Database::default();
+        let mut stats = Statistics::new(64);
+        let names = ["a", "b", "c"];
+        for t in names {
+            // One type for the keys, so that all can be joined, with repeats and NULLs.
+            let ty = |i: usize| if i < 2 { DataType::Int64 } else { DataType::Float64 };
+            let fields: Vec<_> = (0..4).map(|i| Field::new(format!("{t}{i}"), ty(i), true)).collect();
+            let distinct = r.pick(&[3, 6, 20]);
+            let rows: Vec<Vec<Value>> = (0..r.below(25)).map(|_| (0..4).map(|i| match (r.below(distinct), i) {
+                _ if r.chance(8) => Value::Null,
+                (x, 0..=1) => Value::Int64(x as i64),
+                (0, _) => Value::Float64(r.pick(&[0.0, -0.0, f64::NAN])),
+                (x, _) => Value::Float64(x as f64),
+            }).collect()).collect();
+            db.insert(t, Table::from_rows(fields, &rows).unwrap());
+            stats.collect(t, db.table(t).unwrap());
+        }
+        let leaf = |r: &mut Rng, i: usize| {
+            let n = scan(r.pick(&names), &[0, 1, 2, 3]);
+            let n = if r.chance(20) { n.aggregate(vec![("0", col(0)), ("1", col(1)), ("2", col(2))], vec![agg("3", AggFunc::Max, Some(col(3)))]) } else { n };
+            n.project((0..4).map(|c| (format!("l{i}_{c}"), col(c))).collect::<Vec<_>>().iter().map(|(n, e)| (n.as_str(), e.clone())).collect())
+        };
+        let leaves = 3 + r.below(3);
+        let mut parts: Vec<Node> = (0..leaves).map(|i| leaf(&mut r, i)).collect();
+        while parts.len() > 1 {
+            let left = parts.swap_remove(r.below(parts.len()));
+            let right = parts.swap_remove(r.below(parts.len()));
+            let (a, b) = (schema_of(&left, &db), schema_of(&right, &db));
+            let pairs: Vec<_> = (0..a.fields.len()).flat_map(|x| (0..b.fields.len()).map(move |y| (x, y)))
+                .filter(|(x, y)| a.fields[*x].ty == b.fields[*y].ty).collect();
+            let on: Vec<_> = (0..1 + r.below(8) / 6).map(|_| r.pick(&pairs)).collect();
+            let mut n = left.join(right, &on);
+            let s = schema_of(&n, &db);
+            if r.chance(40) {
+                let other: Vec<_> = (0..s.fields.len()).filter(|c| s.fields[*c].ty == DataType::Int64).collect();
+                let (x, y) = (col(r.pick(&other)), col(r.pick(&other)));
+                n = n.filter(match r.below(4) {
+                    0 => or(cmp(CmpOp::Lt, x, y), is_null(col(r.below(s.fields.len())))),
+                    1 => cmp(CmpOp::Lt, arith(ArithOp::Add, x, int(1)), y),
+                    2 => cmp(CmpOp::Ne, x, int(1)),
+                    _ => cmp(CmpOp::Le, x, y),
+                });
+            }
+            if r.chance(40) {
+                // Some columns twice, some not at all, but always one of each type.
+                let mut order: Vec<_> = (0..s.fields.len()).map(|_| r.below(s.fields.len())).collect();
+                order.extend([0, s.fields.iter().position(|f| f.ty == DataType::Float64).unwrap_or(0)]);
+                if !order.iter().any(|c| s.fields[*c].ty == DataType::Int64) {
+                    order.push(s.fields.iter().position(|f| f.ty == DataType::Int64).unwrap());
+                }
+                let named: Vec<_> = order.iter().enumerate().map(|(i, c)| (format!("p{}_{case}_{i}", parts.len()), col(*c))).collect();
+                n = n.project(named.iter().map(|(n, e)| (n.as_str(), e.clone())).collect());
+            }
+            parts.push(n);
+        }
+        let n = parts.remove(0);
+        let v = validate(if r.chance(50) { n.aggregate(vec![], vec![agg("n", AggFunc::Count, None)]) } else { n }.into_plan(&db), &db).unwrap();
+        let limits = Limits { max_bytes: 60 << 20 };
+        let want = execute(&v, &db, Backend::Reference, limits);
+        if matches!(want, Err(Error::ResourceLimit(_))) { continue; }
+        for new in [rewrite_eagerly(&v, &db, &stats, id), rewrite(&v, &db, &stats)] {
+            let scans = |p: &str| p.split("(scan ").skip(1).map(|s| s[..3].to_string()).collect::<Vec<_>>();
+            reordered += u64::from(scans(&print(new.plan())) != scans(&print(v.plan())));
+            let options = VectorOptions::default().with_threads(2).with_batch(64);
+            let got = execute(&new, &db, Backend::Vectorized(options), Limits::default());
+            assert!(agree(&want, &got), "case {id}\n{}\nrewritten\n{}\nwant {want:?}\ngot {got:?}", print(v.plan()), print(new.plan()));
+        }
+        filled += u64::from(want.is_ok_and(|q| !q.rows.is_empty()));
+    }
+    println!("{cases} trees, {filled} with rows, {reordered} reordered");
+    assert!(filled * 3 > cases && reordered * 3 > cases);
+}

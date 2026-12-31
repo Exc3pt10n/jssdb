@@ -618,3 +618,27 @@ fn contended_join_builds_keep_every_row() {
         }
     }
 }
+
+/// A few keys far apart, looked up by many rows, get an array with mostly gaps.
+#[test]
+fn few_scattered_keys_match_reference() {
+    let mut r = Rng(3);
+    let mut db = Database::default();
+    for (name, n) in [("t", 90_000), ("u", 40)] {
+        let mut key = || if r.chance(5) { Value::Null } else { Value::Int64(r.below(9_000) as i64 * 1_000_000_007 % 9_001 - 4_000) };
+        let rows: Vec<_> = (0..n).map(|i| vec![key(), Value::Int64(i)]).collect();
+        let fields = vec![Field::new(format!("{name}k"), DataType::Int64, true), Field::new(format!("{name}v"), DataType::Int64, false)];
+        db.insert(name, Table::from_rows(fields, &rows).unwrap());
+    }
+    for kind in JoinKind::ALL.iter().copied() {
+        let p = scan("t", &[0, 1]).join_as(kind, scan("u", &[0, 1]), &[(0, 0)], None);
+        let last = if matches!(kind, JoinKind::Inner | JoinKind::Left) { 3 } else { 1 };
+        let p = p.aggregate(vec![], vec![agg("n", AggFunc::Count, Some(col(last))), agg("s", AggFunc::Sum, Some(col(last))), agg("v", AggFunc::Sum, Some(col(1)))]);
+        let v = validate(p.into_plan(&db), &db).unwrap();
+        let want = execute(&v, &db, Backend::Reference, Limits::default()).unwrap();
+        for threads in [1, 4] {
+            let got = execute(&v, &db, Backend::Vectorized(VectorOptions::default().with_threads(threads)), Limits::default()).unwrap();
+            assert!(want.same_as(&got), "{kind:?}, {threads} threads: {want:?} {got:?}");
+        }
+    }
+}

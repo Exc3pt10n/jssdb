@@ -32,21 +32,23 @@ turns into a new table. Tell the advisor with `applied`, and collect statistics 
   also with NULL. An OR that needs both inputs of a join stays above it, but if every branch says something about
   one input alone, those parts filter that input as well. A comparison of two join keys is dropped above the join.
 - Sorts whose order nothing can see are dropped.
-- The join input estimated to be smaller goes to the right, where the hash table is built, if
-  the other is at least 1.5 times larger. A projection restores the column order and is
-  absorbed by a projection or aggregate above.
-
+- Trees of 3 to 12 inner joins on equal keys are put into the order with the least estimated work (`reorder.rs`), if that
+  saves 10%. Projections that only pick columns and filters that cannot fail may lie in between. Keys that are equal
+  through a third table count as equal. All connected sets of tables are tried, unless there are more than 300.
+- The input of a join whose hash table takes less work goes to the right, where the table is built, if that saves a sixth. A
+  table that is used as it is costs less to build on than an equally large result that has to be copied first, and dense
+  integer keys less than others. A projection restores the column order and is absorbed by a projection or aggregate above.
 - A semi or anti join, which is what `EXISTS` and `IN (SELECT ...)` become, moves below the joins and groupings under it
   to the input that its columns come from.
 - One side of a join is restricted to the keys that the other side has, if it would otherwise be grouped, joined or
   put into a hash table as a whole. The keys come from a cheap part of the other side, which is computed a second
   time. In plans this is a semi join with a relation whose only column is called `reduced`.
 
-The last two (`reduce.rs`) are chosen by estimated work in rows: a move must save 2% of the join and all below it, a copy 20%,
+The two about semi joins (`reduce.rs`) are chosen by estimated work in rows: a move must save 2% of the join and all below it, a copy 20%,
 and both 50,000 rows. They are not tried if no table has 20,000 rows or one lacks statistics. `rewrite_eagerly` does
 all that is legal, so that the random tests reach them with small tables.
 
-Joins are not reordered beyond swapping two inputs, and filters stay above aggregates.
+Other joins than inner ones keep their order, and filters stay above aggregates.
 
 Errors are part of the result, so no rewrite may evaluate a fallible expression on more or on
 fewer rows. Only i64 arithmetic can fail in an expression. Hence:

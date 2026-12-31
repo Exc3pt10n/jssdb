@@ -476,6 +476,9 @@ impl<'a> Partial<'a> for Nothing {
     }
 }
 
+/// Entries of an index with more gaps than keys.
+const MAX_SPARSE: usize = 1 << 22;
+
 /// How many times larger the right side must be for a flipped join. Inserting a row costs
 /// a few times as much as looking one up, but the left side is then no longer streamed.
 const FLIP: usize = 3;
@@ -726,7 +729,10 @@ impl<'a> Exec<'a> {
             if pays && self.store_by_key(&mut table, count, min, range as usize)? {
                 return Ok(table);
             }
-            if range <= 4 * count as i128 + 1024 {
+            // An array is much faster to look into than a hash table, so many probes pay for
+            // one with many gaps, as long as it does not leave the caches.
+            let sparse = range <= (probe_rows / 8).min(MAX_SPARSE) as i128 && self.memory.has_plenty(4 * range as usize);
+            if sparse || range <= 4 * count as i128 + 1024 {
                 self.index_dense(&mut table, count, min, range as usize)?;
                 return Ok(table);
             }

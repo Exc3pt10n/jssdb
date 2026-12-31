@@ -182,6 +182,13 @@ impl<'s> Estimator<'s> {
         }
     }
 
+    /// Do the values of a key lie so close that an array can serve as its index?
+    pub fn dense(&self, rel: &Rel, c: usize) -> bool {
+        let c = &rel.cols[c];
+        let number = c.origin.is_some_and(|(s, i)| self.scans[s].stats.is_some_and(|t| matches!(t.columns[i].min, Some(Value::Int64(_)))));
+        number && c.hi - c.lo <= 4.0 * rel.rows
+    }
+
     fn walk(&mut self, node: &Node) -> Rel {
         let inputs = match node {
             Node::Scan { .. } => vec![],
