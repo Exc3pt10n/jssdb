@@ -434,6 +434,10 @@ impl<'a> Across<'a> {
         Ok(Across { of })
     }
 
+    pub fn position(&self, name: &str) -> Option<usize> {
+        self.of.lines.iter().position(|l| l.name == name)
+    }
+
     /// How a cell shows its number: as its column says, or else its line.
     pub fn looks(&self, row: Option<&Look>) -> Vec<Option<Look>> {
         self.of.lines.iter().map(|l| {

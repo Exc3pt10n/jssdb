@@ -993,7 +993,8 @@ fn report_reach(p: &mut Project, name: &str, person: &Person, db: &Database) -> 
 }
 
 /// `zeile` for each `Merkmal` in the rows, `spalte`, which may be empty, and after each `filter`
-/// either every `wert`, or `von` and `bis`, or `zeitraum` with `bis`, `vor` and `letzte`. After `sortiert`, which may be empty, `richtung` and `hoechstens`.
+/// either every `wert`, or `von` and `bis`, or `zeitraum` with `bis`, `vor` and `letzte`. After `sortiert`,
+/// which may be empty, `sortspalte` for a structure in the columns, `richtung` and `hoechstens`.
 fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
     let mut out = Choice::default();
     for (n, v) in sent {
@@ -1014,11 +1015,12 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
             ("von", Some(limit)) => *limit = Limit::Range(Some(v()), if let Limit::Range(_, to) = limit { to.take() } else { None }),
             ("bis", Some(limit)) => *limit = Limit::Range(if let Limit::Range(from, _) = limit { from.take() } else { None }, Some(v())),
             ("in", _) => out.unit = Some(v().0),
-            ("sortiert", _) => out.sort = Some(Some(Sort { by: v().0, descending: true, most: None, line: 0 }).filter(|s| !s.by.is_empty())),
-            ("richtung" | "hoechstens", _) => {
+            ("sortiert", _) => out.sort = Some(Some(Sort { by: v().0, across: None, descending: true, most: None, line: 0 }).filter(|s| !s.by.is_empty())),
+            ("sortspalte" | "richtung" | "hoechstens", _) => {
                 let Some(Some(sort)) = &mut out.sort else { return Err(wrong(format!("'{n}' braucht 'sortiert' davor"))) };
                 let failed = || wrong(format!("'{}' passt nicht zu '{n}'", v().0));
                 match n.as_str() {
+                    "sortspalte" => sort.across = Some(v().0),
                     "richtung" => sort.descending = match v().0.as_str() { "absteigend" => true, "aufsteigend" => false, _ => return Err(failed()) },
                     _ => sort.most = Some(v().0.parse().ok().filter(|m| (1..=Sort::MAX).contains(m)).ok_or_else(failed)?),
                 }
@@ -1196,6 +1198,22 @@ fn report_traits(p: &Project, name: &str, shown: &Report) -> String {
     }))
 }
 
+/// What the rows can be sorted by, each with the column of a structure, or nothing, and its label.
+fn orders(p: &Project, shown: &Report, r: &Pivot) -> Vec<String> {
+    let columns: Vec<_> = match shown.column.as_ref().and_then(|c| p.structures.get(&c.0)) {
+        Some(s) => s.lines.iter().map(|l| Some((&l.name, &l.label))).collect(),
+        None => vec![None],
+    };
+    let one = |f: &Field, column: Option<(&String, &String)>| {
+        let by = Sort { by: f.name.clone(), across: column.map(|c| c.0.clone()), descending: true, most: None, line: 0 };
+        sortable(p, &Report { sort: Some(by), ..shown.clone() }).ok()?;
+        let label = measure_label(p, &shown.view.0, &shown.computed, &f.name);
+        let label = column.map_or(label.clone(), |(_, of)| if r.measures.len() == 1 { of.clone() } else { format!("{of} {label}") });
+        Some(list([text(&f.name), text(column.map_or("", |c| c.0)), text(&label)]))
+    };
+    columns.into_iter().flat_map(|c| r.measures.iter().filter_map(move |f| one(f, c))).collect()
+}
+
 fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) -> String {
     let view = &shown.view.0;
     let line = |(i, (keys, cells)): (usize, &(Vec<Value>, Vec<Value>))| {
@@ -1219,13 +1237,9 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         r.structure,
         shown.chart.map_or("null".into(), |c| text(c.name())),
         list(axes(shown, &r.measures).iter().map(|a| a.map_or("null".into(), |a| a.to_string()))),
-        list(r.measures.iter().map(|f| {
-            let by = Sort { by: f.name.clone(), descending: true, most: None, line: 0 };
-            // Empty for what the rows cannot be sorted by.
-            text(sortable(p, &Report { sort: Some(by), ..shown.clone() }).map_or("", |()| &f.name))
-        })),
+        list(orders(p, shown, r)),
         shown.sort.as_ref().map_or("null".into(), |s| {
-            list([text(&s.by), text(if s.descending { "absteigend" } else { "aufsteigend" }), s.most.map_or("null".into(), |n| n.to_string())])
+            list([text(&s.by), text(if s.descending { "absteigend" } else { "aufsteigend" }), s.most.map_or("null".into(), |n| n.to_string()), text(s.across.as_deref().unwrap_or(""))])
         }),
         // The unit now, and all that the model names.
         p.reports.get(name).and_then(|r| r.convert.as_ref()).map_or("null".into(), |c| {

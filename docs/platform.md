@@ -431,7 +431,7 @@ sortierung: umsatz           # optional: the largest first, instead of the order
 sortierung: {nach: umsatz, richtung: aufsteigend, hoechstens: 10}
 ```
 
-- `sortierung` takes any figure in the report, also `umsatz plan` and those in `berechnet`, but no running sum, because that depends on the order itself. Values without a figure come last. With several `Merkmale` in the rows, each group stands where its own figure belongs, and its lines are sorted within it. With `spalten` the sum over all columns counts.
+- `sortierung` takes any figure in the report, also `umsatz plan` and those in `berechnet`, but no running sum, because that depends on the order itself. Values without a figure come last. With several `Merkmale` in the rows, each group stands where its own figure belongs, and its lines are sorted within it. With `spalten` the sum over all columns counts. With a structure there it means nothing, so say which column counts: `{nach: umsatz, spalte: vorjahr}`. That can be a computed one too, for example to see the largest changes first.
 - `hoechstens` keeps that many values of the first `Merkmal`. The others become one line `Übrige (12)`, so the sums still hold all of them, and formulas are computed for it as for a group. In an Excel file the first column is then text.
 - Readers can choose the order and the number, too. A hierarchy in the rows keeps its own order.
 - Readers choose only from `zeilen`, `spalten` and `aufriss`. Everything else in the view stays closed to them, because a report by month may be meant to say nothing about single customers.

@@ -340,7 +340,7 @@ function choiceOf(chosen) {
       else filters.set(v, (last = []));
     } else if (LIMITS.includes(n)) last?.push([n, v]);
   }
-  const order = [...chosen].filter(([n]) => ["sortiert", "richtung", "hoechstens", "in"].includes(n));
+  const order = [...chosen].filter(([n]) => ["sortiert", "sortspalte", "richtung", "hoechstens", "in"].includes(n));
   return { kind: chosen.get("diagramm"), day: chosen.get("stichtag"), order, layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
 }
 
@@ -465,19 +465,20 @@ function reportActions(name, chosen, r) {
     box.append(line);
   }
   const unit = order.filter(([n]) => n === "in");
-  const names = r.namen.flatMap((n, i) => (n ? [[n, r.kennzahlen[i]]] : []));
-  if (names.length) {
-    const [by = "", way = "absteigend", most = null] = r.sortierung ?? [];
+  if (r.namen.length) {
+    const [by, way = "absteigend", most = null, column] = r.sortierung ?? [];
+    const now = r.namen.findIndex(([n, c]) => n === by && c === column);
     const select = (label, choices, now) => el("select", { ariaLabel: label }, ...choices.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
-    const field = select("Sortieren nach", [["", "wie die Merkmale"], ...names], by);
+    const field = select("Sortieren nach", [["", "wie die Merkmale"], ...r.namen.map(([, , shown], i) => [i, shown])], now < 0 ? "" : now);
     const direction = select("Richtung", [["absteigend", "größte zuerst"], ["aufsteigend", "kleinste zuerst"]], way);
     const limit = el("input", { type: "number", min: 1, max: 1000, placeholder: "alle", ariaLabel: `Wie viele Werte von ${r.zeilen[0]}`, value: most ?? "" });
     const sort = () => {
       if (!limit.reportValidity()) return;
-      go(layout, kind, [...unit, ...(field.value ? [["sortiert", field.value], ["richtung", direction.value], ...(limit.value ? [["hoechstens", limit.value]] : [])] : [["sortiert", ""]])]);
+      const [by, column] = r.namen[field.value] ?? [];
+      go(layout, kind, [...unit, ...(by ? [["sortiert", by], ...(column ? [["sortspalte", column]] : []), ["richtung", direction.value], ...(limit.value ? [["hoechstens", limit.value]] : [])] : [["sortiert", ""]])]);
     };
     for (const input of [field, direction, limit]) input.addEventListener("change", sort);
-    direction.disabled = limit.disabled = !by;
+    direction.disabled = limit.disabled = now < 0;
     box.append(el("div", { className: "merkmal" }, el("strong", { textContent: "Sortieren" }), field, el("div", {}, direction, el("label", {}, " nur die ersten ", limit))));
   }
   if (chosen.size) {

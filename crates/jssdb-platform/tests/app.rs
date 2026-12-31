@@ -2097,7 +2097,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     assert!(filtered.ends_with(r#""filter":["monat: von 2"],"summen":[["menge","1.000"]]}"#), "{filtered}");
     assert_eq!(ask("GET", "/api/gesamt?name=summe&filter=produkt&wert=A", &c, "").0, "400");
     let ranked = ask("GET", "/api/bericht?name=summe&sortiert=menge&richtung=absteigend&hoechstens=1", &c, "").1;
-    assert!(ranked.contains(r#""sortierung":["menge","absteigend",1]"#), "{ranked}");
+    assert!(ranked.contains(r#""sortierung":["menge","absteigend",1,""]"#), "{ranked}");
     for wrong in ["richtung=absteigend", "sortiert=menge&richtung=quer", "sortiert=menge&hoechstens=0", "sortiert=produkt"] {
         assert_eq!(ask("GET", &format!("/api/bericht?name=summe&{wrong}"), &c, "").0, "400", "{wrong}");
     }
@@ -3299,7 +3299,7 @@ fn reports_are_sorted_and_cut_to_the_largest() {
     let f = with_roles();
     f.change("p/berichte/summe.yaml", "zeilen: [monat]", "zeilen: [produkt]\naufriss: [region, monat, gruppe]\nberechnet: {halb: {formel: 100 / menge}, lauf: {kumuliert: menge}}");
     f.ok(&["ausfuehren", "@p"]);
-    let sort = |by: &str, descending, most| Some(Some(jssdb_platform::Sort { by: by.into(), descending, most, line: 0 }));
+    let sort = |by: &str, descending, most| Some(Some(jssdb_platform::Sort { by: by.into(), across: None, descending, most, line: 0 }));
     let show = |rows: &[&str], column: Option<&str>, sort| {
         let rows = Some(rows.iter().map(|r| r.to_string()).collect());
         chosen_report(&f, &Choice { rows, column: Some(column.map(String::from)), sort, ..Choice::default() }, &Reach::All)
@@ -4227,6 +4227,7 @@ fn structures_are_checked() {
         ("berechnet: {a: {kumuliert: betrag}}", "läuft über das letzte Merkmal"),
         ("spalten: monat\nberechnet: {a: 2 * betrag, b: {kumuliert: a}}", "nur eine Kennzahl der Sicht"),
         ("sortierung: betrag", "lässt sich ein Bericht nicht sortieren"),
+        ("spalten: monat\nsortierung: {nach: betrag, spalte: x}", "gehört zu einer Struktur in den Spalten"),
     ] {
         wrong("berichte/r.yaml", format!("{report}{more}\n"), message);
     }
@@ -4297,13 +4298,25 @@ West 99 7 14,00 7 14,00
 West Summe 30 60,00 7 14,00 -23 -46,00 -77 % -154,00
 Summe 30 60,00 7 14,00 -23 -46,00 -77 % -154,00
 ");
+    // By a column, also one that is computed. Groups stand where their own figure belongs.
+    let order = |more: &str| report(more).lines().skip(1).map(|l| l.split(' ').take(2).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+    let rows = "zeilen: [region, konto]\n";
+    assert_eq!(order(&format!("{rows}sortierung: {{nach: betrag, spalte: mehr}}")), ["West 40", "West 99", "West 51", "Nord 50", "Nord 41", "Nord 40", "Nord 10"]);
+    assert_eq!(order(&format!("{rows}sortierung: {{nach: betrag, spalte: prozent, richtung: aufsteigend}}")), ["Nord 10", "Nord 41", "Nord 50", "Nord 40", "West 40", "West 51", "West 99"]);
+    assert_eq!(order(&format!("{rows}berechnet: {{doppelt: 2 * betrag}}\nsortierung: {{nach: doppelt, spalte: jan}}")), ["Nord 10", "Nord 50", "Nord 41", "Nord 40", "West 51", "West 40", "West 99"]);
+    assert_eq!(report("zeilen: [konto]\nsortierung: {nach: betrag, spalte: jan, hoechstens: 2}"), "\
+konto Januar Februar Gutschrift Mehr Veränderung
+10 999 -999 -100 %
+51 80 -80 -100 %
+Übrige (4) -140 -233 300 -93 66 %
+");
     // What does not add up is computed for each column from its rows, as if there was a report for it.
     f.change("p/tabellen/b.yaml", "{betrag: ganzzahl}", "{betrag: {typ: ganzzahl, zusammenfassen: maximum}}");
     fs::remove_file(f.0.join("p/planungen/plan.yaml")).unwrap();
     f.ok(&["ausfuehren", "@p"]);
     f.write("p/strukturen/zeit.yaml", "struktur: zeit\nzeilen:\n  alle: {auswahl: {monat: [1, 2]}}\n  jan: {auswahl: {monat: 1}}\n");
     assert_eq!(report("zeilen: [region]\nzwischensummen: ja"), "region alle jan\nNord 999 999\nWest 80 80\nSumme 999 999\n");
-    for (more, message) in [("sortierung: betrag", "nicht sortieren"), ("berechnet: {a: {kumuliert: betrag}}", "")] {
+    for (more, message) in [("sortierung: betrag", "eine 'spalte', nämlich eine von: alle, jan"), ("sortierung: {nach: betrag, spalte: x}", "keine Spalte 'x'"), ("berechnet: {a: {kumuliert: betrag}}", "")] {
         f.write("p/berichte/r.yaml", format!("bericht: r\nsicht: s\nkennzahlen: [betrag]\nzeilen: [region]\nspalten: zeit\n{more}\n"));
         assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains(message));
     }

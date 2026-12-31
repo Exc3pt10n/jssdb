@@ -47,7 +47,9 @@ pub fn filters_text(p: &Project, r: &Report) -> Vec<String> {
     };
     let cut = r.sort.as_ref().and_then(|s| s.most.map(|most| {
         let order = if s.descending { "größte" } else { "kleinste" };
-        format!("{}: höchstens {most}, {order} zuerst nach {}", trait_label(p, &r.rows[0].0), measure_label(p, &r.view.0, &r.computed, &s.by))
+        let column = s.across.as_ref().and_then(|a| p.structures.get(&r.column.as_ref()?.0)?.lines.iter().find(|l| l.name == *a));
+        let column = column.map_or(String::new(), |l| format!(" in {}", l.label));
+        format!("{}: höchstens {most}, {order} zuerst nach {}{column}", trait_label(p, &r.rows[0].0), measure_label(p, &r.view.0, &r.computed, &s.by))
     }));
     let converted = r.convert.as_ref().map(|c| {
         let at = c.at.as_ref().map_or(String::new(), |a| format!(", Kurs nach {}", trait_label(p, &a.0)));

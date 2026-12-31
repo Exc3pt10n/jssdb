@@ -134,7 +134,12 @@ pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String
         // Whoever puts a hierarchy into the rows wants its order.
         r.sort = None;
     }
-    if r.column.as_ref().is_some_and(|c| p.structures.contains_key(&c.0)) {
+    // Nor does the order by a column stay when other ones take its place.
+    let columns = r.column.as_ref().and_then(|c| p.structures.get(&c.0));
+    if r.sort.as_ref().is_some_and(|s| match (columns, &s.across) {
+        (Some(all), Some(a)) => all.lines.iter().all(|l| l.name != *a),
+        (columns, across) => columns.is_some() || across.is_some(),
+    }) {
         r.sort = None;
     }
     sortable(p, &r)?;
@@ -300,8 +305,17 @@ impl Report {
 /// Whether the rows of a report can have the order that it asks for.
 pub fn sortable(p: &Project, r: &Report) -> Result<(), String> {
     let Some(sort) = &r.sort else { return Ok(()) };
-    if r.column.as_ref().is_some_and(|c| p.structures.contains_key(&c.0)) {
-        return Err("mit einer Struktur in den Spalten lässt sich ein Bericht nicht sortieren, weil ihre Summe nichts bedeutet".into());
+    match (r.column.as_ref().and_then(|c| p.structures.get_key_value(&c.0)), &sort.across) {
+        (Some((name, s)), across) if across.as_ref().is_none_or(|a| s.lines.iter().all(|l| l.name != *a)) => {
+            let all = s.lines.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(", ");
+            return Err(match across {
+                // Its lines are no parts of a whole, so a sum over them means nothing.
+                None => format!("mit der Struktur '{name}' in den Spalten braucht 'sortierung' eine 'spalte', nämlich eine von: {all}"),
+                Some(a) => format!("die Struktur '{name}' hat keine Spalte '{a}', nur: {all}"),
+            });
+        }
+        (None, Some(_)) => return Err("'spalte' in 'sortierung' gehört zu einer Struktur in den Spalten".into()),
+        _ => {}
     }
     if r.rows.iter().any(|(t, _)| p.arranges(t)) {
         return Err("mit einer Hierarchie oder Struktur in den Zeilen lässt sich ein Bericht nicht sortieren".into());
@@ -337,19 +351,27 @@ pub fn sortable(p: &Project, r: &Report) -> Result<(), String> {
 
 /// Lines in the order of a `Kennzahl`. Each value of an outer `Merkmal` stands where its sum
 /// belongs. What `most` leaves out becomes one line whose first key is a text, the last one.
-fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>, totals: &Totals) -> Result<(Vec<Line>, bool), String> {
+fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>, columns: Option<(&Across, &[Value])>, totals: &Totals) -> Result<(Vec<Line>, bool), String> {
     let (rows, count) = (r.rows.len(), fields.len());
     // The figures of each group. Computed ones do not add up, so they are computed for the group.
     // Several days are no sum, so the last one decides about the order.
     let from = |cells: &[Value]| if r.course.is_some() { cells.len() - count } else { 0 };
-    let once = lines.iter().map(|(k, cells)| Ok((k.clone(), totals.sum(cells[from(cells)..].chunks(count))?))).collect::<Result<_, String>>()?;
+    // The columns of a structure stay, since formulas compare them.
+    let once = if columns.is_some() { lines.clone() } else { lines.iter().map(|(k, cells)| Ok((k.clone(), totals.sum(cells[from(cells)..].chunks(count))?))).collect::<Result<_, String>>()? };
     let mut groups = Arranged { rows, totals, subtotals: true, tree: None, lines: Vec::new(), places: Vec::new(), starts: Vec::new(), blocks: 0 };
     groups.add(once, 0, Place::default())?;
     let mut fields = fields.to_vec();
-    let units = totals.finish(&mut groups.lines, None, &mut fields)?;
-    let mut layout = formula::Layout { across: false, rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields, filled: None, looks: &[], units: &units, formulas: Vec::new() };
+    let mut units = totals.finish(&mut groups.lines, columns.map(|c| c.1), &mut fields)?;
+    let mut looks = Vec::new();
+    if let Some((c, _)) = columns {
+        looks.resize(groups.lines.len(), c.looks(None));
+        c.turn(&mut groups.lines)?;
+        c.compute(&mut groups.lines, &fields, &mut units, &looks)?;
+    }
+    let mut layout = formula::Layout { across: columns.is_some(), rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields, filled: None, looks: &looks, units: &units, formulas: Vec::new() };
     r.computed.iter().try_for_each(|c| layout.add(c))?;
     let at = fields.iter().position(|f| f.name == sort.by).ok_or_else(|| format!("'{}' fehlt", sort.by))?;
+    let at = at + columns.zip(sort.across.as_ref()).and_then(|((c, _), name)| c.position(name)).unwrap_or(0) * fields.len();
     // One map for each length, because keys compare only what both have.
     let mut figures = vec![BTreeMap::new(); rows + 1];
     for (k, mut cells) in groups.lines {
@@ -548,7 +570,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     if let Some(sort) = &r.sort {
         sortable(p, r)?;
         let rest;
-        (lines, rest) = sorted(r, sort, &fields[all..], lines, &totals)?;
+        (lines, rest) = sorted(r, sort, &fields[all..], lines, columns.as_ref().map(|c| (c, &across[..])), &totals)?;
         if rest {
             // Its name is no value of the `Merkmal`, so all of them are texts from here on.
             let count = lines.len() - 1;

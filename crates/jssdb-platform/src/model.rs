@@ -460,6 +460,8 @@ pub struct Overview {
 pub struct Sort {
     /// As in the heading of a column, so also `menge plan`.
     pub by: String,
+    /// The one that counts of a structure in the columns.
+    pub across: Option<String>,
     pub descending: bool,
     /// How many values of the first `Merkmal` are shown. The others become one row.
     pub most: Option<usize>,
@@ -1111,8 +1113,9 @@ impl Reader<'_> {
             value => vec![("nach".to_string(), Node { line, value })],
         };
         let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-        inner.only(&["nach", "richtung", "hoechstens"]);
+        inner.only(&["nach", "spalte", "richtung", "hoechstens"]);
         let by = inner.required("nach");
+        let across = inner.text("spalte").map(|t| t.0);
         let descending = inner.one_of("richtung", &[("absteigend", true), ("aufsteigend", false)]).unwrap_or(true);
         let most = inner.text("hoechstens").and_then(|(text, line)| {
             let most = text.parse().ok().filter(|n| (1..=Sort::MAX).contains(n));
@@ -1121,7 +1124,7 @@ impl Reader<'_> {
             }
             most
         });
-        by.map(|(by, line)| Sort { by, descending, most, line })
+        by.map(|(by, line)| Sort { by, across, descending, most, line })
     }
 
     /// `gilt: {von: gueltig_ab, bis: gueltig_bis}`.
