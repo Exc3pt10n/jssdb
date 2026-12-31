@@ -210,6 +210,8 @@ felder:
 
 **The password** is stored as it is, because the database asks for it. On Linux only the owner can read the file; on Windows the rights of the folder decide. Backups leave the file out, so set up the sources again after `wiederherstellen` and before the first run on a server. `--loeschen` forgets a source.
 
+**Time.** 1 million rows with four columns take about 5 seconds until all tables are stored, 2 seconds if nothing has changed, and 0.4 seconds with `neu_ab` and 1,000 new rows (one run each, PostgreSQL 16 on the same 4-core cloud machine, 2026-12-31). The first run needed 0.6 GB of memory.
+
 Times with a time zone arrive in UTC. Types that do not exist here, such as `uuid` or `json`, arrive as `text`.
 
 ## What a run does

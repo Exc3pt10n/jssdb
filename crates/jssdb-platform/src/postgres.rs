@@ -50,6 +50,10 @@ fn config(address: &str) -> Result<(Config, bool), String> {
         return Err("das Passwort gehört nicht in die Adresse, sonst steht es im Verlauf der Befehle. Der Befehl fragt danach".into());
     }
     let [Host::Tcp(host)] = config.get_hosts() else { return Err(wrong("Es fehlt genau ein Server")) };
+    // A folder with a socket, which only some systems take for one.
+    if host.contains('/') {
+        return Err(wrong("Es fehlt genau ein Server"));
+    }
     if !config.get_hostaddrs().is_empty() {
         return Err(wrong("'hostaddr' geht hier nicht"));
     }
