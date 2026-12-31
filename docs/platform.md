@@ -603,6 +603,18 @@ A new column can be added to `rohdaten` later; old deliveries have no value ther
 
 **The log.** The table `plattform_laeufe` gets a row for every run: `beginn` and `ende` (UTC), `anlass` (`Befehl`, `Seite`, `Zeitplan` or `Neue Zeilen`), `nutzer`, `ergebnis` (`in Ordnung`, `mit Hinweisen` or `Fehler`) and `meldung`. The row of a successful run is stored together with its data. A run that was killed leaves no row.
 
+The table `plattform_schritte` says what each run did to each table: `lauf` (the `beginn` of the run), `tabelle`, `quelle` (file or database), `beginn`, `dauer_ms`, the rows `gelesen`, `neu`, `geaendert`, `entfernt` and `aussortiert`, the `zeilen` afterwards, `ergebnis` and `meldung`. Tables without news get no row. If a run fails, only the table where it failed has one, because nothing else was stored. A table that is read or computed as a whole counts all its rows as `neu` and those before as `entfernt`.
+
+```
+jssdb app laeufe verkauf               the last 20 runs, and how fresh each table is
+jssdb app laeufe verkauf absatz_roh    the same for one table, with the rows that are set aside
+jssdb app ausfuehren verkauf --tabelle absatz_roh    load this one anew, and compute what follows from it
+```
+
+How fresh a table is: when it last changed, how far the column in `neu_ab` reaches, how many rows are set aside, and since when loading it fails. While `starten` runs, it has the database, so the command line cannot read it.
+
+About 10,000 runs and 20,000 rows of `plattform_schritte` are kept. Then the oldest go, except the last whole run and the last good step of each table. `jssdb app protokoll` shows only the runs that are left, too.
+
 ### Schedule
 
 `zeitplan.yaml` in the project folder says when runs start by themselves:
