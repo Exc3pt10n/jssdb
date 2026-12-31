@@ -150,6 +150,9 @@ fn definition(t: &Table, schema: &[Field]) -> String {
     if t.turn.is_some() || t.fields.iter().any(|f| f.from_name) {
         text += &format!(" {:?}", (&t.turn, t.fields.iter().map(|f| f.from_name).collect::<Vec<_>>()));
     }
+    if t.whole {
+        text += " whole";
+    }
     checksum(text.as_bytes())
 }
 
@@ -413,9 +416,59 @@ fn deliver(root: &Path, t: &Table, file: Found) -> Result<Delivered, String> {
     Ok(Delivered { file, bytes, sums: [sum, content] })
 }
 
+/// A file that has everything takes the place of all that came before. Of several the last one counts.
+fn replace_delivery(
+    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, warnings: &mut Vec<String>,
+) -> Result<Change, String> {
+    let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
+    let new_definition = definition(t, &fields);
+    let basis = bases.get(name).cloned();
+    let known = old.map(deliveries).unwrap_or_default();
+    let same = old.is_some_and(|t| t.schema().fields == fields && basis.as_ref().is_some_and(|b| b.definition == new_definition && b.rows == t.rows() as i64));
+    let (version, last) = basis.map_or((1, 0), |b| (b.version, b.delivery));
+    let number = known.iter().map(|d| d.1).fold(last, i64::max) + 1;
+    let before = old.map(Stored::rows);
+    let mut done = |note: String, version: i64, delivery: i64, after: usize, what: What| {
+        bases.insert(name.into(), Basis { definition: new_definition.clone(), version, delivery, reads: String::new(), rows: after as i64 });
+        Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), what })
+    };
+    let Some(file) = source::find(&p.root, &t.file)?.pop() else {
+        return match old {
+            Some(old) if same => done("keine Datei da, die letzte Lieferung bleibt".into(), version, last, old.rows(), What::Nothing),
+            Some(_) => Err(format!("{}: die Beschreibung hat sich geändert, deshalb wird die Datei noch einmal gebraucht, aber es gibt sie nicht", t.file)),
+            None => Err(format!("{}: die Datei gibt es nicht", t.file)),
+        };
+    };
+    let d = deliver(&p.root, t, file)?;
+    let from = &d.file.name;
+    if let (Some(old), true) = (old, same && known.last().is_some_and(|k| k.2 == d.sums[0])) {
+        return done("die Datei ist unverändert".into(), version, last, old.rows(), What::Nothing);
+    }
+    let lines = source::lines(from, &d.bytes, &t.part, &t.format);
+    let (rows, bad) = lines.and_then(|(l, format)| csv::read(l, &format, t, &d.file.star)).map_err(|e| format!("{from}: {e}"))?;
+    if rows.is_empty() {
+        let why = bad.first().map_or(String::new(), |b| format!(". {b}"));
+        return Err(format!("{from}: die Datei hat keine brauchbaren Zeilen und würde alles in {name} löschen{why}"));
+    }
+    // What was set aside before is gone with the rows around it.
+    errors.retain(|(table, _), _| table != name);
+    set_aside((name, t), from, number, bad, rows.len(), errors, warnings)?;
+    let own = [Value::Int64(number), Value::Utf8(d.sums[0].clone())];
+    let rows: Vec<Vec<Value>> = rows.into_iter().map(|r| own.iter().cloned().chain(r).collect()).collect();
+    let table = Stored::from_rows(fields, &rows).map_err(storage)?;
+    let note = match before {
+        None => "erste Lieferung".into(),
+        Some(_) => format!("Lieferung {number} ersetzt die vorherige: {from}"),
+    };
+    done(note, version + 1, number, table.rows(), What::All(table))
+}
+
 fn load_delivery(
     p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, warnings: &mut Vec<String>,
 ) -> Result<Change, String> {
+    if t.whole {
+        return replace_delivery(p, name, t, old, bases, errors, warnings);
+    }
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let many = t.file.contains('*');
     let files = source::find(&p.root, &t.file)?;

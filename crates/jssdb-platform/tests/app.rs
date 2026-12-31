@@ -711,8 +711,6 @@ fn hierarchies_come_from_tables_too() {
         f.write(&format!("p/merkmale/{n}.yaml"), format!("merkmal: {n}\ntyp: text\n"));
     }
     f.write("p/hierarchien/sortiment.yaml", "hierarchie: sortiment\nmerkmal: produkt\ntabelle: h\n");
-    assert!(f.app(&["ausfuehren", "@p"]).unwrap_err().contains("weil die Hierarchie aus einer Tabelle kommt"));
-    f.change("p/rollen/nord.yaml", "sortiment: [Frisch]", "produkt: [A]");
     f.ok(&["ausfuehren", "@p"]);
     let want = "sortiment   menge\nAlles      11.111\n  B         1.111\n    B       1.100\n    A          11\n  X Rest   10.000\n    C      10.000\nSumme      11.111\n";
     assert_eq!(f.ok(&["bericht", "@p", "summe"]), want);

@@ -2,6 +2,7 @@ tabelle: hrp1000_roh
 art: rohdaten
 datei: daten/HRP1000.csv
 trennzeichen: ";"
+lieferung: vollstaendig      # jeder Auszug enthält alles und ersetzt den vorigen
 felder:
   planvariante: {typ: text, spalte: PLVAR}
   objekt_typ: {typ: text, spalte: OTYPE}

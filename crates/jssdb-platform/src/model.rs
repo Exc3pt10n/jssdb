@@ -169,6 +169,8 @@ pub struct Table {
     pub key: Vec<(String, usize)>,
     /// More `Merkmale` that depend on the key.
     pub attributes: Vec<(String, usize)>,
+    /// `Rohdaten` from files: every delivery has everything, so the last one replaces those before it.
+    pub whole: bool,
     /// `Rohdaten`: rows with wrong values are set aside instead of stopping the run.
     pub sort_out: bool,
     /// What must hold for each row.
@@ -1418,6 +1420,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         fields: Vec::new(),
         key: Vec::new(),
         attributes: Vec::new(),
+        whole: false,
         sort_out: false,
         rules: Vec::new(),
         sql: Default::default(),
@@ -1428,7 +1431,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         if from_database {
             r.only(&["tabelle", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen"]);
         } else {
-            r.only(&["tabelle", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen"]);
+            r.only(&["tabelle", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung"]);
         }
         if let Some((s, line)) = r.text("trennzeichen") {
             match s.chars().collect::<Vec<_>>()[..] {
@@ -1442,6 +1445,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         let dates = crate::csv::DateFormat::ALL.map(|d| (d.name(), d));
         t.format.date = r.one_of("datumsformat", &dates).unwrap_or(t.format.date);
         t.format.latin = r.one_of("zeichensatz", &[("utf-8", false), ("windows-1252", true)]).unwrap_or(false);
+        t.whole = r.one_of("lieferung", &[("ergaenzend", false), ("vollstaendig", true)]).unwrap_or(false);
         t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)]).unwrap_or(false);
         let known: &[&str] = if from_database { &["typ", "spalte"] } else { &["typ", "spalte", "aus_dateiname"] };
         t.fields = r.fields("felder", known);
