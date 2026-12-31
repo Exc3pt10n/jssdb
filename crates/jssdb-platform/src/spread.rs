@@ -111,10 +111,12 @@ impl Grid {
         let rows_of = |i: usize| cells.iter().filter(|c| c.1[i] != 0).map(|(k, _)| row(k)).collect::<BTreeSet<_>>();
         let has: Vec<_> = (0..4).map(columns_of).collect();
         let any_before = !has[2].is_empty() || !has[3].is_empty();
+        let everywhere = |i: usize, c: &Value| sums[i].iter().any(|(k, v)| *v != 0 && k.0.last() == Some(c));
         let lacks = |i: usize| {
-            // A month without values lacks nothing if it had none in the year before either.
-            let months: Vec<String> = columns.iter().map(|c| Key(vec![c.clone()]))
-                .filter(|c| !has[i].contains(c) && (!any_before || has[2].contains(c) || has[3].contains(c))).map(|c| c.0[0].to_string()).collect();
+            // A month without values lacks nothing if it had none in the year before either, although others had.
+            let usual = |c: &Key, past: &Value| any_before && !has[2].contains(c) && !has[3].contains(c) && (everywhere(0, past) || everywhere(1, past));
+            let months: Vec<String> = columns.iter().map(|c| Key(vec![c.clone()])).zip(&past)
+                .filter(|(c, past)| !has[i].contains(c) && !usual(c, past)).map(|(c, _)| c.0[0].to_string()).collect();
             if !months.is_empty() {
                 return Some(format!("{} {}", if months.len() == 1 { "fehlt" } else { "fehlen" }, listed(&months)));
             }
@@ -124,7 +126,6 @@ impl Grid {
             (!rows.is_empty()).then(|| format!("{} {}, mit Werten im Vorjahr", if rows.len() == 1 { "fehlt" } else { "fehlen" }, listed(&rows)))
         };
         // In the year before it is enough that others had values in that month: then it was loaded or planned.
-        let everywhere = |i: usize, c: &Value| sums[i].iter().any(|(k, v)| *v != 0 && k.0.last() == Some(c));
         let covers = |mine: usize, i: usize| !has[mine].is_empty() && past.iter().all(|c| everywhere(i, c));
         let lacks = [lacks(0), lacks(1)];
         let whole = [lacks[0].is_none(), lacks[1].is_none(), covers(2, 1), covers(3, 0)];
@@ -139,7 +140,7 @@ impl Grid {
     }
 
     /// What to go by without asking. `Ok(None)` leaves it to what the other rows and columns say.
-    /// `says` tells whether something can be split in these proportions.
+    /// `says` tells whether a sum can be split in these proportions.
     pub fn choose(&self, says: impl Fn(&[i64]) -> bool) -> Result<Option<Basis>, Question> {
         let offered: Vec<Basis> = Basis::ALL.into_iter().filter(|b| says(&self.weights(*b))).collect();
         let whole = |b: &&Basis| Basis::ALL.iter().position(|a| a == *b).is_some_and(|i| self.whole.get(i) == Some(&true));
@@ -151,7 +152,7 @@ impl Grid {
             _ => return Ok(proposed),
         };
         match gap {
-            (what, Some(lacks)) => Err(Question { why: format!("{what}: Es {lacks}."), proposed: proposed.unwrap_or(Basis::Equal), offered }),
+            (what, Some(lacks)) => Err(Question { why: format!("{what}: Es {lacks}."), proposed: proposed.or(offered.last().copied()).unwrap_or(Basis::Equal), offered }),
             _ => Ok(proposed),
         }
     }
