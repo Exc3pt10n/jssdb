@@ -331,6 +331,14 @@ impl Checker<'_> {
                 _ if matches!(m, Meaning::Decimal(s) if *s > MAX_SCALE) => return bad("too many decimal places"),
                 (_, n) => (DataType::Utf8, n),
             },
+            Expr::FromText(r, a) => match sub(a)? {
+                _ if r.ty == DataType::Utf8 || (r.ty != DataType::Int64 && r.meaning != Meaning::Plain) => {
+                    return bad("a text is read as a bool, i64 or f64");
+                }
+                _ if matches!(r.meaning, Meaning::Decimal(s) if s > MAX_SCALE) => return bad("too many decimal places"),
+                (DataType::Utf8, n) => (r.ty, n || !r.strict),
+                (t, _) => return bad(format!("reading a text needs utf8, found {t}")),
+            },
             Expr::Text(f, a) => match sub(a)? {
                 (DataType::Utf8, n) => (f.output(), n),
                 (t, _) => return bad(format!("a text function needs utf8, found {t}")),

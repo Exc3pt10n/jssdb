@@ -203,7 +203,7 @@ SELECT produkt, produktname, produktgruppe FROM produkte_roh
 
 `COALESCE(x, 0)` ersetzt leere Werte, `a || '-' || b` verbindet Texte, Zahlen und Daten zu einem Text.
 
-Text wird auch mit `CAST` nicht zur Zahl oder zum Datum. Gib der Spalte in den Rohdaten den richtigen Typ. Monate wie `01.2027` sind dort `typ: datum` mit `datumsformat: MM.JJJJ`, `EXTRACT` wie oben macht daraus 202701.
+Gib Zahlen und Daten schon in den Rohdaten den richtigen Typ. Geht das nicht, macht `CAST(x AS BIGINT)`, `DECIMAL(18, 2)` oder `DATE` sie aus Text, `TRY_CAST` lässt Unlesbares leer. Monate wie `01.2027` sind dort `typ: datum` mit `datumsformat: MM.JJJJ`, `EXTRACT` wie oben macht daraus 202701.
 
 **Sicht:** stellt Tabellen für Berichte und Planungen untereinander und speichert nichts.
 

@@ -476,6 +476,9 @@ impl<'a> Partial<'a> for Nothing {
     }
 }
 
+/// Entries of an index with more gaps than keys.
+const MAX_SPARSE: usize = 1 << 22;
+
 /// How many times larger the right side must be for a flipped join. Inserting a row costs
 /// a few times as much as looking one up, but the left side is then no longer streamed.
 const FLIP: usize = 3;
@@ -573,19 +576,26 @@ impl<'a> Exec<'a> {
     }
 
     /// The build side as whole columns with their memory, and its number of rows.
-    fn build_side(&self, all: Vec<Pipeline<'a>>, types: &[Option<DataType>]) -> Result<(Vec<Vector<'a>>, Held<'a>, usize)> {
+    fn build_side(&self, all: Vec<Pipeline<'a>>, types: &[Option<DataType>], probe_rows: usize) -> Result<(Vec<Vector<'a>>, Held<'a>, usize)> {
         if let [Pipeline { source: Source::Table { cols, rows, .. }, ops, .. }] = &all[..]
             && ops.is_empty()
         {
             // A whole table is used where it is.
+            let listed = 2 * rows <= probe_rows;
             let unused = || Vector { data: Data::Unused, valid: None };
             let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| {
                 let v = read_column(c, 0, *rows);
-                if v.is_narrow() { v.settle(*rows, None, self.opts.simd) } else { v }
+                match v.data {
+                    Data::Texts(..) if listed => Vector { data: Data::Str((0..*rows).map(|i| v.data.shared(i)).collect()), valid: v.valid },
+                    _ if v.is_narrow() => v.settle(*rows, None, self.opts.simd),
+                    _ => v,
+                }
             });
-            // Except for narrow numbers.
+            // Except for narrow numbers, and texts of which most are likely read more than once:
+            // finding them through a list of references is faster.
+            let texts = cols.iter().flatten().filter(|c| listed && matches!(c.data(), ColumnData::Utf8 { .. })).count();
             let narrow = cols.iter().flatten().filter(|c| read_column(c, 0, 0).is_narrow()).count();
-            let held = self.memory.hold(narrow * rows * 8)?;
+            let held = self.memory.hold(texts * rows * size_of::<Cow<str>>() + narrow * rows * 8)?;
             return Ok((cols.iter().map(read).collect(), held, *rows));
         }
         let parts = self.fold(&all, || self.collector(types))?;
@@ -689,7 +699,7 @@ impl<'a> Exec<'a> {
     ) -> Result<JoinTable<'a>> {
         let types = self.types(side)?;
         let gathered: Vec<_> = types.iter().zip(read).map(|(t, r)| r.then_some(*t)).collect();
-        let (cols, mut held, count) = self.build_side(input, &gathered)?;
+        let (cols, mut held, count) = self.build_side(input, &gathered, probe_rows)?;
         if count >= u32::MAX as usize {
             return Err(Error::ResourceLimit("join build side exceeds 2^32 rows".into()));
         }
@@ -726,7 +736,10 @@ impl<'a> Exec<'a> {
             if pays && self.store_by_key(&mut table, count, min, range as usize)? {
                 return Ok(table);
             }
-            if range <= 4 * count as i128 + 1024 {
+            // An array is much faster to look into than a hash table, so many probes pay for
+            // one with many gaps, as long as it does not leave the caches.
+            let sparse = range <= (probe_rows / 8).min(MAX_SPARSE) as i128 && self.memory.has_plenty(4 * range as usize);
+            if sparse || range <= 4 * count as i128 + 1024 {
                 self.index_dense(&mut table, count, min, range as usize)?;
                 return Ok(table);
             }

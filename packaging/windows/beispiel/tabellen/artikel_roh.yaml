@@ -1,0 +1,10 @@
+tabelle: artikel_roh
+art: rohdaten
+datei: "daten/Artikel.csv"
+trennzeichen: ";"
+dezimalzeichen: ","
+felder:
+  artikel_nr: {typ: text, spalte: "Artikel-Nr"}
+  bezeichnung: {typ: text, spalte: "Bezeichnung"}
+  warengruppe: {typ: text, spalte: "Warengruppe"}
+  einkaufspreis: {typ: "dezimal(15,2)", spalte: "Einkaufspreis €"}

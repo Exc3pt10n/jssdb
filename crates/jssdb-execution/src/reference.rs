@@ -191,6 +191,10 @@ fn eval(e: &Expr, row: &Row) -> Result<Value> {
             _ => Value::Null,
         },
         Expr::ToText(m, a) => to_text(*m, &eval(a, row)?),
+        Expr::FromText(r, a) => match eval(a, row)? {
+            Value::Utf8(s) => r.read(&s)?,
+            _ => Value::Null,
+        },
         Expr::Text(f, a) => f.apply(&eval(a, row)?),
         Expr::DatePart(p, a) => match eval(a, row)? {
             Value::Int64(d) => Value::Int64(p.of(d)),
