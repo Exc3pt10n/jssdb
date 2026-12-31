@@ -180,7 +180,7 @@ function foldable(rows, at, closed = false) {
       if (node && !line.hidden && folded.has(id(data)) !== closed) below = level;
     }
   };
-  const all = rows.map(([line, data]) => ({ line, data, level: data[3] ?? 0, node: data[4] === true }));
+  const all = rows.map(([line, data]) => ({ line, data, level: data[3] ?? 0, node: closed || data[4] === true }));
   all.forEach(({ line, data, level, node }, i) => {
     line.children[at].style.paddingLeft = `${28 + 18 * level}px`;
     const next = all.slice(i + 1).find((r) => id(r.data) !== id(data));
@@ -204,15 +204,34 @@ function foldable(rows, at, closed = false) {
   show();
 }
 
-/** Keep the headings of the rows in sight, side by side, if they leave enough room for the values. */
+/** Keep the headings of the rows in sight, side by side. If they need more than half of the room, the longest are cut off. */
 function pin(box) {
   const table = box.querySelector("table");
   const first = [...table.querySelectorAll("tbody tr:first-child > th")];
+  const most = box.clientWidth / 2;
+  const all = [...table.rows].map((row) => [...row.cells].slice(0, first.length));
+  const wide = first.map((th) => th.offsetWidth);
+  if (wide.reduce((a, b) => a + b, 0) > most) {
+    // The largest width that all can have.
+    let [left, cap] = [most, 0];
+    [...wide].sort((a, b) => a - b).forEach((w, i) => {
+      cap = Math.max(cap, left / (wide.length - i));
+      left -= Math.min(w, cap);
+    });
+    if (cap < 70) return 0;
+    for (const cells of all) {
+      cells.forEach((cell, i) => {
+        if (wide[i] <= cap) return;
+        cell.classList.add("knapp");
+        cell.style.maxWidth = `${Math.floor(cap)}px`;
+        cell.title = cell.textContent;
+      });
+    }
+  }
   let width = 0;
   const places = first.map((th) => (width += th.offsetWidth) - th.offsetWidth);
-  if (width > box.clientWidth / 2) return 0;
-  for (const row of table.rows) {
-    [...row.cells].slice(0, first.length).forEach((cell, i) => {
+  for (const cells of all) {
+    cells.forEach((cell, i) => {
       cell.classList.add("fest");
       cell.style.left = `${places[i]}px`;
     });

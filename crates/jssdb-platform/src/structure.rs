@@ -124,7 +124,7 @@ impl<'a> Rows<'a> {
             let mut inside: Vec<_> = have.iter().filter(|(_, (bits, _))| inside(*bits)).collect();
             let values = inside.iter().map(|i| i.0.clone()).collect();
             let spot = Spot { block, line, detail: false };
-            out.push(Step { label: label.into(), level: 0, strong: strong || self.detail.is_some(), values, computed: false, spot });
+            out.push(Step { label: label.into(), level: 0, strong, values, computed: false, spot });
             let Some((field, texts)) = &self.detail else { return };
             inside.sort_by(|a, b| compare(&a.1.1, &b.1.1));
             for same in inside.chunk_by(|a, b| a.1.1 == b.1.1) {
