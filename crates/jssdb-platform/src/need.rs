@@ -397,7 +397,7 @@ pub fn search(p: &Project, words: &[String], files: bool) -> String {
     section("Lässt sich ergänzen, ohne neue Tabellen", extend);
     if !missing.is_empty() {
         let bases: BTreeSet<&str> = p.tables.values().filter_map(|t| t.origin.as_ref()).map(|o| o.source.as_str()).collect();
-        let mut hint = String::from("  Vielleicht heißt es im Modell anders (jssdb app katalog PROJEKT). Sonst lässt es sich in 'berechnet' eines Berichts rechnen, oder es braucht \
+        let mut hint = String::from("  Vielleicht heißt es im Modell anders (jssdb app katalog PROJEKT). Dann schreib das Wort dort in die 'beschreibung', damit die Suche es künftig findet. Sonst lässt es sich in 'berechnet' eines Berichts rechnen, oder es braucht \
                                      eine neue Datei: jssdb app vorschlag PROJEKT DATEI");
         if !bases.is_empty() {
             let _ = write!(hint, ". Oder die Abfrage der Datenbank {} liefert es noch nicht mit", bases.into_iter().collect::<Vec<_>>().join(", "));

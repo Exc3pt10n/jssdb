@@ -56,6 +56,45 @@ pub(crate) struct Column {
     codes: Vec<u32>,
     /// The day in each row, if it is a date.
     pub(crate) days: Vec<i64>,
+    /// How its names become the `Merkmal` called `name`.
+    through: Option<Through>,
+}
+
+/// A table with `Stammdaten` that knows the key for a name.
+#[derive(Clone)]
+struct Through {
+    table: String,
+    of: String,
+    text: String,
+    is_text: bool,
+}
+
+impl Through {
+    /// The `Merkmal` that this one names.
+    fn find(p: &Project, text: &str) -> Option<Through> {
+        p.traits.iter().find_map(|(of, t)| {
+            let ((table, _), _) = t.master.as_ref().zip(t.text.as_ref().filter(|n| n.0 == text && n.0 != *of))?;
+            Some(Through { table: table.clone(), of: of.clone(), text: text.into(), is_text: t.ty == Type::TEXT })
+        })
+    }
+
+    /// The key for a name, or something that a run points at because the `Stammdaten` do not have it.
+    fn value(&self, column: &str) -> String {
+        let other = if self.is_text { ident(column) } else { "-1".into() };
+        format!("COALESCE({}, {other})", ident(&format!("{}_zum_namen", self.of)))
+    }
+
+    /// Names that several things have lead to none of them, or rows would count more than once.
+    fn join(&self, column: &str) -> String {
+        let [of, text, table] = [&self.of, &self.text, &self.table].map(|n| ident(n));
+        let [found, name, all] = ["zum_namen", "name_dazu", "nach_namen"].map(|n| ident(&format!("{}_{n}", self.of)));
+        format!("LEFT JOIN (\n  SELECT {text} AS {name}, MIN({of}) AS {found} FROM {table} GROUP BY {text} HAVING COUNT(DISTINCT {of}) = 1\n) AS {all} ON {name} = {}", ident(column))
+    }
+
+    fn unknown(&self) -> String {
+        let what = if self.is_text { "bleiben als Wert stehen".into() } else { format!("bekommen '{}' -1", self.of) };
+        format!("Namen, die dort fehlen oder mehrfach vorkommen, {what}. Ihre Zeilen zählen mit, und jeder Lauf nennt sie, bis '{}' sie kennt", self.table)
+    }
 }
 
 /// A valid name close to any text.
@@ -492,7 +531,8 @@ fn widen(p: &Project, name: &str, file: &str, look: &Look) -> Result<Option<Sugg
     let filled = extend::filled_by(p, raw);
     let behind = filled.first().map_or(name, |(n, _)| n.as_str());
     let mut columns = profile(p, behind, &found, &mut s.questions);
-    share(p, behind, &found, &mut columns, &mut s.questions);
+    // The query that is there would need another table.
+    share(p, behind, &found, &mut columns, &mut s.questions, false);
     for i in 0..columns.len() {
         let taken = |n: &str| t.fields.iter().any(|f| f.name == n) || columns.iter().enumerate().any(|(j, c)| j != i && c.raw == n);
         let raw = free(&columns[i].raw, taken);
@@ -861,7 +901,13 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     let typed = typed.filter(|t| t.sure);
     // Any object can stand there, so the values say nothing.
     if !matches!(part, Some(sap::Part::Objects | sap::Part::Relations)) && typed.is_none() {
-        share(p, name, &found, &mut columns, &mut s.questions);
+        share(p, name, &found, &mut columns, &mut s.questions, found.stream.is_none());
+    }
+    // Otherwise a run says nothing about a few names that lead nowhere.
+    for t in columns.iter().filter_map(|c| c.through.as_ref()).filter(|t| p.traits[&t.of].allowed.is_none()) {
+        let file = format!("merkmale/{}.yaml", t.of);
+        let old = std::fs::read_to_string(p.root.join(&file)).map_err(|e| format!("{file}: {e}"))?;
+        s.changes.push(Addition { file, new: format!("{}\n{STRICT}", old.trim_end()), old });
     }
 
     if let Some(c) = columns.iter().find(|c| columns.iter().filter(|o| o.heading == c.heading).count() > 1) {
@@ -1131,6 +1177,10 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
             select.push(format!("  {} AS {}", month_number(&c.raw), ident(&c.name)));
             continue;
         }
+        if let Some(t) = &c.through {
+            select.push(format!("  {} AS {}", t.value(&c.raw), ident(&c.name)));
+            continue;
+        }
         let alias = if c.raw == c.name { String::new() } else { format!(" AS {}", ident(&c.name)) };
         select.push(format!("  {}{alias}", ident(&c.raw)));
     }
@@ -1146,7 +1196,8 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     let more = (part == Some(sap::Part::Relations) && gilt.is_some()).then(|| sap::relations(p, name, &mut rows));
     let only = more.as_ref().filter(|m| !m.only.is_empty()).map(|m| m.only.join(" AND "));
     let only = only.or(changes.and_then(|c| c.only)).map_or(String::new(), |o| format!("WHERE {o}\n"));
-    s.files.push((sql_file, format!("SELECT\n{}\nFROM {}\n{only}", select.join(",\n"), ident(&raw_table))));
+    let joins: String = columns.iter().filter_map(|c| Some(c.through.as_ref()?.join(&c.raw) + "\n")).collect();
+    s.files.push((sql_file, format!("SELECT\n{}\nFROM {}\n{joins}{only}", select.join(",\n"), ident(&raw_table))));
     if let Some(m) = more {
         let new = m.files.into_iter().filter(|f| !s.files.iter().any(|o| o.0 == f.0)).collect::<Vec<_>>();
         s.files.extend(new);
@@ -1339,15 +1390,22 @@ fn describe_more(p: &Project, of: &str, name: &str, lines: &str, new: &[&str], o
          in der neuen Datei vorkommt und nicht in '{master}', fehlt dort weiterhin. Stimmt das?", missing.join(", ")))
 }
 
+const STRICT: &str = "erlaubt: stammdaten\n";
+
+/// Whether a change only lets runs name values that the `Stammdaten` lack.
+fn is_strict(c: &Addition) -> bool {
+    c.new.strip_prefix(c.old.trim_end()).is_some_and(|more| more.trim_start() == STRICT)
+}
+
 /// With the same proposal without changes of files that are there, in case the project does not work with them.
 fn with_alternative(mut s: Suggestion, question: &str) -> Suggestion {
     let mut plain = s.clone();
-    let files: Vec<&str> = plain.changes.iter().map(|c| c.file.as_str()).collect();
+    let files: Vec<&str> = plain.changes.iter().filter(|c| !is_strict(c)).map(|c| c.file.as_str()).collect();
     for q in plain.questions.iter_mut().filter(|q| *q == question) {
         *q = format!("Die Datei beschreibt ein Merkmal, das es schon gibt. Ihre Spalten wollte ich in {} ergänzen, aber damit hätte das Modell Fehler. Dort ist \
                       deshalb nichts geändert. Sollen Berichte sie nutzen, dann ergänze sie dort von Hand", files.join(", "));
     }
-    plain.changes.clear();
+    plain.changes.retain(is_strict);
     s.otherwise = Some(Box::new(plain));
     s
 }
@@ -1436,13 +1494,14 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
             _ => i64::MAX,
         };
         let days = if ty == Type::DATE { records[1..].iter().map(day).collect() } else { Vec::new() };
-        columns.push(Column { heading: heading.clone(), label, raw, name, ty, month, is_trait, nulls, distinct, codes, days });
+        columns.push(Column { heading: heading.clone(), label, raw, name, ty, month, is_trait, nulls, distinct, codes, days, through: None });
     }
     columns
 }
 
 /// Give columns the name of the `Merkmal` that they are under another name, or ask whether they are.
-fn share(p: &Project, table: &str, found: &Found, columns: &mut [Column], questions: &mut Vec<String>) {
+/// Only a new query can `translate` names into keys.
+fn share(p: &Project, table: &str, found: &Found, columns: &mut [Column], questions: &mut Vec<String>, translate: bool) {
     // One without Stammdaten may have come in with another file before anybody saw what it is.
     let open = |c: &Column| p.traits.get(&c.name).is_none_or(|t| t.master.is_none() && t.derived.is_none() && t.attribute.is_none());
     let candidate = |c: &Column| c.is_trait && !c.month && comparable(c.ty) && open(c) && !(found.turned.is_some() && c.heading == MONTH);
@@ -1453,7 +1512,35 @@ fn share(p: &Project, table: &str, found: &Found, columns: &mut [Column], questi
         Fresh { name: &columns[*i].raw, ty: columns[*i].ty, values, is: p.traits.contains_key(&columns[*i].name).then_some(&columns[*i].name[..]) }
     }).collect();
     let matches = matches(p, &fresh);
+    // A list with a row for each name and nothing that happens says more about the names themselves.
+    let list = |c: &Column| c.distinct + 1 == found.records.len() && !c.nulls;
+    let events = columns.iter().any(|c| matches!(c.ty.meaning, Meaning::Date | Meaning::Timestamp) || c.month || !c.is_trait && !describes(&c.name));
     for (i, m) in which.into_iter().zip(matches) {
+        // Reports connect by the key, and a file for people often has only the name.
+        let own = p.traits.contains_key(&columns[i].name).then(|| columns[i].name.clone());
+        let named = m.as_ref().filter(|m| m.values.is_some() && !m.other_type).map(|m| &m.of).or(own.as_ref().filter(|_| m.is_none()));
+        let named = named.and_then(|n| Through::find(p, n)).filter(|t| own.as_ref().is_none_or(|o| *o == t.text) && columns.iter().all(|c| c.name != t.of));
+        if let Some(t) = named {
+            let c = &mut columns[i];
+            if translate && !events && list(c) {
+                if c.name != t.text {
+                    questions.push(format!("Die Spalte \"{}\" halte ich für '{}', den Namen zu '{}', und nenne sie so. Stimmt das?", c.heading.trim(), t.text, t.of));
+                    c.name = t.text;
+                }
+                continue;
+            }
+            let known = m.as_ref().and_then(|m| m.values).map_or(String::new(), |(here, _, both)| format!(" ({both} von {here} verschiedenen Werten kommen dort vor)"));
+            let what = format!("Die Spalte \"{}\" nennt '{}' beim Namen, wie '{}' in '{}'{known}. Berichte verbinden über '{1}'", c.heading.trim(), t.of, t.text, t.table);
+            if translate {
+                questions.push(format!("{what}, deshalb übersetzt umrechnungen/{table}.sql die Namen über diese Tabelle. {}. Stimmt das?", t.unknown()));
+                c.name.clone_from(&t.of);
+                c.through = Some(t);
+            } else {
+                questions.push(format!("{what}. Soll die Spalte dazu dienen, dann nimm in der Umrechnung statt des Namens {} AS {} und ergänze nach FROM: {}. {}",
+                    t.value(&c.raw), ident(&t.of), t.join(&c.raw).replace("\n ", "").replace('\n', " "), t.unknown()));
+            }
+            continue;
+        }
         // A table has each Merkmal once.
         let Some(m) = m.filter(|m| columns.iter().all(|c| c.name != m.of)) else { continue };
         let c = &mut columns[i];
