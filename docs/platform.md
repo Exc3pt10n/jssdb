@@ -294,15 +294,15 @@ A form is limited to 2,000 rows and 200 columns.
 
 ### Time of an entry
 
-From a typed value to a form with new sums, without browser and network: 10 million rows of `ist`, 500 products, 12 months, median of 50 entries, two runs each on a shared 4-core cloud machine (2026-12-30).
+From a typed value to a form with new sums, without browser and network: 10 million rows of `ist`, 500 products, 12 months, median of 50 entries, two runs each on a shared 4-core cloud machine (2026-12-31).
 
 | | JSSDB | DuckDB 2.0.1 |
 |---|---|---|
-| Sums of `ist` kept until the next run, as the page does it | 18 to 19 ms | 15 to 17 ms |
-| All sums computed anew | 174 to 178 ms | 62 to 63 ms |
-| Only checking and storing the entry | 6 to 8 ms | 8 to 10 ms |
+| Sums of `ist` kept until the next run, as the page does it | 10 ms | 11 ms |
+| All sums computed anew | 24 to 25 ms | 41 to 46 ms |
+| Only checking and storing the entry | 3 ms | 6 to 7 ms |
 
-So planning is fast because the platform keeps the sums that cannot change, not because of the database. For grouping 10 million rows by a text and a number, DuckDB is about three times as fast. The programs are `measure_planning.rs` and `measure_planning.py` in `crates/jssdb-platform/examples`.
+Before [grouping by packed keys](decisions.md#experiments), computing all sums anew took 146 ms on this machine. Keeping the sums that cannot change still saves more than half of the time. The programs are `measure_planning.rs` and `measure_planning.py` in `crates/jssdb-platform/examples`.
 
 ## Users and roles
 

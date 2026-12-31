@@ -7,8 +7,8 @@ Differential tests cannot expose a bug there, so both have direct tests; `ExactS
 checked against 600 vectors from CPython's `math.fsum`.
 
 **Vectorized** lowers a logical plan to pipelines: a source plus filter, project and probe
-steps. Join builds, aggregates, sorts and unions are materialised first, a union
-only with the columns that are read. Window functions sort their input with all threads and are then computed
+steps. Join builds, aggregates and sorts are materialised first. The inputs of a union
+are read one after the other by the same workers, without a copy. Window functions sort their input with all threads and are then computed
 by one thread, in one pass per function.
 
 - Batches hold 2048 rows. Filters mark rows in a bitmap instead of copying them.
@@ -17,6 +17,11 @@ by one thread, in one pass per function.
 - Workers claim 32 batches at a time from a shared counter. The worker count is capped by
   the work left after zone-map pruning.
 - Joins and groupings on dense integer keys index an array directly; others are hashed.
+- If all grouping keys have known bounds or come from dictionaries, literals or small text columns, they
+  are packed into one integer, with a code for NULL in each. `(product, month)` is then as cheap as one dense
+  key. Other keys are kept as columns and found by hash.
+- A join on text that comes in dictionary codes looks up each string of the dictionary once, not each row.
+- Integer sums are kept in 64 bits. Only sums that leave this range get a second word.
 - Workers build a join index together through atomics. If the keys are dense and unique, the build
   columns are stored in key order instead, unless moving them costs more than the probes save. A build
   side that is a whole table is not copied first.
