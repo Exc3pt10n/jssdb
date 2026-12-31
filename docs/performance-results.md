@@ -420,6 +420,24 @@ Tables that fit into memory: a query on loaded columns runs on the same arrays a
 instead of 15.2 s in total, single ones between 27 % less and 10 % more; many of them do not last long enough to tell. Creating a table of 1M rows takes 9 to 12 ms instead of 35 to 41, a checkpoint of it 45 to 50
 instead of 74 to 83 (`measure` in `jssdb-persist`, two runs).
 
+## Commands and the server through the optimizer
+
+31 December 2026, a cloud machine with 4 threads. Before, `jssdb sql`, `jssdb run`, `jssdb serve` with either protocol and statements that store the
+result of a query ran plans as written, unless `--backend auto` was given. The 22 TPC-H-like queries at scale 1, each as a command of its own that
+also loads its columns, best of 3 runs in ms:
+
+| | Before | Now |
+|---|--:|--:|
+| All 22 queries | 17590 | 3734 |
+| q21 | 6779 | 247 |
+| q7 | 2652 | 210 |
+| q9 | 1602 | 314 |
+| q8 | 1291 | 215 |
+| q1 (one table, not rewritten) | 260 | 272 |
+
+With `--memory 300 --cache 60`, so that large columns are read in pieces, no query got more than 20 ms slower, and most joins got faster (q10 2370 to 308 ms, q21 2563 to 1109).
+A query on a small table still takes 4 ms as a command.
+
 ## Joins and LIKE
 
 31 December 2026, a cloud machine with 4 threads, TPC-H-like queries (`measure_tpch`), medians of 5 to 9 runs in ms. The machine was

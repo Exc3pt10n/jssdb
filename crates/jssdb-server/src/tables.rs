@@ -3,7 +3,7 @@
 
 use crate::files::{Files, read_file};
 use crate::{Answer, Failure, Runner, Shared, stopped};
-use jssdb_execution::{Gate, VectorOptions};
+use jssdb_execution::{Backend, Gate, VectorOptions};
 use jssdb_jqir::ValidatedPlan;
 use jssdb_persist::{Change, Error, Rows, Store};
 use jssdb_sql::{Content, Define, Defined, Load, Loaded, Statement};
@@ -373,7 +373,10 @@ fn rows(shared: &Shared, run: &Runner, p: &ValidatedPlan, db: &Database, running
     match run(p, db, running, cancel) {
         Err(jssdb_types::Error::ResourceLimit(_)) => {
             let (o, limits) = (VectorOptions::default().split(running), shared.options.limits);
-            jssdb_execution::collect(p, db, o, limits, db.loading_room(), cancel).map(Content::Columns)
+            let table = shared.planner.run(p, db, Backend::Vectorized(o), limits, cancel, |p, db, limits| {
+                jssdb_execution::collect(p, db, o, limits, db.loading_room(), cancel)
+            });
+            table.map(Content::Columns)
         }
         r => r.map(|r| r.rows.into()),
     }

@@ -10,6 +10,7 @@ license.workspace = true
 jssdb-types.workspace = true
 jssdb-jqir.workspace = true
 jssdb-storage.workspace = true
+jssdb-execution.workspace = true
 
 [dev-dependencies]
-jssdb-execution.workspace = true
+jssdb-sql.workspace = true

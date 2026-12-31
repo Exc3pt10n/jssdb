@@ -10,7 +10,7 @@ mod wire;
 use crate::{Answer, Failure, Registration, Shared, discard, linger, run_plan, stopped};
 use crate::session::{Session, State};
 use command::{Command, classify, split};
-use jssdb_execution::{Backend, QueryResult, VectorOptions, execute_with};
+use jssdb_execution::{Backend, QueryResult, VectorOptions};
 use jssdb_jqir::{Catalog, validate};
 use jssdb_sql::{Environment, ONE_ROW, ParamType, Query, Statement};
 use jssdb_types::{Cancel, DataType, Field, Schema, Value};
@@ -810,9 +810,9 @@ impl Connection<'_> {
             db.insert(ONE_ROW, one);
             let plan = validate(q.plan.clone(), &db).map_err(bad)?;
             // What chooses among backends knows only the real tables.
-            let (options, limits) = (VectorOptions::default(), shared.options.limits);
+            let (planner, options, limits) = (shared.planner.clone(), VectorOptions::default(), shared.options.limits);
             let run: crate::Runner = Box::new(move |p, db, running, cancel| {
-                execute_with(p, db, Backend::Vectorized(options.split(running)), limits, cancel)
+                planner.execute(p, db, Backend::Vectorized(options.split(running)), limits, cancel)
             });
             run_plan(shared, &db, &plan, cancel, &run)?
         } else {
