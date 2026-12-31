@@ -3264,6 +3264,15 @@ fn a_planning_form_goes_to_excel_and_back() {
     let two = edited(&third, |sheet, rows| if sheet == "Planung" { set(rows, 1, 2, 4.0); set(rows, 2, 2, 3.0); });
     let done = read(&two, &fruit, &mut store).unwrap();
     assert_eq!(done.message, "Eingelesen, geänderte Werte: 1. Werte außerhalb deiner Rechte sind geblieben.");
+    // Nobody can find out a hidden value by guessing it.
+    one("B", "2", "2,50", "77", &mut store).unwrap();
+    let guess = |v: f64| {
+        let file = edited(&third, |sheet, rows| if sheet == "Planung" { set(rows, 2, 3, v); });
+        let seen = preview_file(&p, ("plan", "plan"), &file, &ist, &fruit, store.database()).unwrap();
+        (seen.changes.len(), seen.notes, seen.print)
+    };
+    assert_eq!(guess(77.0), guess(78.0));
+    assert!(guess(77.0).1.contains("außerhalb deiner Rechte"));
     lock("plan", &p.plannings["plan"], "plan", Some(&jssdb_types::Value::Int64(1)), true, "x", &mut store).unwrap();
     // Some programs write formulas without computing them. They must not count as 0.
     let formula = edited(&third, |s, rows| if s == "Planung" { rows[2][3] = Data::String("=1+1".into()) });
