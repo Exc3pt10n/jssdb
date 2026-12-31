@@ -96,7 +96,7 @@ pub(crate) fn compile_change(sql: &str, edit: Edit, catalog: &dyn Catalog) -> Re
             return semantic(value.pos, "aggregates are not allowed in SET");
         }
         columns.push(i);
-        items.push(item(value.cast(Type::of(fields[i].ty, fields[i].meaning)), &name));
+        items.push(item(value.stored(Type::of(fields[i].ty, fields[i].meaning)), &name));
     }
     let from = vec![Source {
         input: Input::Table(table.clone()),

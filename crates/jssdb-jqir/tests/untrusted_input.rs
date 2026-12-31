@@ -1,6 +1,6 @@
 //! Malformed input must be rejected with an error, never a panic.
 use jssdb_jqir::{build::*, *};
-use jssdb_types::{DataType::*, Field, Meaning, Schema};
+use jssdb_types::{DataType::*, Field, Meaning, Reading, Schema};
 
 struct One(Schema);
 impl Catalog for One {
@@ -28,6 +28,12 @@ fn sample() -> Plan {
             ("m", date_part(DatePart::Month, col(0))),
             ("t", concat(concat(to_text(Meaning::Plain, float(1.5)), to_text(Meaning::Date, col(0))),
                 concat(to_text(Meaning::Timestamp, col(0)), to_text(Meaning::Decimal(18), col(0))))),
+            ("f", from_text(Reading { ty: Int64, meaning: Meaning::Decimal(3), strict: true }, col(2))),
+            ("g", from_text(Reading { ty: Bool, meaning: Meaning::Plain, strict: false }, col(2))),
+            ("h", from_text(Reading { ty: Float64, meaning: Meaning::Plain, strict: true }, col(2))),
+            ("i", from_text(Reading { ty: Int64, meaning: Meaning::Date, strict: false }, col(2))),
+            ("j", from_text(Reading { ty: Int64, meaning: Meaning::Timestamp, strict: true }, col(2))),
+            ("k", from_text(Reading { ty: Int64, meaning: Meaning::Plain, strict: false }, col(2))),
             ("l", text_fn(TextFn::ByteLength, text_fn(TextFn::Substring { skip: 1, take: 300 }, col(2)))),
             ("r", text_fn(TextFn::ByteLength, text_fn(TextFn::replace("(a+)b", "\\1\n").unwrap(), col(2)))),
         ])
