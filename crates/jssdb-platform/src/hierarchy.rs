@@ -54,6 +54,14 @@ fn collect(items: &[Item], out: &mut HashSet<String>) {
     }
 }
 
+/// A value that stands in more than one place.
+fn repeated<'a>(items: &'a [Item], seen: &mut HashSet<&'a str>) -> Option<&'a str> {
+    items.iter().find_map(|i| match i {
+        Item::Value(v, _) => (!seen.insert(v)).then_some(v.as_str()),
+        Item::Node { items, .. } => repeated(items, seen),
+    })
+}
+
 fn find<'a>(items: &'a [Item], wanted: &str) -> Option<&'a [Item]> {
     items.iter().find_map(|i| match i {
         Item::Node { name, items, .. } if name == wanted => Some(&items[..]),
@@ -83,6 +91,10 @@ impl Tree {
                 normal(&from_table(name, table, label, db)?, ty)
             }
         };
+        // Files are checked with the model, but the rows of a table can say '1' and '01'.
+        if let Some(v) = repeated(&items, &mut HashSet::new()) {
+            return Err(format!("'{v}' steht mehrfach in der Hierarchie '{name}' und würde doppelt zählen"));
+        }
         let mut known = HashSet::new();
         collect(&items, &mut known);
         Ok(Tree { items, known, ty })

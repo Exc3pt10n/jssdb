@@ -122,6 +122,9 @@ pub trait Connection {
     fn describe(&mut self, table: &str) -> Result<Described, String>;
     /// The headings of a query. An error comes with the line in the query, if it is known.
     fn headings(&mut self, sql: &str) -> Result<Vec<String>, (Option<usize>, String)>;
+    /// Refuses a column that the database does not compare as numbers or times, such as a text with
+    /// numbers in it, where '10' comes before '9'.
+    fn ordered(&mut self, sql: &str, column: &str) -> Result<(), String>;
     /// Read these columns, and only rows in which the column `from.0` is not below `from.1` or is empty.
     fn read(&mut self, sql: &str, columns: &[&str], from: Option<(&str, &str)>, limit: Option<u32>, row: &mut dyn FnMut(Texts)) -> Result<(), String>;
 }

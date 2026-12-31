@@ -608,6 +608,23 @@ fn hierarchies_come_from_tables_too() {
 }
 
 #[test]
+fn a_value_that_a_table_spells_in_two_ways_does_not_count_twice() {
+    let f = with_hierarchy();
+    f.write("p/daten/h.csv", "knoten,eltern\n1,Q1\n01,Q1\n2,Q1\n");
+    f.write("p/tabellen/h_roh.yaml", "tabelle: h_roh\nart: rohdaten\ndatei: daten/h.csv\nfelder: {knoten: text, eltern: text}\n");
+    f.write("p/tabellen/h.yaml", "tabelle: h\nart: bestand\nschluessel: [knoten]\nfelder: [eltern]\naus: umrechnungen/h.sql\n");
+    f.write("p/umrechnungen/h.sql", "SELECT knoten, eltern FROM h_roh");
+    for n in ["knoten", "eltern"] {
+        f.write(&format!("p/merkmale/{n}.yaml"), format!("merkmal: {n}\ntyp: text\n"));
+    }
+    f.write("p/hierarchien/kalender.yaml", "hierarchie: kalender\nmerkmal: monat\ntabelle: h\n");
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [kalender]\nkennzahlen: [menge]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let out = f.app(&["bericht", "@p", "summe"]);
+    assert!(out.as_ref().is_err_and(|e| e.contains("'1' steht mehrfach in der Hierarchie 'kalender'")), "{out:?}");
+}
+
+#[test]
 fn a_sum_is_spread_below_a_node() {
     let f = with_hierarchy();
     f.ok(&["ausfuehren", "@p"]);
