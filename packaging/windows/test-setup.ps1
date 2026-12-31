@@ -39,9 +39,9 @@ function Call([string]$exe, [string[]]$arguments) {
 function UserPath { (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames') }
 function InPath { @((UserPath) -split ';' | Where-Object { $_.TrimEnd('\') -eq $bin }).Count }
 
-# Everything in the example but the database, with its content.
+# Every file of the example with its content.
 function Files {
-    Get-ChildItem $example -Recurse -File -Force | Where-Object FullName -NotLike "$example\datenbank\*" |
+    Get-ChildItem $example -Recurse -File -Force |
         ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" } | Sort-Object | Out-String
 }
 
@@ -97,6 +97,8 @@ $report = Call 'jssdb' 'app', 'bericht', $example, 'umsatz_warengruppe'
 Write-Host $report
 Check ($report.Contains('164.084,70')) 'the report of the example is right'
 
+$mine = Files
+Check ($mine.Contains("$example\datenbank\") -and $mine.Contains("$example\mine.txt")) 'the example has a database now'
 $uninstall = @(Get-ChildItem $app -Filter 'unins*.exe')
 Check ($uninstall.Count -eq 1) 'there is one uninstaller'
 Check ((Run $uninstall[0].FullName '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -eq 0) 'it uninstalls'
@@ -105,6 +107,5 @@ foreach ($wait in 1..30) { if (Test-Path $app) { Start-Sleep 1 } }
 Check (-not (Test-Path $app)) 'the program is gone'
 Write-Host "Path before: $before`nPath now:    $(UserPath)"
 Check ((UserPath) -eq $before) 'Path is as before'
-Check ((Files) -eq $mine) 'the example project is still untouched'
-Check (Test-Path "$example\datenbank\*") 'its database is still there'
+Check ((Files) -eq $mine) 'the example project with its database is still untouched'
 Remove-Item -Recurse -Force $temp, $example
