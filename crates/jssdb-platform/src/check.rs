@@ -817,7 +817,7 @@ impl Checker<'_> {
                 self.problem(&p.tables[n].sql.0, 1, format!("diese Tabellen lesen sich im Kreis: {}", names.join(", ")));
             }
         }
-        for own in [STATE, ERRORS, crate::runs::RUNS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS] {
+        for own in [STATE, ERRORS, crate::runs::RUNS, crate::steps::STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS] {
             if let Some(t) = p.tables.get(own) {
                 self.problem(format!("tabellen/{own}.yaml"), t.line, format!("den Namen '{own}' braucht die Plattform selbst"));
             }
