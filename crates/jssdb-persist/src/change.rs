@@ -34,9 +34,14 @@ impl Progress {
         Progress { entries: 0, places: rows, gone: Vec::new() }
     }
 
+    /// Rows that are left.
+    pub fn rows(&self) -> u64 {
+        self.places - count(&self.gone)
+    }
+
     /// Whether the entry was written for the table as it is now.
     pub fn fits(&self, e: &LogEntry) -> bool {
-        e.expects.is_none_or(|e| e == (self.entries, self.places - count(&self.gone)))
+        e.expects.is_none_or(|e| e == (self.entries, self.rows()))
     }
 
     /// Note an entry that fits.
