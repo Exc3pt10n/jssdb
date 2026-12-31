@@ -1,8 +1,9 @@
 //! Who may sign in: names, hashed passwords and roles in a file that never belongs into Git,
 //! and the sessions of those who did.
 
-use crate::company::{Checked, Company, Failed, Found, Gate};
+use crate::company::{Checked, Company, Failed, Found, Gate, Way};
 use crate::model::is_name;
+use crate::openid::{Begun, Seen};
 use crate::protocol::note;
 use crate::yaml::{self, Value};
 use argon2::Argon2;
@@ -232,6 +233,11 @@ fn random<const N: usize>() -> Result<[u8; N], String> {
     Ok(bytes)
 }
 
+/// A secret that needs no escaping anywhere.
+pub fn random_text() -> Result<String, String> {
+    Ok(random::<32>()?.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// A password nobody can guess, without characters that look alike.
 pub fn new_password() -> Result<String, String> {
     const LETTERS: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
@@ -274,12 +280,27 @@ struct Tries {
     last: Instant,
 }
 
+/// Somebody who signs in at a provider.
+struct Away {
+    begun: Begun,
+    /// A secret of the browser. Another one cannot come back in its place.
+    browser: String,
+    since: Instant,
+}
+/// For signing in at the provider.
+const AWAY: Duration = Duration::from_secs(10 * 60);
+/// Of more, the oldest is forgotten.
+const MAX_AWAY: usize = 10_000;
+
 /// Everybody who is signed in. Ends with the program.
 pub struct Sessions {
     open: Mutex<HashMap<String, Session>>,
     /// Held while a password is checked, so that many at once cannot take all memory.
     tries: Arc<Mutex<HashMap<String, Tries>>>,
     gate: Arc<Gate>,
+    seen: Arc<Seen>,
+    /// Who is at the provider right now, by what they have to bring back.
+    away: Mutex<HashMap<String, Away>>,
     /// Checked for unknown names, which then take as long as known ones.
     nobody: String,
 }
@@ -289,7 +310,7 @@ pub const WRONG: &str = "Name oder Passwort stimmt nicht";
 impl Sessions {
     pub fn new() -> Result<Sessions, String> {
         let nobody = hash(&new_password()?)?;
-        Ok(Sessions { open: Mutex::default(), tries: Arc::default(), gate: Arc::default(), nobody })
+        Ok(Sessions { open: Mutex::default(), tries: Arc::default(), gate: Arc::default(), seen: Arc::default(), away: Mutex::default(), nobody })
     }
 
     fn open(&self) -> MutexGuard<'_, HashMap<String, Session>> {
@@ -344,6 +365,8 @@ impl Sessions {
     pub fn enter_company(&self, users: &BTreeMap<String, User>, c: &Company, name: &str, password: &str) -> Result<String, String> {
         // Windows shows people their name with that of the domain.
         let name = user_name(name.rsplit('\\').next().unwrap_or(name)).ok_or(WRONG)?;
+        // Providers have a page of their own for passwords.
+        let Way::Directory(directory) = c.way.clone() else { return self.enter(users, &name, password) };
         // Counted before the answer, so that many at once cannot try more, or lock an account of the company.
         Self::count(&mut self.tries(), &name)?;
         if users.contains_key(&name) {
@@ -355,7 +378,7 @@ impl Sessions {
         let (all, whose) = (self.tries.clone(), person.clone());
         let (company, typed, password) = (c.clone(), name.clone(), password.to_string());
         let answer = self.gate.ask(move || {
-            company.directory.enter(&company, &typed, &password, |f| {
+            directory.enter(&company, &typed, &password, |f| {
                 Self::count(&mut all.lock().unwrap_or_else(PoisonError::into_inner), &one(&f.id))?;
                 *whose.lock().unwrap_or_else(PoisonError::into_inner) = Some(one(&f.id));
                 Ok(())
@@ -364,7 +387,7 @@ impl Sessions {
         let counted = [Some(name), person.lock().unwrap_or_else(PoisonError::into_inner).take()];
         match answer {
             Ok(found) => {
-                let token = self.admit(c, found)?;
+                let token = self.admit(c, found, None)?;
                 counted.iter().flatten().for_each(|n| { self.tries().remove(n); });
                 Ok(token)
             }
@@ -383,13 +406,44 @@ impl Sessions {
     }
 
     /// Begin a session for somebody whom the directory has confirmed.
-    fn admit(&self, c: &Company, found: Found) -> Result<String, String> {
+    fn admit(&self, c: &Company, found: Found, token: Option<String>) -> Result<String, String> {
         c.admit(&found)?;
-        self.begin(found.name.clone(), By::Company(Arc::new(Mutex::new(Checked::new(found)))))
+        self.begin(found.name.clone(), By::Company(Arc::new(Mutex::new(Checked::new(c, found, token)))))
+    }
+
+    /// Send a browser to the provider. Returns the address and a secret for the browser to keep.
+    pub fn go(&self, c: &Company, again: bool) -> Result<(String, String), Failed> {
+        let Way::OpenId(o) = c.way.clone() else { return Err(Failed::Refused("hier meldet man sich mit Name und Passwort an".into())) };
+        let seen = self.seen.clone();
+        let (address, begun) = self.gate.ask(move || o.begin(&seen, again))?;
+        let browser = random_text().map_err(Failed::Unknown)?;
+        let mut away = self.away.lock().unwrap_or_else(PoisonError::into_inner);
+        away.retain(|_, a| a.since.elapsed() < AWAY);
+        if away.len() >= MAX_AWAY {
+            let oldest = away.iter().min_by_key(|(_, a)| a.since).map(|(n, _)| n.clone());
+            oldest.and_then(|n| away.remove(&n));
+        }
+        away.insert(begun.state.clone(), Away { begun, browser: browser.clone(), since: Instant::now() });
+        Ok((address, browser))
+    }
+
+    /// Sign in somebody who comes back from the provider with a code. Each way there counts once.
+    pub fn come_back(&self, c: &Company, state: &str, browser: &str, code: &str) -> Result<String, Failed> {
+        let begun = {
+            let mut away = self.away.lock().unwrap_or_else(PoisonError::into_inner);
+            let own = away.get(state).is_some_and(|a| a.browser == browser && a.since.elapsed() < AWAY);
+            if own { away.remove(state).map(|a| a.begun) } else { None }
+        };
+        let (Some(begun), Way::OpenId(o)) = (begun, c.way.clone()) else {
+            return Err(Failed::Refused("diese Anmeldung hat nicht hier begonnen oder zu lange gedauert. Versuche es noch einmal".into()));
+        };
+        let (seen, secret, code) = (self.seen.clone(), c.secret().map_err(Failed::Unknown)?, code.to_string());
+        let (found, token) = self.gate.ask(move || o.finish(&seen, &secret, &code, &begun))?;
+        self.admit(c, found, token).map_err(Failed::Refused)
     }
 
     fn begin(&self, user: String, by: By) -> Result<String, String> {
-        let token: String = random::<32>()?.iter().map(|b| format!("{b:02x}")).collect();
+        let token = random_text()?;
         let mut open = self.open();
         open.retain(|_, s| s.since.elapsed() < SESSION);
         if open.len() >= MAX_SESSIONS {
@@ -411,7 +465,7 @@ impl Sessions {
         // Asking the directory can take a while, in which others go on.
         drop(open);
         let roles = match company()? {
-            Some(c) if local.is_none() => checked.lock().unwrap_or_else(PoisonError::into_inner).roles(&c, &self.gate),
+            Some(c) if local.is_none() => checked.lock().unwrap_or_else(PoisonError::into_inner).roles(&c, &self.gate, &self.seen),
             _ => None,
         };
         if roles.is_none() {

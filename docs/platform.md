@@ -808,7 +808,7 @@ This protects the page, not the files: whoever can read the project folder can r
 
 ### Signing in with the account of the company
 
-People can sign in with the account they have in the Active Directory of their company. Nobody has to be created here: the groups in the directory decide about the roles. `zugang/anmeldung.yaml`, written by hand, sets it up:
+People can sign in with the account of their company: from an Active Directory in the own network, from Microsoft Entra ID, or from another provider that speaks OpenID Connect. Nobody has to be created here, because the groups there decide about the roles. `zugang/anmeldung.yaml`, written by hand, sets it up. For an Active Directory:
 
 ```
 art: active-directory
@@ -825,22 +825,41 @@ gruppen:
 
 ```
 jssdb app nutzer    verkauf notfall --rollen alles   a local administrator, without whom nothing starts
-jssdb app anmeldung verkauf --geheimnis              asks for the password of the account, tries it and keeps it
+jssdb app anmeldung verkauf --geheimnis              asks for the password of the account, or the secret of the provider, tries it and keeps it
 jssdb app anmeldung verkauf                          whether it works, groups that do not exist, who has signed in
 jssdb app anmeldung verkauf anna                     which groups and roles somebody has
 ```
 
-- **Encryption.** Only LDAPS (port 636, or `server: dc1.firma.local:PORT`), with a certificate that this computer or `ca` trusts. The directory checks the passwords; the platform does not keep them.
-- **Groups within groups** count, as Windows counts them. Several groups add up like [several roles](#users-and-roles). Whoever has none of the groups is refused.
+For **Entra ID** there is a [guide in German](anmeldung-entra.md). For **another provider**:
+
+```
+art: oidc
+aussteller: https://sso.firma.de/realms/firma     # as the provider calls itself (issuer)
+anwendung: jssdb                                  # client id; with a secret, for the authorization code flow
+seite: https://jssdb.firma.de                     # where people open the platform
+bereiche: [groups]                                # optional: more scopes than openid and profile
+name: preferred_username                          # optional: the claim with the name
+gruppen_feld: groups                              # optional: the claim with the groups, in the ID token
+knopf: Mit dem Firmenkonto anmelden               # optional: text of the button
+gruppen:
+  Vertrieb: [vertrieb_nord]
+```
+
+The provider has to know `https://jssdb.firma.de/anmeldung/zurueck` as the address to send people back to. `ca` and `pruefung_minuten` are as above. What follows holds for all of them, unless it says otherwise.
+
+- **Providers** get people through their browser, with PKCE, and the platform never sees a password. It checks signature, issuer, audience, time and nonce of the ID token. The name `email` is taken only if the provider says that it has checked the address. To be asked again later, a provider has to give a refresh token; otherwise people sign in again after about an hour. `ausliefern` needs a local user, because it sends a password.
+- **Encryption of the directory.** Only LDAPS (port 636, or `server: dc1.firma.local:PORT`), with a certificate that this computer or `ca` trusts. The directory checks the passwords; the platform does not keep them.
+- **Groups within groups** count in an Active Directory, as Windows counts them. A provider decides itself what it sends. Several groups add up like [several roles](#users-and-roles). Whoever has none of the groups is refused.
 - **Everything else stays as with local users:** limited rows, hidden figures, `aus` a table with the column `nutzer`, and the log, all by the name of the person.
-- **Leaving the company or a group** counts after `pruefung_minuten` at the latest, also in an open session: the platform then asks the directory again. A blocked, expired or deleted account, a new password and another name end the session. A new sign-in is refused at once. A change of `gruppen` counts from the next request on, so removing a group there is the quickest way for all in it. Another `server`, `basis` or `konto` counts from the next question to the directory on.
+- **Leaving the company or a group** counts after `pruefung_minuten` at the latest, also in an open session: the platform then asks the directory again. A blocked, expired or deleted account and another name end the session, and in an Active Directory a new password, too. A new sign-in is refused at once. A change of `gruppen` counts from the next request on, so removing a group there is the quickest way for all in it. With another `basis` or `aussteller` everybody has to sign in again; other lines count from the next question to the directory on.
 - **If the directory does not answer,** nobody can sign in with it, and whoever is signed in can go on for about an hour after the last answer. Local users are not affected: at most 16 requests at a time wait for the directory, 10 seconds at most, and then nobody asks for 20 seconds. Keep the password of the local administrator where it can be found without the platform.
 - **A name belongs to one person.** Who has signed in stands in `zugang/personen.yaml` with the identifier that the directory never gives twice. Somebody else who gets the same name later is refused, because drafts and rights in tables hang on it. `jssdb app anmeldung PROJEKT NAME --loeschen` gives it free. A name that a local user has cannot come from the directory, and the other way round.
 - **The log** has the first sign-in of everybody, changes of their roles and changed lines of `anmeldung.yaml`.
-- **Wrong passwords** make a person wait here as with local users, whichever of their names they type. The directory counts them too, and may lock the account.
+- **Another directory** has other identifiers for the same people. After such a change stop the platform and delete `zugang/personen.yaml`, or everybody is refused.
+- **Wrong passwords** in an Active Directory make a person wait here as with local users, whichever of their names they type. The directory counts them too, and may lock the account.
 - **Secret.** The password of the account is in `zugang/anmeldung-geheimnis.yaml`, on Linux readable only for the owner. Backups leave it out: run `--geheimnis` again after restoring.
 
-Tried on 2026-12-31 with Samba 4.19 as the Active Directory and made-up people: groups within groups, a second server when the first one hangs, blocked accounts, changed groups and passwords. **Not tried:** a directory of Microsoft, and one with several domains; people and groups must be in the domain of `basis`.
+Tried on 2026-12-31 with Samba 4.19 as the Active Directory and made-up people: groups within groups, a second server when the first one hangs, blocked accounts, changed groups and passwords. With Keycloak 26 as the provider, in a browser: signing in, a refused person, a code in another browser or used twice, a blocked account, a changed group, and another account after signing out. **Not tried:** Entra ID, an Active Directory of Microsoft, and one with several domains; people and groups must be in the domain of `basis`.
 
 ### Who changed what
 

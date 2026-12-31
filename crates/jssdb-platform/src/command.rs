@@ -16,7 +16,7 @@ use crate::source::fits;
 use crate::steps::{Progress, fresh, set_aside, show_millis, steps};
 use crate::protocol::{self, model_files};
 use crate::odbc::{advice, parts};
-use crate::company::{self, Company};
+use crate::company::{self, Company, Way};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
 use crate::suggest::{sap_part, Sample, Suggestion, name_of, series, suggest, suggest_table};
 use crate::web::{Options, serve};
@@ -75,8 +75,8 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app anmeldung  PROJEKT [NAME]             zeigen, ob die Anmeldung mit dem Firmenkonto geht, die in
                                                   zugang/anmeldung.yaml steht, und wer sich so angemeldet
                                                   hat; mit NAME, welche Rollen jemand bekommt
-           [--geheimnis | NAME --loeschen]        nach dem Passwort des lesenden Kontos fragen; den Namen
-                                                  für jemand anderen freigeben
+           [--geheimnis | NAME --loeschen]        nach dem Passwort des lesenden Kontos oder dem Geheimnis
+                                                  der Anwendung fragen; den Namen für jemand anderen freigeben
   jssdb app protokoll  PROJEKT                    zeigen, wer wann Rechte, Modell und Daten geändert hat
   jssdb app ausliefern PROJEKT https://SERVER:PORT --nutzer NAME [--ca DATEI] [--ja STAND]
                                                   zeigen, was dieser Stand aus Git auf dem Server ändern
@@ -350,7 +350,11 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
                 c.forget(&user(), name)?;
                 return say(out, &format!("Der Name '{name}' ist frei. Er gehört der nächsten Person, die sich damit anmeldet, auch mit allem, was unter ihm geplant wurde"));
             }
-            let found = c.directory.describe(&c, name).map_err(why)?;
+            let Way::Directory(directory) = &c.way else {
+                let known = c.people()?.remove(name).ok_or(format!("'{name}' hat sich noch nicht angemeldet. Vorher sagt der Anbieter nichts über jemanden"))?;
+                return say(out, &format!("Rollen bei der letzten Anmeldung oder Prüfung: {}", if known.roles.is_empty() { "keine".into() } else { known.roles.join(", ") }));
+            };
+            let found = directory.describe(&c, name).map_err(why)?;
             let list = |all: &[String]| if all.is_empty() { "keine".to_string() } else { all.join(", ") };
             say(out, &format!("Name hier: {}\nGruppen aus zugang/{}: {}\nRollen: {}", found.name, company::FILE, list(&found.groups), list(&c.roles(&found.groups))))
         }
@@ -549,12 +553,18 @@ fn why(e: company::Failed) -> String {
 /// Whether signing in with the account of the company works, and who has done so.
 fn company_login(project: &str, new: bool, out: &mut dyn Write) -> Done {
     let (c, p) = company(project)?;
-    let secret = if new { ask_password("dem lesenden Konto")? } else { c.secret()? };
-    let missing = c.directory.check(&c, &secret).map_err(why)?;
+    let secret = if new { ask_password(if matches!(c.way, Way::Directory(_)) { "dem lesenden Konto" } else { "der Anwendung beim Anbieter" })? } else { c.secret()? };
+    let missing = match &c.way {
+        Way::Directory(d) => d.check(&c, &secret),
+        Way::OpenId(o) => o.check(&secret).map(|()| Vec::new()),
+    }.map_err(why)?;
     if new {
         c.keep_secret(&user(), &secret)?;
     }
-    say(out, "Das Firmenverzeichnis antwortet, und das lesende Konto stimmt.")?;
+    say(out, &match &c.way {
+        Way::Directory(_) => "Das Firmenverzeichnis antwortet, und das lesende Konto stimmt.".to_string(),
+        Way::OpenId(o) => format!("Der Anbieter antwortet und lehnt das Geheimnis nicht ab. Bei ihm muss als Umleitung eingetragen sein: {}{}", o.page, crate::openid::BACK),
+    })?;
     for (group, roles) in &c.groups {
         say(out, &format!("  {group}: {}", roles.join(", ")))?;
         if missing.contains(group) {

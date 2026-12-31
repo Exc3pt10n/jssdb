@@ -288,3 +288,124 @@ fn a_backup_leaves_out_the_secret_of_the_company() {
     let access = PathBuf::from(out.trim_end().split_once(": ").unwrap().1).join("zugang");
     assert!(access.join("anmeldung.yaml").exists() && access.join("personen.yaml").exists() && !["anmeldung-geheimnis.yaml", "anmeldung-geheimnis.neu", "quellen.neu"].iter().any(|n| access.join(n).exists()));
 }
+
+/// A provider with one person. `state` has their groups, the nonce it was asked with, and whether it refuses them.
+fn provider(f: &Folder, state: Arc<Mutex<(Vec<&'static str>, String, bool)>>) -> SocketAddr {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    f.write("ca.pem", &made.cert.pem());
+    let key = PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
+    let config = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+        .with_single_cert(vec![made.cert.der().clone()], key).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let own = format!("https://localhost:{}", addr.port());
+    let signing = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut s = rustls::StreamOwned::new(rustls::ServerConnection::new(config.clone()).unwrap(), stream.unwrap());
+            let (mut text, mut part) = (String::new(), [0; 4096]);
+            // The body follows the head, and has its length there.
+            while let Ok(n @ 1..) = s.read(&mut part) {
+                text.push_str(std::str::from_utf8(&part[..n]).unwrap());
+                let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                let length = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length: ").map(|n| n.parse::<usize>().unwrap()));
+                if body.len() >= length.unwrap_or(0) {
+                    break;
+                }
+            }
+            let point = signing.public_key().as_ref();
+            let encode = |b: &[u8]| URL_SAFE_NO_PAD.encode(b);
+            let (groups, nonce, refuses) = &*state.lock().unwrap();
+            let (status, body) = match text.split(' ').nth(1).unwrap_or("") {
+                "/.well-known/openid-configuration" => ("200 OK", format!(
+                    r#"{{"issuer":"{own}","authorization_endpoint":"{own}/auth","token_endpoint":"{own}/token","jwks_uri":"{own}/keys","token_endpoint_auth_methods_supported":["client_secret_basic"]}}"#)),
+                "/keys" => ("200 OK", format!(r#"{{"keys":[{{"kty":"EC","crv":"P-256","kid":"a","use":"sig","x":"{}","y":"{}"}}]}}"#, encode(&point[1..33]), encode(&point[33..65]))),
+                "/token" => {
+                    // jssdb:geheim&nis, both encoded first.
+                    let known = text.contains("Basic anNzZGI6Z2VoZWltJTI2bmlz");
+                    let right = text.contains("grant_type=authorization_code&code=richtig&") && text.contains("code_verifier=");
+                    if !known {
+                        ("401 Unauthorized", r#"{"error":"invalid_client"}"#.into())
+                    } else if !right || *refuses {
+                        ("400 Bad Request", r#"{"error":"invalid_grant"}"#.into())
+                    } else {
+                        let end = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 60;
+                        let claims = format!(r#"{{"iss":"{own}","aud":"jssdb","sub":"17","exp":{end},"nonce":"{nonce}","preferred_username":"Anna@Firma.test","groups":{groups:?}}}"#);
+                        let said = format!("{}.{}", encode(br#"{"alg":"ES256","kid":"a"}"#), encode(claims.as_bytes()));
+                        let signature = signing.sign(&aws_lc_rs::rand::SystemRandom::new(), said.as_bytes()).unwrap();
+                        ("200 OK", format!(r#"{{"id_token":"{said}.{}","refresh_token":"r"}}"#, encode(signature.as_ref())))
+                    }
+                }
+                _ => ("404 Not Found", "{}".into()),
+            };
+            let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            s.conn.send_close_notify();
+            let _ = s.flush();
+        }
+    });
+    addr
+}
+
+#[test]
+fn people_come_back_from_a_provider() {
+    let f = project("provider");
+    let state = Arc::new(Mutex::new((vec!["Vertrieb"], String::new(), false)));
+    let at = provider(&f, state.clone());
+    f.app(&["nutzer", "@p", "notfall", "--rollen", "alles"]).unwrap();
+    let addr = served(&f).unwrap();
+    assert!(request(addr, "GET", "/api/anmeldung", "", "").1.ends_with(r#"{"knopf":null}"#));
+    assert!(request(addr, "GET", "/anmeldung/firma", "", "").1.contains("mit Name und Passwort"));
+    f.write("p/zugang/anmeldung.yaml", &format!(
+        "art: oidc\naussteller: https://localhost:{}\nanwendung: jssdb\nseite: http://{addr}\nca: ../../ca.pem\nknopf: \"Zur Firma\"\ngruppen: {{Vertrieb: nord}}\n", at.port()));
+    f.write("p/zugang/anmeldung-geheimnis.yaml", "geheimnis: \"falsch\"\n");
+    assert!(f.app(&["anmeldung", "@p"]).unwrap_err().contains("invalid_client"));
+    f.write("p/zugang/anmeldung-geheimnis.yaml", "geheimnis: \"geheim&nis\"\n");
+    assert!(f.app(&["anmeldung", "@p"]).unwrap().contains(&format!("http://{addr}/anmeldung/zurueck")));
+    assert!(request(addr, "GET", "/api/anmeldung", "", "").1.ends_with(r#"{"knopf":"Zur Firma"}"#));
+
+    // Begins a sign-in, and returns what comes back in the address and the cookie.
+    let begin = || {
+        let answer = request(addr, "GET", "/anmeldung/firma", "", "").1;
+        assert!(answer.starts_with("HTTP/1.1 303") && answer.contains("; Path=/anmeldung; HttpOnly; SameSite=Lax; Max-Age=600\r\n"), "{answer}");
+        let line = |start: &str| answer.lines().find_map(|l| l.strip_prefix(start)).unwrap().to_string();
+        let to = line("Location: ");
+        assert!(to.starts_with(&format!("https://localhost:{}/auth?response_type=code&client_id=jssdb&redirect_uri=http%3A%2F%2F", at.port())) && to.contains("&code_challenge_method=S256"), "{to}");
+        let value = |n: &str| to.split('&').find_map(|p| p.strip_prefix(&format!("{n}="))).unwrap().to_string();
+        state.lock().unwrap().1 = value("nonce");
+        (value("state"), line("Set-Cookie: ").split(';').next().unwrap().to_string())
+    };
+    let back = |state: &str, code: &str, cookie: &str| request(addr, "GET", &format!("/anmeldung/zurueck?state={state}&code={code}"), cookie, "");
+    let session = |answer: &str| answer.lines().find_map(|l| l.strip_prefix("Set-Cookie: ").filter(|c| c.contains("Path=/;"))).map(|c| c.split(';').next().unwrap().to_string());
+
+    let (one, cookie) = begin();
+    // Not without the cookie of the browser that began, and the right one still can.
+    for wrong in ["", "x=y", &format!("{cookie}0")] {
+        assert_eq!(back(&one, "richtig", wrong).0, "403");
+    }
+    let (status, answer) = back(&one, "richtig", &cookie);
+    assert!(status == "303" && answer.contains("Location: /\r\n") && answer.contains("SameSite=Strict"), "{answer}");
+    let anna = session(&answer).unwrap();
+    let report = |cookie: &str| request(addr, "GET", "/api/bericht?name=summe", cookie, "");
+    assert!(report(&anna).1.contains("Nord") && !report(&anna).1.contains("West"));
+    assert!(request(addr, "GET", "/api/app", &anna, "").1.contains(r#""firma":true,"nutzer":"anna@firma.test""#));
+    // Once only.
+    assert_eq!(back(&one, "richtig", &cookie).0, "403");
+    // The answer to another sign-in, a wrong code, no rights, and refused.
+    let (two, cookie) = begin();
+    state.lock().unwrap().1 = "andere".into();
+    assert!(session(&back(&two, "richtig", &cookie).1).is_none());
+    let (three, cookie) = begin();
+    assert!(back(&three, "falsch", &cookie).1.contains("gilt nicht mehr"));
+    let (four, cookie) = begin();
+    state.lock().unwrap().0 = vec!["Kantine"];
+    let answer = back(&four, "richtig", &cookie).1;
+    assert!(answer.contains("keine deiner Gruppen") && session(&answer).is_none(), "{answer}");
+    let refused = request(addr, "GET", "/anmeldung/zurueck?error=%3Cscript%3E&error_description=x", "", "").1;
+    assert!(refused.contains("abgelehnt oder abgebrochen") && !refused.contains("script>"), "{refused}");
+    // A name and a password work only for local users.
+    assert!(enter(addr, "anna@firma.test", "x").unwrap_err().contains("Name oder Passwort"));
+}

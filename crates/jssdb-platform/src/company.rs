@@ -4,6 +4,7 @@
 
 use crate::directory::Directory;
 use crate::model::is_name;
+use crate::openid::{OpenId, Seen};
 use crate::protocol::{self, note};
 use crate::users::{Users, guarded, user_name, write_private};
 use crate::yaml::{self, Node, Value, quote};
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 /// Written by people, in the folder `zugang`. Contains no secrets.
 pub const FILE: &str = "anmeldung.yaml";
-/// The password of the account that reads the directory. Left out of backups.
+/// The password of the account that reads the directory, or the secret of the platform at the provider. Left out of backups.
 pub const SECRET: &str = "anmeldung-geheimnis.yaml";
 /// Who has signed in so far.
 const PEOPLE: &str = "personen.yaml";
@@ -115,10 +116,16 @@ impl Drop for Place {
 #[derive(Clone, Debug)]
 pub struct Company {
     dir: PathBuf,
-    pub directory: Directory,
+    pub way: Way,
     /// Groups with their roles.
     pub groups: Vec<(String, Vec<String>)>,
     every: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub enum Way {
+    Directory(Directory),
+    OpenId(OpenId),
 }
 
 /// Somebody who has signed in before.
@@ -199,14 +206,23 @@ impl Company {
             None => EVERY,
             Some(t) => t.parse().ok().filter(|m| (1..=60).contains(m)).ok_or("'pruefung_minuten' ist eine Zahl von 1 bis 60")?,
         };
-        let directory = match e.needed("art")?.as_str() {
-            "active-directory" => Directory::read(&mut e, &dir)?,
-            other => return Err(format!("'art: {other}' gibt es nicht. Möglich ist: active-directory")),
+        let way = match e.needed("art")?.as_str() {
+            "active-directory" => Way::Directory(Directory::read(&mut e, &dir)?),
+            kind @ ("entra" | "oidc") => Way::OpenId(OpenId::read(&mut e, kind, &dir)?),
+            other => return Err(format!("'art: {other}' gibt es nicht. Möglich sind: active-directory, entra, oidc")),
         };
         if let Some((key, node)) = e.0.first() {
             return Err(format!("Zeile {}: die Angabe '{key}' gibt es hier nicht", node.line));
         }
-        Ok(Company { dir, directory, groups, every: Duration::from_secs(every * 60) })
+        Ok(Company { dir, way, groups, every: Duration::from_secs(every * 60) })
+    }
+
+    /// Where people come from. In another place the same person has another identifier.
+    fn origin(&self) -> String {
+        match &self.way {
+            Way::Directory(d) => d.base.clone(),
+            Way::OpenId(o) => o.issuer.clone(),
+        }
     }
 
     /// The names of all groups in the file.
@@ -356,29 +372,47 @@ pub struct Checked {
     last: Instant,
     /// When it last did not answer.
     failed: Option<Instant>,
+    origin: String,
+    /// What the provider wants to see to tell again who it is.
+    token: Option<String>,
 }
 
 impl Checked {
-    pub fn new(found: Found) -> Checked {
-        Checked { found, last: Instant::now(), failed: None }
+    pub fn new(c: &Company, found: Found, token: Option<String>) -> Checked {
+        Checked { found, last: Instant::now(), failed: None, origin: c.origin(), token }
     }
 
     /// The roles they have now, or `None` if they have to sign in again. Asks the directory from
     /// time to time. Changed groups in the file count at once.
-    pub fn roles(&mut self, c: &Company, gate: &Arc<Gate>) -> Option<Vec<String>> {
-        self.roles_with(c, |id| {
-            let (c, id) = (c.clone(), id.to_string());
-            gate.ask(move || c.directory.look(&c, &id))
-        })
+    pub fn roles(&mut self, c: &Company, gate: &Arc<Gate>, seen: &Arc<Seen>) -> Option<Vec<String>> {
+        let (company, seen, token) = (c.clone(), seen.clone(), self.token.clone());
+        let mut new = None;
+        let roles = self.roles_with(c, |id| {
+            let id = id.to_string();
+            let (found, token) = gate.ask(move || match (&company.way, token) {
+                (Way::Directory(d), _) => Ok((d.look(&company, &id)?, None)),
+                (Way::OpenId(o), Some(t)) => o.look(&seen, &company.secret().map_err(Failed::Unknown)?, &t),
+                (Way::OpenId(_), None) => Err(Failed::Refused("neu anmelden".into())),
+            })?;
+            new = token;
+            Ok(found)
+        });
+        self.token = new.or(self.token.take());
+        roles
     }
 
     fn roles_with(&mut self, c: &Company, look: impl FnOnce(&str) -> Result<Found, Failed>) -> Option<Vec<String>> {
+        if self.origin != c.origin() {
+            return None;
+        }
         // The name can have been given free, and somebody else can have it by now.
         if c.people().ok()?.get(&self.found.name).is_none_or(|k| k.id != self.found.id) {
             return None;
         }
         let waits = self.failed.is_some_and(|f| f.elapsed() < AGAIN);
-        if self.last.elapsed() >= c.every && !waits {
+        // Some providers give nothing to ask again with. Then it lasts as long as if they did not answer.
+        let asks = self.token.is_some() || matches!(c.way, Way::Directory(_));
+        if self.last.elapsed() >= c.every && !waits && asks {
             match look(&self.found.id) {
                 Ok(f) if (&f.name, &f.id, &f.stamp) == (&self.found.name, &self.found.id, &self.found.stamp) => {
                     let known = c.admit(&f);
@@ -439,6 +473,11 @@ mod tests {
         let parse = |t: &str| Company::parse("zugang".into(), t).map(|_| ()).unwrap_err();
         for (from, to, says) in [
             ("active-directory", "ldap", "'art: ldap' gibt es nicht"),
+            ("active-directory", "entra", "'mandant' fehlt"),
+            ("active-directory", "entra\nmandant: common", "'mandant' ist die Verzeichnis-ID"),
+            ("active-directory", "oidc\naussteller: http://firma.test", "beginnt mit https"),
+            ("active-directory", "oidc\naussteller: https://firma.test\nseite: http://jssdb.firma.test", "'seite' ist die Adresse"),
+            ("active-directory", "oidc\naussteller: https://firma.test\nseite: https://jssdb.firma.test/\nanwendung: x", "die Angabe 'server' gibt es hier nicht"),
             ("basis: DC=firma,DC=test\n", "", "'basis' fehlt"),
             ("konto:", "conto:", "'konto' fehlt"),
             ("server: dc1.firma.test", "server: ldap://dc1", "'ldap://dc1' ist kein Name eines Servers"),
@@ -511,7 +550,7 @@ mod tests {
         let long_ago = |s: u64| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
         let anna = found("anna", "1", &["JSSDB Vertrieb"]);
         c.admit(&anna).unwrap();
-        let new = |minutes: u64| Checked { last: long_ago(minutes * 60), ..Checked::new(anna.clone()) };
+        let new = |minutes: u64| Checked { last: long_ago(minutes * 60), ..Checked::new(&c, anna.clone(), None) };
         let all = Some(vec!["nord".to_string(), "obst".to_string()]);
         let unknown = |_: &str| Err(Failed::Unknown("antwortet nicht".into()));
 
@@ -537,6 +576,10 @@ mod tests {
         assert_eq!(new(1).roles_with(&c, unknown), None);
         c.forget("chef", "anna").unwrap();
         c.admit(&anna).unwrap();
+        // Another directory.
+        let mut s = new(1);
+        s.origin = "DC=andere".into();
+        assert_eq!(s.roles_with(&c, unknown), None);
         // The file counts at once.
         let less = Company { groups: vec![("JSSDB Vertrieb".into(), vec!["nord".into()])], ..c.clone() };
         assert_eq!(new(1).roles_with(&less, unknown), Some(vec!["nord".into()]));

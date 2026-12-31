@@ -30,6 +30,7 @@ mod meaning;
 mod model;
 mod need;
 mod odbc;
+mod openid;
 mod planning;
 mod postgres;
 mod protocol;

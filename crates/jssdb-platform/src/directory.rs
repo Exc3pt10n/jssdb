@@ -24,7 +24,7 @@ pub struct Directory {
     /// The next one is asked if one does not answer.
     servers: Vec<String>,
     /// Where people and groups are searched.
-    base: String,
+    pub base: String,
     /// Who searches.
     account: String,
     /// The attribute that people are called by here.
