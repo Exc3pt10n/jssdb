@@ -430,17 +430,23 @@ impl Stream for Mqtt {
         Ok(out)
     }
 
-    fn forget(&mut self, table: &str, topic: &str) {
+    fn forget(&mut self, table: &str, topic: &str) -> bool {
         let key = self.place(table, topic);
         let dir = folder(&self.project, &key);
         if !dir.is_dir() || !matches!(Mailbox::at(dir.clone()).write(), Ok(Some(_))) {
-            return;
+            return false;
+        }
+        // What cannot be read is not thrown away either.
+        let nothing = |entries: &[Entry]| !entries.iter().any(|e| matches!(e, Entry::Message { .. }));
+        if !Mailbox::at(dir.clone()).read(0, usize::MAX).is_ok_and(|(entries, _)| nothing(&entries)) {
+            return true;
         }
         // Otherwise the broker would go on collecting for nobody. If it does not answer, it has to give up by itself.
         if let Ok(name) = name_at_broker(&Mailbox::at(dir.clone())) {
             let _ = Session::dial(&self.access).and_then(|mut s| s.greet(&self.access, Some(&name), false).map(|_| s.end()));
         }
         let _ = std::fs::remove_dir_all(dir);
+        false
     }
 
     fn read(&mut self, table: &str, topic: &str, from: &Positions, most: usize) -> Result<News, String> {

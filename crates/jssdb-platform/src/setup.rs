@@ -16,8 +16,11 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-/// As a word for a shell. Addresses contain `?`, `&` and `;`.
-fn word(text: &str) -> String {
+/// As a word for a shell, or what stands for it if shells would change it. Addresses contain `?`, `&` and `;`.
+fn word(text: &str, instead: &str) -> String {
+    if text.contains(['"', '$', '`', '!', '\n']) || text.ends_with('\\') {
+        return instead.into();
+    }
     if text.bytes().all(|b| b.is_ascii_alphanumeric() || b":/@.,-_".contains(&b)) { text.into() } else { format!("\"{text}\"") }
 }
 
@@ -39,15 +42,15 @@ fn told(all: &[String], what: &str) -> BTreeMap<String, String> {
 fn options(how: &str) -> String {
     for (end, option) in [(Trust::Unencrypted.shown(), " --unverschluesselt"), (Trust::Authority(String::new()).shown(), " --ca DATEI")] {
         if let Some(address) = how.strip_suffix(end) {
-            return word(address) + option;
+            return word(address, "ADRESSE") + option;
         }
     }
-    word(how)
+    word(how, "ADRESSE")
 }
 
 /// What the model needs or the protocol knows and this computer does not have, each with the command for it.
 pub fn missing(p: &Project) -> Result<Vec<String>, String> {
-    let shown = word(&p.root.display().to_string());
+    let shown = word(&p.root.display().to_string(), "PROJEKT");
     let notes: Vec<String> = lines(&p.root, None, i64::MAX, "daten", u32::MAX as usize)?.0.into_iter().rev().map(|l| l.text).collect();
     let mut out = Vec::new();
 
@@ -70,8 +73,8 @@ pub fn missing(p: &Project) -> Result<Vec<String>, String> {
             let (address, from) = rest.split_once(", von ").unwrap_or((rest, ""));
             let (from, option) = [" --unverschluesselt", " --ca DATEI"].iter().zip([Trust::Unencrypted.shown(), Trust::Authority(String::new()).shown()])
                 .find_map(|(o, end)| Some((from.strip_suffix(end)?, *o))).unwrap_or((from, ""));
-            let from = if from.is_empty() { String::new() } else { format!(" --von {}", word(from)) };
-            format!("{} --an {}{from}{option}", word(address), word(&to.replace(", ", ",")))
+            let from = if from.is_empty() { String::new() } else { format!(" --von {}", word(from, "ABSENDER")) };
+            format!("{} --an {}{from}{option}", word(address, "ADRESSE"), word(&to.replace(", ", ","), "EMPFAENGER"))
         });
         out.push(format!("Die Nachrichten '{name}'. Ohne sie erfährt dort niemand, wenn Daten nicht laden\n    jssdb app nachricht {shown} {name} {args}"));
     }
@@ -251,6 +254,7 @@ mod tests {
         let found = told(&all, "Quelle");
         assert_eq!(found.len(), 1);
         assert_eq!(options(&found["erp"]), "\"odbc:Driver={X};UID=a\" --unverschluesselt");
+        assert_eq!(options("odbc:Driver={X};UID=a$b (unverschlüsselt)"), "ADRESSE --unverschluesselt");
     }
 
     #[test]

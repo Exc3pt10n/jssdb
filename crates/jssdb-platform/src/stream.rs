@@ -48,8 +48,10 @@ pub trait Stream {
     fn topics(&mut self) -> Result<Vec<(String, Option<u64>)>, String>;
     /// Some messages to propose a model from. What can be had only once is kept for `table`.
     fn sample(&mut self, table: &str, topic: &str, most: usize) -> Result<Vec<Message>, String>;
-    /// There will be no such table after all.
-    fn forget(&mut self, _table: &str, _topic: &str) {}
+    /// There is no such table after all. Whether messages are kept for another try, since nobody can send them again.
+    fn forget(&mut self, _table: &str, _topic: &str) -> bool {
+        false
+    }
     /// The names of the values that tell one thing from another, if the source knows them.
     fn key(&mut self, _: &str) -> Result<Vec<String>, String> {
         Ok(Vec::new())
