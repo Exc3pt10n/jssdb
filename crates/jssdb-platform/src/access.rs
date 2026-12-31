@@ -103,17 +103,22 @@ impl<'a> Rights<'a> {
         if reach == Reach::Nothing {
             return None;
         }
-        Some((report.without(p, &self.hidden(name))?, reach))
+        let hidden = self.hidden(p, report, name);
+        Some((report.without(p, &hidden.iter().map(String::as_str).collect::<Vec<_>>())?, reach))
     }
 
     /// The `Kennzahlen` that are hidden in a report. The rows of all roles are in one sum, so a
     /// role shows one that another role hides only if it shows all the rows of that one, too.
-    fn hidden(&self, report: &str) -> Vec<&'a str> {
+    fn hidden(&self, p: &Project, report: &Report, name: &str) -> Vec<String> {
         let Rights::Roles(roles) = self else { return Vec::new() };
-        let roles: Vec<_> = roles.iter().filter(|r| r.0.reports.has(report)).collect();
-        let shows = |by: &(&Role, Limits), m: &str, of: &Limits| !by.0.hides(m) && (by.0.values.is_empty() || by.1 == *of);
-        let all = roles.iter().flat_map(|(r, limits)| r.hidden.iter().map(move |h| (limits, h.0.as_str())));
-        all.filter(|(r, m)| !roles.iter().any(|by| shows(by, m, r))).map(|(_, m)| m).collect()
+        // What a role hides includes what is computed from it, so no other role hides that in vain.
+        let roles: Vec<_> = roles.iter().filter(|r| r.0.reports.has(name)).map(|(r, limits)| {
+            let names: Vec<&str> = r.hidden.iter().map(|h| h.0.as_str()).collect();
+            (r, limits, report.parted(p, &names).1)
+        }).collect();
+        let shows = |m: &String, of: &Limits| roles.iter().any(|(by, limits, gone)| !gone.contains(m) && (by.values.is_empty() || *limits == of));
+        let all = roles.iter().flat_map(|(_, limits, gone)| gone.iter().map(move |m| (*limits, m)));
+        all.filter(|(limits, m)| !shows(m, limits)).map(|(_, m)| m.clone()).collect()
     }
 
     /// What they may see of a planning.
