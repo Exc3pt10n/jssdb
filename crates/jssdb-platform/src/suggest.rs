@@ -70,7 +70,12 @@ fn names_something(name: &str) -> bool {
         "nr", "no", "nummer", "number", "id", "code", "schluessel", "key", "plz", "zip", "jahr", "year", "monat", "month", "quartal",
         "quarter", "woche",
     ];
-    name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel"].iter().any(|e| p.ends_with(e)))
+    // Only in the singular: "kunden" and "auftraege" are rather counted.
+    const THINGS: [&str; 16] = [
+        "konto", "kostenstelle", "kostenart", "auftrag", "beleg", "position", "pos", "filiale", "kunde", "artikel", "lieferant", "rechnung",
+        "werk", "account", "order", "customer",
+    ];
+    THINGS.contains(&name) || name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel"].iter().any(|e| p.ends_with(e)))
 }
 
 /// Whether sums of a `Kennzahl` mean nothing.
@@ -233,6 +238,14 @@ pub struct Sample {
 pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes: &[u8]) -> Result<Suggestion, String> {
     propose(p, name, |questions| {
         let (format, part, records) = detect(file, sheet, bytes, questions)?;
+        // The next delivery of a table that is there already needs no model of its own.
+        let headings: HashSet<&str> = records[0].values.iter().map(|h| h.trim()).collect();
+        let mut same = p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw && t.origin.is_none() && t.fields.len() == headings.len());
+        if let Some((known, t)) = same.find(|(_, t)| t.fields.iter().all(|f| headings.contains(f.heading.trim()))) {
+            questions.push(format!(
+                "Die Datei hat dieselben Spalten wie die Tabelle '{known}'. Ist sie deren nächste Lieferung? Dann lösche die neuen Dateien wieder, lege sie als {} ab und führe das Projekt aus. Die alten Zeilen bleiben.",
+                t.file));
+        }
         let mut raw = format!("datei: {}\n", quote(file));
         let encoding = if format.latin { "windows-1252" } else { "utf-8" };
         if file_kind(file) == FileKind::Csv {

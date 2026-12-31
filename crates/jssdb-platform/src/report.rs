@@ -58,6 +58,8 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
     let within = if *reach == Reach::All { String::new() } else { format!(" WHERE {}", reach.condition(p)) };
     let sql = format!("SELECT {select} FROM {} AS sicht{within} GROUP BY {by} ORDER BY {by}", view_sql(p, &r.view.0, &read, day));
     let mut result = query(&sql, db)?;
+    // A view of several tables also has rows that say nothing about these Kennzahlen.
+    result.rows.retain(|l| l[traits.len()..].iter().any(|v| *v != Value::Null));
     if !r.plans.is_empty() {
         beside(p, r, &needed, reach, day, &mut result, db)?;
     }
