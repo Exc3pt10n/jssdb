@@ -191,6 +191,33 @@ impl Meaning {
     }
 }
 
+/// A value of type `ty` with this meaning as text, as `CAST(x AS VARCHAR)` gives it. Equal values give equal texts.
+pub fn to_text(meaning: Meaning, v: &Value) -> Value {
+    Value::Utf8(match (meaning, v) {
+        (_, Value::Null) => return Value::Null,
+        (Meaning::Date, Value::Int64(d)) => time::format_date(*d),
+        (Meaning::Timestamp, Value::Int64(t)) => time::format_timestamp(*t),
+        (Meaning::Decimal(scale), Value::Int64(v)) => decimal::format(*v, scale),
+        (_, Value::Float64(x)) => f64_text(*x),
+        (_, v) => v.to_string(),
+    })
+}
+
+/// The shortest digits that read back as `x`, with exponents as in `1e+20` and `1e-05`.
+pub fn f64_text(x: f64) -> String {
+    let s = match canonical_f64(x) {
+        x if x.is_nan() => return "nan".into(),
+        x => format!("{x:?}"),
+    };
+    match s.split_once('e') {
+        Some((digits, e)) => {
+            let (sign, e) = e.strip_prefix('-').map_or(('+', e), |e| ('-', e));
+            format!("{digits}e{sign}{e:0>2}")
+        }
+        None => s,
+    }
+}
+
 impl Field {
     pub fn new(name: impl Into<String>, ty: DataType, nullable: bool) -> Self {
         Field { name: name.into(), ty, nullable, meaning: Meaning::Plain }

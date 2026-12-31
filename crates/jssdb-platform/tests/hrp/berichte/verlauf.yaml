@@ -1,0 +1,13 @@
+bericht: verlauf
+titel: Erfüllungsgrad im Verlauf
+sicht: abgleich
+stichtag: waehlbar
+verlauf: {schritt: monat, anzahl: 12}
+zeilen: [orgeinheit]
+aufriss: [organisation, qualifikation, person, stelle]
+kennzahlen: [verlangt, erfuellt]
+berechnet:
+  luecken: {formel: verlangt - erfuellt, nachkommastellen: 0, bezeichnung: Lücken}
+  grad: {formel: 100 * erfuellt / verlangt, nachkommastellen: 1, einheit: "%", bezeichnung: Erfüllungsgrad}
+diagramm: {art: linien, kennzahlen: [grad]}
+zwischensummen: ja

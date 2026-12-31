@@ -1247,6 +1247,7 @@ name = "jssdb-jqir"
 version = "0.1.0"
 dependencies = [
  "jssdb-types",
+ "memchr",
  "regex",
 ]
 

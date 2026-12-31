@@ -387,15 +387,7 @@ pub(super) fn take<'a>(chunks: &[Chunk<'a>], c: usize, ty: DataType, rows: &[Ent
             };
             Data::Bool(k::pack(rows.len(), bit).into())
         }
-        DataType::Utf8 => Data::Str(
-            data.map(|(d, i)| match d {
-                Data::Str(s) => s[i].clone(),
-                Data::Dict(c, d) => Cow::Borrowed(d.get(c[i])),
-                Data::ConstStr(s) => Cow::Borrowed(*s),
-                _ => unreachable!("validated column types"),
-            })
-            .collect(),
-        ),
+        DataType::Utf8 => Data::Str(data.map(|(d, i)| d.shared(i)).collect()),
     };
     let nulls = chunks.iter().any(|k| k.cols[c].valid.is_some());
     let valid = |i: usize| {

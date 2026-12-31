@@ -8,4 +8,5 @@ license.workspace = true
 
 [dependencies]
 jssdb-types.workspace = true
+memchr = "2"
 regex = "1"

@@ -1,0 +1,6 @@
+tabelle: personen
+art: bestand
+schluessel: [person, gueltig_ab]
+felder: [gueltig_bis, person_name, vorname]
+gilt: {von: gueltig_ab, bis: gueltig_bis}
+aus: umrechnungen/personen.sql

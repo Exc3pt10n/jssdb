@@ -321,6 +321,7 @@ impl<'a> Lower<'a> {
             }
             Expr::If(..) => return Err("if".into()),
             Expr::DatePart(..) => return Err("part of a date".into()),
+            Expr::Concat(..) | Expr::ToText(..) => return Err("making texts".into()),
             Expr::Text(..) => return Err("text function".into()),
             Expr::ToF64(a) => {
                 let a = self.number(a, row)?.0;

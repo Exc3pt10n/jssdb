@@ -24,11 +24,11 @@ pub struct Token {
 const MAX_PARAMS: usize = 65_535;
 
 /// Longest first.
-const SYMBOLS: [&str; 17] =
-    ["::", "<=", ">=", "<>", "!=", "(", ")", ",", ".", ";", "*", "+", "-", "/", "=", "<", ">"];
+const SYMBOLS: [&str; 18] =
+    ["||", "::", "<=", ">=", "<>", "!=", "(", ")", ",", ".", ";", "*", "+", "-", "/", "=", "<", ">"];
 /// Checked before `SYMBOLS`, so that `a // b` or `a == b` is not misread.
-const UNSUPPORTED: [&str; 13] =
-    ["//", "||", "->", "<<", ">>", "==", "%", "^", "|", "&", "~", "[", "?"];
+const UNSUPPORTED: [&str; 12] =
+    ["//", "->", "<<", ">>", "==", "%", "^", "|", "&", "~", "[", "?"];
 
 pub fn lex(sql: &str) -> Res<Vec<Token>> {
     let mut out = Vec::new();
@@ -78,7 +78,7 @@ pub fn lex(sql: &str) -> Res<Vec<Token>> {
         } else if c.is_alphabetic() || c == '_' {
             pos += word_end(rest);
             Tok::Word(sql[start..pos].to_string())
-        } else if let Some(s) = UNSUPPORTED.iter().find(|s| rest.starts_with(**s)) {
+        } else if let Some(s) = UNSUPPORTED.iter().find(|s| rest.starts_with(**s) && !rest.starts_with("||")) {
             return unsupported(pos, format!("operator '{s}'"));
         } else if let Some(s) = SYMBOLS.iter().find(|s| rest.starts_with(**s)) {
             pos += s.len();

@@ -1,18 +1,19 @@
 //! Runs a report: rows and columns of `Merkmale`, with sums of `Kennzahlen`.
 
-use crate::access::Reach;
+use crate::access::{Reach, list_table};
 use crate::check::{limit_sql, running, texts, view_sql};
 use crate::database::{ident, query};
 use crate::convert::{UNIT, decimals};
 use crate::formula;
-use crate::hierarchy::Tree;
-use crate::model::{Chart, Convert, How, Limit, Project, Report, Sort, Type};
+use crate::hierarchy::{self, Tree};
+use crate::model::{Chart, Convert, Course, How, Limit, Project, Report, Sort, Type};
 use crate::planning::{Key, planned_by, planned_with_unit};
 use crate::structure::{Across, DEVIATION, Filled, Look, Rows, Spot, with_needs};
 use crate::total::{Figure, Totals, Unit};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// `Merkmale` and `Kennzahlen` of a line.
@@ -65,6 +66,8 @@ pub struct Choice {
     pub sort: Option<Option<Sort>>,
     /// One of the units that the model names for converting, or an empty text for those of the rows.
     pub unit: Option<String>,
+    /// Another day, if the report leaves it open.
+    pub day: Option<i64>,
 }
 
 /// The report with what a reader chose. They get only `Merkmale` that the model names for it,
@@ -72,6 +75,15 @@ pub struct Choice {
 pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String> {
     let mut r = find(p, name)?.clone();
     let known: Vec<String> = r.rows.iter().chain(&r.column).chain(&r.more).map(|t| t.0.clone()).collect();
+    if let Some(day) = choice.day {
+        if !r.any_day {
+            return Err("der Stichtag dieses Berichts steht fest".into());
+        }
+        r.day = Some(day);
+    }
+    if choice.rows.iter().flatten().any(|t| t == Course::DAY) && r.course.is_some() {
+        return Err("die Stichtage eines Verlaufs können nur in den Spalten stehen".into());
+    }
     let allowed = |t: &String| known.contains(t).then_some(()).ok_or_else(|| format!("nach '{t}' lässt sich dieser Bericht nicht aufteilen"));
     if let Some(rows) = &choice.rows {
         rows.iter().try_for_each(allowed)?;
@@ -90,6 +102,9 @@ pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String
             }
             r.convert = Some(Convert { to, ..all });
         }
+    }
+    if r.column.as_ref().is_none_or(|c| c.0 != Course::DAY) {
+        r.course = None;
     }
     if r.rows.is_empty() {
         return Err("ein Bericht braucht mindestens ein Merkmal in den Zeilen".into());
@@ -122,10 +137,12 @@ pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String
     }
     sortable(p, &r)?;
     for (t, limit) in &choice.filters {
-        if !known.iter().any(|k| p.base(k) == t) {
+        if !known.iter().any(|k| k == t || p.base(k) == t) {
             return Err(format!("nach '{t}' lässt sich dieser Bericht nicht filtern"));
         }
-        limit_sql(p, t, limit).map_err(|e| e.1)?;
+        if !p.hierarchies.contains_key(t) {
+            limit_sql(p, t, limit).map_err(|e| e.1)?;
+        }
         r.filters.push((t.clone(), 0, limit.clone()));
     }
     Ok(r)
@@ -143,9 +160,12 @@ const MAX_CHOICES: usize = 1000;
 
 /// The values of a `Merkmal` that a report has, as one writes and as one reads them, and whether
 /// there are more.
-pub fn values(p: &Project, name: &str, of: &str, reach: &Reach, db: &Database) -> Result<(Vec<(String, String)>, bool), String> {
-    let choice = Choice { rows: Some(vec![of.into()]), column: Some(None), ..Choice::default() };
+pub fn values(p: &Project, name: &str, of: &str, day: Option<i64>, reach: &Reach, db: &Database) -> Result<(Vec<(String, String)>, bool), String> {
+    let choice = Choice { rows: Some(vec![of.into()]), column: Some(None), day, ..Choice::default() };
     let r = Report { subtotals: false, sort: None, computed: Vec::new(), ..chosen(p, name, &choice)? };
+    if p.hierarchies.contains_key(of) {
+        return nodes(p, r, of, reach, db);
+    }
     if p.arranges(of) {
         return Err("filtern lässt sich nur nach Merkmalen".into());
     }
@@ -158,20 +178,45 @@ pub fn values(p: &Project, name: &str, of: &str, reach: &Reach, db: &Database) -
     Ok((found.lines.iter().take(MAX_CHOICES).map(one).collect(), found.lines.len() > MAX_CHOICES))
 }
 
+/// The nodes and values of a hierarchy that a report has, one below the other.
+fn nodes(p: &Project, mut r: Report, of: &str, reach: &Reach, db: &Database) -> Result<(Vec<(String, String)>, bool), String> {
+    let day = r.day.unwrap_or_else(today);
+    r.rows = vec![(p.base(of).into(), 0)];
+    let found = run(p, &r, reach, db)?;
+    let field = &found.rows[0];
+    let present: Vec<Value> = found.lines.iter().map(|l| l.0[0].clone()).collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for s in Tree::read(p, of, day, db)?.steps(&present) {
+        let (name, shown) = match s.node {
+            // No node of the tree, so nothing to filter by.
+            Some((name, _)) if name == hierarchy::REST => break,
+            Some(node) => node,
+            None => (field.show(&s.values[0]), show_with(field, &s.values[0], &found.texts[0])),
+        };
+        // What is booked on a node itself is below it, too.
+        if !out.iter().any(|(n, _)| *n == name) {
+            out.push((name, format!("{}{shown}", "\u{a0}\u{a0}\u{a0}".repeat(s.level))));
+        }
+    }
+    let more = out.len() > MAX_CHOICES;
+    out.truncate(MAX_CHOICES);
+    Ok((out, more))
+}
+
 pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<Pivot, String> {
     run(p, find(p, name)?, reach, db)
 }
 
 /// The report as text. The sums of everything follow, to be compared with the source, and
 /// what a chart of it would leave out: whoever builds it cannot always look at the page.
-pub fn as_text(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<String, String> {
-    let r = find(p, name)?;
+pub fn as_text(p: &Project, name: &str, day: Option<i64>, reach: &Reach, db: &Database) -> Result<String, String> {
+    let r = &chosen(p, name, &Choice { day, ..Choice::default() })?;
     let shown = run(p, r, reach, db)?;
     let mut out = shown.to_text();
     let summed = shown.lines.last().is_none_or(|(keys, _)| keys.is_empty()) && r.column.is_none();
-    // A figure that runs along the columns has no sum.
+    // A figure that runs along the columns has no sum, and days are not added up.
     let own = r.rows.iter().chain(&r.column).any(|(t, _)| p.structures.contains_key(t));
-    if !summed && !own && let Ok(total) = run(p, &r.total(), reach, db)
+    if !summed && !own && r.course.is_none() && let Ok(total) = run(p, &r.total(), reach, db)
         && total.lines.last().is_some_and(|(keys, _)| keys.is_empty())
     {
         let sums = total.measures.iter().enumerate().map(|(i, f)| (&f.name, total.cell(total.lines.len() - 1, i)));
@@ -234,7 +279,7 @@ impl Report {
 
     /// The same report with nothing across, and a last line that has the sum of everything.
     pub fn total(&self) -> Report {
-        Report { column: None, subtotals: true, sort: None, ..self.clone() }
+        Report { column: None, course: None, subtotals: true, sort: None, ..self.clone() }
     }
 }
 
@@ -281,7 +326,9 @@ pub fn sortable(p: &Project, r: &Report) -> Result<(), String> {
 fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>, totals: &Totals) -> Result<(Vec<Line>, bool), String> {
     let (rows, count) = (r.rows.len(), fields.len());
     // The figures of each group. Computed ones do not add up, so they are computed for the group.
-    let once = lines.iter().map(|(k, cells)| Ok((k.clone(), totals.sum(cells.chunks(count))?))).collect::<Result<_, String>>()?;
+    // Several days are no sum, so the last one decides about the order.
+    let from = |cells: &[Value]| if r.course.is_some() { cells.len() - count } else { 0 };
+    let once = lines.iter().map(|(k, cells)| Ok((k.clone(), totals.sum(cells[from(cells)..].chunks(count))?))).collect::<Result<_, String>>()?;
     let mut groups = Arranged { rows, totals, subtotals: true, tree: None, lines: Vec::new(), places: Vec::new(), starts: Vec::new(), blocks: 0 };
     groups.add(once, 0, Place::default())?;
     let mut fields = fields.to_vec();
@@ -347,7 +394,9 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     let columns = given.column.as_ref().and_then(|c| p.structures.get(&c.0));
     inner.filters.extend(columns.iter().flat_map(|s| s.scope.iter().cloned()));
     let r = &inner;
-    let traits: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| ident(p.base(t))).collect();
+    // A course has no Merkmal in the columns, but one query for each day.
+    let column = r.column.iter().filter(|_| r.course.is_none());
+    let traits: Vec<_> = r.rows.iter().chain(column.clone()).map(|(t, _)| ident(p.base(t))).collect();
     // What only formulas need is read too, and taken out at the end.
     let stored = p.view_columns(&r.view.0).measures;
     let mut hidden: Vec<&str> = Vec::new();
@@ -370,47 +419,71 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     let select: Vec<_> = traits.iter().cloned().chain(sums).collect();
     let (select, by) = (select.join(", "), traits.join(", "));
     let day = r.day.unwrap_or_else(today);
-    let needed: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| p.base(t)).collect();
-    let more: Vec<_> = reach.traits().into_iter().chain(r.filters.iter().map(|f| f.0.as_str())).collect();
-    let mut within = format!("({})", reach.condition(p));
-    for (t, _, limit) in &r.filters {
+    let days = r.course.as_ref().map(|c| c.days(day));
+    let needed: Vec<_> = r.rows.iter().chain(column).map(|(t, _)| p.base(t)).collect();
+    let more: Vec<_> = r.filters.iter().map(|f| p.base(&f.0)).collect();
+    let mut within = String::from("1 = 1");
+    let mut db = reach.with_lists(p, db)?;
+    for (i, (t, _, limit)) in r.filters.iter().enumerate() {
+        if p.hierarchies.contains_key(t) {
+            let Limit::Values(names) = limit else { return Err(format!("nach '{t}' filtert man mit Knoten")) };
+            let names: Vec<_> = names.iter().map(|n| n.0.clone()).collect();
+            let values = Tree::read(p, t, day, &db)?.values_of(&names);
+            let ty = p.traits.get(p.base(t)).map_or(Type::TEXT, |t| t.ty);
+            db.insert(format!("jssdb_filter_{i}"), list_table(&values, ty)?);
+            within.push_str(&format!(" AND {} IN (SELECT wert FROM jssdb_filter_{i})", ident(p.base(t))));
+            continue;
+        }
         within.push_str(&format!(" AND {}", limit_sql(p, t, limit).map_err(|e| e.1)?));
     }
-    let over = special.iter().flat_map(|s| s.total.over.as_ref().map(|o| &o.0).into_iter().chain(&s.unit)).map(String::as_str);
-    let read: Vec<_> = needed.iter().chain(&more).copied().chain(over).collect();
+    let db = &db;
+    let over = special.iter().flat_map(|s| s.total.over.as_ref().map(|o| &o.0).into_iter().chain(&s.unit)).cloned().collect::<Vec<_>>();
+    let read: Vec<_> = needed.iter().chain(&more).copied().chain(over.iter().map(String::as_str)).collect();
     let read = with_needs(p, &read);
-    let from = match &r.convert {
-        None => view_sql(p, &r.view.0, &read, day),
-        Some(c) => {
-            let read: Vec<_> = read.iter().copied().chain(c.needs(p)).collect();
-            let value = |m: &str| {
-                let convert = special.iter().any(|f| f.name == m && converted(f));
-                p.measure(&r.view.0, m).filter(|_| convert).and_then(|f| decimals(f.ty))
-            };
-            c.sql(p, &view_sql(p, &r.view.0, &read, day), &read, &measures.iter().map(|m| (*m, value(m))).collect::<Vec<_>>(), day)?
-        }
+    let value = |m: &str| {
+        let convert = special.iter().any(|f| f.name == m && converted(f));
+        p.measure(&r.view.0, m).filter(|_| convert).and_then(|f| decimals(f.ty))
     };
-    let from = format!("{from} AS sicht WHERE {within}");
+    let values: Vec<_> = measures.iter().map(|m| (*m, value(m))).collect();
     for f in &mut special {
         if r.converts(p, f).is_some() {
             f.unit = Some(UNIT.into());
         }
     }
-    let mut result = query(&format!("SELECT {select} FROM {from} GROUP BY {by} ORDER BY {by}"), db)?;
     // Nodes and what is left out are other sums than those over the last `Merkmale`.
     let plain = r.sort.is_none() && columns.is_none() && !r.rows.iter().any(|(t, _)| p.arranges(t));
     let prefixes: Vec<usize> = if r.subtotals { (0..=r.rows.len()).collect() } else { vec![r.rows.len()] };
-    let mut totals = Totals::read(&traits, r.rows.len(), plain.then_some(&prefixes), &special, &mut result.rows, &result.schema.fields, &from, db)?;
+    let on = |day| {
+        let from = match &r.convert {
+            None => view_sql(p, &r.view.0, &read, day, reach),
+            Some(c) => {
+                let read: Vec<_> = read.iter().copied().chain(c.needs(p)).collect();
+                c.sql(p, &view_sql(p, &r.view.0, &read, day, reach), &read, &values, day)?
+            }
+        };
+        let from = format!("{from} AS sicht WHERE {within}");
+        let mut result = query(&format!("SELECT {select} FROM {from} GROUP BY {by} ORDER BY {by}"), db)?;
+        let totals = Totals::read(&traits, r.rows.len(), plain.then_some(&prefixes), &special, &mut result.rows, &result.schema.fields, &from, db)?;
+        Ok((result, totals))
+    };
+    let (mut result, mut totals) = match &days {
+        None => on(day)?,
+        Some(days) => several(days, r.rows.len(), on)?,
+    };
+    let (by, traits) = (needed, r.rows.len() + usize::from(r.column.is_some()));
     // A view of several tables also has rows that say nothing about these Kennzahlen.
-    result.rows.retain(|l| l[traits.len()..].iter().any(|v| *v != Value::Null));
+    result.rows.retain(|l| l[traits..].iter().any(|v| *v != Value::Null));
     if !r.plans.is_empty() {
-        beside(p, r, &needed, (&within, &more), day, &mut result, &mut totals, db)?;
+        beside(p, r, &by, (&within, &more), (day, reach), &mut result, &mut totals, db)?;
     }
 
-    let (mut rows, mut all) = (r.rows.len(), traits.len());
+    let (mut rows, mut all) = (r.rows.len(), traits);
     let fields = &result.schema.fields;
     let mut across: Vec<Value> = Vec::new();
-    if r.column.is_some() {
+    if let Some(days) = days {
+        // Also those without any rows, so that all are equally far apart.
+        across.extend(days.into_iter().map(Value::Int64));
+    } else if r.column.is_some() {
         let mut order: Vec<Value> = result.rows.iter().map(|l| l[rows].clone()).collect();
         order.sort_by(compare);
         order.dedup();
@@ -433,7 +506,8 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
             cells[at * count..][..count].clone_from_slice(&l[all..]);
         }
     }
-    let mut texts: Vec<_> = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
+    let mut texts: Vec<_> = by.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
+    texts.resize_with(all, HashMap::new);
     let mut fields = fields.clone();
     let structure = structure.map(|(at, s, detail)| {
         let detail = detail.then(|| (fields.remove(at + 1), texts.remove(at + 1)));
@@ -540,9 +614,38 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The rows of a query for each of the days, with the day behind the first `rows` columns.
+fn several(days: &[i64], rows: usize, on: impl Fn(i64) -> Result<(QueryResult, Totals), String> + Sync) -> Result<(QueryResult, Totals), String> {
+    let mut out: Option<(QueryResult, Totals)> = None;
+    // Most of such a query runs on one core, so several of them side by side take little longer than one.
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let next = AtomicUsize::new(0);
+    let work = || std::iter::from_fn(|| days.get(next.fetch_add(1, Ordering::Relaxed)).map(|day| (*day, on(*day)))).collect::<Vec<_>>();
+    let mut found: Vec<_> = std::thread::scope(|s| {
+        let others: Vec<_> = (1..cores.min(days.len())).map(|_| s.spawn(work)).collect();
+        let own = work();
+        own.into_iter().chain(others.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))).collect()
+    });
+    found.sort_by_key(|f| f.0);
+    for (day, one) in found {
+        let (mut found, totals) = one?;
+        let (all, known) = out.get_or_insert_with(|| {
+            let mut schema = found.schema.clone();
+            schema.fields.insert(rows, Type::DATE.field(Course::DAY, false));
+            (QueryResult { schema, rows: Vec::new(), ordered: true }, Totals::default())
+        });
+        known.append(totals, day, &mut found.rows);
+        found.rows.iter_mut().for_each(|l| l.insert(rows, Value::Int64(day)));
+        all.rows.append(&mut found.rows);
+    }
+    let (mut out, totals) = out.ok_or("ein Verlauf braucht Tage")?;
+    out.rows.sort_by(|a, b| (0..=rows).map(|i| compare(&a[i], &b[i])).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
+    Ok((out, totals))
+}
+
 /// Put what is planned behind the `Kennzahl` that it is for. Lines that only a plan has are added.
-fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), day: i64, to: &mut QueryResult, totals: &mut Totals, db: &Database) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), on: (i64, &Reach), to: &mut QueryResult, totals: &mut Totals, db: &Database) -> Result<(), String> {
     let all = needed.len();
     let actual: BTreeMap<Key, Vec<Value>> = to.rows.drain(..).map(|mut l| {
         let sums = l.split_off(all);
@@ -555,8 +658,8 @@ fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), day
             let figure = p.figure(&r.view.0, of);
             let convert = figure.as_ref().and_then(|f| r.converts(p, f));
             let sums = match figure.and_then(|f| f.unit) {
-                Some(unit) => planned_with_unit(p, name, v, (needed, if convert.is_some() { UNIT } else { &unit }, convert), within, day, db)?,
-                None => planned_by(p, name, v, needed, within, day, db)?.into_iter().map(|(k, v)| (k, (v, Unit::Nothing))).collect(),
+                Some(unit) => planned_with_unit(p, name, v, (needed, if convert.is_some() { UNIT } else { &unit }, convert), within, on, db)?,
+                None => planned_by(p, name, v, needed, within, on, db)?.into_iter().map(|(k, v)| (k, (v, Unit::Nothing))).collect(),
             };
             plans.push((of, v, sums));
         }
