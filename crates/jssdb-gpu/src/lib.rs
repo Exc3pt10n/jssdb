@@ -132,6 +132,7 @@ impl GpuEngine {
         cancel.check()?;
         let start = Instant::now();
         plan.check_dependencies(db)?;
+        db.load_for(plan.root(), cancel)?;
         let program = match lower::lower(plan, db, &self.device.caps) {
             Ok(p) => p,
             Err(why) => return Ok(GpuOutcome::Unsupported(why)),

@@ -2,11 +2,11 @@
 #![allow(dead_code)]
 
 use jssdb_execution::{Backend, Limits, execute_with};
-use jssdb_persist::{Dir, DirFile, Store};
+use jssdb_persist::{Dir, DirFile, ReadAt, Store};
 use jssdb_server::{Options, Runner, ServerHandle, Writes, serve_writes};
 use jssdb_storage::load_csv;
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -25,6 +25,15 @@ pub struct Disk {
 
 pub struct Open(Disk, String);
 
+/// What a file contained when it was opened. Table files never change.
+struct Content(Vec<u8>);
+
+impl ReadAt for Content {
+    fn read_at(&self, offset: u64, mut out: &mut [u8]) -> io::Result<usize> {
+        out.write(&self.0[offset as usize..])
+    }
+}
+
 impl Disk {
     pub fn on_sync(&self, f: impl Fn() -> io::Result<()> + Send + Sync + 'static) {
         *self.on_sync.lock().unwrap() = Some(Arc::new(f));
@@ -42,6 +51,15 @@ impl Dir for Disk {
         let bytes = self.files.lock().unwrap().get(name).cloned().ok_or(io::ErrorKind::NotFound)?;
         let len = bytes.len() as u64;
         Ok((Box::new(io::Cursor::new(bytes)), len))
+    }
+    fn open_to_read(&self, name: &str) -> io::Result<(Box<dyn ReadAt>, u64)> {
+        let bytes = self.files.lock().unwrap().get(name).cloned().ok_or(io::ErrorKind::NotFound)?;
+        let len = bytes.len() as u64;
+        Ok((Box::new(Content(bytes)), len))
+    }
+    /// So that small tables are treated like large ones.
+    fn read_at_once(&self) -> u64 {
+        0
     }
     fn create(&self, name: &str) -> io::Result<Box<dyn DirFile>> {
         self.files.lock().unwrap().insert(name.into(), vec![]);
@@ -97,7 +115,9 @@ pub fn vectorized() -> Runner {
     Box::new(|p, db, _, cancel| execute_with(p, db, Backend::Vectorized(Default::default()), Limits::default(), cancel))
 }
 
+/// Forgets all columns that can be read again after each query, which nobody should notice.
 pub fn start_with(disk: &Disk, options: Options, read: Runner, write: Runner) -> ServerHandle {
+    let options = Options { cache_bytes: 0, ..options };
     serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), writes(disk, write), options, read).unwrap()
 }
 
@@ -110,7 +130,7 @@ pub fn writes(disk: &Disk, run: Runner) -> Writes {
 pub fn start_with_checkpoints(disk: &Disk, read: Runner, failed: mpsc::Sender<String>) -> ServerHandle {
     let checkpoint_failed = Box::new(move |e: &_| failed.send(format!("{e}")).unwrap());
     let writes = Writes { checkpoint_at: Some(1), checkpoint_failed, ..writes(disk, vectorized()) };
-    serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), writes, Options::default(), read).unwrap()
+    serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), writes, Options { cache_bytes: 0, ..Options::default() }, read).unwrap()
 }
 
 pub fn start(disk: &Disk, options: Options) -> ServerHandle {

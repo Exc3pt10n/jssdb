@@ -1,7 +1,9 @@
 //! Dictionary encoding: an alternative physical representation of utf8 columns.
 //! The logical schema, and with it every plan and result, stays the same.
 
+use crate::stored::Values;
 use crate::{Buffer, Text, Column, ColumnData, Database, Table, ZONE_ROWS, get_bit, parallel};
+use jssdb_types::DataType;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -102,30 +104,30 @@ impl Column {
             }
         }
         let data = ColumnData::Dictionary { codes: codes.into(), dictionary };
-        Some(Column { data, ..self.shell() })
+        Some(self.with(data))
     }
 
     /// The plain form of a dictionary-encoded column; `None` for any other.
     pub fn dictionary_decode(&self) -> Option<Column> {
+        self.plain_text().map(|data| self.with(data))
+    }
+}
+
+impl Values {
+    pub(crate) fn plain_text(&self) -> Option<ColumnData> {
         let ColumnData::Dictionary { .. } = &self.data else { return None };
         let (mut offsets, mut bytes) = (vec![0], String::new());
         for r in 0..self.len {
             bytes.push_str(self.text(r).unwrap_or(""));
             offsets.push(bytes.len());
         }
-        Some(Column { data: ColumnData::Utf8 { offsets: offsets.into(), bytes: bytes.into() }, ..self.shell() })
+        Some(ColumnData::Utf8 { offsets: offsets.into(), bytes: bytes.into() })
     }
 
-    /// Everything but the values, which are the same in any representation.
-    pub(crate) fn shell(&self) -> Column {
-        Column {
-            data: ColumnData::Bool(vec![]),
-            validity: self.validity.clone(),
-            len: self.len,
-            stats: self.stats.clone(),
-            zones: self.zones.clone(),
-            identity: crate::fresh_identity(),
-        }
+    /// A column with the same values in another representation.
+    pub(crate) fn with(&self, data: ColumnData) -> Column {
+        let (validity, stats, zones) = (self.validity.clone(), self.stats.clone(), self.zones.clone());
+        Column::own(Values { data, validity, len: self.len, stats, zones })
     }
 }
 
@@ -136,12 +138,16 @@ pub(crate) fn max_distinct(rows: usize) -> usize {
 
 impl Table {
     /// Dictionary-encode utf8 columns that have at least 16 rows per distinct
-    /// value, at most 65,536 distinct values, and get smaller by it.
+    /// value, at most 65,536 distinct values, and get smaller by it. Columns that are as in their file and not
+    /// loaded are left out, as they were encoded when they were written.
     pub fn encode_text(&mut self, name: &str) -> Vec<EncodingReport> {
-        let text = |c: &&Column| matches!(c.data, ColumnData::Utf8 { .. });
+        let text = |c: &&Column| c.ty == DataType::Utf8 && c.is_due() && matches!(c.data, ColumnData::Utf8 { .. });
         let threads = parallel::available().min(self.columns.iter().filter(text).count());
         let threads = if self.rows < ZONE_ROWS { 1 } else { threads };
         let encoded = parallel::map(self.columns.iter(), threads, |c| {
+            if !text(&c) {
+                return None;
+            }
             let start = Instant::now();
             Some((c.dictionary_encode(max_distinct(self.rows))?, start.elapsed()))
         });
@@ -177,7 +183,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jssdb_types::{DataType, Value};
+    use jssdb_types::Value;
 
     fn column(values: &[Option<&str>]) -> Column {
         let v = values.iter().map(|v| v.map_or(Value::Null, |s| Value::Utf8(s.into())));

@@ -86,7 +86,7 @@ fn log_name(disk: &Sim) -> String {
 fn survives(disk: &Sim, name: &str, content: Option<Vec<u8>>, want: &str, what: &str) -> bool {
     let copy = disk.fork();
     copy.put(name, content);
-    match copy.open() {
+    match copy.open_all() {
         Ok(s) => {
             assert_eq!(dump(s.database()), want, "{name}: {what}");
             true
@@ -102,7 +102,8 @@ fn flipped_bytes() {
     let want = states.last().unwrap();
     let log = log_name(&disk);
     let mut opened = 0;
-    for name in needed(&disk) {
+    for (name, at_once) in needed(&disk).into_iter().flat_map(|n| [(n.clone(), 0), (n, u64::MAX)]) {
+        disk.state().at_once = at_once;
         let good = disk.content(&name);
         for i in 0..good.len() {
             for mask in [1, 0x80, 0xff] {
@@ -115,7 +116,7 @@ fn flipped_bytes() {
             }
         }
     }
-    assert_eq!(opened, 60, "only damage to the final seal is harmless");
+    assert_eq!(opened, 120, "only damage to the final seal is harmless");
 }
 
 #[test]
@@ -180,6 +181,7 @@ fn damage_in_any_block_of_a_large_file() {
     let disk = Sim::new(1);
     let ints = Column::from_values(DataType::Int64, (0..300_000).map(Value::Int64)).unwrap();
     let schema = Schema::new(vec![Field::new("i", DataType::Int64, false)]);
+    disk.state().at_once = 0;
     let mut s = disk.open().unwrap();
     s.create_table("t", Table::new(schema, vec![ints]).unwrap()).unwrap();
     let want = dump(s.database());
@@ -277,7 +279,8 @@ fn hostile_files_with_valid_checksums() {
             b[48..52].copy_from_slice(&crc32c(&head).to_le_bytes());
             copy.put(&log, Some(b));
         }
-        match copy.open() {
+        copy.state().at_once = if i % 2 == 0 { 0 } else { u64::MAX };
+        match copy.open_all() {
             Ok(s) => {
                 check_derived(s.database());
                 opened[kind] += 1;

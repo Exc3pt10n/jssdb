@@ -7,6 +7,7 @@ mod crash;
 mod damage;
 mod data;
 mod disk;
+mod lazy;
 mod recover;
 mod salvage;
 mod sim;

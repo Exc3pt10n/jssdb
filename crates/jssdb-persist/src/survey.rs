@@ -6,7 +6,7 @@ use crate::dir::Dir;
 use crate::format::{BLOCK, corrupt};
 use crate::log::{self, Log};
 use crate::manifest::{Manifest, log_file};
-use crate::{Kept, Error, LOCK, MANIFEST, MANIFEST_COPY, Result, TableReport, TableState, count, is_new, load_tables, within};
+use crate::{Kept, Error, LOCK, MANIFEST, MANIFEST_COPY, Result, TableReport, TableState, count, is_new, Loaded, load_tables, within};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::ops::Range;
@@ -101,7 +101,7 @@ pub(crate) fn find(dir: &dyn Dir) -> Result<Found> {
         unknown.clear();
     }
 
-    let (_, mut tables) = load_tables(dir, &manifest)?;
+    let Loaded { mut tables, .. } = load_tables(dir, &manifest, true)?;
     let file = log_file(manifest.log);
     let (bytes, missing) = match log::read(dir, &file) {
         Ok(b) => (b, None),
