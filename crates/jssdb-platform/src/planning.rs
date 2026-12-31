@@ -543,7 +543,7 @@ pub fn set(name: &str, plan: &Planning, version: &str, new: &BTreeMap<Key, i64>,
     if !entries.is_empty() {
         append(name, version, &entries, user, store)?;
     }
-    let mut message = format!("Geänderte Werte: {}.", entries.len());
+    let mut message = format!("geänderte Werte: {}.", entries.len());
     if locked > 0 {
         message.push_str(&format!(" Gesperrt und deshalb geblieben: {locked}."));
     }

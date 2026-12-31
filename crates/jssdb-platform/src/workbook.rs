@@ -71,9 +71,9 @@ fn write(p: &Project, name: &str, version: &str, m: &Mask, locks: &Locks) -> Res
     let heads = headings(p, &traits);
     // `Merkmale` with texts get a second column for these.
     let mut columns: Vec<(usize, bool)> = Vec::new();
-    for i in 0..m.rows.len() {
+    for (i, texts) in m.texts[..m.rows.len()].iter().enumerate() {
         columns.push((i, false));
-        if !m.texts[i].is_empty() {
+        if !texts.is_empty() {
             columns.push((i, true));
         }
     }
@@ -300,7 +300,7 @@ pub fn load(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Ac
         let shown: Vec<_> = traits.iter().zip(key).map(|(f, v)| show_with(f, v, &none)).collect();
         done.message.push_str(&format!(" Davon bisher ohne Wert: {}, etwa {}.", new.len(), shown.join(", ")));
     }
-    done.message.insert_str(0, "Eingelesen. ");
+    done.message.insert_str(0, "Eingelesen, ");
     Ok(done)
 }
 
