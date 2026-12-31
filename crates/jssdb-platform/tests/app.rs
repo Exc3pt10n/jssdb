@@ -738,6 +738,39 @@ fn hierarchies_come_from_tables_too() {
 }
 
 #[test]
+fn a_running_sum_begins_anew_for_a_node_and_a_value_of_the_same_name() {
+    let f = with_hierarchy();
+    // C 10.000 in month 1, B 100 in month 1 and 1.000 in month 2.
+    f.write("p/hierarchien/sortiment.yaml", "hierarchie: sortiment\nmerkmal: produkt\nbaum:\n  C: [C]\n  B:\n    - B\n    - Frisch: [A]\n");
+    let report = |more: &str| {
+        f.write("p/berichte/summe.yaml", format!("bericht: summe\nsicht: s\nzeilen: [sortiment, monat]\nkennzahlen: [menge]\nberechnet: {{bisher: {{kumuliert: menge}}}}\n{more}"));
+        f.ok(&["bericht", "@p", "summe"]).lines().skip(1).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
+    };
+    f.ok(&["ausfuehren", "@p"]);
+    let want = ["C 1 10.000 10.000", "C 1 10.000 10.000", "B 1 111 111", "B 2 1.000 1.111", "B 1 100 100", "B 2 1.000 1.100", "Frisch 1 11 11", "A 1 11 11"];
+    assert_eq!(report(""), want);
+    let with_sums = report("zwischensummen: ja\n");
+    assert_eq!(with_sums.iter().filter(|l| !l.contains("Summe")).collect::<Vec<_>>(), want.iter().collect::<Vec<_>>());
+}
+
+#[test]
+fn a_value_that_a_table_spells_in_two_ways_does_not_count_twice() {
+    let f = with_hierarchy();
+    f.write("p/daten/h.csv", "knoten,eltern\n1,Q1\n01,Q1\n2,Q1\n");
+    f.write("p/tabellen/h_roh.yaml", "tabelle: h_roh\nart: rohdaten\ndatei: daten/h.csv\nfelder: {knoten: text, eltern: text}\n");
+    f.write("p/tabellen/h.yaml", "tabelle: h\nart: bestand\nschluessel: [knoten]\nfelder: [eltern]\naus: umrechnungen/h.sql\n");
+    f.write("p/umrechnungen/h.sql", "SELECT knoten, eltern FROM h_roh");
+    for n in ["knoten", "eltern"] {
+        f.write(&format!("p/merkmale/{n}.yaml"), format!("merkmal: {n}\ntyp: text\n"));
+    }
+    f.write("p/hierarchien/kalender.yaml", "hierarchie: kalender\nmerkmal: monat\ntabelle: h\n");
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [kalender]\nkennzahlen: [menge]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let out = f.app(&["bericht", "@p", "summe"]);
+    assert!(out.as_ref().is_err_and(|e| e.contains("'1' steht mehrfach in der Hierarchie 'kalender'")), "{out:?}");
+}
+
+#[test]
 fn a_sum_is_spread_below_a_node() {
     let f = with_hierarchy();
     f.ok(&["ausfuehren", "@p"]);
@@ -1208,6 +1241,32 @@ fn files_of_one_kind_are_deliveries_in_the_order_of_their_names() {
     f.change("p/tabellen/absatz_roh.yaml", "daten/absatz_*.csv", "daten*/absatz.csv");
     let e = f.app(&["pruefen", "@p"]).unwrap_err();
     assert!(e.contains("ein einziges *"), "{e}");
+}
+
+#[test]
+fn files_stay_the_same_deliveries_when_the_model_reads_their_names_differently() {
+    let f = Folder::new("renamed");
+    f.write("Absatz_2025.csv", "Produkt,Menge\nA,1\nB,1\n");
+    f.ok(&["vorschlag", "@p", "@Absatz_2025.csv"]);
+    // The same content under two names is two deliveries, if the name says something.
+    f.write("p/daten/absatz_2026.csv", "Produkt,Menge\nA,1\nB,1\n");
+    f.write("p/daten/absatz_2027.csv", "Produkt,Menge\nA,7\n");
+    let all = |jahr: &str| {
+        f.ok(&["ausfuehren", "@p"]);
+        f.query(&format!("SELECT ladung, {jahr}, COUNT(*) FROM absatz_roh GROUP BY ladung, {jahr} ORDER BY ladung"))
+    };
+    f.change("p/tabellen/absatz_roh.yaml", "felder:\n", "felder:\n  jahr: {typ: text, aus_dateiname: ja}\n");
+    assert_eq!(all("jahr"), ["1|2025|2", "2|2026|2", "3|2027|1"]);
+    // Another pattern, with which the * stands for something else.
+    f.change("p/tabellen/absatz_roh.yaml", "absatz_*.csv", "absatz_20*.csv");
+    assert_eq!(all("jahr"), ["1|25|2", "2|26|2", "3|27|1"]);
+    f.change("p/tabellen/absatz_roh.yaml", "absatz_20*.csv", "abs*.csv");
+    assert_eq!(all("jahr"), ["1|atz_2025|2", "2|atz_2026|2", "3|atz_2027|1"]);
+    f.change("p/tabellen/absatz_roh.yaml", "  jahr: {typ: text, aus_dateiname: ja}\n", "");
+    assert_eq!(all("'-'"), ["1|-|2", "2|-|2", "3|-|1"]);
+    assert_eq!(all("'-'"), ["1|-|2", "2|-|2", "3|-|1"]);
+    f.change("p/tabellen/absatz_roh.yaml", "felder:\n", "felder:\n  jahr: {typ: text, aus_dateiname: ja}\n");
+    assert_eq!(all("jahr"), ["1|atz_2025|2", "2|atz_2026|2", "3|atz_2027|1"]);
 }
 
 #[test]

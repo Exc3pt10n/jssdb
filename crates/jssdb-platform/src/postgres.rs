@@ -168,14 +168,14 @@ fn model_type(name: &str) -> Option<Type> {
 }
 
 impl Connection for Postgres {
-    fn tables(&mut self) -> Result<Vec<(String, u64)>, String> {
+    fn tables(&mut self) -> Result<Vec<(String, Option<u64>)>, String> {
         let sql = "SELECT format('%I.%I', n.nspname, c.relname), greatest(c.reltuples, 0)::bigint
             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
               AND has_schema_privilege(n.oid, 'USAGE') AND has_any_column_privilege(c.oid, 'SELECT')
             ORDER BY 1";
         let rows = self.0.query(sql, &[]).map_err(|e| message(&e))?;
-        Ok(rows.iter().map(|r| (r.get(0), r.get::<_, i64>(1).unsigned_abs())).collect())
+        Ok(rows.iter().map(|r| (r.get(0), Some(r.get::<_, i64>(1).unsigned_abs()))).collect())
     }
 
     fn describe(&mut self, table: &str) -> Result<Described, String> {
@@ -207,6 +207,21 @@ impl Connection for Postgres {
             return Err((None, "das ist keine Abfrage mit Spalten".into()));
         }
         Ok(s.columns().iter().map(|c| c.name().to_string()).collect())
+    }
+
+    fn ordered(&mut self, sql: &str, column: &str) -> Result<(), String> {
+        let s = self.0.prepare(sql).map_err(|e| message(&e))?;
+        let good = [
+            Native::INT2, Native::INT4, Native::INT8, Native::NUMERIC, Native::FLOAT4, Native::FLOAT8,
+            Native::DATE, Native::TIMESTAMP, Native::TIMESTAMPTZ,
+        ];
+        // A missing column is told by whoever reads it.
+        match s.columns().iter().find(|c| c.name() == column) {
+            Some(c) if !good.contains(base(c.type_())) => Err(format!(
+                "'neu_ab' geht nicht mit der Spalte \"{column}\", weil sie in der Quelle vom Typ {} ist und anders sortiert wird. \
+                 Wandle sie in der Abfrage um, etwa mit CAST({} AS bigint)", c.type_().name(), ident(column))),
+            _ => Ok(()),
+        }
     }
 
     fn read(&mut self, sql: &str, columns: &[&str], from: Option<(&str, &str)>, limit: Option<u32>, row: &mut dyn FnMut(Texts)) -> Result<(), String> {

@@ -25,6 +25,7 @@ jssdb-jit = { path = "crates/jssdb-jit" }
 jssdb-gpu = { path = "crates/jssdb-gpu" }
 jssdb-engine = { path = "crates/jssdb-engine" }
 jssdb-platform = { path = "crates/jssdb-platform" }
+jssdb-odbc = { path = "crates/jssdb-odbc" }
 mimalloc = "0.1"
 
 [profile.release]

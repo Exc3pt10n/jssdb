@@ -148,6 +148,8 @@ pub struct Layout<'a> {
     pub across: bool,
     /// How many `Merkmale` a full line has.
     pub rows: usize,
+    /// In order, the first of all lines that differ only in the last `Merkmal`.
+    pub starts: &'a [usize],
     /// Keys and cells; every line has `fields.len()` cells for each value across.
     pub lines: &'a mut [(Vec<Value>, Vec<Value>)],
     pub fields: &'a mut Vec<Field>,
@@ -190,8 +192,8 @@ impl Layout<'_> {
                     Ok::<_, String>(sum.clone())
                 };
                 let mut new = Vec::new();
-                let mut run: (&[Value], Value) = (&[], Value::Null);
-                for (keys, cells) in &*self.lines {
+                let mut run = Value::Null;
+                for (at, (keys, cells)) in self.lines.iter().enumerate() {
                     if self.across {
                         let mut sum = Value::Null;
                         new.push(cells.chunks(count).map(|c| next(&mut sum, &c[i])).collect::<Result<_, _>>()?);
@@ -199,11 +201,10 @@ impl Layout<'_> {
                         // A sum over all of them is where the running one ended.
                         new.push(vec![cells[i].clone()]);
                     } else {
-                        let outer = &keys[..self.rows - 1];
-                        if run.0 != outer {
-                            run = (outer, Value::Null);
+                        if self.starts.binary_search(&at).is_ok() {
+                            run = Value::Null;
                         }
-                        new.push(vec![next(&mut run.1, &cells[i])?]);
+                        new.push(vec![next(&mut run, &cells[i])?]);
                     }
                 }
                 (Field { name: c.name.clone(), ..self.fields[i].clone() }, new)
