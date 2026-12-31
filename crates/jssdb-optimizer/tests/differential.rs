@@ -407,8 +407,9 @@ fn shared_parts_keep_the_rows() {
             let vectorized = Backend::Vectorized(VectorOptions::default().with_threads(2).with_batch(64));
             let parts = repeated_eagerly(v, &db);
             let got = match share(v, &parts, &db, vectorized, Limits::default(), &Cancel::new()).unwrap() {
-                Some((rest, db)) => {
+                Some(p) => {
                     shared += 1;
+                    let (rest, db) = (p.plan, p.db);
                     assert_eq!(rest.output_schema(), v.output_schema(), "case {id}");
                     execute(&rest, &db, vectorized, Limits::default())
                 }
@@ -421,4 +422,35 @@ fn shared_parts_keep_the_rows() {
     }
     println!("{cases} plans, {shared} shared, {filled} with rows, {failed} raised errors");
     assert!(shared * 3 > cases && filled * 5 > cases && failed > 0);
+}
+
+/// 0.0 and -0.0 are equal, but what comes of dividing by them is not.
+#[test]
+fn parts_that_differ_in_the_sign_of_a_zero_are_not_shared() {
+    let fields = vec![Field::new("k", DataType::Int64, false), Field::new("x", DataType::Float64, false)];
+    let rows: Vec<_> = (0..20).map(|i| vec![Value::Int64(i % 3), Value::Float64(i as f64 + 1.0)]).collect();
+    let mut db = Database::default();
+    db.insert("t", Table::from_rows(fields, &rows).unwrap());
+    let part = |zero: f64| {
+        let m = Expr::Arith(ArithOp::Div, Box::new(col(1)), Box::new(float(zero)));
+        scan("t", &[0, 1]).aggregate(vec![("k", col(0))], vec![agg("m", AggFunc::Min, Some(m))])
+    };
+    let one = |zero| part(zero).project(vec![("m", col(1))]);
+    let plan = Node::Union { inputs: vec![one(0.0), one(0.0), one(-0.0)] };
+    let v = validate(plan.into_plan(&db), &db).unwrap();
+    let parts = repeated_eagerly(&v, &db);
+    assert_eq!(parts.len(), 1);
+    let p = share(&v, &parts, &db, Backend::Reference, Limits::default(), &Cancel::new()).unwrap().unwrap();
+    let got = execute(&p.plan, &p.db, Backend::Reference, Limits::default()).unwrap();
+    let want: Vec<_> = (0..9).map(|i| vec![Value::Float64(if i < 6 { f64::INFINITY } else { f64::NEG_INFINITY })]).collect();
+    assert_eq!(got.rows, want);
+
+    // Nor are conditions taken out of an OR because of it.
+    let by = |zero: f64, k| {
+        let x = Expr::Arith(ArithOp::Div, Box::new(col(1)), Box::new(float(zero)));
+        and(cmp(CmpOp::Gt, x, float(0.0)), cmp(CmpOp::Eq, col(0), int(k)))
+    };
+    let v = validate(scan("t", &[0, 1]).filter(or(by(0.0, 1), by(-0.0, 2))).into_plan(&db), &db).unwrap();
+    let count = |v: &ValidatedPlan| execute(v, &db, Backend::Reference, Limits::default()).unwrap().rows.len();
+    assert_eq!((count(&v), count(&rewrite_eagerly(&v, &db, &Statistics::default(), 1))), (7, 7));
 }

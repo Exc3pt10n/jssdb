@@ -4,6 +4,7 @@
 //! counted before they are allocated, texts and other small pieces after each batch.
 
 use crate::Limits;
+use jssdb_storage::{Column, Table};
 use jssdb_types::{Error, Result, Value};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -131,6 +132,15 @@ pub fn heap(v: &Value) -> usize {
 /// A row of boxed values without its texts, with something for the allocator.
 pub fn row_bytes(columns: usize) -> usize {
     size_of::<Vec<Value>>() + 16 + columns * size_of::<Value>()
+}
+
+pub fn rows_bytes(rows: &[Vec<Value>]) -> usize {
+    rows.iter().map(|r| row_bytes(r.len()) + r.iter().map(heap).sum::<usize>()).sum()
+}
+
+/// A table that only the query sees.
+pub fn table_bytes(t: &Table) -> usize {
+    t.columns().iter().map(Column::heap_bytes).sum()
 }
 
 #[cfg(test)]

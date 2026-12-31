@@ -1,6 +1,6 @@
 //! Tables that a plan computes by itself, see `Recursion`.
 
-use crate::memory::{Memory, heap, row_bytes};
+use crate::memory::{Memory, rows_bytes, table_bytes};
 use crate::{Backend, Limits, execute_with, row_cmp};
 use jssdb_jqir::{Node, Plan, ValidatedPlan, validate};
 use jssdb_storage::{Database, Table};
@@ -30,16 +30,23 @@ impl PartialEq for Row {
 }
 impl Eq for Row {}
 
+/// A plan on a database that has parts of the original one as tables.
+pub struct Prepared {
+    pub plan: ValidatedPlan,
+    pub db: Database,
+    /// What these tables leave of the memory that the query may take.
+    pub limits: Limits,
+}
+
 /// Compute the recursive tables of a plan. The rest of the plan is then an ordinary one on a database
 /// that has them. `None` if there are none.
-pub fn recursions(plan: &ValidatedPlan, db: &Database, backend: Backend, limits: Limits, cancel: &Cancel) -> Result<Option<(ValidatedPlan, Database)>> {
+pub fn recursions(plan: &ValidatedPlan, db: &Database, backend: Backend, limits: Limits, cancel: &Cancel) -> Result<Option<Prepared>> {
     if plan.plan().recursions.is_empty() {
         return Ok(None);
     }
     plan.check_dependencies(db)?;
     let (mut db, mut tables) = (db.clone(), plan.plan().tables.clone());
-    let memory = Memory::new(limits);
-    let mut held = memory.nothing();
+    let mut kept = 0;
     for r in &plan.plan().recursions {
         let part = |root: &Node, tables: &[(String, u64)], db: &Database| {
             validate(Plan { tables: tables.to_vec(), recursions: vec![], root: root.clone() }, db)
@@ -48,9 +55,11 @@ pub fn recursions(plan: &ValidatedPlan, db: &Database, backend: Backend, limits:
         let mut schema = first.output_schema().clone();
         schema.fields.iter_mut().for_each(|f| f.nullable = true);
         tables.push((r.name.clone(), schema.fingerprint()));
+        let memory = Memory::new(limits.less(kept)?);
+        let mut held = memory.nothing();
         let mut seen: BTreeSet<Row> = BTreeSet::new();
         let mut all: Vec<Vec<Value>> = Vec::new();
-        let mut new = execute_with(&first, &db, backend, limits, cancel)?.rows;
+        let mut new = execute_with(&first, &db, backend, limits.less(kept)?, cancel)?.rows;
         let mut step = None;
         for round in 0.. {
             new.iter_mut().flatten().for_each(|v| if let Value::Float64(x) = v { *x = canonical_f64(*x) });
@@ -58,7 +67,7 @@ pub fn recursions(plan: &ValidatedPlan, db: &Database, backend: Backend, limits:
                 new.retain(|row| seen.insert(Row(row.clone())));
             }
             let copies = if r.distinct { 3 } else { 2 };
-            held.add(copies * new.iter().map(|r| row_bytes(r.len()) + r.iter().map(heap).sum::<usize>()).sum::<usize>())?;
+            held.add(copies * rows_bytes(&new))?;
             if new.is_empty() {
                 break;
             }
@@ -72,10 +81,12 @@ pub fn recursions(plan: &ValidatedPlan, db: &Database, backend: Backend, limits:
                 Some(step) => step,
                 none => none.insert(part(&r.step, &tables, &db)?),
             };
-            new = execute_with(step, &db, backend, limits, cancel)?.rows;
+            new = execute_with(step, &db, backend, limits.less(kept + held.bytes())?, cancel)?.rows;
         }
-        db.insert(r.name.clone(), Table::from_rows(schema.fields, &all)?);
+        let table = Table::from_rows(schema.fields, &all)?;
+        kept += table_bytes(&table);
+        db.insert(r.name.clone(), table);
     }
     let root = plan.plan().root.clone();
-    Ok(Some((validate(Plan { tables, recursions: vec![], root }, &db)?, db)))
+    Ok(Some(Prepared { plan: validate(Plan { tables, recursions: vec![], root }, &db)?, db, limits: limits.less(kept)? }))
 }

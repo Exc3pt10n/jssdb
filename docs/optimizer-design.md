@@ -57,8 +57,8 @@ Apart from that, other joins than inner ones keep their order, and filters stay 
 Parts that occur more than once in the rewritten plan, such as a `WITH` that is used twice, are computed once (`shared.rs`,
 and `share` in `jssdb-execution`). This is done for the largest parts that group, join or number rows, if they are
 estimated to yield at most 200,000 rows and to take clearly more work than keeping these. They become tables that only
-this query sees. If computing one fails or yields more than a million rows, the plan runs as a whole. The memory limit
-applies while a part is computed, but does not count the kept rows afterwards.
+this query sees. They count towards its memory limit until it ends. If computing one fails, or there is not enough memory
+with them, the plan runs as a whole.
 
 Errors are part of the result, so no rewrite may evaluate a fallible expression on more or on
 fewer rows. Only i64 arithmetic can fail in an expression. Hence:
