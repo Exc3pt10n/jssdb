@@ -138,12 +138,13 @@ pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String
         r.sort = None;
     }
     sortable(p, &r)?;
+    let day = r.day.unwrap_or_else(today);
     for (t, limit) in &choice.filters {
         if !known.iter().any(|k| k == t || p.base(k) == t) {
             return Err(format!("nach '{t}' lässt sich dieser Bericht nicht filtern"));
         }
         if !p.hierarchies.contains_key(t) {
-            limit_sql(p, t, limit).map_err(|e| e.1)?;
+            limit_sql(p, t, limit, day).map_err(|e| e.1)?;
         }
         r.filters.push((t.clone(), 0, limit.clone()));
     }
@@ -430,7 +431,8 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     let days = r.course.as_ref().map(|c| c.days(day));
     let needed: Vec<_> = r.rows.iter().chain(column).map(|(t, _)| p.base(t)).collect();
     let more: Vec<_> = r.filters.iter().map(|f| p.base(&f.0)).collect();
-    let mut within = String::from("1 = 1");
+    let mut lists = String::from("1 = 1");
+    let mut limits = Vec::new();
     let mut db = reach.with_lists(p, db)?;
     for (i, (t, _, limit)) in r.filters.iter().enumerate() {
         if p.hierarchies.contains_key(t) {
@@ -439,11 +441,13 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
             let values = Tree::read(p, t, day, &db)?.values_of(&names);
             let ty = p.traits.get(p.base(t)).map_or(Type::TEXT, |t| t.ty);
             db.insert(format!("jssdb_filter_{i}"), list_table(&values, ty)?);
-            within.push_str(&format!(" AND {} IN (SELECT {LISTED} FROM jssdb_filter_{i})", ident(p.base(t))));
+            lists.push_str(&format!(" AND {} IN (SELECT {LISTED} FROM jssdb_filter_{i})", ident(p.base(t))));
             continue;
         }
-        within.push_str(&format!(" AND {}", limit_sql(p, t, limit).map_err(|e| e.1)?));
+        limits.push((t, limit));
     }
+    // A period is another one on each day of a course.
+    let within = |day| limits.iter().try_fold(lists.clone(), |all, (t, l)| Ok::<_, String>(format!("{all} AND {}", limit_sql(p, t, l, day).map_err(|e| e.1)?)));
     let db = &db;
     let over = special.iter().flat_map(|s| s.total.over.as_ref().map(|o| &o.0).into_iter().chain(&s.unit)).cloned().collect::<Vec<_>>();
     let read: Vec<_> = needed.iter().chain(&more).copied().chain(over.iter().map(String::as_str)).collect();
@@ -469,7 +473,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
                 c.sql(p, &view_sql(p, &r.view.0, &read, day, reach), &read, &values, day)?
             }
         };
-        let from = format!("{from} AS sicht WHERE {within}");
+        let from = format!("{from} AS sicht WHERE {}", within(day)?);
         let mut result = query(&format!("SELECT {select} FROM {from} GROUP BY {by} ORDER BY {by}"), db)?;
         let totals = Totals::read(&traits, r.rows.len(), plain.then_some(&prefixes), &special, &mut result.rows, &result.schema.fields, &from, db)?;
         Ok((result, totals))
@@ -482,7 +486,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     // A view of several tables also has rows that say nothing about these Kennzahlen.
     result.rows.retain(|l| l[traits..].iter().any(|v| *v != Value::Null));
     if !r.plans.is_empty() {
-        beside(p, r, &by, (&within, &more), (day, reach), &mut result, &mut totals, db)?;
+        beside(p, r, &by, (&within(day)?, &more), (day, reach), &mut result, &mut totals, db)?;
     }
 
     let (mut rows, mut all) = (r.rows.len(), traits);

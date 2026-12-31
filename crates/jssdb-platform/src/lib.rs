@@ -26,6 +26,7 @@ mod locks;
 mod meaning;
 mod model;
 mod odbc;
+mod period;
 mod planning;
 mod postgres;
 mod protocol;

@@ -8,7 +8,7 @@ use crate::check::{Attributes, limit_sql};
 use crate::database::ident;
 use crate::formula::{Expr, number};
 use crate::hierarchy::REST;
-use crate::model::{Line as Row, Planning, Project, Selected, Structure, Type};
+use crate::model::{Limit, Line as Row, Planning, Project, Selected, Structure, Type};
 use crate::planning::{Cell, CellUnit, FormLine, Key, NodeLine, Place};
 use crate::report::{Line, compare, show_with, today};
 use crate::total::{Totals, Unit, Units};
@@ -22,21 +22,26 @@ pub const DEVIATION: &str = " Abweichung zu ";
 pub const MAX_LINES: usize = 60;
 
 impl Structure {
+    /// The conditions of `umfang` and of all lines.
+    pub fn limits(&self) -> impl Iterator<Item = &(String, usize, Limit)> {
+        let lines = self.lines.iter().flat_map(|l| if let Selected::Rows { any, .. } = &l.what { &any[..] } else { &[] });
+        self.scope.iter().chain(lines.flatten())
+    }
+
     /// The `Merkmale` that decide on the lines of a row.
     pub fn needs(&self) -> Vec<&str> {
-        let lines = self.lines.iter().flat_map(|l| if let Selected::Rows { any, .. } = &l.what { &any[..] } else { &[] });
-        let mut out: Vec<&str> = lines.flatten().chain(&self.scope).map(|l| l.0.as_str()).chain(self.detail.iter().map(|d| d.0.as_str())).collect();
+        let mut out: Vec<&str> = self.limits().map(|l| l.0.as_str()).chain(self.detail.iter().map(|d| d.0.as_str())).collect();
         out.sort_unstable();
         out.dedup();
         out
     }
 
-    /// SQL for the number whose bits are the lines that select a row.
-    fn sql(&self, p: &Project) -> Result<String, String> {
+    /// SQL for the number whose bits are the lines that select a row on a day.
+    fn sql(&self, p: &Project, day: i64) -> Result<String, String> {
         let mut sum = vec!["0".to_string()];
         for (i, l) in self.lines.iter().enumerate() {
             let Selected::Rows { any, .. } = &l.what else { continue };
-            let one = |all: &Vec<_>| Ok::<_, String>(format!("({})", conditions(p, all)?.join(" AND ")));
+            let one = |all: &Vec<_>| Ok::<_, String>(format!("({})", conditions(p, all, day)?.join(" AND ")));
             let any = any.iter().map(one).collect::<Result<Vec<_>, _>>()?;
             sum.push(format!("CASE WHEN {} THEN {} ELSE 0 END", any.join(" OR "), 1i64 << i));
         }
@@ -45,8 +50,8 @@ impl Structure {
 }
 
 /// SQL for conditions that must all hold.
-pub fn conditions(p: &Project, all: &[(String, usize, crate::model::Limit)]) -> Result<Vec<String>, String> {
-    all.iter().map(|(of, _, limit)| limit_sql(p, of, limit).map_err(|e| e.1)).collect()
+pub fn conditions(p: &Project, all: &[(String, usize, Limit)], day: i64) -> Result<Vec<String>, String> {
+    all.iter().map(|(of, _, limit)| limit_sql(p, of, limit, day).map_err(|e| e.1)).collect()
 }
 
 /// The names of `needed` with what structures among them need.
@@ -55,10 +60,10 @@ pub fn with_needs<'a>(p: &'a Project, needed: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// `rows`, SQL in parentheses, with a column for each structure in `needed`.
-pub fn with_columns(p: &Project, rows: String, needed: &[&str]) -> String {
+pub fn with_columns(p: &Project, rows: String, needed: &[&str], day: i64) -> String {
     let mut found: Vec<&str> = needed.iter().copied().filter(|n| p.structures.contains_key(*n)).collect();
     found.dedup();
-    found.into_iter().fold(rows, |rows, n| match p.structures[n].sql(p) {
+    found.into_iter().fold(rows, |rows, n| match p.structures[n].sql(p, day) {
         Ok(sql) => format!("(SELECT *, {sql} AS {} FROM {rows} AS ohne_struktur)", ident(n)),
         // The model was checked. The query says which column is missing.
         Err(_) => rows,
@@ -374,7 +379,7 @@ impl<'a> Form<'a> {
     /// One bit for each line that selects a row. `key` may have more values than the row.
     fn bits(&self, key: &[Value]) -> i64 {
         let known = self.attributes.of(&key[..self.rows]);
-        let meets = |(t, _, limit): &(String, usize, crate::model::Limit)| limit.has(known.get(t.as_str()), self.p.traits.get(t).map_or(Type::TEXT, |t| t.ty));
+        let meets = |(t, _, limit): &(String, usize, Limit)| limit.has(known.get(t.as_str()), self.p.traits.get(t).map_or(Type::TEXT, |t| t.ty));
         let selects = |l: &Row| matches!(&l.what, Selected::Rows { any, .. } if any.iter().any(|all| all.iter().all(meets)));
         self.of.lines.iter().enumerate().filter(|(_, l)| selects(l)).map(|(i, _)| 1 << i).sum()
     }
