@@ -571,10 +571,12 @@ fn unchanged(seen: &str, measure: &Field, mut current: i64, turned: bool) -> Res
 }
 
 /// Split a total in proportion to weights, exactly to the last digit. `None` if they say nothing
-/// about proportions: all are 0, or some are negative and others positive.
+/// about proportions: all are 0, or negative and positive ones cancel each other out so far that small
+/// parts of a sum would become large. Some deductions beside revenue are no reason to refuse.
 fn split(total: i64, weights: &[i64]) -> Option<Vec<i64>> {
     let sum: i128 = weights.iter().map(|w| i128::from(*w)).sum();
-    if sum == 0 || weights.iter().any(|w| (*w < 0) != (sum < 0) && *w != 0) {
+    let size: i128 = weights.iter().map(|w| i128::from(*w).abs()).sum();
+    if sum == 0 || (sum.abs() != size && 2 * sum.abs() <= size) {
         return None;
     }
     // Each share is rounded down. What is left goes to those that lost most.
@@ -976,13 +978,15 @@ mod tests {
         assert_eq!(split(100, &[-1, -3, 0]).unwrap(), [25, 75, 0]);
         assert_eq!(split(0, &[5, 7]).unwrap(), [0, 0]);
         assert_eq!((split(5, &[0, 0]), split(5, &[1, -1]), split(5, &[3, -1])), (None, None, None));
+        assert_eq!(split(200, &[90, 20, -10]).unwrap(), [180, 40, -20]);
+        assert_eq!(split(-10, &[-7, 1, 0]).unwrap(), [-12, 2, 0]);
         let mut seed = 7u64;
         let mut random = |limit: u64| {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             (seed >> 33) % limit
         };
         for _ in 0..2000 {
-            let weights: Vec<i64> = (0..=random(9)).map(|_| random(1000) as i64).collect();
+            let weights: Vec<i64> = (0..=random(9)).map(|_| random(1000) as i64 - 150).collect();
             let total = random(1 << 30) as i64 - (1 << 29);
             let Some(shares) = split(total, &weights) else { continue };
             let sum: i64 = weights.iter().sum();
