@@ -201,7 +201,9 @@ FROM absatz_roh GROUP BY 1, 2
 SELECT produkt, produktname, produktgruppe FROM produkte_roh
 ```
 
-`COALESCE(x, 0)` ersetzt leere Werte, `a || '-' || b` verbindet Texte, Zahlen und Daten zu einem Text.
+`COALESCE(x, 0)` ersetzt leere Werte, `a || '-' || b` verbindet Texte, Zahlen und Daten zu einem Text, `LPAD(nr, 4, '0')` füllt auf.
+
+Dauer zwischen zwei Zeitpunkten: `EXTRACT(EPOCH FROM ende - beginn) / 3600` in Stunden. `DATE_DIFF('day', beginn, ende)` zählt Kalendertage.
 
 Gib Zahlen und Daten schon in den Rohdaten den richtigen Typ. Geht das nicht, macht `CAST(x AS BIGINT)`, `DECIMAL(18, 2)` oder `DATE` sie aus Text, `TRY_CAST` lässt Unlesbares leer. Monate wie `01.2027` sind dort `typ: datum` mit `datumsformat: MM.JJJJ`, `EXTRACT` wie oben macht daraus 202701.
 

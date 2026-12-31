@@ -9,7 +9,7 @@ mod validate;
 
 pub use binary::{decode, encode};
 pub use text::{parse, print};
-pub use textfn::{Like, MAX_REGEXES, Replace, Slots, TextFn, lower, substring, upper};
+pub use textfn::{Like, MAX_PAD, MAX_REGEXES, Replace, Slots, TextFn, lower, pad, substring, upper};
 pub use validate::{ValidatedPlan, expr_field, node_schema, node_width, validate};
 
 use jssdb_types::{DataType, Meaning, Reading, Schema, Value};

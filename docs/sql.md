@@ -39,9 +39,11 @@ LIMIT n [OFFSET m]
 - `COUNT(*)`, `COUNT`, `COUNT(DISTINCT x)`, `SUM`, `MIN`, `MAX`, `AVG`.
 - Dates and timestamps: `DATE '2013-07-14'`, `TIMESTAMP '2013-07-14 20:38:47'`,
   `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year', t)`,
+  `DATE_DIFF('unit', a, b)`, also `DATEDIFF`, with the same units: how many of them begin after `a` and up to `b`, so it is 1 hour from 9:59 to 10:01, and only for `week` how often seven days have passed,
+  `EXTRACT(EPOCH FROM b - a)`, the seconds between two points in time as f64, and `EXTRACT(EPOCH FROM t)` or `EPOCH(t)`, those since 1970,
   `TO_DATE('text', 'format')` and `TO_TIMESTAMP('text', 'format')` of constants, a date plus or
   minus days, the days between two dates, `t + INTERVAL '3' DAY` and, for constant dates, `MONTH` and `YEAR`.
-- `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `x::type` means the same. Except for texts, `BIGINT` and `BOOLEAN`
+- `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `x::type` means the same. `INTEGER` is read as `BIGINT`. Except for texts, `BIGINT` and `BOOLEAN`
   are accepted only for a value that already has the type or for `NULL`.
 - `CAST(x AS VARCHAR)` or `TEXT` of every type: `2027-01-31`, `2027-01-31 10:00:00.25`, `1.50` for a decimal with two places, `true`, `1.0` and `1e+20` for f64.
 - `CAST(text AS type)` to `BIGINT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIMESTAMP` and `BOOLEAN`, spaces around it aside. Too many decimal
@@ -57,6 +59,7 @@ LIMIT n [OFFSET m]
   `CONCAT(a, b, ...)` leaves out what is NULL.
 - `LOWER(s)`, `UPPER(s)`.
 - `SUBSTRING(s FROM a FOR b)` or `SUBSTRING(s, a, b)`, the length being optional, for constant positions from 1.
+- `LPAD(s, length, fill)` and `RPAD`, which also cut longer texts, for a constant length up to 1,000 and a constant fill. Other types become texts first.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
 - `WITH RECURSIVE r AS (SELECT ... UNION [ALL] SELECT ... FROM r JOIN ...)`: the last part runs again and again on the rows that
   the round before added, until there are none. It reads `r` once, in `FROM`, and has no grouping, window function, outer join, `ORDER BY` or `LIMIT`.
@@ -130,7 +133,7 @@ DROP TABLE [IF EXISTS] table
 crashes. DIR must exist, but may be empty. A server accepts these statements [if told to](server.md#creating-and-replacing-tables).
 
 - Types are `BIGINT`, `DOUBLE`, `VARCHAR` or `TEXT`, `BOOLEAN`, `DATE`, `TIMESTAMP` and `DECIMAL(digits, places)`. `INTEGER`, `FLOAT` and
-  `VARCHAR(20)` are refused, because the limits they promise would not be kept.
+  `VARCHAR(20)` are refused here, because the limits they promise would not be kept.
 - `AS SELECT` takes any query. Its output names become the column names. **Every column can then be NULL**, as in DuckDB and
   PostgreSQL, even if the query yields none. To have `NOT NULL`, create the table with columns and fill it with `INSERT ... SELECT`.
 - `OR REPLACE` exchanges the table with all its rows and columns in one step. The query may read the table itself and sees its old rows.

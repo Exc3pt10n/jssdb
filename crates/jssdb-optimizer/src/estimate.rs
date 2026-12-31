@@ -676,6 +676,7 @@ fn shape_expr(e: &Expr) -> u64 {
             TextFn::Upper => (17, false),
             TextFn::Replace(_) => (13, false),
             TextFn::Substring { .. } => (15, false),
+            TextFn::Pad { .. } => (24, false),
         },
         Expr::Concat(..) => (21, false),
         Expr::ToText(..) => (22, false),
