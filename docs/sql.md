@@ -47,7 +47,7 @@ LIMIT n [OFFSET m]
 - `(SELECT ...)` as a value.
 - Window functions in `SELECT` and `ORDER BY`: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG(x [, rows])`, `LEAD(x [, rows])` and
   `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each with `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS UNBOUNDED PRECEDING])`.
-- `ROUND(x, places)` of i64 and decimals, the same as `CAST(x AS DECIMAL(18, places))`. With fewer places a half is rounded away from zero, as in PostgreSQL and DuckDB.
+- `ROUND(x, places)` of i64 and decimals, the same as `CAST(x AS DECIMAL(18, places))`. With fewer places a half is rounded away from zero, as in PostgreSQL and DuckDB. A division of decimals directly inside of it, such as `ROUND(amount * part / total, 2)`, is computed on integers and exact.
 - `LOWER(s)`, `UPPER(s)`.
 - `SUBSTRING(s FROM a FOR b)` or `SUBSTRING(s, a, b)`, the length being optional, for constant positions from 1.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.

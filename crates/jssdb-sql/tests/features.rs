@@ -146,6 +146,19 @@ fn decimals() {
         ["0.3 -0.3 11 -10.5 10.5000", "-10.3 10.3 0 0.1 -0.0500", "0.3 -0.3 11 -10.5 10.5000"]);
     assert_eq!(rows("SELECT round(NULL * p, 1) FROM m WHERE id = 1"), ["NULL"]);
     assert_eq!(rows("SELECT round(sum(p * r), 2) FROM m"), ["11.81"]);
+    // A division that is rounded is exact: 10.50 * k / n and -0.05 * k / n, halves away from zero.
+    for k in [1i64, 7, 13, -29] {
+        for n in [3i64, 7, -8, 1000] {
+            let exact = |cents: i64| {
+                let (a, b) = (cents * k * 10, n);
+                let v = (2 * a.abs() + b.abs()) / (2 * b.abs()) * a.signum() * b.signum();
+                format!("{}{}.{:03}", if v < 0 { "-" } else { "" }, v.abs() / 1000, v.abs() % 1000)
+            };
+            let sql = format!("SELECT round(p * {k} / {n}, 3), CAST(p * {k} / {n} AS DECIMAL(12,3)) FROM m WHERE id < 3 ORDER BY id");
+            assert_eq!(rows(&sql), [1050, -5].map(|c| format!("{0} {0}", exact(c))), "{sql}");
+        }
+    }
+    assert_eq!(rows("SELECT round(p / r, 1), round(id / r, 2) FROM m ORDER BY id"), ["84.0 8.00", "NULL NULL", "10.5 3.00"]);
     // Every result counts for the common scale, wherever it stands.
     let each = |e: &str| rows(&format!("SELECT {e} FROM m ORDER BY id")).join(" ");
     assert_eq!(each("CASE id WHEN 1 THEN 0.005 WHEN 2 THEN 0.05 ELSE p END"), "0.005 0.050 10.500");

@@ -1602,7 +1602,16 @@ impl Compiler<'_> {
                 chain(parts, build::or)
             }
             Kind::Cast(x, to) => {
-                let x = self.bind(x, ctx)?;
+                let x = match (&x.kind, to) {
+                    (Kind::Arith(ArithOp::Div, a, b), Type::Decimal(places)) => {
+                        let (a, b) = (self.bind(a, ctx)?, self.bind(b, ctx)?);
+                        if is_number(&a) && is_number(&b) && (is_decimal(&a) || is_decimal(&b)) && let (Some(a), Some(b)) = (as_decimal(&a), as_decimal(&b)) {
+                            return self.quotient(pos, a, b, *places);
+                        }
+                        arith(x.pos, ArithOp::Div, a, b)?
+                    }
+                    _ => self.bind(x, ctx)?,
+                };
                 self.cast(pos, x, *to)?
             }
             Kind::Case(operand, whens, other) => self.case(pos, operand.as_deref(), whens, other.as_deref(), ctx)?,
@@ -1671,6 +1680,25 @@ impl Compiler<'_> {
                 None => return semantic(pos, "window functions are only allowed in SELECT and ORDER BY"),
             },
         })
+    }
+
+    /// A division of decimals that is rounded anyway, on integers. An f64 in between would not be exact.
+    fn quotient(&mut self, pos: usize, (a, i): (Bound, u8), (b, j): (Bound, u8), to: u8) -> Res<Bound> {
+        let int = |v| literal(Value::Int64(v));
+        let whole = |b: Bound| Bound { ty: Some(Type::Int64), ..b };
+        let shift = |b: Bound, places: u8| match places {
+            0 => Ok(whole(b)),
+            n if n > decimal::MAX_SCALE => unsupported(pos, "a division with that many decimal places"),
+            n => arith(pos, ArithOp::Mul, whole(b), int(decimal::power(n))),
+        };
+        let (up, down) = (j + to, i);
+        let (a, b) = (shift(a, up.saturating_sub(down))?, shift(b, down.saturating_sub(up))?);
+        self.copies(pos, &a, 3)?;
+        self.copies(pos, &b, 4)?;
+        let whole = arith(pos, ArithOp::Div, a.clone(), b.clone())?;
+        let rest = arith(pos, ArithOp::Sub, a, arith(pos, ArithOp::Mul, whole.clone(), b.clone())?)?;
+        let half = arith(pos, ArithOp::Div, arith(pos, ArithOp::Mul, rest, int(2))?, b)?;
+        Ok(Bound { ty: Some(Type::Decimal(to)), ..arith(pos, ArithOp::Add, whole, half)? })
     }
 
     fn cast(&mut self, pos: usize, x: Bound, to: Type) -> Res<Bound> {
