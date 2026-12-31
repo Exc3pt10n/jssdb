@@ -769,6 +769,8 @@ From a typed value to a form with new sums, without browser and network: 10 mill
 
 Before [grouping by packed keys](decisions.md#experiments), computing all sums anew took 146 ms on this machine. Keeping the sums that cannot change still saves more than half of the time. The programs are `measure_planning.rs` and `measure_planning.py` in `crates/jssdb-platform/examples`.
 
+Queries of reports, forms and rules that join a table of at least 20,000 rows go through the [optimizer](optimizer-design.md#rewrites). A report over 5M rows with five small tables of master data (4 threads, cloud) took 15 instead of 112 ms with a filter on two of them, and about as long as before without a filter. What fills a table is run as it is written, because the order of its rows is kept.
+
 ## Users and roles
 
 Without users nobody has to sign in, and whoever uses this computer may do everything. The first `jssdb app nutzer PROJECT NAME --rollen ROLE,ROLE` changes that: from then on the page asks for name and password. The command prints a random password once; people change it on the page. `--rollen` alone changes the roles of somebody, `--neues-passwort` replaces the password, `--loeschen` removes them. What they planned stays, also a draft that they never published: whoever gets the same name later finds it, so give a name to one person only. All of this works while the platform runs and holds from the next request on.

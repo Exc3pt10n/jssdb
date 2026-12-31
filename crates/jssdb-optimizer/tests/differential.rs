@@ -286,7 +286,7 @@ fn campaign(part: u64) {
 #[test] fn random_plans_2() { campaign(2) }
 #[test] fn random_plans_3() { campaign(3) }
 
-/// Trees of inner joins with picked columns and filters in between, in any order.
+/// Trees of inner and left joins with picked columns and filters in between, in any order.
 #[test]
 fn join_orders_keep_the_rows() {
     let cases = env("JSSDB_CASES", 6_000) / 4;
@@ -325,12 +325,17 @@ fn join_orders_keep_the_rows() {
             let pairs: Vec<_> = (0..a.fields.len()).flat_map(|x| (0..b.fields.len()).map(move |y| (x, y)))
                 .filter(|(x, y)| a.fields[*x].ty == b.fields[*y].ty).collect();
             let on: Vec<_> = (0..1 + r.below(8) / 6).map(|_| r.pick(&pairs)).collect();
-            let mut n = left.join(right, &on);
+            let kind = if r.chance(30) { JoinKind::Left } else { JoinKind::Inner };
+            let both = Schema::new(a.fields.iter().chain(&b.fields).cloned().collect());
+            let condition = (kind == JoinKind::Left && r.chance(30)).then(|| expr(&mut r, &both, DataType::Bool, 2));
+            let mut n = left.join_as(kind, right, &on, condition);
             let s = schema_of(&n, &db);
             if r.chance(40) {
                 let other: Vec<_> = (0..s.fields.len()).filter(|c| s.fields[*c].ty == DataType::Int64).collect();
                 let (x, y) = (col(r.pick(&other)), col(r.pick(&other)));
-                n = n.filter(match r.below(4) {
+                n = n.filter(match r.below(6) {
+                    4 => expr(&mut r, &s, DataType::Bool, 3),
+                    5 => is_null(col(r.below(s.fields.len()))),
                     0 => or(cmp(CmpOp::Lt, x, y), is_null(col(r.below(s.fields.len())))),
                     1 => cmp(CmpOp::Lt, arith(ArithOp::Add, x, int(1)), y),
                     2 => cmp(CmpOp::Ne, x, int(1)),
