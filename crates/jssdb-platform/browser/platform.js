@@ -1,0 +1,59 @@
+"use strict";
+
+const { test: base, expect } = require("playwright/test");
+const { spawn } = require("node:child_process");
+const { once } = require("node:events");
+const fs = require("node:fs");
+const path = require("node:path");
+const readline = require("node:readline");
+
+const test = base.extend({
+  /** A running platform with a loaded project that belongs to this test alone. */
+  platform: async ({ browser }, use, info) => {
+    const { binary, root, project: template, passwords } = JSON.parse(process.env.JSSDB_BROWSER_TESTS);
+    const project = path.join(root, info.testId);
+    fs.cpSync(template, project, { recursive: true });
+    const server = spawn(binary, ["app", "starten", project, "--port", "0"], { stdio: ["ignore", "pipe", "inherit"] });
+    const ended = once(server, "exit");
+    const lines = readline.createInterface({ input: server.stdout });
+    const [first] = await Promise.race([once(lines, "line"), ended.then(([code]) => { throw new Error(`the platform ended with ${code}`); })]);
+    const url = /https?:\/\/\S+/.exec(first)[0];
+    const problems = [];
+    const contexts = [];
+    /** A browser of its own, so several people can work at once. */
+    const visit = async (options = {}) => {
+      const context = await browser.newContext({ ...info.project.use, ...options, baseURL: url });
+      contexts.push(context);
+      const page = await context.newPage();
+      page.on("pageerror", (e) => problems.push(e.message));
+      return page;
+    };
+    const signIn = async (name, hash = "", options = {}) => {
+      const page = await visit(options);
+      await page.goto(`/${hash}`);
+      await fillLogin(page, name, passwords[name]);
+      await expect(page.locator("#nutzer")).toHaveText(name);
+      return page;
+    };
+    await use({ project, passwords, visit, signIn });
+    await Promise.all(contexts.map((c) => c.close()));
+    server.kill();
+    await ended;
+    expect(problems, "errors in the scripts of the page").toEqual([]);
+  },
+});
+
+async function fillLogin(page, name, password) {
+  await page.getByLabel("Name").fill(name);
+  await page.getByLabel("Passwort").fill(password);
+  await page.getByRole("button", { name: "Anmelden" }).click();
+}
+
+/** The rows of a table as texts. */
+const rows = (page) => page.locator("#inhalt table tbody tr");
+
+/** Expect a table with exactly these rows, each given as its cells. */
+const expectRows = async (page, expected) =>
+  expect.poll(() => rows(page).evaluateAll((all) => all.map((row) => [...row.cells].map((c) => c.textContent.trim())))).toEqual(expected);
+
+module.exports = { test, expect, fillLogin, rows, expectRows };

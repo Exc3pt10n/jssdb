@@ -157,7 +157,15 @@ function showApp() {
 
 /** Which page the address names, and what `app` says about it. */
 function place() {
-  let [kind, name, ...more] = location.hash.slice(1).split("/").map(decodeURIComponent);
+  const plain = (part) => {
+    try {
+      return decodeURIComponent(part);
+    } catch {
+      // A damaged address. As it stands it names no page, and everything else goes on.
+      return part;
+    }
+  };
+  let [kind, name, ...more] = location.hash.slice(1).split("/").map(plain);
   if (!name) [kind, name] = app.uebersichten.length ? ["uebersicht", app.uebersichten[0][0]] : app.berichte.length ? ["bericht", app.berichte[0][0]] : ["planung", app.planungen[0]?.name];
   const entry = kind === "planung" ? app.planungen.find((p) => p.name === name) : app[kind === "bericht" ? "berichte" : "uebersichten"].find(([n]) => n === name);
   return { kind, name, more, entry };
@@ -943,7 +951,7 @@ function showMask(at, m, unasked = false) {
     return line;
   });
   foldable(m.daten.map((d, i) => [lines[i], d]), m.hierarchie, m.struktur);
-  const bottom = el("tr", {}, ...m.zeilen.map((_, i) => el("th", { className: "summe links", textContent: i ? "" : "Summe" })));
+  const bottom = el("tr", {}, ...m.zeilen.map((_, i) => el("th", { scope: "row", className: "summe links", textContent: i ? "" : "Summe" })));
   const every = m.zeilen.map(() => ALL);
   m.summen.forEach((cell, column) => bottom.append(field(cell, m.spalte ? [...every, m.werte[column]] : every, m.daten.length, column)));
   if (m.spalte) bottom.append(field(m.gesamt, [...every, ALL], m.daten.length, m.summen.length));

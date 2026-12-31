@@ -1,0 +1,10 @@
+tabelle: umsatz_roh
+art: rohdaten
+datei: daten/umsatz_*.csv
+falsche_zeilen: aussortieren
+felder:
+  region: text
+  produkt: text
+  monat: ganzzahl
+  umsatz: dezimal(15,2)
+  marge: dezimal(15,2)

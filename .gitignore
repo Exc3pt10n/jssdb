@@ -1,3 +1,5 @@
 /target
 /tools
+/crates/jssdb-platform/browser/node_modules
+/crates/jssdb-platform/browser/results
 /benchmarks/data

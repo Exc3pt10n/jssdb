@@ -1,0 +1,7 @@
+{
+  "name": "jssdb-browser-tests",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "scripts": { "test": "playwright test" },
+  "devDependencies": { "playwright": "1.63.0" }
+}
