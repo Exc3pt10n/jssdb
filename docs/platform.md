@@ -317,6 +317,7 @@ For the course of something over time put it in `zeilen`, for a comparison the `
 The chart stands above the table, and readers can choose another one or none. Lines and columns run along the `Merkmal` in `spalten`, with a series for each row. Without one, and always with `balken`, they run along the rows.
 
 - Each `Kennzahl` has a plot of its own, because amounts and prices do not share an axis. Plan values stand beside what they plan, on the same scale.
+- A click on a bar, column or point filters the report by what it stands for, in a tile as well, where it opens the report. On a phone the first touch shows the values and the second one filters. With the keyboard, the arrows go through the values and Enter filters. The back button of the browser undoes it.
 - At most 8 series, the largest ones. The chart says so if there are more. Of a hierarchy it shows the uppermost level, and never sums.
 - Along the axis stand the values that the data has. A month without any rows leaves no gap.
 
@@ -333,7 +334,7 @@ kacheln:                     # one tile per report, in this order
 
 Every report of an overview must have the `Merkmale` in `filter` among its `zeilen`, `spalten` or `aufriss`. Otherwise a tile would silently show other numbers than its neighbours. The choice is in the address, and a tile takes it along to its report.
 
-The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. A tile leads to its report.
+The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. The title of a tile leads to its report. Tiles leave out the decimals of sums from 10,000 on, and the pointer shows them in full. If a report needs more than two charts, its tile shows one at a time, with a list of the figures to choose from.
 
 ### Master data
 
