@@ -525,6 +525,20 @@ fn large_input_paths_match_reference() {
         plans.push(all().sort(vec![key(3, true)]).slice(skip, count).aggregate(vec![], every()));
     }
     plans.push(all().project(vec![("b", odd()), ("n", is_null(col(3)))]).sort(vec![key(0, true)]));
+    // The first rows, when most of the table need not be read for them. Its order is that of the first column.
+    for (column, descending, nulls_first) in (0..5).flat_map(|c| [(c, true, true), (c, true, false), (c, false, true), (c, false, false)]) {
+        let first = |n: Node, column| n.sort(vec![SortKey { column, descending, nulls_first }, key(0, true)]).slice(2, 5);
+        plans.push(first(all(), column));
+        plans.push(first(all().filter(cmp(CmpOp::Gt, col(4), int(70_000))), column));
+        plans.push(first(all().filter(odd()), column));
+        let named = || vec![("other", col(0)), ("key", col(column)), ("half", to_f64(col(4))), ("s", col(2))];
+        plans.push(first(all().project(named()).filter(cmp(CmpOp::Ne, col(2), float(3.0))), 1));
+        plans.push(first(Node::Union { inputs: vec![all().filter(cmp(CmpOp::Lt, col(0), int(70_000))), all()] }, column));
+        // This fails in one row that is none of the first.
+        let mut wrong = named();
+        wrong.push(("e", arith(ArithOp::Div, int(1), arith(ArithOp::Sub, col(0), int(100_000)))));
+        plans.push(first(all().project(wrong), 1));
+    }
     plans.push(all().sort(vec![key(3, true)]).limit(70_000).aggregate(vec![("k", col(1))], every()));
     for &op in CmpOp::ALL {
         for c in [-1, 0, 65_535, 65_536, 131_072, ROWS - 1, ROWS] {
@@ -592,6 +606,49 @@ fn large_input_paths_match_reference() {
         let v = validate(p.into_plan(&db), &db).unwrap();
         let got = execute(&v, &db, Backend::Vectorized(VectorOptions::default()), Limits::default()).unwrap();
         assert_eq!(got.rows, vec![vec![Value::Int64(pairs)]]);
+    }
+}
+
+/// Hardly any text comes twice, so workers scatter rows, and with less memory use temporary files. Texts are copied if
+/// they are short, and begin or end so in some of the inputs.
+#[test]
+fn many_different_texts_match_reference() {
+    const ROWS: i64 = 200_000;
+    let mut r = Rng(11);
+    let fields = vec![Field::new("a", DataType::Utf8, true), Field::new("b", DataType::Utf8, false), Field::new("n", DataType::Int64, false)];
+    let rows: Vec<Vec<Value>> = (0..ROWS).map(|i| {
+        let i = if r.chance(5) { i / 2 } else { i };
+        let a = match i {
+            _ if r.chance(2) => Value::Null,
+            0..100_000 => Value::Utf8(format!("ä{i}")),
+            _ => Value::Utf8(format!("{i} with much more text than would be copied")),
+        };
+        vec![a, Value::Utf8(if i % 3 == 0 { String::new() } else { format!("{}", i / 7) }), Value::Int64(i)]
+    }).collect();
+    let mut db = Database::default();
+    db.insert("t", Table::from_rows(fields, &rows).unwrap());
+    let all = || scan("t", &[0, 1, 2]);
+    let aggs = || vec![agg("n", AggFunc::Count, None), agg("s", AggFunc::Sum, Some(col(2))), agg("lo", AggFunc::Min, Some(col(1)))];
+    let key = |column, descending| SortKey { column, descending, nulls_first: descending };
+    let plans = [
+        all().aggregate(vec![("a", col(0))], aggs()),
+        all().aggregate(vec![("a", col(0)), ("b", col(1))], aggs()).sort(vec![key(2, true), key(0, false)]).limit(7),
+        all().aggregate(vec![("b", col(1)), ("i", col(2))], aggs()).sort(vec![key(0, true), key(1, false)]).limit(20_000),
+        all().filter(cmp(CmpOp::Lt, col(2), int(50_000))).project(vec![("k", col(0))]).join(all(), &[(0, 0)]).aggregate(vec![("b", col(2))], vec![agg("n", AggFunc::Count, None)]),
+        all().sort(vec![key(1, true), key(0, true)]).slice(3, 9),
+    ];
+    let pieces = streamed(&db, &mut Rng(3));
+    for p in plans {
+        let v = validate(p.clone().into_plan(&db), &db).unwrap();
+        // The reference joins every row with every other one.
+        let backend = if print(v.plan()).contains("join") { Backend::Vectorized(VectorOptions::portable().with_threads(1)) } else { Backend::Reference };
+        let want = execute(&v, &db, backend, Limits::default()).unwrap();
+        for (db, threads, mib) in [(&db, 1, 2048), (&db, 4, 2048), (&db, 4, 48), (&pieces, 4, 2048), (&pieces, 4, 48), (&pieces, 1, 48)] {
+            let options = VectorOptions::default().with_threads(threads);
+            let got = execute(&v, db, Backend::Vectorized(options), Limits { max_bytes: mib << 20 });
+            let got = got.unwrap_or_else(|e| panic!("{e} with {mib} MiB, {threads} threads: {}", print(&p.clone().into_plan(db))));
+            assert!(want.same_as(&got), "{mib} MiB, {threads} threads: {}", print(&p.clone().into_plan(db)));
+        }
     }
 }
 

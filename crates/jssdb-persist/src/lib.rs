@@ -37,6 +37,8 @@ use std::sync::{Arc, Weak};
 
 /// Version of the manifest, table and log formats. Others are refused.
 pub const VERSION: u32 = 1;
+/// Where a database of format version 1 is kept, inside its own directory, once a build has written version 2.
+pub const KEPT_VERSION_1: &str = "format-1";
 const MANIFEST: &str = "MANIFEST";
 const MANIFEST_TMP: &str = "MANIFEST.tmp";
 /// Has the same content as `MANIFEST`. Opening never uses it, only recovering does.
@@ -730,6 +732,12 @@ impl Store {
 
     /// Commit a manifest and delete the table files it no longer uses.
     fn install(&mut self, next: Manifest) -> Result<()> {
+        if next.is_packed() && !self.manifest.is_packed() && !self.manifest.tables.is_empty() {
+            // From here on the build that wrote the database refuses it. This is its way back.
+            let tables: Vec<_> = self.manifest.tables.values().map(|e| table_file(e.id)).collect();
+            let others = [MANIFEST.into(), MANIFEST_COPY.into(), log_file(self.manifest.log)];
+            self.dir.keep(KEPT_VERSION_1, &tables, &others).map_err(|e| within(KEPT_VERSION_1, e.into()))?;
+        }
         next.commit(&*self.dir)?;
         let old = std::mem::replace(&mut self.manifest, next);
         let used: BTreeSet<u64> = self.manifest.tables.values().map(|e| e.id).collect();

@@ -82,6 +82,9 @@ pub type Confirmed = (Found, Option<String>);
 /// Why there are no tokens: the error of the provider, if it named one, and what to make of it.
 type NoTokens = (String, Failed);
 
+/// Where a provider describes itself, below its address.
+const ABOUT: &str = "/.well-known/openid-configuration";
+
 fn down(e: impl std::fmt::Display) -> Failed {
     Failed::Down(e.to_string())
 }
@@ -171,7 +174,10 @@ impl OpenId {
 
     fn get(agent: &Agent, url: &str) -> Result<Value, Failed> {
         let failed = |e: &dyn std::fmt::Display| down(format!("{url}: {e}"));
-        let mut answer = agent.get(url).call().map_err(|e| failed(&format!("{e}{}", over_proxy(url))))?;
+        let mut answer = agent.get(url).call().map_err(|e| failed(&format!("{e}{}{}", unknown_issuer(&e.to_string()), over_proxy(url))))?;
+        if answer.status() == 404 && url.ends_with(ABOUT) {
+            return Err(failed(&format!("{}. Stimmt die Adresse des Anbieters? Bei Keycloak endet sie auf /realms/ und den Namen des Realms", answer.status())));
+        }
         if answer.status() != 200 {
             return Err(failed(&answer.status()));
         }
@@ -186,9 +192,9 @@ impl OpenId {
             return Ok(p);
         }
         let agent = self.agent()?;
-        let about = Self::get(&agent, &format!("{}/.well-known/openid-configuration", self.issuer.trim_end_matches('/')))?;
+        let about = Self::get(&agent, &format!("{}{ABOUT}", self.issuer.trim_end_matches('/')))?;
         if field(&about, "issuer")? != self.issuer {
-            return Err(down(format!("der Anbieter nennt sich '{}' und nicht '{}'", field(&about, "issuer")?, self.issuer)));
+            return Err(down(format!("der Anbieter nennt sich '{}' und nicht '{}'. Trage die Adresse genau so ein, wie er sich nennt", field(&about, "issuer")?, self.issuer)));
         }
         let ways = about["token_endpoint_auth_methods_supported"].as_array();
         let keys = Self::get(&agent, &field(&about, "jwks_uri")?)?;
@@ -224,6 +230,12 @@ impl OpenId {
         let query: Vec<_> = values.iter().map(|(n, v)| format!("{n}={}", encode(v))).collect();
         let mark = if p.authorize.contains('?') { '&' } else { '?' };
         Ok((format!("{}{mark}{}", p.authorize, query.join("&")), b))
+    }
+
+    /// Whether the provider is sure not to send anybody back here. Some say so only on a page for people.
+    pub fn refuses_return(&self) -> bool {
+        let answer = self.begin(&Seen::default(), false).and_then(|(url, _)| self.agent()?.get(&url).call().map_err(down));
+        answer.is_ok_and(|a| a.status() == 400)
     }
 
     fn back(&self) -> String {
@@ -364,10 +376,19 @@ impl OpenId {
         // No provider has given out this code. Most look at the secret first.
         match self.tokens(&p, secret, &[("grant_type", "authorization_code"), ("code", "jssdb"), ("redirect_uri", &back), ("code_verifier", &"0".repeat(64))]) {
             Err((error, _)) if error == "invalid_grant" || error == "invalid_request" => Ok(()),
+            Err((error, e)) if error == "invalid_client" || error == "unauthorized_client" => {
+                let (Failed::Refused(m) | Failed::Unknown(m) | Failed::Down(m)) = e;
+                Err(Failed::Unknown(format!("{m}. Die Anwendungs-ID oder das Geheimnis stimmt nicht")))
+            }
             Err((_, e)) => Err(e),
             Ok(_) => Err(down("der Anbieter nimmt jeden Code an")),
         }
     }
+}
+
+/// What to add to an error if nobody here knows who made the certificate.
+fn unknown_issuer(e: &str) -> &'static str {
+    if e.contains("UnknownIssuer") { ". Wer das Zertifikat des Anbieters ausgestellt hat, kennt dieser Rechner nicht. Hat eure Firma eine eigene Zertifizierungsstelle, gib deren Zertifikat an (in zugang/anmeldung.yaml: ca)" } else { "" }
 }
 
 /// The key with this name, or the only one.

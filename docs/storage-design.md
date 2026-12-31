@@ -149,6 +149,7 @@ The crate `jssdb-persist` keeps tables in a directory. Queries work on columns i
 | `MANIFEST.copy` | the same bytes, for [recovering](#recovering-a-database); never read to open the database |
 | `table-N.dat` | the columns of one table, [compressed](#compressed-table-files), with or without a dictionary; never modified |
 | `log-N.wal` | rows added, deleted and changed since the last checkpoint |
+| `format-1` | the database as it was before it changed to [format version 2](#compressed-table-files), if it is that old |
 | `LOCK` | locked while the directory is open |
 
 Checksums are CRC-32C: one per MiB of a table file, one for the manifest, and one each for
@@ -234,7 +235,11 @@ A query on a column that stays in the file finds the zones there and reads only 
 - **Format version 2.** The manifest says 2 as soon as one table is compressed, and which columns are. Version 1 opens as before, and its files are
   read as they are. They are compressed when a checkpoint or a replacement writes the table anew; there is no step to
   convert a database. Programs from before refuse version 2 with `unsupported storage format version 2` and change
-  nothing. So before an update keep a [backup](running-on-a-server.md) if the old program may be needed again. The log has not changed.
+  nothing. The log has not changed.
+- **The way back.** Before the first manifest of version 2, the store keeps the database as it was in the folder `format-1` inside its directory: the manifest and the log as copies,
+  the table files under a second name where the file system can do that, so without time or space of their own. If that fails, the change fails and nothing has changed.
+  To go back, close all programs, move the folder out, put it in the place of the database directory and install the old program. What was entered after the change is missing then.
+  The folder stays until somebody deletes it, which is safe at any time, and keeps the space of the old files. It is on the same disk, so it is no [backup](running-on-a-server.md).
 
 [Measurements](performance-results.md#compressed-table-files).
 

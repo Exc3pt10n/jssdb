@@ -42,7 +42,10 @@ by one thread, in one pass per function.
 - Helper threads start one after another and only while work is left, so that short queries
   do not pay for threads they cannot use.
 - Columns that nothing reads are not gathered.
-- Sort with a limit up to 10,000 keeps only the best rows.
+- Sort with a limit up to 10,000 keeps only the best rows. Workers share the first key of the worst row that one of them
+  would keep, and skip all rows behind it. If the first key is a column of the table, they start with the blocks whose zone maps
+  promise the best values, skip blocks that cannot hold any better one, and read the other columns only where rows are left.
+- Texts that a query computes or gathers are in one buffer per column and part of the work, not in one allocation each.
 - Full sorts order 16-byte entries: the first key as an integer that sorts like the value, and
   the row's position. Other columns are read only on ties. Sampled pivots split the entries into
   buckets, which workers sort and write out independently, so there is no merge. Buckets past a
@@ -79,7 +82,7 @@ fits runs as before. Groupings with keys, joins on keys and window functions wit
 
 - Workers divide rows by the hash of their key into 16 to 1024 partitions and write them to a file when their share
   of the limit, an eighth to a quarter divided by the threads, is used up. A grouping first collects groups in memory, so with few
-  groups nothing is written. A join whose right side turns out to be small stays in memory, too.
+  groups nothing is written. If hardly any key of the first rows repeats and the rest would not fit, it gives up early. A join whose right side turns out to be small stays in memory, too.
 - Rows with equal keys are in the same partition. So each partition is grouped, joined or passed to the window functions as if it was all there is, and only when the
   operators above ask for its rows. They filter, count or keep the first rows without ever having all groups in memory.
   Partitions run side by side as long as they are expected to take half of the limit together.

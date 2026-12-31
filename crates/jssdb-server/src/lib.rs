@@ -12,8 +12,9 @@ mod tables;
 pub use files::read_file;
 pub use tables::{Listener, Writes};
 
-use jssdb_execution::{Backend, Gate, Limits, QueryResult, VectorOptions, execute_with};
+use jssdb_execution::{Backend, Gate, Limits, QueryResult, VectorOptions};
 use jssdb_jqir::{MAX_TEXT_BYTES, ValidatedPlan, validate};
+use jssdb_optimizer::Planner;
 use jssdb_sql::Statement;
 use jssdb_storage::Database;
 use jssdb_types::{Cancel, Error};
@@ -84,12 +85,13 @@ impl Default for Options {
 /// Start serving in background threads. Fails unless `listener` is bound to a
 /// loopback address.
 pub fn serve(listener: TcpListener, db: Arc<Database>, options: Options) -> io::Result<ServerHandle> {
+    let planner = Planner::new();
     let run = move |p: &ValidatedPlan, db: &Database, running: usize, cancel: &Cancel| {
         let backend = match options.backend {
             Backend::Vectorized(v) => Backend::Vectorized(v.split(running)),
             b => b,
         };
-        execute_with(p, db, backend, options.limits, cancel)
+        planner.execute(p, db, backend, options.limits, cancel)
     };
     serve_with(listener, db, options, Box::new(run))
 }
@@ -123,6 +125,7 @@ fn start(listener: TcpListener, tables: Tables, options: Options, run: Runner) -
     let shared = Arc::new(Shared {
         tables,
         run,
+        planner: Arc::default(),
         options,
         stopping: AtomicBool::new(false),
         running: Running::default(),
@@ -218,6 +221,8 @@ impl Drop for ServerHandle {
 struct Shared {
     tables: Tables,
     run: Runner,
+    /// For what `run` does not do.
+    planner: Arc<Planner>,
     options: Options,
     stopping: AtomicBool,
     /// The queries being executed or waiting for it.

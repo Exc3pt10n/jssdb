@@ -885,9 +885,11 @@ function showMask(at, m, unasked = false) {
     discard.addEventListener("click", () => change(at, "/api/verwerfen", {}));
     actions.push(publish, discard);
   }
-  if (at.change) actions.push(adder("Zeile hinzufügen", m.zeilen, (key) => mine.rows.push(key)));
-  if (at.change && m.spalte && !m.vollstaendig) actions.push(adder("Spalte hinzufügen", [m.spalte], (key) => mine.columns.push(key[0])));
-  if (m.rueckgaengig) {
+  // While a version is submitted or locked, nobody can enter anything in it.
+  const writable = at.change && !m.gesperrt;
+  if (writable) actions.push(adder("Zeile hinzufügen", m.zeilen, (key) => mine.rows.push(key)));
+  if (writable && m.spalte && !m.vollstaendig) actions.push(adder("Spalte hinzufügen", [m.spalte], (key) => mine.columns.push(key[0])));
+  if (m.rueckgaengig && writable) {
     const undo = el("button", { type: "button", textContent: "Rückgängig", title: "Nimmt deine letzte Eingabe zurück" });
     undo.addEventListener("click", () => change(at, "/api/rueckgaengig", {}));
     actions.push(undo);

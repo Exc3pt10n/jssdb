@@ -122,6 +122,9 @@ test("a plan is submitted, returned, submitted again and approved", async ({ pla
   await enter(anna, at, "100");
   await anna.getByRole("button", { name: "Zur Freigabe einreichen" }).click();
   await expect(anna.locator(".freigabe")).toContainText("eingereicht von anna");
+  // Nothing is offered that would be refused now.
+  await expect(anna.getByRole("button", { name: "Zeile hinzufügen" })).toHaveCount(0);
+  await expect(anna.getByRole("button", { name: "Rückgängig" })).toHaveCount(0);
   await expect(field(anna, ...at)).not.toBeEditable();
 
   await lea.getByLabel("Bemerkung zur Freigabe").fill("Bitte höher");

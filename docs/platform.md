@@ -832,7 +832,7 @@ A message goes out while `starten` runs, when
 
 - **a run fails,** also one that somebody started on the page. A run of one table (`--tabelle`) does not count, one of an area is told with the name of the area, and a source that is asked every few seconds only after five minutes.
 - **a run did not begin** 15 minutes after its time, or two hours if another one is still under way. This looks at `zeitplan.yaml`, not at the times of areas. If the platform was not running then, the message comes with its next start, which makes up for the run.
-- **data are too old.** `hoechstens_alt` in a table of `rohdaten` says how long it may stay without a change: `30 Minuten`, `26 Stunden` or `7 Tage`. The page and `jssdb app laeufe` show it, too.
+- **data are too old.** `hoechstens_alt` in a table of `rohdaten` says how long it may stay without a change: `30 Minuten`, `26 Stunden` or `7 Tage`, at least 5 minutes and at most 365 days. The page and `jssdb app laeufe` show it, too.
 
 **Once for each trouble, and once when it is over.** If the same comes back soon, it is told again after 15 minutes at the earliest, then after 30, up to 12 hours; after a calm day it counts as new. If a message cannot be sent, the page **Ladeläufe** says why, and it is tried again after 1, 2, 4 and up to 60 minutes.
 
@@ -923,7 +923,7 @@ From a typed value to a form with new sums, without browser and network: 10 mill
 
 Before [grouping by packed keys](decisions.md#experiments), computing all sums anew took 146 ms on this machine. Keeping the sums that cannot change still saves more than half of the time. The programs are `measure_planning.rs` and `measure_planning.py` in `crates/jssdb-platform/examples`.
 
-Queries of reports, forms and rules that join a table of at least 20,000 rows go through the [optimizer](optimizer-design.md#rewrites). A report over 5M rows with five small tables of master data (4 threads, cloud) took 15 instead of 112 ms with a filter on two of them, and about as long as before without a filter. What fills a table is run as it is written, because the order of its rows is kept.
+Queries of reports, forms and rules that read a table of at least 20,000 rows and do more than filter and group it go through the [optimizer](optimizer-design.md#rewrites). A report over 5M rows with five small tables of master data (4 threads, cloud) took 15 instead of 112 ms with a filter on two of them, and about as long as before without a filter. What fills a table is run as it is written, because the order of its rows is kept.
 
 ### How many people it serves
 
@@ -988,7 +988,7 @@ This protects the page, not the files: whoever can read the project folder can r
 
 ### Signing in with the account of the company
 
-People can sign in with the account of their company: from an Active Directory in the own network, from Microsoft Entra ID, or from another provider that speaks OpenID Connect. Nobody has to be created here, because the groups there decide about the roles. `jssdb app anmeldung PROJEKT --einrichten` asks for everything, tries it and writes `zugang/anmeldung.yaml`; it needs a local administrator first. The file can also be written and changed by hand. For an Active Directory:
+People can sign in with the account of their company: from an Active Directory in the own network, from Microsoft Entra ID, or from another provider that speaks OpenID Connect. Nobody has to be created here, because the groups there decide about the roles. `jssdb app anmeldung PROJEKT --einrichten` asks for everything, tries it, asks again with the answers so far as proposals if it does not work, and writes `zugang/anmeldung.yaml`; it needs a local administrator first. The file can also be written and changed by hand. For an Active Directory:
 
 ```
 art: active-directory
@@ -1029,7 +1029,7 @@ The provider has to know `https://jssdb.firma.de/anmeldung/zurueck` as the addre
 
 - **Providers** get people through their browser, with PKCE, and the platform never sees a password. It checks signature, issuer, audience, time and nonce of the ID token. The name `email` is taken only if the provider says that it has checked the address. **People must not be able to change the claim in `name` at the provider themselves:** rights in tables hang on it, and Keycloak, for example, can allow it. Names of groups count with their capitals. To be asked again later, a provider has to give a refresh token; otherwise people sign in again after about an hour. If it then answers without a new ID token, they sign in again after `pruefung_minuten`. `ausliefern` needs a local user, because it sends a password.
 - **Encryption of the directory.** Only LDAPS (port 636, or `server: dc1.firma.local:PORT`), with a certificate that this computer or `ca` trusts. The directory checks the passwords; the platform does not keep them.
-- **Groups within groups** count in an Active Directory, as Windows counts them. A provider decides itself what it sends. Several groups add up like [several roles](#users-and-roles). Whoever has none of the groups is refused.
+- **Groups within groups** count in an Active Directory, as Windows counts them. A provider decides itself what it sends. Several groups add up like [several roles](#users-and-roles). Whoever has none of the groups is refused, and with a provider the message names those that it sent. Keycloak sends none before a mapper *Group Membership* is added to the client, and with *Full group path* it writes `/Vertrieb`.
 - **Everything else stays as with local users:** limited rows, hidden figures, `aus` a table with the column `nutzer`, and the log, all by the name of the person.
 - **Leaving the company or a group** counts after `pruefung_minuten` at the latest, also in an open session: the platform then asks the directory again. A blocked, expired or deleted account and another name end the session, and in an Active Directory a new password, too. A new sign-in is refused at once. A change of `gruppen` counts from the next request on, so removing a group there is the quickest way for all in it. With another `basis` or `aussteller` everybody has to sign in again; other lines count from the next question to the directory on.
 - **If the directory does not answer,** nobody can sign in with it, and whoever is signed in can go on for about an hour after the last answer. Local users are not affected: at most 16 requests at a time wait for the directory, 10 seconds at most, and then nobody asks for 20 seconds. Keep the password of the local administrator where it can be found without the platform.
@@ -1039,7 +1039,7 @@ The provider has to know `https://jssdb.firma.de/anmeldung/zurueck` as the addre
 - **Wrong passwords** in an Active Directory make a person wait here as with local users, whichever of their names they type. The directory counts them too, and may lock the account.
 - **Secret.** The password of the account is in `zugang/anmeldung-geheimnis.yaml`, on Linux readable only for the owner. Backups leave it out: run `--geheimnis` again after restoring, see `jssdb app einrichten`.
 
-Tried on 2026-12-31 with Samba 4.19 as the Active Directory and made-up people: groups within groups, a second server when the first one hangs, blocked accounts, changed groups and passwords. With Keycloak 26 as the provider, in a browser: signing in, a refused person, a code in another browser or used twice, a blocked account, a changed group, and another account after signing out. **Not tried:** Entra ID, an Active Directory of Microsoft, and one with several domains; people and groups must be in the domain of `basis`.
+Tried on 2026-12-31 with Samba 4.19 as the Active Directory and made-up people: groups within groups, a second server when the first one hangs, blocked accounts, changed groups and passwords. With Keycloak 26 as the provider, in a browser: signing in, a refused person, a code in another browser or used twice, a blocked account, a changed group, and another account after signing out; there also `--einrichten` with typical mistakes: unknown certificate authority, wrong address, client id or secret, a missing redirect address, and no groups. **Not tried:** Entra ID, an Active Directory of Microsoft, and one with several domains; people and groups must be in the domain of `basis`.
 
 ### Who changed what
 

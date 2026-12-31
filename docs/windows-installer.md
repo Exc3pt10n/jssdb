@@ -28,7 +28,9 @@ The check "Windows setup" (`.github/workflows/windows-setup.yml`) runs when the 
 
 - builds the setup with `build.sh` in Ubuntu 24.04 (WSL), so with the same linker and libraries as the file that is handed out,
 - installs it silently over an older version whose program does not start, and checks that the example project stays as it was,
-- starts the program from several places in memory, and loads and reports the example,
+- starts the program from several places in memory,
+- opens a database that the first version handed out (873244d9b1) has written (`packaging/windows/altes-projekt`): report and plan values are as before, also after
+  the change to the [new format](storage-design.md#compressed-table-files), and the old state is kept,
 - uninstalls it and checks that `Path` is as before and the example with its database is still there (`packaging/windows/test-setup.ps1`).
 
 The older version is a stand-in, because nothing has been published to update from. The windows of the setup, SmartScreen and Smart App Control are not covered. The job uploads nothing, so the file to hand out is built separately.

@@ -1529,6 +1529,7 @@ version = "0.1.0"
 dependencies = [
  "jssdb-execution",
  "jssdb-jqir",
+ "jssdb-sql",
  "jssdb-storage",
  "jssdb-types",
 ]
@@ -1601,6 +1602,7 @@ version = "0.1.0"
 dependencies = [
  "jssdb-execution",
  "jssdb-jqir",
+ "jssdb-optimizer",
  "jssdb-parquet",
  "jssdb-persist",
  "jssdb-sql",

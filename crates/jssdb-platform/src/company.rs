@@ -313,7 +313,14 @@ impl Company {
                 }
             }
             if roles.is_empty() {
-                return Err("dein Konto stimmt, aber keine deiner Gruppen hat hier Rechte. Wende dich an den Administrator".into());
+                // Their own groups are no secret to them, and tell the administrator what to write down.
+                let named = match f.groups.as_slice() {
+                    // Of a directory only the groups of the file are asked for.
+                    _ if matches!(self.way, Way::Directory(_)) => String::new(),
+                    [] => " Der Anbieter nennt keine Gruppe von dir.".into(),
+                    all => format!(" Der Anbieter nennt: {}{}.", all.iter().take(5).cloned().collect::<Vec<_>>().join(", "), if all.len() > 5 { format!(" und {} weitere", all.len() - 5) } else { String::new() }),
+                };
+                return Err(format!("dein Konto stimmt, aber keine deiner Gruppen hat hier Rechte.{named} Wende dich an den Administrator"));
             }
             Ok(roles)
         })

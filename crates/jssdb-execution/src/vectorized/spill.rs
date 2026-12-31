@@ -17,6 +17,8 @@ use std::sync::Condvar;
 const MAX_PARTITIONS: usize = 1024;
 const MIN_PARTITIONS: usize = 16;
 const SMALLEST_BLOCK: usize = 4 << 10;
+/// More memory for each worker makes it slower, because less of it is in the cache.
+const MAX_SHARE: usize = 32 << 20;
 
 fn failed(e: io::Error) -> Error {
     Error::Storage(format!("cannot use a temporary file: {e}"))
@@ -87,6 +89,11 @@ impl<'a> Spilled<'a> {
                     s.iter().for_each(|s| out.extend(s.as_bytes()));
                     Kind::Str
                 }
+                Data::Flat(f, _) => {
+                    f.offsets.windows(2).for_each(|w| out.extend((w[1] as u64 - w[0] as u64).to_ne_bytes()));
+                    out.extend(f.bytes.as_bytes());
+                    Kind::Str
+                }
                 Data::Dict(c, d) => {
                     c.iter().for_each(|x| out.extend(x.to_ne_bytes()));
                     Kind::Codes(d)
@@ -129,7 +136,6 @@ impl<'a> Spilled<'a> {
             for (kind, flags) in &b.cols {
                 let valid = if *flags { take(b.rows).iter().map(|v| *v != 0).collect() } else { vec![] };
                 let mut words = || take(8 * b.rows).as_chunks::<8>().0.iter().map(|w| u64::from_ne_bytes(*w));
-                let mut text = 0;
                 let data = match kind {
                     Kind::Unused => Data::Unused,
                     Kind::I64 => Data::I64(words().map(|w| w as i64).collect()),
@@ -139,16 +145,22 @@ impl<'a> Spilled<'a> {
                         Data::Dict(codes.iter().map(|c| u32::from_ne_bytes(*c)).collect(), d)
                     }
                     Kind::Str => {
-                        let lens: Vec<usize> = words().map(|w| w as usize).collect();
-                        let one = |n: usize| match std::str::from_utf8(take(n)) {
-                            Ok(s) => Ok(Cow::Owned(s.to_string())),
-                            Err(_) => Err(failed(io::ErrorKind::InvalidData.into())),
-                        };
-                        text = lens.iter().sum();
-                        Data::Str(lens.into_iter().map(one).collect::<Result<_>>()?)
+                        let mut offsets = Vec::with_capacity(b.rows + 1);
+                        offsets.push(0);
+                        let mut end = 0;
+                        offsets.extend(words().map(|w| {
+                            end += w as usize;
+                            end
+                        }));
+                        let wrong = || failed(io::ErrorKind::InvalidData.into());
+                        let bytes = std::str::from_utf8(take(end)).map_err(|_| wrong())?.to_string();
+                        if !offsets.iter().all(|o| bytes.is_char_boundary(*o)) {
+                            return Err(wrong());
+                        }
+                        Flat { offsets, bytes }.into()
                     }
                 };
-                cols.push(Gathered { data, len: b.rows, valid, text });
+                cols.push(Gathered { data, len: b.rows, valid, text: 0 });
             }
             f(cols, b.rows)?;
         }
@@ -200,7 +212,10 @@ impl<'a, 's> Scatter<'a, 's> {
         for (rows, part) in lists.iter_mut().zip(&mut self.parts).filter(|(rows, _)| !rows.is_empty()) {
             for (g, v) in part.iter_mut().zip(cols) {
                 match v {
-                    Some(v) => g.append(v, rows),
+                    Some(v) => {
+                        g.pack_text(v);
+                        g.append(v, rows);
+                    }
                     None => g.len += rows.len(),
                 }
             }
@@ -311,6 +326,7 @@ impl<'a> Parts<'a> for Regroup<'a> {
         }
         let _turn = self.turns.wait((rows + known) * self.shape.width() * 2 + bytes);
         let mut g = self.shape.groups(None);
+        g.expect(rows);
         for (groups, keys, routes) in &self.first {
             g.merge(groups, keys, &routes[part])?;
         }
@@ -436,12 +452,12 @@ impl<'a> Exec<'a> {
         self.fold(&input, new)?.iter_mut().try_for_each(|s| s.rows.flush())?;
         let exec = Exec { opts: self.opts.with_threads(1), ..*self };
         let source = Rewindow { exec, partition, order, funcs, types, rows, turns: self.turns() };
-        Ok(vec![Pipeline { source: Source::Parts(Arc::new(source)), ops: vec![], stage: 0 }])
+        Ok(vec![Pipeline { source: Source::Parts(Arc::new(source)), ops: vec![], stage: 0, top: None }])
     }
 
     /// What one worker may keep for a purpose, if there is another one at the same time.
     fn share(&self) -> usize {
-        self.opts.spill.unwrap_or(self.memory.limit() / (4 * self.opts.threads))
+        self.opts.spill.unwrap_or((self.memory.limit() / (4 * self.opts.threads)).min(MAX_SHARE))
     }
 
     fn turns(&self) -> Turns {
@@ -480,7 +496,7 @@ impl<'a> Exec<'a> {
         };
         let first = first.into_iter().map(one).collect::<Result<_>>()?;
         let source = Regroup { shape, first, rows, turns: self.turns(), _routes };
-        Ok(vec![Pipeline { source: Source::Parts(Arc::new(source)), ops: vec![], stage: 0 }])
+        Ok(vec![Pipeline { source: Source::Parts(Arc::new(source)), ops: vec![], stage: 0, top: None }])
     }
 
     /// Join two inputs, whose types are given for the columns that are used. In memory if the right one is small.
@@ -539,7 +555,7 @@ impl<'a> Exec<'a> {
         let exec = Exec { opts: self.opts.with_threads(1), ..*self };
         let (on, turns) = (on.to_vec(), self.turns());
         let source = Rejoin { exec, on, kind, condition, types, probe_types, build_types, probe_all, left, right, turns };
-        Ok(vec![Pipeline { source: Source::Parts(Arc::new(source)), ops: vec![], stage: 0 }])
+        Ok(vec![Pipeline { source: Source::Parts(Arc::new(source)), ops: vec![], stage: 0, top: None }])
     }
 }
 

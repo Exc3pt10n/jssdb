@@ -71,7 +71,7 @@ impl<'a> Exec<'a> {
                 at = range.end;
                 held[i].add(c.len * Gathered::width(Some(ty.unwrap_or(DataType::Int64))))?;
                 let v = input.vector(&values, w, ty, range);
-                held[i].add(if matches!(v.data, Data::Str(_)) { v.bytes() } else { 0 })?;
+                held[i].add(if matches!(v.data, Data::Str(_) | Data::Flat(..)) { v.bytes() } else { 0 })?;
                 columns[i].push(v);
             }
         }

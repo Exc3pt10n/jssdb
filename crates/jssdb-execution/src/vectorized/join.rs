@@ -468,7 +468,7 @@ fn each_int(v: &Vector, rows: Range<usize>, mut f: impl FnMut(usize, i64)) {
 type Job<'j> = Box<dyn FnOnce() + Send + 'j>;
 
 /// Takes the output of pipelines that have none.
-struct Nothing;
+pub(super) struct Nothing;
 
 impl<'a> Partial<'a> for Nothing {
     fn consume(&mut self, _: &Batch<'a>) -> Result<()> {
@@ -512,7 +512,7 @@ impl<'a> Exec<'a> {
             let mut found = 0;
             for i in 0..few {
                 self.cancel.check()?;
-                let Some(b) = p.read(kept[i * kept.len() / few], self.opts, &mut window)? else { continue };
+                let Some(b) = p.read(kept[i * kept.len() / few], self.opts, &mut window, None)? else { continue };
                 let r = p.apply(0, b, self.opts, self.cancel, &mut |b| {
                     found += k::count(&b.sel) as usize;
                     // Any error ends it. A real one comes back when the pipeline runs.
@@ -537,6 +537,7 @@ impl<'a> Exec<'a> {
             source: Source::Marked { table: table.clone(), matched: kind == JoinKind::Semi, nulls: nulls.clone() },
             ops: vec![],
             stage,
+            top: None,
         };
         if kind == JoinKind::Left {
             // Which rows found nothing is known once all others are through.
@@ -618,7 +619,8 @@ impl<'a> Exec<'a> {
             // The pieces are freed once they are copied, except for the texts.
             let copied = if pieces.len() > 1 { pieces.iter().map(|p| p.bytes() - p.text).sum() } else { 0 };
             if copied > 0 {
-                held.add(count * Gathered::width(*t))?;
+                let flat: usize = pieces.iter().filter(|p| matches!(p.data, Data::Flat(..))).map(Gathered::bytes).sum();
+                held.add(flat.max(count * Gathered::width(*t)))?;
             }
             cols.push(self.concat(pieces, count)?.finish(*t));
             held.sub(copied);
@@ -665,6 +667,16 @@ impl<'a> Exec<'a> {
             return Ok(Gathered { data: Data::Dict(all.into(), d), len: count, valid, text });
         }
         pieces.iter_mut().for_each(Gathered::spell_out);
+        if pieces.iter().any(|p| matches!(p.data, Data::Flat(..))) {
+            let mut all = Flat::default();
+            for p in pieces {
+                match &p.data {
+                    Data::Flat(f, _) => all.extend(&f.offsets, &f.bytes),
+                    d => (0..p.len).for_each(|i| all.push(d.text(i))),
+                }
+            }
+            return Ok(Gathered { data: all.into(), len: count, valid, text: 0 });
+        }
         let data = match &pieces[0].data {
             Data::I64(_) => copy!(I64, 0i64),
             Data::F64(_) => copy!(F64, 0f64),

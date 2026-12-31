@@ -1,2 +1,4 @@
 * text=auto eol=lf
 crates/jssdb-persist/tests/fixtures/** binary
+# Files of a database, byte for byte.
+packaging/windows/altes-projekt/** -text

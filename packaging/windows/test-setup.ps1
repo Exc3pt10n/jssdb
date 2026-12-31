@@ -66,6 +66,8 @@ $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
 Check ($LASTEXITCODE -eq 0) 'the older setup is built'
 Check ((Setup "$temp\JSSDB-Setup-0.0.1-old.exe" 'old.log') -eq 100) 'a setup whose program does not start says so'
 Check (Test-Path "$example\berichte") 'the example project is there'
+# Its database is one that the first version handed out (873244d9b1) has written: the example, loaded, and two plan values.
+Copy-Item -Recurse "$here\altes-projekt\*" $example
 Add-Content "$example\berichte\umsatz_monat.yaml" '# mine'
 Set-Content "$example\mine.txt" 'mine'
 $mine = Files
@@ -91,11 +93,26 @@ Check $true '8 copies of the program start, twice each'
 # As a new window finds it.
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
 Check ((Get-Command jssdb -CommandType Application).Source -eq $exe) 'a new window finds the program'
-Call 'jssdb' 'app', 'pruefen', $example | Out-Host
-Call 'jssdb' 'app', 'ausfuehren', $example | Out-Host
-$report = Call 'jssdb' 'app', 'bericht', $example, 'umsatz_warengruppe'
+$data = "$example\datenbank"
+function Format([string]$folder) { [IO.File]::ReadAllBytes("$folder\MANIFEST")[8] }
+function Report { Call 'jssdb' 'app', 'bericht', $example, 'umsatz_warengruppe' }
+function Plan { Call 'jssdb' 'sql', 'SELECT warengruppe, monat, differenz FROM umsatzplanung_journal ORDER BY monat', '--data', $data }
+$report = Report
 Write-Host $report
-Check ($report.Contains('164.084,70')) 'the report of the example is right'
+Check ($report.Contains('164.084,70') -and $report.Contains('28.604,80')) 'the old database gives the right report'
+$plan = Plan
+Write-Host $plan
+Check ($plan.Contains('1234.50') -and $plan.Contains('777.00')) 'the plan values are there'
+Check ((Format $data) -eq 1 -and -not (Test-Path "$data\format-1")) 'looking changes no format'
+$old = @(Get-ChildItem $data -File | Where-Object Name -NotIn 'LOCK', '.gitignore' | Get-FileHash)
+Call 'jssdb' 'checkpoint', '--data', $data | Out-Host
+Call 'jssdb' 'app', 'pruefen', $example | Out-Host
+Call 'jssdb' 'app', 'ausfuehren', $example, '--tabelle', 'auftraege_roh' | Out-Host
+Check ((Format $data) -eq 2) 'the database has the new format'
+Check ((Report) -eq $report -and (Plan) -eq $plan) 'report and plan values are the same as before'
+$kept = @(Get-ChildItem "$data\format-1" -File)
+$same = @($old | Where-Object { (Get-FileHash "$data\format-1\$(Split-Path $_.Path -Leaf)").Hash -eq $_.Hash })
+Check ($kept.Count -eq $old.Count -and $same.Count -eq $old.Count) 'the database is kept as it was'
 
 $mine = Files
 Check ($mine.Contains("$example\datenbank\") -and $mine.Contains("$example\mine.txt")) 'the example has a database now'
