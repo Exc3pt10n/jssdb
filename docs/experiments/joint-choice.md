@@ -163,7 +163,7 @@ of the experiment this was not measured, so what is left there is an estimate:
 2. **Dictionaries for text with many different values**: up to about 165 s. Today's rule wants 16 rows per value and at most 65,536 values.
    New texts renumber all rows of such a column, so this needs a limit for tables that change often.
 
-The files with all times stay on the machine of the experiment until they are added to `benchmarks/results`.
+The files with all times are not part of this repository.
 
 `crates/jssdb-experiment` holds the
 layouts, both kernels, the workloads, the measuring and the rules as code.
