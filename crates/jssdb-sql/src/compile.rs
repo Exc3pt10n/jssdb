@@ -3,7 +3,7 @@ use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, JoinKind, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, build};
 use crate::params::Inferred;
 use crate::types::{Type, Unit};
-use jssdb_types::{Value, decimal, time};
+use jssdb_types::{Reading, Value, decimal, time};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Bounds total work, including re-binding and the copies BETWEEN and IN make,
@@ -33,7 +33,7 @@ pub fn compile_rows(at: usize, select: &Select, types: &[Type], catalog: &dyn Ca
     let mut exprs = Vec::new();
     for (i, to) in types.iter().enumerate() {
         let ty = (!r.untyped.contains(&i)).then_some(r.columns[i].1);
-        exprs.push(c.cast(at, Bound { expr: build::col(i), ty, fallible: false, size: 1, param: None }, *to)?.expr);
+        exprs.push(c.stored(at, Bound { expr: build::col(i), ty, fallible: false, size: 1, param: None }, *to)?.expr);
     }
     if exprs.iter().enumerate().all(|(i, e)| *e == build::col(i)) {
         return Ok(c.plan(r.node));
@@ -71,7 +71,7 @@ pub fn compile_values(rows: &[(usize, Vec<Ast>)], types: &[Type], catalog: &dyn 
         let mut values = Vec::new();
         for (a, to) in row.iter().zip(types) {
             let b = c.bind(a, &mut Context::Rows { scope: &scope, tables: 0, clause: "VALUES" })?;
-            let b = c.cast(a.pos, b, *to)?;
+            let b = c.stored(a.pos, b, *to)?;
             values.push((b.expr, b.size));
         }
         out.push(values);
@@ -192,7 +192,7 @@ fn node_weight(n: &Node) -> usize {
         1 + match e {
             Expr::Column(_) => 0,
             Expr::Literal(_, v) => weight(v),
-            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => expr(a),
+            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) => expr(a),
             Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => expr(a) + expr(b),
             Expr::If(c, a, b) => expr(c) + expr(a) + expr(b),
         }
@@ -300,6 +300,7 @@ fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
         Expr::DatePart(p, a) => Expr::DatePart(p, g(a)),
         Expr::Concat(a, b) => Expr::Concat(g(a), g(b)),
         Expr::ToText(m, a) => Expr::ToText(m, g(a)),
+        Expr::FromText(r, a) => Expr::FromText(r, g(a)),
     }
 }
 
@@ -1672,6 +1673,18 @@ impl Compiler<'_> {
                     .collect::<Res<Vec<_>>>()?;
                 chain(parts, build::or)
             }
+            Kind::TryCast(x, to) => {
+                let x = self.bind(x, ctx)?;
+                match x.ty {
+                    Some(Type::Utf8) if *to != Type::Utf8 => from_text(x, *to, false),
+                    None | Some(Type::Utf8) => self.cast(pos, x, *to)?,
+                    Some(from) => return unsupported(pos, format!("TRY_CAST from {from}, only from text")),
+                }
+            }
+            Kind::Stored(x, to) => {
+                let x = self.bind(x, ctx)?;
+                self.stored(pos, x, *to)?
+            }
             Kind::Cast(x, to) => {
                 let x = self.bind(x, ctx)?;
                 self.cast(pos, x, *to)?
@@ -1775,6 +1788,16 @@ impl Compiler<'_> {
         })
     }
 
+    /// A value for a column of a table. A text is read as another type only where the query asks for it.
+    fn stored(&mut self, pos: usize, x: Bound, to: Type) -> Res<Bound> {
+        let text = x.ty == Some(Type::Utf8) && to != Type::Utf8;
+        let x = self.cast(pos, x, to)?;
+        if text && !matches!(x.expr, Expr::Literal(..)) {
+            return unsupported(pos, format!("a text for a column of type {to} without CAST, that is CAST from utf8 to {to}"));
+        }
+        Ok(x)
+    }
+
     fn cast(&mut self, pos: usize, x: Bound, to: Type) -> Res<Bound> {
         Ok(match (x.ty, to) {
             (None, to) => x.adopt(to),
@@ -1788,11 +1811,13 @@ impl Compiler<'_> {
                     self.copies(pos, &x, 3)?;
                     rounded(pos, x, from - to, to)?
                 }
+                (None, Type::Utf8) => from_text(x, Type::Decimal(to), true),
                 _ => return unsupported(pos, format!("this CAST from {from} to {}", Type::Decimal(to))),
             },
             (Some(Type::Utf8), Type::Date | Type::Timestamp) if matches!(x.expr, Expr::Literal(..)) => {
                 parse_time(pos, x, to)?
             }
+            (Some(Type::Utf8), to) => from_text(x, to, true),
             (Some(from), Type::Utf8) => {
                 Bound { ty: Some(Type::Utf8), size: x.size + 1, expr: build::to_text(from.meaning(), x.expr), ..x }
             }
@@ -1979,6 +2004,12 @@ fn null(ty: Type) -> Expr {
 }
 
 /// Turn a text literal into a date or timestamp.
+/// `TRY_CAST` gives NULL for a text that is no such value, `CAST` fails.
+fn from_text(x: Bound, ty: Type, strict: bool) -> Bound {
+    let reading = Reading { ty: ty.data(), meaning: ty.meaning(), strict };
+    Bound { expr: build::from_text(reading, x.expr), ty: Some(ty), fallible: x.fallible || strict, size: x.size + 1, param: None }
+}
+
 fn parse_time(at: usize, b: Bound, ty: Type) -> Res<Bound> {
     let Expr::Literal(_, Value::Utf8(s)) = &b.expr else {
         return Ok(Bound { expr: null(ty), ty: Some(ty), ..b });

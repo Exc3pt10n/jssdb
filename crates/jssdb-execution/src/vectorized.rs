@@ -21,7 +21,7 @@ use jssdb_jqir::{
 };
 use jssdb_storage::{Column, ColumnData, Database, Decimals, Dictionary, Narrow, each_width, ZONE_ROWS, Zones, get_bit};
 use jssdb_types::{
-    BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Result, Schema, Value, canonical_f64, cmp_f64, to_text,
+    BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Reading, Result, Schema, Value, canonical_f64, cmp_f64, to_text,
 };
 use join::JoinTable;
 use std::borrow::Cow;
@@ -394,6 +394,10 @@ impl<'a> Eval<'_, 'a> {
                 let a = self.eval(a)?;
                 Vector { data: self.to_text(*m, &a), valid: a.valid }
             }
+            Expr::FromText(r, a) => {
+                let a = self.eval(a)?;
+                self.read(*r, &a)?
+            }
             Expr::Text(f, a) => {
                 let a = self.eval(a)?;
                 Vector { data: self.text_fn(f, &a.data), valid: a.valid }
@@ -437,6 +441,35 @@ impl<'a> Eval<'_, 'a> {
             _ => "".into(),
         };
         Data::Str((0..self.batch.len).map(one).collect())
+    }
+
+    /// Only rows in use are read: another one may hold anything.
+    fn read(&self, r: Reading, a: &Vector<'a>) -> Result<Vector<'a>> {
+        let some = active(self.sel, &a.valid);
+        let mut failed = None;
+        let one = |i| match get_bit(&some, i).then(|| r.read(a.data.text(i))) {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => {
+                failed.get_or_insert(e);
+                Value::Null
+            }
+            None => Value::Null,
+        };
+        let values: Vec<Value> = (0..self.batch.len).map(one).collect();
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let bits = |f: &dyn Fn(&Value) -> bool| {
+            let mut out = vec![0u64; values.len().div_ceil(64)];
+            values.iter().enumerate().filter(|(_, v)| f(v)).for_each(|(i, _)| out[i / 64] |= 1 << (i % 64));
+            out
+        };
+        let data = match r.ty {
+            DataType::Bool => Data::Bool(bits(&|v| *v == Value::Bool(true)).into()),
+            DataType::Float64 => Data::F64(values.iter().map(|v| if let Value::Float64(x) = v { *x } else { 0.0 }).collect()),
+            _ => Data::I64(values.iter().map(|v| if let Value::Int64(x) = v { *x } else { 0 }).collect()),
+        };
+        Ok(Vector { data, valid: Some(bits(&|v| !v.is_null()).into()) })
     }
 
     /// Row by row `a` where the bit in `yes` is set, else `b`.
@@ -896,7 +929,7 @@ fn zones_may_match(c: &Column, op: CmpOp, v: &Value, start: usize, len: usize) -
     }
 }
 
-/// Integer arithmetic is the only expression that can fail. A predicate using it
+/// Only integer arithmetic and the strict reading of texts can fail. A predicate using them
 /// must run on every row, because skipping a zone could hide an error.
 fn infallible(e: &Expr) -> bool {
     match e {
@@ -904,6 +937,7 @@ fn infallible(e: &Expr) -> bool {
         Expr::Arith(..) => false,
         Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => infallible(a) && infallible(b),
         Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => infallible(a),
+        Expr::FromText(r, a) => !r.strict && infallible(a),
         Expr::If(c, a, b) => infallible(c) && infallible(a) && infallible(b),
     }
 }
@@ -1090,7 +1124,7 @@ fn mark(e: &Expr, used: &mut [bool]) {
             mark(a, used);
             mark(b, used);
         }
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => mark(a, used),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) => mark(a, used),
         Expr::If(c, a, b) => [c, a, b].into_iter().for_each(|e| mark(e, used)),
     }
 }

@@ -238,7 +238,7 @@ fn start_and_simple_statements() {
     assert_eq!(c.sql("SELECT 1; SELECT 'é;'; ;"), ["columns ?column?:20", "row 1", "SELECT 1", "columns ?column?:25", "row é;", "SELECT 1", "ready I"]);
     // The position counts characters of the whole text.
     assert_eq!(c.sql("SELECT 'é'; SELECT k, nope FROM t; SELECT 1")[3..], ["ERROR 42703 at 23: unknown column 'nope'", "ready I"]);
-    for (sql, state) in [("SELECT", "42601"), ("SELECT * FROM nope", "42P01"), ("SELECT 1/0", "22012"), ("SELECT foo(1)", "0A000"),
+    for (sql, state) in [("SELECT", "42601"), ("SELECT * FROM nope", "42P01"), ("SELECT 1/0", "22012"), ("SELECT CAST('x' AS BIGINT)", "22P02"), ("SELECT foo(1)", "0A000"),
         ("CREATE INDEX i ON t(k)", ""), ("SELECT 9223372036854775807 + k FROM t", "22003"), ("INSERT INTO t(k) VALUES (NULL)", "23502"),
         ("SELECT E'\\'; DELETE FROM t; --'", "0A000"), ("SET nonsense = 1", "42704"), ("SELECT $1", "42000")] {
         let r = c.sql(sql);
