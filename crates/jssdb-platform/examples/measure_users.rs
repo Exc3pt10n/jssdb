@@ -3,11 +3,12 @@
 //! checks at the end that every entry counts exactly once.
 //!
 //!     cargo build --release --bin jssdb
-//!     cargo run --release -p jssdb-platform --example measure_users -- target/release/jssdb 10,50,200 [seconds] [customers] [different] [tls]
+//!     cargo run --release -p jssdb-platform --example measure_users -- target/release/jssdb 10,50,200 [seconds] [customers] [different] [tls] [loading]
 //!
 //! While somebody loads, a new delivery comes every 30 seconds, so that a long run shows whether
 //! memory goes on growing. With `different` hardly anybody asks for what somebody else has asked for. With `tls`
-//! connections are encrypted, as they must be for other computers. There are 600 rows for each
+//! connections are encrypted, as they must be for other computers. With `loading` the part in which
+//! nobody loads is left out. There are 600 rows for each
 //! customer. The people run on the same machine and take a little of its time.
 
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
@@ -42,9 +43,9 @@ fn main() -> Result<(), Fail> {
     let seconds: u64 = args.get(2).map_or(Ok(30), |s| s.parse())?;
     let customers: usize = args.get(3).map_or(Ok(5000), |s| s.parse())?;
     let has = |name: &str| args.iter().skip(4).any(|a| a == name);
-    let (different, tls) = (has("different"), has("tls"));
+    let (different, tls, only) = (has("different"), has("tls"), has("loading"));
     let root = std::env::temp_dir().join(format!("jssdb-users-{}", std::process::id()));
-    let done = make(&root, customers).and_then(|()| measure(binary, &root, &people, seconds, different, tls));
+    let done = make(&root, customers).and_then(|()| measure(binary, &root, &people, seconds, (different, only), tls));
     std::fs::remove_dir_all(&root)?;
     done
 }
@@ -115,7 +116,7 @@ impl Drop for Platform {
     }
 }
 
-fn measure(binary: &str, root: &Path, people: &[usize], seconds: u64, different: bool, tls: bool) -> Result<(), Fail> {
+fn measure(binary: &str, root: &Path, people: &[usize], seconds: u64, (different, only): (bool, bool), tls: bool) -> Result<(), Fail> {
     let project = root.to_str().ok_or("path")?;
     let began = Instant::now();
     call(binary, &["ausfuehren", project])?;
@@ -147,7 +148,7 @@ fn measure(binary: &str, root: &Path, people: &[usize], seconds: u64, different:
     let platform = Platform(child);
     let at = first.split("://").nth(1).and_then(|a| a.split_whitespace().next()).ok_or("no address")?.to_string();
     for (round, n) in people.iter().enumerate() {
-        for loads in [false, true] {
+        for loads in [false, true].into_iter().filter(|l| *l || !only) {
             phase((&at, &client), &password, *n, seconds, (loads.then_some((root, round * 1000)), different), platform.0.id())?;
         }
     }

@@ -67,7 +67,7 @@ fn is_again(found: usize, all: usize, times: f64) -> bool {
 }
 
 /// What to say about each delivery in `added` that repeats an earlier one, there or in `old`.
-pub fn warnings(p: &Project, name: &str, t: &Table, old: Option<&Stored>, added: &Stored) -> Result<Vec<String>, String> {
+pub fn warnings(p: &Project, name: &str, t: &Table, old: Option<&Stored>, added: &Stored, room: Room) -> Result<Vec<String>, String> {
     let Some(target) = adds_up(p, name) else { return Ok(Vec::new()) };
     let own = added.columns().len() - t.fields.len();
     let before = old.map(deliveries).transpose()?.unwrap_or_default();
@@ -83,7 +83,7 @@ pub fn warnings(p: &Project, name: &str, t: &Table, old: Option<&Stored>, added:
     }
     let mut found: Vec<(i64, String)> = Vec::new();
     for (rows, number, _) in &new {
-        if let Some(what) = again(added, rows, own, &samples)? {
+        if let Some(what) = again(added, rows, own, &samples, room)? {
             found.push((*number, what));
         }
         samples.push(sample(added, rows, *number, own)?);
@@ -99,14 +99,14 @@ pub fn warnings(p: &Project, name: &str, t: &Table, old: Option<&Stored>, added:
          Zeile nennt, und kein 'addieren'")])
 }
 
-fn again(t: &Stored, rows: &Range<usize>, own: usize, samples: &[Sample]) -> Result<Option<String>, String> {
+fn again(t: &Stored, rows: &Range<usize>, own: usize, samples: &[Sample], room: Room) -> Result<Option<String>, String> {
     // Only rows with a known value in the column that says most are looked at as a whole.
     let exact = |c: &usize| !matches!(t.schema().fields[*c].ty, DataType::Float64);
     let values = |c: usize| samples.iter().flat_map(|s| &s.rows).map(|r| part(&r[c - own])).collect::<HashSet<_>>();
     let Some((column, wanted)) = (own..t.columns().len()).filter(exact).map(|c| (c, values(c))).max_by_key(|c| c.1.len()) else { return Ok(None) };
     let mut times: HashMap<String, usize> = samples.iter().flat_map(|s| &s.rows).map(|r| (text(r), 0)).collect();
     let wanted = wanted.into_iter().map(|v| vec![v]).collect();
-    let one = only(t, rows.clone()).map_err(storage)?;
+    let one = only(t, rows.clone(), room).map_err(storage)?;
     let places = follow::rows_with(&one, &[column], &wanted).map_err(storage)?;
     for places in places.into_iter().flat_map(|r| pieces(r.len()).map(move |p| r.start + p.start..r.start + p.end)).collect::<Vec<_>>().chunks(1 << 12) {
         for row in rows_at(&one, places)? {
