@@ -189,6 +189,22 @@ function foldable(rows, at) {
   show();
 }
 
+/** Keep the headings of the rows in sight, side by side, if they leave enough room for the values. */
+function pin() {
+  const table = $("inhalt").querySelector("table");
+  const first = [...table.querySelectorAll("tbody tr:first-child > th")];
+  let width = 0;
+  const places = first.map((th) => (width += th.offsetWidth) - th.offsetWidth);
+  if (width > $("inhalt").clientWidth / 2) return 0;
+  for (const row of table.rows) {
+    [...row.cells].slice(0, first.length).forEach((cell, i) => {
+      cell.classList.add("fest");
+      cell.style.left = `${places[i]}px`;
+    });
+  }
+  return width;
+}
+
 function showReport(r) {
   $("hinweis").textContent = r.kennzahlen.join(", ") + (r.spalte ? ` nach ${r.spalte}` : "");
   if (!r.daten.length) return say("Der Bericht hat noch keine Daten.");
@@ -200,6 +216,7 @@ function showReport(r) {
   const lines = r.daten.map(([keys, cells, sum, , node]) =>
     el("tr", { className: sum || node ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c) => el("td", { textContent: c }))));
   $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines)));
+  pin();
   foldable(r.daten.map((d, i) => [lines[i], d]), r.hierarchie);
 }
 
@@ -348,6 +365,11 @@ function showMask(at, m) {
   replacing = true;
   $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines, bottom)));
   replacing = false;
+  const pinned = pin();
+  // Whoever opens the form begins where something can be entered.
+  const open = m.spalte ? m.spalten_fest.indexOf(false) : -1;
+  if (!at.shown && open > 0) scrolled[0] = top.cells[m.zeilen.length + open].offsetLeft - top.cells[0].offsetLeft - pinned;
+  at.shown = true;
   [$("inhalt").scrollLeft, $("inhalt").scrollTop] = scrolled;
   const input = old && [...document.querySelectorAll("input[data-key]")].find((i) => i.dataset.key === old.dataset.key);
   if (!input) return;

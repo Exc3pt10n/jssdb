@@ -263,6 +263,8 @@ A planning form shows the last `Merkmal` of the planning across and the others d
 - **Ist-Werte übernehmen** starts a version with the values of `ist`. It is offered only while the version is empty or all 0.
 - **Modell und Daten laden** does what `ausfuehren` does and reads the model again. Use it while the page runs, because the other commands that need the database cannot open it then.
 
+- **Rows and columns with nothing but zeros** in the plan and nothing in `ist` are left out, such as a mistyped product whose entry was taken back.
+
 A form is limited to 2,000 rows and 200 columns.
 
 ### Time of an entry

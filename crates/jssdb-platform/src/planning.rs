@@ -260,6 +260,15 @@ pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, reach: &Rea
         cells.entry(key).or_default().draft = true;
     }
     cells.retain(|key, _| gate.admits(&key.0) && plan.shows(&key.0));
+    // Rows and columns with nothing but zeros are left over from entries that were taken back.
+    let last = fields.len().saturating_sub(2);
+    let says = |c: &Cell| c.actual.is_some() || c.draft || c.plan.is_some_and(|v| v != 0);
+    let (mut full_rows, mut full_columns) = (BTreeSet::new(), BTreeSet::new());
+    for (Key(key), _) in cells.iter().filter(|(_, c)| says(c)) {
+        full_rows.insert(Key(key[..last.max(1)].to_vec()));
+        full_columns.insert(Key(key[last..].to_vec()));
+    }
+    cells.retain(|Key(k), _| full_rows.contains(&Key(k[..last.max(1)].to_vec())) && full_columns.contains(&Key(k[last..].to_vec())));
     let measure = Field { name: plan.measure.0.clone(), ..fields.pop().ok_or("die Kennzahl fehlt")? };
     let column = if fields.len() > 1 { fields.pop() } else { None };
     let rows = fields.len();

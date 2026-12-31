@@ -1729,7 +1729,8 @@ fn a_function_computes_new_values() {
     // Running it again replaces the values, and the same values are no change.
     assert_eq!(t.run("plan", &["5,5"], &Reach::All).unwrap().entries.len(), 0);
     let done = t.run("plan", &["-100"], &Reach::All).unwrap();
-    assert_eq!(t.cells("plan"), ["A 13 0", "B 13 0", "B 14 0", "C 13 0"]);
+    // Columns with nothing but zeros are not shown.
+    assert_eq!((done.entries.len(), t.cells("plan").len()), (4, 0));
     jssdb_platform::take_back(&t.p, "plan", "plan", &done, &Reach::All, "x", &mut t.store).unwrap();
     assert_eq!(t.cells("plan"), ["A 13 12", "B 13 106", "B 14 1055", "C 13 10550"]);
     for (inputs, message) in [(&["viel"][..], "kein Wert"), (&[" "], "'Prozent' fehlt"), (&[], "Lade die Seite neu"), (&["1,555"], "kein Wert")] {
