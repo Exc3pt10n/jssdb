@@ -35,6 +35,11 @@ pub(super) struct JoinTable<'a> {
     index: JoinIndex,
     /// Next row with the same key, stored like in the index.
     next: Vec<u32>,
+    /// For a text key: the first build row for each code of a dictionary, stored like in
+    /// the index.
+    by_code: Mutex<Vec<(&'a Dictionary, Arc<Vec<u32>>)>>,
+    /// Largest dictionary for which that pays.
+    max_codes: usize,
     /// No key occurs twice, so `next` need not be followed.
     unique: bool,
     /// The memory of all of this.
@@ -76,7 +81,7 @@ fn hash_rows(cols: &[Vector], keys: &[usize], hash: &IntHash, rows: impl Iterato
 
 /// Equality of two non-null key cells of one type. Equal cells have equal hashes.
 #[inline]
-fn same_cell(a: &Vector, i: usize, b: &Vector, j: usize) -> bool {
+pub(super) fn same_cell(a: &Vector, i: usize, b: &Vector, j: usize) -> bool {
     let float = |d: &Data, i: usize| match d {
         Data::F64(d) => canonical_f64(d[i]).to_bits(),
         Data::ConstF64(c) => canonical_f64(*c).to_bits(),
@@ -91,7 +96,7 @@ fn same_cell(a: &Vector, i: usize, b: &Vector, j: usize) -> bool {
 }
 
 /// Rows of `v` as output of a join. `None` marks a column that nobody reads.
-fn gather<'a>(v: &Vector<'a>, ty: Option<DataType>, rows: &[u32]) -> Vector<'a> {
+pub(super) fn gather<'a>(v: &Vector<'a>, ty: Option<DataType>, rows: &[u32]) -> Vector<'a> {
     if let (Some(_), Data::Dict(codes, d)) = (ty, &v.data) {
         let bits = |b: &Bits| k::pack(rows.len(), |i| get_bit(b, rows[i] as usize)).into();
         let codes = rows.iter().map(|r| codes[*r as usize]).collect();
@@ -138,10 +143,39 @@ impl<'a> JoinTable<'a> {
         }
     }
 
+    /// The build rows for the codes of the only key, if it comes in codes. Strings are
+    /// then looked up once and not for every row.
+    fn rows_by_code(&self, cols: &[Vector<'a>]) -> Option<Arc<Vec<u32>>> {
+        let (JoinIndex::Hash { .. }, [key]) = (&self.index, &self.probe_keys[..]) else { return None };
+        let d = match cols[*key].data {
+            Data::Dict(_, d) if d.len() <= self.max_codes => d,
+            _ => return None,
+        };
+        // The other workers wait, since they need the same.
+        let mut known = self.by_code.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, rows)) = known.iter().find(|(e, _)| std::ptr::eq(*e, d)) {
+            return Some(rows.clone());
+        }
+        let mut rows = vec![0; d.len()];
+        let (mut left, mut right) = (vec![], vec![]);
+        for start in (0..d.len()).step_by(BATCH) {
+            let len = BATCH.min(d.len() - start);
+            let texts = (start..start + len).map(|c| Cow::Borrowed(d.get(c as u32))).collect();
+            let mut cols = vec![Vector { data: Data::Unused, valid: None }; *key];
+            cols.push(Vector { data: Data::Str(texts), valid: None });
+            self.first_rows(&Batch { len, cols, sel: ones(len).into() }, &mut left, &mut right);
+            left.iter().zip(&right).for_each(|(i, row)| rows[start + *i as usize] = row + 1);
+        }
+        let rows = Arc::new(rows);
+        known.push((d, rows.clone()));
+        Some(rows)
+    }
+
     /// Find the first build row for each live probe row; those without one are left
     /// out. Hits are often unpredictable branches, which would also keep the CPU from
     /// loading ahead, so write every candidate and advance only on a hit.
-    fn first_rows(&self, b: &Batch<'a>, left: &mut Vec<u32>, right: &mut Vec<u32>) {
+    /// Returns whether the rows are in order.
+    fn first_rows(&self, b: &Batch<'a>, left: &mut Vec<u32>, right: &mut Vec<u32>) -> bool {
         let live = k::count(&b.sel) as usize;
         left.resize(live + 1, 0);
         right.resize(live + 1, 0);
@@ -153,6 +187,17 @@ impl<'a> JoinTable<'a> {
             to_right[n] = row;
             n += usize::from(hit);
         };
+        if let Some(rows) = self.rows_by_code(&b.cols) {
+            let key = &b.cols[self.probe_keys[0]];
+            let Data::Dict(codes, _) = &key.data else { unreachable!("checked there") };
+            k::for_each_set(&active(&b.sel, &key.valid), |i| {
+                let row = rows[codes[i] as usize];
+                put(i as u32, row.wrapping_sub(1), row != 0);
+            });
+            left.truncate(n);
+            right.truncate(n);
+            return true;
+        }
         let place = |k: i64, min: i64| (k as u64).wrapping_sub(min as u64) as usize;
         match &self.index {
             JoinIndex::Direct { min, rows, present } if present.is_empty() => {
@@ -210,6 +255,7 @@ impl<'a> JoinTable<'a> {
         }
         left.truncate(n);
         right.truncate(n);
+        !matches!(self.index, JoinIndex::Hash { .. })
     }
 
     /// Join one probe batch, emitting output batches of bounded size.
@@ -218,12 +264,10 @@ impl<'a> JoinTable<'a> {
             return self.probe_rows(b, o, emit);
         }
         let max = o.batch;
-        // The hash index finds rows out of order; the others keep the order, so if
-        // every row has one match, the probe columns stay as they are.
-        let in_order = self.unique && !matches!(self.index, JoinIndex::Hash { .. });
-        let mut flush = |left: &[u32], right: &[u32]| emit(self.pairs(b, left, right, in_order && left.len() == b.len));
         let (mut left, mut right) = (Vec::new(), Vec::new());
-        self.first_rows(b, &mut left, &mut right);
+        // If every row has one match, in order, the probe columns stay as they are.
+        let in_order = self.first_rows(b, &mut left, &mut right) && self.unique;
+        let mut flush = |left: &[u32], right: &[u32]| emit(self.pairs(b, left, right, in_order && left.len() == b.len));
         self.each_pair(left, right, max, &mut flush)
     }
 
@@ -386,8 +430,10 @@ impl<'a> Exec<'a> {
 
     /// The build side as whole columns with their memory, and its number of rows.
     fn build_side(&self, right: &'a Node, types: &[Option<DataType>], read: &[bool]) -> Result<(Vec<Vector<'a>>, Held<'a>, usize)> {
-        let p = self.pipeline(right, read)?;
-        if let (Source::Table { cols, rows, .. }, []) = (&p.source, &p.ops[..]) {
+        let all = self.pipelines(right, read)?;
+        if let [Pipeline { source: Source::Table { cols, rows, .. }, ops }] = &all[..]
+            && ops.is_empty()
+        {
             // A whole table is used where it is.
             let unused = || Vector { data: Data::Unused, valid: None };
             let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| read_column(c, 0, *rows));
@@ -396,7 +442,7 @@ impl<'a> Exec<'a> {
             let held = self.memory.hold(texts * rows * size_of::<Cow<str>>())?;
             return Ok((cols.iter().map(read).collect(), held, *rows));
         }
-        let parts = self.fold(&p, || self.collector(types))?;
+        let parts = self.fold(&all, || self.collector(types))?;
         let count = parts.iter().map(|p| p.len).sum();
         let mut held = self.memory.nothing();
         let mut by_col: Vec<Vec<Gathered>> = types.iter().map(|_| vec![]).collect();
@@ -444,6 +490,18 @@ impl<'a> Exec<'a> {
                 Data::$kind(out.into())
             }};
         }
+        // Workers that saw no rows know no dictionary.
+        let codes = pieces.iter().find_map(|p| if let Data::Dict(_, d) = p.data { Some(d) } else { None });
+        let codes = codes.filter(|d| pieces.iter().all(|p| match p.data {
+            Data::Dict(_, e) => std::ptr::eq(*d, e),
+            _ => p.len == 0,
+        }));
+        if let Some(d) = codes {
+            let of = |p: &Gathered| if let Data::Dict(c, _) = &p.data { c.to_vec() } else { vec![] };
+            let all: Vec<u32> = pieces.iter().flat_map(of).collect();
+            return Ok(Gathered { data: Data::Dict(all.into(), d), len: count, valid, text });
+        }
+        pieces.iter_mut().for_each(Gathered::spell_out);
         let data = match &pieces[0].data {
             Data::I64(_) => copy!(I64, 0i64),
             Data::F64(_) => copy!(F64, 0f64),
@@ -495,6 +553,8 @@ impl<'a> Exec<'a> {
             cols,
             index: JoinIndex::Dense { min: 0, first: vec![] },
             next: vec![],
+            by_code: Mutex::default(),
+            max_codes: (probe_rows / 4).min(1 << 18),
             unique: true,
             held,
             kind: JoinKind::Inner,

@@ -99,7 +99,7 @@ impl<'a> Exec<'a> {
     }
 
     fn top(&self, input: &'a Node, keys: &'a [SortKey], keep: Range<usize>) -> Result<(Vec<Vec<Value>>, Held<'a>)> {
-        let p = self.pipeline(input, &vec![true; self.types(input)?.len()])?;
+        let p = self.pipelines(input, &vec![true; self.types(input)?.len()])?;
         let new = || TopRows { keys, keep: keep.end, rows: vec![], full: false, bytes: 0, held: self.memory.nothing() };
         let (mut rows, mut held) = (vec![], self.memory.nothing());
         for part in self.fold(&p, new)? {
