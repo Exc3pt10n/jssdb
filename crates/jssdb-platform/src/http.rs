@@ -77,6 +77,8 @@ pub struct Response {
     pub body: Vec<u8>,
     /// Name and value of a cookie to keep, or an empty value to forget it.
     pub cookie: Option<(String, String)>,
+    /// Whole lines, each with its end.
+    pub headers: String,
 }
 
 fn bad(why: &str) -> io::Error {
@@ -97,6 +99,12 @@ fn decode(s: &str) -> io::Result<String> {
         });
     }
     String::from_utf8(out).map_err(|_| bad("not UTF-8"))
+}
+
+/// A value in an address or a form.
+pub fn encode(s: &str) -> String {
+    let one = |b: u8| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") };
+    s.bytes().map(one).collect()
 }
 
 fn form(s: &str) -> io::Result<Vec<(String, String)>> {
@@ -161,8 +169,8 @@ pub fn write(mut stream: impl Write, r: &Response, encrypted: bool) -> io::Resul
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
-         form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n{cookie}\r\n",
-        r.status, kind, r.body.len()
+         form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n{cookie}{}\r\n",
+        r.status, kind, r.body.len(), r.headers
     );
     stream.write_all(&[head.as_bytes(), &r.body].concat())?;
     stream.flush()
@@ -200,6 +208,7 @@ mod tests {
     #[test]
     fn forms_and_strings() {
         assert_eq!(form("a=1%2C5&b=S%C3%BCd+x&c").unwrap()[1].1, "Süd x");
+        assert_eq!(decode(&encode("ä b&=+%/~")).unwrap(), "ä b&=+%/~");
         assert!(form("a=%4").is_err() && form("a=%ff").is_err());
         assert_eq!(text("a\"\\\n\u{80}ü"), "\"a\\\"\\\\\\u000a\\u0080ü\"");
     }

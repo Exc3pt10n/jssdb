@@ -20,7 +20,9 @@ use crate::period::Period;
 use crate::protocol::{self, KINDS, Line};
 use crate::tls::Tls;
 use crate::workbook;
-use crate::users::{Sessions, User, Users};
+use crate::company::{self, Company, Failed, Way};
+use crate::openid::BACK;
+use crate::users::{Sessions, Users, user_name};
 use jssdb_persist::Store;
 use rustls::{ServerConnection, StreamOwned};
 use std::io::{Read, Write};
@@ -40,6 +42,8 @@ const MAX_CONNECTIONS: usize = 64;
 pub const SHIP: &str = "/api/ausliefern";
 /// Where a filled form is sent to.
 pub const LOAD: &str = "/api/einlesen";
+/// Where the way to the provider of the company begins.
+const GO: &str = "/anmeldung/firma";
 /// How often the schedule is looked at.
 const TICK: Duration = Duration::from_secs(5);
 
@@ -104,6 +108,8 @@ impl App {
 struct Web {
     app: Mutex<App>,
     addr: SocketAddr,
+    /// The folder of the project.
+    root: PathBuf,
     /// When the program started.
     start: i64,
     /// The user of the operating system, for runs of the schedule and while nobody signs in.
@@ -137,19 +143,18 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     store.verify_in_background(|e| eprintln!("Die Datenbank ist beschädigt: {e}. Siehe 'jssdb check'"));
     let app = Mutex::new(App { print: print(&project, start), project, store, actuals: HashMap::new(), undo: HashMap::new() });
     let invalid = |e: String| std::io::Error::other(e);
-    {
-        let root = app.lock().unwrap_or_else(PoisonError::into_inner).project.root.clone();
-        protocol::model(&root, &protocol::model_files(&root), &user(), "Start").map_err(invalid)?;
-    }
-    let users = Users::of(&app.lock().unwrap_or_else(PoisonError::into_inner).project.root);
+    let root = app.lock().unwrap_or_else(PoisonError::into_inner).project.root.clone();
+    protocol::model(&root, &protocol::model_files(&root), &user(), "Start").map_err(invalid)?;
+    let users = Users::of(&root);
     let closed = users.read().map_err(invalid)?.is_some();
+    company::prepare(&root, &user()).map_err(invalid)?;
     if !addr.ip().is_loopback() && (tls.is_none() || !closed) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
             "für andere Rechner braucht es ein Zertifikat (--zertifikat und --schluessel) und Nutzer (jssdb app nutzer)"));
     }
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
-    let web = Arc::new(Web { app, addr, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let web = Arc::new(Web { app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -232,6 +237,8 @@ struct Person {
     roles: Vec<String>,
     /// Empty while nobody signs in.
     token: String,
+    /// Signed in with the account of the company.
+    company: bool,
 }
 
 impl Web {
@@ -263,21 +270,29 @@ impl Web {
         format!("jssdb_{}", self.addr.port())
     }
 
+    /// How the company signs in now. A change of the file is written down before it counts.
+    fn company(&self) -> Result<Option<Company>, String> {
+        let company = Company::read(&self.root)?;
+        protocol::settings(&self.root, company::FILE, &self.user)?;
+        Ok(company)
+    }
+
     fn person(&self, r: &Request) -> Result<Person, Failure> {
         let users = self.users.read().map_err(|e| ("500 Internal Server Error", e))?;
         let users = match users {
             None if !self.closed.load(Ordering::Relaxed) => {
-                return Ok(Person { name: self.user.clone(), roles: vec![EVERYTHING.into()], token: String::new() });
+                return Ok(Person { name: self.user.clone(), roles: vec![EVERYTHING.into()], token: String::new(), company: false });
             }
-            users => {
+            None => return Err(("401 Unauthorized", "bitte melde dich an".into())),
+            Some(users) => {
                 self.closed.store(true, Ordering::Relaxed);
-                users.unwrap_or_default()
+                users
             }
         };
         let token = r.cookie(&self.cookie()).unwrap_or("");
-        let (name, User { roles, .. }) =
-            self.sessions.who(&users, token).ok_or(("401 Unauthorized", "bitte melde dich an".to_string()))?;
-        Ok(Person { name, roles, token: token.into() })
+        let who = self.sessions.who(&users, || self.company(), token).map_err(|e| ("500 Internal Server Error", e))?;
+        let (name, roles) = who.ok_or(("401 Unauthorized", "bitte melde dich an".to_string()))?;
+        Ok(Person { name, roles, token: token.into(), company: self.sessions.is_company(token) })
     }
 
     fn mask(&self, name: &str, version: &str, person: &Person) -> Result<String, Failure> {
@@ -589,10 +604,10 @@ impl Web {
         let response = match answer.unwrap_or_else(|_| Err(("500 Internal Server Error", "die Anfrage ist abgestürzt".into()))) {
             Ok(response) => response,
             Err((status, message)) if request.header("accept") == Some("text/plain") => {
-                Response { status, kind: "text/plain", body: message.into_bytes(), cookie: None }
+                Response { status, kind: "text/plain", body: message.into_bytes(), cookie: None, headers: String::new() }
             }
             Err((status, message)) => {
-                Response { status, kind: "application/json", body: format!("{{\"fehler\":{}}}", text(&message)).into_bytes(), cookie: None }
+                Response { status, kind: "application/json", body: format!("{{\"fehler\":{}}}", text(&message)).into_bytes(), cookie: None, headers: String::new() }
             }
         };
         self.trim();
@@ -631,10 +646,27 @@ impl Web {
             ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
             ("POST", "/api/anmelden") => {
                 let users = self.users.read().map_err(wrong)?.unwrap_or_default();
-                let token = self.sessions.enter(&users, value("name")?, value("passwort")?).map_err(wrong)?;
+                let (name, password) = (value("name")?, value("passwort")?);
+                let local = user_name(name).is_some_and(|n| users.contains_key(&n));
+                // Without users nobody signs in, and a mistake in that file must not keep local ones out.
+                let company = if local || users.is_empty() { None } else { self.company().map_err(|e| wrong(told(Failed::Unknown(e))))? };
+                let token = match company {
+                    Some(c) => self.sessions.enter_company(&users, &c, name, password),
+                    None => self.sessions.enter(&users, name, password),
+                }.map_err(wrong)?;
                 cookie = Some((self.cookie(), token));
                 ("application/json", "{}".into())
             }
+            // Whether there is a button for the provider of the company, and what stands on it.
+            ("GET", "/api/anmeldung") => {
+                let button = match self.company() {
+                    Ok(Some(Company { way: Way::OpenId(o), .. })) => text(&o.button),
+                    _ => "null".into(),
+                };
+                ("application/json", format!("{{\"knopf\":{button}}}"))
+            }
+            // People see these two as pages of their own, not the program in the browser.
+            ("GET", GO | BACK) => return Ok(self.provider(r).unwrap_or_else(|e| page(&told(e)))),
             ("POST", "/api/abmelden") => {
                 self.sessions.leave(r.cookie(&self.cookie()).unwrap_or(""));
                 cookie = Some((self.cookie(), String::new()));
@@ -642,17 +674,17 @@ impl Web {
             }
             ("GET", "/api/export") => {
                 let (kind, body) = self.export(r, &self.person(r)?)?;
-                return Ok(Response { status: "200 OK", kind, body, cookie });
+                return Ok(Response { status: "200 OK", kind, body, cookie, headers: String::new() });
             }
             ("GET", "/api/aussortiert.xlsx") => {
                 let (_, db) = self.loader(&self.person(r)?)?;
                 let (rows, _) = set_aside(value("tabelle")?, 1_000_000, &db);
                 let body = export::aside_xlsx(&rows).map_err(|e| ("500 Internal Server Error", e))?;
-                return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie });
+                return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie, headers: String::new() });
             }
             ("GET", "/api/vorlage") => {
                 let body = self.form(r, &self.person(r)?)?;
-                return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie });
+                return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie, headers: String::new() });
             }
             _ => {
                 let person = self.person(r)?;
@@ -661,7 +693,43 @@ impl Web {
             }
         };
         let body = String::into_bytes(body);
-        Ok(Response { status: "200 OK", kind, body, cookie })
+        Ok(Response { status: "200 OK", kind, body, cookie, headers: String::new() })
+    }
+
+    /// Send somebody to the provider of the company, or let them in when they come back.
+    fn provider(&self, r: &Request) -> Result<Response, Failed> {
+        let nobody = || Failed::Refused("hier meldet man sich mit Name und Passwort an".into());
+        // Without users nobody signs in, and if their file is gone nobody may.
+        self.users.read().map_err(Failed::Unknown)?.ok_or_else(nobody)?;
+        let c = self.company().map_err(Failed::Unknown)?.ok_or_else(nobody)?;
+        let Way::OpenId(o) = &c.way else { return Err(nobody()) };
+        let name = format!("{}_weg", self.cookie());
+        let secure = if self.tls.is_some() { "; Secure" } else { "" };
+        // The browser comes back from another page, and would not bring a strict cookie along.
+        let keep = |value: &str, seconds: u32| format!("Set-Cookie: {name}={value}; Path=/anmeldung; HttpOnly; SameSite=Lax; Max-Age={seconds}{secure}\r\n");
+        let to = |address: &str, cookie, headers: String| Response {
+            status: "303 See Other", kind: "text/plain", body: Vec::new(), cookie, headers: format!("Location: {address}\r\n{headers}"),
+        };
+        if r.path == GO {
+            // It would come back to the other name, where the browser has no cookie from here.
+            if r.header("host") != o.page.split_once("://").map(|p| p.1) {
+                return Err(Failed::Refused(format!("öffne die Plattform unter {}, um dich mit dem Firmenkonto anzumelden", o.page)));
+            }
+            let (address, browser) = self.sessions.go(&c, r.value("neu").is_some())?;
+            if address.contains(char::is_control) {
+                return Err(Failed::Unknown("der Anbieter nennt eine falsche Adresse".into()));
+            }
+            return Ok(to(&address, None, keep(&browser, 600)));
+        }
+        let value = |n: &str| r.value(n).unwrap_or("");
+        let begun = self.sessions.begun(value("state"), r.cookie(&name).unwrap_or(""))?;
+        if let Some(e) = r.value("error") {
+            let part = |t: &str| t.chars().filter(|c| !c.is_control()).take(300).collect::<String>();
+            eprintln!("Firmenanmeldung: der Anbieter hat abgelehnt: {} {}", part(e), part(r.value("error_description").unwrap_or("")));
+            return Err(Failed::Refused("der Anbieter hat die Anmeldung abgelehnt oder abgebrochen".into()));
+        }
+        let token = self.sessions.come_back(&c, begun, value("code"))?;
+        Ok(to("/", Some((self.cookie(), token)), keep("", 0)))
     }
 
     fn may(&self, person: &Person, right: impl Fn(&Rights) -> bool) -> bool {
@@ -1022,12 +1090,44 @@ impl Web {
                 if person.token.is_empty() {
                     return Err(wrong("es gibt keine Nutzer".into()));
                 }
+                if person.company {
+                    return Err(wrong("dein Passwort gehört der Firma und lässt sich nur dort ändern".into()));
+                }
                 self.sessions.change_password(&self.users, &person.token, &person.name, value("alt")?, value("neu")?).map_err(wrong)?;
                 (JSON, "{}".into())
             }
             _ => return Err(("404 Not Found", "das gibt es hier nicht".into())),
         })
     }
+}
+
+/// What somebody who signs in may know about what went wrong. The rest is for the administrator.
+fn told(e: Failed) -> String {
+    match e {
+        Failed::Refused(m) => m,
+        Failed::Unknown(e) => {
+            eprintln!("Firmenanmeldung: {e}");
+            "die Firmenanmeldung ist falsch eingerichtet oder gerade überlastet. Wende dich an den Administrator".into()
+        }
+        Failed::Down(e) => {
+            eprintln!("Firmenanmeldung: {e}");
+            "der Anbieter der Firmenanmeldung antwortet nicht. Versuche es später noch einmal".into()
+        }
+    }
+}
+
+/// A message for somebody who comes from another page.
+fn page(message: &str) -> Response {
+    let safe: String = message.chars().map(|c| match c {
+        '<' => "&lt;".into(),
+        '>' => "&gt;".into(),
+        '&' => "&amp;".into(),
+        c => c.to_string(),
+    }).collect();
+    let body = format!("<!DOCTYPE html>\n<html lang=\"de\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+        <title>Anmelden</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body class=\"anmeldung\"><main><h2>Anmelden</h2>\
+        <p class=\"fehler\">Die Anmeldung hat nicht geklappt: {safe}.</p><p><a href=\"/\">Zurück zur Anmeldung</a></p><p><a href=\"{GO}?neu=ja\">Mit einem anderen Firmenkonto anmelden</a></p></main></body></html>");
+    Response { status: "403 Forbidden", kind: "text/html", body: body.into_bytes(), cookie: None, headers: String::new() }
 }
 
 fn needed<'a>(r: &'a Request, name: &str) -> Result<&'a str, Failure> {
@@ -1212,8 +1312,9 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
+        "{{\"zustand\":\"{state}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
         text(&name),
+        person.company,
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
         matches!(rights, Rights::Everything),
         rights.load(),
