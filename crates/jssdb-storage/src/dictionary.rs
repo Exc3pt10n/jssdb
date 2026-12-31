@@ -141,11 +141,17 @@ impl Table {
     /// value, at most 65,536 distinct values, and get smaller by it. Columns that are as in their file and not
     /// loaded are left out, as they were encoded when they were written.
     pub fn encode_text(&mut self, name: &str) -> Vec<EncodingReport> {
-        let text = |c: &&Column| c.ty == DataType::Utf8 && c.is_due() && matches!(c.data, ColumnData::Utf8 { .. });
-        let threads = parallel::available().min(self.columns.iter().filter(text).count());
+        self.encode_within(name, &mut { usize::MAX })
+    }
+
+    /// `encode_text`, but changed columns are loaded for it only while they take no more than `left` bytes in all.
+    fn encode_within(&mut self, name: &str, left: &mut usize) -> Vec<EncodingReport> {
+        let mut is_text = |c: &Column| c.ty == DataType::Utf8 && c.is_due(left) && matches!(c.data, ColumnData::Utf8 { .. });
+        let text: Vec<bool> = self.columns.iter().map(&mut is_text).collect();
+        let threads = parallel::available().min(text.iter().filter(|t| **t).count());
         let threads = if self.rows < ZONE_ROWS { 1 } else { threads };
-        let encoded = parallel::map(self.columns.iter(), threads, |c| {
-            if !text(&c) {
+        let encoded = parallel::map(self.columns.iter().zip(text), threads, |(c, is_text)| {
+            if !is_text {
                 return None;
             }
             let start = Instant::now();
@@ -174,9 +180,11 @@ impl Table {
 }
 
 impl Database {
-    /// Apply `Table::encode_text` to every table.
+    /// Apply `Table::encode_text` to every table. Changed columns that are not loaded are left out where they would
+    /// take more than a quarter of the room.
     pub fn encode_text(&mut self) -> Vec<EncodingReport> {
-        self.tables.iter_mut().flat_map(|(n, t)| Arc::make_mut(t).encode_text(n)).collect()
+        let mut left = self.room() / 4;
+        self.tables.iter_mut().flat_map(|(n, t)| Arc::make_mut(t).encode_within(n, &mut left)).collect()
     }
 }
 

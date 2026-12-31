@@ -99,9 +99,43 @@ pub fn decode(bytes: &[u8], latin: bool) -> Result<String, String> {
         return Ok(bytes.iter().map(char).collect());
     }
     let text = std::str::from_utf8(bytes)
-        .map_err(|_| "die Datei ist kein UTF-8, vielleicht hilft zeichensatz: windows-1252".to_string())?;
+        .map_err(|_| NOT_UTF8.to_string())?;
     Ok(text.trim_start_matches('\u{feff}').to_string())
 }
+
+/// Decode a file in pieces.
+pub struct Decoder {
+    latin: bool,
+    /// Whether this is not the beginning.
+    begun: bool,
+    /// The beginning of a character that goes on in the next piece.
+    rest: Vec<u8>,
+}
+
+impl Decoder {
+    pub fn new(latin: bool) -> Decoder {
+        Decoder { latin, begun: false, rest: Vec::new() }
+    }
+
+    /// `last` says that nothing follows.
+    pub fn decode(&mut self, bytes: &[u8], last: bool) -> Result<String, String> {
+        if self.latin {
+            return decode(bytes, true);
+        }
+        self.rest.extend_from_slice(bytes);
+        let cut = match std::str::from_utf8(&self.rest) {
+            Err(e) if !last && e.error_len().is_none() => e.valid_up_to(),
+            _ => self.rest.len(),
+        };
+        let rest = self.rest.split_off(cut);
+        let all = std::mem::replace(&mut self.rest, rest);
+        let text = if self.begun { String::from_utf8(all).map_err(|_| NOT_UTF8.to_string()) } else { decode(&all, false) };
+        self.begun |= cut > 0;
+        text
+    }
+}
+
+const NOT_UTF8: &str = "die Datei ist kein UTF-8, vielleicht hilft zeichensatz: windows-1252";
 
 /// One line of the file, which may contain line breaks within quotes.
 #[derive(Clone, Debug, PartialEq)]
@@ -112,48 +146,89 @@ pub struct Record {
 
 /// Split into records. Lines without any content are left out.
 pub fn records(text: &str, separator: char) -> Result<Vec<Record>, String> {
-    let mut out = Vec::new();
-    let (mut line, mut start) = (1, 1);
-    let (mut values, mut value, mut quoted) = (Vec::new(), String::new(), false);
-    let mut it = text.chars().peekable();
-    let mut end = |values: &mut Vec<String>, value: &mut String, line| {
-        values.push(std::mem::take(value));
-        let values = std::mem::take(values);
-        if values.iter().any(|v| !v.is_empty()) {
-            out.push(Record { line, values });
-        }
+    let (mut out, mut s) = (Vec::new(), Splitter::new(separator));
+    let mut each = |r| {
+        out.push(r);
+        Ok(())
     };
-    while let Some(c) = it.next() {
-        line += usize::from(c == '\n');
-        match c {
-            '"' if quoted && it.peek() == Some(&'"') => {
-                it.next();
-                value.push('"');
+    s.feed(text, &mut each)?;
+    s.finish(&mut each)?;
+    Ok(out)
+}
+
+/// Splits a text that comes in pieces.
+pub struct Splitter {
+    separator: char,
+    line: usize,
+    start: usize,
+    values: Vec<String>,
+    value: String,
+    quoted: bool,
+    /// The last character, whose meaning depends on the next one.
+    last: Option<char>,
+}
+
+type Each<'a> = &'a mut dyn FnMut(Record) -> Result<(), String>;
+
+impl Splitter {
+    pub fn new(separator: char) -> Splitter {
+        Splitter { separator, line: 1, start: 1, values: Vec::new(), value: String::new(), quoted: false, last: None }
+    }
+
+    pub fn feed(&mut self, text: &str, each: Each) -> Result<(), String> {
+        for next in text.chars() {
+            if let Some(c) = self.last.replace(next)
+                && self.take(c, Some(next), each)?
+            {
+                self.last = None;
             }
-            '"' if quoted => {
-                quoted = false;
-                if it.peek().is_some_and(|n| *n != separator && !matches!(n, '\r' | '\n')) {
-                    return Err(format!("Zeile {line}: nach einem schließenden Anführungszeichen steht noch Text"));
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self, each: Each) -> Result<(), String> {
+        if let Some(c) = self.last.take() {
+            self.take(c, None, each)?;
+        }
+        if self.quoted {
+            return Err(format!("Zeile {}: ein Anführungszeichen wird nicht geschlossen", self.start));
+        }
+        if !self.values.is_empty() || !self.value.is_empty() { self.end(each) } else { Ok(()) }
+    }
+
+    fn end(&mut self, each: Each) -> Result<(), String> {
+        self.values.push(std::mem::take(&mut self.value));
+        let width = self.values.len();
+        let values = std::mem::replace(&mut self.values, Vec::with_capacity(width));
+        if values.iter().any(|v| !v.is_empty()) { each(Record { line: self.start, values }) } else { Ok(()) }
+    }
+
+    /// Whether `next` is done, too.
+    fn take(&mut self, c: char, next: Option<char>, each: Each) -> Result<bool, String> {
+        self.line += usize::from(c == '\n');
+        match c {
+            '"' if self.quoted && next == Some('"') => {
+                self.value.push('"');
+                return Ok(true);
+            }
+            '"' if self.quoted => {
+                self.quoted = false;
+                if next.is_some_and(|n| n != self.separator && !matches!(n, '\r' | '\n')) {
+                    return Err(format!("Zeile {}: nach einem schließenden Anführungszeichen steht noch Text", self.line));
                 }
             }
-            c if quoted => value.push(c),
-            '"' if value.is_empty() => quoted = true,
-            '\r' if it.peek() == Some(&'\n') => {}
+            c if self.quoted => self.value.push(c),
+            '"' if self.value.is_empty() => self.quoted = true,
+            '\r' if next == Some('\n') => {}
             '\n' => {
-                end(&mut values, &mut value, start);
-                start = line;
+                self.end(each)?;
+                self.start = self.line;
             }
-            c if c == separator => values.push(std::mem::take(&mut value)),
-            c => value.push(c),
+            c if c == self.separator => self.values.push(std::mem::take(&mut self.value)),
+            c => self.value.push(c),
         }
+        Ok(false)
     }
-    if quoted {
-        return Err(format!("Zeile {start}: ein Anführungszeichen wird nicht geschlossen"));
-    }
-    if !values.is_empty() || !value.is_empty() {
-        end(&mut values, &mut value, start);
-    }
-    Ok(out)
 }
 
 /// A number with `.` as decimal point and without separators of thousands.
@@ -236,44 +311,56 @@ enum Place {
     Cell,
 }
 
-/// The rows of a file with the columns of a table. Further columns in the file are ignored, so
-/// that a delivery with a new column still loads. Lines that do not fit come second. `star` is what
-/// the `*` in the name of the file stands for.
-pub fn read(records: Vec<Record>, format: &Format, t: &Table, star: &str) -> Result<(Vec<Vec<Value>>, Vec<Bad>), String> {
-    let mut records = records.into_iter();
-    let head = records.next().ok_or("die Datei ist leer")?;
-    let column = |heading: &str| {
-        let mut found = head.values.iter().enumerate().filter(|(_, h)| h.trim() == heading.trim());
-        match (found.next(), found.next()) {
-            (Some((i, _)), None) => Ok(i),
-            (Some(_), Some(_)) => Err(format!("die Spalte \"{heading}\" kommt in der Datei mehrfach vor")),
-            (None, _) => {
-                let names: Vec<_> = head.values.iter().map(|h| format!("\"{}\"", h.trim())).collect();
-                Err(format!("die Spalte \"{heading}\" fehlt in der Datei. Dort stehen: {}", names.join(", ")))
+/// Turns the lines of a file into rows with the columns of a table. Further columns in the file are ignored, so
+/// that a delivery with a new column still loads.
+pub struct Reading<'a> {
+    t: &'a Table,
+    format: Format,
+    places: Vec<Place>,
+    turned: Vec<(usize, &'a str, Value)>,
+    width: usize,
+    /// Lines that do not fit.
+    pub bad: Vec<Bad>,
+}
+
+impl<'a> Reading<'a> {
+    /// `star` is what the `*` in the name of the file stands for.
+    pub fn new(head: &Record, format: &Format, t: &'a Table, star: &str) -> Result<Reading<'a>, String> {
+        let column = |heading: &str| {
+            let mut found = head.values.iter().enumerate().filter(|(_, h)| h.trim() == heading.trim());
+            match (found.next(), found.next()) {
+                (Some((i, _)), None) => Ok(i),
+                (Some(_), Some(_)) => Err(format!("die Spalte \"{heading}\" kommt in der Datei mehrfach vor")),
+                (None, _) => {
+                    let names: Vec<_> = head.values.iter().map(|h| format!("\"{}\"", h.trim())).collect();
+                    Err(format!("die Spalte \"{heading}\" fehlt in der Datei. Dort stehen: {}", names.join(", ")))
+                }
             }
-        }
-    };
-    let place = |f: &Field| match &t.turn {
-        Some(turn) if turn.field == f.name => Ok(Place::Meaning),
-        Some(turn) if turn.value == f.name => Ok(Place::Cell),
-        _ if f.from_name => {
-            let v = value(star, f.ty, &Format::default());
-            v.map(Place::Fixed).ok_or_else(|| format!("'{star}' aus dem Namen der Datei ist kein Wert vom Typ {} für '{}'", f.ty.name(), f.name))
-        }
-        _ => column(&f.heading).map(Place::Column),
-    };
-    let places = t.fields.iter().map(place).collect::<Result<Vec<_>, _>>()?;
-    // Without columns to turn, each line is one row.
-    let turned = match &t.turn {
-        Some(turn) => turn.columns.iter().map(|(heading, v)| Ok((column(heading)?, heading.as_str(), v.clone()))).collect::<Result<Vec<_>, String>>()?,
-        None => vec![(0, "", Value::Null)],
-    };
-    let (mut rows, mut bad) = (Vec::new(), Vec::new());
-    for r in records {
-        if r.values.len() != head.values.len() {
-            let reason = format!("{} Werte statt {}", r.values.len(), head.values.len());
+        };
+        let place = |f: &Field| match &t.turn {
+            Some(turn) if turn.field == f.name => Ok(Place::Meaning),
+            Some(turn) if turn.value == f.name => Ok(Place::Cell),
+            _ if f.from_name => {
+                let v = value(star, f.ty, &Format::default());
+                v.map(Place::Fixed).ok_or_else(|| format!("'{star}' aus dem Namen der Datei ist kein Wert vom Typ {} für '{}'", f.ty.name(), f.name))
+            }
+            _ => column(&f.heading).map(Place::Column),
+        };
+        let places = t.fields.iter().map(place).collect::<Result<Vec<_>, _>>()?;
+        // Without columns to turn, each line is one row.
+        let turned = match &t.turn {
+            Some(turn) => turn.columns.iter().map(|(heading, v)| Ok((column(heading)?, heading.as_str(), v.clone()))).collect::<Result<Vec<_>, String>>()?,
+            None => vec![(0, "", Value::Null)],
+        };
+        Ok(Reading { t, format: *format, places, turned, width: head.values.len(), bad: Vec::new() })
+    }
+
+    pub fn line(&mut self, r: Record, each: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(), String> {
+        let (t, format, bad) = (self.t, &self.format, &mut self.bad);
+        if r.values.len() != self.width {
+            let reason = format!("{} Werte statt {}", r.values.len(), self.width);
             bad.push(Bad { line: r.line, column: String::new(), value: String::new(), reason });
-            continue;
+            return Ok(());
         }
         let read = |f: &Field, i: usize, heading: &str| {
             let v = &r.values[i];
@@ -288,17 +375,17 @@ pub fn read(records: Vec<Record>, format: &Format, t: &Table, star: &str) -> Res
             Place::Fixed(v) => Ok(v.clone()),
             Place::Meaning | Place::Cell => Ok(Value::Null),
         };
-        let shared: Vec<Value> = match t.fields.iter().zip(&places).map(shared).collect() {
+        let shared: Vec<Value> = match t.fields.iter().zip(&self.places).map(shared).collect() {
             Ok(row) => row,
             Err(b) => {
                 bad.push(b);
-                continue;
+                return Ok(());
             }
         };
-        for (i, heading, meaning) in &turned {
+        for (i, heading, meaning) in &self.turned {
             let mut row = shared.clone();
             let mut wrong = None;
-            for (v, (f, p)) in row.iter_mut().zip(t.fields.iter().zip(&places)) {
+            for (v, (f, p)) in row.iter_mut().zip(t.fields.iter().zip(&self.places)) {
                 match p {
                     Place::Meaning => *v = meaning.clone(),
                     Place::Cell => match read(f, *i, heading) {
@@ -309,12 +396,12 @@ pub fn read(records: Vec<Record>, format: &Format, t: &Table, star: &str) -> Res
                 }
             }
             match wrong {
-                None => rows.push(row),
+                None => each(row)?,
                 Some(b) => bad.push(b),
             }
         }
+        Ok(())
     }
-    Ok((rows, bad))
 }
 
 #[cfg(test)]
@@ -366,6 +453,26 @@ mod tests {
         assert_eq!(lines, [(1, v("a", "b")), (2, v("x;\"\ny", "2")), (6, v("3", ""))]);
         assert!(records("\"a", ';').is_err());
         assert!(records("\"a\"b", ';').is_err());
+    }
+
+    #[test]
+    fn a_file_in_pieces_is_the_same_as_in_one() {
+        for text in ["\u{feff}a;b\r\n\"x;\"\"\ny\";€\n\n;;\n3;", "ä\"\"\n\"\"\"\"\"\";\"\"\r\n\"b\"", "a;\"b", "\"a\"b", "\r\r\nx\r"] {
+            let whole = records(&decode(text.as_bytes(), false).unwrap(), ';');
+            for size in 1..9 {
+                let (mut out, mut d, mut s) = (Vec::new(), Decoder::new(false), Splitter::new(';'));
+                let mut each = |r| {
+                    out.push(r);
+                    Ok(())
+                };
+                let mut pieces = text.as_bytes().chunks(size).chain([&[][..]]);
+                let done = pieces.try_for_each(|p| s.feed(&d.decode(p, p.is_empty()).unwrap(), &mut each));
+                let done = done.and_then(|()| s.finish(&mut each));
+                assert_eq!(done.map(|()| out), whole, "{text:?} {size}");
+            }
+        }
+        assert!(Decoder::new(false).decode(b"a\xc3", true).is_err());
+        assert!(Decoder::new(false).decode(b"\xffa", false).is_err());
     }
 
     #[test]
