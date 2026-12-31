@@ -86,8 +86,12 @@ fn filled<T: Copy + Default>(mut v: Cow<[T]>, valid: impl Fn(usize) -> bool, nul
     v
 }
 
-/// Some rows of a column in memory, the first of which begins a word of bits.
-fn encode(c: &Column, rows: Range<usize>) -> Vec<u8> {
+/// Some rows of a column in memory, the first of which begins a word of bits. `coded` says whether a dictionary
+/// is written for the column. Without the right one nobody could read the piece, so any other is an error.
+fn encode(c: &Column, rows: Range<usize>, coded: bool) -> Result<Vec<u8>> {
+    if coded != matches!(c.data(), ColumnData::Dictionary { .. }) {
+        return Err(Error::Io("a text column mixes codes and plain text, which is a mistake in this program".into()));
+    }
     let (words, n, mut out) = (rows.start / 64..rows.end.div_ceil(64), rows.len(), Vec::new());
     match c.validity() {
         None => out.push(1),
@@ -113,28 +117,36 @@ fn encode(c: &Column, rows: Range<usize>) -> Vec<u8> {
             pack::put_integers(&mut out, &filled(v.into(), valid, nulls));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Write a column and return its layout. One that is not loaded is read in pieces and never in memory as a whole.
 pub(crate) fn write_packed(c: &Column, out: &mut dyn Write) -> Result<Layout> {
+    // Asked only once, because a query may load the column meanwhile, and then it can have another form.
+    let loaded = c.is_loaded();
     // Asking for the threads takes longer than writing a small table.
     let threads = if c.len() > ZONE_ROWS { parallel::available() } else { 1 };
-    let coder = if c.is_loaded() { None } else { c.whole_dictionary()?.map(Coder::new) };
+    let coder = if loaded { None } else { c.whole_dictionary()?.map(Coder::new) };
+    let dictionary = if loaded { c.dictionary() } else { coder.as_ref().map(Coder::dictionary) };
     let one = |r: &Range<usize>| -> Result<_> {
         let i = r.start / ZONE_ROWS;
         // Texts together with their number, to know what they take in memory.
-        let (p, rows) = if c.is_loaded() { (Cow::Borrowed(c), r.clone()) } else { (Cow::Owned(c.piece(r.clone())?), 0..r.len()) };
+        let (p, rows) = if loaded { (Cow::Borrowed(c), r.clone()) } else { (Cow::Owned(c.piece(r.clone())?), 0..r.len()) };
         let numbers = matches!(c.data_type(), DataType::Int64 | DataType::Float64);
         let bounds = match () {
             () if !numbers => None,
-            () if c.is_loaded() => bounds(c.zones(), i),
+            () if loaded => bounds(c.zones(), i),
             () => bounds(&Zones::of(&p), 0),
         };
-        let p = coder.as_ref().map_or(p.clone(), |d| Cow::Owned(d.encode(&p)));
+        let p = match (&coder, p.data()) {
+            (Some(d), _) => Cow::Owned(d.encode(&p)),
+            // The rows in the file have a dictionary, but with those added since there are too many texts for one.
+            (None, ColumnData::Dictionary { .. }) if dictionary.is_none() => Cow::Owned(p.piece(0..p.len())?),
+            _ => p,
+        };
         let text = if let ColumnData::Utf8 { offsets, .. } = p.data() { offsets[rows.end] - offsets[rows.start] } else { 0 };
         let nulls = p.validity().is_some();
-        Ok((encode(&p, rows), bounds, text as u64, nulls))
+        Ok((encode(&p, rows, dictionary.is_some())?, bounds, text as u64, nulls))
     };
     let (mut at, mut index, mut text, mut validity) = (0u64, Vec::new(), 0, false);
     let all: Vec<_> = pieces(c.len()).collect();
@@ -153,7 +165,6 @@ pub(crate) fn write_packed(c: &Column, out: &mut dyn Write) -> Result<Layout> {
             index.extend(hi.to_le_bytes());
         }
     }
-    let dictionary = if c.is_loaded() { c.dictionary() } else { coder.as_ref().map(Coder::dictionary) };
     if let Some(d) = dictionary {
         // In pieces as well, so that a few bytes never stand for any number of entries.
         for r in pieces(d.len()) {

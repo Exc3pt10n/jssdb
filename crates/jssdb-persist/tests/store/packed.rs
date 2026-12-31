@@ -227,3 +227,65 @@ fn damaged_files_of_version_1_are_recovered() {
     // The file is one block, so the rows of the log are left.
     assert_eq!((got.table.rows() as u64, got.lost_rows()), (8, want.table("t").unwrap().rows() as u64 - 8));
 }
+
+/// The rows in the file are codes, and with the added ones there are too many texts for a dictionary.
+#[test]
+fn a_dictionary_that_would_get_too_large_is_given_up() {
+    let texts = |rows: usize, text: &dyn Fn(usize) -> Value| {
+        let c = Column::from_values(DataType::Utf8, (0..rows).map(text)).unwrap();
+        Table::new(Schema::new(vec![Field::new("town", DataType::Utf8, true)]), vec![c]).unwrap()
+    };
+    let old = texts(100_000, &|i| if i % 91 == 0 { Value::Null } else { Value::Utf8(format!("town {}", i % 50)) });
+    let coded = old.columns()[0].dictionary_encode(usize::MAX).unwrap();
+    let old = Table::new(old.schema().clone(), vec![coded]).unwrap();
+    for (more, kept) in [(60_000, true), (65_537, false)] {
+        let disk = Sim::new(1);
+        disk.open().unwrap().create_table("t", old.clone()).unwrap();
+        disk.state().at_once = 0;
+        let mut s = disk.open().unwrap();
+        s.set_room(0);
+        let new = texts(more, &|i| Value::Utf8(format!("new {i}")));
+        s.append("t", &new).unwrap();
+        s.checkpoint().unwrap();
+        drop(s);
+        let s = disk.open().unwrap();
+        assert_eq!(s.log_bytes(), 0);
+        let got = &s.database().table("t").unwrap().columns()[0];
+        assert_eq!(got.stored_dictionary().unwrap().is_some(), kept);
+        got.load().unwrap();
+        assert!((0..old.rows()).all(|i| got.get(i) == old.columns()[0].get(i)));
+        assert!((0..more).all(|i| got.get(old.rows() + i) == new.columns()[0].get(i)));
+        check_derived(s.database());
+    }
+}
+
+/// A query on an older version loads the column while it is written in pieces. In memory it is plain text then.
+#[test]
+fn a_column_that_is_loaded_while_it_is_written_stays_whole() {
+    let text = |rows: usize, text: &dyn Fn(usize) -> String| Column::from_values(DataType::Utf8, (0..rows).map(|i| Value::Utf8(text(i)))).unwrap();
+    let table = |c: Column| Table::new(Schema::new(vec![Field::new("town", DataType::Utf8, false)]), vec![c]).unwrap();
+    let old = table(text(22_000, &|i| (i % 50).to_string()).dictionary_encode(usize::MAX).unwrap());
+    let new = table(text(45_000, &|i| format!("a{i}")));
+    let mut want = old.clone();
+    want.append(&new).unwrap();
+    for round in 0..20 {
+        let disk = Sim::new(1);
+        disk.open().unwrap().create_table("t", old.clone()).unwrap();
+        disk.state().at_once = 0;
+        let mut s = disk.open().unwrap();
+        s.set_room(0);
+        s.append("t", &new).unwrap();
+        let before = s.database().clone();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(round));
+                before.table("t").unwrap().columns()[0].load().unwrap();
+            });
+            s.checkpoint().unwrap();
+        });
+        drop(s);
+        let s = disk.open().unwrap();
+        s.database().table("t").unwrap().load().unwrap();
+        same(s.database().table("t").unwrap(), &want, "written");
+    }
+}
