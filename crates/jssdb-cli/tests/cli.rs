@@ -44,9 +44,10 @@ fn the_example_of_the_installer_gives_the_sums_in_its_guide() {
         }
     }
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/windows");
-    let project = fresh("installer-example");
-    copy(&source.join("beispiel"), &project);
-    let project = project.to_str().unwrap();
+    // Not below the build directory: as administrator the platform refuses folders in those of others.
+    let folder = std::env::temp_dir().join(format!("jssdb-installer-example-{}", std::process::id()));
+    copy(&source.join("beispiel"), &folder);
+    let project = folder.to_str().unwrap();
     jssdb(&["app", "pruefen", project]).unwrap();
     jssdb(&["app", "ausfuehren", project]).unwrap();
     let report = jssdb(&["app", "bericht", project, "umsatz_warengruppe"]).unwrap();
@@ -60,6 +61,7 @@ fn the_example_of_the_installer_gives_the_sums_in_its_guide() {
     let costs = format!("{project}/daten/Kosten_2026.csv");
     jssdb(&["app", "vorschlag", project, &costs]).unwrap();
     jssdb(&["app", "pruefen", project]).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]
