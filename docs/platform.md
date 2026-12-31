@@ -305,7 +305,7 @@ Values that no node contains stand under `(nicht zugeordnet)`, so that nothing i
 
 ## Databases as sources
 
-`Rohdaten` can come from a table or query in a PostgreSQL database instead of a file. Other databases are not supported yet.
+`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc).
 
 ```
 jssdb app quelle    verkauf erp postgresql://leser@db.firma.de:5432/erp   set up, asks for the password
@@ -350,6 +350,53 @@ felder:
 **Time.** 1 million rows with four columns take about 5 seconds until all tables are stored, 2 seconds if nothing has changed, and 0.4 seconds with `neu_ab` and 1,000 new rows (one run each, PostgreSQL 16 on the same 4-core cloud machine, 2026-12-31). The first run needed 0.6 GB of memory.
 
 Times with a time zone arrive in UTC. Types that do not exist here, such as `uuid` or `json`, arrive as `text`.
+
+### Other databases through ODBC
+
+```
+jssdb app quelle verkauf erp "odbc:Driver={HDBODBC};ServerNode=hana.firma.de:30015;UID=LESER;encrypt=TRUE;sslValidateCertificate=TRUE"
+jssdb app quelle verkauf erp "odbc:Driver={ODBC Driver 18 for SQL Server};Server=sql.firma.de;Database=erp;UID=leser;Encrypt=yes"
+jssdb app quelle verkauf erp "odbc:Driver={MariaDB Unicode};Server=db.firma.de;Port=3306;Database=erp;UID=leser"
+```
+
+After `odbc:` stands what the driver expects; its documentation lists the keywords. `DSN=NAME` uses a data source that is set up on the computer. The password is asked for and must not be in the address. If the driver is not found, the message lists those that are installed.
+
+**Drivers are not part of JSSDB.** Install the one from the maker of the database, for 64 bits, under its license. Windows has the driver manager already; Linux needs the package `unixodbc`. SAP HANA has its driver in the SAP HANA client; on Linux give its path, such as `Driver=/usr/sap/hdbclient/libodbcHDB.so`. Before reading from the database below an SAP system, check that your SAP license allows other programs to do so: it may not.
+
+| Database | Tried | All tables of a run as of one moment |
+|---|---|---|
+| MariaDB 10.11 | by hand | yes |
+| PostgreSQL 16, through ODBC | in the automatic tests on Linux | no, use the direct way |
+| SQL Server 2022, driver 18 | by hand | only if the database allows `SNAPSHOT` isolation |
+| SQLite | by hand, two rows | no |
+| SAP HANA | **no**, prepared from public sources | meant to be |
+| Oracle | **no** | meant to be |
+| MySQL, Db2 and others | **no** | MySQL meant to be, others not |
+
+Everything said above about copies, `neu_ab`, passwords and backups holds here too, with these differences:
+
+- **Encryption is up to the driver,** so `--ca` and `--unverschluesselt` are refused, and nothing checks whether the connection is encrypted.
+- **Give the user no more than `SELECT`.** Connections are never committed and a query with a second statement is refused, but only the rights in the database are a real limit. For that check, `;` may stand only at the end of a query, a backslash not before a quotation mark, and brackets must be complete.
+- **The query runs within another one.** SQL Server therefore refuses `WITH` and `ORDER BY` in it; put them into a view.
+- **Time limits** (15 seconds to connect, an hour for a query) count only if the driver obeys them.
+- FreeTDS, a free driver for SQL Server, was tried too. It refused a password with characters such as `{` and `;`.
+- SQLite does not tell the types of some columns. Check the proposed ones.
+
+1 million rows with four columns take about 6 seconds from MariaDB until all tables are stored, and 5 if nothing has changed. From SQL Server it is 4 and 2 seconds (one run each, same 4-core cloud machine, 2026-12-31).
+
+**SAP HANA.** None of this has been tried with a real system.
+
+- **Names** are written as the catalog has them, in quotation marks: `"SAPABAP1"."/BIC/AZSALES2"`. `jssdb app quelle` lists what the user may see, with activated calculation views in `_SYS_BIC`.
+- **Calculation views** are read like tables. `vorschlag` cannot fill in their input parameters; write them into the query, right behind the name:
+
+  ```sql
+  SELECT "REGION", "MONAT", SUM("UMSATZ") AS "UMSATZ"
+  FROM "_SYS_BIC"."firma.vertrieb/CV_UMSATZ" (PLACEHOLDER."$$P_JAHR$$" => '2027')
+  GROUP BY "REGION", "MONAT"
+  ```
+
+- **Dates** are often texts such as `20270131` in SAP systems. Convert them with `TO_DATE("BUDAT", 'YYYYMMDD') AS "BUDAT"`. Without that, `neu_ab` refuses the column.
+- **Clients:** tables of ABAP systems hold all clients, so add `WHERE "MANDT" = '100'`.
 
 ## What a run does
 
