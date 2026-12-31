@@ -4,6 +4,8 @@ How to run a [project of the platform](platform.md) on a Linux server for severa
 
 The page is made for a company network or a VPN. Do not put it on the open internet.
 
+How large the machine has to be: [how many people it serves](platform.md#how-many-people-it-serves).
+
 ## Setting it up
 
 You need the program `jssdb`, a certificate for the name of the server with its key, both as PEM files, and an open port in the firewall of the network. There is no package yet: [build](../README.md#build-and-run) the program on the same or an older version of Linux. As administrator:

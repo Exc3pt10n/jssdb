@@ -2359,6 +2359,56 @@ fn only_the_tables_of_a_view_decide_about_its_types() {
 }
 
 #[test]
+fn answers_that_are_kept_show_nobody_the_rows_of_others() {
+    let f = with_roles();
+    f.write("p/daten/z.csv", "nutzer,region\nanna,Nord\nben,West\n");
+    f.write("p/merkmale/nutzer.yaml", "merkmal: nutzer\ntyp: text\n");
+    f.write("p/tabellen/z_roh.yaml", "tabelle: z_roh\nart: rohdaten\ndatei: daten/z.csv\nfelder: {nutzer: text, region: text}\n");
+    f.write("p/tabellen/z.yaml", "tabelle: z\nart: bestand\nschluessel: [nutzer, region]\naus: umrechnungen/z.sql\n");
+    f.write("p/umrechnungen/z.sql", "SELECT nutzer, region FROM z_roh");
+    f.write("p/rollen/eigene.yaml", "rolle: eigene\nberichte: [summe, geheim]\nwerte: {region: {aus: z}}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let names = ["anna", "ben", "cleo", "chef"];
+    let passwords = names.map(|n| f.ok(&["nutzer", "@p", n, "--rollen", if n == "chef" { "alles" } else { "eigene" }]));
+    let root = f.0.join("p");
+    let store = Store::open(root.join("datenbank")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let project = Project::read(&root).unwrap().0;
+    std::thread::spawn(move || jssdb_platform::serve(&listener, project, store, Options::default()));
+    let ask = |method: &str, path: &str, cookie: &str, body: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-JSSDB: 1\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let cookies: Vec<String> = names.iter().zip(&passwords).map(|(name, out)| {
+        let password = out.lines().find_map(|l| l.strip_prefix("Passwort: ")).unwrap();
+        let answer = ask("POST", "/api/anmelden", "", &format!("name={name}&passwort={password}"));
+        answer.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap().to_string()
+    }).collect();
+    let sums = |want: [&str; 4]| std::thread::scope(|s| {
+        for round in 0..12 {
+            let (cookie, want, ask) = (&cookies[round % 4], want[round % 4], &ask);
+            s.spawn(move || {
+                let sum = ask("GET", "/api/gesamt?name=summe", cookie, "");
+                assert!(sum.ends_with(&format!("\"summen\":{want}}}")), "{} {sum}", names[round % 4]);
+                let (values, report) = (ask("GET", "/api/werte?name=geheim&merkmal=region", cookie, ""), ask("GET", "/api/bericht?name=geheim", cookie, ""));
+                for (region, who) in [("Nord", [0, 3]), ("West", [1, 3])] {
+                    assert_eq!((values.contains(region), report.contains(region)), (who.contains(&(round % 4)), who.contains(&(round % 4))), "{values} {report}");
+                }
+            });
+        }
+    });
+    sums([r#"[["menge","10.101"]]"#, r#"[["menge","1.010"]]"#, "[]", r#"[["menge","11.111"]]"#]);
+    // New rows count at once.
+    f.write("p/daten/a.csv", "produkt,region,monat,menge\nA,Nord,1,2\nA,West,1,10\nB,Nord,1,100\nB,West,2,1000\nC,Nord,1,10000\n");
+    assert!(ask("POST", "/api/ausfuehren", &cookies[3], "").starts_with("HTTP/1.1 200"));
+    sums([r#"[["menge","10.102"]]"#, r#"[["menge","1.010"]]"#, "[]", r#"[["menge","11.112"]]"#]);
+}
+
+#[test]
 fn a_model_is_shipped_to_a_server() {
     let f = with_roles();
     let git = |args: &[&str]| {

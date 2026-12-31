@@ -4,6 +4,7 @@
 //! Names and messages of the model format are German, as is everything its users read.
 #![forbid(unsafe_code)]
 
+mod answers;
 mod access;
 mod allowed;
 mod area;
