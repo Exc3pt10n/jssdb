@@ -495,7 +495,7 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
         // Only what nobody has used yet can be a typing error of this moment.
         for (i, v) in wanted.iter().enumerate() {
             if let Some(v) = v && !planned.keys().chain(actual.sums.keys()).any(|k| k.0[i] == *v) {
-                check(p, &traits[i].name, v, store.database())?;
+                check(p, &traits[i].name, v, reach, store.database())?;
             }
         }
         // The same rows in other columns say more than other rows.
@@ -539,10 +539,11 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
 }
 
 /// Refuse a value that the `Merkmal` must not have.
-fn check(p: &Project, name: &str, v: &Value, db: &Database) -> Result<(), Refused> {
+fn check(p: &Project, name: &str, v: &Value, reach: &Reach, db: &Database) -> Result<(), Refused> {
     match allowed::refused(p, name, [v.clone()], db).first() {
         None => Ok(()),
-        Some(v) => Err(Refused::Wrong(allowed::reason(p, name, v, true, db))),
+        // What was probably meant may be a value that others must not know of.
+        Some(v) => Err(Refused::Wrong(allowed::reason(p, name, v, *reach == Reach::All, db))),
     }
 }
 
@@ -568,7 +569,7 @@ pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result
     // What is planned already can be corrected, whatever it is.
     if !planned.contains_key(&Key(key.clone())) {
         for (f, v) in traits.iter().zip(&key) {
-            check(p, &f.name, v, store.database())?;
+            check(p, &f.name, v, reach, store.database())?;
         }
     }
     let entries = if difference == 0 { Vec::new() } else { vec![(key, difference, new)] };
