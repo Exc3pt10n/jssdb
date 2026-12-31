@@ -19,6 +19,7 @@ felder:
 
 Ohne `neu_ab` ist die Tabelle ein Abbild der Quelle, auch bei gelöschten Zeilen. Mit `neu_ab` fallen gelöschte Zeilen nicht auf, und mit `addieren` zählen geänderte doppelt. Frag den Nutzer, bevor du es verwendest.
 Eine Quelle richtet nur der Nutzer selbst ein, mit `jssdb app quelle . erp postgresql://NUTZER@SERVER:5432/DATENBANK`. Adresse und Passwort gehören weder in das Modell noch in den Chat.
+Welche Quellen, Nachrichten und Geheimnisse auf diesem Rechner noch fehlen, zeigt `jssdb app einrichten .`, etwa nach dem Wiederherstellen oder einem `git clone`. Die Befehle darin gibt der Nutzer selbst ein.
 
 ## Nachrichten aus Kafka oder MQTT
 

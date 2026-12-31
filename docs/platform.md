@@ -838,7 +838,7 @@ A message goes out while `starten` runs, when
 
 **What is in it:** the project, the computer, the table with its file or source, and since when. No values from the data and no text of an error, because that can quote a row. The page shows those.
 
-**Secrets.** Addresses, recipients and passwords are only in `zugang/nachrichten.yaml` on each computer: not in Git, not in backups, not in the protocol. So a test server does not write to the people of the live one. Whoever knows the address of a webhook can write to its channel. The password or the address can also come from the environment variable `JSSDB_PASSWORT`.
+**Secrets.** What is used is only in `zugang/nachrichten.yaml` on each computer. Passwords and addresses of webhooks are neither in Git nor in backups nor in the protocol; the protocol, which backups contain, names server, sender and recipients of mails, so that `jssdb app einrichten` can tell what a restored project lacks. So a test server does not write to the people of the live one. Whoever knows the address of a webhook can write to its channel. The password or the address can also come from the environment variable `JSSDB_PASSWORT`.
 
 **Teams.** In the channel choose *Workflows* and the template that posts to a channel when a webhook request is received, and copy its address. The old connectors (*Incoming Webhook*) were retired by Microsoft in May 2026. An HTTPS proxy is taken from `HTTPS_PROXY`.
 
@@ -988,7 +988,7 @@ This protects the page, not the files: whoever can read the project folder can r
 
 ### Signing in with the account of the company
 
-People can sign in with the account of their company: from an Active Directory in the own network, from Microsoft Entra ID, or from another provider that speaks OpenID Connect. Nobody has to be created here, because the groups there decide about the roles. `zugang/anmeldung.yaml`, written by hand, sets it up. For an Active Directory:
+People can sign in with the account of their company: from an Active Directory in the own network, from Microsoft Entra ID, or from another provider that speaks OpenID Connect. Nobody has to be created here, because the groups there decide about the roles. `jssdb app anmeldung PROJEKT --einrichten` asks for everything, tries it and writes `zugang/anmeldung.yaml`; it needs a local administrator first. The file can also be written and changed by hand. For an Active Directory:
 
 ```
 art: active-directory
@@ -1037,7 +1037,7 @@ The provider has to know `https://jssdb.firma.de/anmeldung/zurueck` as the addre
 - **The log** has the first sign-in of everybody, changes of their roles and changed lines of `anmeldung.yaml`.
 - **Another directory** has other identifiers for the same people. After such a change stop the platform and delete `zugang/personen.yaml`, or everybody is refused.
 - **Wrong passwords** in an Active Directory make a person wait here as with local users, whichever of their names they type. The directory counts them too, and may lock the account.
-- **Secret.** The password of the account is in `zugang/anmeldung-geheimnis.yaml`, on Linux readable only for the owner. Backups leave it out: run `--geheimnis` again after restoring.
+- **Secret.** The password of the account is in `zugang/anmeldung-geheimnis.yaml`, on Linux readable only for the owner. Backups leave it out: run `--geheimnis` again after restoring, see `jssdb app einrichten`.
 
 Tried on 2026-12-31 with Samba 4.19 as the Active Directory and made-up people: groups within groups, a second server when the first one hangs, blocked accounts, changed groups and passwords. With Keycloak 26 as the provider, in a browser: signing in, a refused person, a code in another browser or used twice, a blocked account, a changed group, and another account after signing out. **Not tried:** Entra ID, an Active Directory of Microsoft, and one with several domains; people and groups must be in the domain of `basis`.
 
@@ -1074,6 +1074,8 @@ jssdb app wiederherstellen E:/sicherungen/verkauf-2027-01-31-020000 verkauf
 ```
 
 A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. The passwords of [databases](#databases-as-sources) and messages of [MQTT](streams.md) that no run has stored yet are left out. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
+
+**What is missing after restoring.** Sources, messages and the secret of the company sign-in belong to one computer and are not in a backup. `wiederherstellen` lists those that the model needs or the protocol knows, each with the command that sets it up; `jssdb app einrichten PROJEKT` shows the list again, also for a project that came through Git. Addresses come from the protocol, never passwords. The options of `starten`, such as the certificate, are not known there.
 
 - **While the platform runs,** `sichern` cannot open the database; use `--sicherungen`. The first backup is made at the start unless the last one is less than a day old. People go on working meanwhile. After a failure it is tried again every hour, and those who may load see the error on the page. No backup is made of a damaged table; the older ones stay.
 - **The last 14 stay.** Older ones are deleted, but only folders named like a backup of this project whose `sicherung.txt` contains its full path. So projects of the same name can share a folder. After a project has moved, its older backups are neither counted nor deleted.

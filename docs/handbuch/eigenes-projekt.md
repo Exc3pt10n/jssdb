@@ -46,7 +46,7 @@ Drei Dinge ersparen dir später Arbeit:
 
 ## Aufnehmen, das Wichtigste zuerst
 
-Beginne mit der Datei, in der etwas geschieht: Mieten, Aufträge, Buchungen. Danach kommen die Listen, die sie beschreiben. In dieser Reihenfolge hängt JSSDB die Listen von selbst an. Andersherum geht es auch, dann bekommen sie aber eigene Sichten und Berichte, die du meist nicht brauchst.
+Beginne mit der Datei, in der etwas geschieht: Mieten, Aufträge, Buchungen. Danach kommen die Listen, die sie beschreiben. In dieser Reihenfolge hängt JSSDB die Listen von selbst an. Andersherum geht es auch: Eine Liste, die nur Namen, Gruppen oder Größen enthält, wartet dann ohne eigenen Bericht, bis etwas dazukommt, das sie beschreibt.
 
 ```console
 $ jssdb app vorschlag wohnen wohnen/daten/Mieten_2026.csv
@@ -110,7 +110,7 @@ jssdb app vorschlag wohnen public.reparaturen --quelle technik --name reparature
 Der zweite Befehl zeigt die Tabellen, die dieser Nutzer lesen darf. Ab dem dritten ist alles wie bei einer Datei. Zwei Dinge sind anders:
 
 - **Jeder Lauf liest die ganze Tabelle,** wenn du nichts anderes sagst. Hat sie eine Spalte, die nur wächst, etwa eine Nummer oder eine Änderungszeit, lädt `neu_ab: SPALTE` nur neue Zeilen. Gelöschte bemerkt JSSDB dann nicht.
-- **Adresse und Passwort** bleiben auf diesem Rechner, in `zugang/quellen.yaml`. Auf einem Server und nach dem Wiederherstellen einer Sicherung richtest du die Quelle noch einmal ein.
+- **Adresse und Passwort** bleiben auf diesem Rechner, in `zugang/quellen.yaml`. Auf einem Server und nach dem Wiederherstellen einer Sicherung richtest du die Quelle noch einmal ein. Was fehlt, zeigt `jssdb app einrichten wohnen`.
 
 Andere Datenbanken gehen über ODBC, siehe [Datenbanken als Quellen](../platform.md#databases-as-sources).
 
@@ -124,7 +124,7 @@ jssdb app quelle wohnen zaehler
 jssdb app vorschlag wohnen waerme/stand --quelle zaehler --name waerme
 ```
 
-`quelle` und `vorschlag` hören bei MQTT einige Sekunden zu. In dieser Zeit muss etwas ankommen, und geladen werden diese ersten Nachrichten nicht. Danach schaut die laufende Seite alle fünf Sekunden nach neuen, wenn es im Zeitplan steht:
+`quelle` und `vorschlag` hören bei MQTT einige Sekunden zu. In dieser Zeit muss etwas ankommen. Was `vorschlag` hört, hebt es für den ersten Lauf auf, und der Broker sammelt ab da weiter. Danach schaut die laufende Seite alle fünf Sekunden nach neuen, wenn es im Zeitplan steht:
 
 ```sh
 # zeitplan.yaml

@@ -4720,9 +4720,15 @@ fn lists_with_sizes_describe_things() {
     // Flats 1, 4, ... 58 twice: 2 * (20 * 400.5 + 590).
     assert!(f.ok(&["bericht", "@p", "h"]).contains("17.200,00"), "{}", f.ok(&["bericht", "@p", "h"]));
 
-    // Nobody plans the size of a flat.
-    f.ok(&["vorschlag", "@r", "@Wohnungen.csv"]);
-    assert!(f.0.join("r/berichte/wohnungen_bericht.yaml").exists() && !f.0.join("r/planungen").exists());
+    // Taken in first, a list waits for what counts something by its things.
+    let out = f.ok(&["vorschlag", "@r", "@Wohnungen.csv"]);
+    assert!(out.contains("ist eine Liste, die 'wohnung' beschreibt"), "{out}");
+    f.ok(&["vorschlag", "@r", "@Haeuser.csv"]);
+    assert!(["sichten", "berichte", "planungen"].iter().all(|d| !f.0.join("r").join(d).exists()));
+    f.ok(&["vorschlag", "@r", "@Mieten.csv"]);
+    f.write("r/berichte/h.yaml", "bericht: h\nsicht: mieten_sicht\nzeilen: [haus]\nkennzahlen: [miete]\n");
+    f.ok(&["ausfuehren", "@r"]);
+    assert!(f.ok(&["bericht", "@r", "h"]).contains("17.200,00"));
 
     // Amounts per order do not describe it.
     f.write("Bons.csv", "Bon;Kasse;Betrag\nA1;K1;5,00\nA2;K1;6,00\nA3;K2;5,00\n");
@@ -4742,4 +4748,7 @@ fn figures_of_last_year_are_no_years() {
     f.write("Kurz.csv", "Kunde;Jahr;Menge\nK1;25;5\nK1;26;6\nK2;25;7\n");
     f.ok(&["vorschlag", "@q", "@Kurz.csv"]);
     assert!(f.read("q/tabellen/kurz.yaml").contains("[kunde, jahr]"));
+    f.write("Zufall.csv", "Kunde;Umsatz lfd. Jahr;Baujahr\nK1;1900;1998\nK2;2010;2004\nK3;1850;1998\n");
+    let said = f.ok(&["vorschlag", "@r", "@Zufall.csv"]);
+    assert!(said.contains("In \"Umsatz lfd. Jahr\" sehen alle Zahlen wie Jahre aus") && !said.contains("In \"Baujahr\""), "{said}");
 }

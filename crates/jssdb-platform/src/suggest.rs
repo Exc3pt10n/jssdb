@@ -758,11 +758,16 @@ fn turn(records: &mut Vec<Record>, year: Option<&str>, only_year: bool, question
     })
 }
 
+/// The table with the deliveries of another one.
+pub fn raw_table(name: &str) -> String {
+    format!("{name}_roh")
+}
+
 fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Result<Found, String>) -> Result<Suggestion, String> {
     if !is_name(name) || name.len() > 40 {
         return Err(format!("'{name}' geht nicht als Name: höchstens 40 Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
     }
-    let raw_table = format!("{name}_roh");
+    let raw_table = raw_table(name);
     let view = format!("{name}_sicht");
     let taken = |n: &String| p.tables.contains_key(n) || p.views.contains_key(n) || p.reports.contains_key(n);
     if let Some(t) = [name.to_string(), raw_table.clone(), view.clone()].iter().find(|n| taken(n)) {
@@ -1151,6 +1156,15 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         // Every view with the Merkmal has its columns now.
         return Ok(with_alternative(s, &question));
     }
+    // Whatever is counted by these things brings a view that knows all of it.
+    if let Some((of, _)) = master.as_ref().filter(|_| described && tree.is_none() && gilt.is_none() && part.is_none()) {
+        s.questions.push(format!(
+            "Eine Zeile ist eindeutig durch: {0}. Kommt sie noch einmal, ersetzt sie die alte. Stimmt das?", key_names.join(", ")));
+        s.questions.push(format!(
+            "Die Datei ist eine Liste, die '{0}' beschreibt. Jeder Bericht mit '{0}' kennt ihre Spalten, sobald es Dateien gibt, in denen etwas gezählt wird, etwa Aufträge oder Buchungen. \
+             Soll es Berichte über die Liste selbst geben? Dann braucht es eine Sicht mit 'vereint: [{name}]'", of.name));
+        return Ok(s);
+    }
     // Levels only say more about relations.
     if part != Some(sap::Part::Levels) {
         s.files.push((format!("sichten/{view}.yaml"), format!("sicht: {view}\nvereint: [{name}]\n")));
@@ -1365,6 +1379,10 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
         let plain = ty == Type::INTEGER;
         let known = p.traits.get(&wanted).is_some_and(|t| t.ty == ty);
         let sure = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || month || plain && (names_something(&raw) || names_year(&raw) && are_years(&values));
+        // Sales of the current year can happen to look like years.
+        if plain && !known && !names_something(&raw) && names_year(&raw) && raw.contains('_') && are_years(&values) {
+            questions.push(format!("In \"{}\" sehen alle Zahlen wie Jahre aus. Ich halte sie für Jahre, nicht für Mengen. Stimmt das?", heading.trim()));
+        }
         let is_trait = sure || plain && looks_like_numbers_of_things(&values, distinct, i == 0);
         if is_trait && !sure {
             questions.push(format!("In \"{}\" stehen lauter Zahlen mit gleich vielen Ziffern. Ich halte sie für Nummern, nicht für Mengen. Stimmt das?", heading.trim()));

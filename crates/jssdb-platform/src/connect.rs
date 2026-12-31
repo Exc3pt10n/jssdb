@@ -30,6 +30,17 @@ pub enum Trust {
     Unencrypted,
 }
 
+impl Trust {
+    /// What to say behind an address.
+    pub fn shown(&self) -> &'static str {
+        match self {
+            Trust::System => "",
+            Trust::Authority(_) => " (eigene Zertifizierungsstelle)",
+            Trust::Unencrypted => " (unverschlüsselt)",
+        }
+    }
+}
+
 /// Where a source is and how to sign in. Has no `Debug`, so that no message shows the password.
 #[derive(Clone, PartialEq)]
 pub struct Access {
@@ -76,7 +87,7 @@ impl Sources {
                     Some(b) if b == a => continue,
                     Some(_) => "geändert",
                 };
-                note(&self.dir, who, "daten", &format!("Quelle '{name}' {what}: {}", a.address))?;
+                note(&self.dir, who, "daten", &format!("Quelle '{name}' {what}: {}{}", a.address, a.trust.shown()))?;
             }
             for name in before.keys().filter(|n| !all.contains_key(*n)) {
                 note(&self.dir, who, "daten", &format!("Quelle '{name}' gelöscht"))?;

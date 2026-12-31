@@ -371,6 +371,10 @@ impl Mqtt {
         Mqtt { access: a.clone(), project: project.into(), source: source.into() }
     }
 
+    fn place(&self, table: &str, topic: &str) -> Key {
+        Key { table: table.into(), source: self.source.clone(), topic: topic.into() }
+    }
+
     /// Listen without leaving a trace at the broker.
     fn overhear(&self, topic: &str, time: Duration, most: usize) -> Result<Vec<Message>, String> {
         let mut session = Session::passing(&self.access)?;
@@ -411,22 +415,45 @@ impl Stream for Mqtt {
         Ok("der Broker nimmt die Anmeldung an".into())
     }
 
-    fn sample(&mut self, topic: &str, most: usize) -> Result<Vec<Message>, String> {
+    /// The broker forgets what it has handed over, so it goes where the first run looks for it.
+    fn sample(&mut self, table: &str, topic: &str, most: usize) -> Result<Vec<Message>, String> {
         check_topic(topic)?;
-        self.overhear(topic, Duration::from_secs(10), most)
+        let mailbox = mailbox(&self.project, &self.place(table, topic))?;
+        let mut to = mailbox.write()?.ok_or("jemand anders liest dieses Thema gerade für dieselbe Tabelle")?;
+        fetch(&self.access, topic, &mailbox, &mut to, most, SAMPLE)?;
+        let mut out = Vec::new();
+        for e in mailbox.read(0, most)?.0 {
+            if let Entry::Message { time, topic, content, .. } = e {
+                out.push(Message { place: topic.clone(), topic, time: Some(time), key: None, content: Some(content) });
+            }
+        }
+        Ok(out)
+    }
+
+    fn forget(&mut self, table: &str, topic: &str) {
+        let key = self.place(table, topic);
+        let dir = folder(&self.project, &key);
+        if !dir.is_dir() || !matches!(Mailbox::at(dir.clone()).write(), Ok(Some(_))) {
+            return;
+        }
+        // Otherwise the broker would go on collecting for nobody. If it does not answer, it has to give up by itself.
+        if let Ok(name) = name_at_broker(&Mailbox::at(dir.clone())) {
+            let _ = Session::dial(&self.access).and_then(|mut s| s.greet(&self.access, Some(&name), false).map(|_| s.end()));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn read(&mut self, table: &str, topic: &str, from: &Positions, most: usize) -> Result<News, String> {
         const IDENTITY: &str = "kennung";
         const NEXT: &str = "naechste";
         check_topic(topic)?;
-        let mailbox = mailbox(&self.project, &Key { table: table.into(), source: self.source.clone(), topic: topic.into() })?;
+        let mailbox = mailbox(&self.project, &self.place(table, topic))?;
         let mut trouble = None;
         match mailbox.write()? {
             // Somebody listens all the time.
             None => trouble = mailbox.trouble(),
             Some(mut to) => {
-                if let Err(e) = fetch(&self.access, topic, &mailbox, &mut to, most) {
+                if let Err(e) = fetch(&self.access, topic, &mailbox, &mut to, most, Duration::ZERO) {
                     trouble = Some(e);
                 }
             }
@@ -460,13 +487,16 @@ fn is_subscribed(said: &[Said]) -> bool {
     said.iter().any(|s| matches!(s, Said::Subscribed(q) if *q != REFUSED))
 }
 
-/// Get what the broker has kept since the last time, if nobody listens all the time.
-fn fetch(a: &Access, topic: &str, mailbox: &Mailbox, to: &mut Writer, most: usize) -> Result<(), String> {
+/// How long to wait for messages that tell what a topic has.
+const SAMPLE: Duration = Duration::from_secs(10);
+
+/// Get what the broker has kept since the last time, if nobody listens all the time, and what comes within `stay`.
+fn fetch(a: &Access, topic: &str, mailbox: &Mailbox, to: &mut Writer, most: usize, stay: Duration) -> Result<(), String> {
     let mut session = come_back(a, topic, mailbox, to)?;
     let (begin, mut last, mut count) = (Instant::now(), Instant::now(), 0);
     let mut sure = mailbox.subscribed() == Some(true);
     // Where messages never stop, this must.
-    while count < most && (last.elapsed() < QUIET || !sure) && begin.elapsed() < PATIENCE * 4 {
+    while count < most && (last.elapsed() < QUIET || !sure || begin.elapsed() < stay) && begin.elapsed() < PATIENCE * 4 {
         let said = session.hear()?;
         if !said.is_empty() {
             last = Instant::now();

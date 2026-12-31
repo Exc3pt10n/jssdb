@@ -66,36 +66,34 @@ Wie du daraus auf einem Linux-Server einen Dienst machst, der mit dem Rechner st
 
 Statt Nutzer einzeln anzulegen, kannst du Gruppen eurer Firma die Rollen geben: aus Active Directory, Microsoft Entra ID oder einem anderen Anbieter mit OpenID Connect, etwa Keycloak. Das braucht die Seite [für andere Rechner](#für-andere-rechner), also ein Zertifikat.
 
-Schreib `zugang/anmeldung.yaml` in das Projekt, hier für Keycloak:
+Leg zuerst einen lokalen Nutzer an, der auch dann hineinkommt, wenn der Anbieter nicht antwortet. Dann beantwortest du Fragen:
+
+```sh
+jssdb app nutzer verkauf notfall --rollen alles
+jssdb app anmeldung verkauf --einrichten
+```
+
+JSSDB fragt nach dem Anbieter, der Adresse eurer Seite und danach, welche Gruppe welche Rollen bekommt. Zuletzt kommt das Geheimnis, das du beim Tippen nicht siehst. Erst wenn der Anbieter antwortet, wird gespeichert. Die Angaben stehen danach lesbar in `zugang/anmeldung.yaml`, hier für Keycloak:
 
 ```sh
 # zugang/anmeldung.yaml
 art: oidc
-aussteller: https://sso.firma.de/realms/firma
-anwendung: jssdb
-seite: https://jssdb.firma.de
+aussteller: "https://sso.firma.de/realms/firma"
+anwendung: "jssdb"
+seite: "https://jssdb.firma.de"
+gruppen_feld: "groups"
 gruppen:
-  Vertrieb Nord: [vertrieb_nord]
-  Leitung: [alles]
+  "Vertrieb Nord": [vertrieb_nord]
+  "Leitung": [alles]
 ```
 
-Beim Anbieter trägst du `https://jssdb.firma.de/anmeldung/zurueck` als erlaubte Rücksprungadresse ein. Er muss den Namen und die Gruppen mitschicken. Dann:
-
-```sh
-jssdb app nutzer verkauf notfall --rollen alles
-jssdb app anmeldung verkauf --geheimnis
-jssdb app anmeldung verkauf
-```
-
-1. Der erste Befehl legt einen lokalen Nutzer an. Ohne ihn startet die Seite nicht, und er kommt auch dann hinein, wenn der Anbieter nicht antwortet.
-2. Der zweite fragt nach dem Geheimnis, probiert es aus und merkt es sich.
-3. Der dritte zeigt, ob alles zusammenpasst, und später, wer sich angemeldet hat.
+Du darfst die Datei ändern, etwa für eine neue Gruppe. `jssdb app anmeldung verkauf` prüft sie und zeigt, wer sich bisher angemeldet hat. Beim Anbieter muss `https://jssdb.firma.de/anmeldung/zurueck` als erlaubte Rücksprungadresse stehen, und er muss Namen und Gruppen mitschicken.
 
 ![Anmeldung mit dem Knopf für das Firmenkonto](bilder/anmelden.png)
 
 - **Wer in keiner der Gruppen ist,** wird abgewiesen, mit einem Satz, der den Grund nennt.
 - **Verlässt jemand die Firma oder die Gruppe,** wirkt das nach höchstens 15 Minuten auch in offenen Sitzungen.
-- **Nach dem Wiederherstellen** einer Sicherung gibst du das Geheimnis noch einmal ein.
+- **Läuft das Geheimnis ab,** trägst du das neue mit `jssdb app anmeldung verkauf --geheimnis` ein.
 - **Meldet der Befehl eine abgebrochene Verbindung** und nennt einen Proxy, dann trage den Namen des Anbieters in die Umgebungsvariable `NO_PROXY` ein.
 
 Für Entra ID gibt es eine [Anleitung mit allen Schritten](../anmeldung-entra.md), für Active Directory steht die Datei [in der Referenz](../platform.md#signing-in-with-the-account-of-the-company). Erprobt sind Keycloak 26 und Samba als Active Directory, mit erfundenen Personen. **Mit Entra ID und einem Active Directory von Microsoft wurde es noch nicht probiert.**
@@ -188,8 +186,15 @@ jssdb app wiederherstellen Sicherungen/JSSDB-Beispiel-2027-01-31-020000 JSSDB-Be
 
 - **Eine Sicherung enthält alles:** Modell, Lieferungen, Tabellen, Planwerte, Nutzer. Sie ist nicht verschlüsselt, also schütze den Ordner.
 - **Leg sie auf eine andere Platte oder einen anderen Rechner,** sonst hilft sie bei einem Defekt nicht.
-- **Nicht enthalten** sind das Zertifikat, die Adressen und Passwörter von Datenbanken und Datenströmen, die Adressen für Nachrichten und das Geheimnis für das Firmenkonto. Richte sie nach dem Wiederherstellen neu ein, sonst scheitert der erste Lauf.
+- **Nicht enthalten** sind das Zertifikat, die Adressen und Passwörter von Datenbanken und Datenströmen, die Adressen für Nachrichten und das Geheimnis für das Firmenkonto. Was davon einzurichten ist, zeigt `wiederherstellen` gleich an, mit dem passenden Befehl. Ohne die Quellen scheitert der nächste Lauf.
 - **Probier das Wiederherstellen einmal aus,** bevor du es brauchst.
+
+Dieselbe Liste bekommst du jederzeit, auch für ein Projekt, das aus Git kommt:
+
+```console
+$ jssdb app einrichten JSSDB-Beispiel
+Es fehlt nichts: …
+```
 
 ## Eine neue Version einspielen
 

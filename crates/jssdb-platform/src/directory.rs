@@ -34,7 +34,7 @@ pub struct Directory {
     /// The attribute that people are called by here.
     name: String,
     /// The authority of the company, if this computer does not trust it.
-    authority: Option<PathBuf>,
+    pub authority: Option<PathBuf>,
 }
 
 fn down(e: impl std::fmt::Display) -> Failed {

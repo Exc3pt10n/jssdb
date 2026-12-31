@@ -187,7 +187,7 @@ impl Company {
         Company::parse(dir, &text).map(Some).map_err(failed)
     }
 
-    fn parse(dir: PathBuf, text: &str) -> Result<Company, String> {
+    pub fn parse(dir: PathBuf, text: &str) -> Result<Company, String> {
         // Notepad begins files with it.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let node = yaml::parse(text).map_err(|(line, m)| format!("Zeile {line}: {m}"))?;
@@ -226,6 +226,14 @@ impl Company {
         match &self.way {
             Way::Directory(d) => d.base.clone(),
             Way::OpenId(o) => o.issuer.clone(),
+        }
+    }
+
+    /// The file with the certificate of the authority, if one is named.
+    pub fn authority(&self) -> Option<&PathBuf> {
+        match &self.way {
+            Way::Directory(d) => d.authority.as_ref(),
+            Way::OpenId(o) => o.authority.as_ref(),
         }
     }
 

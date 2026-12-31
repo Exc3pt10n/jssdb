@@ -46,8 +46,10 @@ pub trait Stream {
     fn check(&mut self) -> Result<String, String>;
     /// With the number of messages, if it is known.
     fn topics(&mut self) -> Result<Vec<(String, Option<u64>)>, String>;
-    /// Some messages to propose a model from.
-    fn sample(&mut self, topic: &str, most: usize) -> Result<Vec<Message>, String>;
+    /// Some messages to propose a model from. What can be had only once is kept for `table`.
+    fn sample(&mut self, table: &str, topic: &str, most: usize) -> Result<Vec<Message>, String>;
+    /// There will be no such table after all.
+    fn forget(&mut self, _table: &str, _topic: &str) {}
     /// The names of the values that tell one thing from another, if the source knows them.
     fn key(&mut self, _: &str) -> Result<Vec<String>, String> {
         Ok(Vec::new())
