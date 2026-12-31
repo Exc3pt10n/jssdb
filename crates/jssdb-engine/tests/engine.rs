@@ -50,6 +50,7 @@ fn db(rows: i64) -> Database {
     db.insert("t", table(rows, 0));
     db.insert("u", table(rows / 10, 5));
     db.encode_text();
+    db.narrow_numbers();
     db
 }
 

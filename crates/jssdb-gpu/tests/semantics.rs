@@ -262,6 +262,7 @@ fn reencoding_text_changes_identity() {
         let schema = Schema::new(vec![Field::new("a", DataType::Utf8, false)]);
         db.insert("t", Table::new(schema, vec![plain]).unwrap());
         db.encode_text();
+        db.narrow_numbers();
         let p = plan(scan("t", &[0]).filter(cmp(CmpOp::Eq, col(0), text("b"))).aggregate(vec![], stars()), &db);
         check(&e, &p, &db).unwrap();
     }

@@ -204,6 +204,11 @@ fn options(args: &[String]) -> AnyResult<Options> {
             );
         }
     }
+    for r in o.db.narrow_numbers() {
+        if o.time {
+            eprintln!("narrowed {}.{}: {} to {} bytes", r.table, r.column, r.bytes_before, r.bytes_after);
+        }
+    }
     Ok(o)
 }
 
@@ -820,6 +825,7 @@ fn run(args: Vec<String>) -> AnyResult<()> {
                 let mut one = Database::default();
                 one.insert(name, table);
                 one.encode_text();
+                one.narrow_numbers();
                 let table = one.remove(name).ok_or("table vanished")?;
                 let damaged = store.damaged().iter().any(|d| d.table == *name);
                 match store.database().table(name) {

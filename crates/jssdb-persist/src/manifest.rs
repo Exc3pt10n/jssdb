@@ -153,7 +153,7 @@ impl Entry {
             return corrupt("wrong number of blocks");
         }
         let mut r = BlockReader { file, blocks: self.blocks.iter(), buf: Vec::new(), pos: 0 };
-        read_columns(&self.schema, &self.layouts, self.rows, &mut r)
+        read_columns(&self.schema, &self.layouts, self.rows, true, &mut r)
     }
 
     /// The rows of the file in which all `chosen` columns are intact. A missing
@@ -375,7 +375,7 @@ impl Manifest {
             return corrupt("dictionary in the log");
         }
         check_size(&entry.schema, &layouts, rows, b.0.len() as u64)?;
-        let added = read_columns(&entry.schema, &layouts, rows, &mut b.0)?;
+        let added = read_columns(&entry.schema, &layouts, rows, false, &mut b.0)?;
         Ok(Some((name, id, LogEntry { expects, removed, added })))
     }
 }
