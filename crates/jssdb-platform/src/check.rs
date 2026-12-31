@@ -9,7 +9,8 @@ use crate::calendar::{Derived, Part};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Rates, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, Validity, ViewQuery, hint};
+use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Rates, Report, Role, Rule, Selected, Selection, Show, Source, Structure, Table, Total, Trait, Type, Validity, ViewQuery, hint};
+use crate::structure::{with_columns, with_needs};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::{DataType, Meaning, Value};
@@ -24,18 +25,18 @@ pub struct Columns {
 }
 
 /// Attributes of one `Merkmal`, kept in a table with that `Merkmal` as its key.
-struct Master<'a> {
-    of: String,
-    table: &'a str,
+pub struct Master<'a> {
+    pub of: String,
+    pub table: &'a str,
     /// The first part of the key of the table.
-    key: &'a str,
+    pub key: &'a str,
     /// The second part of the key, if values change over time: the day from which they hold.
-    since: Option<&'a str>,
+    pub since: Option<&'a str>,
     /// The first and the last day on which a row holds, if the table says so.
-    valid: Option<&'a Validity>,
-    columns: Vec<String>,
+    pub valid: Option<&'a Validity>,
+    pub columns: Vec<String>,
     /// What the columns are called outside the table.
-    attributes: Vec<String>,
+    pub attributes: Vec<String>,
 }
 
 impl Project {
@@ -49,7 +50,7 @@ impl Project {
     }
 
     /// The `Merkmale` that follow from the `known` ones, each behind the one that it follows from.
-    fn derived(&self, known: &[String]) -> Vec<(&str, &Derived)> {
+    pub fn derived(&self, known: &[String]) -> Vec<(&str, &Derived)> {
         let mut out: Vec<(&str, &Derived)> = Vec::new();
         // From a time follows the day, from that the month, and from both all others.
         let step = |p: Part| match p { Part::Day => 0, Part::Month => 1, _ => 2 };
@@ -84,7 +85,7 @@ impl Project {
         self.view_measures(view).into_iter().find(|f| f.name == measure)
     }
 
-    fn stored_columns(&self, view: &str) -> Columns {
+    pub fn stored_columns(&self, view: &str) -> Columns {
         let mut c = Columns::default();
         if let Some(q) = self.views.get(view).and_then(|v| v.query.as_ref()) {
             c.traits.extend(q.traits.iter().map(|(t, _)| t.clone()));
@@ -120,7 +121,7 @@ impl Project {
     }
 
     /// Where to find attributes of the `Merkmale` that the tables themselves lack, and attributes of these.
-    fn master_data(&self, c: &Columns) -> Vec<Master<'_>> {
+    pub fn master_data(&self, c: &Columns) -> Vec<Master<'_>> {
         let (mut known, mut out, mut at) = (c.traits.clone(), Vec::new(), 0);
         while let Some(name) = known.get(at).cloned() {
             at += 1;
@@ -604,6 +605,43 @@ impl Checker<'_> {
         }
     }
 
+    fn structure(&mut self, name: &str, s: &Structure) {
+        let (p, file) = (self.p, format!("strukturen/{name}.yaml"));
+        let traits: Vec<_> = p.traits.keys().cloned().collect();
+        if p.traits.contains_key(name) || p.hierarchies.contains_key(name) {
+            self.problem(&file, s.line, format!("'{name}' heißt schon ein Merkmal oder eine Hierarchie"));
+        }
+        s.detail.iter().for_each(|d| self.known(&file, "das Merkmal", d, &traits));
+        let mut limits: Vec<_> = s.scope.iter().collect();
+        let mut above: Vec<String> = Vec::new();
+        for l in &s.lines {
+            if s.lines.iter().any(|o| o.label == l.label && o.at < l.at) || l.label == hierarchy::REST {
+                self.problem(&file, l.at, format!("eine Zeile '{}' gibt es schon. Gib ihr eine andere 'bezeichnung'", l.label));
+            }
+            match &l.what {
+                Selected::Rows { any, .. } => limits.extend(any.iter().flatten()),
+                Selected::Computed(e) => {
+                    for n in e.names() {
+                        self.known(&file, "weiter oben die Zeile", &(n.to_string(), l.at), &above);
+                    }
+                    if e.names().is_empty() {
+                        self.problem(&file, l.at, format!("die Formel von '{}' nennt keine Zeile", l.name));
+                    }
+                }
+            }
+            above.push(l.name.clone());
+        }
+        if s.lines.len() > crate::structure::MAX_LINES {
+            self.problem(&file, s.line, format!("eine Struktur kann höchstens {} Zeilen haben", crate::structure::MAX_LINES));
+        }
+        for (t, line, limit) in limits {
+            self.known(&file, "das Merkmal", &(t.clone(), *line), &traits);
+            if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit) {
+                self.problem(&file, at.max(*line), m);
+            }
+        }
+    }
+
     fn hierarchy(&mut self, name: &str, h: &Hierarchy) {
         let (p, file) = (self.p, format!("hierarchien/{name}.yaml"));
         if p.traits.contains_key(name) || p.tables.values().flat_map(|t| &t.fields).any(|f| f.name == *name) {
@@ -664,6 +702,15 @@ impl Checker<'_> {
         if r.from.0 == r.to.0 || r.since.as_ref().is_some_and(|s| s.0 == r.from.0 || s.0 == r.to.0) {
             self.problem(&file, r.line, "'von', 'nach' und 'ab' müssen verschiedene Spalten sein");
         }
+        for (of, line, limit) in &r.only {
+            self.known(&file, "im Schlüssel der Tabelle das Merkmal", &(of.clone(), *line), &keys);
+            if [Some(&r.from), Some(&r.to), r.since.as_ref()].into_iter().flatten().any(|c| c.0 == *of) || !matches!(limit, Limit::Values(v) if v.len() == 1) {
+                self.problem(&file, *line, format!("'filter' nennt für '{of}' genau einen Wert, und 'von', 'nach' und 'ab' stehen dort nicht. Sonst gäbe es mehrere Kurse zugleich"));
+            }
+            if p.traits.contains_key(of) && let Err((at, m)) = limit_sql(p, of, limit) {
+                self.problem(&file, at.max(*line), m);
+            }
+        }
         let numbers: Vec<String> = t.fields.iter().filter(|f| crate::convert::decimals(f.ty).is_some()).map(|f| f.name.clone()).collect();
         self.known(&file, "eine Dezimalzahl oder ganze Zahl", &r.factor, &numbers);
     }
@@ -681,24 +728,45 @@ impl Checker<'_> {
                 self.problem(file, *line, format!("'{to}' ist kein Wert für '{}'", rates.of.0));
             }
         }
-        match (&rates.since, &c.at) {
-            (Some((since, _)), None) if ty(since) != Some(Type::DATE) => {
-                self.problem(file, c.rates.1, format!("die Kurse gelten ab '{since}'. Nenne mit 'zum' das Merkmal der Sicht, dessen Wert zählt"));
+        let planned = match &c.plan {
+            None => rates,
+            Some((name, line)) => {
+                let Some(found) = p.rates.get(name) else {
+                    let hint = hint(name, p.rates.keys().map(String::as_str));
+                    return self.problem(file, *line, format!("die Kurse '{name}' gibt es nicht{hint}"));
+                };
+                if found.of.0 != rates.of.0 {
+                    self.problem(file, *line, format!("'{name}' rechnet '{}' um, '{}' aber '{}'", found.of.0, c.rates.0, rates.of.0));
+                }
+                if r.plans.is_empty() {
+                    self.problem(file, *line, "'plankurse' braucht 'plan'");
+                }
+                found
             }
-            (Some((since, _)), Some((at, line))) if ty(since) != ty(at) => {
-                self.problem(file, *line, format!("'{at}' braucht denselben Typ wie '{since}', ab dem die Kurse gelten"));
+        };
+        if let (Some((_, line)), None, None) = (&c.at, &rates.since, &planned.since) {
+            self.problem(file, *line, "'zum' geht nur mit Kursen, die ein 'ab' haben");
+        }
+        for (name, rates) in [Some((&c.rates, rates)), c.plan.as_ref().map(|n| (n, planned))].into_iter().flatten() {
+            match (&rates.since, &c.at) {
+                (Some((since, _)), None) if ty(since) != Some(Type::DATE) => {
+                    self.problem(file, name.1, format!("die Kurse gelten ab '{since}'. Nenne mit 'zum' das Merkmal der Sicht, dessen Wert zählt"));
+                }
+                (Some((since, _)), Some((at, line))) if ty(since) != ty(at) => {
+                    self.problem(file, *line, format!("'{at}' braucht denselben Typ wie '{since}', ab dem die Kurse gelten"));
+                }
+                _ => {}
             }
-            (None, Some((_, line))) => self.problem(file, *line, "'zum' geht nur mit Kursen, die ein 'ab' haben"),
-            _ => {}
         }
-        let needs: Vec<String> = c.needs(p).into_iter().map(String::from).collect();
-        for n in &needs {
-            self.known(file, "für die Umrechnung das Merkmal", &(n.clone(), c.rates.1), &columns.traits);
+        for n in c.needs(p) {
+            self.known(file, "für die Umrechnung das Merkmal", &(n.to_string(), c.rates.1), &columns.traits);
         }
+        let plan = c.planned();
+        let needs = plan.needs(p);
         for (plan, line, _) in &r.plans {
             let Some(found) = p.plannings.get(plan) else { continue };
             let has = p.plan_traits(found);
-            if p.figure(&r.view.0, &found.measure.0).is_some_and(|f| f.unit.as_ref() == Some(&rates.of.0)) && let Some(n) = needs.iter().find(|n| !has.contains(n)) {
+            if p.figure(&r.view.0, &found.measure.0).is_some_and(|f| f.unit.as_ref() == Some(&rates.of.0)) && let Some(n) = needs.iter().find(|n| !has.iter().any(|h| h == *n)) {
                 self.problem(file, *line, format!("die Planung '{plan}' kennt '{n}' nicht, das die Umrechnung braucht"));
             }
         }
@@ -889,20 +957,24 @@ impl Checker<'_> {
         for (name, h) in &p.hierarchies {
             self.hierarchy(name, h);
         }
+        for (name, s) in &p.structures {
+            self.structure(name, s);
+        }
         for (name, r) in &p.reports {
             let file = format!("berichte/{name}.yaml");
             let Some(c) = self.view(&file, &r.view) else { continue };
-            let base = |(t, line): &(String, usize)| (p.base(t).to_string(), *line);
-            r.rows.iter().chain(&r.more).for_each(|t| self.known(&file, "das Merkmal", &base(t), &c.traits));
-            r.column.iter().filter(|_| r.course.is_none()).for_each(|t| self.known(&file, "das Merkmal", t, &c.traits));
+            // A structure needs all that its lines ask for.
+            let base = |(t, line): &(String, usize)| p.structures.get(t).map_or_else(|| vec![p.base(t)], Structure::needs).into_iter().map(|t| (t.to_string(), *line)).collect::<Vec<_>>();
+            r.rows.iter().chain(&r.more).flat_map(base).for_each(|t| self.known(&file, "das Merkmal", &t, &c.traits));
+            r.column.iter().filter(|_| r.course.is_none()).flat_map(base).for_each(|t| self.known(&file, "das Merkmal", &t, &c.traits));
             if let Some(course) = &r.course {
                 self.course(&file, r, course);
             }
-            let nodes: Vec<_> = r.rows.iter().filter(|(t, _)| p.hierarchies.contains_key(t)).collect();
+            let nodes: Vec<_> = r.rows.iter().filter(|(t, _)| p.arranges(t)).collect();
             if let Some((t, line)) = nodes.get(1) {
-                self.problem(&file, *line, format!("'{t}' ist die zweite Hierarchie in 'zeilen'. Erlaubt ist eine"));
+                self.problem(&file, *line, format!("'{t}' ist die zweite Hierarchie oder Struktur in 'zeilen'. Erlaubt ist eine"));
             }
-            if let Some((h, line)) = nodes.first() && r.rows.iter().chain(&r.column).any(|(t, _)| t == p.base(h)) {
+            if let Some((h, line)) = nodes.first() && p.hierarchies.contains_key(h) && r.rows.iter().chain(&r.column).any(|(t, _)| t == p.base(h)) {
                 self.problem(&file, *line, format!("unter den Knoten von '{h}' steht '{}' schon, es kann nicht noch einmal vorkommen", p.base(h)));
             }
             r.measures.iter().for_each(|m| self.known(&file, "die Kennzahl", m, &c.measures));
@@ -974,7 +1046,7 @@ impl Checker<'_> {
                     self.problem(&file, *line, format!("die Planung '{plan}' plant '{}', das fehlt in 'kennzahlen'", found.measure.0));
                 }
                 let known = p.plan_traits(found);
-                for (t, line) in r.rows.iter().chain(&r.column).chain(&r.more).map(base).chain(r.filters.iter().map(|f| (p.base(&f.0).to_string(), f.1))).filter(|t| !known.contains(&t.0)) {
+                for (t, line) in r.rows.iter().chain(&r.column).chain(&r.more).flat_map(base).chain(r.filters.iter().map(|f| (p.base(&f.0).to_string(), f.1))).filter(|t| !known.contains(&t.0)) {
                     self.problem(&file, line, format!("nach '{t}' lässt sich die Planung '{plan}' nicht aufteilen, sie kennt nur: {}", known.join(", ")));
                 }
             }
@@ -987,6 +1059,9 @@ impl Checker<'_> {
                     self.problem(&file, t.report.1, format!("den Bericht '{}' gibt es nicht{hint}", t.report.0));
                     continue;
                 };
+                if t.show == Show::Total && r.rows.iter().chain(&r.column).any(|(t, _)| p.structures.contains_key(t)) {
+                    self.problem(&file, t.report.1, format!("'{}' hat eine Struktur und deshalb keine Gesamtsumme, die als Zahl stehen könnte", t.report.0));
+                }
                 if o.any_day && !r.any_day {
                     self.problem(&file, t.report.1, format!("der Bericht '{}' braucht auch 'stichtag: waehlbar', sonst zeigt er einen anderen Tag als die Übersicht", t.report.0));
                 }
@@ -1029,6 +1104,19 @@ impl Checker<'_> {
                     Some(_) => {}
                 }
             }
+            if let Some((s, line)) = &plan.structure {
+                self.plan_structure(&file, plan, s, *line);
+            }
+            for (t, line, limit) in &plan.filters {
+                if plan.traits.len() > 1 && plan.traits.last().is_some_and(|(last, _)| last == t) {
+                    self.problem(&file, *line, format!("'{t}' steht in den Spalten. Die begrenzt 'zeigen', etwa zeigen: {{von: 202601, bis: 202712}}"));
+                    continue;
+                }
+                self.known(&file, "in dieser Planung das Merkmal", &(t.clone(), *line), &p.plan_traits(plan));
+                if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit) {
+                    self.problem(&file, if at == 0 { *line } else { at }, m);
+                }
+            }
             self.known(&file, "die Kennzahl", &plan.measure, &c.measures);
             if let Some(f) = p.measure(&plan.view.0, &plan.measure.0) {
                 if f.total.is_some() {
@@ -1067,6 +1155,33 @@ impl Checker<'_> {
     }
 }
 
+impl Checker<'_> {
+    /// Whether each row of a form belongs to lines of the structure as a whole.
+    fn plan_structure(&mut self, file: &str, plan: &Planning, name: &str, line: usize) {
+        let p = self.p;
+        let Some(s) = p.structures.get(name) else {
+            let hint = hint(name, p.structures.keys().map(String::as_str));
+            return self.problem(file, line, format!("die Struktur '{name}' gibt es nicht{hint}"));
+        };
+        if plan.hierarchy.is_some() {
+            self.problem(file, line, "'hierarchie' und 'struktur' gehen nicht zusammen. Beide ordnen die Zeilen");
+        }
+        let rows = Planning { traits: plan.traits[..plan.down()].to_vec(), ..plan.clone() };
+        let Some((detail, _)) = &s.detail else {
+            return self.problem(file, line, format!("die Struktur '{name}' braucht dafür 'einzeln' mit dem Merkmal, dessen Werte unter ihren Zeilen geplant werden"));
+        };
+        if !rows.traits.iter().any(|(t, _)| t == detail) {
+            return self.problem(file, line, format!("'{detail}' steht in der Struktur unter 'einzeln', aber nicht in den Zeilen dieser Planung"));
+        }
+        let known = p.plan_traits(&rows);
+        // What `umfang` needs is reported as a filter.
+        let lines = s.lines.iter().filter_map(|l| if let Selected::Rows { any, .. } = &l.what { Some(any) } else { None });
+        for t in lines.flatten().flatten().map(|l| &l.0).collect::<std::collections::BTreeSet<_>>().into_iter().filter(|t| !known.contains(t)) {
+            self.problem(file, line, format!("die Struktur '{name}' wählt nach '{t}' aus, das die Zeilen dieser Planung nicht kennen"));
+        }
+    }
+}
+
 /// All columns of a table with a query, in order.
 pub fn columns(t: &Table) -> Vec<String> {
     let traits = t.key.iter().chain(&t.attributes).map(|(n, _)| n.clone());
@@ -1083,14 +1198,27 @@ pub fn guides(t: &Table) -> Vec<String> {
 
 /// Whether there is an order in which a running sum can run.
 pub fn running(p: &Project, r: &Report, c: &Computed) -> Result<(), String> {
-    let nodes = r.rows.last().is_some_and(|(t, _)| p.hierarchies.contains_key(t));
+    let nodes = r.rows.last().is_some_and(|(t, _)| p.arranges(t));
     if let How::Running(of) = &c.how && p.figure(&r.view.0, of).is_some() {
         return Err(format!("'{}' kann '{of}' nicht aufsummieren, weil '{of}' mehr als eine Summe ist", c.name));
     }
     if matches!(c.how, How::Running(_)) && r.column.is_none() && nodes {
-        return Err(format!("'{}' läuft über das letzte Merkmal der Zeilen, und das kann keine Hierarchie sein. Setze ein Merkmal in die Spalten", c.name));
+        return Err(format!("'{}' läuft über das letzte Merkmal der Zeilen, und das kann keine Hierarchie oder Struktur sein. Setze ein Merkmal in die Spalten", c.name));
     }
-    Ok(())
+    if matches!(c.how, How::Running(_)) && r.column.as_ref().is_some_and(|c| p.structures.contains_key(&c.0)) {
+        return Err(format!("'{}' läuft über die Spalten, und die sind hier Zeilen einer Struktur in einer eigenen Ordnung", c.name));
+    }
+    let Some((_, s)) = p.structure(r) else {
+        let share = matches!(c.how, How::Share { .. });
+        return if share { Err(format!("'{}' ist der Anteil an einer Zeile einer Struktur. Es braucht eine in 'zeilen'", c.name)) } else { Ok(()) };
+    };
+    match &c.how {
+        How::Running(of) if r.computed.iter().any(|c| c.name == *of) => Err(format!("mit einer Struktur in den Zeilen kann '{}' nur eine Kennzahl der Sicht aufsummieren", c.name)),
+        How::Share { line, .. } if !s.lines.iter().any(|l| l.name == *line) => {
+            Err(format!("die Struktur hat keine Zeile '{line}'{}", hint(line, s.lines.iter().map(|l| l.name.as_str()))))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The condition for a filter, or the line of a wrong value and what is wrong with it.
@@ -1174,26 +1302,29 @@ pub fn view_sql(p: &Project, view: &str, needed: &[&str], day: i64, reach: &Reac
         Some(q) => query_sql(p, q, &stored, day),
         None => union_sql(p, view, &stored, day),
     };
-    with_masters(p, within(p, rows, &stored, reach), &stored, needed, day)
+    with_columns(p, with_masters(p, within(p, rows, &stored, reach, &[]), &stored, &with_needs(p, needed), day), needed)
 }
 
-/// The rows within `reach`. Rights follow the `Stammdaten` of today, whatever day is shown, so
-/// that nobody sees more by choosing another one.
-fn within(p: &Project, base: String, stored: &Columns, reach: &Reach) -> String {
-    if *reach == Reach::All {
+/// The rows within `reach` that also meet `filters`. Both follow the `Stammdaten` of today, whatever
+/// day is shown: nobody sees more by choosing another one, and a planning is what its form shows.
+fn within(p: &Project, base: String, stored: &Columns, reach: &Reach, filters: &[(String, usize, Limit)]) -> String {
+    if *reach == Reach::All && filters.is_empty() {
         return base;
     }
     let columns: Vec<_> = stored.traits.iter().chain(&stored.measures).map(|c| ident(c)).collect();
     let joins = reach.joins("erlaubt");
-    let all = with_masters(p, base, stored, &reach.traits(), crate::report::today());
-    format!("(SELECT {} FROM {all} AS erlaubt{joins} WHERE {})", columns.join(", "), reach.condition(p))
+    let needed: Vec<_> = reach.traits().into_iter().chain(filters.iter().map(|f| f.0.as_str())).collect();
+    let all = with_masters(p, base, stored, &needed, crate::report::today());
+    // `check` has refused values that cannot be read. Nothing would meet them.
+    let limits: String = filters.iter().map(|(t, _, l)| format!(" AND {}", limit_sql(p, t, l).unwrap_or_else(|_| "1 = 0".into()))).collect();
+    format!("(SELECT {} FROM {all} AS erlaubt{joins} WHERE ({}){limits})", columns.join(", "), reach.condition(p))
 }
 
 /// In the query of a view: the day that is looked at.
 const DAY: &str = "stichtag";
 
 /// The query of a view with the day in it, or the line and the name of something unknown.
-fn view_query(q: &ViewQuery, day: i64) -> Result<String, (usize, String)> {
+pub fn view_query(q: &ViewQuery, day: i64) -> Result<String, (usize, String)> {
     let sql = functions::fill(&q.sql.1, |n| (n == DAY).then(|| format!("DATE '{}'", format_date(day))))?;
     Ok(sql.trim_end().trim_end_matches(';').into())
 }
@@ -1223,7 +1354,7 @@ pub fn plan_sql(p: &Project, name: &str, plan: &Planning, layers: &[&str], neede
     // One row for each combination, because each would be rounded when it is converted.
     let (difference, by) = (ident(Journal::DIFFERENCE), list[..list.len() - 1].join(", "));
     let base = format!("(SELECT {by}, SUM({difference}) AS {difference} FROM {} WHERE {} IN ({}) GROUP BY {by})", ident(&Journal::table(name)), ident(Journal::VERSION), layers.join(", "));
-    with_masters(p, within(p, base, &stored, reach), &stored, needed, day)
+    with_columns(p, with_masters(p, within(p, base, &stored, reach, &plan.filters), &stored, &with_needs(p, needed), day), needed)
 }
 
 fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], day: i64) -> String {

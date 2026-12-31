@@ -718,11 +718,15 @@ struct State<'a> {
     schema: Vec<Field>,
     rows: Vec<Vec<Value>>,
     places: HashMap<Vec<Part>, At>,
+    /// Each delivery is a file of its own, such as one per year.
+    series: bool,
+    /// What looks as if numbers began again: how many rows of a delivery replaced others.
+    restarted: Option<usize>,
 }
 
 impl<'a> State<'a> {
-    fn new(t: &'a Table, schema: &[Field]) -> State<'a> {
-        State { t, schema: schema.to_vec(), rows: Vec::new(), places: HashMap::new() }
+    fn new(t: &'a Table, schema: &[Field], series: bool) -> State<'a> {
+        State { t, schema: schema.to_vec(), rows: Vec::new(), places: HashMap::new(), series, restarted: None }
     }
 
     /// Begin with rows that are stored already.
@@ -737,6 +741,8 @@ impl<'a> State<'a> {
     fn add(&mut self, new: &Stored, delivery: usize) -> Result<(), String> {
         let (keys, wide) = (self.t.key.len(), self.schema.len());
         let first_measure = keys + self.t.attributes.len();
+        let kept: Vec<usize> = (keys..self.schema.len()).filter(|i| *i < first_measure || self.t.fields[i - first_measure].update != Update::Add).collect();
+        let (mut met, mut others) = (0, 0);
         let guide = |c: &Option<(String, usize)>| c.as_ref().and_then(|c| new.schema().index_of(&c.0));
         let (order, deleted) = (guide(&self.t.order), guide(&self.t.deleted));
         let show = |fields: &[Field], row: &[Value]| {
@@ -770,6 +776,7 @@ impl<'a> State<'a> {
             };
             // Nothing says which of them is the last.
             let level = at.delivery == delivery && at.order == order;
+            let last = at.delivery;
             (at.delivery, at.order) = (delivery, order);
             let old = &mut self.rows[at.row];
             if gone || at.gone {
@@ -788,6 +795,16 @@ impl<'a> State<'a> {
                     continue;
                 }
             }
+            // What says itself what came last replaces others on purpose.
+            if last != delivery && self.t.order.is_none() {
+                let differ = |all: &[usize]| all.iter().filter(|i| old[**i] != row[**i]).count();
+                let (attributes, all) = (differ(&kept[..first_measure - keys]), differ(&kept));
+                met += 1;
+                others += usize::from(match self.series {
+                    true => attributes > 0 && all > 1 && all * 2 > kept.len(),
+                    false => attributes > 1 && attributes * 2 > first_measure - keys,
+                });
+            }
             for (i, v) in row.into_iter().enumerate().skip(keys) {
                 let adds = i >= first_measure && self.t.fields[i - first_measure].update == Update::Add;
                 if adds {
@@ -803,6 +820,10 @@ impl<'a> State<'a> {
                 }
             }
         }
+        // Corrections change some rows, or little of each. Without files to tell apart it takes more to be sure.
+        if others * 2 > met && (self.series || others >= 3 && met * 2 >= new.rows()) {
+            self.restarted = Some(self.restarted.unwrap_or(0) + others);
+        }
         Ok(())
     }
 
@@ -811,6 +832,15 @@ impl<'a> State<'a> {
         let mut at = 0..;
         self.rows.retain(|_| !at.next().is_some_and(|i| gone.contains(&i)));
         self.rows
+    }
+
+    fn warning(&self) -> Option<String> {
+        let others = self.restarted?;
+        let key: Vec<&str> = self.t.key.iter().map(|k| k.0.as_str()).collect();
+        Some(format!(
+            "{others} {} ältere mit demselben Schlüssel ({}) ersetzt, obwohl fast alles andere darin anders ist. Beginnen die Nummern dort neu? Dann fehlen \
+             jetzt die älteren Zeilen, und in den 'schluessel' gehört noch etwas, zum Beispiel ein Feld mit 'aus_dateiname: ja'",
+            if others == 1 { "Zeile einer späteren Lieferung hat eine" } else { "Zeilen späterer Lieferungen haben" }, key.join(", ")))
     }
 }
 
@@ -931,7 +961,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
             let rows = rows_for(name, &names, sql, &a.input).and_then(|r| a.counted(&r).map_err(storage)).map_err(wrong)?;
             let mut rows = match t.kind {
                 Kind::State => {
-                    let mut state = State::new(t, &schema);
+                    let mut state = State::new(t, &schema, false);
                     state.add(&rows, 0).map_err(wrong)?;
                     state.rows()
                 }
@@ -971,8 +1001,10 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
 
     let base = old.filter(|_| last.is_some());
     let (mut removed, mut added) = (Vec::new(), empty);
+    let mut restarted = None;
     if t.kind == Kind::State {
-        let mut state = State::new(t, &schema);
+        let series = raw.is_some_and(|r| p.tables[r].file.contains('*'));
+        let mut state = State::new(t, &schema, series);
         if let Some(old) = base {
             let (places, rows) = affected(old, t.key.len(), &new)?;
             removed = places;
@@ -981,13 +1013,15 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         for (i, rows) in new.iter().enumerate() {
             state.add(rows, i).map_err(wrong)?;
         }
+        restarted = state.warning();
         added = Stored::from_rows(schema, &state.rows()).map_err(storage)?;
     } else {
         for rows in &new {
             added.append(rows).map_err(storage)?;
         }
     }
-    let warnings = broken(name, t, &added, &input)?;
+    let mut warnings = broken(name, t, &added, &input)?;
+    warnings.extend(restarted);
     let gone: usize = removed.iter().map(Range::len).sum();
     let after = base.map_or(0, |t| t.rows() - gone) + added.rows();
     now.rows = after as i64;

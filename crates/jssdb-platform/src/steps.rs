@@ -267,6 +267,18 @@ pub fn fresh(p: &Project, db: &Database) -> Result<Vec<Fresh>, String> {
     Ok(out)
 }
 
+/// The headings of `set_aside`.
+pub const ASIDE: [&str; 5] = ["Lieferung", "Zeile", "Spalte", "Wert", "Grund"];
+
+/// The rows of a table that are set aside: the first `most` of them, and how many there are.
+pub fn set_aside(table: &str, most: usize, db: &Database) -> (Vec<[String; 5]>, usize) {
+    let Some(t) = db.table(ERRORS).filter(|t| t.columns().len() == ASIDE.len() + 1) else { return (Vec::new(), 0) };
+    let show = |v: Value| if let Value::Utf8(s) = v { s } else { v.to_string() };
+    let own: Vec<usize> = (0..t.rows()).filter(|r| matches!(t.columns()[0].get(*r), Value::Utf8(n) if n == table)).collect();
+    let row = |r: &usize| std::array::from_fn(|c| show(t.columns()[c + 1].get(*r)));
+    (own.iter().take(most).map(row).collect(), own.len())
+}
+
 /// How long something took.
 pub fn show_millis(ms: i64) -> String {
     match ms {

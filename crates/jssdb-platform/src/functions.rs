@@ -49,9 +49,9 @@ pub fn fill(sql: &str, value: impl Fn(&str) -> Option<String>) -> Result<String,
     Ok(out)
 }
 
-/// Mistakes in the query of a function, with their lines. `fields` are the `Merkmale` of the
-/// planning and its `Kennzahl`, `db` has the tables of the model.
-pub fn problems(f: &Function, plan: &Planning, fields: &[Field], mut db: Database) -> Vec<(usize, String)> {
+/// The query of a function with an example in the place of each input, and the tables that it can
+/// read, all empty. `Err` has the line and the name of something that is no input.
+pub fn example(f: &Function, plan: &Planning, fields: &[Field], mut db: Database) -> Result<(String, Database), (usize, String)> {
     for name in [ACTUAL, CURRENT].into_iter().chain(plan.writable()) {
         if let Ok(t) = Table::from_rows(fields.to_vec(), &[]) {
             db.insert(name, t);
@@ -67,8 +67,14 @@ pub fn problems(f: &Function, plan: &Planning, fields: &[Field], mut db: Databas
         };
         Some(literal(input.default.as_ref().map_or(&any, |d| &d.1), input.ty))
     };
-    let sql = match fill(&f.sql.1, example) {
-        Ok(sql) => sql,
+    Ok((fill(&f.sql.1, example)?, db))
+}
+
+/// Mistakes in the query of a function, with their lines. `fields` are the `Merkmale` of the
+/// planning and its `Kennzahl`, `db` has the tables of the model.
+pub fn problems(f: &Function, plan: &Planning, fields: &[Field], db: Database) -> Vec<(usize, String)> {
+    let (sql, db) = match example(f, plan, fields, db) {
+        Ok(all) => all,
         Err((line, name)) => {
             let hint = crate::model::hint(&name, f.inputs.iter().map(|i| i.name.as_str()));
             return vec![(line, format!("':{name}' steht nicht in 'eingaben'{hint}"))];

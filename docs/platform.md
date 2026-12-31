@@ -11,6 +11,9 @@ jssdb app vorschlag  verkauf Absatz.csv     (or Excel, Parquet) propose a model 
 jssdb app anleitung  verkauf                write or renew the guide for AI assistants
 jssdb app mcp        verkauf                read access for AI assistants, which start it themselves
 jssdb app pruefen    verkauf                check all files, without data
+jssdb app katalog    verkauf                show what the model has already
+jssdb app suche      verkauf Umsatz Region  show what of it is there, and how to extend the model by the rest
+jssdb app verwendung verkauf absatz.menge   show what depends on a part or column of it
 jssdb app vorschau   verkauf                show what a run would change
 jssdb app ausfuehren verkauf                load new deliveries, compute the tables
 jssdb app bericht    verkauf absatz_bericht show a report
@@ -26,7 +29,7 @@ It also looks for columns that mean the same under another name, such as `Kunde`
 
 - **Validity.** Two date columns become `gilt` (see "Rows that hold for a time") if no row ends before it begins and one of these is true: some end is like 9999-12-31, both names say `gültig` or `valid`, or there are no amounts and the same thing comes again after it has ended. Otherwise a beginning and an end only lead to a question, because projects and orders have them too but still count afterwards. Whether each file is complete is always asked.
 - **Trees.** A column whose values mostly stand in another column too names what is above it, such as a group above a group. It becomes a hierarchy from a table, and the report shows sums on all levels. If something is below several others, as in a list of parts, no tree is possible and `vorschlag` says so.
-- **Relations between types.** In a table such as `type, object, relation, type, object`, each type becomes a `merkmal`, and a view follows the longest chain, for example from plant over hall and machine to team, and counts each thing once. A relation stored in both directions is taken once. If no heading says that there are types, it only asks: country and town of a journey look the same.
+- **Relations between types.** In a table such as `type, object, relation, type, object`, each type becomes a `merkmal`, and a view follows the longest chain, for example from plant over hall and machine to team, and counts each thing once. A relation stored in both directions is taken once. `vorschlag` names other relations between the same two types, which the view does not follow, and things that nothing leads to from the first type, because the view does not count them. If no heading says that there are types, it only asks: country and town of a journey look the same.
 
 Files from SAP HR are recognized by their headings: `HRP1000` (objects), `HRP1001` (how they belong together), `HRPAD31` (levels of qualifications) and `PA0002` (persons). If several of them lie in one folder, one command makes a model for all of them: names for units, positions, jobs and qualifications, the tree of units, a view from the unit over position and job to the person, reports with a key date, and, if the relations 031 and 032 are there, required against existing qualifications as a dashboard. It takes plan version `01`, status `1` and German names, and says so if there are others. Relations may be there in one or both directions, and codes may have lost the zeros in front. Other tables with `BEGDA` and `ENDDA` get readable names for the fields it knows. None of this was tried with a real system yet.
 
@@ -34,7 +37,35 @@ Months in text, such as `02.2027` or `2027-02`, become numbers like 202702 under
 
 An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1. A line that begins with `Hinweis:` is no error: the model works, but a chart in it would be hard to read, or a name may mean something else than you think.
 
-`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `stichtage.md` tells about relations and key dates. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
+`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `quellen.md` tells about databases as sources, `stichtage.md` tells about relations and key dates, and `strukturen.md` about lines of your own. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
+
+## Finding what there is
+
+Models grow by extending them. `jssdb app katalog` lists what a project has: each `Merkmal` and each `Kennzahl` with type, unit, how it is summed up and which tables have it, tables with what one row stands for and where they come from, views, reports, plannings.
+
+`beschreibung` says what something means and what else people call it, in one sentence. A `Merkmal`, a table, a column of a table and a report can have one. It changes no data.
+
+`jssdb app suche verkauf Umsatz Region Versandart` begins with a wish instead. It compares the words with names, headings and `beschreibung` and answers in four parts:
+
+- **What is there**, also under another name, such as a column of a file that a table calls differently.
+- **What the model can be extended by**: columns that a delivered file has and the model does not read, or that go no further than the `rohdaten`. It names each file to change, step by step.
+- **What is missing**, with names that sound similar.
+- **On what a report can be built**: the view that has most of it, how it gets the rest, for example by one more table in `vereint` or by `stammdaten`, and reports that show some of it already.
+
+It changes nothing. Files above 20 MB are not searched. Assistants with [read access](#read-access-mcp) get the same without a look into the files.
+
+`jssdb app verwendung verkauf NAME` shows what a part is built on and everything that follows from it, with file and line. `NAME` is anything that has a name, or a single column:
+
+```
+$ jssdb app verwendung verkauf bestellungen_roh.betrag
+Spalte betrag in: Tabelle bestellungen_roh
+Davon hängt ab:
+  Tabelle bestellungen, nur umsatz: umrechnungen/bestellungen.sql:2
+  Sicht shop, nur umsatz: sichten/shop.yaml:2 (über bestellungen)
+  Bericht nach_region: berichte/nach_region.yaml:6 (über shop)
+```
+
+Queries are followed column by column. A column in a condition or in a join decides which rows there are, so everything that comes from the table depends on it. Roles that may see all reports (`alle`) are not listed. All three also work while the model has mistakes, and say so.
 
 ## Files
 
@@ -52,6 +83,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `uebersichten/` | Several reports on one page, optional |
 | `planungen/` | What can be planned |
 | `funktionen/` | Queries that compute planned values, optional |
+| `strukturen/` | Lines of their own for reports, such as a profit and loss statement, optional |
 | `kurse/` | Which table converts currencies or units, optional |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
@@ -128,6 +160,8 @@ kennzahlen:
 - Subtotals, nodes, `hoechstens`, tiles and formulas compute such figures from all rows behind a line, not from the lines above it. An average of whole numbers has 2 decimal places.
 - They cannot be planned or used with `kumuliert`. All tables of a `sicht` must say the same about a figure.
 
+**Decimal places.** Reports show a `dezimal` with the places of its type. A `gleitkomma` gets two, and one smaller than 1 as many as it takes for three digits that say something, such as 0,00123. `nachkommastellen: 1`, from 0 to 6, beside `typ` shows another number of places; a `dezimal` never gets more than it has. That is the same in tables, charts, tiles and texts, and only what people see is rounded: sums, order and formulas use the exact values. The CSV file has the exact value and so has the cell in the Excel file, whose number format rounds. The form for planning always shows all places.
+
 **Different units.** If rows of one figure have different units or currencies, a `Merkmal` says which: `einheit: {merkmal: mengeneinheit}` instead of `einheit: kg`. It can be a column of the table or come from master data, such as the unit of a material.
 
 - Each cell of a report shows its unit. Where several come together stands `*` instead of a sum, and formulas with it stay empty. An unknown unit differs from every other one. Rows without a value do not count.
@@ -140,6 +174,8 @@ Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbo
 **Several files of one kind.** `datei: daten/absatz_*.csv` loads every file whose name fits, each as a delivery, in the order of the names. `*` stands for any text, may occur once and only in the name of the file, and capitals make no difference. A new file only has to be put into the folder. If it comes later than one that sorts behind it, it still counts as the later delivery. A file that was changed after it was loaded is another delivery, as always. `vorschlag` proposes such a pattern for files with a year at the end of the name. If a file only is another delivery of a table that is there, `vorschlag` says so.
 
 What the `*` stands for can be a column: `jahr: {typ: ganzzahl, aus_dateiname: ja}`.
+
+**Numbers that begin again.** If each file counts from 1 and the key is only that number, a later file replaces the rows of the earlier ones. So `vorschlag` puts the year or month from the name of such a file into the key and asks. For models that exist already, a run gives a warning: with several files, if most of the rows of a later file that meet a known key differ from the old ones in more than half of their columns, and with a single source, if that also holds for at least three rows and half of the delivery. Files that correct earlier rows rarely look like that.
 
 **Complete extracts.** Every delivery is added to those before it. If a file has everything each time, a row that is missing in the new one must go, such as a relation that ended or was deleted. `lieferung: vollstaendig` in the file of the table says so: the new file takes the place of what came before, and tables that read it are computed anew. Of several files that fit a pattern only the last one by name counts. An older file that comes back counts again. A file without any usable row is refused, because it would empty the table.
 
@@ -207,6 +243,14 @@ planen: {von: 202701, bis: 202712}
 
 `zeigen` leaves out all other columns, also from the sums. `planen` closes those outside of it for entries, sums that are spread, functions, Excel files and **Ist-Werte übernehmen**; it must lie within `zeigen`. Without `planen`, all that is shown can be planned. One of the two ends is enough. With both ends, and if the `merkmal` has `erlaubt: monate`, a list or `{von, bis}`, all these columns are there from the beginning, and a sum of everything can be spread over a year that is still empty. A change of the limits deletes nothing.
 
+`filter` limits the rows, with the same form as in a report, also by attributes such as the group of an account:
+
+```yaml
+filter: {konto: {von: 6000, bis: 6999}, region: [Nord, West]}
+```
+
+What does not meet it is not part of the planning: the form leaves it out of rows and sums, entries, functions and Excel files cannot write it, and **Ist-Werte übernehmen** does not copy it. Reports show only planned values that meet it, but all of the figures beside them. It holds for everybody, while `werte` of a role only limit what one person sees. Like rights it follows the `stammdaten` of today. Several plannings can share the `sicht`, such as one for costs and one for revenue, but each keeps its own values. A change of the filter deletes nothing.
+
 ### Converting currencies and units
 
 A table with rates is a `bestand` like every other, loaded from a file or a database. A file in `kurse/` says how to read it:
@@ -224,6 +268,8 @@ ab: gueltig_ab               # optional: a rate holds from here until the next o
 A report then has `umrechnung: {kurse: wechselkurse, in: EUR, zum: buchungsdatum}`. With `in: [EUR, USD]` readers can choose, and also see the figures unconverted.
 
 - `zum` is the `merkmal` of the view whose value picks the rate, a day or a month of the same type as `ab`. Without it, and only if `ab` is a date, the rate of the `stichtag` or of today counts.
+- `plankurse: budgetkurse` names other rates for what is planned, such as the ones that a budget was made with. The deviation then contains the change of the rates.
+- `filter: {kurstyp: M}` in the file of the rates chooses one value of a key, if a table holds several kinds of rates.
 - Other keys of the table must match too. With `[material, von, nach]` each material has its own weight per piece.
 - All figures of the report with their unit in this `merkmal` are converted, also planned ones, maxima and averages. The planning must know the `merkmale` that are needed.
 - **Each row is converted and rounded by itself,** to the decimal places of the figure, so the sums are the same in every layout. Against a sum that is converted at once they can differ by cents.
@@ -296,6 +342,69 @@ berechnet:                   # optional: behind the Kennzahlen, in this order
 - It knows `+ - * /`, parentheses, numbers with a point, every `Kennzahl` of the view even if the report does not show it, `menge.plan` for the version `plan` beside the report, and the computed figures above it.
 - A missing value counts as nothing in a sum. Multiplied or divided it gives an empty cell, and so does a division by 0. Results have 2 decimal places unless `nachkommastellen` says otherwise. They are computed as floating point numbers, so beyond 15 digits they are not exact.
 - `kumuliert` adds up from left to right across the columns. Without `spalten` it runs down the last `Merkmal` of the rows and starts anew when one before it changes.
+
+### Lines of your own
+
+A structure gives a report lines in an order of their own, each with its rows or a formula. That is what a profit and loss statement needs, and just as well a production report or a list of key figures.
+
+```yaml
+struktur: guv                # in strukturen/guv.yaml
+bezeichnung: "Gewinn- und Verlustrechnung"   # optional
+umfang: {kontenart: [E, A]}  # optional: the rows that it is about, all others are left out
+einzeln: konto               # optional: its values stand below each line, folded on the page
+zeilen:
+  umsatz: {bezeichnung: "Umsatzerlöse", auswahl: {konto: {von: 4000, bis: 4999}}, vorzeichen: umgekehrt}
+  material: {auswahl: {konto: {von: 5000, bis: 5999}}}
+  personal: {auswahl: [{konto: {von: 6000, bis: 6299}}, {konto: 6800, bereich: Fertigung}]}
+  ergebnis: {formel: umsatz - material - personal}
+  marge: {formel: 100 * ergebnis / umsatz, nachkommastellen: 1, einheit: "%"}
+```
+
+In a report its name stands in `zeilen` in place of a `merkmal`: `zeilen: [guv]`. `[guv, region]` splits every line, `[region, guv]` shows all lines for each region.
+
+- `auswahl` is written like `filter`: all conditions must hold. Of a list of selections one is enough. They can name any `Merkmal` of the view, also one from `Stammdaten`. So the assignment of accounts can come from a column of the chart of accounts: `auswahl: {position: Umsatz}`.
+- `vorzeichen: umgekehrt` turns the sign, for revenue that is booked as a negative number. Formulas use the numbers as they are shown.
+- A `formel` knows the lines above it. It is computed anew in each column, for plan values and in subtotals, so a margin is always that of the sums. The deviation of a computed line is its value minus the planned one, for a margin the difference in percentage points.
+- **What no line selects stands in a last line `(nicht zugeordnet)`,** so a new account cannot get lost. Use `umfang` for what does not belong into it at all.
+- **A row can stand in several lines,** for lines such as "of which". Selections that overlap by mistake count twice in a formula that adds both.
+- Lines without data stay in the report, unless other `Merkmale` stand behind the structure in the rows. There is no sum over all lines, so such a report cannot be a tile with `als: zahl`.
+- Only one hierarchy or structure in the rows, at most 60 lines, and with their own order they cannot be sorted.
+
+**In the columns** a structure compares what no single `merkmal` can, with `spalten: vergleich`:
+
+```yaml
+struktur: vergleich
+zeilen:
+  vorjahr: {auswahl: {monat: {von: 202501, bis: 202512}}}
+  jahr: {auswahl: {monat: {von: 202601, bis: 202612}}}
+  mehr: {formel: 100 * (jahr - vorjahr) / vorjahr, nachkommastellen: 1, einheit: "%"}
+```
+
+Here nothing says what no line selects. With a structure in the rows too, its formulas come first, so the difference of two margins is in percentage points. Formulas work with the numbers as they are shown. Such a report has no order by a figure and no running sums.
+
+`berechnet` adds columns to it as to every report, computed from the lines after their formulas. One kind needs a structure:
+
+```yaml
+berechnet:
+  anteil: {anteil: umsatz, an: erloese, nachkommastellen: 1}   # umsatz in percent of what it is in the line erloese
+```
+
+**In a planning** the form gets the same lines with `struktur: guv` in the file of the planning, in place of `hierarchie`:
+
+```yaml
+planung: budget
+basis: buchungen_sicht
+merkmale: [gesellschaft, konto, monat]
+struktur: guv
+kennzahl: betrag
+versionen: [plan]
+```
+
+- The structure needs `einzeln`, and this `merkmal` must be in the rows. Its lines must select by what the rows know: their `merkmale` and the `stammdaten` of these, not the columns.
+- A new number in a line is spread over the values below it, like that in a node of a hierarchy. Computed lines follow at once and cannot be entered.
+- `umfang` limits the planning, as `filter` does. What no line selects stands under `(nicht zugeordnet)` and can be planned there.
+- **People see and enter the signs of the lines,** also in the Excel file. A value has the sign of the first line that selects it. The journal and the queries of functions keep the signs of the bookings.
+- The structure stands below each value of the `merkmale` before `einzeln`. For one statement over all companies put `konto` first. There is no sum over all lines.
 
 ### Laying out, filtering and sorting a report
 
@@ -595,7 +704,9 @@ jssdb app laeufe verkauf absatz_roh    the same for one table, with the rows tha
 jssdb app ausfuehren verkauf --tabelle absatz_roh    load this one anew, and compute what follows from it
 ```
 
-How fresh a table is: when it last changed, how far the column in `neu_ab` reaches, how many rows are set aside, and since when loading it fails. While `starten` runs, it has the database, so the command line cannot read it.
+The page **Ladeläufe** shows the same to everybody with `laden: ja`: the run that is under way with its progress, how fresh each loaded table is, and the last runs with what they did to each table. From there a run starts or a failed one is repeated, and a single table is loaded anew. The name of a table leads to its own runs and to the rows that are set aside, the first 200 on the page and up to a million in an Excel file. An open page follows a run by itself. The quiet looks for new rows (`alle_sekunden`) do not show while they run, only afterwards if they found something.
+
+How fresh a table is: when it last changed, how far the column in `neu_ab` reaches, how many rows are set aside, and since when loading it fails. While `starten` runs, it has the database, so the command line cannot read it; use the page then.
 
 About 10,000 runs and 20,000 rows of `plattform_schritte` are kept. Then the oldest go, except the last whole run and the last good step of each table. `jssdb app protokoll` shows only the runs that are left, too.
 
@@ -645,7 +756,7 @@ Everything is computed as before if
 A planning form shows the last `Merkmal` of the planning across and the others down. Each cell has the plan in the field and `ist` below. Every entry is saved when the field is left, and the answer brings all sums anew. New products or months are added by name.
 
 - **Nothing is overwritten.** An entry adds a row to `<name>_journal`: version, `Merkmale`, the difference to the value before, the user and the time (UTC). The plan is the sum of the differences.
-- **Sums can be entered too.** A new sum of a row, a column or everything is spread over the values below it, in one step and exact to the last digit. The shares follow the plan; where nothing is planned yet, `ist`; if that says nothing either, all get the same. In a new month or for a new product, which have no values yet, the shares are those of the other columns or rows. Mixed signs count as saying nothing. The message says which way it was.
+- **Sums can be entered too.** A new sum of a row, a column or everything is spread over the values below it, in one step and exact to the last digit. The shares follow the plan; where nothing is planned yet, `ist`; if that says nothing either, all get the same. In a new month or for a new product, which have no values yet, the shares are those of the other columns or rows. Deductions among larger values keep their share and their sign, but where negative and positive values largely cancel each other out, they count as saying nothing. The message says which way it was.
 - **A scenario** shows the version that it builds on plus its own differences, without a copy. If the value below changes from 100 to 90, a scenario that had made 120 of it shows 110. Scenarios can build on scenarios that stand above them.
 - **Rückgängig** takes back your latest entry, a spread sum as a whole, and then the one before. It is refused if somebody has changed one of its values since. It writes new differences, so the journal keeps both. The page forgets what can be taken back when the platform stops.
 - **Locks.** Whoever has a role with `sperren: ja` can lock a version, or single values of the last `Merkmal`, such as the closed months. Then nobody can enter anything there, and a new sum goes to the open values only. A scenario is not locked with the version that it builds on. The table `plattform_sperren` tells who locked what and when.
@@ -701,7 +812,7 @@ sperren: nein                # ja: may lock and unlock the plannings of which th
 - **Data can change rights.** If a role uses a hierarchy from a `tabelle`, attributes from `stammdaten` or `aus`, the next delivery can change who sees what, without a change in Git. Let only those deliver these tables who may decide about rights. With a `baum` in a file and values in the role this cannot happen.
 - **Several roles add up.** Somebody sees a row if one of their roles allows both the report and the row.
 - **Seeing more than changing** takes two roles, or one with both keys: with `planungen` and `werte` for one region and a second role with `ansehen` for all, somebody plans their region and sees the others beside it. Fields they may not change are fixed, and so are sums that contain one of them. A function computes only with the values that they may change.
-- **`verborgen` hides a figure everywhere:** in reports, tiles, charts, exports, plan values and AICA's read access, together with every computed figure made from it, because that would give it away. A report sorted by it loses that order, and a planning of it cannot be opened. With several roles a figure shows only if a role that shows it covers all the rows of the roles that hide it. Three things it cannot do: a figure is hidden by its name, so hide a copy under another name too; whoever sees revenue and costs can work out the margin; and with `laden: ja` somebody reads the messages of runs, which can contain any value.
+- **`verborgen` hides a figure everywhere:** in reports, tiles, charts, exports, plan values and AICA's read access, together with every computed figure made from it, because that would give it away. A report sorted by it loses that order, and a planning of it cannot be opened. With several roles a figure shows only if a role that shows it covers all the rows of the roles that hide it. Three things it cannot do: a figure is hidden by its name, so hide a copy under another name too; whoever sees revenue and costs can work out the margin; and with `laden: ja` somebody reads the messages of runs and the rows that are set aside, which can contain any value.
 - **`pruefen` refuses a role** whose `werte` name a `Merkmal` that one of its reports or plannings lacks, because it would be open what may be seen. A planning needs it among its own `merkmale` or in their `stammdaten`.
 - **A changed role file counts from the next successful run on**, or from the next start. While the model has an error the old roles stay in force. To take a right away at once, change the roles of the person with `jssdb app nutzer`.
 - **Ist-Werte übernehmen** and submitting need a role without `werte` that may change the planning. For `freigeben` and `sperren`, `ansehen` is enough.
@@ -764,7 +875,7 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 
 | Started with | Tools |
 |---|---|
-| nothing | `modell`: overview of all parts and the mistakes in them. `datei`: the text of one model file |
+| nothing | `modell`: overview of all parts and the mistakes in them. `suche`: what fits a wish. `verwendung`: what depends on a part. `datei`: the text of one model file |
 | `--rollen vertrieb` | also `bericht`, with the reports and rows that the [role](#users-and-roles) allows |
 | `--rollen alles` | also `tabellen` and `abfrage`: one `SELECT` on any table, for at most 45 seconds |
 
@@ -774,7 +885,7 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 - **Never given out:** `zugang/`, deliveries in `daten/`, files that do not belong to the model, the names of users in the tables of the platform, and drafts. Names of people in your own data are data like any other.
 - **It cannot write.** Only `SELECT` is understood, and the files of the database are opened for reading.
 - **It does not lock an assistant in.** One that may also read files or run commands gets everything with those, `jssdb sql` for example. The roles count for assistants that have only this access.
-- **Not while the platform runs.** `starten` keeps the database to itself, so then only `modell` and `datei` answer. The other way round, a command can fail with "the database is open elsewhere" in the moment in which a tool reads the tables.
+- **Not while the platform runs.** `starten` keeps the database to itself, so then only `modell`, `suche`, `verwendung` and `datei` answer. The other way round, a command can fail with "the database is open elsewhere" in the moment in which a tool reads the tables.
 - **Every call reads the whole database.** Answers end after 18,000 characters, with a note.
 
 ## Shipping to a server

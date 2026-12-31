@@ -79,6 +79,8 @@ impl Type {
 pub struct Trait {
     pub ty: Type,
     pub label: String,
+    /// `beschreibung`: what it means, and what else people call it. Empty without one.
+    pub about: String,
     /// The table that knows more about each value: `Stammdaten`.
     pub master: Option<(String, usize)>,
     /// The column of that table that is shown next to a value.
@@ -169,11 +171,15 @@ pub struct Field {
     pub from_name: bool,
     /// What people read instead of the name; empty without one.
     pub label: String,
+    /// As that of a `Merkmal`.
+    pub about: String,
     pub update: Update,
     pub unit: Option<String>,
     /// The `Merkmal` that says the unit, if rows have different ones.
     pub unit_of: Option<(String, usize)>,
     pub total: Option<Total>,
+    /// How many decimal places people see. The value itself keeps all of them.
+    pub places: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +195,7 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
     pub kind: Kind,
+    pub about: String,
     pub line: usize,
     /// `Rohdaten`: the file and how it is written.
     pub format: crate::csv::Format,
@@ -318,6 +325,37 @@ pub struct Hierarchy {
     pub line: usize,
 }
 
+/// `Struktur`: lines in an order of their own, each with its rows or a formula.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Structure {
+    pub label: String,
+    /// The rows that it is about. The others are left out.
+    pub scope: Vec<(String, usize, Limit)>,
+    /// The `Merkmal` whose values stand below each line.
+    pub detail: Option<(String, usize)>,
+    pub lines: Vec<Line>,
+    pub line: usize,
+}
+
+/// A line of a structure.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub name: String,
+    pub label: String,
+    pub what: Selected,
+    pub look: crate::structure::Look,
+    /// In the file.
+    pub at: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Selected {
+    /// All conditions of one of these must hold. `reversed` turns the sign.
+    Rows { any: Vec<Vec<(String, usize, Limit)>>, reversed: bool },
+    /// From the lines above.
+    Computed(crate::formula::Expr),
+}
+
 /// `Kurse`: a table that says how much one unit is in another.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rates {
@@ -330,13 +368,15 @@ pub struct Rates {
     pub factor: (String, usize),
     /// Since when a rate holds, until the next one.
     pub since: Option<(String, usize)>,
+    /// Which rates of the table count, each time one value of a key.
+    pub only: Vec<(String, usize, Limit)>,
     pub line: usize,
 }
 
 impl Rates {
     /// Other keys of the table, such as a material. A row needs the rate with the same values.
     pub fn same<'a>(&'a self, p: &'a Project) -> Vec<&'a str> {
-        let own = |k: &str| k == self.from.0 || k == self.to.0 || self.since.as_ref().is_some_and(|s| s.0 == k);
+        let own = |k: &str| k == self.from.0 || k == self.to.0 || self.since.as_ref().is_some_and(|s| s.0 == k) || self.only.iter().any(|o| o.0 == k);
         p.tables.get(&self.table.0).into_iter().flat_map(|t| &t.key).map(|(k, _)| k.as_str()).filter(|k| !own(k)).collect()
     }
 }
@@ -349,6 +389,8 @@ pub struct Convert {
     pub to: Vec<(String, usize)>,
     /// The `Merkmal` with the time of the rate.
     pub at: Option<(String, usize)>,
+    /// Other rates for what is planned.
+    pub plan: Option<(String, usize)>,
 }
 
 /// A planning, its line, and the versions of it that a report shows.
@@ -433,6 +475,7 @@ impl Sort {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     pub title: String,
+    pub about: String,
     /// More `Merkmale` that readers may put into rows or columns.
     pub more: Vec<(String, usize)>,
     /// Which rows count, by `Merkmal`. All conditions must hold.
@@ -481,10 +524,15 @@ pub struct Planning {
     pub versions: Vec<(String, usize)>,
     /// Versions that hold only what differs from another one, which stands before them.
     pub scenarios: Vec<(String, String)>,
+    /// Which values of `Merkmale` it is about. All others are neither shown nor planned.
+    pub filters: Vec<(String, usize, Limit)>,
     /// Whether versions are submitted and approved.
     pub approval: Option<Approval>,
     /// Nodes above the values of one of the `Merkmale`, each with its sum.
     pub hierarchy: Option<(String, usize)>,
+    /// Lines of a structure instead, with their sums and what is computed from these. Its `umfang`
+    /// is part of `filters`.
+    pub structure: Option<(String, usize)>,
     /// The values of the last `Merkmal` that the form shows.
     pub shown: Option<(Span, usize)>,
     /// Those that can be planned, if not all that are shown.
@@ -509,6 +557,8 @@ pub enum How {
     Formula(crate::formula::Expr),
     /// The sum of a `Kennzahl` up to here.
     Running(String),
+    /// A `Kennzahl` in percent of what it is in a line of the structure.
+    Share { of: String, line: String },
 }
 
 /// Which values of a `Merkmal` count.
@@ -522,6 +572,20 @@ pub enum Limit {
 
 impl Limit {
     pub const NOTHING: &str = "(leer)";
+
+    /// Whether it lets a value of a `Merkmal` through, the same as `limit_sql` says. `None` stands
+    /// for none.
+    pub fn has(&self, v: Option<&jssdb_types::Value>, ty: Type) -> bool {
+        let meant = |(text, _): &(String, usize)| crate::access::value(text, ty);
+        match self {
+            Limit::Values(all) => all.iter().any(|one| if one.0 == Limit::NOTHING { v.is_none() } else { v.is_some() && meant(one).as_ref() == v }),
+            Limit::Range(from, to) => {
+                let Some(v) = v else { return false };
+                let meets = |end: &Option<(String, usize)>, not| end.as_ref().is_none_or(|e| meant(e).is_some_and(|e| crate::report::compare(v, &e) != not));
+                meets(from, std::cmp::Ordering::Less) && meets(to, std::cmp::Ordering::Greater)
+            }
+        }
+    }
 }
 
 /// Something that computes new values for a planning: a query and what the user types for it.
@@ -615,6 +679,11 @@ pub struct Schedule {
 pub struct Journal;
 
 impl Planning {
+    /// How many of the `Merkmale` make a row. The last one runs across, unless it is the only one.
+    pub fn down(&self) -> usize {
+        self.traits.len().saturating_sub(1).max(1).min(self.traits.len())
+    }
+
     /// Whether the form shows the column of these values.
     pub fn shows(&self, key: &[jssdb_types::Value]) -> bool {
         self.shown.as_ref().is_none_or(|(s, _)| key.last().is_some_and(|v| s.has(v)))
@@ -661,6 +730,7 @@ pub struct Project {
     pub tables: BTreeMap<String, Table>,
     pub views: BTreeMap<String, View>,
     pub hierarchies: BTreeMap<String, Hierarchy>,
+    pub structures: BTreeMap<String, Structure>,
     pub rates: BTreeMap<String, Rates>,
     pub reports: BTreeMap<String, Report>,
     pub overviews: BTreeMap<String, Overview>,
@@ -671,6 +741,16 @@ pub struct Project {
 }
 
 impl Project {
+    /// Whether this stands for a tree or for lines of its own in place of a `Merkmal`.
+    pub fn arranges(&self, name: &str) -> bool {
+        self.hierarchies.contains_key(name) || self.structures.contains_key(name)
+    }
+
+    /// The structure in the rows of a report, with its place.
+    pub fn structure(&self, r: &Report) -> Option<(usize, &Structure)> {
+        r.rows.iter().enumerate().find_map(|(i, (t, _))| Some((i, self.structures.get(t)?)))
+    }
+
     /// The `Merkmal` that a hierarchy is about, or the name itself.
     pub fn base<'a>(&'a self, name: &'a str) -> &'a str {
         self.hierarchies.get(name).map_or(name, |h| &h.of.0)
@@ -749,6 +829,11 @@ impl Reader<'_> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, n)| n.clone())
     }
 
+    /// What something means, in the words of people.
+    fn about(&mut self) -> String {
+        self.text("beschreibung").map_or(String::new(), |t| t.0)
+    }
+
     /// The keys within a map.
     fn names(&self, key: &str) -> Vec<String> {
         match self.get(key).map(|n| n.value) {
@@ -821,9 +906,12 @@ impl Reader<'_> {
 
     /// `filter: {region: [Nord, West], monat: {von: 202601, bis: 202612}}`.
     fn filters(&mut self) -> Vec<(String, usize, Limit)> {
-        let Some(node) = self.get("filter") else { return Vec::new() };
+        self.get("filter").map_or(Vec::new(), |node| self.conditions("filter", node))
+    }
+
+    fn conditions(&mut self, key: &str, node: Node) -> Vec<(String, usize, Limit)> {
         let Value::Map(entries) = node.value else {
-            self.problem(node.line, "'filter' muss so aussehen: {region: [Nord, West], monat: {von: 202601, bis: 202612}}");
+            self.problem(node.line, format!("'{key}' muss so aussehen: {{region: [Nord, West], monat: {{von: 202601, bis: 202612}}}}"));
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -844,6 +932,74 @@ impl Reader<'_> {
     }
 
     /// `berechnet: {marge: umsatz - kosten, menge_kumuliert: {kumuliert: menge}}`.
+    /// The lines of a structure.
+    fn structure_lines(&mut self) -> Vec<Line> {
+        let Some(node) = self.get("zeilen") else { return Vec::new() };
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, "'zeilen' muss so aussehen: {umsatz: {auswahl: {konto: {von: 4000, bis: 4999}}}, ergebnis: {formel: umsatz - kosten}}");
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (name, node) in entries {
+            let line = node.line;
+            if !is_name(&name) {
+                self.problem(line, name_rule(&name));
+            }
+            let Value::Map(entries) = node.value else {
+                self.problem(line, format!("'{name}' braucht 'auswahl' oder 'formel'"));
+                continue;
+            };
+            let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+            inner.only(&["auswahl", "formel", "vorzeichen", "bezeichnung", "nachkommastellen", "einheit"]);
+            let turned = inner.get("vorzeichen").map(|n| n.line);
+            let reversed = inner.one_of("vorzeichen", &[("umgekehrt", true), ("normal", false)]).unwrap_or(false);
+            let what = match (inner.get("auswahl"), inner.text("formel")) {
+                (Some(node), None) => {
+                    let all = match node.value {
+                        Value::List(all) => all,
+                        value => vec![Node { line: node.line, value }],
+                    };
+                    let any: Vec<_> = all.into_iter().map(|n| inner.conditions("auswahl", n)).collect();
+                    // Without a condition it would be all rows, which nobody means by an empty list.
+                    if any.is_empty() || any.iter().any(Vec::is_empty) {
+                        inner.problem(line, format!("die Auswahl von '{name}' ist leer"));
+                        continue;
+                    }
+                    Selected::Rows { any, reversed }
+                }
+                (None, Some((text, line))) => match crate::formula::parse(&text) {
+                    Ok(e) => Selected::Computed(e),
+                    Err(m) => {
+                        inner.problem(line, m);
+                        continue;
+                    }
+                },
+                _ => {
+                    inner.problem(line, format!("'{name}' braucht entweder 'auswahl' oder 'formel'"));
+                    continue;
+                }
+            };
+            let computed = matches!(what, Selected::Computed(_));
+            if let Some(line) = turned.filter(|_| computed) {
+                inner.problem(line, "'vorzeichen' gehört zu einer 'auswahl'. In einer Formel reicht ein Minus");
+            }
+            let places = inner.text("nachkommastellen").and_then(|(t, line)| {
+                let n = t.parse().ok().filter(|n| *n <= 6);
+                if n.is_none() || !computed {
+                    inner.problem(line, "'nachkommastellen' ist eine Zahl von 0 bis 6 und gehört zu einer 'formel'");
+                }
+                n
+            });
+            let unit = inner.text("einheit");
+            if let Some((_, line)) = unit.as_ref().filter(|_| !computed) {
+                inner.problem(*line, "'einheit' gehört zu einer 'formel'. Die Zahlen einer Auswahl haben die ihrer Kennzahl");
+            }
+            let label = inner.text("bezeichnung").map_or(name.clone(), |t| t.0);
+            out.push(Line { name, label, what, look: crate::structure::Look { places, unit: unit.map(|u| u.0) }, at: line });
+        }
+        out
+    }
+
     fn computed(&mut self) -> Vec<Computed> {
         let Some(node) = self.get("berechnet") else { return Vec::new() };
         let Value::Map(entries) = node.value else {
@@ -861,18 +1017,20 @@ impl Reader<'_> {
                 value => vec![("formel".to_string(), Node { line, value })],
             };
             let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-            inner.only(&["formel", "kumuliert", "nachkommastellen", "bezeichnung", "einheit"]);
-            let how = match (inner.text("formel"), inner.text("kumuliert")) {
-                (Some((text, line)), None) => match crate::formula::parse(&text) {
+            inner.only(&["formel", "kumuliert", "anteil", "an", "nachkommastellen", "bezeichnung", "einheit"]);
+            let share = (inner.text("anteil"), inner.text("an"));
+            let how = match (inner.text("formel"), inner.text("kumuliert"), share) {
+                (Some((text, line)), None, (None, None)) => match crate::formula::parse(&text) {
                     Ok(e) => How::Formula(e),
                     Err(m) => {
                         inner.problem(line, m);
                         continue;
                     }
                 },
-                (None, Some((of, _))) => How::Running(of),
+                (None, Some((of, _)), (None, None)) => How::Running(of),
+                (None, None, (Some((of, _)), Some((line, _)))) => How::Share { of, line },
                 _ => {
-                    inner.problem(line, format!("'{name}' braucht entweder 'formel' oder 'kumuliert'"));
+                    inner.problem(line, format!("'{name}' braucht 'formel', 'kumuliert' oder 'anteil' mit 'an'"));
                     continue;
                 }
             };
@@ -884,7 +1042,7 @@ impl Reader<'_> {
                 n
             });
             let label = inner.text("bezeichnung").map_or(name.clone(), |t| t.0);
-            let unit = inner.text("einheit").map(|t| t.0);
+            let unit = inner.text("einheit").map(|t| t.0).or_else(|| matches!(how, How::Share { .. }).then(|| "%".into()));
             out.push(Computed { name, label, unit, places: places.unwrap_or(2), how, line });
         }
         out
@@ -1076,9 +1234,10 @@ impl Reader<'_> {
             return None;
         };
         let mut inner = Reader { file: self.file.clone(), entries, line: node.line, problems: self.problems };
-        inner.only(&["kurse", "in", "zum"]);
+        inner.only(&["kurse", "in", "zum", "plankurse"]);
+        let plan = inner.text("plankurse");
         let (rates, to, at) = (inner.required("kurse"), inner.required_list("in"), inner.text("zum"));
-        rates.filter(|_| !to.is_empty()).map(|rates| Convert { rates, to, at })
+        rates.filter(|_| !to.is_empty()).map(|rates| Convert { rates, to, at, plan })
     }
 
     /// `zusammenfassen: maximum` or `{letzter: stichtag}`.
@@ -1157,11 +1316,19 @@ impl Reader<'_> {
             let heading = inner.text("spalte").map_or(name.clone(), |t| t.0);
             let (unit, unit_of) = inner.unit();
             let total = inner.total();
+            let places = inner.text("nachkommastellen").and_then(|(t, line)| {
+                let n = t.parse().ok().filter(|n| *n <= 6);
+                if n.is_none() {
+                    inner.problem(line, "'nachkommastellen' ist eine Zahl von 0 bis 6");
+                }
+                n
+            });
             let label = inner.text("bezeichnung").map_or(String::new(), |t| t.0);
+            let about = inner.about();
             let update = inner.one_of("aktualisieren", &[("ueberschreiben", Update::Overwrite), ("addieren", Update::Add)]);
             let update = update.unwrap_or(Update::Overwrite);
             if let Some(ty) = ty {
-                fields.push(Field { name, ty, line, heading, label, from_name, update, unit, unit_of, total });
+                fields.push(Field { name, ty, line, heading, label, about, from_name, update, unit, unit_of, total, places });
             }
         }
         fields
@@ -1377,6 +1544,7 @@ pub const TRAITS: (&str, &str) = ("merkmale", "merkmal");
 pub const TABLES: (&str, &str) = ("tabellen", "tabelle");
 pub const VIEWS: (&str, &str) = ("sichten", "sicht");
 pub const HIERARCHIES: (&str, &str) = ("hierarchien", "hierarchie");
+pub const STRUCTURES: (&str, &str) = ("strukturen", "struktur");
 pub const RATES: (&str, &str) = ("kurse", "kurse");
 pub const REPORTS: (&str, &str) = ("berichte", "bericht");
 pub const OVERVIEWS: (&str, &str) = ("uebersichten", "uebersicht");
@@ -1393,7 +1561,7 @@ impl Project {
         let mut p = Project { root: root.into(), ..Project::default() };
         let mut problems = Vec::new();
         p.traits = each(root, TRAITS, &mut problems, |r| {
-            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt", "zeit", "attribut"]);
+            r.only(&["merkmal", "typ", "bezeichnung", "beschreibung", "stammdaten", "text", "erlaubt", "zeit", "attribut"]);
             let time = r.get("zeit").map(|n| n.line);
             let (derived, attribute) = (r.derived(), r.attribute());
             let implied = derived.as_ref().map_or(Type::INTEGER, |d| d.part.ty());
@@ -1416,7 +1584,7 @@ impl Project {
                 }
             }
             allowed = allowed.or_else(|| derived.as_ref().and_then(|d| d.part.allowed()));
-            Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, derived, attribute, line: r.line })
+            Some(Trait { ty, label: label.unwrap_or_default(), about: r.about(), master, text, allowed, derived, attribute, line: r.line })
         })?;
         let own: Vec<_> = p.traits.iter().filter(|(_, t)| t.attribute.is_some()).filter_map(|(n, _)| {
             let of = p.traits.get(p.refers(n))?;
@@ -1448,7 +1616,7 @@ impl Project {
             }
             let traits = r.required_list("merkmale");
             // One that only says who may see what has none.
-            let measures = if r.get("kennzahlen").is_some() { r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "zusammenfassen"]) } else { Vec::new() };
+            let measures = if r.get("kennzahlen").is_some() { r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "beschreibung", "zusammenfassen", "nachkommastellen"]) } else { Vec::new() };
             Some(View { tables: Vec::new(), query: Some(ViewQuery { sql: read_sql(root, r, "aus")?, traits, measures }), line: r.line })
         })?;
         p.hierarchies = each(root, HIERARCHIES, &mut problems, |r| {
@@ -1469,13 +1637,23 @@ impl Project {
                 h.label.clone_from(name);
             }
         }
+        p.structures = each(root, STRUCTURES, &mut problems, |r| {
+            r.only(&["struktur", "bezeichnung", "umfang", "einzeln", "zeilen"]);
+            let scope = r.get("umfang").map_or(Vec::new(), |n| r.conditions("umfang", n));
+            let label = r.text("bezeichnung").or(r.text("struktur")).map_or(String::new(), |t| t.0);
+            let lines = r.structure_lines();
+            if lines.is_empty() && r.get("zeilen").is_none() {
+                r.problem(r.line, "'zeilen' fehlt");
+            }
+            Some(Structure { label, scope, detail: r.text("einzeln"), lines, line: r.line })
+        })?;
         p.rates = each(root, RATES, &mut problems, |r| {
-            r.only(&["kurse", "merkmal", "tabelle", "von", "nach", "faktor", "ab"]);
+            r.only(&["kurse", "merkmal", "tabelle", "von", "nach", "faktor", "ab", "filter"]);
             let [of, table, from, to, factor] = ["merkmal", "tabelle", "von", "nach", "faktor"].map(|k| r.required(k));
-            Some(Rates { of: of?, table: table?, from: from?, to: to?, factor: factor?, since: r.text("ab"), line: r.line })
+            Some(Rates { of: of?, table: table?, from: from?, to: to?, factor: factor?, since: r.text("ab"), only: r.filters(), line: r.line })
         })?;
         p.reports = each(root, REPORTS, &mut problems, |r| {
-            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "verlauf", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung", "umrechnung"]);
+            r.only(&["bericht", "beschreibung", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "verlauf", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung", "umrechnung"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
@@ -1507,7 +1685,7 @@ impl Project {
             let computed = r.computed();
             let (chart, drawn) = r.chart();
             let convert = r.convert();
-            Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, any_day, course, plans, deviation, convert, line: r.line })
+            Some(Report { title, about: r.about(), chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, any_day, course, plans, deviation, convert, line: r.line })
         })?;
         p.overviews = each(root, OVERVIEWS, &mut problems, |r| {
             r.only(&["uebersicht", "titel", "kacheln", "filter", "stichtag"]);
@@ -1515,7 +1693,7 @@ impl Project {
             Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), any_day, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
-            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "zeigen", "planen", "titel", "freigabe"]);
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "struktur", "filter", "zeigen", "planen", "titel", "freigabe"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
                 if v == "ist" {
@@ -1539,6 +1717,10 @@ impl Project {
                 Some((r.span(key, node.clone(), of, ty)?, node.line))
             };
             let (shown, open) = (span("zeigen"), span("planen"));
+            let (structure, mut filters) = (r.text("struktur"), r.filters());
+            if let Some((s, line)) = structure.as_ref().and_then(|(s, line)| Some((p.structures.get(s)?, line))) {
+                filters.extend(s.scope.iter().map(|(t, _, l)| (t.clone(), *line, l.clone())));
+            }
             if let (Some((shown, _)), Some((open, line))) = (&shown, &open) {
                 let ends = |s: &Span, o: &Span| match (&o.from, &o.to) {
                     (Some(a), Some(b)) => s.has(a) && s.has(b),
@@ -1550,7 +1732,7 @@ impl Project {
                     r.problem(*line, "'planen' muss innerhalb von 'zeigen' liegen, sonst wäre nicht zu sehen, was geplant wird");
                 }
             }
-            Some(Planning { title: r.title("planung"), shown, open, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
+            Some(Planning { title: r.title("planung"), filters, structure, shown, open, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
         p.functions = each(root, FUNCTIONS, &mut problems, |r| {
             r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);
@@ -1628,6 +1810,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
     let kind = r.one_of("art", &[("rohdaten", Kind::Raw), ("bestand", Kind::State), ("bewegungen", Kind::Movements)])?;
     let mut t = Table {
         kind,
+        about: r.about(),
         line: r.line,
         format: Default::default(),
         file: String::new(),
@@ -1648,9 +1831,9 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
     if kind == Kind::Raw {
         let from_database = r.get("quelle").is_some();
         if from_database {
-            r.only(&["tabelle", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen"]);
+            r.only(&["tabelle", "beschreibung", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen"]);
         } else {
-            r.only(&["tabelle", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung"]);
+            r.only(&["tabelle", "beschreibung", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung"]);
         }
         if let Some((s, line)) = r.text("trennzeichen") {
             match s.chars().collect::<Vec<_>>()[..] {
@@ -1668,7 +1851,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         t.format.latin = r.one_of("zeichensatz", &[("utf-8", false), ("windows-1252", true)]).unwrap_or(false);
         t.whole = r.one_of("lieferung", &[("ergaenzend", false), ("vollstaendig", true)]).unwrap_or(false);
         t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)]).unwrap_or(false);
-        let known: &[&str] = if from_database { &["typ", "spalte"] } else { &["typ", "spalte", "aus_dateiname"] };
+        let known: &[&str] = if from_database { &["typ", "spalte", "beschreibung"] } else { &["typ", "spalte", "beschreibung", "aus_dateiname"] };
         t.fields = r.fields("felder", known);
         for f in &t.fields {
             if [crate::build::DELIVERY, crate::build::CHECKSUM].contains(&f.name.as_str()) {
@@ -1710,19 +1893,19 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         return Some(t);
     }
     if kind == Kind::State {
-        r.only(&["tabelle", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus", "gilt", "reihenfolge", "geloescht"]);
+        r.only(&["tabelle", "beschreibung", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus", "gilt", "reihenfolge", "geloescht"]);
         t.key = r.required_list("schluessel");
         t.order = r.text("reihenfolge");
         t.deleted = r.text("geloescht");
         t.attributes = r.list("felder");
         // Master data often has none.
         if r.get("kennzahlen").is_some() {
-            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit", "bezeichnung", "zusammenfassen"]);
+            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit", "bezeichnung", "beschreibung", "zusammenfassen", "nachkommastellen"]);
         }
     } else {
-        r.only(&["tabelle", "art", "merkmale", "kennzahlen", "regeln", "aus", "gilt"]);
+        r.only(&["tabelle", "beschreibung", "art", "merkmale", "kennzahlen", "regeln", "aus", "gilt"]);
         t.key = r.required_list("merkmale");
-        t.fields = r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "zusammenfassen"]);
+        t.fields = r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "beschreibung", "zusammenfassen", "nachkommastellen"]);
     }
     t.rules = r.rules();
     t.valid = r.validity();

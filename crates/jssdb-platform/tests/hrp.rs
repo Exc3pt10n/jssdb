@@ -469,6 +469,13 @@ fn a_proposal_needs_neither_both_directions_nor_zeros_in_front() {
 }
 
 #[test]
+fn a_column_without_values_does_not_filter() {
+    let (f, _) = proposed("HRP1001.csv", |name, text| if name.starts_with("HRP1") { text.lines().filter(|l| !l.contains(";02;") && !l.starts_with("02;")).map(|l| l.replacen(if name == "HRP1000.csv" { "01;" } else { ";01;" }, if name == "HRP1000.csv" { ";" } else { ";;" }, 1) + "\n").collect() } else { text });
+    on_proposed(&f, &["ausfuehren"]);
+    assert_eq!(["2026-03-31", "2026-06-01"].map(|d| totals(&f, d)), ["4 7 5", "4 8 6"]);
+}
+
+#[test]
 fn a_proposal_without_levels_or_qualifications_says_so() {
     let (f, said) = proposed("HRP1001.csv", |name, text| if name == "HRPAD31.csv" { "a;b\n1;2\n".into() } else { text });
     assert!(said.contains("Die Stufen stehen in HRPAD31"), "{said}");

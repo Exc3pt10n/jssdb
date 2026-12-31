@@ -233,6 +233,11 @@ fn hierarchy(p: &Project, files: &mut Vec<(String, String)>, name: &str, of: &st
     Some(tree)
 }
 
+/// Whether the file has a column of its own under one of these names that cannot be a node.
+fn nodes_differ(columns: &[Column]) -> bool {
+    columns.iter().any(|c| ["knoten", "eltern"].contains(&c.name.as_str()) && !(c.is_trait && c.ty == Type::TEXT))
+}
+
 fn as_text(c: &Column) -> String {
     if c.ty == Type::TEXT { ident(&c.name) } else { format!("CAST({} AS VARCHAR)", ident(&c.name)) }
 }
@@ -250,10 +255,12 @@ pub fn tree(p: &Project, name: &str, rows: &Rows, t: &Tree) -> Model {
     }
     let days = rows.valid.map(|(a, b)| (rows.columns[a].name.as_str(), rows.columns[b].name.as_str()));
     let above = format!("NULLIF({}, {})", as_text(parent), as_text(child));
-    out.tree = hierarchy(p, &mut out.files, name, &child.name, name, &as_text(child), &above, "", days);
+    if !nodes_differ(rows.columns) {
+        out.tree = hierarchy(p, &mut out.files, name, &child.name, name, &as_text(child), &above, "", days);
+    }
     out.questions.push(match &out.tree {
         Some(h) => format!("\"{up}\" nennt vermutlich, was über \"{c}\" steht. Daraus mache ich die Hierarchie '{h}', in der Berichte Summen über alle Ebenen zeigen. Stimmt das?"),
-        None => format!("\"{up}\" nennt vermutlich, was über \"{c}\" steht. Eine Hierarchie schlage ich nicht vor, weil das Projekt Namen dafür schon anders benutzt"),
+        None => format!("\"{up}\" nennt vermutlich, was über \"{c}\" steht. Eine Hierarchie schlage ich nicht vor, weil die Namen 'knoten' und 'eltern' oder die der neuen Dateien schon anders benutzt werden"),
     });
     out
 }
@@ -356,6 +363,33 @@ pub fn typed(p: &Project, name: &str, rows: &Rows, t: &Typed) -> Model {
         out.questions.push(format!("Die Sicht '{view}' enthält noch nicht: {}. Brauchst du das auch?", left.join(", ")));
     }
 
+    // What else connects two types of the chain is not in the view, and somebody might miss it.
+    for l in &chain {
+        let same = |o: &&Link| o.kinds != l.kinds && [(o.from, o.to), (o.to, o.from)].contains(&(l.from, l.to));
+        let others: Vec<_> = links.iter().filter(same).map(|o| o.kinds.join(" ")).collect();
+        if !others.is_empty() {
+            out.questions.push(format!("Zwischen {} und {} gibt es mehrere Beziehungen. Die Sicht '{view}' folgt '{}', nicht: {}. Stimmt das?", l.from, l.to, l.kinds.join(" "), others.join(", ")));
+        }
+    }
+    // The view begins at the top, so what nothing leads to is not counted.
+    let mut reached: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::from([(chain[0].from, chain[0].pairs.iter().map(|p| p.0).collect())]);
+    for l in &chain {
+        let from = &reached[l.from];
+        let to = l.pairs.iter().filter(|p| from.contains(p.0)).map(|p| p.1).collect();
+        reached.insert(l.to, to);
+    }
+    let mut missing = Vec::new();
+    for v in &on_chain {
+        let all: BTreeSet<&str> = links.iter().flat_map(|l| l.pairs.iter().flat_map(move |p| [(l.from, p.0), (l.to, p.1)])).filter(|(t, _)| t == v).map(|(_, o)| o).collect();
+        let left: Vec<&str> = all.difference(&reached[v]).copied().collect();
+        if !left.is_empty() {
+            missing.push(format!("{} von {} {v} ({}{})", left.len(), all.len(), left[..left.len().min(3)].join(", "), if left.len() > 3 { ", ..." } else { "" }));
+        }
+    }
+    if !missing.is_empty() {
+        out.questions.push(format!("Die Sicht '{view}' beginnt bei {}. Was von dort nicht erreichbar ist, fehlt darin und in ihren Anzahlen: {}. Ist das richtig?", chain[0].from, missing.join(", ")));
+    }
+
     let text = |v: &str| format!("'{}'", v.replace('\'', "''"));
     let column = |c: usize| ident(&rows.columns[c].name);
     let is = |alias: &str, l: &Link| {
@@ -381,8 +415,13 @@ pub fn typed(p: &Project, name: &str, rows: &Rows, t: &Typed) -> Model {
         }).collect() };
         let mut seen = HashSet::new();
         let once = (0..within.rows.len()).all(|r| seen.insert((within.value(r, b), rows.valid.map(|d| within.value(r, d.0)))));
-        if once && within.has_no_circle(b, a) {
-            out.tree = hierarchy(p, &mut out.files, &names[v], &names[v], name, &column(b), &column(a), &format!("WHERE {}\n", is("", l)), days);
+        if once && within.has_no_circle(b, a) && !nodes_differ(rows.columns) {
+            let above = format!("NULLIF({}, {})", column(a), column(b));
+            out.tree = hierarchy(p, &mut out.files, &names[v], &names[v], name, &column(b), &above, &format!("WHERE {}\n", is("", l)), days);
+            let others: Vec<_> = links.iter().filter(|o| o.from == *v && o.to == *v && o.kinds != l.kinds).map(|o| o.kinds.join(" ")).collect();
+            if let Some(h) = out.tree.as_ref().filter(|_| !others.is_empty()) {
+                out.questions.push(format!("Zwischen Objekten vom Typ {v} gibt es mehrere Beziehungen. Die Hierarchie '{h}' folgt '{}', nicht: {}. Stimmt das?", l.kinds.join(" "), others.join(", ")));
+            }
             break;
         }
     }
