@@ -1,6 +1,6 @@
 //! Hardware detection. Anything that cannot be detected is reported as unknown
 //! rather than guessed.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cache {
@@ -34,6 +34,50 @@ pub fn detect_cpu() -> HardwareProfile {
         caches,
         gpu_devices: None,
     }
+}
+
+/// Bytes of memory that this process can use at most: those of the machine, or of its container on Linux.
+pub fn memory() -> Option<u64> {
+    total_memory().filter(|b| *b > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn total_memory() -> Option<u64> {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    let info = read("/proc/meminfo")?;
+    let line = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+    let machine = line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? * 1024;
+    // Without a limit, the first of these says "max" and the second a very large number.
+    let limits = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"];
+    let container = limits.iter().find_map(|p| read(p)?.trim().parse::<u64>().ok());
+    Some(container.map_or(machine, |c| c.min(machine)))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn total_memory() -> Option<u64> {
+    /// `MEMORYSTATUSEX`
+    #[repr(C)]
+    #[derive(Default)]
+    struct Status {
+        length: u32,
+        load: u32,
+        /// Total and available bytes: physical, page file, virtual; then the extended available ones.
+        bytes: [u64; 7],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
+    }
+    let mut status = Status { length: size_of::<Status>() as u32, ..Status::default() };
+    // SAFETY: the structure has the layout that the function expects, and says how long it is.
+    let done = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (done != 0).then_some(status.bytes[0])
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn total_memory() -> Option<u64> {
+    None
 }
 
 /// CPU plus GPU detection. Starts a subprocess, so it is not for hot paths.
@@ -89,4 +133,14 @@ fn cpu() -> (Option<String>, Vec<&'static str>, Vec<Cache>) {
         }
     }
     (name, simd, caches)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn memory_is_plausible() {
+        let bytes = super::memory().unwrap();
+        assert!((1 << 26..1 << 50).contains(&bytes), "{bytes}");
+    }
 }

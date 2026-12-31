@@ -4,9 +4,9 @@
 use crate::change::{LogEntry, put_ranges, ranges};
 use crate::dir::Dir;
 use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c};
-use crate::format::{put_string, read_columns, total_size, write_columns};
+use crate::format::{put_string, read_columns, total_size, write_column};
 use crate::recover::{Recovered, Remains, recover};
-use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log, read_existing};
+use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log};
 use jssdb_storage::Table;
 use jssdb_types::{DataType, Field, Meaning, Schema, decimal};
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,9 +56,9 @@ pub(crate) struct Entry {
     pub id: u64,
     pub schema: Schema,
     pub rows: u64,
-    layouts: Vec<Layout>,
+    pub layouts: Vec<Layout>,
     /// Checksum of each `BLOCK` of the file.
-    blocks: Vec<u32>,
+    pub blocks: Vec<u32>,
 }
 
 #[derive(Clone)]
@@ -110,59 +110,34 @@ impl Write for BlockWriter<'_> {
     }
 }
 
-/// Passes on bytes only after checking the block they are in.
-struct BlockReader<'a> {
-    file: Box<dyn Read>,
-    blocks: std::slice::Iter<'a, u32>,
-    buf: Vec<u8>,
-    pos: usize,
-}
-
-impl Read for BlockReader<'_> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.pos == self.buf.len() {
-            let Some(want) = self.blocks.next() else { return Ok(0) };
-            self.buf.clear();
-            self.pos = 0;
-            self.file.by_ref().take(BLOCK as u64).read_to_end(&mut self.buf)?;
-            if crc32c(&self.buf) != *want {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "block checksum mismatch"));
-            }
-        }
-        (&self.buf[self.pos..]).read(out).inspect(|n| self.pos += n)
-    }
-}
-
 impl Entry {
-    /// Write and sync the file. The caller must still sync the directory.
+    /// Write and sync the file. The caller must still sync the directory. Columns that are not loaded are read
+    /// one after the other and not kept. Fails with `Corrupt` only if that finds damage.
     pub fn write(dir: &dyn Dir, id: u64, table: &Table) -> Result<Entry> {
         let mut file = dir.create(&table_file(id))?;
         let mut w = BlockWriter { file: &mut *file, offset: 0, buf: Vec::new(), blocks: Vec::new() };
-        write_columns(table, &mut w)?;
+        let mut layouts = Vec::new();
+        for c in table.columns() {
+            let c = c.fetch()?;
+            layouts.push(Layout::of(&c));
+            write_column(&c, &mut w)?;
+        }
         w.flush()?;
         let blocks = w.blocks;
         file.sync()?;
-        let layouts = table.columns().iter().map(Layout::of).collect();
         Ok(Entry { id, schema: table.schema().clone(), rows: table.rows() as u64, layouts, blocks })
     }
 
-    pub fn read(&self, dir: &dyn Dir) -> Result<Table> {
-        let (file, len) = read_existing(dir, &table_file(self.id))?;
-        check_size(&self.schema, &self.layouts, self.rows, len)?;
-        if len.div_ceil(BLOCK as u64) != self.blocks.len() as u64 {
-            return corrupt("wrong number of blocks");
-        }
-        let mut r = BlockReader { file, blocks: self.blocks.iter(), buf: Vec::new(), pos: 0 };
-        read_columns(&self.schema, &self.layouts, self.rows, true, &mut r)
+    /// The size that the file must have, if its description makes sense.
+    pub fn size(&self) -> Option<u64> {
+        let size = total_size(&self.schema, &self.layouts, self.rows);
+        size.filter(|s| s.div_ceil(BLOCK as u64) == self.blocks.len() as u64)
     }
 
     /// The rows of the file in which all `chosen` columns are intact. A missing
     /// file has none.
     pub fn recover(&self, dir: &dyn Dir, chosen: &[usize]) -> Result<Recovered> {
-        let size = total_size(&self.schema, &self.layouts, self.rows);
-        let Some(size) = size.filter(|s| s.div_ceil(BLOCK as u64) == self.blocks.len() as u64) else {
-            return corrupt("wrong number of blocks");
-        };
+        let Some(size) = self.size() else { return corrupt("wrong number of blocks") };
         let mut bytes = Vec::new();
         match dir.read(&table_file(self.id)) {
             Ok((file, _)) => drop(file.take(size).read_to_end(&mut bytes)?),
@@ -350,7 +325,7 @@ impl Manifest {
         let plain = batch.columns().iter().map(|c| c.dictionary_decode().unwrap_or_else(|| c.clone()));
         let batch = Table::new(batch.schema().clone(), plain.collect()).expect("same types and length");
         batch.columns().iter().for_each(|c| Layout::of(c).put(out));
-        write_columns(&batch, out).expect("writing to memory");
+        batch.columns().iter().for_each(|c| write_column(c, out).expect("writing to memory"));
     }
 
     /// The table name, file id and content of a log entry that is no group. `None` if that
@@ -375,7 +350,7 @@ impl Manifest {
             return corrupt("dictionary in the log");
         }
         check_size(&entry.schema, &layouts, rows, b.0.len() as u64)?;
-        let added = read_columns(&entry.schema, &layouts, rows, false, &mut b.0)?;
+        let added = read_columns(&entry.schema, &layouts, rows, &mut b.0)?;
         Ok(Some((name, id, LogEntry { expects, removed, added })))
     }
 }

@@ -169,35 +169,31 @@ fn each_piece(rows: usize, f: impl FnMut(std::ops::Range<usize>) -> io::Result<(
     (0..rows).step_by(8192).map(|r| r..rows.min(r + 8192)).try_for_each(f)
 }
 
-/// Per column: validity words if present, then bool words, values, or
-/// (codes and) text offsets and text.
-pub(crate) fn write_columns(table: &Table, out: &mut dyn Write) -> io::Result<()> {
+/// Validity words if present, then bool words, values, or (codes and) text offsets and text.
+pub(crate) fn write_column(c: &Column, out: &mut dyn Write) -> io::Result<()> {
     let text = |out: &mut dyn Write, offsets: &[usize], bytes: &str| {
         write_array(out, offsets, |o| (o as u64).to_le_bytes())?;
         out.write_all(bytes.as_bytes())
     };
-    for c in table.columns() {
-        write_array(out, c.validity().unwrap_or(&[]), u64::to_le_bytes)?;
-        match c.data() {
-            ColumnData::Bool(b) => write_array(out, b, u64::to_le_bytes)?,
-            ColumnData::Int64(d) => write_array(out, d, i64::to_le_bytes)?,
-            // Through the bits, so that NaN payloads survive.
-            ColumnData::Float64(d) => write_array(out, d, |x| x.to_bits().to_le_bytes())?,
-            // Files always hold the plain form, so older versions can read them.
-            ColumnData::NarrowInt64(_) => each_piece(c.len(), |r| {
-                write_array(out, &c.data().integers(r).expect("integers"), i64::to_le_bytes)
-            })?,
-            ColumnData::NarrowFloat64(_) => each_piece(c.len(), |r| {
-                write_array(out, &c.data().floats(r).expect("floats"), |x| x.to_bits().to_le_bytes())
-            })?,
-            ColumnData::Utf8 { offsets, bytes } => text(out, offsets, bytes)?,
-            ColumnData::Dictionary { codes, dictionary: d } => {
-                write_array(out, codes, u32::to_le_bytes)?;
-                text(out, d.offsets(), d.bytes())?;
-            }
+    write_array(out, c.validity().unwrap_or(&[]), u64::to_le_bytes)?;
+    match c.data() {
+        ColumnData::Bool(b) => write_array(out, b, u64::to_le_bytes),
+        ColumnData::Int64(d) => write_array(out, d, i64::to_le_bytes),
+        // Through the bits, so that NaN payloads survive.
+        ColumnData::Float64(d) => write_array(out, d, |x| x.to_bits().to_le_bytes()),
+        // Files always hold the plain form, so older versions can read them.
+        ColumnData::NarrowInt64(_) => each_piece(c.len(), |r| {
+            write_array(out, &c.data().integers(r).expect("integers"), i64::to_le_bytes)
+        }),
+        ColumnData::NarrowFloat64(_) => each_piece(c.len(), |r| {
+            write_array(out, &c.data().floats(r).expect("floats"), |x| x.to_bits().to_le_bytes())
+        }),
+        ColumnData::Utf8 { offsets, bytes } => text(out, offsets, bytes),
+        ColumnData::Dictionary { codes, dictionary: d } => {
+            write_array(out, codes, u32::to_le_bytes)?;
+            text(out, d.offsets(), d.bytes())
         }
     }
-    Ok(())
 }
 
 fn reserve<T>(n: u64) -> Result<Vec<T>> {
@@ -208,8 +204,9 @@ fn reserve<T>(n: u64) -> Result<Vec<T>> {
     }
 }
 
-fn read_array<T, const N: usize>(r: &mut dyn Read, n: u64, f: fn([u8; N]) -> T) -> Result<Vec<T>> {
-    let mut out = reserve(n)?;
+/// With room for `more` further values.
+fn read_array<T, const N: usize>(r: &mut dyn Read, n: u64, more: u64, f: fn([u8; N]) -> T) -> Result<Vec<T>> {
+    let mut out = reserve(n.saturating_add(more))?;
     let mut buf = [[0u8; N]; 1024];
     while (out.len() as u64) < n {
         let part = &mut buf[..(n - out.len() as u64).min(1024) as usize];
@@ -219,9 +216,9 @@ fn read_array<T, const N: usize>(r: &mut dyn Read, n: u64, f: fn([u8; N]) -> T) 
     Ok(out)
 }
 
-fn read_text(r: &mut dyn Read, n: u64, bytes: u64) -> Result<(Vec<usize>, String)> {
+fn read_text(r: &mut dyn Read, n: u64, more: u64, bytes: u64) -> Result<(Vec<usize>, String)> {
     // An offset that does not fit usize cannot be valid; MAX is rejected later.
-    let offsets = read_array(r, n + 1, |b| usize::try_from(u64::from_le_bytes(b)).unwrap_or(usize::MAX))?;
+    let offsets = read_array(r, n + 1, more, |b| usize::try_from(u64::from_le_bytes(b)).unwrap_or(usize::MAX))?;
     let mut text = reserve(bytes)?;
     r.take(bytes).read_to_end(&mut text)?;
     match String::from_utf8(text) {
@@ -230,34 +227,35 @@ fn read_text(r: &mut dyn Read, n: u64, bytes: u64) -> Result<(Vec<usize>, String
     }
 }
 
-/// The caller has passed `check_size`. `narrow` says whether numbers get as few bytes as they need, see `Column::narrow`.
-pub(crate) fn read_columns(schema: &Schema, layouts: &[Layout], rows: u64, narrow: bool, r: &mut dyn Read) -> Result<Table> {
+/// Read one column in its plain form, with room for `more` further rows. The caller has passed `check_size`.
+pub(crate) fn read_column(ty: DataType, l: &Layout, rows: u64, more: u64, r: &mut dyn Read) -> Result<Column> {
     let Ok(len) = usize::try_from(rows) else { return corrupt("too many rows") };
     let words = rows.div_ceil(64);
-    let mut columns = Vec::new();
-    for (f, l) in schema.fields.iter().zip(layouts) {
-        let validity = l.validity.then(|| read_array(r, words, u64::from_le_bytes)).transpose()?;
-        let data = match (f.ty, l.entries) {
-            (DataType::Bool, _) => ColumnData::Bool(read_array(r, words, u64::from_le_bytes)?),
-            (DataType::Int64, _) => ColumnData::Int64(read_array(r, rows, i64::from_le_bytes)?.into()),
-            (DataType::Float64, _) => {
-                ColumnData::Float64(read_array(r, rows, |b| f64::from_bits(u64::from_le_bytes(b)))?.into())
-            }
-            (DataType::Utf8, None) => {
-                let (offsets, bytes) = read_text(r, rows, l.text)?;
-                ColumnData::Utf8 { offsets: offsets.into(), bytes: bytes.into() }
-            }
-            (DataType::Utf8, Some(entries)) => {
-                let codes = read_array(r, rows, u32::from_le_bytes)?.into();
-                let (offsets, bytes) = read_text(r, entries, l.text)?;
-                let dictionary = Dictionary::from_parts(offsets, bytes).map_err(damaged)?;
-                ColumnData::Dictionary { codes, dictionary }
-            }
-        };
-        let column = Column::from_parts(data, validity, len).map_err(damaged)?;
-        columns.push(if narrow { column.narrow().unwrap_or(column) } else { column });
-    }
-    Table::new(schema.clone(), columns).map_err(damaged)
+    let validity = l.validity.then(|| read_array(r, words, 0, u64::from_le_bytes)).transpose()?;
+    let data = match (ty, l.entries) {
+        (DataType::Bool, _) => ColumnData::Bool(read_array(r, words, 0, u64::from_le_bytes)?),
+        (DataType::Int64, _) => ColumnData::Int64(read_array(r, rows, more, i64::from_le_bytes)?.into()),
+        (DataType::Float64, _) => {
+            ColumnData::Float64(read_array(r, rows, more, |b| f64::from_bits(u64::from_le_bytes(b)))?.into())
+        }
+        (DataType::Utf8, None) => {
+            let (offsets, bytes) = read_text(r, rows, more, l.text)?;
+            ColumnData::Utf8 { offsets: offsets.into(), bytes: bytes.into() }
+        }
+        (DataType::Utf8, Some(entries)) => {
+            let codes = read_array(r, rows, more, u32::from_le_bytes)?.into();
+            let (offsets, bytes) = read_text(r, entries, 0, l.text)?;
+            let dictionary = Dictionary::from_parts(offsets, bytes).map_err(damaged)?;
+            ColumnData::Dictionary { codes, dictionary }
+        }
+    };
+    Column::from_parts(data, validity, len).map_err(damaged)
+}
+
+/// Read all columns of a log entry. The caller has passed `check_size`.
+pub(crate) fn read_columns(schema: &Schema, layouts: &[Layout], rows: u64, r: &mut dyn Read) -> Result<Table> {
+    let columns = schema.fields.iter().zip(layouts).map(|(f, l)| read_column(f.ty, l, rows, 0, r));
+    Table::new(schema.clone(), columns.collect::<Result<_>>()?).map_err(damaged)
 }
 
 /// Content that breaks a rule of the storage layer.

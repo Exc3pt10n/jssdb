@@ -540,7 +540,7 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
 
 /// Refuse a value that the `Merkmal` must not have.
 fn check(p: &Project, name: &str, v: &Value, reach: &Reach, db: &Database) -> Result<(), Refused> {
-    match allowed::refused(p, name, [v.clone()], db).first() {
+    match allowed::refused(p, name, [v.clone()], db)?.first() {
         None => Ok(()),
         // What was probably meant may be a value that others must not know of.
         Some(v) => Err(Refused::Wrong(allowed::reason(p, name, v, *reach == Reach::All, db))),
@@ -608,7 +608,7 @@ pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>,
     for (i, (of, _)) in plan.traits.iter().enumerate() {
         let known: BTreeSet<Key> = actual.sums.keys().chain(planned.keys()).map(|k| Key(vec![k.0[i].clone()])).collect();
         let values: BTreeSet<Key> = entries.iter().map(|e| Key(vec![e.0[i].clone()])).filter(|v| !known.contains(v)).collect();
-        if let Some(v) = allowed::refused(p, of, values.into_iter().flat_map(|k| k.0), db).first() {
+        if let Some(v) = allowed::refused(p, of, values.into_iter().flat_map(|k| k.0), db)?.first() {
             return Err(Refused::Wrong(allowed::reason(p, of, v, typed, db)));
         }
     }

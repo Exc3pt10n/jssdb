@@ -75,8 +75,8 @@ impl Domain {
 }
 
 /// Those of `values` that the `Merkmal` must not have, each once. A missing value is always allowed.
-pub fn refused(p: &Project, name: &str, values: impl IntoIterator<Item = Value>, db: &Database) -> Vec<Value> {
-    let Some(t) = p.traits.get(name) else { return Vec::new() };
+pub fn refused(p: &Project, name: &str, values: impl IntoIterator<Item = Value>, db: &Database) -> Result<Vec<Value>, String> {
+    let Some(t) = p.traits.get(name) else { return Ok(Vec::new()) };
     let mut open: BTreeSet<Key> = values.into_iter().filter(|v| *v != Value::Null).map(|v| Key(vec![v])).collect();
     match &t.allowed {
         None => open.clear(),
@@ -88,7 +88,8 @@ pub fn refused(p: &Project, name: &str, values: impl IntoIterator<Item = Value>,
             let table = t.master.as_ref().and_then(|(m, _)| db.table(m));
             let column = table.and_then(|t| Some((t.rows(), &t.columns()[t.schema().index_of(name)?])));
             // Without the table nothing is known, which is no reason to refuse.
-            let Some((rows, column)) = column else { return Vec::new() };
+            let Some((rows, column)) = column else { return Ok(Vec::new()) };
+            column.load().map_err(|e| e.message)?;
             for r in 0..rows {
                 if open.is_empty() {
                     break;
@@ -97,7 +98,7 @@ pub fn refused(p: &Project, name: &str, values: impl IntoIterator<Item = Value>,
             }
         }
     }
-    open.into_iter().flat_map(|k| k.0).collect()
+    Ok(open.into_iter().flat_map(|k| k.0).collect())
 }
 
 /// Says to a person why a value is refused. With `typed`, also what they may have meant.
@@ -110,7 +111,8 @@ pub fn reason(p: &Project, name: &str, v: &Value, typed: bool, db: &Database) ->
         Some(Domain::Master) => {
             let master = t.master.as_ref().map_or("", |m| m.0.as_str());
             let column = db.table(master).and_then(|t| Some((t.rows(), &t.columns()[t.schema().index_of(name)?])));
-            let all = column.map_or(Vec::new(), |(rows, c)| (0..rows).map(|r| field.show(&c.get(r))).collect());
+            // `refused` has just read the column. If that fails now, there is no hint.
+            let all = column.filter(|(_, c)| c.load().is_ok()).map_or(Vec::new(), |(rows, c)| (0..rows).map(|r| field.show(&c.get(r))).collect());
             format!("steht nicht in den Stammdaten '{master}'{}", near(all))
         }
         Some(Domain::Months) => "ist kein Monat. Monate stehen als JJJJMM, etwa 202701.".into(),
@@ -137,7 +139,7 @@ pub fn warnings(p: &Project, name: &str, t: &Table, db: &Database) -> Result<Vec
             continue;
         }
         let found = query(&format!("SELECT {0}, COUNT(*) AS anzahl FROM {1} GROUP BY {0}", ident(of), ident(name)), db)?;
-        let wrong = refused(p, of, found.rows.iter().map(|r| r[0].clone()), db);
+        let wrong = refused(p, of, found.rows.iter().map(|r| r[0].clone()), db)?;
         let Some(first) = wrong.first() else { continue };
         let rows: i64 = found.rows.iter().filter(|r| wrong.contains(&r[0])).map(|r| if let Value::Int64(n) = r[1] { n } else { 0 }).sum();
         let more = if wrong.len() > 1 { format!(" So ist es bei {} verschiedenen Werten.", wrong.len()) } else { String::new() };

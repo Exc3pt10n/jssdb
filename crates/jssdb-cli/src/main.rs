@@ -45,7 +45,9 @@ jssdb - JSSDB command line
                                           --postgres: also answer clients of PostgreSQL,
                                           such as psql and drivers, on port N of 127.0.0.1;
                                           [--checkpoint MIB] folds the log into the table files
-                                          when it has this size (default 64; 0: never)
+                                          when it has this size (default 64; 0: never);
+                                          [--cache MIB] keeps so much of the table files in
+                                          memory between queries (default: half of the memory)
   jssdb hardware                          show the detected hardware profile
   jssdb calibrate OUT [--rows N]          measure all backends, for --telemetry
 
@@ -125,6 +127,7 @@ struct Options {
     running: Option<usize>,
     short: Option<u64>,
     memory: Option<usize>,
+    cache: Option<usize>,
 }
 
 fn options(args: &[String]) -> AnyResult<Options> {
@@ -148,6 +151,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
             "--rows" => o.rows = Some(value()?.parse()?),
             "--timeout" => o.timeout = Some(value()?.parse()?),
             "--memory" => o.memory = Some(value()?.parse()?),
+            "--cache" => o.cache = Some(value()?.parse()?),
             "--running" => o.running = Some(value()?.parse()?),
             "--short" => o.short = Some(value()?.parse()?),
             "--check" => o.check = true,
@@ -626,6 +630,11 @@ fn refresher(engine: Arc<Engine>) -> impl Fn(&Database, &str, usize) + Send + Sy
     }
 }
 
+/// Queries that need the rest of such a table still work.
+fn report_damage(e: &jssdb_persist::Error) {
+    eprintln!("warning: {e}; queries that read it fail, see 'jssdb check'");
+}
+
 /// With a store, clients may change its tables.
 fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
     let mut options = jssdb_server::Options::default();
@@ -635,6 +644,8 @@ fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
     options.max_running = o.running.unwrap_or(options.max_running);
     options.short_query = o.short.map_or(options.short_query, Duration::from_millis);
     options.limits = o.limits();
+    let half = || jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
+    options.cache_bytes = o.cache.map_or_else(half, |mib| mib.saturating_mul(1 << 20));
     let listener = TcpListener::bind(("127.0.0.1", o.port))?;
     let postgres = o.postgres.map(|p| TcpListener::bind(("127.0.0.1", p))).transpose()?;
     let mut saver = None;
@@ -657,6 +668,8 @@ fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
     let mut server = match store {
         None => jssdb_server::serve_with(listener, Arc::new(db), options, run)?,
         Some(store) => {
+            // This copy would keep all columns that are ever loaded.
+            drop(db);
             eprintln!("every program and user on this computer can change the tables");
             if let Some(dir) = &o.files {
                 eprintln!("and load, so also read, the files in {}", dir.display());
@@ -795,10 +808,18 @@ fn run(args: Vec<String>) -> AnyResult<()> {
             let mut o = options(rest)?;
             if o.write {
                 // Keeps the directory locked, so nobody else changes it meanwhile.
-                let store = o.store(false)?;
+                let mut store = o.store(false)?;
+                store.verify_in_background(report_damage);
                 serve(&o, store.database().clone(), Some(store))?;
             } else {
-                let db = o.load()?;
+                let db = match &o.data {
+                    None => std::mem::take(&mut o.db),
+                    Some(_) => {
+                        let mut store = o.store(false)?;
+                        store.verify_in_background(report_damage);
+                        store.database().clone()
+                    }
+                };
                 serve(&o, db, None)?;
             }
         }

@@ -15,7 +15,7 @@ use jssdb_jqir::{Node, Plan, ValidatedPlan, build::scan, print, validate};
 use jssdb_optimizer::{
     Advisor, AdvisorConfig, BackendId, BackendKind, CalibrationConfig, CalibrationReport, Candidate,
     Choice, Estimate, Learner, LearnerConfig, ModelStore, Outcome, Recommendation, Record,
-    Statistics, TelemetryLog, calibrate, estimate, unpruned_features, rewrite,
+    Statistics, TableStatistics, TelemetryLog, calibrate, estimate, unpruned_features, rewrite,
 };
 use jssdb_storage::{Database, Table};
 use jssdb_types::{Cancel, Error, Result};
@@ -203,6 +203,7 @@ impl Engine {
         let threads = (self.options.threads / running.max(1)).max(1);
         cancel.check()?;
         let mut explored = false;
+        self.load(plan, db, cancel)?;
         let (better, e, on_gpu) = self.prepare(plan, db);
         let split = Split::new(&better, db);
         // What is fastest with all threads need not be so with a few. So each number of
@@ -285,6 +286,7 @@ impl Engine {
         cancel: &Cancel,
     ) -> Result<Option<(QueryResult, Trace)>> {
         cancel.check()?;
+        self.load(plan, db, cancel)?;
         let (better, e, on_gpu) = self.prepare(plan, db);
         let split = Split::new(&better, db);
         let backend = self.id(kind, &e, self.options.threads);
@@ -305,9 +307,38 @@ impl Engine {
 
     /// What each backend is predicted to cost for a plan, in nanoseconds.
     pub fn predictions(&self, plan: &ValidatedPlan, db: &Database) -> Vec<Candidate> {
+        // Whatever is wrong with the data, running the query will tell.
+        let _ = self.load(plan, db, &Cancel::new());
         let (better, e, on_gpu) = self.prepare(plan, db);
         let split = Split::new(&better, db);
         self.candidates(&self.adaptive(), &e, &on_gpu, split.is_some(), self.options.threads)
+    }
+
+    /// Load what a plan reads, and learn about columns that were not loaded when statistics were collected.
+    fn load(&self, plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> Result<()> {
+        db.load_for(plan.root(), cancel)?;
+        let unknown = |stats: &Statistics| -> Vec<String> {
+            let mut out = Vec::new();
+            plan.root().each_scan(&mut |table, columns| {
+                let known = |t: &TableStatistics| columns.iter().all(|c| t.columns.get(*c).is_none_or(|c| c.known));
+                // Without statistics there is nothing to complete, see `refresh`.
+                if stats.table(table).is_some_and(|t| !known(t)) {
+                    out.push(table.to_string());
+                }
+            });
+            out
+        };
+        if unknown(&self.stats.read().unwrap_or_else(PoisonError::into_inner)).is_empty() {
+            return Ok(());
+        }
+        let mut stats = self.stats.write().unwrap_or_else(PoisonError::into_inner);
+        // Another query may have done it meanwhile.
+        for table in unknown(&stats) {
+            if let Some(t) = db.table(&table) {
+                stats.collect(&table, t);
+            }
+        }
+        Ok(())
     }
 
     /// The rewritten plan, its estimate, and the same for the GPU, which reads every
