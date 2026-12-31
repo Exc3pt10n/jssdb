@@ -3,14 +3,16 @@
 
 use crate::access::{Gate, Reach};
 use crate::allowed;
-use crate::check::{plan_sql, texts, view_sql};
+use crate::check::{Attributes, plan_sql, texts, view_sql};
+use crate::convert::{UNIT, decimals};
 use crate::csv::{self, Format};
 use crate::database::{ident, query};
 use crate::hierarchy::Tree;
 use crate::locks::Locks;
-use crate::model::{Journal, Planning, Project, Type};
+use crate::model::{Convert, Journal, Planning, Project, Type};
 use crate::runs::now;
 use crate::report::{compare, today, show_measure};
+use crate::total::Unit;
 use jssdb_persist::Store;
 use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
@@ -47,6 +49,19 @@ pub struct Cell {
     pub draft: bool,
     /// Whether the user may only look at it, or at a part of the sum.
     pub fixed: bool,
+    pub unit: CellUnit,
+}
+
+/// The unit of a cell in a form.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum CellUnit {
+    /// All have the same, which stands in the title.
+    #[default]
+    Same,
+    /// One of `Mask::units`.
+    One(usize),
+    /// There is no sum of different units.
+    Several,
 }
 
 impl Cell {
@@ -55,7 +70,21 @@ impl Cell {
             (Some(a), Some(b)) => a.checked_add(b).map(Some).ok_or("eine Summe wird zu groß".to_string()),
             (a, b) => Ok(a.or(b)),
         };
-        *self = Cell { actual: sum(self.actual, other.actual)?, plan: sum(self.plan, other.plan)?, draft: false, fixed: self.fixed || other.fixed };
+        let fixed = self.fixed || other.fixed;
+        let says = |c: &Cell| c.unit != CellUnit::Same && (c.unit == CellUnit::Several || c.actual.is_some_and(|v| v != 0) || c.plan.is_some_and(|v| v != 0));
+        let unit = match (says(self), says(&other)) {
+            (true, true) if self.unit != other.unit => {
+                *self = Cell { fixed: true, unit: CellUnit::Several, ..Cell::default() };
+                return Ok(());
+            }
+            (false, true) => other.unit,
+            (true, _) => self.unit,
+            (false, false) => if self.unit == CellUnit::Same { other.unit } else { self.unit },
+        };
+        if unit == CellUnit::Several {
+            return Ok(());
+        }
+        *self = Cell { actual: sum(self.actual, other.actual)?, plan: sum(self.plan, other.plan)?, draft: false, fixed, unit };
         Ok(())
     }
 }
@@ -79,6 +108,8 @@ pub struct Mask {
     pub state: String,
     /// Whether all columns that can be planned are there, so that nobody has to add one.
     pub complete: bool,
+    /// The units of cells, if they are not all the same.
+    pub units: Vec<String>,
 }
 
 /// A line of a form with a hierarchy, with its depth in that.
@@ -181,6 +212,64 @@ pub fn planned_by(p: &Project, name: &str, version: &str, by: &[&str], (within, 
     let from = plan_sql(p, name, plan, &plan.layers(version), &needed, day, reach);
     grouped(by, Journal::DIFFERENCE, &format!("{from} AS sicht WHERE {within}"), &reach.with_lists(p, db)?).map(|r| r.1)
 }
+
+/// The same with the unit of each sum, which `unit` says for every row.
+pub fn planned_with_unit(p: &Project, name: &str, version: &str, (by, unit, convert): (&[&str], &str, Option<&Convert>), (within, more): (&str, &[&str]), (day, reach): (i64, &Reach), db: &Database) -> Result<BTreeMap<Key, (i64, Unit)>, String> {
+    let more: Vec<_> = more.iter().copied().chain((!by.contains(&unit)).then_some(unit)).collect();
+    let split: Vec<_> = by.iter().copied().chain((!by.contains(&unit)).then_some(unit)).collect();
+    let at = split.iter().position(|t| *t == unit).unwrap_or(0);
+    let mut out: BTreeMap<Key, (i64, Unit)> = BTreeMap::new();
+    let plan = planning(p, name, version)?;
+    let mut needed: Vec<_> = by.iter().chain(&more).copied().collect();
+    let from = match convert {
+        None => plan_sql(p, name, plan, &plan.layers(version), &needed, day, reach),
+        Some(c) => {
+            needed.retain(|n| *n != UNIT);
+            needed.extend(c.needs(p));
+            let places = p.measure(&plan.view.0, &plan.measure.0).and_then(|f| decimals(f.ty));
+            c.sql(p, &plan_sql(p, name, plan, &plan.layers(version), &needed, day, reach), &needed, &[(Journal::DIFFERENCE, places)], day)?
+        }
+    };
+    for (Key(mut key), v) in grouped(&split, Journal::DIFFERENCE, &format!("{from} AS sicht WHERE {within}"), &reach.with_lists(p, db)?)?.1 {
+        let of = key[at].clone();
+        key.truncate(by.len());
+        let sum = out.entry(Key(key)).or_insert((0, Unit::Nothing));
+        sum.0 = sum.0.checked_add(v).ok_or("eine Summe wird zu groß")?;
+        // Nothing is left of an entry that was taken back.
+        if v != 0 {
+            sum.1 = std::mem::replace(&mut sum.1, Unit::Nothing).with(Unit::One(of));
+        }
+    }
+    Ok(out)
+}
+
+/// The unit of planned values, if it is not the same for all.
+struct PlanUnits {
+    attributes: Attributes,
+    name: String,
+    field: Field,
+}
+
+impl PlanUnits {
+    fn read(p: &Project, plan: &Planning, db: &Database) -> Result<Option<PlanUnits>, String> {
+        let Some(name) = p.figure(&plan.view.0, &plan.measure.0).and_then(|f| f.unit) else { return Ok(None) };
+        let traits: Vec<_> = plan.traits.iter().map(|(t, _)| t.as_str()).collect();
+        let field = p.traits.get(&name).map_or(Type::TEXT, |t| t.ty).field("einheit", true);
+        Ok(Some(PlanUnits { attributes: Attributes::read(p, &traits, today(), db)?, name, field }))
+    }
+
+    fn of(&self, key: &[Value]) -> String {
+        self.attributes.of(key).get(self.name.as_str()).map_or_else(|| Unit::UNKNOWN.into(), |v| self.field.show(v))
+    }
+
+    /// Whether these are not all the same.
+    fn differ<'a>(&self, mut keys: impl Iterator<Item = &'a Key>) -> bool {
+        let first = keys.next().map(|k| self.of(&k.0));
+        first.is_some_and(|f| keys.any(|k| self.of(&k.0) != f))
+    }
+}
+
+const MIXED: &str = "in dieser Summe stecken verschiedene Einheiten, deshalb lässt sie sich nicht verteilen. Ändere die Werte darunter";
 
 /// What a draft changes.
 fn drafted(name: &str, plan: &Planning, version: &str, db: &Database) -> Result<BTreeMap<Key, i64>, String> {
@@ -295,6 +384,16 @@ pub fn mask_of(p: &Project, name: &str, version: &str, actual: &Actual, (reach, 
     if let Some(open) = &open {
         cells.iter_mut().for_each(|(k, c)| c.fixed = !open.admits(&k.0));
     }
+    let of_plan = PlanUnits::read(p, plan, db)?;
+    let mut units: Vec<String> = Vec::new();
+    let mut unit = |key: &[Value]| of_plan.as_ref().map_or(CellUnit::Same, |u| {
+        let shown = u.of(key);
+        CellUnit::One(units.iter().position(|o| *o == shown).unwrap_or_else(|| {
+            units.push(shown);
+            units.len() - 1
+        }))
+    });
+    cells.iter_mut().for_each(|(k, c)| c.unit = unit(&k.0));
     let mut lines: Vec<(Vec<Value>, Vec<Cell>, Cell)> = Vec::new();
     let mut totals = (vec![Cell::default(); across.len()], Cell::default());
     for (Key(key), cell) in cells {
@@ -321,15 +420,16 @@ pub fn mask_of(p: &Project, name: &str, version: &str, actual: &Actual, (reach, 
         None => None,
     };
     // Nothing is there yet, so it does not count for the sums, but nobody may enter it either.
-    if let Some(open) = &open {
+    if open.is_some() || of_plan.is_some() {
         for (key, cells, _) in &mut lines {
             for (c, v) in cells.iter_mut().zip(&across) {
                 let key: Vec<_> = key.iter().chain(column.is_some().then_some(v)).cloned().collect();
-                c.fixed = !open.admits(&key);
+                c.fixed = open.as_ref().is_some_and(|o| !o.admits(&key));
+                c.unit = unit(&key);
             }
         }
     }
-    Ok(Mask { hierarchy, texts: actual.texts.clone(), rows: fields, column, measure, across, lines, totals, state, complete })
+    Ok(Mask { hierarchy, texts: actual.texts.clone(), rows: fields, column, measure, across, lines, totals, state, complete, units })
 }
 
 /// The lines in the order of a hierarchy, below each value of the `Merkmale` before it.
@@ -478,6 +578,11 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
     cells.retain(|key, _| gate.admits(&key.0) && plan.shows(&key.0) && below_node.as_ref().is_none_or(|(at, holds)| holds(&key.0[*at])));
     let fits = |key: &Key| key.0.iter().zip(&wanted).all(|(v, w)| w.as_ref().is_none_or(|w| w == v));
     let mut below: BTreeMap<Key, (i64, i64)> = cells.iter().filter(|(k, _)| fits(k)).map(|(k, c)| ((*k).clone(), *c)).collect();
+    let units = PlanUnits::read(p, plan, store.database())?;
+    let mixed = |below: &BTreeMap<Key, (i64, i64)>| units.as_ref().is_some_and(|u| u.differ(below.iter().filter(|(_, c)| **c != (0, 0)).map(|(k, _)| k)));
+    if mixed(&below) {
+        return Err(Refused::Wrong(MIXED.into()));
+    }
     let current = below.keys().filter_map(|k| planned.get(k)).try_fold(0i64, |a, b| a.checked_add(*b)).ok_or("eine Summe wird zu groß".to_string())?;
     unchanged(e.seen, measure, current)?;
     // What is locked stays, and the others make up the rest.
@@ -544,6 +649,13 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
     }
     if below.is_empty() {
         return Err(Refused::Wrong("hier gibt es keine Werte, auf die sich die Summe verteilen ließe".into()));
+    }
+    if units.as_ref().is_some_and(|u| u.differ(below.keys())) {
+        // Zeros of another unit get nothing.
+        below.retain(|_, c| *c != (0, 0));
+        if below.is_empty() || mixed(&below) {
+            return Err(Refused::Wrong(MIXED.into()));
+        }
     }
     let total = number(e.new, measure)?.checked_sub(fixed).ok_or("der Wert ist zu groß".to_string())?;
     let (plans, actuals): (Vec<i64>, Vec<i64>) = below.values().copied().unzip();
