@@ -933,7 +933,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         // What has Stammdaten itself is something else that belongs to it.
         let names = names.filter(|a| p.traits.get(&a.name).is_none_or(|t| t.master.is_none()));
         let first = |raw: &dyn Fn(&str) -> bool| names.clone().find(|a| raw(&a.raw));
-        let text = first(&|n| n == "nachname").or(first(&needs_owner)).or(names.clone().max_by_key(|a| a.distinct));
+        let text = first(&|n| n == "nachname").or(first(&needs_owner)).or(names.clone().rev().max_by_key(|a| a.distinct));
         let text = text.map_or(String::new(), |t| format!("text: {}\n", t.name));
         (key[0], format!("stammdaten: {name}\n{text}"))
     });

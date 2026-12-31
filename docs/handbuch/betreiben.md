@@ -62,6 +62,44 @@ Die Seite ist für ein Firmennetz oder VPN gemacht. Stell sie nicht offen ins In
 
 Wie du daraus auf einem Linux-Server einen Dienst machst, der mit dem Rechner startet, steht Schritt für Schritt unter [Running on a server](../running-on-a-server.md). Windows als Server ist nicht erprobt.
 
+## Anmelden mit dem Firmenkonto
+
+Statt Nutzer einzeln anzulegen, kannst du Gruppen eurer Firma die Rollen geben: aus Active Directory, Microsoft Entra ID oder einem anderen Anbieter mit OpenID Connect, etwa Keycloak. Das braucht die Seite [für andere Rechner](#für-andere-rechner), also ein Zertifikat.
+
+Schreib `zugang/anmeldung.yaml` in das Projekt, hier für Keycloak:
+
+```sh
+# zugang/anmeldung.yaml
+art: oidc
+aussteller: https://sso.firma.de/realms/firma
+anwendung: jssdb
+seite: https://jssdb.firma.de
+gruppen:
+  Vertrieb Nord: [vertrieb_nord]
+  Leitung: [alles]
+```
+
+Beim Anbieter trägst du `https://jssdb.firma.de/anmeldung/zurueck` als erlaubte Rücksprungadresse ein. Er muss den Namen und die Gruppen mitschicken. Dann:
+
+```sh
+jssdb app nutzer verkauf notfall --rollen alles
+jssdb app anmeldung verkauf --geheimnis
+jssdb app anmeldung verkauf
+```
+
+1. Der erste Befehl legt einen lokalen Nutzer an. Ohne ihn startet die Seite nicht, und er kommt auch dann hinein, wenn der Anbieter nicht antwortet.
+2. Der zweite fragt nach dem Geheimnis, probiert es aus und merkt es sich.
+3. Der dritte zeigt, ob alles zusammenpasst, und später, wer sich angemeldet hat.
+
+![Anmeldung mit dem Knopf für das Firmenkonto](bilder/anmelden.png)
+
+- **Wer in keiner der Gruppen ist,** wird abgewiesen, mit einem Satz, der den Grund nennt.
+- **Verlässt jemand die Firma oder die Gruppe,** wirkt das nach höchstens 15 Minuten auch in offenen Sitzungen.
+- **Nach dem Wiederherstellen** einer Sicherung gibst du das Geheimnis noch einmal ein.
+- **Meldet der Befehl eine abgebrochene Verbindung** und nennt einen Proxy, dann trage den Namen des Anbieters in die Umgebungsvariable `NO_PROXY` ein.
+
+Für Entra ID gibt es eine [Anleitung mit allen Schritten](../anmeldung-entra.md), für Active Directory steht die Datei [in der Referenz](../platform.md#signing-in-with-the-account-of-the-company). Erprobt sind Keycloak 26 und Samba als Active Directory, mit erfundenen Personen. **Mit Entra ID und einem Active Directory von Microsoft wurde es noch nicht probiert.**
+
 ## Ein Modell ausliefern
 
 Gebaut wird auf einem anderen Rechner als dem, auf dem alle arbeiten. Das Projekt liegt in Git, und ausgeliefert wird der letzte Commit:
@@ -115,6 +153,24 @@ Niemand erfährt auf diesem Rechner von selbst, wenn Daten nicht wie geplant lad
 
 Läuft JSSDB selbst nicht, kann es das niemandem melden. Lass die Adresse deshalb von eurer eigenen Überwachung prüfen. Erprobt ist der Versand mit nachgebauten Gegenstellen, noch nicht mit Teams oder Exchange.
 
+## Viele Daten
+
+Berichte brauchen nicht alle Daten im Arbeitsspeicher. JSSDB liest nur die Spalten, die ein Bericht braucht, und behält sie, solange Platz ist. Laden braucht deutlich mehr. Gemessen am 31. Dezember 2026 unter Linux mit 4 Kernen und erfundenen Messwerten, fünf Spalten, 12 Millionen Zeilen:
+
+| Was | Speicher | Dauer |
+|---|---|---|
+| 6 Dateien mit je 2 Millionen Zeilen, eine je Lauf | 1,4 bis 3 GB | 11 bis 24 Sekunden je Lauf |
+| alles neu berechnen mit `--neu` | 7,2 GB | nicht gemessen |
+| ein Bericht über alle Zeilen, mit nur 500 MB Speicher | 0,45 GB | 0,7 Sekunden |
+| eine einzige Datei mit 12 Millionen Zeilen | | **scheitert** |
+
+Daraus folgt:
+
+- **Teile große Dateien,** etwa nach Monaten. Bis 2 Millionen Zeilen je Datei gingen glatt.
+- **Rechne für `--neu` mit mehr Speicher** als für den täglichen Lauf. Dasselbe gilt, wenn du die Umrechnung einer großen Tabelle änderst, denn auch dann wird alles neu berechnet.
+- **Eine Abfrage darf höchstens 2 GiB belegen.** Braucht sie mehr, bricht sie mit einer Meldung ab, und nichts ist verändert. Bei Berichten hilft dann ein Filter.
+- **Geht dem Rechner der Speicher aus,** beendet das Betriebssystem JSSDB mitten im Lauf. Die Tabellen bleiben dabei, wie sie vorher waren.
+
 ## Sichern und wiederherstellen
 
 ```console
@@ -132,7 +188,7 @@ jssdb app wiederherstellen Sicherungen/JSSDB-Beispiel-2027-01-31-020000 JSSDB-Be
 
 - **Eine Sicherung enthält alles:** Modell, Lieferungen, Tabellen, Planwerte, Nutzer. Sie ist nicht verschlüsselt, also schütze den Ordner.
 - **Leg sie auf eine andere Platte oder einen anderen Rechner,** sonst hilft sie bei einem Defekt nicht.
-- **Nicht enthalten** sind das Zertifikat, die Passwörter von Datenbanken und die Adressen für Nachrichten.
+- **Nicht enthalten** sind das Zertifikat, die Adressen und Passwörter von Datenbanken und Datenströmen, die Adressen für Nachrichten und das Geheimnis für das Firmenkonto. Richte sie nach dem Wiederherstellen neu ein, sonst scheitert der erste Lauf.
 - **Probier das Wiederherstellen einmal aus,** bevor du es brauchst.
 
 ## Eine neue Version einspielen
@@ -168,14 +224,8 @@ Auf der Seite kann niemand das Protokoll ändern. Es ist aber eine Datei im Proj
 |---|---|
 | `the database is open elsewhere` | Die Seite oder ein anderer Befehl benutzt die Datenbank. Lade auf der Seite oder beende sie |
 | `für andere Rechner braucht es ein Zertifikat …` | `--adresse` verlangt Zertifikat, Schlüssel und mindestens einen Nutzer |
+| `dafür reicht der Speicher nicht …` | Eine Datei ist zu groß oder ein Bericht zu breit, siehe [Viele Daten](#viele-daten) |
 | Ein Lauf scheitert | Nichts ist gespeichert. Die Seite **Ladeläufe** nennt Tabelle, Datei und Zeile. Behebe die Ursache und wiederhole den Lauf |
 | Berichte zeigen keine Namen | Der Lauf warnt mit „stehen nicht in den Stammdaten“. Meist schreiben zwei Systeme Nummern verschieden, etwa mit und ohne führende Nullen |
 | Alle Nutzer haben ihr Passwort verloren | `jssdb app nutzer PROJEKT NAME --neues-passwort` auf dem Rechner, auf dem JSSDB läuft |
 | Eine Tabelle ist beschädigt | JSSDB zeigt einen Fehler statt falscher Zahlen. [So gehst du vor](../running-on-a-server.md#when-a-table-is-damaged) |
-
-## Noch nicht beschrieben
-
-Diese Abschnitte folgen, sobald die Funktionen fertig sind:
-
-- **Anmelden mit dem Firmenkonto** (Active Directory, Entra ID). Heute hat JSSDB eigene Nutzer und Passwörter.
-- **Tabellen, die größer sind als der Arbeitsspeicher.** Heute müssen alle Tabellen eines Projekts hineinpassen.

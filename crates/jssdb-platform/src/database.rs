@@ -94,6 +94,13 @@ fn run_shared(plan: &ValidatedPlan, parts: &[Node], db: &Database, cancel: &Canc
     }
 }
 
+fn message(e: &Error) -> String {
+    match e {
+        Error::ResourceLimit(m) => format!("dafür reicht der Speicher nicht, den eine Abfrage belegen darf ({m}). Einem Bericht hilft ein Filter, beim Laden eine Datei in mehreren Teilen"),
+        e => e.to_string(),
+    }
+}
+
 /// Run a query.
 pub fn query(sql: &str, db: &Database) -> Result<QueryResult, String> {
     query_within(sql, db, &Cancel::new())
@@ -109,7 +116,7 @@ pub fn query_within(sql: &str, db: &Database, cancel: &Cancel) -> Result<QueryRe
         None | Some(Err(Error::ResourceLimit(_))) => execute_plan(&plan, db, cancel),
         Some(r) => r,
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| message(&e))?;
     q.strip_hidden(&mut r.schema, &mut r.rows);
     Ok(r)
 }
@@ -336,7 +343,7 @@ pub fn check_insert(table: &str, columns: &[String], sql: &str, db: &Database) -
 /// The rows that `sql` yields, with the columns and types of `table`.
 pub fn rows_for(table: &str, columns: &[String], sql: &str, db: &Database) -> Result<Table, String> {
     let run = |p: &ValidatedPlan, db: &Database| -> jssdb_types::Result<Vec<Vec<Value>>> { Ok(execute_plan(p, db, &Cancel::new())?.rows) };
-    insert(table, columns, sql, db).map_err(|e| e.to_string())?.prepare(db, run).map_err(|e| e.to_string())
+    insert(table, columns, sql, db).map_err(|e| e.to_string())?.prepare(db, run).map_err(|e| message(&e))
 }
 
 #[cfg(test)]
