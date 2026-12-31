@@ -55,6 +55,10 @@ pub struct Options {
     pub query_timeout: Option<Duration>,
     /// Larger results are an error; they are never cut short.
     pub max_result_rows: usize,
+    /// Columns that a query has read from table files stay in memory for the next ones, up to this many bytes
+    /// between two queries. Then those not used for the longest time are given back. What is only in memory or in the
+    /// log does not count, since it cannot be read again.
+    pub cache_bytes: usize,
     pub backend: Backend,
     pub limits: Limits,
 }
@@ -70,6 +74,7 @@ impl Default for Options {
             write_timeout: Duration::from_secs(30),
             query_timeout: Some(Duration::from_secs(300)),
             max_result_rows: 1_000_000,
+            cache_bytes: usize::MAX,
             backend: Backend::Vectorized(VectorOptions::default()),
             limits: Limits::default(),
         }
@@ -433,6 +438,7 @@ fn answer(
 /// Execute a query when it is its turn.
 fn run_plan(shared: &Shared, db: &Database, plan: &ValidatedPlan, cancel: &Cancel, run: &Runner) -> Result<QueryResult, Failure> {
     let r = shared.gate.run(cancel, |running, token| run(plan, db, running, token));
+    shared.tables.trim(shared.options.cache_bytes);
     let r = r.map_err(|e| stopped(shared, e))?;
     let limit = shared.options.max_result_rows;
     if r.rows.len() > limit {

@@ -860,6 +860,18 @@ impl Store {
         move |stop| files.iter().filter_map(|f| f.upgrade()?.verify(stop).err()).collect()
     }
 
+    /// Do what `verifier` offers on a thread that ends with the process, and tell `found` what is damaged. It pauses
+    /// between the pieces, so that queries get most of what the disk can do.
+    pub fn verify_in_background(&mut self, found: impl Fn(&Error) + Send + 'static) {
+        let verify = self.verifier();
+        let pause = || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            false
+        };
+        // Without a thread, damage is found when a query reads it.
+        let _ = std::thread::Builder::new().name("jssdb-verify".into()).spawn(move || verify(&pause).iter().for_each(found));
+    }
+
     /// About how many bytes a checkpoint would write.
     pub fn checkpoint_bytes(&self) -> u64 {
         let tables = self.logged.keys().filter_map(|n| self.db.table(n));

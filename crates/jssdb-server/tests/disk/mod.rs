@@ -115,7 +115,9 @@ pub fn vectorized() -> Runner {
     Box::new(|p, db, _, cancel| execute_with(p, db, Backend::Vectorized(Default::default()), Limits::default(), cancel))
 }
 
+/// Forgets all columns that can be read again after each query, which nobody should notice.
 pub fn start_with(disk: &Disk, options: Options, read: Runner, write: Runner) -> ServerHandle {
+    let options = Options { cache_bytes: 0, ..options };
     serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), writes(disk, write), options, read).unwrap()
 }
 
@@ -128,7 +130,7 @@ pub fn writes(disk: &Disk, run: Runner) -> Writes {
 pub fn start_with_checkpoints(disk: &Disk, read: Runner, failed: mpsc::Sender<String>) -> ServerHandle {
     let checkpoint_failed = Box::new(move |e: &_| failed.send(format!("{e}")).unwrap());
     let writes = Writes { checkpoint_at: Some(1), checkpoint_failed, ..writes(disk, vectorized()) };
-    serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), writes, Options::default(), read).unwrap()
+    serve_writes(TcpListener::bind("127.0.0.1:0").unwrap(), writes, Options { cache_bytes: 0, ..Options::default() }, read).unwrap()
 }
 
 pub fn start(disk: &Disk, options: Options) -> ServerHandle {
