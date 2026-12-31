@@ -4,6 +4,7 @@
 use crate::build::{append_own, store};
 use crate::model::{Planning, Type};
 use crate::planning::base;
+use crate::review;
 use crate::runs::now;
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -23,6 +24,7 @@ fn schema() -> Vec<Field> {
 /// What is locked in one version.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Locks {
+    /// By a lock, or because it waits for approval or has it.
     pub whole: bool,
     /// Values of the last `Merkmal`, as they are shown. `None` is the missing value.
     values: BTreeMap<Option<String>, bool>,
@@ -42,7 +44,14 @@ impl Locks {
         // A draft is locked with its version.
         let version = base(version);
         let mut out = Locks::default();
-        let Some(t) = db.table(LOCKS).filter(|t| t.schema().fields == schema()) else { return out };
+        out.read_own(name, plan, version, db);
+        out.whole |= review::is_closed(&review::history(name, plan, version, db));
+        out
+    }
+
+    fn read_own(&mut self, name: &str, plan: &Planning, version: &str, db: &Database) {
+        let out = self;
+        let Some(t) = db.table(LOCKS).filter(|t| t.schema().fields == schema()) else { return };
         let is = |c: usize, row: usize, s: &str| matches!(t.columns()[c].get(row), Value::Utf8(v) if v == s);
         for row in (0..t.rows()).filter(|r| is(0, *r, name) && is(1, *r, version)) {
             let locked = t.columns()[4].get(row) == Value::Bool(true);
@@ -52,7 +61,6 @@ impl Locks {
                 out.values.insert(shown(&t.columns()[3].get(row)), locked);
             }
         }
-        out
     }
 
     /// Whether this value of the last `Merkmal` is locked by itself.

@@ -123,6 +123,16 @@ svg line.null, .zeiger line { stroke: var(--leise); }
 dl { display: flex; flex-wrap: wrap; gap: 12px 32px; margin: 0; }
 dt { color: var(--leise); font-size: 13px; }
 dd { margin: 0; font-size: 28px; font-weight: 600; line-height: 1.25; }
+/* A mark in the corner, as spreadsheets have it. */
+td.kommentiert { background: linear-gradient(225deg, var(--akzent) 7px, transparent 7.5px); }
+#kommentare { margin-top: 12px; }
+#kommentare p { margin: 4px 0; overflow-wrap: anywhere; }
+#kommentare form { display: flex; gap: 6px; margin-top: 6px; }
+#kommentare input { flex: 0 1 30em; font: inherit; padding: 5px 10px; border: 1px solid var(--linie); border-radius: 6px; background: var(--flaeche); color: inherit; }
+.freigabe { flex-basis: 100%; display: grid; gap: 6px; justify-items: start; }
+.freigabe > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.freigabe p { margin: 3px 0; }
+#aktionen .freigabe input { width: 22em; }
 @media (max-width: 700px) {
   body { display: block; }
   nav { border-right: 0; border-bottom: 1px solid var(--linie); }

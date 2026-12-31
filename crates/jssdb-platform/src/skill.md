@@ -201,6 +201,7 @@ versionen: [plan, forecast]
 hierarchie: sortiment        # freiwillig: Knoten mit Summen, die man verteilen kann
 szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
   optimistisch: plan
+freigabe: vier_augen         # freiwillig: Versionen werden eingereicht und freigegeben, mit ja auch von derselben Person
 ```
 
 **Funktion** (freiwillig): rechnet auf Knopfdruck neue Planwerte aus, etwa Vorjahr plus Prozent.
@@ -235,6 +236,7 @@ planungen: [absatzplanung]   # oder alle
 werte:                       # freiwillig: nur Zeilen mit diesen Werten
   produktgruppe: [Obst]
 laden: nein                  # ja: darf Daten laden
+freigeben: nein              # ja: darf Planungen freigeben, die die Rolle ganz sieht
 sperren: nein                # ja: darf Planungen sperren, die die Rolle ganz sieht
 ```
 

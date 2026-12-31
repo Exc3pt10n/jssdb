@@ -64,6 +64,7 @@ function card(title, button, fields, work) {
       }
     });
   });
+  $("kommentare").replaceChildren();
   $("inhalt").replaceChildren(form);
   form.querySelector("input").focus();
 }
@@ -133,6 +134,7 @@ async function open() {
   $("hinweis").textContent = name ? "" : "Es gibt keine Berichte oder Planungen, die du sehen darfst.";
   $("aktionen").replaceChildren();
   $("inhalt").replaceChildren();
+  $("kommentare").replaceChildren();
   if (!name) return;
   if (kind === "uebersicht") {
     if (!page) throw new Error(`Die Übersicht '${name}' gibt es nicht.`);
@@ -221,6 +223,47 @@ function saver(label, path, values, file) {
     setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
   }));
   return button;
+}
+
+const STEPS = {
+  eingereicht: ["Zur Freigabe einreichen", "eingereicht"],
+  zurueckgezogen: ["Zurückziehen", "zurückgezogen"],
+  freigegeben: ["Freigeben", "freigegeben"],
+  zurueckgegeben: ["Zurückgeben", "zurückgegeben"],
+};
+
+/** Where a version stands on its way to approval, and the steps that this user can take. */
+function approval(at, { moeglich, verlauf }) {
+  const line = ([step, text, user, time]) => `${time}: ${STEPS[step]?.[1] ?? step} von ${user}${text ? `: ${text}` : ""}`;
+  const box = el("div", { className: "freigabe" }, el("strong", { textContent: verlauf.length ? `Stand: ${line(verlauf.at(-1))}` : "Noch nicht zur Freigabe eingereicht" }));
+  if (moeglich.length) {
+    const note = el("input", { placeholder: "Bemerkung", ariaLabel: "Bemerkung zur Freigabe", maxLength: 1000 });
+    const buttons = moeglich.map((schritt) => {
+      const button = el("button", { type: "button", textContent: STEPS[schritt][0] });
+      button.addEventListener("click", () => change(at, "/api/freigabe", { schritt, bemerkung: note.value }));
+      return button;
+    });
+    box.append(el("div", {}, note, ...buttons));
+  }
+  if (verlauf.length > 1) box.append(el("details", {}, el("summary", { textContent: "Verlauf" }), ...verlauf.map((v) => el("p", { textContent: line(v) }))));
+  return box;
+}
+
+/** What was said about a value, with a field to add something. It stays while the user goes there from the value. */
+function showComments(at, key, about) {
+  const box = $("kommentare");
+  const same = box.of && JSON.stringify(box.of) === JSON.stringify(key);
+  const typed = same && !box.sent ? box.querySelector("input")?.value ?? "" : "";
+  Object.assign(box, { of: key, sent: false });
+  const field = el("input", { required: true, placeholder: "Kommentar", ariaLabel: "Neuer Kommentar", maxLength: 1000, value: typed });
+  const form = el("form", {}, field, el("button", { textContent: "Kommentieren" }));
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    box.sent = true;
+    change(at, "/api/kommentar", [...key.map(([, value]) => (value === null ? ["leer", ""] : ["merkmal", value])), ["text", field.value]]);
+  });
+  box.replaceChildren(el("strong", { textContent: `Kommentare zu ${key.map((k) => k[0]).join(", ")}` }),
+    ...about.map(([, text, user, time]) => el("p", {}, `${text} `, el("span", { className: "leise", textContent: `${user}, ${time}` }))), form);
 }
 
 /** Fields to lay out and filter a report, and buttons to take it along. */
@@ -423,7 +466,12 @@ function showMask(at, m) {
     undo.addEventListener("click", () => change(at, "/api/rueckgaengig", {}));
     actions.push(undo);
   }
-  if (m.sperren) {
+  const state = m.freigabe?.verlauf.at(-1);
+  const closed = ["eingereicht", "freigegeben"].includes(state?.[0]);
+  if (m.freigabe && !at.draft) actions.push(approval(at, m.freigabe));
+  if (closed) {
+    // Only another step opens it again.
+  } else if (m.sperren) {
     const lock = el("button", { type: "button", textContent: m.gesperrt ? "Version entsperren" : "Version sperren" });
     lock.addEventListener("click", () => change(at, "/api/sperren", { sperren: m.gesperrt ? "nein" : "ja" }));
     actions.push(lock);
@@ -452,12 +500,15 @@ function showMask(at, m) {
     input.dataset.at = `${row}/${column}`;
     input.dataset.key = JSON.stringify(key.map((k) => k[1]));
     input.disabled = m.gesperrt || m.spalten_gesperrt[column] === true;
+    const id = input.dataset.key;
+    const about = m.kommentare.filter(([of]) => JSON.stringify(of) === id);
+    if (!isSum(key)) input.addEventListener("focus", () => showComments(at, key, about));
     input.seen = plan;
     input.sent = plan;
     // A field that was filled again after an answer sends no "change", so leaving it counts too.
     for (const event of ["change", "blur"]) input.addEventListener(event, () => save(at, key, input));
     const className = isSum(key) ? "plan summe" : drafted ? "plan entwurf" : "plan";
-    return el("td", { className }, input, el("span", { className: "ist", textContent: actual }));
+    return el("td", { className: about.length ? `${className} kommentiert` : className }, input, el("span", { className: "ist", textContent: actual }));
   };
   const top = el("tr", {}, ...m.zeilen.map((z) => head(z, { className: "links" })));
   m.werte.forEach(([shown, value], column) => {
@@ -487,6 +538,12 @@ function showMask(at, m) {
   const every = m.zeilen.map(() => ALL);
   m.summen.forEach((cell, column) => bottom.append(field(cell, m.spalte ? [...every, m.werte[column]] : every, m.daten.length, column)));
   if (m.spalte) bottom.append(field(m.gesamt, [...every, ALL], m.daten.length, m.summen.length));
+
+  const commented = $("kommentare").of;
+  if ($("kommentare").firstChild && commented) {
+    const id = JSON.stringify(commented.map((k) => k[1]));
+    showComments(at, commented, m.kommentare.filter(([of]) => JSON.stringify(of) === id));
+  }
 
   // The table is new, but the user is still in the same place of it, perhaps while typing.
   const old = document.activeElement?.dataset?.key ? document.activeElement : null;

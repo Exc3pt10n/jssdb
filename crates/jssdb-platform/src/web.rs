@@ -11,6 +11,7 @@ use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::compute;
 use crate::runs::{Run, last, next_due, now, show_time, user};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, today};
+use crate::review::{Reviewer, Said, Step, comment, comments_in, history, refusal, take};
 use crate::ship;
 use crate::tls::Tls;
 use crate::workbook;
@@ -212,8 +213,18 @@ impl Web {
         let plan = &p.plannings[name];
         let locks = Locks::read(name, plan, version, &db);
         let columns = list(m.across.iter().map(|v| (m.column.is_some() && locks.value(v)).to_string()));
+        let said = |s: &Said, what: String| list([what, text(&s.text), text(&s.user), text(&show_time(s.time))]);
+        let comments = list(comments_in(name, base(version), &m, &db).iter().map(|c| said(c, c.what.clone())));
+        let approval = if plan.approval.is_some() {
+            let history = history(name, plan, base(version), &db);
+            let who = reviewer(&p, name, person, &reach);
+            let may = Step::ALL.iter().filter(|(_, s)| refusal(plan, &history, *s, &who).is_none()).map(|(n, _)| text(n));
+            format!("{{\"moeglich\":{},\"verlauf\":{}}}", list(may), list(history.iter().map(|s| said(s, text(&s.what)))))
+        } else {
+            "null".into()
+        };
         Ok(format!(
-            "{{\"gesperrt\":{},\"spalten_gesperrt\":{columns},\"sperren\":{},\"rueckgaengig\":{undo},{}",
+            "{{\"kommentare\":{comments},\"freigabe\":{approval},\"gesperrt\":{},\"spalten_gesperrt\":{columns},\"sperren\":{},\"rueckgaengig\":{undo},{}",
             locks.whole, Rights::of(&p, &person.roles).lock(&p, name), &mask_json(&p, &plan.view.0, &m)[1..]
         ))
     }
@@ -595,6 +606,40 @@ impl Web {
                 drop(app);
                 (JSON, self.changed(if locked { "Gesperrt." } else { "Entsperrt." }, name, version, person)?)
             }
+            ("POST", "/api/kommentar") => {
+                let (name, version) = (value("name")?, &*version()?);
+                let mut app = self.app();
+                let reach = planning_reach(&app.project, name, person)?;
+                let actual = app.actual(name).map_err(wrong)?;
+                let App { project, store, .. } = &mut *app;
+                let m = mask(project, name, version, &actual, &reach, store.database()).map_err(wrong)?;
+                let key = r.values.iter().filter_map(|(n, v)| match n.as_str() {
+                    "merkmal" => Some(Some(v.as_str())),
+                    "leer" => Some(None),
+                    _ => None,
+                });
+                comment(name, base(version), &key.collect::<Vec<_>>(), value("text")?, &m, &person.name, store).map_err(wrong)?;
+                drop(app);
+                (JSON, self.changed("Kommentar gespeichert.", name, version, person)?)
+            }
+            ("POST", "/api/freigabe") => {
+                let (name, version) = (value("name")?, &*version()?);
+                let step = Step::parse(value("schritt")?).ok_or(wrong("diesen Schritt gibt es nicht".into()))?;
+                let mut app = self.app();
+                let reach = planning_reach(&app.project, name, person)?;
+                let App { project, store, .. } = &mut *app;
+                let plan = planning(project, name, version).map_err(wrong)?;
+                let who = reviewer(project, name, person, &reach);
+                take(name, plan, base(version), step, value("bemerkung")?, &who, store).map_err(wrong)?;
+                drop(app);
+                let message = match step {
+                    Step::Submit => "Eingereicht. Bis zur Entscheidung kann niemand die Version ändern.",
+                    Step::Withdraw => "Zurückgezogen. Die Version ist wieder offen.",
+                    Step::Approve => "Freigegeben.",
+                    Step::Return => "Zurückgegeben. Die Version ist wieder offen.",
+                };
+                (JSON, self.changed(message, name, version, person)?)
+            }
             ("POST", "/api/uebernehmen") => {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
@@ -728,6 +773,10 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
         }
     }
     Ok(out)
+}
+
+fn reviewer<'a>(p: &Project, name: &str, person: &'a Person, reach: &Reach) -> Reviewer<'a> {
+    Reviewer { name: &person.name, all: *reach == Reach::All, approves: Rights::of(p, &person.roles).approve(p, name) }
 }
 
 fn planning_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Failure> {

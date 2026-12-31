@@ -1,7 +1,7 @@
 //! Whole projects, from a file nobody described to reports.
 
 use jssdb_persist::Store;
-use jssdb_platform::{Assistant, Locks, load, lock, save};
+use jssdb_platform::{Assistant, Locks, Reviewer, Step, comment, comments_in, load, lock, save, take};
 use jssdb_platform::{Call, Choice, Limit, Place, Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask, run_function};
 use std::fs;
 use std::io::{Read, Write};
@@ -1282,7 +1282,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     // Without a session there is nothing but the page itself.
     assert_eq!(ask("GET", "/", "", "").0, "200");
     let all = [("GET", "/api/app"), ("GET", "/api/bericht?name=summe"), ("GET", "/api/gesamt?name=summe"), ("GET", "/api/planung?name=plan&version=plan"), ("POST", "/api/planung"),
-        ("GET", "/api/vorlage?name=plan&version=plan"), ("POST", "/api/einlesen?name=plan&version=plan"), ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/anderes")];
+        ("GET", "/api/vorlage?name=plan&version=plan"), ("POST", "/api/einlesen?name=plan&version=plan"), ("POST", "/api/kommentar"), ("POST", "/api/freigabe"), ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/anderes")];
     let nobody = format!("jssdb_{}=", addr.port());
     for (method, path) in all {
         for cookie in ["", &nobody, &format!("{nobody}{}", "0".repeat(64))] {
@@ -2179,4 +2179,81 @@ fn a_planning_form_goes_to_excel_and_back() {
     }
     assert!(read(b"no workbook", &Reach::All, &mut store).is_err());
     assert_eq!(shown(&store), before);
+}
+
+#[test]
+fn a_submitted_version_is_closed_until_somebody_decides() {
+    let f = with_roles();
+    f.change("p/planungen/plan.yaml", "versionen", "freigabe: vier_augen\nversionen");
+    f.write("p/rollen/chef.yaml", "rolle: chef\nplanungen: [plan]\nfreigeben: ja\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let plan = &p.plannings["plan"];
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    // Whoever sees only some values can neither submit nor approve.
+    let may = |role: &str| Rights::of(&p, &[role.into()]).approve(&p, "plan");
+    assert!(may("alles") && may("chef") && !may("obst") && !may("nord"));
+    let who = |name, all, approves| Reviewer { name, all, approves };
+    let (anna, chef, part) = (who("anna", true, false), who("chef", true, true), who("teil", false, false));
+    let write = |store: &mut Store, version: &str| {
+        let key = vec![Some("A".into()), Some("1".into())];
+        enter(&p, &Entry { planning: "plan", version, key, seen: "", new: "0", user: "anna" }, &Reach::All, store).map(drop)
+    };
+    let mut go = |step, said: &str, who: &Reviewer| {
+        take("plan", plan, "plan", step, said, who, &mut store)?;
+        // Closed for everything that writes, drafts too.
+        Ok::<_, String>((write(&mut store, "plan").is_err(), write(&mut store, "plan/anna").is_err()))
+    };
+    let mut refused = |step, said: &str, who: &Reviewer, why: &str| {
+        let e = go(step, said, who).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(Step::Approve, "", &chef, "nicht eingereicht");
+    refused(Step::Submit, "", &part, "alle Werte");
+    assert_eq!(go(Step::Submit, " fertig ", &anna), Ok((true, true)));
+    let mut refused = |step, said: &str, who: &Reviewer, why: &str| {
+        let e = go(step, said, who).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(Step::Submit, "", &anna, "schon eingereicht");
+    refused(Step::Approve, "", &anna, "keine Rechte");
+    refused(Step::Approve, "", &who("anna", true, true), "jemand anderes");
+    refused(Step::Withdraw, "", &chef, "nur, wer eingereicht hat");
+    refused(Step::Return, " ", &chef, "schreib dazu");
+    assert_eq!(go(Step::Return, "Bitte noch einmal", &chef), Ok((false, false)));
+    assert_eq!(go(Step::Submit, "", &anna), Ok((true, true)));
+    assert_eq!(go(Step::Withdraw, "", &anna), Ok((false, false)));
+    assert_eq!(go(Step::Submit, "", &anna), Ok((true, true)));
+    assert_eq!(go(Step::Approve, "", &chef), Ok((true, true)));
+    // Only whoever approves can open it again.
+    assert!(go(Step::Withdraw, "", &anna).is_err());
+    assert_eq!(go(Step::Return, "Neue Preise", &chef), Ok((false, false)));
+    drop(store);
+    let rows = f.query("SELECT schritt, bemerkung, nutzer FROM plattform_freigaben ORDER BY zeit LIMIT 2");
+    assert_eq!(rows, ["eingereicht|fertig|anna", "zurueckgegeben|Bitte noch einmal|chef"]);
+    f.change("p/planungen/plan.yaml", "vier_augen", "drei_augen");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("Erlaubt sind: ja, vier_augen, nein"));
+}
+
+#[test]
+fn comments_are_seen_by_those_who_see_the_value() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "plan", store.database()).unwrap();
+    let fruit = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    let form = |reach: &Reach, store: &Store| mask(&p, "plan", "plan", &ist, reach, store.database()).unwrap();
+    let (all, some) = (form(&Reach::All, &store), form(&fruit, &store));
+    comment("plan", "plan", &[Some("A"), Some("1")], " \"Neu\" & <b> ", &all, "anna", &mut store).unwrap();
+    comment("plan", "plan", &[Some("B"), Some("1")], "geheim", &all, "anna", &mut store).unwrap();
+    for (key, said, why) in [(vec![Some("B"), Some("1")], "x", "nur einzelne Werte"), (vec![Some("A")], "x", "nur einzelne Werte"), (vec![Some("A"), Some("1")], " ", "leer")] {
+        let e = comment("plan", "plan", &key, said, &some, "otto", &mut store).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+    assert!(comment("plan", "plan", &[Some("A"), Some("1")], &"ä".repeat(1001), &all, "anna", &mut store).is_err());
+    let seen = |m, store: &Store| comments_in("plan", "plan", m, store.database()).into_iter().map(|c| c.what + &c.text).collect::<Vec<_>>();
+    assert_eq!(seen(&all, &store), [r#"["A","1"]"Neu" & <b>"#, r#"["B","1"]geheim"#]);
+    assert_eq!(seen(&some, &store), [r#"["A","1"]"Neu" & <b>"#]);
+    assert!(comments_in("plan", "forecast", &all, store.database()).is_empty());
 }
