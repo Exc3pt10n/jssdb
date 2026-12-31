@@ -2,7 +2,9 @@
 //! percentage of sums is something else than a sum of percentages.
 
 use crate::model::{Computed, How, Type};
-use jssdb_types::{Field, Value};
+use crate::structure::{Filled, Look};
+use crate::total::Units;
+use jssdb_types::{Field, Meaning, Value};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -112,7 +114,7 @@ impl Expr {
 
     /// `None` where there is nothing: a missing value adds nothing, but nothing can be multiplied
     /// or divided with it, nor divided by 0.
-    fn value(&self, of: &impl Fn(&str) -> Option<f64>) -> Option<f64> {
+    pub fn value(&self, of: &impl Fn(&str) -> Option<f64>) -> Option<f64> {
         match self {
             Expr::Number(n) => Some(*n),
             Expr::Name(n) => of(n),
@@ -138,7 +140,7 @@ pub fn column(name: &str) -> String {
 pub fn names(c: &Computed) -> Vec<&str> {
     match &c.how {
         How::Formula(e) => e.names(),
-        How::Running(n) => vec![n],
+        How::Running(n) | How::Share { of: n, .. } => vec![n],
     }
 }
 
@@ -153,6 +155,22 @@ pub struct Layout<'a> {
     /// Keys and cells; every line has `fields.len()` cells for each value across.
     pub lines: &'a mut [(Vec<Value>, Vec<Value>)],
     pub fields: &'a mut Vec<Field>,
+    /// The structure in the rows, and for each line and value across how it shows its number.
+    pub filled: Option<&'a Filled<'a>>,
+    pub looks: &'a [Vec<Option<Look>>],
+    pub units: &'a Units,
+    /// Columns that are computed by formulas, not from the rows.
+    pub formulas: Vec<String>,
+}
+
+/// A number with its decimal places.
+pub fn number(v: &Value, meaning: Meaning) -> Option<f64> {
+    match (v, meaning) {
+        (Value::Int64(v), Meaning::Decimal(s)) => Some(*v as f64 / 10f64.powi(s.into())),
+        (Value::Int64(v), _) => Some(*v as f64),
+        (Value::Float64(v), _) => Some(*v),
+        _ => None,
+    }
 }
 
 impl Layout<'_> {
@@ -167,23 +185,27 @@ impl Layout<'_> {
             How::Formula(e) => {
                 let places: Vec<_> = e.names().into_iter().map(|n| Ok((n, at(n)?))).collect::<Result<_, String>>()?;
                 let ty = Type::decimal(c.places);
-                let one = |cells: &[Value]| {
+                let one = |cells: &[Value], own: Option<u8>| {
                     let of = |name: &str| {
                         let i = places.iter().find(|p| p.0 == name)?.1;
-                        match (&cells[i], self.fields[i].meaning) {
-                            (Value::Int64(v), jssdb_types::Meaning::Decimal(s)) => Some(*v as f64 / 10f64.powi(s.into())),
-                            (Value::Int64(v), _) => Some(*v as f64),
-                            (Value::Float64(v), _) => Some(*v),
-                            _ => None,
-                        }
+                        // What a formula computed has its own decimal places in every line.
+                        let own = own.filter(|_| !self.formulas.contains(&self.fields[i].name));
+                        number(&cells[i], own.map_or(self.fields[i].meaning, Meaning::Decimal))
                     };
                     let Some(v) = e.value(&of) else { return Ok(Value::Null) };
                     let field = Field::new("", jssdb_types::DataType::Float64, true);
                     let v = crate::functions::rounded(&Value::Float64(v), &field, &ty.field("", true));
                     v.map(Value::Int64).ok_or_else(|| format!("ein Wert von '{}' ist zu groß", c.name))
                 };
-                let new = self.lines.iter().map(|l| l.1.chunks(count).map(one).collect()).collect::<Result<_, String>>()?;
+                let new = self.lines.iter().enumerate().map(|(n, l)| l.1.chunks(count).enumerate().map(|(a, c)| one(c, self.looks.get(n).and_then(|l| l[a].as_ref()?.places))).collect()).collect::<Result<_, String>>()?;
+                self.formulas.push(c.name.clone());
                 (ty.field(&c.name, true), new)
+            }
+            How::Share { of, line } => {
+                let filled = self.filled.ok_or_else(|| format!("'{}' braucht eine Struktur in den Zeilen", c.name))?;
+                let new = filled.share(at(of)?, line, c.places, self.lines, self.fields, self.units, self.looks)?;
+                self.formulas.push(c.name.clone());
+                (Type::decimal(c.places).field(&c.name, true), new)
             }
             How::Running(name) => {
                 let i = at(name)?;

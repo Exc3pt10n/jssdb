@@ -42,7 +42,7 @@ Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app st
 ## Dateien
 
 Jede Datei heißt wie das, was sie beschreibt. Namen bestehen aus Kleinbuchstaben ohne Umlaute, Ziffern und `_`.
-Typen: `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt`, `ja_nein`. Für Geld `dezimal`, nie `gleitkomma`. Nummern wie `0010` sind `text`.
+Typen: `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt`, `ja_nein`. Für Geld `dezimal`, nie `gleitkomma`. Nummern wie `0010` sind `text`. `nachkommastellen: 1` neben `typ` rundet nur die Anzeige.
 
 **Merkmal:** wonach man Werte unterscheidet, einmal für alle Tabellen.
 
@@ -231,6 +231,8 @@ baum:
 
 Statt `baum` geht `tabelle: NAME`, ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`.
 Im Bericht steht die Hierarchie statt des Merkmals in den Zeilen: `zeilen: [sortiment]`. In einer Rolle erlaubt `werte: {sortiment: [Obst]}` alles unter dem Knoten. Was fehlt, steht unter `(nicht zugeordnet)`.
+
+**Struktur** (freiwillig): Zeilen oder Spalten in eigener Reihenfolge, mit Zwischensummen und Formeln, etwa eine Gewinn- und Verlustrechnung. Lies dann zuerst `strukturen.md` in diesem Ordner.
 
 **Bericht:** Felder der Stammdaten stehen zur Verfügung, als stünden sie in der Sicht.
 

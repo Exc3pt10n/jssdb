@@ -4,6 +4,7 @@ use crate::model::{Computed, Course, Limit, Project, Report};
 use crate::report::{Pivot, show, today};
 use jssdb_types::time::format_date;
 use jssdb_types::{Field, Meaning, Value};
+use crate::steps::ASIDE;
 use rust_xlsxwriter::{Format, Workbook, XlsxError};
 
 /// What people read for a `Merkmal` or a hierarchy.
@@ -11,7 +12,7 @@ pub fn trait_label<'a>(p: &'a Project, name: &'a str) -> &'a str {
     if name == Course::DAY && !p.traits.contains_key(name) {
         return "Stichtag";
     }
-    p.traits.get(name).map(|t| &t.label).or(p.hierarchies.get(name).map(|h| &h.label)).map_or(name, String::as_str)
+    p.traits.get(name).map(|t| &t.label).or(p.hierarchies.get(name).map(|h| &h.label)).or(p.structures.get(name).map(|s| &s.label)).map_or(name, String::as_str)
 }
 
 /// The heading of a `Kennzahl` of a view with its unit. Behind the name may stand which plan it is.
@@ -44,7 +45,8 @@ pub fn filters_text(p: &Project, r: &Report) -> Vec<String> {
     }));
     let converted = r.convert.as_ref().map(|c| {
         let at = c.at.as_ref().map_or(String::new(), |a| format!(", Kurs nach {}", trait_label(p, &a.0)));
-        format!("umgerechnet in {}{at}", c.to[0].0)
+        let plan = c.plan.as_ref().map_or(String::new(), |n| format!(", Plan mit den Kursen '{}'", n.0));
+        format!("umgerechnet in {}{at}{plan}", c.to[0].0)
     });
     let day = (r.any_day || r.day.is_some()).then(|| format!("Stichtag: {}", format_date(r.day.unwrap_or_else(today))));
     day.into_iter().chain(r.filters.iter().map(one)).chain(cut).chain(converted).collect()
@@ -52,6 +54,26 @@ pub fn filters_text(p: &Project, r: &Report) -> Vec<String> {
 
 fn headings(p: &Project, of: &Report, r: &Pivot) -> Vec<String> {
     r.headings(|f| if r.rows.contains(f) { trait_label(p, &f.name).into() } else { measure_label(p, &of.view.0, &of.computed, &f.name) })
+}
+
+/// Rows that were set aside. Everything is text, since that is why most of them are there.
+pub fn aside_xlsx(rows: &[[String; 5]]) -> Result<Vec<u8>, String> {
+    let save = || -> Result<Vec<u8>, XlsxError> {
+        let mut book = Workbook::new();
+        let (sheet, bold) = (book.add_worksheet(), Format::new().set_bold());
+        for (c, h) in (0..).zip(ASIDE) {
+            sheet.write_string_with_format(0, c, h, &bold)?;
+        }
+        for (r, row) in (1..).zip(rows) {
+            for (c, v) in (0..).zip(row) {
+                // A cell holds no more than this.
+                sheet.write_string(r, c, v.chars().take(32_000).collect::<String>())?;
+            }
+        }
+        sheet.autofit();
+        book.save_to_buffer()
+    };
+    save().map_err(|e| e.to_string())
 }
 
 /// With semicolons and commas in numbers, as German spreadsheets expect it.
@@ -65,7 +87,7 @@ pub fn csv(p: &Project, of: &Report, r: &Pivot) -> String {
     };
     line(headings(p, of, r));
     for (n, (keys, cells)) in r.lines.iter().enumerate() {
-        let number = |(i, (f, v)): (usize, (&Field, &Value))| if let Err(instead) = r.unit(n, i) { instead.into() } else if *v == Value::Null { String::new() } else { f.show(v).replace('.', ",") };
+        let number = |(i, (f, v)): (usize, (&Field, &Value))| if let Err(instead) = r.unit(n, i) { instead.into() } else if *v == Value::Null { String::new() } else { r.field(n, i).unwrap_or(f.clone()).show(v).replace('.', ",") };
         line(r.head(keys).into_iter().chain(r.measures.iter().cycle().zip(cells).enumerate().map(number)).collect());
     }
     out
@@ -109,13 +131,15 @@ fn write(p: &Project, of: &Report, r: &Pivot) -> Result<Vec<u8>, XlsxError> {
                     continue;
                 }
             };
-            let (number, format) = match (v, f.meaning) {
+            let digits = |places: usize| if places == 0 { "#,##0".into() } else { format!("#,##0.{}", "0".repeat(places)) };
+            let seen = r.decimals(n, i);
+            // The cell keeps the exact value, only its format rounds.
+            let (number, format) = match (v, r.field(n, i).map_or(f.meaning, |f| f.meaning)) {
                 (Value::Int64(v), Meaning::Decimal(places)) => {
-                    let format = if places == 0 { "#,##0".into() } else { format!("#,##0.{}", "0".repeat(places.into())) };
-                    (*v as f64 / 10f64.powi(places.into()), format)
+                    (*v as f64 / 10f64.powi(places.into()), digits(seen.map_or(places.into(), |n| n.min(places.into()))))
                 }
                 (Value::Int64(v), _) => (*v as f64, "#,##0".into()),
-                (Value::Float64(v), _) if v.is_finite() => (*v, "General".into()),
+                (Value::Float64(v), _) if v.is_finite() => (*v, seen.map_or("General".into(), digits)),
                 (Value::Null, _) => continue,
                 _ => {
                     sheet.write_string(row, column, show(f, v))?;

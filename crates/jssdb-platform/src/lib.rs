@@ -39,6 +39,7 @@ mod sap;
 mod ship;
 mod source;
 mod steps;
+mod structure;
 mod suggest;
 mod tls;
 mod total;

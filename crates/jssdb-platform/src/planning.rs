@@ -12,6 +12,7 @@ use crate::locks::Locks;
 use crate::model::{Convert, Journal, Planning, Project, Type};
 use crate::runs::now;
 use crate::report::{compare, today, show_measure};
+use crate::structure::{Form, Look, conditions};
 use crate::total::Unit;
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -65,6 +66,14 @@ pub enum CellUnit {
 }
 
 impl Cell {
+    /// Show it with the opposite sign.
+    pub fn turn(&mut self) -> Result<(), String> {
+        for v in [&mut self.actual, &mut self.plan].into_iter().flatten() {
+            *v = v.checked_neg().ok_or("ein Wert ist zu groß")?;
+        }
+        Ok(())
+    }
+
     fn add(&mut self, other: Cell) -> Result<(), String> {
         let sum = |a: Option<i64>, b: Option<i64>| match (a, b) {
             (Some(a), Some(b)) => a.checked_add(b).map(Some).ok_or("eine Summe wird zu groß".to_string()),
@@ -99,10 +108,12 @@ pub struct Mask {
     pub texts: Vec<HashMap<String, String>>,
     pub across: Vec<Value>,
     /// The `Merkmale` of a row, a cell for each value of `across`, and their sum.
-    pub lines: Vec<(Vec<Value>, Vec<Cell>, Cell)>,
+    pub lines: Vec<FormLine>,
     /// Sums below the columns, and of everything.
     pub totals: (Vec<Cell>, Cell),
-    /// With a hierarchy: which of `rows` it is, and the order of the lines with its nodes.
+    /// Whether these are the lines of a structure, which has no sum over everything.
+    pub structured: bool,
+    /// With a hierarchy or a structure: which of `rows` it is, and the order of the lines with its nodes.
     pub hierarchy: Option<(usize, Vec<Place>)>,
     /// Tells whether anything planned has changed since.
     pub state: String,
@@ -112,6 +123,9 @@ pub struct Mask {
     pub units: Vec<String>,
 }
 
+/// The `Merkmale`, a cell for each value across, and their sum.
+pub type FormLine = (Vec<Value>, Vec<Cell>, Cell);
+
 /// A line of a form with a hierarchy, with its depth in that.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Place {
@@ -120,7 +134,8 @@ pub enum Place {
     Node(NodeLine),
 }
 
-/// The sums of a node over everything that comes after the hierarchy in the rows.
+/// The sums of a node over everything that comes after the hierarchy in the rows, or a line of a
+/// structure.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeLine {
     /// The `Merkmale` before the hierarchy.
@@ -130,6 +145,17 @@ pub struct NodeLine {
     pub level: usize,
     pub cells: Vec<Cell>,
     pub total: Cell,
+    /// How a computed line shows its numbers.
+    pub look: Option<Look>,
+    /// Whether it is made of other lines, so that nobody can enter it.
+    pub computed: bool,
+}
+
+impl NodeLine {
+    pub fn add(&mut self, line: &FormLine) -> Result<(), String> {
+        self.cells.iter_mut().zip(&line.1).try_for_each(|(sum, c)| sum.add(*c))?;
+        self.total.add(line.2)
+    }
 }
 
 /// Why an entry was not made.
@@ -271,6 +297,8 @@ impl PlanUnits {
 
 const MIXED: &str = "in dieser Summe stecken verschiedene Einheiten, deshalb lässt sie sich nicht verteilen. Ändere die Werte darunter";
 
+const BESIDE: &str = "diese Werte gehören nicht zu der Planung, sie ist auf andere begrenzt";
+
 /// What a draft changes.
 fn drafted(name: &str, plan: &Planning, version: &str, db: &Database) -> Result<BTreeMap<Key, i64>, String> {
     if version == base(version) {
@@ -303,14 +331,16 @@ pub struct Actual {
 pub fn actual(p: &Project, name: &str, db: &Database) -> Result<Actual, String> {
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
     let (day, needed) = (today(), plan.traits.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>());
-    let from = format!("{} AS sicht", view_sql(p, &plan.view.0, &needed, day, &Reach::All));
+    let read: Vec<_> = needed.iter().copied().chain(plan.filters.iter().map(|f| f.0.as_str())).collect();
+    let limits = conditions(p, &plan.filters)?.into_iter().map(|c| format!(" AND {c}")).collect::<String>();
+    let from = format!("{} AS sicht WHERE 1 = 1{limits}", view_sql(p, &plan.view.0, &read, day, &Reach::All));
     let texts = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
     Ok(Actual { sums: sums(plan, &plan.measure.0, &from, db)?.1, texts, day })
 }
 
-pub fn gate<'a>(p: &Project, plan: &Planning, reach: &'a Reach, db: &Database) -> Result<Gate<'a>, String> {
+pub fn gate<'a>(p: &Project, plan: &'a Planning, reach: &'a Reach, db: &Database) -> Result<Gate<'a>, String> {
     let traits: Vec<_> = plan.traits.iter().map(|(t, _)| t.as_str()).collect();
-    Gate::new(reach, p, &traits, today(), db)
+    Gate::new(reach, &plan.filters, p, &traits, today(), db)
 }
 
 /// Whether a form with these keys can be shown, where the first `traits` values make a row.
@@ -342,7 +372,7 @@ pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, reach: &Rea
 /// The form, with only the cells within `reach`. Those beyond `change` are fixed.
 pub fn mask_of(p: &Project, name: &str, version: &str, actual: &Actual, (reach, change): (&Reach, &Reach), db: &Database) -> Result<Mask, String> {
     let plan = planning(p, name, version)?;
-    let open = if change == reach { None } else { Some(self::gate(p, plan, change, db)?) };
+    let open = if change == reach && plan.filters.is_empty() { None } else { Some(self::gate(p, plan, change, db)?) };
     let gate = gate(p, plan, reach, db)?;
     let (mut fields, planned) = planned(name, plan, version, db)?;
     let mut cells: BTreeMap<Key, Cell> = BTreeMap::new();
@@ -394,7 +424,7 @@ pub fn mask_of(p: &Project, name: &str, version: &str, actual: &Actual, (reach, 
         }))
     });
     cells.iter_mut().for_each(|(k, c)| c.unit = unit(&k.0));
-    let mut lines: Vec<(Vec<Value>, Vec<Cell>, Cell)> = Vec::new();
+    let mut lines: Vec<FormLine> = Vec::new();
     let mut totals = (vec![Cell::default(); across.len()], Cell::default());
     for (Key(key), cell) in cells {
         if lines.last().is_none_or(|l| l.0[..] != key[..rows]) {
@@ -419,6 +449,11 @@ pub fn mask_of(p: &Project, name: &str, version: &str, actual: &Actual, (reach, 
         }
         None => None,
     };
+    let form = Form::read(p, plan, db)?;
+    let hierarchy = match &form {
+        Some(f) => Some((f.at, f.places(&mut lines, &measure)?)),
+        None => hierarchy,
+    };
     // Nothing is there yet, so it does not count for the sums, but nobody may enter it either.
     if open.is_some() || of_plan.is_some() {
         for (key, cells, _) in &mut lines {
@@ -429,11 +464,11 @@ pub fn mask_of(p: &Project, name: &str, version: &str, actual: &Actual, (reach, 
             }
         }
     }
-    Ok(Mask { hierarchy, texts: actual.texts.clone(), rows: fields, column, measure, across, lines, totals, state, complete, units })
+    Ok(Mask { structured: form.is_some(), hierarchy, texts: actual.texts.clone(), rows: fields, column, measure, across, lines, totals, state, complete, units })
 }
 
 /// The lines in the order of a hierarchy, below each value of the `Merkmale` before it.
-fn places(lines: &[(Vec<Value>, Vec<Cell>, Cell)], at: usize, tree: &Tree) -> Result<Vec<Place>, String> {
+fn places(lines: &[FormLine], at: usize, tree: &Tree) -> Result<Vec<Place>, String> {
     let mut out = Vec::new();
     let mut from = 0;
     while from < lines.len() {
@@ -448,10 +483,9 @@ fn places(lines: &[(Vec<Value>, Vec<Cell>, Cell)], at: usize, tree: &Tree) -> Re
                 out.extend(inside.map(|i| Place::Line(i, step.level)));
                 continue;
             };
-            let mut node = NodeLine { before: before.to_vec(), name, label, level: step.level, cells: vec![Cell::default(); lines[from].1.len()], total: Cell::default() };
+            let mut node = NodeLine { before: before.to_vec(), name, label, level: step.level, cells: vec![Cell::default(); lines[from].1.len()], total: Cell::default(), look: None, computed: false };
             for i in inside {
-                node.cells.iter_mut().zip(&lines[i].1).try_for_each(|(sum, c)| sum.add(*c))?;
-                node.total.add(lines[i].2)?;
+                node.add(&lines[i])?;
             }
             out.push(Place::Node(node));
         }
@@ -517,8 +551,18 @@ fn values(traits: &[Field], key: &[Option<String>], all: &[bool]) -> Result<Vec<
     Ok(out)
 }
 
-/// Refuse an entry if the user has seen something else than `current`.
-fn unchanged(seen: &str, measure: &Field, current: i64) -> Result<(), Refused> {
+/// What somebody typed or read, with the sign that it has in the journal.
+fn signed(text: &str, turned: bool, f: &Field) -> Result<i64, String> {
+    let v = number(text, f)?;
+    if turned { v.checked_neg().ok_or_else(|| "der Wert ist zu groß".into()) } else { Ok(v) }
+}
+
+/// Refuse an entry if the user has seen something else than `current`. `turned` tells whether the
+/// form shows it with the opposite sign.
+fn unchanged(seen: &str, measure: &Field, mut current: i64, turned: bool) -> Result<(), Refused> {
+    if turned {
+        current = current.checked_neg().ok_or("der Wert ist zu groß".to_string())?;
+    }
     if number(seen, measure)? == current {
         return Ok(());
     }
@@ -527,10 +571,12 @@ fn unchanged(seen: &str, measure: &Field, current: i64) -> Result<(), Refused> {
 }
 
 /// Split a total in proportion to weights, exactly to the last digit. `None` if they say nothing
-/// about proportions: all are 0, or some are negative and others positive.
+/// about proportions: all are 0, or negative and positive ones cancel each other out so far that small
+/// parts of a sum would become large. Some deductions beside revenue are no reason to refuse.
 fn split(total: i64, weights: &[i64]) -> Option<Vec<i64>> {
     let sum: i128 = weights.iter().map(|w| i128::from(*w)).sum();
-    if sum == 0 || weights.iter().any(|w| (*w < 0) != (sum < 0) && *w != 0) {
+    let size: i128 = weights.iter().map(|w| i128::from(*w).abs()).sum();
+    if sum == 0 || (sum.abs() != size && 2 * sum.abs() <= size) {
         return None;
     }
     // Each share is rounded down. What is left goes to those that lost most.
@@ -546,6 +592,9 @@ fn split(total: i64, weights: &[i64]) -> Option<Vec<i64>> {
     shares.into_iter().map(|s| i64::try_from(s).ok()).collect()
 }
 
+/// Tells which values of the `Merkmale` a sum contains.
+type Holds<'a> = Box<dyn Fn(&[Value]) -> bool + 'a>;
+
 /// Set a sum and spread it over the cells below, all or nothing. `all` tells over which `Merkmale`
 /// the sum goes. The shares follow the plan, or `ist` where nothing is planned. If there are no
 /// cells yet, as in a new month, they follow those of the other months. A key where `all` is true
@@ -557,14 +606,30 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
     let (measure, traits) = fields.split_last().ok_or("die Kennzahl fehlt".to_string())?;
     let wanted = values(traits, &e.key, all)?;
     let nodes: Vec<_> = e.key.iter().enumerate().filter_map(|(i, k)| Some((i, k.as_deref().filter(|_| all[i])?))).collect();
+    let form = Form::read(p, plan, store.database())?;
     let tree = match (&plan.hierarchy, &nodes[..]) {
         (_, []) => None,
+        _ if form.is_some() => None,
         (Some((h, _)), [(at, _)]) if plan.traits[*at].0 == p.base(h) => Some(Tree::read(p, h, today(), store.database())?),
         _ => return Err(Refused::Wrong("die Hierarchie der Planung hat sich geändert. Lade die Seite neu".into())),
     };
-    let below_node = match (&tree, nodes.first()) {
-        (Some(tree), Some((at, node))) => {
-            Some((*at, tree.below(node).ok_or_else(|| format!("den Knoten '{node}' gibt es nicht mehr. Lade die Seite neu"))?))
+    let lost = |node: &str| format!("den Knoten '{node}' gibt es nicht mehr. Lade die Seite neu");
+    let mut turned = false;
+    let below_node: Option<Holds> = match (&tree, &form, nodes.first()) {
+        (Some(tree), _, Some((at, node))) => {
+            let (at, holds) = (*at, tree.below(node).ok_or_else(|| lost(node))?);
+            Some(Box::new(move |key| holds(&key[at])))
+        }
+        (_, Some(form), Some((at, node))) => {
+            let (holds, sign) = form.line(node).filter(|_| *at == form.at).ok_or_else(|| lost(node))?;
+            turned = sign;
+            Some(Box::new(holds))
+        }
+        // The sum of one row, or of all of them, which has the sign of the journal.
+        (_, Some(form), None) => {
+            let row: Option<Vec<Value>> = wanted[..plan.down()].iter().cloned().collect();
+            turned = row.is_some_and(|r| form.turned(&r));
+            None
         }
         _ => None,
     };
@@ -575,7 +640,7 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
     for (key, v) in &actual.sums {
         cells.entry(key).or_default().1 = *v;
     }
-    cells.retain(|key, _| gate.admits(&key.0) && plan.shows(&key.0) && below_node.as_ref().is_none_or(|(at, holds)| holds(&key.0[*at])));
+    cells.retain(|key, _| gate.admits(&key.0) && plan.shows(&key.0) && below_node.as_ref().is_none_or(|holds| holds(&key.0)));
     let fits = |key: &Key| key.0.iter().zip(&wanted).all(|(v, w)| w.as_ref().is_none_or(|w| w == v));
     let mut below: BTreeMap<Key, (i64, i64)> = cells.iter().filter(|(k, _)| fits(k)).map(|(k, c)| ((*k).clone(), *c)).collect();
     let units = PlanUnits::read(p, plan, store.database())?;
@@ -584,7 +649,7 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
         return Err(Refused::Wrong(MIXED.into()));
     }
     let current = below.keys().filter_map(|k| planned.get(k)).try_fold(0i64, |a, b| a.checked_add(*b)).ok_or("eine Summe wird zu groß".to_string())?;
-    unchanged(e.seen, measure, current)?;
+    unchanged(e.seen, measure, current, turned)?;
     // What is locked stays, and the others make up the rest.
     let locks = Locks::read(e.planning, plan, e.version, store.database());
     let (found, first) = (below.len(), below.keys().next().cloned());
@@ -657,7 +722,7 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
             return Err(Refused::Wrong(MIXED.into()));
         }
     }
-    let total = number(e.new, measure)?.checked_sub(fixed).ok_or("der Wert ist zu groß".to_string())?;
+    let total = signed(e.new, turned, measure)?.checked_sub(fixed).ok_or("der Wert ist zu groß".to_string())?;
     let (plans, actuals): (Vec<i64>, Vec<i64>) = below.values().copied().unzip();
     let ways = [(plans, "wie der bisherige Plan"), (actuals, "wie das Ist"), (vec![1; below.len()], "gleichmäßig")];
     let (shares, how) = ways.iter().find_map(|(w, how)| Some((split(total, w)?, how))).ok_or("der Wert ist zu groß".to_string())?;
@@ -693,13 +758,17 @@ pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result
     let (fields, planned) = planned(e.planning, plan, e.version, store.database())?;
     let (measure, traits) = fields.split_last().ok_or("die Kennzahl fehlt".to_string())?;
     let key: Vec<Value> = values(traits, &e.key, &vec![false; e.key.len()])?.into_iter().flatten().collect();
+    if !gate.holds(&key) {
+        return Err(Refused::Wrong(BESIDE.into()));
+    }
     // Before anything is said about the value.
     if !gate.admits(&key) {
         return Err(Refused::Wrong("für diese Merkmale hast du keine Rechte".into()));
     }
     let current = planned.get(&Key(key.clone())).copied().unwrap_or(0);
-    unchanged(e.seen, measure, current)?;
-    let new = number(e.new, measure)?;
+    let turned = Form::read(p, plan, store.database())?.is_some_and(|f| f.turned(&key));
+    unchanged(e.seen, measure, current, turned)?;
+    let new = signed(e.new, turned, measure)?;
     let difference = new.checked_sub(current).ok_or("der Wert ist zu groß".to_string())?;
     let locks = Locks::read(e.planning, plan, e.version, store.database());
     if locks.holds(&key) {
@@ -728,8 +797,12 @@ pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result
 pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>, (planned, actual): (&BTreeMap<Key, i64>, &Actual), (gate, typed): (&Gate, bool), user: &str, store: &mut Store) -> Result<Done, Refused> {
     let (plan, db) = (planning(p, name, version)?, store.database());
     let locks = Locks::read(name, plan, version, db);
-    let (mut entries, mut locked, mut beyond) = (Vec::new(), Vec::new(), 0);
+    let (mut entries, mut locked, mut beyond, mut beside) = (Vec::new(), Vec::new(), 0, 0);
     for (key, v) in new {
+        if !gate.holds(&key.0) {
+            beside += 1;
+            continue;
+        }
         if !gate.admits(&key.0) {
             beyond += 1;
             continue;
@@ -756,7 +829,7 @@ pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>,
         }
     }
     // With more, the form could not be shown any longer, and nobody could take it back.
-    fits_form(actual.sums.keys().chain(planned.keys()).map(|k| &k.0).filter(|k| plan.shows(k.as_slice())).chain(entries.iter().map(|e| &e.0)), plan.traits.len())?;
+    fits_form(actual.sums.keys().chain(planned.keys()).map(|k| &k.0).filter(|k| plan.shows(k.as_slice()) && gate.holds(k.as_slice())).chain(entries.iter().map(|e| &e.0)), plan.traits.len())?;
     if !entries.is_empty() {
         append(name, version, &entries, user, store)?;
     }
@@ -765,6 +838,9 @@ pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>,
     let locked = locked.iter().filter(|k| locks.by_hand(&k.0)).count();
     if locked > 0 {
         message.push_str(&format!(" Gesperrt und deshalb geblieben: {locked}."));
+    }
+    if beside > 0 {
+        message.push_str(&format!(" Nicht Teil dieser Planung und deshalb ausgelassen: {beside}."));
     }
     if beyond > 0 {
         message.push_str(" Werte außerhalb deiner Rechte sind geblieben.");
@@ -781,6 +857,9 @@ pub fn take_back(p: &Project, name: &str, version: &str, done: &Done, reach: &Re
     let keys = || done.entries.iter().map(|e| &e.0);
     if keys().any(|k| k.len() != plan.traits.len()) {
         return Err(Refused::Wrong("die Merkmale der Planung haben sich geändert".into()));
+    }
+    if !keys().all(|k| gate.holds(k)) {
+        return Err(Refused::Wrong(BESIDE.into()));
     }
     // Before anything is said about the values.
     if !keys().all(|k| gate.admits(k)) {
@@ -845,13 +924,13 @@ pub fn publish(p: &Project, name: &str, version: &str, seen: &str, (reach, chang
     let all = own.len();
     own.retain(|key, _| gate.admits(&key.0) && !locks.holds(&key.0));
     if own.is_empty() {
-        return Err(Refused::Wrong("alles, was dein Entwurf ändert, ist gesperrt oder außerhalb deiner Rechte".into()));
+        return Err(Refused::Wrong("alles, was dein Entwurf ändert, ist gesperrt oder außerhalb der Planung oder deiner Rechte".into()));
     }
     let entries: Vec<_> = own.iter().map(|(k, v)| (k.0.clone(), *v, planned.get(k).copied().unwrap_or(0))).collect();
     append_to(name, &[(base(version), &entries), (version, &emptied(&own, &planned)?)], user, store)?;
     let kept = match all - own.len() {
         0 => String::new(),
-        n => format!(" Im Entwurf geblieben, weil gesperrt oder außerhalb deiner Rechte: {n}."),
+        n => format!(" Im Entwurf geblieben, weil gesperrt oder außerhalb der Planung oder deiner Rechte: {n}."),
     };
     Ok(Done { message: format!("Veröffentlicht. Geänderte Werte: {}.{kept}", own.len()), entries })
 }
@@ -877,7 +956,8 @@ pub fn copy_actual(p: &Project, name: &str, version: &str, user: &str, store: &m
     if locks.any() {
         return Err(format!("in '{}' ist etwas gesperrt. Die Ist-Werte lassen sich nur in eine offene Version übernehmen", base(version)));
     }
-    if !planned(name, plan, version, store.database())?.1.values().all(|v| *v == 0) {
+    let gate = gate(p, plan, &Reach::All, store.database())?;
+    if !planned(name, plan, version, store.database())?.1.iter().all(|(k, v)| *v == 0 || !gate.holds(&k.0)) {
         return Err(format!("in '{}' steht schon etwas. Die Ist-Werte lassen sich nur in eine leere Version übernehmen", base(version)));
     }
     let entries: Vec<_> = actual(p, name, store.database())?.sums.into_iter().filter(|(k, _)| !locks.holds(&k.0)).map(|(k, v)| (k.0, v, v)).collect();
@@ -898,13 +978,15 @@ mod tests {
         assert_eq!(split(100, &[-1, -3, 0]).unwrap(), [25, 75, 0]);
         assert_eq!(split(0, &[5, 7]).unwrap(), [0, 0]);
         assert_eq!((split(5, &[0, 0]), split(5, &[1, -1]), split(5, &[3, -1])), (None, None, None));
+        assert_eq!(split(200, &[90, 20, -10]).unwrap(), [180, 40, -20]);
+        assert_eq!(split(-10, &[-7, 1, 0]).unwrap(), [-12, 2, 0]);
         let mut seed = 7u64;
         let mut random = |limit: u64| {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             (seed >> 33) % limit
         };
         for _ in 0..2000 {
-            let weights: Vec<i64> = (0..=random(9)).map(|_| random(1000) as i64).collect();
+            let weights: Vec<i64> = (0..=random(9)).map(|_| random(1000) as i64 - 150).collect();
             let total = random(1 << 30) as i64 - (1 << 29);
             let Some(shares) = split(total, &weights) else { continue };
             let sum: i64 = weights.iter().sum();

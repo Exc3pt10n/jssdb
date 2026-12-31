@@ -248,7 +248,7 @@ fn people_of_the_directory_sign_in_with_the_roles_of_their_groups() {
     let report = |cookie: &str| request(addr, "GET", "/api/bericht?name=summe", cookie, "");
     assert!(report(&anna).1.contains("Nord") && !report(&anna).1.contains("West"));
     assert!(report(&clara).1.contains("West"));
-    assert!(request(addr, "GET", "/api/app", &anna, "").1.contains(r#""nutzer":"anna","firma":true"#));
+    assert!(request(addr, "GET", "/api/app", &anna, "").1.contains(r#""firma":true,"nutzer":"anna""#));
     assert!(request(addr, "POST", "/api/passwort", &anna, "alt=Annas+Passwort&neu=ein+neues+Passwort").1.contains("gehört der Firma"));
     let chef = enter(addr, "notfall", &password).unwrap();
     assert!(request(addr, "GET", "/api/app", &chef, "").1.contains(r#""firma":false"#));

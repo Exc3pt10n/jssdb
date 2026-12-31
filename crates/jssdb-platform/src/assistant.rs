@@ -8,7 +8,7 @@ use crate::backup::DATABASE;
 use crate::check::check;
 use crate::command::read;
 use crate::database::query_within;
-use crate::model::{HIERARCHIES, Journal, Kind, PLANNINGS, Project, RATES, REPORTS, ROLES, Source, TABLES, TRAITS, VIEWS};
+use crate::model::{HIERARCHIES, Journal, Kind, PLANNINGS, Project, RATES, REPORTS, ROLES, STRUCTURES, Source, TABLES, TRAITS, VIEWS};
 use crate::report::as_text;
 use crate::ship::{self, Files};
 use jssdb_persist::{Error, Store};
@@ -213,7 +213,7 @@ impl Assistant {
 
     /// The files of the model by path.
     fn files(&self, p: &Project) -> Result<Files, String> {
-        let folders = [TRAITS.0, TABLES.0, VIEWS.0, REPORTS.0, PLANNINGS.0, ROLES.0, HIERARCHIES.0, RATES.0];
+        let folders = [TRAITS.0, TABLES.0, VIEWS.0, REPORTS.0, PLANNINGS.0, ROLES.0, HIERARCHIES.0, STRUCTURES.0, RATES.0];
         let mut files = ship::files(&self.root)?;
         files.retain(|name, _| {
             let folder = name.split_once('/').map(|(f, _)| f);
@@ -328,6 +328,13 @@ fn overview(p: &Project, problems: &[String], files: &Files) -> String {
         let from = if let Source::Table((t, _)) = &h.source { format!("Tabelle {t}") } else { "der eigenen Datei".into() };
         let _ = writeln!(o, "  {name} über {}: {}; aus {from}", h.of.0, h.label);
     }
+    if !p.structures.is_empty() {
+        o.push_str("\nStrukturen:\n");
+    }
+    for (name, s) in &p.structures {
+        let lines: Vec<_> = s.lines.iter().map(|l| l.name.as_str()).collect();
+        let _ = writeln!(o, "  {name} über {}: {}; Zeilen: {}", s.needs().join(", "), s.label, lines.join(", "));
+    }
     o.push_str("\nTabellen:\n");
     for (name, t) in &p.tables {
         let fields: Vec<_> = t.fields.iter().map(|f| format!("{} {}", f.name, f.ty.name())).collect();
@@ -356,7 +363,9 @@ fn overview(p: &Project, problems: &[String], files: &Files) -> String {
     for (name, l) in &p.plannings {
         let versions: Vec<_> = l.writable().collect();
         let tree = l.hierarchy.as_ref().map_or(String::new(), |(h, _)| format!("; Hierarchie: {h}"));
-        let _ = writeln!(o, "  {name} auf {}; Merkmale: {}; Kennzahl: {}; Versionen: {}{tree}", l.view.0, names(&l.traits), l.measure.0, versions.join(", "));
+        let tree = l.structure.as_ref().map_or(tree, |(s, _)| format!("; Struktur: {s}"));
+        let limits = if l.filters.is_empty() { "" } else { "; nur mit Filter" };
+        let _ = writeln!(o, "  {name} auf {}; Merkmale: {}; Kennzahl: {}; Versionen: {}{tree}{limits}", l.view.0, names(&l.traits), l.measure.0, versions.join(", "));
     }
     o.push_str("\nFunktionen:\n");
     for (name, f) in &p.functions {
