@@ -78,6 +78,17 @@ fn grain<'a>(p: &'a Project, name: &str) -> Option<(Unit, i64, Option<&'a Derive
     }
 }
 
+/// The same month, quarter or year one year earlier. `None` for anything else.
+pub fn year_before(p: &Project, name: &str, v: &Value) -> Option<Value> {
+    let step = match grain(p, name)?.0 {
+        Unit::Year => 1,
+        Unit::Quarter => 10,
+        Unit::Month => 100,
+        Unit::Week | Unit::Day => return None,
+    };
+    if let Value::Int64(v) = v { v.checked_sub(step).map(Value::Int64) } else { None }
+}
+
 impl Period {
     /// `vor` or `letzte`.
     pub fn number(text: &str, least: i64) -> Option<i64> {

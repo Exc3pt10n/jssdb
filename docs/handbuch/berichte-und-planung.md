@@ -61,7 +61,7 @@ Manche Berichte lassen dich oben einen **Stichtag** wählen und zeigen dann den 
 
 Im Feld steht der Plan, darunter der Ist-Wert. Jede Eingabe ist gespeichert, sobald du das Feld verlässt, und alle Summen sind sofort neu.
 
-- **Summen eingeben:** Auch eine Summe lässt sich ändern. JSSDB verteilt sie auf die Werte darunter, wie der bisherige Plan. Gibt es noch keinen, nimmt es das Ist. Die Meldung sagt, wonach verteilt wurde.
+- **Summen eingeben:** Auch eine Summe lässt sich ändern. JSSDB verteilt sie auf die Werte darunter, wie der bisherige Plan. Gibt es noch keinen, nimmt es das Ist. Die Meldung sagt, wonach verteilt wurde. Fehlen dort Monate, fragt JSSDB vor dem Speichern, siehe [unten](#wenn-monate-fehlen).
 - **Rückgängig** nimmt deine letzte Eingabe zurück, eine verteilte Summe als Ganzes.
 - **Entwurf:** Setz das Häkchen, dann siehst nur du deine Änderungen, bis du sie veröffentlichst oder verwirfst.
 - **Zeile hinzufügen** nimmt etwas auf, das noch keine Werte hat.
@@ -71,6 +71,14 @@ Im Feld steht der Plan, darunter der Ist-Wert. Jede Eingabe ist gespeichert, sob
 - **Szenario:** eine Version, die auf einer anderen aufbaut und nur die Abweichungen enthält. Ändert sich der Plan darunter, ändert sich das Szenario mit.
 
 Hat jemand anderes denselben Wert inzwischen geändert, wird deine Eingabe abgelehnt, und du siehst den neuen Wert. Es geht also nichts verloren.
+
+### Wenn Monate fehlen
+
+Im Januar gibt es vom neuen Jahr erst einen Monat Ist-Werte. Eine Jahressumme soll nicht dort landen. JSSDB sagt deshalb, was fehlt, und du wählst, wonach verteilt wird:
+
+![Frage vor dem Speichern: wie das Ist, wie das Ist im Vorjahr oder gleichmäßig](bilder/verteilen.png)
+
+Vorgeschlagen wird das Vorjahr, wenn es alle Monate abdeckt, sonst gleichmäßig. **Abbrechen** lässt alles, wie es war. Die Summe stimmt immer genau, und gesperrte Monate bleiben unverändert.
 
 ### Sperren und freigeben
 
@@ -82,7 +90,7 @@ Ist für eine Planung eine Freigabe vorgesehen, reichst du sie mit **Zur Freigab
 
 - Eine Planung zeigt höchstens 2.000 Zeilen und 200 Spalten.
 - Eine lange Tabelle zeigt die ersten 1.000 Zeilen. In der Excel-Datei stehen alle.
-- Verteilt wird nur auf Werte, für die es schon Plan oder Ist gibt. Hat im neuen Jahr erst ein einziger Monat Ist-Werte, landet eine Jahressumme dort. Fülle die Planung dann zuerst mit einer Funktion oder gib einzelne Summen ein.
+- Fehlende Monate erkennt JSSDB nur, wenn das Modell sagt, welche Monate geplant werden. Sonst geht eine Summe nur an die Monate, die schon Werte haben.
 
 ## Wenn etwas nicht geht
 

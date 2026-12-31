@@ -12,13 +12,13 @@ Jede Einzelheit des Formats steht auf Englisch in der [Referenz](../platform.md)
 
 ## Das Beispiel
 
-Alle drei Teile benutzen dasselbe Beispiel: eine erfundene Kaffeerösterei mit Aufträgen, Artikeln, Kunden und Kosten. Der Installer für Windows legt es als Ordner `JSSDB-Beispiel` in deinen Benutzerordner. Ohne Installer kopierst du [`packaging/windows/beispiel`](../../packaging/windows/beispiel) unter diesem Namen.
+Alle drei Teile benutzen dasselbe Beispiel: eine erfundene Kaffeerösterei mit Aufträgen, Artikeln, Kunden und Kosten. Kopiere dafür den Ordner [`packaging/windows/beispiel`](../../packaging/windows/beispiel) und nenne ihn `JSSDB-Beispiel`. Der Installer für Windows soll das selbst tun.
 
 Die Befehle gibst du in einem Terminal ein, und zwar in dem Ordner, in dem `JSSDB-Beispiel` liegt.
 
 ## Installieren
 
-Einen öffentlichen Download gibt es noch nicht. Für Windows lässt sich ein [Installer](../windows-installer.md) bauen, der keine Administratorrechte braucht. Für Linux [baust du das Programm](../../README.md#build-and-run) selbst. Danach muss `jssdb version` in einem neuen Terminal die Version nennen.
+Einen öffentlichen Download gibt es noch nicht. Für Windows lässt sich ein [Installer](../windows-installer.md) bauen, der keine Administratorrechte braucht. **Er ist noch nicht ausgereift:** Auf einem echten PC stürzte das installierte Programm bei jedem Befehl ab, daran wird gearbeitet. Für Linux [baust du das Programm](../../README.md#build-and-run) selbst. Danach muss `jssdb version` in einem neuen Terminal die Version nennen.
 
 ## Wörter
 

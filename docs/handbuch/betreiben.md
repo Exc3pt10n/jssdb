@@ -138,7 +138,7 @@ jssdb app wiederherstellen Sicherungen/JSSDB-Beispiel-2027-01-31-020000 JSSDB-Be
 ## Eine neue Version einspielen
 
 1. Beende die Seite und mach eine Sicherung.
-2. Ersetze das Programm. Unter Windows installierst du die neue Version einfach darüber. Behalte die alte.
+2. Ersetze das Programm. Unter Windows ist vorgesehen, die neue Version darüber zu installieren, das ist aber [noch nicht bestätigt](README.md#installieren). Behalte die alte.
 3. Starte die Seite wieder. Alle müssen sich neu anmelden, gespeicherte Eingaben bleiben.
 4. Erneuere in jedem Projekt, an dem mit AICA gebaut wird, die Anleitung:
 
