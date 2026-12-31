@@ -79,6 +79,8 @@ impl Type {
 pub struct Trait {
     pub ty: Type,
     pub label: String,
+    /// `beschreibung`: what it means, and what else people call it. Empty without one.
+    pub about: String,
     /// The table that knows more about each value: `Stammdaten`.
     pub master: Option<(String, usize)>,
     /// The column of that table that is shown next to a value.
@@ -169,6 +171,8 @@ pub struct Field {
     pub from_name: bool,
     /// What people read instead of the name; empty without one.
     pub label: String,
+    /// As that of a `Merkmal`.
+    pub about: String,
     pub update: Update,
     pub unit: Option<String>,
     /// The `Merkmal` that says the unit, if rows have different ones.
@@ -191,6 +195,7 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
     pub kind: Kind,
+    pub about: String,
     pub line: usize,
     /// `Rohdaten`: the file and how it is written.
     pub format: crate::csv::Format,
@@ -466,6 +471,7 @@ impl Sort {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     pub title: String,
+    pub about: String,
     /// More `Merkmale` that readers may put into rows or columns.
     pub more: Vec<(String, usize)>,
     /// Which rows count, by `Merkmal`. All conditions must hold.
@@ -817,6 +823,11 @@ impl Reader<'_> {
 
     fn get(&self, key: &str) -> Option<Node> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, n)| n.clone())
+    }
+
+    /// What something means, in the words of people.
+    fn about(&mut self) -> String {
+        self.text("beschreibung").map_or(String::new(), |t| t.0)
     }
 
     /// The keys within a map.
@@ -1309,10 +1320,11 @@ impl Reader<'_> {
                 n
             });
             let label = inner.text("bezeichnung").map_or(String::new(), |t| t.0);
+            let about = inner.about();
             let update = inner.one_of("aktualisieren", &[("ueberschreiben", Update::Overwrite), ("addieren", Update::Add)]);
             let update = update.unwrap_or(Update::Overwrite);
             if let Some(ty) = ty {
-                fields.push(Field { name, ty, line, heading, label, from_name, update, unit, unit_of, total, places });
+                fields.push(Field { name, ty, line, heading, label, about, from_name, update, unit, unit_of, total, places });
             }
         }
         fields
@@ -1545,7 +1557,7 @@ impl Project {
         let mut p = Project { root: root.into(), ..Project::default() };
         let mut problems = Vec::new();
         p.traits = each(root, TRAITS, &mut problems, |r| {
-            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt", "zeit", "attribut"]);
+            r.only(&["merkmal", "typ", "bezeichnung", "beschreibung", "stammdaten", "text", "erlaubt", "zeit", "attribut"]);
             let time = r.get("zeit").map(|n| n.line);
             let (derived, attribute) = (r.derived(), r.attribute());
             let implied = derived.as_ref().map_or(Type::INTEGER, |d| d.part.ty());
@@ -1568,7 +1580,7 @@ impl Project {
                 }
             }
             allowed = allowed.or_else(|| derived.as_ref().and_then(|d| d.part.allowed()));
-            Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, derived, attribute, line: r.line })
+            Some(Trait { ty, label: label.unwrap_or_default(), about: r.about(), master, text, allowed, derived, attribute, line: r.line })
         })?;
         let own: Vec<_> = p.traits.iter().filter(|(_, t)| t.attribute.is_some()).filter_map(|(n, _)| {
             let of = p.traits.get(p.refers(n))?;
@@ -1600,7 +1612,7 @@ impl Project {
             }
             let traits = r.required_list("merkmale");
             // One that only says who may see what has none.
-            let measures = if r.get("kennzahlen").is_some() { r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "zusammenfassen", "nachkommastellen"]) } else { Vec::new() };
+            let measures = if r.get("kennzahlen").is_some() { r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "beschreibung", "zusammenfassen", "nachkommastellen"]) } else { Vec::new() };
             Some(View { tables: Vec::new(), query: Some(ViewQuery { sql: read_sql(root, r, "aus")?, traits, measures }), line: r.line })
         })?;
         p.hierarchies = each(root, HIERARCHIES, &mut problems, |r| {
@@ -1637,7 +1649,7 @@ impl Project {
             Some(Rates { of: of?, table: table?, from: from?, to: to?, factor: factor?, since: r.text("ab"), only: r.filters(), line: r.line })
         })?;
         p.reports = each(root, REPORTS, &mut problems, |r| {
-            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "verlauf", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung", "umrechnung"]);
+            r.only(&["bericht", "beschreibung", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "verlauf", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung", "umrechnung"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
@@ -1669,7 +1681,7 @@ impl Project {
             let computed = r.computed();
             let (chart, drawn) = r.chart();
             let convert = r.convert();
-            Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, any_day, course, plans, deviation, convert, line: r.line })
+            Some(Report { title, about: r.about(), chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, any_day, course, plans, deviation, convert, line: r.line })
         })?;
         p.overviews = each(root, OVERVIEWS, &mut problems, |r| {
             r.only(&["uebersicht", "titel", "kacheln", "filter", "stichtag"]);
@@ -1794,6 +1806,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
     let kind = r.one_of("art", &[("rohdaten", Kind::Raw), ("bestand", Kind::State), ("bewegungen", Kind::Movements)])?;
     let mut t = Table {
         kind,
+        about: r.about(),
         line: r.line,
         format: Default::default(),
         file: String::new(),
@@ -1812,9 +1825,9 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
     if kind == Kind::Raw {
         let from_database = r.get("quelle").is_some();
         if from_database {
-            r.only(&["tabelle", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen"]);
+            r.only(&["tabelle", "beschreibung", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen"]);
         } else {
-            r.only(&["tabelle", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung"]);
+            r.only(&["tabelle", "beschreibung", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung"]);
         }
         if let Some((s, line)) = r.text("trennzeichen") {
             match s.chars().collect::<Vec<_>>()[..] {
@@ -1832,7 +1845,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         t.format.latin = r.one_of("zeichensatz", &[("utf-8", false), ("windows-1252", true)]).unwrap_or(false);
         t.whole = r.one_of("lieferung", &[("ergaenzend", false), ("vollstaendig", true)]).unwrap_or(false);
         t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)]).unwrap_or(false);
-        let known: &[&str] = if from_database { &["typ", "spalte"] } else { &["typ", "spalte", "aus_dateiname"] };
+        let known: &[&str] = if from_database { &["typ", "spalte", "beschreibung"] } else { &["typ", "spalte", "beschreibung", "aus_dateiname"] };
         t.fields = r.fields("felder", known);
         for f in &t.fields {
             if [crate::build::DELIVERY, crate::build::CHECKSUM].contains(&f.name.as_str()) {
@@ -1874,17 +1887,17 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         return Some(t);
     }
     if kind == Kind::State {
-        r.only(&["tabelle", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus", "gilt"]);
+        r.only(&["tabelle", "beschreibung", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus", "gilt"]);
         t.key = r.required_list("schluessel");
         t.attributes = r.list("felder");
         // Master data often has none.
         if r.get("kennzahlen").is_some() {
-            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit", "bezeichnung", "zusammenfassen", "nachkommastellen"]);
+            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit", "bezeichnung", "beschreibung", "zusammenfassen", "nachkommastellen"]);
         }
     } else {
-        r.only(&["tabelle", "art", "merkmale", "kennzahlen", "regeln", "aus", "gilt"]);
+        r.only(&["tabelle", "beschreibung", "art", "merkmale", "kennzahlen", "regeln", "aus", "gilt"]);
         t.key = r.required_list("merkmale");
-        t.fields = r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "zusammenfassen", "nachkommastellen"]);
+        t.fields = r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "beschreibung", "zusammenfassen", "nachkommastellen"]);
     }
     t.rules = r.rules();
     t.valid = r.validity();
