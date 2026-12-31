@@ -209,6 +209,21 @@ impl Connection for Postgres {
         Ok(s.columns().iter().map(|c| c.name().to_string()).collect())
     }
 
+    fn ordered(&mut self, sql: &str, column: &str) -> Result<(), String> {
+        let s = self.0.prepare(sql).map_err(|e| message(&e))?;
+        let good = [
+            Native::INT2, Native::INT4, Native::INT8, Native::NUMERIC, Native::FLOAT4, Native::FLOAT8,
+            Native::DATE, Native::TIMESTAMP, Native::TIMESTAMPTZ,
+        ];
+        // A missing column is told by whoever reads it.
+        match s.columns().iter().find(|c| c.name() == column) {
+            Some(c) if !good.contains(base(c.type_())) => Err(format!(
+                "'neu_ab' geht nicht mit der Spalte \"{column}\", weil sie in der Quelle vom Typ {} ist und anders sortiert wird. \
+                 Wandle sie in der Abfrage um, etwa mit CAST({} AS bigint)", c.type_().name(), ident(column))),
+            _ => Ok(()),
+        }
+    }
+
     fn read(&mut self, sql: &str, columns: &[&str], from: Option<(&str, &str)>, limit: Option<u32>, row: &mut dyn FnMut(Texts)) -> Result<(), String> {
         let names: Vec<_> = columns.iter().map(|c| format!("q.{}", ident(c))).collect();
         let mut all = format!("SELECT {} FROM (\n{}\n) AS q", names.join(", "), inner(sql));

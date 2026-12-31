@@ -375,3 +375,25 @@ fn other_computers_must_prove_who_they_are() {
     p.load();
     assert_eq!(p.query("SELECT konto FROM saldo"), ["false"]);
 }
+
+#[test]
+fn numbers_in_a_text_column_do_not_hide_new_rows() {
+    let Some(s) = Server::start("text") else { return };
+    s.sql("CREATE TABLE buchung (nr varchar(10), konto text, betrag numeric(15,2)); GRANT SELECT ON buchung TO leser;
+        INSERT INTO buchung VALUES ('8', 'a', 1), ('9', 'a', 1)");
+    let p = Project::new("text");
+    p.ok(&["quelle", "PROJEKT", "fibu", &s.address("localhost")]);
+    postings(&p, "neu_ab: nr\nfelder:\n  nr: ganzzahl\n  konto: text\n  betrag: dezimal(15,2)\n");
+    // As texts, '10' comes before '9'.
+    let first = p.app(&["ausfuehren", "PROJEKT"]);
+    s.sql("INSERT INTO buchung VALUES ('10', 'a', 5)");
+    let second = p.app(&["ausfuehren", "PROJEKT"]);
+    for run in [first, second] {
+        assert!(run.as_ref().is_err_and(|e| e.contains("'neu_ab' geht nicht mit der Spalte \"nr\"")), "{run:?}");
+    }
+    p.write("abfragen/b.sql", "SELECT nr::bigint AS nr, konto, betrag FROM buchung");
+    p.load();
+    s.sql("INSERT INTO buchung VALUES ('11', 'a', 7)");
+    p.load();
+    assert_eq!(p.query("SELECT betrag FROM saldo"), ["14.00"]);
+}

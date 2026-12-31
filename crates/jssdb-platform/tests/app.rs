@@ -735,6 +735,39 @@ fn hierarchies_come_from_tables_too() {
 }
 
 #[test]
+fn a_running_sum_begins_anew_for_a_node_and_a_value_of_the_same_name() {
+    let f = with_hierarchy();
+    // C 10.000 in month 1, B 100 in month 1 and 1.000 in month 2.
+    f.write("p/hierarchien/sortiment.yaml", "hierarchie: sortiment\nmerkmal: produkt\nbaum:\n  C: [C]\n  B:\n    - B\n    - Frisch: [A]\n");
+    let report = |more: &str| {
+        f.write("p/berichte/summe.yaml", format!("bericht: summe\nsicht: s\nzeilen: [sortiment, monat]\nkennzahlen: [menge]\nberechnet: {{bisher: {{kumuliert: menge}}}}\n{more}"));
+        f.ok(&["bericht", "@p", "summe"]).lines().skip(1).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
+    };
+    f.ok(&["ausfuehren", "@p"]);
+    let want = ["C 1 10.000 10.000", "C 1 10.000 10.000", "B 1 111 111", "B 2 1.000 1.111", "B 1 100 100", "B 2 1.000 1.100", "Frisch 1 11 11", "A 1 11 11"];
+    assert_eq!(report(""), want);
+    let with_sums = report("zwischensummen: ja\n");
+    assert_eq!(with_sums.iter().filter(|l| !l.contains("Summe")).collect::<Vec<_>>(), want.iter().collect::<Vec<_>>());
+}
+
+#[test]
+fn a_value_that_a_table_spells_in_two_ways_does_not_count_twice() {
+    let f = with_hierarchy();
+    f.write("p/daten/h.csv", "knoten,eltern\n1,Q1\n01,Q1\n2,Q1\n");
+    f.write("p/tabellen/h_roh.yaml", "tabelle: h_roh\nart: rohdaten\ndatei: daten/h.csv\nfelder: {knoten: text, eltern: text}\n");
+    f.write("p/tabellen/h.yaml", "tabelle: h\nart: bestand\nschluessel: [knoten]\nfelder: [eltern]\naus: umrechnungen/h.sql\n");
+    f.write("p/umrechnungen/h.sql", "SELECT knoten, eltern FROM h_roh");
+    for n in ["knoten", "eltern"] {
+        f.write(&format!("p/merkmale/{n}.yaml"), format!("merkmal: {n}\ntyp: text\n"));
+    }
+    f.write("p/hierarchien/kalender.yaml", "hierarchie: kalender\nmerkmal: monat\ntabelle: h\n");
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [kalender]\nkennzahlen: [menge]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let out = f.app(&["bericht", "@p", "summe"]);
+    assert!(out.as_ref().is_err_and(|e| e.contains("'1' steht mehrfach in der Hierarchie 'kalender'")), "{out:?}");
+}
+
+#[test]
 fn a_sum_is_spread_below_a_node() {
     let f = with_hierarchy();
     f.ok(&["ausfuehren", "@p"]);
