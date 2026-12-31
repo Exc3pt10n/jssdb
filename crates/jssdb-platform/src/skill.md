@@ -84,6 +84,23 @@ felder:
   produktgruppe: text
 ```
 
+**Rohdaten aus einer Datenbank** (PostgreSQL): `quelle` und `abfrage` statt `datei`. Beginne mit `jssdb app vorschlag . SCHEMA.TABELLE --quelle erp`; welche Tabellen es gibt, zeigt `jssdb app quelle . erp`.
+
+```yaml
+tabelle: auftrag_roh
+art: rohdaten
+quelle: erp                         # nur der Name
+abfrage: abfragen/auftrag_roh.sql   # ein SELECT im SQL der Quelle
+neu_ab: geaendert_am                # freiwillig: nur neue Zeilen laden, Spalte aus felder, die nur wächst
+ueberlappung: 30                    # freiwillig dazu: so viele Minuten (Tage, Nummern) zurückgehen
+felder:
+  auftrag: {typ: ganzzahl, spalte: "id"}
+  geaendert_am: zeitpunkt
+```
+
+Ohne `neu_ab` ist die Tabelle ein Abbild der Quelle, auch bei gelöschten Zeilen. Mit `neu_ab` fallen gelöschte Zeilen nicht auf, und mit `addieren` zählen geänderte doppelt. Frag den Nutzer, bevor du es verwendest.
+Eine Quelle richtet nur der Nutzer selbst ein, mit `jssdb app quelle . erp postgresql://NUTZER@SERVER:5432/DATENBANK`. Adresse und Passwort gehören weder in das Modell noch in den Chat.
+
 Bei Excel (`.xlsx`, `.xls`, `.ods`) und `.parquet` entfallen `trennzeichen`, `dezimalzeichen`, `datumsformat` und `zeichensatz`. Excel kennt dafür `blatt: "Name"` und `kopfzeile: 3`.
 
 **Bestand:** eine Zeile je Schlüssel. Kommt der Schlüssel in einer neuen Lieferung wieder, wird die Kennzahl ersetzt (`ueberschreiben`, der Normalfall) oder dazugezählt (`addieren`). Welches von beiden stimmt, weiß nur der Nutzer.

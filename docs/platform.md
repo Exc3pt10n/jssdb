@@ -2,7 +2,7 @@
 
 `jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
 
-State: on one computer, from CSV, Excel and Parquet files to reports and planning forms. It can serve other computers, encrypted and with users and rights. Models are shipped to a server from Git.
+State: on one computer, from CSV, Excel and Parquet files and PostgreSQL databases to reports and planning forms. It can serve other computers, encrypted and with users and rights. Models are shipped to a server from Git.
 
 ## First steps
 
@@ -32,12 +32,13 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `merkmale/` | What values are told apart by (product, month), described once for all tables |
 | `tabellen/` | Stored tables |
 | `umrechnungen/` | One `SELECT` per table that fills it |
+| `abfragen/` | One `SELECT` per table that comes from a [database](#databases-as-sources) |
 | `sichten/` | Tables one below the other, for reports. Stores nothing |
 | `berichte/` | Rows, columns and sums |
 | `planungen/` | What can be planned |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
-| `zugang/` | Users with hashed passwords. Keeps itself out of Git |
+| `zugang/` | Users with hashed passwords, and the databases with theirs. Keeps itself out of Git |
 | `daten/`, `datenbank/` | Deliveries and the database. Kept out of Git by the `.gitignore` that `vorschlag` writes |
 
 Types are `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt` and `ja_nein`.
@@ -142,9 +143,54 @@ If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row h
 
 **Hierarchies** are attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything. Hierarchies of unequal depth are not supported.
 
+## Databases as sources
+
+`Rohdaten` can come from a table or query in a PostgreSQL database instead of a file. Other databases are not supported yet.
+
+```
+jssdb app quelle    verkauf erp postgresql://leser@db.firma.de:5432/erp   set up, asks for the password
+jssdb app quelle    verkauf erp                                           list its tables
+jssdb app vorschlag verkauf vertrieb.auftrag --quelle erp                 propose a model for one of them
+```
+
+The model only names the source. Address and password are in `zugang/quellen.yaml` on each computer, so a test and a live server can read from different databases, and nobody who changes a model can have the password sent elsewhere.
+
+In `tabellen/auftrag_roh.yaml`:
+
+```yaml
+tabelle: auftrag_roh
+art: rohdaten
+quelle: erp
+abfrage: abfragen/auftrag_roh.sql   # one SELECT in the SQL of the source
+neu_ab: geaendert_am                # optional: load only new rows
+ueberlappung: 30                    # optional, with neu_ab
+felder:
+  auftrag: {typ: ganzzahl, spalte: "id"}   # spalte: column of the query
+  geaendert_am: zeitpunkt
+  betrag: dezimal(15,2)
+```
+
+**Without `neu_ab` the table is a copy.** Each run reads the whole result and, if it differs, replaces the table with it. So rows that were changed or deleted in the source are right here too, and everything computed from them is computed anew.
+
+**With `neu_ab` each run adds what is new** by a column that only grows: a number, a date or a time. Use it for large tables, and know what it cannot see:
+
+- **Deleted rows stay,** and so do changes that leave the column as it was. `ausfuehren --neu` reads the source anew and puts both right.
+- **Changed rows come again** if the column is the time of the change. A `bestand` with `ueberschreiben` then has the new value; with `addieren` both would count.
+- **Rows that were committed late** can have a smaller value than one that is loaded already. `ueberlappung` goes back a little in every run: minutes for a `zeitpunkt`, days for a `datum`, otherwise numbers. Choose it longer than transactions in the source take. Rows that are here already are not added twice.
+- **A new column or another query** reads the source anew. This is refused if the source does not go back as far as the table, because the older rows would be lost.
+- An empty value in the column stops the run, and `falsche_zeilen: aussortieren` is not possible.
+
+**Reading does not disturb or change the source.** All tables of a run are read in one read-only transaction, so they fit together. Still, set up a user of its own for it that may only `SELECT` what is needed. A run stops with an error, and the old data stay, if the source does not answer, a table stays locked for a minute or a query takes longer than an hour.
+
+**Encryption.** Another computer must have a certificate that this one trusts; `--ca DATEI` accepts those of your own authority instead. If the database offers no encryption, `--unverschluesselt` allows that: then others in the network can read the data. Connections to the own computer are not encrypted.
+
+**The password** is stored as it is, because the database asks for it. On Linux only the owner can read the file; on Windows the rights of the folder decide. Backups leave the file out, so set up the sources again after `wiederherstellen` and before the first run on a server. `--loeschen` forgets a source.
+
+Times with a time zone arrive in UTC. Types that do not exist here, such as `uuid` or `json`, arrive as `text`.
+
 ## What a run does
 
-1. **Deliveries.** If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
+1. **Deliveries.** [Databases](#databases-as-sources) are read as described above. If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
 2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
 
@@ -252,7 +298,7 @@ jssdb app starten          verkauf --sicherungen E:/sicherungen      make one ev
 jssdb app wiederherstellen E:/sicherungen/verkauf-2027-01-31-020000 verkauf
 ```
 
-A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
+A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. The passwords of [databases](#databases-as-sources) are left out. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
 
 - **While the platform runs,** `sichern` cannot open the database; use `--sicherungen`. The first backup is made at the start unless the last one is less than a day old. People go on working meanwhile. After a failure it is tried again every hour, and those who may load see the error on the page.
 - **The last 14 stay.** Older ones are deleted, but only folders named like a backup of this project whose `sicherung.txt` contains its full path. So projects of the same name can share a folder. After a project has moved, its older backups are neither counted nor deleted.
@@ -278,8 +324,8 @@ The first command sends the model to the server, which checks it, computes it wi
 
 - **Only a commit.** The project must be in Git without open changes. The log of runs on the server names the commit.
 - **What is sent:** the files `.yaml` and `.sql`. Deliveries, database, users and plan values belong to each computer and stay there.
-- **What the server needs:** a first copy of the project (from a backup, for example), `--sicherungen`, and a user with the role `alles`. Without users nobody can ship.
-- **What it can reach:** a model can load every file in the project folder except those in `zugang` and `datenbank`. Keep the key of the certificate and other secrets outside.
+- **What the server needs:** a first copy of the project (from a backup, for example), its own [databases](#databases-as-sources) if the model names some, `--sicherungen`, and a user with the role `alles`. Without users nobody can ship.
+- **What it can reach:** a model can load every file in the project folder except those in `zugang` and `datenbank`, and send any query to the databases set up on the server. Keep the key of the certificate and other secrets outside.
 - **Password:** asked for, or taken from the environment variable `JSSDB_PASSWORT`. It is only sent encrypted, except to the own computer.
 - **Own certificate authority:** `--ca DATEI` trusts the certificates in that file instead of those that the system trusts.
 - **The way back:** check out the earlier commit and ship it. Plan values entered since then stay. The backup is for the case that the data is wrong too; it goes back to a new folder, without what was entered later.
@@ -289,6 +335,6 @@ The first command sends the model to the server, which checks it, computes it wi
 - The first run over 1 million rows takes about 6 seconds on a 4-core cloud machine, half of that to load the file. A later delivery costs its own size plus one pass over the keys of each `bestand`.
 - A table that reads only tables, not `rohdaten`, is computed in full whenever one of them changes.
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
-- One path per table. All rows pass through memory as text, also those of Parquet files.
+- One path per table. All rows pass through memory as text, also those of Parquet files and databases.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.
 - `einheit` is not shown yet.

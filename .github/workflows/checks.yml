@@ -67,6 +67,13 @@ jobs:
           "$exe" --version
           echo "JSSDB_DUCKDB=$exe" >> "$GITHUB_ENV"
 
+      # The images of both systems bring one along. Tests start it for themselves.
+      - name: Find PostgreSQL
+        run: |
+          bin="${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)}"
+          "$bin/postgres" --version
+          echo "JSSDB_POSTGRES=$bin" >> "$GITHUB_ENV"
+
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast -- $(printf -- '--skip %s ' $TIMING_TESTS)
 
