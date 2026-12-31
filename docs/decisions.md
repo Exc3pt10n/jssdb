@@ -48,7 +48,9 @@ server gives back has not been measured. It is C code under the MIT license, lik
 with 3 million rows that loaded every 30 seconds while 200 people worked needed about 100 MB, but held more each time, until the
 system ended it at a limit of 1 GB after three minutes. Now pieces from 1 MiB on go back at once, and the rest after each run
 (`jssdb-hardware`). No slowdown could be measured. With mimalloc memory did not grow either, but 500 people at once took up to 900 MB,
-because every connection has a thread of its own. `jssdb serve` does not do this yet.
+because every connection has a thread of its own. `jssdb serve` does the same, and gives back the rest after each checkpoint: with 3 million
+rows, 300,000 of them replaced every one and a half seconds, 50 single `INSERT`s and 20 sums a second, it held 60 to 165 MB instead of 330 to 430.
+There it did not grow without end before either.
 
 **Dates are integers with a note.** The schema says what the integers stand for, and plans do not
 know. New types in plans would have meant changes in every backend for the same machine code. The price is that a

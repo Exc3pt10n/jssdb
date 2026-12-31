@@ -203,6 +203,8 @@ impl Tables {
         w.checkpoint(self);
         while woken.recv().is_ok() {
             w.checkpoint(self);
+            // Writing the table files anew took a lot of it.
+            jssdb_hardware::give_back_memory();
         }
     }
 

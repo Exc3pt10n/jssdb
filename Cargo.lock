@@ -1601,6 +1601,7 @@ name = "jssdb-server"
 version = "0.1.0"
 dependencies = [
  "jssdb-execution",
+ "jssdb-hardware",
  "jssdb-jqir",
  "jssdb-optimizer",
  "jssdb-parquet",

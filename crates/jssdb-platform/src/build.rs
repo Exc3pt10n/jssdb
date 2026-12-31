@@ -13,7 +13,7 @@ use crate::steps::{self, Progress, STEPS, Work, origin};
 use crate::connect::{HASHES, Links, Sent, rows};
 use crate::model::{Journal, Kind, Origin, Planning, Project, Since, Table, Topic, Type, Update};
 use jssdb_persist::Store;
-use jssdb_storage::{Column, Database, Room, Table as Stored};
+use jssdb_storage::{Column, Database, Room, Table as Stored, Zones};
 use jssdb_types::{Cancel, DataType, Field, Meaning, Schema, Value};
 use std::collections::hash_map::Entry;
 use std::io::{ErrorKind, Read};
@@ -50,7 +50,7 @@ fn any_number_at_once(raw: &Table, t: &Table, sql: &str, db: &Database) -> bool 
 /// So many rows of a stream are computed at once.
 const AT_ONCE: usize = 1 << 20;
 
-/// The numbers of the deliveries of larger tables are not kept in memory.
+/// The numbers of the deliveries of larger tables are not kept in memory, even if it is asked for new rows every few seconds.
 const KEPT: usize = 1 << 24;
 
 /// A larger log is folded into table files after a run.
@@ -267,15 +267,33 @@ fn held(t: &Stored, room: Room) -> usize {
     if t.columns().iter().all(Column::is_loaded) { all } else { all.min(room.bytes) }
 }
 
-/// Some rows of a table. Columns that are not loaded stay so.
-fn only(t: &Stored, rows: Range<usize>) -> jssdb_types::Result<Stored> {
+/// Some rows of a table. A small part of a large one is read by itself: a delivery must not take longer or need more
+/// memory because of all those before it. Otherwise columns that are not loaded stay so.
+fn only(t: &Stored, rows: Range<usize>, room: Room) -> jssdb_types::Result<Stored> {
     if t.columns().iter().all(Column::is_loaded) {
         return t.select(&[rows]);
+    }
+    if rows.len() <= t.rows() / 2 && let Some(part) = read_part(t, rows.clone(), room.bytes / 4)? {
+        return Ok(part);
     }
     let others = [0..rows.start, rows.end..t.rows()];
     let mut t = t.clone();
     t.remove(&others.into_iter().filter(|r| !r.is_empty()).collect::<Vec<_>>())?;
     Ok(t)
+}
+
+/// These rows in memory, unless they take more than `most` bytes.
+fn read_part(t: &Stored, rows: Range<usize>, most: usize) -> jssdb_types::Result<Option<Stored>> {
+    let all: Vec<usize> = (0..t.columns().len()).collect();
+    let mut part = Stored::from_rows(t.schema().fields.clone(), &[])?;
+    for r in pieces(rows.len()) {
+        let piece = rows.start + r.start..rows.start + r.end;
+        part.append(&Stored::new(t.schema().clone(), t.read_rows(&all, &[piece])?)?)?;
+        if part.columns().iter().map(Column::heap_bytes).sum::<usize>() > most {
+            return Ok(None);
+        }
+    }
+    Ok(Some(part))
 }
 
 /// All rows, some thousands at a time.
@@ -290,19 +308,45 @@ fn deliveries(t: &Stored) -> Result<Deliveries, String> {
     let (Some(numbers), Some(sums)) = (t.schema().index_of(DELIVERY), t.schema().index_of(CHECKSUM)) else { return Ok(Vec::new()) };
     let mut out = Deliveries::new();
     for rows in pieces(t.rows()) {
-        let columns = t.read_rows(&[numbers], std::slice::from_ref(&rows)).map_err(storage)?;
-        let Some(values) = columns[0].data().integers(0..rows.len()) else { return Ok(Vec::new()) };
-        for (row, n) in rows.zip(values.iter()) {
+        // Most pieces are from one delivery, and the file says so without them being read.
+        if let (Some(n), Some((last, m, _))) = (only_number(&t.columns()[numbers], &rows), out.last_mut()) && n == *m {
+            last.end = rows.end;
+            continue;
+        }
+        let read = |column: usize| t.read_rows(&[column], std::slice::from_ref(&rows)).map(|mut c| c.remove(0)).map_err(storage);
+        let (column, mut named) = (read(numbers)?, None);
+        let Some(values) = column.data().integers(0..rows.len()) else { return Ok(Vec::new()) };
+        for (i, n) in values.iter().enumerate() {
+            let row = rows.start + i;
             match out.last_mut() {
                 Some((rows, last, _)) if last == n => rows.end = row + 1,
                 _ => {
-                    let sum = t.read_rows(&[sums], &[Range { start: row, end: row + 1 }]).map_err(storage)?;
-                    out.push((row..row + 1, *n, sum[0].get(0).to_string()));
+                    let named = match &mut named {
+                        Some(c) => c,
+                        none => none.insert(read(sums)?),
+                    };
+                    out.push((row..row + 1, *n, named.get(i).to_string()));
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// The number that all these rows of a stored column have, if its zones tell.
+fn only_number(c: &Column, rows: &Range<usize>) -> Option<i64> {
+    let mut one = None;
+    for (zones, which) in c.stored_zones(rows.clone()).ok()? {
+        let Zones::Int64(zones) = zones else { return None };
+        for z in zones.get(which)? {
+            let (least, most) = (*z)?;
+            if least != most || one.is_some_and(|n| n != least) {
+                return None;
+            }
+            one = Some(least);
+        }
+    }
+    one.filter(|_| !c.may_have_nulls())
 }
 
 fn storage(e: jssdb_types::Error) -> String {
@@ -384,7 +428,7 @@ fn load_raw(
             What::Part(_, added) => (old, Some(added)),
         };
         if let Some(added) = added {
-            notes.warnings.extend(repeated::warnings(p, name, t, before, added)?);
+            notes.warnings.extend(repeated::warnings(p, name, t, before, added, room)?);
         }
     }
     c.warnings.extend(notes.warnings);
@@ -1153,9 +1197,10 @@ fn derive(
                 });
             }
             for rows in all {
-                input.insert(r, only(source, rows).map_err(storage)?);
                 let used: usize = new.iter().map(|t| held(t, room)).sum();
-                new.push(rows_within(name, &names, sql, &input, Room { bytes: room.bytes.saturating_sub(used), ..room }).map_err(wrong)?);
+                let left = Room { bytes: room.bytes.saturating_sub(used), ..room };
+                input.insert(r, only(source, rows, left).map_err(storage)?);
+                new.push(rows_within(name, &names, sql, &input, left).map_err(wrong)?);
             }
         }
     }
@@ -1262,8 +1307,8 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     progress.begin(raw.len() + order.len());
     for (name, t) in raw {
         progress.start(name, origin(t));
-        if db.table(name).is_some_and(|t| t.rows() <= KEPT) {
-            // Otherwise every run would read them from the file again.
+        if t.origin.as_ref().is_some_and(|o| o.is_quick()) && db.table(name).is_some_and(|t| t.rows() <= KEPT) {
+            // Runs every few seconds would read them from the file again, and there can be many small deliveries.
             db.load_some(name, &[0, 1], &Cancel::new()).map_err(storage)?;
         }
         let room = budget.left(&db);
@@ -1363,4 +1408,66 @@ pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
         let _ = store.checkpoint();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run looks at the new delivery alone, however many came before.
+    #[test]
+    fn a_small_part_is_read_without_the_rest() {
+        let path = std::env::temp_dir().join(format!("jssdb-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let fields = vec![Type::INTEGER.field("zahl", false), Type::TEXT.field("wort", true)];
+        let row = |i: usize| vec![Value::Int64(i as i64 * 7), if i % 5 == 0 { Value::Null } else { Value::Utf8(format!("w{}", i % 300)) }];
+        let rows: Vec<_> = (0..200_000).map(row).collect();
+        Store::open(&path).unwrap().create_table("t", Stored::from_rows(fields, &rows).unwrap()).unwrap();
+        let store = Store::open(&path).unwrap();
+        let t = store.database().table("t").unwrap();
+        let room = |bytes| Room { bytes, ..store.database().loading_room() };
+        for (part, bytes, alone) in [(60_000..140_000, usize::MAX, true), (199_999..200_000, usize::MAX, true), (0..150_000, usize::MAX, false), (60_000..140_000, 1000, false)] {
+            let some = only(t, part.clone(), room(bytes)).unwrap();
+            assert!(t.columns().iter().all(|c| !c.is_loaded()), "{part:?}");
+            assert_eq!(some.columns().iter().all(Column::is_loaded), alone, "{part:?} with {bytes} bytes");
+            let got = rows_at(&some, &[Range { start: 0, end: some.rows() }]).unwrap();
+            assert!(got == rows[part.clone()], "{part:?}");
+        }
+        drop(store);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    /// Large and small ones, some in the file and some in the log, also after rows are gone.
+    #[test]
+    fn deliveries_are_found_without_loading_columns() {
+        let path = std::env::temp_dir().join(format!("jssdb-deliveries-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let fields = vec![Type::INTEGER.field(DELIVERY, false), Type::TEXT.field(CHECKSUM, false)];
+        let table = |sizes: &[(i64, usize)]| {
+            let rows: Vec<_> = sizes.iter().flat_map(|(n, size)| (0..*size).map(move |_| vec![Value::Int64(*n), Value::Utf8(format!("sum {n}"))])).collect();
+            Stored::from_rows(fields.clone(), &rows).unwrap()
+        };
+        Store::open(&path).unwrap().create_table("t", table(&[(1, 200_000), (2, 1), (3, 65_536), (4, 10), (7, 140_000)])).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let mut want = vec![(1, 200_000), (2, 1), (3, 65_536), (4, 10), (7, 140_000)];
+        let check = |store: &Store, want: &[(i64, usize)]| {
+            let t = store.database().table("t").unwrap();
+            let got: Vec<_> = deliveries(t).unwrap();
+            let mut end = 0;
+            let want: Vec<_> = want.iter().map(|(n, size)| { end += size; (end - size..end, *n, format!("sum {n}")) }).collect();
+            assert_eq!(got, want);
+            assert!(t.columns().iter().all(|c| !c.is_loaded()));
+        };
+        check(&store, &want);
+        store.append("t", &table(&[(8, 70_000), (9, 3)])).unwrap();
+        want.extend([(8, 70_000), (9, 3)]);
+        check(&store, &want);
+        store.replace_rows("t", &[5..100_000, 200_000..200_001], &table(&[(10, 5)])).unwrap();
+        want[0].1 -= 99_995;
+        want.remove(1);
+        want.push((10, 5));
+        check(&store, &want);
+        drop(store);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
 }

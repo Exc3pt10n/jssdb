@@ -690,6 +690,7 @@ fn report_damage(e: &jssdb_persist::Error) {
 
 /// With a store, clients may change its tables.
 fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
+    jssdb_hardware::return_large_memory();
     let mut options = jssdb_server::Options::default();
     if o.timeout.is_some() {
         options.query_timeout = o.limit();

@@ -15,3 +15,4 @@ jssdb-execution.workspace = true
 jssdb-optimizer.workspace = true
 jssdb-sql.workspace = true
 jssdb-persist.workspace = true
+jssdb-hardware.workspace = true
