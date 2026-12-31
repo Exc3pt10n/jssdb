@@ -326,7 +326,7 @@ fn state<'a>(planned: impl Iterator<Item = (&'a Key, &'a i64)>) -> String {
 #[derive(Debug)]
 pub struct Actual {
     pub sums: BTreeMap<Key, i64>,
-    texts: Vec<HashMap<String, String>>,
+    pub(crate) texts: Vec<HashMap<String, String>>,
     /// The day of the `Stammdaten`. On another one both may differ.
     pub day: i64,
 }
@@ -855,8 +855,17 @@ pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result
 /// Set many values at once, all or nothing. What is locked or beyond the rights stays, and the
 /// message says so. Texts that were `typed` are compared with what they may have meant.
 #[allow(clippy::too_many_arguments, reason = "all of it is known to the callers already")]
-pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>, (planned, actual): (&BTreeMap<Key, i64>, &Actual), (gate, typed): (&Gate, bool), user: &str, store: &mut Store) -> Result<Done, Refused> {
-    let (plan, db) = (planning(p, name, version)?, store.database());
+pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>, old: (&BTreeMap<Key, i64>, &Actual), gate: (&Gate, bool), user: &str, store: &mut Store) -> Result<Done, Refused> {
+    let (entries, notes) = weigh(p, (name, version), new, old, gate, store.database())?;
+    if !entries.is_empty() {
+        append(name, version, &entries, user, store)?;
+    }
+    Ok(Done { message: format!("geänderte Werte: {}.{notes}", entries.len()), entries })
+}
+
+/// What `set` would write, and what it says about the values that stay. Changes nothing.
+pub fn weigh(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>, (planned, actual): (&BTreeMap<Key, i64>, &Actual), (gate, typed): (&Gate, bool), db: &Database) -> Result<(Vec<Written>, String), Refused> {
+    let plan = planning(p, name, version)?;
     let locks = Locks::read(name, plan, version, db);
     let (mut entries, mut locked, mut beyond, mut beside) = (Vec::new(), Vec::new(), 0, 0);
     for (key, v) in new {
@@ -891,22 +900,19 @@ pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>,
     }
     // With more, the form could not be shown any longer, and nobody could take it back.
     fits_form(actual.sums.keys().chain(planned.keys()).map(|k| &k.0).filter(|k| plan.shows(k.as_slice()) && gate.holds(k.as_slice())).chain(entries.iter().map(|e| &e.0)), plan.traits.len())?;
-    if !entries.is_empty() {
-        append(name, version, &entries, user, store)?;
-    }
-    let mut message = format!("geänderte Werte: {}.", entries.len());
+    let mut notes = String::new();
     // The form shows which columns the model closes, but a lock may surprise.
     let locked = locked.iter().filter(|k| locks.by_hand(&k.0)).count();
     if locked > 0 {
-        message.push_str(&format!(" Gesperrt und deshalb geblieben: {locked}."));
+        notes.push_str(&format!(" Gesperrt und deshalb geblieben: {locked}."));
     }
     if beside > 0 {
-        message.push_str(&format!(" Nicht Teil dieser Planung und deshalb ausgelassen: {beside}."));
+        notes.push_str(&format!(" Nicht Teil dieser Planung und deshalb ausgelassen: {beside}."));
     }
     if beyond > 0 {
-        message.push_str(" Werte außerhalb deiner Rechte sind geblieben.");
+        notes.push_str(" Werte außerhalb deiner Rechte sind geblieben.");
     }
-    Ok(Done { message, entries })
+    Ok((entries, notes))
 }
 
 /// Undo an entry with new differences, all or nothing. Refused if any of its values has changed since.

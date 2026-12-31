@@ -92,4 +92,4 @@ pub mod shipping {
     pub use crate::ship::{Client, Files, files, version};
 }
 pub use web::{Options, serve};
-pub use workbook::{load, save};
+pub use workbook::{Preview, load, preview as preview_file, save};

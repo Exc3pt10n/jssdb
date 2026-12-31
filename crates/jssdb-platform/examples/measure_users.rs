@@ -348,8 +348,29 @@ fn phase((at, tls): (&str, &Option<ClientConfig>), password: &str, people: usize
         Arc::new(c)
     });
     let began = Instant::now();
-    let cookies: Vec<_> = (1..=people).map(|i| { let c = own(); Ok((Browser::sign_in(at, &c, &format!("u{i}"), password)?, c)) }).collect::<Result<_, Fail>>()?;
+    // All at the same time, as a team in the morning. Somebody who has a session meanwhile looks at something.
+    let first = Browser { at, tls: own(), from: began, cookie: Browser::sign_in(at, &own(), "u0", password)?, log: &Log::default() };
+    let began = Instant::now();
+    let (cookies, looks) = std::thread::scope(|s| {
+        let all: Vec<_> = (1..=people).map(|i| s.spawn({ let c = own(); move || Ok((Browser::sign_in(at, &c, &format!("u{i}"), password)?, c, began.elapsed())) })).collect();
+        let mut looks = Vec::new();
+        loop {
+            let one = Instant::now();
+            first.send("GET", "/api/planung", &[("name", "absatz"), ("version", "plan")])?;
+            looks.push(one.elapsed());
+            if all.iter().all(std::thread::ScopedJoinHandle::is_finished) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let all: Vec<_> = all.into_iter().map(|t| t.join().map_err(|_| "a sign-in broke off")?).collect::<Result<_, Fail>>()?;
+        Ok::<_, Fail>((all, looks))
+    })?;
     let signed_in = began.elapsed().as_secs_f64();
+    let (mut waits, mut looks): (Vec<Duration>, _) = (cookies.iter().map(|c| c.2).collect(), looks);
+    waits.sort_unstable();
+    looks.sort_unstable();
+    println!("\n{people} sign-ins at once: median {:?}, last {signed_in:.1} s. Opening a planning meanwhile: median {:?}, longest {:?}", waits[people / 2], looks[looks.len() / 2], looks[looks.len() - 1]);
     let log = Log::default();
     let from = Instant::now() + RUSH;
     let c = own();
@@ -359,7 +380,7 @@ fn phase((at, tls): (&str, &Option<ClientConfig>), password: &str, people: usize
     let end = from + Duration::from_secs(seconds);
     let mut run = None;
     let saved: i64 = std::thread::scope(|s| {
-        let all: Vec<_> = cookies.into_iter().enumerate().map(|(i, (cookie, tls))| {
+        let all: Vec<_> = cookies.into_iter().enumerate().map(|(i, (cookie, tls, _))| {
             let log = &log;
             s.spawn(move || {
                 let b = Browser { at, tls, from, cookie, log };
@@ -376,7 +397,7 @@ fn phase((at, tls): (&str, &Option<ClientConfig>), password: &str, people: usize
         all.into_iter().map(|t| t.join().unwrap()).sum()
     });
     let (now, most, after) = used(pid);
-    println!("\n{people} people, signed in within {signed_in:.1} s, for {seconds} s{}: processor {:.0} %, memory {now:.0} MB, at most {most:.0} MB so far", run.map_or(String::new(), |(s, t)| format!(", a run took {t:.1} s ({s})")), (after - cpu) / (RUSH.as_secs() + seconds) as f64 * 100.0);
+    println!("\n{people} people, for {seconds} s{}: processor {:.0} %, memory {now:.0} MB, at most {most:.0} MB so far", run.map_or(String::new(), |(s, t)| format!(", a run took {t:.1} s ({s})")), (after - cpu) / (RUSH.as_secs() + seconds) as f64 * 100.0);
     println!("{:<32}{:>7}{:>9}{:>9}{:>9}  (ms)", "", "number", "median", "95 %", "longest");
     for (what, times) in log.times.lock().unwrap().iter_mut() {
         times.sort_by(f64::total_cmp);
