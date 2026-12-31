@@ -44,6 +44,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `uebersichten/` | Several reports on one page, optional |
 | `planungen/` | What can be planned |
 | `funktionen/` | Queries that compute planned values, optional |
+| `kurse/` | Which table converts currencies or units, optional |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
 | `zugang/` | Users with hashed passwords, the databases with theirs, and the log of [changes](#who-changed-what). Keeps itself out of Git |
@@ -108,7 +109,8 @@ kennzahlen:
 
 - Each cell of a report shows its unit. Where several come together stands `*` instead of a sum, and formulas with it stay empty. An unknown unit differs from every other one. Rows without a value do not count.
 - In the Excel file the unit is part of the number format, so the cell stays a number. The CSV file has only the numbers, so put the unit into `zeilen` there. A chart draws each unit by itself.
-- Nothing is converted. Do that in the SQL of the table, for example with a table of exchange rates. Such a figure cannot be planned or used with `kumuliert`.
+- Nothing is converted unless a report [says so](#converting-currencies-and-units). Such a figure cannot be used with `kumuliert`.
+- A planning of such a figure needs the `Merkmal` of the unit among its `merkmale` or in their `stammdaten`, so that each planned value has one unit; if a table of the view has it as a column, it must be among the `merkmale`. The form shows the unit below each field. Sums of different units are `*` and cannot be spread. Beside `ist` in a report, plan and deviation have units by the same rules.
 
 Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbooks and `.parquet` as Parquet. Neither has the four keys from `trennzeichen` to `zeichensatz`. A workbook can have `blatt: "Kosten 2027"`, otherwise the first sheet is read; with `vorschlag` that is `--blatt`. `kopfzeile: 3` says in which line the headings are, if not in the first one that has content. A cell counts as it is shown, so formulas deliver their last saved results.
 
@@ -181,6 +183,28 @@ planen: {von: 202701, bis: 202712}
 ```
 
 `zeigen` leaves out all other columns, also from the sums. `planen` closes those outside of it for entries, sums that are spread, functions, Excel files and **Ist-Werte übernehmen**; it must lie within `zeigen`. Without `planen`, all that is shown can be planned. One of the two ends is enough. With both ends, and if the `merkmal` has `erlaubt: monate`, a list or `{von, bis}`, all these columns are there from the beginning, and a sum of everything can be spread over a year that is still empty. A change of the limits deletes nothing.
+
+### Converting currencies and units
+
+A table with rates is a `bestand` like every other, loaded from a file or a database. A file in `kurse/` says how to read it:
+
+```yaml
+kurse: wechselkurse
+merkmal: waehrung            # the unit of the rows, named by a figure as einheit: {merkmal: waehrung}
+tabelle: kurstabelle         # schluessel: [von, nach, gueltig_ab], kennzahlen: {kurs: "dezimal(12,6)"}
+von: von                     # 1 von = kurs nach
+nach: nach
+faktor: kurs
+ab: gueltig_ab               # optional: a rate holds from here until the next one
+```
+
+A report then has `umrechnung: {kurse: wechselkurse, in: EUR, zum: buchungsdatum}`. With `in: [EUR, USD]` readers can choose, and also see the figures unconverted.
+
+- `zum` is the `merkmal` of the view whose value picks the rate, a day or a month of the same type as `ab`. Without it, and only if `ab` is a date, the rate of the `stichtag` or of today counts.
+- Other keys of the table must match too. With `[material, von, nach]` each material has its own weight per piece.
+- All figures of the report with their unit in this `merkmal` are converted, also planned ones, maxima and averages. The planning must know the `merkmale` that are needed.
+- **Each row is converted and rounded by itself,** to the decimal places of the figure, so the sums are the same in every layout. Against a sum that is converted at once they can differ by cents.
+- **A row without a rate keeps its value and its unit.** Sums with it are `*`, so a missing rate shows. Rates are only used in the direction in which they are stored: for the other one, or for a way through a third currency, let the SQL of the table write further rows.
 
 A report can show what is planned beside `ist`. The planning must build on the same view, and the rows and columns must be its `Merkmale` or attributes of them. Drafts are never shown. Whoever may see the report sees these values too, limited by the `werte` of their role.
 

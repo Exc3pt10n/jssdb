@@ -42,8 +42,12 @@ pub fn filters_text(p: &Project, r: &Report) -> Vec<String> {
         let order = if s.descending { "größte" } else { "kleinste" };
         format!("{}: höchstens {most}, {order} zuerst nach {}", trait_label(p, &r.rows[0].0), measure_label(p, &r.view.0, &r.computed, &s.by))
     }));
+    let converted = r.convert.as_ref().map(|c| {
+        let at = c.at.as_ref().map_or(String::new(), |a| format!(", Kurs nach {}", trait_label(p, &a.0)));
+        format!("umgerechnet in {}{at}", c.to[0].0)
+    });
     let day = (r.any_day || r.day.is_some()).then(|| format!("Stichtag: {}", format_date(r.day.unwrap_or_else(today))));
-    day.into_iter().chain(r.filters.iter().map(one)).chain(cut).collect()
+    day.into_iter().chain(r.filters.iter().map(one)).chain(cut).chain(converted).collect()
 }
 
 fn headings(p: &Project, of: &Report, r: &Pivot) -> Vec<String> {

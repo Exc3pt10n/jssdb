@@ -274,7 +274,7 @@ function choiceOf(chosen) {
     if (n === "filter") filters.set(v, (last = []));
     else if (["wert", "von", "bis"].includes(n)) last?.push([n, v]);
   }
-  const order = [...chosen].filter(([n]) => ["sortiert", "richtung", "hoechstens"].includes(n));
+  const order = [...chosen].filter(([n]) => ["sortiert", "richtung", "hoechstens", "in"].includes(n));
   return { kind: chosen.get("diagramm"), day: chosen.get("stichtag"), order, layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
 }
 
@@ -375,6 +375,7 @@ function reportActions(name, chosen, r) {
     if (filter) line.append(filterBox([name], of, label, filter, filters, day, () => go(layout)));
     box.append(line);
   }
+  const unit = order.filter(([n]) => n === "in");
   const names = r.namen.flatMap((n, i) => (n ? [[n, r.kennzahlen[i]]] : []));
   if (names.length) {
     const [by = "", way = "absteigend", most = null] = r.sortierung ?? [];
@@ -384,7 +385,7 @@ function reportActions(name, chosen, r) {
     const limit = el("input", { type: "number", min: 1, max: 1000, placeholder: "alle", ariaLabel: `Wie viele Werte von ${r.zeilen[0]}`, value: most ?? "" });
     const sort = () => {
       if (!limit.reportValidity()) return;
-      go(layout, kind, field.value ? [["sortiert", field.value], ["richtung", direction.value], ...(limit.value ? [["hoechstens", limit.value]] : [])] : [["sortiert", ""]]);
+      go(layout, kind, [...unit, ...(field.value ? [["sortiert", field.value], ["richtung", direction.value], ...(limit.value ? [["hoechstens", limit.value]] : [])] : [["sortiert", ""]])]);
     };
     for (const input of [field, direction, limit]) input.addEventListener("change", sort);
     direction.disabled = limit.disabled = !by;
@@ -400,8 +401,15 @@ function reportActions(name, chosen, r) {
   const now = kindOf(chosen, r);
   const select = el("select", {}, ...kinds.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
   select.addEventListener("change", () => go(layout, select.value === (r.diagramm ?? "tabelle") ? null : select.value));
+  const extra = [];
+  if (r.umrechnung) {
+    const [now, all] = r.umrechnung;
+    const units = el("select", {}, ...[...all.map((u) => [u, u]), ["", "nicht umrechnen"]].map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
+    units.addEventListener("change", () => go(layout, kind, [...(units.value === all[0] ? [] : [["in", units.value]]), ...order.filter(([n]) => n !== "in")]));
+    extra.push(el("label", {}, "Umrechnen in ", units));
+  }
   const date = r.stichtag ? [dayField(r.stichtag, (on) => go(layout, kind, order, on))] : [];
-  return [...date, el("label", {}, "Diagramm ", select), save("xlsx", "Als Excel-Datei"), save("csv", "Als CSV-Datei"), box];
+  return [...date, el("label", {}, "Diagramm ", select), ...extra, save("xlsx", "Als Excel-Datei"), save("csv", "Als CSV-Datei"), box];
 }
 
 /** Filters as they are sent. */
@@ -776,7 +784,7 @@ function showMask(at, m, unasked = false) {
   else if (possible !== at.possible) keepFields($("aktionen"), () => $("aktionen").replaceChildren(...actions));
   at.possible = possible;
 
-  const field = ([actual, plan, drafted, fixed], key, row, column) => {
+  const field = ([actual, plan, drafted, fixed, unit = ""], key, row, column) => {
     const input = el("input", { value: plan, inputMode: "decimal", autocomplete: "off" });
     input.ariaLabel = `Plan ${key.map((k) => k[0]).join(", ")}`;
     input.dataset.at = `${row}/${column}`;
@@ -792,7 +800,7 @@ function showMask(at, m, unasked = false) {
     // A field that was filled again after an answer sends no "change", so leaving it counts too.
     for (const event of ["change", "blur"]) input.addEventListener(event, () => save(at, key, input));
     const className = isSum(key) ? "plan summe" : drafted ? "plan entwurf" : "plan";
-    return el("td", { className: about.length ? `${className} kommentiert` : className }, input, el("span", { className: "ist", textContent: actual }));
+    return el("td", { className: about.length ? `${className} kommentiert` : className }, input, el("span", { className: "ist", textContent: `${actual} ${unit}`.trim() }));
   };
   const top = el("tr", {}, ...m.zeilen.map((z) => head(z, { className: "links" })));
   m.werte.forEach(([shown, value], column) => {

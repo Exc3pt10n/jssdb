@@ -5,7 +5,7 @@ use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::locks::{LOCKS, Locks, lock};
 use crate::export::{self, filters_text, measure_label, trait_label};
 use crate::model::{Chart, Input, Journal, Limit, Overview, Project, Report, Show, Sort};
-use crate::planning::{Actual, Cell, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, mask_of, planning, publish, spread, take_back, trait_value as typed};
+use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, mask_of, planning, publish, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::{Change, Load, checksum, compute, load_own};
@@ -891,6 +891,7 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
             ("wert", Some(Limit::Values(all))) => all.push(v()),
             ("von", Some(limit)) => *limit = Limit::Range(Some(v()), if let Limit::Range(_, to) = limit { to.take() } else { None }),
             ("bis", Some(limit)) => *limit = Limit::Range(if let Limit::Range(from, _) = limit { from.take() } else { None }, Some(v())),
+            ("in", _) => out.unit = Some(v().0),
             ("sortiert", _) => out.sort = Some(Some(Sort { by: v().0, descending: true, most: None, line: 0 }).filter(|s| !s.by.is_empty())),
             ("richtung" | "hoechstens", _) => {
                 let Some(Some(sort)) = &mut out.sort else { return Err(wrong(format!("'{n}' braucht 'sortiert' davor"))) };
@@ -1069,7 +1070,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"stichtag\":{}}}",
+        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{},\"stichtag\":{}}}",
         text(&shown.title),
         report_traits(p, name, shown),
         list(filters_text(p, shown).iter().map(|f| text(f))),
@@ -1089,6 +1090,10 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         shown.sort.as_ref().map_or("null".into(), |s| {
             list([text(&s.by), text(if s.descending { "absteigend" } else { "aufsteigend" }), s.most.map_or("null".into(), |n| n.to_string())])
         }),
+        // The unit now, and all that the model names.
+        p.reports.get(name).and_then(|r| r.convert.as_ref()).map_or("null".into(), |c| {
+            list([text(shown.convert.as_ref().map_or("", |c| &c.to[0].0)), list(c.to.iter().map(|t| text(&t.0)))])
+        }),
         // Only if one can choose another one.
         if shown.any_day { text(&jssdb_types::time::format_date(shown.day.unwrap_or_else(today))) } else { "null".into() },
     )
@@ -1103,7 +1108,13 @@ fn mask_json(p: &Project, view: &str, m: &Mask) -> String {
             (false, true) => ",false,true",
             (true, true) => ",true,true",
         };
-        format!("[{},{}{more}]", number(c.actual), number(c.plan))
+        // Without a `*` the sum would look as if there was nothing below it.
+        let unit = match c.unit {
+            CellUnit::Same => String::new(),
+            CellUnit::One(i) => format!("{}{}", if more.is_empty() { ",false,false," } else if c.fixed { "," } else { ",false," }, text(&m.units[i])),
+            CellUnit::Several => r#","*""#.into(),
+        };
+        format!("[{},{}{more}{unit}]", number(c.actual), number(c.plan))
     };
     let shown = |keys: &[Value]| m.rows.iter().zip(keys).zip(&m.texts).map(|((f, v), t)| trait_value(Some(f), v, Some(t))).collect::<Vec<_>>();
     let line = |(keys, cells, sum): &(Vec<Value>, Vec<Cell>, Cell), more: &str| {

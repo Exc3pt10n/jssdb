@@ -9,7 +9,7 @@ use crate::calendar::{Derived, Part};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, Validity, ViewQuery, hint};
+use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Rates, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, Validity, ViewQuery, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::{Meaning, Value};
@@ -80,7 +80,7 @@ impl Project {
         })
     }
 
-    fn measure(&self, view: &str, measure: &str) -> Option<&crate::model::Field> {
+    pub fn measure(&self, view: &str, measure: &str) -> Option<&crate::model::Field> {
         self.view_measures(view).into_iter().find(|f| f.name == measure)
     }
 
@@ -597,6 +597,76 @@ impl Checker<'_> {
         }
     }
 
+    fn rates(&mut self, name: &str, r: &Rates) {
+        let (p, file) = (self.p, format!("kurse/{name}.yaml"));
+        self.known(&file, "das Merkmal", &r.of, &p.traits.keys().cloned().collect::<Vec<_>>());
+        let Some(t) = p.tables.get(&r.table.0) else {
+            let hint = hint(&r.table.0, p.tables.keys().map(String::as_str));
+            return self.problem(&file, r.table.1, format!("die Tabelle '{}' gibt es nicht{hint}", r.table.0));
+        };
+        if t.kind != Kind::State {
+            return self.problem(&file, r.table.1, "die Tabelle mit Kursen muss ein Bestand sein, damit jeder Kurs nur einmal da ist");
+        }
+        let keys: Vec<String> = t.key.iter().map(|k| k.0.clone()).collect();
+        let ty = |n: &str| p.traits.get(n).map(|t| t.ty);
+        for column in [Some(&r.from), Some(&r.to), r.since.as_ref()].into_iter().flatten() {
+            self.known(&file, "im Schlüssel der Tabelle das Merkmal", column, &keys);
+        }
+        for column in [&r.from, &r.to] {
+            if keys.contains(&column.0) && ty(&column.0) != ty(&r.of.0) {
+                self.problem(&file, column.1, format!("'{}' braucht denselben Typ wie '{}'", column.0, r.of.0));
+            }
+        }
+        if r.from.0 == r.to.0 || r.since.as_ref().is_some_and(|s| s.0 == r.from.0 || s.0 == r.to.0) {
+            self.problem(&file, r.line, "'von', 'nach' und 'ab' müssen verschiedene Spalten sein");
+        }
+        let numbers: Vec<String> = t.fields.iter().filter(|f| crate::convert::decimals(f.ty).is_some()).map(|f| f.name.clone()).collect();
+        self.known(&file, "eine Dezimalzahl oder ganze Zahl", &r.factor, &numbers);
+    }
+
+    /// Whether a report can find a rate for each row, also for planned ones.
+    fn convert(&mut self, file: &str, r: &Report, columns: &Columns) {
+        let (p, Some(c)) = (self.p, &r.convert) else { return };
+        let Some(rates) = p.rates.get(&c.rates.0) else {
+            let hint = hint(&c.rates.0, p.rates.keys().map(String::as_str));
+            return self.problem(file, c.rates.1, format!("die Kurse '{}' gibt es nicht{hint}", c.rates.0));
+        };
+        let ty = |n: &str| p.traits.get(n).map(|t| t.ty);
+        for (to, line) in &c.to {
+            if ty(&rates.of.0).is_some_and(|ty| crate::access::value(to, ty).is_none()) {
+                self.problem(file, *line, format!("'{to}' ist kein Wert für '{}'", rates.of.0));
+            }
+        }
+        match (&rates.since, &c.at) {
+            (Some((since, _)), None) if ty(since) != Some(Type::DATE) => {
+                self.problem(file, c.rates.1, format!("die Kurse gelten ab '{since}'. Nenne mit 'zum' das Merkmal der Sicht, dessen Wert zählt"));
+            }
+            (Some((since, _)), Some((at, line))) if ty(since) != ty(at) => {
+                self.problem(file, *line, format!("'{at}' braucht denselben Typ wie '{since}', ab dem die Kurse gelten"));
+            }
+            (None, Some((_, line))) => self.problem(file, *line, "'zum' geht nur mit Kursen, die ein 'ab' haben"),
+            _ => {}
+        }
+        let needs: Vec<String> = c.needs(p).into_iter().map(String::from).collect();
+        for n in &needs {
+            self.known(file, "für die Umrechnung das Merkmal", &(n.clone(), c.rates.1), &columns.traits);
+        }
+        for (plan, line, _) in &r.plans {
+            let Some(found) = p.plannings.get(plan) else { continue };
+            let has = p.plan_traits(found);
+            if p.figure(&r.view.0, &found.measure.0).is_some_and(|f| f.unit.as_ref() == Some(&rates.of.0)) && let Some(n) = needs.iter().find(|n| !has.contains(n)) {
+                self.problem(file, *line, format!("die Planung '{plan}' kennt '{n}' nicht, das die Umrechnung braucht"));
+            }
+        }
+        let mut converted = columns.measures.iter().filter(|m| p.figure(&r.view.0, m).is_some_and(|f| f.unit.as_ref() == Some(&rates.of.0))).peekable();
+        if converted.peek().is_none() {
+            self.problem(file, c.rates.1, format!("keine Kennzahl der Sicht hat ihre Einheit in '{}'. Das steht in der Tabelle: einheit: {{merkmal: {0}}}", rates.of.0));
+        }
+        for m in converted.filter(|m| p.measure(&r.view.0, m).is_some_and(|f| crate::convert::decimals(f.ty).is_none())) {
+            self.problem(file, c.rates.1, format!("'{m}' ist eine Gleitkommazahl und lässt sich nicht umrechnen. Nimm eine Dezimalzahl"));
+        }
+    }
+
     /// The table that says for each user which values of a `Merkmal` they may see.
     fn grant(&mut self, file: &str, of: &str, (table, line): &(String, usize)) {
         let p = self.p;
@@ -769,6 +839,9 @@ impl Checker<'_> {
                 }
             }
         }
+        for (name, r) in &p.rates {
+            self.rates(name, r);
+        }
         for (name, h) in &p.hierarchies {
             self.hierarchy(name, h);
         }
@@ -838,6 +911,7 @@ impl Checker<'_> {
                     self.problem(&file, at.max(*line), m);
                 }
             }
+            self.convert(&file, r, &c);
             for (plan, line, versions) in &r.plans {
                 let Some(found) = p.plannings.get(plan) else {
                     let hint = hint(plan, p.plannings.keys().map(String::as_str));
@@ -912,8 +986,17 @@ impl Checker<'_> {
                 }
             }
             self.known(&file, "die Kennzahl", &plan.measure, &c.measures);
-            if p.figure(&plan.view.0, &plan.measure.0).is_some() {
-                self.problem(&file, plan.measure.1, format!("'{}' lässt sich nicht planen, weil Summen darüber keinen Sinn ergeben, wegen 'zusammenfassen' oder verschiedener Einheiten", plan.measure.0));
+            if let Some(f) = p.measure(&plan.view.0, &plan.measure.0) {
+                if f.total.is_some() {
+                    self.problem(&file, plan.measure.1, format!("'{}' lässt sich nicht planen, weil Summen darüber keinen Sinn ergeben, wegen 'zusammenfassen'", plan.measure.0));
+                }
+                // Each planned value must have one unit, whatever the tables say about `ist`.
+                if let Some((unit, _)) = &f.unit_of
+                    && !plan.traits.iter().any(|(t, _)| t == unit)
+                    && (p.stored_columns(&plan.view.0).traits.contains(unit) || !p.plan_traits(plan).contains(unit))
+                {
+                    self.problem(&file, plan.measure.1, format!("die Einheit von '{}' steht in '{unit}'. Nimm '{unit}' in 'merkmale' auf, sonst ist offen, in welcher Einheit geplant wird", plan.measure.0));
+                }
             }
             if let Some(f) = journal_schema(p, plan).as_ref().and_then(|s| s.iter().find(|f| f.name == Journal::DIFFERENCE))
                 && f.ty != jssdb_types::DataType::Int64
@@ -1085,7 +1168,9 @@ pub fn plan_sql(p: &Project, name: &str, plan: &Planning, layers: &[&str], neede
     let list: Vec<_> = stored.traits.iter().chain(&stored.measures).map(|c| ident(c)).collect();
     // Names of versions in the model contain nothing to escape.
     let layers: Vec<_> = layers.iter().map(|v| format!("'{v}'")).collect();
-    let base = format!("(SELECT {} FROM {} WHERE {} IN ({}))", list.join(", "), ident(&Journal::table(name)), ident(Journal::VERSION), layers.join(", "));
+    // One row for each combination, because each would be rounded when it is converted.
+    let (difference, by) = (ident(Journal::DIFFERENCE), list[..list.len() - 1].join(", "));
+    let base = format!("(SELECT {by}, SUM({difference}) AS {difference} FROM {} WHERE {} IN ({}) GROUP BY {by})", ident(&Journal::table(name)), ident(Journal::VERSION), layers.join(", "));
     with_masters(p, within(p, base, &stored, reach), &stored, needed, day)
 }
 

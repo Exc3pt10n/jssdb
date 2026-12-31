@@ -3,10 +3,11 @@
 use crate::access::{LISTED, Reach, list_table};
 use crate::check::{limit_sql, running, texts, view_sql};
 use crate::database::{ident, query};
+use crate::convert::{UNIT, decimals};
 use crate::formula;
 use crate::hierarchy::{self, Tree};
-use crate::model::{Chart, Course, How, Limit, Project, Report, Sort, Type};
-use crate::planning::{Key, planned_by};
+use crate::model::{Chart, Convert, Course, How, Limit, Project, Report, Sort, Type};
+use crate::planning::{Key, planned_by, planned_with_unit};
 use crate::total::{Figure, Totals, Unit};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
@@ -57,6 +58,8 @@ pub struct Choice {
     pub filters: Vec<(String, Limit)>,
     /// `Some(None)` means the order of the `Merkmale`.
     pub sort: Option<Option<Sort>>,
+    /// One of the units that the model names for converting, or an empty text for those of the rows.
+    pub unit: Option<String>,
     /// Another day, if the report leaves it open.
     pub day: Option<i64>,
 }
@@ -83,6 +86,16 @@ pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String
     if let Some(column) = &choice.column {
         column.iter().try_for_each(allowed)?;
         r.column = column.clone().map(|t| (t, 0));
+    }
+    if let Some(unit) = &choice.unit {
+        let all = r.convert.take().ok_or("dieser Bericht rechnet nichts um")?;
+        if !unit.is_empty() {
+            let to: Vec<_> = all.to.iter().filter(|t| t.0 == *unit).cloned().collect();
+            if to.is_empty() {
+                return Err(format!("in '{unit}' lässt sich dieser Bericht nicht umrechnen"));
+            }
+            r.convert = Some(Convert { to, ..all });
+        }
     }
     if r.column.as_ref().is_none_or(|c| c.0 != Course::DAY) {
         r.course = None;
@@ -218,6 +231,12 @@ pub fn as_text(p: &Project, name: &str, day: Option<i64>, reach: &Reach, db: &Da
 const MAX_SERIES: usize = 8;
 
 impl Report {
+    /// How a `Kennzahl` is converted, if it is.
+    fn converts(&self, p: &Project, f: &Figure) -> Option<&Convert> {
+        let of = |c: &&Convert| p.rates.get(&c.rates.0).is_some_and(|r| f.unit.as_ref() == Some(&r.of.0));
+        self.convert.as_ref().filter(of)
+    }
+
     /// The report without some `Kennzahlen` and all that is computed from them or sorted by them.
     /// `None` if none is left.
     pub fn without(&self, p: &Project, hidden: &[&str]) -> Option<Report> {
@@ -364,7 +383,8 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         }
     }
     let measures: Vec<&str> = r.measures.iter().map(|(m, _)| m.as_str()).chain(hidden.iter().copied()).collect();
-    let special: Vec<Figure> = measures.iter().filter_map(|m| p.figure(&r.view.0, m)).collect();
+    let mut special: Vec<Figure> = measures.iter().filter_map(|m| p.figure(&r.view.0, m)).collect();
+    let converted = |f: &Figure| r.converts(p, f).is_some();
     // Of what does not add up, the query only says whether there is a value.
     let sums = measures.iter().map(|m| {
         let sum = if special.iter().any(|s| s.name == *m) { "MAX" } else { "SUM" };
@@ -391,13 +411,30 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         within.push_str(&format!(" AND {}", limit_sql(p, t, limit).map_err(|e| e.1)?));
     }
     let db = &db;
-    let over = special.iter().flat_map(|s| s.total.over.as_ref().map(|o| &o.0).into_iter().chain(&s.unit)).map(String::as_str);
-    let read: Vec<_> = needed.iter().chain(&more).copied().chain(over).collect();
+    let over = special.iter().flat_map(|s| s.total.over.as_ref().map(|o| &o.0).into_iter().chain(&s.unit)).cloned().collect::<Vec<_>>();
+    let read: Vec<_> = needed.iter().chain(&more).copied().chain(over.iter().map(String::as_str)).collect();
+    let value = |m: &str| {
+        let convert = special.iter().any(|f| f.name == m && converted(f));
+        p.measure(&r.view.0, m).filter(|_| convert).and_then(|f| decimals(f.ty))
+    };
+    let values: Vec<_> = measures.iter().map(|m| (*m, value(m))).collect();
+    for f in &mut special {
+        if r.converts(p, f).is_some() {
+            f.unit = Some(UNIT.into());
+        }
+    }
     // Nodes and what is left out are other sums than those over the last `Merkmale`.
     let plain = r.sort.is_none() && !r.rows.iter().any(|(t, _)| p.hierarchies.contains_key(t));
     let prefixes: Vec<usize> = if r.subtotals { (0..=r.rows.len()).collect() } else { vec![r.rows.len()] };
     let on = |day| {
-        let from = format!("{} AS sicht WHERE {within}", view_sql(p, &r.view.0, &read, day, reach));
+        let from = match &r.convert {
+            None => view_sql(p, &r.view.0, &read, day, reach),
+            Some(c) => {
+                let read: Vec<_> = read.iter().copied().chain(c.needs(p)).collect();
+                c.sql(p, &view_sql(p, &r.view.0, &read, day, reach), &read, &values, day)?
+            }
+        };
+        let from = format!("{from} AS sicht WHERE {within}");
         let mut result = query(&format!("SELECT {select} FROM {from} GROUP BY {by} ORDER BY {by}"), db)?;
         let totals = Totals::read(&traits, r.rows.len(), plain.then_some(&prefixes), &special, &mut result.rows, &result.schema.fields, &from, db)?;
         Ok((result, totals))
@@ -410,7 +447,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     // A view of several tables also has rows that say nothing about these Kennzahlen.
     result.rows.retain(|l| l[traits..].iter().any(|v| *v != Value::Null));
     if !r.plans.is_empty() {
-        beside(p, r, &by, (&within, &more), (day, reach), &mut result, db)?;
+        beside(p, r, &by, (&within, &more), (day, reach), &mut result, &mut totals, db)?;
     }
 
     let (rows, all) = (r.rows.len(), traits);
@@ -496,7 +533,8 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         hierarchy,
         places,
         units: units.into_iter().map(|(of, all)| {
-            let ty = p.figure(&r.view.0, &of).and_then(|f| p.traits.get(&f.unit?)).map_or(Type::TEXT, |t| t.ty);
+            // Behind the name may stand which plan it is.
+            let ty = p.figure(&r.view.0, of.split(' ').next().unwrap_or(&of)).and_then(|f| p.traits.get(&f.unit?)).map_or(Type::TEXT, |t| t.ty);
             (of, all, ty.field("einheit", true))
         }).collect(),
     })
@@ -532,7 +570,8 @@ fn several(days: &[i64], rows: usize, on: impl Fn(i64) -> Result<(QueryResult, T
 }
 
 /// Put what is planned behind the `Kennzahl` that it is for. Lines that only a plan has are added.
-fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), on: (i64, &Reach), to: &mut QueryResult, db: &Database) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), on: (i64, &Reach), to: &mut QueryResult, totals: &mut Totals, db: &Database) -> Result<(), String> {
     let all = needed.len();
     let actual: BTreeMap<Key, Vec<Value>> = to.rows.drain(..).map(|mut l| {
         let sums = l.split_off(all);
@@ -541,7 +580,14 @@ fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), on:
     let mut plans = Vec::new();
     for (name, _, versions) in &r.plans {
         for (v, _) in versions {
-            plans.push((&p.plannings[name].measure.0, v, planned_by(p, name, v, needed, within, on, db)?));
+            let of = &p.plannings[name].measure.0;
+            let figure = p.figure(&r.view.0, of);
+            let convert = figure.as_ref().and_then(|f| r.converts(p, f));
+            let sums = match figure.and_then(|f| f.unit) {
+                Some(unit) => planned_with_unit(p, name, v, (needed, if convert.is_some() { UNIT } else { &unit }, convert), within, on, db)?,
+                None => planned_by(p, name, v, needed, within, on, db)?.into_iter().map(|(k, v)| (k, (v, Unit::Nothing))).collect(),
+            };
+            plans.push((of, v, sums));
         }
     }
     let mut keys: BTreeSet<&Key> = actual.keys().collect();
@@ -559,13 +605,32 @@ fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), on:
         }
     }
     let whole = |v: &Value| if let Value::Int64(v) = v { *v } else { 0 };
-    for key in keys {
+    // With units, the cells become numbers of lines, as those of `ist` are.
+    let mut with_units: BTreeMap<String, BTreeMap<usize, (Vec<Value>, Unit)>> = BTreeMap::new();
+    let count = keys.len();
+    for (n, key) in keys.into_iter().enumerate() {
         let mut line = key.0.clone();
         for (i, f) in measures.iter().enumerate() {
             let is = actual.get(key).map_or(Value::Null, |l| l[i].clone());
             line.push(is.clone());
-            for (_, _, sums) in of(f) {
-                let plan = sums.get(key).map_or(Value::Null, |v| Value::Int64(*v));
+            let has_unit = p.figure(&r.view.0, &f.name).is_some_and(|f| f.unit.is_some());
+            for (_, version, sums) in of(f) {
+                let plan = sums.get(key).map_or(Value::Null, |v| Value::Int64(v.0));
+                if has_unit {
+                    let mut cell = |name: String, all: Vec<Value>, unit: Unit| {
+                        let all: Vec<_> = all.into_iter().filter(|v| *v != Value::Null).collect();
+                        line.push(if all.is_empty() { Value::Null } else { Value::Int64(n as i64) });
+                        with_units.entry(name).or_default().insert(n, (all, unit));
+                    };
+                    let unit = sums.get(key).map_or(Unit::Nothing, |s| s.1.clone());
+                    cell(format!("{} {version}", f.name), vec![plan.clone()], unit.clone());
+                    if r.deviation {
+                        let (is, of) = totals.one(&f.name, key, r.rows.len(), &is);
+                        let less = if let Value::Int64(v) = plan { Value::Int64(v.checked_neg().ok_or("eine Abweichung wird zu groß")?) } else { Value::Null };
+                        cell(format!("{} Abweichung zu {version}", f.name), vec![is, less], of.with(unit));
+                    }
+                    continue;
+                }
                 line.push(plan.clone());
                 // What is missing counts as 0, so that deviations add up like everything else.
                 if r.deviation {
@@ -576,6 +641,9 @@ fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), on:
             }
         }
         to.rows.push(line);
+    }
+    for (name, values) in with_units {
+        totals.beside(name, count, values);
     }
     Ok(())
 }
@@ -755,7 +823,7 @@ impl Pivot {
         let count = self.measures.len();
         let Some((_, all, field)) = self.units.iter().find(|u| u.0 == self.measures[cell % count].name) else { return Ok(None) };
         match &all[line][cell / count] {
-            Unit::One(Value::Null) => Ok(Some("(ohne Einheit)".into())),
+            Unit::One(Value::Null) => Ok(Some(Unit::UNKNOWN.into())),
             Unit::One(v) => Ok(Some(field.show(v))),
             Unit::Nothing => Ok(None),
             Unit::Several => Err("*"),

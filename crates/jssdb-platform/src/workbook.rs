@@ -13,7 +13,7 @@ use crate::report::{show_measure, show_with};
 use calamine::{Data, DataRef, Reader, Xlsx};
 use jssdb_persist::Store;
 use jssdb_types::{DataType, Field, Meaning, Value};
-use rust_xlsxwriter::{Color, Format, Formula, Workbook, Worksheet, XlsxError};
+use rust_xlsxwriter::{Color, Format, FormatAlign, Formula, Workbook, Worksheet, XlsxError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
@@ -81,6 +81,12 @@ fn write(p: &Project, name: &str, version: &str, m: &Mask, locks: &Locks) -> Res
     let digits = places(&m.measure);
     let format = Format::new().set_num_format(if digits == 0 { "#,##0".into() } else { format!("#,##0.{}", "0".repeat(digits.into())) });
     let closed = format.clone().set_background_color(Color::RGB(0x00E4_E7EC));
+    let number_format = if digits == 0 { "#,##0".to_string() } else { format!("#,##0.{}", "0".repeat(digits.into())) };
+    // The unit belongs to the format, so that the cell stays a number.
+    let with_unit = |f: &Format, c: &planning::Cell| match c.unit {
+        planning::CellUnit::One(i) => f.clone().set_num_format(format!("{number_format} \"{}\"", m.units[i].replace('"', ""))),
+        _ => f.clone(),
+    };
     let (bold, sum) = (Format::new().set_bold(), format.clone().set_bold());
     for (title, plan) in [(PLAN, true), (ACTUAL, false)] {
         let sheet = book.add_worksheet();
@@ -112,6 +118,7 @@ fn write(p: &Project, name: &str, version: &str, m: &Mask, locks: &Locks) -> Res
             for (i, cell) in cells.iter().enumerate() {
                 let is_closed = plan && (locks.whole || m.column.as_ref().map_or_else(|| keys.last(), |_| m.across.get(i)).is_some_and(|v| locks.value(v) || locks.fixed(v)));
                 let format = if is_closed { &closed } else { &format };
+                let format = &with_unit(format, cell);
                 match value(cell) {
                     Some(v) => sheet.write_number_with_format(row, at(first + i)?, number(v, &m.measure), format)?,
                     None => sheet.write_blank(row, at(first + i)?, format)?,
@@ -120,7 +127,11 @@ fn write(p: &Project, name: &str, version: &str, m: &Mask, locks: &Locks) -> Res
             if m.column.is_some() {
                 let [from, to] = [first, end - 1].map(|c| rust_xlsxwriter::utility::column_number_to_name(at(c).unwrap_or(0)));
                 let formula = Formula::new(format!("=SUM({from}{0}:{to}{0})", row + 1)).set_result(number(value(total).unwrap_or(0), &m.measure).to_string());
-                sheet.write_formula_with_format(row, at(end)?, formula, &sum)?;
+                if total.unit == planning::CellUnit::Several {
+                    sheet.write_string_with_format(row, at(end)?, "*", &sum.clone().set_align(FormatAlign::Right))?;
+                } else {
+                    sheet.write_formula_with_format(row, at(end)?, formula, &with_unit(&sum, total))?;
+                }
             }
         }
         sheet.set_freeze_panes(1, at(first)?)?;
