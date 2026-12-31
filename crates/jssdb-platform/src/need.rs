@@ -39,9 +39,11 @@ fn fit(word: &str, name: &str, label: &str, about: &str) -> u8 {
     } else if names.iter().any(|n| meaning::similar(&w, n)) || w.len() >= 3 && [name, label].iter().any(|n| within(n)) {
         2
     } else {
+        // What a German word is stands at its end: a "Mengeneinheit" is an "Einheit".
+        let is_one = |n: &String| w.len() >= 5 && n.split('_').any(|p| p.ends_with(&w));
         // Of longer words only, because short ones are all alike.
         let slip = |n: &String| w.len() >= 5 && similar(&w, [n.as_str()]).is_some() && w.chars().next() == n.chars().next();
-        u8::from(names.iter().any(slip))
+        u8::from(names.iter().any(|n| is_one(n) || slip(n)))
     }
 }
 

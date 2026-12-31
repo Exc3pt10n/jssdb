@@ -1581,7 +1581,7 @@ fn reports_use_master_data() {
     let f = sales();
     f.write("produkte.csv", "Produkt-Nr;Name;Gruppe\n0010;Schraube M4;Verbinder\n0020;Mutter M4;Verbinder\n0030;Hammer;Werkzeug\n");
     let out = f.ok(&["vorschlag", "@p", "@produkte.csv"]);
-    assert!(f.read("p/merkmale/produkt_nr.yaml").contains("\nstammdaten: produkte\ntext: name\n") && out.contains("steht in Berichten jetzt 'name'"), "{out}");
+    assert!(f.read("p/merkmale/produkt_nr.yaml").contains("\nstammdaten: produkte\ntext: produkte_name\n") && out.contains("steht in Berichten jetzt 'produkte_name'"), "{out}");
     // The group has master data of its own.
     f.write("gruppen.csv", "Gruppe;Bereich\nVerbinder;Metall\nWerkzeug;Handel\n");
     f.ok(&["vorschlag", "@p", "@gruppen.csv"]);
@@ -1613,10 +1613,10 @@ Gesamt: menge 359
     assert_eq!(m.lines.iter().map(|l| l.2.actual).collect::<Vec<_>>(), [Some(356), Some(3)]);
     drop(store);
 
-    f.change("p/merkmale/produkt_nr.yaml", "text: name", "text: nam");
+    f.change("p/merkmale/produkt_nr.yaml", "text: produkte_name", "text: produkte_nam");
     f.change("p/merkmale/gruppe.yaml", "stammdaten: gruppen", "stammdaten: absatz");
     let e = f.app(&["pruefen", "@p"]).unwrap_err();
-    assert!(e.contains("'nam' steht nicht in 'felder' der Tabelle 'produkte', meinst du 'name'?"), "{e}");
+    assert!(e.contains("'produkte_nam' steht nicht in 'felder' der Tabelle 'produkte', meinst du 'produkte_name'?"), "{e}");
     assert!(e.contains("merkmale/gruppe.yaml:4: Stammdaten müssen ein Bestand mit dem Schlüssel [gruppe] sein"), "{e}");
 }
 
@@ -1960,9 +1960,9 @@ fn figures_are_hidden_everywhere() {
     let get = |cookie: &str, path: &str| request(addr, "GET", path, cookie, "");
     // Fingerprints have any digits, by chance also these.
     let fingerprint = |t: &str| t.len() >= 16 && t.bytes().all(|b| b.is_ascii_hexdigit());
+    let parts = |text: &str| text.split('"').filter(|t| !fingerprint(t)).map(String::from).collect::<Vec<_>>();
     let secret = |text: &str| {
-        let mut parts = text.split('"').filter(|t| !fingerprint(t));
-        parts.any(|t| ["777", "888", "999", "543", "arge", "uote", "doppelt", "rest"].iter().any(|s| t.contains(s)))
+        parts(text).iter().any(|t| ["777", "888", "999", "543", "arge", "uote", "doppelt", "rest"].iter().any(|s| t.contains(s)))
     };
     assert!(told[0].0.contains("menge") && !secret(&told[0].0), "{told:?}");
     assert!(told[1].0.contains("nicht freigegeben. Freigegeben sind: summe"), "{told:?}");
@@ -1988,9 +1988,10 @@ fn figures_are_hidden_everywhere() {
     }
     // Another role shows it for the same rows or for all.
     for person in &who[2..] {
-        assert!(get(person, "/api/bericht?name=summe&sortiert=").1.contains("777"));
+        assert!(parts(&get(person, "/api/bericht?name=summe&sortiert=").1).iter().any(|t| t.contains("777")));
     }
-    assert!(!get(&who[3], "/api/bericht?name=summe&sortiert=").1.contains("888"));
+    let shown = parts(&get(&who[3], "/api/bericht?name=summe&sortiert=").1);
+    assert!(!shown.iter().any(|t| t.contains("888")), "{shown:?}");
     // One role hides the quote, the other one what it is made of. So neither shows it, and both together do not either.
     f.write("p/rollen/quotenlos.yaml", "rolle: quotenlos\nberichte: [summe]\nverborgen: [quote]\n");
     let p = Project::read(&f.0.join("p")).unwrap().0;
@@ -3046,7 +3047,7 @@ fn numbers_of_materials_are_no_amounts() {
     let out = f.ok(&["vorschlag", "@p", "@material.csv"]);
     assert!(out.contains("Ich halte sie für Nummern"), "{out}");
     assert!(f.read("p/tabellen/material.yaml").contains("schluessel: [material]"));
-    assert!(f.read("p/merkmale/material.yaml").contains("text: bezeichnung"));
+    assert!(f.read("p/merkmale/material.yaml").contains("text: material_bezeichnung"));
     f.write("zaehler.csv", "Zähler;Anlage\nA1;Presse\nA2;Presse\nB1;Ofen\nB2;Ofen\n");
     f.ok(&["vorschlag", "@p", "@zaehler.csv"]);
     assert!(!f.read("p/merkmale/zaehler.yaml").contains("text:"), "a machine is no name of a meter");
@@ -4498,4 +4499,79 @@ fn filters_and_columns_follow_the_key_date() {
     f.write("p/strukturen/v.yaml", "struktur: v\neinzeln: ort\nzeilen: {jetzt: {auswahl: {periode: {zeitraum: monat}}}}\n");
     f.change("p/planungen/plan.yaml", "filter: {ort: {zeitraum: monat}}", "struktur: v");
     assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("Das geht nur in Berichten"));
+}
+
+#[test]
+fn a_sum_for_a_year_does_not_end_up_in_the_only_month_with_values() {
+    use jssdb_platform::{Basis, Question, spread, spread_by};
+    let f = next_year();
+    let mut rows = String::from("kunde,monat,umsatz\n");
+    // A sells twice as much from July on, B nothing in May. The new year has only a January, and only of A.
+    for m in 1..=12 {
+        rows += &format!("A,{},{}\n", 202_600 + m, if m > 6 { 20 } else { 10 });
+        if m != 5 {
+            rows += &format!("B,{},10\n", 202_600 + m);
+        }
+    }
+    f.write("umsatz.csv", format!("{rows}A,202701,99\n"));
+    f.write("p/daten/umsatz.csv", format!("{rows}A,202701,99\n"));
+    f.write("p/planungen/p.yaml", "planung: p\nbasis: umsatz_sicht\nmerkmale: [kunde, monat]\nkennzahl: umsatz\nversionen: [plan, zwei]\nzeigen: {von: 202701, bis: 202712}\nplanen: {von: 202701, bis: 202712}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "p", store.database()).unwrap();
+    let entry = |key: [Option<&str>; 2], seen: &'static str, new: &'static str| Entry { planning: "p", version: "plan", key: key.map(|k| k.map(String::from)).to_vec(), seen, new, user: "u" };
+    let put = |key: [Option<&str>; 2], seen, new, basis, store: &mut Store| {
+        spread_by(&p, &entry(key, seen, new), (&key.map(|k| k.is_none()), basis), &ist, &Reach::All, store)
+    };
+    let show = |store: &Store| {
+        let m = mask(&p, "p", "plan", &ist, &Reach::All, store.database()).unwrap();
+        m.lines.iter().map(|l| l.1.iter().map(|c| c.plan.unwrap_or(0)).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    let year = [vec![10, 10, 10, 10, 10, 10, 20, 20, 20, 20, 20, 20], vec![10, 10, 10, 10, 0, 10, 10, 10, 10, 10, 10, 10]];
+
+    // Nothing is saved before somebody has seen by what it goes.
+    let asked = spread(&p, &entry([None, None], "", "290"), &[true; 2], &ist, &Reach::All, &mut store);
+    let Err(Refused::Basis(Question { why, offered, proposed })) = asked else { panic!("{asked:?}") };
+    assert_eq!(why, "Die Ist-Werte sind lückenhaft: Es fehlen 202702, 202703, 202704 und 8 weitere.");
+    assert_eq!((offered, proposed), (vec![Basis::Actual, Basis::YearBefore, Basis::Equal], Basis::YearBefore));
+    assert_eq!(show(&store).concat().iter().sum::<i64>(), 0);
+    let done = put([None, None], "", "290", Some(Basis::YearBefore), &mut store).unwrap();
+    assert_eq!((done.message.as_str(), show(&store)), ("Verteilt wie das Ist im Vorjahr. Geänderte Werte: 23.", year.to_vec()));
+
+    // The plan has every month now. B had no May in the year before either, so that is no gap.
+    assert!(put([None, None], "290", "580", None, &mut store).unwrap().message.contains("wie der bisherige Plan"));
+    put([Some("B"), None], "220", "110", None, &mut store).unwrap();
+    assert_eq!(show(&store)[1], year[1]);
+
+    // Evenly, exact to the last digit, and not to what is locked.
+    jssdb_platform::lock("p", &p.plannings["p"], "plan", Some(&jssdb_types::Value::Int64(202_701)), true, "u", &mut store).unwrap();
+    put([Some("A"), None], "360", "120", Some(Basis::Equal), &mut store).unwrap();
+    let a = show(&store)[0].clone();
+    assert_eq!((a[0], a.iter().sum::<i64>()), (20, 120));
+    assert!(a[1..].iter().all(|v| [9, 10].contains(v)), "{a:?}");
+    // What was chosen may be gone.
+    assert!(matches!(put([Some("A"), None], "120", "5", Some(Basis::PlanBefore), &mut store), Err(Refused::Wrong(m)) if m.contains("nicht mehr verteilen")));
+
+    // A month of the new year goes by the same one of the year before, and only by what somebody may see.
+    let fresh = |new, key: [Option<&str>; 2], reach: &Reach, store: &mut Store| {
+        let e = Entry { version: "zwei", ..entry(key, "", new) };
+        spread(&p, &e, &key.map(|k| k.is_none()), &ist, reach, store)
+    };
+    let done = fresh("60", [None, Some("202707")], &Reach::All, &mut store).unwrap();
+    assert_eq!((done.message.as_str(), done.entries.iter().map(|e| e.2).collect::<Vec<_>>()), ("Verteilt wie das Ist im Vorjahr. Geänderte Werte: 2.", vec![40, 20]));
+    let only_b = Reach::Some(vec![vec![("kunde".into(), vec![jssdb_types::Value::Utf8("B".into())])]]);
+    let done = fresh("22", [None, Some("202708")], &only_b, &mut store).unwrap();
+    assert_eq!(done.entries.len(), 1);
+
+    // A row that has nothing yet, but had something in the year before, is a gap as well.
+    enter(&p, &Entry { version: "zwei", ..entry([Some("A"), Some("202703")], "", "7") }, &Reach::All, &mut store).unwrap();
+    let asked = fresh("30", [None, Some("202703")], &Reach::All, &mut store);
+    assert!(matches!(&asked, Err(Refused::Changed(_))));
+    let e = Entry { version: "zwei", ..entry([None, Some("202703")], "7", "30") };
+    let asked = spread(&p, &e, &[true, false], &ist, &Reach::All, &mut store);
+    assert!(matches!(&asked, Err(Refused::Basis(q)) if q.why == "Der bisherige Plan ist lückenhaft: Es fehlt B, mit Werten im Vorjahr."), "{asked:?}");
+    // For somebody who sees only A there is none.
+    let only_a = Reach::Some(vec![vec![("kunde".into(), vec![jssdb_types::Value::Utf8("A".into())])]]);
+    assert!(spread(&p, &e, &[true, false], &ist, &only_a, &mut store).unwrap().message.contains("wie der bisherige Plan"));
 }

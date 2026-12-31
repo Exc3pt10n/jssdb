@@ -2,6 +2,8 @@
 
 `jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
 
+This is the reference. The [Handbuch](handbuch/README.md) (German) shows the way step by step, with an example.
+
 State: on one computer, from CSV, Excel and Parquet files and PostgreSQL databases to reports and planning forms. It can serve other computers, encrypted and with users and rights. Models are shipped to a server from Git.
 
 ## First steps
@@ -80,6 +82,10 @@ Queries are followed column by column. A column in a condition or in a join deci
 | has figures and shares a `Merkmal` with a view | creates tables and asks whether they belong into that view, so that one report shows both |
 
 It only adds lines to files and prints each of them under `Ergänzt:`. If the model would have mistakes afterwards, everything stays as it was, and a question says what to add by hand. That is also so for queries that sum up, because only a person knows how the new column goes along. A delivery in `daten/` is never replaced. `--name` with another name leads to a model of its own.
+
+Numbers of things can look different in each file. If a column is called like a known `Merkmal` of the type `text` and holds its values, it is read as text too, even if they all look like numbers. If the zeros in front are missing, `1101` for `00001101`, the question names the `LPAD` that puts them there. Among several `Merkmale` with the same values, the one with `stammdaten` is meant.
+
+Headings such as `Bezeichnung`, `Name` or `Kommentar` do not say what they belong to. They become `artikel_bezeichnung` in a table `artikel`, so nobody takes the names of two different things for the same. Such a column also tells that a table with one row per thing describes it: it becomes the `stammdaten` of its key, even if it has figures such as a weight.
 
 ### Areas
 
@@ -626,6 +632,8 @@ erlaubt: monate              # whole numbers like 202701
 
 Instead of `monate` it can be `stammdaten` (only what is in the table that `stammdaten` names), a list such as `[Nord, Süd]`, or `{von: 2020, bis: 2040}`. A missing value is always allowed.
 
+Without `erlaubt`, too, a run warns if more than half of the values of a table are missing in the `stammdaten`, as when one system writes `1101` and another one `00001101`. Reports would show no names for them, and nobody would get to see them who may only see one unit.
+
 - **In a planning** a value that is not allowed is refused, whether somebody types it or a function computes it. What `ist` or the plan has already can still be planned and corrected.
 - **In a run** it is only a warning, once for each changed table, with one of the values and the number of rows. The rows stay, because without them the sums would be wrong. A rule in `regeln` can stop the run.
 
@@ -684,7 +692,7 @@ Values that no node contains stand under `(nicht zugeordnet)`, so that nothing i
 
 ## Databases as sources
 
-`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc).
+`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc). Messages from Kafka or MQTT are described in [streams as sources](streams.md), and how to load only changes from SAP systems in [changes from SAP systems](sap.md).
 
 ```
 jssdb app quelle    verkauf erp postgresql://leser@db.firma.de:5432/erp   set up, asks for the password
@@ -847,12 +855,12 @@ Tried with stand-ins for a mail server and a webhook, not with Teams or Exchange
 ```yaml
 taeglich: ["06:30", "18:00"]   # clock of this computer
 alle_minuten: 15               # counted from the beginning of the last run
-alle_sekunden: 10              # only new rows from databases, 5 to 3600
+alle_sekunden: 10              # only new rows from databases and streams, 5 to 3600
 ```
 
 One of them is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
 
-**New rows within seconds.** `alle_sekunden` asks only the databases of tables with [`neu_ab`](#databases-as-sources), and only for new rows, then computes what follows from them. So it needs at least one such table. Everything else waits for the next whole run: files, copies of tables without `neu_ab`, and changes of the model. Give the project a whole run too, for example `taeglich`. The seconds count from the end of one look to the beginning of the next, so a slow source is not asked without a pause. The database needs an index on the column in `neu_ab`; otherwise it reads the whole table each time.
+**New rows within seconds.** `alle_sekunden` asks only [streams](streams.md) and the databases of tables with [`neu_ab`](#databases-as-sources), and only for new rows, then computes what follows from them. So it needs at least one such table. Everything else waits for the next whole run: files, copies of tables without `neu_ab`, and changes of the model. Give the project a whole run too, for example `taeglich`. The seconds count from the end of one look to the beginning of the next, so a slow source is not asked without a pause. The database needs an index on the column in `neu_ab`; otherwise it reads the whole table each time.
 
 In the log these runs have the `anlass` `Neue Zeilen`. If nothing is new, no row is written, and runs one after the other that say the same share one, with the `beginn` of the first and the `ende` of the last. If the source cannot be reached, the page says since when, and the platform goes on asking.
 
@@ -887,6 +895,7 @@ A planning form shows the last `Merkmal` of the planning across and the others d
 
 - **Nothing is overwritten.** An entry adds a row to `<name>_journal`: version, `Merkmale`, the difference to the value before, the user and the time (UTC). The plan is the sum of the differences.
 - **Sums can be entered too.** A new sum of a row, a column or everything is spread over the values below it, in one step and exact to the last digit. The shares follow the plan; where nothing is planned yet, `ist`; if that says nothing either, all get the same. In a new month or for a new product, which have no values yet, the shares are those of the other columns or rows. Deductions among larger values keep their share and their sign, but where negative and positive values largely cancel each other out, they count as saying nothing. The message says which way it was.
+- **Months without values are not passed over.** If the last `Merkmal` is a month, a quarter or a year, the plan and `ist` count only if they cover the time that the sum fills: the one column, or all that `planen` and `erlaubt` name. Something is missing if a month has no value but had one in the year before, or if nothing is known of that year, and if a row has none but had one then. Then nothing is saved: the page says what is missing and asks by what to spread. It proposes what covers the time, first the plan or `ist`, then `ist` of the year before, then the plan of that year, and otherwise the same for all. With neither plan nor `ist` the year before is used without asking if it covers the time. A year counts as covered if each of its months has a value in some row, since a product may well sell nothing in one of them. If `planen` or `erlaubt` leaves the months open, nobody knows which are missing, and a sum over them goes to those with values. `spread` in the crate refuses in the same way, so no other caller can pass over a gap; the command line has no command that enters sums, and Excel files and functions set single values.
 - **A scenario** shows the version that it builds on plus its own differences, without a copy. If the value below changes from 100 to 90, a scenario that had made 120 of it shows 110. Scenarios can build on scenarios that stand above them.
 - **Rückgängig** takes back your latest entry, a spread sum as a whole, and then the one before. It is refused if somebody has changed one of its values since. It writes new differences, so the journal keeps both. The page forgets what can be taken back when the platform stops.
 - **Locks.** Whoever has a role with `sperren: ja` can lock a version, or single values of the last `Merkmal`, such as the closed months. Then nobody can enter anything there, and a new sum goes to the open values only. A scenario is not locked with the version that it builds on. The table `plattform_sperren` tells who locked what and when.
@@ -945,7 +954,7 @@ sperren: nein                # ja: may lock and unlock the plannings of which th
 - **Several roles add up.** Somebody sees a row if one of their roles allows both the report and the row.
 - **Seeing more than changing** takes two roles, or one with both keys: with `planungen` and `werte` for one region and a second role with `ansehen` for all, somebody plans their region and sees the others beside it. Fields they may not change are fixed, and so are sums that contain one of them. A function computes only with the values that they may change.
 - **`verborgen` hides a figure everywhere:** in reports, tiles, charts, exports, plan values and AICA's read access, together with every computed figure made from it, because that would give it away. A report sorted by it loses that order, and a planning of it cannot be opened. With several roles a figure shows only if a role that shows it covers all the rows of the roles that hide it. Three things it cannot do: a figure is hidden by its name, so hide a copy under another name too; whoever sees revenue and costs can work out the margin; and with `laden: ja` somebody reads the messages of runs and the rows that are set aside, which can contain any value.
-- **`pruefen` refuses a role** whose `werte` name a `Merkmal` that one of its reports or plannings lacks, because it would be open what may be seen. A planning needs it among its own `merkmale` or in their `stammdaten`.
+- **`pruefen` refuses a role** whose `werte` name a `Merkmal` that one of its reports or plannings lacks, because it would be open what may be seen. `alle` leaves such reports and plannings out instead, so that a new subject in the project does not break the roles of another one, and `pruefen` gives a hint with their names. To show them, use a second role without these `werte`. A planning needs it among its own `merkmale` or in their `stammdaten`.
 - **A changed role file counts from the next successful run on**, or from the next start. While the model has an error the old roles stay in force. To take a right away at once, change the roles of the person with `jssdb app nutzer`.
 - **Ist-Werte übernehmen** and submitting need a role without `werte` that may change the planning. For `freigeben` and `sperren`, `ansehen` is enough.
 
@@ -1040,7 +1049,7 @@ jssdb app starten          verkauf --sicherungen E:/sicherungen      make one ev
 jssdb app wiederherstellen E:/sicherungen/verkauf-2027-01-31-020000 verkauf
 ```
 
-A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. The passwords of [databases](#databases-as-sources) are left out. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
+A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. The passwords of [databases](#databases-as-sources) and messages of [MQTT](streams.md) that no run has stored yet are left out. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
 
 - **While the platform runs,** `sichern` cannot open the database; use `--sicherungen`. The first backup is made at the start unless the last one is less than a day old. People go on working meanwhile. After a failure it is tried again every hour, and those who may load see the error on the page. No backup is made of a damaged table; the older ones stay.
 - **The last 14 stay.** Older ones are deleted, but only folders named like a backup of this project whose `sicherung.txt` contains its full path. So projects of the same name can share a folder. After a project has moved, its older backups are neither counted nor deleted.
@@ -1093,6 +1102,20 @@ The first command sends the model to the server, which checks it, computes it wi
 - **Password:** asked for, or taken from the environment variable `JSSDB_PASSWORT`. It is only sent encrypted, except to the own computer.
 - **Own certificate authority:** `--ca DATEI` trusts the certificates in that file instead of those that the system trusts.
 - **The way back:** check out the earlier commit and ship it. Plan values entered since then stay. The backup is for the case that the data is wrong too; it goes back to a new folder, without what was entered later.
+
+## Testing the pages
+
+The tests in `crates/jssdb-platform/browser` use the pages in Chromium as people do: they filter reports, click charts, plan (also two people at once), approve, load data and sign in. They need Node.js 22.
+
+```
+cargo build --bin jssdb
+cd crates/jssdb-platform/browser
+npm ci
+npx playwright install --only-shell chromium
+npm test                             # or: npm test -- planning -g "two people"
+```
+
+`prepare.js` loads the small project in `project` once, and every test gets a copy with a platform and port of its own (`platform.js`), so tests neither disturb each other nor touch your projects. `JSSDB` names another program than `target/debug/jssdb`. If a test fails, `results` contains what the page showed. When you add a test, wait for something that the page shows, never for a time, and look for elements by the text and names that people see.
 
 ## Limits
 

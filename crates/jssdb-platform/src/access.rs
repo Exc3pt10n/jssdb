@@ -5,7 +5,7 @@ use crate::check::{Attributes, master_sql, rows_on, view_sql};
 use crate::csv::{self, Format};
 use crate::database::{ident, query};
 use crate::hierarchy::Tree;
-use crate::model::{Grant, Limit, Project, Report, Role, Type};
+use crate::model::{Grant, Limit, Project, Report, Role, Selection, Type};
 use crate::report::{compare, today};
 use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType, Meaning, Value};
@@ -142,6 +142,45 @@ impl<'a> Rights<'a> {
         }
         if some.is_empty() { Reach::Nothing } else { Reach::Some(some) }
     }
+}
+
+impl Project {
+    /// A `Merkmal` by which a role is limited and which a report lacks, or a plan in it.
+    fn open_in_report(&self, r: &Role, report: &Report) -> Option<String> {
+        let plans = report.plans.iter().filter_map(|(plan, _, _)| self.plannings.get(plan)).map(|plan| self.plan_traits(plan));
+        let all: Vec<_> = plans.chain([self.view_columns(&report.view.0).traits]).collect();
+        r.values.iter().map(|(t, _)| self.base(t)).find(|t| all.iter().any(|known| !known.iter().any(|k| k == t))).map(String::from)
+    }
+}
+
+/// `alle` in a role with `werte` means all that have these `Merkmale`. Otherwise the first report
+/// about something else would make the model invalid, or show what nobody can limit.
+pub fn limit_roles(p: &mut Project) {
+    let mut roles = std::mem::take(&mut p.roles);
+    for r in roles.values_mut().filter(|r| !r.values.is_empty()) {
+        // What is wrong with their names is said elsewhere.
+        if r.values.iter().any(|(t, _)| !p.traits.contains_key(p.base(t))) {
+            continue;
+        }
+        let mut left_out = Vec::new();
+        let mut keep = |s: &Selection, what: &'static str, all: Vec<(&String, Option<String>)>| {
+            let line = match s {
+                Selection::All(line) | Selection::Every(line, _) => *line,
+                Selection::These(_) => return s.clone(),
+            };
+            let (fits, open): (Vec<_>, Vec<_>) = all.into_iter().filter(|(n, _)| s.has(n)).partition(|(_, lacks)| lacks.is_none());
+            left_out.extend(open.into_iter().filter_map(|(n, lacks)| Some((what, n.clone(), lacks?, line))));
+            Selection::Every(line, fits.into_iter().map(|(n, _)| n.clone()).collect())
+        };
+        let reports = keep(&r.reports, "berichte", p.reports.iter().map(|(n, report)| (n, p.open_in_report(r, report))).collect());
+        let plannings = || p.plannings.iter().map(|(n, plan)| {
+            let known = p.plan_traits(plan);
+            (n, r.values.iter().map(|(t, _)| p.base(t)).find(|t| !known.iter().any(|k| k == t)).map(String::from))
+        }).collect::<Vec<_>>();
+        let (change, see) = (keep(&r.plannings, "planungen", plannings()), keep(&r.views, "planungen", plannings()));
+        (r.reports, r.plannings, r.views, r.left_out) = (reports, change, see, left_out);
+    }
+    p.roles = roles;
 }
 
 /// The values that a role allows. What cannot be read allows nothing.

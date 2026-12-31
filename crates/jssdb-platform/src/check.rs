@@ -9,7 +9,7 @@ use crate::calendar::{Derived, Part};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Rates, Report, Role, Rule, Selected, Selection, Show, Source, Structure, Table, Total, Trait, Type, Validity, ViewQuery, hint};
+use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Rates, Report, Role, Rule, Selected, Selection, Show, Source, Structure, Table, Total, Trait, Type, Update, Validity, ViewQuery, hint};
 use crate::report::today;
 use crate::structure::{with_columns, with_needs};
 use jssdb_sql::SqlError;
@@ -110,7 +110,7 @@ impl Project {
 
     /// The `Merkmale` that say something about what is planned: its own, and their attributes unless
     /// the tables of the view have their own values for these.
-    fn plan_traits(&self, plan: &Planning) -> Vec<String> {
+    pub fn plan_traits(&self, plan: &Planning) -> Vec<String> {
         let (mut known, stored) = (Columns::default(), self.stored_columns(&plan.view.0).traits);
         known.traits = plan.traits.iter().map(|(t, _)| t.clone()).collect();
         let more: Vec<_> = self.master_data(&known).into_iter().flat_map(|m| m.attributes).filter(|a| !stored.contains(a)).collect();
@@ -236,8 +236,23 @@ impl Attributes {
 
 /// What is allowed but perhaps not meant or hard to read. Not in the form of mistakes, which programs look for.
 pub fn hints(p: &Project) -> Vec<String> {
-    let all = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p)).chain(crate::twice::find(p));
+    let all = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p)).chain(crate::twice::find(p)).chain(left_out(p));
     all.map(|h| format!("Hinweis: In {}, Zeile {}: {}", h.file, h.line, h.message)).collect()
+}
+
+/// Reports and plannings that a role with `alle` does not show.
+fn left_out(p: &Project) -> Vec<Problem> {
+    let of = |(name, r): (&String, &Role)| {
+        let file = format!("rollen/{name}.yaml");
+        let all: BTreeSet<_> = r.left_out.iter().map(|(what, _, of, line)| (*line, *what, of)).collect();
+        all.into_iter().map(move |(line, what, of)| {
+            let names: Vec<_> = r.left_out.iter().filter(|(w, _, o, l)| (*l, *w, o) == (line, what, of)).map(|l| format!("'{}'", l.1)).collect();
+            Problem { file: file.clone(), line, message: format!(
+                "'alle' zeigt hier {} nicht: {}. Dort fehlt '{of}' aus 'werte', also wäre offen, welche Zeilen erlaubt sind. Sollen \
+                 Menschen mit dieser Rolle sie sehen, dann in einer zweiten Rolle", if what == "berichte" { "diese Berichte" } else { "diese Planungen" }, names.join(", ")) }
+        }).collect::<Vec<_>>()
+    };
+    p.roles.iter().flat_map(of).collect()
 }
 
 /// Charts with a bar for each value of a column.
@@ -347,9 +362,9 @@ pub fn check(p: &Project, mut problems: Vec<Problem>) -> Vec<Problem> {
     p.tables.iter().for_each(|(n, t)| c.table(n, t));
     c.others();
     if let Some((_, line)) = p.schedule.as_ref().and_then(|s| s.quick)
-        && !p.tables.values().any(|t| t.origin.as_ref().is_some_and(|o| o.since.is_some()))
+        && !p.tables.values().any(|t| t.origin.as_ref().is_some_and(|o| o.is_quick()))
     {
-        c.problem("zeitplan.yaml", line, "'alle_sekunden' lädt nur Tabellen aus Datenbanken mit 'neu_ab', und davon gibt es keine. Nimm 'alle_minuten'");
+        c.problem("zeitplan.yaml", line, "'alle_sekunden' lädt nur Tabellen aus Datenbanken mit 'neu_ab' und aus Strömen mit 'thema', und davon gibt es keine. Nimm 'alle_minuten'");
     }
     problems.extend(crate::area::check(p));
     problems.sort();
@@ -418,6 +433,14 @@ impl Checker<'_> {
                 "die Umrechnung liest mehrere Rohdaten ({}). Erlaubt ist eine, weil sie je Lieferung läuft. \
                  Lade jede in eine eigene Tabelle und verbinde diese", names.join(", ")));
         }
+        if let (Kind::State, [r]) = (t.kind, &raw[..]) && t.order.is_none() && self.p.tables[r.as_str()].origin.as_ref().is_some_and(|o| o.topic.is_some()) {
+            let replaces = !t.attributes.is_empty() || t.deleted.is_some() || t.fields.iter().any(|f| f.update == Update::Overwrite);
+            if replaces {
+                self.problem(format!("tabellen/{name}.yaml"), t.line, format!(
+                    "'{r}' ist ein Strom, in dem zu einem Schlüssel mehrere Nachrichten auf einmal kommen können. 'reihenfolge' muss sagen, welche zuletzt \
+                     gilt, etwa ein Feld mit 'aus_nachricht: nummer'"));
+            }
+        }
         let guides = guides(t);
         let wanted: Vec<_> = columns(t).into_iter().chain(guides.iter().cloned()).collect();
         let mut fits = true;
@@ -449,10 +472,19 @@ impl Checker<'_> {
         if let Some((c, f)) = t.order.as_ref().and_then(|c| Some((c, is(c)?)))
             && (f.ty != DataType::Int64 || matches!(f.meaning, Meaning::Decimal(_)))
         {
-            self.problem(&yaml, c.1, format!("'reihenfolge' braucht eine Spalte vom Typ ganzzahl, datum oder zeitpunkt, '{}' ist {}", c.0, Type { ty: f.ty, meaning: f.meaning }.name()));
+            self.problem(&yaml, c.1, format!("'reihenfolge' braucht eine Spalte vom Typ ganzzahl, datum oder zeitpunkt, '{}' ist {}", c.0, Type::of(&f).name()));
+        }
+        // Which messages come together depends only on when somebody looked, so any other order holds only by chance.
+        if let (Some((c, line)), [r]) = (&t.order, &raw[..]) && let Some(from) = self.p.tables.get(*r).filter(|r| r.origin.as_ref().is_some_and(|o| o.topic.is_some())) {
+            let numbered = |f: &str| from.fields.iter().any(|x| x.name == f && x.message == Some(crate::stream::About::Number));
+            let places = crate::database::origins(sql, &db).and_then(|o| o.columns.into_iter().find(|x| x.0 == *c)).map(|x| x.1).unwrap_or_default();
+            if places.is_empty() || !places.iter().all(|(t, f)| t == *r && numbered(f)) {
+                self.problem(&yaml, *line, format!("'{r}' ist ein Strom. In 'reihenfolge' geht dort nur ein Feld mit 'aus_nachricht: nummer', sonst hinge es vom \
+                    Zeitpunkt des Ladens ab, was zuletzt gilt"));
+            }
         }
         if let Some((c, f)) = t.deleted.as_ref().and_then(|c| Some((c, is(c)?))) && f.ty != DataType::Bool {
-            self.problem(&yaml, c.1, format!("'geloescht' braucht eine Spalte, die wahr oder falsch ist, etwa aenderung = 'D' AS {0}. '{0}' ist {1}", c.0, Type { ty: f.ty, meaning: f.meaning }.name()));
+            self.problem(&yaml, c.1, format!("'geloescht' braucht eine Spalte, die wahr oder falsch ist, etwa aenderung = 'D' AS {0}. '{0}' ist {1}", c.0, Type::of(&f).name()));
         }
         if db.table(name).is_some() {
             let db = crate::build::with_guides(name, &fields, &guides, &db);
@@ -902,6 +934,7 @@ impl Checker<'_> {
         for (what, selection, all) in [("den Bericht", &r.reports, reports), ("die Planung", &r.plannings, plannings.clone()), ("die Planung", &r.views, plannings)] {
             let names: Vec<(&String, usize)> = match selection {
                 Selection::All(line) => all.iter().map(|n| (*n, *line)).collect(),
+                Selection::Every(line, names) => names.iter().map(|n| (n, *line)).collect(),
                 Selection::These(names) => names.iter().map(|(n, l)| (n, *l)).collect(),
             };
             for (n, line) in names {
@@ -952,7 +985,7 @@ impl Checker<'_> {
                 self.problem(&p.tables[n].sql.0, 1, format!("diese Tabellen lesen sich im Kreis: {}", names.join(", ")));
             }
         }
-        for own in [STATE, ERRORS, crate::runs::RUNS, crate::steps::STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS] {
+        for own in [STATE, ERRORS, crate::build::stream::POSITIONS, crate::runs::RUNS, crate::steps::STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS] {
             if let Some(t) = p.tables.get(own) {
                 self.problem(format!("tabellen/{own}.yaml"), t.line, format!("den Namen '{own}' braucht die Plattform selbst"));
             }

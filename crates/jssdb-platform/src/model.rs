@@ -1,11 +1,13 @@
 //! What a project contains, and reading it from its files.
 
+use crate::mqtt::Key;
+use crate::stream::About;
 use crate::period::Period;
 use crate::allowed::{Domain, Span};
 use crate::calendar::{Derived, Part};
 use crate::yaml::{self, Node, Value};
 use jssdb_types::{DataType, Meaning};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -67,6 +69,9 @@ impl Type {
             (DataType::Utf8, _) => "text".into(),
         }
     }
+    pub fn of(f: &jssdb_types::Field) -> Type {
+        Type { ty: f.ty, meaning: f.meaning }
+    }
     pub fn field(self, name: &str, nullable: bool) -> jssdb_types::Field {
         jssdb_types::Field::new(name, self.ty, nullable).meaning(self.meaning)
     }
@@ -124,6 +129,32 @@ pub struct Origin {
     /// Load only rows that are new by this column, one of the `felder`. Otherwise the table is a
     /// copy of what the query yields.
     pub since: Option<Since>,
+    /// It is a stream of messages, and has no query.
+    pub topic: Option<Topic>,
+}
+
+/// `thema` of a stream, or `entitaet` of a service.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Topic {
+    pub name: String,
+    /// `zeilen_aus`: the list in a message whose entries are the rows.
+    pub list: Option<String>,
+    /// Rows of a service that also tells what has changed since.
+    pub service: bool,
+}
+
+impl Topic {
+    pub fn title(&self) -> String {
+        format!("{} '{}'", if self.service { "Entität" } else { "Thema" }, self.name)
+    }
+}
+
+impl Origin {
+    /// Whether it can be asked for what is new, without looking at everything.
+    pub fn is_quick(&self) -> bool {
+        // Each question to a service makes work for the system behind it.
+        self.since.is_some() || self.topic.as_ref().is_some_and(|t| !t.service)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -170,6 +201,8 @@ pub struct Field {
     pub heading: String,
     /// The value is what the `*` in the name of the file stands for; only for `Rohdaten`.
     pub from_name: bool,
+    /// `aus_nachricht`: something about the message instead of a part of it; only for streams.
+    pub message: Option<About>,
     /// What people read instead of the name; empty without one.
     pub label: String,
     /// As that of a `Merkmal`.
@@ -638,6 +671,8 @@ pub struct Input {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Selection {
     All(usize),
+    /// What remains of all of them, for an area or because of `werte`.
+    Every(usize, Vec<String>),
     These(Vec<(String, usize)>),
 }
 
@@ -648,6 +683,7 @@ impl Selection {
     pub fn has(&self, name: &str) -> bool {
         match self {
             Selection::All(_) => true,
+            Selection::Every(_, names) => names.iter().any(|n| n == name),
             Selection::These(names) => names.iter().any(|(n, _)| n == name),
         }
     }
@@ -686,6 +722,8 @@ pub struct Role {
     pub lock: bool,
     /// Whether they may approve plannings.
     pub approve: bool,
+    /// What `alle` leaves out because it lacks a `Merkmal` of `values`: what it is, its name, the `Merkmal` and the line.
+    pub left_out: Vec<(&'static str, String, String, usize)>,
     pub line: usize,
 }
 
@@ -823,6 +861,15 @@ impl Project {
     /// The `Merkmal` that a hierarchy is about, or the name itself.
     pub fn base<'a>(&'a self, name: &'a str) -> &'a str {
         self.hierarchies.get(name).map_or(name, |h| &h.of.0)
+    }
+
+    /// The topics that tables read.
+    pub fn streams(&self) -> BTreeSet<Key> {
+        let of = |(name, t): (&String, &Table)| {
+            let o = t.origin.as_ref()?;
+            Some(Key { table: name.clone(), source: o.source.clone(), topic: o.topic.as_ref()?.name.clone() })
+        };
+        self.tables.iter().filter_map(of).collect()
     }
 
     /// The `Kennzahlen` of a view, as each of its tables describes them.
@@ -1426,6 +1473,23 @@ impl Reader<'_> {
             if let Some(n) = inner.get("spalte").filter(|_| from_name) {
                 inner.problem(n.line, "'spalte' und 'aus_dateiname' gehen nicht zusammen");
             }
+            let message = inner.text("aus_nachricht").and_then(|(text, line)| {
+                let about = About::parse(&text);
+                if about.is_none() {
+                    inner.problem(line, format!("'aus_nachricht' muss {} sein", About::NAMES));
+                } else if let (Some(a), Some(ty)) = (&about, ty) && !a.fits(ty) {
+                    let wanted = match a {
+                        About::Number => "ganzzahl",
+                        About::Time => "zeitpunkt",
+                        _ => "text",
+                    };
+                    inner.problem(line, format!("'{name}' ist mit 'aus_nachricht: {text}' vom Typ {wanted}, nicht {}", ty.name()));
+                }
+                about
+            });
+            if let Some(n) = inner.get("spalte").filter(|_| message.is_some()) {
+                inner.problem(n.line, "'spalte' und 'aus_nachricht' gehen nicht zusammen");
+            }
             let heading = inner.text("spalte").map_or(name.clone(), |t| t.0);
             let (unit, unit_of) = inner.unit();
             let total = inner.total();
@@ -1441,7 +1505,7 @@ impl Reader<'_> {
             let update = inner.one_of("aktualisieren", &[("ueberschreiben", Update::Overwrite), ("addieren", Update::Add)]);
             let update = update.unwrap_or(Update::Overwrite);
             if let Some(ty) = ty {
-                fields.push(Field { name, ty, line, heading, label, about, from_name, update, unit, unit_of, total, places });
+                fields.push(Field { name, ty, line, heading, label, about, from_name, message, update, unit, unit_of, total, places });
             }
         }
         fields
@@ -1880,11 +1944,12 @@ impl Project {
             let load = r.one_of("laden", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let lock = r.one_of("sperren", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let approve = r.one_of("freigeben", &[("ja", true), ("nein", false)]).unwrap_or(false);
-            Some(Role { reports, plannings, views, hidden, values: r.role_values()?, load, lock, approve, line: r.line })
+            Some(Role { reports, plannings, views, hidden, values: r.role_values()?, load, lock, approve, left_out: Vec::new(), line: r.line })
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
         p.belongs = belongs;
         crate::area::limit_roles(&mut p);
+        crate::access::limit_roles(&mut p);
         Ok((p, problems))
     }
 }
@@ -1944,7 +2009,10 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
     };
     if kind == Kind::Raw {
         let from_database = r.get("quelle").is_some();
-        if from_database {
+        let from_stream = from_database && (r.get("thema").is_some() || r.get("entitaet").is_some());
+        if from_stream {
+            r.only(&["tabelle", "beschreibung", "art", "quelle", if r.get("entitaet").is_some() { "entitaet" } else { "thema" }, "zeilen_aus", "felder", "falsche_zeilen", "hoechstens_alt"]);
+        } else if from_database {
             r.only(&["tabelle", "beschreibung", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen", "hoechstens_alt"]);
         } else {
             r.only(&["tabelle", "beschreibung", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung", "hoechstens_alt"]);
@@ -1970,8 +2038,10 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
                 r.problem(line, "'hoechstens_alt' muss so aussehen: 30 Minuten, 26 Stunden oder 7 Tage");
             }
         }
-        t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)]).unwrap_or(false);
-        let known: &[&str] = if from_database { &["typ", "spalte", "beschreibung"] } else { &["typ", "spalte", "beschreibung", "aus_dateiname"] };
+        t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)])
+            // Nobody can take back a message, so a wrong one would stop all runs from then on.
+            .unwrap_or(from_stream);
+        let known: &[&str] = if from_stream { &["typ", "spalte", "beschreibung", "aus_nachricht"] } else if from_database { &["typ", "spalte", "beschreibung"] } else { &["typ", "spalte", "beschreibung", "aus_dateiname"] };
         t.fields = r.fields("felder", known);
         for f in &t.fields {
             if [crate::build::DELIVERY, crate::build::CHECKSUM].contains(&f.name.as_str()) {
@@ -2098,6 +2168,15 @@ fn read_origin(root: &Path, r: &mut Reader, t: &Table) -> Option<Origin> {
         r.problem(line, "'quelle' ist nur ein Name aus Kleinbuchstaben, Ziffern und _. Adresse und Passwort gehören nicht in das Modell, \
                          sondern werden eingerichtet mit: jssdb app quelle PROJEKT NAME ADRESSE");
     }
+    let service = r.get("entitaet").is_some();
+    let key = if service { "entitaet" } else { "thema" };
+    if let Some((name, line)) = r.text(key) {
+        if name.trim().is_empty() {
+            r.problem(line, format!("'{key}' ist leer"));
+        }
+        let topic = Some(Topic { name, list: r.text("zeilen_aus").map(|t| t.0), service });
+        return Some(Origin { source, sql: Default::default(), since: None, topic });
+    }
     let mut since = None;
     if let Some((name, line)) = r.text("neu_ab") {
         // Of a column whose type is wrong there is a message already.
@@ -2122,7 +2201,7 @@ fn read_origin(root: &Path, r: &mut Reader, t: &Table) -> Option<Origin> {
             _ => r.problem(line, "'ueberlappung' muss eine ganze Zahl sein: Nummern, Tage oder Minuten, je nach Typ von 'neu_ab'"),
         }
     }
-    Some(Origin { source, sql: read_sql(root, r, "abfrage")?, since })
+    Some(Origin { source, sql: read_sql(root, r, "abfrage")?, since, topic: None })
 }
 
 /// A path that stays inside the project, also on Windows.

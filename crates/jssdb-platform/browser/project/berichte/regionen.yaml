@@ -1,0 +1,7 @@
+bericht: regionen
+titel: Umsatz nach Region
+sicht: verkauf
+zeilen: [region]
+kennzahlen: [umsatz]
+aufriss: [gruppe, produkt, monat]
+diagramm: balken

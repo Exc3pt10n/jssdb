@@ -403,6 +403,51 @@ fn the_last_row_says_which_unit_somebody_leads() {
     assert_eq!(by_unit(&p, "2026-12-01", &reach, Choice::default(), &store), "11 4/3");
 }
 
+/// Another department loads its shifts into the same project. Its system writes persons without zeros.
+#[test]
+fn events_belong_to_the_unit_of_their_day() {
+    let f = Hr::new();
+    f.change("daten/HRP1001.csv", "S;50001004;01;A;008;1;;20200101;99991231;P;00001005", "S;50001005;01;A;008;1;;20260701;99991231;P;00001005;100.00;\nS;50001004;01;A;008;1;;20200101;20260630;P;00001005");
+    f.write("daten/schichten.csv", "datum,personalnr,stunden\n2026-06-30,1005,8\n2026-07-01,1005,4\n2026-07-01,1002,2\n2026-07-01,9999,1\n");
+    f.write("tabellen/schichten_roh.yaml", "tabelle: schichten_roh\nart: rohdaten\ndatei: daten/schichten.csv\nfelder: {datum: datum, personalnr: text, stunden: ganzzahl}\n");
+    f.write("tabellen/schichten.yaml", "tabelle: schichten\nart: bewegungen\nmerkmale: [datum, person, orgeinheit]\nkennzahlen: {stunden: ganzzahl}\naus: umrechnungen/schichten.sql\n");
+    f.write("merkmale/datum.yaml", "merkmal: datum\ntyp: datum\n");
+    f.write("tabellen/zuordnung.yaml", "tabelle: zuordnung\nart: bestand\nschluessel: [person, orgeinheit, gueltig_ab]\nfelder: [gueltig_bis]\ngilt: {von: gueltig_ab, bis: gueltig_bis}\naus: umrechnungen/zuordnung.sql\n");
+    f.write("umrechnungen/zuordnung.sql", "SELECT p.ziel AS person, o.objekt AS orgeinheit, p.gueltig_ab, p.gueltig_bis FROM beziehungen AS p
+      JOIN beziehungen AS o ON o.ziel = p.objekt AND o.objekt_typ = 'O' AND o.richtung = 'B' AND o.art = '003'
+      WHERE p.objekt_typ = 'S' AND p.richtung = 'A' AND p.art = '008' AND p.ziel_typ = 'P'");
+    let sql = |person: &str| format!("SELECT s.datum, {person} AS person, z.orgeinheit, s.stunden FROM schichten_roh AS s
+      LEFT JOIN zuordnung AS z ON z.person = {person} AND s.datum BETWEEN z.gueltig_ab AND z.gueltig_bis");
+    f.write("umrechnungen/schichten.sql", &sql("s.personalnr"));
+    f.write("sichten/arbeit.yaml", "sicht: arbeit\nvereint: [schichten]\n");
+    f.write("berichte/arbeit.yaml", "bericht: arbeit\nsicht: arbeit\nzeilen: [orgeinheit, person]\nkennzahlen: [stunden]\n");
+    let out = f.app(&["ausfuehren"]).unwrap();
+    assert!(out.contains("Achtung: Person: 3 von 3 Werten in 'schichten' stehen nicht in den Stammdaten 'personen', etwa '1002'. Berichte zeigen dazu \
+                          keine Namen und Gruppen. Sie unterscheiden sich nur durch Nullen am Anfang. In der Umrechnung hilft LPAD(person, 8, '0')."), "{out}");
+    // One unknown person among several is no matter of how they are written.
+    f.write("umrechnungen/schichten.sql", &sql("LPAD(s.personalnr, 8, '0')"));
+    let out = f.app(&["ausfuehren"]).unwrap();
+    assert!(!out.contains("Stammdaten"), "{out}");
+    let shown = f.app(&["bericht", "arbeit"]).unwrap();
+    let lines: Vec<_> = shown.lines().skip(1).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    assert_eq!(lines, ["50000011 Montage 00001002 Lang 2", "50000012 Lackiererei 00001005 Stein 8", "50000020 Logistik 00001005 Stein 4", "(leer) 00009999 1", "Gesamt: stunden 15"]);
+
+    // A report without units does not stop the role that is limited to them. Nobody with it sees the report.
+    f.write("tabellen/bestand.yaml", "tabelle: bestand\nart: bewegungen\nmerkmale: [datum]\nkennzahlen: {menge: ganzzahl}\naus: umrechnungen/bestand.sql\n");
+    f.write("umrechnungen/bestand.sql", "SELECT datum, stunden AS menge FROM schichten_roh");
+    f.write("sichten/lager.yaml", "sicht: lager\nvereint: [bestand]\n");
+    f.write("berichte/bestand.yaml", "bericht: bestand\nsicht: lager\nzeilen: [datum]\nkennzahlen: [menge]\n");
+    let out = f.app(&["pruefen"]).unwrap();
+    assert!(out.contains("Hinweis: In rollen/leitung.yaml, Zeile 2: 'alle' zeigt hier diese Berichte nicht: 'bestand'. Dort fehlt 'orgeinheit' aus 'werte'"), "{out}");
+    let (p, store) = f.open();
+    let rights = Rights::of(&p, &["leitung".into()], "berg", store.database());
+    assert_eq!(rights.report(&p, "bestand"), Reach::Nothing);
+    assert!(matches!(rights.report(&p, "arbeit"), Reach::Some(_)));
+    // Who names it wants to know.
+    f.change("rollen/leitung.yaml", "berichte: alle", "berichte: [arbeit, bestand]");
+    assert!(f.app(&["pruefen"]).unwrap_err().contains("den Bericht 'bestand' kennt dieses Merkmal nicht"));
+}
+
 /// A folder with only the files, and what `vorschlag` makes of them.
 fn proposed(csv: &str, change: impl Fn(&str, String) -> String) -> (Hr, String) {
     let f = Hr::new();
