@@ -1,8 +1,9 @@
 //! Reports and planning forms in a browser.
 
+use crate::functions;
 use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::locks::{Locks, lock};
-use crate::model::{Project, Trait};
+use crate::model::{Input, Project, Trait};
 use crate::planning::{Actual, Cell, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, planning, publish, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
@@ -17,7 +18,7 @@ use rustls::{ServerConnection, StreamOwned};
 use std::io::{Read, Write};
 use jiff::tz::TimeZone;
 use jssdb_storage::Database;
-use jssdb_types::{Field, Value};
+use jssdb_types::{DataType, Field, Meaning, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -548,6 +549,22 @@ impl Web {
                 drop(app);
                 (JSON, self.changed(&done, name, version, person)?)
             }
+            ("POST", "/api/funktion") => {
+                let (version, function) = (&*version()?, value("funktion")?);
+                let inputs: Vec<_> = r.values.iter().filter(|(n, _)| n == "eingabe").map(|(_, v)| v.clone()).collect();
+                let mut app = self.app();
+                let of = app.project.functions.get(function).map(|f| f.planning.0.clone());
+                // Rights belong to the planning, so it must be the one of the function.
+                let name = of.filter(|n| Ok(n.as_str()) == value("name")).ok_or_else(|| hidden("die Funktion", function))?;
+                let reach = planning_reach(&app.project, &name, person)?;
+                let actual = app.actual(&name).map_err(wrong)?;
+                let App { project, store, .. } = &mut *app;
+                let call = functions::Call { function, version, inputs: &inputs, user: &person.name };
+                let done = functions::run(project, &call, &actual, &reach, store).map_err(refused)?;
+                let done = app.remember(&name, version, person, done);
+                drop(app);
+                (JSON, self.changed(&done, &name, version, person)?)
+            }
             ("POST", "/api/veroeffentlichen") => {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
@@ -627,7 +644,17 @@ fn overview(p: &Project, person: &Person, backup: &str, db: &Database) -> String
         let versions = list(plan.writable().map(text));
         let scenarios: Vec<_> = plan.scenarios.iter().map(|(s, base)| format!("{}:{}", text(s), text(base))).collect();
         let all = rights.planning(p, n) == Reach::All;
-        format!("{{\"name\":{},\"versionen\":{versions},\"szenarien\":{{{}}},\"uebernehmen\":{all}}}", text(n), scenarios.join(","))
+        let input = |i: &Input| {
+            let default = i.default.as_ref().map_or("", |d| &d.0);
+            // People type a comma, the model has a point.
+            let number = matches!(i.ty.ty, DataType::Float64) || matches!(i.ty.meaning, Meaning::Decimal(_));
+            format!("[{},{}]", text(&i.label), text(&if number { default.replace('.', ",") } else { default.into() }))
+        };
+        let functions = p.functions.iter().filter(|(_, f)| f.planning.0 == *n);
+        let functions = list(functions.map(|(name, f)| format!("[{},{},{}]", text(name), text(&f.label), list(f.inputs.iter().map(input)))));
+        format!(
+            "{{\"name\":{},\"versionen\":{versions},\"szenarien\":{{{}}},\"uebernehmen\":{all},\"funktionen\":{functions}}}",
+            text(n), scenarios.join(","))
     };
     format!(
         "{{\"name\":{},\"nutzer\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"berichte\":{},\"planungen\":{}}}",
