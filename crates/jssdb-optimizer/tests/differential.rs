@@ -3,11 +3,11 @@
 //! reference interpreter. The generators follow jssdb-execution/tests/differential.rs,
 //! with more nesting. Set JSSDB_SEED / JSSDB_CASES to explore further.
 
-use jssdb_execution::{VectorOptions, Backend, Limits, QueryResult, execute};
+use jssdb_execution::{VectorOptions, Backend, Limits, QueryResult, execute, share};
 use jssdb_jqir::{build::*, *};
-use jssdb_optimizer::{Statistics, estimate, rewrite, rewrite_eagerly};
+use jssdb_optimizer::{Statistics, estimate, repeated_eagerly, rewrite, rewrite_eagerly};
 use jssdb_storage::{Database, Table};
-use jssdb_types::{DataType, Error, Field, Meaning, Reading, Rounding, Schema, Value};
+use jssdb_types::{Cancel, DataType, Error, Field, Meaning, Reading, Rounding, Schema, Value};
 
 struct Rng(u64);
 impl Rng {
@@ -372,4 +372,53 @@ fn join_orders_keep_the_rows() {
     }
     println!("{cases} trees, {filled} with rows, {reordered} reordered");
     assert!(filled * 3 > cases && reordered * 3 > cases);
+}
+
+/// A part that is used two or three times, each time with something else above it.
+#[test]
+fn shared_parts_keep_the_rows() {
+    let cases = env("JSSDB_CASES", 6_000) / 4;
+    let (mut shared, mut filled, mut failed) = (0u64, 0u64, 0u64);
+    for case in 0..cases {
+        let id = env("JSSDB_SEED", 1) << 40 | 9 << 32 | case;
+        let mut r = Rng(id);
+        let mut db = Database::default();
+        db.insert("t", table(&mut r, "t"));
+        db.insert("u", table(&mut r, "u"));
+        let part = plan(&mut r, &db, "p", 2);
+        let schema = validate(part.clone().into_plan(&db), &db).unwrap().output_schema().clone();
+        let mut use_of = |i: usize| {
+            let mut n = part.clone();
+            if r.chance(50) { n = n.filter(expr(&mut r, &schema, DataType::Bool, 1)); }
+            let names: Vec<_> = (0..schema.fields.len()).map(|c| format!("q{i}_{c}")).collect();
+            n.project(names.iter().enumerate().map(|(c, n)| (n.as_str(), col(c))).collect())
+        };
+        let (a, b, c) = (use_of(0), use_of(1), use_of(2));
+        let n = match r.below(4) {
+            0 => a.join(b, &[(0, 0)]),
+            1 => a.join_as(r.pick(&[JoinKind::Left, JoinKind::Semi, JoinKind::Anti]), b, &[(0, 0)], None),
+            2 => a.join_as(JoinKind::Semi, b, &[(0, 0)], None).join_as(JoinKind::Anti, c, &[(0, 0)], None),
+            _ => Node::Union { inputs: vec![a, b, c] },
+        };
+        let v = validate(n.into_plan(&db), &db).unwrap();
+        let want = execute(&v, &db, Backend::Reference, Limits { max_bytes: 4 << 20 });
+        if matches!(want, Err(Error::ResourceLimit(_))) { continue; }
+        for v in [&v, &rewrite(&v, &db, &Statistics::default())] {
+            let vectorized = Backend::Vectorized(VectorOptions::default().with_threads(2).with_batch(64));
+            let parts = repeated_eagerly(v, &db);
+            let got = match share(v, &parts, &db, vectorized, Limits::default(), &Cancel::new()).unwrap() {
+                Some((rest, db)) => {
+                    shared += 1;
+                    assert_eq!(rest.output_schema(), v.output_schema(), "case {id}");
+                    execute(&rest, &db, vectorized, Limits::default())
+                }
+                None => execute(v, &db, vectorized, Limits::default()),
+            };
+            assert!(agree(&want, &got), "case {id}\n{}\nwant {want:?}\ngot {got:?}", print(v.plan()));
+        }
+        filled += u64::from(want.as_ref().is_ok_and(|q| !q.rows.is_empty()));
+        failed += u64::from(want.is_err());
+    }
+    println!("{cases} plans, {shared} shared, {filled} with rows, {failed} raised errors");
+    assert!(shared * 3 > cases && filled * 5 > cases && failed > 0);
 }
