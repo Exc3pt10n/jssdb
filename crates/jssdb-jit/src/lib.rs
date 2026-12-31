@@ -112,6 +112,9 @@ impl JitEngine {
     ) -> Result<JitOutcome> {
         cancel.check()?;
         let start = Instant::now();
+        if !plan.plan().recursions.is_empty() {
+            return Ok(JitOutcome::Unsupported("recursion".into()));
+        }
         plan.check_dependencies(db)?;
         db.load_for(plan.root(), cancel)?;
         let isa = match &self.isa {

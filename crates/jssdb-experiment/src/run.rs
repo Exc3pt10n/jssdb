@@ -115,7 +115,7 @@ impl Bench {
             Err(why) => return Ok(Err(why)),
         };
         // Keys from a dictionary stay codes until the end. Codes order like their strings.
-        let below = validate(Plan { tables: better.plan().tables.clone(), root: aggregate.clone() }, &self.db)?;
+        let below = validate(Plan { root: aggregate.clone(), ..better.plan().clone() }, &self.db)?;
         let mut coded = vec![None; keys.len() + aggs.len()];
         let mut fields = below.output_schema().fields.clone();
         for (i, f) in fields.iter_mut().enumerate().filter(|(_, f)| f.ty == DataType::Utf8) {
@@ -150,7 +150,7 @@ impl Bench {
         let Some(coded) = trace_codes(&above, &coded) else { return Ok(Err("text used above the grouping")) };
         let mut db = Database::default();
         db.insert(INNER, groups);
-        let above = validate(Plan { tables, root: above }, &db)?;
+        let above = validate(Plan { tables, recursions: vec![], root: above }, &db)?;
         let backend = Backend::Vectorized(VectorOptions::default().with_threads(self.threads));
         let mut result = execute(&above, &db, backend, LIMITS)?;
         for (i, c) in coded.iter().enumerate() {

@@ -713,3 +713,24 @@ fn fixed_queries() {
     ];
     compare(&db, script, &queries.map(String::from));
 }
+
+impl Gen<'_> {
+    /// Chains of rows of `t` and `u`, of limited length since keys lead back.
+    fn recursion(&mut self) -> String {
+        // Twice, so that every column is written with its table.
+        self.tables = vec!["s", "s"];
+        let (table, join) = (self.r.pick(&["t", "u"]), self.r.pick(&["s.k = r.id", "s.id = r.k", "s.id = r.id + 1", "s.id = r.k AND s.g = r.g"]));
+        let first = format!("SELECT s.id, s.k, s.g, 0 FROM {} s WHERE s.id < {} AND {}", self.r.pick(&["t", "u"]), self.r.below(12), self.bool(1));
+        let depth = self.r.below(4);
+        let step = format!("SELECT s.id, s.k, {}, depth + 1 FROM r JOIN {table} s ON {join} WHERE depth < {depth} AND {}", self.r.pick(&["r.g", "s.g", "NULL"]), self.bool(1));
+        let all = self.r.pick(&["", "ALL "]);
+        let from = self.r.pick(&["r", "r JOIN t ON t.id = r.k", "(SELECT * FROM r WHERE depth > 0) AS r"]);
+        let select = self.r.pick(&["r.depth, count(*), sum(r.id), min(r.g)", "r.depth, count(DISTINCT r.id), max(r.k), max(r.g)"]);
+        format!("WITH RECURSIVE r(id, k, g, depth) AS ({first} UNION {all}{step}) SELECT {select} FROM {from} WHERE r.id IN (SELECT id FROM r) GROUP BY r.depth")
+    }
+}
+
+#[test]
+fn random_recursions() {
+    random(100, |g| g.recursion());
+}

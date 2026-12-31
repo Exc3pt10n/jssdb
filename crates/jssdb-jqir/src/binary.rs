@@ -22,6 +22,15 @@ pub fn encode(plan: &Plan) -> Vec<u8> {
         w.0.extend(fp.to_le_bytes());
     }
     w.node(&plan.root);
+    if !plan.recursions.is_empty() {
+        w.uint(plan.recursions.len() as u64);
+        for r in &plan.recursions {
+            w.text(&r.name);
+            w.0.push(r.distinct.into());
+            w.node(&r.first);
+            w.node(&r.step);
+        }
+    }
     w.0
 }
 
@@ -37,10 +46,14 @@ pub fn decode(bytes: &[u8]) -> Result<Plan> {
     }
     let tables = r.many(|r| Ok((r.text()?, u64::from_le_bytes(r.array()?))))?;
     let root = r.node(0)?;
+    let recursions = match r.b {
+        [] => vec![],
+        _ => r.many(|r| Ok(Recursion { name: r.text()?, distinct: r.flag()?, first: r.node(0)?, step: r.node(0)? }))?,
+    };
     if !r.b.is_empty() {
         return err("trailing bytes after plan");
     }
-    Ok(Plan { tables, root })
+    Ok(Plan { tables, recursions, root })
 }
 
 struct Writer(Vec<u8>);

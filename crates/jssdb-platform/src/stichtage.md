@@ -35,7 +35,7 @@ SELECT a.objekt AS abteilung, a.ziel AS stelle, p.ziel AS person, 1 AS stellen, 
 FROM beziehungen AS a JOIN beziehungen AS p ON p.objekt = a.ziel
 ```
 
-Hat eine Person zwei Stellen, sind das zwei Zeilen. Deshalb zählt `verschiedene` sie einmal.
+Beliebig viele Ebenen (Einheit unter Einheit) verfolgt `WITH RECURSIVE ... UNION ...` in derselben Abfrage. Hat eine Person zwei Stellen, sind das zwei Zeilen. Deshalb zählt `verschiedene` sie einmal.
 
 Im Bericht lässt `stichtag: waehlbar` den Leser den Tag wählen, ebenso in einer Übersicht, deren Berichte das alle haben. `verlauf: {schritt: monat, anzahl: 12}` statt `spalten` zeigt denselben Bericht an mehreren Tagen, auch mit `quartal` oder `jahr`:
 

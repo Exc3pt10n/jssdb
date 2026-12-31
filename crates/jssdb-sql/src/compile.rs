@@ -1,6 +1,6 @@
-use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Select, Source, Window, WindowCall, clip, for_each_column};
+use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Recursive, Select, Source, Window, WindowCall, clip, for_each_column};
 use crate::{Query, Res, semantic, too_large, unsupported};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, JoinKind, MAX_NODES, Node, Plan, SortKey, WindowFunc, Windowed, build};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, JoinKind, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, build};
 use crate::params::Inferred;
 use crate::types::{Type, Unit};
 use jssdb_types::{Value, decimal, time};
@@ -16,15 +16,15 @@ const LATE: usize = 1 << 32;
 const WINDOW: usize = 1 << 33;
 
 pub fn compile(select: &Select, catalog: &dyn Catalog) -> Res<Query> {
-    let mut c = Compiler { catalog, work: 0, values: HashMap::new() };
+    let mut c = Compiler { catalog, work: 0, values: HashMap::new(), recursions: vec![], computed: HashMap::new() };
     let r = c.select(select, None)?;
     let meanings = r.columns.iter().map(|(_, t)| t.meaning()).collect();
-    Ok(Query { plan: r.node.into_plan(catalog), hidden: r.hidden, meanings })
+    Ok(Query { plan: c.plan(r.node), hidden: r.hidden, meanings })
 }
 
 /// A query whose first columns have the given types, for a table that gets its rows. Its order stays.
 pub fn compile_rows(at: usize, select: &Select, types: &[Type], catalog: &dyn Catalog) -> Res<Plan> {
-    let mut c = Compiler { catalog, work: 0, values: HashMap::new() };
+    let mut c = Compiler { catalog, work: 0, values: HashMap::new(), recursions: vec![], computed: HashMap::new() };
     let r = c.part(select, None, true)?;
     let n = r.columns.len();
     if n != types.len() {
@@ -36,7 +36,7 @@ pub fn compile_rows(at: usize, select: &Select, types: &[Type], catalog: &dyn Ca
         exprs.push(c.cast(at, Bound { expr: build::col(i), ty, fallible: false, size: 1, param: None }, *to)?.expr);
     }
     if exprs.iter().enumerate().all(|(i, e)| *e == build::col(i)) {
-        return Ok(r.node.into_plan(catalog));
+        return Ok(c.plan(r.node));
     }
     // A projection has no order, so the old columns stay to sort by them again.
     let keys = match &r.node {
@@ -56,12 +56,12 @@ pub fn compile_rows(at: usize, select: &Select, types: &[Type], catalog: &dyn Ca
         keys.iter_mut().for_each(|k| k.column += n);
         node = node.sort(keys);
     }
-    Ok(node.into_plan(catalog))
+    Ok(c.plan(node))
 }
 
 /// Constant expressions of the given types, each with its size.
 pub fn compile_values(rows: &[(usize, Vec<Ast>)], types: &[Type], catalog: &dyn Catalog) -> Res<Vec<Vec<(Expr, usize)>>> {
-    let mut c = Compiler { catalog, work: 0, values: HashMap::new() };
+    let mut c = Compiler { catalog, work: 0, values: HashMap::new(), recursions: vec![], computed: HashMap::new() };
     let scope = Scope { tables: vec![], columns: vec![], parent: None };
     let mut out = Vec::new();
     for (at, row) in rows {
@@ -181,6 +181,9 @@ struct Compiler<'a> {
     work: usize,
     /// The subqueries in the expression being bound, by position.
     values: HashMap<usize, Bound>,
+    recursions: Vec<Recursion>,
+    /// Table and columns of recursive definitions, by number.
+    computed: HashMap<usize, (String, Vec<(String, Type)>)>,
 }
 
 /// The cost of copying a plan.
@@ -572,6 +575,70 @@ impl Compiler<'_> {
         Ok(Relation { node: together(nodes), columns, hidden: 0, untyped: vec![] })
     }
 
+    /// A scan of what a recursive definition has computed.
+    fn computed(&self, number: usize) -> Relation {
+        let (name, columns) = &self.computed[&number];
+        // The columns are filled in by `place`.
+        Relation { node: build::scan(name, &[]), columns: columns.clone(), hidden: 0, untyped: vec![] }
+    }
+
+    fn recursion(&mut self, pos: usize, r: &Recursive) -> Res<Relation> {
+        if self.computed.contains_key(&r.number) {
+            return Ok(self.computed(r.number));
+        }
+        let first = self.part(&r.first, None, true)?;
+        if let Some(c) = first.untyped.first() {
+            let name = clip(&first.columns[*c].0);
+            return semantic(pos, format!("'{name}' is NULL in the first part of a recursive definition and needs a type there; write CAST(NULL AS BIGINT) or similar"));
+        }
+        let mut columns = first.columns.clone();
+        if r.columns.len() > columns.len() {
+            return semantic(pos, format!("more column names than the {} columns", columns.len()));
+        }
+        columns.iter_mut().zip(&r.columns).for_each(|((n, _), new)| n.clone_from(new));
+        let name = format!("jssdb recursion {}", r.number);
+        self.computed.insert(r.number, (name.clone(), columns.clone()));
+        let step = self.part(&r.step, None, true)?;
+        if step.columns.len() != columns.len() {
+            return semantic(pos, format!("the parts of a UNION have {} and {} columns", columns.len(), step.columns.len()));
+        }
+        self.spend(pos, columns.len() * 2)?;
+        let (mut firsts, mut steps) = (Vec::new(), Vec::new());
+        for (i, (n, to)) in columns.iter().enumerate() {
+            let bound = |ty: Option<Type>| Bound { expr: build::col(i), ty, fallible: false, size: 1, param: None };
+            let ty = (!step.untyped.contains(&i)).then_some(step.columns[i].1);
+            let common = common_type(pos, &[bound(Some(*to)), bound(ty)])?;
+            if common.ty != Some(*to) {
+                return semantic(pos, format!("'{}' has another type in the recursive part than in the first; write CAST in one of them", clip(n)));
+            }
+            steps.push((format!("c{i}"), unify(pos, bound(ty), common)?.0.expr));
+            firsts.push((format!("c{i}"), build::col(i)));
+        }
+        self.recursions.push(Recursion {
+            name,
+            distinct: r.distinct,
+            first: Node::Project { exprs: firsts, input: first.node.into() },
+            step: Node::Project { exprs: steps, input: step.node.into() },
+        });
+        Ok(self.computed(r.number))
+    }
+
+    /// The plan with what the statement computes before.
+    fn plan(self, root: Node) -> Plan {
+        let mut plan = root.into_plan(self.catalog);
+        for r in &self.recursions {
+            let parts = [&r.first, &r.step].map(|n| n.clone().into_plan(self.catalog).tables);
+            for t in parts.into_iter().flatten() {
+                if !plan.tables.contains(&t) {
+                    plan.tables.push(t);
+                }
+            }
+        }
+        plan.tables.retain(|(t, _)| !self.recursions.iter().any(|r| r.name == *t));
+        plan.recursions = self.recursions;
+        plan
+    }
+
     /// A SELECT. In a UNION (`united`), a NULL may leave its type to the other parts.
     fn part(&mut self, s: &Select, parent: Option<&Scope>, united: bool) -> Res<Relation> {
         let (mut rows, scope, correlated) = self.rows(s, parent, true)?;
@@ -836,6 +903,8 @@ impl Compiler<'_> {
         let mut rel = match &src.input {
             Input::Subquery(s) => self.select(s, scope.parent)?,
             Input::Union { parts, distinct } => self.union(src.pos, parts, *distinct, scope.parent)?,
+            Input::Recursive(r) => self.recursion(src.pos, r)?,
+            Input::Working(number) => self.computed(*number),
             Input::Table(t) => {
                 let Some(schema) = self.catalog.table_schema(t) else {
                     return semantic(src.pos, format!("unknown table '{}'", clip(t)));

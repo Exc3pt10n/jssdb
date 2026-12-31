@@ -220,7 +220,7 @@ SELECT a.von_objekt AS abteilung, a.zu_objekt AS stelle, p.zu_objekt AS person, 
 FROM beziehungen AS a JOIN beziehungen AS p ON p.von_objekt = a.zu_objekt
 ```
 
-`:stichtag` stands for the day, for example to compute an age. A person with two positions has two rows: shares such as 60 and 40 per cent add up to 100, and `personen` counts them once. Such a view is computed for every report, so what does not depend on the day belongs into an `umrechnung`. It cannot read `rohdaten`.
+Relations over any number of steps, such as units below units, need no hierarchy: `WITH RECURSIVE` in the query [follows them](sql.md#supported). `:stichtag` stands for the day, for example to compute an age. A person with two positions has two rows: shares such as 60 and 40 per cent add up to 100, and `personen` counts them once. Such a view is computed for every report, so what does not depend on the day belongs into an `umrechnung`. It cannot read `rohdaten`.
 
 **Any day.** `stichtag: waehlbar` in a report puts a date field on the page, with today as its default. The day is in the address, in the files and in `jssdb app bericht PROJECT NAME --stichtag 2026-06-30`. In an overview the same key moves all tiles at once; each of their reports needs it too.
 

@@ -152,8 +152,8 @@ pub fn parse(input: &str) -> Result<Plan> {
     if r.pos != input.len() {
         return err("trailing input after plan");
     }
-    let [version, tables, plan] = top.tagged("jqir")? else {
-        return err("expected (jqir VERSION (tables ...) (plan ...))");
+    let [version, tables, recursions @ .., plan] = top.tagged("jqir")? else {
+        return err("expected (jqir VERSION (tables ...) (recursive ...) ... (plan ...))");
     };
     let version: u32 = version.number()?;
     if version != JQIR_VERSION {
@@ -174,8 +174,22 @@ pub fn parse(input: &str) -> Result<Plan> {
             _ => err("expected (\"table\" fingerprint)"),
         })
         .collect::<Result<_>>()?;
+    let recursions = recursions
+        .iter()
+        .map(|r| match r.tagged("recursive")? {
+            [name, rows, first, step] => {
+                let distinct = match rows.atom()? {
+                    "all" => false,
+                    "distinct" => true,
+                    _ => return err("expected all or distinct"),
+                };
+                Ok(Recursion { name: name.string()?, distinct, first: node(first)?, step: node(step)? })
+            }
+            _ => err("expected (recursive \"name\" all NODE NODE)"),
+        })
+        .collect::<Result<_>>()?;
     let [root] = plan.tagged("plan")? else { return err("expected (plan NODE)") };
-    Ok(Plan { tables, root: node(root)? })
+    Ok(Plan { tables, recursions, root: node(root)? })
 }
 
 fn named(s: &Sexp) -> Result<(String, Expr)> {
@@ -383,7 +397,14 @@ pub fn print(plan: &Plan) -> String {
     for (n, fp) in &plan.tables {
         let _ = write!(o, " ({} {fp:016x})", quote(n));
     }
-    o.push_str(")\n (plan");
+    o.push(')');
+    for r in &plan.recursions {
+        let _ = write!(o, "\n (recursive {} {}", quote(&r.name), if r.distinct { "distinct" } else { "all" });
+        show_node(&r.first, 2, &mut o);
+        show_node(&r.step, 2, &mut o);
+        o.push(')');
+    }
+    o.push_str("\n (plan");
     show_node(&plan.root, 2, &mut o);
     o.push_str("))\n");
     o

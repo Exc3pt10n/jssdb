@@ -78,6 +78,22 @@ pub enum Input {
     Subquery(Rc<Select>),
     /// The rows of all parts. Repeated rows of the first `distinct` parts together are dropped.
     Union { parts: Vec<Select>, distinct: usize },
+    /// Defined by WITH RECURSIVE.
+    Recursive(Rc<Recursive>),
+    /// In the second part of such a definition, with its number: the rows that the last round added.
+    Working(usize),
+}
+
+/// `first UNION [ALL] step`, where `step` reads what is being defined.
+#[derive(Debug)]
+pub struct Recursive {
+    /// Different for each definition of a statement.
+    pub number: usize,
+    /// New names for the first columns.
+    pub columns: Vec<String>,
+    pub distinct: bool,
+    pub first: Select,
+    pub step: Select,
 }
 
 #[derive(Debug)]
@@ -313,7 +329,8 @@ impl Input {
 struct Definition {
     name: String,
     columns: Vec<String>,
-    select: Rc<Select>,
+    /// `None` within the recursive definition of this number, which is not complete yet.
+    select: Result<Rc<Select>, usize>,
     /// How deeply the definition nests.
     height: usize,
 }
@@ -330,10 +347,12 @@ struct Parser<'a> {
     regexes: usize,
     /// What WITH has defined for the current position, the innermost last.
     definitions: Vec<Definition>,
+    /// For each definition after WITH RECURSIVE, how often it reads itself.
+    recursions: Vec<usize>,
 }
 
 pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -> Res<Statement> {
-    let mut p = Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![] };
+    let mut p = Parser { sql, env, params, tokens, at: 0, depth: 0, deepest: 0, regexes: 0, definitions: vec![], recursions: vec![] };
     let s = if p.word("DELETE") {
         p.need_word("FROM")?;
         Statement::Edit(p.edit(false)?)
@@ -808,9 +827,14 @@ impl Parser<'_> {
     fn select(&mut self) -> Res<Select> {
         let outer = self.definitions.len();
         if self.word("WITH") {
-            self.definition(outer)?;
+            // As a name of its own, `recursive` stands before AS or a list of columns.
+            let recursive = self.is_word("RECURSIVE") && matches!(self.tokens.get(self.at + 1).map(|t| &t.tok), Some(Tok::Word(w) | Tok::Quoted(w)) if !w.eq_ignore_ascii_case("AS"));
+            if recursive {
+                self.at += 1;
+            }
+            self.definition(outer, recursive)?;
             while self.sym(",") {
-                self.definition(outer)?;
+                self.definition(outer, recursive)?;
             }
         }
         let s = self.union();
@@ -818,12 +842,9 @@ impl Parser<'_> {
         s
     }
 
-    fn definition(&mut self, first: usize) -> Res<()> {
+    fn definition(&mut self, first: usize, recursive: bool) -> Res<()> {
         let pos = self.pos();
         let name = self.ident("a name")?;
-        if name.eq_ignore_ascii_case("RECURSIVE") && !self.is_word("AS") {
-            return unsupported(pos, "WITH RECURSIVE");
-        }
         if self.definitions[first..].iter().any(|d| d.name == name) {
             return semantic(pos, format!("WITH defines '{}' twice", clip(&name)));
         }
@@ -832,11 +853,47 @@ impl Parser<'_> {
         self.need_sym("(")?;
         // Its depth counts where it is used.
         let before = std::mem::replace(&mut self.deepest, self.depth);
-        let select = self.nested(Self::select)?.into();
+        let number = self.recursions.len();
+        if recursive {
+            self.recursions.push(0);
+            self.definitions.push(Definition { name: name.clone(), columns: columns.clone(), select: Err(number), height: 0 });
+        }
+        let mut select = self.nested(Self::select)?;
         let height = std::mem::replace(&mut self.deepest, before) - self.depth;
         self.need_sym(")")?;
-        self.definitions.push(Definition { name, columns, select, height });
+        if recursive {
+            self.definitions.pop();
+            if self.recursions[number] > 0 {
+                select = self.recursive(pos, number, &columns, select)?;
+            }
+        }
+        self.definitions.push(Definition { name, columns, select: Ok(select.into()), height });
         Ok(())
+    }
+
+    /// A definition that reads itself.
+    fn recursive(&self, pos: usize, number: usize, columns: &[String], select: Select) -> Res<Select> {
+        let reads = |s: &Select| s.from.iter().filter(|f| matches!(f.input, Input::Working(n) if n == number)).count();
+        let plain = select.order.is_empty() && select.limit.is_none() && select.offset == 0;
+        let Some(Source { input: Input::Union { mut parts, distinct }, .. }) = select.from.into_iter().next().filter(|_| plain) else {
+            return unsupported(pos, "a recursive definition that is not SELECT ... UNION [ALL] SELECT ... without ORDER BY and LIMIT");
+        };
+        let step = parts.pop().expect("two or more parts");
+        if self.recursions[number] != 1 || reads(&step) != 1 {
+            return unsupported(pos, "a recursive definition that reads itself anywhere but once in FROM of its last part");
+        }
+        if step.from.iter().any(|f| f.join != Join::Inner) {
+            return unsupported(pos, "an outer join in the recursive part of a definition");
+        }
+        let grouped = |a: &Ast| a.has_aggregate || a.has_window;
+        let items = |i: &Item| matches!(i, Item::Expr { ast, .. } if grouped(ast));
+        if !step.group.is_empty() || step.having.is_some() || step.items.iter().any(items) || !step.order.is_empty() || step.limit.is_some() || step.offset > 0 {
+            return unsupported(pos, "grouping, window functions, ORDER BY or LIMIT in the recursive part of a definition");
+        }
+        let (all, before) = (parts.len() + 1, distinct.min(parts.len()));
+        let first = if parts.len() == 1 { parts.remove(0) } else { Select::all_of(Input::Union { parts, distinct: before }, pos) };
+        let r = Recursive { number, columns: columns.to_vec(), distinct: distinct == all, first, step };
+        Ok(Select::all_of(Input::Recursive(r.into()), pos))
     }
 
     /// `(name, ...)`, if there is one.
@@ -1039,7 +1096,14 @@ impl Parser<'_> {
                     }
                     self.deepest = self.deepest.max(deepest);
                     columns.clone_from(&d.columns);
-                    (Input::Subquery(d.select.clone()), Some(t))
+                    let input = match &d.select {
+                        Ok(s) => Input::Subquery(s.clone()),
+                        Err(number) => {
+                            self.recursions[*number] += 1;
+                            Input::Working(*number)
+                        }
+                    };
+                    (input, Some(t))
                 }
                 None => (Input::Table(t.clone()), Some(t)),
             }

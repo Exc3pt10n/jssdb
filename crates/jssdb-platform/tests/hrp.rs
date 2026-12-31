@@ -342,3 +342,24 @@ fn a_course_counts_persons_for_each_day_alone() {
         assert!(seen > 30, "{seen}");
     }
 }
+
+#[test]
+fn a_view_can_follow_relations_over_any_number_of_steps() {
+    let f = Hr::loaded();
+    f.write("merkmale/oben.yaml", "merkmal: oben\ntyp: text\n");
+    f.write("sichten/unterstellt.yaml", "sicht: unterstellt\naus: sichten/unterstellt.sql\nmerkmale: [oben, orgeinheit]\nkennzahlen:\n  stufen: {typ: ganzzahl}\n");
+    f.write("sichten/unterstellt.sql", "WITH RECURSIVE unter(oben, orgeinheit, stufen) AS (
+      SELECT objekt, ziel, 1 FROM beziehungen WHERE objekt_typ = 'O' AND richtung = 'B' AND art = '002'
+      UNION SELECT u.oben, b.ziel, u.stufen + 1 FROM unter AS u JOIN beziehungen AS b
+        ON b.objekt = u.orgeinheit AND b.objekt_typ = 'O' AND b.richtung = 'B' AND b.art = '002')
+      SELECT * FROM unter");
+    f.write("berichte/unter.yaml", "bericht: unter\nsicht: unterstellt\nstichtag: waehlbar\nzeilen: [oben, orgeinheit]\nkennzahlen: [stufen]\n");
+    let show = |day: &str| {
+        let text = f.app(&["bericht", "unter", "--stichtag", day]).unwrap();
+        let line = |l: &str| { let w: Vec<_> = l.split_whitespace().collect(); format!("{}>{}:{}", &w[0][6..], &w[1][6..], w[w.len() - 1]) };
+        text.lines().skip(1).map(line).collect::<Vec<_>>().join(" ")
+    };
+    // Unit 12 moves from 10 to 20 on the first of July.
+    assert_eq!(show("2026-06-30"), "01>10:1 01>11:2 01>12:2 01>20:1 10>11:1 10>12:1");
+    assert_eq!(show("2026-07-01"), "01>10:1 01>11:2 01>12:2 01>20:1 10>11:1 20>12:1");
+}

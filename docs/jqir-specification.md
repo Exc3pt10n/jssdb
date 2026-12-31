@@ -8,6 +8,11 @@ nodes. Any other version number is rejected.
 A relation is an unordered bag of rows with uniquely named, typed columns. Only
 `sort`, optionally under `limit`, yields an ordered result.
 
+A plan can also compute tables by itself: `(recursive "r" distinct FIRST STEP)`, or `all` in place of `distinct`, stands between
+the tables and the plan, any number of times. FIRST runs once. STEP runs until it yields nothing, and a scan of `"r"` in it has
+the rows that the round before added. Later parts of the plan scan `"r"` like any table and find the rows of all rounds.
+`distinct` drops rows that are there already. Both parts have the same column types, and every column can be NULL.
+
 | Node | Text form |
 |---|---|
 | Scan | `(scan "t" 0 2)` |

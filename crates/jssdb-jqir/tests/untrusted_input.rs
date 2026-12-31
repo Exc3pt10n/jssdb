@@ -152,3 +152,33 @@ fn mutation_fuzz() {
     println!("{parsed} mutants parsed, {valid} validated");
     assert!(parsed > 1000 && valid > 100);
 }
+
+#[test]
+fn recursive_tables() {
+    let c = catalog();
+    let first = scan("t", &[0]);
+    let step = scan("r", &[0]).filter(cmp(CmpOp::Lt, col(0), int(9))).project(vec![("a", arith(ArithOp::Add, col(0), int(1)))]);
+    let plan = |name: &str, step: Node, root: Node| {
+        let mut p = root.into_plan(&c);
+        p.tables = scan("t", &[0]).into_plan(&c).tables;
+        p.recursions = vec![Recursion { name: name.into(), distinct: true, first: first.clone(), step }];
+        p
+    };
+    let p = plan("r", step.clone(), scan("r", &[0]));
+    assert_eq!(parse(&print(&p)).unwrap(), p);
+    assert_eq!(decode(&encode(&p)).unwrap(), p);
+    let v = validate(p.clone(), &c).unwrap();
+    // The recursion may add a NULL, whatever the first part says.
+    assert!(v.output_schema().fields[0].nullable);
+    let bytes = encode(&p);
+    (0..bytes.len()).for_each(|n| drop(decode(&bytes[..n])));
+    assert!(decode(&[&bytes[..], &[0]].concat()).is_err());
+    for (p, says) in [
+        (plan("t", step.clone(), scan("t", &[0])), "already is a table"),
+        (plan("r", scan("t", &[1]), scan("r", &[0])), "different columns"),
+        (plan("r", scan("q", &[0]), scan("r", &[0])), "not a declared dependency"),
+    ] {
+        let e = validate(p, &c).unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+    }
+}

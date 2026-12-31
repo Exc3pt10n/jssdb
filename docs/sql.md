@@ -24,7 +24,7 @@ offset, and a line and column. `Unsupported` means the query may be valid SQL.
 ## Supported
 
 ```
-[WITH name [(column, ...)] AS (SELECT ...), ...]
+[WITH [RECURSIVE] name [(column, ...)] AS (SELECT ...), ...]
 SELECT [DISTINCT] expr [[AS] name], *, table.*
 FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
 , ... | CROSS JOIN ... | [INNER] JOIN ... ON condition | LEFT | RIGHT | FULL [OUTER] JOIN ... ON condition
@@ -52,9 +52,13 @@ LIMIT n [OFFSET m]
 - `LOWER(s)`, `UPPER(s)`.
 - `SUBSTRING(s FROM a FOR b)` or `SUBSTRING(s, a, b)`, the length being optional, for constant positions from 1.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
+- `WITH RECURSIVE r AS (SELECT ... UNION [ALL] SELECT ... FROM r JOIN ...)`: the last part runs again and again on the rows that
+  the round before added, until there are none. It reads `r` once, in `FROM`, and has no grouping, window function, outer join, `ORDER BY` or `LIMIT`.
+  The first part decides the types. `UNION` drops rows that came before, so it also ends with relations that go in a circle;
+  with `UNION ALL` such a query fails after 10,000 rounds.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
-Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, `WITH RECURSIVE`, other window functions and frames, other scalar
+Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, other window functions and frames, other scalar
 functions, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`, which only [clients of PostgreSQL](postgres.md) can use.
 Tables can be written as `public.name`, but there are no other schemas.
 

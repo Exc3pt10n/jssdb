@@ -34,7 +34,21 @@ pub trait Catalog {
 pub struct Plan {
     /// Schema dependencies: table name and expected schema fingerprint.
     pub tables: Vec<(String, u64)>,
+    /// Computed one after the other, before `root`.
+    pub recursions: Vec<Recursion>,
     pub root: Node,
+}
+
+/// A table that a plan computes by itself. Whatever comes after it can scan it. Every column can be NULL.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recursion {
+    pub name: String,
+    /// Whether repeated rows are dropped.
+    pub distinct: bool,
+    pub first: Node,
+    /// Runs again and again until it adds nothing. A scan of `name` in it yields the rows that the
+    /// run before added, at first those of `first`.
+    pub step: Node,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -304,7 +318,7 @@ pub mod build {
                 .into_iter()
                 .map(|n| { let fp = catalog.table_schema(&n).map_or(0, Schema::fingerprint); (n, fp) })
                 .collect();
-            Plan { tables, root: self }
+            Plan { tables, recursions: vec![], root: self }
         }
     }
 }

@@ -29,7 +29,7 @@ fn check(plan: Node, want: Node) {
     let (db, stats) = setup();
     let new = rewrite(&validate(plan.into_plan(&db), &db).unwrap(), &db, &stats);
     // The table list keeps the order of the original plan.
-    let want = Plan { root: want, tables: new.plan().tables.clone() };
+    let want = Plan { root: want, ..new.plan().clone() };
     assert_eq!(print(new.plan()), print(&want));
 }
 
@@ -187,7 +187,7 @@ fn check_reduced(plan: Node, want: Node) {
     let mut stats = Statistics::default();
     ["fact", "dim"].iter().for_each(|t| _ = stats.collect(t, db.table(t).unwrap()));
     let new = rewrite(&validate(plan.into_plan(&db), &db).unwrap(), &db, &stats);
-    let want = Plan { root: want, tables: new.plan().tables.clone() };
+    let want = Plan { root: want, ..new.plan().clone() };
     assert_eq!(print(new.plan()), print(&want));
 }
 
