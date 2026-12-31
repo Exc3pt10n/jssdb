@@ -286,6 +286,37 @@ remains, about 0.5 ns per value.
 `persist.txt`; 1M rows, one run: create 30 ms, durable append of 100 rows 2.1 ms at the median and
 3.5 ms at the 99th percentile, open with a log 43 ms, checkpoint 35 ms.
 
+## Loading on demand
+
+31 December 2026, a cloud machine with 4 cores, before and after columns are loaded only when a query needs them. One table with 5M rows
+and 16 columns (12 integers, a float, two texts), 648 MB on disk. The files were in the page cache of the
+system, so reading from a disk comes on top in both cases.
+
+One command (`jssdb sql`), best of three, with its peak memory:
+
+| Command | Before | Now |
+|---|--:|--:|
+| `schema`, which only opens | 0.78 s, 340 MiB | 2 ms, 13 MiB |
+| sum of one column | 0.78 s, 340 MiB | 54 ms, 64 MiB |
+| sum by a text | 0.78 s, 340 MiB | 52 ms, 65 MiB |
+| sums of six columns | 0.78 s, 340 MiB | 117 ms, 198 MiB |
+| `INSERT ... SELECT` that reads all columns | 0.78 s, 340 MiB | 323 ms, 345 MiB |
+
+In a running server (`jssdb serve`), one run, first, second and third execution in ms, and the memory of the process after it:
+
+| Query | Before | Now | Now with `--cache 40` |
+|---|--:|--:|--:|
+| ready after the start | 787, 338 MiB | 3, 5 MiB | 2, 5 MiB |
+| sum of one column | 5.3, 1.4, 1.2 | 52, 1.6, 1.4 (27 MiB) | 49, 1.3, 1.9 (27 MiB) |
+| sum by a text | 7.7, 7.2, 6.1 | 52, 7.2, 8.1 (86 MiB) | 48, 36, 47 (68 MiB) |
+| sums of six columns | 5.7, 5.0, 7.1 | 114, 5.3, 5.1 (151 MiB) | 108, 55, 54 (122 MiB) |
+
+The first query on a column pays for loading it, later ones are as fast as before. With a limit below what a query reads, it pays each
+time. The first `INSERT ... SELECT` of a whole row took 264 ms instead of 53, as it loads the remaining columns; afterwards the memory is the same as before.
+
+Entries of the platform's planning (`measure_planning`, 5M rows, four runs of each program in turn) take as long as before: medians of
+20.1 to 23.0 ms against 19.3 to 22.9 with all sums anew, and 11.7 to 13.0 against 11.5 to 12.3 with the sums of the actual values kept.
+
 ## Estimates
 
 `estimates.txt`; q-error of 18 queries: median 1.01, 90th percentile 13 from samples, 2.3 with

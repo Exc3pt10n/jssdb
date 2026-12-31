@@ -624,6 +624,7 @@ impl State<'_> {
 }
 
 /// The rows of a stored `Bestand` whose keys occur in `new`: where they are, and what they say.
+#[allow(clippy::type_complexity)]
 fn affected(old: &Stored, keys: usize, new: &[Stored]) -> Result<(Vec<Range<usize>>, Vec<Vec<Value>>), String> {
     old.load().map_err(storage)?;
     let key = |t: &Stored, r: usize| t.columns()[..keys].iter().map(|c| part(&c.get(r))).collect::<Vec<_>>();
