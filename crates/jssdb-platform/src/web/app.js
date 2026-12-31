@@ -1042,7 +1042,7 @@ async function showRuns(only, mine) {
   const count = (n) => n.toLocaleString("de-DE");
   const link = (table) => el("a", { href: address("laeufe", table), textContent: table });
   const plain = (text, className = "links") => el("td", { className, textContent: text });
-  const mood = (result) => el("span", { className: `stand ${{ Fehler: "fehler", "mit Hinweisen": "hinweis" }[result] ?? "gut"}`, textContent: result });
+  const mood = (result) => el("span", { className: `stand ${{ Fehler: "fehler", "mit Hinweisen": "hinweis", "zu alt": "hinweis" }[result] ?? "gut"}`, textContent: result });
   const grid = (heads, rows) => el("div", { className: "rahmen" }, el("table", {},
     el("thead", {}, el("tr", {}, ...heads.map(([h, right]) => head(h, { className: right ? "" : "links" })))), el("tbody", {}, ...rows)));
   const load = async (table) => {
@@ -1070,7 +1070,7 @@ async function showRuns(only, mine) {
     el("p", { textContent: `${l.fertig} von ${l.tabellen} Tabellen berechnet. ${l.jetzt ? `Gerade: ${l.jetzt[0]}${l.jetzt[1] ? ` aus ${l.jetzt[1]}` : ""}, seit ${l.jetzt[2]}.` : l.tabellen && l.fertig === l.tabellen ? "Das Ergebnis wird gespeichert." : ""}` }));
   const table = (busy) => (t) => el("tr", {},
     el("th", { scope: "row" }, only ? t.tabelle : link(t.tabelle)),
-    el("td", { className: "links" }, mood(t.fehler_seit ? "Fehler" : t.geaendert || t.zeilen ? "in Ordnung" : "noch leer"), t.fehler_seit ? el("p", { className: "fehler", textContent: `seit ${t.fehler_seit}${only ? `: ${t.fehler}` : ""}` }) : ""),
+    el("td", { className: "links" }, mood(t.fehler_seit ? "Fehler" : t.zu_alt ? "zu alt" : t.geaendert || t.zeilen ? "in Ordnung" : "noch leer"), t.fehler_seit ? el("p", { className: "fehler", textContent: `seit ${t.fehler_seit}${only ? `: ${t.fehler}` : ""}` }) : t.zu_alt ? el("p", { className: "leise", textContent: `höchstens ${t.zu_alt}` }) : ""),
     plain(t.geaendert ?? (t.zeilen ? "nicht aufgezeichnet" : "–")), plain(t.bis ?? "–"), plain(count(t.zeilen), ""),
     el("td", {}, t.aussortiert ? el("a", { href: address("laeufe", t.tabelle), textContent: count(t.aussortiert) }) : "–"),
     plain(t.quelle || "berechnet"), el("td", {}, button("Neu laden", t.tabelle, busy)));
@@ -1095,6 +1095,9 @@ async function showRuns(only, mine) {
       l.schritte.length ? grid([["Tabelle"], ["Ergebnis"], ["Gelesen", 1], ["Neu", 1], ["Geändert", 1], ["Entfernt", 1], ["Aussortiert", 1], ["Zeilen danach", 1], ["Dauer", 1], ["Was geschah"]], l.schritte.map(step)) : "");
     return remember(line, l.lauf);
   };
+  const told = (all) => el("div", { className: "nachrichten" },
+    el("p", { className: "leise", textContent: all.length ? "Wenn Daten nicht wie geplant laden, geht eine Nachricht an:" : "Niemand bekommt eine Nachricht, wenn Daten nicht wie geplant laden. Einrichten: jssdb app nachricht" }),
+    ...all.map(([name, way, failed]) => el("p", {}, `${name}: ${way}`, failed ? el("span", { className: "fehler", textContent: ` ging zuletzt nicht: ${failed}` }) : "")));
   const show = (r) => {
     const busy = r.laufend !== null;
     $("hinweis").textContent = app.naechster ? `Nächster Lauf nach Zeitplan: ${app.naechster}` : "Es gibt keinen Zeitplan für ganze Läufe.";
@@ -1104,7 +1107,7 @@ async function showRuns(only, mine) {
       opened.add(r.laeufe[0].lauf);
     }
     // Computed tables follow from the loaded ones, so they are worth a look only if something is wrong.
-    const main = r.tabellen.filter((t) => only || t.roh || t.fehler_seit);
+    const main = r.tabellen.filter((t) => only || t.roh || t.fehler_seit || t.zu_alt);
     const others = r.tabellen.filter((t) => !main.includes(t));
     const tables = (all) => grid([["Tabelle"], ["Zustand"], ["Zuletzt geändert"], ["Reicht bis"], ["Zeilen", 1], ["Aussortiert", 1], ["Woher"], [""]], all.map(table(busy)));
     $("aktionen").replaceChildren(...(only ? [el("a", { href: "#laeufe/alle", textContent: "Alle Tabellen" })] : [button(failed ? "Lauf wiederholen" : "Jetzt laden", "", busy)]));
@@ -1119,7 +1122,7 @@ async function showRuns(only, mine) {
       el("h3", { textContent: only ? "Stand der Daten" : "Geladene Tabellen" }),
       tables(main),
       others.length ? remember(el("details", { className: "lauf", open: opened.has("berechnet") }, el("summary", {}, el("span", { textContent: `Berechnete Tabellen: ${others.length}` })), tables(others)), "berechnet") : "",
-      ...aside, el("h3", { textContent: "Läufe" }),
+      ...(only ? [] : [told(r.nachrichten)]), ...aside, el("h3", { textContent: "Läufe" }),
       ...(r.laeufe.length ? r.laeufe.map(run) : [el("p", { textContent: "Noch keiner." })]), more);
   };
   part.refresh = async () => {
