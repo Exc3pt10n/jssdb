@@ -124,6 +124,9 @@ Davon hängt ab:
     let region = f.ok(&["verwendung", "kunden.region"]);
     assert!(region.contains("  Bericht gebiete_bericht: berichte/gebiete_bericht.yaml:3 (über shop)\n"), "{region}");
     assert!(f.ok(&["verwendung", "region"]).contains("  Struktur gebiete: strukturen/gebiete.yaml:4\n"));
+    f.ok(&["ausfuehren"]);
+    f.change("strukturen/gebiete.yaml", "region: Nord", "region: West");
+    has(&f.ok(&["vorschau"]), &["  Struktur gebiete: ", "  Bericht gebiete_bericht: berichte/gebiete_bericht.yaml:3\n"]);
     let all = f.ok(&["katalog"]);
     assert!(all.contains("\nStrukturen:\n  gebiete über monat, region: Gebiete; Zeilen: norden, rest, alles\n"), "{all}");
 }

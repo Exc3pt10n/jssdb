@@ -26,6 +26,7 @@ fn exists(p: &Project, part: &Part) -> bool {
         What::Table => p.tables.contains_key(n),
         What::View => p.views.contains_key(n),
         What::Hierarchy => p.hierarchies.contains_key(n),
+        What::Structure => p.structures.contains_key(n),
         What::Rates => p.rates.contains_key(n),
         What::Report => p.reports.contains_key(n),
         What::Overview => p.overviews.contains_key(n),
@@ -154,7 +155,7 @@ pub fn report((old, old_files): (&Project, &Files), (new, new_files): (&Project,
             }
         }
     }
-    for (what, names) in [(What::Hierarchy, old.hierarchies.keys().collect::<Vec<_>>()), (What::Rates, old.rates.keys().collect())] {
+    for (what, names) in [(What::Hierarchy, old.hierarchies.keys().collect::<Vec<_>>()), (What::Structure, old.structures.keys().collect()), (What::Rates, old.rates.keys().collect())] {
         for name in names {
             let part = Part::new(what, name);
             let file = format!("{}/{name}.yaml", what.folder());
