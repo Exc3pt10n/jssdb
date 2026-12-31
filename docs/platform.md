@@ -264,13 +264,13 @@ If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row h
 
 **Levels** can simply be attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything.
 
-### Year and quarter
+### Year, quarter and other parts of a time
 
 A `merkmal` with `zeit` follows from another one, so no table has to compute it:
 
 ```yaml
 merkmal: jahr
-zeit: {aus: monat, teil: jahr}
+zeit: {aus: monat, teil: jahr}   # a financial year from April: {aus: monat, teil: jahr, beginnt: 4}
 ```
 
 | `teil` | Values |
@@ -279,13 +279,16 @@ zeit: {aus: monat, teil: jahr}
 | `quartal` | 20271, the first quarter of 2027 |
 | `monat` | 202701 |
 | `kalenderquartal`, `kalendermonat` | 1 to 4, 1 to 12: with `spalten: jahr` they put years side by side |
+| `tag`, `stunde` | 2027-01-31, 0 to 23; only from a `zeitpunkt` |
+| `wochentag` | 1 to 7, from Monday; from a `datum` or `zeitpunkt` |
 
-`aus` is a `datum`, a `zeitpunkt` or a month like 202701 with `erlaubt: monate`. The last one cannot give a `monat`. `typ` can be left out.
+`aus` is a `datum`, a `zeitpunkt` or a month like 202701 with `erlaubt: monate`. The last one gives only the parts of a year. `typ` can be left out.
 
 - Every report, filter, `werte` of a role and planning whose `sicht` has the month can use them. So a planning by month can stand beside `ist` by year.
 - If a table has a column of that name itself, it counts only in rows without the month, for example costs that are known only by year.
-- A planning takes only one of them, because year and month typed separately could contradict each other. To plan by month and read by quarter, plan by `monat`.
-- `vorschlag` adds `jahr` and `quartal` when it adds a month. A financial year that begins in another month is not possible yet.
+- A planning takes only one of them, because year and month typed separately could contradict each other. Only `stunde` goes with all others, and `wochentag` with all but the day. To plan by month and read by quarter, plan by `monat`.
+- `vorschlag` adds `jahr` and `quartal` when it adds a month.
+- With `beginnt: 4` a year begins in April. That goes for `jahr`, `quartal`, `kalenderquartal` and `kalendermonat`, which then count from there: April is 1. The year from April 2027 to March 2028 is 2027, or 2028 with `benannt_nach: ende`. Calendar and financial year can be two `merkmale` of the same month.
 
 ### Allowed values
 

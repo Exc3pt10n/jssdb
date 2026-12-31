@@ -2426,6 +2426,11 @@ fn wrong_times_are_reported() {
     wrong("zeit: {aus: region, teil: jahr}", "erlaubt: monate");
     wrong("zeit: {aus: jahr, teil: quartal}", "erlaubt: monate");
     wrong("typ: text\nzeit: {aus: monat, teil: jahr}", "ganzzahl");
+    wrong("zeit: {aus: tag, teil: stunde}", "nur aus einem Zeitpunkt");
+    wrong("zeit: {aus: monat, teil: wochentag}", "nur aus einem Datum");
+    wrong("zeit: {aus: monat, teil: jahr, beginnt: 13}", "von 1 bis 12");
+    wrong("zeit: {aus: tag, teil: monat, beginnt: 4}", "passt nur zu jahr");
+    wrong("zeit: {aus: monat, teil: jahr, benannt_nach: ende}", "braucht 'beginnt'");
     f.write("p/merkmale/teil.yaml", "merkmal: teil\nzeit: {aus: monat, teil: jahr}\n");
     f.change("p/planungen/plan.yaml", "[region, monat]", "[region, jahr, monat]");
     assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("können sich in einer Planung widersprechen"));
@@ -2852,4 +2857,34 @@ fn totals_agree_with_the_rows_behind_them() {
         }
     }
     assert!(checked > 5000, "{checked}");
+}
+
+#[test]
+fn parts_of_a_time_and_a_financial_year() {
+    let f = Folder::new("times");
+    f.write("p/daten/m.csv", "zeit,wert\n1969-12-31 23:30:00,1\n2027-01-01 00:00:00,2\n2027-03-31 23:59:59,4\n2027-04-01 07:15:00,8\n2027-04-04 07:45:00,16\n,32\n");
+    f.write("p/tabellen/m_roh.yaml", "tabelle: m_roh\nart: rohdaten\ndatei: daten/m.csv\nfelder: {zeit: zeitpunkt, wert: ganzzahl}\n");
+    f.write("p/tabellen/m.yaml", "tabelle: m\nart: bewegungen\nmerkmale: [zeit]\nkennzahlen: {wert: ganzzahl}\naus: umrechnungen/m.sql\n");
+    f.write("p/umrechnungen/m.sql", "SELECT zeit, wert FROM m_roh");
+    f.write("p/merkmale/zeit.yaml", "merkmal: zeit\ntyp: zeitpunkt\n");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [m]\n");
+    for (name, how) in [("tag", "aus: zeit, teil: tag"), ("monat", "aus: tag, teil: monat"), ("stunde", "aus: zeit, teil: stunde"), ("wochentag", "aus: tag, teil: wochentag"),
+        ("gj", "aus: monat, teil: jahr, beginnt: 4"), ("gj_ende", "aus: tag, teil: jahr, beginnt: 4, benannt_nach: ende"), ("gq", "aus: monat, teil: quartal, beginnt: 4"), ("periode", "aus: zeit, teil: kalendermonat, beginnt: 4")] {
+        f.write(&format!("p/merkmale/{name}.yaml"), format!("merkmal: {name}\nzeit: {{{how}}}\n"));
+    }
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nzeilen: [tag, stunde, wochentag, monat, gj, gj_ende, gq, periode]\nkennzahlen: [wert]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "\
+tag         stunde  wochentag  monat   gj      gj_ende  gq      periode  wert
+1969-12-31  23      3          196912  1969    1970     19693   9           1
+2027-01-01  0       5          202701  2026    2027     20264   10          2
+2027-03-31  23      3          202703  2026    2027     20264   12          4
+2027-04-01  7       4          202704  2027    2028     20271   1           8
+2027-04-04  7       7          202704  2027    2028     20271   1          16
+(leer)      (leer)  (leer)     (leer)  (leer)  (leer)   (leer)  (leer)     32
+");
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [wochentag, stunde]\nkennzahl: wert\nversionen: [plan]\n");
+    f.ok(&["pruefen", "@p"]);
+    f.change("p/planungen/plan.yaml", "[wochentag, stunde]", "[gj, monat]");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("widersprechen"));
 }

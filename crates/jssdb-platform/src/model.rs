@@ -1007,10 +1007,24 @@ impl Reader<'_> {
             return None;
         };
         let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-        inner.only(&["aus", "teil"]);
+        inner.only(&["aus", "teil", "beginnt", "benannt_nach"]);
         let of = inner.required("aus");
         let part = if inner.get("teil").is_some() { inner.one_of("teil", &Part::NAMES) } else { inner.required("teil").and(None) };
-        Some(Derived { of: of?, part: part? })
+        let begins = inner.text("beginnt").map(|(text, line)| {
+            let month = text.parse::<i64>().ok().filter(|m| (1..=12).contains(m));
+            if month.is_none() {
+                inner.problem(line, "'beginnt' ist der Monat, in dem das Jahr anfängt, von 1 bis 12");
+            } else if part.is_some_and(|p| !p.of_year()) {
+                inner.problem(line, "'beginnt' passt nur zu jahr, quartal, kalenderquartal und kalendermonat");
+            }
+            month.unwrap_or(1)
+        });
+        let by_end = inner.one_of("benannt_nach", &[("anfang", false), ("ende", true)]);
+        if let Some(n) = inner.get("benannt_nach").filter(|_| begins.is_none()) {
+            inner.problem(n.line, "'benannt_nach' braucht 'beginnt'");
+        }
+        let begins = begins.unwrap_or(1);
+        Some(Derived { of: of?, part: part?, begins, by_end: by_end == Some(true) && begins > 1 })
     }
 
     /// `erlaubt: monate`, `stammdaten`, a list of values or `{von: ..., bis: ...}`.
@@ -1118,7 +1132,9 @@ impl Project {
         p.traits = each(root, TRAITS, &mut problems, |r| {
             r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt", "zeit"]);
             let time = r.get("zeit").map(|n| n.line);
-            let ty = if time.is_some() && r.get("typ").is_none() { Type::INTEGER } else { r.ty("typ")? };
+            let derived = r.derived();
+            let implied = derived.as_ref().map_or(Type::INTEGER, |d| d.part.ty());
+            let ty = if time.is_some() && r.get("typ").is_none() { implied } else { r.ty("typ")? };
             if ty == Type::FLOAT {
                 r.problem(r.line, "ein Merkmal kann keine Gleitkommazahl sein, weil sich solche Werte nicht sicher vergleichen lassen");
             }
@@ -1127,16 +1143,16 @@ impl Project {
             if let (None, Some((_, line))) = (&master, &text) {
                 r.problem(*line, "'text' nennt eine Spalte der Stammdaten, aber 'stammdaten' fehlt");
             }
-            let (derived, mut allowed) = (r.derived(), r.allowed(ty, master.is_some()));
+            let mut allowed = r.allowed(ty, master.is_some());
             if let Some(line) = time {
-                if ty != Type::INTEGER {
-                    r.problem(line, "'zeit' ergibt ganze Zahlen und braucht 'typ: ganzzahl' oder keine Angabe");
+                if ty != implied {
+                    r.problem(line, format!("dieser Teil der Zeit hat den Typ {0}. Schreib 'typ: {0}' oder lass die Angabe weg", implied.name()));
                 }
                 if master.is_some() {
                     r.problem(line, "'zeit' und 'stammdaten' gehen nicht zusammen");
                 }
             }
-            allowed = allowed.or_else(|| derived.as_ref().map(|d| d.part.allowed()));
+            allowed = allowed.or_else(|| derived.as_ref().and_then(|d| d.part.allowed()));
             Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, derived, line: r.line })
         })?;
         for (name, t) in &mut p.traits {

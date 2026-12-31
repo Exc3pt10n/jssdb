@@ -44,10 +44,11 @@ impl Project {
     /// The `Merkmale` that follow from the `known` ones, each behind the one that it follows from.
     fn derived(&self, known: &[String]) -> Vec<(&str, &Derived)> {
         let mut out: Vec<(&str, &Derived)> = Vec::new();
-        // Only a month has more that follows from it.
-        for months in [true, false] {
+        // From a time follows the day, from that the month, and from both all others.
+        let step = |p: Part| match p { Part::Day => 0, Part::Month => 1, _ => 2 };
+        for now in 0..3 {
             for (name, t) in &self.traits {
-                let Some(d) = t.derived.as_ref().filter(|d| (d.part == Part::Month) == months) else { continue };
+                let Some(d) = t.derived.as_ref().filter(|d| step(d.part) == now) else { continue };
                 if known.contains(&d.of.0) || out.iter().any(|o| o.0 == d.of.0) {
                     out.push((name, d));
                 }
@@ -192,7 +193,7 @@ impl Attributes {
             }
         }
         for (name, d, meaning) in &self.derived {
-            if let Some(v) = known.get(d.of.0.as_str()).and_then(|v| d.part.of(v, *meaning)) {
+            if let Some(v) = known.get(d.of.0.as_str()).and_then(|v| d.value(v, *meaning)) {
                 known.insert(name, v);
             }
         }
@@ -314,7 +315,11 @@ impl Checker<'_> {
             return self.problem(&file, *line, format!("das Merkmal '{of}' gibt es nicht{hint}"));
         };
         let month = from.derived.as_ref().map_or(from.allowed == Some(Domain::Months), |f| f.part == Part::Month);
-        if d.part == Part::Month && !p.is_day(of) {
+        if matches!(d.part, Part::Day | Part::Hour) && from.ty.meaning != Meaning::Timestamp {
+            self.problem(&file, *line, format!("Tag und Stunde folgen nur aus einem Zeitpunkt, und das ist '{of}' nicht"));
+        } else if d.part == Part::Weekday && !p.is_day(of) {
+            self.problem(&file, *line, format!("ein Wochentag folgt nur aus einem Datum oder Zeitpunkt, und das ist '{of}' nicht"));
+        } else if d.part == Part::Month && !p.is_day(of) {
             self.problem(&file, *line, format!("ein Monat folgt nur aus einem Datum oder Zeitpunkt, und das ist '{of}' nicht"));
         } else if !p.is_day(of) && !month {
             self.problem(&file, *line, format!("'{of}' muss ein Datum, ein Zeitpunkt oder ein Monat sein, also 'erlaubt: monate' haben"));
@@ -324,10 +329,17 @@ impl Checker<'_> {
     /// Two `Merkmale` of a planning that follow from the same one could contradict each other.
     fn independent(&mut self, file: &str, plan: &Planning) {
         let above = |n: &String| self.p.traits.get(n).and_then(|t| t.derived.as_ref()).map(|d| d.of.0.clone());
-        let root = |n: &String| above(n).map_or(n.clone(), |a| above(&a).unwrap_or(a));
+        let root = |n: &String| std::iter::successors(Some(n.clone()), |n| above(n)).take(4).last().unwrap_or_default();
         let roots: Vec<_> = plan.traits.iter().map(|(t, _)| root(t)).collect();
         for (i, (t, line)) in plan.traits.iter().enumerate() {
-            if let Some(j) = roots[..i].iter().position(|r| *r == roots[i]) {
+            // Every hour comes on every day, and every weekday in every month.
+            let part = |n: &String| self.p.traits.get(n).and_then(|t| t.derived.as_ref()).map(|d| d.part);
+            let free = |a: &String, b: &String| match (part(a), part(b)) {
+                (Some(Part::Hour), Some(b)) | (Some(b), Some(Part::Hour)) => b != Part::Hour,
+                (Some(Part::Weekday), Some(b)) | (Some(b), Some(Part::Weekday)) => b != Part::Weekday && b != Part::Day,
+                _ => false,
+            };
+            if let Some(j) = (0..i).find(|j| roots[*j] == roots[i] && !free(&plan.traits[*j].0, t)) {
                 let other = plan.traits[j].0.clone();
                 self.problem(file, *line, format!("'{t}' und '{other}' hängen über 'zeit' zusammen und können sich in einer Planung widersprechen. Nimm nur das genauere, Berichte kennen das andere trotzdem"));
             }
@@ -805,7 +817,7 @@ fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], da
     for (name, d) in &derived {
         let place = |n: &str| places.get(n).cloned().or_else(|| stored.traits.iter().any(|t| t == n).then(|| format!("basis.{}", ident(n))));
         let Some(from) = place(&d.of.0) else { continue };
-        let part = d.part.sql(&from, p.is_day(&d.of.0));
+        let part = d.sql(&from, p.traits.get(&d.of.0).map_or(Meaning::Plain, |t| t.ty.meaning));
         // A table that lacks the month can still have the year.
         let sql = place(name).map_or(part.clone(), |own| format!("CASE WHEN {from} IS NULL THEN {own} ELSE {part} END"));
         places.insert(name, sql);

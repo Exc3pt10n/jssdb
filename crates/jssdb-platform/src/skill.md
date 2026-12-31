@@ -65,9 +65,10 @@ typ: text
 # merkmale/jahr.yaml
 merkmal: jahr
 zeit: {aus: monat, teil: jahr}   # teil: jahr, quartal (20271), monat (nur aus einem Datum), kalenderquartal (1 bis 4), kalendermonat (1 bis 12)
+                                 # aus einem Zeitpunkt auch tag, stunde (0 bis 23) und wochentag (1 = Montag)
 ```
 
-`monat` braucht dafür `erlaubt: monate`. Danach kennen Berichte, Filter, Rollen und Planungen auf jeder Sicht mit `monat` auch `jahr`. Eine Planung nach `monat` lässt sich so nach `jahr` neben dem Ist zeigen.
+Ein Geschäftsjahr ab April ist `zeit: {aus: monat, teil: jahr, beginnt: 4}`, dazu `benannt_nach: ende`, wenn es nach dem Jahr heißt, in dem es endet. Frag den Nutzer danach. `monat` braucht `erlaubt: monate`. Danach kennen Berichte, Filter, Rollen und Planungen auf jeder Sicht mit `monat` auch `jahr`. Eine Planung nach `monat` lässt sich so nach `jahr` neben dem Ist zeigen.
 
 **Rohdaten:** jede Lieferung, wie sie kam. Eine Datei, eine Tabelle.
 
