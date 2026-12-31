@@ -2,7 +2,7 @@
 // Lists of lost ranges often have one element.
 #![allow(clippy::single_range_in_vec_init)]
 
-use crate::data::{Op, Rng, dump, op, rows, some_rows, table};
+use crate::data::{Op, Rng, dump, noise, op, rows, some_rows, table};
 use crate::salvage::batch;
 use crate::sim::Sim;
 use jssdb_persist::{Error, Store, crc32c};
@@ -28,14 +28,16 @@ fn without(t: &Table, lost: &[Range<u64>]) -> Table {
     Table::new(t.schema().clone(), columns.collect()).unwrap()
 }
 
-/// 200,000 rows in blocks 0 and 1 (`i`), 1 to 3 (`s`) and 3 to 4 (`d`), and 3 in the log.
+/// 200,000 rows, which is 4 pieces, in blocks 0 and 1 (`i`), 1 to 4 (`s`) and 4 (`d`), and 3 in the log.
+/// The values do not compress.
 fn large() -> (Sim, Table) {
     let disk = Sim::new(3);
     let n = 200_000;
-    let ints = Column::from_values(DataType::Int64, (0..n).map(Value::Int64)).unwrap();
-    let text = |r: i64| if r % 10 == 0 { Value::Null } else { Value::Utf8(format!("{:03}", r % 1000)) };
+    let ints = Column::from_values(DataType::Int64, (0..n).map(|r| Value::Int64(noise(r)))).unwrap();
+    let text = |r: i64| if r % 10 == 0 { Value::Null } else { Value::Utf8(format!("{:016x}", noise(r))) };
+    let few = |r: i64| text(r % 1000);
     let texts = Column::from_values(DataType::Utf8, (0..n).map(text)).unwrap();
-    let coded = texts.dictionary_encode(usize::MAX).unwrap();
+    let coded = Column::from_values(DataType::Utf8, (0..n).map(few)).unwrap().dictionary_encode(usize::MAX).unwrap();
     let field = |n: &str, ty| Field::new(n, ty, ty == DataType::Utf8);
     let schema = Schema::new(vec![field("i", DataType::Int64), field("s", DataType::Utf8), field("d", DataType::Utf8)]);
     let mut s = disk.open().unwrap();
@@ -63,6 +65,7 @@ fn broken(disk: &Sim, blocks: &[usize]) -> (Sim, Store) {
 #[test]
 fn only_rows_in_broken_blocks_are_lost() {
     let (disk, whole) = large();
+    // A piece takes a bit more than half a block, so the first two need block 0.
     let ints = (BLOCK / 8) as u64;
     let (_, s) = broken(&disk, &[0]);
     let got = s.recover_table("t", &[]).unwrap();
@@ -102,10 +105,10 @@ fn cut_extended_and_missing_files() {
         got
     };
     assert_eq!(recover(Some([&good[..], &[0; 9]].concat())).lost, []);
-    // The dictionary comes last and all rows but the NULLs need it.
+    // Then the last block is broken, which has all of `d` and some pieces of `s`.
     let cut = recover(Some(good[..good.len() - 1].to_vec()));
-    assert_eq!(cut.table.rows(), 20_000 + 3);
-    assert!(cut.columns[0].1.is_empty() && cut.columns[1].1.len() <= 20_000);
+    assert_eq!((cut.table.rows(), &cut.lost), (3, &vec![0..200_000]));
+    assert_eq!(cut.columns.iter().map(|c| c.1.clone()).collect::<Vec<_>>(), [vec![], vec![131_072..200_000], vec![0..200_000]]);
     for empty in [recover(None), recover(Some(vec![]))] {
         assert_eq!((empty.lost, empty.table.rows()), (vec![0..200_000], 3));
     }

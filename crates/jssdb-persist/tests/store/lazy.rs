@@ -1,6 +1,6 @@
 //! Columns that are read when somebody needs them, and given back when memory is short.
 
-use crate::data::{Op, Rng, check_derived, content, dump, op, some_rows, special_tables, table};
+use crate::data::{Op, Rng, check_derived, content, dump, noise, op, some_rows, special_tables, table};
 use crate::sim::Sim;
 use jssdb_execution::{Backend, Limits, execute};
 use jssdb_jqir::{AggFunc, build::*, validate};
@@ -153,22 +153,33 @@ fn in_pieces(db: &Database, model: &Database, r: &mut Rng) {
     }
 }
 
+/// Of the table that `damaged` makes.
+const ROWS: i64 = 300_000;
+
 /// A database whose table `t` is damaged in column `b`, and has changes in the log like `u`.
 fn damaged() -> (Sim, String, Vec<u8>) {
     let disk = lazy(3);
     let mut s = disk.open().unwrap();
-    s.create_table("t", numbers(0, 200_000)).unwrap();
+    // Values of `b` that do not compress. Each two of them together are what they were.
+    let numbers_b = Column::from_values(DataType::Int64, (0..ROWS).map(|i| {
+        let n = if i < 10 { 0 } else { noise(i / 2) >> 4 };
+        Value::Int64(2 * i + if i % 2 == 0 { n } else { -n })
+    })).unwrap();
+    let mut t = numbers(0, ROWS);
+    let [a, _, c] = t.columns() else { unreachable!() };
+    t = Table::new(t.schema().clone(), vec![a.clone(), numbers_b, c.clone()]).unwrap();
+    s.create_table("t", t).unwrap();
     s.create_table("u", numbers(0, 10)).unwrap();
     let file = disk.files().into_iter().find(|f| f.starts_with("table-") && disk.content(f).len() > 1 << 20).unwrap();
-    s.append("t", &numbers(200_000, 1)).unwrap();
+    s.append("t", &numbers(ROWS, 1)).unwrap();
     s.replace_rows("t", &[0..1], &numbers(0, 0)).unwrap();
     s.commit(&["u", "t"].map(|t| Change { table: t.into(), removed: vec![], added: numbers(1, 1) })).unwrap();
     drop(s);
     let good = disk.content(&file);
-    assert_eq!(good.len(), 4_800_000);
+    assert!((2_200_000..2_500_000).contains(&good.len()), "{}", good.len());
     let mut bad = good.clone();
-    // In the third block, which has values of no other column.
-    bad[2_500_000] ^= 1;
+    // In the second block, which has values of no other column.
+    bad[1_500_000] ^= 1;
     disk.put(&file, Some(bad));
     (disk, file, good)
 }
@@ -178,7 +189,7 @@ fn damage_is_found_when_the_column_is_read() {
     let (disk, file, good) = damaged();
     let mut s = disk.open().unwrap();
     let steps = disk.state().steps;
-    let whole = 199_999 * 200_000 / 2 + 200_001;
+    let whole = (ROWS - 1) * ROWS / 2 + ROWS + 1;
     assert_eq!(sum(s.database(), "t", 0).unwrap(), Value::Int64(whole));
     for _ in 0..2 {
         let e = sum(s.database(), "t", 1).unwrap_err().to_string();
@@ -211,7 +222,7 @@ fn damage_is_found_when_the_column_is_read() {
     assert_eq!(s.damaged().iter().map(|d| (&*d.table, d.logged_rows, d.removed_rows)).collect::<Vec<_>>(), [("t", 4, 2)]);
     assert_eq!(sum(s.database(), "u", 0).unwrap(), Value::Int64(45 + 1 + 3));
     let found = s.recover_table("t", &["b"]).unwrap();
-    assert_eq!(found.table.rows(), 200_002);
+    assert_eq!(found.table.rows() as i64, ROWS + 2);
     drop(s);
     disk.put(&file, Some(good));
     let mut s = disk.open_all().unwrap();

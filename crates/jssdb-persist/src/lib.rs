@@ -9,6 +9,8 @@ mod file;
 mod format;
 mod log;
 mod manifest;
+mod pack;
+mod piece;
 mod recover;
 mod survey;
 

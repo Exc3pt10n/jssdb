@@ -82,7 +82,7 @@ If a source does not answer, the run fails as it does with a database, and nothi
 
 - **Encryption** is on unless the broker is on the same computer. `--ca DATEI` trusts the certificates of your own authority; `--unverschluesselt` allows a connection that others in the network can read, with the password in it.
 - **Kafka:** several servers with commas between them. With a user, the way to sign in is `plain` unless the address ends in `?sasl=scram-sha-256` or `?sasl=scram-sha-512`. Not possible: certificates of clients, Kerberos, OAuth, Avro and Protobuf with a schema registry.
-- **MQTT:** version 3.1.1, one server, directly over TCP. Not possible: version 5 alone, WebSockets, certificates of clients. `jssdb app quelle` lists the topics on which something came within five seconds, `vorschlag` listens for ten.
+- **MQTT:** version 3.1.1, one server, directly over TCP. Not possible: version 5 alone, WebSockets, certificates of clients. `jssdb app quelle` lists the topics on which something came within five seconds, `vorschlag` listens for ten. What comes then is kept for the new table and loaded by the first run, with all that the broker collects until then. If the proposal fails, they are kept for a week for another try with the same table name. If you do not want the proposed table after all, the broker goes on collecting until its time limit.
 - Some brokers do not refuse a topic that the user may not read, but stay silent.
 
 **Home automation.** ioBroker, for example, can send its states to a broker or be one itself, each value alone in a topic of its own. `vorschlag` recognizes that and proposes a table with `thema`, `wert` and `zeit`. This was tried with such messages, not with ioBroker itself.

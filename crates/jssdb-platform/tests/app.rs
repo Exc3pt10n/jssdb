@@ -1,7 +1,7 @@
 //! Whole projects, from a file nobody described to reports.
 
 use jssdb_persist::Store;
-use jssdb_platform::{Assistant, Cell, CellUnit, Locks, Mask, spread, Reviewer, Step, comment, comments_in, load, lock, save, take};
+use jssdb_platform::{Assistant, Cell, CellUnit, Locks, Mask, spread, Reviewer, Step, comment, comments_in, load, preview_file, lock, save, take};
 use jssdb_platform::{Call, Choice, Limit, Place, Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask, run_function};
 use std::fs;
 use std::io::{Read, Write};
@@ -3170,6 +3170,14 @@ fn without_results(file: &[u8]) -> Vec<u8> {
     out.finish().unwrap().into_inner()
 }
 
+/// Load a filled form as people do, who look at the changes first.
+fn load_file(p: &Project, name: &str, file: &[u8], (ist, reach): (&jssdb_platform::Actual, &Reach), take: &[&str], store: &mut Store) -> Result<jssdb_platform::Done, Refused> {
+    let seen = preview_file(p, (name, "plan"), file, ist, reach, store.database())?;
+    let done = load(p, (name, "plan"), file, (&seen.print, take), ist, reach, "x", store)?;
+    assert_eq!(done.entries.len(), seen.changes.iter().filter(|c| c.conflict.is_none() || take.contains(&c.place.as_str())).count());
+    Ok(done)
+}
+
 #[test]
 fn a_planning_form_goes_to_excel_and_back() {
     use calamine::Data;
@@ -3195,7 +3203,7 @@ fn a_planning_form_goes_to_excel_and_back() {
         let m = mask(&p, "plan", "plan", &ist, &Reach::All, store.database()).unwrap();
         m.lines.iter().map(|(k, cells, _)| format!("{:?} {:?}", k[0], cells.iter().map(|c| c.plan).collect::<Vec<_>>())).collect::<Vec<_>>().join("/")
     };
-    let read = |bytes: &[u8], reach: &Reach, store: &mut Store| load(&p, ("plan", "plan"), bytes, &ist, reach, "x", store);
+    let read = |bytes: &[u8], reach: &Reach, store: &mut Store| load_file(&p, "plan", bytes, (&ist, reach), &[], store);
     let set = |rows: &mut Vec<Vec<Data>>, row: usize, column: usize, v: f64| rows[row][column] = Data::Float(v);
 
     // Produkt, its text, the months 1 and 2, and the sum.
@@ -3216,27 +3224,44 @@ fn a_planning_form_goes_to_excel_and_back() {
         rows.iter_mut().for_each(|r| r.swap(0, 2));
     });
     let done = read(&new, &Reach::All, &mut store).unwrap();
-    assert_eq!(done.message, "Eingelesen, geänderte Werte: 4. Davon bisher ohne Wert: 2, etwa A, 3.");
+    assert_eq!(done.message, "Eingelesen, geänderte Werte: 4.");
     let after = r#"Utf8("A") [Some(30), None, Some(700)]/Utf8("B") [None, Some(0), None]/Utf8("C") [None, None, None]/Utf8("Neu") [Some(500), None, None]"#;
     assert_eq!(shown(&store), after);
     // The same file again changes nothing, though it was saved before these values.
     assert!(read(&new, &Reach::All, &mut store).unwrap().entries.is_empty());
 
-    // Somebody else was faster with one value: nothing at all is entered.
+    // Somebody else was faster with one value: it stays unless it is chosen.
     let second = file(&store, &Reach::All);
     one("A", "1", "0,30", "9", &mut store).unwrap();
     let both = edited(&second, |sheet, rows| if sheet == "Planung" { set(rows, 1, 2, 1.0); set(rows, 2, 2, 2.0); });
-    let e = read(&both, &Reach::All, &mut store).unwrap_err();
-    assert!(matches!(&e, Refused::Changed(m) if m.contains("seit die Datei gespeichert wurde: C2 (9,00). Nichts")), "{e:?}");
+    let seen = |store: &Store| {
+        let v = preview_file(&p, ("plan", "plan"), &both, &ist, &Reach::All, store.database()).unwrap();
+        (v.changes.iter().map(|c| (c.place.clone(), c.before, c.after, c.fresh, c.conflict)).collect::<Vec<_>>(), v.print)
+    };
+    let (changes, print) = seen(&store);
+    assert_eq!(changes, [("C2".into(), Some(900), 100, false, Some(30)), ("C3".into(), None, 200, false, None)]);
+    let before = shown(&store);
+    // Neither without having looked, nor if something has changed since.
+    let apply = |print: &str, take: &[&str], store: &mut Store| load(&p, ("plan", "plan"), &both, (print, take), &ist, &Reach::All, "x", store);
+    assert!(matches!(apply("", &["C2"], &mut store), Err(Refused::Changed(_))));
+    one("A", "1", "9", "8", &mut store).unwrap();
+    assert!(matches!(apply(&print, &["C2"], &mut store), Err(Refused::Changed(m)) if m.contains("noch einmal an")));
+    one("A", "1", "8", "9", &mut store).unwrap();
+    assert_eq!((shown(&store), seen(&store).1), (before.clone(), print.clone()));
+    assert_eq!(apply(&print, &[], &mut store).unwrap().entries.len(), 1);
+    assert_eq!(shown(&store), before.replace(r#"("B") [None"#, r#"("B") [Some(200)"#));
+    let print = seen(&store).1;
+    assert_eq!(apply(&print, &["C2", "Z99"], &mut store).unwrap().entries.len(), 1);
+    assert!(shown(&store).starts_with(r#"Utf8("A") [Some(100)"#), "{}", shown(&store));
     // What they did not touch is no conflict.
-    let other = edited(&second, |sheet, rows| if sheet == "Planung" { set(rows, 2, 2, 2.0); });
+    let other = edited(&second, |sheet, rows| if sheet == "Planung" { set(rows, 2, 3, 2.5); });
     assert_eq!(read(&other, &Reach::All, &mut store).unwrap().entries.len(), 1);
 
     // Rights and locks hold as in the form.
     let fruit = rights_of(&p, &["obst".into()]).planning(&p, "plan");
     let third = file(&store, &Reach::All);
     edited(&file(&store, &fruit), |_, rows| assert!(!rows.iter().flatten().any(|c| *c == "B")));
-    let two = edited(&third, |sheet, rows| if sheet == "Planung" { set(rows, 1, 2, 1.0); set(rows, 2, 2, 3.0); });
+    let two = edited(&third, |sheet, rows| if sheet == "Planung" { set(rows, 1, 2, 4.0); set(rows, 2, 2, 3.0); });
     let done = read(&two, &fruit, &mut store).unwrap();
     assert_eq!(done.message, "Eingelesen, geänderte Werte: 1. Werte außerhalb deiner Rechte sind geblieben.");
     lock("plan", &p.plannings["plan"], "plan", Some(&jssdb_types::Value::Int64(1)), true, "x", &mut store).unwrap();
@@ -3406,7 +3431,7 @@ fn an_excel_form_keeps_to_the_allowed_values() {
             rows.retain(|r| r[0] != customer);
             rows.push(line);
         });
-        load(&p, ("p", "plan"), &file, &ist, &Reach::All, "u", &mut store).map(|d| d.entries.len())
+        load_file(&p, "p", &file, (&ist, &Reach::All), &[], &mut store).map(|d| d.entries.len())
     };
     // X is not in the master data, but in the actuals, so it can be planned.
     assert_eq!(enter("X", "202701"), Ok(1));
@@ -3598,7 +3623,7 @@ fn plans_have_the_units_of_what_they_plan() {
         }
         assert!(sum(&mut store, [Some("Trocken"), None], [true, true], "19", "38").unwrap().message.contains("Geänderte Werte: 2."));
         let book = save(&p, "plan", "plan", &mask(&p, "plan", "plan", &ist, &Reach::All, store.database()).unwrap(), &Locks::read("plan", &p.plannings["plan"], "plan", store.database())).unwrap();
-        assert!(load(&p, ("plan", "plan"), &book, &ist, &Reach::All, "x", &mut store).unwrap().entries.is_empty());
+        assert!(load_file(&p, "plan", &book, (&ist, &Reach::All), &[], &mut store).unwrap().entries.is_empty());
     }
     let report = |more: &str| {
         f.write("p/berichte/b.yaml", format!("bericht: b\nsicht: s\nkennzahlen: [menge]\nplan: {{plan: [plan]}}\nabweichung: ja\n{more}\n"));
@@ -4188,7 +4213,7 @@ West (nicht zugeordnet) -/- 7/9 = 7/9
     let m = form(&store);
     let book = save(&p, "plan", "plan", &m, &Locks::read("plan", &p.plannings["plan"], "plan", store.database())).unwrap();
     // Nothing has changed in the file, and then one value of the revenue.
-    let read = |file: &[u8], store: &mut Store| load(&p, ("plan", "plan"), file, &ist, &Reach::All, "ich", store);
+    let read = |file: &[u8], store: &mut Store| load_file(&p, "plan", file, (&ist, &Reach::All), &[], store);
     assert!(read(&book, &mut store).unwrap().entries.is_empty());
     let more = edited(&book, |sheet, rows| if sheet == "Planung" {
         let line = rows.iter_mut().find(|r| r[0] == "Nord" && r[1] == 40.0).unwrap();
@@ -4720,9 +4745,15 @@ fn lists_with_sizes_describe_things() {
     // Flats 1, 4, ... 58 twice: 2 * (20 * 400.5 + 590).
     assert!(f.ok(&["bericht", "@p", "h"]).contains("17.200,00"), "{}", f.ok(&["bericht", "@p", "h"]));
 
-    // Nobody plans the size of a flat.
-    f.ok(&["vorschlag", "@r", "@Wohnungen.csv"]);
-    assert!(f.0.join("r/berichte/wohnungen_bericht.yaml").exists() && !f.0.join("r/planungen").exists());
+    // Taken in first, a list waits for what counts something by its things.
+    let out = f.ok(&["vorschlag", "@r", "@Wohnungen.csv"]);
+    assert!(out.contains("ist eine Liste, die 'wohnung' beschreibt"), "{out}");
+    f.ok(&["vorschlag", "@r", "@Haeuser.csv"]);
+    assert!(["sichten", "berichte", "planungen"].iter().all(|d| !f.0.join("r").join(d).exists()));
+    f.ok(&["vorschlag", "@r", "@Mieten.csv"]);
+    f.write("r/berichte/h.yaml", "bericht: h\nsicht: mieten_sicht\nzeilen: [haus]\nkennzahlen: [miete]\n");
+    f.ok(&["ausfuehren", "@r"]);
+    assert!(f.ok(&["bericht", "@r", "h"]).contains("17.200,00"));
 
     // Amounts per order do not describe it.
     f.write("Bons.csv", "Bon;Kasse;Betrag\nA1;K1;5,00\nA2;K1;6,00\nA3;K2;5,00\n");
@@ -4742,4 +4773,7 @@ fn figures_of_last_year_are_no_years() {
     f.write("Kurz.csv", "Kunde;Jahr;Menge\nK1;25;5\nK1;26;6\nK2;25;7\n");
     f.ok(&["vorschlag", "@q", "@Kurz.csv"]);
     assert!(f.read("q/tabellen/kurz.yaml").contains("[kunde, jahr]"));
+    f.write("Zufall.csv", "Kunde;Umsatz lfd. Jahr;Baujahr\nK1;1900;1998\nK2;2010;2004\nK3;1850;1998\n");
+    let said = f.ok(&["vorschlag", "@r", "@Zufall.csv"]);
+    assert!(said.contains("In \"Umsatz lfd. Jahr\" sehen alle Zahlen wie Jahre aus") && !said.contains("In \"Baujahr\""), "{said}");
 }

@@ -210,13 +210,7 @@ impl<'a> Spool<'a> {
         }
         let mut all = vec![];
         for (ty, parts) in work {
-            let nulls = parts.iter().any(|p| matches!(&p.0, Place::Memory(c) if c.nulls) || matches!(&p.0, Place::File(f) if f.nulls) || matches!(&p.0, Place::Same(_, Value::Null, _)));
-            let in_memory = |c: Chunk| bare(c.data.into(), c.nulls.then_some(c.validity), c.len);
-            let parts = parts.into_iter().map(|p| match p.0 {
-                Place::Memory(c) => Place::Column(in_memory(c)),
-                p => p,
-            });
-            let mut c = Pieces::new(ty, parts.collect(), nulls);
+            let mut c = Pieces::of(ty, parts);
             c.coder = c.worth_encoding(threads)?.map(Coder::new);
             all.push(c);
         }
@@ -241,6 +235,20 @@ impl Pieces {
         let mut starts = vec![0];
         parts.iter().for_each(|p| starts.push(starts[starts.len() - 1] + p.rows()));
         Pieces { ty, parts, starts, nulls, coder: None, zones: OnceLock::new() }
+    }
+
+    fn of(ty: DataType, parts: Vec<Part>) -> Pieces {
+        let nulls = parts.iter().any(|p| match &p.0 {
+            Place::Memory(c) => c.nulls,
+            Place::File(f) => f.nulls,
+            Place::Same(_, v, _) => *v == Value::Null,
+            Place::Column(c) => c.may_have_nulls(),
+        });
+        let parts = parts.into_iter().map(|p| match p.0 {
+            Place::Memory(c) => Place::Column(bare(c.data.into(), c.nulls.then_some(c.validity), c.len)),
+            p => p,
+        });
+        Pieces::new(ty, parts.collect(), nulls)
     }
 
     fn rows(&self) -> usize {
@@ -511,6 +519,13 @@ impl Column {
 }
 
 impl Table {
+    /// The rows of these parts of each column, in memory.
+    pub fn of_parts(fields: Vec<Field>, columns: Vec<Vec<Part>>) -> Result<Table> {
+        let columns = fields.iter().zip(columns).map(|(f, parts)| Pieces::of(f.ty, parts).whole());
+        let columns = columns.collect::<std::result::Result<_, _>>()?;
+        Table::new(Schema::new(fields), columns)
+    }
+
     /// Whether not all columns are in memory.
     pub(crate) fn is_elsewhere(&self) -> bool {
         self.columns().iter().any(|c| !c.is_loaded())

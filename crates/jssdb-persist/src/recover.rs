@@ -1,11 +1,13 @@
 //! Reading what is left of a damaged table file.
 //!
 //! Every value is read on its own and counts as lost if a byte it depends on is
-//! in a block with a wrong checksum, or if it breaks a rule of the format.
+//! in a block with a wrong checksum, or if it breaks a rule of the format. In a compressed column
+//! that concerns all values of a piece.
 
 use crate::Result;
-use crate::format::{Layout, corrupt, damaged};
-use jssdb_storage::{Column, ColumnData, Dictionary, Table};
+use crate::format::{Bytes, Layout, corrupt, damaged};
+use crate::piece::{self, Index, Pieces, index_size, pieces};
+use jssdb_storage::{Column, ColumnData, Dictionary, Table, ZONE_ROWS};
 use jssdb_types::{DataType, Field, Schema};
 use std::ops::Range;
 
@@ -71,6 +73,14 @@ impl Remains {
         }
         let bytes = self.bytes.get(at..end)?;
         (at / self.block..end.div_ceil(self.block)).all(|b| self.intact.get(b) == Some(&true)).then_some(bytes)
+    }
+    /// The bytes from `at` to `end`, or to the first broken block.
+    fn run(&self, at: u64, end: u64) -> &[u8] {
+        let clip = |n: u64| usize::try_from(n).unwrap_or(usize::MAX).min(self.bytes.len());
+        let (at, end) = (clip(at), clip(end));
+        let broken = (at / self.block..end.div_ceil(self.block)).find(|b| self.intact.get(*b) != Some(&true));
+        let end = broken.map_or(end, |b| end.min(b * self.block)).max(at);
+        &self.bytes[at..end]
     }
     fn u64(&self, at: u64, i: u64) -> Option<u64> {
         Some(u64::from_le_bytes(self.get(at + 8 * i, 8)?.try_into().ok()?))
@@ -199,6 +209,72 @@ fn join<'a>(texts: impl Iterator<Item = &'a str>) -> (Vec<usize>, String) {
     (offsets, bytes)
 }
 
+/// What is left of a compressed column, by pieces.
+struct Packed<'a> {
+    field: &'a Field,
+    encoded: bool,
+    rows: u64,
+    pieces: Vec<Option<Column>>,
+}
+
+impl<'a> Packed<'a> {
+    /// The column takes `size` bytes, which are not less than those of its index.
+    fn read(file: &Remains, field: &'a Field, l: &Layout, rows: u64, start: u64, size: u64) -> Result<Packed<'a>> {
+        let Ok(len) = usize::try_from(rows) else { return corrupt("too many rows") };
+        let before = size - index_size(rows);
+        let index = file.get(start + before, index_size(rows)).and_then(|b| Index::read(field.ty, b, before).ok());
+        // Decoding ends where a piece ends, so without the index all up to the first damage can be found.
+        let mut rest = Bytes(file.run(start, start + before));
+        let whole = rest.0.len() as u64;
+        let mut lost = false;
+        let mut decoded = Vec::new();
+        for (i, r) in pieces(len).enumerate() {
+            let mut one = Pieces::new(field.ty, l.is_encoded(), 0, 0)?;
+            let ok = match &index {
+                Some(x) => file.get(start + x.ends[i], x.ends[i + 1] - x.ends[i]).is_some_and(|b| {
+                    let mut b = Bytes(b);
+                    one.add(&mut b, r.len()).is_ok() && b.0.is_empty()
+                }),
+                None => {
+                    lost = lost || one.add(&mut rest, r.len()).is_err();
+                    !lost
+                }
+            };
+            decoded.push(ok.then_some(one));
+        }
+        let dictionary = l.entries.and_then(|_| {
+            let from = match &index {
+                Some(x) => x.ends[x.ends.len() - 1],
+                None => (!lost).then(|| whole - rest.0.len() as u64)?,
+            };
+            piece::dictionary(l, file.get(start + from, before - from)?).ok()
+        });
+        let finish = |p: Pieces| {
+            let (data, validity, n) = p.finish(dictionary.clone()).ok()?;
+            let c = Column::piece_from_parts(data, validity, n, 0..n).ok()?;
+            (field.nullable || c.validity().is_none()).then_some(c)
+        };
+        Ok(Packed { field, encoded: l.is_encoded(), rows, pieces: decoded.into_iter().map(|p| p.and_then(finish)).collect() })
+    }
+
+    fn lost(&self) -> Vec<Range<u64>> {
+        let size = ZONE_ROWS as u64;
+        let lost = self.pieces.iter().enumerate().filter(|(_, p)| p.is_none());
+        union(lost.map(|(i, _)| i as u64 * size..self.rows.min((i as u64 + 1) * size)).collect())
+    }
+
+    fn gather(&self, kept: impl Iterator<Item = u64>) -> Result<Column> {
+        let value = |r: u64| self.pieces[r as usize / ZONE_ROWS].as_ref().expect("intact").get(r as usize % ZONE_ROWS);
+        let c = Column::from_values(self.field.ty, kept.map(value)).map_err(damaged)?;
+        Ok(if self.encoded { c.dictionary_encode(usize::MAX).unwrap_or(c) } else { c })
+    }
+}
+
+enum Found<'a> {
+    Plain(Place<'a>),
+    Packed(Packed<'a>),
+}
+
 /// All rows that are in any of the ranges.
 fn union(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
     ranges.sort_unstable_by_key(|r| r.start);
@@ -223,17 +299,27 @@ pub(crate) fn recover(
 ) -> Result<Recovered> {
     let (mut places, mut start) = (Vec::new(), 0);
     for (field, layout) in schema.fields.iter().zip(layouts) {
-        places.push(Place { file, field, layout, rows, start });
         let Some(size) = layout.size(field.ty, rows) else { return corrupt("too many rows") };
+        places.push(match layout.packed {
+            None => Found::Plain(Place { file, field, layout, rows, start }),
+            Some(_) if size < index_size(rows) => return corrupt("a column is smaller than its index"),
+            Some(_) => Found::Packed(Packed::read(file, field, layout, rows, start, size)?),
+        });
         start += size;
     }
-    let columns: Vec<_> = places.iter().map(|p| (p.field.clone(), p.lost())).collect();
+    let columns: Vec<_> = places.iter().zip(&schema.fields).map(|(p, f)| match p {
+        Found::Plain(p) => (f.clone(), p.lost()),
+        Found::Packed(p) => (f.clone(), p.lost()),
+    }).collect();
     let lost = union(chosen.iter().flat_map(|c| columns[*c].1.clone()).collect());
     // The gaps between the lost ranges.
     let starts = std::iter::once(0).chain(lost.iter().map(|l| l.end));
     let ends = lost.iter().map(|l| l.start).chain([rows]);
     let kept = starts.zip(ends).flat_map(|(a, b)| a..b);
-    let out = chosen.iter().map(|c| places[*c].gather(kept.clone())).collect::<Result<_>>()?;
+    let out = chosen.iter().map(|c| match &places[*c] {
+        Found::Plain(p) => p.gather(kept.clone()),
+        Found::Packed(p) => p.gather(kept.clone()),
+    }).collect::<Result<_>>()?;
     let table = Table::new(select(schema, chosen), out).map_err(damaged)?;
     Ok(Recovered { table, lost, columns })
 }

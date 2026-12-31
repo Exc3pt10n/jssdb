@@ -323,7 +323,7 @@ fn a_damaged_table_is_reported_and_does_not_block_the_others() {
 fn intact_rows_of_a_damaged_table_are_recovered() {
     let dir = fresh("recover");
     let (csv, more) = (dir.join("t.csv"), dir.join("more.csv"));
-    let rows: String = (0..200_000).map(|i| format!("{i},{}\n", i % 2)).collect();
+    let rows: String = (0..200_000).map(|i| format!("{},{}\n", noise(i), i % 2)).collect();
     std::fs::write(&csv, format!("k:i64,f:i64\n{rows}")).unwrap();
     std::fs::write(&more, "k:i64,f:i64\n-5,7\n").unwrap();
     let data = dir.join("db");
@@ -332,7 +332,7 @@ fn intact_rows_of_a_damaged_table_are_recovered() {
     on(&["import", "t", csv]).unwrap();
     on(&["append", "t", more]).unwrap();
     assert!(on(&["recover", "t"]).unwrap_err().contains("not damaged"));
-    // The first of four blocks: 131,072 values of k.
+    // The first of two blocks, which two pieces of k with 65,536 rows each need. f is in the second.
     let file = Path::new(data).join("table-2.dat");
     let mut bytes = std::fs::read(&file).unwrap();
     bytes[1000] ^= 1;
@@ -347,7 +347,8 @@ fn intact_rows_of_a_damaged_table_are_recovered() {
     assert!(on(&["recover", "t", "--into", "x", "--replace"]).is_err());
     assert_eq!(std::fs::read(&file).unwrap(), bytes, "the damaged file is kept");
     let ends = |table: &str, columns: &str| on(&["sql", &format!("SELECT {columns} FROM {table}"), "--salvage"]).unwrap();
-    assert!(ends("rest", "count(*), min(k), max(k)").ends_with("\n68929\t-5\t199999\n"));
+    let max = (131_072..200_000).map(noise).max().unwrap();
+    assert!(ends("rest", "count(*), max(k)").ends_with(&format!("\n68929\t{max}\n")));
 
     let all = on(&["recover", "t", "--without", "k", "--replace"]).unwrap();
     assert!(all.contains("k:i64 (left out) lost in") && all.ends_with("t: 200001 rows stored\n"), "{all}");
@@ -576,16 +577,23 @@ fn value(c: &mut BufReader<std::net::TcpStream>, sql: &str) -> Result<i64, Strin
     }
 }
 
+/// Values that do not compress, but are the same each time.
+fn noise(i: i64) -> i64 {
+    let x = (i as u64 ^ 0x5851_f42d_4c95_7f2d).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((x ^ x >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ x >> 32) as i64
+}
+
 const LARGE: i64 = 200_000;
 const SUM_K: &str = "SELECT sum(k) AS s FROM t";
 const SUM_V: &str = "SELECT sum(v) AS s FROM t";
 
-/// A database with a table whose file is large enough to be read on demand: k = 0.., v = 3 * k.
+/// A database with a table whose file is large enough to be read on demand: k = 0.., v = 3 * k,
+/// and between them x, which does not compress. So k is in the first block of the file and v in the second.
 fn large_table(name: &str) -> String {
     let dir = fresh(name);
     let csv = dir.join("t.csv");
-    let rows: String = (0..LARGE).map(|k| format!("{k},{}\n", 3 * k)).collect();
-    std::fs::write(&csv, format!("k:i64,v:i64\n{rows}")).unwrap();
+    let rows: String = (0..LARGE).map(|k| format!("{k},{},{}\n", noise(k), 3 * k)).collect();
+    std::fs::write(&csv, format!("k:i64,x:i64,v:i64\n{rows}")).unwrap();
     let data = dir.join("db").to_str().unwrap().to_string();
     jssdb(&["import", "t", csv.to_str().unwrap(), "--data", &data]).unwrap();
     data
@@ -628,7 +636,7 @@ fn a_transaction_keeps_its_version_when_its_file_is_gone_and_the_server_is_kille
         // It also changes its own version, which nobody may find later.
         assert_eq!(ask(&mut a, "DELETE FROM t WHERE k > 0 AND k < 10").unwrap(), "DONE 9 deleted");
         assert_eq!(value(&mut a, SUM_K), Ok(sum_k - 45));
-        assert_eq!(ask(&mut b, "INSERT INTO t VALUES (0, 7)").unwrap(), "DONE 1 inserted");
+        assert_eq!(ask(&mut b, "INSERT INTO t VALUES (0, 0, 7)").unwrap(), "DONE 1 inserted");
         sum_v += rows + 7;
         rows += 1;
         child.kill().unwrap();
@@ -649,7 +657,7 @@ fn damage_ends_in_an_error_and_never_in_a_wrong_result() {
     let good = std::fs::read(&file).unwrap();
     // In the last block, which belongs to the second column.
     let mut bad = good.clone();
-    let at = bad.len() - 1000;
+    let at = bad.len() - 100;
     bad[at] ^= 1;
     let sum_k = LARGE * (LARGE - 1) / 2;
     // Changes the content of the file that the server has open.

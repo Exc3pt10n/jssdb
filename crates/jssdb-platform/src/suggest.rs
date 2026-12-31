@@ -11,7 +11,7 @@ use crate::model::{Course, Kind, Project, Table, Type, Update, is_name};
 use crate::relations;
 use crate::sap;
 use crate::stream::{self, Message};
-use crate::source::{Kind as FileKind, Part, fits, kind as file_kind, lines};
+use crate::source::{Look, Kind as FileKind, Part, fits, kind as file_kind};
 use crate::yaml::quote;
 use jssdb_types::{Meaning, Value};
 use std::collections::{HashMap, HashSet};
@@ -280,14 +280,31 @@ fn enough(records: &[Record]) -> Result<(), String> {
     }
 }
 
+/// What to say if not all of a file was read.
+fn only_some(look: &Look, records: usize) -> Option<String> {
+    (!look.is_complete()).then(|| format!(
+        "Die Datei hat {} MB. Ich habe nur {} Zeilen angesehen, verteilt über die Datei. Stimmen Typen und Schlüssel auch für alle anderen? \
+         Werte, die nicht passen, nennt der erste Lauf", look.megabytes(), records.saturating_sub(1)))
+}
+
 /// The records of a file from the headings on.
-fn detect(file: &str, sheet: Option<String>, bytes: &[u8], questions: &mut Vec<String>) -> Result<(Format, Part, Vec<Record>), String> {
+fn detect(file: &str, sheet: Option<String>, look: &Look, questions: &mut Vec<String>) -> Result<(Format, Part, Vec<Record>), String> {
     let mut part = Part { sheet, header: 0 };
     if file_kind(file) == FileKind::Csv {
-        let (format, records) = detect_csv(bytes, questions)?;
+        let mut done = Err(String::new());
+        for bytes in look.texts() {
+            let before = questions.len();
+            done = detect_csv(bytes, questions);
+            if done.is_ok() {
+                break;
+            }
+            // A line break within a value may have been taken for the end of a line.
+            questions.truncate(before);
+        }
+        let (format, records) = done?;
         return Ok((format, part, records));
     }
-    let (mut records, format) = lines(file, bytes, &part, &Format::default())?;
+    let (mut records, format) = look.lines(file, &part, &Format::default())?;
     enough(&records)?;
     // Titles above a table fill fewer cells than its headings.
     let filled = |r: &Record| r.values.iter().filter(|v| !v.is_empty()).count();
@@ -390,20 +407,21 @@ pub struct Sample {
 }
 
 /// Propose a model for a file that will be at `file` in the project, with tables called after `name`.
-pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes: &[u8]) -> Result<Suggestion, String> {
+pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, look: &Look) -> Result<Suggestion, String> {
     // The next delivery of a table that is there already needs no model of its own.
     if p.tables.contains_key(name) {
-        let (_, _, records) = detect(file, sheet.clone(), bytes, &mut Vec::new())?;
+        let (_, _, records) = detect(file, sheet.clone(), look, &mut Vec::new())?;
         if let Some((known, t)) = same_columns(p, &records[0]).filter(|(_, t)| t.file == file || fits(&t.file, file).is_some()) {
             return Err(format!("die Datei ist eine weitere Lieferung der Tabelle '{known}'. Lege sie als {file} ab, falls sie dort noch nicht liegt, \
                                 und führe das Projekt aus. Für ein eigenes Modell gib mit --name einen anderen Namen an ({})", t.file));
         }
     }
-    if let Some(s) = widen(p, name, file, bytes)? {
+    if let Some(s) = widen(p, name, file, look)? {
         return Ok(s);
     }
     propose(p, name, |questions| {
-        let (format, part, mut records) = detect(file, sheet, bytes, questions)?;
+        let (format, part, mut records) = detect(file, sheet, look, questions)?;
+        questions.extend(only_some(look, records.len()));
         if let Some((known, t)) = same_columns(p, &records[0]) {
             let then = if fits(&t.file, file).is_some() {
                 format!("Dann lösche die neuen Dateien des Modells wieder, aber nicht {file}, und führe das Projekt aus")
@@ -443,17 +461,17 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
             let _ = writeln!(raw, "kopfzeile: {}", part.header);
         }
         let star = pattern.as_ref().and(series).map(|(_, s)| if s.len() == 4 { Type::INTEGER } else { Type::TEXT });
-        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: true, query: None, turned, stream: None, star })
+        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, turned, stream: None, star })
     })
 }
 
 /// If the file is one that the project reads already, but with more columns: the table and what
 /// comes from it get these, too.
-fn widen(p: &Project, name: &str, file: &str, bytes: &[u8]) -> Result<Option<Suggestion>, String> {
+fn widen(p: &Project, name: &str, file: &str, look: &Look) -> Result<Option<Suggestion>, String> {
     let same_file = |raw: &str, t: &Table| t.file == file || fits(&t.file, file).is_some() || raw == format!("{name}_roh");
     let mut found = None;
     for (raw, t) in p.tables.iter().filter(|(n, t)| t.kind == Kind::Raw && t.origin.is_none() && t.turn.is_none() && same_file(n, t)) {
-        let Ok((records, format)) = lines(file, bytes, &t.part, &t.format) else { continue };
+        let Ok((records, format)) = look.lines(file, &t.part, &t.format) else { continue };
         if records.len() < 2 || !records.iter().all(|r| r.values.len() == records[0].values.len()) {
             continue;
         }
@@ -468,8 +486,9 @@ fn widen(p: &Project, name: &str, file: &str, bytes: &[u8]) -> Result<Option<Sug
     }
     let Some((raw, t, records, format, new)) = found.filter(|f| !f.4.is_empty()) else { return Ok(None) };
     let only = records.iter().map(|r| Record { line: r.line, values: new.iter().map(|i| r.values[*i].clone()).collect() }).collect();
-    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: true, query: None, stream: None, turned: None, star: None };
+    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: look.is_complete(), query: None, stream: None, turned: None, star: None };
     let mut s = Suggestion::default();
+    s.questions.extend(only_some(look, found.records.len()));
     let filled = extend::filled_by(p, raw);
     let behind = filled.first().map_or(name, |(n, _)| n.as_str());
     let mut columns = profile(p, behind, &found, &mut s.questions);
@@ -549,8 +568,8 @@ fn widen(p: &Project, name: &str, file: &str, bytes: &[u8]) -> Result<Option<Sug
 }
 
 /// What a file has to do with SAP HR, if it can be read.
-pub fn sap_part(file: &str, bytes: &[u8]) -> Option<sap::Part> {
-    let (_, _, records) = detect(file, None, bytes, &mut Vec::new()).ok()?;
+pub fn sap_part(file: &str, look: &Look) -> Option<sap::Part> {
+    let (_, _, records) = detect(file, None, look, &mut Vec::new()).ok()?;
     sap::part(&records[0].values)
 }
 
@@ -758,18 +777,30 @@ fn turn(records: &mut Vec<Record>, year: Option<&str>, only_year: bool, question
     })
 }
 
-fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Result<Found, String>) -> Result<Suggestion, String> {
+/// The table with the deliveries of another one.
+pub fn raw_table(name: &str) -> String {
+    format!("{name}_roh")
+}
+
+/// Whether a proposal can have this name.
+pub fn check_new(p: &Project, name: &str) -> Result<(), String> {
     if !is_name(name) || name.len() > 40 {
         return Err(format!("'{name}' geht nicht als Name: höchstens 40 Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
     }
-    let raw_table = format!("{name}_roh");
-    let view = format!("{name}_sicht");
     let taken = |n: &String| p.tables.contains_key(n) || p.views.contains_key(n) || p.reports.contains_key(n);
-    if let Some(t) = [name.to_string(), raw_table.clone(), view.clone()].iter().find(|n| taken(n)) {
+    if let Some(t) = [name.to_string(), raw_table(name), format!("{name}_sicht")].iter().find(|n| taken(n)) {
         return Err(format!("'{t}' gibt es im Projekt schon. Gib mit --name einen anderen Namen an"));
     }
+    Ok(())
+}
+
+fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Result<Found, String>) -> Result<Suggestion, String> {
+    check_new(p, name)?;
+    let raw_table = raw_table(name);
+    let view = format!("{name}_sicht");
     let mut s = Suggestion::default();
     let mut found = find(&mut s.questions)?;
+    let from_database = found.query.is_some();
     let whole_number = |i: usize| match found.types.get(i).copied().flatten() {
         Some(t) => t == Type::INTEGER || matches!(t.meaning, Meaning::Date | Meaning::Timestamp),
         None => guess(&filled(&found.records, i), &found.format) == Type::INTEGER,
@@ -1151,12 +1182,21 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         // Every view with the Merkmal has its columns now.
         return Ok(with_alternative(s, &question));
     }
+    // Whatever is counted by these things brings a view that knows all of it.
+    if let Some((of, _)) = master.as_ref().filter(|_| described && tree.is_none() && gilt.is_none() && part.is_none()) {
+        s.questions.push(format!(
+            "Eine Zeile ist eindeutig durch: {0}. Kommt sie noch einmal, ersetzt sie die alte. Stimmt das?", key_names.join(", ")));
+        s.questions.push(format!(
+            "Die Datei ist eine Liste, die '{0}' beschreibt. Jeder Bericht mit '{0}' kennt ihre Spalten, sobald es Dateien gibt, in denen etwas gezählt wird, etwa Aufträge oder Buchungen. \
+             Soll es Berichte über die Liste selbst geben? Dann braucht es eine Sicht mit 'vereint: [{name}]'", of.name));
+        return Ok(s);
+    }
     // Levels only say more about relations.
     if part != Some(sap::Part::Levels) {
         s.files.push((format!("sichten/{view}.yaml"), format!("sicht: {view}\nvereint: [{name}]\n")));
     }
 
-    if !found.complete && found.key.is_empty() && found.stream.is_none() {
+    if !found.complete && found.key.is_empty() && found.stream.is_none() && from_database {
         s.questions.push("Die Tabelle hat keinen Primärschlüssel, und ich habe nur ihre ersten Zeilen gelesen. Der Vorschlag kann deshalb falsch sein".into());
     }
     match kind {
@@ -1365,6 +1405,10 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
         let plain = ty == Type::INTEGER;
         let known = p.traits.get(&wanted).is_some_and(|t| t.ty == ty);
         let sure = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || month || plain && (names_something(&raw) || names_year(&raw) && are_years(&values));
+        // Sales of the current year can happen to look like years.
+        if plain && !known && !names_something(&raw) && names_year(&raw) && raw.contains('_') && are_years(&values) {
+            questions.push(format!("In \"{}\" sehen alle Zahlen wie Jahre aus. Ich halte sie für Jahre, nicht für Mengen. Stimmt das?", heading.trim()));
+        }
         let is_trait = sure || plain && looks_like_numbers_of_things(&values, distinct, i == 0);
         if is_trait && !sure {
             questions.push(format!("In \"{}\" stehen lauter Zahlen mit gleich vielen Ziffern. Ich halte sie für Nummern, nicht für Mengen. Stimmt das?", heading.trim()));

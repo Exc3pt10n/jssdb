@@ -30,6 +30,17 @@ pub enum Trust {
     Unencrypted,
 }
 
+impl Trust {
+    /// What to say behind an address.
+    pub fn shown(&self) -> &'static str {
+        match self {
+            Trust::System => "",
+            Trust::Authority(_) => " (eigene Zertifizierungsstelle)",
+            Trust::Unencrypted => " (unverschlüsselt)",
+        }
+    }
+}
+
 /// Where a source is and how to sign in. Has no `Debug`, so that no message shows the password.
 #[derive(Clone, PartialEq)]
 pub struct Access {
@@ -76,7 +87,7 @@ impl Sources {
                     Some(b) if b == a => continue,
                     Some(_) => "geändert",
                 };
-                note(&self.dir, who, "daten", &format!("Quelle '{name}' {what}: {}", a.address))?;
+                note(&self.dir, who, "daten", &format!("Quelle '{name}' {what}: {}{}", a.address, a.trust.shown()))?;
             }
             for name in before.keys().filter(|n| !all.contains_key(*n)) {
                 note(&self.dir, who, "daten", &format!("Quelle '{name}' gelöscht"))?;
@@ -218,19 +229,25 @@ impl Links {
     }
 }
 
-/// What a query yielded.
+/// What a query yielded besides the rows that fit.
 #[derive(Default)]
-pub struct Rows {
-    pub rows: Vec<Vec<Value>>,
+pub struct Sent {
     pub bad: Vec<Bad>,
-    /// For each row a hash of what the source sent.
+    /// How many rows the source sent, and a sum of the hashes of what it sent, which does not depend on their order.
+    pub rows: usize,
+    pub sum: u128,
+    /// The hashes themselves, if there are not more than `HASHES`.
     pub hashes: Vec<u128>,
 }
 
-/// Read the columns of a table. The error names the file with the query.
+/// So many rows are told apart from others by their sorted hashes, more of them by their sum, which takes no memory.
+pub const HASHES: usize = 1 << 22;
+
+/// Read the columns of a table and pass on each row that fits. The error names the file with the query.
 pub fn rows(
     c: &mut dyn Connection, (file, sql): &(String, String), fields: &[Field], from: Option<(&str, &str)>, hash: impl Fn(&[u8]) -> u128,
-) -> Result<Rows, String> {
+    each: &mut dyn FnMut(Vec<Value>) -> Result<(), String>,
+) -> Result<Sent, String> {
     let found = c.headings(sql).map_err(|(line, e)| match line {
         Some(line) => format!("{file}:{line}: {e}"),
         None => format!("{file}: {e}"),
@@ -246,25 +263,37 @@ pub fn rows(
         }
     }
     let headings: Vec<&str> = fields.iter().map(|f| f.heading.as_str()).collect();
-    let (mut out, format) = (Rows::default(), Format::default());
+    let (mut out, format) = (Sent::default(), Format::default());
+    let mut failed = None;
     c.read(sql, &headings, from, None, &mut |texts| {
-        out.hashes.push(hash(format!("{texts:?}").as_bytes()));
+        if failed.is_some() {
+            return;
+        }
+        let one = hash(format!("{texts:?}").as_bytes());
+        (out.rows, out.sum) = (out.rows + 1, out.sum.wrapping_add(one));
+        match out.rows {
+            0..=HASHES => out.hashes.push(one),
+            _ => out.hashes = Vec::new(),
+        }
         let read = |(f, t): (&Field, &Option<String>)| match t {
             None => Ok(Value::Null),
             // Here NULL and an empty text are told apart, other than in files.
             Some(t) if f.ty == crate::model::Type::TEXT => Ok(Value::Utf8(t.clone())),
             Some(t) => value(t, f.ty, &format).ok_or_else(|| Bad {
-                line: out.hashes.len(),
+                line: out.rows,
                 column: f.heading.clone(),
                 value: t.clone(),
                 reason: format!("ist kein Wert vom Typ {}", f.ty.name()),
             }),
         };
         match fields.iter().zip(&texts).map(read).collect() {
-            Ok(row) => out.rows.push(row),
+            Ok(row) => failed = each(row).err(),
             Err(bad) => out.bad.push(bad),
         }
     })
     .map_err(|e| format!("{file}: {e}"))?;
-    Ok(out)
+    match failed {
+        Some(e) => Err(format!("{file}: {e}")),
+        None => Ok(out),
+    }
 }
