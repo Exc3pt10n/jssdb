@@ -236,6 +236,29 @@ If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row h
 
 **Levels** can simply be attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything.
 
+### Year and quarter
+
+A `merkmal` with `zeit` follows from another one, so no table has to compute it:
+
+```yaml
+merkmal: jahr
+zeit: {aus: monat, teil: jahr}
+```
+
+| `teil` | Values |
+|---|---|
+| `jahr` | 2027 |
+| `quartal` | 20271, the first quarter of 2027 |
+| `monat` | 202701 |
+| `kalenderquartal`, `kalendermonat` | 1 to 4, 1 to 12: with `spalten: jahr` they put years side by side |
+
+`aus` is a `datum`, a `zeitpunkt` or a month like 202701 with `erlaubt: monate`. The last one cannot give a `monat`. `typ` can be left out.
+
+- Every report, filter, `werte` of a role and planning whose `sicht` has the month can use them. So a planning by month can stand beside `ist` by year.
+- If a table has a column of that name itself, it counts only in rows without the month, for example costs that are known only by year.
+- A planning takes only one of them, because year and month typed separately could contradict each other. To plan by month and read by quarter, plan by `monat`.
+- `vorschlag` adds `jahr` and `quartal` when it adds a month. A financial year that begins in another month is not possible yet.
+
 ### Allowed values
 
 `erlaubt` says which values a `merkmal` can have, so that a typing error does not become a new month or region:

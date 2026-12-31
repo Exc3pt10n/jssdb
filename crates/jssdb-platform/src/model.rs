@@ -1,6 +1,7 @@
 //! What a project contains, and reading it from its files.
 
 use crate::allowed::{Domain, Span};
+use crate::calendar::{Derived, Part};
 use crate::yaml::{self, Node, Value};
 use jssdb_types::{DataType, Meaning};
 use std::collections::BTreeMap;
@@ -84,6 +85,8 @@ pub struct Trait {
     pub text: Option<(String, usize)>,
     /// The values it may have. `None` allows all.
     pub allowed: Option<Domain>,
+    /// `zeit`: it follows from another one.
+    pub derived: Option<Derived>,
     pub line: usize,
 }
 
@@ -890,6 +893,21 @@ impl Reader<'_> {
         None
     }
 
+    /// `zeit: {aus: monat, teil: jahr}`.
+    fn derived(&mut self) -> Option<Derived> {
+        let node = self.get("zeit")?;
+        let line = node.line;
+        let Value::Map(entries) = node.value else {
+            self.problem(line, "'zeit' muss so aussehen: {aus: monat, teil: jahr}");
+            return None;
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["aus", "teil"]);
+        let of = inner.required("aus");
+        let part = if inner.get("teil").is_some() { inner.one_of("teil", &Part::NAMES) } else { inner.required("teil").and(None) };
+        Some(Derived { of: of?, part: part? })
+    }
+
     /// `erlaubt: monate`, `stammdaten`, a list of values or `{von: ..., bis: ...}`.
     fn allowed(&mut self, ty: Type, master: bool) -> Option<Domain> {
         let node = self.get("erlaubt")?;
@@ -993,8 +1011,9 @@ impl Project {
         let mut p = Project { root: root.into(), ..Project::default() };
         let mut problems = Vec::new();
         p.traits = each(root, TRAITS, &mut problems, |r| {
-            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt"]);
-            let ty = r.ty("typ")?;
+            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt", "zeit"]);
+            let time = r.get("zeit").map(|n| n.line);
+            let ty = if time.is_some() && r.get("typ").is_none() { Type::INTEGER } else { r.ty("typ")? };
             if ty == Type::FLOAT {
                 r.problem(r.line, "ein Merkmal kann keine Gleitkommazahl sein, weil sich solche Werte nicht sicher vergleichen lassen");
             }
@@ -1003,8 +1022,17 @@ impl Project {
             if let (None, Some((_, line))) = (&master, &text) {
                 r.problem(*line, "'text' nennt eine Spalte der Stammdaten, aber 'stammdaten' fehlt");
             }
-            let allowed = r.allowed(ty, master.is_some());
-            Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, line: r.line })
+            let (derived, mut allowed) = (r.derived(), r.allowed(ty, master.is_some()));
+            if let Some(line) = time {
+                if ty != Type::INTEGER {
+                    r.problem(line, "'zeit' ergibt ganze Zahlen und braucht 'typ: ganzzahl' oder keine Angabe");
+                }
+                if master.is_some() {
+                    r.problem(line, "'zeit' und 'stammdaten' gehen nicht zusammen");
+                }
+            }
+            allowed = allowed.or_else(|| derived.as_ref().map(|d| d.part.allowed()));
+            Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, derived, line: r.line })
         })?;
         for (name, t) in &mut p.traits {
             if t.label.is_empty() {

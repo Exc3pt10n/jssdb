@@ -348,6 +348,8 @@ struct Turned {
     fields: String,
     sql: String,
     this_year_only: bool,
+    /// Whether the month is one like 202701, not only a number from 1 to 12.
+    dated: bool,
 }
 
 /// Headings of the two columns that a table with months side by side gets instead of them.
@@ -433,6 +435,7 @@ fn turn(records: &mut Vec<Record>, year: Option<&str>, only_year: bool, question
         raw: format!("spalten_zu_zeilen:\n  feld: {field}\n  wert: wert\n  spalten: {{{}}}\n", list.join(", ")),
         fields: if from_name { "  jahr: {typ: ganzzahl, aus_dateiname: ja}\n  monat_nr: ganzzahl\n".into() } else { "  monat: ganzzahl\n".into() },
         sql: if from_name { "\"jahr\" * 100 + \"monat_nr\"".into() } else { "\"monat\"".into() },
+        dated: with_year > 0 || only_year || named_year.is_some(),
         this_year_only: with_year == 0 && !only_year && named_year.is_some(),
     })
 }
@@ -504,15 +507,25 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
             "Die Datei beschreibt das Merkmal '{}'. Sollen Berichte ihre Spalten nutzen, dann ergänze merkmale/{}.yaml um: {}",
             of.name, of.name, lines.trim_end().replace('\n', ", ")));
     }
+    let months = |t: &Column| t.heading == MONTH && t.ty == Type::INTEGER && found.turned.as_ref().is_some_and(|f| f.dated);
     for t in &traits {
         if !p.traits.contains_key(&t.name) {
-            let more = master.as_ref().filter(|(of, _)| of.name == t.name).map_or("", |(_, lines)| lines);
+            let more = if months(t) { "erlaubt: monate\n" } else { "" };
+            let more = master.as_ref().filter(|(of, _)| of.name == t.name).map_or(more, |(_, lines)| lines);
             let text = format!("merkmal: {}\ntyp: {}\nbezeichnung: {}\n{more}", t.name, t.ty.name(), quote(t.heading.trim()));
             s.files.push((format!("merkmale/{}.yaml", t.name), text));
         }
     }
     if month.is_some() && !p.traits.contains_key("monat") {
         s.files.push(("merkmale/monat.yaml".into(), "merkmal: monat\ntyp: ganzzahl\nbezeichnung: \"Monat (JJJJMM)\"\nerlaubt: monate\n".into()));
+    }
+    // What follows from the month, so that a report can show it too.
+    let new_month = month.map(|_| "monat").or(traits.iter().find(|t| months(t)).map(|t| t.name.as_str())).filter(|m| !p.traits.contains_key(*m));
+    for (part, label) in [("jahr", "Jahr"), ("quartal", "Quartal (JJJJQ)")] {
+        let used = p.traits.contains_key(part) || p.hierarchies.contains_key(part) || is_measure(p, part) || columns.iter().any(|c| c.name == part);
+        if let Some(m) = new_month.filter(|_| !used) {
+            s.files.push((format!("merkmale/{part}.yaml"), format!("merkmal: {part}\nbezeichnung: \"{label}\"\nzeit: {{aus: {m}, teil: {part}}}\n")));
+        }
     }
 
     let mut raw = format!("tabelle: {raw_table}\nart: rohdaten\n{}", found.raw);
@@ -608,7 +621,15 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     if let (Some(row), false) = (row, sums.is_empty()) {
         let shown: Vec<_> = sums.iter().take(3).map(|m| m.name.as_str()).collect();
         let column = month.is_some().then(|| "monat".to_string()).or(turned.clone().filter(|m| *m != row.name));
-        let column = column.map_or(String::new(), |m| format!("spalten: {m}\ndiagramm: linien\n"));
+        let follows = |m: &str, part: &&str| {
+            let known = p.traits.get(*part).and_then(|t| t.derived.as_ref()).is_some_and(|d| d.of.0 == m);
+            known || s.files.iter().any(|f| f.0 == format!("merkmale/{part}.yaml") && f.1.contains(&format!("zeit: {{aus: {m},")))
+        };
+        let column = column.map_or(String::new(), |m| {
+            let more: Vec<_> = ["quartal", "jahr"].into_iter().filter(|part| follows(&m, part)).collect();
+            let more = if more.is_empty() { String::new() } else { format!("aufriss: [{}]\n", more.join(", ")) };
+            format!("spalten: {m}\n{more}diagramm: linien\n")
+        });
         s.files.push((
             format!("berichte/{name}_bericht.yaml"),
             format!("bericht: {name}_bericht\nsicht: {view}\nzeilen: [{}]\n{column}kennzahlen: {}\n", row.name, list(&shown)),
