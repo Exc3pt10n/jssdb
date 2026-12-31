@@ -17,6 +17,8 @@ aus: umrechnungen/beziehungen.sql
 
 **Stammdaten und Hierarchien** können sich auch ohne `gilt` ändern: Dann ist der Schlüssel `[produkt, gueltig_ab]` mit `gueltig_ab` als Merkmal vom Typ `datum`, und jede Zeile gilt bis zur nächsten. Bei einer Hierarchie aus einer Tabelle ist es `[knoten, gueltig_ab]`. Berichte nehmen den Stand von heute oder den von `stichtag: 2027-01-31`.
 
+**Dateien aus SAP HR** (HRP1000, HRP1001, HRPAD31, PA0002): Leg sie in einen Ordner und ruf `jssdb app vorschlag` für eine davon auf. Das legt für alle zusammen Modell, Berichte und Übersicht an. Ändere danach nur, was der Nutzer anders will.
+
 **Ketten von Beziehungen** (Abteilung, Stelle, Person) verbindet eine Sicht mit Abfrage. Bedingungen für die Gültigkeit gehören nicht hinein, die setzt die Plattform:
 
 ```yaml
