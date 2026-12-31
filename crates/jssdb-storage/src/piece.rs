@@ -15,7 +15,7 @@ use std::ops::Range;
 pub(crate) fn bare(data: ColumnData, validity: Option<Bits>, len: usize) -> Column {
     let count = |v: &Bits| v.iter().map(|w| w.count_ones() as usize).sum::<usize>();
     let validity = validity.filter(|v| count(v) < len);
-    Column::own(Values { data, validity, len, stats: ColumnStats::default(), zones: Zones::None })
+    Column::own(Values { data, validity, len, stats: ColumnStats::default(), zones: Zones::None, coded: Default::default() })
 }
 
 /// Which rows to take of a column.

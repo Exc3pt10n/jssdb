@@ -14,6 +14,9 @@ use std::fmt::Write as _;
 /// Larger files are not read only for their headings.
 const MOST: u64 = 20_000_000;
 
+/// From here on a word fits well enough to look no further.
+const SIMILAR: u8 = 3;
+
 /// Something that fits a wanted word.
 #[derive(Clone, Debug, PartialEq)]
 enum Found {
@@ -23,27 +26,32 @@ enum Found {
     Computed { report: String, name: String },
     /// A column of `Rohdaten` that goes no further.
     Raw { table: String, field: String },
+    /// A part of the time that follows from a `Merkmal`, but is none yet.
+    Time { part: &'static str, of: String },
     /// A column of a delivered file that the model does not read.
     Heading { table: String, file: String, heading: String, ty: Type },
 }
 
-/// How well a word fits a name with its other texts: 0 not at all, 4 exactly.
+/// How well a word fits a name with its other texts: 0 not at all, 1 another word for it, 5 exactly.
 fn fit(word: &str, name: &str, label: &str, about: &str) -> u8 {
     let w = name_of(word);
     let names = [name.to_string(), name_of(label)];
     let within = |text: &str| format!("_{}_", long_name(text)).contains(&format!("_{w}_"));
     if names.contains(&w) {
-        4
+        5
     } else if !about.is_empty() && w.len() >= 3 && within(about) {
-        3
+        4
     } else if names.iter().any(|n| meaning::similar(&w, n)) || w.len() >= 3 && [name, label].iter().any(|n| within(n)) {
-        2
+        SIMILAR
     } else {
         // What a German word is stands at its end: a "Mengeneinheit" is an "Einheit".
         let is_one = |n: &String| w.len() >= 5 && n.split('_').any(|p| p.ends_with(&w));
         // Of longer words only, because short ones are all alike.
         let slip = |n: &String| w.len() >= 5 && similar(&w, [n.as_str()]).is_some() && w.chars().next() == n.chars().next();
-        u8::from(names.iter().any(|n| is_one(n) || slip(n)))
+        match () {
+            _ if names.iter().any(|n| is_one(n) || slip(n)) => 2,
+            _ => u8::from(names.iter().any(|n| meaning::same_sense(&w, n))),
+        }
     }
 }
 
@@ -107,7 +115,7 @@ impl Search<'_> {
         for (name, t) in p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw) {
             for f in &t.fields {
                 let n = fit(word, &f.name, &f.heading, &f.about);
-                if n < 2 {
+                if n == 0 || n == 2 {
                     continue;
                 }
                 let further = self.further(name, &f.name);
@@ -127,18 +135,37 @@ impl Search<'_> {
                 all.push((fit(word, &name_of(heading), heading, ""), h.clone()));
             }
         }
+        // A quarter can be computed from a month.
+        if all.iter().all(|a| a.0 < SIMILAR) && let Some((part, of)) = p.follows_from(&name_of(word)) {
+            return vec![Found::Time { part, of: of.into() }];
+        }
         let usable = |f: &Found| matches!(f, Found::Trait(_) | Found::Figure(_) | Found::Computed { .. });
         let best = |usable_only: bool| all.iter().filter(|(n, f)| *n > 0 && (!usable_only || usable(f))).map(|a| a.0).max();
         // What is there already comes first, unless something else fits clearly better.
-        let Some(best) = best(true).filter(|n| *n >= 2).or(best(false)) else { return Vec::new() };
+        let Some(best) = best(true).filter(|n| *n >= SIMILAR).or(best(false)) else { return Vec::new() };
         let mut out: Vec<Found> = Vec::new();
-        let exact_elsewhere = best < 4 && all.iter().any(|(n, f)| *n == 4 && !usable(f));
-        for (_, f) in all.into_iter().filter(|(n, f)| *n == best || exact_elsewhere && *n == 4 && !usable(f)) {
+        let exact_elsewhere = best < 5 && all.iter().any(|(n, f)| *n == 5 && !usable(f));
+        for (_, f) in all.into_iter().filter(|(n, f)| *n == best || exact_elsewhere && *n == 5 && !usable(f)) {
             if !out.contains(&f) {
                 out.push(f);
             }
         }
         out
+    }
+
+    /// Whether something fits only because the word means the same.
+    fn is_other_word(&self, word: &str, f: &Found) -> bool {
+        let p = self.p;
+        let texts: Vec<(&str, &str, &str)> = match f {
+            Found::Trait(n) => p.traits.get(n).map(|t| (n.as_str(), t.label.as_str(), t.about.as_str())).into_iter().collect(),
+            Found::Figure(n) => {
+                let views: Vec<_> = p.views.values().filter_map(|v| v.query.as_ref()).flat_map(|q| &q.measures).collect();
+                p.tables.values().flat_map(|t| &t.fields).chain(views).filter(|c| c.name == *n).map(|c| (n.as_str(), c.label.as_str(), c.about.as_str())).collect()
+            }
+            Found::Computed { report, name } => p.reports[report].computed.iter().filter(|c| c.name == *name).map(|c| (name.as_str(), c.label.as_str(), "")).collect(),
+            _ => Vec::new(),
+        };
+        !texts.is_empty() && texts.iter().all(|(n, l, a)| fit(word, n, l, a) == 1)
     }
 
     /// Names that begin or end like a word that nothing fits, for somebody who knows what is meant.
@@ -208,6 +235,7 @@ impl Search<'_> {
             }
             Found::Computed { report, name } => format!("'{name}', berechnet im Bericht '{report}' (berichte/{report}.yaml). Dieselbe Formel geht in jedem Bericht auf '{}'", p.reports[report].view.0),
             Found::Raw { table, field } => format!("Spalte '{field}' der Rohdaten '{table}', {}", if self.further(table, field).is_empty() { "geht bisher nicht weiter" } else { "steht so in keiner Tabelle dahinter" }),
+            Found::Time { part, of } => format!("'{part}' folgt aus dem Merkmal '{of}'"),
             Found::Heading { file, heading, .. } => format!("Spalte \"{heading}\" in {file}, wird bisher nicht gelesen"),
         }
     }
@@ -257,6 +285,10 @@ impl Search<'_> {
                 out.extend(self.carry_on(table, &field, *ty));
                 out
             }
+            Found::Time { part, of } => vec![
+                format!("merkmale/{part}.yaml anlegen: merkmal: {part}, zeit: {{aus: {of}, teil: {part}}}"),
+                format!("Danach kennt es jeder Bericht mit '{of}'"),
+            ],
             _ => Vec::new(),
         }
     }
@@ -315,6 +347,25 @@ pub fn words(list: &str) -> Vec<String> {
     list.split([',', ';']).map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()
 }
 
+/// What a model has already for names that are new, one line for each that may be there under another one.
+pub fn known_before(p: &Project, new: &[(String, String)]) -> Vec<String> {
+    let s = Search { p, uses: Uses::of(p), headings: Vec::new() };
+    let mut out = Vec::new();
+    for (name, label) in new {
+        // What the name says itself comes first, and nearly equal names are asked for elsewhere.
+        let found = [name, label].iter().filter(|w| !w.is_empty()).flat_map(|w| s.find(w).into_iter().map(move |f| (*w, f)))
+            .find(|(w, f)| match f {
+                Found::Trait(n) => s.is_other_word(w, f) || p.traits.get(n).is_some_and(|t| fit(w, n, &t.label, &t.about) >= 4),
+                Found::Figure(n) => s.is_other_word(w, f) || p.tables.values().flat_map(|t| &t.fields).any(|c| c.name == *n && fit(w, n, &c.label, &c.about) >= 4),
+                _ => false,
+            });
+        if let Some((_, f)) = found {
+            out.push(format!("Meint '{name}' dasselbe wie {}? Dann nimm den Namen, den es schon gibt, damit Berichte beides verbinden", s.describe(&f)));
+        }
+    }
+    out
+}
+
 /// What the model has for the wanted words. Files are looked at only if the caller may see them.
 pub fn search(p: &Project, words: &[String], files: bool) -> String {
     let s = Search { p, uses: Uses::of(p), headings: if files { unread(p) } else { Vec::new() } };
@@ -329,7 +380,8 @@ pub fn search(p: &Project, words: &[String], files: bool) -> String {
     let (mut there, mut extend, mut missing) = (Vec::new(), Vec::new(), Vec::new());
     for (word, all) in &found {
         for f in all.iter().filter(|f| usable(f)) {
-            there.push(format!("  {word}: {}", s.describe(f)));
+            let other = if s.is_other_word(word, f) { ". Heißt hier anders, prüf, ob es dasselbe meint" } else { "" };
+            there.push(format!("  {word}: {}{other}", s.describe(f)));
         }
         for f in all.iter().filter(|f| !usable(f)) {
             extend.push(format!("  {word}: {}", s.describe(f)));
@@ -399,9 +451,9 @@ mod tests {
 
     #[test]
     fn words_fit_names_and_texts() {
-        for (word, want) in [("Umsatz", 4), ("umsatz_netto", 4), ("Erlöse", 0), ("Erlös", 3), ("netto", 2), ("Umsatz-Netto", 4), ("umsatz_neto", 1), ("Menge", 0)] {
+        for (word, want) in [("Umsatz", 5), ("umsatz_netto", 5), ("Einnahmen", 1), ("Erlös", 4), ("netto", 3), ("Umsatz-Netto", 5), ("umsatz_neto", 2), ("Menge", 0)] {
             assert_eq!(fit(word, "umsatz_netto", "Umsatz", "Ohne Steuer, auch Erlös genannt"), want, "{word}");
         }
-        assert_eq!(fit("Kunden-Nr", "kunde", "Kunde", ""), 2);
+        assert_eq!(fit("Kunden-Nr", "kunde", "Kunde", ""), SIMILAR);
     }
 }

@@ -4,7 +4,7 @@
 use crate::csv::value;
 use crate::model::{Kind, Project, Table, Type};
 use crate::source::{Found, find, lines};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Files with more bytes than this altogether are not compared, because a proposal should not take minutes.
 const MOST: u64 = 100_000_000;
@@ -116,6 +116,36 @@ pub fn similar(a: &str, b: &str) -> bool {
     short.len() >= 3 && long.strip_prefix(short.as_str()).is_some_and(|rest| ["", "n", "en", "e", "s", "es", "er", "ns"].contains(&rest))
 }
 
+/// Words that people use for the same thing. They only lead to a question or to something to look at, never to a
+/// change, because what counts as turnover differs from company to company.
+const SENSES: [&[&str]; 11] = [
+    &["umsatz", "umsaetze", "erloes", "erloese", "einnahme", "einnahmen", "verkaufswert", "revenue", "sales", "turnover"],
+    &["kosten", "aufwand", "aufwendungen", "ausgabe", "ausgaben", "cost", "costs", "expenses"],
+    &["menge", "mengen", "anzahl", "stueckzahl", "quantity", "qty"],
+    &["gewinn", "ergebnis", "ueberschuss", "profit"],
+    &["kunde", "kunden", "kundin", "abnehmer", "auftraggeber", "customer", "client"],
+    &["lieferant", "lieferanten", "zulieferer", "supplier", "vendor"],
+    &["mitarbeiter", "mitarbeiterin", "beschaeftigte", "angestellte", "employee"],
+    &["artikel", "produkt", "produkte", "material", "ware", "waren", "product", "item"],
+    &["filiale", "filialen", "standort", "standorte", "niederlassung", "zweigstelle", "branch", "site"],
+    &["abteilung", "abteilungen", "department"],
+    &["bestand", "vorrat", "lagerbestand", "stock", "inventory"],
+];
+
+/// What a name is about. German words say it at their end: `eintrittserloese` are `erloese`.
+fn senses(name: &str) -> BTreeSet<usize> {
+    let is = |part: &str, word: &str| part == word || word.len() >= 5 && part.ends_with(word);
+    let of = |part: &str| SENSES.iter().position(|all| all.contains(&part)).or_else(|| SENSES.iter().position(|all| all.iter().any(|w| is(part, w))));
+    name.split('_').filter_map(of).collect()
+}
+
+/// Whether names of the model are about the same, though in other words.
+pub fn same_sense(a: &str, b: &str) -> bool {
+    let of = senses(a);
+    // The number of customers is neither a number nor a customer.
+    !of.is_empty() && of == senses(b)
+}
+
 /// The `Merkmale` in tables that are filled from files or databases, with their values if those can be read here.
 fn known(p: &Project) -> BTreeMap<String, Option<HashSet<String>>> {
     let mut out: BTreeMap<String, Option<HashSet<String>>> = BTreeMap::new();
@@ -204,6 +234,16 @@ fn read(p: &Project, t: &Table, fields: &[(&str, &str)], left: &mut u64) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_words_mean_the_same() {
+        for (a, b, want) in [
+            ("umsatz", "erloes", true), ("einnahmen", "erloes", true), ("umsatz_netto", "kurserloese", true), ("umsatz", "kosten", false),
+            ("menge", "anzahl_kunden", false), ("kunde", "anzahl_kunden", false), ("region", "gebaeude", false), ("ware", "software", false),
+        ] {
+            assert_eq!(same_sense(a, b), want, "{a} {b}");
+        }
+    }
 
     #[test]
     fn names_are_similar() {

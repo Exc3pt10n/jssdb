@@ -91,6 +91,38 @@ fn total_memory() -> Option<u64> {
     None
 }
 
+/// Let large pieces of memory go back to the system as soon as they are freed. By itself the allocator of Linux stops
+/// doing that after the first ones, and keeps them in the middle of others, for each thread. For programs that run on
+/// and on, at their start; see also `give_back_memory`. Other allocators do not need this.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+pub fn return_large_memory() {
+    const M_MMAP_THRESHOLD: i32 = -3;
+    unsafe extern "C" {
+        fn mallopt(what: i32, value: i32) -> i32;
+    }
+    // SAFETY: the function is part of glibc and has this signature. It locks what it changes.
+    unsafe { mallopt(M_MMAP_THRESHOLD, 1 << 20) };
+}
+
+/// Give all memory that this process has freed back to the system, also small pieces. A server that loads again and
+/// again would use several times what it needs otherwise. Takes about 10 ms, in which other threads may wait.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+pub fn give_back_memory() {
+    unsafe extern "C" {
+        fn malloc_trim(keep: usize) -> i32;
+    }
+    // SAFETY: the function is part of glibc and has this signature. Any thread may call it at any time.
+    unsafe { malloc_trim(0) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn return_large_memory() {}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn give_back_memory() {}
+
 /// CPU plus GPU detection. Starts a subprocess, so it is not for hot paths.
 pub fn detect() -> HardwareProfile {
     let out = std::process::Command::new("vulkaninfo").arg("--summary").output().ok();
@@ -153,5 +185,22 @@ mod tests {
     fn memory_is_plausible() {
         let bytes = super::memory().unwrap();
         assert!((1 << 26..1 << 50).contains(&bytes), "{bytes}");
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn freed_memory_goes_back() {
+        let held = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap();
+            line.trim().strip_suffix("kB").unwrap().trim().parse::<usize>().unwrap() / 1024
+        };
+        // 200 MB in pieces of 100 kB, of which every hundredth stays, so that the others cannot simply be cut off.
+        let mut all: Vec<_> = (0..2000).map(|_| Some(vec![1u8; 100_000])).collect();
+        all.iter_mut().enumerate().filter(|(i, _)| i % 100 != 99).for_each(|(_, v)| *v = None);
+        let before = held();
+        super::give_back_memory();
+        assert!(before > 150 && held() < before - 100, "{before} MB before, {} MB after", held());
+        assert_eq!(all.iter().flatten().count(), 20);
     }
 }

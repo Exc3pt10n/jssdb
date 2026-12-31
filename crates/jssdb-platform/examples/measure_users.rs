@@ -5,7 +5,8 @@
 //!     cargo build --release --bin jssdb
 //!     cargo run --release -p jssdb-platform --example measure_users -- target/release/jssdb 10,50,200 [seconds] [customers] [different] [tls]
 //!
-//! With `different` hardly anybody asks for what somebody else has asked for. With `tls`
+//! While somebody loads, a new delivery comes every 30 seconds, so that a long run shows whether
+//! memory goes on growing. With `different` hardly anybody asks for what somebody else has asked for. With `tls`
 //! connections are encrypted, as they must be for other computers. There are 600 rows for each
 //! customer. The people run on the same machine and take a little of its time.
 
@@ -31,6 +32,8 @@ const RUSH: Duration = Duration::from_secs(10);
 const PAUSE: f64 = 8.0;
 /// How often a page asks for changes, as `LOOK` in app.js.
 const LOOK: Duration = Duration::from_secs(3);
+/// How often a new delivery is loaded, and how often a long run says how much memory is used.
+const DELIVERY: Duration = Duration::from_secs(30);
 
 fn main() -> Result<(), Fail> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -145,12 +148,7 @@ fn measure(binary: &str, root: &Path, people: &[usize], seconds: u64, different:
     let at = first.split("://").nth(1).and_then(|a| a.split_whitespace().next()).ok_or("no address")?.to_string();
     for (round, n) in people.iter().enumerate() {
         for loads in [false, true] {
-            if loads {
-                // A new delivery of 5 % that changes values that are there.
-                let first = round * 2 + 1;
-                file(root, &format!("daten/verkauf_{first}.csv"), &sales(0..250, &months(), first + 1))?;
-            }
-            phase((&at, &client), &password, *n, seconds, (loads, different), platform.0.id())?;
+            phase((&at, &client), &password, *n, seconds, (loads.then_some((root, round * 1000)), different), platform.0.id())?;
         }
     }
     Ok(())
@@ -341,7 +339,7 @@ fn used(pid: u32) -> (f64, f64, f64) {
     (of("VmRSS:"), of("VmHWM:"), ticks / 100.0)
 }
 
-fn phase((at, tls): (&str, &Option<ClientConfig>), password: &str, people: usize, seconds: u64, (loads, different): (bool, bool), pid: u32) -> Result<(), Fail> {
+fn phase((at, tls): (&str, &Option<ClientConfig>), password: &str, people: usize, seconds: u64, (loads, different): (Option<(&Path, usize)>, bool), pid: u32) -> Result<(), Fail> {
     let own = || tls.as_ref().map(|c| {
         let mut c = c.clone();
         c.resumption = rustls::client::Resumption::in_memory_sessions(8);
@@ -378,26 +376,40 @@ fn phase((at, tls): (&str, &Option<ClientConfig>), password: &str, people: usize
     let before = total(&admin)?;
     let cpu = used(pid).2;
     let end = from + Duration::from_secs(seconds);
-    let mut run = None;
+    let (mut runs, mut memory) = (Vec::new(), Vec::new());
     let saved: i64 = std::thread::scope(|s| {
         let all: Vec<_> = cookies.into_iter().enumerate().map(|(i, (cookie, tls, _))| {
             let log = &log;
             s.spawn(move || {
                 let b = Browser { at, tls, from, cookie, log };
-                let mut dice = Dice((i as u64 + 1) * 0x9E37_79B9_7F4A_7C15);
+                // Others than in the phase before, or its kept answers would do.
+                let mut dice = Dice((((people * 2 + usize::from(loads.is_some())) * 1000 + i + 1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 if i % EACH == 0 { plans(&b, &mut dice, end) } else { reads(&b, &mut dice, end, different); 0 }
             })
         }).collect();
-        if loads {
-            std::thread::sleep(RUSH + Duration::from_secs(3));
-            let began = Instant::now();
-            let (status, ..) = admin.send("POST", "/api/ausfuehren", &[]).unwrap_or_default();
-            run = Some((status, began.elapsed().as_secs_f64()));
+        let mut next = from + Duration::from_secs(3);
+        while next < end {
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            memory.push(format!("{:.0}", used(pid).0));
+            if let Some((root, first)) = loads {
+                // 5 % that change values that are there, in place of the delivery before.
+                file(root, "daten/verkauf_neu.csv", &sales(0..250, &months(), first + runs.len() + 2)).unwrap();
+                let began = Instant::now();
+                let (status, _, body) = admin.send("POST", "/api/ausfuehren", &[]).unwrap_or_default();
+                if status != 200 {
+                    *log.errors.lock().unwrap().entry(format!("run: {status} {}", String::from_utf8_lossy(&body))).or_default() += 1;
+                }
+                runs.push(began.elapsed().as_secs_f64());
+            }
+            next = (next + DELIVERY).max(Instant::now());
         }
         all.into_iter().map(|t| t.join().unwrap()).sum()
     });
     let (now, most, after) = used(pid);
-    println!("\n{people} people, for {seconds} s{}: processor {:.0} %, memory {now:.0} MB, at most {most:.0} MB so far", run.map_or(String::new(), |(s, t)| format!(", a run took {t:.1} s ({s})")), (after - cpu) / (RUSH.as_secs() + seconds) as f64 * 100.0);
+    println!("\n{people} people, for {seconds} s{}: processor {:.0} %, memory {now:.0} MB, at most {most:.0} MB so far", if runs.is_empty() { String::new() } else { format!(", {} runs of {:.1} s on average", runs.len(), runs.iter().sum::<f64>() / runs.len() as f64) }, (after - cpu) / (RUSH.as_secs() + seconds) as f64 * 100.0);
+    if memory.len() > 2 {
+        println!("MB every {} s: {}", DELIVERY.as_secs(), memory.join(" "));
+    }
     println!("{:<32}{:>7}{:>9}{:>9}{:>9}  (ms)", "", "number", "median", "95 %", "longest");
     for (what, times) in log.times.lock().unwrap().iter_mut() {
         times.sort_by(f64::total_cmp);

@@ -915,7 +915,9 @@ pub fn similar<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) ->
 
 /// The end of a sentence that names something unknown: `", meinst du 'x'?"` or `"."`.
 pub fn hint<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> String {
-    similar(name, candidates).map_or(".".into(), |s| format!(", meinst du '{s}'?"))
+    let all: Vec<&str> = candidates.into_iter().collect();
+    let other = || all.iter().copied().find(|c| crate::meaning::same_sense(name, c));
+    similar(name, all.iter().copied()).or_else(other).map_or(".".into(), |s| format!(", meinst du '{s}'?"))
 }
 
 /// One YAML file being read. Collects problems instead of stopping at the first.
@@ -981,6 +983,10 @@ impl Reader<'_> {
         let node = self.get(key)?;
         match node.value {
             Value::Text(t) if !t.is_empty() => Some((t, node.line)),
+            Value::Text(_) => {
+                self.problem(node.line, format!("'{key}' ist leer. Schreib etwas hinein oder lass die Angabe weg"));
+                None
+            }
             _ => {
                 self.problem(node.line, format!("'{key}' muss ein Text sein"));
                 None

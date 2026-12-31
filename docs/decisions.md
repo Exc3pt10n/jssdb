@@ -44,6 +44,12 @@ memory: while the queries ran, the process typically held 2.4 instead of 1.3 GiB
 server gives back has not been measured. It is C code under the MIT license, like the crate around it. The feature
 `system-allocator` of `jssdb-cli` leaves it out, for comparing.
 
+**The platform tells the allocator of Linux to give memory back.** It keeps what is freed, a part for each thread. A platform
+with 3 million rows that loaded every 30 seconds while 200 people worked needed about 100 MB, but held more each time, until the
+system ended it at a limit of 1 GB after three minutes. Now pieces from 1 MiB on go back at once, and the rest after each run
+(`jssdb-hardware`). No slowdown could be measured. With mimalloc memory did not grow either, but 500 people at once took up to 900 MB,
+because every connection has a thread of its own. `jssdb serve` does not do this yet.
+
 **Dates are integers with a note.** The schema says what the integers stand for, and plans do not
 know. New types in plans would have meant changes in every backend for the same machine code. The price is that a
 plan written by hand sees integers, and that extracting a minute costs several integer operations.

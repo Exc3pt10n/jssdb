@@ -120,7 +120,7 @@ felder:
 
 **Mehrere Dateien einer Art:** `datei: daten/absatz_*.csv` lädt jede passende Datei als eigene Lieferung, in der Reihenfolge der Namen. `jahr: {typ: ganzzahl, aus_dateiname: ja}` in `felder` nimmt den Text, für den `*` steht.
 
-**Enthält eine Datei jedes Mal alles**, etwa ein Tabellenabzug, gehört `lieferung: vollstaendig` dazu. Sonst bleiben gelöschte Zeilen stehen.
+**Enthält eine Datei jedes Mal alles**, etwa ein Tabellenabzug, gehört `lieferung: vollstaendig` dazu. Sonst bleiben gelöschte Zeilen stehen und Summen zählen doppelt.
 
 **Monate nebeneinander** werden beim Lesen zu Zeilen, also kein `UNION ALL`. Beide Felder stehen auch in `felder`:
 

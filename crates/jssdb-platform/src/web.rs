@@ -166,6 +166,7 @@ pub const FOR_OTHERS: &str = "für andere Rechner braucht es ein Zertifikat (--z
 /// Answer until the program ends. Other computers can be let in only with encryption, because
 /// passwords cross the network, and with users, because otherwise everybody may read and plan.
 pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Options) -> std::io::Result<()> {
+    jssdb_hardware::return_large_memory();
     let addr = listener.local_addr()?;
     let Options { tls, backups } = options;
     let start = now();
@@ -544,11 +545,14 @@ impl Web {
                     if !nothing {
                         app.renew();
                     }
-                    return Ok(());
+                    return Ok(nothing);
                 }
             }
         })();
-        done.inspect_err(|e: &String| run.failed(e, &mut self.app().store))
+        if !matches!(done, Ok(true)) {
+            jssdb_hardware::give_back_memory();
+        }
+        done.map(drop).inspect_err(|e: &String| run.failed(e, &mut self.app().store))
     }
 
     /// The caller holds `running`.
@@ -574,6 +578,7 @@ impl Web {
                 }
             }
         })();
+        jssdb_hardware::give_back_memory();
         done.inspect_err(|e: &String| run.failed(e, &mut self.app().store))
     }
 

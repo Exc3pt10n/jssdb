@@ -26,6 +26,7 @@ use crate::suggest::{check_new, sap_part, Sample, Suggestion, name_of, series, s
 use crate::web::{FOR_OTHERS, Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
@@ -373,7 +374,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             say(out, &format!(
                 "In Ordnung: {} Merkmale, {} Rohdaten, {} Tabellen, {} Sichten, {} Berichte, {} Übersichten, {} Planungen",
                 p.traits.len(), raw, p.tables.len() - raw, p.views.len(), p.reports.len(), p.overviews.len(), p.plannings.len()))?;
-            hints(&p).iter().try_for_each(|h| say(out, h))
+            hints(&p).iter().try_for_each(|h| say(out, h))?;
+            crate::unused::not_shown(&p).map_or(Ok(()), |s| say(out, &s))
         }
         // Both also help to correct a model with mistakes.
         ["katalog", project] => {
@@ -947,7 +949,23 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
     let mut s = suggest_table(&crate::area::within(&p, area), &name, Sample { source, table: described, rows, complete }).map_err(|e| format!("{table}: {e}"))?;
     crate::area::put(&p, &mut s, area);
     write_suggestion(project, &s, None)?;
+    s.questions.extend(known_before(project, &p)?);
     tell(project, &s, out)
+}
+
+/// Asks whether names that a proposal has brought are others for something that was there.
+fn known_before(project: &Path, before: &Project) -> Result<Vec<String>, String> {
+    let names = |p: &Project| -> BTreeMap<String, String> {
+        let figures = p.tables.values().filter(|t| t.kind != crate::model::Kind::Raw).flat_map(|t| &t.fields).map(|f| (f.name.clone(), f.label.clone()));
+        let traits = p.traits.iter().filter(|(_, t)| t.derived.is_none()).map(|(n, t)| (n.clone(), t.label.clone()));
+        figures.chain(traits).collect()
+    };
+    let old = names(before);
+    if old.is_empty() {
+        return Ok(Vec::new());
+    }
+    let new: Vec<_> = names(&project_read(project)?).into_iter().filter(|(n, _)| !old.contains_key(n)).collect();
+    Ok(crate::need::known_before(before, &new).into_iter().take(5).collect())
 }
 
 /// A file, and those beside it that only say something together with it, such as the names of what it connects.
@@ -969,6 +987,7 @@ fn propose(project: &Path, csv: &Path, (name, sheet, area): (Option<String>, Opt
         let names: Vec<_> = files.iter().map(|(_, f)| f.file_name().unwrap_or_default().to_string_lossy()).collect();
         say(out, &format!("Diese Dateien gehören zusammen und bekommen gemeinsam ein Modell: {}\n", names.join(", ")))?;
     }
+    let before = project_read(project)?;
     let mut all = Suggestion::default();
     for (_, f) in &files {
         let (name, sheet) = if f == csv { (name.clone(), sheet.clone()) } else { (None, None) };
@@ -981,6 +1000,7 @@ fn propose(project: &Path, csv: &Path, (name, sheet, area): (Option<String>, Opt
             }
         }
     }
+    all.questions.extend(known_before(project, &before)?);
     tell(project, &all, out)?;
     let left = unknown_beside(project, csv)?;
     // More of them are rather a folder for everything.
@@ -1150,6 +1170,10 @@ fn tell(project: &Path, s: &Suggestion, out: &mut dyn Write) -> Done {
     say(out, "\nBitte klären, bevor Daten geladen werden:")?;
     for (i, q) in s.questions.iter().enumerate() {
         say(out, &format!("  {}. {q}", i + 1))?;
+    }
+    let extra: Vec<_> = s.files.iter().filter(|f| ["berichte/", "planungen/"].iter().any(|d| f.0.starts_with(d))).map(|f| f.0.as_str()).collect();
+    if !extra.is_empty() {
+        say(out, &format!("\nNur ein Vorschlag, falls niemand danach gefragt hat: {}. Was nicht gebraucht wird, kann gelöscht werden", extra.join(", ")))?;
     }
     say(out, &format!("\nWeiter mit: jssdb app vorschau {}", project.display()))
 }

@@ -243,6 +243,28 @@ A query on a column that stays in the file finds the zones there and reads only 
 
 [Measurements](performance-results.md#compressed-table-files).
 
+### Codes for text with many different values
+
+A dictionary in the file pays only for few different values, see above: more would have to be numbered again with every new one, and be read completely for
+every query. For a query that groups by such a column, codes are much faster nevertheless. So they are made in memory, next to the plain text (`Column::code_text`, `coded.rs`):
+
+- **Only after queries grouped by the column for as long as making the codes takes**, by an estimate from rows and bytes. So at worst, the time doubles once.
+  The query that finds this makes the codes, with all its threads, and stops doing so when it is cancelled. Columns below 100,000 rows never get any.
+- **Never at the expense of a query with a time limit.** It makes codes only if twice the estimated time fits into half of what is left after setting aside twice the time of the
+  longest query so far, and gives up at that half and runs without them.
+- **The memory on the way counts**: the arrays are added up before they are allocated, and with more than the query may hold, it gives up and runs without codes. That sum is an upper bound,
+  up to 1.7 times of what was really allocated. After each time that it was given up, queries have to spend twice as much time before the next try.
+- **Only if there are at least two rows for each different text.** If there are fewer, that is noted until the column changes.
+- **Only if there is room**: at most a quarter of what queries may load, and nothing else has to go for it. The codes count as memory of the column and are given
+  back with it.
+- **Every change of the column drops them.** The time starts at zero then, so a table that changes often does not get any, unless queries group by it for long between two changes.
+- **Files, log and checkpoints do not know them.** After a start they are made anew when they are needed.
+
+A query with codes at hand runs on a copy of the database in which the column is a dictionary column (`Database::with_codes`), so the backend needs nothing new for it. But only for columns
+that it groups by and otherwise at most compares with constants or NULL, counts, or sorts groups by. `LIKE`, sorting single rows, joins, `MIN` and `MAX` read the plain text,
+since looking up the text of each row in a large dictionary takes several times as long as going through the plain text (`jssdb-execution/src/coded.rs`).
+Queries that read columns in pieces, `CREATE TABLE ... AS` for large results, the JIT and the GPU do not use them.
+
 ### Loading on demand
 
 A column of a stored table is either in memory or only known by its place in the file. `Database::load_for` loads those that a plan

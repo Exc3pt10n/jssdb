@@ -127,7 +127,7 @@ impl Values {
     /// A column with the same values in another representation.
     pub(crate) fn with(&self, data: ColumnData) -> Column {
         let (validity, stats, zones) = (self.validity.clone(), self.stats.clone(), self.zones.clone());
-        Column::own(Values { data, validity, len: self.len, stats, zones })
+        Column::own(Values { data, validity, len: self.len, stats, zones, coded: Default::default() })
     }
 }
 

@@ -7,6 +7,7 @@
 //!
 //! If there is no room for all columns of a query, `Database::load_within` names those to read with `Column::piece`.
 
+use crate::coded::Cell;
 use crate::piece::collect;
 use crate::{Bits, Column, ColumnData, ColumnStats, Database, Dictionary, Table, ZONE_ROWS, Zones, fresh_identity, parallel};
 use jssdb_jqir::Node;
@@ -65,6 +66,7 @@ pub struct Values {
     pub(crate) len: usize,
     pub(crate) stats: ColumnStats,
     pub(crate) zones: Zones,
+    pub(crate) coded: Cell,
 }
 
 #[derive(Clone)]
@@ -459,7 +461,9 @@ impl Column {
             self.held = Held::Own(s.values().expect("loaded").clone());
         }
         let Held::Own(values) = &mut self.held else { unreachable!("just made") };
-        Arc::make_mut(values).append(more);
+        let values = Arc::make_mut(values);
+        values.append(more);
+        values.coded = Cell::default();
         self.len = values.len;
         // Copies cached under the old identity no longer match.
         self.identity = fresh_identity();
@@ -605,7 +609,7 @@ impl Database {
     /// Loaded columns that could be loaded again: table, position, last use and size.
     fn releasable(&self) -> impl Iterator<Item = (&str, usize, u64, usize)> {
         let of = |c: &Column| match &c.held {
-            Held::Stored(s) if s.loaded.get().is_some() => Some((s.used.load(Ordering::Relaxed), c.values_bytes())),
+            Held::Stored(s) if s.loaded.get().is_some() => Some((s.used.load(Ordering::Relaxed), c.values_bytes() + c.coded.heap_bytes())),
             _ => None,
         };
         let columns = self.tables().flat_map(|(n, t)| t.columns.iter().enumerate().map(move |(i, c)| (n, i, c)));
