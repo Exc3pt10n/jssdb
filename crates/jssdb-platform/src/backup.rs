@@ -56,8 +56,9 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
     if let Some(text) = mark {
         fs::write(new.join(MARK), text).map_err(|e| failed(new, &e))?;
     }
-    let access = Path::new("zugang").join(crate::connect::FILE);
-    let left_out = [Path::new(DATABASE), Path::new(".git"), Path::new(MARK), &access].map(|p| outer.join(p));
+    let access = Path::new("zugang");
+    let secrets = [crate::connect::FILE, crate::company::SECRET].map(|f| access.join(f));
+    let left_out = [Path::new(DATABASE), Path::new(".git"), Path::new(MARK), &secrets[0], &secrets[1]].map(|p| outer.join(p));
     copy_files(outer, new, &left_out)?;
     let dir = new.join(DATABASE);
     let store = |e: jssdb_persist::Error| failed(&dir, &e);
@@ -78,7 +79,7 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
 }
 
 /// Everything but some paths: the database, which is copied otherwise, what belongs to Git, and
-/// the passwords of sources, which would lie in the backup for everybody to read.
+/// the passwords of sources and of the directory, which would lie in the backup for everybody to read.
 fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String> {
     for entry in fs::read_dir(from).map_err(|e| failed(from, &e))? {
         let entry = entry.map_err(|e| failed(from, &e))?;

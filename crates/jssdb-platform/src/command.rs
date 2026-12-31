@@ -16,6 +16,7 @@ use crate::source::fits;
 use crate::steps::{Progress, fresh, show_millis, steps};
 use crate::protocol::{self, model_files};
 use crate::odbc::{advice, parts};
+use crate::company::{self, Company};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
 use crate::suggest::{sap_part, Sample, Suggestion, name_of, series, suggest, suggest_table};
 use crate::web::{Options, serve};
@@ -66,6 +67,11 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app nutzer     PROJEKT NAME [--rollen A,B] [--neues-passwort | --loeschen]
                                                   anlegen oder ändern. Sobald es Nutzer gibt, verlangt
                                                   die Seite eine Anmeldung. Die Rolle 'alles' gibt es immer
+  jssdb app anmeldung  PROJEKT [NAME]             zeigen, ob die Anmeldung mit dem Firmenkonto geht, die in
+                                                  zugang/anmeldung.yaml steht, und wer sich so angemeldet
+                                                  hat; mit NAME, welche Rollen jemand bekommt
+           [--geheimnis | NAME --loeschen]        nach dem Passwort des lesenden Kontos fragen; den Namen
+                                                  für jemand anderen freigeben
   jssdb app protokoll  PROJEKT                    zeigen, wer wann Rechte, Modell und Daten geändert hat
   jssdb app ausliefern PROJEKT https://SERVER:PORT --nutzer NAME [--ca DATEI] [--ja STAND]
                                                   zeigen, was dieser Stand aus Git auf dem Server ändern
@@ -101,7 +107,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
     let (mut sheet, mut source) = (None, None);
     let mut port = None;
-    let (mut anew, mut renew, mut delete, mut open_line) = (false, false, false, false);
+    let (mut anew, mut renew, mut delete, mut open_line, mut secret) = (false, false, false, false, false);
     let (mut on_day, mut table): (Option<String>, Option<String>) = (None, None);
     let (mut into, mut login, mut authority, mut agreed) = (None, None, None, None);
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
@@ -125,6 +131,10 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             "--schluessel" => &mut key,
             "--neues-passwort" => {
                 renew = true;
+                continue;
+            }
+            "--geheimnis" => {
+                secret = true;
                 continue;
             }
             "--unverschluesselt" => {
@@ -174,8 +184,11 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if renew && !matches!(positional[..], ["nutzer", _, _]) {
         return Err("--neues-passwort gehört nur zu 'nutzer PROJEKT NAME'".into());
     }
-    if delete && !matches!(positional[..], ["nutzer" | "quelle", _, _]) {
-        return Err("--loeschen gehört nur zu 'nutzer PROJEKT NAME' und 'quelle PROJEKT NAME'".into());
+    if delete && !matches!(positional[..], ["nutzer" | "quelle" | "anmeldung", _, _]) {
+        return Err("--loeschen gehört nur zu 'nutzer PROJEKT NAME', 'quelle PROJEKT NAME' und 'anmeldung PROJEKT NAME'".into());
+    }
+    if secret && !matches!(positional[..], ["anmeldung", _]) {
+        return Err("--geheimnis gehört nur zu 'anmeldung PROJEKT'".into());
     }
     if (login.is_some() || agreed.is_some()) && positional.first() != Some(&"ausliefern") {
         return Err("--nutzer und --ja gehören nur zu 'ausliefern'".into());
@@ -309,6 +322,17 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             Ok(())
         }
         ["nutzer", project, name] => change_user(project, name, roles, renew, delete, out),
+        ["anmeldung", project] => company_login(project, secret, out),
+        ["anmeldung", project, name] => {
+            let (c, _) = company(project)?;
+            if delete {
+                c.forget(&user(), name)?;
+                return say(out, &format!("Der Name '{name}' ist frei. Er gehört der nächsten Person, die sich damit anmeldet, auch mit allem, was unter ihm geplant wurde"));
+            }
+            let found = c.directory.describe(&c, name).map_err(why)?;
+            let list = |all: &[String]| if all.is_empty() { "keine".to_string() } else { all.join(", ") };
+            say(out, &format!("Name hier: {}\nGruppen aus zugang/{}: {}\nRollen: {}", found.name, company::FILE, list(&found.groups), list(&c.roles(&found.groups))))
+        }
         ["ausliefern", project, url] => {
             checked(project)?;
             let root = Path::new(project);
@@ -480,6 +504,46 @@ fn role_names(list: &str) -> Vec<String> {
     list.split(',').map(|r| r.trim().to_string()).collect()
 }
 
+fn company(project: &str) -> Result<(Company, Project), String> {
+    let p = read(&existing(Path::new(project))?)?;
+    let c = Company::read(Path::new(project))?.ok_or(format!(
+        "die Anmeldung mit dem Firmenkonto ist nicht eingerichtet. Lege {} an, siehe docs/platform.md", Path::new(project).join("zugang").join(company::FILE).display()))?;
+    Ok((c, p))
+}
+
+fn why(e: company::Failed) -> String {
+    let (company::Failed::Refused(m) | company::Failed::Unknown(m)) = e;
+    m
+}
+
+/// Whether signing in with the account of the company works, and who has done so.
+fn company_login(project: &str, new: bool, out: &mut dyn Write) -> Done {
+    let (c, p) = company(project)?;
+    let secret = if new { ask_password("dem lesenden Konto")? } else { c.secret()? };
+    let missing = c.directory.check(&c, &secret).map_err(why)?;
+    if new {
+        c.keep_secret(&user(), &secret)?;
+    }
+    say(out, "Das Firmenverzeichnis antwortet, und das lesende Konto stimmt.")?;
+    for (group, roles) in &c.groups {
+        say(out, &format!("  {group}: {}", roles.join(", ")))?;
+        if missing.contains(group) {
+            say(out, "    Achtung: Diese Gruppe gibt es im Verzeichnis nicht")?;
+        }
+        if let Err(e) = p.known_roles(roles) {
+            say(out, &format!("    Achtung: {e}"))?;
+        }
+    }
+    let people = c.people()?;
+    if !people.is_empty() {
+        say(out, "Angemeldet haben sich bisher, mit den Rollen vom letzten Mal:")?;
+    }
+    for (name, k) in people {
+        say(out, &format!("  {name}: {}", if k.roles.is_empty() { "keine".into() } else { k.roles.join(", ") }))?;
+    }
+    company::prepare(Path::new(project), &user())
+}
+
 fn change_user(project: &str, name: &str, roles: Option<String>, renew: bool, delete: bool, out: &mut dyn Write) -> Done {
     let p = read(&existing(Path::new(project))?)?;
     let name = user_name(name).ok_or("ein Name besteht aus Buchstaben, Ziffern und . - _ @".to_string())?;
@@ -488,9 +552,19 @@ fn change_user(project: &str, name: &str, roles: Option<String>, renew: bool, de
     }
     let roles = roles.map(|r| role_names(&r));
     p.known_roles(roles.as_deref().unwrap_or_default())?;
+    if company::is_taken(Path::new(project), &name)? {
+        return Err(format!("unter dem Namen '{name}' meldet sich schon jemand mit dem Firmenkonto an"));
+    }
+    let signs_in = Path::new(project).join("zugang").join(company::FILE).exists();
     let password = new_password()?;
     let new = hash(&password)?;
     let (message, told) = Users::of(Path::new(project)).change(&user(), |users| {
+        let mut without = users.clone();
+        without.remove(&name);
+        let stays = !delete && roles.as_ref().is_none_or(|r| r.iter().any(|r| r == EVERYTHING));
+        if signs_in && !stays && company::has_administrator(users) && !company::has_administrator(&without) {
+            return Err(format!("'{name}' ist der letzte lokale Nutzer mit der Rolle '{EVERYTHING}'. Ohne ihn kommt niemand mehr hinein, wenn das Firmenverzeichnis nicht antwortet"));
+        }
         if delete {
             users.remove(&name).ok_or(format!("den Nutzer '{name}' gibt es nicht"))?;
             return Ok((format!("'{name}' ist gelöscht"), false));

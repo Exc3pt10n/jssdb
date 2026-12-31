@@ -67,6 +67,7 @@ A later version goes the same way while people work. Entries that arrive meanwhi
 ## Users and certificate
 
 - **Users** can be changed at any time: `su -s /bin/sh jssdb -c 'jssdb app nutzer /var/lib/jssdb/verkauf anna --rollen vertrieb'`. All commands for the project run under the account `jssdb`. As `root` they refuse a folder that belongs to another account, because links placed there could lead them to files of the system.
+- **Accounts of the company** can sign in too, see [Active Directory](platform.md#signing-in-with-the-account-of-the-company). `anmeldung.yaml` must be readable for `jssdb`.
 - **A renewed certificate** replaces the two files, and both must be readable for `jssdb`: `chown jssdb /etc/jssdb/*.pem`. No restart is needed. The log says whether the new one is in use.
 
 ## Updating the program
@@ -92,7 +93,7 @@ su -s /bin/sh jssdb -c 'jssdb app wiederherstellen /var/backups/jssdb/verkauf-20
 systemctl enable --now jssdb@verkauf
 ```
 
-Users, passwords, entries and tables are as they were at the time of the backup. Two things are not in it: the certificate, and the [passwords of databases](platform.md#databases-as-sources) that are sources. Point the name of the server to the new machine, and make sure that the old one does not run any more.
+Users, passwords, entries and tables are as they were at the time of the backup. Not in it are the certificate, the [passwords of databases](platform.md#databases-as-sources) that are sources, and the one for the directory of the company. Point the name of the server to the new machine, and make sure that the old one does not run any more.
 
 ## When a table is damaged
 

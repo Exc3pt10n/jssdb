@@ -122,6 +122,7 @@ async function start() {
 /** Everything around the page. */
 function showApp() {
   $("konto").hidden = !app.nutzer;
+  $("passwort").hidden = app.firma;
   $("nutzer").textContent = app.nutzer ?? "";
   $("laden").hidden = !app.laden;
   $("zum_protokoll").hidden = !app.protokoll;

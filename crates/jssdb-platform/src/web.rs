@@ -17,7 +17,8 @@ use crate::steps::Progress;
 use crate::protocol::{self, KINDS, Line};
 use crate::tls::Tls;
 use crate::workbook;
-use crate::users::{Sessions, User, Users};
+use crate::company::{self, Company};
+use crate::users::{Sessions, Users, user_name};
 use jssdb_persist::Store;
 use rustls::{ServerConnection, StreamOwned};
 use std::io::{Read, Write};
@@ -101,6 +102,8 @@ impl App {
 struct Web {
     app: Mutex<App>,
     addr: SocketAddr,
+    /// The folder of the project.
+    root: PathBuf,
     /// When the program started.
     start: i64,
     /// The user of the operating system, for runs of the schedule and while nobody signs in.
@@ -130,19 +133,18 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     store.verify_in_background(|e| eprintln!("Die Datenbank ist beschädigt: {e}. Siehe 'jssdb check'"));
     let app = Mutex::new(App { print: print(&project, start), project, store, actuals: HashMap::new(), undo: HashMap::new() });
     let invalid = |e: String| std::io::Error::other(e);
-    {
-        let root = app.lock().unwrap_or_else(PoisonError::into_inner).project.root.clone();
-        protocol::model(&root, &protocol::model_files(&root), &user(), "Start").map_err(invalid)?;
-    }
-    let users = Users::of(&app.lock().unwrap_or_else(PoisonError::into_inner).project.root);
+    let root = app.lock().unwrap_or_else(PoisonError::into_inner).project.root.clone();
+    protocol::model(&root, &protocol::model_files(&root), &user(), "Start").map_err(invalid)?;
+    let users = Users::of(&root);
     let closed = users.read().map_err(invalid)?.is_some();
+    company::prepare(&root, &user()).map_err(invalid)?;
     if !addr.ip().is_loopback() && (tls.is_none() || !closed) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
             "für andere Rechner braucht es ein Zertifikat (--zertifikat und --schluessel) und Nutzer (jssdb app nutzer)"));
     }
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
-    let web = Arc::new(Web { app, addr, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()), cache });
+    let web = Arc::new(Web { app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()), cache });
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
     let keeper = web.clone();
@@ -196,6 +198,8 @@ struct Person {
     roles: Vec<String>,
     /// Empty while nobody signs in.
     token: String,
+    /// Signed in with the account of the company.
+    company: bool,
 }
 
 impl Web {
@@ -216,11 +220,18 @@ impl Web {
         format!("jssdb_{}", self.addr.port())
     }
 
+    /// How the company signs in now. A change of the file is written down before it counts.
+    fn company(&self) -> Result<Option<Company>, String> {
+        let company = Company::read(&self.root)?;
+        protocol::settings(&self.root, company::FILE, &self.user)?;
+        Ok(company)
+    }
+
     fn person(&self, r: &Request) -> Result<Person, Failure> {
         let users = self.users.read().map_err(|e| ("500 Internal Server Error", e))?;
         let users = match users {
             None if !self.closed.load(Ordering::Relaxed) => {
-                return Ok(Person { name: self.user.clone(), roles: vec![EVERYTHING.into()], token: String::new() });
+                return Ok(Person { name: self.user.clone(), roles: vec![EVERYTHING.into()], token: String::new(), company: false });
             }
             users => {
                 self.closed.store(true, Ordering::Relaxed);
@@ -228,9 +239,9 @@ impl Web {
             }
         };
         let token = r.cookie(&self.cookie()).unwrap_or("");
-        let (name, User { roles, .. }) =
-            self.sessions.who(&users, token).ok_or(("401 Unauthorized", "bitte melde dich an".to_string()))?;
-        Ok(Person { name, roles, token: token.into() })
+        let who = self.sessions.who(&users, || self.company(), token).map_err(|e| ("500 Internal Server Error", e))?;
+        let (name, roles) = who.ok_or(("401 Unauthorized", "bitte melde dich an".to_string()))?;
+        Ok(Person { name, roles, token: token.into(), company: self.sessions.is_company(token) })
     }
 
     fn mask(&self, name: &str, version: &str, person: &Person) -> Result<String, Failure> {
@@ -525,7 +536,19 @@ impl Web {
             ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
             ("POST", "/api/anmelden") => {
                 let users = self.users.read().map_err(wrong)?.unwrap_or_default();
-                let token = self.sessions.enter(&users, value("name")?, value("passwort")?).map_err(wrong)?;
+                let (name, password) = (value("name")?, value("passwort")?);
+                let local = user_name(name).is_some_and(|n| users.contains_key(&n));
+                // Without users nobody signs in, and a mistake in that file must not keep local ones out.
+                let company = if local || users.is_empty() { None } else {
+                    self.company().map_err(|e| {
+                        eprintln!("Firmenanmeldung: {e}");
+                        wrong("die Firmenanmeldung ist falsch eingerichtet. Wende dich an den Administrator".into())
+                    })?
+                };
+                let token = match company {
+                    Some(c) => self.sessions.enter_company(&c, name, password),
+                    None => self.sessions.enter(&users, name, password),
+                }.map_err(wrong)?;
                 cookie = Some((self.cookie(), token));
                 ("application/json", "{}".into())
             }
@@ -844,6 +867,9 @@ impl Web {
                 if person.token.is_empty() {
                     return Err(wrong("es gibt keine Nutzer".into()));
                 }
+                if person.company {
+                    return Err(wrong("dein Passwort gehört der Firma und lässt sich nur dort ändern".into()));
+                }
                 self.sessions.change_password(&self.users, &person.token, &person.name, value("alt")?, value("neu")?).map_err(wrong)?;
                 (JSON, "{}".into())
             }
@@ -1011,9 +1037,10 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
+        "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"firma\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
         text(&name),
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
+        person.company,
         matches!(rights, Rights::Everything),
         rights.load(),
         if rights.load() { backup } else { "null" },

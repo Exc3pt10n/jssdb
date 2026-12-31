@@ -73,6 +73,28 @@ pub fn model(root: &Path, new: &Files, user: &str, reason: &str) -> Result<(), S
     })
 }
 
+/// Write down how a file in `zugang` that people edit differs from when it was last looked at.
+pub fn settings(root: &Path, name: &str, user: &str) -> Result<(), String> {
+    let dir = root.join("zugang");
+    let seen = Path::new(name).with_extension("stand").to_string_lossy().into_owned();
+    let read = |n: &str| std::fs::read_to_string(dir.join(n)).ok();
+    if read(name) == read(&seen) {
+        return Ok(());
+    }
+    guarded(&dir, || {
+        let (old, new) = (read(&seen), read(name));
+        if old == new {
+            return Ok(());
+        }
+        let part = |t: &Option<String>| t.iter().map(|t| (name.to_string(), t.clone())).collect::<Files>();
+        note(&dir, user, "rechte", &format!("Firmenanmeldung geändert\n{}", compared(&part(&old), &part(&new))))?;
+        match new {
+            Some(text) => write_private(&dir, &seen, &text),
+            None => std::fs::remove_file(dir.join(&seen)).map_err(|e| format!("{seen}: {e}")),
+        }
+    })
+}
+
 /// The files that differ, and in them the lines.
 fn compared(old: &Files, new: &Files) -> String {
     let mut out = String::new();
