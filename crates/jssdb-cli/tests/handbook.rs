@@ -32,11 +32,11 @@ fn commands_in_the_handbook_do_what_it_says() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // Not below the build directory: as administrator the platform refuses folders in those of others.
     let dir = Temp(std::env::temp_dir().join(format!("jssdb-handbook-{}", std::process::id())));
-    let project = dir.0.join("JSSDB-Beispiel");
-    copy(&root.join("packaging/windows/beispiel"), &project);
+    copy(&root.join("packaging/windows/beispiel"), &dir.0.join("JSSDB-Beispiel"));
     let mut ran = 0;
     // The third part begins where the second one ends.
-    for page in ["berichte-und-planung.md", "bauen-mit-aica.md", "betreiben.md"] {
+    for (page, project) in [("berichte-und-planung.md", "JSSDB-Beispiel"), ("bauen-mit-aica.md", "JSSDB-Beispiel"), ("betreiben.md", "JSSDB-Beispiel"), ("eigenes-projekt.md", "wohnen")] {
+        let project = dir.0.join(project);
         let text = fs::read_to_string(root.join("docs/handbuch").join(page)).unwrap().replace("\r\n", "\n");
         let mut lines = text.lines();
         let mut file = None;
@@ -56,7 +56,11 @@ fn commands_in_the_handbook_do_what_it_says() {
                     fs::create_dir_all(to.parent().unwrap()).unwrap();
                     fs::write(to, block.join("\n") + "\n").unwrap();
                 }
-                "csv" => fs::write(file.take().unwrap(), block.join("\n") + "\n").unwrap(),
+                "csv" => {
+                    let to = file.take().unwrap();
+                    fs::create_dir_all(to.parent().unwrap()).unwrap();
+                    fs::write(to, block.join("\n") + "\n").unwrap();
+                }
                 "console" => {
                     for step in block.join("\n").split("$ ").skip(1) {
                         let (command, want) = step.split_once('\n').unwrap();

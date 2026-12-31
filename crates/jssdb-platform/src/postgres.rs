@@ -169,13 +169,15 @@ fn model_type(name: &str) -> Option<Type> {
 
 impl Connection for Postgres {
     fn tables(&mut self) -> Result<Vec<(String, Option<u64>)>, String> {
-        let sql = "SELECT format('%I.%I', n.nspname, c.relname), greatest(c.reltuples, 0)::bigint
+        let sql = "SELECT format('%I.%I', n.nspname, c.relname), c.reltuples::bigint
             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
               AND has_schema_privilege(n.oid, 'USAGE') AND has_any_column_privilege(c.oid, 'SELECT')
             ORDER BY 1";
         let rows = self.0.query(sql, &[]).map_err(|e| message(&e))?;
-        Ok(rows.iter().map(|r| (r.get(0), Some(r.get::<_, i64>(1).unsigned_abs()))).collect())
+        // Zero or less also means that nobody has counted yet, and views are never counted.
+        let count = |n: i64| u64::try_from(n).ok().filter(|n| *n > 0);
+        Ok(rows.iter().map(|r| (r.get(0), count(r.get(1)))).collect())
     }
 
     fn describe(&mut self, table: &str) -> Result<Described, String> {

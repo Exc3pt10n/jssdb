@@ -68,6 +68,8 @@ pub fn name_of(text: &str) -> String {
             'ü' => out.push_str("ue"),
             'ß' => out.push_str("ss"),
             'é' | 'è' | 'ê' => out.push('e'),
+            '²' => out.push('2'),
+            '³' => out.push('3'),
             c if c.is_ascii_alphanumeric() => out.push(c),
             _ if !out.is_empty() && !out.ends_with('_') => out.push('_'),
             _ => {}
@@ -84,13 +86,22 @@ pub fn name_of(text: &str) -> String {
 
 /// A heading without its unit, and the unit: `Umsatz (€)`, `Umsatz €` and `Menge [kg]`.
 fn labelled(heading: &str) -> (&str, Option<&str>) {
-    const UNITS: [&str; 10] = ["€", "eur", "$", "usd", "chf", "%", "kg", "t", "h", "stk"];
+    const UNITS: [&str; 15] = ["€", "eur", "$", "usd", "chf", "%", "kg", "t", "h", "stk", "m²", "m2", "m³", "kwh", "km"];
     let whole = heading.trim();
     let bracket = [('(', ')'), ('[', ']')].iter().find_map(|(a, b)| whole.strip_suffix(*b)?.rsplit_once(*a));
     let word = whole.rsplit_once(' ').filter(|(_, u)| UNITS.contains(&u.to_lowercase().as_str()));
     match bracket.filter(|(_, u)| u.chars().count() <= 8).or(word) {
         Some((label, unit)) if !label.trim().is_empty() && !unit.trim().is_empty() => (label.trim(), Some(unit.trim())),
         _ => (whole, None),
+    }
+}
+
+/// How a heading is shown. Names of database columns are written in small letters.
+fn shown(heading: &str) -> String {
+    let text = heading.trim();
+    match text.chars().next() {
+        Some(c) if is_name(text) => c.to_uppercase().to_string() + &text[1..].replace('_', " "),
+        _ => text.into(),
     }
 }
 
@@ -111,7 +122,7 @@ fn names_something(name: &str) -> bool {
         "konto", "kostenstelle", "kostenart", "auftrag", "beleg", "position", "pos", "filiale", "kunde", "artikel", "lieferant", "rechnung",
         "werk", "account", "order", "customer",
     ];
-    THINGS.contains(&name) || name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel"].iter().any(|e| p.ends_with(e)))
+    THINGS.contains(&name) || name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel", "jahr"].iter().any(|e| p.ends_with(e)))
 }
 
 /// Whether whole numbers rather name something, as those of materials do: all have the same length,
@@ -122,6 +133,15 @@ fn looks_like_numbers_of_things(values: &[&str], distinct: usize, first: bool) -
     // Amounts such as 1000 and 2500 come again too, but they are round.
     let round = values.iter().all(|v| v.trim().ends_with("00"));
     alike && length >= 4 && values.len() >= 3 && (first && distinct == values.len() || !round && distinct > 1 && values.len() >= 5 * distinct)
+}
+
+/// Whether a number says how a thing is, such as its size, and not what happened to it.
+fn describes(name: &str) -> bool {
+    const ENDS: [&str; 20] = [
+        "flaeche", "groesse", "zimmer", "raeume", "etage", "stockwerk", "laenge", "breite", "hoehe", "tiefe", "gewicht", "volumen", "kapazitaet",
+        "plaetze", "sitze", "leistung", "area", "size", "weight", "capacity",
+    ];
+    name.split('_').any(|p| ENDS.iter().any(|e| p.ends_with(e)))
 }
 
 /// Whether sums of a `Kennzahl` mean nothing.
@@ -480,7 +500,7 @@ fn widen(p: &Project, name: &str, file: &str, bytes: &[u8]) -> Result<Option<Sug
                 let (label, unit) = labelled(&m.heading);
                 let unit = unit.map_or(String::new(), |u| format!(", einheit: {}", quote(u)));
                 let update = if adds { ", aktualisieren: addieren" } else { "" };
-                format!("{}: {{typ: {}{update}{total}{unit}, bezeichnung: {}}}", m.name, quote(&m.ty.name()), quote(label))
+                format!("{}: {{typ: {}{update}{total}{unit}, bezeichnung: {}}}", m.name, quote(&m.ty.name()), quote(&shown(label)))
             };
             let entries: Vec<String> = measures.iter().map(entry).collect();
             text = text.and_then(|t| extend::add(&t, "kennzahlen", &entries, true));
@@ -906,13 +926,14 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     // A table that only says more about one trait holds its master data.
     // With numbers in it, only a name beside each thing says that this is no list of orders.
     let named = || gilt.is_none() && !p.traits.contains_key(&key[0].name) && attributes.iter().any(|a| needs_owner(&a.raw) && a.distinct * 2 > key[0].distinct);
-    let master = (restarts.is_none() && kind == Kind::State && key.len() == 1 + usize::from(gilt.is_some()) && (measures.is_empty() || named()) && attributes.len() > usize::from(gilt.is_some())).then(|| {
+    let described = measures.iter().all(|m| describes(&m.name)) && (measures.is_empty() || gilt.is_none() && date.is_none());
+    let master = (restarts.is_none() && kind == Kind::State && key.len() == 1 + usize::from(gilt.is_some()) && (described || named()) && attributes.len() > usize::from(gilt.is_some())).then(|| {
         // A name is rarely shared. What many have in common is a group.
         let names = attributes.iter().filter(|a| a.ty == Type::TEXT && a.distinct * 2 > key[0].distinct);
         // What has Stammdaten itself is something else that belongs to it.
         let names = names.filter(|a| p.traits.get(&a.name).is_none_or(|t| t.master.is_none()));
         let first = |raw: &dyn Fn(&str) -> bool| names.clone().find(|a| raw(&a.raw));
-        let text = first(&|n| n == "nachname").or(first(&needs_owner)).or(names.clone().max_by_key(|a| a.distinct));
+        let text = first(&|n| n == "nachname").or(first(&needs_owner)).or(names.clone().rev().max_by_key(|a| a.distinct));
         let text = text.map_or(String::new(), |t| format!("text: {}\n", t.name));
         (key[0], format!("stammdaten: {name}\n{text}"))
     });
@@ -1048,7 +1069,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         let update = if kind == Kind::State { ", aktualisieren: ueberschreiben" } else { "" };
         let (label, unit) = labelled(&m.heading);
         let unit = unit.map_or(String::new(), |u| format!(", einheit: {}", quote(u)));
-        let _ = writeln!(table, "  {}: {{typ: {}{update}{total}{unit}, bezeichnung: {}}}", m.name, quote(&m.ty.name()), quote(label));
+        let _ = writeln!(table, "  {}: {{typ: {}{update}{total}{unit}, bezeichnung: {}}}", m.name, quote(&m.ty.name()), quote(&shown(label)));
     }
     let _ = writeln!(table, "aus: {sql_file}");
     s.files.push((format!("tabellen/{name}.yaml"), table));
@@ -1107,6 +1128,10 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         tree = m.tree;
     }
     if let Some(question) = belongs {
+        if !measures.is_empty() {
+            let own: Vec<_> = measures.iter().map(|m| m.name.as_str()).collect();
+            s.questions.push(format!("Die Zahlen dieser Datei ({}) zeigt noch kein Bericht. Sollen sie in einen? Dann braucht er eine Sicht mit 'vereint: [{name}]'", own.join(", ")));
+        }
         // Every view with the Merkmal has its columns now.
         return Ok(with_alternative(s, &question));
     }
@@ -1161,7 +1186,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     // Rows of a report: a trait with some, but not too many values, rather text than numbers.
     let is_date = |t: &Column| matches!(t.ty.meaning, Meaning::Date | Meaning::Timestamp);
     let fit = |t: &&&Column| (t.distinct < 2 || t.distinct > 50, is_date(t), t.ty != Type::TEXT);
-    let row = traits.iter().min_by_key(fit).filter(|t| !is_date(t) || month.is_none());
+    let row = traits.iter().filter(|t| !is_date(t) || month.is_none()).min_by_key(fit);
     if let (Some(row), false) = (row, sums.is_empty()) {
         let shown: Vec<_> = sums.iter().take(3).map(|m| m.name.as_str()).collect();
         let column = month.is_some().then(|| "monat".to_string()).or(turned.clone().filter(|m| *m != row.name));
@@ -1179,7 +1204,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
             format!("bericht: {name}_bericht\nsicht: {view}\n{}zeilen: [{}]\n{column}kennzahlen: {}\n", if gilt.is_some() { "stichtag: waehlbar\n" } else { "" }, tree.as_ref().unwrap_or(&row.name), list(&shown)),
         ));
         let reserved = ["version", "differenz", "nutzer", "zeit"].contains(&row.name.as_str());
-        if let Some(m) = sums.iter().find(|m| gilt.is_none() && m.ty != Type::FLOAT && !folded.iter().any(|f| f.0 == m.name)).filter(|_| !reserved) {
+        if let Some(m) = sums.iter().find(|m| gilt.is_none() && m.ty != Type::FLOAT && !folded.iter().any(|f| f.0 == m.name)).filter(|_| !reserved && !described) {
             let more = month.map(|_| "monat".to_string()).or(turned.clone().filter(|m| *m != row.name)).map_or(String::new(), |m| format!(", {m}"));
             s.files.push((
                 format!("planungen/{name}_planung.yaml"),
@@ -1290,8 +1315,8 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
             Some("gueltig_ab") => "Gültig ab".into(),
             Some("gueltig_bis") => "Gültig bis".into(),
             Some(n) => n[..1].to_uppercase() + &n[1..].replace('_', " "),
-            None if needs_owner(&raw) => format!("{} ({table})", heading.trim()),
-            None => heading.trim().to_string(),
+            None if needs_owner(&raw) => format!("{} ({table})", shown(heading)),
+            None => shown(heading),
         };
         let is_bool = !values.is_empty() && all(&values, Type::BOOL, format);
         let ty = match found.types.get(i).copied().flatten() {
@@ -1421,7 +1446,7 @@ mod tests {
 
     #[test]
     fn names_become_valid() {
-        for (text, name) in [("Umsatz (€)", "umsatz"), ("Größe in m²", "groesse_in_m"), ("2027", "spalte_2027"), ("€", "spalte"), ("", "spalte")] {
+        for (text, name) in [("Umsatz (€)", "umsatz"), ("Größe in m²", "groesse_in_m2"), ("2027", "spalte_2027"), ("€", "spalte"), ("", "spalte")] {
             assert_eq!(name_of(text), name);
             assert!(is_name(name));
         }
@@ -1429,7 +1454,7 @@ mod tests {
 
     #[test]
     fn units_are_told_from_headings() {
-        for (heading, want) in [("Umsatz (€)", ("Umsatz", Some("€"))), ("Umsatz €", ("Umsatz", Some("€"))), ("Menge [kg]", ("Menge", Some("kg"))),
+        for (heading, want) in [("Umsatz (€)", ("Umsatz", Some("€"))), ("Umsatz €", ("Umsatz", Some("€"))), ("Menge [kg]", ("Menge", Some("kg"))), ("Wohnfläche m²", ("Wohnfläche", Some("m²"))),
             ("Menge", ("Menge", None)), ("€", ("€", None)), ("(€)", ("(€)", None)), ("Umsatz (nur Inland, netto)", ("Umsatz (nur Inland, netto)", None))] {
             assert_eq!(labelled(heading), want);
         }
