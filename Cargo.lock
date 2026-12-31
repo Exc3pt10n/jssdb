@@ -1552,6 +1552,7 @@ dependencies = [
  "jssdb-jqir",
  "jssdb-storage",
  "jssdb-types",
+ "lz4_flex 0.14.2",
 ]
 
 [[package]]

@@ -250,3 +250,9 @@ impl Op {
         }
     }
 }
+
+/// Values that do not compress, but are the same each time.
+pub fn noise(i: i64) -> i64 {
+    let x = (i as u64 ^ 0x5851_f42d_4c95_7f2d).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((x ^ x >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ x >> 32) as i64
+}

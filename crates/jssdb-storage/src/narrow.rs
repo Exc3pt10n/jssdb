@@ -205,6 +205,17 @@ fn find_places(values: &[f64], mut places: u8) -> Option<u8> {
 }
 
 impl Decimals {
+    /// Floats as integers that `power_of` some places divides, without a base. `None` if one is no such number.
+    pub fn split(values: &[f64]) -> Option<(u8, Vec<i64>)> {
+        let places = find_places(values, 0)?;
+        let power = POWERS[places as usize];
+        Some((places, values.iter().map(|v| scale(*v, power) as i64).collect()))
+    }
+    /// By what the integers of `split` are divided. `None` for more places than it finds.
+    pub fn power_of(places: u8) -> Option<f64> {
+        POWERS.get(usize::from(places)).copied()
+    }
+
     pub fn numbers(&self) -> &Narrow {
         &self.numbers
     }

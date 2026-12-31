@@ -4,7 +4,8 @@
 use crate::change::{LogEntry, put_ranges, ranges};
 use crate::dir::Dir;
 use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c};
-use crate::format::{put_string, read_columns, total_size, write_column, write_in_pieces};
+use crate::format::{put_string, read_columns, total_size, write_column};
+use crate::piece::write_packed;
 use crate::recover::{Recovered, Remains, recover};
 use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log};
 use jssdb_storage::Table;
@@ -13,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 
+/// Of a manifest that describes compressed columns.
+const VERSION_PACKED: u32 = 2;
 const MAGIC: &[u8; 8] = b"JSSDBMAN";
 /// Marks the table id of a log entry that removes rows. Builds from before there were such
 /// entries take it for an unknown table and refuse the log.
@@ -120,13 +123,11 @@ impl Entry {
         let mut layouts = Vec::new();
         for c in table.columns() {
             if !c.is_loaded() && c.heap_bytes() > room {
-                layouts.push(write_in_pieces(c, &mut w)?);
+                layouts.push(write_packed(c, &mut w)?);
                 c.rest();
-                continue;
+            } else {
+                layouts.push(write_packed(&c.fetch()?, &mut w)?);
             }
-            let c = c.fetch()?;
-            layouts.push(Layout::of(&c));
-            write_column(&c, &mut w)?;
         }
         w.flush()?;
         let blocks = w.blocks;
@@ -138,6 +139,12 @@ impl Entry {
     pub fn size(&self) -> Option<u64> {
         let size = total_size(&self.schema, &self.layouts, self.rows);
         size.filter(|s| s.div_ceil(BLOCK as u64) == self.blocks.len() as u64)
+    }
+
+    /// About what the table takes in memory.
+    pub fn plain_size(&self) -> Option<u64> {
+        let mut sizes = self.schema.fields.iter().zip(&self.layouts).map(|(f, l)| l.plain_size(f.ty, self.rows));
+        sizes.try_fold(0u64, |sum, s| sum.checked_add(s?))
     }
 
     /// The rows of the file in which all `chosen` columns are intact. A missing
@@ -170,7 +177,9 @@ impl Manifest {
 
     fn encode(&self) -> Vec<u8> {
         let mut b = MAGIC.to_vec();
-        b.extend(VERSION.to_le_bytes());
+        // Older builds can read a database as long as no file is compressed.
+        let packed = self.tables.values().flat_map(|t| &t.layouts).any(|l| l.packed.is_some());
+        b.extend((if packed { VERSION_PACKED } else { VERSION }).to_le_bytes());
         for n in [self.next_id, self.log, self.tables.len() as u64] {
             b.extend(n.to_le_bytes());
         }
@@ -197,7 +206,7 @@ impl Manifest {
             return corrupt("not a manifest");
         }
         let version = b.u32()?;
-        if version != VERSION {
+        if version != VERSION && version != VERSION_PACKED {
             return Err(Error::Version(version));
         }
         let Some((body, crc)) = b.0.split_last_chunk() else { return corrupt("too short") };
@@ -221,7 +230,7 @@ impl Manifest {
                     return corrupt("invalid nullable flag");
                 }
                 fields.push(Field::new(name, ty, nullable == 1).meaning(meaning));
-                layouts.push(Layout::get(&mut b, ty)?);
+                layouts.push(Layout::get(&mut b, ty, version == VERSION_PACKED)?);
             }
             let entry = Entry { id, schema: Schema::new(fields), rows, layouts, blocks };
             if !ids.insert(id) || tables.insert(name, entry).is_some() {
@@ -351,7 +360,7 @@ impl Manifest {
         }
         let rows = b.u64()?;
         let fields = &entry.schema.fields;
-        let layouts = fields.iter().map(|f| Layout::get(&mut b, f.ty)).collect::<Result<Vec<_>>>()?;
+        let layouts = fields.iter().map(|f| Layout::get(&mut b, f.ty, false)).collect::<Result<Vec<_>>>()?;
         if layouts.iter().any(Layout::is_encoded) {
             return corrupt("dictionary in the log");
         }
