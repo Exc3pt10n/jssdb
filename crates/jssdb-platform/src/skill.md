@@ -5,20 +5,18 @@ description: Datenmodell, Berichte und Dashboards dieses JSSDB-Projekts anlegen 
 <!-- Geschrieben von "jssdb app anleitung". Dieser Befehl ersetzt die Datei, eigene Regeln gehören nach .aica/regeln.md oder AGENTS.md. -->
 # Ein JSSDB-Projekt bearbeiten
 
-Ein Projekt ist ein Ordner mit Textdateien. JSSDB prüft sie, lädt damit Daten und zeigt Berichte und Planungen.
-
-**Geht es um Planung, Planwerte, Szenarien, Rechenfunktionen, Rollen, Nutzer oder einen Server, dann lade zuerst auch die Anleitung `jssdb-planung`** (`.agents/skills/jssdb-planung/SKILL.md`). Hier steht dazu nichts.
+**Geht es um Planung, Planwerte, Szenarien, Rechenfunktionen, Rollen, Nutzer oder einen Server, dann lade zuerst auch die Anleitung `jssdb-planung`** (`.agents/skills/jssdb-planung/SKILL.md`).
 
 ## So gehst du vor
 
-1. Lies zuerst die Dateien, die es schon gibt. Verwende vorhandene Merkmale wieder.
+1. Such zuerst, was es schon gibt: `jssdb app suche . Umsatz Region Monat` mit den Wörtern des Wunsches (alles zeigt `jssdb app katalog .`). Erweitere das Vorhandene nach den Schritten, die sie nennt, statt daneben Neues zu bauen. Bevor du etwas änderst oder löschst, zeigt `jssdb app verwendung . NAME`, was davon abhängt.
 2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Bei SAP-Dateien wie HRP1001 und PA0002 im selben Ordner genügt ein Aufruf für alle. Das legt ein passendes Modell an, auch mit Gültigkeit, Hierarchien und Ketten von Beziehungen, und überschreibt nichts. Stell dem Nutzer die Fragen, die der Befehl ausgibt, und rate die Antworten nicht. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
-3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Die Meldungen nennen Datei und Zeile. Behebe alle. Ein `Hinweis` ist kein Fehler, macht das Ergebnis aber lesbarer.
+3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Behebe alle Meldungen. Ein `Hinweis` ist kein Fehler, macht das Ergebnis aber lesbarer.
 4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde. Zeig es dem Nutzer.
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
 6. `jssdb app bericht . NAME` zeigt einen Bericht. Vergleiche eine Summe mit der Quelle.
 
-Die Werkzeuge `modell` und `datei` des MCP-Servers `jssdb` zeigen das Modell auf einen Blick, auch mit Fehlern. `bericht`, `tabellen` und `abfrage` gibt es nur, wenn der Nutzer Daten freigegeben hat. Trag `--rollen` nie selbst in `.mcp.json` ein, denn damit gingen echte Daten an das Sprachmodell.
+Die Werkzeuge `modell`, `suche`, `verwendung` und `datei` des MCP-Servers `jssdb` zeigen dasselbe. `bericht`, `tabellen` und `abfrage` gibt es nur, wenn der Nutzer Daten freigegeben hat. Trag `--rollen` nie selbst in `.mcp.json` ein, denn damit gingen echte Daten an das Sprachmodell.
 
 Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app starten`. Dann lädt der Nutzer mit "Modell und Daten laden" auf der Seite.
 
@@ -51,6 +49,7 @@ Typen: `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt`, 
 merkmal: produkt
 typ: text
 bezeichnung: "Produkt"
+beschreibung: Verkaufte Ware   # freiwillig, auch bei Tabellen, Kennzahlen, Berichten: Bedeutung und andere Namen
 stammdaten: produkte         # freiwillig: Tabelle mit schluessel: [produkt]
 text: produktname            # freiwillig: Feld daraus, das neben dem Wert steht
 erlaubt: stammdaten          # freiwillig, verhindert Tippfehler: monate, eine Liste oder {von: 2020, bis: 2040} gehen auch
@@ -128,22 +127,7 @@ felder:
 spalten_zu_zeilen: {feld: monat, wert: betrag, spalten: {Jan: 202701, Feb: 202702}}
 ```
 
-**Rohdaten aus einer Datenbank** (PostgreSQL, andere über ihren ODBC-Treiber; die Abfrage steht im SQL der Quelle, Eingabeparameter von SAP-HANA-Views als `(PLACEHOLDER."$$P_JAHR$$" => '2027')` hinter dem Namen): `quelle` und `abfrage` statt `datei`. Beginne mit `jssdb app vorschlag . SCHEMA.TABELLE --quelle erp`; welche Tabellen es gibt, zeigt `jssdb app quelle . erp`.
-
-```yaml
-tabelle: auftrag_roh
-art: rohdaten
-quelle: erp                         # nur der Name
-abfrage: abfragen/auftrag_roh.sql   # ein SELECT im SQL der Quelle
-neu_ab: geaendert_am                # freiwillig: nur neue Zeilen, Spalte aus felder, die nur wächst
-ueberlappung: 30                    # dazu: so viele Minuten (Tage, Nummern) zurück
-felder:
-  auftrag: {typ: ganzzahl, spalte: "id"}
-  geaendert_am: zeitpunkt
-```
-
-Ohne `neu_ab` ist die Tabelle ein Abbild der Quelle, auch bei gelöschten Zeilen. Mit `neu_ab` fallen gelöschte Zeilen nicht auf, und mit `addieren` zählen geänderte doppelt. Frag den Nutzer, bevor du es verwendest.
-Eine Quelle richtet nur der Nutzer selbst ein, mit `jssdb app quelle . erp postgresql://NUTZER@SERVER:5432/DATENBANK`. Adresse und Passwort gehören weder in das Modell noch in den Chat.
+**Rohdaten aus einer Datenbank** (PostgreSQL, SAP HANA, andere über ODBC): lies zuerst `quellen.md` in diesem Ordner. Adresse und Passwort gibt nur der Nutzer selbst ein, nie im Chat.
 
 Bei Excel (`.xlsx`, `.xls`, `.ods`) und `.parquet` entfallen `trennzeichen`, `dezimalzeichen`, `datumsformat` und `zeichensatz`. Excel kennt dafür `blatt: "Name"` und `kopfzeile: 3`.
 
@@ -248,6 +232,7 @@ titel: Absatz nach Produkt   # freiwillig, auch bei Planungen
 aufriss: [produktname]       # freiwillig: danach dürfen Leser aufteilen und filtern
 filter:                      # freiwillig: gilt immer
   monat: {von: 202601, bis: 202712}   # oder eine Liste: region: [Nord, West]
+  # {zeitraum: monat} ist dieser Monat, {zeitraum: jahr, bis: stichtag} das laufende Jahr, mit vor: 1 das Vorjahr, {zeitraum: monat, letzte: 12} zwölf Monate
 plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
   absatzplanung: [plan]
 abweichung: ja               # freiwillig: Ist minus Plan

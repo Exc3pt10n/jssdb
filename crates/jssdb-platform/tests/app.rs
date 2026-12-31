@@ -455,7 +455,7 @@ fn the_documented_example_works() {
 
 #[test]
 fn documented_sources_fit_the_format() {
-    for text in [include_str!("../../../docs/platform.md"), include_str!("../src/skill.md")] {
+    for text in [include_str!("../../../docs/platform.md"), include_str!("../src/quellen.md")] {
         let text = text.replace("\r\n", "\n");
         let block = text.split("```yaml\n").find(|b| b.contains("\nquelle: erp")).unwrap().split("```").next().unwrap();
         let f = Folder::new("source_example");
@@ -482,8 +482,9 @@ fn assistants_get_a_guide_whose_examples_work() {
     let path = f.0.join("p").join(GUIDE);
     let guide = std::fs::read_to_string(&path).unwrap();
     let planning = std::fs::read_to_string(f.0.join("p/.agents/skills/jssdb-planung/SKILL.md")).unwrap();
+    let beside = |file: &str| std::fs::read_to_string(path.with_file_name(file)).unwrap();
     // AICA loads at most this many characters at once.
-    assert!([&guide, &planning].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
+    assert!([&guide, &planning, &beside("quellen.md"), &beside("stichtage.md"), &beside("strukturen.md")].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
     f.write(&format!("p/{GUIDE}"), "alt");
     f.write("noch.csv", "Kunde,Betrag\nA,1\n");
     f.ok(&["vorschlag", "@p", "@noch.csv"]);
@@ -2558,9 +2559,9 @@ fn assistants_shake_hands_and_see_only_tools_they_can_use() {
     assert_eq!((&all[3]["error"]["code"], &all[4]["error"]["code"]), (&(-32700).into(), &(-32600).into()));
     assert_eq!(all[5]["result"], serde_json::json!({}));
     for (roles, want) in [
-        (&[][..], &["modell", "datei"][..]),
-        (&["nord"], &["modell", "datei", "bericht"]),
-        (&["nord", "alles"], &["modell", "datei", "bericht", "tabellen", "abfrage"]),
+        (&[][..], &["modell", "suche", "verwendung", "datei"][..]),
+        (&["nord"], &["modell", "suche", "verwendung", "datei", "bericht"]),
+        (&["nord", "alles"], &["modell", "suche", "verwendung", "datei", "bericht", "tabellen", "abfrage"]),
     ] {
         let tools = talk(roles, "{\"id\":1,\"method\":\"tools/list\"}").remove(0)["result"]["tools"].take();
         assert_eq!(tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(), want);

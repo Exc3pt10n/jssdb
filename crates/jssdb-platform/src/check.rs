@@ -26,18 +26,18 @@ pub struct Columns {
 }
 
 /// Attributes of one `Merkmal`, kept in a table with that `Merkmal` as its key.
-struct Master<'a> {
-    of: String,
-    table: &'a str,
+pub struct Master<'a> {
+    pub of: String,
+    pub table: &'a str,
     /// The first part of the key of the table.
-    key: &'a str,
+    pub key: &'a str,
     /// The second part of the key, if values change over time: the day from which they hold.
-    since: Option<&'a str>,
+    pub since: Option<&'a str>,
     /// The first and the last day on which a row holds, if the table says so.
-    valid: Option<&'a Validity>,
-    columns: Vec<String>,
+    pub valid: Option<&'a Validity>,
+    pub columns: Vec<String>,
     /// What the columns are called outside the table.
-    attributes: Vec<String>,
+    pub attributes: Vec<String>,
 }
 
 impl Project {
@@ -51,7 +51,7 @@ impl Project {
     }
 
     /// The `Merkmale` that follow from the `known` ones, each behind the one that it follows from.
-    fn derived(&self, known: &[String]) -> Vec<(&str, &Derived)> {
+    pub fn derived(&self, known: &[String]) -> Vec<(&str, &Derived)> {
         let mut out: Vec<(&str, &Derived)> = Vec::new();
         // From a time follows the day, from that the month, and from both all others.
         let step = |p: Part| match p { Part::Day => 0, Part::Month => 1, _ => 2 };
@@ -86,7 +86,7 @@ impl Project {
         self.view_measures(view).into_iter().find(|f| f.name == measure)
     }
 
-    fn stored_columns(&self, view: &str) -> Columns {
+    pub fn stored_columns(&self, view: &str) -> Columns {
         let mut c = Columns::default();
         if let Some(q) = self.views.get(view).and_then(|v| v.query.as_ref()) {
             c.traits.extend(q.traits.iter().map(|(t, _)| t.clone()));
@@ -122,7 +122,7 @@ impl Project {
     }
 
     /// Where to find attributes of the `Merkmale` that the tables themselves lack, and attributes of these.
-    fn master_data(&self, c: &Columns) -> Vec<Master<'_>> {
+    pub fn master_data(&self, c: &Columns) -> Vec<Master<'_>> {
         let (mut known, mut out, mut at) = (c.traits.clone(), Vec::new(), 0);
         while let Some(name) = known.get(at).cloned() {
             at += 1;
@@ -1323,7 +1323,7 @@ fn within(p: &Project, base: String, stored: &Columns, reach: &Reach, filters: &
 const DAY: &str = "stichtag";
 
 /// The query of a view with the day in it, or the line and the name of something unknown.
-fn view_query(q: &ViewQuery, day: i64) -> Result<String, (usize, String)> {
+pub fn view_query(q: &ViewQuery, day: i64) -> Result<String, (usize, String)> {
     let sql = functions::fill(&q.sql.1, |n| (n == DAY).then(|| format!("DATE '{}'", format_date(day))))?;
     Ok(sql.trim_end().trim_end_matches(';').into())
 }

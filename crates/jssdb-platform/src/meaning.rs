@@ -87,7 +87,7 @@ fn compare(c: &Fresh, of: &str, ty: Type, there: Option<&HashSet<String>>) -> Op
 }
 
 /// Whether names differ only in their ending and in parts such as `nr`.
-fn similar(a: &str, b: &str) -> bool {
+pub fn similar(a: &str, b: &str) -> bool {
     let stem = |name: &str| {
         const PARTS: [&str; 9] = ["nr", "no", "nummer", "number", "num", "id", "code", "schluessel", "key"];
         let parts = name.split('_').filter(|p| !PARTS.contains(p));

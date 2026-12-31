@@ -22,15 +22,20 @@ pub const DEVIATION: &str = " Abweichung zu ";
 pub const MAX_LINES: usize = 60;
 
 impl Structure {
-    /// The conditions of `umfang` and of all lines.
+    /// The conditions of all lines and of `umfang`.
     pub fn limits(&self) -> impl Iterator<Item = &(String, usize, Limit)> {
         let lines = self.lines.iter().flat_map(|l| if let Selected::Rows { any, .. } = &l.what { &any[..] } else { &[] });
-        self.scope.iter().chain(lines.flatten())
+        lines.flatten().chain(&self.scope)
+    }
+
+    /// Each `Merkmal` or hierarchy that is named, with its line in the file.
+    pub fn conditions(&self) -> impl Iterator<Item = (&String, usize)> {
+        self.limits().map(|l| (&l.0, l.1)).chain(self.detail.iter().map(|d| (&d.0, d.1)))
     }
 
     /// The `Merkmale` that decide on the lines of a row.
     pub fn needs(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = self.limits().map(|l| l.0.as_str()).chain(self.detail.iter().map(|d| d.0.as_str())).collect();
+        let mut out: Vec<&str> = self.conditions().map(|(name, _)| name.as_str()).collect();
         out.sort_unstable();
         out.dedup();
         out

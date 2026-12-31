@@ -1,0 +1,118 @@
+== merkmale/bestellung.yaml
+merkmal: bestellung
+typ: text
+== merkmale/kunde.yaml
+merkmal: kunde
+typ: text
+bezeichnung: Kunde
+beschreibung: Wer bestellt und bezahlt
+stammdaten: kunden
+text: kundenname
+== merkmale/kundenname.yaml
+merkmal: kundenname
+typ: text
+== merkmale/region.yaml
+merkmal: region
+typ: text
+bezeichnung: Region
+== merkmale/monat.yaml
+merkmal: monat
+typ: ganzzahl
+erlaubt: monate
+== merkmale/jahr.yaml
+merkmal: jahr
+zeit: {aus: monat, teil: jahr}
+== tabellen/bestellungen_roh.yaml
+tabelle: bestellungen_roh
+art: rohdaten
+datei: daten/bestellungen.csv
+felder:
+  bestellung: {typ: text, spalte: "Nr"}
+  kunde: text
+  datum: datum
+  betrag: dezimal(15,2)
+  preis: dezimal(15,2)
+  status: text
+== tabellen/bestellungen.yaml
+tabelle: bestellungen
+art: bestand
+schluessel: [bestellung]
+felder: [kunde, monat]
+kennzahlen:
+  umsatz: {typ: "dezimal(15,2)", einheit: "€", bezeichnung: Umsatz, beschreibung: "Ohne Steuer, auch Erlös genannt"}
+  preis: {typ: "dezimal(15,2)", zusammenfassen: durchschnitt}
+aus: umrechnungen/bestellungen.sql
+== umrechnungen/bestellungen.sql
+SELECT bestellung, kunde, EXTRACT(YEAR FROM datum) * 100 + EXTRACT(MONTH FROM datum) AS monat,
+  betrag AS umsatz, preis
+FROM bestellungen_roh WHERE status <> 'storniert'
+== tabellen/kunden_roh.yaml
+tabelle: kunden_roh
+art: rohdaten
+datei: daten/kunden.csv
+felder: {kunde: text, kundenname: text, region: text}
+== tabellen/kunden.yaml
+tabelle: kunden
+art: bestand
+schluessel: [kunde]
+felder: [kundenname, region]
+aus: umrechnungen/kunden.sql
+== umrechnungen/kunden.sql
+SELECT kunde, kundenname, region FROM kunden_roh
+== tabellen/monatswerte.yaml
+tabelle: monatswerte
+art: bestand
+schluessel: [region, monat]
+kennzahlen:
+  umsatz: {typ: "dezimal(15,2)", einheit: "€", bezeichnung: Umsatz, beschreibung: "Ohne Steuer, auch Erlös genannt"}
+aus: umrechnungen/monatswerte.sql
+== umrechnungen/monatswerte.sql
+SELECT k.region, b.monat, SUM(b.umsatz) AS umsatz
+FROM bestellungen AS b LEFT JOIN kunden AS k ON k.kunde = b.kunde GROUP BY k.region, b.monat
+== sichten/shop.yaml
+sicht: shop
+vereint: [bestellungen]
+== sichten/monate.yaml
+sicht: monate
+vereint: [monatswerte]
+== berichte/nach_region.yaml
+bericht: nach_region
+titel: Umsatz nach Region
+sicht: shop
+zeilen: [region]
+spalten: monat
+kennzahlen: [umsatz]
+berechnet:
+  anteil: 100 * umsatz / umsatz
+== berichte/verlauf.yaml
+bericht: verlauf
+sicht: monate
+zeilen: [monat]
+kennzahlen: [umsatz]
+== uebersichten/start.yaml
+uebersicht: start
+titel: Shop
+kacheln:
+  - nach_region
+== planungen/umsatzplan.yaml
+planung: umsatzplan
+basis: shop
+merkmale: [kunde, monat]
+kennzahl: umsatz
+versionen: [plan]
+== rollen/vertrieb.yaml
+rolle: vertrieb
+berichte: [nach_region]
+werte:
+  region: [Nord]
+== daten/kunden.csv
+kunde,kundenname,region
+K1,Adler,Nord
+K2,Biber,Süd
+K3,Dachs,Nord
+== daten/bestellungen.csv
+Nr,kunde,datum,betrag,preis,status,Versandart
+B1,K1,2027-01-05,100.00,10.00,offen,Post
+B2,K2,2027-01-07,50.00,25.00,offen,Kurier
+B3,K3,2027-02-02,70.00,7.00,storniert,Post
+B4,K3,2027-02-03,30.00,3.00,offen,Abholung

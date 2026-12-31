@@ -46,6 +46,11 @@ jssdb app - Anwendungen aus Textdateien
                                                   starten. Ohne --rollen sehen sie nur das Modell, sonst
                                                   auch die Daten, die diese Rollen sehen dürfen
   jssdb app pruefen    PROJEKT                    alle Dateien des Modells prüfen
+  jssdb app katalog    PROJEKT                    zeigen, was es schon gibt: Merkmale, Kennzahlen, Tabellen, Berichte
+  jssdb app suche      PROJEKT WORT WORT ...      zeigen, was davon das Modell schon hat, worum es sich
+                                                  erweitern lässt und was fehlt
+  jssdb app verwendung PROJEKT NAME               zeigen, was von einem Teil oder einer Spalte wie
+                                                  absatz.menge abhängt, bevor jemand sie ändert
   jssdb app vorschau   PROJEKT                    zeigen, was 'ausfuehren' ändern würde
   jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen;
                                                   bei beiden: --neu rechnet alles aus allen Lieferungen,
@@ -80,9 +85,10 @@ const IGNORED: &str = "/daten/\n/datenbank/\n";
 
 /// Tells an assistant how to work on a project. It matches this version of the program.
 /// Two parts, because AICA loads at most 16,000 characters of one at once.
-const SKILLS: [(&str, &str); 4] = [
+const SKILLS: [(&str, &str); 5] = [
     (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md")),
     // What only some projects need.
+    (".agents/skills/jssdb-modell/quellen.md", include_str!("quellen.md")),
     (".agents/skills/jssdb-modell/stichtage.md", include_str!("stichtage.md")),
     (".agents/skills/jssdb-modell/strukturen.md", include_str!("strukturen.md")),
     (".agents/skills/jssdb-planung/SKILL.md", include_str!("skill_planning.md")),
@@ -256,6 +262,20 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
                 p.traits.len(), raw, p.tables.len() - raw, p.views.len(), p.reports.len(), p.overviews.len(), p.plannings.len()))?;
             hints(&p).iter().try_for_each(|h| say(out, h))
         }
+        // Both also help to correct a model with mistakes.
+        ["katalog", project] => {
+            let p = read_loosely(Path::new(project), out)?;
+            say(out, crate::catalog::parts(&p).trim_start())
+        }
+        ["suche", project, ref words @ ..] if !words.is_empty() => {
+            let p = read_loosely(Path::new(project), out)?;
+            let words: Vec<String> = words.iter().flat_map(|w| crate::need::words(w)).collect();
+            say(out, crate::need::search(&p, &words, true).trim_end())
+        }
+        ["verwendung", project, name] => {
+            let p = read_loosely(Path::new(project), out)?;
+            say(out, crate::uses::report(&p, name)?.trim_end())
+        }
         ["vorschau", project] => {
             let p = checked(project)?;
             let dir = database(project);
@@ -394,6 +414,17 @@ pub fn read(project: &Path) -> Result<Project, String> {
     }
     let lines: Vec<_> = problems.iter().map(ToString::to_string).collect();
     Err(format!("{} Fehler im Modell\n{}", lines.len(), lines.join("\n")))
+}
+
+/// Read a model even if it has mistakes, and say so.
+fn read_loosely(project: &Path, out: &mut dyn Write) -> Result<Project, String> {
+    ship::whole(project)?;
+    let (p, problems) = Project::read(project).map_err(|e| format!("{}: {e}", project.display()))?;
+    let problems = check(&p, problems).len();
+    if problems > 0 {
+        say(out, &format!("Achtung: Das Modell hat {problems} Fehler, deshalb kann hier etwas fehlen. Sie zeigt: jssdb app pruefen {}\n", project.display()))?;
+    }
+    Ok(p)
 }
 
 fn checked(project: &str) -> Result<Project, String> {
