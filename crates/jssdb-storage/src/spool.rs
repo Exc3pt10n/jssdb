@@ -47,8 +47,8 @@ enum Place {
     File(InFile),
     /// Of another table.
     Column(Column),
-    /// Nothing but NULLs.
-    Nulls(DataType, usize),
+    /// So many times the same value.
+    Same(DataType, Value, usize),
 }
 
 /// NULL flags if there is any NULL, and values, or the ends of texts and all texts.
@@ -139,7 +139,7 @@ impl Place {
             Place::Memory(c) => c.len,
             Place::File(f) => f.rows,
             Place::Column(c) => c.len(),
-            Place::Nulls(_, n) => *n,
+            Place::Same(.., n) => *n,
         }
     }
 }
@@ -150,19 +150,35 @@ impl<'a> Spool<'a> {
     }
 
     pub fn put(&self, chunk: Chunk) -> Result<Part> {
-        let bytes = chunk.bytes();
-        let fits = |held: usize| held.checked_add(bytes).filter(|sum| *sum <= self.room.bytes);
-        if self.held.try_update(Ordering::Relaxed, Ordering::Relaxed, fits).is_ok() {
+        if self.take(chunk.bytes()) {
             return Ok(Part(Place::Memory(chunk)));
         }
-        let file = {
-            let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-            match &*file {
-                Some(f) => f.clone(),
-                None => file.insert(Arc::new(Scratch::new(self.room.dir)?)).clone(),
-            }
-        };
-        InFile::write(file, &chunk).map(|f| Part(Place::File(f)))
+        InFile::write(self.open()?, &chunk).map(|f| Part(Place::File(f)))
+    }
+
+    /// Whether there is room for so many more bytes, which are taken then.
+    fn take(&self, bytes: usize) -> bool {
+        let fits = |held: usize| held.checked_add(bytes).filter(|sum| *sum <= self.room.bytes);
+        self.held.try_update(Ordering::Relaxed, Ordering::Relaxed, fits).is_ok()
+    }
+
+    fn open(&self) -> Result<Arc<Scratch>> {
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(match &*file {
+            Some(f) => f.clone(),
+            None => file.insert(Arc::new(Scratch::new(self.room.dir)?)).clone(),
+        })
+    }
+
+    /// The same value in many rows. If there is no room for these, they are not written anywhere.
+    pub fn repeat(&self, ty: DataType, v: &Value, rows: usize) -> Result<Vec<Part>> {
+        let one = Column::from_values(ty, [v.clone()])?.to_chunk()?;
+        if !self.take(one.bytes().saturating_mul(rows)) {
+            self.open()?;
+            return Ok(vec![Part(Place::Same(ty, v.clone(), rows))]);
+        }
+        let piece = |from: usize| Ok(Part(Place::Memory(same(ty, v, ZONE_ROWS.min(rows - from)).to_chunk()?)));
+        (0..rows).step_by(ZONE_ROWS).map(piece).collect()
     }
 
     /// Put the columns of a table behind the parts of each.
@@ -194,7 +210,7 @@ impl<'a> Spool<'a> {
         }
         let mut all = vec![];
         for (ty, parts) in work {
-            let nulls = parts.iter().any(|p| matches!(&p.0, Place::Memory(c) if c.nulls) || matches!(&p.0, Place::File(f) if f.nulls));
+            let nulls = parts.iter().any(|p| matches!(&p.0, Place::Memory(c) if c.nulls) || matches!(&p.0, Place::File(f) if f.nulls) || matches!(&p.0, Place::Same(_, Value::Null, _)));
             let in_memory = |c: Chunk| bare(c.data.into(), c.nulls.then_some(c.validity), c.len);
             let parts = parts.into_iter().map(|p| match p.0 {
                 Place::Memory(c) => Place::Column(in_memory(c)),
@@ -235,7 +251,7 @@ impl Pieces {
     fn part(&self, i: usize, rows: Range<usize>) -> std::result::Result<Column, LoadError> {
         match &self.parts[i] {
             Place::Column(c) => c.piece(rows),
-            Place::Nulls(ty, _) => Ok(nulls(*ty, rows.len())),
+            Place::Same(ty, v, _) => Ok(same(*ty, v, rows.len())),
             Place::File(f) => f.read(rows).map_err(|e| LoadError { damaged: false, message: e.to_string() }),
             Place::Memory(_) => unreachable!("made a column"),
         }
@@ -255,6 +271,53 @@ impl Pieces {
             Some(coder) => coder.encode(&c),
             None => c,
         })
+    }
+
+    /// All rows with statistics. Besides them only a small piece at a time is in memory.
+    fn whole(&self) -> std::result::Result<Column, LoadError> {
+        let rows = self.rows();
+        let mut data = match (self.ty, &self.coder) {
+            (DataType::Bool, _) => Plain::Bool(Vec::with_capacity(rows.div_ceil(64))),
+            (DataType::Int64, _) => Plain::Int64(Vec::with_capacity(rows)),
+            (DataType::Float64, _) => Plain::Float64(Vec::with_capacity(rows)),
+            (DataType::Utf8, None) => {
+                let mut offsets = Vec::with_capacity(rows + 1);
+                offsets.push(0);
+                Plain::Utf8 { offsets, bytes: String::new() }
+            }
+            (DataType::Utf8, Some(_)) => Plain::Bool(vec![]),
+        };
+        let mut codes: Vec<u32> = Vec::with_capacity(if self.coder.is_some() { rows } else { 0 });
+        let (mut validity, mut nulls): (Bits, bool) = (Vec::with_capacity(rows.div_ceil(64)), false);
+        for start in (0..rows).step_by(ZONE_ROWS) {
+            let c = self.piece(start..rows.min(start + ZONE_ROWS))?;
+            // All pieces but the last fill their words.
+            match c.validity() {
+                Some(v) => validity.extend(v),
+                None => validity.extend((0..c.len().div_ceil(64)).map(|w| u64::MAX >> (64 - (c.len() - w * 64).min(64)))),
+            }
+            nulls |= c.validity().is_some();
+            if let ColumnData::Dictionary { codes: more, .. } = c.data() && self.coder.is_some() {
+                codes.extend(more.iter());
+                continue;
+            }
+            let chunk = c.to_chunk().map_err(|e| LoadError { damaged: false, message: e.to_string() })?;
+            match (&mut data, chunk.data) {
+                (Plain::Bool(all), Plain::Bool(more)) => all.extend(more),
+                (Plain::Int64(all), Plain::Int64(more)) => all.extend(more),
+                (Plain::Float64(all), Plain::Float64(more)) => all.extend(more),
+                (Plain::Utf8 { offsets, bytes }, Plain::Utf8 { offsets: o, bytes: b }) => {
+                    offsets.extend(o[1..].iter().map(|o| o + bytes.len()));
+                    bytes.push_str(&b);
+                }
+                _ => unreachable!("all pieces have the type of the column"),
+            }
+        }
+        let data = match &self.coder {
+            Some(coder) => ColumnData::Dictionary { codes: codes.into(), dictionary: coder.dictionary.clone() },
+            None => data.into(),
+        };
+        Ok(Column::assemble(data, nulls.then_some(validity), rows))
     }
 
     /// The dictionary, if there are so few texts that it pays.
@@ -339,9 +402,7 @@ impl Pieced {
 
 impl Source for Pieced {
     fn read(&self, column: usize, _: usize) -> std::result::Result<Column, LoadError> {
-        let c = &self.0[column];
-        let all = c.piece(0..c.rows())?;
-        Ok(Column::assemble(all.data.clone(), all.validity.clone(), all.len()))
+        self.0[column].whole()
     }
     fn piece(&self, column: usize, rows: Range<usize>) -> std::result::Result<Column, LoadError> {
         self.0[column].piece(rows)
@@ -374,7 +435,12 @@ impl Source for Pieced {
         let one = |p: &Place| match p {
             Place::Column(c) => c.heap_bytes(),
             Place::File(f) => f.bytes(),
-            Place::Nulls(..) => 0,
+            // What it takes once it is loaded.
+            Place::Same(ty, v, n) => match (ty, v) {
+                (DataType::Bool, _) => n / 8,
+                (_, Value::Utf8(s)) => n * (8 + s.len()),
+                _ => n * 8,
+            },
             Place::Memory(_) => unreachable!("made a column"),
         };
         c.parts.iter().map(one).sum()
@@ -387,8 +453,8 @@ fn union(a: &Dictionary, b: &Dictionary) -> Option<Dictionary> {
     (all.len() <= MAX_ENTRIES).then(|| Dictionary::from_sorted(all.iter().map(|s| &**s)))
 }
 
-fn nulls(ty: DataType, rows: usize) -> Column {
-    Column::from_values(ty, std::iter::repeat_n(Value::Null, rows)).expect("NULL has any type")
+fn same(ty: DataType, v: &Value, rows: usize) -> Column {
+    Column::from_values(ty, std::iter::repeat_n(v.clone(), rows)).expect("the type was checked")
 }
 
 impl Column {
@@ -417,10 +483,10 @@ impl Column {
     /// A column with nothing but NULLs, which takes no memory if there are many.
     pub fn nulls(ty: DataType, rows: usize) -> Result<Column> {
         if rows <= ZONE_ROWS {
-            return Ok(nulls(ty, rows));
+            return Ok(same(ty, &Value::Null, rows));
         }
         let schema = Schema::new(vec![Field::new("nulls", ty, true)]);
-        let table = Pieced::table(schema, vec![Pieces::new(ty, vec![Place::Nulls(ty, rows)], true)])?;
+        let table = Pieced::table(schema, vec![Pieces::new(ty, vec![Place::Same(ty, Value::Null, rows)], true)])?;
         Ok(table.columns()[0].clone())
     }
 
@@ -476,5 +542,45 @@ impl Database {
     /// large to be read as a whole.
     pub fn is_too_large(&self, table: &Table) -> bool {
         table.is_elsewhere() && table.columns().iter().map(Column::heap_bytes).sum::<usize>() > self.room() / 4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Loading a column that is in a temporary file gives the same as one that never left the memory.
+    #[test]
+    fn what_was_in_a_file_loads_as_it_was() {
+        let row = |r: usize| {
+            let or_null = |n: usize, v: Value| if r.is_multiple_of(n) { Value::Null } else { v };
+            vec![
+                or_null(7, Value::Bool(r % 3 == 0)),
+                Value::Int64(r as i64 * 1_000_003),
+                or_null(65_537, Value::Float64(r as f64 / 3.0)),
+                or_null(5, Value::Utf8(format!("ä{}", r % 9))),
+                Value::Utf8(format!("text {r}")),
+            ]
+        };
+        let types = [DataType::Bool, DataType::Int64, DataType::Float64, DataType::Utf8, DataType::Utf8];
+        let fields: Vec<_> = types.iter().enumerate().map(|(i, t)| Field::new(format!("c{i}"), *t, true)).collect();
+        for rows in [100, 2 * ZONE_ROWS, 2 * ZONE_ROWS + 77] {
+            let [few, much] = [0, usize::MAX].map(|bytes| {
+                let spool = Spool::new(Room { bytes, dir: None });
+                let mut parts: Vec<Vec<Part>> = types.iter().map(|_| vec![]).collect();
+                // Parts that end anywhere.
+                for from in (0..rows).step_by(50_001) {
+                    let some: Vec<_> = (from..rows.min(from + 50_001)).map(row).collect();
+                    spool.put_table(&Table::from_rows(fields.clone(), &some).unwrap(), &mut parts).unwrap();
+                }
+                spool.table(fields.clone(), parts, 2).unwrap()
+            });
+            for (a, b) in few.columns().iter().zip(much.columns()) {
+                assert!(!a.is_loaded() && b.is_loaded());
+                a.load().unwrap();
+                assert_eq!((a.len(), a.stats()), (b.len(), b.stats()));
+                (0..rows).for_each(|r| assert_eq!(a.get(r), b.get(r), "row {r}"));
+            }
+        }
     }
 }

@@ -1,12 +1,12 @@
 //! The narrow way to the database: SQL text in, rows out. Everything else of the platform goes
 //! through here, so that another database could take its place.
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with, share};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, collect, execute_with, share};
 use jssdb_jqir::{AggFunc, Aggregate, Expr, JoinKind, Node, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
 use jssdb_optimizer::{Statistics, repeated, rewrite};
-use jssdb_sql::{SqlError, Statement};
-use jssdb_storage::{Database, Table};
-use jssdb_types::{Cancel, DataType, Error, Field, Value};
+use jssdb_sql::{Content, SqlError, Statement};
+use jssdb_storage::{Database, Room, Table};
+use jssdb_types::{Cancel, DataType, Error, Field};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{PoisonError, RwLock};
 
@@ -16,7 +16,13 @@ pub fn ident(name: &str) -> String {
 }
 
 fn execute_plan(plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> jssdb_types::Result<QueryResult> {
-    execute_with(plan, db, Backend::Vectorized(VectorOptions::default()), Limits::default(), cancel)
+    execute_with(plan, db, Backend::Vectorized(VectorOptions::default()), limits(db), cancel)
+}
+
+/// With little memory a query may take less than usual, before it uses temporary files or fails.
+fn limits(db: &Database) -> Limits {
+    let usual = Limits::default();
+    Limits { max_bytes: usual.max_bytes.min((db.room() / 2).max(64 << 20)) }
 }
 
 /// Smaller tables are joined in less time than it takes to find a better way.
@@ -35,7 +41,9 @@ fn improve(plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> jssdb_types:
         return Ok(None);
     }
     // Nothing is known about columns that are not loaded.
-    db.load_for(plan.root(), cancel)?;
+    if !db.load_within(plan.root(), cancel)?.is_empty() {
+        return Ok(None);
+    }
     let outdated = |s: &Option<Statistics>| {
         let mut out = Vec::new();
         plan.root().each_scan(&mut |name, columns| {
@@ -88,7 +96,7 @@ fn joins(n: &Node) -> bool {
 
 fn run_shared(plan: &ValidatedPlan, parts: &[Node], db: &Database, cancel: &Cancel) -> jssdb_types::Result<QueryResult> {
     let backend = Backend::Vectorized(VectorOptions::default());
-    match share(plan, parts, db, backend, Limits::default(), cancel)? {
+    match share(plan, parts, db, backend, limits(db), cancel)? {
         Some((rest, db)) => execute_plan(&rest, &db, cancel),
         None => execute_plan(plan, db, cancel),
     }
@@ -335,13 +343,24 @@ pub fn check_insert(table: &str, columns: &[String], sql: &str, db: &Database) -
 
 /// The rows that `sql` yields, with the columns and types of `table`.
 pub fn rows_for(table: &str, columns: &[String], sql: &str, db: &Database) -> Result<Table, String> {
-    let run = |p: &ValidatedPlan, db: &Database| -> jssdb_types::Result<Vec<Vec<Value>>> { Ok(execute_plan(p, db, &Cancel::new())?.rows) };
+    rows_within(table, columns, sql, db, db.loading_room())
+}
+
+/// Like `rows_for`. If there are too many to have them all at once, those that do not fit into `room` go to a temporary file.
+pub fn rows_within(table: &str, columns: &[String], sql: &str, db: &Database, room: Room) -> Result<Table, String> {
+    let run = |p: &ValidatedPlan, db: &Database| match execute_plan(p, db, &Cancel::new()) {
+        Err(Error::ResourceLimit(_)) => {
+            collect(p, db, VectorOptions::default(), limits(db), room, &Cancel::new()).map(Content::Columns)
+        }
+        r => r.map(|r| r.rows.into()),
+    };
     insert(table, columns, sql, db).map_err(|e| e.to_string())?.prepare(db, run).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod improved {
     use super::*;
+    use jssdb_types::Value;
 
     /// 30,000 sales of 50 products, of which `shift` have no master data.
     fn sales(shift: i64) -> Database {

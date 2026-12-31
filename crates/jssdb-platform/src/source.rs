@@ -1,9 +1,11 @@
 //! Reads deliveries of all kinds as lines of texts, which `csv` then turns into values.
 
-use crate::csv::{Format, Record, decode, records};
+use crate::csv::{Decoder, Format, Record, Splitter, decode, records};
 use calamine::{Data, Reader, Sheets};
 use jssdb_types::Value;
-use std::io::Cursor;
+use jssdb_storage::{Room, Table};
+use std::fs::File;
+use std::io::{Cursor, ErrorKind, Read};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +99,52 @@ pub fn lines(file: &str, bytes: &[u8], part: &Part, format: &Format) -> Result<(
     Ok((lines, format))
 }
 
+/// Like `lines` for a file on disk, one line after the other, and without having all in memory unless it is a
+/// workbook. The first one has the headings.
+pub fn each_line(
+    path: &Path, part: &Part, format: &Format, room: Room, each: &mut dyn FnMut(Record, &Format) -> Result<(), String>,
+) -> Result<(), String> {
+    let wrong = |e: std::io::Error| format!("nicht lesbar: {e}");
+    let written = if kind(&path.to_string_lossy()) == Kind::Csv { *format } else { Format::default() };
+    let mut begun = false;
+    let missing = || format!("die Zeile {} mit den Überschriften ist leer oder fehlt", part.header);
+    let mut from_head = |r: Record| {
+        if r.line < part.header {
+            return Ok(());
+        }
+        if !begun && part.header > 0 && r.line != part.header {
+            return Err(missing());
+        }
+        begun = true;
+        each(r, &written)
+    };
+    match kind(&path.to_string_lossy()) {
+        Kind::Csv => {
+            let mut file = File::open(path).map_err(wrong)?;
+            let (mut decoder, mut splitter) = (Decoder::new(format.latin), Splitter::new(format.separator));
+            let mut bytes = vec![0; 1 << 18];
+            loop {
+                let n = match file.read(&mut bytes) {
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    n => n.map_err(wrong)?,
+                };
+                splitter.feed(&decoder.decode(&bytes[..n], n == 0)?, &mut from_head)?;
+                if n == 0 {
+                    break;
+                }
+            }
+            splitter.finish(&mut from_head)?;
+        }
+        Kind::Excel => sheet(&std::fs::read(path).map_err(wrong)?, part.sheet.as_deref())?.into_iter().try_for_each(from_head)?,
+        Kind::Parquet => {
+            let file = File::open(path).map_err(wrong)?;
+            let t = jssdb_parquet::read_parquet_in(file, &Default::default(), room).map_err(|e| e.to_string())?;
+            each_record(&t, &mut from_head)?;
+        }
+    }
+    if begun || part.header == 0 { Ok(()) } else { Err(missing()) }
+}
+
 fn sheet(bytes: &[u8], name: Option<&str>) -> Result<Vec<Record>, String> {
     let wrong = |e: calamine::Error| format!("die Excel-Datei ist nicht lesbar: {e}");
     let mut book: Sheets<_> = calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).map_err(wrong)?;
@@ -138,11 +186,28 @@ fn number(f: f64) -> String {
 
 fn parquet(bytes: &[u8]) -> Result<Vec<Record>, String> {
     let t = jssdb_parquet::read_parquet(Cursor::new(bytes), &Default::default()).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(t.rows() + 1);
+    each_record(&t, &mut |r| {
+        out.push(r);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn each_record(t: &Table, each: &mut dyn FnMut(Record) -> Result<(), String>) -> Result<(), String> {
+    const PIECE: usize = 1 << 13;
     let fields = &t.schema().fields;
-    let head = Record { line: 1, values: fields.iter().map(|f| f.name.clone()).collect() };
+    each(Record { line: 1, values: fields.iter().map(|f| f.name.clone()).collect() })?;
     let text = |(f, v): (&jssdb_types::Field, Value)| if v == Value::Null { String::new() } else { f.show(&v) };
-    let row = |r: usize| Record { line: r + 2, values: fields.iter().zip(t.columns().iter().map(|c| c.get(r))).map(text).collect() };
-    Ok(std::iter::once(head).chain((0..t.rows()).map(row)).collect())
+    let all: Vec<usize> = (0..fields.len()).collect();
+    for from in (0..t.rows()).step_by(PIECE) {
+        let rows = from..t.rows().min(from + PIECE);
+        let columns = t.read_rows(&all, std::slice::from_ref(&rows)).map_err(|e| e.to_string())?;
+        for r in 0..rows.len() {
+            each(Record { line: from + r + 2, values: fields.iter().zip(columns.iter().map(|c| c.get(r))).map(text).collect() })?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
