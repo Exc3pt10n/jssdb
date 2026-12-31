@@ -181,6 +181,7 @@ pub fn append_private(dir: &Path, name: &str, text: &str) -> Result<(), String> 
     let path = dir.join(name);
     let failed = |e: io::Error| format!("{}: {e}", path.display());
     let mut file = if path.exists() { fs::OpenOptions::new().append(true).open(&path) } else { create_private(&path) }.map_err(failed)?;
+    same_owner(&path, Some(dir)).map_err(failed)?;
     // A crash can leave half a line, which must not spoil the next one.
     let whole = fs::read(&path).map_err(failed)?.last().is_none_or(|b| *b == b'\n');
     let text = if whole { text.to_string() } else { format!("\n{text}") };
