@@ -57,7 +57,7 @@ Name: "{#Beispiel}"; Tasks: beispiel; Flags: uninsneveruninstall
 
 [Icons]
 Name: "{group}\Anleitung zu JSSDB"; Filename: "{app}\Anleitung.html"
-Name: "{group}\Beispiel im Browser öffnen"; Filename: "{app}\bin\jssdb.exe"; Parameters: "app starten ""{#Beispiel}"""; WorkingDir: "{#Beispiel}"; Tasks: beispiel
+Name: "{group}\Beispiel im Browser starten"; Filename: "{app}\bin\jssdb.exe"; Parameters: "app starten ""{#Beispiel}"""; WorkingDir: "{#Beispiel}"; Tasks: beispiel
 Name: "{group}\JSSDB deinstallieren"; Filename: "{uninstallexe}"
 
 [Run]

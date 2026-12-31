@@ -11,6 +11,7 @@ root=$(cd "$here/../.." && pwd)
 target=x86_64-pc-windows-gnu
 iscc=${ISCC:-"${WINEPREFIX:-$HOME/.wine}/drive_c/Program Files (x86)/Inno Setup 6/ISCC.exe"}
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+export LC_ALL=C.UTF-8 # for umlauts in names of files
 export WINEDEBUG=${WINEDEBUG:--all}
 cd "$root"
 
@@ -43,6 +44,8 @@ printf '/daten/\n/datenbank/\n' > "$pack/beispiel/.gitignore"
 wine "$pack/jssdb.exe" app anleitung "$(winepath -w "$pack/beispiel")"
 wine "$pack/jssdb.exe" app pruefen "$(winepath -w "$pack/beispiel")"
 
+# Without this Wine hides .gitignore from Inno Setup.
+wine reg add 'HKCU\Software\Wine' /v ShowDotFiles /d Y /f > /dev/null
 wine "$iscc" /Qp "/DAppVersion=$number" "/DAppStand=$build" "/DAppCommit=$commit" \
   "/DPaket=$(winepath -w "$pack")" "/DAusgabe=$(winepath -w "$out")" "$(winepath -w "$here/setup.iss")"
 ls -l "$out"
