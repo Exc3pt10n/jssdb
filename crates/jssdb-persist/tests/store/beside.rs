@@ -30,7 +30,7 @@ fn changes_during_a_checkpoint_are_kept() {
     for seed in 0..400 {
         let (disk, mut r) = (lazy(seed * 2), Rng(seed));
         let (mut s, mut model) = (disk.open().unwrap(), Database::default());
-        let mut some = |s: &mut Store, model: &mut Database, r: &mut Rng, n: usize| {
+        let some = |s: &mut Store, model: &mut Database, r: &mut Rng, n: usize| {
             for _ in 0..n {
                 let o = op(r, model, 12);
                 if matches!(o, Op::Checkpoint) {
