@@ -1,7 +1,7 @@
 //! Whole projects, from a file nobody described to reports.
 
 use jssdb_persist::Store;
-use jssdb_platform::{Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask};
+use jssdb_platform::{Assistant, Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1423,4 +1423,135 @@ fn two_backups_in_one_second_do_not_collide() {
         f.ok(&["sichern", "@p", "@s"]);
     }
     assert_eq!(fs::read_dir(f.0.join("s")).unwrap().count(), 3);
+}
+
+/// Ask the access for assistants, each question with the name of a tool and one argument.
+fn ask_tools(f: &Folder, roles: &[&str], questions: &[(&str, &str, &str)]) -> Vec<(String, bool)> {
+    let assistant = Assistant::new(&f.0.join("p"), None, roles.iter().map(|r| r.to_string()).collect()).unwrap();
+    let ask = |(tool, name, value): &(&str, &str, &str)| {
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {*name: value}}}).to_string()
+    };
+    let mut out = Vec::new();
+    assistant.serve(questions.iter().map(ask).collect::<Vec<_>>().join("\n").as_bytes(), &mut out).unwrap();
+    let answer = |line: &str| {
+        let a: serde_json::Value = serde_json::from_str(line).unwrap();
+        match a["error"]["message"].as_str() {
+            Some(e) => (e.to_string(), false),
+            None => (a["result"]["content"][0]["text"].as_str().unwrap().to_string(), a["result"]["isError"] == false),
+        }
+    };
+    let answers: Vec<_> = String::from_utf8(out).unwrap().lines().map(answer).collect();
+    assert_eq!(answers.len(), questions.len());
+    answers
+}
+
+#[test]
+fn assistants_shake_hands_and_see_only_tools_they_can_use() {
+    let f = with_roles();
+    let talk = |roles: &[&str], text: &str| {
+        let a = Assistant::new(&f.0.join("p"), None, roles.iter().map(|r| r.to_string()).collect()).unwrap();
+        let mut out = Vec::new();
+        a.serve(text.as_bytes(), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        out.lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<serde_json::Value>>()
+    };
+    let hello = |version: &str| format!("{{\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{version}\"}}}}\n");
+    let all = talk(&[], &format!(
+        "{}{}{{\"method\":\"notifications/initialized\"}}\r\n\n{{\"id\":\"x\",\"method\":\"server/discover\"}}\nno\n[]\n{{\"id\":2,\"method\":\"ping\"}}",
+        hello("2025-06-18"), hello("2099-01-01")
+    ));
+    assert_eq!(all.len(), 6);
+    assert_eq!((&all[0]["result"]["protocolVersion"], &all[1]["result"]["protocolVersion"]), (&"2025-06-18".into(), &"2025-11-25".into()));
+    assert_eq!((&all[2]["id"], &all[2]["error"]["code"]), (&"x".into(), &(-32601).into()));
+    assert_eq!((&all[3]["error"]["code"], &all[4]["error"]["code"]), (&(-32700).into(), &(-32600).into()));
+    assert_eq!(all[5]["result"], serde_json::json!({}));
+    for (roles, want) in [
+        (&[][..], &["modell", "datei"][..]),
+        (&["nord"], &["modell", "datei", "bericht"]),
+        (&["nord", "alles"], &["modell", "datei", "bericht", "tabellen", "abfrage"]),
+    ] {
+        let tools = talk(roles, "{\"id\":1,\"method\":\"tools/list\"}").remove(0)["result"]["tools"].take();
+        assert_eq!(tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(), want);
+    }
+    assert!(Assistant::new(&f.0.join("p"), None, vec!["sued".into()]).err().unwrap().contains("die Rolle 'sued' gibt es nicht"));
+}
+
+#[test]
+fn assistants_without_a_role_see_the_model_and_no_data() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    f.ok(&["nutzer", "@p", "anna", "--rollen", "nord"]);
+    f.write("p/docker.yaml", "passwort: geheim123");
+    f.write("p/deploy/x.yaml", "passwort: geheim123");
+    let questions = [
+        ("modell", "", ""), ("datei", "name", "tabellen/a.yaml"), ("bericht", "name", "summe"), ("abfrage", "sql", "SELECT menge FROM a"), ("tabellen", "", ""),
+        ("datei", "name", "zugang/nutzer.yaml"), ("datei", "name", "docker.yaml"), ("datei", "name", "deploy/x.yaml"),
+        ("datei", "name", "daten/a.csv"), ("datei", "name", "tabellen/../zugang/nutzer.yaml"), ("datei", "", ""),
+    ];
+    let a = ask_tools(&f, &[], &questions);
+    assert!(a[0].1 && a[0].0.starts_with("Das Modell ist in Ordnung.") && a[0].0.contains("a, Bestand je produkt, region, monat"), "{}", a[0].0);
+    assert!(a[0].0.contains("s vereint a; Merkmale: produkt, region, monat, gruppe; Kennzahlen: menge"), "{}", a[0].0);
+    assert!(a[0].0.contains("umrechnungen/a.sql") && !a[0].0.contains("nutzer") && !a[0].0.contains("docker"), "{}", a[0].0);
+    assert!(a[1].1 && a[1].0.starts_with("tabelle: a\n"));
+    assert!(a[2..5].iter().all(|a| a.0 == "unknown tool"), "{a:?}");
+    for (text, fine) in &a[5..] {
+        assert!(!fine && !text.contains("argon2") && !text.contains("geheim123"), "{text}");
+    }
+
+    // Mistakes are named, and the rest is still there. Where the project is stays unknown.
+    f.change("p/berichte/summe.yaml", "zeilen: [monat]", "zeilen: [mont]");
+    let a = ask_tools(&f, &["alles"], &[("modell", "", ""), ("bericht", "name", "summe")]);
+    assert!(a[0].1 && a[0].0.starts_with("1 Fehler im Modell") && a[0].0.contains("meinst du 'monat'") && a[0].0.contains("geheim auf s"), "{}", a[0].0);
+    assert!(!a[1].1 && a[1].0.contains("meinst du 'monat'"));
+    f.change("p/berichte/summe.yaml", "mont", "monat");
+    f.write("p/.alt/vollstaendig", "");
+    let a = ask_tools(&f, &[], &[("modell", "", "")]);
+    assert!(!a[0].1 && a[0].0.starts_with("PROJEKT: hier wird gerade"), "{}", a[0].0);
+}
+
+#[test]
+fn assistants_see_the_data_of_their_roles_but_neither_users_nor_drafts() {
+    let f = with_roles();
+    let a = ask_tools(&f, &["alles"], &[("bericht", "name", "summe"), ("tabellen", "", "")]);
+    assert!(a.iter().all(|a| a.0.contains("noch keine Daten")) && !f.0.join("p/datenbank").exists());
+    f.ok(&["ausfuehren", "@p"]);
+    let a = ask_tools(&f, &["nord"], &[("bericht", "name", "summe"), ("bericht", "name", "geheim"), ("abfrage", "sql", "SELECT menge FROM a")]);
+    assert_eq!(a[0], ("monat   menge\n1      10.101".into(), true));
+    assert!(!a[1].1 && a[1].0.ends_with("Freigegeben sind: summe") && a[2].0 == "unknown tool", "{a:?}");
+    assert!(!ask_tools(&f, &["lader"], &[("bericht", "name", "summe")])[0].1);
+
+    // Entries of a user, one of them in a draft.
+    let (p, dir) = (Project::read(&f.0.join("p")).unwrap().0, f.0.join("p/datenbank"));
+    let mut store = Store::open(&dir).unwrap();
+    for (version, seen, new) in [("plan", "", "5"), (&jssdb_platform::draft("plan", "anna"), "5", "77")] {
+        let e = Entry { planning: "plan", version, key: vec![Some("A".into()), Some("1".into())], seen, new, user: "anna" };
+        enter(&p, &e, &Reach::All, &mut store).unwrap_or_else(|_| panic!("{version}"));
+    }
+    let a = ask_tools(&f, &["alles"], &[("bericht", "name", "summe"), ("modell", "", "")]);
+    assert!(a[0].0.contains("anderswo geöffnet") && a[1].1, "{a:?}");
+    drop(store);
+    let before = f.query("SELECT COUNT(*) FROM plan_journal");
+    let a = ask_tools(&f, &["alles"], &[
+        ("abfrage", "sql", "SELECT * FROM plan_journal"), ("abfrage", "sql", "SELECT nutzer FROM plattform_laeufe"), ("tabellen", "", ""),
+        ("abfrage", "sql", "DELETE FROM a"), ("abfrage", "sql", "DROP TABLE a"), ("abfrage", "sql", "SELECT produkt, menge FROM a ORDER BY menge LIMIT 2"),
+    ]);
+    assert!(a[0].1 && a[0].0.starts_with("Zeilen: 1\nversion\tprodukt\tmonat\tdifferenz\tzeit\nplan\tA\t1\t5\t"), "{}", a[0].0);
+    assert!(!a[1].1 && !a[3].1 && !a[4].1, "{a:?}");
+    assert!(a[2].0.contains("plan_journal (1 Zeilen)") && !a[2].0.contains("nutzer"), "{}", a[2].0);
+    assert_eq!(a[5].0, "Zeilen: 2\nprodukt\tmenge\nA\t1\nA\t10");
+    assert_eq!((f.query("SELECT COUNT(*) FROM plan_journal"), f.query("SELECT COUNT(*) FROM a")), (before, vec!["5".into()]));
+}
+
+#[test]
+fn projects_offer_the_model_to_assistants_and_never_data() {
+    let f = sales();
+    let offer = f.read("p/.mcp.json");
+    let json: serde_json::Value = serde_json::from_str(&offer).unwrap();
+    assert_eq!(json["mcpServers"]["jssdb"]["args"], serde_json::json!(["app", "mcp", "."]));
+    f.write("p/.mcp.json", "eigene");
+    f.ok(&["anleitung", "@p"]);
+    assert_eq!(f.read("p/.mcp.json"), "eigene");
+    std::fs::remove_file(f.0.join("p/.mcp.json")).unwrap();
+    f.ok(&["anleitung", "@p"]);
+    assert_eq!(f.read("p/.mcp.json"), offer);
 }
