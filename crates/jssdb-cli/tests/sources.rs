@@ -50,11 +50,18 @@ impl Server {
             .args(["-U", "admin", "-A", "scram-sha-256", "-E", "UTF8", "--locale=C", "--no-sync", "--pwfile"])
             .arg(dir.join("pw")).arg("-D").arg(&data).status().unwrap();
         assert!(done.success());
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let s = Server { bin, dir, port };
-        s.append("postgresql.conf", &format!("\nport = {port}\nlisten_addresses = '127.0.0.1,127.0.0.2'\nunix_socket_directories = ''\nfsync = off\n"));
+        let mut s = Server { bin, dir, port: 0 };
+        s.append("postgresql.conf", "\nlisten_addresses = '127.0.0.1,127.0.0.2'\nunix_socket_directories = ''\nfsync = off\n");
         s.append("pg_hba.conf", "\nhost all all 127.0.0.2/32 scram-sha-256\nhost all all 127.0.0.1/32 scram-sha-256\n");
-        s.control(&["start", "-w"]);
+        // Another program can take a free port before PostgreSQL does.
+        for attempt in 1.. {
+            s.port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            s.append("postgresql.conf", &format!("port = {}\n", s.port));
+            if s.try_control(&["start", "-w"]) {
+                break;
+            }
+            assert!(attempt < 5, "{}", s.log());
+        }
         s.sql(&format!("CREATE ROLE leser LOGIN PASSWORD '{}'", PASSWORD.replace('\'', "''")));
         Some(s)
     }
@@ -65,10 +72,18 @@ impl Server {
         fs::write(path, old + text).unwrap();
     }
 
+    fn log(&self) -> String {
+        fs::read_to_string(self.dir.join("log")).unwrap_or_default()
+    }
+
     fn control(&self, args: &[&str]) {
+        assert!(self.try_control(args), "{}", self.log());
+    }
+
+    fn try_control(&self, args: &[&str]) -> bool {
         let mut c = postgres_command(&self.bin.join("pg_ctl"));
         c.args(args).arg("-D").arg(self.dir.join("data")).arg("-l").arg(self.dir.join("log")).stderr(Stdio::null());
-        assert!(c.status().unwrap().success(), "{}", fs::read_to_string(self.dir.join("log")).unwrap_or_default());
+        c.status().unwrap().success()
     }
 
     fn client(&self) -> Client {

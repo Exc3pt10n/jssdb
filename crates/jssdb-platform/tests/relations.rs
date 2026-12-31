@@ -95,6 +95,30 @@ fn relations_between_types_become_a_chain() {
 }
 
 #[test]
+fn what_a_chain_leaves_out_is_said() {
+    let text = "Typ A;Objekt A;Verknüpfung;Typ B;Objekt B\nWerk;W1;umfasst;Halle;H1\nWerk;W1;umfasst;Halle;H2\nHalle;H1;beherbergt;Maschine;M1\n\
+        Halle;H1;beherbergt;Maschine;M2\nHalle;H4;beherbergt;Maschine;M4\nMaschine;M1;gewartet von;Team;T1\nMaschine;M2;gewartet von;Team;T1\n\
+        Maschine;M4;gewartet von;Team;T2\nMaschine;M1;geprüft von;Team;T3\n";
+    let c = Case::new("anlagen", text);
+    assert!(c.said.contains("folgt 'gewartet von', nicht: geprüft von"), "{}", c.said);
+    assert!(c.said.contains("beginnt bei Werk.") && c.said.contains("1 von 3 Halle (H4), 1 von 3 Maschine (M4), 2 von 3 Team (T2, T3)"), "{}", c.said);
+    // If everything is reached by the only way, there is nothing to say.
+    let c = Case::new("anlagen", MACHINES);
+    assert!(!c.said.contains("beginnt bei") && !c.said.contains("mehrere Beziehungen"), "{}", c.said);
+}
+
+#[test]
+fn trees_get_along_with_all_names_and_with_things_above_themselves() {
+    // A figure has the name that the tree needs.
+    let c = Case::new("teile", "Teil;gehört zu;Knoten\na;;0,5\nb;a;1,5\nc;a;2,5\nd;b;1,5\ne;b;4,5\n");
+    assert!(c.said.contains("Eine Hierarchie schlage ich nicht vor") && c.file("hierarchien/teile_struktur.yaml").is_empty(), "{}", c.said);
+    // Z1 names itself.
+    let c = Case::new("lager", "Art 1;Nr 1;Art 2;Nr 2\nZone;Z1;Zone;Z1\nZone;Z1;Zone;Z2\nZone;Z1;Zone;Z3\nZone;Z2;Regal;R1\nZone;Z2;Regal;R2\nZone;Z3;Regal;R3\nRegal;R1;Fach;F1\nRegal;R1;Fach;F2\nRegal;R2;Fach;F3\nRegal;R3;Fach;F4\n");
+    let out = c.report(&["lager_kette_bericht"]);
+    assert!(out.iter().any(|l| l.starts_with("Z1 3 4")) && out.iter().any(|l| l.starts_with("Z2 2 3")), "{out:#?}{}", c.said);
+}
+
+#[test]
 fn relations_in_both_directions_count_once() {
     let head = MACHINES.lines().next().unwrap();
     let mut text = format!("{head}\n");

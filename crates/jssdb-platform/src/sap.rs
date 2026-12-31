@@ -114,9 +114,10 @@ impl<'a> Rows<'a> {
                 continue;
             }
             let all = self.count(name);
-            let Some(most) = all.iter().max_by_key(|(_, n)| **n).map(|(v, _)| *v) else { continue };
+            // Without any value there is nothing to choose from.
+            let Some(most) = all.iter().filter(|(v, _)| !v.is_empty()).max_by_key(|(_, n)| **n).map(|(v, _)| *v) else { continue };
             // An export through a spreadsheet loses the zeros in front.
-            let value = all.keys().copied().find(|v| *v == wanted || !wanted.is_empty() && v.trim_start_matches('0') == wanted.trim_start_matches('0')).unwrap_or(most);
+            let value = all.keys().copied().find(|v| !wanted.is_empty() && v.trim_start_matches('0') == wanted.trim_start_matches('0')).unwrap_or(most);
             if all.len() > 1 {
                 let found: Vec<_> = all.keys().map(|v| format!("'{v}'")).collect();
                 questions.push(format!("Es gibt mehrere {what}: {}. Ich nehme nur '{value}'. Stimmt das?", found.join(", ")));
