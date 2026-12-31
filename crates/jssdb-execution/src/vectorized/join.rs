@@ -501,13 +501,15 @@ impl<'a> Exec<'a> {
     fn estimate(&self, pipelines: &[Pipeline<'a>], few: usize, max: usize) -> Result<Option<usize>> {
         let batch = self.opts.batch;
         let mut sum = 0;
+        let mut window = Window::default();
         for p in pipelines {
+            window.leave();
             let kept: Vec<_> = (0..p.batches(batch)).filter(|i| !p.pruned(*i, batch)).collect();
             let few = few.min(kept.len());
             let mut found = 0;
             for i in 0..few {
                 self.cancel.check()?;
-                let Some(b) = p.read(kept[i * kept.len() / few], self.opts) else { continue };
+                let Some(b) = p.read(kept[i * kept.len() / few], self.opts, &mut window)? else { continue };
                 let r = p.apply(0, b, self.opts, self.cancel, &mut |b| {
                     found += k::count(&b.sel) as usize;
                     // Any error ends it. A real one comes back when the pipeline runs.
@@ -579,8 +581,10 @@ impl<'a> Exec<'a> {
     fn build_side(&self, all: Vec<Pipeline<'a>>, types: &[Option<DataType>], probe_rows: usize) -> Result<(Vec<Vector<'a>>, Held<'a>, usize)> {
         if let [Pipeline { source: Source::Table { cols, rows, .. }, ops, .. }] = &all[..]
             && ops.is_empty()
+            && cols.iter().flatten().all(|c| !c.streamed)
         {
             // A whole table is used where it is.
+            let cols: Vec<Option<&'a Column>> = cols.iter().map(|c| c.map(|c| c.column)).collect();
             let listed = 2 * rows <= probe_rows;
             let unused = || Vector { data: Data::Unused, valid: None };
             let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| {

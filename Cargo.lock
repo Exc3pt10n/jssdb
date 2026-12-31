@@ -1283,6 +1283,7 @@ name = "jssdb-persist"
 version = "0.1.0"
 dependencies = [
  "jssdb-execution",
+ "jssdb-hardware",
  "jssdb-jqir",
  "jssdb-storage",
  "jssdb-types",
