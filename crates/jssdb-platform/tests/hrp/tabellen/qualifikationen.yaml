@@ -1,0 +1,6 @@
+tabelle: qualifikationen
+art: bestand
+schluessel: [qualifikation, gueltig_ab]
+felder: [gueltig_bis, qualifikation_name]
+gilt: {von: gueltig_ab, bis: gueltig_bis}
+aus: umrechnungen/qualifikationen.sql

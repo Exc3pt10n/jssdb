@@ -202,6 +202,9 @@ impl Engine {
     ) -> Result<(QueryResult, Trace)> {
         let threads = (self.options.threads / running.max(1)).max(1);
         cancel.check()?;
+        if let Some((plan, db)) = self.recursions(plan, db, threads, cancel)? {
+            return self.execute_beside(running, &plan, &db, cancel);
+        }
         let mut explored = false;
         self.load(plan, db, cancel)?;
         let (better, e, on_gpu) = self.prepare(plan, db);
@@ -286,6 +289,9 @@ impl Engine {
         cancel: &Cancel,
     ) -> Result<Option<(QueryResult, Trace)>> {
         cancel.check()?;
+        if let Some((plan, db)) = self.recursions(plan, db, self.options.threads, cancel)? {
+            return self.execute_on_with(kind, &plan, &db, cancel);
+        }
         self.load(plan, db, cancel)?;
         let (better, e, on_gpu) = self.prepare(plan, db);
         let split = Split::new(&better, db);
@@ -305,8 +311,18 @@ impl Engine {
         })
     }
 
+    /// Compute what a plan needs before its root, on the backend that runs everything.
+    fn recursions(&self, plan: &ValidatedPlan, db: &Database, threads: usize, cancel: &Cancel) -> Result<Option<(ValidatedPlan, Database)>> {
+        jssdb_execution::recursions(plan, db, self.vectorized(threads), self.options.limits, cancel)
+    }
+
     /// What each backend is predicted to cost for a plan, in nanoseconds.
+    /// Recursive parts are computed for that, since their size decides about the rest.
     pub fn predictions(&self, plan: &ValidatedPlan, db: &Database) -> Vec<Candidate> {
+        if !plan.plan().recursions.is_empty() {
+            let computed = self.recursions(plan, db, self.options.threads, &Cancel::new());
+            return computed.ok().flatten().map_or(Vec::new(), |(plan, db)| self.predictions(&plan, &db));
+        }
         // Whatever is wrong with the data, running the query will tell.
         let _ = self.load(plan, db, &Cancel::new());
         let (better, e, on_gpu) = self.prepare(plan, db);
@@ -480,13 +496,13 @@ impl Split {
         if std::ptr::eq(n, plan.root()) {
             return Some(Split { aggregate: plan.clone(), above: None });
         }
-        let root = |root: Node| Plan { tables: plan.plan().tables.clone(), root };
+        let root = |root: Node| Plan { root, ..plan.plan().clone() };
         let aggregate = validate(root(n.clone()), db).ok()?;
         let fields = &aggregate.output_schema().fields;
         let all: Vec<usize> = (0..fields.len()).collect();
         let above = replace_aggregate(plan.root(), &scan(INNER, &all));
         let tables = vec![(INNER.to_string(), aggregate.output_schema().fingerprint())];
-        Some(Split { aggregate, above: Some(Plan { tables, root: above }) })
+        Some(Split { aggregate, above: Some(Plan { tables, recursions: vec![], root: above }) })
     }
 }
 

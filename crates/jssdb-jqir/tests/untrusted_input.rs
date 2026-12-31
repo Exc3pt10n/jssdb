@@ -1,6 +1,6 @@
 //! Malformed input must be rejected with an error, never a panic.
 use jssdb_jqir::{build::*, *};
-use jssdb_types::{DataType::*, Field, Schema};
+use jssdb_types::{DataType::*, Field, Meaning, Schema};
 
 struct One(Schema);
 impl Catalog for One {
@@ -26,6 +26,8 @@ fn sample() -> Plan {
             ("w", text_fn(TextFn::ByteLength, text_fn(TextFn::Lower, text_fn(TextFn::Upper, col(2))))),
             ("q", date_part(DatePart::QuarterStart, date_part(DatePart::WeekStart, col(0)))),
             ("m", date_part(DatePart::Month, col(0))),
+            ("t", concat(concat(to_text(Meaning::Plain, float(1.5)), to_text(Meaning::Date, col(0))),
+                concat(to_text(Meaning::Timestamp, col(0)), to_text(Meaning::Decimal(18), col(0))))),
             ("l", text_fn(TextFn::ByteLength, text_fn(TextFn::Substring { skip: 1, take: 300 }, col(2)))),
             ("r", text_fn(TextFn::ByteLength, text_fn(TextFn::replace("(a+)b", "\\1\n").unwrap(), col(2)))),
         ])
@@ -151,4 +153,34 @@ fn mutation_fuzz() {
     }
     println!("{parsed} mutants parsed, {valid} validated");
     assert!(parsed > 1000 && valid > 100);
+}
+
+#[test]
+fn recursive_tables() {
+    let c = catalog();
+    let first = scan("t", &[0]);
+    let step = scan("r", &[0]).filter(cmp(CmpOp::Lt, col(0), int(9))).project(vec![("a", arith(ArithOp::Add, col(0), int(1)))]);
+    let plan = |name: &str, step: Node, root: Node| {
+        let mut p = root.into_plan(&c);
+        p.tables = scan("t", &[0]).into_plan(&c).tables;
+        p.recursions = vec![Recursion { name: name.into(), distinct: true, first: first.clone(), step }];
+        p
+    };
+    let p = plan("r", step.clone(), scan("r", &[0]));
+    assert_eq!(parse(&print(&p)).unwrap(), p);
+    assert_eq!(decode(&encode(&p)).unwrap(), p);
+    let v = validate(p.clone(), &c).unwrap();
+    // The recursion may add a NULL, whatever the first part says.
+    assert!(v.output_schema().fields[0].nullable);
+    let bytes = encode(&p);
+    (0..bytes.len()).for_each(|n| drop(decode(&bytes[..n])));
+    assert!(decode(&[&bytes[..], &[0]].concat()).is_err());
+    for (p, says) in [
+        (plan("t", step.clone(), scan("t", &[0])), "already is a table"),
+        (plan("r", scan("t", &[1]), scan("r", &[0])), "different columns"),
+        (plan("r", scan("q", &[0]), scan("r", &[0])), "not a declared dependency"),
+    ] {
+        let e = validate(p, &c).unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+    }
 }

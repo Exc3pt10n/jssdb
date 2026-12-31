@@ -63,6 +63,11 @@ impl Drop for Folder {
     }
 }
 
+/// The rights of somebody with these roles, where neither the name nor the data decide.
+fn rights_of<'a>(p: &'a Project, roles: &[String]) -> Rights<'a> {
+    Rights::of(p, roles, "", &jssdb_storage::Database::default())
+}
+
 const SALES: &str = "\u{feff}Buchungsdatum;Produkt-Nr;Produktname;Region;Menge;Umsatz (€)
 05.01.2027;0010;Schraube;Nord;100;1.250,50
 05.01.2027;0020;Mutter;Nord;50;80,00
@@ -441,7 +446,7 @@ fn write_examples(text: &str, f: &Folder) -> usize {
 #[test]
 fn the_documented_example_works() {
     let f = Folder::new("docs");
-    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 10);
+    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 11);
     f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -492,6 +497,20 @@ fn assistants_get_a_guide_whose_examples_work() {
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
     assert!(report.contains("A Apfel") && report.contains("1.001") && report.contains("Summe"), "{report}");
+
+    // A file beside it has relations: a unit with two positions, one person on both.
+    let days = std::fs::read_to_string(path.with_file_name("stichtage.md")).unwrap();
+    assert_eq!(write_examples(&days, &f), 4);
+    for (name, ty) in [("objekt", "text"), ("ziel", "text"), ("gueltig_ab", "datum"), ("gueltig_bis", "datum"), ("abteilung", "text"), ("stelle", "text"), ("person", "text")] {
+        f.write(&format!("p/merkmale/{name}.yaml"), format!("merkmal: {name}\ntyp: {ty}\n"));
+    }
+    f.write("p/tabellen/beziehungen_roh.yaml", "tabelle: beziehungen_roh\nart: rohdaten\ndatei: daten/b.csv\nlieferung: vollstaendig\nfelder: {objekt: text, ziel: text, gueltig_ab: datum, gueltig_bis: datum}\n");
+    f.write("p/umrechnungen/beziehungen.sql", "SELECT objekt, ziel, gueltig_ab, gueltig_bis FROM beziehungen_roh");
+    f.write("p/daten/b.csv", "objekt,ziel,gueltig_ab,gueltig_bis\nE,S1,20260101,99991231\nE,S2,20260101,99991231\nS1,P,20260101,\nS2,P,20260101,20260531\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let show = |day: &str| f.ok(&["bericht", "@p", "besetzung_verlauf", "--stichtag", day]);
+    let last = |text: String| text.lines().rfind(|l| !l.starts_with("Gesamt: ")).unwrap().split_whitespace().rev().take(2).collect::<Vec<_>>().join(" ");
+    assert_eq!((last(show("2026-05-31")), last(show("2026-06-01"))), ("1 2".into(), "1 1".into()));
 }
 
 fn entry<'a>(key: [&str; 2], seen: &'a str, new: &'a str) -> Entry<'a> {
@@ -560,7 +579,7 @@ fn sums_are_spread_over_the_cells_below() {
     assert!(done.contains("mit den Anteilen der übrigen"), "{done}");
     assert_eq!(plan(&store), [[11, 0, 1], [100, 0, 10], [10000, 0, 1000]]);
     // Nothing goes to cells that somebody may not see, nor does the sum tell of them.
-    let reach = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    let reach = rights_of(&p, &["obst".into()]).planning(&p, "plan");
     assert!(matches!(put([None, Some("1")], "10.111", "5", &reach, &mut store), Err(Refused::Changed(m)) if m.contains("auf 11 ")));
     put([None, None], "12", "24", &reach, &mut store).unwrap();
     assert_eq!(plan(&store), [[22, 0, 2], [100, 0, 10], [10000, 0, 1000]]);
@@ -640,14 +659,14 @@ fn locks_hold_and_entries_can_be_taken_back() {
     lock("plan", plan, "plan", None, false, "x", &mut store).unwrap();
 
     // Not over the head of somebody who changed it since, nor without rights.
-    let reach = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    let reach = rights_of(&p, &["obst".into()]).planning(&p, "plan");
     assert!(matches!(take_back(&p, "plan", "plan", &whole, &reach, "x", &mut store), Err(Refused::Wrong(m)) if m.contains("keine Rechte")));
     enter(&p, &entry(Some("A"), Some("1"), "5", "6"), all, &mut store).unwrap();
     assert!(matches!(take_back(&p, "plan", "plan", &mine, all, "x", &mut store), Err(Refused::Changed(_))));
     assert_eq!(total(&store), 11106);
 
     // Only who sees everything may lock.
-    let may = |roles: &[&str]| Rights::of(&p, &roles.iter().map(|r| r.to_string()).collect::<Vec<_>>()).lock(&p, "plan");
+    let may = |roles: &[&str]| rights_of(&p, &roles.iter().map(|r| r.to_string()).collect::<Vec<_>>()).lock(&p, "plan");
     assert!(may(&["alles"]) && !may(&["obst"]) && !may(&["nord"]));
 }
 
@@ -686,7 +705,7 @@ fn drafts_are_private_until_they_are_published() {
     let plan = &p.plannings["plan"];
     lock("plan", plan, "plan", Some(&Value::Int64(1)), true, "x", &mut store).unwrap();
     assert!(set(&anna, "A", "1", "25", "5", &mut store).is_err());
-    let few = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    let few = rights_of(&p, &["obst".into()]).planning(&p, "plan");
     let state = see(&anna, &few, &store).state;
     assert!(matches!(publish(&p, "plan", &anna, &state, (&few, &few), "x", &mut store), Err(Refused::Wrong(_))));
     let state = see(&anna, all, &store).state;
@@ -746,7 +765,7 @@ Summe               11.111
     let p = Project::read(&f.0.join("p")).unwrap().0;
     let store = Store::open(f.0.join("p/datenbank")).unwrap();
     // A role that sees a node sees what is below it.
-    let reach = Rights::of(&p, &["nord".into()]).report(&p, "summe");
+    let reach = rights_of(&p, &["nord".into()]).report(&p, "summe");
     let r = report(&p, "summe", &reach, store.database()).unwrap();
     assert_eq!(r.lines.iter().map(|(k, _)| r.head(k).join("")).collect::<Vec<_>>(), ["Essen", "Frisch", "A"]);
     assert_eq!(r.places, [(0, true), (1, true), (2, false)]);
@@ -764,8 +783,6 @@ fn hierarchies_come_from_tables_too() {
         f.write(&format!("p/merkmale/{n}.yaml"), format!("merkmal: {n}\ntyp: text\n"));
     }
     f.write("p/hierarchien/sortiment.yaml", "hierarchie: sortiment\nmerkmal: produkt\ntabelle: h\n");
-    assert!(f.app(&["ausfuehren", "@p"]).unwrap_err().contains("weil die Hierarchie aus einer Tabelle kommt"));
-    f.change("p/rollen/nord.yaml", "sortiment: [Frisch]", "produkt: [A]");
     f.ok(&["ausfuehren", "@p"]);
     let want = "sortiment   menge\nAlles      11.111\n  B         1.111\n    B       1.100\n    A          11\n  X Rest   10.000\n    C      10.000\nSumme      11.111\n";
     assert_eq!(f.ok(&["bericht", "@p", "summe"]), want);
@@ -860,7 +877,7 @@ fn a_sum_is_spread_below_a_node() {
     assert!(matches!(put("Frisch", Some("1"), "22", "1", all, &mut store), Err(Refused::Changed(_))));
     assert!(matches!(put("Gibts nicht", None, "", "1", all, &mut store), Err(Refused::Wrong(m)) if m.contains("den Knoten")));
     // Whoever sees only a part spreads only over that.
-    let few = Rights::of(&p, &["nord".into()]).planning(&p, "plan");
+    let few = rights_of(&p, &["nord".into()]).planning(&p, "plan");
     put("Essen", Some("1"), "30", "31", &few, &mut store).unwrap();
     assert_eq!(show(&few, &store), ["0 Essen: 31 3 34", "1 Frisch: 31 3 34", "2 A 31 3 34"]);
     assert!(show(all, &store)[0].starts_with("0 Essen: 231 "));
@@ -937,7 +954,7 @@ fn reports_show_what_is_planned() {
         "(leer) 1 10000 - 10000 - 10000", "(leer) Summe 10000 - 10000 - 10000",
         "Summe  11111 55 11056 60 11051",
     ]);
-    let few = Rights::of(&p, &["obst".into()]).report(&p, "summe");
+    let few = rights_of(&p, &["obst".into()]).report(&p, "summe");
     assert_eq!(show(&p, &few).1, ["Obst 1 11 15 -4 20 -9", "Obst Summe 11 15 -4 20 -9", "Summe  11 15 -4 20 -9"]);
     let p = with("[produkt]", "spalten: monat\nplan: {plan: plan}\n");
     assert_eq!(show(&p, &Reach::All).1, ["A 11 15 - - - -", "B 100 - 1000 - - 40", "C 10000 - - - - -"]);
@@ -1645,7 +1662,7 @@ fn roles_limit_the_rows_behind_every_sum() {
     let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
     let sums = |roles: &[&str], db: &jssdb_storage::Database| {
         let roles: Vec<String> = roles.iter().map(|r| r.to_string()).collect();
-        let reach = Rights::of(&p, &roles).report(&p, "summe");
+        let reach = rights_of(&p, &roles).report(&p, "summe");
         report(&p, "summe", &reach, db).unwrap().to_text().split_whitespace().skip(2).collect::<Vec<_>>().join(" ")
     };
     let db = store.database();
@@ -1654,11 +1671,11 @@ fn roles_limit_the_rows_behind_every_sum() {
     assert_eq!(sums(&["obst"], db), "1 11");
     assert_eq!(sums(&["nord", "obst"], db), "1 10.111");
     assert_eq!(sums(&["lader", "gibt_es_nicht"], db), "");
-    let rights = Rights::of(&p, &["nord".into()]);
+    let rights = rights_of(&p, &["nord".into()]);
     assert_eq!((rights.report(&p, "geheim"), rights.planning(&p, "plan"), rights.load()), (Reach::Nothing, Reach::Nothing, false));
 
     // In a planning, C has no group, so only those who see everything may see it.
-    let reach = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    let reach = rights_of(&p, &["obst".into()]).planning(&p, "plan");
     let entry = |key: &'static str, seen, new| Entry {
         planning: "plan", version: "plan", key: vec![Some(key.into()), Some("1".into())], seen, new, user: "x",
     };
@@ -1703,7 +1720,7 @@ fn values_of_roles_are_only_values() {
     f.ok(&["ausfuehren", "@p"]);
     let p = Project::read(&f.0.join("p")).unwrap().0;
     let store = Store::open(f.0.join("p/datenbank")).unwrap();
-    let reach = Rights::of(&p, &["nord".into()]).report(&p, "summe");
+    let reach = rights_of(&p, &["nord".into()]).report(&p, "summe");
     assert!(report(&p, "summe", &reach, store.database()).unwrap().lines.is_empty());
 }
 
@@ -1974,8 +1991,8 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
     let app = ask("GET", "/api/app", &a, "").1;
     assert!(app.contains("\"nutzer\":\"anna\",\"protokoll\":false,\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
-    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true,"Zusammen"],["summe","linien",false,null]],[["monat","monat","bereich"]]]]"#), "{app}");
-    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false,null],["summe","linien",false,null]],[["monat","monat","bereich"]]],["chef","chef",[["geheim","tabelle",false,null]],[]]]"#));
+    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true,"Zusammen"],["summe","linien",false,null]],[["monat","monat","bereich"]],null]]"#), "{app}");
+    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false,null],["summe","linien",false,null]],[["monat","monat","bereich"]],null],["chef","chef",[["geheim","tabelle",false,null]],[],null]]"#));
     // The sum of everything has only the rows that somebody may see.
     let total = |cookie: &str| ask("GET", "/api/gesamt?name=summe", cookie, "").1;
     assert!(total(&a).ends_with(r#""summen":[["menge","10.111"]]}"#) && total(&c).ends_with(r#""summen":[["menge","11.111"]]}"#), "{}", total(&a));
@@ -2498,7 +2515,7 @@ fn a_function_keeps_to_rights_and_locks() {
     // With all of `ist` in sight, the share would be another one.
     let f = with_function("SELECT i.produkt, i.monat, 100.0 * i.menge / s.summe AS menge FROM ist i CROSS JOIN (SELECT SUM(menge) AS summe FROM ist) s WHERE :prozent > 0");
     let mut t = Planned::of(&f);
-    let reach = Rights::of(&t.p, &["obst".into()]).planning(&t.p, "plan");
+    let reach = rights_of(&t.p, &["obst".into()]).planning(&t.p, "plan");
     t.run("plan", &["1"], &reach).unwrap();
     assert_eq!(t.cells("plan"), ["A 1 100"]);
     let plan = t.p.plannings["plan"].clone();
@@ -2593,7 +2610,7 @@ fn readers_lay_out_and_filter_a_report() {
     let rows = |rows: &[&str]| Some(rows.iter().map(|r| r.to_string()).collect::<Vec<_>>());
     let show = |rows, column: Option<Option<&str>>, filters: &[(&str, Limit)], reach: &Reach| {
         let filters = filters.iter().map(|(n, l)| (n.to_string(), l.clone())).collect();
-        chosen_report(&f, &Choice { rows, column: column.map(|c| c.map(String::from)), filters, sort: None, unit: None }, reach)
+        chosen_report(&f, &Choice { rows, column: column.map(|c| c.map(String::from)), filters, sort: None, unit: None, day: None }, reach)
     };
     let all = Reach::All;
     assert_eq!(show(None, None, &[], &all).unwrap(), "monat menge/1 10.111/2 1.000");
@@ -2605,7 +2622,7 @@ fn readers_lay_out_and_filter_a_report() {
     assert_eq!(show(None, None, &[("monat", range(None, Some("1"))), ("region", values_of(&["West"]))], &all).unwrap(), "monat menge/1 10");
     // Rights and filters hold together.
     let p = Project::read(&f.0.join("p")).unwrap().0;
-    let nord = Rights::of(&p, &["nord".into()]).report(&p, "summe");
+    let nord = rights_of(&p, &["nord".into()]).report(&p, "summe");
     assert_eq!(show(rows(&["region"]), None, &[("gruppe", values_of(&["Obst", "Brot"]))], &nord).unwrap(), "region menge/Nord 101");
     // What the model does not name for the report could show more than it is meant to.
     for (r, column, filters, message) in [
@@ -2620,9 +2637,9 @@ fn readers_lay_out_and_filter_a_report() {
         assert!(show(r, column, &filters, &all).unwrap_err().contains(message), "{message}");
     }
     let store = Store::open(f.0.join("p/datenbank")).unwrap();
-    let found = jssdb_platform::values(&p, "summe", "region", &nord, store.database()).unwrap();
+    let found = jssdb_platform::values(&p, "summe", "region", None, &nord, store.database()).unwrap();
     assert_eq!(found, (vec![("Nord".to_string(), "Nord".to_string())], false));
-    assert!(jssdb_platform::values(&p, "summe", "produkt", &all, store.database()).is_err());
+    assert!(jssdb_platform::values(&p, "summe", "produkt", None, &all, store.database()).is_err());
 }
 
 #[test]
@@ -2816,7 +2833,7 @@ Gesamt: umsatz 36
     f.ok(&["pruefen", "@p"]);
     let (p, _) = Project::read(&f.0.join("p")).unwrap();
     let store = Store::open(f.0.join("p/datenbank")).unwrap();
-    let reach = Rights::of(&p, &["neu".to_string()]).planning(&p, "plan");
+    let reach = rights_of(&p, &["neu".to_string()]).planning(&p, "plan");
     let m = mask(&p, "plan", "plan", &actual(&p, "plan", store.database()).unwrap(), &reach, store.database()).unwrap();
     assert!(!format!("{m:?}").contains("202612"), "{m:?}");
 }
@@ -2964,7 +2981,7 @@ fn a_planning_form_goes_to_excel_and_back() {
     assert_eq!(read(&other, &Reach::All, &mut store).unwrap().entries.len(), 1);
 
     // Rights and locks hold as in the form.
-    let fruit = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    let fruit = rights_of(&p, &["obst".into()]).planning(&p, "plan");
     let third = file(&store, &Reach::All);
     edited(&file(&store, &fruit), |_, rows| assert!(!rows.iter().flatten().any(|c| *c == "B")));
     let two = edited(&third, |sheet, rows| if sheet == "Planung" { set(rows, 1, 2, 1.0); set(rows, 2, 2, 3.0); });
@@ -3009,7 +3026,7 @@ fn a_submitted_version_is_closed_until_somebody_decides() {
     let plan = &p.plannings["plan"];
     let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
     // Whoever sees only some values can neither submit nor approve.
-    let may = |role: &str| Rights::of(&p, &[role.into()]).approve(&p, "plan");
+    let may = |role: &str| rights_of(&p, &[role.into()]).approve(&p, "plan");
     assert!(may("alles") && may("chef") && !may("obst") && !may("nord"));
     let who = |name, all, approves| Reviewer { name, all, approves };
     let (anna, chef, part) = (who("anna", true, false), who("chef", true, true), who("teil", false, false));
@@ -3060,7 +3077,7 @@ fn comments_are_seen_by_those_who_see_the_value() {
     let p = Project::read(&f.0.join("p")).unwrap().0;
     let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
     let ist = actual(&p, "plan", store.database()).unwrap();
-    let fruit = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
+    let fruit = rights_of(&p, &["obst".into()]).planning(&p, "plan");
     let form = |reach: &Reach, store: &Store| mask(&p, "plan", "plan", &ist, reach, store.database()).unwrap();
     let (all, some) = (form(&Reach::All, &store), form(&fruit, &store));
     comment("plan", "plan", &[Some("A"), Some("1")], " \"Neu\" & <b> ", &all, "anna", &mut store).unwrap();
@@ -3454,6 +3471,34 @@ Summe 24 kg
     wrong("p/kurse/geld.yaml", "faktor: kurs", "faktor: kurz", "kurse/geld.yaml:6: eine Dezimalzahl oder ganze Zahl 'kurz' gibt es dort nicht, meinst du 'kurs'");
     wrong("p/kurse/geld.yaml", "ab: ab", "ab: monat", "im Schlüssel der Tabelle das Merkmal 'monat'");
     wrong("p/tabellen/v.yaml", "umsatz: {typ: \"dezimal(15,2)\", einheit: {merkmal: waehrung}}", "umsatz: {typ: \"dezimal(15,2)\"}", "keine Kennzahl der Sicht hat ihre Einheit in 'waehrung'");
+}
+
+/// Without `zum` the rate of the day that is shown counts, in a course that of each of its days.
+#[test]
+fn rates_follow_the_day() {
+    let f = Folder::new("rate_days");
+    f.write("p/daten/v.csv", "konto,waehrung,saldo\n1,USD,100.00\n2,EUR,10.00\n");
+    f.write("p/daten/k.csv", "von,nach,ab,kurs\nUSD,EUR,2026-01-01,0.9\nUSD,EUR,2026-06-15,0.8\n");
+    for (name, fields) in [("v", "konto: ganzzahl, waehrung: text, saldo: \"dezimal(15,2)\""), ("k", "von: text, nach: text, ab: datum, kurs: \"dezimal(12,4)\"")] {
+        f.write(&format!("p/tabellen/{name}_roh.yaml"), format!("tabelle: {name}_roh\nart: rohdaten\ndatei: daten/{name}.csv\nfelder: {{{fields}}}\n"));
+    }
+    f.write("p/tabellen/v.yaml", "tabelle: v\nart: bestand\nschluessel: [konto]\nfelder: [waehrung]\nkennzahlen:\n  saldo: {typ: \"dezimal(15,2)\", einheit: {merkmal: waehrung}}\naus: umrechnungen/v.sql\n");
+    f.write("p/tabellen/k.yaml", "tabelle: k\nart: bestand\nschluessel: [von, nach, ab]\nkennzahlen: {kurs: \"dezimal(12,4)\"}\naus: umrechnungen/k.sql\n");
+    f.write("p/umrechnungen/v.sql", "SELECT konto, waehrung, saldo FROM v_roh");
+    f.write("p/umrechnungen/k.sql", "SELECT von, nach, ab, kurs FROM k_roh");
+    for (n, ty) in [("konto", "ganzzahl"), ("ab", "datum"), ("waehrung", "text"), ("von", "text"), ("nach", "text")] {
+        f.write(&format!("p/merkmale/{n}.yaml"), format!("merkmal: {n}\ntyp: {ty}\n"));
+    }
+    f.write("p/kurse/geld.yaml", "kurse: geld\nmerkmal: waehrung\ntabelle: k\nvon: von\nnach: nach\nfaktor: kurs\nab: ab\n");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [v]\n");
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [konto]\nkennzahlen: [saldo]\nstichtag: waehlbar\nverlauf: {schritt: monat, anzahl: 3}\numrechnung: {kurse: geld, in: EUR}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let day = jssdb_types::time::parse_date("2026-07-10");
+    let on = |column| chosen_report(&f, &Choice { day, column, ..Choice::default() }, &Reach::All).unwrap();
+    let course = on(None);
+    assert!(course.contains("1 90,00 EUR 80,00 EUR 80,00 EUR/2 10,00 EUR 10,00 EUR 10,00 EUR"), "{course}");
+    let one = on(Some(None));
+    assert!(one.contains("1 80,00 EUR/2 10,00 EUR"), "{one}");
 }
 
 /// Customer and supplier both have a country, and countries have a continent.

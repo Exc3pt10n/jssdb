@@ -234,8 +234,8 @@ impl Web {
 
     fn mask(&self, name: &str, version: &str, person: &Person) -> Result<String, Failure> {
         let mut app = self.app();
-        let reach = planning_reach(&app.project, name, person)?;
-        let change = Rights::of(&app.project, &person.roles).change(&app.project, name);
+        let reach = planning_reach(&app.project, name, person, app.store.database())?;
+        let change = Rights::of(&app.project, &person.roles, &person.name, app.store.database()).change(&app.project, name);
         let actual = app.actual(name).map_err(wrong)?;
         let (p, db) = (app.project.clone(), app.store.database().clone());
         let state = planning_state(&app, name, person);
@@ -249,7 +249,7 @@ impl Web {
         let comments = list(comments_in(name, base(version), &m, &db).iter().map(|c| said(c, c.what.clone())));
         let approval = if plan.approval.is_some() {
             let history = history(name, plan, base(version), &db);
-            let who = reviewer(&p, name, person);
+            let who = reviewer(&p, name, person, &db);
             let may = Step::ALL.iter().filter(|(_, s)| refusal(plan, &history, *s, &who).is_none()).map(|(n, _)| text(n));
             format!("{{\"moeglich\":{},\"verlauf\":{}}}", list(may), list(history.iter().map(|s| said(s, text(&s.what)))))
         } else {
@@ -258,7 +258,7 @@ impl Web {
         let fixed = list(m.across.iter().map(|v| (m.column.is_some() && locks.fixed(v)).to_string()));
         Ok(format!(
             "{{\"zustand\":\"{state}\",\"kommentare\":{comments},\"freigabe\":{approval},\"gesperrt\":{},\"vollstaendig\":{},\"spalten_fest\":{fixed},\"spalten_gesperrt\":{columns},\"sperren\":{},\"rueckgaengig\":{undo},{}",
-            locks.whole, m.complete, Rights::of(&p, &person.roles).lock(&p, name), &mask_json(&p, &plan.view.0, &m)[1..]
+            locks.whole, m.complete, Rights::of(&p, &person.roles, &person.name, &db).lock(&p, name), &mask_json(&p, &plan.view.0, &m)[1..]
         ))
     }
 
@@ -544,6 +544,11 @@ impl Web {
         Ok(Response { status: "200 OK", kind, body, cookie })
     }
 
+    fn may(&self, person: &Person, right: impl Fn(&Rights) -> bool) -> bool {
+        let app = self.app();
+        right(&Rights::of(&app.project, &person.roles, &person.name, app.store.database()))
+    }
+
     /// A report as `person` may see it, with what they chose for it.
     fn report(&self, r: &Request, person: &Person) -> Result<(Project, Report, Pivot, String), Failure> {
         let name = needed(r, "name")?;
@@ -557,7 +562,7 @@ impl Web {
     fn report_now(&self, name: &str, person: &Person) -> Result<(Project, Database, String, Reach), Failure> {
         let app = self.app();
         let mut p = app.project.clone();
-        let reach = report_reach(&mut p, name, person)?;
+        let reach = report_reach(&mut p, name, person, app.store.database())?;
         Ok((p, app.store.database().clone(), report_state(&app, name, person), reach))
     }
 
@@ -575,7 +580,7 @@ impl Web {
     fn form(&self, r: &Request, person: &Person) -> Result<Vec<u8>, Failure> {
         let (name, version) = (needed(r, "name")?, version(r, person)?);
         let mut app = self.app();
-        let reach = planning_reach(&app.project, name, person)?;
+        let reach = planning_reach(&app.project, name, person, app.store.database())?;
         let actual = app.actual(name).map_err(wrong)?;
         let (p, db) = (app.project.clone(), app.store.database().clone());
         drop(app);
@@ -602,8 +607,8 @@ impl Web {
                 let app = self.app();
                 let one = |(n, v): &(String, String)| {
                     let state = match n.as_str() {
-                        "bericht" => Rights::of(&app.project, &person.roles).open(&app.project, v).map(|_| report_state(&app, v, person)),
-                        "planung" => planning_reach(&app.project, v, person).ok().map(|_| planning_state(&app, v, person)),
+                        "bericht" => Rights::of(&app.project, &person.roles, &person.name, app.store.database()).open(&app.project, v).map(|_| report_state(&app, v, person)),
+                        "planung" => planning_reach(&app.project, v, person, app.store.database()).ok().map(|_| planning_state(&app, v, person)),
                         _ => return None,
                     };
                     Some(state.map_or("null".into(), |s| text(&s)))
@@ -628,7 +633,7 @@ impl Web {
             ("GET", "/api/werte") => {
                 let name = value("name")?;
                 let (p, db, _, reach) = self.report_now(name, person)?;
-                let (found, more) = values(&p, name, value("merkmal")?, &reach, &db).map_err(wrong)?;
+                let (found, more) = values(&p, name, value("merkmal")?, choice(&r.values)?.day, &reach, &db).map_err(wrong)?;
                 (JSON, format!("{{\"werte\":{},\"mehr\":{more}}}", list(found.iter().map(|(v, shown)| list([text(v), text(shown)])))))
             }
             ("GET", "/api/planung") => (JSON, self.mask(value("name")?, &version()?, person)?),
@@ -652,7 +657,7 @@ impl Web {
                     user: &person.name,
                 };
                 let mut app = self.app();
-                let reach = change_reach(&app.project, e.planning, person)?;
+                let reach = change_reach(&app.project, e.planning, person, app.store.database())?;
                 let actual = if all.contains(&true) { Some(app.actual(e.planning).map_err(wrong)?) } else { None };
                 let App { project, store, .. } = &mut *app;
                 let done = match actual {
@@ -667,7 +672,7 @@ impl Web {
             ("POST", "/api/rueckgaengig") => {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
-                let reach = change_reach(&app.project, name, person)?;
+                let reach = change_reach(&app.project, name, person, app.store.database())?;
                 let App { project, store, undo, .. } = &mut *app;
                 let nothing = || wrong("es gibt nichts, das du zurücknehmen kannst".into());
                 let list = undo.get_mut(&[name, version, &person.name].map(String::from)).ok_or_else(nothing)?;
@@ -688,8 +693,8 @@ impl Web {
                     _ => return Err(wrong("'sperren' ist ja oder nein".into())),
                 };
                 let mut app = self.app();
-                planning_reach(&app.project, name, person)?;
-                if !Rights::of(&app.project, &person.roles).lock(&app.project, name) {
+                planning_reach(&app.project, name, person, app.store.database())?;
+                if !Rights::of(&app.project, &person.roles, &person.name, app.store.database()).lock(&app.project, name) {
                     return Err(forbidden("du hast keine Rechte, diese Planung zu sperren"));
                 }
                 let App { project, store, .. } = &mut *app;
@@ -705,7 +710,7 @@ impl Web {
             ("POST", "/api/kommentar") => {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
-                let reach = planning_reach(&app.project, name, person)?;
+                let reach = planning_reach(&app.project, name, person, app.store.database())?;
                 let actual = app.actual(name).map_err(wrong)?;
                 let App { project, store, .. } = &mut *app;
                 let m = mask(project, name, version, &actual, &reach, store.database()).map_err(wrong)?;
@@ -722,10 +727,10 @@ impl Web {
                 let (name, version) = (value("name")?, &*version()?);
                 let step = Step::parse(value("schritt")?).ok_or(wrong("diesen Schritt gibt es nicht".into()))?;
                 let mut app = self.app();
-                planning_reach(&app.project, name, person)?;
+                planning_reach(&app.project, name, person, app.store.database())?;
                 let App { project, store, .. } = &mut *app;
                 let plan = planning(project, name, version).map_err(wrong)?;
-                let who = reviewer(project, name, person);
+                let who = reviewer(project, name, person, store.database());
                 take(name, plan, base(version), step, value("bemerkung")?, &who, store).map_err(wrong)?;
                 drop(app);
                 let message = match step {
@@ -741,7 +746,7 @@ impl Web {
                 let mut app = self.app();
                 let App { project, store, .. } = &mut *app;
                 // Whoever sees only a part cannot know whether the version is empty.
-                if change_reach(project, name, person)? != Reach::All {
+                if change_reach(project, name, person, store.database())? != Reach::All {
                     return Err(forbidden("die Ist-Werte kann nur übernehmen, wer alle Werte der Planung ändern darf"));
                 }
                 let done = copy_actual(project, name, version, &person.name, store).map_err(wrong)?;
@@ -756,7 +761,7 @@ impl Web {
                 let of = app.project.functions.get(function).map(|f| f.planning.0.clone());
                 // Rights belong to the planning, so it must be the one of the function.
                 let name = of.filter(|n| Ok(n.as_str()) == value("name")).ok_or_else(|| hidden("die Funktion", function))?;
-                let reach = change_reach(&app.project, &name, person)?;
+                let reach = change_reach(&app.project, &name, person, app.store.database())?;
                 let actual = app.actual(&name).map_err(wrong)?;
                 let App { project, store, .. } = &mut *app;
                 let call = functions::Call { function, version, inputs: &inputs, user: &person.name };
@@ -768,7 +773,7 @@ impl Web {
             ("POST", LOAD) => {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
-                let reach = change_reach(&app.project, name, person)?;
+                let reach = change_reach(&app.project, name, person, app.store.database())?;
                 let actual = app.actual(name).map_err(wrong)?;
                 let App { project, store, .. } = &mut *app;
                 let done = workbook::load(project, (name, version), &r.file, &actual, &reach, &person.name, store).map_err(refused)?;
@@ -779,8 +784,8 @@ impl Web {
             ("POST", "/api/veroeffentlichen") => {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
-                let reach = planning_reach(&app.project, name, person)?;
-                let change = change_reach(&app.project, name, person)?;
+                let reach = planning_reach(&app.project, name, person, app.store.database())?;
+                let change = change_reach(&app.project, name, person, app.store.database())?;
                 let App { project, store, undo, .. } = &mut *app;
                 let done = publish(project, name, version, value("stand")?, (&reach, &change), &person.name, store).map_err(refused)?;
                 undo.remove(&[name, version, &person.name].map(String::from));
@@ -791,7 +796,7 @@ impl Web {
             ("POST", "/api/verwerfen") => {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
-                change_reach(&app.project, name, person)?;
+                change_reach(&app.project, name, person, app.store.database())?;
                 let App { project, store, .. } = &mut *app;
                 let done = discard(project, name, version, &person.name, store).map_err(refused)?;
                 let done = app.remember(name, version, person, done);
@@ -804,7 +809,7 @@ impl Web {
                     (app.project.clone(), app.store.database().clone())
                 };
                 // It names everybody and says what others planned.
-                if !matches!(Rights::of(&p, &person.roles), Rights::Everything) {
+                if !matches!(Rights::of(&p, &person.roles, &person.name, &db), Rights::Everything) {
                     return Err(forbidden("das Protokoll sieht nur, wer die Rolle 'alles' hat"));
                 }
                 let before = r.value("vor").map_or(Ok(i64::MAX), |v| v.parse().map_err(|_| wrong("'vor' ist kein Zeitpunkt".into())))?;
@@ -814,7 +819,7 @@ impl Web {
                 (JSON, format!("{{\"zeilen\":{},\"mehr\":{more}}}", list(lines.iter().map(line))))
             }
             ("POST", "/api/ausfuehren") => {
-                if !Rights::of(&self.app().project, &person.roles).load() {
+                if !self.may(person, |r| r.load()) {
                     return Err(forbidden("du hast keine Rechte, Daten zu laden"));
                 }
                 let warnings = self.run("Seite", &person.name).map_err(wrong)?;
@@ -822,7 +827,7 @@ impl Web {
             }
             ("POST", SHIP) => {
                 // Without users this would let every program here replace the model.
-                if person.token.is_empty() || !matches!(Rights::of(&self.app().project, &person.roles), Rights::Everything) {
+                if person.token.is_empty() || !self.may(person, |r| matches!(r, Rights::Everything)) {
                     return Err(forbidden("ausliefern darf nur, wer sich anmeldet und die Rolle 'alles' hat"));
                 }
                 ("text/plain", self.ship(r, &person.name).map_err(wrong)?)
@@ -860,8 +865,8 @@ fn refused(e: Refused) -> Failure {
 }
 
 /// Leaves in the report of `p` only the `Kennzahlen` that this person may see.
-fn report_reach(p: &mut Project, name: &str, person: &Person) -> Result<Reach, Failure> {
-    let (report, reach) = Rights::of(p, &person.roles).open(p, name).ok_or_else(|| hidden("den Bericht", name))?;
+fn report_reach(p: &mut Project, name: &str, person: &Person, db: &Database) -> Result<Reach, Failure> {
+    let (report, reach) = Rights::of(p, &person.roles, &person.name, db).open(p, name).ok_or_else(|| hidden("den Bericht", name))?;
     p.reports.insert(name.into(), report);
     Ok(reach)
 }
@@ -889,6 +894,10 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
                     _ => sort.most = Some(v().0.parse().ok().filter(|m| (1..=Sort::MAX).contains(m)).ok_or_else(failed)?),
                 }
             }
+            ("stichtag", _) => {
+                let day = jssdb_types::time::parse_date(&v().0);
+                out.day = Some(day.ok_or_else(|| wrong(format!("'{}' ist kein Tag wie 2027-01-31", v().0)))?);
+            }
             ("wert" | "von" | "bis", _) => return Err(wrong(format!("'{n}' passt nicht zu dem, was davor steht"))),
             _ => {}
         }
@@ -896,13 +905,13 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
     Ok(out)
 }
 
-fn reviewer<'a>(p: &Project, name: &str, person: &'a Person) -> Reviewer<'a> {
-    let rights = Rights::of(p, &person.roles);
+fn reviewer<'a>(p: &Project, name: &str, person: &'a Person, db: &Database) -> Reviewer<'a> {
+    let rights = Rights::of(p, &person.roles, &person.name, db);
     Reviewer { name: &person.name, all: rights.change(p, name) == Reach::All, approves: rights.approve(p, name) }
 }
 
-fn planning_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Failure> {
-    let reach = Rights::of(p, &person.roles).planning(p, name);
+fn planning_reach(p: &Project, name: &str, person: &Person, db: &Database) -> Result<Reach, Failure> {
+    let reach = Rights::of(p, &person.roles, &person.name, db).planning(p, name);
     if reach == Reach::Nothing || !p.plannings.contains_key(name) {
         return Err(hidden("die Planung", name));
     }
@@ -939,9 +948,9 @@ fn app_state(app: &App, person: &Person, backup: &str) -> String {
 }
 
 /// The part of a planning that this person may change.
-fn change_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Failure> {
-    planning_reach(p, name, person)?;
-    match Rights::of(p, &person.roles).change(p, name) {
+fn change_reach(p: &Project, name: &str, person: &Person, db: &Database) -> Result<Reach, Failure> {
+    planning_reach(p, name, person, db)?;
+    match Rights::of(p, &person.roles, &person.name, db).change(p, name) {
         Reach::Nothing => Err(forbidden("diese Planung kannst du ansehen, aber nicht ändern")),
         reach => Ok(reach),
     }
@@ -949,7 +958,7 @@ fn change_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Failu
 
 /// What the page needs to show what this person may see.
 fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Database) -> String {
-    let rights = Rights::of(p, &person.roles);
+    let rights = Rights::of(p, &person.roles, &person.name, db);
     let last = last_whole(db);
     let zone = TimeZone::system();
     let next = p.schedule.as_ref().and_then(|s| next_due(s, last.as_ref().map_or_else(now, |l| l.begin), &zone));
@@ -991,7 +1000,7 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
             list([text(&t.report.0), text(show), t.wide.to_string(), t.title.as_ref().map_or("null".into(), |t| text(t))])
         }).collect();
         let filters = o.filters.iter().map(|(f, _)| list([text(f), text(trait_label(p, f)), text(filter_kind(p, f))]));
-        (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters)]))
+        (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
         "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
@@ -1022,8 +1031,11 @@ fn trait_value(f: Option<&Field>, v: &Value, texts: Option<&HashMap<String, Stri
     }
 }
 
-/// Texts and yes or no have no range that people would ask for. Empty for a hierarchy.
+/// Texts and yes or no have no range that people would ask for, nor has a hierarchy. Empty for the days of a course.
 fn filter_kind(p: &Project, of: &str) -> &'static str {
+    if p.hierarchies.contains_key(of) {
+        return "knoten";
+    }
     match p.traits.get(of).map(|t| t.ty.ty) {
         None => "",
         Some(DataType::Int64) => "bereich",
@@ -1051,7 +1063,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{}}}",
+        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{},\"stichtag\":{}}}",
         text(&shown.title),
         report_traits(p, name, shown),
         list(filters_text(p, shown).iter().map(|f| text(f))),
@@ -1075,6 +1087,8 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         p.reports.get(name).and_then(|r| r.convert.as_ref()).map_or("null".into(), |c| {
             list([text(shown.convert.as_ref().map_or("", |c| &c.to[0].0)), list(c.to.iter().map(|t| text(&t.0)))])
         }),
+        // Only if one can choose another one.
+        if shown.any_day { text(&jssdb_types::time::format_date(shown.day.unwrap_or_else(today))) } else { "null".into() },
     )
 }
 

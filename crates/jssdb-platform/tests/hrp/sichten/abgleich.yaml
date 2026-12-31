@@ -1,0 +1,10 @@
+# Eine Zeile je Planstelle, Person und verlangter Qualifikation, so wie es am Stichtag ist
+sicht: abgleich
+aus: sichten/abgleich.sql
+merkmale: [orgeinheit, planstelle, stelle, person, qualifikation]
+kennzahlen:
+  verlangt: {typ: ganzzahl, bezeichnung: Verlangt}
+  erfuellt: {typ: ganzzahl, bezeichnung: Erfüllt}
+  soll_stufe: {typ: ganzzahl, bezeichnung: Verlangte Stufe, zusammenfassen: maximum}
+  ist_stufe: {typ: ganzzahl, bezeichnung: Vorhandene Stufe, zusammenfassen: maximum}
+  personen: {typ: ganzzahl, bezeichnung: Personen, zusammenfassen: {verschiedene: person}}

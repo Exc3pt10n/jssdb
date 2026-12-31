@@ -1,12 +1,13 @@
 //! What somebody may see and do. Rights come from the roles of the model; whatever no role
 //! grants is refused.
 
-use crate::check::Attributes;
+use crate::check::{Attributes, rows_on, view_sql};
 use crate::csv::{self, Format};
-use crate::database::ident;
-use crate::hierarchy::values_below;
-use crate::model::{Project, Report, Role, Source, Type};
-use jssdb_storage::Database;
+use crate::database::{ident, query};
+use crate::hierarchy::Tree;
+use crate::model::{Grant, Project, Report, Role, Type};
+use crate::report::{compare, today};
+use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType, Meaning, Value};
 
 /// The role that may do everything. It exists in every project.
@@ -25,11 +26,6 @@ impl Role {
     fn hides(&self, measure: &str) -> bool {
         self.hidden.iter().any(|(h, _)| h == measure)
     }
-
-    /// `werte` without the places where they stand in the file.
-    fn limits(&self) -> Vec<(&str, Vec<&str>)> {
-        self.values.iter().map(|(t, values)| (t.as_str(), values.iter().map(|v| v.0.as_str()).collect())).collect()
-    }
 }
 
 impl Project {
@@ -45,31 +41,35 @@ pub enum Reach {
     Nothing,
     All,
     /// For each role the `Merkmale` it is limited by, with the values it allows.
-    Some(Vec<Vec<(String, Vec<Value>)>>),
+    Some(Vec<Limits>),
 }
 
 /// The rights of one person.
 #[derive(Clone, Debug)]
 pub enum Rights<'a> {
     Everything,
-    /// Other than those of these roles there are none.
-    Roles(Vec<&'a Role>),
+    /// Other than those of these roles there are none. Each has the values that it allows.
+    Roles(Vec<(&'a Role, Limits)>),
 }
 
+/// `Merkmale` with the values that are allowed.
+type Limits = Vec<(String, Vec<Value>)>;
+
 impl<'a> Rights<'a> {
-    /// Of somebody with these roles. One that the model does not have grants nothing.
-    pub fn of(p: &'a Project, roles: &[String]) -> Rights<'a> {
+    /// Of a user with these roles. One that the model does not have grants nothing. Hierarchies and
+    /// tables that say who may see what are read as they are today.
+    pub fn of(p: &'a Project, roles: &[String], user: &str, db: &Database) -> Rights<'a> {
         if roles.iter().any(|r| r == EVERYTHING) {
             return Rights::Everything;
         }
-        Rights::Roles(roles.iter().filter_map(|r| p.roles.get(r)).collect())
+        Rights::Roles(roles.iter().filter_map(|r| p.roles.get(r)).map(|r| (r, limits(p, r, user, db))).collect())
     }
 
     /// Whether they may load data and read what went wrong with it.
     pub fn load(&self) -> bool {
         match self {
             Rights::Everything => true,
-            Rights::Roles(roles) => roles.iter().any(|r| r.load),
+            Rights::Roles(roles) => roles.iter().any(|r| r.0.load),
         }
     }
 
@@ -86,7 +86,7 @@ impl<'a> Rights<'a> {
     fn whole(&self, p: &Project, name: &str, right: impl Fn(&Role) -> bool) -> bool {
         let may = match self {
             Rights::Everything => true,
-            Rights::Roles(roles) => roles.iter().any(|r| right(r) && (r.plannings.has(name) || r.views.has(name))),
+            Rights::Roles(roles) => roles.iter().any(|(r, _)| right(r) && (r.plannings.has(name) || r.views.has(name))),
         };
         may && self.planning(p, name) == Reach::All
     }
@@ -99,7 +99,7 @@ impl<'a> Rights<'a> {
     /// A report with the `Kennzahlen` they may see, and its rows. `None` if nothing is left.
     pub fn open(&self, p: &Project, name: &str) -> Option<(Report, Reach)> {
         let report = p.reports.get(name)?;
-        let reach = self.reach(p, |r| r.reports.has(name));
+        let reach = self.reach(|r| r.reports.has(name));
         if reach == Reach::Nothing {
             return None;
         }
@@ -110,46 +110,78 @@ impl<'a> Rights<'a> {
     /// role shows one that another role hides only if it shows all the rows of that one, too.
     fn hidden(&self, report: &str) -> Vec<&'a str> {
         let Rights::Roles(roles) = self else { return Vec::new() };
-        let roles: Vec<&'a Role> = roles.iter().copied().filter(|r| r.reports.has(report)).collect();
-        let shows = |by: &Role, m: &str, of: &Role| !by.hides(m) && (by.values.is_empty() || by.limits() == of.limits());
-        let all = roles.iter().flat_map(|r| r.hidden.iter().map(move |h| (*r, h.0.as_str())));
+        let roles: Vec<_> = roles.iter().filter(|r| r.0.reports.has(report)).collect();
+        let shows = |by: &(&Role, Limits), m: &str, of: &Limits| !by.0.hides(m) && (by.0.values.is_empty() || by.1 == *of);
+        let all = roles.iter().flat_map(|(r, limits)| r.hidden.iter().map(move |h| (limits, h.0.as_str())));
         all.filter(|(r, m)| !roles.iter().any(|by| shows(by, m, r))).map(|(_, m)| m).collect()
     }
 
     /// What they may see of a planning.
     pub fn planning(&self, p: &Project, name: &str) -> Reach {
-        self.reach(p, |r| (r.plannings.has(name) || r.views.has(name)) && !p.hides_plan(r, name))
+        self.reach(|r| (r.plannings.has(name) || r.views.has(name)) && !p.hides_plan(r, name))
     }
 
     /// What they may change in a planning. They see at least that.
     pub fn change(&self, p: &Project, name: &str) -> Reach {
-        self.reach(p, |r| r.plannings.has(name) && !p.hides_plan(r, name))
+        self.reach(|r| r.plannings.has(name) && !p.hides_plan(r, name))
     }
 
-    fn reach(&self, p: &Project, grants: impl Fn(&Role) -> bool) -> Reach {
+    fn reach(&self, grants: impl Fn(&Role) -> bool) -> Reach {
         let Rights::Roles(roles) = self else { return Reach::All };
         let mut some = Vec::new();
-        for r in roles.iter().filter(|r| grants(r)) {
+        for (r, limits) in roles.iter().filter(|r| grants(r.0)) {
             if r.values.is_empty() {
                 return Reach::All;
             }
-            // A value that cannot be read allows nothing.
-            let limit = |(name, values): &(String, Vec<(String, usize)>)| {
-                let ty = p.traits.get(p.base(name)).map(|t| t.ty);
-                if let Some(h) = p.hierarchies.get(name) {
-                    let values = match (&h.source, ty) {
-                        (Source::Items(items), Some(ty)) => values_below(items, values, ty),
-                        _ => Vec::new(),
-                    };
-                    return (h.of.0.clone(), values);
-                }
-                let values = values.iter().filter_map(|(v, _)| value(v, ty?)).collect();
-                (name.clone(), values)
-            };
-            some.push(r.values.iter().map(limit).collect());
+            some.push(limits.clone());
         }
         if some.is_empty() { Reach::Nothing } else { Reach::Some(some) }
     }
+}
+
+/// The values that a role allows. What cannot be read allows nothing.
+fn limits(p: &Project, r: &Role, user: &str, db: &Database) -> Limits {
+    let limit = |(name, grant): &(String, Grant)| {
+        let of = p.base(name).to_string();
+        let names = match grant {
+            Grant::These(names) => names.iter().map(|(n, _)| n.clone()).collect(),
+            Grant::Table((table, _)) => assigned(p, table, &of, user, db).unwrap_or_default(),
+        };
+        let mut values = match p.traits.get(&of).map(|t| t.ty) {
+            Some(_) if p.hierarchies.contains_key(name) => Tree::read(p, name, today(), db).map_or(Vec::new(), |t| t.values_of(&names)),
+            Some(ty) => names.iter().filter_map(|n| value(n, ty)).collect(),
+            None => Vec::new(),
+        };
+        // Long lists are joined, so a value that stands there twice would double its rows.
+        values.sort_by(compare);
+        values.dedup();
+        (of, values)
+    };
+    r.values.iter().map(limit).collect()
+}
+
+/// What stands beside the name of a user in a table today.
+fn assigned(p: &Project, table: &str, of: &str, user: &str, db: &Database) -> Result<Vec<String>, String> {
+    let rows = match p.tables.get(table) {
+        Some(t) => rows_on(table, t, today()),
+        None if p.views.contains_key(table) => format!("{} AS wer", view_sql(p, table, &[], today(), &Reach::All)),
+        None => return Err("die Tabelle fehlt".into()),
+    };
+    if user.is_empty() {
+        return Ok(Vec::new());
+    }
+    let r = query(&format!("SELECT {}, {} FROM {rows}", ident(Grant::USER), ident(of)), db)?;
+    let same = |v: &Value| matches!(v, Value::Utf8(n) if n.to_lowercase() == user.to_lowercase());
+    Ok(r.rows.iter().filter(|l| same(&l[0]) && l[1] != Value::Null).map(|l| r.schema.fields[1].show(&l[1])).collect())
+}
+
+/// Lists with more values than this are joined, because the size of a condition is limited.
+pub const LONG: usize = 200;
+
+/// A table with one column, for a long list of values.
+pub fn list_table(values: &[Value], ty: Type) -> Result<Table, String> {
+    let rows: Vec<Vec<Value>> = values.iter().map(|v| vec![v.clone()]).collect();
+    Table::from_rows(vec![ty.field("wert", false)], &rows).map_err(|e| e.to_string())
 }
 
 /// A value as a role writes it.
@@ -167,6 +199,29 @@ impl Reach {
         names
     }
 
+    /// Lists that are too long for a condition, with the names of the tables in which `condition` and
+    /// `joins` expect them, and the `Merkmal` of each.
+    fn long(&self) -> Vec<(String, &str, &[Value])> {
+        let Reach::Some(roles) = self else { return Vec::new() };
+        let all = roles.iter().enumerate().flat_map(|(i, r)| r.iter().enumerate().map(move |(j, l)| (i, j, l)));
+        let long = all.filter(|(_, _, l)| l.1.len() > LONG);
+        long.map(|(i, j, l)| (format!("jssdb_erlaubt_{i}_{j}"), l.0.as_str(), &l.1[..])).collect()
+    }
+
+    /// The database with the tables that long lists need.
+    pub fn with_lists(&self, p: &Project, db: &Database) -> Result<Database, String> {
+        let mut db = db.clone();
+        for (name, of, values) in self.long() {
+            db.insert(&name, list_table(values, p.traits.get(of).map_or(Type::TEXT, |t| t.ty))?);
+        }
+        Ok(db)
+    }
+
+    /// What `condition` needs behind a table called `to`.
+    pub fn joins(&self, to: &str) -> String {
+        self.long().iter().map(|(name, of, _)| format!(" LEFT JOIN {name} ON {name}.wert = {to}.{}", ident(of))).collect()
+    }
+
     /// An SQL condition. It is never true for a row without a value.
     pub fn condition(&self, p: &Project) -> String {
         let roles = match self {
@@ -174,13 +229,16 @@ impl Reach {
             Reach::All => return "1 = 1".into(),
             Reach::Some(roles) => roles,
         };
-        let one = |(name, values): &(String, Vec<Value>)| {
+        let one = |(i, j, (name, values)): (usize, usize, &(String, Vec<Value>))| {
+            if values.len() > LONG {
+                return format!("jssdb_erlaubt_{i}_{j}.wert IS NOT NULL");
+            }
             let ty = p.traits.get(name).map_or(Type::TEXT, |t| t.ty);
             let equal: Vec<_> = values.iter().map(|v| format!("{} = {}", ident(name), literal(v, ty))).collect();
             if equal.is_empty() { "1 = 0".into() } else { format!("({})", equal.join(" OR ")) }
         };
-        let role = |r: &Vec<_>| format!("({})", r.iter().map(one).collect::<Vec<_>>().join(" AND "));
-        roles.iter().map(role).collect::<Vec<_>>().join(" OR ")
+        let role = |(i, r): (usize, &Limits)| format!("({})", r.iter().enumerate().map(|(j, l)| one((i, j, l))).collect::<Vec<_>>().join(" AND "));
+        roles.iter().enumerate().map(role).collect::<Vec<_>>().join(" OR ")
     }
 }
 
