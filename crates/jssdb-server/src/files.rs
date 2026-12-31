@@ -1,9 +1,9 @@
 //! The files that statements load. Whoever sends a statement could otherwise read whatever the server
 //! can, so a statement names files in one directory only.
 
-use jssdb_parquet::{is_parquet, read_parquet};
+use jssdb_parquet::{is_parquet, read_parquet_in};
 use jssdb_sql::{Format, Load};
-use jssdb_storage::{CsvOptions, Table, read_csv_as};
+use jssdb_storage::{CsvOptions, Room, Table, read_csv_in};
 use jssdb_types::{Cancel, Error, Result};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -72,8 +72,9 @@ impl Seek for Stoppable<'_> {
 
 /// Read what `load` wants from its file, which the caller has opened, and give it the columns of its table.
 /// It is a Parquet file if the statement, its name or its content says so, and CSV otherwise.
-pub fn read_file(file: File, load: &Load, cancel: &Cancel) -> Result<Table> {
-    let content = read(file, load, cancel);
+/// What there is no `room` for stays on disk.
+pub fn read_file(file: File, load: &Load, room: Room, cancel: &Cancel) -> Result<Table> {
+    let content = read(file, load, room, cancel);
     // The loader only knows that it could not read on.
     cancel.check()?;
     let about = |e| match e {
@@ -85,7 +86,7 @@ pub fn read_file(file: File, load: &Load, cancel: &Cancel) -> Result<Table> {
     Ok(table)
 }
 
-fn read(mut file: File, load: &Load, cancel: &Cancel) -> Result<Table> {
+fn read(mut file: File, load: &Load, room: Room, cancel: &Cancel) -> Result<Table> {
     let said = &load.file;
     let named = Path::new(&said.path).extension().is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
     let parquet = match said.format {
@@ -96,7 +97,7 @@ fn read(mut file: File, load: &Load, cancel: &Cancel) -> Result<Table> {
         if said.header.is_some() || said.delimiter.is_some() {
             return Err(Error::Storage("HEADER and DELIMITER are for CSV files, and this is a Parquet file".into()));
         }
-        return read_parquet(Stoppable(file, cancel), &jssdb_parquet::Options::default());
+        return read_parquet_in(Stoppable(file, cancel), &jssdb_parquet::Options::default(), room);
     }
     let rewound = file.rewind();
     // What cannot be searched, such as a pipe, has not been read either.
@@ -105,5 +106,5 @@ fn read(mut file: File, load: &Load, cancel: &Cancel) -> Result<Table> {
     }
     let types = load.types();
     let options = CsvOptions { delimiter: said.delimiter.unwrap_or(b','), header: said.header.unwrap_or(true), types };
-    read_csv_as(Stoppable(file, cancel), &options)
+    read_csv_in(Stoppable(file, cancel), &options, room)
 }

@@ -7,10 +7,10 @@ use jssdb_engine::{Engine, EngineOptions, calibration_run};
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
-use jssdb_parquet::{ReadAs, is_parquet, read_parquet};
+use jssdb_parquet::{ReadAs, is_parquet, read_parquet_in};
 use jssdb_persist::{Store, Survey, TableReport, TableState, count};
 use jssdb_sql::{Change, Define, Defined, Insert, Load, Loaded, Statement};
-use jssdb_storage::{Database, Table, read_csv};
+use jssdb_storage::{CsvOptions, Database, Room, Table, read_csv_in};
 use jssdb_types::{Cancel, Value};
 use learned::{LearnedFile, Saver};
 use std::collections::BTreeMap;
@@ -201,6 +201,7 @@ fn options(args: &[String]) -> AnyResult<Options> {
     if o.salvage {
         return Err("--salvage needs --data DIR".into());
     }
+    o.db.set_room(o.room());
     for (name, path) in tables {
         let table = load_file(path, &o)?;
         o.db.insert(name, table);
@@ -239,6 +240,12 @@ impl Options {
 
     fn cache_bytes(&self) -> Option<usize> {
         self.cache.map(|mib| mib.saturating_mul(1 << 20))
+    }
+
+    /// What queries may load, as a `Store` does it.
+    fn room(&self) -> usize {
+        let half = || jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
+        self.cache_bytes().unwrap_or_else(half)
     }
 
     /// The tables to query. A stored database is copied out, which releases its lock.
@@ -451,19 +458,25 @@ fn recover(mut o: Options) -> AnyResult<()> {
 }
 
 fn load_file(path: &str, o: &Options) -> AnyResult<Table> {
+    // A database that does not exist yet will be next to its parent's other files.
+    let data = o.data.as_ref().map(std::path::Path::new);
+    let dir = data.and_then(|d| if d.is_dir() { Some(d) } else { d.parent().filter(|p| p.is_dir()) });
+    let mut db = Database::default();
+    db.set_room(o.room());
+    let room = Room { dir, ..db.loading_room() };
     let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let named = std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
     // What cannot be searched, such as a pipe, can still be CSV.
     if named || is_parquet(&file).unwrap_or(false) {
         let (without, read_as) = (o.without.clone(), o.read_as.clone());
         let options = jssdb_parquet::Options { without, read_as, binary_as_utf8: o.binary_as_utf8 };
-        return Ok(read_parquet(file, &options).map_err(|e| format!("{path}: {e}"))?);
+        return Ok(read_parquet_in(file, &options, room).map_err(|e| format!("{path}: {e}"))?);
     }
     if !o.without.is_empty() || !o.read_as.is_empty() || o.binary_as_utf8 {
         return Err(format!("{path}: --without, --as and --binary-as-utf8 are for Parquet files only").into());
     }
     (&file).rewind().or_else(|e| if e.kind() == std::io::ErrorKind::NotSeekable { Ok(()) } else { Err(e) })?;
-    Ok(read_csv(file).map_err(|e| format!("{path}: {e}"))?)
+    Ok(read_csv_in(file, &CsvOptions::default(), room).map_err(|e| format!("{path}: {e}"))?)
 }
 
 fn compile(sql: Option<&String>, db: &Database) -> AnyResult<jssdb_sql::Query> {
@@ -603,7 +616,7 @@ fn copy_file(o: &Options, l: &Load, store: &mut Store) -> AnyResult<()> {
     }
     let start = Instant::now();
     let file = std::fs::File::open(&l.file.path).map_err(|e| format!("{}: {e}", l.file.path))?;
-    let content = jssdb_server::read_file(file, l, &o.cancel())?;
+    let content = jssdb_server::read_file(file, l, store.database().loading_room(), &o.cancel())?;
     let (found, rows) = (start.elapsed(), content.rows());
     let done = match l.place(store.database(), content)? {
         Loaded::Unchanged => "unchanged".into(),

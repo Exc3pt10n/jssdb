@@ -4,7 +4,7 @@
 use crate::change::{LogEntry, put_ranges, ranges};
 use crate::dir::Dir;
 use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c};
-use crate::format::{put_string, read_columns, total_size, write_column};
+use crate::format::{put_string, read_columns, total_size, write_column, write_in_pieces};
 use crate::recover::{Recovered, Remains, recover};
 use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log};
 use jssdb_storage::Table;
@@ -113,11 +113,17 @@ impl Write for BlockWriter<'_> {
 impl Entry {
     /// Write and sync the file. The caller must still sync the directory. Columns that are not loaded are read
     /// one after the other and not kept. Fails with `Corrupt` only if that finds damage.
-    pub fn write(dir: &dyn Dir, id: u64, table: &Table) -> Result<Entry> {
+    /// Those that take more than `room` bytes are never in memory as a whole.
+    pub fn write(dir: &dyn Dir, id: u64, table: &Table, room: usize) -> Result<Entry> {
         let mut file = dir.create(&table_file(id))?;
         let mut w = BlockWriter { file: &mut *file, offset: 0, buf: Vec::new(), blocks: Vec::new() };
         let mut layouts = Vec::new();
         for c in table.columns() {
+            if !c.is_loaded() && c.heap_bytes() > room {
+                layouts.push(write_in_pieces(c, &mut w)?);
+                c.rest();
+                continue;
+            }
             let c = c.fetch()?;
             layouts.push(Layout::of(&c));
             write_column(&c, &mut w)?;
