@@ -174,6 +174,8 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     let read: Vec<_> = needed.iter().chain(&more).copied().collect();
     let sql = format!("SELECT {select} FROM {} AS sicht WHERE {within} GROUP BY {by} ORDER BY {by}", view_sql(p, &r.view.0, &read, day));
     let mut result = query(&sql, db)?;
+    // A view of several tables also has rows that say nothing about these Kennzahlen.
+    result.rows.retain(|l| l[traits.len()..].iter().any(|v| *v != Value::Null));
     if !r.plans.is_empty() {
         beside(p, r, &needed, (&within, &more), day, &mut result, db)?;
     }

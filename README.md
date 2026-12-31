@@ -61,7 +61,7 @@ random-plan tests, and `JSSDB_DUCKDB=PATH` adds a comparison of SQL results with
 ### Automatic checks
 
 Every pull request and every push to `main` is built, linted with Clippy and tested on Linux and
-Windows, including the comparison with DuckDB. The checks do not cover:
+Windows, including the comparison with DuckDB and loading from PostgreSQL. The checks do not cover:
 
 - **The GPU backend on a real GPU.** On Linux its tests run on Mesa's software renderer, which shows
   wrong results but no faults of a GPU's driver and nothing about speed. On Windows they skip themselves. Run
