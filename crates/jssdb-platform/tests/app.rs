@@ -1901,6 +1901,12 @@ fn figures_are_hidden_everywhere() {
         assert!(get(person, "/api/bericht?name=summe&sortiert=").1.contains("777"));
     }
     assert!(!get(&who[3], "/api/bericht?name=summe&sortiert=").1.contains("888"));
+    // One role hides the quote, the other one what it is made of. So neither shows it, and both together do not either.
+    f.write("p/rollen/quotenlos.yaml", "rolle: quotenlos\nberichte: [summe]\nverborgen: [quote]\n");
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let shown = rights_of(&p, &["ohne".into(), "quotenlos".into()]).open(&p, "summe").unwrap().0;
+    assert!(shown.measures.iter().any(|m| m.0 == "marge"));
+    assert_eq!(shown.computed.iter().map(|c| &*c.name).collect::<Vec<_>>(), ["halb", "rest"]);
 
     f.write("p/rollen/ohne.yaml", "rolle: ohne\nberichte: [geheim]\nplanungen: [margenplan]\nverborgen: [marge]\n");
     f.write("p/rollen/voll.yaml", "rolle: voll\nberichte: [summe]\nverborgen: [marje, quote]\n");
@@ -2349,6 +2355,29 @@ fn a_server_can_begin_with_nothing_but_users() {
     let print = preview.rsplit("--ja ").next().unwrap().trim();
     assert!(ship(Some(print)).unwrap().starts_with("Ausgeliefert."));
     assert!(f.0.join("server/umrechnungen/a.sql").exists());
+}
+
+/// Only does something for an administrator, since nobody else can give files away.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_administrator_does_not_work_in_folders_of_others() {
+    let f = with_roles();
+    let (project, link) = (f.0.join("p"), f.0.join("link"));
+    std::os::unix::fs::symlink(&project, &link).unwrap();
+    f.ok(&["ausfuehren", "@p"]);
+    if std::os::unix::fs::chown(&project, Some(65534), None).is_err() {
+        return;
+    }
+    let refused: [&[&str]; 6] = [&["nutzer", "@p", "anna", "--rollen", "alles"], &["nutzer", "@link", "anna", "--rollen", "alles"], &["ausfuehren", "@p"],
+        &["sichern", "@p", "@s"], &["wiederherstellen", "@x", "@p/neu/dort"], &["starten", "@p"]];
+    for args in refused {
+        let e = f.app(args).unwrap_err();
+        assert!(e.contains("gehört nicht root"), "{args:?}: {e}");
+    }
+    assert!(!project.join("zugang/nutzer.yaml").exists());
+    f.ok(&["pruefen", "@p"]);
+    std::os::unix::fs::chown(&project, Some(0), None).unwrap();
+    f.ok(&["nutzer", "@link", "anna", "--rollen", "alles"]);
 }
 
 #[test]

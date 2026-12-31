@@ -2,7 +2,7 @@
 //! of any depth, from a file of the model or from a loaded table.
 
 use crate::csv::{self, Format};
-use crate::check::{master_sql, texts, until};
+use crate::check::{master_sql, texts};
 use crate::database::query;
 use crate::model::{Item, Project, Source, Type};
 use jssdb_storage::Database;
@@ -91,7 +91,7 @@ impl Tree {
             Source::Table((table, _)) => {
                 let t = p.tables.get(table).ok_or_else(|| format!("die Tabelle '{table}' gibt es nicht"))?;
                 let label = t.attributes.iter().any(|(a, _)| a == LABEL);
-                let since = (t.key.get(1).map(|k| k.0.as_str()), until(t));
+                let since = (t.key.get(1).map(|k| k.0.as_str()), t.valid.as_ref());
                 let columns: Vec<_> = [PARENT, LABEL].into_iter().take(1 + usize::from(label)).map(String::from).collect();
                 let mut items = normal(&from_table(name, table, &master_sql(table, NODE, since, &columns, &columns, day), db)?, ty);
                 if !label {
