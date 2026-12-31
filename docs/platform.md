@@ -54,7 +54,7 @@ Models grow by extending them. `jssdb app katalog` lists what a project has: eac
 - **What is missing**, with names that sound similar.
 - **On what a report can be built**: the view that has most of it, how it gets the rest, for example by one more table in `vereint` or by `stammdaten`, and reports that show some of it already.
 
-Common other words lead to a name, too, such as `Einnahmen` to a figure called `erloes`. The answer says that it is called differently, because only people know whether both mean the same. A quarter or a weekday that is no `Merkmal` yet but follows from one comes with the file to write.
+Common other words lead to a name, too, such as `Einnahmen` to a figure called `erloes`. The answer says that it is called differently, because only people know whether both mean the same. The list of such words is short on purpose. For the words of your own company, write them into the `beschreibung` of the figure or `Merkmal`, such as `Auch Tonnage genannt`. A quarter or a weekday that is no `Merkmal` yet but follows from one comes with the file to write.
 
 `vorschlag` and `pruefen` give the same help by themselves: a proposal asks whether a new name means a known figure or `Merkmal`, and an error about an unknown name suggests the one that means the same or how to compute the part of the time.
 
@@ -90,6 +90,8 @@ It only adds lines to files and prints each of them under `Ergänzt:`. If the mo
 Numbers of things can look different in each file. If a column is called like a known `Merkmal` of the type `text` and holds its values, it is read as text too, even if they all look like numbers. If the zeros in front are missing, `1101` for `00001101`, the question names the `LPAD` that puts them there. Among several `Merkmale` with the same values, the one with `stammdaten` is meant.
 
 Headings such as `Bezeichnung`, `Name` or `Kommentar` do not say what they belong to. They become `artikel_bezeichnung` in a table `artikel`, so nobody takes the names of two different things for the same. Such a column also tells that a table with one row per thing describes it: it becomes the `stammdaten` of its key, even if it has figures such as a weight.
+
+**Names instead of numbers.** Files for people often say "Nordufer" where the model has the number of the landing stage. If the values of a column are those of the `text` of a `Merkmal` with `stammdaten`, the new query translates them into the key through that table, because reports connect by the key. A name that is missing there, or that several things have, is not translated: the name itself stays as the value, or -1 if the keys are numbers. So no row is lost or counted twice, and each run names such values, for which `vorschlag` adds `erlaubt: stammdaten` to the `Merkmal`. Once the `stammdaten` know the name, the next run finds it for the old rows, too. If the file already has the key beside the name, nothing is translated. A list with one row per name that only describes them becomes the `stammdaten` of the name. For a new column in a known file `vorschlag` only gives the steps.
 
 ### Areas
 

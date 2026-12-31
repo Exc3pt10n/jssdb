@@ -46,10 +46,12 @@ pub fn matches(p: &Project, columns: &[Fresh]) -> Vec<Option<Match>> {
         return Vec::new();
     }
     let known = known(p);
+    // Names are hardly equal by chance, and people write some of them in another way.
+    let texts: HashSet<&str> = p.traits.values().filter(|t| t.master.is_some()).filter_map(|t| t.text.as_ref()).map(|t| t.0.as_str()).collect();
     let mut out: Vec<Option<Match>> = columns.iter().map(|c| {
         let master = |of: &str| p.traits.get(of).is_some_and(|t| t.master.is_some());
         let fits = |of: &str| c.is.is_none_or(|is| is != of && master(of));
-        let all = known.iter().filter(|(of, _)| fits(of)).filter_map(|(of, there)| compare(c, of, p.traits.get(of)?.ty, there.as_ref()));
+        let all = known.iter().filter(|(of, _)| fits(of)).filter_map(|(of, there)| compare(c, of, p.traits.get(of)?.ty, there.as_ref(), if texts.contains(of.as_str()) { 6 } else { 9 }));
         // One that lists its things says more than one where all kinds of them stand.
         let all = all.filter(|m| c.is.is_none() || m.values.is_some());
         all.max_by_key(|m| (m.certain, m.values.map_or(0, |(a, b, both)| both * 1000 / a.min(b).max(1)), m.similar_names, master(&m.of),
@@ -65,7 +67,8 @@ pub fn matches(p: &Project, columns: &[Fresh]) -> Vec<Option<Match>> {
     out
 }
 
-fn compare(c: &Fresh, of: &str, ty: Type, there: Option<&HashSet<String>>) -> Option<Match> {
+/// `most`: how many of ten values must be equal.
+fn compare(c: &Fresh, of: &str, ty: Type, there: Option<&HashSet<String>>, most: usize) -> Option<Match> {
     let similar_names = similar(c.name, of);
     let other_type = c.ty != ty;
     let Some(there) = there.filter(|t| !t.is_empty() && !c.values.is_empty()) else {
@@ -78,7 +81,7 @@ fn compare(c: &Fresh, of: &str, ty: Type, there: Option<&HashSet<String>>) -> Op
         c.values.intersection(there).cloned().collect()
     };
     let least = c.values.len().min(there.len());
-    let most_equal = both.len() >= ENOUGH && both.len() * 10 >= least * 9;
+    let most_equal = both.len() >= ENOUGH && both.len() * 10 >= least * most;
     // Small numbers and single letters are in many columns that have nothing to do with each other.
     let telling = both.iter().all(|v| v.parse::<i64>().map_or(v.chars().count() > 1, |n| n.abs() >= 100));
     let found = match similar_names {
@@ -266,7 +269,7 @@ mod tests {
     fn values_decide() {
         let set = |v: &[&str]| v.iter().map(|v| v.to_string()).collect::<HashSet<_>>();
         let check = |name, ty, here: &[&str], ty_there, there: &[&str]| {
-            compare(&Fresh { name, ty, values: set(here), is: None }, "kunde", ty_there, Some(&set(there))).map(|m| m.certain)
+            compare(&Fresh { name, ty, values: set(here), is: None }, "kunde", ty_there, Some(&set(there)), 9).map(|m| m.certain)
         };
         let k = ["K1", "K2", "K3", "K4"];
         assert_eq!(check("kunden_nr", Type::TEXT, &k, Type::TEXT, &k[1..]), Some(true));
