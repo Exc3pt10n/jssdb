@@ -134,6 +134,13 @@ struct Basis {
 
 type Bases = BTreeMap<String, Basis>;
 
+/// Load the tables of the platform itself. Reading them cannot fail from then on. They are small, and
+/// asking again costs nothing.
+pub fn load_own(db: &Database) -> Result<(), String> {
+    let own = [STATE, ERRORS, crate::runs::RUNS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS];
+    own.iter().filter_map(|n| db.table(n)).try_for_each(|t| t.load().map_err(storage))
+}
+
 fn state_schema() -> Vec<Field> {
     let (text, number) = (|n| Type::TEXT.field(n, false), |n| Type::INTEGER.field(n, false));
     vec![text("tabelle"), text("definition"), number("version"), number("lieferung"), text("gelesen"), number("zeilen")]
@@ -193,13 +200,16 @@ fn pieces(rows: usize) -> impl Iterator<Item = Range<usize>> {
     (0..rows).step_by(8192).map(move |r| r..rows.min(r + 8192))
 }
 
+type Deliveries = Vec<(Range<usize>, i64, String)>;
+
 /// Rows, delivery number and checksum of each delivery.
-fn deliveries(t: &jssdb_storage::Table) -> Vec<(Range<usize>, i64, String)> {
-    let column = |n| t.schema().index_of(n).map(|i| &t.columns()[i]);
-    let (Some(numbers), Some(sums)) = (column(DELIVERY), column(CHECKSUM)) else { return Vec::new() };
-    let mut out: Vec<(Range<usize>, i64, String)> = Vec::new();
+fn deliveries(t: &Stored) -> Result<Deliveries, String> {
+    let (Some(numbers), Some(sums)) = (t.schema().index_of(DELIVERY), t.schema().index_of(CHECKSUM)) else { return Ok(Vec::new()) };
+    t.load_columns(&[numbers, sums]).map_err(storage)?;
+    let (numbers, sums) = (&t.columns()[numbers], &t.columns()[sums]);
+    let mut out = Deliveries::new();
     for rows in pieces(t.rows()) {
-        let Some(values) = numbers.data().integers(rows.clone()) else { return Vec::new() };
+        let Some(values) = numbers.data().integers(rows.clone()) else { return Ok(Vec::new()) };
         for (row, n) in rows.zip(values.iter()) {
             match out.last_mut() {
                 Some((rows, last, _)) if last == n => rows.end = row + 1,
@@ -207,7 +217,7 @@ fn deliveries(t: &jssdb_storage::Table) -> Vec<(Range<usize>, i64, String)> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn storage(e: jssdb_types::Error) -> String {
@@ -327,7 +337,7 @@ fn load_from_database(
 ) -> Result<Change, String> {
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let own = fields.len() - t.fields.len();
-    let known = old.map(deliveries).unwrap_or_default();
+    let known = old.map(deliveries).transpose()?.unwrap_or_default();
     if known.iter().any(|d| !d.2.starts_with(FROM_DATABASE)) {
         return Err(format!("{name}: in der Tabelle stehen Lieferungen aus einer Datei, die durch die Quelle '{}' ersetzt würden. \
                             Gib der Tabelle für die Quelle einen neuen Namen", o.source));
@@ -379,6 +389,7 @@ fn load_from_database(
         bounds(new.rows.iter(), at, s).map_err(wrong)?;
         // The source sends again what is not below `first`. Each stored row takes one of them away.
         let mut there: HashMap<String, usize> = HashMap::new();
+        old.load().map_err(storage)?;
         let column = &old.columns()[own + at];
         for rows in pieces(old.rows()) {
             let Some(values) = column.data().integers(rows.clone()) else { continue };
@@ -484,7 +495,7 @@ fn load_delivery(
         });
     }
     let before = old.map(Stored::rows);
-    let known = old.map(deliveries).unwrap_or_default();
+    let known = old.map(deliveries).transpose()?.unwrap_or_default();
     let new_definition = definition(t, &fields);
     let basis = bases.get(name).cloned();
     let version = basis.as_ref().map_or(1, |b| b.version);
@@ -557,6 +568,7 @@ fn load_delivery(
         };
     }
     // The model has changed. What the files still hold is read anew, the rest must fit.
+    old.load().map_err(storage)?;
     let mut rows = Vec::new();
     for (range, number, _) in &known {
         if let Some(Some(d)) = there.get(number) {
@@ -626,24 +638,33 @@ impl State<'_> {
     }
 }
 
+/// Places in a table, and the values of rows.
+type Rows = (Vec<Range<usize>>, Vec<Vec<Value>>);
+
 /// Rows of a table.
-fn rows_at(t: &Stored, places: &[Range<usize>]) -> Vec<Vec<Value>> {
-    places.iter().cloned().flatten().map(|r| t.columns().iter().map(|c| c.get(r)).collect()).collect()
+fn rows_at(t: &Stored, places: &[Range<usize>]) -> Result<Vec<Vec<Value>>, String> {
+    if !places.is_empty() {
+        t.load().map_err(storage)?;
+    }
+    Ok(places.iter().cloned().flatten().map(|r| t.columns().iter().map(|c| c.get(r)).collect()).collect())
 }
 
 /// The rows of a stored `Bestand` whose keys occur in `new`: where they are, and what they say.
-fn affected(old: &Stored, keys: usize, new: &[Stored]) -> (Vec<Range<usize>>, Vec<Vec<Value>>) {
+fn affected(old: &Stored, keys: usize, new: &[Stored]) -> Result<Rows, String> {
     let columns: Vec<usize> = (0..keys).collect();
-    let wanted = new.iter().flat_map(|t| follow::keys(t, &columns)).collect();
-    let places = follow::rows_with(old, &columns, &wanted);
-    let rows = rows_at(old, &places);
-    (places, rows)
+    let mut wanted = HashSet::new();
+    for t in new {
+        wanted.extend(follow::keys(t, &columns).map_err(storage)?);
+    }
+    let places = follow::rows_with(old, &columns, &wanted).map_err(storage)?;
+    let rows = rows_at(old, &places)?;
+    Ok((places, rows))
 }
 
 /// Leave rows alone that are taken out only to be added again.
-fn without_same(old: &Stored, places: Vec<Range<usize>>, new: Vec<Vec<Value>>) -> (Vec<Range<usize>>, Vec<Vec<Value>>) {
+fn without_same(old: &Stored, places: Vec<Range<usize>>, new: Vec<Vec<Value>>) -> Result<Rows, String> {
     let mut there: HashMap<String, Vec<usize>> = HashMap::new();
-    for (at, row) in places.iter().cloned().flatten().zip(rows_at(old, &places)) {
+    for (at, row) in places.iter().cloned().flatten().zip(rows_at(old, &places)?) {
         there.entry(format!("{row:?}")).or_default().push(at);
     }
     let mut stays = HashSet::new();
@@ -661,7 +682,7 @@ fn without_same(old: &Stored, places: Vec<Range<usize>>, new: Vec<Vec<Value>>) -
             _ => out.push(r..r + 1),
         }
     }
-    (out, changed)
+    Ok((out, changed))
 }
 
 /// Check the rules for new rows. An error if one is broken that stops the run.
@@ -740,11 +761,11 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
                     state.add(&rows, 0).map_err(wrong)?;
                     state.rows
                 }
-                _ => rows_at(&rows, &[Range { start: 0, end: rows.rows() }]),
+                _ => rows_at(&rows, &[Range { start: 0, end: rows.rows() }])?,
             };
             let computed = rows.len();
             let places;
-            (places, rows) = without_same(old, a.places, rows);
+            (places, rows) = without_same(old, a.places, rows)?;
             let gone: usize = places.iter().map(Range::len).sum();
             let added = Stored::from_rows(schema, &rows).map_err(storage)?;
             let warnings = broken(name, t, &added, &input)?;
@@ -767,7 +788,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         None => new.push(rows_for(name, &names, sql, &input).map_err(wrong)?),
         Some((r, source)) => {
             let done = last.map_or(0, |b| b.delivery);
-            for (rows, ..) in deliveries(source).into_iter().filter(|d| d.1 > done) {
+            for (rows, ..) in deliveries(source)?.into_iter().filter(|d| d.1 > done) {
                 input.insert(r, source.select(&[rows]).map_err(storage)?);
                 new.push(rows_for(name, &names, sql, &input).map_err(wrong)?);
             }
@@ -779,7 +800,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
     if t.kind == Kind::State {
         let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new() };
         if let Some(old) = base {
-            let (places, rows) = affected(old, t.key.len(), &new);
+            let (places, rows) = affected(old, t.key.len(), &new)?;
             removed = places;
             let key = |r: &Vec<Value>| r[..t.key.len()].iter().map(part).collect();
             state.places = rows.iter().enumerate().map(|(i, r)| (key(r), (i, usize::MAX))).collect();
@@ -814,6 +835,7 @@ fn is_present(p: &Project, name: &str, t: &Table, db: &Database, bases: &Bases) 
 
 /// Compute what a run would change. The project must have passed `check`.
 pub fn compute(p: &Project, db: &Database, load: Load) -> Result<Vec<Change>, String> {
+    load_own(db)?;
     let (stored, mut db) = (read_bases(db), db.clone());
     let mut bases = stored.clone();
     let known_errors = read_errors(&db);

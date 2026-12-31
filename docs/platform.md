@@ -633,3 +633,4 @@ The first command sends the model to the server, which checks it, computes it wi
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
 - One path per table. All rows pass through memory as text, also those of Parquet files and databases.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.
+- Columns of large tables are read from the database when a request needs them. Between requests they take at most half of the memory, see [loading on demand](storage-design.md#loading-on-demand).

@@ -124,6 +124,7 @@ impl Change {
         if *table.schema() != self.schema {
             return Err(Error::Validation(format!("table '{}' was changed", self.table)).into());
         }
+        table.load_columns(&self.reads)?;
         let mut removed: Vec<Range<usize>> = Vec::new();
         let mut added = table.select(&[])?;
         // Counted from the start of a piece, so that all pieces share them.

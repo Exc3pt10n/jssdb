@@ -517,6 +517,124 @@ fn kill_servers(name: &str, rows: usize, statements: usize, options: &[&str]) {
     }
 }
 
+/// The only value that a query yields, or its error.
+fn value(c: &mut BufReader<std::net::TcpStream>, sql: &str) -> Result<i64, String> {
+    write!(c.get_mut(), "SQL {}\n{sql}", sql.len()).unwrap();
+    let mut found = None;
+    loop {
+        let mut line = String::new();
+        assert!(c.read_line(&mut line).unwrap() > 0, "closed: {sql}");
+        if let Some(v) = line.strip_prefix("ROW ") {
+            found = Some(v.trim().parse().unwrap());
+        } else if line.starts_with("ERROR ") {
+            return Err(line);
+        } else if line.starts_with("END ") {
+            return Ok(found.unwrap());
+        }
+    }
+}
+
+const LARGE: i64 = 200_000;
+const SUM_K: &str = "SELECT sum(k) AS s FROM t";
+const SUM_V: &str = "SELECT sum(v) AS s FROM t";
+
+/// A database with a table whose file is large enough to be read on demand: k = 0.., v = 3 * k.
+fn large_table(name: &str) -> String {
+    let dir = fresh(name);
+    let csv = dir.join("t.csv");
+    let rows: String = (0..LARGE).map(|k| format!("{k},{}\n", 3 * k)).collect();
+    std::fs::write(&csv, format!("k:i64,v:i64\n{rows}")).unwrap();
+    let data = dir.join("db").to_str().unwrap().to_string();
+    jssdb(&["import", "t", csv.to_str().unwrap(), "--data", &data]).unwrap();
+    data
+}
+
+fn table_files(data: &str) -> Vec<std::path::PathBuf> {
+    let files = std::fs::read_dir(data).unwrap().map(|f| f.unwrap().path());
+    files.filter(|f| f.file_name().unwrap().to_string_lossy().starts_with("table-")).collect()
+}
+
+/// The server keeps no column between queries, so a transaction reads its version again and again,
+/// from a file that a checkpoint has replaced and deleted. Then the server is killed.
+#[test]
+fn a_transaction_keeps_its_version_when_its_file_is_gone_and_the_server_is_killed() {
+    let data = large_table("lazy-kill");
+    let sum_k = LARGE * (LARGE - 1) / 2;
+    let mut sum_v = 3 * sum_k;
+    let mut rows = LARGE;
+    for round in 0..3 {
+        let old = table_files(&data);
+        assert_eq!(old.len(), 1);
+        assert!(std::fs::metadata(&old[0]).unwrap().len() > 1 << 20);
+        let (mut child, addr) = serve_writes(&data, &["--cache", "0", "--checkpoint", "1"]);
+        let connect = || BufReader::new(std::net::TcpStream::connect(&addr).unwrap());
+        let (mut a, mut b) = (connect(), connect());
+        assert_eq!(ask(&mut a, "BEGIN").unwrap(), "DONE 0 begun");
+        // Only one column is read before the file disappears.
+        assert_eq!(value(&mut a, SUM_K), Ok(sum_k));
+        assert_eq!(ask(&mut b, "UPDATE t SET v = v + 1").unwrap(), format!("DONE {rows} updated"));
+        let start = Instant::now();
+        while old[0].exists() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no checkpoint");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..2 {
+            assert_eq!(value(&mut a, SUM_V), Ok(sum_v), "round {round}");
+            assert_eq!(value(&mut b, SUM_V), Ok(sum_v + rows), "round {round}");
+            assert_eq!(value(&mut a, SUM_K), Ok(sum_k), "round {round}");
+        }
+        // It also changes its own version, which nobody may find later.
+        assert_eq!(ask(&mut a, "DELETE FROM t WHERE k > 0 AND k < 10").unwrap(), "DONE 9 deleted");
+        assert_eq!(value(&mut a, SUM_K), Ok(sum_k - 45));
+        assert_eq!(ask(&mut b, "INSERT INTO t VALUES (0, 7)").unwrap(), "DONE 1 inserted");
+        sum_v += rows + 7;
+        rows += 1;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let sql = "SELECT count(*) AS n, sum(k) AS k, sum(v) AS v FROM t";
+        let found = jssdb(&["sql", sql, "--data", &data]).unwrap();
+        assert_eq!(found.lines().last().unwrap(), format!("{rows}\t{sum_k}\t{sum_v}"), "round {round}");
+        jssdb(&["check", "--data", &data]).unwrap();
+        // Opening it to write clears up whatever the kill left behind.
+        jssdb(&["checkpoint", "--data", &data]).unwrap();
+    }
+}
+
+#[test]
+fn damage_ends_in_an_error_and_never_in_a_wrong_result() {
+    let data = large_table("lazy-damage");
+    let file = table_files(&data).remove(0);
+    let good = std::fs::read(&file).unwrap();
+    // In the last block, which belongs to the second column.
+    let mut bad = good.clone();
+    let at = bad.len() - 1000;
+    bad[at] ^= 1;
+    let sum_k = LARGE * (LARGE - 1) / 2;
+    // Changes the content of the file that the server has open.
+    let put = |bytes: &[u8]| std::fs::OpenOptions::new().write(true).open(&file).unwrap().write_all(bytes).unwrap();
+
+    let (mut child, addr) = serve_writes(&data, &["--cache", "0"]);
+    let mut c = BufReader::new(std::net::TcpStream::connect(&addr).unwrap());
+    assert_eq!(value(&mut c, SUM_V), Ok(3 * sum_k));
+    for _ in 0..2 {
+        put(&bad);
+        for sql in [SUM_V, "SELECT count(*) AS n FROM t WHERE v = 3", "SELECT sum(k) AS s FROM t WHERE v > 5"] {
+            let e = value(&mut c, sql).unwrap_err();
+            assert!(e.contains("checksum") && e.contains("table 't'"), "{e}");
+        }
+        assert!(ask(&mut c, "UPDATE t SET v = v + 1").unwrap().starts_with("ERROR "));
+        assert_eq!(value(&mut c, SUM_K), Ok(sum_k), "the other column is intact");
+        put(&good);
+        assert_eq!(value(&mut c, SUM_V), Ok(3 * sum_k), "nothing wrong is remembered");
+    }
+    put(&bad);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let e = jssdb(&["sql", SUM_V, "--data", &data]).unwrap_err();
+    assert!(e.contains("checksum") && e.contains("table 't'"), "{e}");
+    assert!(jssdb(&["check", "--data", &data]).is_err());
+}
+
 #[test]
 fn a_calibration_from_elsewhere_is_not_used() {
     let file = fresh("calibration").join("c.txt");

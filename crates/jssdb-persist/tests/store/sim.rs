@@ -2,7 +2,7 @@
 //! reached the disk, and fails on request.
 
 use crate::data::Rng;
-use jssdb_persist::{Check, Dir, DirFile, Result, Store};
+use jssdb_persist::{Check, Dir, DirFile, Error, ReadAt, Result, Store};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -42,7 +42,11 @@ pub struct State {
     crashed: bool,
     /// A file that cannot be read for now.
     pub denied: Option<String>,
+    /// Files that are open cannot be read for now.
+    pub unreadable: bool,
     pub rng: Rng,
+    /// See `Dir::read_at_once`. The tables of the tests are small, so 0 is what large ones get.
+    pub at_once: u64,
 }
 
 #[derive(Clone)]
@@ -97,7 +101,10 @@ impl Sim {
             fault: None,
             crashed: false,
             denied: None,
+            unreadable: false,
             rng: Rng(seed),
+            // Both ways are used about equally often.
+            at_once: if seed % 2 == 0 { 0 } else { 1 << 20 },
         })))
     }
     pub fn state(&self) -> MutexGuard<'_, State> {
@@ -109,6 +116,14 @@ impl Sim {
     }
     pub fn open(&self) -> Result<Store> {
         Store::open_in(Box::new(self.clone()))
+    }
+    /// Open and read everything, so that damage is found in any case.
+    pub fn open_all(&self) -> Result<Store> {
+        let s = self.open()?;
+        for (_, t) in s.database().tables() {
+            t.columns().iter().try_for_each(|c| c.load().map_err(Error::from))?;
+        }
+        Ok(s)
     }
     pub fn open_salvage(&self) -> Result<Store> {
         Store::open_salvage_in(Box::new(self.clone()))
@@ -206,6 +221,15 @@ impl Dir for Sim {
         let len = bytes.len() as u64;
         Ok((Box::new(Cursor::new(bytes)), len))
     }
+    fn open_to_read(&self, name: &str) -> io::Result<(Box<dyn ReadAt>, u64)> {
+        self.read(name)?;
+        let i = self.state().names[name];
+        let len = self.state().inodes[i].seen.len() as u64;
+        Ok((Box::new(SimFile(self.clone(), i)), len))
+    }
+    fn read_at_once(&self) -> u64 {
+        self.state().at_once
+    }
     fn create(&self, name: &str) -> io::Result<Box<dyn DirFile>> {
         let mut s = self.state();
         let fails = s.step()?;
@@ -278,6 +302,21 @@ impl SimFile {
         change(&mut f.seen, &c);
         f.unsynced.push(c);
         if fails { Err(failure()) } else { Ok(()) }
+    }
+}
+
+/// Also after the file was removed.
+impl ReadAt for SimFile {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<usize> {
+        let s = self.0.state();
+        if s.unreadable {
+            return Err(failure());
+        }
+        let rest = &s.inodes[self.1].seen[offset as usize..];
+        // Any part of what was asked for is allowed.
+        let n = rest.len().min(out.len()).min(1000);
+        out[..n].copy_from_slice(&rest[..n]);
+        Ok(n)
     }
 }
 

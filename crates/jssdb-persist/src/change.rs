@@ -7,11 +7,8 @@
 
 use crate::format::{Bytes, corrupt};
 use crate::{Result, count};
-use jssdb_storage::Table;
+use jssdb_storage::{Rows, Table, push, remove_more};
 use std::ops::Range;
-
-/// Rows as ascending ranges that are not empty and do not overlap.
-pub type Rows = Vec<Range<u64>>;
 
 /// One log entry: take out some rows, then add some at the end.
 pub(crate) struct LogEntry {
@@ -50,38 +47,6 @@ impl Progress {
         self.entries += 1;
         self.places = self.places.saturating_add(e.added.rows() as u64);
     }
-}
-
-/// Add a range behind all others.
-fn push(out: &mut Rows, r: Range<u64>) {
-    match out.last_mut() {
-        _ if r.is_empty() => {}
-        Some(l) if l.end == r.start => l.end = r.end,
-        _ => out.push(r),
-    }
-}
-
-/// The places `gone` and those of the rows that are then at the positions `removed`.
-pub fn remove_more(gone: &[Range<u64>], removed: &[Range<u64>]) -> Rows {
-    let mut out = Rows::new();
-    let mut before = 0;
-    let mut gone = gone.iter().peekable();
-    for r in removed {
-        let mut at = r.start;
-        // Every gap that lies before the end of the range, which may be split by it.
-        while let Some(g) = gone.next_if(|g| g.start - before < r.end) {
-            let position = g.start - before;
-            if position > at {
-                push(&mut out, at + before..g.start);
-                at = position;
-            }
-            push(&mut out, g.clone());
-            before += g.end - g.start;
-        }
-        push(&mut out, at + before..r.end + before);
-    }
-    gone.for_each(|g| push(&mut out, g.clone()));
-    out
 }
 
 /// `rows` without those in `removed`, counted as if the latter had never been there.

@@ -91,6 +91,7 @@ pub fn execute_with(
 ) -> Result<QueryResult> {
     cancel.check()?;
     plan.check_dependencies(db)?;
+    db.load_for(plan.root(), cancel)?;
     let memory = memory::Memory::new(limits);
     let rows = match backend {
         Backend::Reference => reference::run(plan.root(), db, &memory, cancel)?.0,

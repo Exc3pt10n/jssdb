@@ -10,7 +10,7 @@
 use crate::database;
 use jssdb_jqir::{Expr, JoinKind, Node};
 use jssdb_storage::{ColumnData, Database, Table, get_bit};
-use jssdb_types::{DataType, Value};
+use jssdb_types::{DataType, Result, Value};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -37,13 +37,18 @@ fn key(t: &Table, columns: &[usize], row: usize) -> Vec<Part> {
 }
 
 /// The keys of all rows.
-pub fn keys(t: &Table, columns: &[usize]) -> HashSet<Vec<Part>> {
-    (0..t.rows()).map(|r| key(t, columns, r)).collect()
+pub fn keys(t: &Table, columns: &[usize]) -> Result<HashSet<Vec<Part>>> {
+    t.load_columns(columns)?;
+    Ok((0..t.rows()).map(|r| key(t, columns, r)).collect())
 }
 
 /// The rows whose key is one of `wanted`.
-pub fn rows_with(t: &Table, columns: &[usize], wanted: &HashSet<Vec<Part>>) -> Vec<Range<usize>> {
-    let mut fits = vec![!wanted.is_empty(); t.rows()];
+pub fn rows_with(t: &Table, columns: &[usize], wanted: &HashSet<Vec<Part>>) -> Result<Vec<Range<usize>>> {
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    t.load_columns(columns)?;
+    let mut fits = vec![true; t.rows()];
     for (i, c) in columns.iter().enumerate() {
         let column = &t.columns()[*c];
         let mut numbers = HashSet::new();
@@ -100,7 +105,7 @@ pub fn rows_with(t: &Table, columns: &[usize], wanted: &HashSet<Vec<Part>>) -> V
             _ => out.push(r..r + 1),
         }
     }
-    out
+    Ok(out)
 }
 
 /// For each output column of a node the column of the changed table, or `None`, with which this holds
@@ -185,13 +190,14 @@ pub struct Affected {
 
 impl Affected {
     /// The rows of a result computed from `input` that belong into the table.
-    pub fn counted(&self, t: &Table) -> jssdb_types::Result<Table> {
-        t.select(&rows_with(t, &self.key, &self.wanted))
+    pub fn counted(&self, t: &Table) -> Result<Table> {
+        t.select(&rows_with(t, &self.key, &self.wanted)?)
     }
 }
 
 /// How the table `old`, filled by `sql` with `columns`, can follow the changes of the tables it reads.
-/// `None` if that is not possible or not worth it. Only the first `may_split`
+/// `None` if that is not possible or not worth it, or if a table cannot be read, which computing
+/// everything will then report. Only the first `may_split`
 /// columns of `old` may be its key.
 pub fn affected(sql: &str, columns: &[String], old: &Table, may_split: usize, deltas: &HashMap<&str, &Delta>, db: &Database) -> Option<Affected> {
     if deltas.is_empty() || database::adds_floats(sql, db) {
@@ -220,15 +226,15 @@ pub fn affected(sql: &str, columns: &[String], old: &Table, may_split: usize, de
     let mut wanted = HashSet::new();
     for (i, (_, d, _)) in from.iter().enumerate() {
         let of: Vec<_> = key.iter().map(|k| k.1[i]).collect();
-        wanted.extend(keys(&d.removed, &of));
-        wanted.extend(keys(&d.added, &of));
+        wanted.extend(keys(&d.removed, &of).ok()?);
+        wanted.extend(keys(&d.added, &of).ok()?);
     }
     let mut input = db.clone();
     let (mut all, mut needed) = (0, 0);
     for (i, (name, ..)) in from.iter().enumerate() {
         let t = db.table(name)?;
         let of: Vec<_> = key.iter().map(|k| k.1[i]).collect();
-        let some = t.select(&rows_with(t, &of, &wanted)).ok()?;
+        let some = t.select(&rows_with(t, &of, &wanted).ok()?).ok()?;
         all += t.rows();
         needed += some.rows();
         input.insert(*name, some);
@@ -238,5 +244,5 @@ pub fn affected(sql: &str, columns: &[String], old: &Table, may_split: usize, de
         return None;
     }
     let key: Vec<_> = key.into_iter().map(|k| k.0).collect();
-    Some(Affected { places: rows_with(old, &key, &wanted), input, key, wanted })
+    Some(Affected { places: rows_with(old, &key, &wanted).ok()?, input, key, wanted })
 }

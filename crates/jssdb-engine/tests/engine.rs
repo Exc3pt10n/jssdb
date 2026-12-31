@@ -3,10 +3,10 @@ use jssdb_engine::{Engine, EngineOptions, calibration_run};
 use jssdb_execution::{Backend, Limits, QueryResult, execute};
 use jssdb_jqir::{ValidatedPlan, build::*, *};
 use jssdb_optimizer::{BackendId, BackendKind, LearnerConfig, LoadReport, Loaded};
-use jssdb_storage::{Database, Table};
+use jssdb_storage::{Column, Database, LoadError, Source, Table};
 use jssdb_types::{Cancel, DataType, Error, Field, Value};
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const KINDS: [BackendKind; 3] = [BackendKind::Vectorized, BackendKind::Jit, BackendKind::Gpu];
 
@@ -132,6 +132,48 @@ fn appended_rows_are_seen_even_with_old_statistics() {
             }
         }
         db.table_mut("t").unwrap().append(&table(500, 10_000 * round)).unwrap();
+    }
+}
+
+/// Keeps a table outside of the database.
+struct Elsewhere(Table);
+
+impl Source for Elsewhere {
+    fn read(&self, column: usize, _: usize) -> Result<Column, LoadError> {
+        Ok(self.0.columns()[column].clone())
+    }
+    fn bytes(&self, column: usize) -> usize {
+        self.0.columns()[column].heap_bytes()
+    }
+}
+
+#[test]
+fn columns_are_loaded_only_when_a_plan_reads_them() {
+    let (e, all) = (exploring_engine(), db(3000));
+    let mut db = Database::default();
+    for (name, t) in all.tables() {
+        db.insert(name, t.moved_to(&(Arc::new(Elsewhere(t.clone())) as Arc<dyn Source>)));
+    }
+    db.release(0);
+    e.refresh(&db);
+    let loaded = |db: &Database| db.table("t").unwrap().columns().iter().map(|c| c.is_loaded()).collect::<Vec<_>>();
+    assert_eq!(loaded(&db), [false; 5], "statistics alone are no reason");
+    let p = plan("SELECT sum(id) FROM t WHERE k = 1", &db);
+    e.execute(&p, &db).unwrap();
+    assert_eq!(loaded(&db), [true, true, false, false, false]);
+    for sql in SQL {
+        let p = plan(sql, &db);
+        let want = execute(&p, &all, Backend::Reference, Limits::default());
+        for _ in 0..4 {
+            db.release(0);
+            assert!(agree(&e.execute(&p, &db).map(|r| r.0), &want), "{sql}");
+        }
+        for kind in KINDS {
+            db.release(0);
+            if let Some(got) = e.execute_on(kind, &p, &db).transpose() {
+                assert!(agree(&got.map(|r| r.0), &want), "{kind:?}: {sql}");
+            }
+        }
     }
 }
 

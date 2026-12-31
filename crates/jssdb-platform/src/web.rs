@@ -8,7 +8,7 @@ use crate::model::{Chart, Input, Journal, Limit, Overview, Project, Report, Show
 use crate::planning::{Actual, Cell, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, planning, publish, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
-use crate::build::{Change, Load, checksum, compute};
+use crate::build::{Change, Load, checksum, compute, load_own};
 use crate::runs::{QUICK, RUNS, Past, Run, last_quick, last_whole, next_due, now, show_time, user};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
@@ -23,6 +23,7 @@ use jiff::tz::TimeZone;
 use jssdb_storage::Database;
 use jssdb_types::{DataType, Field, Meaning, Value};
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -113,6 +114,8 @@ struct Web {
     connections: AtomicUsize,
     /// Held during a run, so that there is one at a time.
     running: Mutex<()>,
+    /// How many bytes of the table files stay in memory between requests.
+    cache: usize,
 }
 
 /// Answer until the program ends. Other computers can be let in only with encryption, because
@@ -121,6 +124,8 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let addr = listener.local_addr()?;
     let Options { tls, backups } = options;
     let start = now();
+    let mut store = store;
+    store.verify_in_background(|e| eprintln!("Die Datenbank ist beschädigt: {e}. Siehe 'jssdb check'"));
     let app = Mutex::new(App { print: print(&project, start), project, store, actuals: HashMap::new(), undo: HashMap::new() });
     let invalid = |e: String| std::io::Error::other(e);
     let users = Users::of(&app.lock().unwrap_or_else(PoisonError::into_inner).project.root);
@@ -129,8 +134,9 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
             "für andere Rechner braucht es ein Zertifikat (--zertifikat und --schluessel) und Nutzer (jssdb app nutzer)"));
     }
+    let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
-    let web = Arc::new(Web { app, addr, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()) });
+    let web = Arc::new(Web { app, addr, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()), cache });
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
     let keeper = web.clone();
@@ -189,6 +195,14 @@ struct Person {
 impl Web {
     fn app(&self) -> MutexGuard<'_, App> {
         self.app.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Give back columns that were read from files, if they take more than `cache` bytes.
+    fn trim(&self) {
+        // While somebody else works with the tables, the next request can do it.
+        if let Ok(mut app) = self.app.try_lock() {
+            app.store.release(self.cache);
+        }
     }
 
     fn cookie(&self) -> String {
@@ -303,7 +317,9 @@ impl Web {
         loop {
             let (due, every) = {
                 let app = self.app();
-                let last = last_whole(app.store.database()).map_or(start, |l| l.begin).max(tried);
+                // Without the log nobody knows what was missed.
+                let last = load_own(app.store.database()).ok().and_then(|()| last_whole(app.store.database()));
+                let last = last.map_or(start, |l| l.begin).max(tried);
                 let s = app.project.schedule.as_ref();
                 (s.and_then(|s| next_due(s, last, &TimeZone::system())), s.and_then(|s| s.quick))
             };
@@ -440,7 +456,9 @@ impl Web {
 
     fn exchange<S: Read + Write>(&self, stream: &mut S, restart: impl Fn(&mut S)) {
         let Ok(request) = http::read(&mut *stream, |r| self.is_ours(r) && self.person(r).is_ok_and(|p| r.path == LOAD || !p.token.is_empty())) else { return };
-        let response = match self.answer(&request) {
+        // Reading tables can fail in the middle if a disk breaks. Whoever asks should be told.
+        let answer = catch_unwind(AssertUnwindSafe(|| self.answer(&request)));
+        let response = match answer.unwrap_or_else(|_| Err(("500 Internal Server Error", "die Anfrage ist abgestürzt".into()))) {
             Ok(response) => response,
             Err((status, message)) if request.header("accept") == Some("text/plain") => {
                 Response { status, kind: "text/plain", body: message.into_bytes(), cookie: None }
@@ -449,6 +467,7 @@ impl Web {
                 Response { status, kind: "application/json", body: format!("{{\"fehler\":{}}}", text(&message)).into_bytes(), cookie: None }
             }
         };
+        self.trim();
         restart(stream);
         let _ = http::write(stream, &response, self.tls.is_some());
     }
@@ -501,7 +520,11 @@ impl Web {
                 let body = self.form(r, &self.person(r)?)?;
                 return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie });
             }
-            _ => self.answer_person(r, &self.person(r)?)?,
+            _ => {
+                let person = self.person(r)?;
+                load_own(self.app().store.database()).map_err(|e| ("500 Internal Server Error", e))?;
+                self.answer_person(r, &person)?
+            }
         };
         let body = String::into_bytes(body);
         Ok(Response { status: "200 OK", kind, body, cookie })

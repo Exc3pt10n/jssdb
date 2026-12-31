@@ -1296,6 +1296,7 @@ dependencies = [
  "getrandom 0.4.4",
  "jiff",
  "jssdb-execution",
+ "jssdb-hardware",
  "jssdb-jqir",
  "jssdb-odbc",
  "jssdb-parquet",

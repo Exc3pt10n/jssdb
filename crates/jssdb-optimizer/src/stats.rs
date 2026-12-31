@@ -3,7 +3,7 @@
 use crate::mix;
 use jssdb_jqir::CmpOp;
 use jssdb_storage::{Column, ColumnData, Table, ZONE_ROWS, Zones, get_bit};
-use jssdb_types::{Value, canonical_f64, cmp_f64};
+use jssdb_types::{DataType, Value, canonical_f64, cmp_f64};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,8 @@ const SAMPLE_TEXT_BYTES: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct ColumnStatistics {
+    /// Whether anything but the type was known. The values of a column may not be loaded.
+    pub known: bool,
     pub min: Option<Value>,
     pub max: Option<Value>,
     pub null_fraction: f64,
@@ -63,9 +65,14 @@ impl Statistics {
         Statistics { sample_rows: sample_rows.clamp(1, 1 << 16), tables: BTreeMap::new() }
     }
 
-    /// Collect or replace the statistics of one table.
+    /// Collect or replace the statistics of one table. Of a column that is not loaded nothing is known, unless
+    /// it was loaded when statistics were collected before and the table has the same rows.
     pub fn collect(&mut self, name: &str, table: &Table) -> CollectionCost {
         let start = Instant::now();
+        let fingerprint = table.schema().fingerprint();
+        let before = self.tables.remove(name).filter(|t| t.rows == table.rows() && t.schema_fingerprint == fingerprint);
+        // Others may load more of them meanwhile.
+        let loaded: Vec<bool> = table.columns().iter().map(Column::is_loaded).collect();
         let (rows, n) = (table.rows(), table.rows().min(self.sample_rows));
         let bound = |i: usize| (i as u128 * rows as u128 / n.max(1) as u128) as usize;
         let sample: Vec<Vec<Value>> = (0..n)
@@ -73,12 +80,22 @@ impl Statistics {
                 // A random row of each stride: robust to periodic data.
                 let (lo, hi) = (bound(i), bound(i + 1));
                 let row = lo + (mix(i as u64) % (hi - lo) as u64) as usize;
-                table.columns().iter().map(|c| shorten(c.get(row))).collect()
+                let old = before.as_ref().and_then(|t| t.sample.get(i));
+                let value = |(c, column): (usize, &Column)| match loaded[c] {
+                    true => shorten(column.get(row)),
+                    false => old.map_or(Value::Null, |old| old[c].clone()),
+                };
+                table.columns().iter().enumerate().map(value).collect()
             })
             .collect();
         let columns = table.columns().iter().enumerate();
-        let columns = columns.map(|(i, c)| column(c, sample.iter().map(|r| &r[i]).collect())).collect();
-        let stats = TableStatistics { schema_fingerprint: table.schema().fingerprint(), rows, columns, sample };
+        let one = |(i, c): (usize, &Column)| match (loaded[i], &before) {
+            (true, _) => column(c, sample.iter().map(|r| &r[i]).collect()),
+            (false, Some(t)) => t.columns[i].clone(),
+            (false, None) => unknown(c),
+        };
+        let columns = columns.map(one).collect();
+        let stats = TableStatistics { schema_fingerprint: fingerprint, rows, columns, sample };
         self.tables.insert(name.into(), stats);
         CollectionCost { rows_read: n, elapsed: start.elapsed() }
     }
@@ -93,7 +110,7 @@ impl Statistics {
         let Some(t) = known.filter(|t| t.rows == table.rows() && t.schema_fingerprint == fingerprint) else {
             return CollectionCost::default();
         };
-        for (c, s) in table.columns().iter().zip(&mut t.columns) {
+        for (c, s) in table.columns().iter().zip(&mut t.columns).filter(|(c, _)| c.is_loaded()) {
             if let Some(d) = sketch(c) {
                 s.distinct = d.min(c.len() as f64 - c.stats().null_count as f64);
             }
@@ -116,6 +133,23 @@ fn shorten(v: Value) -> Value {
     }
 }
 
+/// Without the values. Queries only run on loaded columns, so no choice rests on this.
+fn unknown(c: &Column) -> ColumnStatistics {
+    let rows = c.len() as f64;
+    ColumnStatistics {
+        known: false,
+        min: None,
+        max: None,
+        null_fraction: 0.0,
+        distinct: rows,
+        bytes_per_row: c.heap_bytes() as f64 / rows.max(1.0),
+        is_text: c.data_type() == DataType::Utf8,
+        dictionary: false,
+        zones: Zones::None,
+        zone_width: 1.0,
+    }
+}
+
 fn column(c: &Column, sample: Vec<&Value>) -> ColumnStatistics {
     let (rows, stats) = (c.len() as f64, c.stats());
     let live = rows - stats.null_count as f64;
@@ -134,6 +168,7 @@ fn column(c: &Column, sample: Vec<&Value>) -> ColumnStatistics {
         _ => c.heap_bytes(),
     };
     ColumnStatistics {
+        known: true,
         min: stats.min.clone(),
         max: stats.max.clone(),
         null_fraction: if rows > 0.0 { stats.null_count as f64 / rows } else { 0.0 },
