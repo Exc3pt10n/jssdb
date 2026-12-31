@@ -20,7 +20,7 @@ data you cannot lose. See [known limitations](docs/known-limitations.md).
 - **Adaptive storage**: zone maps, dictionary-encoded text, numbers in 1 to 4 bytes where they fit, and layout advice from the workload.
 - **Loading** [CSV](docs/storage-design.md#loading-csv) and [Parquet](docs/storage-design.md#loading-parquet) files, also [while the server runs](docs/server.md#loading-files).
 - **[Persistence](docs/storage-design.md)**: creating and replacing tables, durable inserts, deletes and updates through a log, transactions, checkpoints, crash recovery.
-- **[Platform](docs/platform.md)**: data models, scheduled loads, reports and planning forms from text files, proposed from a CSV, Excel or Parquet file.
+- **[Platform](docs/platform.md)**: data models, scheduled loads, reports and planning forms from text files, proposed from a CSV, Excel or Parquet file, a database or a [stream of messages](docs/streams.md) (Kafka, MQTT).
 - **JQIR**, a typed, versioned, validated plan format with text and binary forms.
 - **Exact float sums**: `SUM(f64)` is correctly rounded, so row order, threads, layout and device cannot
   change any result.

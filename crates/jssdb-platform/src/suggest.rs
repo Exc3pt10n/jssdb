@@ -8,6 +8,7 @@ use crate::meaning::{Fresh, comparable, matches};
 use crate::model::{Kind, Project, Table, Type, is_name};
 use crate::relations;
 use crate::sap;
+use crate::stream::{self, Message};
 use crate::source::{Kind as FileKind, Part, fits, kind as file_kind, lines};
 use crate::yaml::quote;
 use jssdb_types::{Meaning, Value};
@@ -390,7 +391,7 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
             let _ = writeln!(raw, "kopfzeile: {}", part.header);
         }
         let star = pattern.as_ref().and(series).map(|(_, s)| if s.len() == 4 { Type::INTEGER } else { Type::TEXT });
-        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: true, query: None, turned, star })
+        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: true, query: None, turned, stream: None, star })
     })
 }
 
@@ -432,6 +433,35 @@ pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, S
             complete: s.complete,
             query: Some((file, s.table.sql)),
             turned: None,
+            stream: None,
+            star: None,
+        })
+    })
+}
+
+/// A model for the messages of a stream, of which some are here.
+pub fn suggest_stream(p: &Project, name: &str, source: &str, topic: &str, messages: &[Message]) -> Result<Suggestion, String> {
+    propose(p, name, |questions| {
+        let sample = stream::sample(messages)?;
+        if sample.others > 0 {
+            questions.push(format!("{} von {} Nachrichten sehen anders aus als die übrigen und würden aussortiert. Gehören sie dazu?", sample.others, messages.len()));
+        }
+        questions.push("Soll nur der letzte Stand je Schlüssel gelten, etwa je Auftrag oder je Gerät? Dann mach aus den Bewegungen einen Bestand mit \
+                        'reihenfolge: nummer' und nimm 'nummer' in die Umrechnung auf".into());
+        let list = sample.list.map_or(String::new(), |l| format!("zeilen_aus: {}\n", quote(&l)));
+        let (types, heads): (Vec<_>, Vec<_>) = sample.columns.iter().map(|c| (c.1, c.0.clone())).unzip();
+        let about = sample.columns.iter().filter_map(|c| Some((c.0.clone(), c.2?))).collect();
+        let records = std::iter::once(heads).chain(sample.rows).enumerate().map(|(i, values)| Record { line: i + 1, values }).collect();
+        Ok(Found {
+            raw: format!("quelle: {source}\nthema: {}\n{list}", quote(topic)),
+            format: Format::default(),
+            records,
+            types,
+            key: Vec::new(),
+            complete: false,
+            query: None,
+            turned: None,
+            stream: Some(about),
             star: None,
         })
     })
@@ -451,6 +481,8 @@ struct Found {
     /// File and text.
     query: Option<(String, String)>,
     turned: Option<Turned>,
+    /// For a stream the headings that are no part of the messages, but something about them.
+    stream: Option<HashMap<String, &'static str>>,
     /// If the table reads several files: the type of what tells their names apart.
     star: Option<Type>,
 }
@@ -692,7 +724,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
                 "Gilt eine Zeile nur von '{0}' bis '{1}', sodass Berichte sie an anderen Tagen nicht zeigen sollen? Dann ergänze tabellen/{name}.yaml um 'gilt: {{von: {0}, bis: {1}}}'. '{0}' gehört dann in den 'schluessel' und '{1}' in die 'felder'", from.name, to.name));
         }
     }
-    let kind = if !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
+    let kind = if found.stream.is_none() && !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
     let names = |c: &[&Column]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
 
     // Reports by month are what most people want first.
@@ -791,8 +823,15 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
                 _ => {}
             }
         }
+        if let Some(about) = found.stream.as_ref().and_then(|a| a.get(&c.heading)) {
+            let _ = writeln!(raw, "  {}: {{typ: {}, aus_nachricht: {about}}}", c.raw, quote(&c.ty.name()));
+            continue;
+        }
         // A flow map ends a plain scalar at a comma.
         let _ = writeln!(raw, "  {}: {{typ: {}, spalte: {}}}", c.raw, quote(&if c.month { Type::DATE } else { c.ty }.name()), quote(c.heading.trim()));
+    }
+    if found.stream.is_some() && !columns.iter().any(|c| c.raw == "nummer") {
+        raw.push_str("  nummer: {typ: ganzzahl, aus_nachricht: nummer}\n");
     }
     s.files.push((format!("tabellen/{raw_table}.yaml"), raw));
 
@@ -894,7 +933,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         s.files.push((format!("sichten/{view}.yaml"), format!("sicht: {view}\nvereint: [{name}]\n")));
     }
 
-    if !found.complete && found.key.is_empty() {
+    if !found.complete && found.key.is_empty() && found.stream.is_none() {
         s.questions.push("Die Tabelle hat keinen Primärschlüssel, und ich habe nur ihre ersten Zeilen gelesen. Der Vorschlag kann deshalb falsch sein".into());
     }
     match kind {
@@ -903,6 +942,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
             "Eine Zeile gilt von '{}' bis '{}' und ist eindeutig durch: {}. Berichte zeigen nur, was am Stichtag gilt. Stimmt das?", key[key.len() - 1].name, attributes[0].name, key_names.join(", "))),
         Kind::State => s.questions.push(format!(
             "Eine Zeile ist eindeutig durch: {}. Kommt sie noch einmal, ersetzt sie die alte. Stimmt das?", key_names.join(", "))),
+        _ if found.stream.is_some() => {}
         _ => s.questions.push(
             "Ich finde keinen eindeutigen Schlüssel. Deshalb zählt jede Zeile, auch wenn eine neue Lieferung alte Zeilen wiederholt. Stimmt das?".into()),
     }

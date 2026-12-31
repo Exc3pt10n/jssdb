@@ -57,7 +57,9 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
         fs::write(new.join(MARK), text).map_err(|e| failed(new, &e))?;
     }
     let access = Path::new("zugang").join(crate::connect::FILE);
-    let left_out = [Path::new(DATABASE), Path::new(".git"), Path::new(MARK), &access].map(|p| outer.join(p));
+    // Two copies must not answer to the same name at a broker.
+    let received = Path::new("zugang").join(crate::mqtt::FOLDER);
+    let left_out = [Path::new(DATABASE), Path::new(".git"), Path::new(MARK), &access, &received].map(|p| outer.join(p));
     copy_files(outer, new, &left_out)?;
     let dir = new.join(DATABASE);
     let store = |e: jssdb_persist::Error| failed(&dir, &e);
