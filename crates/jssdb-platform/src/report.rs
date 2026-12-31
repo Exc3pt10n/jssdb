@@ -1,6 +1,6 @@
 //! Runs a report: rows and columns of `Merkmale`, with sums of `Kennzahlen`.
 
-use crate::access::{Reach, list_table};
+use crate::access::{LISTED, Reach, list_table};
 use crate::check::{limit_sql, running, texts, view_sql};
 use crate::database::{ident, query};
 use crate::convert::{UNIT, decimals};
@@ -259,6 +259,13 @@ impl Report {
     /// The report without some `Kennzahlen` and all that is computed from them or sorted by them.
     /// `None` if none is left.
     pub fn without(&self, p: &Project, hidden: &[&str]) -> Option<Report> {
+        let (r, _) = self.parted(p, hidden);
+        // A formula of numbers alone has no rows to stand in.
+        (!r.measures.is_empty() || r.computed.iter().any(|c| !formula::names(c).is_empty())).then_some(r)
+    }
+
+    /// What is left without the `hidden` ones, and the names of all that had to go.
+    pub fn parted(&self, p: &Project, hidden: &[&str]) -> (Report, Vec<String>) {
         let mut r = self.clone();
         let mut gone: Vec<String> = hidden.iter().map(|h| h.to_string()).collect();
         // The name before a space or a point is that of the `Kennzahl`, behind it is a version.
@@ -275,8 +282,7 @@ impl Report {
         r.plans.retain(|(plan, _, _)| p.plannings.get(plan).is_none_or(|plan| !is_gone(&gone, &plan.measure.0)));
         r.drawn.retain(|(m, _)| !is_gone(&gone, m));
         r.sort = r.sort.filter(|s| !is_gone(&gone, &s.by));
-        // A formula of numbers alone has no rows to stand in.
-        (!r.measures.is_empty() || r.computed.iter().any(|c| !formula::names(c).is_empty())).then_some(r)
+        (r, gone)
     }
 
     /// The same report with nothing across, and a last line that has the sum of everything.
@@ -433,7 +439,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
             let values = Tree::read(p, t, day, &db)?.values_of(&names);
             let ty = p.traits.get(p.base(t)).map_or(Type::TEXT, |t| t.ty);
             db.insert(format!("jssdb_filter_{i}"), list_table(&values, ty)?);
-            within.push_str(&format!(" AND {} IN (SELECT wert FROM jssdb_filter_{i})", ident(p.base(t))));
+            within.push_str(&format!(" AND {} IN (SELECT {LISTED} FROM jssdb_filter_{i})", ident(p.base(t))));
             continue;
         }
         within.push_str(&format!(" AND {}", limit_sql(p, t, limit).map_err(|e| e.1)?));
