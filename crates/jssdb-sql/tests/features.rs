@@ -141,6 +141,11 @@ fn decimals() {
     assert_eq!(one("CAST('1.5' AS DECIMAL(3,2)), CAST(id AS NUMERIC(3,1)), CAST(p AS DECIMAL(9,3)), CAST(p AS DOUBLE)"), "1.50 1.0 10.500 10.5");
     assert_eq!(one("CASE WHEN r > 1 THEN p ELSE 0 END, CASE id WHEN 1 THEN 0.5 WHEN 2 THEN r ELSE p END"), "0.00 0.500");
     assert_eq!(one("CASE id WHEN 1 THEN 0.5 WHEN 2 THEN 1e0 / id ELSE p END, NULL / p, p + NULL"), "0.5 NULL NULL");
+    // Fewer places round, a half away from zero.
+    assert_eq!(rows("SELECT CAST(p - 10.25 AS DECIMAL(9,1)), round(10.25 - p, 1), round(p), round(-p, 1), round(p, 4) FROM m ORDER BY id"),
+        ["0.3 -0.3 11 -10.5 10.5000", "-10.3 10.3 0 0.1 -0.0500", "0.3 -0.3 11 -10.5 10.5000"]);
+    assert_eq!(rows("SELECT round(NULL * p, 1) FROM m WHERE id = 1"), ["NULL"]);
+    assert_eq!(rows("SELECT round(sum(p * r), 2) FROM m"), ["11.81"]);
     // Every result counts for the common scale, wherever it stands.
     let each = |e: &str| rows(&format!("SELECT {e} FROM m ORDER BY id")).join(" ");
     assert_eq!(each("CASE id WHEN 1 THEN 0.005 WHEN 2 THEN 0.05 ELSE p END"), "0.005 0.050 10.500");

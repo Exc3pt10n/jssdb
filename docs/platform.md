@@ -178,7 +178,7 @@ berechnet:                   # optional: behind the Kennzahlen, in this order
 - A missing value counts as nothing in a sum. Multiplied or divided it gives an empty cell, and so does a division by 0. Results have 2 decimal places unless `nachkommastellen` says otherwise. They are computed as floating point numbers, so beyond 15 digits they are not exact.
 - `kumuliert` adds up from left to right across the columns. Without `spalten` it runs down the last `Merkmal` of the rows and starts anew when one before it changes.
 
-### Laying out and filtering a report
+### Laying out, filtering and sorting a report
 
 On the page readers put `Merkmale` into rows or columns, filter by them, and save what they see as an Excel or CSV file. What they chose is in the address, so it can be bookmarked and sent. The report itself does not change.
 
@@ -190,6 +190,14 @@ filter:                      # optional: always holds, readers can only narrow i
   monat: {von: 202601, bis: 202612}
 ```
 
+```yaml
+sortierung: umsatz           # optional: the largest first, instead of the order of the Merkmale
+sortierung: {nach: umsatz, richtung: aufsteigend, hoechstens: 10}
+```
+
+- `sortierung` takes any figure in the report, also `umsatz plan` and those in `berechnet`, but no running sum, because that depends on the order itself. Values without a figure come last. With several `Merkmale` in the rows, each group stands where its own figure belongs, and its lines are sorted within it. With `spalten` the sum over all columns counts.
+- `hoechstens` keeps that many values of the first `Merkmal`. The others become one line `Übrige (12)`, so the sums still hold all of them, and formulas are computed for it as for a group. In an Excel file the first column is then text.
+- Readers can choose the order and the number, too. A hierarchy in the rows keeps its own order.
 - Readers choose only from `zeilen`, `spalten` and `aufriss`. Everything else in the view stays closed to them, because a report by month may be meant to say nothing about single customers.
 - A filter counts for plan values too. Plannings beside a report must know all `Merkmale` in `aufriss` and `filter`.
 - The Excel file has numbers and dates as such, and a second sheet with title, time and filters. The CSV file has semicolons and decimal commas. Its texts are exactly those of the data, so a text that begins with `=` is a formula for a spreadsheet; the Excel file keeps it a text.
@@ -214,11 +222,14 @@ The chart stands above the table, and readers can choose another one or none. Li
 # uebersichten/vertrieb.yaml
 uebersicht: vertrieb
 titel: Vertrieb              # optional
+filter: [monat]              # optional: Merkmale by which readers filter all tiles at once
 kacheln:                     # one tile per report, in this order
   - {bericht: absatz_bericht, als: zahl, breite: ganz}   # only the sums of everything
   - absatz_bericht           # its chart, or its table if it has none
   - {bericht: absatz_bericht, als: balken}               # or tabelle, linien, saeulen
 ```
+
+Every report of an overview must have the `Merkmale` in `filter` among its `zeilen`, `spalten` or `aufriss`. Otherwise a tile would silently show other numbers than its neighbours. The choice is in the address, and a tile takes it along to its report.
 
 The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. A tile leads to its report.
 
@@ -238,6 +249,29 @@ Its `felder` are then available in every report and planning whose `sicht` has t
 If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one. A report uses the row of today (UTC), or of its `stichtag: 2027-01-31`; a planning always uses today. To keep what was true on the day of each booking, store the attribute with an `umrechnung`.
 
 **Levels** can simply be attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything.
+
+### Year and quarter
+
+A `merkmal` with `zeit` follows from another one, so no table has to compute it:
+
+```yaml
+merkmal: jahr
+zeit: {aus: monat, teil: jahr}
+```
+
+| `teil` | Values |
+|---|---|
+| `jahr` | 2027 |
+| `quartal` | 20271, the first quarter of 2027 |
+| `monat` | 202701 |
+| `kalenderquartal`, `kalendermonat` | 1 to 4, 1 to 12: with `spalten: jahr` they put years side by side |
+
+`aus` is a `datum`, a `zeitpunkt` or a month like 202701 with `erlaubt: monate`. The last one cannot give a `monat`. `typ` can be left out.
+
+- Every report, filter, `werte` of a role and planning whose `sicht` has the month can use them. So a planning by month can stand beside `ist` by year.
+- If a table has a column of that name itself, it counts only in rows without the month, for example costs that are known only by year.
+- A planning takes only one of them, because year and month typed separately could contradict each other. To plan by month and read by quarter, plan by `monat`.
+- `vorschlag` adds `jahr` and `quartal` when it adds a month. A financial year that begins in another month is not possible yet.
 
 ### Allowed values
 

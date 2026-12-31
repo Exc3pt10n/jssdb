@@ -59,6 +59,16 @@ merkmal: produktgruppe
 typ: text
 ```
 
+**Jahr und Quartal** folgen aus dem Monat oder einem Datum. Rechne sie nicht in jeder Umrechnung aus:
+
+```yaml
+# merkmale/jahr.yaml
+merkmal: jahr
+zeit: {aus: monat, teil: jahr}   # teil: jahr, quartal (20271), monat (nur aus einem Datum), kalenderquartal (1 bis 4), kalendermonat (1 bis 12)
+```
+
+`monat` braucht dafür `erlaubt: monate`. Danach kennen Berichte, Filter, Rollen und Planungen auf jeder Sicht mit `monat` auch `jahr`. Eine Planung nach `monat` lässt sich so nach `jahr` neben dem Ist zeigen.
+
 **Rohdaten:** jede Lieferung, wie sie kam. Eine Datei, eine Tabelle.
 
 ```yaml
@@ -197,6 +207,7 @@ filter:                      # freiwillig: gilt immer, Leser können nur weiter 
 plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
   absatzplanung: [plan]
 abweichung: ja               # freiwillig: Ist minus Plan
+sortierung: {nach: menge, richtung: absteigend, hoechstens: 10}   # freiwillig: nach einer Kennzahl; der Rest wird die Zeile "Übrige"
 berechnet:                   # freiwillig: rechnet mit den Summen des Berichts, nicht je Zeile der Tabelle
   erreicht: {formel: 100 * menge / menge.plan, nachkommastellen: 1, einheit: "%", bezeichnung: Planerfüllung}
   menge_kumuliert: {kumuliert: menge}   # über die Spalten, sonst über das letzte Merkmal der Zeilen
@@ -210,6 +221,7 @@ berechnet:                   # freiwillig: rechnet mit den Summen des Berichts, 
 # uebersichten/vertrieb.yaml
 uebersicht: vertrieb
 titel: Vertrieb
+filter: [monat]              # freiwillig: Leser filtern alle Kacheln zugleich. Jeder Bericht braucht das Merkmal in zeilen, spalten oder aufriss
 kacheln:
   - {bericht: absatz_bericht, als: zahl, breite: ganz}   # nur die Gesamtsummen
   - absatz_bericht           # sein Diagramm, sonst seine Tabelle
