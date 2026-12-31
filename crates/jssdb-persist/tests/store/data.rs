@@ -48,7 +48,7 @@ pub fn rows(r: &mut Rng, fields: &[Field], n: usize) -> Vec<Vec<Value>> {
 
 /// The table with every text column dictionary-encoded, worthwhile or not.
 pub fn encoded(t: &Table) -> Table {
-    let c = t.columns().iter().map(|c| c.dictionary_encode(usize::MAX).unwrap_or_else(|| c.clone()));
+    let c = t.columns().iter().map(|c| c.dictionary_encode(usize::MAX).or_else(|| c.narrow()).unwrap_or_else(|| c.clone()));
     Table::new(t.schema().clone(), c.collect()).unwrap()
 }
 

@@ -8,7 +8,7 @@ use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
-use jssdb_storage::{Column, ColumnData};
+use jssdb_storage::{Codes, Narrow, Column, ColumnData};
 use jssdb_types::{BinnedSum, Error, ExactSum, Result, canonical_f64};
 use std::ops::Range;
 use std::sync::Mutex;
@@ -126,10 +126,27 @@ impl Kernel {
                 assert!(d.len() >= len, "column data is too short");
                 d.as_ptr().expose_provenance() as u64
             }
+            /// Codes of the width that the kernel was made for.
+            fn codes(n: &Narrow, log2: u8, len: usize) -> u64 {
+                assert_eq!(n.codes().width(), 1 << log2, "column has another width");
+                match n.codes() {
+                    Codes::U8(d) => whole(d, len),
+                    Codes::U16(d) => whole(d, len),
+                    Codes::U32(d) => whole(d, len),
+                }
+            }
             let words = rows.end.div_ceil(64);
             args[a.columns + 2 * i] = match (repr, c.data()) {
                 (Repr::Int64, ColumnData::Int64(d)) => whole(d, rows.end),
                 (Repr::Float64, ColumnData::Float64(d)) => whole(d, rows.end),
+                (Repr::NarrowInt64 { log2, base }, ColumnData::NarrowInt64(n)) => {
+                    assert_eq!(n.base(), *base, "column has another base");
+                    codes(n, *log2, rows.end)
+                }
+                (Repr::NarrowFloat64 { log2, base, power }, ColumnData::NarrowFloat64(d)) => {
+                    assert_eq!((d.numbers().base(), d.power().to_bits()), (*base, *power), "column has another scale");
+                    codes(d.numbers(), *log2, rows.end)
+                }
                 (Repr::Bool, ColumnData::Bool(d)) => whole(d, words),
                 (Repr::Codes, ColumnData::Dictionary { codes, .. }) => whole(codes, rows.end),
                 (Repr::Opaque, ColumnData::Utf8 { .. }) => 0,

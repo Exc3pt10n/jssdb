@@ -94,6 +94,7 @@ fn clickbench_queries() {
     db.insert("hits", Table::from_rows(fields.clone(), &rows).unwrap());
     let mut encoded = db.clone();
     encoded.encode_text();
+    encoded.narrow_numbers();
 
     // As written they must run, and give what the settled ones give. For DuckDB the thresholds,
     // made for 100M rows, are lowered so that something is left to compare.

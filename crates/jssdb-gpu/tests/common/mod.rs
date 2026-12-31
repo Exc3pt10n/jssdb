@@ -20,11 +20,11 @@ pub fn engine(o: GpuOptions) -> Option<GpuEngine> {
     }
 }
 
-/// Text columns are dictionary-encoded, whatever their size.
+/// Text columns are dictionary-encoded and numbers narrow, whatever their size.
 pub fn table(fields: Vec<Field>, columns: Vec<Vec<Value>>) -> Table {
     let columns = fields.iter().zip(columns).map(|(f, v)| {
         let c = Column::from_values(f.ty, v).unwrap();
-        if f.ty == DataType::Utf8 { c.dictionary_encode(1 << 20).unwrap() } else { c }
+        if f.ty == DataType::Utf8 { c.dictionary_encode(1 << 20).unwrap() } else { c.narrow().unwrap_or(c) }
     });
     let columns = columns.collect();
     Table::new(Schema::new(fields), columns).unwrap()

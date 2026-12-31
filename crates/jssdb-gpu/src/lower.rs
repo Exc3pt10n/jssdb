@@ -175,11 +175,11 @@ impl<'a> Emitter<'a> {
             }
         };
         let (kind, value) = match column.data() {
-            ColumnData::Int64(_) => {
+            ColumnData::Int64(_) | ColumnData::NarrowInt64(_) => {
                 let b = self.bind(column, Part::Data, "i64");
                 (Kind::Int, self.define(format!("{b}[r]"))?)
             }
-            ColumnData::Float64(_) => {
+            ColumnData::Float64(_) | ColumnData::NarrowFloat64(_) => {
                 let b = self.bind(column, Part::Data, "i64");
                 (Kind::Float, self.define(format!("{b}[r]"))?)
             }

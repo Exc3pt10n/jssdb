@@ -50,6 +50,7 @@ fn main() {
     let mut one = Database::default();
     one.insert("absatz", Stored::new(Schema { fields }, columns).unwrap());
     one.encode_text();
+    one.narrow_numbers();
     store.replace_table("absatz", one.remove("absatz").unwrap()).unwrap();
     copy_actual(&p, "p", "plan", "ich", &mut store).unwrap();
 

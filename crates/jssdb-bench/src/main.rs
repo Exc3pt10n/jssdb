@@ -577,6 +577,10 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         layout.push(format!("{{\"column\":\"{}.{}\",\"distinct\":{},\"bytes_before\":{},\"bytes_after\":{},\"build_ms\":{ms:.1}}}",
             r.table, r.column, r.distinct, r.bytes_before, r.bytes_after));
     }
+    for r in if plain { vec![] } else { db.narrow_numbers() } {
+        let (ms, mib) = (r.build_time.as_secs_f64() * 1e3, |b: usize| b as f64 / 1048576.0);
+        println!("narrowed {}.{}: {:.1} to {:.1} MiB in {ms:.0} ms", r.table, r.column, mib(r.bytes_before), mib(r.bytes_after));
+    }
     if let Some(telemetry) = opt("--engine") {
         let report = engine_report(&mut db, &qs, &telemetry, threads, reps)?;
         if let Some(out) = opt("--out") {
@@ -647,6 +651,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut small = dataset(small_rows);
     if !plain {
         small.encode_text();
+        small.narrow_numbers();
     }
     let mut internal = Vec::new();
     println!("\nbackends at {small_rows} rows, 1 thread\n{:<18}{:>11}{:>11}{:>11}", "query", "reference", "portable", "simd");

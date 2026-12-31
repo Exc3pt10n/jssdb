@@ -3,8 +3,10 @@
 use crate::dictionary::max_distinct;
 use crate::{Bits, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, bounds, float_bounds, get_bit, int_bounds, parallel, zones};
 use jssdb_types::{Error, Result, Value, cmp_f64};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 pub(crate) fn push_bits(out: &mut Bits, len: usize, more: &[u64], n: usize) {
     out.resize((len + n).div_ceil(64), 0);
@@ -21,9 +23,10 @@ fn all_ones(len: usize) -> Bits {
 }
 
 /// Bring the zones up to date after values were added behind the first `old`.
-fn extend_zones<T: Copy>(
+fn extend_zones<'a, T: Copy + 'a>(
     out: &mut Vec<Option<(T, T)>>,
-    values: &[T],
+    values: impl Fn(Range<usize>) -> Cow<'a, [T]>,
+    len: usize,
     validity: Option<&[u64]>,
     old: usize,
     cmp: impl Fn(T, T) -> Ordering,
@@ -31,14 +34,15 @@ fn extend_zones<T: Copy>(
 ) {
     let full = old.next_multiple_of(ZONE_ROWS);
     if let Some(last) = out.last_mut().filter(|_| old < full)
-        && let Some((lo, hi)) = bounds(old..full.min(values.len()), validity, |r| values[r], &cmp)
+        && let new = values(old..full.min(len))
+        && let Some((lo, hi)) = bounds(old..full.min(len), validity, |r| new[r - old], &cmp)
     {
         // As in `bounds`, the first one of equal values stays.
         *last = Some(last.map_or((lo, hi), |(a, b)| {
             (if cmp(lo, a).is_lt() { lo } else { a }, if cmp(hi, b).is_gt() { hi } else { b })
         }));
     }
-    out.extend(zones(values, validity, full / ZONE_ROWS, cmp, whole));
+    out.extend(zones(values, len, validity, full / ZONE_ROWS, cmp, whole));
 }
 
 impl Column {
@@ -85,11 +89,13 @@ impl Column {
     }
 
     /// Whether `more` rows can probably be appended without copying all others.
-    fn has_room(&self, more: usize) -> bool {
+    pub(crate) fn has_room(&self, more: usize) -> bool {
         match &self.data {
             ColumnData::Bool(_) => true,
             ColumnData::Int64(d) => d.has_room(more),
             ColumnData::Float64(d) => d.has_room(more),
+            ColumnData::NarrowInt64(n) => n.codes.has_room(more),
+            ColumnData::NarrowFloat64(d) => d.numbers.codes.has_room(more),
             ColumnData::Utf8 { offsets, .. } => offsets.has_room(more),
             ColumnData::Dictionary { codes, .. } => codes.has_room(more),
         }
@@ -97,7 +103,7 @@ impl Column {
 
     /// Append a column of the same type.
     pub(crate) fn append(&mut self, more: &Column) {
-        if let Some(data) = self.widen_dictionary(more) {
+        if let Some(data) = self.widen_dictionary(more).or_else(|| self.refit_numbers(more)) {
             self.data = data;
         }
         if self.validity.is_some() || more.validity.is_some() {
@@ -107,10 +113,12 @@ impl Column {
                 None => push_bits(v, self.len, &all_ones(more.len), more.len),
             }
         }
+        let done = self.extend_narrow(more);
         match (&mut self.data, &more.data) {
+            _ if done => {}
             (ColumnData::Bool(a), ColumnData::Bool(b)) => push_bits(a, self.len, b, more.len),
-            (ColumnData::Int64(a), ColumnData::Int64(b)) => a.extend_from_slice(b),
-            (ColumnData::Float64(a), ColumnData::Float64(b)) => a.extend_from_slice(b),
+            (ColumnData::Int64(a), b) => a.extend_from_slice(&b.integers(0..more.len).expect("types were checked")),
+            (ColumnData::Float64(a), b) => a.extend_from_slice(&b.floats(0..more.len).expect("types were checked")),
             (ColumnData::Utf8 { offsets, bytes }, _) => {
                 let (mut ends, mut text) = (Vec::with_capacity(more.len), String::new());
                 for r in 0..more.len {
@@ -127,14 +135,17 @@ impl Column {
             _ => unreachable!("types were checked"),
         }
         let live = self.validity.as_deref();
-        match (&mut self.zones, &self.data) {
-            (Zones::Int64(z), ColumnData::Int64(d)) => {
-                extend_zones(z, d, live, self.len, |a, b| a.cmp(&b), int_bounds);
+        let (data, len) = (&self.data, self.len + more.len);
+        match &mut self.zones {
+            Zones::Int64(z) => {
+                let values = |r| data.integers(r).expect("integers");
+                extend_zones(z, values, len, live, self.len, |a, b| a.cmp(&b), int_bounds);
             }
-            (Zones::Float64(z), ColumnData::Float64(d)) => {
-                extend_zones(z, d, live, self.len, cmp_f64, float_bounds);
+            Zones::Float64(z) => {
+                let values = |r| data.floats(r).expect("floats");
+                extend_zones(z, values, len, live, self.len, cmp_f64, float_bounds);
             }
-            _ => {}
+            Zones::None => {}
         }
         self.len += more.len;
         // Copies cached under the old identity no longer match.
@@ -219,7 +230,7 @@ mod tests {
     }
 
     fn encoded(t: &Table) -> Table {
-        let c = t.columns.iter().map(|c| c.dictionary_encode(usize::MAX).unwrap_or_else(|| c.clone()));
+        let c = t.columns.iter().map(|c| c.dictionary_encode(usize::MAX).or_else(|| c.narrow()).unwrap_or_else(|| c.clone()));
         Table::new(t.schema.clone(), c.collect()).unwrap()
     }
 

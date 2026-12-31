@@ -245,12 +245,12 @@ fn no_column(c: usize) -> Error {
 }
 
 /// Copy a table with its rows sorted by one column, NULLs last. Dictionary-encoded
-/// columns stay so.
+/// columns and narrow columns stay so.
 pub fn cluster_table(table: &Table, column: usize) -> Result<Table> {
     let key = table.columns().get(column).ok_or_else(|| no_column(column))?;
     let mut order: Vec<usize> = (0..table.rows()).collect();
     match key.data() {
-        ColumnData::Int64(d) if key.validity().is_none() => order.sort_by_key(|r| d[*r]),
+        data if let (Some(d), None) = (data.integers(0..table.rows()), key.validity()) => order.sort_by_key(|r| d[*r]),
         _ => {
             let values: Vec<_> = order.iter().map(|r| key.get(*r)).collect();
             order.sort_by(|a, b| values[*a].semantic_cmp(&values[*b]));
@@ -259,6 +259,9 @@ pub fn cluster_table(table: &Table, column: usize) -> Result<Table> {
     let copy = |(c, f): (&Column, &jssdb_types::Field)| -> Result<Column> {
         let new = Column::from_values(f.ty, order.iter().map(|r| c.get(*r)))?;
         let coded = f.ty == DataType::Utf8 && matches!(c.data(), ColumnData::Dictionary { .. });
+        if matches!(c.data(), ColumnData::NarrowInt64(_) | ColumnData::NarrowFloat64(_)) {
+            return Ok(new.narrow().unwrap_or(new));
+        }
         Ok(if coded { new.dictionary_encode(usize::MAX).unwrap_or(new) } else { new })
     };
     let columns = table.columns().iter().zip(&table.schema().fields).map(copy).collect::<Result<_>>()?;
