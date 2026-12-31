@@ -4,6 +4,7 @@ use crate::csv::{Format, Record, decode, records};
 use calamine::{Data, Reader, Sheets};
 use jssdb_types::Value;
 use std::io::Cursor;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -19,6 +20,48 @@ pub fn kind(file: &str) -> Kind {
         "parquet" => Kind::Parquet,
         _ => Kind::Csv,
     }
+}
+
+/// A file that `datei` names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    /// Relative to the project.
+    pub name: String,
+    /// What the `*` stands for.
+    pub star: String,
+}
+
+/// The files that a path stands for, by name. In its last part a `*` stands for any text, and capitals count
+/// as small letters. Empty if
+/// there are none.
+pub fn find(root: &Path, file: &str) -> Result<Vec<Found>, String> {
+    let (folder, last) = file.rsplit_once('/').unwrap_or(("", file));
+    let Some((start, end)) = last.split_once('*') else {
+        let there = root.join(file).exists();
+        return Ok(there.then(|| Found { name: file.into(), star: String::new() }).into_iter().collect());
+    };
+    let dir = root.join(folder);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let wrong = |e: std::io::Error| format!("{folder}: nicht lesbar: {e}");
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(wrong)? {
+        let entry = entry.map_err(wrong)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Capitals make no difference, because a file that is overlooked would only be missed later.
+        let begins = name.get(..start.len()).is_some_and(|n| n.eq_ignore_ascii_case(start));
+        let rest = if begins { &name[start.len()..] } else { "" };
+        let at = rest.len().checked_sub(end.len()).filter(|at| begins && rest.get(*at..).is_some_and(|n| n.eq_ignore_ascii_case(end)));
+        let star = at.map(|at| &rest[..at]);
+        // Excel puts such a file beside each one that somebody has open.
+        let hidden = name.starts_with("~$") || name.starts_with('.');
+        if let (Some(star), false, true) = (star, hidden, entry.path().is_file()) {
+            out.push(Found { name: format!("{folder}/{name}").trim_start_matches('/').into(), star: star.into() });
+        }
+    }
+    out.sort_by_cached_key(|f| (f.name.to_ascii_lowercase(), f.name.clone()));
+    Ok(out)
 }
 
 /// Which part of a file to read.
