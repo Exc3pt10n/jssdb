@@ -121,14 +121,17 @@ fn a_course_shows_the_same_as_each_of_its_days() {
 fn units_move_and_change_their_names() {
     let f = Hr::loaded();
     let show = |day: &str| f.app(&["bericht", "qualifikationen", "--stichtag", day]).unwrap();
+    let has = |text: &str, line: &str| assert!(text.lines().any(|l| l.split_whitespace().collect::<Vec<_>>().join(" ").starts_with(line)), "{line} in\n{text}");
     let before = show("2026-06-30");
-    assert!(before.contains("  50000010 Produktion            7         5"), "{before}");
-    assert!(before.contains("  50000020 Lager                 1         1"), "{before}");
+    // Persons, required, met. One person works in both units and is still one.
+    has(&before, "50000001 Muster Werke 4 8 6");
+    has(&before, "50000010 Produktion 4 7 5");
+    has(&before, "50000020 Lager 1 1 1");
+    has(&before, "Summe 4 8 6");
     let after = show("2026-07-01");
-    assert!(after.contains("  50000010 Produktion            5         4"), "{after}");
-    assert!(after.contains("  50000020 Logistik              3         2"), "{after}");
-    assert!(before.lines().last().unwrap().starts_with("Summe                            8         6"), "{before}");
-    assert!(after.lines().last().unwrap().starts_with("Summe                            8         6"), "{after}");
+    has(&after, "50000010 Produktion 3 5 4");
+    has(&after, "50000020 Logistik 2 3 2");
+    has(&after, "Summe 4 8 6");
     // A vacant position stays in the report, and a person with two of them has both shares.
     let positions = f.app(&["bericht", "besetzungen", "--stichtag", "2026-05-31"]).unwrap();
     assert!(positions.contains("50001003 Montageplatz 2      (leer)                   0,00"), "{positions}");
@@ -301,4 +304,41 @@ fn a_complete_extract_replaces_the_one_before() {
     f.app(&["ausfuehren"]).unwrap();
     let (p, store) = f.open();
     assert_eq!(by_unit(&p, "2026-12-01", &Reach::All, Choice::default(), &store), "10 1/1, 11 2/2, 20 2/1");
+}
+
+#[test]
+fn a_course_counts_persons_for_each_day_alone() {
+    let f = Hr::loaded();
+    f.change("berichte/verlauf.yaml", "kennzahlen: [verlangt, erfuellt]", "kennzahlen: [personen, verlangt, soll_stufe]");
+    f.change("berichte/verlauf.yaml", "berechnet:", "berechnet_alt:");
+    let text = fs::read_to_string(f.0.join("berichte/verlauf.yaml")).unwrap();
+    let keep = |l: &&str| !l.starts_with("berechnet") && !l.starts_with("  ") && !l.starts_with("diagramm");
+    f.write("berichte/verlauf.yaml", &text.lines().filter(keep).collect::<Vec<_>>().join("\n"));
+    let (p, store) = f.open();
+    let day = parse_date("2026-11-15");
+    // Once computed by the database for each line, once from what stands behind the nodes.
+    for rows in [vec!["orgeinheit"], vec!["orgeinheit", "stelle"], vec!["organisation"], vec!["person", "qualifikation"]] {
+        let choice = Choice { rows: Some(rows.iter().map(|r| r.to_string()).collect()), day, ..Choice::default() };
+        let course = run_report(&p, &chosen(&p, "verlauf", &choice).unwrap(), &Reach::All, store.database()).unwrap();
+        assert_eq!(course.across.len(), 12);
+        let mut seen = 0;
+        for (at, on) in course.across.iter().enumerate() {
+            let jssdb_types::Value::Int64(on) = on else { panic!("{on:?}") };
+            // Names and the tree are those of the last day in the course.
+            if rows == ["organisation"] && *on < parse_date("2026-07-01").unwrap() {
+                continue;
+            }
+            let mut one = chosen(&p, "verlauf", &Choice { day: Some(*on), ..choice.clone() }).unwrap();
+            (one.course, one.column) = (None, None);
+            let one = run_report(&p, &one, &Reach::All, store.database()).unwrap();
+            for (i, (key, cells)) in one.lines.iter().enumerate() {
+                // A unit can be a node and, below it, a value of its own.
+                let same = one.lines[..i].iter().filter(|l| l.0 == *key).count();
+                let Some((_, all)) = course.lines.iter().filter(|l| l.0 == *key).nth(same) else { panic!("{key:?} on {on}") };
+                assert_eq!(&all[at * 3..][..3], &cells[..], "{rows:?} {key:?} on {on}");
+                seen += 1;
+            }
+        }
+        assert!(seen > 30, "{seen}");
+    }
 }

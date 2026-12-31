@@ -93,7 +93,7 @@ impl Tree {
                 let label = t.attributes.iter().any(|(a, _)| a == LABEL);
                 let since = (t.key.get(1).map(|k| k.0.as_str()), until(t));
                 let columns: Vec<_> = [PARENT, LABEL].into_iter().take(1 + usize::from(label)).map(String::from).collect();
-                let mut items = normal(&from_table(name, table, &master_sql(table, NODE, since, &columns, day), db)?, ty);
+                let mut items = normal(&from_table(name, table, &master_sql(table, NODE, since, &columns, &columns, day), db)?, ty);
                 if !label {
                     // A unit is often a node and a value, and the text of the value says what it is.
                     name_nodes(&mut items, &texts(p, &h.of.0, day, db)?, ty);

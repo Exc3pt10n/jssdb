@@ -7,6 +7,7 @@ use crate::formula;
 use crate::hierarchy::{self, Tree};
 use crate::model::{Course, How, Limit, Project, Report, Sort, Type};
 use crate::planning::{Key, planned_by};
+use crate::total::{Figure, Totals, Unit};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
@@ -33,6 +34,8 @@ pub struct Pivot {
     pub hierarchy: Option<usize>,
     /// For each line its depth in the hierarchy, and whether it is a node. Empty without one.
     pub places: Vec<(usize, bool)>,
+    /// For a `Kennzahl` with different units the one of each line and value across.
+    units: Vec<(String, Vec<Vec<Unit>>, Field)>,
 }
 
 /// Today in UTC, in days since 1970-01-01.
@@ -218,13 +221,16 @@ pub fn sortable(p: &Project, r: &Report) -> Result<(), String> {
 
 /// Lines in the order of a `Kennzahl`. Each value of an outer `Merkmal` stands where its sum
 /// belongs. What `most` leaves out becomes one line whose first key is a text, the last one.
-fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>) -> Result<(Vec<Line>, bool), String> {
+fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>, totals: &Totals) -> Result<(Vec<Line>, bool), String> {
     let (rows, count) = (r.rows.len(), fields.len());
     // The figures of each group. Computed ones do not add up, so they are computed for the group.
-    let once = lines.iter().map(|(k, cells)| Ok((k.clone(), sum(cells.chunks(count))?))).collect::<Result<_, String>>()?;
-    let mut groups = Arranged { rows, subtotals: true, tree: None, lines: Vec::new(), places: Vec::new(), starts: Vec::new() };
+    // Several days are no sum, so the last one decides about the order.
+    let from = |cells: &[Value]| if r.course.is_some() { cells.len() - count } else { 0 };
+    let once = lines.iter().map(|(k, cells)| Ok((k.clone(), totals.sum(cells[from(cells)..].chunks(count))?))).collect::<Result<_, String>>()?;
+    let mut groups = Arranged { rows, totals, subtotals: true, tree: None, lines: Vec::new(), places: Vec::new(), starts: Vec::new() };
     groups.add(once, 0, (0, false))?;
     let mut fields = fields.to_vec();
+    totals.finish(&mut groups.lines, None, &mut fields)?;
     let mut layout = formula::Layout { across: false, rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields };
     r.computed.iter().try_for_each(|c| layout.add(c))?;
     let at = fields.iter().position(|f| f.name == sort.by).ok_or_else(|| format!("'{}' fehlt", sort.by))?;
@@ -252,7 +258,7 @@ fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>) -> Result
     let rest = lines.split_off(first);
     let mut key = vec![Value::Null; rows];
     key[0] = Value::Utf8(format!("Übrige ({})", starts.len() - most));
-    lines.push((key, sum(rest.iter().map(|l| &l.1[..]))?));
+    lines.push((key, totals.sum(rest.iter().map(|l| &l.1[..]))?));
     Ok((lines, true))
 }
 
@@ -288,8 +294,13 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
             }
         }
     }
-    let measures = r.measures.iter().map(|(m, _)| m.as_str()).chain(hidden.iter().copied());
-    let sums = measures.map(|m| format!("SUM({0}) AS {0}", ident(m)));
+    let measures: Vec<&str> = r.measures.iter().map(|(m, _)| m.as_str()).chain(hidden.iter().copied()).collect();
+    let special: Vec<Figure> = measures.iter().filter_map(|m| p.figure(&r.view.0, m)).collect();
+    // Of what does not add up, the query only says whether there is a value.
+    let sums = measures.iter().map(|m| {
+        let sum = if special.iter().any(|s| s.name == *m) { "MAX" } else { "SUM" };
+        format!("{sum}({0}) AS {0}", ident(m))
+    });
     let select: Vec<_> = traits.iter().cloned().chain(sums).collect();
     let (select, by) = (select.join(", "), traits.join(", "));
     let day = r.day.unwrap_or_else(today);
@@ -311,9 +322,18 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         within.push_str(&format!(" AND {}", limit_sql(p, t, limit).map_err(|e| e.1)?));
     }
     let db = &db;
-    let read: Vec<_> = needed.iter().chain(&more).copied().collect();
-    let on = |day| query(&format!("SELECT {select} FROM {} AS sicht WHERE {within} GROUP BY {by} ORDER BY {by}", view_sql(p, &r.view.0, &read, day, reach)), db);
-    let mut result = match &days {
+    let over = special.iter().flat_map(|s| s.total.over.as_ref().map(|o| &o.0).into_iter().chain(&s.unit)).map(String::as_str);
+    let read: Vec<_> = needed.iter().chain(&more).copied().chain(over).collect();
+    // Nodes and what is left out are other sums than those over the last `Merkmale`.
+    let plain = r.sort.is_none() && !r.rows.iter().any(|(t, _)| p.hierarchies.contains_key(t));
+    let prefixes: Vec<usize> = if r.subtotals { (0..=r.rows.len()).collect() } else { vec![r.rows.len()] };
+    let on = |day| {
+        let from = format!("{} AS sicht WHERE {within}", view_sql(p, &r.view.0, &read, day, reach));
+        let mut result = query(&format!("SELECT {select} FROM {from} GROUP BY {by} ORDER BY {by}"), db)?;
+        let totals = Totals::read(&traits, r.rows.len(), plain.then_some(&prefixes), &special, &mut result.rows, &result.schema.fields, &from, db)?;
+        Ok((result, totals))
+    };
+    let (mut result, mut totals) = match &days {
         None => on(day)?,
         Some(days) => several(days, r.rows.len(), on)?,
     };
@@ -341,6 +361,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     } else {
         across.push(Value::Null);
     }
+    totals.columns(&fields[all..]);
     let count = fields.len() - all;
     let mut lines: Vec<Line> = Vec::new();
     for l in &result.rows {
@@ -359,7 +380,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     if let Some(sort) = &r.sort {
         sortable(p, r)?;
         let rest;
-        (lines, rest) = sorted(r, sort, &fields[all..], lines)?;
+        (lines, rest) = sorted(r, sort, &fields[all..], lines, &totals)?;
         if rest {
             // Its name is no value of the `Merkmal`, so all of them are texts from here on.
             let count = lines.len() - 1;
@@ -374,7 +395,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         Some(at) => Some((at, Tree::read(p, &r.rows[at].0, day, db)?, &fields[at], &texts[at])),
         None => None,
     };
-    let mut out = Arranged { rows, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new(), starts: Vec::new() };
+    let mut out = Arranged { rows, totals: &totals, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new(), starts: Vec::new() };
     out.add(lines, 0, (0, false))?;
     let Arranged { mut lines, mut places, starts, .. } = out;
     if let Some(rest) = rest_of && rows > 1 {
@@ -392,6 +413,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         places.clear();
     }
     let mut measures = fields[all..].to_vec();
+    let units = totals.finish(&mut lines, r.column.as_ref().map(|_| &across[..]), &mut measures)?;
     let mut layout = formula::Layout { across: r.column.is_some(), rows, starts: &starts, lines: &mut lines, fields: &mut measures };
     r.computed.iter().try_for_each(|c| layout.add(c))?;
     hidden.iter().for_each(|m| layout.remove(m));
@@ -404,26 +426,30 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         lines,
         hierarchy,
         places,
+        units: units.into_iter().map(|(of, all)| {
+            let ty = p.figure(&r.view.0, &of).and_then(|f| p.traits.get(&f.unit?)).map_or(Type::TEXT, |t| t.ty);
+            (of, all, ty.field("einheit", true))
+        }).collect(),
     })
 }
 
 /// The rows of a query for each of the days, with the day behind the first `rows` columns.
-fn several(days: &[i64], rows: usize, on: impl Fn(i64) -> Result<QueryResult, String>) -> Result<QueryResult, String> {
-    let mut out: Option<QueryResult> = None;
+fn several(days: &[i64], rows: usize, on: impl Fn(i64) -> Result<(QueryResult, Totals), String>) -> Result<(QueryResult, Totals), String> {
+    let mut out: Option<(QueryResult, Totals)> = None;
     for day in days {
-        let mut found = on(*day)?;
+        let (mut found, totals) = on(*day)?;
+        let (all, known) = out.get_or_insert_with(|| {
+            let mut schema = found.schema.clone();
+            schema.fields.insert(rows, Type::DATE.field(Course::DAY, false));
+            (QueryResult { schema, rows: Vec::new(), ordered: true }, Totals::default())
+        });
+        known.append(totals, *day, &mut found.rows);
         found.rows.iter_mut().for_each(|l| l.insert(rows, Value::Int64(*day)));
-        match &mut out {
-            Some(all) => all.rows.append(&mut found.rows),
-            None => {
-                found.schema.fields.insert(rows, Type::DATE.field(Course::DAY, false));
-                out = Some(found);
-            }
-        }
+        all.rows.append(&mut found.rows);
     }
-    let mut out = out.ok_or("ein Verlauf braucht Tage")?;
+    let (mut out, totals) = out.ok_or("ein Verlauf braucht Tage")?;
     out.rows.sort_by(|a, b| (0..=rows).map(|i| compare(&a[i], &b[i])).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(out)
+    Ok((out, totals))
 }
 
 /// Put what is planned behind the `Kennzahl` that it is for. Lines that only a plan has are added.
@@ -478,6 +504,7 @@ fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), on:
 /// Lines with sums between them.
 struct Arranged<'a> {
     rows: usize,
+    totals: &'a Totals,
     /// Behind each group of lines that agree in the outer `Merkmale` their sum, and one at the end.
     subtotals: bool,
     /// A hierarchy in place of a `Merkmal`, with the field and the texts of that.
@@ -500,7 +527,7 @@ impl Arranged<'_> {
         if depth + 1 == self.rows {
             self.starts.push(self.lines.len());
         }
-        let total = if self.subtotals { Some((lines[0].0[..depth].to_vec(), sum(lines.iter().map(|l| &l.1[..]))?)) } else { None };
+        let total = if self.subtotals { Some((lines[0].0[..depth].to_vec(), self.totals.sum(lines.iter().map(|l| &l.1[..]))?)) } else { None };
         let mut groups: Vec<Vec<Line>> = Vec::new();
         for l in lines {
             match groups.last_mut() {
@@ -528,7 +555,7 @@ impl Arranged<'_> {
                             below.entry(Key(key)).or_default().push(cells);
                         }
                     }
-                    let lines = below.into_iter().map(|(k, all)| Ok((k.0, sum(all.into_iter().map(|c| &c[..]))?))).collect::<Result<Vec<_>, String>>()?;
+                    let lines = below.into_iter().map(|(k, all)| Ok((k.0, self.totals.sum(all.into_iter().map(|c| &c[..]))?))).collect::<Result<Vec<_>, String>>()?;
                     open.push((lines, (step.level, step.node.is_some())));
                 }
                 open.into_iter().try_for_each(|(lines, place)| self.add(lines, depth + 1, place))?;
@@ -540,16 +567,6 @@ impl Arranged<'_> {
         }
         Ok(())
     }
-}
-
-fn sum<'a>(mut all: impl Iterator<Item = &'a [Value]>) -> Result<Vec<Value>, String> {
-    let mut out = all.next().map(<[_]>::to_vec).unwrap_or_default();
-    for cells in all {
-        for (s, c) in out.iter_mut().zip(cells) {
-            *s = add(s, c).ok_or("eine Summe wird zu groß")?;
-        }
-    }
-    Ok(out)
 }
 
 /// NULL counts as nothing. `None` on overflow.
@@ -653,6 +670,29 @@ impl Pivot {
         self.column.as_ref().map_or(String::new(), |c| show_with(c, v, &self.texts[self.rows.len()]))
     }
 
+    /// The unit of a cell, if units differ within the report. `Err` is what stands
+    /// there instead of a sum of several ones.
+    pub fn unit(&self, line: usize, cell: usize) -> Result<Option<String>, &'static str> {
+        let count = self.measures.len();
+        let Some((_, all, field)) = self.units.iter().find(|u| u.0 == self.measures[cell % count].name) else { return Ok(None) };
+        match &all[line][cell / count] {
+            Unit::One(Value::Null) => Ok(Some("(ohne Einheit)".into())),
+            Unit::One(v) => Ok(Some(field.show(v))),
+            Unit::Nothing => Ok(None),
+            Unit::Several => Err("*"),
+        }
+    }
+
+    /// A cell as people read it: with its unit, or `*` instead of a sum of different units.
+    pub fn cell(&self, line: usize, cell: usize) -> String {
+        let shown = show_measure(&self.measures[cell % self.measures.len()], &self.lines[line].1[cell]);
+        match self.unit(line, cell) {
+            Ok(None) => shown,
+            Ok(Some(unit)) => format!("{shown} {unit}"),
+            Err(instead) => instead.into(),
+        }
+    }
+
     /// As a table of characters.
     pub fn to_text(&self) -> String {
         let mut table = vec![self.headings(|f| f.name.clone())];
@@ -661,7 +701,7 @@ impl Pivot {
             if let (Some(at), Some((level, _))) = (self.hierarchy.filter(|at| *at < keys.len()), self.places.get(i)) {
                 head[at].insert_str(0, &"  ".repeat(*level));
             }
-            table.push(head.into_iter().chain(self.measures.iter().cycle().zip(cells).map(|(f, v)| show_measure(f, v))).collect());
+            table.push(head.into_iter().chain((0..cells.len()).map(|c| self.cell(i, c))).collect());
         }
         let width = |i: usize| table.iter().map(|l: &Vec<String>| l[i].chars().count()).max().unwrap_or(0);
         let widths: Vec<_> = (0..table[0].len()).map(width).collect();

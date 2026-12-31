@@ -33,6 +33,7 @@ mod ship;
 mod source;
 mod suggest;
 mod tls;
+mod total;
 mod users;
 mod web;
 mod workbook;

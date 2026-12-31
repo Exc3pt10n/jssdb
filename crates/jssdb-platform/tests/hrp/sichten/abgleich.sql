@@ -23,7 +23,7 @@ verlangt AS (
 )
 SELECT b.orgeinheit, b.planstelle, b.stelle, b.person, v.qualifikation,
        1 AS verlangt, CASE WHEN h.stufe >= v.stufe THEN 1 ELSE 0 END AS erfuellt,
-       v.stufe AS soll_stufe, h.stufe AS ist_stufe
+       v.stufe AS soll_stufe, h.stufe AS ist_stufe, 1 AS personen
 FROM besetzung AS b
 JOIN verlangt AS v ON v.planstelle = b.planstelle
 LEFT JOIN stufen AS h ON h.objekt_typ = 'P' AND h.objekt = b.person AND h.qualifikation = v.qualifikation AND h.art = '032'

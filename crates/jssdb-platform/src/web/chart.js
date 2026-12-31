@@ -17,8 +17,24 @@ const MAX_SERIES = 8;
 const MAX_ALONG = { linien: 500, saeulen: 100, balken: 50 };
 const HEIGHT = 260;
 
-/** `"-1.234,50"` as a number, null for an empty cell. */
-const number = (shown) => (shown === "" ? null : Number(shown.replaceAll(".", "").replace(",", ".")));
+/** `"-1.234,50 kWh"` as a number, null for an empty cell or a sum of different units. */
+const number = (shown) => (shown === "" || shown === "*" ? null : Number(shown.split(" ")[0].replaceAll(".", "").replace(",", ".")));
+/** The unit behind a number. */
+const unitOf = (shown) => shown.split(" ").slice(1).join(" ");
+
+/** One plot for each unit, since they have nothing to do with each other. */
+function byUnit(plot, notes) {
+  const all = plot.series.flatMap((s) => s.shown);
+  if (all.includes("*")) notes.push("Wo * steht, kommen verschiedene Einheiten zusammen. Das fehlt im Diagramm.");
+  const units = [...new Set(all.filter((v) => v !== "" && v !== "*").map(unitOf))];
+  if (!units.some((u) => u)) return [plot];
+  return units.map((unit) => ({
+    ...plot,
+    axis: `${plot.axis} ${unit}`,
+    title: unit ? `${plot.title} (${unit})` : plot.title,
+    series: plot.series.map((s) => ({ ...s, shown: s.shown.map((v) => (v !== "*" && unitOf(v) === unit ? v : "")) })),
+  }));
+}
 
 /** The colour of a series by report and name. A filter must not give what remains another one. */
 const colours = new Map();
@@ -52,6 +68,16 @@ function fitted(text, width) {
   let n = text.length;
   while (n > 1 && widthOf(`${text.slice(0, n)}…`) > width) n -= 1;
   return `${text.slice(0, n)}…`;
+}
+
+/** Points in time without what is the same for all: seconds, hours or the day. */
+function shortTimes(names) {
+  const parts = names.map((n) => /^(\d{4}-\d\d-\d\d) (\d\d:\d\d)(:\d\d(?:\.\d+)?)$/.exec(n));
+  if (!parts.length || parts.includes(null)) return names;
+  const [seconds, clock] = [parts.some((p) => !/^:[0.]+$/.test(p[3])), parts.some((p) => p[2] !== "00:00")];
+  if (!seconds && !clock) return parts.map((p) => p[1]);
+  const oneDay = new Set(parts.map((p) => p[1])).size === 1;
+  return parts.map((p) => `${oneDay ? "" : `${p[1]} `}${p[2]}${seconds ? p[3] : ""}`);
 }
 
 const compact = new Intl.NumberFormat("de-DE", { notation: "compact", maximumFractionDigits: 2 });
@@ -104,6 +130,7 @@ function plotsOf(kind, r) {
         : { axis: r.achsen[i], title, along: r.werte, of: r.zeilen.join(" · "), series: lines.map((l, n) => ({ name: names[n], shown: r.werte.map((_, w) => cell(l, w)) })) };
     });
   }
+  plots = plots.flatMap((p) => byUnit(p, notes));
   const size = (s) => s.shown.reduce((sum, v) => sum + Math.abs(number(v) ?? 0), 0);
   for (const p of plots) {
     // Such as a plan that nobody has begun.
@@ -213,12 +240,17 @@ function draw(kind, plot, slots, width) {
       back.append(text(left - 8, y(t) + 4, "end", labels[i]));
     });
     // As many names as have room, each at least partly readable.
-    const most = Math.max(...along.map(widthOf));
-    const every = Math.max(1, Math.ceil((Math.min(most, 60) + 12) / band));
+    const names = shortTimes(along);
+    const most = Math.max(...names.map(widthOf));
+    // The beginning of a time or number says something wrong, that of another name helps.
+    const least = names.every((n) => /^-?\d/.test(n)) ? Math.min(most, span / 2) : Math.min(most, 60);
+    const every = Math.max(1, Math.ceil((least + 12) / band));
     along.forEach((name, i) => {
       if (i % every) return;
-      const own = Math.min(band * every - 8, 2 * Math.min(middle(i), width - middle(i)));
-      back.append(text(middle(i), height - 8, "middle", fitted(name, Math.max(own, 24)), name));
+      // At the edges a name stands beside its place rather than being cut off.
+      const half = Math.min(widthOf(names[i]), band * every - 8) / 2;
+      const x = Math.max(half, Math.min(width - half, middle(i)));
+      back.append(text(x, height - 8, "middle", fitted(names[i], Math.max(2 * half, 24) + 1), name));
     });
     if (kind === "linien") {
       series.forEach((s, k) => {
