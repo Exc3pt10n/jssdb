@@ -1,7 +1,7 @@
 //! Whole projects, from a file nobody described to reports.
 
 use jssdb_persist::Store;
-use jssdb_platform::{Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask};
+use jssdb_platform::{Place, Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -285,7 +285,7 @@ fn assistants_get_a_guide_whose_examples_work() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), guide);
 
     let f = Folder::new("guide_examples");
-    assert_eq!(write_examples(&guide, &f), 14);
+    assert_eq!(write_examples(&guide, &f), 15);
     f.write("p/daten/produkte.csv", "produkt,produktname,produktgruppe\nA,Apfel,Obst\nB,Brot,Backwaren\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -502,6 +502,149 @@ fn drafts_are_private_until_they_are_published() {
     assert_eq!([&*anna, &ben, "plan"].map(|v| total(v, &store)), [20, 21, 20]);
     let state = see(&anna, all, &store).state;
     assert!(matches!(publish(&p, "plan", &anna, &state, all, "x", &mut store), Err(Refused::Wrong(m)) if m.contains("ändert nichts")));
+}
+
+/// The tree `sortiment` over the products A and B; C is in no node.
+fn with_hierarchy() -> Folder {
+    let f = with_roles();
+    f.write("p/hierarchien/sortiment.yaml", "hierarchie: sortiment\nmerkmal: produkt\nbezeichnung: Sortiment\nbaum:\n  Essen:\n    - Frisch: [A, Z]\n    - B\n  Leer: [Y]\n");
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [sortiment]\nkennzahlen: [menge]\nzwischensummen: ja\n");
+    f.change("p/planungen/plan.yaml", "kennzahl", "hierarchie: sortiment\nkennzahl");
+    f.change("p/rollen/nord.yaml", "werte: {region: [Nord]}", "planungen: alle\nwerte: {sortiment: [Frisch]}");
+    f
+}
+
+#[test]
+fn hierarchies_of_any_depth_have_sums_for_their_nodes() {
+    let f = with_hierarchy();
+    f.ok(&["ausfuehren", "@p"]);
+    let want = "\
+sortiment            menge
+Essen                1.111
+  Frisch                11
+    A                   11
+  B                  1.100
+(nicht zugeordnet)  10.000
+  C                 10.000
+Summe               11.111
+";
+    assert_eq!(f.ok(&["bericht", "@p", "summe"]), want);
+    // Below another Merkmal, above another one, and beside a plan.
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [region, sortiment, monat]\nkennzahlen: [menge]\nzwischensummen: ja\n");
+    let out = f.ok(&["bericht", "@p", "summe"]);
+    let lines: Vec<_> = out.lines().skip(1).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    assert_eq!(lines, [
+        "Nord Essen 1 101", "Nord Essen Summe 101", "Nord Frisch 1 1", "Nord Frisch Summe 1", "Nord A 1 1", "Nord A Summe 1",
+        "Nord B 1 100", "Nord B Summe 100", "Nord (nicht zugeordnet) 1 10.000", "Nord (nicht zugeordnet) Summe 10.000",
+        "Nord C 1 10.000", "Nord C Summe 10.000", "Nord Summe 10.101",
+        "West Essen 1 10", "West Essen 2 1.000", "West Essen Summe 1.010", "West Frisch 1 10", "West Frisch Summe 10", "West A 1 10", "West A Summe 10",
+        "West B 2 1.000", "West B Summe 1.000", "West Summe 1.010", "Summe 11.111",
+    ]);
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [sortiment]\nspalten: monat\nkennzahlen: [menge]\nplan: {plan: [plan]}\n");
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    // A role that sees a node sees what is below it.
+    let reach = Rights::of(&p, &["nord".into()]).report(&p, "summe");
+    let r = report(&p, "summe", &reach, store.database()).unwrap();
+    assert_eq!(r.lines.iter().map(|(k, _)| r.head(k).join("")).collect::<Vec<_>>(), ["Essen", "Frisch", "A"]);
+    assert_eq!(r.places, [(0, true), (1, true), (2, false)]);
+}
+
+#[test]
+fn hierarchies_come_from_tables_too() {
+    let f = with_hierarchy();
+    // B has something below it and values of its own. The parent `Alles` has no row.
+    f.write("p/daten/h.csv", "knoten,eltern,bezeichnung\nB,Alles,\nA,B,\nC,X,\nX,Alles,Rest\n");
+    f.write("p/tabellen/h_roh.yaml", "tabelle: h_roh\nart: rohdaten\ndatei: daten/h.csv\nfelder: {knoten: text, eltern: text, bezeichnung: text}\n");
+    f.write("p/tabellen/h.yaml", "tabelle: h\nart: bestand\nschluessel: [knoten]\nfelder: [eltern, bezeichnung]\naus: umrechnungen/h.sql\n");
+    f.write("p/umrechnungen/h.sql", "SELECT knoten, eltern, bezeichnung FROM h_roh");
+    for n in ["knoten", "eltern", "bezeichnung"] {
+        f.write(&format!("p/merkmale/{n}.yaml"), format!("merkmal: {n}\ntyp: text\n"));
+    }
+    f.write("p/hierarchien/sortiment.yaml", "hierarchie: sortiment\nmerkmal: produkt\ntabelle: h\n");
+    assert!(f.app(&["ausfuehren", "@p"]).unwrap_err().contains("weil die Hierarchie aus einer Tabelle kommt"));
+    f.change("p/rollen/nord.yaml", "sortiment: [Frisch]", "produkt: [A]");
+    f.ok(&["ausfuehren", "@p"]);
+    let want = "sortiment   menge\nAlles      11.111\n  B         1.111\n    B       1.100\n    A          11\n  X Rest   10.000\n    C      10.000\nSumme      11.111\n";
+    assert_eq!(f.ok(&["bericht", "@p", "summe"]), want);
+    f.write("p/daten/h.csv", "knoten,eltern,bezeichnung\nX,C,\nB,,\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let error = f.app(&["bericht", "@p", "summe"]).unwrap_err();
+    assert!(error.contains("im Kreis: X, C"), "{error}");
+}
+
+#[test]
+fn a_sum_is_spread_below_a_node() {
+    let f = with_hierarchy();
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "plan", store.database()).unwrap();
+    let put = |node: &str, month: Option<&str>, seen, new, reach: &Reach, store: &mut Store| {
+        let key = vec![Some(node.to_string()), month.map(String::from)];
+        let e = Entry { planning: "plan", version: "plan", key, seen, new, user: "x" };
+        jssdb_platform::spread(&p, &e, &[true, month.is_none()], &ist, reach, store).map(|d| d.message)
+    };
+    let show = |reach: &Reach, store: &Store| {
+        let m = mask(&p, "plan", "plan", &ist, reach, store.database()).unwrap();
+        let sum = |cells: &[jssdb_platform::Cell], total: jssdb_platform::Cell| {
+            cells.iter().chain([&total]).map(|c| c.plan.map_or("-".into(), |v| v.to_string())).collect::<Vec<_>>().join(" ")
+        };
+        let line = |place: &Place| match place {
+            Place::Line(i, level) => format!("{level} {} {}", m.lines[*i].0[0], sum(&m.lines[*i].1, m.lines[*i].2)),
+            Place::Node(n) => format!("{} {}: {}", n.level, n.name, sum(&n.cells, n.total)),
+        };
+        m.hierarchy.as_ref().unwrap().1.iter().map(line).collect::<Vec<_>>()
+    };
+    let all = &Reach::All;
+    // As `ist`: A 11 and B 100 in month 1, B 1000 in month 2.
+    put("Essen", None, "", "2.222", all, &mut store).unwrap();
+    assert_eq!(show(all, &store), ["0 Essen: 222 2000 2222", "1 Frisch: 22 - 22", "2 A 22 - 22", "1 B 200 2000 2200", "0 (nicht zugeordnet): - - -", "1 C - - -"]);
+    put("Frisch", Some("1"), "22", "30", all, &mut store).unwrap();
+    put("(nicht zugeordnet)", None, "", "7", all, &mut store).unwrap();
+    // A new month gets the shares of the others, but only below the node.
+    put("Essen", Some("3"), "", "223", all, &mut store).unwrap();
+    assert_eq!(show(all, &store), ["0 Essen: 230 2000 223 2453", "1 Frisch: 30 - 3 33", "2 A 30 - 3 33", "1 B 200 2000 220 2420", "0 (nicht zugeordnet): 7 - - 7", "1 C 7 - - 7"]);
+    assert!(matches!(put("Frisch", Some("1"), "22", "1", all, &mut store), Err(Refused::Changed(_))));
+    assert!(matches!(put("Gibts nicht", None, "", "1", all, &mut store), Err(Refused::Wrong(m)) if m.contains("den Knoten")));
+    // Whoever sees only a part spreads only over that.
+    let few = Rights::of(&p, &["nord".into()]).planning(&p, "plan");
+    put("Essen", Some("1"), "30", "31", &few, &mut store).unwrap();
+    assert_eq!(show(&few, &store), ["0 Essen: 31 3 34", "1 Frisch: 31 3 34", "2 A 31 3 34"]);
+    assert!(show(all, &store)[0].starts_with("0 Essen: 231 "));
+}
+
+#[test]
+fn wrong_hierarchies_are_found() {
+    let f = with_hierarchy();
+    let check = || {
+        let (p, problems) = Project::read(&f.0.join("p")).unwrap();
+        jssdb_platform::check(&p, problems).iter().map(|p| p.to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(check(), [""; 0]);
+    let good = f.read("p/hierarchien/sortiment.yaml");
+    for (from, to, want) in [
+        ("[A, Z]", "[A, B]", "sortiment.yaml:7: 'B' steht mehrfach"),
+        ("Leer", "Frisch", "den Knoten 'Frisch' gibt es mehrfach"),
+        ("Leer", "(nicht zugeordnet)", "ein Knoten kann nicht"),
+        ("[A, Z]", "", "hier fehlen Werte"),
+        ("Frisch", "Kalt", "hat keinen Knoten 'Frisch'"),
+        ("merkmal: produkt", "merkmal: produgt", "meinst du 'produkt'"),
+        ("merkmal: produkt", "merkmal: monat", "'A' ist kein Wert vom Typ ganzzahl"),
+        ("merkmal: produkt", "merkmal: monat", "das hier nicht in den Zeilen steht"),
+        ("baum:", "tabelle: a\nbaum:", "entweder 'baum' oder 'tabelle'"),
+    ] {
+        f.change("p/hierarchien/sortiment.yaml", from, to);
+        assert!(check().iter().any(|m| m.contains(want)), "{want}: {:?}", check());
+        f.write("p/hierarchien/sortiment.yaml", &good);
+    }
+    f.write("p/hierarchien/sortiment.yaml", "hierarchie: sortiment\nmerkmal: produkt\ntabelle: a\n");
+    assert!(check().iter().any(|m| m.contains("muss ein Bestand mit schluessel: [knoten]")));
+    f.write("p/hierarchien/sortiment.yaml", &good);
+    f.write("p/berichte/geheim.yaml", "bericht: geheim\nsicht: s\nzeilen: [sortiment, produkt]\nkennzahlen: [menge]\n");
+    assert!(check().iter().any(|m| m.contains("kann nicht noch einmal vorkommen")), "{:?}", check());
+    f.write("p/merkmale/sortiment.yaml", "merkmal: sortiment\ntyp: text\n");
+    assert!(check().iter().any(|m| m.contains("heißt schon ein Merkmal")));
 }
 
 #[test]
