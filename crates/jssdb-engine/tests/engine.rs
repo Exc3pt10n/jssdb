@@ -163,6 +163,15 @@ impl Source for Elsewhere {
     fn bytes(&self, column: usize) -> usize {
         self.0.columns()[column].heap_bytes()
     }
+    fn piece(&self, column: usize, rows: std::ops::Range<usize>) -> Result<Column, LoadError> {
+        self.0.columns()[column].slice(rows).map_err(|e| LoadError { damaged: false, message: e.to_string() })
+    }
+    fn dictionary(&self, column: usize) -> Result<Option<jssdb_storage::Dictionary>, LoadError> {
+        Ok(self.0.columns()[column].dictionary().cloned())
+    }
+    fn zones(&self, column: usize) -> Result<Arc<jssdb_storage::Zones>, LoadError> {
+        Ok(Arc::new(self.0.columns()[column].zones().clone()))
+    }
 }
 
 #[test]

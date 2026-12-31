@@ -241,6 +241,13 @@ fn is_new(names: &[String]) -> Result<bool> {
     }
 }
 
+/// No tables yet. Queries load half as much as fits the memory, and read the rest in pieces.
+fn empty() -> Database {
+    let mut db = Database::default();
+    db.set_room(jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX)));
+    db
+}
+
 struct Loaded {
     db: Database,
     /// One for each table.
@@ -251,7 +258,7 @@ struct Loaded {
 /// Open every table file. The database gets the intact ones. Without `check`, damage inside a large
 /// one is only found when the columns concerned are loaded. Changes no file.
 fn load_tables(dir: &dyn Dir, manifest: &Manifest, check: bool) -> Result<Loaded> {
-    let (mut db, mut tables, mut unchecked) = (Database::default(), Vec::new(), Vec::new());
+    let (mut db, mut tables, mut unchecked) = (empty(), Vec::new(), Vec::new());
     for (name, entry) in &manifest.tables {
         let state = match file::open(dir, name, entry, check) {
             Ok((table, file)) => {
@@ -421,7 +428,7 @@ impl Store {
             dir.sync()?;
             manifest.commit(&*dir)?;
             let recovery = Recovery { sealed: true, ..Recovery::default() };
-            let (db, logged, damaged, kept) = Default::default();
+            let (db, (logged, damaged, kept)) = (empty(), Default::default());
             return Ok(Store { dir, manifest, log, logged, damaged, kept, db, recovery, failed: false, unchecked: vec![] });
         }
 
@@ -844,6 +851,12 @@ impl Store {
         }
         next.log = next.new_id();
         Ok((Log::create(&*self.dir, &log_file(next.log), next.log, entries.into_iter())?, damaged))
+    }
+
+    /// How many bytes of the tables queries may keep in memory, see `Database::set_room`. Half of the memory
+    /// unless this is called.
+    pub fn set_room(&mut self, bytes: usize) {
+        self.db.set_room(bytes);
     }
 
     /// Give memory back: see `Database::release`. Snapshots taken before keep what they have.

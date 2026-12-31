@@ -10,6 +10,7 @@ use crate::formula;
 use crate::functions;
 use crate::hierarchy;
 use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Rates, Report, Role, Rule, Selected, Selection, Show, Source, Structure, Table, Total, Trait, Type, Update, Validity, ViewQuery, hint};
+use crate::report::today;
 use crate::structure::{with_columns, with_needs};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
@@ -235,7 +236,7 @@ impl Attributes {
 
 /// What is allowed but perhaps not meant or hard to read. Not in the form of mistakes, which programs look for.
 pub fn hints(p: &Project) -> Vec<String> {
-    let all = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p));
+    let all = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p)).chain(crate::twice::find(p));
     all.map(|h| format!("Hinweis: In {}, Zeile {}: {}", h.file, h.line, h.message)).collect()
 }
 
@@ -252,6 +253,38 @@ fn crowded_charts(p: &Project) -> Vec<Problem> {
     let tiles = p.overviews.iter().flat_map(|(name, o)| o.tiles.iter().map(move |t| (name, t))).filter(|(_, t)| t.show == Show::Chart(Chart::Bars));
     let of_reports = reports.filter_map(|(name, r)| bars(format!("berichte/{name}.yaml"), r.line, r));
     of_reports.chain(tiles.filter_map(|(name, t)| bars(format!("uebersichten/{name}.yaml"), t.report.1, p.reports.get(&t.report.0)?))).collect()
+}
+
+/// Formulas of structures that count the same rows in two of their lines.
+fn counted_twice(p: &Project) -> Vec<Problem> {
+    let of = |(name, s): (&String, &Structure)| {
+        let file = format!("strukturen/{name}.yaml");
+        s.doubled(p).into_iter().map(move |(line, message)| Problem { file: file.clone(), line, message })
+    };
+    p.structures.iter().flat_map(of).collect()
+}
+
+/// Years and quarters of the calendar where the model only knows those of a financial year.
+fn calendar_years(p: &Project) -> Vec<Problem> {
+    let mut out = Vec::new();
+    let mut look = |file: String, all: &mut dyn Iterator<Item = &(String, usize, Limit)>| {
+        for (_, line, limit) in all {
+            if let Limit::Period(period) = limit && let Some(own) = period.financial(p) {
+                let of = &period.of.0;
+                out.push(Problem { file: file.clone(), line: *line, message: format!("'zeitraum: {of}' beginnt hier im Januar. Wie im Merkmal '{own}' beginnt es mit 'zeitraum: {own}'") });
+            }
+        }
+    };
+    for (name, r) in &p.reports {
+        look(format!("berichte/{name}.yaml"), &mut r.filters.iter());
+    }
+    for (name, s) in &p.structures {
+        look(format!("strukturen/{name}.yaml"), &mut s.limits());
+    }
+    for (name, o) in &p.overviews {
+        look(format!("uebersichten/{name}.yaml"), &mut o.tiles.iter().flat_map(|t| &t.filters));
+    }
+    out
 }
 
 /// Overviews whose readers cannot choose the day although every report allows it, and tiles with
@@ -318,6 +351,7 @@ pub fn check(p: &Project, mut problems: Vec<Problem>) -> Vec<Problem> {
     {
         c.problem("zeitplan.yaml", line, "'alle_sekunden' lädt nur Tabellen aus Datenbanken mit 'neu_ab' und aus Strömen mit 'thema', und davon gibt es keine. Nimm 'alle_minuten'");
     }
+    problems.extend(crate::area::check(p));
     problems.sort();
     problems.dedup();
     problems
@@ -620,21 +654,17 @@ impl Checker<'_> {
             self.problem(&file, s.line, format!("'{name}' heißt schon ein Merkmal oder eine Hierarchie"));
         }
         s.detail.iter().for_each(|d| self.known(&file, "das Merkmal", d, &traits));
-        let mut limits: Vec<_> = s.scope.iter().collect();
         let mut above: Vec<String> = Vec::new();
         for l in &s.lines {
             if s.lines.iter().any(|o| o.label == l.label && o.at < l.at) || l.label == hierarchy::REST {
                 self.problem(&file, l.at, format!("eine Zeile '{}' gibt es schon. Gib ihr eine andere 'bezeichnung'", l.label));
             }
-            match &l.what {
-                Selected::Rows { any, .. } => limits.extend(any.iter().flatten()),
-                Selected::Computed(e) => {
-                    for n in e.names() {
-                        self.known(&file, "weiter oben die Zeile", &(n.to_string(), l.at), &above);
-                    }
-                    if e.names().is_empty() {
-                        self.problem(&file, l.at, format!("die Formel von '{}' nennt keine Zeile", l.name));
-                    }
+            if let Selected::Computed(e) = &l.what {
+                for n in e.names() {
+                    self.known(&file, "weiter oben die Zeile", &(n.to_string(), l.at), &above);
+                }
+                if e.names().is_empty() {
+                    self.problem(&file, l.at, format!("die Formel von '{}' nennt keine Zeile", l.name));
                 }
             }
             above.push(l.name.clone());
@@ -642,9 +672,9 @@ impl Checker<'_> {
         if s.lines.len() > crate::structure::MAX_LINES {
             self.problem(&file, s.line, format!("eine Struktur kann höchstens {} Zeilen haben", crate::structure::MAX_LINES));
         }
-        for (t, line, limit) in limits {
+        for (t, line, limit) in s.limits() {
             self.known(&file, "das Merkmal", &(t.clone(), *line), &traits);
-            if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit) {
+            if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit, today()) {
                 self.problem(&file, at.max(*line), m);
             }
         }
@@ -715,12 +745,31 @@ impl Checker<'_> {
             if [Some(&r.from), Some(&r.to), r.since.as_ref()].into_iter().flatten().any(|c| c.0 == *of) || !matches!(limit, Limit::Values(v) if v.len() == 1) {
                 self.problem(&file, *line, format!("'filter' nennt für '{of}' genau einen Wert, und 'von', 'nach' und 'ab' stehen dort nicht. Sonst gäbe es mehrere Kurse zugleich"));
             }
-            if p.traits.contains_key(of) && let Err((at, m)) = limit_sql(p, of, limit) {
+            if p.traits.contains_key(of) && let Err((at, m)) = limit_sql(p, of, limit, today()) {
                 self.problem(&file, at.max(*line), m);
             }
         }
         let numbers: Vec<String> = t.fields.iter().filter(|f| crate::convert::decimals(f.ty).is_some()).map(|f| f.name.clone()).collect();
         self.known(&file, "eine Dezimalzahl oder ganze Zahl", &r.factor, &numbers);
+    }
+
+    /// Whether a filter fits its `Merkmal` or hierarchy, which exists.
+    fn limit(&mut self, file: &str, t: &str, line: usize, limit: &Limit) {
+        let p = self.p;
+        if let Some(h) = p.hierarchies.get(t) {
+            match (limit, &h.source) {
+                (Limit::Range(..) | Limit::Period(_), _) => self.problem(file, line, format!("'{t}' ist eine Hierarchie. Nenne Knoten, 'von', 'bis' und 'zeitraum' gibt es dort nicht")),
+                (Limit::Values(names), Source::Items(items)) => {
+                    for (n, line) in names.iter().filter(|(n, _)| !hierarchy::has_node(items, n)) {
+                        self.problem(file, *line, format!("die Hierarchie '{t}' hat keinen Knoten '{n}'"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit, today()) {
+            self.problem(file, at.max(line), m);
+        }
     }
 
     /// Whether a report can find a rate for each row, also for planned ones.
@@ -1020,20 +1069,7 @@ impl Checker<'_> {
             }
             for (t, line, limit) in &r.filters {
                 self.known(&file, "das Merkmal", &(p.base(t).to_string(), *line), &c.traits);
-                if let Some(h) = p.hierarchies.get(t) {
-                    match (limit, &h.source) {
-                        (Limit::Range(..), _) => self.problem(&file, *line, format!("'{t}' ist eine Hierarchie. Nenne Knoten, 'von' und 'bis' gibt es dort nicht")),
-                        (Limit::Values(names), Source::Items(items)) => {
-                            for (n, line) in names.iter().filter(|(n, _)| !hierarchy::has_node(items, n)) {
-                                self.problem(&file, *line, format!("die Hierarchie '{t}' hat keinen Knoten '{n}'"));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit) {
-                    self.problem(&file, at.max(*line), m);
-                }
+                self.limit(&file, t, *line, limit);
             }
             self.convert(&file, r, &c);
             for (plan, line, versions) in &r.plans {
@@ -1067,8 +1103,8 @@ impl Checker<'_> {
                     self.problem(&file, t.report.1, format!("den Bericht '{}' gibt es nicht{hint}", t.report.0));
                     continue;
                 };
-                if t.show == Show::Total && r.rows.iter().chain(&r.column).any(|(t, _)| p.structures.contains_key(t)) {
-                    self.problem(&file, t.report.1, format!("'{}' hat eine Struktur und deshalb keine Gesamtsumme, die als Zahl stehen könnte", t.report.0));
+                if t.show == Show::Total && r.rows.iter().any(|(t, _)| p.structures.contains_key(t)) {
+                    self.problem(&file, t.report.1, format!("'{}' hat eine Struktur in den Zeilen und deshalb keine Gesamtsumme, die als Zahl stehen könnte", t.report.0));
                 }
                 if o.any_day && !r.any_day {
                     self.problem(&file, t.report.1, format!("der Bericht '{}' braucht auch 'stichtag: waehlbar', sonst zeigt er einen anderen Tag als die Übersicht", t.report.0));
@@ -1076,6 +1112,14 @@ impl Checker<'_> {
                 // A tile that a filter does not reach would show other numbers than its neighbours.
                 for (f, line) in &o.filters {
                     if !r.rows.iter().chain(&r.column).chain(&r.more).any(|(n, _)| n == f || p.base(n) == f) {
+                        self.problem(&file, *line, format!("nach '{f}' lässt sich der Bericht '{}' nicht filtern. Es muss dort in 'zeilen', 'spalten' oder 'aufriss' stehen", t.report.0));
+                    }
+                }
+                for (f, line, limit) in &t.filters {
+                    // Whoever opens the report from here sees the same filter there and can change it.
+                    if r.rows.iter().chain(&r.column).chain(&r.more).any(|(n, _)| n == f) {
+                        self.limit(&file, f, *line, limit);
+                    } else {
                         self.problem(&file, *line, format!("nach '{f}' lässt sich der Bericht '{}' nicht filtern. Es muss dort in 'zeilen', 'spalten' oder 'aufriss' stehen", t.report.0));
                     }
                 }
@@ -1120,8 +1164,12 @@ impl Checker<'_> {
                     self.problem(&file, *line, format!("'{t}' steht in den Spalten. Die begrenzt 'zeigen', etwa zeigen: {{von: 202601, bis: 202712}}"));
                     continue;
                 }
+                if matches!(limit, Limit::Period(_)) {
+                    self.problem(&file, *line, "'zeitraum' gibt es nur in Berichten. Eine Planung soll nicht jeden Tag von selbst etwas anderes erlauben");
+                    continue;
+                }
                 self.known(&file, "in dieser Planung das Merkmal", &(t.clone(), *line), &p.plan_traits(plan));
-                if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit) {
+                if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit, today()) {
                     self.problem(&file, if at == 0 { *line } else { at }, m);
                 }
             }
@@ -1181,6 +1229,9 @@ impl Checker<'_> {
         if !rows.traits.iter().any(|(t, _)| t == detail) {
             return self.problem(file, line, format!("'{detail}' steht in der Struktur unter 'einzeln', aber nicht in den Zeilen dieser Planung"));
         }
+        if s.limits().any(|l| matches!(l.2, Limit::Period(_))) {
+            return self.problem(file, line, format!("die Struktur '{name}' wählt mit 'zeitraum' aus. Das geht nur in Berichten"));
+        }
         let known = p.plan_traits(&rows);
         // What `umfang` needs is reported as a filter.
         let lines = s.lines.iter().filter_map(|l| if let Selected::Rows { any, .. } = &l.what { Some(any) } else { None });
@@ -1229,8 +1280,8 @@ pub fn running(p: &Project, r: &Report, c: &Computed) -> Result<(), String> {
     }
 }
 
-/// The condition for a filter, or the line of a wrong value and what is wrong with it.
-pub fn limit_sql(p: &Project, of: &str, limit: &Limit) -> Result<String, (usize, String)> {
+/// The condition for a filter on a day, or the line of a wrong value and what is wrong with it.
+pub fn limit_sql(p: &Project, of: &str, limit: &Limit, day: i64) -> Result<String, (usize, String)> {
     let ty = p.traits.get(of).map(|t| t.ty).ok_or((0, format!("das Merkmal '{of}' gibt es nicht")))?;
     let literal = |(text, line): &(String, usize)| {
         let value = crate::access::value(text, ty).ok_or_else(|| (*line, format!("'{text}' ist kein Wert vom Typ {} für '{of}'", ty.name())))?;
@@ -1244,6 +1295,7 @@ pub fn limit_sql(p: &Project, of: &str, limit: &Limit) -> Result<String, (usize,
             return Ok(if all.is_empty() { "1 = 0".into() } else { format!("({})", all.join(" OR ")) });
         }
         Limit::Range(from, to) => [(from, ">="), (to, "<=")],
+        Limit::Period(period) => return limit_sql(p, of, &period.limit(p, of, day)?, day),
     };
     let mut all = Vec::new();
     for (end, than) in parts {
@@ -1310,7 +1362,7 @@ pub fn view_sql(p: &Project, view: &str, needed: &[&str], day: i64, reach: &Reac
         Some(q) => query_sql(p, q, &stored, day),
         None => union_sql(p, view, &stored, day),
     };
-    with_columns(p, with_masters(p, within(p, rows, &stored, reach, &[]), &stored, &with_needs(p, needed), day), needed)
+    with_columns(p, with_masters(p, within(p, rows, &stored, reach, &[]), &stored, &with_needs(p, needed), day), needed, day)
 }
 
 /// The rows within `reach` that also meet `filters`. Both follow the `Stammdaten` of today, whatever
@@ -1322,9 +1374,9 @@ fn within(p: &Project, base: String, stored: &Columns, reach: &Reach, filters: &
     let columns: Vec<_> = stored.traits.iter().chain(&stored.measures).map(|c| ident(c)).collect();
     let joins = reach.joins("erlaubt");
     let needed: Vec<_> = reach.traits().into_iter().chain(filters.iter().map(|f| f.0.as_str())).collect();
-    let all = with_masters(p, base, stored, &needed, crate::report::today());
+    let all = with_masters(p, base, stored, &needed, today());
     // `check` has refused values that cannot be read. Nothing would meet them.
-    let limits: String = filters.iter().map(|(t, _, l)| format!(" AND {}", limit_sql(p, t, l).unwrap_or_else(|_| "1 = 0".into()))).collect();
+    let limits: String = filters.iter().map(|(t, _, l)| format!(" AND {}", limit_sql(p, t, l, today()).unwrap_or_else(|_| "1 = 0".into()))).collect();
     format!("(SELECT {} FROM {all} AS erlaubt{joins} WHERE ({}){limits})", columns.join(", "), reach.condition(p))
 }
 
@@ -1362,7 +1414,7 @@ pub fn plan_sql(p: &Project, name: &str, plan: &Planning, layers: &[&str], neede
     // One row for each combination, because each would be rounded when it is converted.
     let (difference, by) = (ident(Journal::DIFFERENCE), list[..list.len() - 1].join(", "));
     let base = format!("(SELECT {by}, SUM({difference}) AS {difference} FROM {} WHERE {} IN ({}) GROUP BY {by})", ident(&Journal::table(name)), ident(Journal::VERSION), layers.join(", "));
-    with_columns(p, with_masters(p, within(p, base, &stored, reach, &plan.filters), &stored, &with_needs(p, needed), day), needed)
+    with_columns(p, with_masters(p, within(p, base, &stored, reach, &plan.filters), &stored, &with_needs(p, needed), day), needed, day)
 }
 
 fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], day: i64) -> String {

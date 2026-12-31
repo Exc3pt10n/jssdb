@@ -38,6 +38,29 @@ pub struct Run<'a> {
 /// The reason of runs that only ask databases for new rows.
 pub const QUICK: &str = "Neue Zeilen";
 
+/// Between the reason and the table or area of a run that loaded only this one.
+const ONLY: &str = ", nur ";
+
+/// The reason of a run, with the table or area if it loads only one.
+pub fn reason(why: &str, load: Load) -> String {
+    match load {
+        Load::Table(t) => format!("{why}{ONLY}{t}"),
+        // No table has a capital letter in its name.
+        Load::Area(a) => format!("{why}{ONLY}Bereich {a}"),
+        _ => why.into(),
+    }
+}
+
+/// Whether a run for this reason looks at everything.
+pub fn is_whole(reason: &str) -> bool {
+    reason != QUICK && !reason.contains(ONLY)
+}
+
+/// Whether this run looked at everything.
+pub fn whole(l: &Past) -> bool {
+    is_whole(&l.reason)
+}
+
 /// More lines than this are cut, the oldest first.
 const MOST: usize = 10_000;
 
@@ -57,7 +80,7 @@ impl Run<'_> {
         let mut gone: Vec<usize> = Vec::new();
         if rows > MOST + MOST / 10 {
             // The schedule needs the last whole run, however long ago it was.
-            let whole = past(db).position(|l| l.reason != QUICK).map(|back| rows - 1 - back);
+            let whole = past(db).position(|l| whole(&l)).map(|back| rows - 1 - back);
             gone.extend((0..rows - MOST).filter(|r| Some(*r) != whole));
         }
         gone.extend(same.map(|_| rows - 1));
@@ -146,12 +169,18 @@ fn last(db: &Database) -> Option<Past> {
 
 /// The last run that looked at everything.
 pub fn last_whole(db: &Database) -> Option<Past> {
-    past(db).find(|l| l.reason != QUICK)
+    past(db).find(whole)
 }
 
-/// When the last run began that worked, a whole one or, with `quick`, any.
+/// The last run that looked at the sources of this area.
+pub fn last_of(db: &Database, area: &str) -> Option<Past> {
+    let own = reason("", Load::Area(area));
+    past(db).find(|l| whole(l) || l.reason.ends_with(&own))
+}
+
+/// When the last run began that worked, a whole one or, with `quick`, also one that asked for new rows.
 pub fn last_good(db: &Database, quick: bool) -> i64 {
-    past(db).find(|l| (quick || l.reason != QUICK) && l.result != FAILED).map_or(0, |l| if l.reason == QUICK { l.end } else { l.begin })
+    past(db).find(|l| (quick && l.reason == QUICK || whole(l)) && l.result != FAILED).map_or(0, |l| if l.reason == QUICK { l.end } else { l.begin })
 }
 
 /// The last run that only asked for new rows, unless a whole one came after it.

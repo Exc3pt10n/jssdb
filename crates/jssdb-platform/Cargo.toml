@@ -10,6 +10,7 @@ license.workspace = true
 jssdb-types.workspace = true
 jssdb-jqir.workspace = true
 jssdb-storage.workspace = true
+jssdb-optimizer.workspace = true
 jssdb-execution.workspace = true
 jssdb-sql.workspace = true
 jssdb-parquet.workspace = true
@@ -28,6 +29,7 @@ krafka = { version = "0.44", features = ["native-tls-roots"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 rustls-platform-verifier = "0.7"
 rpassword = "8.0.0"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls", "aws-lc-rs", "rustls-platform-verifier"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
 quick-xml = "0.42"
 postgres = { version = "0.19", default-features = false }

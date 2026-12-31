@@ -7,7 +7,7 @@ use jssdb_types::{Error, Result};
 use std::ops::Range;
 
 /// The bits of the rows in `kept`, moved together.
-fn select_bits(bits: &[u64], kept: &[Range<usize>]) -> Bits {
+pub(crate) fn select_bits(bits: &[u64], kept: &[Range<usize>]) -> Bits {
     let (mut out, mut len) = (Bits::new(), 0);
     for r in kept {
         let mut at = r.start;

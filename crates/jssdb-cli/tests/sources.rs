@@ -108,9 +108,15 @@ impl Drop for Server {
 
 struct Project(PathBuf);
 
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 impl Project {
     fn new(name: &str) -> Project {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sources-{name}"));
+        let dir = std::env::temp_dir().join(format!("jssdb-sources-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         Project(dir)
     }
@@ -313,7 +319,10 @@ fn new_rows_come_every_few_seconds() {
     let runs = runs();
     assert_eq!(runs.iter().filter(|r| r.starts_with("Neue Zeilen|in Ordnung|2")).count(), 1, "{runs:?}");
     // The same goes for what they did, added up.
-    assert_eq!(p.query("SELECT neu, ergebnis FROM plattform_schritte WHERE tabelle = 'buchung_roh' ORDER BY beginn"), ["1|in Ordnung", "2|in Ordnung", "0|Fehler"]);
+    let steps = p.query("SELECT neu, ergebnis, meldung FROM plattform_schritte WHERE tabelle = 'buchung_roh' ORDER BY beginn");
+    assert!(steps.len() > 2 && steps[0].starts_with("1|in Ordnung|") && steps[1].starts_with("2|in Ordnung|"), "{steps:?}");
+    // A server that stops or starts refuses in other words than one that is gone, which makes a line of its own.
+    assert!(steps[2..].iter().all(|s| s.starts_with("0|Fehler|")) && steps.windows(2).all(|s| s[0] != s[1]), "{steps:?}");
     let all = p.ok(&["laeufe", "PROJEKT", "buchung_roh"]);
     assert!(all.contains("buchung_roh aus Quelle 'fibu': 3 Zeilen, zuletzt geändert") && all.contains("zeit bis 2027-01-05 13:00:00") && !all.contains("Fehler seit"), "{all}");
     assert!(p.load().contains("klein_roh: 2 Zeilen"));

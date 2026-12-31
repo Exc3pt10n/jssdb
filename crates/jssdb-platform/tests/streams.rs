@@ -250,3 +250,17 @@ fn wrong_descriptions_are_found() {
     let e = f.app(&["ausfuehren"]).unwrap_err();
     assert!(e.contains("ist ein Strom von Nachrichten. Die Tabelle braucht 'thema' statt 'abfrage'"), "{e}");
 }
+
+#[test]
+fn two_topics_of_a_broker_are_not_the_same_data() {
+    let b = Broker::start();
+    let f = Folder::new("twice", &b);
+    let table = |name: &str, topic: &str| f.write(&format!("tabellen/{name}.yaml"), &format!(
+        "tabelle: {name}\nart: rohdaten\nquelle: werk\nthema: {topic}\nfelder:\n  auftrag: ganzzahl\n  menge: ganzzahl\n"));
+    table("eins", "a");
+    table("zwei", "b");
+    let apart = f.app(&["pruefen"]).unwrap();
+    table("zwei", "a");
+    let same = f.app(&["pruefen"]).unwrap();
+    assert!(!apart.contains("zwei") && same.contains("zwei"), "{apart}\n{same}");
+}

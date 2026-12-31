@@ -130,6 +130,8 @@ pub enum Load<'a> {
     /// Only sources that can be asked for new rows. The model must be the one of the last run;
     /// whatever does not fit to it is loaded as usual.
     Quick,
+    /// The sources of one area, and every table that follows from them, whatever area it is in.
+    Area(&'a str),
 }
 
 impl What {
@@ -1080,13 +1082,17 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
         Load::Anew => bases.values_mut().for_each(anew),
         Load::Table(name) if !p.tables.contains_key(name) => return Err(format!("die Tabelle '{name}' gibt es im Modell nicht")),
         Load::Table(name) => bases.get_mut(name).into_iter().for_each(anew),
-        Load::All | Load::Quick => {}
+        Load::All | Load::Quick | Load::Area(_) => {}
     }
     let mut changes = Vec::new();
     let mut links = Links::of(&p.root);
     let mut raw: Vec<_> = p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw).collect();
     if load == Load::Quick {
         raw.retain(|(name, t)| t.origin.as_ref().is_some_and(|o| o.is_quick()) || !is_present(p, name, t, &db, &bases));
+    }
+    if let Load::Area(area) = load {
+        let ours = |name: &str| p.area("tabellen", name).unwrap_or(crate::area::SHARED) == area;
+        raw.retain(|(name, t)| ours(name) || !is_present(p, name, t, &db, &bases));
     }
     let order = p.order().map_err(|n| format!("diese Tabellen lesen sich im Kreis: {}", n.join(", ")))?;
     progress.begin(raw.len() + order.len());

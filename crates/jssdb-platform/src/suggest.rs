@@ -5,8 +5,9 @@ use crate::changes;
 use crate::connect::{Described, Texts};
 use crate::csv::{DateFormat, Format, Record, decode, plain_number, records, value};
 use crate::database::ident;
+use crate::extend;
 use crate::meaning::{Fresh, comparable, matches};
-use crate::model::{Kind, Project, Table, Type, is_name};
+use crate::model::{Kind, Project, Table, Type, Update, is_name};
 use crate::relations;
 use crate::sap;
 use crate::stream::{self, Message};
@@ -21,7 +22,19 @@ use std::fmt::Write;
 pub struct Suggestion {
     /// Path within the project and content.
     pub files: Vec<(String, String)>,
+    /// Files of the project that get more lines.
+    pub changes: Vec<Addition>,
     pub questions: Vec<String>,
+    /// What to propose if the project does not work with the changes.
+    pub otherwise: Option<Box<Suggestion>>,
+}
+
+/// A file of the project before and after it was extended.
+#[derive(Clone, Debug)]
+pub struct Addition {
+    pub file: String,
+    pub old: String,
+    pub new: String,
 }
 
 pub(crate) struct Column {
@@ -346,10 +359,13 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
     // The next delivery of a table that is there already needs no model of its own.
     if p.tables.contains_key(name) {
         let (_, _, records) = detect(file, sheet.clone(), bytes, &mut Vec::new())?;
-        if let Some((known, t)) = same_columns(p, &records[0]).filter(|(_, t)| fits(&t.file, file).is_some()) {
+        if let Some((known, t)) = same_columns(p, &records[0]).filter(|(_, t)| t.file == file || fits(&t.file, file).is_some()) {
             return Err(format!("die Datei ist eine weitere Lieferung der Tabelle '{known}'. Lege sie als {file} ab, falls sie dort noch nicht liegt, \
                                 und führe das Projekt aus. Für ein eigenes Modell gib mit --name einen anderen Namen an ({})", t.file));
         }
+    }
+    if let Some(s) = widen(p, name, file, bytes)? {
+        return Ok(s);
     }
     propose(p, name, |questions| {
         let (format, part, mut records) = detect(file, sheet, bytes, questions)?;
@@ -394,6 +410,107 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
         let star = pattern.as_ref().and(series).map(|(_, s)| if s.len() == 4 { Type::INTEGER } else { Type::TEXT });
         Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: true, query: None, turned, stream: None, star })
     })
+}
+
+/// If the file is one that the project reads already, but with more columns: the table and what
+/// comes from it get these, too.
+fn widen(p: &Project, name: &str, file: &str, bytes: &[u8]) -> Result<Option<Suggestion>, String> {
+    let same_file = |raw: &str, t: &Table| t.file == file || fits(&t.file, file).is_some() || raw == format!("{name}_roh");
+    let mut found = None;
+    for (raw, t) in p.tables.iter().filter(|(n, t)| t.kind == Kind::Raw && t.origin.is_none() && t.turn.is_none() && same_file(n, t)) {
+        let Ok((records, format)) = lines(file, bytes, &t.part, &t.format) else { continue };
+        if records.len() < 2 || !records.iter().all(|r| r.values.len() == records[0].values.len()) {
+            continue;
+        }
+        let there = |h: &str| records[0].values.iter().any(|v| v.trim() == h.trim());
+        let wanted: Vec<_> = t.fields.iter().filter(|f| !f.from_name).collect();
+        if wanted.len() >= 2 && wanted.iter().all(|f| there(&f.heading)) {
+            let fresh = |h: &String| !h.trim().is_empty() && !crate::need::reads(t, h);
+            let new: Vec<usize> = (0..records[0].values.len()).filter(|i| fresh(&records[0].values[*i])).collect();
+            found = Some((raw, t, records, format, new));
+            break;
+        }
+    }
+    let Some((raw, t, records, format, new)) = found.filter(|f| !f.4.is_empty()) else { return Ok(None) };
+    let only = records.iter().map(|r| Record { line: r.line, values: new.iter().map(|i| r.values[*i].clone()).collect() }).collect();
+    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: true, query: None, stream: None, turned: None, star: None };
+    let mut s = Suggestion::default();
+    let filled = extend::filled_by(p, raw);
+    let behind = filled.first().map_or(name, |(n, _)| n.as_str());
+    let mut columns = profile(p, behind, &found, &mut s.questions);
+    share(p, behind, &found, &mut columns, &mut s.questions);
+    for i in 0..columns.len() {
+        let taken = |n: &str| t.fields.iter().any(|f| f.name == n) || columns.iter().enumerate().any(|(j, c)| j != i && c.raw == n);
+        let raw = free(&columns[i].raw, taken);
+        columns[i].raw = raw;
+    }
+    let read = |file: &str| std::fs::read_to_string(p.root.join(file)).map_err(|e| format!("{file}: {e}"));
+    let stored = |c: &Column| if c.month { Type::DATE } else { c.ty };
+    let headings = columns.iter().map(|c| format!("\"{}\"", c.heading.trim())).collect::<Vec<_>>().join(", ");
+    let fields: Vec<String> = columns.iter().map(|c| format!("{}: {{typ: {}, spalte: {}}}", c.raw, quote(&stored(c).name()), quote(c.heading.trim()))).collect();
+    let raw_file = format!("tabellen/{raw}.yaml");
+    let old = read(&raw_file)?;
+    let Some(text) = extend::add(&old, "felder", &fields, true) else {
+        return Err(format!("die Datei hat mehr Spalten als die Tabelle '{raw}', die es schon gibt. Ergänze sie in {raw_file} unter 'felder': {}. Was danach zu tun ist, \
+                            zeigt: jssdb app suche PROJEKT SPALTE. Für ein eigenes Modell gib mit --name einen anderen Namen an", fields.join(", ")));
+    };
+    s.changes.push(Addition { file: raw_file, old, new: text });
+    let mut also = String::new();
+    if let Some((behind, d)) = filled.first() {
+        let own = crate::check::columns(d);
+        let (taken, columns): (Vec<&Column>, Vec<&Column>) = columns.iter().partition(|c| own.contains(&c.name));
+        let selected: Vec<String> = columns.iter().map(|c| format!("{} AS {}", if c.month { month_number(&c.raw) } else { ident(&c.raw) }, ident(&c.name))).collect();
+        let (traits, measures): (Vec<&Column>, Vec<&Column>) = columns.iter().partition(|c| c.is_trait);
+        let file = format!("tabellen/{behind}.yaml");
+        let old = read(&file)?;
+        let mut text = Some(old.clone());
+        if !traits.is_empty() {
+            let names: Vec<String> = traits.iter().map(|c| c.name.clone()).collect();
+            text = text.and_then(|t| extend::add(&t, if d.kind == Kind::State { "felder" } else { "merkmale" }, &names, false));
+        }
+        if !measures.is_empty() {
+            let adds = d.kind == Kind::State && !d.fields.is_empty() && d.fields.iter().all(|f| f.update == Update::Add);
+            let entry = |m: &&Column| {
+                let total = total_of(&m.name, None).map_or(String::new(), |t| format!(", zusammenfassen: {t}"));
+                let (label, unit) = labelled(&m.heading);
+                let unit = unit.map_or(String::new(), |u| format!(", einheit: {}", quote(u)));
+                let update = if adds { ", aktualisieren: addieren" } else { "" };
+                format!("{}: {{typ: {}{update}{total}{unit}, bezeichnung: {}}}", m.name, quote(&m.ty.name()), quote(label))
+            };
+            let entries: Vec<String> = measures.iter().map(entry).collect();
+            text = text.and_then(|t| extend::add(&t, "kennzahlen", &entries, true));
+        }
+        match (text, extend::select(&d.sql.1, &selected)) {
+            _ if columns.is_empty() => {}
+            (Some(text), Some(sql)) => {
+                s.changes.push(Addition { file, old, new: text });
+                s.changes.push(Addition { file: d.sql.0.clone(), old: read(&d.sql.0)?, new: sql });
+                for t in traits.iter().filter(|t| !p.traits.contains_key(&t.name)) {
+                    let more = if t.month { "erlaubt: monate\n" } else { "" };
+                    s.files.push((format!("merkmale/{}.yaml", t.name), format!("merkmal: {}\ntyp: {}\nbezeichnung: {}\n{more}", t.name, t.ty.name(), quote(&t.label))));
+                }
+                also = format!(" und in '{behind}'");
+            }
+            _ => s.questions.push(format!(
+                "In die Tabelle '{behind}' kommen die neuen Spalten noch nicht, weil {} Zeilen zusammenfasst oder sich nicht von selbst ergänzen lässt. \
+                 Sollen Berichte sie zeigen? Die Schritte nennt: jssdb app suche PROJEKT SPALTE", d.sql.0)),
+        }
+        if !taken.is_empty() {
+            let names: Vec<&str> = taken.iter().map(|c| c.name.as_str()).collect();
+            s.questions.push(format!("'{behind}' hat schon Spalten mit dem Namen {}. Kommen sie dort aus etwas anderem?", names.join(", ")));
+        }
+    }
+    let others: Vec<&str> = filled.iter().skip(1).map(|(n, _)| n.as_str()).collect();
+    if !others.is_empty() {
+        s.questions.push(format!("Aus '{raw}' entstehen auch {}. Brauchen sie die neuen Spalten?", others.join(", ")));
+    }
+    if t.file != file && fits(&t.file, file).is_none() {
+        s.questions.push(format!("Die Tabelle '{raw}' liest {}, nicht {file}. Lege die neue Datei dort ab, bevor du das Projekt ausführst", t.file));
+    }
+    s.questions.insert(0, format!(
+        "Die Datei hat mehr Spalten als die Tabelle '{raw}', die es schon gibt: {headings}. Ich habe sie dort{also} ergänzt, statt ein zweites Modell anzulegen. Werden alle gebraucht? \
+         Lieferungen, die nur noch in der Datenbank stehen, haben sie nicht. Für ein eigenes Modell gib mit --name einen anderen Namen an"));
+    Ok(Some(s))
 }
 
 /// What a file has to do with SAP HR, if it can be read.
@@ -789,10 +906,13 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         let text = text.map_or(String::new(), |t| format!("text: {}\n", t.name));
         (key[0], format!("stammdaten: {name}\n{text}"))
     });
+    let mut belongs = None;
     if let Some((of, lines)) = master.as_ref().filter(|(of, _)| p.traits.contains_key(&of.name)) {
-        s.questions.push(format!(
-            "Die Datei beschreibt das Merkmal '{}'. Sollen Berichte ihre Spalten nutzen, dann ergänze merkmale/{}.yaml um: {}",
-            of.name, of.name, lines.trim_end().replace('\n', ", ")));
+        let own: Vec<&str> = attributes.iter().filter(|a| gilt.is_none_or(|(_, to)| to.name != a.name)).map(|a| a.name.as_str()).collect();
+        let (changes, question) = describe_more(p, &of.name, name, lines, &own, gilt.is_some());
+        belongs = (!changes.is_empty()).then(|| question.clone());
+        s.changes.extend(changes);
+        s.questions.push(question);
     }
     let months = |t: &Column| t.heading == MONTH && t.ty == Type::INTEGER && found.turned.as_ref().is_some_and(|f| f.dated);
     for t in &traits {
@@ -974,6 +1094,10 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         s.questions.extend(m.questions);
         tree = m.tree;
     }
+    if let Some(question) = belongs {
+        // Every view with the Merkmal has its columns now.
+        return Ok(with_alternative(s, &question));
+    }
     // Levels only say more about relations.
     if part != Some(sap::Part::Levels) {
         s.files.push((format!("sichten/{view}.yaml"), format!("sicht: {view}\nvereint: [{name}]\n")));
@@ -991,6 +1115,16 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         _ if found.stream.is_some() => {}
         _ => s.questions.push(
             "Ich finde keinen eindeutigen Schlüssel. Deshalb zählt jede Zeile, auch wenn eine neue Lieferung alte Zeilen wiederholt. Stimmt das?".into()),
+    }
+    if let ([k], None, Kind::State) = (&key[..], &master, kind) && p.traits.contains_key(&k.name) && !measures.is_empty() {
+        s.questions.push(format!(
+            "Zu jedem Wert von '{0}' gibt es genau eine Zeile. Beschreiben ihre Zahlen '{0}' selbst, wie eine Größe oder ein Baujahr? Dann gehören sie als Merkmale zu dessen Stammdaten \
+             und nicht als Kennzahlen in eine eigene Tabelle", k.name));
+    }
+    if let Some((other, shared)) = (!measures.is_empty()).then(|| neighbour(p, &traits)).flatten() {
+        s.questions.push(format!(
+            "Sollen Berichte diese Zahlen neben denen aus der Sicht '{other}' zeigen? Gemeinsam ist: {}. Dann ergänze in sichten/{other}.yaml bei 'vereint' die Tabelle '{name}'. \
+             Die Sicht '{view}' und was auf ihr aufbaut, braucht es dann nicht", shared.join(", ")));
     }
     let others: Vec<_> = folded.iter().filter(|(n, _)| !is_rate(n)).map(|(n, t)| format!("{n} ({t})")).collect();
     if !others.is_empty() {
@@ -1058,6 +1192,67 @@ pub fn guess(values: &[&str], format: &Format) -> Type {
 /// Whether a column rather is a `Kennzahl` than a `Merkmal`.
 pub fn is_figure(name: &str, ty: Type) -> bool {
     ty.is_number() && !names_something(name)
+}
+
+/// The view that shares most with a new table, apart from the time, which nearly all have.
+fn neighbour<'a>(p: &'a Project, traits: &[&Column]) -> Option<(&'a String, Vec<String>)> {
+    let own = |t: &&&Column| p.traits.get(&t.name).is_some_and(|x| x.ty == t.ty && x.derived.is_none()) && t.ty.meaning == Meaning::Plain && !t.month;
+    let shared = |view: &str| {
+        let there = p.view_columns(view).traits;
+        traits.iter().filter(own).filter(|t| there.contains(&t.name)).map(|t| t.name.clone()).collect::<Vec<_>>()
+    };
+    let all = p.views.iter().filter(|(_, v)| v.query.is_none()).map(|(n, _)| (n, shared(n))).filter(|v| !v.1.is_empty());
+    all.reduce(|a, b| if b.1.len() > a.1.len() { b } else { a })
+}
+
+/// Attributes for a `Merkmal` that the project has already, from the new table `name`: what to
+/// change for them, and a question.
+fn describe_more(p: &Project, of: &str, name: &str, lines: &str, new: &[&str], over_time: bool) -> (Vec<Addition>, String) {
+    let t = &p.traits[of];
+    let read = |file: String| Some((std::fs::read_to_string(p.root.join(&file)).ok()?, file));
+    let added = lines.trim_end().replace('\n', ", ");
+    let ask = || (Vec::new(), format!("Die Datei beschreibt das Merkmal '{of}'. Sollen Berichte ihre Spalten nutzen, dann ergänze merkmale/{of}.yaml um: {added}"));
+    if t.derived.is_some() || t.attribute.is_some() {
+        return ask();
+    }
+    let Some((master, _)) = &t.master else {
+        let Some((old, file)) = read(format!("merkmale/{of}.yaml")) else { return ask() };
+        let text = format!("{}\n{lines}", old.trim_end());
+        let shown = lines.lines().find_map(|l| l.strip_prefix("text: ")).map_or(String::new(), |t| format!(" Neben seinem Wert steht in Berichten jetzt '{t}'."));
+        return (vec![Addition { file, old, new: text }], format!(
+            "Die Datei beschreibt das Merkmal '{of}', das es schon gibt. Deshalb ist '{name}' jetzt dessen 'stammdaten', und jeder Bericht mit '{of}' kennt auch: {}.{shown} Stimmt das?", new.join(", ")));
+    };
+    let Some(m) = p.tables.get(master) else { return ask() };
+    let own = crate::check::columns(m);
+    let missing: Vec<String> = new.iter().map(ToString::to_string).filter(|n| !own.contains(n)).collect();
+    if missing.is_empty() {
+        return (Vec::new(), format!("Das Merkmal '{of}' hat schon Stammdaten in '{master}', und zwar mit allen Spalten dieser Datei. Ist sie eine andere Quelle für dasselbe? Dann \
+                                     lösche die neuen Dateien wieder und nimm nur eine davon"));
+    }
+    let hand = (Vec::new(), format!("Das Merkmal '{of}' hat schon Stammdaten in '{master}'. Sollen Berichte auch {} kennen, dann nimm sie dort in 'felder' auf und verbinde \
+                                     in {} die neue Tabelle '{name}' mit LEFT JOIN", missing.join(", "), m.sql.0));
+    if over_time || m.key.len() != 1 || m.valid.is_some() || m.kind != Kind::State {
+        return hand;
+    }
+    let (Some((old, file)), Some((sql, sql_file))) = (read(format!("tabellen/{master}.yaml")), read(m.sql.0.clone())) else { return hand };
+    let Some(text) = extend::add(&old, "felder", &missing, false) else { return hand };
+    let joined = extend::join(&sql, &own, of, name, &missing);
+    (vec![Addition { file, old, new: text }, Addition { file: sql_file, old: sql, new: joined }], format!(
+        "Die Datei beschreibt das Merkmal '{of}', zu dem es in '{master}' schon Stammdaten gibt. Ich habe {} dort ergänzt, statt eine zweite Beschreibung daneben zu stellen. Was nur \
+         in der neuen Datei vorkommt und nicht in '{master}', fehlt dort weiterhin. Stimmt das?", missing.join(", ")))
+}
+
+/// With the same proposal without changes of files that are there, in case the project does not work with them.
+fn with_alternative(mut s: Suggestion, question: &str) -> Suggestion {
+    let mut plain = s.clone();
+    let files: Vec<&str> = plain.changes.iter().map(|c| c.file.as_str()).collect();
+    for q in plain.questions.iter_mut().filter(|q| *q == question) {
+        *q = format!("Die Datei beschreibt ein Merkmal, das es schon gibt. Ihre Spalten wollte ich in {} ergänzen, aber damit hätte das Modell Fehler. Dort ist \
+                      deshalb nichts geändert. Sollen Berichte sie nutzen, dann ergänze sie dort von Hand", files.join(", "));
+    }
+    plain.changes.clear();
+    s.otherwise = Some(Box::new(plain));
+    s
 }
 
 /// The month of a date as a number such as 202702.

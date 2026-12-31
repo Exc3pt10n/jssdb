@@ -8,13 +8,14 @@ use crate::check::{Attributes, limit_sql};
 use crate::database::ident;
 use crate::formula::{Expr, number};
 use crate::hierarchy::REST;
-use crate::model::{Line as Row, Planning, Project, Selected, Structure, Type};
+use crate::model::{Limit, Line as Row, Planning, Project, Selected, Structure, Type};
 use crate::planning::{Cell, CellUnit, FormLine, Key, NodeLine, Place};
 use crate::report::{Line, compare, show_with, today};
 use crate::total::{Totals, Unit, Units};
 use jssdb_storage::Database;
 use jssdb_types::{Field, Meaning, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Stands between a `Kennzahl` and the version that it is compared with.
 pub const DEVIATION: &str = " Abweichung zu ";
@@ -22,10 +23,15 @@ pub const DEVIATION: &str = " Abweichung zu ";
 pub const MAX_LINES: usize = 60;
 
 impl Structure {
+    /// The conditions of all lines and of `umfang`.
+    pub fn limits(&self) -> impl Iterator<Item = &(String, usize, Limit)> {
+        let lines = self.lines.iter().flat_map(|l| if let Selected::Rows { any, .. } = &l.what { &any[..] } else { &[] });
+        lines.flatten().chain(&self.scope)
+    }
+
     /// Each `Merkmal` or hierarchy that is named, with its line in the file.
     pub fn conditions(&self) -> impl Iterator<Item = (&String, usize)> {
-        let lines = self.lines.iter().flat_map(|l| if let Selected::Rows { any, .. } = &l.what { &any[..] } else { &[] });
-        lines.flatten().chain(&self.scope).map(|l| (&l.0, l.1)).chain(self.detail.iter().map(|d| (&d.0, d.1)))
+        self.limits().map(|l| (&l.0, l.1)).chain(self.detail.iter().map(|d| (&d.0, d.1)))
     }
 
     /// The `Merkmale` that decide on the lines of a row.
@@ -36,12 +42,48 @@ impl Structure {
         out
     }
 
-    /// SQL for the number whose bits are the lines that select a row.
-    fn sql(&self, p: &Project) -> Result<String, String> {
+    /// Formulas that count rows twice because two of the lines that they add select the same ones, with
+    /// their line in the file. `jahr - monat` is no such case, it takes away a part of the year.
+    pub fn doubled(&self, p: &Project) -> Vec<(usize, String)> {
+        let mut sums: Vec<Option<Sum>> = Vec::new();
+        let (mut known, mut out) = (BTreeSet::new(), Vec::new());
+        for (i, l) in self.lines.iter().enumerate() {
+            let e = match &l.what {
+                // A turned sign counts like a minus.
+                Selected::Rows { reversed, .. } => {
+                    sums.push(Some(Sum { lines: BTreeMap::from([(i, if *reversed { -1.0 } else { 1.0 })]), rest: 0.0 }));
+                    continue;
+                }
+                Selected::Computed(e) => e,
+            };
+            let of = |n: &str| sums[self.lines[..i].iter().position(|l| l.name == n)?].clone();
+            let mut found = Vec::new();
+            sums_in(e, &of, &mut found);
+            for sum in found {
+                let all: Vec<_> = sum.lines.iter().filter(|(_, by)| **by != 0.0).collect();
+                for (n, (a, by)) in all.iter().enumerate() {
+                    for (b, _) in all[n + 1..].iter().filter(|(_, other)| (**other > 0.0) == (**by > 0.0)) {
+                        let (one, two) = (&self.lines[**a], &self.lines[**b]);
+                        if let (Selected::Rows { any: x, .. }, Selected::Rows { any: y, .. }) = (&one.what, &two.what)
+                            && let Some(both) = x.iter().find_map(|x| y.iter().find_map(|y| overlap(p, x, y)))
+                            && known.insert((**a, **b))
+                        {
+                            out.push((l.at, format!("{both} steht in '{}' und in '{}', und '{}' zählt beide zusammen, also doppelt", one.name, two.name, l.name)));
+                        }
+                    }
+                }
+            }
+            sums.push(linear(e, &of));
+        }
+        out
+    }
+
+    /// SQL for the number whose bits are the lines that select a row on a day.
+    fn sql(&self, p: &Project, day: i64) -> Result<String, String> {
         let mut sum = vec!["0".to_string()];
         for (i, l) in self.lines.iter().enumerate() {
             let Selected::Rows { any, .. } = &l.what else { continue };
-            let one = |all: &Vec<_>| Ok::<_, String>(format!("({})", conditions(p, all)?.join(" AND ")));
+            let one = |all: &Vec<_>| Ok::<_, String>(format!("({})", conditions(p, all, day)?.join(" AND ")));
             let any = any.iter().map(one).collect::<Result<Vec<_>, _>>()?;
             sum.push(format!("CASE WHEN {} THEN {} ELSE 0 END", any.join(" OR "), 1i64 << i));
         }
@@ -49,9 +91,97 @@ impl Structure {
     }
 }
 
+/// How often each line that selects rows counts in a formula, beside a number.
+#[derive(Clone)]
+struct Sum {
+    lines: BTreeMap<usize, f64>,
+    rest: f64,
+}
+
+/// `None` for what is more than a sum, such as a ratio.
+fn linear(e: &Expr, of: &impl Fn(&str) -> Option<Sum>) -> Option<Sum> {
+    let times = |mut s: Sum, by: f64| {
+        s.lines.values_mut().for_each(|v| *v *= by);
+        s.rest *= by;
+        s
+    };
+    Some(match e {
+        Expr::Number(n) => Sum { lines: BTreeMap::new(), rest: *n },
+        Expr::Name(n) => of(n)?,
+        Expr::Negative(e) => times(linear(e, of)?, -1.0),
+        Expr::Two(op, a, b) => {
+            let (mut a, b) = (linear(a, of)?, linear(b, of)?);
+            match op {
+                '+' | '-' => {
+                    let b = if *op == '-' { times(b, -1.0) } else { b };
+                    b.lines.into_iter().for_each(|(l, by)| *a.lines.entry(l).or_default() += by);
+                    a.rest += b.rest;
+                    a
+                }
+                '*' if a.lines.is_empty() => times(b, a.rest),
+                '*' if b.lines.is_empty() => times(a, b.rest),
+                '/' if b.lines.is_empty() && b.rest != 0.0 => times(a, 1.0 / b.rest),
+                _ => return None,
+            }
+        }
+    })
+}
+
+/// The largest parts of a formula that are sums.
+fn sums_in(e: &Expr, of: &impl Fn(&str) -> Option<Sum>, out: &mut Vec<Sum>) {
+    match (linear(e, of), e) {
+        (Some(s), _) => out.push(s),
+        (None, Expr::Negative(e)) => sums_in(e, of, out),
+        (None, Expr::Two(_, a, b)) => [a, b].into_iter().for_each(|e| sums_in(e, of, out)),
+        _ => {}
+    }
+}
+
+/// What two selections have in common, such as `konto 4900`, as far as the model says it: they must
+/// share a `Merkmal`, and nothing that both name may tell them apart.
+fn overlap(p: &Project, a: &[(String, usize, Limit)], b: &[(String, usize, Limit)]) -> Option<String> {
+    let shared = a.iter().flat_map(|x| b.iter().filter(move |y| x.0 == y.0).map(move |y| (x, y)));
+    let mut out = None;
+    for ((name, _, x), (_, _, y)) in shared {
+        let both = common(p, name, x, y)?;
+        out.get_or_insert_with(|| format!("{} {both}", p.traits[name].label));
+    }
+    out
+}
+
+/// A value or range that both let through.
+fn common(p: &Project, name: &str, a: &Limit, b: &Limit) -> Option<String> {
+    let ty = p.traits.get(name)?.ty;
+    let fixed = |l: &Limit| if let Limit::Period(period) = l { period.limit(p, name, today()).ok() } else { Some(l.clone()) };
+    let value = |text: &str| crate::access::value(text, ty);
+    match (fixed(a)?, fixed(b)?) {
+        (Limit::Values(all), other) | (other, Limit::Values(all)) => {
+            all.into_iter().map(|v| v.0).find(|v| if v == Limit::NOTHING { other.has(None, ty) } else { value(v).is_some_and(|v| other.has(Some(&v), ty)) })
+        }
+        (Limit::Range(a, b), Limit::Range(c, d)) => {
+            // Both begin at the later beginning and end at the earlier end.
+            let ends = |x: Option<(String, usize)>, y: Option<(String, usize)>, other| match (x, y) {
+                (Some(x), Some(y)) => Some(if compare(&value(&x.0)?, &value(&y.0)?) == other { y.0 } else { x.0 }),
+                (x, y) => x.or(y).map(|e| e.0),
+            };
+            let (from, to) = (ends(a, c, Ordering::Less), ends(b, d, Ordering::Greater));
+            match (from, to) {
+                (Some(from), Some(to)) => match compare(&value(&from)?, &value(&to)?) {
+                    Ordering::Less => Some(format!("{from} bis {to}")),
+                    Ordering::Equal => Some(from),
+                    Ordering::Greater => None,
+                },
+                (Some(from), None) => Some(format!("ab {from}")),
+                (None, to) => to.map(|to| format!("bis {to}")),
+            }
+        }
+        _ => None,
+    }
+}
+
 /// SQL for conditions that must all hold.
-pub fn conditions(p: &Project, all: &[(String, usize, crate::model::Limit)]) -> Result<Vec<String>, String> {
-    all.iter().map(|(of, _, limit)| limit_sql(p, of, limit).map_err(|e| e.1)).collect()
+pub fn conditions(p: &Project, all: &[(String, usize, Limit)], day: i64) -> Result<Vec<String>, String> {
+    all.iter().map(|(of, _, limit)| limit_sql(p, of, limit, day).map_err(|e| e.1)).collect()
 }
 
 /// The names of `needed` with what structures among them need.
@@ -60,10 +190,10 @@ pub fn with_needs<'a>(p: &'a Project, needed: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// `rows`, SQL in parentheses, with a column for each structure in `needed`.
-pub fn with_columns(p: &Project, rows: String, needed: &[&str]) -> String {
+pub fn with_columns(p: &Project, rows: String, needed: &[&str], day: i64) -> String {
     let mut found: Vec<&str> = needed.iter().copied().filter(|n| p.structures.contains_key(*n)).collect();
     found.dedup();
-    found.into_iter().fold(rows, |rows, n| match p.structures[n].sql(p) {
+    found.into_iter().fold(rows, |rows, n| match p.structures[n].sql(p, day) {
         Ok(sql) => format!("(SELECT *, {sql} AS {} FROM {rows} AS ohne_struktur)", ident(n)),
         // The model was checked. The query says which column is missing.
         Err(_) => rows,
@@ -304,6 +434,10 @@ impl<'a> Across<'a> {
         Ok(Across { of })
     }
 
+    pub fn position(&self, name: &str) -> Option<usize> {
+        self.of.lines.iter().position(|l| l.name == name)
+    }
+
     /// How a cell shows its number: as its column says, or else its line.
     pub fn looks(&self, row: Option<&Look>) -> Vec<Option<Look>> {
         self.of.lines.iter().map(|l| {
@@ -379,7 +513,7 @@ impl<'a> Form<'a> {
     /// One bit for each line that selects a row. `key` may have more values than the row.
     fn bits(&self, key: &[Value]) -> i64 {
         let known = self.attributes.of(&key[..self.rows]);
-        let meets = |(t, _, limit): &(String, usize, crate::model::Limit)| limit.has(known.get(t.as_str()), self.p.traits.get(t).map_or(Type::TEXT, |t| t.ty));
+        let meets = |(t, _, limit): &(String, usize, Limit)| limit.has(known.get(t.as_str()), self.p.traits.get(t).map_or(Type::TEXT, |t| t.ty));
         let selects = |l: &Row| matches!(&l.what, Selected::Rows { any, .. } if any.iter().any(|all| all.iter().all(meets)));
         self.of.lines.iter().enumerate().filter(|(_, l)| selects(l)).map(|(i, _)| 1 << i).sum()
     }

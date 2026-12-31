@@ -3,14 +3,16 @@
 use crate::backup::{DATABASE, back_up, copy};
 use crate::build::{Change, Load, MAX_LOG, compute};
 use crate::check::{check, hints};
-use crate::model::{Kind, Project, is_name};
+use crate::model::{hint, Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
 use crate::report::as_text;
 use jssdb_types::time::parse_date;
 use crate::tls::Tls;
 use crate::users::{User, Users, guarded, hash, new_password, refuse_foreign, user_name};
-use crate::runs::{Run, now, past, show_time, user};
+use crate::runs::{Run, now, past, reason, show_time, user};
+use crate::notify::{self, Ways};
+use crate::post::{Mail, Way, check_webhook};
 use crate::ship;
 use crate::source::fits;
 use crate::steps::{Progress, fresh, set_aside, show_millis, steps};
@@ -31,7 +33,8 @@ pub const USAGE: &str = "\
 jssdb app - Anwendungen aus Textdateien
 
   jssdb app vorschlag  PROJEKT DATEI [--name NAME] Modell für eine Datei vorschlagen und anlegen
-                                                  (CSV, Excel mit --blatt NAME, oder Parquet)
+                                                  (CSV, Excel mit --blatt NAME, oder Parquet);
+                                                  mit --bereich NAME in diesem Bereich
   jssdb app vorschlag  PROJEKT TABELLE --quelle NAME [--name NAME]
                                                   dasselbe für eine Tabelle in einer Datenbank
   jssdb app quelle     PROJEKT                    zeigen, welche Datenbanken dieser Rechner kennt
@@ -41,6 +44,13 @@ jssdb app - Anwendungen aus Textdateien
            [--ca DATEI | --unverschluesselt]      eine Datenbank einrichten oder ändern, nachdem die
                                                   Verbindung geklappt hat; mit --loeschen vergessen.
                                                   Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
+  jssdb app nachricht  PROJEKT                    zeigen, wer erfährt, wenn Daten nicht wie geplant laden
+  jssdb app nachricht  PROJEKT NAME teams         einen Kanal in Teams einrichten. Fragt nach der Adresse
+                                                  des Webhooks, oder sie steht in JSSDB_PASSWORT
+  jssdb app nachricht  PROJEKT NAME smtp://NUTZER@SERVER:587 --an A,B [--von C] [--ca DATEI | --unverschluesselt]
+                                                  Mails einrichten; mit smtps:// auf Port 465
+  jssdb app nachricht  PROJEKT NAME [--testen | --loeschen]
+                                                  eine Probe schicken, oder nichts mehr schicken
   jssdb app anleitung  PROJEKT                    die Anleitung für AICA und andere KI-Assistenten
                                                   in das Projekt schreiben oder erneuern
   jssdb app mcp        PROJEKT [--rollen A,B]     lesender Zugang für KI-Assistenten (MCP), den sie selbst
@@ -55,7 +65,8 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app vorschau   PROJEKT                    zeigen, was 'ausfuehren' ändern würde
   jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen;
                                                   bei beiden: --neu rechnet alles aus allen Lieferungen,
-                                                  --tabelle NAME nur diese und was auf ihr aufbaut
+                                                  --tabelle NAME nur diese und was auf ihr aufbaut,
+                                                  --bereich NAME lädt nur dessen Quellen
   jssdb app laeufe     PROJEKT [TABELLE]          zeigen, was die letzten Läufe geladen haben, wie lange
                                                   es dauerte und wie frisch die Daten sind; mit TABELLE
                                                   nur zu dieser, auch ihre aussortierten Zeilen
@@ -76,6 +87,7 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app ausliefern PROJEKT https://SERVER:PORT --nutzer NAME [--ca DATEI] [--ja STAND]
                                                   zeigen, was dieser Stand aus Git auf dem Server ändern
                                                   würde, und mit --ja und dem gezeigten STAND ändern.
+                                                  Mit --bereich NAME nur diesen Bereich
                                                   Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
 
 PROJEKT ist ein Ordner. Die Datenbank liegt darin unter 'datenbank', oder mit --data DIR woanders.
@@ -86,11 +98,12 @@ const IGNORED: &str = "/daten/\n/datenbank/\n";
 
 /// Tells an assistant how to work on a project. It matches this version of the program.
 /// Two parts, because AICA loads at most 16,000 characters of one at once.
-const SKILLS: [(&str, &str); 5] = [
+const SKILLS: [(&str, &str); 6] = [
     (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md")),
     // What only some projects need.
     (".agents/skills/jssdb-modell/quellen.md", include_str!("quellen.md")),
     (".agents/skills/jssdb-modell/stichtage.md", include_str!("stichtage.md")),
+    (".agents/skills/jssdb-modell/bereiche.md", include_str!("bereiche.md")),
     (".agents/skills/jssdb-modell/strukturen.md", include_str!("strukturen.md")),
     (".agents/skills/jssdb-planung/SKILL.md", include_str!("skill_planning.md")),
 ];
@@ -107,17 +120,19 @@ type Done = Result<(), String>;
 /// Run one command. Results go to `out`, the error is for the user.
 pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
-    let (mut sheet, mut source) = (None, None);
+    let (mut sheet, mut source, mut area): (Option<String>, Option<String>, Option<String>) = (None, None, None);
     let mut port = None;
     let (mut anew, mut renew, mut delete, mut open_line) = (false, false, false, false);
     let (mut on_day, mut table): (Option<String>, Option<String>) = (None, None);
     let (mut into, mut login, mut authority, mut agreed) = (None, None, None, None);
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
+    let (mut to, mut from, mut trial) = (None, None, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
             "--data" => &mut data,
             "--name" => &mut name,
+            "--bereich" => &mut area,
             "--blatt" => &mut sheet,
             "--quelle" => &mut source,
             "--port" => &mut port,
@@ -131,6 +146,12 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             "--adresse" => &mut address,
             "--zertifikat" => &mut certificate,
             "--schluessel" => &mut key,
+            "--an" => &mut to,
+            "--von" => &mut from,
+            "--testen" => {
+                trial = true;
+                continue;
+            }
             "--neues-passwort" => {
                 renew = true;
                 continue;
@@ -157,18 +178,28 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         *slot = Some(it.next().ok_or(format!("{a} braucht einen Wert"))?.clone());
     }
     let database = |project: &str| data.clone().map_or(Path::new(project).join("datenbank"), PathBuf::from);
+    if area.as_ref().is_some_and(|a| !crate::model::is_name(a)) {
+        return Err("--bereich ist ein Name aus Kleinbuchstaben, Ziffern und _, etwa logistik".into());
+    }
+    if area.is_some() && positional.first() != Some(&"vorschlag") && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren" | &"ausliefern")) {
+        return Err("--bereich gehört nur zu 'vorschlag', 'vorschau', 'ausfuehren' und 'ausliefern'".into());
+    }
     if (name.is_some() || sheet.is_some() || source.is_some()) && positional.first() != Some(&"vorschlag") {
         return Err("--name, --blatt und --quelle gehören nur zu 'vorschlag'".into());
     }
-    let connects = matches!(positional[..], ["quelle", _, _, _]);
+    let connects = matches!(positional[..], ["quelle", _, _, _] | ["nachricht", _, _, _]);
+    if (to.is_some() || from.is_some()) && !matches!(positional[..], ["nachricht", _, _, _]) || trial && !matches!(positional[..], ["nachricht", _, _]) {
+        return Err("--an, --von und --testen gehören nur zu 'nachricht PROJEKT NAME'".into());
+    }
     if open_line && !connects {
-        return Err("--unverschluesselt gehört nur zu 'quelle PROJEKT NAME ADRESSE'".into());
+        return Err("--unverschluesselt gehört nur zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
     }
     let load = match &table {
+        _ if area.is_some() && (anew || table.is_some()) => return Err("--bereich geht nicht zusammen mit --neu und --tabelle".into()),
         Some(_) if anew => return Err("--neu rechnet schon alles, --tabelle nur eine. Nimm eines von beiden".into()),
         Some(t) => Load::Table(t),
         None if anew => Load::Anew,
-        None => Load::All,
+        None => area.as_deref().filter(|_| !matches!(positional.first(), Some(&"vorschlag" | &"ausliefern"))).map_or(Load::All, Load::Area),
     };
     if load != Load::All && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
         return Err("--neu und --tabelle gehören nur zu 'vorschau' und 'ausfuehren'".into());
@@ -182,14 +213,14 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if renew && !matches!(positional[..], ["nutzer", _, _]) {
         return Err("--neues-passwort gehört nur zu 'nutzer PROJEKT NAME'".into());
     }
-    if delete && !matches!(positional[..], ["nutzer" | "quelle", _, _]) {
-        return Err("--loeschen gehört nur zu 'nutzer PROJEKT NAME' und 'quelle PROJEKT NAME'".into());
+    if delete && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht", _, _]) {
+        return Err("--loeschen gehört nur zu 'nutzer', 'quelle' und 'nachricht' mit PROJEKT NAME".into());
     }
     if (login.is_some() || agreed.is_some()) && positional.first() != Some(&"ausliefern") {
         return Err("--nutzer und --ja gehören nur zu 'ausliefern'".into());
     }
     if authority.is_some() && !connects && positional.first() != Some(&"ausliefern") {
-        return Err("--ca gehört nur zu 'ausliefern' und 'quelle PROJEKT NAME ADRESSE'".into());
+        return Err("--ca gehört nur zu 'ausliefern' und zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
     }
     // The others only read files that are no secrets.
     let folders = match positional[..] {
@@ -204,7 +235,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             if sheet.is_some() {
                 return Err("--blatt geht nicht zusammen mit --quelle".into());
             }
-            propose_table(Path::new(project), table, source.unwrap_or_default(), name, out)
+            propose_table(Path::new(project), table, source.unwrap_or_default(), name, area.as_deref(), out)
         }
         ["quelle", project] => {
             let all = Sources::of(Path::new(project)).read()?;
@@ -235,15 +266,58 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             Ok(())
         }
         ["quelle", project, name, address] => {
-            let trust = match (authority, open_line) {
-                (Some(_), true) => return Err("--ca und --unverschluesselt widersprechen sich".into()),
-                (Some(file), _) => Trust::Authority(fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?),
-                (None, true) => Trust::Unencrypted,
-                (None, false) => Trust::System,
-            };
-            add_source(Path::new(project), name, address, trust, out)
+            add_source(Path::new(project), name, address, trust(authority, open_line)?, out)
         }
-        ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), name, sheet, out),
+        ["nachricht", project] => {
+            let all = Ways::of(Path::new(project)).read()?;
+            if all.is_empty() {
+                return say(out, "Niemand erfährt auf diesem Rechner von selbst, wenn Daten nicht wie geplant laden");
+            }
+            all.iter().try_for_each(|(name, w)| say(out, &format!("{name}: {}", w.show())))
+        }
+        ["nachricht", project, name] if delete => {
+            Ways::of(&existing(Path::new(project))?).change(&user(), |all| all.remove(name).map(|_| ()).ok_or(format!("'{name}' gibt es nicht")))?;
+            say(out, &format!("'{name}' ist gelöscht"))
+        }
+        ["nachricht", project, name] => {
+            let all = Ways::of(Path::new(project)).read()?;
+            let way = all.get(name).ok_or_else(|| format!("'{name}' gibt es nicht{}", hint(name, all.keys().map(String::as_str))))?;
+            if !trial {
+                return say(out, &format!("{name}: {}", way.show()));
+            }
+            way.send(&notify::trial(&notify::title(Path::new(project))))?;
+            say(out, "Die Probe ist abgeschickt. Sieh nach, ob sie angekommen ist")
+        }
+        ["nachricht", project, name, address] => {
+            if !is_name(name) {
+                return Err(format!("'{name}' geht nicht als Name: nur Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
+            }
+            let way = if address == "teams" {
+                if to.is_some() || from.is_some() || authority.is_some() || open_line {
+                    return Err("zu 'teams' gehören keine weiteren Angaben".into());
+                }
+                let url = ask_secret("Adresse des Webhooks: ")?.trim().to_string();
+                check_webhook(&url)?;
+                Way::Teams(url)
+            } else {
+                let to: Vec<String> = to.unwrap_or_default().split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
+                let mut mail = Mail { address: address.into(), password: None, from: String::new(), to, trust: trust(authority, open_line)? };
+                let user = address.split_once("://").and_then(|(_, r)| r.rsplit_once('@')).map(|(u, _)| u.to_string());
+                mail.from = from.or(user.filter(|u| u.contains('@'))).ok_or("es fehlt, von wem die Mail kommt: --von NAME@FIRMA.DE")?;
+                mail.check()?;
+                if mail.has_user()? {
+                    mail.password = Some(ask_password(name)?);
+                }
+                Way::Mail(mail)
+            };
+            let shown = way.show();
+            Ways::of(&existing(Path::new(project))?).change(&user(), |all| {
+                all.insert(name.into(), way);
+                Ok(())
+            })?;
+            say(out, &format!("'{name}' ist eingerichtet: {shown}. Das steht nur auf diesem Rechner, in zugang/{}.\nProbe schicken: jssdb app nachricht {project} {name} --testen", notify::FILE))
+        }
+        ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), (name, sheet, area.as_deref()), out),
         ["anleitung", project] => {
             let root = Path::new(project);
             if !root.is_dir() {
@@ -286,18 +360,23 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         }
         ["vorschau", project] => {
             let p = checked(project)?;
+            known_area(&p, load)?;
             let dir = database(project);
             // Opening a database would create it.
             let db = if dir.is_dir() { open(&dir)?.database().clone() } else { Database::default() };
             show(&compute(&p, &db, load, &Progress::default())?, out)?;
+            if let Some(text) = since_last_run(&p).filter(|t| !t.is_empty()) {
+                say(out, &format!("\n{text}"))?;
+            }
             say(out, "Das ist nur eine Vorschau, es wurde nichts geändert.")
         }
         ["ausfuehren", project] => {
             let files = model_files(Path::new(project));
             let p = checked(project)?;
+            known_area(&p, load)?;
             let mut s = open(&database(project))?;
             let user = user();
-            let run = Run { begin: now(), reason: "Befehl", user: &user, progress: &Progress::default() };
+            let run = Run { begin: now(), reason: &reason("Befehl", load), user: &user, progress: &Progress::default() };
             run.alone(&p, &mut s, load, &mut |changes| {
                 // Whoever closed the output still wants the run.
                 let _ = show(changes, out);
@@ -345,7 +424,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let (version, files) = (ship::version(root)?, ship::files(root)?);
             let login = login.ok_or("es fehlt --nutzer NAME, jemand mit der Rolle 'alles' auf dem Server")?;
             let password = ask_password(&login)?;
-            say(out, client.ship(&login, &password, &version, &files, agreed.as_deref())?.trim_end())
+            say(out, client.ship(&login, &password, &version, (&files, area.as_deref()), agreed.as_deref())?.trim_end())
         }
         ["sichern", project, into] => {
             let dir = existing(&database(project))?;
@@ -495,6 +574,9 @@ fn show_runs(p: &Project, db: &Database, only: Option<&str>, out: &mut dyn Write
         if let Some((column, value)) = &f.reached {
             line += &format!(", {column} bis {value}");
         }
+        if let Some(limit) = &f.too_old {
+            line += &format!(", zu alt (höchstens {limit})");
+        }
         if f.aside > 0 {
             line += &format!(", {} aussortiert", f.aside);
         }
@@ -569,9 +651,23 @@ fn write_all(files: &[(PathBuf, &[u8])]) -> Done {
 }
 
 fn ask_password(whose: &str) -> Result<String, String> {
+    ask_secret(&format!("Passwort von {whose}: "))
+}
+
+/// Whom to believe that they are the server, from the options `--ca` and `--unverschluesselt`.
+fn trust(authority: Option<String>, open_line: bool) -> Result<Trust, String> {
+    Ok(match (authority, open_line) {
+        (Some(_), true) => return Err("--ca und --unverschluesselt widersprechen sich".into()),
+        (Some(file), _) => Trust::Authority(fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?),
+        (None, true) => Trust::Unencrypted,
+        (None, false) => Trust::System,
+    })
+}
+
+fn ask_secret(prompt: &str) -> Result<String, String> {
     match std::env::var("JSSDB_PASSWORT") {
         Ok(p) => Ok(p),
-        Err(_) => rpassword::prompt_password(format!("Passwort von {whose}: "))
+        Err(_) => rpassword::prompt_password(prompt)
             .map_err(|e| format!("kein Passwort: {e}. Es kann auch in der Umgebungsvariable JSSDB_PASSWORT stehen")),
     }
 }
@@ -608,7 +704,7 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
 /// So many rows tell what a table is like.
 const SAMPLE: u32 = 10_000;
 
-fn propose_table(project: &Path, table: &str, source: String, name: Option<String>, out: &mut dyn Write) -> Done {
+fn propose_table(project: &Path, table: &str, source: String, name: Option<String>, area: Option<&str>, out: &mut dyn Write) -> Done {
     let p = read(project)?;
     let mut links = Links::of(project);
     if is_stream(&links.access(&source)?.address) {
@@ -635,13 +731,14 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
     let columns: Vec<&str> = described.columns.iter().map(|c| c.0.as_str()).collect();
     link.read(&described.sql, &columns, None, Some(SAMPLE), &mut |r| rows.push(r))?;
     let complete = rows.len() < SAMPLE as usize;
-    let s = suggest_table(&p, &name, Sample { source, table: described, rows, complete }).map_err(|e| format!("{table}: {e}"))?;
+    let mut s = suggest_table(&crate::area::within(&p, area), &name, Sample { source, table: described, rows, complete }).map_err(|e| format!("{table}: {e}"))?;
+    crate::area::put(&p, &mut s, area);
     write_suggestion(project, &s, Vec::new())?;
     tell(project, &s, out)
 }
 
 /// A file, and those beside it that only say something together with it, such as the names of what it connects.
-fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>, out: &mut dyn Write) -> Done {
+fn propose(project: &Path, csv: &Path, (name, sheet, area): (Option<String>, Option<String>, Option<&str>), out: &mut dyn Write) -> Done {
     let part = |f: &Path| sap_part(&f.to_string_lossy(), &fs::read(f).ok()?);
     let mut files = vec![(part(csv), csv.to_path_buf())];
     if files[0].0.is_some() {
@@ -662,8 +759,9 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
     let mut all = Suggestion::default();
     for (_, f) in &files {
         let (name, sheet) = if f == csv { (name.clone(), sheet.clone()) } else { (None, None) };
-        let s = propose_file(project, f, name, sheet)?;
+        let s = propose_file(project, f, name, sheet, area)?;
         all.files.extend(s.files);
+        all.changes.extend(s.changes);
         for q in s.questions {
             if !all.questions.contains(&q) {
                 all.questions.push(q);
@@ -680,11 +778,19 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
     Ok(())
 }
 
+fn known_area(p: &Project, load: Load) -> Done {
+    let Load::Area(a) = load else { return Ok(()) };
+    if a == crate::area::SHARED || p.areas.contains_key(a) {
+        return Ok(());
+    }
+    Err(format!("den Bereich '{a}' gibt es nicht{}", crate::model::hint(a, p.areas.keys().map(String::as_str))))
+}
+
 fn project_read(project: &Path) -> Result<Project, String> {
     if project.exists() { read(project) } else { Ok(Project { root: project.into(), ..Project::default() }) }
 }
 
-fn propose_file(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>) -> Result<Suggestion, String> {
+fn propose_file(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>, area: Option<&str>) -> Result<Suggestion, String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     let bytes = fs::read(csv).map_err(|e| failed(csv, e))?;
     let p = project_read(project)?;
@@ -702,10 +808,23 @@ fn propose_file(project: &Path, csv: &Path, name: Option<String>, sheet: Option<
         let end = csv.extension().map_or("csv".into(), |e| e.to_string_lossy().to_lowercase());
         format!("daten/{file_name}.{end}")
     });
-    let s = suggest(&p, &name, &file, sheet, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
+    let mut s = suggest(&crate::area::within(&p, area), &name, &file, sheet, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
+    crate::area::put(&p, &mut s, area);
 
-    let copy = if within.is_none() { vec![(project.join(&file), &bytes[..])] } else { Vec::new() };
-    write_suggestion(project, &s, copy)?;
+    let target = project.join(&file);
+    let mut copy = if within.is_none() { vec![(target.clone(), &bytes[..])] } else { Vec::new() };
+    // Only a person may replace a delivery that is there.
+    if !s.changes.is_empty() && !copy.is_empty() && target.exists() {
+        copy.clear();
+        if fs::read(&target).map_err(|e| failed(&target, e))? != bytes {
+            s.questions.push(format!("In {file} liegt noch die alte Datei. Ersetze sie durch die neue, bevor du das Projekt ausführst"));
+        }
+    }
+    if let Err(e) = write_suggestion(project, &s, copy.clone()) {
+        let Some(other) = s.otherwise.take() else { return Err(e) };
+        write_suggestion(project, &other, copy)?;
+        return Ok(*other);
+    }
     Ok(s)
 }
 
@@ -732,6 +851,16 @@ fn unknown_beside(project: &Path, csv: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(left)
 }
 
+/// What is different from the model of the last run. `None` if that is not known.
+fn since_last_run(p: &Project) -> Option<String> {
+    let old = protocol::last_model(&p.root)?;
+    // Beside the secrets, because other users of the computer cannot read there.
+    let dir = p.root.join("zugang").join(format!("vergleich-{}", std::process::id()));
+    let before = crate::ship::write_new(&dir, &old).ok().and_then(|()| Project::read(&dir).ok());
+    let _ = fs::remove_dir_all(&dir);
+    Some(crate::impact::report((&before?.0, &old), (p, &model_files(&p.root))))
+}
+
 /// Write the files of a proposal and `more`, unless one of them exists.
 fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>) -> Done {
     let mut files: Vec<(PathBuf, &[u8])> = s.files.iter().map(|(f, text)| (project.join(f), text.as_bytes())).chain(more).collect();
@@ -748,15 +877,33 @@ fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>)
     if !access.exists() {
         files.push((access, ACCESS.1.as_bytes()));
     }
-    write_all(&files)?;
-    read(project)?;
-    Ok(())
+    let created: Vec<PathBuf> = files.iter().map(|(f, _)| f.clone()).collect();
+    files.extend(s.changes.iter().map(|c| (project.join(&c.file), c.new.as_bytes())));
+    let done = write_all(&files).and_then(|()| read(project).map(|_| ()));
+    if done.is_err() && !s.changes.is_empty() {
+        // What was there must work as before.
+        write_all(&s.changes.iter().map(|c| (project.join(&c.file), c.old.as_bytes())).collect::<Vec<_>>())?;
+        created.iter().filter(|f| f.exists()).try_for_each(fs::remove_file).map_err(|e| e.to_string())?;
+    }
+    done
 }
 
 fn tell(project: &Path, s: &Suggestion, out: &mut dyn Write) -> Done {
-    say(out, "Angelegt:")?;
+    if !s.files.is_empty() {
+        say(out, "Angelegt:")?;
+    }
     for (f, _) in &s.files {
         say(out, &format!("  {f}"))?;
+    }
+    if !s.changes.is_empty() {
+        say(out, "Ergänzt:")?;
+    }
+    for c in &s.changes {
+        say(out, &format!("  {}", c.file))?;
+        let lines = |t: &str| t.lines().map(String::from).collect::<Vec<_>>();
+        for (sign, l) in protocol::differences(&lines(&c.old), &lines(&c.new)).unwrap_or_default() {
+            say(out, &format!("    {sign} {l}"))?;
+        }
     }
     say(out, "\nBitte klären, bevor Daten geladen werden:")?;
     for (i, q) in s.questions.iter().enumerate() {

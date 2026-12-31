@@ -56,10 +56,11 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
     if let Some(text) = mark {
         fs::write(new.join(MARK), text).map_err(|e| failed(new, &e))?;
     }
-    let access = Path::new("zugang").join(crate::connect::FILE);
-    // Two copies must not answer to the same name at a broker.
-    let received = Path::new("zugang").join(crate::mqtt::FOLDER);
-    let left_out = [Path::new(DATABASE), Path::new(".git"), Path::new(MARK), &access, &received].map(|p| outer.join(p));
+    let zugang = Path::new("zugang");
+    // Two copies must not answer to the same name at a broker, so what it sent stays here too.
+    let secret = [crate::connect::FILE, crate::notify::FILE, crate::notify::TOLD, crate::mqtt::FOLDER].map(|f| zugang.join(f));
+    let mut left_out = [Path::new(DATABASE), Path::new(".git"), Path::new(MARK)].map(|p| outer.join(p)).to_vec();
+    left_out.extend(secret.iter().map(|p| outer.join(p)));
     copy_files(outer, new, &left_out)?;
     let dir = new.join(DATABASE);
     let store = |e: jssdb_persist::Error| failed(&dir, &e);

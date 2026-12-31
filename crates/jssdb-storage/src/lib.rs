@@ -9,6 +9,7 @@ mod narrow;
 #[doc(hidden)]
 pub mod parallel;
 mod parts;
+mod piece;
 mod select;
 mod stored;
 pub use chunks::{Chunk, Plain};
@@ -18,7 +19,7 @@ pub use csv::{read_csv_as_with, read_csv_with};
 pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as};
 pub use dictionary::{Dictionary, EncodingReport};
 pub use narrow::{Codes, Decimals, Narrow, NarrowReport};
-pub use stored::{LoadError, Rows, Source, remove_more};
+pub use stored::{LoadError, Rows, Source, Streamed, remove_more};
 #[doc(hidden)]
 pub use stored::push;
 
@@ -390,9 +391,17 @@ impl Table {
 }
 
 /// Clones share their tables until one of them changes, so a clone is a cheap snapshot.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Database {
     tables: BTreeMap<String, Arc<Table>>,
+    /// See `set_room`.
+    room: usize,
+}
+
+impl Default for Database {
+    fn default() -> Self {
+        Database { tables: BTreeMap::new(), room: usize::MAX }
+    }
 }
 
 impl Database {
