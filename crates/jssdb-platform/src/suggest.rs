@@ -827,9 +827,15 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         return Err(format!("die Überschrift \"{}\" kommt mehrfach vor oder ist leer", c.heading));
     }
     if !columns.iter().any(|c| c.is_trait) {
-        let Some(c) = columns.iter_mut().find(|c| c.ty != Type::FLOAT) else {
+        let Some(i) = columns.iter().position(|c| c.ty != Type::FLOAT) else {
             return Err("alle Spalten sind Gleitkommazahlen, daraus lässt sich kein Merkmal ableiten".into());
         };
+        // Another table may have an amount of this name.
+        if is_measure(p, &columns[i].name) {
+            let taken = |n: &str| columns.iter().any(|c| c.name == n) || p.traits.contains_key(n) || is_measure(p, n);
+            columns[i].name = free(&format!("{name}_{}", columns[i].name), taken);
+        }
+        let c = &mut columns[i];
         c.is_trait = true;
         s.questions.push(format!("Keine Spalte sieht nach einem Merkmal aus. Ich nehme '{}'. Stimmt das?", c.name));
     }
