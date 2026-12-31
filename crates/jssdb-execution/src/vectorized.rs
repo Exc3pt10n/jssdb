@@ -1389,6 +1389,9 @@ impl<'a> Exec<'a> {
                 let (shape, input) = self.shape(node, keys, aggs, input)?;
                 self.regroup(shape, &input)
             }
+            Node::Window { partition, order, funcs, input } if self.spill && !partition.is_empty() => {
+                self.rewindow(partition, order, funcs, input)
+            }
             Node::Aggregate { .. } | Node::Window { .. } | Node::Sort { .. } | Node::Limit { .. } => {
                 Ok(vec![Pipeline::chunks(self.gather(node, used)?, self.opts.batch)])
             }
@@ -1409,10 +1412,10 @@ impl<'a> Exec<'a> {
     fn gather(&self, node: &'a Node, used: &[bool]) -> Result<Vec<Chunk<'a>>> {
         match node {
             Node::Aggregate { keys, aggs, input } if !self.spill || keys.is_empty() => self.aggregate(node, keys, aggs, input),
-            Node::Window { partition, order, funcs, input } => self.window(partition, order, funcs, input),
+            Node::Window { partition, order, funcs, input } if !self.spill || partition.is_empty() => self.window(partition, order, funcs, input),
             Node::Sort { .. } | Node::Limit { .. } => self.sorted_chunks(node),
             Node::Scan { .. } | Node::Filter { .. } | Node::Project { .. } | Node::Join { .. } | Node::Union { .. }
-            | Node::Aggregate { .. } => {
+            | Node::Aggregate { .. } | Node::Window { .. } => {
                 let types: Vec<_> = self.types(node)?.into_iter().zip(used).map(|(t, u)| u.then_some(t)).collect();
                 let parts = self.fold(&self.pipelines(node, used)?, || self.collector(&types))?;
                 let chunk = |p: Collect<'a>| Chunk {

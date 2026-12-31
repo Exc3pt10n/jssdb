@@ -7,6 +7,7 @@
 
 use super::group::{Router, SHARED, each_key, hash_cells};
 use super::*;
+use jssdb_jqir::Windowed;
 use std::io;
 use jssdb_storage::Scratch;
 use std::path::Path;
@@ -96,6 +97,20 @@ impl<'a> Spilled<'a> {
         let at = self.file.write(&out)?;
         self.blocks(part).push(Block { at, bytes: out.len(), rows, cols: kinds });
         Ok(())
+    }
+
+    /// All rows of a partition.
+    fn gather(&self, part: usize, rows: usize, types: &[Option<DataType>], memory: &'a Memory) -> Result<(Vec<Vector<'a>>, Held<'a>)> {
+        let (mut cols, mut held): (Vec<_>, _) = (types.iter().map(|t| Gathered::new(*t)).collect(), memory.nothing());
+        cols.iter_mut().try_for_each(|c| c.reserve(rows, &mut held))?;
+        self.read(part, |block, n| {
+            let all: Vec<u32> = (0..n as u32).collect();
+            for ((to, from), t) in cols.iter_mut().zip(block).zip(types) {
+                to.append(&from.finish(*t), &all);
+            }
+            held.set(cols.iter().map(Gathered::bytes).sum())
+        })?;
+        Ok((cols.into_iter().zip(types).map(|(g, t)| g.finish(*t)).collect(), held))
     }
 
     /// Pass on the rows of a partition, a block at a time.
@@ -355,16 +370,7 @@ impl<'a> Parts<'a> for Rejoin<'a> {
         }
         let _turn = self.turns.wait(3 * bytes + rows * 24 + some / self.left.blocks(part).len());
         let memory = self.exec.memory;
-        let (mut cols, mut held): (Vec<_>, _) = (self.types.iter().map(|t| Gathered::new(*t)).collect(), memory.nothing());
-        self.right.read(part, |block, n| {
-            let all: Vec<u32> = (0..n as u32).collect();
-            for ((to, from), t) in cols.iter_mut().zip(block).zip(&self.types) {
-                to.reserve(n, &mut held)?;
-                to.append(&from.finish(*t), &all);
-            }
-            held.set(cols.iter().map(Gathered::bytes).sum())
-        })?;
-        let cols = cols.into_iter().zip(&self.types).map(|(g, t)| g.finish(*t)).collect();
+        let (cols, held) = self.right.gather(part, rows, &self.types, memory)?;
         let (probe, build) = (self.probe_types.clone(), self.build_types.clone());
         let mut table = self.exec.index(&self.on, &self.types, (cols, held, rows), None, probes, probe, build, false)?;
         (table.kind, table.condition) = (self.kind, self.condition);
@@ -376,7 +382,63 @@ impl<'a> Parts<'a> for Rejoin<'a> {
     }
 }
 
+/// The input of window functions, divided by what they are partitioned by.
+struct Rewindow<'a> {
+    /// With one thread, since partitions run side by side.
+    exec: Exec<'a>,
+    partition: &'a [usize],
+    order: &'a [SortKey],
+    funcs: &'a [Windowed],
+    types: Vec<DataType>,
+    rows: Spilled<'a>,
+    turns: Turns,
+}
+
+impl<'a> Parts<'a> for Rewindow<'a> {
+    fn count(&self) -> usize {
+        self.rows.parts.len()
+    }
+    fn rows(&self) -> usize {
+        self.rows.rows()
+    }
+    fn run(&self, part: usize, o: VectorOptions, sink: Sink<'_, 'a>) -> Result<()> {
+        let (rows, bytes) = self.rows.size(part);
+        if rows == 0 {
+            return Ok(());
+        }
+        let _turn = self.turns.wait(3 * bytes + rows * (48 + 16 * self.funcs.len()));
+        let types: Vec<_> = self.types.iter().map(|t| Some(*t)).collect();
+        let (cols, held) = self.rows.gather(part, rows, &types, self.exec.memory)?;
+        let input = Chunk { len: rows, cols, _held: held };
+        for c in self.exec.windows(vec![input], &self.types, self.partition, self.order, self.funcs)? {
+            each_batch(&c.cols, c.len, o, sink)?;
+        }
+        Ok(())
+    }
+}
+
 impl<'a> Exec<'a> {
+    /// Window functions with partitions, some partitions at a time.
+    pub(super) fn rewindow(
+        &self,
+        partition: &'a [usize],
+        order: &'a [SortKey],
+        funcs: &'a [Windowed],
+        input: &'a Node,
+    ) -> Result<Vec<Pipeline<'a>>> {
+        let types = self.types(input)?;
+        let input = self.pipelines(input, &vec![true; types.len()])?;
+        let some: Vec<_> = types.iter().map(|t| Some(*t)).collect();
+        let width: usize = some.iter().map(|t| Gathered::width(*t)).sum();
+        let parts = self.partitions(self.input_rows(&input).saturating_mul(3 * width + 48 + 16 * funcs.len()));
+        let rows = Spilled::new(self.db.scratch(), parts)?;
+        let new = || Side { keys: partition, rows: Scatter::new(&rows, false, &some, self.memory.nothing(), self.share() / 2), simd: self.opts.simd };
+        self.fold(&input, new)?.iter_mut().try_for_each(|s| s.rows.flush())?;
+        let exec = Exec { opts: self.opts.with_threads(1), ..*self };
+        let source = Rewindow { exec, partition, order, funcs, types, rows, turns: self.turns() };
+        Ok(vec![Pipeline { source: Source::Parts(Arc::new(source)), ops: vec![], stage: 0 }])
+    }
+
     /// What one worker may keep for a purpose, if there is another one at the same time.
     fn share(&self) -> usize {
         self.opts.spill.unwrap_or(self.memory.limit() / (4 * self.opts.threads))

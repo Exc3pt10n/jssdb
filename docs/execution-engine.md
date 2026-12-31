@@ -75,19 +75,19 @@ limits than the vectorized backend. JIT and GPU keep at most 65,536 groups and d
 ## Temporary files
 
 Only the vectorized backend uses them, and only after a query was refused memory: it starts again, and everything that
-fits runs as before. Groupings with keys and joins on keys then work as follows (`vectorized/spill.rs`):
+fits runs as before. Groupings with keys, joins on keys and window functions with `PARTITION BY` then work as follows (`vectorized/spill.rs`):
 
 - Workers divide rows by the hash of their key into 16 to 1024 partitions and write them to a file when their share
   of the limit, an eighth to a quarter divided by the threads, is used up. A grouping first collects groups in memory, so with few
   groups nothing is written. A join whose right side turns out to be small stays in memory, too.
-- Rows with equal keys are in the same partition. So each partition is grouped or joined as if it was all there is, and only when the
+- Rows with equal keys are in the same partition. So each partition is grouped, joined or passed to the window functions as if it was all there is, and only when the
   operators above ask for its rows. They filter, count or keep the first rows without ever having all groups in memory.
   Partitions run side by side as long as they are expected to take half of the limit together.
 - The file is in the directory of the database, or in that of the system for temporary files if there is none or it cannot be
   written. It has no name on Linux and is deleted by Windows when it is closed, so nothing is left if the process
   is killed. There is no limit for its size; a full disk ends the query with an error.
 
-What still has to fit into the limit: the rows of a result, sorts without a small `LIMIT`, window functions, and all rows of a partition, which can be too many if one value of the key is very frequent.
+What still has to fit into the limit: the rows of a result, sorts without a small `LIMIT`, window functions without `PARTITION BY`, and all rows of a partition, which can be too many if one value of the key is very frequent.
 
 `VectorOptions::with_spill` makes tests use the files at once. The random plans of `tests/differential.rs` run with it, too.
 
