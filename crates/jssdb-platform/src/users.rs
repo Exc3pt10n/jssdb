@@ -128,40 +128,39 @@ pub fn guarded<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T
     let failed = |e: io::Error| format!("{}: {e}", dir.display());
     if !dir.is_dir() {
         create_private_dir(dir).map_err(failed)?;
-        same_owner(dir, dir.parent()).map_err(failed)?;
     }
     // Passwords do not belong into Git, whatever the project ignores.
     let ignore = dir.join(".gitignore");
     if !ignore.exists() {
-        fs::write(&ignore, "*\n").and_then(|()| same_owner(&ignore, Some(dir))).map_err(failed)?;
+        fs::write(&ignore, "*\n").map_err(failed)?;
     }
     let lock = File::create(dir.join("sperre")).map_err(failed)?;
-    same_owner(&dir.join("sperre"), Some(dir)).map_err(failed)?;
     lock.lock().map_err(failed)?;
     f()
 }
 
-/// An administrator may change users while the platform runs under a name of its own. Without this
-/// it could not read the files any longer, and nobody could sign in.
-#[cfg(unix)]
-fn same_owner(path: &Path, like: Option<&Path>) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, chown};
-    let like = match like {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let (is, wanted) = (fs::metadata(path)?, fs::metadata(like)?);
-    if (is.uid(), is.gid()) == (wanted.uid(), wanted.gid()) {
+/// Refuse to work as administrator in a folder that another account can change. It could have put links
+/// there, and the administrator would overwrite whatever they lead to. The files would also belong to
+/// the administrator afterwards, so that the platform could not use them any longer.
+#[cfg(target_os = "linux")]
+pub fn refuse_foreign(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = |p: &Path| fs::metadata(p).map(|m| m.uid());
+    if owner(Path::new("/proc/self")).ok() != Some(0) {
         return Ok(());
     }
-    match chown(path, Some(wanted.uid()), Some(wanted.gid())) {
-        // Only an administrator can, and others need not.
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
-        done => done,
+    let whole = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Whoever owns a folder above can put another one in this place. What does not exist is made in the one above.
+    let real = whole.ancestors().find_map(|p| p.canonicalize().ok()).unwrap_or_default();
+    match whole.ancestors().chain(real.ancestors()).find_map(|p| Some((p, owner(p).ok().filter(|o| *o != 0)?))) {
+        None => Ok(()),
+        Some((folder, owner)) => Err(format!(
+            "der Ordner {} gehört nicht root, sondern dem Konto mit der Nummer {owner}. Führe den Befehl unter diesem Konto aus: \
+             su -s /bin/sh KONTO -c 'jssdb app ...'", folder.display())),
     }
 }
-#[cfg(not(unix))]
-fn same_owner(_: &Path, _: Option<&Path>) -> io::Result<()> {
+#[cfg(not(target_os = "linux"))]
+pub fn refuse_foreign(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -172,7 +171,6 @@ pub fn write_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     let mut file = create_private(&new).map_err(failed)?;
     file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)?;
     drop(file);
-    same_owner(&new, Some(dir)).map_err(failed)?;
     fs::rename(&new, dir.join(name)).map_err(failed)
 }
 
@@ -181,7 +179,6 @@ pub fn append_private(dir: &Path, name: &str, text: &str) -> Result<(), String> 
     let path = dir.join(name);
     let failed = |e: io::Error| format!("{}: {e}", path.display());
     let mut file = if path.exists() { fs::OpenOptions::new().append(true).open(&path) } else { create_private(&path) }.map_err(failed)?;
-    same_owner(&path, Some(dir)).map_err(failed)?;
     // A crash can leave half a line, which must not spoil the next one.
     let whole = fs::read(&path).map_err(failed)?.last().is_none_or(|b| *b == b'\n');
     let text = if whole { text.to_string() } else { format!("\n{text}") };
