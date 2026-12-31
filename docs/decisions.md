@@ -83,6 +83,12 @@ it would keep choices that are no longer right. Learning again costs little.
 
 **The advisor only advises.** Changing a layout takes seconds and memory, so a caller decides.
 
+**Numbers are narrow in memory, but not on disk.** Memory is what limits the size of a database. Narrow files would be smaller and faster to read, but
+older versions could not open them, and recovering damaged files would need another case.
+
+**One width per column instead of blocks with their own.** Blocks would compress outliers and sorted columns better. But then
+generated code, slices and appends would all have to know about blocks.
+
 ## Experiments
 
 Times are medians on 10M rows; see [results](performance-results.md).
@@ -167,6 +173,9 @@ costs one step per key and group.
 
 **Kept: reading unions without a copy.** Together with numbering the texts of small plain columns, a grouping over
 a union fell from 110 to about 15 ms.
+
+**Kept: decoding narrow columns only when an expression reads them.** Decoding all columns of a batch first made `top_10` and
+`sort_1pct` slower by up to two times, because they need most columns for a few rows only.
 
 **No clear gain: 32, 64 or 256 partitions** instead of 128. One query got faster, another slower.
 

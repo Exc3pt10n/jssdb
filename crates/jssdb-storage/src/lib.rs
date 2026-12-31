@@ -5,6 +5,7 @@ mod append;
 mod chunks;
 mod csv;
 mod dictionary;
+mod narrow;
 #[doc(hidden)]
 pub mod parallel;
 mod parts;
@@ -15,10 +16,12 @@ pub use jssdb_buffer::{Buffer, Text};
 pub use csv::{read_csv_as_with, read_csv_with};
 pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as};
 pub use dictionary::{Dictionary, EncodingReport};
+pub use narrow::{Codes, Decimals, Narrow, NarrowReport};
 
 use chunks::View;
 use jssdb_jqir::Catalog;
 use jssdb_types::{DataType, Error, Field, Result, Schema, Value, cmp_f64};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -42,6 +45,10 @@ pub enum ColumnData {
     Utf8 { offsets: Buffer<usize>, bytes: Text },
     /// Also logical utf8. Row `i` is entry `codes[i]`; NULL rows hold code 0.
     Dictionary { codes: Buffer<u32>, dictionary: Dictionary },
+    /// Also logical i64, see `Column::narrow`.
+    NarrowInt64(Narrow),
+    /// Also logical f64.
+    NarrowFloat64(Decimals),
 }
 
 impl ColumnData {
@@ -52,14 +59,16 @@ impl ColumnData {
             ColumnData::Float64(d) => View::Float64(d),
             ColumnData::Utf8 { offsets, bytes } => View::Utf8 { offsets, bytes },
             ColumnData::Dictionary { codes, dictionary } => View::Dictionary { codes, dictionary },
+            ColumnData::NarrowInt64(n) => View::NarrowInt64(n),
+            ColumnData::NarrowFloat64(d) => View::NarrowFloat64(d),
         }
     }
 
     fn data_type(&self) -> DataType {
         match self {
             ColumnData::Bool(_) => DataType::Bool,
-            ColumnData::Int64(_) => DataType::Int64,
-            ColumnData::Float64(_) => DataType::Float64,
+            ColumnData::Int64(_) | ColumnData::NarrowInt64(_) => DataType::Int64,
+            ColumnData::Float64(_) | ColumnData::NarrowFloat64(_) => DataType::Float64,
             ColumnData::Utf8 { .. } | ColumnData::Dictionary { .. } => DataType::Utf8,
         }
     }
@@ -138,21 +147,24 @@ fn merge<T: Copy>(zones: &[Option<(T, T)>], cmp: impl Fn(T, T) -> Ordering) -> O
 }
 
 /// Zone entries from zone `first` on.
-fn zones<T: Copy>(
-    values: &[T],
+/// `values` lends or decodes some of the `len` values.
+fn zones<'a, T: Copy + 'a>(
+    values: impl Fn(Range<usize>) -> Cow<'a, [T]>,
+    len: usize,
     validity: Option<&[u64]>,
     first: usize,
     cmp: impl Fn(T, T) -> Ordering,
     whole: impl Fn(&[T]) -> Option<(T, T)>,
 ) -> Vec<Option<(T, T)>> {
     let zone = |z| {
-        let rows = z * ZONE_ROWS..values.len().min((z + 1) * ZONE_ROWS);
+        let rows = z * ZONE_ROWS..len.min((z + 1) * ZONE_ROWS);
+        let values = values(rows.clone());
         match validity {
-            None => whole(&values[rows]),
-            _ => bounds(rows, validity, |r| values[r], &cmp),
+            None => whole(&values),
+            _ => bounds(rows.clone(), validity, |r| values[r - rows.start], &cmp),
         }
     };
-    (first..values.len().div_ceil(ZONE_ROWS)).map(zone).collect()
+    (first..len.div_ceil(ZONE_ROWS)).map(zone).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -218,14 +230,16 @@ impl Column {
     fn assemble_with(data: ColumnData, validity: Option<Bits>, len: usize, known: Zones) -> Column {
         let live = validity.as_deref();
         let zones = match (&data, known) {
-            (ColumnData::Int64(d), known) => {
+            (ColumnData::Int64(_) | ColumnData::NarrowInt64(_), known) => {
+                let values = |r| data.integers(r).expect("integers");
                 let mut z = if let Zones::Int64(z) = known { z } else { vec![] };
-                z.extend(zones(d, live, z.len(), |a, b| a.cmp(&b), int_bounds));
+                z.extend(zones(values, len, live, z.len(), |a, b| a.cmp(&b), int_bounds));
                 Zones::Int64(z)
             }
-            (ColumnData::Float64(d), known) => {
+            (ColumnData::Float64(_) | ColumnData::NarrowFloat64(_), known) => {
+                let values = |r| data.floats(r).expect("floats");
                 let mut z = if let Zones::Float64(z) = known { z } else { vec![] };
-                z.extend(zones(d, live, z.len(), cmp_f64, float_bounds));
+                z.extend(zones(values, len, live, z.len(), cmp_f64, float_bounds));
                 Zones::Float64(z)
             }
             _ => Zones::None,
@@ -245,7 +259,7 @@ impl Column {
                     pair(Value::Utf8(d.get(a).into()), Value::Utf8(d.get(b).into()))
                 })
             }
-            (ColumnData::Int64(_) | ColumnData::Float64(_), _) => unreachable!("numbers have zones"),
+            (_, Zones::None) => unreachable!("numbers have zones"),
         };
         let valid = live.map_or(len, |v| v.iter().map(|w| w.count_ones() as usize).sum());
         let stats = ColumnStats { null_count: len - valid, min, max };
@@ -287,6 +301,8 @@ impl Column {
             ColumnData::Bool(b) => Value::Bool(get_bit(b, row)),
             ColumnData::Int64(d) => Value::Int64(d[row]),
             ColumnData::Float64(d) => Value::Float64(d[row]),
+            ColumnData::NarrowInt64(n) => Value::Int64(n.get(row)),
+            ColumnData::NarrowFloat64(d) => Value::Float64(d.get(row)),
             ColumnData::Utf8 { offsets, bytes } => {
                 Value::Utf8(bytes[offsets[row]..offsets[row + 1]].to_string())
             }
@@ -301,6 +317,8 @@ impl Column {
             ColumnData::Bool(b) => b.len() * 8,
             ColumnData::Int64(d) => d.len() * 8,
             ColumnData::Float64(d) => d.len() * 8,
+            ColumnData::NarrowInt64(n) => n.heap_bytes(),
+            ColumnData::NarrowFloat64(d) => d.numbers.heap_bytes(),
             ColumnData::Utf8 { offsets, bytes } => offsets.len() * 8 + bytes.len(),
             ColumnData::Dictionary { codes, dictionary } => codes.len() * 4 + dictionary.heap_bytes(),
         }

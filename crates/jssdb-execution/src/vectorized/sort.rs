@@ -100,7 +100,7 @@ impl<'a> Exec<'a> {
 
     fn top(&self, input: &'a Node, keys: &'a [SortKey], keep: Range<usize>) -> Result<(Vec<Vec<Value>>, Held<'a>)> {
         let p = self.pipelines(input, &vec![true; self.types(input)?.len()])?;
-        let new = || TopRows { keys, keep: keep.end, rows: vec![], full: false, bytes: 0, held: self.memory.nothing() };
+        let new = || TopRows { keys, keep: keep.end, simd: self.opts.simd, rows: vec![], full: false, bytes: 0, held: self.memory.nothing() };
         let (mut rows, mut held) = (vec![], self.memory.nothing());
         for part in self.fold(&p, new)? {
             rows.extend(part.rows);
@@ -409,6 +409,7 @@ pub(super) fn take<'a>(chunks: &[Chunk<'a>], c: usize, ty: DataType, rows: &[Ent
 struct TopRows<'a> {
     keys: &'a [SortKey],
     keep: usize,
+    simd: SimdLevel,
     rows: Vec<Vec<Value>>,
     /// Once set, the last of the first `keep` rows is a bound for new ones.
     full: bool,
@@ -430,12 +431,11 @@ impl TopRows<'_> {
     }
 
     /// Cheap pre-check on the first key: is row `i` certainly not in the top?
-    fn loses(&self, b: &Batch, i: usize) -> bool {
-        let (true, Some(k)) = (self.full, self.keys.first()) else { return false };
+    fn loses(&self, first: Option<&Vector>, i: usize) -> bool {
+        let (true, Some(k), Some(v)) = (self.full, self.keys.first(), first) else { return false };
         let Some(bound) = self.keep.checked_sub(1).map(|n| &self.rows[n][k.column]) else {
             return true;
         };
-        let v = &b.cols[k.column];
         if v.valid.as_ref().is_some_and(|v| !get_bit(v, i)) {
             return false;
         }
@@ -450,8 +450,12 @@ impl TopRows<'_> {
 
 impl<'a> Partial<'a> for TopRows<'a> {
     fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
+        let first = self.keys.first().map(|k| {
+            let v = &b.cols[k.column];
+            if v.is_narrow() { Cow::Owned(v.settle(b.len, Some(&b.sel), self.simd)) } else { Cow::Borrowed(v) }
+        });
         k::for_each_set(&b.sel, |i| {
-            if !self.loses(b, i) {
+            if !self.loses(first.as_deref(), i) {
                 let row: Vec<_> = b.cols.iter().map(|c| c.value(i)).collect();
                 self.bytes += bytes_of(&row);
                 self.rows.push(row);

@@ -165,6 +165,10 @@ fn write_array<T: Copy, const N: usize>(out: &mut dyn Write, v: &[T], f: fn(T) -
     Ok(())
 }
 
+fn each_piece(rows: usize, f: impl FnMut(std::ops::Range<usize>) -> io::Result<()>) -> io::Result<()> {
+    (0..rows).step_by(8192).map(|r| r..rows.min(r + 8192)).try_for_each(f)
+}
+
 /// Per column: validity words if present, then bool words, values, or
 /// (codes and) text offsets and text.
 pub(crate) fn write_columns(table: &Table, out: &mut dyn Write) -> io::Result<()> {
@@ -179,6 +183,13 @@ pub(crate) fn write_columns(table: &Table, out: &mut dyn Write) -> io::Result<()
             ColumnData::Int64(d) => write_array(out, d, i64::to_le_bytes)?,
             // Through the bits, so that NaN payloads survive.
             ColumnData::Float64(d) => write_array(out, d, |x| x.to_bits().to_le_bytes())?,
+            // Files always hold the plain form, so older versions can read them.
+            ColumnData::NarrowInt64(_) => each_piece(c.len(), |r| {
+                write_array(out, &c.data().integers(r).expect("integers"), i64::to_le_bytes)
+            })?,
+            ColumnData::NarrowFloat64(_) => each_piece(c.len(), |r| {
+                write_array(out, &c.data().floats(r).expect("floats"), |x| x.to_bits().to_le_bytes())
+            })?,
             ColumnData::Utf8 { offsets, bytes } => text(out, offsets, bytes)?,
             ColumnData::Dictionary { codes, dictionary: d } => {
                 write_array(out, codes, u32::to_le_bytes)?;
@@ -219,8 +230,8 @@ fn read_text(r: &mut dyn Read, n: u64, bytes: u64) -> Result<(Vec<usize>, String
     }
 }
 
-/// The caller has passed `check_size`.
-pub(crate) fn read_columns(schema: &Schema, layouts: &[Layout], rows: u64, r: &mut dyn Read) -> Result<Table> {
+/// The caller has passed `check_size`. `narrow` says whether numbers get as few bytes as they need, see `Column::narrow`.
+pub(crate) fn read_columns(schema: &Schema, layouts: &[Layout], rows: u64, narrow: bool, r: &mut dyn Read) -> Result<Table> {
     let Ok(len) = usize::try_from(rows) else { return corrupt("too many rows") };
     let words = rows.div_ceil(64);
     let mut columns = Vec::new();
@@ -243,7 +254,8 @@ pub(crate) fn read_columns(schema: &Schema, layouts: &[Layout], rows: u64, r: &m
                 ColumnData::Dictionary { codes, dictionary }
             }
         };
-        columns.push(Column::from_parts(data, validity, len).map_err(damaged)?);
+        let column = Column::from_parts(data, validity, len).map_err(damaged)?;
+        columns.push(if narrow { column.narrow().unwrap_or(column) } else { column });
     }
     Table::new(schema.clone(), columns).map_err(damaged)
 }

@@ -19,7 +19,7 @@ use jssdb_jqir::{
     AggFunc, Aggregate, ArithOp, CmpOp, DatePart, Expr, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
     node_width,
 };
-use jssdb_storage::{Column, ColumnData, Database, Dictionary, ZONE_ROWS, Zones, get_bit};
+use jssdb_storage::{Column, ColumnData, Database, Decimals, Dictionary, Narrow, each_width, ZONE_ROWS, Zones, get_bit};
 use jssdb_types::{
     BinnedSum, Cancel, DataType, Error, ExactSum, Result, Schema, Value, canonical_f64, cmp_f64,
 };
@@ -92,6 +92,10 @@ enum Data<'a> {
     Str(Vec<Cow<'a, str>>),
     /// Text as codes into a sorted dictionary.
     Dict(Cow<'a, [u32]>, &'a Dictionary),
+    /// Rows of a narrow table column from the given one on. Only in the columns of a `Batch`:
+    /// `Vector::settle` decodes them, and what reads few rows takes them from here.
+    NarrowI64(&'a Narrow, usize),
+    NarrowF64(&'a Decimals, usize),
     ConstI64(i64),
     ConstF64(f64),
     ConstStr(&'a str),
@@ -178,6 +182,8 @@ fn read_column(c: &Column, start: usize, len: usize) -> Vector<'_> {
     let data = match c.data() {
         ColumnData::Int64(d) => Data::I64(d[start..start + len].into()),
         ColumnData::Float64(d) => Data::F64(d[start..start + len].into()),
+        ColumnData::NarrowInt64(n) => Data::NarrowI64(n, start),
+        ColumnData::NarrowFloat64(d) => Data::NarrowF64(d, start),
         ColumnData::Bool(b) => Data::Bool(b[words.clone()].into()),
         ColumnData::Utf8 { offsets, bytes } => Data::Str(
             offsets[start..=start + len].windows(2).map(|w| bytes[w[0]..w[1]].into()).collect(),
@@ -190,6 +196,32 @@ fn read_column(c: &Column, start: usize, len: usize) -> Vector<'_> {
 }
 
 impl<'a> Vector<'a> {
+    fn is_narrow(&self) -> bool {
+        matches!(self.data, Data::NarrowI64(..) | Data::NarrowF64(..))
+    }
+
+    /// Decoded if it is narrow. Rows that are not `live` may become 0, which saves time if they are most of the `len` rows.
+    fn settle(&self, len: usize, live: Option<&[u64]>, simd: SimdLevel) -> Vector<'a> {
+        let few = live.filter(|l| k::count(l) as usize * 8 < len);
+        macro_rules! decode {
+            ($get:expr, $start:expr, $all:path) => {
+                if let Some(live) = few {
+                    let mut out = vec![Default::default(); len];
+                    k::for_each_set(live, |i| out[i] = $get.get($start + i));
+                    out.into()
+                } else {
+                    $all($get, *$start..$start + len, simd).into()
+                }
+            };
+        }
+        let data = match &self.data {
+            Data::NarrowI64(n, start) => Data::I64(decode!(n, start, k::integers)),
+            Data::NarrowF64(d, start) => Data::F64(decode!(d, start, k::floats)),
+            settled => settled.clone(),
+        };
+        Vector { data, valid: self.valid.clone() }
+    }
+
     /// Memory held, without what is borrowed from a table.
     fn bytes(&self) -> usize {
         #[allow(clippy::ptr_arg)]
@@ -221,6 +253,8 @@ impl<'a> Vector<'a> {
         match &self.data {
             Data::I64(d) => Value::Int64(d[i]),
             Data::F64(d) => Value::Float64(d[i]),
+            Data::NarrowI64(n, start) => Value::Int64(n.get(start + i)),
+            Data::NarrowF64(d, start) => Value::Float64(d.get(start + i)),
             Data::Bool(b) => Value::Bool(get_bit(b, i)),
             Data::Str(_) | Data::Dict(..) => Value::Utf8(self.data.text(i).to_string()),
             Data::ConstI64(c) => Value::Int64(*c),
@@ -285,7 +319,7 @@ impl<'a> Eval<'_, 'a> {
     fn eval(&self, e: &'a Expr) -> Result<Vector<'a>> {
         let n = self.batch.len;
         Ok(match e {
-            Expr::Column(i) => self.batch.cols[*i].clone(),
+            Expr::Column(i) => self.batch.cols[*i].settle(n, Some(self.sel), self.simd),
             Expr::Literal(ty, v) => {
                 let valid = v.is_null().then(|| vec![0; n.div_ceil(64)].into());
                 let data = match (ty, v) {
@@ -671,6 +705,14 @@ impl<'a> Gathered<'a> {
         match (&mut self.data, &v.data) {
             (Data::Unused, _) => return,
             (Data::I64(o), Data::I64(d)) => o.to_mut().extend(at.map(|i| d[i])),
+            (Data::I64(o), Data::NarrowI64(n, start)) => {
+                let base = n.base();
+                each_width!(n.codes(), d => {
+                    let d = &d[*start..];
+                    o.to_mut().extend(at.map(|i| base.wrapping_add(i64::from(d[i]))))
+                })
+            }
+            (Data::F64(o), Data::NarrowF64(d, start)) => o.to_mut().extend(at.map(|i| d.get(start + i))),
             (Data::I64(o), Data::ConstI64(c)) => o.to_mut().extend(at.map(|_| *c)),
             (Data::I64(o), Data::Bool(b)) => o.to_mut().extend(at.map(|i| i64::from(get_bit(b, i)))),
             (Data::F64(o), Data::F64(d)) => o.to_mut().extend(at.map(|i| d[i])),
@@ -864,7 +906,8 @@ impl<'a> Pipeline<'a> {
     }
 
     /// Read batch `i`, or `None` if zone maps prove that no row can qualify.
-    fn read(&self, i: usize, batch: usize) -> Option<Batch<'a>> {
+    fn read(&self, i: usize, o: VectorOptions) -> Option<Batch<'a>> {
+        let batch = o.batch;
         if self.pruned(i, batch) {
             return None;
         }
@@ -893,7 +936,7 @@ impl<'a> Pipeline<'a> {
             }
             cancel.check()?;
             for i in begin..(begin + MORSEL_BATCHES).min(total) {
-                if let Some(b) = self.read(i, o.batch) {
+                if let Some(b) = self.read(i, o) {
                     self.apply(0, b, o, cancel, sink)?;
                 }
             }
@@ -923,14 +966,22 @@ impl<'a> Pipeline<'a> {
             }
             Op::Project(exprs) => {
                 // Unread outputs are still evaluated: they may raise errors.
-                b.cols = exprs.iter().map(|(_, e)| ev.eval(e)).collect::<Result<_>>()?;
+                let one = |(_, e): &'a (String, Expr)| match e {
+                    // Moved as it is, narrow or not.
+                    Expr::Column(c) => Ok(b.cols[*c].clone()),
+                    e => ev.eval(e),
+                };
+                b.cols = exprs.iter().map(one).collect::<Result<_>>()?;
                 self.apply(at + 1, b, o, cancel, sink)
             }
             // One batch can match any number of rows, so check per batch of output.
-            Op::Probe(t) => t.probe(&b, o, &mut |b| {
-                cancel.check()?;
-                self.apply(at + 1, b, o, cancel, sink)
-            }),
+            Op::Probe(t) => {
+                t.settle_keys(&mut b, o.simd);
+                t.probe(&b, o, &mut |b| {
+                    cancel.check()?;
+                    self.apply(at + 1, b, o, cancel, sink)
+                })
+            }
         }
     }
 }
@@ -947,7 +998,7 @@ fn from_values(ty: DataType, values: impl Iterator<Item = Value>) -> Result<Vect
             let text = |w: &[usize]| Cow::Owned(bytes[w[0]..w[1]].to_string());
             Data::Str(offsets.windows(2).map(text).collect())
         }
-        ColumnData::Dictionary { .. } => unreachable!("new columns are plain"),
+        _ => unreachable!("new columns are plain"),
     };
     Ok(Vector { data, valid })
 }
@@ -1213,7 +1264,7 @@ impl<'a> Exec<'a> {
                 let column = &self.db.table(table)?.columns()[columns[c]];
                 match (&column.stats().min, &column.stats().max) {
                     (Some(Value::Int64(a)), Some(Value::Int64(b))) => Some((*a, *b)),
-                    (None, None) if matches!(column.data(), ColumnData::Int64(_)) => Some(NOTHING),
+                    (None, None) if column.data_type() == DataType::Int64 => Some(NOTHING),
                     _ => None,
                 }
             }

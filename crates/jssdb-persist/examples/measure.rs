@@ -26,6 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut base = make(0, rows)?;
     base.encode_text("t");
+    base.narrow_numbers("t");
     let report = |what: &str, t: Duration| println!("{what:<34}{:>12.3} ms", t.as_secs_f64() * 1e3);
 
     let mut store = Store::open(dir)?;

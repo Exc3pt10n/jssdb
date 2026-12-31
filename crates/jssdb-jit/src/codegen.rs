@@ -291,6 +291,17 @@ impl Gen<'_, '_> {
         self.b.ins().iadd(data, offset)
     }
 
+    /// The integer `base` plus the code of this row. The sum cannot overflow.
+    fn narrow(&mut self, data: Value, log2: u8, base: i64) -> Value {
+        let p = self.element(data, i64::from(log2));
+        let code = match log2 {
+            0 => self.b.ins().uload8(I64, MEM, p, 0),
+            1 => self.b.ins().uload16(I64, MEM, p, 0),
+            _ => self.b.ins().uload32(MEM, p, 0),
+        };
+        if base == 0 { code } else { self.add_imm(code, base) }
+    }
+
     /// Leave the loop with `status` if `bad`, provided the row and value count.
     fn fail_if(&mut self, bad: Value, valid: Option<Value>, status: Value) {
         let counts = self.both(valid, self.live);
@@ -323,6 +334,13 @@ impl Gen<'_, '_> {
                     Repr::Codes => {
                         let p = self.element(data, 2);
                         self.b.ins().uload32(MEM, p, 0)
+                    }
+                    Repr::NarrowInt64 { log2, base } => self.narrow(data, log2, base),
+                    Repr::NarrowFloat64 { log2, base, power } => {
+                        let n = self.narrow(data, log2, base);
+                        let n = self.b.ins().fcvt_from_sint(F64, n);
+                        let power = self.b.ins().f64const(f64::from_bits(power));
+                        self.b.ins().fdiv(n, power)
                     }
                     Repr::Bool => self.bit(data),
                     Repr::Opaque => self.int(0),

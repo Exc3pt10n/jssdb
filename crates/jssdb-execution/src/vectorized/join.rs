@@ -261,6 +261,15 @@ impl<'a> JoinTable<'a> {
     }
 
     /// Join one probe batch, emitting output batches of bounded size.
+    /// `probe` needs the keys in plain form.
+    pub(super) fn settle_keys(&self, b: &mut Batch, simd: SimdLevel) {
+        for k in &self.probe_keys {
+            if b.cols[*k].is_narrow() {
+                b.cols[*k] = b.cols[*k].settle(b.len, Some(&b.sel), simd);
+            }
+        }
+    }
+
     pub(super) fn probe(&self, b: &Batch<'a>, o: VectorOptions, emit: Sink<'_, 'a>) -> Result<()> {
         if self.kind != JoinKind::Inner {
             return self.probe_rows(b, o, emit);
@@ -438,10 +447,14 @@ impl<'a> Exec<'a> {
         {
             // A whole table is used where it is.
             let unused = || Vector { data: Data::Unused, valid: None };
-            let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| read_column(c, 0, *rows));
-            // Except for texts, for which it needs an array of references.
+            let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| {
+                let v = read_column(c, 0, *rows);
+                if v.is_narrow() { v.settle(*rows, None, self.opts.simd) } else { v }
+            });
+            // Except for texts, for which it needs an array of references, and narrow numbers.
             let texts = cols.iter().flatten().filter(|c| matches!(c.data(), ColumnData::Utf8 { .. })).count();
-            let held = self.memory.hold(texts * rows * size_of::<Cow<str>>())?;
+            let narrow = cols.iter().flatten().filter(|c| read_column(c, 0, 0).is_narrow()).count();
+            let held = self.memory.hold(texts * rows * size_of::<Cow<str>>() + narrow * rows * 8)?;
             return Ok((cols.iter().map(read).collect(), held, *rows));
         }
         let parts = self.fold(&all, || self.collector(types))?;

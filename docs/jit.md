@@ -66,7 +66,8 @@ The code generator's only input besides the host's instruction set is the lowere
 operations, column representations, presence of validity bitmaps, accumulators, key. That
 program, compared in full, is also the cache key. A kernel therefore cannot be reused where
 one of its assumptions fails: replacing a table by one with another representation or a
-new validity bitmap leads to another program.
+new validity bitmap leads to another program. The base and width of [narrow numbers](storage-design.md#narrow-numbers) are
+constants in the code, so a column that gets another base needs another kernel.
 
 Literals are parameters, not constants in the code, so queries that differ only in their
 literals share a kernel. The price is that the compiler cannot simplify, say, division

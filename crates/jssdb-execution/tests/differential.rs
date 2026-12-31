@@ -194,7 +194,7 @@ fn encoded(db: &Database) -> Database {
     for name in ["t", "u"] {
         let Some(t) = db.table(name) else { continue };
         let cols = t.columns().iter();
-        let cols = cols.map(|c| c.dictionary_encode(usize::MAX).unwrap_or_else(|| c.clone()));
+        let cols = cols.map(|c| c.dictionary_encode(usize::MAX).or_else(|| c.narrow()).unwrap_or_else(|| c.clone()));
         out.insert(name, Table::new(t.schema().clone(), cols.collect()).unwrap());
     }
     out
@@ -330,7 +330,7 @@ fn packed_keys_match_reference() {
     let mut coded = Database::default();
     for name in ["t", "u", "e"] {
         let t = db.table(name).unwrap();
-        let cols = t.columns().iter().map(|c| c.dictionary_encode(usize::MAX).unwrap_or_else(|| c.clone()));
+        let cols = t.columns().iter().map(|c| c.dictionary_encode(usize::MAX).or_else(|| c.narrow()).unwrap_or_else(|| c.clone()));
         coded.insert(name, Table::new(t.schema().clone(), cols.collect()).unwrap());
     }
     let (mut ok, mut failed) = (0, 0);
