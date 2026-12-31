@@ -223,6 +223,11 @@ impl Writer {
                         self.0.push(9);
                         self.text(l.pattern());
                     }
+                    TextFn::Pad { left, to, with } => {
+                        self.0.extend([29, (*left).into()]);
+                        self.uint(*to);
+                        self.text(with);
+                    }
                     TextFn::Substring { skip, take } => {
                         self.0.push(14);
                         self.uint(*skip);
@@ -421,6 +426,7 @@ impl Reader<'_> {
                 }
                 Some(TextFn::replace(&self.text()?, &self.text()?)?)
             }
+            29 => Some(TextFn::pad(self.flag()?, self.uint()?, &self.text()?)?),
             14 => Some(TextFn::Substring { skip: self.uint()?, take: self.uint()? }),
             _ => None,
         };

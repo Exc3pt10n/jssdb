@@ -2,7 +2,7 @@ use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Recursive, Select
 use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, JoinKind, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, build};
 use crate::params::Inferred;
-use crate::types::{Type, Unit};
+use crate::types::{Step, Type, Unit};
 use jssdb_types::{Reading, Value, decimal, time};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -1748,6 +1748,56 @@ impl Compiler<'_> {
                 let ty = if matches!(part, DatePart::Year | DatePart::Month | DatePart::Day) { Type::Int64 } else { Type::Date };
                 new(ty, build::date_part(*part, days.expr.clone()), &[&days])
             }
+            Kind::Epoch(x) => {
+                let micros = match &x.kind {
+                    Kind::Arith(ArithOp::Sub, a, b) => {
+                        let (a, b) = (self.bind(a, ctx)?, self.bind(b, ctx)?);
+                        if [&a, &b].iter().any(|x| !matches!(x.ty, None | Some(Type::Date | Type::Timestamp))) {
+                            return semantic(pos, format!("EPOCH needs a point in time or the difference of two; {}", crate::parser::BETWEEN_TIMES));
+                        }
+                        arith(pos, ArithOp::Sub, micros(pos, a)?, micros(pos, b)?)?
+                    }
+                    _ => micros(pos, self.bind(x, ctx)?)?,
+                };
+                arith(pos, ArithOp::Div, to_f64(micros), literal(Value::Float64(time::MICROS_PER_SECOND as f64)))?
+            }
+            Kind::DateDiff(step, ends) => {
+                let mut at = |x: &Ast| {
+                    let x = self.bind(x, ctx)?;
+                    let of = |part, days: &Bound| new(Type::Int64, build::date_part(part, days.expr.clone()), &[days]);
+                    let int = |v| literal(Value::Int64(v));
+                    let is_date = x.ty == Some(Type::Date);
+                    let x = if is_date { x } else { micros(pos, x)? };
+                    let mut whole = |x: Bound, unit| {
+                        self.copies(pos, &x, 3)?;
+                        whole_units(pos, x, unit)
+                    };
+                    if let Step::Time(unit) = step {
+                        return match (unit, is_date) {
+                            (Unit::Day, true) => Ok(Bound { ty: Some(Type::Int64), ..x }),
+                            (_, true) => arith(pos, ArithOp::Mul, Bound { ty: Some(Type::Int64), ..x }, int(time::MICROS_PER_DAY / unit.micros())),
+                            _ => whole(x, *unit),
+                        };
+                    }
+                    let days = if is_date { x } else { whole(x, Unit::Day)? };
+                    // Seven days each, whatever day of the week it is, as in DuckDB.
+                    if *step == Step::Week {
+                        return Ok(Bound { ty: Some(Type::Int64), ..days });
+                    }
+                    self.copies(pos, &days, 2)?;
+                    let year = of(DatePart::Year, &days);
+                    let months = |year| arith(pos, ArithOp::Add, arith(pos, ArithOp::Mul, year, int(12))?, of(DatePart::Month, &days));
+                    match step {
+                        Step::Year => Ok(year),
+                        Step::Month => months(year),
+                        // January of the year 0 is the month 1.
+                        _ => arith(pos, ArithOp::Div, arith(pos, ArithOp::Add, months(year)?, int(2))?, int(3)),
+                    }
+                };
+                let (from, to) = (at(&ends[0])?, at(&ends[1])?);
+                let between = arith(pos, ArithOp::Sub, to, from)?;
+                if *step == Step::Week { arith(pos, ArithOp::Div, between, literal(Value::Int64(7)))? } else { between }
+            }
             Kind::Extract(unit, x) | Kind::Trunc(unit, x) => {
                 let x = self.bind(x, ctx)?;
                 let x = match x.ty {
@@ -2067,6 +2117,17 @@ fn to_timestamp(at: usize, b: Bound) -> Res<Bound> {
     Ok(Bound { ty: Some(Type::Timestamp), ..micros })
 }
 
+/// The microseconds of a date or timestamp since 1970.
+fn micros(at: usize, x: Bound) -> Res<Bound> {
+    let x = match x.ty {
+        Some(Type::Date) => to_timestamp(at, x)?,
+        Some(Type::Timestamp) => x,
+        None => x.adopt(Type::Timestamp),
+        Some(t) => return semantic(at, format!("expected a date or timestamp, found {t}")),
+    };
+    Ok(Bound { ty: Some(Type::Int64), ..x })
+}
+
 /// How many whole units a timestamp is after 1970, rounded down also before it.
 fn whole_units(at: usize, b: Bound, unit: Unit) -> Res<Bound> {
     let int = |v| literal(Value::Int64(v));
@@ -2293,6 +2354,9 @@ fn arith(at: usize, op: ArithOp, a: Bound, b: Bound) -> Res<Bound> {
             return Ok(Bound { ty: Some(Date), ..arith(at, op, int(a), int(b))? });
         }
         (Some(Date), ArithOp::Sub, Some(Date)) => return arith(at, op, int(a), int(b)),
+        (Some(Date | Type::Timestamp), ArithOp::Sub, Some(Date | Type::Timestamp)) => {
+            return unsupported(at, format!("the difference of two timestamps alone; {}", crate::parser::BETWEEN_TIMES));
+        }
         (_, ArithOp::Mul | ArithOp::Div, _) if (is_decimal(&a) || is_decimal(&b)) && is_number(&a) && is_number(&b) => {
             return scale_decimals(at, op, a, b);
         }
