@@ -66,22 +66,34 @@ struct Through {
     table: String,
     of: String,
     text: String,
-    is_text: bool,
+    /// If keys are numbers, the `Merkmal` that keeps the name itself. All unknown names have the same
+    /// number, and without it they would take each other's place in a `Bestand`.
+    beside: Option<String>,
 }
+
+/// What an unknown name begins with, so that it is never the key of something else.
+const UNKNOWN: &str = "? ";
 
 impl Through {
     /// The `Merkmal` that this one names.
     fn find(p: &Project, text: &str) -> Option<Through> {
         p.traits.iter().find_map(|(of, t)| {
             let ((table, _), _) = t.master.as_ref().zip(t.text.as_ref().filter(|n| n.0 == text && n.0 != *of))?;
-            Some(Through { table: table.clone(), of: of.clone(), text: text.into(), is_text: t.ty == Type::TEXT })
+            Some(Through { table: table.clone(), of: of.clone(), text: text.into(), beside: (t.ty != Type::TEXT).then(|| format!("{of}_laut_datei")) })
         })
     }
 
-    /// The key for a name, or something that a run points at because the `Stammdaten` do not have it.
+    /// The key for a name, or something that the rule points at because the `Stammdaten` do not have it.
     fn value(&self, column: &str) -> String {
-        let other = if self.is_text { ident(column) } else { "-1".into() };
+        let other = if self.beside.is_none() { format!("'{UNKNOWN}' || {}", ident(column)) } else { "-1".into() };
         format!("COALESCE({}, {other})", ident(&format!("{}_zum_namen", self.of)))
+    }
+
+    /// A rule of the table, so that runs name what they could not translate.
+    fn rule(&self) -> String {
+        let of = ident(&self.of);
+        let known = if self.beside.is_none() { format!("{of} NOT LIKE '{UNKNOWN}%'") } else { format!("{of} <> -1") };
+        format!("  {}_bekannt: {{bedingung: {}, bei_verstoss: warnen}}\n", self.of, quote(&known))
     }
 
     /// Names that several things have lead to none of them, or rows would count more than once.
@@ -92,8 +104,12 @@ impl Through {
     }
 
     fn unknown(&self) -> String {
-        let what = if self.is_text { "bleiben als Wert stehen".into() } else { format!("bekommen '{}' -1", self.of) };
-        format!("Namen, die dort fehlen oder mehrfach vorkommen, {what}. Ihre Zeilen zählen mit, und jeder Lauf nennt sie, bis '{}' sie kennt", self.table)
+        let what = match &self.beside {
+            None => format!("bekommen ein '{}' davor", UNKNOWN.trim()),
+            Some(beside) => format!("bekommen '{}' -1, und '{beside}' behält den Namen", self.of),
+        };
+        format!("Namen, die dort fehlen oder mehrfach vorkommen, {what}. Ihre Zeilen zählen mit, und ein Lauf warnt vor ihnen. Ändern sich Namen in '{}', ordnet \
+                 der nächste Lauf auch alte Zeilen danach zu", self.table)
     }
 }
 
@@ -903,13 +919,6 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     if !matches!(part, Some(sap::Part::Objects | sap::Part::Relations)) && typed.is_none() {
         share(p, name, &found, &mut columns, &mut s.questions, found.stream.is_none());
     }
-    // Otherwise a run says nothing about a few names that lead nowhere.
-    for t in columns.iter().filter_map(|c| c.through.as_ref()).filter(|t| p.traits[&t.of].allowed.is_none()) {
-        let file = format!("merkmale/{}.yaml", t.of);
-        let old = std::fs::read_to_string(p.root.join(&file)).map_err(|e| format!("{file}: {e}"))?;
-        s.changes.push(Addition { file, new: format!("{}\n{STRICT}", old.trim_end()), old });
-    }
-
     if let Some(c) = columns.iter().find(|c| columns.iter().filter(|o| o.heading == c.heading).count() > 1) {
         return Err(format!("die Überschrift \"{}\" kommt mehrfach vor oder ist leer", c.heading));
     }
@@ -992,7 +1001,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         }
     }
     let kind = if (found.stream.is_none() || !found.key.is_empty()) && !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
-    let names = |c: &[&Column]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let names = |c: &[&Column]| c.iter().flat_map(|c| std::iter::once(c.name.clone()).chain(c.through.as_ref().and_then(|t| t.beside.clone()))).collect::<Vec<_>>();
 
     // Reports by month are what most people want first.
     let date = traits.iter().find(|t| matches!(t.ty.meaning, Meaning::Date | Meaning::Timestamp));
@@ -1164,6 +1173,14 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         let unit = unit.map_or(String::new(), |u| format!(", einheit: {}", quote(u)));
         let _ = writeln!(table, "  {}: {{typ: {}{update}{total}{unit}, bezeichnung: {}}}", m.name, quote(&m.ty.name()), quote(&shown(label)));
     }
+    let through: Vec<(&Column, &Through)> = columns.iter().filter_map(|c| Some((c, c.through.as_ref()?))).collect();
+    if !through.is_empty() {
+        table.push_str("regeln:\n");
+        through.iter().for_each(|(_, t)| table.push_str(&t.rule()));
+    }
+    for (c, beside) in through.iter().filter_map(|(c, t)| Some((c, t.beside.as_ref()?))).filter(|(_, b)| !p.traits.contains_key(*b)) {
+        s.files.push((format!("merkmale/{beside}.yaml"), format!("merkmal: {beside}\ntyp: text\nbezeichnung: {}\n", quote(&c.label))));
+    }
     let _ = writeln!(table, "aus: {sql_file}");
     s.files.push((format!("tabellen/{name}.yaml"), table));
 
@@ -1179,6 +1196,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         }
         if let Some(t) = &c.through {
             select.push(format!("  {} AS {}", t.value(&c.raw), ident(&c.name)));
+            select.extend(t.beside.as_ref().map(|b| format!("  {} AS {}", ident(&c.raw), ident(b))));
             continue;
         }
         let alias = if c.raw == c.name { String::new() } else { format!(" AS {}", ident(&c.name)) };
@@ -1196,7 +1214,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     let more = (part == Some(sap::Part::Relations) && gilt.is_some()).then(|| sap::relations(p, name, &mut rows));
     let only = more.as_ref().filter(|m| !m.only.is_empty()).map(|m| m.only.join(" AND "));
     let only = only.or(changes.and_then(|c| c.only)).map_or(String::new(), |o| format!("WHERE {o}\n"));
-    let joins: String = columns.iter().filter_map(|c| Some(c.through.as_ref()?.join(&c.raw) + "\n")).collect();
+    let joins: String = through.iter().map(|(c, t)| t.join(&c.raw) + "\n").collect();
     s.files.push((sql_file, format!("SELECT\n{}\nFROM {}\n{joins}{only}", select.join(",\n"), ident(&raw_table))));
     if let Some(m) = more {
         let new = m.files.into_iter().filter(|f| !s.files.iter().any(|o| o.0 == f.0)).collect::<Vec<_>>();
@@ -1390,22 +1408,15 @@ fn describe_more(p: &Project, of: &str, name: &str, lines: &str, new: &[&str], o
          in der neuen Datei vorkommt und nicht in '{master}', fehlt dort weiterhin. Stimmt das?", missing.join(", ")))
 }
 
-const STRICT: &str = "erlaubt: stammdaten\n";
-
-/// Whether a change only lets runs name values that the `Stammdaten` lack.
-fn is_strict(c: &Addition) -> bool {
-    c.new.strip_prefix(c.old.trim_end()).is_some_and(|more| more.trim_start() == STRICT)
-}
-
 /// With the same proposal without changes of files that are there, in case the project does not work with them.
 fn with_alternative(mut s: Suggestion, question: &str) -> Suggestion {
     let mut plain = s.clone();
-    let files: Vec<&str> = plain.changes.iter().filter(|c| !is_strict(c)).map(|c| c.file.as_str()).collect();
+    let files: Vec<&str> = plain.changes.iter().map(|c| c.file.as_str()).collect();
     for q in plain.questions.iter_mut().filter(|q| *q == question) {
         *q = format!("Die Datei beschreibt ein Merkmal, das es schon gibt. Ihre Spalten wollte ich in {} ergänzen, aber damit hätte das Modell Fehler. Dort ist \
                       deshalb nichts geändert. Sollen Berichte sie nutzen, dann ergänze sie dort von Hand", files.join(", "));
     }
-    plain.changes.retain(is_strict);
+    plain.changes.clear();
     s.otherwise = Some(Box::new(plain));
     s
 }
@@ -1536,7 +1547,7 @@ fn share(p: &Project, table: &str, found: &Found, columns: &mut [Column], questi
                 c.name.clone_from(&t.of);
                 c.through = Some(t);
             } else {
-                questions.push(format!("{what}. Soll die Spalte dazu dienen, dann nimm in der Umrechnung statt des Namens {} AS {} und ergänze nach FROM: {}. {}",
+                questions.push(format!("{what}. Soll die Spalte dazu dienen, dann nimm in der Umrechnung zusätzlich zum Namen {} AS {} und ergänze nach FROM: {}. {}",
                     t.value(&c.raw), ident(&t.of), t.join(&c.raw).replace("\n ", "").replace('\n', " "), t.unknown()));
             }
             continue;
