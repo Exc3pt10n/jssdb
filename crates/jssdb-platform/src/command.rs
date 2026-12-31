@@ -1,7 +1,7 @@
 //! `jssdb app`: what a person or an assistant does with a project.
 
 use crate::backup::{DATABASE, back_up, copy};
-use crate::build::{Change, ERRORS, Load, MAX_LOG, compute};
+use crate::build::{Change, Load, MAX_LOG, compute};
 use crate::check::{check, hints};
 use crate::model::{Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
@@ -13,7 +13,7 @@ use crate::users::{User, Users, guarded, hash, new_password, refuse_foreign, use
 use crate::runs::{Run, now, past, show_time, user};
 use crate::ship;
 use crate::source::fits;
-use crate::steps::{Progress, fresh, show_millis, steps};
+use crate::steps::{Progress, fresh, set_aside, show_millis, steps};
 use crate::protocol::{self, model_files};
 use crate::odbc::{advice, parts};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
@@ -85,10 +85,12 @@ const IGNORED: &str = "/daten/\n/datenbank/\n";
 
 /// Tells an assistant how to work on a project. It matches this version of the program.
 /// Two parts, because AICA loads at most 16,000 characters of one at once.
-const SKILLS: [(&str, &str); 3] = [
+const SKILLS: [(&str, &str); 5] = [
     (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md")),
     // What only some projects need.
+    (".agents/skills/jssdb-modell/quellen.md", include_str!("quellen.md")),
     (".agents/skills/jssdb-modell/stichtage.md", include_str!("stichtage.md")),
+    (".agents/skills/jssdb-modell/strukturen.md", include_str!("strukturen.md")),
     (".agents/skills/jssdb-planung/SKILL.md", include_str!("skill_planning.md")),
 ];
 
@@ -497,14 +499,12 @@ fn show_runs(p: &Project, db: &Database, only: Option<&str>, out: &mut dyn Write
         say(out, &line)?;
     }
     let Some(name) = only else { return Ok(()) };
-    let Some(errors) = db.table(ERRORS) else { return Ok(()) };
-    let rows: Vec<Vec<jssdb_types::Value>> = (0..errors.rows()).map(|r| errors.columns().iter().map(|c| c.get(r)).collect()).collect();
-    let rows: Vec<_> = rows.into_iter().filter(|r| matches!(&r[0], jssdb_types::Value::Utf8(n) if n == name)).collect();
-    if !rows.is_empty() {
-        say(out, &format!("Aussortiert, {} von {}:", rows.len().min(SHOWN), rows.len()))?;
+    let (rows, all) = set_aside(name, SHOWN, db);
+    if all > 0 {
+        say(out, &format!("Aussortiert, {} von {all}:", rows.len()))?;
     }
-    for r in rows.iter().take(SHOWN) {
-        say(out, &format!("  Lieferung {}, Zeile {}, {}: '{}': {}", r[1], r[2], r[3], r[4], r[5]))?;
+    for [delivery, line, column, value, why] in rows {
+        say(out, &format!("  Lieferung {delivery}, Zeile {line}, {column}: '{value}': {why}"))?;
     }
     Ok(())
 }
