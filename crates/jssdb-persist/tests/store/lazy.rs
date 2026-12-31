@@ -200,6 +200,33 @@ fn damage_is_found_when_the_column_is_read() {
     assert_eq!(s.log_bytes(), 0);
 }
 
+/// Whatever is wrong with the file, a query yields the right result or an error.
+#[test]
+fn no_damaged_byte_changes_a_result() {
+    let disk = lazy(4);
+    let mut s = disk.open().unwrap();
+    s.create_table("t", numbers(0, 40)).unwrap();
+    s.append("t", &numbers(40, 2)).unwrap();
+    s.replace_rows("t", &[3..5], &numbers(0, 0)).unwrap();
+    let want = [0, 1, 2].map(|c| sum(s.database(), "t", c).unwrap());
+    drop(s);
+    let file = disk.files().into_iter().find(|f| f.starts_with("table-")).unwrap();
+    let good = disk.content(&file);
+    let mut errors = 0;
+    for i in 0..good.len() {
+        for change in [1, 0x80, 0xff] {
+            let mut bad = good.clone();
+            bad[i] ^= change;
+            disk.put(&file, Some(bad));
+            let s = disk.open().unwrap();
+            let found = [0, 1, 2].map(|c| sum(s.database(), "t", c));
+            assert!(found.iter().zip(&want).all(|(f, w)| f.as_ref().is_err() || f.as_ref() == Ok(w)), "byte {i}: {found:?}");
+            errors += usize::from(found.iter().any(Result::is_err));
+        }
+    }
+    assert_eq!(errors, 3 * good.len(), "damage was not noticed");
+}
+
 #[test]
 fn a_damaged_table_can_be_replaced_or_dropped() {
     for drops in [false, true] {

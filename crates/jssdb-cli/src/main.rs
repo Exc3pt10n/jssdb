@@ -668,6 +668,8 @@ fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
     let mut server = match store {
         None => jssdb_server::serve_with(listener, Arc::new(db), options, run)?,
         Some(store) => {
+            // This copy would keep all columns that are ever loaded.
+            drop(db);
             eprintln!("every program and user on this computer can change the tables");
             if let Some(dir) = &o.files {
                 eprintln!("and load, so also read, the files in {}", dir.display());
