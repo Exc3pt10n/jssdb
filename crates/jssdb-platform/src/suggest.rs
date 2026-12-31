@@ -837,6 +837,22 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     Ok(s)
 }
 
+/// The type of the values below a heading.
+pub fn guess(values: &[&str], format: &Format) -> Type {
+    if values.is_empty() {
+        return Type::TEXT;
+    }
+    if all(values, Type::BOOL, format) {
+        return Type::BOOL;
+    }
+    date_type(values, format).or_else(|| number_type(values, format)).unwrap_or(Type::TEXT)
+}
+
+/// Whether a column rather is a `Kennzahl` than a `Merkmal`.
+pub fn is_figure(name: &str, ty: Type) -> bool {
+    ty.is_number() && !names_something(name)
+}
+
 /// The month of a date as a number such as 202702.
 fn month_number(date: &str) -> String {
     let d = ident(date);
