@@ -74,6 +74,14 @@ jobs:
           "$bin/postgres" --version
           echo "JSSDB_POSTGRES=$bin" >> "$GITHUB_ENV"
 
+      # Its ODBC driver stands for all other databases.
+      - name: Install an ODBC driver
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q unixodbc odbc-postgresql
+          echo "JSSDB_ODBC_POSTGRES=PostgreSQL Unicode" >> "$GITHUB_ENV"
+
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast -- $(printf -- '--skip %s ' $TIMING_TESTS)
 

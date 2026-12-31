@@ -397,3 +397,67 @@ fn numbers_in_a_text_column_do_not_hide_new_rows() {
     p.load();
     assert_eq!(p.query("SELECT betrag FROM saldo"), ["14.00"]);
 }
+
+/// PostgreSQL once more, but through its ODBC driver, whose name is in `JSSDB_ODBC_POSTGRES`.
+/// It stands for all databases that have only such a driver.
+#[test]
+fn odbc_drivers_are_sources_too() {
+    let Ok(driver) = std::env::var("JSSDB_ODBC_POSTGRES") else {
+        eprintln!("SKIPPED: JSSDB_ODBC_POSTGRES does not name an ODBC driver for PostgreSQL");
+        return;
+    };
+    let Some(s) = Server::start("odbc") else { return };
+    s.sql(SHOP);
+    s.sql("CREATE TABLE buchung (nr bigint, konto text, betrag numeric(15,2), zeit timestamp, kurs float8, r real);
+        INSERT INTO buchung SELECT n, 'Größe 😀 ' || n, n / 4.0, timestamp '2027-01-01 10:00:00.123456' + n * interval '1 minute', n / 8.0, 0.1 FROM generate_series(1, 2500) n;
+        INSERT INTO buchung VALUES (2501, repeat('ä', 50000), NULL, '2027-03-01', NULL, NULL); GRANT ALL ON buchung TO leser");
+    let p = Project::new("odbc");
+    let address = format!("odbc:Driver={{{driver}}};Server=127.0.0.1;Port={};Database=postgres;UID=leser", s.port);
+    p.fails(&["quelle", "PROJEKT", "erp", &format!("{address};PWD=x")], "Passwort gehört nicht in die Adresse");
+    p.fails(&["quelle", "PROJEKT", "erp", "odbc:Driver={gibt es nicht}"], &driver);
+    p.fails(&["quelle", "PROJEKT", "erp", &address, "--unverschluesselt"], "gelten nicht für ODBC");
+    assert!(p.ok(&["quelle", "PROJEKT", "erp", &address]).contains("entscheidet hier der ODBC-Treiber"));
+    let tables = p.ok(&["quelle", "PROJEKT", "erp"]);
+    assert!(tables.contains("laden.Auftrag\n") && !tables.contains("pg_catalog"), "{tables}");
+
+    p.ok(&["vorschlag", "PROJEKT", "laden.Auftrag", "--quelle", "erp"]);
+    let raw = p.read("tabellen/auftrag_roh.yaml");
+    assert!(raw.contains("betrag: {typ: \"dezimal(15,2)\", spalte: \"Betrag €\"}") && raw.contains("tag: {typ: \"datum\""), "{raw}");
+    assert!(p.read("tabellen/auftrag.yaml").contains("schluessel: [id]"));
+    p.load();
+    assert_eq!(p.query("SELECT id, kunde, tag, betrag FROM auftrag ORDER BY id"),
+        ["1|0010|2027-01-05|10.50", "2|0020|2027-01-06|1234.00", "3|0010|2027-02-01|NULL"]);
+    assert!(p.load().contains("auftrag_roh: 3 Zeilen (vorher 3), die Quelle ist unverändert"));
+
+    // As SAP systems name them.
+    s.sql("CREATE TABLE \"/BIC/AZSALES2\" (\"/BIC/ZKUNDE\" varchar(10) PRIMARY KEY, \"AMOUNT\" numeric(17,2)); GRANT SELECT ON \"/BIC/AZSALES2\" TO leser;
+        INSERT INTO \"/BIC/AZSALES2\" VALUES ('0000000010', 5.5)");
+    p.ok(&["vorschlag", "PROJEKT", "/BIC/AZSALES2", "--quelle", "erp"]);
+    p.load();
+    assert_eq!(p.query("SELECT bic_zkunde, amount FROM azsales2"), ["0000000010|5.50"]);
+
+    // Fetched in blocks without the long texts, and one by one with them.
+    let fields = "  nr: ganzzahl\n  betrag: dezimal(15,2)\n  zeit: zeitpunkt\n  kurs: gleitkomma\n  r: gleitkomma\n";
+    p.write("tabellen/b_roh.yaml", &format!("tabelle: b_roh\nart: rohdaten\nquelle: erp\nabfrage: abfragen/b.sql\nneu_ab: zeit\nfelder:\n{fields}"));
+    p.write("tabellen/t_roh.yaml", "tabelle: t_roh\nart: rohdaten\nquelle: erp\nabfrage: abfragen/b.sql\nfelder:\n  nr: ganzzahl\n  konto: text\n");
+    let good = "SELECT * FROM buchung -- );\n".replace(';', "");
+    p.write("abfragen/b.sql", &good);
+    p.load();
+    assert_eq!(p.query("SELECT COUNT(*), SUM(betrag), SUM(kurs), MIN(r), MIN(zeit) FROM b_roh"), ["2501|781562.50|390781.25|0.1|2027-01-01 10:01:00.123456"]);
+    assert_eq!(p.query("SELECT konto FROM t_roh WHERE nr = 7"), ["Größe 😀 7"]);
+    assert_eq!(p.query("SELECT konto FROM t_roh WHERE nr = 2501"), ["ä".repeat(50000)]);
+    // Only thousandths are asked for, but nothing comes twice.
+    s.sql("DELETE FROM buchung WHERE nr = 2501; INSERT INTO buchung (nr, zeit) VALUES (2600, '2027-03-01 00:00:00.000900')");
+    assert!(p.load().contains("b_roh: 2502 Zeilen (vorher 2501)"));
+    s.sql("INSERT INTO buchung (nr, zeit) VALUES (2601, '2027-03-01 00:00:00.000100'), (2602, '2027-03-01 00:00:00.000900')");
+    assert!(p.load().contains("b_roh: 2503 Zeilen (vorher 2502)"));
+    assert!(p.load().contains("nichts Neues in der Quelle"));
+
+    // Whoever writes a model can only read.
+    for bad in ["SELECT 1 AS nr; DELETE FROM buchung", "SELECT 1 AS nr) q; DELETE FROM buchung; SELECT * FROM (SELECT 1 AS nr", "DELETE FROM buchung",
+        "SELECT 1 AS nr) q WHERE 1 = 0 UNION SELECT * FROM (SELECT 1 AS nr"] {
+        p.write("abfragen/b.sql", bad);
+        p.fails(&["ausfuehren", "PROJEKT"], "abfragen/b.sql");
+    }
+    assert_eq!(s.client().query_one("SELECT COUNT(*) FROM buchung", &[]).unwrap().get::<_, i64>(0), 2503);
+}
