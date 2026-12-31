@@ -181,10 +181,10 @@ fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>) -> Result
     let (rows, count) = (r.rows.len(), fields.len());
     // The figures of each group. Computed ones do not add up, so they are computed for the group.
     let once = lines.iter().map(|(k, cells)| Ok((k.clone(), sum(cells.chunks(count))?))).collect::<Result<_, String>>()?;
-    let mut groups = Arranged { rows, subtotals: true, tree: None, lines: Vec::new(), places: Vec::new() };
+    let mut groups = Arranged { rows, subtotals: true, tree: None, lines: Vec::new(), places: Vec::new(), starts: Vec::new() };
     groups.add(once, 0, (0, false))?;
     let mut fields = fields.to_vec();
-    let mut layout = formula::Layout { across: false, rows, lines: &mut groups.lines, fields: &mut fields };
+    let mut layout = formula::Layout { across: false, rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields };
     r.computed.iter().try_for_each(|c| layout.add(c))?;
     let at = fields.iter().position(|f| f.name == sort.by).ok_or_else(|| format!("'{}' fehlt", sort.by))?;
     // One map for each length, because keys compare only what both have.
@@ -307,16 +307,13 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         }
     }
     let hierarchy = r.rows.iter().position(|(t, _)| p.hierarchies.contains_key(t));
-    let mut places = Vec::new();
-    if hierarchy.is_some() || r.subtotals {
-        let tree = match hierarchy {
-            Some(at) => Some((at, Tree::read(p, &r.rows[at].0, day, db)?, &fields[at], &texts[at])),
-            None => None,
-        };
-        let mut out = Arranged { rows, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new() };
-        out.add(lines, 0, (0, false))?;
-        (lines, places) = (out.lines, out.places);
-    }
+    let tree = match hierarchy {
+        Some(at) => Some((at, Tree::read(p, &r.rows[at].0, day, db)?, &fields[at], &texts[at])),
+        None => None,
+    };
+    let mut out = Arranged { rows, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new(), starts: Vec::new() };
+    out.add(lines, 0, (0, false))?;
+    let Arranged { mut lines, mut places, starts, .. } = out;
     if let Some(rest) = rest_of && rows > 1 {
         // One line is enough for what is left out.
         if r.subtotals {
@@ -332,7 +329,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         places.clear();
     }
     let mut measures = fields[all..].to_vec();
-    let mut layout = formula::Layout { across: r.column.is_some(), rows, lines: &mut lines, fields: &mut measures };
+    let mut layout = formula::Layout { across: r.column.is_some(), rows, starts: &starts, lines: &mut lines, fields: &mut measures };
     r.computed.iter().try_for_each(|c| layout.add(c))?;
     hidden.iter().for_each(|m| layout.remove(m));
     Ok(Pivot {
@@ -405,6 +402,9 @@ struct Arranged<'a> {
     tree: Option<(usize, Tree, &'a Field, &'a HashMap<String, String>)>,
     lines: Vec<Line>,
     places: Vec<(usize, bool)>,
+    /// Where lines begin that differ only in the last `Merkmal`. Their keys do not tell, because a
+    /// node and a value can have the same name.
+    starts: Vec<usize>,
 }
 
 impl Arranged<'_> {
@@ -414,6 +414,9 @@ impl Arranged<'_> {
             self.places.extend(lines.iter().map(|_| place));
             self.lines.extend(lines);
             return Ok(());
+        }
+        if depth + 1 == self.rows {
+            self.starts.push(self.lines.len());
         }
         let total = if self.subtotals { Some((lines[0].0[..depth].to_vec(), sum(lines.iter().map(|l| &l.1[..]))?)) } else { None };
         let mut groups: Vec<Vec<Line>> = Vec::new();
