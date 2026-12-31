@@ -5,7 +5,7 @@ use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with}
 use jssdb_jqir::{ValidatedPlan, validate};
 use jssdb_sql::{SqlError, Statement};
 use jssdb_storage::{Database, Table};
-use jssdb_types::{Cancel, Value};
+use jssdb_types::{Cancel, Field, Value};
 
 /// A name in SQL. Names of models contain nothing that needs escaping.
 pub fn ident(name: &str) -> String {
@@ -45,6 +45,15 @@ pub fn describe(sql: &str, db: &Database) -> Result<Described, SqlError> {
         columns.truncate(columns.len() - q.hidden);
     }
     Ok(Described { columns, tables })
+}
+
+/// The columns that a query yields, or the line of a mistake and what it is.
+pub fn output(sql: &str, db: &Database) -> Result<Vec<Field>, (usize, String)> {
+    let q = jssdb_sql::compile(sql, db).map_err(|e| (e.line, e.to_string()))?;
+    let plan = validate(q.plan.clone(), db).map_err(|e| (1, e.to_string()))?;
+    let mut fields = plan.output_schema().fields.clone();
+    fields.truncate(fields.len() - q.hidden);
+    Ok(fields)
 }
 
 /// `INSERT INTO table (columns) sql`, with positions of errors counted in `sql`.

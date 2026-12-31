@@ -1,7 +1,8 @@
 //! Whole projects, from a file nobody described to reports.
 
 use jssdb_persist::Store;
-use jssdb_platform::{Assistant, Place, Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask};
+use jssdb_platform::Assistant;
+use jssdb_platform::{Call, Place, Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask, run_function};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -244,7 +245,7 @@ fn write_examples(text: &str, f: &Folder) -> usize {
 #[test]
 fn the_documented_example_works() {
     let f = Folder::new("docs");
-    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 7);
+    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 9);
     f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -269,7 +270,7 @@ fn assistants_get_a_guide_whose_examples_work() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), guide);
 
     let f = Folder::new("guide_examples");
-    assert_eq!(write_examples(&guide, &f), 15);
+    assert_eq!(write_examples(&guide, &f), 17);
     f.write("p/daten/produkte.csv", "produkt,produktname,produktgruppe\nA,Apfel,Obst\nB,Brot,Backwaren\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -772,7 +773,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let ours = format!("{host}Origin: http://{addr}\r\nX-JSSDB: 1\r\n");
     let mask = "/api/planung?name=absatz_planung&version=plan";
     assert!(ask("GET", "/", &host, "").contains("<html lang=\"de\">"));
-    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","versionen":["plan"],"szenarien":{},"uebernehmen":true}"#));
+    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","versionen":["plan"],"szenarien":{},"uebernehmen":true,"funktionen":[]}"#));
     let report = ask("GET", "/api/bericht?name=absatz_bericht", &host, "");
     assert!(report.contains(r#""110""#), "{report}");
     assert!(ask("POST", "/api/uebernehmen", &ours, "name=absatz_planung&version=plan").contains("200 OK"));
@@ -1223,6 +1224,8 @@ fn a_door_once_closed_stays_closed() {
 #[test]
 fn users_sign_in_and_get_what_their_roles_allow() {
     let f = with_roles();
+    f.write("p/funktionen/anheben.yaml", RAISE);
+    f.write("p/funktionen/anheben.sql", "SELECT produkt, monat, menge + :prozent AS menge FROM ist");
     f.ok(&["ausfuehren", "@p"]);
     assert!(f.ok(&["nutzer", "@p"]).contains("keine Nutzer"));
     assert!(f.app(&["nutzer", "@p", "anna"]).unwrap_err().contains("fehlt --rollen"));
@@ -1259,7 +1262,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     // Without a session there is nothing but the page itself.
     assert_eq!(ask("GET", "/", "", "").0, "200");
     let all = [("GET", "/api/app"), ("GET", "/api/bericht?name=summe"), ("GET", "/api/planung?name=plan&version=plan"), ("POST", "/api/planung"),
-        ("POST", "/api/uebernehmen"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/anderes")];
+        ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/anderes")];
     let nobody = format!("jssdb_{}=", addr.port());
     for (method, path) in all {
         for cookie in ["", &nobody, &format!("{nobody}{}", "0".repeat(64))] {
@@ -1284,6 +1287,11 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     assert!(mine.contains("\"A\"") && !mine.contains("\"B\"") && !mine.contains("\"C\""), "{mine}");
     let entry = |product: &str| format!("name=plan&version=plan&merkmal={product}&merkmal=1&gesehen=&neu=3");
     assert_eq!((ask("POST", "/api/planung", &a, &entry("A")).0, ask("POST", "/api/planung", &a, &entry("B")).0), ("200".into(), "400".into()));
+
+    let function = |name: &str| ask("POST", "/api/funktion", &a, &format!("name={name}&version=plan&funktion=anheben&eingabe=2,5"));
+    let done = function("plan").1;
+    assert!(done.contains("geänderte Werte: 1.") && done.contains("[\"11\",\"14\"]"), "{done}");
+    assert_eq!(function("andere").0, "403");
 
     // A new password ends the other sessions, and only the right old one lets it change.
     let other = enter("anna", &anna);
@@ -1701,4 +1709,141 @@ fn projects_offer_the_model_to_assistants_and_never_data() {
     std::fs::remove_file(f.0.join("p/.mcp.json")).unwrap();
     f.ok(&["anleitung", "@p"]);
     assert_eq!(f.read("p/.mcp.json"), offer);
+}
+
+const RAISE: &str = "funktion: anheben\nplanung: plan\nbezeichnung: Vorjahr plus Prozent\neingaben:\n  prozent: {typ: \"dezimal(5,2)\", vorgabe: 2.5, bezeichnung: Prozent}\naus: funktionen/anheben.sql\n";
+
+fn with_function(sql: &str) -> Folder {
+    let f = with_roles();
+    f.write("p/funktionen/anheben.yaml", RAISE);
+    f.write("p/funktionen/anheben.sql", sql);
+    f.change("p/planungen/plan.yaml", "[plan]", "[plan, forecast]");
+    f.ok(&["ausfuehren", "@p"]);
+    f
+}
+
+struct Planned {
+    p: Project,
+    store: Store,
+}
+
+impl Planned {
+    fn of(f: &Folder) -> Planned {
+        Planned { p: Project::read(&f.0.join("p")).unwrap().0, store: Store::open(f.0.join("p/datenbank")).unwrap() }
+    }
+    fn run(&mut self, version: &str, inputs: &[&str], reach: &Reach) -> Result<jssdb_platform::Done, Refused> {
+        let ist = actual(&self.p, "plan", self.store.database()).unwrap();
+        let inputs: Vec<_> = inputs.iter().map(|i| i.to_string()).collect();
+        run_function(&self.p, &Call { function: "anheben", version, inputs: &inputs, user: "x" }, &ist, reach, &mut self.store)
+    }
+    /// `Merkmale` and plan of all cells with one.
+    fn cells(&self, version: &str) -> Vec<String> {
+        let ist = actual(&self.p, "plan", self.store.database()).unwrap();
+        let m = mask(&self.p, "plan", version, &ist, &Reach::All, self.store.database()).unwrap();
+        let line = |l: &(Vec<jssdb_types::Value>, Vec<jssdb_platform::Cell>, jssdb_platform::Cell)| {
+            let cells = l.1.iter().zip(&m.across).filter_map(|(c, a)| Some(format!("{} {a} {}", l.0[0], c.plan?)));
+            cells.collect::<Vec<_>>()
+        };
+        m.lines.iter().flat_map(line).collect()
+    }
+}
+
+#[test]
+fn a_function_computes_new_values() {
+    let f = with_function("SELECT produkt, monat + 12 AS monat, menge * (100 + :prozent) / 100 AS menge -- :egal\nFROM ist");
+    let mut t = Planned::of(&f);
+    let done = t.run("plan", &["5,5"], &Reach::All).unwrap();
+    assert_eq!(done.message, "Vorjahr plus Prozent: geänderte Werte: 4.");
+    // 11, 100, 1.000 and 10.000, rounded to whole pieces.
+    assert_eq!(t.cells("plan"), ["A 13 12", "B 13 106", "B 14 1055", "C 13 10550"]);
+    assert!(t.cells("forecast").is_empty());
+    // Running it again replaces the values, and the same values are no change.
+    assert_eq!(t.run("plan", &["5,5"], &Reach::All).unwrap().entries.len(), 0);
+    let done = t.run("plan", &["-100"], &Reach::All).unwrap();
+    assert_eq!(t.cells("plan"), ["A 13 0", "B 13 0", "B 14 0", "C 13 0"]);
+    jssdb_platform::take_back(&t.p, "plan", "plan", &done, &Reach::All, "x", &mut t.store).unwrap();
+    assert_eq!(t.cells("plan"), ["A 13 12", "B 13 106", "B 14 1055", "C 13 10550"]);
+    for (inputs, message) in [(&["viel"][..], "kein Wert"), (&[" "], "'Prozent' fehlt"), (&[], "Lade die Seite neu"), (&["1,555"], "kein Wert")] {
+        assert!(matches!(t.run("plan", inputs, &Reach::All), Err(Refused::Wrong(m)) if m.contains(message)), "{inputs:?}");
+    }
+}
+
+#[test]
+fn a_function_keeps_to_rights_and_locks() {
+    // With all of `ist` in sight, the share would be another one.
+    let f = with_function("SELECT i.produkt, i.monat, 100.0 * i.menge / s.summe AS menge FROM ist i CROSS JOIN (SELECT SUM(menge) AS summe FROM ist) s WHERE :prozent > 0");
+    let mut t = Planned::of(&f);
+    let reach = Rights::of(&t.p, &["obst".into()]).planning(&t.p, "plan");
+    t.run("plan", &["1"], &reach).unwrap();
+    assert_eq!(t.cells("plan"), ["A 1 100"]);
+    let plan = t.p.plannings["plan"].clone();
+    jssdb_platform::lock("plan", &plan, "plan", Some(&jssdb_types::Value::Int64(1)), true, "x", &mut t.store).unwrap();
+    let done = t.run("plan", &["1"], &Reach::All).unwrap();
+    assert_eq!(done.message, "Vorjahr plus Prozent: geänderte Werte: 1. Gesperrt und deshalb geblieben: 3.");
+    assert_eq!(t.cells("plan"), ["A 1 100", "B 2 9"]);
+    jssdb_platform::lock("plan", &plan, "forecast", None, true, "x", &mut t.store).unwrap();
+    assert_eq!(t.run("forecast", &["1"], &reach).unwrap_err(), Refused::Wrong("hier ist die Planung gesperrt".into()));
+    jssdb_platform::lock("plan", &plan, "forecast", None, false, "x", &mut t.store).unwrap();
+    // A table that does not know the rights.
+    drop(t);
+    f.write("p/funktionen/anheben.sql", "SELECT produkt, 3 AS monat, MAX(menge) AS menge FROM a GROUP BY produkt");
+    let mut t = Planned::of(&f);
+    let done = t.run("forecast", &["1"], &reach).unwrap();
+    assert!(done.message.ends_with("Werte außerhalb deiner Rechte sind geblieben."), "{}", done.message);
+    assert_eq!(t.cells("forecast"), ["A 3 10"]);
+}
+
+#[test]
+fn a_function_reads_other_versions_and_drafts() {
+    let f = with_function("SELECT p.produkt, p.monat, p.menge + CASE WHEN a.menge IS NULL THEN 0 ELSE a.menge END AS menge FROM plan p LEFT JOIN aktuell a ON a.produkt = p.produkt AND a.monat = p.monat");
+    let mut t = Planned::of(&f);
+    let put = |t: &mut Planned, version: &str, new| {
+        let e = Entry { planning: "plan", version, key: vec![Some("A".into()), Some("1".into())], seen: "", new, user: "x" };
+        enter(&t.p, &e, &Reach::All, &mut t.store).unwrap();
+    };
+    put(&mut t, "plan", "5");
+    put(&mut t, "forecast", "20");
+    let draft = jssdb_platform::draft("forecast", "x");
+    t.run(&draft, &["1"], &Reach::All).unwrap();
+    assert_eq!((t.cells("forecast"), t.cells(&draft)), (vec!["A 1 20".to_string()], vec!["A 1 25".to_string()]));
+    t.run(&draft, &["1"], &Reach::All).unwrap();
+    assert_eq!(t.cells(&draft), ["A 1 30"]);
+}
+
+#[test]
+fn wrong_functions_are_found() {
+    let sql = "SELECT produkt, monat, menge FROM ist";
+    let f = with_function(sql);
+    let refused = |message: &str| {
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{message}: {e}");
+    };
+    for (sql, message) in [
+        ("SELECT produkt,\nmonat, menge * :prozet AS menge FROM ist", "funktionen/anheben.sql:2: ':prozet' steht nicht in 'eingaben', meinst du 'prozent'?"),
+        ("SELECT produkt, monat FROM ist", "liefert 'menge' nicht"),
+        ("SELECT produkt, monat, menge, 1 AS mengen FROM ist", "liefert 'mengen', das die Planung nicht hat, meinst du 'menge'?"),
+        ("SELECT produkt, produkt AS monat, menge FROM ist", "'monat' muss vom Typ ganzzahl sein, nicht text"),
+        ("SELECT produkt, monat, produkt AS menge FROM ist", "'menge' muss eine Zahl sein"),
+        ("SELECT produkt, monat, menge\nFROM budget", "funktionen/anheben.sql:2: SQL"),
+    ] {
+        f.write("p/funktionen/anheben.sql", sql);
+        refused(message);
+    }
+    f.write("p/funktionen/anheben.sql", sql);
+    for (from, to, message) in [
+        ("planung: plan", "planung: plam", "die Planung 'plam' gibt es nicht, meinst du 'plan'?"),
+        ("vorgabe: 2.5", "vorgabe: viel", "'viel' ist kein Wert vom Typ"),
+        ("vorgabe", "vorgaben", "unbekannte Angabe 'vorgaben'"),
+    ] {
+        f.change("p/funktionen/anheben.yaml", from, to);
+        refused(message);
+        f.write("p/funktionen/anheben.yaml", RAISE);
+    }
+    f.change("p/planungen/plan.yaml", "forecast", "aktuell");
+    refused("braucht einen anderen Namen");
+    f.change("p/planungen/plan.yaml", "aktuell", "forecast");
+    f.ok(&["pruefen", "@p"]);
+    // Two rows for one cell: which one counts would be chance.
+    f.write("p/funktionen/anheben.sql", "SELECT produkt, 1 AS monat, menge FROM ist");
+    assert!(matches!(Planned::of(&f).run("plan", &["1"], &Reach::All), Err(Refused::Wrong(m)) if m.contains("für B, 1 mehrere Werte")));
 }

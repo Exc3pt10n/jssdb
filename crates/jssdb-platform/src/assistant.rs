@@ -341,6 +341,11 @@ fn overview(p: &Project, problems: &[String], files: &Files) -> String {
         let tree = l.hierarchy.as_ref().map_or(String::new(), |(h, _)| format!("; Hierarchie: {h}"));
         let _ = writeln!(o, "  {name} auf {}; Merkmale: {}; Kennzahl: {}; Versionen: {}{tree}", l.view.0, names(&l.traits), l.measure.0, versions.join(", "));
     }
+    o.push_str("\nFunktionen:\n");
+    for (name, f) in &p.functions {
+        let inputs: Vec<_> = f.inputs.iter().map(|i| format!("{} {}", i.name, i.ty.name())).collect();
+        let _ = writeln!(o, "  {name} für {}: {}; Eingaben: {}; aus {}", f.planning.0, f.label, inputs.join(", "), f.sql.0);
+    }
     let roles: Vec<_> = p.roles.keys().map(String::as_str).chain([EVERYTHING]).collect();
     let files: Vec<_> = files.keys().map(String::as_str).collect();
     let _ = write!(o, "\nRollen: {}\n\nDateien: {}", roles.join(", "), files.join(", "));

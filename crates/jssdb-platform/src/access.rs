@@ -130,12 +130,15 @@ impl Reach {
     }
 }
 
-fn literal(v: &Value, ty: Type) -> String {
+/// A value in SQL.
+pub fn literal(v: &Value, ty: Type) -> String {
     let text = ty.field("wert", false).show(v);
     match (ty.ty, ty.meaning) {
         (_, Meaning::Date) => format!("DATE '{text}'"),
         (_, Meaning::Timestamp) => format!("TIMESTAMP '{text}'"),
         (_, Meaning::Decimal(s)) => format!("CAST('{text}' AS DECIMAL(18,{s}))"),
+        // With a point or an exponent, or it would be an integer.
+        (DataType::Float64, _) if let Value::Float64(v) = v => format!("{v:?}"),
         (DataType::Utf8, _) => format!("'{}'", text.replace('\'', "''")),
         _ => text,
     }
