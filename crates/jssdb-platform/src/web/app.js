@@ -286,7 +286,8 @@ const folded = new Set();
 /** Indent the lines of a hierarchy and add buttons that fold its nodes. `rows` are pairs of a line and its data, `at` is the column of the hierarchy. */
 function foldable(rows, at, closed = false) {
   if (at === null) return;
-  const page = location.hash;
+  // Without filters and version, so what is folded stays so when they change.
+  const page = location.hash.split("/", 2).join("/");
   const names = ([keys]) => keys.slice(0, at + 1).map((k) => (Array.isArray(k) ? k[0] : k));
   const id = (data) => JSON.stringify([page, ...names(data)]);
   const show = () => {

@@ -925,6 +925,30 @@ Before [grouping by packed keys](decisions.md#experiments), computing all sums a
 
 Queries of reports, forms and rules that join a table of at least 20,000 rows go through the [optimizer](optimizer-design.md#rewrites). A report over 5M rows with five small tables of master data (4 threads, cloud) took 15 instead of 112 ms with a filter on two of them, and about as long as before without a filter. What fills a table is run as it is written, because the order of its rows is kept.
 
+### How many people it serves
+
+Measured on 2026-12-31 with [measure_users](../crates/jssdb-platform/examples/measure_users.rs) on a shared 4-core cloud machine: 3 million rows, encrypted connections, everybody signed in with a user of their own. On average each person clicks every 8 seconds; the pauses vary. Four of five read: overviews with four tiles, and reports that they filter and drill down. One of five plans. Every page also asks for changes every 3 seconds. The program that plays the people ran on the same machine and took part of its time. Milliseconds until the answer was complete, median and 95th percentile, over 15 seconds; the time of the browser is not included.
+
+| | whole overview | report | entry in a planning | processor (of 400 %) | memory, at most |
+|---|---|---|---|---|---|
+| **People look at much the same** | | | | | |
+| 200 people | 5 / 8 | 3 / 5 | 7 / 41 | 39 % | 128 MB |
+| 200, while 150,000 changed rows are loaded | 5 / 19 | 3 / 8 | 8 / 47 | 43 % | 380 MB |
+| 500 | 5 / 11 | 3 / 5 | 8 / 135 | 80 % | 423 MB |
+| 500, while loading | 6 / 24 | 3 / 9 | 9 / 120 | 94 % | 622 MB |
+| **Nearly everybody filters differently** | | | | | |
+| 50 | 30 / 38 | 11 / 14 | 8 / 18 | 40 % | 116 MB |
+| 200 | 30 / 47 | 11 / 23 | 9 / 47 | 146 % | 398 MB |
+| 200, while loading | 33 / 75 | 11 / 36 | 11 / 60 | 79 % | 610 MB |
+| 500 | **8,405 / 12,433** | 1,155 / 6,631 | 116 / 2,554 | 308 % | 667 MB |
+
+The times vary with the load of the shared machine: a second run of 200 people who filter differently had 95th percentiles up to twice as long. So a machine with 4 cores serves 200 people with this much data, whatever they look at. With 500 it depends: if they all filter differently, it is too small. No request failed in these runs, and every accepted entry counted exactly once in the plan, also when several people changed the same cell: the first one wins, and the others see the new value.
+
+- **What decides is the computing of reports.** It grows with the rows that a report reads. As many reports are computed at once as there are cores, and the others wait. Equal ones are computed once: an answer is kept until the data, the model or the day changes, for everybody who may see the same rows and figures. All kept answers together take at most 64 MB.
+- **At most 512 connections at a time.** Further ones wait until one is free. A page needs one only while it asks for something.
+- **Signing in** takes about 22 ms of computing for each person, one after another, because passwords are made slow to guess. 500 people at the same moment waited up to 11 seconds.
+- **Not measured:** more rows with many people, other machines, real browsers in this number, a slow network, and longer than a minute at a time.
+
 ## Users and roles
 
 Without users nobody has to sign in, and whoever uses this computer may do everything. The first `jssdb app nutzer PROJECT NAME --rollen ROLE,ROLE` changes that: from then on the page asks for name and password. The command prints a random password once; people change it on the page. `--rollen` alone changes the roles of somebody, `--neues-passwort` replaces the password, `--loeschen` removes them. What they planned stays, also a draft that they never published: whoever gets the same name later finds it, so give a name to one person only. All of this works while the platform runs and holds from the next request on.
@@ -1039,7 +1063,7 @@ Without `--adresse` only this computer can connect. Any other address is refused
 - **Certificate.** Two files in PEM format: the certificate followed by the ones that lead to its root, and the key. They come from the authority of your company or from a public one, such as Let's Encrypt. `starten` does not make one itself, because browsers warn of such certificates and people would learn to ignore that. A renewed certificate is used from the next connection on, without a restart. If it cannot be read, the old one stays in use and the platform writes the reason to its log.
 - **Encryption** is TLS 1.2 or 1.3 by [rustls](https://github.com/rustls/rustls).
 - **Only the platform** listens there. The server of the database and its PostgreSQL port stay on 127.0.0.1.
-- **For a company network or a VPN.** The page answers at most 64 connections at a time and has not been examined by outside security testers, so do not put it on the open internet.
+- **For a company network or a VPN.** The page [answers up to 512 connections at a time](#how-many-people-it-serves) and has not been examined by outside security testers, so do not put it on the open internet.
 
 ## Backups
 
@@ -1107,7 +1131,7 @@ The first command sends the model to the server, which checks it, computes it wi
 
 ## Testing the pages
 
-The tests in `crates/jssdb-platform/browser` use the pages in Chromium as people do: they filter reports, click charts, plan (also two people at once), approve, load data and sign in. They need Node.js 22.
+The tests in `crates/jssdb-platform/browser` use the pages in Chromium as people do: they filter reports, fold hierarchies and structures, click charts, plan (also two people at once), run functions, approve, load data and sign in. They need Node.js 22.
 
 ```
 cargo build --bin jssdb

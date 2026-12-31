@@ -1,0 +1,6 @@
+funktion: ist_plus
+planung: sortimentsplan
+bezeichnung: Ist plus Prozent
+eingaben:
+  prozent: {typ: "dezimal(5,2)", vorgabe: 5, bezeichnung: Prozent}
+aus: funktionen/ist_plus.sql

@@ -89,7 +89,11 @@ fn joins(n: &Node) -> bool {
 fn run_shared(plan: &ValidatedPlan, parts: &[Node], db: &Database, cancel: &Cancel) -> jssdb_types::Result<QueryResult> {
     let backend = Backend::Vectorized(VectorOptions::default());
     match share(plan, parts, db, backend, Limits::default(), cancel)? {
-        Some((rest, db)) => execute_plan(&rest, &db, cancel),
+        Some(p) => match execute_with(&p.plan, &p.db, backend, p.limits, cancel) {
+            // Without what is kept there is more room.
+            Err(Error::ResourceLimit(_)) => execute_plan(plan, db, cancel),
+            done => done,
+        },
         None => execute_plan(plan, db, cancel),
     }
 }

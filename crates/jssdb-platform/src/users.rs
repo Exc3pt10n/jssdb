@@ -20,7 +20,9 @@ pub const MIN_PASSWORD: usize = 12;
 /// Hashing takes longer the longer the password is.
 const MAX_PASSWORD: usize = 200;
 const SESSION: Duration = Duration::from_secs(12 * 60 * 60);
-const MAX_SESSIONS: usize = 1000;
+const MAX_SESSIONS: usize = 10_000;
+/// For one person, on several computers and after closing the browser.
+const MAX_OWN: usize = 20;
 /// Wrong passwords for one name before it has to wait.
 const FREE_TRIES: u32 = 5;
 const MAX_WAIT: Duration = Duration::from_secs(60);
@@ -447,8 +449,12 @@ impl Sessions {
         let token = random_text()?;
         let mut open = self.open();
         open.retain(|_, s| s.since.elapsed() < SESSION);
-        if open.len() >= MAX_SESSIONS {
-            return Err("zu viele Anmeldungen. Versuche es später noch einmal".into());
+        // The oldest one makes room, first of the same person.
+        let own = open.values().filter(|s| s.user == user).count();
+        if own >= MAX_OWN || open.len() >= MAX_SESSIONS {
+            let mine = |s: &Session| own < MAX_OWN || s.user == user;
+            let oldest = open.iter().filter(|(_, s)| mine(s)).min_by_key(|(_, s)| s.since).map(|(t, _)| t.clone());
+            oldest.and_then(|t| open.remove(&t));
         }
         open.insert(token.clone(), Session { user, by, since: Instant::now() });
         Ok(token)
@@ -525,6 +531,19 @@ mod tests {
         assert!(s.who(&users, no, "").unwrap().is_none() && s.who(&BTreeMap::new(), no, &token).unwrap().is_none());
         s.leave(&token);
         assert!(s.who(&users, no, &token).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_oldest_session_makes_room() {
+        let s = Sessions::new().unwrap();
+        let user = || User { hash: hash("ein gutes Passwort").unwrap(), roles: vec![] };
+        let users = BTreeMap::from([("anna".to_string(), user()), ("ben".to_string(), user())]);
+        let enter = |name: &str| s.enter(&users, name, "ein gutes Passwort").unwrap();
+        let no = || Ok(None);
+        let ben = enter("ben");
+        let anna: Vec<_> = (0..=MAX_OWN).map(|_| enter("anna")).collect();
+        assert!(s.who(&users, no, &ben).unwrap().is_some() && s.who(&users, no, &anna[0]).unwrap().is_none());
+        assert!(anna[1..].iter().all(|t| s.who(&users, no, t).unwrap().is_some()));
     }
 
     #[test]

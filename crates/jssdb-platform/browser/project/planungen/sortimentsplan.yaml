@@ -1,0 +1,7 @@
+planung: sortimentsplan
+titel: Sortimentsplan
+basis: verkauf
+merkmale: [produkt, monat]
+hierarchie: sortiment
+kennzahl: umsatz
+versionen: [plan]

@@ -1587,6 +1587,7 @@ dependencies = [
  "rustls-platform-verifier",
  "saphyr-parser",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-postgres-rustls",
  "ureq",
