@@ -1322,6 +1322,7 @@ dependencies = [
  "mimalloc",
  "postgres",
  "rcgen",
+ "rustls",
 ]
 
 [[package]]
