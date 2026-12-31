@@ -148,7 +148,7 @@ baum:
     - B                      # Wert direkt unter Lebensmittel
 ```
 
-Statt `baum` geht `tabelle: NAME`: ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`.
+Statt `baum` geht `tabelle: NAME`: ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`. Ändert sich der Baum mit der Zeit, ist der Schlüssel `[knoten, gueltig_ab]` mit einem `datum`.
 Im Bericht steht die Hierarchie statt des Merkmals in den Zeilen: `zeilen: [sortiment]`. In einer Rolle erlaubt `werte: {sortiment: [Obst]}` alles unter dem Knoten, nur mit `baum`. Was fehlt, steht unter `(nicht zugeordnet)`.
 
 **Bericht:** Felder der Stammdaten stehen zur Verfügung, als stünden sie in der Sicht.

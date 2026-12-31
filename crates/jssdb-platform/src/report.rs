@@ -186,7 +186,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     let mut places = Vec::new();
     if hierarchy.is_some() || r.subtotals {
         let tree = match hierarchy {
-            Some(at) => Some((at, Tree::read(p, &r.rows[at].0, db)?, &fields[at], &texts[at])),
+            Some(at) => Some((at, Tree::read(p, &r.rows[at].0, day, db)?, &fields[at], &texts[at])),
             None => None,
         };
         let mut out = Arranged { rows, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new() };

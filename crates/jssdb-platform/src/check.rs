@@ -308,10 +308,15 @@ impl Checker<'_> {
                 };
                 let has = |n: &str| t.attributes.iter().any(|(a, _)| a == n);
                 let text = |n: &str| p.traits.get(n).is_none_or(|t| t.ty == Type::TEXT);
-                let key = matches!(&t.key[..], [(k, _)] if k == hierarchy::NODE);
+                let is_day = |n: &str| p.traits.get(n).is_none_or(|t| t.ty == Type::DATE);
+                let key = match &t.key[..] {
+                    [(k, _)] => k == hierarchy::NODE,
+                    [(k, _), (since, _)] => k == hierarchy::NODE && is_day(since),
+                    _ => false,
+                };
                 if t.kind != Kind::State || !key || !has(hierarchy::PARENT) || ![hierarchy::NODE, hierarchy::PARENT, hierarchy::LABEL].into_iter().all(text) {
                     self.problem(&file, *line, "die Tabelle einer Hierarchie muss ein Bestand mit schluessel: [knoten] und felder: [eltern] oder \
-                                                [eltern, bezeichnung] sein, alle vom Typ text");
+                                                [eltern, bezeichnung] sein, alle vom Typ text. Ändert sie sich mit der Zeit, ist der Schlüssel [knoten, gueltig_ab] mit einem datum");
                 }
             }
         }
@@ -607,7 +612,7 @@ pub fn broken_sql(table: &str, r: &Rule) -> String {
 }
 
 /// SQL with one row per value of a `Merkmal`: what its `Stammdaten` say on a day.
-fn master_sql(table: &str, of: &str, since: Option<&str>, columns: &[String], day: i64) -> String {
+pub fn master_sql(table: &str, of: &str, since: Option<&str>, columns: &[String], day: i64) -> String {
     let columns: Vec<_> = std::iter::once(ident(of)).chain(columns.iter().map(|c| ident(c))).collect();
     let (columns, table) = (columns.join(", "), ident(table));
     let Some(since) = since.map(ident) else { return format!("(SELECT {columns} FROM {table})") };

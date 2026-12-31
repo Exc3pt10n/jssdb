@@ -551,7 +551,24 @@ fn hierarchies_come_from_tables_too() {
     f.ok(&["ausfuehren", "@p"]);
     let want = "sortiment   menge\nAlles      11.111\n  B         1.111\n    B       1.100\n    A          11\n  X Rest   10.000\n    C      10.000\nSumme      11.111\n";
     assert_eq!(f.ok(&["bericht", "@p", "summe"]), want);
-    f.write("p/daten/h.csv", "knoten,eltern,bezeichnung\nX,C,\nB,,\n");
+    // The same table with days: A moves to the rest.
+    let state = |f: &Folder, key: &str, column: &str| {
+        f.write("p/tabellen/h.yaml", format!("tabelle: h\nart: bestand\nschluessel: [{key}]\nfelder: [eltern, bezeichnung]\naus: umrechnungen/h.sql\n"));
+        f.write("p/tabellen/h_roh.yaml", format!("tabelle: h_roh\nart: rohdaten\ndatei: daten/h.csv\nfelder: {{knoten: text, {column}eltern: text, bezeichnung: text}}\n"));
+        f.write("p/umrechnungen/h.sql", format!("SELECT {key}, eltern, bezeichnung FROM h_roh"));
+        let _ = fs::remove_dir_all(f.0.join("p/datenbank"));
+    };
+    f.write("p/merkmale/gueltig_ab.yaml", "merkmal: gueltig_ab\ntyp: datum\n");
+    f.write("p/daten/h.csv", "knoten,gueltig_ab,eltern,bezeichnung\nA,2020-01-01,B,\nC,2020-01-01,X,\nX,2020-01-01,,Rest\nX,2026-01-01,,Neu\nA,2026-01-01,X,\nA,2999-01-01,B,\n");
+    state(&f, "knoten, gueltig_ab", "gueltig_ab: datum, ");
+    f.ok(&["ausfuehren", "@p"]);
+    let short = |f: &Folder| f.ok(&["bericht", "@p", "summe"]).lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("/");
+    assert_eq!(short(&f), "sortiment menge/X Neu 10.011/A 11/C 10.000/(nicht zugeordnet) 1.100/B 1.100/Summe 11.111");
+    f.change("p/berichte/summe.yaml", "zeilen", "stichtag: 2025-12-31\nzeilen");
+    assert_eq!(short(&f), "sortiment menge/B 1.111/B 1.100/A 11/X Rest 10.000/C 10.000/Summe 11.111");
+    f.change("p/berichte/summe.yaml", "stichtag: 2025-12-31\n", "");
+    state(&f, "knoten", "");
+    f.write("p/daten/h.csv", "knoten,eltern,bezeichnung\nX,C,\nC,X,\nB,,\n");
     f.ok(&["ausfuehren", "@p"]);
     let error = f.app(&["bericht", "@p", "summe"]).unwrap_err();
     assert!(error.contains("im Kreis: X, C"), "{error}");
