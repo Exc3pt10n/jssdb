@@ -249,9 +249,35 @@ fn messages_that_a_proposal_listened_to_are_loaded() {
     for n in 1..=3 {
         b.send("waerme", &format!("{{\"haus\":\"H{n}\",\"kwh\":{n}}}"));
     }
+    // A wrong name costs no messages and leads nowhere else.
+    for name in ["Große Wärme", "a/b", "../../../x"] {
+        let e = app(&["vorschlag", &project, "waerme", "--quelle", "halle", "--name", name]).unwrap_err();
+        assert!(e.contains("geht nicht als Name"), "{e}");
+    }
+    assert!(fs::read_dir(f.0.join("zugang/empfang")).unwrap().next().is_none());
     let out = propose().unwrap();
-    assert!(out.contains("Die 3 Nachrichten, die gerade kamen, sind aufgehoben"), "{out}");
+    assert!(out.contains("Die 3 Nachrichten, die schon kamen, sind aufgehoben"), "{out}");
     b.send("waerme", "{\"haus\":\"H4\",\"kwh\":4}");
     f.loads("waerme_roh: 4 Zeilen");
     f.loads("keine neuen Nachrichten");
+}
+
+#[test]
+fn a_proposal_that_fails_keeps_what_came() {
+    let b = Broker::start();
+    let f = Folder::new("failed", &b);
+    fs::remove_file(f.0.join("tabellen/roh.yaml")).unwrap();
+    let project = f.0.display().to_string();
+    let propose = || app(&["vorschlag", &project, "waerme", "--quelle", "halle"]);
+    propose().unwrap_err();
+    b.send("waerme", "{\"haus\":\"H0\",\"kwh\":0}");
+    // The model cannot be written.
+    let _ = fs::remove_dir_all(f.0.join("umrechnungen"));
+    f.write("umrechnungen", "");
+    let e = propose().unwrap_err();
+    assert!(e.contains("ist eine Woche lang aufgehoben") && e.contains("wieder 'waerme' heißt"), "{e}");
+    fs::remove_file(f.0.join("umrechnungen")).unwrap();
+    b.send("waerme", "{\"haus\":\"H1\",\"kwh\":1}");
+    let out = propose().unwrap();
+    assert!(out.contains("Die 2 Nachrichten, die schon kamen, sind aufgehoben"), "{out}");
 }

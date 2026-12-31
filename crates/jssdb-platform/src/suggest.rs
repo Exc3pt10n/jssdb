@@ -782,16 +782,22 @@ pub fn raw_table(name: &str) -> String {
     format!("{name}_roh")
 }
 
-fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Result<Found, String>) -> Result<Suggestion, String> {
+/// Whether a proposal can have this name.
+pub fn check_new(p: &Project, name: &str) -> Result<(), String> {
     if !is_name(name) || name.len() > 40 {
         return Err(format!("'{name}' geht nicht als Name: höchstens 40 Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
     }
-    let raw_table = raw_table(name);
-    let view = format!("{name}_sicht");
     let taken = |n: &String| p.tables.contains_key(n) || p.views.contains_key(n) || p.reports.contains_key(n);
-    if let Some(t) = [name.to_string(), raw_table.clone(), view.clone()].iter().find(|n| taken(n)) {
+    if let Some(t) = [name.to_string(), raw_table(name), format!("{name}_sicht")].iter().find(|n| taken(n)) {
         return Err(format!("'{t}' gibt es im Projekt schon. Gib mit --name einen anderen Namen an"));
     }
+    Ok(())
+}
+
+fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Result<Found, String>) -> Result<Suggestion, String> {
+    check_new(p, name)?;
+    let raw_table = raw_table(name);
+    let view = format!("{name}_sicht");
     let mut s = Suggestion::default();
     let mut found = find(&mut s.questions)?;
     let from_database = found.query.is_some();

@@ -470,7 +470,8 @@ fn questions_set_up_the_sign_in_and_a_backup_tells_what_it_lacks() {
     f.write("p/b.sql", "SELECT x FROM b");
     let out = f.app(&["sichern", "@p", "@sicherungen"]).unwrap();
     let from = out.trim_end().split_once(": ").unwrap().1.to_string();
-    let out = f.app(&["wiederherstellen", &from, "@q"]).unwrap();
+    // Paths of Windows are between quotation marks.
+    let out = f.app(&["wiederherstellen", &from, "@q"]).unwrap().replace('"', "");
     let to = f.0.join("q").display().to_string();
     for line in [format!("    jssdb app quelle {to} erp postgresql://leser@db.firma.test:5432/erp\n"), format!("    jssdb app anmeldung {to} --geheimnis\n"),
         format!("    jssdb app nachricht {to} it smtp://mail.firma.test --an a@firma.test,b@firma.test --von c@firma.test --unverschluesselt\n")] {

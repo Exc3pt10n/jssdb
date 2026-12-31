@@ -22,7 +22,7 @@ use crate::odbc::{advice, parts};
 use crate::company::{self, Company, Way};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
 use crate::stream::is_stream;
-use crate::suggest::{sap_part, Sample, Suggestion, name_of, series, suggest, suggest_stream, suggest_table};
+use crate::suggest::{check_new, sap_part, Sample, Suggestion, name_of, series, suggest, suggest_stream, suggest_table};
 use crate::web::{FOR_OTHERS, Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -886,10 +886,9 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
         let short = ["AttrOf", "FactsOf", "TextsOf", "EntityOf"].iter().find_map(|p| table.strip_prefix(p)).unwrap_or(table);
         let name = name.unwrap_or_else(|| name_of(short));
         let link = links.stream(&source)?;
+        // Before a message is taken from anybody, and before the name becomes part of a path.
+        check_new(&p, &name)?;
         let raw = crate::suggest::raw_table(&name);
-        if p.tables.contains_key(&raw) {
-            return Err(format!("'{raw}' gibt es im Projekt schon. Gib mit --name einen anderen Namen an"));
-        }
         let mut proposed = || {
             let messages = link.sample(&raw, table, SAMPLE as usize)?;
             if messages.is_empty() {
@@ -903,14 +902,15 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
         };
         let (s, count) = match proposed() {
             Ok(done) => done,
-            Err(e) => {
-                link.forget(&raw, table);
-                return Err(e);
+            Err(e) if link.forget(&raw, table) => {
+                return Err(format!("{e}\nWas an Nachrichten schon kam, ist eine Woche lang aufgehoben. Der nächste Versuch findet es, wenn die Tabelle wieder '{name}' heißt"));
             }
+            Err(e) => return Err(e),
         };
         tell(project, &s, out)?;
         if links.access(&source)?.address.starts_with(crate::mqtt::PREFIX) {
-            say(out, &format!("Die {count} Nachrichten, die gerade kamen, sind aufgehoben. Der erste Lauf lädt sie und alles, was der Broker bis dahin sammelt"))?;
+            let kept = if count == 1 { "Die Nachricht, die schon kam, ist".into() } else { format!("Die {count} Nachrichten, die schon kamen, sind") };
+            say(out, &format!("{kept} aufgehoben. Der erste Lauf lädt sie und alles, was der Broker bis dahin sammelt"))?;
         }
         return Ok(());
     }
