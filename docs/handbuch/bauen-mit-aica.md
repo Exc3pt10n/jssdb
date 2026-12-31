@@ -201,7 +201,7 @@ Gespeichert.
 
 - **Eine Datei, die schon geladen ist, wird nicht noch einmal geladen.** Es zählt der Inhalt, nicht der Name.
 - **Kommt ein Schlüssel wieder,** hier Auftrag und Position, ersetzt die neue Zeile die alte.
-- **Enthält eine Datei jedes Mal alles,** gehört `lieferung: vollstaendig` in die Tabelle. Sonst bleiben gelöschte Zeilen stehen.
+- **Enthält eine Datei jedes Mal alles,** gehört `lieferung: vollstaendig` in die Tabelle. Sonst bleiben gelöschte Zeilen stehen, und Summen zählen alte Zeilen doppelt. Davor warnen Vorschau und Lauf.
 - **Datenbanken und Datenströme** gehen auch, siehe [Ein eigenes Projekt beginnen](eigenes-projekt.md#eine-datenbank-dazunehmen). Adresse und Passwort gibst du selbst ein, nie im Chat.
 
 Mit einem Zeitplan läuft das von selbst, solange `jssdb app starten` läuft:

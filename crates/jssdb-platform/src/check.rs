@@ -67,7 +67,7 @@ impl Project {
     }
 
     /// Whether a `Merkmal` holds days, not months like 202701.
-    fn is_day(&self, name: &str) -> bool {
+    pub fn is_day(&self, name: &str) -> bool {
         self.traits.get(name).is_some_and(|t| matches!(t.ty.meaning, Meaning::Date | Meaning::Timestamp))
     }
 
@@ -236,8 +236,12 @@ impl Attributes {
 
 /// What is allowed but perhaps not meant or hard to read. Not in the form of mistakes, which programs look for.
 pub fn hints(p: &Project) -> Vec<String> {
-    let all = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p)).chain(crate::twice::find(p)).chain(left_out(p));
-    all.map(|h| format!("Hinweis: In {}, Zeile {}: {}", h.file, h.line, h.message)).collect()
+    let mut all: Vec<Problem> = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p)).chain(crate::twice::find(p)).chain(left_out(p)).collect();
+    // One hint for a file is enough to look at it, also if it stands at the other of two that are alike.
+    let named = |h: &Problem, file: &str| file.rsplit('/').next().and_then(|f| f.strip_suffix(".yaml")).is_some_and(|n| h.message.contains(&format!("'{n}'")));
+    let unused: Vec<_> = crate::unused::find(p).into_iter().filter(|u| !all.iter().any(|h| h.file == u.file || named(h, &u.file))).collect();
+    all.extend(unused);
+    all.into_iter().map(|h| format!("Hinweis: In {}, Zeile {}: {}", h.file, h.line, h.message)).collect()
 }
 
 /// Reports and plannings that a role with `alle` does not show.
@@ -494,9 +498,15 @@ impl Checker<'_> {
         }
     }
 
+    /// How to get an unknown `Merkmal` that follows from another one.
+    fn time_hint(&self, name: &str) -> Option<String> {
+        let (part, of) = self.p.follows_from(name)?;
+        Some(format!(". Es folgt aus '{of}': leg merkmale/{part}.yaml an mit 'merkmal: {part}' und 'zeit: {{aus: {of}, teil: {part}}}'."))
+    }
+
     fn known(&mut self, file: &str, what: &str, (name, line): &(String, usize), all: &[String]) {
         if !all.contains(name) {
-            let hint = hint(name, all.iter().map(String::as_str));
+            let hint = self.time_hint(name).unwrap_or_else(|| hint(name, all.iter().map(String::as_str)));
             self.problem(file, *line, format!("{what} '{name}' gibt es dort nicht{hint} Vorhanden sind: {}", all.join(", ")));
         }
     }

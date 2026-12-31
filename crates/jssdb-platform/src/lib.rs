@@ -62,6 +62,7 @@ mod suggest;
 mod tls;
 mod total;
 mod twice;
+mod unused;
 mod users;
 mod uses;
 mod web;

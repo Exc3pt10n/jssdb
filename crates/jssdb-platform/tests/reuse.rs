@@ -410,8 +410,10 @@ Das ist nur eine Vorschau, es wurde nichts geändert.
 fn what_is_there_twice_is_pointed_out() {
     let f = Folder::new(SHOP);
     assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
+    // Some tables here are read by nobody, which is another matter.
+    let twice = |f: &Folder| f.ok(&["pruefen"]).lines().filter(|l| !l.contains("liest niemand")).map(|l| format!("{l}\n")).collect::<String>();
     let only = |f: &Folder, parts: &[&str]| {
-        let out = f.ok(&["pruefen"]);
+        let out = twice(f);
         assert_eq!(out.matches("Hinweis: In ").count(), 1, "{out}");
         has(&out, parts);
     };
@@ -422,7 +424,7 @@ fn what_is_there_twice_is_pointed_out() {
     only(&f, &["Hinweis: In tabellen/zweite.yaml, Zeile 1: 'zweite' lädt dasselbe wie 'kunden_roh'"]);
     // Who says how they differ, means it.
     f.write("tabellen/zweite.yaml", &(raw.replace("kunden_roh", "zweite") + "beschreibung: Wie kunden_roh, aber nur zum Vergleich\n"));
-    assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
+    assert!(!twice(&f).contains("Hinweis"));
     fs::remove_file(f.0.join("tabellen/zweite.yaml")).unwrap();
 
     // A second table for the customers.
@@ -431,7 +433,7 @@ fn what_is_there_twice_is_pointed_out() {
     only(&f, &["'adressen' und 'kunden' haben beide eine Zeile je kunde und haben beide region"]);
     // It is no second one if it is computed from the first.
     f.write("umrechnungen/adressen.sql", "SELECT kunde, region FROM kunden\n");
-    assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
+    assert!(!twice(&f).contains("Hinweis"));
     fs::remove_file(f.0.join("tabellen/adressen.yaml")).unwrap();
     fs::remove_file(f.0.join("umrechnungen/adressen.sql")).unwrap();
 
@@ -439,7 +441,7 @@ fn what_is_there_twice_is_pointed_out() {
     let sums = |how: &str| format!("SELECT kunde, SUM({how}) AS umsatz FROM bestellungen_roh AS b GROUP BY kunde\n");
     f.write("tabellen/summen.yaml", "tabelle: summen\nart: bestand\nschluessel: [kunde]\nkennzahlen:\n  umsatz: {typ: \"dezimal(15,2)\", aktualisieren: addieren}\naus: umrechnungen/summen.sql\n");
     f.write("umrechnungen/summen.sql", &sums("b.betrag"));
-    assert!(!f.ok(&["pruefen"]).contains("Hinweis"), "a sum of the same is the same");
+    assert!(!twice(&f).contains("Hinweis"), "a sum of the same is the same");
     f.write("umrechnungen/summen.sql", &sums("betrag * 1.19"));
     only(&f, &["In tabellen/summen.yaml, Zeile 5: 'umsatz' wird zweimal verschieden berechnet: 'bestellungen' mit betrag, 'summen' mit betrag * 1.19"]);
     f.write("umrechnungen/summen.sql", &sums("betrag - preis"));
@@ -458,7 +460,7 @@ fn what_is_there_twice_is_pointed_out() {
 
     // One name for two formulas.
     f.write("berichte/zwei.yaml", "bericht: zwei\nsicht: shop\nzeilen: [region]\nkennzahlen: [umsatz]\nberechnet:\n  anteil: 100*umsatz/umsatz\n");
-    assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
+    assert!(!twice(&f).contains("Hinweis"));
     f.change("berichte/zwei.yaml", "100*", "");
     only(&f, &["In berichte/zwei.yaml, Zeile 6: 'anteil' rechnet hier anders als im Bericht 'nach_region'"]);
 }
