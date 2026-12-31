@@ -2,11 +2,11 @@
 #![allow(dead_code)]
 
 use jssdb_execution::{Backend, Limits, execute_with};
-use jssdb_persist::{Dir, DirFile, Store};
+use jssdb_persist::{Dir, DirFile, ReadAt, Store};
 use jssdb_server::{Options, Runner, ServerHandle, Writes, serve_writes};
 use jssdb_storage::load_csv;
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -25,6 +25,15 @@ pub struct Disk {
 
 pub struct Open(Disk, String);
 
+/// What a file contained when it was opened. Table files never change.
+struct Content(Vec<u8>);
+
+impl ReadAt for Content {
+    fn read_at(&self, offset: u64, mut out: &mut [u8]) -> io::Result<usize> {
+        out.write(&self.0[offset as usize..])
+    }
+}
+
 impl Disk {
     pub fn on_sync(&self, f: impl Fn() -> io::Result<()> + Send + Sync + 'static) {
         *self.on_sync.lock().unwrap() = Some(Arc::new(f));
@@ -42,6 +51,15 @@ impl Dir for Disk {
         let bytes = self.files.lock().unwrap().get(name).cloned().ok_or(io::ErrorKind::NotFound)?;
         let len = bytes.len() as u64;
         Ok((Box::new(io::Cursor::new(bytes)), len))
+    }
+    fn open_to_read(&self, name: &str) -> io::Result<(Box<dyn ReadAt>, u64)> {
+        let bytes = self.files.lock().unwrap().get(name).cloned().ok_or(io::ErrorKind::NotFound)?;
+        let len = bytes.len() as u64;
+        Ok((Box::new(Content(bytes)), len))
+    }
+    /// So that small tables are treated like large ones.
+    fn read_at_once(&self) -> u64 {
+        0
     }
     fn create(&self, name: &str) -> io::Result<Box<dyn DirFile>> {
         self.files.lock().unwrap().insert(name.into(), vec![]);

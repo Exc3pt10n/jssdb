@@ -5,20 +5,23 @@
 
 mod change;
 mod dir;
+mod file;
 mod format;
 mod log;
 mod manifest;
 mod recover;
 mod survey;
 
-pub use change::{Rows, remove_more, renumber};
-pub use dir::{Dir, DirFile};
+pub use change::renumber;
+pub use dir::{Dir, DirFile, ReadAt};
+pub use jssdb_storage::{Rows, remove_more};
 #[doc(hidden)]
 pub use format::crc32c;
 pub use recover::{Recovered, count};
 pub use survey::{LogSurvey, Survey};
 
-use jssdb_storage::{Database, Table};
+use file::TableFile;
+use jssdb_storage::{Database, LoadError, Table};
 use jssdb_types::Value;
 use change::Progress;
 use log::Log;
@@ -28,6 +31,7 @@ use std::fmt;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::{Arc, Weak};
 
 /// Version of the manifest, table and log formats. Others are refused.
 pub const VERSION: u32 = 1;
@@ -74,6 +78,11 @@ impl From<io::Error> for Error {
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => Error::Corrupt(e.to_string()),
             _ => Error::Io(e.to_string()),
         }
+    }
+}
+impl From<LoadError> for Error {
+    fn from(e: LoadError) -> Error {
+        if e.damaged { Error::Corrupt(e.message) } else { Error::Io(e.message) }
     }
 }
 impl From<Error> for jssdb_types::Error {
@@ -167,7 +176,7 @@ impl Kept {
     }
 }
 
-/// An open database directory. All tables are held in memory.
+/// An open database directory. Columns of large tables are read when somebody needs them, see `Column::load`.
 pub struct Store {
     dir: Box<dyn Dir>,
     manifest: Manifest,
@@ -182,11 +191,21 @@ pub struct Store {
     db: Database,
     recovery: Recovery,
     failed: bool,
+    /// Files whose content was not checked when they were opened.
+    unchecked: Vec<Weak<TableFile>>,
 }
 
 /// Open a file that must exist, so its absence is damage.
 fn read_existing(dir: &dyn Dir, name: &str) -> Result<(Box<dyn io::Read>, u64)> {
     dir.read(name).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => Error::Corrupt("the file is missing".into()),
+        _ => e.into(),
+    })
+}
+
+/// Like `read_existing`, for reading parts of the file.
+fn open_existing(dir: &dyn Dir, name: &str) -> Result<(Box<dyn ReadAt>, u64)> {
+    dir.open_to_read(name).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => Error::Corrupt("the file is missing".into()),
         _ => e.into(),
     })
@@ -222,13 +241,22 @@ fn is_new(names: &[String]) -> Result<bool> {
     }
 }
 
-/// Read every table file. The database gets the intact ones. Changes no file.
-fn load_tables(dir: &dyn Dir, manifest: &Manifest) -> Result<(Database, Vec<TableReport>)> {
-    let (mut db, mut reports) = (Database::default(), Vec::new());
+struct Loaded {
+    db: Database,
+    /// One for each table.
+    tables: Vec<TableReport>,
+    unchecked: Vec<Weak<TableFile>>,
+}
+
+/// Open every table file. The database gets the intact ones. Without `check`, damage inside a large
+/// one is only found when the columns concerned are loaded. Changes no file.
+fn load_tables(dir: &dyn Dir, manifest: &Manifest, check: bool) -> Result<Loaded> {
+    let (mut db, mut tables, mut unchecked) = (Database::default(), Vec::new(), Vec::new());
     for (name, entry) in &manifest.tables {
-        let state = match entry.read(dir) {
-            Ok(table) => {
+        let state = match file::open(dir, name, entry, check) {
+            Ok((table, file)) => {
                 db.insert(name, table);
+                unchecked.extend(file.filter(|_| !check).map(|f| Arc::downgrade(&f)));
                 TableState::Intact
             }
             Err(Error::Corrupt(m)) => TableState::Damaged(m),
@@ -236,9 +264,9 @@ fn load_tables(dir: &dyn Dir, manifest: &Manifest) -> Result<(Database, Vec<Tabl
             Err(e) => return Err(e),
         };
         let (table, file) = (name.clone(), table_file(entry.id));
-        reports.push(TableReport { table, file, rows: entry.rows, logged_rows: 0, removed_rows: 0, state });
+        tables.push(TableReport { table, file, rows: entry.rows, logged_rows: 0, removed_rows: 0, state });
     }
-    Ok((db, reports))
+    Ok(Loaded { db, tables, unchecked })
 }
 
 struct Replay {
@@ -287,13 +315,16 @@ fn load_log(dir: &dyn Dir, manifest: &Manifest, db: &mut Database, reports: &mut
 
 impl Store {
     /// Open a database, or start one in a missing or empty directory. Takes an
-    /// exclusive lock, reads and checks everything, and finishes recovery.
-    /// Fails, and leaves all files alone, if any table is damaged.
+    /// exclusive lock, reads the log and all small tables, and finishes recovery.
+    /// Fails, and leaves all files alone, if any table is found to be damaged.
+    ///
+    /// Of a large table only the size of the file is compared. Its columns are read and checked when
+    /// somebody loads them, which then fails if they are damaged. `check` and `open_salvage` look at everything.
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
         Store::open_in(Box::new(dir::RealDir::open(path.as_ref())?))
     }
 
-    /// Like `open`, but set damaged tables aside instead of failing. They are
+    /// Like `open`, but read and check all files, and set damaged tables aside instead of failing. They are
     /// not in `database()`, so the caller must look at `damaged()`. Their names
     /// stay taken, and their files and logged rows are kept, until
     /// `replace_table` or `drop_table` names them. A file the system cannot
@@ -303,7 +334,7 @@ impl Store {
         Store::open_salvage_in(Box::new(dir::RealDir::open(path.as_ref())?))
     }
 
-    /// All tables as they are now, for somebody who only looks: changes no file. Fails if any
+    /// All tables as they are now, for somebody who only looks: changes no file. Finds damage like `open`. Fails if any
     /// table is damaged, and with `Locked` while a store has the directory open. The directory
     /// is free again on return.
     pub fn read(path: impl AsRef<Path>) -> Result<Database> {
@@ -312,7 +343,7 @@ impl Store {
             return Ok(Database::default());
         }
         let manifest = Manifest::read(&dir).map_err(|e| within(MANIFEST, e))?;
-        let (mut db, mut tables) = load_tables(&dir, &manifest)?;
+        let Loaded { mut db, mut tables, .. } = load_tables(&dir, &manifest, false)?;
         for t in &tables {
             match &t.state {
                 TableState::Intact => {}
@@ -372,7 +403,7 @@ impl Store {
             return Ok(Check { tables: vec![], log, manifest_copy: true });
         }
         let manifest = Manifest::read(dir).map_err(|e| within(MANIFEST, e))?;
-        let (mut db, mut tables) = load_tables(dir, &manifest)?;
+        let Loaded { mut db, mut tables, .. } = load_tables(dir, &manifest, true)?;
         let log = load_log(dir, &manifest, &mut db, &mut tables)
             .map(|r| r.scan.recovery())
             .map_err(|e| within(&log_file(manifest.log), e));
@@ -391,11 +422,11 @@ impl Store {
             manifest.commit(&*dir)?;
             let recovery = Recovery { sealed: true, ..Recovery::default() };
             let (db, logged, damaged, kept) = Default::default();
-            return Ok(Store { dir, manifest, log, logged, damaged, kept, db, recovery, failed: false });
+            return Ok(Store { dir, manifest, log, logged, damaged, kept, db, recovery, failed: false, unchecked: vec![] });
         }
 
         let manifest = Manifest::read(&*dir).map_err(|e| within(MANIFEST, e))?;
-        let (mut db, mut tables) = load_tables(&*dir, &manifest)?;
+        let Loaded { mut db, mut tables, unchecked } = load_tables(&*dir, &manifest, salvage)?;
         // Everything set aside may later be dropped by name, so it must be
         // damaged for certain.
         for t in &tables {
@@ -435,7 +466,7 @@ impl Store {
         }
         tables.retain(|t| t.state != TableState::Intact);
         let recovery = scan.recovery();
-        Ok(Store { dir, manifest, log, logged, damaged: tables, kept, db, recovery, failed: false })
+        Ok(Store { dir, manifest, log, logged, damaged: tables, kept, db, recovery, failed: false, unchecked })
     }
 
     /// All tables but the damaged ones, with every acknowledged operation applied. A clone is a
@@ -600,7 +631,10 @@ impl Store {
             for (name, table) in switches {
                 s.logged.remove(&name);
                 match table {
-                    Some(t) => s.db.insert(name, t),
+                    Some(t) => {
+                        let t = file::moved(&*s.dir, &name, &s.manifest.tables[&name], &t);
+                        s.db.insert(name, t);
+                    }
                     None => drop(s.db.remove(&name)),
                 }
             }
@@ -683,7 +717,7 @@ impl Store {
         let mut names = BTreeSet::new();
         for (name, removed, added) in changes {
             let table = self.table(name)?;
-            table.check_remove(removed).and_then(|()| table.check_append(added)).map_err(rejected)?;
+            table.check_remove(removed).and_then(|()| added.load()).and_then(|()| table.check_append(added)).map_err(rejected)?;
             if taken(name) || !names.insert(name) {
                 return Err(Error::Rejected(format!("table '{name}' is changed twice in one commit")));
             }
@@ -743,6 +777,9 @@ impl Store {
     ///
     /// An error while the new files are written, such as a full disk, leaves everything as it was, and
     /// writing goes on. After a later one the store refuses writes, see `has_failed`.
+    ///
+    /// A table whose file turns out to be damaged stays as it is, with its entries in the log. The others are
+    /// written nevertheless, and then this fails with `Corrupt`.
     pub fn checkpoint(&mut self) -> Result<()> {
         if self.failed {
             return Err(Error::Failed);
@@ -750,28 +787,77 @@ impl Store {
         if self.log_bytes() == 0 {
             return Ok(());
         }
-        let (next, log) = self.write_files(Store::write_checkpoint)?;
+        let (next, (log, damaged)) = self.write_files(Store::write_checkpoint)?;
         self.write(|s| {
             let old_log = s.manifest.log;
             s.install(next)?;
             s.log = log;
             // They were written one by one.
             s.kept.iter_mut().for_each(|k| k.bytes = (log::HEAD + k.payload.len()) as u64);
-            s.logged.clear();
+            for (name, entries) in std::mem::take(&mut s.logged) {
+                if damaged.contains_key(&name) {
+                    s.logged.insert(name, entries);
+                } else if let Some(t) = s.db.table(&name) {
+                    let t = file::moved(&*s.dir, &name, &s.manifest.tables[&name], t);
+                    s.db.insert(name, t);
+                }
+            }
             let _ = s.dir.remove(&log_file(old_log));
             Ok(())
-        })
+        })?;
+        match damaged.into_values().next() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
-    /// Write the files of a checkpoint. `next` becomes the manifest that names them.
-    fn write_checkpoint(&self, next: &mut Manifest) -> Result<Log> {
+    /// Write the files of a checkpoint. `next` becomes the manifest that names them. Also returns the tables that
+    /// cannot be read because they are damaged, and why.
+    fn write_checkpoint(&self, next: &mut Manifest) -> Result<(Log, BTreeMap<String, Error>)> {
+        let mut damaged = BTreeMap::new();
         for name in self.logged.keys() {
             let table = self.db.table(name).expect("logged tables exist");
-            let entry = Entry::write(&*self.dir, next.new_id(), table)?;
-            next.tables.insert(name.clone(), entry);
+            let id = next.new_id();
+            match Entry::write(&*self.dir, id, table) {
+                Ok(entry) => drop(next.tables.insert(name.clone(), entry)),
+                Err(e @ Error::Corrupt(_)) => {
+                    // If this fails, opening removes it.
+                    let _ = self.dir.remove(&table_file(id));
+                    damaged.insert(name.clone(), e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if damaged.len() == self.logged.len() && let Some(e) = damaged.values().next() {
+            return Err(e.clone());
+        }
+        let bytes = if damaged.is_empty() { vec![] } else { log::read(&*self.dir, &log_file(self.manifest.log))? };
+        let mut entries: Vec<&[u8]> = self.kept.iter().map(|k| &*k.payload).collect();
+        if !damaged.is_empty() {
+            for p in log::scan(&bytes, self.manifest.log)?.payloads {
+                for part in Manifest::parts(&bytes[p])? {
+                    if self.manifest.read_entry(part)?.is_some_and(|(name, ..)| damaged.contains_key(name)) {
+                        entries.push(part);
+                    }
+                }
+            }
         }
         next.log = next.new_id();
-        Log::create(&*self.dir, &log_file(next.log), next.log, self.kept.iter().map(|k| &*k.payload))
+        Ok((Log::create(&*self.dir, &log_file(next.log), next.log, entries.into_iter())?, damaged))
+    }
+
+    /// Give memory back: see `Database::release`. Snapshots taken before keep what they have.
+    pub fn release(&mut self, limit: usize) -> bool {
+        self.db.release(limit)
+    }
+
+    /// Compares the checksums of all files that were opened without that, which reads them completely. It can run on
+    /// another thread, while the store is in use, and calls the function before each MiB to ask whether to stop.
+    /// Returns what is damaged or unreadable.
+    pub fn verifier(&mut self) -> impl FnOnce(&dyn Fn() -> bool) -> Vec<Error> + Send + 'static {
+        let files = std::mem::take(&mut self.unchecked);
+        // A file that nobody has any more was replaced.
+        move |stop| files.iter().filter_map(|f| f.upgrade()?.verify(stop).err()).collect()
     }
 
     /// About how many bytes a checkpoint would write.

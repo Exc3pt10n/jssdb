@@ -1,7 +1,8 @@
 //! Adding rows to the end of a table.
 
 use crate::dictionary::max_distinct;
-use crate::{Bits, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, bounds, float_bounds, get_bit, int_bounds, parallel, zones};
+use crate::stored::Values;
+use crate::{Bits, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, bounds, float_bounds, get_bit, int_bounds, parallel, zones};
 use jssdb_types::{Error, Result, Value, cmp_f64};
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -45,7 +46,7 @@ fn extend_zones<'a, T: Copy + 'a>(
     out.extend(zones(values, len, validity, full / ZONE_ROWS, cmp, whole));
 }
 
-impl Column {
+impl Values {
     /// The text of a utf8 column; `None` for NULL.
     pub(crate) fn text(&self, row: usize) -> Option<&str> {
         if self.validity.as_ref().is_some_and(|v| !get_bit(v, row)) {
@@ -60,7 +61,7 @@ impl Column {
 
     /// This text column with a dictionary that also covers `more`. If that has
     /// too many entries for `Table::encode_text` and saves no memory, in plain form.
-    fn widen_dictionary(&self, more: &Column) -> Option<ColumnData> {
+    fn widen_dictionary(&self, more: &Values) -> Option<ColumnData> {
         let ColumnData::Dictionary { codes, dictionary } = &self.data else { return None };
         // Without any value the only entry is a placeholder.
         let known = if self.stats.min.is_some() { dictionary.len() as u32 } else { 0 };
@@ -71,12 +72,12 @@ impl Column {
         }
         let distinct = known as usize + new.len();
         if distinct > max_distinct(self.len + more.len) {
-            let text = |c: &Column| (0..c.len).filter_map(|r| c.text(r)).map(|s| s.len() as u128).sum::<u128>();
+            let text = |c: &Values| (0..c.len).filter_map(|r| c.text(r)).map(|s| s.len() as u128).sum::<u128>();
             let rows = (self.len + more.len) as u128;
             let new_text: usize = new.iter().map(|s| s.len()).sum();
             let encoded = rows * 4 + (distinct as u128 + 1) * 8 + (dictionary.bytes().len() + new_text) as u128;
             if (rows + 1) * 8 + text(self) + text(more) <= encoded || distinct >= u32::MAX as usize {
-                return self.dictionary_decode().map(|c| c.data);
+                return self.plain_text();
             }
         }
         let live = |r: usize| self.validity.as_ref().is_none_or(|v| get_bit(v, r));
@@ -102,7 +103,7 @@ impl Column {
     }
 
     /// Append a column of the same type.
-    pub(crate) fn append(&mut self, more: &Column) {
+    pub(crate) fn append(&mut self, more: &Values) {
         if let Some(data) = self.widen_dictionary(more).or_else(|| self.refit_numbers(more)) {
             self.data = data;
         }
@@ -148,8 +149,6 @@ impl Column {
             Zones::None => {}
         }
         self.len += more.len;
-        // Copies cached under the old identity no longer match.
-        self.identity = crate::fresh_identity();
         self.stats.null_count += more.stats.null_count;
         let replace = |old: &mut Option<Value>, new: &Option<Value>, wanted: Ordering| {
             if let Some(n) = new
@@ -171,7 +170,7 @@ impl Table {
         if a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.name != b.name || (a.ty, a.meaning) != (b.ty, b.meaning)) {
             return Err(Error::Storage("appended rows have a different schema".into()));
         }
-        match a.iter().zip(&more.columns).find(|(f, c)| !f.nullable && c.stats.null_count > 0) {
+        match a.iter().zip(&more.columns).find(|(f, c)| !f.nullable && c.has_nulls().unwrap_or(false)) {
             Some((f, _)) => Err(Error::Storage(format!("NULL in non-nullable column '{}'", f.name))),
             None => Ok(()),
         }
@@ -188,7 +187,8 @@ impl Table {
     /// table and its clone are both appended to, the second one has to copy all values once.
     pub fn append(&mut self, more: &Table) -> Result<()> {
         self.check_append(more)?;
-        let threads = if self.columns.iter().all(|c| c.has_room(more.rows)) { 1 } else { self.copy_threads() };
+        more.load()?;
+        let threads = if self.columns.iter().all(|c| !c.is_loaded() || c.has_room(more.rows)) { 1 } else { self.copy_threads() };
         parallel::map(self.columns.iter_mut().zip(&more.columns), threads, |(a, b)| a.append(b));
         self.rows += more.rows;
         Ok(())
@@ -202,7 +202,7 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Database;
+    use crate::{Column, Database};
     use jssdb_types::{DataType, Field};
 
     fn next(seed: &mut u64) -> usize {

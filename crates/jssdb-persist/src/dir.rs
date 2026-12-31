@@ -10,6 +10,14 @@ pub trait Dir: Send {
     fn list(&self) -> io::Result<Vec<String>>;
     /// A reader from the start of the file, and the file's length.
     fn read(&self, name: &str) -> io::Result<(Box<dyn Read>, u64)>;
+    /// A reader for any part of the file, and the file's length. It must go on working after the file is
+    /// removed and after this directory is closed.
+    fn open_to_read(&self, name: &str) -> io::Result<(Box<dyn ReadAt>, u64)>;
+    /// The size up to which table files are read when the database is opened, instead of
+    /// keeping them open and reading each column when it is needed.
+    fn read_at_once(&self) -> u64 {
+        1 << 20
+    }
     /// Create the file, or empty an existing one.
     fn create(&self, name: &str) -> io::Result<Box<dyn DirFile>>;
     /// Open an existing file for writing.
@@ -19,6 +27,23 @@ pub trait Dir: Send {
     fn remove(&self, name: &str) -> io::Result<()>;
     /// Make creations, renames and removals durable.
     fn sync(&self) -> io::Result<()>;
+}
+
+/// A file that several threads read at once.
+pub trait ReadAt: Send + Sync {
+    /// Read some bytes from `offset` on. None are left if the result is 0.
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<usize>;
+}
+
+impl ReadAt for File {
+    #[cfg(unix)]
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<usize> {
+        std::os::unix::fs::FileExt::read_at(self, out, offset)
+    }
+    #[cfg(windows)]
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<usize> {
+        std::os::windows::fs::FileExt::seek_read(self, out, offset)
+    }
 }
 
 pub trait DirFile: Send {
@@ -100,6 +125,12 @@ impl Dir for RealDir {
         entries.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect()
     }
     fn read(&self, name: &str) -> io::Result<(Box<dyn Read>, u64)> {
+        let f = File::open(self.path.join(name))?;
+        let len = f.metadata()?.len();
+        Ok((Box::new(f), len))
+    }
+    fn open_to_read(&self, name: &str) -> io::Result<(Box<dyn ReadAt>, u64)> {
+        // On Windows, too, others may remove a file that is opened like this.
         let f = File::open(self.path.join(name))?;
         let len = f.metadata()?.len();
         Ok((Box::new(f), len))
