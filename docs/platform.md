@@ -185,6 +185,14 @@ planen: {von: 202701, bis: 202712}
 
 `zeigen` leaves out all other columns, also from the sums. `planen` closes those outside of it for entries, sums that are spread, functions, Excel files and **Ist-Werte übernehmen**; it must lie within `zeigen`. Without `planen`, all that is shown can be planned. One of the two ends is enough. With both ends, and if the `merkmal` has `erlaubt: monate`, a list or `{von, bis}`, all these columns are there from the beginning, and a sum of everything can be spread over a year that is still empty. A change of the limits deletes nothing.
 
+`filter` limits the rows, with the same form as in a report, also by attributes such as the group of an account:
+
+```yaml
+filter: {konto: {von: 6000, bis: 6999}, region: [Nord, West]}
+```
+
+What does not meet it is not part of the planning: the form leaves it out of rows and sums, entries, functions and Excel files cannot write it, and **Ist-Werte übernehmen** does not copy it. Reports show only planned values that meet it, but all of the figures beside them. It holds for everybody, while `werte` of a role only limit what one person sees. Like rights it follows the `stammdaten` of today. Several plannings can share the `sicht`, such as one for costs and one for revenue, but each keeps its own values. A change of the filter deletes nothing.
+
 ### Converting currencies and units
 
 A table with rates is a `bestand` like every other, loaded from a file or a database. A file in `kurse/` says how to read it:

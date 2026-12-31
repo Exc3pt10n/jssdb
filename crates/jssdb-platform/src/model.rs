@@ -512,6 +512,8 @@ pub struct Planning {
     pub versions: Vec<(String, usize)>,
     /// Versions that hold only what differs from another one, which stands before them.
     pub scenarios: Vec<(String, String)>,
+    /// Which values of `Merkmale` it is about. All others are neither shown nor planned.
+    pub filters: Vec<(String, usize, Limit)>,
     /// Whether versions are submitted and approved.
     pub approval: Option<Approval>,
     /// Nodes above the values of one of the `Merkmale`, each with its sum.
@@ -555,6 +557,20 @@ pub enum Limit {
 
 impl Limit {
     pub const NOTHING: &str = "(leer)";
+
+    /// Whether it lets a value of a `Merkmal` through, the same as `limit_sql` says. `None` stands
+    /// for none.
+    pub fn has(&self, v: Option<&jssdb_types::Value>, ty: Type) -> bool {
+        let meant = |(text, _): &(String, usize)| crate::access::value(text, ty);
+        match self {
+            Limit::Values(all) => all.iter().any(|one| if one.0 == Limit::NOTHING { v.is_none() } else { v.is_some() && meant(one).as_ref() == v }),
+            Limit::Range(from, to) => {
+                let Some(v) = v else { return false };
+                let meets = |end: &Option<(String, usize)>, not| end.as_ref().is_none_or(|e| meant(e).is_some_and(|e| crate::report::compare(v, &e) != not));
+                meets(from, std::cmp::Ordering::Less) && meets(to, std::cmp::Ordering::Greater)
+            }
+        }
+    }
 }
 
 /// Something that computes new values for a planning: a query and what the user types for it.
@@ -1644,7 +1660,7 @@ impl Project {
             Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), any_day, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
-            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "zeigen", "planen", "titel", "freigabe"]);
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "filter", "zeigen", "planen", "titel", "freigabe"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
                 if v == "ist" {
@@ -1679,7 +1695,7 @@ impl Project {
                     r.problem(*line, "'planen' muss innerhalb von 'zeigen' liegen, sonst wäre nicht zu sehen, was geplant wird");
                 }
             }
-            Some(Planning { title: r.title("planung"), shown, open, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
+            Some(Planning { title: r.title("planung"), filters: r.filters(), shown, open, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
         p.functions = each(root, FUNCTIONS, &mut problems, |r| {
             r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);

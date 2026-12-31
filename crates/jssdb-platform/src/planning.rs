@@ -12,6 +12,7 @@ use crate::locks::Locks;
 use crate::model::{Convert, Journal, Planning, Project, Type};
 use crate::runs::now;
 use crate::report::{compare, today, show_measure};
+use crate::structure::conditions;
 use crate::total::Unit;
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -271,6 +272,8 @@ impl PlanUnits {
 
 const MIXED: &str = "in dieser Summe stecken verschiedene Einheiten, deshalb lässt sie sich nicht verteilen. Ändere die Werte darunter";
 
+const BESIDE: &str = "diese Werte gehören nicht zu der Planung, sie ist auf andere begrenzt";
+
 /// What a draft changes.
 fn drafted(name: &str, plan: &Planning, version: &str, db: &Database) -> Result<BTreeMap<Key, i64>, String> {
     if version == base(version) {
@@ -303,14 +306,16 @@ pub struct Actual {
 pub fn actual(p: &Project, name: &str, db: &Database) -> Result<Actual, String> {
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
     let (day, needed) = (today(), plan.traits.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>());
-    let from = format!("{} AS sicht", view_sql(p, &plan.view.0, &needed, day, &Reach::All));
+    let read: Vec<_> = needed.iter().copied().chain(plan.filters.iter().map(|f| f.0.as_str())).collect();
+    let limits = conditions(p, &plan.filters)?.into_iter().map(|c| format!(" AND {c}")).collect::<String>();
+    let from = format!("{} AS sicht WHERE 1 = 1{limits}", view_sql(p, &plan.view.0, &read, day, &Reach::All));
     let texts = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
     Ok(Actual { sums: sums(plan, &plan.measure.0, &from, db)?.1, texts, day })
 }
 
-pub fn gate<'a>(p: &Project, plan: &Planning, reach: &'a Reach, db: &Database) -> Result<Gate<'a>, String> {
+pub fn gate<'a>(p: &Project, plan: &'a Planning, reach: &'a Reach, db: &Database) -> Result<Gate<'a>, String> {
     let traits: Vec<_> = plan.traits.iter().map(|(t, _)| t.as_str()).collect();
-    Gate::new(reach, p, &traits, today(), db)
+    Gate::new(reach, &plan.filters, p, &traits, today(), db)
 }
 
 /// Whether a form with these keys can be shown, where the first `traits` values make a row.
@@ -342,7 +347,7 @@ pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, reach: &Rea
 /// The form, with only the cells within `reach`. Those beyond `change` are fixed.
 pub fn mask_of(p: &Project, name: &str, version: &str, actual: &Actual, (reach, change): (&Reach, &Reach), db: &Database) -> Result<Mask, String> {
     let plan = planning(p, name, version)?;
-    let open = if change == reach { None } else { Some(self::gate(p, plan, change, db)?) };
+    let open = if change == reach && plan.filters.is_empty() { None } else { Some(self::gate(p, plan, change, db)?) };
     let gate = gate(p, plan, reach, db)?;
     let (mut fields, planned) = planned(name, plan, version, db)?;
     let mut cells: BTreeMap<Key, Cell> = BTreeMap::new();
@@ -693,6 +698,9 @@ pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result
     let (fields, planned) = planned(e.planning, plan, e.version, store.database())?;
     let (measure, traits) = fields.split_last().ok_or("die Kennzahl fehlt".to_string())?;
     let key: Vec<Value> = values(traits, &e.key, &vec![false; e.key.len()])?.into_iter().flatten().collect();
+    if !gate.holds(&key) {
+        return Err(Refused::Wrong(BESIDE.into()));
+    }
     // Before anything is said about the value.
     if !gate.admits(&key) {
         return Err(Refused::Wrong("für diese Merkmale hast du keine Rechte".into()));
@@ -728,8 +736,12 @@ pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result
 pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>, (planned, actual): (&BTreeMap<Key, i64>, &Actual), (gate, typed): (&Gate, bool), user: &str, store: &mut Store) -> Result<Done, Refused> {
     let (plan, db) = (planning(p, name, version)?, store.database());
     let locks = Locks::read(name, plan, version, db);
-    let (mut entries, mut locked, mut beyond) = (Vec::new(), Vec::new(), 0);
+    let (mut entries, mut locked, mut beyond, mut beside) = (Vec::new(), Vec::new(), 0, 0);
     for (key, v) in new {
+        if !gate.holds(&key.0) {
+            beside += 1;
+            continue;
+        }
         if !gate.admits(&key.0) {
             beyond += 1;
             continue;
@@ -756,7 +768,7 @@ pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>,
         }
     }
     // With more, the form could not be shown any longer, and nobody could take it back.
-    fits_form(actual.sums.keys().chain(planned.keys()).map(|k| &k.0).filter(|k| plan.shows(k.as_slice())).chain(entries.iter().map(|e| &e.0)), plan.traits.len())?;
+    fits_form(actual.sums.keys().chain(planned.keys()).map(|k| &k.0).filter(|k| plan.shows(k.as_slice()) && gate.holds(k.as_slice())).chain(entries.iter().map(|e| &e.0)), plan.traits.len())?;
     if !entries.is_empty() {
         append(name, version, &entries, user, store)?;
     }
@@ -765,6 +777,9 @@ pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>,
     let locked = locked.iter().filter(|k| locks.by_hand(&k.0)).count();
     if locked > 0 {
         message.push_str(&format!(" Gesperrt und deshalb geblieben: {locked}."));
+    }
+    if beside > 0 {
+        message.push_str(&format!(" Nicht Teil dieser Planung und deshalb ausgelassen: {beside}."));
     }
     if beyond > 0 {
         message.push_str(" Werte außerhalb deiner Rechte sind geblieben.");
@@ -781,6 +796,9 @@ pub fn take_back(p: &Project, name: &str, version: &str, done: &Done, reach: &Re
     let keys = || done.entries.iter().map(|e| &e.0);
     if keys().any(|k| k.len() != plan.traits.len()) {
         return Err(Refused::Wrong("die Merkmale der Planung haben sich geändert".into()));
+    }
+    if !keys().all(|k| gate.holds(k)) {
+        return Err(Refused::Wrong(BESIDE.into()));
     }
     // Before anything is said about the values.
     if !keys().all(|k| gate.admits(k)) {
@@ -845,13 +863,13 @@ pub fn publish(p: &Project, name: &str, version: &str, seen: &str, (reach, chang
     let all = own.len();
     own.retain(|key, _| gate.admits(&key.0) && !locks.holds(&key.0));
     if own.is_empty() {
-        return Err(Refused::Wrong("alles, was dein Entwurf ändert, ist gesperrt oder außerhalb deiner Rechte".into()));
+        return Err(Refused::Wrong("alles, was dein Entwurf ändert, ist gesperrt oder außerhalb der Planung oder deiner Rechte".into()));
     }
     let entries: Vec<_> = own.iter().map(|(k, v)| (k.0.clone(), *v, planned.get(k).copied().unwrap_or(0))).collect();
     append_to(name, &[(base(version), &entries), (version, &emptied(&own, &planned)?)], user, store)?;
     let kept = match all - own.len() {
         0 => String::new(),
-        n => format!(" Im Entwurf geblieben, weil gesperrt oder außerhalb deiner Rechte: {n}."),
+        n => format!(" Im Entwurf geblieben, weil gesperrt oder außerhalb der Planung oder deiner Rechte: {n}."),
     };
     Ok(Done { message: format!("Veröffentlicht. Geänderte Werte: {}.{kept}", own.len()), entries })
 }
@@ -877,7 +895,8 @@ pub fn copy_actual(p: &Project, name: &str, version: &str, user: &str, store: &m
     if locks.any() {
         return Err(format!("in '{}' ist etwas gesperrt. Die Ist-Werte lassen sich nur in eine offene Version übernehmen", base(version)));
     }
-    if !planned(name, plan, version, store.database())?.1.values().all(|v| *v == 0) {
+    let gate = gate(p, plan, &Reach::All, store.database())?;
+    if !planned(name, plan, version, store.database())?.1.iter().all(|(k, v)| *v == 0 || !gate.holds(&k.0)) {
         return Err(format!("in '{}' steht schon etwas. Die Ist-Werte lassen sich nur in eine leere Version übernehmen", base(version)));
     }
     let entries: Vec<_> = actual(p, name, store.database())?.sums.into_iter().filter(|(k, _)| !locks.holds(&k.0)).map(|(k, v)| (k.0, v, v)).collect();

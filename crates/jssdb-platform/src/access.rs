@@ -5,7 +5,7 @@ use crate::check::{Attributes, rows_on, view_sql};
 use crate::csv::{self, Format};
 use crate::database::{ident, query};
 use crate::hierarchy::Tree;
-use crate::model::{Grant, Project, Report, Role, Type};
+use crate::model::{Grant, Limit, Project, Report, Role, Type};
 use crate::report::{compare, today};
 use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType, Meaning, Value};
@@ -256,21 +256,34 @@ pub fn literal(v: &Value, ty: Type) -> String {
     }
 }
 
-/// Tells for the `Merkmale` of a planning whether somebody may see and change their value.
+/// Tells for the `Merkmale` of a planning whether they belong to it, and whether somebody may see
+/// and change their value.
 pub struct Gate<'a> {
     reach: &'a Reach,
+    filters: Vec<(&'a str, Type, &'a Limit)>,
     attributes: Option<Attributes>,
 }
 
 impl<'a> Gate<'a> {
-    pub fn new(reach: &'a Reach, p: &Project, traits: &[&str], day: i64, db: &Database) -> Result<Gate<'a>, String> {
-        let needed = matches!(reach, Reach::Some(_));
+    pub fn new(reach: &'a Reach, filters: &'a [(String, usize, Limit)], p: &Project, traits: &[&str], day: i64, db: &Database) -> Result<Gate<'a>, String> {
+        let needed = matches!(reach, Reach::Some(_)) || !filters.is_empty();
         let attributes = if needed { Some(Attributes::read(p, traits, day, db)?) } else { None };
-        Ok(Gate { reach, attributes })
+        let filters = filters.iter().map(|(t, _, l)| (t.as_str(), p.traits.get(t).map_or(Type::TEXT, |t| t.ty), l)).collect();
+        Ok(Gate { reach, filters, attributes })
+    }
+
+    /// Whether the planning is about these values, whoever asks.
+    pub fn holds(&self, key: &[Value]) -> bool {
+        let Some(a) = self.attributes.as_ref().filter(|_| !self.filters.is_empty()) else { return true };
+        let known = a.of(key);
+        self.filters.iter().all(|(t, ty, l)| l.has(known.get(t), *ty))
     }
 
     /// `key` has a value for each of the `Merkmale` that the gate was made for.
     pub fn admits(&self, key: &[Value]) -> bool {
+        if !self.holds(key) {
+            return false;
+        }
         let (roles, attributes) = match (self.reach, &self.attributes) {
             (Reach::All, _) => return true,
             (Reach::Some(roles), Some(a)) => (roles, a),

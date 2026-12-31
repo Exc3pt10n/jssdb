@@ -18,6 +18,7 @@ kennzahl: menge
 versionen: [plan, forecast]
 zeigen: {von: 202601, bis: 202712}   # freiwillig: nur diese Spalten, eine Grenze genügt
 planen: {von: 202701, bis: 202712}   # freiwillig: nur diese lassen sich ändern
+filter: {produktgruppe: [Obst, Gemüse]}   # freiwillig: nur diese Werte gehören zur Planung
 hierarchie: sortiment        # freiwillig: Knoten mit Summen, die man verteilen kann
 szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
   optimistisch: plan

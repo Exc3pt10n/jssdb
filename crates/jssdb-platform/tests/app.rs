@@ -3571,6 +3571,66 @@ Summe 24 kg
     wrong("p/tabellen/v.yaml", "umsatz: {typ: \"dezimal(15,2)\", einheit: {merkmal: waehrung}}", "umsatz: {typ: \"dezimal(15,2)\"}", "keine Kennzahl der Sicht hat ihre Einheit in 'waehrung'");
 }
 
+/// A planning for some rows only, chosen by what the master data say.
+#[test]
+fn a_planning_is_about_what_its_filter_lets_through() {
+    let f = with_roles();
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [produkt, region, monat]\nkennzahl: menge\nversionen: [plan, zwei]\n");
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [produkt]\nkennzahlen: [menge]\nplan: {plan: [plan]}\n");
+    f.write("p/funktionen/alles.yaml", "funktion: alles\nplanung: plan\naus: funktionen/alles.sql\n");
+    f.write("p/funktionen/alles.sql", "SELECT produkt, region, monat, menge * 2 AS menge FROM a");
+    f.ok(&["ausfuehren", "@p"]);
+    let project = || Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let put = |p: &Project, store: &mut Store, key: [&str; 3], seen, new| {
+        let e = Entry { planning: "plan", version: "plan", key: key.map(|k| Some(k.to_string())).to_vec(), seen, new, user: "ich" };
+        enter(p, &e, &Reach::All, store).map(|d| d.message)
+    };
+    let p = project();
+    for (key, new) in [(["A", "Nord", "1"], "5"), (["B", "Nord", "1"], "70"), (["A", "West", "1"], "9")] {
+        put(&p, &mut store, key, "0", new).unwrap();
+    }
+    f.change("p/planungen/plan.yaml", "versionen", "filter: {gruppe: [Obst], region: {von: Nord, bis: Nz}}\nversionen");
+    let p = project();
+    let shown = |p: &Project, version: &str, store: &Store| {
+        let db = store.database();
+        let m = mask(p, "plan", version, &actual(p, "plan", db).unwrap(), &Reach::All, db).unwrap();
+        (m.lines.iter().map(|l| format!("{:?}", l.0)).collect::<String>(), m.totals.1.actual, m.totals.1.plan)
+    };
+    // Only A in the north is left, also of what is there already.
+    let (lines, ist, plan) = shown(&p, "plan", &store);
+    assert!(lines.contains("\"A\"") && !lines.contains("West") && !lines.contains("\"B\""), "{lines}");
+    assert_eq!((ist, plan), (Some(1), Some(5)));
+    let e = put(&p, &mut store, ["B", "Nord", "1"], "70", "80").unwrap_err();
+    assert_eq!(e, Refused::Wrong("diese Werte gehören nicht zu der Planung, sie ist auf andere begrenzt".into()));
+    put(&p, &mut store, ["A", "Nord", "2"], "0", "3").unwrap();
+    // The other rows of the view still stand beside what is planned.
+    let text = report(&p, "summe", &Reach::All, store.database()).unwrap().to_text();
+    let line = |of: &str| text.lines().find(|l| l.starts_with(of)).unwrap().split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
+    assert_eq!((line("A"), line("B")), ("11 8".into(), "1.100".into()), "{text}");
+    // A sum goes only to what belongs to it, and a function writes nothing else.
+    let e = Entry { planning: "plan", version: "plan", key: vec![None, None, None], seen: "8", new: "16", user: "ich" };
+    let now = actual(&p, "plan", store.database()).unwrap();
+    assert_eq!(spread(&p, &e, &[true, true, true], &now, &Reach::All, &mut store).unwrap().entries.len(), 2);
+    let call = Call { function: "alles", version: "plan", inputs: &[], user: "ich" };
+    let done = run_function(&p, &call, &now, &Reach::All, &mut store).unwrap();
+    assert!(done.message.contains("geänderte Werte: 1.") && done.message.contains("Nicht Teil dieser Planung und deshalb ausgelassen: 4."), "{}", done.message);
+    assert_eq!(jssdb_platform::copy_actual(&p, "plan", "zwei", "ich", &mut store).unwrap().entries.len(), 1);
+    // Nothing was deleted.
+    f.change("p/planungen/plan.yaml", "filter: {gruppe: [Obst], region: {von: Nord, bis: Nz}}\n", "");
+    assert_eq!(shown(&project(), "plan", &store).2, Some(2 + 6 + 70 + 9));
+
+    for (filter, says) in [
+        ("{gruppen: [Obst]}", "planungen/plan.yaml:4: in dieser Planung das Merkmal 'gruppen' gibt es dort nicht, meinst du 'gruppe'"),
+        ("{monat: [1]}", "'monat' steht in den Spalten. Die begrenzt 'zeigen'"),
+        ("{region: {}}", "braucht 'von' oder 'bis'"),
+    ] {
+        f.write("p/planungen/plan.yaml", format!("planung: plan\nbasis: s\nmerkmale: [produkt, region, monat]\nfilter: {filter}\nkennzahl: menge\nversionen: [plan, zwei]\n"));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(says), "{e}");
+    }
+}
+
 /// Without `zum` the rate of the day that is shown counts, in a course that of each of its days.
 #[test]
 fn rates_follow_the_day() {

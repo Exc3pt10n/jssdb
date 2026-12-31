@@ -1060,6 +1060,16 @@ impl Checker<'_> {
                     Some(_) => {}
                 }
             }
+            for (t, line, limit) in &plan.filters {
+                if plan.traits.len() > 1 && plan.traits.last().is_some_and(|(last, _)| last == t) {
+                    self.problem(&file, *line, format!("'{t}' steht in den Spalten. Die begrenzt 'zeigen', etwa zeigen: {{von: 202601, bis: 202712}}"));
+                    continue;
+                }
+                self.known(&file, "in dieser Planung das Merkmal", &(t.clone(), *line), &p.plan_traits(plan));
+                if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit) {
+                    self.problem(&file, if at == 0 { *line } else { at }, m);
+                }
+            }
             self.known(&file, "die Kennzahl", &plan.measure, &c.measures);
             if let Some(f) = p.measure(&plan.view.0, &plan.measure.0) {
                 if f.total.is_some() {
@@ -1211,19 +1221,22 @@ pub fn view_sql(p: &Project, view: &str, needed: &[&str], day: i64, reach: &Reac
         Some(q) => query_sql(p, q, &stored, day),
         None => union_sql(p, view, &stored, day),
     };
-    with_columns(p, with_masters(p, within(p, rows, &stored, reach), &stored, &with_needs(p, needed), day), needed)
+    with_columns(p, with_masters(p, within(p, rows, &stored, reach, &[]), &stored, &with_needs(p, needed), day), needed)
 }
 
-/// The rows within `reach`. Rights follow the `Stammdaten` of today, whatever day is shown, so
-/// that nobody sees more by choosing another one.
-fn within(p: &Project, base: String, stored: &Columns, reach: &Reach) -> String {
-    if *reach == Reach::All {
+/// The rows within `reach` that also meet `filters`. Both follow the `Stammdaten` of today, whatever
+/// day is shown: nobody sees more by choosing another one, and a planning is what its form shows.
+fn within(p: &Project, base: String, stored: &Columns, reach: &Reach, filters: &[(String, usize, Limit)]) -> String {
+    if *reach == Reach::All && filters.is_empty() {
         return base;
     }
     let columns: Vec<_> = stored.traits.iter().chain(&stored.measures).map(|c| ident(c)).collect();
     let joins = reach.joins("erlaubt");
-    let all = with_masters(p, base, stored, &reach.traits(), crate::report::today());
-    format!("(SELECT {} FROM {all} AS erlaubt{joins} WHERE {})", columns.join(", "), reach.condition(p))
+    let needed: Vec<_> = reach.traits().into_iter().chain(filters.iter().map(|f| f.0.as_str())).collect();
+    let all = with_masters(p, base, stored, &needed, crate::report::today());
+    // `check` has refused values that cannot be read. Nothing would meet them.
+    let limits: String = filters.iter().map(|(t, _, l)| format!(" AND {}", limit_sql(p, t, l).unwrap_or_else(|_| "1 = 0".into()))).collect();
+    format!("(SELECT {} FROM {all} AS erlaubt{joins} WHERE ({}){limits})", columns.join(", "), reach.condition(p))
 }
 
 /// In the query of a view: the day that is looked at.
@@ -1260,7 +1273,7 @@ pub fn plan_sql(p: &Project, name: &str, plan: &Planning, layers: &[&str], neede
     // One row for each combination, because each would be rounded when it is converted.
     let (difference, by) = (ident(Journal::DIFFERENCE), list[..list.len() - 1].join(", "));
     let base = format!("(SELECT {by}, SUM({difference}) AS {difference} FROM {} WHERE {} IN ({}) GROUP BY {by})", ident(&Journal::table(name)), ident(Journal::VERSION), layers.join(", "));
-    with_columns(p, with_masters(p, within(p, base, &stored, reach), &stored, &with_needs(p, needed), day), needed)
+    with_columns(p, with_masters(p, within(p, base, &stored, reach, &plan.filters), &stored, &with_needs(p, needed), day), needed)
 }
 
 fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], day: i64) -> String {
