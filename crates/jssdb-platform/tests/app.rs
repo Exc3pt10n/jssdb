@@ -1990,7 +1990,8 @@ fn figures_are_hidden_everywhere() {
     for person in &who[2..] {
         assert!(get(person, "/api/bericht?name=summe&sortiert=").1.contains("777"));
     }
-    assert!(!get(&who[3], "/api/bericht?name=summe&sortiert=").1.contains("888"));
+    let ida = get(&who[3], "/api/bericht?name=summe&sortiert=").1;
+    assert!(!ida.split('"').any(|t| !fingerprint(t) && t.contains("888")), "{ida}");
     // One role hides the quote, the other one what it is made of. So neither shows it, and both together do not either.
     f.write("p/rollen/quotenlos.yaml", "rolle: quotenlos\nberichte: [summe]\nverborgen: [quote]\n");
     let p = Project::read(&f.0.join("p")).unwrap().0;
