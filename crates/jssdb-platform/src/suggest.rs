@@ -111,6 +111,11 @@ fn total_of(name: &str, over: Option<&str>) -> Option<String> {
     (is_rate(name) || any(&["temperatur", "feuchte"], &["temperatur", "feuchte", "auslastung"])).then(|| "durchschnitt".into())
 }
 
+/// Whether a column says in what the numbers beside it are measured.
+fn says_unit(name: &str) -> bool {
+    name.split('_').any(|p| p.ends_with("einheit") || p.ends_with("waehrung") || ["unit", "uom", "currency"].contains(&p))
+}
+
 fn all(values: &[&str], ty: Type, format: &Format) -> bool {
     values.iter().all(|v| value(v, ty, format).is_some())
 }
@@ -643,6 +648,10 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     if !rates.is_empty() {
         s.questions.push(format!("Summen über {} ergeben vermutlich keinen Sinn. Ich nehme den Durchschnitt, und im Bericht fehlen sie. Stimmt das?", rates.join(", ")));
     }
+    let units: Vec<_> = traits.iter().filter(|t| t.ty == Type::TEXT && says_unit(&t.name)).map(|t| t.name.as_str()).collect();
+    if let [unit] = units[..] && !measures.is_empty() {
+        s.questions.push(format!("'{unit}' nennt vermutlich eine Einheit. Für welche Zahlen gilt sie? Mit 'einheit: {{merkmal: {unit}}}' bei der Kennzahl werden verschiedene Einheiten nicht zusammengezählt"));
+    }
     let sums: Vec<&&Column> = measures.iter().filter(|m| !is_rate(&m.name)).collect();
 
     // The month that is one already.
@@ -808,6 +817,12 @@ mod tests {
         assert_eq!([of("lagerbestand"), of("zaehlerstand"), of("bestandswert")], ["{letzter: tag}"; 3]);
         assert_eq!([of("spitze_kw"), of("temperatur_c"), of("einzelpreis"), of("umsatz"), of("gegenstaende")], ["maximum", "durchschnitt", "durchschnitt", "", ""]);
         assert_eq!(total_of("bestand", None), None);
+    }
+
+    #[test]
+    fn units_are_recognized() {
+        let found = ["einheit", "mengeneinheit", "waehrung", "unit", "einheitspreis", "unit_price_eur", "community"].map(says_unit);
+        assert_eq!(found, [true, true, true, true, false, true, false]);
     }
 
     #[test]

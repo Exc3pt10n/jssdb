@@ -16,6 +16,38 @@ const TOO_LARGE: &str = "eine Summe wird zu groß";
 /// More rows would take seconds and gigabytes.
 const MAX_PARTS: usize = 10_000_000;
 
+/// A `Kennzahl` that is more than a sum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Figure {
+    pub name: String,
+    pub total: Total,
+    /// The `Merkmal` with its unit.
+    pub unit: Option<String>,
+}
+
+/// The unit of a cell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Unit {
+    /// Without a value.
+    Nothing,
+    /// NULL if nobody knows it.
+    One(Value),
+    Several,
+}
+
+/// Units for lines by their number, then by the values across.
+pub type Units = Vec<(String, Vec<Vec<Unit>>)>;
+
+impl Unit {
+    fn with(self, other: Unit) -> Unit {
+        match (self, other) {
+            (Unit::Nothing, u) | (u, Unit::Nothing) => u,
+            (a, b) if a == b => a,
+            _ => Unit::Several,
+        }
+    }
+}
+
 /// What is known about a `Kennzahl` for each row of the query.
 struct Parts {
     name: String,
@@ -28,13 +60,41 @@ struct Parts {
     /// Instead of `rows` what the database computed for lines with so many keys, by these and the
     /// value across. An average is its count and its sum.
     levels: BTreeMap<usize, BTreeMap<Key, Vec<Value>>>,
+    /// The units, in the same ways.
+    has_unit: bool,
+    unit_rows: Vec<Unit>,
+    unit_levels: BTreeMap<usize, BTreeMap<Key, Unit>>,
+}
+
+/// The unit for each combination of the `keys`.
+fn units(name: &str, unit: &str, keys: &[String], from: &str, db: &Database) -> Result<BTreeMap<Key, Unit>, String> {
+    let (list, by) = grouped(keys);
+    let u = ident(unit);
+    let sql = format!(
+        "SELECT {list}COUNT(DISTINCT {u}) AS jssdb_anzahl, MIN({u}) AS jssdb_einheit, MAX(CASE WHEN {u} IS NULL THEN 1 ELSE 0 END) AS jssdb_leer \
+         FROM {from} AND {} IS NOT NULL{by}", ident(name));
+    Ok(query(&sql, db)?.rows.into_iter().map(|mut r| {
+        let found = r.split_off(keys.len());
+        let unit = match found[..] {
+            [Value::Int64(0), _, Value::Null] => Unit::Nothing,
+            [Value::Int64(0), ..] | [Value::Int64(1), _, Value::Int64(0)] => Unit::One(found[1].clone()),
+            _ => Unit::Several,
+        };
+        (Key(r), unit)
+    }).collect())
+}
+
+/// The keys for the beginning of a `SELECT`, and to group by them.
+fn grouped(keys: &[String]) -> (String, String) {
+    let list = keys.join(", ");
+    if keys.is_empty() { (String::new(), String::new()) } else { (format!("{list}, "), format!(" GROUP BY {list}")) }
 }
 
 /// The value for each line that has only the first `keep` of the `down` keys.
 fn level(name: &str, total: &Total, traits: &[String], keep: usize, down: usize, from: &str, db: &Database) -> Result<BTreeMap<Key, Vec<Value>>, String> {
     let keys: Vec<String> = traits[..keep].iter().chain(&traits[down..]).cloned().collect();
     let m = ident(name);
-    let (list, by) = if keys.is_empty() { (String::new(), String::new()) } else { (format!("{}, ", keys.join(", ")), format!(" GROUP BY {}", keys.join(", "))) };
+    let (list, by) = grouped(&keys);
     let (from, m) = match &total.over {
         None => (from.to_string(), m),
         Some((over, _)) => {
@@ -55,6 +115,7 @@ fn level(name: &str, total: &Total, traits: &[String], keep: usize, down: usize,
     let figure = match total.fold {
         Fold::Average => format!("COUNT({m}) AS jssdb_anzahl, SUM({m}) AS jssdb_ergebnis"),
         Fold::Min => format!("MIN({m}) AS jssdb_ergebnis"),
+        Fold::Sum => format!("SUM({m}) AS jssdb_ergebnis"),
         Fold::Max | Fold::Last => format!("MAX({m}) AS jssdb_ergebnis"),
     };
     let found = query(&format!("SELECT {list}{figure} FROM {from}{by}"), db)?;
@@ -76,6 +137,7 @@ fn behind(name: &str, total: &Total, traits: &[String], rows: &[Vec<Value>], fro
         (None, Fold::Average) => format!("COUNT({m}) AS jssdb_anzahl, SUM({m}) AS jssdb_wert"),
         (None, Fold::Max) => format!("COUNT({m}) AS jssdb_anzahl, MAX({m}) AS jssdb_wert"),
         (None, Fold::Min) => format!("COUNT({m}) AS jssdb_anzahl, MIN({m}) AS jssdb_wert"),
+        (None, Fold::Sum) => format!("COUNT({m}) AS jssdb_anzahl, SUM({m}) AS jssdb_wert"),
         _ => format!("SUM({m}) AS jssdb_wert"),
     };
     let by = by.join(", ");
@@ -116,20 +178,32 @@ impl Totals {
     /// `down` of the `traits` make a line. If lines are only put together to sums over its last ones,
     /// `prefixes` says how many are left in each: the database computes these much faster.
     #[allow(clippy::too_many_arguments)]
-    pub fn read(traits: &[String], down: usize, prefixes: Option<&[usize]>, wanted: &[(&str, &Total)], rows: &mut [Vec<Value>], fields: &[Field], from: &str, db: &Database) -> Result<Totals, String> {
+    pub fn read(traits: &[String], down: usize, prefixes: Option<&[usize]>, wanted: &[Figure], rows: &mut [Vec<Value>], fields: &[Field], from: &str, db: &Database) -> Result<Totals, String> {
         let mut parts: Vec<Parts> = Vec::new();
-        for (name, total) in wanted {
+        let across = &traits[down..];
+        for Figure { name, total, unit } in wanted {
             let (levels, found) = match prefixes {
                 Some(lengths) => (lengths.iter().map(|n| Ok((*n, level(name, total, traits, *n, down, from, db)?))).collect::<Result<_, String>>()?, Vec::new()),
                 None => (BTreeMap::new(), behind(name, total, traits, rows, from, db)?),
             };
+            let (mut unit_rows, mut unit_levels) = (Vec::new(), BTreeMap::new());
+            if let Some(unit) = unit {
+                if let Some(lengths) = prefixes {
+                    for n in lengths {
+                        unit_levels.insert(*n, units(name, unit, &[&traits[..*n], across].concat(), from, db)?);
+                    }
+                } else {
+                    let found = units(name, unit, traits, from, db)?;
+                    unit_rows = rows.iter().map(|r| found.get(&Key(r[..traits.len()].to_vec())).cloned().unwrap_or(Unit::Nothing)).collect();
+                }
+            }
             let column = fields.iter().position(|f| f.name == *name).ok_or_else(|| format!("'{name}' fehlt"))?;
             for (i, r) in rows.iter_mut().enumerate() {
                 if r[column] != Value::Null {
                     r[column] = Value::Int64(i as i64);
                 }
             }
-            parts.push(Parts { name: name.to_string(), fold: total.fold, counted: total.over.is_none(), rows: found, levels });
+            parts.push(Parts { name: name.to_string(), fold: total.fold, counted: total.over.is_none(), rows: found, levels, has_unit: unit.is_some(), unit_rows, unit_levels });
         }
         let sets = if parts.is_empty() { Vec::new() } else { (0..rows.len() as u32).map(|i| vec![i]).collect() };
         Ok(Totals { parts, columns: Vec::new(), sets: RefCell::new(sets) })
@@ -168,7 +242,7 @@ impl Totals {
     }
 
     /// Put the values in place of the sets, also into `fields`, since an average has more places.
-    pub fn finish(&self, lines: &mut [Line], across: Option<&[Value]>, fields: &mut [Field]) -> Result<(), String> {
+    pub fn finish(&self, lines: &mut [Line], across: Option<&[Value]>, fields: &mut [Field]) -> Result<Units, String> {
         let types: Vec<Field> = fields.to_vec();
         for (i, f) in fields.iter_mut().enumerate() {
             if self.at(i).is_some_and(|p| p.fold == Fold::Average) {
@@ -176,16 +250,34 @@ impl Totals {
             }
         }
         let sets = self.sets.borrow();
+        let mut out: Units = self.parts.iter().filter(|p| p.has_unit).map(|p| (p.name.clone(), Vec::new())).collect();
         for (keys, cells) in lines {
+            out.iter_mut().for_each(|u| u.1.push(vec![Unit::Nothing; cells.len() / types.len()]));
             for (i, cell) in cells.iter_mut().enumerate() {
                 let (Some(p), Value::Int64(id)) = (self.at(i), &*cell) else { continue };
                 let more = places(fields[i % types.len()].meaning) - places(types[i % types.len()].meaning);
+                let key = || Key(keys.iter().cloned().chain(across.map(|a| a[i / types.len()].clone())).collect());
+                if p.has_unit {
+                    let unit = if p.levels.is_empty() {
+                        sets[*id as usize].iter().map(|r| p.unit_rows[*r as usize].clone()).fold(Unit::Nothing, Unit::with)
+                    } else {
+                        p.unit_levels.get(&keys.len()).and_then(|l| l.get(&key())).cloned().unwrap_or(Unit::Nothing)
+                    };
+                    let several = unit == Unit::Several;
+                    if let Some((_, lines)) = out.iter_mut().find(|u| u.0 == p.name) && let Some(line) = lines.last_mut() {
+                        line[i / types.len()] = unit;
+                    }
+                    if several {
+                        *cell = Value::Null;
+                        continue;
+                    }
+                }
                 if p.levels.is_empty() {
                     *cell = p.value(&sets[*id as usize], more)?;
                     continue;
                 }
-                let key = keys.iter().cloned().chain(across.map(|a| a[i / types.len()].clone())).collect();
-                let found = p.levels.get(&keys.len()).and_then(|l| l.get(&Key(key)));
+                let key = key();
+                let found = p.levels.get(&keys.len()).and_then(|l| l.get(&key));
                 *cell = match found.map_or(&[][..], |f| f) {
                     [v] => v.clone(),
                     [Value::Int64(n), v] => mean(std::iter::once(v), *n, more)?,
@@ -193,7 +285,7 @@ impl Totals {
                 };
             }
         }
-        Ok(())
+        Ok(out)
     }
 }
 
@@ -227,6 +319,9 @@ impl Parts {
         if self.counted {
             let rows: i64 = all.iter().map(|(n, _)| i64::from(*n)).sum();
             let all: Vec<_> = all.into_iter().map(|(n, v)| (n, v.clone())).collect();
+            if self.fold == Fold::Sum {
+                return all.iter().try_fold(Value::Null, |sum, a| add(&sum, &a.1)).ok_or(TOO_LARGE.into());
+            }
             return match self.fold {
                 Fold::Max => Ok(largest(&all, true)),
                 Fold::Min => Ok(largest(&all, false)),

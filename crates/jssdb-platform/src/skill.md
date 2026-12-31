@@ -144,6 +144,8 @@ aus: umrechnungen/absatz.sql
 
 Kennzahlen werden summiert. Bei Beständen, Preisen, Temperaturen und Spitzenwerten ist das falsch, dort steht `zusammenfassen`: `durchschnitt`, `maximum` oder `minimum` über alle Zeilen, oder über ein Merkmal, etwa `{letzter: tag}` für einen Bestand und `{maximum: zeitpunkt}` für die Spitze einer Anlage aus mehreren Zählern. Frag den Nutzer, wenn es nicht klar ist. Planen und `kumuliert` gehen damit nicht.
 
+Haben die Zeilen einer Kennzahl verschiedene Einheiten oder Währungen, dann steht dort `einheit: {merkmal: mengeneinheit}` mit dem Merkmal, das sie nennt, auch aus Stammdaten. Im Bericht steht dann `*`, wo sonst verschiedene Einheiten summiert würden. Umgerechnet wird nur im SQL der Tabelle.
+
 ```yaml
 # tabellen/produkte.yaml
 tabelle: produkte

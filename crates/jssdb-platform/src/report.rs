@@ -5,9 +5,9 @@ use crate::check::{limit_sql, running, texts, view_sql};
 use crate::database::{ident, query};
 use crate::formula;
 use crate::hierarchy::Tree;
-use crate::model::{How, Limit, Project, Report, Sort, Total, Type};
+use crate::model::{How, Limit, Project, Report, Sort, Type};
 use crate::planning::{Key, planned_by};
-use crate::total::Totals;
+use crate::total::{Figure, Totals, Unit};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
 use jssdb_types::{Field, Value};
@@ -34,6 +34,8 @@ pub struct Pivot {
     pub hierarchy: Option<usize>,
     /// For each line its depth in the hierarchy, and whether it is a node. Empty without one.
     pub places: Vec<(usize, bool)>,
+    /// For a `Kennzahl` with different units the one of each line and value across.
+    units: Vec<(String, Vec<Vec<Unit>>, Field)>,
 }
 
 /// Today in UTC, in days since 1970-01-01.
@@ -248,10 +250,10 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         }
     }
     let measures: Vec<&str> = r.measures.iter().map(|(m, _)| m.as_str()).chain(hidden.iter().copied()).collect();
-    let special: Vec<(&str, &Total)> = measures.iter().filter_map(|m| Some((*m, p.total(&r.view.0, m)?))).collect();
+    let special: Vec<Figure> = measures.iter().filter_map(|m| p.figure(&r.view.0, m)).collect();
     // Of what does not add up, the query only says whether there is a value.
     let sums = measures.iter().map(|m| {
-        let sum = if special.iter().any(|s| s.0 == *m) { "MAX" } else { "SUM" };
+        let sum = if special.iter().any(|s| s.name == *m) { "MAX" } else { "SUM" };
         format!("{sum}({0}) AS {0}", ident(m))
     });
     let select: Vec<_> = traits.iter().cloned().chain(sums).collect();
@@ -263,7 +265,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     for (t, _, limit) in &r.filters {
         within.push_str(&format!(" AND {}", limit_sql(p, t, limit).map_err(|e| e.1)?));
     }
-    let over = special.iter().filter_map(|s| s.1.over.as_ref()).map(|o| o.0.as_str());
+    let over = special.iter().flat_map(|s| s.total.over.as_ref().map(|o| &o.0).into_iter().chain(&s.unit)).map(String::as_str);
     let read: Vec<_> = needed.iter().chain(&more).copied().chain(over).collect();
     let from = format!("{} AS sicht WHERE {within}", view_sql(p, &r.view.0, &read, day));
     let mut result = query(&format!("SELECT {select} FROM {from} GROUP BY {by} ORDER BY {by}"), db)?;
@@ -342,7 +344,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         places.clear();
     }
     let mut measures = fields[all..].to_vec();
-    totals.finish(&mut lines, r.column.as_ref().map(|_| &across[..]), &mut measures)?;
+    let units = totals.finish(&mut lines, r.column.as_ref().map(|_| &across[..]), &mut measures)?;
     let mut layout = formula::Layout { across: r.column.is_some(), rows, starts: &starts, lines: &mut lines, fields: &mut measures };
     r.computed.iter().try_for_each(|c| layout.add(c))?;
     hidden.iter().for_each(|m| layout.remove(m));
@@ -355,6 +357,10 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         lines,
         hierarchy,
         places,
+        units: units.into_iter().map(|(of, all)| {
+            let ty = p.figure(&r.view.0, &of).and_then(|f| p.traits.get(&f.unit?)).map_or(Type::TEXT, |t| t.ty);
+            (of, all, ty.field("einheit", true))
+        }).collect(),
     })
 }
 
@@ -576,6 +582,29 @@ impl Pivot {
         self.column.as_ref().map_or(String::new(), |c| show_with(c, v, &self.texts[self.rows.len()]))
     }
 
+    /// The unit of a cell, if units differ within the report. `Err` is what stands
+    /// there instead of a sum of several ones.
+    pub fn unit(&self, line: usize, cell: usize) -> Result<Option<String>, &'static str> {
+        let count = self.measures.len();
+        let Some((_, all, field)) = self.units.iter().find(|u| u.0 == self.measures[cell % count].name) else { return Ok(None) };
+        match &all[line][cell / count] {
+            Unit::One(Value::Null) => Ok(Some("(ohne Einheit)".into())),
+            Unit::One(v) => Ok(Some(field.show(v))),
+            Unit::Nothing => Ok(None),
+            Unit::Several => Err("*"),
+        }
+    }
+
+    /// A cell as people read it: with its unit, or `*` instead of a sum of different units.
+    pub fn cell(&self, line: usize, cell: usize) -> String {
+        let shown = show_measure(&self.measures[cell % self.measures.len()], &self.lines[line].1[cell]);
+        match self.unit(line, cell) {
+            Ok(None) => shown,
+            Ok(Some(unit)) => format!("{shown} {unit}"),
+            Err(instead) => instead.into(),
+        }
+    }
+
     /// As a table of characters.
     pub fn to_text(&self) -> String {
         let mut table = vec![self.headings(|f| f.name.clone())];
@@ -584,7 +613,7 @@ impl Pivot {
             if let (Some(at), Some((level, _))) = (self.hierarchy.filter(|at| *at < keys.len()), self.places.get(i)) {
                 head[at].insert_str(0, &"  ".repeat(*level));
             }
-            table.push(head.into_iter().chain(self.measures.iter().cycle().zip(cells).map(|(f, v)| show_measure(f, v))).collect());
+            table.push(head.into_iter().chain((0..cells.len()).map(|c| self.cell(i, c))).collect());
         }
         let width = |i: usize| table.iter().map(|l: &Vec<String>| l[i].chars().count()).max().unwrap_or(0);
         let widths: Vec<_> = (0..table[0].len()).map(width).collect();

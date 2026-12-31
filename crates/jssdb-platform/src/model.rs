@@ -133,6 +133,7 @@ pub enum Fold {
     Min,
     /// The value of the last day, for example.
     Last,
+    Sum,
 }
 
 /// `zusammenfassen`: how a `Kennzahl` becomes one value for several rows, other than by a sum.
@@ -157,6 +158,8 @@ pub struct Field {
     pub label: String,
     pub update: Update,
     pub unit: Option<String>,
+    /// The `Merkmal` that says the unit, if rows have different ones.
+    pub unit_of: Option<(String, usize)>,
     pub total: Option<Total>,
 }
 
@@ -857,6 +860,14 @@ impl Reader<'_> {
         found
     }
 
+    /// `einheit: kg` or `{merkmal: einheit}`.
+    fn unit(&mut self) -> (Option<String>, Option<(String, usize)>) {
+        let Some(Node { value: Value::Map(entries), line }) = self.get("einheit") else { return (self.text("einheit").map(|t| t.0), None) };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["merkmal"]);
+        (None, inner.required("merkmal"))
+    }
+
     /// `zusammenfassen: maximum` or `{letzter: stichtag}`.
     fn total(&mut self) -> Option<Total> {
         const NAMES: [(&str, Option<Fold>); 5] = [
@@ -927,13 +938,13 @@ impl Reader<'_> {
                 inner.problem(n.line, "'spalte' und 'aus_dateiname' gehen nicht zusammen");
             }
             let heading = inner.text("spalte").map_or(name.clone(), |t| t.0);
-            let unit = inner.text("einheit").map(|t| t.0);
+            let (unit, unit_of) = inner.unit();
             let total = inner.total();
             let label = inner.text("bezeichnung").map_or(String::new(), |t| t.0);
             let update = inner.one_of("aktualisieren", &[("ueberschreiben", Update::Overwrite), ("addieren", Update::Add)]);
             let update = update.unwrap_or(Update::Overwrite);
             if let Some(ty) = ty {
-                fields.push(Field { name, ty, line, heading, label, from_name, update, unit, total });
+                fields.push(Field { name, ty, line, heading, label, from_name, update, unit, unit_of, total });
             }
         }
         fields

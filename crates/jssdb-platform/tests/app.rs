@@ -325,6 +325,14 @@ fn all_mistakes_are_reported_with_file_and_line() {
     ] {
         assert!(e.contains(part), "{part}\n\n{e}");
     }
+    // The plugin of AICA reads these lines, so each must be `file:line: message`.
+    let lines: Vec<&str> = e.lines().filter(|l| l.contains(".yaml") || l.contains(".sql")).collect();
+    assert!(lines.len() >= 6, "{e}");
+    for l in lines {
+        let mut parts = l.splitn(3, ':');
+        let (file, line, message) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap_or(""));
+        assert!(f.0.join("p").join(file).is_file() && line.parse::<usize>().is_ok_and(|n| n > 0) && message.starts_with(' '), "{l}");
+    }
 }
 
 #[test]
@@ -2774,6 +2782,58 @@ Summe           27   14,33
     f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nzeilen: [tag]\nkennzahlen: [bestand]\n");
     f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [ort, tag]\nkennzahl: bestand\nversionen: [plan]\n");
     assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("lässt sich nicht planen"));
+}
+
+/// Rows with different units: a sum over several of them would mean nothing.
+#[test]
+fn different_units_are_not_summed() {
+    let f = Folder::new("units");
+    f.write("p/daten/v.csv", "monat,zaehler,einheit,menge\n202701,A,kWh,10\n202701,B,m3,5\n202702,A,kWh,20\n202702,B,m3,\n202702,C,,7\n202703,A,kWh,1\n");
+    f.write("p/tabellen/v_roh.yaml", "tabelle: v_roh\nart: rohdaten\ndatei: daten/v.csv\nfelder:\n  monat: ganzzahl\n  zaehler: text\n  einheit: text\n  menge: ganzzahl\n");
+    f.write("p/tabellen/v.yaml", "tabelle: v\nart: bewegungen\nmerkmale: [monat, zaehler, einheit]\nkennzahlen:
+  menge: {typ: ganzzahl, einheit: {merkmal: einheit}}
+  spitze: {typ: ganzzahl, einheit: {merkmal: einheit}, zusammenfassen: maximum}
+  zahl: ganzzahl\naus: umrechnungen/v.sql\n");
+    f.write("p/umrechnungen/v.sql", "SELECT monat, zaehler, einheit, menge, menge AS spitze, menge AS zahl FROM v_roh");
+    f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\n");
+    f.write("p/merkmale/zaehler.yaml", "merkmal: zaehler\ntyp: text\n");
+    f.write("p/merkmale/einheit.yaml", "merkmal: einheit\ntyp: text\n");
+    f.write("p/hierarchien/baum.yaml", "hierarchie: baum\nmerkmal: zaehler\nbaum: {Alles: {Strom: [A], Rest: [B, C]}}\n");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [v]\n");
+    let report = |more: &str| {
+        f.write("p/berichte/b.yaml", format!("bericht: b\nsicht: s\n{more}\n"));
+        f.ok(&["ausfuehren", "@p"]);
+        f.ok(&["bericht", "@p", "b"])
+    };
+    // An unknown unit is different from every other one. A row without a value does not count.
+    assert_eq!(report("zeilen: [monat]\nkennzahlen: [menge, spitze, zahl]\nberechnet: {doppelt: {formel: 2 * menge, nachkommastellen: 0}}"), "\
+monat   menge  spitze  zahl  doppelt
+202701      *       *    15
+202702      *       *    27
+202703  1 kWh   1 kWh     1        2
+");
+    assert_eq!(report("zeilen: [zaehler]\nspalten: monat\nkennzahlen: [menge]\nzwischensummen: ja"), "\
+zaehler  202701            202702  202703
+A        10 kWh            20 kWh   1 kWh
+B          5 m3
+C                7 (ohne Einheit)
+Summe         *                 *   1 kWh
+");
+    assert_eq!(report("zeilen: [baum]\nkennzahlen: [menge]"), "\
+baum                menge
+Alles                   *
+  Strom            31 kWh
+    A              31 kWh
+  Rest                  *
+    B                5 m3
+    C    7 (ohne Einheit)
+");
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [monat, zaehler]\nkennzahl: menge\nversionen: [plan]\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("lässt sich nicht planen"));
+    fs::remove_file(f.0.join("p/planungen/plan.yaml")).unwrap();
+    f.change("p/tabellen/v.yaml", "menge: {typ: ganzzahl, einheit: {merkmal: einheit}}", "menge: {typ: ganzzahl, einheit: {merkmal: einheitt}}");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("das 'menge' braucht, meinst du 'einheit'"), "{e}");
 }
 
 /// Every line of random reports against the rows that it stands for.

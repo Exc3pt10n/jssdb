@@ -525,10 +525,10 @@ impl Web {
                 let reach = report_reach(&p, name, person)?;
                 let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?.total();
                 let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
-                let sums = found.lines.last().map_or(&[][..], |(_, cells)| cells);
-                let one = |(f, v)| list([text(&measure_label(&p, &shown.view.0, &shown.computed, &Field::clone(f).name)), text(&show_measure(f, v))]);
+                let last = found.lines.len().checked_sub(1);
+                let one = |(i, f): (usize, &Field)| last.map(|l| list([text(&measure_label(&p, &shown.view.0, &shown.computed, &f.name)), text(&found.cell(l, i))]));
                 (JSON, format!("{{\"titel\":{},\"filter\":{},\"summen\":{}}}", text(&shown.title),
-                    list(filters_text(&p, &shown).iter().map(|f| text(f))), list(found.measures.iter().zip(sums).map(one))))
+                    list(filters_text(&p, &shown).iter().map(|f| text(f))), list(found.measures.iter().enumerate().filter_map(one))))
             }
             ("GET", "/api/werte") => {
                 let (p, db) = snapshot();
@@ -892,7 +892,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
     let line = |(i, (keys, cells)): (usize, &(Vec<Value>, Vec<Value>))| {
         let is_sum = keys.len() < r.rows.len();
         let keys = list(r.head(keys).iter().map(|k| text(k)));
-        let cells = list(r.measures.iter().cycle().zip(cells).map(|(f, v)| text(&show_measure(f, v))));
+        let cells = list((0..cells.len()).map(|c| text(&r.cell(i, c))));
         let place = r.places.get(i).map_or(String::new(), |(level, node)| format!(",{level},{node}"));
         format!("[{keys},{cells},{is_sum}{place}]")
     };

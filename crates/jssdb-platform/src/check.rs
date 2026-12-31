@@ -4,11 +4,12 @@ use crate::access::EVERYTHING;
 use crate::build::{ERRORS, STATE, journal_schema, table_schema};
 use crate::database::{check_insert, describe, ident, query};
 use crate::allowed::Domain;
+use crate::total::Figure;
 use crate::calendar::{Derived, Part};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Computed, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, hint};
+use crate::model::{Computed, Fold, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::{Meaning, Value};
@@ -62,11 +63,21 @@ impl Project {
         self.traits.get(name).is_some_and(|t| matches!(t.ty.meaning, Meaning::Date | Meaning::Timestamp))
     }
 
-    /// How a `Kennzahl` of a view becomes one value for several rows, if not by a sum.
-    pub fn total(&self, view: &str, measure: &str) -> Option<&Total> {
+    /// How a `Kennzahl` of a view becomes one value for several rows, if not simply by a sum.
+    pub fn figure(&self, view: &str, measure: &str) -> Option<Figure> {
+        let f = self.measure(view, measure)?;
+        let sum = Total { fold: Fold::Sum, over: None };
+        (f.total.is_some() || f.unit_of.is_some()).then(|| Figure {
+            name: measure.into(),
+            total: f.total.clone().unwrap_or(sum),
+            unit: f.unit_of.as_ref().map(|u| u.0.clone()),
+        })
+    }
+
+    fn measure(&self, view: &str, measure: &str) -> Option<&crate::model::Field> {
         let tables = self.views.get(view).into_iter().flat_map(|v| &v.tables);
         let mut fields = tables.filter_map(|(t, _)| self.tables.get(t)).flat_map(|t| &t.fields);
-        fields.find(|f| f.name == measure)?.total.as_ref()
+        fields.find(|f| f.name == measure)
     }
 
     fn stored_columns(&self, view: &str) -> Columns {
@@ -523,13 +534,16 @@ impl Checker<'_> {
                             if *types.entry(&f.name).or_insert(f.ty) != f.ty {
                                 self.problem(&file, *line, format!("die Kennzahl '{}' hat in den Tabellen verschiedene Typen", f.name));
                             }
-                            let same = |t: Option<&Total>| t.map(|t| (t.fold, t.over.as_ref().map(|o| o.0.clone())));
-                            if same(p.total(name, &f.name)) != same(f.total.as_ref()) {
-                                self.problem(&file, *line, format!("die Kennzahl '{}' wird in den Tabellen verschieden zusammengefasst", f.name));
+                            let how = |f: &crate::model::Field| {
+                                let total = f.total.as_ref().map(|t| (t.fold, t.over.as_ref().map(|o| o.0.clone())));
+                                (total, f.unit_of.as_ref().map(|u| u.0.clone()))
+                            };
+                            if p.measure(name, &f.name).is_some_and(|first| how(first) != how(f)) {
+                                self.problem(&file, *line, format!("die Kennzahl '{}' hat in den Tabellen verschiedene Angaben bei 'zusammenfassen' oder 'einheit'", f.name));
                             }
-                            if let Some((over, at)) = f.total.as_ref().and_then(|t| t.over.as_ref()) && !known.contains(over) {
-                                let hint = hint(over, known.iter().map(String::as_str));
-                                self.problem(format!("tabellen/{table}.yaml"), *at, format!("die Sicht '{name}' kennt das Merkmal '{over}' nicht, über das '{}' zusammengefasst wird{hint}", f.name));
+                            for (of, at) in f.total.iter().filter_map(|t| t.over.as_ref()).chain(&f.unit_of).filter(|t| !known.contains(&t.0)) {
+                                let hint = hint(of, known.iter().map(String::as_str));
+                                self.problem(format!("tabellen/{table}.yaml"), *at, format!("die Sicht '{name}' kennt das Merkmal '{of}' nicht, das '{}' braucht{hint}", f.name));
                             }
                         }
                     }
@@ -662,8 +676,8 @@ impl Checker<'_> {
                 }
             }
             self.known(&file, "die Kennzahl", &plan.measure, &c.measures);
-            if p.total(&plan.view.0, &plan.measure.0).is_some() {
-                self.problem(&file, plan.measure.1, format!("'{}' lässt sich nicht planen, weil es sich nicht als Summe zusammenfasst und Eingaben verteilt würden", plan.measure.0));
+            if p.figure(&plan.view.0, &plan.measure.0).is_some() {
+                self.problem(&file, plan.measure.1, format!("'{}' lässt sich nicht planen, weil Summen darüber keinen Sinn ergeben, wegen 'zusammenfassen' oder verschiedener Einheiten", plan.measure.0));
             }
             if let Some(f) = journal_schema(p, plan).as_ref().and_then(|s| s.iter().find(|f| f.name == Journal::DIFFERENCE))
                 && f.ty != jssdb_types::DataType::Int64
@@ -699,8 +713,8 @@ pub fn columns(t: &Table) -> Vec<String> {
 /// Whether there is an order in which a running sum can run.
 pub fn running(p: &Project, r: &Report, c: &Computed) -> Result<(), String> {
     let nodes = r.rows.last().is_some_and(|(t, _)| p.hierarchies.contains_key(t));
-    if let How::Running(of) = &c.how && p.total(&r.view.0, of).is_some() {
-        return Err(format!("'{}' kann '{of}' nicht aufsummieren, weil sich '{of}' nicht als Summe zusammenfasst", c.name));
+    if let How::Running(of) = &c.how && p.figure(&r.view.0, of).is_some() {
+        return Err(format!("'{}' kann '{of}' nicht aufsummieren, weil '{of}' mehr als eine Summe ist", c.name));
     }
     if matches!(c.how, How::Running(_)) && r.column.is_none() && nodes {
         return Err(format!("'{}' läuft über das letzte Merkmal der Zeilen, und das kann keine Hierarchie sein. Setze ein Merkmal in die Spalten", c.name));

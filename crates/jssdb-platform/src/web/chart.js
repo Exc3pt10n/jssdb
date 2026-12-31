@@ -17,8 +17,24 @@ const MAX_SERIES = 8;
 const MAX_ALONG = { linien: 500, saeulen: 100, balken: 50 };
 const HEIGHT = 260;
 
-/** `"-1.234,50"` as a number, null for an empty cell. */
-const number = (shown) => (shown === "" ? null : Number(shown.replaceAll(".", "").replace(",", ".")));
+/** `"-1.234,50 kWh"` as a number, null for an empty cell or a sum of different units. */
+const number = (shown) => (shown === "" || shown === "*" ? null : Number(shown.split(" ")[0].replaceAll(".", "").replace(",", ".")));
+/** The unit behind a number. */
+const unitOf = (shown) => shown.split(" ").slice(1).join(" ");
+
+/** One plot for each unit, since they have nothing to do with each other. */
+function byUnit(plot, notes) {
+  const all = plot.series.flatMap((s) => s.shown);
+  if (all.includes("*")) notes.push("Wo * steht, kommen verschiedene Einheiten zusammen. Das fehlt im Diagramm.");
+  const units = [...new Set(all.filter((v) => v !== "" && v !== "*").map(unitOf))];
+  if (!units.some((u) => u)) return [plot];
+  return units.map((unit) => ({
+    ...plot,
+    axis: `${plot.axis} ${unit}`,
+    title: unit ? `${plot.title} (${unit})` : plot.title,
+    series: plot.series.map((s) => ({ ...s, shown: s.shown.map((v) => (v !== "*" && unitOf(v) === unit ? v : "")) })),
+  }));
+}
 
 /** The colour of a series by report and name. A filter must not give what remains another one. */
 const colours = new Map();
@@ -104,6 +120,7 @@ function plotsOf(kind, r) {
         : { axis: r.achsen[i], title, along: r.werte, of: r.zeilen.join(" · "), series: lines.map((l, n) => ({ name: names[n], shown: r.werte.map((_, w) => cell(l, w)) })) };
     });
   }
+  plots = plots.flatMap((p) => byUnit(p, notes));
   const size = (s) => s.shown.reduce((sum, v) => sum + Math.abs(number(v) ?? 0), 0);
   for (const p of plots) {
     // Such as a plan that nobody has begun.
