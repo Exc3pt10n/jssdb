@@ -130,6 +130,21 @@ regeln:                      # SQL conditions on the columns
 aus: umrechnungen/absatz.sql
 ```
 
+**Changes instead of rows.** Some sources deliver every change of a row, several of them at once, and also that a row is gone. Two columns of the query tell a `bestand` what that means. They are not stored, unless they are columns of the table as well:
+
+```yaml
+reihenfolge: nr       # the row with the largest value counts: a whole number, date or time
+geloescht: weg        # true: there is no row with this key any more
+```
+
+```sql
+SELECT auftrag, kunde, menge, nr, aenderung = 'D' AS weg FROM auftrag_roh
+```
+
+- `reihenfolge` holds within a delivery. Of two deliveries the later one counts, whatever its numbers say. Two different rows for one key with the same number are an error, and so is an empty number.
+- With `aktualisieren: addieren` every row is added, in this order. If a key comes back after it was deleted, it begins anew.
+- A deleted row needs only its key. That a key is deleted that is not there is no error. Tables that [follow](#following-changes) this one lose the row too.
+
 **Figures that do not add up.** A `Kennzahl` is summed unless `zusammenfassen` says otherwise:
 
 ```yaml
@@ -688,7 +703,7 @@ Everything said above about copies, `neu_ab`, passwords and backups holds here t
 ## What a run does
 
 1. **Deliveries.** [Databases](#databases-as-sources) are read as described above. If a file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
-2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
+2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing, unless `reihenfolge` names a column that gives it.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
 
 **Wrong data.** A line of a file that does not fit, because a value has another type or a column is missing, stops the run. With `falsche_zeilen: aussortieren` it goes to the table `plattform_fehler` instead, with file line, column, value and reason, and the run continues with a warning. `regeln` are checked for every new or changed row of a table. A row breaks a rule if the condition is false; an unknown result (NULL) does not. The message counts the rows and shows one.
