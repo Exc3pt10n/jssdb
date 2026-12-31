@@ -222,6 +222,7 @@ fn measure(args: &Args) -> Result<(), Failure> {
     let mut time = |bench: &Bench, layout: &str, kernels: &[Kernel], found: &mut Found| -> Result<(), Failure> {
         // Memory freed while converting keeps the system busy for a moment.
         std::thread::sleep(Duration::from_secs(1));
+        let begin = Instant::now();
         let mut pairs = vec![];
         for (i, q) in qs.iter().enumerate() {
             let (_, plan) = compile(&q.sql, bench)?;
@@ -234,6 +235,12 @@ fn measure(args: &Args) -> Result<(), Failure> {
                     return Err(format!("{} on {layout}, {}: wrong result", q.name, k.name()).into());
                 }
                 pairs.push((q, *k, plan.clone(), ms(compiling)));
+            }
+        }
+        // After a pause the processor needs a moment to get back to speed. The controls would be over by then.
+        while !pairs.is_empty() && begin.elapsed() < Duration::from_secs(1) {
+            for (_, k, plan, _) in &pairs {
+                bench.run(*k, plan)?;
             }
         }
         for (q, k, plan, compiling) in pairs {
