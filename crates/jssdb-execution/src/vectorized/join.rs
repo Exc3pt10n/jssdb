@@ -7,10 +7,8 @@
 //! ties by value.
 
 use super::*;
-use jssdb_jqir::JoinKind;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64};
-use std::sync::{Mutex, PoisonError};
 
 /// Finds the first build row for a key. Rows are stored plus one and 0 means none,
 /// because zeroed memory is free until it is used.
@@ -47,8 +45,12 @@ pub(super) struct JoinTable<'a> {
     /// The memory of all of this.
     held: Held<'a>,
     pub(super) kind: JoinKind,
-    /// Over the probe columns and then the build columns.
+    /// Over the left and then the right columns.
     pub(super) condition: Option<&'a Expr>,
+    /// Of a flipped join, whose build side is the left one: not 0 for the build rows that
+    /// found a match. Without a condition or output, that is only noted for the first row
+    /// of each key until the probing has ended.
+    marks: Option<Vec<AtomicU8>>,
 }
 
 /// Hash the keys of some rows, leaving out those with a NULL.
@@ -271,6 +273,9 @@ impl<'a> JoinTable<'a> {
     }
 
     pub(super) fn probe(&self, b: &Batch<'a>, o: VectorOptions, emit: Sink<'_, 'a>) -> Result<()> {
+        if let Some(marks) = &self.marks {
+            return self.probe_marking(marks, b, o, emit);
+        }
         if self.kind != JoinKind::Inner {
             return self.probe_rows(b, o, emit);
         }
@@ -289,7 +294,7 @@ impl<'a> JoinTable<'a> {
             _ => gather(c, *t, left),
         });
         let r = self.cols.iter().zip(&self.build_types).map(|(c, t)| gather(c, *t, right));
-        let (cols, len) = (l.chain(r).collect(), left.len());
+        let (cols, len) = (if self.marks.is_some() { r.chain(l).collect() } else { l.chain(r).collect() }, left.len());
         Batch { len, cols, sel: ones(len).into() }
     }
 
@@ -315,6 +320,56 @@ impl<'a> JoinTable<'a> {
         if l.is_empty() { Ok(()) } else { flush(&l, &r) }
     }
 
+    /// The pairs that also meet the condition.
+    fn hits(&self, mut pairs: Batch<'a>, o: VectorOptions) -> Result<Batch<'a>> {
+        if let Some(c) = self.condition {
+            let hit = Eval { batch: &pairs, sel: &pairs.sel, simd: o.simd }.eval(c)?;
+            let Data::Bool(bits) = &hit.data else { unreachable!("validated condition") };
+            pairs.sel = zip(&active(&pairs.sel, &hit.valid), bits, |x, y| x & y).into();
+        }
+        Ok(pairs)
+    }
+
+    /// A flipped join: note the build rows that match, and emit the pairs of a left join.
+    fn probe_marking(&self, marks: &[AtomicU8], b: &Batch<'a>, o: VectorOptions, emit: Sink<'_, 'a>) -> Result<()> {
+        // Most are often marked already, and reading them leaves the other CPUs' caches alone.
+        let mark = |row: u32| {
+            let m = &marks[row as usize];
+            if m.load(Ordering::Relaxed) == 0 {
+                m.store(1, Ordering::Relaxed);
+            }
+        };
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        let in_order = self.first_rows(b, &mut left, &mut right) && self.unique;
+        let outer = self.kind == JoinKind::Left;
+        if self.condition.is_none() && !outer {
+            right.iter().for_each(|row| mark(*row));
+            return Ok(());
+        }
+        self.each_pair(left, right, o.batch, &mut |left, right| {
+            let pairs = self.hits(self.pairs(b, left, right, in_order && left.len() == b.len), o)?;
+            k::for_each_set(&pairs.sel, |i| mark(right[i]));
+            // Semi and anti joins have nothing to emit yet, but a chain can be long.
+            emit(if outer { pairs } else { Batch { len: 0, cols: vec![], sel: vec![].into() } })
+        })
+    }
+
+    pub(super) fn marks(&self) -> &[AtomicU8] {
+        self.marks.as_deref().expect("only of flipped joins")
+    }
+
+    /// Up to `max` build rows from `start` on, those with a match or those without.
+    pub(super) fn marked(&self, start: usize, max: usize, matched: bool, more: &[Option<DataType>]) -> Option<Batch<'a>> {
+        let marks = &self.marks()[start..];
+        let len = max.min(marks.len());
+        let sel = k::pack(len, |i| (marks[i].load(Ordering::Relaxed) != 0) == matched);
+        if sel.iter().all(|w| *w == 0) {
+            return None;
+        }
+        let own = self.cols.iter().map(|c| c.slice(start, len));
+        Some(Batch { len, cols: own.chain(more.iter().map(|t| nulls(*t, len))).collect(), sel: sel.into() })
+    }
+
     /// The joins that depend on whether a probe row has a match at all.
     fn probe_rows(&self, b: &Batch<'a>, o: VectorOptions, emit: Sink<'_, 'a>) -> Result<()> {
         let mut matched = vec![0u64; b.len.div_ceil(64)];
@@ -326,12 +381,7 @@ impl<'a> JoinTable<'a> {
             left.iter().for_each(|i| set(*i));
         } else {
             self.each_pair(left, right, o.batch, &mut |left, right| {
-                let mut pairs = self.pairs(b, left, right, false);
-                if let Some(c) = self.condition {
-                    let hit = Eval { batch: &pairs, sel: &pairs.sel, simd: o.simd }.eval(c)?;
-                    let Data::Bool(bits) = &hit.data else { unreachable!("validated condition") };
-                    pairs.sel = zip(&active(&pairs.sel, &hit.valid), bits, |x, y| x & y).into();
-                }
+                let pairs = self.hits(self.pairs(b, left, right, false), o)?;
                 k::for_each_set(&pairs.sel, |i| set(left[i]));
                 if outer { emit(pairs) } else { Ok(()) }
             })?;
@@ -417,7 +467,90 @@ fn each_int(v: &Vector, rows: Range<usize>, mut f: impl FnMut(usize, i64)) {
 
 type Job<'j> = Box<dyn FnOnce() + Send + 'j>;
 
+/// Takes the output of pipelines that have none.
+struct Nothing;
+
+impl<'a> Partial<'a> for Nothing {
+    fn consume(&mut self, _: &Batch<'a>) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// How many times larger the right side must be for a flipped join. Inserting a row costs
+/// a few times as much as looking one up, but the left side is then no longer streamed.
+const FLIP: usize = 3;
+
 impl<'a> Exec<'a> {
+    /// Should a semi, anti or left join build on its left side? Looks at a few batches of
+    /// both, since only that tells what filters and joins leave.
+    pub(super) fn flip_pays(&self, left: &[Pipeline<'a>], right: &[Pipeline<'a>]) -> Result<bool> {
+        let batches = self.input_rows(right) / self.opts.batch;
+        if batches < 4 {
+            return Ok(false);
+        }
+        let few = (batches / 4).min(16);
+        let Some(l) = self.estimate(left, few, self.input_rows(right) / FLIP)? else { return Ok(false) };
+        Ok(self.estimate(right, few, (l * FLIP).max(4 * self.opts.batch))?.is_none())
+    }
+
+    /// About how many rows the pipelines yield, or `None` if more than `max`. Looks at `few`
+    /// batches of each.
+    fn estimate(&self, pipelines: &[Pipeline<'a>], few: usize, max: usize) -> Result<Option<usize>> {
+        let batch = self.opts.batch;
+        let mut sum = 0;
+        for p in pipelines {
+            let kept: Vec<_> = (0..p.batches(batch)).filter(|i| !p.pruned(*i, batch)).collect();
+            let few = few.min(kept.len());
+            let mut found = 0;
+            for i in 0..few {
+                self.cancel.check()?;
+                let Some(b) = p.read(kept[i * kept.len() / few], self.opts) else { continue };
+                let r = p.apply(0, b, self.opts, self.cancel, &mut |b| {
+                    found += k::count(&b.sel) as usize;
+                    // Any error ends it. A real one comes back when the pipeline runs.
+                    if sum + found * kept.len() / few > max { Err(Error::Cancelled) } else { Ok(()) }
+                });
+                if r.is_err() {
+                    return Ok(None);
+                }
+            }
+            sum += found * kept.len() / few.max(1);
+        }
+        Ok(Some(sum))
+    }
+
+    /// Run or prepare the probing of a flipped join.
+    pub(super) fn probe_flipped(&self, table: JoinTable<'a>, mut right: Vec<Pipeline<'a>>) -> Result<Vec<Pipeline<'a>>> {
+        let (kind, all_noted) = (table.kind, table.condition.is_some() || table.unique);
+        let nulls = if kind == JoinKind::Left { table.probe_types.clone() } else { vec![] };
+        let table = Arc::new(table);
+        right.iter_mut().for_each(|p| p.ops.push(Op::Probe(table.clone())));
+        let rest = |stage| Pipeline {
+            source: Source::Marked { table: table.clone(), matched: kind == JoinKind::Semi, nulls: nulls.clone() },
+            ops: vec![],
+            stage,
+        };
+        if kind == JoinKind::Left {
+            // Which rows found nothing is known once all others are through.
+            right.push(rest(right.iter().map(|p| p.stage + 1).max().unwrap_or(0)));
+            return Ok(right);
+        }
+        self.fold(&right, || Nothing)?;
+        if !all_noted {
+            let marks = table.marks();
+            self.by_rows(marks.len(), |rows| {
+                for i in rows.filter(|i| marks[*i].load(Ordering::Relaxed) == 1) {
+                    let mut row = table.next[i];
+                    while row != 0 {
+                        marks[row as usize - 1].store(2, Ordering::Relaxed);
+                        row = table.next[row as usize - 1];
+                    }
+                }
+            })?;
+        }
+        Ok(vec![rest(0)])
+    }
+
     /// Run `f` on pieces of `0..rows`, on several threads if that is worth it.
     fn by_rows(&self, rows: usize, f: impl Fn(Range<usize>) + Sync) -> Result<()> {
         let piece = self.opts.batch * MORSEL_BATCHES;
@@ -440,9 +573,8 @@ impl<'a> Exec<'a> {
     }
 
     /// The build side as whole columns with their memory, and its number of rows.
-    fn build_side(&self, right: &'a Node, types: &[Option<DataType>], read: &[bool]) -> Result<(Vec<Vector<'a>>, Held<'a>, usize)> {
-        let all = self.pipelines(right, read)?;
-        if let [Pipeline { source: Source::Table { cols, rows, .. }, ops }] = &all[..]
+    fn build_side(&self, all: Vec<Pipeline<'a>>, types: &[Option<DataType>]) -> Result<(Vec<Vector<'a>>, Held<'a>, usize)> {
+        if let [Pipeline { source: Source::Table { cols, rows, .. }, ops, .. }] = &all[..]
             && ops.is_empty()
         {
             // A whole table is used where it is.
@@ -451,10 +583,9 @@ impl<'a> Exec<'a> {
                 let v = read_column(c, 0, *rows);
                 if v.is_narrow() { v.settle(*rows, None, self.opts.simd) } else { v }
             });
-            // Except for texts, for which it needs an array of references, and narrow numbers.
-            let texts = cols.iter().flatten().filter(|c| matches!(c.data(), ColumnData::Utf8 { .. })).count();
+            // Except for narrow numbers.
             let narrow = cols.iter().flatten().filter(|c| read_column(c, 0, 0).is_narrow()).count();
-            let held = self.memory.hold(texts * rows * size_of::<Cow<str>>() + narrow * rows * 8)?;
+            let held = self.memory.hold(narrow * rows * 8)?;
             return Ok((cols.iter().map(read).collect(), held, *rows));
         }
         let parts = self.fold(&all, || self.collector(types))?;
@@ -542,22 +673,27 @@ impl<'a> Exec<'a> {
         spread(self.opts.threads, &|| !left().is_empty(), &work).into_iter().collect()
     }
 
-    /// `probe_rows` is an upper bound, to judge which index pays.
+    /// The table over the `side` that `input` yields. `probe_rows` is an upper bound, to
+    /// judge which index pays.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
         &self,
         on: &[(usize, usize)],
-        right: &'a Node,
+        side: &'a Node,
+        input: Vec<Pipeline<'a>>,
         read: &[bool],
         probe_rows: usize,
         probe_types: Vec<Option<DataType>>,
         build_types: Vec<Option<DataType>>,
+        flipped: bool,
     ) -> Result<JoinTable<'a>> {
-        let types = self.types(right)?;
+        let types = self.types(side)?;
         let gathered: Vec<_> = types.iter().zip(read).map(|(t, r)| r.then_some(*t)).collect();
-        let (cols, held, count) = self.build_side(right, &gathered, read)?;
+        let (cols, mut held, count) = self.build_side(input, &gathered)?;
         if count >= u32::MAX as usize {
             return Err(Error::ResourceLimit("join build side exceeds 2^32 rows".into()));
         }
+        held.add(if flipped { count } else { 0 })?;
         let probe_keys = on.iter().map(|(l, _)| *l).collect();
         let build_keys: Vec<usize> = on.iter().map(|(_, r)| *r).collect();
         let mut table = JoinTable {
@@ -574,17 +710,19 @@ impl<'a> Exec<'a> {
             held,
             kind: JoinKind::Inner,
             condition: None,
+            marks: flipped.then(|| atomics!(AtomicU8, count)),
         };
         if on.len() == 1 && types[table.build_keys[0]] == DataType::Int64 {
             let c = table.build_keys[0];
-            let known = self.int_bounds(right, c);
+            let known = self.int_bounds(side, c);
             let (min, range) = match known.map(|b| (b.0, range(b))) {
                 Some((min, range)) if range <= 2 * count as i128 => (min, range),
                 _ => self.key_range(&table.cols[c], count)?,
             };
             // Reordering moves every output column once and saves a lookup per probe.
             let moved = table.build_types.iter().flatten().count() * count;
-            let pays = range <= 2 * count as i128 + 1024 && moved <= probe_rows + count;
+            // Marks go by the place of the rows, and rows without a key count, too.
+            let pays = !flipped && range <= 2 * count as i128 + 1024 && moved <= probe_rows + count;
             if pays && self.store_by_key(&mut table, count, min, range as usize)? {
                 return Ok(table);
             }

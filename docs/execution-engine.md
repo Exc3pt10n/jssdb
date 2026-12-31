@@ -20,6 +20,12 @@ by one thread, in one pass per function.
 - If all grouping keys have known bounds or come from dictionaries, literals or small text columns, they
   are packed into one integer, with a code for NULL in each. `(product, month)` is then as cheap as one dense
   key. Other keys are kept as columns and found by hash.
+- The build side of a join is the right one. Semi, anti and left joins build on the left side instead if the right one
+  yields at least three times as many rows, judged from up to 16 batches of each side. Probing then marks the build
+  rows that found a match. The rows that this decides about, all of a semi or anti join and those without a match of a left
+  join, come from the marks in a later stage, which starts once all probing has ended.
+- `LIKE` on plain text searches the text of a whole batch at once for the longest part of the pattern, and checks only
+  the rows where it occurs.
 - A join on text that comes in dictionary codes looks up each string of the dictionary once, not each row.
 - Integer sums are kept in 64 bits. Only sums that leave this range get a second word.
 - Workers build a join index together through atomics. If the keys are dense and unique, the build
