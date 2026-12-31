@@ -403,10 +403,18 @@ impl Column {
         Ok(self.stats.null_count > 0)
     }
 
-    /// Not worth encoding again: neither loaded nor changed since it was written.
-    pub(crate) fn is_due(&self) -> bool {
+    /// Whether it may be worth encoding again. It is not if it is neither loaded nor changed since it was written.
+    /// Loads a changed one if it takes no more than `left` bytes, and counts them.
+    pub(crate) fn is_due(&self, left: &mut usize) -> bool {
         match &self.held {
-            Held::Stored(s) if s.loaded.get().is_none() => s.origin.added.is_some() && self.load().is_ok(),
+            Held::Stored(s) if s.loaded.get().is_none() => {
+                let bytes = self.heap_bytes();
+                let due = s.origin.added.is_some() && bytes <= *left && self.load().is_ok();
+                if due {
+                    *left -= bytes;
+                }
+                due
+            }
             _ => true,
         }
     }

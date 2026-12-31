@@ -359,6 +359,23 @@ A `DELETE` of 28M scattered rows at once is refused, in several steps it works.
 
 With 5M rows, which fit, eight of these queries take as long as before (best of 9 to 12 runs, differences in both directions within the spread of 5 to 10 %).
 
+### Through the platform
+
+31 December 2026, the same machine, limit and file: `rohdaten`, `bewegungen` computed from them with a check of each row, and 5,000 articles
+as a `bestand`. One run each. The sums are those that DuckDB finds in the file.
+
+| `jssdb app ...` | Seconds | Resident memory |
+|---|--:|--:|
+| `ausfuehren`, 60M rows for the first time | 145 | 446 MB |
+| `ausfuehren` with nothing new | 7 | 315 MB |
+| `ausfuehren`, a second delivery of 10M rows | 59 | 826 MB |
+| `ausfuehren` after a change of the model, 70M rows | 118 | 488 MB |
+| `bericht`, sums by article group or region | 3 | 335 MB |
+| `ausfuehren`, another file with 12M rows of three columns | 15 | 574 MB |
+
+Before, the file with 12M rows could not be loaded, neither with this limit nor with 16 GB, as the query that computes the table needed more than
+2 GiB. Where there is room, JSSDB takes it: with 16 GB the last run takes 18 s and 3.9 GB. 2M rows take as long as before (6.4 to 6.9 s for both).
+
 ## Joins and LIKE
 
 31 December 2026, a cloud machine with 4 threads, TPC-H-like queries (`measure_tpch`), medians of 5 to 9 runs in ms. The machine was

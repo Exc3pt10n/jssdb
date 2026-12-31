@@ -231,7 +231,7 @@ well, but panics if that fails.
   file, so it is slower. The other backends are not used for it. Every block is checked when it is read, as usual.
 - **Zones of a column in pieces** (the smallest and largest number of every 65,536 rows) are not in the file. The first query that
   filters, joins or groups by a number column reads it once completely to find them. They stay in memory until the file is closed.
-- **What a loader has no room for goes to a temporary file** (`Spool`). The parts of a CSV or Parquet file stay in memory up to two thirds of
+- **What a loader has no room for goes to a temporary file** (`Spool`). A value that repeats in all rows is kept once (`Spool::repeat`). The parts of a CSV or Parquet file stay in memory up to two thirds of
   the room, a third of the memory by default, and all further ones are written as they are. If there are any, text is encoded as `encode_text` would do it, by reading
   the parts once more, and the columns of the table refer to the parts. `create_table` and `replace_table` then write the table file
   piece by piece, reading text and columns with NULLs several times. The file has the same bytes as without a limit.

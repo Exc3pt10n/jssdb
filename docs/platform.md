@@ -1147,6 +1147,10 @@ npm test                             # or: npm test -- planning -g "two people"
 - A table that reads only tables, not `rohdaten`, is computed in full whenever one of them changes.
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
 - A `sicht` with a query is computed for every report and every day of a `verlauf`. With 400,000 relations of 20,000 made-up persons a report for one day took 0.5 seconds on a 4-core cloud machine, and 12 days of a course 1.7 seconds.
-- One path per table. All rows pass through memory as text, also those of Parquet files and databases.
+- Tables may be larger than the memory: CSV and Parquet files are read in pieces, and what a run computes goes to temporary files where it does not fit, see [the measurements](performance-results.md#through-the-platform). These still have to fit into memory:
+  - the rows that a new delivery adds to or changes in a `bestand`, together with all its keys. 12 million new rows took 6.5 GB.
+  - what a run reads from an Excel file, a database or a stream. With `neu_ab` that is only the new rows.
+  - the rows of a report, and the rows that a run sets aside.
+  - a file while `vorschlag` looks at it.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.
-- Columns of large tables are read from the database when a request needs them. Between requests they take at most half of the memory, see [loading on demand](storage-design.md#loading-on-demand).
+- Columns of large tables are read from the database when a request needs them. Between requests they take at most half of the memory, or of the limit that a container sets, see [loading on demand](storage-design.md#loading-on-demand).

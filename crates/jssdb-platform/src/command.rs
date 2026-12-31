@@ -484,7 +484,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             };
             let mut s = open(&database(project))?;
             // Each start makes room for the entries to come.
-            if s.log_bytes() > MAX_LOG {
+            if s.log_bytes() > MAX_LOG || s.is_log_too_large() {
                 s.checkpoint().map_err(|e| e.to_string())?;
             }
             // `serve` checks this too, but only after the message that all is well.
