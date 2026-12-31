@@ -236,7 +236,7 @@ impl Attributes {
 
 /// What is allowed but perhaps not meant or hard to read. Not in the form of mistakes, which programs look for.
 pub fn hints(p: &Project) -> Vec<String> {
-    let all = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(crate::twice::find(p));
+    let all = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p)).chain(crate::twice::find(p));
     all.map(|h| format!("Hinweis: In {}, Zeile {}: {}", h.file, h.line, h.message)).collect()
 }
 
@@ -255,6 +255,15 @@ fn crowded_charts(p: &Project) -> Vec<Problem> {
     of_reports.chain(tiles.filter_map(|(name, t)| bars(format!("uebersichten/{name}.yaml"), t.report.1, p.reports.get(&t.report.0)?))).collect()
 }
 
+/// Formulas of structures that count the same rows in two of their lines.
+fn counted_twice(p: &Project) -> Vec<Problem> {
+    let of = |(name, s): (&String, &Structure)| {
+        let file = format!("strukturen/{name}.yaml");
+        s.doubled(p).into_iter().map(move |(line, message)| Problem { file: file.clone(), line, message })
+    };
+    p.structures.iter().flat_map(of).collect()
+}
+
 /// Years and quarters of the calendar where the model only knows those of a financial year.
 fn calendar_years(p: &Project) -> Vec<Problem> {
     let mut out = Vec::new();
@@ -271,6 +280,9 @@ fn calendar_years(p: &Project) -> Vec<Problem> {
     }
     for (name, s) in &p.structures {
         look(format!("strukturen/{name}.yaml"), &mut s.limits());
+    }
+    for (name, o) in &p.overviews {
+        look(format!("uebersichten/{name}.yaml"), &mut o.tiles.iter().flat_map(|t| &t.filters));
     }
     out
 }
@@ -732,6 +744,25 @@ impl Checker<'_> {
         self.known(&file, "eine Dezimalzahl oder ganze Zahl", &r.factor, &numbers);
     }
 
+    /// Whether a filter fits its `Merkmal` or hierarchy, which exists.
+    fn limit(&mut self, file: &str, t: &str, line: usize, limit: &Limit) {
+        let p = self.p;
+        if let Some(h) = p.hierarchies.get(t) {
+            match (limit, &h.source) {
+                (Limit::Range(..) | Limit::Period(_), _) => self.problem(file, line, format!("'{t}' ist eine Hierarchie. Nenne Knoten, 'von', 'bis' und 'zeitraum' gibt es dort nicht")),
+                (Limit::Values(names), Source::Items(items)) => {
+                    for (n, line) in names.iter().filter(|(n, _)| !hierarchy::has_node(items, n)) {
+                        self.problem(file, *line, format!("die Hierarchie '{t}' hat keinen Knoten '{n}'"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit, today()) {
+            self.problem(file, at.max(line), m);
+        }
+    }
+
     /// Whether a report can find a rate for each row, also for planned ones.
     fn convert(&mut self, file: &str, r: &Report, columns: &Columns) {
         let (p, Some(c)) = (self.p, &r.convert) else { return };
@@ -1029,20 +1060,7 @@ impl Checker<'_> {
             }
             for (t, line, limit) in &r.filters {
                 self.known(&file, "das Merkmal", &(p.base(t).to_string(), *line), &c.traits);
-                if let Some(h) = p.hierarchies.get(t) {
-                    match (limit, &h.source) {
-                        (Limit::Range(..) | Limit::Period(_), _) => self.problem(&file, *line, format!("'{t}' ist eine Hierarchie. Nenne Knoten, 'von', 'bis' und 'zeitraum' gibt es dort nicht")),
-                        (Limit::Values(names), Source::Items(items)) => {
-                            for (n, line) in names.iter().filter(|(n, _)| !hierarchy::has_node(items, n)) {
-                                self.problem(&file, *line, format!("die Hierarchie '{t}' hat keinen Knoten '{n}'"));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit, today()) {
-                    self.problem(&file, at.max(*line), m);
-                }
+                self.limit(&file, t, *line, limit);
             }
             self.convert(&file, r, &c);
             for (plan, line, versions) in &r.plans {
@@ -1076,8 +1094,8 @@ impl Checker<'_> {
                     self.problem(&file, t.report.1, format!("den Bericht '{}' gibt es nicht{hint}", t.report.0));
                     continue;
                 };
-                if t.show == Show::Total && r.rows.iter().chain(&r.column).any(|(t, _)| p.structures.contains_key(t)) {
-                    self.problem(&file, t.report.1, format!("'{}' hat eine Struktur und deshalb keine Gesamtsumme, die als Zahl stehen könnte", t.report.0));
+                if t.show == Show::Total && r.rows.iter().any(|(t, _)| p.structures.contains_key(t)) {
+                    self.problem(&file, t.report.1, format!("'{}' hat eine Struktur in den Zeilen und deshalb keine Gesamtsumme, die als Zahl stehen könnte", t.report.0));
                 }
                 if o.any_day && !r.any_day {
                     self.problem(&file, t.report.1, format!("der Bericht '{}' braucht auch 'stichtag: waehlbar', sonst zeigt er einen anderen Tag als die Übersicht", t.report.0));
@@ -1085,6 +1103,14 @@ impl Checker<'_> {
                 // A tile that a filter does not reach would show other numbers than its neighbours.
                 for (f, line) in &o.filters {
                     if !r.rows.iter().chain(&r.column).chain(&r.more).any(|(n, _)| n == f || p.base(n) == f) {
+                        self.problem(&file, *line, format!("nach '{f}' lässt sich der Bericht '{}' nicht filtern. Es muss dort in 'zeilen', 'spalten' oder 'aufriss' stehen", t.report.0));
+                    }
+                }
+                for (f, line, limit) in &t.filters {
+                    // Whoever opens the report from here sees the same filter there and can change it.
+                    if r.rows.iter().chain(&r.column).chain(&r.more).any(|(n, _)| n == f) {
+                        self.limit(&file, f, *line, limit);
+                    } else {
                         self.problem(&file, *line, format!("nach '{f}' lässt sich der Bericht '{}' nicht filtern. Es muss dort in 'zeilen', 'spalten' oder 'aufriss' stehen", t.report.0));
                     }
                 }

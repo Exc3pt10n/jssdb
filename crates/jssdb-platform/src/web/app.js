@@ -326,14 +326,21 @@ function pin(box) {
 }
 
 /** What a reader chose for a report: `[["zeile", …], …, ["filter", …], ["wert", …], …]` taken apart. */
+/** What says how a filter limits its `Merkmal`. */
+const LIMITS = ["wert", "von", "bis", "zeitraum", "vor", "letzte"];
+
 function choiceOf(chosen) {
   const filters = new Map();
   let last = null;
   for (const [n, v] of chosen) {
-    if (n === "filter") filters.set(v, (last = []));
-    else if (["wert", "von", "bis"].includes(n)) last?.push([n, v]);
+    if (n === "filter") {
+      // A second one for the same, as from a tile and its page, holds as well.
+      last = filters.get(v);
+      if (last) last.push([n, v]);
+      else filters.set(v, (last = []));
+    } else if (LIMITS.includes(n)) last?.push([n, v]);
   }
-  const order = [...chosen].filter(([n]) => ["sortiert", "richtung", "hoechstens", "in"].includes(n));
+  const order = [...chosen].filter(([n]) => ["sortiert", "sortspalte", "richtung", "hoechstens", "in"].includes(n));
   return { kind: chosen.get("diagramm"), day: chosen.get("stichtag"), order, layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
 }
 
@@ -423,7 +430,7 @@ async function drill(name, given, r, keys) {
     const value = werte.find((w) => w[1].trim() === shown)?.[0];
     if (value !== undefined) filters.set(of, [["wert", value]]);
   }));
-  const all = [...[...chosen].filter(([n]) => !["filter", "wert", "von", "bis"].includes(n)), ...sent(filters)];
+  const all = [...[...chosen].filter(([n]) => n !== "filter" && !LIMITS.includes(n)), ...sent(filters)];
   location.hash = address("bericht", name, ...(all.length ? [new URLSearchParams(all).toString()] : []));
 }
 /** What a chart does with the mark that somebody clicks. */
@@ -447,30 +454,31 @@ function reportActions(name, chosen, r) {
     if (to === "zeile") rows.push(of);
     go([...rows.map((m) => ["zeile", m]), ["spalte", to === "spalte" ? of : column]]);
   };
-  for (const [of, label, at, filter] of r.merkmale) {
+  for (const [of, label, at, filter, periods] of r.merkmale) {
     const now = typeof at === "number" ? "zeile" : at ?? "";
     // The days of a course are no Merkmal, so they only go across.
     const choices = [["", "nicht gezeigt"], ...(of === "stichtag" ? [] : [["zeile", "in Zeilen"]]), ["spalte", "in Spalten"]];
     const select = el("select", { ariaLabel: `${label} zeigen` }, ...choices.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
     select.addEventListener("change", () => place(of, select.value));
     const line = el("div", { className: "merkmal" }, el("strong", { textContent: label }), select);
-    if (filter) line.append(filterBox([name], of, label, filter, filters, day, () => go(layout)));
+    if (filter) line.append(filterBox([name], of, label, filter, periods, filters, day, () => go(layout)));
     box.append(line);
   }
   const unit = order.filter(([n]) => n === "in");
-  const names = r.namen.flatMap((n, i) => (n ? [[n, r.kennzahlen[i]]] : []));
-  if (names.length) {
-    const [by = "", way = "absteigend", most = null] = r.sortierung ?? [];
+  if (r.namen.length) {
+    const [by, way = "absteigend", most = null, column] = r.sortierung ?? [];
+    const now = r.namen.findIndex(([n, c]) => n === by && c === column);
     const select = (label, choices, now) => el("select", { ariaLabel: label }, ...choices.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
-    const field = select("Sortieren nach", [["", "wie die Merkmale"], ...names], by);
+    const field = select("Sortieren nach", [["", "wie die Merkmale"], ...r.namen.map(([, , shown], i) => [i, shown])], now < 0 ? "" : now);
     const direction = select("Richtung", [["absteigend", "größte zuerst"], ["aufsteigend", "kleinste zuerst"]], way);
     const limit = el("input", { type: "number", min: 1, max: 1000, placeholder: "alle", ariaLabel: `Wie viele Werte von ${r.zeilen[0]}`, value: most ?? "" });
     const sort = () => {
       if (!limit.reportValidity()) return;
-      go(layout, kind, [...unit, ...(field.value ? [["sortiert", field.value], ["richtung", direction.value], ...(limit.value ? [["hoechstens", limit.value]] : [])] : [["sortiert", ""]])]);
+      const [by, column] = r.namen[field.value] ?? [];
+      go(layout, kind, [...unit, ...(by ? [["sortiert", by], ...(column ? [["sortspalte", column]] : []), ["richtung", direction.value], ...(limit.value ? [["hoechstens", limit.value]] : [])] : [["sortiert", ""]])]);
     };
     for (const input of [field, direction, limit]) input.addEventListener("change", sort);
-    direction.disabled = limit.disabled = !by;
+    direction.disabled = limit.disabled = now < 0;
     box.append(el("div", { className: "merkmal" }, el("strong", { textContent: "Sortieren" }), field, el("div", {}, direction, el("label", {}, " nur die ersten ", limit))));
   }
   if (chosen.size) {
@@ -512,8 +520,9 @@ function together(lists) {
 }
 
 /** The filter for one `Merkmal`. Its values in all these reports are asked for when it is opened. */
-function filterBox(names, of, label, kind, filters, day, go) {
+function filterBox(names, of, label, kind, periods, filters, day, go) {
   const now = filters.get(of) ?? [];
+  const period = now.some(([n]) => n === "zeitraum");
   const box = el("details", { className: "filter" }, el("summary", { textContent: now.length ? "Filter (aktiv)" : "Filter", className: now.length ? "aktiv" : "" }));
   box.addEventListener("toggle", () => attempt(async () => {
     if (!box.open || box.children.length > 1) return;
@@ -523,7 +532,7 @@ function filterBox(names, of, label, kind, filters, day, go) {
     // One report has them in order already, and a hierarchy keeps the order of its tree.
     const werte = kind === "knoten" ? together(answers.map((a) => a.werte)) : [...new Map(answers.flatMap((a) => a.werte))];
     if (names.length > 1 && kind !== "knoten") werte.sort(([a, x], [b, y]) => (a === "(leer)") - (b === "(leer)") || x.localeCompare(y, "de", { numeric: true }));
-    const ends = kind === "bereich" ? ["von", "bis"].map((end) => el("input", { name: end, placeholder: end, ariaLabel: `${label} ${end}`, value: now.find(([n]) => n === end)?.[1] ?? "" })) : [];
+    const ends = kind === "bereich" ? ["von", "bis"].map((end) => el("input", { name: end, placeholder: end, ariaLabel: `${label} ${end}`, value: (period ? null : now.find(([n]) => n === end)?.[1]) ?? "" })) : [];
     const boxes = werte.map(([value, shown]) => {
       const tick = el("input", { type: "checkbox", value, checked: now.some(([n, v]) => n === "wert" && v === value) });
       return el("label", {}, tick, ` ${shown}`);
@@ -532,11 +541,20 @@ function filterBox(names, of, label, kind, filters, day, go) {
     find.addEventListener("input", () => boxes.forEach((b) => { b.hidden = !b.textContent.toLowerCase().includes(find.value.trim().toLowerCase()); }));
     const clear = el("button", { type: "button", textContent: "Entfernen", hidden: !now.length });
     clear.addEventListener("click", () => { filters.delete(of); go(); });
-    const form = el("form", {}, ...ends, ...(boxes.length > 12 ? [find] : []), el("div", { className: kind === "knoten" ? "werte baum" : "werte" }, ...boxes),
+    const times = el("select", { ariaLabel: `Zeitraum für ${label}` }, el("option", { value: "", textContent: "Zeitraum wählen" }),
+      ...periods.map(([shown, limits], i) => el("option", { value: i, textContent: shown, selected: JSON.stringify(limits) === JSON.stringify(now) })));
+    if (period && !times.value) times.append(el("option", { value: "eigener", textContent: "Eigener Zeitraum", selected: true }));
+    times.addEventListener("change", () => {
+      if (times.value) filters.set(of, periods[times.value][1]);
+      else filters.delete(of);
+      go();
+    });
+    const form = el("form", {}, ...(periods.length ? [times] : []), ...ends, ...(boxes.length > 12 ? [find] : []), el("div", { className: kind === "knoten" ? "werte baum" : "werte" }, ...boxes),
       ...(mehr ? [el("p", { textContent: "Es gibt noch mehr Werte." })] : []), el("button", { textContent: "Anwenden" }), clear);
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       const limits = ends.filter((i) => i.value.trim()).map((i) => [i.name, i.value.trim()]);
+      if (!limits.length && !boxes.some((b) => b.firstChild.checked) && period) return go();
       const ticked = boxes.map((b) => b.firstChild).filter((t) => t.checked).map((t) => ["wert", t.value]);
       if (limits.length && ticked.length) return say("Wähle entweder von und bis oder einzelne Werte.", true);
       filters.delete(of);
@@ -598,13 +616,14 @@ function showOverview([page, , tiles, limits, today], chosen) {
   const mine = turn;
   const { filters, day } = choiceOf(chosen);
   let on = today && day ? [["stichtag", day]] : [];
-  const now = [...on, ...sent(filters)];
   const go = () => { location.hash = address("uebersicht", page, ...(on.length || filters.size ? [new URLSearchParams([...on, ...sent(filters)]).toString()] : [])); };
   const reports = [...new Set(tiles.map(([name]) => name))];
   const date = today ? [dayField(day ?? today, (value) => { on = value ? [["stichtag", value]] : []; go(); })] : [];
-  $("aktionen").replaceChildren(...date, ...limits.map(([of, label, kind]) =>
-    el("div", { className: "merkmal schmal" }, el("strong", { textContent: label }), filterBox(reports, of, label, kind, filters, day, go))));
-  $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide, own], at) => {
+  $("aktionen").replaceChildren(...date, ...limits.map(([of, label, kind, periods]) =>
+    el("div", { className: "merkmal schmal" }, el("strong", { textContent: label }), filterBox(reports, of, label, kind, periods, filters, day, go))));
+  $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide, own, only], at) => {
+    // The filters of this tile hold beside those of the page.
+    const now = [...on, ...only, ...sent(filters)];
     const title = own ?? app.berichte.find(([n]) => n === name)?.[1] ?? name;
     let body = el("div", { className: "leise", textContent: "Wird geladen …" });
     const about = el("p", { className: "leise" });

@@ -2088,8 +2088,8 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
     let app = ask("GET", "/api/app", &a, "").1;
     assert!(app.contains("\"nutzer\":\"anna\",\"protokoll\":false,\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
-    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true,"Zusammen"],["summe","linien",false,null]],[["monat","monat","bereich"]],null]]"#), "{app}");
-    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false,null],["summe","linien",false,null]],[["monat","monat","bereich"]],null],["chef","chef",[["geheim","tabelle",false,null]],[],null]]"#));
+    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true,"Zusammen",[]],["summe","linien",false,null,[]]],[["monat","monat","bereich",[]]],null]]"#), "{app}");
+    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false,null,[]],["summe","linien",false,null,[]]],[["monat","monat","bereich",[]]],null],["chef","chef",[["geheim","tabelle",false,null,[]]],[],null]]"#));
     // The sum of everything has only the rows that somebody may see.
     let total = |cookie: &str| ask("GET", "/api/gesamt?name=summe", cookie, "").1;
     assert!(total(&a).ends_with(r#""summen":[["menge","10.111"]]}"#) && total(&c).ends_with(r#""summen":[["menge","11.111"]]}"#), "{}", total(&a));
@@ -2097,7 +2097,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     assert!(filtered.ends_with(r#""filter":["monat: von 2"],"summen":[["menge","1.000"]]}"#), "{filtered}");
     assert_eq!(ask("GET", "/api/gesamt?name=summe&filter=produkt&wert=A", &c, "").0, "400");
     let ranked = ask("GET", "/api/bericht?name=summe&sortiert=menge&richtung=absteigend&hoechstens=1", &c, "").1;
-    assert!(ranked.contains(r#""sortierung":["menge","absteigend",1]"#), "{ranked}");
+    assert!(ranked.contains(r#""sortierung":["menge","absteigend",1,""]"#), "{ranked}");
     for wrong in ["richtung=absteigend", "sortiert=menge&richtung=quer", "sortiert=menge&hoechstens=0", "sortiert=produkt"] {
         assert_eq!(ask("GET", &format!("/api/bericht?name=summe&{wrong}"), &c, "").0, "400", "{wrong}");
     }
@@ -3299,7 +3299,7 @@ fn reports_are_sorted_and_cut_to_the_largest() {
     let f = with_roles();
     f.change("p/berichte/summe.yaml", "zeilen: [monat]", "zeilen: [produkt]\naufriss: [region, monat, gruppe]\nberechnet: {halb: {formel: 100 / menge}, lauf: {kumuliert: menge}}");
     f.ok(&["ausfuehren", "@p"]);
-    let sort = |by: &str, descending, most| Some(Some(jssdb_platform::Sort { by: by.into(), descending, most, line: 0 }));
+    let sort = |by: &str, descending, most| Some(Some(jssdb_platform::Sort { by: by.into(), across: None, descending, most, line: 0 }));
     let show = |rows: &[&str], column: Option<&str>, sort| {
         let rows = Some(rows.iter().map(|r| r.to_string()).collect());
         chosen_report(&f, &Choice { rows, column: Some(column.map(String::from)), sort, ..Choice::default() }, &Reach::All)
@@ -4227,11 +4227,38 @@ fn structures_are_checked() {
         ("berechnet: {a: {kumuliert: betrag}}", "läuft über das letzte Merkmal"),
         ("spalten: monat\nberechnet: {a: 2 * betrag, b: {kumuliert: a}}", "nur eine Kennzahl der Sicht"),
         ("sortierung: betrag", "lässt sich ein Bericht nicht sortieren"),
+        ("spalten: monat\nsortierung: {nach: betrag, spalte: x}", "gehört zu einer Struktur in den Spalten"),
     ] {
         wrong("berichte/r.yaml", format!("{report}{more}\n"), message);
     }
     wrong("berichte/r.yaml", report.replace("[guv]", "[region]") + "berechnet: {a: {anteil: betrag, an: umsatz}}\n", "braucht eine in 'zeilen'");
     wrong("uebersichten/u.yaml", "uebersicht: u\nkacheln: [{bericht: r, als: zahl}]\n".into(), "keine Gesamtsumme");
+}
+
+#[test]
+fn structures_that_count_twice_are_pointed_out() {
+    let f = statement("structure_doubled");
+    let hints = |lines: &str| {
+        f.write("p/strukturen/x.yaml", format!("struktur: x\nzeilen:\n{lines}"));
+        let all = f.ok(&["pruefen", "@p"]);
+        all.lines().filter_map(|l| l.strip_prefix("Hinweis: In strukturen/x.yaml, ").map(String::from)).collect::<Vec<_>>()
+    };
+    let sales = "  umsatz: {auswahl: {konto: {von: 40, bis: 49}}, vorzeichen: umgekehrt}\n";
+    // Both signs count: the costs hold account 49 as well.
+    assert_eq!(hints(&format!("{sales}  kosten: {{auswahl: {{konto: {{von: 49, bis: 59}}}}}}\n  ergebnis: {{formel: umsatz - kosten}}\n  nochmal: {{formel: 2 * ergebnis}}\n  marge: {{formel: 100 * (umsatz - kosten) / umsatz}}\n")),
+        ["Zeile 5: konto 49 steht in 'umsatz' und in 'kosten', und 'ergebnis' zählt beide zusammen, also doppelt"]);
+    // Only within a ratio, a list of selections, open ranges.
+    assert_eq!(hints(&format!("{sales}  rest: {{auswahl: [{{konto: 99}}, {{konto: {{von: 45}}}}], vorzeichen: umgekehrt}}\n  anteil: {{formel: 100 * umsatz / (umsatz + rest)}}\n")),
+        ["Zeile 5: konto 45 bis 49 steht in 'umsatz' und in 'rest', und 'anteil' zählt beide zusammen, also doppelt"]);
+    // A part that is taken away or compared, other regions, and nothing that both name.
+    for fine in [
+        "  nord: {auswahl: {konto: 40}, vorzeichen: umgekehrt}\n  ohne: {formel: umsatz - nord}\n  anteil: {formel: 100 * nord / umsatz}\n",
+        "  nord: {auswahl: {region: Nord}, vorzeichen: umgekehrt}\n  x: {formel: umsatz + nord}\n",
+        "  kosten: {auswahl: {konto: {von: 50, bis: 59}}}\n  ergebnis: {formel: umsatz - kosten}\n",
+        "  a: {auswahl: {konto: 60, region: Nord}}\n  b: {auswahl: {konto: 60, region: West}}\n  x: {formel: a + b}\n",
+    ] {
+        assert_eq!(hints(&format!("{sales}{fine}")), [""; 0], "{fine}");
+    }
 }
 
 #[test]
@@ -4271,13 +4298,25 @@ West 99 7 14,00 7 14,00
 West Summe 30 60,00 7 14,00 -23 -46,00 -77 % -154,00
 Summe 30 60,00 7 14,00 -23 -46,00 -77 % -154,00
 ");
+    // By a column, also one that is computed. Groups stand where their own figure belongs.
+    let order = |more: &str| report(more).lines().skip(1).map(|l| l.split(' ').take(2).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+    let rows = "zeilen: [region, konto]\n";
+    assert_eq!(order(&format!("{rows}sortierung: {{nach: betrag, spalte: mehr}}")), ["West 40", "West 99", "West 51", "Nord 50", "Nord 41", "Nord 40", "Nord 10"]);
+    assert_eq!(order(&format!("{rows}sortierung: {{nach: betrag, spalte: prozent, richtung: aufsteigend}}")), ["Nord 10", "Nord 41", "Nord 50", "Nord 40", "West 40", "West 51", "West 99"]);
+    assert_eq!(order(&format!("{rows}berechnet: {{doppelt: 2 * betrag}}\nsortierung: {{nach: doppelt, spalte: jan}}")), ["Nord 10", "Nord 50", "Nord 41", "Nord 40", "West 51", "West 40", "West 99"]);
+    assert_eq!(report("zeilen: [konto]\nsortierung: {nach: betrag, spalte: jan, hoechstens: 2}"), "\
+konto Januar Februar Gutschrift Mehr Veränderung
+10 999 -999 -100 %
+51 80 -80 -100 %
+Übrige (4) -140 -233 300 -93 66 %
+");
     // What does not add up is computed for each column from its rows, as if there was a report for it.
     f.change("p/tabellen/b.yaml", "{betrag: ganzzahl}", "{betrag: {typ: ganzzahl, zusammenfassen: maximum}}");
     fs::remove_file(f.0.join("p/planungen/plan.yaml")).unwrap();
     f.ok(&["ausfuehren", "@p"]);
     f.write("p/strukturen/zeit.yaml", "struktur: zeit\nzeilen:\n  alle: {auswahl: {monat: [1, 2]}}\n  jan: {auswahl: {monat: 1}}\n");
     assert_eq!(report("zeilen: [region]\nzwischensummen: ja"), "region alle jan\nNord 999 999\nWest 80 80\nSumme 999 999\n");
-    for (more, message) in [("sortierung: betrag", "nicht sortieren"), ("berechnet: {a: {kumuliert: betrag}}", "")] {
+    for (more, message) in [("sortierung: betrag", "eine 'spalte', nämlich eine von: alle, jan"), ("sortierung: {nach: betrag, spalte: x}", "keine Spalte 'x'"), ("berechnet: {a: {kumuliert: betrag}}", "")] {
         f.write("p/berichte/r.yaml", format!("bericht: r\nsicht: s\nkennzahlen: [betrag]\nzeilen: [region]\nspalten: zeit\n{more}\n"));
         assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains(message));
     }
@@ -4411,6 +4450,48 @@ fn filters_and_columns_follow_the_key_date() {
     write("zeilen: [ort]\nverlauf: {schritt: monat, anzahl: 3}\nfilter: {tag: {zeitraum: jahr, bis: stichtag}}");
     let shown = f.grid("b");
     assert_eq!(shown.lines().nth(1).unwrap().split_whitespace().collect::<Vec<_>>(), ["A", "90", "120", "130"], "{shown}");
+
+    // Tiles have filters of their own, and a structure in the columns gives several numbers.
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nkennzahlen: [tage]\nstichtag: 2027-05-10\nzeilen: [ort]\naufriss: [tag, monat]\n");
+    f.write("p/berichte/v.yaml", "bericht: v\nsicht: s\nkennzahlen: [tage]\nstichtag: 2027-05-10\nzeilen: [ort]\nspalten: v\n");
+    let tiles = |tile: &str| f.write("p/uebersichten/u.yaml", format!("uebersicht: u\nkacheln:\n  - {{bericht: v, als: zahl}}\n  - {tile}\n"));
+    for (tile, message) in [
+        ("{bericht: b, filter: {gj: {zeitraum: gj}}}", "u.yaml:4: nach 'gj' lässt sich der Bericht 'b' nicht filtern"),
+        ("{bericht: b, filter: {monat: {zeitraum: tag}}}", "u.yaml:4: 'monat' ist zu grob"),
+    ] {
+        tiles(tile);
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{e}");
+    }
+    tiles("{bericht: b, als: zahl, filter: {monat: {zeitraum: gj, bis: stichtag, vor: 1}}}");
+    f.ok(&["pruefen", "@p"]);
+    let (p, store) = (Project::read(&f.0.join("p")).unwrap().0, Store::open(f.0.join("p/datenbank")).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, p, store, Options::default()));
+    let get = |path: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let app = get("/api/app");
+    assert!(app.contains(r#"["b","zahl",false,null,[["filter","monat"],["zeitraum","gj"],["bis","stichtag"],["vor","1"]]]"#), "{app}");
+    let sums = get("/api/gesamt?name=v");
+    assert!(sums.contains(r#""summen":[["Monat","10"],["Jahr","40"],["Vorjahr","40"],["Mehr","0"]]"#), "{sums}");
+    // April and May of the year before, then with a second filter, as from the page.
+    let sums = |more: &str| get(&format!("/api/gesamt?name=b&{more}"));
+    let year = "filter=monat&zeitraum=gj&bis=stichtag&vor=1";
+    assert!(sums(year).contains(r#"[["tage","61"]]"#), "{}", sums(year));
+    assert!(sums(&format!("{year}&filter=monat&wert=202604")).contains(r#"[["tage","30"]]"#));
+    assert!(sums("filter=tag&zeitraum=monat&letzte=2").contains(r#"[["tage","61"]]"#));
+    for wrong in ["filter=tag&zeitraum=monat&letzte=0", "filter=tag&zeitraum=monat&bis=2027-01-01", "filter=tag&vor=1", "filter=gj&zeitraum=gj"] {
+        assert!(sums(wrong).starts_with("HTTP/1.1 400"), "{wrong}");
+    }
+    let page = get("/api/bericht?name=b");
+    assert!(page.contains(r#"["gj bis zum Stichtag",[["zeitraum","gj"],["bis","stichtag"]]]"#), "{page}");
+    assert!(page.contains(r#"["ort","ort",0,"werte",[]]"#), "{page}");
 
     f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [ort, periode]\nkennzahl: tage\nversionen: [plan]\nfilter: {ort: {zeitraum: monat}}\n");
     assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("'zeitraum' gibt es nur in Berichten"));

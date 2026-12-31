@@ -153,7 +153,14 @@ impl<'a> Uses<'a> {
         u.reports();
         for (name, o) in &p.overviews {
             let (by, file) = (Part::new(What::Overview, name), format!("uebersichten/{name}.yaml"));
-            o.tiles.iter().for_each(|t| u.add(Part::new(What::Report, &t.report.0), &by, &file, t.report.1));
+            for t in &o.tiles {
+                u.add(Part::new(What::Report, &t.report.0), &by, &file, t.report.1);
+                for (f, line, limit) in &t.filters {
+                    let what = if p.hierarchies.contains_key(f) { What::Hierarchy } else { What::Trait };
+                    u.add(Part::new(what, f), &by, &file, *line);
+                    u.period(limit, &by, &file);
+                }
+            }
             o.filters.iter().for_each(|(f, line)| u.add(Part::new(What::Trait, f), &by, &file, *line));
         }
         u.plannings();

@@ -408,7 +408,8 @@ In a report its name stands in `zeilen` in place of a `merkmal`: `zeilen: [guv]`
 - A `formel` knows the lines above it. It is computed anew in each column, for plan values and in subtotals, so a margin is always that of the sums. The deviation of a computed line is its value minus the planned one, for a margin the difference in percentage points.
 - **What no line selects stands in a last line `(nicht zugeordnet)`,** so a new account cannot get lost. Use `umfang` for what does not belong into it at all.
 - **A row can stand in several lines,** for lines such as "of which". Selections that overlap by mistake count twice in a formula that adds both.
-- Lines without data stay in the report, unless other `Merkmale` stand behind the structure in the rows. There is no sum over all lines, so such a report cannot be a tile with `als: zahl`.
+- Lines without data stay in the report, unless other `Merkmale` stand behind the structure in the rows. There is no sum over all lines, so with a structure in the rows a report cannot be a tile with `als: zahl`.
+- A row can count in several lines, such as `davon Nord` below the revenue. `pruefen` gives a hint if a formula adds two lines that share an account or another value, because such rows count twice. It sees only what the selections themselves say.
 - Only one hierarchy or structure in the rows, at most 60 lines, and with their own order they cannot be sorted.
 
 **In the columns** a structure compares what no single `merkmal` can, with `spalten: vergleich`. The [periods](#periods-that-move-with-the-key-date) here follow the key date:
@@ -465,6 +466,7 @@ filter:
 - `zeitraum` is `tag`, `woche` (from Monday), `monat`, `quartal` or `jahr`. It can also be a `Merkmal` with `zeit`, and then its year begins where that one says: with `gj: {aus: monat, teil: jahr, beginnt: 4}`, `{zeitraum: gj, bis: stichtag}` counts from April. If the model has a `Merkmal` called `jahr`, `zeitraum: jahr` means that one. `pruefen` gives a hint if a year begins in January although the model only knows a financial year.
 - `vor` goes back that many periods from the key date. The 31st becomes the last day of a shorter month.
 - The filtered `Merkmal` is a day, a time, a month, a quarter or a year. A whole number such as 202701 counts as a month if `erlaubt: monate` says so or if another `Merkmal` follows from it with `zeit`. A month counts as a whole: up to 10 March, `{zeitraum: jahr, bis: stichtag}` takes all of March if the filter is on the month, and ten days of it if it is on the day. A `Merkmal` that is too coarse for the period is refused.
+- For a `Merkmal` of time, the filters on the page offer such periods beside `von`, `bis` and single values: this month, the last twelve, the year up to the key date and the year before, also for a financial year of the model. A bookmark with one of them follows the key date, too.
 - With `stichtag: waehlbar` readers move all periods at once, and in a `verlauf` each day has its own. The page and the files say from when to when a filter goes.
 - Plannings, rates and roles have no periods.
 
@@ -485,7 +487,7 @@ sortierung: umsatz           # optional: the largest first, instead of the order
 sortierung: {nach: umsatz, richtung: aufsteigend, hoechstens: 10}
 ```
 
-- `sortierung` takes any figure in the report, also `umsatz plan` and those in `berechnet`, but no running sum, because that depends on the order itself. Values without a figure come last. With several `Merkmale` in the rows, each group stands where its own figure belongs, and its lines are sorted within it. With `spalten` the sum over all columns counts.
+- `sortierung` takes any figure in the report, also `umsatz plan` and those in `berechnet`, but no running sum, because that depends on the order itself. Values without a figure come last. With several `Merkmale` in the rows, each group stands where its own figure belongs, and its lines are sorted within it. With `spalten` the sum over all columns counts. With a structure there it means nothing, so say which column counts: `{nach: umsatz, spalte: vorjahr}`. That can be a computed one too, for example to see the largest changes first.
 - `hoechstens` keeps that many values of the first `Merkmal`. The others become one line `Übrige (12)`, so the sums still hold all of them, and formulas are computed for it as for a group. In an Excel file the first column is then text.
 - Readers can choose the order and the number, too. A hierarchy in the rows keeps its own order.
 - Readers choose only from `zeilen`, `spalten` and `aufriss`. Everything else in the view stays closed to them, because a report by month may be meant to say nothing about single customers.
@@ -521,6 +523,18 @@ kacheln:                     # one tile per report, in this order
   - absatz_bericht           # its chart, or its table if it has none
   - {bericht: absatz_bericht, als: balken}               # or tabelle, linien, saeulen
 ```
+
+A tile can have a `filter` of its own, so one report serves several of them:
+
+```yaml
+kacheln:
+  - {bericht: umsatz, als: zahl, titel: Dieser Monat, filter: {monat: {zeitraum: monat}}}
+  - {bericht: umsatz, titel: Letzte 12 Monate, filter: {monat: {zeitraum: monat, letzte: 12}}}
+```
+
+It holds beside the filters of the report and those that readers choose for the page, and goes along when somebody opens the report from there, where they can change it. So its `Merkmal` must be among the `zeilen`, `spalten` or `aufriss` of the report, too. What everybody must keep to belongs into the `filter` of the report.
+
+With `als: zahl` a [structure](#lines-of-your-own) in the `spalten` gives one number for each of its columns, such as this month, the year so far, last year and the change in percent.
 
 Every report of an overview must have the `Merkmale` in `filter` among its `zeilen`, `spalten` or `aufriss`. Otherwise a tile would silently show other numbers than its neighbours. The choice is in the address, and a tile takes it along to its report.
 
