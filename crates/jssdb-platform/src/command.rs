@@ -12,7 +12,7 @@ use crate::users::{User, Users, hash, new_password, user_name};
 use crate::runs::{Run, now, user};
 use crate::ship;
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
-use crate::suggest::{Sample, Suggestion, name_of, suggest, suggest_table};
+use crate::suggest::{Sample, Suggestion, name_of, series, suggest, suggest_table};
 use crate::web::{Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -459,14 +459,19 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     let bytes = fs::read(csv).map_err(|e| failed(csv, e))?;
     let p = if project.exists() { read(project)? } else { Project { root: project.into(), ..Project::default() } };
-    let name = name.unwrap_or_else(|| name_of(&csv.file_stem().unwrap_or_default().to_string_lossy()));
+    let stem = name_of(&csv.file_stem().unwrap_or_default().to_string_lossy());
+    // The file keeps its year, and the table gets those of other years as well.
+    let (file_name, name) = match name {
+        Some(n) => (n.clone(), n),
+        None => (stem.clone(), series(&stem).map_or(stem.clone(), |(start, _)| start.trim_end_matches('_').into())),
+    };
 
     // A file within the project stays where it is, any other one is copied into it.
     let inside = |root: PathBuf| Some(csv.canonicalize().ok()?.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/"));
     let within = project.canonicalize().ok().and_then(inside);
     let file = within.clone().unwrap_or_else(|| {
         let end = csv.extension().map_or("csv".into(), |e| e.to_string_lossy().to_lowercase());
-        format!("daten/{name}.{end}")
+        format!("daten/{file_name}.{end}")
     });
     let s = suggest(&p, &name, &file, sheet, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
 

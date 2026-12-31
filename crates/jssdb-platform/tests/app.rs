@@ -1132,6 +1132,84 @@ fn a_workbook_is_a_source() {
 }
 
 #[test]
+fn files_of_one_kind_are_deliveries_in_the_order_of_their_names() {
+    let f = Folder::new("pattern");
+    f.write("Absatz_2025.csv", "Produkt,Menge\nA,1\nB,1\n");
+    f.ok(&["vorschlag", "@p", "@Absatz_2025.csv"]);
+    assert!(f.read("p/tabellen/absatz_roh.yaml").contains("datei: \"daten/absatz_*.csv\""));
+    f.write("Absatz_2027.csv", "Produkt,Menge\nA,7\n");
+    let e = f.app(&["vorschlag", "@p", "@Absatz_2027.csv"]).unwrap_err();
+    assert!(e.contains("weitere Lieferung der Tabelle 'absatz_roh'. Lege sie als daten/absatz_2027.csv ab"), "{e}");
+    f.write("p/daten/Absatz_2026_02.CSV", "Produkt,Menge\nA,3\n");
+    f.write("p/daten/Absatz_2026_01.csv", "Produkt,Menge\nA,2\nC,5\n");
+    f.write("p/daten/~$Absatz_2026_01.csv", "x");
+    f.write("p/daten/absatz.csv", "x");
+    let out = f.ok(&["ausfuehren", "@p"]);
+    assert!(out.contains("Lieferungen 1 bis 3: daten/absatz_2025.csv, daten/Absatz_2026_01.csv, daten/Absatz_2026_02.CSV"), "{out}");
+    let all = || f.query("SELECT produkt, menge FROM absatz ORDER BY produkt");
+    assert_eq!(all(), ["A|3", "B|1", "C|5"]);
+    let out = f.ok(&["ausfuehren", "@p"]);
+    assert!(out.contains("keine neue Datei") && !out.contains("Achtung"), "{out}");
+    // Files may go, and one that comes later counts later.
+    fs::remove_file(f.0.join("p/daten/Absatz_2026_01.csv")).unwrap();
+    f.write("p/daten/absatz_2024.csv", "Produkt,Menge\nB,9\n");
+    assert!(f.ok(&["ausfuehren", "@p"]).contains("Lieferung 4: daten/absatz_2024.csv"));
+    assert_eq!(all(), ["A|3", "B|9", "C|5"]);
+    // The name becomes a column. The delivery whose file is gone has no value there.
+    f.change("p/tabellen/absatz_roh.yaml", "felder:\n", "felder:\n  stand: {typ: text, aus_dateiname: ja}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let names = || f.query("SELECT DISTINCT ladung, stand FROM absatz_roh ORDER BY ladung");
+    assert_eq!(names(), ["1|2025", "2|NULL", "3|2026_02", "4|2024"]);
+    assert_eq!(all(), ["A|3", "B|9", "C|5"]);
+    assert!(f.ok(&["ausfuehren", "@p"]).contains("keine neue Datei"));
+
+    f.write("p/daten/absatz_x.csv", "Produkt,Menge\nA,viel\n");
+    f.change("p/tabellen/absatz_roh.yaml", "felder:\n", "falsche_zeilen: aussortieren\nfelder:\n");
+    assert!(f.app(&["ausfuehren", "@p"]).unwrap_err().contains("absatz_x.csv: keine Zeile ist brauchbar"));
+    f.change("p/tabellen/absatz_roh.yaml", "stand: {typ: text", "stand: {typ: ganzzahl");
+    assert!(f.app(&["ausfuehren", "@p"]).is_err());
+    f.change("p/tabellen/absatz_roh.yaml", "daten/absatz_*.csv", "daten*/absatz.csv");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("ein einziges *"), "{e}");
+}
+
+#[test]
+fn months_side_by_side_become_rows() {
+    let f = Folder::new("months");
+    f.write("Kosten_2026.csv", "Stelle;Art;Jan;Feb;Mrz;Summe\nK1;Miete;1.000,50;2,00;;1.002,50\nK2;Lohn;3,00;4,00;5,00;12,00\n");
+    let out = f.ok(&["vorschlag", "@p", "@Kosten_2026.csv"]);
+    assert!(out.contains("Das Jahr 2026 kommt aus dem Namen"), "{out}");
+    let again = f.ok(&["vorschlag", "@q", "@Kosten_2026.csv"]) + &f.ok(&["vorschlag", "@q", "@Kosten_2026.csv", "--name", "zwei"]);
+    assert!(again.contains("dieselben Spalten wie die Tabelle 'kosten_roh'"), "{again}");
+    f.change("p/tabellen/kosten_roh.yaml", "  summe: {typ: \"dezimal(15,2)\", spalte: \"Summe\"}\n", "");
+    f.change("p/umrechnungen/kosten.sql", "  \"summe\",\n", "");
+    f.change("p/tabellen/kosten.yaml", "  summe: {typ: \"dezimal(15,2)\", aktualisieren: ueberschreiben}\n", "");
+    f.change("p/berichte/kosten_bericht.yaml", "[summe, wert]", "[wert]");
+    f.change("p/planungen/kosten_planung.yaml", "kennzahl: summe", "kennzahl: wert");
+    f.ok(&["ausfuehren", "@p"]);
+    let all = "SELECT stelle, monat, wert FROM kosten ORDER BY stelle, monat";
+    assert_eq!(f.query(all), ["K1|202601|1000.50", "K1|202602|2.00", "K1|202603|NULL", "K2|202601|3.00", "K2|202602|4.00", "K2|202603|5.00"]);
+    f.write("p/daten/kosten_2027.csv", "Stelle;Art;Jan;Feb;Mrz\nK1;Miete;7,00;8,00;x\n");
+    assert!(f.app(&["ausfuehren", "@p"]).unwrap_err().contains("daten/kosten_2027.csv: Zeile 2, Spalte \"Mrz\": 'x'"));
+    f.change("p/tabellen/kosten_roh.yaml", "felder:\n", "falsche_zeilen: aussortieren\nfelder:\n");
+    assert!(f.ok(&["ausfuehren", "@p"]).contains("1 von 3 Zeilen aussortiert"));
+    assert_eq!(f.query("SELECT monat, wert FROM kosten WHERE monat > 202612 ORDER BY monat"), ["202701|7.00", "202702|8.00"]);
+
+    // With the years in the headings, and without any.
+    f.write("Plan.csv", "Ort,01.2026,02.2026,01.2027\nA,1,2,3\n");
+    f.ok(&["vorschlag", "@q", "@Plan.csv"]);
+    let raw = f.read("q/tabellen/plan_roh.yaml");
+    assert!(raw.contains("\"01.2026\": 202601, \"02.2026\": 202602, \"01.2027\": 202701"), "{raw}");
+    f.ok(&["ausfuehren", "@q"]);
+    f.write("Stunden.csv", "Ort,Jan,Feb,März\nA,1,2,3\n");
+    assert!(f.ok(&["vorschlag", "@r", "@Stunden.csv"]).contains("Zu welchem Jahr gehören sie?"));
+    f.ok(&["ausfuehren", "@r"]);
+
+    f.change("r/tabellen/stunden_roh.yaml", "wert: wert", "wert: wertt");
+    assert!(f.app(&["pruefen", "@r"]).unwrap_err().contains("'wertt' steht nicht in 'felder', meinst du 'wert'?"));
+}
+
+#[test]
 fn a_parquet_file_is_a_source() {
     let f = Folder::new("parquet");
     f.write("lager.parquet", include_bytes!("lager.parquet"));
