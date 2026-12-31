@@ -2350,6 +2350,29 @@ fn a_server_can_begin_with_nothing_but_users() {
     assert!(f.0.join("server/umrechnungen/a.sql").exists());
 }
 
+/// Only does something for an administrator, since nobody else can give files away.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_administrator_does_not_work_in_folders_of_others() {
+    let f = with_roles();
+    let (project, link) = (f.0.join("p"), f.0.join("link"));
+    std::os::unix::fs::symlink(&project, &link).unwrap();
+    f.ok(&["ausfuehren", "@p"]);
+    if std::os::unix::fs::chown(&project, Some(65534), None).is_err() {
+        return;
+    }
+    let refused: [&[&str]; 6] = [&["nutzer", "@p", "anna", "--rollen", "alles"], &["nutzer", "@link", "anna", "--rollen", "alles"], &["ausfuehren", "@p"],
+        &["sichern", "@p", "@s"], &["wiederherstellen", "@x", "@p/neu/dort"], &["starten", "@p"]];
+    for args in refused {
+        let e = f.app(args).unwrap_err();
+        assert!(e.contains("gehört nicht root"), "{args:?}: {e}");
+    }
+    assert!(!project.join("zugang/nutzer.yaml").exists());
+    f.ok(&["pruefen", "@p"]);
+    std::os::unix::fs::chown(&project, Some(0), None).unwrap();
+    f.ok(&["nutzer", "@link", "anna", "--rollen", "alles"]);
+}
+
 #[test]
 fn whoever_ships_learns_that_the_end_is_unknown() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
