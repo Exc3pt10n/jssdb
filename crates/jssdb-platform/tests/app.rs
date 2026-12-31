@@ -2,7 +2,7 @@
 
 use jssdb_persist::Store;
 use jssdb_platform::Assistant;
-use jssdb_platform::{Call, Place, Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask, run_function};
+use jssdb_platform::{Call, Choice, Limit, Place, Options, Reach, Rights, Tls, Users, report, Entry, Project, Refused, actual, enter, mask, run_function};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -274,7 +274,7 @@ fn write_examples(text: &str, f: &Folder) -> usize {
 #[test]
 fn the_documented_example_works() {
     let f = Folder::new("docs");
-    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 9);
+    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 10);
     f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -319,7 +319,7 @@ fn assistants_get_a_guide_whose_examples_work() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), guide);
 
     let f = Folder::new("guide_examples");
-    assert_eq!(write_examples(&guide, &f), 17);
+    assert_eq!(write_examples(&guide, &f), 18);
     f.write("p/daten/produkte.csv", "produkt,produktname,produktgruppe\nA,Apfel,Obst\nB,Brot,Backwaren\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -601,7 +601,24 @@ fn hierarchies_come_from_tables_too() {
     f.ok(&["ausfuehren", "@p"]);
     let want = "sortiment   menge\nAlles      11.111\n  B         1.111\n    B       1.100\n    A          11\n  X Rest   10.000\n    C      10.000\nSumme      11.111\n";
     assert_eq!(f.ok(&["bericht", "@p", "summe"]), want);
-    f.write("p/daten/h.csv", "knoten,eltern,bezeichnung\nX,C,\nB,,\n");
+    // The same table with days: A moves to the rest.
+    let state = |f: &Folder, key: &str, column: &str| {
+        f.write("p/tabellen/h.yaml", format!("tabelle: h\nart: bestand\nschluessel: [{key}]\nfelder: [eltern, bezeichnung]\naus: umrechnungen/h.sql\n"));
+        f.write("p/tabellen/h_roh.yaml", format!("tabelle: h_roh\nart: rohdaten\ndatei: daten/h.csv\nfelder: {{knoten: text, {column}eltern: text, bezeichnung: text}}\n"));
+        f.write("p/umrechnungen/h.sql", format!("SELECT {key}, eltern, bezeichnung FROM h_roh"));
+        let _ = fs::remove_dir_all(f.0.join("p/datenbank"));
+    };
+    f.write("p/merkmale/gueltig_ab.yaml", "merkmal: gueltig_ab\ntyp: datum\n");
+    f.write("p/daten/h.csv", "knoten,gueltig_ab,eltern,bezeichnung\nA,2020-01-01,B,\nC,2020-01-01,X,\nX,2020-01-01,,Rest\nX,2026-01-01,,Neu\nA,2026-01-01,X,\nA,2999-01-01,B,\n");
+    state(&f, "knoten, gueltig_ab", "gueltig_ab: datum, ");
+    f.ok(&["ausfuehren", "@p"]);
+    let short = |f: &Folder| f.ok(&["bericht", "@p", "summe"]).lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("/");
+    assert_eq!(short(&f), "sortiment menge/X Neu 10.011/A 11/C 10.000/(nicht zugeordnet) 1.100/B 1.100/Summe 11.111");
+    f.change("p/berichte/summe.yaml", "zeilen", "stichtag: 2025-12-31\nzeilen");
+    assert_eq!(short(&f), "sortiment menge/B 1.111/B 1.100/A 11/X Rest 10.000/C 10.000/Summe 11.111");
+    f.change("p/berichte/summe.yaml", "stichtag: 2025-12-31\n", "");
+    state(&f, "knoten", "");
+    f.write("p/daten/h.csv", "knoten,eltern,bezeichnung\nX,C,\nC,X,\nB,,\n");
     f.ok(&["ausfuehren", "@p"]);
     let error = f.app(&["bericht", "@p", "summe"]).unwrap_err();
     assert!(error.contains("im Kreis: X, C"), "{error}");
@@ -822,7 +839,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let ours = format!("{host}Origin: http://{addr}\r\nX-JSSDB: 1\r\n");
     let mask = "/api/planung?name=absatz_planung&version=plan";
     assert!(ask("GET", "/", &host, "").contains("<html lang=\"de\">"));
-    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","versionen":["plan"],"szenarien":{},"uebernehmen":true,"funktionen":[]}"#));
+    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","titel":"absatz_planung","versionen":["plan"],"szenarien":{},"uebernehmen":true,"funktionen":[]}"#));
     let report = ask("GET", "/api/bericht?name=absatz_bericht", &host, "");
     assert!(report.contains(r#""110""#), "{report}");
     assert!(ask("POST", "/api/uebernehmen", &ours, "name=absatz_planung&version=plan").contains("200 OK"));
@@ -1353,6 +1370,9 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let f = with_roles();
     f.write("p/funktionen/anheben.yaml", RAISE);
     f.write("p/funktionen/anheben.sql", "SELECT produkt, monat, menge + :prozent AS menge FROM ist");
+    f.write("p/uebersichten/alle.yaml", "uebersicht: alle\ntitel: Alles\nkacheln: [{bericht: summe, als: zahl, breite: ganz}, geheim, summe]\n");
+    f.write("p/uebersichten/chef.yaml", "uebersicht: chef\nkacheln: [geheim]\n");
+    f.change("p/berichte/summe.yaml", "sicht", "diagramm: linien\nsicht");
     f.ok(&["ausfuehren", "@p"]);
     assert!(f.ok(&["nutzer", "@p"]).contains("keine Nutzer"));
     assert!(f.app(&["nutzer", "@p", "anna"]).unwrap_err().contains("fehlt --rollen"));
@@ -1388,7 +1408,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
 
     // Without a session there is nothing but the page itself.
     assert_eq!(ask("GET", "/", "", "").0, "200");
-    let all = [("GET", "/api/app"), ("GET", "/api/bericht?name=summe"), ("GET", "/api/planung?name=plan&version=plan"), ("POST", "/api/planung"),
+    let all = [("GET", "/api/app"), ("GET", "/api/bericht?name=summe"), ("GET", "/api/gesamt?name=summe"), ("GET", "/api/planung?name=plan&version=plan"), ("POST", "/api/planung"),
         ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/anderes")];
     let nobody = format!("jssdb_{}=", addr.port());
     for (method, path) in all {
@@ -1401,8 +1421,13 @@ fn users_sign_in_and_get_what_their_roles_allow() {
 
     let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
     let app = ask("GET", "/api/app", &a, "").1;
-    assert!(app.contains("\"nutzer\":\"anna\",\"laden\":false") && app.contains("\"berichte\":[\"summe\"]") && app.contains("\"uebernehmen\":false"), "{app}");
-    assert!(ask("GET", "/api/app", &c, "").1.contains("geheim"));
+    assert!(app.contains("\"nutzer\":\"anna\",\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
+    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true],["summe","linien",false]]]]"#), "{app}");
+    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false],["summe","linien",false]]],["chef","chef",[["geheim","tabelle",false]]]]"#));
+    // The sum of everything has only the rows that somebody may see.
+    let total = |cookie: &str| ask("GET", "/api/gesamt?name=summe", cookie, "").1;
+    assert!(total(&a).ends_with(r#""summen":[["menge","10.111"]]}"#) && total(&c).ends_with(r#""summen":[["menge","11.111"]]}"#), "{}", total(&a));
+    assert_eq!(ask("GET", "/api/gesamt?name=geheim", &a, "").0, "403");
     assert!(ask("GET", "/api/bericht?name=summe", &a, "").1.contains("10.111"));
     assert!(ask("GET", "/api/bericht?name=summe", &c, "").1.contains("1.000"));
     let (hidden, missing) = (ask("GET", "/api/bericht?name=geheim", &a, ""), ask("GET", "/api/bericht?name=fehlt0", &a, ""));
@@ -1973,4 +1998,194 @@ fn wrong_functions_are_found() {
     // Two rows for one cell: which one counts would be chance.
     f.write("p/funktionen/anheben.sql", "SELECT produkt, 1 AS monat, menge FROM ist");
     assert!(matches!(Planned::of(&f).run("plan", &["1"], &Reach::All), Err(Refused::Wrong(m)) if m.contains("für B, 1 mehrere Werte")));
+}
+
+fn chosen_report(f: &Folder, choice: &Choice, reach: &Reach) -> Result<String, String> {
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let r = jssdb_platform::chosen(&p, "summe", choice)?;
+    let text = jssdb_platform::run_report(&p, &r, reach, store.database())?.to_text();
+    Ok(text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("/"))
+}
+
+fn values_of(all: &[&str]) -> Limit {
+    Limit::Values(all.iter().map(|v| (v.to_string(), 0)).collect())
+}
+
+#[test]
+fn readers_lay_out_and_filter_a_report() {
+    let f = with_roles();
+    f.change("p/berichte/summe.yaml", "kennzahlen", "aufriss: [region, gruppe]\nkennzahlen");
+    f.ok(&["ausfuehren", "@p"]);
+    let rows = |rows: &[&str]| Some(rows.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+    let show = |rows, column: Option<Option<&str>>, filters: &[(&str, Limit)], reach: &Reach| {
+        let filters = filters.iter().map(|(n, l)| (n.to_string(), l.clone())).collect();
+        chosen_report(&f, &Choice { rows, column: column.map(|c| c.map(String::from)), filters }, reach)
+    };
+    let all = Reach::All;
+    assert_eq!(show(None, None, &[], &all).unwrap(), "monat menge/1 10.111/2 1.000");
+    assert_eq!(show(rows(&["gruppe"]), Some(Some("region")), &[], &all).unwrap(), "gruppe Nord West/Brot 100 1.000/Obst 1 10/(leer) 10.000");
+    assert_eq!(show(None, None, &[("region", values_of(&["Nord"]))], &all).unwrap(), "monat menge/1 10.101");
+    assert_eq!(show(None, None, &[("gruppe", values_of(&["(leer)", "Obst"]))], &all).unwrap(), "monat menge/1 10.011");
+    let range = |from: Option<&str>, to: Option<&str>| Limit::Range(from.map(|v| (v.into(), 0)), to.map(|v| (v.into(), 0)));
+    assert_eq!(show(None, None, &[("monat", range(Some("2"), None))], &all).unwrap(), "monat menge/2 1.000");
+    assert_eq!(show(None, None, &[("monat", range(None, Some("1"))), ("region", values_of(&["West"]))], &all).unwrap(), "monat menge/1 10");
+    // Rights and filters hold together.
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let nord = Rights::of(&p, &["nord".into()]).report(&p, "summe");
+    assert_eq!(show(rows(&["region"]), None, &[("gruppe", values_of(&["Obst", "Brot"]))], &nord).unwrap(), "region menge/Nord 101");
+    // What the model does not name for the report could show more than it is meant to.
+    for (r, column, filters, message) in [
+        (rows(&["produkt"]), None, vec![], "nach 'produkt' lässt sich dieser Bericht nicht aufteilen"),
+        (None, Some(Some("produkt")), vec![], "nicht aufteilen"),
+        (None, None, vec![("produkt", values_of(&["A"]))], "nach 'produkt' lässt sich dieser Bericht nicht filtern"),
+        (None, Some(Some("monat")), vec![], "nur einmal"),
+        (rows(&[]), None, vec![], "mindestens ein Merkmal"),
+        (None, None, vec![("monat", values_of(&["x' OR 1=1"]))], "kein Wert vom Typ ganzzahl"),
+        (None, None, vec![("monat", range(None, None))], "braucht 'von' oder 'bis'"),
+    ] {
+        assert!(show(r, column, &filters, &all).unwrap_err().contains(message), "{message}");
+    }
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let found = jssdb_platform::values(&p, "summe", "region", &nord, store.database()).unwrap();
+    assert_eq!(found, (vec![("Nord".to_string(), "Nord".to_string())], false));
+    assert!(jssdb_platform::values(&p, "summe", "produkt", &all, store.database()).is_err());
+}
+
+#[test]
+fn filters_of_the_model_hold_for_plans_too() {
+    let f = with_roles();
+    fs::remove_file(f.0.join("p/rollen/nord.yaml")).unwrap();
+    let report = f.read("p/berichte/summe.yaml");
+    f.change("p/berichte/summe.yaml", "kennzahlen", "filter: {gruppe: Obst, monat: {bis: 1}}\nplan: {plan: plan}\nkennzahlen");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    {
+        let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+        for (product, month) in [("A", "1"), ("A", "2"), ("B", "1")] {
+            let key = vec![Some(product.into()), Some(month.into())];
+            enter(&p, &Entry { planning: "plan", version: "plan", key, seen: "", new: "7", user: "x" }, &Reach::All, &mut store).unwrap();
+        }
+    }
+    assert_eq!(chosen_report(&f, &Choice::default(), &Reach::All).unwrap(), "monat menge menge plan/1 11 7");
+    for (filter, message) in [
+        ("filter: {regoin: Nord}", "berichte/summe.yaml:4: das Merkmal 'regoin' gibt es dort nicht, meinst du 'region'?"),
+        ("filter: {monat: Januar}", "'Januar' ist kein Wert vom Typ ganzzahl"),
+        ("filter: {monat: {}}", "braucht 'von' oder 'bis'"),
+        ("filter: {monat: {ab: 1}}", "unbekannte Angabe 'ab'"),
+        ("aufriss: [monat]", "'monat' steht schon im Bericht"),
+        ("plan: {plan: plan}\naufriss: [region]", "nach 'region' lässt sich die Planung 'plan' nicht aufteilen"),
+    ] {
+        f.write("p/berichte/summe.yaml", report.replacen("kennzahlen", &format!("{filter}\nkennzahlen"), 1));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{filter}: {e}");
+    }
+}
+
+#[test]
+fn a_report_is_exported() {
+    use calamine::{Data, Reader};
+    let f = with_roles();
+    f.change("p/berichte/summe.yaml", "sicht", "titel: Absatz; je Monat\naufriss: [region]\nsicht");
+    f.change("p/tabellen/a.yaml", "{menge: ganzzahl}", "{menge: {typ: \"dezimal(15,2)\", bezeichnung: Menge, einheit: Stück}}");
+    
+    f.write("p/umrechnungen/a.sql", "SELECT produkt, region, monat, CAST(menge AS DECIMAL(15,2)) AS menge FROM a_roh");
+    f.write("p/merkmale/region.yaml", "merkmal: region\ntyp: text\nbezeichnung: \"Region; Land\"\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let project = Project::read(&f.0.join("p")).unwrap().0;
+    std::thread::spawn(move || jssdb_platform::serve(&listener, project, store, Options::default()));
+    let get = |path: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let mut answer = Vec::new();
+        s.read_to_end(&mut answer).unwrap();
+        let at = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        (String::from_utf8(answer[..at].to_vec()).unwrap(), answer[at..].to_vec())
+    };
+    let choice = "name=summe&zeile=region&zeile=monat&spalte=&filter=monat&von=1&bis=1";
+    let (_, body) = get(&format!("/api/export?format=csv&{choice}"));
+    assert_eq!(String::from_utf8(body).unwrap(), "\u{feff}\"Region; Land\";monat;Menge (Stück)\r\nNord;1;10101,00\r\nWest;1;10,00\r\n");
+    let (head, body) = get(&format!("/api/export?format=xlsx&{choice}"));
+    assert!(head.contains("spreadsheetml.sheet\r\n"), "{head}");
+    let mut book: calamine::Xlsx<_> = calamine::open_workbook_from_rs(std::io::Cursor::new(body)).unwrap();
+    let sheet = book.worksheet_range("Bericht").unwrap();
+    assert_eq!(sheet.rows().nth(1).unwrap(), [Data::String("Nord".into()), Data::Float(1.0), Data::Float(10101.0)]);
+    let about: Vec<_> = book.worksheet_range("Angaben").unwrap().rows().map(|r| r[0].to_string()).collect();
+    assert_eq!((about[0].as_str(), about[2].as_str()), ("Absatz; je Monat", "monat: von 1 bis 1"));
+    assert!(get("/api/export?format=csv&name=summe&zeile=produkt").0.starts_with("HTTP/1.1 400"));
+    assert!(get("/api/export?format=pdf&name=summe").0.starts_with("HTTP/1.1 400"));
+    assert!(String::from_utf8(get("/api/werte?name=summe&merkmal=region").1).unwrap().contains(r#"{"werte":[["Nord","Nord"],["West","West"]],"mehr":false}"#));
+}
+
+#[test]
+fn reports_compute_figures_from_their_sums() {
+    let f = with_roles();
+    fs::remove_file(f.0.join("p/rollen/nord.yaml")).unwrap();
+    f.write("p/daten/a.csv", "produkt,region,monat,menge,umsatz\nA,Nord,1,2,10.50\nA,Nord,2,4,20.00\nB,Nord,1,0,5.00\nB,Nord,3,8,40.00\n");
+    f.change("p/tabellen/a_roh.yaml", "menge: ganzzahl", "menge: ganzzahl, umsatz: \"dezimal(15,2)\"");
+    f.change("p/tabellen/a.yaml", "menge: ganzzahl", "menge: ganzzahl, umsatz: \"dezimal(15,2)\"");
+    f.write("p/umrechnungen/a.sql", "SELECT produkt, region, monat, menge, umsatz FROM a_roh");
+    let write = |layout: &str, computed: &str| {
+        f.write("p/berichte/summe.yaml", format!("bericht: summe\nsicht: s\n{layout}\nkennzahlen: [umsatz]\nzwischensummen: ja\nberechnet:\n{computed}"));
+    };
+    write("zeilen: [produkt, monat]", "  preis: {formel: umsatz / menge, nachkommastellen: 3}\n  laufend: {kumuliert: umsatz}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let show = || chosen_report(&f, &Choice::default(), &Reach::All).unwrap();
+    // The price of a sum is not the sum of prices, and nothing is divided by 0.
+    assert_eq!(show(), "produkt monat umsatz preis laufend/A 1 10,50 5,250 10,50/A 2 20,00 5,000 30,50/A Summe 30,50 5,083 30,50/\
+                        B 1 5,00 5,00/B 3 40,00 5,000 45,00/B Summe 45,00 5,625 45,00/Summe 75,50 5,393 75,50");
+    write("zeilen: [produkt]\nspalten: monat", "  laufend: {kumuliert: menge}\n");
+    assert_eq!(show(), "produkt 1 umsatz 1 laufend 2 umsatz 2 laufend 3 umsatz 3 laufend/A 10,50 2 20,00 6 6/B 5,00 0 0 40,00 8/Summe 15,50 2 20,00 6 40,00 14");
+    // With plan values, which a formula names with a point.
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [produkt]\nkennzahlen: [menge]\nplan: {plan: plan}\nberechnet:\n  erreicht: {formel: 100 * menge / menge.plan, nachkommastellen: 0}\n");
+    {
+        let p = Project::read(&f.0.join("p")).unwrap().0;
+        let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+        let key = vec![Some("A".into()), Some("1".into())];
+        enter(&p, &Entry { planning: "plan", version: "plan", key, seen: "", new: "8", user: "x" }, &Reach::All, &mut store).unwrap();
+    }
+    assert_eq!(show(), "produkt menge menge plan erreicht/A 6 8 75/B 8");
+    for (computed, message) in [
+        ("  x: umsatz - kosten\n", "summe.yaml:7: die Kennzahl 'kosten' gibt es dort nicht"),
+        ("  x: umsatz -\n", "summe.yaml:7: die Formel ist unvollständig"),
+        ("  menge: umsatz * 2\n", "'menge' heißt schon"),
+        ("  x: {formel: umsatz, kumuliert: umsatz}\n", "entweder 'formel' oder 'kumuliert'"),
+        ("  x: {formel: umsatz, nachkommastellen: 9}\n", "von 0 bis 6"),
+        ("  x: y\n  y: umsatz\n", "die Kennzahl 'y' gibt es dort nicht"),
+    ] {
+        write("zeilen: [produkt]", computed);
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{computed}: {e}");
+    }
+}
+
+#[test]
+fn charts_and_overviews_are_checked() {
+    let f = with_roles();
+    let report = f.read("p/berichte/summe.yaml");
+    for (chart, message) in [
+        ("diagramm: torte", "summe.yaml:2: 'art' kann nicht 'torte' sein. Erlaubt sind: linien, saeulen, balken"),
+        ("diagramm: {kennzahlen: [menge]}", "'art' fehlt"),
+        ("diagramm: {art: linien, kennzahlen: [umsatz]}", "'umsatz' steht weder in 'kennzahlen' noch in 'berechnet'"),
+    ] {
+        f.write("p/berichte/summe.yaml", report.replacen("sicht", &format!("{chart}\nsicht"), 1));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{chart}: {e}");
+    }
+    f.write("p/berichte/summe.yaml", &report);
+    for (tiles, message) in [
+        ("kacheln: []", "'kacheln' muss eine Liste sein"),
+        ("kacheln: [sume]", "uebersichten/u.yaml:2: den Bericht 'sume' gibt es nicht, meinst du 'summe'?"),
+        ("kacheln: [{bericht: summe, als: bild}]", "'als' kann nicht 'bild' sein"),
+        ("kacheln: [{als: zahl}]", "'bericht' fehlt"),
+    ] {
+        f.write("p/uebersichten/u.yaml", format!("uebersicht: u\n{tiles}\n"));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{tiles}: {e}");
+    }
+    f.write("p/uebersichten/u.yaml", "uebersicht: u\nkacheln: [summe, {bericht: geheim, als: balken}]\n");
+    assert!(f.ok(&["pruefen", "@p"]).contains("2 Berichte, 1 Übersichten, 1 Planungen"));
 }

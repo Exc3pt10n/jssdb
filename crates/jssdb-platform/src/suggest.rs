@@ -600,7 +600,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     if let (Some(row), false) = (row, sums.is_empty()) {
         let shown: Vec<_> = sums.iter().take(3).map(|m| m.name.as_str()).collect();
         let column = month.is_some().then(|| "monat".to_string()).or(turned.clone().filter(|m| *m != row.name));
-        let column = column.map_or(String::new(), |m| format!("spalten: {m}\n"));
+        let column = column.map_or(String::new(), |m| format!("spalten: {m}\ndiagramm: linien\n"));
         s.files.push((
             format!("berichte/{name}_bericht.yaml"),
             format!("bericht: {name}_bericht\nsicht: {view}\nzeilen: [{}]\n{column}kennzahlen: {}\n", row.name, list(&shown)),

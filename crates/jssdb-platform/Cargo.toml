@@ -17,6 +17,7 @@ jssdb-persist.workspace = true
 saphyr-parser = "0.5"
 serde_json = "1"
 calamine = "0.41"
+rust_xlsxwriter = "0.107"
 jiff = "1.1"
 argon2 = "0.6"
 getrandom = "0.4"
@@ -28,4 +29,3 @@ tokio-postgres-rustls = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-rust_xlsxwriter = "0.107"

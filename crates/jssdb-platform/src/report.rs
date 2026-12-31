@@ -1,10 +1,11 @@
 //! Runs a report: rows and columns of `Merkmale`, with sums of `Kennzahlen`.
 
 use crate::access::Reach;
-use crate::check::{texts, view_sql};
+use crate::check::{limit_sql, running, texts, view_sql};
 use crate::database::{ident, query};
+use crate::formula;
 use crate::hierarchy::Tree;
-use crate::model::{Project, Report, Type};
+use crate::model::{Limit, Project, Report, Type};
 use crate::planning::{Key, planned_by};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
@@ -42,26 +43,141 @@ pub fn today() -> i64 {
 /// More would fit neither a screen nor a reader.
 const MAX_ACROSS: usize = 500;
 
-/// Only the rows within `reach` are read, so that no sum contains more.
-pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<Pivot, String> {
-    let r = p.reports.get(name).ok_or_else(|| {
+/// What a reader chooses for one look at a report. Everything else stays as the model says.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Choice {
+    pub rows: Option<Vec<String>>,
+    /// `Some(None)` means no columns.
+    pub column: Option<Option<String>>,
+    /// Hold together with the filters of the model.
+    pub filters: Vec<(String, Limit)>,
+}
+
+/// The report with what a reader chose. They get only `Merkmale` that the model names for it,
+/// because its other ones could show more than the report is meant to.
+pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String> {
+    let mut r = find(p, name)?.clone();
+    let known: Vec<String> = r.rows.iter().chain(&r.column).chain(&r.more).map(|t| t.0.clone()).collect();
+    let allowed = |t: &String| known.contains(t).then_some(()).ok_or_else(|| format!("nach '{t}' lässt sich dieser Bericht nicht aufteilen"));
+    if let Some(rows) = &choice.rows {
+        rows.iter().try_for_each(allowed)?;
+        r.rows = rows.iter().map(|t| (t.clone(), 0)).collect();
+    }
+    if let Some(column) = &choice.column {
+        column.iter().try_for_each(allowed)?;
+        r.column = column.clone().map(|t| (t, 0));
+    }
+    if r.rows.is_empty() {
+        return Err("ein Bericht braucht mindestens ein Merkmal in den Zeilen".into());
+    }
+    let shown: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| t.as_str()).collect();
+    for (i, t) in shown.iter().enumerate() {
+        if shown[..i].iter().any(|o| p.base(o) == p.base(t)) {
+            return Err(format!("'{}' kann nur einmal im Bericht stehen", p.base(t)));
+        }
+    }
+    if shown.iter().filter(|t| p.hierarchies.contains_key(**t)).count() > 1 {
+        return Err("in den Zeilen kann nur eine Hierarchie stehen".into());
+    }
+    if r.column.as_ref().is_some_and(|c| p.hierarchies.contains_key(&c.0)) {
+        return Err("eine Hierarchie kann nicht in den Spalten stehen".into());
+    }
+    for (t, limit) in &choice.filters {
+        if !known.iter().any(|k| p.base(k) == t) {
+            return Err(format!("nach '{t}' lässt sich dieser Bericht nicht filtern"));
+        }
+        limit_sql(p, t, limit).map_err(|e| e.1)?;
+        r.filters.push((t.clone(), 0, limit.clone()));
+    }
+    Ok(r)
+}
+
+fn find<'a>(p: &'a Project, name: &str) -> Result<&'a Report, String> {
+    p.reports.get(name).ok_or_else(|| {
         let names: Vec<_> = p.reports.keys().map(String::as_str).collect();
         format!("den Bericht '{name}' gibt es nicht. Vorhanden sind: {}", names.join(", "))
-    })?;
+    })
+}
+
+/// More would not help anybody to choose.
+const MAX_CHOICES: usize = 1000;
+
+/// The values of a `Merkmal` that a report has, as one writes and as one reads them, and whether
+/// there are more.
+pub fn values(p: &Project, name: &str, of: &str, reach: &Reach, db: &Database) -> Result<(Vec<(String, String)>, bool), String> {
+    let choice = Choice { rows: Some(vec![of.into()]), column: Some(None), filters: Vec::new() };
+    let r = Report { subtotals: false, computed: Vec::new(), ..chosen(p, name, &choice)? };
+    if p.hierarchies.contains_key(of) {
+        return Err("filtern lässt sich nur nach Merkmalen".into());
+    }
+    let found = run(p, &r, reach, db)?;
+    let field = &found.rows[0];
+    let one = |(keys, _): &Line| {
+        let value = if keys[0] == Value::Null { Limit::NOTHING.into() } else { field.show(&keys[0]) };
+        (value, show_with(field, &keys[0], &found.texts[0]))
+    };
+    Ok((found.lines.iter().take(MAX_CHOICES).map(one).collect(), found.lines.len() > MAX_CHOICES))
+}
+
+pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<Pivot, String> {
+    run(p, find(p, name)?, reach, db)
+}
+
+impl Report {
+    /// The same report with nothing across, and a last line that has the sum of everything.
+    pub fn total(&self) -> Report {
+        Report { column: None, subtotals: true, ..self.clone() }
+    }
+}
+
+/// Which `Kennzahlen` a chart shows: for each a number that those have in common which can share
+/// an axis, or `None`. What is computed has its own axis, because a price is no amount.
+pub fn axes(r: &Report, measures: &[Field]) -> Vec<Option<usize>> {
+    let mut seen: Vec<&str> = Vec::new();
+    measures.iter().map(|f| {
+        let own = f.name.split(' ').next().unwrap_or(&f.name);
+        let drawn = r.drawn.is_empty() || r.drawn.iter().any(|(n, _)| n == own);
+        // A plan belongs beside what it plans. A deviation is far smaller than both.
+        let axis = if f.name.contains(" Abweichung zu ") { f.name.as_str() } else { own };
+        drawn.then(|| seen.iter().position(|s| *s == axis).unwrap_or_else(|| {
+            seen.push(axis);
+            seen.len() - 1
+        }))
+    }).collect()
+}
+
+/// Only the rows within `reach` are read, so that no sum contains more.
+pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivot, String> {
     let traits: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| ident(p.base(t))).collect();
-    let sums = r.measures.iter().map(|(m, _)| format!("SUM({0}) AS {0}", ident(m)));
+    // What only formulas need is read too, and taken out at the end.
+    let stored = p.view_columns(&r.view.0).measures;
+    let mut hidden: Vec<&str> = Vec::new();
+    for c in &r.computed {
+        running(p, r, c)?;
+        for n in formula::names(c).into_iter().map(|n| n.split('.').next().unwrap_or(n)) {
+            if stored.iter().any(|m| m == n) && !hidden.contains(&n) && !r.measures.iter().any(|(m, _)| m == n) {
+                hidden.push(n);
+            }
+        }
+    }
+    let measures = r.measures.iter().map(|(m, _)| m.as_str()).chain(hidden.iter().copied());
+    let sums = measures.map(|m| format!("SUM({0}) AS {0}", ident(m)));
     let select: Vec<_> = traits.iter().cloned().chain(sums).collect();
     let (select, by) = (select.join(", "), traits.join(", "));
     let day = r.day.unwrap_or_else(today);
     let needed: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| p.base(t)).collect();
-    let read: Vec<_> = needed.iter().copied().chain(reach.traits()).collect();
-    let within = if *reach == Reach::All { String::new() } else { format!(" WHERE {}", reach.condition(p)) };
-    let sql = format!("SELECT {select} FROM {} AS sicht{within} GROUP BY {by} ORDER BY {by}", view_sql(p, &r.view.0, &read, day));
+    let more: Vec<_> = reach.traits().into_iter().chain(r.filters.iter().map(|f| f.0.as_str())).collect();
+    let mut within = format!("({})", reach.condition(p));
+    for (t, _, limit) in &r.filters {
+        within.push_str(&format!(" AND {}", limit_sql(p, t, limit).map_err(|e| e.1)?));
+    }
+    let read: Vec<_> = needed.iter().chain(&more).copied().collect();
+    let sql = format!("SELECT {select} FROM {} AS sicht WHERE {within} GROUP BY {by} ORDER BY {by}", view_sql(p, &r.view.0, &read, day));
     let mut result = query(&sql, db)?;
     // A view of several tables also has rows that say nothing about these Kennzahlen.
     result.rows.retain(|l| l[traits.len()..].iter().any(|v| *v != Value::Null));
     if !r.plans.is_empty() {
-        beside(p, r, &needed, reach, day, &mut result, db)?;
+        beside(p, r, &needed, (&within, &more), day, &mut result, db)?;
     }
 
     let (rows, all) = (r.rows.len(), traits.len());
@@ -95,7 +211,7 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
     let mut places = Vec::new();
     if hierarchy.is_some() || r.subtotals {
         let tree = match hierarchy {
-            Some(at) => Some((at, Tree::read(p, &r.rows[at].0, db)?, &fields[at], &texts[at])),
+            Some(at) => Some((at, Tree::read(p, &r.rows[at].0, day, db)?, &fields[at], &texts[at])),
             None => None,
         };
         let mut out = Arranged { rows, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new() };
@@ -108,12 +224,16 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
     } else {
         places.clear();
     }
+    let mut measures = fields[all..].to_vec();
+    let mut layout = formula::Layout { across: r.column.is_some(), rows, lines: &mut lines, fields: &mut measures };
+    r.computed.iter().try_for_each(|c| layout.add(c))?;
+    hidden.iter().for_each(|m| layout.remove(m));
     Ok(Pivot {
         texts,
         rows: fields[..rows].to_vec(),
         column: r.column.as_ref().map(|_| fields[rows].clone()),
         across,
-        measures: fields[all..].to_vec(),
+        measures,
         lines,
         hierarchy,
         places,
@@ -121,7 +241,7 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
 }
 
 /// Put what is planned behind the `Kennzahl` that it is for. Lines that only a plan has are added.
-fn beside(p: &Project, r: &Report, needed: &[&str], reach: &Reach, day: i64, to: &mut QueryResult, db: &Database) -> Result<(), String> {
+fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), day: i64, to: &mut QueryResult, db: &Database) -> Result<(), String> {
     let all = needed.len();
     let actual: BTreeMap<Key, Vec<Value>> = to.rows.drain(..).map(|mut l| {
         let sums = l.split_off(all);
@@ -130,7 +250,7 @@ fn beside(p: &Project, r: &Report, needed: &[&str], reach: &Reach, day: i64, to:
     let mut plans = Vec::new();
     for (name, _, versions) in &r.plans {
         for (v, _) in versions {
-            plans.push((&p.plannings[name].measure.0, v, planned_by(p, name, v, needed, reach, day, db)?));
+            plans.push((&p.plannings[name].measure.0, v, planned_by(p, name, v, needed, within, day, db)?));
         }
     }
     let mut keys: BTreeSet<&Key> = actual.keys().collect();
@@ -305,6 +425,26 @@ fn german(number: &str) -> String {
 }
 
 impl Pivot {
+    /// The headings of all columns, with other names for the `Merkmale` of the rows and the `Kennzahlen`.
+    pub fn headings(&self, name: impl Fn(&Field) -> String) -> Vec<String> {
+        let mut head: Vec<String> = self.rows.iter().map(&name).collect();
+        for a in &self.across {
+            for m in &self.measures {
+                head.push(match &self.column {
+                    None => name(m),
+                    Some(_) if self.measures.len() == 1 => self.over(a),
+                    Some(_) => format!("{} {}", self.over(a), name(m)),
+                });
+            }
+        }
+        head
+    }
+
+    /// The text that belongs to a value of a `Merkmal` of the rows.
+    pub fn text_of(&self, row: usize, v: &Value) -> Option<&str> {
+        self.texts[row].get(&self.rows[row].show(v)).map(String::as_str)
+    }
+
     /// One text for each `Merkmal` of the rows. A sum says so in the first one that it lacks.
     pub fn head(&self, keys: &[Value]) -> Vec<String> {
         let cell = |(i, f): (usize, &Field)| match keys.get(i) {
@@ -322,19 +462,7 @@ impl Pivot {
 
     /// As a table of characters.
     pub fn to_text(&self) -> String {
-        let mut head: Vec<String> = self.rows.iter().map(|f| f.name.clone()).collect();
-        for a in &self.across {
-            for m in &self.measures {
-                head.push(match &self.column {
-                    None => m.name.clone(),
-                    Some(_) => {
-                        let value = self.over(a);
-                        if self.measures.len() == 1 { value } else { format!("{value} {}", m.name) }
-                    }
-                });
-            }
-        }
-        let mut table = vec![head];
+        let mut table = vec![self.headings(|f| f.name.clone())];
         for (i, (keys, cells)) in self.lines.iter().enumerate() {
             let mut head = self.head(keys);
             if let (Some(at), Some((level, _))) = (self.hierarchy.filter(|at| *at < keys.len()), self.places.get(i)) {

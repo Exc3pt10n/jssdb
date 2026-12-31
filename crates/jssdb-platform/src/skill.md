@@ -122,7 +122,7 @@ art: bestand
 schluessel: [produkt, monat]
 felder: []                   # weitere Merkmale, die vom Schlüssel abhängen
 kennzahlen:
-  menge: {typ: ganzzahl, aktualisieren: addieren, einheit: "Stück"}
+  menge: {typ: ganzzahl, aktualisieren: addieren, einheit: "Stück", bezeichnung: Menge}
 regeln:                      # freiwillig: SQL-Bedingungen für jede Zeile
   monat_gueltig: monat BETWEEN 200001 AND 209912
   menge_positiv: {bedingung: menge >= 0, bei_verstoss: warnen}   # sonst abbrechen
@@ -175,7 +175,7 @@ baum:
     - B                      # Wert direkt unter Lebensmittel
 ```
 
-Statt `baum` geht `tabelle: NAME`: ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`.
+Statt `baum` geht `tabelle: NAME`: ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`. Ändert sich der Baum mit der Zeit, ist der Schlüssel `[knoten, gueltig_ab]` mit einem `datum`.
 Im Bericht steht die Hierarchie statt des Merkmals in den Zeilen: `zeilen: [sortiment]`. In einer Rolle erlaubt `werte: {sortiment: [Obst]}` alles unter dem Knoten, nur mit `baum`. Was fehlt, steht unter `(nicht zugeordnet)`.
 
 **Bericht:** Felder der Stammdaten stehen zur Verfügung, als stünden sie in der Sicht.
@@ -188,9 +188,30 @@ zeilen: [produktgruppe, produkt]
 spalten: monat               # freiwillig, genau ein Merkmal
 kennzahlen: [menge]
 zwischensummen: ja           # freiwillig: Summe je äußerem Merkmal
+titel: Absatz nach Produkt   # freiwillig, auch bei Planungen: Name auf der Seite
+aufriss: [produktname]       # freiwillig: weitere Merkmale, nach denen Leser aufteilen und filtern dürfen
+filter:                      # freiwillig: gilt immer, Leser können nur weiter einschränken
+  monat: {von: 202601, bis: 202712}   # oder eine Liste: region: [Nord, West]
 plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
   absatzplanung: [plan]
 abweichung: ja               # freiwillig: Ist minus Plan
+berechnet:                   # freiwillig: rechnet mit den Summen des Berichts, nicht je Zeile der Tabelle
+  erreicht: {formel: 100 * menge / menge.plan, nachkommastellen: 1, einheit: "%", bezeichnung: Planerfüllung}
+  menge_kumuliert: {kumuliert: menge}   # über die Spalten, sonst über das letzte Merkmal der Zeilen
+```
+
+**Diagramm** (freiwillig): `diagramm: linien` in einem Bericht, auch `saeulen` oder `balken`. Für Verläufe `linien` mit der Zeit in `spalten`, zum Vergleichen `balken`. `diagramm: {art: linien, kennzahlen: [menge]}` zeigt nur diese Kennzahlen.
+
+**Übersicht** (freiwillig): mehrere Berichte auf einer Seite. Die erste nach dem Namen ist die Startseite.
+
+```yaml
+# uebersichten/vertrieb.yaml
+uebersicht: vertrieb
+titel: Vertrieb
+kacheln:
+  - {bericht: absatz_bericht, als: zahl, breite: ganz}   # nur die Gesamtsummen
+  - absatz_bericht           # sein Diagramm, sonst seine Tabelle
+  - {bericht: absatz_bericht, als: tabelle}              # oder linien, saeulen, balken
 ```
 
 **Planung:** eine Maske im Browser. Das letzte Merkmal steht in den Spalten. `ist` gibt es immer.

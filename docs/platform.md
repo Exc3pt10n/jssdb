@@ -37,6 +37,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `sichten/` | Tables one below the other, for reports. Stores nothing |
 | `hierarchien/` | Trees over the values of a `merkmal`, optional |
 | `berichte/` | Rows, columns and sums |
+| `uebersichten/` | Several reports on one page, optional |
 | `planungen/` | What can be planned |
 | `funktionen/` | Queries that compute planned values, optional |
 | `rollen/` | Who may see and do what, optional |
@@ -151,7 +152,63 @@ plan:
 abweichung: ja               # optional: ist minus plan, where a missing value counts as 0
 ```
 
+### Computed figures
+
+```yaml
+berechnet:                   # optional: behind the Kennzahlen, in this order
+  marge: umsatz - kosten
+  marge_prozent: {formel: 100 * (umsatz - kosten) / umsatz, nachkommastellen: 1, einheit: "%", bezeichnung: Marge}
+  menge_kumuliert: {kumuliert: menge}
+```
+
+- A formula works on the sums that the report shows, also in subtotals and nodes. So a margin or an average price of a group is that of the group, not a sum of the lines below.
+- It knows `+ - * /`, parentheses, numbers with a point, every `Kennzahl` of the view even if the report does not show it, `menge.plan` for the version `plan` beside the report, and the computed figures above it.
+- A missing value counts as nothing in a sum. Multiplied or divided it gives an empty cell, and so does a division by 0. Results have 2 decimal places unless `nachkommastellen` says otherwise. They are computed as floating point numbers, so beyond 15 digits they are not exact.
+- `kumuliert` adds up from left to right across the columns. Without `spalten` it runs down the last `Merkmal` of the rows and starts anew when one before it changes.
+
+### Laying out and filtering a report
+
+On the page readers put `Merkmale` into rows or columns, filter by them, and save what they see as an Excel or CSV file. What they chose is in the address, so it can be bookmarked and sent. The report itself does not change.
+
+```yaml
+titel: Absatz nach Region    # optional, also for plannings: what the page shows instead of the name
+aufriss: [region, kunde]     # optional: more Merkmale to choose from
+filter:                      # optional: always holds, readers can only narrow it further
+  region: [Nord, West]       # '(leer)' stands for rows without a value
+  monat: {von: 202601, bis: 202612}
+```
+
+- Readers choose only from `zeilen`, `spalten` and `aufriss`. Everything else in the view stays closed to them, because a report by month may be meant to say nothing about single customers.
+- A filter counts for plan values too. Plannings beside a report must know all `Merkmale` in `aufriss` and `filter`.
+- The Excel file has numbers and dates as such, and a second sheet with title, time and filters. The CSV file has semicolons and decimal commas. Its texts are exactly those of the data, so a text that begins with `=` is a formula for a spreadsheet; the Excel file keeps it a text.
+- `bezeichnung` of a `Merkmal` or `Kennzahl` and `einheit` are the headings on the page and in the files. `jssdb app bericht` prints the names of the model.
+
 YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is text, so `nein` stays `nein`.
+
+### Charts and overviews
+
+```yaml
+diagramm: linien             # in a report; also saeulen or balken
+diagramm: {art: linien, kennzahlen: [umsatz]}   # or only some of kennzahlen and berechnet
+```
+
+The chart stands above the table, and readers can choose another one or none. Lines and columns run along the `Merkmal` in `spalten`, with a series for each row. Without one, and always with `balken`, they run along the rows.
+
+- Each `Kennzahl` has a plot of its own, because amounts and prices do not share an axis. Plan values stand beside what they plan, on the same scale.
+- At most 8 series, the largest ones. The chart says so if there are more. Of a hierarchy it shows the uppermost level, and never sums.
+- Along the axis stand the values that the data has. A month without any rows leaves no gap.
+
+```yaml
+# uebersichten/vertrieb.yaml
+uebersicht: vertrieb
+titel: Vertrieb              # optional
+kacheln:                     # one tile per report, in this order
+  - {bericht: absatz_bericht, als: zahl, breite: ganz}   # only the sums of everything
+  - absatz_bericht           # its chart, or its table if it has none
+  - {bericht: absatz_bericht, als: balken}               # or tabelle, linien, saeulen
+```
+
+The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. A tile leads to its report.
 
 ### Master data
 
@@ -210,13 +267,17 @@ baum:
   Technik: [D]
 ```
 
-Large ones can come from a table instead, which is loaded like any other: `tabelle: kostenstellen_baum` in place of `baum`. It must be a `bestand` with `schluessel: [knoten]` and `felder: [eltern]`, or `[eltern, bezeichnung]`, all of the type `text`. A row without `eltern` stands at the top, and so does a parent that has no row. A row that nothing is below is a value. One with something below it can be both: what is booked on it stands below it as a line of its own. Nodes in a circle are an error in every report that uses the hierarchy.
+Large ones can come from a table instead, which is loaded like any other: `tabelle: kostenstellen_baum` in place of `baum`. It must be a `bestand` with `schluessel: [knoten]` and `felder: [eltern]`, or `[eltern, bezeichnung]`, all of the type `text`. A row without `eltern` stands at the top, and so does a parent that has no row. A row that nothing is below is a value. One with something below it can be both: what is booked on it stands below it as a line of its own.
+
+A table can also keep how the tree changes: with `schluessel: [knoten, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one of the same node. An empty `eltern` moves the node to the top from then on. A report takes the tree of today (UTC) or of its `stichtag`, for all its columns; a planning takes the one of today. A `baum` in a file has one state.
+
+Nodes in a circle are an error in every report that uses the hierarchy.
 
 - **In a report** the name of the hierarchy stands in `zeilen` in place of the `merkmal`: `zeilen: [sortiment]`. Each node gets a line with its sum, and its values follow below it. On the page nodes can be folded. Only one per report, and not in `spalten`.
 - **In a planning** `hierarchie: sortiment` adds the nodes to the form. The `merkmal` must be in `merkmale`, but not as the last one, which runs across. A sum entered on a node is spread over the values below it, like every other sum.
 - **In a role** a node allows all values below it: `werte: {sortiment: [Obst]}`. This needs a `baum`, because the content of a table would change rights unnoticed.
 
-Values that no node contains stand under `(nicht zugeordnet)`, so that nothing is missing from a sum. Nodes without data are left out. A value can stand in a tree only once. There is one state of a hierarchy, for all points in time.
+Values that no node contains stand under `(nicht zugeordnet)`, so that nothing is missing from a sum. Nodes without data are left out. A value can stand in a tree only once.
 
 ## Databases as sources
 
@@ -433,4 +494,3 @@ The first command sends the model to the server, which checks it, computes it wi
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
 - One path per table. All rows pass through memory as text, also those of Parquet files and databases.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.
-- `einheit` is shown on the page, not by `jssdb app bericht`.
