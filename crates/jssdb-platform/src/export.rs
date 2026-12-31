@@ -110,13 +110,15 @@ fn write(p: &Project, of: &Report, r: &Pivot) -> Result<Vec<u8>, XlsxError> {
                     continue;
                 }
             };
+            let digits = |places: usize| if places == 0 { "#,##0".into() } else { format!("#,##0.{}", "0".repeat(places)) };
+            let seen = r.decimals(n, i);
+            // The cell keeps the exact value, only its format rounds.
             let (number, format) = match (v, r.field(n, i).map_or(f.meaning, |f| f.meaning)) {
                 (Value::Int64(v), Meaning::Decimal(places)) => {
-                    let format = if places == 0 { "#,##0".into() } else { format!("#,##0.{}", "0".repeat(places.into())) };
-                    (*v as f64 / 10f64.powi(places.into()), format)
+                    (*v as f64 / 10f64.powi(places.into()), digits(seen.map_or(places.into(), |n| n.min(places.into()))))
                 }
                 (Value::Int64(v), _) => (*v as f64, "#,##0".into()),
-                (Value::Float64(v), _) if v.is_finite() => (*v, "General".into()),
+                (Value::Float64(v), _) if v.is_finite() => (*v, seen.map_or("General".into(), digits)),
                 (Value::Null, _) => continue,
                 _ => {
                     sheet.write_string(row, column, show(f, v))?;

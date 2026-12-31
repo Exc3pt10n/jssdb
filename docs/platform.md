@@ -110,6 +110,8 @@ kennzahlen:
 - Subtotals, nodes, `hoechstens`, tiles and formulas compute such figures from all rows behind a line, not from the lines above it. An average of whole numbers has 2 decimal places.
 - They cannot be planned or used with `kumuliert`. All tables of a `sicht` must say the same about a figure.
 
+**Decimal places.** Reports show a `dezimal` with the places of its type. A `gleitkomma` gets two, and one smaller than 1 as many as it takes for three digits that say something, such as 0,00123. `nachkommastellen: 1`, from 0 to 6, beside `typ` shows another number of places; a `dezimal` never gets more than it has. That is the same in tables, charts, tiles and texts, and only what people see is rounded: sums, order and formulas use the exact values. The CSV file has the exact value and so has the cell in the Excel file, whose number format rounds. The form for planning always shows all places.
+
 **Different units.** If rows of one figure have different units or currencies, a `Merkmal` says which: `einheit: {merkmal: mengeneinheit}` instead of `einheit: kg`. It can be a column of the table or come from master data, such as the unit of a material.
 
 - Each cell of a report shows its unit. Where several come together stands `*` instead of a sum, and formulas with it stay empty. An unknown unit differs from every other one. Rows without a value do not count.

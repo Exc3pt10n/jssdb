@@ -174,6 +174,8 @@ pub struct Field {
     /// The `Merkmal` that says the unit, if rows have different ones.
     pub unit_of: Option<(String, usize)>,
     pub total: Option<Total>,
+    /// How many decimal places people see. The value itself keeps all of them.
+    pub places: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1299,11 +1301,18 @@ impl Reader<'_> {
             let heading = inner.text("spalte").map_or(name.clone(), |t| t.0);
             let (unit, unit_of) = inner.unit();
             let total = inner.total();
+            let places = inner.text("nachkommastellen").and_then(|(t, line)| {
+                let n = t.parse().ok().filter(|n| *n <= 6);
+                if n.is_none() {
+                    inner.problem(line, "'nachkommastellen' ist eine Zahl von 0 bis 6");
+                }
+                n
+            });
             let label = inner.text("bezeichnung").map_or(String::new(), |t| t.0);
             let update = inner.one_of("aktualisieren", &[("ueberschreiben", Update::Overwrite), ("addieren", Update::Add)]);
             let update = update.unwrap_or(Update::Overwrite);
             if let Some(ty) = ty {
-                fields.push(Field { name, ty, line, heading, label, from_name, update, unit, unit_of, total });
+                fields.push(Field { name, ty, line, heading, label, from_name, update, unit, unit_of, total, places });
             }
         }
         fields
@@ -1591,7 +1600,7 @@ impl Project {
             }
             let traits = r.required_list("merkmale");
             // One that only says who may see what has none.
-            let measures = if r.get("kennzahlen").is_some() { r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "zusammenfassen"]) } else { Vec::new() };
+            let measures = if r.get("kennzahlen").is_some() { r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "zusammenfassen", "nachkommastellen"]) } else { Vec::new() };
             Some(View { tables: Vec::new(), query: Some(ViewQuery { sql: read_sql(root, r, "aus")?, traits, measures }), line: r.line })
         })?;
         p.hierarchies = each(root, HIERARCHIES, &mut problems, |r| {
@@ -1870,12 +1879,12 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         t.attributes = r.list("felder");
         // Master data often has none.
         if r.get("kennzahlen").is_some() {
-            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit", "bezeichnung", "zusammenfassen"]);
+            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit", "bezeichnung", "zusammenfassen", "nachkommastellen"]);
         }
     } else {
         r.only(&["tabelle", "art", "merkmale", "kennzahlen", "regeln", "aus", "gilt"]);
         t.key = r.required_list("merkmale");
-        t.fields = r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "zusammenfassen"]);
+        t.fields = r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "zusammenfassen", "nachkommastellen"]);
     }
     t.rules = r.rules();
     t.valid = r.validity();

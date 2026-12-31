@@ -12,7 +12,7 @@ use crate::structure::{Across, DEVIATION, Filled, Look, Rows, Spot, with_needs};
 use crate::total::{Figure, Totals, Unit};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
-use jssdb_types::{Field, Value};
+use jssdb_types::{Field, Meaning, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -42,6 +42,8 @@ pub struct Pivot {
     /// For each line and value across how it shows what is not computed by a formula of the report. Empty without a structure.
     looks: Vec<Vec<Option<Look>>>,
     formulas: Vec<String>,
+    /// For each `Kennzahl` the decimal places that the model wants to be seen.
+    decimals: Vec<Option<u8>>,
     /// Whether the lines come from a structure.
     pub structure: bool,
 }
@@ -594,6 +596,11 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     }
     hidden.iter().for_each(|m| layout.remove(m));
     let formulas = layout.formulas;
+    let decimals = measures.iter().map(|f| {
+        // Behind the name may stand which plan it is.
+        let own = f.name.split(' ').next().unwrap_or(&f.name);
+        p.view_measures(&r.view.0).into_iter().filter(|m| m.name == own && !formulas.contains(&f.name)).find_map(|m| m.places)
+    }).collect();
     Ok(Pivot {
         texts,
         rows: fields[..rows].to_vec(),
@@ -605,6 +612,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
         places: hierarchy.map_or(Vec::new(), |_| places.iter().map(|p| (p.level, p.node)).collect()),
         looks,
         formulas,
+        decimals,
         structure: of.is_some(),
         units: units.into_iter().map(|(of, all)| {
             // Behind the name may stand which plan it is.
@@ -876,12 +884,42 @@ pub fn show(f: &Field, v: &Value) -> String {
     }
 }
 
-/// A `Kennzahl`, with separators of thousands.
+/// A `Kennzahl`, with separators of thousands and all its digits.
 pub fn show_measure(f: &Field, v: &Value) -> String {
     match v {
         Value::Int64(_) => german(&f.show(v)),
         _ => show(f, v),
     }
+}
+
+/// How many decimal places people see of a floating point number: two, or three digits that say something
+/// if it is smaller than 1. `None` for one that only an exponent shows well.
+fn digits_seen(v: f64, wanted: Option<u8>) -> Option<usize> {
+    let size = v.abs();
+    match wanted {
+        _ if !v.is_finite() || size >= 1e15 => None,
+        Some(n) => Some(n.into()),
+        None if size == 0.0 || size >= 1.0 => Some(2),
+        None if size < 1e-6 => None,
+        None => Some((2.0 - size.log10().floor()) as usize),
+    }
+}
+
+/// A number with the decimal places that people see. A decimal gets no more than it has.
+fn show_rounded(f: &Field, v: &Value, wanted: Option<u8>) -> String {
+    let shown = match (v, f.meaning, wanted) {
+        (Value::Float64(v), ..) if let Some(n) = digits_seen(*v, wanted) => format!("{v:.n$}"),
+        (Value::Int64(v), Meaning::Decimal(has), Some(n)) if n < has => {
+            let step = 10i128.pow(u32::from(has - n));
+            let v = i128::from(*v);
+            let rounded = (v.abs() + step / 2) / step * v.signum();
+            jssdb_types::decimal::format(rounded as i64, n)
+        }
+        _ => return show_measure(f, v),
+    };
+    // Nobody reads -0,00 as anything but a mistake.
+    let nothing = !shown.contains(|c: char| c.is_ascii_digit() && c != '0');
+    german(if nothing { shown.trim_start_matches('-') } else { &shown })
 }
 
 fn german(number: &str) -> String {
@@ -956,10 +994,22 @@ impl Pivot {
         (!self.formulas.contains(&f.name)).then(|| Type::decimal(places).field(&f.name, true))
     }
 
+    /// The decimal places that people see, if they are not those of the type.
+    pub fn decimals(&self, line: usize, cell: usize) -> Option<usize> {
+        let wanted = self.decimals[cell % self.measures.len()].filter(|_| self.field(line, cell).is_none());
+        match self.lines[line].1[cell] {
+            Value::Float64(v) => digits_seen(v, wanted),
+            _ => wanted.map(usize::from),
+        }
+    }
+
     /// A cell as people read it: with its unit, or `*` instead of a sum of different units.
     pub fn cell(&self, line: usize, cell: usize) -> String {
+        let at = cell % self.measures.len();
         let own = self.field(line, cell);
-        let shown = show_measure(own.as_ref().unwrap_or(&self.measures[cell % self.measures.len()]), &self.lines[line].1[cell]);
+        // A line with decimal places of its own keeps them.
+        let wanted = if own.is_some() { None } else { self.decimals[at] };
+        let shown = show_rounded(own.as_ref().unwrap_or(&self.measures[at]), &self.lines[line].1[cell], wanted);
         match self.unit(line, cell) {
             Ok(None) => shown,
             Ok(Some(unit)) => format!("{shown} {unit}"),

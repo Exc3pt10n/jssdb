@@ -4161,3 +4161,53 @@ Summe 30 60,00 7 14,00 -23 -46,00 -77 % -154,00
         assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains(message));
     }
 }
+
+/// People see few decimal places, files keep the exact value.
+#[test]
+fn numbers_are_shown_with_few_decimal_places() {
+    use calamine::{Data, Reader};
+    let f = Folder::new("places");
+    f.write("p/daten/m.csv", "ort,wert\nA,636.35\nB,-0.0012351\nC,1234567.891\nD,-0.0004\nD,0.0004\n");
+    f.write("p/tabellen/m_roh.yaml", "tabelle: m_roh\nart: rohdaten\ndatei: daten/m.csv\nfelder:\n  ort: text\n  wert: \"dezimal(18,7)\"\n");
+    f.write("p/tabellen/m.yaml", "tabelle: m\nart: bewegungen\nmerkmale: [ort]\nkennzahlen:
+  wert: gleitkomma
+  ganz: {typ: gleitkomma, nachkommastellen: 0}
+  preis: {typ: \"dezimal(18,4)\", nachkommastellen: 1}
+aus: umrechnungen/m.sql\n");
+    f.write("p/umrechnungen/m.sql", "SELECT ort, CAST(wert AS DOUBLE) / 3 AS wert, CAST(wert AS DOUBLE) AS ganz, CAST(wert AS DECIMAL(18,4)) AS preis FROM m_roh");
+    f.write("p/merkmale/ort.yaml", "merkmal: ort\ntyp: text\n");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [m]\n");
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nzeilen: [ort]\nkennzahlen: [wert, ganz, preis]\nberechnet: {doppelt: 2 * preis}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.grid("b"), "\
+ort        wert       ganz        preis       doppelt
+A        212,12        636        636,4      1.272,70
+B     -0,000412          0          0,0          0,00
+C    411.522,63  1.234.568  1.234.567,9  2.469.135,78
+D          0,00          0          0,0          0,00
+");
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, p, store, Options::default()));
+    let get = |path: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let mut answer = Vec::new();
+        s.read_to_end(&mut answer).unwrap();
+        answer.split_off(answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4)
+    };
+    let page = String::from_utf8(get("/api/bericht?name=b")).unwrap();
+    assert!(page.contains(r#"["212,12","636","636,4","1.272,70"]"#), "{page}");
+    let csv = String::from_utf8(get("/api/export?format=csv&name=b")).unwrap();
+    assert!(csv.contains("\r\nA;212,11666666666"), "{csv}");
+    assert!(csv.contains(";636,35;636,3500;1272,70\r\n"), "{csv}");
+    let file = get("/api/export?format=xlsx&name=b");
+    let mut book: calamine::Xlsx<_> = calamine::open_workbook_from_rs(std::io::Cursor::new(file)).unwrap();
+    let sheet = book.worksheet_range("Bericht").unwrap();
+    assert_eq!(sheet.rows().nth(1).unwrap()[2..4], [Data::Float(636.35), Data::Float(636.35)]);
+    f.change("p/tabellen/m.yaml", "nachkommastellen: 0", "nachkommastellen: 7");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("m.yaml:6: 'nachkommastellen' ist eine Zahl von 0 bis 6"), "{e}");
+}
