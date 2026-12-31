@@ -94,7 +94,7 @@ fn compared(old: &Files, new: &Files) -> String {
 }
 
 /// The lines that are gone or new, in the order of the file. `None` if there are too many to compare.
-fn differences<'a>(a: &'a [String], b: &'a [String]) -> Option<Vec<(char, &'a str)>> {
+pub fn differences<'a>(a: &'a [String], b: &'a [String]) -> Option<Vec<(char, &'a str)>> {
     let start = a.iter().zip(b).take_while(|(a, b)| a == b).count();
     let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(a, b)| a == b).count();
     let (a, b) = (&a[start..a.len() - end], &b[start..b.len() - end]);

@@ -18,6 +18,7 @@ mod convert;
 mod csv;
 mod database;
 mod export;
+mod extend;
 mod follow;
 mod formula;
 mod functions;

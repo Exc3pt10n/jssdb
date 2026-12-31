@@ -21,7 +21,7 @@ jssdb app nutzer     verkauf anna --rollen vertrieb   let somebody sign in, with
 jssdb app starten    verkauf                reports and planning in the browser, until Ctrl+C
 ```
 
-`vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. It never overwrites a file. Run it again with another file and the same project to add tables; `Merkmale` with the same name and type are shared.
+`vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. Run it again with another file and the same project to add tables, or to [extend those that are there](#new-files-for-a-model-that-is-there); `Merkmale` with the same name and type are shared.
 
 It also looks for columns that mean the same under another name, such as `Kunde` in the orders and `Kunden-Nr` in the file of the customers, by comparing the values with those in the files of the project. If at least three values and nine tenths of the smaller set are equal and the names are similar, the column gets the name of the `Merkmal`, and `vorschlag` says so. If only the values or only the names speak for it, or two columns match the same `Merkmal`, it asks and says what to change. Not compared are `Kennzahlen`, dates, tables from databases (there only similar names lead to a question) and files with more than 100 MB altogether.
 
@@ -66,6 +66,22 @@ Davon hängt ab:
 ```
 
 Queries are followed column by column. A column in a condition or in a join decides which rows there are, so everything that comes from the table depends on it. Roles that may see all reports (`alle`) are not listed. All three also work while the model has mistakes, and say so.
+
+### New files for a model that is there
+
+`vorschlag` first looks whether a file belongs to something that the model has:
+
+| The file | What `vorschlag` does |
+|---|---|
+| fits a table of the kind `rohdaten`, with the same columns | says so and creates nothing: it is one more delivery |
+| fits one and has more columns | adds them to it, to the table computed from it and to the query between them |
+| has one row per value of a `Merkmal` that has no `stammdaten` | makes the new table its `stammdaten` |
+| the same, but there are `stammdaten` already | adds the new columns to them, with a `LEFT JOIN` around their query |
+| has figures and shares a `Merkmal` with a view | creates tables and asks whether they belong into that view, so that one report shows both |
+
+It only adds lines to files and prints each of them under `Ergänzt:`. If the model would have mistakes afterwards, everything stays as it was, and a question says what to add by hand. That is also so for queries that sum up, because only a person knows how the new column goes along. A delivery in `daten/` is never replaced. `--name` with another name leads to a model of its own.
+
+**Numbers that begin again.** If a file belongs to a series, such as `Ausleihen 2025.csv`, and its key is a running number that starts at 1, the file of the next year may start at 1 as well and would replace the rows of this one. So the year from the name of the file becomes part of the key. In any table of the kind `bestand`, a run warns if at least half of the rows of a delivery meet a key of an earlier one and most of them say something else in more than half of the `felder`.
 
 ## Files
 

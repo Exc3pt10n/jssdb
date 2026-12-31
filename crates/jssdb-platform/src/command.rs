@@ -560,6 +560,7 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
         let (name, sheet) = if f == csv { (name.clone(), sheet.clone()) } else { (None, None) };
         let s = propose_file(project, f, name, sheet)?;
         all.files.extend(s.files);
+        all.changes.extend(s.changes);
         for q in s.questions {
             if !all.questions.contains(&q) {
                 all.questions.push(q);
@@ -600,8 +601,21 @@ fn propose_file(project: &Path, csv: &Path, name: Option<String>, sheet: Option<
     });
     let s = suggest(&p, &name, &file, sheet, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
 
-    let copy = if within.is_none() { vec![(project.join(&file), &bytes[..])] } else { Vec::new() };
-    write_suggestion(project, &s, copy)?;
+    let target = project.join(&file);
+    let mut copy = if within.is_none() { vec![(target.clone(), &bytes[..])] } else { Vec::new() };
+    let mut s = s;
+    // Only a person may replace a delivery that is there.
+    if !s.changes.is_empty() && !copy.is_empty() && target.exists() {
+        copy.clear();
+        if fs::read(&target).map_err(|e| failed(&target, e))? != bytes {
+            s.questions.push(format!("In {file} liegt noch die alte Datei. Ersetze sie durch die neue, bevor du das Projekt ausführst"));
+        }
+    }
+    if let Err(e) = write_suggestion(project, &s, copy.clone()) {
+        let Some(other) = s.otherwise.take() else { return Err(e) };
+        write_suggestion(project, &other, copy)?;
+        return Ok(*other);
+    }
     Ok(s)
 }
 
@@ -644,15 +658,33 @@ fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>)
     if !access.exists() {
         files.push((access, ACCESS.1.as_bytes()));
     }
-    write_all(&files)?;
-    read(project)?;
-    Ok(())
+    let created: Vec<PathBuf> = files.iter().map(|(f, _)| f.clone()).collect();
+    files.extend(s.changes.iter().map(|c| (project.join(&c.file), c.new.as_bytes())));
+    let done = write_all(&files).and_then(|()| read(project).map(|_| ()));
+    if done.is_err() && !s.changes.is_empty() {
+        // What was there must work as before.
+        write_all(&s.changes.iter().map(|c| (project.join(&c.file), c.old.as_bytes())).collect::<Vec<_>>())?;
+        created.iter().filter(|f| f.exists()).try_for_each(fs::remove_file).map_err(|e| e.to_string())?;
+    }
+    done
 }
 
 fn tell(project: &Path, s: &Suggestion, out: &mut dyn Write) -> Done {
-    say(out, "Angelegt:")?;
+    if !s.files.is_empty() {
+        say(out, "Angelegt:")?;
+    }
     for (f, _) in &s.files {
         say(out, &format!("  {f}"))?;
+    }
+    if !s.changes.is_empty() {
+        say(out, "Ergänzt:")?;
+    }
+    for c in &s.changes {
+        say(out, &format!("  {}", c.file))?;
+        let lines = |t: &str| t.lines().map(String::from).collect::<Vec<_>>();
+        for (sign, l) in protocol::differences(&lines(&c.old), &lines(&c.new)).unwrap_or_default() {
+            say(out, &format!("    {sign} {l}"))?;
+        }
     }
     say(out, "\nBitte klären, bevor Daten geladen werden:")?;
     for (i, q) in s.questions.iter().enumerate() {

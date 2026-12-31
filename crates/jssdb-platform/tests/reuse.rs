@@ -45,6 +45,7 @@ impl Folder {
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(self.0.with_extension("neu"));
     }
 }
 
@@ -159,4 +160,152 @@ fn assistants_can_ask_too() {
     let mut out = Vec::new();
     Assistant::new(&f.0, None, Vec::new()).unwrap().serve(ask.as_bytes(), &mut out).unwrap();
     assert!(String::from_utf8(out).unwrap().contains("Merkmal kunde: merkmale/kunde.yaml"));
+}
+
+impl Folder {
+    /// Suggest a model for a new file, which must work.
+    fn suggest(&self, name: &str, text: &str) -> String {
+        let said = self.ok(&["vorschlag", &self.outside(name, text)]);
+        self.ok(&["pruefen"]);
+        said
+    }
+    /// A file that is not in the project yet.
+    fn outside(&self, name: &str, text: &str) -> String {
+        let folder = self.0.with_extension("neu");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(name), text).unwrap();
+        folder.join(name).display().to_string()
+    }
+    fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.0.join(file)).unwrap()
+    }
+    /// All files of the model.
+    fn model(&self) -> Vec<(String, String)> {
+        let mut all = Vec::new();
+        for folder in ["merkmale", "tabellen", "umrechnungen", "sichten", "berichte", "planungen"] {
+            for f in fs::read_dir(self.0.join(folder)).unwrap() {
+                let name = format!("{folder}/{}", f.unwrap().file_name().to_str().unwrap());
+                all.push((name.clone(), self.read(&name)));
+            }
+        }
+        all.sort();
+        all
+    }
+}
+
+fn has(text: &str, parts: &[&str]) {
+    for p in parts {
+        assert!(text.contains(p), "{p}\nis missing in\n{text}");
+    }
+}
+
+const MORE: &str = "\
+Nr,kunde,datum,betrag,preis,status,Gewicht (kg),Liefertermin
+B1,K1,2027-01-05,100.00,10.00,offen,2.5,2027-01-09
+B2,K2,2027-01-07,50.00,25.00,offen,1.0,2027-01-10
+B5,K3,2027-03-02,70.00,7.00,offen,3.5,2027-03-05
+";
+
+#[test]
+fn a_known_file_with_more_columns_extends_its_tables() {
+    let f = Folder::new(SHOP);
+    f.ok(&["ausfuehren"]);
+    let old = f.read("daten/bestellungen.csv");
+    let said = f.suggest("bestellungen.csv", MORE);
+    has(&said, &["Ergänzt:", "statt ein zweites Modell anzulegen", "In daten/bestellungen.csv liegt noch die alte Datei"]);
+    assert_eq!(f.read("daten/bestellungen.csv"), old, "a delivery is not replaced");
+    has(&f.read("tabellen/bestellungen_roh.yaml"), &["  status: text\n", "  gewicht_kg: {typ: \"dezimal(15,2)\", spalte: \"Gewicht (kg)\"}\n"]);
+    has(&f.read("tabellen/bestellungen.yaml"), &["felder: [kunde, monat, liefertermin]", "gewicht_kg: {typ: \"dezimal(15,2)\", einheit: \"kg\", bezeichnung: \"Gewicht\"}"]);
+    assert_eq!(fs::read_dir(f.0.join("tabellen")).unwrap().count(), 5, "no new table");
+
+    // From a place that the table does not read.
+    let g = Folder::new(SHOP);
+    g.write("neu/bestellungen.csv", MORE);
+    has(&g.ok(&["vorschlag", g.0.join("neu/bestellungen.csv").to_str().unwrap()]), &["liest daten/bestellungen.csv, nicht neu/bestellungen.csv"]);
+
+    f.write("daten/bestellungen.csv", MORE);
+    f.ok(&["ausfuehren"]);
+    f.write("berichte/gewicht.yaml", "bericht: gewicht\nsicht: shop\nzeilen: [region]\nkennzahlen: [umsatz, gewicht_kg]\n");
+    has(&f.ok(&["bericht", "gewicht"]), &["200,00        6,00"]);
+    let again = f.app(&["vorschlag", &f.outside("bestellungen.csv", MORE)]).unwrap_err();
+    has(&again, &["weitere Lieferung der Tabelle 'bestellungen_roh'"]);
+}
+
+#[test]
+fn a_query_that_sums_up_is_left_alone() {
+    let f = Folder::new(SHOP);
+    let sql = "umrechnungen/bestellungen.sql";
+    let sum = "SELECT bestellung, kunde, 202701 AS monat, SUM(betrag) AS umsatz, MAX(preis) AS preis FROM bestellungen_roh GROUP BY bestellung, kunde\n";
+    f.write(sql, sum);
+    let said = f.suggest("bestellungen.csv", MORE);
+    has(&said, &["In die Tabelle 'bestellungen' kommen die neuen Spalten noch nicht"]);
+    assert_eq!(f.read(sql), sum);
+    has(&f.read("tabellen/bestellungen_roh.yaml"), &["gewicht_kg"]);
+}
+
+#[test]
+fn attributes_go_to_the_master_data_that_are_there() {
+    let f = Folder::new(SHOP);
+    let said = f.suggest("branchen.csv", "kunde,branche\nK1,Handel\nK2,Bau\nK4,Handel\n");
+    has(&said, &["statt eine zweite Beschreibung daneben zu stellen"]);
+    has(&f.read("tabellen/kunden.yaml"), &["felder: [kundenname, region, branche]"]);
+    assert!(!f.0.join("sichten/branchen_sicht.yaml").exists());
+    f.ok(&["ausfuehren"]);
+    f.write("berichte/branche.yaml", "bericht: branche\nsicht: shop\nzeilen: [branche]\nkennzahlen: [umsatz]\n");
+    let shown = f.ok(&["bericht", "branche"]);
+    // K1 has 100 and K2 has 50. K3 has 30 and no line in the new file.
+    has(&shown, &["Handel", "100", "Bau", "50", "30"]);
+
+    // A Merkmal without any gets them.
+    has(&f.suggest("regionen.csv", "region,leitung\nNord,Anna\nSüd,Bert\n"), &["'regionen' jetzt dessen 'stammdaten'"]);
+    has(&f.read("merkmale/region.yaml"), &["bezeichnung: Region\nstammdaten: regionen\n"]);
+
+    // The same columns from elsewhere change nothing.
+    let before = f.read("tabellen/kunden.yaml");
+    has(&f.suggest("adressen.csv", "kunde,kundenname,region\nK1,Adler,Nord\nK2,Biber,Süd\n"), &["Ist sie eine andere Quelle für dasselbe?"]);
+    assert_eq!(f.read("tabellen/kunden.yaml"), before);
+}
+
+#[test]
+fn a_model_that_would_break_stays_as_it_is() {
+    let f = Folder::new(SHOP);
+    // Nothing can be put around this query.
+    f.write("umrechnungen/kunden.sql", "SELECT kunde, kundenname, region FROM kunden_roh ORDER BY kunde LIMIT 9; -- Ende\n");
+    f.ok(&["pruefen"]);
+    let before = f.model();
+    let said = f.suggest("branchen.csv", "kunde,branche\nK1,Handel\nK2,Bau\n");
+    has(&said, &["Dort ist deshalb nichts geändert"]);
+    assert!(!said.contains("Ergänzt:") && !said.contains("Ich habe"), "{said}");
+    let after = f.model();
+    for old in before {
+        assert!(after.contains(&old), "{} was changed", old.0);
+    }
+}
+
+fn loans(year: i32) -> String {
+    let who = if year == 2025 { ["K1", "K2", "K1", "K3"] } else { ["K2", "K1", "K3", "K1"] };
+    let lines: Vec<String> = who.iter().enumerate().map(|(i, k)| format!("{},{k},{year}-0{}-05,3\n", i + 1, i + 1)).collect();
+    format!("Nummer,kunde,datum,tage\n{}", lines.concat())
+}
+
+#[test]
+fn numbers_that_begin_again_replace_nothing() {
+    let f = Folder::new(SHOP);
+    let said = f.suggest("Ausleihen 2025.csv", &loans(2025));
+    has(&said, &["Die Nummern in 'nummer' beginnen bei 1", "eindeutig durch: dateijahr, nummer", "Sicht 'shop' zeigen? Gemeinsam ist: kunde"]);
+    f.ok(&["ausfuehren"]);
+    f.write("daten/ausleihen_2026.csv", &loans(2026));
+    let run = f.ok(&["ausfuehren"]);
+    has(&run, &["ausleihen: 8 Zeilen (vorher 4), 4 Zeilen neu, 0 geändert"]);
+    assert!(!run.contains("Beginnen die Nummern"), "{run}");
+
+    // Without the year, a run tells what happens. With corrections it does not.
+    f.change("tabellen/ausleihen_roh.yaml", "  dateijahr: {typ: ganzzahl, aus_dateiname: ja}\n", "");
+    f.change("tabellen/ausleihen.yaml", "dateijahr, ", "");
+    f.change("umrechnungen/ausleihen.sql", "  \"dateijahr\",\n", "");
+    has(&f.ok(&["ausfuehren"]), &["4 von 4 Zeilen einer Lieferung ersetzen ältere mit demselben Schlüssel (nummer)"]);
+    f.write("daten/ausleihen_2027.csv", &loans(2026).replace("K1", "K9"));
+    let run = f.ok(&["ausfuehren"]);
+    has(&run, &["0 Zeilen neu, 4 geändert"]);
+    assert!(!run.contains("Beginnen die Nummern"), "{run}");
 }

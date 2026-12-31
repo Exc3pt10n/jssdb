@@ -655,12 +655,15 @@ struct State<'a> {
     rows: Vec<Vec<Value>>,
     /// Row and the delivery that wrote it last.
     places: HashMap<Vec<Part>, (usize, usize)>,
+    /// What looks as if numbers began again: rows of a delivery, and how many of them replaced others.
+    restarted: Option<(usize, usize)>,
 }
 
 impl State<'_> {
     fn add(&mut self, new: &jssdb_storage::Table, delivery: usize) -> Result<(), String> {
         let keys = self.t.key.len();
         let first_measure = keys + self.t.attributes.len();
+        let (mut met, mut others) = (0, 0);
         for r in 0..new.rows() {
             let row: Vec<Value> = new.columns().iter().map(|c| c.get(r)).collect();
             let key = row[..keys].iter().map(part).collect();
@@ -670,6 +673,11 @@ impl State<'_> {
                 continue;
             }
             let old = &mut self.rows[at];
+            if last != delivery {
+                let differ = (keys..first_measure).filter(|i| old[*i] != row[*i]).count();
+                met += 1;
+                others += usize::from(differ >= 2 && differ * 2 > self.t.attributes.len());
+            }
             for (i, v) in row.into_iter().enumerate().skip(keys) {
                 let adds = i >= first_measure && self.t.fields[i - first_measure].update == Update::Add;
                 if adds {
@@ -690,7 +698,19 @@ impl State<'_> {
                 p.1 = delivery;
             }
         }
+        // Corrections change some rows, or little of each.
+        if others >= 3 && met * 2 >= new.rows() && others * 2 > met {
+            self.restarted.get_or_insert((new.rows(), others));
+        }
         Ok(())
+    }
+
+    fn warning(&self) -> Option<String> {
+        let (rows, others) = self.restarted?;
+        let key: Vec<&str> = self.t.key.iter().map(|k| k.0.as_str()).collect();
+        Some(format!(
+            "{others} von {rows} Zeilen einer Lieferung ersetzen ältere mit demselben Schlüssel ({}), sagen aber fast nur anderes. Beginnen die Nummern dort neu? Dann gehört \
+             noch etwas in den 'schluessel', zum Beispiel das Jahr oder ein Feld mit 'aus_dateiname: ja'", key.join(", ")))
     }
 }
 
@@ -813,7 +833,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
             let rows = rows_for(name, &names, sql, &a.input).and_then(|r| a.counted(&r).map_err(storage)).map_err(wrong)?;
             let mut rows = match t.kind {
                 Kind::State => {
-                    let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new() };
+                    let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new(), restarted: None };
                     state.add(&rows, 0).map_err(wrong)?;
                     state.rows
                 }
@@ -853,8 +873,9 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
 
     let base = old.filter(|_| last.is_some());
     let (mut removed, mut added) = (Vec::new(), empty);
+    let mut restarted = None;
     if t.kind == Kind::State {
-        let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new() };
+        let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new(), restarted: None };
         if let Some(old) = base {
             let (places, rows) = affected(old, t.key.len(), &new)?;
             removed = places;
@@ -865,13 +886,15 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         for (i, rows) in new.iter().enumerate() {
             state.add(rows, i).map_err(wrong)?;
         }
+        restarted = state.warning();
         added = Stored::from_rows(schema, &state.rows).map_err(storage)?;
     } else {
         for rows in &new {
             added.append(rows).map_err(storage)?;
         }
     }
-    let warnings = broken(name, t, &added, &input)?;
+    let mut warnings = broken(name, t, &added, &input)?;
+    warnings.extend(restarted);
     let gone: usize = removed.iter().map(Range::len).sum();
     let after = base.map_or(0, |t| t.rows() - gone) + added.rows();
     now.rows = after as i64;
