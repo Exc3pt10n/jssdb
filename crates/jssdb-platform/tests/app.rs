@@ -1900,6 +1900,12 @@ fn figures_are_hidden_everywhere() {
         assert!(get(person, "/api/bericht?name=summe&sortiert=").1.contains("777"));
     }
     assert!(!get(&who[3], "/api/bericht?name=summe&sortiert=").1.contains("888"));
+    // One role hides the quote, the other one what it is made of. So neither shows it, and both together do not either.
+    f.write("p/rollen/quotenlos.yaml", "rolle: quotenlos\nberichte: [summe]\nverborgen: [quote]\n");
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let shown = rights_of(&p, &["ohne".into(), "quotenlos".into()]).open(&p, "summe").unwrap().0;
+    assert!(shown.measures.iter().any(|m| m.0 == "marge"));
+    assert_eq!(shown.computed.iter().map(|c| &*c.name).collect::<Vec<_>>(), ["halb", "rest"]);
 
     f.write("p/rollen/ohne.yaml", "rolle: ohne\nberichte: [geheim]\nplanungen: [margenplan]\nverborgen: [marge]\n");
     f.write("p/rollen/voll.yaml", "rolle: voll\nberichte: [summe]\nverborgen: [marje, quote]\n");
