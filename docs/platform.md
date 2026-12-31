@@ -353,6 +353,7 @@ In a report its name stands in `zeilen` in place of a `merkmal`: `zeilen: [guv]`
 - **What no line selects stands in a last line `(nicht zugeordnet)`,** so a new account cannot get lost. Use `umfang` for what does not belong into it at all.
 - **A row can stand in several lines,** for lines such as "of which". Selections that overlap by mistake count twice in a formula that adds both.
 - Lines without data stay in the report, unless other `Merkmale` stand behind the structure in the rows. There is no sum over all lines, so with a structure in the rows a report cannot be a tile with `als: zahl`.
+- A row can count in several lines, such as `davon Nord` below the revenue. `pruefen` gives a hint if a formula adds two lines that share an account or another value, because such rows count twice. It sees only what the selections themselves say.
 - Only one hierarchy or structure in the rows, at most 60 lines, and with their own order they cannot be sorted.
 
 **In the columns** a structure compares what no single `merkmal` can, with `spalten: vergleich`. The [periods](#periods-that-move-with-the-key-date) here follow the key date:

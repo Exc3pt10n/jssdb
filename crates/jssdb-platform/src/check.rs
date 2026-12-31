@@ -236,7 +236,7 @@ impl Attributes {
 
 /// What is allowed but perhaps not meant or hard to read. Not in the form of mistakes, which programs look for.
 pub fn hints(p: &Project) -> Vec<String> {
-    let all = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p));
+    let all = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p));
     all.map(|h| format!("Hinweis: In {}, Zeile {}: {}", h.file, h.line, h.message)).collect()
 }
 
@@ -253,6 +253,15 @@ fn crowded_charts(p: &Project) -> Vec<Problem> {
     let tiles = p.overviews.iter().flat_map(|(name, o)| o.tiles.iter().map(move |t| (name, t))).filter(|(_, t)| t.show == Show::Chart(Chart::Bars));
     let of_reports = reports.filter_map(|(name, r)| bars(format!("berichte/{name}.yaml"), r.line, r));
     of_reports.chain(tiles.filter_map(|(name, t)| bars(format!("uebersichten/{name}.yaml"), t.report.1, p.reports.get(&t.report.0)?))).collect()
+}
+
+/// Formulas of structures that count the same rows in two of their lines.
+fn counted_twice(p: &Project) -> Vec<Problem> {
+    let of = |(name, s): (&String, &Structure)| {
+        let file = format!("strukturen/{name}.yaml");
+        s.doubled(p).into_iter().map(move |(line, message)| Problem { file: file.clone(), line, message })
+    };
+    p.structures.iter().flat_map(of).collect()
 }
 
 /// Years and quarters of the calendar where the model only knows those of a financial year.

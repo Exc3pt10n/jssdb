@@ -4235,6 +4235,32 @@ fn structures_are_checked() {
 }
 
 #[test]
+fn structures_that_count_twice_are_pointed_out() {
+    let f = statement("structure_doubled");
+    let hints = |lines: &str| {
+        f.write("p/strukturen/x.yaml", format!("struktur: x\nzeilen:\n{lines}"));
+        let all = f.ok(&["pruefen", "@p"]);
+        all.lines().filter_map(|l| l.strip_prefix("Hinweis: In strukturen/x.yaml, ").map(String::from)).collect::<Vec<_>>()
+    };
+    let sales = "  umsatz: {auswahl: {konto: {von: 40, bis: 49}}, vorzeichen: umgekehrt}\n";
+    // Both signs count: the costs hold account 49 as well.
+    assert_eq!(hints(&format!("{sales}  kosten: {{auswahl: {{konto: {{von: 49, bis: 59}}}}}}\n  ergebnis: {{formel: umsatz - kosten}}\n  nochmal: {{formel: 2 * ergebnis}}\n  marge: {{formel: 100 * (umsatz - kosten) / umsatz}}\n")),
+        ["Zeile 5: konto 49 steht in 'umsatz' und in 'kosten', und 'ergebnis' zählt beide zusammen, also doppelt"]);
+    // Only within a ratio, a list of selections, open ranges.
+    assert_eq!(hints(&format!("{sales}  rest: {{auswahl: [{{konto: 99}}, {{konto: {{von: 45}}}}], vorzeichen: umgekehrt}}\n  anteil: {{formel: 100 * umsatz / (umsatz + rest)}}\n")),
+        ["Zeile 5: konto 45 bis 49 steht in 'umsatz' und in 'rest', und 'anteil' zählt beide zusammen, also doppelt"]);
+    // A part that is taken away or compared, other regions, and nothing that both name.
+    for fine in [
+        "  nord: {auswahl: {konto: 40}, vorzeichen: umgekehrt}\n  ohne: {formel: umsatz - nord}\n  anteil: {formel: 100 * nord / umsatz}\n",
+        "  nord: {auswahl: {region: Nord}, vorzeichen: umgekehrt}\n  x: {formel: umsatz + nord}\n",
+        "  kosten: {auswahl: {konto: {von: 50, bis: 59}}}\n  ergebnis: {formel: umsatz - kosten}\n",
+        "  a: {auswahl: {konto: 60, region: Nord}}\n  b: {auswahl: {konto: 60, region: West}}\n  x: {formel: a + b}\n",
+    ] {
+        assert_eq!(hints(&format!("{sales}{fine}")), [""; 0], "{fine}");
+    }
+}
+
+#[test]
 fn structures_can_stand_in_the_columns() {
     let f = statement("structure_columns");
     f.write("p/strukturen/zeit.yaml", "\
