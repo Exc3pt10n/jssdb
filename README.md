@@ -71,6 +71,9 @@ Windows, including the comparison with DuckDB and loading from PostgreSQL. The c
   failure does not fail the checks, because shared runners are too uneven.
 - **Release builds** and formatting.
 
+If the platform or the command line changes, a second workflow uses its pages in a real browser. How to run
+these tests is in [platform.md](docs/platform.md#testing-the-pages). They cover Chromium only.
+
 ## Documentation
 
 [Architecture](docs/architecture.md) ·

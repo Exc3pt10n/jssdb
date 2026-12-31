@@ -1,0 +1,119 @@
+"use strict";
+
+const fs = require("node:fs");
+const { test, expect, expectRows, rows } = require("./platform");
+
+const ALL = [
+  ["Gemüse", "K Karotte", "2.700,00", "270,00", "10,0"],
+  ["Gemüse", "L Lauch", "3.600,00", "360,00", "10,0"],
+  ["Obst", "A Apfel", "900,00", "90,00", "10,0"],
+  ["Obst", "B Birne", "1.800,00", "180,00", "10,0"],
+];
+
+/** Open the filter of a Merkmal in the box of a report. */
+async function filter(page, label, value) {
+  const line = page.locator("#aktionen .merkmal").filter({ has: page.locator("strong", { hasText: label }) });
+  await line.locator("summary").click();
+  await line.getByRole("checkbox", { name: value }).check();
+  await line.getByRole("button", { name: "Anwenden" }).click();
+}
+
+test("a report is filtered, taken back and laid out anew", async ({ platform }) => {
+  const page = await platform.signIn("anna", "#bericht/produkte_bericht");
+  await expectRows(page, ALL);
+  await page.getByText("Aufteilen, filtern und sortieren").click();
+  await filter(page, "Region", "Nord");
+  await expectRows(page, [
+    ["Gemüse", "K Karotte", "900,00", "90,00", "10,0"],
+    ["Gemüse", "L Lauch", "1.200,00", "120,00", "10,0"],
+    ["Obst", "A Apfel", "300,00", "30,00", "10,0"],
+    ["Obst", "B Birne", "600,00", "60,00", "10,0"],
+  ]);
+  await expect(page.locator("#hinweis")).toContainText("Nord");
+  // The address says it all, for a bookmark or a colleague.
+  await page.reload();
+  await expect(rows(page).first()).toContainText("900,00");
+  await page.goBack();
+  await expectRows(page, ALL);
+
+  await page.getByText("Aufteilen, filtern und sortieren").click();
+  await page.getByLabel("Region zeigen").selectOption("in Spalten");
+  await expect(page.locator("#inhalt thead")).toContainText("Süd");
+  await expect(rows(page).first().locator("td")).toHaveText(["900,00", "90,00", "10,0", "1.800,00", "180,00", "10,0"]);
+  await page.getByRole("button", { name: "Zurück zum Bericht wie im Modell" }).click();
+  await expectRows(page, ALL);
+});
+
+test("a report is sorted and saved as it is shown", async ({ platform }) => {
+  const page = await platform.signIn("anna", "#bericht/regionen");
+  await page.getByText("Aufteilen, filtern und sortieren").click();
+  await page.getByLabel("Sortieren nach").selectOption({ index: 1 });
+  await expectRows(page, [["Süd", "6.000,00"], ["Nord", "3.000,00"]]);
+  const saved = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Als CSV-Datei" }).click();
+  const file = await saved;
+  expect(file.suggestedFilename()).toBe("regionen.csv");
+  const text = fs.readFileSync(await file.path(), "utf8");
+  expect(text.indexOf("Süd")).toBeLessThan(text.indexOf("Nord"));
+  expect(text).toContain("6000,00");
+});
+
+test("a click on a bar leads from an overview into the report", async ({ platform }) => {
+  const page = await platform.signIn("anna");
+  // The first overview is the page that everybody starts with.
+  await expect(page.getByRole("heading", { name: "Vertrieb" })).toBeVisible();
+  const total = page.locator(".kachel").filter({ hasText: "Gesamt" });
+  await expect(total.locator("dd")).toHaveText(["9.000,00", "900,00", "10,0"]);
+  await page.locator(".kachel path[data-reihe]").first().click();
+  await expect(page.locator("#titel")).toHaveText("Umsatz nach Region");
+  await expectRows(page, [["Nord", "3.000,00"]]);
+  await page.goBack();
+  await expect(total.locator("dd").first()).toHaveText("9.000,00");
+});
+
+test("the filter of an overview holds for all tiles and goes along to a report", async ({ platform }) => {
+  const page = await platform.signIn("anna", "#uebersicht/vertrieb");
+  await filter(page, "Monat", "202701");
+  await expect(page.locator(".kachel dd").first()).toHaveText("3.000,00");
+  await expect(page.locator(".kachel table tbody tr").first()).toContainText("900,00");
+  await page.locator(".kachel").getByRole("link", { name: "Umsatz nach Region" }).click();
+  await expect(page.locator("#titel")).toHaveText("Umsatz nach Region");
+  await expectRows(page, [["Nord", "1.000,00"], ["Süd", "2.000,00"]]);
+});
+
+test("a chart is read and followed with the keyboard", async ({ platform }) => {
+  const page = await platform.signIn("anna", "#bericht/regionen");
+  await page.locator("#inhalt svg").focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.locator("#wert")).toContainText("3.000,00");
+  await page.keyboard.press("ArrowRight");
+  await expect(page.locator("#wert")).toContainText("6.000,00");
+  await page.keyboard.press("Enter");
+  await expectRows(page, [["Süd", "6.000,00"]]);
+  // The reader chooses another chart, or none.
+  await page.getByLabel("Diagramm").selectOption("Nur Tabelle");
+  await expect(page.locator("#inhalt svg")).toHaveCount(0);
+  await expectRows(page, [["Süd", "6.000,00"]]);
+});
+
+test("on a phone the menu opens and closes", async ({ platform }) => {
+  const page = await platform.signIn("anna", "#uebersicht/vertrieb", { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const link = page.getByRole("link", { name: "Umsatzplan" });
+  await expect(link).toBeHidden();
+  await page.getByRole("button", { name: "Menü" }).tap();
+  await link.tap();
+  await expect(page.locator("#titel")).toHaveText("Umsatzplan");
+  await expect(link).toBeHidden();
+  // Only tables scroll sideways, never the page.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("an address that leads nowhere says so and leaves the way to the other pages", async ({ platform }) => {
+  // The second one was cut off, perhaps by a mail program.
+  for (const hash of ["#bericht/gibtsnicht", "#bericht/%E0%A4%A"]) {
+    const page = await platform.signIn("anna", hash);
+    await expect(page.locator("#meldung")).toHaveClass("fehler");
+    await page.locator("#inhalt").getByRole("link", { name: "Vertrieb" }).click();
+    await expect(page.locator(".kachel dd").first()).toHaveText("9.000,00");
+  }
+});

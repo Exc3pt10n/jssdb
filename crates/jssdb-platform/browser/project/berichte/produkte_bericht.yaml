@@ -1,0 +1,8 @@
+bericht: produkte_bericht
+titel: Umsatz nach Produkt
+sicht: verkauf
+zeilen: [gruppe, produkt]
+kennzahlen: [umsatz, marge]
+aufriss: [region, monat]
+berechnet:
+  quote: {formel: 100 * marge / umsatz, nachkommastellen: 1, einheit: "%", bezeichnung: Margenquote}

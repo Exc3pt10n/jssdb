@@ -1,0 +1,7 @@
+uebersicht: vertrieb
+titel: Vertrieb
+filter: [monat]
+kacheln:
+  - {bericht: produkte_bericht, als: zahl, breite: ganz, titel: Gesamt}
+  - regionen
+  - {bericht: produkte_bericht, als: tabelle}

@@ -1103,6 +1103,20 @@ The first command sends the model to the server, which checks it, computes it wi
 - **Own certificate authority:** `--ca DATEI` trusts the certificates in that file instead of those that the system trusts.
 - **The way back:** check out the earlier commit and ship it. Plan values entered since then stay. The backup is for the case that the data is wrong too; it goes back to a new folder, without what was entered later.
 
+## Testing the pages
+
+The tests in `crates/jssdb-platform/browser` use the pages in Chromium as people do: they filter reports, click charts, plan (also two people at once), approve, load data and sign in. They need Node.js 22.
+
+```
+cargo build --bin jssdb
+cd crates/jssdb-platform/browser
+npm ci
+npx playwright install --only-shell chromium
+npm test                             # or: npm test -- planning -g "two people"
+```
+
+`prepare.js` loads the small project in `project` once, and every test gets a copy with a platform and port of its own (`platform.js`), so tests neither disturb each other nor touch your projects. `JSSDB` names another program than `target/debug/jssdb`. If a test fails, `results` contains what the page showed. When you add a test, wait for something that the page shows, never for a time, and look for elements by the text and names that people see.
+
 ## Limits
 
 - The first run over 1 million rows takes about 6 seconds on a 4-core cloud machine, half of that to load the file. A later delivery costs its own size plus one pass over the keys of each `bestand`.
