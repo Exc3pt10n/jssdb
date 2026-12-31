@@ -142,6 +142,9 @@ pub enum Kind {
     /// A subquery as a value.
     Scalar(Box<Select>),
     Cast(Box<Ast>, Type),
+    TryCast(Box<Ast>, Type),
+    /// The new value of a column of this type.
+    Stored(Box<Ast>, Type),
     /// The operand, if any, pairs of condition and result, and the default.
     Case(Option<Box<Ast>>, Vec<(Ast, Ast)>, Option<Box<Ast>>),
     /// The first value that is not NULL.
@@ -185,7 +188,7 @@ impl Kind {
     pub fn children(&self) -> Vec<&Ast> {
         match self {
             Kind::Column { .. } | Kind::Literal(_) | Kind::Param(..) | Kind::Aggregate(_, None) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
-            Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::Text(_, a)
+            Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::TryCast(a, _) | Kind::Stored(a, _) | Kind::Text(_, a)
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::Aggregate(_, Some(a)) | Kind::InSelect(a, _) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
@@ -209,8 +212,15 @@ impl Ast {
     }
     /// `CAST(self AS ty)`.
     pub fn cast(self, ty: Type) -> Ast {
+        self.within(|a| Kind::Cast(a, ty))
+    }
+    /// As the new value of a column of type `ty`.
+    pub fn stored(self, ty: Type) -> Ast {
+        self.within(|a| Kind::Stored(a, ty))
+    }
+    fn within(self, kind: impl FnOnce(Box<Ast>) -> Kind) -> Ast {
         let Ast { pos, has_aggregate, has_subquery, has_window, height, .. } = self;
-        Ast { pos, has_aggregate, has_subquery, has_window, height: height + 1, kind: Kind::Cast(self.into(), ty) }
+        Ast { pos, has_aggregate, has_subquery, has_window, height: height + 1, kind: kind(self.into()) }
     }
 }
 
@@ -1506,6 +1516,14 @@ impl Parser<'_> {
             let ty = self.cast_type(&a)?;
             self.need_sym(")")?;
             return self.node(pos, Kind::Cast(a.into(), ty));
+        }
+        if matches!(self.tokens.get(self.at + 1), Some(t) if t.tok == Tok::Sym("(")) && self.word("TRY_CAST") {
+            self.need_sym("(")?;
+            let a = self.expr()?;
+            self.need_word("AS")?;
+            let ty = self.data_type()?;
+            self.need_sym(")")?;
+            return self.node(pos, Kind::TryCast(a.into(), ty));
         }
         if self.word("CASE") {
             return self.nested(|p| p.case(pos));

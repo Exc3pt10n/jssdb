@@ -16,7 +16,9 @@ by one thread, in one pass per function.
   are the live rows re-checked, so filtered-out and NULL rows never raise errors.
 - Workers claim 32 batches at a time from a shared counter. The worker count is capped by
   the work left after zone-map pruning.
-- Joins and groupings on dense integer keys index an array directly; others are hashed.
+- Joins and groupings on dense integer keys index an array directly; others are hashed. If a join looks up at least eight
+  times as many rows as the range of its keys, up to 4M, the keys may have any gaps.
+- Columns and expressions that nobody reads are left out, except for expressions that can fail.
 - If all grouping keys have known bounds or come from dictionaries, literals or small text columns, they
   are packed into one integer, with a code for NULL in each. `(product, month)` is then as cheap as one dense
   key. Other keys are kept as columns and found by hash.

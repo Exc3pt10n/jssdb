@@ -37,6 +37,26 @@ pub fn parse(s: &str, scale: u8) -> Option<i64> {
     if negative { Some(v) } else { v.checked_neg() }
 }
 
+/// Like `parse`, but further decimal places are rounded, a half away from zero.
+pub fn parse_rounded(s: &str, scale: u8) -> Option<i64> {
+    let Some((whole, fraction)) = s.split_once('.').filter(|(_, f)| f.len() > scale.into()) else {
+        return parse(s, scale);
+    };
+    // Also makes the cut below one between characters.
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (kept, rest) = fraction.split_at(scale.into());
+    // Without decimal places nothing may be left of a number such as `.5`.
+    let bare = kept.is_empty() && matches!(whole, "" | "+" | "-");
+    let v = parse(&format!("{whole}{}.{kept}", if bare { "0" } else { "" }), scale)?;
+    match (rest.as_bytes()[0] >= b'5', whole.starts_with('-')) {
+        (false, _) => Some(v),
+        (true, false) => v.checked_add(1),
+        (true, true) => v.checked_sub(1),
+    }
+}
+
 /// Always shows `scale` decimal places.
 pub fn format(v: i64, scale: u8) -> String {
     let sign = if v < 0 { "-" } else { "" };

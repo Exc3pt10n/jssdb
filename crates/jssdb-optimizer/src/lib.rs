@@ -11,6 +11,7 @@ mod estimate;
 mod expr;
 mod learner;
 mod reduce;
+mod reorder;
 mod rewrite;
 mod stats;
 mod telemetry;

@@ -1,0 +1,4 @@
+merkmal: monat
+typ: ganzzahl
+erlaubt: monate
+bezeichnung: "Monat (JJJJMM)"
