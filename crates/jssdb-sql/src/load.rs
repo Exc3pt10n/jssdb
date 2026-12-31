@@ -68,6 +68,7 @@ impl Load {
         let mut content = content;
         let Some(schema) = self.types() else {
             content.encode_text(&self.table);
+            content.narrow_numbers(&self.table);
             return Ok(content);
         };
         let bad = |m: String| Err(Error::Storage(m));

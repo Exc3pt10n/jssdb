@@ -2,7 +2,7 @@
 
 use crate::append::push_bits;
 use crate::parts::check;
-use crate::{Bits, Column, ColumnData, Dictionary};
+use crate::{Bits, Column, ColumnData, Decimals, Dictionary, Narrow};
 use jssdb_types::{DataType, Error, Result};
 
 /// Values of a column under construction. NULL slots hold a zero value.
@@ -63,6 +63,8 @@ pub(crate) enum View<'a> {
     Float64(&'a [f64]),
     Utf8 { offsets: &'a [usize], bytes: &'a str },
     Dictionary { codes: &'a [u32], dictionary: &'a Dictionary },
+    NarrowInt64(&'a Narrow),
+    NarrowFloat64(&'a Decimals),
 }
 
 /// Some successive rows of a column, without the statistics that a `Column` has.

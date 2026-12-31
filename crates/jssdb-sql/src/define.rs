@@ -102,6 +102,7 @@ impl Define {
                 schema.fields.iter_mut().for_each(|f| f.nullable = true);
                 let mut table = from_rows(schema, rows)?;
                 table.encode_text(name);
+                table.narrow_numbers(name);
                 table
             }
             Plan::Empty(_, schema) => Table::from_rows(schema.fields.clone(), &[])?,

@@ -157,6 +157,7 @@ pub fn sorted(t: &Table, column: usize, threads: usize) -> Result<Table> {
                 ColumnData::Utf8 { offsets: o.into(), bytes: b.into() }
             }
             ColumnData::Bool(_) => return Err(bad("bool columns are not supported")),
+            ColumnData::NarrowInt64(_) | ColumnData::NarrowFloat64(_) => return Err(bad("narrow columns are not supported")),
         };
         Column::from_parts(data, None, c.len())
     });

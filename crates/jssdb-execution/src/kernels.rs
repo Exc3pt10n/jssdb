@@ -7,7 +7,9 @@
 
 use crate::SimdLevel;
 use jssdb_jqir::CmpOp;
+use jssdb_storage::{Decimals, Narrow};
 use jssdb_types::{BinnedSum, ExactSum, cmp_f64};
+use std::ops::Range;
 
 #[inline(always)]
 pub fn pack(len: usize, mut f: impl FnMut(usize) -> bool) -> Vec<u64> {
@@ -60,6 +62,27 @@ pub fn cmp_f64_const(op: CmpOp, a: &[f64], c: f64, simd: SimdLevel) -> Vec<u64> 
     }
     let _ = simd;
     pack(a.len(), |i| op.matches(cmp_f64(a[i], c)))
+}
+
+/// The values of some rows of a narrow column.
+pub fn integers(n: &Narrow, rows: Range<usize>, simd: SimdLevel) -> Vec<i64> {
+    #[cfg(target_arch = "x86_64")]
+    if simd == SimdLevel::Avx2 {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { avx2::integers(n, rows) };
+    }
+    let _ = simd;
+    n.integers(rows)
+}
+
+pub fn floats(d: &Decimals, rows: Range<usize>, simd: SimdLevel) -> Vec<f64> {
+    #[cfg(target_arch = "x86_64")]
+    if simd == SimdLevel::Avx2 {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { avx2::floats(d, rows) };
+    }
+    let _ = simd;
+    d.floats(rows)
 }
 
 /// Exact sum of the selected values. Cannot overflow for in-memory inputs.
@@ -179,6 +202,16 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     pub fn split_sum(xs: &[f64]) -> Option<[f64; 2]> {
         split_sum_body(xs)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn integers(n: &Narrow, rows: Range<usize>) -> Vec<i64> {
+        n.integers(rows)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub fn floats(d: &Decimals, rows: Range<usize>) -> Vec<f64> {
+        d.floats(rows)
     }
 
     /// Fill one mask word per 64 rows from a 4-lane comparison and a scalar tail.

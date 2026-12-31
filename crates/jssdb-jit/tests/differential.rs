@@ -134,7 +134,7 @@ fn encoded(db: &Database) -> Database {
     let mut out = Database::default();
     let t = db.table("t").unwrap();
     let cols = t.columns().iter();
-    let cols = cols.map(|c| c.dictionary_encode(usize::MAX).unwrap_or_else(|| c.clone()));
+    let cols = cols.map(|c| c.dictionary_encode(usize::MAX).or_else(|| c.narrow()).unwrap_or_else(|| c.clone()));
     out.insert("t", Table::new(t.schema().clone(), cols.collect()).unwrap());
     out
 }

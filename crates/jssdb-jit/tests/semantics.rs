@@ -24,7 +24,7 @@ fn db(types: &[jssdb_types::DataType], rows: &[Vec<Value>]) -> Database {
 fn coded(db: &Database) -> Database {
     let t = db.table("t").unwrap();
     let cols = t.columns().iter();
-    let cols = cols.map(|c| c.dictionary_encode(usize::MAX).unwrap_or_else(|| c.clone()));
+    let cols = cols.map(|c| c.dictionary_encode(usize::MAX).or_else(|| c.narrow()).unwrap_or_else(|| c.clone()));
     let mut out = Database::default();
     out.insert("t", Table::new(t.schema().clone(), cols.collect()).unwrap());
     out
@@ -391,5 +391,36 @@ fn unsupported_shapes_are_reported() {
     ] {
         let Ok(v) = validate(n.clone().into_plan(&d), &d) else { continue };
         assert!(matches!(engine.execute(&v, &d, JitOptions::default()), Ok(JitOutcome::Unsupported(_))), "{n:?}");
+    }
+}
+
+#[test]
+fn narrow_numbers_of_every_width_and_base() {
+    // Base 0 and others, in one to four bytes, each with and without NULLs.
+    let ranges = [(0, 200), (-50, 60), (0, 60_000), (1 << 40, (1 << 40) + 5_000), (-3, 4_000_000_000), (i64::MIN, i64::MIN + 9)];
+    for (lo, hi) in ranges {
+        for null in [false, true] {
+            let value = |r: i64| if null && r % 7 == 0 { NULL } else { i(lo + (hi - lo) / 100 * r + (r == 100) as i64 * ((hi - lo) % 100)) };
+            let as_float = |v: Value| match v { Value::Int64(x) => f(x as f64 / 100.0), v => v };
+            let rows: Vec<_> = (0..=100).map(|r| vec![value(r), as_float(value(r))]).collect();
+            let plain = db(&[Int64, Float64], &rows);
+            let narrow = coded(&plain);
+            let forms: Vec<_> = narrow.table("t").unwrap().columns().iter().map(|c| c.widen().is_some()).collect();
+            // From here on 0, the value of a NULL's slot, is too far away, or the floats have no exact cents.
+            let far = lo > 1 << 32 || lo < -(1 << 32);
+            assert_eq!(forms[0], !(null && far), "{lo} {null}");
+            assert_eq!(forms[1], !(null && far) && lo != i64::MIN, "{lo} {null}");
+            let mid = lo + (hi - lo) / 2;
+            let plans = [
+                scan("t", &[0, 1]).filter(cmp(CmpOp::Ge, col(0), int(mid)))
+                    .aggregate(vec![], vec![min(col(0)), max(col(0)), count(), sum(col(1))]),
+                scan("t", &[0, 1]).filter(cmp(CmpOp::Lt, col(1), float(mid as f64 / 100.0)))
+                    .aggregate(vec![], vec![min(col(1)), max(col(1)), count(), sum(to_f64(col(0)))]),
+            ];
+            for p in plans {
+                let want = run(&plain, p.clone()).unwrap();
+                assert_eq!(run(&narrow, p), Ok(want), "{lo} {null}");
+            }
+        }
     }
 }

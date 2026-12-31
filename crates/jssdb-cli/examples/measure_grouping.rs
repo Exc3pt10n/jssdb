@@ -120,6 +120,7 @@ fn main() -> Result<(), Failure> {
         ("sku", Utf8, Box::new(move |i| Value::Utf8(format!("S{:07}", mixed(i) % skus)))),
     ])?);
     db.encode_text();
+    db.narrow_numbers();
 
     let options = VectorOptions::default().with_threads(threads);
     println!("{rows} rows, {threads} threads\nquery\tjssdb_ms\tduckdb_ms");

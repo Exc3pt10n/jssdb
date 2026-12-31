@@ -264,7 +264,7 @@ mod tests {
         if !encoded {
             return t;
         }
-        let columns = t.columns().iter().map(|c| c.dictionary_encode(99).unwrap_or_else(|| c.clone()));
+        let columns = t.columns().iter().map(|c| c.dictionary_encode(99).or_else(|| c.narrow()).unwrap_or_else(|| c.clone()));
         Table::new(t.schema().clone(), columns.collect()).unwrap()
     }
 
@@ -305,7 +305,7 @@ mod tests {
                 match c.data() {
                     _ if c.get(r).is_null() => {}
                     ColumnData::Bool(_) => n.push(bits(start)),
-                    ColumnData::Int64(_) | ColumnData::Float64(_) => n.push(start + 8 * r..start + 8 * r + 8),
+                    ColumnData::Int64(_) | ColumnData::Float64(_) | ColumnData::NarrowInt64(_) | ColumnData::NarrowFloat64(_) => n.push(start + 8 * r..start + 8 * r + 8),
                     ColumnData::Utf8 { offsets, .. } => n.extend(entry(start, offsets, r)),
                     ColumnData::Dictionary { codes, dictionary: d } => {
                         n.push(start + 4 * r..start + 4 * r + 4);

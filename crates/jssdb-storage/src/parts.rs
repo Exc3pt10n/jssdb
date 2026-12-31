@@ -45,6 +45,14 @@ pub(crate) fn check(data: View, validity: Option<&[u64]>, len: usize) -> Result<
             ensure(d.len() == len, "wrong f64 length")?;
             blank(&|r| d[r].to_bits() == 0)?;
         }
+        View::NarrowInt64(n) => {
+            ensure(n.len() == len, "wrong number of narrow integers")?;
+            blank(&|r| n.get(r) == 0)?;
+        }
+        View::NarrowFloat64(d) => {
+            ensure(d.numbers().len() == len, "wrong number of narrow floats")?;
+            blank(&|r| d.numbers().get(r) == 0)?;
+        }
         View::Utf8 { offsets, bytes } => {
             check_offsets(offsets, len, bytes)?;
             blank(&|r| offsets[r] == offsets[r + 1])?;
