@@ -13,6 +13,7 @@ use crate::runs::{Run, last, next_due, now, show_time, user};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{Reviewer, Said, Step, comment, comments_in, history, refusal, take};
 use crate::ship;
+use crate::protocol::{self, KINDS, Line};
 use crate::tls::Tls;
 use crate::workbook;
 use crate::users::{Sessions, User, Users};
@@ -112,6 +113,10 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let Options { tls, backups } = options;
     let app = Mutex::new(App { project, store, actuals: HashMap::new(), undo: HashMap::new() });
     let invalid = |e: String| std::io::Error::other(e);
+    {
+        let root = app.lock().unwrap_or_else(PoisonError::into_inner).project.root.clone();
+        protocol::model(&root, &protocol::model_files(&root), &user(), "Start").map_err(invalid)?;
+    }
     let users = Users::of(&app.lock().unwrap_or_else(PoisonError::into_inner).project.root);
     let closed = users.read().map_err(invalid)?.is_some();
     if !addr.ip().is_loopback() && (tls.is_none() || !closed) {
@@ -305,22 +310,30 @@ impl Web {
     fn run(&self, reason: &str, user: &str) -> Result<Vec<String>, String> {
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let root = self.app().project.root.clone();
-        self.run_model(&Run { begin: now(), reason, user }, || crate::command::read(&root))
+        self.run_model(&Run { begin: now(), reason, user }, || {
+            let files = protocol::model_files(&root);
+            Ok((crate::command::read(&root)?, files))
+        })
     }
 
     /// The caller holds `running`.
-    fn run_model(&self, run: &Run, model: impl FnOnce() -> Result<Project, String>) -> Result<Vec<String>, String> {
+    fn run_model(&self, run: &Run, model: impl FnOnce() -> Result<(Project, ship::Files), String>) -> Result<Vec<String>, String> {
         let done = (|| {
-            let project = model()?;
+            let (project, files) = model()?;
             loop {
                 let db = self.app().store.database().clone();
                 let changes = compute(&project, &db, false)?;
                 drop(db);
-                let warnings: Vec<String> = changes.iter().flat_map(|c| c.warnings.clone()).collect();
+                let mut warnings: Vec<String> = changes.iter().flat_map(|c| c.warnings.clone()).collect();
                 let mut app = self.app();
                 if run.finish(changes, &mut app.store)?.is_some() {
                     app.actuals.clear();
                     app.project = project;
+                    let root = app.project.root.clone();
+                    drop(app);
+                    if let Err(e) = protocol::model(&root, &files, run.user, run.reason) {
+                        warnings.push(format!("das Protokoll ließ sich nicht schreiben: {e}"));
+                    }
                     return Ok(warnings);
                 }
             }
@@ -369,7 +382,7 @@ impl Web {
         drop(db);
         let version: String = r.value("version").unwrap_or("").chars().filter(char::is_ascii_alphanumeric).take(40).collect();
         let run = Run { begin: now(), reason: &format!("Auslieferung {version}"), user };
-        let done = ship::replace(&root, &new).and_then(|()| self.run_model(&run, || Ok(project)));
+        let done = ship::replace(&root, &new).and_then(|()| self.run_model(&run, || Ok((project, new.clone()))));
         if let Err(e) = done {
             ship::undo(&root).map_err(|u| format!("{e}\nDas alte Modell ließ sich nicht zurückholen: {u}\nDie Sicherung davor: {}", backup.display()))?;
             return Err(format!("{e}\nEs gilt weiter das alte Modell."));
@@ -702,6 +715,18 @@ impl Web {
                 drop(app);
                 (JSON, self.changed(&done, name, version, person)?)
             }
+            ("GET", "/api/protokoll") => {
+                let (p, db) = snapshot();
+                // It names everybody and says what others planned.
+                if !matches!(Rights::of(&p, &person.roles), Rights::Everything) {
+                    return Err(forbidden("das Protokoll sieht nur, wer die Rolle 'alles' hat"));
+                }
+                let before = r.value("vor").map_or(Ok(i64::MAX), |v| v.parse().map_err(|_| wrong("'vor' ist kein Zeitpunkt".into())))?;
+                let kind = r.value("art").filter(|k| KINDS.contains(k)).unwrap_or("");
+                let (lines, more) = protocol::lines(&p.root, Some(&db), before, kind, 500).map_err(wrong)?;
+                let line = |l: &Line| list([text(&l.time.to_string()), text(&show_time(l.time)), text(&l.user), text(&l.kind), text(&l.text)]);
+                (JSON, format!("{{\"zeilen\":{},\"mehr\":{more}}}", list(lines.iter().map(line))))
+            }
             ("POST", "/api/ausfuehren") => {
                 if !Rights::of(&self.app().project, &person.roles).load() {
                     return Err(forbidden("du hast keine Rechte, Daten zu laden"));
@@ -841,9 +866,10 @@ fn overview(p: &Project, person: &Person, backup: &str, db: &Database) -> String
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters)]))
     };
     format!(
-        "{{\"name\":{},\"nutzer\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
+        "{{\"name\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
         text(&name),
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
+        matches!(rights, Rights::Everything),
         rights.load(),
         if rights.load() { backup } else { "null" },
         list(p.overviews.iter().filter_map(tiles)),

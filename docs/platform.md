@@ -44,7 +44,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `funktionen/` | Queries that compute planned values, optional |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
-| `zugang/` | Users with hashed passwords, and the databases with theirs. Keeps itself out of Git |
+| `zugang/` | Users with hashed passwords, the databases with theirs, and the log of [changes](#who-changed-what). Keeps itself out of Git |
 | `daten/`, `datenbank/` | Deliveries and the database. Kept out of Git by the `.gitignore` that `vorschlag` writes |
 
 Types are `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt` and `ja_nein`.
@@ -514,7 +514,18 @@ sperren: nein                # ja: may lock and unlock the plannings of which th
 
 Passwords are stored as Argon2id hashes. After five wrong ones a name has to wait, up to a minute. A session ends after 12 hours, when the platform stops, and with a new password.
 
-This protects the page, not the files: whoever can read the project folder can read the database with `jssdb sql`. `jssdb app bericht` shows everything, too. To go back to no users, stop the platform and delete the folder `zugang`.
+This protects the page, not the files: whoever can read the project folder can read the database with `jssdb sql`. `jssdb app bericht` shows everything, too. To go back to no users, stop the platform and delete the file `zugang/nutzer.yaml`.
+
+### Who changed what
+
+**Protokoll** on the page, for people with the role `alles`, and `jssdb app protokoll PROJEKT` list who changed what and when:
+
+- **Rechte:** users created, deleted or given other roles, new passwords (never the passwords themselves), and changed lines in `rollen/`.
+- **Modell:** every changed line of the model, from the run on that put it in force. Shipping counts as such a run, starting the platform too.
+- **Daten:** runs, sources of data set up, changed or deleted, and restored backups.
+- **Planung:** changed values per entry, locks, submissions and approvals. Private drafts stay out until they are published.
+
+A change of users or sources that cannot be written down does not happen. If the change of a model cannot be written down, the run says so. On the command line the name is that of the account on the computer. Nobody can change the list on the page, and AICA's read access does not show it. But it is a file, `zugang/protokoll.jsonl`: whoever can write to the project folder can change it, and whoever edits `zugang/nutzer.yaml` by hand leaves no line. Backups contain it. While the platform runs, the command shows only what is in the file; the page shows everything.
 
 ## For other computers
 

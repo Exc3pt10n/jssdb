@@ -1520,6 +1520,45 @@ fn values_of_roles_are_only_values() {
 
 /// Users that came after the start count as much as those before it.
 #[test]
+fn changes_of_rights_and_models_are_written_down() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let begun = f.ok(&["protokoll", "@p"]);
+    assert!(begun.contains("Das Protokoll beginnt mit diesem Modell") && begun.contains("daten") && begun.contains("Lauf (Befehl)"), "{begun}");
+    // A run without changes of the model is only a run.
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.ok(&["protokoll", "@p"]).matches("  modell  ").count(), 1);
+    f.change("p/rollen/nord.yaml", "[Nord]", "[Nord, West]");
+    f.change("p/berichte/summe.yaml", "zeilen: [monat]", "zeilen: [region]");
+    // What does not run is not in force.
+    f.write("p/berichte/x.yaml", "bericht: x\n");
+    f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert!(!f.ok(&["protokoll", "@p"]).contains("geändert"));
+    fs::remove_file(f.0.join("p/berichte/x.yaml")).unwrap();
+    f.ok(&["ausfuehren", "@p"]);
+    let text = f.ok(&["protokoll", "@p"]);
+    for part in ["Befehl: Rollen geändert\n    rollen/nord.yaml: geändert\n      - werte: {region: [Nord]}\n      + werte: {region: [Nord, West]}\n", "Befehl: Modell geändert\n    berichte/summe.yaml: geändert\n      - zeilen: [monat]\n      + zeilen: [region]\n"] {
+        assert!(text.contains(part), "{text}");
+    }
+    f.ok(&["nutzer", "@p", "eva", "--rollen", "nord"]);
+    f.ok(&["nutzer", "@p", "eva", "--rollen", "obst"]);
+    // A line that a crash cut off costs only itself.
+    let half = f.read("p/zugang/protokoll.jsonl") + "{\"zeit\":1";
+    f.write("p/zugang/protokoll.jsonl", half);
+    f.ok(&["nutzer", "@p", "eva", "--loeschen"]);
+    let text = f.ok(&["protokoll", "@p"]);
+    for part in ["Nutzer 'eva' angelegt, Rollen: nord", "Nutzer 'eva': Rollen jetzt obst, vorher nord", "Nutzer 'eva' gelöscht, Rollen waren: obst"] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert_eq!(f.ok(&["nutzer", "@p"]), "");
+    // Without its line no change happens.
+    fs::remove_file(f.0.join("p/zugang/protokoll.jsonl")).unwrap();
+    fs::create_dir(f.0.join("p/zugang/protokoll.jsonl")).unwrap();
+    f.app(&["nutzer", "@p", "max", "--rollen", "nord"]).unwrap_err();
+    assert_eq!(f.ok(&["nutzer", "@p"]).matches("max").count(), 0);
+}
+
+#[test]
 fn a_door_once_closed_stays_closed() {
     let f = with_roles();
     f.ok(&["ausfuehren", "@p"]);
@@ -1587,7 +1626,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     // Without a session there is nothing but the page itself.
     assert_eq!(ask("GET", "/", "", "").0, "200");
     let all = [("GET", "/api/app"), ("GET", "/api/bericht?name=summe"), ("GET", "/api/gesamt?name=summe"), ("GET", "/api/planung?name=plan&version=plan"), ("POST", "/api/planung"),
-        ("GET", "/api/vorlage?name=plan&version=plan"), ("POST", "/api/einlesen?name=plan&version=plan"), ("POST", "/api/kommentar"), ("POST", "/api/freigabe"), ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/anderes")];
+        ("GET", "/api/vorlage?name=plan&version=plan"), ("POST", "/api/einlesen?name=plan&version=plan"), ("POST", "/api/kommentar"), ("POST", "/api/freigabe"), ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/protokoll"), ("GET", "/api/anderes")];
     let nobody = format!("jssdb_{}=", addr.port());
     for (method, path) in all {
         for cookie in ["", &nobody, &format!("{nobody}{}", "0".repeat(64))] {
@@ -1599,7 +1638,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
 
     let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
     let app = ask("GET", "/api/app", &a, "").1;
-    assert!(app.contains("\"nutzer\":\"anna\",\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
+    assert!(app.contains("\"nutzer\":\"anna\",\"protokoll\":false,\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
     assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true],["summe","linien",false]],[["monat","monat","bereich"]]]]"#), "{app}");
     assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false],["summe","linien",false]],[["monat","monat","bereich"]]],["chef","chef",[["geheim","tabelle",false]],[]]]"#));
     // The sum of everything has only the rows that somebody may see.
@@ -1639,6 +1678,18 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     assert_eq!((ask("GET", "/api/app", &a, "").0, ask("GET", "/api/app", &other, "").0), ("200".into(), "401".into()));
     assert_eq!(enter("anna", &anna), "");
     assert_ne!(enter("anna", "ein+neues+Passwort"), "");
+
+    // Who did all this is written down, for those who may see everything.
+    assert_eq!(ask("GET", "/api/protokoll", &a, "").0, "403");
+    let all = ask("GET", "/api/protokoll", &c, "").1;
+    for part in ["\"anna\",\"rechte\",\"Nutzer 'anna': neues Passwort\"", "Nutzer 'anna' angelegt, Rollen: nord, obst", "\"daten\",\"Lauf (", "\"anna\",\"planung\",\"plan, Version plan: geänderte Werte: 1\""] {
+        assert!(all.contains(part), "{part}: {all}");
+    }
+    assert!(!all.contains("argon2") && !all.contains(&anna) && !all.contains("ein neues Passwort"), "{all}");
+    let planned = ask("GET", "/api/protokoll?art=planung", &c, "").1;
+    assert!(planned.contains("geänderte Werte") && !planned.contains("\"rechte\"") && planned.contains("\"mehr\":false"), "{planned}");
+    assert!(ask("GET", "/api/protokoll?vor=0", &c, "").1.contains("\"zeilen\":[]"));
+    assert_eq!((ask("GET", "/api/protokoll?vor=x", &c, "").0, ask("POST", "/api/protokoll", &c, "").0), ("400".into(), "404".into()));
 
     // Changes from the command line hold at once.
     f.ok(&["nutzer", "@p", "anna", "--rollen", "lader"]);

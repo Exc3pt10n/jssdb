@@ -103,6 +103,7 @@ async function start() {
   $("konto").hidden = !app.nutzer;
   $("nutzer").textContent = app.nutzer ?? "";
   $("laden").hidden = !app.laden;
+  $("zum_protokoll").hidden = !app.protokoll;
   document.title = app.name;
   $("projekt").textContent = app.name;
   const lines = [];
@@ -129,14 +130,16 @@ async function open() {
   }
   say("");
   const page = app.uebersichten.find(([n]) => n === name);
-  const title = kind === "uebersicht" ? page?.[1] : kind === "bericht" ? app.berichte.find(([n]) => n === name)?.[1] : app.planungen.find((p) => p.name === name)?.titel;
+  const title = kind === "protokoll" ? "Protokoll" : kind === "uebersicht" ? page?.[1] : kind === "bericht" ? app.berichte.find(([n]) => n === name)?.[1] : app.planungen.find((p) => p.name === name)?.titel;
   $("titel").textContent = title ?? name ?? "Noch nichts da";
   $("hinweis").textContent = name ? "" : "Es gibt keine Berichte oder Planungen, die du sehen darfst.";
   $("aktionen").replaceChildren();
   $("inhalt").replaceChildren();
   $("kommentare").replaceChildren();
   if (!name) return;
-  if (kind === "uebersicht") {
+  if (kind === "protokoll") {
+    await showProtocol(name, mine);
+  } else if (kind === "uebersicht") {
     if (!page) throw new Error(`Die Übersicht '${name}' gibt es nicht.`);
     showOverview(page, new URLSearchParams(version ?? ""));
   } else if (kind === "bericht") {
@@ -424,6 +427,35 @@ function showOverview([page, , tiles, limits], chosen) {
     });
     return tile;
   })));
+}
+
+const ABOUT = [["alle", "Alles"], ["rechte", "Rechte"], ["modell", "Modell"], ["daten", "Daten"], ["planung", "Planung"]];
+
+/** Who changed what and when, the newest first. */
+async function showProtocol(kind, mine) {
+  const more = el("button", { type: "button", textContent: "Ältere zeigen" });
+  const body = el("tbody", {});
+  let last = null;
+  const load = async () => {
+    const r = await ask("/api/protokoll", [["art", kind], ...(last ? [["vor", last]] : [])]);
+    if (mine !== turn) return;
+    for (const [time, shown, user, about, text] of r.zeilen) {
+      last = time;
+      const [first, ...details] = text.trimEnd().split("\n");
+      const what = el("td", { className: "links" }, details.length ? el("details", {}, el("summary", { textContent: first }), el("pre", { textContent: details.join("\n") })) : first);
+      body.append(el("tr", {}, el("td", { className: "links", textContent: shown }), el("td", { className: "links", textContent: user }), el("td", { className: "links", textContent: ABOUT.find(([n]) => n === about)?.[1] ?? about }), what));
+    }
+    more.hidden = !r.mehr;
+  };
+  more.addEventListener("click", () => attempt(load));
+  const select = el("select", {}, ...ABOUT.map(([n, label]) => el("option", { value: n, textContent: label, selected: n === kind })));
+  select.addEventListener("change", () => { location.hash = address("protokoll", select.value); });
+  $("hinweis").textContent = "Wer wann Rechte, Modell und Daten geändert hat. Hier lässt es sich nicht ändern.";
+  $("aktionen").replaceChildren(el("label", {}, "Zeigen ", select));
+  await load();
+  if (mine !== turn) return;
+  const top = el("tr", {}, ...["Zeit", "Wer", "Bereich", "Was"].map((h) => head(h, { className: "links" })));
+  $("inhalt").replaceChildren(body.children.length ? el("table", { className: "protokoll" }, el("thead", {}, top), body) : el("p", { textContent: "Noch keine Einträge." }), more);
 }
 
 function showReport(name, chosen, r) {
