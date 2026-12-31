@@ -134,7 +134,7 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Expr {
     Column(usize),
     /// The type is explicit so that typed NULLs are representable.
@@ -161,6 +161,35 @@ pub enum Expr {
     FromText(Reading, Box<Expr>),
     /// As `Rounding::apply`.
     Round(Rounding, Box<Expr>),
+}
+
+/// Two expressions are only equal if they are written alike. As values, 0.0 and -0.0 are equal, but
+/// not what comes of dividing by them.
+impl PartialEq for Expr {
+    fn eq(&self, other: &Expr) -> bool {
+        use Expr::*;
+        match (self, other) {
+            (Literal(t, Value::Float64(a)), Literal(u, Value::Float64(b))) => t == u && a.to_bits() == b.to_bits(),
+            (Literal(t, a), Literal(u, b)) => t == u && a == b,
+            (Column(a), Column(b)) => a == b,
+            (Arith(o, a, b), Arith(p, c, d)) => o == p && a == c && b == d,
+            (Compare(o, a, b), Compare(p, c, d)) => o == p && a == c && b == d,
+            (And(a, b), And(c, d)) | (Or(a, b), Or(c, d)) | (Concat(a, b), Concat(c, d)) => a == c && b == d,
+            (Not(a), Not(b)) | (IsNull(a), IsNull(b)) | (ToF64(a), ToF64(b)) => a == b,
+            (If(a, b, c), If(d, e, f)) => a == d && b == e && c == f,
+            (Text(f, a), Text(g, b)) => f == g && a == b,
+            (DatePart(p, a), DatePart(q, b)) => p == q && a == b,
+            (ToText(m, a), ToText(n, b)) => m == n && a == b,
+            (FromText(r, a), FromText(q, b)) => r == q && a == b,
+            (Round(m, a), Round(n, b)) => m == n && a == b,
+            // Every kind is above, so these are different ones.
+            (
+                Column(_) | Literal(..) | Arith(..) | Compare(..) | And(..) | Or(..) | Not(_) | IsNull(_) | ToF64(_) | If(..)
+                | Text(..) | DatePart(..) | Concat(..) | ToText(..) | FromText(..) | Round(..),
+                _,
+            ) => false,
+        }
+    }
 }
 
 macro_rules! named_enum {
