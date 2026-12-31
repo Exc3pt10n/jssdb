@@ -50,7 +50,9 @@ Was die Abfrage nicht liefert, bleibt. Gerundet wird auf die Stellen der Kennzah
 # rollen/vertrieb.yaml
 rolle: vertrieb
 berichte: [absatz_bericht]   # oder alle
-planungen: [absatzplanung]   # oder alle
+planungen: [absatzplanung]   # oder alle: ansehen und ändern
+ansehen: []                  # Planungen nur zum Ansehen, oder alle
+verborgen: []                # etwa [marge]: fehlt überall, auch was daraus berechnet ist
 werte:                       # freiwillig: nur Zeilen mit diesen Werten
   produktgruppe: [Obst]
 laden: nein                  # ja: darf Daten laden
@@ -62,7 +64,7 @@ Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vert
 
 ## Vorsicht
 
-- Frag, bevor du eine Rolle erweiterst oder ihre `werte` entfernst: Dann sehen Menschen mehr Daten.
+- Frag, bevor du eine Rolle erweiterst oder ihre `werte` oder `verborgen` entfernst: Dann sehen Menschen mehr Daten.
 - Frag, bevor du eine Planung umbenennst oder ihre Merkmale änderst: Das betrifft eingegebene Werte.
 - Auf einen Server bringt `jssdb app ausliefern . https://SERVER --nutzer NAME` den letzten Commit. Ohne `--ja` ist das nur eine Vorschau. Mit `--ja` erst, wenn der Nutzer sie gesehen und zugestimmt hat. Das Passwort gibt nur er selbst ein, nie im Chat.
 - Planwerte stehen nur in der Datenbank. Ändere nie etwas im Ordner `datenbank/`.

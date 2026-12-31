@@ -8,10 +8,11 @@ use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
 use crate::report::as_text;
 use crate::tls::Tls;
-use crate::users::{User, Users, hash, new_password, user_name};
-use crate::runs::{Run, now, user};
+use crate::users::{User, Users, guarded, hash, new_password, user_name};
+use crate::runs::{Run, now, show_time, user};
 use crate::ship;
 use crate::source::fits;
+use crate::protocol::{self, model_files};
 use crate::odbc::{advice, parts};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
 use crate::suggest::{Sample, Suggestion, name_of, series, suggest, suggest_table};
@@ -59,6 +60,7 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app nutzer     PROJEKT NAME [--rollen A,B] [--neues-passwort | --loeschen]
                                                   anlegen oder ändern. Sobald es Nutzer gibt, verlangt
                                                   die Seite eine Anmeldung. Die Rolle 'alles' gibt es immer
+  jssdb app protokoll  PROJEKT                    zeigen, wer wann Rechte, Modell und Daten geändert hat
   jssdb app ausliefern PROJEKT https://SERVER:PORT --nutzer NAME [--ca DATEI] [--ja STAND]
                                                   zeigen, was dieser Stand aus Git auf dem Server ändern
                                                   würde, und mit --ja und dem gezeigten STAND ändern.
@@ -185,7 +187,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             Ok(())
         }
         ["quelle", project, name] if delete => {
-            Sources::of(&existing(Path::new(project))?).change(|all| all.remove(name).map(|_| ()).ok_or(format!("die Quelle '{name}' gibt es nicht")))?;
+            Sources::of(&existing(Path::new(project))?).change(&user(), |all| all.remove(name).map(|_| ()).ok_or(format!("die Quelle '{name}' gibt es nicht")))?;
             say(out, &format!("'{name}' ist gelöscht. Geladene Daten bleiben"))
         }
         ["quelle", project, name] => {
@@ -239,6 +241,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             say(out, "Das ist nur eine Vorschau, es wurde nichts geändert.")
         }
         ["ausfuehren", project] => {
+            let files = model_files(Path::new(project));
             let p = checked(project)?;
             let mut s = open(&database(project))?;
             let user = user();
@@ -247,6 +250,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
                 // Whoever closed the output still wants the run.
                 let _ = show(changes, out);
             })?;
+            if let Err(e) = protocol::model(Path::new(project), &files, &user, "Befehl") {
+                say(out, &format!("Achtung: Das Protokoll ließ sich nicht schreiben: {e}"))?;
+            }
             say(out, "Gespeichert.")
         }
         ["bericht", project, name] => {
@@ -256,6 +262,16 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
                 return Err(format!("es gibt noch keine Daten. Zuerst: jssdb app ausfuehren {project}"));
             }
             say(out, as_text(&p, name, &Reach::All, open(&dir)?.database())?.trim_end())
+        }
+        ["protokoll", project] => {
+            let dir = database(project);
+            // While the platform runs, it has the database.
+            let store = if dir.is_dir() { open(&dir) } else { Err("es gibt noch keine Daten".into()) };
+            let (lines, _) = protocol::lines(Path::new(project), store.as_ref().ok().map(Store::database), i64::MAX, "", u32::MAX as usize)?;
+            for l in lines.iter().rev() {
+                say(out, &format!("{}  {}  {}: {}", show_time(l.time), l.kind, l.user, l.text.trim_end().replace('\n', "\n    ")))?;
+            }
+            store.map_or_else(|e| say(out, &format!("Läufe und Planungen fehlen hier: {e}. Auf der Seite stehen sie unter 'Protokoll'")), |_| Ok(()))
         }
         ["nutzer", project] => {
             let Some(users) = Users::of(Path::new(project)).read()? else {
@@ -284,6 +300,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
         ["wiederherstellen", from, to] => {
             let dir = existing(&Path::new(from).join(DATABASE))?;
             copy(Path::new(from), open(&dir)?.database(), None, Path::new(to))?;
+            let access = Path::new(to).join("zugang");
+            guarded(&access, || protocol::note(&access, &user(), "daten", &format!("Wiederhergestellt aus der Sicherung {from}")))?;
             say(out, &format!("Wiederhergestellt und geprüft: {to}\nWeiter mit: jssdb app starten {to}"))
         }
         ["starten", project] => {
@@ -379,7 +397,7 @@ fn change_user(project: &str, name: &str, roles: Option<String>, renew: bool, de
     p.known_roles(roles.as_deref().unwrap_or_default())?;
     let password = new_password()?;
     let new = hash(&password)?;
-    let (message, told) = Users::of(Path::new(project)).change(|users| {
+    let (message, told) = Users::of(Path::new(project)).change(&user(), |users| {
         if delete {
             users.remove(&name).ok_or(format!("den Nutzer '{name}' gibt es nicht"))?;
             return Ok((format!("'{name}' ist gelöscht"), false));
@@ -440,7 +458,7 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
     }
     let tables = connect(&access)?.tables()?.len();
     fs::create_dir_all(project).map_err(|e| format!("{}: {e}", project.display()))?;
-    Sources::of(project).change(|all| {
+    Sources::of(project).change(&user(), |all| {
         all.insert(name.into(), access);
         Ok(())
     })?;

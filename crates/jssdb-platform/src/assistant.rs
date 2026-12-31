@@ -164,13 +164,13 @@ impl Assistant {
                 })
             }
             "bericht" => {
-                let (p, name) = (read(&self.root)?, argument("name")?);
+                let (mut p, name) = (read(&self.root)?, argument("name")?);
                 let rights = Rights::of(&p, &self.roles);
-                let reach = rights.report(&p, name);
-                if reach == Reach::Nothing || !p.reports.contains_key(name) {
+                let Some((shown, reach)) = rights.open(&p, name) else {
                     let open: Vec<_> = p.reports.keys().filter(|r| rights.report(&p, r) != Reach::Nothing).map(String::as_str).collect();
                     return Err(format!("den Bericht '{name}' gibt es nicht, oder er ist nicht freigegeben. Freigegeben sind: {}", open.join(", ")));
-                }
+                };
+                p.reports.insert(name.into(), shown);
                 Ok(as_text(&p, name, &reach, &self.data()?)?)
             }
             "tabellen" => {

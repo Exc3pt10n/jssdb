@@ -467,6 +467,10 @@ pub struct Role {
     pub reports: Selection,
     /// To see and to change.
     pub plannings: Selection,
+    /// Plannings to see only.
+    pub views: Selection,
+    /// `Kennzahlen` that they do not see anywhere, nor what is computed from them.
+    pub hidden: Vec<(String, usize)>,
     /// Only rows with one of these values, for each of the `Merkmale`. All rows if empty.
     pub values: Vec<Allowed>,
     /// To load data and to read what went wrong with it.
@@ -1342,16 +1346,17 @@ impl Project {
             }
         }
         p.roles = each(root, ROLES, &mut problems, |r| {
-            r.only(&["rolle", "berichte", "planungen", "werte", "laden", "sperren", "freigeben"]);
+            r.only(&["rolle", "berichte", "planungen", "ansehen", "verborgen", "werte", "laden", "sperren", "freigeben"]);
             let mut selection = |key| match r.list(key) {
                 names if names.len() == 1 && names[0].0 == Selection::ALL => Selection::All(names[0].1),
                 names => Selection::These(names),
             };
-            let (reports, plannings) = (selection("berichte"), selection("planungen"));
+            let (reports, plannings, views) = (selection("berichte"), selection("planungen"), selection("ansehen"));
+            let hidden = r.list("verborgen");
             let load = r.one_of("laden", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let lock = r.one_of("sperren", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let approve = r.one_of("freigeben", &[("ja", true), ("nein", false)]).unwrap_or(false);
-            Some(Role { reports, plannings, values: r.role_values()?, load, lock, approve, line: r.line })
+            Some(Role { reports, plannings, views, hidden, values: r.role_values()?, load, lock, approve, line: r.line })
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
         Ok((p, problems))
