@@ -57,8 +57,9 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
         fs::write(new.join(MARK), text).map_err(|e| failed(new, &e))?;
     }
     let access = Path::new("zugang");
+    // Two copies must not answer to the same name at a broker, so what it sent stays here too.
     // Each also as it is before it takes the place of the old one.
-    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::notify::FILE, crate::notify::TOLD].map(|f| [access.join(f), access.join(f).with_extension("neu")]);
+    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::notify::FILE, crate::notify::TOLD, crate::mqtt::FOLDER].map(|f| [access.join(f), access.join(f).with_extension("neu")]);
     let left_out: Vec<_> = [DATABASE, ".git", MARK].iter().map(Path::new).chain(secrets.iter().flatten().map(PathBuf::as_path)).map(|p| outer.join(p)).collect();
     copy_files(outer, new, &left_out)?;
     let dir = new.join(DATABASE);

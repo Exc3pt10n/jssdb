@@ -16,6 +16,7 @@ use crate::notify::{Sender, Situation, Ways, missed, troubles};
 use crate::ship;
 use crate::steps::{Fresh, Progress, STEPS as LOADED, Step as Loaded, fresh, set_aside, show_millis, steps};
 use crate::structure::Look;
+use crate::mqtt::Listeners;
 use crate::period::Period;
 use crate::protocol::{self, KINDS, Line};
 use crate::tls::Tls;
@@ -417,8 +418,9 @@ impl Web {
         let mut tried_area: HashMap<String, i64> = HashMap::new();
         // When the last look for new rows ended.
         let mut looked = 0;
+        let mut listeners = Listeners::default();
         loop {
-            let (due, every, areas) = {
+            let (due, every, areas, streams, root) = {
                 let app = self.app();
                 // Without the log nobody knows what was missed.
                 let db = app.store.database();
@@ -431,8 +433,9 @@ impl Web {
                 let last = last_whole(db).filter(|_| known);
                 let last = last.map_or(start, |l| l.begin).max(tried);
                 let s = app.project.schedule.as_ref();
-                (s.and_then(|s| next_due(s, last, &TimeZone::system())), s.and_then(|s| s.quick), areas)
+                (s.and_then(|s| next_due(s, last, &TimeZone::system())), s.and_then(|s| s.quick), areas, app.project.streams(), app.project.root.clone())
             };
+            listeners.follow(&root, &streams);
             // Errors are in the log and on the page.
             if due.is_some_and(|d| d <= now()) {
                 tried = now();

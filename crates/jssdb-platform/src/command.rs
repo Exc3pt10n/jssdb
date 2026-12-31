@@ -20,7 +20,8 @@ use crate::protocol::{self, model_files};
 use crate::odbc::{advice, parts};
 use crate::company::{self, Company, Way};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
-use crate::suggest::{sap_part, Sample, Suggestion, name_of, series, suggest, suggest_table};
+use crate::stream::is_stream;
+use crate::suggest::{sap_part, Sample, Suggestion, name_of, series, suggest, suggest_stream, suggest_table};
 use crate::web::{Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -265,7 +266,14 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             say(out, &format!("'{name}' ist gelöscht. Geladene Daten bleiben"))
         }
         ["quelle", project, name] => {
-            for (table, rows) in Links::of(Path::new(project)).get(name)?.tables()? {
+            let mut links = Links::of(Path::new(project));
+            if is_stream(&links.access(name)?.address) {
+                for (topic, count) in links.stream(name)?.topics()? {
+                    say(out, &count.map_or(topic.clone(), |n| format!("{topic}: etwa {n} Nachrichten")))?;
+                }
+                return Ok(());
+            }
+            for (table, rows) in links.get(name)?.tables()? {
                 say(out, &rows.map_or(table.clone(), |n| format!("{table}: etwa {n} Zeilen")))?;
             }
             Ok(())
@@ -759,15 +767,22 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
     if let Some(a) = advice(address) {
         say(out, &a)?;
     }
-    let tables = connect(&access)?.tables()?.len();
+    if address.starts_with(crate::odata::PREFIX) {
+        say(out, crate::odata::ADVICE)?;
+    }
+    let stream = is_stream(address);
+    let found = match stream {
+        true => crate::stream::connect(&access, project, name)?.check()?,
+        false => format!("{} Tabellen sind lesbar", connect(&access)?.tables()?.len()),
+    };
     fs::create_dir_all(project).map_err(|e| format!("{}: {e}", project.display()))?;
     Sources::of(project).change(&user(), |all| {
         all.insert(name.into(), access);
         Ok(())
     })?;
     say(out, &format!(
-        "'{name}' ist eingerichtet, {tables} Tabellen sind lesbar. Adresse und Passwort stehen nur auf diesem Rechner, in zugang/quellen.yaml.\n\
-         Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} TABELLE --quelle {name}", project.display()))
+        "'{name}' ist eingerichtet, {found}. Adresse und Passwort stehen nur auf diesem Rechner, in zugang/quellen.yaml.\n\
+         Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} {1} --quelle {name}", project.display(), if address.starts_with(crate::odata::PREFIX) { "ENTITAET" } else if stream { "THEMA" } else { "TABELLE" }))
 }
 
 /// So many rows tell what a table is like.
@@ -776,6 +791,20 @@ const SAMPLE: u32 = 10_000;
 fn propose_table(project: &Path, table: &str, source: String, name: Option<String>, area: Option<&str>, out: &mut dyn Write) -> Done {
     let p = read(project)?;
     let mut links = Links::of(project);
+    if is_stream(&links.access(&source)?.address) {
+        let messages = links.stream(&source)?.sample(table, SAMPLE as usize)?;
+        if messages.is_empty() {
+            return Err(format!("in '{table}' ist nichts, daraus lässt sich nichts ableiten. Bei MQTT wartet der Befehl 10 Sekunden auf welche"));
+        }
+        let link = links.stream(&source)?;
+        let key = if link.read_again() { Some(link.key(table)?) } else { None };
+        // The gateway of SAP puts before each name what kind of data it is.
+        let short = ["AttrOf", "FactsOf", "TextsOf", "EntityOf"].iter().find_map(|p| table.strip_prefix(p)).unwrap_or(table);
+        let name = name.unwrap_or_else(|| name_of(short));
+        let s = suggest_stream(&p, &name, (&source, table), &messages, key).map_err(|e| format!("{table}: {e}"))?;
+        write_suggestion(project, &s, Vec::new())?;
+        return tell(project, &s, out);
+    }
     let link = links.get(&source)?;
     let described = link.describe(table)?;
     // Names in SAP systems look like /BIC/AZSALES2.
