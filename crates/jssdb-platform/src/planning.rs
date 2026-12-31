@@ -5,6 +5,7 @@ use crate::access::{Gate, Reach};
 use crate::check::{plan_sql, texts, view_sql};
 use crate::csv::{self, Format};
 use crate::database::{ident, query};
+use crate::hierarchy::Tree;
 use crate::locks::Locks;
 use crate::model::{Journal, Planning, Project, Type};
 use crate::runs::now;
@@ -69,8 +70,30 @@ pub struct Mask {
     pub lines: Vec<(Vec<Value>, Vec<Cell>, Cell)>,
     /// Sums below the columns, and of everything.
     pub totals: (Vec<Cell>, Cell),
+    /// With a hierarchy: which of `rows` it is, and the order of the lines with its nodes.
+    pub hierarchy: Option<(usize, Vec<Place>)>,
     /// Tells whether anything planned has changed since.
     pub state: String,
+}
+
+/// A line of a form with a hierarchy, with its depth in that.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    /// One of `Mask::lines`.
+    Line(usize, usize),
+    Node(NodeLine),
+}
+
+/// The sums of a node over everything that comes after the hierarchy in the rows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeLine {
+    /// The `Merkmale` before the hierarchy.
+    pub before: Vec<Value>,
+    pub name: String,
+    pub label: String,
+    pub level: usize,
+    pub cells: Vec<Cell>,
+    pub total: Cell,
 }
 
 /// Why an entry was not made.
@@ -243,7 +266,42 @@ pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, reach: &Rea
         totals.0[at].add(cell)?;
         totals.1.add(cell)?;
     }
-    Ok(Mask { texts: actual.texts.clone(), rows: fields, column, measure, across, lines, totals, state })
+    let hierarchy = match &plan.hierarchy {
+        Some((h, _)) => {
+            let at = plan.traits.iter().position(|(t, _)| t == p.base(h)).filter(|at| *at < rows).ok_or("die Hierarchie passt nicht zu den Zeilen")?;
+            Some((at, places(&lines, at, &Tree::read(p, h, db)?)?))
+        }
+        None => None,
+    };
+    Ok(Mask { hierarchy, texts: actual.texts.clone(), rows: fields, column, measure, across, lines, totals, state })
+}
+
+/// The lines in the order of a hierarchy, below each value of the `Merkmale` before it.
+fn places(lines: &[(Vec<Value>, Vec<Cell>, Cell)], at: usize, tree: &Tree) -> Result<Vec<Place>, String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while from < lines.len() {
+        let before = &lines[from].0[..at];
+        let count = lines[from..].iter().take_while(|l| l.0[..at] == *before).count();
+        let group = from..from + count;
+        let mut present: Vec<Value> = lines[group.clone()].iter().map(|l| l.0[at].clone()).collect();
+        present.dedup();
+        for step in tree.steps(&present) {
+            let inside = group.clone().filter(|i| step.values.contains(&lines[*i].0[at]));
+            let Some((name, label)) = step.node else {
+                out.extend(inside.map(|i| Place::Line(i, step.level)));
+                continue;
+            };
+            let mut node = NodeLine { before: before.to_vec(), name, label, level: step.level, cells: vec![Cell::default(); lines[from].1.len()], total: Cell::default() };
+            for i in inside {
+                node.cells.iter_mut().zip(&lines[i].1).try_for_each(|(sum, c)| sum.add(*c))?;
+                node.total.add(lines[i].2)?;
+            }
+            out.push(Place::Node(node));
+        }
+        from += count;
+    }
+    Ok(out)
 }
 
 /// One line of the journal: the `Merkmale`, the difference, and the value after it.
@@ -336,13 +394,26 @@ fn split(total: i64, weights: &[i64]) -> Option<Vec<i64>> {
 
 /// Set a sum and spread it over the cells below, all or nothing. `all` tells over which `Merkmale`
 /// the sum goes. The shares follow the plan, or `ist` where nothing is planned. If there are no
-/// cells yet, as in a new month, they follow those of the other months. Says what was done.
+/// cells yet, as in a new month, they follow those of the other months. A key where `all` is true
+/// is a node of the hierarchy: the sum goes only over the values below it.
 pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Reach, store: &mut Store) -> Result<Done, Refused> {
     let plan = planning(p, e.planning, e.version)?;
     let gate = gate(p, plan, reach, store.database())?;
     let (fields, planned) = planned(e.planning, plan, e.version, store.database())?;
     let (measure, traits) = fields.split_last().ok_or("die Kennzahl fehlt".to_string())?;
     let wanted = values(traits, &e.key, all)?;
+    let nodes: Vec<_> = e.key.iter().enumerate().filter_map(|(i, k)| Some((i, k.as_deref().filter(|_| all[i])?))).collect();
+    let tree = match (&plan.hierarchy, &nodes[..]) {
+        (_, []) => None,
+        (Some((h, _)), [(at, _)]) if plan.traits[*at].0 == p.base(h) => Some(Tree::read(p, h, store.database())?),
+        _ => return Err(Refused::Wrong("die Hierarchie der Planung hat sich geändert. Lade die Seite neu".into())),
+    };
+    let below_node = match (&tree, nodes.first()) {
+        (Some(tree), Some((at, node))) => {
+            Some((*at, tree.below(node).ok_or_else(|| format!("den Knoten '{node}' gibt es nicht mehr. Lade die Seite neu"))?))
+        }
+        _ => None,
+    };
     let mut cells: BTreeMap<&Key, (i64, i64)> = BTreeMap::new();
     for (key, v) in &planned {
         cells.entry(key).or_default().0 = *v;
@@ -350,7 +421,7 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
     for (key, v) in &actual.sums {
         cells.entry(key).or_default().1 = *v;
     }
-    cells.retain(|key, _| gate.admits(&key.0));
+    cells.retain(|key, _| gate.admits(&key.0) && below_node.as_ref().is_none_or(|(at, holds)| holds(&key.0[*at])));
     let fits = |key: &Key| key.0.iter().zip(&wanted).all(|(v, w)| w.as_ref().is_none_or(|w| w == v));
     let mut below: BTreeMap<Key, (i64, i64)> = cells.iter().filter(|(k, _)| fits(k)).map(|(k, c)| ((*k).clone(), *c)).collect();
     let current = below.keys().filter_map(|k| planned.get(k)).try_fold(0i64, |a, b| a.checked_add(*b)).ok_or("eine Summe wird zu groß".to_string())?;
