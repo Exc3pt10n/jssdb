@@ -22,9 +22,11 @@ jssdb app starten    verkauf                reports and planning in the browser,
 
 It also looks for columns that mean the same under another name, such as `Kunde` in the orders and `Kunden-Nr` in the file of the customers, by comparing the values with those in the files of the project. If at least three values and nine tenths of the smaller set are equal and the names are similar, the column gets the name of the `Merkmal`, and `vorschlag` says so. If only the values or only the names speak for it, or two columns match the same `Merkmal`, it asks and says what to change. Not compared are `Kennzahlen`, dates, tables from databases (there only similar names lead to a question) and files with more than 100 MB altogether.
 
-An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1.
+Months in text, such as `02.2027` or `2027-02`, become numbers like 202702 under the name `monat`, as those side by side do. At the end `vorschlag` names up to ten other files with data in the same folder that no table reads yet.
 
-`vorschlag` also writes a guide for assistants to `.agents/skills/jssdb-modell/SKILL.md`: the steps, the format with examples, and what to ask before doing. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds it by itself and asks once whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces it with the one of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
+An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1. A line that begins with `Hinweis:` is no error: the model works, but a chart in it would be hard to read, or a name may mean something else than you think.
+
+`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
 
 ## Files
 
@@ -63,7 +65,7 @@ art: rohdaten
 datei: daten/absatz.csv
 trennzeichen: ";"            # default ","
 dezimalzeichen: ","          # default "."
-datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT; also TT/MM/JJJJ, MM/TT/JJJJ
+datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT; also TT/MM/JJJJ, MM/TT/JJJJ; months only: MM.JJJJ, MM/JJJJ, JJJJ-MM (their first day)
 zeichensatz: windows-1252    # default utf-8
 falsche_zeilen: aussortieren # default abbrechen
 felder:
@@ -234,6 +236,8 @@ diagramm: linien             # in a report; also saeulen or balken
 diagramm: {art: linien, kennzahlen: [umsatz]}   # or only some of kennzahlen and berechnet
 ```
 
+For the course of something over time put it in `zeilen`, for a comparison the `Merkmal`, both without `spalten`. `pruefen` advises against `balken` in a report with `spalten`, and `jssdb app bericht` says when a chart would leave out series. It also prints the sums of everything, to be compared with the source.
+
 The chart stands above the table, and readers can choose another one or none. Lines and columns run along the `Merkmal` in `spalten`, with a series for each row. Without one, and always with `balken`, they run along the rows.
 
 - Each `Kennzahl` has a plot of its own, because amounts and prices do not share an axis. Plan values stand beside what they plan, on the same scale.
@@ -246,7 +250,7 @@ uebersicht: vertrieb
 titel: Vertrieb              # optional
 filter: [monat]              # optional: Merkmale by which readers filter all tiles at once
 kacheln:                     # one tile per report, in this order
-  - {bericht: absatz_bericht, als: zahl, breite: ganz}   # only the sums of everything
+  - {bericht: absatz_bericht, als: zahl, breite: ganz, titel: Gesamt}   # only the sums of everything, under a title of its own
   - absatz_bericht           # its chart, or its table if it has none
   - {bericht: absatz_bericht, als: balken}               # or tabelle, linien, saeulen
 ```
@@ -619,11 +623,12 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 
 ## Developing with AICA
 
-[AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds the guide in `.agents/skills/jssdb-modell` by itself and asks once whether it may use it, and again whenever `jssdb app anleitung` has changed it. `jssdb` must be in the search path (`PATH`), because AICA calls it like any other command.
+[AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds the two parts of the guide in `.agents/skills` by itself and asks once for each whether it may use it, and again whenever `jssdb app anleitung` has changed it. `jssdb` must be in the search path (`PATH`), because AICA calls it like any other command.
 
 - **Undo in AICA takes back the model, not the data.** The database is left out, so entries of others stay. The next run computes what the older model needs. A file in `daten` is taken back too if Git does not ignore that folder.
-- **AICA can read and change every file in the project,** also in `zugang` and `datenbank`; only the guide tells it not to. Do not work on a project with real users in it: develop in one project and [ship](#shipping-to-a-server) to the other.
-- **Tried** with AICA 0.59.0 on Linux and fixed instructions in place of a language model: the guide is found, approved and loaded, and all commands run. How well a certain model follows the guide is not known yet.
+- **`zugang` and `datenbank` are closed to the model** since AICA 0.60.0, also when its JSSDB plugin is switched off. This is no sandbox: a script that the model writes and starts can still reach both, and a database elsewhere (`--data`) is not recognized. Older versions close neither. So do not work on a project with real users in it: develop in one project and [ship](#shipping-to-a-server) to the other.
+- **The plugin** that comes with 0.60.0 runs `pruefen` after each change and has tools for proposal, preview, run and report. It asks before every run.
+- **Tried** with AICA 0.60.0 on Windows and a local language model (muse-glimmer-1.5 in Ollama): from one sentence that names three files and three figures, it built model, reports and a dashboard, in 3 to 5 minutes including its questions. All sums by month, article, customer and cost centre were those computed apart from JSSDB. These were two sets of made-up files and few runs; other models may do worse. AICA 0.60.0 does not list Excel files in its overview of a project, so once the model said one was missing. `vorschlag` therefore names what else lies in the folder.
 
 ### Read access (MCP)
 

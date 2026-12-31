@@ -40,6 +40,12 @@ impl Folder {
         jssdb_platform::run(&args.iter().map(path).collect::<Vec<_>>(), &mut out)?;
         Ok(String::from_utf8(out).unwrap())
     }
+    /// A report without the line with the sums of everything.
+    fn grid(&self, report: &str) -> String {
+        let all = self.ok(&["bericht", "@p", report]);
+        all.split_inclusive('\n').filter(|l| !l.starts_with("Gesamt: ")).collect()
+    }
+
     fn ok(&self, args: &[&str]) -> String {
         self.app(args).unwrap_or_else(|e| panic!("{args:?}: {e}"))
     }
@@ -98,8 +104,29 @@ fn a_german_sales_file_becomes_a_report() {
 produkt_nr  202701 menge  202701 umsatz  202702 menge  202702 umsatz
 0010                 110       1.375,55            -5         -62,53
 0020                  50          80,00           201         321,60
+Gesamt: menge 356, umsatz 1.714,62
 ";
     assert_eq!(report, want);
+}
+
+#[test]
+fn charts_that_are_hard_to_read_are_pointed_out() {
+    let f = Folder::new("advice");
+    let rows: String = (1..=9).map(|i| format!("0{i}.02.2027;K{i};1\n")).collect();
+    f.write("absatz.csv", format!("Datum;Kunde;Menge\n{rows}"));
+    f.ok(&["vorschlag", "@p", "@absatz.csv"]);
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: absatz_sicht\nzeilen: [kunde]\nspalten: monat\nkennzahlen: [menge]\ndiagramm: linien\n");
+    f.write("p/berichte/ohne.yaml", "bericht: ohne\nsicht: absatz_sicht\nzeilen: [kunde]\nkennzahlen: [menge]\ndiagramm: balken\n");
+    assert!(!f.ok(&["pruefen", "@p"]).contains("Hinweis"));
+    f.write("p/uebersichten/u.yaml", "uebersicht: u\nkacheln:\n  - ohne\n  - {bericht: b, als: balken}\n  - {bericht: b, als: tabelle}\n");
+    let out = f.ok(&["pruefen", "@p"]);
+    assert!(out.starts_with("In Ordnung") && out.matches("Hinweis").count() == 1, "{out}");
+    assert!(out.contains("Hinweis: In uebersichten/u.yaml, Zeile 4: 'balken' zeichnet einen Balken je 'monat'"), "{out}");
+    f.ok(&["ausfuehren", "@p"]);
+    let out = f.ok(&["bericht", "@p", "b"]);
+    assert!(out.contains("Gesamt: menge 9\nHinweis: Als 'linien' zeigt das Diagramm nur die 8 größten von 9 Reihen."), "{out}");
+    assert_eq!(out.matches("Hinweis").count(), 1, "one month makes one bar for each: {out}");
+    assert!(!f.ok(&["bericht", "@p", "ohne"]).contains("Hinweis"));
 }
 
 #[test]
@@ -111,7 +138,7 @@ fn an_english_ticket_file_becomes_another_model() {
     assert!(table.contains("schluessel: [ticket_id]\nfelder: [opened, priority, agent, solved, monat]\n"), "{table}");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "tickets_bericht"]);
-    assert_eq!(report, "priority  202701\nhigh          30\nlow           57\n");
+    assert_eq!(report, "priority  202701\nhigh          30\nlow           57\nGesamt: minutes 87\n");
     // A second file joins the same project and shares what has the same name.
     f.write("agenten.csv", "agent;team\nKim;A\nLee;B\n");
     f.ok(&["vorschlag", "@p", "@agenten.csv"]);
@@ -181,7 +208,26 @@ fn a_report_shows_only_what_has_values() {
     f.write("p/sichten/alles.yaml", "sicht: alles\nvereint: [erloese, kosten]\n");
     f.write("p/berichte/b.yaml", "bericht: b\nsicht: alles\nzeilen: [stelle]\nspalten: monat\nkennzahlen: [kosten]\n");
     f.ok(&["ausfuehren", "@p"]);
-    assert_eq!(f.ok(&["bericht", "@p", "b"]), "stelle  202602\nX            7\n");
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "stelle  202602\nX            7\nGesamt: kosten 7\n");
+}
+
+/// The costs have their months side by side, the hours as text. Both must end as the same numbers.
+#[test]
+fn months_in_text_become_numbers() {
+    let f = Folder::new("months");
+    f.write("Kosten_2026.csv", "stelle;Jan;Feb\n1000;5,50;7,25\n");
+    f.write("stunden.csv", "stelle;Periode;Stunden\n1000;01.2026;2\n1000;02.2026;3\n1100;01.2026;4\n");
+    // Each proposal names the files that are left.
+    let left = "Im selben Ordner liegen noch ohne Modell: ";
+    assert!(f.ok(&["vorschlag", "@p", "@Kosten_2026.csv"]).contains(&format!("{left}stunden.csv\n")));
+    assert!(!f.ok(&["vorschlag", "@p", "@stunden.csv"]).contains(left));
+    let read = |file: &str| std::fs::read_to_string(f.0.join("p").join(file)).unwrap();
+    assert!(read("tabellen/stunden_roh.yaml").contains("datumsformat: MM.JJJJ"));
+    assert!(read("tabellen/stunden.yaml").contains("schluessel: [stelle, monat]"));
+    f.write("p/sichten/alles.yaml", "sicht: alles\nvereint: [kosten, stunden]\n");
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: alles\nzeilen: [monat]\nkennzahlen: [stunden]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "monat   stunden\n202601        6\n202602        3\nGesamt: stunden 9\n");
 }
 
 /// Plans 2027 beside the orders of 2026. The orders name a customer that the master data lack.
@@ -266,7 +312,7 @@ fn wrong_limits_of_values_are_found() {
 #[test]
 fn deliveries_replace_add_and_are_not_loaded_twice() {
     let f = sales();
-    f.change("p/tabellen/absatz.yaml", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: ueberschreiben}", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: addieren}");
+    f.change("p/tabellen/absatz.yaml", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: ueberschreiben", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: addieren");
     f.ok(&["ausfuehren", "@p"]);
     assert!(f.ok(&["ausfuehren", "@p"]).contains("Datei ist schon Lieferung 1"));
     let first = f.read("p/daten/absatz.csv");
@@ -353,7 +399,7 @@ fn rows_without_a_key_all_count() {
     let out = f.ok(&["vorschlag", "@p", "@kasse.csv"]);
     assert!(out.contains("keinen eindeutigen Schlüssel"), "{out}");
     f.ok(&["ausfuehren", "@p"]);
-    assert_eq!(f.ok(&["bericht", "@p", "kasse_bericht"]), "konto  betrag\nBar      2,00\n");
+    assert_eq!(f.ok(&["bericht", "@p", "kasse_bericht"]), "konto  betrag\nBar      2,00\nGesamt: betrag 2,00\n");
 }
 
 #[test]
@@ -399,7 +445,7 @@ fn the_documented_example_works() {
     f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
-    assert_eq!(report, "produkt  202701  202702\nA         1.001\nB                     2\n");
+    assert_eq!(report, "produkt  202701  202702\nA         1.001\nB                     2\nGesamt: menge 1.003\n");
 }
 
 #[test]
@@ -430,8 +476,9 @@ fn assistants_get_a_guide_whose_examples_work() {
     f.ok(&["vorschlag", "@p", "@neu.csv"]);
     let path = f.0.join("p").join(GUIDE);
     let guide = std::fs::read_to_string(&path).unwrap();
+    let planning = std::fs::read_to_string(f.0.join("p/.agents/skills/jssdb-planung/SKILL.md")).unwrap();
     // AICA loads at most this many characters at once.
-    assert!(guide.replace("\r\n", "\n").chars().count() < 16_000);
+    assert!([&guide, &planning].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
     f.write(&format!("p/{GUIDE}"), "alt");
     f.write("noch.csv", "Kunde,Betrag\nA,1\n");
     f.ok(&["vorschlag", "@p", "@noch.csv"]);
@@ -440,7 +487,7 @@ fn assistants_get_a_guide_whose_examples_work() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), guide);
 
     let f = Folder::new("guide_examples");
-    assert_eq!(write_examples(&guide, &f), 19);
+    assert_eq!(write_examples(&(guide + &planning), &f), 19);
     f.write("p/daten/produkte.csv", "produkt,produktname,produktgruppe\nA,Apfel,Obst\nB,Brot,Backwaren\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -752,7 +799,7 @@ fn a_running_sum_begins_anew_for_a_node_and_a_value_of_the_same_name() {
     f.write("p/hierarchien/sortiment.yaml", "hierarchie: sortiment\nmerkmal: produkt\nbaum:\n  C: [C]\n  B:\n    - B\n    - Frisch: [A]\n");
     let report = |more: &str| {
         f.write("p/berichte/summe.yaml", format!("bericht: summe\nsicht: s\nzeilen: [sortiment, monat]\nkennzahlen: [menge]\nberechnet: {{bisher: {{kumuliert: menge}}}}\n{more}"));
-        f.ok(&["bericht", "@p", "summe"]).lines().skip(1).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
+        f.ok(&["bericht", "@p", "summe"]).lines().skip(1).filter(|l| !l.starts_with("Gesamt")).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
     };
     f.ok(&["ausfuehren", "@p"]);
     let want = ["C 1 10.000 10.000", "C 1 10.000 10.000", "B 1 111 111", "B 2 1.000 1.111", "B 1 100 100", "B 2 1.000 1.100", "Frisch 1 11 11", "A 1 11 11"];
@@ -1051,7 +1098,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     f.write("p/tabellen/a.yaml", "tabelle: a\nart: bewegungen\nmerkmale: [region]\nkennzahlen:\n  menge: {typ: ganzzahl, einheit: Kilo}\naus: umrechnungen/a.sql\n");
     f.write("p/umrechnungen/a.sql", "SELECT region, menge FROM absatz_roh");
     assert!(ask("POST", "/api/ausfuehren", &ours, "").contains("200 OK"));
-    assert!(ask("GET", "/api/bericht?name=absatz_bericht", &host, "").contains(r#""kennzahlen":["menge (Stück)"]"#));
+    assert!(ask("GET", "/api/bericht?name=absatz_bericht", &host, "").contains(r#""kennzahlen":["Menge (Stück)"]"#));
 }
 
 /// An open page asks for the state of what it shows. It has to change with everything that the
@@ -1421,7 +1468,7 @@ fn months_side_by_side_become_rows() {
     assert!(again.contains("dieselben Spalten wie die Tabelle 'kosten_roh'"), "{again}");
     f.change("p/tabellen/kosten_roh.yaml", "  summe: {typ: \"dezimal(15,2)\", spalte: \"Summe\"}\n", "");
     f.change("p/umrechnungen/kosten.sql", "  \"summe\",\n", "");
-    f.change("p/tabellen/kosten.yaml", "  summe: {typ: \"dezimal(15,2)\", aktualisieren: ueberschreiben}\n", "");
+    f.change("p/tabellen/kosten.yaml", "  summe: {typ: \"dezimal(15,2)\", aktualisieren: ueberschreiben, bezeichnung: \"Summe\"}\n", "");
     f.change("p/berichte/kosten_bericht.yaml", "[summe, wert]", "[wert]");
     f.change("p/planungen/kosten_planung.yaml", "kennzahl: summe", "kennzahl: wert");
     f.ok(&["ausfuehren", "@p"]);
@@ -1483,6 +1530,7 @@ Metall   Summe                         146  210
 (leer)   (leer)     Summe                3
 (leer)   Summe                           3
 Summe                                  149  210
+Gesamt: menge 359
 ";
     assert_eq!(f.ok(&["bericht", "@p", "b"]), want);
     // Planning on the group that only the master data know.
@@ -1513,9 +1561,9 @@ fn master_data_change_over_time() {
     f.change("p/merkmale/region.yaml", "typ:", "stammdaten: regionen\ntyp:");
     f.write("p/berichte/b.yaml", "bericht: b\nsicht: absatz_sicht\nzeilen: leitung\nkennzahlen: menge\n");
     f.ok(&["ausfuehren", "@p"]);
-    assert_eq!(f.ok(&["bericht", "@p", "b"]), "leitung  menge\nKim        210\nLee        146\n");
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "leitung  menge\nKim        210\nLee        146\nGesamt: menge 356\n");
     f.change("p/berichte/b.yaml", "zeilen", "stichtag: 2026-06-30\nzeilen");
-    assert_eq!(f.ok(&["bericht", "@p", "b"]), "leitung  menge\nKim        146\n(leer)     210\n");
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "leitung  menge\nKim        146\n(leer)     210\nGesamt: menge 356\n");
 }
 
 #[test]
@@ -1688,7 +1736,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let f = with_roles();
     f.write("p/funktionen/anheben.yaml", RAISE);
     f.write("p/funktionen/anheben.sql", "SELECT produkt, monat, menge + :prozent AS menge FROM ist");
-    f.write("p/uebersichten/alle.yaml", "uebersicht: alle\ntitel: Alles\nfilter: [monat]\nkacheln: [{bericht: summe, als: zahl, breite: ganz}, geheim, summe]\n");
+    f.write("p/uebersichten/alle.yaml", "uebersicht: alle\ntitel: Alles\nfilter: [monat]\nkacheln: [{bericht: summe, als: zahl, breite: ganz, titel: Zusammen}, geheim, summe]\n");
     f.change("p/berichte/geheim.yaml", "zeilen", "aufriss: [monat]\nzeilen");
     f.write("p/uebersichten/chef.yaml", "uebersicht: chef\nkacheln: [geheim]\n");
     f.change("p/berichte/summe.yaml", "sicht", "diagramm: linien\nsicht");
@@ -1741,8 +1789,8 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
     let app = ask("GET", "/api/app", &a, "").1;
     assert!(app.contains("\"nutzer\":\"anna\",\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
-    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true],["summe","linien",false]],[["monat","monat","bereich"]]]]"#), "{app}");
-    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false],["summe","linien",false]],[["monat","monat","bereich"]]],["chef","chef",[["geheim","tabelle",false]],[]]]"#));
+    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true,"Zusammen"],["summe","linien",false,null]],[["monat","monat","bereich"]]]]"#), "{app}");
+    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false,null],["summe","linien",false,null]],[["monat","monat","bereich"]]],["chef","chef",[["geheim","tabelle",false,null]],[]]]"#));
     // The sum of everything has only the rows that somebody may see.
     let total = |cookie: &str| ask("GET", "/api/gesamt?name=summe", cookie, "").1;
     assert!(total(&a).ends_with(r#""summen":[["menge","10.111"]]}"#) && total(&c).ends_with(r#""summen":[["menge","11.111"]]}"#), "{}", total(&a));
@@ -1965,7 +2013,7 @@ fn only_the_tables_of_a_view_decide_about_its_types() {
         let m = mask(&p, "plan", "v1", &actual(&p, "plan", store.database()).unwrap(), &Reach::All, store.database()).unwrap();
         assert_eq!((m.totals.1.actual, m.totals.1.plan), (Some(1250), Some(1250)));
         drop(store);
-        assert_eq!(f.ok(&["bericht", "@p", "b"]), "region  umsatz  koepfe\nNord     12,50       3\n");
+        assert_eq!(f.ok(&["bericht", "@p", "b"]), "region  umsatz  koepfe\nNord     12,50       3\nGesamt: umsatz 12,50, koepfe 3\n");
     }
 }
 
@@ -2150,7 +2198,7 @@ fn assistants_see_the_data_of_their_roles_but_neither_users_nor_drafts() {
     assert!(a.iter().all(|a| a.0.contains("noch keine Daten")) && !f.0.join("p/datenbank").exists());
     f.ok(&["ausfuehren", "@p"]);
     let a = ask_tools(&f, &["nord"], &[("bericht", "name", "summe"), ("bericht", "name", "geheim"), ("abfrage", "sql", "SELECT menge FROM a")]);
-    assert_eq!(a[0], ("monat   menge\n1      10.101".into(), true));
+    assert_eq!(a[0], ("monat   menge\n1      10.101\nGesamt: menge 10.101".into(), true));
     assert!(!a[1].1 && a[1].0.ends_with("Freigegeben sind: summe") && a[2].0 == "unknown tool", "{a:?}");
     assert!(!ask_tools(&f, &["lader"], &[("bericht", "name", "summe")])[0].1);
 
@@ -2549,11 +2597,13 @@ fn year_and_quarter_follow_from_the_month() {
 jahr  umsatz  umsatz plan  miete
 2026       5                   3
 2027      31            7      4
+Gesamt: umsatz 36, umsatz plan 7, miete 7
 ");
     assert_eq!(f.ok(&["bericht", "@p", "je_quartal"]), "\
 quartal  umsatz  umsatz plan
 20271        10            7
 20272        21
+Gesamt: umsatz 31, umsatz plan 7
 ");
     assert_eq!(f.ok(&["bericht", "@p", "vergleich"]), "\
 kalendermonat  2026  2027
@@ -2561,6 +2611,7 @@ kalendermonat  2026  2027
 4                      20
 6                       1
 12                5
+Gesamt: umsatz 36
 ");
 
     // A role can be limited by the year, in a planning too.
@@ -2928,7 +2979,7 @@ fn stocks_and_temperatures_are_not_summed() {
     let report = |more: &str| {
         f.write("p/berichte/b.yaml", format!("bericht: b\nsicht: s\n{more}\n"));
         f.ok(&["ausfuehren", "@p"]);
-        f.ok(&["bericht", "@p", "b"])
+        f.grid("b")
     };
     let all = "kennzahlen: [menge, bestand, spitze, mittel, kleinster, grad]";
     assert_eq!(report(&format!("zeilen: [monat, ort]\nzwischensummen: ja\n{all}")), "\
@@ -2993,7 +3044,7 @@ fn different_units_are_not_summed() {
     let report = |more: &str| {
         f.write("p/berichte/b.yaml", format!("bericht: b\nsicht: s\n{more}\n"));
         f.ok(&["ausfuehren", "@p"]);
-        f.ok(&["bericht", "@p", "b"])
+        f.grid("b")
     };
     // An unknown unit is different from every other one. A row without a value does not count.
     assert_eq!(report("zeilen: [monat]\nkennzahlen: [menge, spitze, zahl]\nberechnet: {doppelt: {formel: 2 * menge, nachkommastellen: 0}}"), "\
@@ -3002,6 +3053,7 @@ monat   menge  spitze  zahl  doppelt
 202702      *       *    27
 202703  1 kWh   1 kWh     1        2
 ");
+    assert!(f.ok(&["bericht", "@p", "b"]).ends_with("\nGesamt: menge *, spitze *, zahl 43\n"));
     assert_eq!(report("zeilen: [zaehler]\nspalten: monat\nkennzahlen: [menge]\nzwischensummen: ja"), "\
 zaehler  202701            202702  202703
 A        10 kWh            20 kWh   1 kWh
@@ -3053,7 +3105,7 @@ fn the_same_column_of_two_master_data() {
     f.write("p/merkmale/kontinent.yaml", "merkmal: kontinent\ntyp: text\n");
     f.write("p/sichten/s.yaml", "sicht: s\nvereint: [v]\n");
     let checked = f.ok(&["pruefen", "@p"]);
-    assert!(checked.contains("\nmerkmale/lieferant.yaml:3: Hinweis: 'land' kommt in der Sicht 's' aus den Stammdaten von 'kunde'"), "{checked}");
+    assert!(checked.contains("\nHinweis: In merkmale/lieferant.yaml, Zeile 3: 'land' kommt in der Sicht 's' aus den Stammdaten von 'kunde'"), "{checked}");
 
     f.write("p/merkmale/lieferland.yaml", "merkmal: lieferland\nattribut: {von: lieferant, feld: land}\n");
     f.write("p/merkmale/lieferkontinent.yaml", "merkmal: lieferkontinent\nattribut: {von: lieferland, feld: kontinent}\n");
@@ -3062,7 +3114,7 @@ fn the_same_column_of_two_master_data() {
     f.ok(&["ausfuehren", "@p"]);
     let report = |more: &str| {
         f.write("p/berichte/b.yaml", format!("bericht: b\nsicht: s\nkennzahlen: [wert]\n{more}\n"));
-        f.ok(&["bericht", "@p", "b"])
+        f.grid("b")
     };
     assert_eq!(report("zeilen: [land, lieferland]"), "\
 land            lieferland     wert
@@ -3199,7 +3251,7 @@ fn parts_of_a_time_and_a_financial_year() {
     }
     f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nzeilen: [tag, stunde, wochentag, monat, gj, gj_ende, gq, periode]\nkennzahlen: [wert]\n");
     f.ok(&["ausfuehren", "@p"]);
-    assert_eq!(f.ok(&["bericht", "@p", "b"]), "\
+    assert_eq!(f.grid("b"), "\
 tag         stunde  wochentag  monat   gj      gj_ende  gq      periode  wert
 1969-12-31  23      3          196912  1969    1970     19693   9           1
 2027-01-01  0       5          202701  2026    2027     20264   10          2
