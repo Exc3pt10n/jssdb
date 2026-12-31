@@ -1630,6 +1630,43 @@ fn runs_are_written_down_and_start_by_themselves() {
     assert!(app.contains("in Ordnung") && !app.contains("\"naechster\":null"), "{app}");
 }
 
+#[test]
+fn every_run_says_what_it_did_to_each_table() {
+    let f = sales();
+    f.write("p/daten/absatz.csv", SALES.replace("1,60", "1,6O"));
+    f.change("p/tabellen/absatz_roh.yaml", "felder:", "falsche_zeilen: aussortieren\nfelder:");
+    f.ok(&["ausfuehren", "@p"]);
+    let steps = || f.query("SELECT tabelle, gelesen, neu, geaendert, entfernt, aussortiert, zeilen, ergebnis FROM plattform_schritte ORDER BY beginn, tabelle DESC");
+    let first = ["absatz_roh|6|5|0|0|1|5|mit Hinweisen", "absatz|NULL|5|0|0|0|5|in Ordnung"];
+    assert_eq!(steps(), first);
+    // Tables without news are not worth a line.
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(steps(), first);
+    // A run that fails says where, and what was computed before is not counted, because it is not stored.
+    f.write("p/daten/absatz.csv", SALES);
+    f.change("p/tabellen/absatz.yaml", "aus:", "regeln:\n  positiv: menge > 0\naus:");
+    f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert_eq!(steps()[2..], ["absatz|NULL|0|0|0|0|5|Fehler"]);
+    let all = f.ok(&["laeufe", "@p"]);
+    assert!(all.contains("Befehl") && all.contains("absatz_roh aus daten/absatz.csv: 6 gelesen, 5 neu, 1 aussortiert"), "{all}");
+    assert!(all.contains("  absatz_roh aus daten/absatz.csv: 5 Zeilen, zuletzt geändert") && all.contains(", 1 aussortiert\n") && all.contains(", Fehler seit"), "{all}");
+    let one = f.ok(&["laeufe", "@p", "absatz_roh"]);
+    assert!(one.contains("Aussortiert, 1 von 1:\n  Lieferung 1, Zeile 7, Umsatz (€): '1,6O': ist kein Wert") && !one.contains("Fehler seit"), "{one}");
+    f.change("p/tabellen/absatz.yaml", "regeln:\n  positiv: menge > 0\n", "");
+    f.ok(&["ausfuehren", "@p"]);
+    assert!(!f.ok(&["laeufe", "@p"]).contains("Fehler seit"));
+
+    // One table anew, with what follows from it.
+    let before = steps().len();
+    assert!(f.ok(&["ausfuehren", "@p", "--tabelle", "absatz_roh"]).contains("absatz_roh: 11 Zeilen (vorher 11), neu eingelesen"));
+    assert_eq!(steps().len(), before + 2);
+    assert_eq!(f.query("SELECT COUNT(*) FROM absatz"), ["6"]);
+    let e = |args: &[&str]| f.app(args).unwrap_err();
+    assert!(e(&["ausfuehren", "@p", "--tabelle", "absatz_rho"]).contains("'absatz_rho' gibt es im Modell nicht"));
+    assert!(e(&["ausfuehren", "@p", "--tabelle", "absatz", "--neu"]).contains("Nimm eines von beiden"));
+    assert!(e(&["laeufe", "@p", "nichts"]).contains("'nichts' gibt es im Modell nicht"));
+}
+
 /// Two regions, two product groups, and roles that are limited in different ways.
 fn with_roles() -> Folder {
     let f = Folder::new("roles");

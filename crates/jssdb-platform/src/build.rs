@@ -7,6 +7,7 @@ use crate::database::{query, rows_for};
 use crate::follow::{self, Delta, Part, part};
 use crate::report::add;
 use crate::source::{self, Found};
+use crate::steps::{self, Progress, STEPS, Work, origin};
 use crate::connect::{Links, rows};
 use crate::model::{Journal, Kind, Origin, Planning, Project, Since, Table, Type, Update};
 use jssdb_persist::Store;
@@ -73,6 +74,7 @@ pub struct Change {
     pub note: String,
     /// What somebody should look at, although the run goes on.
     pub warnings: Vec<String>,
+    pub work: Work,
     what: What,
 }
 
@@ -89,15 +91,35 @@ impl Change {
     pub fn is_nothing(&self) -> bool {
         matches!(self.what, What::Nothing)
     }
+
+    /// Rows that are new, changed and gone. What takes the place of another row changes it.
+    pub fn counts(&self) -> [i64; 3] {
+        match &self.what {
+            What::Nothing => [0; 3],
+            What::All(t) => [t.rows() as i64, 0, self.before.unwrap_or(0) as i64],
+            What::Part(removed, added) => {
+                let (gone, added) = (removed.iter().map(Range::len).sum::<usize>() as i64, added.rows() as i64);
+                [added - gone.min(added), gone.min(added), gone - gone.min(added)]
+            }
+        }
+    }
+
+    /// Carry it out in `db` alone.
+    #[cfg(test)]
+    pub fn put(&self, db: &mut Database) -> Result<(), String> {
+        self.what.apply(&self.table, db)
+    }
 }
 
 /// What a run looks at.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Load {
+pub enum Load<'a> {
     /// All sources.
     All,
     /// All sources, and every table is computed from all deliveries, as if it were empty.
     Anew,
+    /// All sources, and this table is computed as if it were empty. Others follow it.
+    Table(&'a str),
     /// Only sources that can be asked for new rows. The model must be the one of the last run;
     /// whatever does not fit to it is loaded as usual.
     Quick,
@@ -136,7 +158,7 @@ type Bases = BTreeMap<String, Basis>;
 /// Load the tables of the platform itself. Reading them cannot fail from then on. They are small, and
 /// asking again costs nothing.
 pub fn load_own(db: &Database) -> Result<(), String> {
-    let own = [STATE, ERRORS, crate::runs::RUNS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS];
+    let own = [STATE, ERRORS, crate::runs::RUNS, STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS];
     own.iter().filter_map(|n| db.table(n)).try_for_each(|t| t.load().map_err(storage))
 }
 
@@ -255,22 +277,23 @@ fn own_table(name: &str, fields: Vec<Field>, rows: &[Vec<Value>], db: &Database,
         Some(0) => What::Part(Vec::new(), table),
         Some(n) => What::Part(vec![Range { start: 0, end: n }], table),
     };
-    Ok(Change { table: name.into(), before, after: rows.len(), note: note.into(), warnings: Vec::new(), what })
+    Ok(Change { table: name.into(), before, after: rows.len(), note: note.into(), warnings: Vec::new(), work: Work::default(), what })
 }
 
 /// The change that adds a row to a table of the platform itself.
 pub fn append_own(name: &str, fields: Vec<Field>, row: Vec<Value>, db: &Database) -> Result<Change, String> {
-    write_own(name, fields, row, false, db)
+    edit_own(name, fields, Vec::new(), &[row], db)
 }
 
-/// The same, perhaps in place of the last row.
-pub fn write_own(name: &str, fields: Vec<Field>, row: Vec<Value>, replace: bool, db: &Database) -> Result<Change, String> {
-    let table = Stored::from_rows(fields, &[row]).map_err(storage)?;
+/// The change that takes rows out of a table of the platform itself and adds others. If it has
+/// other columns or does not exist, it begins anew.
+pub fn edit_own(name: &str, fields: Vec<Field>, removed: Vec<Range<usize>>, rows: &[Vec<Value>], db: &Database) -> Result<Change, String> {
+    let table = Stored::from_rows(fields, rows).map_err(storage)?;
     let before = db.table(name).filter(|t| t.schema() == table.schema()).map(Stored::rows);
-    let last = before.filter(|n| replace && *n > 0).map(|n| n - 1..n);
-    let after = before.unwrap_or(0) + 1 - usize::from(last.is_some());
-    let what = if before.is_some() { What::Part(last.into_iter().collect(), table) } else { What::All(table) };
-    Ok(Change { table: name.into(), before, after, note: String::new(), warnings: Vec::new(), what })
+    let gone: usize = removed.iter().map(Range::len).sum();
+    let after = before.map_or(0, |n| n - gone) + table.rows();
+    let what = if before.is_some() { What::Part(removed, table) } else { What::All(table) };
+    Ok(Change { table: name.into(), before, after, note: String::new(), warnings: Vec::new(), work: Work::default(), what })
 }
 
 /// Whether the changed tables still have as many rows as when the changes were computed. Only
@@ -284,28 +307,40 @@ pub fn fits(changes: &[Change], db: &Database) -> bool {
 fn load_raw(
     p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, links: &mut Links,
 ) -> Result<Change, String> {
-    let mut warnings = Vec::new();
+    let mut notes = Notes::default();
     let mut c = match &t.origin {
-        Some(o) => load_from_database(p, name, t, o, old, bases, errors, &mut warnings, links)?,
-        None => load_delivery(p, name, t, old, bases, errors, &mut warnings)?,
+        Some(o) => load_from_database(p, name, t, o, old, bases, errors, &mut notes, links)?,
+        None => load_delivery(p, name, t, old, bases, errors, &mut notes)?,
     };
-    c.warnings.extend(warnings);
+    c.warnings.extend(notes.warnings);
+    c.work = Work { read: Some(notes.read as i64), aside: notes.aside as i64, ..Work::default() };
     Ok(c)
+}
+
+/// What is said about loading a table.
+#[derive(Default)]
+struct Notes {
+    warnings: Vec<String>,
+    /// Rows that came from the source, with those that were set aside.
+    read: usize,
+    aside: usize,
 }
 
 /// Remember lines that do not fit, or stop because of them. They replace those of the same delivery.
 fn set_aside(
-    (name, t): (&str, &Table), from: &str, number: i64, bad: Vec<csv::Bad>, good: usize, errors: &mut Errors, warnings: &mut Vec<String>,
+    (name, t): (&str, &Table), from: &str, number: i64, bad: Vec<csv::Bad>, good: usize, errors: &mut Errors, notes: &mut Notes,
 ) -> Result<(), String> {
     let key = (name.to_string(), number);
     errors.remove(&key);
+    notes.read += bad.len() + good;
     let Some(first) = bad.first() else { return Ok(()) };
     let more = if bad.len() > 1 { format!(" und {} weitere", bad.len() - 1) } else { String::new() };
     let what = format!("{from}: {first}{more}");
     if !t.sort_out {
         return Err(what);
     }
-    warnings.push(format!("{} von {} Zeilen aussortiert, siehe {ERRORS}. {what}", bad.len(), bad.len() + good));
+    notes.aside += bad.len();
+    notes.warnings.push(format!("{} von {} Zeilen aussortiert, siehe {ERRORS}. {what}", bad.len(), bad.len() + good));
     let text = |s: String| Value::Utf8(s);
     let row = |b: csv::Bad| {
         vec![text(name.into()), Value::Int64(number), Value::Int64(b.line as i64), text(b.column), text(b.value), text(b.reason)]
@@ -334,7 +369,7 @@ fn bounds<'a>(rows: impl Iterator<Item = &'a Vec<Value>>, at: usize, since: &Sin
 /// what is new as another delivery, as long as the model stays the same.
 #[allow(clippy::too_many_arguments)]
 fn load_from_database(
-    p: &Project, name: &str, t: &Table, o: &Origin, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, warnings: &mut Vec<String>,
+    p: &Project, name: &str, t: &Table, o: &Origin, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes,
     links: &mut Links,
 ) -> Result<Change, String> {
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
@@ -352,7 +387,7 @@ fn load_from_database(
     let before = old.map(Stored::rows);
     let mut done = |note: String, version: i64, delivery: i64, after: usize, what: What| {
         bases.insert(name.into(), Basis { definition: new_definition.clone(), version, delivery, reads: String::new(), rows: after as i64 });
-        Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), what })
+        Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), work: Work::default(), what })
     };
     let link = links.get(&o.source).map_err(|e| format!("tabellen/{name}.yaml: {e}"))?;
     let from = format!("Quelle '{}', {}", o.source, o.sql.0);
@@ -391,7 +426,7 @@ fn load_from_database(
         let first = last_value.saturating_sub(i64::from(s.overlap) * unit);
         let text = fields[own + at].show(&Value::Int64(first));
         let mut new = rows(link, &o.sql, &t.fields, Some((&field.heading, &text)), hash).map_err(wrong)?;
-        set_aside((name, t), &from, next, new.bad, new.rows.len(), errors, warnings)?;
+        set_aside((name, t), &from, next, new.bad, new.rows.len(), errors, notes)?;
         bounds(new.rows.iter(), at, s).map_err(wrong)?;
         // The source sends again what is not below `first`. Each stored row takes one of them away.
         let mut there: HashMap<String, usize> = HashMap::new();
@@ -425,11 +460,12 @@ fn load_from_database(
     let sum = sum(&mut new.hashes);
     let nothing = new.hashes.is_empty();
     if let (Some(old), true) = (same, since.is_none() || nothing) && known.last().map_or(nothing, |d| d.2 == sum) {
+        notes.read += new.rows.len() + new.bad.len();
         return done("die Quelle ist unverändert".into(), version, last, old.rows(), What::Nothing);
     }
     // What was set aside before is gone with the rows around it.
     errors.retain(|(table, _), _| table != name);
-    set_aside((name, t), &from, next, new.bad, new.rows.len(), errors, warnings)?;
+    set_aside((name, t), &from, next, new.bad, new.rows.len(), errors, notes)?;
     if let Some((s, at)) = since {
         let now = bounds(new.rows.iter(), at, s).map_err(wrong)?;
         // Rows may exist only here by now, if the source deletes old ones.
@@ -443,7 +479,7 @@ fn load_from_database(
         }
     }
     if new.rows.is_empty() && before.is_some_and(|n| n > 0) {
-        warnings.push(wrong(format!("die Quelle liefert keine Zeilen mehr, deshalb ist {name} jetzt leer")));
+        notes.warnings.push(wrong(format!("die Quelle liefert keine Zeilen mehr, deshalb ist {name} jetzt leer")));
     }
     let table = stored(new.rows, next, sum)?;
     let note = if before.is_some() { "neu aus der Quelle gelesen" } else { "aus der Quelle gelesen" };
@@ -475,7 +511,7 @@ fn deliver(root: &Path, t: &Table, file: Found) -> Result<Delivered, String> {
 
 /// A file that has everything takes the place of all that came before. Of several the last one counts.
 fn replace_delivery(
-    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, warnings: &mut Vec<String>,
+    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes,
 ) -> Result<Change, String> {
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let new_definition = definition(t, &fields);
@@ -487,7 +523,7 @@ fn replace_delivery(
     let before = old.map(Stored::rows);
     let mut done = |note: String, version: i64, delivery: i64, after: usize, what: What| {
         bases.insert(name.into(), Basis { definition: new_definition.clone(), version, delivery, reads: String::new(), rows: after as i64 });
-        Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), what })
+        Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), work: Work::default(), what })
     };
     let Some(file) = source::find(&p.root, &t.file)?.pop() else {
         return match old {
@@ -509,7 +545,7 @@ fn replace_delivery(
     }
     // What was set aside before is gone with the rows around it.
     errors.retain(|(table, _), _| table != name);
-    set_aside((name, t), from, number, bad, rows.len(), errors, warnings)?;
+    set_aside((name, t), from, number, bad, rows.len(), errors, notes)?;
     let own = [Value::Int64(number), Value::Utf8(d.sums[0].clone())];
     let rows: Vec<Vec<Value>> = rows.into_iter().map(|r| own.iter().cloned().chain(r).collect()).collect();
     let table = Stored::from_rows(fields, &rows).map_err(storage)?;
@@ -536,10 +572,10 @@ fn named_sum(content: &str, star: &str) -> String {
 }
 
 fn load_delivery(
-    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, warnings: &mut Vec<String>,
+    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes,
 ) -> Result<Change, String> {
     if t.whole {
-        return replace_delivery(p, name, t, old, bases, errors, warnings);
+        return replace_delivery(p, name, t, old, bases, errors, notes);
     }
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let many = t.file.contains('*');
@@ -555,6 +591,8 @@ fn load_delivery(
     let new_definition = definition(t, &fields);
     let basis = bases.get(name).cloned();
     let version = basis.as_ref().map_or(1, |b| b.version);
+    // Somebody wants it anew, although the model is the same.
+    let again = basis.as_ref().is_some_and(|b| b.definition.is_empty());
     let same_model = old.is_some_and(|t| t.schema().fields == fields && basis.is_some_and(|b| b.definition == new_definition && b.rows == t.rows() as i64));
 
     let mut read = |d: &Delivered, number: i64| -> Result<Vec<Vec<Value>>, String> {
@@ -564,7 +602,7 @@ fn load_delivery(
         if let (true, true, Some(first)) = (many, rows.is_empty(), bad.first()) {
             return Err(format!("{from}: keine Zeile ist brauchbar. {first}"));
         }
-        set_aside((name, t), from, number, bad, rows.len(), errors, warnings)?;
+        set_aside((name, t), from, number, bad, rows.len(), errors, notes)?;
         let own = [Value::Int64(number), Value::Utf8(d.sums[0].clone())];
         Ok(rows.into_iter().map(|r| own.iter().cloned().chain(r).collect()).collect())
     };
@@ -592,7 +630,7 @@ fn load_delivery(
     let mut done = |note: String, version: i64, after: usize, what: What| {
         let (definition, reads) = (new_definition.clone(), String::new());
         bases.insert(name.into(), Basis { definition, version, delivery: next - 1, reads, rows: after as i64 });
-        Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), what })
+        Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), work: Work::default(), what })
     };
     let note = match loaded.len() {
         0 | 1 => format!("Lieferung {first}"),
@@ -645,7 +683,8 @@ fn load_delivery(
     }
     rows.extend(new);
     let table = Stored::from_rows(fields, &rows).map_err(storage)?;
-    done("Beschreibung geändert".into(), version + 1, table.rows(), What::All(table))
+    let note = if again { "neu eingelesen" } else { "Beschreibung geändert" };
+    done(note.into(), version + 1, table.rows(), What::All(table))
 }
 
 /// The rows of a `Bestand`, one per key.
@@ -731,14 +770,7 @@ fn without_same(old: &Stored, places: Vec<Range<usize>>, new: Vec<Vec<Value>>) -
         }
         None => true,
     }).collect();
-    let mut out: Vec<Range<usize>> = Vec::new();
-    for r in places.into_iter().flatten().filter(|r| !stays.contains(r)) {
-        match out.last_mut() {
-            Some(last) if last.end == r => last.end += 1,
-            _ => out.push(r..r + 1),
-        }
-    }
-    Ok((out, changed))
+    Ok((steps::ranges(places.into_iter().flatten().filter(|r| !stays.contains(r))), changed))
 }
 
 /// Check the rules for new rows. An error if one is broken that stops the run.
@@ -794,7 +826,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
     let last = last.filter(fits);
     let before = db.table(name).map(Stored::rows);
     if let (Some(b), Some(old)) = (last, old) && b.delivery == now.delivery {
-        return Ok(Change { table: name.into(), before, after: old.rows(), note: "unverändert".into(), warnings: Vec::new(), what: What::Nothing });
+        return Ok(Change { table: name.into(), before, after: old.rows(), note: "unverändert".into(), warnings: Vec::new(), work: Work::default(), what: What::Nothing });
     }
 
     // Run the query for all deliveries that the table lacks.
@@ -837,7 +869,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
                 true => ("die Änderungen betreffen sie nicht".into(), What::Nothing),
                 false => (format!("{computed} Zeilen neu berechnet, {} davon anders", added.rows()), What::Part(places, added)),
             };
-            return Ok(Change { table: name.into(), before, after, note, warnings, what });
+            return Ok(Change { table: name.into(), before, after, note, warnings, work: Work::default(), what });
         }
     }
     match raw.and_then(|r| db.table(r).map(|t| (r, t))) {
@@ -880,7 +912,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         None => ("neu berechnet".into(), What::All(added)),
         Some(_) => (format!("{} Zeilen neu, {gone} geändert", added.rows() - gone), What::Part(removed, added)),
     };
-    Ok(Change { table: name.into(), before, after, note, warnings, what })
+    Ok(Change { table: name.into(), before, after, note, warnings, work: Work::default(), what })
 }
 
 /// Whether a table is as the last run left it, with the present model.
@@ -890,32 +922,43 @@ fn is_present(p: &Project, name: &str, t: &Table, db: &Database, bases: &Bases) 
 }
 
 /// Compute what a run would change. The project must have passed `check`.
-pub fn compute(p: &Project, db: &Database, load: Load) -> Result<Vec<Change>, String> {
+/// `progress` learns how far it is.
+pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> Result<Vec<Change>, String> {
     load_own(db)?;
     let (stored, mut db) = (read_bases(db), db.clone());
     let mut bases = stored.clone();
     let known_errors = read_errors(&db);
     let mut errors = known_errors.clone();
-    if load == Load::Anew {
-        // Another version than any before, and no known content.
-        bases.values_mut().for_each(|b| *b = Basis { definition: String::new(), version: b.version + 1, ..b.clone() });
+    // Another version than any before, and no known content.
+    let anew = |b: &mut Basis| *b = Basis { definition: String::new(), version: b.version + 1, ..b.clone() };
+    match load {
+        Load::Anew => bases.values_mut().for_each(anew),
+        Load::Table(name) if !p.tables.contains_key(name) => return Err(format!("die Tabelle '{name}' gibt es im Modell nicht")),
+        Load::Table(name) => bases.get_mut(name).into_iter().for_each(anew),
+        Load::All | Load::Quick => {}
     }
     let mut changes = Vec::new();
     let mut links = Links::of(&p.root);
-    for (name, t) in p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw) {
-        let waits = load == Load::Quick && t.origin.as_ref().is_none_or(|o| o.since.is_none());
-        if waits && is_present(p, name, t, &db, &bases) {
-            continue;
-        }
-        let c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links)?;
+    let mut raw: Vec<_> = p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw).collect();
+    if load == Load::Quick {
+        raw.retain(|(name, t)| t.origin.as_ref().is_some_and(|o| o.since.is_some()) || !is_present(p, name, t, &db, &bases));
+    }
+    let order = p.order().map_err(|n| format!("diese Tabellen lesen sich im Kreis: {}", n.join(", ")))?;
+    progress.begin(raw.len() + order.len());
+    for (name, t) in raw {
+        progress.start(name, origin(t));
+        let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links)?;
+        progress.done(&mut c);
         c.what.apply(name, &mut db)?;
         changes.push(c);
     }
     let mut run = Before { bases: &stored, deltas: BTreeMap::new() };
     // Sources need not wait for what is computed from them.
     drop(links);
-    for (name, reads) in p.order().map_err(|n| format!("diese Tabellen lesen sich im Kreis: {}", n.join(", ")))? {
-        let c = derive(p, name, &p.tables[name], &reads, &db, &mut bases, &run)?;
+    for (name, reads) in order {
+        progress.start(name, String::new());
+        let mut c = derive(p, name, &p.tables[name], &reads, &db, &mut bases, &run)?;
+        progress.done(&mut c);
         if let (What::Part(removed, added), Some(old)) = (&c.what, db.table(name)) {
             run.deltas.insert(name.into(), Delta { removed: old.select(removed).map_err(storage)?, added: added.clone() });
         }
@@ -933,7 +976,7 @@ pub fn compute(p: &Project, db: &Database, load: Load) -> Result<Vec<Change>, St
         match db.table(&journal) {
             None => {
                 let what = What::All(Stored::from_rows(schema, &[]).map_err(storage)?);
-                changes.push(Change { table: journal, before: None, after: 0, note: "für Eingaben".into(), warnings: Vec::new(), what });
+                changes.push(Change { table: journal, before: None, after: 0, note: "für Eingaben".into(), warnings: Vec::new(), work: Work::default(), what });
             }
             Some(t) if t.schema().fields != schema && t.rows() > 0 => {
                 return Err(format!(
@@ -942,7 +985,7 @@ pub fn compute(p: &Project, db: &Database, load: Load) -> Result<Vec<Change>, St
             }
             Some(t) if t.schema().fields != schema => {
                 let what = What::All(Stored::from_rows(schema, &[]).map_err(storage)?);
-                changes.push(Change { table: journal, before: Some(0), after: 0, note: "Spalten geändert".into(), warnings: Vec::new(), what });
+                changes.push(Change { table: journal, before: Some(0), after: 0, note: "Spalten geändert".into(), warnings: Vec::new(), work: Work::default(), what });
             }
             Some(_) => {}
         }

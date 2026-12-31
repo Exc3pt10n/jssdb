@@ -13,6 +13,7 @@ use crate::runs::{QUICK, RUNS, Past, Run, last_quick, last_whole, next_due, now,
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
 use crate::ship;
+use crate::steps::Progress;
 use crate::protocol::{self, KINDS, Line};
 use crate::tls::Tls;
 use crate::workbook;
@@ -345,7 +346,7 @@ impl Web {
     fn run(&self, reason: &str, user: &str) -> Result<Vec<String>, String> {
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let root = self.app().project.root.clone();
-        self.run_model(&Run { begin: now(), reason, user }, || {
+        self.run_model(&Run { begin: now(), reason, user, progress: &Progress::default() }, || {
             let files = protocol::model_files(&root);
             Ok((crate::command::read(&root)?, files))
         })
@@ -354,14 +355,14 @@ impl Web {
     /// Load only new rows from databases, with the model that is in force.
     fn look_for_rows(&self) -> Result<(), String> {
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        let run = Run { begin: now(), reason: QUICK, user: &self.user };
+        let run = Run { begin: now(), reason: QUICK, user: &self.user, progress: &Progress::default() };
         let done = (|| {
             loop {
                 let (project, db) = {
                     let app = self.app();
                     (app.project.clone(), app.store.database().clone())
                 };
-                let changes = compute(&project, &db, Load::Quick)?;
+                let changes = compute(&project, &db, Load::Quick, run.progress)?;
                 drop(db);
                 let nothing = changes.iter().all(Change::is_nothing);
                 let mut app = self.app();
@@ -382,7 +383,7 @@ impl Web {
             let (project, files) = model()?;
             loop {
                 let db = self.app().store.database().clone();
-                let changes = compute(&project, &db, Load::All)?;
+                let changes = compute(&project, &db, Load::All, run.progress)?;
                 drop(db);
                 let mut warnings: Vec<String> = changes.iter().flat_map(|c| c.warnings.clone()).collect();
                 let mut app = self.app();
@@ -433,7 +434,7 @@ impl Web {
             return Err(format!("auf dem Server fehlen noch Lieferungen, denn sie werden nicht mitgeschickt: {}. Lege sie dort in den Ordner {}",
                 missing.join(", "), root.display()));
         }
-        let changes = compute(&project, &db, Load::All)?;
+        let changes = compute(&project, &db, Load::All, &Progress::default())?;
         let mut text = format!("Dateien:\n{}Daten:\n", ship::differences(&old, &new)).into_bytes();
         crate::command::show(&changes, &mut text)?;
         drop(changes);
@@ -449,7 +450,7 @@ impl Web {
         let backup = back_up(&root, &db, into)?;
         drop(db);
         let version: String = r.value("version").unwrap_or("").chars().filter(char::is_ascii_alphanumeric).take(40).collect();
-        let run = Run { begin: now(), reason: &format!("Auslieferung {version}"), user };
+        let run = Run { begin: now(), reason: &format!("Auslieferung {version}"), user, progress: &Progress::default() };
         let done = ship::replace(&root, &new).and_then(|()| self.run_model(&run, || Ok((project, new.clone()))));
         if let Err(e) = done {
             ship::undo(&root).map_err(|u| format!("{e}\nDas alte Modell ließ sich nicht zurückholen: {u}\nDie Sicherung davor: {}", backup.display()))?;

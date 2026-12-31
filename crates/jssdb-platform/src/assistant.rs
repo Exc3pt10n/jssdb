@@ -142,7 +142,8 @@ impl Assistant {
         if self.everything() {
             tools.push(tool("tabellen", "Tabellen zeigen", "Alle Tabellen der Datenbank mit Spalten, Typen und Zahl der Zeilen.", None));
             tools.push(tool("abfrage", "SQL-Abfrage", "Ein SELECT auf die Tabellen der Datenbank. Fass zusammen oder setze LIMIT, denn \
-                lange Ergebnisse werden abgeschnitten. plattform_laeufe enthält das Protokoll der Läufe, plattform_fehler aussortierte \
+                lange Ergebnisse werden abgeschnitten. plattform_laeufe enthält das Protokoll der Läufe, plattform_schritte \
+                was sie je Tabelle geladen haben (lauf ist der beginn des Laufs), plattform_fehler aussortierte \
                 Zeilen, NAME_journal die Eingaben einer Planung. Namen von Nutzern und Entwürfe fehlen.",
                 Some(("sql", "Ein SELECT. COALESCE und NULLIF gibt es nicht, nimm CASE WHEN", true))));
         }
