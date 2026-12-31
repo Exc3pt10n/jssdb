@@ -108,7 +108,7 @@ fn run_shared(plan: &ValidatedPlan, parts: &[Node], db: &Database, cancel: &Canc
 
 fn message(e: &Error) -> String {
     match e {
-        Error::ResourceLimit(m) => format!("dafür reicht der Speicher nicht, den eine Abfrage belegen darf ({m}). Einem Bericht hilft ein Filter, beim Laden eine Datei in mehreren Teilen"),
+        Error::ResourceLimit(m) => format!("dafür reicht der Speicher nicht, den eine Abfrage belegen darf ({m}). Einem Bericht hilft ein Filter, einer Umrechnung weniger Zeilen je Lieferung"),
         e => e.to_string(),
     }
 }

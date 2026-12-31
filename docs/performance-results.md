@@ -372,9 +372,17 @@ as a `bestand`. One run each. The sums are those that DuckDB finds in the file.
 | `ausfuehren` after a change of the model, 70M rows | 118 | 488 MB |
 | `bericht`, sums by article group or region | 3 | 335 MB |
 | `ausfuehren`, another file with 12M rows of three columns | 15 | 574 MB |
+| the same file into a `bestand` with 12M keys | 26 | 633 MB |
+| a second file with other values for all of them and 100,000 more | 42 | 805 MB |
+| the 12M rows from PostgreSQL 16 on the same machine, into a `bestand` | 34 | 635 MB |
+| the same once more, nothing has changed | 21 | 417 MB |
+| `vorschlag` for the file with 60M rows, with copying it into the project | 27 | 128 MB |
 
 Before, the file with 12M rows could not be loaded, neither with this limit nor with 16 GB, as the query that computes the table needed more than
 2 GiB. Where there is room, JSSDB takes it: with 16 GB the last run takes 18 s and 3.9 GB. 2M rows take as long as before (6.4 to 6.9 s for both).
+
+A `bestand` was a single map of all keys, now several threads fill one for each part. With 16 GB, 12M keys from PostgreSQL take 40 s and 4.3 GB instead of 65 s and
+6.6 GB, and a file with 1M keys 2.2 to 2.3 s instead of 3.5 to 4.5 s. 100,000 keys take 0.23 s both ways (medians of 24 runs).
 
 ## Compressed table files
 

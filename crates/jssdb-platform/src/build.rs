@@ -10,7 +10,7 @@ use crate::follow::{self, Delta, Part, part};
 use crate::report::add;
 use crate::source::{self, Found};
 use crate::steps::{self, Progress, STEPS, Work, origin};
-use crate::connect::{Links, rows};
+use crate::connect::{HASHES, Links, Sent, rows};
 use crate::model::{Journal, Kind, Origin, Planning, Project, Since, Table, Topic, Type, Update};
 use jssdb_persist::Store;
 use jssdb_storage::{Column, Database, Room, Table as Stored};
@@ -22,6 +22,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+mod buckets;
 mod gather;
 pub mod stream;
 
@@ -371,7 +372,7 @@ fn load_raw(
     let mut notes = Notes::default();
     let mut c = match &t.origin {
         Some(o) if let Some(topic) = &o.topic => load_stream(p, (name, t), o, topic, old, &mut notes, Known { bases, errors, links, positions })?,
-        Some(o) => load_from_database(p, name, t, o, old, bases, errors, &mut notes, links)?,
+        Some(o) => load_from_database(p, name, t, o, old, bases, errors, &mut notes, links, room)?,
         None => load_delivery(p, name, t, old, bases, errors, &mut notes, room)?,
     };
     c.warnings.extend(notes.warnings);
@@ -414,17 +415,28 @@ fn set_aside(
 /// The beginning of the checksums of what came from a database. Only such rows are ever replaced.
 const FROM_DATABASE: &str = "quelle:";
 
-/// The smallest and the largest value of a column of numbers or times. An error if one is empty,
-/// because such a row would never be seen as new.
-fn bounds<'a>(rows: impl Iterator<Item = &'a Vec<Value>>, at: usize, since: &Since) -> Result<Option<(i64, i64)>, String> {
-    let mut out: Option<(i64, i64)> = None;
-    for r in rows {
-        let Value::Int64(v) = r[at] else {
-            return Err(format!("'{}' steht in 'neu_ab', ist aber in manchen Zeilen leer. Lass sie in der Abfrage weg oder nimm eine andere Spalte", since.field));
-        };
-        out = Some(out.map_or((v, v), |(a, b)| (a.min(v), b.max(v))));
+/// The smallest and the largest value of a column of numbers or times.
+#[derive(Default)]
+struct Bounds {
+    range: Option<(i64, i64)>,
+    empty: bool,
+}
+
+impl Bounds {
+    fn add(&mut self, v: &Value) {
+        match v {
+            Value::Int64(v) => self.range = Some(self.range.map_or((*v, *v), |(a, b)| (a.min(*v), b.max(*v)))),
+            _ => self.empty = true,
+        }
     }
-    Ok(out)
+
+    /// An error if a value was empty, because such a row would never be seen as new.
+    fn get(&self, since: &Since) -> Result<Option<(i64, i64)>, String> {
+        if self.empty {
+            return Err(format!("'{}' steht in 'neu_ab', ist aber in manchen Zeilen leer. Lass sie in der Abfrage weg oder nimm eine andere Spalte", since.field));
+        }
+        Ok(self.range)
+    }
 }
 
 /// Make the `Rohdaten` a copy of what the query yields now, as one delivery. With `neu_ab`, add
@@ -432,7 +444,7 @@ fn bounds<'a>(rows: impl Iterator<Item = &'a Vec<Value>>, at: usize, since: &Sin
 #[allow(clippy::too_many_arguments)]
 fn load_from_database(
     p: &Project, name: &str, t: &Table, o: &Origin, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes,
-    links: &mut Links,
+    links: &mut Links, room: Room,
 ) -> Result<Change, String> {
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let own = fields.len() - t.fields.len();
@@ -454,15 +466,13 @@ fn load_from_database(
     let link = links.get(&o.source).map_err(|e| format!("tabellen/{name}.yaml: {e}"))?;
     let from = format!("Quelle '{}', {}", o.source, o.sql.0);
     let wrong = |e: String| format!("Quelle '{}': {e}", o.source);
-    let sum = |hashes: &mut Vec<u128>| {
+    let sum = |sent: &mut Sent| {
         // Without ORDER BY a database yields the same rows in any order.
-        hashes.sort_unstable();
-        format!("{FROM_DATABASE}{}", checksum(&hashes.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<_>>()))
-    };
-    let stored = |rows: Vec<Vec<Value>>, delivery: i64, sum: String| {
-        let own = [Value::Int64(delivery), Value::Utf8(sum)];
-        let rows: Vec<Vec<Value>> = rows.into_iter().map(|r| own.iter().cloned().chain(r).collect()).collect();
-        Stored::from_rows(fields.clone(), &rows).map_err(storage)
+        sent.hashes.sort_unstable();
+        match sent.rows {
+            0..=HASHES => format!("{FROM_DATABASE}{}", checksum(&sent.hashes.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<_>>())),
+            n => format!("{FROM_DATABASE}{n}:{:032x}", sent.sum),
+        }
     };
     // `check` has made sure that the field exists.
     let since = o.since.as_ref().and_then(|s| Some((s, t.fields.iter().position(|f| f.name == s.field)?)));
@@ -487,49 +497,57 @@ fn load_from_database(
         };
         let first = last_value.saturating_sub(i64::from(s.overlap) * unit);
         let text = fields[own + at].show(&Value::Int64(first));
-        let mut new = rows(link, &o.sql, &t.fields, Some((&field.heading, &text)), hash).map_err(wrong)?;
-        set_aside((name, t), &from, next, new.bad, new.rows.len(), errors, notes)?;
-        bounds(new.rows.iter(), at, s).map_err(wrong)?;
         // The source sends again what is not below `first`. Each stored row takes one of them away.
         let mut there: HashMap<String, usize> = HashMap::new();
-        old.load().map_err(storage)?;
-        let column = &old.columns()[own + at];
         for rows in pieces(old.rows()) {
-            let Some(values) = column.data().integers(rows.clone()) else { continue };
-            for (r, _) in rows.zip(values.iter()).filter(|(r, v)| **v >= first && column.get(*r) != Value::Null) {
-                let row: Vec<Value> = old.columns()[own..].iter().map(|c| c.get(r)).collect();
-                *there.entry(format!("{row:?}")).or_default() += 1;
+            let column = &old.read_rows(&[own + at], std::slice::from_ref(&rows)).map_err(storage)?[0];
+            let again = steps::ranges(rows.clone().filter(|r| matches!(column.get(r - rows.start), Value::Int64(v) if v >= first)));
+            if !again.is_empty() {
+                for row in rows_at(old, &again)? {
+                    *there.entry(format!("{:?}", &row[own..])).or_default() += 1;
+                }
             }
         }
-        new.rows.retain(|r| match there.get_mut(&format!("{r:?}")) {
-            Some(n) if *n > 0 => {
-                *n -= 1;
-                false
+        let (mut added, mut bounds, mut fit) = (Gather::new(fields.clone(), room), Bounds::default(), 0);
+        let mut sent = rows(link, &o.sql, &t.fields, Some((&field.heading, &text)), hash, &mut |r| {
+            fit += 1;
+            bounds.add(&r[at]);
+            match there.get_mut(&format!("{r:?}")) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => added.push(r)?,
             }
-            _ => true,
-        });
-        if new.rows.is_empty() {
+            Ok(())
+        }).map_err(wrong)?;
+        set_aside((name, t), &from, next, std::mem::take(&mut sent.bad), fit, errors, notes)?;
+        bounds.get(s).map_err(wrong)?;
+        if added.rows() == 0 {
             return done("nichts Neues in der Quelle".into(), version, last, old.rows(), What::Nothing);
         }
         let going_back = if s.overlap > 0 { format!(", {} {whole} zurück", s.overlap) } else { String::new() };
         let note = format!("Lieferung {next} aus der Quelle, neu ab {text}{going_back}");
-        let sum = sum(&mut new.hashes);
-        let added = stored(new.rows, next, sum)?;
+        added.delivered(next, &sum(&mut sent))?;
+        let added = added.finish()?;
         return done(note, version, next, old.rows() + added.rows(), What::Part(Vec::new(), added));
     }
 
-    let mut new = rows(link, &o.sql, &t.fields, None, hash).map_err(wrong)?;
-    let sum = sum(&mut new.hashes);
-    let nothing = new.hashes.is_empty();
+    let (mut new, mut bounds) = (Gather::new(fields.clone(), room), Bounds::default());
+    let mut sent = rows(link, &o.sql, &t.fields, None, hash, &mut |r| {
+        if let Some((_, at)) = since {
+            bounds.add(&r[at]);
+        }
+        new.push(r)
+    }).map_err(wrong)?;
+    let sum = sum(&mut sent);
+    let nothing = sent.rows == 0;
     if let (Some(old), true) = (same, since.is_none() || nothing) && known.last().map_or(nothing, |d| d.2 == sum) {
-        notes.read += new.rows.len() + new.bad.len();
+        notes.read += sent.rows;
         return done("die Quelle ist unverändert".into(), version, last, old.rows(), What::Nothing);
     }
     // What was set aside before is gone with the rows around it.
     errors.retain(|(table, _), _| table != name);
-    set_aside((name, t), &from, next, new.bad, new.rows.len(), errors, notes)?;
+    set_aside((name, t), &from, next, sent.bad, new.rows(), errors, notes)?;
     if let Some((s, at)) = since {
-        let now = bounds(new.rows.iter(), at, s).map_err(wrong)?;
+        let now = bounds.get(s).map_err(wrong)?;
         // Rows may exist only here by now, if the source deletes old ones.
         let place = old.and_then(|o| o.schema().index_of(&s.field).map(|i| (o, i)));
         if let Some((oldest, _)) = place.map(|(o, i)| old_bounds(o, i)).transpose()?.flatten() && now.is_none_or(|(first, _)| first > oldest) {
@@ -540,10 +558,11 @@ fn load_from_database(
                  Lass die Tabelle und die Abfrage, wie sie waren, oder gib der Tabelle einen neuen Namen", show(oldest))));
         }
     }
-    if new.rows.is_empty() && before.is_some_and(|n| n > 0) {
+    if new.rows() == 0 && before.is_some_and(|n| n > 0) {
         notes.warnings.push(wrong(format!("die Quelle liefert keine Zeilen mehr, deshalb ist {name} jetzt leer")));
     }
-    let table = stored(new.rows, next, sum)?;
+    new.delivered(next, &sum)?;
+    let table = new.finish()?;
     let note = if before.is_some() { "neu aus der Quelle gelesen" } else { "aus der Quelle gelesen" };
     done(note.into(), version + 1, next, table.rows(), What::All(table))
 }
@@ -824,13 +843,21 @@ struct State<'a> {
     places: HashMap<Vec<Part>, At>,
     /// Each delivery is a file of its own, such as one per year.
     series: bool,
-    /// What looks as if numbers began again: how many rows of a delivery replaced others.
-    restarted: Option<usize>,
+    seen: Vec<Seen>,
+}
+
+/// What tells whether numbers began again in a delivery.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    rows: usize,
+    /// Rows whose key was there before, and those of them that say something else about nearly everything.
+    met: usize,
+    others: usize,
 }
 
 impl<'a> State<'a> {
     fn new(t: &'a Table, schema: &[Field], series: bool) -> State<'a> {
-        State { t, schema: schema.to_vec(), rows: Vec::new(), places: HashMap::new(), series, restarted: None }
+        State { t, schema: schema.to_vec(), rows: Vec::new(), places: HashMap::new(), series, seen: Vec::new() }
     }
 
     /// Begin with rows that are stored already.
@@ -924,10 +951,7 @@ impl<'a> State<'a> {
                 }
             }
         }
-        // Corrections change some rows, or little of each. Without files to tell apart it takes more to be sure.
-        if others * 2 > met && (self.series || others >= 3 && met * 2 >= new.rows()) {
-            self.restarted = Some(self.restarted.unwrap_or(0) + others);
-        }
+        self.seen.push(Seen { rows: new.rows(), met, others });
         Ok(())
     }
 
@@ -938,14 +962,21 @@ impl<'a> State<'a> {
         self.rows
     }
 
-    fn warning(&self) -> Option<String> {
-        let others = self.restarted?;
-        let key: Vec<&str> = self.t.key.iter().map(|k| k.0.as_str()).collect();
+}
+
+/// What to say if numbers seem to begin again. `seen` has an entry for each delivery.
+fn restarted(t: &Table, series: bool, seen: &[Seen]) -> Option<String> {
+        // Corrections change some rows, or little of each. Without files to tell apart it takes more to be sure.
+        let is_new = |s: &&Seen| s.others * 2 > s.met && (series || s.others >= 3 && s.met * 2 >= s.rows);
+        let others = seen.iter().filter(is_new).map(|s| s.others).sum::<usize>();
+        if others == 0 {
+            return None;
+        }
+        let key: Vec<&str> = t.key.iter().map(|k| k.0.as_str()).collect();
         Some(format!(
             "{others} {} ältere mit demselben Schlüssel ({}) ersetzt, obwohl fast alles andere darin anders ist. Beginnen die Nummern dort neu? Dann fehlen \
              jetzt die älteren Zeilen, und in den 'schluessel' gehört noch etwas, zum Beispiel ein Feld mit 'aus_dateiname: ja'",
             if others == 1 { "Zeile einer späteren Lieferung hat eine" } else { "Zeilen späterer Lieferungen haben" }, key.join(", ")))
-    }
 }
 
 /// Places in a table, and the values of rows.
@@ -1118,21 +1149,14 @@ fn derive(
     }
 
     let base = old.filter(|_| last.is_some());
-    let (mut removed, mut added) = (Vec::new(), empty);
-    let mut restarted = None;
+    let (mut removed, mut added, mut whole) = (Vec::new(), empty, None);
+    let mut again = None;
     if t.kind == Kind::State {
         let series = raw.is_some_and(|r| p.tables[r].file.contains('*'));
-        let mut state = State::new(t, &schema, series);
-        if let Some(old) = base {
-            let (places, rows) = affected(old, t.key.len(), &new)?;
-            removed = places;
-            state = state.with(rows);
-        }
-        for (i, rows) in new.iter().enumerate() {
-            state.add(rows, i).map_err(wrong)?;
-        }
-        restarted = state.warning();
-        added = Stored::from_rows(schema, &state.rows()).map_err(storage)?;
+        let used: usize = new.iter().map(|t| held(t, room)).sum();
+        let done = buckets::apply(t, &schema, series, base, new, Room { bytes: room.bytes.saturating_sub(used), ..room }).map_err(wrong)?;
+        again = restarted(t, series, &done.seen);
+        (removed, added, whole) = (done.removed, done.added, done.whole);
     } else {
         for rows in new {
             if added.rows() == 0 {
@@ -1143,7 +1167,7 @@ fn derive(
         }
     }
     let mut warnings = broken(name, t, &added, &input)?;
-    warnings.extend(restarted);
+    warnings.extend(again);
     let gone: usize = removed.iter().map(Range::len).sum();
     let after = base.map_or(0, |t| t.rows() - gone) + added.rows();
     now.rows = after as i64;
@@ -1153,7 +1177,7 @@ fn derive(
         Some(_) => {
             let less = gone.saturating_sub(added.rows());
             let less = if less > 0 { format!(", {less} gelöscht") } else { String::new() };
-            (format!("{} Zeilen neu, {} geändert{less}", added.rows().saturating_sub(gone), gone.min(added.rows())), What::Part(removed, added))
+            (format!("{} Zeilen neu, {} geändert{less}", added.rows().saturating_sub(gone), gone.min(added.rows())), whole.map_or(What::Part(removed, added), What::All))
         }
     };
     Ok(Change { table: name.into(), before, after, note, warnings, work: Work::default(), what })
@@ -1248,7 +1272,9 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
         let taken = c.what.held(room);
         budget.take(taken, &mut db);
         progress.done(&mut c);
-        if let (What::Part(removed, added), Some(old)) = (&c.what, db.table(name)) {
+        // Following many changes takes a lot of memory and is no faster than computing everything.
+        let few = |n: usize| n <= (db.room() / 1000).max(1 << 16);
+        if let (What::Part(removed, added), Some(old)) = (&c.what, db.table(name)) && few(removed.iter().map(Range::len).sum::<usize>() + added.rows()) {
             run.deltas.insert(name.into(), Delta { removed: at(old, removed).map_err(storage)?, added: added.clone() });
         }
         c.what.apply(name, &mut db)?;

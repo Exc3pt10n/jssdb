@@ -1149,10 +1149,10 @@ npm test                             # or: npm test -- planning -g "two people"
 - A table that reads only tables, not `rohdaten`, is computed in full whenever one of them changes.
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
 - A `sicht` with a query is computed for every report and every day of a `verlauf`. With 400,000 relations of 20,000 made-up persons a report for one day took 0.5 seconds on a 4-core cloud machine, and 12 days of a course 1.7 seconds.
-- Tables may be larger than the memory: CSV and Parquet files are read in pieces, and what a run computes goes to temporary files where it does not fit, see [the measurements](performance-results.md#through-the-platform). These still have to fit into memory:
-  - the rows that a new delivery adds to or changes in a `bestand`, together with all its keys. 12 million new rows took 6.5 GB.
-  - what a run reads from an Excel file, a database or a stream. With `neu_ab` that is only the new rows.
+- Tables may be larger than the memory: CSV and Parquet files and the results of databases are read in pieces, and what a run computes goes to temporary files where it does not fit. A large delivery for a `bestand` is spread over parts by its keys, and one part after the other is applied. See [the measurements](performance-results.md#through-the-platform). These still have to fit into memory:
+  - what a run reads from an Excel file or a stream.
+  - with `neu_ab` and `ueberlappung`, the stored rows that the source sends again.
   - the rows of a report, and the rows that a run sets aside.
-  - a file while `vorschlag` looks at it.
+- `vorschlag` reads files up to 32 MB as a whole. Of a larger CSV or Parquet file it looks at eight places from the beginning to the end and says so, because a type or a key that fits there may not fit everywhere.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.
 - Columns of large tables are read from the database when a request needs them. Between requests they take at most half of the memory, or of the limit that a container sets, see [loading on demand](storage-design.md#loading-on-demand).
