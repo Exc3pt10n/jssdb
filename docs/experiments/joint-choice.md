@@ -6,6 +6,9 @@ instead of one after the other, with all conversion costs counted?
 **The rules below were fixed on 30 December 2026, before any measurement that counts, and do not change
 afterwards.** Results go into this repository whatever they show.
 
+**Result of 31 December 2026: stop.** On this workload, choosing together takes 0.0% less time than choosing separately; 15% were
+needed. The idea counts as refuted for this workload and these choices, and stage 2 is not built.
+
 ## What is already known
 
 | System | Layout and code together | While queries run | Costs and budget |
@@ -116,7 +119,53 @@ One table, one machine, data in memory. No joins, no writes, no concurrent users
 
 ## Status of stage 1
 
-**There is no result yet that counts.** The main measurement ran once, in attempt 6, and drifted too much. `crates/jssdb-experiment` holds the
+**Finished with attempt 11.** Both controls passed, and the start layout drifted by +0.1%.
+
+| 100 passes over the 36 queries | Layout | Kernels | Seconds with conversion |
+|---|---|---|---|
+| Start | as loaded, dictionaries by rule, 64 bits | 36 vectorized | 562.7 |
+| Separate | by `UserID`, all text in dictionaries, narrow integers | 7 vectorized, 4 JIT, 15 packed, 10 ordered | 93.7 |
+| Joint | the same | the same | 93.7 |
+
+- **Joint saves 0.0%**, also without the query that gains most, and also at 10 and 1,000 passes. Separate choice found the best pair by itself,
+  layout first and then in turn.
+- **Choosing at all pays off a lot**: a sixth of the time of the start. It just does not take a search over pairs.
+- **How firm this is**: with the same choice of kernels for every layout, the second-best layout is the same one without narrow integers (98.6 s), and
+  the next needs 106.9 s. If every time is changed at random by about 5%, joint saves at least 15% in 1% of 2,000 draws; by about 10%, in 2%.
+  In 5% of the draws it saves about 14% or more, because separate choice can get stuck in a worse layout. So joint choice is
+  a safeguard here, not a gain.
+- **What was measured** is commit 9a0a863 of the engine with the measuring of this directory and version 2 of mimalloc. Since then the vectorized
+  backend has got packed grouping keys and narrow integers of its own, so today's times differ. That was not measured again.
+
+### Where the savings come from
+
+100 passes, always with the best kernel per query, in seconds with conversion. Each row adds to the one before, so the order matters.
+
+| Step | Seconds | Saves |
+|---|--:|--:|
+| Start: vectorized, dictionaries by rule | 562.7 | |
+| JIT where it is faster | 561.0 | 1.7 |
+| Packed grouping keys | 277.9 | 283.1 |
+| Dictionaries for all text columns | 112.8 | 165.1 |
+| Integers in 8 to 32 bits | 107.8 | 5.0 |
+| Sorted by `UserID`, with ordered grouping | 93.7 | 14.1 |
+
+- **Packed keys** save most in Q33 (122 s), Q32 (21 s) and Q31 (18 s), which group by two wide identifiers or a small one and an address.
+- **Dictionaries for all text** do nothing alone: the vectorized backend takes 572.6 s with them. With packed keys they save most in Q34, Q35 and Q17 to Q19.
+  They take 2.7 s to build and shrink the table from 3.8 to 2.7 GB.
+
+**What the engine does by now.** Later changes packed its grouping keys and narrowed its integers. A small check on artificial data (300,000 rows, 4 threads,
+cloud) compared its vectorized backend with the prototype again. Most groupings now take 1 to 2 times as long as the prototype, but
+Q31 to Q33 still 3 to 5 times. The engine packs keys only if all combinations fit into 2^62, and the prototype uses up to 128 bits. On the machine
+of the experiment this was not measured, so what is left there is an estimate:
+
+1. **Packing keys of up to 128 bits**: up to about 160 of the 283 s, the share of Q31 to Q33.
+2. **Dictionaries for text with many different values**: up to about 165 s. Today's rule wants 16 rows per value and at most 65,536 values.
+   New texts renumber all rows of such a column, so this needs a limit for tables that change often.
+
+The files with all times stay on the machine of the experiment until they are added to `benchmarks/results`.
+
+`crates/jssdb-experiment` holds the
 layouts, both kernels, the workloads, the measuring and the rules as code.
 
 ```
@@ -185,6 +234,7 @@ Same machine, same engine. Version 2 of mimalloc from here on, because version 3
 | 8 | Runs spread over ten passes, see below | passed, drift -0.1%, joint saves 16.8% | passed, drift -0.1%, joint saves 0.0% | stopped after 94 s, too little memory |
 | 9 | mimalloc gives memory back as usual | does not count, drift +3.0% | not run | not run |
 | 10 | Warm-up of at least a second, mimalloc gives memory back after seconds | passed, drift +0.5%, joint saves 17.8% | passed, drift -0.0%, joint saves 0.0% | stopped after 3 min, too little memory |
+| 11 | One table less in memory | passed, drift +0.2%, joint saves 17.2% | passed, drift +0.3%, joint saves 0.0% | **counts, drift +0.1%, joint saves 0.0%: stop** |
 
 - **The main measurement of attempt 6 showed that joint saves 0.0%** at 10, 100 and 1,000 passes. It decides nothing, but it was
   seen before the changes below were made. They are the same for all kernels and layouts.

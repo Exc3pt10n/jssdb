@@ -51,7 +51,7 @@ dependencies, and on Windows the programs (`mimalloc`). `unsafe` code exists onl
 
 | Assumption | Finding |
 |---|---|
-| Joint choice of layout and code beats choosing each separately | Open. Backends and layouts are chosen separately so far |
+| Joint choice of layout and code beats choosing each separately | Not on the [workload measured](experiments/joint-choice.md): it saves 0.0%. Choosing each separately already takes a sixth of the time of the start |
 | A JIT pays for its compile time | For arithmetic from about 0.1M rows; never for plain sums and filters |
 | The GPU wins despite PCIe transfer | Only once data is resident; including the transfer it is 5 to 11 times slower |
 | Exact float sums are affordable | Yes: faster than DuckDB's inexact sum on one thread, level on 16 |

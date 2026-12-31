@@ -164,6 +164,9 @@ all together would make it depend on the neighbours whether a query fails.
 from, here that of the exact sums, for one float each. Grouping 400,000 rows into as many groups on 8
 threads held 251 MiB at its peak, and holds 91 now.
 
+**Rejected: choosing layout and kernel together.** On 36 queries over one table it took exactly as long as choosing one after the
+other, 93.7 s for 100 passes, against 562.7 s without choosing. See the [experiment](experiments/joint-choice.md).
+
 **Kept: packed grouping keys.** Two keys used to be encoded as bytes and hashed for each row. As one integer
 they index an array: `(product, month)` fell from 109 to about 15 ms on 4 threads of a cloud machine, and a
 grouping with nearly as many groups as rows from 4.5 s to 0.2 s. The idea comes from the `packed` prototype
