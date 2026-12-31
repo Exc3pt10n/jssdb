@@ -1,0 +1,5 @@
+tabelle: kunden
+art: bestand
+schluessel: [kunde]
+felder: [kundenname, region]
+aus: umrechnungen/kunden.sql

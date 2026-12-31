@@ -78,6 +78,7 @@ Windows, including the comparison with DuckDB and loading from PostgreSQL. The c
 [Server](docs/server.md) ·
 [Platform](docs/platform.md) ·
 [Running on a server](docs/running-on-a-server.md) ·
+[Installer for Windows](docs/windows-installer.md) ·
 [PostgreSQL clients](docs/postgres.md) ·
 [JQIR specification](docs/jqir-specification.md) ·
 [Execution](docs/execution-engine.md) ·
