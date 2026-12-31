@@ -518,6 +518,9 @@ pub struct Planning {
     pub approval: Option<Approval>,
     /// Nodes above the values of one of the `Merkmale`, each with its sum.
     pub hierarchy: Option<(String, usize)>,
+    /// Lines of a structure instead, with their sums and what is computed from these. Its `umfang`
+    /// is part of `filters`.
+    pub structure: Option<(String, usize)>,
     /// The values of the last `Merkmal` that the form shows.
     pub shown: Option<(Span, usize)>,
     /// Those that can be planned, if not all that are shown.
@@ -664,6 +667,11 @@ pub struct Schedule {
 pub struct Journal;
 
 impl Planning {
+    /// How many of the `Merkmale` make a row. The last one runs across, unless it is the only one.
+    pub fn down(&self) -> usize {
+        self.traits.len().saturating_sub(1).max(1).min(self.traits.len())
+    }
+
     /// Whether the form shows the column of these values.
     pub fn shows(&self, key: &[jssdb_types::Value]) -> bool {
         self.shown.as_ref().is_none_or(|(s, _)| key.last().is_some_and(|v| s.has(v)))
@@ -1660,7 +1668,7 @@ impl Project {
             Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), any_day, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
-            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "filter", "zeigen", "planen", "titel", "freigabe"]);
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "struktur", "filter", "zeigen", "planen", "titel", "freigabe"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
                 if v == "ist" {
@@ -1684,6 +1692,10 @@ impl Project {
                 Some((r.span(key, node.clone(), of, ty)?, node.line))
             };
             let (shown, open) = (span("zeigen"), span("planen"));
+            let (structure, mut filters) = (r.text("struktur"), r.filters());
+            if let Some((s, line)) = structure.as_ref().and_then(|(s, line)| Some((p.structures.get(s)?, line))) {
+                filters.extend(s.scope.iter().map(|(t, _, l)| (t.clone(), *line, l.clone())));
+            }
             if let (Some((shown, _)), Some((open, line))) = (&shown, &open) {
                 let ends = |s: &Span, o: &Span| match (&o.from, &o.to) {
                     (Some(a), Some(b)) => s.has(a) && s.has(b),
@@ -1695,7 +1707,7 @@ impl Project {
                     r.problem(*line, "'planen' muss innerhalb von 'zeigen' liegen, sonst wäre nicht zu sehen, was geplant wird");
                 }
             }
-            Some(Planning { title: r.title("planung"), filters: r.filters(), shown, open, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
+            Some(Planning { title: r.title("planung"), filters, structure, shown, open, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
         p.functions = each(root, FUNCTIONS, &mut problems, |r| {
             r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);

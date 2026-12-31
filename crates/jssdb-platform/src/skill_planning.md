@@ -20,6 +20,7 @@ zeigen: {von: 202601, bis: 202712}   # freiwillig: nur diese Spalten, eine Grenz
 planen: {von: 202701, bis: 202712}   # freiwillig: nur diese lassen sich ändern
 filter: {produktgruppe: [Obst, Gemüse]}   # freiwillig: nur diese Werte gehören zur Planung
 hierarchie: sortiment        # freiwillig: Knoten mit Summen, die man verteilen kann
+# statt hierarchie: struktur: ergebnis, dann plant man in den Zeilen einer Struktur mit `einzeln`
 szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
   optimistisch: plan
 freigabe: vier_augen         # freiwillig: einreichen und freigeben, mit ja auch durch dieselbe Person

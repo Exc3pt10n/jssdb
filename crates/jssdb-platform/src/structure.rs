@@ -4,14 +4,15 @@
 //! The view gets a column that says for each row which lines select it, one bit for each. So one
 //! query is enough, and lines are put together as the nodes of a hierarchy are.
 
-use crate::check::limit_sql;
+use crate::check::{Attributes, limit_sql};
 use crate::database::ident;
 use crate::formula::{Expr, number};
 use crate::hierarchy::REST;
-use crate::model::{Line as Row, Project, Selected, Structure};
-use crate::planning::Key;
-use crate::report::{Line, compare, show_with};
+use crate::model::{Line as Row, Planning, Project, Selected, Structure, Type};
+use crate::planning::{Cell, CellUnit, FormLine, Key, NodeLine, Place};
+use crate::report::{Line, compare, show_with, today};
 use crate::total::{Totals, Unit, Units};
+use jssdb_storage::Database;
 use jssdb_types::{Field, Meaning, Value};
 use std::collections::{BTreeMap, HashMap};
 
@@ -347,6 +348,145 @@ impl<'a> Across<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// The lines of a structure over the rows of a planning form.
+pub struct Form<'a> {
+    p: &'a Project,
+    of: &'a Structure,
+    /// The place of `einzeln` in the rows.
+    pub at: usize,
+    rows: usize,
+    attributes: Attributes,
+}
+
+impl<'a> Form<'a> {
+    /// `None` if the planning has no structure.
+    pub fn read(p: &'a Project, plan: &Planning, db: &Database) -> Result<Option<Form<'a>>, String> {
+        let Some((name, _)) = &plan.structure else { return Ok(None) };
+        let of = p.structures.get(name).ok_or_else(|| format!("die Struktur '{name}' gibt es nicht"))?;
+        let traits: Vec<_> = plan.traits[..plan.down()].iter().map(|(t, _)| t.as_str()).collect();
+        let at = of.detail.as_ref().and_then(|(d, _)| traits.iter().position(|t| t == d)).ok_or("die Struktur passt nicht zu den Zeilen")?;
+        Ok(Some(Form { p, of, at, rows: traits.len(), attributes: Attributes::read(p, &traits, today(), db)? }))
+    }
+
+    /// One bit for each line that selects a row. `key` may have more values than the row.
+    fn bits(&self, key: &[Value]) -> i64 {
+        let known = self.attributes.of(&key[..self.rows]);
+        let meets = |(t, _, limit): &(String, usize, crate::model::Limit)| limit.has(known.get(t.as_str()), self.p.traits.get(t).map_or(Type::TEXT, |t| t.ty));
+        let selects = |l: &Row| matches!(&l.what, Selected::Rows { any, .. } if any.iter().any(|all| all.iter().all(meets)));
+        self.of.lines.iter().enumerate().filter(|(_, l)| selects(l)).map(|(i, _)| 1 << i).sum()
+    }
+
+    fn turns(&self, line: usize) -> bool {
+        matches!(self.of.lines[line].what, Selected::Rows { reversed: true, .. })
+    }
+
+    /// Whether the numbers of a row have the opposite sign in the form, as the first line says that
+    /// selects it.
+    pub fn turned(&self, key: &[Value]) -> bool {
+        let bits = self.bits(key);
+        bits != 0 && self.turns(bits.trailing_zeros() as usize)
+    }
+
+    /// Which rows a line sums, and whether its sign is turned. `None` if there is no such line or
+    /// it is computed.
+    pub fn line(&self, name: &str) -> Option<(impl Fn(&[Value]) -> bool + use<'_, 'a>, bool)> {
+        let line = self.of.lines.iter().position(|l| l.name == name && matches!(l.what, Selected::Rows { .. }));
+        if line.is_none() && name != REST {
+            return None;
+        }
+        let holds = move |key: &[Value]| line.map_or(self.bits(key) == 0, |i| self.bits(key) >> i & 1 == 1);
+        Some((holds, line.is_some_and(|i| self.turns(i))))
+    }
+
+    /// The lines of the form in their order, below each value of the `Merkmale` before `einzeln`.
+    /// The signs of `lines` are turned as they are shown.
+    pub fn places(&self, lines: &mut [FormLine], measure: &Field) -> Result<Vec<Place>, String> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        let bits: Vec<_> = lines.iter().map(|l| self.bits(&l.0)).collect();
+        while from < lines.len() {
+            let before = lines[from].0[..self.at].to_vec();
+            let count = lines[from..].iter().take_while(|l| l.0[..self.at] == before[..]).count();
+            let group = from..from + count;
+            let mut nodes: Vec<Option<NodeLine>> = Vec::new();
+            let mut inside: Vec<Vec<usize>> = Vec::new();
+            let node = |label: &str, name: &str, look: Option<Look>| NodeLine {
+                before: before.clone(), name: name.into(), label: label.into(), level: 0,
+                cells: vec![Cell::default(); lines[from].1.len()], total: Cell::default(), look, computed: false,
+            };
+            let rest = (0..1).filter(|_| group.clone().any(|i| bits[i] == 0)).map(|_| None);
+            for line in (0..self.of.lines.len()).map(Some).chain(rest) {
+                let Some(Row { label, name, what: Selected::Rows { reversed, .. }, .. }) = line.map(|i| &self.of.lines[i]) else {
+                    if line.is_some() {
+                        nodes.push(None);
+                        inside.push(Vec::new());
+                        continue;
+                    }
+                    let mut sum = node(REST, REST, None);
+                    let all: Vec<_> = group.clone().filter(|i| bits[*i] == 0).collect();
+                    all.iter().try_for_each(|i| sum.add(&lines[*i]))?;
+                    nodes.push(Some(sum));
+                    inside.push(all);
+                    continue;
+                };
+                let mut sum = node(label, name, None);
+                let all: Vec<_> = group.clone().filter(|i| bits[*i] >> line.unwrap_or(0) & 1 == 1).collect();
+                all.iter().try_for_each(|i| sum.add(&lines[*i]))?;
+                if *reversed {
+                    sum.cells.iter_mut().chain([&mut sum.total]).try_for_each(Cell::turn)?;
+                }
+                nodes.push(Some(sum));
+                inside.push(all);
+            }
+            for (i, l) in self.of.lines.iter().enumerate() {
+                let Selected::Computed(e) = &l.what else { continue };
+                let used: Vec<(&str, &NodeLine)> = e.names().into_iter().filter_map(|n| {
+                    Some((n, nodes.get(self.of.lines.iter().position(|l| l.name == n)?)?.as_ref()?))
+                }).collect();
+                let to = l.look.places.map_or(measure.clone(), |s| Type::decimal(s).field("", true));
+                let one = |cell: &dyn Fn(&NodeLine) -> Cell| {
+                    let all = used.iter().map(|u| cell(u.1));
+                    let unit = all.fold(CellUnit::Same, |unit, c| match (unit, c.unit) {
+                        (a, CellUnit::Same) => a,
+                        (CellUnit::Same, b) => b,
+                        (a, b) if a == b => a,
+                        _ => CellUnit::Several,
+                    });
+                    let value = |plan: bool| {
+                        let v = e.value(&|n: &str| {
+                            let of = used.iter().find(|u| u.0 == n)?.1;
+                            let c = cell(of);
+                            let meaning = of.look.as_ref().and_then(|l| l.places).map_or(measure.meaning, Meaning::Decimal);
+                            number(&Value::Int64(if plan { c.plan } else { c.actual }?), meaning)
+                        });
+                        v.filter(|_| unit != CellUnit::Several).map(|v| match rounded(v, &to) {
+                            Some(Value::Int64(v)) => Ok(v),
+                            _ => Err(format!("ein Wert der Zeile '{}' ist zu groß", l.name)),
+                        }).transpose()
+                    };
+                    Ok::<_, String>(Cell { actual: value(false)?, plan: value(true)?, draft: false, fixed: true, unit })
+                };
+                let mut sum = node(&l.label, &l.name, Some(l.look.clone()));
+                sum.computed = true;
+                sum.cells = (0..sum.cells.len()).map(|c| one(&|n| n.cells[c])).collect::<Result<_, _>>()?;
+                sum.total = one(&|n| n.total)?;
+                nodes[i] = Some(sum);
+            }
+            for (node, all) in nodes.into_iter().zip(inside) {
+                out.extend(node.map(Place::Node));
+                out.extend(all.into_iter().map(|i| Place::Line(i, 1)));
+            }
+            from += count;
+        }
+        for (line, bits) in lines.iter_mut().zip(bits) {
+            if bits != 0 && self.turns(bits.trailing_zeros() as usize) {
+                line.1.iter_mut().chain([&mut line.2]).try_for_each(Cell::turn)?;
+            }
+        }
+        Ok(out)
     }
 }
 

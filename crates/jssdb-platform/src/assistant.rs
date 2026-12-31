@@ -362,7 +362,9 @@ fn overview(p: &Project, problems: &[String], files: &Files) -> String {
     for (name, l) in &p.plannings {
         let versions: Vec<_> = l.writable().collect();
         let tree = l.hierarchy.as_ref().map_or(String::new(), |(h, _)| format!("; Hierarchie: {h}"));
-        let _ = writeln!(o, "  {name} auf {}; Merkmale: {}; Kennzahl: {}; Versionen: {}{tree}", l.view.0, names(&l.traits), l.measure.0, versions.join(", "));
+        let tree = l.structure.as_ref().map_or(tree, |(s, _)| format!("; Struktur: {s}"));
+        let limits = if l.filters.is_empty() { "" } else { "; nur mit Filter" };
+        let _ = writeln!(o, "  {name} auf {}; Merkmale: {}; Kennzahl: {}; Versionen: {}{tree}{limits}", l.view.0, names(&l.traits), l.measure.0, versions.join(", "));
     }
     o.push_str("\nFunktionen:\n");
     for (name, f) in &p.functions {

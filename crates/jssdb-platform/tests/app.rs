@@ -3961,6 +3961,100 @@ Marge 63,8 % 97,5 % -33,7 % 153
 ");
 }
 
+/// Planning in the lines of a profit and loss statement, with the signs that it shows.
+#[test]
+fn plannings_can_have_the_lines_of_a_structure() {
+    let f = statement("plan_structure");
+    f.write("p/strukturen/guv.yaml", STATEMENT.replace("zeilen:", "einzeln: konto\nzeilen:"));
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [region, konto, monat]\nstruktur: guv\nkennzahl: betrag\nversionen: [plan]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "plan", store.database()).unwrap();
+    let form = |store: &Store| mask(&p, "plan", "plan", &ist, &Reach::All, store.database()).unwrap();
+    let shown = |store: &Store| {
+        let m = form(store);
+        let cell = |c: &Cell| [c.actual, c.plan].map(|v| v.map_or("-".into(), |v| v.to_string())).join("/");
+        let all = |keys: String, cells: &[Cell], total: &Cell| format!("{keys} {} = {}\n", cells.iter().map(cell).collect::<Vec<_>>().join(" "), cell(total));
+        m.hierarchy.as_ref().unwrap().1.iter().map(|place| match place {
+            Place::Line(i, _) => all(format!("  {:?}", m.lines[*i].0[1]), &m.lines[*i].1, &m.lines[*i].2),
+            Place::Node(n) => all(format!("{:?} {}", n.before[0], n.name), &n.cells, &n.total),
+        }).collect::<String>()
+    };
+    let put = |store: &mut Store, key: [Option<&str>; 3], all: [bool; 3], seen, new| {
+        let e = Entry { planning: "plan", version: "plan", key: key.map(|k| k.map(String::from)).to_vec(), seen, new, user: "ich" };
+        if all.contains(&true) { spread(&p, &e, &all, &ist, &Reach::All, store) } else { enter(&p, &e, &Reach::All, store) }.map(|d| d.message)
+    };
+    // The balance account 10 is not within the statement.
+    put(&mut store, [Some("Nord"), Some("40"), Some("1")], [false; 3], "", "200").unwrap();
+    // Revenue of the year, spread like the actuals: 40 has a plan already.
+    put(&mut store, [Some("Nord"), Some("umsatz"), None], [false, true, true], "200", "1000").unwrap();
+    put(&mut store, [Some("Nord"), Some("kosten"), Some("2")], [false, true, false], "", "500").unwrap();
+    put(&mut store, [Some("West"), Some("(nicht zugeordnet)"), Some("2")], [false, true, false], "", "9").unwrap();
+    assert_eq!(shown(&store).replace("Utf8(\"", "").replace("\")", "").replace("Int64", ""), "\
+Nord umsatz 120/1000 300/- = 420/1000
+  (40) 100/1000 300/- = 400/1000
+  (41) 20/- -/- = 20/-
+Nord davon 20/- -/- = 20/-
+  (41) 20/- -/- = 20/-
+Nord kosten 30/- 60/500 = 90/500
+  (50) 30/- 60/500 = 90/500
+Nord leer -/- -/- = -/-
+Nord ergebnis 90/1000 240/-500 = 330/500
+Nord marge 750/1000 800/- = 786/500
+West umsatz 50/- -/- = 50/-
+  (40) 50/- -/- = 50/-
+West davon -/- -/- = -/-
+West kosten 80/- -/- = 80/-
+  (51) 80/- -/- = 80/-
+West leer -/- -/- = -/-
+West ergebnis -30/- -/- = -30/-
+West marge -600/- -/- = -600/-
+West (nicht zugeordnet) -/- 7/9 = 7/9
+  (99) -/- 7/9 = 7/9
+");
+    let m = form(&store);
+    let book = save(&p, "plan", "plan", &m, &Locks::read("plan", &p.plannings["plan"], "plan", store.database())).unwrap();
+    // Nothing has changed in the file, and then one value of the revenue.
+    let read = |file: &[u8], store: &mut Store| load(&p, ("plan", "plan"), file, &ist, &Reach::All, "ich", store);
+    assert!(read(&book, &mut store).unwrap().entries.is_empty());
+    let more = edited(&book, |sheet, rows| if sheet == "Planung" {
+        let line = rows.iter_mut().find(|r| r[0] == "Nord" && r[1] == 40.0).unwrap();
+        assert_eq!(line[2], calamine::Data::Float(1000.0));
+        line[3] = calamine::Data::Float(250.0);
+    });
+    let done = read(&more, &mut store).unwrap();
+    // The journal has the signs of the bookings.
+    assert_eq!((done.entries.len(), done.entries[0].1, done.entries[0].2), (1, -250, -250));
+    // What others see is the number of the form too.
+    let e = put(&mut store, [Some("Nord"), Some("umsatz"), None], [false, true, true], "5", "1").unwrap_err();
+    assert!(matches!(&e, Refused::Changed(m) if m.contains("auf 1.250 geändert")), "{e:?}");
+    let e = put(&mut store, [Some("Nord"), Some("40"), Some("2")], [false; 3], "0", "1").unwrap_err();
+    assert!(matches!(&e, Refused::Changed(m) if m.contains("auf 250 geändert")), "{e:?}");
+    assert!(put(&mut store, [Some("Nord"), Some("ergebnis"), None], [false, true, true], "750", "1").is_err());
+    put(&mut store, [Some("Nord"), Some("40"), None], [false, false, true], "1250", "2500").unwrap();
+    assert!(shown(&store).contains("100/2000 300/500 = 400/2500"));
+    drop(store);
+
+    // The page gets the numbers of computed lines with their own places and unit.
+    let (addr, who) = served(&f, &[("chef", "alles")]);
+    let text = request(addr, "GET", "/api/planung?name=plan&version=plan", &who[0], "").1;
+    assert!(text.contains(r#"["75,0","100,0",false,true,"%"]"#) && text.contains(r#""struktur":true"#), "{text}");
+
+    let good = f.read("p/strukturen/guv.yaml");
+    for (statement, planning, says) in [
+        (good.replace("einzeln: konto\n", ""), "struktur: guv", "plan.yaml:4: die Struktur 'guv' braucht dafür 'einzeln'"),
+        (good.replace("einzeln: konto", "einzeln: monat"), "struktur: guv", "'monat' steht in der Struktur unter 'einzeln', aber nicht in den Zeilen dieser Planung"),
+        (good.replace("region: Nord", "monat: 1"), "struktur: guv", "wählt nach 'monat' aus, das die Zeilen dieser Planung nicht kennen"),
+        (good.clone(), "struktur: gvu", "die Struktur 'gvu' gibt es nicht, meinst du 'guv'?"),
+    ] {
+        f.write("p/strukturen/guv.yaml", statement);
+        f.write("p/planungen/plan.yaml", format!("planung: plan\nbasis: s\nmerkmale: [region, konto, monat]\n{planning}\nkennzahl: betrag\nversionen: [plan]\n"));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(says), "{e}");
+    }
+}
+
 #[test]
 fn structures_do_not_mix_units() {
     let f = statement("structure_units");

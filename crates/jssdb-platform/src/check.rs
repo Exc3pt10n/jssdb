@@ -1060,6 +1060,9 @@ impl Checker<'_> {
                     Some(_) => {}
                 }
             }
+            if let Some((s, line)) = &plan.structure {
+                self.plan_structure(&file, plan, s, *line);
+            }
             for (t, line, limit) in &plan.filters {
                 if plan.traits.len() > 1 && plan.traits.last().is_some_and(|(last, _)| last == t) {
                     self.problem(&file, *line, format!("'{t}' steht in den Spalten. Die begrenzt 'zeigen', etwa zeigen: {{von: 202601, bis: 202712}}"));
@@ -1104,6 +1107,33 @@ impl Checker<'_> {
             for (line, m) in functions::problems(f, plan, &fields, p.empty_database()) {
                 self.problem(&f.sql.0, line, m);
             }
+        }
+    }
+}
+
+impl Checker<'_> {
+    /// Whether each row of a form belongs to lines of the structure as a whole.
+    fn plan_structure(&mut self, file: &str, plan: &Planning, name: &str, line: usize) {
+        let p = self.p;
+        let Some(s) = p.structures.get(name) else {
+            let hint = hint(name, p.structures.keys().map(String::as_str));
+            return self.problem(file, line, format!("die Struktur '{name}' gibt es nicht{hint}"));
+        };
+        if plan.hierarchy.is_some() {
+            self.problem(file, line, "'hierarchie' und 'struktur' gehen nicht zusammen. Beide ordnen die Zeilen");
+        }
+        let rows = Planning { traits: plan.traits[..plan.down()].to_vec(), ..plan.clone() };
+        let Some((detail, _)) = &s.detail else {
+            return self.problem(file, line, format!("die Struktur '{name}' braucht dafür 'einzeln' mit dem Merkmal, dessen Werte unter ihren Zeilen geplant werden"));
+        };
+        if !rows.traits.iter().any(|(t, _)| t == detail) {
+            return self.problem(file, line, format!("'{detail}' steht in der Struktur unter 'einzeln', aber nicht in den Zeilen dieser Planung"));
+        }
+        let known = p.plan_traits(&rows);
+        // What `umfang` needs is reported as a filter.
+        let lines = s.lines.iter().filter_map(|l| if let Selected::Rows { any, .. } = &l.what { Some(any) } else { None });
+        for t in lines.flatten().flatten().map(|l| &l.0).collect::<std::collections::BTreeSet<_>>().into_iter().filter(|t| !known.contains(t)) {
+            self.problem(file, line, format!("die Struktur '{name}' wählt nach '{t}' aus, das die Zeilen dieser Planung nicht kennen"));
         }
     }
 }

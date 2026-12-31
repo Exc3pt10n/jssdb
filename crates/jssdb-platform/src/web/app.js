@@ -844,7 +844,7 @@ function showMask(at, m, unasked = false) {
     if (m.spalte) line.append(field(total, [...keys, ALL], row, cells.length));
     return line;
   });
-  foldable(m.daten.map((d, i) => [lines[i], d]), m.hierarchie);
+  foldable(m.daten.map((d, i) => [lines[i], d]), m.hierarchie, m.struktur);
   const bottom = el("tr", {}, ...m.zeilen.map((_, i) => el("th", { className: "summe links", textContent: i ? "" : "Summe" })));
   const every = m.zeilen.map(() => ALL);
   m.summen.forEach((cell, column) => bottom.append(field(cell, m.spalte ? [...every, m.werte[column]] : every, m.daten.length, column)));
@@ -863,7 +863,7 @@ function showMask(at, m, unasked = false) {
   const typed = old && old.value !== old.sent ? old.value : null;
   const scrolled = [$("inhalt").scrollLeft, $("inhalt").scrollTop];
   replacing = true;
-  $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines, bottom)));
+  $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines, ...(m.struktur ? [] : [bottom]))));
   replacing = false;
   const pinned = pin($("inhalt"));
   // Whoever opens the form begins where something can be entered.

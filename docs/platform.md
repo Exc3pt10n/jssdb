@@ -331,6 +331,23 @@ berechnet:
   anteil: {anteil: umsatz, an: erloese, nachkommastellen: 1}   # umsatz in percent of what it is in the line erloese
 ```
 
+**In a planning** the form gets the same lines with `struktur: guv` in the file of the planning, in place of `hierarchie`:
+
+```yaml
+planung: budget
+basis: buchungen_sicht
+merkmale: [gesellschaft, konto, monat]
+struktur: guv
+kennzahl: betrag
+versionen: [plan]
+```
+
+- The structure needs `einzeln`, and this `merkmal` must be in the rows. Its lines must select by what the rows know: their `merkmale` and the `stammdaten` of these, not the columns.
+- A new number in a line is spread over the values below it, like that in a node of a hierarchy. Computed lines follow at once and cannot be entered.
+- `umfang` limits the planning, as `filter` does. What no line selects stands under `(nicht zugeordnet)` and can be planned there.
+- **People see and enter the signs of the lines,** also in the Excel file. A value has the sign of the first line that selects it. The journal and the queries of functions keep the signs of the bookings.
+- The structure stands below each value of the `merkmale` before `einzeln`. For one statement over all companies put `konto` first. There is no sum over all lines.
+
 ### Laying out, filtering and sorting a report
 
 On the page readers put `Merkmale` into rows or columns, filter by them, and save what they see as an Excel or CSV file. What they chose is in the address, so it can be bookmarked and sent. The report itself does not change.
