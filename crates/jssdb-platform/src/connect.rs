@@ -7,6 +7,7 @@ use crate::model::{Field, hint};
 use crate::odbc::{self, Odbc};
 use crate::postgres::Postgres;
 use crate::protocol::note;
+use crate::stream::{self, Stream};
 use crate::users::{guarded, write_private};
 use crate::yaml::{self, quote};
 use jssdb_types::Value;
@@ -30,7 +31,7 @@ pub enum Trust {
 }
 
 /// Where a source is and how to sign in. Has no `Debug`, so that no message shows the password.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Access {
     /// Without the password.
     pub address: String,
@@ -72,7 +73,7 @@ impl Sources {
             for (name, a) in &all {
                 let what = match before.get(name) {
                     None => "eingerichtet",
-                    Some(b) if b.address == a.address && b.password == a.password && b.trust == a.trust => continue,
+                    Some(b) if b == a => continue,
                     Some(_) => "geändert",
                 };
                 note(&self.dir, who, "daten", &format!("Quelle '{name}' {what}: {}", a.address))?;
@@ -158,12 +159,13 @@ pub fn check_address(address: &str) -> Result<(), String> {
     match address {
         p if is_postgres(p) => crate::postgres::check_address(p),
         o if o.starts_with(odbc::PREFIX) => odbc::check_address(o),
+        s if stream::is_stream(s) => stream::check_address(s),
         _ => Err(UNKNOWN.into()),
     }
 }
 
 const UNKNOWN: &str = "die Adresse muss so aussehen: postgresql://NUTZER@SERVER:5432/DATENBANK. \
-    Für andere Datenbanken, über deren ODBC-Treiber: \"odbc:Driver={NAME};Server=SERVER;UID=NUTZER\"";
+    Für andere Datenbanken, über deren ODBC-Treiber: \"odbc:Driver={NAME};Server=SERVER;UID=NUTZER\". Für Ströme: kafka://NUTZER@SERVER:9092 oder mqtt://NUTZER@SERVER:8883";
 
 fn is_postgres(address: &str) -> bool {
     ["postgresql://", "postgres://"].iter().any(|p| address.starts_with(p))
@@ -171,24 +173,45 @@ fn is_postgres(address: &str) -> bool {
 
 /// The connections of one run. Each is opened when the first table needs it.
 pub struct Links {
+    project: PathBuf,
     sources: Sources,
     open: BTreeMap<String, Box<dyn Connection>>,
+    streams: BTreeMap<String, Box<dyn Stream>>,
 }
 
 impl Links {
     pub fn of(project: &Path) -> Links {
-        Links { sources: Sources::of(project), open: BTreeMap::new() }
+        Links { project: project.into(), sources: Sources::of(project), open: BTreeMap::new(), streams: BTreeMap::new() }
+    }
+
+    pub fn access(&self, name: &str) -> Result<Access, String> {
+        let all = self.sources.read()?;
+        all.get(name).cloned().ok_or_else(|| {
+            let hint = hint(name, all.keys().map(String::as_str));
+            format!("die Quelle '{name}' ist auf diesem Rechner nicht eingerichtet{hint} \
+                     Einrichten: jssdb app quelle PROJEKT {name} ADRESSE, etwa postgresql://NUTZER@SERVER:5432/DATENBANK, {} oder {}", crate::kafka::EXAMPLE, crate::mqtt::EXAMPLE)
+        })
+    }
+
+    pub fn stream(&mut self, name: &str) -> Result<&mut dyn Stream, String> {
+        if !self.streams.contains_key(name) {
+            let access = self.access(name)?;
+            if !stream::is_stream(&access.address) {
+                return Err(format!("die Quelle '{name}' ist eine Datenbank. Die Tabelle braucht 'abfrage' statt 'thema'"));
+            }
+            let new = stream::connect(&access, &self.project, name).map_err(|e| format!("Quelle '{name}': {e}"))?;
+            self.streams.insert(name.into(), new);
+        }
+        self.streams.get_mut(name).map(|c| &mut **c as _).ok_or_else(|| name.to_string())
     }
 
     pub fn get(&mut self, name: &str) -> Result<&mut dyn Connection, String> {
         if !self.open.contains_key(name) {
-            let all = self.sources.read()?;
-            let access = all.get(name).ok_or_else(|| {
-                let hint = hint(name, all.keys().map(String::as_str));
-                format!("die Quelle '{name}' ist auf diesem Rechner nicht eingerichtet{hint} \
-                         Einrichten: jssdb app quelle PROJEKT {name} postgresql://NUTZER@SERVER:5432/DATENBANK")
-            })?;
-            let new = connect(access).map_err(|e| format!("Quelle '{name}': {e}"))?;
+            let access = self.access(name)?;
+            if stream::is_stream(&access.address) {
+                return Err(format!("die Quelle '{name}' ist ein Strom von Nachrichten. Die Tabelle braucht 'thema' statt 'abfrage'"));
+            }
+            let new = connect(&access).map_err(|e| format!("Quelle '{name}': {e}"))?;
             self.open.insert(name.into(), new);
         }
         self.open.get_mut(name).map(|c| &mut **c as _).ok_or_else(|| name.to_string())

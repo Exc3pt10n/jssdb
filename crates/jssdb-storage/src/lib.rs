@@ -9,16 +9,21 @@ mod narrow;
 #[doc(hidden)]
 pub mod parallel;
 mod parts;
+mod piece;
+mod scratch;
 mod select;
+mod spool;
 mod stored;
 pub use chunks::{Chunk, Plain};
 pub use jssdb_buffer::{Buffer, Text};
 #[doc(hidden)]
 pub use csv::{read_csv_as_with, read_csv_with};
-pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as};
+pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as, read_csv_in};
 pub use dictionary::{Dictionary, EncodingReport};
 pub use narrow::{Codes, Decimals, Narrow, NarrowReport};
-pub use stored::{LoadError, Rows, Source, remove_more};
+pub use scratch::Scratch;
+pub use spool::{Coder, Part, Room, Spool};
+pub use stored::{LoadError, Rows, Source, Streamed, remove_more};
 #[doc(hidden)]
 pub use stored::push;
 
@@ -29,6 +34,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use stored::{Held, Values};
@@ -390,12 +396,30 @@ impl Table {
 }
 
 /// Clones share their tables until one of them changes, so a clone is a cheap snapshot.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Database {
     tables: BTreeMap<String, Arc<Table>>,
+    /// See `set_room`.
+    room: usize,
+    /// See `set_scratch`.
+    scratch: Option<Arc<Path>>,
+}
+
+impl Default for Database {
+    fn default() -> Self {
+        Database { tables: BTreeMap::new(), room: usize::MAX, scratch: None }
+    }
 }
 
 impl Database {
+    /// Where queries that run out of memory write temporary files. By default, and if that fails, they
+    /// use the directory of the system for such files.
+    pub fn set_scratch(&mut self, dir: &Path) {
+        self.scratch = Some(dir.into());
+    }
+    pub fn scratch(&self) -> Option<&Path> {
+        self.scratch.as_deref()
+    }
     pub fn insert(&mut self, name: impl Into<String>, table: Table) {
         self.tables.insert(name.into(), Arc::new(table));
     }
@@ -413,10 +437,13 @@ impl Database {
     /// nothing and fail. Clones of the database keep the old version. Adding rows costs little even
     /// then, see `Table::append`.
     pub fn replace_rows(&mut self, name: &str, removed: &[Range<usize>], added: &Table) -> Result<()> {
-        let table = self.tables.get_mut(name).ok_or_else(|| Error::Storage(format!("no table '{name}'")))?;
+        let table = self.tables.get(name).ok_or_else(|| Error::Storage(format!("no table '{name}'")))?;
         table.check_remove(removed)?;
         table.check_append(added)?;
-        added.load()?;
+        if !self.is_too_large(added) {
+            added.load()?;
+        }
+        let table = self.tables.get_mut(name).expect("just found");
         if removed.is_empty() && added.rows == 0 {
             return Ok(());
         }

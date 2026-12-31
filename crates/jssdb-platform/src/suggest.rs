@@ -1,13 +1,16 @@
 //! Proposes a model for a file that nobody has described yet. A proposal is a guess from the
 //! values of one file, so what cannot be known from them is asked.
 
+use crate::changes;
 use crate::connect::{Described, Texts};
 use crate::csv::{DateFormat, Format, Record, decode, plain_number, records, value};
 use crate::database::ident;
-use crate::meaning::{Fresh, comparable, matches};
-use crate::model::{Kind, Project, Table, Type, is_name};
+use crate::extend;
+use crate::meaning::{Fresh, are_values_of, comparable, matches};
+use crate::model::{Course, Kind, Project, Table, Type, Update, is_name};
 use crate::relations;
 use crate::sap;
+use crate::stream::{self, Message};
 use crate::source::{Kind as FileKind, Part, fits, kind as file_kind, lines};
 use crate::yaml::quote;
 use jssdb_types::{Meaning, Value};
@@ -19,7 +22,19 @@ use std::fmt::Write;
 pub struct Suggestion {
     /// Path within the project and content.
     pub files: Vec<(String, String)>,
+    /// Files of the project that get more lines.
+    pub changes: Vec<Addition>,
     pub questions: Vec<String>,
+    /// What to propose if the project does not work with the changes.
+    pub otherwise: Option<Box<Suggestion>>,
+}
+
+/// A file of the project before and after it was extended.
+#[derive(Clone, Debug)]
+pub struct Addition {
+    pub file: String,
+    pub old: String,
+    pub new: String,
 }
 
 pub(crate) struct Column {
@@ -129,6 +144,11 @@ fn total_of(name: &str, over: Option<&str>) -> Option<String> {
         return Some("maximum".into());
     }
     (is_rate(name) || any(&["temperatur", "feuchte"], &["temperatur", "feuchte", "auslastung"])).then(|| "durchschnitt".into())
+}
+
+/// Whether a heading alone does not say what it belongs to. Two tables with it have nothing in common.
+fn needs_owner(name: &str) -> bool {
+    ["bezeichnung", "name", "text", "beschreibung", "kurztext", "langtext", "kommentar", "bemerkung", "notiz", "description", "comment"].contains(&name)
 }
 
 /// Whether a column says in what the numbers beside it are measured.
@@ -344,10 +364,13 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
     // The next delivery of a table that is there already needs no model of its own.
     if p.tables.contains_key(name) {
         let (_, _, records) = detect(file, sheet.clone(), bytes, &mut Vec::new())?;
-        if let Some((known, t)) = same_columns(p, &records[0]).filter(|(_, t)| fits(&t.file, file).is_some()) {
+        if let Some((known, t)) = same_columns(p, &records[0]).filter(|(_, t)| t.file == file || fits(&t.file, file).is_some()) {
             return Err(format!("die Datei ist eine weitere Lieferung der Tabelle '{known}'. Lege sie als {file} ab, falls sie dort noch nicht liegt, \
                                 und führe das Projekt aus. Für ein eigenes Modell gib mit --name einen anderen Namen an ({})", t.file));
         }
+    }
+    if let Some(s) = widen(p, name, file, bytes)? {
+        return Ok(s);
     }
     propose(p, name, |questions| {
         let (format, part, mut records) = detect(file, sheet, bytes, questions)?;
@@ -390,8 +413,109 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
             let _ = writeln!(raw, "kopfzeile: {}", part.header);
         }
         let star = pattern.as_ref().and(series).map(|(_, s)| if s.len() == 4 { Type::INTEGER } else { Type::TEXT });
-        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: true, query: None, turned, star })
+        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: true, query: None, turned, stream: None, star })
     })
+}
+
+/// If the file is one that the project reads already, but with more columns: the table and what
+/// comes from it get these, too.
+fn widen(p: &Project, name: &str, file: &str, bytes: &[u8]) -> Result<Option<Suggestion>, String> {
+    let same_file = |raw: &str, t: &Table| t.file == file || fits(&t.file, file).is_some() || raw == format!("{name}_roh");
+    let mut found = None;
+    for (raw, t) in p.tables.iter().filter(|(n, t)| t.kind == Kind::Raw && t.origin.is_none() && t.turn.is_none() && same_file(n, t)) {
+        let Ok((records, format)) = lines(file, bytes, &t.part, &t.format) else { continue };
+        if records.len() < 2 || !records.iter().all(|r| r.values.len() == records[0].values.len()) {
+            continue;
+        }
+        let there = |h: &str| records[0].values.iter().any(|v| v.trim() == h.trim());
+        let wanted: Vec<_> = t.fields.iter().filter(|f| !f.from_name).collect();
+        if wanted.len() >= 2 && wanted.iter().all(|f| there(&f.heading)) {
+            let fresh = |h: &String| !h.trim().is_empty() && !crate::need::reads(t, h);
+            let new: Vec<usize> = (0..records[0].values.len()).filter(|i| fresh(&records[0].values[*i])).collect();
+            found = Some((raw, t, records, format, new));
+            break;
+        }
+    }
+    let Some((raw, t, records, format, new)) = found.filter(|f| !f.4.is_empty()) else { return Ok(None) };
+    let only = records.iter().map(|r| Record { line: r.line, values: new.iter().map(|i| r.values[*i].clone()).collect() }).collect();
+    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: true, query: None, stream: None, turned: None, star: None };
+    let mut s = Suggestion::default();
+    let filled = extend::filled_by(p, raw);
+    let behind = filled.first().map_or(name, |(n, _)| n.as_str());
+    let mut columns = profile(p, behind, &found, &mut s.questions);
+    share(p, behind, &found, &mut columns, &mut s.questions);
+    for i in 0..columns.len() {
+        let taken = |n: &str| t.fields.iter().any(|f| f.name == n) || columns.iter().enumerate().any(|(j, c)| j != i && c.raw == n);
+        let raw = free(&columns[i].raw, taken);
+        columns[i].raw = raw;
+    }
+    let read = |file: &str| std::fs::read_to_string(p.root.join(file)).map_err(|e| format!("{file}: {e}"));
+    let stored = |c: &Column| if c.month { Type::DATE } else { c.ty };
+    let headings = columns.iter().map(|c| format!("\"{}\"", c.heading.trim())).collect::<Vec<_>>().join(", ");
+    let fields: Vec<String> = columns.iter().map(|c| format!("{}: {{typ: {}, spalte: {}}}", c.raw, quote(&stored(c).name()), quote(c.heading.trim()))).collect();
+    let raw_file = format!("tabellen/{raw}.yaml");
+    let old = read(&raw_file)?;
+    let Some(text) = extend::add(&old, "felder", &fields, true) else {
+        return Err(format!("die Datei hat mehr Spalten als die Tabelle '{raw}', die es schon gibt. Ergänze sie in {raw_file} unter 'felder': {}. Was danach zu tun ist, \
+                            zeigt: jssdb app suche PROJEKT SPALTE. Für ein eigenes Modell gib mit --name einen anderen Namen an", fields.join(", ")));
+    };
+    s.changes.push(Addition { file: raw_file, old, new: text });
+    let mut also = String::new();
+    if let Some((behind, d)) = filled.first() {
+        let own = crate::check::columns(d);
+        let (taken, columns): (Vec<&Column>, Vec<&Column>) = columns.iter().partition(|c| own.contains(&c.name));
+        let selected: Vec<String> = columns.iter().map(|c| format!("{} AS {}", if c.month { month_number(&c.raw) } else { ident(&c.raw) }, ident(&c.name))).collect();
+        let (traits, measures): (Vec<&Column>, Vec<&Column>) = columns.iter().partition(|c| c.is_trait);
+        let file = format!("tabellen/{behind}.yaml");
+        let old = read(&file)?;
+        let mut text = Some(old.clone());
+        if !traits.is_empty() {
+            let names: Vec<String> = traits.iter().map(|c| c.name.clone()).collect();
+            text = text.and_then(|t| extend::add(&t, if d.kind == Kind::State { "felder" } else { "merkmale" }, &names, false));
+        }
+        if !measures.is_empty() {
+            let adds = d.kind == Kind::State && !d.fields.is_empty() && d.fields.iter().all(|f| f.update == Update::Add);
+            let entry = |m: &&Column| {
+                let total = total_of(&m.name, None).map_or(String::new(), |t| format!(", zusammenfassen: {t}"));
+                let (label, unit) = labelled(&m.heading);
+                let unit = unit.map_or(String::new(), |u| format!(", einheit: {}", quote(u)));
+                let update = if adds { ", aktualisieren: addieren" } else { "" };
+                format!("{}: {{typ: {}{update}{total}{unit}, bezeichnung: {}}}", m.name, quote(&m.ty.name()), quote(label))
+            };
+            let entries: Vec<String> = measures.iter().map(entry).collect();
+            text = text.and_then(|t| extend::add(&t, "kennzahlen", &entries, true));
+        }
+        match (text, extend::select(&d.sql.1, &selected)) {
+            _ if columns.is_empty() => {}
+            (Some(text), Some(sql)) => {
+                s.changes.push(Addition { file, old, new: text });
+                s.changes.push(Addition { file: d.sql.0.clone(), old: read(&d.sql.0)?, new: sql });
+                for t in traits.iter().filter(|t| !p.traits.contains_key(&t.name)) {
+                    let more = if t.month { "erlaubt: monate\n" } else { "" };
+                    s.files.push((format!("merkmale/{}.yaml", t.name), format!("merkmal: {}\ntyp: {}\nbezeichnung: {}\n{more}", t.name, t.ty.name(), quote(&t.label))));
+                }
+                also = format!(" und in '{behind}'");
+            }
+            _ => s.questions.push(format!(
+                "In die Tabelle '{behind}' kommen die neuen Spalten noch nicht, weil {} Zeilen zusammenfasst oder sich nicht von selbst ergänzen lässt. \
+                 Sollen Berichte sie zeigen? Die Schritte nennt: jssdb app suche PROJEKT SPALTE", d.sql.0)),
+        }
+        if !taken.is_empty() {
+            let names: Vec<&str> = taken.iter().map(|c| c.name.as_str()).collect();
+            s.questions.push(format!("'{behind}' hat schon Spalten mit dem Namen {}. Kommen sie dort aus etwas anderem?", names.join(", ")));
+        }
+    }
+    let others: Vec<&str> = filled.iter().skip(1).map(|(n, _)| n.as_str()).collect();
+    if !others.is_empty() {
+        s.questions.push(format!("Aus '{raw}' entstehen auch {}. Brauchen sie die neuen Spalten?", others.join(", ")));
+    }
+    if t.file != file && fits(&t.file, file).is_none() {
+        s.questions.push(format!("Die Tabelle '{raw}' liest {}, nicht {file}. Lege die neue Datei dort ab, bevor du das Projekt ausführst", t.file));
+    }
+    s.questions.insert(0, format!(
+        "Die Datei hat mehr Spalten als die Tabelle '{raw}', die es schon gibt: {headings}. Ich habe sie dort{also} ergänzt, statt ein zweites Modell anzulegen. Werden alle gebraucht? \
+         Lieferungen, die nur noch in der Datenbank stehen, haben sie nicht. Für ein eigenes Modell gib mit --name einen anderen Namen an"));
+    Ok(Some(s))
 }
 
 /// What a file has to do with SAP HR, if it can be read.
@@ -432,6 +556,39 @@ pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, S
             complete: s.complete,
             query: Some((file, s.table.sql)),
             turned: None,
+            stream: None,
+            star: None,
+        })
+    })
+}
+
+/// A model for the messages of a stream, of which some are here.
+pub fn suggest_stream(p: &Project, name: &str, (source, topic): (&str, &str), messages: &[Message], key: Option<Vec<String>>) -> Result<Suggestion, String> {
+    propose(p, name, |questions| {
+        let sample = stream::sample(messages)?;
+        if sample.others > 0 {
+            questions.push(format!("{} von {} Nachrichten sehen anders aus als die übrigen und würden aussortiert. Gehören sie dazu?", sample.others, messages.len()));
+        }
+        let of = if key.is_some() { "entitaet" } else { "thema" };
+        let key = key.unwrap_or_default();
+        if key.is_empty() {
+            questions.push("Soll nur der letzte Stand je Schlüssel gelten, etwa je Auftrag oder je Gerät? Dann mach aus den Bewegungen einen Bestand mit \
+                        'reihenfolge: nummer' und nimm 'nummer' in die Umrechnung auf".into());
+        }
+        let list = sample.list.map_or(String::new(), |l| format!("zeilen_aus: {}\n", quote(&l)));
+        let (types, heads): (Vec<_>, Vec<_>) = sample.columns.iter().map(|c| (c.1, c.0.clone())).unzip();
+        let about = sample.columns.iter().filter_map(|c| Some((c.0.clone(), c.2?))).collect();
+        let records = std::iter::once(heads).chain(sample.rows).enumerate().map(|(i, values)| Record { line: i + 1, values }).collect();
+        Ok(Found {
+            raw: format!("quelle: {source}\n{of}: {}\n{list}", quote(topic)),
+            format: Format::default(),
+            records,
+            types,
+            key,
+            complete: false,
+            query: None,
+            turned: None,
+            stream: Some(about),
             star: None,
         })
     })
@@ -451,6 +608,8 @@ struct Found {
     /// File and text.
     query: Option<(String, String)>,
     turned: Option<Turned>,
+    /// For a stream the headings that are no part of the messages, but something about them.
+    stream: Option<HashMap<String, &'static str>>,
     /// If the table reads several files: the type of what tells their names apart.
     star: Option<Type>,
 }
@@ -581,6 +740,33 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     }
     let mut s = Suggestion::default();
     let mut found = find(&mut s.questions)?;
+    let whole_number = |i: usize| match found.types.get(i).copied().flatten() {
+        Some(t) => t == Type::INTEGER || matches!(t.meaning, Meaning::Date | Meaning::Timestamp),
+        None => guess(&filled(&found.records, i), &found.format) == Type::INTEGER,
+    };
+    // Changes need a key, or nobody can say what they change.
+    let changes = if found.key.is_empty() || found.turned.is_some() { None } else { changes::find(&found.records, whole_number) };
+    let mut told = String::new();
+    if let Some(c) = &changes {
+        for (heading, field, ty) in &c.columns {
+            let at = found.records[0].values.iter().position(|h| h.trim() == heading).unwrap_or(0);
+            let own = found.types.get(at).copied().flatten().unwrap_or(Type::INTEGER).name();
+            let _ = writeln!(told, "  {field}: {{typ: {}, spalte: {}}}", quote(if ty.is_empty() { &own } else { ty }), quote(heading));
+            found.records.iter_mut().for_each(|r| _ = r.values.remove(at));
+            if at < found.types.len() {
+                found.types.remove(at);
+            }
+            found.key.retain(|k| k.trim() != heading);
+        }
+        if let Some(since) = c.since {
+            found.raw.push_str(&format!("neu_ab: {since}\n"));
+        }
+        // What is said about copies does not hold for them.
+        if found.query.is_some() && c.since.is_some() {
+            s.questions.clear();
+        }
+        s.questions.extend(c.questions.iter().cloned());
+    }
     let known = sap::fields(&found.records[0].values);
     found.types.resize(known.len(), None);
     for (ty, known) in found.types.iter_mut().zip(&known) {
@@ -692,7 +878,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
                 "Gilt eine Zeile nur von '{0}' bis '{1}', sodass Berichte sie an anderen Tagen nicht zeigen sollen? Dann ergänze tabellen/{name}.yaml um 'gilt: {{von: {0}, bis: {1}}}'. '{0}' gehört dann in den 'schluessel' und '{1}' in die 'felder'", from.name, to.name));
         }
     }
-    let kind = if !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
+    let kind = if (found.stream.is_none() || !found.key.is_empty()) && !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
     let names = |c: &[&Column]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
 
     // Reports by month are what most people want first.
@@ -718,17 +904,25 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     let restarts = restarts.filter(|_| events);
 
     // A table that only says more about one trait holds its master data.
-    let master = (restarts.is_none() && kind == Kind::State && key.len() == 1 + usize::from(gilt.is_some()) && measures.is_empty() && attributes.len() > usize::from(gilt.is_some())).then(|| {
+    // With numbers in it, only a name beside each thing says that this is no list of orders.
+    let named = || gilt.is_none() && !p.traits.contains_key(&key[0].name) && attributes.iter().any(|a| needs_owner(&a.raw) && a.distinct * 2 > key[0].distinct);
+    let master = (restarts.is_none() && kind == Kind::State && key.len() == 1 + usize::from(gilt.is_some()) && (measures.is_empty() || named()) && attributes.len() > usize::from(gilt.is_some())).then(|| {
         // A name is rarely shared. What many have in common is a group.
         let names = attributes.iter().filter(|a| a.ty == Type::TEXT && a.distinct * 2 > key[0].distinct);
-        let text = names.clone().find(|a| a.raw == "nachname").or(names.max_by_key(|a| a.distinct));
+        // What has Stammdaten itself is something else that belongs to it.
+        let names = names.filter(|a| p.traits.get(&a.name).is_none_or(|t| t.master.is_none()));
+        let first = |raw: &dyn Fn(&str) -> bool| names.clone().find(|a| raw(&a.raw));
+        let text = first(&|n| n == "nachname").or(first(&needs_owner)).or(names.clone().max_by_key(|a| a.distinct));
         let text = text.map_or(String::new(), |t| format!("text: {}\n", t.name));
         (key[0], format!("stammdaten: {name}\n{text}"))
     });
+    let mut belongs = None;
     if let Some((of, lines)) = master.as_ref().filter(|(of, _)| p.traits.contains_key(&of.name)) {
-        s.questions.push(format!(
-            "Die Datei beschreibt das Merkmal '{}'. Sollen Berichte ihre Spalten nutzen, dann ergänze merkmale/{}.yaml um: {}",
-            of.name, of.name, lines.trim_end().replace('\n', ", ")));
+        let own: Vec<&str> = attributes.iter().filter(|a| gilt.is_none_or(|(_, to)| to.name != a.name)).map(|a| a.name.as_str()).collect();
+        let (changes, question) = describe_more(p, &of.name, name, lines, &own, gilt.is_some());
+        belongs = (!changes.is_empty()).then(|| question.clone());
+        s.changes.extend(changes);
+        s.questions.push(question);
     }
     let months = |t: &Column| t.heading == MONTH && t.ty == Type::INTEGER && found.turned.as_ref().is_some_and(|f| f.dated);
     for t in &traits {
@@ -791,9 +985,17 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
                 _ => {}
             }
         }
+        if let Some(about) = found.stream.as_ref().and_then(|a| a.get(&c.heading)) {
+            let _ = writeln!(raw, "  {}: {{typ: {}, aus_nachricht: {about}}}", c.raw, quote(&c.ty.name()));
+            continue;
+        }
         // A flow map ends a plain scalar at a comma.
         let _ = writeln!(raw, "  {}: {{typ: {}, spalte: {}}}", c.raw, quote(&if c.month { Type::DATE } else { c.ty }.name()), quote(c.heading.trim()));
     }
+    if found.stream.is_some() && !columns.iter().any(|c| c.raw == "nummer") {
+        raw.push_str("  nummer: {typ: ganzzahl, aus_nachricht: nummer}\n");
+    }
+    raw.push_str(&told);
     s.files.push((format!("tabellen/{raw_table}.yaml"), raw));
 
     s.files.extend(found.query);
@@ -818,6 +1020,12 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         if !more.is_empty() {
             let _ = writeln!(table, "felder: {}", list_of(&more));
         }
+        if found.stream.is_some() {
+            table.push_str("reihenfolge: nummer\n");
+        }
+        if changes.is_some() {
+            table.push_str("geloescht: weg\n");
+        }
     } else {
         let _ = write!(table, "art: bewegungen\nmerkmale: {}\n", list_of(&[key_names.clone(), more].concat()));
     }
@@ -831,8 +1039,10 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     }
     let over = date.filter(|_| gilt.is_none()).map(|d| d.name.as_str()).or(traits.iter().find(|t| months(t)).map(|t| t.name.as_str()));
     let mut folded = Vec::new();
+    // Counted on a day, not on the days since the last one.
+    let counted = columns.iter().any(|c| c.raw == Course::DAY && c.ty == Type::DATE);
     for m in &measures {
-        let total = total_of(&m.name, over).filter(|_| m.ty.is_number());
+        let total = total_of(&m.name, over).or(over.filter(|_| counted).map(|o| format!("{{letzter: {o}}}"))).filter(|_| m.ty.is_number());
         folded.extend(total.iter().map(|t| (m.name.as_str(), t.clone())));
         let total = total.map_or(String::new(), |t| format!(", zusammenfassen: {t}"));
         let update = if kind == Kind::State { ", aktualisieren: ueberschreiben" } else { "" };
@@ -859,8 +1069,15 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     if let Some(d) = month {
         select.push(format!("  {} AS \"monat\"", month_number(&d.raw)));
     }
+    if kind == Kind::State && found.stream.is_some() {
+        select.push("  \"nummer\"".into());
+    }
+    if let Some(c) = &changes {
+        select.push(format!("  {} AS \"weg\"", c.gone));
+    }
     let more = (part == Some(sap::Part::Relations) && gilt.is_some()).then(|| sap::relations(p, name, &mut rows));
-    let only = more.as_ref().filter(|m| !m.only.is_empty()).map_or(String::new(), |m| format!("WHERE {}\n", m.only.join(" AND ")));
+    let only = more.as_ref().filter(|m| !m.only.is_empty()).map(|m| m.only.join(" AND "));
+    let only = only.or(changes.and_then(|c| c.only)).map_or(String::new(), |o| format!("WHERE {o}\n"));
     s.files.push((sql_file, format!("SELECT\n{}\nFROM {}\n{only}", select.join(",\n"), ident(&raw_table))));
     if let Some(m) = more {
         let new = m.files.into_iter().filter(|f| !s.files.iter().any(|o| o.0 == f.0)).collect::<Vec<_>>();
@@ -889,12 +1106,16 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         s.questions.extend(m.questions);
         tree = m.tree;
     }
+    if let Some(question) = belongs {
+        // Every view with the Merkmal has its columns now.
+        return Ok(with_alternative(s, &question));
+    }
     // Levels only say more about relations.
     if part != Some(sap::Part::Levels) {
         s.files.push((format!("sichten/{view}.yaml"), format!("sicht: {view}\nvereint: [{name}]\n")));
     }
 
-    if !found.complete && found.key.is_empty() {
+    if !found.complete && found.key.is_empty() && found.stream.is_none() {
         s.questions.push("Die Tabelle hat keinen Primärschlüssel, und ich habe nur ihre ersten Zeilen gelesen. Der Vorschlag kann deshalb falsch sein".into());
     }
     match kind {
@@ -903,8 +1124,19 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
             "Eine Zeile gilt von '{}' bis '{}' und ist eindeutig durch: {}. Berichte zeigen nur, was am Stichtag gilt. Stimmt das?", key[key.len() - 1].name, attributes[0].name, key_names.join(", "))),
         Kind::State => s.questions.push(format!(
             "Eine Zeile ist eindeutig durch: {}. Kommt sie noch einmal, ersetzt sie die alte. Stimmt das?", key_names.join(", "))),
+        _ if found.stream.is_some() => {}
         _ => s.questions.push(
             "Ich finde keinen eindeutigen Schlüssel. Deshalb zählt jede Zeile, auch wenn eine neue Lieferung alte Zeilen wiederholt. Stimmt das?".into()),
+    }
+    if let ([k], None, Kind::State) = (&key[..], &master, kind) && p.traits.contains_key(&k.name) && !measures.is_empty() {
+        s.questions.push(format!(
+            "Zu jedem Wert von '{0}' gibt es genau eine Zeile. Beschreiben ihre Zahlen '{0}' selbst, wie eine Größe oder ein Baujahr? Dann gehören sie als Merkmale zu dessen Stammdaten \
+             und nicht als Kennzahlen in eine eigene Tabelle", k.name));
+    }
+    if let Some((other, shared)) = (!measures.is_empty()).then(|| neighbour(p, &traits)).flatten() {
+        s.questions.push(format!(
+            "Sollen Berichte diese Zahlen neben denen aus der Sicht '{other}' zeigen? Gemeinsam ist: {}. Dann ergänze in sichten/{other}.yaml bei 'vereint' die Tabelle '{name}'. \
+             Die Sicht '{view}' und was auf ihr aufbaut, braucht es dann nicht", shared.join(", ")));
     }
     let others: Vec<_> = folded.iter().filter(|(n, _)| !is_rate(n)).map(|(n, t)| format!("{n} ({t})")).collect();
     if !others.is_empty() {
@@ -974,6 +1206,67 @@ pub fn is_figure(name: &str, ty: Type) -> bool {
     ty.is_number() && !names_something(name)
 }
 
+/// The view that shares most with a new table, apart from the time, which nearly all have.
+fn neighbour<'a>(p: &'a Project, traits: &[&Column]) -> Option<(&'a String, Vec<String>)> {
+    let own = |t: &&&Column| p.traits.get(&t.name).is_some_and(|x| x.ty == t.ty && x.derived.is_none()) && t.ty.meaning == Meaning::Plain && !t.month;
+    let shared = |view: &str| {
+        let there = p.view_columns(view).traits;
+        traits.iter().filter(own).filter(|t| !needs_owner(&t.name)).filter(|t| there.contains(&t.name)).map(|t| t.name.clone()).collect::<Vec<_>>()
+    };
+    let all = p.views.iter().filter(|(_, v)| v.query.is_none()).map(|(n, _)| (n, shared(n))).filter(|v| !v.1.is_empty());
+    all.reduce(|a, b| if b.1.len() > a.1.len() { b } else { a })
+}
+
+/// Attributes for a `Merkmal` that the project has already, from the new table `name`: what to
+/// change for them, and a question.
+fn describe_more(p: &Project, of: &str, name: &str, lines: &str, new: &[&str], over_time: bool) -> (Vec<Addition>, String) {
+    let t = &p.traits[of];
+    let read = |file: String| Some((std::fs::read_to_string(p.root.join(&file)).ok()?, file));
+    let added = lines.trim_end().replace('\n', ", ");
+    let ask = || (Vec::new(), format!("Die Datei beschreibt das Merkmal '{of}'. Sollen Berichte ihre Spalten nutzen, dann ergänze merkmale/{of}.yaml um: {added}"));
+    if t.derived.is_some() || t.attribute.is_some() {
+        return ask();
+    }
+    let Some((master, _)) = &t.master else {
+        let Some((old, file)) = read(format!("merkmale/{of}.yaml")) else { return ask() };
+        let text = format!("{}\n{lines}", old.trim_end());
+        let shown = lines.lines().find_map(|l| l.strip_prefix("text: ")).map_or(String::new(), |t| format!(" Neben seinem Wert steht in Berichten jetzt '{t}'."));
+        return (vec![Addition { file, old, new: text }], format!(
+            "Die Datei beschreibt das Merkmal '{of}', das es schon gibt. Deshalb ist '{name}' jetzt dessen 'stammdaten', und jeder Bericht mit '{of}' kennt auch: {}.{shown} Stimmt das?", new.join(", ")));
+    };
+    let Some(m) = p.tables.get(master) else { return ask() };
+    let own = crate::check::columns(m);
+    let missing: Vec<String> = new.iter().map(ToString::to_string).filter(|n| !own.contains(n)).collect();
+    if missing.is_empty() {
+        return (Vec::new(), format!("Das Merkmal '{of}' hat schon Stammdaten in '{master}', und zwar mit allen Spalten dieser Datei. Ist sie eine andere Quelle für dasselbe? Dann \
+                                     lösche die neuen Dateien wieder und nimm nur eine davon"));
+    }
+    let hand = (Vec::new(), format!("Das Merkmal '{of}' hat schon Stammdaten in '{master}'. Sollen Berichte auch {} kennen, dann nimm sie dort in 'felder' auf und verbinde \
+                                     in {} die neue Tabelle '{name}' mit LEFT JOIN", missing.join(", "), m.sql.0));
+    if over_time || m.key.len() != 1 || m.valid.is_some() || m.kind != Kind::State {
+        return hand;
+    }
+    let (Some((old, file)), Some((sql, sql_file))) = (read(format!("tabellen/{master}.yaml")), read(m.sql.0.clone())) else { return hand };
+    let Some(text) = extend::add(&old, "felder", &missing, false) else { return hand };
+    let joined = extend::join(&sql, &own, of, name, &missing);
+    (vec![Addition { file, old, new: text }, Addition { file: sql_file, old: sql, new: joined }], format!(
+        "Die Datei beschreibt das Merkmal '{of}', zu dem es in '{master}' schon Stammdaten gibt. Ich habe {} dort ergänzt, statt eine zweite Beschreibung daneben zu stellen. Was nur \
+         in der neuen Datei vorkommt und nicht in '{master}', fehlt dort weiterhin. Stimmt das?", missing.join(", ")))
+}
+
+/// With the same proposal without changes of files that are there, in case the project does not work with them.
+fn with_alternative(mut s: Suggestion, question: &str) -> Suggestion {
+    let mut plain = s.clone();
+    let files: Vec<&str> = plain.changes.iter().map(|c| c.file.as_str()).collect();
+    for q in plain.questions.iter_mut().filter(|q| *q == question) {
+        *q = format!("Die Datei beschreibt ein Merkmal, das es schon gibt. Ihre Spalten wollte ich in {} ergänzen, aber damit hätte das Modell Fehler. Dort ist \
+                      deshalb nichts geändert. Sollen Berichte sie nutzen, dann ergänze sie dort von Hand", files.join(", "));
+    }
+    plain.changes.clear();
+    s.otherwise = Some(Box::new(plain));
+    s
+}
+
 /// The month of a date as a number such as 202702.
 fn month_number(date: &str) -> String {
     let d = ident(date);
@@ -997,6 +1290,7 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
             Some("gueltig_ab") => "Gültig ab".into(),
             Some("gueltig_bis") => "Gültig bis".into(),
             Some(n) => n[..1].to_uppercase() + &n[1..].replace('_', " "),
+            None if needs_owner(&raw) => format!("{} ({table})", heading.trim()),
             None => heading.trim().to_string(),
         };
         let is_bool = !values.is_empty() && all(&values, Type::BOOL, format);
@@ -1006,6 +1300,9 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
             None if is_bool => Type::BOOL,
             None => date_type(&values, format).or_else(|| number_type(&values, format)).unwrap_or(Type::TEXT),
         };
+        // Numbers of things look like amounts, unless the project knows these very ones.
+        let listed = ty == Type::INTEGER && p.traits.get(&raw).is_some_and(|t| t.ty == Type::TEXT) && are_values_of(p, &raw, &values);
+        let ty = if listed { Type::TEXT } else { ty };
         if values.is_empty() && found.types.get(i).copied().flatten().is_none() {
             questions.push(format!("Die Spalte \"{}\" ist leer. Ich nehme Text an. Was soll darin stehen?", heading.trim()));
         }
@@ -1036,8 +1333,12 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
             true => p.traits.get(&wanted).is_some_and(|t| t.ty != ty) || is_measure(p, &wanted),
             false => p.traits.contains_key(&wanted),
         };
-        let name = if clash { free(&format!("{table}_{wanted}"), |n| used(n) || p.traits.contains_key(n) || is_measure(p, n)) } else { wanted.clone() };
-        if clash {
+        let days_across = wanted == Course::DAY && is_trait && p.reports.values().any(|r| r.course.is_some());
+        let owned = is_trait && of_sap.is_none() && ty == Type::TEXT && needs_owner(&wanted);
+        let name = if clash || days_across || owned { free(&format!("{table}_{wanted}"), |n| used(n) || p.traits.contains_key(n) || is_measure(p, n)) } else { wanted.clone() };
+        if days_across {
+            questions.push(format!("'{wanted}' heißen in Berichten mit 'verlauf' die Spalten. Deshalb nenne ich die neue Spalte '{name}'. Passt das?"));
+        } else if clash && !owned {
             questions.push(format!("'{wanted}' gibt es im Projekt schon mit anderer Bedeutung oder anderem Typ. Ich nenne die neue Spalte '{name}'. Passt das?"));
         }
         let day = |r: &Record| match value(&r.values[i], ty, format) {
@@ -1053,12 +1354,14 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
 
 /// Give columns the name of the `Merkmal` that they are under another name, or ask whether they are.
 fn share(p: &Project, table: &str, found: &Found, columns: &mut [Column], questions: &mut Vec<String>) {
-    let candidate = |c: &Column| c.is_trait && !c.month && comparable(c.ty) && !p.traits.contains_key(&c.name) && !(found.turned.is_some() && c.heading == MONTH);
+    // One without Stammdaten may have come in with another file before anybody saw what it is.
+    let open = |c: &Column| p.traits.get(&c.name).is_none_or(|t| t.master.is_none() && t.derived.is_none() && t.attribute.is_none());
+    let candidate = |c: &Column| c.is_trait && !c.month && comparable(c.ty) && open(c) && !(found.turned.is_some() && c.heading == MONTH);
     let which: Vec<usize> = (0..columns.len()).filter(|i| candidate(&columns[*i])).collect();
     let fresh: Vec<Fresh> = which.iter().map(|i| {
         let at = found.records[0].values.iter().position(|h| *h == columns[*i].heading).unwrap_or(*i);
         let values = filled(&found.records, at).iter().filter_map(|v| value(v, columns[*i].ty, &found.format)).map(|v| v.to_string()).collect();
-        Fresh { name: &columns[*i].raw, ty: columns[*i].ty, values }
+        Fresh { name: &columns[*i].raw, ty: columns[*i].ty, values, is: p.traits.contains_key(&columns[*i].name).then_some(&columns[*i].name[..]) }
     }).collect();
     let matches = matches(p, &fresh);
     for (i, m) in which.into_iter().zip(matches) {
@@ -1077,12 +1380,26 @@ fn share(p: &Project, table: &str, found: &Found, columns: &mut [Column], questi
             c.name = m.of;
             continue;
         }
-        let convert = if m.other_type { " Weil die Typen verschieden sind, muss vorher eine der beiden Spalten umgewandelt werden." } else { "" };
+        // This says it better.
+        questions.retain(|q| !(q.starts_with(&format!("'{}' gibt es im Projekt schon mit", c.raw)) && *of == c.raw));
+        let column = ident(&c.raw);
+        let (column, convert) = match m.length {
+            Some(n) => (format!("LPAD({column}, {n}, '0')"), " LPAD setzt die führenden Nullen davor, die hier fehlen."),
+            None if m.other_type => (column, " Weil die Typen verschieden sind, muss vorher eine der beiden Spalten umgewandelt werden."),
+            None => (column, ""),
+        };
+        if p.traits.contains_key(old) {
+            questions.push(format!(
+                "Das Merkmal '{old}' gibt es schon, aber ohne Stammdaten. Ist es dasselbe wie '{of}'? {values}. Wenn ja, soll es nur '{of}' geben: Schreib in \
+                 umrechnungen/{table}.sql und in jeder anderen Umrechnung mit '{old}' {column} AS {}, ersetze '{old}' in den übrigen Dateien außer den Rohdaten durch \
+                 '{of}' und lösche merkmale/{old}.yaml.{convert}", ident(of)));
+            continue;
+        }
         questions.push(format!(
             "Ist die Spalte \"{heading}\" dasselbe wie das Merkmal '{of}'? {values}. Nur mit gleichem Namen lassen sich die Daten verbinden. Wenn ja: \
              Schreib in umrechnungen/{table}.sql {} AS {}, ersetze in den anderen neuen Dateien außer tabellen/{table}_roh.yaml '{old}' durch '{of}' und lösche \
              merkmale/{old}.yaml. Zeilen mit 'stammdaten' und 'text' darin gehören dann in merkmale/{of}.yaml.{convert}",
-            ident(&c.raw), ident(of)));
+            column, ident(of)));
     }
 }
 

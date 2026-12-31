@@ -1,0 +1,181 @@
+# Betreiben
+
+Für alle, die JSSDB für andere bereitstellen: Nutzer, Rechte, Ladeläufe, Sicherungen und neue Versionen. Die Schritte benutzen das [Beispiel](README.md#das-beispiel) in dem Stand, den [Bauen mit AICA](bauen-mit-aica.md) erreicht.
+
+## Starten
+
+`jssdb app starten JSSDB-Beispiel` stellt die Seite bereit, bis du Strg+C drückst. Ohne weitere Angaben erreicht sie nur dieser Rechner, unter `http://127.0.0.1:4080`. Läuft dort schon etwas anderes, wählt `--port 4081` einen anderen Anschluss.
+
+Solange die Seite läuft, gehört ihr die Datenbank. Befehle wie `ausfuehren`, `bericht` und `sichern` melden dann, dass sie woanders geöffnet ist. Nutzer lassen sich trotzdem ändern.
+
+## Nutzer und Rollen
+
+Ohne Nutzer darf jeder, der die Seite erreicht, alles. Mit dem ersten Nutzer verlangt sie eine Anmeldung. Leg deshalb zuerst dich selbst an:
+
+```console
+$ jssdb app nutzer JSSDB-Beispiel chef --rollen alles
+'chef' ist angelegt, Rollen: alles
+Passwort: …
+Es wird nur jetzt gezeigt und lässt sich auf der Seite ändern.
+```
+
+Die Rolle `alles` gibt es immer. Andere Rollen stehen im Modell. Diese sieht nur die Region Nord, und den Wareneinsatz gar nicht:
+
+```yaml
+# rollen/vertrieb_nord.yaml
+rolle: vertrieb_nord
+berichte: [umsatz_monat, umsatz_region, umsatz_warengruppe]
+planungen: [umsatzplanung]
+werte: {region: [Nord]}
+verborgen: [einsatz]
+```
+
+```console
+$ jssdb app ausfuehren JSSDB-Beispiel
+Gespeichert.
+$ jssdb app nutzer JSSDB-Beispiel anna --rollen vertrieb_nord
+'anna' ist angelegt, Rollen: vertrieb_nord
+$ jssdb app nutzer JSSDB-Beispiel
+anna: vertrieb_nord
+chef: alles
+```
+
+- **Was keine Rolle erlaubt, ist verboten.** Mehrere Rollen ergänzen sich.
+- **`werte`** begrenzen die Zeilen, bevor summiert wird. Auch Summen verraten also nichts.
+- **`verborgen`** entfernt eine Kennzahl überall, auch aus allem, was aus ihr berechnet wird. Anna sieht deshalb auch keine Marge.
+- **Ansehen ohne Ändern:** `ansehen: [umsatzplanung]` statt `planungen`.
+- **Weitere Rechte:** `laden: ja`, `sperren: ja` und `freigeben: ja`.
+- **Eine geänderte Rolle gilt** nach dem nächsten Lauf oder Neustart. Willst du jemandem sofort etwas nehmen, ändere die Rollen der Person: `jssdb app nutzer JSSDB-Beispiel anna --rollen alles` oder eine andere.
+- **Passwort vergessen:** `--neues-passwort` vergibt ein neues. `--loeschen` entfernt die Person, ihre Planwerte bleiben.
+
+**Die Rollen schützen die Seite, nicht die Dateien.** Wer den Ordner des Projekts lesen kann, kann auch die Datenbank lesen. Gib den Ordner also nur denen frei, die alles sehen dürfen.
+
+## Für andere Rechner
+
+Andere Rechner erreichen die Seite nur verschlüsselt und nur, wenn es Nutzer gibt. Du brauchst ein Zertifikat mit Schlüssel als PEM-Dateien, zum Beispiel von eurer IT:
+
+```sh
+jssdb app starten verkauf --adresse 0.0.0.0 --port 443 --zertifikat kette.pem --schluessel schluessel.pem --sicherungen /var/backups/jssdb
+```
+
+Die Seite ist für ein Firmennetz oder VPN gemacht. Stell sie nicht offen ins Internet, sie wurde nicht von außen auf Sicherheit geprüft.
+
+Wie du daraus auf einem Linux-Server einen Dienst machst, der mit dem Rechner startet, steht Schritt für Schritt unter [Running on a server](../running-on-a-server.md). Windows als Server ist nicht erprobt.
+
+## Ein Modell ausliefern
+
+Gebaut wird auf einem anderen Rechner als dem, auf dem alle arbeiten. Das Projekt liegt in Git, und ausgeliefert wird der letzte Commit:
+
+```sh
+jssdb app ausliefern verkauf https://server.firma.de --nutzer chef
+```
+
+Der Befehl fragt nach dem Passwort. Der Server prüft das Modell, rechnet es mit seinen eigenen Daten durch und zeigt, was sich ändern würde. Mit dem Code aus dieser Antwort lieferst du wirklich aus:
+
+```sh
+jssdb app ausliefern verkauf https://server.firma.de --nutzer chef --ja 19f229e479112b4f
+```
+
+Vorher macht der Server eine Sicherung. Dafür muss er mit `--sicherungen` laufen. Daten, Nutzer und Planwerte bleiben auf dem Server, übertragen wird nur das Modell. Scheitert der Lauf, bleibt das alte Modell in Kraft.
+
+## Ladeläufe überwachen
+
+Die Seite **Ladeläufe** zeigt den aktuellen Lauf, wie frisch jede Tabelle ist und was die letzten Läufe getan haben. Von dort startest du einen Lauf oder lädst eine einzelne Tabelle neu. Sehen kann sie, wer `laden: ja` hat.
+
+![Ladeläufe mit dem Stand jeder Tabelle und den letzten Läufen](bilder/laeufe.png)
+
+Dasselbe gibt es als Befehl, solange die Seite nicht läuft:
+
+```console
+$ jssdb app laeufe JSSDB-Beispiel auftraege_roh
+Läufe, der letzte zuerst:
+    auftraege_roh aus daten/Auftraege_*.csv: 1 gelesen, 1 neu, …
+Stand der Tabellen:
+  auftraege_roh aus daten/Auftraege_*.csv: 1314 Zeilen, zuletzt geändert …
+```
+
+- **Falsche Zeilen** halten den Lauf an. Mit `falsche_zeilen: aussortieren` in der Tabelle läuft er weiter, und die Zeilen stehen mit ihrem Grund auf der Seite.
+- **Der Zeitplan** in `zeitplan.yaml` wirkt nur, solange die Seite läuft. Ein verpasster Lauf wird nach dem Start einmal nachgeholt.
+
+### Nachrichten bei Fehlern
+
+JSSDB schreibt eine Mail oder in einen Kanal von Teams, wenn ein Lauf scheitert, ausfällt oder Daten zu alt werden:
+
+```sh
+jssdb app nachricht verkauf it smtp://lader@mail.firma.de:587 --an it@firma.de --von jssdb@firma.de
+jssdb app nachricht verkauf it --testen
+```
+
+Die Nachricht nennt Projekt, Rechner und Tabelle, aber keine Werte aus den Daten. Ohne Angaben zeigt der Befehl, wer benachrichtigt wird:
+
+```console
+$ jssdb app nachricht JSSDB-Beispiel
+Niemand erfährt auf diesem Rechner von selbst, wenn Daten nicht wie geplant laden
+```
+
+Läuft JSSDB selbst nicht, kann es das niemandem melden. Lass die Adresse deshalb von eurer eigenen Überwachung prüfen. Erprobt ist der Versand mit nachgebauten Gegenstellen, noch nicht mit Teams oder Exchange.
+
+## Sichern und wiederherstellen
+
+```console
+$ jssdb app sichern JSSDB-Beispiel Sicherungen
+Gesichert und geprüft: Sicherungen/JSSDB-Beispiel-…
+```
+
+Während die Seite läuft, sichert `starten` mit `--sicherungen ORDNER` jeden Tag selbst und behält die letzten 14 Stände.
+
+Zurück geht es immer in einen neuen Ordner, das alte Projekt bleibt also unberührt:
+
+```sh
+jssdb app wiederherstellen Sicherungen/JSSDB-Beispiel-2027-01-31-020000 JSSDB-Beispiel-neu
+```
+
+- **Eine Sicherung enthält alles:** Modell, Lieferungen, Tabellen, Planwerte, Nutzer. Sie ist nicht verschlüsselt, also schütze den Ordner.
+- **Leg sie auf eine andere Platte oder einen anderen Rechner,** sonst hilft sie bei einem Defekt nicht.
+- **Nicht enthalten** sind das Zertifikat, die Passwörter von Datenbanken und die Adressen für Nachrichten.
+- **Probier das Wiederherstellen einmal aus,** bevor du es brauchst.
+
+## Eine neue Version einspielen
+
+1. Beende die Seite und mach eine Sicherung.
+2. Ersetze das Programm. Unter Windows ist vorgesehen, die neue Version darüber zu installieren, das ist aber bisher [nur in Wine erprobt](README.md#installieren). Behalte die alte.
+3. Starte die Seite wieder. Alle müssen sich neu anmelden, gespeicherte Eingaben bleiben.
+4. Erneuere in jedem Projekt, an dem mit AICA gebaut wird, die Anleitung:
+
+```console
+$ jssdb app anleitung JSSDB-Beispiel
+Geschrieben: …
+AICA fragt einmal je Anleitung, ob sie gelten soll.
+```
+
+Gibt es Probleme, geh zum alten Programm zurück. Kann es die Datenbank nicht mehr öffnen, nimm die Sicherung von vorher.
+
+## Wer hat was geändert
+
+**Protokoll** auf der Seite, für die Rolle `alles`, und dieser Befehl zeigen Änderungen an Rechten, Modell, Daten und Planungen:
+
+```console
+$ jssdb app protokoll JSSDB-Beispiel
+Nutzer 'chef' angelegt, Rollen: alles
+Nutzer 'anna' angelegt, Rollen: vertrieb_nord
+```
+
+Auf der Seite kann niemand das Protokoll ändern. Es ist aber eine Datei im Projekt: Wer dort schreiben darf, kann sie bearbeiten.
+
+## Wenn etwas nicht geht
+
+| Meldung oder Problem | Ursache und Lösung |
+|---|---|
+| `the database is open elsewhere` | Die Seite oder ein anderer Befehl benutzt die Datenbank. Lade auf der Seite oder beende sie |
+| `für andere Rechner braucht es ein Zertifikat …` | `--adresse` verlangt Zertifikat, Schlüssel und mindestens einen Nutzer |
+| Ein Lauf scheitert | Nichts ist gespeichert. Die Seite **Ladeläufe** nennt Tabelle, Datei und Zeile. Behebe die Ursache und wiederhole den Lauf |
+| Berichte zeigen keine Namen | Der Lauf warnt mit „stehen nicht in den Stammdaten“. Meist schreiben zwei Systeme Nummern verschieden, etwa mit und ohne führende Nullen |
+| Alle Nutzer haben ihr Passwort verloren | `jssdb app nutzer PROJEKT NAME --neues-passwort` auf dem Rechner, auf dem JSSDB läuft |
+| Eine Tabelle ist beschädigt | JSSDB zeigt einen Fehler statt falscher Zahlen. [So gehst du vor](../running-on-a-server.md#when-a-table-is-damaged) |
+
+## Noch nicht beschrieben
+
+Diese Abschnitte folgen, sobald die Funktionen fertig sind:
+
+- **Anmelden mit dem Firmenkonto** (Active Directory, Entra ID). Heute hat JSSDB eigene Nutzer und Passwörter.
+- **Tabellen, die größer sind als der Arbeitsspeicher.** Heute müssen alle Tabellen eines Projekts hineinpassen.

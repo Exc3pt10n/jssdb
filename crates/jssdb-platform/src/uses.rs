@@ -4,7 +4,8 @@
 use crate::check::view_query;
 use crate::database::{Origins, origins};
 use crate::functions;
-use crate::model::{Course, Grant, Kind, Project, Selection, Source, Trait, hint};
+use crate::model::{Course, Grant, Kind, Limit, Project, Selection, Source, Trait, hint};
+use crate::period::Period;
 use crate::{formula, hierarchy};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -26,7 +27,7 @@ pub enum What {
 }
 
 impl What {
-    const ALL: [What; 11] =
+    pub const ALL: [What; 11] =
         [What::Trait, What::Table, What::View, What::Hierarchy, What::Structure, What::Rates, What::Report, What::Overview, What::Planning, What::Function, What::Role];
 
     pub fn name(self) -> &'static str {
@@ -103,6 +104,8 @@ pub struct Affected {
     pub columns: BTreeSet<String>,
     pub file: String,
     pub line: usize,
+    /// The area that it belongs to.
+    pub area: Option<String>,
     /// What it depends on itself, if not what was asked for.
     pub through: Option<Part>,
 }
@@ -139,6 +142,7 @@ impl<'a> Uses<'a> {
                 let what = if p.hierarchies.contains_key(of) { What::Hierarchy } else { What::Trait };
                 u.add(Part::new(what, of), &by, &file, line);
             }
+            s.limits().for_each(|l| u.period(&l.2, &by, &file));
         }
         for (name, r) in &p.rates {
             let (by, file) = (Part::new(What::Rates, name), format!("kurse/{name}.yaml"));
@@ -151,7 +155,14 @@ impl<'a> Uses<'a> {
         u.reports();
         for (name, o) in &p.overviews {
             let (by, file) = (Part::new(What::Overview, name), format!("uebersichten/{name}.yaml"));
-            o.tiles.iter().for_each(|t| u.add(Part::new(What::Report, &t.report.0), &by, &file, t.report.1));
+            for t in &o.tiles {
+                u.add(Part::new(What::Report, &t.report.0), &by, &file, t.report.1);
+                for (f, line, limit) in &t.filters {
+                    let what = if p.hierarchies.contains_key(f) { What::Hierarchy } else { What::Trait };
+                    u.add(Part::new(what, f), &by, &file, *line);
+                    u.period(limit, &by, &file);
+                }
+            }
             o.filters.iter().for_each(|(f, line)| u.add(Part::new(What::Trait, f), &by, &file, *line));
         }
         u.plannings();
@@ -256,6 +267,13 @@ impl<'a> Uses<'a> {
         }
     }
 
+    /// The `Merkmal` that says when the year of a period begins.
+    fn period(&mut self, limit: &Limit, by: &Part, file: &str) {
+        if let Limit::Period(Period { of: (of, line), .. }) = limit && self.p.traits.contains_key(of) {
+            self.add(Part::new(What::Trait, of), by, file, *line);
+        }
+    }
+
     /// A `Merkmal` or hierarchy that is shown, with the text beside its values.
     fn shown(&mut self, view: &str, (name, line): &(String, usize), by: &Part, file: &str) {
         let p = self.p;
@@ -280,7 +298,10 @@ impl<'a> Uses<'a> {
             self.add(Part::new(What::View, view), &by, &file, r.view.1);
             let across = r.column.iter().filter(|c| c.0 != Course::DAY);
             r.rows.iter().chain(across).chain(&r.more).for_each(|t| self.shown(view, t, &by, &file));
-            r.filters.iter().for_each(|(t, line, _)| self.shown(view, &(t.clone(), *line), &by, &file));
+            for (t, line, limit) in &r.filters {
+                self.shown(view, &(t.clone(), *line), &by, &file);
+                self.period(limit, &by, &file);
+            }
             r.measures.iter().for_each(|(m, line)| self.add(Part::column(What::View, view, m), &by, &file, *line));
             for c in &r.computed {
                 for n in formula::names(c).into_iter().filter(|n| !n.contains('.') && !r.computed.iter().any(|c| c.name == *n)) {
@@ -384,6 +405,11 @@ impl<'a> Uses<'a> {
         names.iter().map(|c| Part::column(part.what, &part.name, c)).collect()
     }
 
+    /// What is built on what directly, with the file and line that say so.
+    pub fn direct(&self) -> impl Iterator<Item = (&Part, &Part, &str, usize)> {
+        self.all.iter().map(|u| (&u.of, &u.by, u.file.as_str(), u.line))
+    }
+
     /// Everything that changes if one of these does, in the order of `What`.
     pub fn affected(&self, start: &[Part]) -> Vec<Affected> {
         let mut by_origin: HashMap<&Part, Vec<&Use>> = HashMap::new();
@@ -408,6 +434,7 @@ impl<'a> Uses<'a> {
                 if !asked.contains(&whole) {
                     let entry = out.entry(whole.clone()).or_insert_with(|| Affected {
                         part: whole.clone(),
+                        area: self.p.area_of(&whole).map(String::from),
                         columns: u.by.column.iter().cloned().collect(),
                         file: u.file.clone(),
                         line: u.line,
@@ -455,19 +482,7 @@ impl<'a> Uses<'a> {
             }
             return Ok(found);
         }
-        let keys: [(What, Vec<&String>); 11] = [
-            (What::Trait, p.traits.keys().collect()),
-            (What::Table, p.tables.keys().collect()),
-            (What::View, p.views.keys().collect()),
-            (What::Hierarchy, p.hierarchies.keys().collect()),
-            (What::Structure, p.structures.keys().collect()),
-            (What::Rates, p.rates.keys().collect()),
-            (What::Report, p.reports.keys().collect()),
-            (What::Overview, p.overviews.keys().collect()),
-            (What::Planning, p.plannings.keys().collect()),
-            (What::Function, p.functions.keys().collect()),
-            (What::Role, p.roles.keys().collect()),
-        ];
+        let keys = What::ALL.map(|w| (w, p.names(w)));
         let mut found: Vec<_> = keys.iter().filter(|(_, all)| all.iter().any(|n| *n == name)).map(|(w, _)| Part::new(*w, name)).collect();
         // A Merkmal reaches its columns by itself. A Kennzahl is nothing but its columns.
         if !p.traits.contains_key(name) {
@@ -482,6 +497,25 @@ impl<'a> Uses<'a> {
     }
 }
 
+impl Project {
+    /// The names of all parts of a kind.
+    pub fn names(&self, what: What) -> Vec<&String> {
+        match what {
+            What::Trait => self.traits.keys().collect(),
+            What::Table => self.tables.keys().collect(),
+            What::View => self.views.keys().collect(),
+            What::Hierarchy => self.hierarchies.keys().collect(),
+            What::Structure => self.structures.keys().collect(),
+            What::Rates => self.rates.keys().collect(),
+            What::Report => self.reports.keys().collect(),
+            What::Overview => self.overviews.keys().collect(),
+            What::Planning => self.plannings.keys().collect(),
+            What::Function => self.functions.keys().collect(),
+            What::Role => self.roles.keys().collect(),
+        }
+    }
+}
+
 fn listed(all: impl IntoIterator<Item = String>) -> String {
     all.into_iter().collect::<Vec<_>>().join(", ")
 }
@@ -492,7 +526,8 @@ pub fn show(all: &[Affected]) -> String {
     for a in all {
         let columns = if a.columns.is_empty() { String::new() } else { format!(", nur {}", listed(a.columns.iter().cloned())) };
         let through = a.through.as_ref().map_or(String::new(), |t| format!(" (über {})", t.name));
-        let _ = writeln!(o, "  {} {}{columns}: {}:{}{through}", a.part.what.name(), a.part.name, a.file, a.line);
+        let area = a.area.as_ref().map_or(String::new(), |a| format!(" [Bereich {a}]"));
+        let _ = writeln!(o, "  {} {}{columns}: {}:{}{through}{area}", a.part.what.name(), a.part.name, a.file, a.line);
     }
     o
 }
@@ -504,7 +539,8 @@ pub fn report(p: &Project, name: &str) -> Result<String, String> {
     let mut o = String::new();
     let wholes: Vec<_> = start.iter().filter(|s| s.column.is_none()).collect();
     for s in &wholes {
-        let _ = writeln!(o, "{} {}: {}/{}.yaml", s.what.name(), s.name, s.what.folder(), s.name);
+        let area = p.area_of(s).map_or(String::new(), |a| format!(" [Bereich {a}]"));
+        let _ = writeln!(o, "{} {}: {}/{}.yaml{area}", s.what.name(), s.name, s.what.folder(), s.name);
     }
     let columns: Vec<_> = start.iter().filter(|s| s.column.is_some()).map(|s| format!("{} {}", s.what.name(), s.name)).collect();
     if !columns.is_empty() {

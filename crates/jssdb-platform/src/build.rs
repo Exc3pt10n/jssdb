@@ -1,7 +1,8 @@
 //! Turns deliveries into the tables of the model. Everything is computed first and stored last, in
 //! one step. A table takes in only new deliveries as long as nothing else has changed that it depends on.
 
-use crate::check::{broken_sql, columns};
+use self::stream::{AllPositions, Known, POSITIONS, load_stream, position_rows, read_positions};
+use crate::check::{broken_sql, columns, guides};
 use crate::csv;
 use crate::database::{query, rows_for};
 use crate::follow::{self, Delta, Part, part};
@@ -9,14 +10,17 @@ use crate::report::add;
 use crate::source::{self, Found};
 use crate::steps::{self, Progress, STEPS, Work, origin};
 use crate::connect::{Links, rows};
-use crate::model::{Journal, Kind, Origin, Planning, Project, Since, Table, Type, Update};
+use crate::model::{Journal, Kind, Origin, Planning, Project, Since, Table, Topic, Type, Update};
 use jssdb_persist::Store;
 use jssdb_storage::Table as Stored;
 use jssdb_storage::Database;
 use jssdb_types::{DataType, Field, Meaning, Value};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
+
+pub mod stream;
 
 /// Columns that `Rohdaten` have besides those of the file.
 pub const DELIVERY: &str = "ladung";
@@ -30,6 +34,16 @@ pub const ERRORS: &str = "plattform_fehler";
 
 /// Part of every definition. Raise it when the same model leads to other content than before.
 const RULES: u32 = 1;
+
+/// Whether a table becomes the same from several deliveries of a stream at once as from one after the other.
+fn any_number_at_once(raw: &Table, t: &Table, sql: &str, db: &Database) -> bool {
+    let Some(columns) = crate::database::row_by_row(sql, db) else { return false };
+    let numbered = |from: &String| raw.fields.iter().any(|f| f.name == *from && f.message == Some(crate::stream::About::Number));
+    t.order.as_ref().is_none_or(|(o, _)| columns.iter().any(|(name, from)| name == o && from.as_ref().is_some_and(numbered)))
+}
+
+/// So many rows of a stream are computed at once.
+const AT_ONCE: usize = 1 << 20;
 
 /// A larger log is folded into table files after a run.
 pub const MAX_LOG: u64 = 64 << 20;
@@ -123,6 +137,8 @@ pub enum Load<'a> {
     /// Only sources that can be asked for new rows. The model must be the one of the last run;
     /// whatever does not fit to it is loaded as usual.
     Quick,
+    /// The sources of one area, and every table that follows from them, whatever area it is in.
+    Area(&'a str),
 }
 
 impl What {
@@ -158,7 +174,7 @@ type Bases = BTreeMap<String, Basis>;
 /// Load the tables of the platform itself. Reading them cannot fail from then on. They are small, and
 /// asking again costs nothing.
 pub fn load_own(db: &Database) -> Result<(), String> {
-    let own = [STATE, ERRORS, crate::runs::RUNS, STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS];
+    let own = [STATE, ERRORS, POSITIONS, crate::runs::RUNS, STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS];
     own.iter().filter_map(|n| db.table(n)).try_for_each(|t| t.load().map_err(storage))
 }
 
@@ -194,12 +210,18 @@ fn definition(t: &Table, schema: &[Field]) -> String {
     if let Some(o) = &t.origin {
         // How far to go back changes nothing in what is there.
         text += &format!(" {:?}", (&o.source, &o.sql.1, o.since.as_ref().map(|s| &s.field)));
+        if let Some(topic) = &o.topic {
+            text += &format!(" {:?} {:?}", topic, t.fields.iter().map(|f| &f.message).collect::<Vec<_>>());
+        }
     }
     if t.turn.is_some() || t.fields.iter().any(|f| f.from_name) {
         text += &format!(" {:?}", (&t.turn, t.fields.iter().map(|f| f.from_name).collect::<Vec<_>>()));
     }
     if t.whole {
         text += " whole";
+    }
+    if t.order.is_some() || t.deleted.is_some() {
+        text += &format!(" {:?}", [&t.order, &t.deleted].map(|c| c.as_ref().map(|c| &c.0)));
     }
     if t.fields.iter().any(|f| f.from_name) {
         // With another pattern the `*` stands for something else.
@@ -304,11 +326,14 @@ pub fn fits(changes: &[Change], db: &Database) -> bool {
 }
 
 /// Add a delivery to the `Rohdaten`, if it is new, and follow changes of the model.
+#[allow(clippy::too_many_arguments)]
 fn load_raw(
     p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, links: &mut Links,
+    positions: &mut AllPositions,
 ) -> Result<Change, String> {
     let mut notes = Notes::default();
     let mut c = match &t.origin {
+        Some(o) if let Some(topic) = &o.topic => load_stream(p, (name, t), o, topic, old, &mut notes, Known { bases, errors, links, positions })?,
         Some(o) => load_from_database(p, name, t, o, old, bases, errors, &mut notes, links)?,
         None => load_delivery(p, name, t, old, bases, errors, &mut notes)?,
     };
@@ -687,35 +712,112 @@ fn load_delivery(
     done(note.into(), version + 1, table.rows(), What::All(table))
 }
 
+/// `db`, but the empty table `name` also has the columns `guides` of its query, which yields `fields`.
+pub fn with_guides(name: &str, fields: &[Field], guides: &[String], db: &Database) -> Database {
+    let mut db = db.clone();
+    if let (false, Some(t)) = (guides.is_empty(), db.table(name)) {
+        let more = fields.iter().filter(|f| guides.contains(&f.name)).map(|f| Field { nullable: true, ..f.clone() });
+        if let Ok(wide) = Stored::from_rows(t.schema().fields.iter().cloned().chain(more).collect(), &[]) {
+            db.insert(name, wide);
+        }
+    }
+    db
+}
+
+/// The row of a key, and what wrote it last.
+struct At {
+    row: usize,
+    /// A deleted row stays in its place, because a later one may bring the key back.
+    gone: bool,
+    delivery: usize,
+    order: i64,
+}
+
 /// The rows of a `Bestand`, one per key.
 struct State<'a> {
     t: &'a Table,
     schema: Vec<Field>,
     rows: Vec<Vec<Value>>,
-    /// Row and the delivery that wrote it last.
-    places: HashMap<Vec<Part>, (usize, usize)>,
+    places: HashMap<Vec<Part>, At>,
     /// Each delivery is a file of its own, such as one per year.
     series: bool,
     /// What looks as if numbers began again: how many rows of a delivery replaced others.
     restarted: Option<usize>,
 }
 
-impl State<'_> {
-    fn add(&mut self, new: &jssdb_storage::Table, delivery: usize) -> Result<(), String> {
+impl<'a> State<'a> {
+    fn new(t: &'a Table, schema: &[Field], series: bool) -> State<'a> {
+        State { t, schema: schema.to_vec(), rows: Vec::new(), places: HashMap::new(), series, restarted: None }
+    }
+
+    /// Begin with rows that are stored already.
+    fn with(mut self, rows: Vec<Vec<Value>>) -> State<'a> {
         let keys = self.t.key.len();
+        let at = |(row, r): (usize, &Vec<Value>)| (r[..keys].iter().map(part).collect(), At { row, gone: false, delivery: usize::MAX, order: 0 });
+        self.places = rows.iter().enumerate().map(at).collect();
+        self.rows = rows;
+        self
+    }
+
+    fn add(&mut self, new: &Stored, delivery: usize) -> Result<(), String> {
+        let (keys, wide) = (self.t.key.len(), self.schema.len());
         let first_measure = keys + self.t.attributes.len();
         let kept: Vec<usize> = (keys..self.schema.len()).filter(|i| *i < first_measure || self.t.fields[i - first_measure].update != Update::Add).collect();
         let (mut met, mut others) = (0, 0);
+        let guide = |c: &Option<(String, usize)>| c.as_ref().and_then(|c| new.schema().index_of(&c.0));
+        let (order, deleted) = (guide(&self.t.order), guide(&self.t.deleted));
+        let show = |fields: &[Field], row: &[Value]| {
+            let key: Vec<_> = fields.iter().zip(&row[..keys]).map(|(f, v)| format!("{} {}", f.name, f.show(v))).collect();
+            key.join(", ")
+        };
+        let mut rows: Vec<(i64, usize)> = Vec::with_capacity(new.rows());
         for r in 0..new.rows() {
-            let row: Vec<Value> = new.columns().iter().map(|c| c.get(r)).collect();
+            rows.push(match order.map(|c| new.columns()[c].get(r)) {
+                None => (0, r),
+                Some(Value::Int64(n)) => (n, r),
+                Some(_) => {
+                    let row: Vec<Value> = new.columns()[..keys].iter().map(|c| c.get(r)).collect();
+                    let name = self.t.order.as_ref().map_or("", |c| &c.0);
+                    return Err(format!("'{name}' steht in 'reihenfolge', ist aber leer zu {}", show(&self.schema, &row)));
+                }
+            });
+        }
+        rows.sort_unstable();
+        for (order, r) in rows {
+            let row: Vec<Value> = new.columns()[..wide].iter().map(|c| c.get(r)).collect();
+            let gone = deleted.is_some_and(|c| new.columns()[c].get(r) == Value::Bool(true));
             let key = row[..keys].iter().map(part).collect();
-            let (at, last) = *self.places.entry(key).or_insert((self.rows.len(), delivery));
-            if at == self.rows.len() {
-                self.rows.push(row);
-                continue;
+            let at = match self.places.entry(key) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    e.insert(At { row: self.rows.len(), gone, delivery, order });
+                    self.rows.push(row);
+                    continue;
+                }
+            };
+            // Nothing says which of them is the last.
+            let level = at.delivery == delivery && at.order == order;
+            let last = at.delivery;
+            (at.delivery, at.order) = (delivery, order);
+            let old = &mut self.rows[at.row];
+            if gone || at.gone {
+                if level && gone != at.gone {
+                    return Err(format!("in einer Lieferung ist {} gelöscht und zugleich nicht gelöscht. 'reihenfolge' muss sagen, was zuletzt gilt",
+                        show(&self.schema, &row)));
+                }
+                if !gone && !level {
+                    // The key begins anew, so nothing is added to what was there before.
+                    *old = row;
+                    at.gone = false;
+                    continue;
+                }
+                if gone {
+                    at.gone = true;
+                    continue;
+                }
             }
-            let old = &mut self.rows[at];
-            if last != delivery {
+            // What says itself what came last replaces others on purpose.
+            if last != delivery && self.t.order.is_none() {
                 let differ = |all: &[usize]| all.iter().filter(|i| old[**i] != row[**i]).count();
                 let (attributes, all) = (differ(&kept[..first_measure - keys]), differ(&kept));
                 met += 1;
@@ -728,20 +830,15 @@ impl State<'_> {
                 let adds = i >= first_measure && self.t.fields[i - first_measure].update == Update::Add;
                 if adds {
                     old[i] = add(&old[i], &v).ok_or_else(|| format!("'{}' wird zu groß", self.schema[i].name))?;
-                } else if last == delivery && old[i] != v {
-                    let show = |v: &Value, i: usize| self.schema[i].show(v);
-                    let key: Vec<_> = (0..keys).map(|k| format!("{} {}", self.schema[k].name, show(&old[k], k))).collect();
+                } else if level && old[i] != v {
+                    let f = &self.schema[i];
                     return Err(format!(
                         "in einer Lieferung stehen zu {} zwei Werte für '{}': {} und {}. Entweder fehlt dem Schlüssel ein \
-                         Merkmal, oder die Kennzahl gehört auf 'addieren'",
-                        key.join(", "), self.schema[i].name, show(&old[i], i), show(&v, i)));
+                         Merkmal, oder die Kennzahl gehört auf 'addieren', oder 'reihenfolge' muss sagen, welcher zuletzt kam",
+                        show(&self.schema, old), f.name, f.show(&old[i]), f.show(&v)));
                 } else {
                     old[i] = v;
                 }
-            }
-            // A later value of the same delivery must agree with this one.
-            if let Some(p) = self.places.get_mut(&self.rows[at][..keys].iter().map(part).collect::<Vec<_>>()) {
-                p.1 = delivery;
             }
         }
         // Corrections change some rows, or little of each. Without files to tell apart it takes more to be sure.
@@ -749,6 +846,13 @@ impl State<'_> {
             self.restarted = Some(self.restarted.unwrap_or(0) + others);
         }
         Ok(())
+    }
+
+    fn rows(mut self) -> Vec<Vec<Value>> {
+        let gone: HashSet<usize> = self.places.values().filter(|a| a.gone).map(|a| a.row).collect();
+        let mut at = 0..;
+        self.rows.retain(|_| !at.next().is_some_and(|i| gone.contains(&i)));
+        self.rows
     }
 
     fn warning(&self) -> Option<String> {
@@ -862,7 +966,12 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
     let mut input = db.clone();
     input.insert(name, empty.clone());
     let names = crate::database::describe(sql, &input).map_err(|e| wrong(e.to_string()))?.columns;
-    debug_assert_eq!(names.len(), columns(t).len());
+    let guides = guides(t);
+    debug_assert_eq!(names.len(), columns(t).len() + guides.len());
+    if !guides.is_empty() {
+        let fields = crate::database::output(sql, &input).map_err(|e| wrong(e.1))?;
+        input = with_guides(name, &fields, &guides, &input);
+    }
     let mut new = Vec::new();
     if let (true, Some(old)) = (followed, old) {
         // Raw tables have no delta, and neither has what was computed as a whole.
@@ -873,10 +982,9 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
             let rows = rows_for(name, &names, sql, &a.input).and_then(|r| a.counted(&r).map_err(storage)).map_err(wrong)?;
             let mut rows = match t.kind {
                 Kind::State => {
-                    let series = false;
-                    let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new(), series, restarted: None };
+                    let mut state = State::new(t, &schema, false);
                     state.add(&rows, 0).map_err(wrong)?;
-                    state.rows
+                    state.rows()
                 }
                 _ => rows_at(&rows, &[Range { start: 0, end: rows.rows() }])?,
             };
@@ -905,7 +1013,17 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         None => new.push(rows_for(name, &names, sql, &input).map_err(wrong)?),
         Some((r, source)) => {
             let done = last.map_or(0, |b| b.delivery);
-            for (rows, ..) in deliveries(source)?.into_iter().filter(|d| d.1 > done) {
+            let mut all: Vec<_> = deliveries(source)?.into_iter().filter(|d| d.1 > done).map(|d| d.0).collect();
+            // Where one ends says only when somebody looked, and there can be thousands of them. Together they
+            // must yield the same as one by one.
+            if p.tables[r].origin.as_ref().is_some_and(|o| o.topic.is_some()) && any_number_at_once(&p.tables[r], t, sql, &input) {
+                all.dedup_by(|next, whole| {
+                    let fits = whole.end == next.start && next.end - whole.start <= AT_ONCE;
+                    whole.end = if fits { next.end } else { whole.end };
+                    fits
+                });
+            }
+            for rows in all {
                 input.insert(r, source.select(&[rows]).map_err(storage)?);
                 new.push(rows_for(name, &names, sql, &input).map_err(wrong)?);
             }
@@ -917,19 +1035,17 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
     let mut restarted = None;
     if t.kind == Kind::State {
         let series = raw.is_some_and(|r| p.tables[r].file.contains('*'));
-        let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new(), series, restarted: None };
+        let mut state = State::new(t, &schema, series);
         if let Some(old) = base {
             let (places, rows) = affected(old, t.key.len(), &new)?;
             removed = places;
-            let key = |r: &Vec<Value>| r[..t.key.len()].iter().map(part).collect();
-            state.places = rows.iter().enumerate().map(|(i, r)| (key(r), (i, usize::MAX))).collect();
-            state.rows = rows;
+            state = state.with(rows);
         }
         for (i, rows) in new.iter().enumerate() {
             state.add(rows, i).map_err(wrong)?;
         }
         restarted = state.warning();
-        added = Stored::from_rows(schema, &state.rows).map_err(storage)?;
+        added = Stored::from_rows(schema, &state.rows()).map_err(storage)?;
     } else {
         for rows in &new {
             added.append(rows).map_err(storage)?;
@@ -943,7 +1059,11 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
     bases.insert(name.into(), now);
     let (note, what) = match base {
         None => ("neu berechnet".into(), What::All(added)),
-        Some(_) => (format!("{} Zeilen neu, {gone} geändert", added.rows() - gone), What::Part(removed, added)),
+        Some(_) => {
+            let less = gone.saturating_sub(added.rows());
+            let less = if less > 0 { format!(", {less} gelöscht") } else { String::new() };
+            (format!("{} Zeilen neu, {} geändert{less}", added.rows().saturating_sub(gone), gone.min(added.rows())), What::Part(removed, added))
+        }
     };
     Ok(Change { table: name.into(), before, after, note, warnings, work: Work::default(), what })
 }
@@ -962,25 +1082,31 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     let mut bases = stored.clone();
     let known_errors = read_errors(&db);
     let mut errors = known_errors.clone();
+    let known_positions = read_positions(&db);
+    let mut positions = known_positions.clone();
     // Another version than any before, and no known content.
     let anew = |b: &mut Basis| *b = Basis { definition: String::new(), version: b.version + 1, ..b.clone() };
     match load {
         Load::Anew => bases.values_mut().for_each(anew),
         Load::Table(name) if !p.tables.contains_key(name) => return Err(format!("die Tabelle '{name}' gibt es im Modell nicht")),
         Load::Table(name) => bases.get_mut(name).into_iter().for_each(anew),
-        Load::All | Load::Quick => {}
+        Load::All | Load::Quick | Load::Area(_) => {}
     }
     let mut changes = Vec::new();
     let mut links = Links::of(&p.root);
     let mut raw: Vec<_> = p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw).collect();
     if load == Load::Quick {
-        raw.retain(|(name, t)| t.origin.as_ref().is_some_and(|o| o.since.is_some()) || !is_present(p, name, t, &db, &bases));
+        raw.retain(|(name, t)| t.origin.as_ref().is_some_and(|o| o.is_quick()) || !is_present(p, name, t, &db, &bases));
+    }
+    if let Load::Area(area) = load {
+        let ours = |name: &str| p.area("tabellen", name).unwrap_or(crate::area::SHARED) == area;
+        raw.retain(|(name, t)| ours(name) || !is_present(p, name, t, &db, &bases));
     }
     let order = p.order().map_err(|n| format!("diese Tabellen lesen sich im Kreis: {}", n.join(", ")))?;
     progress.begin(raw.len() + order.len());
     for (name, t) in raw {
         progress.start(name, origin(t));
-        let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links)?;
+        let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links, &mut positions)?;
         progress.done(&mut c);
         c.what.apply(name, &mut db)?;
         changes.push(c);
@@ -1026,6 +1152,9 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     if errors != known_errors || db.table(ERRORS).is_none() {
         let rows: Vec<_> = errors.into_values().flatten().collect();
         changes.push(own_table(ERRORS, error_schema(), &rows, &db, "aussortierte Zeilen")?);
+    }
+    if positions != known_positions {
+        changes.push(own_table(POSITIONS, stream::schema(), &position_rows(&positions), &db, "merkt sich, was gelesen ist")?);
     }
     if bases != stored {
         changes.push(own_table(STATE, state_schema(), &base_rows(&bases), &db, "merkt sich, was verarbeitet ist")?);

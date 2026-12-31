@@ -49,7 +49,7 @@ impl<'a> Exec<'a> {
             }
             Ok((out, held))
         };
-        let mut parts = self.sort(input, keys, keep, piece)?;
+        let mut parts = self.sort(self.chunks(input)?, keys, keep, piece)?;
         if parts.len() == 1 {
             return Ok(parts.remove(0));
         }
@@ -79,12 +79,12 @@ impl<'a> Exec<'a> {
                 return Ok(vec![Chunk { len: rows.len(), cols, _held: held }]);
             }
         };
-        self.sorted(input, keys, keep, &types)
+        self.sorted(self.chunks(input)?, keys, keep, &types)
     }
 
     pub(super) fn sorted(
         &self,
-        input: &'a Node,
+        input: Vec<Chunk<'a>>,
         keys: &[SortKey],
         keep: Range<usize>,
         types: &[DataType],
@@ -112,16 +112,15 @@ impl<'a> Exec<'a> {
         Ok((rows, held))
     }
 
-    /// Sort the output of `input` and pass the rows at `keep` to `finish`, cut into
+    /// Sort some rows and pass the rows at `keep` to `finish`, cut into
     /// consecutive pieces. Returns the results in sort order.
     fn sort<T: Send>(
         &self,
-        input: &'a Node,
+        chunks: Vec<Chunk<'a>>,
         keys: &[SortKey],
         keep: Range<usize>,
         finish: impl Fn(&[Chunk<'a>], &[Entry]) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
-        let chunks = self.chunks(input)?;
         // Up to twice their size, because the lists of the buckets grow.
         let entries = 2 * size_of::<Entry>() * chunks.iter().map(|c| c.len).sum::<usize>();
         let _entries = self.memory.hold(entries)?;

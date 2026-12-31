@@ -20,7 +20,8 @@ data you cannot lose. See [known limitations](docs/known-limitations.md).
 - **Adaptive storage**: zone maps, dictionary-encoded text, numbers in 1 to 4 bytes where they fit, and layout advice from the workload.
 - **Loading** [CSV](docs/storage-design.md#loading-csv) and [Parquet](docs/storage-design.md#loading-parquet) files, also [while the server runs](docs/server.md#loading-files).
 - **[Persistence](docs/storage-design.md)**: creating and replacing tables, durable inserts, deletes and updates through a log, transactions, checkpoints, crash recovery.
-- **[Platform](docs/platform.md)**: data models, scheduled loads, reports and planning forms from text files, proposed from a CSV, Excel or Parquet file.
+- **[Platform](docs/platform.md)**: data models, scheduled loads, reports and planning forms from text files, proposed from a CSV, Excel or Parquet file, a database or a [stream of messages](docs/streams.md) (Kafka, MQTT).
+- **[Handbuch](docs/handbuch/README.md)** (German): looking at reports and planning, building with AICA, running it for others.
 - **JQIR**, a typed, versioned, validated plan format with text and binary forms.
 - **Exact float sums**: `SUM(f64)` is correctly rounded, so row order, threads, layout and device cannot
   change any result.
@@ -70,6 +71,9 @@ Windows, including the comparison with DuckDB and loading from PostgreSQL. The c
   failure does not fail the checks, because shared runners are too uneven.
 - **Release builds** and formatting. Only the [Windows setup](docs/windows-installer.md) is built and tried, when its packaging or a dependency changes.
 
+If the platform or the command line changes, a second workflow uses its pages in a real browser. How to run
+these tests is in [platform.md](docs/platform.md#testing-the-pages). They cover Chromium only.
+
 ## Documentation
 
 [Architecture](docs/architecture.md) ·
@@ -77,6 +81,7 @@ Windows, including the comparison with DuckDB and loading from PostgreSQL. The c
 [SQL](docs/sql.md) ·
 [Server](docs/server.md) ·
 [Platform](docs/platform.md) ·
+[Handbuch](docs/handbuch/README.md) (German) ·
 [Running on a server](docs/running-on-a-server.md) ·
 [Installer for Windows](docs/windows-installer.md) ·
 [PostgreSQL clients](docs/postgres.md) ·

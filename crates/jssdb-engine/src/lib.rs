@@ -8,14 +8,14 @@ mod learned;
 
 pub use calibration::calibration_run;
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with, share};
 use jssdb_gpu::{GpuEngine, GpuOutcome};
 use jssdb_jit::{JitEngine, JitOptions, JitOutcome};
 use jssdb_jqir::{Node, Plan, ValidatedPlan, build::scan, print, validate};
 use jssdb_optimizer::{
     Advisor, AdvisorConfig, BackendId, BackendKind, CalibrationConfig, CalibrationReport, Candidate,
     Choice, Estimate, Learner, LearnerConfig, ModelStore, Outcome, Recommendation, Record,
-    Statistics, TableStatistics, TelemetryLog, calibrate, estimate, unpruned_features, rewrite,
+    Statistics, TableStatistics, TelemetryLog, calibrate, estimate, unpruned_features, repeated, rewrite,
 };
 use jssdb_storage::{Database, Table};
 use jssdb_types::{Cancel, Error, Result};
@@ -206,9 +206,18 @@ impl Engine {
             return self.execute_beside(running, &plan, &db, cancel);
         }
         let mut explored = false;
-        self.load(plan, db, cancel)?;
+        let streamed = self.load(plan, db, cancel)?;
         let (better, e, on_gpu) = self.prepare(plan, db);
-        let split = Split::new(&better, db);
+        let parts = repeated(&better, db, &self.stats.read().unwrap_or_else(PoisonError::into_inner));
+        let limits = self.options.limits;
+        if let Some((rest, with_parts)) = share(&better, &parts, db, self.vectorized(threads), limits, cancel)? {
+            match self.execute_beside(running, &rest, &with_parts, cancel) {
+                // The plan as written may need less memory.
+                Err(Error::ResourceLimit(_)) => {}
+                done => return done,
+            }
+        }
+        let split = if streamed { None } else { Split::new(&better, db) };
         // What is fastest with all threads need not be so with a few. So each number of
         // threads that makes a difference learns for itself.
         let lost = usable(self.options.threads, &e).saturating_sub(usable(threads, &e));
@@ -292,9 +301,9 @@ impl Engine {
         if let Some((plan, db)) = self.recursions(plan, db, self.options.threads, cancel)? {
             return self.execute_on_with(kind, &plan, &db, cancel);
         }
-        self.load(plan, db, cancel)?;
+        let streamed = self.load(plan, db, cancel)?;
         let (better, e, on_gpu) = self.prepare(plan, db);
-        let split = Split::new(&better, db);
+        let split = if streamed { None } else { Split::new(&better, db) };
         let backend = self.id(kind, &e, self.options.threads);
         if kind != BackendKind::Vectorized && split.is_none() {
             return Ok(None);
@@ -324,15 +333,16 @@ impl Engine {
             return computed.ok().flatten().map_or(Vec::new(), |(plan, db)| self.predictions(&plan, &db));
         }
         // Whatever is wrong with the data, running the query will tell.
-        let _ = self.load(plan, db, &Cancel::new());
+        let streamed = self.load(plan, db, &Cancel::new()).unwrap_or(false);
         let (better, e, on_gpu) = self.prepare(plan, db);
-        let split = Split::new(&better, db);
+        let split = if streamed { None } else { Split::new(&better, db) };
         self.candidates(&self.adaptive(), &e, &on_gpu, split.is_some(), self.options.threads)
     }
 
     /// Load what a plan reads, and learn about columns that were not loaded when statistics were collected.
-    fn load(&self, plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> Result<()> {
-        db.load_for(plan.root(), cancel)?;
+    /// Returns whether there is too little room for all, so that only the vectorized backend can run the plan.
+    fn load(&self, plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> Result<bool> {
+        let streamed = !db.load_within(plan.root(), cancel)?.is_empty();
         let unknown = |stats: &Statistics| -> Vec<String> {
             let mut out = Vec::new();
             plan.root().each_scan(&mut |table, columns| {
@@ -345,7 +355,7 @@ impl Engine {
             out
         };
         if unknown(&self.stats.read().unwrap_or_else(PoisonError::into_inner)).is_empty() {
-            return Ok(());
+            return Ok(streamed);
         }
         let mut stats = self.stats.write().unwrap_or_else(PoisonError::into_inner);
         // Another query may have done it meanwhile.
@@ -354,7 +364,7 @@ impl Engine {
                 stats.collect(&table, t);
             }
         }
-        Ok(())
+        Ok(streamed)
     }
 
     /// The rewritten plan, its estimate, and the same for the GPU, which reads every

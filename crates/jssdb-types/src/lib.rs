@@ -245,6 +245,52 @@ impl Reading {
     }
 }
 
+/// How an f64 loses decimal places. The results are those of DuckDB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Rounding {
+    /// To an f64 with so many places, at most `decimal::MAX_SCALE`. What counts is the exact value,
+    /// and that of 2.675 is a little less. A half is rounded away from zero. Never fails.
+    Places(u8),
+    /// To a decimal with so many places: times a power of ten, then a half away from zero.
+    Decimal(u8),
+    /// To an i64, a half to the even one.
+    Whole,
+}
+
+impl Rounding {
+    pub fn output(self) -> DataType {
+        if matches!(self, Rounding::Places(_)) { DataType::Float64 } else { DataType::Int64 }
+    }
+    pub fn can_fail(self) -> bool {
+        self.output() == DataType::Int64
+    }
+    /// Fails if the result is no i64.
+    pub fn apply(self, x: f64) -> Result<Value> {
+        let whole = match self {
+            Rounding::Places(places) => return Ok(Value::Float64(to_places(x, places))),
+            Rounding::Decimal(places) => (x * decimal::power(places) as f64).round(),
+            Rounding::Whole => x.round_ties_even(),
+        };
+        // 2^63 is the first f64 that is too large.
+        let limit = -(i64::MIN as f64);
+        if whole >= -limit && whole < limit { Ok(Value::Int64(whole as i64)) } else { Err(Error::Overflow) }
+    }
+}
+
+fn to_places(x: f64, places: u8) -> f64 {
+    let power = decimal::power(places) as f64;
+    let scaled = x.abs() * power;
+    // From here on an f64 has no places left. Also NaN and infinity.
+    if scaled.is_nan() || scaled >= (1u64 << 52) as f64 {
+        return x;
+    }
+    // What the product lacks to be exact.
+    let lost = x.abs().mul_add(power, -scaled);
+    let down = scaled.floor();
+    let up = (scaled - down - 0.5) + lost >= 0.0;
+    ((down + f64::from(u8::from(up))) / power).copysign(x)
+}
+
 /// The shortest digits that read back as `x`, with exponents as in `1e+20` and `1e-05`.
 pub fn f64_text(x: f64) -> String {
     let s = match canonical_f64(x) {

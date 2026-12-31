@@ -100,10 +100,44 @@ fn conditions_inside_or_move_below_a_join() {
     check(big().filter(or(lt(0, 5), and(lt(1, 6), lt(0, 5)))), big().filter(lt(0, 5)));
     // Rows without a partner would appear if the right side of a left join lost some.
     let left = |r: Node| big().join_as(JoinKind::Left, r, on, None);
-    check(left(small()).filter(either()), big().filter(or(lt(0, 5), lt(0, 7))).join_as(JoinKind::Left, small(), on, None).filter(either()));
+    let gone = || or(and(lt(0, 5), is_null(col(3))), and(lt(0, 7), is_null(col(4))));
+    check(left(small()).filter(gone()), big().filter(or(lt(0, 5), lt(0, 7))).join_as(JoinKind::Left, small(), on, None).filter(gone()));
     // An error must not depend on where a condition is checked.
     let kept = || big().join(small(), on).filter(or(and(lt(0, 5), lt(1, 9)), and(lt(0, 5), cmp(CmpOp::Lt, plus_one(0), int(9)))));
     check(kept(), kept());
+}
+
+/// The output keeps its schema, although the column can no longer be NULL.
+fn nullable(column: usize, ty: DataType) -> Expr {
+    let yes = Expr::Literal(DataType::Bool, Value::Bool(true));
+    Expr::If(yes.into(), col(column).into(), Expr::Literal(ty, Value::Null).into())
+}
+
+#[test]
+fn a_left_join_becomes_an_inner_one_if_rows_without_a_partner_vanish() {
+    let on: &[(usize, usize)] = &[(0, 0)];
+    let left = |c| big().join_as(JoinKind::Left, small(), on, c);
+    let near = |c, v| cmp(CmpOp::Gt, col(c), float(v));
+    let sum = |n: Node| n.aggregate(vec![("a", col(0))], vec![agg("s", AggFunc::Count, Some(col(4)))]);
+    let inner = || big().join(small().filter(near(1, 1.0)), on);
+    check(sum(left(None).filter(near(4, 1.0))), sum(inner()));
+    check(
+        left(None).filter(near(4, 1.0)),
+        inner().project(vec![
+            ("a", col(0)),
+            ("b", col(1)),
+            ("x", col(2)),
+            ("k", nullable(3, DataType::Int64)),
+            ("y", nullable(4, DataType::Float64)),
+        ]),
+    );
+    // The condition of the join holds for all rows that stay.
+    check(sum(left(Some(lt(1, 9))).filter(near(4, 1.0))), sum(big().filter(lt(1, 9)).join(small().filter(near(1, 1.0)), on)));
+    // These filters keep rows without a partner, or could fail for them.
+    for f in [is_null(col(4)), or(near(4, 1.0), lt(1, 9)), and(near(4, 1.0), cmp(CmpOp::Lt, plus_one(3), int(9)))] {
+        let n = sum(left(None).filter(f));
+        check(n.clone(), n);
+    }
 }
 
 #[test]
@@ -230,8 +264,13 @@ fn a_semi_join_moves_to_where_its_key_comes_from() {
             fact().aggregate(vec![("g", col(0))], sums(1)).join_as(kind, all(), on, None),
             want(fact()).aggregate(vec![("g", col(0))], sums(1)),
         );
-        // On the right side of a left join, NULL would take the place of what is removed.
-        let kept = || dim().join_as(JoinKind::Left, fact(), on, None).join_as(kind, all(), &[(3, 0)], None);
-        check_reduced(kept(), kept());
+        // On the right side of a left join, NULL would take the place of what is removed. A
+        // semi join removes the rows without a partner anyway, which makes the join an inner one.
+        let plan = || dim().join_as(JoinKind::Left, fact(), on, None).join_as(kind, all(), &[(3, 0)], None);
+        let inner = || {
+            let fact = fact().join_as(kind, all(), &[(1, 0)], None);
+            dim().join(fact, on).project(vec![("id", col(0)), ("tag", col(1)), ("k", nullable(2, DataType::Int64)), ("v", nullable(3, DataType::Int64))])
+        };
+        check_reduced(plan(), if kind == JoinKind::Semi { inner() } else { plan() });
     }
 }

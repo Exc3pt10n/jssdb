@@ -501,13 +501,18 @@ impl<'a> Exec<'a> {
     fn estimate(&self, pipelines: &[Pipeline<'a>], few: usize, max: usize) -> Result<Option<usize>> {
         let batch = self.opts.batch;
         let mut sum = 0;
+        let mut window = Window::default();
         for p in pipelines {
+            window.leave();
+            if matches!(p.source, Source::Parts(_)) {
+                return Ok(None);
+            }
             let kept: Vec<_> = (0..p.batches(batch)).filter(|i| !p.pruned(*i, batch)).collect();
             let few = few.min(kept.len());
             let mut found = 0;
             for i in 0..few {
                 self.cancel.check()?;
-                let Some(b) = p.read(kept[i * kept.len() / few], self.opts) else { continue };
+                let Some(b) = p.read(kept[i * kept.len() / few], self.opts, &mut window)? else { continue };
                 let r = p.apply(0, b, self.opts, self.cancel, &mut |b| {
                     found += k::count(&b.sel) as usize;
                     // Any error ends it. A real one comes back when the pipeline runs.
@@ -579,8 +584,10 @@ impl<'a> Exec<'a> {
     fn build_side(&self, all: Vec<Pipeline<'a>>, types: &[Option<DataType>], probe_rows: usize) -> Result<(Vec<Vector<'a>>, Held<'a>, usize)> {
         if let [Pipeline { source: Source::Table { cols, rows, .. }, ops, .. }] = &all[..]
             && ops.is_empty()
+            && cols.iter().flatten().all(|c| !c.streamed)
         {
             // A whole table is used where it is.
+            let cols: Vec<Option<&'a Column>> = cols.iter().map(|c| c.map(|c| c.column)).collect();
             let listed = 2 * rows <= probe_rows;
             let unused = || Vector { data: Data::Unused, valid: None };
             let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| {
@@ -699,7 +706,24 @@ impl<'a> Exec<'a> {
     ) -> Result<JoinTable<'a>> {
         let types = self.types(side)?;
         let gathered: Vec<_> = types.iter().zip(read).map(|(t, r)| r.then_some(*t)).collect();
-        let (cols, mut held, count) = self.build_side(input, &gathered, probe_rows)?;
+        let rows = self.build_side(input, &gathered, probe_rows)?;
+        let known = if let [(_, c)] = on { self.int_bounds(side, *c) } else { None };
+        self.index(on, &gathered, rows, known, probe_rows, probe_types, build_types, flipped)
+    }
+
+    /// The table over some columns. `known` are bounds of the only key, if it is an integer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn index(
+        &self,
+        on: &[(usize, usize)],
+        types: &[Option<DataType>],
+        (cols, mut held, count): (Vec<Vector<'a>>, Held<'a>, usize),
+        known: Option<(i64, i64)>,
+        probe_rows: usize,
+        probe_types: Vec<Option<DataType>>,
+        build_types: Vec<Option<DataType>>,
+        flipped: bool,
+    ) -> Result<JoinTable<'a>> {
         if count >= u32::MAX as usize {
             return Err(Error::ResourceLimit("join build side exceeds 2^32 rows".into()));
         }
@@ -722,9 +746,8 @@ impl<'a> Exec<'a> {
             condition: None,
             marks: flipped.then(|| atomics!(AtomicU8, count)),
         };
-        if on.len() == 1 && types[table.build_keys[0]] == DataType::Int64 {
+        if on.len() == 1 && types[table.build_keys[0]] == Some(DataType::Int64) {
             let c = table.build_keys[0];
-            let known = self.int_bounds(side, c);
             let (min, range) = match known.map(|b| (b.0, range(b))) {
                 Some((min, range)) if range <= 2 * count as i128 => (min, range),
                 _ => self.key_range(&table.cols[c], count)?,

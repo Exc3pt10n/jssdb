@@ -9,7 +9,9 @@ mod group;
 mod join;
 mod pack;
 mod sort;
+mod spill;
 mod states;
+mod stream;
 mod window;
 
 use crate::workers::spread;
@@ -19,11 +21,12 @@ use jssdb_jqir::{
     AggFunc, Aggregate, ArithOp, CmpOp, DatePart, Expr, JoinKind, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
     node_width,
 };
-use jssdb_storage::{Column, ColumnData, Database, Decimals, Dictionary, Narrow, each_width, ZONE_ROWS, Zones, get_bit};
+use jssdb_storage::{Column, ColumnData, Database, Decimals, Dictionary, Narrow, Streamed, each_width, ZONE_ROWS, Zones, get_bit};
 use jssdb_types::{
-    BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Reading, Result, Schema, Value, canonical_f64, cmp_f64, to_text,
+    BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Reading, Result, Rounding, Schema, Value, canonical_f64, cmp_f64, to_text,
 };
 use join::JoinTable;
+use stream::{Input, Window};
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,12 +58,14 @@ pub struct VectorOptions {
     batch: usize,
     threads: usize,
     simd: SimdLevel,
+    /// See `with_spill`.
+    spill: Option<usize>,
 }
 
 impl Default for VectorOptions {
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        VectorOptions { batch: BATCH, threads, simd: SimdLevel::detect() }
+        VectorOptions { batch: BATCH, threads, simd: SimdLevel::detect(), spill: None }
     }
 }
 
@@ -71,6 +76,11 @@ impl VectorOptions {
     /// Upper bound on worker threads for one query.
     pub fn with_threads(self, threads: usize) -> Self {
         VectorOptions { threads: threads.max(1), ..self }
+    }
+    /// Use temporary files even if there is enough memory, and let each worker keep only about so
+    /// many bytes before it writes them. For tests.
+    pub fn with_spill(self, share: usize) -> Self {
+        VectorOptions { spill: Some(share), ..self }
     }
     /// The share of the threads for one of `running` queries, at least one thread.
     pub fn split(self, running: usize) -> Self {
@@ -394,6 +404,10 @@ impl<'a> Eval<'_, 'a> {
                 let a = self.eval(a)?;
                 Vector { data: self.to_text(*m, &a), valid: a.valid }
             }
+            Expr::Round(r, a) => {
+                let a = self.eval(a)?;
+                self.round(*r, a)?
+            }
             Expr::FromText(r, a) => {
                 let a = self.eval(a)?;
                 self.read(*r, &a)?
@@ -441,6 +455,39 @@ impl<'a> Eval<'_, 'a> {
             _ => "".into(),
         };
         Data::Str((0..self.batch.len).map(one).collect())
+    }
+
+    /// Only rows in use can fail.
+    fn round(&self, r: Rounding, a: Vector<'a>) -> Result<Vector<'a>> {
+        let x = |i: usize| match &a.data {
+            Data::F64(d) => d[i],
+            Data::ConstF64(c) => *c,
+            _ => unreachable!("validated operand types"),
+        };
+        let some = active(self.sel, &a.valid);
+        let n = self.batch.len;
+        let data = if r.can_fail() {
+            let mut out = vec![0i64; n];
+            let mut failed = None;
+            k::for_each_set(&some, |i| match r.apply(x(i)) {
+                Ok(Value::Int64(v)) => out[i] = v,
+                Ok(_) => unreachable!("rounded to an i64"),
+                Err(e) => failed = Some(e),
+            });
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            Data::I64(out.into())
+        } else {
+            let mut out = vec![0f64; n];
+            k::for_each_set(&some, |i| {
+                if let Ok(Value::Float64(v)) = r.apply(x(i)) {
+                    out[i] = v;
+                }
+            });
+            Data::F64(out.into())
+        };
+        Ok(Vector { data, valid: a.valid })
     }
 
     /// Only rows in use are read: another one may hold anything.
@@ -889,15 +936,17 @@ struct Pipeline<'a> {
 enum Source<'a> {
     Table {
         /// `None` for columns no operator reads.
-        cols: Vec<Option<&'a Column>>,
+        cols: Vec<Option<Input<'a>>>,
         rows: usize,
         /// Conjuncts that zone maps can refute without reading data.
-        prune: Vec<(&'a Column, CmpOp, &'a Value)>,
+        prune: Vec<(Input<'a>, CmpOp, &'a Value)>,
     },
     Chunks { chunks: Vec<Chunk<'a>>, batches: Vec<(usize, usize, usize)> },
     /// The build rows of a flipped join that found a match, or those that did not. The
     /// latter come with NULLs for these columns.
     Marked { table: Arc<JoinTable<'a>>, matched: bool, nulls: Vec<Option<DataType>> },
+    /// What did not fit into memory. One partition takes the place of one morsel.
+    Parts(Arc<dyn spill::Parts<'a> + 'a>),
 }
 
 enum Op<'a> {
@@ -920,9 +969,8 @@ fn may_match(op: CmpOp, lo: std::cmp::Ordering, hi: std::cmp::Ordering) -> bool 
     }
 }
 
-fn zones_may_match(c: &Column, op: CmpOp, v: &Value, start: usize, len: usize) -> bool {
-    let covered = start / ZONE_ROWS..(start + len).div_ceil(ZONE_ROWS);
-    match (c.zones(), v) {
+fn zones_may_match(zones: &Zones, covered: std::ops::Range<usize>, op: CmpOp, v: &Value) -> bool {
+    match (zones, v) {
         (Zones::Int64(z), Value::Int64(v)) => {
             z[covered].iter().flatten().any(|(lo, hi)| may_match(op, lo.cmp(v), hi.cmp(v)))
         }
@@ -934,7 +982,7 @@ fn zones_may_match(c: &Column, op: CmpOp, v: &Value, start: usize, len: usize) -
     }
 }
 
-/// Only integer arithmetic and the strict reading of texts can fail. A predicate using them
+/// Only integer arithmetic, the strict reading of texts and rounding to an integer can fail. A predicate using them
 /// must run on every row, because skipping a zone could hide an error.
 fn infallible(e: &Expr) -> bool {
     match e {
@@ -943,6 +991,7 @@ fn infallible(e: &Expr) -> bool {
         Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => infallible(a) && infallible(b),
         Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => infallible(a),
         Expr::FromText(r, a) => !r.strict && infallible(a),
+        Expr::Round(r, a) => !r.can_fail() && infallible(a),
         Expr::If(c, a, b) => infallible(c) && infallible(a) && infallible(b),
     }
 }
@@ -1007,6 +1056,7 @@ impl<'a> Pipeline<'a> {
             Source::Table { rows, .. } => rows.div_ceil(batch),
             Source::Chunks { batches, .. } => batches.len(),
             Source::Marked { table, .. } => table.marks().len().div_ceil(batch),
+            Source::Parts(p) => p.count() * MORSEL_BATCHES,
         }
     }
 
@@ -1020,42 +1070,56 @@ impl<'a> Pipeline<'a> {
     fn pruned(&self, i: usize, batch: usize) -> bool {
         let Source::Table { rows, prune, .. } = &self.source else { return false };
         let (start, len) = (i * batch, batch.min(rows - i * batch));
-        !prune.iter().all(|(c, op, v)| zones_may_match(c, *op, v, start, len))
+        !prune.iter().all(|(c, op, v)| c.may_match(*op, v, start, len))
     }
 
     /// Read batch `i`, or `None` if zone maps prove that no row can qualify.
-    fn read(&self, i: usize, o: VectorOptions) -> Option<Batch<'a>> {
+    fn read(&self, i: usize, o: VectorOptions, window: &mut Window) -> Result<Option<Batch<'a>>> {
         let batch = o.batch;
         if self.pruned(i, batch) {
-            return None;
+            return Ok(None);
         }
         let unused = || Vector { data: Data::Unused, valid: None };
         let (len, cols) = match &self.source {
-            Source::Marked { table, matched, nulls } => return table.marked(i * batch, batch, *matched, nulls),
+            Source::Parts(_) => unreachable!("they are run as a whole"),
+            Source::Marked { table, matched, nulls } => return Ok(table.marked(i * batch, batch, *matched, nulls)),
             Source::Table { cols, rows, .. } => {
                 let (start, len) = (i * batch, batch.min(rows - i * batch));
-                let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| read_column(c, start, len));
-                (len, cols.iter().map(read).collect())
+                window.go_to(cols, *rows, start, len)?;
+                let read = |(at, c): (usize, &Option<Input<'a>>)| match c {
+                    None => Ok(unused()),
+                    Some(c) if c.streamed => window.read(at, c.column, start, len),
+                    Some(c) => Ok(read_column(c.column, start, len)),
+                };
+                (len, cols.iter().enumerate().map(read).collect::<Result<_>>()?)
             }
             Source::Chunks { chunks, batches } => {
                 let (c, start, len) = batches[i];
                 (len, chunks[c].cols.iter().map(|v| v.slice(start, len)).collect())
             }
         };
-        Some(Batch { len, cols, sel: ones(len).into() })
+        Ok(Some(Batch { len, cols, sel: ones(len).into() }))
     }
 
     /// Pull morsels from the shared cursor until the source is exhausted.
     fn work(&self, cursor: &AtomicUsize, o: VectorOptions, cancel: &Cancel, sink: Sink<'_, 'a>) -> Result<()> {
         let total = self.batches(o.batch);
+        let mut window = Window::default();
         loop {
             let begin = cursor.fetch_add(MORSEL_BATCHES, Ordering::Relaxed);
             if begin >= total {
                 return Ok(());
             }
             cancel.check()?;
+            if let Source::Parts(p) = &self.source {
+                p.run(begin / MORSEL_BATCHES, o, &mut |b| {
+                    cancel.check()?;
+                    self.apply(0, b, o, cancel, sink)
+                })?;
+                continue;
+            }
             for i in begin..(begin + MORSEL_BATCHES).min(total) {
-                if let Some(b) = self.read(i, o) {
+                if let Some(b) = self.read(i, o, &mut window)? {
                     self.apply(0, b, o, cancel, sink)?;
                 }
             }
@@ -1143,7 +1207,7 @@ fn mark(e: &Expr, used: &mut [bool]) {
             mark(a, used);
             mark(b, used);
         }
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) => mark(a, used),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => mark(a, used),
         Expr::If(c, a, b) => [c, a, b].into_iter().for_each(|e| mark(e, used)),
     }
 }
@@ -1158,6 +1222,27 @@ struct Texts<'a> {
     literals: Vec<&'a str>,
 }
 
+impl<'a> Texts<'a> {
+    fn dictionary(&mut self, dictionary: &'a Dictionary) {
+        if !self.dictionaries.iter().any(|d| std::ptr::eq(*d, dictionary)) {
+            self.dictionaries.push(dictionary);
+        }
+    }
+
+    /// All texts of a column in memory.
+    fn add(&mut self, c: &'a Column) -> bool {
+        match c.data() {
+            ColumnData::Dictionary { dictionary, .. } => self.dictionary(dictionary),
+            // Small tables are often not worth a dictionary.
+            ColumnData::Utf8 { offsets, bytes } if offsets.len() <= MAX_LISTED => {
+                self.literals.extend(offsets.windows(2).map(|w| &bytes[w[0]..w[1]]));
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 /// The bounds of no values at all.
 const NOTHING: (i64, i64) = (i64::MAX, i64::MIN);
 
@@ -1170,23 +1255,39 @@ fn cover(a: (i64, i64), b: (i64, i64)) -> (i64, i64) {
     (a.0.min(b.0), a.1.max(b.1))
 }
 
+#[derive(Clone, Copy)]
 struct Exec<'a> {
     plan: &'a ValidatedPlan,
     db: &'a Database,
+    /// Columns to read in pieces.
+    streamed: &'a Streamed,
     memory: &'a Memory,
     opts: VectorOptions,
     /// To be checked in every long loop, about once per morsel.
     cancel: &'a Cancel,
+    /// Write to disk what does not fit into memory.
+    spill: bool,
 }
 
+/// First everything in memory, which is fastest. If that is not enough, again and with temporary files.
 pub fn run(
     plan: &ValidatedPlan,
     db: &Database,
+    streamed: &Streamed,
     memory: &Memory,
     opts: VectorOptions,
     cancel: &Cancel,
 ) -> Result<Vec<Vec<Value>>> {
-    let exec = Exec { plan, db, memory, opts, cancel };
+    let exec = Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some() };
+    match exec.run() {
+        Err(Error::ResourceLimit(_)) if !exec.spill && memory.has_refused() => Exec { spill: true, ..exec }.run(),
+        done => done,
+    }
+}
+
+/// The rows of a plan.
+fn rows(exec: &Exec) -> Result<Vec<Vec<Value>>> {
+    let (plan, memory, cancel) = (exec.plan, exec.memory, exec.cancel);
     if let Node::Sort { .. } | Node::Limit { .. } = plan.root() {
         return Ok(exec.rows(plan.root())?.0);
     }
@@ -1243,6 +1344,10 @@ fn parallel<T: Send>(threads: usize, f: impl Fn(usize) -> Result<T> + Sync) -> R
 }
 
 impl<'a> Exec<'a> {
+    fn run(&self) -> Result<Vec<Vec<Value>>> {
+        rows(self)
+    }
+
     fn schema(&self, node: &Node) -> Result<Schema> {
         node_schema(node, self.plan, self.db)
     }
@@ -1258,7 +1363,7 @@ impl<'a> Exec<'a> {
         match node {
             Node::Scan { table, columns } => {
                 let t = self.db.table(table).expect("dependencies were checked");
-                let col = |(c, used): (&usize, &bool)| used.then(|| &t.columns()[*c]);
+                let col = |(c, used): (&usize, &bool)| used.then(|| self.input(&t.columns()[*c]));
                 let cols = columns.iter().zip(used).map(col).collect();
                 let source = Source::Table { cols, rows: t.rows(), prune: vec![] };
                 Ok(vec![Pipeline { source, ops: vec![], stage: 0 }])
@@ -1296,6 +1401,10 @@ impl<'a> Exec<'a> {
                 on.iter().for_each(|(a, b)| (l[*a], r[*b]) = (true, true));
                 let mut all = self.pipelines(left, &l)?;
                 let build = self.pipelines(right, &r)?;
+                if self.spill && !on.is_empty() {
+                    let sides = (keep(&lt, &l), keep(&rt, &r));
+                    return self.rejoin((*kind, condition.as_ref()), on, (all, build), sides, (probe_types, build_types));
+                }
                 if *kind != JoinKind::Inner && self.flip_pays(&all, &build)? {
                     let swapped: Vec<_> = on.iter().map(|(a, b)| (*b, *a)).collect();
                     let rows = self.input_rows(&build);
@@ -1313,6 +1422,13 @@ impl<'a> Exec<'a> {
             Node::Union { inputs } => {
                 let all = inputs.iter().map(|n| self.pipelines(n, used)).collect::<Result<Vec<_>>>()?;
                 Ok(all.into_iter().flatten().collect())
+            }
+            Node::Aggregate { keys, aggs, input } if self.spill && !keys.is_empty() => {
+                let (shape, input) = self.shape(node, keys, aggs, input)?;
+                self.regroup(shape, &input)
+            }
+            Node::Window { partition, order, funcs, input } if self.spill && !partition.is_empty() => {
+                self.rewindow(partition, order, funcs, input)
             }
             Node::Aggregate { .. } | Node::Window { .. } | Node::Sort { .. } | Node::Limit { .. } => {
                 Ok(vec![Pipeline::chunks(self.gather(node, used)?, self.opts.batch)])
@@ -1333,10 +1449,11 @@ impl<'a> Exec<'a> {
     /// `chunks`, but columns not in `used` may be missing.
     fn gather(&self, node: &'a Node, used: &[bool]) -> Result<Vec<Chunk<'a>>> {
         match node {
-            Node::Aggregate { keys, aggs, input } => self.aggregate(node, keys, aggs, input),
-            Node::Window { partition, order, funcs, input } => self.window(partition, order, funcs, input),
+            Node::Aggregate { keys, aggs, input } if !self.spill || keys.is_empty() => self.aggregate(node, keys, aggs, input),
+            Node::Window { partition, order, funcs, input } if !self.spill || partition.is_empty() => self.window(partition, order, funcs, input),
             Node::Sort { .. } | Node::Limit { .. } => self.sorted_chunks(node),
-            Node::Scan { .. } | Node::Filter { .. } | Node::Project { .. } | Node::Join { .. } | Node::Union { .. } => {
+            Node::Scan { .. } | Node::Filter { .. } | Node::Project { .. } | Node::Join { .. } | Node::Union { .. }
+            | Node::Aggregate { .. } | Node::Window { .. } => {
                 let types: Vec<_> = self.types(node)?.into_iter().zip(used).map(|(t, u)| u.then_some(t)).collect();
                 let parts = self.fold(&self.pipelines(node, used)?, || self.collector(&types))?;
                 let chunk = |p: Collect<'a>| Chunk {
@@ -1389,7 +1506,11 @@ impl<'a> Exec<'a> {
 
     /// The rows that the pipelines read, rounded up to whole batches.
     fn input_rows(&self, pipelines: &[Pipeline<'a>]) -> usize {
-        pipelines.iter().map(|p| p.batches(self.opts.batch) * self.opts.batch).sum()
+        let rows = |p: &Pipeline| match &p.source {
+            Source::Parts(p) => p.rows(),
+            _ => p.batches(self.opts.batch) * self.opts.batch,
+        };
+        pipelines.iter().map(rows).sum()
     }
 
     /// Bounds of an integer output column, if they are easy to tell.
@@ -1407,6 +1528,9 @@ impl<'a> Exec<'a> {
         match node {
             Node::Scan { table, columns } => {
                 let column = &self.db.table(table)?.columns()[columns[c]];
+                if self.streamed.contains(column) {
+                    return stream::span(column);
+                }
                 match (&column.stats().min, &column.stats().max) {
                     (Some(Value::Int64(a)), Some(Value::Int64(b))) => Some((*a, *b)),
                     (None, None) if column.data_type() == DataType::Int64 => Some(NOTHING),
@@ -1446,20 +1570,15 @@ impl<'a> Exec<'a> {
     /// Collect where the values of a text column come from. False if that is hard to tell.
     fn texts(&self, node: &'a Node, c: usize, out: &mut Texts<'a>) -> bool {
         match node {
-            Node::Scan { table, columns } => match self.db.table(table).map(|t| t.columns()[columns[c]].data()) {
-                Some(ColumnData::Dictionary { dictionary, .. }) => {
-                    if !out.dictionaries.iter().any(|d| std::ptr::eq(*d, dictionary)) {
-                        out.dictionaries.push(dictionary);
-                    }
-                    true
+            Node::Scan { table, columns } => self.db.table(table).is_some_and(|t| {
+                let column = &t.columns()[columns[c]];
+                if !self.streamed.contains(column) {
+                    return out.add(column);
                 }
-                // Small tables are often not worth a dictionary.
-                Some(ColumnData::Utf8 { offsets, bytes }) if offsets.len() <= MAX_LISTED => {
-                    out.literals.extend(offsets.windows(2).map(|w| &bytes[w[0]..w[1]]));
-                    true
-                }
-                _ => false,
-            },
+                let Ok(Some(d)) = column.stored_dictionary() else { return false };
+                out.dictionary(d);
+                column.stored_added().is_none_or(|a| out.add(a))
+            }),
             Node::Filter { input, .. } | Node::Sort { input, .. } | Node::Limit { input, .. } => self.texts(input, c, out),
             Node::Project { exprs: from, input } | Node::Aggregate { keys: from, input, .. } => {
                 from.get(c).is_some_and(|(_, e)| self.expr_texts(e, input, out))

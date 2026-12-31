@@ -10,10 +10,11 @@ use crate::expr::{
 use crate::reduce::{Reducer, has_join};
 use crate::reorder::{build_work, is_table};
 use crate::stats::Statistics;
+use crate::strict::Strict;
 use jssdb_jqir::{
     Aggregate, Catalog, CmpOp, Expr, JoinKind, Node, Plan, ValidatedPlan, expr_field, node_schema, node_width, validate,
 };
-use jssdb_types::{DataType, Result, Schema, Value};
+use jssdb_types::{DataType, Field, Result, Schema, Value};
 
 /// Largest predicate that moving it below a projection may create.
 const MAX_PUSHED_SIZE: usize = 256;
@@ -46,7 +47,7 @@ fn run(plan: &ValidatedPlan, catalog: &dyn Catalog, stats: &Statistics, eager: O
             continue;
         }
         let r = Rewriter { plan, catalog };
-        let root = r.node(plan.root(), true).and_then(|root| {
+        let root = Strict { plan, catalog }.node(plan.root().clone(), vec![]).and_then(|n| r.node(&n, true)).and_then(|root| {
             let mut reducer = Reducer::new(plan, catalog, Estimator::new(stats, tables), eager);
             let root = if reduce {
                 let all = vec![true; node_width(&root)];
@@ -60,7 +61,7 @@ fn run(plan: &ValidatedPlan, catalog: &dyn Catalog, stats: &Statistics, eager: O
             }
             let (root, _) = r.swap_joins(root, &mut reducer)?;
             Ok(merge_projections(root))
-        });
+        }).and_then(|root| r.widen(root, plan.output_schema()));
         let Ok(mut root) = root else { continue };
         let ordered = |n: &Node| matches!(n, Node::Sort { .. } | Node::Limit { .. });
         if ordered(&root) && !ordered(plan.root()) {
@@ -91,6 +92,28 @@ impl Rewriter<'_> {
     fn both(&self, left: &Node, right: &Node) -> Result<Schema> {
         let (l, r) = (self.schema(left)?, self.schema(right)?);
         Ok(Schema::new(l.fields.into_iter().chain(r.fields).collect()))
+    }
+
+    /// Let columns be NULL that no longer can be, so that the output keeps its schema.
+    fn widen(&self, n: Node, want: &Schema) -> Result<Node> {
+        Ok(match n {
+            Node::Sort { keys, input } => Node::Sort { keys, input: self.widen(*input, want)?.into() },
+            Node::Limit { count, skip, input } => Node::Limit { count, skip, input: self.widen(*input, want)?.into() },
+            n => {
+                let now = self.schema(&n)?;
+                let differs = |(a, b): (&Field, &Field)| b.nullable && !a.nullable;
+                if !now.fields.iter().zip(&want.fields).any(differs) {
+                    return Ok(n);
+                }
+                let one = |(i, (a, b)): (usize, (&Field, &Field))| {
+                    let (yes, null) = (Expr::Literal(DataType::Bool, Value::Bool(true)), Expr::Literal(a.ty, Value::Null));
+                    let e = Expr::Column(i);
+                    (a.name.clone(), if differs((a, b)) { Expr::If(yes.into(), e.into(), null.into()) } else { e })
+                };
+                let exprs = now.fields.iter().zip(&want.fields).enumerate().map(one).collect();
+                Node::Project { exprs, input: n.into() }
+            }
+        })
     }
 
     /// `keep_order` is set at the root and below a limit.

@@ -108,9 +108,15 @@ impl Drop for Server {
 
 struct Project(PathBuf);
 
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 impl Project {
     fn new(name: &str) -> Project {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sources-{name}"));
+        let dir = std::env::temp_dir().join(format!("jssdb-sources-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         Project(dir)
     }
@@ -313,7 +319,10 @@ fn new_rows_come_every_few_seconds() {
     let runs = runs();
     assert_eq!(runs.iter().filter(|r| r.starts_with("Neue Zeilen|in Ordnung|2")).count(), 1, "{runs:?}");
     // The same goes for what they did, added up.
-    assert_eq!(p.query("SELECT neu, ergebnis FROM plattform_schritte WHERE tabelle = 'buchung_roh' ORDER BY beginn"), ["1|in Ordnung", "2|in Ordnung", "0|Fehler"]);
+    let steps = p.query("SELECT neu, ergebnis, meldung FROM plattform_schritte WHERE tabelle = 'buchung_roh' ORDER BY beginn");
+    assert!(steps.len() > 2 && steps[0].starts_with("1|in Ordnung|") && steps[1].starts_with("2|in Ordnung|"), "{steps:?}");
+    // A server that stops or starts refuses in other words than one that is gone, which makes a line of its own.
+    assert!(steps[2..].iter().all(|s| s.starts_with("0|Fehler|")) && steps.windows(2).all(|s| s[0] != s[1]), "{steps:?}");
     let all = p.ok(&["laeufe", "PROJEKT", "buchung_roh"]);
     assert!(all.contains("buchung_roh aus Quelle 'fibu': 3 Zeilen, zuletzt geändert") && all.contains("zeit bis 2027-01-05 13:00:00") && !all.contains("Fehler seit"), "{all}");
     assert!(p.load().contains("klein_roh: 2 Zeilen"));
@@ -419,6 +428,46 @@ fn values_arrive_as_they_are_and_nothing_is_changed_there() {
     file.ok(&["quelle", "PROJEKT", "fibu", &s.address("127.0.0.1")]);
     postings(&file, FIELDS);
     file.fails(&["ausfuehren", "PROJEKT"], "Lieferungen aus einer Datei");
+}
+
+/// Tables as the replication server of SAP can write them: a row that was deleted stays and says so.
+/// The names of its columns are up to whoever sets it up.
+#[test]
+fn replicated_tables_say_what_was_deleted() {
+    let Some(s) = Server::start("replicated") else { return };
+    s.sql("CREATE TABLE vbap (vbeln varchar(10), posnr varchar(6), netwr numeric(15,2), \"ZZSLTFLAG\" varchar(1), \"ZZSLTTIMESTAMP\" numeric(15,0), PRIMARY KEY (vbeln, posnr));
+        INSERT INTO vbap VALUES ('0000000001', '000010', 10.5, 'I', 20261231080000), ('0000000001', '000020', 20, 'I', 20261231080000), ('0000000002', '000010', 5, NULL, 20261231080000);
+        CREATE TABLE likp (vbeln varchar(10) PRIMARY KEY, btgew numeric(15,3), \"IUUC_OPERATION\" varchar(1), \"ZZSLT_TSTMP\" numeric(21,7));
+        INSERT INTO likp VALUES ('0000000001', 1.5, 'I', 20261231080000.1234567), ('0000000002', 2.5, 'D', 20261231080000.1234567);
+        CREATE TABLE konto (nr varchar(10) PRIMARY KEY, \"OPERATOR\" varchar(1), betrag numeric(15,2));
+        INSERT INTO konto VALUES ('1', 'I', 1), ('2', 'X', 2);
+        GRANT SELECT ON vbap, likp, konto TO leser;");
+    let p = Project::new("replicated");
+    p.ok(&["quelle", "PROJEKT", "slt", &s.address("127.0.0.1")]);
+    let said = p.ok(&["vorschlag", "PROJEKT", "vbap", "--quelle", "slt"]);
+    assert!(said.contains("Sagt die Spalte ZZSLTFLAG, ob") && said.contains("Setzt die Replikation ZZSLTTIMESTAMP bei jeder Änderung neu"), "{said}");
+    assert!(!p.0.join("merkmale/zzsltflag.yaml").exists());
+    p.load();
+    let now = "SELECT vbeln, posnr, netwr FROM vbap ORDER BY vbeln, posnr";
+    assert_eq!(p.query(now), ["0000000001|000010|10.50", "0000000001|000020|20.00", "0000000002|000010|5.00"]);
+    s.sql("UPDATE vbap SET netwr = 11, \"ZZSLTFLAG\" = 'U', \"ZZSLTTIMESTAMP\" = 20261231090000 WHERE posnr = '000010' AND vbeln = '0000000001';
+        UPDATE vbap SET \"ZZSLTFLAG\" = 'D', \"ZZSLTTIMESTAMP\" = 20261231090001 WHERE posnr = '000020';");
+    let out = p.load();
+    assert!(out.contains("neu ab"), "{out}");
+    assert_eq!(p.query(now), ["0000000001|000010|11.00", "0000000002|000010|5.00"]);
+    // The same key can come back.
+    s.sql("UPDATE vbap SET netwr = 7, \"ZZSLTFLAG\" = 'I', \"ZZSLTTIMESTAMP\" = 20261231100000 WHERE posnr = '000020'");
+    p.load();
+    assert_eq!(p.query(now), ["0000000001|000010|11.00", "0000000001|000020|7.00", "0000000002|000010|5.00"]);
+
+    // A time that is too long for a number here, so each run reads all.
+    let said = p.ok(&["vorschlag", "PROJEKT", "likp", "--quelle", "slt"]);
+    assert!(said.contains("Wandle ZZSLT_TSTMP in der Abfrage"), "{said}");
+    p.load();
+    assert_eq!(p.query("SELECT vbeln FROM likp"), ["0000000001"]);
+    // Other columns with letters are no such thing.
+    p.ok(&["vorschlag", "PROJEKT", "konto", "--quelle", "slt"]);
+    assert!(!p.read("tabellen/konto.yaml").contains("geloescht"));
 }
 
 #[test]

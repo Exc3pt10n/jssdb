@@ -51,7 +51,7 @@ Was die Abfrage nicht liefert, bleibt. Gerundet wird auf die Stellen der Kennzah
 ```yaml
 # rollen/vertrieb.yaml
 rolle: vertrieb
-berichte: [absatz_bericht]   # oder alle
+berichte: [absatz_bericht]   # oder alle, zu denen `werte` passt
 planungen: [absatzplanung]   # oder alle: ansehen und ändern
 ansehen: []                  # Planungen nur zum Ansehen, oder alle
 verborgen: []                # etwa [marge]: fehlt überall, auch was daraus berechnet ist

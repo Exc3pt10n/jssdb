@@ -47,6 +47,11 @@ pub fn model_files(root: &Path) -> Files {
     files(root).unwrap_or_else(|e| Files::from([("(nicht lesbar)".to_string(), e)]))
 }
 
+/// The files of the model of the last run, if one was written down.
+pub fn last_model(root: &Path) -> Option<Files> {
+    serde_json::from_str(&std::fs::read_to_string(root.join("zugang").join(MODEL)).ok()?).ok()
+}
+
 /// Write down how the model that is in force from now on differs from the one before, if it does.
 pub fn model(root: &Path, new: &Files, user: &str, reason: &str) -> Result<(), String> {
     let dir = root.join("zugang");
@@ -73,6 +78,28 @@ pub fn model(root: &Path, new: &Files, user: &str, reason: &str) -> Result<(), S
     })
 }
 
+/// Write down how a file in `zugang` that people edit differs from when it was last looked at.
+pub fn settings(root: &Path, name: &str, user: &str) -> Result<(), String> {
+    let dir = root.join("zugang");
+    let seen = Path::new(name).with_extension("stand").to_string_lossy().into_owned();
+    let read = |n: &str| std::fs::read_to_string(dir.join(n)).ok();
+    if read(name) == read(&seen) {
+        return Ok(());
+    }
+    guarded(&dir, || {
+        let (old, new) = (read(&seen), read(name));
+        if old == new {
+            return Ok(());
+        }
+        let part = |t: &Option<String>| t.iter().map(|t| (name.to_string(), t.clone())).collect::<Files>();
+        note(&dir, user, "rechte", &format!("Firmenanmeldung geändert\n{}", compared(&part(&old), &part(&new))))?;
+        match new {
+            Some(text) => write_private(&dir, &seen, &text),
+            None => std::fs::remove_file(dir.join(&seen)).map_err(|e| format!("{seen}: {e}")),
+        }
+    })
+}
+
 /// The files that differ, and in them the lines.
 fn compared(old: &Files, new: &Files) -> String {
     let mut out = String::new();
@@ -94,7 +121,7 @@ fn compared(old: &Files, new: &Files) -> String {
 }
 
 /// The lines that are gone or new, in the order of the file. `None` if there are too many to compare.
-fn differences<'a>(a: &'a [String], b: &'a [String]) -> Option<Vec<(char, &'a str)>> {
+pub fn differences<'a>(a: &'a [String], b: &'a [String]) -> Option<Vec<(char, &'a str)>> {
     let start = a.iter().zip(b).take_while(|(a, b)| a == b).count();
     let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(a, b)| a == b).count();
     let (a, b) = (&a[start..a.len() - end], &b[start..b.len() - end]);

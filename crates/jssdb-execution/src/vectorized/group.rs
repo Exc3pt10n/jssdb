@@ -19,29 +19,18 @@ impl<'a> Exec<'a> {
         aggs: &'a [Aggregate],
         input: &'a Node,
     ) -> Result<Vec<Chunk<'a>>> {
-        let schema = self.schema(input)?;
-        let float = |a: &Aggregate| match &a.arg {
-            Some(e) => Ok(expr_field(e, &schema)?.0 == DataType::Float64),
-            None => Ok(false),
-        };
-        let floats = aggs.iter().map(float).collect::<Result<Vec<bool>>>()?;
-        let mut used = vec![false; schema.fields.len()];
-        keys.iter().for_each(|(_, e)| mark(e, &mut used));
-        aggs.iter().filter_map(|a| a.arg.as_ref()).for_each(|e| mark(e, &mut used));
-        let p = self.pipelines(input, &used)?;
-        let types = self.types(node)?;
-        let simd = self.opts.simd;
+        let (shape, p) = self.shape(node, keys, aggs, input)?;
+        let Shape { types, key_types, arg_types, packing, .. } = &shape;
         if keys.is_empty() {
+            let floats: Vec<bool> = arg_types.iter().map(|t| *t == Some(DataType::Float64)).collect();
+            let simd = self.opts.simd;
             let mut parts = self.fold(&p, || Totals::new(aggs, &floats, simd))?.into_iter();
             let mut total = parts.next().expect("at least one worker");
             parts.for_each(|p| total.merge(p));
             let one = |(v, t): (Value, &DataType)| from_values(*t, std::iter::once(v));
-            let cols = total.finish()?.into_iter().zip(&types).map(one).collect::<Result<_>>()?;
+            let cols = total.finish()?.into_iter().zip(types).map(one).collect::<Result<_>>()?;
             return Ok(vec![Chunk { len: 1, cols, _held: Held::default() }]);
         }
-        let single_int = keys.len() == 1 && types[0] == DataType::Int64;
-        let packing = Packing::new(keys, &types, input, self);
-        let packing = packing.map(Arc::new);
         // Direct indexing pays when the slots fit in cache, or when there are
         // enough rows per slot to repay clearing the array.
         let input_rows = self.input_rows(&p);
@@ -55,20 +44,7 @@ impl<'a> Exec<'a> {
         } else {
             Router::Hash { partitions: partitions(input_rows) }
         };
-        let arg_types = aggs.iter().map(|a| a.arg.as_ref().map(|e| expr_field(e, &schema)).transpose());
-        let arg_types: Vec<_> = arg_types.map(|t| Ok(t?.map(|t| t.0))).collect::<Result<_>>()?;
-        let key_types: Vec<_> = types[..keys.len()].iter().map(|t| Some(*t)).collect();
-        // From here on, packed keys are one integer key.
-        let key_types = if packing.is_some() { vec![Some(DataType::Int64)] } else { key_types };
-        let new = |dense: Option<(i64, i64)>| {
-            let store = match dense {
-                Some((min, max)) => Store::dense(min, max),
-                None if single_int || packing.is_some() => Store::Ints { index: Slots::new(), keys: Ints::default() },
-                None => Store::Cells { index: Slots::new(), keys: key_types.iter().map(|t| Gathered::new(*t)).collect() },
-            };
-            let states = aggs.iter().zip(&arg_types).map(|(a, t)| GroupState::new(a, *t, simd)).collect();
-            Groups { key_exprs: keys, aggs, packing: packing.clone(), simd, cancel: self.cancel, store, held: self.memory.nothing(), states, ids: vec![], seen: vec![] }
-        };
+        let new = |dense| shape.groups(dense);
         let local = (small || threads == 1 && range <= input_rows as u64).then_some(bounds);
         let mut parts = self.fold(&p, || Spread {
             groups: new(local),
@@ -76,7 +52,7 @@ impl<'a> Exec<'a> {
             adaptive: threads > 1 && !small,
             scattering: matches!(router, Router::Range { .. }),
             router,
-            types: key_types.iter().chain(&arg_types).copied().collect(),
+            types: key_types.iter().chain(arg_types).copied().collect(),
             parts: vec![],
             lists: vec![],
             hashes: vec![],
@@ -85,15 +61,11 @@ impl<'a> Exec<'a> {
             expected: input_rows / threads / router.partitions() * 9 / 8,
         })?;
         if parts.len() == 1 && parts[0].parts.is_empty() {
-            return Ok(vec![parts.remove(0).groups.finish(&types)?]);
+            return Ok(vec![parts.remove(0).groups.finish(types)?]);
         }
         let merging = parts.iter_mut().map(|p| &mut p.groups);
-        let parts_keys: Vec<Vec<Vector>> = merging.map(|g| g.take_cells(&key_types)).collect();
-        for s in parts.iter_mut().flat_map(|p| &mut p.groups.states) {
-            if let GroupState::SumFloat(s) = s {
-                s.settle();
-            }
-        }
+        let parts_keys: Vec<Vec<Vector>> = merging.map(|g| g.take_cells(key_types)).collect();
+        parts.iter_mut().for_each(|p| p.groups.settle());
         // Merge by key partition, so that workers never touch the same group.
         let found: usize = parts.iter().map(|p| p.groups.len()).sum();
         let scattered = parts.iter().any(|p| !p.parts.is_empty());
@@ -131,13 +103,76 @@ impl<'a> Exec<'a> {
                 }
                 let mine = std::mem::take(&mut *rows[part].lock().expect("no worker panicked"));
                 for (cols, _held) in mine {
-                    g.absorb(cols, &key_types, &arg_types, self.opts.batch)?;
+                    g.absorb(cols, key_types, arg_types, self.opts.batch)?;
                 }
-                out.push(g.finish(&types)?);
+                out.push(g.finish(types)?);
             }
         };
         let done = spread(workers, &|| next.load(Ordering::Relaxed) < n, &work);
         Ok(done.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
+    }
+}
+
+/// What an aggregate groups and computes.
+pub(super) struct Shape<'a> {
+    keys: &'a [(String, Expr)],
+    aggs: &'a [Aggregate],
+    /// Of the output.
+    pub(super) types: Vec<DataType>,
+    /// Packed keys are one integer key.
+    pub(super) key_types: Vec<Option<DataType>>,
+    /// `None` for COUNT(*).
+    pub(super) arg_types: Vec<Option<DataType>>,
+    packing: Option<Arc<Packing<'a>>>,
+    simd: SimdLevel,
+    cancel: &'a Cancel,
+    pub(super) memory: &'a Memory,
+}
+
+impl<'a> Shape<'a> {
+    pub(super) fn integers(&self) -> bool {
+        self.key_types == [Some(DataType::Int64)]
+    }
+
+    /// No groups yet. With bounds of the only key, they are found by indexing.
+    pub(super) fn groups(&self, dense: Option<(i64, i64)>) -> Groups<'a> {
+        let store = match dense {
+            Some((min, max)) => Store::dense(min, max),
+            None if self.integers() => Store::Ints { index: Slots::new(), keys: Ints::default() },
+            None => Store::Cells { index: Slots::new(), keys: self.key_types.iter().map(|t| Gathered::new(*t)).collect() },
+        };
+        let states = self.aggs.iter().zip(&self.arg_types).map(|(a, t)| GroupState::new(a, *t, self.simd)).collect();
+        Groups {
+            key_exprs: self.keys, aggs: self.aggs, packing: self.packing.clone(), simd: self.simd, cancel: self.cancel, store,
+            held: self.memory.nothing(), states, ids: vec![], seen: vec![],
+        }
+    }
+
+    /// About what a group takes, without texts.
+    pub(super) fn width(&self) -> usize {
+        let keys: usize = self.key_types.iter().map(|t| Gathered::width(*t)).sum();
+        let states = self.aggs.iter().zip(&self.arg_types).map(|(a, t)| GroupState::width(a, *t));
+        // The index is between a third and two thirds full.
+        keys + 16 + states.sum::<usize>()
+    }
+}
+
+impl<'a> Exec<'a> {
+    /// Prepare an aggregate and its input.
+    pub(super) fn shape(&self, node: &Node, keys: &'a [(String, Expr)], aggs: &'a [Aggregate], input: &'a Node) -> Result<(Shape<'a>, Vec<Pipeline<'a>>)> {
+        let schema = self.schema(input)?;
+        let mut used = vec![false; schema.fields.len()];
+        keys.iter().for_each(|(_, e)| mark(e, &mut used));
+        aggs.iter().filter_map(|a| a.arg.as_ref()).for_each(|e| mark(e, &mut used));
+        let p = self.pipelines(input, &used)?;
+        let types = self.types(node)?;
+        let packing = if keys.is_empty() { None } else { Packing::new(keys, &types, input, self) };
+        let arg_types = aggs.iter().map(|a| a.arg.as_ref().map(|e| expr_field(e, &schema)).transpose());
+        let arg_types = arg_types.map(|t| Ok(t?.map(|t| t.0))).collect::<Result<_>>()?;
+        let key_types = types[..keys.len()].iter().map(|t| Some(*t)).collect();
+        let key_types = if packing.is_some() { vec![Some(DataType::Int64)] } else { key_types };
+        let (simd, cancel, memory) = (self.opts.simd, self.cancel, self.memory);
+        Ok((Shape { keys, aggs, types, key_types, arg_types, packing: packing.map(Arc::new), simd, cancel, memory }, p))
     }
 }
 
@@ -147,7 +182,7 @@ const MIN_PARALLEL_MERGE: usize = 20_000;
 const MAX_PARTITIONS: usize = 128;
 
 /// The same on every worker, unlike the hashes of their tables.
-const SHARED: IntHash = IntHash(0x2545_f491_4f6c_dd1d);
+pub(super) const SHARED: IntHash = IntHash(0x2545_f491_4f6c_dd1d);
 
 /// Finds a group by the hash of its key. Open addressing; a slot holds the high half of
 /// the hash, which also decides where to look first, and the group id plus one.
@@ -245,7 +280,7 @@ impl Store<'_> {
 
 /// Call `f` with row and key of each live row.
 #[inline(always)]
-fn each_key(v: &Vector, live: &[u64], mut f: impl FnMut(usize, Option<i64>)) {
+pub(super) fn each_key(v: &Vector, live: &[u64], mut f: impl FnMut(usize, Option<i64>)) {
     match v {
         Vector { data: Data::I64(d), valid: None } => k::for_each_set(live, |i| f(i, Some(d[i]))),
         v => k::for_each_set(live, |i| f(i, int_at(v, i))),
@@ -253,7 +288,7 @@ fn each_key(v: &Vector, live: &[u64], mut f: impl FnMut(usize, Option<i64>)) {
 }
 
 /// Hash the keys of the live rows. Equal keys, of which NULL is one, have equal hashes.
-fn hash_cells(keys: &[Vector], len: usize, live: &[u64], hash: &IntHash, out: &mut Vec<u64>) {
+pub(super) fn hash_cells(keys: &[Vector], len: usize, live: &[u64], hash: &IntHash, out: &mut Vec<u64>) {
     use std::hash::Hasher;
     out.clear();
     out.resize(len, hash.0);
@@ -325,7 +360,7 @@ impl Gathered<'_> {
     }
 }
 
-struct Groups<'a> {
+pub(super) struct Groups<'a> {
     key_exprs: &'a [(String, Expr)],
     aggs: &'a [Aggregate],
     /// How the one key in `store` was made of `key_exprs`.
@@ -333,14 +368,23 @@ struct Groups<'a> {
     simd: SimdLevel,
     cancel: &'a Cancel,
     store: Store<'a>,
-    held: Held<'a>,
+    pub(super) held: Held<'a>,
     states: Vec<GroupState>,
     ids: Vec<u32>,
     seen: Vec<Seen<'a>>,
 }
 
 impl<'a> Groups<'a> {
-    fn len(&self) -> usize {
+    /// Needed before sums are read.
+    pub(super) fn settle(&mut self) {
+        for s in &mut self.states {
+            if let GroupState::SumFloat(s) = s {
+                s.settle();
+            }
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
         match &self.store {
             Store::Dense { keys, .. } | Store::Ints { keys, .. } => keys.keys.len(),
             Store::Cells { keys, .. } => keys[0].len,
@@ -458,7 +502,7 @@ impl<'a> Groups<'a> {
 
     /// Take the keys out if they are columns, to look up many at once. Their memory
     /// stays counted.
-    fn take_cells(&mut self, types: &[Option<DataType>]) -> Vec<Vector<'a>> {
+    pub(super) fn take_cells(&mut self, types: &[Option<DataType>]) -> Vec<Vector<'a>> {
         let Store::Cells { keys, .. } = &mut self.store else { return vec![] };
         let one = |(k, t): (&mut Gathered<'a>, &Option<DataType>)| {
             // The length still tells the number of groups.
@@ -470,7 +514,7 @@ impl<'a> Groups<'a> {
 
     /// Group ids by partition. Equal keys land in equal partitions everywhere. `cells`
     /// are the keys if they were taken out.
-    fn route(&self, cells: &[Vector], router: Router) -> Result<Vec<Vec<u32>>> {
+    pub(super) fn route(&self, cells: &[Vector], router: Router) -> Result<Vec<Vec<u32>>> {
         let mut out = vec![Vec::new(); router.partitions()];
         let mut hashes = vec![];
         if !cells.is_empty() && router.partitions() > 1 {
@@ -489,7 +533,7 @@ impl<'a> Groups<'a> {
 
     /// Fold the listed groups of another worker into this table. `cells` are its keys if
     /// they were taken out.
-    fn merge(&mut self, other: &Self, cells: &[Vector<'a>], groups: &[u32]) -> Result<()> {
+    pub(super) fn merge(&mut self, other: &Self, cells: &[Vector<'a>], groups: &[u32]) -> Result<()> {
         let mut ids = vec![];
         for some in groups.chunks(BATCH) {
             self.cancel.check()?;
@@ -515,7 +559,7 @@ impl<'a> Groups<'a> {
         self.count()
     }
 
-    fn finish(mut self, types: &[DataType]) -> Result<Chunk<'a>> {
+    pub(super) fn finish(mut self, types: &[DataType]) -> Result<Chunk<'a>> {
         let (len, width) = (self.len(), self.key_exprs.len());
         self.held.add(len * types.iter().map(|t| Gathered::width(Some(*t))).sum::<usize>())?;
         self.cancel.check()?;
@@ -545,11 +589,11 @@ impl<'a> Groups<'a> {
     }
 }
 
-type Inputs<'a> = (Vec<Vector<'a>>, Vec<Option<Vector<'a>>>);
+pub(super) type Inputs<'a> = (Vec<Vector<'a>>, Vec<Option<Vector<'a>>>);
 
 impl<'a> Groups<'a> {
     /// Evaluate the keys and aggregate arguments of a batch.
-    fn inputs(&mut self, b: &Batch<'a>) -> Result<Inputs<'a>> {
+    pub(super) fn inputs(&mut self, b: &Batch<'a>) -> Result<Inputs<'a>> {
         let ev = Eval { batch: b, sel: &b.sel, simd: self.simd };
         let mut keys = self.key_exprs.iter().map(|(_, e)| ev.eval(e)).collect::<Result<Vec<_>>>()?;
         if let Some(p) = &self.packing {
@@ -559,7 +603,7 @@ impl<'a> Groups<'a> {
         Ok((keys, args.collect::<Result<_>>()?))
     }
 
-    fn update(&mut self, len: usize, sel: &[u64], (kv, args): &Inputs<'a>) -> Result<()> {
+    pub(super) fn update(&mut self, len: usize, sel: &[u64], (kv, args): &Inputs<'a>) -> Result<()> {
         let mut ids = std::mem::take(&mut self.ids);
         ids.clear();
         ids.resize(len, 0);
@@ -576,7 +620,7 @@ impl<'a> Groups<'a> {
     }
 
     /// Aggregate rows that a worker scattered into this partition.
-    fn absorb(
+    pub(super) fn absorb(
         &mut self,
         cols: Vec<Gathered<'a>>,
         keys: &[Option<DataType>],
@@ -607,7 +651,7 @@ impl<'a> Groups<'a> {
 
 /// Assigns keys to partitions, identically on every worker.
 #[derive(Clone, Copy)]
-enum Router {
+pub(super) enum Router {
     Hash { partitions: usize },
     /// Partition `(key - min) >> shift`, so each covers a small dense range.
     Range { min: i64, max: i64, shift: u32 },
@@ -633,7 +677,7 @@ impl Router {
         Some((low as i64, high as i64))
     }
     #[inline]
-    fn int(self, key: Option<i64>) -> usize {
+    pub(super) fn int(self, key: Option<i64>) -> usize {
         match self {
             Router::Hash { .. } => {
                 self.hashed(SHARED.hash_one(key.unwrap_or(0) ^ i64::from(key.is_none())))
@@ -645,7 +689,7 @@ impl Router {
     }
     /// For a hash that is the same on every worker.
     #[inline]
-    fn hashed(self, h: u64) -> usize {
+    pub(super) fn hashed(self, h: u64) -> usize {
         (((h >> 32) * self.partitions() as u64) >> 32) as usize
     }
 }

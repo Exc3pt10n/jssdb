@@ -156,8 +156,8 @@ Everything else is as for other writes: all rows of a file are stored or none, a
 
 - **Others can write while the file is read.** Only storing the rows takes a turn. If the table got other columns
   meanwhile, the statement fails and changes nothing.
-- **Files are loaded one after the other**, since each uses all cores. `--memory` does not limit loading: the content of the
-  file has to fit into memory beside the tables, and with `COPY` the table exists twice for a moment.
+- **Files are loaded one after the other**, since each uses all cores. `--memory` does not limit loading, but `--cache` does:
+  what does not fit into two thirds of it [goes to a temporary file](storage-design.md#loading-on-demand).
 - `query_timeout` includes reading the file, so very large ones may need a higher `--timeout`.
 - In a [transaction](#transactions) `COPY` works like `INSERT`, so `DELETE` and `COPY` can exchange the rows of several tables at once.
   So can `CREATE OR REPLACE TABLE ... AS FROM`, which does not need the log.
@@ -245,7 +245,7 @@ protects from pages, not from programs, and a proxy that puts HTTP in front of t
 | `write_timeout` | 30 s | for each write, not for the whole response |
 | `query_timeout` | 5 min | from the complete request to the finished result; `None` for no limit |
 | `max_result_rows` | 1,000,000 | more is an error, never a cut-off result |
-| `cache_bytes` | no limit; `jssdb serve`: half of the memory | columns of table files that stay in memory between queries, see below |
+| `cache_bytes` | no limit; `jssdb serve`: half of the memory | columns of table files that stay in memory between queries, see below; for a query that needs more, see [reading in pieces](storage-design.md#loading-on-demand) |
 | `limits`, `backend` | engine defaults | 2 GiB of memory per query, `jssdb serve --memory MIB` |
 
 An announced size never causes an allocation by itself.

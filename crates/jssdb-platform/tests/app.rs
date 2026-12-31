@@ -150,7 +150,7 @@ fn an_english_ticket_file_becomes_another_model() {
     f.ok(&["ausfuehren", "@p"]);
     let sql = "SELECT a.team, SUM(t.minutes) FROM tickets t JOIN agenten a ON a.agent = t.agent GROUP BY a.team ORDER BY a.team";
     assert_eq!(f.query(sql), ["A|42", "B|45"]);
-    assert!(f.app(&["vorschlag", "@p", "@agenten.csv"]).unwrap_err().contains("gibt es im Projekt schon"));
+    assert!(f.app(&["vorschlag", "@p", "@agenten.csv"]).unwrap_err().contains("weitere Lieferung der Tabelle 'agenten_roh'"));
 }
 
 #[test]
@@ -183,7 +183,7 @@ fn columns_that_mean_the_same_get_one_name() {
     f.write("Kunden.csv", customers);
     let out = f.ok(&["vorschlag", "@p", "@Kunden.csv"]);
     assert!(out.contains("halte ich für das Merkmal 'kunde'") && out.contains("3 Werte kommen in beiden vor (hier gibt es 4 verschiedene, dort 3)"), "{out}");
-    assert!(out.contains("ergänze merkmale/kunde.yaml um: stammdaten: kunden"), "{out}");
+    assert!(f.read("p/merkmale/kunde.yaml").contains("\nstammdaten: kunden\n"), "{out}");
     assert!(f.read("p/umrechnungen/kunden.sql").contains("\"kunden_nr\" AS \"kunde\"") && !f.0.join("p/merkmale/kunden_nr.yaml").exists());
 
     // Only the values say so: that is a question, and its answer works as described.
@@ -484,7 +484,7 @@ fn assistants_get_a_guide_whose_examples_work() {
     let planning = std::fs::read_to_string(f.0.join("p/.agents/skills/jssdb-planung/SKILL.md")).unwrap();
     let beside = |file: &str| std::fs::read_to_string(path.with_file_name(file)).unwrap();
     // AICA loads at most this many characters at once.
-    assert!([&guide, &planning, &beside("quellen.md"), &beside("stichtage.md"), &beside("strukturen.md")].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
+    assert!([&guide, &planning, &beside("bereiche.md"), &beside("quellen.md"), &beside("stichtage.md"), &beside("strukturen.md")].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
     f.write(&format!("p/{GUIDE}"), "alt");
     f.write("noch.csv", "Kunde,Betrag\nA,1\n");
     f.ok(&["vorschlag", "@p", "@noch.csv"]);
@@ -1160,7 +1160,7 @@ fn the_page_shows_what_runs_did() {
     assert!(ask("POST", "/api/ausfuehren", "tabelle=absatz_roh").contains("200 OK"));
     assert_ne!(state(), before);
     let all = ask("GET", "/api/laeufe", "");
-    assert!(all.contains("\"anlass\":\"Seite\"") && all.contains("neu eingelesen"), "{all}");
+    assert!(all.contains("\"anlass\":\"Seite, nur absatz_roh\"") && all.contains("neu eingelesen"), "{all}");
     assert!(ask("GET", "/api/laeufe?anzahl=1", "").contains("\"mehr\":true"));
     assert!(ask("POST", "/api/ausfuehren", "tabelle=nichts").contains("'nichts' gibt es im Modell nicht"));
 
@@ -1581,12 +1581,12 @@ fn reports_use_master_data() {
     let f = sales();
     f.write("produkte.csv", "Produkt-Nr;Name;Gruppe\n0010;Schraube M4;Verbinder\n0020;Mutter M4;Verbinder\n0030;Hammer;Werkzeug\n");
     let out = f.ok(&["vorschlag", "@p", "@produkte.csv"]);
-    assert!(out.contains("ergänze merkmale/produkt_nr.yaml um: stammdaten: produkte, text: name"), "{out}");
-    f.change("p/merkmale/produkt_nr.yaml", "typ:", "stammdaten: produkte\ntext: name\ntyp:");
+    assert!(f.read("p/merkmale/produkt_nr.yaml").contains("\nstammdaten: produkte\ntext: produkte_name\n") && out.contains("steht in Berichten jetzt 'produkte_name'"), "{out}");
     // The group has master data of its own.
     f.write("gruppen.csv", "Gruppe;Bereich\nVerbinder;Metall\nWerkzeug;Handel\n");
     f.ok(&["vorschlag", "@p", "@gruppen.csv"]);
-    f.change("p/merkmale/gruppe.yaml", "typ:", "stammdaten: gruppen\ntyp:");
+    let group = f.read("p/merkmale/gruppe.yaml");
+    f.write("p/merkmale/gruppe.yaml", group.replace("text: bereich\n", ""));
     let report = "bericht: b\nsicht: absatz_sicht\nzeilen: [bereich, gruppe, produkt_nr]\nspalten: region\nkennzahlen: [menge]\nzwischensummen: ja\n";
     f.write("p/berichte/b.yaml", report);
     f.write("p/daten/absatz.csv", format!("{SALES}09.02.2027;0040;Neu;Nord;3;1,00\n"));
@@ -1613,11 +1613,11 @@ Gesamt: menge 359
     assert_eq!(m.lines.iter().map(|l| l.2.actual).collect::<Vec<_>>(), [Some(356), Some(3)]);
     drop(store);
 
-    f.change("p/merkmale/produkt_nr.yaml", "text: name", "text: nam");
+    f.change("p/merkmale/produkt_nr.yaml", "text: produkte_name", "text: produkte_nam");
     f.change("p/merkmale/gruppe.yaml", "stammdaten: gruppen", "stammdaten: absatz");
     let e = f.app(&["pruefen", "@p"]).unwrap_err();
-    assert!(e.contains("'nam' steht nicht in 'felder' der Tabelle 'produkte', meinst du 'name'?"), "{e}");
-    assert!(e.contains("merkmale/gruppe.yaml:2: Stammdaten müssen ein Bestand mit dem Schlüssel [gruppe] sein"), "{e}");
+    assert!(e.contains("'produkte_nam' steht nicht in 'felder' der Tabelle 'produkte', meinst du 'produkte_name'?"), "{e}");
+    assert!(e.contains("merkmale/gruppe.yaml:4: Stammdaten müssen ein Bestand mit dem Schlüssel [gruppe] sein"), "{e}");
 }
 
 #[test]
@@ -1960,9 +1960,9 @@ fn figures_are_hidden_everywhere() {
     let get = |cookie: &str, path: &str| request(addr, "GET", path, cookie, "");
     // Fingerprints have any digits, by chance also these.
     let fingerprint = |t: &str| t.len() >= 16 && t.bytes().all(|b| b.is_ascii_hexdigit());
+    let parts = |text: &str| text.split('"').filter(|t| !fingerprint(t)).map(String::from).collect::<Vec<_>>();
     let secret = |text: &str| {
-        let mut parts = text.split('"').filter(|t| !fingerprint(t));
-        parts.any(|t| ["777", "888", "999", "543", "arge", "uote", "doppelt", "rest"].iter().any(|s| t.contains(s)))
+        parts(text).iter().any(|t| ["777", "888", "999", "543", "arge", "uote", "doppelt", "rest"].iter().any(|s| t.contains(s)))
     };
     assert!(told[0].0.contains("menge") && !secret(&told[0].0), "{told:?}");
     assert!(told[1].0.contains("nicht freigegeben. Freigegeben sind: summe"), "{told:?}");
@@ -1988,9 +1988,10 @@ fn figures_are_hidden_everywhere() {
     }
     // Another role shows it for the same rows or for all.
     for person in &who[2..] {
-        assert!(get(person, "/api/bericht?name=summe&sortiert=").1.contains("777"));
+        assert!(parts(&get(person, "/api/bericht?name=summe&sortiert=").1).iter().any(|t| t.contains("777")));
     }
-    assert!(!get(&who[3], "/api/bericht?name=summe&sortiert=").1.contains("888"));
+    let shown = parts(&get(&who[3], "/api/bericht?name=summe&sortiert=").1);
+    assert!(!shown.iter().any(|t| t.contains("888")), "{shown:?}");
     // One role hides the quote, the other one what it is made of. So neither shows it, and both together do not either.
     f.write("p/rollen/quotenlos.yaml", "rolle: quotenlos\nberichte: [summe]\nverborgen: [quote]\n");
     let p = Project::read(&f.0.join("p")).unwrap().0;
@@ -2088,8 +2089,8 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
     let app = ask("GET", "/api/app", &a, "").1;
     assert!(app.contains("\"nutzer\":\"anna\",\"protokoll\":false,\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
-    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true,"Zusammen"],["summe","linien",false,null]],[["monat","monat","bereich"]],null]]"#), "{app}");
-    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false,null],["summe","linien",false,null]],[["monat","monat","bereich"]],null],["chef","chef",[["geheim","tabelle",false,null]],[],null]]"#));
+    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true,"Zusammen",[]],["summe","linien",false,null,[]]],[["monat","monat","bereich",[]]],null]]"#), "{app}");
+    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false,null,[]],["summe","linien",false,null,[]]],[["monat","monat","bereich",[]]],null],["chef","chef",[["geheim","tabelle",false,null,[]]],[],null]]"#));
     // The sum of everything has only the rows that somebody may see.
     let total = |cookie: &str| ask("GET", "/api/gesamt?name=summe", cookie, "").1;
     assert!(total(&a).ends_with(r#""summen":[["menge","10.111"]]}"#) && total(&c).ends_with(r#""summen":[["menge","11.111"]]}"#), "{}", total(&a));
@@ -2097,7 +2098,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     assert!(filtered.ends_with(r#""filter":["monat: von 2"],"summen":[["menge","1.000"]]}"#), "{filtered}");
     assert_eq!(ask("GET", "/api/gesamt?name=summe&filter=produkt&wert=A", &c, "").0, "400");
     let ranked = ask("GET", "/api/bericht?name=summe&sortiert=menge&richtung=absteigend&hoechstens=1", &c, "").1;
-    assert!(ranked.contains(r#""sortierung":["menge","absteigend",1]"#), "{ranked}");
+    assert!(ranked.contains(r#""sortierung":["menge","absteigend",1,""]"#), "{ranked}");
     for wrong in ["richtung=absteigend", "sortiert=menge&richtung=quer", "sortiert=menge&hoechstens=0", "sortiert=produkt"] {
         assert_eq!(ask("GET", &format!("/api/bericht?name=summe&{wrong}"), &c, "").0, "400", "{wrong}");
     }
@@ -2382,7 +2383,7 @@ fn a_model_is_shipped_to_a_server() {
     let ship = |user: &str, password: &str, more: &[&str]| {
         let version = jssdb_platform::shipping::version(&f.0.join("p"))?;
         let files = jssdb_platform::shipping::files(&f.0.join("p"))?;
-        jssdb_platform::shipping::Client::new(&url, None)?.ship(user, password, &version, &files, more.first().copied())
+        jssdb_platform::shipping::Client::new(&url, None)?.ship(user, password, &version, (&files, None), more.first().copied())
     };
 
     assert!(ship("chef", &chef, &[]).unwrap_err().contains("nur ein Stand aus Git"));
@@ -2436,7 +2437,7 @@ fn a_server_can_begin_with_nothing_but_users() {
     let options = Options { tls: None, backups: Some(f.0.join("vorher")) };
     std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
     let files = jssdb_platform::shipping::files(&f.0.join("p")).unwrap();
-    let ship = |agreed: Option<&str>| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("chef", password, "1", &files, agreed);
+    let ship = |agreed: Option<&str>| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("chef", password, "1", (&files, None), agreed);
     let missing = ship(None).unwrap_err();
     assert!(missing.contains("fehlen noch Lieferungen") && missing.contains("daten/"), "{missing}");
     fs::create_dir(f.0.join("server/daten")).unwrap();
@@ -2491,7 +2492,7 @@ fn whoever_ships_learns_that_the_end_is_unknown() {
             }
         }
     });
-    let ship = |agreed| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("a", "b", "1", &std::collections::BTreeMap::default(), agreed).unwrap_err();
+    let ship = |agreed| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship("a", "b", "1", (&std::collections::BTreeMap::default(), None), agreed).unwrap_err();
     assert!(ship(Some("0")).contains("ohne --ja"));
     assert!(!ship(None).contains("--ja"));
 }
@@ -3046,7 +3047,7 @@ fn numbers_of_materials_are_no_amounts() {
     let out = f.ok(&["vorschlag", "@p", "@material.csv"]);
     assert!(out.contains("Ich halte sie für Nummern"), "{out}");
     assert!(f.read("p/tabellen/material.yaml").contains("schluessel: [material]"));
-    assert!(f.read("p/merkmale/material.yaml").contains("text: bezeichnung"));
+    assert!(f.read("p/merkmale/material.yaml").contains("text: material_bezeichnung"));
     f.write("zaehler.csv", "Zähler;Anlage\nA1;Presse\nA2;Presse\nB1;Ofen\nB2;Ofen\n");
     f.ok(&["vorschlag", "@p", "@zaehler.csv"]);
     assert!(!f.read("p/merkmale/zaehler.yaml").contains("text:"), "a machine is no name of a meter");
@@ -3299,7 +3300,7 @@ fn reports_are_sorted_and_cut_to_the_largest() {
     let f = with_roles();
     f.change("p/berichte/summe.yaml", "zeilen: [monat]", "zeilen: [produkt]\naufriss: [region, monat, gruppe]\nberechnet: {halb: {formel: 100 / menge}, lauf: {kumuliert: menge}}");
     f.ok(&["ausfuehren", "@p"]);
-    let sort = |by: &str, descending, most| Some(Some(jssdb_platform::Sort { by: by.into(), descending, most, line: 0 }));
+    let sort = |by: &str, descending, most| Some(Some(jssdb_platform::Sort { by: by.into(), across: None, descending, most, line: 0 }));
     let show = |rows: &[&str], column: Option<&str>, sort| {
         let rows = Some(rows.iter().map(|r| r.to_string()).collect());
         chosen_report(&f, &Choice { rows, column: Some(column.map(String::from)), sort, ..Choice::default() }, &Reach::All)
@@ -4227,11 +4228,38 @@ fn structures_are_checked() {
         ("berechnet: {a: {kumuliert: betrag}}", "läuft über das letzte Merkmal"),
         ("spalten: monat\nberechnet: {a: 2 * betrag, b: {kumuliert: a}}", "nur eine Kennzahl der Sicht"),
         ("sortierung: betrag", "lässt sich ein Bericht nicht sortieren"),
+        ("spalten: monat\nsortierung: {nach: betrag, spalte: x}", "gehört zu einer Struktur in den Spalten"),
     ] {
         wrong("berichte/r.yaml", format!("{report}{more}\n"), message);
     }
     wrong("berichte/r.yaml", report.replace("[guv]", "[region]") + "berechnet: {a: {anteil: betrag, an: umsatz}}\n", "braucht eine in 'zeilen'");
     wrong("uebersichten/u.yaml", "uebersicht: u\nkacheln: [{bericht: r, als: zahl}]\n".into(), "keine Gesamtsumme");
+}
+
+#[test]
+fn structures_that_count_twice_are_pointed_out() {
+    let f = statement("structure_doubled");
+    let hints = |lines: &str| {
+        f.write("p/strukturen/x.yaml", format!("struktur: x\nzeilen:\n{lines}"));
+        let all = f.ok(&["pruefen", "@p"]);
+        all.lines().filter_map(|l| l.strip_prefix("Hinweis: In strukturen/x.yaml, ").map(String::from)).collect::<Vec<_>>()
+    };
+    let sales = "  umsatz: {auswahl: {konto: {von: 40, bis: 49}}, vorzeichen: umgekehrt}\n";
+    // Both signs count: the costs hold account 49 as well.
+    assert_eq!(hints(&format!("{sales}  kosten: {{auswahl: {{konto: {{von: 49, bis: 59}}}}}}\n  ergebnis: {{formel: umsatz - kosten}}\n  nochmal: {{formel: 2 * ergebnis}}\n  marge: {{formel: 100 * (umsatz - kosten) / umsatz}}\n")),
+        ["Zeile 5: konto 49 steht in 'umsatz' und in 'kosten', und 'ergebnis' zählt beide zusammen, also doppelt"]);
+    // Only within a ratio, a list of selections, open ranges.
+    assert_eq!(hints(&format!("{sales}  rest: {{auswahl: [{{konto: 99}}, {{konto: {{von: 45}}}}], vorzeichen: umgekehrt}}\n  anteil: {{formel: 100 * umsatz / (umsatz + rest)}}\n")),
+        ["Zeile 5: konto 45 bis 49 steht in 'umsatz' und in 'rest', und 'anteil' zählt beide zusammen, also doppelt"]);
+    // A part that is taken away or compared, other regions, and nothing that both name.
+    for fine in [
+        "  nord: {auswahl: {konto: 40}, vorzeichen: umgekehrt}\n  ohne: {formel: umsatz - nord}\n  anteil: {formel: 100 * nord / umsatz}\n",
+        "  nord: {auswahl: {region: Nord}, vorzeichen: umgekehrt}\n  x: {formel: umsatz + nord}\n",
+        "  kosten: {auswahl: {konto: {von: 50, bis: 59}}}\n  ergebnis: {formel: umsatz - kosten}\n",
+        "  a: {auswahl: {konto: 60, region: Nord}}\n  b: {auswahl: {konto: 60, region: West}}\n  x: {formel: a + b}\n",
+    ] {
+        assert_eq!(hints(&format!("{sales}{fine}")), [""; 0], "{fine}");
+    }
 }
 
 #[test]
@@ -4271,13 +4299,25 @@ West 99 7 14,00 7 14,00
 West Summe 30 60,00 7 14,00 -23 -46,00 -77 % -154,00
 Summe 30 60,00 7 14,00 -23 -46,00 -77 % -154,00
 ");
+    // By a column, also one that is computed. Groups stand where their own figure belongs.
+    let order = |more: &str| report(more).lines().skip(1).map(|l| l.split(' ').take(2).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+    let rows = "zeilen: [region, konto]\n";
+    assert_eq!(order(&format!("{rows}sortierung: {{nach: betrag, spalte: mehr}}")), ["West 40", "West 99", "West 51", "Nord 50", "Nord 41", "Nord 40", "Nord 10"]);
+    assert_eq!(order(&format!("{rows}sortierung: {{nach: betrag, spalte: prozent, richtung: aufsteigend}}")), ["Nord 10", "Nord 41", "Nord 50", "Nord 40", "West 40", "West 51", "West 99"]);
+    assert_eq!(order(&format!("{rows}berechnet: {{doppelt: 2 * betrag}}\nsortierung: {{nach: doppelt, spalte: jan}}")), ["Nord 10", "Nord 50", "Nord 41", "Nord 40", "West 51", "West 40", "West 99"]);
+    assert_eq!(report("zeilen: [konto]\nsortierung: {nach: betrag, spalte: jan, hoechstens: 2}"), "\
+konto Januar Februar Gutschrift Mehr Veränderung
+10 999 -999 -100 %
+51 80 -80 -100 %
+Übrige (4) -140 -233 300 -93 66 %
+");
     // What does not add up is computed for each column from its rows, as if there was a report for it.
     f.change("p/tabellen/b.yaml", "{betrag: ganzzahl}", "{betrag: {typ: ganzzahl, zusammenfassen: maximum}}");
     fs::remove_file(f.0.join("p/planungen/plan.yaml")).unwrap();
     f.ok(&["ausfuehren", "@p"]);
     f.write("p/strukturen/zeit.yaml", "struktur: zeit\nzeilen:\n  alle: {auswahl: {monat: [1, 2]}}\n  jan: {auswahl: {monat: 1}}\n");
     assert_eq!(report("zeilen: [region]\nzwischensummen: ja"), "region alle jan\nNord 999 999\nWest 80 80\nSumme 999 999\n");
-    for (more, message) in [("sortierung: betrag", "nicht sortieren"), ("berechnet: {a: {kumuliert: betrag}}", "")] {
+    for (more, message) in [("sortierung: betrag", "eine 'spalte', nämlich eine von: alle, jan"), ("sortierung: {nach: betrag, spalte: x}", "keine Spalte 'x'"), ("berechnet: {a: {kumuliert: betrag}}", "")] {
         f.write("p/berichte/r.yaml", format!("bericht: r\nsicht: s\nkennzahlen: [betrag]\nzeilen: [region]\nspalten: zeit\n{more}\n"));
         assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains(message));
     }
@@ -4331,4 +4371,207 @@ D          0,00          0          0,0          0,00
     f.change("p/tabellen/m.yaml", "nachkommastellen: 0", "nachkommastellen: 7");
     let e = f.app(&["pruefen", "@p"]).unwrap_err();
     assert!(e.contains("m.yaml:6: 'nachkommastellen' ist eine Zahl von 0 bis 6"), "{e}");
+}
+
+/// One row for each day of three years, so a sum is the number of days in a period.
+#[test]
+fn filters_and_columns_follow_the_key_date() {
+    use jssdb_types::time::{format_date, parse_date};
+    let f = Folder::new("periods");
+    let days = parse_date("2025-01-01").unwrap()..=parse_date("2027-12-31").unwrap();
+    f.write("p/daten/t.csv", format!("zeit,tage\n{}", days.map(|d| format!("{} 23:59:59.5,1\n", format_date(d))).collect::<String>()));
+    f.write("p/tabellen/t_roh.yaml", "tabelle: t_roh\nart: rohdaten\ndatei: daten/t.csv\nfelder: {zeit: zeitpunkt, tage: ganzzahl}\n");
+    f.write("p/tabellen/t.yaml", "tabelle: t\nart: bewegungen\nmerkmale: [zeit, periode, ort]\nkennzahlen: {tage: ganzzahl}\naus: umrechnungen/t.sql\n");
+    f.write("p/umrechnungen/t.sql", "SELECT zeit, EXTRACT(YEAR FROM zeit) * 100 + EXTRACT(MONTH FROM zeit) AS periode, 'A' AS ort, tage FROM t_roh");
+    f.write("p/merkmale/zeit.yaml", "merkmal: zeit\ntyp: zeitpunkt\n");
+    f.write("p/merkmale/periode.yaml", "merkmal: periode\ntyp: ganzzahl\nerlaubt: monate\n");
+    f.write("p/merkmale/ort.yaml", "merkmal: ort\ntyp: text\n");
+    for (name, rest) in [("tag", "teil: tag"), ("monat", "teil: monat"), ("gj", "teil: jahr, beginnt: 4"), ("gq", "teil: quartal, beginnt: 4"), ("wochentag", "teil: wochentag")] {
+        f.write(&format!("p/merkmale/{name}.yaml"), format!("merkmal: {name}\nzeit: {{aus: {}, {rest}}}\n", if name == "tag" { "zeit" } else { "tag" }));
+    }
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [t]\n");
+    let write = |more: &str| f.write("p/berichte/b.yaml", format!("bericht: b\nsicht: s\nkennzahlen: [tage]\nstichtag: 2027-05-10\n{more}\n"));
+    write("zeilen: [ort]");
+    f.ok(&["ausfuehren", "@p"]);
+    let sum = |filter: &str| {
+        write(&format!("zeilen: [ort]\nfilter: {{{filter}}}"));
+        f.grid("b").split_whitespace().last().unwrap().to_string()
+    };
+    for (filter, days) in [
+        ("zeit: {zeitraum: monat}", "31"),
+        ("zeit: {zeitraum: tag}", "1"),
+        ("tag: {zeitraum: woche, letzte: 2}", "14"),
+        ("zeit: {zeitraum: jahr, bis: stichtag}", "130"),
+        ("monat: {zeitraum: jahr, bis: stichtag}", "151"),
+        ("periode: {zeitraum: jahr, bis: stichtag, vor: 1}", "151"),
+        ("tag: {zeitraum: jahr, bis: stichtag, vor: 1}", "130"),
+        ("periode: {zeitraum: quartal, vor: 1}", "90"),
+        ("periode: {zeitraum: monat, letzte: 12}", "365"),
+        // From April.
+        ("tag: {zeitraum: gj, bis: stichtag}", "40"),
+        ("periode: {zeitraum: gj, vor: 1}", "365"),
+        ("gj: {zeitraum: gj, vor: 1}", "365"),
+        ("gq: {zeitraum: gj}", "275"),
+        ("gq: {zeitraum: gq}", "91"),
+        // Quarters are the same whether the year begins in January or April.
+        ("gq: {zeitraum: jahr, vor: 1}", "365"),
+    ] {
+        assert_eq!(sum(filter), days, "{filter}");
+    }
+    for (filter, message) in [
+        ("ort: {zeitraum: monat}", "passt nur zu Tagen"),
+        ("wochentag: {zeitraum: monat}", "passt nur zu Tagen"),
+        ("gj: {zeitraum: jahr}", "zu grob"),
+        ("gj: {zeitraum: monat}", "zu grob"),
+        ("gj: {zeitraum: gj, bis: stichtag}", "zu grob"),
+        ("monat: {zeitraum: woche}", "zu grob"),
+        ("monat: {zeitraum: jahrzehnt}", "tag, woche, monat"),
+        ("monat: {zeitraum: jahr, bis: 202701}", "Erlaubt sind: stichtag"),
+        ("monat: {zeitraum: jahr, von: 202701}", "gehen nicht zusammen"),
+        ("monat: {zeitraum: jahr, vor: 2000}", "von 0 bis 1000"),
+        ("monat: {letzte: 3}", "braucht 'zeitraum'"),
+    ] {
+        write(&format!("zeilen: [ort]\nfilter: {{{filter}}}"));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message) && e.contains("b.yaml:6"), "{filter}: {e}");
+    }
+    write("zeilen: [ort]\nfilter: {monat: {zeitraum: jahr}}");
+    assert!(f.ok(&["pruefen", "@p"]).contains("Hinweis: In berichte/b.yaml, Zeile 6: 'zeitraum: jahr' beginnt hier im Januar"));
+
+    // Side by side, and each day of a course has its own.
+    f.write("p/strukturen/v.yaml", "struktur: v\nzeilen:
+  monat_jetzt: {bezeichnung: Monat, auswahl: {tag: {zeitraum: monat, bis: stichtag}}}
+  jahr_jetzt: {bezeichnung: Jahr, auswahl: {tag: {zeitraum: gj, bis: stichtag}}}
+  vorjahr: {bezeichnung: Vorjahr, auswahl: {tag: {zeitraum: gj, bis: stichtag, vor: 1}}}
+  mehr: {bezeichnung: Mehr, formel: jahr_jetzt - vorjahr}\n");
+    write("zeilen: [ort]\nspalten: v");
+    assert_eq!(f.grid("b"), "ort  Monat  Jahr  Vorjahr  Mehr\nA       10    40       40     0\n");
+    f.change("p/berichte/b.yaml", "2027-05-10", "waehlbar");
+    assert!(f.ok(&["bericht", "@p", "b", "--stichtag", "2027-04-01"]).contains("A        1     1        1     0\n"));
+    write("zeilen: [ort]\nverlauf: {schritt: monat, anzahl: 3}\nfilter: {tag: {zeitraum: jahr, bis: stichtag}}");
+    let shown = f.grid("b");
+    assert_eq!(shown.lines().nth(1).unwrap().split_whitespace().collect::<Vec<_>>(), ["A", "90", "120", "130"], "{shown}");
+
+    // Tiles have filters of their own, and a structure in the columns gives several numbers.
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nkennzahlen: [tage]\nstichtag: 2027-05-10\nzeilen: [ort]\naufriss: [tag, monat]\n");
+    f.write("p/berichte/v.yaml", "bericht: v\nsicht: s\nkennzahlen: [tage]\nstichtag: 2027-05-10\nzeilen: [ort]\nspalten: v\n");
+    let tiles = |tile: &str| f.write("p/uebersichten/u.yaml", format!("uebersicht: u\nkacheln:\n  - {{bericht: v, als: zahl}}\n  - {tile}\n"));
+    for (tile, message) in [
+        ("{bericht: b, filter: {gj: {zeitraum: gj}}}", "u.yaml:4: nach 'gj' lässt sich der Bericht 'b' nicht filtern"),
+        ("{bericht: b, filter: {monat: {zeitraum: tag}}}", "u.yaml:4: 'monat' ist zu grob"),
+    ] {
+        tiles(tile);
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{e}");
+    }
+    tiles("{bericht: b, als: zahl, filter: {monat: {zeitraum: gj, bis: stichtag, vor: 1}}}");
+    f.ok(&["pruefen", "@p"]);
+    let (p, store) = (Project::read(&f.0.join("p")).unwrap().0, Store::open(f.0.join("p/datenbank")).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, p, store, Options::default()));
+    let get = |path: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let app = get("/api/app");
+    assert!(app.contains(r#"["b","zahl",false,null,[["filter","monat"],["zeitraum","gj"],["bis","stichtag"],["vor","1"]]]"#), "{app}");
+    let sums = get("/api/gesamt?name=v");
+    assert!(sums.contains(r#""summen":[["Monat","10"],["Jahr","40"],["Vorjahr","40"],["Mehr","0"]]"#), "{sums}");
+    // April and May of the year before, then with a second filter, as from the page.
+    let sums = |more: &str| get(&format!("/api/gesamt?name=b&{more}"));
+    let year = "filter=monat&zeitraum=gj&bis=stichtag&vor=1";
+    assert!(sums(year).contains(r#"[["tage","61"]]"#), "{}", sums(year));
+    assert!(sums(&format!("{year}&filter=monat&wert=202604")).contains(r#"[["tage","30"]]"#));
+    assert!(sums("filter=tag&zeitraum=monat&letzte=2").contains(r#"[["tage","61"]]"#));
+    for wrong in ["filter=tag&zeitraum=monat&letzte=0", "filter=tag&zeitraum=monat&bis=2027-01-01", "filter=tag&vor=1", "filter=gj&zeitraum=gj"] {
+        assert!(sums(wrong).starts_with("HTTP/1.1 400"), "{wrong}");
+    }
+    let page = get("/api/bericht?name=b");
+    assert!(page.contains(r#"["gj bis zum Stichtag",[["zeitraum","gj"],["bis","stichtag"]]]"#), "{page}");
+    assert!(page.contains(r#"["ort","ort",0,"werte",[]]"#), "{page}");
+
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [ort, periode]\nkennzahl: tage\nversionen: [plan]\nfilter: {ort: {zeitraum: monat}}\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("'zeitraum' gibt es nur in Berichten"));
+    f.write("p/strukturen/v.yaml", "struktur: v\neinzeln: ort\nzeilen: {jetzt: {auswahl: {periode: {zeitraum: monat}}}}\n");
+    f.change("p/planungen/plan.yaml", "filter: {ort: {zeitraum: monat}}", "struktur: v");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("Das geht nur in Berichten"));
+}
+
+#[test]
+fn a_sum_for_a_year_does_not_end_up_in_the_only_month_with_values() {
+    use jssdb_platform::{Basis, Question, spread, spread_by};
+    let f = next_year();
+    let mut rows = String::from("kunde,monat,umsatz\n");
+    // A sells twice as much from July on, B nothing in May. The new year has only a January, and only of A.
+    for m in 1..=12 {
+        rows += &format!("A,{},{}\n", 202_600 + m, if m > 6 { 20 } else { 10 });
+        if m != 5 {
+            rows += &format!("B,{},10\n", 202_600 + m);
+        }
+    }
+    f.write("umsatz.csv", format!("{rows}A,202701,99\n"));
+    f.write("p/daten/umsatz.csv", format!("{rows}A,202701,99\n"));
+    f.write("p/planungen/p.yaml", "planung: p\nbasis: umsatz_sicht\nmerkmale: [kunde, monat]\nkennzahl: umsatz\nversionen: [plan, zwei]\nzeigen: {von: 202701, bis: 202712}\nplanen: {von: 202701, bis: 202712}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+    let ist = actual(&p, "p", store.database()).unwrap();
+    let entry = |key: [Option<&str>; 2], seen: &'static str, new: &'static str| Entry { planning: "p", version: "plan", key: key.map(|k| k.map(String::from)).to_vec(), seen, new, user: "u" };
+    let put = |key: [Option<&str>; 2], seen, new, basis, store: &mut Store| {
+        spread_by(&p, &entry(key, seen, new), (&key.map(|k| k.is_none()), basis), &ist, &Reach::All, store)
+    };
+    let show = |store: &Store| {
+        let m = mask(&p, "p", "plan", &ist, &Reach::All, store.database()).unwrap();
+        m.lines.iter().map(|l| l.1.iter().map(|c| c.plan.unwrap_or(0)).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    let year = [vec![10, 10, 10, 10, 10, 10, 20, 20, 20, 20, 20, 20], vec![10, 10, 10, 10, 0, 10, 10, 10, 10, 10, 10, 10]];
+
+    // Nothing is saved before somebody has seen by what it goes.
+    let asked = spread(&p, &entry([None, None], "", "290"), &[true; 2], &ist, &Reach::All, &mut store);
+    let Err(Refused::Basis(Question { why, offered, proposed })) = asked else { panic!("{asked:?}") };
+    assert_eq!(why, "Die Ist-Werte sind lückenhaft: Es fehlen 202702, 202703, 202704 und 8 weitere.");
+    assert_eq!((offered, proposed), (vec![Basis::Actual, Basis::YearBefore, Basis::Equal], Basis::YearBefore));
+    assert_eq!(show(&store).concat().iter().sum::<i64>(), 0);
+    let done = put([None, None], "", "290", Some(Basis::YearBefore), &mut store).unwrap();
+    assert_eq!((done.message.as_str(), show(&store)), ("Verteilt wie das Ist im Vorjahr. Geänderte Werte: 23.", year.to_vec()));
+
+    // The plan has every month now. B had no May in the year before either, so that is no gap.
+    assert!(put([None, None], "290", "580", None, &mut store).unwrap().message.contains("wie der bisherige Plan"));
+    put([Some("B"), None], "220", "110", None, &mut store).unwrap();
+    assert_eq!(show(&store)[1], year[1]);
+
+    // Evenly, exact to the last digit, and not to what is locked.
+    jssdb_platform::lock("p", &p.plannings["p"], "plan", Some(&jssdb_types::Value::Int64(202_701)), true, "u", &mut store).unwrap();
+    put([Some("A"), None], "360", "120", Some(Basis::Equal), &mut store).unwrap();
+    let a = show(&store)[0].clone();
+    assert_eq!((a[0], a.iter().sum::<i64>()), (20, 120));
+    assert!(a[1..].iter().all(|v| [9, 10].contains(v)), "{a:?}");
+    // What was chosen may be gone.
+    assert!(matches!(put([Some("A"), None], "120", "5", Some(Basis::PlanBefore), &mut store), Err(Refused::Wrong(m)) if m.contains("nicht mehr verteilen")));
+
+    // A month of the new year goes by the same one of the year before, and only by what somebody may see.
+    let fresh = |new, key: [Option<&str>; 2], reach: &Reach, store: &mut Store| {
+        let e = Entry { version: "zwei", ..entry(key, "", new) };
+        spread(&p, &e, &key.map(|k| k.is_none()), &ist, reach, store)
+    };
+    let done = fresh("60", [None, Some("202707")], &Reach::All, &mut store).unwrap();
+    assert_eq!((done.message.as_str(), done.entries.iter().map(|e| e.2).collect::<Vec<_>>()), ("Verteilt wie das Ist im Vorjahr. Geänderte Werte: 2.", vec![40, 20]));
+    let only_b = Reach::Some(vec![vec![("kunde".into(), vec![jssdb_types::Value::Utf8("B".into())])]]);
+    let done = fresh("22", [None, Some("202708")], &only_b, &mut store).unwrap();
+    assert_eq!(done.entries.len(), 1);
+
+    // A row that has nothing yet, but had something in the year before, is a gap as well.
+    enter(&p, &Entry { version: "zwei", ..entry([Some("A"), Some("202703")], "", "7") }, &Reach::All, &mut store).unwrap();
+    let asked = fresh("30", [None, Some("202703")], &Reach::All, &mut store);
+    assert!(matches!(&asked, Err(Refused::Changed(_))));
+    let e = Entry { version: "zwei", ..entry([None, Some("202703")], "7", "30") };
+    let asked = spread(&p, &e, &[true, false], &ist, &Reach::All, &mut store);
+    assert!(matches!(&asked, Err(Refused::Basis(q)) if q.why == "Der bisherige Plan ist lückenhaft: Es fehlt B, mit Werten im Vorjahr."), "{asked:?}");
+    // For somebody who sees only A there is none.
+    let only_a = Reach::Some(vec![vec![("kunde".into(), vec![jssdb_types::Value::Utf8("A".into())])]]);
+    assert!(spread(&p, &e, &[true, false], &ist, &only_a, &mut store).unwrap().message.contains("wie der bisherige Plan"));
 }

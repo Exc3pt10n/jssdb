@@ -48,6 +48,7 @@ pub struct Step {
 /// Where a table is loaded from, as people know it.
 pub fn origin(t: &Table) -> String {
     match &t.origin {
+        Some(o) if let Some(t) = &o.topic => format!("Quelle '{}', {}", o.source, t.title()),
         Some(o) => format!("Quelle '{}'", o.source),
         None => t.file.clone(),
     }
@@ -215,6 +216,8 @@ pub struct Fresh {
     pub failed: Option<Step>,
     /// The column in `neu_ab` and how far it reaches.
     pub reached: Option<(String, String)>,
+    /// It has not changed for longer than this, which is too long.
+    pub too_old: Option<String>,
     /// Rows that are set aside now.
     pub aside: usize,
 }
@@ -249,8 +252,9 @@ pub fn fresh(p: &Project, db: &Database) -> Result<Vec<Fresh>, String> {
             raw: t.kind == Kind::Raw,
             from: origin(t),
             rows: stored.map_or(0, |t| t.rows()),
+            too_old: t.max_age.as_ref().filter(|m| changed.as_ref().is_some_and(|s| m.is_over(s, now()))).map(|m| m.text.clone()),
             changed,
-            failed: failed.filter(|f| f.end() > worked[usize::from(since.is_some())]),
+            failed: failed.filter(|f| f.end() > worked[usize::from(t.origin.as_ref().is_some_and(|o| o.is_quick()))]),
             reached,
             aside: 0,
         });

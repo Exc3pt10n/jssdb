@@ -12,11 +12,12 @@ use crate::locks::Locks;
 use crate::model::{Convert, Journal, Planning, Project, Type};
 use crate::runs::now;
 use crate::report::{compare, today, show_measure};
+use crate::spread::{Basis, Grid, Question};
 use crate::structure::{Form, Look, conditions};
 use crate::total::Unit;
 use jssdb_persist::Store;
 use jssdb_storage::Database;
-use jssdb_types::{Field, Value};
+use jssdb_types::{Field, Meaning, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -164,6 +165,8 @@ pub enum Refused {
     /// The value has changed since it was shown.
     Changed(String),
     Wrong(String),
+    /// A sum can be spread, but by what has to be said first.
+    Basis(Question),
 }
 
 impl From<String> for Refused {
@@ -332,7 +335,7 @@ pub fn actual(p: &Project, name: &str, db: &Database) -> Result<Actual, String> 
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
     let (day, needed) = (today(), plan.traits.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>());
     let read: Vec<_> = needed.iter().copied().chain(plan.filters.iter().map(|f| f.0.as_str())).collect();
-    let limits = conditions(p, &plan.filters)?.into_iter().map(|c| format!(" AND {c}")).collect::<String>();
+    let limits = conditions(p, &plan.filters, day)?.into_iter().map(|c| format!(" AND {c}")).collect::<String>();
     let from = format!("{} AS sicht WHERE 1 = 1{limits}", view_sql(p, &plan.view.0, &read, day, &Reach::All));
     let texts = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
     Ok(Actual { sums: sums(plan, &plan.measure.0, &from, db)?.1, texts, day })
@@ -523,7 +526,15 @@ fn number(text: &str, f: &Field) -> Result<i64, String> {
     match csv::value(text, ty, &format) {
         Some(Value::Int64(v)) => Ok(v),
         Some(Value::Null) => Ok(0),
-        _ => Err(format!("'{text}' ist kein Wert vom Typ {}. Dezimalzeichen ist das Komma", ty.name())),
+        _ => {
+            let places = text.trim().rsplit_once(',').map_or(0, |(_, p)| p.len());
+            let hint = match f.meaning {
+                Meaning::Decimal(most) if places > most as usize => format!(". Erlaubt sind höchstens {most} Nachkommastellen"),
+                _ if text.contains('.') => ". Dezimalzeichen ist das Komma".into(),
+                _ => String::new(),
+            };
+            Err(format!("'{text}' ist kein Wert vom Typ {}{hint}", ty.name()))
+        }
     }
 }
 
@@ -598,8 +609,14 @@ type Holds<'a> = Box<dyn Fn(&[Value]) -> bool + 'a>;
 /// Set a sum and spread it over the cells below, all or nothing. `all` tells over which `Merkmale`
 /// the sum goes. The shares follow the plan, or `ist` where nothing is planned. If there are no
 /// cells yet, as in a new month, they follow those of the other months. A key where `all` is true
-/// is a node of the hierarchy: the sum goes only over the values below it.
+/// is a node of the hierarchy: the sum goes only over the values below it. If the plan or `ist` lack
+/// some of the months to fill, nothing is saved, and `Refused::Basis` says what there is to choose from.
 pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Reach, store: &mut Store) -> Result<Done, Refused> {
+    spread_by(p, e, (all, None), actual, reach, store)
+}
+
+/// The same, by what somebody has chosen.
+pub fn spread_by(p: &Project, e: &Entry, (all, chosen): (&[bool], Option<Basis>), actual: &Actual, reach: &Reach, store: &mut Store) -> Result<Done, Refused> {
     let plan = planning(p, e.planning, e.version)?;
     let gate = gate(p, plan, reach, store.database())?;
     let (fields, planned) = planned(e.planning, plan, e.version, store.database())?;
@@ -663,6 +680,39 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
         !locked
     });
     let kept = if kept > 0 { format!(" Gesperrt und deshalb geblieben: {kept}.") } else { String::new() };
+    let total = signed(e.new, turned, measure)?.checked_sub(fixed).ok_or("der Wert ist zu groß".to_string())?;
+    // The months to fill: the one that was asked for, or all that the model names.
+    let months = match wanted.last() {
+        Some(Some(v)) => Some(vec![v.clone()]),
+        _ => all_open(p, plan),
+    };
+    let months: Vec<Value> = months.into_iter().flatten().filter(|v| !locks.holds(std::slice::from_ref(v))).collect();
+    let seen = |sums: &'_ BTreeMap<Key, i64>| -> BTreeMap<Key, i64> { sums.iter().filter(|(k, _)| gate.admits(&k.0)).map(|(k, v)| (k.clone(), *v)).collect() };
+    let grid = if months.is_empty() { None } else {
+        let (plans, actuals) = (seen(&planned), seen(&actual.sums));
+        let within = |key: &[Value]| key.iter().zip(&wanted).all(|(v, w)| w.as_ref().is_none_or(|w| w == v)) && below_node.as_ref().is_none_or(|holds| holds(key));
+        let open = |key: &[Value]| gate.admits(key) && plan.shows(key) && !locks.holds(key);
+        Grid::new(p, plan, &months, [&plans.iter().map(|(k, v)| (k, *v)).collect(), &actuals.iter().map(|(k, v)| (k, *v)).collect()], within, open)
+    };
+    let basis = match (&grid, chosen) {
+        (Some(grid), None) => grid.choose(|w| split(total, w).is_some()).map_err(Refused::Basis)?,
+        (_, chosen) => chosen,
+    };
+    // The plan and `ist` go on below, unless they were chosen although they have gaps.
+    if let (Some(grid), Some(basis)) = (grid, basis) && (chosen.is_some() || !matches!(basis, Basis::Plan | Basis::Actual)) {
+        let weights = grid.weights(basis);
+        let shares = split(total, &weights).ok_or("danach lässt sich die Summe nicht mehr verteilen. Gib sie noch einmal ein".to_string())?;
+        let given = || grid.cells.keys().zip(&weights).filter(|(_, w)| **w != 0).map(|(k, _)| k);
+        if units.as_ref().is_some_and(|u| u.differ(given())) {
+            return Err(Refused::Wrong(MIXED.into()));
+        }
+        let mut to: BTreeMap<Key, i64> = below.into_keys().map(|k| (k, 0)).collect();
+        to.extend(grid.cells.into_keys().zip(shares));
+        return write(e, basis.how(), "", to, &planned, &kept, store);
+    }
+    if chosen.is_some() {
+        return Err(Refused::Wrong("hier lässt sich nicht wählen, wonach verteilt wird".into()));
+    }
     // Zeros are left of entries that were taken back. The form hides them, so they must not get all of a sum.
     let zeros = if below.iter().all(|(k, c)| *c == (0, 0) && !actual.sums.contains_key(k)) { std::mem::take(&mut below) } else { BTreeMap::new() };
     let new = below.is_empty();
@@ -722,12 +772,17 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
             return Err(Refused::Wrong(MIXED.into()));
         }
     }
-    let total = signed(e.new, turned, measure)?.checked_sub(fixed).ok_or("der Wert ist zu groß".to_string())?;
     let (plans, actuals): (Vec<i64>, Vec<i64>) = below.values().copied().unzip();
     let ways = [(plans, "wie der bisherige Plan"), (actuals, "wie das Ist"), (vec![1; below.len()], "gleichmäßig")];
     let (shares, how) = ways.iter().find_map(|(w, how)| Some((split(total, w)?, how))).ok_or("der Wert ist zu groß".to_string())?;
+    let other = if new { ", mit den Anteilen der übrigen Zeilen oder Spalten" } else { "" };
+    write(e, how, other, below.into_keys().zip(shares).collect(), &planned, &kept, store)
+}
+
+/// Save the shares of a sum.
+fn write(e: &Entry, how: &str, other: &str, shares: BTreeMap<Key, i64>, planned: &BTreeMap<Key, i64>, kept: &str, store: &mut Store) -> Result<Done, Refused> {
     let mut entries = Vec::new();
-    for (key, share) in below.into_keys().zip(shares) {
+    for (key, share) in shares {
         let before = planned.get(&key).copied().unwrap_or(0);
         let difference = share.checked_sub(before).ok_or("der Wert ist zu groß".to_string())?;
         if difference != 0 {
@@ -738,7 +793,6 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
     if count > 0 {
         append(e.planning, e.version, &entries, e.user, store)?;
     }
-    let other = if new { ", mit den Anteilen der übrigen Zeilen oder Spalten" } else { "" };
     Ok(Done { message: format!("Verteilt {how}{other}. Geänderte Werte: {count}.{kept}"), entries })
 }
 

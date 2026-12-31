@@ -6,12 +6,14 @@ mod gate;
 mod kernels;
 mod memory;
 mod recursion;
+mod shared;
 mod reference;
 mod vectorized;
 mod workers;
 
 pub use gate::{Gate, Pass};
 pub use recursion::recursions;
+pub use shared::share;
 pub use vectorized::{BATCH, SimdLevel, VectorOptions};
 pub use workers::spread;
 
@@ -96,11 +98,16 @@ pub fn execute_with(
         return execute_with(&plan, &db, backend, limits, cancel);
     }
     plan.check_dependencies(db)?;
-    db.load_for(plan.root(), cancel)?;
     let memory = memory::Memory::new(limits);
     let rows = match backend {
-        Backend::Reference => reference::run(plan.root(), db, &memory, cancel)?.0,
-        Backend::Vectorized(o) => vectorized::run(plan, db, &memory, o, cancel)?,
+        Backend::Reference => {
+            db.load_for(plan.root(), cancel)?;
+            reference::run(plan.root(), db, &memory, cancel)?.0
+        }
+        Backend::Vectorized(o) => {
+            let streamed = db.load_within(plan.root(), cancel)?;
+            vectorized::run(plan, db, &streamed, &memory, o, cancel)?
+        }
     };
     use jssdb_jqir::Node;
     let ordered = matches!(plan.root(), Node::Sort { .. } | Node::Limit { .. });

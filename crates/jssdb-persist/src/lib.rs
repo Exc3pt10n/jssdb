@@ -241,6 +241,13 @@ fn is_new(names: &[String]) -> Result<bool> {
     }
 }
 
+/// No tables yet. Queries load half as much as fits the memory, and read the rest in pieces.
+fn empty() -> Database {
+    let mut db = Database::default();
+    db.set_room(jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX)));
+    db
+}
+
 struct Loaded {
     db: Database,
     /// One for each table.
@@ -251,7 +258,7 @@ struct Loaded {
 /// Open every table file. The database gets the intact ones. Without `check`, damage inside a large
 /// one is only found when the columns concerned are loaded. Changes no file.
 fn load_tables(dir: &dyn Dir, manifest: &Manifest, check: bool) -> Result<Loaded> {
-    let (mut db, mut tables, mut unchecked) = (Database::default(), Vec::new(), Vec::new());
+    let (mut db, mut tables, mut unchecked) = (empty(), Vec::new(), Vec::new());
     for (name, entry) in &manifest.tables {
         let state = match file::open(dir, name, entry, check) {
             Ok((table, file)) => {
@@ -321,7 +328,7 @@ impl Store {
     /// Of a large table only the size of the file is compared. Its columns are read and checked when
     /// somebody loads them, which then fails if they are damaged. `check` and `open_salvage` look at everything.
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
-        Store::open_in(Box::new(dir::RealDir::open(path.as_ref())?))
+        Store::at(path.as_ref(), false)
     }
 
     /// Like `open`, but read and check all files, and set damaged tables aside instead of failing. They are
@@ -331,7 +338,13 @@ impl Store {
     /// read is not proof of damage and still makes this fail, as does damage to
     /// the manifest or the log, for which there is `copy_remains`.
     pub fn open_salvage(path: impl AsRef<Path>) -> Result<Store> {
-        Store::open_salvage_in(Box::new(dir::RealDir::open(path.as_ref())?))
+        Store::at(path.as_ref(), true)
+    }
+
+    fn at(path: &Path, salvage: bool) -> Result<Store> {
+        let mut store = Store::start(Box::new(dir::RealDir::open(path)?), salvage)?;
+        store.db.set_scratch(path);
+        Ok(store)
     }
 
     /// All tables as they are now, for somebody who only looks: changes no file. Finds damage like `open`. Fails if any
@@ -421,7 +434,7 @@ impl Store {
             dir.sync()?;
             manifest.commit(&*dir)?;
             let recovery = Recovery { sealed: true, ..Recovery::default() };
-            let (db, logged, damaged, kept) = Default::default();
+            let (db, (logged, damaged, kept)) = (empty(), Default::default());
             return Ok(Store { dir, manifest, log, logged, damaged, kept, db, recovery, failed: false, unchecked: vec![] });
         }
 
@@ -573,6 +586,11 @@ impl Store {
         self.switch_tables(vec![(name.into(), None)])
     }
 
+    /// The size from which on a column that is not in memory is written without being there.
+    fn piecewise(&self) -> usize {
+        self.db.room() / 4
+    }
+
     fn must_exist(&self, name: &str) -> Result<()> {
         if self.exists(name)? { Ok(()) } else { Err(Error::Rejected(format!("no table '{name}'"))) }
     }
@@ -594,16 +612,30 @@ impl Store {
         if self.failed {
             return Err(Error::Failed);
         }
-        let mut names = BTreeSet::new();
+        let mut names = BTreeSet::<String>::new();
         for (name, table) in &switches {
-            if !names.insert(&**name) {
+            if !names.insert(name.clone()) {
                 return Err(Error::Rejected(format!("table '{name}' is named twice")));
             }
             if table.is_none() {
                 self.must_exist(name)?;
             }
         }
-        let changes: Vec<_> = changes.iter().map(|c| (&*c.table, &*c.removed, &c.added)).collect();
+        // Rows that are too many for the log go into a new file, together with those that are there already.
+        let (large, small): (Vec<_>, Vec<_>) = changes.iter().partition(|c| self.db.is_too_large(&c.added));
+        let mut switches = switches;
+        for c in large {
+            let mut table = self.table(&c.table)?.clone();
+            if names.contains(&*c.table) || small.iter().any(|s| s.table == c.table)
+            {
+                return Err(Error::Rejected(format!("table '{}' is changed twice in one commit", c.table)));
+            }
+            table.check_remove(&c.removed).and_then(|()| table.check_append(&c.added)).map_err(rejected)?;
+            table.remove(&c.removed).and_then(|()| table.append(&c.added)).map_err(rejected)?;
+            names.insert(c.table.clone());
+            switches.push((c.table.clone(), Some(table)));
+        }
+        let changes: Vec<_> = small.iter().map(|c| (&*c.table, &*c.removed, &c.added)).collect();
         let changes = self.check_changes(&changes, |n| names.contains(n))?;
         if switches.is_empty() {
             return self.change(&changes);
@@ -612,7 +644,7 @@ impl Store {
             for (name, table) in &switches {
                 match table {
                     Some(t) => {
-                        let entry = Entry::write(&*s.dir, next.new_id(), t)?;
+                        let entry = Entry::write(&*s.dir, next.new_id(), t, s.piecewise())?;
                         next.tables.insert(name.clone(), entry);
                     }
                     None => drop(next.tables.remove(name)),
@@ -701,12 +733,16 @@ impl Store {
     /// `removed` consists of ascending ranges that are not empty and do not overlap. The log
     /// takes 2 to 20 bytes per range, but every column in memory is written anew.
     pub fn replace_rows(&mut self, name: &str, removed: &[Range<usize>], added: &Table) -> Result<()> {
+        if self.db.is_too_large(added) {
+            return self.commit(&[Change { table: name.into(), removed: removed.to_vec(), added: added.clone() }]);
+        }
         let changes = self.check_changes(&[(name, removed, added)], |_| false)?;
         self.change(&changes)
     }
 
     /// Like `replace_rows` for several tables, each named once: all changes happen, or none.
-    /// Together they are one entry of the log and are synced once.
+    /// Together they are one entry of the log and are synced once. Only added rows that are too many to be in memory, see
+    /// `Database::is_too_large`, make a new table file.
     pub fn commit(&mut self, changes: &[Change]) -> Result<()> {
         self.commit_with(changes, vec![])
     }
@@ -818,7 +854,7 @@ impl Store {
         for name in self.logged.keys() {
             let table = self.db.table(name).expect("logged tables exist");
             let id = next.new_id();
-            match Entry::write(&*self.dir, id, table) {
+            match Entry::write(&*self.dir, id, table, self.piecewise()) {
                 Ok(entry) => drop(next.tables.insert(name.clone(), entry)),
                 Err(e @ Error::Corrupt(_)) => {
                     // If this fails, opening removes it.
@@ -844,6 +880,12 @@ impl Store {
         }
         next.log = next.new_id();
         Ok((Log::create(&*self.dir, &log_file(next.log), next.log, entries.into_iter())?, damaged))
+    }
+
+    /// How many bytes of the tables queries may keep in memory, see `Database::set_room`. Half of the memory
+    /// unless this is called.
+    pub fn set_room(&mut self, bytes: usize) {
+        self.db.set_room(bytes);
     }
 
     /// Give memory back: see `Database::release`. Snapshots taken before keep what they have.

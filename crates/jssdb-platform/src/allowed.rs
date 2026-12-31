@@ -1,7 +1,7 @@
 //! Which values a `Merkmal` may have, so that a typing error does not become a new month or region.
 
 use crate::database::{ident, query};
-use crate::model::{Kind, Project, Table, hint};
+use crate::model::{Kind, Project, Table, Trait, hint};
 use crate::planning::Key;
 use crate::report::compare;
 use jssdb_storage::Database;
@@ -85,20 +85,48 @@ pub fn refused(p: &Project, name: &str, values: impl IntoIterator<Item = Value>,
         Some(Domain::Values(all)) => open.retain(|k| !all.contains(&k.0[0])),
         Some(Domain::Range(span)) => open.retain(|k| !span.has(&k.0[0])),
         Some(Domain::Master) => {
-            let table = t.master.as_ref().and_then(|(m, _)| db.table(m));
-            let column = table.and_then(|t| Some((t.rows(), &t.columns()[t.schema().index_of(name)?])));
             // Without the table nothing is known, which is no reason to refuse.
-            let Some((rows, column)) = column else { return Ok(Vec::new()) };
-            column.load().map_err(|e| e.message)?;
-            for r in 0..rows {
-                if open.is_empty() {
-                    break;
-                }
-                open.remove(&Key(vec![column.get(r)]));
+            if without_master(t, name, &mut open, db)?.is_none() {
+                return Ok(Vec::new());
             }
         }
     }
     Ok(open.into_iter().flat_map(|k| k.0).collect())
+}
+
+/// Keep only the values that the `Stammdaten` lack, and return those they have. `None` without such a table.
+fn without_master(t: &Trait, name: &str, open: &mut BTreeSet<Key>, db: &Database) -> Result<Option<Vec<Value>>, String> {
+    let table = t.master.as_ref().and_then(|(m, _)| db.table(m));
+    let column = table.and_then(|t| Some((t.rows(), &t.columns()[t.schema().index_of(name)?])));
+    let Some((rows, column)) = column else { return Ok(None) };
+    column.load().map_err(|e| e.message)?;
+    let all: Vec<Value> = (0..rows).map(|r| column.get(r)).collect();
+    for v in &all {
+        open.remove(&Key(vec![v.clone()]));
+    }
+    Ok(Some(all))
+}
+
+/// Says if hardly any value stands in the `Stammdaten`, as when one system writes 1101 and another one 00001101.
+/// Then names, units and rights are missing in every report, without a mistake anywhere.
+fn unknown(t: &Trait, name: &str, table: &str, values: &[Vec<Value>], db: &Database) -> Result<Option<String>, String> {
+    let given: BTreeSet<Key> = values.iter().filter(|r| r[0] != Value::Null).map(|r| Key(vec![r[0].clone()])).collect();
+    let mut open = given.clone();
+    let Some(master) = without_master(t, name, &mut open, db)?.filter(|m| !m.is_empty()) else { return Ok(None) };
+    let Some(first) = open.first().filter(|_| open.len() * 2 > given.len()) else { return Ok(None) };
+    let of = t.master.as_ref().map_or("", |m| m.0.as_str());
+    let shown = t.ty.field(name, true).show(&first.0[0]);
+    let bare = |v: &Value| if let Value::Utf8(v) = v { Some(v.trim_start_matches('0').to_string()) } else { None };
+    let widths: BTreeSet<usize> = master.iter().filter_map(|v| if let Value::Utf8(v) = v { Some(v.chars().count()) } else { None }).collect();
+    let known: BTreeSet<_> = master.iter().filter_map(bare).collect();
+    let zeros = open.iter().filter_map(|k| bare(&k.0[0])).filter(|v| known.contains(v)).count() * 2 > open.len();
+    let fix = match widths.first() {
+        Some(width) if zeros && widths.len() == 1 => format!(" Sie unterscheiden sich nur durch Nullen am Anfang. In der Umrechnung hilft LPAD({name}, {width}, '0')."),
+        _ if zeros => " Sie unterscheiden sich nur durch Nullen am Anfang.".into(),
+        _ => " Sind die Werte in beiden gleich geschrieben?".into(),
+    };
+    Ok(Some(format!("{}: {} von {} Werten in '{table}' stehen nicht in den Stammdaten '{of}', etwa '{shown}'. Berichte zeigen dazu \
+                     keine Namen und Gruppen.{fix}", t.label, open.len(), given.len())))
 }
 
 /// Says to a person why a value is refused. With `typed`, also what they may have meant.
@@ -133,12 +161,15 @@ pub fn warnings(p: &Project, name: &str, t: &Table, db: &Database) -> Result<Vec
         return Ok(out);
     }
     for (of, _) in t.key.iter().chain(&t.attributes) {
-        let Some(known) = p.traits.get(of).filter(|t| t.allowed.is_some()) else { continue };
-        let of_itself = known.allowed == Some(Domain::Master) && known.master.as_ref().is_some_and(|m| m.0 == name);
-        if of_itself {
+        let Some(known) = p.traits.get(of).filter(|t| t.allowed.is_some() || t.master.is_some()) else { continue };
+        let of_itself = known.master.as_ref().is_some_and(|m| m.0 == name);
+        if of_itself && known.allowed.as_ref().is_none_or(|a| *a == Domain::Master) {
             continue;
         }
         let found = query(&format!("SELECT {0}, COUNT(*) AS anzahl FROM {1} GROUP BY {0}", ident(of), ident(name)), db)?;
+        if known.allowed != Some(Domain::Master) && !of_itself {
+            out.extend(unknown(known, of, name, &found.rows, db)?);
+        }
         let wrong = refused(p, of, found.rows.iter().map(|r| r[0].clone()), db)?;
         let Some(first) = wrong.first() else { continue };
         let rows: i64 = found.rows.iter().filter(|r| wrong.contains(&r[0])).map(|r| if let Value::Int64(n) = r[1] { n } else { 0 }).sum();
