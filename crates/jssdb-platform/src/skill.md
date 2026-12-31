@@ -273,8 +273,8 @@ aus: funktionen/vorjahr_plus.sql
 SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FROM ist
 ```
 
-Die Abfrage liefert genau die Merkmale der Planung und ihre Kennzahl, höchstens eine Zeile je Kombination. `ist`, `aktuell` (die Version, die der Nutzer gerade bearbeitet) und jede Version unter ihrem Namen sind Tabellen mit diesen Spalten. Andere Tabellen des Modells gehen auch, aber ohne die Rechte des Nutzers.
-Was die Abfrage nicht liefert, bleibt. Die Plattform rundet das Ergebnis auf die Stellen der Kennzahl. Ganzzahl durch Ganzzahl schneidet ab, teile dann durch `100.0`.
+Die Abfrage liefert genau die Merkmale der Planung und ihre Kennzahl, höchstens eine Zeile je Kombination. `ist`, `aktuell` (die gerade bearbeitete Version) und jede Version unter ihrem Namen sind Tabellen mit diesen Spalten. Andere Tabellen des Modells gehen auch, aber ohne die Rechte des Nutzers.
+Was die Abfrage nicht liefert, bleibt. Ergebnisse werden gerundet. Ganzzahl durch Ganzzahl schneidet ab, teile dann durch `100.0`.
 
 **Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. Er wirkt nur, solange `jssdb app starten .` läuft.
 
@@ -284,12 +284,14 @@ Was die Abfrage nicht liefert, bleibt. Die Plattform rundet das Ergebnis auf die
 # rollen/vertrieb.yaml
 rolle: vertrieb
 berichte: [absatz_bericht]   # oder alle
-planungen: [absatzplanung]   # oder alle
+planungen: [absatzplanung]   # oder alle: ansehen und ändern
+ansehen: []                  # Planungen nur zum Ansehen, oder alle
+verborgen: []                # etwa [marge]: fehlt überall, auch was daraus berechnet ist
 werte:                       # freiwillig: nur Zeilen mit diesen Werten
   produktgruppe: [Obst]
 laden: nein                  # ja: darf Daten laden
-freigeben: nein              # ja: darf Planungen freigeben, die die Rolle ganz sieht
-sperren: nein                # ja: darf Planungen sperren, die die Rolle ganz sieht
+freigeben: nein              # ja: Planungen, die die Rolle ganz sieht
+sperren: nein                # ebenso
 ```
 
 Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vertrieb`. Der Befehl zeigt ein Passwort, das nicht in den Chat gehört. Lies nie den Ordner `zugang/`.
@@ -298,7 +300,7 @@ Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vert
 
 - Eine Spalte aus Rohdaten zu entfernen oder ihren Typ zu ändern, wird abgelehnt, solange alte Lieferungen nur noch in der Datenbank stehen. Lösche dafür nie die Datenbank, sondern frag den Nutzer.
 - Ein anderer Schlüssel oder eine andere Umrechnung berechnet die Tabelle aus allen Lieferungen neu. Sag das vorher.
-- Eine Rolle zu erweitern oder ihre `werte` zu entfernen, zeigt Menschen mehr Daten. Frag vorher.
+- Eine Rolle zu erweitern oder ihre `werte` oder `verborgen` zu entfernen, zeigt Menschen mehr Daten. Frag vorher.
 - Planwerte stehen nur in der Datenbank. Eine Planung umzubenennen oder ihre Merkmale zu ändern, betrifft eingegebene Werte. Frag vorher.
-- Auf einen Server bringt `jssdb app ausliefern . https://SERVER --nutzer NAME` den letzten Commit. Ohne `--ja` zeigt der Befehl nur, was sich ändern würde. Den Befehl mit `--ja` führst du erst aus, wenn der Nutzer die Vorschau gesehen und zugestimmt hat. Das Passwort gibt nur der Nutzer selbst ein, nie im Chat.
+- Auf einen Server bringt `jssdb app ausliefern . https://SERVER --nutzer NAME` den letzten Commit. Ohne `--ja` zeigt er nur die Änderungen. Mit `--ja` erst, wenn der Nutzer sie gesehen und zugestimmt hat. Das Passwort gibt nur er selbst ein, nie im Chat.
 - Zeig einem Cloud-Modell keine echten Daten, wenn der Nutzer das nicht erlaubt hat.

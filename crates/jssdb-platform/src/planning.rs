@@ -45,6 +45,8 @@ pub struct Cell {
     pub plan: Option<i64>,
     /// Whether the shown draft changes it. Sums do not say.
     pub draft: bool,
+    /// Whether the user may only look at it, or at a part of the sum.
+    pub fixed: bool,
 }
 
 impl Cell {
@@ -53,7 +55,7 @@ impl Cell {
             (Some(a), Some(b)) => a.checked_add(b).map(Some).ok_or("eine Summe wird zu groß".to_string()),
             (a, b) => Ok(a.or(b)),
         };
-        *self = Cell { actual: sum(self.actual, other.actual)?, plan: sum(self.plan, other.plan)?, draft: false };
+        *self = Cell { actual: sum(self.actual, other.actual)?, plan: sum(self.plan, other.plan)?, draft: false, fixed: self.fixed || other.fixed };
         Ok(())
     }
 }
@@ -243,9 +245,15 @@ fn all_open(p: &Project, plan: &Planning) -> Option<Vec<Value>> {
     last.allowed.as_ref()?.within(plan.open()?, MAX_ACROSS)
 }
 
-/// The form, with only the cells within `reach`.
+/// The form, with only the cells within `reach`, for somebody who may change them all.
 pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, reach: &Reach, db: &Database) -> Result<Mask, String> {
+    mask_of(p, name, version, actual, (reach, reach), db)
+}
+
+/// The form, with only the cells within `reach`. Those beyond `change` are fixed.
+pub fn mask_of(p: &Project, name: &str, version: &str, actual: &Actual, (reach, change): (&Reach, &Reach), db: &Database) -> Result<Mask, String> {
     let plan = planning(p, name, version)?;
+    let open = if change == reach { None } else { Some(self::gate(p, plan, change, db)?) };
     let gate = gate(p, plan, reach, db)?;
     let (mut fields, planned) = planned(name, plan, version, db)?;
     let mut cells: BTreeMap<Key, Cell> = BTreeMap::new();
@@ -284,6 +292,9 @@ pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, reach: &Rea
     if across.len() > MAX_ACROSS {
         return Err(format!("das letzte Merkmal hat {} Werte, zu viele für Spalten. Setze ein anderes ans Ende", across.len()));
     }
+    if let Some(open) = &open {
+        cells.iter_mut().for_each(|(k, c)| c.fixed = !open.admits(&k.0));
+    }
     let mut lines: Vec<(Vec<Value>, Vec<Cell>, Cell)> = Vec::new();
     let mut totals = (vec![Cell::default(); across.len()], Cell::default());
     for (Key(key), cell) in cells {
@@ -309,6 +320,15 @@ pub fn mask(p: &Project, name: &str, version: &str, actual: &Actual, reach: &Rea
         }
         None => None,
     };
+    // Nothing is there yet, so it does not count for the sums, but nobody may enter it either.
+    if let Some(open) = &open {
+        for (key, cells, _) in &mut lines {
+            for (c, v) in cells.iter_mut().zip(&across) {
+                let key: Vec<_> = key.iter().chain(column.is_some().then_some(v)).cloned().collect();
+                c.fixed = !open.admits(&key);
+            }
+        }
+    }
     Ok(Mask { hierarchy, texts: actual.texts.clone(), rows: fields, column, measure, across, lines, totals, state, complete })
 }
 
@@ -698,15 +718,15 @@ fn emptied(own: &BTreeMap<Key, i64>, planned: &BTreeMap<Key, i64>) -> Result<Vec
 /// the user looked at: with other values below, they would publish sums that they never saw. What
 /// is locked or beyond their rights by now stays in the draft. The entries are those of the
 /// version that everybody sees.
-pub fn publish(p: &Project, name: &str, version: &str, seen: &str, reach: &Reach, user: &str, store: &mut Store) -> Result<Done, Refused> {
+pub fn publish(p: &Project, name: &str, version: &str, seen: &str, (reach, change): (&Reach, &Reach), user: &str, store: &mut Store) -> Result<Done, Refused> {
     let plan = planning(p, name, version)?;
-    let gate = gate(p, plan, reach, store.database())?;
+    let (visible, gate) = (gate(p, plan, reach, store.database())?, gate(p, plan, change, store.database())?);
     let (_, planned) = planned(name, plan, version, store.database())?;
     let mut own = drafted(name, plan, version, store.database())?;
     if own.is_empty() {
         return Err(Refused::Wrong("dein Entwurf ändert nichts".into()));
     }
-    if state(planned.iter().filter(|(k, _)| gate.admits(&k.0))) != seen {
+    if state(planned.iter().filter(|(k, _)| visible.admits(&k.0))) != seen {
         return Err(Refused::Changed("inzwischen hat sich etwas geändert. Sieh dir die Werte an und veröffentliche dann noch einmal".into()));
     }
     let locks = Locks::read(name, plan, version, store.database());

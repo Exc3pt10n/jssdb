@@ -145,3 +145,6 @@ td.kommentiert { background: linear-gradient(225deg, var(--akzent) 7px, transpar
   main { padding: 18px 14px; }
 }
 .tag { align-self: flex-start; display: inline-flex; align-items: center; gap: 8px; }
+.protokoll td { vertical-align: top; }
+.protokoll td.links { text-align: left; }
+.protokoll pre { margin: 6px 0; font-size: 12px; white-space: pre-wrap; }

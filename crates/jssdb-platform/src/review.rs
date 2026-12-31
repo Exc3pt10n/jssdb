@@ -134,7 +134,7 @@ pub fn is_closed(history: &[Said]) -> bool {
     history.last().is_some_and(|s| matches!(Step::parse(&s.what), Some(Step::Submit | Step::Approve)))
 }
 
-/// Who asks: their name, whether they see all of the planning, and whether they may approve it.
+/// Who asks: their name, whether they may change all of the planning, and whether they may approve it.
 #[derive(Clone, Copy, Debug)]
 pub struct Reviewer<'a> {
     pub name: &'a str,
@@ -150,7 +150,7 @@ pub fn refusal(plan: &Planning, history: &[Said], step: Step, who: &Reviewer) ->
     let own = last.is_some_and(|s| s.user == who.name);
     match step {
         Step::Submit if is_closed(history) => Some("diese Version ist schon eingereicht"),
-        Step::Submit if !who.all => Some("einreichen kann nur, wer alle Werte der Planung sieht"),
+        Step::Submit if !who.all => Some("einreichen kann nur, wer alle Werte der Planung ändern darf"),
         Step::Submit => None,
         Step::Withdraw if now != Some(Step::Submit) => Some("diese Version ist nicht eingereicht"),
         Step::Withdraw if !own => Some("zurückziehen kann nur, wer eingereicht hat"),

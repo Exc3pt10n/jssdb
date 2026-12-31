@@ -44,7 +44,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `funktionen/` | Queries that compute planned values, optional |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
-| `zugang/` | Users with hashed passwords, and the databases with theirs. Keeps itself out of Git |
+| `zugang/` | Users with hashed passwords, the databases with theirs, and the log of [changes](#who-changed-what). Keeps itself out of Git |
 | `daten/`, `datenbank/` | Deliveries and the database. Kept out of Git by the `.gitignore` that `vorschlag` writes |
 
 Types are `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt` and `ja_nein`.
@@ -559,7 +559,7 @@ A planning form shows the last `Merkmal` of the planning across and the others d
 - **A scenario** shows the version that it builds on plus its own differences, without a copy. If the value below changes from 100 to 90, a scenario that had made 120 of it shows 110. Scenarios can build on scenarios that stand above them.
 - **Rückgängig** takes back your latest entry, a spread sum as a whole, and then the one before. It is refused if somebody has changed one of its values since. It writes new differences, so the journal keeps both. The page forgets what can be taken back when the platform stops.
 - **Locks.** Whoever has a role with `sperren: ja` can lock a version, or single values of the last `Merkmal`, such as the closed months. Then nobody can enter anything there, and a new sum goes to the open values only. A scenario is not locked with the version that it builds on. The table `plattform_sperren` tells who locked what and when.
-- **Approval.** With `freigabe` in the planning, whoever sees all of it can submit a version. From then on nobody can change it, by whatever way. Somebody with `freigeben: ja` in a role approves it or returns it with a remark, also later if it has to be opened again. Until then the person who submitted can withdraw. A scenario has an approval of its own, but goes on moving with the version that it builds on, so approve that first. The table `plattform_freigaben` keeps all steps.
+- **Approval.** With `freigabe` in the planning, whoever may change all of it can submit a version. From then on nobody can change it, by whatever way. Somebody with `freigeben: ja` in a role approves it or returns it with a remark, also later if it has to be opened again. Until then the person who submitted can withdraw. A scenario has an approval of its own, but goes on moving with the version that it builds on, so approve that first. The table `plattform_freigaben` keeps all steps.
 - **Comments.** Choose a value and write below the table. A mark in the corner shows where comments are. Everybody who sees the value sees them, also while the version is locked. They cannot be changed or deleted, and stand in the table `plattform_kommentare`.
 - **A draft** is a version with changes that only you see. Tick `Entwurf`, enter values and sums as usual, and publish everything in one step, or discard it. The values below stay live: if somebody else changes one, your draft moves with it, and publishing is refused once so that you look at the new sums first. What has been locked meanwhile stays in the draft. The journal keeps a draft as the version `plan/<user>`, so whoever reads that table with SQL sees it, and a sum over a version must name it exactly.
 - **Excel.** `Als Excel-Datei` saves the form with its values, `ist` on a second sheet and formulas for the sums of the rows. Change the plan there, also with formulas, add lines or months, and `Excel-Datei einlesen` enters everything that you changed in one step, which `Rückgängig` takes back as one. Text instead of a number and a formula that no program has computed yet are refused, results with too many decimal places are rounded, and an emptied cell counts as 0. Lines that are missing in the file stay as they are, and so do gray columns, which are locked. If somebody has meanwhile changed a value that you changed too, nothing is entered and the message names the cells; save the form anew then. A file fits only the planning and version that it was saved from, or a draft of that version.
@@ -593,6 +593,8 @@ Roles belong to the model and into Git, users to one computer and not into Git:
 rolle: vertrieb_nord
 berichte: [absatz_bericht]   # or alle
 planungen: [absatzplanung]   # or alle; to see and to change
+ansehen: [kostenplanung]     # or alle; plannings to see only
+verborgen: [marge]           # optional: figures that the role does not see
 werte:                       # optional: only rows with these values
   region: [Nord]
   produktgruppe: [Obst, Gemüse]
@@ -608,13 +610,26 @@ sperren: nein                # ja: may lock and unlock the plannings of which th
 - **Rights are those of today**, whatever `stichtag` a report shows: the tree, the `stammdaten` and the table with the values are read for today. Who leads a unit sees the past of what belongs to it now. Units that have left it stay hidden, also for the time when they were part of it.
 - **Data can change rights.** If a role uses a hierarchy from a `tabelle`, attributes from `stammdaten` or `aus`, the next delivery can change who sees what, without a change in Git. Let only those deliver these tables who may decide about rights. With a `baum` in a file and values in the role this cannot happen.
 - **Several roles add up.** Somebody sees a row if one of their roles allows both the report and the row.
+- **Seeing more than changing** takes two roles, or one with both keys: with `planungen` and `werte` for one region and a second role with `ansehen` for all, somebody plans their region and sees the others beside it. Fields they may not change are fixed, and so are sums that contain one of them. A function computes only with the values that they may change.
+- **`verborgen` hides a figure everywhere:** in reports, tiles, charts, exports, plan values and AICA's read access, together with every computed figure made from it, because that would give it away. A report sorted by it loses that order, and a planning of it cannot be opened. With several roles a figure shows only if a role that shows it covers all the rows of the roles that hide it. Three things it cannot do: a figure is hidden by its name, so hide a copy under another name too; whoever sees revenue and costs can work out the margin; and with `laden: ja` somebody reads the messages of runs, which can contain any value.
 - **`pruefen` refuses a role** whose `werte` name a `Merkmal` that one of its reports or plannings lacks, because it would be open what may be seen. A planning needs it among its own `merkmale` or in their `stammdaten`.
 - **A changed role file counts from the next successful run on**, or from the next start. While the model has an error the old roles stay in force. To take a right away at once, change the roles of the person with `jssdb app nutzer`.
-- **Ist-Werte übernehmen** needs a role without `werte` for the planning.
+- **Ist-Werte übernehmen** and submitting need a role without `werte` that may change the planning. For `freigeben` and `sperren`, `ansehen` is enough.
 
 Passwords are stored as Argon2id hashes. After five wrong ones a name has to wait, up to a minute. A session ends after 12 hours, when the platform stops, and with a new password.
 
-This protects the page, not the files: whoever can read the project folder can read the database with `jssdb sql`. `jssdb app bericht` shows everything, too. To go back to no users, stop the platform and delete the folder `zugang`.
+This protects the page, not the files: whoever can read the project folder can read the database with `jssdb sql`. `jssdb app bericht` shows everything, too. To go back to no users, stop the platform and delete the file `zugang/nutzer.yaml`.
+
+### Who changed what
+
+**Protokoll** on the page, for people with the role `alles`, and `jssdb app protokoll PROJEKT` list who changed what and when:
+
+- **Rechte:** users created, deleted or given other roles, new passwords (never the passwords themselves), and changed lines in `rollen/`.
+- **Modell:** every changed line of the model, from the run on that put it in force. Shipping counts as such a run, starting the platform too.
+- **Daten:** runs, sources of data set up, changed or deleted, and restored backups.
+- **Planung:** changed values per entry, locks, submissions and approvals. Private drafts stay out until they are published.
+
+A change of users or sources that cannot be written down does not happen. If the change of a model cannot be written down, the run says so. On the command line the name is that of the account on the computer. Nobody can change the list on the page, and AICA's read access does not show it. But it is a file, `zugang/protokoll.jsonl`: whoever can write to the project folder can change it, and whoever edits `zugang/nutzer.yaml` by hand leaves no line. Backups contain it. While the platform runs, the command shows only what is in the file; the page shows everything.
 
 ## For other computers
 

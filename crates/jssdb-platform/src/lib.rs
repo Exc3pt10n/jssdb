@@ -26,6 +26,7 @@ mod model;
 mod odbc;
 mod planning;
 mod postgres;
+mod protocol;
 mod report;
 mod review;
 mod runs;

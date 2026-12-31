@@ -5,7 +5,7 @@ use crate::check::{Attributes, rows_on, view_sql};
 use crate::csv::{self, Format};
 use crate::database::{ident, query};
 use crate::hierarchy::Tree;
-use crate::model::{Grant, Project, Role, Selection, Type};
+use crate::model::{Grant, Project, Report, Role, Type};
 use crate::report::{compare, today};
 use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType, Meaning, Value};
@@ -19,6 +19,19 @@ impl Project {
         let Some(r) = roles.iter().find(|r| *r != EVERYTHING && !self.roles.contains_key(*r)) else { return Ok(()) };
         let known: Vec<_> = self.roles.keys().map(String::as_str).chain([EVERYTHING]).collect();
         Err(format!("die Rolle '{r}' gibt es nicht. Vorhanden sind: {}", known.join(", ")))
+    }
+}
+
+impl Role {
+    fn hides(&self, measure: &str) -> bool {
+        self.hidden.iter().any(|(h, _)| h == measure)
+    }
+}
+
+impl Project {
+    /// Whether a role hides what a planning is about.
+    pub fn hides_plan(&self, r: &Role, planning: &str) -> bool {
+        self.plannings.get(planning).is_some_and(|plan| r.hides(&plan.measure.0))
     }
 }
 
@@ -73,23 +86,50 @@ impl<'a> Rights<'a> {
     fn whole(&self, p: &Project, name: &str, right: impl Fn(&Role) -> bool) -> bool {
         let may = match self {
             Rights::Everything => true,
-            Rights::Roles(roles) => roles.iter().any(|(r, _)| right(r) && r.plannings.has(name)),
+            Rights::Roles(roles) => roles.iter().any(|(r, _)| right(r) && (r.plannings.has(name) || r.views.has(name))),
         };
         may && self.planning(p, name) == Reach::All
     }
 
-    pub fn report(&self, _: &Project, name: &str) -> Reach {
-        self.reach(name, |r| &r.reports)
+    /// What they may see of a report, which is nothing if all its `Kennzahlen` are hidden from them.
+    pub fn report(&self, p: &Project, name: &str) -> Reach {
+        self.open(p, name).map_or(Reach::Nothing, |o| o.1)
     }
 
-    pub fn planning(&self, _: &Project, name: &str) -> Reach {
-        self.reach(name, |r| &r.plannings)
+    /// A report with the `Kennzahlen` they may see, and its rows. `None` if nothing is left.
+    pub fn open(&self, p: &Project, name: &str) -> Option<(Report, Reach)> {
+        let report = p.reports.get(name)?;
+        let reach = self.reach(|r| r.reports.has(name));
+        if reach == Reach::Nothing {
+            return None;
+        }
+        Some((report.without(p, &self.hidden(name))?, reach))
     }
 
-    fn reach(&self, name: &str, which: impl Fn(&Role) -> &Selection) -> Reach {
+    /// The `Kennzahlen` that are hidden in a report. The rows of all roles are in one sum, so a
+    /// role shows one that another role hides only if it shows all the rows of that one, too.
+    fn hidden(&self, report: &str) -> Vec<&'a str> {
+        let Rights::Roles(roles) = self else { return Vec::new() };
+        let roles: Vec<_> = roles.iter().filter(|r| r.0.reports.has(report)).collect();
+        let shows = |by: &(&Role, Limits), m: &str, of: &Limits| !by.0.hides(m) && (by.0.values.is_empty() || by.1 == *of);
+        let all = roles.iter().flat_map(|(r, limits)| r.hidden.iter().map(move |h| (limits, h.0.as_str())));
+        all.filter(|(r, m)| !roles.iter().any(|by| shows(by, m, r))).map(|(_, m)| m).collect()
+    }
+
+    /// What they may see of a planning.
+    pub fn planning(&self, p: &Project, name: &str) -> Reach {
+        self.reach(|r| (r.plannings.has(name) || r.views.has(name)) && !p.hides_plan(r, name))
+    }
+
+    /// What they may change in a planning. They see at least that.
+    pub fn change(&self, p: &Project, name: &str) -> Reach {
+        self.reach(|r| r.plannings.has(name) && !p.hides_plan(r, name))
+    }
+
+    fn reach(&self, grants: impl Fn(&Role) -> bool) -> Reach {
         let Rights::Roles(roles) = self else { return Reach::All };
         let mut some = Vec::new();
-        for (r, limits) in roles.iter().filter(|r| which(r.0).has(name)) {
+        for (r, limits) in roles.iter().filter(|r| grants(r.0)) {
             if r.values.is_empty() {
                 return Reach::All;
             }

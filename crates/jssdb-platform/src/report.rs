@@ -179,6 +179,29 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
 }
 
 impl Report {
+    /// The report without some `Kennzahlen` and all that is computed from them or sorted by them.
+    /// `None` if none is left.
+    pub fn without(&self, p: &Project, hidden: &[&str]) -> Option<Report> {
+        let mut r = self.clone();
+        let mut gone: Vec<String> = hidden.iter().map(|h| h.to_string()).collect();
+        // The name before a space or a point is that of the `Kennzahl`, behind it is a version.
+        let is_gone = |gone: &[String], n: &str| gone.iter().any(|g| n == g || n.strip_prefix(g.as_str()).is_some_and(|rest| rest.starts_with([' ', '.'])));
+        r.measures.retain(|(m, _)| !is_gone(&gone, m));
+        // Each uses only those before it.
+        r.computed.retain(|c| {
+            let keep = !is_gone(&gone, &c.name) && !formula::names(c).iter().any(|n| is_gone(&gone, n));
+            if !keep {
+                gone.push(c.name.clone());
+            }
+            keep
+        });
+        r.plans.retain(|(plan, _, _)| p.plannings.get(plan).is_none_or(|plan| !is_gone(&gone, &plan.measure.0)));
+        r.drawn.retain(|(m, _)| !is_gone(&gone, m));
+        r.sort = r.sort.filter(|s| !is_gone(&gone, &s.by));
+        // A formula of numbers alone has no rows to stand in.
+        (!r.measures.is_empty() || r.computed.iter().any(|c| !formula::names(c).is_empty())).then_some(r)
+    }
+
     /// The same report with nothing across, and a last line that has the sum of everything.
     pub fn total(&self) -> Report {
         Report { column: None, course: None, subtotals: true, sort: None, ..self.clone() }
