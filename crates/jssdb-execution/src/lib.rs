@@ -5,11 +5,13 @@
 mod gate;
 mod kernels;
 mod memory;
+mod recursion;
 mod reference;
 mod vectorized;
 mod workers;
 
 pub use gate::{Gate, Pass};
+pub use recursion::recursions;
 pub use vectorized::{BATCH, SimdLevel, VectorOptions};
 pub use workers::spread;
 
@@ -90,6 +92,9 @@ pub fn execute_with(
     cancel: &Cancel,
 ) -> Result<QueryResult> {
     cancel.check()?;
+    if let Some((plan, db)) = recursions(plan, db, backend, limits, cancel)? {
+        return execute_with(&plan, &db, backend, limits, cancel);
+    }
     plan.check_dependencies(db)?;
     db.load_for(plan.root(), cancel)?;
     let memory = memory::Memory::new(limits);

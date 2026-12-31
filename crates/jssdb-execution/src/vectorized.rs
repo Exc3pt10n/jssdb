@@ -16,16 +16,16 @@ use crate::workers::spread;
 use crate::memory::{Held, Memory, heap, reserve, row_bytes};
 use crate::{kernels as k, sort_rows};
 use jssdb_jqir::{
-    AggFunc, Aggregate, ArithOp, CmpOp, DatePart, Expr, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
+    AggFunc, Aggregate, ArithOp, CmpOp, DatePart, Expr, JoinKind, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
     node_width,
 };
 use jssdb_storage::{Column, ColumnData, Database, Decimals, Dictionary, Narrow, each_width, ZONE_ROWS, Zones, get_bit};
 use jssdb_types::{
-    BinnedSum, Cancel, DataType, Error, ExactSum, Result, Schema, Value, canonical_f64, cmp_f64,
+    BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Result, Schema, Value, canonical_f64, cmp_f64, to_text,
 };
 use join::JoinTable;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Default rows per batch. A multiple of 64, so storage bitmaps slice by word.
@@ -90,6 +90,8 @@ enum Data<'a> {
     F64(Cow<'a, [f64]>),
     Bool(Bits<'a>),
     Str(Vec<Cow<'a, str>>),
+    /// Rows of a plain text column: one more offset than rows, into the text.
+    Texts(&'a [usize], &'a str),
     /// Text as codes into a sorted dictionary.
     Dict(Cow<'a, [u32]>, &'a Dictionary),
     /// Rows of a narrow table column from the given one on. Only in the columns of a `Batch`:
@@ -111,6 +113,7 @@ impl<'a> Data<'a> {
             Data::F64(d) => Data::F64(d[range].to_vec().into()),
             Data::Bool(b) => Data::Bool(b[start / 64..range.end.div_ceil(64)].to_vec().into()),
             Data::Str(s) => Data::Str(s[range].to_vec()),
+            Data::Texts(o, t) => Data::Texts(&o[start..=start + len], t),
             Data::Dict(c, d) => Data::Dict(c[range].to_vec().into(), d),
             constant => constant.clone(),
         }
@@ -119,6 +122,7 @@ impl<'a> Data<'a> {
     fn text(&self, i: usize) -> &str {
         match self {
             Data::Str(s) => &s[i],
+            Data::Texts(o, t) => &t[o[i]..o[i + 1]],
             Data::Dict(c, d) => d.get(c[i]),
             Data::ConstStr(s) => s,
             _ => unreachable!("validated operand types"),
@@ -129,6 +133,7 @@ impl<'a> Data<'a> {
     fn shared(&self, i: usize) -> Cow<'a, str> {
         match self {
             Data::Str(s) => s[i].clone(),
+            Data::Texts(o, t) => t[o[i]..o[i + 1]].into(),
             Data::Dict(c, d) => d.get(c[i]).into(),
             Data::ConstStr(s) => (*s).into(),
             _ => unreachable!("validated operand types"),
@@ -185,9 +190,7 @@ fn read_column(c: &Column, start: usize, len: usize) -> Vector<'_> {
         ColumnData::NarrowInt64(n) => Data::NarrowI64(n, start),
         ColumnData::NarrowFloat64(d) => Data::NarrowF64(d, start),
         ColumnData::Bool(b) => Data::Bool(b[words.clone()].into()),
-        ColumnData::Utf8 { offsets, bytes } => Data::Str(
-            offsets[start..=start + len].windows(2).map(|w| bytes[w[0]..w[1]].into()).collect(),
-        ),
+        ColumnData::Utf8 { offsets, bytes } => Data::Texts(&offsets[start..=start + len], bytes),
         ColumnData::Dictionary { codes, dictionary } => {
             Data::Dict(codes[start..start + len].into(), dictionary)
         }
@@ -256,7 +259,7 @@ impl<'a> Vector<'a> {
             Data::NarrowI64(n, start) => Value::Int64(n.get(start + i)),
             Data::NarrowF64(d, start) => Value::Float64(d.get(start + i)),
             Data::Bool(b) => Value::Bool(get_bit(b, i)),
-            Data::Str(_) | Data::Dict(..) => Value::Utf8(self.data.text(i).to_string()),
+            Data::Str(_) | Data::Texts(..) | Data::Dict(..) => Value::Utf8(self.data.text(i).to_string()),
             Data::ConstI64(c) => Value::Int64(*c),
             Data::ConstF64(c) => Value::Float64(*c),
             Data::ConstStr(s) => Value::Utf8(s.to_string()),
@@ -307,6 +310,9 @@ fn compare_codes(op: CmpOp, codes: &[u32], d: &Dictionary, s: &str) -> Vec<u64> 
         CmpOp::Gt => k::pack(n, |i| codes[i] >= after),
     }
 }
+
+/// Bytes that joining texts may give in one batch.
+const MAX_JOINED: usize = 1 << 28;
 
 struct Eval<'b, 'a> {
     batch: &'b Batch<'a>,
@@ -383,11 +389,54 @@ impl<'a> Eval<'_, 'a> {
                 let b = part(b, zip(self.sel, &yes, |s, y| s & !y))?;
                 self.choose(&yes, a, b)
             }
+            Expr::Concat(..) => self.concat(e)?,
+            Expr::ToText(m, a) => {
+                let a = self.eval(a)?;
+                Vector { data: self.to_text(*m, &a), valid: a.valid }
+            }
             Expr::Text(f, a) => {
                 let a = self.eval(a)?;
                 Vector { data: self.text_fn(f, &a.data), valid: a.valid }
             }
         })
+    }
+
+    /// All texts of a chain at once, so that each is copied once.
+    fn concat(&self, e: &'a Expr) -> Result<Vector<'a>> {
+        fn chain<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+            match e {
+                Expr::Concat(a, b) => [a, b].into_iter().for_each(|e| chain(e, out)),
+                _ => out.push(e),
+            }
+        }
+        let mut parts = Vec::new();
+        chain(e, &mut parts);
+        let parts = parts.into_iter().map(|e| self.eval(e)).collect::<Result<Vec<_>>>()?;
+        let valid = parts.iter().fold(None, |all, p| both_valid(all, p.valid.clone()));
+        let some = active(self.sel, &valid);
+        let len = |i| if get_bit(&some, i) { parts.iter().map(|p| p.data.text(i).len()).sum() } else { 0 };
+        let lens: Vec<usize> = (0..self.batch.len).map(len).collect();
+        // Before it is built: a text joined with itself again and again soon exceeds any memory.
+        if lens.iter().sum::<usize>() > MAX_JOINED {
+            return Err(Error::ResourceLimit(format!("the query joins texts to more than {MAX_JOINED} bytes at once")));
+        }
+        let one = |(i, len): (usize, usize)| {
+            let mut s = String::with_capacity(len);
+            if get_bit(&some, i) {
+                parts.iter().for_each(|p| s.push_str(p.data.text(i)));
+            }
+            s.into()
+        };
+        Ok(Vector { data: Data::Str(lens.into_iter().enumerate().map(one).collect()), valid })
+    }
+
+    fn to_text(&self, m: Meaning, a: &Vector<'a>) -> Data<'a> {
+        let some = active(self.sel, &a.valid);
+        let one = |i| match get_bit(&some, i).then(|| to_text(m, &a.value(i))) {
+            Some(Value::Utf8(s)) => s.into(),
+            _ => "".into(),
+        };
+        Data::Str((0..self.batch.len).map(one).collect())
     }
 
     /// Row by row `a` where the bit in `yes` is set, else `b`.
@@ -421,12 +470,21 @@ impl<'a> Eval<'_, 'a> {
     fn text_fn(&self, f: &TextFn, a: &Data<'a>) -> Data<'a> {
         let n = self.batch.len;
         match f {
-            TextFn::ByteLength => Data::I64((0..n).map(|i| a.text(i).len() as i64).collect()),
+            TextFn::ByteLength => Data::I64(match a {
+                Data::Texts(o, _) => o.windows(2).map(|w| (w[1] - w[0]) as i64).collect(),
+                _ => (0..n).map(|i| a.text(i).len() as i64).collect(),
+            }),
             TextFn::Like(l) => Data::Bool(match a {
                 // Try each entry of a small dictionary once instead of each row.
                 Data::Dict(codes, d) if d.len() <= n => {
                     let hits: Vec<bool> = (0..d.len()).map(|c| l.matches(d.get(c as u32))).collect();
                     k::pack(n, |i| hits[codes[i] as usize]).into()
+                }
+                // Going through the text at once beats starting anew in every row.
+                Data::Texts(o, t) if l.has_text() && k::count(self.sel) as usize * 4 >= n => {
+                    let mut hits = vec![0u64; n.div_ceil(64)];
+                    l.search(t, o, |i| hits[i / 64] |= 1 << (i % 64));
+                    hits.into()
                 }
                 _ => k::pack(n, |i| get_bit(self.sel, i) && l.matches(a.text(i))).into(),
             }),
@@ -728,6 +786,7 @@ impl<'a> Gathered<'a> {
                     d[i].clone()
                 }));
             }
+            (Data::Str(o), Data::Texts(..)) => o.extend(at.map(|i| v.data.shared(i))),
             (Data::Str(o), Data::ConstStr(c)) => o.extend(at.map(|_| Cow::Borrowed(*c))),
             _ => unreachable!("validated column types"),
         }
@@ -786,6 +845,8 @@ struct Chunk<'a> {
 struct Pipeline<'a> {
     source: Source<'a>,
     ops: Vec<Op<'a>>,
+    /// It may only start once all pipelines of earlier stages have ended.
+    stage: usize,
 }
 
 enum Source<'a> {
@@ -797,6 +858,9 @@ enum Source<'a> {
         prune: Vec<(&'a Column, CmpOp, &'a Value)>,
     },
     Chunks { chunks: Vec<Chunk<'a>>, batches: Vec<(usize, usize, usize)> },
+    /// The build rows of a flipped join that found a match, or those that did not. The
+    /// latter come with NULLs for these columns.
+    Marked { table: Arc<JoinTable<'a>>, matched: bool, nulls: Vec<Option<DataType>> },
 }
 
 enum Op<'a> {
@@ -838,8 +902,8 @@ fn infallible(e: &Expr) -> bool {
     match e {
         Expr::Column(_) | Expr::Literal(..) => true,
         Expr::Arith(..) => false,
-        Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => infallible(a) && infallible(b),
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) => infallible(a),
+        Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => infallible(a) && infallible(b),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => infallible(a),
         Expr::If(c, a, b) => infallible(c) && infallible(a) && infallible(b),
     }
 }
@@ -867,7 +931,7 @@ impl<'a> Pipeline<'a> {
             let starts = (0..chunk.len).step_by(batch);
             batches.extend(starts.map(|s| (c, s, batch.min(chunk.len - s))));
         }
-        Pipeline { source: Source::Chunks { chunks, batches }, ops: vec![] }
+        Pipeline { source: Source::Chunks { chunks, batches }, ops: vec![], stage: 0 }
     }
 
     fn filter(&mut self, predicate: &'a Expr) {
@@ -889,6 +953,7 @@ impl<'a> Pipeline<'a> {
         match &self.source {
             Source::Table { rows, .. } => rows.div_ceil(batch),
             Source::Chunks { batches, .. } => batches.len(),
+            Source::Marked { table, .. } => table.marks().len().div_ceil(batch),
         }
     }
 
@@ -913,6 +978,7 @@ impl<'a> Pipeline<'a> {
         }
         let unused = || Vector { data: Data::Unused, valid: None };
         let (len, cols) = match &self.source {
+            Source::Marked { table, matched, nulls } => return table.marked(i * batch, batch, *matched, nulls),
             Source::Table { cols, rows, .. } => {
                 let (start, len) = (i * batch, batch.min(rows - i * batch));
                 let read = |c: &Option<&'a Column>| c.map_or_else(unused, |c| read_column(c, start, len));
@@ -1020,11 +1086,11 @@ fn mark(e: &Expr, used: &mut [bool]) {
     match e {
         Expr::Column(i) => used[*i] = true,
         Expr::Literal(..) => {}
-        Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+        Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => {
             mark(a, used);
             mark(b, used);
         }
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) => mark(a, used),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => mark(a, used),
         Expr::If(c, a, b) => [c, a, b].into_iter().for_each(|e| mark(e, used)),
     }
 }
@@ -1142,7 +1208,7 @@ impl<'a> Exec<'a> {
                 let col = |(c, used): (&usize, &bool)| used.then(|| &t.columns()[*c]);
                 let cols = columns.iter().zip(used).map(col).collect();
                 let source = Source::Table { cols, rows: t.rows(), prune: vec![] };
-                Ok(vec![Pipeline { source, ops: vec![] }])
+                Ok(vec![Pipeline { source, ops: vec![], stage: 0 }])
             }
             Node::Filter { predicate, input } => {
                 let mut below = used.to_vec();
@@ -1173,8 +1239,16 @@ impl<'a> Exec<'a> {
                 let (mut l, mut r) = (l.to_vec(), r.to_vec());
                 on.iter().for_each(|(a, b)| (l[*a], r[*b]) = (true, true));
                 let mut all = self.pipelines(left, &l)?;
+                let build = self.pipelines(right, &r)?;
+                if *kind != JoinKind::Inner && self.flip_pays(&all, &build)? {
+                    let swapped: Vec<_> = on.iter().map(|(a, b)| (*b, *a)).collect();
+                    let rows = self.input_rows(&build);
+                    let mut table = self.build(&swapped, left, all, &l, rows, build_types, probe_types, true)?;
+                    (table.kind, table.condition) = (*kind, condition.as_ref());
+                    return self.probe_flipped(table, build);
+                }
                 let rows = self.input_rows(&all);
-                let mut table = self.build(on, right, &r, rows, probe_types, build_types)?;
+                let mut table = self.build(on, right, build, &r, rows, probe_types, build_types, false)?;
                 (table.kind, table.condition) = (*kind, condition.as_ref());
                 let table = Arc::new(table);
                 all.iter_mut().for_each(|p| p.ops.push(Op::Probe(table.clone())));
@@ -1222,11 +1296,26 @@ impl<'a> Exec<'a> {
     /// order-independent (SUM(f64) is exact), so neither the thread count nor
     /// scheduling can change the final result.
     fn fold<P: Partial<'a>>(&self, pipelines: &[Pipeline<'a>], new: impl Fn() -> P + Sync) -> Result<Vec<P>> {
+        let mut states = vec![];
+        let last = pipelines.iter().map(|p| p.stage).max().unwrap_or(0);
+        for stage in 0..=last {
+            let now: Vec<_> = pipelines.iter().filter(|p| p.stage == stage).collect();
+            // Workers of an earlier stage go on with what they have.
+            let old = Mutex::new(states);
+            let next = || old.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_else(&new);
+            let done = self.fold_stage(&now, next)?;
+            states = old.into_inner().unwrap_or_else(PoisonError::into_inner);
+            states.extend(done);
+        }
+        Ok(states)
+    }
+
+    fn fold_stage<P: Partial<'a>>(&self, pipelines: &[&Pipeline<'a>], new: impl Fn() -> P + Sync) -> Result<Vec<P>> {
         let batch = self.opts.batch;
         let cursors: Vec<_> = pipelines.iter().map(|_| AtomicUsize::new(0)).collect();
         let morsels = || pipelines.iter().map(|p| p.morsels(batch)).sum();
         let workers = if self.opts.threads > 1 { self.opts.threads.min(morsels()) } else { 1 };
-        let left = |(p, c): (&Pipeline, &AtomicUsize)| c.load(Ordering::Relaxed).saturating_add(MORSEL_BATCHES) < p.batches(batch);
+        let left = |(p, c): (&&Pipeline, &AtomicUsize)| c.load(Ordering::Relaxed).saturating_add(MORSEL_BATCHES) < p.batches(batch);
         let more = || pipelines.iter().zip(&cursors).any(left);
         let work = || {
             let mut state = new();
@@ -1509,7 +1598,7 @@ fn improve(best: &mut Value, func: AggFunc, v: &Vector, i: usize) {
         (Value::Null, _) => None,
         (Value::Int64(b), Data::I64(d)) => Some(d[i].cmp(b)),
         (Value::Float64(b), Data::F64(d)) => Some(cmp_f64(d[i], *b)),
-        (Value::Utf8(b), Data::Str(_) | Data::Dict(..)) => Some(v.data.text(i).cmp(b.as_str())),
+        (Value::Utf8(b), Data::Str(_) | Data::Texts(..) | Data::Dict(..)) => Some(v.data.text(i).cmp(b.as_str())),
         (b, _) => Some(v.value(i).semantic_cmp(b)),
     };
     let better = order.is_none_or(|o| if func == AggFunc::Min { o.is_lt() } else { o.is_gt() });

@@ -1,13 +1,13 @@
 //! Expression helpers shared by the rewriter and the estimator.
 
 use jssdb_jqir::{ArithOp, CmpOp, Expr, expr_field};
-use jssdb_types::{DataType, Schema, Value};
+use jssdb_types::{DataType, Schema, Value, to_text};
 
 pub fn children(e: &Expr) -> Vec<&Expr> {
     match e {
         Expr::Column(_) | Expr::Literal(..) => vec![],
-        Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => vec![a, b],
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) => vec![a],
+        Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => vec![a, b],
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => vec![a],
         Expr::If(c, a, b) => vec![c, a, b],
     }
 }
@@ -27,6 +27,8 @@ pub fn map_children(e: &Expr, f: &mut impl FnMut(&Expr) -> Expr) -> Expr {
         Expr::If(c, a, b) => Expr::If(g(c), g(a), g(b)),
         Expr::Text(f, a) => Expr::Text(f.clone(), g(a)),
         Expr::DatePart(p, a) => Expr::DatePart(*p, g(a)),
+        Expr::Concat(a, b) => Expr::Concat(g(a), g(b)),
+        Expr::ToText(m, a) => Expr::ToText(*m, g(a)),
     }
 }
 
@@ -100,7 +102,10 @@ pub fn column_op_literal(e: &Expr) -> Option<(usize, CmpOp, &Value)> {
     }
 }
 
-/// Evaluate as the specification says; `None` where it demands an error.
+/// Texts joined in a plan may double again and again, so there they stay short.
+const MAX_JOINED: usize = 1 << 12;
+
+/// Evaluate as the specification says; `None` where it demands an error, or the text would be very long.
 pub fn eval(e: &Expr, row: &[Value]) -> Option<Value> {
     let bool3 = |v: &Value| if let Value::Bool(b) = v { Some(*b) } else { None };
     let from3 = |b: Option<bool>| b.map_or(Value::Null, Value::Bool);
@@ -138,6 +143,12 @@ pub fn eval(e: &Expr, row: &[Value]) -> Option<Value> {
         Expr::Not(a) => from3(bool3(&eval(a, row)?).map(|b| !b)),
         Expr::IsNull(a) => Value::Bool(eval(a, row)?.is_null()),
         Expr::If(c, a, b) => eval(if bool3(&eval(c, row)?) == Some(true) { a } else { b }, row)?,
+        Expr::Concat(a, b) => match (eval(a, row)?, eval(b, row)?) {
+            (Value::Utf8(a), Value::Utf8(b)) if a.len() + b.len() > MAX_JOINED => return None,
+            (Value::Utf8(a), Value::Utf8(b)) => Value::Utf8(a + &b),
+            _ => Value::Null,
+        },
+        Expr::ToText(m, a) => to_text(*m, &eval(a, row)?),
         Expr::Text(f, a) => f.apply(&eval(a, row)?),
         Expr::DatePart(p, a) => match eval(a, row)? {
             Value::Int64(d) => Value::Int64(p.of(d)),

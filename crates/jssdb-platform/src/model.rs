@@ -203,12 +203,23 @@ pub struct Table {
     pub key: Vec<(String, usize)>,
     /// More `Merkmale` that depend on the key.
     pub attributes: Vec<(String, usize)>,
+    /// `Rohdaten` from files: every delivery has everything, so the last one replaces those before it.
+    pub whole: bool,
     /// `Rohdaten`: rows with wrong values are set aside instead of stopping the run.
     pub sort_out: bool,
     /// What must hold for each row.
     pub rules: Vec<Rule>,
     /// The file with the query that fills the table, and the query.
     pub sql: (String, String),
+    /// Rows count only from one day to another.
+    pub valid: Option<Validity>,
+}
+
+/// The columns with the first and the last day on which a row counts. No last day means forever.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Validity {
+    pub from: (String, usize),
+    pub to: (String, usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -221,11 +232,62 @@ pub struct Rule {
     pub line: usize,
 }
 
-/// `Sicht`: tables one below the other. Stores nothing.
+/// `Sicht`: tables one below the other, or a query over them. Stores nothing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
     pub tables: Vec<(String, usize)>,
+    pub query: Option<ViewQuery>,
     pub line: usize,
+}
+
+/// A view that is computed whenever somebody looks, from the rows that count on that day.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewQuery {
+    /// The file with the query, and the query.
+    pub sql: (String, String),
+    pub traits: Vec<(String, usize)>,
+    pub measures: Vec<Field>,
+}
+
+/// How far apart the days of a course are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    Month,
+    Quarter,
+    Year,
+}
+
+/// `Verlauf`: the same report for several days, which stand in the columns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Course {
+    pub pace: Pace,
+    pub count: u32,
+    pub line: usize,
+}
+
+impl Course {
+    /// What the columns are called, in place of a `Merkmal`.
+    pub const DAY: &str = "stichtag";
+    pub const MAX: u32 = 120;
+
+    /// The last day of each month, quarter or year before `day`, and `day` itself.
+    pub fn days(&self, day: i64) -> Vec<i64> {
+        let months = match self.pace { Pace::Month => 1, Pace::Quarter => 3, Pace::Year => 12 };
+        let mut out = vec![day];
+        let mut at = day;
+        while out.len() < self.count as usize {
+            // The day before the period that `at` is in.
+            let text = jssdb_types::time::format_date(at);
+            let mut parts = text.rsplitn(3, '-').skip(1);
+            let month: u32 = parts.next().and_then(|m| m.parse().ok()).unwrap_or(1);
+            let first = (month - 1) / months * months + 1;
+            let Some(start) = parts.next().and_then(|y| jssdb_types::time::parse_date(&format!("{y}-{first:02}-01"))) else { break };
+            at = start - 1;
+            out.push(at);
+        }
+        out.reverse();
+        out
+    }
 }
 
 /// Part of a hierarchy, with its line in the file.
@@ -378,6 +440,8 @@ pub struct Overview {
     pub tiles: Vec<Tile>,
     /// `Merkmale` by which readers filter all tiles at once.
     pub filters: Vec<(String, usize)>,
+    /// Whether readers choose the day of all tiles.
+    pub any_day: bool,
     pub line: usize,
 }
 
@@ -416,8 +480,12 @@ pub struct Report {
     /// Sums for each value of the outer `Merkmale`, and one of everything.
     pub subtotals: bool,
     pub sort: Option<Sort>,
-    /// The day for which `Stammdaten` that change over time are looked up, or today.
+    /// The day for which rows and `Stammdaten` that change over time are looked up, or today.
     pub day: Option<i64>,
+    /// Whether readers can choose another day.
+    pub any_day: bool,
+    /// Several days across, while `column` is `Course::DAY`.
+    pub course: Option<Course>,
     /// Plannings with the versions whose values stand beside their `Kennzahl`.
     pub plans: Vec<Beside>,
     /// Whether `ist` minus plan stands beside each of them.
@@ -529,8 +597,20 @@ impl Selection {
     }
 }
 
-/// A `Merkmal` with the values that are allowed.
-type Allowed = (String, Vec<(String, usize)>);
+/// A `Merkmal` or a hierarchy with the values or nodes that are allowed.
+type Allowed = (String, Grant);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Grant {
+    These(Vec<(String, usize)>),
+    /// Each user gets those that stand beside their name in a table.
+    Table((String, usize)),
+}
+
+impl Grant {
+    /// The column of the table with the names of the users.
+    pub const USER: &str = "nutzer";
+}
 
 /// `Rolle`: what its members may see and do.
 #[derive(Clone, Debug, PartialEq)]
@@ -638,6 +718,13 @@ impl Project {
     /// The `Merkmal` that a hierarchy is about, or the name itself.
     pub fn base<'a>(&'a self, name: &'a str) -> &'a str {
         self.hierarchies.get(name).map_or(name, |h| &h.of.0)
+    }
+
+    /// The `Kennzahlen` of a view, as each of its tables describes them.
+    pub fn view_measures(&self, view: &str) -> Vec<&Field> {
+        let Some(v) = self.views.get(view) else { return Vec::new() };
+        let of_tables = v.tables.iter().filter_map(|(t, _)| self.tables.get(t)).flat_map(|t| &t.fields);
+        of_tables.chain(v.query.iter().flat_map(|q| &q.measures)).collect()
     }
 
     /// The `Merkmal` whose values and `Stammdaten` this one shares because of `attribut`, or the name itself.
@@ -954,6 +1041,40 @@ impl Reader<'_> {
             most
         });
         by.map(|(by, line)| Sort { by, descending, most, line })
+    }
+
+    /// `gilt: {von: gueltig_ab, bis: gueltig_bis}`.
+    fn validity(&mut self) -> Option<Validity> {
+        let node = self.get("gilt")?;
+        let line = node.line;
+        let Value::Map(entries) = node.value else {
+            self.problem(line, "'gilt' muss so aussehen: {von: gueltig_ab, bis: gueltig_bis}");
+            return None;
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["von", "bis"]);
+        let (from, to) = (inner.required("von"), inner.required("bis"));
+        Some(Validity { from: from?, to: to? })
+    }
+
+    /// `verlauf: {schritt: monat, anzahl: 12}`.
+    fn course(&mut self) -> Option<Course> {
+        let node = self.get("verlauf")?;
+        let line = node.line;
+        let Value::Map(entries) = node.value else {
+            self.problem(line, "'verlauf' muss so aussehen: {schritt: monat, anzahl: 12}");
+            return None;
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["schritt", "anzahl"]);
+        inner.required("schritt");
+        let pace = inner.one_of("schritt", &[("monat", Pace::Month), ("quartal", Pace::Quarter), ("jahr", Pace::Year)])?;
+        let (count, line) = inner.required("anzahl")?;
+        let Some(count) = count.parse().ok().filter(|n| (2..=Course::MAX).contains(n)) else {
+            inner.problem(line, format!("'anzahl' muss eine Zahl von 2 bis {} sein", Course::MAX));
+            return None;
+        };
+        Some(Course { pace, count, line: inner.line })
     }
 
     /// `kacheln: [absatz_bericht, {bericht: kosten, als: zahl, breite: ganz}]`.
@@ -1319,7 +1440,19 @@ impl Reader<'_> {
         };
         let mut inner = Reader { file: self.file.clone(), entries, line: node.line, problems: self.problems };
         let names: Vec<_> = inner.entries.iter().map(|(n, _)| n.clone()).collect();
-        Some(names.into_iter().map(|n| (n.clone(), inner.required_list(&n))).collect())
+        let mut out = Vec::new();
+        for n in names {
+            let grant = match inner.get(&n) {
+                Some(Node { line, value: Value::Map(entries) }) => {
+                    let mut of = Reader { file: self.file.clone(), entries, line, problems: inner.problems };
+                    of.only(&["aus"]);
+                    Grant::Table(of.required("aus")?)
+                }
+                _ => Grant::These(inner.required_list(&n)),
+            };
+            out.push((n, grant));
+        }
+        Some(out)
     }
 
     /// `name: bedingung` or `name: {bedingung: ..., bei_verstoss: ...}`.
@@ -1349,6 +1482,9 @@ impl Reader<'_> {
         rules
     }
 }
+
+/// In place of a day: readers choose it, and begin with today.
+const CHOOSE: &str = "waehlbar";
 
 fn name_rule(name: &str) -> String {
     format!("der Name '{name}' darf nur aus Kleinbuchstaben ohne Umlaute, Ziffern und _ bestehen und muss mit einem Buchstaben beginnen")
@@ -1417,8 +1553,22 @@ impl Project {
         }
         p.tables = each(root, TABLES, &mut problems, |r| read_table(root, r))?;
         p.views = each(root, VIEWS, &mut problems, |r| {
-            r.only(&["sicht", "vereint"]);
-            Some(View { tables: r.required_list("vereint"), line: r.line })
+            r.only(&["sicht", "vereint", "aus", "merkmale", "kennzahlen"]);
+            if r.get("aus").is_none() {
+                for key in ["merkmale", "kennzahlen"] {
+                    if let Some(n) = r.get(key) {
+                        r.problem(n.line, format!("'{key}' gehört zu einer Sicht mit 'aus'. Mit 'vereint' kommt alles aus den Tabellen"));
+                    }
+                }
+                return Some(View { tables: r.required_list("vereint"), query: None, line: r.line });
+            }
+            if let Some(n) = r.get("vereint") {
+                r.problem(n.line, "eine Sicht hat entweder 'vereint' oder 'aus'");
+            }
+            let traits = r.required_list("merkmale");
+            // One that only says who may see what has none.
+            let measures = if r.get("kennzahlen").is_some() { r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "zusammenfassen"]) } else { Vec::new() };
+            Some(View { tables: Vec::new(), query: Some(ViewQuery { sql: read_sql(root, r, "aus")?, traits, measures }), line: r.line })
         })?;
         p.hierarchies = each(root, HIERARCHIES, &mut problems, |r| {
             r.only(&["hierarchie", "merkmal", "bezeichnung", "baum", "tabelle"]);
@@ -1454,7 +1604,7 @@ impl Project {
             Some(Rates { of: of?, table: table?, from: from?, to: to?, factor: factor?, since: r.text("ab"), only: r.filters(), line: r.line })
         })?;
         p.reports = each(root, REPORTS, &mut problems, |r| {
-            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung", "umrechnung"]);
+            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "verlauf", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung", "umrechnung"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
@@ -1462,10 +1612,18 @@ impl Project {
             let (rows, measures) = (r.required_list("zeilen"), r.required_list("kennzahlen"));
             column.truncate(1);
             let subtotals = r.one_of("zwischensummen", &[("ja", true), ("nein", false)]).unwrap_or(false);
-            let day = r.text("stichtag").and_then(|(text, line)| {
+            let course = r.course();
+            if let Some(c) = &course {
+                if let Some((_, line)) = column.pop() {
+                    r.problem(line, "'spalten' und 'verlauf' gehen nicht zusammen, denn ein Verlauf hat die Tage in den Spalten");
+                }
+                column.push((Course::DAY.into(), c.line));
+            }
+            let any_day = r.get("stichtag").is_some_and(|n| n.value == Value::Text(CHOOSE.into()));
+            let day = r.text("stichtag").filter(|_| !any_day).and_then(|(text, line)| {
                 let day = jssdb_types::time::parse_date(&text);
                 if day.is_none() {
-                    r.problem(line, "'stichtag' muss ein Datum wie 2027-01-31 sein");
+                    r.problem(line, "'stichtag' muss ein Datum wie 2027-01-31 sein, oder waehlbar");
                 }
                 day
             });
@@ -1478,11 +1636,12 @@ impl Project {
             let computed = r.computed();
             let (chart, drawn) = r.chart();
             let convert = r.convert();
-            Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, plans, deviation, convert, line: r.line })
+            Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, any_day, course, plans, deviation, convert, line: r.line })
         })?;
         p.overviews = each(root, OVERVIEWS, &mut problems, |r| {
-            r.only(&["uebersicht", "titel", "kacheln", "filter"]);
-            Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), line: r.line })
+            r.only(&["uebersicht", "titel", "kacheln", "filter", "stichtag"]);
+            let any_day = r.one_of("stichtag", &[(CHOOSE, true)]).unwrap_or(false);
+            Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), any_day, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
             r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "zeigen", "planen", "titel", "freigabe"]);
@@ -1607,16 +1766,18 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         fields: Vec::new(),
         key: Vec::new(),
         attributes: Vec::new(),
+        whole: false,
         sort_out: false,
         rules: Vec::new(),
         sql: Default::default(),
+        valid: None,
     };
     if kind == Kind::Raw {
         let from_database = r.get("quelle").is_some();
         if from_database {
             r.only(&["tabelle", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen"]);
         } else {
-            r.only(&["tabelle", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen"]);
+            r.only(&["tabelle", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung"]);
         }
         if let Some((s, line)) = r.text("trennzeichen") {
             match s.chars().collect::<Vec<_>>()[..] {
@@ -1630,6 +1791,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         let dates = crate::csv::DateFormat::ALL.map(|d| (d.name(), d));
         t.format.date = r.one_of("datumsformat", &dates).unwrap_or(t.format.date);
         t.format.latin = r.one_of("zeichensatz", &[("utf-8", false), ("windows-1252", true)]).unwrap_or(false);
+        t.whole = r.one_of("lieferung", &[("ergaenzend", false), ("vollstaendig", true)]).unwrap_or(false);
         t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)]).unwrap_or(false);
         let known: &[&str] = if from_database { &["typ", "spalte"] } else { &["typ", "spalte", "aus_dateiname"] };
         t.fields = r.fields("felder", known);
@@ -1673,7 +1835,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         return Some(t);
     }
     if kind == Kind::State {
-        r.only(&["tabelle", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus"]);
+        r.only(&["tabelle", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus", "gilt"]);
         t.key = r.required_list("schluessel");
         t.attributes = r.list("felder");
         // Master data often has none.
@@ -1681,11 +1843,12 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
             t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit", "bezeichnung", "zusammenfassen"]);
         }
     } else {
-        r.only(&["tabelle", "art", "merkmale", "kennzahlen", "regeln", "aus"]);
+        r.only(&["tabelle", "art", "merkmale", "kennzahlen", "regeln", "aus", "gilt"]);
         t.key = r.required_list("merkmale");
         t.fields = r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "zusammenfassen"]);
     }
     t.rules = r.rules();
+    t.valid = r.validity();
     for f in &t.fields {
         if !f.ty.is_number() {
             r.problem(f.line, format!("die Kennzahl '{}' muss eine Zahl sein, nicht {}", f.name, f.ty.name()));

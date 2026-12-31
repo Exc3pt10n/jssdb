@@ -1,0 +1,6 @@
+bericht: besetzungen
+titel: Besetzung der Planstellen
+sicht: besetzung
+stichtag: waehlbar
+zeilen: [organisation, planstelle, person]
+kennzahlen: [stellenanteil]

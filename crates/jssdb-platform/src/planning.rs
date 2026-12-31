@@ -206,15 +206,15 @@ fn layer_sums(name: &str, plan: &Planning, layers: &[&str], db: &Database) -> Re
 
 /// What a version plans, by `Merkmale` that need not be those of the planning. Only the rows that
 /// meet the SQL condition `within` count, which reads the `Merkmale` in `more`.
-pub fn planned_by(p: &Project, name: &str, version: &str, by: &[&str], (within, more): (&str, &[&str]), day: i64, db: &Database) -> Result<BTreeMap<Key, i64>, String> {
+pub fn planned_by(p: &Project, name: &str, version: &str, by: &[&str], (within, more): (&str, &[&str]), (day, reach): (i64, &Reach), db: &Database) -> Result<BTreeMap<Key, i64>, String> {
     let plan = planning(p, name, version)?;
     let needed: Vec<_> = by.iter().chain(more).copied().collect();
-    let from = plan_sql(p, name, plan, &plan.layers(version), &needed, day);
-    grouped(by, Journal::DIFFERENCE, &format!("{from} AS sicht WHERE {within}"), db).map(|r| r.1)
+    let from = plan_sql(p, name, plan, &plan.layers(version), &needed, day, reach);
+    grouped(by, Journal::DIFFERENCE, &format!("{from} AS sicht WHERE {within}"), &reach.with_lists(p, db)?).map(|r| r.1)
 }
 
 /// The same with the unit of each sum, which `unit` says for every row.
-pub fn planned_with_unit(p: &Project, name: &str, version: &str, (by, unit, convert): (&[&str], &str, Option<&Convert>), (within, more): (&str, &[&str]), day: i64, db: &Database) -> Result<BTreeMap<Key, (i64, Unit)>, String> {
+pub fn planned_with_unit(p: &Project, name: &str, version: &str, (by, unit, convert): (&[&str], &str, Option<&Convert>), (within, more): (&str, &[&str]), (day, reach): (i64, &Reach), db: &Database) -> Result<BTreeMap<Key, (i64, Unit)>, String> {
     let more: Vec<_> = more.iter().copied().chain((!by.contains(&unit)).then_some(unit)).collect();
     let split: Vec<_> = by.iter().copied().chain((!by.contains(&unit)).then_some(unit)).collect();
     let at = split.iter().position(|t| *t == unit).unwrap_or(0);
@@ -222,15 +222,15 @@ pub fn planned_with_unit(p: &Project, name: &str, version: &str, (by, unit, conv
     let plan = planning(p, name, version)?;
     let mut needed: Vec<_> = by.iter().chain(&more).copied().collect();
     let from = match convert {
-        None => plan_sql(p, name, plan, &plan.layers(version), &needed, day),
+        None => plan_sql(p, name, plan, &plan.layers(version), &needed, day, reach),
         Some(c) => {
             needed.retain(|n| *n != UNIT);
             needed.extend(c.needs(p));
             let places = p.measure(&plan.view.0, &plan.measure.0).and_then(|f| decimals(f.ty));
-            c.sql(p, &plan_sql(p, name, plan, &plan.layers(version), &needed, day), &needed, &[(Journal::DIFFERENCE, places)], day)?
+            c.sql(p, &plan_sql(p, name, plan, &plan.layers(version), &needed, day, reach), &needed, &[(Journal::DIFFERENCE, places)], day)?
         }
     };
-    for (Key(mut key), v) in grouped(&split, Journal::DIFFERENCE, &format!("{from} AS sicht WHERE {within}"), db)?.1 {
+    for (Key(mut key), v) in grouped(&split, Journal::DIFFERENCE, &format!("{from} AS sicht WHERE {within}"), &reach.with_lists(p, db)?)?.1 {
         let of = key[at].clone();
         key.truncate(by.len());
         let sum = out.entry(Key(key)).or_insert((0, Unit::Nothing));
@@ -303,7 +303,7 @@ pub struct Actual {
 pub fn actual(p: &Project, name: &str, db: &Database) -> Result<Actual, String> {
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
     let (day, needed) = (today(), plan.traits.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>());
-    let from = format!("{} AS sicht", view_sql(p, &plan.view.0, &needed, day));
+    let from = format!("{} AS sicht", view_sql(p, &plan.view.0, &needed, day, &Reach::All));
     let texts = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
     Ok(Actual { sums: sums(plan, &plan.measure.0, &from, db)?.1, texts, day })
 }

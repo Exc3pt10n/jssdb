@@ -1,12 +1,16 @@
 //! Reports as files for spreadsheets, and the names that people read.
 
-use crate::model::{Computed, Limit, Project, Report};
-use crate::report::{Pivot, show};
+use crate::model::{Computed, Course, Limit, Project, Report};
+use crate::report::{Pivot, show, today};
+use jssdb_types::time::format_date;
 use jssdb_types::{Field, Meaning, Value};
 use rust_xlsxwriter::{Format, Workbook, XlsxError};
 
 /// What people read for a `Merkmal` or a hierarchy.
 pub fn trait_label<'a>(p: &'a Project, name: &'a str) -> &'a str {
+    if name == Course::DAY && !p.traits.contains_key(name) {
+        return "Stichtag";
+    }
     p.traits.get(name).map(|t| &t.label).or(p.hierarchies.get(name).map(|h| &h.label)).or(p.structures.get(name).map(|s| &s.label)).map_or(name, String::as_str)
 }
 
@@ -16,8 +20,7 @@ pub fn measure_label(p: &Project, view: &str, computed: &[Computed], name: &str)
         return c.unit.as_ref().map_or(c.label.clone(), |u| format!("{} ({u})", c.label));
     }
     let (own, more) = name.split_once(' ').map_or((name, String::new()), |(n, m)| (n, format!(" {m}")));
-    let tables = p.views[view].tables.iter().filter_map(|(t, _)| p.tables.get(t));
-    let found: Vec<_> = tables.flat_map(|t| &t.fields).filter(|f| f.name == own).collect();
+    let found: Vec<_> = p.view_measures(view).into_iter().filter(|f| f.name == own).collect();
     let label = found.iter().map(|f| f.label.as_str()).find(|l| !l.is_empty()).unwrap_or(own);
     let unit = found.iter().find_map(|f| f.unit.as_ref()).map_or(String::new(), |u| format!(" ({u})"));
     format!("{label}{more}{unit}")
@@ -44,7 +47,8 @@ pub fn filters_text(p: &Project, r: &Report) -> Vec<String> {
         let plan = c.plan.as_ref().map_or(String::new(), |n| format!(", Plan mit den Kursen '{}'", n.0));
         format!("umgerechnet in {}{at}{plan}", c.to[0].0)
     });
-    r.filters.iter().map(one).chain(cut).chain(converted).collect()
+    let day = (r.any_day || r.day.is_some()).then(|| format!("Stichtag: {}", format_date(r.day.unwrap_or_else(today))));
+    day.into_iter().chain(r.filters.iter().map(one)).chain(cut).chain(converted).collect()
 }
 
 fn headings(p: &Project, of: &Report, r: &Pivot) -> Vec<String> {
