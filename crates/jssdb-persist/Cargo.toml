@@ -10,6 +10,8 @@ license.workspace = true
 jssdb-hardware.workspace = true
 jssdb-types.workspace = true
 jssdb-storage.workspace = true
+# In the format of blocks. Its safe variant, which jssdb-parquet uses, too.
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 
 [dev-dependencies]
 jssdb-jqir.workspace = true

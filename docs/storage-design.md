@@ -40,7 +40,7 @@ move to a larger array.
   room on both sides, so a slowly growing range needs that rarely. Older versions of the table keep the old form.
 - **One width per column**, not per block. A single outlier can cost a column its small form. In return every backend reads
   row `i` with one addition.
-- **On disk nothing changed.** Files and log hold 8 bytes per number, so older databases open and older versions of JSSDB can read new ones.
+- **The log** holds 8 bytes per number. Table files are [compressed in another way](#compressed-table-files), which does not depend on the form in memory.
 
 The vectorized backend decodes a batch when an expression reads the column, and only the selected rows if they are few. JIT kernels
 read the codes directly. For the GPU, columns are decoded while they are uploaded, so they take 8 bytes per row there. The
@@ -147,7 +147,7 @@ The crate `jssdb-persist` keeps tables in a directory. Queries work on columns i
 |---|---|
 | `MANIFEST` | format version, and per table: name, schema, row count, representation of each column, block checksums, file id |
 | `MANIFEST.copy` | the same bytes, for [recovering](#recovering-a-database); never read to open the database |
-| `table-N.dat` | the columns of one table as they are in memory, plain or dictionary; never modified |
+| `table-N.dat` | the columns of one table, [compressed](#compressed-table-files), with or without a dictionary; never modified |
 | `log-N.wal` | rows added, deleted and changed since the last checkpoint |
 | `LOCK` | locked while the directory is open |
 
@@ -205,9 +205,38 @@ Log entries of [damaged tables](#damaged-table-files) move along.
 **Open.** The manifest and the log are read and checked completely, and each table file must exist and have the right size. Files up to
 1 MiB are also read and checked, larger ones stay open and are read [on demand](#loading-on-demand). Then the log is replayed.
 
-A column is checked when it is read: the checksums of its blocks and all rules of `Column::from_parts`. Statistics and zone maps are
-not stored but computed again, so a file cannot supply a wrong one. No memory is reserved for a size before that size has been
-compared with the length of the file.
+A column is checked when it is read: the checksums of its blocks and all rules of `Column::from_parts`. Statistics are
+not stored but computed again. Zone maps are stored and compared with the values when the whole column is read. No memory is reserved
+for a size that the length of the file does not allow.
+
+### Compressed table files
+
+Every 65,536 rows of a column, a piece, are compressed on their own, so any of them can be read without the others. A piece holds which
+values are NULL, unless all or none are, and then the values in the smallest of these forms:
+
+| Values | Forms |
+|---|---|
+| integers, dates, decimals, codes of a dictionary | distance from the smallest value in as few bits as the largest distance needs; the same for the differences between neighbours; runs of equal values; 8 bytes each |
+| floats | as integers, if all have at most 6 decimal places; otherwise their bits as integers |
+| texts | lengths and the text itself, as it is or with LZ4; each different text once, and which one it is; a common beginning and a number with a fixed count of digits, as in `B0000004711` |
+| bools | one bit each, or nothing if all are the same |
+
+Behind the pieces of a column come its dictionary, if it has one, and an index: where each piece ends, and the smallest and largest number in it.
+A query on a column that stays in the file finds the zones there and reads only the pieces that it needs.
+
+- **Every piece takes the form that is smallest for it.** Differences must save an eighth over the simple distance, repeated texts
+  an eighth and LZ4 a fifth over the plain ones, because they take longer to read.
+- **LZ4 only for texts.** For numbers the forms above are smaller and faster. For free text without a dictionary it is what helps;
+  text that hardly shrinks stays as it is.
+- **In memory nothing changed.** A column has the same form there as before, so a query on loaded columns takes as long as before.
+- **Checksums** still cover each MiB of the file as it is stored, so any damage is found before something is decoded. The decoder trusts nothing
+  either: every size and code is compared with what is there, and what a few bytes can stand for is limited.
+- **Format version 2.** The manifest says 2 as soon as one table is compressed, and which columns are. Version 1 opens as before, and its files are
+  read as they are. They are compressed when a checkpoint or a replacement writes the table anew; there is no step to
+  convert a database. Programs from before refuse version 2 with `unsupported storage format version 2` and change
+  nothing. So before an update keep a [backup](running-on-a-server.md) if the old program may be needed again. The log has not changed.
+
+[Measurements](performance-results.md#compressed-table-files).
 
 ### Loading on demand
 
@@ -229,8 +258,8 @@ well, but panics if that fails.
   If a query needs more, `Database::load_within` leaves its largest columns in the file, and the vectorized backend reads those 65,536
   rows at a time, on every thread for itself, and keeps nothing but dictionaries and the zones below. Such a query always reads the
   file, so it is slower. The other backends are not used for it. Every block is checked when it is read, as usual.
-- **Zones of a column in pieces** (the smallest and largest number of every 65,536 rows) are not in the file. The first query that
-  filters, joins or groups by a number column reads it once completely to find them. They stay in memory until the file is closed.
+- **Zones of a column in pieces** (the smallest and largest number of every 65,536 rows) are in the index of a compressed column. For a file
+  of format version 1, the first query that filters, joins or groups by a number column reads it once completely to find them. They stay in memory until the file is closed.
 - **What a loader has no room for goes to a temporary file** (`Spool`). The parts of a CSV or Parquet file stay in memory up to two thirds of
   the room, a third of the memory by default, and all further ones are written as they are. If there are any, text is encoded as `encode_text` would do it, by reading
   the parts once more, and the columns of the table refer to the parts. `create_table` and `replace_table` then write the table file
@@ -295,7 +324,7 @@ its mark, acknowledged appends are lost and it looks like an interruption. `Reco
 is then false. It is also false after a real crash, so it is a hint and no proof.
 
 A damaged manifest or log makes the whole directory unopenable, also for salvaging, until it is
-[recovered](#recovering-a-database). Formats other than version 1 are refused.
+[recovered](#recovering-a-database). Formats other than versions 1 and 2 are refused.
 
 ### Damaged table files
 
@@ -342,11 +371,13 @@ without those that the log deletes, and says which rows are missing and which ro
 `--into NEW` stores the rows as another table, and `--replace` puts them in the place of the damaged one,
 which gives up the rest. Both are an ordinary create or replace, with the same guarantees after a crash.
 
-- Checksums cover 1 MiB, so one wrong byte costs all values in its block: 131,072 rows of an i64
-  column, 8 million of a bool. Files up to 1 MiB are lost completely, and only rows in the log remain.
+- Checksums cover 1 MiB, so one wrong byte costs all values in its block, and in a compressed column those of all pieces that begin or
+  end in it. So the better a column is compressed, the more rows one block costs: 2 million with 4 bits per value. In files of format version 1 it is 131,072 rows of an i64
+  column. Files up to 1 MiB are lost completely, and only rows in the log remain.
 - A row that was changed since the last checkpoint is intact, because the log has all of its columns.
 - A value is lost if any byte it needs is in a broken block or breaks a rule of the format. Text
-  needs its offsets too, encoded text its dictionary entry. A NULL needs only its validity bit.
+  needs its offsets too, encoded text its dictionary entry. A NULL needs only its validity bit. In a compressed column all
+  values of a piece are lost together, and all of an encoded text if anything of its dictionary is. Without the index, the pieces up to the first broken block are still found.
 - Lost values are never filled in, neither with NULL nor with anything else, because later nobody
   could tell them from real ones. If one column has lost much, leaving it out (`--without`) saves
   the rows.
@@ -395,7 +426,8 @@ files, the other tables had to stay readable each time. The histories with failu
 were repeated with one and two damaged tables; at the end the good files were put back and had to
 yield every row. For recovering, every block of small tables was broken, with blocks of 1 to 4096 bytes,
 and the result compared with the rows that can be intact according to the original table; files with
-wrong content but matching checksums had to yield valid tables or an error. For the copy of the
+wrong content but matching checksums had to yield valid tables or an error. A database that the last program with format version 1 wrote is
+kept with the tests and must open, change and recover. For the copy of the
 manifest, `MANIFEST` was taken away after every operation and after every simulated failure, and had to be
 replaceable without losing an acknowledged operation. Stretches of 1, 30 and 100 bytes were damaged at each
 place of a log and had to cost exactly the entries they touch. Removing and changing rows is part of all
@@ -409,5 +441,5 @@ checkpoint and open.
 ## Next
 
 1. Sorted projections, which make zone maps effective on more columns.
-2. Dictionary codes in 1 or 2 bytes, and text offsets in 4.
+2. Dictionary codes in 1 or 2 bytes, and text offsets in 4, in memory.
 3. Choosing representations from observed queries, with a budget and invalidation rule.

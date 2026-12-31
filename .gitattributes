@@ -1,1 +1,2 @@
 * text=auto eol=lf
+crates/jssdb-persist/tests/fixtures/** binary
