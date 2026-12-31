@@ -927,27 +927,30 @@ Queries of reports, forms and rules that read a table of at least 20,000 rows an
 
 ### How many people it serves
 
-Measured on 2026-12-31 with [measure_users](../crates/jssdb-platform/examples/measure_users.rs) on a shared 4-core cloud machine: 3 million rows, encrypted connections, everybody signed in with a user of their own. On average each person clicks every 8 seconds; the pauses vary. Four of five read: overviews with four tiles, and reports that they filter and drill down. One of five plans. Every page also asks for changes every 3 seconds. The program that plays the people ran on the same machine and took part of its time. Milliseconds until the answer was complete, median and 95th percentile, over 15 seconds; the time of the browser is not included.
+Measured on 2026-12-31 with [measure_users](../crates/jssdb-platform/examples/measure_users.rs) on a shared 4-core cloud machine: 3 million rows, compressed table files, a memory limit of 1 GB for the platform, encrypted connections, everybody signed in with a user of their own. On average each person clicks every 8 seconds; the pauses vary. Four of five read: overviews with four tiles, and reports that they filter and drill down. One of five plans. Every page also asks for changes every 3 seconds. The program that plays the people ran on the same machine and took part of its time. Milliseconds until the answer was complete, median and 95th percentile, over 15 seconds; the time of the browser is not included. Memory is the most that the platform has held up to then; the rows of each half were measured one after another.
 
 | | whole overview | report | entry in a planning | processor (of 400 %) | memory, at most |
 |---|---|---|---|---|---|
 | **People look at much the same** | | | | | |
-| 200 people | 5 / 8 | 3 / 5 | 7 / 41 | 39 % | 128 MB |
-| 200, while 150,000 changed rows are loaded | 5 / 19 | 3 / 8 | 8 / 47 | 43 % | 380 MB |
-| 500 | 5 / 11 | 3 / 5 | 8 / 135 | 80 % | 423 MB |
-| 500, while loading | 6 / 24 | 3 / 9 | 9 / 120 | 94 % | 622 MB |
+| 200 people | 4 / 7 | 3 / 4 | 7 / 42 | 35 % | 262 MB |
+| 200, while 150,000 changed rows are loaded | 5 / 24 | 3 / 10 | 9 / 49 | 42 % | 299 MB |
+| 500 | 5 / 11 | 3 / 5 | 5 / 97 | 74 % | 331 MB |
+| 500, while loading | 6 / 37 | 3 / 25 | 8 / 142 | 90 % | 386 MB |
 | **Nearly everybody filters differently** | | | | | |
-| 50 | 30 / 38 | 11 / 14 | 8 / 18 | 40 % | 116 MB |
-| 200 | 30 / 47 | 11 / 23 | 9 / 47 | 146 % | 398 MB |
-| 200, while loading | 33 / 75 | 11 / 36 | 11 / 60 | 79 % | 610 MB |
-| 500 | **8,405 / 12,433** | 1,155 / 6,631 | 116 / 2,554 | 308 % | 667 MB |
+| 50 | 29 / 32 | 10 / 15 | 10 / 16 | 36 % | 190 MB |
+| 200 | 31 / 55 | 11 / 27 | 7 / 54 | 134 % | 279 MB |
+| 200, while loading | 31 / 55 | 11 / 41 | 8 / 51 | 149 % | 317 MB |
+| 500 | **5,440 / 9,211** | 51 / 6,300 | 15 / 731 | 293 % | 328 MB |
+| 500, while loading | **7,025 / 10,799** | 178 / 7,739 | 63 / 1,899 | 302 % | 418 MB |
 
-The times vary with the load of the shared machine: a second run of 200 people who filter differently had 95th percentiles up to twice as long. So a machine with 4 cores serves 200 people with this much data, whatever they look at. With 500 it depends: if they all filter differently, it is too small. No request failed in these runs, and every accepted entry counted exactly once in the plan, also when several people changed the same cell: the first one wins, and the others see the new value.
+The times vary with the load of the shared machine, most of all in the last two rows. So a machine with 4 cores serves 200 people with this much data, whatever they look at. With 500 it depends: if they all filter differently, it is too small. No request failed in these runs, and every accepted entry counted exactly once in the plan, also when several people changed the same cell: the first one wins, and the others see the new value.
+
+**Over a longer time**, with 200 people who look at much the same: for 10 minutes without loading the platform held 99 MB throughout. For another 10 minutes with 150,000 changed rows every 30 seconds it held 102 to 132 MB between the 20 runs, slowly rising, and 336 MB at most. The longest answer took 0.8 seconds. This is so since the platform gives freed memory back to the system on Linux ([why](decisions.md)); before, it passed 1 GB after three minutes of this and was ended by the system.
 
 - **What decides is the computing of reports.** It grows with the rows that a report reads. As many reports are computed at once as there are cores, and the others wait. Equal ones are computed once: an answer is kept until the data, the model or the day changes, for everybody who may see the same rows and figures. All kept answers together take at most 64 MB.
 - **At most 512 connections at a time.** Further ones wait until one is free. A page needs one only while it asks for something.
 - **Signing in** takes about 22 ms of one core and 19 MB for each person, because passwords are made slow to guess. All cores but one check them at the same time, as long as that needs at most a sixteenth of the memory. When 500 people signed in at the same moment, half of them were in after 2.6 seconds and the last one after 4.7. Whoever was already in opened a planning in 13 ms meanwhile. For one name passwords are checked one after another, so many tries at once do not get around the wait after five wrong ones.
-- **Not measured:** more rows with many people, other machines, real browsers in this number, a slow network, and longer than a minute at a time.
+- **Not measured:** more rows with many people, other machines, real browsers in this number, a slow network, and longer than 10 minutes at a time.
 
 ## Users and roles
 
