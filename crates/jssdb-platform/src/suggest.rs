@@ -1373,6 +1373,10 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
         let plain = ty == Type::INTEGER;
         let known = p.traits.get(&wanted).is_some_and(|t| t.ty == ty);
         let sure = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || month || plain && (names_something(&raw) || names_year(&raw) && are_years(&values));
+        // Sales of the current year can happen to look like years.
+        if plain && !known && !names_something(&raw) && names_year(&raw) && raw.contains('_') && are_years(&values) {
+            questions.push(format!("In \"{}\" sehen alle Zahlen wie Jahre aus. Ich halte sie für Jahre, nicht für Mengen. Stimmt das?", heading.trim()));
+        }
         let is_trait = sure || plain && looks_like_numbers_of_things(&values, distinct, i == 0);
         if is_trait && !sure {
             questions.push(format!("In \"{}\" stehen lauter Zahlen mit gleich vielen Ziffern. Ich halte sie für Nummern, nicht für Mengen. Stimmt das?", heading.trim()));

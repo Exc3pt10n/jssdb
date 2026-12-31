@@ -4698,4 +4698,7 @@ fn figures_of_last_year_are_no_years() {
     f.write("Kurz.csv", "Kunde;Jahr;Menge\nK1;25;5\nK1;26;6\nK2;25;7\n");
     f.ok(&["vorschlag", "@q", "@Kurz.csv"]);
     assert!(f.read("q/tabellen/kurz.yaml").contains("[kunde, jahr]"));
+    f.write("Zufall.csv", "Kunde;Umsatz lfd. Jahr;Baujahr\nK1;1900;1998\nK2;2010;2004\nK3;1850;1998\n");
+    let said = f.ok(&["vorschlag", "@r", "@Zufall.csv"]);
+    assert!(said.contains("In \"Umsatz lfd. Jahr\" sehen alle Zahlen wie Jahre aus") && !said.contains("In \"Baujahr\""), "{said}");
 }
