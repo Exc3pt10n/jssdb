@@ -73,7 +73,8 @@ pub struct Derived {
     pub by_end: bool,
 }
 
-const DAY: i64 = 86_400_000_000;
+/// In microseconds.
+pub const DAY: i64 = 86_400_000_000;
 /// A Monday before all dates that matter, as a text and in days since 1970.
 const MONDAY: (&str, i64) = ("1600-01-03", -135_138);
 

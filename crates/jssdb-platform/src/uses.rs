@@ -4,7 +4,8 @@
 use crate::check::view_query;
 use crate::database::{Origins, origins};
 use crate::functions;
-use crate::model::{Course, Grant, Kind, Project, Selection, Source, Trait, hint};
+use crate::model::{Course, Grant, Kind, Limit, Project, Selection, Source, Trait, hint};
+use crate::period::Period;
 use crate::{formula, hierarchy};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -139,6 +140,7 @@ impl<'a> Uses<'a> {
                 let what = if p.hierarchies.contains_key(of) { What::Hierarchy } else { What::Trait };
                 u.add(Part::new(what, of), &by, &file, line);
             }
+            s.limits().for_each(|l| u.period(&l.2, &by, &file));
         }
         for (name, r) in &p.rates {
             let (by, file) = (Part::new(What::Rates, name), format!("kurse/{name}.yaml"));
@@ -256,6 +258,13 @@ impl<'a> Uses<'a> {
         }
     }
 
+    /// The `Merkmal` that says when the year of a period begins.
+    fn period(&mut self, limit: &Limit, by: &Part, file: &str) {
+        if let Limit::Period(Period { of: (of, line), .. }) = limit && self.p.traits.contains_key(of) {
+            self.add(Part::new(What::Trait, of), by, file, *line);
+        }
+    }
+
     /// A `Merkmal` or hierarchy that is shown, with the text beside its values.
     fn shown(&mut self, view: &str, (name, line): &(String, usize), by: &Part, file: &str) {
         let p = self.p;
@@ -280,7 +289,10 @@ impl<'a> Uses<'a> {
             self.add(Part::new(What::View, view), &by, &file, r.view.1);
             let across = r.column.iter().filter(|c| c.0 != Course::DAY);
             r.rows.iter().chain(across).chain(&r.more).for_each(|t| self.shown(view, t, &by, &file));
-            r.filters.iter().for_each(|(t, line, _)| self.shown(view, &(t.clone(), *line), &by, &file));
+            for (t, line, limit) in &r.filters {
+                self.shown(view, &(t.clone(), *line), &by, &file);
+                self.period(limit, &by, &file);
+            }
             r.measures.iter().for_each(|(m, line)| self.add(Part::column(What::View, view, m), &by, &file, *line));
             for c in &r.computed {
                 for n in formula::names(c).into_iter().filter(|n| !n.contains('.') && !r.computed.iter().any(|c| c.name == *n)) {

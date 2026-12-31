@@ -28,6 +28,7 @@ mod meaning;
 mod model;
 mod need;
 mod odbc;
+mod period;
 mod planning;
 mod postgres;
 mod protocol;

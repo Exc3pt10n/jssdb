@@ -355,13 +355,14 @@ In a report its name stands in `zeilen` in place of a `merkmal`: `zeilen: [guv]`
 - Lines without data stay in the report, unless other `Merkmale` stand behind the structure in the rows. There is no sum over all lines, so such a report cannot be a tile with `als: zahl`.
 - Only one hierarchy or structure in the rows, at most 60 lines, and with their own order they cannot be sorted.
 
-**In the columns** a structure compares what no single `merkmal` can, with `spalten: vergleich`:
+**In the columns** a structure compares what no single `merkmal` can, with `spalten: vergleich`. The [periods](#periods-that-move-with-the-key-date) here follow the key date:
 
 ```yaml
 struktur: vergleich
 zeilen:
-  vorjahr: {auswahl: {monat: {von: 202501, bis: 202512}}}
-  jahr: {auswahl: {monat: {von: 202601, bis: 202612}}}
+  monat: {auswahl: {monat: {zeitraum: monat}}}
+  jahr: {bezeichnung: Seit Jahresbeginn, auswahl: {monat: {zeitraum: jahr, bis: stichtag}}}
+  vorjahr: {bezeichnung: Vorjahr bis dahin, auswahl: {monat: {zeitraum: jahr, bis: stichtag, vor: 1}}}
   mehr: {formel: 100 * (jahr - vorjahr) / vorjahr, nachkommastellen: 1, einheit: "%"}
 ```
 
@@ -390,6 +391,26 @@ versionen: [plan]
 - `umfang` limits the planning, as `filter` does. What no line selects stands under `(nicht zugeordnet)` and can be planned there.
 - **People see and enter the signs of the lines,** also in the Excel file. A value has the sign of the first line that selects it. The journal and the queries of functions keep the signs of the bookings.
 - The structure stands below each value of the `merkmale` before `einzeln`. For one statement over all companies put `konto` first. There is no sum over all lines.
+
+### Periods that move with the key date
+
+A `filter` of a report and an `auswahl` or `umfang` in a structure can name a period instead of fixed values. It follows the `stichtag` of the report, or today (UTC), so nobody has to change the model each month:
+
+```yaml
+filter:
+  monat: {zeitraum: monat}                          # this month
+  # {zeitraum: jahr, bis: stichtag}                 this year so far
+  # {zeitraum: jahr, bis: stichtag, vor: 1}         last year up to the same day
+  # {zeitraum: jahr, vor: 1}                        all of last year
+  # {zeitraum: monat, letzte: 12}                   twelve months, the last one being this month
+  # {zeitraum: monat, letzte: 12, vor: 1}           the twelve months before this one
+```
+
+- `zeitraum` is `tag`, `woche` (from Monday), `monat`, `quartal` or `jahr`. It can also be a `Merkmal` with `zeit`, and then its year begins where that one says: with `gj: {aus: monat, teil: jahr, beginnt: 4}`, `{zeitraum: gj, bis: stichtag}` counts from April. If the model has a `Merkmal` called `jahr`, `zeitraum: jahr` means that one. `pruefen` gives a hint if a year begins in January although the model only knows a financial year.
+- `vor` goes back that many periods from the key date. The 31st becomes the last day of a shorter month.
+- The filtered `Merkmal` is a day, a time, a month, a quarter or a year. A whole number such as 202701 counts as a month if `erlaubt: monate` says so or if another `Merkmal` follows from it with `zeit`. A month counts as a whole: up to 10 March, `{zeitraum: jahr, bis: stichtag}` takes all of March if the filter is on the month, and ten days of it if it is on the day. A `Merkmal` that is too coarse for the period is refused.
+- With `stichtag: waehlbar` readers move all periods at once, and in a `verlauf` each day has its own. The page and the files say from when to when a filter goes.
+- Plannings, rates and roles have no periods.
 
 ### Laying out, filtering and sorting a report
 

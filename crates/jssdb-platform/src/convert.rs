@@ -45,7 +45,7 @@ impl Convert {
             let at = self.at.as_ref().map_or_else(|| literal(&Value::Int64(day), Type::DATE), |(at, _)| format!("basis.{}", ident(at)));
             on.push(format!("kurse.jssdb_ab <= {at} AND (kurse.jssdb_bis IS NULL OR {at} < kurse.jssdb_bis)"));
         }
-        let only: String = conditions(p, &rates.only)?.iter().map(|c| format!(" AND {c}")).collect();
+        let only: String = conditions(p, &rates.only, day)?.iter().map(|c| format!(" AND {c}")).collect();
         let table = format!("(SELECT {} FROM {} WHERE {} = {to} AND {factor} IS NOT NULL{only})", read.join(", "), ident(&rates.table.0), ident(&rates.to.0));
         let mut out: Vec<String> = Vec::new();
         for c in columns {

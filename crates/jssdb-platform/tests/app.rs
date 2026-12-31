@@ -4332,3 +4332,89 @@ D          0,00          0          0,0          0,00
     let e = f.app(&["pruefen", "@p"]).unwrap_err();
     assert!(e.contains("m.yaml:6: 'nachkommastellen' ist eine Zahl von 0 bis 6"), "{e}");
 }
+
+/// One row for each day of three years, so a sum is the number of days in a period.
+#[test]
+fn filters_and_columns_follow_the_key_date() {
+    use jssdb_types::time::{format_date, parse_date};
+    let f = Folder::new("periods");
+    let days = parse_date("2025-01-01").unwrap()..=parse_date("2027-12-31").unwrap();
+    f.write("p/daten/t.csv", format!("zeit,tage\n{}", days.map(|d| format!("{} 23:59:59.5,1\n", format_date(d))).collect::<String>()));
+    f.write("p/tabellen/t_roh.yaml", "tabelle: t_roh\nart: rohdaten\ndatei: daten/t.csv\nfelder: {zeit: zeitpunkt, tage: ganzzahl}\n");
+    f.write("p/tabellen/t.yaml", "tabelle: t\nart: bewegungen\nmerkmale: [zeit, periode, ort]\nkennzahlen: {tage: ganzzahl}\naus: umrechnungen/t.sql\n");
+    f.write("p/umrechnungen/t.sql", "SELECT zeit, EXTRACT(YEAR FROM zeit) * 100 + EXTRACT(MONTH FROM zeit) AS periode, 'A' AS ort, tage FROM t_roh");
+    f.write("p/merkmale/zeit.yaml", "merkmal: zeit\ntyp: zeitpunkt\n");
+    f.write("p/merkmale/periode.yaml", "merkmal: periode\ntyp: ganzzahl\nerlaubt: monate\n");
+    f.write("p/merkmale/ort.yaml", "merkmal: ort\ntyp: text\n");
+    for (name, rest) in [("tag", "teil: tag"), ("monat", "teil: monat"), ("gj", "teil: jahr, beginnt: 4"), ("gq", "teil: quartal, beginnt: 4"), ("wochentag", "teil: wochentag")] {
+        f.write(&format!("p/merkmale/{name}.yaml"), format!("merkmal: {name}\nzeit: {{aus: {}, {rest}}}\n", if name == "tag" { "zeit" } else { "tag" }));
+    }
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [t]\n");
+    let write = |more: &str| f.write("p/berichte/b.yaml", format!("bericht: b\nsicht: s\nkennzahlen: [tage]\nstichtag: 2027-05-10\n{more}\n"));
+    write("zeilen: [ort]");
+    f.ok(&["ausfuehren", "@p"]);
+    let sum = |filter: &str| {
+        write(&format!("zeilen: [ort]\nfilter: {{{filter}}}"));
+        f.grid("b").split_whitespace().last().unwrap().to_string()
+    };
+    for (filter, days) in [
+        ("zeit: {zeitraum: monat}", "31"),
+        ("zeit: {zeitraum: tag}", "1"),
+        ("tag: {zeitraum: woche, letzte: 2}", "14"),
+        ("zeit: {zeitraum: jahr, bis: stichtag}", "130"),
+        ("monat: {zeitraum: jahr, bis: stichtag}", "151"),
+        ("periode: {zeitraum: jahr, bis: stichtag, vor: 1}", "151"),
+        ("tag: {zeitraum: jahr, bis: stichtag, vor: 1}", "130"),
+        ("periode: {zeitraum: quartal, vor: 1}", "90"),
+        ("periode: {zeitraum: monat, letzte: 12}", "365"),
+        // From April.
+        ("tag: {zeitraum: gj, bis: stichtag}", "40"),
+        ("periode: {zeitraum: gj, vor: 1}", "365"),
+        ("gj: {zeitraum: gj, vor: 1}", "365"),
+        ("gq: {zeitraum: gj}", "275"),
+        ("gq: {zeitraum: gq}", "91"),
+        // Quarters are the same whether the year begins in January or April.
+        ("gq: {zeitraum: jahr, vor: 1}", "365"),
+    ] {
+        assert_eq!(sum(filter), days, "{filter}");
+    }
+    for (filter, message) in [
+        ("ort: {zeitraum: monat}", "passt nur zu Tagen"),
+        ("wochentag: {zeitraum: monat}", "passt nur zu Tagen"),
+        ("gj: {zeitraum: jahr}", "zu grob"),
+        ("gj: {zeitraum: monat}", "zu grob"),
+        ("gj: {zeitraum: gj, bis: stichtag}", "zu grob"),
+        ("monat: {zeitraum: woche}", "zu grob"),
+        ("monat: {zeitraum: jahrzehnt}", "tag, woche, monat"),
+        ("monat: {zeitraum: jahr, bis: 202701}", "Erlaubt sind: stichtag"),
+        ("monat: {zeitraum: jahr, von: 202701}", "gehen nicht zusammen"),
+        ("monat: {zeitraum: jahr, vor: 2000}", "von 0 bis 1000"),
+        ("monat: {letzte: 3}", "braucht 'zeitraum'"),
+    ] {
+        write(&format!("zeilen: [ort]\nfilter: {{{filter}}}"));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message) && e.contains("b.yaml:6"), "{filter}: {e}");
+    }
+    write("zeilen: [ort]\nfilter: {monat: {zeitraum: jahr}}");
+    assert!(f.ok(&["pruefen", "@p"]).contains("Hinweis: In berichte/b.yaml, Zeile 6: 'zeitraum: jahr' beginnt hier im Januar"));
+
+    // Side by side, and each day of a course has its own.
+    f.write("p/strukturen/v.yaml", "struktur: v\nzeilen:
+  monat_jetzt: {bezeichnung: Monat, auswahl: {tag: {zeitraum: monat, bis: stichtag}}}
+  jahr_jetzt: {bezeichnung: Jahr, auswahl: {tag: {zeitraum: gj, bis: stichtag}}}
+  vorjahr: {bezeichnung: Vorjahr, auswahl: {tag: {zeitraum: gj, bis: stichtag, vor: 1}}}
+  mehr: {bezeichnung: Mehr, formel: jahr_jetzt - vorjahr}\n");
+    write("zeilen: [ort]\nspalten: v");
+    assert_eq!(f.grid("b"), "ort  Monat  Jahr  Vorjahr  Mehr\nA       10    40       40     0\n");
+    f.change("p/berichte/b.yaml", "2027-05-10", "waehlbar");
+    assert!(f.ok(&["bericht", "@p", "b", "--stichtag", "2027-04-01"]).contains("A        1     1        1     0\n"));
+    write("zeilen: [ort]\nverlauf: {schritt: monat, anzahl: 3}\nfilter: {tag: {zeitraum: jahr, bis: stichtag}}");
+    let shown = f.grid("b");
+    assert_eq!(shown.lines().nth(1).unwrap().split_whitespace().collect::<Vec<_>>(), ["A", "90", "120", "130"], "{shown}");
+
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [ort, periode]\nkennzahl: tage\nversionen: [plan]\nfilter: {ort: {zeitraum: monat}}\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("'zeitraum' gibt es nur in Berichten"));
+    f.write("p/strukturen/v.yaml", "struktur: v\neinzeln: ort\nzeilen: {jetzt: {auswahl: {periode: {zeitraum: monat}}}}\n");
+    f.change("p/planungen/plan.yaml", "filter: {ort: {zeitraum: monat}}", "struktur: v");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("Das geht nur in Berichten"));
+}

@@ -1,0 +1,168 @@
+//! Parts of time that move with the key date: this month, the year so far, the year before.
+
+use crate::allowed::Domain;
+use crate::calendar::{Derived, Part};
+use crate::model::{Limit, Project};
+use jssdb_types::time::{add_months, format_date, format_timestamp, start_of_months, start_of_week};
+use jssdb_types::{Meaning, Value};
+
+/// `{zeitraum: jahr, bis: stichtag, vor: 1}` or `{zeitraum: monat, letzte: 12}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Period {
+    /// One of `Unit::NAMES`, or a `Merkmal` that says when its year begins.
+    pub of: (String, usize),
+    /// Whether it ends with the key date.
+    pub so_far: bool,
+    /// How many periods ago.
+    pub back: i64,
+    /// How many of them, the last one being that of the key date.
+    pub count: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Unit {
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
+}
+
+impl Unit {
+    const NAMES: [(&str, Unit); 5] = [("tag", Unit::Day), ("woche", Unit::Week), ("monat", Unit::Month), ("quartal", Unit::Quarter), ("jahr", Unit::Year)];
+
+    fn months(self) -> i64 {
+        match self { Unit::Year => 12, Unit::Quarter => 3, _ => 1 }
+    }
+
+    /// The same day some periods later. `None` outside of all years that have four digits.
+    fn later(self, day: i64, count: i64) -> Option<i64> {
+        match self {
+            Unit::Day => day.checked_add(count),
+            Unit::Week => day.checked_add(count.checked_mul(7)?),
+            _ => add_months(day, count.checked_mul(self.months())?),
+        }
+    }
+
+    /// The first day of the period of `day`, if a year begins with the month `begins`.
+    fn start(self, day: i64, begins: i64) -> Option<i64> {
+        match self {
+            Unit::Day => Some(day),
+            Unit::Week => Some(start_of_week(day)),
+            _ => add_months(start_of_months(add_months(day, 1 - begins)?, self.months()), begins - 1),
+        }
+    }
+}
+
+/// How finely a `Merkmal` tells times apart, the month in which its year begins, and how to compute it.
+fn grain<'a>(p: &'a Project, name: &str) -> Option<(Unit, i64, Option<&'a Derived>)> {
+    let t = p.traits.get(name)?;
+    if let Some(d) = &t.derived {
+        let unit = match d.part {
+            Part::Year => Unit::Year,
+            Part::Quarter => Unit::Quarter,
+            Part::Month => Unit::Month,
+            Part::Day => Unit::Day,
+            _ => return None,
+        };
+        return Some((unit, d.begins, Some(d)));
+    }
+    // Whatever other parts of a time follow from is one.
+    let source = || p.traits.values().any(|o| o.derived.as_ref().is_some_and(|d| d.of.0 == name));
+    match (t.ty.meaning, &t.allowed) {
+        (Meaning::Date | Meaning::Timestamp, _) => Some((Unit::Day, 1, None)),
+        (_, Some(Domain::Months)) => Some((Unit::Month, 1, None)),
+        (_, Some(Domain::Quarters)) => Some((Unit::Quarter, 1, None)),
+        _ if t.ty == crate::model::Type::INTEGER && source() => Some((Unit::Month, 1, None)),
+        _ => None,
+    }
+}
+
+impl Period {
+    /// The word for the key date behind `bis`.
+    pub const DAY: &str = "stichtag";
+
+    fn unit(&self, p: &Project) -> Result<(Unit, i64), String> {
+        if let Some((unit, begins, _)) = grain(p, &self.of.0) {
+            return Ok((unit, begins));
+        }
+        Unit::NAMES.iter().find(|(n, _)| *n == self.of.0).map(|(_, u)| (*u, 1)).ok_or_else(|| {
+            format!("'zeitraum' ist tag, woche, monat, quartal oder jahr, oder ein Merkmal mit 'zeit' wie ein Geschäftsjahr, nicht '{}'", self.of.0)
+        })
+    }
+
+    /// The first and the last day of it.
+    fn days(&self, (unit, begins): (Unit, i64), day: i64) -> Option<(i64, i64)> {
+        let day = unit.later(day, -self.back)?;
+        let start = unit.start(day, begins)?;
+        let last = if self.so_far { day } else { unit.later(start, 1)? - 1 };
+        Some((unit.later(start, 1 - self.count)?, last))
+    }
+
+    /// From which value to which a `Merkmal` goes in it, or the line of what is wrong.
+    pub fn limit(&self, p: &Project, name: &str, day: i64) -> Result<Limit, (usize, String)> {
+        let wrong = |m: String| (self.of.1, m);
+        let (unit, begins) = self.unit(p).map_err(wrong)?;
+        let Some((own, own_begins, derived)) = grain(p, name) else {
+            return Err(wrong(format!("'zeitraum' passt nur zu Tagen, Monaten, Quartalen und Jahren. Ist '{name}' ein Monat wie 202701, dann schreib in sein Merkmal: erlaubt: monate")));
+        };
+        // Whole values that reach beyond the period would bring in more than it says.
+        let apart = |months: i64| own >= Unit::Quarter && (own_begins - begins) % months != 0;
+        if own > unit || (self.so_far && own == unit && unit != Unit::Day) || (unit == Unit::Week && own != Unit::Day) || apart(own.months()) {
+            let what = if self.so_far { format!("{} bis zum Stichtag", self.of.0) } else { self.of.0.clone() };
+            return Err(wrong(format!("'{name}' ist zu grob für den Zeitraum '{what}'. Nimm ein Merkmal mit kürzeren Abschnitten, etwa den Monat oder den Tag")));
+        }
+        let (from, to) = self.days((unit, begins), day).ok_or_else(|| wrong("dieser Zeitraum liegt außerhalb der Jahre 1 bis 9999".into()))?;
+        let timestamp = derived.is_none() && p.traits[name].ty.meaning == Meaning::Timestamp;
+        let shown = |day: i64, last: bool| {
+            let number = |v: Option<Value>| if let Some(Value::Int64(v)) = v { v } else { 0 };
+            let of = |part| Derived { of: (String::new(), 0), part, begins: 1, by_end: false }.value(&Value::Int64(day), Meaning::Date);
+            match (derived, own) {
+                _ if timestamp => format_timestamp((day + i64::from(last)) * crate::calendar::DAY - i64::from(last)),
+                (_, Unit::Day) => format_date(day),
+                (Some(d), _) => number(d.value(&Value::Int64(day), Meaning::Date)).to_string(),
+                (None, Unit::Quarter) => number(of(Part::Quarter)).to_string(),
+                (None, _) => number(of(Part::Month)).to_string(),
+            }
+        };
+        let end = |day, last| Some((shown(day, last), self.of.1));
+        Ok(Limit::Range(end(from, false), end(to, true)))
+    }
+
+    /// A financial year of the model that somebody may have meant by `jahr` or `quartal`.
+    pub fn financial<'a>(&self, p: &'a Project) -> Option<&'a str> {
+        let (unit, begins) = self.unit(p).ok()?;
+        let years: Vec<_> = p.traits.keys().filter_map(|n| Some((n.as_str(), grain(p, n)?))).filter(|(_, g)| g.2.is_some() && g.0 == unit).collect();
+        let other = unit >= Unit::Quarter && begins == 1 && years.iter().all(|(_, g)| g.1 != 1);
+        years.first().filter(|_| other).map(|(n, _)| *n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jssdb_types::time::parse_date;
+
+    fn days(unit: Unit, begins: i64, (so_far, back, count): (bool, i64, i64), day: &str) -> String {
+        let period = Period { of: (String::new(), 0), so_far, back, count };
+        let (from, to) = period.days((unit, begins), parse_date(day).unwrap()).unwrap();
+        format!("{} {}", format_date(from), format_date(to))
+    }
+
+    #[test]
+    fn periods_follow_the_key_date() {
+        let (whole, so_far) = ((false, 0, 1), (true, 0, 1));
+        assert_eq!(days(Unit::Month, 1, whole, "2028-02-10"), "2028-02-01 2028-02-29");
+        assert_eq!(days(Unit::Year, 1, so_far, "2027-05-31"), "2027-01-01 2027-05-31");
+        assert_eq!(days(Unit::Year, 1, (true, 1, 1), "2028-02-29"), "2027-01-01 2027-02-28");
+        assert_eq!(days(Unit::Month, 1, (false, 0, 12), "2027-03-31"), "2026-04-01 2027-03-31");
+        assert_eq!(days(Unit::Month, 1, (false, 1, 12), "2027-03-31"), "2026-03-01 2027-02-28");
+        assert_eq!(days(Unit::Week, 1, whole, "2027-01-01"), "2026-12-28 2027-01-03");
+        assert_eq!(days(Unit::Day, 1, (false, 0, 7), "2027-01-01"), "2026-12-26 2027-01-01");
+        // A year from April.
+        assert_eq!(days(Unit::Year, 4, whole, "2027-03-31"), "2026-04-01 2027-03-31");
+        assert_eq!(days(Unit::Year, 4, so_far, "2027-04-01"), "2027-04-01 2027-04-01");
+        assert_eq!(days(Unit::Year, 4, (false, 1, 1), "2027-04-01"), "2026-04-01 2027-03-31");
+        assert_eq!(days(Unit::Quarter, 2, whole, "2027-01-31"), "2026-11-01 2027-01-31");
+    }
+}

@@ -1,5 +1,6 @@
 //! What a project contains, and reading it from its files.
 
+use crate::period::Period;
 use crate::allowed::{Domain, Span};
 use crate::calendar::{Derived, Part};
 use crate::yaml::{self, Node, Value};
@@ -564,6 +565,8 @@ pub enum Limit {
     Values(Vec<(String, usize)>),
     /// From one to another, both included.
     Range(Option<(String, usize)>, Option<(String, usize)>),
+    /// `zeitraum`: a range that moves with the key date.
+    Period(Period),
 }
 
 impl Limit {
@@ -580,6 +583,8 @@ impl Limit {
                 let meets = |end: &Option<(String, usize)>, not| end.as_ref().is_none_or(|e| meant(e).is_some_and(|e| crate::report::compare(v, &e) != not));
                 meets(from, std::cmp::Ordering::Less) && meets(to, std::cmp::Ordering::Greater)
             }
+            // `check` allows it in reports only, which leave this to SQL.
+            Limit::Period(_) => false,
         }
     }
 }
@@ -915,8 +920,8 @@ impl Reader<'_> {
             let line = node.line;
             let limit = if let Value::Map(entries) = node.value {
                 let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-                inner.only(&["von", "bis"]);
-                Limit::Range(inner.text("von"), inner.text("bis"))
+                inner.only(&["von", "bis", "zeitraum", "vor", "letzte"]);
+                inner.period().map_or_else(|| Limit::Range(inner.text("von"), inner.text("bis")), Limit::Period)
             } else {
                 let entries = vec![(name.clone(), node)];
                 let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
@@ -927,7 +932,30 @@ impl Reader<'_> {
         out
     }
 
-    /// `berechnet: {marge: umsatz - kosten, menge_kumuliert: {kumuliert: menge}}`.
+    /// `{zeitraum: jahr, bis: stichtag, vor: 1}`.
+    fn period(&mut self) -> Option<Period> {
+        let of = self.text("zeitraum");
+        for key in ["vor", "letzte"] {
+            if let Some(n) = self.get(key).filter(|_| of.is_none()) {
+                self.problem(n.line, format!("'{key}' braucht 'zeitraum', etwa {{zeitraum: monat, {key}: 12}}"));
+            }
+        }
+        let of = of?;
+        let mut number = |key: &str, least: i64| {
+            let Some((text, line)) = self.text(key) else { return least };
+            text.parse().ok().filter(|n| (least..=1000).contains(n)).unwrap_or_else(|| {
+                self.problem(line, format!("'{key}' ist eine Zahl von {least} bis 1000"));
+                least
+            })
+        };
+        let (back, count) = (number("vor", 0), number("letzte", 1));
+        if let Some(n) = self.get("von") {
+            self.problem(n.line, "'von' und 'zeitraum' gehen nicht zusammen. Der Zeitraum sagt selbst, wo er anfängt");
+        }
+        let so_far = self.one_of("bis", &[(Period::DAY, true)]).unwrap_or(false);
+        Some(Period { of, so_far, back, count })
+    }
+
     /// The lines of a structure.
     fn structure_lines(&mut self) -> Vec<Line> {
         let Some(node) = self.get("zeilen") else { return Vec::new() };
