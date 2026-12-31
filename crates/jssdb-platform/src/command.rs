@@ -16,7 +16,7 @@ use crate::source::fits;
 use crate::protocol::{self, model_files};
 use crate::odbc::{advice, parts};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
-use crate::suggest::{Sample, Suggestion, name_of, series, suggest, suggest_table};
+use crate::suggest::{sap_part, Sample, Suggestion, name_of, series, suggest, suggest_table};
 use crate::web::{Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -495,13 +495,58 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
     link.read(&described.sql, &columns, None, Some(SAMPLE), &mut |r| rows.push(r))?;
     let complete = rows.len() < SAMPLE as usize;
     let s = suggest_table(&p, &name, Sample { source, table: described, rows, complete }).map_err(|e| format!("{table}: {e}"))?;
-    write_suggestion(project, &s, Vec::new(), out)
+    write_suggestion(project, &s, Vec::new())?;
+    tell(project, &s, out)
 }
 
+/// A file, and those beside it that only say something together with it, such as the names of what it connects.
 fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>, out: &mut dyn Write) -> Done {
+    let part = |f: &Path| sap_part(&f.to_string_lossy(), &fs::read(f).ok()?);
+    let mut files = vec![(part(csv), csv.to_path_buf())];
+    if files[0].0.is_some() {
+        if name.is_none() && is_known(project, &project_read(project)?, csv) {
+            return say(out, &format!("{} gehört schon zum Modell. Es ist nichts zu tun", csv.display()));
+        }
+        for f in unknown_beside(project, csv)? {
+            if let Some(p) = part(&f).filter(|p| files.iter().all(|(o, _)| *o != Some(*p))) {
+                files.push((Some(p), f));
+            }
+        }
+        files.sort();
+    }
+    if files.len() > 1 {
+        let names: Vec<_> = files.iter().map(|(_, f)| f.file_name().unwrap_or_default().to_string_lossy()).collect();
+        say(out, &format!("Diese Dateien gehören zusammen und bekommen gemeinsam ein Modell: {}\n", names.join(", ")))?;
+    }
+    let mut all = Suggestion::default();
+    for (_, f) in &files {
+        let (name, sheet) = if f == csv { (name.clone(), sheet.clone()) } else { (None, None) };
+        let s = propose_file(project, f, name, sheet)?;
+        all.files.extend(s.files);
+        for q in s.questions {
+            if !all.questions.contains(&q) {
+                all.questions.push(q);
+            }
+        }
+    }
+    tell(project, &all, out)?;
+    let left = unknown_beside(project, csv)?;
+    // More of them are rather a folder for everything.
+    if (1..=10).contains(&left.len()) {
+        let names: Vec<_> = left.iter().filter_map(|f| Some(f.file_name()?.to_string_lossy())).collect();
+        say(out, &format!("Im selben Ordner liegen noch ohne Modell: {}", names.join(", ")))?;
+    }
+    Ok(())
+}
+
+fn project_read(project: &Path) -> Result<Project, String> {
+    if project.exists() { read(project) } else { Ok(Project { root: project.into(), ..Project::default() }) }
+}
+
+fn propose_file(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>) -> Result<Suggestion, String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     let bytes = fs::read(csv).map_err(|e| failed(csv, e))?;
-    let p = if project.exists() { read(project)? } else { Project { root: project.into(), ..Project::default() } };
+    let p = project_read(project)?;
     let stem = name_of(&csv.file_stem().unwrap_or_default().to_string_lossy());
     // The file keeps its year, and the table gets those of other years as well.
     let (file_name, name) = match name {
@@ -519,35 +564,35 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
     let s = suggest(&p, &name, &file, sheet, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
 
     let copy = if within.is_none() { vec![(project.join(&file), &bytes[..])] } else { Vec::new() };
-    write_suggestion(project, &s, copy, out)?;
+    write_suggestion(project, &s, copy)?;
+    Ok(s)
+}
 
-    // Assistants do not always see files that are no text, such as those of Excel.
-    let p = read(project)?;
-    let root = project.canonicalize().ok();
-    let known = |f: &Path| {
-        let end = f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        let here = root.as_ref().and_then(|r| Some(f.canonicalize().ok()?.strip_prefix(r).ok()?.to_string_lossy().replace('\\', "/")));
-        let here = here.unwrap_or_else(|| format!("daten/{}.{end}", name_of(&f.file_stem().unwrap_or_default().to_string_lossy())));
-        p.tables.values().any(|t| t.kind == Kind::Raw && (t.file.eq_ignore_ascii_case(&here) || fits(&t.file, &here).is_some()))
-    };
+/// Whether a table of the project reads this file.
+fn is_known(project: &Path, p: &Project, f: &Path) -> bool {
+    let end = f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    let inside = |root: PathBuf| Some(f.canonicalize().ok()?.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/"));
+    let here = project.canonicalize().ok().and_then(inside);
+    let here = here.unwrap_or_else(|| format!("daten/{}.{end}", name_of(&f.file_stem().unwrap_or_default().to_string_lossy())));
+    p.tables.values().any(|t| t.kind == Kind::Raw && (t.file.eq_ignore_ascii_case(&here) || fits(&t.file, &here).is_some()))
+}
+
+/// Files with data in the folder of `csv` that no table of the project reads.
+fn unknown_beside(project: &Path, csv: &Path) -> Result<Vec<PathBuf>, String> {
+    let p = project_read(project)?;
     let folder = csv.parent().filter(|f| !f.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut left: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|f| {
+    let mut left: Vec<PathBuf> = fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|f| {
         let end = f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
         // Excel puts a file with ~$ beside one that is open.
         let open = f.file_name().unwrap_or_default().to_string_lossy().starts_with("~$");
-        ["csv", "xlsx", "xls", "ods", "parquet"].contains(&end.as_str()) && !open && f.is_file() && f.file_name() != csv.file_name() && !known(f)
+        ["csv", "xlsx", "xls", "ods", "parquet"].contains(&end.as_str()) && !open && f.is_file() && f.file_name() != csv.file_name() && !is_known(project, &p, f)
     }).collect();
     left.sort();
-    // More of them are rather a folder for everything.
-    if (1..=10).contains(&left.len()) {
-        let names: Vec<_> = left.iter().filter_map(|f| Some(f.file_name()?.to_string_lossy())).collect();
-        say(out, &format!("Im selben Ordner liegen noch ohne Modell: {}", names.join(", ")))?;
-    }
-    Ok(())
+    Ok(left)
 }
 
 /// Write the files of a proposal and `more`, unless one of them exists.
-fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>, out: &mut dyn Write) -> Done {
+fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>) -> Done {
     let mut files: Vec<(PathBuf, &[u8])> = s.files.iter().map(|(f, text)| (project.join(f), text.as_bytes())).chain(more).collect();
     if let Some((path, _)) = files.iter().find(|(f, _)| f.exists()) {
         return Err(format!("{} gibt es schon, deshalb wurde nichts angelegt. Gib mit --name einen anderen Namen an", path.display()));
@@ -564,6 +609,10 @@ fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>,
     }
     write_all(&files)?;
     read(project)?;
+    Ok(())
+}
+
+fn tell(project: &Path, s: &Suggestion, out: &mut dyn Write) -> Done {
     say(out, "Angelegt:")?;
     for (f, _) in &s.files {
         say(out, &format!("  {f}"))?;
