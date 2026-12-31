@@ -122,9 +122,12 @@ begin
   begin
     if CompareText(Pfad, Alt) <> 0 then
       Exit;                               { steht schon darin }
-    if (Pfad <> '') and (Pfad[Length(Pfad)] <> ';') then
-      Pfad := Pfad + ';';
-    Pfad := Pfad + Ordner;
+    if Pfad = '' then
+      Pfad := Ordner
+    else if Pfad[Length(Pfad)] = ';' then
+      Pfad := Pfad + Ordner + ';'         { damit beim Deinstallieren das alte Semikolon am Ende bleibt }
+    else
+      Pfad := Pfad + ';' + Ordner;
   end;
   if Pfad = Alt then
     Exit;

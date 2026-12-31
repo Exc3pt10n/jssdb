@@ -103,6 +103,7 @@ Check ((Run $uninstall[0].FullName '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTA
 # The last files go a moment later.
 foreach ($wait in 1..30) { if (Test-Path $app) { Start-Sleep 1 } }
 Check (-not (Test-Path $app)) 'the program is gone'
+Write-Host "Path before: $before`nPath now:    $(UserPath)"
 Check ((UserPath) -eq $before) 'Path is as before'
 Check ((Files) -eq $mine) 'the example project is still untouched'
 Check (Test-Path "$example\datenbank\*") 'its database is still there'
