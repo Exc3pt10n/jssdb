@@ -1581,7 +1581,7 @@ fn reports_use_master_data() {
     let f = sales();
     f.write("produkte.csv", "Produkt-Nr;Name;Gruppe\n0010;Schraube M4;Verbinder\n0020;Mutter M4;Verbinder\n0030;Hammer;Werkzeug\n");
     let out = f.ok(&["vorschlag", "@p", "@produkte.csv"]);
-    assert!(f.read("p/merkmale/produkt_nr.yaml").contains("\nstammdaten: produkte\ntext: name\n") && out.contains("steht in Berichten jetzt 'name'"), "{out}");
+    assert!(f.read("p/merkmale/produkt_nr.yaml").contains("\nstammdaten: produkte\ntext: produkte_name\n") && out.contains("steht in Berichten jetzt 'produkte_name'"), "{out}");
     // The group has master data of its own.
     f.write("gruppen.csv", "Gruppe;Bereich\nVerbinder;Metall\nWerkzeug;Handel\n");
     f.ok(&["vorschlag", "@p", "@gruppen.csv"]);
@@ -1613,10 +1613,10 @@ Gesamt: menge 359
     assert_eq!(m.lines.iter().map(|l| l.2.actual).collect::<Vec<_>>(), [Some(356), Some(3)]);
     drop(store);
 
-    f.change("p/merkmale/produkt_nr.yaml", "text: name", "text: nam");
+    f.change("p/merkmale/produkt_nr.yaml", "text: produkte_name", "text: produkte_nam");
     f.change("p/merkmale/gruppe.yaml", "stammdaten: gruppen", "stammdaten: absatz");
     let e = f.app(&["pruefen", "@p"]).unwrap_err();
-    assert!(e.contains("'nam' steht nicht in 'felder' der Tabelle 'produkte', meinst du 'name'?"), "{e}");
+    assert!(e.contains("'produkte_nam' steht nicht in 'felder' der Tabelle 'produkte', meinst du 'produkte_name'?"), "{e}");
     assert!(e.contains("merkmale/gruppe.yaml:4: Stammdaten müssen ein Bestand mit dem Schlüssel [gruppe] sein"), "{e}");
 }
 
@@ -3047,7 +3047,7 @@ fn numbers_of_materials_are_no_amounts() {
     let out = f.ok(&["vorschlag", "@p", "@material.csv"]);
     assert!(out.contains("Ich halte sie für Nummern"), "{out}");
     assert!(f.read("p/tabellen/material.yaml").contains("schluessel: [material]"));
-    assert!(f.read("p/merkmale/material.yaml").contains("text: bezeichnung"));
+    assert!(f.read("p/merkmale/material.yaml").contains("text: material_bezeichnung"));
     f.write("zaehler.csv", "Zähler;Anlage\nA1;Presse\nA2;Presse\nB1;Ofen\nB2;Ofen\n");
     f.ok(&["vorschlag", "@p", "@zaehler.csv"]);
     assert!(!f.read("p/merkmale/zaehler.yaml").contains("text:"), "a machine is no name of a meter");

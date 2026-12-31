@@ -81,6 +81,10 @@ Queries are followed column by column. A column in a condition or in a join deci
 
 It only adds lines to files and prints each of them under `Ergänzt:`. If the model would have mistakes afterwards, everything stays as it was, and a question says what to add by hand. That is also so for queries that sum up, because only a person knows how the new column goes along. A delivery in `daten/` is never replaced. `--name` with another name leads to a model of its own.
 
+Numbers of things can look different in each file. If a column is called like a known `Merkmal` of the type `text` and holds its values, it is read as text too, even if they all look like numbers. If the zeros in front are missing, `1101` for `00001101`, the question names the `LPAD` that puts them there. Among several `Merkmale` with the same values, the one with `stammdaten` is meant.
+
+Headings such as `Bezeichnung`, `Name` or `Kommentar` do not say what they belong to. They become `artikel_bezeichnung` in a table `artikel`, so nobody takes the names of two different things for the same. Such a column also tells that a table with one row per thing describes it: it becomes the `stammdaten` of its key, even if it has figures such as a weight.
+
 ### Areas
 
 One project can hold several subjects, such as sales and logistics, that share customers, plants and employees. Each subject can be an area, described in `bereiche/logistik.yaml`:

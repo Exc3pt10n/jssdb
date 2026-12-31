@@ -935,12 +935,13 @@ fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>)
     let created: Vec<PathBuf> = files.iter().map(|(f, _)| f.clone()).collect();
     files.extend(s.changes.iter().map(|c| (project.join(&c.file), c.new.as_bytes())));
     let done = write_all(&files).and_then(|()| read(project).map(|_| ()));
-    if done.is_err() && !s.changes.is_empty() {
+    if let Err(e) = done {
         // What was there must work as before.
         write_all(&s.changes.iter().map(|c| (project.join(&c.file), c.old.as_bytes())).collect::<Vec<_>>())?;
         created.iter().filter(|f| f.exists()).try_for_each(fs::remove_file).map_err(|e| e.to_string())?;
+        return Err(format!("mit dem Vorschlag hätte das Projekt Fehler, deshalb wurde nichts angelegt:\n{e}"));
     }
-    done
+    Ok(())
 }
 
 fn tell(project: &Path, s: &Suggestion, out: &mut dyn Write) -> Done {
