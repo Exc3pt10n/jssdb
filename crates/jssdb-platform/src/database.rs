@@ -2,10 +2,11 @@
 //! through here, so that another database could take its place.
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
-use jssdb_jqir::{AggFunc, Aggregate, Expr, Node, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
+use jssdb_jqir::{AggFunc, Aggregate, Expr, JoinKind, Node, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
 use jssdb_sql::{SqlError, Statement};
 use jssdb_storage::{Database, Table};
 use jssdb_types::{Cancel, DataType, Field, Value};
+use std::collections::{BTreeSet, HashMap};
 
 /// A name in SQL. Names of models contain nothing that needs escaping.
 pub fn ident(name: &str) -> String {
@@ -50,6 +51,126 @@ pub fn describe(sql: &str, db: &Database) -> Result<Described, SqlError> {
 /// The plan of a query. Behind its columns there can be others that only its order needs.
 pub fn plan(sql: &str, db: &Database) -> Result<Node, SqlError> {
     Ok(jssdb_sql::compile(sql, db)?.plan.root)
+}
+
+/// Columns of tables: the name of the table and that of the column.
+pub type Places = BTreeSet<(String, String)>;
+
+/// From which columns a query computes what it yields.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Origins {
+    pub columns: Vec<(String, Places)>,
+    /// Those that decide which rows there are, such as in a condition or a join.
+    pub rows: Places,
+    pub tables: BTreeSet<String>,
+}
+
+/// Where the columns of a query come from. `None` for a wrong query.
+pub fn origins(sql: &str, db: &Database) -> Option<Origins> {
+    let q = jssdb_sql::compile(sql, db).ok()?;
+    let plan = validate(q.plan.clone(), db).ok()?;
+    let mut t = Tracer { db, own: HashMap::new(), rows: Places::new() };
+    for r in &q.plan.recursions {
+        let mut all = t.node(&r.first);
+        // Each round can only add columns, and there are few of them.
+        loop {
+            t.own.insert(&r.name, all.clone());
+            let mut more = all.clone();
+            more.iter_mut().zip(t.node(&r.step)).for_each(|(a, b)| a.extend(b));
+            if more == all {
+                break;
+            }
+            all = more;
+        }
+    }
+    let mut found = t.node(&q.plan.root);
+    found.truncate(found.len() - q.hidden);
+    let names = plan.output_schema().fields.iter().map(|f| f.name.clone());
+    let tables = q.plan.tables.iter().map(|t| t.0.clone()).filter(|t| !t.is_empty()).collect();
+    Some(Origins { columns: names.zip(found).collect(), rows: t.rows, tables })
+}
+
+struct Tracer<'a> {
+    db: &'a Database,
+    /// Tables that the query computes by itself.
+    own: HashMap<&'a str, Vec<Places>>,
+    rows: Places,
+}
+
+impl<'a> Tracer<'a> {
+    /// The origins of each column that a node yields.
+    fn node(&mut self, n: &Node) -> Vec<Places> {
+        match n {
+            Node::Scan { table, columns } => {
+                if let Some(own) = self.own.get(table.as_str()) {
+                    return columns.iter().map(|c| own.get(*c).cloned().unwrap_or_default()).collect();
+                }
+                let fields = self.db.table(table).map_or(&[][..], |t| &t.schema().fields);
+                columns.iter().map(|c| fields.get(*c).map(|f| (table.clone(), f.name.clone())).into_iter().collect()).collect()
+            }
+            Node::Filter { predicate, input } => {
+                let from = self.node(input);
+                self.rows.extend(of(predicate, &from));
+                from
+            }
+            Node::Project { exprs, input } => {
+                let from = self.node(input);
+                exprs.iter().map(|(_, e)| of(e, &from)).collect()
+            }
+            Node::Aggregate { keys, aggs, input } => {
+                let from = self.node(input);
+                let values = aggs.iter().map(|a| a.arg.as_ref().map_or_else(Places::new, |e| of(e, &from)));
+                keys.iter().map(|(_, e)| of(e, &from)).chain(values).collect()
+            }
+            Node::Join { kind, on, condition, left, right } => {
+                let mut from = self.node(left);
+                let wide = from.len();
+                from.extend(self.node(right));
+                for i in on.iter().flat_map(|(l, r)| [*l, wide + r]) {
+                    self.rows.extend(from[i].iter().cloned());
+                }
+                self.rows.extend(condition.iter().flat_map(|c| of(c, &from)));
+                if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+                    from.truncate(wide);
+                }
+                from
+            }
+            Node::Union { inputs } => {
+                let mut all = inputs.iter().map(|i| self.node(i)).collect::<Vec<_>>().into_iter();
+                let mut out = all.next().unwrap_or_default();
+                all.for_each(|o| out.iter_mut().zip(o).for_each(|(a, b)| a.extend(b)));
+                out
+            }
+            Node::Window { partition, order, funcs, input } => {
+                let mut from = self.node(input);
+                let frame: Vec<usize> = partition.iter().copied().chain(order.iter().map(|k| k.column)).collect();
+                for f in funcs {
+                    let new = frame.iter().copied().chain(f.arg).flat_map(|c| from[c].clone()).collect();
+                    from.push(new);
+                }
+                from
+            }
+            Node::Sort { input, .. } => self.node(input),
+            Node::Limit { input, .. } => {
+                let from = self.node(input);
+                if let Node::Sort { keys, .. } = &**input {
+                    keys.iter().for_each(|k| self.rows.extend(from[k.column].iter().cloned()));
+                }
+                from
+            }
+        }
+    }
+}
+
+/// The origins of an expression over columns with these ones.
+fn of(e: &Expr, from: &[Places]) -> Places {
+    match e {
+        Expr::Column(c) => from.get(*c).cloned().unwrap_or_default(),
+        Expr::Literal(..) => Places::new(),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) => of(a, from),
+        Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => &of(a, from) | &of(b, from),
+        Expr::If(a, b, c) => &(&of(a, from) | &of(b, from)) | &of(c, from),
+    }
 }
 
 /// Whether a query adds up floating-point numbers. The last digits of such a sum depend on the
@@ -107,4 +228,36 @@ pub fn check_insert(table: &str, columns: &[String], sql: &str, db: &Database) -
 pub fn rows_for(table: &str, columns: &[String], sql: &str, db: &Database) -> Result<Table, String> {
     let run = |p: &ValidatedPlan, db: &Database| -> jssdb_types::Result<Vec<Vec<Value>>> { Ok(execute_plan(p, db, &Cancel::new())?.rows) };
     insert(table, columns, sql, db).map_err(|e| e.to_string())?.prepare(db, run).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_are_traced_to_their_origins() {
+        let mut db = Database::default();
+        for (table, columns) in [("a", ["k", "x", "y"]), ("b", ["k", "z", "w"])] {
+            let fields = columns.map(|c| Field::new(c, DataType::Int64, true)).to_vec();
+            db.insert(table, Table::from_rows(fields, &[]).unwrap());
+        }
+        let show = |p: &Places| p.iter().map(|(t, c)| format!("{t}.{c}")).collect::<Vec<_>>().join(" ");
+        let trace = |sql: &str| {
+            let o = origins(sql, &db).unwrap();
+            let columns = o.columns.iter().map(|(n, p)| format!("{n}: {}", show(p))).collect::<Vec<_>>().join(", ");
+            format!("{columns} | {}", show(&o.rows))
+        };
+        for (sql, want) in [
+            ("SELECT k, SUM(x + 1) AS s FROM a WHERE y > 0 GROUP BY k", "k: a.k, s: a.x | a.y"),
+            ("SELECT a.k, a.x, b.z FROM a LEFT JOIN b ON b.k = a.k ORDER BY a.y", "k: a.k, x: a.x, z: b.z | a.k b.k"),
+            ("SELECT x AS u FROM a UNION ALL SELECT z FROM b", "u: a.x b.z | "),
+            ("SELECT k, CASE WHEN x = 1 THEN y ELSE 0 END AS c FROM a", "k: a.k, c: a.x a.y | "),
+            ("SELECT k, ROW_NUMBER() OVER (PARTITION BY x ORDER BY y) AS n FROM a", "k: a.k, n: a.x a.y | "),
+            ("SELECT k FROM a WHERE k IN (SELECT k FROM b WHERE w = 1)", "k: a.k | a.k b.k b.w"),
+            ("WITH RECURSIVE r AS (SELECT k, x FROM a UNION SELECT r.k, b.z FROM r JOIN b ON b.k = r.x) SELECT k, x FROM r", "k: a.k, x: a.x b.z | a.x b.k b.z"),
+        ] {
+            assert_eq!(trace(sql), want, "{sql}");
+        }
+        assert_eq!(origins("SELECT nothing FROM a", &db), None);
+    }
 }
