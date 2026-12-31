@@ -191,6 +191,10 @@ fn eval(e: &Expr, row: &Row) -> Result<Value> {
             _ => Value::Null,
         },
         Expr::ToText(m, a) => to_text(*m, &eval(a, row)?),
+        Expr::Round(r, a) => match eval(a, row)? {
+            Value::Float64(x) => r.apply(x)?,
+            _ => Value::Null,
+        },
         Expr::FromText(r, a) => match eval(a, row)? {
             Value::Utf8(s) => r.read(&s)?,
             _ => Value::Null,

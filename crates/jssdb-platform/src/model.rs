@@ -1,5 +1,6 @@
 //! What a project contains, and reading it from its files.
 
+use crate::period::Period;
 use crate::allowed::{Domain, Span};
 use crate::calendar::{Derived, Part};
 use crate::yaml::{self, Node, Value};
@@ -222,6 +223,10 @@ pub struct Table {
     pub sql: (String, String),
     /// Rows count only from one day to another.
     pub valid: Option<Validity>,
+    /// `Bestand`: the column of the query by which the last of several rows with one key counts.
+    pub order: Option<(String, usize)>,
+    /// `Bestand`: the column of the query that says that a key is gone.
+    pub deleted: Option<(String, usize)>,
 }
 
 /// The columns with the first and the last day on which a row counts. No last day means forever.
@@ -429,6 +434,8 @@ pub struct Tile {
     pub show: Show,
     /// As wide as the page.
     pub wide: bool,
+    /// Hold for this tile, beside those of its report.
+    pub filters: Vec<(String, usize, Limit)>,
 }
 
 impl Tile {
@@ -459,6 +466,8 @@ pub struct Overview {
 pub struct Sort {
     /// As in the heading of a column, so also `menge plan`.
     pub by: String,
+    /// The one that counts of a structure in the columns.
+    pub across: Option<String>,
     pub descending: bool,
     /// How many values of the first `Merkmal` are shown. The others become one row.
     pub most: Option<usize>,
@@ -566,9 +575,25 @@ pub enum Limit {
     Values(Vec<(String, usize)>),
     /// From one to another, both included.
     Range(Option<(String, usize)>, Option<(String, usize)>),
+    /// `zeitraum`: a range that moves with the key date.
+    Period(Period),
 }
 
 impl Limit {
+    /// As the page sends it.
+    pub fn sent(&self) -> Vec<(&'static str, String)> {
+        let end = |name, end: &Option<(String, usize)>| end.as_ref().map(|e| (name, e.0.clone()));
+        match self {
+            Limit::Values(all) => all.iter().map(|v| ("wert", v.0.clone())).collect(),
+            Limit::Range(from, to) => end("von", from).into_iter().chain(end("bis", to)).collect(),
+            Limit::Period(p) => {
+                let number = |name, n: i64, usual| (n != usual).then(|| (name, n.to_string()));
+                let so_far = p.so_far.then(|| ("bis", Period::DAY.to_string()));
+                std::iter::once(("zeitraum", p.of.0.clone())).chain(so_far).chain(number("vor", p.back, 0)).chain(number("letzte", p.count, 1)).collect()
+            }
+        }
+    }
+
     pub const NOTHING: &str = "(leer)";
 
     /// Whether it lets a value of a `Merkmal` through, the same as `limit_sql` says. `None` stands
@@ -582,6 +607,8 @@ impl Limit {
                 let meets = |end: &Option<(String, usize)>, not| end.as_ref().is_none_or(|e| meant(e).is_some_and(|e| crate::report::compare(v, &e) != not));
                 meets(from, std::cmp::Ordering::Less) && meets(to, std::cmp::Ordering::Greater)
             }
+            // `check` allows it in reports only, which leave this to SQL.
+            Limit::Period(_) => false,
         }
     }
 }
@@ -980,8 +1007,8 @@ impl Reader<'_> {
             let line = node.line;
             let limit = if let Value::Map(entries) = node.value {
                 let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-                inner.only(&["von", "bis"]);
-                Limit::Range(inner.text("von"), inner.text("bis"))
+                inner.only(&["von", "bis", "zeitraum", "vor", "letzte"]);
+                inner.period().map_or_else(|| Limit::Range(inner.text("von"), inner.text("bis")), Limit::Period)
             } else {
                 let entries = vec![(name.clone(), node)];
                 let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
@@ -992,7 +1019,30 @@ impl Reader<'_> {
         out
     }
 
-    /// `berechnet: {marge: umsatz - kosten, menge_kumuliert: {kumuliert: menge}}`.
+    /// `{zeitraum: jahr, bis: stichtag, vor: 1}`.
+    fn period(&mut self) -> Option<Period> {
+        let of = self.text("zeitraum");
+        for key in ["vor", "letzte"] {
+            if let Some(n) = self.get(key).filter(|_| of.is_none()) {
+                self.problem(n.line, format!("'{key}' braucht 'zeitraum', etwa {{zeitraum: monat, {key}: 12}}"));
+            }
+        }
+        let of = of?;
+        let mut number = |key: &str, least: i64| {
+            let Some((text, line)) = self.text(key) else { return least };
+            Period::number(&text, least).unwrap_or_else(|| {
+                self.problem(line, format!("'{key}' ist eine Zahl von {least} bis 1000"));
+                least
+            })
+        };
+        let (back, count) = (number("vor", 0), number("letzte", 1));
+        if let Some(n) = self.get("von") {
+            self.problem(n.line, "'von' und 'zeitraum' gehen nicht zusammen. Der Zeitraum sagt selbst, wo er anfängt");
+        }
+        let so_far = self.one_of("bis", &[(Period::DAY, true)]).unwrap_or(false);
+        Some(Period { of, so_far, back, count })
+    }
+
     /// The lines of a structure.
     fn structure_lines(&mut self) -> Vec<Line> {
         let Some(node) = self.get("zeilen") else { return Vec::new() };
@@ -1132,8 +1182,9 @@ impl Reader<'_> {
             value => vec![("nach".to_string(), Node { line, value })],
         };
         let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-        inner.only(&["nach", "richtung", "hoechstens"]);
+        inner.only(&["nach", "spalte", "richtung", "hoechstens"]);
         let by = inner.required("nach");
+        let across = inner.text("spalte").map(|t| t.0);
         let descending = inner.one_of("richtung", &[("absteigend", true), ("aufsteigend", false)]).unwrap_or(true);
         let most = inner.text("hoechstens").and_then(|(text, line)| {
             let most = text.parse().ok().filter(|n| (1..=Sort::MAX).contains(n));
@@ -1142,7 +1193,7 @@ impl Reader<'_> {
             }
             most
         });
-        by.map(|(by, line)| Sort { by, descending, most, line })
+        by.map(|(by, line)| Sort { by, across, descending, most, line })
     }
 
     /// `gilt: {von: gueltig_ab, bis: gueltig_bis}`.
@@ -1198,14 +1249,15 @@ impl Reader<'_> {
                 value => vec![("bericht".to_string(), Node { line, value })],
             };
             let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-            inner.only(&["bericht", "als", "breite", "titel"]);
+            inner.only(&["bericht", "als", "breite", "titel", "filter"]);
             let mut choices = vec![("tabelle", Show::Table), ("zahl", Show::Total)];
             choices.extend(Chart::ALL.map(|(n, c)| (n, Show::Chart(c))));
             let show = inner.one_of("als", &choices).unwrap_or(Show::Usual);
             let wide = inner.one_of("breite", &[("ganz", true), ("halb", false)]).unwrap_or(false);
             let title = inner.text("titel").map(|t| t.0);
+            let filters = inner.filters();
             if let Some(report) = inner.required("bericht") {
-                out.push(Tile { report, title, show, wide });
+                out.push(Tile { report, title, show, wide, filters });
             }
         }
         out
@@ -1887,6 +1939,8 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         rules: Vec::new(),
         sql: Default::default(),
         valid: None,
+        order: None,
+        deleted: None,
     };
     if kind == Kind::Raw {
         let from_database = r.get("quelle").is_some();
@@ -1959,8 +2013,10 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         return Some(t);
     }
     if kind == Kind::State {
-        r.only(&["tabelle", "beschreibung", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus", "gilt"]);
+        r.only(&["tabelle", "beschreibung", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus", "gilt", "reihenfolge", "geloescht"]);
         t.key = r.required_list("schluessel");
+        t.order = r.text("reihenfolge");
+        t.deleted = r.text("geloescht");
         t.attributes = r.list("felder");
         // Master data often has none.
         if r.get("kennzahlen").is_some() {

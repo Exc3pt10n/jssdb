@@ -14,6 +14,7 @@ mod reduce;
 mod reorder;
 mod rewrite;
 mod stats;
+mod strict;
 mod telemetry;
 
 pub use advisor::{Action, Advisor, AdvisorConfig, Recommendation, apply, cluster_table};

@@ -1435,6 +1435,7 @@ name = "jssdb-persist"
 version = "0.1.0"
 dependencies = [
  "jssdb-execution",
+ "jssdb-hardware",
  "jssdb-jqir",
  "jssdb-storage",
  "jssdb-types",
@@ -1452,6 +1453,7 @@ dependencies = [
  "jssdb-hardware",
  "jssdb-jqir",
  "jssdb-odbc",
+ "jssdb-optimizer",
  "jssdb-parquet",
  "jssdb-persist",
  "jssdb-sql",

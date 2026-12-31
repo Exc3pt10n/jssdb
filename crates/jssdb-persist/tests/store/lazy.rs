@@ -125,8 +125,28 @@ fn random_histories_with_snapshots_match_a_model() {
         snapshots.push((s.database().clone(), model));
         drop(s);
         for (db, model) in &snapshots {
+            in_pieces(db, model, &mut r);
             assert_eq!(content(db), content(model), "seed {seed}");
             check_derived(db);
+        }
+    }
+}
+
+/// Reads random rows of columns that are not loaded, which leaves them so.
+fn in_pieces(db: &Database, model: &Database, r: &mut Rng) {
+    for (name, t) in db.tables() {
+        for (c, want) in t.columns().iter().zip(model.table(name).unwrap().columns()) {
+            let loaded = c.is_loaded();
+            for _ in 0..3 {
+                let start = r.below(t.rows() + 1);
+                let rows = start..start + r.below(t.rows() - start + 1);
+                let got = c.piece(rows.clone()).unwrap();
+                assert_eq!(got.len(), rows.len());
+                // Bit by bit, since NaN and -0.0 count.
+                let text = |v: Value| if let Value::Float64(x) = v { format!("{:x}", x.to_bits()) } else { format!("{v:?}") };
+                assert!(rows.enumerate().all(|(i, row)| text(got.get(i)) == text(want.get(row))), "table {name}");
+            }
+            assert_eq!(c.is_loaded(), loaded);
         }
     }
 }
@@ -219,7 +239,13 @@ fn no_damaged_byte_changes_a_result() {
             bad[i] ^= change;
             disk.put(&file, Some(bad));
             let s = disk.open().unwrap();
+            // Without room, the same is read in pieces.
+            let mut tight = s.database().clone();
+            tight.set_room(0);
+            let pieces = [0, 1, 2].map(|c| sum(&tight, "t", c));
+            assert_eq!(loaded(&tight, "t"), [false; 3]);
             let found = [0, 1, 2].map(|c| sum(s.database(), "t", c));
+            assert_eq!(pieces.each_ref().map(|r| r.as_ref().ok()), found.each_ref().map(|r| r.as_ref().ok()), "byte {i}");
             assert!(found.iter().zip(&want).all(|(f, w)| f.as_ref().is_err() || f.as_ref() == Ok(w)), "byte {i}: {found:?}");
             errors += usize::from(found.iter().any(Result::is_err));
         }

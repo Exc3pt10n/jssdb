@@ -32,6 +32,7 @@ mod model;
 mod need;
 mod notify;
 mod odbc;
+mod period;
 mod planning;
 mod post;
 mod postgres;

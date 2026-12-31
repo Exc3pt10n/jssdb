@@ -129,6 +129,11 @@ Davon hängt ab:
     has(&f.ok(&["vorschau"]), &["  Struktur gebiete: ", "  Bericht gebiete_bericht: berichte/gebiete_bericht.yaml:3\n"]);
     let all = f.ok(&["katalog"]);
     assert!(all.contains("\nStrukturen:\n  gebiete über monat, region: Gebiete; Zeilen: norden, rest, alles\n"), "{all}");
+    // A period that is called like a Merkmal begins as that one says.
+    f.write("merkmale/gj.yaml", "merkmal: gj\nzeit: {aus: monat, teil: jahr, beginnt: 4}\n");
+    f.write("berichte/lauf.yaml", "bericht: lauf\nsicht: shop\nzeilen: [region]\nkennzahlen: [umsatz]\nfilter:\n  monat: {zeitraum: gj, bis: stichtag}\n");
+    let used = f.ok(&["verwendung", "gj"]);
+    assert!(used.contains("  Bericht lauf: berichte/lauf.yaml:6\n"), "{used}");
 }
 
 #[test]

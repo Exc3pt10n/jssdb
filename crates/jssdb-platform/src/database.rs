@@ -3,10 +3,12 @@
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
 use jssdb_jqir::{AggFunc, Aggregate, Expr, JoinKind, Node, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
+use jssdb_optimizer::{Statistics, rewrite};
 use jssdb_sql::{SqlError, Statement};
 use jssdb_storage::{Database, Table};
-use jssdb_types::{Cancel, DataType, Field, Value};
+use jssdb_types::{Cancel, DataType, Error, Field, Value};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::{PoisonError, RwLock};
 
 /// A name in SQL. Names of models contain nothing that needs escaping.
 pub fn ident(name: &str) -> String {
@@ -15,6 +17,68 @@ pub fn ident(name: &str) -> String {
 
 fn execute_plan(plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> jssdb_types::Result<QueryResult> {
     execute_with(plan, db, Backend::Vectorized(VectorOptions::default()), Limits::default(), cancel)
+}
+
+/// Smaller tables are joined in less time than it takes to find a better way.
+const MIN_ROWS: usize = 20_000;
+
+/// What is known about tables, by name. It only decides how fast a query is, so it may be out of
+/// date or belong to a table of the same name in another project.
+static STATISTICS: RwLock<Option<Statistics>> = RwLock::new(None);
+
+/// A faster plan with the same result, if the query joins large tables. Other queries gain nothing.
+fn improve(plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> jssdb_types::Result<Option<ValidatedPlan>> {
+    let mut large = false;
+    plan.root().each_scan(&mut |table, _| large |= db.table(table).is_some_and(|t| t.rows() >= MIN_ROWS));
+    if !large || !plan.plan().recursions.is_empty() || !joins(plan.root()) {
+        return Ok(None);
+    }
+    // Nothing is known about columns that are not loaded.
+    db.load_for(plan.root(), cancel)?;
+    let outdated = |s: &Option<Statistics>| {
+        let mut out = Vec::new();
+        plan.root().each_scan(&mut |name, columns| {
+            let Some(t) = db.table(name) else { return };
+            let fits = s.as_ref().and_then(|s| s.table(name)).is_some_and(|s| {
+                s.schema_fingerprint == t.schema().fingerprint()
+                    && s.rows.abs_diff(t.rows()) <= s.rows / 10
+                    && columns.iter().all(|c| s.columns.get(*c).is_some_and(|c| c.known))
+            });
+            if !fits {
+                out.push(name.to_string());
+            }
+        });
+        out
+    };
+    let mut known = STATISTICS.read().unwrap_or_else(PoisonError::into_inner);
+    let missing = outdated(&known);
+    if !missing.is_empty() {
+        drop(known);
+        let mut all = STATISTICS.write().unwrap_or_else(PoisonError::into_inner);
+        let s = all.get_or_insert_default();
+        for name in missing {
+            if let Some(t) = db.table(&name) {
+                s.collect(&name, t);
+            }
+        }
+        drop(all);
+        known = STATISTICS.read().unwrap_or_else(PoisonError::into_inner);
+    }
+    Ok(known.as_ref().map(|s| rewrite(plan, db, s)))
+}
+
+fn joins(n: &Node) -> bool {
+    match n {
+        Node::Join { .. } => true,
+        Node::Scan { .. } => false,
+        Node::Union { inputs } => inputs.iter().any(joins),
+        Node::Filter { input, .. }
+        | Node::Project { input, .. }
+        | Node::Aggregate { input, .. }
+        | Node::Window { input, .. }
+        | Node::Sort { input, .. }
+        | Node::Limit { input, .. } => joins(input),
+    }
 }
 
 /// Run a query.
@@ -26,7 +90,13 @@ pub fn query(sql: &str, db: &Database) -> Result<QueryResult, String> {
 pub fn query_within(sql: &str, db: &Database, cancel: &Cancel) -> Result<QueryResult, String> {
     let q = jssdb_sql::compile(sql, db).map_err(|e| e.to_string())?;
     let plan = validate(q.plan.clone(), db).map_err(|e| e.to_string())?;
-    let mut r = execute_plan(&plan, db, cancel).map_err(|e| e.to_string())?;
+    let better = improve(&plan, db, cancel).map_err(|e| e.to_string())?;
+    let mut r = match better.as_ref().map(|p| execute_plan(p, db, cancel)) {
+        // The plan may take more memory than the one that was asked for.
+        None | Some(Err(Error::ResourceLimit(_))) => execute_plan(&plan, db, cancel),
+        Some(r) => r,
+    }
+    .map_err(|e| e.to_string())?;
     q.strip_hidden(&mut r.schema, &mut r.rows);
     Ok(r)
 }
@@ -167,7 +237,7 @@ fn of(e: &Expr, from: &[Places]) -> Places {
     match e {
         Expr::Column(c) => from.get(*c).cloned().unwrap_or_default(),
         Expr::Literal(..) => Places::new(),
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) => of(a, from),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => of(a, from),
         Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => &of(a, from) | &of(b, from),
         Expr::If(a, b, c) => &(&of(a, from) | &of(b, from)) | &of(c, from),
     }
@@ -228,6 +298,61 @@ pub fn check_insert(table: &str, columns: &[String], sql: &str, db: &Database) -
 pub fn rows_for(table: &str, columns: &[String], sql: &str, db: &Database) -> Result<Table, String> {
     let run = |p: &ValidatedPlan, db: &Database| -> jssdb_types::Result<Vec<Vec<Value>>> { Ok(execute_plan(p, db, &Cancel::new())?.rows) };
     insert(table, columns, sql, db).map_err(|e| e.to_string())?.prepare(db, run).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod improved {
+    use super::*;
+
+    /// 30,000 sales of 50 products, of which `shift` have no master data.
+    fn sales(shift: i64) -> Database {
+        let table = |names: [&str; 3], rows: i64, row: &dyn Fn(i64) -> [Value; 3]| {
+            let fields = names.iter().zip(row(1)).map(|(n, v)| {
+                let text = matches!(v, Value::Utf8(_));
+                Field::new(*n, if text { DataType::Utf8 } else { DataType::Int64 }, true)
+            });
+            let rows: Vec<Vec<Value>> = (0..rows).map(|i| row(i).to_vec()).collect();
+            Table::from_rows(fields.collect(), &rows).unwrap()
+        };
+        let int = Value::Int64;
+        let mut db = Database::default();
+        db.insert("sales", table(["product", "country", "amount"], 30_000, &|i| {
+            [if i % 11 == 0 { Value::Null } else { int(i * 7 % 50) }, int(i % 13), int(i)]
+        }));
+        db.insert("products", table(["id", "class", "weight"], 50 - shift, &|i| {
+            [int(i + shift), Value::Utf8(format!("K{}", i % 4)), if i % 5 == 0 { Value::Null } else { int(i) }]
+        }));
+        db.insert("countries", table(["id", "name", "region"], 10, &|i| [int(i), Value::Utf8(format!("L{i}")), int(i % 3)]));
+        db
+    }
+
+    #[test]
+    fn reports_over_master_data_stay_the_same() {
+        let star = |filter: &str| {
+            format!(
+                "SELECT class, name, SUM(amount) AS total, SUM(weight) AS w, COUNT(*) AS n FROM (SELECT s.*, p.class, p.weight, c.name, c.region \
+                 FROM sales AS s LEFT JOIN products AS p ON p.id = s.product LEFT JOIN countries AS c ON c.id = s.country) AS b \
+                 {filter} GROUP BY class, name ORDER BY class, name"
+            )
+        };
+        let filters = ["", "WHERE class = 'K1'", "WHERE class = 'K1' AND region = 2", "WHERE weight IS NULL", "WHERE region = 1 OR class IS NULL",
+            "WHERE name IN ('L2', 'L3') AND country < 5", "WHERE class = 'nothing'"];
+        // What is known about the first tables is wrong for the others, which have the same names.
+        for shift in [0, 20, 49, 3] {
+            let db = sales(shift);
+            for f in filters {
+                let plan = validate(jssdb_sql::compile(&star(f), &db).unwrap().plan, &db).unwrap();
+                let better = improve(&plan, &db, &Cancel::new()).unwrap().unwrap();
+                assert_eq!(better.output_schema(), plan.output_schema());
+                let run = |p| execute_plan(p, &db, &Cancel::new()).unwrap().rows;
+                assert_eq!(run(&better), run(&plan), "{f}");
+                assert_eq!(query(&star(f), &db).unwrap().rows, run(&plan), "{f}");
+                // Only this one asks for both of the tables.
+                let both = f.contains("region = 2");
+                assert_eq!(jssdb_jqir::print(better.plan()).contains("left-join"), !both, "{f}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
