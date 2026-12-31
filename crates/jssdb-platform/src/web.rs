@@ -3,13 +3,14 @@
 use crate::functions;
 use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::locks::{Locks, lock};
-use crate::model::{Input, Project, Trait};
+use crate::export::{self, filters_text, measure_label, trait_label};
+use crate::model::{Chart, Input, Limit, Overview, Project, Report, Show};
 use crate::planning::{Actual, Cell, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, planning, publish, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::compute;
 use crate::runs::{Run, last, next_due, now, show_time, user};
-use crate::report::{Pivot, report, show_measure, show_with, today};
+use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, today};
 use crate::ship;
 use crate::tls::Tls;
 use crate::users::{Sessions, User, Users};
@@ -382,10 +383,10 @@ impl Web {
         let response = match self.answer(&request) {
             Ok(response) => response,
             Err((status, message)) if request.header("accept") == Some("text/plain") => {
-                Response { status, kind: "text/plain", body: message, cookie: None }
+                Response { status, kind: "text/plain", body: message.into_bytes(), cookie: None }
             }
             Err((status, message)) => {
-                Response { status, kind: "application/json", body: format!("{{\"fehler\":{}}}", text(&message)), cookie: None }
+                Response { status, kind: "application/json", body: format!("{{\"fehler\":{}}}", text(&message)).into_bytes(), cookie: None }
             }
         };
         restart(stream);
@@ -419,6 +420,7 @@ impl Web {
             // Without these nobody could sign in. They say nothing about the project.
             ("GET", "/") => ("text/html", include_str!("web/index.html").into()),
             ("GET", "/app.js") => ("text/javascript", include_str!("web/app.js").into()),
+            ("GET", "/chart.js") => ("text/javascript", include_str!("web/chart.js").into()),
             ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
             ("POST", "/api/anmelden") => {
                 let users = self.users.read().map_err(wrong)?.unwrap_or_default();
@@ -431,9 +433,37 @@ impl Web {
                 cookie = Some((self.cookie(), String::new()));
                 ("application/json", "{}".into())
             }
+            ("GET", "/api/export") => {
+                let (kind, body) = self.export(r, &self.person(r)?)?;
+                return Ok(Response { status: "200 OK", kind, body, cookie });
+            }
             _ => self.answer_person(r, &self.person(r)?)?,
         };
+        let body = String::into_bytes(body);
         Ok(Response { status: "200 OK", kind, body, cookie })
+    }
+
+    /// A report as `person` may see it, with what they chose for it.
+    fn report<'a>(&self, r: &'a Request, person: &Person) -> Result<(Project, &'a str, Report, Pivot), Failure> {
+        let (p, db) = {
+            let app = self.app();
+            (app.project.clone(), app.store.database().clone())
+        };
+        let name = r.value("name").ok_or(wrong("die Angabe 'name' fehlt".into()))?;
+        let reach = report_reach(&p, name, person)?;
+        let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?;
+        let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
+        Ok((p, name, shown, found))
+    }
+
+    fn export(&self, r: &Request, person: &Person) -> Result<(&'static str, Vec<u8>), Failure> {
+        let (p, _, shown, found) = self.report(r, person)?;
+        let failed = |e: String| ("500 Internal Server Error", e);
+        match r.value("format") {
+            Some("csv") => Ok(("text/csv", export::csv(&p, &shown, &found).into_bytes())),
+            Some("xlsx") => Ok(("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", export::xlsx(&p, &shown, &found).map_err(failed)?)),
+            _ => Err(wrong("'format' ist csv oder xlsx".into())),
+        }
     }
 
     /// Every request here must check the rights of `person`.
@@ -457,14 +487,26 @@ impl Web {
                 overview(&app.project, person, &backup, app.store.database())
             }),
             ("GET", "/api/bericht") => {
+                let (p, name, shown, found) = self.report(r, person)?;
+                (JSON, report_json(&p, name, &shown, &found))
+            }
+            // Only the sums of everything, for a tile.
+            ("GET", "/api/gesamt") => {
                 let (p, db) = snapshot();
                 let name = value("name")?;
-                let reach = Rights::of(&p, &person.roles).report(&p, name);
-                if reach == Reach::Nothing || !p.reports.contains_key(name) {
-                    return Err(hidden("den Bericht", name));
-                }
-                let r = report(&p, name, &reach, &db).map_err(wrong)?;
-                (JSON, report_json(&p, &p.reports[name].view.0, &r))
+                let reach = report_reach(&p, name, person)?;
+                let shown = p.reports[name].total();
+                let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
+                let sums = found.lines.last().map_or(&[][..], |(_, cells)| cells);
+                let one = |(f, v)| list([text(&measure_label(&p, &shown.view.0, &shown.computed, &Field::clone(f).name)), text(&show_measure(f, v))]);
+                (JSON, format!("{{\"titel\":{},\"filter\":{},\"summen\":{}}}", text(&shown.title),
+                    list(filters_text(&p, &shown).iter().map(|f| text(f))), list(found.measures.iter().zip(sums).map(one))))
+            }
+            ("GET", "/api/werte") => {
+                let (p, db) = snapshot();
+                let name = value("name")?;
+                let (found, more) = values(&p, name, value("merkmal")?, &report_reach(&p, name, person)?, &db).map_err(wrong)?;
+                (JSON, format!("{{\"werte\":{},\"mehr\":{more}}}", list(found.iter().map(|(v, shown)| list([text(v), text(shown)])))))
             }
             ("GET", "/api/planung") => (JSON, self.mask(value("name")?, &version()?, person)?),
             ("POST", "/api/planung") => {
@@ -620,6 +662,34 @@ fn refused(e: Refused) -> Failure {
     }
 }
 
+fn report_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Failure> {
+    let reach = Rights::of(p, &person.roles).report(p, name);
+    if reach == Reach::Nothing || !p.reports.contains_key(name) {
+        return Err(hidden("den Bericht", name));
+    }
+    Ok(reach)
+}
+
+/// `zeile` for each `Merkmal` in the rows, `spalte`, which may be empty, and after each `filter`
+/// either every `wert` or `von` and `bis`.
+fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
+    let mut out = Choice::default();
+    for (n, v) in sent {
+        let v = || (v.clone(), 0);
+        match (n.as_str(), out.filters.last_mut().map(|f| &mut f.1)) {
+            ("zeile", _) => out.rows.get_or_insert_default().push(v().0),
+            ("spalte", _) => out.column = Some(Some(v().0).filter(|c| !c.is_empty())),
+            ("filter", _) => out.filters.push((v().0, Limit::Values(Vec::new()))),
+            ("wert", Some(Limit::Values(all))) => all.push(v()),
+            ("von", Some(limit)) => *limit = Limit::Range(Some(v()), if let Limit::Range(_, to) = limit { to.take() } else { None }),
+            ("bis", Some(limit)) => *limit = Limit::Range(if let Limit::Range(from, _) = limit { from.take() } else { None }, Some(v())),
+            ("wert" | "von" | "bis", _) => return Err(wrong(format!("'{n}' passt nicht zu dem, was davor steht"))),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 fn planning_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Failure> {
     let reach = Rights::of(p, &person.roles).planning(p, name);
     if reach == Reach::Nothing || !p.plannings.contains_key(name) {
@@ -654,29 +724,40 @@ fn overview(p: &Project, person: &Person, backup: &str, db: &Database) -> String
         let functions = p.functions.iter().filter(|(_, f)| f.planning.0 == *n);
         let functions = list(functions.map(|(name, f)| format!("[{},{},{}]", text(name), text(&f.label), list(f.inputs.iter().map(input)))));
         format!(
-            "{{\"name\":{},\"versionen\":{versions},\"szenarien\":{{{}}},\"uebernehmen\":{all},\"funktionen\":{functions}}}",
-            text(n), scenarios.join(","))
+            "{{\"name\":{},\"titel\":{},\"versionen\":{versions},\"szenarien\":{{{}}},\"uebernehmen\":{all},\"funktionen\":{functions}}}",
+            text(n), text(&plan.title), scenarios.join(","))
+    };
+    // Tiles that somebody may not see are left out, and so are pages without any others.
+    let tiles = |(n, o): (&String, &Overview)| {
+        let seen: Vec<_> = o.tiles.iter().filter(|t| rights.report(p, &t.report.0) != Reach::Nothing).map(|t| {
+            let show = match t.show {
+                Show::Chart(c) => c.name(),
+                Show::Total => "zahl",
+                Show::Table => "tabelle",
+                Show::Usual => p.reports[&t.report.0].chart.map_or("tabelle", Chart::name),
+            };
+            list([text(&t.report.0), text(show), t.wide.to_string()])
+        }).collect();
+        (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen)]))
     };
     format!(
-        "{{\"name\":{},\"nutzer\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"berichte\":{},\"planungen\":{}}}",
+        "{{\"name\":{},\"nutzer\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
         text(&name),
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
         rights.load(),
         if rights.load() { backup } else { "null" },
-        list(p.reports.keys().filter(|n| rights.report(p, n) != Reach::Nothing).map(|n| text(n))),
+        list(p.overviews.iter().filter_map(tiles)),
+        list(p.reports.iter().filter(|(n, _)| rights.report(p, n) != Reach::Nothing).map(|(n, r)| list([text(n), text(&r.title)]))),
         list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)))
 }
 
 fn label(p: &Project, f: &Field) -> String {
-    let hierarchy = p.hierarchies.get(&f.name).map(|h| &h.label);
-    text(p.traits.get(&f.name).map(|t: &Trait| &t.label).or(hierarchy).unwrap_or(&f.name))
+    text(trait_label(p, &f.name))
 }
 
-/// The name of a `Kennzahl` of a view with its unit.
+/// The heading of a `Kennzahl` of a view, with its unit.
 fn unit(p: &Project, view: &str, f: &Field) -> String {
-    let tables = p.views[view].tables.iter().filter_map(|(t, _)| p.tables.get(t));
-    let unit = tables.flat_map(|t| &t.fields).find(|m| f.name.split(' ').next() == Some(&m.name)).and_then(|m| m.unit.as_ref());
-    text(&unit.map_or(f.name.clone(), |u| format!("{} ({u})", f.name)))
+    text(&measure_label(p, view, &[], &f.name))
 }
 
 /// `[shown, value to send back]`, where the second is null for an empty `Merkmal`.
@@ -687,7 +768,24 @@ fn trait_value(f: Option<&Field>, v: &Value, texts: Option<&HashMap<String, Stri
     }
 }
 
-fn report_json(p: &Project, view: &str, r: &Pivot) -> String {
+/// The `Merkmale` of a report: name, label, where it stands now, and how one can filter by it.
+fn report_traits(p: &Project, name: &str, shown: &Report) -> String {
+    let of = &p.reports[name];
+    list(of.rows.iter().chain(&of.column).chain(&of.more).map(|(t, _)| {
+        let place = if let Some(at) = shown.rows.iter().position(|r| r.0 == *t) { at.to_string() }
+            else if shown.column.as_ref().is_some_and(|c| c.0 == *t) { "\"spalte\"".into() } else { "null".into() };
+        // Texts and yes or no have no range that people would ask for.
+        let filter = match p.traits.get(t).map(|t| t.ty.ty) {
+            None => "",
+            Some(DataType::Int64) => "bereich",
+            Some(_) => "werte",
+        };
+        list([text(t), text(trait_label(p, t)), place, text(filter)])
+    }))
+}
+
+fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
+    let view = &shown.view.0;
     let line = |(i, (keys, cells)): (usize, &(Vec<Value>, Vec<Value>))| {
         let is_sum = keys.len() < r.rows.len();
         let keys = list(r.head(keys).iter().map(|k| text(k)));
@@ -696,13 +794,18 @@ fn report_json(p: &Project, view: &str, r: &Pivot) -> String {
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{}}}",
+        "{{\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{}}}",
+        text(&shown.title),
+        report_traits(p, name, shown),
+        list(filters_text(p, shown).iter().map(|f| text(f))),
         list(r.rows.iter().map(|f| label(p, f))),
         r.column.as_ref().map_or("null".into(), |c| label(p, c)),
         list(r.across.iter().map(|v| text(&r.over(v)))),
-        list(r.measures.iter().map(|f| unit(p, view, f))),
+        list(r.measures.iter().map(|f| text(&measure_label(p, view, &shown.computed, &f.name)))),
         list(r.lines.iter().enumerate().map(line)),
         r.hierarchy.map_or("null".into(), |at| at.to_string()),
+        shown.chart.map_or("null".into(), |c| text(c.name())),
+        list(axes(shown, &r.measures).iter().map(|a| a.map_or("null".into(), |a| a.to_string()))),
     )
 }
 

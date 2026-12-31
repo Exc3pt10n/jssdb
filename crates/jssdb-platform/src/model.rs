@@ -120,6 +120,8 @@ pub struct Field {
     pub line: usize,
     /// The heading in the file; only for `Rohdaten`.
     pub heading: String,
+    /// What people read instead of the name; empty without one.
+    pub label: String,
     pub update: Update,
     pub unit: Option<String>,
 }
@@ -202,8 +204,61 @@ pub struct Hierarchy {
 /// A planning, its line, and the versions of it that a report shows.
 pub type Beside = (String, usize, Vec<(String, usize)>);
 
+/// How the sums of a report are drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Chart {
+    Lines,
+    Columns,
+    Bars,
+}
+
+impl Chart {
+    pub const ALL: [(&'static str, Chart); 3] = [("linien", Chart::Lines), ("saeulen", Chart::Columns), ("balken", Chart::Bars)];
+
+    pub fn name(self) -> &'static str {
+        Chart::ALL.iter().find(|(_, c)| *c == self).map_or("", |(n, _)| n)
+    }
+}
+
+/// What a tile shows of its report.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Show {
+    /// The chart of the report, or its table.
+    Usual,
+    Chart(Chart),
+    Table,
+    /// Only the sums of everything.
+    Total,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tile {
+    pub report: (String, usize),
+    pub show: Show,
+    /// As wide as the page.
+    pub wide: bool,
+}
+
+/// Several reports on one page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Overview {
+    pub title: String,
+    pub tiles: Vec<Tile>,
+    pub line: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
+    pub title: String,
+    /// More `Merkmale` that readers may put into rows or columns.
+    pub more: Vec<(String, usize)>,
+    /// Which rows count, by `Merkmal`. All conditions must hold.
+    pub filters: Vec<(String, usize, Limit)>,
+    pub chart: Option<Chart>,
+    /// The `Kennzahlen` that charts show, or all.
+    pub drawn: Vec<(String, usize)>,
+    /// Behind the `Kennzahlen`. Each may use those before it.
+    pub computed: Vec<Computed>,
     pub view: (String, usize),
     pub rows: Vec<(String, usize)>,
     pub column: Option<(String, usize)>,
@@ -221,6 +276,7 @@ pub struct Report {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Planning {
+    pub title: String,
     pub view: (String, usize),
     pub traits: Vec<(String, usize)>,
     pub measure: (String, usize),
@@ -235,6 +291,38 @@ pub struct Planning {
     /// Those that can be planned, if not all that are shown.
     pub open: Option<(Span, usize)>,
     pub line: usize,
+}
+
+/// A `Kennzahl` that a report computes from the sums it shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Computed {
+    pub name: String,
+    pub label: String,
+    pub unit: Option<String>,
+    /// Decimal places, for formulas.
+    pub places: u8,
+    pub how: How,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum How {
+    Formula(crate::formula::Expr),
+    /// The sum of a `Kennzahl` up to here.
+    Running(String),
+}
+
+/// Which values of a `Merkmal` count.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Limit {
+    /// These, written as in a delivery. `NOTHING` stands for rows without a value.
+    Values(Vec<(String, usize)>),
+    /// From one to another, both included.
+    Range(Option<(String, usize)>, Option<(String, usize)>),
+}
+
+impl Limit {
+    pub const NOTHING: &str = "(leer)";
 }
 
 /// Something that computes new values for a planning: a query and what the user types for it.
@@ -355,6 +443,7 @@ pub struct Project {
     pub views: BTreeMap<String, View>,
     pub hierarchies: BTreeMap<String, Hierarchy>,
     pub reports: BTreeMap<String, Report>,
+    pub overviews: BTreeMap<String, Overview>,
     pub plannings: BTreeMap<String, Planning>,
     pub functions: BTreeMap<String, Function>,
     pub roles: BTreeMap<String, Role>,
@@ -496,6 +585,127 @@ impl Reader<'_> {
         out
     }
 
+    /// `filter: {region: [Nord, West], monat: {von: 202601, bis: 202612}}`.
+    fn filters(&mut self) -> Vec<(String, usize, Limit)> {
+        let Some(node) = self.get("filter") else { return Vec::new() };
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, "'filter' muss so aussehen: {region: [Nord, West], monat: {von: 202601, bis: 202612}}");
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (name, node) in entries {
+            let line = node.line;
+            let limit = if let Value::Map(entries) = node.value {
+                let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+                inner.only(&["von", "bis"]);
+                Limit::Range(inner.text("von"), inner.text("bis"))
+            } else {
+                let entries = vec![(name.clone(), node)];
+                let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+                Limit::Values(inner.required_list(&name))
+            };
+            out.push((name, line, limit));
+        }
+        out
+    }
+
+    /// `berechnet: {marge: umsatz - kosten, menge_kumuliert: {kumuliert: menge}}`.
+    fn computed(&mut self) -> Vec<Computed> {
+        let Some(node) = self.get("berechnet") else { return Vec::new() };
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, "'berechnet' muss so aussehen: {marge: umsatz - kosten, menge_kumuliert: {kumuliert: menge}}");
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (name, node) in entries {
+            let line = node.line;
+            if !is_name(&name) {
+                self.problem(line, name_rule(&name));
+            }
+            let entries = match node.value {
+                Value::Map(m) => m,
+                value => vec![("formel".to_string(), Node { line, value })],
+            };
+            let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+            inner.only(&["formel", "kumuliert", "nachkommastellen", "bezeichnung", "einheit"]);
+            let how = match (inner.text("formel"), inner.text("kumuliert")) {
+                (Some((text, line)), None) => match crate::formula::parse(&text) {
+                    Ok(e) => How::Formula(e),
+                    Err(m) => {
+                        inner.problem(line, m);
+                        continue;
+                    }
+                },
+                (None, Some((of, _))) => How::Running(of),
+                _ => {
+                    inner.problem(line, format!("'{name}' braucht entweder 'formel' oder 'kumuliert'"));
+                    continue;
+                }
+            };
+            let places = inner.text("nachkommastellen").map_or(Some(2), |(t, line)| {
+                let n = t.parse().ok().filter(|n| *n <= 6);
+                if n.is_none() || matches!(how, How::Running(_)) {
+                    inner.problem(line, "'nachkommastellen' ist eine Zahl von 0 bis 6 und gehört zu einer 'formel'");
+                }
+                n
+            });
+            let label = inner.text("bezeichnung").map_or(name.clone(), |t| t.0);
+            let unit = inner.text("einheit").map(|t| t.0);
+            out.push(Computed { name, label, unit, places: places.unwrap_or(2), how, line });
+        }
+        out
+    }
+
+    /// `diagramm: linien` or `diagramm: {art: linien, kennzahlen: [menge]}`.
+    fn chart(&mut self) -> (Option<Chart>, Vec<(String, usize)>) {
+        let Some(node) = self.get("diagramm") else { return (None, Vec::new()) };
+        let line = node.line;
+        let entries = match node.value {
+            Value::Map(m) => m,
+            value => vec![("art".to_string(), Node { line, value })],
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["art", "kennzahlen"]);
+        inner.required("art");
+        (inner.one_of("art", &Chart::ALL), inner.list("kennzahlen"))
+    }
+
+    /// `kacheln: [absatz_bericht, {bericht: kosten, als: zahl, breite: ganz}]`.
+    fn tiles(&mut self) -> Vec<Tile> {
+        let node = self.get("kacheln");
+        let line = node.as_ref().map_or(self.line, |n| n.line);
+        let items = match node.map(|n| n.value) {
+            Some(Value::List(items)) if !items.is_empty() => items,
+            _ => {
+                self.problem(line, "'kacheln' muss eine Liste sein, etwa [bericht_a, {bericht: bericht_b, als: zahl}]");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for item in items {
+            let line = item.line;
+            let entries = match item.value {
+                Value::Map(m) => m,
+                value => vec![("bericht".to_string(), Node { line, value })],
+            };
+            let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+            inner.only(&["bericht", "als", "breite"]);
+            let mut choices = vec![("tabelle", Show::Table), ("zahl", Show::Total)];
+            choices.extend(Chart::ALL.map(|(n, c)| (n, Show::Chart(c))));
+            let show = inner.one_of("als", &choices).unwrap_or(Show::Usual);
+            let wide = inner.one_of("breite", &[("ganz", true), ("halb", false)]).unwrap_or(false);
+            if let Some(report) = inner.required("bericht") {
+                out.push(Tile { report, show, wide });
+            }
+        }
+        out
+    }
+
+    /// The title, or the name that the file gives for `key`.
+    fn title(&mut self, key: &str) -> String {
+        self.text("titel").or_else(|| self.text(key)).map_or(String::new(), |t| t.0)
+    }
+
     /// `szenarien: {optimistisch: plan}`. Each one names a version or a scenario above it.
     fn scenarios(&mut self, versions: &[(String, usize)]) -> Vec<(String, String)> {
         let Some(node) = self.get("szenarien") else { return Vec::new() };
@@ -593,10 +803,11 @@ impl Reader<'_> {
             let ty = inner.ty("typ");
             let heading = inner.text("spalte").map_or(name.clone(), |t| t.0);
             let unit = inner.text("einheit").map(|t| t.0);
+            let label = inner.text("bezeichnung").map_or(String::new(), |t| t.0);
             let update = inner.one_of("aktualisieren", &[("ueberschreiben", Update::Overwrite), ("addieren", Update::Add)]);
             let update = update.unwrap_or(Update::Overwrite);
             if let Some(ty) = ty {
-                fields.push(Field { name, ty, line, heading, update, unit });
+                fields.push(Field { name, ty, line, heading, label, update, unit });
             }
         }
         fields
@@ -750,6 +961,7 @@ pub const TABLES: (&str, &str) = ("tabellen", "tabelle");
 pub const VIEWS: (&str, &str) = ("sichten", "sicht");
 pub const HIERARCHIES: (&str, &str) = ("hierarchien", "hierarchie");
 pub const REPORTS: (&str, &str) = ("berichte", "bericht");
+pub const OVERVIEWS: (&str, &str) = ("uebersichten", "uebersicht");
 pub const PLANNINGS: (&str, &str) = ("planungen", "planung");
 pub const FUNCTIONS: (&str, &str) = ("funktionen", "funktion");
 pub const ROLES: (&str, &str) = ("rollen", "rolle");
@@ -805,7 +1017,7 @@ impl Project {
             }
         }
         p.reports = each(root, REPORTS, &mut problems, |r| {
-            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung"]);
+            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
@@ -825,10 +1037,17 @@ impl Project {
             if let Some(n) = r.get("abweichung").filter(|_| deviation && plans.is_empty()) {
                 r.problem(n.line, "'abweichung' braucht 'plan'");
             }
-            Some(Report { view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, plans, deviation, line: r.line })
+            let (title, more, filters) = (r.title("bericht"), r.list("aufriss"), r.filters());
+            let computed = r.computed();
+            let (chart, drawn) = r.chart();
+            Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, plans, deviation, line: r.line })
+        })?;
+        p.overviews = each(root, OVERVIEWS, &mut problems, |r| {
+            r.only(&["uebersicht", "titel", "kacheln"]);
+            Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
-            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "zeigen", "planen"]);
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "zeigen", "planen", "titel"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
                 if v == "ist" {
@@ -862,7 +1081,7 @@ impl Project {
                     r.problem(*line, "'planen' muss innerhalb von 'zeigen' liegen, sonst wäre nicht zu sehen, was geplant wird");
                 }
             }
-            Some(Planning { shown, open, view: view?, traits, measure: measure?, versions, scenarios, hierarchy: r.text("hierarchie"), line: r.line })
+            Some(Planning { title: r.title("planung"), shown, open, view: view?, traits, measure: measure?, versions, scenarios, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
         p.functions = each(root, FUNCTIONS, &mut problems, |r| {
             r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);
@@ -1002,12 +1221,12 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         t.attributes = r.list("felder");
         // Master data often has none.
         if r.get("kennzahlen").is_some() {
-            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit"]);
+            t.fields = r.fields("kennzahlen", &["typ", "aktualisieren", "einheit", "bezeichnung"]);
         }
     } else {
         r.only(&["tabelle", "art", "merkmale", "kennzahlen", "regeln", "aus"]);
         t.key = r.required_list("merkmale");
-        t.fields = r.fields("kennzahlen", &["typ", "einheit"]);
+        t.fields = r.fields("kennzahlen", &["typ", "einheit", "bezeichnung"]);
     }
     t.rules = r.rules();
     for f in &t.fields {

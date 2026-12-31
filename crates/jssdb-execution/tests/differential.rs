@@ -262,6 +262,91 @@ fn campaign(part: u64) {
 #[test] fn random_plans_2() { campaign(2) }
 #[test] fn random_plans_3() { campaign(3) }
 
+/// Keys that become one number: from bounds, dictionaries, literals and small plain columns,
+/// also through joins and unions, with few and with many possible values.
+#[test]
+fn packed_keys_match_reference() {
+    const ROWS: i64 = 90_000;
+    let mut r = Rng(11);
+    let field = |name: &str, ty, nullable| Field::new(name, ty, nullable);
+    let mut rows = |n: i64, texts: i64, first: i64| -> Vec<Vec<Value>> {
+        (0..n).map(|i| {
+            let mut maybe = |v| if r.chance(3) { Value::Null } else { v };
+            vec![
+                maybe(Value::Utf8(format!("p{}", i * 7919 % texts + first))), maybe(Value::Int64(i % 13 + 202_601)),
+                maybe(Value::Bool(i % 7 == 0)), maybe(Value::Int64(if i % 3 == 0 { i64::MAX } else { -(i64::MAX / 2) - i % 5 })),
+                maybe(Value::Float64([0.0, -0.0, f64::NAN, -1.5, f64::INFINITY][(i / 11 % 5) as usize])), Value::Int64(i),
+            ]
+        }).collect()
+    };
+    let fields = |p: &str| vec![
+        field(&format!("{p}s"), DataType::Utf8, true), field(&format!("{p}m"), DataType::Int64, true),
+        field(&format!("{p}b"), DataType::Bool, true), field(&format!("{p}v"), DataType::Int64, true),
+        field(&format!("{p}x"), DataType::Float64, true), field(&format!("{p}i"), DataType::Int64, false),
+    ];
+    let mut db = Database::default();
+    db.insert("t", Table::from_rows(fields("t"), &rows(ROWS, 400, 0)).unwrap());
+    // Shares some texts with `t`.
+    db.insert("u", Table::from_rows(fields("u"), &rows(300, 300, 200)).unwrap());
+    db.insert("e", Table::from_rows(fields("e"), &[]).unwrap());
+    let all = |t: &str| scan(t, &[0, 1, 2, 3, 4, 5]);
+    // Sums leave the range of i64 on the way, and end within it or do not.
+    let aggs = || vec![
+        agg("a1", AggFunc::Count, None), agg("a2", AggFunc::Count, Some(col(3))), agg("a3", AggFunc::Min, Some(col(3))),
+        agg("a4", AggFunc::Max, Some(col(4))), agg("a5", AggFunc::Min, Some(col(4))), agg("a6", AggFunc::Max, Some(col(0))),
+    ];
+    let sum = |keys| (keys, vec![agg("a7", AggFunc::Sum, Some(col(3)))]);
+    let empty = || vec![("s", null(DataType::Utf8)), ("m", null(DataType::Int64)), ("b", col(2)), ("v", col(3)), ("x", col(4)), ("i", col(5))];
+    let named = || vec![("s", Expr::Literal(DataType::Utf8, Value::Utf8("p7x".into()))), ("m", int(7)), ("b", col(2)), ("v", col(3)), ("x", col(4)), ("i", col(5))];
+    let union = || Node::Union { inputs: vec![all("t"), all("e"), all("u"), all("u").project(empty()), all("u").project(named())] };
+    let joined = |kind| union().join_as(kind, all("u"), &[(0, 0)], None);
+    let text = || if_else(cmp(CmpOp::Lt, col(5), int(1000)), col(0), Expr::Literal(DataType::Utf8, Value::Utf8("rest".into())));
+    let mut plans = vec![];
+    for input in [all("t"), union(), union().filter(cmp(CmpOp::Ge, col(5), int(100)))] {
+        plans.push(input.clone().aggregate(vec![("s", col(0)), ("m", col(1)), ("b", col(2))], aggs()));
+        plans.push(input.clone().aggregate(vec![("s", col(0))], aggs()));
+        plans.push(input.clone().aggregate(vec![("m", col(1))], aggs()));
+        plans.push(input.clone().aggregate(vec![("m", date_part(DatePart::MonthStart, col(1))), ("d", date_part(DatePart::Day, col(1)))], aggs()));
+        plans.push(input.clone().aggregate(vec![("c", text()), ("b", col(2))], aggs()));
+        // Many possible values, with rows scattered by range and by hash.
+        plans.push(input.clone().aggregate(vec![("i", col(5)), ("b", col(2))], aggs()));
+        plans.push(input.clone().aggregate(vec![("i", col(5)), ("m", col(1)), ("s", col(0))], aggs()));
+        // One of the keys cannot be numbered.
+        plans.push(input.clone().aggregate(vec![("x", col(4)), ("s", col(0)), ("m", col(1))], aggs()));
+        for div in [1, 4] {
+            let (keys, sums) = sum(vec![("m", col(1)), ("k", arith(ArithOp::Div, col(5), int(div)))]);
+            plans.push(input.clone().aggregate(keys, sums));
+        }
+        let (keys, sums) = sum(vec![("b", col(2))]);
+        plans.push(input.aggregate(keys, sums));
+    }
+    for kind in [JoinKind::Inner, JoinKind::Left] {
+        plans.push(joined(kind).aggregate(vec![("s", col(6)), ("m", col(1)), ("n", col(7))], aggs()));
+    }
+    plans.push(joined(JoinKind::Semi).aggregate(vec![("s", col(0))], aggs()));
+    // What was unpacked is grouped again.
+    let twice = union().aggregate(vec![("s", col(0)), ("m", col(1))], aggs());
+    plans.push(twice.aggregate(vec![("again", col(0))], vec![agg("total", AggFunc::Sum, Some(col(2)))]));
+    let mut coded = Database::default();
+    for name in ["t", "u", "e"] {
+        let t = db.table(name).unwrap();
+        let cols = t.columns().iter().map(|c| c.dictionary_encode(usize::MAX).unwrap_or_else(|| c.clone()));
+        coded.insert(name, Table::new(t.schema().clone(), cols.collect()).unwrap());
+    }
+    let (mut ok, mut failed) = (0, 0);
+    for p in plans {
+        let v = validate(p.into_plan(&db), &db).unwrap();
+        let want = execute(&v, &db, Backend::Reference, Limits::default());
+        *(if want.is_ok() { &mut ok } else { &mut failed }) += 1;
+        for (db, threads, batch) in [(&db, 4, 2048), (&coded, 1, 2048), (&coded, 4, 2048), (&coded, 3, 64)] {
+            let o = VectorOptions::default().with_threads(threads).with_batch(batch);
+            let got = execute(&v, db, Backend::Vectorized(o), Limits::default());
+            assert!(agree(&want, &got), "{threads} threads, batch {batch}:\n{}", print(v.plan()));
+        }
+    }
+    assert!(ok > 20 && failed > 0, "{ok} succeeded, {failed} raised errors");
+}
+
 /// Large enough that several workers really claim morsels.
 #[test]
 fn thread_count_never_changes_results() {

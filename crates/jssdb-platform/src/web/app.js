@@ -34,7 +34,7 @@ async function attempt(work) {
   }
 }
 
-let app = { berichte: [], planungen: [] };
+let app = { uebersichten: [], berichte: [], planungen: [] };
 /** Rows and columns that the user added and that have no value yet, by planning and version. */
 const added = new Map();
 /** Only the answer to the latest request is shown. */
@@ -109,29 +109,38 @@ async function start() {
   if (app.sicherung) lines.push(app.sicherung[1] ? `Sicherung fehlgeschlagen: ${app.sicherung[1]}` : `Letzte Sicherung: ${app.sicherung[0]}`);
   $("lauf").textContent = lines.join("\n");
   $("lauf").title = app.letzter?.[2] ?? "";
-  const links = (names, kind) => names.map((n) => el("li", {}, el("a", { href: address(kind, n), textContent: n })));
+  const links = (names, kind) => names.map(([n, title]) => el("li", {}, el("a", { href: address(kind, n), textContent: title })));
+  $("kopf_uebersichten").hidden = !app.uebersichten.length;
+  $("uebersichten").replaceChildren(...links(app.uebersichten, "uebersicht"));
   $("berichte").replaceChildren(...links(app.berichte, "bericht"));
-  $("planungen").replaceChildren(...links(app.planungen.map((p) => p.name), "planung"));
+  $("planungen").replaceChildren(...links(app.planungen.map((p) => [p.name, p.titel]), "planung"));
   await open();
 }
 
 async function open() {
   const mine = ++turn;
   let [kind, name, version, draft] = location.hash.slice(1).split("/").map(decodeURIComponent);
-  if (!name) [kind, name] = app.berichte.length ? ["bericht", app.berichte[0]] : ["planung", app.planungen[0]?.name];
+  if (!name) [kind, name] = app.uebersichten.length ? ["uebersicht", app.uebersichten[0][0]] : app.berichte.length ? ["bericht", app.berichte[0][0]] : ["planung", app.planungen[0]?.name];
   for (const a of document.querySelectorAll("nav a")) {
     if (a.getAttribute("href") === address(kind, name ?? "")) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
   say("");
-  $("titel").textContent = name ?? "Noch nichts da";
+  const page = app.uebersichten.find(([n]) => n === name);
+  const title = kind === "uebersicht" ? page?.[1] : kind === "bericht" ? app.berichte.find(([n]) => n === name)?.[1] : app.planungen.find((p) => p.name === name)?.titel;
+  $("titel").textContent = title ?? name ?? "Noch nichts da";
   $("hinweis").textContent = name ? "" : "Es gibt keine Berichte oder Planungen, die du sehen darfst.";
   $("aktionen").replaceChildren();
   $("inhalt").replaceChildren();
   if (!name) return;
-  if (kind === "bericht") {
-    const data = await ask("/api/bericht", { name });
-    if (mine === turn) showReport(data);
+  if (kind === "uebersicht") {
+    if (!page) throw new Error(`Die Übersicht '${name}' gibt es nicht.`);
+    showOverview(page[2]);
+  } else if (kind === "bericht") {
+    // Behind the name stands what the reader chose, as it is sent.
+    const chosen = new URLSearchParams(version ?? "");
+    const data = await ask("/api/bericht", [["name", name], ...chosen]);
+    if (mine === turn) showReport(name, chosen, data);
   } else {
     const planning = app.planungen.find((p) => p.name === name);
     if (!planning) throw new Error(`Die Planung '${name}' gibt es nicht.`);
@@ -190,12 +199,12 @@ function foldable(rows, at) {
 }
 
 /** Keep the headings of the rows in sight, side by side, if they leave enough room for the values. */
-function pin() {
-  const table = $("inhalt").querySelector("table");
+function pin(box) {
+  const table = box.querySelector("table");
   const first = [...table.querySelectorAll("tbody tr:first-child > th")];
   let width = 0;
   const places = first.map((th) => (width += th.offsetWidth) - th.offsetWidth);
-  if (width > $("inhalt").clientWidth / 2) return 0;
+  if (width > box.clientWidth / 2) return 0;
   for (const row of table.rows) {
     [...row.cells].slice(0, first.length).forEach((cell, i) => {
       cell.classList.add("fest");
@@ -205,9 +214,102 @@ function pin() {
   return width;
 }
 
-function showReport(r) {
-  $("hinweis").textContent = r.kennzahlen.join(", ") + (r.spalte ? ` nach ${r.spalte}` : "");
-  if (!r.daten.length) return say("Der Bericht hat noch keine Daten.");
+/** What a reader chose for a report: `[["zeile", …], …, ["filter", …], ["wert", …], …]` taken apart. */
+function choiceOf(chosen) {
+  const filters = new Map();
+  let last = null;
+  for (const [n, v] of chosen) {
+    if (n === "filter") filters.set(v, (last = []));
+    else if (["wert", "von", "bis"].includes(n)) last?.push([n, v]);
+  }
+  return { kind: chosen.get("diagramm"), layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
+}
+
+/** Fields to lay out and filter a report, and buttons to take it along. */
+function reportActions(name, chosen, r) {
+  const { kind, layout, filters } = choiceOf(chosen);
+  const go = (layout, shown = kind) => {
+    const all = [...(shown ? [["diagramm", shown]] : []), ...layout, ...[...filters].flatMap(([of, limits]) => [["filter", of], ...limits])];
+    location.hash = address("bericht", name, ...(all.length ? [new URLSearchParams(all).toString()] : []));
+  };
+  const box = el("details", { className: "aufriss", open: layout.length > 0 || filters.size > 0 }, el("summary", { textContent: "Aufteilen und filtern" }));
+  const place = (of, to) => {
+    const rows = r.merkmale.filter((m) => typeof m[2] === "number" && m[0] !== of).sort((a, b) => a[2] - b[2]).map((m) => m[0]);
+    const column = r.merkmale.find((m) => m[2] === "spalte" && m[0] !== of)?.[0] ?? "";
+    // Whoever adds a row wants to look into the ones that are there.
+    if (to === "zeile") rows.push(of);
+    go([...rows.map((m) => ["zeile", m]), ["spalte", to === "spalte" ? of : column]]);
+  };
+  for (const [of, label, at, filter] of r.merkmale) {
+    const now = typeof at === "number" ? "zeile" : at ?? "";
+    const choices = [["", "nicht gezeigt"], ["zeile", "in Zeilen"], ["spalte", "in Spalten"]];
+    const select = el("select", { ariaLabel: `${label} zeigen` }, ...choices.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
+    select.addEventListener("change", () => place(of, select.value));
+    const line = el("div", { className: "merkmal" }, el("strong", { textContent: label }), select);
+    if (filter) line.append(filterBox(name, of, label, filter === "bereich", filters, () => go(layout)));
+    box.append(line);
+  }
+  if (chosen.size) {
+    const reset = el("button", { type: "button", textContent: "Zurück zum Bericht wie im Modell" });
+    reset.addEventListener("click", () => { location.hash = address("bericht", name); });
+    box.append(reset);
+  }
+  const save = (format, label) => {
+    const button = el("button", { type: "button", textContent: label });
+    button.addEventListener("click", () => attempt(async () => {
+      const answer = await fetch(`/api/export?${new URLSearchParams([["name", name], ["format", format], ...chosen])}`);
+      if (!answer.ok) throw new Error((await answer.json()).fehler);
+      const link = el("a", { href: URL.createObjectURL(await answer.blob()), download: `${name}.${format}` });
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+    }));
+    return button;
+  };
+  const kinds = [["tabelle", "Nur Tabelle"], ["linien", "Linien"], ["saeulen", "Säulen"], ["balken", "Balken"]];
+  const now = kindOf(chosen, r);
+  const select = el("select", {}, ...kinds.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
+  select.addEventListener("change", () => go(layout, select.value === (r.diagramm ?? "tabelle") ? null : select.value));
+  return [el("label", {}, "Diagramm ", select), save("xlsx", "Als Excel-Datei"), save("csv", "Als CSV-Datei"), box];
+}
+
+/** The filter for one `Merkmal`. Its values are asked for when it is opened. */
+function filterBox(name, of, label, range, filters, go) {
+  const now = filters.get(of) ?? [];
+  const box = el("details", { className: "filter" }, el("summary", { textContent: now.length ? "Filter (aktiv)" : "Filter" }));
+  box.addEventListener("toggle", () => attempt(async () => {
+    if (!box.open || box.children.length > 1) return;
+    const { werte, mehr } = await ask("/api/werte", { name, merkmal: of });
+    if (box.children.length > 1) return;
+    const ends = range ? ["von", "bis"].map((end) => el("input", { name: end, placeholder: end, ariaLabel: `${label} ${end}`, value: now.find(([n]) => n === end)?.[1] ?? "" })) : [];
+    const boxes = werte.map(([value, shown]) => {
+      const tick = el("input", { type: "checkbox", value, checked: now.some(([n, v]) => n === "wert" && v === value) });
+      return el("label", {}, tick, ` ${shown}`);
+    });
+    const find = el("input", { type: "search", placeholder: "Suchen", ariaLabel: `${label} suchen` });
+    find.addEventListener("input", () => boxes.forEach((b) => { b.hidden = !b.textContent.toLowerCase().includes(find.value.trim().toLowerCase()); }));
+    const clear = el("button", { type: "button", textContent: "Entfernen", hidden: !now.length });
+    clear.addEventListener("click", () => { filters.delete(of); go(); });
+    const form = el("form", {}, ...ends, ...(boxes.length > 12 ? [find] : []), el("div", { className: "werte" }, ...boxes),
+      ...(mehr ? [el("p", { textContent: "Es gibt noch mehr Werte." })] : []), el("button", { textContent: "Anwenden" }), clear);
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const limits = ends.filter((i) => i.value.trim()).map((i) => [i.name, i.value.trim()]);
+      const ticked = boxes.map((b) => b.firstChild).filter((t) => t.checked).map((t) => ["wert", t.value]);
+      if (limits.length && ticked.length) return say("Wähle entweder von und bis oder einzelne Werte.", true);
+      filters.delete(of);
+      if (limits.length || ticked.length) filters.set(of, [...limits, ...ticked]);
+      go();
+    });
+    box.append(form);
+  }));
+  return box;
+}
+
+const KINDS = ["linien", "saeulen", "balken"];
+/** Which chart is shown: what the reader chose, or what the model says. */
+const kindOf = (chosen, r) => [chosen.get("diagramm"), r.diagramm].find((k) => k === "tabelle" || KINDS.includes(k)) ?? "tabelle";
+
+function tableOf(r) {
   const single = r.kennzahlen.length === 1;
   const top = el("tr", {}, ...r.zeilen.map((z) => head(z, { className: "links" })));
   for (const shown of r.werte) {
@@ -215,9 +317,42 @@ function showReport(r) {
   }
   const lines = r.daten.map(([keys, cells, sum, , node]) =>
     el("tr", { className: sum || node ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c) => el("td", { textContent: c }))));
-  $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines)));
-  pin();
+  const table = el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines));
   foldable(r.daten.map((d, i) => [lines[i], d]), r.hierarchie);
+  return table;
+}
+
+/** Several reports on one page. Each tile is asked for by itself, so one that fails or takes long does not hold up the others. */
+function showOverview(tiles) {
+  $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide]) => {
+    const title = app.berichte.find(([n]) => n === name)?.[1] ?? name;
+    const body = el("div", { className: "leise", textContent: "Wird geladen …" });
+    const about = el("p", { className: "leise" });
+    const tile = el("section", { className: `kachel${wide ? " ganz" : ""}` },
+      el("h3", {}, el("a", { href: address("bericht", name), textContent: title })), about, body);
+    (async () => {
+      const total = kind === "zahl";
+      const r = await ask(total ? "/api/gesamt" : "/api/bericht", { name });
+      about.textContent = r.filter.join(" · ");
+      if (!(total ? r.summen : r.daten).length) body.textContent = "Noch keine Daten.";
+      else if (total) body.replaceWith(el("dl", {}, ...r.summen.map(([label, sum]) => el("div", {}, el("dt", { textContent: label }), el("dd", { textContent: sum || "–" })))));
+      else body.replaceWith(kind === "tabelle" ? el("div", { className: "rahmen" }, tableOf(r)) : chart(kind, name, r));
+    })().catch((e) => {
+      body.className = "fehler";
+      body.textContent = e instanceof TypeError ? "Die Plattform antwortet nicht." : e.message;
+    });
+    return tile;
+  })));
+}
+
+function showReport(name, chosen, r) {
+  $("hinweis").textContent = [r.kennzahlen.join(", ") + (r.spalte ? ` nach ${r.spalte}` : ""), ...r.filter].join(" · ");
+  $("aktionen").replaceChildren(...reportActions(name, chosen, r));
+  if (!r.daten.length) return say("Der Bericht hat noch keine Daten.");
+  const kind = kindOf(chosen, r);
+  const table = el("div", { className: "rahmen" }, tableOf(r));
+  $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r)]), table);
+  pin(table);
 }
 
 const EMPTY = ["", ""];
@@ -365,7 +500,7 @@ function showMask(at, m) {
   replacing = true;
   $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines, bottom)));
   replacing = false;
-  const pinned = pin();
+  const pinned = pin($("inhalt"));
   // Whoever opens the form begins where something can be entered.
   const open = m.spalte ? m.spalten_fest.indexOf(false) : -1;
   if (!at.shown && open > 0) scrolled[0] = top.cells[m.zeilen.length + open].offsetLeft - top.cells[0].offsetLeft - pinned;

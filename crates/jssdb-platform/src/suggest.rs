@@ -443,7 +443,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     let row = traits.iter().min_by_key(fit).filter(|t| !is_date(t) || month.is_none());
     if let (Some(row), false) = (row, sums.is_empty()) {
         let shown: Vec<_> = sums.iter().take(3).map(|m| m.name.as_str()).collect();
-        let column = if month.is_some() { "spalten: monat\n" } else { "" };
+        let column = if month.is_some() { "spalten: monat\ndiagramm: linien\n" } else { "" };
         s.files.push((
             format!("berichte/{name}_bericht.yaml"),
             format!("bericht: {name}_bericht\nsicht: {view}\nzeilen: [{}]\n{column}kennzahlen: {}\n", row.name, list(&shown)),

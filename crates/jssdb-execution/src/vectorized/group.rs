@@ -1,0 +1,803 @@
+//! Grouping. Keys become one integer where `Packing` can do that; other keys are kept
+//! as columns and found through their hash.
+//!
+//! Workers group locally, or scatter rows by key if there are many groups. Then
+//! partitions of the keys are finished independently of each other.
+
+use super::join::{gather, same_cell};
+use super::pack::{Packing, Seen};
+use super::states::GroupState;
+use super::*;
+use std::hash::BuildHasher;
+use std::sync::Arc;
+
+impl<'a> Exec<'a> {
+    pub(super) fn aggregate(
+        &self,
+        node: &Node,
+        keys: &'a [(String, Expr)],
+        aggs: &'a [Aggregate],
+        input: &'a Node,
+    ) -> Result<Vec<Chunk<'a>>> {
+        let schema = self.schema(input)?;
+        let float = |a: &Aggregate| match &a.arg {
+            Some(e) => Ok(expr_field(e, &schema)?.0 == DataType::Float64),
+            None => Ok(false),
+        };
+        let floats = aggs.iter().map(float).collect::<Result<Vec<bool>>>()?;
+        let mut used = vec![false; schema.fields.len()];
+        keys.iter().for_each(|(_, e)| mark(e, &mut used));
+        aggs.iter().filter_map(|a| a.arg.as_ref()).for_each(|e| mark(e, &mut used));
+        let p = self.pipelines(input, &used)?;
+        let types = self.types(node)?;
+        let simd = self.opts.simd;
+        if keys.is_empty() {
+            let mut parts = self.fold(&p, || Totals::new(aggs, &floats, simd))?.into_iter();
+            let mut total = parts.next().expect("at least one worker");
+            parts.for_each(|p| total.merge(p));
+            let one = |(v, t): (Value, &DataType)| from_values(*t, std::iter::once(v));
+            let cols = total.finish()?.into_iter().zip(&types).map(one).collect::<Result<_>>()?;
+            return Ok(vec![Chunk { len: 1, cols, _held: Held::default() }]);
+        }
+        let single_int = keys.len() == 1 && types[0] == DataType::Int64;
+        let packing = Packing::new(keys, &types, input, self);
+        let packing = packing.map(Arc::new);
+        // Direct indexing pays when the slots fit in cache, or when there are
+        // enough rows per slot to repay clearing the array.
+        let input_rows = self.input_rows(&p);
+        let range = packing.as_ref().map_or(u64::MAX, |p| p.size);
+        let bounds = (0, range as i64 - 1);
+        let (threads, small) = (self.opts.threads, range <= 1 << 16 || range <= 1 << 18 && range * 16 <= input_rows as u64);
+        // Partitions that fit in cache once they are grouped.
+        let partitions = |entries: usize| (4 * threads).max(entries >> 16).min(MAX_PARTITIONS);
+        let router = if !small && threads > 1 && range <= 4 * input_rows as u64 {
+            Router::range(bounds, partitions(range as usize))
+        } else {
+            Router::Hash { partitions: partitions(input_rows) }
+        };
+        let arg_types = aggs.iter().map(|a| a.arg.as_ref().map(|e| expr_field(e, &schema)).transpose());
+        let arg_types: Vec<_> = arg_types.map(|t| Ok(t?.map(|t| t.0))).collect::<Result<_>>()?;
+        let key_types: Vec<_> = types[..keys.len()].iter().map(|t| Some(*t)).collect();
+        // From here on, packed keys are one integer key.
+        let key_types = if packing.is_some() { vec![Some(DataType::Int64)] } else { key_types };
+        let new = |dense: Option<(i64, i64)>| {
+            let store = match dense {
+                Some((min, max)) => Store::dense(min, max),
+                None if single_int || packing.is_some() => Store::Ints { index: Slots::new(), keys: Ints::default() },
+                None => Store::Cells { index: Slots::new(), keys: key_types.iter().map(|t| Gathered::new(*t)).collect() },
+            };
+            let states = aggs.iter().zip(&arg_types).map(|(a, t)| GroupState::new(a, *t, simd)).collect();
+            Groups { key_exprs: keys, aggs, packing: packing.clone(), simd, cancel: self.cancel, store, held: self.memory.nothing(), states, ids: vec![], seen: vec![] }
+        };
+        let local = (small || threads == 1 && range <= input_rows as u64).then_some(bounds);
+        let mut parts = self.fold(&p, || Spread {
+            groups: new(local),
+            seen: 0,
+            adaptive: threads > 1 && !small,
+            scattering: matches!(router, Router::Range { .. }),
+            router,
+            types: key_types.iter().chain(&arg_types).copied().collect(),
+            parts: vec![],
+            lists: vec![],
+            hashes: vec![],
+            memory: self.memory,
+            held: self.memory.nothing(),
+            expected: input_rows / threads / router.partitions() * 9 / 8,
+        })?;
+        if parts.len() == 1 && parts[0].parts.is_empty() {
+            return Ok(vec![parts.remove(0).groups.finish(&types)?]);
+        }
+        let merging = parts.iter_mut().map(|p| &mut p.groups);
+        let parts_keys: Vec<Vec<Vector>> = merging.map(|g| g.take_cells(&key_types)).collect();
+        for s in parts.iter_mut().flat_map(|p| &mut p.groups.states) {
+            if let GroupState::SumFloat(s) = s {
+                s.settle();
+            }
+        }
+        // Merge by key partition, so that workers never touch the same group.
+        let found: usize = parts.iter().map(|p| p.groups.len()).sum();
+        let scattered = parts.iter().any(|p| !p.parts.is_empty());
+        let router = if scattered || found >= MIN_PARALLEL_MERGE {
+            router
+        } else {
+            Router::Hash { partitions: 1 }
+        };
+        let n = router.partitions();
+        let mut rows: Vec<Vec<(Vec<Gathered>, Held)>> = (0..n).map(|_| vec![]).collect();
+        for p in &mut parts {
+            for (cols, r) in p.parts.drain(..).zip(&mut rows) {
+                let held = p.held.split(cols.iter().map(Gathered::bytes).sum());
+                r.push((cols, held));
+            }
+        }
+        let rows: Vec<_> = rows.into_iter().map(std::sync::Mutex::new).collect();
+        let workers = threads.min(n);
+        let _routes = self.memory.hold(found * 4)?;
+        let routes = parallel(workers, |w| {
+            let mine = parts.iter().zip(&parts_keys).skip(w).step_by(workers);
+            mine.map(|(p, k)| p.groups.route(k, router)).collect::<Result<Vec<_>>>()
+        })?;
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut out = Vec::new();
+            loop {
+                let part = next.fetch_add(1, Ordering::Relaxed);
+                if part >= n {
+                    return Ok(out);
+                }
+                let mut g = new(router.bounds(part));
+                for (i, (p, k)) in parts.iter().zip(&parts_keys).enumerate() {
+                    g.merge(&p.groups, k, &routes[i % workers][i / workers][part])?;
+                }
+                let mine = std::mem::take(&mut *rows[part].lock().expect("no worker panicked"));
+                for (cols, _held) in mine {
+                    g.absorb(cols, &key_types, &arg_types, self.opts.batch)?;
+                }
+                out.push(g.finish(&types)?);
+            }
+        };
+        let done = spread(workers, &|| next.load(Ordering::Relaxed) < n, &work);
+        Ok(done.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
+    }
+}
+
+/// Fewer groups than this merge faster on one thread than on several.
+const MIN_PARALLEL_MERGE: usize = 20_000;
+/// More would make scattering slow: each partition is written to in turn.
+const MAX_PARTITIONS: usize = 128;
+
+/// The same on every worker, unlike the hashes of their tables.
+const SHARED: IntHash = IntHash(0x2545_f491_4f6c_dd1d);
+
+/// Finds a group by the hash of its key. Open addressing; a slot holds the high half of
+/// the hash, which also decides where to look first, and the group id plus one.
+struct Slots {
+    slots: Vec<u64>,
+    used: usize,
+    hash: IntHash,
+}
+
+/// The part of a hash that a slot keeps. Unit tests drop most of it, so that different
+/// keys often look alike.
+const KEPT: u64 = if cfg!(test) { 0x7 << 61 } else { (u32::MAX as u64) << 32 };
+
+impl Slots {
+    fn new() -> Self {
+        Slots { slots: vec![0; 64], used: 0, hash: IntHash::new() }
+    }
+
+    /// Groups that fit while a third of the slots stays free, so that searches are short.
+    fn capacity(&self) -> usize {
+        self.slots.len() / 3 * 2
+    }
+
+    fn size_for(groups: usize) -> usize {
+        (groups + groups / 2 + 3).next_power_of_two()
+    }
+
+    /// The group with this hash for which `same` holds, or else `fresh`, which is added.
+    #[inline]
+    fn locate(&mut self, h: u64, fresh: u32, mut same: impl FnMut(u32) -> bool) -> u32 {
+        let h = h & KEPT;
+        let mask = self.slots.len() - 1;
+        let mut at = (h >> (64 - self.slots.len().trailing_zeros())) as usize;
+        loop {
+            let slot = self.slots[at];
+            if slot as u32 == 0 {
+                self.slots[at] = h | (u64::from(fresh) + 1);
+                self.used += 1;
+                if self.used >= self.capacity() {
+                    self.grow(2 * self.slots.len());
+                }
+                return fresh;
+            }
+            let id = slot as u32 - 1;
+            if slot & !LOW_HALF == h && same(id) {
+                return id;
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, size: usize) {
+        let old = std::mem::replace(&mut self.slots, vec![0; size]);
+        for slot in old.into_iter().filter(|s| *s != 0) {
+            let mut at = (slot >> (64 - size.trailing_zeros())) as usize;
+            while self.slots[at] != 0 {
+                at = (at + 1) & (size - 1);
+            }
+            self.slots[at] = slot;
+        }
+    }
+}
+
+const LOW_HALF: u64 = u32::MAX as u64;
+
+/// Integer keys in the order of their groups. NULL has a zero here.
+#[derive(Default)]
+struct Ints {
+    keys: Vec<i64>,
+    /// The group of NULL.
+    null: Option<u32>,
+}
+
+impl Ints {
+    fn get(&self, g: usize) -> Option<i64> {
+        (self.null != Some(g as u32)).then(|| self.keys[g])
+    }
+}
+
+/// The keys of the groups and how to find them.
+enum Store<'a> {
+    /// Slot `key - min` holds the group id plus one; 0 is empty.
+    Dense { min: i64, slots: Vec<u32>, keys: Ints },
+    Ints { index: Slots, keys: Ints },
+    Cells { index: Slots, keys: Vec<Gathered<'a>> },
+}
+
+impl Store<'_> {
+    fn dense(min: i64, max: i64) -> Self {
+        let slots = vec![0; (max as i128 - min as i128) as usize + 1];
+        Store::Dense { min, slots, keys: Ints::default() }
+    }
+}
+
+/// Call `f` with row and key of each live row.
+#[inline(always)]
+fn each_key(v: &Vector, live: &[u64], mut f: impl FnMut(usize, Option<i64>)) {
+    match v {
+        Vector { data: Data::I64(d), valid: None } => k::for_each_set(live, |i| f(i, Some(d[i]))),
+        v => k::for_each_set(live, |i| f(i, int_at(v, i))),
+    }
+}
+
+/// Hash the keys of the live rows. Equal keys, of which NULL is one, have equal hashes.
+fn hash_cells(keys: &[Vector], len: usize, live: &[u64], hash: &IntHash, out: &mut Vec<u64>) {
+    use std::hash::Hasher;
+    out.clear();
+    out.resize(len, hash.0);
+    for v in keys {
+        let valid = active(live, &v.valid);
+        macro_rules! feed {
+            (|$h:ident, $i:ident| $e:expr) => {
+                k::for_each_set(&valid, |$i| {
+                    let mut $h = IntHasher(out[$i]);
+                    $e;
+                    out[$i] = $h.finish();
+                })
+            };
+        }
+        match &v.data {
+            Data::I64(d) => feed!(|h, i| h.write_i64(d[i])),
+            Data::ConstI64(c) => feed!(|h, i| h.write_i64(*c)),
+            Data::F64(d) => feed!(|h, i| h.write_u64(canonical_f64(d[i]).to_bits())),
+            Data::ConstF64(c) => feed!(|h, i| h.write_u64(canonical_f64(*c).to_bits())),
+            Data::Bool(b) => feed!(|h, i| h.write_u64(u64::from(get_bit(b, i)))),
+            d => feed!(|h, i| h.write(d.text(i).as_bytes())),
+        }
+        if v.valid.is_some() {
+            // Without this, (NULL, 1) and (1, NULL) would always collide.
+            let missing = zip(live, &valid, |l, v| l & !v);
+            k::for_each_set(&missing, |i| out[i] = out[i].rotate_left(23) ^ 0x9e37_79b9_7f4a_7c15);
+        }
+    }
+}
+
+fn pick<'a>(v: &Vector<'a>, rows: &[u32]) -> Vector<'a> {
+    let ty = match v.data {
+        Data::I64(_) | Data::ConstI64(_) => DataType::Int64,
+        Data::F64(_) | Data::ConstF64(_) => DataType::Float64,
+        Data::Bool(_) => DataType::Bool,
+        _ => DataType::Utf8,
+    };
+    gather(v, Some(ty), rows)
+}
+
+/// Whether two rows have the same key.
+#[inline]
+fn same_key(a: &[Vector], i: usize, b: &[Vector], j: usize) -> bool {
+    let null = |v: &Vector, i: usize| v.valid.as_ref().is_some_and(|b| !get_bit(b, i));
+    a.iter().zip(b).all(|(a, b)| match (null(a, i), null(b, j)) {
+        (false, false) => same_cell(a, i, b, j),
+        (x, y) => x == y,
+    })
+}
+
+impl Gathered<'_> {
+    /// Whether the key cell in row `g` equals that in row `i` of `v`.
+    #[inline]
+    fn holds(&self, g: usize, v: &Vector, i: usize) -> bool {
+        let (mine, other) = (self.valid.get(g) == Some(&false), v.valid.as_ref().is_some_and(|b| !get_bit(b, i)));
+        if mine || other {
+            return mine == other;
+        }
+        let same = |x: f64, y: f64| canonical_f64(x).to_bits() == canonical_f64(y).to_bits();
+        match (&self.data, &v.data) {
+            (Data::I64(a), Data::I64(b)) => a[g] == b[i],
+            (Data::I64(a), Data::ConstI64(b)) => a[g] == *b,
+            (Data::I64(a), Data::Bool(b)) => (a[g] != 0) == get_bit(b, i),
+            (Data::F64(a), Data::F64(b)) => same(a[g], b[i]),
+            (Data::F64(a), Data::ConstF64(b)) => same(a[g], *b),
+            (Data::Dict(a, d), Data::Dict(b, e)) if std::ptr::eq(*d, *e) => a[g] == b[i],
+            (a, b) => a.text(g) == b.text(i),
+        }
+    }
+}
+
+struct Groups<'a> {
+    key_exprs: &'a [(String, Expr)],
+    aggs: &'a [Aggregate],
+    /// How the one key in `store` was made of `key_exprs`.
+    packing: Option<Arc<Packing<'a>>>,
+    simd: SimdLevel,
+    cancel: &'a Cancel,
+    store: Store<'a>,
+    held: Held<'a>,
+    states: Vec<GroupState>,
+    ids: Vec<u32>,
+    seen: Vec<Seen<'a>>,
+}
+
+impl<'a> Groups<'a> {
+    fn len(&self) -> usize {
+        match &self.store {
+            Store::Dense { keys, .. } | Store::Ints { keys, .. } => keys.keys.len(),
+            Store::Cells { keys, .. } => keys[0].len,
+        }
+    }
+
+    /// Before up to `more` new groups: grow what is full. Small tables just grow, so that
+    /// a query with few groups keeps small arrays.
+    fn reserve(&mut self, more: usize) -> Result<()> {
+        let len = self.len();
+        if len < BATCH {
+            return Ok(());
+        }
+        if let Store::Ints { index, .. } | Store::Cells { index, .. } = &mut self.store
+            && index.capacity() <= len + more
+        {
+            let (old, new) = (index.slots.len(), Slots::size_for(len + more).max(2 * index.slots.len()));
+            self.held.add(8 * new)?;
+            index.grow(new);
+            self.held.sub(8 * old);
+        }
+        match &mut self.store {
+            Store::Dense { keys, .. } | Store::Ints { keys, .. } => reserve(&mut keys.keys, more, &mut self.held)?,
+            Store::Cells { keys, .. } => keys.iter_mut().try_for_each(|k| k.reserve(more, &mut self.held))?,
+        }
+        self.states.iter_mut().try_for_each(|s| s.reserve(more, &mut self.held))
+    }
+
+    /// Count what the groups hold by now.
+    fn count(&mut self) -> Result<()> {
+        let store = match &self.store {
+            Store::Dense { slots, keys, .. } => 4 * slots.capacity() + 8 * keys.keys.capacity(),
+            Store::Ints { index, keys } => 8 * index.slots.capacity() + 8 * keys.keys.capacity(),
+            Store::Cells { index, keys } => 8 * index.slots.capacity() + keys.iter().map(Gathered::bytes).sum::<usize>(),
+        };
+        let states: usize = self.states.iter().map(GroupState::bytes).sum();
+        self.held.set(store + states)
+    }
+
+    /// The group of an integer key. The caller adds the states of new groups.
+    #[inline]
+    fn locate_int(&mut self, key: Option<i64>) -> u32 {
+        let (Store::Dense { keys, .. } | Store::Ints { keys, .. }) = &mut self.store else { unreachable!("integer keys") };
+        let fresh = keys.keys.len() as u32;
+        let Some(key) = key else {
+            if keys.null.is_none() {
+                keys.null = Some(fresh);
+                keys.keys.push(0);
+            }
+            return keys.null.unwrap_or(fresh);
+        };
+        let id = match &mut self.store {
+            Store::Dense { min, slots, .. } => {
+                let slot = &mut slots[(key as u64).wrapping_sub(*min as u64) as usize];
+                if *slot == 0 {
+                    *slot = fresh + 1;
+                }
+                *slot - 1
+            }
+            Store::Ints { index, keys } => {
+                let null = keys.null;
+                index.locate(index.hash.hash_one(key), fresh, |id| keys.keys[id as usize] == key && null != Some(id))
+            }
+            Store::Cells { .. } => unreachable!("integer keys"),
+        };
+        if id == fresh {
+            let (Store::Dense { keys, .. } | Store::Ints { keys, .. }) = &mut self.store else { unreachable!("integer keys") };
+            keys.keys.push(key);
+        }
+        id
+    }
+
+    /// Set the group of each live row in `ids`, which has room for all rows.
+    fn locate(&mut self, kv: &[Vector<'a>], live: &[u64], ids: &mut [u32]) {
+        let before = self.len();
+        if let Store::Cells { index, keys } = &mut self.store {
+            let mut hashes = vec![];
+            hash_cells(kv, ids.len(), live, &index.hash, &mut hashes);
+            // Keys of new groups are stored at the end, all at once.
+            let mut fresh: Vec<u32> = vec![];
+            k::for_each_set(live, |i| {
+                let next = (before + fresh.len()) as u32;
+                ids[i] = index.locate(hashes[i], next, |id| match (id as usize).checked_sub(before) {
+                    None => keys.iter().zip(kv).all(|(k, v)| k.holds(id as usize, v, i)),
+                    Some(new) => same_key(kv, i, kv, fresh[new] as usize),
+                });
+                if ids[i] == next {
+                    fresh.push(i as u32);
+                }
+            });
+            if !fresh.is_empty() {
+                keys.iter_mut().zip(kv).for_each(|(k, v)| k.append(v, &fresh));
+            }
+        } else if let (Store::Dense { min, slots, keys }, Vector { data: Data::I64(d), valid: None }) = (&mut self.store, &kv[0]) {
+            let d = &d[..ids.len()];
+            k::for_each_set(live, |i| {
+                let slot = &mut slots[(d[i] as u64).wrapping_sub(*min as u64) as usize];
+                if *slot == 0 {
+                    keys.keys.push(d[i]);
+                    *slot = keys.keys.len() as u32;
+                }
+                ids[i] = *slot - 1;
+            });
+        } else {
+            each_key(&kv[0], live, |i, key| ids[i] = self.locate_int(key));
+        }
+        self.add_states(before);
+    }
+
+    fn add_states(&mut self, before: usize) {
+        for _ in before..self.len() {
+            self.states.iter_mut().for_each(GroupState::push);
+        }
+    }
+
+    /// Take the keys out if they are columns, to look up many at once. Their memory
+    /// stays counted.
+    fn take_cells(&mut self, types: &[Option<DataType>]) -> Vec<Vector<'a>> {
+        let Store::Cells { keys, .. } = &mut self.store else { return vec![] };
+        let one = |(k, t): (&mut Gathered<'a>, &Option<DataType>)| {
+            // The length still tells the number of groups.
+            let left = Gathered { len: k.len, ..Gathered::new(None) };
+            std::mem::replace(k, left).finish(*t)
+        };
+        keys.iter_mut().zip(types).map(one).collect()
+    }
+
+    /// Group ids by partition. Equal keys land in equal partitions everywhere. `cells`
+    /// are the keys if they were taken out.
+    fn route(&self, cells: &[Vector], router: Router) -> Result<Vec<Vec<u32>>> {
+        let mut out = vec![Vec::new(); router.partitions()];
+        let mut hashes = vec![];
+        if !cells.is_empty() && router.partitions() > 1 {
+            hash_cells(cells, self.len(), &ones(self.len()), &SHARED, &mut hashes);
+        }
+        for g in 0..self.len() {
+            self.cancel.check_at(g)?;
+            let part = match &self.store {
+                Store::Dense { keys, .. } | Store::Ints { keys, .. } => router.int(keys.get(g)),
+                Store::Cells { .. } => hashes.get(g).map_or(0, |h| router.hashed(*h)),
+            };
+            out[part].push(g as u32);
+        }
+        Ok(out)
+    }
+
+    /// Fold the listed groups of another worker into this table. `cells` are its keys if
+    /// they were taken out.
+    fn merge(&mut self, other: &Self, cells: &[Vector<'a>], groups: &[u32]) -> Result<()> {
+        let mut ids = vec![];
+        for some in groups.chunks(BATCH) {
+            self.cancel.check()?;
+            self.count()?;
+            self.reserve(some.len())?;
+            ids.clear();
+            match &other.store {
+                Store::Dense { keys, .. } | Store::Ints { keys, .. } => {
+                    let before = self.len();
+                    ids.extend(some.iter().map(|g| self.locate_int(keys.get(*g as usize))));
+                    self.add_states(before);
+                }
+                Store::Cells { .. } => {
+                    ids.resize(some.len(), 0);
+                    let part: Vec<_> = cells.iter().map(|v| pick(v, some)).collect();
+                    self.locate(&part, &ones(some.len()), &mut ids);
+                }
+            }
+            for (s, o) in self.states.iter_mut().zip(&other.states) {
+                ids.iter().zip(some).for_each(|(id, g)| s.merge(*id as usize, o, *g as usize));
+            }
+        }
+        self.count()
+    }
+
+    fn finish(mut self, types: &[DataType]) -> Result<Chunk<'a>> {
+        let (len, width) = (self.len(), self.key_exprs.len());
+        self.held.add(len * types.iter().map(|t| Gathered::width(Some(*t))).sum::<usize>())?;
+        self.cancel.check()?;
+        let key_types: Vec<_> = types[..width].iter().map(|t| Some(*t)).collect();
+        let mut cols = self.take_cells(&key_types);
+        if let Store::Dense { keys, .. } | Store::Ints { keys, .. } = self.store {
+            cols = match (&self.packing, keys.null) {
+                (Some(p), _) => p.unpack(keys.keys),
+                (None, null) => {
+                    let valid = null.map(|n| k::pack(len, |i| i != n as usize).into());
+                    vec![Vector { data: Data::I64(keys.keys.into()), valid }]
+                }
+            };
+        }
+        for c in &mut cols {
+            match &mut c.data {
+                Data::F64(d) => d.to_mut().iter_mut().for_each(|x| *x = canonical_f64(*x)),
+                Data::ConstF64(x) => *x = canonical_f64(*x),
+                _ => {}
+            }
+        }
+        for (s, t) in self.states.into_iter().zip(&types[width..]) {
+            cols.push(s.finish(*t, self.cancel)?);
+        }
+        self.held.set(cols.iter().map(Vector::bytes).sum())?;
+        Ok(Chunk { len, cols, _held: self.held })
+    }
+}
+
+type Inputs<'a> = (Vec<Vector<'a>>, Vec<Option<Vector<'a>>>);
+
+impl<'a> Groups<'a> {
+    /// Evaluate the keys and aggregate arguments of a batch.
+    fn inputs(&mut self, b: &Batch<'a>) -> Result<Inputs<'a>> {
+        let ev = Eval { batch: b, sel: &b.sel, simd: self.simd };
+        let mut keys = self.key_exprs.iter().map(|(_, e)| ev.eval(e)).collect::<Result<Vec<_>>>()?;
+        if let Some(p) = &self.packing {
+            keys = vec![p.pack(&keys, &b.sel, b.len, &mut self.seen)];
+        }
+        let args = self.aggs.iter().map(|a| a.arg.as_ref().map(|e| ev.eval(e)).transpose());
+        Ok((keys, args.collect::<Result<_>>()?))
+    }
+
+    fn update(&mut self, len: usize, sel: &[u64], (kv, args): &Inputs<'a>) -> Result<()> {
+        let mut ids = std::mem::take(&mut self.ids);
+        ids.clear();
+        ids.resize(len, 0);
+        self.reserve(k::count(sel) as usize)?;
+        self.locate(kv, sel, &mut ids);
+        for (state, arg) in self.states.iter_mut().zip(args) {
+            match arg {
+                None => state.update(None, sel, &ids),
+                Some(v) => state.update(Some(v), &active(sel, &v.valid), &ids),
+            }
+        }
+        self.ids = ids;
+        self.count()
+    }
+
+    /// Aggregate rows that a worker scattered into this partition.
+    fn absorb(
+        &mut self,
+        cols: Vec<Gathered<'a>>,
+        keys: &[Option<DataType>],
+        args: &[Option<DataType>],
+        batch: usize,
+    ) -> Result<()> {
+        let len = cols[0].len;
+        let types = keys.iter().chain(args);
+        let cols: Vec<Vector> = cols.into_iter().zip(types).map(|(g, t)| g.finish(*t)).collect();
+        // Rows were scattered because about every second one is a new group.
+        if let Store::Ints { index, .. } | Store::Cells { index, .. } = &mut self.store
+            && index.slots.len() < Slots::size_for(len)
+            && self.held.add(8 * Slots::size_for(len)).is_ok()
+        {
+            index.grow(Slots::size_for(len));
+        }
+        for start in (0..len).step_by(batch) {
+            self.cancel.check()?;
+            let n = batch.min(len - start);
+            let (k, a) = cols.split_at(keys.len());
+            let k = k.iter().map(|v| v.slice(start, n)).collect();
+            let a = a.iter().zip(args).map(|(v, t)| t.map(|_| v.slice(start, n))).collect();
+            self.update(n, &ones(n), &(k, a))?;
+        }
+        Ok(())
+    }
+}
+
+/// Assigns keys to partitions, identically on every worker.
+#[derive(Clone, Copy)]
+enum Router {
+    Hash { partitions: usize },
+    /// Partition `(key - min) >> shift`, so each covers a small dense range.
+    Range { min: i64, max: i64, shift: u32 },
+}
+
+impl Router {
+    fn range((min, max): (i64, i64), at_most: usize) -> Self {
+        let span = max.wrapping_sub(min) as u64;
+        let shift = (0..64).find(|s| (span >> s) < at_most as u64).expect("span >> 63 < 2");
+        Router::Range { min, max, shift }
+    }
+    fn partitions(self) -> usize {
+        match self {
+            Router::Hash { partitions } => partitions,
+            Router::Range { min, max, shift } => (max.wrapping_sub(min) as u64 >> shift) as usize + 1,
+        }
+    }
+    /// Key bounds of a partition, for direct indexing.
+    fn bounds(self, part: usize) -> Option<(i64, i64)> {
+        let Router::Range { min, max, shift } = self else { return None };
+        let low = min as i128 + ((part as i128) << shift);
+        let high = (low + (1i128 << shift) - 1).min(max as i128);
+        Some((low as i64, high as i64))
+    }
+    #[inline]
+    fn int(self, key: Option<i64>) -> usize {
+        match self {
+            Router::Hash { .. } => {
+                self.hashed(SHARED.hash_one(key.unwrap_or(0) ^ i64::from(key.is_none())))
+            }
+            Router::Range { min, shift, .. } => {
+                key.map_or(0, |k| (k.wrapping_sub(min) as u64 >> shift) as usize)
+            }
+        }
+    }
+    /// For a hash that is the same on every worker.
+    #[inline]
+    fn hashed(self, h: u64) -> usize {
+        (((h >> 32) * self.partitions() as u64) >> 32) as usize
+    }
+}
+
+/// Grouping state of one worker. It aggregates locally while that reduces the
+/// data. With about as many groups as rows it does not; rows are then only
+/// scattered by key partition, and each partition is aggregated once.
+struct Spread<'a> {
+    groups: Groups<'a>,
+    seen: usize,
+    adaptive: bool,
+    scattering: bool,
+    router: Router,
+    /// Keys, then aggregate arguments; `None` for COUNT(*).
+    types: Vec<Option<DataType>>,
+    parts: Vec<Vec<Gathered<'a>>>,
+    lists: Vec<Vec<u32>>,
+    hashes: Vec<u64>,
+    memory: &'a Memory,
+    /// The memory of `parts`.
+    held: Held<'a>,
+    /// Rows to expect per partition and worker.
+    expected: usize,
+}
+
+/// Local groups must at least outgrow the cache before scattering is considered.
+const MIN_SCATTER_GROUPS: usize = 32_768;
+
+impl<'a> Partial<'a> for Spread<'a> {
+    fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
+        let inputs = self.groups.inputs(b)?;
+        let n = k::count(&b.sel) as usize;
+        self.seen += n;
+        // Leave half of the memory for the groups. Beyond that, group locally, which
+        // needs less if there are few groups after all.
+        let width: usize = self.types.iter().map(|t| Gathered::width(*t)).sum();
+        let first = if self.parts.is_empty() { self.router.partitions() * self.expected * width } else { 0 };
+        let room = self.memory.has_plenty(first) && (first == 0 || self.held.set(first).is_ok());
+        if !self.scattering || !room {
+            self.groups.update(b.len, &b.sel, &inputs)?;
+            let groups = self.groups.len();
+            self.scattering |=
+                self.adaptive && groups > MIN_SCATTER_GROUPS && groups * 2 > self.seen;
+            return Ok(());
+        }
+        if self.parts.is_empty() {
+            let row = || self.types.iter().map(|t| Gathered::with_capacity(*t, self.expected)).collect();
+            self.parts = (0..self.router.partitions()).map(|_| row()).collect();
+            self.lists = vec![vec![]; self.parts.len()];
+        }
+        let (kv, args) = &inputs;
+        let (router, lists) = (self.router, &mut self.lists);
+        if matches!(self.groups.store, Store::Cells { .. }) {
+            hash_cells(kv, b.len, &b.sel, &SHARED, &mut self.hashes);
+            let hashes = &self.hashes;
+            k::for_each_set(&b.sel, |i| lists[router.hashed(hashes[i])].push(i as u32));
+        } else {
+            each_key(&kv[0], &b.sel, |i, key| lists[router.int(key)].push(i as u32));
+        }
+        let mut parts = lists.iter().zip(&mut self.parts);
+        let held = &mut self.held;
+        if parts.any(|(rows, cols)| cols.iter_mut().any(|g| g.reserve(rows.len(), held).is_err())) {
+            lists.iter_mut().for_each(Vec::clear);
+            return self.groups.update(b.len, &b.sel, &inputs);
+        }
+        for (rows, cols) in lists.iter_mut().zip(&mut self.parts) {
+            if rows.is_empty() {
+                continue;
+            }
+            let vectors = kv.iter().map(Some).chain(args.iter().map(Option::as_ref));
+            for (g, v) in cols.iter_mut().zip(vectors) {
+                if let Some(v) = v {
+                    g.append(v, rows);
+                }
+            }
+            rows.clear();
+        }
+        self.held.set(self.parts.iter().flatten().map(Gathered::bytes).sum())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tests that time whole queries cannot tell which loop noticed the token.
+    #[test]
+    fn a_fired_token_stops_every_step_of_a_grouping() {
+        let (live, fired) = (Cancel::new(), Cancel::new());
+        fired.cancel();
+        let ints = || (0..10).map(Value::Int64);
+        assert!(long_column(DataType::Int64, ints(), &live).is_ok());
+        // Above all it must not return the values up to the check.
+        assert_eq!(long_column(DataType::Int64, ints(), &fired).err(), Some(Error::Cancelled));
+
+        let keys = [("k".to_string(), Expr::Column(0))];
+        let aggs = [Aggregate { name: "s".into(), func: AggFunc::Sum, arg: Some(Expr::Column(0)) }];
+        let types = [DataType::Int64; 2];
+        let (key, arg) = ([Some(types[0])], [Some(types[1])]);
+        let column = || {
+            let mut g = Gathered::new(key[0]);
+            g.append(&from_values(types[0], ints()).unwrap(), &(0..10).collect::<Vec<_>>());
+            g
+        };
+        let memory = Memory::new(crate::Limits::default());
+        let groups = |cancel| {
+            let simd = SimdLevel::Portable;
+            let (store, states) = (Store::Ints { index: Slots::new(), keys: Ints::default() }, vec![GroupState::new(&aggs[0], arg[0], simd)]);
+            Groups { key_exprs: &keys, aggs: &aggs, packing: None, simd, cancel, store, held: memory.nothing(), states, ids: vec![], seen: vec![] }
+        };
+        for (cancel, want) in [(&live, None), (&fired, Some(Error::Cancelled))] {
+            let mut full = groups(&live);
+            full.absorb(vec![column(), column()], &key, &arg, BATCH).unwrap();
+            assert_eq!(full.len(), 10);
+            let mut other = groups(cancel);
+            assert_eq!(other.absorb(vec![column(), column()], &key, &arg, BATCH).err(), want);
+            assert_eq!(other.merge(&full, &[], &[0, 1]).err(), want);
+            full.cancel = cancel;
+            assert_eq!(full.route(&[], Router::Hash { partitions: 2 }).err(), want);
+            assert_eq!(full.finish(&types).err(), want);
+        }
+    }
+
+    /// Most of a hash is dropped here, so nearly all keys look alike at first.
+    #[test]
+    fn keys_with_equal_half_hashes_are_told_apart() {
+        let cancel = Cancel::new();
+        let memory = Memory::new(crate::Limits::default());
+        let text = |i: i64| if i % 100 == 7 { Value::Null } else { Value::Utf8(format!("k{}", i % 300)) };
+        let float = |i: i64| Value::Float64([0.0, -0.0, f64::NAN][(i % 3) as usize]);
+        let kv = vec![from_values(DataType::Utf8, (0..600).map(text)).unwrap(), from_values(DataType::Float64, (0..600).map(float)).unwrap()];
+        let keys = [("t".to_string(), Expr::Column(0)), ("f".to_string(), Expr::Column(1))];
+        let aggs = [Aggregate { name: "n".into(), func: AggFunc::Count, arg: None }];
+        let new = || Groups {
+            key_exprs: &keys, aggs: &aggs, packing: None, simd: SimdLevel::Portable, cancel: &cancel,
+            store: Store::Cells { index: Slots::new(), keys: vec![Gathered::new(Some(DataType::Utf8)), Gathered::new(Some(DataType::Float64))] },
+            held: memory.nothing(), states: vec![GroupState::new(&aggs[0], None, SimdLevel::Portable)], ids: vec![], seen: vec![],
+        };
+        // The floats repeat with the texts, except that 3 rows with NULL become 2 groups.
+        let groups = 297 + 2;
+        let mut one = new();
+        one.update(600, &ones(600), &(kv, vec![None])).unwrap();
+        assert_eq!(one.len(), groups);
+        let cells = one.take_cells(&[Some(DataType::Utf8), Some(DataType::Float64)]);
+        let mut other = new();
+        for _ in 0..2 {
+            other.merge(&one, &cells, &(0..groups as u32).collect::<Vec<_>>()).unwrap();
+        }
+        let chunk = other.finish(&[DataType::Utf8, DataType::Float64, DataType::Int64]).unwrap();
+        let counts: Vec<_> = (0..chunk.len).map(|i| chunk.cols[2].value(i)).collect();
+        assert_eq!(chunk.len, groups);
+        let total: i64 = counts.iter().map(|c| if let Value::Int64(n) = c { *n } else { 0 }).sum();
+        assert_eq!(total, 1200);
+    }
+}

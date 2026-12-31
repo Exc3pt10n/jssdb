@@ -157,6 +157,19 @@ all together would make it depend on the neighbours whether a query fails.
 from, here that of the exact sums, for one float each. Grouping 400,000 rows into as many groups on 8
 threads held 251 MiB at its peak, and holds 91 now.
 
+**Kept: packed grouping keys.** Two keys used to be encoded as bytes and hashed for each row. As one integer
+they index an array: `(product, month)` fell from 109 to about 15 ms on 4 threads of a cloud machine, and a
+grouping with nearly as many groups as rows from 4.5 s to 0.2 s. The idea comes from the `packed` prototype
+in `jssdb-experiment`; see [results](performance-results.md#grouping).
+
+**Kept: multiplying instead of dividing** when packed keys are taken apart, which with millions of groups
+costs one step per key and group.
+
+**Kept: reading unions without a copy.** Together with numbering the texts of small plain columns, a grouping over
+a union fell from 110 to about 15 ms.
+
+**No clear gain: 32, 64 or 256 partitions** instead of 128. One query got faster, another slower.
+
 **Rejected: other batch sizes.** 1024, 2048 and 4096 rows made no difference.
 
 **Reverted: `as_chunks` in the AVX2 kernels.** Suggested by the linter, it made `sum_int` 40% and
