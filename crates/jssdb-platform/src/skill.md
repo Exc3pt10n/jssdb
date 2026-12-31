@@ -10,9 +10,9 @@ description: Datenmodell, Berichte und Dashboards dieses JSSDB-Projekts anlegen 
 ## So gehst du vor
 
 1. Such zuerst, was es schon gibt: `jssdb app suche . Umsatz Region Monat` mit den Wörtern des Wunsches (alles zeigt `jssdb app katalog .`). Erweitere das Vorhandene nach den Schritten, die sie nennt, statt daneben Neues zu bauen. Bevor du etwas änderst oder löschst, zeigt `jssdb app verwendung . NAME`, was davon abhängt.
-2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Bei SAP-Dateien wie HRP1001 und PA0002 im selben Ordner genügt ein Aufruf für alle. Das legt ein passendes Modell an, auch mit Gültigkeit, Hierarchien und Ketten von Beziehungen, und überschreibt nichts. Stell dem Nutzer die Fragen, die der Befehl ausgibt, und rate die Antworten nicht. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
+2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Bei SAP-Dateien wie HRP1001 und PA0002 im selben Ordner genügt ein Aufruf für alle. Das legt ein passendes Modell an, auch mit Gültigkeit, Hierarchien und Ketten von Beziehungen. Passt die Datei zu dem, was es gibt, erweitert es das. Stell dem Nutzer die Fragen des Befehls, statt zu raten. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
 3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Behebe alle Meldungen. Ein `Hinweis` ist kein Fehler, macht das Ergebnis aber lesbarer.
-4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde. Zeig es dem Nutzer.
+4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde und welche Berichte das trifft. Zeig es dem Nutzer.
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
 6. `jssdb app bericht . NAME` zeigt einen Bericht. Vergleiche eine Summe mit der Quelle.
 

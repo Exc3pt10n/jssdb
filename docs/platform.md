@@ -21,7 +21,7 @@ jssdb app nutzer     verkauf anna --rollen vertrieb   let somebody sign in, with
 jssdb app starten    verkauf                reports and planning in the browser, until Ctrl+C
 ```
 
-`vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. It never overwrites a file. Run it again with another file and the same project to add tables; `Merkmale` with the same name and type are shared.
+`vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. Run it again with another file and the same project to add tables, or to [extend those that are there](#new-files-for-a-model-that-is-there); `Merkmale` with the same name and type are shared.
 
 It also looks for columns that mean the same under another name, such as `Kunde` in the orders and `Kunden-Nr` in the file of the customers, by comparing the values with those in the files of the project. If at least three values and nine tenths of the smaller set are equal and the names are similar, the column gets the name of the `Merkmal`, and `vorschlag` says so. If only the values or only the names speak for it, or two columns match the same `Merkmal`, it asks and says what to change. Not compared are `Kennzahlen`, dates, tables from databases (there only similar names lead to a question) and files with more than 100 MB altogether.
 
@@ -66,6 +66,46 @@ Davon hängt ab:
 ```
 
 Queries are followed column by column. A column in a condition or in a join decides which rows there are, so everything that comes from the table depends on it. Roles that may see all reports (`alle`) are not listed. All three also work while the model has mistakes, and say so.
+
+### New files for a model that is there
+
+`vorschlag` first looks whether a file belongs to something that the model has:
+
+| The file | What `vorschlag` does |
+|---|---|
+| fits a table of the kind `rohdaten`, with the same columns | says so and creates nothing: it is one more delivery |
+| fits one and has more columns | adds them to it, to the table computed from it and to the query between them |
+| has one row per value of a `Merkmal` that has no `stammdaten` | makes the new table its `stammdaten` |
+| the same, but there are `stammdaten` already | adds the new columns to them, with a `LEFT JOIN` around their query |
+| has figures and shares a `Merkmal` with a view | creates tables and asks whether they belong into that view, so that one report shows both |
+
+It only adds lines to files and prints each of them under `Ergänzt:`. If the model would have mistakes afterwards, everything stays as it was, and a question says what to add by hand. That is also so for queries that sum up, because only a person knows how the new column goes along. A delivery in `daten/` is never replaced. `--name` with another name leads to a model of its own.
+
+### What a change touches
+
+After the rows, `jssdb app vorschau` tells how the model differs from that of the last run, and so does the preview of `jssdb app ausliefern`:
+
+```
+Geändert seit dem letzten Lauf:
+  Tabelle bestellungen: neu gewicht_kg; anders berechnet umsatz
+Davon betroffen, bitte ansehen:
+  Tabelle monatswerte, nur umsatz: umrechnungen/monatswerte.sql:1
+  Bericht nach_region: berichte/nach_region.yaml:6 (über shop)
+```
+
+Columns that are only new touch nothing that is there. A query is compared column by column if just its `SELECT` list changed. If something behind `FROM` changed, all its columns count as others. Loaded data and entered plan values stay: a run refuses a change that would lose deliveries which are only in the database, or entries of a planning. What is taken out of the model stays in the database.
+
+### What is there twice
+
+`pruefen` and `katalog` point out, as hints and not as errors:
+
+- two tables of the kind `rohdaten` that read the same file or ask a database the same,
+- two tables with the same key that say the same about it, unless one is computed from the other,
+- a figure that two tables compute in different ways from the same `rohdaten`, such as with and without tax,
+- one column that is a `Merkmal` here and another one there, and `Merkmale` with names such as `kunde` and `kunden_nr`,
+- reports on one view that give two formulas the same name.
+
+If both are there on purpose, name the one in the `beschreibung` of the other and say how they differ. Then the hint disappears, and whoever reads the model next knows why. At most ten are shown. Two queries that differ only in which rows they leave out are not found.
 
 ## Files
 
