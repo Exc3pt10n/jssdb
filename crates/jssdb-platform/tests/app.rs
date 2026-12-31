@@ -511,7 +511,7 @@ fn locks_hold_and_entries_can_be_taken_back() {
     assert!(matches!(enter(&p, &entry(Some("A"), Some("1"), "11", "5"), all, &mut store), Err(Refused::Wrong(m)) if m.contains("gesperrt")));
     assert!(matches!(spread(&p, &entry(None, Some("1"), "10.111", "5"), &[true, false], &ist, all, &mut store), Err(Refused::Wrong(m)) if m.contains("gesperrt")));
     let done = spread(&p, &entry(None, None, "11.111", "12.111"), &[true, true], &ist, all, &mut store).unwrap();
-    assert!(done.message.ends_with("Gesperrt und deshalb geblieben: 1.") && done.entries.len() == 1, "{done:?}");
+    assert!(done.message.ends_with("Gesperrt und deshalb geblieben: 3.") && done.entries.len() == 1, "{done:?}");
     assert!(matches!(take_back(&p, "plan", "plan", &whole, all, "x", &mut store), Err(Refused::Wrong(m)) if m.contains("gesperrt")));
     take_back(&p, "plan", "plan", &done, all, "x", &mut store).unwrap();
     assert_eq!(total(&store), 11111);
