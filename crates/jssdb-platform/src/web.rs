@@ -9,11 +9,11 @@ use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused,
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::{Change, Load, checksum, compute, load_own};
-use crate::runs::{QUICK, area_reason, last_of, RUNS, Past, Run, last_quick, last_whole, next_due, now, show_time, user};
+use crate::runs::{QUICK, RUNS, Past, Run, area_reason, last_of, last_quick, last_whole, next_due, now, past, show_time, user};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
 use crate::ship;
-use crate::steps::Progress;
+use crate::steps::{Fresh, Progress, STEPS as LOADED, Step as Loaded, fresh, set_aside, show_millis, steps};
 use crate::protocol::{self, KINDS, Line};
 use crate::tls::Tls;
 use crate::workbook;
@@ -116,6 +116,8 @@ struct Web {
     connections: AtomicUsize,
     /// Held during a run, so that there is one at a time.
     running: Mutex<()>,
+    /// The run that is under way, for others to look at. Not those that only ask for new rows.
+    current: Mutex<Option<Current>>,
     /// How many bytes of the table files stay in memory between requests.
     cache: usize,
 }
@@ -142,7 +144,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     }
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
-    let web = Arc::new(Web { app, addr, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()), cache });
+    let web = Arc::new(Web { app, addr, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()), current: Mutex::default(), cache });
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
     let keeper = web.clone();
@@ -164,6 +166,28 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     }
     Ok(())
 }
+
+/// A run that is under way.
+#[derive(Clone)]
+struct Current {
+    begin: i64,
+    reason: String,
+    user: String,
+    progress: Arc<Progress>,
+}
+
+/// Takes it away at the end, also after a panic.
+struct Shown<'a>(&'a Web);
+impl Drop for Shown<'_> {
+    fn drop(&mut self) {
+        *self.0.current() = None;
+    }
+}
+
+/// How many runs the page shows at most.
+const MAX_RUNS: usize = 1000;
+/// How many set-aside rows the page shows. The file has all that Excel can hold.
+const ASIDE_SHOWN: usize = 200;
 
 /// Counts a connection down, also after a panic.
 struct Counted<'a>(&'a AtomicUsize);
@@ -209,6 +233,17 @@ impl Web {
         if let Ok(mut app) = self.app.try_lock() {
             app.store.release(self.cache);
         }
+    }
+
+    fn current(&self) -> MutexGuard<'_, Option<Current>> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Let others see the run until what is returned goes away.
+    fn show(&self, begin: i64, reason: &str, user: &str) -> (Arc<Progress>, Shown<'_>) {
+        let progress = Arc::new(Progress::default());
+        *self.current() = Some(Current { begin, reason: reason.into(), user: user.into(), progress: progress.clone() });
+        (progress, Shown(self))
     }
 
     fn cookie(&self) -> String {
@@ -341,10 +376,10 @@ impl Web {
             // Errors are in the log and on the page.
             if due.is_some_and(|d| d <= now()) {
                 tried = now();
-                let _ = self.run("Zeitplan", &self.user, None);
+                let _ = self.run("Zeitplan", &self.user, Load::All);
             } else if let Some(area) = areas.first() {
                 tried_area.insert(area.clone(), now());
-                let _ = self.run(&area_reason(area), &self.user, Some(area));
+                let _ = self.run(&area_reason(area), &self.user, Load::Area(area));
             } else if every.is_some_and(|(s, _)| looked + i64::from(s) * 1_000_000 <= now()) {
                 let _ = self.look_for_rows();
                 looked = now();
@@ -354,10 +389,12 @@ impl Web {
     }
 
     /// Read the model again and load. People go on working meanwhile, except while it is stored.
-    fn run(&self, reason: &str, user: &str, area: Option<&str>) -> Result<Vec<String>, String> {
+    fn run(&self, reason: &str, user: &str, load: Load) -> Result<Vec<String>, String> {
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let root = self.app().project.root.clone();
-        self.run_model(&Run { begin: now(), reason, user, progress: &Progress::default() }, area.map_or(Load::All, Load::Area), || {
+        let begin = now();
+        let (progress, _shown) = self.show(begin, reason, user);
+        self.run_model(&Run { begin, reason, user, progress: &progress }, load, || {
             let files = protocol::model_files(&root);
             Ok((crate::command::read(&root)?, files))
         })
@@ -471,7 +508,9 @@ impl Web {
         let backup = back_up(&root, &db, into)?;
         drop(db);
         let version: String = r.value("version").unwrap_or("").chars().filter(char::is_ascii_alphanumeric).take(40).collect();
-        let run = Run { begin: now(), reason: &format!("Auslieferung {version}"), user, progress: &Progress::default() };
+        let (begin, reason) = (now(), format!("Auslieferung {version}"));
+        let (progress, _shown) = self.show(begin, &reason, user);
+        let run = Run { begin, reason: &reason, user, progress: &progress };
         let done = ship::replace(&root, &new).and_then(|()| self.run_model(&run, Load::All, || Ok((project, new.clone()))));
         if let Err(e) = done {
             ship::undo(&root).map_err(|u| format!("{e}\nDas alte Modell ließ sich nicht zurückholen: {u}\nDie Sicherung davor: {}", backup.display()))?;
@@ -559,6 +598,12 @@ impl Web {
                 let (kind, body) = self.export(r, &self.person(r)?)?;
                 return Ok(Response { status: "200 OK", kind, body, cookie });
             }
+            ("GET", "/api/aussortiert.xlsx") => {
+                let (_, db) = self.loader(&self.person(r)?)?;
+                let (rows, _) = set_aside(value("tabelle")?, 1_000_000, &db);
+                let body = export::aside_xlsx(&rows).map_err(|e| ("500 Internal Server Error", e))?;
+                return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie });
+            }
             ("GET", "/api/vorlage") => {
                 let body = self.form(r, &self.person(r)?)?;
                 return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie });
@@ -593,6 +638,68 @@ impl Web {
         let mut p = app.project.clone();
         let reach = report_reach(&mut p, name, person, app.store.database())?;
         Ok((p, app.store.database().clone(), report_state(&app, name, person), reach))
+    }
+
+    /// Model and data for somebody who may load. What went wrong can contain any value.
+    fn loader(&self, person: &Person) -> Result<(Project, Database), Failure> {
+        if !self.may(person, |r| r.load()) {
+            return Err(forbidden("die Läufe sieht nur, wer Daten laden darf"));
+        }
+        let app = self.app();
+        load_own(app.store.database()).map_err(wrong)?;
+        Ok((app.project.clone(), app.store.database().clone()))
+    }
+
+    /// The last runs, perhaps only those that did something to one table, the one that is under way, and how fresh the tables are.
+    fn runs(&self, r: &Request, person: &Person) -> Result<String, Failure> {
+        let state = self.runs_state(&self.app(), person);
+        let (p, db) = self.loader(person)?;
+        let only = r.value("tabelle").filter(|t| !t.is_empty());
+        if let Some(t) = only.filter(|t| !p.tables.contains_key(*t)) {
+            return Err(wrong(format!("die Tabelle '{t}' gibt es im Modell nicht")));
+        }
+        let most = r.value("anzahl").and_then(|n| n.parse().ok()).unwrap_or(50).min(MAX_RUNS);
+        let mut own: HashMap<i64, Vec<Loaded>> = HashMap::new();
+        for s in steps(&db).into_iter().filter(|s| only.is_none_or(|t| t == s.table)) {
+            own.entry(s.run).or_default().push(s);
+        }
+        let mut found: Vec<Past> = past(&db).filter(|l| only.is_none() || own.contains_key(&l.begin)).take(most + 1).collect();
+        let more = found.len() > most && most < MAX_RUNS;
+        found.truncate(most);
+        let line = |l: &Past| {
+            let took = if l.reason == QUICK { format!("bis {}", show_time(l.end)) } else { show_millis((l.end - l.begin) / 1000) };
+            let own = own.get(&l.begin).map_or(&[][..], Vec::as_slice);
+            format!("{{\"lauf\":\"{}\",\"beginn\":{},\"dauer\":{},\"anlass\":{},\"nutzer\":{},\"ergebnis\":{},\"meldung\":{},\"schritte\":{}}}",
+                l.begin, text(&show_time(l.begin)), text(&took), text(&l.reason), text(&l.user), text(&l.result), text(&l.message), list(own.iter().map(step_json)))
+        };
+        let fresh = fresh(&p, &db).map_err(wrong)?;
+        let table = |f: &Fresh| {
+            let time = |s: &Option<Loaded>| s.as_ref().map_or("null".into(), |s| text(&show_time(s.end())));
+            format!("{{\"tabelle\":{},\"roh\":{},\"quelle\":{},\"zeilen\":{},\"geaendert\":{},\"fehler_seit\":{},\"fehler\":{},\"bis\":{},\"aussortiert\":{}}}",
+                text(&f.table), f.raw, text(&f.from), f.rows, time(&f.changed), time(&f.failed), text(f.failed.as_ref().map_or("", |s| &s.message)),
+                f.reached.as_ref().map_or("null".into(), |(c, v)| text(&format!("{c} {v}"))), f.aside)
+        };
+        let current = self.current().clone().map_or("null".into(), |c| {
+            let now_at = c.progress.now();
+            let took = |since: i64| text(&show_millis((now() - since) / 1000));
+            format!("{{\"beginn\":{},\"dauer\":{},\"anlass\":{},\"nutzer\":{},\"tabellen\":{},\"fertig\":{},\"jetzt\":{}}}",
+                text(&show_time(c.begin)), took(c.begin), text(&c.reason), text(&c.user), now_at.tables, now_at.done.len(),
+                now_at.table.map_or("null".into(), |(t, w)| list([text(&t), text(&w.from), took(w.begin)])))
+        });
+        let (aside, all) = only.map_or((Vec::new(), 0), |t| set_aside(t, ASIDE_SHOWN, &db));
+        Ok(format!("{{\"zustand\":\"{state}\",\"laufend\":{current},\"laeufe\":{},\"mehr\":{more},\"tabellen\":{},\"aussortiert\":{},\"aussortiert_alle\":{all}}}",
+            list(found.iter().map(line)), list(fresh.iter().filter(|f| only.is_none_or(|t| t == f.table)).map(table)),
+            list(aside.iter().map(|r| list(r.iter().map(|v| text(v)))))))
+    }
+
+    /// Differs whenever `runs` has something new to say.
+    fn runs_state(&self, app: &App, person: &Person) -> String {
+        let current = self.current().as_ref().map(|c| {
+            let at = c.progress.now();
+            // While a table takes long, its time goes on.
+            (c.begin, at.done.len(), at.table.map(|(t, w)| (t, (now() - w.begin) / 1_000_000)))
+        });
+        checksum(format!("{} {current:?}", state(app, person, |t| t == RUNS || t == LOADED || app.project.tables.contains_key(t))).as_bytes())
     }
 
     fn export(&self, r: &Request, person: &Person) -> Result<(&'static str, Vec<u8>), Failure> {
@@ -638,6 +745,7 @@ impl Web {
                     let state = match n.as_str() {
                         "bericht" => Rights::of(&app.project, &person.roles, &person.name, app.store.database()).open(&app.project, v).map(|_| report_state(&app, v, person)),
                         "planung" => planning_reach(&app.project, v, person, app.store.database()).ok().map(|_| planning_state(&app, v, person)),
+                        "laeufe" => Rights::of(&app.project, &person.roles, &person.name, app.store.database()).load().then(|| self.runs_state(&app, person)),
                         _ => return None,
                     };
                     Some(state.map_or("null".into(), |s| text(&s)))
@@ -847,11 +955,13 @@ impl Web {
                 let line = |l: &Line| list([text(&l.time.to_string()), text(&show_time(l.time)), text(&l.user), text(&l.kind), text(&l.text)]);
                 (JSON, format!("{{\"zeilen\":{},\"mehr\":{more}}}", list(lines.iter().map(line))))
             }
+            ("GET", "/api/laeufe") => (JSON, self.runs(r, person)?),
             ("POST", "/api/ausfuehren") => {
                 if !self.may(person, |r| r.load()) {
                     return Err(forbidden("du hast keine Rechte, Daten zu laden"));
                 }
-                let warnings = self.run("Seite", &person.name, None).map_err(wrong)?;
+                let load = r.value("tabelle").map_or(Load::All, Load::Table);
+                let warnings = self.run("Seite", &person.name, load).map_err(wrong)?;
                 (JSON, format!("{{\"hinweise\":{}}}", list(warnings.iter().map(|w| text(w)))))
             }
             ("POST", SHIP) => {
@@ -985,6 +1095,13 @@ fn change_reach(p: &Project, name: &str, person: &Person, db: &Database) -> Resu
     }
 }
 
+fn step_json(s: &Loaded) -> String {
+    let number = |n: i64| n.to_string();
+    let w = &s.work;
+    list([text(&s.table), text(&w.from), w.read.map_or("null".into(), number), number(s.new), number(s.changed), number(s.removed), number(w.aside),
+        number(s.rows), text(&show_millis(w.millis)), text(&s.result), text(&s.message)])
+}
+
 /// What the page needs to show what this person may see.
 fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Database) -> String {
     let rights = Rights::of(p, &person.roles, &person.name, db);
@@ -1018,6 +1135,11 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
             text(n), text(&plan.title), scenarios.join(","))
     };
     // Tiles that somebody may not see are left out, and so are pages without any others.
+    // What somebody may not see is not named here either.
+    let areas = |folder: &str, kind: &str, seen: Vec<&String>| {
+        let labels = seen.into_iter().filter_map(|n| Some((n, p.areas.get(p.area(folder, n)?)?)));
+        labels.map(|(n, a)| format!("{}:{}", text(&format!("{kind}/{n}")), text(&a.label))).collect::<Vec<_>>()
+    };
     let tiles = |(n, o): (&String, &Overview)| {
         let seen: Vec<_> = o.tiles.iter().filter(|t| rights.report(p, &t.report.0) != Reach::Nothing).map(|t| {
             let show = match t.show {
@@ -1032,7 +1154,7 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
+        "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
         text(&name),
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
         matches!(rights, Rights::Everything),
@@ -1040,7 +1162,12 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
         if rights.load() { backup } else { "null" },
         list(p.overviews.iter().filter_map(tiles)),
         list(p.reports.iter().filter(|(n, _)| rights.report(p, n) != Reach::Nothing).map(|(n, r)| list([text(n), text(&r.title)]))),
-        list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)))
+        list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)),
+        [
+            areas("uebersichten", "uebersicht", p.overviews.iter().filter(|(_, o)| o.tiles.iter().any(|t| rights.report(p, &t.report.0) != Reach::Nothing)).map(|o| o.0).collect()),
+            areas("berichte", "bericht", p.reports.keys().filter(|n| rights.report(p, n) != Reach::Nothing).collect()),
+            areas("planungen", "planung", p.plannings.keys().filter(|n| rights.planning(p, n) != Reach::Nothing).collect()),
+        ].concat().join(","))
 }
 
 fn label(p: &Project, f: &Field) -> String {

@@ -481,9 +481,10 @@ fn assistants_get_a_guide_whose_examples_work() {
     f.ok(&["vorschlag", "@p", "@neu.csv"]);
     let path = f.0.join("p").join(GUIDE);
     let guide = std::fs::read_to_string(&path).unwrap();
-    let planning = std::fs::read_to_string(f.0.join("p/.agents/skills/jssdb-planung/SKILL.md")).unwrap();
+    let other = |file: &str| std::fs::read_to_string(f.0.join("p/.agents/skills").join(file)).unwrap();
+    let planning = other("jssdb-planung/SKILL.md");
     // AICA loads at most this many characters at once.
-    assert!([&guide, &planning].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
+    assert!([&guide, &planning, &other("jssdb-modell/stichtage.md"), &other("jssdb-modell/bereiche.md")].iter().all(|g| g.replace("\r\n", "\n").chars().count() < 16_000));
     f.write(&format!("p/{GUIDE}"), "alt");
     f.write("noch.csv", "Kunde,Betrag\nA,1\n");
     f.ok(&["vorschlag", "@p", "@noch.csv"]);
@@ -1116,6 +1117,58 @@ fn the_browser_is_served_and_other_pages_are_not() {
     f.write("p/umrechnungen/a.sql", "SELECT region, menge FROM absatz_roh");
     assert!(ask("POST", "/api/ausfuehren", &ours, "").contains("200 OK"));
     assert!(ask("GET", "/api/bericht?name=absatz_bericht", &host, "").contains(r#""kennzahlen":["Menge (Stück)"]"#));
+}
+
+/// The page of the runs says what they did, and loads one table anew.
+#[test]
+fn the_page_shows_what_runs_did() {
+    let f = sales();
+    f.write("p/daten/absatz.csv", SALES.replace("1,60", "1,6O"));
+    f.change("p/tabellen/absatz_roh.yaml", "felder:", "falsche_zeilen: aussortieren\nfelder:");
+    f.ok(&["ausfuehren", "@p"]);
+    let root = f.0.join("p");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let store = Store::open(root.join("datenbank")).unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, Options::default()));
+    let bytes = |method: &str, path: &str, body: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-JSSDB: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = Vec::new();
+        s.read_to_end(&mut answer).unwrap();
+        answer
+    };
+    let ask = |method: &str, path: &str, body: &str| String::from_utf8(bytes(method, path, body)).unwrap();
+    let all = ask("GET", "/api/laeufe", "");
+    for part in ["\"laufend\":null", "\"anlass\":\"Befehl\"", "[\"absatz_roh\",\"daten/absatz.csv\",6,5,0,0,1,5,", "\"mehr\":false", "\"fehler_seit\":null", "\"aussortiert\":[],\"aussortiert_alle\":0"] {
+        assert!(all.contains(part), "{part}: {all}");
+    }
+    let one = ask("GET", "/api/laeufe?tabelle=absatz_roh", "");
+    assert!(one.contains("'1,6O'") || one.contains("\"1,6O\""), "{one}");
+    assert!(one.contains("\"aussortiert_alle\":1") && !one.contains("\"tabelle\":\"absatz\""), "{one}");
+    let file = bytes("GET", "/api/aussortiert.xlsx?tabelle=absatz_roh", "");
+    let body = file.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert!(file.starts_with(b"HTTP/1.1 200") && file[body..].starts_with(b"PK"));
+    assert!(ask("GET", "/api/laeufe?tabelle=nichts", "").starts_with("HTTP/1.1 400"));
+
+    // One table anew: the page says so, and open pages notice it.
+    let state = || ask("GET", "/api/zustand?laeufe=alle", "").split("\r\n\r\n").nth(1).unwrap().to_string();
+    let before = state();
+    assert_eq!(state(), before);
+    f.write("p/daten/absatz.csv", SALES);
+    assert!(ask("POST", "/api/ausfuehren", "tabelle=absatz_roh").contains("200 OK"));
+    assert_ne!(state(), before);
+    let all = ask("GET", "/api/laeufe", "");
+    assert!(all.contains("\"anlass\":\"Seite\"") && all.contains("neu eingelesen"), "{all}");
+    assert!(ask("GET", "/api/laeufe?anzahl=1", "").contains("\"mehr\":true"));
+    assert!(ask("POST", "/api/ausfuehren", "tabelle=nichts").contains("'nichts' gibt es im Modell nicht"));
+
+    // A failure stays on the table until it loads again.
+    f.write("p/daten/absatz.csv", "falsch\n1\n");
+    assert!(ask("POST", "/api/ausfuehren", "").starts_with("HTTP/1.1 400"));
+    let failed = ask("GET", "/api/laeufe", "");
+    assert!(!failed.contains("\"fehler_seit\":null,\"fehler\":\"\",\"bis\":null,\"aussortiert\":0},{\"tabelle\":\"absatz_roh\"") && failed.contains("\"ergebnis\":\"Fehler\""), "{failed}");
+    assert!(ask("GET", "/api/laeufe?tabelle=absatz_roh", "").contains("\"fehler_seit\":\""));
 }
 
 /// An open page asks for the state of what it shows. It has to change with everything that the
@@ -2021,7 +2074,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     // Without a session there is nothing but the page itself.
     assert_eq!(ask("GET", "/", "", "").0, "200");
     let all = [("GET", "/api/app"), ("GET", "/api/bericht?name=summe"), ("GET", "/api/gesamt?name=summe"), ("GET", "/api/planung?name=plan&version=plan"), ("POST", "/api/planung"),
-        ("GET", "/api/vorlage?name=plan&version=plan"), ("POST", "/api/einlesen?name=plan&version=plan"), ("POST", "/api/kommentar"), ("POST", "/api/freigabe"), ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/protokoll"), ("GET", "/api/anderes")];
+        ("GET", "/api/vorlage?name=plan&version=plan"), ("POST", "/api/einlesen?name=plan&version=plan"), ("POST", "/api/kommentar"), ("POST", "/api/freigabe"), ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/protokoll"), ("GET", "/api/laeufe"), ("GET", "/api/aussortiert.xlsx?tabelle=a_roh"), ("GET", "/api/anderes")];
     let nobody = format!("jssdb_{}=", addr.port());
     for (method, path) in all {
         for cookie in ["", &nobody, &format!("{nobody}{}", "0".repeat(64))] {
@@ -2055,6 +2108,8 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     assert_eq!(ask("POST", "/api/uebernehmen", &a, "name=plan&version=plan").0, "403");
     assert_eq!(ask("POST", "/api/sperren", &a, "name=plan&version=plan&sperren=ja").0, "403");
     assert_eq!(ask("POST", "/api/ausfuehren", &a, "").0, "403");
+    assert_eq!((ask("GET", "/api/laeufe", &a, "").0, ask("GET", "/api/aussortiert.xlsx?tabelle=a_roh", &a, "").0), ("403".into(), "403".into()));
+    assert_eq!(ask("GET", "/api/laeufe", &c, "").0, "200");
     let mine = ask("GET", "/api/planung?name=plan&version=plan", &a, "").1;
     assert!(mine.contains("\"A\"") && !mine.contains("\"B\"") && !mine.contains("\"C\""), "{mine}");
     let entry = |product: &str| format!("name=plan&version=plan&merkmal={product}&merkmal=1&gesehen=&neu=3");
