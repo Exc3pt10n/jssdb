@@ -1,7 +1,7 @@
 //! `jssdb app`: what a person or an assistant does with a project.
 
 use crate::backup::{DATABASE, back_up, copy};
-use crate::build::{Change, MAX_LOG, compute};
+use crate::build::{Change, Load, MAX_LOG, compute};
 use crate::check::check;
 use crate::model::{Project, is_name};
 use crate::access::{EVERYTHING, Reach};
@@ -140,6 +140,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if open_line && !connects {
         return Err("--unverschluesselt gehört nur zu 'quelle PROJEKT NAME ADRESSE'".into());
     }
+    let load = if anew { Load::Anew } else { Load::All };
     if anew && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
         return Err("--neu gehört nur zu 'vorschau' und 'ausfuehren'".into());
     }
@@ -231,7 +232,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let dir = database(project);
             // Opening a database would create it.
             let db = if dir.is_dir() { open(&dir)?.database().clone() } else { Database::default() };
-            show(&compute(&p, &db, anew)?, out)?;
+            show(&compute(&p, &db, load)?, out)?;
             say(out, "Das ist nur eine Vorschau, es wurde nichts geändert.")
         }
         ["ausfuehren", project] => {
@@ -240,7 +241,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let mut s = open(&database(project))?;
             let user = user();
             let run = Run { begin: now(), reason: "Befehl", user: &user };
-            run.alone(&p, &mut s, anew, &mut |changes| {
+            run.alone(&p, &mut s, load, &mut |changes| {
                 // Whoever closed the output still wants the run.
                 let _ = show(changes, out);
             })?;

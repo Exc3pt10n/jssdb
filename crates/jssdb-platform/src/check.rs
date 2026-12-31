@@ -259,6 +259,11 @@ pub fn check(p: &Project, mut problems: Vec<Problem>) -> Vec<Problem> {
     let mut c = Checker { p, problems: &mut problems };
     p.tables.iter().for_each(|(n, t)| c.table(n, t));
     c.others();
+    if let Some((_, line)) = p.schedule.as_ref().and_then(|s| s.quick)
+        && !p.tables.values().any(|t| t.origin.as_ref().is_some_and(|o| o.since.is_some()))
+    {
+        c.problem("zeitplan.yaml", line, "'alle_sekunden' lädt nur Tabellen aus Datenbanken mit 'neu_ab', und davon gibt es keine. Nimm 'alle_minuten'");
+    }
     problems.sort();
     problems.dedup();
     problems

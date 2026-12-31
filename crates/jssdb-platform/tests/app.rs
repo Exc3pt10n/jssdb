@@ -1054,6 +1054,63 @@ fn the_browser_is_served_and_other_pages_are_not() {
     assert!(ask("GET", "/api/bericht?name=absatz_bericht", &host, "").contains(r#""kennzahlen":["menge (Stück)"]"#));
 }
 
+/// An open page asks for the state of what it shows. It has to change with everything that the
+/// page shows, and should not with anything else.
+#[test]
+fn the_state_changes_with_what_a_page_shows() {
+    let f = sales();
+    f.ok(&["ausfuehren", "@p"]);
+    let root = f.0.join("p");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let store = Store::open(root.join("datenbank")).unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, Options::default()));
+    let ask = |method: &str, path: &str, body: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-JSSDB: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        assert!(answer.contains("200 OK"), "{path}: {answer}");
+        answer
+    };
+    // App, report and planning.
+    let states = || {
+        let answer = ask("GET", "/api/zustand?bericht=absatz_bericht&planung=absatz_planung&bericht=x", "");
+        let found: Vec<_> = answer.split('"').filter(|p| p.len() == 32 && p.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from).collect();
+        assert!(answer.ends_with(",null]}") && found.len() == 3, "{answer}");
+        // The same as with the data.
+        for (path, state) in ["app", "bericht?name=absatz_bericht", "planung?name=absatz_planung&version=plan"].iter().zip(&found) {
+            assert!(ask("GET", &format!("/api/{path}"), "").contains(&format!("{{\"zustand\":\"{state}\"")), "{path}");
+        }
+        assert!(ask("GET", "/api/gesamt?name=absatz_bericht", "").contains(&found[1]));
+        found
+    };
+    let mut before = states();
+    let mut changed = || {
+        let now = states();
+        let changed: Vec<_> = now.iter().zip(&before).map(|(a, b)| a != b).collect();
+        before = now;
+        changed
+    };
+    assert_eq!(changed(), [false; 3]);
+    let at = "name=absatz_planung&version=plan";
+    ask("POST", "/api/planung", &format!("{at}&merkmal=0010&merkmal=202701&gesehen=&neu=5"));
+    assert_eq!(changed(), [false, false, true]);
+    ask("POST", "/api/kommentar", &format!("{at}&merkmal=0010&merkmal=202701&text=gut"));
+    assert_eq!(changed(), [false, false, true]);
+    ask("POST", "/api/sperren", &format!("{at}&sperren=ja"));
+    assert_eq!(changed(), [false, false, true]);
+    // A run with nothing new is only a line in the log.
+    ask("POST", "/api/ausfuehren", "");
+    assert_eq!(changed(), [true, false, false]);
+    f.write("p/daten/absatz.csv", SALES.replace("8.02.2027;0020", "8.02.2027;0030"));
+    ask("POST", "/api/ausfuehren", "");
+    assert_eq!(changed(), [true, true, true]);
+    f.change("p/berichte/absatz_bericht.yaml", "[menge, umsatz]", "[menge]");
+    ask("POST", "/api/ausfuehren", "");
+    assert_eq!(changed(), [true, true, true]);
+}
+
 /// Random deliveries taken in one by one must give what all of them together give.
 #[test]
 fn increments_equal_computing_anew() {
@@ -1109,6 +1166,83 @@ fn increments_equal_computing_anew() {
         }
         assert!(round == 0 || partly > 0);
     }
+}
+
+/// Tables that read only other tables follow their changes. Whatever the query, they must hold what
+/// it yields on the present tables.
+#[test]
+fn computed_tables_follow_others() {
+    let mut seed = 7u64;
+    let mut random = move |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    // Name, whether a change may be followed at all, query. All yield produkt, monat, gruppe, menge.
+    let queries = [
+        ("einfach", true, "SELECT produkt, monat, gruppe, menge + 1 AS menge FROM stand WHERE menge > 3"),
+        ("gruppiert", true, "SELECT 'x' AS produkt, 0 AS monat, gruppe, SUM(menge) AS menge FROM stand GROUP BY gruppe"),
+        ("verbunden", true, "SELECT s.produkt, 0 AS monat, g.gruppe, SUM(s.menge) AS menge FROM stand s JOIN gruppen g ON g.produkt = s.produkt GROUP BY s.produkt, g.gruppe"),
+        ("links", true, "SELECT s.produkt, s.monat, s.gruppe, a.menge FROM stand s LEFT JOIN (SELECT produkt, SUM(menge) AS menge FROM alle GROUP BY produkt) a ON a.produkt = s.produkt"),
+        ("rechte_spalte", true, "SELECT g.produkt, s.monat, s.gruppe, s.menge FROM stand s LEFT JOIN gruppen g ON g.produkt = s.produkt"),
+        ("vereint", true, "SELECT produkt, monat, gruppe, menge FROM stand UNION ALL SELECT produkt, monat, 'alle' AS gruppe, menge FROM alle"),
+        ("vertauscht", true, "SELECT produkt, monat, gruppe, menge FROM stand UNION ALL SELECT gruppe, monat, produkt, menge FROM stand"),
+        ("fenster", true, "SELECT produkt, monat, gruppe, SUM(menge) OVER (PARTITION BY produkt) AS menge FROM stand"),
+        ("rang", true, "SELECT produkt, monat, gruppe, RANK() OVER (PARTITION BY monat ORDER BY menge) AS menge FROM stand"),
+        ("rang_aller", false, "SELECT produkt, monat, gruppe, RANK() OVER (ORDER BY menge) AS menge FROM stand"),
+        ("enthalten", true, "SELECT produkt, monat, gruppe, menge FROM stand WHERE produkt IN (SELECT produkt FROM alle WHERE menge > 6)"),
+        ("nicht_enthalten", true, "SELECT produkt, monat, gruppe, menge FROM stand s WHERE NOT EXISTS (SELECT 1 FROM alle a WHERE a.produkt = s.produkt AND a.menge > 6)"),
+        ("anteil", false, "SELECT produkt, monat, gruppe, (SELECT SUM(menge) FROM stand) AS menge FROM stand"),
+        ("erste", false, "SELECT produkt, monat, gruppe, menge FROM stand ORDER BY menge DESC, produkt, monat LIMIT 3"),
+        ("mit_sich", true, "SELECT a.produkt, a.monat, b.gruppe, b.menge FROM stand a JOIN stand b ON a.produkt = b.produkt AND a.monat < b.monat"),
+        ("mit_sich_quer", false, "SELECT a.produkt, a.monat, b.gruppe, b.menge FROM stand a JOIN stand b ON a.produkt = b.gruppe"),
+        ("verschiedene", true, "SELECT DISTINCT produkt, 0 AS monat, gruppe, 0 AS menge FROM stand"),
+        ("gerechnet", false, "SELECT 'x' AS produkt, monat + 1 AS monat, 'x' AS gruppe, SUM(menge) AS menge FROM stand GROUP BY monat + 1"),
+        ("kette", true, "SELECT produkt, monat, gruppe, SUM(menge) AS menge FROM vereint GROUP BY produkt, monat, gruppe HAVING SUM(menge) > 2"),
+        ("kette_zwei", true, "SELECT k.produkt, k.monat, k.gruppe, k.menge - f.menge AS menge FROM kette k JOIN fenster f ON f.produkt = k.produkt AND f.monat = k.monat"),
+    ];
+    let mut followed = std::collections::BTreeMap::new();
+    for round in 0..5 {
+        let f = Folder::new("follow");
+        for (name, ty) in [("produkt", "text"), ("monat", "ganzzahl"), ("gruppe", "text")] {
+            f.write(&format!("p/merkmale/{name}.yaml"), format!("merkmal: {name}\ntyp: {ty}\n"));
+        }
+        f.write("p/tabellen/roh.yaml", "tabelle: roh\ndatei: a.csv\nart: rohdaten\nfelder: {produkt: text, monat: ganzzahl, gruppe: text, menge: ganzzahl}\n");
+        f.write("p/tabellen/gruppen_roh.yaml", "tabelle: gruppen_roh\nart: rohdaten\ndatei: g.csv\nfelder: {produkt: text, gruppe: text}\n");
+        f.write("p/tabellen/gruppen.yaml", "tabelle: gruppen\nart: bestand\nschluessel: produkt\nfelder: gruppe\naus: gruppen.sql\n");
+        f.write("p/gruppen.sql", "SELECT produkt, gruppe FROM gruppen_roh");
+        let measure = "kennzahlen: {menge: {typ: ganzzahl, aktualisieren: addieren}}\n";
+        f.write("p/tabellen/stand.yaml", format!("tabelle: stand\nart: bestand\nschluessel: [produkt, monat]\nfelder: gruppe\n{measure}aus: stand.sql\n"));
+        f.write("p/stand.sql", "SELECT produkt, monat, MAX(gruppe) AS gruppe, SUM(menge) AS menge FROM roh GROUP BY produkt, monat");
+        for (name, sql) in queries.iter().map(|q| (q.0, q.2)).chain([("alle", "SELECT produkt, monat, gruppe, menge FROM roh")]) {
+            f.write(&format!("p/tabellen/{name}.yaml"), format!("tabelle: {name}\nart: bewegungen\nmerkmale: [produkt, monat, gruppe]\nkennzahlen: {{menge: ganzzahl}}\naus: {name}.sql\n"));
+            f.write(&format!("p/{name}.sql"), sql);
+        }
+        // The key does not hold every column that the query passes on.
+        f.write("p/tabellen/je_produkt.yaml", format!("tabelle: je_produkt\nart: bestand\nschluessel: produkt\n{measure}aus: je_produkt.sql\n"));
+        f.write("p/je_produkt.sql", "SELECT produkt, menge FROM stand");
+        for step in 0..6 {
+            if step == 0 || random(3) == 0 {
+                let lines: String = (0..20).filter(|_| random(4) > 0).map(|p| format!("p{p},g{}\n", (p * 7 + usize::from(p % 6 == step)) % 3)).collect();
+                f.write("p/g.csv", format!("produkt,gruppe\n{lines}"));
+            }
+            let count = if step == 0 { 80 } else { random(4) };
+            let mut line = |_| format!("p{},{},{},{}\n", random(20), random(4), ["", "g0", "g1", "p1"][random(4) as usize], random(9) as i64 - 1);
+            f.write("p/a.csv", format!("produkt,monat,gruppe,menge\n{}", (0..count).map(&mut line).collect::<String>()));
+            let out = f.ok(&["ausfuehren", "@p"]);
+            for (name, sql) in queries.iter().map(|q| (q.0, q.2)).chain([("je_produkt", "SELECT produkt, SUM(menge) AS menge FROM stand GROUP BY produkt")]) {
+                let (mut got, mut want) = (f.query(&format!("SELECT * FROM {name}")), f.query(sql));
+                got.sort();
+                want.sort();
+                assert_eq!(got, want, "{name} in round {round} step {step}: {out}");
+                let line = out.lines().find(|l| l.starts_with(&format!("{name}: "))).unwrap();
+                *followed.entry(name).or_insert(0) += usize::from(line.contains("davon anders") || line.contains("betreffen sie nicht"));
+            }
+        }
+    }
+    for (name, may, _) in queries {
+        assert_eq!(followed[name] > 0, may, "{name}: {followed:?}");
+    }
+    assert!(followed["je_produkt"] > 0);
 }
 
 #[test]
@@ -1390,6 +1524,10 @@ fn runs_are_written_down_and_start_by_themselves() {
     f.write("p/zeitplan.yaml", "taeglich: [\"6:30\", \"24:00\"]\nalle_minuten: 0\n");
     let e = f.app(&["pruefen", "@p"]).unwrap_err();
     assert!(e.contains("zeitplan.yaml:1: '24:00' ist keine Uhrzeit") && e.contains("zeitplan.yaml:2: 'alle_minuten' muss"), "{e}");
+    f.write("p/zeitplan.yaml", "alle_sekunden: 2\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("zeitplan.yaml:1: 'alle_sekunden' muss"));
+    f.write("p/zeitplan.yaml", "alle_minuten: 9\nalle_sekunden: 10\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("zeitplan.yaml:2: 'alle_sekunden' lädt nur"));
     f.write("p/zeitplan.yaml", "alle_minuten: 1\n");
     f.ok(&["ausfuehren", "@p"]);
     f.write("p/daten/absatz.csv", "leer");
