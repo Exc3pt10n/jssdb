@@ -69,7 +69,7 @@ Windows, including the comparison with DuckDB and loading from PostgreSQL. The c
   `cargo test -p jssdb-gpu -- --nocapture` on a machine with a GPU; `SKIPPED` shows that none was found.
 - **Speed.** Nothing is benchmarked. Four tests of how quickly a query stops are run, but their
   failure does not fail the checks, because shared runners are too uneven.
-- **Release builds** and formatting.
+- **Release builds** and formatting. Only the [Windows setup](docs/windows-installer.md) is built and tried, when its packaging or a dependency changes.
 
 If the platform or the command line changes, a second workflow uses its pages in a real browser. How to run
 these tests is in [platform.md](docs/platform.md#testing-the-pages). They cover Chromium only.

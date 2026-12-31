@@ -21,3 +21,15 @@ Needed: Rust with the target `x86_64-pc-windows-gnu`, the packages `clang lld ll
   Windows loads a program to another address on every start and shifts them, so the first installer crashed at once. Wine does not move programs and hid it. `verschieben.py` refuses such
   relocations and moves the program as Windows does; `build.sh` then runs the moved one with the example.
 - **License notices** of all crates in the program are collected by `lizenzen.py`, which fails if a crate has none.
+
+## Trying it on a real Windows
+
+The check "Windows setup" (`.github/workflows/windows-setup.yml`) runs when the packaging or a dependency changes, and by hand under "Actions". In one job on a Windows runner of GitHub it
+
+- builds the setup with `build.sh` in Ubuntu 24.04 (WSL), so with the same linker and libraries as the file that is handed out,
+- installs it silently over an older version whose program does not start, and checks that the example project stays as it was,
+- starts the program from several places in memory, and loads and reports the example,
+- uninstalls it and checks that `Path` is as before and the example with its database is still there (`packaging/windows/test-setup.ps1`).
+
+The older version is a stand-in, because nothing has been published to update from. The windows of the setup, SmartScreen and Smart App Control are not covered. The job uploads nothing, so the file to hand out is built separately.
+A silent setup ends with code 100 if the program does not start.
