@@ -14,10 +14,11 @@ function say(text, failed = false) {
   $("meldung").className = failed ? "fehler" : "";
 }
 
-async function ask(path, values, post = false) {
+/** With a file the values go into the address. */
+async function ask(path, values, post = false, file = null) {
   const body = new URLSearchParams(values);
   const answer = post
-    ? await fetch(path, { method: "POST", body, headers: { "X-JSSDB": "1" } })
+    ? await fetch(file ? `${path}?${body}` : path, { method: "POST", body: file ?? body, headers: { "X-JSSDB": "1" } })
     : await fetch(`${path}?${body}`);
   const data = await answer.json();
   if (answer.status === 401) showLogin();
@@ -209,6 +210,19 @@ function choiceOf(chosen) {
   return { kind: chosen.get("diagramm"), layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
 }
 
+/** A button that saves an answer of the server as a file. */
+function saver(label, path, values, file) {
+  const button = el("button", { type: "button", textContent: label });
+  button.addEventListener("click", () => attempt(async () => {
+    const answer = await fetch(`${path}?${new URLSearchParams(values)}`);
+    if (!answer.ok) throw new Error((await answer.json()).fehler);
+    const link = el("a", { href: URL.createObjectURL(await answer.blob()), download: file });
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+  }));
+  return button;
+}
+
 /** Fields to lay out and filter a report, and buttons to take it along. */
 function reportActions(name, chosen, r) {
   const { kind, layout, filters } = choiceOf(chosen);
@@ -238,17 +252,7 @@ function reportActions(name, chosen, r) {
     reset.addEventListener("click", () => { location.hash = address("bericht", name); });
     box.append(reset);
   }
-  const save = (format, label) => {
-    const button = el("button", { type: "button", textContent: label });
-    button.addEventListener("click", () => attempt(async () => {
-      const answer = await fetch(`/api/export?${new URLSearchParams([["name", name], ["format", format], ...chosen])}`);
-      if (!answer.ok) throw new Error((await answer.json()).fehler);
-      const link = el("a", { href: URL.createObjectURL(await answer.blob()), download: `${name}.${format}` });
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
-    }));
-    return button;
-  };
+  const save = (format, label) => saver(label, "/api/export", [["name", name], ["format", format], ...chosen], `${name}.${format}`);
   const kinds = [["tabelle", "Nur Tabelle"], ["linien", "Linien"], ["saeulen", "Säulen"], ["balken", "Balken"]];
   const now = kindOf(chosen, r);
   const select = el("select", {}, ...kinds.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
@@ -431,6 +435,14 @@ function showMask(at, m) {
     copy.addEventListener("click", () => change(at, "/api/uebernehmen", {}));
     actions.push(copy);
   }
+  actions.push(saver("Als Excel-Datei", "/api/vorlage", asked(at), `${at.name}_${at.version}.xlsx`));
+  if (!m.gesperrt) {
+    const pick = el("input", { type: "file", accept: ".xlsx", hidden: true });
+    pick.addEventListener("change", () => { if (pick.files.length) change(at, "/api/einlesen", {}, pick.files[0]); });
+    const load = el("button", { type: "button", textContent: "Excel-Datei einlesen", title: "Übernimmt, was du in der gespeicherten Datei geändert hast" });
+    load.addEventListener("click", () => { pick.value = ""; pick.click(); });
+    actions.push(load, pick);
+  }
   if (at.functions.length && !m.gesperrt) actions.push(functionList(at));
   $("aktionen").replaceChildren(...actions);
 
@@ -492,11 +504,11 @@ function showMask(at, m) {
 }
 
 /** Something else than an entry that changes the planning. It waits for the entries before it. */
-function change(at, path, values) {
+function change(at, path, values, file) {
   const mine = turn;
   queue = queue.then(() => attempt(async () => {
     try {
-      const { meldung, maske } = await ask(path, [...Object.entries(asked(at)), ...(at.draft ? [["stand", at.stand]] : []), ...(Array.isArray(values) ? values : Object.entries(values))], true);
+      const { meldung, maske } = await ask(path, [...Object.entries(asked(at)), ...(at.draft ? [["stand", at.stand]] : []), ...(Array.isArray(values) ? values : Object.entries(values))], true, file);
       if (mine !== turn) return;
       showMask(at, maske);
       say(meldung);

@@ -27,6 +27,7 @@ mod suggest;
 mod tls;
 mod users;
 mod web;
+mod workbook;
 mod yaml;
 
 pub use access::{Reach, Rights};
@@ -47,3 +48,4 @@ pub mod shipping {
     pub use crate::ship::{Client, Files, files, version};
 }
 pub use web::{Options, serve};
+pub use workbook::{load, save};
