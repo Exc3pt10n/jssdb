@@ -122,6 +122,35 @@ fn an_english_ticket_file_becomes_another_model() {
 }
 
 #[test]
+fn numbers_that_name_something_are_not_summed() {
+    let f = Folder::new("names");
+    let orders = "Auftrag;Position;Kunde;Menge\n50001;1;K1;5\n50001;2;K1;7\n50002;1;K2;5\n";
+    f.write("Auftraege_1.csv", orders);
+    f.write("Auftraege_2.csv", orders.replace("5000", "6000"));
+    f.write("Stellen.csv", "Kostenstelle;Bezeichnung\n1000;Lager\n2000;Verkauf\n");
+    assert!(!f.ok(&["vorschlag", "@p", "@Auftraege_1.csv"]).contains("nächste Lieferung"));
+    let table = f.read("p/tabellen/auftraege_1.yaml");
+    assert!(table.contains("schluessel: [auftrag, position]\nfelder: [kunde]\nkennzahlen:\n  menge:"), "{table}");
+    f.ok(&["vorschlag", "@p", "@Stellen.csv"]);
+    assert!(f.read("p/merkmale/kostenstelle.yaml").contains("stammdaten: stellen"));
+    let out = f.ok(&["vorschlag", "@p", "@Auftraege_2.csv"]);
+    assert!(out.contains("dieselben Spalten wie die Tabelle 'auftraege_1_roh'") && out.contains("daten/auftraege_1.csv"), "{out}");
+}
+
+#[test]
+fn a_report_shows_only_what_has_values() {
+    let f = Folder::new("sparse");
+    f.write("erloese.csv", "kunde,monat,umsatz\nA,202601,5\n");
+    f.write("kosten.csv", "stelle,monat,kosten\nX,202602,7\n");
+    f.ok(&["vorschlag", "@p", "@erloese.csv"]);
+    f.ok(&["vorschlag", "@p", "@kosten.csv"]);
+    f.write("p/sichten/alles.yaml", "sicht: alles\nvereint: [erloese, kosten]\n");
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: alles\nzeilen: [stelle]\nspalten: monat\nkennzahlen: [kosten]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "stelle  202602\nX            7\n");
+}
+
+#[test]
 fn deliveries_replace_add_and_are_not_loaded_twice() {
     let f = sales();
     f.change("p/tabellen/absatz.yaml", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: ueberschreiben}", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: addieren}");
@@ -250,6 +279,26 @@ fn the_documented_example_works() {
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
     assert_eq!(report, "produkt  202701  202702\nA         1.001\nB                     2\n");
+}
+
+#[test]
+fn documented_sources_fit_the_format() {
+    for text in [include_str!("../../../docs/platform.md"), include_str!("../src/skill.md")] {
+        let text = text.replace("\r\n", "\n");
+        let block = text.split("```yaml\n").find(|b| b.contains("\nquelle: erp")).unwrap().split("```").next().unwrap();
+        let f = Folder::new("source_example");
+        f.write("p/tabellen/auftrag_roh.yaml", block);
+        f.write("p/abfragen/auftrag_roh.sql", "SELECT 1");
+        f.ok(&["pruefen", "@p"]);
+        f.write("p/zugang/quellen.yaml", "{\"erp\": {adresse: \"postgresql://a@b/c\", passwort: geheim123}}");
+        let a = ask_tools(&f, &[], &[("modell", "", ""), ("datei", "name", "abfragen/auftrag_roh.sql"), ("datei", "name", "zugang/quellen.yaml")]);
+        assert!(a[0].0.contains("auftrag_roh, Rohdaten aus der Datenbank 'erp', abfragen/auftrag_roh.sql") && a[1].1, "{a:?}");
+        assert!(!a[2].1 && a.iter().all(|a| !a.0.contains("geheim123")), "{a:?}");
+        f.change("p/tabellen/auftrag_roh.yaml", "neu_ab: geaendert_am", "neu_ab: geandert_am");
+        assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("meinst du 'geaendert_am'?"));
+        f.change("p/tabellen/auftrag_roh.yaml", "neu_ab: geandert_am", "falsche_zeilen: aussortieren");
+        assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("'ueberlappung' braucht 'neu_ab'"));
+    }
 }
 
 #[test]

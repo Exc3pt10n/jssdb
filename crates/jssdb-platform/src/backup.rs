@@ -43,7 +43,9 @@ pub fn copy(project: &Path, db: &Database, mark: Option<&str>, to: &Path) -> Res
         fs::remove_dir_all(&new).map_err(|e| failed(&new, &e))?;
     }
     create_private_dir(&new).map_err(|e| failed(&new, &e))?;
-    copy_files(&outer, &new, true)?;
+    let access = Path::new("zugang").join(crate::connect::FILE);
+    let left_out = [Path::new(DATABASE), Path::new(".git"), Path::new(MARK), &access].map(|p| outer.join(p));
+    copy_files(&outer, &new, &left_out)?;
     if let Some(text) = mark {
         fs::write(new.join(MARK), text).map_err(|e| failed(&new, &e))?;
     }
@@ -61,12 +63,13 @@ pub fn copy(project: &Path, db: &Database, mark: Option<&str>, to: &Path) -> Res
     fs::rename(&new, to).map_err(|e| failed(to, &e))
 }
 
-/// Everything but the database and what belongs to Git or to a running program.
-fn copy_files(from: &Path, to: &Path, top: bool) -> Result<(), String> {
+/// Everything but some paths: the database, which is copied otherwise, what belongs to Git, and
+/// the passwords of sources, which would lie in the backup for everybody to read.
+fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String> {
     for entry in fs::read_dir(from).map_err(|e| failed(from, &e))? {
         let entry = entry.map_err(|e| failed(from, &e))?;
         let (path, name) = (entry.path(), entry.file_name());
-        if top && [DATABASE, ".git", MARK].iter().any(|n| name == *n) {
+        if left_out.contains(&path) {
             continue;
         }
         let target = to.join(&name);
@@ -77,7 +80,7 @@ fn copy_files(from: &Path, to: &Path, top: bool) -> Result<(), String> {
                 return Err(failed(&path, &"Verknüpfungen auf Ordner werden nicht gesichert. Lege den Ordner selbst in das Projekt"));
             }
             create_private_dir(&target).map_err(|e| failed(&target, &e))?;
-            copy_files(&path, &target, false)?;
+            copy_files(&path, &target, left_out)?;
         } else {
             fs::copy(&path, &target).map_err(|e| failed(&path, &e))?;
             // Reading is not enough for this on Windows.

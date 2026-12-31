@@ -320,7 +320,10 @@ fn overview(p: &Project, problems: &[String], files: &Files) -> String {
         let fields: Vec<_> = t.fields.iter().map(|f| format!("{} {}", f.name, f.ty.name())).collect();
         let fields = fields.join(", ");
         let _ = match t.kind {
-            Kind::Raw => writeln!(o, "  {name}, Rohdaten aus {}: {fields}", t.file),
+            Kind::Raw => match &t.origin {
+                Some(d) => writeln!(o, "  {name}, Rohdaten aus der Datenbank '{}', {}: {fields}", d.source, d.sql.0),
+                None => writeln!(o, "  {name}, Rohdaten aus {}: {fields}", t.file),
+            },
             Kind::State => writeln!(o, "  {name}, Bestand je {}; Felder: {}; Kennzahlen: {fields}; aus {}", names(&t.key), names(&t.attributes), t.sql.0),
             Kind::Movements => writeln!(o, "  {name}, Bewegungen; Merkmale: {}; Kennzahlen: {fields}; aus {}", names(&t.key), t.sql.0),
         };

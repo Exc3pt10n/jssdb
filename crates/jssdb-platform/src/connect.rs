@@ -1,0 +1,220 @@
+//! Databases as sources. The model only names one. Its address and password belong to one computer
+//! and never into Git: a test and a live server read from different databases, and nobody who
+//! changes a model can have a password sent somewhere else.
+
+use crate::csv::{Bad, Format, value};
+use crate::model::{Field, hint};
+use crate::postgres::Postgres;
+use crate::users::{guarded, write_private};
+use crate::yaml::{self, quote};
+use jssdb_types::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// In the folder `zugang`. Left out of backups, because it contains passwords as they are.
+pub const FILE: &str = "quellen.yaml";
+
+/// Whom to believe that they are the server.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Trust {
+    /// Whoever has a certificate that this computer trusts.
+    System,
+    /// Whoever has one from this authority, in PEM format.
+    Authority(String),
+    /// Everybody, and nothing is encrypted.
+    Unencrypted,
+}
+
+/// Where a source is and how to sign in. Has no `Debug`, so that no message shows the password.
+#[derive(Clone)]
+pub struct Access {
+    /// Without the password.
+    pub address: String,
+    pub password: Option<String>,
+    pub trust: Trust,
+}
+
+pub struct Sources {
+    dir: PathBuf,
+}
+
+impl Sources {
+    pub fn of(project: &Path) -> Sources {
+        Sources { dir: project.join("zugang") }
+    }
+
+    pub fn read(&self) -> Result<BTreeMap<String, Access>, String> {
+        let file = self.dir.join(FILE);
+        let failed = |m: String| format!("{}: {m}", file.display());
+        let text = match fs::read_to_string(&file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            text => text.map_err(|e| failed(e.to_string()))?,
+        };
+        let node = yaml::parse(&text).map_err(|(line, m)| failed(format!("Zeile {line}: {m}")))?;
+        let mut out = BTreeMap::new();
+        let yaml::Value::Map(entries) = node.value else { return Err(failed("keine Liste von Quellen".into())) };
+        for (name, node) in entries {
+            out.insert(name.clone(), access(node.value).ok_or_else(|| failed(format!("die Angaben zu '{name}' sind unvollständig")))?);
+        }
+        Ok(out)
+    }
+
+    pub fn change<T>(&self, f: impl FnOnce(&mut BTreeMap<String, Access>) -> Result<T, String>) -> Result<T, String> {
+        guarded(&self.dir, || {
+            let mut all = self.read()?;
+            let done = f(&mut all)?;
+            let mut text = String::from("# Geschrieben von 'jssdb app quelle'. Enthält Passwörter und gehört nicht in Git.\n{\n");
+            for (name, a) in &all {
+                text.push_str(&format!("  \"{name}\": {{adresse: {}", quote(&a.address)));
+                if let Some(p) = &a.password {
+                    text.push_str(&format!(", passwort: {}", quote(p)));
+                }
+                match &a.trust {
+                    Trust::System => {}
+                    Trust::Authority(pem) => text.push_str(&format!(", zertifikat: {}", quote(pem))),
+                    Trust::Unencrypted => text.push_str(", verschluesselt: nein"),
+                }
+                text.push_str("},\n");
+            }
+            text.push_str("}\n");
+            write_private(&self.dir, FILE, &text)?;
+            Ok(done)
+        })
+    }
+}
+
+fn access(v: yaml::Value) -> Option<Access> {
+    let yaml::Value::Map(entries) = v else { return None };
+    let (mut address, mut password, mut trust) = (None, None, Trust::System);
+    for (key, node) in entries {
+        let yaml::Value::Text(text) = node.value else { return None };
+        match key.as_str() {
+            "adresse" => address = Some(text),
+            "passwort" => password = Some(text),
+            "zertifikat" => trust = Trust::Authority(text),
+            "verschluesselt" if text == "nein" => trust = Trust::Unencrypted,
+            _ => return None,
+        }
+    }
+    Some(Access { address: address?, password, trust })
+}
+
+/// A table of a source, as its catalog describes it.
+pub struct Described {
+    /// A query for all of it.
+    pub sql: String,
+    /// Headings, with the type if there is one here that fits.
+    pub columns: Vec<(String, Option<crate::model::Type>)>,
+    /// Headings of the primary key.
+    pub key: Vec<String>,
+}
+
+/// A row as text, in the way that `Format::default()` describes. `None` is NULL.
+pub type Texts = Vec<Option<String>>;
+
+/// What a kind of database must be able to do. All that is read over one connection belongs to one
+/// moment, so that orders fit their customers.
+pub trait Connection {
+    /// Tables and views with their estimated numbers of rows.
+    fn tables(&mut self) -> Result<Vec<(String, u64)>, String>;
+    fn describe(&mut self, table: &str) -> Result<Described, String>;
+    /// The headings of a query. An error comes with the line in the query, if it is known.
+    fn headings(&mut self, sql: &str) -> Result<Vec<String>, (Option<usize>, String)>;
+    /// Read these columns, and only rows in which the column `from.0` is not below `from.1` or is empty.
+    fn read(&mut self, sql: &str, columns: &[&str], from: Option<(&str, &str)>, limit: Option<u32>, row: &mut dyn FnMut(Texts)) -> Result<(), String>;
+}
+
+/// The kinds of databases, told by the beginning of the address.
+pub fn connect(a: &Access) -> Result<Box<dyn Connection>, String> {
+    if is_postgres(&a.address) { Ok(Box::new(Postgres::connect(a)?)) } else { Err(UNKNOWN.into()) }
+}
+
+/// Whether an address can be one, before anybody is asked for a password.
+pub fn check_address(address: &str) -> Result<(), String> {
+    if is_postgres(address) { crate::postgres::check_address(address) } else { Err(UNKNOWN.into()) }
+}
+
+const UNKNOWN: &str = "die Adresse muss so aussehen: postgresql://NUTZER@SERVER:5432/DATENBANK. Andere Datenbanken gehen noch nicht";
+
+fn is_postgres(address: &str) -> bool {
+    ["postgresql://", "postgres://"].iter().any(|p| address.starts_with(p))
+}
+
+/// The connections of one run. Each is opened when the first table needs it.
+pub struct Links {
+    sources: Sources,
+    open: BTreeMap<String, Box<dyn Connection>>,
+}
+
+impl Links {
+    pub fn of(project: &Path) -> Links {
+        Links { sources: Sources::of(project), open: BTreeMap::new() }
+    }
+
+    pub fn get(&mut self, name: &str) -> Result<&mut dyn Connection, String> {
+        if !self.open.contains_key(name) {
+            let all = self.sources.read()?;
+            let access = all.get(name).ok_or_else(|| {
+                let hint = hint(name, all.keys().map(String::as_str));
+                format!("die Quelle '{name}' ist auf diesem Rechner nicht eingerichtet{hint} \
+                         Einrichten: jssdb app quelle PROJEKT {name} postgresql://NUTZER@SERVER:5432/DATENBANK")
+            })?;
+            let new = connect(access).map_err(|e| format!("Quelle '{name}': {e}"))?;
+            self.open.insert(name.into(), new);
+        }
+        self.open.get_mut(name).map(|c| &mut **c as _).ok_or_else(|| name.to_string())
+    }
+}
+
+/// What a query yielded.
+#[derive(Default)]
+pub struct Rows {
+    pub rows: Vec<Vec<Value>>,
+    pub bad: Vec<Bad>,
+    /// For each row a hash of what the source sent.
+    pub hashes: Vec<u128>,
+}
+
+/// Read the columns of a table. The error names the file with the query.
+pub fn rows(
+    c: &mut dyn Connection, (file, sql): &(String, String), fields: &[Field], from: Option<(&str, &str)>, hash: impl Fn(&[u8]) -> u128,
+) -> Result<Rows, String> {
+    let found = c.headings(sql).map_err(|(line, e)| match line {
+        Some(line) => format!("{file}:{line}: {e}"),
+        None => format!("{file}: {e}"),
+    })?;
+    for f in fields {
+        match found.iter().filter(|h| **h == f.heading).count() {
+            1 => {}
+            0 => {
+                let hint = hint(&f.heading, found.iter().map(String::as_str));
+                return Err(format!("{file}: die Spalte \"{}\" fehlt im Ergebnis{hint} Vorhanden sind: {}", f.heading, found.join(", ")));
+            }
+            _ => return Err(format!("{file}: die Spalte \"{}\" kommt im Ergebnis mehrfach vor", f.heading)),
+        }
+    }
+    let headings: Vec<&str> = fields.iter().map(|f| f.heading.as_str()).collect();
+    let (mut out, format) = (Rows::default(), Format::default());
+    c.read(sql, &headings, from, None, &mut |texts| {
+        out.hashes.push(hash(format!("{texts:?}").as_bytes()));
+        let read = |(f, t): (&Field, &Option<String>)| match t {
+            None => Ok(Value::Null),
+            // Here NULL and an empty text are told apart, other than in files.
+            Some(t) if f.ty == crate::model::Type::TEXT => Ok(Value::Utf8(t.clone())),
+            Some(t) => value(t, f.ty, &format).ok_or_else(|| Bad {
+                line: out.hashes.len(),
+                column: f.heading.clone(),
+                value: t.clone(),
+                reason: format!("ist kein Wert vom Typ {}", f.ty.name()),
+            }),
+        };
+        match fields.iter().zip(&texts).map(read).collect() {
+            Ok(row) => out.rows.push(row),
+            Err(bad) => out.bad.push(bad),
+        }
+    })
+    .map_err(|e| format!("{file}: {e}"))?;
+    Ok(out)
+}

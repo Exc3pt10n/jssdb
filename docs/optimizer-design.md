@@ -175,8 +175,11 @@ These choices are made during execution and do not use the optimizer:
 | Choice | Rule |
 |---|---|
 | Skip a zone | A conjunct cannot match and the predicate cannot fail |
-| Dense grouping | Key range up to 65,536, or no larger than the input row count |
-| Workers for a larger key range | One per 8 rows per key slot, at least one |
+| Pack grouping keys into one integer | Bounds or texts of every key are known and all combinations number at most 2^62. Up to 65,536 texts are merged if they come from several places; plain columns count up to 16,383 rows |
+| Dense grouping | Up to 65,536 combinations, or 262,144 if there are 16 rows for each; on one thread as many as input rows |
+| Scatter by key range | More combinations than that, but at most four per input row |
+| Partitions | One per 65,536 rows or combinations, at least 4 per thread, at most 128 |
+| Join by dictionary code | At least 4 probe rows per string of the dictionary, at most 262,144 strings |
 | Dictionary-encode text | At least 16 rows per value, at most 65,536 values, and smaller |
 | Dense join table | Key range at most four times the build rows |
 | Parallel merge | At least 20,000 groups across workers |

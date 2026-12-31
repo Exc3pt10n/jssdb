@@ -5,15 +5,18 @@
 //! nothing. Expressions run over whole batches. Data-dependent errors count only
 //! on rows that are selected and non-null, which matches row-at-a-time semantics.
 
+mod group;
 mod join;
+mod pack;
 mod sort;
+mod states;
 mod window;
 
 use crate::workers::spread;
 use crate::memory::{Held, Memory, heap, reserve, row_bytes};
 use crate::{kernels as k, sort_rows};
 use jssdb_jqir::{
-    AggFunc, Aggregate, ArithOp, CmpOp, Expr, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
+    AggFunc, Aggregate, ArithOp, CmpOp, DatePart, Expr, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
     node_width,
 };
 use jssdb_storage::{Column, ColumnData, Database, Dictionary, ZONE_ROWS, Zones, get_bit};
@@ -22,7 +25,7 @@ use jssdb_types::{
 };
 use join::JoinTable;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Default rows per batch. A multiple of 64, so storage bitmaps slice by word.
@@ -627,6 +630,7 @@ impl<'a> Gathered<'a> {
             Data::I64(d) => reserve(d.to_mut(), rows, held),
             Data::F64(d) => reserve(d.to_mut(), rows, held),
             Data::Str(s) => reserve(s, rows, held),
+            Data::Dict(c, _) => reserve(c.to_mut(), rows, held),
             _ => Ok(()),
         }
     }
@@ -637,12 +641,32 @@ impl<'a> Gathered<'a> {
             Data::I64(Cow::Owned(d)) => d.capacity() * 8,
             Data::F64(Cow::Owned(d)) => d.capacity() * 8,
             Data::Str(s) => s.capacity() * size_of::<Cow<str>>(),
+            Data::Dict(Cow::Owned(c), _) => c.capacity() * 4,
             _ => 0,
         };
         data + self.valid.capacity() + self.text
     }
 
+    /// Text stays in codes as long as all of it comes from one dictionary.
+    fn choose_text(&mut self, v: &Vector<'a>) {
+        match (&mut self.data, &v.data) {
+            (Data::Str(_), Data::Dict(_, d)) if self.len == 0 => self.data = Data::Dict(vec![].into(), d),
+            (Data::Dict(_, d), Data::Dict(_, e)) if std::ptr::eq(*d, *e) => {}
+            (Data::Dict(..), Data::ConstStr(_)) if v.valid.as_ref().is_some_and(|v| v.iter().all(|w| *w == 0)) => {}
+            (Data::Dict(..), _) => self.spell_out(),
+            _ => {}
+        }
+    }
+
+    /// Replace codes by references to their strings.
+    fn spell_out(&mut self) {
+        if let Data::Dict(c, d) = &self.data {
+            self.data = Data::Str(c.iter().map(|c| Cow::Borrowed(d.get(*c))).collect());
+        }
+    }
+
     fn append(&mut self, v: &Vector<'a>, rows: &[u32]) {
+        self.choose_text(v);
         let at = rows.iter().map(|r| *r as usize);
         match (&mut self.data, &v.data) {
             (Data::Unused, _) => return,
@@ -651,6 +675,9 @@ impl<'a> Gathered<'a> {
             (Data::I64(o), Data::Bool(b)) => o.to_mut().extend(at.map(|i| i64::from(get_bit(b, i)))),
             (Data::F64(o), Data::F64(d)) => o.to_mut().extend(at.map(|i| d[i])),
             (Data::F64(o), Data::ConstF64(c)) => o.to_mut().extend(at.map(|_| *c)),
+            (Data::Dict(o, _), Data::Dict(c, _)) => o.to_mut().extend(at.map(|i| c[i])),
+            // Only NULLs, for which any code will do.
+            (Data::Dict(o, _), Data::ConstStr(_)) => o.to_mut().extend(at.map(|_| 0)),
             (Data::Str(o), Data::Dict(c, d)) => o.extend(at.map(|i| Cow::Borrowed(d.get(c[i])))),
             (Data::Str(o), Data::Str(d)) => {
                 let text = &mut self.text;
@@ -733,7 +760,8 @@ enum Source<'a> {
 enum Op<'a> {
     Filter(&'a Expr),
     Project(&'a [(String, Expr)]),
-    Probe(JoinTable<'a>),
+    /// Shared, since several inputs of a union may probe the same table.
+    Probe(Arc<JoinTable<'a>>),
 }
 
 /// Might any value within `[lo, hi]` satisfy `value op c`?
@@ -798,6 +826,21 @@ impl<'a> Pipeline<'a> {
             batches.extend(starts.map(|s| (c, s, batch.min(chunk.len - s))));
         }
         Pipeline { source: Source::Chunks { chunks, batches }, ops: vec![] }
+    }
+
+    fn filter(&mut self, predicate: &'a Expr) {
+        let only_safe_filters = self.ops.iter().all(|o| matches!(o, Op::Filter(e) if infallible(e)));
+        if let Source::Table { cols, prune, .. } = &mut self.source
+            && only_safe_filters
+            && infallible(predicate)
+        {
+            let mut found = Vec::new();
+            conjuncts(predicate, &mut found);
+            let found = found.into_iter().filter(|(_, _, v)| !v.is_null());
+            let bind = |(c, op, v): (usize, _, _)| (cols[c].expect("the predicate reads it"), op, v);
+            prune.extend(found.map(bind));
+        }
+        self.ops.push(Op::Filter(predicate));
     }
 
     fn batches(&self, batch: usize) -> usize {
@@ -935,6 +978,28 @@ fn mark(e: &Expr, used: &mut [bool]) {
     }
 }
 
+/// Longest plain text column whose values are listed to number them.
+const MAX_LISTED: usize = 1 << 14;
+
+/// Everything that a text column can hold, besides NULL.
+#[derive(Default)]
+struct Texts<'a> {
+    dictionaries: Vec<&'a Dictionary>,
+    literals: Vec<&'a str>,
+}
+
+/// The bounds of no values at all.
+const NOTHING: (i64, i64) = (i64::MAX, i64::MIN);
+
+/// Any bounds do for no values.
+fn known(span: (i64, i64)) -> (i64, i64) {
+    if span == NOTHING { (0, 0) } else { span }
+}
+
+fn cover(a: (i64, i64), b: (i64, i64)) -> (i64, i64) {
+    (a.0.min(b.0), a.1.max(b.1))
+}
+
 struct Exec<'a> {
     plan: &'a ValidatedPlan,
     db: &'a Database,
@@ -1016,42 +1081,31 @@ impl<'a> Exec<'a> {
         Ok(self.schema(node)?.fields.iter().map(|f| f.ty).collect())
     }
 
-    /// Lower a logical sub-plan, running whatever has to be materialised.
+    /// Lower a logical sub-plan, running whatever has to be materialised. The inputs of a
+    /// union become pipelines of their own, which spares copying them.
     /// `used` flags the output columns that the consumer reads.
-    fn pipeline(&self, node: &'a Node, used: &[bool]) -> Result<Pipeline<'a>> {
+    fn pipelines(&self, node: &'a Node, used: &[bool]) -> Result<Vec<Pipeline<'a>>> {
         match node {
             Node::Scan { table, columns } => {
                 let t = self.db.table(table).expect("dependencies were checked");
                 let col = |(c, used): (&usize, &bool)| used.then(|| &t.columns()[*c]);
                 let cols = columns.iter().zip(used).map(col).collect();
                 let source = Source::Table { cols, rows: t.rows(), prune: vec![] };
-                Ok(Pipeline { source, ops: vec![] })
+                Ok(vec![Pipeline { source, ops: vec![] }])
             }
             Node::Filter { predicate, input } => {
                 let mut below = used.to_vec();
                 mark(predicate, &mut below);
-                let mut p = self.pipeline(input, &below)?;
-                let only_safe_filters =
-                    p.ops.iter().all(|o| matches!(o, Op::Filter(e) if infallible(e)));
-                if let Source::Table { cols, prune, .. } = &mut p.source
-                    && only_safe_filters
-                    && infallible(predicate)
-                {
-                    let mut found = Vec::new();
-                    conjuncts(predicate, &mut found);
-                    let found = found.into_iter().filter(|(_, _, v)| !v.is_null());
-                    let bind = |(c, op, v): (usize, _, _)| (cols[c].expect("the predicate reads it"), op, v);
-                    prune.extend(found.map(bind));
-                }
-                p.ops.push(Op::Filter(predicate));
-                Ok(p)
+                let mut all = self.pipelines(input, &below)?;
+                all.iter_mut().for_each(|p| p.filter(predicate));
+                Ok(all)
             }
             Node::Project { exprs, input } => {
                 let mut below = vec![false; self.types(input)?.len()];
                 exprs.iter().for_each(|(_, e)| mark(e, &mut below));
-                let mut p = self.pipeline(input, &below)?;
-                p.ops.push(Op::Project(exprs));
-                Ok(p)
+                let mut all = self.pipelines(input, &below)?;
+                all.iter_mut().for_each(|p| p.ops.push(Op::Project(exprs)));
+                Ok(all)
             }
             Node::Join { kind, on, condition, left, right } => {
                 let (lt, rt) = (self.types(left)?, self.types(right)?);
@@ -1067,15 +1121,20 @@ impl<'a> Exec<'a> {
                 let (probe_types, build_types) = (keep(&lt, l), keep(&rt, r));
                 let (mut l, mut r) = (l.to_vec(), r.to_vec());
                 on.iter().for_each(|(a, b)| (l[*a], r[*b]) = (true, true));
-                let mut p = self.pipeline(left, &l)?;
-                let rows = p.batches(self.opts.batch) * self.opts.batch;
+                let mut all = self.pipelines(left, &l)?;
+                let rows = self.input_rows(&all);
                 let mut table = self.build(on, right, &r, rows, probe_types, build_types)?;
                 (table.kind, table.condition) = (*kind, condition.as_ref());
-                p.ops.push(Op::Probe(table));
-                Ok(p)
+                let table = Arc::new(table);
+                all.iter_mut().for_each(|p| p.ops.push(Op::Probe(table.clone())));
+                Ok(all)
             }
-            Node::Aggregate { .. } | Node::Union { .. } | Node::Window { .. } | Node::Sort { .. } | Node::Limit { .. } => {
-                Ok(Pipeline::chunks(self.gather(node, used)?, self.opts.batch))
+            Node::Union { inputs } => {
+                let all = inputs.iter().map(|n| self.pipelines(n, used)).collect::<Result<Vec<_>>>()?;
+                Ok(all.into_iter().flatten().collect())
+            }
+            Node::Aggregate { .. } | Node::Window { .. } | Node::Sort { .. } | Node::Limit { .. } => {
+                Ok(vec![Pipeline::chunks(self.gather(node, used)?, self.opts.batch)])
             }
         }
     }
@@ -1096,17 +1155,9 @@ impl<'a> Exec<'a> {
             Node::Aggregate { keys, aggs, input } => self.aggregate(node, keys, aggs, input),
             Node::Window { partition, order, funcs, input } => self.window(partition, order, funcs, input),
             Node::Sort { .. } | Node::Limit { .. } => self.sorted_chunks(node),
-            Node::Union { inputs } => {
-                let mut all = Vec::new();
-                for input in inputs {
-                    all.append(&mut self.gather(input, used)?);
-                }
-                Ok(all)
-            }
-            Node::Scan { .. } | Node::Filter { .. } | Node::Project { .. } | Node::Join { .. } => {
+            Node::Scan { .. } | Node::Filter { .. } | Node::Project { .. } | Node::Join { .. } | Node::Union { .. } => {
                 let types: Vec<_> = self.types(node)?.into_iter().zip(used).map(|(t, u)| u.then_some(t)).collect();
-                let p = self.pipeline(node, used)?;
-                let parts = self.fold(&p, || self.collector(&types))?;
+                let parts = self.fold(&self.pipelines(node, used)?, || self.collector(&types))?;
                 let chunk = |p: Collect<'a>| Chunk {
                     len: p.len,
                     cols: p.cols.into_iter().zip(&types).map(|(g, t)| g.finish(*t)).collect(),
@@ -1119,171 +1170,127 @@ impl<'a> Exec<'a> {
 
     /// order-independent (SUM(f64) is exact), so neither the thread count nor
     /// scheduling can change the final result.
-    fn fold<P: Partial<'a>>(&self, p: &Pipeline<'a>, new: impl Fn() -> P + Sync) -> Result<Vec<P>> {
-        let cursor = AtomicUsize::new(0);
-        let workers = if self.opts.threads > 1 { self.opts.threads.min(p.morsels(self.opts.batch)) } else { 1 };
-        let (batches, piece) = (p.batches(self.opts.batch), MORSEL_BATCHES);
-        let more = || cursor.load(Ordering::Relaxed).saturating_add(piece) < batches;
+    fn fold<P: Partial<'a>>(&self, pipelines: &[Pipeline<'a>], new: impl Fn() -> P + Sync) -> Result<Vec<P>> {
+        let batch = self.opts.batch;
+        let cursors: Vec<_> = pipelines.iter().map(|_| AtomicUsize::new(0)).collect();
+        let morsels = || pipelines.iter().map(|p| p.morsels(batch)).sum();
+        let workers = if self.opts.threads > 1 { self.opts.threads.min(morsels()) } else { 1 };
+        let left = |(p, c): (&Pipeline, &AtomicUsize)| c.load(Ordering::Relaxed).saturating_add(MORSEL_BATCHES) < p.batches(batch);
+        let more = || pipelines.iter().zip(&cursors).any(left);
         let work = || {
             let mut state = new();
-            let r = p.work(&cursor, self.opts, self.cancel, &mut |b| state.consume(&b));
-            if r.is_err() {
-                // Stop the other workers; the query has failed.
-                cursor.store(usize::MAX / 2, Ordering::Relaxed);
+            for (p, cursor) in pipelines.iter().zip(&cursors) {
+                if let Err(e) = p.work(cursor, self.opts, self.cancel, &mut |b| state.consume(&b)) {
+                    // Stop the other workers; the query has failed.
+                    cursors.iter().for_each(|c| c.store(usize::MAX / 2, Ordering::Relaxed));
+                    return Err(e);
+                }
             }
-            r.map(|()| state)
+            Ok(state)
         };
         spread(workers, &more, &work).into_iter().collect()
     }
 
-    /// Bounds of an integer output column, if it is an unmodified table column.
+    /// The rows that the pipelines read, rounded up to whole batches.
+    fn input_rows(&self, pipelines: &[Pipeline<'a>]) -> usize {
+        pipelines.iter().map(|p| p.batches(self.opts.batch) * self.opts.batch).sum()
+    }
+
+    /// Bounds of an integer output column, if they are easy to tell.
     fn int_bounds(&self, node: &Node, c: usize) -> Option<(i64, i64)> {
+        self.span(node, c).map(known)
+    }
+
+    /// The same for an expression over the output of `input`.
+    fn expr_bounds(&self, e: &Expr, input: &Node) -> Option<(i64, i64)> {
+        self.expr_span(e, input).map(known)
+    }
+
+    /// Like `int_bounds`, but `NOTHING` if there are only NULLs.
+    fn span(&self, node: &Node, c: usize) -> Option<(i64, i64)> {
         match node {
             Node::Scan { table, columns } => {
-                let stats = self.db.table(table)?.columns()[columns[c]].stats();
-                match (&stats.min, &stats.max) {
+                let column = &self.db.table(table)?.columns()[columns[c]];
+                match (&column.stats().min, &column.stats().max) {
                     (Some(Value::Int64(a)), Some(Value::Int64(b))) => Some((*a, *b)),
+                    (None, None) if matches!(column.data(), ColumnData::Int64(_)) => Some(NOTHING),
                     _ => None,
                 }
             }
-            Node::Filter { input, .. } | Node::Sort { input, .. } | Node::Limit { input, .. } => {
-                self.int_bounds(input, c)
+            Node::Filter { input, .. } | Node::Sort { input, .. } | Node::Limit { input, .. } => self.span(input, c),
+            Node::Project { exprs: from, input } | Node::Aggregate { keys: from, input, .. } => {
+                self.expr_span(&from.get(c)?.1, input)
             }
-            Node::Project { exprs, input } => match exprs[c].1 {
-                Expr::Column(i) => self.int_bounds(input, i),
-                _ => None,
-            },
             Node::Join { left, right, .. } => {
-                let n = self.types(left).ok()?.len();
-                if c < n { self.int_bounds(left, c) } else { self.int_bounds(right, c - n) }
+                let n = node_width(left);
+                if c < n { self.span(left, c) } else { self.span(right, c - n) }
             }
-            // An input without values has no bounds, and then neither has the union.
-            Node::Union { inputs } => {
-                let mut all = inputs.iter().map(|n| self.int_bounds(n, c));
-                let first = all.next()??;
-                all.try_fold(first, |(lo, hi), b| b.map(|(l, h)| (lo.min(l), hi.max(h))))
-            }
-            Node::Aggregate { .. } | Node::Window { .. } => None,
+            Node::Window { input, .. } => if c < node_width(input) { self.span(input, c) } else { None },
+            Node::Union { inputs } => inputs.iter().try_fold(NOTHING, |all, n| Some(cover(all, self.span(n, c)?))),
         }
     }
 
-    fn aggregate(
-        &self,
-        node: &Node,
-        keys: &'a [(String, Expr)],
-        aggs: &'a [Aggregate],
-        input: &'a Node,
-    ) -> Result<Vec<Chunk<'a>>> {
-        let schema = self.schema(input)?;
-        let float = |a: &Aggregate| match &a.arg {
-            Some(e) => Ok(expr_field(e, &schema)?.0 == DataType::Float64),
-            None => Ok(false),
-        };
-        let floats = aggs.iter().map(float).collect::<Result<Vec<bool>>>()?;
-        let mut used = vec![false; schema.fields.len()];
-        keys.iter().for_each(|(_, e)| mark(e, &mut used));
-        aggs.iter().filter_map(|a| a.arg.as_ref()).for_each(|e| mark(e, &mut used));
-        let p = self.pipeline(input, &used)?;
-        let types = self.types(node)?;
-        let simd = self.opts.simd;
-        if keys.is_empty() {
-            let mut parts = self.fold(&p, || Totals::new(aggs, &floats, simd))?.into_iter();
-            let mut total = parts.next().expect("at least one worker");
-            parts.for_each(|p| total.merge(p));
-            let one = |(v, t): (Value, &DataType)| from_values(*t, std::iter::once(v));
-            let cols = total.finish()?.into_iter().zip(&types).map(one).collect::<Result<_>>()?;
-            return Ok(vec![Chunk { len: 1, cols, _held: Held::default() }]);
-        }
-        let single_int = keys.len() == 1 && expr_field(&keys[0].1, &schema)?.0 == DataType::Int64;
-        // Direct indexing pays when the slots fit in cache, or when there are
-        // enough rows per slot to repay clearing the array.
-        let bounds = match &keys[0].1 {
-            Expr::Column(c) if single_int => self.int_bounds(input, *c),
+    fn expr_span(&self, e: &Expr, input: &Node) -> Option<(i64, i64)> {
+        match e {
+            Expr::Column(c) => self.span(input, *c),
+            Expr::Literal(_, Value::Int64(v)) => Some((*v, *v)),
+            Expr::Literal(DataType::Int64, Value::Null) => Some(NOTHING),
+            // Later days never have an earlier year. Far away from today that is not worth proving.
+            Expr::DatePart(p, a) => match (p, self.expr_span(a, input)) {
+                (_, Some(NOTHING)) => Some(NOTHING),
+                (DatePart::Month, _) => Some((1, 12)),
+                (DatePart::Day, _) => Some((1, 31)),
+                (_, days) => days.filter(|(lo, hi)| *lo > -1 << 40 && *hi < 1 << 40).map(|(lo, hi)| (p.of(lo), p.of(hi))),
+            },
+            Expr::If(_, a, b) => Some(cover(self.expr_span(a, input)?, self.expr_span(b, input)?)),
             _ => None,
-        };
-        let input_rows = (p.batches(self.opts.batch) * self.opts.batch) as i128;
-        let range = bounds.map_or(i128::MAX, |(lo, hi)| hi as i128 - lo as i128 + 1);
-        let (threads, small) = (self.opts.threads, range <= 1 << 16);
-        let router = if !small && threads > 1 && range <= 4 * input_rows {
-            Router::range(bounds.expect("range is known"), 4 * threads)
-        } else {
-            Router::Hash { partitions: 2 * threads }
-        };
-        let new = |dense| Groups::new(keys, aggs, &floats, single_int, dense, self.memory, simd, self.cancel);
-        let local = bounds.filter(|_| small || threads == 1 && range <= input_rows);
-        let key_types: Vec<_> = types[..keys.len()].iter().map(|t| Some(*t)).collect();
-        let arg_types = aggs.iter().map(|a| a.arg.as_ref().map(|e| expr_field(e, &schema)).transpose());
-        let arg_types: Vec<_> = arg_types.map(|t| Ok(t?.map(|t| t.0))).collect::<Result<_>>()?;
-        let mut parts = self.fold(&p, || Spread {
-            groups: new(local),
-            seen: 0,
-            adaptive: threads > 1 && !small,
-            scattering: matches!(router, Router::Range { .. }),
-            router,
-            types: key_types.iter().chain(&arg_types).copied().collect(),
-            parts: vec![],
-            lists: vec![],
-            memory: self.memory,
-            held: self.memory.nothing(),
-            expected: input_rows as usize / threads / router.partitions() * 9 / 8,
-        })?;
-        if parts.len() == 1 && parts[0].parts.is_empty() {
-            return Ok(vec![parts.remove(0).groups.finish(&types)?]);
         }
-        for s in parts.iter_mut().flat_map(|p| &mut p.groups.states) {
-            if let GroupState::SumFloat(s) = s {
-                s.settle();
-            }
-        }
-        // Merge by key partition, so that workers never touch the same group.
-        let found: usize = parts.iter().map(|p| p.groups.len()).sum();
-        let scattered = parts.iter().any(|p| !p.parts.is_empty());
-        let router = if scattered || found >= MIN_PARALLEL_MERGE {
-            router
-        } else {
-            Router::Hash { partitions: 1 }
-        };
-        let n = router.partitions();
-        let mut rows: Vec<Vec<(Vec<Gathered>, Held)>> = (0..n).map(|_| vec![]).collect();
-        for p in &mut parts {
-            for (cols, r) in p.parts.drain(..).zip(&mut rows) {
-                let held = p.held.split(cols.iter().map(Gathered::bytes).sum());
-                r.push((cols, held));
-            }
-        }
-        let rows: Vec<_> = rows.into_iter().map(std::sync::Mutex::new).collect();
-        let workers = threads.min(n);
-        let _routes = self.memory.hold(found * 4)?;
-        let routes = parallel(workers, |w| {
-            let mine = parts.iter().skip(w).step_by(workers);
-            mine.map(|p| p.groups.route(router)).collect::<Result<Vec<_>>>()
-        })?;
-        let next = AtomicUsize::new(0);
-        let work = || {
-            let mut out = Vec::new();
-            loop {
-                let part = next.fetch_add(1, Ordering::Relaxed);
-                if part >= n {
-                    return Ok(out);
-                }
-                let mut g = new(router.bounds(part));
-                for (i, p) in parts.iter().enumerate() {
-                    g.merge(&p.groups, &routes[i % workers][i / workers][part])?;
-                }
-                let mine = std::mem::take(&mut *rows[part].lock().expect("no worker panicked"));
-                for (cols, _held) in mine {
-                    g.absorb(cols, &key_types, &arg_types, self.opts.batch)?;
-                }
-                out.push(g.finish(&types)?);
-            }
-        };
-        let done = spread(workers, &|| next.load(Ordering::Relaxed) < n, &work);
-        Ok(done.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
     }
-}
 
-/// Fewer groups than this merge faster on one thread than on several.
-const MIN_PARALLEL_MERGE: usize = 20_000;
+    /// Collect where the values of a text column come from. False if that is hard to tell.
+    fn texts(&self, node: &'a Node, c: usize, out: &mut Texts<'a>) -> bool {
+        match node {
+            Node::Scan { table, columns } => match self.db.table(table).map(|t| t.columns()[columns[c]].data()) {
+                Some(ColumnData::Dictionary { dictionary, .. }) => {
+                    if !out.dictionaries.iter().any(|d| std::ptr::eq(*d, dictionary)) {
+                        out.dictionaries.push(dictionary);
+                    }
+                    true
+                }
+                // Small tables are often not worth a dictionary.
+                Some(ColumnData::Utf8 { offsets, bytes }) if offsets.len() <= MAX_LISTED => {
+                    out.literals.extend(offsets.windows(2).map(|w| &bytes[w[0]..w[1]]));
+                    true
+                }
+                _ => false,
+            },
+            Node::Filter { input, .. } | Node::Sort { input, .. } | Node::Limit { input, .. } => self.texts(input, c, out),
+            Node::Project { exprs: from, input } | Node::Aggregate { keys: from, input, .. } => {
+                from.get(c).is_some_and(|(_, e)| self.expr_texts(e, input, out))
+            }
+            Node::Window { input, .. } => c < node_width(input) && self.texts(input, c, out),
+            Node::Join { left, right, .. } => {
+                let n = node_width(left);
+                if c < n { self.texts(left, c, out) } else { self.texts(right, c - n, out) }
+            }
+            Node::Union { inputs } => inputs.iter().all(|n| self.texts(n, c, out)),
+        }
+    }
+
+    fn expr_texts(&self, e: &'a Expr, input: &'a Node, out: &mut Texts<'a>) -> bool {
+        match e {
+            Expr::Column(c) => self.texts(input, *c, out),
+            Expr::Literal(_, Value::Utf8(s)) => {
+                out.literals.push(s);
+                true
+            }
+            Expr::Literal(_, Value::Null) => true,
+            Expr::If(_, a, b) => self.expr_texts(a, input, out) && self.expr_texts(b, input, out),
+            _ => false,
+        }
+    }
+
+}
 
 /// Gathers selected rows as columns.
 struct Collect<'a> {
@@ -1424,6 +1431,11 @@ fn order_key(x: f64) -> i64 {
     if x.is_nan() { i64::MAX } else { bits ^ ((bits >> 63) as u64 >> 1) as i64 }
 }
 
+/// The way back; every NaN has become the same one. Applying the change twice undoes it.
+fn from_order_key(key: i64) -> f64 {
+    if key == i64::MAX { f64::NAN } else { f64::from_bits((key ^ ((key >> 63) as u64 >> 1) as i64) as u64) }
+}
+
 /// The selected row with the smallest or largest key.
 #[inline(always)]
 fn extreme_row(live: &[u64], func: AggFunc, key: impl Fn(usize) -> i64) -> Option<usize> {
@@ -1452,680 +1464,5 @@ fn improve(best: &mut Value, func: AggFunc, v: &Vector, i: usize) {
     let better = order.is_none_or(|o| if func == AggFunc::Min { o.is_lt() } else { o.is_gt() });
     if better {
         *best = v.value(i);
-    }
-}
-
-/// Injective encoding of a key cell; semantically equal floats encode equally.
-#[inline]
-fn encode_key(v: &Vector, i: usize, out: &mut Vec<u8>) {
-    if v.valid.as_ref().is_some_and(|b| !get_bit(b, i)) {
-        out.push(0);
-        return;
-    }
-    out.push(1);
-    match &v.data {
-        Data::Bool(b) => out.push(u8::from(get_bit(b, i))),
-        Data::I64(d) => out.extend(d[i].to_le_bytes()),
-        Data::ConstI64(c) => out.extend(c.to_le_bytes()),
-        Data::F64(d) => out.extend(canonical_f64(d[i]).to_bits().to_le_bytes()),
-        Data::ConstF64(c) => out.extend(canonical_f64(*c).to_bits().to_le_bytes()),
-        d => {
-            let s = d.text(i);
-            out.extend((s.len() as u64).to_le_bytes());
-            out.extend(s.as_bytes());
-        }
-    }
-}
-
-/// Per-aggregate state, indexed by group id.
-enum GroupState {
-    Count(Vec<i64>),
-    SumInt(Vec<(i128, bool)>),
-    SumFloat(FloatSums),
-    /// With the bytes of all texts.
-    Best(AggFunc, Vec<Value>, usize),
-}
-
-/// Exact sums per group. While there are few groups, values are first collected
-/// per group, because a full buffer is much cheaper to add than single values.
-struct FloatSums {
-    sums: Vec<(ExactSum, bool)>,
-    /// `PENDING` slots per group and how many are filled. Empty once unused.
-    pending: Vec<f64>,
-    filled: Vec<usize>,
-    simd: SimdLevel,
-}
-
-const PENDING: usize = 512;
-const MAX_PENDING_GROUPS: usize = 64;
-
-impl FloatSums {
-    fn new(simd: SimdLevel) -> Self {
-        FloatSums { sums: vec![], pending: vec![], filled: vec![], simd }
-    }
-
-    fn push(&mut self) {
-        self.sums.push((ExactSum::new(), false));
-        if self.sums.len() <= MAX_PENDING_GROUPS {
-            self.pending.resize(self.sums.len() * PENDING, 0.0);
-            self.filled.push(0);
-        } else if !self.filled.is_empty() {
-            self.settle();
-            (self.pending, self.filled) = (vec![], vec![]);
-        }
-    }
-
-    #[inline]
-    fn add(&mut self, g: usize, x: f64) {
-        self.sums[g].1 = true;
-        let Some(n) = self.filled.get_mut(g) else { return self.sums[g].0.add(x) };
-        self.pending[g * PENDING + *n] = x;
-        *n += 1;
-        if *n == PENDING {
-            self.flush(g);
-        }
-    }
-
-    fn flush(&mut self, g: usize) {
-        let n = std::mem::take(&mut self.filled[g]);
-        let values = &self.pending[g * PENDING..][..n];
-        let sum = &mut self.sums[g].0;
-        match k::split_sum(values, self.simd) {
-            Some(parts) => parts.into_iter().for_each(|x| sum.add(x)),
-            None => values.iter().for_each(|x| sum.add(*x)),
-        }
-    }
-
-    /// Move everything into `sums`; needed before they are read.
-    fn settle(&mut self) {
-        (0..self.filled.len()).for_each(|g| self.flush(g));
-    }
-}
-
-impl GroupState {
-    fn push(&mut self) {
-        match self {
-            GroupState::Count(v) => v.push(0),
-            GroupState::SumInt(v) => v.push((0, false)),
-            GroupState::SumFloat(s) => s.push(),
-            GroupState::Best(_, v, _) => v.push(Value::Null),
-        }
-    }
-
-    fn reserve(&mut self, groups: usize, held: &mut Held) -> Result<()> {
-        match self {
-            GroupState::Count(v) => reserve(v, groups, held),
-            GroupState::SumInt(v) => reserve(v, groups, held),
-            GroupState::SumFloat(s) => reserve(&mut s.sums, groups, held),
-            GroupState::Best(_, v, _) => reserve(v, groups, held),
-        }
-    }
-
-    /// Memory held, including what is reserved.
-    fn bytes(&self) -> usize {
-        fn array<T>(v: &Vec<T>) -> usize {
-            v.capacity() * size_of::<T>()
-        }
-        match self {
-            GroupState::Count(v) => array(v),
-            GroupState::SumInt(v) => array(v),
-            GroupState::SumFloat(s) => array(&s.sums) + array(&s.pending),
-            GroupState::Best(_, v, text) => array(v) + text,
-        }
-    }
-
-    fn update(&mut self, arg: Option<&Vector>, live: &[u64], ids: &[u32]) {
-        let g = |i: usize| ids[i] as usize;
-        match (self, arg.map(|v| &v.data)) {
-            (GroupState::Count(c), _) => k::for_each_set(live, |i| c[g(i)] += 1),
-            (GroupState::SumInt(s), Some(d)) => {
-                let mut add = |i: usize, x: i64| {
-                    let e = &mut s[g(i)];
-                    *e = (e.0 + i128::from(x), true);
-                };
-                match d {
-                    Data::I64(d) => k::for_each_set(live, |i| add(i, d[i])),
-                    Data::ConstI64(c) => k::for_each_set(live, |i| add(i, *c)),
-                    _ => unreachable!("validated aggregate"),
-                }
-            }
-            (GroupState::SumFloat(s), Some(d)) => {
-                match d {
-                    Data::F64(d) => k::for_each_set(live, |i| s.add(g(i), d[i])),
-                    Data::ConstF64(c) => k::for_each_set(live, |i| s.add(g(i), *c)),
-                    _ => unreachable!("validated aggregate"),
-                }
-            }
-            (GroupState::Best(f, b, text), _) => {
-                let v = arg.expect("min/max have an argument");
-                k::for_each_set(live, |i| {
-                    let best = &mut b[g(i)];
-                    *text -= heap(best);
-                    improve(best, *f, v, i);
-                    *text += heap(best);
-                });
-            }
-            _ => unreachable!("sum has an argument"),
-        }
-    }
-
-    /// Fold group `g` of `other` into group `id`.
-    fn merge(&mut self, id: usize, other: &GroupState, g: usize) {
-        match (self, other) {
-            (GroupState::Count(a), GroupState::Count(b)) => a[id] += b[g],
-            (GroupState::SumInt(a), GroupState::SumInt(b)) => {
-                a[id] = (a[id].0 + b[g].0, a[id].1 | b[g].1);
-            }
-            (GroupState::SumFloat(a), GroupState::SumFloat(b)) => {
-                debug_assert!(b.filled.iter().all(|n| *n == 0), "settled first");
-                a.sums[id].0.merge(&b.sums[g].0);
-                a.sums[id].1 |= b.sums[g].1;
-            }
-            (GroupState::Best(f, a, text), GroupState::Best(_, b, _)) => {
-                *text -= heap(&a[id]);
-                merge_best(&mut a[id], *f, b[g].clone());
-                *text += heap(&a[id]);
-            }
-            _ => unreachable!("workers share one plan"),
-        }
-    }
-
-    fn finish(self, ty: DataType, cancel: &Cancel) -> Result<Vector<'static>> {
-        fn sums<S, T>(
-            s: Vec<(S, bool)>,
-            cancel: &Cancel,
-            f: impl Fn(S) -> Result<T>,
-        ) -> Result<(Vec<T>, Option<Bits<'static>>)> {
-            let valid = k::pack(s.len(), |i| s[i].1);
-            let valid = s.iter().any(|x| !x.1).then(|| valid.into());
-            // `collect` would reuse the allocation, which is up to 70 times too large.
-            let mut out = Vec::with_capacity(s.len());
-            for (i, (x, _)) in s.into_iter().enumerate() {
-                cancel.check_at(i)?;
-                out.push(f(x)?);
-            }
-            Ok((out, valid))
-        }
-        Ok(match self {
-            GroupState::Count(c) => Vector { data: Data::I64(c.into()), valid: None },
-            GroupState::SumInt(s) => {
-                let (d, valid) = sums(s, cancel, |x| i64::try_from(x).map_err(|_| Error::Overflow))?;
-                Vector { data: Data::I64(d.into()), valid }
-            }
-            GroupState::SumFloat(mut s) => {
-                s.settle();
-                let (d, valid) = sums(s.sums, cancel, |x| Ok(x.finish()))?;
-                Vector { data: Data::F64(d.into()), valid }
-            }
-            GroupState::Best(_, b, _) => long_column(ty, b.into_iter().map(canonical), cancel)?,
-        })
-    }
-}
-
-enum GroupIndex {
-    /// Slot `key - min` holds the group id plus one; 0 is empty. NULL is last.
-    Dense { min: i64, slots: Vec<u32> },
-    Int(HashMap<Option<i64>, u32, IntHash>),
-    Bytes(HashMap<Box<[u8]>, u32, IntHash>),
-}
-
-enum GroupKeys {
-    Int(Vec<Option<i64>>),
-    /// Encoded form, for merging, and the values.
-    Rows(Vec<(Box<[u8]>, Vec<Value>)>),
-}
-
-struct Groups<'a> {
-    key_exprs: &'a [(String, Expr)],
-    aggs: &'a [Aggregate],
-    simd: SimdLevel,
-    cancel: &'a Cancel,
-    index: GroupIndex,
-    keys: GroupKeys,
-    /// Bytes behind the pointers of `index` and `keys`.
-    behind: usize,
-    held: Held<'a>,
-    states: Vec<GroupState>,
-    ids: Vec<u32>,
-    /// Group id plus one for each code of a dictionary key; NULL is last.
-    by_code: Option<(&'a Dictionary, Vec<u32>)>,
-}
-
-impl<'a> Groups<'a> {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        key_exprs: &'a [(String, Expr)],
-        aggs: &'a [Aggregate],
-        floats: &[bool],
-        single_int: bool,
-        dense: Option<(i64, i64)>,
-        memory: &'a Memory,
-        simd: SimdLevel,
-        cancel: &'a Cancel,
-    ) -> Self {
-        let state = |(a, float): (&Aggregate, &bool)| match (a.func, float) {
-            (AggFunc::Count, _) => GroupState::Count(vec![]),
-            (AggFunc::Sum, true) => GroupState::SumFloat(FloatSums::new(simd)),
-            (AggFunc::Sum, false) => GroupState::SumInt(vec![]),
-            (f, _) => GroupState::Best(f, vec![], 0),
-        };
-        let (index, keys) = match dense {
-            Some((min, max)) => {
-                let slots = vec![0; (max as i128 - min as i128) as usize + 2];
-                (GroupIndex::Dense { min, slots }, GroupKeys::Int(vec![]))
-            }
-            None if single_int => {
-                (GroupIndex::Int(HashMap::with_hasher(IntHash::new())), GroupKeys::Int(vec![]))
-            }
-            None => {
-                (GroupIndex::Bytes(HashMap::with_hasher(IntHash::new())), GroupKeys::Rows(vec![]))
-            }
-        };
-        let states = aggs.iter().zip(floats).map(state).collect();
-        let held = memory.nothing();
-        Groups { key_exprs, aggs, simd, cancel, index, keys, behind: 0, held, states, ids: vec![], by_code: None }
-    }
-
-    /// Memory of the index if it has room for `capacity` groups.
-    fn index_bytes(&self, capacity: usize) -> usize {
-        // A hash table keeps an eighth of its slots free, and one byte more per slot.
-        let table = |entry: usize| capacity / 7 * 8 * (entry + 1);
-        match &self.index {
-            GroupIndex::Dense { slots, .. } => slots.capacity() * 4,
-            GroupIndex::Int(_) => table(size_of::<(Option<i64>, u32)>()),
-            GroupIndex::Bytes(_) => table(size_of::<(Box<[u8]>, u32)>()),
-        }
-    }
-
-    /// Before up to `more` new groups: grow what is full. Small tables just grow, so that
-    /// a query with few groups keeps small arrays.
-    fn reserve(&mut self, more: usize) -> Result<()> {
-        if self.len() < BATCH {
-            return Ok(());
-        }
-        let (len, capacity) = (self.len(), self.index_capacity());
-        if capacity - len < more {
-            let (old, new) = (self.index_bytes(capacity), self.index_bytes((2 * capacity).max(len + more)));
-            self.held.add(new)?;
-            match &mut self.index {
-                GroupIndex::Dense { .. } => {}
-                GroupIndex::Int(m) => m.reserve(more),
-                GroupIndex::Bytes(m) => m.reserve(more),
-            }
-            self.held.sub(old);
-        }
-        match &mut self.keys {
-            GroupKeys::Int(k) => reserve(k, more, &mut self.held)?,
-            GroupKeys::Rows(k) => reserve(k, more, &mut self.held)?,
-        }
-        self.states.iter_mut().try_for_each(|s| s.reserve(more, &mut self.held))
-    }
-
-    fn index_capacity(&self) -> usize {
-        match &self.index {
-            GroupIndex::Dense { .. } => usize::MAX,
-            GroupIndex::Int(m) => m.capacity(),
-            GroupIndex::Bytes(m) => m.capacity(),
-        }
-    }
-
-    /// Count what the groups hold by now.
-    fn count(&mut self) -> Result<()> {
-        let index = self.index_bytes(self.index_capacity());
-        let keys = match &self.keys {
-            GroupKeys::Int(k) => k.capacity() * size_of::<Option<i64>>(),
-            GroupKeys::Rows(k) => k.capacity() * size_of::<(Box<[u8]>, Vec<Value>)>(),
-        };
-        let states: usize = self.states.iter().map(GroupState::bytes).sum();
-        self.held.set(index + keys + self.behind + states)
-    }
-
-    fn len(&self) -> usize {
-        match &self.keys {
-            GroupKeys::Int(k) => k.len(),
-            GroupKeys::Rows(k) => k.len(),
-        }
-    }
-
-    #[inline]
-    fn locate_int(&mut self, key: Option<i64>) -> u32 {
-        let GroupKeys::Int(keys) = &mut self.keys else { unreachable!("integer keys") };
-        let fresh = keys.len() as u32;
-        let id = match &mut self.index {
-            GroupIndex::Dense { min, slots } => {
-                let last = slots.len() - 1;
-                let slot = &mut slots[key.map_or(last, |k| (k as u64).wrapping_sub(*min as u64) as usize)];
-                if *slot == 0 {
-                    *slot = fresh + 1;
-                }
-                *slot - 1
-            }
-            GroupIndex::Int(m) => *m.entry(key).or_insert(fresh),
-            GroupIndex::Bytes(_) => unreachable!("integer keys"),
-        };
-        if id == fresh {
-            keys.push(key);
-            self.states.iter_mut().for_each(GroupState::push);
-        }
-        id
-    }
-
-    #[inline]
-    fn locate_bytes(&mut self, key: &[u8], values: impl FnOnce() -> Vec<Value>) -> u32 {
-        let (GroupIndex::Bytes(m), GroupKeys::Rows(keys)) = (&mut self.index, &mut self.keys) else {
-            unreachable!("encoded keys")
-        };
-        if let Some(id) = m.get(key) {
-            return *id;
-        }
-        let id = keys.len() as u32;
-        m.insert(key.into(), id);
-        let values = values();
-        // Three allocations with 16 bytes each for the allocator.
-        self.behind += 2 * key.len() + 48 + values.iter().map(|v| size_of::<Value>() + heap(v)).sum::<usize>();
-        keys.push((key.into(), values));
-        self.states.iter_mut().for_each(GroupState::push);
-        id
-    }
-
-    /// Group ids by partition. Equal keys land in equal partitions everywhere.
-    fn route(&self, router: Router) -> Result<Vec<Vec<u32>>> {
-        let mut out = vec![Vec::new(); router.partitions()];
-        for g in 0..self.len() {
-            self.cancel.check_at(g)?;
-            let part = match &self.keys {
-                GroupKeys::Int(k) => router.int(k[g]),
-                GroupKeys::Rows(k) => router.bytes(&k[g].0),
-            };
-            out[part].push(g as u32);
-        }
-        Ok(out)
-    }
-
-    /// Fold the listed groups of another worker into this table.
-    fn merge(&mut self, other: &Self, groups: &[u32]) -> Result<()> {
-        for (i, &g) in groups.iter().enumerate() {
-            self.cancel.check_at(i)?;
-            if i.is_multiple_of(BATCH) {
-                self.count()?;
-                self.reserve(BATCH.min(groups.len() - i))?;
-            }
-            let g = g as usize;
-            let id = match &other.keys {
-                GroupKeys::Int(k) => self.locate_int(k[g]),
-                GroupKeys::Rows(k) => self.locate_bytes(&k[g].0, || k[g].1.clone()),
-            };
-            for (s, o) in self.states.iter_mut().zip(&other.states) {
-                s.merge(id as usize, o, g);
-            }
-        }
-        self.count()
-    }
-
-    fn finish(self, types: &[DataType]) -> Result<Chunk<'a>> {
-        let (len, mut held) = (self.len(), self.held);
-        held.add(len * types.iter().map(|t| Gathered::width(Some(*t))).sum::<usize>())?;
-        let width = self.key_exprs.len();
-        let mut cols: Vec<Vector> = match self.keys {
-            GroupKeys::Int(k) => {
-                let valid = k.iter().any(Option::is_none).then(|| k::pack(len, |i| k[i].is_some()).into());
-                vec![Vector { data: Data::I64(k.iter().map(|k| k.unwrap_or(0)).collect()), valid }]
-            }
-            GroupKeys::Rows(k) => (0..width)
-                .map(|c| long_column(types[c], k.iter().map(|r| r.1[c].clone()), self.cancel))
-                .collect::<Result<_>>()?,
-        };
-        for (s, t) in self.states.into_iter().zip(&types[width..]) {
-            cols.push(s.finish(*t, self.cancel)?);
-        }
-        held.set(cols.iter().map(Vector::bytes).sum())?;
-        Ok(Chunk { len, cols, _held: held })
-    }
-}
-
-type Inputs<'a> = (Vec<Vector<'a>>, Vec<Option<Vector<'a>>>);
-
-impl<'a> Groups<'a> {
-    /// Evaluate the keys and aggregate arguments of a batch.
-    fn inputs(&self, b: &Batch<'a>) -> Result<Inputs<'a>> {
-        let ev = Eval { batch: b, sel: &b.sel, simd: self.simd };
-        let keys = self.key_exprs.iter().map(|(_, e)| ev.eval(e)).collect::<Result<_>>()?;
-        let args = self.aggs.iter().map(|a| a.arg.as_ref().map(|e| ev.eval(e)).transpose());
-        Ok((keys, args.collect::<Result<_>>()?))
-    }
-
-    fn update(&mut self, len: usize, sel: &[u64], (kv, args): &Inputs<'a>) -> Result<()> {
-        let mut ids = std::mem::take(&mut self.ids);
-        ids.clear();
-        ids.resize(len, 0);
-        self.reserve(k::count(sel) as usize)?;
-        if matches!(self.keys, GroupKeys::Int(_)) {
-            k::for_each_set(sel, |i| ids[i] = self.locate_int(int_at(&kv[0], i)));
-        } else if let [Vector { data: Data::Dict(codes, d), valid }] = &kv[..] {
-            // Look each distinct string up once, then group by code.
-            let mut slots = match self.by_code.take() {
-                Some((known, slots)) if std::ptr::eq(known, *d) => slots,
-                _ => vec![0; d.len() + 1],
-            };
-            let mut buf = Vec::new();
-            k::for_each_set(sel, |i| {
-                let null = valid.as_ref().is_some_and(|v| !get_bit(v, i));
-                let slot = if null { d.len() } else { codes[i] as usize };
-                if slots[slot] == 0 {
-                    buf.clear();
-                    encode_key(&kv[0], i, &mut buf);
-                    slots[slot] = 1 + self.locate_bytes(&buf, || vec![kv[0].value(i)]);
-                }
-                ids[i] = slots[slot] - 1;
-            });
-            self.by_code = Some((d, slots));
-        } else {
-            let mut buf = Vec::new();
-            k::for_each_set(sel, |i| {
-                buf.clear();
-                kv.iter().for_each(|c| encode_key(c, i, &mut buf));
-                ids[i] = self.locate_bytes(&buf, || kv.iter().map(|c| canonical(c.value(i))).collect());
-            });
-        }
-        for (state, arg) in self.states.iter_mut().zip(args) {
-            match arg {
-                None => state.update(None, sel, &ids),
-                Some(v) => state.update(Some(v), &active(sel, &v.valid), &ids),
-            }
-        }
-        self.ids = ids;
-        self.count()
-    }
-
-    /// Aggregate rows that a worker scattered into this partition.
-    fn absorb(
-        &mut self,
-        cols: Vec<Gathered<'a>>,
-        keys: &[Option<DataType>],
-        args: &[Option<DataType>],
-        batch: usize,
-    ) -> Result<()> {
-        let len = cols[0].len;
-        let types = keys.iter().chain(args);
-        let cols: Vec<Vector> = cols.into_iter().zip(types).map(|(g, t)| g.finish(*t)).collect();
-        for start in (0..len).step_by(batch) {
-            self.cancel.check()?;
-            let n = batch.min(len - start);
-            let (k, a) = cols.split_at(keys.len());
-            let k = k.iter().map(|v| v.slice(start, n)).collect();
-            let a = a.iter().zip(args).map(|(v, t)| t.map(|_| v.slice(start, n))).collect();
-            self.update(n, &ones(n), &(k, a))?;
-        }
-        Ok(())
-    }
-}
-
-/// Assigns keys to partitions, identically on every worker.
-#[derive(Clone, Copy)]
-enum Router {
-    Hash { partitions: usize },
-    /// Partition `(key - min) >> shift`, so each covers a small dense range.
-    Range { min: i64, max: i64, shift: u32 },
-}
-
-impl Router {
-    fn range((min, max): (i64, i64), at_most: usize) -> Self {
-        let span = max.wrapping_sub(min) as u64;
-        let shift = (0..64).find(|s| (span >> s) < at_most as u64).expect("span >> 63 < 2");
-        Router::Range { min, max, shift }
-    }
-    fn partitions(self) -> usize {
-        match self {
-            Router::Hash { partitions } => partitions,
-            Router::Range { min, max, shift } => (max.wrapping_sub(min) as u64 >> shift) as usize + 1,
-        }
-    }
-    /// Key bounds of a partition, for direct indexing.
-    fn bounds(self, part: usize) -> Option<(i64, i64)> {
-        let Router::Range { min, max, shift } = self else { return None };
-        let low = min as i128 + ((part as i128) << shift);
-        let high = (low + (1i128 << shift) - 1).min(max as i128);
-        Some((low as i64, high as i64))
-    }
-    #[inline]
-    fn int(self, key: Option<i64>) -> usize {
-        match self {
-            Router::Hash { partitions } => {
-                Self::hash(partitions, |h| {
-                    std::hash::Hasher::write_u64(h, key.unwrap_or(0) as u64 ^ u64::from(key.is_none()));
-                })
-            }
-            Router::Range { min, shift, .. } => {
-                key.map_or(0, |k| (k.wrapping_sub(min) as u64 >> shift) as usize)
-            }
-        }
-    }
-    fn bytes(self, key: &[u8]) -> usize {
-        Self::hash(self.partitions(), |h| std::hash::Hasher::write(h, key))
-    }
-    #[inline]
-    fn hash(partitions: usize, feed: impl Fn(&mut IntHasher)) -> usize {
-        // A fixed seed, so all workers agree, unlike the tables' own seeds.
-        let mut h = IntHasher(0x2545_f491_4f6c_dd1d);
-        feed(&mut h);
-        (((h.0 >> 32) * partitions as u64) >> 32) as usize
-    }
-}
-
-/// Grouping state of one worker. It aggregates locally while that reduces the
-/// data. With about as many groups as rows it does not; rows are then only
-/// scattered by key partition, and each partition is aggregated once.
-struct Spread<'a> {
-    groups: Groups<'a>,
-    seen: usize,
-    adaptive: bool,
-    scattering: bool,
-    router: Router,
-    /// Keys, then aggregate arguments; `None` for COUNT(*).
-    types: Vec<Option<DataType>>,
-    parts: Vec<Vec<Gathered<'a>>>,
-    lists: Vec<Vec<u32>>,
-    memory: &'a Memory,
-    /// The memory of `parts`.
-    held: Held<'a>,
-    /// Rows to expect per partition and worker.
-    expected: usize,
-}
-
-/// Local groups must at least outgrow the cache before scattering is considered.
-const MIN_SCATTER_GROUPS: usize = 32_768;
-
-impl<'a> Partial<'a> for Spread<'a> {
-    fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
-        let inputs = self.groups.inputs(b)?;
-        let n = k::count(&b.sel) as usize;
-        self.seen += n;
-        // Leave half of the memory for the groups. Beyond that, group locally, which
-        // needs less if there are few groups after all.
-        let width: usize = self.types.iter().map(|t| Gathered::width(*t)).sum();
-        let first = if self.parts.is_empty() { self.router.partitions() * self.expected * width } else { 0 };
-        let room = self.memory.has_plenty(first) && (first == 0 || self.held.set(first).is_ok());
-        if !self.scattering || !room {
-            self.groups.update(b.len, &b.sel, &inputs)?;
-            let groups = self.groups.len();
-            self.scattering |=
-                self.adaptive && groups > MIN_SCATTER_GROUPS && groups * 2 > self.seen;
-            return Ok(());
-        }
-        if self.parts.is_empty() {
-            let row = || self.types.iter().map(|t| Gathered::with_capacity(*t, self.expected)).collect();
-            self.parts = (0..self.router.partitions()).map(|_| row()).collect();
-            self.lists = vec![vec![]; self.parts.len()];
-        }
-        let (kv, args) = &inputs;
-        let (router, lists) = (self.router, &mut self.lists);
-        if matches!(self.groups.keys, GroupKeys::Int(_)) {
-            k::for_each_set(&b.sel, |i| lists[router.int(int_at(&kv[0], i))].push(i as u32));
-        } else {
-            let mut buf = Vec::new();
-            k::for_each_set(&b.sel, |i| {
-                buf.clear();
-                kv.iter().for_each(|c| encode_key(c, i, &mut buf));
-                lists[router.bytes(&buf)].push(i as u32);
-            });
-        }
-        let mut parts = lists.iter().zip(&mut self.parts);
-        let held = &mut self.held;
-        if parts.any(|(rows, cols)| cols.iter_mut().any(|g| g.reserve(rows.len(), held).is_err())) {
-            lists.iter_mut().for_each(Vec::clear);
-            return self.groups.update(b.len, &b.sel, &inputs);
-        }
-        for (rows, cols) in lists.iter_mut().zip(&mut self.parts) {
-            if rows.is_empty() {
-                continue;
-            }
-            let vectors = kv.iter().map(Some).chain(args.iter().map(Option::as_ref));
-            for (g, v) in cols.iter_mut().zip(vectors) {
-                if let Some(v) = v {
-                    g.append(v, rows);
-                }
-            }
-            rows.clear();
-        }
-        self.held.set(self.parts.iter().flatten().map(Gathered::bytes).sum())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Tests that time whole queries cannot tell which loop noticed the token.
-    #[test]
-    fn a_fired_token_stops_every_step_of_a_grouping() {
-        let (live, fired) = (Cancel::new(), Cancel::new());
-        fired.cancel();
-        let ints = || (0..10).map(Value::Int64);
-        assert!(long_column(DataType::Int64, ints(), &live).is_ok());
-        // Above all it must not return the values up to the check.
-        assert_eq!(long_column(DataType::Int64, ints(), &fired).err(), Some(Error::Cancelled));
-
-        let keys = [("k".to_string(), Expr::Column(0))];
-        let aggs = [Aggregate { name: "s".into(), func: AggFunc::Sum, arg: Some(Expr::Column(0)) }];
-        let types = [DataType::Int64; 2];
-        let (key, arg) = ([Some(types[0])], [Some(types[1])]);
-        let column = || {
-            let mut g = Gathered::new(key[0]);
-            g.append(&from_values(types[0], ints()).unwrap(), &(0..10).collect::<Vec<_>>());
-            g
-        };
-        let memory = Memory::new(crate::Limits::default());
-        let groups = |c| Groups::new(&keys, &aggs, &[false], true, None, &memory, SimdLevel::Portable, c);
-        for (cancel, want) in [(&live, None), (&fired, Some(Error::Cancelled))] {
-            let mut full = groups(&live);
-            full.absorb(vec![column(), column()], &key, &arg, BATCH).unwrap();
-            assert_eq!(full.len(), 10);
-            let mut other = groups(cancel);
-            assert_eq!(other.absorb(vec![column(), column()], &key, &arg, BATCH).err(), want);
-            assert_eq!(other.merge(&full, &[0, 1]).err(), want);
-            full.cancel = cancel;
-            assert_eq!(full.route(Router::Hash { partitions: 2 }).err(), want);
-            assert_eq!(full.finish(&types).err(), want);
-        }
     }
 }
