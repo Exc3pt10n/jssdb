@@ -22,7 +22,7 @@ use crate::company::{self, Company, Way};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
 use crate::stream::is_stream;
 use crate::suggest::{sap_part, Sample, Suggestion, name_of, series, suggest, suggest_stream, suggest_table};
-use crate::web::{Options, serve};
+use crate::web::{FOR_OTHERS, Options, serve};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
 use std::fs;
@@ -486,6 +486,10 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             // Each start makes room for the entries to come.
             if s.log_bytes() > MAX_LOG {
                 s.checkpoint().map_err(|e| e.to_string())?;
+            }
+            // `serve` checks this too, but only after the message that all is well.
+            if !ip.is_loopback() && (tls.is_none() || Users::of(&p.root).read()?.is_none()) {
+                return Err(FOR_OTHERS.into());
             }
             let listener = TcpListener::bind((ip, port)).map_err(|e| format!("{ip}, Port {port}: {e}"))?;
             let at = listener.local_addr().map_err(|e| e.to_string())?;

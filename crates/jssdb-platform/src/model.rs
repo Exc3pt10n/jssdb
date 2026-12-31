@@ -671,6 +671,8 @@ pub struct Input {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Selection {
     All(usize),
+    /// What remains of all of them, for an area or because of `werte`.
+    Every(usize, Vec<String>),
     These(Vec<(String, usize)>),
 }
 
@@ -681,6 +683,7 @@ impl Selection {
     pub fn has(&self, name: &str) -> bool {
         match self {
             Selection::All(_) => true,
+            Selection::Every(_, names) => names.iter().any(|n| n == name),
             Selection::These(names) => names.iter().any(|(n, _)| n == name),
         }
     }
@@ -719,6 +722,8 @@ pub struct Role {
     pub lock: bool,
     /// Whether they may approve plannings.
     pub approve: bool,
+    /// What `alle` leaves out because it lacks a `Merkmal` of `values`: what it is, its name, the `Merkmal` and the line.
+    pub left_out: Vec<(&'static str, String, String, usize)>,
     pub line: usize,
 }
 
@@ -1939,11 +1944,12 @@ impl Project {
             let load = r.one_of("laden", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let lock = r.one_of("sperren", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let approve = r.one_of("freigeben", &[("ja", true), ("nein", false)]).unwrap_or(false);
-            Some(Role { reports, plannings, views, hidden, values: r.role_values()?, load, lock, approve, line: r.line })
+            Some(Role { reports, plannings, views, hidden, values: r.role_values()?, load, lock, approve, left_out: Vec::new(), line: r.line })
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
         p.belongs = belongs;
         crate::area::limit_roles(&mut p);
+        crate::access::limit_roles(&mut p);
         Ok((p, problems))
     }
 }

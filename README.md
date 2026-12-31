@@ -21,6 +21,7 @@ data you cannot lose. See [known limitations](docs/known-limitations.md).
 - **Loading** [CSV](docs/storage-design.md#loading-csv) and [Parquet](docs/storage-design.md#loading-parquet) files, also [while the server runs](docs/server.md#loading-files).
 - **[Persistence](docs/storage-design.md)**: creating and replacing tables, durable inserts, deletes and updates through a log, transactions, checkpoints, crash recovery.
 - **[Platform](docs/platform.md)**: data models, scheduled loads, reports and planning forms from text files, proposed from a CSV, Excel or Parquet file, a database or a [stream of messages](docs/streams.md) (Kafka, MQTT).
+- **[Handbuch](docs/handbuch/README.md)** (German): looking at reports and planning, building with AICA, running it for others.
 - **JQIR**, a typed, versioned, validated plan format with text and binary forms.
 - **Exact float sums**: `SUM(f64)` is correctly rounded, so row order, threads, layout and device cannot
   change any result.
@@ -77,6 +78,7 @@ Windows, including the comparison with DuckDB and loading from PostgreSQL. The c
 [SQL](docs/sql.md) ·
 [Server](docs/server.md) ·
 [Platform](docs/platform.md) ·
+[Handbuch](docs/handbuch/README.md) (German) ·
 [Running on a server](docs/running-on-a-server.md) ·
 [Installer for Windows](docs/windows-installer.md) ·
 [PostgreSQL clients](docs/postgres.md) ·

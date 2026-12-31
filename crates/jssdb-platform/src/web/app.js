@@ -1027,6 +1027,32 @@ let changing = 0;
 let failures = [];
 let replacing = false;
 
+/** By what to spread a sum if some months have no values. Resolves to nothing if it is not to be saved. */
+function askBasis(key, entry, { grund, moeglich, vorschlag }) {
+  const parts = key.filter(([, v]) => !v?.alle).map(([shown]) => shown);
+  const name = parts.length ? ` für ${parts.join(", ")}` : "";
+  const choice = ([id, how]) => el("label", {}, el("input", { type: "radio", name: "grundlage", value: id, checked: id === vorschlag }), how[0].toUpperCase() + how.slice(1));
+  const form = el("form", { method: "dialog" },
+    el("h2", { id: "wahl_titel", textContent: `${entry}${name} verteilen` }),
+    el("p", { textContent: `${grund} Wonach soll die Summe verteilt werden?` }),
+    ...moeglich.map(choice),
+    el("div", { className: "knoepfe" }, el("button", { value: "ja", textContent: "Verteilen" }), el("button", { value: "", textContent: "Abbrechen" })));
+  const dialog = el("dialog", {}, form);
+  dialog.setAttribute("aria-labelledby", "wahl_titel");
+  document.body.append(dialog);
+  const leave = () => dialog.close("");
+  addEventListener("hashchange", leave);
+  return new Promise((done) => {
+    dialog.addEventListener("close", () => {
+      removeEventListener("hashchange", leave);
+      done(dialog.returnValue === "ja" ? form.elements.grundlage.value : null);
+      dialog.remove();
+    });
+    dialog.showModal();
+    form.querySelector("input:checked").focus();
+  });
+}
+
 function save(at, key, input) {
   const entry = input.value.trim();
   if (replacing || entry === input.sent) return;
@@ -1040,8 +1066,16 @@ function save(at, key, input) {
     let mask = null;
     let done = "";
     try {
-      ({ meldung: done, maske: mask } = await ask("/api/planung", values, true));
-      input.seen = entry;
+      let answer = await ask("/api/planung", values, true);
+      if (answer.wahl) {
+        const basis = mine === turn ? await askBasis(key, entry, answer.wahl) : null;
+        answer = basis ? await ask("/api/planung", [...values, ["grundlage", basis]], true)
+          : { meldung: "Nicht gespeichert, die Summe ist wie vorher.", maske: await ask("/api/planung", asked(at)) };
+        // Behind it entries may wait that keep the table as it is.
+        if (!basis) input.value = input.sent = input.seen;
+      }
+      ({ meldung: done, maske: mask } = answer);
+      if (input.sent === entry) input.seen = entry;
       input.removeAttribute("aria-invalid");
     } catch (e) {
       if (!e.status) throw e;

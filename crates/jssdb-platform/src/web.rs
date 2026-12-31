@@ -5,7 +5,8 @@ use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::locks::{LOCKS, Locks, lock};
 use crate::export::{self, filters_text, measure_label, trait_label};
 use crate::model::{Chart, Input, Journal, Limit, Overview, Project, Report, Show, Sort};
-use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, mask_of, planning, publish, spread, take_back, trait_value as typed};
+use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, mask_of, planning, publish, spread_by, take_back, trait_value as typed};
+use crate::spread::Basis;
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::{Change, Load, checksum, compute, load_own};
@@ -134,6 +135,9 @@ struct Web {
     cache: usize,
 }
 
+/// Why the platform does not serve other computers.
+pub const FOR_OTHERS: &str = "für andere Rechner braucht es ein Zertifikat (--zertifikat und --schluessel) und Nutzer (jssdb app nutzer)";
+
 /// Answer until the program ends. Other computers can be let in only with encryption, because
 /// passwords cross the network, and with users, because otherwise everybody may read and plan.
 pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Options) -> std::io::Result<()> {
@@ -150,8 +154,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let closed = users.read().map_err(invalid)?.is_some();
     company::prepare(&root, &user()).map_err(invalid)?;
     if !addr.ip().is_loopback() && (tls.is_none() || !closed) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
-            "für andere Rechner braucht es ein Zertifikat (--zertifikat und --schluessel) und Nutzer (jssdb app nutzer)"));
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, FOR_OTHERS));
     }
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
@@ -911,14 +914,24 @@ impl Web {
                     new: value("neu")?,
                     user: &person.name,
                 };
+                let basis = match r.value("grundlage") {
+                    Some(b) => Some(Basis::ALL.into_iter().find(|a| a.name() == b).ok_or_else(|| wrong(format!("die Grundlage '{b}' gibt es nicht")))?),
+                    None => None,
+                };
                 let mut app = self.app();
                 let reach = change_reach(&app.project, e.planning, person, app.store.database())?;
                 let actual = if all.contains(&true) { Some(app.actual(e.planning).map_err(wrong)?) } else { None };
                 let App { project, store, .. } = &mut *app;
                 let done = match actual {
-                    Some(actual) => spread(project, &e, &all, &actual, &reach, store),
+                    Some(actual) => spread_by(project, &e, (&all, basis), &actual, &reach, store),
                     None => enter(project, &e, &reach, store),
                 };
+                // Nothing is saved yet. The page asks and sends the same entry again.
+                if let Err(Refused::Basis(c)) = &done {
+                    let offered = list(c.offered.iter().map(|b| list([text(b.name()), text(b.how())])));
+                    let body = format!("{{\"wahl\":{{\"grund\":{},\"moeglich\":{offered},\"vorschlag\":{}}}}}", text(&c.why), text(c.proposed.name()));
+                    return Ok((JSON, body));
+                }
                 let done = done.map_err(refused)?;
                 let done = app.remember(e.planning, e.version, person, done);
                 drop(app);
@@ -1150,6 +1163,7 @@ fn refused(e: Refused) -> Failure {
     match e {
         Refused::Changed(m) => ("409 Conflict", m),
         Refused::Wrong(m) => wrong(m),
+        Refused::Basis(c) => wrong(c.why),
     }
 }
 

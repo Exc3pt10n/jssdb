@@ -2,6 +2,8 @@
 
 `jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
 
+This is the reference. The [Handbuch](handbuch/README.md) (German) shows the way step by step, with an example.
+
 State: on one computer, from CSV, Excel and Parquet files and PostgreSQL databases to reports and planning forms. It can serve other computers, encrypted and with users and rights. Models are shipped to a server from Git.
 
 ## First steps
@@ -630,6 +632,8 @@ erlaubt: monate              # whole numbers like 202701
 
 Instead of `monate` it can be `stammdaten` (only what is in the table that `stammdaten` names), a list such as `[Nord, Süd]`, or `{von: 2020, bis: 2040}`. A missing value is always allowed.
 
+Without `erlaubt`, too, a run warns if more than half of the values of a table are missing in the `stammdaten`, as when one system writes `1101` and another one `00001101`. Reports would show no names for them, and nobody would get to see them who may only see one unit.
+
 - **In a planning** a value that is not allowed is refused, whether somebody types it or a function computes it. What `ist` or the plan has already can still be planned and corrected.
 - **In a run** it is only a warning, once for each changed table, with one of the values and the number of rows. The rows stay, because without them the sums would be wrong. A rule in `regeln` can stop the run.
 
@@ -891,6 +895,7 @@ A planning form shows the last `Merkmal` of the planning across and the others d
 
 - **Nothing is overwritten.** An entry adds a row to `<name>_journal`: version, `Merkmale`, the difference to the value before, the user and the time (UTC). The plan is the sum of the differences.
 - **Sums can be entered too.** A new sum of a row, a column or everything is spread over the values below it, in one step and exact to the last digit. The shares follow the plan; where nothing is planned yet, `ist`; if that says nothing either, all get the same. In a new month or for a new product, which have no values yet, the shares are those of the other columns or rows. Deductions among larger values keep their share and their sign, but where negative and positive values largely cancel each other out, they count as saying nothing. The message says which way it was.
+- **Months without values are not passed over.** If the last `Merkmal` is a month, a quarter or a year, the plan and `ist` count only if they cover the time that the sum fills: the one column, or all that `planen` and `erlaubt` name. Something is missing if a month has no value but had one in the year before, or if nothing is known of that year, and if a row has none but had one then. Then nothing is saved: the page says what is missing and asks by what to spread. It proposes what covers the time, first the plan or `ist`, then `ist` of the year before, then the plan of that year, and otherwise the same for all. With neither plan nor `ist` the year before is used without asking if it covers the time. A year counts as covered if each of its months has a value in some row, since a product may well sell nothing in one of them. If `planen` or `erlaubt` leaves the months open, nobody knows which are missing, and a sum over them goes to those with values. `spread` in the crate refuses in the same way, so no other caller can pass over a gap; the command line has no command that enters sums, and Excel files and functions set single values.
 - **A scenario** shows the version that it builds on plus its own differences, without a copy. If the value below changes from 100 to 90, a scenario that had made 120 of it shows 110. Scenarios can build on scenarios that stand above them.
 - **Rückgängig** takes back your latest entry, a spread sum as a whole, and then the one before. It is refused if somebody has changed one of its values since. It writes new differences, so the journal keeps both. The page forgets what can be taken back when the platform stops.
 - **Locks.** Whoever has a role with `sperren: ja` can lock a version, or single values of the last `Merkmal`, such as the closed months. Then nobody can enter anything there, and a new sum goes to the open values only. A scenario is not locked with the version that it builds on. The table `plattform_sperren` tells who locked what and when.
@@ -949,7 +954,7 @@ sperren: nein                # ja: may lock and unlock the plannings of which th
 - **Several roles add up.** Somebody sees a row if one of their roles allows both the report and the row.
 - **Seeing more than changing** takes two roles, or one with both keys: with `planungen` and `werte` for one region and a second role with `ansehen` for all, somebody plans their region and sees the others beside it. Fields they may not change are fixed, and so are sums that contain one of them. A function computes only with the values that they may change.
 - **`verborgen` hides a figure everywhere:** in reports, tiles, charts, exports, plan values and AICA's read access, together with every computed figure made from it, because that would give it away. A report sorted by it loses that order, and a planning of it cannot be opened. With several roles a figure shows only if a role that shows it covers all the rows of the roles that hide it. Three things it cannot do: a figure is hidden by its name, so hide a copy under another name too; whoever sees revenue and costs can work out the margin; and with `laden: ja` somebody reads the messages of runs and the rows that are set aside, which can contain any value.
-- **`pruefen` refuses a role** whose `werte` name a `Merkmal` that one of its reports or plannings lacks, because it would be open what may be seen. A planning needs it among its own `merkmale` or in their `stammdaten`.
+- **`pruefen` refuses a role** whose `werte` name a `Merkmal` that one of its reports or plannings lacks, because it would be open what may be seen. `alle` leaves such reports and plannings out instead, so that a new subject in the project does not break the roles of another one, and `pruefen` gives a hint with their names. To show them, use a second role without these `werte`. A planning needs it among its own `merkmale` or in their `stammdaten`.
 - **A changed role file counts from the next successful run on**, or from the next start. While the model has an error the old roles stay in force. To take a right away at once, change the roles of the person with `jssdb app nutzer`.
 - **Ist-Werte übernehmen** and submitting need a role without `werte` that may change the planning. For `freigeben` and `sperren`, `ansehen` is enough.
 
