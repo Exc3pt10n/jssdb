@@ -171,7 +171,7 @@ impl OpenId {
 
     fn get(agent: &Agent, url: &str) -> Result<Value, Failed> {
         let failed = |e: &dyn std::fmt::Display| down(format!("{url}: {e}"));
-        let mut answer = agent.get(url).call().map_err(|e| failed(&e))?;
+        let mut answer = agent.get(url).call().map_err(|e| failed(&format!("{e}{}", over_proxy(url))))?;
         if answer.status() != 200 {
             return Err(failed(&answer.status()));
         }
@@ -378,6 +378,12 @@ fn key<'a>(all: &'a JwkSet, name: Option<&str>) -> Option<&'a Jwk> {
         (Some(k), Some(_)) if name.is_some() => Some(k),
         _ => None,
     }
+}
+
+/// What to add to an error if the way to an address leads over a proxy, which rarely reaches the own network.
+fn over_proxy(url: &str) -> &'static str {
+    let proxied = ureq::Proxy::try_from_env().zip(url.parse().ok()).is_some_and(|(p, uri)| !p.is_no_proxy(&uri));
+    if proxied { ". Der Weg dorthin führt über den Proxy aus HTTPS_PROXY. Steht der Anbieter im eigenen Netz, gehört sein Name in NO_PROXY" } else { "" }
 }
 
 #[cfg(test)]

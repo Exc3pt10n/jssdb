@@ -4639,3 +4639,43 @@ fn a_chosen_basis_does_not_let_a_wrong_month_in() {
     assert!(matches!(&refused, Err(Refused::Wrong(m)) if m.contains("202713")), "{refused:?}");
     spread_by(&p, &e("202701"), (&[true, true, false], Some(Basis::Equal)), &ist, &Reach::All, &mut store).unwrap();
 }
+
+/// Rents per flat, and lists of the flats and houses with numbers in them.
+#[test]
+fn lists_with_sizes_describe_things() {
+    let f = Folder::new("flats");
+    let mut rents = String::from("Fällig am;Wohnung;Miete €\n");
+    for month in ["01", "02"] {
+        for flat in 1..=60 {
+            rents += &format!("01.{month}.2026;W{flat:03};{},50\n", 400 + flat);
+        }
+    }
+    f.write("Mieten.csv", rents);
+    let flats: String = (1..=60).map(|n| format!("W{n:03};H{};{};{}\n", n % 3, n % 4 + 1, 40 + n)).collect();
+    f.write("Wohnungen.csv", format!("Wohnung;Haus;Zimmer;Wohnfläche m²\n{flats}"));
+    f.write("Haeuser.csv", "Haus;Name;Baujahr\nH0;Am Markt;1998\nH1;Am Tor;2004\nH2;Am Wall;1971\n");
+    // More values than a table shows well are still better than no report.
+    f.ok(&["vorschlag", "@p", "@Mieten.csv"]);
+    assert!(f.read("p/berichte/mieten_bericht.yaml").contains("zeilen: [wohnung]\nspalten: monat\n"));
+    assert!(f.0.join("p/planungen/mieten_planung.yaml").exists());
+    let out = f.ok(&["vorschlag", "@p", "@Wohnungen.csv"]);
+    assert!(f.read("p/merkmale/wohnung.yaml").contains("\nstammdaten: wohnungen\n") && out.contains("(zimmer, wohnflaeche_m2) zeigt noch kein Bericht"), "{out}");
+    assert!(f.read("p/tabellen/wohnungen.yaml").contains("einheit: \"m²\", bezeichnung: \"Wohnfläche\""));
+    f.ok(&["vorschlag", "@p", "@Haeuser.csv"]);
+    // A year is no amount.
+    assert!(f.read("p/tabellen/haeuser.yaml").contains("felder: [haeuser_name, baujahr]"));
+    assert!(!f.0.join("p/planungen/haeuser_planung.yaml").exists());
+    f.write("p/berichte/h.yaml", "bericht: h\nsicht: mieten_sicht\nzeilen: [haus]\nkennzahlen: [miete]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    // Flats 1, 4, ... 58 twice: 2 * (20 * 400.5 + 590).
+    assert!(f.ok(&["bericht", "@p", "h"]).contains("17.200,00"), "{}", f.ok(&["bericht", "@p", "h"]));
+
+    // Nobody plans the size of a flat.
+    f.ok(&["vorschlag", "@r", "@Wohnungen.csv"]);
+    assert!(f.0.join("r/berichte/wohnungen_bericht.yaml").exists() && !f.0.join("r/planungen").exists());
+
+    // Amounts per order do not describe it.
+    f.write("Bons.csv", "Bon;Kasse;Betrag\nA1;K1;5,00\nA2;K1;6,00\nA3;K2;5,00\n");
+    f.ok(&["vorschlag", "@q", "@Bons.csv"]);
+    assert!(!f.read("q/merkmale/bon.yaml").contains("stammdaten"));
+}

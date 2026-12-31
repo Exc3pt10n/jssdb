@@ -250,7 +250,10 @@ impl Company {
     pub fn secret(&self) -> Result<String, String> {
         let file = self.dir.join(SECRET);
         let failed = |m: &str| format!("{}: {m}. Eintragen: jssdb app anmeldung PROJEKT --geheimnis", file.display());
-        let text = fs::read_to_string(&file).map_err(|e| failed(&e.to_string()))?;
+        let text = fs::read_to_string(&file).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "es ist noch kein Geheimnis eingetragen: jssdb app anmeldung PROJEKT --geheimnis".into(),
+            _ => failed(&e.to_string()),
+        })?;
         match yaml::parse(&text).map(|n| n.value) {
             Ok(Value::Map(e)) => match e.into_iter().find(|(k, _)| k == "geheimnis").map(|(_, n)| n.value) {
                 Some(Value::Text(t)) if !t.is_empty() => Ok(t),
