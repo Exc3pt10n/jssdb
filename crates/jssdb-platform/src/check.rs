@@ -110,7 +110,7 @@ impl Project {
 
     /// The `Merkmale` that say something about what is planned: its own, and their attributes unless
     /// the tables of the view have their own values for these.
-    fn plan_traits(&self, plan: &Planning) -> Vec<String> {
+    pub fn plan_traits(&self, plan: &Planning) -> Vec<String> {
         let (mut known, stored) = (Columns::default(), self.stored_columns(&plan.view.0).traits);
         known.traits = plan.traits.iter().map(|(t, _)| t.clone()).collect();
         let more: Vec<_> = self.master_data(&known).into_iter().flat_map(|m| m.attributes).filter(|a| !stored.contains(a)).collect();
@@ -236,8 +236,23 @@ impl Attributes {
 
 /// What is allowed but perhaps not meant or hard to read. Not in the form of mistakes, which programs look for.
 pub fn hints(p: &Project) -> Vec<String> {
-    let all = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p)).chain(crate::twice::find(p));
+    let all = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p)).chain(crate::twice::find(p)).chain(left_out(p));
     all.map(|h| format!("Hinweis: In {}, Zeile {}: {}", h.file, h.line, h.message)).collect()
+}
+
+/// Reports and plannings that a role with `alle` does not show.
+fn left_out(p: &Project) -> Vec<Problem> {
+    let of = |(name, r): (&String, &Role)| {
+        let file = format!("rollen/{name}.yaml");
+        let all: BTreeSet<_> = r.left_out.iter().map(|(what, _, of, line)| (*line, *what, of)).collect();
+        all.into_iter().map(move |(line, what, of)| {
+            let names: Vec<_> = r.left_out.iter().filter(|(w, _, o, l)| (*l, *w, o) == (line, what, of)).map(|l| format!("'{}'", l.1)).collect();
+            Problem { file: file.clone(), line, message: format!(
+                "'alle' zeigt hier {} nicht: {}. Dort fehlt '{of}' aus 'werte', also wäre offen, welche Zeilen erlaubt sind. Sollen \
+                 Menschen mit dieser Rolle sie sehen, dann in einer zweiten Rolle", if what == "berichte" { "diese Berichte" } else { "diese Planungen" }, names.join(", ")) }
+        }).collect::<Vec<_>>()
+    };
+    p.roles.iter().flat_map(of).collect()
 }
 
 /// Charts with a bar for each value of a column.
@@ -884,6 +899,7 @@ impl Checker<'_> {
         for (what, selection, all) in [("den Bericht", &r.reports, reports), ("die Planung", &r.plannings, plannings.clone()), ("die Planung", &r.views, plannings)] {
             let names: Vec<(&String, usize)> = match selection {
                 Selection::All(line) => all.iter().map(|n| (*n, *line)).collect(),
+                Selection::Every(line, names) => names.iter().map(|n| (n, *line)).collect(),
                 Selection::These(names) => names.iter().map(|(n, l)| (n, *l)).collect(),
             };
             for (n, line) in names {

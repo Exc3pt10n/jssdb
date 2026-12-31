@@ -611,6 +611,8 @@ erlaubt: monate              # whole numbers like 202701
 
 Instead of `monate` it can be `stammdaten` (only what is in the table that `stammdaten` names), a list such as `[Nord, Süd]`, or `{von: 2020, bis: 2040}`. A missing value is always allowed.
 
+Without `erlaubt`, too, a run warns if more than half of the values of a table are missing in the `stammdaten`, as when one system writes `1101` and another one `00001101`. Reports would show no names for them, and nobody would get to see them who may only see one unit.
+
 - **In a planning** a value that is not allowed is refused, whether somebody types it or a function computes it. What `ist` or the plan has already can still be planned and corrected.
 - **In a run** it is only a warning, once for each changed table, with one of the values and the number of rows. The rows stay, because without them the sums would be wrong. A rule in `regeln` can stop the run.
 
@@ -928,7 +930,7 @@ sperren: nein                # ja: may lock and unlock the plannings of which th
 - **Several roles add up.** Somebody sees a row if one of their roles allows both the report and the row.
 - **Seeing more than changing** takes two roles, or one with both keys: with `planungen` and `werte` for one region and a second role with `ansehen` for all, somebody plans their region and sees the others beside it. Fields they may not change are fixed, and so are sums that contain one of them. A function computes only with the values that they may change.
 - **`verborgen` hides a figure everywhere:** in reports, tiles, charts, exports, plan values and AICA's read access, together with every computed figure made from it, because that would give it away. A report sorted by it loses that order, and a planning of it cannot be opened. With several roles a figure shows only if a role that shows it covers all the rows of the roles that hide it. Three things it cannot do: a figure is hidden by its name, so hide a copy under another name too; whoever sees revenue and costs can work out the margin; and with `laden: ja` somebody reads the messages of runs and the rows that are set aside, which can contain any value.
-- **`pruefen` refuses a role** whose `werte` name a `Merkmal` that one of its reports or plannings lacks, because it would be open what may be seen. A planning needs it among its own `merkmale` or in their `stammdaten`.
+- **`pruefen` refuses a role** whose `werte` name a `Merkmal` that one of its reports or plannings lacks, because it would be open what may be seen. `alle` leaves such reports and plannings out instead, so that a new subject in the project does not break the roles of another one, and `pruefen` gives a hint with their names. To show them, use a second role without these `werte`. A planning needs it among its own `merkmale` or in their `stammdaten`.
 - **A changed role file counts from the next successful run on**, or from the next start. While the model has an error the old roles stay in force. To take a right away at once, change the roles of the person with `jssdb app nutzer`.
 - **Ist-Werte übernehmen** and submitting need a role without `werte` that may change the planning. For `freigeben` and `sperren`, `ansehen` is enough.
 

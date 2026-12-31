@@ -50,7 +50,7 @@ impl Project {
 /// `alle` in a role of an area means all of that area.
 pub fn limit_roles(p: &mut Project) {
     let all = |p: &Project, names: Vec<&String>, folder: &str, area: &str, line: usize| {
-        Selection::These(names.into_iter().filter(|n| p.area(folder, n) == Some(area)).map(|n| (n.clone(), line)).collect())
+        Selection::Every(line, names.into_iter().filter(|n| p.area(folder, n) == Some(area)).cloned().collect())
     };
     let mut roles = std::mem::take(&mut p.roles);
     for (name, r) in &mut roles {
