@@ -86,6 +86,14 @@ felder:
   produktgruppe: text
 ```
 
+**Mehrere Dateien einer Art:** `datei: daten/absatz_*.csv` lädt jede passende Datei als eigene Lieferung, in der Reihenfolge der Namen. Neue Dateien legt der Nutzer nur in den Ordner. `jahr: {typ: ganzzahl, aus_dateiname: ja}` in `felder` nimmt den Text, für den `*` steht.
+
+**Monate nebeneinander** werden beim Lesen zu Zeilen, also kein `UNION ALL`. Beide Felder stehen auch in `felder`:
+
+```yaml
+spalten_zu_zeilen: {feld: monat, wert: betrag, spalten: {Jan: 202701, Feb: 202702}}
+```
+
 **Rohdaten aus einer Datenbank** (PostgreSQL): `quelle` und `abfrage` statt `datei`. Beginne mit `jssdb app vorschlag . SCHEMA.TABELLE --quelle erp`; welche Tabellen es gibt, zeigt `jssdb app quelle . erp`.
 
 ```yaml

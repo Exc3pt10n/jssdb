@@ -1,7 +1,7 @@
 //! Delivered CSV files as people and programs write them: with German numbers and dates, any
 //! separator, and old character sets.
 
-use crate::model::{Field, Type};
+use crate::model::{Field, Table, Type};
 use jssdb_types::{DataType, Meaning, Value, decimal, time};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,23 +194,48 @@ impl std::fmt::Display for Bad {
     }
 }
 
+/// Where the value of a field comes from.
+enum Place {
+    Column(usize),
+    /// The same for the whole file.
+    Fixed(Value),
+    /// What the columns that become rows stand for, and what is in them.
+    Meaning,
+    Cell,
+}
+
 /// The rows of a file with the columns of a table. Further columns in the file are ignored, so
-/// that a delivery with a new column still loads. Lines that do not fit come second.
-pub fn read(records: Vec<Record>, format: &Format, fields: &[Field]) -> Result<(Vec<Vec<Value>>, Vec<Bad>), String> {
+/// that a delivery with a new column still loads. Lines that do not fit come second. `star` is what
+/// the `*` in the name of the file stands for.
+pub fn read(records: Vec<Record>, format: &Format, t: &Table, star: &str) -> Result<(Vec<Vec<Value>>, Vec<Bad>), String> {
     let mut records = records.into_iter();
     let head = records.next().ok_or("die Datei ist leer")?;
-    let place = |f: &Field| {
-        let mut found = head.values.iter().enumerate().filter(|(_, h)| h.trim() == f.heading.trim());
+    let column = |heading: &str| {
+        let mut found = head.values.iter().enumerate().filter(|(_, h)| h.trim() == heading.trim());
         match (found.next(), found.next()) {
             (Some((i, _)), None) => Ok(i),
-            (Some(_), Some(_)) => Err(format!("die Spalte \"{}\" kommt in der Datei mehrfach vor", f.heading)),
+            (Some(_), Some(_)) => Err(format!("die Spalte \"{heading}\" kommt in der Datei mehrfach vor")),
             (None, _) => {
                 let names: Vec<_> = head.values.iter().map(|h| format!("\"{}\"", h.trim())).collect();
-                Err(format!("die Spalte \"{}\" fehlt in der Datei. Dort stehen: {}", f.heading, names.join(", ")))
+                Err(format!("die Spalte \"{heading}\" fehlt in der Datei. Dort stehen: {}", names.join(", ")))
             }
         }
     };
-    let places = fields.iter().map(place).collect::<Result<Vec<_>, _>>()?;
+    let place = |f: &Field| match &t.turn {
+        Some(turn) if turn.field == f.name => Ok(Place::Meaning),
+        Some(turn) if turn.value == f.name => Ok(Place::Cell),
+        _ if f.from_name => {
+            let v = value(star, f.ty, &Format::default());
+            v.map(Place::Fixed).ok_or_else(|| format!("'{star}' aus dem Namen der Datei ist kein Wert vom Typ {} für '{}'", f.ty.name(), f.name))
+        }
+        _ => column(&f.heading).map(Place::Column),
+    };
+    let places = t.fields.iter().map(place).collect::<Result<Vec<_>, _>>()?;
+    // Without columns to turn, each line is one row.
+    let turned = match &t.turn {
+        Some(turn) => turn.columns.iter().map(|(heading, v)| Ok((column(heading)?, heading.as_str(), v.clone()))).collect::<Result<Vec<_>, String>>()?,
+        None => vec![(0, "", Value::Null)],
+    };
     let (mut rows, mut bad) = (Vec::new(), Vec::new());
     for r in records {
         if r.values.len() != head.values.len() {
@@ -218,16 +243,43 @@ pub fn read(records: Vec<Record>, format: &Format, fields: &[Field]) -> Result<(
             bad.push(Bad { line: r.line, column: String::new(), value: String::new(), reason });
             continue;
         }
-        let read = |(f, i): (&Field, &usize)| {
-            let v = &r.values[*i];
+        let read = |f: &Field, i: usize, heading: &str| {
+            let v = &r.values[i];
             value(v, f.ty, format).ok_or_else(|| {
                 let reason = format!("ist kein Wert vom Typ {}", f.ty.name());
-                Bad { line: r.line, column: f.heading.clone(), value: v.clone(), reason }
+                Bad { line: r.line, column: heading.into(), value: v.clone(), reason }
             })
         };
-        match fields.iter().zip(&places).map(read).collect() {
-            Ok(row) => rows.push(row),
-            Err(b) => bad.push(b),
+        // What all rows of this line share is read, and found to be wrong, only once.
+        let shared = |(f, p): (&Field, &Place)| match p {
+            Place::Column(i) => read(f, *i, &f.heading),
+            Place::Fixed(v) => Ok(v.clone()),
+            Place::Meaning | Place::Cell => Ok(Value::Null),
+        };
+        let shared: Vec<Value> = match t.fields.iter().zip(&places).map(shared).collect() {
+            Ok(row) => row,
+            Err(b) => {
+                bad.push(b);
+                continue;
+            }
+        };
+        for (i, heading, meaning) in &turned {
+            let mut row = shared.clone();
+            let mut wrong = None;
+            for (v, (f, p)) in row.iter_mut().zip(t.fields.iter().zip(&places)) {
+                match p {
+                    Place::Meaning => *v = meaning.clone(),
+                    Place::Cell => match read(f, *i, heading) {
+                        Ok(cell) => *v = cell,
+                        Err(b) => wrong = Some(b),
+                    },
+                    _ => {}
+                }
+            }
+            match wrong {
+                None => rows.push(row),
+                Some(b) => bad.push(b),
+            }
         }
     }
     Ok((rows, bad))

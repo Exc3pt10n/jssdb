@@ -5,7 +5,7 @@ use crate::check::{broken_sql, columns};
 use crate::csv;
 use crate::database::{query, rows_for};
 use crate::report::add;
-use crate::source;
+use crate::source::{self, Found};
 use crate::connect::{Links, rows};
 use crate::model::{Journal, Kind, Origin, Planning, Project, Since, Table, Type, Update};
 use jssdb_persist::Store;
@@ -14,6 +14,7 @@ use jssdb_storage::Database;
 use jssdb_types::{DataType, Field, Meaning, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::path::Path;
 
 /// Columns that `Rohdaten` have besides those of the file.
 pub const DELIVERY: &str = "ladung";
@@ -146,6 +147,9 @@ fn definition(t: &Table, schema: &[Field]) -> String {
     if let Some(o) = &t.origin {
         // How far to go back changes nothing in what is there.
         text += &format!(" {:?}", (&o.source, &o.sql.1, o.since.as_ref().map(|s| &s.field)));
+    }
+    if t.turn.is_some() || t.fields.iter().any(|f| f.from_name) {
+        text += &format!(" {:?}", (&t.turn, t.fields.iter().map(|f| f.from_name).collect::<Vec<_>>()));
     }
     checksum(text.as_bytes())
 }
@@ -387,76 +391,120 @@ fn load_from_database(
     done(note.into(), version + 1, next, table.rows(), What::All(table))
 }
 
+/// A file with its checksums: the one that its rows get, and the one of its content alone.
+struct Delivered {
+    file: Found,
+    bytes: Vec<u8>,
+    sums: [String; 2],
+}
+
+fn deliver(root: &Path, t: &Table, file: Found) -> Result<Delivered, String> {
+    let bytes = std::fs::read(root.join(&file.name)).map_err(|e| format!("{}: nicht lesbar: {e}", file.name))?;
+    let content = match source::kind(&file.name) {
+        // Excel writes other bytes each time it saves. What counts is the content of the sheet.
+        source::Kind::Excel => {
+            let (lines, _) = source::lines(&file.name, &bytes, &t.part, &t.format).map_err(|e| format!("{}: {e}", file.name))?;
+            checksum(format!("{:?}", lines.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes())
+        }
+        _ => checksum(&bytes),
+    };
+    // Under another name the same content means something else.
+    let named = t.fields.iter().any(|f| f.from_name);
+    let sum = if named { checksum(format!("{content} {}", file.star).as_bytes()) } else { content.clone() };
+    Ok(Delivered { file, bytes, sums: [sum, content] })
+}
+
 fn load_delivery(
     p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, warnings: &mut Vec<String>,
 ) -> Result<Change, String> {
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
-    let path = p.root.join(&t.file);
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => Some(b),
-        // Old deliveries remain usable when the file is gone.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && old.is_some() => None,
-        Err(e) => return Err(format!("{}: nicht lesbar: {e}", t.file)),
-    };
-    let sum = bytes.as_ref().map(|b| match source::kind(&t.file) {
-        // Excel writes other bytes each time it saves. What counts is the content of the sheet.
-        source::Kind::Excel => source::lines(&t.file, b, &t.part, &t.format)
-            .map(|(l, _)| checksum(format!("{:?}", l.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes()))
-            .map_err(|e| format!("{}: {e}", t.file)),
-        _ => Ok(checksum(b)),
-    });
-    let sum = sum.transpose()?;
+    let many = t.file.contains('*');
+    let files = source::find(&p.root, &t.file)?;
+    if files.is_empty() && old.is_none() {
+        return Err(match many {
+            true => format!("{}: dazu gibt es keine Datei", t.file),
+            false => format!("{}: die Datei gibt es nicht", t.file),
+        });
+    }
     let before = old.map(Stored::rows);
     let known = old.map(deliveries).unwrap_or_default();
-    let mut read = |number: i64| -> Result<Vec<Vec<Value>>, String> {
-        let (Some(b), Some(s)) = (&bytes, &sum) else { return Ok(Vec::new()) };
-        let lines = source::lines(&t.file, b, &t.part, &t.format);
-        let (rows, bad) = lines.and_then(|(l, format)| csv::read(l, &format, &t.fields)).map_err(|e| format!("{}: {e}", t.file))?;
-        set_aside((name, t), &t.file, number, bad, rows.len(), errors, warnings)?;
-        let own = [Value::Int64(number), Value::Utf8(s.clone())];
-        Ok(rows.into_iter().map(|r| own.iter().cloned().chain(r).collect()).collect())
-    };
-    let same = known.iter().find(|d| Some(&d.2) == sum.as_ref()).map(|d| d.1);
-    let next = known.iter().map(|d| d.1).max().unwrap_or(0) + 1;
     let new_definition = definition(t, &fields);
     let basis = bases.get(name).cloned();
-    // A file without rows leaves no trace, so it is no delivery.
-    let new = if same.is_none() && sum.is_some() { read(next)? } else { Vec::new() };
-    let is_new = !new.is_empty();
+    let version = basis.as_ref().map_or(1, |b| b.version);
+    let same_model = old.is_some_and(|t| t.schema().fields == fields && basis.is_some_and(|b| b.definition == new_definition && b.rows == t.rows() as i64));
+
+    let mut read = |d: &Delivered, number: i64| -> Result<Vec<Vec<Value>>, String> {
+        let from = &d.file.name;
+        let lines = source::lines(from, &d.bytes, &t.part, &t.format);
+        let (rows, bad) = lines.and_then(|(l, format)| csv::read(l, &format, t, &d.file.star)).map_err(|e| format!("{from}: {e}"))?;
+        if let (true, true, Some(first)) = (many, rows.is_empty(), bad.first()) {
+            return Err(format!("{from}: keine Zeile ist brauchbar. {first}"));
+        }
+        set_aside((name, t), from, number, bad, rows.len(), errors, warnings)?;
+        let own = [Value::Int64(number), Value::Utf8(d.sums[0].clone())];
+        Ok(rows.into_iter().map(|r| own.iter().cloned().chain(r).collect()).collect())
+    };
+    let first = known.iter().map(|d| d.1).max().unwrap_or(0) + 1;
+    let (mut next, mut new, mut loaded) = (first, Vec::new(), Vec::new());
+    // Files that are there still, by the delivery that they were.
+    let mut there: BTreeMap<i64, Option<Delivered>> = BTreeMap::new();
+    let mut sums = HashSet::new();
+    for file in files {
+        let d = deliver(&p.root, t, file)?;
+        // The second one counts if the model did not look at the name before, or does no longer.
+        let named = |sum: &String| known.iter().find(|k| k.2 == *sum).map(|k| k.1);
+        let same = named(&d.sums[0]).or_else(|| named(&d.sums[1]).filter(|n| !same_model && !there.contains_key(n)));
+        if let Some(number) = same {
+            there.insert(number, (!same_model).then_some(d));
+        } else if sums.insert(d.sums[0].clone()) {
+            let rows = read(&d, next)?;
+            // A file without rows leaves no trace, so it is no delivery.
+            if !rows.is_empty() {
+                new.extend(rows);
+                loaded.push(d.file.name);
+                next += 1;
+            }
+        }
+    }
     let mut done = |note: String, version: i64, after: usize, what: What| {
-        let delivery = if is_new { next } else { next - 1 };
         let (definition, reads) = (new_definition.clone(), String::new());
-        bases.insert(name.into(), Basis { definition, version, delivery, reads, rows: after as i64 });
+        bases.insert(name.into(), Basis { definition, version, delivery: next - 1, reads, rows: after as i64 });
         Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), what })
     };
-    let version = basis.as_ref().map_or(1, |b| b.version);
+    let note = match loaded.len() {
+        0 | 1 => format!("Lieferung {first}"),
+        n => format!("Lieferungen {first} bis {}", first + n as i64 - 1),
+    };
+    let note = if many && !loaded.is_empty() { format!("{note}: {}", loaded.join(", ")) } else { note };
     let Some(old) = old else {
         let table = Stored::from_rows(fields, &new).map_err(storage)?;
-        return done("erste Lieferung".into(), version + 1, table.rows(), What::All(table));
+        return done(if many { note } else { "erste Lieferung".into() }, version + 1, table.rows(), What::All(table));
     };
-    if old.schema().fields == fields && basis.is_some_and(|b| b.definition == new_definition && b.rows == old.rows() as i64) {
-        return match (&sum, same) {
-            (None, _) => done("keine Datei da, bisherige Lieferungen bleiben".into(), version, old.rows(), What::Nothing),
-            _ if !is_new && same.is_none() => done("die Datei hat keine Zeilen".into(), version, old.rows(), What::Nothing),
-            (_, Some(n)) => {
-                let mut c = done(format!("Datei ist schon Lieferung {n}"), version, old.rows(), What::Nothing)?;
-                if n + 1 < next {
+    if same_model {
+        if !new.is_empty() {
+            let added = Stored::from_rows(fields, &new).map_err(storage)?;
+            return done(note, version, old.rows() + added.rows(), What::Part(Vec::new(), added));
+        }
+        let mut note = |note: &str| done(note.into(), version, old.rows(), What::Nothing);
+        return match there.keys().next_back() {
+            _ if many => note("keine neue Datei"),
+            Some(n) => {
+                let mut c = note(&format!("Datei ist schon Lieferung {n}"))?;
+                if n + 1 < first {
                     c.warnings.push(format!("{}: die Datei gleicht wieder Lieferung {n}, danach kam aber Lieferung {}. Sie wird nicht noch einmal \
-                        geladen, es gelten die späteren Werte. Soll sie wieder gelten, muss sich ihr Inhalt unterscheiden", t.file, next - 1));
+                        geladen, es gelten die späteren Werte. Soll sie wieder gelten, muss sich ihr Inhalt unterscheiden", t.file, first - 1));
                 }
                 Ok(c)
             }
-            _ => {
-                let added = Stored::from_rows(fields, &new).map_err(storage)?;
-                done(format!("Lieferung {next}"), version, old.rows() + added.rows(), What::Part(Vec::new(), added))
-            }
+            None if sums.is_empty() => note("keine Datei da, bisherige Lieferungen bleiben"),
+            None => note("die Datei hat keine Zeilen"),
         };
     }
-    // The model has changed. What the file still holds is read anew, the rest must fit.
+    // The model has changed. What the files still hold is read anew, the rest must fit.
     let mut rows = Vec::new();
     for (range, number, _) in &known {
-        if same == Some(*number) {
-            rows.extend(read(*number)?);
+        if let Some(Some(d)) = there.get(number) {
+            rows.extend(read(d, *number)?);
             continue;
         }
         for f in &old.schema().fields {

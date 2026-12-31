@@ -86,6 +86,28 @@ aus: umrechnungen/absatz.sql
 
 Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbooks and `.parquet` as Parquet. Neither has the four keys from `trennzeichen` to `zeichensatz`. A workbook can have `blatt: "Kosten 2027"`, otherwise the first sheet is read; with `vorschlag` that is `--blatt`. `kopfzeile: 3` says in which line the headings are, if not in the first one that has content. A cell counts as it is shown, so formulas deliver their last saved results.
 
+**Several files of one kind.** `datei: daten/absatz_*.csv` loads every file whose name fits, each as a delivery, in the order of the names. `*` stands for any text, may occur once and only in the name of the file, and capitals make no difference. A new file only has to be put into the folder. If it comes later than one that sorts behind it, it still counts as the later delivery. A file that was changed after it was loaded is another delivery, as always. `vorschlag` proposes such a pattern for files with a year at the end of the name. If a file only is another delivery of a table that is there, `vorschlag` says so.
+
+What the `*` stands for can be a column: `jahr: {typ: ganzzahl, aus_dateiname: ja}`.
+
+**Months side by side.** Columns that say the same thing about different months, versions or regions become rows while the file is read:
+
+```yaml
+# in the file of a table with art: rohdaten
+datei: daten/kosten_*.xlsx
+spalten_zu_zeilen:
+  feld: monat_nr               # one of the felder: which column it was
+  wert: betrag                 # one of the felder: what stood there
+  spalten: {Jan: 1, Feb: 2, Mrz: 3}
+felder:
+  kostenstelle: text
+  jahr: {typ: ganzzahl, aus_dateiname: ja}
+  monat_nr: ganzzahl
+  betrag: dezimal(15,2)
+```
+
+Each line yields a row per column named there, also for an empty cell, so that a value that was removed from a file disappears. If such rows are not wanted, leave them out with `WHERE betrag IS NOT NULL` in the `umrechnung`. `vorschlag` recognizes months by their German or English names and by headings such as `01.2027`.
+
 The third kind, `art: bewegungen`, has `merkmale` instead of `schluessel` and `felder`, and keeps all rows.
 
 ```sql
@@ -306,7 +328,7 @@ Times with a time zone arrive in UTC. Types that do not exist here, such as `uui
 
 ## What a run does
 
-1. **Deliveries.** [Databases](#databases-as-sources) are read as described above. If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
+1. **Deliveries.** [Databases](#databases-as-sources) are read as described above. If a file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
 2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
 
