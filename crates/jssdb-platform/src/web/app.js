@@ -135,7 +135,7 @@ async function open() {
   } else {
     const planning = app.planungen.find((p) => p.name === name);
     if (!planning) throw new Error(`Die Planung '${name}' gibt es nicht.`);
-    const at = { name, version: version || planning.versionen[0], draft: draft === "entwurf", versions: planning.versionen, scenarios: planning.szenarien, copy: planning.uebernehmen };
+    const at = { name, version: version || planning.versionen[0], draft: draft === "entwurf", versions: planning.versionen, scenarios: planning.szenarien, copy: planning.uebernehmen, functions: planning.funktionen, typed: new Map() };
     const data = await ask("/api/planung", asked(at));
     if (mine === turn) showMask(at, data);
   }
@@ -225,6 +225,28 @@ function withAdded(at, m) {
   return mine;
 }
 
+/** The functions of a planning, each with its inputs. What was typed stays when the form is shown anew. */
+function functionList(at) {
+  const box = el("details", { className: "funktionen", open: at.open === true }, el("summary", { textContent: "Funktionen" }));
+  box.addEventListener("toggle", () => { at.open = box.open; });
+  for (const [name, label, inputs] of at.functions) {
+    const fields = inputs.map(([title, preset], i) => {
+      const id = `${name}/${i}`;
+      const input = el("input", { value: at.typed.get(id) ?? preset, required: true, autocomplete: "off" });
+      input.addEventListener("input", () => at.typed.set(id, input.value));
+      return el("label", {}, `${title} `, input);
+    });
+    const form = el("form", {}, el("strong", { textContent: label }), ...fields, el("button", { textContent: "Ausführen" }));
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const values = fields.map((f) => ["eingabe", f.querySelector("input").value]);
+      change(at, "/api/funktion", [["funktion", name], ...values]);
+    });
+    box.append(form);
+  }
+  return box;
+}
+
 function showMask(at, m) {
   const empty = m.daten.every(([, cells]) => cells.every(([, plan]) => /^[0,]*$/.test(plan)));
   const mine = withAdded(at, m);
@@ -274,6 +296,7 @@ function showMask(at, m) {
     copy.addEventListener("click", () => change(at, "/api/uebernehmen", {}));
     actions.push(copy);
   }
+  if (at.functions.length && !m.gesperrt) actions.push(functionList(at));
   $("aktionen").replaceChildren(...actions);
 
   const field = ([actual, plan, drafted], key, row, column) => {
@@ -338,7 +361,7 @@ function change(at, path, values) {
   const mine = turn;
   queue = queue.then(() => attempt(async () => {
     try {
-      const { meldung, maske } = await ask(path, { ...asked(at), ...values, ...(at.draft ? { stand: at.stand } : {}) }, true);
+      const { meldung, maske } = await ask(path, [...Object.entries(asked(at)), ...(at.draft ? [["stand", at.stand]] : []), ...(Array.isArray(values) ? values : Object.entries(values))], true);
       if (mine !== turn) return;
       showMask(at, maske);
       say(meldung);

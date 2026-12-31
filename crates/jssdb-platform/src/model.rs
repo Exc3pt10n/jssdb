@@ -210,6 +210,27 @@ pub struct Planning {
     pub line: usize,
 }
 
+/// Something that computes new values for a planning: a query and what the user types for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Function {
+    pub planning: (String, usize),
+    pub label: String,
+    pub inputs: Vec<Input>,
+    /// The file with the query, and the query.
+    pub sql: (String, String),
+    pub line: usize,
+}
+
+/// Stands as `:name` in the query of a function.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Input {
+    pub name: String,
+    pub label: String,
+    pub ty: Type,
+    /// What the field shows before anybody types: the text of the model, and its value.
+    pub default: Option<(String, jssdb_types::Value)>,
+}
+
 /// The reports or plannings of a role.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Selection {
@@ -298,6 +319,7 @@ pub struct Project {
     pub hierarchies: BTreeMap<String, Hierarchy>,
     pub reports: BTreeMap<String, Report>,
     pub plannings: BTreeMap<String, Planning>,
+    pub functions: BTreeMap<String, Function>,
     pub roles: BTreeMap<String, Role>,
     pub schedule: Option<Schedule>,
 }
@@ -535,6 +557,39 @@ impl Reader<'_> {
         fields
     }
 
+    /// `eingaben: {prozent: "dezimal(5,2)"}` or with `typ`, `vorgabe` and `bezeichnung`.
+    fn inputs(&mut self) -> Vec<Input> {
+        let Some(node) = self.get("eingaben") else { return Vec::new() };
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, "'eingaben' muss Namen mit Angaben enthalten, etwa prozent: {typ: \"dezimal(5,2)\", vorgabe: 5}");
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (name, node) in entries {
+            let line = node.line;
+            if !is_name(&name) {
+                self.problem(line, name_rule(&name));
+            }
+            let entries = match node.value {
+                Value::Map(m) => m,
+                value => vec![("typ".to_string(), Node { line, value })],
+            };
+            let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+            inner.only(&["typ", "vorgabe", "bezeichnung"]);
+            let label = inner.text("bezeichnung").map_or(name.clone(), |t| t.0);
+            let Some(ty) = inner.ty("typ") else { continue };
+            let default = inner.text("vorgabe").and_then(|(text, line)| {
+                let value = crate::access::value(&text, ty);
+                if value.is_none() {
+                    inner.problem(line, format!("'{text}' ist kein Wert vom Typ {}", ty.name()));
+                }
+                Some((text, value?))
+            });
+            out.push(Input { name, label, ty, default });
+        }
+        out
+    }
+
     /// `merkmal: [wert, ...]`. `None` if it cannot be read, because a role without limits would
     /// allow more than one with them.
     fn role_values(&mut self) -> Option<Vec<Allowed>> {
@@ -590,6 +645,7 @@ pub const VIEWS: (&str, &str) = ("sichten", "sicht");
 pub const HIERARCHIES: (&str, &str) = ("hierarchien", "hierarchie");
 pub const REPORTS: (&str, &str) = ("berichte", "bericht");
 pub const PLANNINGS: (&str, &str) = ("planungen", "planung");
+pub const FUNCTIONS: (&str, &str) = ("funktionen", "funktion");
 pub const ROLES: (&str, &str) = ("rollen", "rolle");
 
 impl Project {
@@ -678,6 +734,17 @@ impl Project {
             let (view, measure) = (r.required("basis"), r.required("kennzahl"));
             Some(Planning { view: view?, traits, measure: measure?, versions, scenarios, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
+        p.functions = each(root, FUNCTIONS, &mut problems, |r| {
+            r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);
+            let (planning, label) = (r.required("planung"), r.text("bezeichnung").map(|t| t.0));
+            let (inputs, sql) = (r.inputs(), read_sql(root, r));
+            Some(Function { planning: planning?, label: label.unwrap_or_default(), inputs, sql: sql?, line: r.line })
+        })?;
+        for (name, f) in &mut p.functions {
+            if f.label.is_empty() {
+                f.label.clone_from(name);
+            }
+        }
         p.roles = each(root, ROLES, &mut problems, |r| {
             r.only(&["rolle", "berichte", "planungen", "werte", "laden", "sperren"]);
             let mut selection = |key| match r.list(key) {
@@ -808,16 +875,21 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
             r.problem(f.line, format!("die Kennzahl '{}' muss eine Zahl sein, nicht {}", f.name, f.ty.name()));
         }
     }
+    t.sql = read_sql(root, r)?;
+    Some(t)
+}
+
+/// The file that `aus` names, and what is in it.
+fn read_sql(root: &Path, r: &mut Reader) -> Option<(String, String)> {
     let (file, line) = r.required("aus")?;
     let file = inside(r, file, line)?;
     match std::fs::read_to_string(root.join(&file)) {
-        Ok(sql) => t.sql = (file, sql),
+        Ok(sql) => Some((file, sql)),
         Err(e) => {
             r.problem(line, format!("{file} ist nicht lesbar: {e}"));
-            return None;
+            None
         }
     }
-    Some(t)
 }
 
 /// A path that stays inside the project, also on Windows.

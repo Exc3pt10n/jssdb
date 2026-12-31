@@ -36,6 +36,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `hierarchien/` | Trees over the values of a `merkmal`, optional |
 | `berichte/` | Rows, columns and sums |
 | `planungen/` | What can be planned |
+| `funktionen/` | Queries that compute planned values, optional |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
 | `zugang/` | Users with hashed passwords. Keeps itself out of Git |
@@ -142,6 +143,31 @@ Its `felder` are then available in every report and planning whose `sicht` has t
 If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one. A report uses the row of today (UTC), or of its `stichtag: 2027-01-31`; a planning always uses today. To keep what was true on the day of each booking, store the attribute with an `umrechnung`.
 
 **Levels** can simply be attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything.
+
+### Planning functions
+
+A function computes new values for a planning, such as last year with some percent more. The page offers it above the form, with a field for each of its `eingaben`.
+
+```yaml
+# funktionen/vorjahr_plus.yaml
+funktion: vorjahr_plus
+planung: absatzplanung
+bezeichnung: Vorjahr plus Prozent
+eingaben:                    # optional: typed on the page, ':name' in the query
+  prozent: {typ: "dezimal(5,2)", vorgabe: 5, bezeichnung: Prozent}
+aus: funktionen/vorjahr_plus.sql
+```
+
+```sql
+-- funktionen/vorjahr_plus.sql
+SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FROM ist
+```
+
+- The query yields the `Merkmale` of the planning and its `Kennzahl`, at most one row for each combination. It may read `ist`, `aktuell` (the version that is being edited, with the draft if it is one) and every version by its name. These hide tables of the model with the same names.
+- A row sets the value of its cell. Cells without a row, or with NULL, stay as they are. All values are stored in one step, or none, and **Rückgängig** takes them back together.
+- Results are rounded to the decimal places of the `Kennzahl`, half away from zero. So a sum can differ from the exact one by the rounding of its parts. An integer divided by an integer is cut off by the database before that; divide by `100.0`.
+- Whoever may plan may use the functions of the planning. `ist` and the versions contain only what they may see, and other cells are not changed. **Other tables of the model are read in full**, so a query could show somebody values that their role does not allow.
+- Locked values stay, and the message says how many.
 
 ### Hierarchies
 
