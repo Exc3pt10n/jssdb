@@ -538,6 +538,10 @@ impl<'a> Eval<'_, 'a> {
                 };
                 Data::Str((0..n).map(one).collect())
             }
+            TextFn::Pad { left, to, with } => {
+                let one = |i| if get_bit(self.sel, i) { jssdb_jqir::pad(a.text(i), *left, *to, with).into() } else { "".into() };
+                Data::Str((0..n).map(one).collect())
+            }
             TextFn::Replace(r) => {
                 let mut slots = r.slots();
                 let mut one = |i| match a.shared(i) {

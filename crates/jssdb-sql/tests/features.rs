@@ -654,6 +654,19 @@ fn texts_become_numbers_and_dates() {
 }
 
 #[test]
+fn time_between_two_points() {
+    let one = |e: &str| rows(&format!("SELECT {e} AS v FROM t WHERE id = 1")).remove(0);
+    let (a, b) = ("TIMESTAMP '2026-03-01 09:59:00'", "TIMESTAMP '2026-03-01 12:01:30'");
+    assert_eq!(one(&format!("extract(epoch FROM {b} - {a}) / 60")), "122.5");
+    // Hours that begin in between, not whole ones.
+    assert_eq!(one(&format!("date_diff('hour', {a}, {b})")), "3");
+    assert_eq!(one(&format!("DATEDIFF(minutes, {a}, {b})")), "122");
+    assert_eq!(one(&format!("date_diff('day', {a}, NULL)")), "NULL");
+    assert_eq!(one("extract(epoch FROM DATE '2026-03-02' - DATE '2026-03-01')"), "86400.0");
+    assert_eq!(one("lpad(7, 3, '0') || rpad('a', 2) || '.'"), "007a .");
+}
+
+#[test]
 fn substrings() {
     let one = |e: &str| rows(&format!("SELECT {e} AS v FROM t WHERE id = 1")).remove(0);
     assert_eq!(one("substring('größer' FROM 3 FOR 2)"), "öß");

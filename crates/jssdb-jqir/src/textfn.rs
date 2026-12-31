@@ -10,6 +10,9 @@ use std::sync::Arc;
 pub const MAX_REGEXES: usize = 64;
 const MAX_REGEX_BYTES: usize = 1 << 20;
 
+/// A plan must not ask for any amount of memory.
+pub const MAX_PAD: u64 = 1_000;
+
 /// One text in, one value out, and NULL for NULL. None of them can fail.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TextFn {
@@ -21,6 +24,8 @@ pub enum TextFn {
     Replace(Arc<Replace>),
     /// At most `take` characters after the first `skip`.
     Substring { skip: u64, take: u64 },
+    /// Exactly `to` characters: cut at the end, or filled up on one side with `with` again and again.
+    Pad { left: bool, to: u64, with: Arc<str> },
 }
 
 impl TextFn {
@@ -30,11 +35,17 @@ impl TextFn {
     pub fn replace(pattern: &str, with: &str) -> Result<Self> {
         Ok(TextFn::Replace(Replace::new(pattern, with)?.into()))
     }
+    pub fn pad(left: bool, to: u64, with: &str) -> Result<Self> {
+        if to > MAX_PAD || with.is_empty() {
+            return Err(Error::Validation(format!("padding needs a length of at most {MAX_PAD} and a text to fill with")));
+        }
+        Ok(TextFn::Pad { left, to, with: with.into() })
+    }
     pub fn output(&self) -> DataType {
         match self {
             TextFn::ByteLength => DataType::Int64,
             TextFn::Like(_) => DataType::Bool,
-            TextFn::Lower | TextFn::Upper | TextFn::Replace(_) | TextFn::Substring { .. } => DataType::Utf8,
+            TextFn::Lower | TextFn::Upper | TextFn::Replace(_) | TextFn::Substring { .. } | TextFn::Pad { .. } => DataType::Utf8,
         }
     }
     /// The result for one value, NULL included.
@@ -47,8 +58,19 @@ impl TextFn {
             TextFn::Like(l) => Value::Bool(l.matches(s)),
             TextFn::Replace(r) => Value::Utf8(r.replace(s, &mut r.slots()).into_owned()),
             TextFn::Substring { skip, take } => Value::Utf8(substring(s, *skip, *take).into()),
+            TextFn::Pad { left, to, with } => Value::Utf8(pad(s, *left, *to, with)),
         }
     }
+}
+
+/// See `TextFn::Pad`. An empty `with` fills nothing.
+pub fn pad(s: &str, left: bool, to: u64, with: &str) -> String {
+    let there = s.chars().count() as u64;
+    if there >= to || with.is_empty() {
+        return substring(s, 0, to).into();
+    }
+    let fill = with.chars().cycle().take((to - there) as usize);
+    if left { fill.chain(s.chars()).collect() } else { s.chars().chain(fill).collect() }
 }
 
 /// Every character in lower case, one by one. Those whose lower case is several characters stay, as in PostgreSQL,
