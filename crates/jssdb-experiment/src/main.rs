@@ -267,16 +267,18 @@ fn measure(args: &Args) -> Result<(), Failure> {
     // with another layout, so that none always has the same place.
     for pass in 1..=reps {
         for text in texts.iter().cycle().skip(pass - 1).take(texts.len()) {
-            let since = Instant::now();
-            let encoded = if matches!(text, Text::Rule) { start.clone() } else { with_text(&start, *text, threads)? };
-            let text_ms = if matches!(text, Text::Rule) { 0.0 } else { ms(since.elapsed()) };
             let sorts = std::iter::once(None).chain(sorts.iter().map(Some));
             for sort in sorts.clone().cycle().skip(pass - 1).take(sorts.count()) {
                 let column = sort.map(|s| start.schema().index_of(s).ok_or("no such sort column")).transpose()?;
+                // Converted anew for every order: keeping the table in between needs too much memory.
                 let since = Instant::now();
-                let (table, sort_ms) = match column {
-                    None => (encoded.clone(), 0.0),
-                    Some(c) => (sorted(&encoded, c, threads)?, ms(since.elapsed())),
+                let encoded = if matches!(text, Text::Rule) { None } else { Some(with_text(&start, *text, threads)?) };
+                let text_ms = if encoded.is_some() { ms(since.elapsed()) } else { 0.0 };
+                let since = Instant::now();
+                let (table, sort_ms) = match (column, encoded) {
+                    (None, None) => (start.clone(), 0.0),
+                    (None, Some(t)) => (t, 0.0),
+                    (Some(c), t) => (sorted(t.as_ref().unwrap_or(&start), c, threads)?, ms(since.elapsed())),
                 };
                 let bytes: usize = table.columns().iter().map(|c| c.heap_bytes()).sum();
                 let mut bench = Bench::new(name, table, column, threads);
