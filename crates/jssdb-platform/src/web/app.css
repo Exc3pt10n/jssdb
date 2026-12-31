@@ -83,7 +83,7 @@ td.plan input { width: 8.5em; padding: 3px 6px; text-align: right; font: inherit
 td.plan .ist { padding-right: 7px; }
 td.plan input[aria-invalid=true] { border-color: var(--fehler); }
 td.plan.entwurf input { border-color: var(--akzent); font-weight: 600; }
-td.plan input:disabled { background: transparent; border-color: transparent; }
+td.plan input:read-only { background: transparent; border-color: transparent; }
 button.schloss { display: block; margin: 2px 0 0 auto; padding: 0 6px; font-size: 11px; font-weight: 400; }
 button.schloss.zu { font-weight: 600; }
 .leise { color: var(--leise); }

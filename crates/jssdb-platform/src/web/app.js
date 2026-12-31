@@ -499,7 +499,8 @@ function showMask(at, m) {
     input.ariaLabel = `Plan ${key.map((k) => k[0]).join(", ")}`;
     input.dataset.at = `${row}/${column}`;
     input.dataset.key = JSON.stringify(key.map((k) => k[1]));
-    input.disabled = m.gesperrt || m.spalten_gesperrt[column] === true;
+    // Not disabled, because comments belong to locked values too.
+    input.readOnly = m.gesperrt || m.spalten_gesperrt[column] === true;
     const id = input.dataset.key;
     const about = m.kommentare.filter(([of]) => JSON.stringify(of) === id);
     if (!isSum(key)) input.addEventListener("focus", () => showComments(at, key, about));
