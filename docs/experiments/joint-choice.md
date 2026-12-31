@@ -116,7 +116,7 @@ One table, one machine, data in memory. No joins, no writes, no concurrent users
 
 ## Status of stage 1
 
-**There is no result yet: the controls have not passed, and the main measurement has never run.** `crates/jssdb-experiment` holds the
+**There is no result yet that counts.** The main measurement ran once, in attempt 6, and drifted too much. `crates/jssdb-experiment` holds the
 layouts, both kernels, the workloads, the measuring and the rules as code.
 
 ```
@@ -173,3 +173,25 @@ instead of six. In a separate run for its design, sorting by `a` was ahead of so
 14% with *packed*, the two ways that lead separate choice there. Choosing together should save about 17%. The old control showed -1% and 21%
 in the same run. The negative control keeps its queries and has 100M rows. The limits of 10% and 2% stay as they are. ClickBench's queries were not
 measured in any of this.
+
+### Attempts on 31 December 2026
+
+Same machine, same engine. Version 2 of mimalloc from here on, because version 3.3.2 crashes or hangs on Windows.
+
+| Attempt | Changed before it | Positive control | Negative control | Main measurement |
+|---|---|---|---|---|
+| 6 | New positive control, mimalloc 2 | passed, drift +0.1%, joint saves 18.4% | passed, drift +0.2%, joint saves 0.0% | does not count, drift -5.1% |
+| 7 | mimalloc keeps freed memory | does not count, drift -8.3% | not run | not run |
+
+- **The main measurement of attempt 6 showed that joint saves 0.0%** at 10, 100 and 1,000 passes. It decides nothing, but it was
+  seen before the changes below were made. They are the same for all kernels and layouts.
+- **Returning memory to Windows** makes times longer and less even. In a separate run of six queries, `MIMALLOC_PURGE_DELAY=-1` made
+  most groupings about 20% faster and cut their spread. All runs use it from attempt 7 on.
+- **Some pairs stay on another level** for as long as a layout is in use, while others in the same rounds do not. In attempt 7 one
+  grouping took 42 instead of 36 ms in all ten runs and caused nearly all of the drift. The cause is not known.
+  Ten runs in a row are then little more than one sample.
+
+**Measuring from attempt 8 on.** Ten passes over all layouts, each starting with another one. In each pass every pair has one uncounted
+and one counted run. The median is still that of 10 runs. The start layout is measured again at the end of every pass
+instead of once at the very end, and the medians of both must differ by at most 2% as before. This notices a slow change over the
+whole measurement less well, but such a change now hits all layouts alike. Conversions still count with the median of three.
