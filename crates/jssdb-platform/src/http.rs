@@ -1,6 +1,5 @@
 //! As much HTTP as forms in a browser need.
 
-use crate::web::{LOAD, SHIP};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -53,8 +52,6 @@ pub struct Request {
     pub path: String,
     /// Decoded names and values of the address, then of the body.
     pub values: Vec<(String, String)>,
-    /// The body, if it is a file.
-    pub file: Vec<u8>,
     headers: Vec<(String, String)>,
 }
 
@@ -107,7 +104,7 @@ fn form(s: &str) -> io::Result<Vec<(String, String)>> {
     s.split('&').filter(|p| !p.is_empty()).map(pair).collect()
 }
 
-/// `known` tells whether whoever sends this may send a whole model or a file.
+/// `known` tells whether whoever sends this may send a whole model.
 pub fn read(stream: impl Read, known: impl Fn(&Request) -> bool) -> io::Result<Request> {
     let mut input = BufReader::new(stream);
     let mut head = Vec::new();
@@ -127,22 +124,18 @@ pub fn read(stream: impl Read, known: impl Fn(&Request) -> bool) -> io::Result<R
     let header = |l: &str| l.split_once(':').map(|(n, v)| (n.to_ascii_lowercase(), v.trim().to_string()));
     let headers: Vec<_> = lines.filter_map(header).collect();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let mut r = Request { method: method.into(), path: decode(path)?, values: Vec::new(), file: Vec::new(), headers };
+    let mut r = Request { method: method.into(), path: decode(path)?, values: Vec::new(), headers };
     if r.header("transfer-encoding").is_some() {
         return Err(bad("transfer encodings are not supported"));
     }
     r.values = form(query)?;
     if let Some(length) = r.header("content-length") {
         let length: usize = length.parse().map_err(|_| bad("bad length"))?;
-        if length > MAX_BODY && (length > MAX_MODEL || ![SHIP, LOAD].contains(&r.path.as_str()) || !known(&r)) {
+        if length > MAX_BODY && (length > MAX_MODEL || r.path != crate::web::SHIP || !known(&r)) {
             return Err(bad("body too long"));
         }
         let mut body = vec![0; length];
         input.read_exact(&mut body)?;
-        if r.path == LOAD {
-            r.file = body;
-            return Ok(r);
-        }
         r.values.extend(form(std::str::from_utf8(&body).map_err(|_| bad("not UTF-8"))?)?);
     }
     Ok(r)

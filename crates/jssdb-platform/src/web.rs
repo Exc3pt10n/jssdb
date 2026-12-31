@@ -13,7 +13,6 @@ use crate::runs::{Run, last, next_due, now, show_time, user};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, today};
 use crate::ship;
 use crate::tls::Tls;
-use crate::workbook;
 use crate::users::{Sessions, User, Users};
 use jssdb_persist::Store;
 use rustls::{ServerConnection, StreamOwned};
@@ -31,8 +30,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 const MAX_CONNECTIONS: usize = 64;
 /// Where a model is sent to.
 pub const SHIP: &str = "/api/ausliefern";
-/// Where a filled form is sent to.
-pub const LOAD: &str = "/api/einlesen";
 /// How often the schedule is looked at.
 const TICK: Duration = Duration::from_secs(5);
 
@@ -148,8 +145,6 @@ impl Drop for Counted<'_> {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
-
-const SPREADSHEET: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 type Failure = (&'static str, String);
 
@@ -383,7 +378,7 @@ impl Web {
     }
 
     fn exchange<S: Read + Write>(&self, stream: &mut S, restart: impl Fn(&mut S)) {
-        let Ok(request) = http::read(&mut *stream, |r| self.is_ours(r) && self.person(r).is_ok_and(|p| r.path == LOAD || !p.token.is_empty())) else { return };
+        let Ok(request) = http::read(&mut *stream, |r| self.is_ours(r) && self.person(r).is_ok_and(|p| !p.token.is_empty())) else { return };
         let response = match self.answer(&request) {
             Ok(response) => response,
             Err((status, message)) if request.header("accept") == Some("text/plain") => {
@@ -418,7 +413,7 @@ impl Web {
         if !self.is_ours(r) {
             return Err(forbidden("diese Anfrage kommt nicht von der eigenen Seite"));
         }
-        let value = |name: &str| needed(r, name);
+        let value = |name: &str| r.value(name).ok_or(wrong(format!("die Angabe '{name}' fehlt")));
         let mut cookie = None;
         let (kind, body) = match (r.method.as_str(), r.path.as_str()) {
             // Without these nobody could sign in. They say nothing about the project.
@@ -440,10 +435,6 @@ impl Web {
             ("GET", "/api/export") => {
                 let (kind, body) = self.export(r, &self.person(r)?)?;
                 return Ok(Response { status: "200 OK", kind, body, cookie });
-            }
-            ("GET", "/api/vorlage") => {
-                let body = self.form(r, &self.person(r)?)?;
-                return Ok(Response { status: "200 OK", kind: SPREADSHEET, body, cookie });
             }
             _ => self.answer_person(r, &self.person(r)?)?,
         };
@@ -469,28 +460,20 @@ impl Web {
         let failed = |e: String| ("500 Internal Server Error", e);
         match r.value("format") {
             Some("csv") => Ok(("text/csv", export::csv(&p, &shown, &found).into_bytes())),
-            Some("xlsx") => Ok((SPREADSHEET, export::xlsx(&p, &shown, &found).map_err(failed)?)),
+            Some("xlsx") => Ok(("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", export::xlsx(&p, &shown, &found).map_err(failed)?)),
             _ => Err(wrong("'format' ist csv oder xlsx".into())),
         }
     }
 
-    /// A planning form as an Excel file.
-    fn form(&self, r: &Request, person: &Person) -> Result<Vec<u8>, Failure> {
-        let (name, version) = (needed(r, "name")?, version(r, person)?);
-        let mut app = self.app();
-        let reach = planning_reach(&app.project, name, person)?;
-        let actual = app.actual(name).map_err(wrong)?;
-        let (p, db) = (app.project.clone(), app.store.database().clone());
-        drop(app);
-        let m = mask(&p, name, &version, &actual, &reach, &db).map_err(wrong)?;
-        let locks = Locks::read(name, &p.plannings[name], &version, &db);
-        workbook::save(&p, name, &version, &m, &locks).map_err(|e| ("500 Internal Server Error", e))
-    }
-
     /// Every request here must check the rights of `person`.
     fn answer_person(&self, r: &Request, person: &Person) -> Result<(&'static str, String), Failure> {
-        let value = |name: &str| needed(r, name);
-        let version = || version(r, person);
+        let value = |name: &str| r.value(name).ok_or(wrong(format!("die Angabe '{name}' fehlt")));
+        // The version that is asked for, or this person's draft of it. Drafts of others are theirs.
+        let version = || match value("version")? {
+            v if v.contains('/') => Err(wrong(format!("die Version '{v}' gibt es nicht"))),
+            v if r.value("entwurf") == Some("ja") => Ok(draft(v, &person.name)),
+            v => Ok(v.to_string()),
+        };
         const JSON: &str = "application/json";
         let snapshot = || {
             let app = self.app();
@@ -624,17 +607,6 @@ impl Web {
                 drop(app);
                 (JSON, self.changed(&done, &name, version, person)?)
             }
-            ("POST", LOAD) => {
-                let (name, version) = (value("name")?, &*version()?);
-                let mut app = self.app();
-                let reach = planning_reach(&app.project, name, person)?;
-                let actual = app.actual(name).map_err(wrong)?;
-                let App { project, store, .. } = &mut *app;
-                let done = workbook::load(project, (name, version), &r.file, &actual, &reach, &person.name, store).map_err(refused)?;
-                let done = app.remember(name, version, person, done);
-                drop(app);
-                (JSON, self.changed(&done, name, version, person)?)
-            }
             ("POST", "/api/veroeffentlichen") => {
                 let (name, version) = (value("name")?, &*version()?);
                 let mut app = self.app();
@@ -679,19 +651,6 @@ impl Web {
             }
             _ => return Err(("404 Not Found", "das gibt es hier nicht".into())),
         })
-    }
-}
-
-fn needed<'a>(r: &'a Request, name: &str) -> Result<&'a str, Failure> {
-    r.value(name).ok_or(wrong(format!("die Angabe '{name}' fehlt")))
-}
-
-/// The version that is asked for, or this person's draft of it. Drafts of others are theirs.
-fn version(r: &Request, person: &Person) -> Result<String, Failure> {
-    match needed(r, "version")? {
-        v if v.contains('/') => Err(wrong(format!("die Version '{v}' gibt es nicht"))),
-        v if r.value("entwurf") == Some("ja") => Ok(draft(v, &person.name)),
-        v => Ok(v.to_string()),
     }
 }
 

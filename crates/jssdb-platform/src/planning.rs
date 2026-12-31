@@ -514,45 +514,6 @@ pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result
     Ok(Done { message: "Gespeichert.".into(), entries })
 }
 
-/// Set many values at once, all or nothing. What is locked or beyond the rights stays, and the
-/// message says so.
-#[allow(clippy::too_many_arguments, reason = "all of it is known to the callers already")]
-pub fn set(name: &str, plan: &Planning, version: &str, new: &BTreeMap<Key, i64>, (planned, actual): (&BTreeMap<Key, i64>, &Actual), gate: &Gate, user: &str, store: &mut Store) -> Result<Done, Refused> {
-    let locks = Locks::read(name, plan, version, store.database());
-    let (mut entries, mut locked, mut beyond) = (Vec::new(), 0, 0);
-    for (key, v) in new {
-        if !gate.admits(&key.0) {
-            beyond += 1;
-            continue;
-        }
-        let difference = v.checked_sub(planned.get(key).copied().unwrap_or(0)).ok_or("ein Wert ist zu groß".to_string())?;
-        if difference == 0 {
-            continue;
-        }
-        if locks.holds(&key.0) {
-            locked += 1;
-        } else {
-            entries.push((key.0.clone(), difference, *v));
-        }
-    }
-    if entries.is_empty() && locked > 0 {
-        return Err(Refused::Wrong(LOCKED.into()));
-    }
-    // With more, the form could not be shown any longer, and nobody could take it back.
-    fits_form(actual.sums.keys().chain(planned.keys()).map(|k| &k.0).chain(entries.iter().map(|e| &e.0)), plan.traits.len())?;
-    if !entries.is_empty() {
-        append(name, version, &entries, user, store)?;
-    }
-    let mut message = format!("Geänderte Werte: {}.", entries.len());
-    if locked > 0 {
-        message.push_str(&format!(" Gesperrt und deshalb geblieben: {locked}."));
-    }
-    if beyond > 0 {
-        message.push_str(" Werte außerhalb deiner Rechte sind geblieben.");
-    }
-    Ok(Done { message, entries })
-}
-
 /// Undo an entry with new differences, all or nothing. Refused if any of its values has changed since.
 pub fn take_back(p: &Project, name: &str, version: &str, done: &Done, reach: &Reach, user: &str, store: &mut Store) -> Result<Done, Refused> {
     let plan = planning(p, name, version)?;
