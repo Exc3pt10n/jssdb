@@ -5,6 +5,7 @@ use crate::connect::{Access, Trust};
 use crate::csv::{Bad, Format, value};
 use crate::kafka::{self, Kafka};
 use crate::mqtt::{self, Mqtt};
+use crate::odata::{self, OData};
 use crate::model::{Field, Topic, Type};
 use jssdb_types::{Meaning, Value};
 use serde_json::Value as Json;
@@ -36,6 +37,8 @@ pub struct Read {
     /// There are more.
     pub more: bool,
     pub warnings: Vec<String>,
+    /// It is the beginning of all that the source has, not what came after something.
+    pub whole: bool,
 }
 
 pub trait Stream {
@@ -45,23 +48,38 @@ pub trait Stream {
     fn topics(&mut self) -> Result<Vec<(String, Option<u64>)>, String>;
     /// Some messages to propose a model from.
     fn sample(&mut self, topic: &str, most: usize) -> Result<Vec<Message>, String>;
+    /// The names of the values that tell one thing from another, if the source knows them.
+    fn key(&mut self, _: &str) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    /// Whether the source still has everything, so that a table can be read anew.
+    fn read_again(&self) -> bool {
+        false
+    }
     /// What came after `from`, but not many more than `most` messages, for one table. Does not wait
     /// for new ones. `from` is stored, so nobody will ask for what was before it again.
     fn read(&mut self, table: &str, topic: &str, from: &Positions, most: usize) -> Result<Read, String>;
 }
 
 pub fn is_stream(address: &str) -> bool {
-    [kafka::PREFIX, mqtt::PREFIX].iter().any(|p| address.starts_with(p))
+    [kafka::PREFIX, mqtt::PREFIX, odata::PREFIX].iter().any(|p| address.starts_with(p))
 }
 
 pub fn check_address(address: &str) -> Result<(), String> {
-    if address.starts_with(mqtt::PREFIX) { mqtt::check_address(address) } else { kafka::check_address(address) }
+    match address {
+        a if a.starts_with(mqtt::PREFIX) => mqtt::check_address(a),
+        a if a.starts_with(odata::PREFIX) => odata::check_address(a),
+        a => kafka::check_address(a),
+    }
 }
 
 /// `source` is its name in the project.
 pub fn connect(a: &Access, project: &Path, source: &str) -> Result<Box<dyn Stream>, String> {
     if a.address.starts_with(mqtt::PREFIX) {
         return Ok(Box::new(Mqtt::new(a, project, source)));
+    }
+    if a.address.starts_with(odata::PREFIX) {
+        return Ok(Box::new(OData::connect(a)?));
     }
     Ok(Box::new(Kafka::connect(a)?))
 }

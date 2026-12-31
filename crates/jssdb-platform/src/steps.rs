@@ -48,7 +48,7 @@ pub struct Step {
 /// Where a table is loaded from, as people know it.
 pub fn origin(t: &Table) -> String {
     match &t.origin {
-        Some(o) if let Some(t) = &o.topic => format!("Quelle '{}', Thema '{}'", o.source, t.name),
+        Some(o) if let Some(t) = &o.topic => format!("Quelle '{}', {}", o.source, t.title()),
         Some(o) => format!("Quelle '{}'", o.source),
         None => t.file.clone(),
     }

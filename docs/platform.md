@@ -585,7 +585,7 @@ Values that no node contains stand under `(nicht zugeordnet)`, so that nothing i
 
 ## Databases as sources
 
-`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc). Messages from Kafka or MQTT are described in [streams as sources](streams.md).
+`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc). Messages from Kafka or MQTT are described in [streams as sources](streams.md), and how to load only changes from SAP systems in [changes from SAP systems](sap.md).
 
 ```
 jssdb app quelle    verkauf erp postgresql://leser@db.firma.de:5432/erp   set up, asks for the password

@@ -28,6 +28,8 @@ krafka = { version = "0.44", features = ["native-tls-roots"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 rustls-platform-verifier = "0.7"
 rpassword = "8.0.0"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
+quick-xml = "0.42"
 postgres = { version = "0.19", default-features = false }
 tokio-postgres-rustls = { version = "0.14", default-features = false }
 

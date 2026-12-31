@@ -587,6 +587,9 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
     if let Some(a) = advice(address) {
         say(out, &a)?;
     }
+    if address.starts_with(crate::odata::PREFIX) {
+        say(out, crate::odata::ADVICE)?;
+    }
     let stream = is_stream(address);
     let found = match stream {
         true => crate::stream::connect(&access, project, name)?.check()?,
@@ -599,7 +602,7 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
     })?;
     say(out, &format!(
         "'{name}' ist eingerichtet, {found}. Adresse und Passwort stehen nur auf diesem Rechner, in zugang/quellen.yaml.\n\
-         Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} {1} --quelle {name}", project.display(), if stream { "THEMA" } else { "TABELLE" }))
+         Weiter mit: jssdb app quelle {0} {name}\nund dann: jssdb app vorschlag {0} {1} --quelle {name}", project.display(), if address.starts_with(crate::odata::PREFIX) { "ENTITAET" } else if stream { "THEMA" } else { "TABELLE" }))
 }
 
 /// So many rows tell what a table is like.
@@ -611,10 +614,14 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
     if is_stream(&links.access(&source)?.address) {
         let messages = links.stream(&source)?.sample(table, SAMPLE as usize)?;
         if messages.is_empty() {
-            return Err(format!("im Thema '{table}' sind keine Nachrichten, daraus lässt sich nichts ableiten. Bei MQTT wartet der Befehl 10 Sekunden auf welche"));
+            return Err(format!("in '{table}' ist nichts, daraus lässt sich nichts ableiten. Bei MQTT wartet der Befehl 10 Sekunden auf welche"));
         }
-        let name = name.unwrap_or_else(|| name_of(table));
-        let s = suggest_stream(&p, &name, &source, table, &messages).map_err(|e| format!("{table}: {e}"))?;
+        let link = links.stream(&source)?;
+        let key = if link.read_again() { Some(link.key(table)?) } else { None };
+        // The gateway of SAP puts before each name what kind of data it is.
+        let short = ["AttrOf", "FactsOf", "TextsOf", "EntityOf"].iter().find_map(|p| table.strip_prefix(p)).unwrap_or(table);
+        let name = name.unwrap_or_else(|| name_of(short));
+        let s = suggest_stream(&p, &name, (&source, table), &messages, key).map_err(|e| format!("{table}: {e}"))?;
         write_suggestion(project, &s, Vec::new())?;
         return tell(project, &s, out);
     }

@@ -116,7 +116,7 @@ pub fn parts(p: &Project) -> String {
         };
         let _ = match t.kind {
             Kind::Raw => match &t.origin {
-                Some(d) if let Some(t) = &d.topic => writeln!(o, "  {name}, Rohdaten aus dem Strom '{}', Thema {}: {fields}{about}", d.source, t.name),
+                Some(d) if let Some(t) = &d.topic => writeln!(o, "  {name}, Rohdaten aus der Quelle '{}', {}: {fields}{about}", d.source, t.title()),
                 Some(d) => writeln!(o, "  {name}, Rohdaten aus der Datenbank '{}', {}: {fields}{about}", d.source, d.sql.0),
                 None => writeln!(o, "  {name}, Rohdaten aus {}: {fields}{about}", t.file),
             },

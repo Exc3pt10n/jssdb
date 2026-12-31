@@ -1,7 +1,7 @@
 //! `Rohdaten` that are a stream: each run adds the messages that came since the last one.
 
 use super::*;
-use crate::stream::{Positions, Read, rows};
+use crate::stream::{Positions, rows};
 
 /// How far each table has read its stream.
 pub const POSITIONS: &str = "plattform_positionen";
@@ -52,6 +52,76 @@ pub(super) fn load_stream(p: &Project, (name, t): (&str, &Table), o: &Origin, to
     let basis = known.bases.get(name).cloned();
     let (mut version, last) = basis.as_ref().map_or((1, 0), |b| (b.version, b.delivery));
     let same = basis.is_some_and(|b| b.definition == new_definition && old.is_some_and(|t| t.rows() as i64 == b.rows));
+    let stream = format!("{}/{}", o.source, topic.name);
+    let before_all = known.positions.get(name).filter(|(s, _)| *s == stream).map(|p| p.1.clone()).unwrap_or_default();
+    // Another topic begins at its beginning, but the numbers go on.
+    let number = known.positions.get(name).and_then(|(_, p)| p.get(NUMBER)).and_then(|n| n.parse().ok());
+    let mut number: i64 = number.unwrap_or(0);
+    let failed = |e: String| format!("Quelle '{}': {e}", o.source);
+    let link = known.links.stream(&o.source).map_err(|e| format!("tabellen/{name}.yaml: {e}"))?;
+    let again = link.read_again();
+    if again != topic.service {
+        let (is, not) = if again { ("entitaet", "thema") } else { ("thema", "entitaet") };
+        return Err(format!("tabellen/{name}.yaml: die Quelle '{}' braucht '{is}' statt '{not}'", o.source));
+    }
+    let mut from = before_all.clone();
+    from.remove(NUMBER);
+    if again && !same {
+        from.clear();
+    }
+
+    let next = last + 1;
+    let own = [Value::Int64(next), Value::Utf8(format!("{FROM_STREAM}{next}"))];
+    let mut added = Stored::from_rows(fields.clone(), &[]).map_err(storage)?;
+    let (mut bad, mut count, mut whole) = (Vec::new(), 0, None);
+    let more = loop {
+        let r = link.read(name, &topic.name, &from, MOST).map_err(failed)?;
+        whole.get_or_insert(r.whole);
+        count += r.messages.len();
+        notes.warnings.extend(r.warnings.into_iter().map(failed));
+        let mut new = Vec::new();
+        for m in r.messages {
+            let (good, wrong) = rows(&m, topic, &t.fields, &mut number);
+            new.extend(good.into_iter().map(|r| own.iter().cloned().chain(r).collect::<Vec<_>>()));
+            bad.extend(wrong);
+        }
+        added.append(&Stored::from_rows(fields.clone(), &new).map_err(storage)?).map_err(storage)?;
+        from = r.positions;
+        // Part of a copy would look like all of it.
+        if !r.more || !again {
+            break r.more;
+        }
+    };
+    let whole = whole == Some(true) && again;
+    let before = old.map(Stored::rows);
+    let mut done = |note: String, version: i64, delivery: i64, what: What| {
+        let after = match &what {
+            What::Nothing => before.unwrap_or(0),
+            What::All(t) => t.rows(),
+            What::Part(_, t) => before.unwrap_or(0) + t.rows(),
+        };
+        known.bases.insert(name.into(), Basis { definition: new_definition.clone(), version, delivery, reads: String::new(), rows: after as i64 });
+        Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), work: Work::default(), what })
+    };
+    if whole && same && before_all.iter().filter(|p| p.0 != NUMBER).eq(&from) {
+        return done("die Quelle ist unverändert".into(), version, last, What::Nothing);
+    }
+
+    let aside = !bad.is_empty();
+    if whole {
+        // What was wrong before may be right by now.
+        known.errors.retain(|k, _| k.0 != name);
+    }
+    set_aside((name, t), &topic.title(), next, bad, added.rows(), known.errors, notes)?;
+    from.insert(NUMBER.into(), number.to_string());
+    known.positions.insert(name.into(), (stream, from));
+
+    if whole {
+        if old.is_some() {
+            version += 1;
+        }
+        return done(format!("Lieferung {next}: vollständig gelesen, {count} Zeilen"), version, next, What::All(added));
+    }
     // Messages may be gone from the broker by now, so what is here is never read anew.
     let kept = match old {
         Some(old) if !same => Some(keep(name, old, &fields)?),
@@ -60,42 +130,16 @@ pub(super) fn load_stream(p: &Project, (name, t): (&str, &Table), o: &Origin, to
     if kept.is_some() {
         version += 1;
     }
-
-    let stream = format!("{}/{}", o.source, topic.name);
-    let mut from = known.positions.get(name).filter(|(s, _)| *s == stream).map(|p| p.1.clone()).unwrap_or_default();
-    // Another topic begins at its beginning, but the numbers go on.
-    let number = known.positions.get(name).and_then(|(_, p)| p.get(NUMBER)).and_then(|n| n.parse().ok());
-    let mut number: i64 = number.unwrap_or(0);
-    from.remove(NUMBER);
-    let link = known.links.stream(&o.source).map_err(|e| format!("tabellen/{name}.yaml: {e}"))?;
-    let Read { messages, mut positions, more, warnings } = link.read(name, &topic.name, &from, MOST).map_err(|e| format!("Quelle '{}': {e}", o.source))?;
-    let count = messages.len();
-    notes.warnings.extend(warnings.into_iter().map(|w| format!("Quelle '{}': {w}", o.source)));
-
-    let next = last + 1;
-    let own = [Value::Int64(next), Value::Utf8(format!("{FROM_STREAM}{next}"))];
-    let (mut new, mut bad) = (Vec::new(), Vec::new());
-    for m in messages {
-        let (good, wrong) = rows(&m, topic, &t.fields, &mut number);
-        new.extend(good.into_iter().map(|r| own.iter().cloned().chain(r).collect::<Vec<_>>()));
-        bad.extend(wrong);
-    }
-    let aside = !bad.is_empty();
-    set_aside((name, t), &format!("Thema '{}'", topic.name), next, bad, new.len(), known.errors, notes)?;
-    positions.insert(NUMBER.into(), number.to_string());
-    known.positions.insert(name.into(), (stream, positions));
-
-    let delivery = if new.is_empty() && !aside { last } else { next };
+    let delivery = if added.rows() == 0 && !aside { last } else { next };
+    let what = if again { "Änderungen" } else { "Nachrichten" };
     let mut note = match count {
-        0 => "keine neuen Nachrichten".to_string(),
-        n => format!("Lieferung {next}: {n} Nachrichten"),
+        0 => format!("keine neuen {what}"),
+        n => format!("Lieferung {next}: {n} {what}"),
     };
     if more {
         note += ", weitere holt der nächste Lauf";
         notes.warnings.push(format!("{name}: im Thema '{}' sind mehr als {MOST} neue Nachrichten. Der nächste Lauf holt weitere", topic.name));
     }
-    let added = Stored::from_rows(fields.clone(), &new).map_err(storage)?;
-    let before = old.map(Stored::rows);
     let what = match (kept, old) {
         (Some(mut all), _) => {
             all.append(&added).map_err(storage)?;
@@ -105,13 +149,7 @@ pub(super) fn load_stream(p: &Project, (name, t): (&str, &Table), o: &Origin, to
         _ if added.rows() == 0 => What::Nothing,
         _ => What::Part(Vec::new(), added),
     };
-    let after = match &what {
-        What::Nothing => before.unwrap_or(0),
-        What::All(t) => t.rows(),
-        What::Part(_, t) => before.unwrap_or(0) + t.rows(),
-    };
-    known.bases.insert(name.into(), Basis { definition: new_definition, version, delivery, reads: String::new(), rows: after as i64 });
-    Ok(Change { table: name.into(), before, after, note, warnings: Vec::new(), work: Work::default(), what })
+    done(note, version, delivery, what)
 }
 
 /// The rows that are here, with the columns that the model has now.

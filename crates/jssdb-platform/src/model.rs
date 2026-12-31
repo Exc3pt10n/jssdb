@@ -132,18 +132,27 @@ pub struct Origin {
     pub topic: Option<Topic>,
 }
 
-/// `thema` of a stream.
+/// `thema` of a stream, or `entitaet` of a service.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Topic {
     pub name: String,
     /// `zeilen_aus`: the list in a message whose entries are the rows.
     pub list: Option<String>,
+    /// Rows of a service that also tells what has changed since.
+    pub service: bool,
+}
+
+impl Topic {
+    pub fn title(&self) -> String {
+        format!("{} '{}'", if self.service { "Entität" } else { "Thema" }, self.name)
+    }
 }
 
 impl Origin {
     /// Whether it can be asked for what is new, without looking at everything.
     pub fn is_quick(&self) -> bool {
-        self.since.is_some() || self.topic.is_some()
+        // Each question to a service makes work for the system behind it.
+        self.since.is_some() || self.topic.as_ref().is_some_and(|t| !t.service)
     }
 }
 
@@ -1880,9 +1889,9 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
     };
     if kind == Kind::Raw {
         let from_database = r.get("quelle").is_some();
-        let from_stream = from_database && r.get("thema").is_some();
+        let from_stream = from_database && (r.get("thema").is_some() || r.get("entitaet").is_some());
         if from_stream {
-            r.only(&["tabelle", "beschreibung", "art", "quelle", "thema", "zeilen_aus", "felder", "falsche_zeilen"]);
+            r.only(&["tabelle", "beschreibung", "art", "quelle", if r.get("entitaet").is_some() { "entitaet" } else { "thema" }, "zeilen_aus", "felder", "falsche_zeilen"]);
         } else if from_database {
             r.only(&["tabelle", "beschreibung", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen"]);
         } else {
@@ -2033,11 +2042,13 @@ fn read_origin(root: &Path, r: &mut Reader, t: &Table) -> Option<Origin> {
         r.problem(line, "'quelle' ist nur ein Name aus Kleinbuchstaben, Ziffern und _. Adresse und Passwort gehören nicht in das Modell, \
                          sondern werden eingerichtet mit: jssdb app quelle PROJEKT NAME ADRESSE");
     }
-    if let Some((name, line)) = r.text("thema") {
+    let service = r.get("entitaet").is_some();
+    let key = if service { "entitaet" } else { "thema" };
+    if let Some((name, line)) = r.text(key) {
         if name.trim().is_empty() {
-            r.problem(line, "'thema' ist leer");
+            r.problem(line, format!("'{key}' ist leer"));
         }
-        let topic = Some(Topic { name, list: r.text("zeilen_aus").map(|t| t.0) });
+        let topic = Some(Topic { name, list: r.text("zeilen_aus").map(|t| t.0), service });
         return Some(Origin { source, sql: Default::default(), since: None, topic });
     }
     let mut since = None;
