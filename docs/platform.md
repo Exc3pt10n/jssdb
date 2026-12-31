@@ -2,6 +2,8 @@
 
 `jssdb app` turns text files into a data model with reports. It is a layer on top of the database (crate `jssdb-platform`); the database does not depend on it. The format, its messages and its commands are German, because the people who model are.
 
+This is the reference. The [Handbuch](handbuch/README.md) (German) shows the way step by step, with an example.
+
 State: on one computer, from CSV, Excel and Parquet files and PostgreSQL databases to reports and planning forms. It can serve other computers, encrypted and with users and rights. Models are shipped to a server from Git.
 
 ## First steps

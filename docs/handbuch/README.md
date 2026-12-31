@@ -1,0 +1,37 @@
+# Handbuch
+
+JSSDB macht aus Dateien und Datenbanken Berichte, Dashboards und Planungen im Browser. Das Handbuch hat drei Teile. Lies den, der zu dir passt:
+
+| Du willst ... | Teil |
+|---|---|
+| Berichte ansehen, filtern und Werte planen | [Berichte und Planung](berichte-und-planung.md) |
+| Daten laden, Berichte und Dashboards bauen, mit AICA als Helfer | [Bauen mit AICA](bauen-mit-aica.md) |
+| JSSDB für andere bereitstellen und am Laufen halten | [Betreiben](betreiben.md) |
+
+Jede Einzelheit des Formats steht auf Englisch in der [Referenz](../platform.md).
+
+## Das Beispiel
+
+Alle drei Teile benutzen dasselbe Beispiel: eine erfundene Kaffeerösterei mit Aufträgen, Artikeln, Kunden und Kosten. Der Installer für Windows legt es als Ordner `JSSDB-Beispiel` in deinen Benutzerordner. Ohne Installer kopierst du [`packaging/windows/beispiel`](../../packaging/windows/beispiel) unter diesem Namen.
+
+Die Befehle gibst du in einem Terminal ein, und zwar in dem Ordner, in dem `JSSDB-Beispiel` liegt.
+
+## Installieren
+
+Einen öffentlichen Download gibt es noch nicht. Für Windows lässt sich ein [Installer](../windows-installer.md) bauen, der keine Administratorrechte braucht. Für Linux [baust du das Programm](../../README.md#build-and-run) selbst. Danach muss `jssdb version` in einem neuen Terminal die Version nennen.
+
+## Wörter
+
+| Wort | Bedeutung | Im Beispiel |
+|---|---|---|
+| Projekt | ein Ordner mit Modell, Daten und Datenbank | `JSSDB-Beispiel` |
+| Modell | Textdateien, die beschreiben, was geladen und gezeigt wird | `berichte/`, `tabellen/` |
+| Merkmal | wonach man Werte unterscheidet | Region, Monat, Kunde |
+| Kennzahl | was man summiert oder berechnet | Umsatz, Menge |
+| Stammdaten | was zu einem Merkmal bekannt ist | Name und Region eines Kunden |
+| Rohdaten | jede Lieferung, wie sie kam | `Auftraege_2026.csv` |
+| Lauf | lädt neue Lieferungen und berechnet die Tabellen | täglich um 6:30 Uhr |
+
+## Stand
+
+JSSDB ist ein Forschungsprototyp. Bewahre von Daten, die du brauchst, immer das Original auf. Alle Tabellen eines Projekts müssen in den Arbeitsspeicher passen.
