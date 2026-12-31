@@ -3431,6 +3431,7 @@ monat umsatz umsatz plan
 1 28,10 EUR
 2 8,00 EUR 50,00 EUR
 3 0,80 EUR 2,50 EUR
+Gesamt: umsatz 36,90 EUR, umsatz plan 52,50 EUR
 ");
     // A factor for each article. What is in kg already stays.
     assert_eq!(report("zeilen: [ware]\nkennzahlen: [menge]\nzwischensummen: ja\numrechnung: {kurse: gewicht, in: kg}"), "\
