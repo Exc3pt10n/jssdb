@@ -306,7 +306,7 @@ fn campaign(part: u64) {
         ("temporary files", base.with_threads(2).with_spill(0)),
         ("temporary files, some in memory", base.with_batch(64).with_threads(1).with_spill(3_000)),
     ];
-    let (mut ok, mut failed, mut non_empty) = (0u64, 0u64, 0u64);
+    let (mut ok, mut failed, mut non_empty, mut with_codes) = (0u64, 0u64, 0u64, 0u64);
     for case in 0..cases {
         let id = seed << 40 | part << 32 | case;
         let mut r = Rng(id);
@@ -340,10 +340,19 @@ fn campaign(part: u64) {
             let got = execute(&v, &db, Backend::Vectorized(o), limits);
             assert!(agree(&want, &got), "case {id} on {name}\n{}\nwant {want:?}\ngot {got:?}", print(&p));
         }
+        // From now on, text columns with few values have codes next to them.
+        for c in db.tables().flat_map(|(_, t)| t.columns()) {
+            c.code_text(2, &Cancel::new()).unwrap();
+        }
+        with_codes += u64::from(db.with_codes(v.root()).is_some());
+        for (name, o) in backends {
+            let got = execute(&v, &db, Backend::Vectorized(o), limits);
+            assert!(agree(&want, &got), "case {id} on {name}, with codes\n{}\nwant {want:?}\ngot {got:?}", print(&p));
+        }
     }
-    println!("part {part}: {cases} plans, {ok} succeeded ({non_empty} non-empty), {failed} raised errors");
+    println!("part {part}: {cases} plans, {ok} succeeded ({non_empty} non-empty), {failed} raised errors, {with_codes} read codes");
     // Guard against a generator that only produces trivial cases.
-    assert!(non_empty * 2 > cases && failed > 0);
+    assert!(non_empty * 2 > cases && failed > 0 && with_codes * 4 > cases);
 }
 
 // Independent parts, so the test runner executes them in parallel.
@@ -606,6 +615,48 @@ fn large_input_paths_match_reference() {
         let v = validate(p.into_plan(&db), &db).unwrap();
         let got = execute(&v, &db, Backend::Vectorized(VectorOptions::default()), Limits::default()).unwrap();
         assert_eq!(got.rows, vec![vec![Value::Int64(pairs)]]);
+    }
+}
+
+/// Text that queries group by for long gets codes, wherever in the plan the grouping is, and results stay the same.
+#[test]
+fn text_gets_codes_after_long_groupings() {
+    const ROWS: i64 = 120_000;
+    let fields = || vec![Field::new("s", DataType::Utf8, true), Field::new("t", DataType::Utf8, false), Field::new("n", DataType::Int64, false)];
+    let row = |i: i64| {
+        let s = if i % 11 == 0 { Value::Null } else { Value::Utf8(format!("text {}", i * 7919 % 50_000)) };
+        vec![s, Value::Utf8(format!("{}", i % 40_000)), Value::Int64(i)]
+    };
+    let rows: Vec<_> = (0..ROWS).map(row).collect();
+    let table = Table::from_rows(fields(), &rows).unwrap();
+    let all = || scan("t", &[2, 0, 1]);
+    let n = || vec![agg("n", AggFunc::Count, None), agg("hi", AggFunc::Max, Some(col(0)))];
+    let renamed = || all().project(vec![("x", col(2)), ("y", col(1))]).filter(cmp(CmpOp::Ne, col(1), text("text 7")));
+    let plans = [
+        (all().aggregate(vec![("s", col(1))], n()), [true, false]),
+        (renamed().aggregate(vec![("y", col(1))], vec![agg("n", AggFunc::Count, None)]).sort(vec![SortKey { column: 1, descending: true, nulls_first: false }]).limit(9), [true, false]),
+        (all().aggregate(vec![("s", col(1)), ("t", col(2))], vec![]).aggregate(vec![("t", col(1))], vec![agg("n", AggFunc::Count, None)]), [true, true]),
+        (Node::Union { inputs: vec![renamed(), renamed()] }.aggregate(vec![("x", col(0))], vec![agg("n", AggFunc::Count, None)]), [false, true]),
+        (all().aggregate(vec![], n()), [false, false]),
+        (all().sort(vec![SortKey { column: 1, descending: false, nulls_first: true }]).limit(20), [false, false]),
+    ];
+    for (p, want_codes) in plans {
+        let mut db = Database::default();
+        db.insert("t", Table::new(table.schema().clone(), table.columns().iter().map(|c| c.piece(0..c.len()).unwrap()).collect()).unwrap());
+        let v = validate(p.into_plan(&db), &db).unwrap();
+        let run = |db: &Database| execute(&v, db, Backend::Vectorized(VectorOptions::default().with_threads(3)), Limits::default()).unwrap();
+        let before = run(&db);
+        let codes = |db: &Database| [0, 1].map(|c| db.table("t").unwrap().columns()[c].coded().is_some());
+        assert_eq!(codes(&db), [false; 2]);
+        db.table("t").unwrap().columns()[..2].iter().for_each(|c| c.grouped_for(std::time::Duration::from_secs(60)));
+        // Not if there is too little room.
+        db.set_room(4 << 20);
+        assert!(before.same_as(&run(&db)));
+        assert_eq!(codes(&db), [false; 2]);
+        db.set_room(usize::MAX);
+        assert!(before.same_as(&run(&db)));
+        assert_eq!(codes(&db), want_codes, "{}", print(v.plan()));
+        assert!(before.same_as(&run(&db)));
     }
 }
 

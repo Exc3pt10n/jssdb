@@ -3,6 +3,7 @@
 
 mod append;
 mod chunks;
+mod coded;
 mod csv;
 mod dictionary;
 mod narrow;
@@ -272,7 +273,7 @@ impl Column {
         };
         let valid = live.map_or(len, |v| v.iter().map(|w| w.count_ones() as usize).sum());
         let stats = ColumnStats { null_count: len - valid, min, max };
-        Column::own(Values { data, validity, len, stats, zones })
+        Column::own(Values { data, validity, len, stats, zones, coded: Default::default() })
     }
 
     pub fn len(&self) -> usize {
@@ -320,7 +321,8 @@ impl Column {
             }
         }
     }
-    /// Bytes that the values take in memory. As long as they are not loaded, those that they take in the file.
+    /// Bytes that the values take in memory, without those of `coded`. As long as they are not loaded, those that they
+    /// take in the file.
     pub fn heap_bytes(&self) -> usize {
         self.stored_bytes().unwrap_or_else(|| self.values_bytes())
     }

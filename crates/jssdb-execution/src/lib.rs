@@ -2,6 +2,7 @@
 //! agree with the reference interpreter on results and on error class.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod coded;
 mod gate;
 mod kernels;
 mod memory;
@@ -20,6 +21,7 @@ pub use workers::spread;
 use jssdb_jqir::ValidatedPlan;
 use jssdb_storage::{Database, Room, Table};
 use jssdb_types::{Cancel, Error, Result, Schema, Value};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -136,7 +138,15 @@ pub fn execute_with(
         }
         Backend::Vectorized(o) => {
             let streamed = db.load_within(plan.root(), cancel)?;
-            vectorized::run(plan, db, &streamed, &memory, o, cancel)?
+            if streamed.is_empty() {
+                let plain = coded::prepare(plan.root(), db, o.threads(), &memory, cancel)?;
+                let (coded, start) = (db.with_codes(plan.root()), Instant::now());
+                let rows = vectorized::run(plan, coded.as_ref().unwrap_or(db), &streamed, &memory, o, cancel)?;
+                plain.iter().for_each(|c| c.grouped_for(start.elapsed()));
+                rows
+            } else {
+                vectorized::run(plan, db, &streamed, &memory, o, cancel)?
+            }
         }
     };
     use jssdb_jqir::Node;

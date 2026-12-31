@@ -243,6 +243,22 @@ A query on a column that stays in the file finds the zones there and reads only 
 
 [Measurements](performance-results.md#compressed-table-files).
 
+### Codes for text with many different values
+
+A dictionary in the file pays only for few different values, see above: more would have to be numbered again with every new one, and be read completely for
+every query. For a query that groups by such a column, codes are much faster nevertheless. So they are made in memory, next to the plain text (`Column::code_text`, `coded.rs`):
+
+- **Only after queries grouped by the column for as long as making the codes takes**, by an estimate from rows and bytes. So at worst, the time doubles once.
+  The query that finds this makes the codes, with all its threads, and stops doing so when it is cancelled. Columns below 100,000 rows never get any.
+- **Only if there are at least two rows for each different text.** If there are fewer, that is noted until the column changes.
+- **Only if there is room**: at most a quarter of what queries may load, and nothing else has to go for it. The codes count as memory of the column and are given
+  back with it.
+- **Every change of the column drops them.** The time starts at zero then, so a table that changes often does not get any, unless queries group by it for long between two changes.
+- **Files, log and checkpoints do not know them.** After a start they are made anew when they are needed.
+
+A query with codes at hand runs on a copy of the database in which the column is a dictionary column (`Database::with_codes`), so the backend needs nothing new for it.
+Queries that read columns in pieces, `CREATE TABLE ... AS` for large results, the JIT and the GPU do not use them.
+
 ### Loading on demand
 
 A column of a stored table is either in memory or only known by its place in the file. `Database::load_for` loads those that a plan
