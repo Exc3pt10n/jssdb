@@ -519,8 +519,24 @@ impl Checker<'_> {
                 }
             }
         }
+        // Whoever hides something should not be wrong about its name.
+        let computed = p.reports.values().flat_map(|r| r.computed.iter().map(|c| c.name.clone()));
+        let figures: Vec<String> = p.views.keys().flat_map(|v| p.view_columns(v).measures).chain(computed).collect();
+        r.hidden.iter().for_each(|m| self.known(&file, "die Kennzahl", m, &figures));
+        let hidden: Vec<&str> = r.hidden.iter().map(|h| h.0.as_str()).collect();
+        if let Selection::These(names) = &r.reports {
+            for (n, line) in names.iter().filter(|(n, _)| p.reports.get(n).is_some_and(|r| r.without(p, &hidden).is_none())) {
+                self.problem(&file, *line, format!("im Bericht '{n}' bleibt keine Kennzahl übrig, weil 'verborgen' alle verbirgt"));
+            }
+        }
+        for s in [&r.plannings, &r.views] {
+            let Selection::These(names) = s else { continue };
+            for (n, line) in names.iter().filter(|(n, _)| p.hides_plan(r, n)) {
+                self.problem(&file, *line, format!("die Planung '{n}' plant, was 'verborgen' verbirgt"));
+            }
+        }
         let (reports, plannings): (Vec<_>, Vec<_>) = (p.reports.keys().collect(), p.plannings.keys().collect());
-        for (what, selection, all) in [("den Bericht", &r.reports, reports), ("die Planung", &r.plannings, plannings)] {
+        for (what, selection, all) in [("den Bericht", &r.reports, reports), ("die Planung", &r.plannings, plannings.clone()), ("die Planung", &r.views, plannings)] {
             let names: Vec<(&String, usize)> = match selection {
                 Selection::All(line) => all.iter().map(|n| (*n, *line)).collect(),
                 Selection::These(names) => names.iter().map(|(n, l)| (n, *l)).collect(),

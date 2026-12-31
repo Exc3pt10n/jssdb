@@ -632,7 +632,7 @@ fn drafts_are_private_until_they_are_published() {
     // Somebody else changes a value below. Nobody publishes a sum that they have not seen.
     let seen = see(&anna, all, &store).state;
     set("plan", "A", "1", "10", "20", &mut store).unwrap();
-    assert!(matches!(publish(&p, "plan", &anna, &seen, all, "x", &mut store), Err(Refused::Changed(_))));
+    assert!(matches!(publish(&p, "plan", &anna, &seen, (all, all), "x", &mut store), Err(Refused::Changed(_))));
     assert_eq!((total(&anna, &store), total("plan", &store)), (125, 20));
 
     // What is locked meanwhile stays in the draft, and so does what is beyond the rights.
@@ -641,9 +641,9 @@ fn drafts_are_private_until_they_are_published() {
     assert!(set(&anna, "A", "1", "25", "5", &mut store).is_err());
     let few = Rights::of(&p, &["obst".into()]).planning(&p, "plan");
     let state = see(&anna, &few, &store).state;
-    assert!(matches!(publish(&p, "plan", &anna, &state, &few, "x", &mut store), Err(Refused::Wrong(_))));
+    assert!(matches!(publish(&p, "plan", &anna, &state, (&few, &few), "x", &mut store), Err(Refused::Wrong(_))));
     let state = see(&anna, all, &store).state;
-    let done = publish(&p, "plan", &anna, &state, all, "x", &mut store).unwrap();
+    let done = publish(&p, "plan", &anna, &state, (all, all), "x", &mut store).unwrap();
     assert!(done.message.ends_with("Rechte: 1."), "{done:?}");
     assert_eq!([&*anna, &ben, "plan"].map(|v| total(v, &store)), [125, 121, 120]);
     take_back(&p, "plan", "plan", &done, all, "x", &mut store).unwrap();
@@ -656,7 +656,7 @@ fn drafts_are_private_until_they_are_published() {
     discard(&p, "plan", &anna, "x", &mut store).unwrap();
     assert_eq!([&*anna, &ben, "plan"].map(|v| total(v, &store)), [20, 21, 20]);
     let state = see(&anna, all, &store).state;
-    assert!(matches!(publish(&p, "plan", &anna, &state, all, "x", &mut store), Err(Refused::Wrong(m)) if m.contains("ändert nichts")));
+    assert!(matches!(publish(&p, "plan", &anna, &state, (all, all), "x", &mut store), Err(Refused::Wrong(m)) if m.contains("ändert nichts")));
 }
 
 /// The tree `sortiment` over the products A and B; C is in no node.
@@ -993,7 +993,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let ours = format!("{host}Origin: http://{addr}\r\nX-JSSDB: 1\r\n");
     let mask = "/api/planung?name=absatz_planung&version=plan";
     assert!(ask("GET", "/", &host, "").contains("<html lang=\"de\">"));
-    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","titel":"absatz_planung","versionen":["plan"],"szenarien":{},"uebernehmen":true,"funktionen":[]}"#));
+    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","titel":"absatz_planung","versionen":["plan"],"szenarien":{},"aendern":true,"uebernehmen":true,"funktionen":[]}"#));
     let report = ask("GET", "/api/bericht?name=absatz_bericht", &host, "");
     assert!(report.contains(r#""110""#), "{report}");
     assert!(ask("POST", "/api/uebernehmen", &ours, "name=absatz_planung&version=plan").contains("200 OK"));
@@ -1661,6 +1661,186 @@ fn values_of_roles_are_only_values() {
 
 /// Users that came after the start count as much as those before it.
 #[test]
+fn changes_of_rights_and_models_are_written_down() {
+    let f = with_roles();
+    f.ok(&["ausfuehren", "@p"]);
+    let begun = f.ok(&["protokoll", "@p"]);
+    assert!(begun.contains("Das Protokoll beginnt mit diesem Modell") && begun.contains("daten") && begun.contains("Lauf (Befehl)"), "{begun}");
+    // A run without changes of the model is only a run.
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.ok(&["protokoll", "@p"]).matches("  modell  ").count(), 1);
+    f.change("p/rollen/nord.yaml", "[Nord]", "[Nord, West]");
+    f.change("p/berichte/summe.yaml", "zeilen: [monat]", "zeilen: [region]");
+    // What does not run is not in force.
+    f.write("p/berichte/x.yaml", "bericht: x\n");
+    f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert!(!f.ok(&["protokoll", "@p"]).contains("geändert"));
+    fs::remove_file(f.0.join("p/berichte/x.yaml")).unwrap();
+    f.ok(&["ausfuehren", "@p"]);
+    let text = f.ok(&["protokoll", "@p"]);
+    for part in ["Befehl: Rollen geändert\n    rollen/nord.yaml: geändert\n      - werte: {region: [Nord]}\n      + werte: {region: [Nord, West]}\n", "Befehl: Modell geändert\n    berichte/summe.yaml: geändert\n      - zeilen: [monat]\n      + zeilen: [region]\n"] {
+        assert!(text.contains(part), "{text}");
+    }
+    f.ok(&["nutzer", "@p", "eva", "--rollen", "nord"]);
+    f.ok(&["nutzer", "@p", "eva", "--rollen", "obst"]);
+    // A line that a crash cut off costs only itself.
+    let half = f.read("p/zugang/protokoll.jsonl") + "{\"zeit\":1";
+    f.write("p/zugang/protokoll.jsonl", half);
+    f.ok(&["nutzer", "@p", "eva", "--loeschen"]);
+    let text = f.ok(&["protokoll", "@p"]);
+    for part in ["Nutzer 'eva' angelegt, Rollen: nord", "Nutzer 'eva': Rollen jetzt obst, vorher nord", "Nutzer 'eva' gelöscht, Rollen waren: obst"] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert_eq!(f.ok(&["nutzer", "@p"]), "");
+    // Without its line no change happens.
+    fs::remove_file(f.0.join("p/zugang/protokoll.jsonl")).unwrap();
+    fs::create_dir(f.0.join("p/zugang/protokoll.jsonl")).unwrap();
+    f.app(&["nutzer", "@p", "max", "--rollen", "nord"]).unwrap_err();
+    assert_eq!(f.ok(&["nutzer", "@p"]).matches("max").count(), 0);
+}
+
+/// A running platform with a user for each of `users`, and their sessions.
+fn served(f: &Folder, users: &[(&str, &str)]) -> (std::net::SocketAddr, Vec<String>) {
+    let passwords: Vec<_> = users.iter().map(|(name, roles)| {
+        let out = f.ok(&["nutzer", "@p", name, "--rollen", roles]);
+        out.lines().find_map(|l| l.strip_prefix("Passwort: ")).unwrap().to_string()
+    }).collect();
+    let root = f.0.join("p");
+    let (store, project) = (Store::open(root.join("datenbank")).unwrap(), Project::read(&root).unwrap().0);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || jssdb_platform::serve(&listener, project, store, Options::default()));
+    let sessions = users.iter().zip(passwords).map(|((name, _), password)| {
+        let answer = request(addr, "POST", "/api/anmelden", "", &format!("name={name}&passwort={password}")).1;
+        answer.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap().to_string()
+    }).collect();
+    (addr, sessions)
+}
+
+fn request(addr: std::net::SocketAddr, method: &str, path: &str, cookie: &str, body: &str) -> (String, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-JSSDB: 1\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).unwrap();
+    (answer[9..12].to_string(), answer)
+}
+
+#[test]
+fn some_only_look_at_a_planning() {
+    let f = with_roles();
+    f.write("p/rollen/schau.yaml", "rolle: schau\nansehen: [plan]\nfreigeben: ja\n");
+    f.change("p/planungen/plan.yaml", "versionen", "freigabe: ja\nversionen");
+    f.write("p/funktionen/anheben.yaml", RAISE);
+    f.write("p/funktionen/anheben.sql", "SELECT produkt, monat, menge + :prozent AS menge FROM ist");
+    f.ok(&["ausfuehren", "@p"]);
+    let (addr, who) = served(&f, &[("max", "schau"), ("eva", "obst,schau"), ("ole", "obst"), ("chef", "alles")]);
+    let [max, eva, ole, chef] = &who[..] else { panic!() };
+    let mask = |cookie: &str| request(addr, "GET", "/api/planung?name=plan&version=plan", cookie, "").1;
+    let post = |cookie: &str, path: &str, more: &str| request(addr, "POST", path, cookie, &format!("name=plan&version=plan&{more}"));
+
+    // Looking shows everything, and nothing can be changed by any way.
+    for product in ["A", "B", "C"] {
+        assert!(mask(max).contains(&format!("\"{product}\"")), "{}", mask(max));
+    }
+    assert!(request(addr, "GET", "/api/app", max, "").1.contains("\"aendern\":false,\"uebernehmen\":false"));
+    let ways = [("/api/planung", "merkmal=A&merkmal=1&gesehen=&neu=3"), ("/api/planung", "alle=&alle=&gesehen=&neu=3"), ("/api/rueckgaengig", ""), ("/api/uebernehmen", ""),
+        ("/api/funktion", "funktion=anheben&eingabe=2"), ("/api/einlesen?name=plan&version=plan", ""), ("/api/veroeffentlichen", "stand=0&entwurf=ja"), ("/api/verwerfen", "entwurf=ja")];
+    for (path, more) in ways {
+        assert_eq!(post(max, path, more).0, "403", "{path}");
+    }
+    assert!(post(max, "/api/freigabe", "schritt=eingereicht&bemerkung=").1.contains("ändern darf"));
+    assert_eq!(post(max, "/api/kommentar", "merkmal=A&merkmal=1&text=Warum").0, "200");
+    let before = mask(chef);
+
+    // With both roles: all is there, but only fruit can be changed, and no sum with more in it.
+    let mine = mask(eva);
+    assert!(mine.contains(r#"["11",""]"#), "{mine}");
+    assert!(mine.contains(r#"["100","",false,true]"#) && mine.contains(r#""gesamt":["11.111","",false,true]"#), "{mine}");
+    assert_eq!(post(eva, "/api/planung", "merkmal=B&merkmal=1&gesehen=&neu=3").0, "400");
+    assert_eq!(before, mask(chef));
+    assert_eq!(post(eva, "/api/planung", "merkmal=A&merkmal=1&gesehen=&neu=3").0, "200");
+    assert_eq!(post(chef, "/api/planung", "merkmal=B&merkmal=1&gesehen=&neu=50").0, "200");
+    // The sum of the month is 53, of which only 3 are hers.
+    assert_eq!(post(eva, "/api/planung", "alle=&merkmal=1&gesehen=53&neu=60").0, "409");
+    assert_eq!(post(eva, "/api/planung", "merkmal=A&alle=&gesehen=3&neu=8").0, "200");
+    // A function works on what she may change.
+    let done = post(eva, "/api/funktion", "funktion=anheben&eingabe=2").1;
+    assert!(done.contains("geänderte Werte: 1.") && done.contains(r#"["100","50",false,true]"#), "{done}");
+    // Others with a part still see only that.
+    assert!(!mask(ole).contains("\"B\"") && !mask(ole).contains("false,true"), "{}", mask(ole));
+    // Her draft shows the values of others, and is published although they are not hers.
+    let draft = post(eva, "/api/planung", "entwurf=ja&merkmal=A&merkmal=1&gesehen=13&neu=20").1;
+    let state = draft.split("\"stand\":\"").nth(1).unwrap().split('"').next().unwrap();
+    assert!(post(eva, "/api/veroeffentlichen", &format!("entwurf=ja&stand={state}")).1.contains("Veröffentlicht. Geänderte Werte: 1."), "{draft}");
+    // Submitting needs all of it, approving only a look.
+    assert!(post(eva, "/api/freigabe", "schritt=eingereicht&bemerkung=").1.contains("ändern darf"));
+    assert_eq!((post(chef, "/api/freigabe", "schritt=eingereicht&bemerkung=").0, post(max, "/api/freigabe", "schritt=freigegeben&bemerkung=").0), ("200".into(), "200".into()));
+
+    f.write("p/rollen/schau.yaml", "rolle: schau\nansehen: [plam]\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("rollen/schau.yaml:2: die Planung 'plam' gibt es nicht"));
+}
+
+#[test]
+fn figures_are_hidden_everywhere() {
+    let f = with_roles();
+    f.write("p/daten/a.csv", "produkt,region,monat,menge,marge\nA,Nord,1,1,777\nA,West,1,10,\nB,Nord,1,100,888\nB,West,2,1000,999\nC,Nord,1,,543\n");
+    f.change("p/tabellen/a_roh.yaml", "menge: ganzzahl", "menge: ganzzahl, marge: ganzzahl");
+    f.change("p/tabellen/a.yaml", "menge: ganzzahl", "menge: ganzzahl, marge: ganzzahl");
+    f.write("p/umrechnungen/a.sql", "SELECT produkt, region, monat, menge, marge FROM a_roh");
+    f.write("p/planungen/margenplan.yaml", "planung: margenplan\nbasis: s\nmerkmale: [produkt, monat]\nkennzahl: marge\nversionen: [plan]\n");
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [produkt]\naufriss: [monat]\nkennzahlen: [menge, marge]\nplan: {plan: [plan], margenplan: [plan]}\nabweichung: ja\n\
+        berechnet:\n  quote: {formel: marge / menge, bezeichnung: Quote}\n  doppelt: {formel: quote * 2}\n  halb: {formel: menge / 2}\n  rest: {formel: marge.plan - 1}\n\
+        diagramm: {art: linien, kennzahlen: [marge]}\nsortierung: {nach: quote, richtung: absteigend, hoechstens: 1}\n");
+    f.write("p/berichte/geheim.yaml", "bericht: geheim\nsicht: s\nzeilen: [region]\nkennzahlen: [marge]\n");
+    f.write("p/uebersichten/alle.yaml", "uebersicht: alle\nkacheln: [{bericht: summe, als: zahl}, geheim]\n");
+    f.write("p/rollen/ohne.yaml", "rolle: ohne\nberichte: alle\nplanungen: alle\nverborgen: [marge]\n");
+    f.write("p/rollen/nord.yaml", "rolle: nord\nberichte: [summe]\nverborgen: [marge]\nwerte: {gruppe: [Obst]}\n");
+    f.write("p/rollen/obst.yaml", "rolle: obst\nberichte: [summe]\nwerte: {gruppe: [Obst]}\n");
+    f.write("p/rollen/voll.yaml", "rolle: voll\nberichte: [summe]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let told = ask_tools(&f, &["ohne"], &[("bericht", "name", "summe"), ("bericht", "name", "geheim")]);
+    let users = [("max", "ohne"), ("eva", "ohne,obst"), ("ole", "ohne,voll"), ("ida", "nord,obst"), ("chef", "alles")];
+    let (addr, who) = served(&f, &users);
+    let get = |cookie: &str, path: &str| request(addr, "GET", path, cookie, "");
+    let secret = |text: &str| ["777", "888", "999", "543", "arge", "uote", "doppelt", "rest"].iter().any(|s| text.contains(s));
+    assert!(told[0].0.contains("menge") && !secret(&told[0].0), "{told:?}");
+    assert!(told[1].0.contains("nicht freigegeben. Freigegeben sind: summe"), "{told:?}");
+    // Obst shows the figure, but not for all rows, so the sum of both must not have it.
+    for person in [&who[0], &who[1]] {
+        for path in ["/api/app", "/api/bericht?name=summe", "/api/gesamt?name=summe", "/api/bericht?name=summe&zeile=monat", "/api/werte?name=summe&merkmal=produkt", "/api/export?name=summe&format=csv"] {
+            let (status, text) = get(person, path);
+            assert!(status == "200" && !secret(&text), "{path}: {text}");
+        }
+        let shown = get(person, "/api/bericht?name=summe").1;
+        assert!(shown.contains("halb") && shown.contains("1.100") && shown.contains("Abweichung"), "{shown}");
+        // C has nothing but the hidden figure.
+        assert!(!get(person, "/api/werte?name=summe&merkmal=produkt").1.contains("\"C\""));
+        for path in ["/api/bericht?name=summe&sortiert=marge", "/api/bericht?name=summe&sortiert=quote", "/api/bericht?name=summe&sortiert=marge+plan"] {
+            let (status, text) = get(person, path);
+            assert!(status == "400" && !text.contains("777"), "{text}");
+        }
+        for path in ["/api/bericht?name=geheim", "/api/gesamt?name=geheim", "/api/werte?name=geheim&merkmal=region", "/api/planung?name=margenplan&version=plan", "/api/vorlage?name=margenplan&version=plan"] {
+            assert_eq!(get(person, path).0, "403", "{path}");
+        }
+        assert_eq!(request(addr, "POST", "/api/planung", person, "name=margenplan&version=plan&merkmal=A&merkmal=1&gesehen=&neu=3").0, "403");
+        assert_eq!(get(person, "/api/planung?name=plan&version=plan").0, "200");
+    }
+    // Another role shows it for the same rows or for all.
+    for person in &who[2..] {
+        assert!(get(person, "/api/bericht?name=summe&sortiert=").1.contains("777"));
+    }
+    assert!(!get(&who[3], "/api/bericht?name=summe&sortiert=").1.contains("888"));
+
+    f.write("p/rollen/ohne.yaml", "rolle: ohne\nberichte: [geheim]\nplanungen: [margenplan]\nverborgen: [marge]\n");
+    f.write("p/rollen/voll.yaml", "rolle: voll\nberichte: [summe]\nverborgen: [marje, quote]\n");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    for part in ["ohne.yaml:2: im Bericht 'geheim' bleibt keine Kennzahl", "ohne.yaml:3: die Planung 'margenplan' plant, was", "voll.yaml:3: die Kennzahl 'marje' gibt es dort nicht, meinst du 'marge'"] {
+        assert!(e.contains(part), "{e}");
+    }
+    assert!(!e.contains("'quote'"), "{e}");
+}
+
+#[test]
 fn a_door_once_closed_stays_closed() {
     let f = with_roles();
     f.ok(&["ausfuehren", "@p"]);
@@ -1728,7 +1908,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     // Without a session there is nothing but the page itself.
     assert_eq!(ask("GET", "/", "", "").0, "200");
     let all = [("GET", "/api/app"), ("GET", "/api/bericht?name=summe"), ("GET", "/api/gesamt?name=summe"), ("GET", "/api/planung?name=plan&version=plan"), ("POST", "/api/planung"),
-        ("GET", "/api/vorlage?name=plan&version=plan"), ("POST", "/api/einlesen?name=plan&version=plan"), ("POST", "/api/kommentar"), ("POST", "/api/freigabe"), ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/anderes")];
+        ("GET", "/api/vorlage?name=plan&version=plan"), ("POST", "/api/einlesen?name=plan&version=plan"), ("POST", "/api/kommentar"), ("POST", "/api/freigabe"), ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/protokoll"), ("GET", "/api/anderes")];
     let nobody = format!("jssdb_{}=", addr.port());
     for (method, path) in all {
         for cookie in ["", &nobody, &format!("{nobody}{}", "0".repeat(64))] {
@@ -1740,7 +1920,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
 
     let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
     let app = ask("GET", "/api/app", &a, "").1;
-    assert!(app.contains("\"nutzer\":\"anna\",\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
+    assert!(app.contains("\"nutzer\":\"anna\",\"protokoll\":false,\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
     assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true],["summe","linien",false]],[["monat","monat","bereich"]]]]"#), "{app}");
     assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false],["summe","linien",false]],[["monat","monat","bereich"]]],["chef","chef",[["geheim","tabelle",false]],[]]]"#));
     // The sum of everything has only the rows that somebody may see.
@@ -1780,6 +1960,18 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     assert_eq!((ask("GET", "/api/app", &a, "").0, ask("GET", "/api/app", &other, "").0), ("200".into(), "401".into()));
     assert_eq!(enter("anna", &anna), "");
     assert_ne!(enter("anna", "ein+neues+Passwort"), "");
+
+    // Who did all this is written down, for those who may see everything.
+    assert_eq!(ask("GET", "/api/protokoll", &a, "").0, "403");
+    let all = ask("GET", "/api/protokoll", &c, "").1;
+    for part in ["\"anna\",\"rechte\",\"Nutzer 'anna': neues Passwort\"", "Nutzer 'anna' angelegt, Rollen: nord, obst", "\"daten\",\"Lauf (", "\"anna\",\"planung\",\"plan, Version plan: geänderte Werte: 1\""] {
+        assert!(all.contains(part), "{part}: {all}");
+    }
+    assert!(!all.contains("argon2") && !all.contains(&anna) && !all.contains("ein neues Passwort"), "{all}");
+    let planned = ask("GET", "/api/protokoll?art=planung", &c, "").1;
+    assert!(planned.contains("geänderte Werte") && !planned.contains("\"rechte\"") && planned.contains("\"mehr\":false"), "{planned}");
+    assert!(ask("GET", "/api/protokoll?vor=0", &c, "").1.contains("\"zeilen\":[]"));
+    assert_eq!((ask("GET", "/api/protokoll?vor=x", &c, "").0, ask("POST", "/api/protokoll", &c, "").0), ("400".into(), "404".into()));
 
     // Changes from the command line hold at once.
     f.ok(&["nutzer", "@p", "anna", "--rollen", "lader"]);

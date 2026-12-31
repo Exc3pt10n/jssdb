@@ -370,12 +370,16 @@ fn load_from_database(
     if let Some((_, at)) = since {
         link.ordered(&o.sql.1, &t.fields[at].heading).map_err(|e| wrong(format!("{}: {e}", o.sql.0)))?;
     }
-    let old_bounds = |old: &Stored, at: usize| match (&old.columns()[at].stats().min, &old.columns()[at].stats().max) {
-        (Some(Value::Int64(a)), Some(Value::Int64(b))) => Some((*a, *b)),
-        _ => None,
+    let old_bounds = |old: &Stored, at: usize| {
+        old.load_columns(&[at]).map_err(storage)?;
+        let stats = old.columns()[at].stats();
+        Ok::<_, String>(match (&stats.min, &stats.max) {
+            (Some(Value::Int64(a)), Some(Value::Int64(b))) => Some((*a, *b)),
+            _ => None,
+        })
     };
 
-    if let (Some(old), Some((s, at))) = (same, since) && let Some((_, last_value)) = old_bounds(old, own + at) {
+    if let (Some(old), Some((s, at))) = (same, since) && let Some((_, last_value)) = old_bounds(old, own + at)? {
         let field = &t.fields[at];
         let (unit, whole) = match field.ty.meaning {
             Meaning::Timestamp => (60_000_000, "Minuten"),
@@ -428,7 +432,7 @@ fn load_from_database(
         let now = bounds(new.rows.iter(), at, s).map_err(wrong)?;
         // Rows may exist only here by now, if the source deletes old ones.
         let place = old.and_then(|o| o.schema().index_of(&s.field).map(|i| (o, i)));
-        if let Some((oldest, _)) = place.and_then(|(o, i)| old_bounds(o, i)) && now.is_none_or(|(first, _)| first > oldest) {
+        if let Some((oldest, _)) = place.map(|(o, i)| old_bounds(o, i)).transpose()?.flatten() && now.is_none_or(|(first, _)| first > oldest) {
             let show = |v: i64| fields[own + at].show(&Value::Int64(v));
             let reach = now.map_or("liefert keine Zeilen mehr".into(), |n| format!("reicht nur noch bis {} zurück", show(n.0)));
             return Err(wrong(format!(

@@ -123,6 +123,7 @@ function showApp() {
   $("konto").hidden = !app.nutzer;
   $("nutzer").textContent = app.nutzer ?? "";
   $("laden").hidden = !app.laden;
+  $("zum_protokoll").hidden = !app.protokoll;
   document.title = app.name;
   $("projekt").textContent = app.name;
   const lines = [];
@@ -167,14 +168,16 @@ async function open() {
   parts = [];
   mark();
   say("");
-  const title = kind === "planung" ? entry?.titel : entry?.[1];
+  const title = kind === "protokoll" ? "Protokoll" : kind === "planung" ? entry?.titel : entry?.[1];
   $("titel").textContent = title ?? name ?? "Noch nichts da";
   $("hinweis").textContent = name ? "" : "Es gibt keine Berichte oder Planungen, die du sehen darfst.";
   $("aktionen").replaceChildren();
   $("inhalt").replaceChildren();
   $("kommentare").replaceChildren();
   if (!name) return;
-  if (kind === "uebersicht") {
+  if (kind === "protokoll") {
+    await showProtocol(name, mine);
+  } else if (kind === "uebersicht") {
     if (!entry) throw new Error(`Die Übersicht '${name}' gibt es nicht.`);
     showOverview(entry, new URLSearchParams(version ?? ""));
   } else if (kind === "bericht") {
@@ -188,7 +191,7 @@ async function open() {
     at.part = {
       kind, name, box: $("inhalt"),
       // The page stays, so what the model says about the planning is taken over here.
-      take: (p) => Object.assign(at, { versions: p.versionen, scenarios: p.szenarien, copy: p.uebernehmen, functions: p.funktionen }),
+      take: (p) => Object.assign(at, { versions: p.versionen, scenarios: p.szenarien, change: p.aendern, copy: p.uebernehmen, functions: p.funktionen }),
       refresh: () => refreshMask(at, mine),
     };
     at.part.take(entry);
@@ -505,6 +508,35 @@ function showOverview([page, , tiles, limits], chosen) {
   })));
 }
 
+const ABOUT = [["alle", "Alles"], ["rechte", "Rechte"], ["modell", "Modell"], ["daten", "Daten"], ["planung", "Planung"]];
+
+/** Who changed what and when, the newest first. */
+async function showProtocol(kind, mine) {
+  const more = el("button", { type: "button", textContent: "Ältere zeigen" });
+  const body = el("tbody", {});
+  let last = null;
+  const load = async () => {
+    const r = await ask("/api/protokoll", [["art", kind], ...(last ? [["vor", last]] : [])]);
+    if (mine !== turn) return;
+    for (const [time, shown, user, about, text] of r.zeilen) {
+      last = time;
+      const [first, ...details] = text.trimEnd().split("\n");
+      const what = el("td", { className: "links" }, details.length ? el("details", {}, el("summary", { textContent: first }), el("pre", { textContent: details.join("\n") })) : first);
+      body.append(el("tr", {}, el("td", { className: "links", textContent: shown }), el("td", { className: "links", textContent: user }), el("td", { className: "links", textContent: ABOUT.find(([n]) => n === about)?.[1] ?? about }), what));
+    }
+    more.hidden = !r.mehr;
+  };
+  more.addEventListener("click", () => attempt(load));
+  const select = el("select", {}, ...ABOUT.map(([n, label]) => el("option", { value: n, textContent: label, selected: n === kind })));
+  select.addEventListener("change", () => { location.hash = address("protokoll", select.value); });
+  $("hinweis").textContent = "Wer wann Rechte, Modell und Daten geändert hat. Hier lässt es sich nicht ändern.";
+  $("aktionen").replaceChildren(el("label", {}, "Zeigen ", select));
+  await load();
+  if (mine !== turn) return;
+  const top = el("tr", {}, ...["Zeit", "Wer", "Bereich", "Was"].map((h) => head(h, { className: "links" })));
+  $("inhalt").replaceChildren(body.children.length ? el("table", { className: "protokoll" }, el("thead", {}, top), body) : el("p", { textContent: "Noch keine Einträge." }), more);
+}
+
 function showReport(name, chosen, first) {
   const mine = turn;
   const part = { kind: "bericht", name, box: $("inhalt") };
@@ -643,7 +675,7 @@ function showMask(at, m, unasked = false) {
   const mine = withAdded(at, m);
   at.stand = m.stand;
   const again = () => attempt(async () => showMask(at, await ask("/api/planung", asked(at))));
-  $("hinweis").textContent = `${m.kennzahl}. Im Feld steht der Plan, darunter das Ist. Eine neue Summe wird auf die Werte verteilt.${at.draft ? " Das ist dein Entwurf. Andere sehen ihn erst, wenn du ihn veröffentlichst." : ""}`;
+  $("hinweis").textContent = `${m.kennzahl}. Im Feld steht der Plan, darunter das Ist. ${at.change ? "Eine neue Summe wird auf die Werte verteilt." : "Du kannst diese Planung ansehen, aber nicht ändern."}${at.draft ? " Das ist dein Entwurf. Andere sehen ihn erst, wenn du ihn veröffentlichst." : ""}`;
 
   const go = (version, draft) => { location.hash = address("planung", at.name, version, ...(draft ? ["entwurf"] : [])); };
   const version = el("select", {}, ...at.versions.map((v) => el("option", { value: v, textContent: at.scenarios[v] ? `${v} (baut auf ${at.scenarios[v]} auf)` : v, selected: v === at.version })));
@@ -660,7 +692,8 @@ function showMask(at, m, unasked = false) {
     });
     return form;
   };
-  const actions = [el("label", {}, "Version ", version), el("label", { title: "Deine Änderungen siehst nur du, bis du sie veröffentlichst" }, draft, " Entwurf")];
+  const actions = [el("label", {}, "Version ", version)];
+  if (at.change) actions.push(el("label", { title: "Deine Änderungen siehst nur du, bis du sie veröffentlichst" }, draft, " Entwurf"));
   if (at.draft && m.daten.some(([, cells]) => cells.some((c) => c[2]))) {
     const publish = el("button", { type: "button", textContent: "Veröffentlichen", title: "Alle sehen dann deine Änderungen" });
     publish.addEventListener("click", () => change(at, "/api/veroeffentlichen", {}));
@@ -668,8 +701,8 @@ function showMask(at, m, unasked = false) {
     discard.addEventListener("click", () => change(at, "/api/verwerfen", {}));
     actions.push(publish, discard);
   }
-  actions.push(adder("Zeile hinzufügen", m.zeilen, (key) => mine.rows.push(key)));
-  if (m.spalte && !m.vollstaendig) actions.push(adder("Spalte hinzufügen", [m.spalte], (key) => mine.columns.push(key[0])));
+  if (at.change) actions.push(adder("Zeile hinzufügen", m.zeilen, (key) => mine.rows.push(key)));
+  if (at.change && m.spalte && !m.vollstaendig) actions.push(adder("Spalte hinzufügen", [m.spalte], (key) => mine.columns.push(key[0])));
   if (m.rueckgaengig) {
     const undo = el("button", { type: "button", textContent: "Rückgängig", title: "Nimmt deine letzte Eingabe zurück" });
     undo.addEventListener("click", () => change(at, "/api/rueckgaengig", {}));
@@ -693,27 +726,27 @@ function showMask(at, m, unasked = false) {
     actions.push(copy);
   }
   actions.push(saver("Als Excel-Datei", "/api/vorlage", asked(at), `${at.name}_${at.version}.xlsx`));
-  if (!m.gesperrt) {
+  if (at.change && !m.gesperrt) {
     const pick = el("input", { type: "file", accept: ".xlsx", hidden: true });
     pick.addEventListener("change", () => { if (pick.files.length) change(at, "/api/einlesen", {}, pick.files[0]); });
     const load = el("button", { type: "button", textContent: "Excel-Datei einlesen", title: "Übernimmt, was du in der gespeicherten Datei geändert hast" });
     load.addEventListener("click", () => { pick.value = ""; pick.click(); });
     actions.push(load, pick);
   }
-  if (at.functions.length && !m.gesperrt) actions.push(functionList(at));
+  if (at.change && at.functions.length && !m.gesperrt) actions.push(functionList(at));
   const drafts = m.daten.some(([, cells]) => cells.some((c) => c[2]));
-  const possible = JSON.stringify([m.zeilen, m.spalte, m.vollstaendig, m.rueckgaengig, m.freigabe, m.sperren, m.gesperrt, m.spalten_gesperrt, m.spalten_fest, drafts, empty, at.versions, at.scenarios, at.copy, at.functions]);
+  const possible = JSON.stringify([m.zeilen, m.spalte, m.vollstaendig, m.rueckgaengig, m.freigabe, m.sperren, m.gesperrt, m.spalten_gesperrt, m.spalten_fest, drafts, empty, at.versions, at.scenarios, at.change, at.copy, at.functions]);
   if (!unasked) $("aktionen").replaceChildren(...actions);
   else if (possible !== at.possible) keepFields($("aktionen"), () => $("aktionen").replaceChildren(...actions));
   at.possible = possible;
 
-  const field = ([actual, plan, drafted], key, row, column) => {
+  const field = ([actual, plan, drafted, fixed], key, row, column) => {
     const input = el("input", { value: plan, inputMode: "decimal", autocomplete: "off" });
     input.ariaLabel = `Plan ${key.map((k) => k[0]).join(", ")}`;
     input.dataset.at = `${row}/${column}`;
     input.dataset.key = JSON.stringify(key.map((k) => k[1]));
     // Not disabled, because comments belong to locked values too.
-    input.readOnly = m.gesperrt || m.spalten_gesperrt[column] === true || m.spalten_fest[column] === true;
+    input.readOnly = !at.change || fixed === true || m.gesperrt || m.spalten_gesperrt[column] === true || m.spalten_fest[column] === true;
     const id = input.dataset.key;
     const about = m.kommentare.filter(([of]) => JSON.stringify(of) === id);
     if (!isSum(key)) input.addEventListener("focus", () => showComments(at, key, about));

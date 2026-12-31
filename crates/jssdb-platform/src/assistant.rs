@@ -9,7 +9,7 @@ use crate::check::check;
 use crate::command::read;
 use crate::database::query_within;
 use crate::model::{HIERARCHIES, Journal, Kind, PLANNINGS, Project, REPORTS, ROLES, Source, TABLES, TRAITS, VIEWS};
-use crate::report::report;
+use crate::report::run;
 use crate::ship::{self, Files};
 use jssdb_persist::{Error, Store};
 use jssdb_storage::{Database, Table};
@@ -166,12 +166,11 @@ impl Assistant {
             "bericht" => {
                 let (p, name) = (read(&self.root)?, argument("name")?);
                 let rights = Rights::of(&p, &self.roles);
-                let reach = rights.report(&p, name);
-                if reach == Reach::Nothing || !p.reports.contains_key(name) {
+                let Some((shown, reach)) = rights.open(&p, name) else {
                     let open: Vec<_> = p.reports.keys().filter(|r| rights.report(&p, r) != Reach::Nothing).map(String::as_str).collect();
                     return Err(format!("den Bericht '{name}' gibt es nicht, oder er ist nicht freigegeben. Freigegeben sind: {}", open.join(", ")));
-                }
-                Ok(report(&p, name, &reach, &self.data()?)?.to_text())
+                };
+                Ok(run(&p, &shown, &reach, &self.data()?)?.to_text())
             }
             "tabellen" => {
                 let db = self.public_data()?;

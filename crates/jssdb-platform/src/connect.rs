@@ -6,6 +6,7 @@ use crate::csv::{Bad, Format, value};
 use crate::model::{Field, hint};
 use crate::odbc::{self, Odbc};
 use crate::postgres::Postgres;
+use crate::protocol::note;
 use crate::users::{guarded, write_private};
 use crate::yaml::{self, quote};
 use jssdb_types::Value;
@@ -62,10 +63,23 @@ impl Sources {
         Ok(out)
     }
 
-    pub fn change<T>(&self, f: impl FnOnce(&mut BTreeMap<String, Access>) -> Result<T, String>) -> Result<T, String> {
+    /// `who` changes them, which goes into the protocol first.
+    pub fn change<T>(&self, who: &str, f: impl FnOnce(&mut BTreeMap<String, Access>) -> Result<T, String>) -> Result<T, String> {
         guarded(&self.dir, || {
             let mut all = self.read()?;
+            let before = all.clone();
             let done = f(&mut all)?;
+            for (name, a) in &all {
+                let what = match before.get(name) {
+                    None => "eingerichtet",
+                    Some(b) if b.address == a.address && b.password == a.password && b.trust == a.trust => continue,
+                    Some(_) => "geändert",
+                };
+                note(&self.dir, who, "daten", &format!("Quelle '{name}' {what}: {}", a.address))?;
+            }
+            for name in before.keys().filter(|n| !all.contains_key(*n)) {
+                note(&self.dir, who, "daten", &format!("Quelle '{name}' gelöscht"))?;
+            }
             let mut text = String::from("# Geschrieben von 'jssdb app quelle'. Enthält Passwörter und gehört nicht in Git.\n{\n");
             for (name, a) in &all {
                 text.push_str(&format!("  \"{name}\": {{adresse: {}", quote(&a.address)));

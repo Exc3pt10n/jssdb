@@ -2,6 +2,7 @@
 //! and the sessions of those who did.
 
 use crate::model::is_name;
+use crate::protocol::note;
 use crate::yaml::{self, Value};
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
@@ -78,20 +79,47 @@ impl Users {
         Ok(Some(users))
     }
 
-    /// Change the users, one change after the other also between programs.
-    pub fn change<T>(&self, f: impl FnOnce(&mut BTreeMap<String, User>) -> Result<T, String>) -> Result<T, String> {
+    /// Change the users, one change after the other also between programs. `who` does it, which the
+    /// protocol says first, so that no change can be without its line.
+    pub fn change<T>(&self, who: &str, f: impl FnOnce(&mut BTreeMap<String, User>) -> Result<T, String>) -> Result<T, String> {
         guarded(&self.dir, || {
             let mut users = self.read()?.unwrap_or_default();
+            let before = users.clone();
             let done = f(&mut users)?;
+            for line in changes(&before, &users) {
+                note(&self.dir, who, "rechte", &line)?;
+            }
             let mut text = String::from("# Geschrieben von 'jssdb app nutzer'. Gehört nicht in Git.\nnutzer: {\n");
             for (name, u) in &users {
                 text.push_str(&format!("  \"{name}\": {{passwort: \"{}\", rollen: [{}]}},\n", u.hash, u.roles.join(", ")));
             }
-            text.push_str("}\n");
+            // Alone at the start of a line, the bracket is no valid YAML.
+            text.push_str(" }\n");
             write_private(&self.dir, FILE, &text)?;
             Ok(done)
         })
     }
+}
+
+/// What is different about the users, in words.
+fn changes(old: &BTreeMap<String, User>, new: &BTreeMap<String, User>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, u) in new {
+        let roles = u.roles.join(", ");
+        match old.get(name) {
+            None => out.push(format!("Nutzer '{name}' angelegt, Rollen: {roles}")),
+            Some(o) => {
+                if o.roles != u.roles {
+                    out.push(format!("Nutzer '{name}': Rollen jetzt {roles}, vorher {}", o.roles.join(", ")));
+                }
+                if o.hash != u.hash {
+                    out.push(format!("Nutzer '{name}': neues Passwort"));
+                }
+            }
+        }
+    }
+    out.extend(old.iter().filter(|(n, _)| !new.contains_key(*n)).map(|(n, u)| format!("Nutzer '{n}' gelöscht, Rollen waren: {}", u.roles.join(", "))));
+    out
 }
 
 /// Do something in the folder with the secrets while no other program does. Makes the folder if
@@ -119,6 +147,17 @@ pub fn write_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)?;
     drop(file);
     fs::rename(&new, dir.join(name)).map_err(failed)
+}
+
+/// Add to the end of a file that only its owner can read. Lines of before never change.
+pub fn append_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
+    let path = dir.join(name);
+    let failed = |e: io::Error| format!("{}: {e}", path.display());
+    let mut file = if path.exists() { fs::OpenOptions::new().append(true).open(&path) } else { create_private(&path) }.map_err(failed)?;
+    // A crash can leave half a line, which must not spoil the next one.
+    let whole = fs::read(&path).map_err(failed)?.last().is_none_or(|b| *b == b'\n');
+    let text = if whole { text.to_string() } else { format!("\n{text}") };
+    file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)
 }
 
 fn user(v: Value) -> Option<User> {
@@ -280,7 +319,7 @@ impl Sessions {
         let users = all.read()?.unwrap_or_default();
         self.verify(&users, name, old).map_err(|e| if e == WRONG { "das alte Passwort stimmt nicht".into() } else { e })?;
         let (before, new) = (users.get(name).map(|u| u.hash.clone()), hash(new)?);
-        all.change(|users| {
+        all.change(name, |users| {
             let user = users.get_mut(name).filter(|u| Some(&u.hash) == before.as_ref()).ok_or("das Passwort wurde inzwischen geändert")?;
             user.hash.clone_from(&new);
             Ok(())
