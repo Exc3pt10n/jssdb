@@ -1403,11 +1403,13 @@ pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
         };
         store.commit(&changes.into_iter().filter_map(part).collect::<Vec<_>>()).map_err(failed)?;
     }
-    if store.log_bytes() > MAX_LOG || store.is_log_too_large() {
-        // Everything is stored already.
-        let _ = store.checkpoint();
-    }
     Ok(())
+}
+
+/// Whether the log should be folded into the table files, so that it does not grow without end. `store` leaves that to its
+/// callers, because it takes long.
+pub fn is_log_long(store: &Store) -> bool {
+    store.log_bytes() > MAX_LOG || store.is_log_too_large()
 }
 
 #[cfg(test)]
