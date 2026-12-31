@@ -1129,7 +1129,7 @@ The first command sends the model to the server, which checks it, computes it wi
 
 ## Testing the pages
 
-The tests in `crates/jssdb-platform/browser` use the pages in Chromium as people do: they filter reports, click charts, plan (also two people at once), approve, load data and sign in. They need Node.js 22.
+The tests in `crates/jssdb-platform/browser` use the pages in Chromium as people do: they filter reports, fold hierarchies and structures, click charts, plan (also two people at once), run functions, approve, load data and sign in. They need Node.js 22.
 
 ```
 cargo build --bin jssdb
