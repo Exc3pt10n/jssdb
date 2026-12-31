@@ -655,13 +655,14 @@ impl Web {
             }
             return Ok(to(&address, None, keep(&browser, 600)));
         }
+        let value = |n: &str| r.value(n).unwrap_or("");
+        let begun = self.sessions.begun(value("state"), r.cookie(&name).unwrap_or(""))?;
         if let Some(e) = r.value("error") {
             let part = |t: &str| t.chars().filter(|c| !c.is_control()).take(300).collect::<String>();
             eprintln!("Firmenanmeldung: der Anbieter hat abgelehnt: {} {}", part(e), part(r.value("error_description").unwrap_or("")));
             return Err(Failed::Refused("der Anbieter hat die Anmeldung abgelehnt oder abgebrochen".into()));
         }
-        let value = |n: &str| r.value(n).unwrap_or("");
-        let token = self.sessions.come_back(&c, value("state"), r.cookie(&name).unwrap_or(""), value("code"))?;
+        let token = self.sessions.come_back(&c, begun, value("code"))?;
         Ok(to("/", Some((self.cookie(), token)), keep("", 0)))
     }
 

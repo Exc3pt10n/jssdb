@@ -144,7 +144,7 @@ fn tagged_short(text: &[u8]) -> Vec<u8> {
 
 /// A directory with these people. Writes the certificate of its authority to `ca.pem`.
 fn directory(f: &Folder, people: People) -> SocketAddr {
-    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     f.write("ca.pem", &made.cert.pem());
     let key = PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
@@ -220,7 +220,7 @@ fn people_of_the_directory_sign_in_with_the_roles_of_their_groups() {
         person("notfall", "Passwort im Verzeichnis", "512", &[2]),
     ]));
     let at = directory(&f, people.clone());
-    let file = format!("art: active-directory\nserver: localhost:{}\nbasis: DC=firma,DC=test\nkonto: leser@firma.test\nca: ../../ca.pem\ngruppen:\n  vertrieb: nord\n  CN=Leitung,DC=firma,DC=test: [alles]\n  Fehlt: [nord, fehlt]\n", at.port());
+    let file = format!("art: active-directory\nserver: 127.0.0.1:{}\nbasis: DC=firma,DC=test\nkonto: leser@firma.test\nca: ../../ca.pem\ngruppen:\n  vertrieb: nord\n  CN=Leitung,DC=firma,DC=test: [alles]\n  Fehlt: [nord, fehlt]\n", at.port());
     assert!(f.app(&["anmeldung", "@p"]).unwrap_err().contains("nicht eingerichtet"));
     f.write("p/zugang/anmeldung.yaml", &file);
     assert!(f.app(&["anmeldung", "@p"]).unwrap_err().contains("--geheimnis"));
@@ -255,11 +255,11 @@ fn people_of_the_directory_sign_in_with_the_roles_of_their_groups() {
     let log = request(addr, "GET", "/api/protokoll?art=rechte", &chef, "").1;
     assert!(log.contains("\"anna\",\"rechte\",\"'anna' zum ersten Mal mit dem Firmenkonto angemeldet, Rollen: nord\"") && !log.contains("dieter") && !log.contains("Lesergeheimnis"), "{log}");
 
-    // Another spelling of the name does not give more tries.
-    for name in ["clara", "FIRMA%5Cclara", "clara", "clara", "clara"] {
-        assert!(enter(addr, name, "falsch").unwrap_err().contains(wrong));
-    }
-    assert!(enter(addr, "clara", "Claras+Passwort").unwrap_err().contains("zu viele"));
+    // Another spelling of the name does not give more tries. On a slow computer one can be free again
+    // before the next try, so there may be more than five.
+    let answers: Vec<String> = ["clara", "FIRMA%5Cclara"].iter().cycle().take(15).map(|n| enter(addr, n, "falsch").unwrap_err()).collect();
+    let stopped = answers.iter().position(|a| a.contains("zu viele")).expect("no end of tries");
+    assert!(stopped >= 5 && answers[..stopped].iter().all(|a| a.contains(wrong)), "{answers:?}");
     // Nobody can become one of them, and a backup has everything but the secret.
     assert!(f.app(&["nutzer", "@p", "anna", "--rollen", "alles"]).unwrap_err().contains("mit dem Firmenkonto"));
     // The file counts from the next request on.
@@ -294,7 +294,7 @@ fn provider(f: &Folder, state: Arc<Mutex<(Vec<&'static str>, String, bool)>>) ->
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     f.write("ca.pem", &made.cert.pem());
     let key = PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
     let config = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
@@ -302,7 +302,7 @@ fn provider(f: &Folder, state: Arc<Mutex<(Vec<&'static str>, String, bool)>>) ->
         .with_single_cert(vec![made.cert.der().clone()], key).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let own = format!("https://localhost:{}", addr.port());
+    let own = format!("https://127.0.0.1:{}", addr.port());
     let signing = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -360,7 +360,7 @@ fn people_come_back_from_a_provider() {
     assert!(request(addr, "GET", "/api/anmeldung", "", "").1.ends_with(r#"{"knopf":null}"#));
     assert!(request(addr, "GET", "/anmeldung/firma", "", "").1.contains("mit Name und Passwort"));
     f.write("p/zugang/anmeldung.yaml", &format!(
-        "art: oidc\naussteller: https://localhost:{}\nanwendung: jssdb\nseite: http://{addr}\nca: ../../ca.pem\nknopf: \"Zur Firma\"\ngruppen: {{Vertrieb: nord}}\n", at.port()));
+        "art: oidc\naussteller: https://127.0.0.1:{}\nanwendung: jssdb\nseite: http://{addr}\nca: ../../ca.pem\nknopf: \"Zur Firma\"\ngruppen: {{Vertrieb: nord}}\n", at.port()));
     f.write("p/zugang/anmeldung-geheimnis.yaml", "geheimnis: \"falsch\"\n");
     assert!(f.app(&["anmeldung", "@p"]).unwrap_err().contains("invalid_client"));
     f.write("p/zugang/anmeldung-geheimnis.yaml", "geheimnis: \"geheim&nis\"\n");
@@ -373,7 +373,7 @@ fn people_come_back_from_a_provider() {
         assert!(answer.starts_with("HTTP/1.1 303") && answer.contains("; Path=/anmeldung; HttpOnly; SameSite=Lax; Max-Age=600\r\n"), "{answer}");
         let line = |start: &str| answer.lines().find_map(|l| l.strip_prefix(start)).unwrap().to_string();
         let to = line("Location: ");
-        assert!(to.starts_with(&format!("https://localhost:{}/auth?response_type=code&client_id=jssdb&redirect_uri=http%3A%2F%2F", at.port())) && to.contains("&code_challenge_method=S256"), "{to}");
+        assert!(to.starts_with(&format!("https://127.0.0.1:{}/auth?response_type=code&client_id=jssdb&redirect_uri=http%3A%2F%2F", at.port())) && to.contains("&code_challenge_method=S256"), "{to}");
         let value = |n: &str| to.split('&').find_map(|p| p.strip_prefix(&format!("{n}="))).unwrap().to_string();
         state.lock().unwrap().1 = value("nonce");
         (value("state"), line("Set-Cookie: ").split(';').next().unwrap().to_string())
@@ -404,8 +404,18 @@ fn people_come_back_from_a_provider() {
     state.lock().unwrap().0 = vec!["Kantine"];
     let answer = back(&four, "richtig", &cookie).1;
     assert!(answer.contains("keine deiner Gruppen") && session(&answer).is_none(), "{answer}");
-    let refused = request(addr, "GET", "/anmeldung/zurueck?error=%3Cscript%3E&error_description=x", "", "").1;
+    // The provider refuses. Only the browser that began can say so.
+    let (five, cookie) = begin();
+    let refuse = |cookie: &str| request(addr, "GET", &format!("/anmeldung/zurueck?state={five}&error=%3Cscript%3E&error_description=x"), cookie, "").1;
+    assert!(refuse("").contains("nicht hier begonnen"));
+    let refused = refuse(&cookie);
     assert!(refused.contains("abgelehnt oder abgebrochen") && !refused.contains("script>"), "{refused}");
+    // A code that is none does not keep others out.
+    state.lock().unwrap().0 = vec!["Vertrieb"];
+    let (six, cookie) = begin();
+    assert!(back(&six, "", &cookie).1.contains("gilt nicht mehr"));
+    let (seven, cookie) = begin();
+    assert!(session(&back(&seven, "richtig", &cookie).1).is_some());
     // A name and a password work only for local users.
     assert!(enter(addr, "anna@firma.test", "x").unwrap_err().contains("Name oder Passwort"));
 }

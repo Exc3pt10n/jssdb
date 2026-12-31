@@ -427,16 +427,17 @@ impl Sessions {
         Ok((address, browser))
     }
 
-    /// Sign in somebody who comes back from the provider with a code. Each way there counts once.
-    pub fn come_back(&self, c: &Company, state: &str, browser: &str, code: &str) -> Result<String, Failed> {
-        let begun = {
-            let mut away = self.away.lock().unwrap_or_else(PoisonError::into_inner);
-            let own = away.get(state).is_some_and(|a| a.browser == browser && a.since.elapsed() < AWAY);
-            if own { away.remove(state).map(|a| a.begun) } else { None }
-        };
-        let (Some(begun), Way::OpenId(o)) = (begun, c.way.clone()) else {
-            return Err(Failed::Refused("diese Anmeldung hat nicht hier begonnen oder zu lange gedauert. Versuche es noch einmal".into()));
-        };
+    /// What this browser began, when it comes back from the provider. Each way there counts once.
+    pub fn begun(&self, state: &str, browser: &str) -> Result<Begun, Failed> {
+        let mut away = self.away.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = away.get(state).is_some_and(|a| a.browser == browser && a.since.elapsed() < AWAY);
+        let begun = if own { away.remove(state).map(|a| a.begun) } else { None };
+        begun.ok_or_else(|| Failed::Refused("diese Anmeldung hat nicht hier begonnen oder zu lange gedauert. Versuche es noch einmal".into()))
+    }
+
+    /// Sign in somebody who comes back with a code.
+    pub fn come_back(&self, c: &Company, begun: Begun, code: &str) -> Result<String, Failed> {
+        let Way::OpenId(o) = c.way.clone() else { return Err(Failed::Refused("hier meldet man sich mit Name und Passwort an".into())) };
         let (seen, secret, code) = (self.seen.clone(), c.secret().map_err(Failed::Unknown)?, code.to_string());
         let (found, token) = self.gate.ask(move || o.finish(&seen, &secret, &code, &begun))?;
         self.admit(c, found, token).map_err(Failed::Refused)

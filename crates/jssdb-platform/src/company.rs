@@ -139,6 +139,10 @@ pub struct Known {
 pub struct Entries(Vec<(String, Node)>);
 
 impl Entries {
+    #[cfg(test)]
+    pub fn new(all: Vec<(String, Node)>) -> Entries {
+        Entries(all)
+    }
     pub fn take(&mut self, key: &str) -> Option<Node> {
         let at = self.0.iter().position(|(k, _)| k == key)?;
         Some(self.0.remove(at).1)
@@ -230,10 +234,14 @@ impl Company {
         self.groups.iter().map(|(g, _)| g.as_str()).collect()
     }
 
-    /// The roles of somebody in these groups.
+    /// The roles of somebody in these groups. Only an Active Directory never has two names that differ in capitals alone.
     pub fn roles(&self, groups: &[String]) -> Vec<String> {
+        let same = |a: &str, b: &str| match self.way {
+            Way::Directory(_) => a.to_lowercase() == b.to_lowercase(),
+            Way::OpenId(_) => a == b,
+        };
         let mut out: Vec<String> = Vec::new();
-        for (_, roles) in self.groups.iter().filter(|(g, _)| groups.iter().any(|o| o.to_lowercase() == g.to_lowercase())) {
+        for (_, roles) in self.groups.iter().filter(|(g, _)| groups.iter().any(|o| same(o, g))) {
             out.extend(roles.iter().filter(|r| !out.contains(r)).cloned().collect::<Vec<_>>());
         }
         out
@@ -390,12 +398,12 @@ impl Checked {
         let roles = self.roles_with(c, |id| {
             let id = id.to_string();
             let (found, token) = gate.ask(move || match (&company.way, token) {
-                (Way::Directory(d), _) => Ok((d.look(&company, &id)?, None)),
+                (Way::Directory(d), _) => Ok((d.look(&company, &id), None)),
                 (Way::OpenId(o), Some(t)) => o.look(&seen, &company.secret().map_err(Failed::Unknown)?, &t),
                 (Way::OpenId(_), None) => Err(Failed::Refused("neu anmelden".into())),
             })?;
             new = token;
-            Ok(found)
+            found
         });
         self.token = new.or(self.token.take());
         roles
@@ -517,6 +525,15 @@ mod tests {
         assert!(c.admit(&found("anna", "2", &["JSSDB Leitung"])).unwrap_err().contains("lokaler Nutzer"));
         // Without a local administrator nobody could help if the directory is down.
         assert!(prepare(&f.0, "chef").unwrap_err().contains("notfall"));
+    }
+
+    #[test]
+    fn capitals_in_names_of_groups() {
+        let (_f, c) = folder("capitals");
+        let text = "art: oidc\naussteller: https://firma.test\nseite: https://jssdb.firma.test\nanwendung: x\ngruppen: {Leitung: alles, leitung: nord}\n";
+        let o = Company::parse("zugang".into(), text).unwrap();
+        assert_eq!(o.roles(&["leitung".into()]), ["nord"]);
+        assert_eq!(c.roles(&["jssdb leitung".into()]), ["alles"]);
     }
 
     #[test]
