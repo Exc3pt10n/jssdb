@@ -4,8 +4,8 @@
 use crate::connect::{Described, Texts};
 use crate::csv::{DateFormat, Format, Record, decode, plain_number, records, value};
 use crate::database::ident;
-use crate::model::{Kind, Project, Type, is_name};
-use crate::source::{Kind as FileKind, Part, kind as file_kind, lines};
+use crate::model::{Kind, Project, Table, Type, is_name};
+use crate::source::{Kind as FileKind, Part, fits, kind as file_kind, lines};
 use crate::yaml::quote;
 use jssdb_types::{Meaning, Value};
 use std::collections::{HashMap, HashSet};
@@ -70,7 +70,12 @@ fn names_something(name: &str) -> bool {
         "nr", "no", "nummer", "number", "id", "code", "schluessel", "key", "plz", "zip", "jahr", "year", "monat", "month", "quartal",
         "quarter", "woche",
     ];
-    name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel"].iter().any(|e| p.ends_with(e)))
+    // Only in the singular: "kunden" and "auftraege" are rather counted.
+    const THINGS: [&str; 16] = [
+        "konto", "kostenstelle", "kostenart", "auftrag", "beleg", "position", "pos", "filiale", "kunde", "artikel", "lieferant", "rechnung",
+        "werk", "account", "order", "customer",
+    ];
+    THINGS.contains(&name) || name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel"].iter().any(|e| p.ends_with(e)))
 }
 
 /// Whether sums of a `Kennzahl` mean nothing.
@@ -231,8 +236,27 @@ pub struct Sample {
 
 /// Propose a model for a file that will be at `file` in the project, with tables called after `name`.
 pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes: &[u8]) -> Result<Suggestion, String> {
+    // The next delivery of a table that is there already needs no model of its own.
+    if p.tables.contains_key(name) {
+        let (_, _, records) = detect(file, sheet.clone(), bytes, &mut Vec::new())?;
+        if let Some((known, t)) = same_columns(p, &records[0]).filter(|(_, t)| fits(&t.file, file).is_some()) {
+            return Err(format!("die Datei ist eine weitere Lieferung der Tabelle '{known}'. Lege sie als {file} ab, falls sie dort noch nicht liegt, \
+                                und führe das Projekt aus. Für ein eigenes Modell gib mit --name einen anderen Namen an ({})", t.file));
+        }
+    }
     propose(p, name, |questions| {
         let (format, part, mut records) = detect(file, sheet, bytes, questions)?;
+        if let Some((known, t)) = same_columns(p, &records[0]) {
+            let then = if fits(&t.file, file).is_some() {
+                format!("Dann lösche die neuen Dateien des Modells wieder, aber nicht {file}, und führe das Projekt aus")
+            } else if t.file.contains('*') {
+                format!("Dann lösche die neuen Dateien wieder, lege sie unter einem Namen ab, der auf {} passt, und führe das Projekt aus", t.file)
+            } else {
+                format!("Dann lösche die neuen Dateien wieder, lege sie als {} ab und führe das Projekt aus. Oder setze dort bei 'datei' ein * ein, \
+                         sodass die Namen beider Dateien passen, und behalte beide", t.file)
+            };
+            questions.push(format!("Die Datei hat dieselben Spalten wie die Tabelle '{known}'. Ist sie deren nächste Lieferung? {then}. Die alten Zeilen bleiben."));
+        }
         let (folder, last) = file.rsplit_once('/').map_or(("", file), |(f, l)| (&file[..f.len() + 1], l));
         let (stem, end) = last.rsplit_once('.').unwrap_or((last, ""));
         let series = series(stem);
@@ -261,6 +285,17 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
             let _ = writeln!(raw, "kopfzeile: {}", part.header);
         }
         Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: true, query: None, turned })
+    })
+}
+
+/// The `Rohdaten` whose files have just these headings.
+fn same_columns<'a>(p: &'a Project, head: &Record) -> Option<(&'a String, &'a Table)> {
+    let there: HashSet<&str> = head.values.iter().map(|h| h.trim()).collect();
+    p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw && t.origin.is_none()).find(|(_, t)| {
+        let turned = |name: &str| t.turn.as_ref().is_some_and(|turn| turn.field == name || turn.value == name);
+        let fields = t.fields.iter().filter(|f| !f.from_name && !turned(&f.name)).map(|f| f.heading.trim());
+        let wanted: HashSet<&str> = fields.chain(t.turn.iter().flat_map(|turn| turn.columns.iter().map(|c| c.0.trim()))).collect();
+        wanted == there
     })
 }
 

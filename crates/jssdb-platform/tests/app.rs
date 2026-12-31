@@ -122,6 +122,35 @@ fn an_english_ticket_file_becomes_another_model() {
 }
 
 #[test]
+fn numbers_that_name_something_are_not_summed() {
+    let f = Folder::new("names");
+    let orders = "Auftrag;Position;Kunde;Menge\n50001;1;K1;5\n50001;2;K1;7\n50002;1;K2;5\n";
+    f.write("Auftraege_1.csv", orders);
+    f.write("Auftraege_2.csv", orders.replace("5000", "6000"));
+    f.write("Stellen.csv", "Kostenstelle;Bezeichnung\n1000;Lager\n2000;Verkauf\n");
+    assert!(!f.ok(&["vorschlag", "@p", "@Auftraege_1.csv"]).contains("nächste Lieferung"));
+    let table = f.read("p/tabellen/auftraege_1.yaml");
+    assert!(table.contains("schluessel: [auftrag, position]\nfelder: [kunde]\nkennzahlen:\n  menge:"), "{table}");
+    f.ok(&["vorschlag", "@p", "@Stellen.csv"]);
+    assert!(f.read("p/merkmale/kostenstelle.yaml").contains("stammdaten: stellen"));
+    let out = f.ok(&["vorschlag", "@p", "@Auftraege_2.csv"]);
+    assert!(out.contains("dieselben Spalten wie die Tabelle 'auftraege_1_roh'") && out.contains("daten/auftraege_1.csv"), "{out}");
+}
+
+#[test]
+fn a_report_shows_only_what_has_values() {
+    let f = Folder::new("sparse");
+    f.write("erloese.csv", "kunde,monat,umsatz\nA,202601,5\n");
+    f.write("kosten.csv", "stelle,monat,kosten\nX,202602,7\n");
+    f.ok(&["vorschlag", "@p", "@erloese.csv"]);
+    f.ok(&["vorschlag", "@p", "@kosten.csv"]);
+    f.write("p/sichten/alles.yaml", "sicht: alles\nvereint: [erloese, kosten]\n");
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: alles\nzeilen: [stelle]\nspalten: monat\nkennzahlen: [kosten]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "stelle  202602\nX            7\n");
+}
+
+#[test]
 fn deliveries_replace_add_and_are_not_loaded_twice() {
     let f = sales();
     f.change("p/tabellen/absatz.yaml", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: ueberschreiben}", "umsatz: {typ: \"dezimal(15,2)\", aktualisieren: addieren}");
@@ -1015,6 +1044,9 @@ fn files_of_one_kind_are_deliveries_in_the_order_of_their_names() {
     f.write("Absatz_2025.csv", "Produkt,Menge\nA,1\nB,1\n");
     f.ok(&["vorschlag", "@p", "@Absatz_2025.csv"]);
     assert!(f.read("p/tabellen/absatz_roh.yaml").contains("datei: \"daten/absatz_*.csv\""));
+    f.write("Absatz_2027.csv", "Produkt,Menge\nA,7\n");
+    let e = f.app(&["vorschlag", "@p", "@Absatz_2027.csv"]).unwrap_err();
+    assert!(e.contains("weitere Lieferung der Tabelle 'absatz_roh'. Lege sie als daten/absatz_2027.csv ab"), "{e}");
     f.write("p/daten/Absatz_2026_02.CSV", "Produkt,Menge\nA,3\n");
     f.write("p/daten/Absatz_2026_01.csv", "Produkt,Menge\nA,2\nC,5\n");
     f.write("p/daten/~$Absatz_2026_01.csv", "x");
@@ -1054,6 +1086,8 @@ fn months_side_by_side_become_rows() {
     f.write("Kosten_2026.csv", "Stelle;Art;Jan;Feb;Mrz;Summe\nK1;Miete;1.000,50;2,00;;1.002,50\nK2;Lohn;3,00;4,00;5,00;12,00\n");
     let out = f.ok(&["vorschlag", "@p", "@Kosten_2026.csv"]);
     assert!(out.contains("Das Jahr 2026 kommt aus dem Namen"), "{out}");
+    let again = f.ok(&["vorschlag", "@q", "@Kosten_2026.csv"]) + &f.ok(&["vorschlag", "@q", "@Kosten_2026.csv", "--name", "zwei"]);
+    assert!(again.contains("dieselben Spalten wie die Tabelle 'kosten_roh'"), "{again}");
     f.change("p/tabellen/kosten_roh.yaml", "  summe: {typ: \"dezimal(15,2)\", spalte: \"Summe\"}\n", "");
     f.change("p/umrechnungen/kosten.sql", "  \"summe\",\n", "");
     f.change("p/tabellen/kosten.yaml", "  summe: {typ: \"dezimal(15,2)\", aktualisieren: ueberschreiben}\n", "");
