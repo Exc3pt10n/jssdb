@@ -760,8 +760,17 @@ impl Checker<'_> {
                 }
             }
             self.known(&file, "die Kennzahl", &plan.measure, &c.measures);
-            if p.figure(&plan.view.0, &plan.measure.0).is_some() {
-                self.problem(&file, plan.measure.1, format!("'{}' lässt sich nicht planen, weil Summen darüber keinen Sinn ergeben, wegen 'zusammenfassen' oder verschiedener Einheiten", plan.measure.0));
+            if let Some(f) = p.measure(&plan.view.0, &plan.measure.0) {
+                if f.total.is_some() {
+                    self.problem(&file, plan.measure.1, format!("'{}' lässt sich nicht planen, weil Summen darüber keinen Sinn ergeben, wegen 'zusammenfassen'", plan.measure.0));
+                }
+                // Each planned value must have one unit, whatever the tables say about `ist`.
+                if let Some((unit, _)) = &f.unit_of
+                    && !plan.traits.iter().any(|(t, _)| t == unit)
+                    && (p.stored_columns(&plan.view.0).traits.contains(unit) || !p.plan_traits(plan).contains(unit))
+                {
+                    self.problem(&file, plan.measure.1, format!("die Einheit von '{}' steht in '{unit}'. Nimm '{unit}' in 'merkmale' auf, sonst ist offen, in welcher Einheit geplant wird", plan.measure.0));
+                }
             }
             if let Some(f) = journal_schema(p, plan).as_ref().and_then(|s| s.iter().find(|f| f.name == Journal::DIFFERENCE))
                 && f.ty != jssdb_types::DataType::Int64

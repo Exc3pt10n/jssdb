@@ -39,7 +39,10 @@ pub enum Unit {
 pub type Units = Vec<(String, Vec<Vec<Unit>>)>;
 
 impl Unit {
-    fn with(self, other: Unit) -> Unit {
+    /// What people read where nobody knows it.
+    pub const UNKNOWN: &str = "(ohne Einheit)";
+
+    pub fn with(self, other: Unit) -> Unit {
         match (self, other) {
             (Unit::Nothing, u) | (u, Unit::Nothing) => u,
             (a, b) if a == b => a,
@@ -211,6 +214,32 @@ impl Totals {
         }
         let sets = if parts.is_empty() { Vec::new() } else { (0..rows.len() as u32).map(|i| vec![i]).collect() };
         Ok(Totals { parts, columns: Vec::new(), sets: RefCell::new(sets) })
+    }
+
+    /// Values with units that somebody planned, beside a figure with the unit of each row. There are
+    /// `count` lines so far, and `values` are for some of them. The cells of the new column `name`
+    /// are the numbers of their lines. To be called before anything is summed.
+    pub fn beside(&mut self, name: String, count: usize, values: BTreeMap<usize, (Vec<Value>, Unit)>) {
+        let sets = self.sets.get_mut();
+        sets.extend((sets.len()..count).map(|i| vec![i as u32]));
+        let (mut rows, mut unit_rows) = (vec![Vec::new(); count], vec![Unit::Nothing; count]);
+        for (i, (all, unit)) in values {
+            rows[i] = all.into_iter().map(|v| (1, v)).collect();
+            unit_rows[i] = unit;
+        }
+        self.parts.push(Parts { name, fold: Fold::Sum, counted: true, rows, levels: BTreeMap::new(), has_unit: true, unit_rows, unit_levels: BTreeMap::new() });
+    }
+
+    /// The sum and the unit of a cell that is still the number of a row. `key` is all of its line.
+    pub fn one(&self, name: &str, key: &Key, down: usize, cell: &Value) -> (Value, Unit) {
+        let Some(p) = self.parts.iter().find(|p| p.name == name) else { return (cell.clone(), Unit::Nothing) };
+        let Value::Int64(row) = cell else { return (Value::Null, Unit::Nothing) };
+        if p.levels.is_empty() {
+            let row = *row as usize;
+            return (p.rows[row].first().map_or(Value::Null, |r| r.1.clone()), p.unit_rows.get(row).cloned().unwrap_or(Unit::Nothing));
+        }
+        let value = p.levels.get(&down).and_then(|l| l.get(key)?.last().cloned()).unwrap_or(Value::Null);
+        (value, p.unit_levels.get(&down).and_then(|l| l.get(key).cloned()).unwrap_or(Unit::Nothing))
     }
 
     /// Say which columns the cells of a line have, once these are known.

@@ -106,7 +106,8 @@ kennzahlen:
 
 - Each cell of a report shows its unit. Where several come together stands `*` instead of a sum, and formulas with it stay empty. An unknown unit differs from every other one. Rows without a value do not count.
 - In the Excel file the unit is part of the number format, so the cell stays a number. The CSV file has only the numbers, so put the unit into `zeilen` there. A chart draws each unit by itself.
-- Nothing is converted. Do that in the SQL of the table, for example with a table of exchange rates. Such a figure cannot be planned or used with `kumuliert`.
+- Nothing is converted. Do that in the SQL of the table, for example with a table of exchange rates. Such a figure cannot be used with `kumuliert`.
+- A planning of such a figure needs the `Merkmal` of the unit among its `merkmale` or in their `stammdaten`, so that each planned value has one unit; if a table of the view has it as a column, it must be among the `merkmale`. The form shows the unit below each field. Sums of different units are `*` and cannot be spread. Beside `ist` in a report, plan and deviation have units by the same rules.
 
 Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbooks and `.parquet` as Parquet. Neither has the four keys from `trennzeichen` to `zeichensatz`. A workbook can have `blatt: "Kosten 2027"`, otherwise the first sheet is read; with `vorschlag` that is `--blatt`. `kopfzeile: 3` says in which line the headings are, if not in the first one that has content. A cell counts as it is shown, so formulas deliver their last saved results.
 

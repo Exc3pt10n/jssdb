@@ -6,7 +6,7 @@ use crate::database::{ident, query};
 use crate::formula;
 use crate::hierarchy::Tree;
 use crate::model::{How, Limit, Project, Report, Sort, Type};
-use crate::planning::{Key, planned_by};
+use crate::planning::{Key, planned_by, planned_with_unit};
 use crate::total::{Figure, Totals, Unit};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
@@ -299,7 +299,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     // A view of several tables also has rows that say nothing about these Kennzahlen.
     result.rows.retain(|l| l[traits.len()..].iter().any(|v| *v != Value::Null));
     if !r.plans.is_empty() {
-        beside(p, r, &needed, (&within, &more), day, &mut result, db)?;
+        beside(p, r, &needed, (&within, &more), day, &mut result, &mut totals, db)?;
     }
 
     let (rows, all) = (r.rows.len(), traits.len());
@@ -381,14 +381,16 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         hierarchy,
         places,
         units: units.into_iter().map(|(of, all)| {
-            let ty = p.figure(&r.view.0, &of).and_then(|f| p.traits.get(&f.unit?)).map_or(Type::TEXT, |t| t.ty);
+            // Behind the name may stand which plan it is.
+            let ty = p.figure(&r.view.0, of.split(' ').next().unwrap_or(&of)).and_then(|f| p.traits.get(&f.unit?)).map_or(Type::TEXT, |t| t.ty);
             (of, all, ty.field("einheit", true))
         }).collect(),
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Put what is planned behind the `Kennzahl` that it is for. Lines that only a plan has are added.
-fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), day: i64, to: &mut QueryResult, db: &Database) -> Result<(), String> {
+fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), day: i64, to: &mut QueryResult, totals: &mut Totals, db: &Database) -> Result<(), String> {
     let all = needed.len();
     let actual: BTreeMap<Key, Vec<Value>> = to.rows.drain(..).map(|mut l| {
         let sums = l.split_off(all);
@@ -397,7 +399,12 @@ fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), day
     let mut plans = Vec::new();
     for (name, _, versions) in &r.plans {
         for (v, _) in versions {
-            plans.push((&p.plannings[name].measure.0, v, planned_by(p, name, v, needed, within, day, db)?));
+            let of = &p.plannings[name].measure.0;
+            let sums = match p.figure(&r.view.0, of).and_then(|f| f.unit) {
+                Some(unit) => planned_with_unit(p, name, v, (needed, &unit), within, day, db)?,
+                None => planned_by(p, name, v, needed, within, day, db)?.into_iter().map(|(k, v)| (k, (v, Unit::Nothing))).collect(),
+            };
+            plans.push((of, v, sums));
         }
     }
     let mut keys: BTreeSet<&Key> = actual.keys().collect();
@@ -415,13 +422,32 @@ fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), day
         }
     }
     let whole = |v: &Value| if let Value::Int64(v) = v { *v } else { 0 };
-    for key in keys {
+    // With units, the cells become numbers of lines, as those of `ist` are.
+    let mut with_units: BTreeMap<String, BTreeMap<usize, (Vec<Value>, Unit)>> = BTreeMap::new();
+    let count = keys.len();
+    for (n, key) in keys.into_iter().enumerate() {
         let mut line = key.0.clone();
         for (i, f) in measures.iter().enumerate() {
             let is = actual.get(key).map_or(Value::Null, |l| l[i].clone());
             line.push(is.clone());
-            for (_, _, sums) in of(f) {
-                let plan = sums.get(key).map_or(Value::Null, |v| Value::Int64(*v));
+            let has_unit = p.figure(&r.view.0, &f.name).is_some_and(|f| f.unit.is_some());
+            for (_, version, sums) in of(f) {
+                let plan = sums.get(key).map_or(Value::Null, |v| Value::Int64(v.0));
+                if has_unit {
+                    let mut cell = |name: String, all: Vec<Value>, unit: Unit| {
+                        let all: Vec<_> = all.into_iter().filter(|v| *v != Value::Null).collect();
+                        line.push(if all.is_empty() { Value::Null } else { Value::Int64(n as i64) });
+                        with_units.entry(name).or_default().insert(n, (all, unit));
+                    };
+                    let unit = sums.get(key).map_or(Unit::Nothing, |s| s.1.clone());
+                    cell(format!("{} {version}", f.name), vec![plan.clone()], unit.clone());
+                    if r.deviation {
+                        let (is, of) = totals.one(&f.name, key, r.rows.len(), &is);
+                        let less = if let Value::Int64(v) = plan { Value::Int64(v.checked_neg().ok_or("eine Abweichung wird zu groß")?) } else { Value::Null };
+                        cell(format!("{} Abweichung zu {version}", f.name), vec![is, less], of.with(unit));
+                    }
+                    continue;
+                }
                 line.push(plan.clone());
                 // What is missing counts as 0, so that deviations add up like everything else.
                 if r.deviation {
@@ -432,6 +458,9 @@ fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), day
             }
         }
         to.rows.push(line);
+    }
+    for (name, values) in with_units {
+        totals.beside(name, count, values);
     }
     Ok(())
 }
@@ -611,7 +640,7 @@ impl Pivot {
         let count = self.measures.len();
         let Some((_, all, field)) = self.units.iter().find(|u| u.0 == self.measures[cell % count].name) else { return Ok(None) };
         match &all[line][cell / count] {
-            Unit::One(Value::Null) => Ok(Some("(ohne Einheit)".into())),
+            Unit::One(Value::Null) => Ok(Some(Unit::UNKNOWN.into())),
             Unit::One(v) => Ok(Some(field.show(v))),
             Unit::Nothing => Ok(None),
             Unit::Several => Err("*"),

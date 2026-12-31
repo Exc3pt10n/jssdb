@@ -49,7 +49,7 @@ pub use command::{USAGE, run};
 pub use database::query;
 pub use functions::{Call, run as run_function};
 pub use model::{Computed, Field, Function, Hierarchy, Input, Item, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Sort, Source, Table, Trait, Type, Update, View};
-pub use planning::{Actual, Cell, Done, Entry, Mask, NodeLine, Place, Refused, actual, copy_actual, discard, draft, enter, mask, publish, spread, take_back};
+pub use planning::{Actual, Cell, CellUnit, Done, Entry, Mask, NodeLine, Place, Refused, actual, copy_actual, discard, draft, enter, mask, publish, spread, take_back};
 pub use review::{Reviewer, Said, Step, comment, comments_in, history, refusal, take};
 pub use report::{Choice, Pivot, chosen, report, run as run_report, values};
 pub use suggest::{Suggestion, suggest};

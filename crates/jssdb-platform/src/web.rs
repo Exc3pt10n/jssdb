@@ -5,7 +5,7 @@ use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::locks::{Locks, lock};
 use crate::export::{self, filters_text, measure_label, trait_label};
 use crate::model::{Chart, Input, Limit, Overview, Project, Report, Show, Sort};
-use crate::planning::{Actual, Cell, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, mask_of, planning, publish, spread, take_back, trait_value as typed};
+use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, mask_of, planning, publish, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::{compute, load_own};
@@ -991,7 +991,13 @@ fn mask_json(p: &Project, view: &str, m: &Mask) -> String {
             (false, true) => ",false,true",
             (true, true) => ",true,true",
         };
-        format!("[{},{}{more}]", number(c.actual), number(c.plan))
+        // Without a `*` the sum would look as if there was nothing below it.
+        let unit = match c.unit {
+            CellUnit::Same => String::new(),
+            CellUnit::One(i) => format!("{}{}", if more.is_empty() { ",false,false," } else if c.fixed { "," } else { ",false," }, text(&m.units[i])),
+            CellUnit::Several => r#","*""#.into(),
+        };
+        format!("[{},{}{more}{unit}]", number(c.actual), number(c.plan))
     };
     let shown = |keys: &[Value]| m.rows.iter().zip(keys).zip(&m.texts).map(|((f, v), t)| trait_value(Some(f), v, Some(t))).collect::<Vec<_>>();
     let line = |(keys, cells, sum): &(Vec<Value>, Vec<Cell>, Cell), more: &str| {

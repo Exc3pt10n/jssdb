@@ -593,7 +593,7 @@ function showMask(at, m) {
   if (at.change && at.functions.length && !m.gesperrt) actions.push(functionList(at));
   $("aktionen").replaceChildren(...actions);
 
-  const field = ([actual, plan, drafted, fixed], key, row, column) => {
+  const field = ([actual, plan, drafted, fixed, unit = ""], key, row, column) => {
     const input = el("input", { value: plan, inputMode: "decimal", autocomplete: "off" });
     input.ariaLabel = `Plan ${key.map((k) => k[0]).join(", ")}`;
     input.dataset.at = `${row}/${column}`;
@@ -608,7 +608,7 @@ function showMask(at, m) {
     // A field that was filled again after an answer sends no "change", so leaving it counts too.
     for (const event of ["change", "blur"]) input.addEventListener(event, () => save(at, key, input));
     const className = isSum(key) ? "plan summe" : drafted ? "plan entwurf" : "plan";
-    return el("td", { className: about.length ? `${className} kommentiert` : className }, input, el("span", { className: "ist", textContent: actual }));
+    return el("td", { className: about.length ? `${className} kommentiert` : className }, input, el("span", { className: "ist", textContent: `${actual} ${unit}`.trim() }));
   };
   const top = el("tr", {}, ...m.zeilen.map((z) => head(z, { className: "links" })));
   m.werte.forEach(([shown, value], column) => {
