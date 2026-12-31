@@ -72,7 +72,7 @@ button, select, #aktionen input { font: inherit; padding: 5px 10px; border: 1px 
 #aktionen input { width: 9em; }
 #aktionen input[type=checkbox] { width: auto; }
 button { cursor: pointer; }
-button:hover { border-color: var(--akzent); }
+button:hover:not(:disabled) { border-color: var(--akzent); }
 button:disabled { opacity: .5; cursor: default; }
 :focus-visible { outline: 2px solid var(--akzent); outline-offset: 1px; }
 /* A page with charts scrolls as a whole, a table alone keeps its headings in sight. */
@@ -175,3 +175,25 @@ td.kommentiert { background: linear-gradient(225deg, var(--akzent) 7px, transpar
 .protokoll td { vertical-align: top; }
 .protokoll td.links { text-align: left; }
 .protokoll pre { margin: 6px 0; font-size: 12px; white-space: pre-wrap; }
+.laeufe h3 { font-size: 16px; margin: 22px 0 8px; }
+.laeufe h3:first-child { margin-top: 0; }
+.laeufe .rahmen { max-height: none; }
+.laeufe td.links, .laeufe th { text-align: left; }
+.laeufe thead th:not(.links) { text-align: right; }
+.laeufe td p { margin: 0; }
+.laeufe .text, .laeufe td .fehler { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 14em; max-width: 46em; }
+.laeufe .fehler { color: var(--fehler); }
+.laeufe .rahmen + .lauf { margin-top: 8px; }
+.laeufe > p { margin: 0 0 8px; }
+#aktionen a, .laeufe a { color: var(--akzent); }
+.laeufe .karte { background: var(--flaeche); border: 1px solid var(--akzent); border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; }
+.laeufe .karte p { margin: 4px 0 0; }
+progress { display: block; width: 100%; margin: 8px 0; accent-color: var(--akzent); }
+.lauf { background: var(--flaeche); border: 1px solid var(--linie); border-radius: 8px; margin-bottom: 6px; }
+.lauf > summary { display: flex; flex-wrap: wrap; gap: 2px 18px; width: auto; padding: 8px 14px; }
+.lauf > summary::before { content: "▸"; color: var(--leise); }
+.lauf[open] > summary::before { content: "▾"; }
+.lauf > :not(summary) { margin: 0 14px 12px; max-width: calc(100% - 28px); }
+.stand::before { content: "●"; margin-right: 5px; color: var(--r5); }
+.stand.hinweis::before { content: "▲"; color: var(--r3); }
+.stand.fehler::before { content: "✖"; color: var(--fehler); }

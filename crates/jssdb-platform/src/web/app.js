@@ -125,6 +125,7 @@ function showApp() {
   $("nutzer").textContent = app.nutzer ?? "";
   $("laden").hidden = !app.laden;
   $("zum_protokoll").hidden = !app.protokoll;
+  $("zu_laeufen").hidden = !app.laden;
   $("projekt").textContent = app.name;
   const lines = [];
   if (app.letzter) lines.push(`Letzter Lauf: ${app.letzter[0]}, ${app.letzter[1]}`);
@@ -200,7 +201,7 @@ async function openPage() {
   parts = [];
   mark();
   say("");
-  const title = kind === "protokoll" ? "Protokoll" : kind === "planung" ? entry?.titel : entry?.[1];
+  const title = kind === "protokoll" ? "Protokoll" : kind === "laeufe" ? (name === "alle" ? "Ladeläufe" : `Ladeläufe: ${name}`) : kind === "planung" ? entry?.titel : entry?.[1];
   $("titel").textContent = title ?? name ?? "Noch nichts da";
   document.title = title ? `${title} · ${app.name}` : app.name;
   menu(false);
@@ -212,7 +213,9 @@ async function openPage() {
   $("inhalt").replaceChildren();
   $("kommentare").replaceChildren();
   if (!name) return;
-  if (kind === "protokoll") {
+  if (kind === "laeufe") {
+    await showRuns(name === "alle" ? "" : name, mine);
+  } else if (kind === "protokoll") {
     await showProtocol(name, mine);
   } else if (kind === "uebersicht") {
     if (!entry) throw new Error(`Die Übersicht '${name}' gibt es nicht.`);
@@ -570,7 +573,7 @@ function tableOf(r, most = LINES) {
 /** Put something new in place of what `box` holds. Whoever reads there finds everything where it was. */
 function redraw(box, work) {
   const frames = () => [box, ...box.querySelectorAll(".rahmen")];
-  const focusable = () => [...box.querySelectorAll("button, [tabindex]")];
+  const focusable = () => [...box.querySelectorAll("button, summary, [tabindex]")];
   const scrolled = frames().map((f) => [f.scrollLeft, f.scrollTop]);
   const focus = focusable().indexOf(document.activeElement);
   // Charts are drawn once they are on the page. Until then it must not become shorter.
@@ -1045,6 +1048,108 @@ $("laden").addEventListener("click", () => attempt(async () => {
   await start();
   say(["Modell und Daten sind geladen.", ...run.hinweise].join("\n"));
 }));
+
+/** Runs that are open on the page, and failed ones that were opened for the reader once. */
+const opened = new Set();
+const shownFailures = new Set();
+
+/** Runs, what each did to which table, and how fresh the tables are. With `only` for one table. */
+async function showRuns(only, mine) {
+  let most = 50;
+  const box = el("div", { className: "laeufe" });
+  const part = { kind: "laeufe", name: only || "alle", box };
+  const count = (n) => n.toLocaleString("de-DE");
+  const link = (table) => el("a", { href: address("laeufe", table), textContent: table });
+  const plain = (text, className = "links") => el("td", { className, textContent: text });
+  const mood = (result) => el("span", { className: `stand ${{ Fehler: "fehler", "mit Hinweisen": "hinweis" }[result] ?? "gut"}`, textContent: result });
+  const grid = (heads, rows) => el("div", { className: "rahmen" }, el("table", {},
+    el("thead", {}, el("tr", {}, ...heads.map(([h, right]) => head(h, { className: right ? "" : "links" })))), el("tbody", {}, ...rows)));
+  const load = async (table) => {
+    say(table ? `'${table}' wird neu geladen …` : "Lädt …");
+    const done = ask("/api/ausfuehren", table ? { tabelle: table } : {}, true);
+    // The run shows as soon as it has begun.
+    setTimeout(() => attempt(look), 300);
+    try {
+      const { hinweise } = await done;
+      if (mine === turn) say([table ? `'${table}' ist neu geladen.` : "Modell und Daten sind geladen.", ...hinweise].join("\n"));
+    } finally {
+      // After a failure there is something new as well.
+      await look();
+    }
+  };
+  const button = (label, table, busy) => {
+    const b = el("button", { type: "button", textContent: label, disabled: busy });
+    if (table) Object.assign(b, { ariaLabel: `${table} ganz neu laden`, title: "Liest diese Tabelle ganz neu und berechnet, was auf ihr aufbaut" });
+    b.addEventListener("click", () => attempt(() => load(table)));
+    return b;
+  };
+  const running = (l) => el("section", { className: "karte" },
+    el("strong", { textContent: `Gerade läuft: ${l.anlass}, ${l.nutzer}, seit ${l.dauer}` }),
+    el("progress", { max: Math.max(1, l.tabellen), value: l.fertig, ariaLabel: "Fortschritt" }),
+    el("p", { textContent: `${l.fertig} von ${l.tabellen} Tabellen berechnet. ${l.jetzt ? `Gerade: ${l.jetzt[0]}${l.jetzt[1] ? ` aus ${l.jetzt[1]}` : ""}, seit ${l.jetzt[2]}.` : l.tabellen && l.fertig === l.tabellen ? "Das Ergebnis wird gespeichert." : ""}` }));
+  const table = (busy) => (t) => el("tr", {},
+    el("th", { scope: "row" }, only ? t.tabelle : link(t.tabelle)),
+    el("td", { className: "links" }, mood(t.fehler_seit ? "Fehler" : t.geaendert || t.zeilen ? "in Ordnung" : "noch leer"), t.fehler_seit ? el("p", { className: "fehler", textContent: `seit ${t.fehler_seit}${only ? `: ${t.fehler}` : ""}` }) : ""),
+    plain(t.geaendert ?? (t.zeilen ? "nicht aufgezeichnet" : "–")), plain(t.bis ?? "–"), plain(count(t.zeilen), ""),
+    el("td", {}, t.aussortiert ? el("a", { href: address("laeufe", t.tabelle), textContent: count(t.aussortiert) }) : "–"),
+    plain(t.quelle || "berechnet"), el("td", {}, button("Neu laden", t.tabelle, busy)));
+  const step = ([name, from, read, fresh, changed, removed, aside, rows, took, result, message]) => el("tr", {},
+    el("th", { scope: "row" }, only ? name : link(name)), el("td", { className: "links" }, mood(result)), plain(read === null ? "–" : count(read), ""),
+    ...[fresh, changed, removed, aside, rows].map((n) => plain(count(n), "")), plain(took, ""), el("td", { className: "links text" }, el("p", { textContent: message }), from ? el("p", { className: "leise", textContent: `aus ${from}` }) : ""));
+  const remember = (details, id) => {
+    details.addEventListener("toggle", () => (details.open ? opened.add(id) : opened.delete(id)));
+    return details;
+  };
+  const run = (l) => {
+    // What was read counts, not what was computed from it once more.
+    const read = l.schritte.filter((s) => s[2] !== null);
+    const sum = (at) => read.reduce((all, s) => all + s[at], 0);
+    const about = [[sum(2), "gelesen"], [sum(3), "neu"], [sum(4), "geändert"], [sum(6), "aussortiert"]].filter(([n]) => n).map(([n, what]) => `${count(n)} ${what}`).join(", ");
+    const line = el("details", { className: "lauf", open: opened.has(l.lauf) },
+      el("summary", {}, el("span", { textContent: l.beginn }), mood(l.ergebnis), el("span", { textContent: `${l.anlass}, ${l.nutzer}` }), el("span", { textContent: l.dauer }),
+        el("span", { className: "leise", textContent: about || (l.ergebnis === "Fehler" ? l.meldung.split("\n")[0] : l.schritte.length ? `${l.schritte.length} berechnet` : "nichts Neues") })),
+      // What a step says stands beside it.
+      l.meldung && !l.schritte.length ? el("p", { className: "text", textContent: l.meldung }) : "",
+      l.ergebnis === "Fehler" ? el("p", { className: "leise", textContent: "Nichts aus diesem Lauf ist gespeichert, alle Tabellen sind wie vorher." }) : "",
+      l.schritte.length ? grid([["Tabelle"], ["Ergebnis"], ["Gelesen", 1], ["Neu", 1], ["Geändert", 1], ["Entfernt", 1], ["Aussortiert", 1], ["Zeilen danach", 1], ["Dauer", 1], ["Was geschah"]], l.schritte.map(step)) : "");
+    return remember(line, l.lauf);
+  };
+  const show = (r) => {
+    const busy = r.laufend !== null;
+    $("hinweis").textContent = app.naechster ? `Nächster Lauf nach Zeitplan: ${app.naechster}` : "Es gibt keinen Zeitplan für ganze Läufe.";
+    const failed = r.laeufe[0]?.ergebnis === "Fehler" && !only;
+    if (failed && !shownFailures.has(r.laeufe[0].lauf)) {
+      shownFailures.add(r.laeufe[0].lauf);
+      opened.add(r.laeufe[0].lauf);
+    }
+    // Computed tables follow from the loaded ones, so they are worth a look only if something is wrong.
+    const main = r.tabellen.filter((t) => only || t.roh || t.fehler_seit);
+    const others = r.tabellen.filter((t) => !main.includes(t));
+    const tables = (all) => grid([["Tabelle"], ["Zustand"], ["Zuletzt geändert"], ["Reicht bis"], ["Zeilen", 1], ["Aussortiert", 1], ["Woher"], [""]], all.map(table(busy)));
+    $("aktionen").replaceChildren(...(only ? [el("a", { href: "#laeufe/alle", textContent: "Alle Tabellen" })] : [button(failed ? "Lauf wiederholen" : "Jetzt laden", "", busy)]));
+    const more = el("button", { type: "button", textContent: "Ältere zeigen", hidden: !r.mehr });
+    more.addEventListener("click", () => attempt(() => { most += 200; return part.refresh(); }));
+    const aside = only && r.aussortiert_alle ? [
+      el("h3", { textContent: `Aussortierte Zeilen: ${count(r.aussortiert_alle)}` }),
+      ...(r.aussortiert_alle > r.aussortiert.length ? [el("p", { className: "leise", textContent: `Zu sehen sind die ersten ${count(r.aussortiert.length)}. Alle stehen in der Excel-Datei.` })] : []),
+      el("p", {}, saver("Als Excel-Datei", "/api/aussortiert.xlsx", { tabelle: only }, `${only}_aussortiert.xlsx`)),
+      grid([["Lieferung"], ["Zeile"], ["Spalte"], ["Wert"], ["Grund"]], r.aussortiert.map((v) => el("tr", {}, ...v.map((t, i) => plain(t, i > 2 ? "links text" : "links")))))] : [];
+    box.replaceChildren(...(busy ? [running(r.laufend)] : []),
+      el("h3", { textContent: only ? "Stand der Daten" : "Geladene Tabellen" }),
+      tables(main),
+      others.length ? remember(el("details", { className: "lauf", open: opened.has("berechnet") }, el("summary", {}, el("span", { textContent: `Berechnete Tabellen: ${others.length}` })), tables(others)), "berechnet") : "",
+      ...aside, el("h3", { textContent: "Läufe" }),
+      ...(r.laeufe.length ? r.laeufe.map(run) : [el("p", { textContent: "Noch keiner." })]), more);
+  };
+  part.refresh = async () => {
+    const r = await ask("/api/laeufe", { tabelle: only, anzahl: most });
+    if (mine === turn && renewed(part, r)) redraw(box, () => show(r));
+  };
+  await part.refresh();
+  if (mine !== turn) return;
+  $("inhalt").replaceChildren(box);
+  parts = [part];
+}
 
 /** From one look for something new to the next, in milliseconds. */
 const LOOK = 3000;
