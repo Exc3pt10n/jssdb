@@ -472,8 +472,8 @@ function showOverview([page, , tiles, limits], chosen) {
   const reports = [...new Set(tiles.map(([name]) => name))];
   $("aktionen").replaceChildren(...limits.map(([of, label, kind]) =>
     el("div", { className: "merkmal schmal" }, el("strong", { textContent: label }), filterBox(reports, of, label, kind === "bereich", filters, go))));
-  $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide]) => {
-    const title = app.berichte.find(([n]) => n === name)?.[1] ?? name;
+  $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide, own]) => {
+    const title = own ?? app.berichte.find(([n]) => n === name)?.[1] ?? name;
     let body = el("div", { className: "leise", textContent: "Wird geladen …" });
     const about = el("p", { className: "leise" });
     const tile = el("section", { className: `kachel${wide ? " ganz" : ""}` },
