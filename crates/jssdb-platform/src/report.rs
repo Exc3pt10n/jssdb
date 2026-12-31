@@ -208,16 +208,13 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     let mut texts: Vec<_> = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
     let mut fields = fields.clone();
     let hierarchy = r.rows.iter().position(|(t, _)| p.hierarchies.contains_key(t));
-    let mut places = Vec::new();
-    if hierarchy.is_some() || r.subtotals {
-        let tree = match hierarchy {
-            Some(at) => Some((at, Tree::read(p, &r.rows[at].0, day, db)?, &fields[at], &texts[at])),
-            None => None,
-        };
-        let mut out = Arranged { rows, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new() };
-        out.add(lines, 0, (0, false))?;
-        (lines, places) = (out.lines, out.places);
-    }
+    let tree = match hierarchy {
+        Some(at) => Some((at, Tree::read(p, &r.rows[at].0, day, db)?, &fields[at], &texts[at])),
+        None => None,
+    };
+    let mut out = Arranged { rows, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new(), starts: Vec::new() };
+    out.add(lines, 0, (0, false))?;
+    let Arranged { mut lines, mut places, starts, .. } = out;
     if let Some(at) = hierarchy {
         fields[at] = Type::TEXT.field(&r.rows[at].0, true);
         texts[at] = HashMap::new();
@@ -225,7 +222,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         places.clear();
     }
     let mut measures = fields[all..].to_vec();
-    let mut layout = formula::Layout { across: r.column.is_some(), rows, lines: &mut lines, fields: &mut measures };
+    let mut layout = formula::Layout { across: r.column.is_some(), rows, starts: &starts, lines: &mut lines, fields: &mut measures };
     r.computed.iter().try_for_each(|c| layout.add(c))?;
     hidden.iter().for_each(|m| layout.remove(m));
     Ok(Pivot {
@@ -298,6 +295,9 @@ struct Arranged<'a> {
     tree: Option<(usize, Tree, &'a Field, &'a HashMap<String, String>)>,
     lines: Vec<Line>,
     places: Vec<(usize, bool)>,
+    /// Where lines begin that differ only in the last `Merkmal`. Their keys do not tell, because a
+    /// node and a value can have the same name.
+    starts: Vec<usize>,
 }
 
 impl Arranged<'_> {
@@ -307,6 +307,9 @@ impl Arranged<'_> {
             self.places.extend(lines.iter().map(|_| place));
             self.lines.extend(lines);
             return Ok(());
+        }
+        if depth + 1 == self.rows {
+            self.starts.push(self.lines.len());
         }
         let total = if self.subtotals { Some((lines[0].0[..depth].to_vec(), sum(lines.iter().map(|l| &l.1))?)) } else { None };
         let mut groups: Vec<Vec<Line>> = Vec::new();
