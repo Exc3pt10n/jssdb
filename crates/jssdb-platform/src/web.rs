@@ -479,12 +479,12 @@ impl Web {
 
     /// A report as `person` may see it, with what they chose for it.
     fn report<'a>(&self, r: &'a Request, person: &Person) -> Result<(Project, &'a str, Report, Pivot), Failure> {
-        let (p, db) = {
+        let (mut p, db) = {
             let app = self.app();
             (app.project.clone(), app.store.database().clone())
         };
         let name = r.value("name").ok_or(wrong("die Angabe 'name' fehlt".into()))?;
-        let reach = report_reach(&p, name, person)?;
+        let reach = report_reach(&mut p, name, person)?;
         let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?;
         let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
         Ok((p, name, shown, found))
@@ -534,9 +534,9 @@ impl Web {
             }
             // Only the sums of everything, for a tile.
             ("GET", "/api/gesamt") => {
-                let (p, db) = snapshot();
+                let (mut p, db) = snapshot();
                 let name = value("name")?;
-                let reach = report_reach(&p, name, person)?;
+                let reach = report_reach(&mut p, name, person)?;
                 let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?.total();
                 let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
                 let last = found.lines.len().checked_sub(1);
@@ -545,9 +545,10 @@ impl Web {
                     list(filters_text(&p, &shown).iter().map(|f| text(f))), list(found.measures.iter().enumerate().filter_map(one))))
             }
             ("GET", "/api/werte") => {
-                let (p, db) = snapshot();
+                let (mut p, db) = snapshot();
                 let name = value("name")?;
-                let (found, more) = values(&p, name, value("merkmal")?, &report_reach(&p, name, person)?, &db).map_err(wrong)?;
+                let reach = report_reach(&mut p, name, person)?;
+                let (found, more) = values(&p, name, value("merkmal")?, &reach, &db).map_err(wrong)?;
                 (JSON, format!("{{\"werte\":{},\"mehr\":{more}}}", list(found.iter().map(|(v, shown)| list([text(v), text(shown)])))))
             }
             ("GET", "/api/planung") => (JSON, self.mask(value("name")?, &version()?, person)?),
@@ -775,11 +776,10 @@ fn refused(e: Refused) -> Failure {
     }
 }
 
-fn report_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Failure> {
-    let reach = Rights::of(p, &person.roles).report(p, name);
-    if reach == Reach::Nothing || !p.reports.contains_key(name) {
-        return Err(hidden("den Bericht", name));
-    }
+/// Leaves in the report of `p` only the `Kennzahlen` that this person may see.
+fn report_reach(p: &mut Project, name: &str, person: &Person) -> Result<Reach, Failure> {
+    let (report, reach) = Rights::of(p, &person.roles).open(p, name).ok_or_else(|| hidden("den Bericht", name))?;
+    p.reports.insert(name.into(), report);
     Ok(reach)
 }
 

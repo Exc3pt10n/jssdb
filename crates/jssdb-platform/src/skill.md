@@ -282,6 +282,7 @@ rolle: vertrieb
 berichte: [absatz_bericht]   # oder alle
 planungen: [absatzplanung]   # oder alle: ansehen und ändern
 ansehen: []                  # Planungen, die man nur ansehen darf, oder alle
+verborgen: []                # Kennzahlen, die niemand sehen soll, etwa [marge]
 werte:                       # freiwillig: nur Zeilen mit diesen Werten
   produktgruppe: [Obst]
 laden: nein                  # ja: darf Daten laden

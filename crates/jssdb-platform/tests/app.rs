@@ -1640,6 +1640,66 @@ fn some_only_look_at_a_planning() {
 }
 
 #[test]
+fn figures_are_hidden_everywhere() {
+    let f = with_roles();
+    f.write("p/daten/a.csv", "produkt,region,monat,menge,marge\nA,Nord,1,1,777\nA,West,1,10,\nB,Nord,1,100,888\nB,West,2,1000,999\nC,Nord,1,,543\n");
+    f.change("p/tabellen/a_roh.yaml", "menge: ganzzahl", "menge: ganzzahl, marge: ganzzahl");
+    f.change("p/tabellen/a.yaml", "menge: ganzzahl", "menge: ganzzahl, marge: ganzzahl");
+    f.write("p/umrechnungen/a.sql", "SELECT produkt, region, monat, menge, marge FROM a_roh");
+    f.write("p/planungen/margenplan.yaml", "planung: margenplan\nbasis: s\nmerkmale: [produkt, monat]\nkennzahl: marge\nversionen: [plan]\n");
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [produkt]\naufriss: [monat]\nkennzahlen: [menge, marge]\nplan: {plan: [plan], margenplan: [plan]}\nabweichung: ja\n\
+        berechnet:\n  quote: {formel: marge / menge, bezeichnung: Quote}\n  doppelt: {formel: quote * 2}\n  halb: {formel: menge / 2}\n  rest: {formel: marge.plan - 1}\n\
+        diagramm: {art: linien, kennzahlen: [marge]}\nsortierung: {nach: quote, richtung: absteigend, hoechstens: 1}\n");
+    f.write("p/berichte/geheim.yaml", "bericht: geheim\nsicht: s\nzeilen: [region]\nkennzahlen: [marge]\n");
+    f.write("p/uebersichten/alle.yaml", "uebersicht: alle\nkacheln: [{bericht: summe, als: zahl}, geheim]\n");
+    f.write("p/rollen/ohne.yaml", "rolle: ohne\nberichte: alle\nplanungen: alle\nverborgen: [marge]\n");
+    f.write("p/rollen/nord.yaml", "rolle: nord\nberichte: [summe]\nverborgen: [marge]\nwerte: {gruppe: [Obst]}\n");
+    f.write("p/rollen/obst.yaml", "rolle: obst\nberichte: [summe]\nwerte: {gruppe: [Obst]}\n");
+    f.write("p/rollen/voll.yaml", "rolle: voll\nberichte: [summe]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let told = ask_tools(&f, &["ohne"], &[("bericht", "name", "summe"), ("bericht", "name", "geheim")]);
+    let users = [("max", "ohne"), ("eva", "ohne,obst"), ("ole", "ohne,voll"), ("ida", "nord,obst"), ("chef", "alles")];
+    let (addr, who) = served(&f, &users);
+    let get = |cookie: &str, path: &str| request(addr, "GET", path, cookie, "");
+    let secret = |text: &str| ["777", "888", "999", "543", "arge", "uote", "doppelt", "rest"].iter().any(|s| text.contains(s));
+    assert!(told[0].0.contains("menge") && !secret(&told[0].0), "{told:?}");
+    assert!(told[1].0.contains("nicht freigegeben. Freigegeben sind: summe"), "{told:?}");
+    // Obst shows the figure, but not for all rows, so the sum of both must not have it.
+    for person in [&who[0], &who[1]] {
+        for path in ["/api/app", "/api/bericht?name=summe", "/api/gesamt?name=summe", "/api/bericht?name=summe&zeile=monat", "/api/werte?name=summe&merkmal=produkt", "/api/export?name=summe&format=csv"] {
+            let (status, text) = get(person, path);
+            assert!(status == "200" && !secret(&text), "{path}: {text}");
+        }
+        let shown = get(person, "/api/bericht?name=summe").1;
+        assert!(shown.contains("halb") && shown.contains("1.100") && shown.contains("Abweichung"), "{shown}");
+        // C has nothing but the hidden figure.
+        assert!(!get(person, "/api/werte?name=summe&merkmal=produkt").1.contains("\"C\""));
+        for path in ["/api/bericht?name=summe&sortiert=marge", "/api/bericht?name=summe&sortiert=quote", "/api/bericht?name=summe&sortiert=marge+plan"] {
+            let (status, text) = get(person, path);
+            assert!(status == "400" && !text.contains("777"), "{text}");
+        }
+        for path in ["/api/bericht?name=geheim", "/api/gesamt?name=geheim", "/api/werte?name=geheim&merkmal=region", "/api/planung?name=margenplan&version=plan", "/api/vorlage?name=margenplan&version=plan"] {
+            assert_eq!(get(person, path).0, "403", "{path}");
+        }
+        assert_eq!(request(addr, "POST", "/api/planung", person, "name=margenplan&version=plan&merkmal=A&merkmal=1&gesehen=&neu=3").0, "403");
+        assert_eq!(get(person, "/api/planung?name=plan&version=plan").0, "200");
+    }
+    // Another role shows it for the same rows or for all.
+    for person in &who[2..] {
+        assert!(get(person, "/api/bericht?name=summe&sortiert=").1.contains("777"));
+    }
+    assert!(!get(&who[3], "/api/bericht?name=summe&sortiert=").1.contains("888"));
+
+    f.write("p/rollen/ohne.yaml", "rolle: ohne\nberichte: [geheim]\nplanungen: [margenplan]\nverborgen: [marge]\n");
+    f.write("p/rollen/voll.yaml", "rolle: voll\nberichte: [summe]\nverborgen: [marje, quote]\n");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    for part in ["ohne.yaml:2: im Bericht 'geheim' bleibt keine Kennzahl", "ohne.yaml:3: die Planung 'margenplan' plant, was", "voll.yaml:3: die Kennzahl 'marje' gibt es dort nicht, meinst du 'marge'"] {
+        assert!(e.contains(part), "{e}");
+    }
+    assert!(!e.contains("'quote'"), "{e}");
+}
+
+#[test]
 fn a_door_once_closed_stays_closed() {
     let f = with_roles();
     f.ok(&["ausfuehren", "@p"]);
