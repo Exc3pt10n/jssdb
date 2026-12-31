@@ -2,6 +2,8 @@
 
 mod common;
 use common::{db, names, rows, run};
+use jssdb_execution::{Backend, Limits, VectorOptions, execute};
+use jssdb_sql::compile;
 use jssdb_types::Error;
 
 #[test]
@@ -43,6 +45,26 @@ fn arithmetic_and_precedence() {
     // The sign of a negated zero is kept.
     assert_eq!(one("1 / -(x - 4)"), "-inf");
     assert_eq!(one("1 + NULL IS NULL"), "true");
+}
+
+#[test]
+fn values_in_place_of_null() {
+    let all = |e: &str| rows(&format!("SELECT {e} AS v FROM t ORDER BY id")).join(" ");
+    let n = all("n");
+    assert!(n.contains("NULL"));
+    assert_eq!(all("COALESCE(n, 0)"), n.replace("NULL", "0"));
+    assert_eq!(all("coalesce(NULL, n, id * 100)"), n.replacen("NULL", "200", 1));
+    assert_eq!(all("COALESCE(n)"), n);
+    // The type is the one of all values, as in CASE.
+    assert_eq!(rows("SELECT COALESCE(n, 0.5) AS v FROM t WHERE id <= 2 ORDER BY id"), ["10.0", "0.5"]);
+    assert_eq!(all("NULLIF(n, 30)"), n.replace("30", "NULL"));
+    assert_eq!(rows("SELECT id / NULLIF(id - 1, 0) AS v FROM t WHERE id <= 2 ORDER BY id"), ["NULL", "2"]);
+    assert_eq!(rows("SELECT COALESCE(SUM(n), 0) AS a, COALESCE((SELECT MAX(id) FROM t WHERE id > 99), -1) AS b FROM t WHERE id = 2"), ["0 -1"]);
+    assert_eq!(rows("SELECT COUNT(*) AS c FROM t GROUP BY COALESCE(n, 0) HAVING COUNT(*) > 1"), Vec::<String>::new());
+    for (sql, says) in [("COALESCE(n, 'a')", "cannot combine"), ("COALESCE()", "expression"), ("NULLIF(n)", ",")] {
+        let e = jssdb_sql::compile(&format!("SELECT {sql} FROM t"), &db()).unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+    }
 }
 
 #[test]
@@ -582,6 +604,29 @@ fn with_definitions() {
 }
 
 #[test]
+fn joined_texts() {
+    let one = |e: &str| rows(&format!("SELECT {e} AS v FROM t WHERE id = 1")).remove(0);
+    assert_eq!(one("'a' || 1 + 2 || TRUE || DATE '2027-01-31'"), "a3true2027-01-31");
+    assert_eq!(one("CAST(1.5 AS DECIMAL(9,2)) || ' EUR'"), "1.50 EUR");
+    assert_eq!(one("TIMESTAMP '2027-01-31 10:00:00.25'::VARCHAR"), "2027-01-31 10:00:00.25");
+    assert_eq!(one("1e20::VARCHAR || (0.0 * -1)::VARCHAR"), "1e+200.0");
+    assert_eq!(one("'a' || NULL"), "NULL");
+    assert_eq!(one("concat('a', NULL, 7)"), "a7");
+    // `||` binds stronger than comparisons.
+    assert_eq!(one("'a' || 'b' = 'ab' AND 'a' || 'b' LIKE 'a_' AND 'a' || 'b' IN ('ab')"), "true");
+}
+
+#[test]
+fn texts_that_double_fail_before_the_memory_ends() {
+    let doubled = |n: usize| (0..n).fold("SELECT g AS s FROM t".to_string(), |q, _| format!("SELECT s || s AS s FROM ({q}) q"));
+    assert_eq!(rows(&format!("SELECT max(strlen(s)) AS v FROM ({}) q", doubled(10))), ["1024"]);
+    let d = db();
+    let plan = jssdb_jqir::validate(compile(&doubled(30), &d).unwrap().plan, &d).unwrap();
+    let e = execute(&plan, &d, Backend::Vectorized(VectorOptions::default()), Limits::default()).unwrap_err();
+    assert!(e.to_string().contains("joins texts to more than"), "{e}");
+}
+
+#[test]
 fn substrings() {
     let one = |e: &str| rows(&format!("SELECT {e} AS v FROM t WHERE id = 1")).remove(0);
     assert_eq!(one("substring('größer' FROM 3 FOR 2)"), "öß");
@@ -589,4 +634,30 @@ fn substrings() {
     assert_eq!(one("substr('ab' FROM 9) = ''"), "true");
     assert_eq!(one("substring(CAST(NULL AS VARCHAR), 1, 1)"), "NULL");
     assert_eq!(rows("SELECT id FROM t WHERE substring(g, 1, 1) IN ('b', 'c')"), ["2", "5"]);
+}
+
+#[test]
+fn recursive_definitions() {
+    let numbers = "WITH RECURSIVE r(n) AS (SELECT 1 FROM t WHERE id = 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5)";
+    assert_eq!(rows(&format!("{numbers} SELECT n FROM r ORDER BY n")), ["1", "2", "3", "4", "5"]);
+    // It is computed once, whatever reads it, also in a subquery.
+    assert_eq!(rows(&format!("{numbers} SELECT COUNT(*) AS c, SUM(a.n) AS s FROM r AS a JOIN r AS b ON a.n = b.n WHERE a.n IN (SELECT n FROM r WHERE n > 2)")), ["3 12"]);
+    // A tree: 1 has 2 and 3, 3 has 4. Every node with all that is below it.
+    let edges = "e(a, b) AS (SELECT CASE id WHEN 4 THEN 3 ELSE 1 END, id FROM t WHERE id BETWEEN 2 AND 4)";
+    let q = format!("WITH RECURSIVE {edges}, below(top, node, depth) AS (SELECT a, b, 1 FROM e UNION ALL SELECT r.top, e.b, r.depth + 1 FROM below AS r JOIN e ON e.a = r.node) SELECT * FROM below ORDER BY 1, 2");
+    assert_eq!(rows(&q), ["1 2 1", "1 3 1", "1 4 2", "3 4 1"]);
+    // A circle ends if repeated rows are dropped, and is an error if not.
+    let circle = |all: &str| format!("WITH RECURSIVE c AS (SELECT 1 AS n FROM t WHERE id = 1 UNION {all} SELECT CASE WHEN n = 3 THEN 1 ELSE n + 1 END FROM c) SELECT SUM(n) AS s FROM c");
+    assert_eq!(rows(&circle("")), ["6"]);
+    let q = compile(&circle("ALL"), &db()).unwrap();
+    let plan = jssdb_jqir::validate(q.plan, &db()).unwrap();
+    let e = jssdb_execution::execute(&plan, &db(), jssdb_execution::Backend::Vectorized(Default::default()), Default::default()).unwrap_err();
+    assert!(e.to_string().contains("did not end after"), "{e}");
+    // Texts and NULLs, nothing at all in the first part, and a second recursion that reads the first.
+    let q = "WITH RECURSIVE a(id, g) AS (SELECT id, g FROM t WHERE id = 1 UNION ALL SELECT a.id + 1, t.g FROM a JOIN t ON t.id = a.id + 1), \
+             b AS (SELECT id FROM a WHERE id > 99 UNION SELECT id + 1 FROM b) SELECT a.g FROM a LEFT JOIN b ON a.id = b.id ORDER BY a.id";
+    assert_eq!(rows(q), rows("SELECT g FROM t ORDER BY id"));
+    // The word alone is a name, and a definition need not be recursive.
+    assert_eq!(rows("WITH recursive AS (SELECT id FROM t WHERE id = 1) SELECT * FROM recursive"), ["1"]);
+    assert_eq!(rows("WITH RECURSIVE a AS (SELECT id FROM t WHERE id = 1) SELECT id FROM a"), ["1"]);
 }

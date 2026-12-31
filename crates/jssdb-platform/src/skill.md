@@ -98,7 +98,7 @@ art: rohdaten
 datei: daten/absatz.csv
 trennzeichen: ";"            # sonst ","
 dezimalzeichen: ","          # sonst "."
-datumsformat: TT.MM.JJJJ     # sonst JJJJ-MM-TT; auch TT/MM/JJJJ, MM/TT/JJJJ; Monate: MM.JJJJ, MM/JJJJ, JJJJ-MM
+datumsformat: TT.MM.JJJJ     # sonst JJJJ-MM-TT oder 20270131; auch TT/MM/JJJJ, MM/TT/JJJJ; Monate: MM.JJJJ, MM/JJJJ, JJJJ-MM
 zeichensatz: windows-1252    # sonst utf-8
 falsche_zeilen: aussortieren # sonst abbrechen; aussortierte stehen in plattform_fehler
 felder:
@@ -119,6 +119,8 @@ felder:
 ```
 
 **Mehrere Dateien einer Art:** `datei: daten/absatz_*.csv` lädt jede passende Datei als eigene Lieferung, in der Reihenfolge der Namen. `jahr: {typ: ganzzahl, aus_dateiname: ja}` in `felder` nimmt den Text, für den `*` steht.
+
+**Enthält eine Datei jedes Mal alles**, etwa ein Tabellenabzug, gehört `lieferung: vollstaendig` dazu. Sonst bleiben gelöschte Zeilen stehen.
 
 **Monate nebeneinander** werden beim Lesen zu Zeilen, also kein `UNION ALL`. Beide Felder stehen auch in `felder`:
 
@@ -199,7 +201,7 @@ FROM absatz_roh GROUP BY 1, 2
 SELECT produkt, produktname, produktgruppe FROM produkte_roh
 ```
 
-`COALESCE` und `NULLIF` gibt es nicht. Nimm `CASE WHEN x IS NULL THEN 0 ELSE x END`.
+`COALESCE(x, 0)` ersetzt leere Werte, `a || '-' || b` verbindet Texte, Zahlen und Daten zu einem Text.
 
 Text wird auch mit `CAST` nicht zur Zahl oder zum Datum. Gib der Spalte in den Rohdaten den richtigen Typ. Monate wie `01.2027` sind dort `typ: datum` mit `datumsformat: MM.JJJJ`, `EXTRACT` wie oben macht daraus 202701.
 
@@ -210,6 +212,8 @@ Text wird auch mit `CAST` nicht zur Zahl oder zum Datum. Gib der Spalte in den R
 sicht: absatz_sicht
 vereint: [absatz]            # mehrere möglich; fehlende Spalten bleiben leer
 ```
+
+Ändern sich Stammdaten, Hierarchien oder Beziehungen (Abteilung, Stelle, Person) mit der Zeit, zeigt ein Bericht verschiedene Stichtage oder nimmt eine Rolle ihre Werte aus einer Tabelle, dann lies zuerst `stichtage.md` in diesem Ordner.
 
 **Hierarchie** (freiwillig): Knoten über den Werten eines Merkmals. Frag den Nutzer nach der Gliederung.
 
@@ -223,20 +227,10 @@ baum:
     - B                      # Wert direkt unter Lebensmittel
 ```
 
-Statt `baum` geht `tabelle: NAME`, ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`. Ändert sich der Baum mit der Zeit, ist der Schlüssel `[knoten, gueltig_ab]` mit einem `datum`.
-Im Bericht steht die Hierarchie statt des Merkmals in den Zeilen: `zeilen: [sortiment]`. In einer Rolle erlaubt `werte: {sortiment: [Obst]}` alles unter dem Knoten, nur mit `baum`. Was fehlt, steht unter `(nicht zugeordnet)`.
+Statt `baum` geht `tabelle: NAME`, ein Bestand mit `schluessel: [knoten]` und `felder: [eltern]` oder `[eltern, bezeichnung]`, alle `text`.
+Im Bericht steht die Hierarchie statt des Merkmals in den Zeilen: `zeilen: [sortiment]`. In einer Rolle erlaubt `werte: {sortiment: [Obst]}` alles unter dem Knoten. Was fehlt, steht unter `(nicht zugeordnet)`.
 
-**Struktur** (freiwillig): Zeilen in eigener Reihenfolge, jede mit einer Auswahl oder einer Formel, etwa eine Gewinn- und Verlustrechnung. Im Bericht: `zeilen: [ergebnis]`.
-
-```yaml
-struktur: ergebnis           # strukturen/ergebnis.yaml
-umfang: {kontoart: [E, A]}   # freiwillig: nur diese Zeilen. Was darin keine Auswahl trifft, steht unter (nicht zugeordnet)
-einzeln: konto               # freiwillig: aufklappbar unter jeder Zeile
-zeilen:
-  umsatz: {bezeichnung: Umsatz, auswahl: {konto: {von: 4000, bis: 4999}}, vorzeichen: umgekehrt}
-  kosten: {auswahl: [{konto: 5000}, {konto: 6000, bereich: IT}]}   # eine der Auswahlen genügt
-  marge: {formel: 100 * (umsatz - kosten) / umsatz, nachkommastellen: 1, einheit: "%"}
-```
+**Struktur** (freiwillig): Zeilen in eigener Reihenfolge, mit Zwischensummen und Formeln, etwa eine Gewinn- und Verlustrechnung. Lies dann zuerst `strukturen.md` in diesem Ordner.
 
 **Bericht:** Felder der Stammdaten stehen zur Verfügung, als stünden sie in der Sicht.
 
@@ -277,8 +271,6 @@ kacheln:
 ```
 
 **Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. `alle_sekunden: 10` holt dazwischen neue Zeilen für Tabellen mit `neu_ab`. Er wirkt nur, solange `jssdb app starten .` läuft.
-
-Gelten Stammdaten nur für eine Zeit, ist der Schlüssel `[produkt, gueltig_ab]` mit `gueltig_ab` als Merkmal vom Typ `datum`. Berichte nehmen den Stand von heute oder den von `stichtag: 2027-01-31`.
 
 ## Vorsicht
 

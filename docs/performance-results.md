@@ -317,6 +317,18 @@ time. The first `INSERT ... SELECT` of a whole row took 264 ms instead of 53, as
 Entries of the platform's planning (`measure_planning`, 5M rows, four runs of each program in turn) take as long as before: medians of
 20.1 to 23.0 ms against 19.3 to 22.9 with all sums anew, and 11.7 to 13.0 against 11.5 to 12.3 with the sums of the actual values kept.
 
+## Smaller build sides and faster LIKE
+
+31 December 2026, a cloud machine with 4 threads, TPC-H-like queries at scale 1, medians in ms. The columns before and now come from
+separate runs on a noisy machine, so differences below about 20 % say nothing.
+
+| | Before | Now | DuckDB, both runs |
+|---|--:|--:|--:|
+| `LIKE '%a%b%'` over 1.5M plain texts | 77 | 13 | |
+| q13 (left join of a small with a large table) | 168 | 33 | 84, 79 |
+| q21 (`EXISTS` over the largest table) | 144 | 95 | 87, 84 |
+| all 22 queries | 1122 | 944 | 1057, 974 |
+
 ## Estimates
 
 `estimates.txt`; q-error of 18 queries: median 1.01, 90th percentile 13 from samples, 2.3 with

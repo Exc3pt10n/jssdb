@@ -17,7 +17,7 @@ const ACTUAL: &str = "ist";
 pub const CURRENT: &str = "aktuell";
 
 /// Put something in the place of every `:name`. `Err` has the line of a name without a value.
-fn fill(sql: &str, value: impl Fn(&str) -> Option<String>) -> Result<String, (usize, String)> {
+pub fn fill(sql: &str, value: impl Fn(&str) -> Option<String>) -> Result<String, (usize, String)> {
     let mut out = String::new();
     let mut rest = sql;
     while let Some(c) = rest.chars().next() {

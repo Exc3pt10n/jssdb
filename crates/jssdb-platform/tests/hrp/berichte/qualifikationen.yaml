@@ -1,0 +1,11 @@
+bericht: qualifikationen
+titel: Qualifikationen nach Organisation
+sicht: abgleich
+stichtag: waehlbar
+zeilen: [organisation]
+aufriss: [planstelle, stelle, person, qualifikation, orgeinheit]
+kennzahlen: [personen, verlangt, erfuellt]
+berechnet:
+  luecken: {formel: verlangt - erfuellt, nachkommastellen: 0, bezeichnung: Lücken}
+  grad: {formel: 100 * erfuellt / verlangt, nachkommastellen: 1, einheit: "%", bezeichnung: Erfüllungsgrad}
+zwischensummen: ja

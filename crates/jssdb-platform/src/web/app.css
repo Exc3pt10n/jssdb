@@ -51,6 +51,7 @@ summary { cursor: pointer; width: fit-content; }
 .merkmal strong, .filter summary { padding-top: 5px; }
 #aktionen .filter form { flex-wrap: wrap; align-items: center; margin-top: 6px; }
 .filter .werte { flex-basis: 100%; max-height: 180px; overflow: auto; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.filter .werte.baum { flex-flow: column nowrap; }
 .funktionen { flex-basis: 100%; }
 #aktionen .funktionen form { flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 8px; }
 #verbindung { margin: 10px 0 0; }
@@ -145,6 +146,7 @@ td.kommentiert { background: linear-gradient(225deg, var(--akzent) 7px, transpar
   nav { border-right: 0; border-bottom: 1px solid var(--linie); }
   main { padding: 18px 14px; }
 }
+.tag { align-self: flex-start; display: inline-flex; align-items: center; gap: 8px; }
 .protokoll td { vertical-align: top; }
 .protokoll td.links { text-align: left; }
 .protokoll pre { margin: 6px 0; font-size: 12px; white-space: pre-wrap; }

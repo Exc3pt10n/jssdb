@@ -1,0 +1,6 @@
+tabelle: planstellen
+art: bestand
+schluessel: [planstelle, gueltig_ab]
+felder: [gueltig_bis, planstelle_name]
+gilt: {von: gueltig_ab, bis: gueltig_bis}
+aus: umrechnungen/planstellen.sql
