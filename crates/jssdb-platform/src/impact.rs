@@ -142,7 +142,7 @@ pub fn report((old, old_files): (&Project, &Files), (new, new_files): (&Project,
             }
         }
     }
-    for (what, names) in [(What::Hierarchy, old.hierarchies.keys().collect::<Vec<_>>()), (What::Rates, old.rates.keys().collect())] {
+    for (what, names) in [What::Hierarchy, What::Structure, What::Rates].map(|w| (w, old.names(w))) {
         for name in names {
             let part = Part::new(what, name);
             let file = format!("{}/{name}.yaml", what.folder());
