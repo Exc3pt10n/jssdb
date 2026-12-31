@@ -5,7 +5,7 @@ use crate::access::{Reach, literal};
 use crate::csv::{self, Format};
 use crate::database::{output, query};
 use crate::model::{Function, Journal, Planning, Project};
-use crate::planning::{self, Actual, Done, Key, LOCKED, Refused};
+use crate::planning::{self, Actual, Done, Key, Refused};
 use jssdb_persist::Store;
 use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType, Field, Meaning, Value};
@@ -191,53 +191,24 @@ pub fn run(p: &Project, call: &Call, actual: &Actual, reach: &Reach, store: &mut
     let number = at(&measure.name)?;
     let show = |key: &Key| traits.iter().zip(&key.0).map(|(f, v)| f.show(v)).collect::<Vec<_>>().join(", ");
 
-    let locks = crate::locks::Locks::read(name, plan, call.version, db);
     let mut new = BTreeMap::new();
-    let (mut locked, mut beyond) = (0, 0);
     for row in &r.rows {
         if row[number] == Value::Null {
             continue;
         }
         let key = Key(places.iter().map(|i| row[*i].clone()).collect());
-        // Other tables than those of the planning do not know the rights.
-        if !gate.admits(&key.0) {
-            beyond += 1;
-            continue;
-        }
-        let v = rounded(&row[number], &r.schema.fields[number], measure).ok_or_else(|| format!("der Wert für {} ist zu groß", show(&key)))?;
-        if new.contains_key(&key) {
+        // Other tables than those of the planning do not know the rights, and what is beyond them
+        // must not be told.
+        let v = rounded(&row[number], &r.schema.fields[number], measure);
+        let v = if gate.admits(&key.0) { v.ok_or_else(|| format!("der Wert für {} ist zu groß", show(&key)))? } else { 0 };
+        if new.contains_key(&key) && gate.admits(&key.0) {
             return Err(Refused::Wrong(format!("die Funktion liefert für {} mehrere Werte. Sie muss sie mit GROUP BY zusammenfassen", show(&key))));
         }
         new.insert(key, v);
     }
-    let mut entries = Vec::new();
-    for (key, v) in &new {
-        let difference = v.checked_sub(planned.get(key).copied().unwrap_or(0)).ok_or("ein Wert ist zu groß".to_string())?;
-        if difference == 0 {
-            continue;
-        }
-        if locks.holds(&key.0) {
-            locked += 1;
-        } else {
-            entries.push((key.0.clone(), difference, *v));
-        }
-    }
-    if entries.is_empty() && locked > 0 {
-        return Err(Refused::Wrong(LOCKED.into()));
-    }
-    // With more, the form could not be shown any longer, and nobody could take it back.
-    planning::fits_form(actual.sums.keys().chain(planned.keys()).map(|k| &k.0).chain(entries.iter().map(|e| &e.0)), traits.len())?;
-    if !entries.is_empty() {
-        planning::append(name, call.version, &entries, call.user, store)?;
-    }
-    let mut message = format!("{}: geänderte Werte: {}.", f.label, entries.len());
-    if locked > 0 {
-        message.push_str(&format!(" Gesperrt und deshalb geblieben: {locked}."));
-    }
-    if beyond > 0 {
-        message.push_str(" Werte außerhalb deiner Rechte sind geblieben.");
-    }
-    Ok(Done { message, entries })
+    let mut done = planning::set(name, plan, call.version, &new, (&planned, actual), &gate, call.user, store)?;
+    done.message.insert_str(0, &format!("{}: ", f.label));
+    Ok(done)
 }
 
 /// The columns that the query of a function works with: the `Merkmale` and the `Kennzahl`.
