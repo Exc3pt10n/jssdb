@@ -9,7 +9,7 @@ use crate::assistant::Assistant;
 use crate::report::as_text;
 use jssdb_types::time::parse_date;
 use crate::tls::Tls;
-use crate::users::{User, Users, guarded, hash, new_password, user_name};
+use crate::users::{User, Users, guarded, hash, new_password, refuse_foreign, user_name};
 use crate::runs::{Run, now, past, show_time, user};
 use crate::ship;
 use crate::source::fits;
@@ -183,6 +183,13 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if authority.is_some() && !connects && positional.first() != Some(&"ausliefern") {
         return Err("--ca gehört nur zu 'ausliefern' und 'quelle PROJEKT NAME ADRESSE'".into());
     }
+    // The others only read files that are no secrets.
+    let folders = match positional[..] {
+        [] | ["pruefen" | "ausliefern", ..] => &[][..],
+        ["sichern" | "wiederherstellen", ..] => &positional[1..],
+        _ => &positional[1..positional.len().min(2)],
+    };
+    folders.iter().map(Path::new).chain(data.as_deref().map(Path::new)).try_for_each(refuse_foreign)?;
     match positional[..] {
         [] => say(out, USAGE),
         ["vorschlag", project, table] if source.is_some() => {

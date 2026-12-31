@@ -1,0 +1,9 @@
+bericht: umsatz_warengruppe
+titel: Umsatz nach Warengruppe
+sicht: vertrieb
+zeilen: [warengruppe]
+spalten: jahr
+aufriss: [artikel_nr, region, kunde]
+kennzahlen: [umsatz, einsatz]
+berechnet:
+  marge: {formel: 100 * (umsatz - einsatz) / umsatz, nachkommastellen: 1, einheit: "%", bezeichnung: Marge}

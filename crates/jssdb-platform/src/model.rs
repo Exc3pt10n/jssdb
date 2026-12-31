@@ -1655,7 +1655,9 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         if let Some(c) = r.one_of("dezimalzeichen", &[(",", ','), (".", '.')]) {
             t.format.decimal = c;
         }
-        let dates = crate::csv::DateFormat::ALL.map(|d| (d.name(), d));
+        let mut dates = crate::csv::DateFormat::ALL.map(|d| (d.name(), d)).to_vec();
+        // The default reads both.
+        dates.push(("JJJJMMTT", crate::csv::DateFormat::Iso));
         t.format.date = r.one_of("datumsformat", &dates).unwrap_or(t.format.date);
         t.format.latin = r.one_of("zeichensatz", &[("utf-8", false), ("windows-1252", true)]).unwrap_or(false);
         t.whole = r.one_of("lieferung", &[("ergaenzend", false), ("vollstaendig", true)]).unwrap_or(false);

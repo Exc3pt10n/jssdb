@@ -1,0 +1,4 @@
+merkmal: warengruppe
+typ: text
+bezeichnung: "Warengruppe"
+erlaubt: [Espresso, Filterkaffee, Tee, Zubehör]

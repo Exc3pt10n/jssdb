@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JSSDB: erste Schritte</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.6 "Segoe UI", system-ui, sans-serif; max-width: 44rem; margin: 2.5rem auto; padding: 0 1.25rem; }
+  h1 { font-size: 1.7rem; margin-bottom: .2rem; }
+  h2 { font-size: 1.2rem; margin-top: 2.2rem; }
+  .fassung { opacity: .7; margin-top: 0; font-size: .9rem; }
+  code { font-family: Consolas, monospace; font-size: .95em; }
+  .satz { border-left: 3px solid #2f7d6b; padding: .5rem 1rem; margin: 1rem 0; background: #2f7d6b1a; }
+  table { border-collapse: collapse; }
+  th, td { padding: .25rem 1.2rem .25rem 0; text-align: right; font-variant-numeric: tabular-nums; }
+  th:first-child, td:first-child { text-align: left; }
+  tr:last-child td, th { font-weight: 600; }
+  li { margin: .35rem 0; }
+</style>
+</head>
+<body>
+<h1>JSSDB: erste Schritte</h1>
+<p class="fassung">@FASSUNG@</p>
+
+<p>JSSDB ist ein Forschungsprototyp. Bewahre von Daten, die du brauchst, immer das Original auf.</p>
+
+<h2>Mit AICA ausprobieren</h2>
+<p>Du brauchst AICA ab Fassung 0.60.0 mit einem Sprachmodell. Alle Daten im Beispiel sind erfunden.</p>
+<ol>
+  <li><b>AICA neu starten</b>, falls es während der Installation lief. Erst dann findet es JSSDB.</li>
+  <li>In AICA oben links <b>Ordner öffnen</b> und den Ordner <code>JSSDB-Beispiel</code> in deinem Benutzerordner wählen
+    (<code>C:\Users\DEIN-NAME\JSSDB-Beispiel</code>).</li>
+  <li>AICA fragt, ob es die Anleitungen von JSSDB in diesem Projekt verwenden darf. Erlaube es, denn ohne sie kennt das
+    Modell das Format nicht.</li>
+  <li>Gib ein:
+    <div class="satz">Lade die Daten in JSSDB und zeig mir den Umsatz nach Warengruppe.</div>
+    Vor dem Laden fragt AICA nach.</li>
+</ol>
+<p>Diese Umsätze müssen herauskommen:</p>
+<table>
+  <tr><th>Warengruppe</th><th>2025</th><th>2026</th></tr>
+  <tr><td>Espresso</td><td>23.340,20 €</td><td>28.604,80 €</td></tr>
+  <tr><td>Filterkaffee</td><td>25.216,00 €</td><td>28.062,80 €</td></tr>
+  <tr><td>Tee</td><td>14.203,80 €</td><td>18.324,80 €</td></tr>
+  <tr><td>Zubehör</td><td>13.872,30 €</td><td>12.460,00 €</td></tr>
+  <tr><td>Summe</td><td>76.632,30 €</td><td>87.452,40 €</td></tr>
+</table>
+<p>Danach lässt du AICA etwas Neues bauen. Die Kosten liegen schon im Ordner, gehören aber noch nicht zum Modell:</p>
+<div class="satz">Nimm daten/Kosten_2026.csv in das Modell auf und bau mir ein Dashboard mit Umsatz, Wareneinsatz, Kosten und
+  Ergebnis je Monat für 2026.</div>
+
+<h2>Dashboard und Planung im Browser</h2>
+<ol>
+  <li>Im Startmenü unter JSSDB <b>Beispiel im Browser starten</b> wählen. Ein schwarzes Fenster geht auf. Es muss offen bleiben.</li>
+  <li>Im Browser <a href="http://127.0.0.1:4080">http://127.0.0.1:4080</a> öffnen. Die Seite ist nur auf diesem Rechner erreichbar.</li>
+  <li>Sind noch keine Daten da, lädt sie <b>Modell und Daten laden</b>.</li>
+</ol>
+<p>Solange das Fenster offen ist, kann AICA in diesem Projekt keine Daten laden. Schließe es vorher.</p>
+
+<h2>Mit eigenen Daten</h2>
+<p>Leg eine CSV-, Excel- oder Parquet-Datei in einen neuen Ordner, öffne ihn in AICA und schreib zum Beispiel:</p>
+<div class="satz">Leg mit JSSDB ein Datenmodell für umsatz.xlsx an und zeig mir den Umsatz je Kunde und Monat.</div>
+<p>Läuft dein Sprachmodell in der Cloud, gehen Daten, die es liest, dorthin.</p>
+
+<h2>Wenn AICA JSSDB nicht findet</h2>
+<p>Öffne ein <b>neues</b> Terminal und gib <code>jssdb version</code> ein. Kommt dort die Zeile, die oben auf dieser Seite steht,
+  dann starte AICA noch einmal neu. Kommt sie nicht, hilft einmal ab- und wieder anmelden.</p>
+
+<h2>Neue Fassung und Deinstallieren</h2>
+<p>Eine neue Fassung installierst du einfach darüber. Die Anleitung für AICA erneuert danach in jedem Projekt
+  <code>jssdb app anleitung ORDNER</code>.</p>
+<p>Deinstallieren geht unter Windows-Einstellungen, Apps, Installierte Apps, JSSDB. Entfernt werden das Programm und sein Eintrag im
+  Suchpfad. <b>Deine Projekte und Datenbanken bleiben</b>, auch der Ordner <code>JSSDB-Beispiel</code>. Den kannst du selbst löschen.</p>
+
+<h2>Lizenz</h2>
+<p>JSSDB steht unter der <a href="LICENSE.txt">GNU AGPL, Version 3</a>. Der Quelltext dieser Fassung:
+  <a href="https://github.com/Exc3pt10n/jssdb/tree/@COMMIT@">github.com/Exc3pt10n/jssdb, Stand @COMMIT@</a>.
+  Die Lizenzen der enthaltenen Bibliotheken stehen in <a href="Lizenzen-Dritter.txt">Lizenzen-Dritter.txt</a>.</p>
+</body>
+</html>
