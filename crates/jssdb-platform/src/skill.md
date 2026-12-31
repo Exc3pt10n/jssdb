@@ -59,15 +59,18 @@ merkmal: produktgruppe
 typ: text
 ```
 
+Haben zwei Stammdaten eine gleichnamige Spalte, etwa `land` bei `kunde` und `lieferant`, dann meint `land` nur eine davon, und `pruefen` gibt einen Hinweis. Für die andere: Merkmal `lieferland` mit `attribut: {von: lieferant, feld: land}`, ohne `typ`, `stammdaten` und `text`.
+
 **Jahr und Quartal** folgen aus dem Monat oder einem Datum. Rechne sie nicht in jeder Umrechnung aus:
 
 ```yaml
 # merkmale/jahr.yaml
 merkmal: jahr
 zeit: {aus: monat, teil: jahr}   # teil: jahr, quartal (20271), monat (nur aus einem Datum), kalenderquartal (1 bis 4), kalendermonat (1 bis 12)
+                                 # aus einem Zeitpunkt auch tag, stunde (0 bis 23) und wochentag (1 = Montag)
 ```
 
-`monat` braucht dafür `erlaubt: monate`. Danach kennen Berichte, Filter, Rollen und Planungen auf jeder Sicht mit `monat` auch `jahr`. Eine Planung nach `monat` lässt sich so nach `jahr` neben dem Ist zeigen.
+Ein Geschäftsjahr ab April ist `zeit: {aus: monat, teil: jahr, beginnt: 4}`, dazu `benannt_nach: ende`, wenn es nach dem Jahr heißt, in dem es endet. Frag den Nutzer danach. `monat` braucht `erlaubt: monate`. Danach kennen Berichte, Filter, Rollen und Planungen auf jeder Sicht mit `monat` auch `jahr`. Eine Planung nach `monat` lässt sich so nach `jahr` neben dem Ist zeigen.
 
 **Rohdaten:** jede Lieferung, wie sie kam. Eine Datei, eine Tabelle.
 
@@ -140,6 +143,10 @@ regeln:                      # freiwillig: SQL-Bedingungen für jede Zeile
   menge_positiv: {bedingung: menge >= 0, bei_verstoss: warnen}   # sonst abbrechen
 aus: umrechnungen/absatz.sql
 ```
+
+Kennzahlen werden summiert. Bei Beständen, Preisen, Temperaturen und Spitzenwerten ist das falsch, dort steht `zusammenfassen`: `durchschnitt`, `maximum` oder `minimum` über alle Zeilen, oder über ein Merkmal, etwa `{letzter: tag}` für einen Bestand und `{maximum: zeitpunkt}` für die Spitze einer Anlage aus mehreren Zählern. `{verschiedene: person}` zählt jede Person einmal, im SQL steht dann `1 AS personen`. Frag den Nutzer, wenn es nicht klar ist. Planen und `kumuliert` gehen damit nicht.
+
+Haben die Zeilen einer Kennzahl verschiedene Einheiten oder Währungen, dann steht dort `einheit: {merkmal: mengeneinheit}` mit dem Merkmal, das sie nennt, auch aus Stammdaten. Im Bericht steht dann `*`, wo sonst verschiedene Einheiten summiert würden. Umgerechnet wird nur im SQL der Tabelle.
 
 ```yaml
 # tabellen/produkte.yaml
@@ -263,9 +270,9 @@ SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FR
 ```
 
 Die Abfrage liefert genau die Merkmale der Planung und ihre Kennzahl, höchstens eine Zeile je Kombination. `ist`, `aktuell` (die Version, die der Nutzer gerade bearbeitet) und jede Version unter ihrem Namen sind Tabellen mit diesen Spalten. Andere Tabellen des Modells gehen auch, aber ohne die Rechte des Nutzers.
-Was die Abfrage nicht liefert, bleibt. Die Plattform rundet das Ergebnis auf die Stellen der Kennzahl. Ganzzahl durch Ganzzahl schneidet ab, teile dann durch `100.0`.
+Was die Abfrage nicht liefert, bleibt. Gerundet wird auf die Stellen der Kennzahl. Ganzzahl durch Ganzzahl schneidet ab, teile dann durch `100.0`.
 
-**Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. `alle_sekunden: 10` holt dazwischen nur neue Zeilen aus Datenbanktabellen mit `neu_ab`; alles andere wartet auf den nächsten ganzen Lauf. Er wirkt nur, solange `jssdb app starten .` läuft.
+**Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. `alle_sekunden: 10` holt dazwischen neue Zeilen für Tabellen mit `neu_ab`. Er wirkt nur, solange `jssdb app starten .` läuft.
 
 **Rolle** (freiwillig): was jemand sehen und tun darf. Was keine Rolle erlaubt, ist verboten. Die Rolle `alles` gibt es immer.
 
@@ -277,8 +284,8 @@ planungen: [absatzplanung]   # oder alle
 werte:                       # freiwillig: nur Zeilen mit diesen Werten
   produktgruppe: [Obst]
 laden: nein                  # ja: darf Daten laden
-freigeben: nein              # ja: darf Planungen freigeben, die die Rolle ganz sieht
-sperren: nein                # ja: darf Planungen sperren, die die Rolle ganz sieht
+freigeben: nein              # ja: darf Planungen freigeben, die sie ganz sieht
+sperren: nein                # ebenso
 ```
 
 Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vertrieb`. Der Befehl zeigt ein Passwort, das nicht in den Chat gehört. Lies nie den Ordner `zugang/`.

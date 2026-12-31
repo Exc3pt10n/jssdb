@@ -56,9 +56,9 @@ pub fn csv(p: &Project, of: &Report, r: &Pivot) -> String {
         out.push_str("\r\n");
     };
     line(headings(p, of, r));
-    for (keys, cells) in &r.lines {
-        let number = |(f, v): (&Field, &Value)| if *v == Value::Null { String::new() } else { f.show(v).replace('.', ",") };
-        line(r.head(keys).into_iter().chain(r.measures.iter().cycle().zip(cells).map(number)).collect());
+    for (n, (keys, cells)) in r.lines.iter().enumerate() {
+        let number = |(i, (f, v)): (usize, (&Field, &Value))| if let Err(instead) = r.unit(n, i) { instead.into() } else if *v == Value::Null { String::new() } else { f.show(v).replace('.', ",") };
+        line(r.head(keys).into_iter().chain(r.measures.iter().cycle().zip(cells).enumerate().map(number)).collect());
     }
     out
 }
@@ -94,6 +94,13 @@ fn write(p: &Project, of: &Report, r: &Pivot) -> Result<Vec<u8>, XlsxError> {
         }
         for (i, (f, v)) in r.measures.iter().cycle().zip(cells).enumerate() {
             let column = at(r.rows.len() + i)?;
+            let unit = match r.unit(n, i) {
+                Ok(unit) => unit.map_or(String::new(), |u| format!(" \"{}\"", u.replace('"', ""))),
+                Err(instead) => {
+                    sheet.write_string(row, column, instead)?;
+                    continue;
+                }
+            };
             let (number, format) = match (v, f.meaning) {
                 (Value::Int64(v), Meaning::Decimal(places)) => {
                     let format = if places == 0 { "#,##0".into() } else { format!("#,##0.{}", "0".repeat(places.into())) };
@@ -107,7 +114,7 @@ fn write(p: &Project, of: &Report, r: &Pivot) -> Result<Vec<u8>, XlsxError> {
                     continue;
                 }
             };
-            sheet.write_number_with_format(row, column, number, &bold(Format::new().set_num_format(format)))?;
+            sheet.write_number_with_format(row, column, number, &bold(Format::new().set_num_format(format + &unit)))?;
         }
     }
     sheet.set_freeze_panes(1, at(r.rows.len())?)?;

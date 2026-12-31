@@ -199,7 +199,7 @@ fn next_year() -> Folder {
 
 #[test]
 fn a_planning_has_its_own_months() {
-    use jssdb_platform::{Done, spread};
+    use jssdb_platform::{Done, spread, take_back};
     use jssdb_types::Value;
     let f = next_year();
     f.ok(&["ausfuehren", "@p"]);
@@ -227,6 +227,9 @@ fn a_planning_has_its_own_months() {
     }
     assert_eq!(refused(plan(["Neuu", "202701"], [false; 2], "1", &mut store)), "kunde: 'Neuu' steht nicht in den Stammdaten 'kunden', meinst du 'Neu'?");
     assert!(refused(plan(["Neuu", ""], [false, true], "1", &mut store)).contains("Stammdaten"));
+    // X is not in the master data, but in the actuals, so its line can be planned.
+    let done = plan(["X", "202702"], [false; 2], "3", &mut store).unwrap();
+    take_back(&p, "p", "plan", &done, &Reach::All, "u", &mut store).unwrap();
     // A sum of everything goes to all open months, with the shares of the rows.
     plan(["", ""], [true; 2], "82", &mut store).unwrap();
     let m = show(&store);
@@ -324,6 +327,14 @@ fn all_mistakes_are_reported_with_file_and_line() {
         "tabellen/kaputt.yaml:",
     ] {
         assert!(e.contains(part), "{part}\n\n{e}");
+    }
+    // The plugin of AICA reads these lines, so each must be `file:line: message`.
+    let lines: Vec<&str> = e.lines().filter(|l| l.contains(".yaml") || l.contains(".sql")).collect();
+    assert!(lines.len() >= 6, "{e}");
+    for l in lines {
+        let mut parts = l.splitn(3, ':');
+        let (file, line, message) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap_or(""));
+        assert!(f.0.join("p").join(file).is_file() && line.parse::<usize>().is_ok_and(|n| n > 0) && message.starts_with(' '), "{l}");
     }
 }
 
@@ -2590,6 +2601,11 @@ fn wrong_times_are_reported() {
     wrong("zeit: {aus: region, teil: jahr}", "erlaubt: monate");
     wrong("zeit: {aus: jahr, teil: quartal}", "erlaubt: monate");
     wrong("typ: text\nzeit: {aus: monat, teil: jahr}", "ganzzahl");
+    wrong("zeit: {aus: tag, teil: stunde}", "nur aus einem Zeitpunkt");
+    wrong("zeit: {aus: monat, teil: wochentag}", "nur aus einem Datum");
+    wrong("zeit: {aus: monat, teil: jahr, beginnt: 13}", "von 1 bis 12");
+    wrong("zeit: {aus: tag, teil: monat, beginnt: 4}", "passt nur zu jahr");
+    wrong("zeit: {aus: monat, teil: jahr, benannt_nach: ende}", "braucht 'beginnt'");
     f.write("p/merkmale/teil.yaml", "merkmal: teil\nzeit: {aus: monat, teil: jahr}\n");
     f.change("p/planungen/plan.yaml", "[region, monat]", "[region, jahr, monat]");
     assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("können sich in einer Planung widersprechen"));
@@ -2613,12 +2629,28 @@ fn edited(file: &[u8], edit: impl Fn(&str, &mut Vec<Vec<calamine::Data>>)) -> Ve
                 match cell {
                     Data::Empty => {}
                     Data::Float(v) => drop(sheet.write_number(r, c, *v).unwrap()),
+                    Data::String(s) if s.starts_with('=') => drop(sheet.write_formula(r, c, rust_xlsxwriter::Formula::new(s)).unwrap()),
                     other => drop(sheet.write_string(r, c, other.to_string()).unwrap()),
                 }
             }
         }
     }
     out.save_to_buffer().unwrap()
+}
+
+/// The workbook with its formulas as programs write them that do not compute.
+fn without_results(file: &[u8]) -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+    let mut book = zip::ZipArchive::new(Cursor::new(file)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..book.len() {
+        let mut part = book.by_index(i).unwrap();
+        let mut text = String::new();
+        part.read_to_string(&mut text).unwrap();
+        out.start_file(part.name().unwrap(), zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(text.replace("</f><v>0</v>", "</f><v></v>").as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
 }
 
 #[test]
@@ -2691,6 +2723,10 @@ fn a_planning_form_goes_to_excel_and_back() {
     let done = read(&two, &fruit, &mut store).unwrap();
     assert_eq!(done.message, "Eingelesen, geänderte Werte: 1. Werte außerhalb deiner Rechte sind geblieben.");
     lock("plan", &p.plannings["plan"], "plan", Some(&jssdb_types::Value::Int64(1)), true, "x", &mut store).unwrap();
+    // Some programs write formulas without computing them. They must not count as 0.
+    let formula = edited(&third, |s, rows| if s == "Planung" { rows[2][3] = Data::String("=1+1".into()) });
+    let e = read(&without_results(&formula), &Reach::All, &mut store).unwrap_err();
+    assert!(matches!(&e, Refused::Wrong(m) if m.contains("die Formel in D3 hat noch kein Ergebnis")), "{e:?}");
     let e = read(&edited(&third, |s, rows| if s == "Planung" { set(rows, 2, 2, 4.0) }), &Reach::All, &mut store).unwrap_err();
     assert_eq!(e, Refused::Wrong("hier ist die Planung gesperrt".into()));
 
@@ -2860,4 +2896,320 @@ fn an_excel_form_keeps_to_the_allowed_values() {
     assert_eq!(enter("Neu", "202702"), Ok(1));
     assert_eq!(enter("Neuu", "202701"), Err(Refused::Wrong("kunde: 'Neuu' steht nicht in den Stammdaten 'kunden', meinst du 'Neu'?".into())));
     assert!(matches!(enter("A", "202612"), Err(Refused::Wrong(m)) if m.contains("außerhalb")));
+}
+
+/// Stocks by day: they must not be summed over days, but over places.
+fn stocks(rows: &str) -> Folder {
+    let f = Folder::new("totals");
+    f.write("p/daten/lager.csv", format!("tag,ort,ware,bestand,grad\n{rows}"));
+    f.write("p/tabellen/lager_roh.yaml", "tabelle: lager_roh\nart: rohdaten\ndatei: daten/lager.csv\nfelder:\n  tag: datum\n  ort: text\n  ware: text\n  bestand: ganzzahl\n  grad: \"dezimal(9,1)\"\n");
+    f.write("p/tabellen/lager.yaml", "tabelle: lager\nart: bewegungen\nmerkmale: [tag, ort, ware]\nkennzahlen:
+  menge: ganzzahl
+  bestand: {typ: ganzzahl, zusammenfassen: {letzter: tag}}
+  spitze: {typ: ganzzahl, zusammenfassen: {maximum: tag}}
+  mittel: {typ: ganzzahl, zusammenfassen: {durchschnitt: tag}}
+  kleinster: {typ: ganzzahl, zusammenfassen: minimum}
+  grad: {typ: \"dezimal(9,1)\", zusammenfassen: durchschnitt}
+  orte: {typ: ganzzahl, zusammenfassen: {verschiedene: ort}}
+aus: umrechnungen/lager.sql\n");
+    f.write("p/umrechnungen/lager.sql", "SELECT tag, ort, ware, bestand AS menge, bestand, bestand AS spitze, bestand AS mittel, bestand AS kleinster, grad, bestand AS orte FROM lager_roh");
+    f.write("p/merkmale/tag.yaml", "merkmal: tag\ntyp: datum\n");
+    f.write("p/merkmale/monat.yaml", "merkmal: monat\nzeit: {aus: tag, teil: monat}\n");
+    f.write("p/merkmale/ort.yaml", "merkmal: ort\ntyp: text\n");
+    f.write("p/merkmale/ware.yaml", "merkmal: ware\ntyp: text\n");
+    f.write("p/hierarchien/baum.yaml", "hierarchie: baum\nmerkmal: ware\nbaum: {Alles: {Obst: [A, B], Rest: [C]}}\n");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [lager]\n");
+    f
+}
+
+#[test]
+fn stocks_and_temperatures_are_not_summed() {
+    let f = stocks("2027-01-01,N,A,10,20.0\n2027-01-01,S,A,5,10.0\n2027-01-02,N,A,20,21.0\n2027-01-02,S,A,,\n2027-01-02,N,B,7,0.5\n2027-02-01,S,B,1,1.0\n");
+    let report = |more: &str| {
+        f.write("p/berichte/b.yaml", format!("bericht: b\nsicht: s\n{more}\n"));
+        f.ok(&["ausfuehren", "@p"]);
+        f.ok(&["bericht", "@p", "b"])
+    };
+    let all = "kennzahlen: [menge, bestand, spitze, mittel, kleinster, grad]";
+    assert_eq!(report(&format!("zeilen: [monat, ort]\nzwischensummen: ja\n{all}")), "\
+monat   ort    menge  bestand  spitze  mittel  kleinster   grad
+202701  N         37       27      27   18,50          7  13,83
+202701  S          5        5       5    5,00          5  10,00
+202701  Summe     42       27      27   21,00          5  12,88
+202702  S          1        1       1    1,00          1   1,00
+202702  Summe      1        1       1    1,00          1   1,00
+Summe             43        1      27   14,33          1  10,50
+");
+    // A formula uses the totals of its line. Nodes and what is left out go back to the rows too.
+    assert_eq!(report("zeilen: [baum]\nkennzahlen: [bestand, spitze]\nberechnet:\n  anteil: {formel: 100 * bestand / spitze, nachkommastellen: 0}"), "\
+baum    bestand  spitze  anteil
+Alles         1      27       4
+  Obst        1      27       4
+    A        20      20     100
+    B         1       7      14
+");
+    assert_eq!(report("zeilen: [tag]\nkennzahlen: [spitze, mittel]\nsortierung: {nach: spitze, hoechstens: 1}\nzwischensummen: ja"), "\
+tag         spitze  mittel
+2027-01-02      27   27,00
+Übrige (2)      15    8,00
+Summe           27   14,33
+");
+    let wrong = |file: &str, from: &str, to: &str, says: &str| {
+        let old = f.read(file);
+        f.change(file, from, to);
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(says), "{to}: {e}");
+        f.write(file, old);
+    };
+    wrong("p/tabellen/lager.yaml", "{letzter: tag}", "letzter", "'letzter' braucht ein Merkmal");
+    wrong("p/tabellen/lager.yaml", "{letzter: tag}", "{letzter: tagg}", "meinst du 'tag'");
+    wrong("p/tabellen/lager.yaml", "{letzter: tag}", "{summe: tag}", "nennt kein Merkmal");
+    wrong("p/tabellen/lager.yaml", "{verschiedene: ort}", "verschiedene", "braucht das Merkmal, dessen Werte");
+    wrong("p/tabellen/lager.yaml", "orte: {typ: ganzzahl", "orte: {typ: \"dezimal(9,2)\"", "braucht 'typ: ganzzahl'");
+    wrong("p/tabellen/lager.yaml", "{letzter: tag}", "median", "Erlaubt sind: summe");
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nzeilen: [tag]\nkennzahlen: [bestand]\nberechnet: {lauf: {kumuliert: bestand}}\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("nicht aufsummieren"));
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nzeilen: [tag]\nkennzahlen: [bestand]\n");
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [ort, tag]\nkennzahl: bestand\nversionen: [plan]\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("lässt sich nicht planen"));
+}
+
+/// Rows with different units: a sum over several of them would mean nothing.
+#[test]
+fn different_units_are_not_summed() {
+    let f = Folder::new("units");
+    f.write("p/daten/v.csv", "monat,zaehler,einheit,menge\n202701,A,kWh,10\n202701,B,m3,5\n202702,A,kWh,20\n202702,B,m3,\n202702,C,,7\n202703,A,kWh,1\n");
+    f.write("p/tabellen/v_roh.yaml", "tabelle: v_roh\nart: rohdaten\ndatei: daten/v.csv\nfelder:\n  monat: ganzzahl\n  zaehler: text\n  einheit: text\n  menge: ganzzahl\n");
+    f.write("p/tabellen/v.yaml", "tabelle: v\nart: bewegungen\nmerkmale: [monat, zaehler, einheit]\nkennzahlen:
+  menge: {typ: ganzzahl, einheit: {merkmal: einheit}}
+  spitze: {typ: ganzzahl, einheit: {merkmal: einheit}, zusammenfassen: maximum}
+  zahl: ganzzahl\naus: umrechnungen/v.sql\n");
+    f.write("p/umrechnungen/v.sql", "SELECT monat, zaehler, einheit, menge, menge AS spitze, menge AS zahl FROM v_roh");
+    f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\n");
+    f.write("p/merkmale/zaehler.yaml", "merkmal: zaehler\ntyp: text\n");
+    f.write("p/merkmale/einheit.yaml", "merkmal: einheit\ntyp: text\n");
+    f.write("p/hierarchien/baum.yaml", "hierarchie: baum\nmerkmal: zaehler\nbaum: {Alles: {Strom: [A], Rest: [B, C]}}\n");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [v]\n");
+    let report = |more: &str| {
+        f.write("p/berichte/b.yaml", format!("bericht: b\nsicht: s\n{more}\n"));
+        f.ok(&["ausfuehren", "@p"]);
+        f.ok(&["bericht", "@p", "b"])
+    };
+    // An unknown unit is different from every other one. A row without a value does not count.
+    assert_eq!(report("zeilen: [monat]\nkennzahlen: [menge, spitze, zahl]\nberechnet: {doppelt: {formel: 2 * menge, nachkommastellen: 0}}"), "\
+monat   menge  spitze  zahl  doppelt
+202701      *       *    15
+202702      *       *    27
+202703  1 kWh   1 kWh     1        2
+");
+    assert_eq!(report("zeilen: [zaehler]\nspalten: monat\nkennzahlen: [menge]\nzwischensummen: ja"), "\
+zaehler  202701            202702  202703
+A        10 kWh            20 kWh   1 kWh
+B          5 m3
+C                7 (ohne Einheit)
+Summe         *                 *   1 kWh
+");
+    assert_eq!(report("zeilen: [baum]\nkennzahlen: [menge]"), "\
+baum                menge
+Alles                   *
+  Strom            31 kWh
+    A              31 kWh
+  Rest                  *
+    B                5 m3
+    C    7 (ohne Einheit)
+");
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [monat, zaehler]\nkennzahl: menge\nversionen: [plan]\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("lässt sich nicht planen"));
+    fs::remove_file(f.0.join("p/planungen/plan.yaml")).unwrap();
+    f.change("p/tabellen/v.yaml", "menge: {typ: ganzzahl, einheit: {merkmal: einheit}}", "menge: {typ: ganzzahl, einheit: {merkmal: einheitt}}");
+    let e = f.app(&["pruefen", "@p"]).unwrap_err();
+    assert!(e.contains("das 'menge' braucht, meinst du 'einheit'"), "{e}");
+}
+
+/// Customer and supplier both have a country, and countries have a continent.
+#[test]
+fn the_same_column_of_two_master_data() {
+    let f = Folder::new("attributes");
+    let table = |name: &str, key: &str, fields: &str, data: &str| {
+        let all: Vec<&str> = key.split(", ").chain(fields.split(", ")).collect();
+        let list: String = all.iter().map(|c| format!("  {c}: {}\n", if *c == "gueltig_ab" { "datum" } else { "text" })).collect();
+        f.write(&format!("p/daten/{name}.csv"), format!("{}\n{data}", all.join(",")));
+        f.write(&format!("p/tabellen/{name}_roh.yaml"), format!("tabelle: {name}_roh\nart: rohdaten\ndatei: daten/{name}.csv\nfelder:\n{list}"));
+        f.write(&format!("p/tabellen/{name}.yaml"), format!("tabelle: {name}\nart: bestand\nschluessel: [{key}]\nfelder: [{fields}]\naus: umrechnungen/{name}.sql\n"));
+        f.write(&format!("p/umrechnungen/{name}.sql"), format!("SELECT {} FROM {name}_roh", all.join(", ")));
+    };
+    table("kunden", "kunde", "land", "K1,DE\nK2,US\n");
+    table("lieferanten", "lieferant, gueltig_ab", "land", "L1,2020-01-01,US\nL1,2021-01-01,FR\nL2,2020-01-01,US\n");
+    table("laender", "land", "landname, kontinent", "DE,Deutschland,Europa\nFR,Frankreich,Europa\nUS,USA,Amerika\n");
+    f.write("p/daten/v.csv", "kunde,lieferant,wert\nK1,L1,1\nK1,L2,2\nK2,L1,4\nK2,L9,8\n");
+    f.write("p/tabellen/v_roh.yaml", "tabelle: v_roh\nart: rohdaten\ndatei: daten/v.csv\nfelder: {kunde: text, lieferant: text, wert: ganzzahl}\n");
+    f.write("p/tabellen/v.yaml", "tabelle: v\nart: bewegungen\nmerkmale: [kunde, lieferant]\nkennzahlen: {wert: ganzzahl}\naus: umrechnungen/v.sql\n");
+    f.write("p/umrechnungen/v.sql", "SELECT kunde, lieferant, wert FROM v_roh");
+    f.write("p/merkmale/kunde.yaml", "merkmal: kunde\ntyp: text\nstammdaten: kunden\n");
+    f.write("p/merkmale/lieferant.yaml", "merkmal: lieferant\ntyp: text\nstammdaten: lieferanten\n");
+    f.write("p/merkmale/land.yaml", "merkmal: land\ntyp: text\nstammdaten: laender\ntext: landname\n");
+    f.write("p/merkmale/gueltig_ab.yaml", "merkmal: gueltig_ab\ntyp: datum\n");
+    f.write("p/merkmale/landname.yaml", "merkmal: landname\ntyp: text\n");
+    f.write("p/merkmale/kontinent.yaml", "merkmal: kontinent\ntyp: text\n");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [v]\n");
+    let checked = f.ok(&["pruefen", "@p"]);
+    assert!(checked.contains("\nmerkmale/lieferant.yaml:3: Hinweis: 'land' kommt in der Sicht 's' aus den Stammdaten von 'kunde'"), "{checked}");
+
+    f.write("p/merkmale/lieferland.yaml", "merkmal: lieferland\nattribut: {von: lieferant, feld: land}\n");
+    f.write("p/merkmale/lieferkontinent.yaml", "merkmal: lieferkontinent\nattribut: {von: lieferland, feld: kontinent}\n");
+    let checked = f.ok(&["pruefen", "@p"]);
+    assert!(!checked.contains("Hinweis"), "{checked}");
+    f.ok(&["ausfuehren", "@p"]);
+    let report = |more: &str| {
+        f.write("p/berichte/b.yaml", format!("bericht: b\nsicht: s\nkennzahlen: [wert]\n{more}\n"));
+        f.ok(&["bericht", "@p", "b"])
+    };
+    assert_eq!(report("zeilen: [land, lieferland]"), "\
+land            lieferland     wert
+DE Deutschland  FR Frankreich     1
+DE Deutschland  US USA            2
+US USA          FR Frankreich     4
+US USA          (leer)            8
+");
+    assert_eq!(report("zeilen: [kontinent, lieferkontinent]\nfilter: {lieferkontinent: [Europa]}"), "\
+kontinent  lieferkontinent  wert
+Amerika    Europa              4
+Europa     Europa              1
+");
+    assert_eq!(report("zeilen: [lieferland]\nstichtag: 2020-06-01"), "\
+lieferland  wert
+US USA         7
+(leer)         8
+");
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [lieferland]\nkennzahl: wert\nversionen: [plan]\n");
+    f.ok(&["pruefen", "@p"]);
+
+    let wrong = |text: &str, says: &str| {
+        f.write("p/merkmale/falsch.yaml", format!("merkmal: falsch\n{text}\n"));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains("merkmale/falsch.yaml:") && e.contains(says), "{text}: {e}");
+    };
+    wrong("attribut: {von: lieferannt, feld: land}", "meinst du 'lieferant'");
+    wrong("attribut: {von: lieferant, feld: lannd}", "meinst du 'land'");
+    wrong("attribut: {von: kontinent, feld: land}", "keine Stammdaten");
+    wrong("attribut: {von: lieferant}", "'feld' fehlt");
+    wrong("attribut: lieferant", "muss so aussehen");
+    wrong("typ: text\nattribut: {von: lieferant, feld: land}", "gehen nicht zusammen");
+}
+
+/// Every line of random reports against the rows that it stands for.
+#[test]
+fn totals_agree_with_the_rows_behind_them() {
+    let mut state = 0x5EED_1234_u64;
+    let mut next = |n: u64| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    };
+    let mut rows = Vec::new();
+    for _ in 0..400 {
+        let value = (next(6) > 0).then(|| next(200) as i64 - 60);
+        rows.push((format!("2027-0{}-{:02}", 1 + next(3), 1 + next(12)), ["N", "S", ""][next(3) as usize], ["A", "B", "C", "D"][next(4) as usize], value));
+    }
+    let text: String = rows.iter().map(|(t, o, w, v)| format!("{t},{o},{w},{},\n", v.map_or(String::new(), |v| v.to_string()))).collect();
+    let f = stocks(&text);
+    let (kinds, dims) = (["menge", "bestand", "spitze", "mittel", "kleinster", "orte"], ["monat", "ort", "ware", "baum", "tag"]);
+    let mut checked = 0;
+    for _ in 0..60 {
+        let mut order: Vec<usize> = (0..5).collect();
+        (0..5).for_each(|i| order.swap(i, next(5) as usize));
+        // The tree replaces the goods, so only one of both.
+        order.retain(|d| *d != if next(2) == 0 { 2 } else { 3 });
+        let mut order: Vec<&str> = order.iter().map(|d| dims[*d]).collect();
+        if order.contains(&"ware") && order.contains(&"baum") {
+            order.retain(|d| *d != "ware");
+        }
+        let count = 1 + next(3) as usize;
+        let across = (next(2) == 0 && order[count.min(order.len() - 1)] != "baum").then(|| order[count.min(order.len() - 1)]);
+        let down: Vec<&str> = order[..count].iter().copied().filter(|d| Some(*d) != across).collect();
+        if down.is_empty() {
+            continue;
+        }
+        let columns = across.map_or(String::new(), |a| format!("spalten: {a}\n"));
+        let text = format!("bericht: b\nsicht: s\nzeilen: [{}]\n{columns}zwischensummen: ja\nkennzahlen: [{}]\n", down.join(", "), kinds.join(", "));
+        f.write("p/berichte/b.yaml", &text);
+        f.ok(&["ausfuehren", "@p"]);
+        let (p, problems) = Project::read(&f.0.join("p")).unwrap();
+        assert!(problems.is_empty(), "{text}: {problems:?}");
+        let store = Store::open(f.0.join("p/datenbank")).unwrap();
+        let found = report(&p, "b", &Reach::All, store.database()).unwrap();
+        // Whether a row belongs to a value that a line or column shows.
+        let fits = |dim: &str, shown: &str, r: &(String, &str, &str, Option<i64>)| match dim {
+            "monat" => r.0[..7].replace('-', "") == shown,
+            "tag" => r.0 == shown,
+            "ort" => r.1 == shown || r.1.is_empty() && shown == "NULL",
+            "ware" => r.2 == shown,
+            _ => match shown {
+                "Alles" => r.2 != "D",
+                "Obst" => r.2 == "A" || r.2 == "B",
+                "Rest" => r.2 == "C",
+                "(nicht zugeordnet)" => r.2 == "D",
+                leaf => r.2 == leaf,
+            },
+        };
+        for (keys, cells) in &found.lines {
+            for (c, column) in found.across.iter().enumerate() {
+                let inside: Vec<_> = rows.iter().filter(|r| {
+                    let line = keys.iter().zip(&down).zip(&found.rows).all(|((k, d), field)| fits(d, field.show(k).as_str(), r));
+                    line && across.is_none_or(|a| fits(a, found.column.as_ref().unwrap().show(column).as_str(), r))
+                }).collect();
+                let mut days: std::collections::BTreeMap<&str, i64> = Default::default();
+                inside.iter().filter_map(|r| Some((r.0.as_str(), r.3?))).for_each(|(t, v)| *days.entry(t).or_default() += v);
+                let values: Vec<i64> = inside.iter().filter_map(|r| r.3).collect();
+                let mean = |sum: i64, n: i64| ((sum * 100) as f64 / n as f64).round() as i64;
+                let want = [
+                    values.iter().copied().reduce(|a, b| a + b),
+                    days.values().last().copied(),
+                    days.values().max().copied(),
+                    (!days.is_empty()).then(|| mean(days.values().sum(), days.len() as i64)),
+                    values.iter().min().copied(),
+                    (!values.is_empty()).then(|| {
+                        let places: std::collections::BTreeSet<_> = inside.iter().filter(|r| r.3.is_some() && !r.1.is_empty()).map(|r| r.1).collect();
+                        places.len() as i64
+                    }),
+                ];
+                for (i, want) in want.iter().enumerate() {
+                    let got = &cells[c * kinds.len() + i];
+                    let want = want.map_or("NULL".to_string(), |w| w.to_string());
+                    assert_eq!(got.to_string(), want, "{} in {keys:?} {column:?} of\n{text}", kinds[i]);
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 5000, "{checked}");
+}
+
+#[test]
+fn parts_of_a_time_and_a_financial_year() {
+    let f = Folder::new("times");
+    f.write("p/daten/m.csv", "zeit,wert\n1969-12-31 23:30:00,1\n2027-01-01 00:00:00,2\n2027-03-31 23:59:59,4\n2027-04-01 07:15:00,8\n2027-04-04 07:45:00,16\n,32\n");
+    f.write("p/tabellen/m_roh.yaml", "tabelle: m_roh\nart: rohdaten\ndatei: daten/m.csv\nfelder: {zeit: zeitpunkt, wert: ganzzahl}\n");
+    f.write("p/tabellen/m.yaml", "tabelle: m\nart: bewegungen\nmerkmale: [zeit]\nkennzahlen: {wert: ganzzahl}\naus: umrechnungen/m.sql\n");
+    f.write("p/umrechnungen/m.sql", "SELECT zeit, wert FROM m_roh");
+    f.write("p/merkmale/zeit.yaml", "merkmal: zeit\ntyp: zeitpunkt\n");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [m]\n");
+    for (name, how) in [("tag", "aus: zeit, teil: tag"), ("monat", "aus: tag, teil: monat"), ("stunde", "aus: zeit, teil: stunde"), ("wochentag", "aus: tag, teil: wochentag"),
+        ("gj", "aus: monat, teil: jahr, beginnt: 4"), ("gj_ende", "aus: tag, teil: jahr, beginnt: 4, benannt_nach: ende"), ("gq", "aus: monat, teil: quartal, beginnt: 4"), ("periode", "aus: zeit, teil: kalendermonat, beginnt: 4")] {
+        f.write(&format!("p/merkmale/{name}.yaml"), format!("merkmal: {name}\nzeit: {{{how}}}\n"));
+    }
+    f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nzeilen: [tag, stunde, wochentag, monat, gj, gj_ende, gq, periode]\nkennzahlen: [wert]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.ok(&["bericht", "@p", "b"]), "\
+tag         stunde  wochentag  monat   gj      gj_ende  gq      periode  wert
+1969-12-31  23      3          196912  1969    1970     19693   9           1
+2027-01-01  0       5          202701  2026    2027     20264   10          2
+2027-03-31  23      3          202703  2026    2027     20264   12          4
+2027-04-01  7       4          202704  2027    2028     20271   1           8
+2027-04-04  7       7          202704  2027    2028     20271   1          16
+(leer)      (leer)  (leer)     (leer)  (leer)  (leer)   (leer)  (leer)     32
+");
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [wochentag, stunde]\nkennzahl: wert\nversionen: [plan]\n");
+    f.ok(&["pruefen", "@p"]);
+    f.change("p/planungen/plan.yaml", "[wochentag, stunde]", "[gj, monat]");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("widersprechen"));
 }

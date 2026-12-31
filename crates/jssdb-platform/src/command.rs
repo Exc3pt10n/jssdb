@@ -222,7 +222,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let raw = p.tables.values().filter(|t| t.kind == crate::model::Kind::Raw).count();
             say(out, &format!(
                 "In Ordnung: {} Merkmale, {} Rohdaten, {} Tabellen, {} Sichten, {} Berichte, {} Übersichten, {} Planungen",
-                p.traits.len(), raw, p.tables.len() - raw, p.views.len(), p.reports.len(), p.overviews.len(), p.plannings.len()))
+                p.traits.len(), raw, p.tables.len() - raw, p.views.len(), p.reports.len(), p.overviews.len(), p.plannings.len()))?;
+            crate::check::hints(&p).iter().try_for_each(|h| say(out, &h.to_string()))
         }
         ["vorschau", project] => {
             let p = checked(project)?;
