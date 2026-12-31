@@ -54,9 +54,8 @@ pub fn journal_schema(p: &Project, plan: &Planning) -> Option<Vec<Field>> {
     for (n, _) in &plan.traits {
         fields.push(p.traits.get(n)?.ty.field(n, true));
     }
-    let measure = |t: &Table| t.fields.iter().find(|f| f.name == plan.measure.0).map(|f| f.ty);
-    let mut tables = p.views.get(&plan.view.0)?.tables.iter().filter_map(|(t, _)| p.tables.get(t));
-    fields.push(tables.find_map(measure)?.field(Journal::DIFFERENCE, false));
+    let measure = p.view_measures(&plan.view.0).into_iter().find(|f| f.name == plan.measure.0)?.ty;
+    fields.push(measure.field(Journal::DIFFERENCE, false));
     fields.push(Type::TEXT.field(Journal::USER, false));
     let time = Type { ty: DataType::Int64, meaning: jssdb_types::Meaning::Timestamp };
     fields.push(time.field(Journal::TIME, false));

@@ -1,0 +1,6 @@
+# Eine Zeile je Planstelle und Person, auch für unbesetzte Planstellen
+sicht: besetzung
+aus: sichten/besetzung.sql
+merkmale: [orgeinheit, planstelle, stelle, person]
+kennzahlen:
+  stellenanteil: {typ: "dezimal(5,2)", bezeichnung: Besetzung, einheit: "%"}

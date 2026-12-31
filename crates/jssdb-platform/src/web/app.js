@@ -226,7 +226,18 @@ function choiceOf(chosen) {
     else if (["wert", "von", "bis"].includes(n)) last?.push([n, v]);
   }
   const order = [...chosen].filter(([n]) => ["sortiert", "richtung", "hoechstens"].includes(n));
-  return { kind: chosen.get("diagramm"), order, layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
+  return { kind: chosen.get("diagramm"), day: chosen.get("stichtag"), order, layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
+}
+
+/** A field for the day that is looked at. Without a day it is today again. */
+function dayField(day, go) {
+  const field = el("input", { type: "date", value: day, min: "1900-01-01", max: "9999-12-31" });
+  // Not while typing: "0002" is a year on the way to 2026.
+  const take = () => { if (field.value !== day && field.checkValidity()) go(field.value); };
+  field.addEventListener("blur", take);
+  field.addEventListener("keydown", (e) => { if (e.key === "Enter") take(); });
+  field.addEventListener("change", () => { if (document.activeElement !== field) take(); });
+  return el("label", {}, "Stichtag ", field);
 }
 
 /** A button that saves an answer of the server as a file. */
@@ -285,9 +296,9 @@ function showComments(at, key, about) {
 
 /** Fields to lay out and filter a report, and buttons to take it along. */
 function reportActions(name, chosen, r) {
-  const { kind, layout, filters, order } = choiceOf(chosen);
-  const go = (layout, shown = kind, sort = order) => {
-    const all = [...(shown ? [["diagramm", shown]] : []), ...layout, ...sort, ...sent(filters)];
+  const { kind, day, layout, filters, order } = choiceOf(chosen);
+  const go = (layout, shown = kind, sort = order, on = day) => {
+    const all = [...(shown ? [["diagramm", shown]] : []), ...(on ? [["stichtag", on]] : []), ...layout, ...sort, ...sent(filters)];
     location.hash = address("bericht", name, ...(all.length ? [new URLSearchParams(all).toString()] : []));
   };
   const box = el("details", { className: "aufriss", open: layout.length > 0 || filters.size > 0 || order.length > 0 }, el("summary", { textContent: "Aufteilen, filtern und sortieren" }));
@@ -300,11 +311,12 @@ function reportActions(name, chosen, r) {
   };
   for (const [of, label, at, filter] of r.merkmale) {
     const now = typeof at === "number" ? "zeile" : at ?? "";
-    const choices = [["", "nicht gezeigt"], ["zeile", "in Zeilen"], ["spalte", "in Spalten"]];
+    // The days of a course are no Merkmal, so they only go across.
+    const choices = [["", "nicht gezeigt"], ...(of === "stichtag" ? [] : [["zeile", "in Zeilen"]]), ["spalte", "in Spalten"]];
     const select = el("select", { ariaLabel: `${label} zeigen` }, ...choices.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
     select.addEventListener("change", () => place(of, select.value));
     const line = el("div", { className: "merkmal" }, el("strong", { textContent: label }), select);
-    if (filter) line.append(filterBox([name], of, label, filter === "bereich", filters, () => go(layout)));
+    if (filter) line.append(filterBox([name], of, label, filter === "bereich", filters, day, () => go(layout)));
     box.append(line);
   }
   const names = r.namen.flatMap((n, i) => (n ? [[n, r.kennzahlen[i]]] : []));
@@ -332,19 +344,20 @@ function reportActions(name, chosen, r) {
   const now = kindOf(chosen, r);
   const select = el("select", {}, ...kinds.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
   select.addEventListener("change", () => go(layout, select.value === (r.diagramm ?? "tabelle") ? null : select.value));
-  return [el("label", {}, "Diagramm ", select), save("xlsx", "Als Excel-Datei"), save("csv", "Als CSV-Datei"), box];
+  const date = r.stichtag ? [dayField(r.stichtag, (on) => go(layout, kind, order, on))] : [];
+  return [...date, el("label", {}, "Diagramm ", select), save("xlsx", "Als Excel-Datei"), save("csv", "Als CSV-Datei"), box];
 }
 
 /** Filters as they are sent. */
 const sent = (filters) => [...filters].flatMap(([of, limits]) => [["filter", of], ...limits]);
 
 /** The filter for one `Merkmal`. Its values in all these reports are asked for when it is opened. */
-function filterBox(names, of, label, range, filters, go) {
+function filterBox(names, of, label, range, filters, day, go) {
   const now = filters.get(of) ?? [];
   const box = el("details", { className: "filter" }, el("summary", { textContent: now.length ? "Filter (aktiv)" : "Filter" }));
   box.addEventListener("toggle", () => attempt(async () => {
     if (!box.open || box.children.length > 1) return;
-    const answers = await Promise.all(names.map((name) => ask("/api/werte", { name, merkmal: of })));
+    const answers = await Promise.all(names.map((name) => ask("/api/werte", { name, merkmal: of, ...(day ? { stichtag: day } : {}) })));
     if (box.children.length > 1) return;
     const mehr = answers.some((a) => a.mehr);
     const werte = [...new Map(answers.flatMap((a) => a.werte))];
@@ -398,13 +411,15 @@ function tableOf(r, most = LINES) {
 }
 
 /** Several reports on one page. Each tile is asked for by itself, so one that fails or takes long does not hold up the others. */
-function showOverview([page, , tiles, limits], chosen) {
-  const { filters } = choiceOf(chosen);
-  const now = sent(filters);
-  const go = () => { location.hash = address("uebersicht", page, ...(filters.size ? [new URLSearchParams(sent(filters)).toString()] : [])); };
+function showOverview([page, , tiles, limits, today], chosen) {
+  const { filters, day } = choiceOf(chosen);
+  let on = today && day ? [["stichtag", day]] : [];
+  const now = [...on, ...sent(filters)];
+  const go = () => { location.hash = address("uebersicht", page, ...(on.length || filters.size ? [new URLSearchParams([...on, ...sent(filters)]).toString()] : [])); };
   const reports = [...new Set(tiles.map(([name]) => name))];
-  $("aktionen").replaceChildren(...limits.map(([of, label, kind]) =>
-    el("div", { className: "merkmal schmal" }, el("strong", { textContent: label }), filterBox(reports, of, label, kind === "bereich", filters, go))));
+  const date = today ? [dayField(day ?? today, (value) => { on = value ? [["stichtag", value]] : []; go(); })] : [];
+  $("aktionen").replaceChildren(...date, ...limits.map(([of, label, kind]) =>
+    el("div", { className: "merkmal schmal" }, el("strong", { textContent: label }), filterBox(reports, of, label, kind === "bereich", filters, day, go))));
   $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide]) => {
     const title = app.berichte.find(([n]) => n === name)?.[1] ?? name;
     const body = el("div", { className: "leise", textContent: "Wird geladen …" });

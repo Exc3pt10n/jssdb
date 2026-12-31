@@ -2,12 +2,12 @@
 //! of any depth, from a file of the model or from a loaded table.
 
 use crate::csv::{self, Format};
-use crate::check::master_sql;
+use crate::check::{master_sql, texts, until};
 use crate::database::query;
 use crate::model::{Item, Project, Source, Type};
 use jssdb_storage::Database;
 use jssdb_types::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Above the values that no node contains. No node can have this name.
 pub const REST: &str = "(nicht zugeordnet)";
@@ -83,9 +83,14 @@ impl Tree {
             Source::Table((table, _)) => {
                 let t = p.tables.get(table).ok_or_else(|| format!("die Tabelle '{table}' gibt es nicht"))?;
                 let label = t.attributes.iter().any(|(a, _)| a == LABEL);
-                let since = t.key.get(1).map(|k| k.0.as_str());
+                let since = (t.key.get(1).map(|k| k.0.as_str()), until(t));
                 let columns: Vec<_> = [PARENT, LABEL].into_iter().take(1 + usize::from(label)).map(String::from).collect();
-                normal(&from_table(name, table, &master_sql(table, NODE, since, &columns, day), db)?, ty)
+                let mut items = normal(&from_table(name, table, &master_sql(table, NODE, since, &columns, day), db)?, ty);
+                if !label {
+                    // A unit is often a node and a value, and the text of the value says what it is.
+                    name_nodes(&mut items, &texts(p, &h.of.0, day, db)?, ty);
+                }
+                items
             }
         };
         let mut known = HashSet::new();
@@ -116,6 +121,20 @@ impl Tree {
         out
     }
 
+    /// The values below these nodes. One can name a value too.
+    pub fn values_of(&self, names: &[String]) -> Vec<Value> {
+        let mut inside = HashSet::new();
+        for n in names {
+            match find(&self.items, n) {
+                Some(items) => collect(items, &mut inside),
+                None => drop(known(n, self.ty).filter(|v| self.known.contains(v)).map(|v| inside.insert(v))),
+            }
+        }
+        let mut out: Vec<Value> = inside.iter().filter_map(|v| crate::access::value(v, self.ty)).collect();
+        out.sort_by(crate::report::compare);
+        out
+    }
+
     /// Tells for each value whether it is below a node.
     pub fn below(&self, node: &str) -> Option<impl Fn(&Value) -> bool + '_> {
         let mut inside = HashSet::new();
@@ -127,6 +146,17 @@ impl Tree {
             let text = shown(v, self.ty);
             if rest { *v == Value::Null || !self.known.contains(&text) } else { *v != Value::Null && inside.contains(&text) }
         })
+    }
+}
+
+fn name_nodes(items: &mut [Item], texts: &HashMap<String, String>, ty: Type) {
+    for i in items {
+        if let Item::Node { name, label, items, .. } = i {
+            if let Some(t) = known(name, ty).and_then(|v| texts.get(&v)) {
+                *label = format!("{name} {t}");
+            }
+            name_nodes(items, texts, ty);
+        }
     }
 }
 
@@ -154,15 +184,6 @@ fn walk(items: &[Item], level: usize, open: &BTreeMap<String, Value>, out: &mut 
         }
     }
     all
-}
-
-/// The values below nodes of a hierarchy that stands in a file, for the rights of a role.
-pub fn values_below(items: &[Item], nodes: &[(String, usize)], ty: Type) -> Vec<Value> {
-    let mut inside = HashSet::new();
-    nodes.iter().filter_map(|(n, _)| find(items, n)).for_each(|items| collect(items, &mut inside));
-    let mut out: Vec<Value> = inside.iter().filter_map(|v| crate::access::value(v, ty)).collect();
-    out.sort_by(crate::report::compare);
-    out
 }
 
 /// Every row names a node and what it is below. One without anything below is a value.

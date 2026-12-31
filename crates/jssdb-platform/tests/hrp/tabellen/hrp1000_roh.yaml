@@ -1,0 +1,13 @@
+tabelle: hrp1000_roh
+art: rohdaten
+datei: daten/HRP1000.csv
+trennzeichen: ";"
+felder:
+  planvariante: {typ: text, spalte: PLVAR}
+  objekt_typ: {typ: text, spalte: OTYPE}
+  objekt: {typ: text, spalte: OBJID}
+  status: {typ: text, spalte: ISTAT}
+  gueltig_ab: {typ: datum, spalte: BEGDA}
+  gueltig_bis: {typ: datum, spalte: ENDDA}
+  sprache: {typ: text, spalte: LANGU}
+  name: {typ: text, spalte: STEXT}

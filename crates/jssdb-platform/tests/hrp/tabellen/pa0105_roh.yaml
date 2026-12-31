@@ -1,0 +1,10 @@
+tabelle: pa0105_roh
+art: rohdaten
+datei: daten/PA0105.csv
+trennzeichen: ";"
+felder:
+  person: {typ: text, spalte: PERNR}
+  art: {typ: text, spalte: SUBTY}
+  gueltig_ab: {typ: datum, spalte: BEGDA}
+  gueltig_bis: {typ: datum, spalte: ENDDA}
+  nutzer: {typ: text, spalte: USRID}

@@ -27,6 +27,10 @@ impl DateFormat {
     /// Days since 1970-01-01.
     pub fn parse(self, s: &str) -> Option<i64> {
         if self == DateFormat::Iso {
+            // SAP writes 20270131.
+            if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
+                return time::parse_date(&format!("{}-{}-{}", &s[..4], &s[4..6], &s[6..]));
+            }
             return time::parse_date(s);
         }
         let mut parts = s.split(if self == DateFormat::German { '.' } else { '/' });
@@ -151,6 +155,10 @@ pub fn value(s: &str, ty: Type, format: &Format) -> Option<Value> {
         return Some(Value::Null);
     }
     let t = s.trim();
+    // No day in SAP.
+    if ty.meaning == Meaning::Date && t == "00000000" {
+        return Some(Value::Null);
+    }
     Some(match (ty.ty, ty.meaning) {
         (DataType::Utf8, _) => Value::Utf8(s.into()),
         (DataType::Bool, _) => Value::Bool(match t.to_lowercase().as_str() {
@@ -311,6 +319,10 @@ mod tests {
         ] {
             assert_eq!(value(s, ty, &german), want, "{s:?}");
         }
+        assert_eq!(DateFormat::Iso.parse("20270131"), DateFormat::Iso.parse("2027-01-31"));
+        assert_eq!((DateFormat::Iso.parse("20270231"), DateFormat::Iso.parse("2027013")), (None, None));
+        assert_eq!(value("00000000", Type::DATE, &Format::default()), Some(Value::Null));
+        assert!(matches!(value("99991231", Type::DATE, &Format::default()), Some(Value::Int64(_))));
         assert_eq!(DateFormat::MonthFirst.parse("2/1/2027"), DateFormat::DayFirst.parse("1/2/2027"));
     }
 

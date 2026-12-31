@@ -1,0 +1,7 @@
+tabelle: hrpad31_roh
+art: rohdaten
+datei: daten/HRPAD31.csv
+trennzeichen: ";"
+felder:
+  zusatz: {typ: text, spalte: ADATANR}
+  stufe: {typ: ganzzahl, spalte: CHARA}

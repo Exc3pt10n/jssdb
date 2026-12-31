@@ -6,7 +6,8 @@ use crate::check::check;
 use crate::model::{Project, is_name};
 use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
-use crate::report::report;
+use crate::report::{Choice, chosen, run as run_report};
+use jssdb_types::time::parse_date;
 use crate::tls::Tls;
 use crate::users::{User, Users, hash, new_password, user_name};
 use crate::runs::{Run, now, user};
@@ -43,7 +44,7 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app vorschau   PROJEKT                    zeigen, was 'ausfuehren' ändern würde
   jssdb app ausfuehren PROJEKT                    neue Lieferungen laden und Tabellen berechnen;
                                                   bei beiden: --neu rechnet alles aus allen Lieferungen
-  jssdb app bericht    PROJEKT NAME               einen Bericht zeigen
+  jssdb app bericht    PROJEKT NAME               einen Bericht zeigen, mit --stichtag 2027-01-31 für diesen Tag
   jssdb app starten    PROJEKT [--port N]         Berichte und Planung im Browser, nur auf diesem
                                                   Rechner, bis Strg+C (sonst Port 4080)
            [--adresse IP --zertifikat DATEI --schluessel DATEI]
@@ -85,6 +86,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut sheet, mut source) = (None, None);
     let mut port = None;
     let (mut anew, mut renew, mut delete, mut open_line) = (false, false, false, false);
+    let mut on_day: Option<String> = None;
     let (mut into, mut login, mut authority, mut agreed) = (None, None, None, None);
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
     let mut it = args.iter();
@@ -99,6 +101,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             "--nutzer" => &mut login,
             "--ca" => &mut authority,
             "--ja" => &mut agreed,
+            "--stichtag" => &mut on_day,
             "--sicherungen" => &mut into,
             "--adresse" => &mut address,
             "--zertifikat" => &mut certificate,
@@ -246,7 +249,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             if !dir.is_dir() {
                 return Err(format!("es gibt noch keine Daten. Zuerst: jssdb app ausfuehren {project}"));
             }
-            say(out, report(&p, name, &Reach::All, open(&dir)?.database())?.to_text().trim_end())
+            let day = on_day.as_deref().map(|d| parse_date(d).ok_or_else(|| format!("'{d}' ist kein Tag wie 2027-01-31"))).transpose()?;
+            let shown = chosen(&p, name, &Choice { day, ..Choice::default() })?;
+            say(out, run_report(&p, &shown, &Reach::All, open(&dir)?.database())?.to_text().trim_end())
         }
         ["nutzer", project] => {
             let Some(users) = Users::of(Path::new(project)).read()? else {

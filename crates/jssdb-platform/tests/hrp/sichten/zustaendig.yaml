@@ -1,0 +1,4 @@
+# Welche Einheiten jemand heute leitet. Die Rolle 'leitung' erlaubt sie mit allem, was darunter liegt
+sicht: zustaendig
+aus: sichten/zustaendig.sql
+merkmale: [nutzer, orgeinheit]

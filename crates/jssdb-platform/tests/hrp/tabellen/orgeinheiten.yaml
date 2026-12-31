@@ -1,0 +1,6 @@
+tabelle: orgeinheiten
+art: bestand
+schluessel: [orgeinheit, gueltig_ab]
+felder: [gueltig_bis, orgeinheit_name]
+gilt: {von: gueltig_ab, bis: gueltig_bis}
+aus: umrechnungen/orgeinheiten.sql

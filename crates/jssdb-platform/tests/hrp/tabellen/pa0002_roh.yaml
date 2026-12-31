@@ -1,0 +1,10 @@
+tabelle: pa0002_roh
+art: rohdaten
+datei: daten/PA0002.csv
+trennzeichen: ";"
+felder:
+  person: {typ: text, spalte: PERNR}
+  gueltig_ab: {typ: datum, spalte: BEGDA}
+  gueltig_bis: {typ: datum, spalte: ENDDA}
+  nachname: {typ: text, spalte: NACHN}
+  vorname: {typ: text, spalte: VORNA}
