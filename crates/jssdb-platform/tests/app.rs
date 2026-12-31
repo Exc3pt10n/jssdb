@@ -1298,6 +1298,32 @@ fn files_of_one_kind_are_deliveries_in_the_order_of_their_names() {
 }
 
 #[test]
+fn files_stay_the_same_deliveries_when_the_model_reads_their_names_differently() {
+    let f = Folder::new("renamed");
+    f.write("Absatz_2025.csv", "Produkt,Menge\nA,1\nB,1\n");
+    f.ok(&["vorschlag", "@p", "@Absatz_2025.csv"]);
+    // The same content under two names is two deliveries, if the name says something.
+    f.write("p/daten/absatz_2026.csv", "Produkt,Menge\nA,1\nB,1\n");
+    f.write("p/daten/absatz_2027.csv", "Produkt,Menge\nA,7\n");
+    let all = |jahr: &str| {
+        f.ok(&["ausfuehren", "@p"]);
+        f.query(&format!("SELECT ladung, {jahr}, COUNT(*) FROM absatz_roh GROUP BY ladung, {jahr} ORDER BY ladung"))
+    };
+    f.change("p/tabellen/absatz_roh.yaml", "felder:\n", "felder:\n  jahr: {typ: text, aus_dateiname: ja}\n");
+    assert_eq!(all("jahr"), ["1|2025|2", "2|2026|2", "3|2027|1"]);
+    // Another pattern, with which the * stands for something else.
+    f.change("p/tabellen/absatz_roh.yaml", "absatz_*.csv", "absatz_20*.csv");
+    assert_eq!(all("jahr"), ["1|25|2", "2|26|2", "3|27|1"]);
+    f.change("p/tabellen/absatz_roh.yaml", "absatz_20*.csv", "abs*.csv");
+    assert_eq!(all("jahr"), ["1|atz_2025|2", "2|atz_2026|2", "3|atz_2027|1"]);
+    f.change("p/tabellen/absatz_roh.yaml", "  jahr: {typ: text, aus_dateiname: ja}\n", "");
+    assert_eq!(all("'-'"), ["1|-|2", "2|-|2", "3|-|1"]);
+    assert_eq!(all("'-'"), ["1|-|2", "2|-|2", "3|-|1"]);
+    f.change("p/tabellen/absatz_roh.yaml", "felder:\n", "felder:\n  jahr: {typ: text, aus_dateiname: ja}\n");
+    assert_eq!(all("jahr"), ["1|atz_2025|2", "2|atz_2026|2", "3|atz_2027|1"]);
+}
+
+#[test]
 fn months_side_by_side_become_rows() {
     let f = Folder::new("months");
     f.write("Kosten_2026.csv", "Stelle;Art;Jan;Feb;Mrz;Summe\nK1;Miete;1.000,50;2,00;;1.002,50\nK2;Lohn;3,00;4,00;5,00;12,00\n");
