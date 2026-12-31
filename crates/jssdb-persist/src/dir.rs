@@ -27,6 +27,11 @@ pub trait Dir: Send {
     fn remove(&self, name: &str) -> io::Result<()>;
     /// Make creations, renames and removals durable.
     fn sync(&self) -> io::Result<()>;
+    /// Keep `fixed` files, which never change, and copies of the `others` in the directory `to` below this one, durably and
+    /// all at once. Files that are missing are left out, and an earlier `to` is replaced.
+    fn keep(&self, _to: &str, _fixed: &[String], _others: &[String]) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A file that several threads read at once.
@@ -148,6 +153,31 @@ impl Dir for RealDir {
         std::fs::remove_file(self.path.join(name))
     }
     fn sync(&self) -> io::Result<()> {
+        sync_directory(&self.path)
+    }
+    fn keep(&self, to: &str, fixed: &[String], others: &[String]) -> io::Result<()> {
+        let remove = |dir: &Path| match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        let (new, to) = (self.path.join(format!("{to}.tmp")), self.path.join(to));
+        remove(&new)?;
+        std::fs::create_dir(&new)?;
+        for (name, is_fixed) in fixed.iter().map(|n| (n, true)).chain(others.iter().map(|n| (n, false))) {
+            let (from, copy) = (self.path.join(name), new.join(name));
+            // A second name costs neither time nor space, but not every file system has that.
+            if is_fixed && std::fs::hard_link(&from, &copy).is_ok() {
+                continue;
+            }
+            match std::fs::copy(&from, &copy) {
+                Ok(_) => OpenOptions::new().write(true).open(&copy)?.sync_all()?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        sync_directory(&new)?;
+        remove(&to)?;
+        std::fs::rename(&new, &to)?;
         sync_directory(&self.path)
     }
 }

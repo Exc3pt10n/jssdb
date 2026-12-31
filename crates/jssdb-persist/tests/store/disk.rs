@@ -378,3 +378,49 @@ fn checking_and_salvaging_a_real_directory() {
     tables.into_iter().for_each(|(n, t)| model.insert(n, t));
     assert_eq!(dump(Store::open(&dir.0).unwrap().database()), dump(&model));
 }
+
+/// An update must not cut off the way back: the program from before refuses a database of version 2.
+#[test]
+fn a_database_of_version_1_is_kept_when_it_changes_to_version_2() {
+    let dir = Temp::new("kept");
+    let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/version-1");
+    let contents = |dir: &Path| {
+        let files = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file() && !p.ends_with("LOCK"));
+        files.map(|p| (p.file_name().unwrap().to_owned(), std::fs::read(&p).unwrap())).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    std::fs::create_dir(&dir.0).unwrap();
+    for (name, bytes) in contents(&files) {
+        std::fs::write(dir.0.join(name), bytes).unwrap();
+    }
+    // What an update that was cut off, or an earlier way back, may have left.
+    let kept = dir.0.join("format-1");
+    for old in [&kept, &dir.0.join("format-1.tmp")] {
+        std::fs::create_dir(old).unwrap();
+        std::fs::write(old.join("table-9.dat"), "old").unwrap();
+    }
+    let mut s = Store::open(&dir.0).unwrap();
+    // A row that only the log has belongs to it too.
+    let row = Table::from_rows(s.database().table("few").unwrap().schema().fields.clone(), &[vec![Value::Int64(2), Value::Null]]).unwrap();
+    s.append("few", &row).unwrap();
+    let before = content(s.database());
+    let old = contents(&dir.0);
+    s.checkpoint().unwrap();
+    assert_eq!((contents(&kept) == old, dir.0.join("format-1.tmp").exists()), (true, false));
+    // Neither later changes nor opening again touch it, and a new database has none.
+    s.append("few", &row).unwrap();
+    s.checkpoint().unwrap();
+    drop(s);
+    let s = Store::open(&dir.0).unwrap();
+    assert_eq!(s.database().table("few").unwrap().rows(), 4);
+    drop(s);
+    assert!(contents(&kept) == old);
+    // The way back: take the folder in the place of the database.
+    let back = Temp::new("kept-back");
+    std::fs::rename(&kept, &back.0).unwrap();
+    let mut s = Store::open(&back.0).unwrap();
+    assert_eq!(content(s.database()), before);
+    s.drop_table("t").unwrap();
+    s.drop_table("few").unwrap();
+    s.create_table("t", special_tables().remove(0).1).unwrap();
+    assert!(!back.0.join("format-1").exists());
+}
