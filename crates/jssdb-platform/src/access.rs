@@ -5,7 +5,7 @@ use crate::check::Attributes;
 use crate::csv::{self, Format};
 use crate::database::ident;
 use crate::hierarchy::values_below;
-use crate::model::{Project, Role, Selection, Source, Type};
+use crate::model::{Project, Report, Role, Source, Type};
 use jssdb_storage::Database;
 use jssdb_types::{DataType, Meaning, Value};
 
@@ -18,6 +18,24 @@ impl Project {
         let Some(r) = roles.iter().find(|r| *r != EVERYTHING && !self.roles.contains_key(*r)) else { return Ok(()) };
         let known: Vec<_> = self.roles.keys().map(String::as_str).chain([EVERYTHING]).collect();
         Err(format!("die Rolle '{r}' gibt es nicht. Vorhanden sind: {}", known.join(", ")))
+    }
+}
+
+impl Role {
+    fn hides(&self, measure: &str) -> bool {
+        self.hidden.iter().any(|(h, _)| h == measure)
+    }
+
+    /// `werte` without the places where they stand in the file.
+    fn limits(&self) -> Vec<(&str, Vec<&str>)> {
+        self.values.iter().map(|(t, values)| (t.as_str(), values.iter().map(|v| v.0.as_str()).collect())).collect()
+    }
+}
+
+impl Project {
+    /// Whether a role hides what a planning is about.
+    pub fn hides_plan(&self, r: &Role, planning: &str) -> bool {
+        self.plannings.get(planning).is_some_and(|plan| r.hides(&plan.measure.0))
     }
 }
 
@@ -68,23 +86,50 @@ impl<'a> Rights<'a> {
     fn whole(&self, p: &Project, name: &str, right: impl Fn(&Role) -> bool) -> bool {
         let may = match self {
             Rights::Everything => true,
-            Rights::Roles(roles) => roles.iter().any(|r| right(r) && r.plannings.has(name)),
+            Rights::Roles(roles) => roles.iter().any(|r| right(r) && (r.plannings.has(name) || r.views.has(name))),
         };
         may && self.planning(p, name) == Reach::All
     }
 
+    /// What they may see of a report, which is nothing if all its `Kennzahlen` are hidden from them.
     pub fn report(&self, p: &Project, name: &str) -> Reach {
-        self.reach(p, name, |r| &r.reports)
+        self.open(p, name).map_or(Reach::Nothing, |o| o.1)
     }
 
+    /// A report with the `Kennzahlen` they may see, and its rows. `None` if nothing is left.
+    pub fn open(&self, p: &Project, name: &str) -> Option<(Report, Reach)> {
+        let report = p.reports.get(name)?;
+        let reach = self.reach(p, |r| r.reports.has(name));
+        if reach == Reach::Nothing {
+            return None;
+        }
+        Some((report.without(p, &self.hidden(name))?, reach))
+    }
+
+    /// The `Kennzahlen` that are hidden in a report. The rows of all roles are in one sum, so a
+    /// role shows one that another role hides only if it shows all the rows of that one, too.
+    fn hidden(&self, report: &str) -> Vec<&'a str> {
+        let Rights::Roles(roles) = self else { return Vec::new() };
+        let roles: Vec<&'a Role> = roles.iter().copied().filter(|r| r.reports.has(report)).collect();
+        let shows = |by: &Role, m: &str, of: &Role| !by.hides(m) && (by.values.is_empty() || by.limits() == of.limits());
+        let all = roles.iter().flat_map(|r| r.hidden.iter().map(move |h| (*r, h.0.as_str())));
+        all.filter(|(r, m)| !roles.iter().any(|by| shows(by, m, r))).map(|(_, m)| m).collect()
+    }
+
+    /// What they may see of a planning.
     pub fn planning(&self, p: &Project, name: &str) -> Reach {
-        self.reach(p, name, |r| &r.plannings)
+        self.reach(p, |r| (r.plannings.has(name) || r.views.has(name)) && !p.hides_plan(r, name))
     }
 
-    fn reach(&self, p: &Project, name: &str, which: impl Fn(&Role) -> &Selection) -> Reach {
+    /// What they may change in a planning. They see at least that.
+    pub fn change(&self, p: &Project, name: &str) -> Reach {
+        self.reach(p, |r| r.plannings.has(name) && !p.hides_plan(r, name))
+    }
+
+    fn reach(&self, p: &Project, grants: impl Fn(&Role) -> bool) -> Reach {
         let Rights::Roles(roles) = self else { return Reach::All };
         let mut some = Vec::new();
-        for r in roles.iter().filter(|r| which(r).has(name)) {
+        for r in roles.iter().filter(|r| grants(r)) {
             if r.values.is_empty() {
                 return Reach::All;
             }

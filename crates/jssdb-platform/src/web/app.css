@@ -143,3 +143,6 @@ td.kommentiert { background: linear-gradient(225deg, var(--akzent) 7px, transpar
   nav { border-right: 0; border-bottom: 1px solid var(--linie); }
   main { padding: 18px 14px; }
 }
+.protokoll td { vertical-align: top; }
+.protokoll td.links { text-align: left; }
+.protokoll pre { margin: 6px 0; font-size: 12px; white-space: pre-wrap; }
