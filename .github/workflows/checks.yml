@@ -16,6 +16,9 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: "1.101.0"
   CARGO_TERM_COLOR: always
+  # Nobody debugs here, and on Windows linking every test with it took most of the time.
+  # Messages of failed tests name file and line without it too.
+  CARGO_PROFILE_DEV_DEBUG: "0"
   # These tests compare how fast a query stops with its whole running time, which
   # a shared runner can upset. They run in a step of their own that blocks nothing.
   TIMING_TESTS: >-
@@ -45,6 +48,9 @@ jobs:
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Pull requests read what main has saved.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

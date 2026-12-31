@@ -3,10 +3,10 @@
 
 use crate::files::{Files, read_file};
 use crate::{Answer, Failure, Runner, Shared, stopped};
-use jssdb_execution::Gate;
+use jssdb_execution::{Gate, VectorOptions};
 use jssdb_jqir::ValidatedPlan;
 use jssdb_persist::{Change, Error, Rows, Store};
-use jssdb_sql::{Define, Defined, Load, Loaded, Statement};
+use jssdb_sql::{Content, Define, Defined, Load, Loaded, Statement};
 use jssdb_storage::{Database, Table};
 use jssdb_types::Cancel;
 use std::collections::{BTreeMap, VecDeque};
@@ -136,7 +136,7 @@ impl Writer {
         // Comparing with the work keeps small changes of a large table from rewriting it all the time.
         self.checkpoint_at.is_some_and(|at| log >= at.max(1) && log >= self.retry_at.load(Ordering::Relaxed))
             && !store.has_failed()
-            && log >= store.checkpoint_bytes() / 2
+            && (log >= store.checkpoint_bytes() / 2 || store.is_log_too_large())
     }
 
     /// Queries go on meanwhile, since the tables in memory stay as they are. Writes wait.
@@ -368,11 +368,22 @@ pub(crate) fn load(shared: &Shared, l: &Load, cancel: &Cancel) -> Result<Answer,
     Ok(Answer::Changed { rows, done })
 }
 
+/// The result of a query for a table. If it is too large to have all rows at once, columns that are partly on disk.
+fn rows(shared: &Shared, run: &Runner, p: &ValidatedPlan, db: &Database, running: usize, cancel: &Cancel) -> jssdb_types::Result<Content> {
+    match run(p, db, running, cancel) {
+        Err(jssdb_types::Error::ResourceLimit(_)) => {
+            let (o, limits) = (VectorOptions::default().split(running), shared.options.limits);
+            jssdb_execution::collect(p, db, o, limits, db.loading_room(), cancel).map(Content::Columns)
+        }
+        r => r.map(|r| r.rows.into()),
+    }
+}
+
 /// Compute what a statement does to a table of `db`. This may be tried and repeated. Unlike the other
 /// statements that write, this one reads only whole tables, so it runs like any query.
 pub(crate) fn find_table(shared: &Shared, d: &Define, db: &Database, cancel: &Cancel) -> Result<Defined, Failure> {
     let defined = shared.gate.run(cancel, |running, token| {
-        d.prepare(db, |p, db| (shared.run)(p, db, running, token).map(|r| r.rows))
+        d.prepare(db, |p, db| rows(shared, &shared.run, p, db, running, token))
     });
     shared.tables.trim(shared.options.cache_bytes);
     defined.map_err(|e| stopped(shared, e))
@@ -381,7 +392,7 @@ pub(crate) fn find_table(shared: &Shared, d: &Define, db: &Database, cancel: &Ca
 /// Compute what a statement does to `db`. This may be tried and repeated.
 pub(crate) fn find(shared: &Shared, w: &Writer, s: &Statement, db: &Database, cancel: &Cancel) -> Result<Effect, Failure> {
     let effect = shared.gate.run(cancel, |running, token| {
-        prepare(s, db, |p: &ValidatedPlan, db: &Database| (w.run)(p, db, running, token).map(|r| r.rows))
+        prepare(s, db, token, |p: &ValidatedPlan, db: &Database| rows(shared, &w.run, p, db, running, token))
     });
     shared.tables.trim(shared.options.cache_bytes);
     effect.map_err(|e| stopped(shared, e))
@@ -442,7 +453,8 @@ fn failure(e: Error, store: &Store) -> Failure {
 fn prepare(
     statement: &Statement,
     db: &Database,
-    run: impl FnMut(&ValidatedPlan, &Database) -> jssdb_types::Result<Vec<Vec<jssdb_types::Value>>>,
+    cancel: &Cancel,
+    mut run: impl FnMut(&ValidatedPlan, &Database) -> jssdb_types::Result<Content>,
 ) -> jssdb_types::Result<Effect> {
     let gone = |table: &str| jssdb_types::Error::Validation(format!("no table '{table}'"));
     match statement {
@@ -452,7 +464,9 @@ fn prepare(
             Ok(Effect { change: Change { table: i.table.clone(), removed: vec![], added }, rows, done: "inserted" })
         }
         Statement::Change(c) => {
-            let new = c.prepare(db.table(&c.table).ok_or_else(|| gone(&c.table))?, run)?;
+            db.load_some(&c.table, &c.needs(), cancel)?;
+            let run = |p: &ValidatedPlan, db: &Database| run(p, db)?.into_rows();
+            let new = c.prepare_in(db.table(&c.table).ok_or_else(|| gone(&c.table))?, db.loading_room(), run)?;
             let done = if c.columns.is_empty() { "deleted" } else { "updated" };
             let rows = new.rows();
             Ok(Effect { change: Change { table: c.table.clone(), removed: new.removed, added: new.added }, rows, done })

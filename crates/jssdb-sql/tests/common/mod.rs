@@ -1,10 +1,10 @@
 #![allow(dead_code)] // each test binary uses a part
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
-use jssdb_jqir::validate;
-use jssdb_sql::{Defined, Replacement, SqlError, Statement, compile, compile_statement};
-use jssdb_storage::{Database, Table, load_csv};
-use jssdb_types::{DataType::*, Field, Result, Value};
+use jssdb_jqir::{ValidatedPlan, validate};
+use jssdb_sql::{Content, Defined, Replacement, SqlError, Statement, compile, compile_statement};
+use jssdb_storage::{Database, Room, Table, load_csv};
+use jssdb_types::{Cancel, DataType::*, Field, Result, Value};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
@@ -65,6 +65,11 @@ pub fn prepare(d: &Database, sql: &str) -> Result<(String, Replacement)> {
     first.map(|r| (c.table.clone(), r))
 }
 
+fn columns(p: &ValidatedPlan, d: &Database, o: VectorOptions, bytes: usize) -> Result<Content> {
+    let room = Room { bytes, dir: None };
+    jssdb_execution::collect(p, d, o, Limits::default(), room, &Cancel::new()).map(Content::Columns)
+}
+
 /// The rows that an INSERT adds, on every backend.
 pub fn added(d: &Database, sql: &str) -> Result<(String, Table)> {
     let Statement::Insert(i) = compile_statement(sql, d).unwrap_or_else(|e| panic!("{sql}\n{e}")) else { panic!("{sql}") };
@@ -82,6 +87,10 @@ pub fn added(d: &Database, sql: &str) -> Result<(String, Table)> {
     let first = on(Backend::Reference);
     for b in [v, VectorOptions::portable().with_threads(1), v.with_batch(64).with_threads(3)] {
         assert_eq!(show(&first), show(&on(Backend::Vectorized(b))), "{sql}");
+        for bytes in [0, usize::MAX] {
+            let got = i.prepare(d, |p, d| columns(p, d, b, bytes));
+            assert_eq!(show(&first), show(&got), "{sql}, as columns");
+        }
     }
     first.map(|t| (i.table.clone(), t))
 }
@@ -101,6 +110,10 @@ pub fn defined(d: &Database, sql: &str) -> Result<(String, Defined)> {
     };
     let first = on(Backend::Vectorized(VectorOptions::default()));
     assert_eq!(show(&first), show(&on(Backend::Reference)), "{sql}");
+    for bytes in [0, usize::MAX] {
+        let got = c.prepare(d, |p, d| columns(p, d, VectorOptions::default(), bytes));
+        assert_eq!(show(&first), show(&got), "{sql}, as columns");
+    }
     first.map(|r| (c.table.clone(), r))
 }
 

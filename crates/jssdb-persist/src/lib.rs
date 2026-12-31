@@ -21,7 +21,7 @@ pub use recover::{Recovered, count};
 pub use survey::{LogSurvey, Survey};
 
 use file::TableFile;
-use jssdb_storage::{Database, LoadError, Table};
+use jssdb_storage::{Column, Database, LoadError, Table};
 use jssdb_types::Value;
 use change::Progress;
 use log::Log;
@@ -146,6 +146,9 @@ impl Check {
         self.log.is_ok() && self.tables.iter().all(|t| t.state == TableState::Intact)
     }
 }
+
+/// A change up to this size always goes to the log.
+const SMALL_LOG: usize = 16 << 20;
 
 /// What a commit does to one table.
 #[derive(Clone, Debug)]
@@ -587,6 +590,22 @@ impl Store {
     }
 
     /// The size from which on a column that is not in memory is written without being there.
+    /// Opening reads the whole log and keeps its rows in memory, so a larger change does not go there.
+    fn most_logged(&self) -> usize {
+        self.piecewise().max(SMALL_LOG)
+    }
+
+    /// Whether the log has so much that opening could take too much memory. A checkpoint is due then.
+    pub fn is_log_too_large(&self) -> bool {
+        // A removed row takes 2 bytes in the log and 16 in memory.
+        self.log_bytes() > (self.most_logged() / 4).max(SMALL_LOG) as u64
+    }
+
+    fn is_too_large(&self, removed: &[Range<usize>], added: &Table) -> bool {
+        let bytes = size_of_val(removed) + added.columns().iter().map(Column::heap_bytes).sum::<usize>();
+        self.db.is_too_large(added) || bytes > self.most_logged()
+    }
+
     fn piecewise(&self) -> usize {
         self.db.room() / 4
     }
@@ -622,7 +641,7 @@ impl Store {
             }
         }
         // Rows that are too many for the log go into a new file, together with those that are there already.
-        let (large, small): (Vec<_>, Vec<_>) = changes.iter().partition(|c| self.db.is_too_large(&c.added));
+        let (large, small): (Vec<_>, Vec<_>) = changes.iter().partition(|c| self.is_too_large(&c.removed, &c.added));
         let mut switches = switches;
         for c in large {
             let mut table = self.table(&c.table)?.clone();
@@ -733,7 +752,7 @@ impl Store {
     /// `removed` consists of ascending ranges that are not empty and do not overlap. The log
     /// takes 2 to 20 bytes per range, but every column in memory is written anew.
     pub fn replace_rows(&mut self, name: &str, removed: &[Range<usize>], added: &Table) -> Result<()> {
-        if self.db.is_too_large(added) {
+        if self.is_too_large(removed, added) {
             return self.commit(&[Change { table: name.into(), removed: removed.to_vec(), added: added.clone() }]);
         }
         let changes = self.check_changes(&[(name, removed, added)], |_| false)?;
@@ -741,8 +760,8 @@ impl Store {
     }
 
     /// Like `replace_rows` for several tables, each named once: all changes happen, or none.
-    /// Together they are one entry of the log and are synced once. Only added rows that are too many to be in memory, see
-    /// `Database::is_too_large`, make a new table file.
+    /// Together they are one entry of the log and are synced once. Only changes that are too large for the log, compared
+    /// with the room for columns, make a new table file.
     pub fn commit(&mut self, changes: &[Change]) -> Result<()> {
         self.commit_with(changes, vec![])
     }

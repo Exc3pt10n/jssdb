@@ -694,18 +694,30 @@ pub fn spread_by(p: &Project, e: &Entry, (all, chosen): (&[bool], Option<Basis>)
         let open = |key: &[Value]| gate.admits(key) && plan.shows(key) && !locks.holds(key);
         Grid::new(p, plan, &months, [&plans.iter().map(|(k, v)| (k, *v)).collect(), &actuals.iter().map(|(k, v)| (k, *v)).collect()], within, open)
     };
+    // What has a value now counts too, or euros that were entered could become dollars.
+    let valued: Vec<Key> = below.iter().filter(|(_, c)| **c != (0, 0)).map(|(k, _)| k.clone()).collect();
+    let one_unit = |grid: &Grid, w: &[i64]| units.as_ref().is_none_or(|u| !u.differ(grid.cells.keys().zip(w).filter(|(_, w)| **w != 0).map(|(k, _)| k).chain(&valued)));
     let basis = match (&grid, chosen) {
-        (Some(grid), None) => grid.choose(|w| split(total, w).is_some()).map_err(Refused::Basis)?,
+        (Some(grid), None) => grid.choose(|w| split(total, w).is_some() && one_unit(grid, w)).map_err(Refused::Basis)?,
         (_, chosen) => chosen,
+    };
+    // Only what nobody has used yet can be a typing error of this moment.
+    let typed = |db: &Database| -> Result<(), Refused> {
+        for (i, v) in wanted.iter().enumerate() {
+            if let Some(v) = v && !planned.keys().chain(actual.sums.keys()).any(|k| k.0[i] == *v) {
+                check(p, &traits[i].name, v, reach, db)?;
+            }
+        }
+        Ok(())
     };
     // The plan and `ist` go on below, unless they were chosen although they have gaps.
     if let (Some(grid), Some(basis)) = (grid, basis) && (chosen.is_some() || !matches!(basis, Basis::Plan | Basis::Actual)) {
         let weights = grid.weights(basis);
         let shares = split(total, &weights).ok_or("danach lässt sich die Summe nicht mehr verteilen. Gib sie noch einmal ein".to_string())?;
-        let given = || grid.cells.keys().zip(&weights).filter(|(_, w)| **w != 0).map(|(k, _)| k);
-        if units.as_ref().is_some_and(|u| u.differ(given())) {
+        if !one_unit(&grid, &weights) {
             return Err(Refused::Wrong(MIXED.into()));
         }
+        typed(store.database())?;
         let mut to: BTreeMap<Key, i64> = below.into_keys().map(|k| (k, 0)).collect();
         to.extend(grid.cells.into_keys().zip(shares));
         return write(e, basis.how(), "", to, &planned, &kept, store);
@@ -734,12 +746,7 @@ pub fn spread_by(p: &Project, e: &Entry, (all, chosen): (&[bool], Option<Basis>)
         if columns.is_none() && found > 0 && zeros.is_empty() {
             return Err(Refused::Wrong(locks.reason(first.as_ref()).into()));
         }
-        // Only what nobody has used yet can be a typing error of this moment.
-        for (i, v) in wanted.iter().enumerate() {
-            if let Some(v) = v && !planned.keys().chain(actual.sums.keys()).any(|k| k.0[i] == *v) {
-                check(p, &traits[i].name, v, reach, store.database())?;
-            }
-        }
+        typed(store.database())?;
         // The same rows in other columns say more than other rows.
         let down = if columns.is_some() { wanted.len() - 1 } else { 0 };
         let same = |key: &Key| key.0[..down].iter().zip(&wanted).all(|(v, w)| w.as_ref().is_none_or(|w| w == v));

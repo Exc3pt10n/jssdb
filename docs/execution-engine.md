@@ -91,6 +91,14 @@ What still has to fit into the limit: the rows of a result, sorts without a smal
 
 `VectorOptions::with_spill` makes tests use the files at once. The random plans of `tests/differential.rs` run with it, too.
 
+## Results as tables
+
+`collect` returns the result of a plan as a table instead of rows. Workers gather 65,536 rows at a time and hand them to a `Spool`, which keeps
+them in memory up to a given size and writes the others to a temporary file. The columns of the table then refer to that file, and
+storing the table copies them piece by piece. The command line and the server use this for `CREATE TABLE ... AS` and `INSERT ... SELECT` once
+the result was too large for the usual way, which is faster for few rows and keeps text encoding and narrow numbers as they were. A result with `ORDER BY` keeps its order, but its rows have
+to fit into the memory limit. `tests/differential.rs` compares `collect` with the reference interpreter for all random plans.
+
 ## Stopping a query
 
 `execute_with` takes a `Cancel` token, which fires by hand or at a deadline. Every loop over
