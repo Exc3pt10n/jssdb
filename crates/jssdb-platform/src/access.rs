@@ -1,7 +1,7 @@
 //! What somebody may see and do. Rights come from the roles of the model; whatever no role
 //! grants is refused.
 
-use crate::check::{Attributes, rows_on, view_sql};
+use crate::check::{Attributes, master_sql, rows_on, view_sql};
 use crate::csv::{self, Format};
 use crate::database::{ident, query};
 use crate::hierarchy::Tree;
@@ -168,7 +168,14 @@ fn limits(p: &Project, r: &Role, user: &str, db: &Database) -> Limits {
 /// What stands beside the name of a user in a table today.
 fn assigned(p: &Project, table: &str, of: &str, user: &str, db: &Database) -> Result<Vec<String>, String> {
     let rows = match p.tables.get(table) {
-        Some(t) => rows_on(table, t, today()),
+        // With a day as the rest of the key a row holds until the next one, as in `Stammdaten`.
+        Some(t) => match &t.key[..] {
+            [(user, _), (since, _)] if user == Grant::USER && p.traits.get(since).is_some_and(|t| t.ty == Type::DATE) => {
+                let of = [of.to_string()];
+                format!("{} AS wer", master_sql(table, user, (Some(since), t.valid.as_ref()), &of, &of, today()))
+            }
+            _ => rows_on(table, t, today()),
+        },
         None if p.views.contains_key(table) => format!("{} AS wer", view_sql(p, table, &[], today(), &Reach::All)),
         None => return Err("die Tabelle fehlt".into()),
     };
@@ -183,10 +190,13 @@ fn assigned(p: &Project, table: &str, of: &str, user: &str, db: &Database) -> Re
 /// Lists with more values than this are joined, because the size of a condition is limited.
 pub const LONG: usize = 200;
 
-/// A table with one column, for a long list of values.
+/// The column of such a table, called so that it does not get in the way of a `wert` in the project.
+pub const LISTED: &str = "jssdb_wert";
+
+/// A table with the column `LISTED`, for a long list of values.
 pub fn list_table(values: &[Value], ty: Type) -> Result<Table, String> {
     let rows: Vec<Vec<Value>> = values.iter().map(|v| vec![v.clone()]).collect();
-    Table::from_rows(vec![ty.field("wert", false)], &rows).map_err(|e| e.to_string())
+    Table::from_rows(vec![ty.field(LISTED, false)], &rows).map_err(|e| e.to_string())
 }
 
 /// A value as a role writes it.
@@ -224,7 +234,7 @@ impl Reach {
 
     /// What `condition` needs behind a table called `to`.
     pub fn joins(&self, to: &str) -> String {
-        self.long().iter().map(|(name, of, _)| format!(" LEFT JOIN {name} ON {name}.wert = {to}.{}", ident(of))).collect()
+        self.long().iter().map(|(name, of, _)| format!(" LEFT JOIN {name} ON {name}.{LISTED} = {to}.{}", ident(of))).collect()
     }
 
     /// An SQL condition. It is never true for a row without a value.
@@ -236,7 +246,7 @@ impl Reach {
         };
         let one = |(i, j, (name, values)): (usize, usize, &(String, Vec<Value>))| {
             if values.len() > LONG {
-                return format!("jssdb_erlaubt_{i}_{j}.wert IS NOT NULL");
+                return format!("jssdb_erlaubt_{i}_{j}.{LISTED} IS NOT NULL");
             }
             let ty = p.traits.get(name).map_or(Type::TEXT, |t| t.ty);
             let equal: Vec<_> = values.iter().map(|v| format!("{} = {}", ident(name), literal(v, ty))).collect();

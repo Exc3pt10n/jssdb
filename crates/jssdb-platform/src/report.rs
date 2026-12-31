@@ -1,6 +1,6 @@
 //! Runs a report: rows and columns of `Merkmale`, with sums of `Kennzahlen`.
 
-use crate::access::{Reach, list_table};
+use crate::access::{LISTED, Reach, list_table};
 use crate::check::{limit_sql, running, texts, view_sql};
 use crate::database::{ident, query};
 use crate::formula;
@@ -385,7 +385,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
             let values = Tree::read(p, t, day, &db)?.values_of(&names);
             let ty = p.traits.get(p.base(t)).map_or(Type::TEXT, |t| t.ty);
             db.insert(format!("jssdb_filter_{i}"), list_table(&values, ty)?);
-            within.push_str(&format!(" AND {} IN (SELECT wert FROM jssdb_filter_{i})", ident(p.base(t))));
+            within.push_str(&format!(" AND {} IN (SELECT {LISTED} FROM jssdb_filter_{i})", ident(p.base(t))));
             continue;
         }
         within.push_str(&format!(" AND {}", limit_sql(p, t, limit).map_err(|e| e.1)?));

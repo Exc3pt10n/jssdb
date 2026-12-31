@@ -185,6 +185,9 @@ fn long_lists_of_units_do_not_double_anything() {
         text.push_str(&format!("O;50000010;01;B;002;1;;20200101;99991231;O;{};0.00;\n", 51_000_000 + i));
     }
     f.write("daten/HRP1001.csv", &text);
+    // The lists are tables of their own, which must not get in the way of any name in the project.
+    f.change("sichten/abgleich.yaml", "kennzahlen:", "kennzahlen:\n  wert: {typ: ganzzahl}");
+    f.change("sichten/abgleich.sql", "1 AS personen", "1 AS personen, 1 AS wert");
     f.app(&["ausfuehren"]).unwrap();
     let (p, store) = f.open();
     let reach = |roles: &[&str]| {
@@ -362,4 +365,40 @@ fn a_view_can_follow_relations_over_any_number_of_steps() {
     // Unit 12 moves from 10 to 20 on the first of July.
     assert_eq!(show("2026-06-30"), "01>10:1 01>11:2 01>12:2 01>20:1 10>11:1 10>12:1");
     assert_eq!(show("2026-07-01"), "01>10:1 01>11:2 01>12:2 01>20:1 10>11:1 20>12:1");
+}
+
+#[test]
+fn what_has_ended_is_gone_even_if_the_key_has_no_day() {
+    let f = Hr::new();
+    // Only one state of each unit and node: 50000020 lost its name, and 50000012 its place, at the end of June.
+    f.change("tabellen/orgeinheiten.yaml", "[orgeinheit, gueltig_ab]", "[orgeinheit]");
+    f.change("tabellen/orgeinheiten.yaml", "felder: [", "felder: [gueltig_ab, ");
+    f.change("umrechnungen/orgeinheiten.sql", "WHERE ", "WHERE name <> 'Logistik' AND ");
+    f.change("tabellen/organisation_baum.yaml", "[knoten, gueltig_ab]", "[knoten]");
+    f.change("tabellen/organisation_baum.yaml", "felder: [", "felder: [gueltig_ab, ");
+    f.change("umrechnungen/organisation_baum.sql", "WHERE ", "WHERE gueltig_ab < DATE '2026-07-01' AND ");
+    f.app(&["ausfuehren"]).unwrap();
+    f.write("rollen/lager.yaml", "rolle: lager\nberichte: alle\nwerte: {orgeinheit_name: [Lager, Montage]}\n");
+    let (p, store) = f.open();
+    let below = |day: &str| {
+        let filter = Choice { filters: vec![("organisation".into(), Limit::Values(vec![("50000010".into(), 0)]))], ..Choice::default() };
+        by_unit(&p, day, &Reach::All, filter, &store)
+    };
+    assert_eq!((below("2026-06-30"), below("2026-07-01")), ("10 1/1, 11 4/3, 12 2/1".into(), "10 1/1, 11 4/3".into()));
+    let reach = Rights::of(&p, &["lager".into()], "", store.database()).report(&p, "luecken");
+    assert_eq!(by_unit(&p, "2026-12-01", &reach, Choice::default(), &store), "11 4/3");
+}
+
+#[test]
+fn the_last_row_says_which_unit_somebody_leads() {
+    let f = Hr::new();
+    f.write("tabellen/leitet.yaml", "tabelle: leitet\nart: bestand\nschluessel: [nutzer, gueltig_ab]\nfelder: [orgeinheit]\naus: umrechnungen/leitet.sql\n");
+    f.write("umrechnungen/leitet.sql", "SELECT 'berg' AS nutzer, gueltig_ab, CASE WHEN name = 'Lager' THEN '50000010' ELSE '50000011' END AS orgeinheit
+      FROM hrp1000_roh WHERE objekt = '50000020'
+      UNION ALL SELECT 'berg', DATE '2199-01-01', '50000012' FROM hrp1000_roh WHERE objekt = '50000001'");
+    f.write("rollen/leitung.yaml", "rolle: leitung\nberichte: alle\nwerte: {orgeinheit: {aus: leitet}}\n");
+    f.app(&["ausfuehren"]).unwrap();
+    let (p, store) = f.open();
+    let reach = Rights::of(&p, &["leitung".into()], "Berg", store.database()).report(&p, "luecken");
+    assert_eq!(by_unit(&p, "2026-12-01", &reach, Choice::default(), &store), "11 4/3");
 }
