@@ -2035,7 +2035,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         if let Some((text, line)) = r.text("hoechstens_alt") {
             t.max_age = MaxAge::read(text);
             if t.max_age.is_none() {
-                r.problem(line, "'hoechstens_alt' muss so aussehen: 30 Minuten, 26 Stunden oder 7 Tage");
+                r.problem(line, "'hoechstens_alt' muss so aussehen: 30 Minuten, 26 Stunden oder 7 Tage, mindestens 5 Minuten und höchstens 365 Tage");
             }
         }
         t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)])

@@ -708,21 +708,38 @@ fn set_up_company(project: &str, input: &mut dyn BufRead, out: &mut dyn Write) -
     if !company::has_administrator(&Users::of(root).read()?.unwrap_or_default()) {
         return Err(format!("zuerst braucht es einen lokalen Nutzer, der auch dann hineinkommt, wenn der Anbieter nicht antwortet: jssdb app nutzer {project} notfall --rollen {EVERYTHING}"));
     }
-    let mut asker = setup::Asker { input, out };
-    let answers = setup::company(&p, &mut asker)?;
-    let c = answers.read(root)?;
-    let secret = ask_company(&c)?;
-    match check_company(&c, &secret) {
-        Ok(missing) => {
+    let mut asker = setup::Asker::new(input, out);
+    let (answers, c, tried) = loop {
+        let mut answers = setup::company(&p, &mut asker)?;
+        let tried = answers.read(root).and_then(|c| {
+            let secret = ask_company(&c)?;
+            Ok((check_company(&c, &secret).map(|m| (m, secret)), c))
+        });
+        let (tried, c) = tried.inspect_err(|_| answers.forget(root))?;
+        let Err(e) = &tried else { break (answers, c, tried) };
+        let next = writeln!(asker.out, "Das hat nicht geklappt: {e}").map_err(|e| e.to_string())
+            .and_then(|()| asker.yes("Die Fragen noch einmal durchgehen? Die Eingabetaste übernimmt dann jeweils deine vorige Antwort (ja/nein)", true));
+        match next {
+            Ok(false) => break (answers, c, tried),
+            again => {
+                answers.forget(root);
+                again?;
+                asker.again();
+            }
+        }
+    };
+    match tried {
+        Ok((missing, secret)) => {
             answers.keep(root)?;
             c.keep_secret(&user(), &secret)?;
             tell_company(&c, &p, &missing, out)?;
             say(out, &format!("Eingerichtet. Die Angaben stehen in {}, das Geheimnis daneben, und dieses kommt weder in Git noch in Sicherungen", file.display()))?;
         }
-        Err(e) => {
-            writeln!(asker.out, "Das hat nicht geklappt: {e}").map_err(|e| e.to_string())?;
-            if !asker.yes("Die Angaben trotzdem speichern, ohne das Geheimnis? Dann kannst du sie in der Datei berichtigen (ja/nein)")? {
-                return Err("es ist nichts eingerichtet".into());
+        Err(_) => {
+            let keep = asker.yes("Die Angaben trotzdem speichern, ohne das Geheimnis? Dann kannst du sie in der Datei berichtigen (ja/nein)", false);
+            if !matches!(keep, Ok(true)) {
+                answers.forget(root);
+                return Err(keep.err().unwrap_or("es ist nichts eingerichtet".into()));
             }
             answers.keep(root)?;
             say(out, &format!("Gespeichert in {}. Danach weiter mit: jssdb app anmeldung {project} --geheimnis", file.display()))?;
@@ -745,6 +762,9 @@ fn tell_company(c: &Company, p: &Project, missing: &[String], out: &mut dyn Writ
         Way::Directory(_) => "Das Firmenverzeichnis antwortet, und das lesende Konto stimmt.".to_string(),
         Way::OpenId(o) => format!("Der Anbieter antwortet und lehnt das Geheimnis nicht ab. Bei ihm muss als Umleitung eingetragen sein: {}{}", o.page, crate::openid::BACK),
     })?;
+    if let Way::OpenId(o) = &c.way && o.refuses_return() {
+        say(out, "  Achtung: Der Anbieter lehnt diese Umleitung ab. Trage sie bei ihm genau so ein, sonst kommt niemand hinein")?;
+    }
     for (group, roles) in &c.groups {
         say(out, &format!("  {group}: {}", roles.join(", ")))?;
         if missing.contains(group) {

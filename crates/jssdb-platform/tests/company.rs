@@ -424,7 +424,7 @@ fn people_come_back_from_a_provider() {
     let (four, cookie) = begin();
     state.lock().unwrap().0 = vec!["Kantine"];
     let answer = back(&four, "richtig", &cookie).1;
-    assert!(answer.contains("keine deiner Gruppen") && session(&answer).is_none(), "{answer}");
+    assert!(answer.contains("keine deiner Gruppen") && answer.contains("Der Anbieter nennt: Kantine.") && session(&answer).is_none(), "{answer}");
     // The provider refuses. Only the browser that began can say so.
     let (five, cookie) = begin();
     let refuse = |cookie: &str| request(addr, "GET", &format!("/anmeldung/zurueck?state={five}&error=%3Cscript%3E&error_description=x"), cookie, "").1;
@@ -454,9 +454,13 @@ fn questions_set_up_the_sign_in_and_a_backup_tells_what_it_lacks() {
     // SAFETY: everything in this program reads the environment through std, which locks it.
     unsafe { std::env::set_var("JSSDB_PASSWORT", "Lesergeheimnis") };
     let file = f.0.join("p/zugang/anmeldung.yaml");
-    let (out, done) = answered(&f, set_up, &(answers("127.0.0.1:1") + "\n"));
+    let (out, done) = answered(&f, set_up, &(answers("127.0.0.1:1") + "nein\n\n"));
     assert!(out.contains("Das hat nicht geklappt") && done.is_err() && !file.exists(), "{out}");
-    let (out, done) = answered(&f, set_up, &answers(&at.to_string()));
+    assert!(!f.0.join("p/zugang/firma-ca.pem").exists(), "nothing is left");
+    // The second time only what was wrong has to be written again.
+    let (out, done) = answered(&f, set_up, &(answers("127.0.0.1:1") + &format!("ja\n\n{at}\n") + &"\n".repeat(8)));
+    assert!(out.contains("(PEM). Leer, wenn dieser Rechner sie schon kennt [") && out.contains("(- für leer)"), "{out}");
+    assert!(f.0.join("p/zugang/firma-ca.pem").exists());
     assert!(done.is_ok() && out.contains("Diese Gruppe gibt es im Verzeichnis nicht") && !out.contains("Lesergeheimnis"), "{out} {done:?}");
     assert!(!fs::read_to_string(&file).unwrap().contains("Lesergeheimnis"));
     assert!(f.app(&["anmeldung", "@p"]).unwrap().contains("vertrieb: nord"));
