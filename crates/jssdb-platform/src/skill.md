@@ -5,15 +5,13 @@ description: Datenmodell, Berichte und Dashboards dieses JSSDB-Projekts anlegen 
 <!-- Geschrieben von "jssdb app anleitung". Dieser Befehl ersetzt die Datei, eigene Regeln gehören nach .aica/regeln.md oder AGENTS.md. -->
 # Ein JSSDB-Projekt bearbeiten
 
-Ein Projekt ist ein Ordner mit Textdateien. JSSDB prüft sie, lädt damit Daten und zeigt Berichte und Planungen.
-
-**Geht es um Planung, Planwerte, Szenarien, Rechenfunktionen, Rollen, Nutzer oder einen Server, dann lade zuerst auch die Anleitung `jssdb-planung`** (`.agents/skills/jssdb-planung/SKILL.md`). Hier steht dazu nichts.
+**Geht es um Planung, Planwerte, Szenarien, Rechenfunktionen, Rollen, Nutzer oder einen Server, dann lade zuerst auch die Anleitung `jssdb-planung`** (`.agents/skills/jssdb-planung/SKILL.md`).
 
 ## So gehst du vor
 
 1. Such zuerst, was es schon gibt: `jssdb app suche . Umsatz Region Monat` mit den Wörtern des Wunsches (alles zeigt `jssdb app katalog .`). Erweitere das Vorhandene nach den Schritten, die sie nennt, statt daneben Neues zu bauen. Bevor du etwas änderst oder löschst, zeigt `jssdb app verwendung . NAME`, was davon abhängt.
 2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Bei SAP-Dateien wie HRP1001 und PA0002 im selben Ordner genügt ein Aufruf für alle. Das legt ein passendes Modell an, auch mit Gültigkeit, Hierarchien und Ketten von Beziehungen, und überschreibt nichts. Stell dem Nutzer die Fragen, die der Befehl ausgibt, und rate die Antworten nicht. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
-3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Die Meldungen nennen Datei und Zeile. Behebe alle. Ein `Hinweis` ist kein Fehler, macht das Ergebnis aber lesbarer.
+3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Behebe alle Meldungen. Ein `Hinweis` ist kein Fehler, macht das Ergebnis aber lesbarer.
 4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde. Zeig es dem Nutzer.
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
 6. `jssdb app bericht . NAME` zeigt einen Bericht. Vergleiche eine Summe mit der Quelle.

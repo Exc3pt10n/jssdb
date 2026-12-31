@@ -24,6 +24,9 @@ impl Folder {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
+    fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.0.join(file)).unwrap()
+    }
     fn change(&self, file: &str, from: &str, to: &str) {
         let text = fs::read_to_string(self.0.join(file)).unwrap();
         assert!(text.contains(from), "{file} lacks {from}:\n{text}");
@@ -159,4 +162,50 @@ fn assistants_can_ask_too() {
     let mut out = Vec::new();
     Assistant::new(&f.0, None, Vec::new()).unwrap().serve(ask.as_bytes(), &mut out).unwrap();
     assert!(String::from_utf8(out).unwrap().contains("Merkmal kunde: merkmale/kunde.yaml"));
+}
+
+fn repairs(first: i64, year: i32, who: &[&str]) -> String {
+    let line = |(i, k): (usize, &&str)| format!("{};{k};0{}.03.{year};{},50\n", first + i as i64, i % 9 + 1, 10 * (i + 1) + year as usize % 7);
+    format!("Auftragsnummer;Werkstatt;Datum;Kosten\n{}", who.iter().enumerate().map(line).collect::<String>())
+}
+
+#[test]
+fn numbers_that_begin_again_replace_nothing() {
+    let f = Folder::new(SHOP);
+    let suggest = |name: &str, text: &str| {
+        f.write(&format!("daten/{name}"), text);
+        f.ok(&["vorschlag", f.0.join("daten").join(name).to_str().unwrap()])
+    };
+    let said = suggest("Reparaturen 2030.csv", &repairs(1, 2030, &["Ost", "West", "Ost", "Mitte", "West"]));
+    assert!(said.contains("Die Nummern in 'auftragsnummer' beginnen bei 1") && said.contains("eindeutig durch: dateijahr, auftragsnummer"), "{said}");
+    f.ok(&["ausfuehren"]);
+    f.write("daten/Reparaturen 2031.csv", &repairs(1, 2031, &["West", "Mitte"]));
+    let run = f.ok(&["ausfuehren"]);
+    assert!(run.contains("reparaturen: 7 Zeilen (vorher 5), 2 Zeilen neu, 0 geändert") && !run.contains("Beginnen die Nummern"), "{run}");
+
+    // A model without the year tells what happens, at once and with a file that comes later.
+    f.change("tabellen/reparaturen_roh.yaml", "  dateijahr: {typ: ganzzahl, aus_dateiname: ja}\n", "");
+    f.change("tabellen/reparaturen.yaml", "dateijahr, ", "");
+    f.change("umrechnungen/reparaturen.sql", "  \"dateijahr\",\n", "");
+    let run = f.ok(&["ausfuehren"]);
+    assert!(run.contains("2 Zeilen späterer Lieferungen haben ältere mit demselben Schlüssel (auftragsnummer) ersetzt"), "{run}");
+    f.write("daten/Reparaturen 2032.csv", &repairs(1, 2032, &["Nord", "Ost", "West", "Nord", "Mitte", "Ost", "Ost", "West", "Ost", "Ost", "West", "Ost"]));
+    let run = f.ok(&["ausfuehren"]);
+    assert!(run.contains("5 Zeilen späterer Lieferungen haben"), "{run}");
+    // One more file that corrects a row and brings new ones is as usual.
+    let old = repairs(1, 2032, &["Nord", "Ost", "West", "Nord", "Mitte", "Ost", "Ost", "West", "Ost", "Ost", "West", "Süd", "Ost"]);
+    f.write("daten/Reparaturen 2033.csv", &old);
+    let run = f.ok(&["ausfuehren"]);
+    assert!(run.contains("1 Zeilen neu, 12 geändert") && !run.contains("Beginnen die Nummern"), "{run}");
+
+    // Months, a text before the number, and numbers that go on.
+    let said = suggest("Pannen_2030-04.csv", "Fall;Ort;Tag\nP-001;Ulm;01.04.2030\nP-002;Kiel;02.04.2030\nP-003;Ulm;02.04.2030\n");
+    assert!(said.contains("eindeutig durch: dateizeitraum, fall"), "{said}");
+    // A list of things may be the same ones in each file.
+    let said = suggest("Teile 2030.csv", "Teile-Nr;Bezeichnung\n1;Rahmen\n2;Sattel\n3;Klingel\n");
+    assert!(said.contains("Meint die nächste Datei mit denselben Nummern dasselbe?") && f.read("merkmale/teile_nr.yaml").contains("stammdaten: teile"), "{said}");
+    let said = suggest("Kontrollen 2030.csv", &repairs(5001, 2030, &["Ost", "West", "Ost"]).replace("Auftragsnummer", "Kontrolle"));
+    assert!(!said.contains("beginnen bei 1"), "{said}");
+    f.ok(&["pruefen"]);
+    f.ok(&["ausfuehren"]);
 }
