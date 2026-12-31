@@ -252,6 +252,39 @@ pub struct Hierarchy {
     pub line: usize,
 }
 
+/// `Kurse`: a table that says how much one unit is in another.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rates {
+    /// The `Merkmal` with the units.
+    pub of: (String, usize),
+    pub table: (String, usize),
+    /// Columns of the table: one unit of `from` is `factor` units of `to`.
+    pub from: (String, usize),
+    pub to: (String, usize),
+    pub factor: (String, usize),
+    /// Since when a rate holds, until the next one.
+    pub since: Option<(String, usize)>,
+    pub line: usize,
+}
+
+impl Rates {
+    /// Other keys of the table, such as a material. A row needs the rate with the same values.
+    pub fn same<'a>(&'a self, p: &'a Project) -> Vec<&'a str> {
+        let own = |k: &str| k == self.from.0 || k == self.to.0 || self.since.as_ref().is_some_and(|s| s.0 == k);
+        p.tables.get(&self.table.0).into_iter().flat_map(|t| &t.key).map(|(k, _)| k.as_str()).filter(|k| !own(k)).collect()
+    }
+}
+
+/// What a report converts its `Kennzahlen` to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Convert {
+    pub rates: (String, usize),
+    /// The first one, unless a reader chooses another.
+    pub to: Vec<(String, usize)>,
+    /// The `Merkmal` with the time of the rate.
+    pub at: Option<(String, usize)>,
+}
+
 /// A planning, its line, and the versions of it that a report shows.
 pub type Beside = (String, usize, Vec<(String, usize)>);
 
@@ -341,6 +374,7 @@ pub struct Report {
     pub plans: Vec<Beside>,
     /// Whether `ist` minus plan stands beside each of them.
     pub deviation: bool,
+    pub convert: Option<Convert>,
     pub line: usize,
 }
 
@@ -528,6 +562,7 @@ pub struct Project {
     pub tables: BTreeMap<String, Table>,
     pub views: BTreeMap<String, View>,
     pub hierarchies: BTreeMap<String, Hierarchy>,
+    pub rates: BTreeMap<String, Rates>,
     pub reports: BTreeMap<String, Report>,
     pub overviews: BTreeMap<String, Overview>,
     pub plannings: BTreeMap<String, Planning>,
@@ -892,6 +927,19 @@ impl Reader<'_> {
         (None, inner.required("merkmal"))
     }
 
+    /// `umrechnung: {kurse: wechselkurse, in: EUR, zum: datum}`, or `in: [EUR, USD]`.
+    fn convert(&mut self) -> Option<Convert> {
+        let node = self.get("umrechnung")?;
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, "'umrechnung' muss so aussehen: {kurse: wechselkurse, in: EUR, zum: datum}");
+            return None;
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line: node.line, problems: self.problems };
+        inner.only(&["kurse", "in", "zum"]);
+        let (rates, to, at) = (inner.required("kurse"), inner.required_list("in"), inner.text("zum"));
+        rates.filter(|_| !to.is_empty()).map(|rates| Convert { rates, to, at })
+    }
+
     /// `zusammenfassen: maximum` or `{letzter: stichtag}`.
     fn total(&mut self) -> Option<Total> {
         const NAMES: [(&str, Option<Fold>); 6] = [
@@ -1173,6 +1221,7 @@ pub const TRAITS: (&str, &str) = ("merkmale", "merkmal");
 pub const TABLES: (&str, &str) = ("tabellen", "tabelle");
 pub const VIEWS: (&str, &str) = ("sichten", "sicht");
 pub const HIERARCHIES: (&str, &str) = ("hierarchien", "hierarchie");
+pub const RATES: (&str, &str) = ("kurse", "kurse");
 pub const REPORTS: (&str, &str) = ("berichte", "bericht");
 pub const OVERVIEWS: (&str, &str) = ("uebersichten", "uebersicht");
 pub const PLANNINGS: (&str, &str) = ("planungen", "planung");
@@ -1250,8 +1299,13 @@ impl Project {
                 h.label.clone_from(name);
             }
         }
+        p.rates = each(root, RATES, &mut problems, |r| {
+            r.only(&["kurse", "merkmal", "tabelle", "von", "nach", "faktor", "ab"]);
+            let [of, table, from, to, factor] = ["merkmal", "tabelle", "von", "nach", "faktor"].map(|k| r.required(k));
+            Some(Rates { of: of?, table: table?, from: from?, to: to?, factor: factor?, since: r.text("ab"), line: r.line })
+        })?;
         p.reports = each(root, REPORTS, &mut problems, |r| {
-            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung"]);
+            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung", "umrechnung"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
@@ -1274,7 +1328,8 @@ impl Project {
             let (title, more, filters) = (r.title("bericht"), r.list("aufriss"), r.filters());
             let computed = r.computed();
             let (chart, drawn) = r.chart();
-            Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, plans, deviation, line: r.line })
+            let convert = r.convert();
+            Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, plans, deviation, convert, line: r.line })
         })?;
         p.overviews = each(root, OVERVIEWS, &mut problems, |r| {
             r.only(&["uebersicht", "titel", "kacheln", "filter"]);

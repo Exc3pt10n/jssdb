@@ -2402,7 +2402,7 @@ fn readers_lay_out_and_filter_a_report() {
     let rows = |rows: &[&str]| Some(rows.iter().map(|r| r.to_string()).collect::<Vec<_>>());
     let show = |rows, column: Option<Option<&str>>, filters: &[(&str, Limit)], reach: &Reach| {
         let filters = filters.iter().map(|(n, l)| (n.to_string(), l.clone())).collect();
-        chosen_report(&f, &Choice { rows, column: column.map(|c| c.map(String::from)), filters, sort: None }, reach)
+        chosen_report(&f, &Choice { rows, column: column.map(|c| c.map(String::from)), filters, sort: None, unit: None }, reach)
     };
     let all = Reach::All;
     assert_eq!(show(None, None, &[], &all).unwrap(), "monat menge/1 10.111/2 1.000");
@@ -3169,6 +3169,95 @@ Kalt * 7 l * 6 l 0 6 l
 Milch 5 l 7 l -2 l 6 l 6 l
 Eier 12 (ohne Einheit) 12 (ohne Einheit) 0 0
 ");
+}
+
+#[test]
+fn units_are_converted_with_a_table_of_rates() {
+    let f = Folder::new("rates");
+    f.write("p/daten/v.csv", "monat,ware,waehrung,umsatz,mass,menge\n1,Mehl,EUR,10.00,St,4\n1,Eier,USD,10.05,St,50\n1,Mehl,USD,10.05,kg,3\n2,Mehl,USD,10.00,St,1\n3,Mehl,USD,1.00,St,1\n2,Eier,JPY,500.00,St,100\n");
+    f.write("p/daten/k.csv", "von,nach,ab,kurs\nUSD,EUR,1,0.9\nUSD,EUR,2,0.8\nEUR,USD,1,1.1\n");
+    f.write("p/daten/g.csv", "ware,von,nach,faktor\nMehl,St,kg,2\nEier,St,kg,0.06\n");
+    let raw = |name: &str, fields: &str| f.write(&format!("p/tabellen/{name}_roh.yaml"), format!("tabelle: {name}_roh\nart: rohdaten\ndatei: daten/{name}.csv\nfelder: {{{fields}}}\n"));
+    raw("v", "monat: ganzzahl, ware: text, waehrung: text, umsatz: \"dezimal(15,2)\", mass: text, menge: ganzzahl");
+    raw("k", "von: text, nach: text, ab: ganzzahl, kurs: \"dezimal(12,4)\"");
+    raw("g", "ware: text, von: text, nach: text, faktor: \"dezimal(12,4)\"");
+    f.write("p/tabellen/v.yaml", "tabelle: v\nart: bewegungen\nmerkmale: [monat, ware, waehrung, mass]\nkennzahlen:\n  umsatz: {typ: \"dezimal(15,2)\", einheit: {merkmal: waehrung}}\n  menge: {typ: ganzzahl, einheit: {merkmal: mass}}\naus: umrechnungen/v.sql\n");
+    f.write("p/tabellen/k.yaml", "tabelle: k\nart: bestand\nschluessel: [von, nach, ab]\nkennzahlen: {kurs: \"dezimal(12,4)\"}\naus: umrechnungen/k.sql\n");
+    f.write("p/tabellen/g.yaml", "tabelle: g\nart: bestand\nschluessel: [ware, von, nach]\nkennzahlen: {faktor: \"dezimal(12,4)\"}\naus: umrechnungen/g.sql\n");
+    f.write("p/umrechnungen/v.sql", "SELECT monat, ware, waehrung, mass, umsatz, menge FROM v_roh");
+    f.write("p/umrechnungen/k.sql", "SELECT von, nach, ab, kurs FROM k_roh");
+    f.write("p/umrechnungen/g.sql", "SELECT ware, von, nach, faktor FROM g_roh");
+    for (n, ty) in [("monat", "ganzzahl"), ("ab", "ganzzahl"), ("ware", "text"), ("waehrung", "text"), ("mass", "text"), ("von", "text"), ("nach", "text")] {
+        f.write(&format!("p/merkmale/{n}.yaml"), format!("merkmal: {n}\ntyp: {ty}\n"));
+    }
+    f.write("p/kurse/geld.yaml", "kurse: geld\nmerkmal: waehrung\ntabelle: k\nvon: von\nnach: nach\nfaktor: kurs\nab: ab\n");
+    f.write("p/kurse/gewicht.yaml", "kurse: gewicht\nmerkmal: mass\ntabelle: g\nvon: von\nnach: nach\nfaktor: faktor\n");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [v]\n");
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [waehrung, monat]\nkennzahl: umsatz\nversionen: [plan]\n");
+    let report = |more: &str| {
+        f.write("p/berichte/summe.yaml", format!("bericht: summe\nsicht: s\n{more}\n"));
+        f.ok(&["bericht", "@p", "summe"]).split_inclusive('\n').map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ") + "\n").collect::<String>()
+    };
+    f.ok(&["ausfuehren", "@p"]);
+    {
+        let (p, mut store) = (Project::read(&f.0.join("p")).unwrap().0, Store::open(f.0.join("p/datenbank")).unwrap());
+        for (seen, new, monat) in [("0", "0,01", "2"), ("0,01", "0,02", "2"), ("0,02", "100", "2"), ("0", "5", "3")] {
+            enter(&p, &Entry { planning: "plan", ..entry(["USD", monat], seen, new) }, &Reach::All, &mut store).unwrap();
+        }
+    }
+    const TO: &str = "umrechnung: {kurse: geld, in: [EUR, USD], zum: monat}";
+    // Each row is rounded: 10.05 at 0.9 is 9.05. The last rate goes on. Without a rate the value stays what it is.
+    assert_eq!(report(&format!("zeilen: [waehrung, monat]\nkennzahlen: [umsatz, menge]\nzwischensummen: ja\n{TO}")), "\
+waehrung monat umsatz menge
+EUR 1 10,00 EUR 4 St
+EUR Summe 10,00 EUR 4 St
+JPY 2 500,00 JPY 100 St
+JPY Summe 500,00 JPY 100 St
+USD 1 18,10 EUR *
+USD 2 8,00 EUR 1 St
+USD 3 0,80 EUR 1 St
+USD Summe 26,90 EUR *
+Summe * *
+");
+    // The same sums in another layout, put together from lines, with what is planned: 100 at 0.8 and 5 at 0.8.
+    assert_eq!(report(&format!("zeilen: [monat]\nkennzahlen: [umsatz]\nzwischensummen: ja\nfilter: {{waehrung: [EUR, USD]}}\nplan: {{plan: [plan]}}\nabweichung: ja\nsortierung: umsatz\nberechnet: {{doppelt: {{formel: 2 * umsatz}}}}\n{TO}")), "\
+monat umsatz umsatz plan umsatz Abweichung zu plan doppelt
+1 28,10 EUR 28,10 EUR 56,20
+2 8,00 EUR 80,00 EUR -72,00 EUR 16,00
+3 0,80 EUR 4,00 EUR -3,20 EUR 1,60
+Summe 36,90 EUR 84,00 EUR -47,10 EUR 73,80
+");
+    // A factor for each article. What is in kg already stays.
+    assert_eq!(report("zeilen: [ware]\nkennzahlen: [menge]\nzwischensummen: ja\numrechnung: {kurse: gewicht, in: kg}"), "\
+ware menge
+Eier 9 kg
+Mehl 15 kg
+Summe 24 kg
+");
+    report(&format!("zeilen: [monat]\nkennzahlen: [umsatz]\n{TO}"));
+    let sum = |unit: Option<&str>| {
+        let choice = Choice { filters: vec![("waehrung".into(), Limit::Values(vec![("EUR".into(), 0)]))], unit: unit.map(String::from), ..Choice::default() };
+        chosen_report(&f, &choice, &Reach::All)
+    };
+    f.change("p/berichte/summe.yaml", "kennzahlen", "aufriss: [waehrung]\nkennzahlen");
+    assert!(sum(None).unwrap().contains("10,00 EUR") && sum(Some("USD")).unwrap().contains("11,00 USD") && sum(Some("")).unwrap().contains("10,00 EUR"));
+    assert!(sum(Some("JPY")).unwrap_err().contains("lässt sich dieser Bericht nicht umrechnen"));
+
+    let wrong = |file: &str, from: &str, to: &str, says: &str| {
+        let old = f.read(file);
+        f.change(file, from, to);
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(says), "{to}: {e}");
+        f.write(file, old);
+    };
+    wrong("p/berichte/summe.yaml", "kurse: geld", "kurse: gelt", "berichte/summe.yaml:6: die Kurse 'gelt' gibt es nicht, meinst du 'geld'");
+    wrong("p/berichte/summe.yaml", ", zum: monat", "", "die Kurse gelten ab 'ab'. Nenne mit 'zum'");
+    wrong("p/berichte/summe.yaml", "zum: monat", "zum: ware", "braucht denselben Typ wie 'ab'");
+    wrong("p/berichte/summe.yaml", TO, "umrechnung: EUR", "'umrechnung' muss so aussehen");
+    wrong("p/berichte/summe.yaml", TO, "umrechnung: {kurse: gewicht, in: kg}\nplan: {plan: [paln]}", "hat keine Version");
+    wrong("p/kurse/geld.yaml", "faktor: kurs", "faktor: kurz", "kurse/geld.yaml:6: eine Dezimalzahl oder ganze Zahl 'kurz' gibt es dort nicht, meinst du 'kurs'");
+    wrong("p/kurse/geld.yaml", "ab: ab", "ab: monat", "im Schlüssel der Tabelle das Merkmal 'monat'");
+    wrong("p/tabellen/v.yaml", "umsatz: {typ: \"dezimal(15,2)\", einheit: {merkmal: waehrung}}", "umsatz: {typ: \"dezimal(15,2)\"}", "keine Kennzahl der Sicht hat ihre Einheit in 'waehrung'");
 }
 
 /// Customer and supplier both have a country, and countries have a continent.

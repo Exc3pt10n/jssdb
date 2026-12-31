@@ -13,6 +13,7 @@ mod calendar;
 mod check;
 mod command;
 mod connect;
+mod convert;
 mod csv;
 mod database;
 mod export;

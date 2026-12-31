@@ -4,11 +4,12 @@
 use crate::access::{Gate, Reach};
 use crate::allowed;
 use crate::check::{Attributes, plan_sql, texts, view_sql};
+use crate::convert::{UNIT, decimals};
 use crate::csv::{self, Format};
 use crate::database::{ident, query};
 use crate::hierarchy::Tree;
 use crate::locks::Locks;
-use crate::model::{Journal, Planning, Project, Type};
+use crate::model::{Convert, Journal, Planning, Project, Type};
 use crate::runs::now;
 use crate::report::{compare, today, show_measure};
 use crate::total::Unit;
@@ -213,14 +214,22 @@ pub fn planned_by(p: &Project, name: &str, version: &str, by: &[&str], (within, 
 }
 
 /// The same with the unit of each sum, which `unit` says for every row.
-pub fn planned_with_unit(p: &Project, name: &str, version: &str, (by, unit): (&[&str], &str), (within, more): (&str, &[&str]), day: i64, db: &Database) -> Result<BTreeMap<Key, (i64, Unit)>, String> {
+pub fn planned_with_unit(p: &Project, name: &str, version: &str, (by, unit, convert): (&[&str], &str, Option<&Convert>), (within, more): (&str, &[&str]), day: i64, db: &Database) -> Result<BTreeMap<Key, (i64, Unit)>, String> {
     let more: Vec<_> = more.iter().copied().chain((!by.contains(&unit)).then_some(unit)).collect();
     let split: Vec<_> = by.iter().copied().chain((!by.contains(&unit)).then_some(unit)).collect();
     let at = split.iter().position(|t| *t == unit).unwrap_or(0);
     let mut out: BTreeMap<Key, (i64, Unit)> = BTreeMap::new();
     let plan = planning(p, name, version)?;
-    let needed: Vec<_> = by.iter().chain(&more).copied().collect();
-    let from = plan_sql(p, name, plan, &plan.layers(version), &needed, day);
+    let mut needed: Vec<_> = by.iter().chain(&more).copied().collect();
+    let from = match convert {
+        None => plan_sql(p, name, plan, &plan.layers(version), &needed, day),
+        Some(c) => {
+            needed.retain(|n| *n != UNIT);
+            needed.extend(c.needs(p));
+            let places = p.measure(&plan.view.0, &plan.measure.0).and_then(|f| decimals(f.ty));
+            c.sql(p, &plan_sql(p, name, plan, &plan.layers(version), &needed, day), &needed, &[(Journal::DIFFERENCE, places)], day)?
+        }
+    };
     for (Key(mut key), v) in grouped(&split, Journal::DIFFERENCE, &format!("{from} AS sicht WHERE {within}"), db)?.1 {
         let of = key[at].clone();
         key.truncate(by.len());

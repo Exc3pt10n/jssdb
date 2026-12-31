@@ -228,7 +228,7 @@ function choiceOf(chosen) {
     if (n === "filter") filters.set(v, (last = []));
     else if (["wert", "von", "bis"].includes(n)) last?.push([n, v]);
   }
-  const order = [...chosen].filter(([n]) => ["sortiert", "richtung", "hoechstens"].includes(n));
+  const order = [...chosen].filter(([n]) => ["sortiert", "richtung", "hoechstens", "in"].includes(n));
   return { kind: chosen.get("diagramm"), order, layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
 }
 
@@ -310,6 +310,7 @@ function reportActions(name, chosen, r) {
     if (filter) line.append(filterBox([name], of, label, filter === "bereich", filters, () => go(layout)));
     box.append(line);
   }
+  const unit = order.filter(([n]) => n === "in");
   const names = r.namen.flatMap((n, i) => (n ? [[n, r.kennzahlen[i]]] : []));
   if (names.length) {
     const [by = "", way = "absteigend", most = null] = r.sortierung ?? [];
@@ -319,7 +320,7 @@ function reportActions(name, chosen, r) {
     const limit = el("input", { type: "number", min: 1, max: 1000, placeholder: "alle", ariaLabel: `Wie viele Werte von ${r.zeilen[0]}`, value: most ?? "" });
     const sort = () => {
       if (!limit.reportValidity()) return;
-      go(layout, kind, field.value ? [["sortiert", field.value], ["richtung", direction.value], ...(limit.value ? [["hoechstens", limit.value]] : [])] : [["sortiert", ""]]);
+      go(layout, kind, [...unit, ...(field.value ? [["sortiert", field.value], ["richtung", direction.value], ...(limit.value ? [["hoechstens", limit.value]] : [])] : [["sortiert", ""]])]);
     };
     for (const input of [field, direction, limit]) input.addEventListener("change", sort);
     direction.disabled = limit.disabled = !by;
@@ -335,7 +336,14 @@ function reportActions(name, chosen, r) {
   const now = kindOf(chosen, r);
   const select = el("select", {}, ...kinds.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
   select.addEventListener("change", () => go(layout, select.value === (r.diagramm ?? "tabelle") ? null : select.value));
-  return [el("label", {}, "Diagramm ", select), save("xlsx", "Als Excel-Datei"), save("csv", "Als CSV-Datei"), box];
+  const extra = [];
+  if (r.umrechnung) {
+    const [now, all] = r.umrechnung;
+    const units = el("select", {}, ...[...all.map((u) => [u, u]), ["", "nicht umrechnen"]].map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
+    units.addEventListener("change", () => go(layout, kind, [...(units.value === all[0] ? [] : [["in", units.value]]), ...order.filter(([n]) => n !== "in")]));
+    extra.push(el("label", {}, "Umrechnen in ", units));
+  }
+  return [el("label", {}, "Diagramm ", select), ...extra, save("xlsx", "Als Excel-Datei"), save("csv", "Als CSV-Datei"), box];
 }
 
 /** Filters as they are sent. */

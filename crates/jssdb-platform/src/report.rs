@@ -3,9 +3,10 @@
 use crate::access::Reach;
 use crate::check::{limit_sql, running, texts, view_sql};
 use crate::database::{ident, query};
+use crate::convert::{UNIT, decimals};
 use crate::formula;
 use crate::hierarchy::Tree;
-use crate::model::{How, Limit, Project, Report, Sort, Type};
+use crate::model::{Convert, How, Limit, Project, Report, Sort, Type};
 use crate::planning::{Key, planned_by, planned_with_unit};
 use crate::total::{Figure, Totals, Unit};
 use jssdb_execution::QueryResult;
@@ -56,6 +57,8 @@ pub struct Choice {
     pub filters: Vec<(String, Limit)>,
     /// `Some(None)` means the order of the `Merkmale`.
     pub sort: Option<Option<Sort>>,
+    /// One of the units that the model names for converting, or an empty text for those of the rows.
+    pub unit: Option<String>,
 }
 
 /// The report with what a reader chose. They get only `Merkmale` that the model names for it,
@@ -71,6 +74,16 @@ pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String
     if let Some(column) = &choice.column {
         column.iter().try_for_each(allowed)?;
         r.column = column.clone().map(|t| (t, 0));
+    }
+    if let Some(unit) = &choice.unit {
+        let all = r.convert.take().ok_or("dieser Bericht rechnet nichts um")?;
+        if !unit.is_empty() {
+            let to: Vec<_> = all.to.iter().filter(|t| t.0 == *unit).cloned().collect();
+            if to.is_empty() {
+                return Err(format!("in '{unit}' lässt sich dieser Bericht nicht umrechnen"));
+            }
+            r.convert = Some(Convert { to, ..all });
+        }
     }
     if r.rows.is_empty() {
         return Err("ein Bericht braucht mindestens ein Merkmal in den Zeilen".into());
@@ -137,6 +150,12 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
 }
 
 impl Report {
+    /// How a `Kennzahl` is converted, if it is.
+    fn converts(&self, p: &Project, f: &Figure) -> Option<&Convert> {
+        let of = |c: &&Convert| p.rates.get(&c.rates.0).is_some_and(|r| f.unit.as_ref() == Some(&r.of.0));
+        self.convert.as_ref().filter(of)
+    }
+
     /// The report without some `Kennzahlen` and all that is computed from them or sorted by them.
     /// `None` if none is left.
     pub fn without(&self, p: &Project, hidden: &[&str]) -> Option<Report> {
@@ -273,7 +292,8 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         }
     }
     let measures: Vec<&str> = r.measures.iter().map(|(m, _)| m.as_str()).chain(hidden.iter().copied()).collect();
-    let special: Vec<Figure> = measures.iter().filter_map(|m| p.figure(&r.view.0, m)).collect();
+    let mut special: Vec<Figure> = measures.iter().filter_map(|m| p.figure(&r.view.0, m)).collect();
+    let converted = |f: &Figure| r.converts(p, f).is_some();
     // Of what does not add up, the query only says whether there is a value.
     let sums = measures.iter().map(|m| {
         let sum = if special.iter().any(|s| s.name == *m) { "MAX" } else { "SUM" };
@@ -290,7 +310,23 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     }
     let over = special.iter().flat_map(|s| s.total.over.as_ref().map(|o| &o.0).into_iter().chain(&s.unit)).map(String::as_str);
     let read: Vec<_> = needed.iter().chain(&more).copied().chain(over).collect();
-    let from = format!("{} AS sicht WHERE {within}", view_sql(p, &r.view.0, &read, day));
+    let from = match &r.convert {
+        None => view_sql(p, &r.view.0, &read, day),
+        Some(c) => {
+            let read: Vec<_> = read.iter().copied().chain(c.needs(p)).collect();
+            let value = |m: &str| {
+                let convert = special.iter().any(|f| f.name == m && converted(f));
+                p.measure(&r.view.0, m).filter(|_| convert).and_then(|f| decimals(f.ty))
+            };
+            c.sql(p, &view_sql(p, &r.view.0, &read, day), &read, &measures.iter().map(|m| (*m, value(m))).collect::<Vec<_>>(), day)?
+        }
+    };
+    let from = format!("{from} AS sicht WHERE {within}");
+    for f in &mut special {
+        if r.converts(p, f).is_some() {
+            f.unit = Some(UNIT.into());
+        }
+    }
     let mut result = query(&format!("SELECT {select} FROM {from} GROUP BY {by} ORDER BY {by}"), db)?;
     // Nodes and what is left out are other sums than those over the last `Merkmale`.
     let plain = r.sort.is_none() && !r.rows.iter().any(|(t, _)| p.hierarchies.contains_key(t));
@@ -400,8 +436,10 @@ fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), day
     for (name, _, versions) in &r.plans {
         for (v, _) in versions {
             let of = &p.plannings[name].measure.0;
-            let sums = match p.figure(&r.view.0, of).and_then(|f| f.unit) {
-                Some(unit) => planned_with_unit(p, name, v, (needed, &unit), within, day, db)?,
+            let figure = p.figure(&r.view.0, of);
+            let convert = figure.as_ref().and_then(|f| r.converts(p, f));
+            let sums = match figure.and_then(|f| f.unit) {
+                Some(unit) => planned_with_unit(p, name, v, (needed, if convert.is_some() { UNIT } else { &unit }, convert), within, day, db)?,
                 None => planned_by(p, name, v, needed, within, day, db)?.into_iter().map(|(k, v)| (k, (v, Unit::Nothing))).collect(),
             };
             plans.push((of, v, sums));

@@ -819,6 +819,7 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
             ("wert", Some(Limit::Values(all))) => all.push(v()),
             ("von", Some(limit)) => *limit = Limit::Range(Some(v()), if let Limit::Range(_, to) = limit { to.take() } else { None }),
             ("bis", Some(limit)) => *limit = Limit::Range(if let Limit::Range(from, _) = limit { from.take() } else { None }, Some(v())),
+            ("in", _) => out.unit = Some(v().0),
             ("sortiert", _) => out.sort = Some(Some(Sort { by: v().0, descending: true, most: None, line: 0 }).filter(|s| !s.by.is_empty())),
             ("richtung" | "hoechstens", _) => {
                 let Some(Some(sort)) = &mut out.sort else { return Err(wrong(format!("'{n}' braucht 'sortiert' davor"))) };
@@ -959,7 +960,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{}}}",
+        "{{\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{}}}",
         text(&shown.title),
         report_traits(p, name, shown),
         list(filters_text(p, shown).iter().map(|f| text(f))),
@@ -978,6 +979,10 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
         })),
         shown.sort.as_ref().map_or("null".into(), |s| {
             list([text(&s.by), text(if s.descending { "absteigend" } else { "aufsteigend" }), s.most.map_or("null".into(), |n| n.to_string())])
+        }),
+        // The unit now, and all that the model names.
+        p.reports.get(name).and_then(|r| r.convert.as_ref()).map_or("null".into(), |c| {
+            list([text(shown.convert.as_ref().map_or("", |c| &c.to[0].0)), list(c.to.iter().map(|t| text(&t.0)))])
         }),
     )
 }

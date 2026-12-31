@@ -8,7 +8,7 @@ use crate::backup::DATABASE;
 use crate::check::check;
 use crate::command::read;
 use crate::database::query_within;
-use crate::model::{HIERARCHIES, Journal, Kind, PLANNINGS, Project, REPORTS, ROLES, Source, TABLES, TRAITS, VIEWS};
+use crate::model::{HIERARCHIES, Journal, Kind, PLANNINGS, Project, RATES, REPORTS, ROLES, Source, TABLES, TRAITS, VIEWS};
 use crate::report::run;
 use crate::ship::{self, Files};
 use jssdb_persist::{Error, Store};
@@ -203,7 +203,7 @@ impl Assistant {
 
     /// The files of the model by path.
     fn files(&self, p: &Project) -> Result<Files, String> {
-        let folders = [TRAITS.0, TABLES.0, VIEWS.0, REPORTS.0, PLANNINGS.0, ROLES.0, HIERARCHIES.0];
+        let folders = [TRAITS.0, TABLES.0, VIEWS.0, REPORTS.0, PLANNINGS.0, ROLES.0, HIERARCHIES.0, RATES.0];
         let mut files = ship::files(&self.root)?;
         files.retain(|name, _| {
             let folder = name.split_once('/').map(|(f, _)| f);
