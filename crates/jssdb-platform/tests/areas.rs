@@ -114,7 +114,7 @@ fn an_area_loads_its_own_sources() {
     let run = f.ok(&["ausfuehren", "--bereich", "werkstatt"]);
     has(&run, &["reparaturen: 3 Zeilen (vorher 2)", "vorstellungen: 2 Zeilen (vorher 2), unverändert"]);
     assert!(!run.contains("vorstellungen_roh"), "{run}");
-    has(&f.ok(&["laeufe"]), &["Bereich werkstatt"]);
+    has(&f.ok(&["laeufe"]), &["Befehl, nur Bereich werkstatt"]);
     has(&f.ok(&["ausfuehren"]), &["vorstellungen: 3 Zeilen (vorher 2)"]);
     has(&f.app(&["ausfuehren", "--bereich", "werkstat"]).unwrap_err(), &["meinst du 'werkstatt'?"]);
     has(&f.app(&["ausfuehren", "--bereich", "werkstatt", "--neu"]).unwrap_err(), &["geht nicht zusammen"]);

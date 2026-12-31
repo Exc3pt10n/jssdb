@@ -3,14 +3,16 @@
 use crate::backup::{DATABASE, back_up, copy};
 use crate::build::{Change, Load, MAX_LOG, compute};
 use crate::check::{check, hints};
-use crate::model::{Kind, Project, is_name};
+use crate::model::{hint, Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
 use crate::report::as_text;
 use jssdb_types::time::parse_date;
 use crate::tls::Tls;
 use crate::users::{User, Users, guarded, hash, new_password, refuse_foreign, user_name};
-use crate::runs::{Run, now, past, show_time, user};
+use crate::runs::{Run, now, past, reason, show_time, user};
+use crate::notify::{self, Ways};
+use crate::post::{Mail, Way, check_webhook};
 use crate::ship;
 use crate::source::fits;
 use crate::steps::{Progress, fresh, set_aside, show_millis, steps};
@@ -41,6 +43,13 @@ jssdb app - Anwendungen aus Textdateien
            [--ca DATEI | --unverschluesselt]      eine Datenbank einrichten oder ändern, nachdem die
                                                   Verbindung geklappt hat; mit --loeschen vergessen.
                                                   Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
+  jssdb app nachricht  PROJEKT                    zeigen, wer erfährt, wenn Daten nicht wie geplant laden
+  jssdb app nachricht  PROJEKT NAME teams         einen Kanal in Teams einrichten. Fragt nach der Adresse
+                                                  des Webhooks, oder sie steht in JSSDB_PASSWORT
+  jssdb app nachricht  PROJEKT NAME smtp://NUTZER@SERVER:587 --an A,B [--von C] [--ca DATEI | --unverschluesselt]
+                                                  Mails einrichten; mit smtps:// auf Port 465
+  jssdb app nachricht  PROJEKT NAME [--testen | --loeschen]
+                                                  eine Probe schicken, oder nichts mehr schicken
   jssdb app anleitung  PROJEKT                    die Anleitung für AICA und andere KI-Assistenten
                                                   in das Projekt schreiben oder erneuern
   jssdb app mcp        PROJEKT [--rollen A,B]     lesender Zugang für KI-Assistenten (MCP), den sie selbst
@@ -116,6 +125,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     let (mut on_day, mut table): (Option<String>, Option<String>) = (None, None);
     let (mut into, mut login, mut authority, mut agreed) = (None, None, None, None);
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
+    let (mut to, mut from, mut trial) = (None, None, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
@@ -135,6 +145,12 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             "--adresse" => &mut address,
             "--zertifikat" => &mut certificate,
             "--schluessel" => &mut key,
+            "--an" => &mut to,
+            "--von" => &mut from,
+            "--testen" => {
+                trial = true;
+                continue;
+            }
             "--neues-passwort" => {
                 renew = true;
                 continue;
@@ -170,9 +186,12 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if (name.is_some() || sheet.is_some() || source.is_some()) && positional.first() != Some(&"vorschlag") {
         return Err("--name, --blatt und --quelle gehören nur zu 'vorschlag'".into());
     }
-    let connects = matches!(positional[..], ["quelle", _, _, _]);
+    let connects = matches!(positional[..], ["quelle", _, _, _] | ["nachricht", _, _, _]);
+    if (to.is_some() || from.is_some()) && !matches!(positional[..], ["nachricht", _, _, _]) || trial && !matches!(positional[..], ["nachricht", _, _]) {
+        return Err("--an, --von und --testen gehören nur zu 'nachricht PROJEKT NAME'".into());
+    }
     if open_line && !connects {
-        return Err("--unverschluesselt gehört nur zu 'quelle PROJEKT NAME ADRESSE'".into());
+        return Err("--unverschluesselt gehört nur zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
     }
     let load = match &table {
         _ if area.is_some() && (anew || table.is_some()) => return Err("--bereich geht nicht zusammen mit --neu und --tabelle".into()),
@@ -193,14 +212,14 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
     if renew && !matches!(positional[..], ["nutzer", _, _]) {
         return Err("--neues-passwort gehört nur zu 'nutzer PROJEKT NAME'".into());
     }
-    if delete && !matches!(positional[..], ["nutzer" | "quelle", _, _]) {
-        return Err("--loeschen gehört nur zu 'nutzer PROJEKT NAME' und 'quelle PROJEKT NAME'".into());
+    if delete && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht", _, _]) {
+        return Err("--loeschen gehört nur zu 'nutzer', 'quelle' und 'nachricht' mit PROJEKT NAME".into());
     }
     if (login.is_some() || agreed.is_some()) && positional.first() != Some(&"ausliefern") {
         return Err("--nutzer und --ja gehören nur zu 'ausliefern'".into());
     }
     if authority.is_some() && !connects && positional.first() != Some(&"ausliefern") {
-        return Err("--ca gehört nur zu 'ausliefern' und 'quelle PROJEKT NAME ADRESSE'".into());
+        return Err("--ca gehört nur zu 'ausliefern' und zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
     }
     // The others only read files that are no secrets.
     let folders = match positional[..] {
@@ -239,13 +258,56 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             Ok(())
         }
         ["quelle", project, name, address] => {
-            let trust = match (authority, open_line) {
-                (Some(_), true) => return Err("--ca und --unverschluesselt widersprechen sich".into()),
-                (Some(file), _) => Trust::Authority(fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?),
-                (None, true) => Trust::Unencrypted,
-                (None, false) => Trust::System,
+            add_source(Path::new(project), name, address, trust(authority, open_line)?, out)
+        }
+        ["nachricht", project] => {
+            let all = Ways::of(Path::new(project)).read()?;
+            if all.is_empty() {
+                return say(out, "Niemand erfährt auf diesem Rechner von selbst, wenn Daten nicht wie geplant laden");
+            }
+            all.iter().try_for_each(|(name, w)| say(out, &format!("{name}: {}", w.show())))
+        }
+        ["nachricht", project, name] if delete => {
+            Ways::of(&existing(Path::new(project))?).change(&user(), |all| all.remove(name).map(|_| ()).ok_or(format!("'{name}' gibt es nicht")))?;
+            say(out, &format!("'{name}' ist gelöscht"))
+        }
+        ["nachricht", project, name] => {
+            let all = Ways::of(Path::new(project)).read()?;
+            let way = all.get(name).ok_or_else(|| format!("'{name}' gibt es nicht{}", hint(name, all.keys().map(String::as_str))))?;
+            if !trial {
+                return say(out, &format!("{name}: {}", way.show()));
+            }
+            way.send(&notify::trial(&notify::title(Path::new(project))))?;
+            say(out, "Die Probe ist abgeschickt. Sieh nach, ob sie angekommen ist")
+        }
+        ["nachricht", project, name, address] => {
+            if !is_name(name) {
+                return Err(format!("'{name}' geht nicht als Name: nur Kleinbuchstaben, Ziffern und _, zuerst ein Buchstabe"));
+            }
+            let way = if address == "teams" {
+                if to.is_some() || from.is_some() || authority.is_some() || open_line {
+                    return Err("zu 'teams' gehören keine weiteren Angaben".into());
+                }
+                let url = ask_secret("Adresse des Webhooks: ")?.trim().to_string();
+                check_webhook(&url)?;
+                Way::Teams(url)
+            } else {
+                let to: Vec<String> = to.unwrap_or_default().split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
+                let mut mail = Mail { address: address.into(), password: None, from: String::new(), to, trust: trust(authority, open_line)? };
+                let user = address.split_once("://").and_then(|(_, r)| r.rsplit_once('@')).map(|(u, _)| u.to_string());
+                mail.from = from.or(user.filter(|u| u.contains('@'))).ok_or("es fehlt, von wem die Mail kommt: --von NAME@FIRMA.DE")?;
+                mail.check()?;
+                if mail.has_user()? {
+                    mail.password = Some(ask_password(name)?);
+                }
+                Way::Mail(mail)
             };
-            add_source(Path::new(project), name, address, trust, out)
+            let shown = way.show();
+            Ways::of(&existing(Path::new(project))?).change(&user(), |all| {
+                all.insert(name.into(), way);
+                Ok(())
+            })?;
+            say(out, &format!("'{name}' ist eingerichtet: {shown}. Das steht nur auf diesem Rechner, in zugang/{}.\nProbe schicken: jssdb app nachricht {project} {name} --testen", notify::FILE))
         }
         ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), (name, sheet, area.as_deref()), out),
         ["anleitung", project] => {
@@ -306,8 +368,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             known_area(&p, load)?;
             let mut s = open(&database(project))?;
             let user = user();
-            let reason = area.as_deref().map_or("Befehl".into(), crate::runs::area_reason);
-            let run = Run { begin: now(), reason: &reason, user: &user, progress: &Progress::default() };
+            let run = Run { begin: now(), reason: &reason("Befehl", load), user: &user, progress: &Progress::default() };
             run.alone(&p, &mut s, load, &mut |changes| {
                 // Whoever closed the output still wants the run.
                 let _ = show(changes, out);
@@ -505,6 +566,9 @@ fn show_runs(p: &Project, db: &Database, only: Option<&str>, out: &mut dyn Write
         if let Some((column, value)) = &f.reached {
             line += &format!(", {column} bis {value}");
         }
+        if let Some(limit) = &f.too_old {
+            line += &format!(", zu alt (höchstens {limit})");
+        }
         if f.aside > 0 {
             line += &format!(", {} aussortiert", f.aside);
         }
@@ -579,9 +643,23 @@ fn write_all(files: &[(PathBuf, &[u8])]) -> Done {
 }
 
 fn ask_password(whose: &str) -> Result<String, String> {
+    ask_secret(&format!("Passwort von {whose}: "))
+}
+
+/// Whom to believe that they are the server, from the options `--ca` and `--unverschluesselt`.
+fn trust(authority: Option<String>, open_line: bool) -> Result<Trust, String> {
+    Ok(match (authority, open_line) {
+        (Some(_), true) => return Err("--ca und --unverschluesselt widersprechen sich".into()),
+        (Some(file), _) => Trust::Authority(fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?),
+        (None, true) => Trust::Unencrypted,
+        (None, false) => Trust::System,
+    })
+}
+
+fn ask_secret(prompt: &str) -> Result<String, String> {
     match std::env::var("JSSDB_PASSWORT") {
         Ok(p) => Ok(p),
-        Err(_) => rpassword::prompt_password(format!("Passwort von {whose}: "))
+        Err(_) => rpassword::prompt_password(prompt)
             .map_err(|e| format!("kein Passwort: {e}. Es kann auch in der Umgebungsvariable JSSDB_PASSWORT stehen")),
     }
 }
