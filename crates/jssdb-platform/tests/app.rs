@@ -4685,3 +4685,17 @@ fn lists_with_sizes_describe_things() {
     f.ok(&["vorschlag", "@q", "@Bons.csv"]);
     assert!(!f.read("q/merkmale/bon.yaml").contains("stammdaten"));
 }
+
+#[test]
+fn figures_of_last_year_are_no_years() {
+    let f = Folder::new("years");
+    f.write("Umsatz.csv", "Kunde;Umsatz lfd. Jahr;Umsatz Vorjahr;Vorjahr;Baujahr\nK1;500;410;1990;1998\nK2;700;650;2010;2004\nK3;500;410;2005;1998\n");
+    f.ok(&["vorschlag", "@p", "@Umsatz.csv"]);
+    let table = f.read("p/tabellen/umsatz.yaml");
+    assert!(["umsatz_lfd_jahr", "umsatz_vorjahr", "vorjahr"].iter().all(|n| table.contains(&format!("\n  {n}: {{typ:"))), "{table}");
+    assert!(table.contains("felder: [baujahr]"), "{table}");
+    // A heading that is nothing but the year is one, however it is written.
+    f.write("Kurz.csv", "Kunde;Jahr;Menge\nK1;25;5\nK1;26;6\nK2;25;7\n");
+    f.ok(&["vorschlag", "@q", "@Kurz.csv"]);
+    assert!(f.read("q/tabellen/kurz.yaml").contains("[kunde, jahr]"));
+}
