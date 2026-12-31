@@ -4575,3 +4575,67 @@ fn a_sum_for_a_year_does_not_end_up_in_the_only_month_with_values() {
     let only_a = Reach::Some(vec![vec![("kunde".into(), vec![jssdb_types::Value::Utf8("A".into())])]]);
     assert!(spread(&p, &e, &[true, false], &ist, &only_a, &mut store).unwrap().message.contains("wie der bisherige Plan"));
 }
+
+/// A planning over 2027 of the rows in `v.csv`, whose figure has the unit of its row.
+fn with_gaps(rows: &str, limits: &str) -> (Folder, Project, Store) {
+    let f = Folder::new("gaps");
+    f.write("v.csv", format!("ware,waehrung,monat,wert\n{rows}"));
+    f.ok(&["vorschlag", "@p", "@v.csv"]);
+    for part in ["berichte", "planungen", "sichten"] {
+        let _ = fs::remove_dir_all(f.0.join("p").join(part));
+    }
+    f.write("p/merkmale/waehrung.yaml", "merkmal: waehrung\ntyp: text\n");
+    f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\nerlaubt: monate\n");
+    f.write("p/tabellen/v.yaml", "tabelle: v\nart: bewegungen\nmerkmale: [ware, waehrung, monat]\nkennzahlen:\n  wert: {typ: ganzzahl, einheit: {merkmal: waehrung}}\naus: umrechnungen/v.sql\n");
+    f.write("p/umrechnungen/v.sql", "SELECT ware, waehrung, monat, wert FROM v_roh");
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [v]\n");
+    f.write("p/planungen/p.yaml", format!("planung: p\nbasis: s\nmerkmale: [ware, waehrung, monat]\nkennzahl: wert\nversionen: [plan]\n{limits}"));
+    f.ok(&["ausfuehren", "@p"]);
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let store = Store::open(f.0.join("p/datenbank")).unwrap();
+    (f, p, store)
+}
+
+#[test]
+fn a_gap_counts_even_if_the_year_before_has_it_too() {
+    use jssdb_platform::{Basis, spread};
+    let limits = "zeigen: {von: 202701, bis: 202712}\nplanen: {von: 202701, bis: 202712}\n";
+    let e = |new| Entry { planning: "p", version: "plan", key: vec![None; 3], seen: "", new, user: "u" };
+    // The first data are of February, and the new year has only a February.
+    let (_f, p, mut store) = with_gaps("A,EUR,202602,5\nA,EUR,202702,7\n", limits);
+    let ist = actual(&p, "p", store.database()).unwrap();
+    let asked = spread(&p, &e("1200"), &[true; 3], &ist, &Reach::All, &mut store);
+    let Err(Refused::Basis(q)) = asked else { panic!("{asked:?}") };
+    assert_eq!((q.why.as_str(), q.proposed), ("Die Ist-Werte sind lückenhaft: Es fehlen 202701, 202703, 202704 und 8 weitere.", Basis::Equal));
+}
+
+#[test]
+fn spreading_does_not_change_the_unit() {
+    use jssdb_platform::{Basis, spread_by};
+    let limits = "zeigen: {von: 202701, bis: 202712}\nplanen: {von: 202701, bis: 202712}\n";
+    let year: String = (1..=12).map(|m| format!("B,USD,{},10\n", 202_600 + m)).collect();
+    let (_f, p, mut store) = with_gaps(&year, limits);
+    let ist = actual(&p, "p", store.database()).unwrap();
+    let key = |k: [&str; 3]| k.map(|k| Some(k.to_string())).to_vec();
+    enter(&p, &Entry { planning: "p", version: "plan", key: key(["A", "EUR", "202701"]), seen: "", new: "100", user: "u" }, &Reach::All, &mut store).unwrap();
+    let e = Entry { planning: "p", version: "plan", key: vec![None; 3], seen: "100", new: "1200", user: "u" };
+    // Neither the dollars of the year before nor all rows alike are offered beside euros.
+    let asked = spread_by(&p, &e, (&[true; 3], None), &ist, &Reach::All, &mut store);
+    assert!(matches!(&asked, Err(Refused::Basis(q)) if q.offered == [Basis::Plan] && q.proposed == Basis::Plan), "{asked:?}");
+    for basis in [Basis::YearBefore, Basis::Equal] {
+        assert!(matches!(spread_by(&p, &e, (&[true; 3], Some(basis)), &ist, &Reach::All, &mut store), Err(Refused::Wrong(m)) if m.contains("verschiedene Einheiten")));
+    }
+    let done = spread_by(&p, &e, (&[true; 3], Some(Basis::Plan)), &ist, &Reach::All, &mut store).unwrap();
+    assert_eq!(done.entries.iter().map(|e| e.2).collect::<Vec<_>>(), [1200]);
+}
+
+#[test]
+fn a_chosen_basis_does_not_let_a_wrong_month_in() {
+    use jssdb_platform::{Basis, spread_by};
+    let (_f, p, mut store) = with_gaps("A,EUR,202612,5\n", "");
+    let ist = actual(&p, "p", store.database()).unwrap();
+    let e = |month: &str| Entry { planning: "p", version: "plan", key: vec![None, None, Some(month.into())], seen: "", new: "12", user: "u" };
+    let refused = spread_by(&p, &e("202713"), (&[true, true, false], Some(Basis::Equal)), &ist, &Reach::All, &mut store);
+    assert!(matches!(&refused, Err(Refused::Wrong(m)) if m.contains("202713")), "{refused:?}");
+    spread_by(&p, &e("202701"), (&[true, true, false], Some(Basis::Equal)), &ist, &Reach::All, &mut store).unwrap();
+}
