@@ -109,6 +109,13 @@ pub fn parts(p: &Project) -> String {
         let from = if let Source::Table((t, _)) = &h.source { format!("Tabelle {t}") } else { "der eigenen Datei".into() };
         let _ = writeln!(o, "  {name} über {}: {}; aus {from}{}", h.of.0, h.label, area(What::Hierarchy, name));
     }
+    if !p.structures.is_empty() {
+        o.push_str("\nStrukturen:\n");
+    }
+    for (name, s) in &p.structures {
+        let lines: Vec<_> = s.lines.iter().map(|l| l.name.as_str()).collect();
+        let _ = writeln!(o, "  {name} über {}: {}; Zeilen: {}{}", s.needs().join(", "), s.label, lines.join(", "), area(What::Structure, name));
+    }
     o.push_str("\nTabellen:\n");
     for (name, t) in &p.tables {
         let fields: Vec<_> = t.fields.iter().map(|f| format!("{} {}", f.name, f.ty.name())).collect();
@@ -149,7 +156,9 @@ pub fn parts(p: &Project) -> String {
     for (name, l) in &p.plannings {
         let versions: Vec<_> = l.writable().collect();
         let tree = l.hierarchy.as_ref().map_or(String::new(), |(h, _)| format!("; Hierarchie: {h}"));
-        let _ = writeln!(o, "  {name} auf {}; Merkmale: {}; Kennzahl: {}; Versionen: {}{tree}{}", l.view.0, names(&l.traits), l.measure.0, versions.join(", "), area(What::Planning, name));
+        let tree = l.structure.as_ref().map_or(tree, |(s, _)| format!("; Struktur: {s}"));
+        let limits = if l.filters.is_empty() { "" } else { "; nur mit Filter" };
+        let _ = writeln!(o, "  {name} auf {}; Merkmale: {}; Kennzahl: {}; Versionen: {}{tree}{limits}{}", l.view.0, names(&l.traits), l.measure.0, versions.join(", "), area(What::Planning, name));
     }
     o.push_str("\nFunktionen:\n");
     for (name, f) in &p.functions {

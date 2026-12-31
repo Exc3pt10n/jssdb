@@ -258,11 +258,11 @@ const asked = (at) => ({ name: at.name, version: at.version, ...(at.draft ? { en
 const head = (text, props = {}) => el("th", { scope: "col", textContent: text, ...props });
 const rowHead = (text) => el("th", { scope: "row", textContent: text });
 
-/** Nodes of hierarchies that the user has folded, by page and by the names in their line. */
+/** Nodes of hierarchies that the user has folded, or lines of structures that they have unfolded, by page and by the names in their line. */
 const folded = new Set();
 
 /** Indent the lines of a hierarchy and add buttons that fold its nodes. `rows` are pairs of a line and its data, `at` is the column of the hierarchy. */
-function foldable(rows, at) {
+function foldable(rows, at, closed = false) {
   if (at === null) return;
   const page = location.hash;
   const names = ([keys]) => keys.slice(0, at + 1).map((k) => (Array.isArray(k) ? k[0] : k));
@@ -273,10 +273,10 @@ function foldable(rows, at) {
     for (const { line, data, level, node } of all) {
       if (level <= below) below = Infinity;
       line.hidden = level > below;
-      if (node && !line.hidden && folded.has(id(data))) below = level;
+      if (node && !line.hidden && folded.has(id(data)) !== closed) below = level;
     }
   };
-  const all = rows.map(([line, data]) => ({ line, data, level: data[3] ?? 0, node: data[4] === true }));
+  const all = rows.map(([line, data]) => ({ line, data, level: data[3] ?? 0, node: closed || data[4] === true }));
   all.forEach(({ line, data, level, node }, i) => {
     line.children[at].style.paddingLeft = `${28 + 18 * level}px`;
     const next = all.slice(i + 1).find((r) => id(r.data) !== id(data));
@@ -284,7 +284,7 @@ function foldable(rows, at) {
     if (!node || (i > 0 && id(all[i - 1].data) === id(data)) || !next || next.level <= level) return;
     const button = el("button", { type: "button", className: "falten" });
     const label = () => {
-      const is = folded.has(id(data));
+      const is = folded.has(id(data)) !== closed;
       button.textContent = is ? "▸" : "▾";
       button.ariaExpanded = String(!is);
       button.ariaLabel = `${names(data).at(-1)} ${is ? "aufklappen" : "zuklappen"}`;
@@ -300,15 +300,34 @@ function foldable(rows, at) {
   show();
 }
 
-/** Keep the headings of the rows in sight, side by side, if they leave enough room for the values. */
+/** Keep the headings of the rows in sight, side by side. If they need more than half of the room, the longest are cut off. */
 function pin(box) {
   const table = box.querySelector("table");
   const first = [...table.querySelectorAll("tbody tr:first-child > th")];
+  const most = box.clientWidth / 2;
+  const all = [...table.rows].map((row) => [...row.cells].slice(0, first.length));
+  const wide = first.map((th) => th.offsetWidth);
+  if (wide.reduce((a, b) => a + b, 0) > most) {
+    // The largest width that all can have.
+    let [left, cap] = [most, 0];
+    [...wide].sort((a, b) => a - b).forEach((w, i) => {
+      cap = Math.max(cap, left / (wide.length - i));
+      left -= Math.min(w, cap);
+    });
+    if (cap < 70) return 0;
+    for (const cells of all) {
+      cells.forEach((cell, i) => {
+        if (wide[i] <= cap) return;
+        cell.classList.add("knapp");
+        cell.style.maxWidth = `${Math.floor(cap)}px`;
+        cell.title = cell.textContent;
+      });
+    }
+  }
   let width = 0;
   const places = first.map((th) => (width += th.offsetWidth) - th.offsetWidth);
-  if (width > box.clientWidth / 2) return 0;
-  for (const row of table.rows) {
-    [...row.cells].slice(0, first.length).forEach((cell, i) => {
+  for (const cells of all) {
+    cells.forEach((cell, i) => {
       cell.classList.add("fest");
       cell.style.left = `${places[i]}px`;
     });
@@ -557,7 +576,7 @@ function tableOf(r, most = LINES) {
   const lines = data.map(([keys, cells, sum, , node]) =>
     el("tr", { className: sum || node ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c) => el("td", { textContent: c }))));
   const table = el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines));
-  foldable(data.map((d, i) => [lines[i], d]), r.hierarchie);
+  foldable(data.map((d, i) => [lines[i], d]), r.hierarchie, r.struktur);
   return table;
 }
 
@@ -904,7 +923,7 @@ function showMask(at, m, unasked = false) {
     if (m.spalte) line.append(field(total, [...keys, ALL], row, cells.length));
     return line;
   });
-  foldable(m.daten.map((d, i) => [lines[i], d]), m.hierarchie);
+  foldable(m.daten.map((d, i) => [lines[i], d]), m.hierarchie, m.struktur);
   const bottom = el("tr", {}, ...m.zeilen.map((_, i) => el("th", { className: "summe links", textContent: i ? "" : "Summe" })));
   const every = m.zeilen.map(() => ALL);
   m.summen.forEach((cell, column) => bottom.append(field(cell, m.spalte ? [...every, m.werte[column]] : every, m.daten.length, column)));
@@ -923,7 +942,7 @@ function showMask(at, m, unasked = false) {
   const typed = old && old.value !== old.sent ? old.value : null;
   const scrolled = [$("inhalt").scrollLeft, $("inhalt").scrollTop];
   replacing = true;
-  $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines, bottom)));
+  $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines, ...(m.struktur ? [] : [bottom]))));
   replacing = false;
   const pinned = pin($("inhalt"));
   // Whoever opens the form begins where something can be entered.

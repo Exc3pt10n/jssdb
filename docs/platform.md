@@ -37,7 +37,7 @@ Months in text, such as `02.2027` or `2027-02`, become numbers like 202702 under
 
 An assistant works in the same loop: change files, `pruefen`, `vorschau`, then `ausfuehren`. Errors name file and line, suggest the name that was probably meant, and come all at once. They go to stderr, and the exit code is 1. A line that begins with `Hinweis:` is no error: the model works, but a chart in it would be hard to read, or a name may mean something else than you think.
 
-`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `stichtage.md` tells about relations and key dates. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
+`vorschlag` also writes a guide for assistants to `.agents/skills`: the steps, the format with examples, and what to ask before doing. It has two parts, `jssdb-modell` for loading, reports and dashboards, and `jssdb-planung` for planning, roles and servers, because AICA loads at most 16,000 characters at once. Beside the first, `quellen.md` tells about databases as sources, `bereiche.md` about areas, `stichtage.md` tells about relations and key dates, and `strukturen.md` about lines of your own. [AICA](https://github.com/Exc3pt10n/ai-code-assistant) finds both by itself and asks once for each whether it may be used. After an update of JSSDB, `jssdb app anleitung verkauf` replaces them with those of the new version. Rules of your own belong into another file, such as `AGENTS.md`.
 
 ## Finding what there is
 
@@ -146,6 +146,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `uebersichten/` | Several reports on one page, optional |
 | `planungen/` | What can be planned |
 | `funktionen/` | Queries that compute planned values, optional |
+| `strukturen/` | Lines of their own for reports, such as a profit and loss statement, optional |
 | `kurse/` | Which table converts currencies or units, optional |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
@@ -206,6 +207,8 @@ kennzahlen:
 - `verschiedene` counts the values of the `merkmal` in the rows that have the figure at all, whatever it is. So let the SQL write `1 AS personen`. Rows without a value of the `merkmal` do not count.
 - Subtotals, nodes, `hoechstens`, tiles and formulas compute such figures from all rows behind a line, not from the lines above it. An average of whole numbers has 2 decimal places.
 - They cannot be planned or used with `kumuliert`. All tables of a `sicht` must say the same about a figure.
+
+**Decimal places.** Reports show a `dezimal` with the places of its type. A `gleitkomma` gets two, and one smaller than 1 as many as it takes for three digits that say something, such as 0,00123. `nachkommastellen: 1`, from 0 to 6, beside `typ` shows another number of places; a `dezimal` never gets more than it has. That is the same in tables, charts, tiles and texts, and only what people see is rounded: sums, order and formulas use the exact values. The CSV file has the exact value and so has the cell in the Excel file, whose number format rounds. The form for planning always shows all places.
 
 **Different units.** If rows of one figure have different units or currencies, a `Merkmal` says which: `einheit: {merkmal: mengeneinheit}` instead of `einheit: kg`. It can be a column of the table or come from master data, such as the unit of a material.
 
@@ -288,6 +291,14 @@ planen: {von: 202701, bis: 202712}
 
 `zeigen` leaves out all other columns, also from the sums. `planen` closes those outside of it for entries, sums that are spread, functions, Excel files and **Ist-Werte übernehmen**; it must lie within `zeigen`. Without `planen`, all that is shown can be planned. One of the two ends is enough. With both ends, and if the `merkmal` has `erlaubt: monate`, a list or `{von, bis}`, all these columns are there from the beginning, and a sum of everything can be spread over a year that is still empty. A change of the limits deletes nothing.
 
+`filter` limits the rows, with the same form as in a report, also by attributes such as the group of an account:
+
+```yaml
+filter: {konto: {von: 6000, bis: 6999}, region: [Nord, West]}
+```
+
+What does not meet it is not part of the planning: the form leaves it out of rows and sums, entries, functions and Excel files cannot write it, and **Ist-Werte übernehmen** does not copy it. Reports show only planned values that meet it, but all of the figures beside them. It holds for everybody, while `werte` of a role only limit what one person sees. Like rights it follows the `stammdaten` of today. Several plannings can share the `sicht`, such as one for costs and one for revenue, but each keeps its own values. A change of the filter deletes nothing.
+
 ### Converting currencies and units
 
 A table with rates is a `bestand` like every other, loaded from a file or a database. A file in `kurse/` says how to read it:
@@ -305,6 +316,8 @@ ab: gueltig_ab               # optional: a rate holds from here until the next o
 A report then has `umrechnung: {kurse: wechselkurse, in: EUR, zum: buchungsdatum}`. With `in: [EUR, USD]` readers can choose, and also see the figures unconverted.
 
 - `zum` is the `merkmal` of the view whose value picks the rate, a day or a month of the same type as `ab`. Without it, and only if `ab` is a date, the rate of the `stichtag` or of today counts.
+- `plankurse: budgetkurse` names other rates for what is planned, such as the ones that a budget was made with. The deviation then contains the change of the rates.
+- `filter: {kurstyp: M}` in the file of the rates chooses one value of a key, if a table holds several kinds of rates.
 - Other keys of the table must match too. With `[material, von, nach]` each material has its own weight per piece.
 - All figures of the report with their unit in this `merkmal` are converted, also planned ones, maxima and averages. The planning must know the `merkmale` that are needed.
 - **Each row is converted and rounded by itself,** to the decimal places of the figure, so the sums are the same in every layout. Against a sum that is converted at once they can differ by cents.
@@ -377,6 +390,69 @@ berechnet:                   # optional: behind the Kennzahlen, in this order
 - It knows `+ - * /`, parentheses, numbers with a point, every `Kennzahl` of the view even if the report does not show it, `menge.plan` for the version `plan` beside the report, and the computed figures above it.
 - A missing value counts as nothing in a sum. Multiplied or divided it gives an empty cell, and so does a division by 0. Results have 2 decimal places unless `nachkommastellen` says otherwise. They are computed as floating point numbers, so beyond 15 digits they are not exact.
 - `kumuliert` adds up from left to right across the columns. Without `spalten` it runs down the last `Merkmal` of the rows and starts anew when one before it changes.
+
+### Lines of your own
+
+A structure gives a report lines in an order of their own, each with its rows or a formula. That is what a profit and loss statement needs, and just as well a production report or a list of key figures.
+
+```yaml
+struktur: guv                # in strukturen/guv.yaml
+bezeichnung: "Gewinn- und Verlustrechnung"   # optional
+umfang: {kontenart: [E, A]}  # optional: the rows that it is about, all others are left out
+einzeln: konto               # optional: its values stand below each line, folded on the page
+zeilen:
+  umsatz: {bezeichnung: "Umsatzerlöse", auswahl: {konto: {von: 4000, bis: 4999}}, vorzeichen: umgekehrt}
+  material: {auswahl: {konto: {von: 5000, bis: 5999}}}
+  personal: {auswahl: [{konto: {von: 6000, bis: 6299}}, {konto: 6800, bereich: Fertigung}]}
+  ergebnis: {formel: umsatz - material - personal}
+  marge: {formel: 100 * ergebnis / umsatz, nachkommastellen: 1, einheit: "%"}
+```
+
+In a report its name stands in `zeilen` in place of a `merkmal`: `zeilen: [guv]`. `[guv, region]` splits every line, `[region, guv]` shows all lines for each region.
+
+- `auswahl` is written like `filter`: all conditions must hold. Of a list of selections one is enough. They can name any `Merkmal` of the view, also one from `Stammdaten`. So the assignment of accounts can come from a column of the chart of accounts: `auswahl: {position: Umsatz}`.
+- `vorzeichen: umgekehrt` turns the sign, for revenue that is booked as a negative number. Formulas use the numbers as they are shown.
+- A `formel` knows the lines above it. It is computed anew in each column, for plan values and in subtotals, so a margin is always that of the sums. The deviation of a computed line is its value minus the planned one, for a margin the difference in percentage points.
+- **What no line selects stands in a last line `(nicht zugeordnet)`,** so a new account cannot get lost. Use `umfang` for what does not belong into it at all.
+- **A row can stand in several lines,** for lines such as "of which". Selections that overlap by mistake count twice in a formula that adds both.
+- Lines without data stay in the report, unless other `Merkmale` stand behind the structure in the rows. There is no sum over all lines, so such a report cannot be a tile with `als: zahl`.
+- Only one hierarchy or structure in the rows, at most 60 lines, and with their own order they cannot be sorted.
+
+**In the columns** a structure compares what no single `merkmal` can, with `spalten: vergleich`:
+
+```yaml
+struktur: vergleich
+zeilen:
+  vorjahr: {auswahl: {monat: {von: 202501, bis: 202512}}}
+  jahr: {auswahl: {monat: {von: 202601, bis: 202612}}}
+  mehr: {formel: 100 * (jahr - vorjahr) / vorjahr, nachkommastellen: 1, einheit: "%"}
+```
+
+Here nothing says what no line selects. With a structure in the rows too, its formulas come first, so the difference of two margins is in percentage points. Formulas work with the numbers as they are shown. Such a report has no order by a figure and no running sums.
+
+`berechnet` adds columns to it as to every report, computed from the lines after their formulas. One kind needs a structure:
+
+```yaml
+berechnet:
+  anteil: {anteil: umsatz, an: erloese, nachkommastellen: 1}   # umsatz in percent of what it is in the line erloese
+```
+
+**In a planning** the form gets the same lines with `struktur: guv` in the file of the planning, in place of `hierarchie`:
+
+```yaml
+planung: budget
+basis: buchungen_sicht
+merkmale: [gesellschaft, konto, monat]
+struktur: guv
+kennzahl: betrag
+versionen: [plan]
+```
+
+- The structure needs `einzeln`, and this `merkmal` must be in the rows. Its lines must select by what the rows know: their `merkmale` and the `stammdaten` of these, not the columns.
+- A new number in a line is spread over the values below it, like that in a node of a hierarchy. Computed lines follow at once and cannot be entered.
+- `umfang` limits the planning, as `filter` does. What no line selects stands under `(nicht zugeordnet)` and can be planned there.
+- **People see and enter the signs of the lines,** also in the Excel file. A value has the sign of the first line that selects it. The journal and the queries of functions keep the signs of the bookings.
+- The structure stands below each value of the `merkmale` before `einzeln`. For one statement over all companies put `konto` first. There is no sum over all lines.
 
 ### Laying out, filtering and sorting a report
 
@@ -728,7 +804,7 @@ Everything is computed as before if
 A planning form shows the last `Merkmal` of the planning across and the others down. Each cell has the plan in the field and `ist` below. Every entry is saved when the field is left, and the answer brings all sums anew. New products or months are added by name.
 
 - **Nothing is overwritten.** An entry adds a row to `<name>_journal`: version, `Merkmale`, the difference to the value before, the user and the time (UTC). The plan is the sum of the differences.
-- **Sums can be entered too.** A new sum of a row, a column or everything is spread over the values below it, in one step and exact to the last digit. The shares follow the plan; where nothing is planned yet, `ist`; if that says nothing either, all get the same. In a new month or for a new product, which have no values yet, the shares are those of the other columns or rows. Mixed signs count as saying nothing. The message says which way it was.
+- **Sums can be entered too.** A new sum of a row, a column or everything is spread over the values below it, in one step and exact to the last digit. The shares follow the plan; where nothing is planned yet, `ist`; if that says nothing either, all get the same. In a new month or for a new product, which have no values yet, the shares are those of the other columns or rows. Deductions among larger values keep their share and their sign, but where negative and positive values largely cancel each other out, they count as saying nothing. The message says which way it was.
 - **A scenario** shows the version that it builds on plus its own differences, without a copy. If the value below changes from 100 to 90, a scenario that had made 120 of it shows 110. Scenarios can build on scenarios that stand above them.
 - **Rückgängig** takes back your latest entry, a spread sum as a whole, and then the one before. It is refused if somebody has changed one of its values since. It writes new differences, so the journal keeps both. The page forgets what can be taken back when the platform stops.
 - **Locks.** Whoever has a role with `sperren: ja` can lock a version, or single values of the last `Merkmal`, such as the closed months. Then nobody can enter anything there, and a new sum goes to the open values only. A scenario is not locked with the version that it builds on. The table `plattform_sperren` tells who locked what and when.

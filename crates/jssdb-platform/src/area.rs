@@ -38,6 +38,7 @@ impl Project {
                 }
                 What::Table => self.tables.get(&name).filter(|t| t.kind != Kind::Raw).map_or(Vec::new(), columns),
                 What::View => self.view_columns(&name).traits,
+                What::Structure => self.structures.get(&name).map_or(Vec::new(), |s| s.needs().into_iter().map(String::from).collect()),
                 _ => Vec::new(),
             };
             open.extend(traits.into_iter().map(|t| (What::Trait, t)));

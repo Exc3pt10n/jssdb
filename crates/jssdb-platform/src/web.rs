@@ -14,6 +14,7 @@ use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
 use crate::ship;
 use crate::steps::{Fresh, Progress, STEPS as LOADED, Step as Loaded, fresh, set_aside, show_millis, steps};
+use crate::structure::Look;
 use crate::protocol::{self, KINDS, Line};
 use crate::tls::Tls;
 use crate::workbook;
@@ -1219,7 +1220,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{},\"stichtag\":{}}}",
+        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"struktur\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{},\"stichtag\":{}}}",
         text(&shown.title),
         report_traits(p, name, shown),
         list(filters_text(p, shown).iter().map(|f| text(f))),
@@ -1229,6 +1230,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         list(r.measures.iter().map(|f| text(&measure_label(p, view, &shown.computed, &f.name)))),
         list(r.lines.iter().enumerate().map(line)),
         r.hierarchy.map_or("null".into(), |at| at.to_string()),
+        r.structure,
         shown.chart.map_or("null".into(), |c| text(c.name())),
         list(axes(shown, &r.measures).iter().map(|a| a.map_or("null".into(), |a| a.to_string()))),
         list(r.measures.iter().map(|f| {
@@ -1249,8 +1251,9 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
 }
 
 fn mask_json(p: &Project, view: &str, m: &Mask) -> String {
-    let cell = |c: &Cell| {
-        let number = |v: Option<i64>| text(&v.map_or(String::new(), |v| show_measure(&m.measure, &Value::Int64(v))));
+    let looking = |c: &Cell, look: Option<&Look>| {
+        let measure = look.and_then(|l| l.places).map_or(m.measure.clone(), |s| crate::model::Type::decimal(s).field("", true));
+        let number = |v: Option<i64>| text(&v.map_or(String::new(), |v| show_measure(&measure, &Value::Int64(v))));
         let more = match (c.draft, c.fixed) {
             (false, false) => "",
             (true, false) => ",true",
@@ -1258,13 +1261,16 @@ fn mask_json(p: &Project, view: &str, m: &Mask) -> String {
             (true, true) => ",true,true",
         };
         // Without a `*` the sum would look as if there was nothing below it.
+        let own = look.and_then(|l| l.unit.as_ref()).filter(|_| c.unit != CellUnit::Several && (c.actual.is_some() || c.plan.is_some()));
         let unit = match c.unit {
+            _ if let Some(own) = own => format!("{}{}", if more.is_empty() { ",false,false," } else { "," }, text(own)),
             CellUnit::Same => String::new(),
             CellUnit::One(i) => format!("{}{}", if more.is_empty() { ",false,false," } else if c.fixed { "," } else { ",false," }, text(&m.units[i])),
             CellUnit::Several => r#","*""#.into(),
         };
         format!("[{},{}{more}{unit}]", number(c.actual), number(c.plan))
     };
+    let cell = |c: &Cell| looking(c, None);
     let shown = |keys: &[Value]| m.rows.iter().zip(keys).zip(&m.texts).map(|((f, v), t)| trait_value(Some(f), v, Some(t))).collect::<Vec<_>>();
     let line = |(keys, cells, sum): &(Vec<Value>, Vec<Cell>, Cell), more: &str| {
         format!("[{},{},{}{more}]", list(shown(keys)), list(cells.iter().map(cell)), cell(sum))
@@ -1277,12 +1283,12 @@ fn mask_json(p: &Project, view: &str, m: &Mask) -> String {
                 let mut keys = shown(&n.before);
                 keys.push(format!("[{},{{\"knoten\":{}}}]", text(&n.label), text(&n.name)));
                 keys.resize(m.rows.len(), "[\"Summe\",{\"alle\":true}]".into());
-                format!("[{},{},{},{},true]", list(keys), list(n.cells.iter().map(cell)), cell(&n.total), n.level)
+                format!("[{},{},{},{},true]", list(keys), list(n.cells.iter().map(|c| looking(c, n.look.as_ref()))), looking(&n.total, n.look.as_ref()), n.level)
             }
         })),
     };
     format!(
-        "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahl\":{},\"daten\":{},\"summen\":{},\"gesamt\":{},\"stand\":\"{}\",\"hierarchie\":{}}}",
+        "{{\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahl\":{},\"daten\":{},\"summen\":{},\"gesamt\":{},\"stand\":\"{}\",\"struktur\":{},\"hierarchie\":{}}}",
         list(m.rows.iter().map(|f| label(p, f))),
         m.column.as_ref().map_or("null".into(), |c| label(p, c)),
         list(m.across.iter().map(|v| trait_value(m.column.as_ref(), v, m.texts.last()))),
@@ -1291,6 +1297,7 @@ fn mask_json(p: &Project, view: &str, m: &Mask) -> String {
         list(m.totals.0.iter().map(cell)),
         cell(&m.totals.1),
         m.state,
+        m.structured,
         m.hierarchy.as_ref().map_or("null".into(), |(at, _)| at.to_string()),
     )
 }

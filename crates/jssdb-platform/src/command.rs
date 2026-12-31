@@ -88,11 +88,13 @@ const IGNORED: &str = "/daten/\n/datenbank/\n";
 
 /// Tells an assistant how to work on a project. It matches this version of the program.
 /// Two parts, because AICA loads at most 16,000 characters of one at once.
-const SKILLS: [(&str, &str); 4] = [
+const SKILLS: [(&str, &str); 6] = [
     (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md")),
     // What only some projects need.
+    (".agents/skills/jssdb-modell/quellen.md", include_str!("quellen.md")),
     (".agents/skills/jssdb-modell/stichtage.md", include_str!("stichtage.md")),
     (".agents/skills/jssdb-modell/bereiche.md", include_str!("bereiche.md")),
+    (".agents/skills/jssdb-modell/strukturen.md", include_str!("strukturen.md")),
     (".agents/skills/jssdb-planung/SKILL.md", include_str!("skill_planning.md")),
 ];
 
