@@ -76,13 +76,18 @@ fn load(certificate: &Path, key: &Path) -> Result<Arc<ServerConfig>, String> {
     Ok(Arc::new(config))
 }
 
+/// Tell the parts that do not get their cryptography from us what to use.
+pub fn install() {
+    // Another part of the program may have done so already.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// For connections to others, who must have a certificate that the system trusts, or one of the
 /// `authority` in PEM format.
 pub fn client(authority: Option<&[u8]>) -> Result<ClientConfig, String> {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let Some(pem) = authority else {
-        // Another part of the program may have done so already.
-        let _ = provider.install_default();
+        install();
         return ClientConfig::with_platform_verifier().map_err(|e| e.to_string());
     };
     let mut roots = RootCertStore::empty();

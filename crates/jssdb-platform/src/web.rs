@@ -9,9 +9,10 @@ use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused,
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::{Change, Load, checksum, compute, load_own};
-use crate::runs::{QUICK, RUNS, Past, Run, last_quick, last_whole, next_due, now, past, show_time, user};
+use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_quick, last_whole, next_due, now, past, reason, show_time, user};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
+use crate::notify::{Sender, Situation, Ways, missed, troubles};
 use crate::ship;
 use crate::steps::{Fresh, Progress, STEPS as LOADED, Step as Loaded, fresh, set_aside, show_millis, steps};
 use crate::structure::Look;
@@ -119,6 +120,8 @@ struct Web {
     running: Mutex<()>,
     /// The run that is under way, for others to look at. Not those that only ask for new rows.
     current: Mutex<Option<Current>>,
+    /// Whom to tell about failed runs, by name and kind, and why somebody could not be reached.
+    told: Mutex<Vec<(String, String, String)>>,
     /// How many bytes of the table files stay in memory between requests.
     cache: usize,
 }
@@ -145,7 +148,14 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     }
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
-    let web = Arc::new(Web { app, addr, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()), current: Mutex::default(), cache });
+    let web = Arc::new(Web { app, addr, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), running: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    // Before the run that makes up for it.
+    let before = {
+        let app = web.app();
+        load_own(app.store.database()).ok().and_then(|()| missed(&app.project, app.store.database(), start, &TimeZone::system()))
+    };
+    let teller = web.clone();
+    std::thread::Builder::new().spawn(move || teller.keep_telling(before))?;
     let clock = web.clone();
     std::thread::Builder::new().spawn(move || clock.keep_schedule())?;
     let keeper = web.clone();
@@ -349,6 +359,39 @@ impl Web {
         }
     }
 
+    /// Tell people when data do not come as planned.
+    fn keep_telling(&self, missed: Option<i64>) {
+        let root = self.app().project.root.clone();
+        let mut sender = Sender::default();
+        let mut said = String::new();
+        loop {
+            let done = Ways::of(&root).read().and_then(|all| {
+                let current = self.current().as_ref().filter(|c| is_whole(&c.reason)).map(|c| c.begin);
+                let found = if all.is_empty() { Vec::new() } else {
+                    let (p, db) = {
+                        let app = self.app();
+                        load_own(app.store.database())?;
+                        (app.project.clone(), app.store.database().clone())
+                    };
+                    troubles(&p, &db, &Situation { now: now(), start: self.start, running: current, missed }, &TimeZone::system())
+                };
+                let done = sender.tell(&root, &all, &found, now());
+                *self.told() = all.iter().map(|(n, w)| (n.clone(), w.show(), sender.failed.get(n).cloned().unwrap_or_default())).collect();
+                done
+            });
+            let problem = done.err().unwrap_or_default();
+            if problem != said && !problem.is_empty() {
+                eprintln!("Nachrichten: {problem}");
+            }
+            said = problem;
+            std::thread::sleep(TICK);
+        }
+    }
+
+    fn told(&self) -> MutexGuard<'_, Vec<(String, String, String)>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Runs that were due while the platform was not running start right away.
     fn keep_schedule(&self) {
         // The last time at which nothing was missed.
@@ -379,7 +422,8 @@ impl Web {
     }
 
     /// Read the model again and load. People go on working meanwhile, except while it is stored.
-    fn run(&self, reason: &str, user: &str, load: Load) -> Result<Vec<String>, String> {
+    fn run(&self, why: &str, user: &str, load: Load) -> Result<Vec<String>, String> {
+        let reason = &reason(why, load);
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let root = self.app().project.root.clone();
         let begin = now();
@@ -656,9 +700,9 @@ impl Web {
         let fresh = fresh(&p, &db).map_err(wrong)?;
         let table = |f: &Fresh| {
             let time = |s: &Option<Loaded>| s.as_ref().map_or("null".into(), |s| text(&show_time(s.end())));
-            format!("{{\"tabelle\":{},\"roh\":{},\"quelle\":{},\"zeilen\":{},\"geaendert\":{},\"fehler_seit\":{},\"fehler\":{},\"bis\":{},\"aussortiert\":{}}}",
+            format!("{{\"tabelle\":{},\"roh\":{},\"quelle\":{},\"zeilen\":{},\"geaendert\":{},\"fehler_seit\":{},\"fehler\":{},\"bis\":{},\"zu_alt\":{},\"aussortiert\":{}}}",
                 text(&f.table), f.raw, text(&f.from), f.rows, time(&f.changed), time(&f.failed), text(f.failed.as_ref().map_or("", |s| &s.message)),
-                f.reached.as_ref().map_or("null".into(), |(c, v)| text(&format!("{c} {v}"))), f.aside)
+                f.reached.as_ref().map_or("null".into(), |(c, v)| text(&format!("{c} {v}"))), f.too_old.as_ref().map_or("null".into(), |m| text(m)), f.aside)
         };
         let current = self.current().clone().map_or("null".into(), |c| {
             let now_at = c.progress.now();
@@ -668,8 +712,8 @@ impl Web {
                 now_at.table.map_or("null".into(), |(t, w)| list([text(&t), text(&w.from), took(w.begin)])))
         });
         let (aside, all) = only.map_or((Vec::new(), 0), |t| set_aside(t, ASIDE_SHOWN, &db));
-        Ok(format!("{{\"zustand\":\"{state}\",\"laufend\":{current},\"laeufe\":{},\"mehr\":{more},\"tabellen\":{},\"aussortiert\":{},\"aussortiert_alle\":{all}}}",
-            list(found.iter().map(line)), list(fresh.iter().filter(|f| only.is_none_or(|t| t == f.table)).map(table)),
+        Ok(format!("{{\"zustand\":\"{state}\",\"laufend\":{current},\"laeufe\":{},\"mehr\":{more},\"nachrichten\":{},\"tabellen\":{},\"aussortiert\":{},\"aussortiert_alle\":{all}}}",
+            list(found.iter().map(line)), list(self.told().iter().map(|(name, way, failed)| list([text(name), text(way), text(failed)]))), list(fresh.iter().filter(|f| only.is_none_or(|t| t == f.table)).map(table)),
             list(aside.iter().map(|r| list(r.iter().map(|v| text(v)))))))
     }
 
@@ -680,7 +724,7 @@ impl Web {
             // While a table takes long, its time goes on.
             (c.begin, at.done.len(), at.table.map(|(t, w)| (t, (now() - w.begin) / 1_000_000)))
         });
-        checksum(format!("{} {current:?}", state(app, person, |t| t == RUNS || t == LOADED || app.project.tables.contains_key(t))).as_bytes())
+        checksum(format!("{} {current:?} {:?}", state(app, person, |t| t == RUNS || t == LOADED || app.project.tables.contains_key(t)), self.told()).as_bytes())
     }
 
     fn export(&self, r: &Request, person: &Person) -> Result<(&'static str, Vec<u8>), Failure> {

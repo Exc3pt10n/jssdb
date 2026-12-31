@@ -149,6 +149,7 @@ dezimalzeichen: ","          # default "."
 datumsformat: TT.MM.JJJJ     # default JJJJ-MM-TT, which also reads 20270131; also TT/MM/JJJJ, MM/TT/JJJJ; months only: MM.JJJJ, MM/JJJJ, JJJJ-MM (their first day)
 zeichensatz: windows-1252    # default utf-8
 falsche_zeilen: aussortieren # default abbrechen
+hoechstens_alt: 26 Stunden    # tell people if it stays unchanged for longer, see below
 felder:
   datum: datum
   produkt: {typ: text, spalte: "Produkt-Nr"}   # spalte: heading in the file
@@ -734,6 +735,37 @@ The page **Ladeläufe** shows the same to everybody with `laden: ja`: the run th
 How fresh a table is: when it last changed, how far the column in `neu_ab` reaches, how many rows are set aside, and since when loading it fails. While `starten` runs, it has the database, so the command line cannot read it; use the page then.
 
 About 10,000 runs and 20,000 rows of `plattform_schritte` are kept. Then the oldest go, except the last whole run and the last good step of each table. `jssdb app protokoll` shows only the runs that are left, too.
+
+### Messages when data do not load
+
+Whoever looks after the data can be told by mail or in a channel of Microsoft Teams:
+
+```
+jssdb app nachricht verkauf team teams                     asks for the address of the webhook
+jssdb app nachricht verkauf it smtp://lader@mail.firma.de:587 --an it@firma.de,chef@firma.de --von jssdb@firma.de
+jssdb app nachricht verkauf it --testen                    send a trial
+jssdb app nachricht verkauf it --loeschen                  no more messages
+```
+
+A message goes out while `starten` runs, when
+
+- **a run fails,** also one that somebody started on the page. A run of one table (`--tabelle`) does not count, and a source that is asked every few seconds only after five minutes.
+- **a run did not begin** 15 minutes after its time, or two hours if another one is still under way. If the platform was not running then, the message comes with its next start, which makes up for the run.
+- **data are too old.** `hoechstens_alt` in a table of `rohdaten` says how long it may stay without a change: `30 Minuten`, `26 Stunden` or `7 Tage`. The page and `jssdb app laeufe` show it, too.
+
+**Once for each trouble, and once when it is over.** If the same comes back soon, it is told again after 15 minutes at the earliest, then after 30, up to 12 hours; after a calm day it counts as new. If a message cannot be sent, the page **Ladeläufe** says why, and it is tried again after 1, 2, 4 and up to 60 minutes.
+
+**What is in it:** the project, the computer, the table with its file or source, and since when. No values from the data and no text of an error, because that can quote a row. The page shows those.
+
+**Secrets.** Addresses, recipients and passwords are only in `zugang/nachrichten.yaml` on each computer: not in Git, not in backups, not in the protocol. So a test server does not write to the people of the live one. Whoever knows the address of a webhook can write to its channel. The password or the address can also come from the environment variable `JSSDB_PASSWORT`.
+
+**Teams.** In the channel choose *Workflows* and the template that posts to a channel when a webhook request is received, and copy its address. The old connectors (*Incoming Webhook*) were retired by Microsoft in May 2026. An HTTPS proxy is taken from `HTTPS_PROXY`.
+
+**Mail.** `smtp://` asks for encryption before anything else and gives up without it, `smtps://` is encrypted from the beginning (port 465). `--ca DATEI` trusts another certificate authority besides those of the system. `--unverschluesselt` is for a server in the own network that wants no password. Microsoft 365 turns off signing in with a password for sending mail, for existing customers by default from the end of December 2026; use a mail relay of the company or Teams there. OAuth is not built.
+
+**Not noticed:** the platform cannot tell anybody that it is not running itself. Let the monitoring of the server watch its port.
+
+Tried with stand-ins for a mail server and a webhook, not with Teams or Exchange themselves.
 
 ### Schedule
 

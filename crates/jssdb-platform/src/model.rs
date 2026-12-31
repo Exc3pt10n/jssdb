@@ -214,6 +214,8 @@ pub struct Table {
     pub whole: bool,
     /// `Rohdaten`: rows with wrong values are set aside instead of stopping the run.
     pub sort_out: bool,
+    /// Without a change for longer than this its data are too old.
+    pub max_age: Option<MaxAge>,
     /// What must hold for each row.
     pub rules: Vec<Rule>,
     /// The file with the query that fills the table, and the query.
@@ -658,6 +660,33 @@ pub struct Role {
     /// Whether they may approve plannings.
     pub approve: bool,
     pub line: usize,
+}
+
+/// How long a table may stay as it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaxAge {
+    pub minutes: u32,
+    /// As it is written in the model.
+    pub text: String,
+}
+
+impl MaxAge {
+    /// Whether it is over for a table that `last` has changed.
+    pub fn is_over(&self, last: &crate::steps::Step, now: i64) -> bool {
+        last.end() + i64::from(self.minutes) * 60_000_000 < now
+    }
+
+    fn read(text: String) -> Option<MaxAge> {
+        let (n, unit) = text.split_once(' ')?;
+        let factor = match unit.trim() {
+            "Minute" | "Minuten" => 1,
+            "Stunde" | "Stunden" => 60,
+            "Tag" | "Tage" => 1440,
+            _ => return None,
+        };
+        let minutes = n.parse::<u32>().ok()?.checked_mul(factor).filter(|m| (5..=525_600).contains(m))?;
+        Some(MaxAge { minutes, text })
+    }
 }
 
 /// When runs start by themselves while the platform is running.
@@ -1818,6 +1847,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         attributes: Vec::new(),
         whole: false,
         sort_out: false,
+        max_age: None,
         rules: Vec::new(),
         sql: Default::default(),
         valid: None,
@@ -1825,9 +1855,9 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
     if kind == Kind::Raw {
         let from_database = r.get("quelle").is_some();
         if from_database {
-            r.only(&["tabelle", "beschreibung", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen"]);
+            r.only(&["tabelle", "beschreibung", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen", "hoechstens_alt"]);
         } else {
-            r.only(&["tabelle", "beschreibung", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung"]);
+            r.only(&["tabelle", "beschreibung", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen", "lieferung", "hoechstens_alt"]);
         }
         if let Some((s, line)) = r.text("trennzeichen") {
             match s.chars().collect::<Vec<_>>()[..] {
@@ -1844,6 +1874,12 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         t.format.date = r.one_of("datumsformat", &dates).unwrap_or(t.format.date);
         t.format.latin = r.one_of("zeichensatz", &[("utf-8", false), ("windows-1252", true)]).unwrap_or(false);
         t.whole = r.one_of("lieferung", &[("ergaenzend", false), ("vollstaendig", true)]).unwrap_or(false);
+        if let Some((text, line)) = r.text("hoechstens_alt") {
+            t.max_age = MaxAge::read(text);
+            if t.max_age.is_none() {
+                r.problem(line, "'hoechstens_alt' muss so aussehen: 30 Minuten, 26 Stunden oder 7 Tage");
+            }
+        }
         t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)]).unwrap_or(false);
         let known: &[&str] = if from_database { &["typ", "spalte", "beschreibung"] } else { &["typ", "spalte", "beschreibung", "aus_dateiname"] };
         t.fields = r.fields("felder", known);
