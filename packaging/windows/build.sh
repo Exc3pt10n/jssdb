@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the installer for Windows on Linux: packaging/windows/build.sh OUTPUT_DIR
 #
-# Needs Rust with the target below, mingw-w64 (gcc-mingw-w64-x86-64, mingw-w64-x86-64-dev), Python and Inno Setup 6
+# Needs Rust with the target below, mingw-w64 (gcc-mingw-w64-x86-64, mingw-w64-x86-64-dev), clang, lld, llvm, Python and Inno Setup 6
 # installed in Wine (64 and 32 bit). See docs/windows-installer.md.
 set -euo pipefail
 
@@ -10,7 +10,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 target=x86_64-pc-windows-gnu
 iscc=${ISCC:-"${WINEPREFIX:-$HOME/.wine}/drive_c/Program Files (x86)/Inno Setup 6/ISCC.exe"}
-export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+# Not GNU ld: version 2.41 of Ubuntu writes wrong relocations, and the program crashes on every real Windows.
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=clang
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C link-arg=--target=x86_64-w64-mingw32 -C link-arg=-fuse-ld=lld"
 export LC_ALL=C.UTF-8 # for umlauts in names of files
 export WINEDEBUG=${WINEDEBUG:--all}
 cd "$root"
@@ -34,11 +36,18 @@ fi
 
 pack=$(mktemp -d)
 trap 'rm -rf "$pack"' EXIT
-x86_64-w64-mingw32-strip -o "$pack/jssdb.exe" "$exe"
+llvm-strip-18 -o "$pack/jssdb.exe" "$exe" 2> /dev/null || llvm-strip -o "$pack/jssdb.exe" "$exe"
+python3 "$here/verschieben.py" "$pack/jssdb.exe" "$pack/verschoben.exe"
 python3 "$here/lizenzen.py" $target > "$pack/Lizenzen-Dritter.txt"
 sed 's/$/\r/' LICENSE > "$pack/LICENSE.txt"
 sed -e "s|@FASSUNG@|$version|g" -e "s|@COMMIT@|$commit|g" "$here/Anleitung.html" > "$pack/Anleitung.html"
 cp -r "$here/beispiel" "$pack/beispiel"
+# From another address, as on a real Windows, with data and threads.
+[[ $(timeout 60 wine "$pack/verschoben.exe" version | tr -d '\r') == "$version" ]]
+cp -r "$here/beispiel" "$pack/probe"
+timeout 60 wine "$pack/verschoben.exe" app ausfuehren "$(winepath -w "$pack/probe")"
+timeout 60 wine "$pack/verschoben.exe" app bericht "$(winepath -w "$pack/probe")" umsatz_warengruppe | grep -F '164.084,70'
+rm -r "$pack/probe" "$pack/verschoben.exe"
 printf '/daten/\n/datenbank/\n' > "$pack/beispiel/.gitignore"
 # The guide for assistants has to match this version.
 wine "$pack/jssdb.exe" app anleitung "$(winepath -w "$pack/beispiel")"
@@ -48,5 +57,6 @@ wine "$pack/jssdb.exe" app pruefen "$(winepath -w "$pack/beispiel")"
 wine reg add 'HKCU\Software\Wine' /v ShowDotFiles /d Y /f > /dev/null
 wine "$iscc" /Qp "/DAppVersion=$number" "/DAppStand=$build" "/DAppCommit=$commit" \
   "/DPaket=$(winepath -w "$pack")" "/DAusgabe=$(winepath -w "$out")" "$(winepath -w "$here/setup.iss")"
+cp "$pack/jssdb.exe" "$out/jssdb-$number-$commit.exe"
 ls -l "$out"
-sha256sum "$out"/JSSDB-Setup-"$number-$commit".exe
+sha256sum "$out"/*"$number-$commit".exe
