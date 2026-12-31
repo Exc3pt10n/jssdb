@@ -531,3 +531,26 @@ fn a_proposal_that_does_not_fit_leaves_nothing() {
     assert_eq!(files(&f), before);
     f.ok(&["pruefen"]);
 }
+
+/// If a file has nothing but amounts, one of them has to say what a row is. It gets a name of its own then.
+#[test]
+fn an_amount_that_becomes_a_key_does_not_take_the_name_of_a_figure() {
+    let f = Folder::new(SHOP);
+    let out = f.suggest("staffel.csv", "Umsatz;Nachlass\n10,5;1,5\n20,5;2,5\n50,5;4,5\n");
+    has(&out, &["Ich nehme 'staffel_umsatz'"]);
+    f.ok(&["pruefen"]);
+    f.ok(&["ausfuehren"]);
+    has(&f.read("merkmale/staffel_umsatz.yaml"), &["merkmal: staffel_umsatz"]);
+}
+
+/// A tree without names does not care what the `Merkmal` with the name for names is.
+#[test]
+fn a_tree_does_not_need_names() {
+    let f = Folder::new("== merkmale/bezeichnung.yaml\nmerkmal: bezeichnung\ntyp: datum\n");
+    let out = f.suggest("teile.csv", "Teil;Darüber;Menge\nT0;;1,5\nT1;T0;2,5\nT2;T0;3,5\nT3;T1;4,5\n");
+    has(&out, &["hierarchien/teile_struktur.yaml"]);
+    f.ok(&["ausfuehren"]);
+    // One that has them does.
+    f.change("tabellen/teile_baum.yaml", "felder: [eltern]", "felder: [eltern, bezeichnung]");
+    has(&f.app(&["pruefen"]).unwrap_err(), &["alle vom Typ text"]);
+}

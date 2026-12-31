@@ -2359,6 +2359,56 @@ fn only_the_tables_of_a_view_decide_about_its_types() {
 }
 
 #[test]
+fn answers_that_are_kept_show_nobody_the_rows_of_others() {
+    let f = with_roles();
+    f.write("p/daten/z.csv", "nutzer,region\nanna,Nord\nben,West\n");
+    f.write("p/merkmale/nutzer.yaml", "merkmal: nutzer\ntyp: text\n");
+    f.write("p/tabellen/z_roh.yaml", "tabelle: z_roh\nart: rohdaten\ndatei: daten/z.csv\nfelder: {nutzer: text, region: text}\n");
+    f.write("p/tabellen/z.yaml", "tabelle: z\nart: bestand\nschluessel: [nutzer, region]\naus: umrechnungen/z.sql\n");
+    f.write("p/umrechnungen/z.sql", "SELECT nutzer, region FROM z_roh");
+    f.write("p/rollen/eigene.yaml", "rolle: eigene\nberichte: [summe, geheim]\nwerte: {region: {aus: z}}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let names = ["anna", "ben", "cleo", "chef"];
+    let passwords = names.map(|n| f.ok(&["nutzer", "@p", n, "--rollen", if n == "chef" { "alles" } else { "eigene" }]));
+    let root = f.0.join("p");
+    let store = Store::open(root.join("datenbank")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let project = Project::read(&root).unwrap().0;
+    std::thread::spawn(move || jssdb_platform::serve(&listener, project, store, Options::default()));
+    let ask = |method: &str, path: &str, cookie: &str, body: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-JSSDB: 1\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let cookies: Vec<String> = names.iter().zip(&passwords).map(|(name, out)| {
+        let password = out.lines().find_map(|l| l.strip_prefix("Passwort: ")).unwrap();
+        let answer = ask("POST", "/api/anmelden", "", &format!("name={name}&passwort={password}"));
+        answer.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap().to_string()
+    }).collect();
+    let sums = |want: [&str; 4]| std::thread::scope(|s| {
+        for round in 0..12 {
+            let (cookie, want, ask) = (&cookies[round % 4], want[round % 4], &ask);
+            s.spawn(move || {
+                let sum = ask("GET", "/api/gesamt?name=summe", cookie, "");
+                assert!(sum.ends_with(&format!("\"summen\":{want}}}")), "{} {sum}", names[round % 4]);
+                let (values, report) = (ask("GET", "/api/werte?name=geheim&merkmal=region", cookie, ""), ask("GET", "/api/bericht?name=geheim", cookie, ""));
+                for (region, who) in [("Nord", [0, 3]), ("West", [1, 3])] {
+                    assert_eq!((values.contains(region), report.contains(region)), (who.contains(&(round % 4)), who.contains(&(round % 4))), "{values} {report}");
+                }
+            });
+        }
+    });
+    sums([r#"[["menge","10.101"]]"#, r#"[["menge","1.010"]]"#, "[]", r#"[["menge","11.111"]]"#]);
+    // New rows count at once.
+    f.write("p/daten/a.csv", "produkt,region,monat,menge\nA,Nord,1,2\nA,West,1,10\nB,Nord,1,100\nB,West,2,1000\nC,Nord,1,10000\n");
+    assert!(ask("POST", "/api/ausfuehren", &cookies[3], "").starts_with("HTTP/1.1 200"));
+    sums([r#"[["menge","10.102"]]"#, r#"[["menge","1.010"]]"#, "[]", r#"[["menge","11.112"]]"#]);
+}
+
+#[test]
 fn a_model_is_shipped_to_a_server() {
     let f = with_roles();
     let git = |args: &[&str]| {
@@ -4638,4 +4688,58 @@ fn a_chosen_basis_does_not_let_a_wrong_month_in() {
     let refused = spread_by(&p, &e("202713"), (&[true, true, false], Some(Basis::Equal)), &ist, &Reach::All, &mut store);
     assert!(matches!(&refused, Err(Refused::Wrong(m)) if m.contains("202713")), "{refused:?}");
     spread_by(&p, &e("202701"), (&[true, true, false], Some(Basis::Equal)), &ist, &Reach::All, &mut store).unwrap();
+}
+
+/// Rents per flat, and lists of the flats and houses with numbers in them.
+#[test]
+fn lists_with_sizes_describe_things() {
+    let f = Folder::new("flats");
+    let mut rents = String::from("Fällig am;Wohnung;Miete €\n");
+    for month in ["01", "02"] {
+        for flat in 1..=60 {
+            rents += &format!("01.{month}.2026;W{flat:03};{},50\n", 400 + flat);
+        }
+    }
+    f.write("Mieten.csv", rents);
+    let flats: String = (1..=60).map(|n| format!("W{n:03};H{};{};{}\n", n % 3, n % 4 + 1, 40 + n)).collect();
+    f.write("Wohnungen.csv", format!("Wohnung;Haus;Zimmer;Wohnfläche m²\n{flats}"));
+    f.write("Haeuser.csv", "Haus;Name;Baujahr\nH0;Am Markt;1998\nH1;Am Tor;2004\nH2;Am Wall;1971\n");
+    // More values than a table shows well are still better than no report.
+    f.ok(&["vorschlag", "@p", "@Mieten.csv"]);
+    assert!(f.read("p/berichte/mieten_bericht.yaml").contains("zeilen: [wohnung]\nspalten: monat\n"));
+    assert!(f.0.join("p/planungen/mieten_planung.yaml").exists());
+    let out = f.ok(&["vorschlag", "@p", "@Wohnungen.csv"]);
+    assert!(f.read("p/merkmale/wohnung.yaml").contains("\nstammdaten: wohnungen\n") && out.contains("(zimmer, wohnflaeche_m2) zeigt noch kein Bericht"), "{out}");
+    assert!(f.read("p/tabellen/wohnungen.yaml").contains("einheit: \"m²\", bezeichnung: \"Wohnfläche\""));
+    f.ok(&["vorschlag", "@p", "@Haeuser.csv"]);
+    // A year is no amount.
+    assert!(f.read("p/tabellen/haeuser.yaml").contains("felder: [haeuser_name, baujahr]"));
+    assert!(!f.0.join("p/planungen/haeuser_planung.yaml").exists());
+    f.write("p/berichte/h.yaml", "bericht: h\nsicht: mieten_sicht\nzeilen: [haus]\nkennzahlen: [miete]\n");
+    f.ok(&["ausfuehren", "@p"]);
+    // Flats 1, 4, ... 58 twice: 2 * (20 * 400.5 + 590).
+    assert!(f.ok(&["bericht", "@p", "h"]).contains("17.200,00"), "{}", f.ok(&["bericht", "@p", "h"]));
+
+    // Nobody plans the size of a flat.
+    f.ok(&["vorschlag", "@r", "@Wohnungen.csv"]);
+    assert!(f.0.join("r/berichte/wohnungen_bericht.yaml").exists() && !f.0.join("r/planungen").exists());
+
+    // Amounts per order do not describe it.
+    f.write("Bons.csv", "Bon;Kasse;Betrag\nA1;K1;5,00\nA2;K1;6,00\nA3;K2;5,00\n");
+    f.ok(&["vorschlag", "@q", "@Bons.csv"]);
+    assert!(!f.read("q/merkmale/bon.yaml").contains("stammdaten"));
+}
+
+#[test]
+fn figures_of_last_year_are_no_years() {
+    let f = Folder::new("years");
+    f.write("Umsatz.csv", "Kunde;Umsatz lfd. Jahr;Umsatz Vorjahr;Vorjahr;Baujahr\nK1;500;410;1990;1998\nK2;700;650;2010;2004\nK3;500;410;2005;1998\n");
+    f.ok(&["vorschlag", "@p", "@Umsatz.csv"]);
+    let table = f.read("p/tabellen/umsatz.yaml");
+    assert!(["umsatz_lfd_jahr", "umsatz_vorjahr", "vorjahr"].iter().all(|n| table.contains(&format!("\n  {n}: {{typ:"))), "{table}");
+    assert!(table.contains("felder: [baujahr]"), "{table}");
+    // A heading that is nothing but the year is one, however it is written.
+    f.write("Kurz.csv", "Kunde;Jahr;Menge\nK1;25;5\nK1;26;6\nK2;25;7\n");
+    f.ok(&["vorschlag", "@q", "@Kurz.csv"]);
+    assert!(f.read("q/tabellen/kurz.yaml").contains("[kunde, jahr]"));
 }

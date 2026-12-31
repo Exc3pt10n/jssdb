@@ -146,7 +146,7 @@ function showApp() {
   if (app.naechster) lines.push(`Nächster Lauf: ${app.naechster}`);
   if (app.neue_zeilen) {
     const [seconds, last] = app.neue_zeilen;
-    lines.push(`Neue Zeilen aus Datenbanken: alle ${seconds} Sekunden${last ? `, ${last[1] === "Fehler" ? `Fehler seit ${last[0]}` : `zuletzt ${last[0]}`}` : ""}`);
+    lines.push(`Neue Zeilen: alle ${seconds} Sekunden${last ? `, ${last[1] === "Fehler" ? `Fehler seit ${last[0]}` : `zuletzt ${last[0]}`}` : ""}`);
   }
   if (app.sicherung) lines.push(app.sicherung[1] ? `Sicherung fehlgeschlagen: ${app.sicherung[1]}` : `Letzte Sicherung: ${app.sicherung[0]}`);
   $("lauf").textContent = lines.join("\n");
@@ -286,7 +286,8 @@ const folded = new Set();
 /** Indent the lines of a hierarchy and add buttons that fold its nodes. `rows` are pairs of a line and its data, `at` is the column of the hierarchy. */
 function foldable(rows, at, closed = false) {
   if (at === null) return;
-  const page = location.hash;
+  // Without filters and version, so what is folded stays so when they change.
+  const page = location.hash.split("/", 2).join("/");
   const names = ([keys]) => keys.slice(0, at + 1).map((k) => (Array.isArray(k) ? k[0] : k));
   const id = (data) => JSON.stringify([page, ...names(data)]);
   const show = () => {
