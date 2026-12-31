@@ -579,6 +579,56 @@ pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result
     Ok(Done { message: "Gespeichert.".into(), entries })
 }
 
+/// Set many values at once, all or nothing. What is locked or beyond the rights stays, and the
+/// message says so. Texts that were `typed` are compared with what they may have meant.
+#[allow(clippy::too_many_arguments, reason = "all of it is known to the callers already")]
+pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>, (planned, actual): (&BTreeMap<Key, i64>, &Actual), (gate, typed): (&Gate, bool), user: &str, store: &mut Store) -> Result<Done, Refused> {
+    let (plan, db) = (planning(p, name, version)?, store.database());
+    let locks = Locks::read(name, plan, version, db);
+    let (mut entries, mut locked, mut beyond) = (Vec::new(), Vec::new(), 0);
+    for (key, v) in new {
+        if !gate.admits(&key.0) {
+            beyond += 1;
+            continue;
+        }
+        let difference = v.checked_sub(planned.get(key).copied().unwrap_or(0)).ok_or("ein Wert ist zu groß".to_string())?;
+        if difference == 0 {
+            continue;
+        }
+        if locks.holds(&key.0) {
+            locked.push(key);
+        } else {
+            entries.push((key.0.clone(), difference, *v));
+        }
+    }
+    if entries.is_empty() && let Some(key) = locked.first() {
+        return Err(Refused::Wrong(locks.reason(Some(key)).into()));
+    }
+    // Only values that are new here, so that old ones can still be corrected.
+    for (i, (of, _)) in plan.traits.iter().enumerate() {
+        let known: BTreeSet<Key> = actual.sums.keys().chain(planned.keys()).map(|k| Key(vec![k.0[i].clone()])).collect();
+        let values: BTreeSet<Key> = entries.iter().map(|e| Key(vec![e.0[i].clone()])).filter(|v| !known.contains(v)).collect();
+        if let Some(v) = allowed::refused(p, of, values.into_iter().flat_map(|k| k.0), db).first() {
+            return Err(Refused::Wrong(allowed::reason(p, of, v, typed, db)));
+        }
+    }
+    // With more, the form could not be shown any longer, and nobody could take it back.
+    fits_form(actual.sums.keys().chain(planned.keys()).map(|k| &k.0).filter(|k| plan.shows(k.as_slice())).chain(entries.iter().map(|e| &e.0)), plan.traits.len())?;
+    if !entries.is_empty() {
+        append(name, version, &entries, user, store)?;
+    }
+    let mut message = format!("geänderte Werte: {}.", entries.len());
+    // The form shows which columns the model closes, but a lock may surprise.
+    let locked = locked.iter().filter(|k| locks.by_hand(&k.0)).count();
+    if locked > 0 {
+        message.push_str(&format!(" Gesperrt und deshalb geblieben: {locked}."));
+    }
+    if beyond > 0 {
+        message.push_str(" Werte außerhalb deiner Rechte sind geblieben.");
+    }
+    Ok(Done { message, entries })
+}
+
 /// Undo an entry with new differences, all or nothing. Refused if any of its values has changed since.
 pub fn take_back(p: &Project, name: &str, version: &str, done: &Done, reach: &Reach, user: &str, store: &mut Store) -> Result<Done, Refused> {
     let plan = planning(p, name, version)?;
