@@ -4,6 +4,7 @@ use crate::model::{Computed, Course, Limit, Project, Report};
 use crate::report::{Pivot, show, today};
 use jssdb_types::time::format_date;
 use jssdb_types::{Field, Meaning, Value};
+use crate::steps::ASIDE;
 use rust_xlsxwriter::{Format, Workbook, XlsxError};
 
 /// What people read for a `Merkmal` or a hierarchy.
@@ -52,6 +53,26 @@ pub fn filters_text(p: &Project, r: &Report) -> Vec<String> {
 
 fn headings(p: &Project, of: &Report, r: &Pivot) -> Vec<String> {
     r.headings(|f| if r.rows.contains(f) { trait_label(p, &f.name).into() } else { measure_label(p, &of.view.0, &of.computed, &f.name) })
+}
+
+/// Rows that were set aside. Everything is text, since that is why most of them are there.
+pub fn aside_xlsx(rows: &[[String; 5]]) -> Result<Vec<u8>, String> {
+    let save = || -> Result<Vec<u8>, XlsxError> {
+        let mut book = Workbook::new();
+        let (sheet, bold) = (book.add_worksheet(), Format::new().set_bold());
+        for (c, h) in (0..).zip(ASIDE) {
+            sheet.write_string_with_format(0, c, h, &bold)?;
+        }
+        for (r, row) in (1..).zip(rows) {
+            for (c, v) in (0..).zip(row) {
+                // A cell holds no more than this.
+                sheet.write_string(r, c, v.chars().take(32_000).collect::<String>())?;
+            }
+        }
+        sheet.autofit();
+        book.save_to_buffer()
+    };
+    save().map_err(|e| e.to_string())
 }
 
 /// With semicolons and commas in numbers, as German spreadsheets expect it.
