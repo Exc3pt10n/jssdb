@@ -987,7 +987,7 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
                 Show::Table => "tabelle",
                 Show::Usual => p.reports[&t.report.0].chart.map_or("tabelle", Chart::name),
             };
-            list([text(&t.report.0), text(show), t.wide.to_string()])
+            list([text(&t.report.0), text(show), t.wide.to_string(), t.title.as_ref().map_or("null".into(), |t| text(t))])
         }).collect();
         let filters = o.filters.iter().map(|(f, _)| list([text(f), text(trait_label(p, f)), text(filter_kind(p, f))]));
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters)]))

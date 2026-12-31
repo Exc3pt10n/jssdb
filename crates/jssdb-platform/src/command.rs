@@ -2,15 +2,16 @@
 
 use crate::backup::{DATABASE, back_up, copy};
 use crate::build::{Change, Load, MAX_LOG, compute};
-use crate::check::check;
-use crate::model::{Project, is_name};
+use crate::check::{check, hints};
+use crate::model::{Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
-use crate::report::report;
+use crate::report::as_text;
 use crate::tls::Tls;
 use crate::users::{User, Users, guarded, hash, new_password, user_name};
 use crate::runs::{Run, now, show_time, user};
 use crate::ship;
+use crate::source::fits;
 use crate::protocol::{self, model_files};
 use crate::odbc::{advice, parts};
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
@@ -72,7 +73,11 @@ Ohne Modell legt 'vorschlag' den Ordner an. Das Format steht in docs/platform.md
 const IGNORED: &str = "/daten/\n/datenbank/\n";
 
 /// Tells an assistant how to work on a project. It matches this version of the program.
-const SKILL: (&str, &str) = (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md"));
+/// Two parts, because AICA loads at most 16,000 characters of one at once.
+const SKILLS: [(&str, &str); 2] = [
+    (".agents/skills/jssdb-modell/SKILL.md", include_str!("skill.md")),
+    (".agents/skills/jssdb-planung/SKILL.md", include_str!("skill_planning.md")),
+];
 
 /// Lets assistants that know MCP offer the access to the model. Data takes a role, which only the
 /// user should add.
@@ -206,8 +211,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             if !root.is_dir() {
                 return Err(format!("den Ordner {project} gibt es nicht"));
             }
-            write_all(&[(root.join(SKILL.0), SKILL.1.as_bytes())])?;
-            say(out, &format!("Geschrieben: {}\nAICA fragt einmal, ob die Anleitung gelten soll.", SKILL.0))?;
+            write_all(&SKILLS.map(|(file, text)| (root.join(file), text.as_bytes())))?;
+            say(out, &format!("Geschrieben: {}\nAICA fragt einmal je Anleitung, ob sie gelten soll.", SKILLS.map(|s| s.0).join(", ")))?;
             // It may name servers of others too.
             if root.join(ACCESS.0).exists() {
                 return Ok(());
@@ -225,7 +230,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             say(out, &format!(
                 "In Ordnung: {} Merkmale, {} Rohdaten, {} Tabellen, {} Sichten, {} Berichte, {} Übersichten, {} Planungen",
                 p.traits.len(), raw, p.tables.len() - raw, p.views.len(), p.reports.len(), p.overviews.len(), p.plannings.len()))?;
-            crate::check::hints(&p).iter().try_for_each(|h| say(out, &h.to_string()))
+            hints(&p).iter().try_for_each(|h| say(out, h))
         }
         ["vorschau", project] => {
             let p = checked(project)?;
@@ -256,7 +261,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             if !dir.is_dir() {
                 return Err(format!("es gibt noch keine Daten. Zuerst: jssdb app ausfuehren {project}"));
             }
-            say(out, report(&p, name, &Reach::All, open(&dir)?.database())?.to_text().trim_end())
+            say(out, as_text(&p, name, &Reach::All, open(&dir)?.database())?.trim_end())
         }
         ["protokoll", project] => {
             let dir = database(project);
@@ -503,7 +508,31 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
     let s = suggest(&p, &name, &file, sheet, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
 
     let copy = if within.is_none() { vec![(project.join(&file), &bytes[..])] } else { Vec::new() };
-    write_suggestion(project, &s, copy, out)
+    write_suggestion(project, &s, copy, out)?;
+
+    // Assistants do not always see files that are no text, such as those of Excel.
+    let p = read(project)?;
+    let root = project.canonicalize().ok();
+    let known = |f: &Path| {
+        let end = f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        let here = root.as_ref().and_then(|r| Some(f.canonicalize().ok()?.strip_prefix(r).ok()?.to_string_lossy().replace('\\', "/")));
+        let here = here.unwrap_or_else(|| format!("daten/{}.{end}", name_of(&f.file_stem().unwrap_or_default().to_string_lossy())));
+        p.tables.values().any(|t| t.kind == Kind::Raw && (t.file.eq_ignore_ascii_case(&here) || fits(&t.file, &here).is_some()))
+    };
+    let folder = csv.parent().filter(|f| !f.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut left: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|f| {
+        let end = f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        // Excel puts a file with ~$ beside one that is open.
+        let open = f.file_name().unwrap_or_default().to_string_lossy().starts_with("~$");
+        ["csv", "xlsx", "xls", "ods", "parquet"].contains(&end.as_str()) && !open && f.is_file() && f.file_name() != csv.file_name() && !known(f)
+    }).collect();
+    left.sort();
+    // More of them are rather a folder for everything.
+    if (1..=10).contains(&left.len()) {
+        let names: Vec<_> = left.iter().filter_map(|f| Some(f.file_name()?.to_string_lossy())).collect();
+        say(out, &format!("Im selben Ordner liegen noch ohne Modell: {}", names.join(", ")))?;
+    }
+    Ok(())
 }
 
 /// Write the files of a proposal and `more`, unless one of them exists.
@@ -516,10 +545,8 @@ fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>,
     if !ignore.exists() {
         files.push((ignore, IGNORED.as_bytes()));
     }
-    let skill = project.join(SKILL.0);
-    if !skill.exists() {
-        files.push((skill, SKILL.1.as_bytes()));
-    }
+    let missing = SKILLS.iter().map(|(file, text)| (project.join(file), text.as_bytes())).filter(|(file, _)| !file.exists());
+    files.extend(missing);
     let access = project.join(ACCESS.0);
     if !access.exists() {
         files.push((access, ACCESS.1.as_bytes()));
