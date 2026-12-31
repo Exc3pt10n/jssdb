@@ -397,7 +397,8 @@ fn changed(p: &Project, (name, version): (&str, &str), file: &[u8], (gate, form)
             let now = planned.get(&key).copied().unwrap_or(0);
             // As the file would have it, or large numbers would always differ.
             let now_there = units(number(now, measure), measure).unwrap_or(now);
-            if now_there == new {
+            // Beyond somebody's rights it counts as a change all the same, or they could guess the value.
+            if now_there == new && gate.admits(&key.0) {
                 continue;
             }
             // Nobody learns about values beyond their rights, which are refused below.
