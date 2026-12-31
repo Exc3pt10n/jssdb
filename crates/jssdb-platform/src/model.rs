@@ -244,6 +244,22 @@ pub struct Overview {
     pub line: usize,
 }
 
+/// Rows in the order of a `Kennzahl`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sort {
+    /// As in the heading of a column, so also `menge plan`.
+    pub by: String,
+    pub descending: bool,
+    /// How many values of the first `Merkmal` are shown. The others become one row.
+    pub most: Option<usize>,
+    pub line: usize,
+}
+
+impl Sort {
+    /// More would not be a selection.
+    pub const MAX: usize = 1000;
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     pub title: String,
@@ -262,6 +278,7 @@ pub struct Report {
     pub measures: Vec<(String, usize)>,
     /// Sums for each value of the outer `Merkmale`, and one of everything.
     pub subtotals: bool,
+    pub sort: Option<Sort>,
     /// The day for which `Stammdaten` that change over time are looked up, or today.
     pub day: Option<i64>,
     /// Plannings with the versions whose values stand beside their `Kennzahl`.
@@ -665,6 +682,28 @@ impl Reader<'_> {
         (inner.one_of("art", &Chart::ALL), inner.list("kennzahlen"))
     }
 
+    /// `sortierung: umsatz` or `sortierung: {nach: umsatz, richtung: absteigend, hoechstens: 10}`.
+    fn sort(&mut self) -> Option<Sort> {
+        let node = self.get("sortierung")?;
+        let line = node.line;
+        let entries = match node.value {
+            Value::Map(m) => m,
+            value => vec![("nach".to_string(), Node { line, value })],
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["nach", "richtung", "hoechstens"]);
+        let by = inner.required("nach");
+        let descending = inner.one_of("richtung", &[("absteigend", true), ("aufsteigend", false)]).unwrap_or(true);
+        let most = inner.text("hoechstens").and_then(|(text, line)| {
+            let most = text.parse().ok().filter(|n| (1..=Sort::MAX).contains(n));
+            if most.is_none() {
+                inner.problem(line, format!("'hoechstens' muss eine ganze Zahl von 1 bis {} sein", Sort::MAX));
+            }
+            most
+        });
+        by.map(|(by, line)| Sort { by, descending, most, line })
+    }
+
     /// `kacheln: [absatz_bericht, {bericht: kosten, als: zahl, breite: ganz}]`.
     fn tiles(&mut self) -> Vec<Tile> {
         let node = self.get("kacheln");
@@ -950,7 +989,7 @@ impl Project {
             }
         }
         p.reports = each(root, REPORTS, &mut problems, |r| {
-            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm"]);
+            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
@@ -973,7 +1012,7 @@ impl Project {
             let (title, more, filters) = (r.title("bericht"), r.list("aufriss"), r.filters());
             let computed = r.computed();
             let (chart, drawn) = r.chart();
-            Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, plans, deviation, line: r.line })
+            Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, plans, deviation, line: r.line })
         })?;
         p.overviews = each(root, OVERVIEWS, &mut problems, |r| {
             r.only(&["uebersicht", "titel", "kacheln"]);

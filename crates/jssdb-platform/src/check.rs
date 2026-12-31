@@ -481,6 +481,9 @@ impl Checker<'_> {
             for (n, line) in r.drawn.iter().filter(|d| !r.measures.iter().any(|m| m.0 == d.0) && !r.computed.iter().any(|c| c.name == d.0)) {
                 self.problem(&file, *line, format!("'{n}' steht weder in 'kennzahlen' noch in 'berechnet' und kann nicht ins Diagramm"));
             }
+            if let (Some(sort), Err(m)) = (&r.sort, crate::report::sortable(p, r)) {
+                self.problem(&file, sort.line, m);
+            }
             for (i, (t, line)) in r.more.iter().enumerate() {
                 if r.rows.iter().chain(&r.column).chain(&r.more[..i]).any(|(n, _)| n == t) {
                     self.problem(&file, *line, format!("'{t}' steht schon im Bericht und gehört nicht noch einmal in 'aufriss'"));

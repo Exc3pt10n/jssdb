@@ -4,13 +4,13 @@ use crate::functions;
 use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::locks::{Locks, lock};
 use crate::export::{self, filters_text, measure_label, trait_label};
-use crate::model::{Chart, Input, Limit, Overview, Project, Report, Show};
+use crate::model::{Chart, Input, Limit, Overview, Project, Report, Show, Sort};
 use crate::planning::{Actual, Cell, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, planning, publish, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::compute;
 use crate::runs::{Run, last, next_due, now, show_time, user};
-use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, today};
+use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{Reviewer, Said, Step, comment, comments_in, history, refusal, take};
 use crate::ship;
 use crate::tls::Tls;
@@ -756,7 +756,7 @@ fn report_reach(p: &Project, name: &str, person: &Person) -> Result<Reach, Failu
 }
 
 /// `zeile` for each `Merkmal` in the rows, `spalte`, which may be empty, and after each `filter`
-/// either every `wert` or `von` and `bis`.
+/// either every `wert` or `von` and `bis`. After `sortiert`, which may be empty, `richtung` and `hoechstens`.
 fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
     let mut out = Choice::default();
     for (n, v) in sent {
@@ -768,6 +768,15 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
             ("wert", Some(Limit::Values(all))) => all.push(v()),
             ("von", Some(limit)) => *limit = Limit::Range(Some(v()), if let Limit::Range(_, to) = limit { to.take() } else { None }),
             ("bis", Some(limit)) => *limit = Limit::Range(if let Limit::Range(from, _) = limit { from.take() } else { None }, Some(v())),
+            ("sortiert", _) => out.sort = Some(Some(Sort { by: v().0, descending: true, most: None, line: 0 }).filter(|s| !s.by.is_empty())),
+            ("richtung" | "hoechstens", _) => {
+                let Some(Some(sort)) = &mut out.sort else { return Err(wrong(format!("'{n}' braucht 'sortiert' davor"))) };
+                let failed = || wrong(format!("'{}' passt nicht zu '{n}'", v().0));
+                match n.as_str() {
+                    "richtung" => sort.descending = match v().0.as_str() { "absteigend" => true, "aufsteigend" => false, _ => return Err(failed()) },
+                    _ => sort.most = Some(v().0.parse().ok().filter(|m| (1..=Sort::MAX).contains(m)).ok_or_else(failed)?),
+                }
+            }
             ("wert" | "von" | "bis", _) => return Err(wrong(format!("'{n}' passt nicht zu dem, was davor steht"))),
             _ => {}
         }
@@ -883,7 +892,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{}}}",
+        "{{\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{}}}",
         text(&shown.title),
         report_traits(p, name, shown),
         list(filters_text(p, shown).iter().map(|f| text(f))),
@@ -895,6 +904,14 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
         r.hierarchy.map_or("null".into(), |at| at.to_string()),
         shown.chart.map_or("null".into(), |c| text(c.name())),
         list(axes(shown, &r.measures).iter().map(|a| a.map_or("null".into(), |a| a.to_string()))),
+        list(r.measures.iter().map(|f| {
+            let by = Sort { by: f.name.clone(), descending: true, most: None, line: 0 };
+            // Empty for what the rows cannot be sorted by.
+            text(sortable(p, &Report { sort: Some(by), ..shown.clone() }).map_or("", |()| &f.name))
+        })),
+        shown.sort.as_ref().map_or("null".into(), |s| {
+            list([text(&s.by), text(if s.descending { "absteigend" } else { "aufsteigend" }), s.most.map_or("null".into(), |n| n.to_string())])
+        }),
     )
 }
 

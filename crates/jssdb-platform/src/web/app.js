@@ -209,7 +209,8 @@ function choiceOf(chosen) {
     if (n === "filter") filters.set(v, (last = []));
     else if (["wert", "von", "bis"].includes(n)) last?.push([n, v]);
   }
-  return { kind: chosen.get("diagramm"), layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
+  const order = [...chosen].filter(([n]) => ["sortiert", "richtung", "hoechstens"].includes(n));
+  return { kind: chosen.get("diagramm"), order, layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
 }
 
 /** A button that saves an answer of the server as a file. */
@@ -268,12 +269,12 @@ function showComments(at, key, about) {
 
 /** Fields to lay out and filter a report, and buttons to take it along. */
 function reportActions(name, chosen, r) {
-  const { kind, layout, filters } = choiceOf(chosen);
-  const go = (layout, shown = kind) => {
-    const all = [...(shown ? [["diagramm", shown]] : []), ...layout, ...[...filters].flatMap(([of, limits]) => [["filter", of], ...limits])];
+  const { kind, layout, filters, order } = choiceOf(chosen);
+  const go = (layout, shown = kind, sort = order) => {
+    const all = [...(shown ? [["diagramm", shown]] : []), ...layout, ...sort, ...[...filters].flatMap(([of, limits]) => [["filter", of], ...limits])];
     location.hash = address("bericht", name, ...(all.length ? [new URLSearchParams(all).toString()] : []));
   };
-  const box = el("details", { className: "aufriss", open: layout.length > 0 || filters.size > 0 }, el("summary", { textContent: "Aufteilen und filtern" }));
+  const box = el("details", { className: "aufriss", open: layout.length > 0 || filters.size > 0 || order.length > 0 }, el("summary", { textContent: "Aufteilen, filtern und sortieren" }));
   const place = (of, to) => {
     const rows = r.merkmale.filter((m) => typeof m[2] === "number" && m[0] !== of).sort((a, b) => a[2] - b[2]).map((m) => m[0]);
     const column = r.merkmale.find((m) => m[2] === "spalte" && m[0] !== of)?.[0] ?? "";
@@ -289,6 +290,21 @@ function reportActions(name, chosen, r) {
     const line = el("div", { className: "merkmal" }, el("strong", { textContent: label }), select);
     if (filter) line.append(filterBox(name, of, label, filter === "bereich", filters, () => go(layout)));
     box.append(line);
+  }
+  const names = r.namen.flatMap((n, i) => (n ? [[n, r.kennzahlen[i]]] : []));
+  if (names.length) {
+    const [by = "", way = "absteigend", most = null] = r.sortierung ?? [];
+    const select = (label, choices, now) => el("select", { ariaLabel: label }, ...choices.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
+    const field = select("Sortieren nach", [["", "wie die Merkmale"], ...names], by);
+    const direction = select("Richtung", [["absteigend", "größte zuerst"], ["aufsteigend", "kleinste zuerst"]], way);
+    const limit = el("input", { type: "number", min: 1, max: 1000, placeholder: "alle", ariaLabel: `Wie viele Werte von ${r.zeilen[0]}`, value: most ?? "" });
+    const sort = () => {
+      if (!limit.reportValidity()) return;
+      go(layout, kind, field.value ? [["sortiert", field.value], ["richtung", direction.value], ...(limit.value ? [["hoechstens", limit.value]] : [])] : [["sortiert", ""]]);
+    };
+    for (const input of [field, direction, limit]) input.addEventListener("change", sort);
+    direction.disabled = limit.disabled = !by;
+    box.append(el("div", { className: "merkmal" }, el("strong", { textContent: "Sortieren" }), field, el("div", {}, direction, el("label", {}, " nur die ersten ", limit))));
   }
   if (chosen.size) {
     const reset = el("button", { type: "button", textContent: "Zurück zum Bericht wie im Modell" });

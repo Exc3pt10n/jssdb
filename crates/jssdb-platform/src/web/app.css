@@ -46,6 +46,7 @@ main h2 { font-size: 21px; margin: 0; overflow-wrap: anywhere; }
 .aufriss > button { margin-top: 8px; }
 summary { cursor: pointer; width: fit-content; }
 .merkmal { display: grid; grid-template-columns: 11em 9em 1fr; gap: 10px; align-items: start; margin-top: 8px; }
+.merkmal input[type=number] { width: 5em; }
 .merkmal strong, .filter summary { padding-top: 5px; }
 #aktionen .filter form { flex-wrap: wrap; align-items: center; margin-top: 6px; }
 .filter .werte { flex-basis: 100%; max-height: 180px; overflow: auto; display: flex; flex-wrap: wrap; gap: 4px 14px; }
