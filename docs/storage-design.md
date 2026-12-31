@@ -235,8 +235,12 @@ well, but panics if that fails.
   the room, a third of the memory by default, and all further ones are written as they are. If there are any, text is encoded as `encode_text` would do it, by reading
   the parts once more, and the columns of the table refer to the parts. `create_table` and `replace_table` then write the table file
   piece by piece, reading text and columns with NULLs several times. The file has the same bytes as without a limit.
-- **Too many new rows for the log.** If such a table is added to another one, `commit` and `append` do not write its rows to the log, but both
-  tables to a new file, which takes time for the old rows, too.
+- **Too much for the log.** If such a table is added to another one, `commit` and `append` do not write its rows to the log, but both
+  tables to a new file, which takes time for the old rows, too. The same goes for every change that takes more than a quarter of the room (and 16 MiB), because
+  opening keeps all rows of the log in memory. When the log has a quarter of that size (and 16 MiB), `Store::is_log_too_large` asks for a checkpoint, which
+  the command line and the server then make. Whoever uses the store directly has to do that, too.
+- **`UPDATE` and `DELETE`** load those columns they need that fit into the room (`Database::load_some`) and read the others in pieces of 2^20 rows. The new versions
+  of rows go to a temporary file when they take a quarter of what a loader may keep. The columns of a table share the list of removed rows.
 - **At most 400 files stay open.** Tables beyond that are read when the database is opened.
 - **Statistics of the optimizer** cover a column from the first query on that reads it.
 

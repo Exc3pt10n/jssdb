@@ -6,10 +6,11 @@
 - There are no right or full outer joins. The [SQL subset](sql.md) is limited accordingly.
 - `DELETE` and `UPDATE` change one table each and cannot look at others. Each statement
   [rewrites the table in memory](storage-design.md#removing-rows), about 60 ms for 10M rows of four columns, and logs updated
-  rows with all their columns. They suit occasional corrections, not many small changes.
+  rows with all their columns. They suit occasional corrections, not many small changes. For every run of neighboring rows that go,
+  about 48 bytes are needed. If that exceeds a third of the memory, the statement fails and has to be divided.
 - In the server every `UPDATE` and `DELETE` copies the table it changes: [about 70 ms](server.md#writing) for 10M rows, also for one row. `INSERT` does not.
-- `INSERT` and `CREATE TABLE ... AS` hold all new rows in memory as single values before it stores them. For much data, [`COPY`](sql.md#copy) with a CSV
-  or Parquet file is the better way. The types of a CSV file are never guessed, so its header or an existing table has to say them.
+- `INSERT` and `CREATE TABLE ... AS` hold new rows in memory as single values. If these exceed the memory limit, the query runs once more and
+  its rows go [to a temporary file](execution-engine.md#results-as-tables). Only the vectorized backend can do that. For much data, [`COPY`](sql.md#copy) with a CSV or Parquet file is faster. The types of a CSV file are never guessed, so its header or an existing table has to say them.
 - [Parquet files](storage-design.md#loading-parquet) are loaded, not queried in place. Nested values, times of day, UUIDs and
   decimals with more than 18 digits are refused. So are some columns of unsigned 32-bit integers in files that DuckDB wrote with
   `PARQUET_VERSION v2`, because the decoder does not accept how they are stored.

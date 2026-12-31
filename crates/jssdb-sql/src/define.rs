@@ -2,8 +2,8 @@
 //! is stored, so a table can be replaced by the result of a query that reads it.
 
 use crate::compile::compile;
-use crate::parser::{self, Action, Content, IfExists, clip};
-use crate::{Query, Res, semantic};
+use crate::parser::{self, Action, Content as Source, IfExists, clip};
+use crate::{Content, Query, Res, semantic};
 use jssdb_jqir::{Catalog, ValidatedPlan, validate};
 use jssdb_storage::{Column, Database, Table};
 use jssdb_types::{Error, Field, Schema, Value};
@@ -43,9 +43,9 @@ pub(crate) fn compile_define(d: parser::Define, catalog: &dyn Catalog) -> Res<De
     let action = match action {
         Action::Drop(false) if !exists => return semantic(pos, format!("unknown table '{}'", clip(&table))),
         Action::Drop(if_exists) => Plan::Drop { if_exists },
-        Action::Create(_, Content::File(_)) => unreachable!("compiled as Load"),
-        Action::Create(e, Content::Select(s)) => Plan::Query(create(e)?, compile(&s, catalog)?),
-        Action::Create(e, Content::Columns(columns)) => {
+        Action::Create(_, Source::File(_)) => unreachable!("compiled as Load"),
+        Action::Create(e, Source::Select(s)) => Plan::Query(create(e)?, compile(&s, catalog)?),
+        Action::Create(e, Source::Columns(columns)) => {
             let mut schema = Schema::default();
             for (at, name, ty, nullable) in columns {
                 if schema.index_of(&name).is_some() {
@@ -75,10 +75,10 @@ impl Define {
     ///
     /// All columns of a table made by a query can be NULL, whatever the query says, so that later
     /// rows fit, too.
-    pub fn prepare<E: From<Error>>(
+    pub fn prepare<E: From<Error>, R: Into<Content>>(
         &self,
         db: &Database,
-        run: impl FnOnce(&ValidatedPlan, &Database) -> Result<Vec<Vec<Value>>, E>,
+        run: impl FnOnce(&ValidatedPlan, &Database) -> Result<R, E>,
     ) -> Result<Defined, E> {
         let name = &self.table;
         let exists = db.table(name).is_some();
@@ -96,11 +96,15 @@ impl Define {
         let table = match &self.action {
             Plan::Query(_, q) => {
                 let plan = validate(q.plan.clone(), db)?;
-                let mut schema = plan.output_schema().clone();
-                let mut rows = run(&plan, db)?;
-                q.strip_hidden(&mut schema, &mut rows);
-                schema.fields.iter_mut().for_each(|f| f.nullable = true);
-                let mut table = from_rows(schema, rows)?;
+                let mut table = match run(&plan, db)?.into() {
+                    Content::Rows(mut rows) => {
+                        let mut schema = plan.output_schema().clone();
+                        q.strip_hidden(&mut schema, &mut rows);
+                        schema.fields.iter_mut().for_each(|f| f.nullable = true);
+                        from_rows(schema, rows)?
+                    }
+                    Content::Columns(t) => q.strip_columns(&t)?,
+                };
                 table.encode_text(name);
                 table.narrow_numbers(name);
                 table

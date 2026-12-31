@@ -4,6 +4,7 @@
 
 mod change;
 mod compile;
+mod content;
 mod define;
 mod insert;
 mod lexer;
@@ -13,6 +14,7 @@ mod parser;
 mod types;
 
 pub use change::{Change, Replacement};
+pub use content::Content;
 pub use define::{Define, Defined};
 pub use insert::Insert;
 pub use load::{Load, Loaded};
@@ -90,6 +92,15 @@ pub struct Query {
 }
 
 impl Query {
+    /// `strip_hidden` for a table. All its columns can be NULL then.
+    pub(crate) fn strip_columns(&self, t: &Table) -> jssdb_types::Result<Table> {
+        let mut schema = t.schema().clone();
+        self.strip_hidden(&mut schema, &mut []);
+        schema.fields.iter_mut().for_each(|f| f.nullable = true);
+        let columns = t.columns()[..schema.fields.len()].to_vec();
+        Table::new(schema, columns)
+    }
+
     pub fn strip_hidden(&self, schema: &mut Schema, rows: &mut [Vec<Value>]) {
         let keep = schema.fields.len() - self.hidden;
         schema.fields.truncate(keep);

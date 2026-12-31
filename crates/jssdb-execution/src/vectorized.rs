@@ -21,6 +21,7 @@ use jssdb_jqir::{
     AggFunc, Aggregate, ArithOp, CmpOp, DatePart, Expr, JoinKind, Node, SortKey, TextFn, ValidatedPlan, expr_field, node_schema,
     node_width,
 };
+use jssdb_storage::{Chunk as StoredChunk, Part, Plain, Room, Spool};
 use jssdb_storage::{Column, ColumnData, Database, Decimals, Dictionary, Narrow, Streamed, each_width, ZONE_ROWS, Zones, get_bit};
 use jssdb_types::{
     BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Reading, Result, Rounding, Schema, Value, canonical_f64, cmp_f64, to_text,
@@ -76,6 +77,9 @@ impl VectorOptions {
     /// Upper bound on worker threads for one query.
     pub fn with_threads(self, threads: usize) -> Self {
         VectorOptions { threads: threads.max(1), ..self }
+    }
+    pub(crate) fn threads(self) -> usize {
+        self.threads
     }
     /// Use temporary files even if there is enough memory, and let each worker keep only about so
     /// many bytes before it writes them. For tests.
@@ -883,6 +887,35 @@ impl<'a> Gathered<'a> {
         self.len += rows.len();
     }
 
+    /// For a table, where NULL is a zero value.
+    fn chunk(self, ty: Option<DataType>) -> Result<StoredChunk> {
+        let (n, null) = (self.len, |i: usize| self.valid.get(i) == Some(&false));
+        let validity = k::pack(n, |i| !null(i));
+        let data = match (ty, self.data) {
+            (Some(DataType::Bool), Data::I64(d)) => Plain::Bool(k::pack(n, |i| d[i] != 0 && !null(i))),
+            (_, Data::I64(d)) => {
+                let mut d = d.into_owned();
+                (0..n).filter(|i| null(*i)).for_each(|i| d[i] = 0);
+                Plain::Int64(d)
+            }
+            (_, Data::F64(d)) => {
+                let mut d = d.into_owned();
+                (0..n).filter(|i| null(*i)).for_each(|i| d[i] = 0.0);
+                Plain::Float64(d)
+            }
+            (_, d) => {
+                let (mut offsets, mut bytes) = (Vec::with_capacity(n + 1), String::new());
+                offsets.push(0);
+                for i in 0..n {
+                    bytes.push_str(if null(i) { "" } else { d.text(i) });
+                    offsets.push(bytes.len());
+                }
+                Plain::Utf8 { offsets, bytes }
+            }
+        };
+        StoredChunk::from_parts(data, validity, n)
+    }
+
     fn finish(self, ty: Option<DataType>) -> Vector<'a> {
         let n = self.len;
         let data = match (ty, self.data) {
@@ -1278,9 +1311,25 @@ pub fn run(
     opts: VectorOptions,
     cancel: &Cancel,
 ) -> Result<Vec<Vec<Value>>> {
-    let exec = Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some() };
-    match exec.run() {
-        Err(Error::ResourceLimit(_)) if !exec.spill && memory.has_refused() => Exec { spill: true, ..exec }.run(),
+    twice(Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some() }, rows)
+}
+
+/// The parts of each column of the result.
+pub fn collect<'r>(
+    plan: &ValidatedPlan,
+    db: &Database,
+    streamed: &Streamed,
+    memory: &Memory,
+    opts: VectorOptions,
+    room: Room<'r>,
+    cancel: &Cancel,
+) -> Result<(Vec<Vec<Part>>, Spool<'r>)> {
+    twice(Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some() }, |e| e.spool(room))
+}
+
+fn twice<T>(exec: Exec, run: impl Fn(&Exec) -> Result<T>) -> Result<T> {
+    match run(&exec) {
+        Err(Error::ResourceLimit(_)) if !exec.spill && exec.memory.has_refused() => run(&Exec { spill: true, ..exec }),
         done => done,
     }
 }
@@ -1344,8 +1393,29 @@ fn parallel<T: Send>(threads: usize, f: impl Fn(usize) -> Result<T> + Sync) -> R
 }
 
 impl<'a> Exec<'a> {
-    fn run(&self) -> Result<Vec<Vec<Value>>> {
-        rows(self)
+    fn spool<'r>(&self, room: Room<'r>) -> Result<(Vec<Vec<Part>>, Spool<'r>)> {
+        let (root, spool) = (self.plan.root(), Spool::new(room));
+        let types: Vec<_> = self.types(root)?.into_iter().map(Some).collect();
+        let new = || Spooling { spool: &spool, types: &types, now: self.collector(&types), done: vec![] };
+        let mut workers = if let Node::Sort { .. } | Node::Limit { .. } = root {
+            let mut one = new();
+            for c in self.sorted_chunks(root)? {
+                self.cancel.check()?;
+                spill::each_batch(&c.cols, c.len, self.opts, &mut |b| one.consume(&b))?;
+            }
+            vec![one]
+        } else {
+            self.fold(&self.pipelines(root, &vec![true; types.len()])?, new)?
+        };
+        let mut out: Vec<Vec<Part>> = types.iter().map(|_| vec![]).collect();
+        for w in &mut workers {
+            w.flush()?;
+            for parts in std::mem::take(&mut w.done) {
+                out.iter_mut().zip(parts).for_each(|(o, p)| o.push(p));
+            }
+        }
+        drop(workers);
+        Ok((out, spool))
     }
 
     fn schema(&self, node: &Node) -> Result<Schema> {
@@ -1625,6 +1695,34 @@ impl<'a> Partial<'a> for Collect<'a> {
             g.append(c, &self.rows);
         }
         self.held.set(self.cols.iter().map(Gathered::bytes).sum())
+    }
+}
+
+/// Passes on what it gathers as soon as that is a chunk of useful size.
+struct Spooling<'a, 's, 'r> {
+    spool: &'s Spool<'r>,
+    types: &'s [Option<DataType>],
+    now: Collect<'a>,
+    done: Vec<Vec<Part>>,
+}
+
+impl Spooling<'_, '_, '_> {
+    fn flush(&mut self) -> Result<()> {
+        let len = std::mem::take(&mut self.now.len);
+        if len == 0 {
+            return Ok(());
+        }
+        let new = self.types.iter().map(|t| Gathered::new(*t)).collect();
+        let parts = std::mem::replace(&mut self.now.cols, new).into_iter().zip(self.types).map(|(g, t)| self.spool.put(g.chunk(*t)?));
+        self.done.push(parts.collect::<Result<_>>()?);
+        self.now.held.set(0)
+    }
+}
+
+impl<'a> Partial<'a> for Spooling<'a, '_, '_> {
+    fn consume(&mut self, b: &Batch<'a>) -> Result<()> {
+        self.now.consume(b)?;
+        if self.now.len >= ZONE_ROWS { self.flush() } else { Ok(()) }
     }
 }
 

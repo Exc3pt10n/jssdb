@@ -175,7 +175,7 @@ A small query that another client repeated during the CSV runs never took longer
 
 A thread of the server makes a [checkpoint](storage-design.md#database-directory), so that the log does not grow for ever and starting
 does not take longer and longer. It does so once the log has 64 MiB and at least half as many bytes as the changed tables, which
-have to be written completely. `jssdb serve --write --checkpoint MIB` sets the size, and 0 switches checkpoints off.
+have to be written completely, or once it is [too large for the memory](storage-design.md#loading-on-demand). `jssdb serve --write --checkpoint MIB` sets the size, and 0 switches checkpoints off.
 
 - **Queries go on** as if nothing happened. **Writes wait** until it is done, which counts towards `query_timeout`. The write that
   brought the log to that size is answered first.

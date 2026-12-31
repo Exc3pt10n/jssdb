@@ -4,8 +4,10 @@ mod common;
 use common::{changed, db, prepare};
 use jssdb_execution::{Backend, Limits, execute};
 use jssdb_sql::{ErrorKind, Statement, compile, compile_statement};
-use jssdb_storage::{Database, Table, load_csv};
+use jssdb_storage::{Column, Database, Dictionary, LoadError, Room, Source, Table, Zones, load_csv};
 use jssdb_types::{Schema, Value};
+use std::ops::Range;
+use std::sync::Arc;
 
 fn lines(t: &Table) -> Vec<String> {
     let cell = |r: usize| move |(c, f): (&jssdb_storage::Column, &jssdb_types::Field)| f.show(&c.get(r));
@@ -143,5 +145,76 @@ fn a_changed_schema_is_refused() {
         let run = |t: &Table| c.prepare(t, |p, d| execute(p, d, Backend::Reference, Limits::default()).map(|r| r.rows));
         assert!(run(&new).unwrap_err().to_string().contains("'t' was changed"));
         assert!(run(old).is_ok());
+    }
+}
+
+/// Stands for the file of a table.
+struct Elsewhere(Table);
+
+impl Source for Elsewhere {
+    fn read(&self, _: usize, _: usize) -> Result<Column, LoadError> {
+        panic!("the column is loaded")
+    }
+    fn bytes(&self, _: usize) -> usize {
+        1
+    }
+    fn piece(&self, column: usize, rows: Range<usize>) -> Result<Column, LoadError> {
+        let c = self.0.columns()[column].slice(rows).unwrap();
+        Ok(c.widen().unwrap_or(c))
+    }
+    fn dictionary(&self, column: usize) -> Result<Option<Dictionary>, LoadError> {
+        Ok(self.0.columns()[column].dictionary().cloned())
+    }
+    fn zones(&self, column: usize) -> Result<Arc<Zones>, LoadError> {
+        Ok(Arc::new(self.0.columns()[column].zones().clone()))
+    }
+}
+
+/// Columns that are on disk stay there, and new rows go there if there is no room.
+#[test]
+fn large_tables_are_changed_without_loading_them() {
+    let n = (1 << 20) + 200_000;
+    let mut text = String::from("id:i64,g:utf8?,s:utf8?,x:f64?,b:bool?\n");
+    for i in 0..n {
+        let or_null = |s: String, m: usize| if i % m == 0 { String::new() } else { s };
+        let (g, s) = (or_null(format!("g{}", i % 9), 7), or_null(format!("text {i}"), 11));
+        text += &format!("{i},{g},{s},{},{}\n", or_null(format!("{}.5", i % 1000), 13), or_null((i % 3 == 0).to_string(), 5));
+    }
+    let mut whole = load_csv(&text).unwrap();
+    let mut one = Database::default();
+    one.insert("t", whole.moved_to(&(Arc::new(Elsewhere(whole.clone())) as Arc<dyn Source>)));
+    one.release(0);
+    let mut away = one.remove("t").unwrap();
+    // Pieces of the statement and pieces of the file begin at different rows then.
+    for t in [&mut whole, &mut away] {
+        t.remove(&[5..17, 100_000..300_001]).unwrap();
+    }
+    let mut d = Database::default();
+    d.insert("t", whole.clone());
+    for sql in [
+        "UPDATE t SET x = x + 1, g = 'new' WHERE s LIKE '%003'",
+        "UPDATE t SET s = g WHERE id BETWEEN 65000 AND 900000",
+        "UPDATE t SET b = NULL",
+        "UPDATE t SET x = 1 WHERE id = 1 OR id > 1240000",
+        "UPDATE t SET x = 1 WHERE id < 0",
+        "DELETE FROM t WHERE s LIKE '%77' OR b",
+        "DELETE FROM t",
+    ] {
+        let Statement::Change(c) = compile_statement(sql, &d).unwrap() else { panic!() };
+        let run = |t: &Table, bytes: usize| {
+            let run = |p: &_, d: &_| execute(p, d, Backend::Vectorized(Default::default()), Limits::default()).map(|r| r.rows);
+            c.prepare_in(t, Room { bytes, dir: None }, run).unwrap()
+        };
+        let want = run(&whole, usize::MAX);
+        for bytes in [0, 1 << 22, usize::MAX] {
+            let got = run(&away, bytes);
+            assert!(away.columns().iter().all(|c| !c.is_loaded()), "{sql}");
+            assert_eq!(got.removed, want.removed, "{sql}");
+            assert_eq!(got.added.rows(), want.added.rows());
+            assert_eq!(got.added.schema(), want.added.schema());
+            got.added.load().unwrap();
+            let same = |(a, b): (&Column, &Column)| (0..want.added.rows()).all(|r| a.get(r) == b.get(r));
+            assert!(got.added.columns().iter().zip(want.added.columns()).all(same), "{sql}");
+        }
     }
 }
