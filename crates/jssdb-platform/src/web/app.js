@@ -198,6 +198,22 @@ function foldable(rows, at) {
   show();
 }
 
+/** Keep the headings of the rows in sight, side by side, if they leave enough room for the values. */
+function pin(box) {
+  const table = box.querySelector("table");
+  const first = [...table.querySelectorAll("tbody tr:first-child > th")];
+  let width = 0;
+  const places = first.map((th) => (width += th.offsetWidth) - th.offsetWidth);
+  if (width > box.clientWidth / 2) return 0;
+  for (const row of table.rows) {
+    [...row.cells].slice(0, first.length).forEach((cell, i) => {
+      cell.classList.add("fest");
+      cell.style.left = `${places[i]}px`;
+    });
+  }
+  return width;
+}
+
 /** What a reader chose for a report: `[["zeile", …], …, ["filter", …], ["wert", …], …]` taken apart. */
 function choiceOf(chosen) {
   const filters = new Map();
@@ -336,6 +352,7 @@ function showReport(name, chosen, r) {
   const kind = kindOf(chosen, r);
   const table = el("div", { className: "rahmen" }, tableOf(r));
   $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r)]), table);
+  pin(table);
 }
 
 const EMPTY = ["", ""];
@@ -413,7 +430,7 @@ function showMask(at, m) {
     actions.push(publish, discard);
   }
   actions.push(adder("Zeile hinzufügen", m.zeilen, (key) => mine.rows.push(key)));
-  if (m.spalte) actions.push(adder("Spalte hinzufügen", [m.spalte], (key) => mine.columns.push(key[0])));
+  if (m.spalte && !m.vollstaendig) actions.push(adder("Spalte hinzufügen", [m.spalte], (key) => mine.columns.push(key[0])));
   if (m.rueckgaengig) {
     const undo = el("button", { type: "button", textContent: "Rückgängig", title: "Nimmt deine letzte Eingabe zurück" });
     undo.addEventListener("click", () => change(at, "/api/rueckgaengig", {}));
@@ -426,7 +443,7 @@ function showMask(at, m) {
   } else if (m.gesperrt) {
     actions.push(el("span", { textContent: "Diese Version ist gesperrt." }));
   }
-  if (at.copy && !m.gesperrt && !m.spalten_gesperrt.includes(true) && empty && m.gesamt[0]) {
+  if (at.copy && !m.gesperrt && !m.spalten_gesperrt.includes(true) && empty && m.summen.some(([actual], column) => actual && !m.spalten_fest[column])) {
     const copy = el("button", { type: "button", textContent: "Ist-Werte übernehmen" });
     copy.addEventListener("click", () => change(at, "/api/uebernehmen", {}));
     actions.push(copy);
@@ -439,7 +456,7 @@ function showMask(at, m) {
     input.ariaLabel = `Plan ${key.map((k) => k[0]).join(", ")}`;
     input.dataset.at = `${row}/${column}`;
     input.dataset.key = JSON.stringify(key.map((k) => k[1]));
-    input.disabled = m.gesperrt || m.spalten_gesperrt[column] === true;
+    input.disabled = m.gesperrt || m.spalten_gesperrt[column] === true || m.spalten_fest[column] === true;
     input.seen = plan;
     input.sent = plan;
     // A field that was filled again after an answer sends no "change", so leaving it counts too.
@@ -452,7 +469,7 @@ function showMask(at, m) {
     const th = head(m.spalte ? shown : m.kennzahl);
     top.append(th);
     const locked = m.spalten_gesperrt[column] === true;
-    if (!m.spalte || m.gesperrt || !(m.sperren || locked)) return;
+    if (!m.spalte || m.gesperrt || m.spalten_fest[column] || !(m.sperren || locked)) return;
     const lock = el("button", { type: "button", className: locked ? "schloss zu" : "schloss", textContent: locked ? "gesperrt" : "offen", disabled: !m.sperren });
     lock.ariaLabel = `${shown} ${locked ? "entsperren" : "sperren"}`;
     lock.title = lock.ariaLabel;
@@ -483,6 +500,11 @@ function showMask(at, m) {
   replacing = true;
   $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines, bottom)));
   replacing = false;
+  const pinned = pin($("inhalt"));
+  // Whoever opens the form begins where something can be entered.
+  const open = m.spalte ? m.spalten_fest.indexOf(false) : -1;
+  if (!at.shown && open > 0) scrolled[0] = top.cells[m.zeilen.length + open].offsetLeft - top.cells[0].offsetLeft - pinned;
+  at.shown = true;
   [$("inhalt").scrollLeft, $("inhalt").scrollTop] = scrolled;
   const input = old && [...document.querySelectorAll("input[data-key]")].find((i) => i.dataset.key === old.dataset.key);
   if (!input) return;

@@ -2,14 +2,15 @@
 //! with some percent more.
 
 use crate::access::{Reach, literal};
+use crate::allowed;
 use crate::csv::{self, Format};
 use crate::database::{output, query};
 use crate::model::{Function, Journal, Planning, Project};
-use crate::planning::{self, Actual, Done, Key, LOCKED, Refused};
+use crate::planning::{self, Actual, Done, Key, Refused};
 use jssdb_persist::Store;
 use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType, Field, Meaning, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The values of `ist`, a table in the query of a function.
 const ACTUAL: &str = "ist";
@@ -193,7 +194,7 @@ pub fn run(p: &Project, call: &Call, actual: &Actual, reach: &Reach, store: &mut
 
     let locks = crate::locks::Locks::read(name, plan, call.version, db);
     let mut new = BTreeMap::new();
-    let (mut locked, mut beyond) = (0, 0);
+    let (mut locked, mut beyond) = (Vec::new(), 0);
     for row in &r.rows {
         if row[number] == Value::Null {
             continue;
@@ -217,20 +218,29 @@ pub fn run(p: &Project, call: &Call, actual: &Actual, reach: &Reach, store: &mut
             continue;
         }
         if locks.holds(&key.0) {
-            locked += 1;
+            locked.push(key);
         } else {
             entries.push((key.0.clone(), difference, *v));
         }
     }
-    if entries.is_empty() && locked > 0 {
-        return Err(Refused::Wrong(LOCKED.into()));
+    if entries.is_empty() && let Some(key) = locked.first() {
+        return Err(Refused::Wrong(locks.reason(Some(key)).into()));
+    }
+    for (i, f) in traits.iter().enumerate() {
+        let known: BTreeSet<Key> = actual.sums.keys().chain(planned.keys()).map(|k| Key(vec![k.0[i].clone()])).collect();
+        let values: BTreeSet<Key> = entries.iter().map(|e| Key(vec![e.0[i].clone()])).filter(|v| !known.contains(v)).collect();
+        if let Some(v) = allowed::refused(p, &f.name, values.into_iter().flat_map(|k| k.0), db).first() {
+            return Err(Refused::Wrong(allowed::reason(p, &f.name, v, false, db)));
+        }
     }
     // With more, the form could not be shown any longer, and nobody could take it back.
-    planning::fits_form(actual.sums.keys().chain(planned.keys()).map(|k| &k.0).chain(entries.iter().map(|e| &e.0)), traits.len())?;
+    planning::fits_form(actual.sums.keys().chain(planned.keys()).map(|k| &k.0).filter(|k| plan.shows(k.as_slice())).chain(entries.iter().map(|e| &e.0)), traits.len())?;
     if !entries.is_empty() {
         planning::append(name, call.version, &entries, call.user, store)?;
     }
     let mut message = format!("{}: geänderte Werte: {}.", f.label, entries.len());
+    // The form shows which columns the model closes, but a lock may surprise.
+    let locked = locked.iter().filter(|k| locks.by_hand(&k.0)).count();
     if locked > 0 {
         message.push_str(&format!(" Gesperrt und deshalb geblieben: {locked}."));
     }
