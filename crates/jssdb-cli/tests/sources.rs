@@ -253,7 +253,7 @@ impl Running {
     fn start(p: &Project) -> Running {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let child = Command::new(env!("CARGO_BIN_EXE_jssdb")).args(["app", "starten"]).arg(&p.0).args(["--port", &port.to_string()])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            .stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
         Running(child, port)
     }
 
@@ -262,7 +262,12 @@ impl Running {
         let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", self.1)) else { return String::new() };
         write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", self.1).unwrap();
         let mut answer = String::new();
-        s.read_to_string(&mut answer).unwrap();
+        if let Err(e) = s.read_to_string(&mut answer) {
+            // Happened once on GitHub right after the start, and never in 1500 runs elsewhere.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let state = Command::new("ps").args(["-o", "stat=,args=", "-p", &self.0.id().to_string()]).output();
+            panic!("{path}: {e} after {answer:?}, and the platform is {state:?}");
+        }
         answer
     }
 
