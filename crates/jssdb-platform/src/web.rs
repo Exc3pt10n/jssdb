@@ -127,6 +127,9 @@ struct Web {
     cache: usize,
 }
 
+/// Why the platform does not serve other computers.
+pub const FOR_OTHERS: &str = "für andere Rechner braucht es ein Zertifikat (--zertifikat und --schluessel) und Nutzer (jssdb app nutzer)";
+
 /// Answer until the program ends. Other computers can be let in only with encryption, because
 /// passwords cross the network, and with users, because otherwise everybody may read and plan.
 pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Options) -> std::io::Result<()> {
@@ -144,8 +147,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let users = Users::of(&app.lock().unwrap_or_else(PoisonError::into_inner).project.root);
     let closed = users.read().map_err(invalid)?.is_some();
     if !addr.ip().is_loopback() && (tls.is_none() || !closed) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
-            "für andere Rechner braucht es ein Zertifikat (--zertifikat und --schluessel) und Nutzer (jssdb app nutzer)"));
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, FOR_OTHERS));
     }
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
