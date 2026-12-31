@@ -81,6 +81,29 @@ Queries are followed column by column. A column in a condition or in a join deci
 
 It only adds lines to files and prints each of them under `Ergänzt:`. If the model would have mistakes afterwards, everything stays as it was, and a question says what to add by hand. That is also so for queries that sum up, because only a person knows how the new column goes along. A delivery in `daten/` is never replaced. `--name` with another name leads to a model of its own.
 
+### Areas
+
+One project can hold several subjects, such as sales and logistics, that share customers, plants and employees. Each subject can be an area, described in `bereiche/logistik.yaml`:
+
+```yaml
+bereich: logistik
+bezeichnung: Logistik
+beschreibung: Transporte und Lager   # optional
+freigabe: [bestaende]                # what other areas may use, nothing without it
+alle_minuten: 15                     # optional, or taeglich: ["05:00"]: loads only this area
+```
+
+Every other file of the model can say `bereich: logistik`. Without it a part is shared: everybody may use it. A project without areas stays as it is.
+
+- **An area uses from another one only what that one releases.** `pruefen` refuses everything else and names both ways out, to release the part or to share it. A released table or `sicht` brings its `Merkmale` along, and a `Merkmal` its `stammdaten`. So an area can rebuild everything else without breaking others.
+- **What is shared depends on no area.** The exception are shared roles, for people who work with several areas.
+- **Rights:** in a role with `bereich`, `alle` means all reports or plannings of that area, also those to come.
+- **Load times:** `jssdb app ausfuehren verkauf --bereich logistik` and the times in its file load the sources of the area and compute what follows from them, in other areas too. `gemeinsam` stands for all that is shared. Runs of the whole project still load everything.
+- **Shipping:** `jssdb app ausliefern ... --bereich logistik` replaces only the files of this area on the server. The server checks the result as a whole first, so an area that no longer fits to the others is refused and nothing changes. Ship what is shared first, with `--bereich gemeinsam`; it includes `zeitplan.yaml`. To move a part from one area to another, ship both or everything.
+- **New files:** `vorschlag --bereich logistik` puts tables, view, report and planning into the area. New `Merkmale` and the tables that describe them stay shared, so that others find them.
+
+`katalog`, `verwendung` and `vorschau` name the area of each part, so whoever changes a table sees which subjects it concerns.
+
 ### What a change touches
 
 After the rows, `jssdb app vorschau` tells how the model differs from that of the last run, and so does the preview of `jssdb app ausliefern`:

@@ -1,0 +1,108 @@
+== bereiche/spielplan.yaml
+bereich: spielplan
+bezeichnung: Spielplan
+beschreibung: Vorstellungen und Besucher
+freigabe: [vorstellungen]
+== bereiche/werkstatt.yaml
+bereich: werkstatt
+bezeichnung: Werkstatt
+== merkmale/haus.yaml
+merkmal: haus
+typ: text
+stammdaten: haeuser
+== merkmale/ort.yaml
+merkmal: ort
+typ: text
+== merkmale/monat.yaml
+merkmal: monat
+typ: ganzzahl
+erlaubt: monate
+== merkmale/vorstellung.yaml
+merkmal: vorstellung
+typ: text
+bereich: spielplan
+== merkmale/auftrag.yaml
+merkmal: auftrag
+typ: text
+bereich: werkstatt
+== tabellen/haeuser_roh.yaml
+tabelle: haeuser_roh
+art: rohdaten
+datei: daten/haeuser.csv
+felder: {haus: text, ort: text}
+== tabellen/haeuser.yaml
+tabelle: haeuser
+art: bestand
+schluessel: [haus]
+felder: [ort]
+aus: umrechnungen/haeuser.sql
+== umrechnungen/haeuser.sql
+SELECT haus, ort FROM haeuser_roh
+== tabellen/vorstellungen_roh.yaml
+tabelle: vorstellungen_roh
+bereich: spielplan
+art: rohdaten
+datei: daten/vorstellungen.csv
+felder: {vorstellung: text, haus: text, monat: ganzzahl, besucher: ganzzahl}
+== tabellen/vorstellungen.yaml
+tabelle: vorstellungen
+bereich: spielplan
+art: bestand
+schluessel: [vorstellung]
+felder: [haus, monat]
+kennzahlen: {besucher: ganzzahl}
+aus: umrechnungen/vorstellungen.sql
+== umrechnungen/vorstellungen.sql
+SELECT vorstellung, haus, monat, besucher FROM vorstellungen_roh
+== sichten/spielplan.yaml
+sicht: spielplan
+bereich: spielplan
+vereint: [vorstellungen]
+== berichte/besucher.yaml
+bericht: besucher
+bereich: spielplan
+sicht: spielplan
+zeilen: [ort]
+kennzahlen: [besucher]
+== rollen/kasse.yaml
+rolle: kasse
+bereich: spielplan
+berichte: alle
+== tabellen/reparaturen_roh.yaml
+tabelle: reparaturen_roh
+bereich: werkstatt
+art: rohdaten
+datei: daten/reparaturen.csv
+felder: {auftrag: text, haus: text, monat: ganzzahl, stunden: ganzzahl}
+== tabellen/reparaturen.yaml
+tabelle: reparaturen
+bereich: werkstatt
+art: bestand
+schluessel: [auftrag]
+felder: [haus, monat]
+kennzahlen: {stunden: ganzzahl}
+aus: umrechnungen/reparaturen.sql
+== umrechnungen/reparaturen.sql
+SELECT auftrag, haus, monat, stunden FROM reparaturen_roh
+== sichten/werkstatt.yaml
+sicht: werkstatt
+bereich: werkstatt
+vereint: [reparaturen, vorstellungen]
+== berichte/aufwand.yaml
+bericht: aufwand
+bereich: werkstatt
+sicht: werkstatt
+zeilen: [ort]
+kennzahlen: [stunden, besucher]
+== daten/haeuser.csv
+haus,ort
+Oper,Bonn
+Studio,Kiel
+== daten/vorstellungen.csv
+vorstellung,haus,monat,besucher
+V1,Oper,203001,400
+V2,Studio,203001,80
+== daten/reparaturen.csv
+auftrag,haus,monat,stunden
+A1,Oper,203001,12
+A2,Studio,203002,5

@@ -670,6 +670,23 @@ pub struct Project {
     pub functions: BTreeMap<String, Function>,
     pub roles: BTreeMap<String, Role>,
     pub schedule: Option<Schedule>,
+    pub areas: BTreeMap<String, Area>,
+    /// The area of each part that has one, by folder and name, with the line that says so.
+    pub belongs: Belongs,
+}
+
+pub type Belongs = BTreeMap<(String, String), (String, usize)>;
+
+/// A subject with tables and reports of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Area {
+    pub label: String,
+    pub about: String,
+    /// What other areas may use.
+    pub released: Vec<(String, usize)>,
+    /// When its own sources are loaded, besides the runs of the whole project.
+    pub schedule: Option<Schedule>,
+    pub line: usize,
 }
 
 impl Project {
@@ -749,6 +766,25 @@ impl Reader<'_> {
 
     fn get(&self, key: &str) -> Option<Node> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, n)| n.clone())
+    }
+
+    /// When whole runs or those of an area start.
+    fn times(&mut self) -> Schedule {
+        let mut s = Schedule::default();
+        for (text, line) in self.list("taeglich") {
+            let time = text.split_once(':').and_then(|(h, m)| Some((h.parse().ok()?, m.parse().ok()?)));
+            match time {
+                Some((h @ 0..=23, m @ 0..=59)) => s.daily.push((h, m)),
+                _ => self.problem(line, format!("'{text}' ist keine Uhrzeit wie \"06:30\"")),
+            }
+        }
+        if let Some((text, line)) = self.text("alle_minuten") {
+            s.every = text.parse().ok().filter(|m| (1..=10_080).contains(m));
+            if s.every.is_none() {
+                self.problem(line, "'alle_minuten' muss eine Zahl von 1 bis 10080 sein");
+            }
+        }
+        s
     }
 
     /// What something means, in the words of people.
@@ -1391,6 +1427,7 @@ pub const OVERVIEWS: (&str, &str) = ("uebersichten", "uebersicht");
 pub const PLANNINGS: (&str, &str) = ("planungen", "planung");
 pub const FUNCTIONS: (&str, &str) = ("funktionen", "funktion");
 pub const ROLES: (&str, &str) = ("rollen", "rolle");
+pub const AREAS: (&str, &str) = ("bereiche", "bereich");
 
 impl Project {
     /// Read all files. The problems found may leave parts of the project out.
@@ -1400,7 +1437,17 @@ impl Project {
         }
         let mut p = Project { root: root.into(), ..Project::default() };
         let mut problems = Vec::new();
-        p.traits = each(root, TRAITS, &mut problems, |r| {
+        let mut belongs = Belongs::new();
+        p.areas = each(root, AREAS, (&mut problems, &mut Belongs::new()), |r| {
+            r.only(&["bereich", "bezeichnung", "beschreibung", "freigabe", "taeglich", "alle_minuten"]);
+            let label = r.text("bezeichnung").map(|t| t.0);
+            let schedule = Some(r.times()).filter(|s| *s != Schedule::default());
+            Some(Area { label: label.unwrap_or_default(), about: r.about(), released: r.list("freigabe"), schedule, line: r.line })
+        })?;
+        for (name, a) in p.areas.iter_mut().filter(|(_, a)| a.label.is_empty()) {
+            a.label.clone_from(name);
+        }
+        p.traits = each(root, TRAITS, (&mut problems, &mut belongs), |r| {
             r.only(&["merkmal", "typ", "bezeichnung", "beschreibung", "stammdaten", "text", "erlaubt", "zeit", "attribut"]);
             let time = r.get("zeit").map(|n| n.line);
             let (derived, attribute) = (r.derived(), r.attribute());
@@ -1440,8 +1487,8 @@ impl Project {
                 t.label.clone_from(name);
             }
         }
-        p.tables = each(root, TABLES, &mut problems, |r| read_table(root, r))?;
-        p.views = each(root, VIEWS, &mut problems, |r| {
+        p.tables = each(root, TABLES, (&mut problems, &mut belongs), |r| read_table(root, r))?;
+        p.views = each(root, VIEWS, (&mut problems, &mut belongs), |r| {
             r.only(&["sicht", "vereint", "aus", "merkmale", "kennzahlen"]);
             if r.get("aus").is_none() {
                 for key in ["merkmale", "kennzahlen"] {
@@ -1459,7 +1506,7 @@ impl Project {
             let measures = if r.get("kennzahlen").is_some() { r.fields("kennzahlen", &["typ", "einheit", "bezeichnung", "beschreibung", "zusammenfassen"]) } else { Vec::new() };
             Some(View { tables: Vec::new(), query: Some(ViewQuery { sql: read_sql(root, r, "aus")?, traits, measures }), line: r.line })
         })?;
-        p.hierarchies = each(root, HIERARCHIES, &mut problems, |r| {
+        p.hierarchies = each(root, HIERARCHIES, (&mut problems, &mut belongs), |r| {
             r.only(&["hierarchie", "merkmal", "bezeichnung", "baum", "tabelle"]);
             let source = match (r.get("baum"), r.text("tabelle")) {
                 (Some(n), None) => Source::Items(r.items(n)),
@@ -1477,12 +1524,12 @@ impl Project {
                 h.label.clone_from(name);
             }
         }
-        p.rates = each(root, RATES, &mut problems, |r| {
+        p.rates = each(root, RATES, (&mut problems, &mut belongs), |r| {
             r.only(&["kurse", "merkmal", "tabelle", "von", "nach", "faktor", "ab"]);
             let [of, table, from, to, factor] = ["merkmal", "tabelle", "von", "nach", "faktor"].map(|k| r.required(k));
             Some(Rates { of: of?, table: table?, from: from?, to: to?, factor: factor?, since: r.text("ab"), line: r.line })
         })?;
-        p.reports = each(root, REPORTS, &mut problems, |r| {
+        p.reports = each(root, REPORTS, (&mut problems, &mut belongs), |r| {
             r.only(&["bericht", "beschreibung", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "verlauf", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm", "sortierung", "umrechnung"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
@@ -1517,12 +1564,12 @@ impl Project {
             let convert = r.convert();
             Some(Report { title, about: r.about(), chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, any_day, course, plans, deviation, convert, line: r.line })
         })?;
-        p.overviews = each(root, OVERVIEWS, &mut problems, |r| {
+        p.overviews = each(root, OVERVIEWS, (&mut problems, &mut belongs), |r| {
             r.only(&["uebersicht", "titel", "kacheln", "filter", "stichtag"]);
             let any_day = r.one_of("stichtag", &[(CHOOSE, true)]).unwrap_or(false);
             Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), any_day, line: r.line })
         })?;
-        p.plannings = each(root, PLANNINGS, &mut problems, |r| {
+        p.plannings = each(root, PLANNINGS, (&mut problems, &mut belongs), |r| {
             r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "zeigen", "planen", "titel", "freigabe"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
@@ -1560,7 +1607,7 @@ impl Project {
             }
             Some(Planning { title: r.title("planung"), shown, open, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
-        p.functions = each(root, FUNCTIONS, &mut problems, |r| {
+        p.functions = each(root, FUNCTIONS, (&mut problems, &mut belongs), |r| {
             r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);
             let (planning, label) = (r.required("planung"), r.text("bezeichnung").map(|t| t.0));
             let (inputs, sql) = (r.inputs(), read_sql(root, r, "aus"));
@@ -1571,7 +1618,7 @@ impl Project {
                 f.label.clone_from(name);
             }
         }
-        p.roles = each(root, ROLES, &mut problems, |r| {
+        p.roles = each(root, ROLES, (&mut problems, &mut belongs), |r| {
             r.only(&["rolle", "berichte", "planungen", "ansehen", "verborgen", "werte", "laden", "sperren", "freigeben"]);
             let mut selection = |key| match r.list(key) {
                 names if names.len() == 1 && names[0].0 == Selection::ALL => Selection::All(names[0].1),
@@ -1585,6 +1632,8 @@ impl Project {
             Some(Role { reports, plannings, views, hidden, values: r.role_values()?, load, lock, approve, line: r.line })
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
+        p.belongs = belongs;
+        crate::area::limit_roles(&mut p);
         Ok((p, problems))
     }
 }
@@ -1605,20 +1654,7 @@ fn read_schedule(root: &Path, problems: &mut Vec<Problem>) -> std::io::Result<Op
     };
     let mut r = Reader { file: FILE.into(), entries, line, problems };
     r.only(&["taeglich", "alle_minuten", "alle_sekunden"]);
-    let mut s = Schedule::default();
-    for (text, line) in r.list("taeglich") {
-        let time = text.split_once(':').and_then(|(h, m)| Some((h.parse().ok()?, m.parse().ok()?)));
-        match time {
-            Some((h @ 0..=23, m @ 0..=59)) => s.daily.push((h, m)),
-            _ => r.problem(line, format!("'{text}' ist keine Uhrzeit wie \"06:30\"")),
-        }
-    }
-    if let Some((text, line)) = r.text("alle_minuten") {
-        s.every = text.parse().ok().filter(|m| (1..=10_080).contains(m));
-        if s.every.is_none() {
-            r.problem(line, "'alle_minuten' muss eine Zahl von 1 bis 10080 sein");
-        }
-    }
+    let mut s = r.times();
     if let Some((text, line)) = r.text("alle_sekunden") {
         s.quick = text.parse().ok().filter(|m| (5..=3600).contains(m)).map(|n| (n, line));
         if s.quick.is_none() {
@@ -1847,7 +1883,7 @@ fn inside(r: &mut Reader, file: String, line: usize) -> Option<String> {
 fn each<T>(
     root: &Path,
     (folder, key): (&str, &str),
-    problems: &mut Vec<Problem>,
+    (problems, belongs): (&mut Vec<Problem>, &mut Belongs),
     mut read: impl FnMut(&mut Reader) -> Option<T>,
 ) -> std::io::Result<BTreeMap<String, T>> {
     let mut found = BTreeMap::new();
@@ -1885,7 +1921,13 @@ fn each<T>(
             fail(node.line, format!("die Datei muss mit '{key}: {stem}' beginnen"));
             continue;
         };
-        let mut r = Reader { file, entries, line: node.line, problems };
+        // Every part can have one, so their readers need not know about it.
+        let (own, entries): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(k, _)| k == AREAS.1 && key != AREAS.1);
+        let mut r = Reader { file, entries: own, line: node.line, problems };
+        if let Some((area, line)) = r.text(AREAS.1).filter(|(a, _)| a != crate::area::SHARED) {
+            belongs.insert((folder.into(), stem.into()), (area, line));
+        }
+        r.entries = entries;
         if let Some((n, line)) = r.required(key) {
             if !is_name(&n) {
                 r.problem(line, name_rule(&n));

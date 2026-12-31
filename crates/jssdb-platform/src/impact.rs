@@ -20,19 +20,7 @@ struct Diff {
 }
 
 fn exists(p: &Project, part: &Part) -> bool {
-    let n = &part.name;
-    match part.what {
-        What::Trait => p.traits.contains_key(n),
-        What::Table => p.tables.contains_key(n),
-        What::View => p.views.contains_key(n),
-        What::Hierarchy => p.hierarchies.contains_key(n),
-        What::Rates => p.rates.contains_key(n),
-        What::Report => p.reports.contains_key(n),
-        What::Overview => p.overviews.contains_key(n),
-        What::Planning => p.plannings.contains_key(n),
-        What::Function => p.functions.contains_key(n),
-        What::Role => p.roles.contains_key(n),
-    }
+    p.names(part.what).contains(&&part.name)
 }
 
 fn plain(all: &[(String, usize)]) -> Vec<&str> {

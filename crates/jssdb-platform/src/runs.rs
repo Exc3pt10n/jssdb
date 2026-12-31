@@ -41,6 +41,18 @@ pub const QUICK: &str = "Neue Zeilen";
 /// More lines than this are cut, the oldest first.
 const MOST: usize = 10_000;
 
+/// Runs that load one area begin like this, followed by its name.
+const AREA: &str = "Bereich ";
+
+pub fn area_reason(area: &str) -> String {
+    format!("{AREA}{area}")
+}
+
+/// Whether a run looked at every source.
+fn is_whole(l: &Past) -> bool {
+    l.reason != QUICK && !l.reason.starts_with(AREA)
+}
+
 pub const OK: &str = "in Ordnung";
 pub const NOTES: &str = "mit Hinweisen";
 pub const FAILED: &str = "Fehler";
@@ -57,7 +69,7 @@ impl Run<'_> {
         let mut gone: Vec<usize> = Vec::new();
         if rows > MOST + MOST / 10 {
             // The schedule needs the last whole run, however long ago it was.
-            let whole = past(db).position(|l| l.reason != QUICK).map(|back| rows - 1 - back);
+            let whole = past(db).position(|l| is_whole(&l)).map(|back| rows - 1 - back);
             gone.extend((0..rows - MOST).filter(|r| Some(*r) != whole));
         }
         gone.extend(same.map(|_| rows - 1));
@@ -146,12 +158,18 @@ fn last(db: &Database) -> Option<Past> {
 
 /// The last run that looked at everything.
 pub fn last_whole(db: &Database) -> Option<Past> {
-    past(db).find(|l| l.reason != QUICK)
+    past(db).find(is_whole)
+}
+
+/// The last run that looked at the sources of this area.
+pub fn last_of(db: &Database, area: &str) -> Option<Past> {
+    let own = area_reason(area);
+    past(db).find(|l| is_whole(l) || l.reason == own)
 }
 
 /// When the last run began that worked, a whole one or, with `quick`, any.
 pub fn last_good(db: &Database, quick: bool) -> i64 {
-    past(db).find(|l| (quick || l.reason != QUICK) && l.result != FAILED).map_or(0, |l| if l.reason == QUICK { l.end } else { l.begin })
+    past(db).find(|l| (is_whole(l) || quick && l.reason == QUICK) && l.result != FAILED).map_or(0, |l| if l.reason == QUICK { l.end } else { l.begin })
 }
 
 /// The last run that only asked for new rows, unless a whole one came after it.

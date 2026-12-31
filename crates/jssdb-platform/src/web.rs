@@ -9,7 +9,7 @@ use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused,
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::{Change, Load, checksum, compute, load_own};
-use crate::runs::{QUICK, RUNS, Past, Run, last_quick, last_whole, next_due, now, show_time, user};
+use crate::runs::{QUICK, area_reason, last_of, RUNS, Past, Run, last_quick, last_whole, next_due, now, show_time, user};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
 use crate::ship;
@@ -319,21 +319,32 @@ impl Web {
         let start = now();
         // If a run could not even be written down, the log does not know that it was tried.
         let mut tried = 0;
+        let mut tried_area: HashMap<String, i64> = HashMap::new();
         // When the last look for new rows ended.
         let mut looked = 0;
         loop {
-            let (due, every) = {
+            let (due, every, areas) = {
                 let app = self.app();
                 // Without the log nobody knows what was missed.
-                let last = load_own(app.store.database()).ok().and_then(|()| last_whole(app.store.database()));
+                let db = app.store.database();
+                let known = load_own(db).is_ok();
+                let own = app.project.areas.iter().filter_map(|(name, a)| {
+                    let last = last_of(db, name).filter(|_| known).map_or(start, |l| l.begin).max(tried_area.get(name).copied().unwrap_or(0));
+                    next_due(a.schedule.as_ref()?, last, &TimeZone::system()).filter(|d| *d <= now()).map(|_| name.clone())
+                });
+                let areas: Vec<String> = own.collect();
+                let last = last_whole(db).filter(|_| known);
                 let last = last.map_or(start, |l| l.begin).max(tried);
                 let s = app.project.schedule.as_ref();
-                (s.and_then(|s| next_due(s, last, &TimeZone::system())), s.and_then(|s| s.quick))
+                (s.and_then(|s| next_due(s, last, &TimeZone::system())), s.and_then(|s| s.quick), areas)
             };
             // Errors are in the log and on the page.
             if due.is_some_and(|d| d <= now()) {
                 tried = now();
-                let _ = self.run("Zeitplan", &self.user);
+                let _ = self.run("Zeitplan", &self.user, None);
+            } else if let Some(area) = areas.first() {
+                tried_area.insert(area.clone(), now());
+                let _ = self.run(&area_reason(area), &self.user, Some(area));
             } else if every.is_some_and(|(s, _)| looked + i64::from(s) * 1_000_000 <= now()) {
                 let _ = self.look_for_rows();
                 looked = now();
@@ -343,10 +354,10 @@ impl Web {
     }
 
     /// Read the model again and load. People go on working meanwhile, except while it is stored.
-    fn run(&self, reason: &str, user: &str) -> Result<Vec<String>, String> {
+    fn run(&self, reason: &str, user: &str, area: Option<&str>) -> Result<Vec<String>, String> {
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let root = self.app().project.root.clone();
-        self.run_model(&Run { begin: now(), reason, user, progress: &Progress::default() }, || {
+        self.run_model(&Run { begin: now(), reason, user, progress: &Progress::default() }, area.map_or(Load::All, Load::Area), || {
             let files = protocol::model_files(&root);
             Ok((crate::command::read(&root)?, files))
         })
@@ -378,12 +389,12 @@ impl Web {
     }
 
     /// The caller holds `running`.
-    fn run_model(&self, run: &Run, model: impl FnOnce() -> Result<(Project, ship::Files), String>) -> Result<Vec<String>, String> {
+    fn run_model(&self, run: &Run, load: Load, model: impl FnOnce() -> Result<(Project, ship::Files), String>) -> Result<Vec<String>, String> {
         let done = (|| {
             let (project, files) = model()?;
             loop {
                 let db = self.app().store.database().clone();
-                let changes = compute(&project, &db, Load::All, run.progress)?;
+                let changes = compute(&project, &db, load, run.progress)?;
                 drop(db);
                 let mut warnings: Vec<String> = changes.iter().flat_map(|c| c.warnings.clone()).collect();
                 let mut app = self.app();
@@ -414,13 +425,22 @@ impl Web {
                 _ => {}
             }
         }
-        let new = ship::received(sent)?;
+        let mut new = ship::received(sent)?;
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let root = self.app().project.root.clone();
         let old = ship::files(&root)?;
         let stage = ship::stage(&root);
+        let area = r.value("bereich");
+        if let Some(area) = area {
+            let sent = ship::write_new(&stage, &new).and_then(|()| Project::read(&stage).map_err(|e| e.to_string()));
+            let _ = std::fs::remove_dir_all(&stage);
+            new = crate::area::replaced(area, (&self.app().project, &old), (&sent?.0, &new))?;
+        }
         let staged = ship::write_new(&stage, &new).and_then(|()| crate::command::read(&stage));
         let _ = std::fs::remove_dir_all(&stage);
+        let staged = staged.map_err(|e| area.map_or(e.clone(), |a| format!(
+            "der Bereich '{a}' passt nicht zu dem, was auf dem Server ist. Geändert ist nichts. Fehlt etwas Gemeinsames, dann liefere es zuerst aus, mit \
+             --bereich {}\n{e}", crate::area::SHARED)));
         // Deliveries are where they always are.
         let project = Project { root: root.clone(), ..staged? };
         if project.tables.is_empty() {
@@ -452,7 +472,7 @@ impl Web {
         drop(db);
         let version: String = r.value("version").unwrap_or("").chars().filter(char::is_ascii_alphanumeric).take(40).collect();
         let run = Run { begin: now(), reason: &format!("Auslieferung {version}"), user, progress: &Progress::default() };
-        let done = ship::replace(&root, &new).and_then(|()| self.run_model(&run, || Ok((project, new.clone()))));
+        let done = ship::replace(&root, &new).and_then(|()| self.run_model(&run, Load::All, || Ok((project, new.clone()))));
         if let Err(e) = done {
             ship::undo(&root).map_err(|u| format!("{e}\nDas alte Modell ließ sich nicht zurückholen: {u}\nDie Sicherung davor: {}", backup.display()))?;
             return Err(format!("{e}\nEs gilt weiter das alte Modell."));
@@ -831,7 +851,7 @@ impl Web {
                 if !self.may(person, |r| r.load()) {
                     return Err(forbidden("du hast keine Rechte, Daten zu laden"));
                 }
-                let warnings = self.run("Seite", &person.name).map_err(wrong)?;
+                let warnings = self.run("Seite", &person.name, None).map_err(wrong)?;
                 (JSON, format!("{{\"hinweise\":{}}}", list(warnings.iter().map(|w| text(w)))))
             }
             ("POST", SHIP) => {
