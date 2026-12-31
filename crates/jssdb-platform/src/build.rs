@@ -443,7 +443,7 @@ fn replace_delivery(
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let new_definition = definition(t, &fields);
     let basis = bases.get(name).cloned();
-    let known = old.map(deliveries).unwrap_or_default();
+    let known = old.map(deliveries).transpose()?.unwrap_or_default();
     let same = old.is_some_and(|t| t.schema().fields == fields && basis.as_ref().is_some_and(|b| b.definition == new_definition && b.rows == t.rows() as i64));
     let (version, last) = basis.map_or((1, 0), |b| (b.version, b.delivery));
     let number = known.iter().map(|d| d.1).fold(last, i64::max) + 1;

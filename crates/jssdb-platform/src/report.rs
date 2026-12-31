@@ -316,7 +316,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
             let names: Vec<_> = names.iter().map(|n| n.0.clone()).collect();
             let values = Tree::read(p, t, day, &db)?.values_of(&names);
             let ty = p.traits.get(p.base(t)).map_or(Type::TEXT, |t| t.ty);
-            db.insert(&format!("jssdb_filter_{i}"), list_table(&values, ty)?);
+            db.insert(format!("jssdb_filter_{i}"), list_table(&values, ty)?);
             within.push_str(&format!(" AND {} IN (SELECT wert FROM jssdb_filter_{i})", ident(p.base(t))));
             continue;
         }

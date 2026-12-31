@@ -455,7 +455,7 @@ fn assistants_get_a_guide_whose_examples_work() {
     let days = std::fs::read_to_string(path.with_file_name("stichtage.md")).unwrap();
     assert_eq!(write_examples(&days, &f), 4);
     for (name, ty) in [("objekt", "text"), ("ziel", "text"), ("gueltig_ab", "datum"), ("gueltig_bis", "datum"), ("abteilung", "text"), ("stelle", "text"), ("person", "text")] {
-        f.write(&format!("p/merkmale/{name}.yaml"), &format!("merkmal: {name}\ntyp: {ty}\n"));
+        f.write(&format!("p/merkmale/{name}.yaml"), format!("merkmal: {name}\ntyp: {ty}\n"));
     }
     f.write("p/tabellen/beziehungen_roh.yaml", "tabelle: beziehungen_roh\nart: rohdaten\ndatei: daten/b.csv\nlieferung: vollstaendig\nfelder: {objekt: text, ziel: text, gueltig_ab: datum, gueltig_bis: datum}\n");
     f.write("p/umrechnungen/beziehungen.sql", "SELECT objekt, ziel, gueltig_ab, gueltig_bis FROM beziehungen_roh");
