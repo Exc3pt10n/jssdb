@@ -158,6 +158,10 @@ fn definition(t: &Table, schema: &[Field]) -> String {
     if t.turn.is_some() || t.fields.iter().any(|f| f.from_name) {
         text += &format!(" {:?}", (&t.turn, t.fields.iter().map(|f| f.from_name).collect::<Vec<_>>()));
     }
+    if t.fields.iter().any(|f| f.from_name) {
+        // With another pattern the `*` stands for something else.
+        text += &t.file;
+    }
     checksum(text.as_bytes())
 }
 
@@ -330,6 +334,9 @@ fn load_from_database(
     };
     // `check` has made sure that the field exists.
     let since = o.since.as_ref().and_then(|s| Some((s, t.fields.iter().position(|f| f.name == s.field)?)));
+    if let Some((_, at)) = since {
+        link.ordered(&o.sql.1, &t.fields[at].heading).map_err(|e| wrong(format!("{}: {e}", o.sql.0)))?;
+    }
     let rows_of = |t: &Stored| {
         t.load().map_err(storage)?;
         Ok::<_, String>((0..t.rows()).map(|r| t.columns()[own..].iter().map(|c| c.get(r)).collect()).collect::<Vec<Vec<Value>>>())
@@ -423,8 +430,23 @@ fn deliver(root: &Path, t: &Table, file: Found) -> Result<Delivered, String> {
     };
     // Under another name the same content means something else.
     let named = t.fields.iter().any(|f| f.from_name);
-    let sum = if named { checksum(format!("{content} {}", file.star).as_bytes()) } else { content.clone() };
+    let sum = if named { named_sum(&content, &file.star) } else { content.clone() };
     Ok(Delivered { file, bytes, sums: [sum, content] })
+}
+
+/// Which delivery a file was when the model was another one, which may have looked at a different
+/// part of its name, or at none. Only deliveries that no other file has taken yet.
+fn before_change<T>(d: &Delivered, known: &[(Range<usize>, i64, String)], taken: &BTreeMap<i64, T>) -> Option<i64> {
+    let free = |sum: &String| known.iter().find(|k| k.2 == *sum && !taken.contains_key(&k.1)).map(|k| k.1);
+    let name = d.file.name.rsplit('/').next().unwrap_or("");
+    let ends: Vec<_> = name.char_indices().map(|c| c.0).chain([name.len()]).collect();
+    // Long parts first, because a short one is more likely to be in the names of other files too.
+    let parts = (0..ends.len()).rev().flat_map(|n| ends.iter().zip(&ends[n..]).map(|(a, b)| &name[*a..*b]));
+    d.sums.iter().find_map(free).or_else(|| parts.map(|part| named_sum(&d.sums[1], part)).find_map(|sum| free(&sum)))
+}
+
+fn named_sum(content: &str, star: &str) -> String {
+    checksum(format!("{content} {star}").as_bytes())
 }
 
 fn load_delivery(
@@ -464,9 +486,8 @@ fn load_delivery(
     let mut sums = HashSet::new();
     for file in files {
         let d = deliver(&p.root, t, file)?;
-        // The second one counts if the model did not look at the name before, or does no longer.
         let named = |sum: &String| known.iter().find(|k| k.2 == *sum).map(|k| k.1);
-        let same = named(&d.sums[0]).or_else(|| named(&d.sums[1]).filter(|n| !same_model && !there.contains_key(n)));
+        let same = if same_model { None } else { before_change(&d, &known, &there) }.or_else(|| named(&d.sums[0]));
         if let Some(number) = same {
             there.insert(number, (!same_model).then_some(d));
         } else if sums.insert(d.sums[0].clone()) {
