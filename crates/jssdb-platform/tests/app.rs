@@ -1831,3 +1831,45 @@ fn a_report_is_exported() {
     assert!(get("/api/export?format=pdf&name=summe").0.starts_with("HTTP/1.1 400"));
     assert!(String::from_utf8(get("/api/werte?name=summe&merkmal=region").1).unwrap().contains(r#"{"werte":[["Nord","Nord"],["West","West"]],"mehr":false}"#));
 }
+
+#[test]
+fn reports_compute_figures_from_their_sums() {
+    let f = with_roles();
+    fs::remove_file(f.0.join("p/rollen/nord.yaml")).unwrap();
+    f.write("p/daten/a.csv", "produkt,region,monat,menge,umsatz\nA,Nord,1,2,10.50\nA,Nord,2,4,20.00\nB,Nord,1,0,5.00\nB,Nord,3,8,40.00\n");
+    f.change("p/tabellen/a_roh.yaml", "menge: ganzzahl", "menge: ganzzahl, umsatz: \"dezimal(15,2)\"");
+    f.change("p/tabellen/a.yaml", "menge: ganzzahl", "menge: ganzzahl, umsatz: \"dezimal(15,2)\"");
+    f.write("p/umrechnungen/a.sql", "SELECT produkt, region, monat, menge, umsatz FROM a_roh");
+    let write = |layout: &str, computed: &str| {
+        f.write("p/berichte/summe.yaml", format!("bericht: summe\nsicht: s\n{layout}\nkennzahlen: [umsatz]\nzwischensummen: ja\nberechnet:\n{computed}"));
+    };
+    write("zeilen: [produkt, monat]", "  preis: {formel: umsatz / menge, nachkommastellen: 3}\n  laufend: {kumuliert: umsatz}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let show = || chosen_report(&f, &Choice::default(), &Reach::All).unwrap();
+    // The price of a sum is not the sum of prices, and nothing is divided by 0.
+    assert_eq!(show(), "produkt monat umsatz preis laufend/A 1 10,50 5,250 10,50/A 2 20,00 5,000 30,50/A Summe 30,50 5,083 30,50/\
+                        B 1 5,00 5,00/B 3 40,00 5,000 45,00/B Summe 45,00 5,625 45,00/Summe 75,50 5,393 75,50");
+    write("zeilen: [produkt]\nspalten: monat", "  laufend: {kumuliert: menge}\n");
+    assert_eq!(show(), "produkt 1 umsatz 1 laufend 2 umsatz 2 laufend 3 umsatz 3 laufend/A 10,50 2 20,00 6 6/B 5,00 0 0 40,00 8/Summe 15,50 2 20,00 6 40,00 14");
+    // With plan values, which a formula names with a point.
+    f.write("p/berichte/summe.yaml", "bericht: summe\nsicht: s\nzeilen: [produkt]\nkennzahlen: [menge]\nplan: {plan: plan}\nberechnet:\n  erreicht: {formel: 100 * menge / menge.plan, nachkommastellen: 0}\n");
+    {
+        let p = Project::read(&f.0.join("p")).unwrap().0;
+        let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+        let key = vec![Some("A".into()), Some("1".into())];
+        enter(&p, &Entry { planning: "plan", version: "plan", key, seen: "", new: "8", user: "x" }, &Reach::All, &mut store).unwrap();
+    }
+    assert_eq!(show(), "produkt menge menge plan erreicht/A 6 8 75/B 8");
+    for (computed, message) in [
+        ("  x: umsatz - kosten\n", "summe.yaml:7: die Kennzahl 'kosten' gibt es dort nicht"),
+        ("  x: umsatz -\n", "summe.yaml:7: die Formel ist unvollständig"),
+        ("  menge: umsatz * 2\n", "'menge' heißt schon"),
+        ("  x: {formel: umsatz, kumuliert: umsatz}\n", "entweder 'formel' oder 'kumuliert'"),
+        ("  x: {formel: umsatz, nachkommastellen: 9}\n", "von 0 bis 6"),
+        ("  x: y\n  y: umsatz\n", "die Kennzahl 'y' gibt es dort nicht"),
+    ] {
+        write("zeilen: [produkt]", computed);
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{computed}: {e}");
+    }
+}

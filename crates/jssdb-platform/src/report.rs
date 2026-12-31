@@ -1,8 +1,9 @@
 //! Runs a report: rows and columns of `Merkmale`, with sums of `Kennzahlen`.
 
 use crate::access::Reach;
-use crate::check::{limit_sql, texts, view_sql};
+use crate::check::{limit_sql, running, texts, view_sql};
 use crate::database::{ident, query};
+use crate::formula;
 use crate::hierarchy::Tree;
 use crate::model::{Limit, Project, Report, Type};
 use crate::planning::{Key, planned_by};
@@ -105,7 +106,7 @@ const MAX_CHOICES: usize = 1000;
 /// there are more.
 pub fn values(p: &Project, name: &str, of: &str, reach: &Reach, db: &Database) -> Result<(Vec<(String, String)>, bool), String> {
     let choice = Choice { rows: Some(vec![of.into()]), column: Some(None), filters: Vec::new() };
-    let r = Report { subtotals: false, ..chosen(p, name, &choice)? };
+    let r = Report { subtotals: false, computed: Vec::new(), ..chosen(p, name, &choice)? };
     if p.hierarchies.contains_key(of) {
         return Err("filtern lässt sich nur nach Merkmalen".into());
     }
@@ -125,7 +126,19 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
 /// Only the rows within `reach` are read, so that no sum contains more.
 pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivot, String> {
     let traits: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| ident(p.base(t))).collect();
-    let sums = r.measures.iter().map(|(m, _)| format!("SUM({0}) AS {0}", ident(m)));
+    // What only formulas need is read too, and taken out at the end.
+    let stored = p.view_columns(&r.view.0).measures;
+    let mut hidden: Vec<&str> = Vec::new();
+    for c in &r.computed {
+        running(p, r, c)?;
+        for n in formula::names(c).into_iter().map(|n| n.split('.').next().unwrap_or(n)) {
+            if stored.iter().any(|m| m == n) && !hidden.contains(&n) && !r.measures.iter().any(|(m, _)| m == n) {
+                hidden.push(n);
+            }
+        }
+    }
+    let measures = r.measures.iter().map(|(m, _)| m.as_str()).chain(hidden.iter().copied());
+    let sums = measures.map(|m| format!("SUM({0}) AS {0}", ident(m)));
     let select: Vec<_> = traits.iter().cloned().chain(sums).collect();
     let (select, by) = (select.join(", "), traits.join(", "));
     let day = r.day.unwrap_or_else(today);
@@ -186,12 +199,16 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     } else {
         places.clear();
     }
+    let mut measures = fields[all..].to_vec();
+    let mut layout = formula::Layout { across: r.column.is_some(), rows, lines: &mut lines, fields: &mut measures };
+    r.computed.iter().try_for_each(|c| layout.add(c))?;
+    hidden.iter().for_each(|m| layout.remove(m));
     Ok(Pivot {
         texts,
         rows: fields[..rows].to_vec(),
         column: r.column.as_ref().map(|_| fields[rows].clone()),
         across,
-        measures: fields[all..].to_vec(),
+        measures,
         lines,
         hierarchy,
         places,

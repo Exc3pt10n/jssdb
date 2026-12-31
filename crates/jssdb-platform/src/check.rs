@@ -3,9 +3,10 @@
 use crate::access::EVERYTHING;
 use crate::build::{ERRORS, STATE, journal_schema, table_schema};
 use crate::database::{check_insert, describe, ident, query};
+use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Hierarchy, Journal, Kind, Limit, Planning, Problem, Project, Role, Rule, Selection, Source, Table, Trait, Type, hint};
+use crate::model::{Computed, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Source, Table, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::Value;
@@ -454,6 +455,24 @@ impl Checker<'_> {
             if let Some((c, line)) = &r.column && r.rows.iter().any(|(n, _)| n == c) {
                 self.problem(&file, *line, format!("'{c}' kann nicht zugleich in Zeilen und Spalten stehen"));
             }
+            // What formulas can name: `menge`, `menge.plan` and what is computed above them.
+            let mut names = c.measures.clone();
+            for (plan, _, versions) in &r.plans {
+                let of = p.plannings.get(plan).map(|f| &f.measure.0);
+                names.extend(of.into_iter().flat_map(|of| versions.iter().map(move |(v, _)| format!("{of}.{v}"))));
+            }
+            for c in &r.computed {
+                for n in formula::names(c) {
+                    self.known(&file, "die Kennzahl", &(n.to_string(), c.line), &names);
+                }
+                if names.contains(&c.name) || p.traits.contains_key(&c.name) {
+                    self.problem(&file, c.line, format!("'{}' heißt schon eine Kennzahl oder ein Merkmal", c.name));
+                }
+                if let Err(m) = running(p, r, c) {
+                    self.problem(&file, c.line, m);
+                }
+                names.push(c.name.clone());
+            }
             for (i, (t, line)) in r.more.iter().enumerate() {
                 if r.rows.iter().chain(&r.column).chain(&r.more[..i]).any(|(n, _)| n == t) {
                     self.problem(&file, *line, format!("'{t}' steht schon im Bericht und gehört nicht noch einmal in 'aufriss'"));
@@ -545,6 +564,15 @@ impl Checker<'_> {
 pub fn columns(t: &Table) -> Vec<String> {
     let traits = t.key.iter().chain(&t.attributes).map(|(n, _)| n.clone());
     traits.chain(t.fields.iter().map(|f| f.name.clone())).collect()
+}
+
+/// Whether there is an order in which a running sum can run.
+pub fn running(p: &Project, r: &Report, c: &Computed) -> Result<(), String> {
+    let nodes = r.rows.last().is_some_and(|(t, _)| p.hierarchies.contains_key(t));
+    if matches!(c.how, How::Running(_)) && r.column.is_none() && nodes {
+        return Err(format!("'{}' läuft über das letzte Merkmal der Zeilen, und das kann keine Hierarchie sein. Setze ein Merkmal in die Spalten", c.name));
+    }
+    Ok(())
 }
 
 /// The condition for a filter, or the line of a wrong value and what is wrong with it.

@@ -188,6 +188,8 @@ pub struct Report {
     pub more: Vec<(String, usize)>,
     /// Which rows count, by `Merkmal`. All conditions must hold.
     pub filters: Vec<(String, usize, Limit)>,
+    /// Behind the `Kennzahlen`. Each may use those before it.
+    pub computed: Vec<Computed>,
     pub view: (String, usize),
     pub rows: Vec<(String, usize)>,
     pub column: Option<(String, usize)>,
@@ -216,6 +218,25 @@ pub struct Planning {
     /// Nodes above the values of one of the `Merkmale`, each with its sum.
     pub hierarchy: Option<(String, usize)>,
     pub line: usize,
+}
+
+/// A `Kennzahl` that a report computes from the sums it shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Computed {
+    pub name: String,
+    pub label: String,
+    pub unit: Option<String>,
+    /// Decimal places, for formulas.
+    pub places: u8,
+    pub how: How,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum How {
+    Formula(crate::formula::Expr),
+    /// The sum of a `Kennzahl` up to here.
+    Running(String),
 }
 
 /// Which values of a `Merkmal` count.
@@ -496,6 +517,53 @@ impl Reader<'_> {
         out
     }
 
+    /// `berechnet: {marge: umsatz - kosten, menge_kumuliert: {kumuliert: menge}}`.
+    fn computed(&mut self) -> Vec<Computed> {
+        let Some(node) = self.get("berechnet") else { return Vec::new() };
+        let Value::Map(entries) = node.value else {
+            self.problem(node.line, "'berechnet' muss so aussehen: {marge: umsatz - kosten, menge_kumuliert: {kumuliert: menge}}");
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (name, node) in entries {
+            let line = node.line;
+            if !is_name(&name) {
+                self.problem(line, name_rule(&name));
+            }
+            let entries = match node.value {
+                Value::Map(m) => m,
+                value => vec![("formel".to_string(), Node { line, value })],
+            };
+            let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+            inner.only(&["formel", "kumuliert", "nachkommastellen", "bezeichnung", "einheit"]);
+            let how = match (inner.text("formel"), inner.text("kumuliert")) {
+                (Some((text, line)), None) => match crate::formula::parse(&text) {
+                    Ok(e) => How::Formula(e),
+                    Err(m) => {
+                        inner.problem(line, m);
+                        continue;
+                    }
+                },
+                (None, Some((of, _))) => How::Running(of),
+                _ => {
+                    inner.problem(line, format!("'{name}' braucht entweder 'formel' oder 'kumuliert'"));
+                    continue;
+                }
+            };
+            let places = inner.text("nachkommastellen").map_or(Some(2), |(t, line)| {
+                let n = t.parse().ok().filter(|n| *n <= 6);
+                if n.is_none() || matches!(how, How::Running(_)) {
+                    inner.problem(line, "'nachkommastellen' ist eine Zahl von 0 bis 6 und gehört zu einer 'formel'");
+                }
+                n
+            });
+            let label = inner.text("bezeichnung").map_or(name.clone(), |t| t.0);
+            let unit = inner.text("einheit").map(|t| t.0);
+            out.push(Computed { name, label, unit, places: places.unwrap_or(2), how, line });
+        }
+        out
+    }
+
     /// The title, or the name that the file gives for `key`.
     fn title(&mut self, key: &str) -> String {
         self.text("titel").or_else(|| self.text(key)).map_or(String::new(), |t| t.0)
@@ -749,7 +817,7 @@ impl Project {
             }
         }
         p.reports = each(root, REPORTS, &mut problems, |r| {
-            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter"]);
+            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
@@ -770,7 +838,8 @@ impl Project {
                 r.problem(n.line, "'abweichung' braucht 'plan'");
             }
             let (title, more, filters) = (r.title("bericht"), r.list("aufriss"), r.filters());
-            Some(Report { title, more, filters, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, plans, deviation, line: r.line })
+            let computed = r.computed();
+            Some(Report { title, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, plans, deviation, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
             r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "titel"]);

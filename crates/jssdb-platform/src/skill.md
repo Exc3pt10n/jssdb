@@ -168,6 +168,9 @@ filter:                      # freiwillig: gilt immer, Leser können nur weiter 
 plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
   absatzplanung: [plan]
 abweichung: ja               # freiwillig: Ist minus Plan
+berechnet:                   # freiwillig: rechnet mit den Summen des Berichts, nicht je Zeile der Tabelle
+  erreicht: {formel: 100 * menge / menge.plan, nachkommastellen: 1, einheit: "%", bezeichnung: Planerfüllung}
+  menge_kumuliert: {kumuliert: menge}   # über die Spalten, sonst über das letzte Merkmal der Zeilen
 ```
 
 **Planung:** eine Maske im Browser. Das letzte Merkmal steht in den Spalten. `ist` gibt es immer.

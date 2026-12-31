@@ -125,6 +125,20 @@ plan:
 abweichung: ja               # optional: ist minus plan, where a missing value counts as 0
 ```
 
+### Computed figures
+
+```yaml
+berechnet:                   # optional: behind the Kennzahlen, in this order
+  marge: umsatz - kosten
+  marge_prozent: {formel: 100 * (umsatz - kosten) / umsatz, nachkommastellen: 1, einheit: "%", bezeichnung: Marge}
+  menge_kumuliert: {kumuliert: menge}
+```
+
+- A formula works on the sums that the report shows, also in subtotals and nodes. So a margin or an average price of a group is that of the group, not a sum of the lines below.
+- It knows `+ - * /`, parentheses, numbers with a point, every `Kennzahl` of the view even if the report does not show it, `menge.plan` for the version `plan` beside the report, and the computed figures above it.
+- A missing value counts as nothing in a sum. Multiplied or divided it gives an empty cell, and so does a division by 0. Results have 2 decimal places unless `nachkommastellen` says otherwise. They are computed as floating point numbers, so beyond 15 digits they are not exact.
+- `kumuliert` adds up from left to right across the columns. Without `spalten` it runs down the last `Merkmal` of the rows and starts anew when one before it changes.
+
 ### Laying out and filtering a report
 
 On the page readers put `Merkmale` into rows or columns, filter by them, and save what they see as an Excel or CSV file. What they chose is in the address, so it can be bookmarked and sent. The report itself does not change.

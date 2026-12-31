@@ -1,6 +1,6 @@
 //! Reports as files for spreadsheets, and the names that people read.
 
-use crate::model::{Limit, Project, Report};
+use crate::model::{Computed, Limit, Project, Report};
 use crate::report::{Pivot, show};
 use jssdb_types::{Field, Meaning, Value};
 use rust_xlsxwriter::{Format, Workbook, XlsxError};
@@ -11,7 +11,10 @@ pub fn trait_label<'a>(p: &'a Project, name: &'a str) -> &'a str {
 }
 
 /// The heading of a `Kennzahl` of a view with its unit. Behind the name may stand which plan it is.
-pub fn measure_label(p: &Project, view: &str, name: &str) -> String {
+pub fn measure_label(p: &Project, view: &str, computed: &[Computed], name: &str) -> String {
+    if let Some(c) = computed.iter().find(|c| c.name == name) {
+        return c.unit.as_ref().map_or(c.label.clone(), |u| format!("{} ({u})", c.label));
+    }
     let (own, more) = name.split_once(' ').map_or((name, String::new()), |(n, m)| (n, format!(" {m}")));
     let tables = p.views[view].tables.iter().filter_map(|(t, _)| p.tables.get(t));
     let found: Vec<_> = tables.flat_map(|t| &t.fields).filter(|f| f.name == own).collect();
@@ -36,7 +39,7 @@ pub fn filters_text(p: &Project, r: &Report) -> Vec<String> {
 }
 
 fn headings(p: &Project, of: &Report, r: &Pivot) -> Vec<String> {
-    r.headings(|f| if r.rows.contains(f) { trait_label(p, &f.name).into() } else { measure_label(p, &of.view.0, &f.name) })
+    r.headings(|f| if r.rows.contains(f) { trait_label(p, &f.name).into() } else { measure_label(p, &of.view.0, &of.computed, &f.name) })
 }
 
 /// With semicolons and commas in numbers, as German spreadsheets expect it.

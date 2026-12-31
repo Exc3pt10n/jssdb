@@ -729,7 +729,7 @@ fn label(p: &Project, f: &Field) -> String {
 
 /// The heading of a `Kennzahl` of a view, with its unit.
 fn unit(p: &Project, view: &str, f: &Field) -> String {
-    text(&measure_label(p, view, &f.name))
+    text(&measure_label(p, view, &[], &f.name))
 }
 
 /// `[shown, value to send back]`, where the second is null for an empty `Merkmal`.
@@ -773,7 +773,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
         list(r.rows.iter().map(|f| label(p, f))),
         r.column.as_ref().map_or("null".into(), |c| label(p, c)),
         list(r.across.iter().map(|v| text(&r.over(v)))),
-        list(r.measures.iter().map(|f| unit(p, view, f))),
+        list(r.measures.iter().map(|f| text(&measure_label(p, view, &shown.computed, &f.name)))),
         list(r.lines.iter().enumerate().map(line)),
         r.hierarchy.map_or("null".into(), |at| at.to_string()),
     )
