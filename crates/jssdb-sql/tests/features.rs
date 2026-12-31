@@ -46,6 +46,26 @@ fn arithmetic_and_precedence() {
 }
 
 #[test]
+fn values_in_place_of_null() {
+    let all = |e: &str| rows(&format!("SELECT {e} AS v FROM t ORDER BY id")).join(" ");
+    let n = all("n");
+    assert!(n.contains("NULL"));
+    assert_eq!(all("COALESCE(n, 0)"), n.replace("NULL", "0"));
+    assert_eq!(all("coalesce(NULL, n, id * 100)"), n.replacen("NULL", "200", 1));
+    assert_eq!(all("COALESCE(n)"), n);
+    // The type is the one of all values, as in CASE.
+    assert_eq!(rows("SELECT COALESCE(n, 0.5) AS v FROM t WHERE id <= 2"), ["10.0", "0.5"]);
+    assert_eq!(all("NULLIF(n, 30)"), n.replace("30", "NULL"));
+    assert_eq!(rows("SELECT id / NULLIF(id - 1, 0) AS v FROM t WHERE id <= 2 ORDER BY id"), ["NULL", "2"]);
+    assert_eq!(rows("SELECT COALESCE(SUM(n), 0) AS a, COALESCE((SELECT MAX(id) FROM t WHERE id > 99), -1) AS b FROM t WHERE id = 2"), ["0 -1"]);
+    assert_eq!(rows("SELECT COUNT(*) AS c FROM t GROUP BY COALESCE(n, 0) HAVING COUNT(*) > 1"), Vec::<String>::new());
+    for (sql, says) in [("COALESCE(n, 'a')", "type"), ("COALESCE()", "expression"), ("NULLIF(n)", ",")] {
+        let e = jssdb_sql::compile(&format!("SELECT {sql} FROM t"), &db()).unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+    }
+}
+
+#[test]
 fn conditions() {
     let ids = |c: &str| rows(&format!("SELECT id FROM t WHERE {c}")).join("");
     assert_eq!(ids("n = 30"), "3");

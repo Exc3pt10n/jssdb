@@ -1606,6 +1606,22 @@ impl Compiler<'_> {
                 self.cast(pos, x, *to)?
             }
             Kind::Case(operand, whens, other) => self.case(pos, operand.as_deref(), whens, other.as_deref(), ctx)?,
+            Kind::Coalesce(values) => {
+                let values = values.iter().map(|v| self.bind(v, ctx)).collect::<Res<Vec<_>>>()?;
+                let mut conditions = Vec::new();
+                for v in &values[..values.len() - 1] {
+                    self.copies(pos, v, 1)?;
+                    conditions.push(new(Type::Bool, build::not(build::is_null(v.expr.clone())), &[v]));
+                }
+                choose(pos, conditions, values)?
+            }
+            Kind::NullIf(both) => {
+                let [a, b] = &**both;
+                let (a, b) = (self.bind(a, ctx)?, self.bind(b, ctx)?);
+                self.copies(pos, &a, 1)?;
+                let equal = compare(pos, CmpOp::Eq, a.clone(), b)?;
+                choose(pos, vec![equal], vec![literal(Value::Null), a])?
+            }
             Kind::Text(f, x) => {
                 let x = self.bind(x, ctx)?;
                 let e = match x.ty {
@@ -1730,23 +1746,7 @@ impl Compiler<'_> {
             Some(e) => self.bind(e, ctx)?,
             None => literal(Value::Null),
         });
-        let common = common_type(pos, &results)?;
-        let mut results = results.into_iter().rev().map(|r| match common.ty {
-            Some(_) => unify(pos, r, common.clone()).map(|(r, ..)| r),
-            None => Ok(r),
-        });
-        let mut out = results.next().expect("there is always a default")?;
-        for (c, r) in conditions.into_iter().rev().zip(results) {
-            let r = r?;
-            out = Bound {
-                fallible: c.fallible || r.fallible || out.fallible,
-                size: 1 + c.size + r.size + out.size,
-                param: None,
-                expr: build::if_else(c.expr, r.expr, out.expr),
-                ty: common.ty,
-            };
-        }
-        Ok(out)
+        choose(pos, conditions, results)
     }
 
     fn aggregate(&mut self, pos: usize, func: Func, arg: Option<&Ast>, ctx: &mut Context) -> Res<Bound> {
@@ -2188,6 +2188,27 @@ fn arith(at: usize, op: ArithOp, a: Bound, b: Bound) -> Res<Bound> {
     let fallible = ty != Type::Float64 || a.fallible || b.fallible;
     let size = a.size + b.size + 1;
     Ok(Bound { expr: build::arith(op, a.expr, b.expr), ty: Some(ty), fallible, size, param: None })
+}
+
+/// The first of the `results` whose condition holds, else the last one, which has none.
+fn choose(pos: usize, conditions: Vec<Bound>, results: Vec<Bound>) -> Res<Bound> {
+    let common = common_type(pos, &results)?;
+    let mut results = results.into_iter().rev().map(|r| match common.ty {
+        Some(_) => unify(pos, r, common.clone()).map(|(r, ..)| r),
+        None => Ok(r),
+    });
+    let mut out = results.next().expect("there is always a default")?;
+    for (c, r) in conditions.into_iter().rev().zip(results) {
+        let r = r?;
+        out = Bound {
+            fallible: c.fallible || r.fallible || out.fallible,
+            size: 1 + c.size + r.size + out.size,
+            param: None,
+            expr: build::if_else(c.expr, r.expr, out.expr),
+            ty: common.ty,
+        };
+    }
+    Ok(out)
 }
 
 /// An operand of the type that all of these get if they stand for the same thing. It has none if all are NULL.

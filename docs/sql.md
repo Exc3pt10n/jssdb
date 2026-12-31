@@ -44,6 +44,7 @@ LIMIT n [OFFSET m]
 - `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `x::type` means the same. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
   for a value that already has the type or for `NULL`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
+- `COALESCE(x, ...)` and `NULLIF(x, y)`.
 - `(SELECT ...)` as a value.
 - Window functions in `SELECT` and `ORDER BY`: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG(x [, rows])`, `LEAD(x [, rows])` and
   `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each with `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS UNBOUNDED PRECEDING])`.

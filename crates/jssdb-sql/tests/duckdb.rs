@@ -127,6 +127,10 @@ impl Gen<'_> {
             }
             2 => format!("({} + {})", self.col(&["p"]), self.r.pick(&["0.5", "1", "-1.125"])),
             3 => format!("({} * {})", self.decimal(depth - 1), self.r.pick(&["0.1", "3", "(1 - 0.05)", "k"]).replace('k', &self.col(&["k"]))),
+            4 if self.r.below(2) == 0 => {
+                let (a, b, c) = (self.decimal(depth - 1), self.decimal(0), self.col(&["p"]));
+                format!("COALESCE(NULLIF({a}, {b}), {c}, 0)")
+            }
             4 => format!("CASE WHEN {} THEN {} ELSE 0 END", self.bool(0), self.decimal(depth - 1)),
             _ => {
                 let op = self.r.pick(&["+", "-", "*"]);

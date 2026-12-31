@@ -128,6 +128,10 @@ pub enum Kind {
     Cast(Box<Ast>, Type),
     /// The operand, if any, pairs of condition and result, and the default.
     Case(Option<Box<Ast>>, Vec<(Ast, Ast)>, Option<Box<Ast>>),
+    /// The first value that is not NULL.
+    Coalesce(Vec<Ast>),
+    /// NULL if both are equal, else the first.
+    NullIf(Box<[Ast; 2]>),
     Text(TextFn, Box<Ast>),
     /// A date or timestamp plus months and days.
     Shift { from: Box<Ast>, months: i64, days: i64 },
@@ -167,8 +171,9 @@ impl Kind {
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::Aggregate(_, Some(a)) | Kind::InSelect(a, _) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
-            Kind::And(v) | Kind::Or(v) => v.iter().collect(),
+            Kind::And(v) | Kind::Or(v) | Kind::Coalesce(v) => v.iter().collect(),
             Kind::Between(v) => v.iter().collect(),
+            Kind::NullIf(v) => v.iter().collect(),
             Kind::Case(x, whens, other) => {
                 let whens = whens.iter().flat_map(|(a, b)| [a, b]);
                 x.iter().chain(other).map(|a| &**a).chain(whens).collect()
@@ -1093,7 +1098,11 @@ impl Parser<'_> {
     fn node(&self, pos: usize, kind: Kind) -> Res<Ast> {
         let children = kind.children();
         // Each WHEN nests one level deeper in the plan.
-        let own = if let Kind::Case(_, whens, _) = &kind { whens.len() } else { 1 };
+        let own = match &kind {
+            Kind::Case(_, whens, _) => whens.len(),
+            Kind::Coalesce(v) => v.len(),
+            _ => 1,
+        };
         let height = own + children.iter().map(|c| c.height).max().unwrap_or(0);
         let nested_aggregate = children.iter().any(|c| c.has_aggregate);
         let aggregate = matches!(kind, Kind::Aggregate(..));
@@ -1556,6 +1565,21 @@ impl Parser<'_> {
                 return unsupported(at, "SUBSTRING from before the first character");
             }
             return self.node(pos, Kind::Text(TextFn::Substring { skip: first - 1, take }, arg.into()));
+        }
+        if lower == "coalesce" {
+            let mut values = vec![self.expr()?];
+            while self.sym(",") {
+                values.push(self.expr()?);
+            }
+            self.need_sym(")")?;
+            return self.node(pos, Kind::Coalesce(values));
+        }
+        if lower == "nullif" {
+            let a = self.expr()?;
+            self.need_sym(",")?;
+            let b = self.expr()?;
+            self.need_sym(")")?;
+            return self.node(pos, Kind::NullIf([a, b].into()));
         }
         if lower == "round" {
             let x = self.expr()?;
