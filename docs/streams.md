@@ -47,6 +47,8 @@ felder:
 SELECT auftrag, menge, nummer, inhalt IS NULL AS weg FROM auftrag_roh   -- with geloescht: weg
 ```
 
+The order of arrival decides, also for a message that comes late with an older time in it. So a table that reads a stream takes only the field with `aus_nachricht: nummer` as `reihenfolge`.
+
 Order is only certain within one partition in Kafka and within one topic in MQTT.
 
 ## When messages are read

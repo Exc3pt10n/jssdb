@@ -35,6 +35,13 @@ pub const ERRORS: &str = "plattform_fehler";
 /// Part of every definition. Raise it when the same model leads to other content than before.
 const RULES: u32 = 1;
 
+/// Whether a table becomes the same from several deliveries of a stream at once as from one after the other.
+fn any_number_at_once(raw: &Table, t: &Table, sql: &str, db: &Database) -> bool {
+    let Some(columns) = crate::database::row_by_row(sql, db) else { return false };
+    let numbered = |from: &String| raw.fields.iter().any(|f| f.name == *from && f.message == Some(crate::stream::About::Number));
+    t.order.as_ref().is_none_or(|(o, _)| columns.iter().any(|(name, from)| name == o && from.as_ref().is_some_and(numbered)))
+}
+
 /// So many rows of a stream are computed at once.
 const AT_ONCE: usize = 1 << 20;
 
@@ -1007,8 +1014,9 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         Some((r, source)) => {
             let done = last.map_or(0, |b| b.delivery);
             let mut all: Vec<_> = deliveries(source)?.into_iter().filter(|d| d.1 > done).map(|d| d.0).collect();
-            if p.tables[r].origin.as_ref().is_some_and(|o| o.topic.is_some()) {
-                // Where one ends says only when somebody looked, and there can be thousands of them.
+            // Where one ends says only when somebody looked, and there can be thousands of them. Together they
+            // must yield the same as one by one.
+            if p.tables[r].origin.as_ref().is_some_and(|o| o.topic.is_some()) && any_number_at_once(&p.tables[r], t, sql, &input) {
                 all.dedup_by(|next, whole| {
                     let fits = whole.end == next.start && next.end - whole.start <= AT_ONCE;
                     whole.end = if fits { next.end } else { whole.end };

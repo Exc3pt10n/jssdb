@@ -264,3 +264,25 @@ fn two_topics_of_a_broker_are_not_the_same_data() {
     let same = f.app(&["pruefen"]).unwrap();
     assert!(!apart.contains("zwei") && same.contains("zwei"), "{apart}\n{same}");
 }
+
+#[test]
+fn computing_anew_changes_nothing() {
+    let b = Broker::start();
+    let f = orders("anew", &b);
+    // Computed for all messages of a run together, so these must stay apart.
+    f.write("tabellen/laeufe.yaml", "tabelle: laeufe\nart: bestand\nschluessel: auftrag\nkennzahlen: {menge: ganzzahl}\nreihenfolge: nr\naus: laeufe.sql\n");
+    f.write("laeufe.sql", "SELECT auftrag, MAX(menge) AS menge, MAX(nr) AS nr FROM roh GROUP BY auftrag");
+    let send = |menge: i32| b.send("auftraege", &[(0, "a", Some(&format!(r#"{{"kunde": {{"name": "Kim"}}, "menge": {menge}}}"#)))]);
+    for menge in [10, 5, 7] {
+        send(menge);
+        f.run();
+    }
+    let both = "SELECT a.menge AS m, l.menge AS n FROM auftraege a JOIN laeufe l ON a.auftrag = l.auftrag";
+    f.holds(both, &["7|7"]);
+    f.app(&["ausfuehren", "--neu"]).unwrap();
+    f.holds(both, &["7|7"]);
+    // A time says something else than the order in which they came.
+    f.change("auftraege.sql", "nr, roh", "zeit AS nr, roh");
+    let e = f.app(&["pruefen"]).unwrap_err();
+    assert!(e.contains("geht dort nur ein Feld mit 'aus_nachricht: nummer'"), "{e}");
+}

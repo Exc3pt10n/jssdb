@@ -434,7 +434,7 @@ impl Checker<'_> {
                  Lade jede in eine eigene Tabelle und verbinde diese", names.join(", ")));
         }
         if let (Kind::State, [r]) = (t.kind, &raw[..]) && t.order.is_none() && self.p.tables[r.as_str()].origin.as_ref().is_some_and(|o| o.topic.is_some()) {
-            let replaces = !t.attributes.is_empty() || t.fields.iter().any(|f| f.update == Update::Overwrite);
+            let replaces = !t.attributes.is_empty() || t.deleted.is_some() || t.fields.iter().any(|f| f.update == Update::Overwrite);
             if replaces {
                 self.problem(format!("tabellen/{name}.yaml"), t.line, format!(
                     "'{r}' ist ein Strom, in dem zu einem Schlüssel mehrere Nachrichten auf einmal kommen können. 'reihenfolge' muss sagen, welche zuletzt \
@@ -473,6 +473,15 @@ impl Checker<'_> {
             && (f.ty != DataType::Int64 || matches!(f.meaning, Meaning::Decimal(_)))
         {
             self.problem(&yaml, c.1, format!("'reihenfolge' braucht eine Spalte vom Typ ganzzahl, datum oder zeitpunkt, '{}' ist {}", c.0, Type::of(&f).name()));
+        }
+        // Which messages come together depends only on when somebody looked, so any other order holds only by chance.
+        if let (Some((c, line)), [r]) = (&t.order, &raw[..]) && let Some(from) = self.p.tables.get(*r).filter(|r| r.origin.as_ref().is_some_and(|o| o.topic.is_some())) {
+            let numbered = |f: &str| from.fields.iter().any(|x| x.name == f && x.message == Some(crate::stream::About::Number));
+            let places = crate::database::origins(sql, &db).and_then(|o| o.columns.into_iter().find(|x| x.0 == *c)).map(|x| x.1).unwrap_or_default();
+            if places.is_empty() || !places.iter().all(|(t, f)| t == *r && numbered(f)) {
+                self.problem(&yaml, *line, format!("'{r}' ist ein Strom. In 'reihenfolge' geht dort nur ein Feld mit 'aus_nachricht: nummer', sonst hinge es vom \
+                    Zeitpunkt des Ladens ab, was zuletzt gilt"));
+            }
         }
         if let Some((c, f)) = t.deleted.as_ref().and_then(|c| Some((c, is(c)?))) && f.ty != DataType::Bool {
             self.problem(&yaml, c.1, format!("'geloescht' braucht eine Spalte, die wahr oder falsch ist, etwa aenderung = 'D' AS {0}. '{0}' ist {1}", c.0, Type::of(&f).name()));
