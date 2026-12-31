@@ -1850,7 +1850,12 @@ fn figures_are_hidden_everywhere() {
     let users = [("max", "ohne"), ("eva", "ohne,obst"), ("ole", "ohne,voll"), ("ida", "nord,obst"), ("chef", "alles")];
     let (addr, who) = served(&f, &users);
     let get = |cookie: &str, path: &str| request(addr, "GET", path, cookie, "");
-    let secret = |text: &str| ["777", "888", "999", "543", "arge", "uote", "doppelt", "rest"].iter().any(|s| text.contains(s));
+    // The checksum in `zustand` can have any digits.
+    let secret = |text: &str| {
+        let (before, state) = text.split_once("\"zustand\":\"").unwrap_or((text, ""));
+        let text = format!("{before}{}", state.split_once('"').map_or("", |s| s.1));
+        ["777", "888", "999", "543", "arge", "uote", "doppelt", "rest"].iter().any(|s| text.contains(s))
+    };
     assert!(told[0].0.contains("menge") && !secret(&told[0].0), "{told:?}");
     assert!(told[1].0.contains("nicht freigegeben. Freigegeben sind: summe"), "{told:?}");
     // Obst shows the figure, but not for all rows, so the sum of both must not have it.
