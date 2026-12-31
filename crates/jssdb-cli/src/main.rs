@@ -47,7 +47,8 @@ jssdb - JSSDB command line
                                           [--checkpoint MIB] folds the log into the table files
                                           when it has this size (default 64; 0: never);
                                           [--cache MIB] keeps so much of the table files in
-                                          memory between queries (default: half of the memory)
+                                          memory between queries (default: half of the memory),
+                                          and reads columns in pieces if a query needs more
   jssdb version                           show which build this is
   jssdb hardware                          show the detected hardware profile
   jssdb calibrate OUT [--rows N]          measure all backends, for --telemetry
@@ -236,6 +237,10 @@ impl Options {
         self.limit().map_or_else(Cancel::new, |t| Cancel::new().with_timeout(t))
     }
 
+    fn cache_bytes(&self) -> Option<usize> {
+        self.cache.map(|mib| mib.saturating_mul(1 << 20))
+    }
+
     /// The tables to query. A stored database is copied out, which releases its lock.
     fn load(&mut self) -> AnyResult<Database> {
         Ok(match &self.data {
@@ -253,7 +258,7 @@ impl Options {
         if !create && !std::path::Path::new(dir).is_dir() {
             return Err(format!("{dir}: no such directory").into());
         }
-        let store = match self.salvage {
+        let mut store = match self.salvage {
             true => Store::open_salvage(dir)?,
             false => Store::open(dir).map_err(|e| match e {
                 jssdb_persist::Error::Corrupt(_) => {
@@ -264,6 +269,9 @@ impl Options {
                 e => e.to_string(),
             })?,
         };
+        if let Some(bytes) = self.cache_bytes() {
+            store.set_room(bytes);
+        }
         for t in store.damaged() {
             eprintln!("warning: left out: {}", describe(t));
         }
@@ -650,7 +658,7 @@ fn serve(o: &Options, db: Database, store: Option<Store>) -> AnyResult<()> {
     options.short_query = o.short.map_or(options.short_query, Duration::from_millis);
     options.limits = o.limits();
     let half = || jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
-    options.cache_bytes = o.cache.map_or_else(half, |mib| mib.saturating_mul(1 << 20));
+    options.cache_bytes = o.cache_bytes().unwrap_or_else(half);
     let listener = TcpListener::bind(("127.0.0.1", o.port))?;
     let postgres = o.postgres.map(|p| TcpListener::bind(("127.0.0.1", p))).transpose()?;
     let mut saver = None;

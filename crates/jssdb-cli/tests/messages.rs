@@ -2,7 +2,7 @@
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
 const SALES: &str = "\u{feff}Buchungsdatum;Produkt-Nr;Produktname;Region;Menge;Umsatz (€)
@@ -16,9 +16,16 @@ const SALES: &str = "\u{feff}Buchungsdatum;Produkt-Nr;Produktname;Region;Menge;U
 
 struct Project(PathBuf);
 
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 impl Project {
     fn new(name: &str) -> Project {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("messages").join(name);
+        // Not below the build directory: as administrator the platform refuses folders in those of others.
+        let dir = std::env::temp_dir().join(format!("jssdb-messages-{}", std::process::id())).join(name);
         let _ = fs::remove_dir_all(&dir);
         Project(dir)
     }

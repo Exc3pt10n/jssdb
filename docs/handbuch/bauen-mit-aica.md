@@ -314,7 +314,7 @@ Gib AICA nie ein Passwort. Es braucht keines.
 ## Grenzen
 
 - Ein Sprachmodell kann sich irren. Fehler im Format findet `pruefen`, eine falsche Formel nicht. Vergleiche deshalb Summen mit der Quelle.
-- Probiert wurde der Weg oben mit AICA 0.60.0 unter Windows und einem lokalen Sprachmodell, mit wenigen erfundenen Dateien. Andere Modelle können schlechter abschneiden.
+- Die Befehle oben sind geprüft. Mit AICA unter Windows und einem lokalen Sprachmodell wurden bisher andere erfundene Aufgaben probiert: Personal, eine Bibliothek und Maschinenstillstände. Die verglichenen Zahlen stimmten. Andere Modelle können schlechter abschneiden.
 - Arbeite nicht in einem Projekt, in dem andere gerade planen. Baue in einem eigenen und [liefere es aus](betreiben.md#ein-modell-ausliefern).
 
 ## Noch nicht beschrieben

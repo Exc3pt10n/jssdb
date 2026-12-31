@@ -223,6 +223,10 @@ pub struct Table {
     pub sql: (String, String),
     /// Rows count only from one day to another.
     pub valid: Option<Validity>,
+    /// `Bestand`: the column of the query by which the last of several rows with one key counts.
+    pub order: Option<(String, usize)>,
+    /// `Bestand`: the column of the query that says that a key is gone.
+    pub deleted: Option<(String, usize)>,
 }
 
 /// The columns with the first and the last day on which a row counts. No last day means forever.
@@ -1941,6 +1945,8 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         rules: Vec::new(),
         sql: Default::default(),
         valid: None,
+        order: None,
+        deleted: None,
     };
     if kind == Kind::Raw {
         let from_database = r.get("quelle").is_some();
@@ -2013,8 +2019,10 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         return Some(t);
     }
     if kind == Kind::State {
-        r.only(&["tabelle", "beschreibung", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus", "gilt"]);
+        r.only(&["tabelle", "beschreibung", "art", "schluessel", "felder", "kennzahlen", "regeln", "aus", "gilt", "reihenfolge", "geloescht"]);
         t.key = r.required_list("schluessel");
+        t.order = r.text("reihenfolge");
+        t.deleted = r.text("geloescht");
         t.attributes = r.list("felder");
         // Master data often has none.
         if r.get("kennzahlen").is_some() {

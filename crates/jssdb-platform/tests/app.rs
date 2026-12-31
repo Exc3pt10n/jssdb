@@ -1960,9 +1960,9 @@ fn figures_are_hidden_everywhere() {
     let get = |cookie: &str, path: &str| request(addr, "GET", path, cookie, "");
     // Fingerprints have any digits, by chance also these.
     let fingerprint = |t: &str| t.len() >= 16 && t.bytes().all(|b| b.is_ascii_hexdigit());
+    let parts = |text: &str| text.split('"').filter(|t| !fingerprint(t)).map(String::from).collect::<Vec<_>>();
     let secret = |text: &str| {
-        let mut parts = text.split('"').filter(|t| !fingerprint(t));
-        parts.any(|t| ["777", "888", "999", "543", "arge", "uote", "doppelt", "rest"].iter().any(|s| t.contains(s)))
+        parts(text).iter().any(|t| ["777", "888", "999", "543", "arge", "uote", "doppelt", "rest"].iter().any(|s| t.contains(s)))
     };
     assert!(told[0].0.contains("menge") && !secret(&told[0].0), "{told:?}");
     assert!(told[1].0.contains("nicht freigegeben. Freigegeben sind: summe"), "{told:?}");
@@ -1988,9 +1988,10 @@ fn figures_are_hidden_everywhere() {
     }
     // Another role shows it for the same rows or for all.
     for person in &who[2..] {
-        assert!(get(person, "/api/bericht?name=summe&sortiert=").1.contains("777"));
+        assert!(parts(&get(person, "/api/bericht?name=summe&sortiert=").1).iter().any(|t| t.contains("777")));
     }
-    assert!(!get(&who[3], "/api/bericht?name=summe&sortiert=").1.contains("888"));
+    let shown = parts(&get(&who[3], "/api/bericht?name=summe&sortiert=").1);
+    assert!(!shown.iter().any(|t| t.contains("888")), "{shown:?}");
     // One role hides the quote, the other one what it is made of. So neither shows it, and both together do not either.
     f.write("p/rollen/quotenlos.yaml", "rolle: quotenlos\nberichte: [summe]\nverborgen: [quote]\n");
     let p = Project::read(&f.0.join("p")).unwrap().0;

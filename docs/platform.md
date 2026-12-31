@@ -195,6 +195,21 @@ regeln:                      # SQL conditions on the columns
 aus: umrechnungen/absatz.sql
 ```
 
+**Changes instead of rows.** Some sources deliver every change of a row, several of them at once, and also that a row is gone. Two columns of the query tell a `bestand` what that means. They are not stored, unless they are columns of the table as well:
+
+```yaml
+reihenfolge: nr       # the row with the largest value counts: a whole number, date or time
+geloescht: weg        # true: there is no row with this key any more
+```
+
+```sql
+SELECT auftrag, kunde, menge, nr, aenderung = 'D' AS weg FROM auftrag_roh
+```
+
+- `reihenfolge` holds within a delivery. Of two deliveries the later one counts, whatever its numbers say. Two different rows for one key with the same number are an error, and so is an empty number.
+- With `aktualisieren: addieren` every row is added, in this order. If a key comes back after it was deleted, it begins anew.
+- A deleted row needs only its key. That a key is deleted that is not there is no error. Tables that [follow](#following-changes) this one lose the row too.
+
 **Figures that do not add up.** A `Kennzahl` is summed unless `zusammenfassen` says otherwise:
 
 ```yaml
@@ -769,7 +784,7 @@ Everything said above about copies, `neu_ab`, passwords and backups holds here t
 ## What a run does
 
 1. **Deliveries.** [Databases](#databases-as-sources) are read as described above. If a file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
-2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
+2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing, unless `reihenfolge` names a column that gives it.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
 
 **Wrong data.** A line of a file that does not fit, because a value has another type or a column is missing, stops the run. With `falsche_zeilen: aussortieren` it goes to the table `plattform_fehler` instead, with file line, column, value and reason, and the run continues with a warning. `regeln` are checked for every new or changed row of a table. A row breaks a rule if the condition is false; an unknown result (NULL) does not. The message counts the rows and shows one.
@@ -903,6 +918,8 @@ From a typed value to a form with new sums, without browser and network: 10 mill
 | Only checking and storing the entry | 3 ms | 6 to 7 ms |
 
 Before [grouping by packed keys](decisions.md#experiments), computing all sums anew took 146 ms on this machine. Keeping the sums that cannot change still saves more than half of the time. The programs are `measure_planning.rs` and `measure_planning.py` in `crates/jssdb-platform/examples`.
+
+Queries of reports, forms and rules that join a table of at least 20,000 rows go through the [optimizer](optimizer-design.md#rewrites). A report over 5M rows with five small tables of master data (4 threads, cloud) took 15 instead of 112 ms with a filter on two of them, and about as long as before without a filter. What fills a table is run as it is written, because the order of its rows is kept.
 
 ## Users and roles
 
