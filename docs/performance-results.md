@@ -343,6 +343,20 @@ into the limit, while JSSDB reads 8 bytes per number.
 Appending the same 60M rows once more took 34 s, a checkpoint of the then 120M rows (8.5 GB) 24 s, and four aggregates over them, one of them
 `count(DISTINCT kunde)`, 5.4 s, all with the same limit.
 
+Changing the table, with the same limit, in seconds. All sums agree with those of the whole table.
+
+| | JSSDB |
+|---|--:|
+| `CREATE TABLE AS`, 60M rows, 6 columns with a join | 17.6 |
+| `CREATE TABLE AS`, a grouping with 60M groups | 52 |
+| `INSERT ... SELECT` of 57M rows into 60M | 24 |
+| `UPDATE` of 1,000 neighboring rows | 1.2 |
+| `UPDATE` of 3M scattered rows | 17 |
+| `UPDATE` of all rows | 48 |
+| `DELETE` of 4.6M scattered rows | 3 to 4 |
+
+A `DELETE` of 28M scattered rows at once is refused, in several steps it works.
+
 With 5M rows, which fit, eight of these queries take as long as before (best of 9 to 12 runs, differences in both directions within the spread of 5 to 10 %).
 
 ## Joins and LIKE

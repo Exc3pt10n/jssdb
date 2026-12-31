@@ -2,12 +2,12 @@
 //! return the reference interpreter's rows, or fail when it fails. Plans also go
 //! through both serialisations. Set JSSDB_SEED / JSSDB_CASES to explore further.
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, collect, execute};
 use jssdb_jqir::{build::*, *};
-use jssdb_storage::{Column, Database, Dictionary, LoadError, Source, Table, Zones};
+use jssdb_storage::{Column, Database, Dictionary, LoadError, Room, Source, Table, Zones};
 use std::ops::Range;
 use std::sync::Arc;
-use jssdb_types::{DataType, Error, Field, Meaning, Reading, Rounding, Schema, Value};
+use jssdb_types::{Cancel, DataType, Error, Field, Meaning, Reading, Rounding, Schema, Value};
 
 struct Rng(u64);
 impl Rng {
@@ -288,6 +288,14 @@ fn env(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+/// The rows of `collect`.
+fn as_table(v: &ValidatedPlan, db: &Database, o: VectorOptions, limits: Limits, room: Room) -> Result<QueryResult, Error> {
+    let t = collect(v, db, o, limits, room, &Cancel::new())?;
+    t.load()?;
+    let rows = (0..t.rows()).map(|r| t.columns().iter().map(|c| c.get(r)).collect()).collect();
+    Ok(QueryResult { schema: t.schema().clone(), rows, ordered: matches!(v.root(), Node::Sort { .. } | Node::Limit { .. }) })
+}
+
 fn campaign(part: u64) {
     let (seed, cases) = (env("JSSDB_SEED", 1), env("JSSDB_CASES", 5_000));
     let base = VectorOptions::default();
@@ -326,6 +334,9 @@ fn campaign(part: u64) {
             }
             let got = execute(&v, &coded, Backend::Vectorized(o), limits);
             assert!(agree(&want, &got), "case {id} on {name}, encoded\n{}\nwant {want:?}\ngot {got:?}", print(&p));
+            let room = Room { bytes: r.pick(&[0, 200, usize::MAX]), dir: None };
+            let got = as_table(&v, &coded, o, limits, room);
+            assert!(agree(&want, &got), "case {id} on {name}, as a table\n{}\nwant {want:?}\ngot {got:?}", print(&p));
             let got = execute(&v, &db, Backend::Vectorized(o), limits);
             assert!(agree(&want, &got), "case {id} on {name}\n{}\nwant {want:?}\ngot {got:?}", print(&p));
         }

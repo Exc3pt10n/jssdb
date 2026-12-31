@@ -5,8 +5,8 @@ use crate::sim::Sim;
 use jssdb_execution::{Backend, Limits, execute};
 use jssdb_jqir::{AggFunc, build::*, validate};
 use jssdb_persist::{Change, Error, Store};
-use jssdb_storage::{CsvOptions, Database, Room, Table, read_csv_as_with};
-use jssdb_types::{DataType, Field, Value};
+use jssdb_storage::{Column, ColumnData, CsvOptions, Database, Room, Table, read_csv_as_with};
+use jssdb_types::{DataType, Field, Schema, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 fn lazy(seed: u64) -> Sim {
@@ -438,5 +438,43 @@ fn what_is_larger_than_the_room_is_stored_without_loading_it() {
         check_derived(s.database());
         let few = s.database().table("t").unwrap().columns()[1].dictionary().is_some();
         assert!(few, "it pays");
+    }
+}
+
+/// Opening keeps the rows of the log in memory, so large changes make a new file also if they are in memory.
+#[test]
+fn the_log_stays_small_compared_with_the_room() {
+    let rows = |from: i64, n: i64| {
+        let c = Column::from_parts(ColumnData::Int64((from..from + n).map(|i| i << 32).collect()), None, n as usize).unwrap();
+        Table::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]), vec![c]).unwrap()
+    };
+    let (n, large) = (1_100_000, 2_200_000);
+    let same = |s: &Store, gone: &[i64]| {
+        let t = s.database().table("t").unwrap();
+        t.load().unwrap();
+        let want = (0..10 + large).filter(|i| !gone.contains(i));
+        assert_eq!(t.rows(), want.clone().count());
+        assert!(want.enumerate().all(|(r, i)| t.columns()[0].get(r) == Value::Int64(i << 32)));
+    };
+    for at_once in [true, false] {
+        let disk = lazy(1);
+        let mut s = disk.open().unwrap();
+        s.set_room(1 << 20);
+        s.create_table("t", rows(0, 10)).unwrap();
+        let gone: &[i64] = if at_once { &[3, 4] } else { &[] };
+        if at_once {
+            s.replace_rows("t", &[3..5], &rows(10, large)).unwrap();
+            assert!(!s.is_log_too_large());
+        } else {
+            s.append("t", &rows(10, n)).unwrap();
+            assert!(s.log_bytes() > 0 && !s.is_log_too_large());
+            s.append("t", &rows(10 + n, n)).unwrap();
+            assert!(s.is_log_too_large());
+            s.checkpoint().unwrap();
+        }
+        assert_eq!(s.log_bytes(), 0);
+        same(&s, gone);
+        drop(s);
+        same(&disk.open().unwrap(), gone);
     }
 }

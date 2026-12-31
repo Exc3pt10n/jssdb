@@ -6,7 +6,7 @@ use crate::dictionary::max_distinct;
 use crate::piece::{bare, collect};
 use crate::scratch::{Scratch, failed};
 use crate::{Bits, Chunk, Column, ColumnData, Database, Dictionary, LoadError, Plain, Source, Table, ZONE_ROWS, Zones, parallel};
-use jssdb_types::{DataType, Field, Result, Schema};
+use jssdb_types::{DataType, Field, Result, Schema, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind::InvalidData;
 use std::ops::Range;
@@ -47,6 +47,8 @@ enum Place {
     File(InFile),
     /// Of another table.
     Column(Column),
+    /// Nothing but NULLs.
+    Nulls(DataType, usize),
 }
 
 /// NULL flags if there is any NULL, and values, or the ends of texts and all texts.
@@ -137,6 +139,7 @@ impl Place {
             Place::Memory(c) => c.len,
             Place::File(f) => f.rows,
             Place::Column(c) => c.len(),
+            Place::Nulls(_, n) => *n,
         }
     }
 }
@@ -160,6 +163,16 @@ impl<'a> Spool<'a> {
             }
         };
         InFile::write(file, &chunk).map(|f| Part(Place::File(f)))
+    }
+
+    /// Put the columns of a table behind the parts of each.
+    pub fn put_table(&self, table: &Table, parts: &mut [Vec<Part>]) -> Result<()> {
+        for (c, parts) in table.columns().iter().zip(parts) {
+            for from in (0..table.rows()).step_by(ZONE_ROWS) {
+                parts.push(self.put(c.piece(from..table.rows().min(from + ZONE_ROWS))?.to_chunk()?)?);
+            }
+        }
+        Ok(())
     }
 
     /// The table that has the rows of all parts of each column in order. If some are in the file, they stay there, and
@@ -222,6 +235,7 @@ impl Pieces {
     fn part(&self, i: usize, rows: Range<usize>) -> std::result::Result<Column, LoadError> {
         match &self.parts[i] {
             Place::Column(c) => c.piece(rows),
+            Place::Nulls(ty, _) => Ok(nulls(*ty, rows.len())),
             Place::File(f) => f.read(rows).map_err(|e| LoadError { damaged: false, message: e.to_string() }),
             Place::Memory(_) => unreachable!("made a column"),
         }
@@ -360,6 +374,7 @@ impl Source for Pieced {
         let one = |p: &Place| match p {
             Place::Column(c) => c.heap_bytes(),
             Place::File(f) => f.bytes(),
+            Place::Nulls(..) => 0,
             Place::Memory(_) => unreachable!("made a column"),
         };
         c.parts.iter().map(one).sum()
@@ -372,7 +387,43 @@ fn union(a: &Dictionary, b: &Dictionary) -> Option<Dictionary> {
     (all.len() <= MAX_ENTRIES).then(|| Dictionary::from_sorted(all.iter().map(|s| &**s)))
 }
 
+fn nulls(ty: DataType, rows: usize) -> Column {
+    Column::from_values(ty, std::iter::repeat_n(Value::Null, rows)).expect("NULL has any type")
+}
+
 impl Column {
+    fn to_chunk(&self) -> Result<Chunk> {
+        let wide = self.widen();
+        let c = wide.as_ref().unwrap_or(self);
+        let data = match c.data() {
+            ColumnData::Bool(b) => Plain::Bool(b.clone()),
+            ColumnData::Int64(d) => Plain::Int64(d.to_vec()),
+            ColumnData::Float64(d) => Plain::Float64(d.to_vec()),
+            ColumnData::Utf8 { .. } | ColumnData::Dictionary { .. } => {
+                let (mut offsets, mut bytes) = (Vec::with_capacity(c.len() + 1), String::new());
+                offsets.push(0);
+                for r in 0..c.len() {
+                    bytes.push_str(c.text(r).unwrap_or(""));
+                    offsets.push(bytes.len());
+                }
+                Plain::Utf8 { offsets, bytes }
+            }
+            ColumnData::NarrowInt64(_) | ColumnData::NarrowFloat64(_) => unreachable!("it was widened"),
+        };
+        let all = || (0..c.len().div_ceil(64)).map(|w| u64::MAX >> (64 - (c.len() - w * 64).min(64))).collect();
+        Chunk::from_parts(data, c.validity().map_or_else(all, |v| v.to_vec()), c.len())
+    }
+
+    /// A column with nothing but NULLs, which takes no memory if there are many.
+    pub fn nulls(ty: DataType, rows: usize) -> Result<Column> {
+        if rows <= ZONE_ROWS {
+            return Ok(nulls(ty, rows));
+        }
+        let schema = Schema::new(vec![Field::new("nulls", ty, true)]);
+        let table = Pieced::table(schema, vec![Pieces::new(ty, vec![Place::Nulls(ty, rows)], true)])?;
+        Ok(table.columns()[0].clone())
+    }
+
     /// A dictionary with all texts of this column: one that it has, together with rows that were added since, or
     /// that of a plain one in memory with few texts.
     pub fn whole_dictionary(&self) -> std::result::Result<Option<Dictionary>, LoadError> {

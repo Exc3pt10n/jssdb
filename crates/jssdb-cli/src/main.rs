@@ -9,9 +9,9 @@ use jssdb_jqir::{Plan, ValidatedPlan, decode, encode, parse, print, validate};
 use jssdb_optimizer::BackendKind;
 use jssdb_parquet::{ReadAs, is_parquet, read_parquet_in};
 use jssdb_persist::{Store, Survey, TableReport, TableState, count};
-use jssdb_sql::{Change, Define, Defined, Insert, Load, Loaded, Statement};
+use jssdb_sql::{Content, Change, Define, Defined, Insert, Load, Loaded, Statement};
 use jssdb_storage::{CsvOptions, Database, Room, Table, read_csv_in};
-use jssdb_types::{Cancel, Value};
+use jssdb_types::Cancel;
 use learned::{LearnedFile, Saver};
 use std::collections::BTreeMap;
 use std::io::{Seek, Write};
@@ -526,7 +526,7 @@ fn run_plan(o: &Options, v: &ValidatedPlan, db: &Database) -> AnyResult<QueryRes
 
 /// Runs the queries of statements that change a table. The time limit holds for these, not for
 /// storing the result.
-fn change_runner(o: &Options) -> AnyResult<impl Fn(&ValidatedPlan, &Database) -> AnyResult<Vec<Vec<Value>>>> {
+fn change_runner(o: &Options) -> AnyResult<impl Fn(&ValidatedPlan, &Database) -> AnyResult<Content>> {
     let threads = |v: VectorOptions| o.threads.map_or(v, |t| v.with_threads(t));
     let backend = match o.backend.as_deref().unwrap_or("vectorized") {
         // The other backends only run aggregations, so there is little to choose.
@@ -537,11 +537,17 @@ fn change_runner(o: &Options) -> AnyResult<impl Fn(&ValidatedPlan, &Database) ->
     };
     let cancel = o.cancel();
     Ok(move |plan: &ValidatedPlan, db: &Database| {
-        let r = execute_with(plan, db, backend, o.limits(), &cancel)?;
+        let r = match (execute_with(plan, db, backend, o.limits(), &cancel), backend) {
+            // Too many rows to have them all at once.
+            (Err(jssdb_types::Error::ResourceLimit(_)), Backend::Vectorized(v)) if !o.check => {
+                return Ok(Content::Columns(jssdb_execution::collect(plan, db, v, o.limits(), db.loading_room(), &cancel)?));
+            }
+            (r, _) => r?,
+        };
         if o.check && !r.same_as(&execute_with(plan, db, Backend::Reference, o.limits(), &cancel)?) {
             return Err("result differs from the reference backend, so nothing was changed".into());
         }
-        Ok(r.rows)
+        Ok(r.rows.into())
     })
 }
 
@@ -552,13 +558,25 @@ fn show_times(o: &Options, start: Instant, found: Duration) {
     }
 }
 
+/// Keep the log so small that the next start has enough memory for it.
+fn fold(store: &mut Store) {
+    if store.is_log_too_large()
+        && let Err(e) = store.checkpoint()
+    {
+        eprintln!("the change is stored, but not yet the checkpoint after it: {e}");
+    }
+}
+
 /// Run a DELETE or UPDATE.
 fn change_rows(o: &Options, c: &Change, store: &mut Store) -> AnyResult<()> {
     let run = change_runner(o)?;
     let start = Instant::now();
-    let new = c.prepare(store.database().table(&c.table).ok_or("table vanished")?, run)?;
+    store.database().load_some(&c.table, &c.needs(), &o.cancel())?;
+    let run = |p: &ValidatedPlan, db: &Database| -> AnyResult<_> { Ok(run(p, db)?.into_rows()?) };
+    let new = c.prepare_in(store.database().table(&c.table).ok_or("table vanished")?, store.database().loading_room(), run)?;
     let found = start.elapsed();
     store.replace_rows(&c.table, &new.removed, &new.added)?;
+    fold(store);
     show_times(o, start, found);
     println!("{}: {} rows {}", c.table, new.rows(), if c.columns.is_empty() { "deleted" } else { "updated" });
     Ok(())
@@ -570,6 +588,7 @@ fn insert_rows(o: &Options, i: &Insert, store: &mut Store) -> AnyResult<()> {
     let rows = i.prepare(store.database(), run)?;
     let found = start.elapsed();
     store.append(&i.table, &rows)?;
+    fold(store);
     show_times(o, start, found);
     println!("{}: {} rows inserted", i.table, rows.rows());
     Ok(())
@@ -622,6 +641,7 @@ fn copy_file(o: &Options, l: &Load, store: &mut Store) -> AnyResult<()> {
         Loaded::Unchanged => "unchanged".into(),
         Loaded::Added(added) => {
             store.commit(&[jssdb_persist::Change { table: l.table.clone(), removed: vec![], added }])?;
+            fold(store);
             format!("{rows} rows loaded")
         }
         Loaded::Created(t) => {
@@ -869,6 +889,7 @@ fn run(args: Vec<String>) -> AnyResult<()> {
             let mut store = o.store(cmd == "import")?;
             if cmd == "append" {
                 store.append(name, &table)?;
+                fold(&mut store);
             } else {
                 let mut one = Database::default();
                 one.insert(name, table);

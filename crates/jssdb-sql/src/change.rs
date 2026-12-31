@@ -6,7 +6,7 @@ use crate::parser::{Ast, Edit, Input, Item, Join, Kind, Select, Source, clip, fo
 use crate::types::Type;
 use crate::{Query, Res, semantic, unsupported};
 use jssdb_jqir::{Catalog, Plan, ValidatedPlan, validate};
-use jssdb_storage::{Column, ColumnData, Database, Table};
+use jssdb_storage::{Column, ColumnData, Database, Part, Room, Spool, Table};
 use jssdb_types::{DataType, Error, Field, Schema, Value};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -14,6 +14,10 @@ use std::ops::Range;
 /// Rows searched at once. What a statement needs besides its result depends on this and
 /// not on the size of the table.
 const PIECE: usize = 1 << 20;
+/// About what storing a change takes for each range of removed rows, all copies together.
+const BYTES_PER_RANGE: usize = 48;
+/// A change that takes no more memory than this is never refused.
+const SMALL: usize = 16 << 20;
 
 /// A compiled `DELETE` or `UPDATE` of one table.
 #[derive(Clone, Debug, PartialEq)]
@@ -113,20 +117,38 @@ pub(crate) fn compile_change(sql: &str, edit: Edit, catalog: &dyn Catalog) -> Re
 }
 
 impl Change {
+    /// The columns whose values this reads.
+    pub fn needs(&self) -> Vec<usize> {
+        if self.columns.is_empty() { self.reads.clone() } else { (0..self.schema.fields.len()).collect() }
+    }
+
     /// Find the rows to change and their new values. `run` executes a plan on a database, one
     /// piece of the table at a time, and returns the rows of the result in any order.
     /// Fails if the new values break a rule of the table, such as NOT NULL.
+    ///
+    /// Columns that are not loaded stay so, and are read in pieces. Loading the columns of `needs` before is faster.
     pub fn prepare<E: From<Error>>(
         &self,
         table: &Table,
+        run: impl FnMut(&ValidatedPlan, &Database) -> Result<Vec<Vec<Value>>, E>,
+    ) -> Result<Replacement, E> {
+        self.prepare_in(table, Room::default(), run)
+    }
+
+    /// Like `prepare`, but new rows that do not fit into `room` go to a temporary file.
+    pub fn prepare_in<E: From<Error>>(
+        &self,
+        table: &Table,
+        room: Room,
         mut run: impl FnMut(&ValidatedPlan, &Database) -> Result<Vec<Vec<Value>>, E>,
     ) -> Result<Replacement, E> {
         if *table.schema() != self.schema {
             return Err(Error::Validation(format!("table '{}' was changed", self.table)).into());
         }
-        table.load_columns(&self.reads)?;
         let mut removed: Vec<Range<usize>> = Vec::new();
         let mut added = table.select(&[])?;
+        let spool = Spool::new(Room { bytes: 0, ..room });
+        let mut parts: Vec<Vec<Part>> = table.columns().iter().map(|_| vec![]).collect();
         // Counted from the start of a piece, so that all pieces share them.
         let numbers = (0..table.rows().min(PIECE) as i64).collect();
         let numbers = Column::from_parts(ColumnData::Int64(numbers), None, table.rows().min(PIECE))?;
@@ -136,8 +158,8 @@ impl Change {
             let mut columns = Vec::new();
             for i in &self.reads {
                 fields.push(table.schema().fields[*i].clone());
-                columns.push(table.columns()[*i].slice(piece.clone())?);
             }
+            columns.extend(table.read_rows(&self.reads, std::slice::from_ref(&piece))?);
             fields.push(Field::new(&self.numbers, DataType::Int64, false));
             columns.push(numbers.slice(0..piece.len())?);
             let mut db = Database::default();
@@ -155,13 +177,17 @@ impl Change {
                 }
             }
             if !self.columns.is_empty() {
-                let old = table.select(&found)?;
-                let mut columns = old.columns().to_vec();
+                let mut columns = table.read_rows(&(0..table.columns().len()).collect::<Vec<_>>(), &found)?;
                 for (i, c) in self.columns.iter().enumerate() {
                     let values = rows.iter_mut().map(|r| std::mem::replace(&mut r[i + 1], Value::Null));
                     columns[*c] = Column::from_values(table.schema().fields[*c].ty, values)?;
                 }
                 added.append(&Table::new(table.schema().clone(), columns)?)?;
+                // `append` needs the space twice, and the rows found so far take some too.
+                if added.columns().iter().map(Column::heap_bytes).sum::<usize>() > room.bytes / 4 {
+                    spool.put_table(&added, &mut parts)?;
+                    added = table.select(&[])?;
+                }
             }
             // A range may go on in the next piece.
             if let (Some(l), Some(f)) = (removed.last_mut(), found.first())
@@ -171,8 +197,16 @@ impl Change {
                 found.remove(0);
             }
             removed.append(&mut found);
+            if removed.len().saturating_mul(BYTES_PER_RANGE) > room.bytes.max(SMALL) {
+                let m = "the rows to change lie in too many places for the memory; change fewer at once, in several statements";
+                return Err(Error::ResourceLimit(m.into()).into());
+            }
         }
         table.check_remove(&removed)?;
+        if parts.iter().any(|p| !p.is_empty()) {
+            spool.put_table(&added, &mut parts)?;
+            added = spool.table(table.schema().fields.clone(), parts, 1)?;
+        }
         Ok(Replacement { removed, added })
     }
 }
