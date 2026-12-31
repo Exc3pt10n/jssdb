@@ -309,16 +309,21 @@ const KINDS = ["linien", "saeulen", "balken"];
 /** Which chart is shown: what the reader chose, or what the model says. */
 const kindOf = (chosen, r) => [chosen.get("diagramm"), r.diagramm].find((k) => k === "tabelle" || KINDS.includes(k)) ?? "tabelle";
 
-function tableOf(r) {
+/** The browser takes seconds to lay out tens of thousands of lines, and nobody reads them all. */
+const LINES = 1000;
+
+/** The table of a report with at most `most` lines and the last one, which can be the sum. A hierarchy is always whole. */
+function tableOf(r, most = LINES) {
+  const data = r.hierarchie !== null || r.daten.length <= most + 1 ? r.daten : [...r.daten.slice(0, most), r.daten.at(-1)];
   const single = r.kennzahlen.length === 1;
   const top = el("tr", {}, ...r.zeilen.map((z) => head(z, { className: "links" })));
   for (const shown of r.werte) {
     for (const k of r.kennzahlen) top.append(head(!r.spalte ? k : single ? shown : `${shown} ${k}`));
   }
-  const lines = r.daten.map(([keys, cells, sum, , node]) =>
+  const lines = data.map(([keys, cells, sum, , node]) =>
     el("tr", { className: sum || node ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c) => el("td", { textContent: c }))));
   const table = el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines));
-  foldable(r.daten.map((d, i) => [lines[i], d]), r.hierarchie);
+  foldable(data.map((d, i) => [lines[i], d]), r.hierarchie);
   return table;
 }
 
@@ -350,9 +355,24 @@ function showReport(name, chosen, r) {
   $("aktionen").replaceChildren(...reportActions(name, chosen, r));
   if (!r.daten.length) return say("Der Bericht hat noch keine Daten.");
   const kind = kindOf(chosen, r);
-  const table = el("div", { className: "rahmen" }, tableOf(r));
-  $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r)]), table);
-  pin(table);
+  const table = el("div", { className: "rahmen" });
+  const count = (n) => n.toLocaleString("de-DE");
+  const more = el("button", { type: "button", textContent: `Weitere ${count(LINES)} Zeilen zeigen` });
+  const rest = el("p", { className: "leise" });
+  let most = LINES;
+  const draw = () => {
+    table.replaceChildren(tableOf(r, most));
+    pin(table);
+    const left = r.hierarchie !== null ? 0 : r.daten.length - most - 1;
+    if (left <= 0) return rest.remove();
+    rest.replaceChildren(`Zu sehen sind die ersten ${count(most)} von ${count(r.daten.length)} Zeilen und die letzte. Alle stehen in der Excel- und der CSV-Datei. `, more);
+  };
+  more.addEventListener("click", () => {
+    most += LINES;
+    draw();
+  });
+  $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r)]), rest, table);
+  draw();
 }
 
 const EMPTY = ["", ""];

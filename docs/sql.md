@@ -41,13 +41,13 @@ LIMIT n [OFFSET m]
   `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year', t)`,
   `TO_DATE('text', 'format')` and `TO_TIMESTAMP('text', 'format')` of constants, a date plus or
   minus days, the days between two dates, `t + INTERVAL '3' DAY` and, for constant dates, `MONTH` and `YEAR`.
-- `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals with fewer
-  places, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `x::type` means the same. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
+- `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `x::type` means the same. `BIGINT`, `VARCHAR`, `TEXT` and `BOOLEAN` are accepted only
   for a value that already has the type or for `NULL`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
 - `(SELECT ...)` as a value.
 - Window functions in `SELECT` and `ORDER BY`: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG(x [, rows])`, `LEAD(x [, rows])` and
   `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each with `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS UNBOUNDED PRECEDING])`.
+- `ROUND(x, places)` of i64 and decimals, the same as `CAST(x AS DECIMAL(18, places))`. With fewer places a half is rounded away from zero, as in PostgreSQL and DuckDB.
 - `LOWER(s)`, `UPPER(s)`.
 - `SUBSTRING(s FROM a FOR b)` or `SUBSTRING(s, a, b)`, the length being optional, for constant positions from 1.
 - `STRLEN(s)`, the length in bytes, and `REGEXP_REPLACE(s, 'pattern', 'replacement')`.
@@ -68,8 +68,8 @@ INSERT INTO table [(column, ...)] SELECT ...
 are one [append](storage-design.md) to the log. A server accepts it [if told to](server.md#writing). Tables from `--table` can only be read.
 
 - Columns that are not named become NULL. If one cannot be NULL, that is an error.
-- A value is converted as by `CAST` to the type of its column. What `CAST` refuses, such as f64 to i64 or a decimal with
-  more places than the column has, is an error; DuckDB rounds. In `VALUES`, a literal such as `0.5` or
+- A value is converted as by `CAST` to the type of its column. A decimal with more places than the column has is rounded;
+  what `CAST` refuses, such as f64 to i64, is an error, where DuckDB rounds. In `VALUES`, a literal such as `0.5` or
   `'2020-02-29'` fits a decimal or a date. In a `SELECT` it is an f64 or a text, so write `DATE '2020-02-29'`.
 - The query is any that is described above, also with `WITH` and `UNION`. It may read the table itself and sees its old rows.
 - Rows are stored in the order of `ORDER BY`, if there is one. Sorting by a column that is often filtered makes that

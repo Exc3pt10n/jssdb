@@ -2327,6 +2327,19 @@ kalendermonat  2026  2027
 }
 
 #[test]
+fn numbers_of_materials_are_no_amounts() {
+    let f = Folder::new("stock");
+    f.write("material.csv", "Material;Bezeichnung;Gruppe\n10010;Blech;Metall\n10020;Schraube;Metall\n10030;Lack;Farbe\n");
+    let out = f.ok(&["vorschlag", "@p", "@material.csv"]);
+    assert!(out.contains("Ich halte sie für Nummern"), "{out}");
+    assert!(f.read("p/tabellen/material.yaml").contains("schluessel: [material]"));
+    assert!(f.read("p/merkmale/material.yaml").contains("text: bezeichnung"));
+    f.write("zaehler.csv", "Zähler;Anlage\nA1;Presse\nA2;Presse\nB1;Ofen\nB2;Ofen\n");
+    f.ok(&["vorschlag", "@p", "@zaehler.csv"]);
+    assert!(!f.read("p/merkmale/zaehler.yaml").contains("text:"), "a machine is no name of a meter");
+}
+
+#[test]
 fn wrong_times_are_reported() {
     let f = calendar();
     let wrong = |text: &str, says: &str| {

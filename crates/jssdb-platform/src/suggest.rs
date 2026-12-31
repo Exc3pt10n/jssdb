@@ -78,6 +78,16 @@ fn names_something(name: &str) -> bool {
     THINGS.contains(&name) || name.split('_').any(|p| PARTS.contains(&p) || ["nr", "nummer", "schluessel"].iter().any(|e| p.ends_with(e)))
 }
 
+/// Whether whole numbers rather name something, as those of materials do: all have the same length,
+/// and they are unique in the first column or come again and again.
+fn looks_like_numbers_of_things(values: &[&str], distinct: usize, first: bool) -> bool {
+    let length = values.first().map_or(0, |v| v.trim().len());
+    let alike = values.iter().all(|v| v.trim().len() == length && v.trim().bytes().all(|b| b.is_ascii_digit()));
+    // Amounts such as 1000 and 2500 come again too, but they are round.
+    let round = values.iter().all(|v| v.trim().ends_with("00"));
+    alike && length >= 4 && values.len() >= 3 && (first && distinct == values.len() || !round && distinct > 1 && values.len() >= 5 * distinct)
+}
+
 /// Whether sums of a `Kennzahl` mean nothing.
 fn is_rate(name: &str) -> bool {
     const ENDS: [&str; 13] = [
@@ -498,7 +508,8 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
 
     // A table that only says more about one trait holds its master data.
     let master = (kind == Kind::State && key.len() == 1 && measures.is_empty() && !attributes.is_empty()).then(|| {
-        let text = attributes.iter().filter(|a| a.ty == Type::TEXT).max_by_key(|a| a.distinct);
+        // A name is rarely shared. What many have in common is a group.
+        let text = attributes.iter().filter(|a| a.ty == Type::TEXT && a.distinct * 2 > key[0].distinct).max_by_key(|a| a.distinct);
         let text = text.map_or(String::new(), |t| format!("text: {}\n", t.name));
         (key[0], format!("stammdaten: {name}\n{text}"))
     });
@@ -679,7 +690,11 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
 
         let plain = ty == Type::INTEGER;
         let known = p.traits.get(&raw).is_some_and(|t| t.ty == ty);
-        let is_trait = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || plain && names_something(&raw);
+        let sure = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || plain && names_something(&raw);
+        let is_trait = sure || plain && looks_like_numbers_of_things(&values, distinct, i == 0);
+        if is_trait && !sure {
+            questions.push(format!("In \"{}\" stehen lauter Zahlen mit gleich vielen Ziffern. Ich halte sie für Nummern, nicht für Mengen. Stimmt das?", heading.trim()));
+        }
         // The same name must mean the same everywhere.
         let clash = match is_trait {
             true => p.traits.get(&raw).is_some_and(|t| t.ty != ty) || is_measure(p, &raw),
@@ -716,6 +731,17 @@ mod tests {
             assert_eq!(name_of(text), name);
             assert!(is_name(name));
         }
+    }
+
+    #[test]
+    fn numbers_of_things_are_told_from_amounts() {
+        let is = |values: &[&str], first| {
+            let distinct = values.iter().collect::<std::collections::BTreeSet<_>>().len();
+            looks_like_numbers_of_things(values, distinct, first)
+        };
+        assert!(is(&["10010", "10020", "10030"], true) && is(&["4711", "4712"].repeat(5), false));
+        assert!(!is(&["10010", "10020", "10030"], false) && !is(&["1000", "2500"].repeat(5), false));
+        assert!(!is(&["900", "1200", "1500"], true) && !is(&["10", "12", "15"], true) && !is(&["-100", "-200", "-300"], true));
     }
 
     #[test]
