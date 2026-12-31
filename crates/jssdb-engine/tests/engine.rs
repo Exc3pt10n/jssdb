@@ -120,6 +120,24 @@ fn every_backend_and_every_choice_match_the_reference() {
 }
 
 #[test]
+fn recursive_tables_are_computed_for_every_backend() {
+    let (e, db) = (exploring_engine(), db(3000));
+    let p = plan("WITH RECURSIVE r AS (SELECT id FROM t WHERE id < 5 UNION ALL SELECT r.id + 100 FROM r WHERE r.id < 2000) SELECT sum(id) AS s, count(*) AS n FROM r", &db);
+    let want = execute(&p, &db, Backend::Reference, Limits::default());
+    assert!(want.is_ok());
+    for kind in KINDS {
+        if let Some((got, _)) = e.execute_on(kind, &p, &db).unwrap() {
+            assert!(agree(&Ok(got), &want), "{kind:?}");
+        }
+    }
+    (0..50).for_each(|_| assert!(agree(&e.execute(&p, &db).map(|r| r.0), &want)));
+    assert!(!e.predictions(&p, &db).is_empty());
+    // Limits count for what the recursion collects, too.
+    let few = Limits { max_bytes: 10_000 };
+    assert!(matches!(execute(&p, &db, Backend::Reference, few), Err(Error::ResourceLimit(_))));
+}
+
+#[test]
 fn appended_rows_are_seen_even_with_old_statistics() {
     let (e, mut db) = (engine(), db(2000));
     e.refresh(&db);

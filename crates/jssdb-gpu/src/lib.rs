@@ -131,6 +131,9 @@ impl GpuEngine {
     pub fn execute_with(&self, plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> Result<GpuOutcome> {
         cancel.check()?;
         let start = Instant::now();
+        if !plan.plan().recursions.is_empty() {
+            return Ok(GpuOutcome::Unsupported("recursion".into()));
+        }
         plan.check_dependencies(db)?;
         db.load_for(plan.root(), cancel)?;
         let program = match lower::lower(plan, db, &self.device.caps) {

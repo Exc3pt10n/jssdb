@@ -2,7 +2,7 @@
 //! LEB128 (signed ones zigzag-encoded) and strings are length-prefixed.
 
 use crate::*;
-use jssdb_types::{Error, Result};
+use jssdb_types::{Error, Meaning, Result};
 
 const MAGIC: &[u8; 4] = b"JQIR";
 
@@ -22,6 +22,15 @@ pub fn encode(plan: &Plan) -> Vec<u8> {
         w.0.extend(fp.to_le_bytes());
     }
     w.node(&plan.root);
+    if !plan.recursions.is_empty() {
+        w.uint(plan.recursions.len() as u64);
+        for r in &plan.recursions {
+            w.text(&r.name);
+            w.0.push(r.distinct.into());
+            w.node(&r.first);
+            w.node(&r.step);
+        }
+    }
     w.0
 }
 
@@ -37,10 +46,14 @@ pub fn decode(bytes: &[u8]) -> Result<Plan> {
     }
     let tables = r.many(|r| Ok((r.text()?, u64::from_le_bytes(r.array()?))))?;
     let root = r.node(0)?;
+    let recursions = match r.b {
+        [] => vec![],
+        _ => r.many(|r| Ok(Recursion { name: r.text()?, distinct: r.flag()?, first: r.node(0)?, step: r.node(0)? }))?,
+    };
     if !r.b.is_empty() {
         return err("trailing bytes after plan");
     }
-    Ok(Plan { tables, root })
+    Ok(Plan { tables, recursions, root })
 }
 
 struct Writer(Vec<u8>);
@@ -175,6 +188,17 @@ impl Writer {
             Expr::IsNull(a) => op(5, &[a]),
             Expr::ToF64(a) => op(6, &[a]),
             Expr::DatePart(p, a) => op(DATE_PARTS[*p as usize], &[a]),
+            Expr::Concat(a, b) => op(26, &[a, b]),
+            Expr::ToText(m, a) => {
+                self.0.push(27);
+                match m {
+                    Meaning::Plain => self.0.push(0),
+                    Meaning::Date => self.0.push(1),
+                    Meaning::Timestamp => self.0.push(2),
+                    Meaning::Decimal(scale) => self.0.extend([3, *scale]),
+                }
+                self.expr(a);
+            }
             Expr::Arith(o, a, b) => op(16 + *o as u8, &[a, b]),
             Expr::Compare(o, a, b) => op(32 + *o as u8, &[a, b]),
             Expr::If(c, a, b) => op(7, &[c, a, b]),
@@ -391,6 +415,16 @@ impl Reader<'_> {
         if let Some(f) = function {
             return Ok(Expr::Text(f, self.expr(depth + 1)?.into()));
         }
+        if tag == 27 {
+            let meaning = match self.byte()? {
+                0 => Meaning::Plain,
+                1 => Meaning::Date,
+                2 => Meaning::Timestamp,
+                3 => Meaning::Decimal(self.byte()?),
+                _ => return err("unknown meaning"),
+            };
+            return Ok(Expr::ToText(meaning, self.expr(depth + 1)?.into()));
+        }
         let mut sub = || self.expr(depth + 1).map(Box::new);
         if let Some(p) = DATE_PARTS.iter().position(|t| *t == tag) {
             return Ok(Expr::DatePart(DatePart::ALL[p], sub()?));
@@ -401,6 +435,7 @@ impl Reader<'_> {
             4 => Expr::Not(sub()?),
             5 => Expr::IsNull(sub()?),
             6 => Expr::ToF64(sub()?),
+            26 => Expr::Concat(sub()?, sub()?),
             7 => Expr::If(sub()?, sub()?, sub()?),
             16..=19 => Expr::Arith(ArithOp::ALL[tag as usize - 16], sub()?, sub()?),
             32..=37 => Expr::Compare(CmpOp::ALL[tag as usize - 32], sub()?, sub()?),

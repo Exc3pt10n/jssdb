@@ -1,0 +1,18 @@
+tabelle: hrp1001_roh
+art: rohdaten
+datei: daten/HRP1001.csv
+trennzeichen: ";"
+lieferung: vollstaendig      # jeder Auszug enthält alles und ersetzt den vorigen
+felder:
+  objekt_typ: {typ: text, spalte: OTYPE}
+  objekt: {typ: text, spalte: OBJID}
+  planvariante: {typ: text, spalte: PLVAR}
+  richtung: {typ: text, spalte: RSIGN}
+  art: {typ: text, spalte: RELAT}
+  status: {typ: text, spalte: ISTAT}
+  gueltig_ab: {typ: datum, spalte: BEGDA}
+  gueltig_bis: {typ: datum, spalte: ENDDA}
+  ziel_typ: {typ: text, spalte: SCLAS}
+  ziel: {typ: text, spalte: SOBID}
+  prozent: {typ: "dezimal(5,2)", spalte: PROZT}
+  zusatz: {typ: text, spalte: ADATANR}

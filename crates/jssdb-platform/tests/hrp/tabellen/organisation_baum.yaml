@@ -1,0 +1,7 @@
+# Jede Einheit unter der, die sie am Stichtag umfasst
+tabelle: organisation_baum
+art: bestand
+schluessel: [knoten, gueltig_ab]
+felder: [eltern, gueltig_bis]
+gilt: {von: gueltig_ab, bis: gueltig_bis}
+aus: umrechnungen/organisation_baum.sql

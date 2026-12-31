@@ -1,0 +1,9 @@
+# Alle Verknüpfungen aus HRP1001, zum Beispiel B 003: Einheit umfasst Planstelle
+tabelle: beziehungen
+art: bestand
+schluessel: [objekt_typ, objekt, richtung, art, ziel_typ, ziel, gueltig_ab]
+felder: [gueltig_bis, zusatz]
+kennzahlen:
+  prozent: {typ: "dezimal(5,2)", einheit: "%"}
+gilt: {von: gueltig_ab, bis: gueltig_bis}
+aus: umrechnungen/beziehungen.sql

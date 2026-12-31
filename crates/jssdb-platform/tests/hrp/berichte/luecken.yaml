@@ -1,0 +1,7 @@
+bericht: luecken
+titel: Lücken je Person
+sicht: abgleich
+stichtag: waehlbar
+zeilen: [person, qualifikation]
+aufriss: [organisation, orgeinheit, planstelle, stelle]
+kennzahlen: [verlangt, erfuellt, soll_stufe, ist_stufe]

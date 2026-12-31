@@ -60,7 +60,8 @@ function coloursOf(page, names) {
 const canvas = document.createElement("canvas").getContext("2d");
 function widthOf(text) {
   canvas.font = "12px system-ui, 'Segoe UI', sans-serif";
-  return canvas.measureText(text).width;
+  // The page shows digits that are all as wide as a 0.
+  return canvas.measureText(text.replace(/\d/g, "0")).width;
 }
 /** Shortened so that it fits. */
 function fitted(text, width) {
@@ -254,12 +255,17 @@ function draw(kind, plot, slots, width, open) {
     // The beginning of a time or number says something wrong, that of another name helps.
     const least = names.every((n) => /^-?\d/.test(n)) ? Math.min(most, span / 2) : Math.min(most, 60);
     const every = Math.max(1, Math.ceil((least + 12) / band));
-    along.forEach((name, i) => {
-      if (i % every) return;
+    // From the end, because the latest time matters most.
+    let free = Infinity;
+    along.forEach((_, k) => {
+      const i = along.length - 1 - k;
+      if (k % every) return;
       // At the edges a name stands beside its place rather than being cut off.
       const half = Math.min(widthOf(names[i]), band * every - 8) / 2;
-      const x = Math.max(half, Math.min(width - half, middle(i)));
-      back.append(text(x, height - 8, "middle", fitted(names[i], Math.max(2 * half, 24) + 1), name));
+      const x = Math.max(half + 4, Math.min(width - half - 4, middle(i)));
+      if (x + half + 4 > free) return;
+      free = x - half - 4;
+      back.append(text(x, height - 8, "middle", fitted(names[i], Math.max(2 * half, 24) + 1), along[i]));
     });
     if (kind === "linien") {
       series.forEach((s, k) => {

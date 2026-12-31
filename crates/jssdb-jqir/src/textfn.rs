@@ -1,6 +1,7 @@
 //! Functions on text. Their patterns are checked and compiled when they are built,
 //! so an expression can only hold working ones.
 
+use memchr::memmem::Finder;
 use jssdb_types::{DataType, Error, Result, Value};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -108,6 +109,8 @@ struct Part {
     text: String,
     /// Contains `_`.
     wild: bool,
+    /// Prepared once, which is worth it from a few rows on.
+    finder: Finder<'static>,
 }
 
 impl Part {
@@ -129,7 +132,7 @@ impl Part {
     /// What follows the first occurrence in `s`.
     fn after<'s>(&self, s: &'s str) -> Option<&'s str> {
         if !self.wild {
-            return s.find(self.text.as_str()).map(|i| &s[i + self.text.len()..]);
+            return self.finder.find(s.as_bytes()).map(|i| &s[i + self.text.len()..]);
         }
         s.char_indices().find_map(|(i, _)| self.strip_prefix(&s[i..]))
     }
@@ -137,17 +140,43 @@ impl Part {
 
 impl Like {
     pub fn new(pattern: &str) -> Self {
-        let part = |t: &str| Part { text: t.into(), wild: t.contains('_') };
+        let part = |t: &str| Part { text: t.into(), wild: t.contains('_'), finder: Finder::new(t).into_owned() };
         Like { pattern: pattern.into(), parts: pattern.split('%').map(part).collect() }
     }
     pub fn pattern(&self) -> &str {
         &self.pattern
     }
+    /// The longest text that every match contains. It is likely the rarest, too.
+    fn longest(&self) -> Option<&Part> {
+        self.parts.iter().filter(|p| !p.wild && !p.text.is_empty()).max_by_key(|p| p.text.len())
+    }
+    /// Can it `search`?
+    pub fn has_text(&self) -> bool {
+        self.longest().is_some()
+    }
+    /// Call `hit` with every row that matches, in order. Row `i` is `text[offsets[i]..offsets[i + 1]]`.
+    /// Needs `has_text`.
+    pub fn search(&self, text: &str, offsets: &[usize], mut hit: impl FnMut(usize)) {
+        let (Some(part), Some(end)) = (self.longest(), offsets.last()) else { return };
+        let only = matches!(&self.parts[..], [a, _, c] if a.text.is_empty() && c.text.is_empty());
+        let (mut row, mut from) = (0, offsets[0]);
+        while let Some(at) = part.finder.find(&text.as_bytes()[from..*end]) {
+            let at = from + at;
+            while offsets[row + 1] <= at {
+                row += 1;
+            }
+            // If the first one in this row reaches into the next row, so do all others.
+            let inside = at + part.text.len() <= offsets[row + 1];
+            if inside && (only || self.matches(&text[offsets[row]..offsets[row + 1]])) {
+                hit(row);
+            }
+            row += 1;
+            from = offsets[row];
+        }
+    }
     pub fn matches(&self, s: &str) -> bool {
         match &self.parts[..] {
             [all] => all.strip_prefix(s) == Some(""),
-            // `contains` is faster than `find`.
-            [a, b, c] if a.text.is_empty() && c.text.is_empty() && !b.wild => s.contains(b.text.as_str()),
             [first, middle @ .., last] => {
                 // Taking the first occurrence of each part leaves the most for the next ones.
                 let rest = first.strip_prefix(s).and_then(|s| middle.iter().try_fold(s, |s, p| p.after(s)));
@@ -278,6 +307,17 @@ mod tests {
             for s in &texts {
                 assert_eq!(like.matches(&s.iter().collect::<String>()), naive(&p, s), "{s:?} like {p:?}");
             }
+            // All of them in a row, after something that is not to be read.
+            let (mut all, mut offsets) = (String::from("aé"), vec![3]);
+            for s in &texts {
+                all.extend(s);
+                offsets.push(all.len());
+            }
+            all.push_str("éa");
+            let mut hits = vec![];
+            like.search(&all, &offsets, |i| hits.push(i));
+            let want: Vec<_> = (0..texts.len()).filter(|i| like.has_text() && naive(&p, &texts[*i])).collect();
+            assert_eq!(hits, want, "{p:?}");
         }
     }
 

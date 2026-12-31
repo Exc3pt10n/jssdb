@@ -1,0 +1,5 @@
+merkmal: person
+typ: text
+bezeichnung: "Person"
+stammdaten: personen
+text: person_name

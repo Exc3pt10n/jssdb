@@ -82,9 +82,9 @@ pub fn adds_floats(sql: &str, db: &Database) -> bool {
 pub fn output(sql: &str, db: &Database) -> Result<Vec<Field>, (usize, String)> {
     let q = jssdb_sql::compile(sql, db).map_err(|e| (e.line, e.to_string()))?;
     let plan = validate(q.plan.clone(), db).map_err(|e| (1, e.to_string()))?;
-    let mut fields = plan.output_schema().fields.clone();
-    fields.truncate(fields.len() - q.hidden);
-    Ok(fields)
+    let mut schema = plan.output_schema().clone();
+    q.strip_hidden(&mut schema, &mut []);
+    Ok(schema.fields)
 }
 
 /// `INSERT INTO table (columns) sql`, with positions of errors counted in `sql`.
