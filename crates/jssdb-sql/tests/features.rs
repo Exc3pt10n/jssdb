@@ -614,6 +614,33 @@ fn texts_that_double_fail_before_the_memory_ends() {
 }
 
 #[test]
+fn texts_become_numbers_and_dates() {
+    let one = |e: &str| rows(&format!("SELECT {e} AS v FROM t WHERE id = 1")).remove(0);
+    // The part behind the text keeps it from being a constant.
+    let cast = |text: &str, ty: &str| one(&format!("CAST('{text}' || substring(id::TEXT, 2) AS {ty})"));
+    for (text, ty, want) in [
+        (" 0042 ", "BIGINT", "42"), ("+7", "BIGINT", "7"), ("-12.345", "DECIMAL(10, 2)", "-12.35"), (".5", "DECIMAL(3, 0)", "1"),
+        ("-0.4", "DECIMAL(3, 0)", "0"), ("7", "DECIMAL(5, 2)", "7.00"), ("1e3", "DOUBLE", "1000.0"), ("2027-02-28", "DATE", "2027-02-28"),
+        ("2027-02-28 10:00", "TIMESTAMP", "2027-02-28 10:00:00"), ("TRUE", "BOOLEAN", "true"), ("0", "BOOLEAN", "false"),
+    ] {
+        assert_eq!(cast(text, ty), want, "{text} as {ty}");
+    }
+    let bad = [
+        ("", "BIGINT"), ("1.5", "BIGINT"), ("1,5", "DECIMAL(5, 1)"), ("1.2x", "DECIMAL(5, 1)"), ("1.é", "DECIMAL(5, 0)"), (".", "DECIMAL(5, 0)"),
+        ("9223372036854775808", "BIGINT"), ("9223372036854775807.5", "DECIMAL(18, 0)"), ("1e999", "DOUBLE"), ("2027-02-30", "DATE"),
+        ("28.02.2027", "DATE"), ("x", "TIMESTAMP"), ("maybe", "BOOLEAN"),
+    ];
+    for (text, ty) in bad {
+        let e = run(&db(), &format!("SELECT CAST('{text}' || substring(id::TEXT, 2) AS {ty}) FROM t WHERE id = 1")).unwrap_err();
+        assert!(e.to_string().starts_with(&format!("'{text}' is no ")), "{text} as {ty}: {e}");
+        assert_eq!(one(&format!("TRY_CAST('{text}' AS {ty})")), "NULL", "{text} as {ty}");
+    }
+    // Only rows that a query uses may fail.
+    assert_eq!(rows("SELECT CASE WHEN id = 1 THEN CAST('1' AS BIGINT) ELSE CAST(g AS BIGINT) END FROM t WHERE id = 1"), ["1"]);
+    assert_eq!(rows("SELECT CAST(NULLIF(g, g) AS BIGINT) FROM t WHERE id = 1"), ["NULL"]);
+}
+
+#[test]
 fn substrings() {
     let one = |e: &str| rows(&format!("SELECT {e} AS v FROM t WHERE id = 1")).remove(0);
     assert_eq!(one("substring('größer' FROM 3 FOR 2)"), "öß");

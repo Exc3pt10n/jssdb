@@ -41,9 +41,12 @@ LIMIT n [OFFSET m]
   `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year', t)`,
   `TO_DATE('text', 'format')` and `TO_TIMESTAMP('text', 'format')` of constants, a date plus or
   minus days, the days between two dates, `t + INTERVAL '3' DAY` and, for constant dates, `MONTH` and `YEAR`.
-- `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `x::type` means the same. `BIGINT` and `BOOLEAN` are accepted only
-  for a value that already has the type or for `NULL`.
+- `CAST(x AS DOUBLE)` for i64 and decimals, `CAST(x AS DECIMAL(digits, places))` for i64, for decimals, and for constants and text literals that fit exactly. `CAST` between dates and timestamps and of text literals to them. `x::type` means the same. Except for texts, `BIGINT` and `BOOLEAN`
+  are accepted only for a value that already has the type or for `NULL`.
 - `CAST(x AS VARCHAR)` or `TEXT` of every type: `2027-01-31`, `2027-01-31 10:00:00.25`, `1.50` for a decimal with two places, `true`, `1.0` and `1e+20` for f64.
+- `CAST(text AS type)` to `BIGINT`, `DOUBLE`, `DECIMAL`, `DATE`, `TIMESTAMP` and `BOOLEAN`, spaces around it aside. Too many decimal
+  places are rounded. A text that is no such value stops the query and is named in the message; `TRY_CAST` gives NULL instead.
+  Stricter than DuckDB: `1.5` is no `BIGINT`, a date has the form `2027-01-31`, a boolean is `true`, `t`, `1`, `false`, `f` or `0`.
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
 - `COALESCE(x, ...)` and `NULLIF(x, y)`.
 - `(SELECT ...)` as a value.
@@ -77,7 +80,7 @@ are one [append](storage-design.md) to the log. A server accepts it [if told to]
 
 - Columns that are not named become NULL. If one cannot be NULL, that is an error.
 - A value is converted as by `CAST` to the type of its column. A decimal with more places than the column has is rounded;
-  what `CAST` refuses, such as f64 to i64, is an error, where DuckDB rounds. In `VALUES`, a literal such as `0.5` or
+  what `CAST` refuses, such as f64 to i64, is an error, and so is a text for a number without a written `CAST`, where DuckDB rounds. In `VALUES`, a literal such as `0.5` or
   `'2020-02-29'` fits a decimal or a date. In a `SELECT` it is an f64 or a text, so write `DATE '2020-02-29'`.
 - The query is any that is described above, also with `WITH` and `UNION`. It may read the table itself and sees its old rows.
 - Rows are stored in the order of `ORDER BY`, if there is one. Sorting by a column that is often filtered makes that

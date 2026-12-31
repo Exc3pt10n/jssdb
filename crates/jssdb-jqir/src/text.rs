@@ -1,7 +1,7 @@
 //! Canonical S-expression encoding of JQIR. `parse(print(p)) == p`.
 
 use crate::*;
-use jssdb_types::{Error, Meaning, Result};
+use jssdb_types::{Error, Meaning, Reading, Result};
 use std::fmt::Write;
 
 #[derive(Debug)]
@@ -330,6 +330,22 @@ fn expr(s: &Sexp) -> Result<Expr> {
         ("date-to-text", [a]) => build::to_text(Meaning::Date, expr(a)?),
         ("timestamp-to-text", [a]) => build::to_text(Meaning::Timestamp, expr(a)?),
         ("decimal-to-text", [a, scale]) => build::to_text(Meaning::Decimal(scale.number()?), expr(a)?),
+        ("text-to-decimal" | "try-text-to-decimal", [a, scale]) => {
+            let meaning = Meaning::Decimal(scale.number()?);
+            build::from_text(Reading { ty: DataType::Int64, meaning, strict: !head.starts_with("try") }, expr(a)?)
+        }
+        (_, [a]) if head.contains("text-to-") => {
+            let (strict, name) = head.strip_prefix("try-").map_or((true, head), |h| (false, h));
+            let (ty, meaning) = match name.strip_prefix("text-to-") {
+                Some("i64") => (DataType::Int64, Meaning::Plain),
+                Some("date") => (DataType::Int64, Meaning::Date),
+                Some("timestamp") => (DataType::Int64, Meaning::Timestamp),
+                Some("f64") => (DataType::Float64, Meaning::Plain),
+                Some("bool") => (DataType::Bool, Meaning::Plain),
+                _ => return err(format!("unknown expression ({head})")),
+            };
+            build::from_text(Reading { ty, meaning, strict }, expr(a)?)
+        }
         ("byte-length", [a]) => build::text_fn(TextFn::ByteLength, expr(a)?),
         ("lower", [a]) => build::text_fn(TextFn::Lower, expr(a)?),
         ("upper", [a]) => build::text_fn(TextFn::Upper, expr(a)?),
@@ -391,6 +407,15 @@ fn show(e: &Expr) -> String {
             Meaning::Timestamp => format!("(timestamp-to-text {})", show(a)),
             Meaning::Decimal(scale) => format!("(decimal-to-text {} {scale})", show(a)),
         },
+        Expr::FromText(r, a) => {
+            let attempt = if r.strict { "" } else { "try-" };
+            match r.meaning {
+                Meaning::Plain => format!("({attempt}text-to-{} {})", r.ty, show(a)),
+                Meaning::Date => format!("({attempt}text-to-date {})", show(a)),
+                Meaning::Timestamp => format!("({attempt}text-to-timestamp {})", show(a)),
+                Meaning::Decimal(scale) => format!("({attempt}text-to-decimal {} {scale})", show(a)),
+            }
+        }
         Expr::Text(f, a) => match f {
             TextFn::ByteLength => format!("(byte-length {})", show(a)),
             TextFn::Lower => format!("(lower {})", show(a)),

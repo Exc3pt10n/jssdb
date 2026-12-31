@@ -5,7 +5,7 @@
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
 use jssdb_jqir::{build::*, *};
 use jssdb_storage::{Database, Table};
-use jssdb_types::{DataType, Error, Field, Meaning, Schema, Value};
+use jssdb_types::{DataType, Error, Field, Meaning, Reading, Schema, Value};
 
 struct Rng(u64);
 impl Rng {
@@ -77,6 +77,12 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
         DataType::Float64 if r.chance(20) => to_f64(expr(r, s, DataType::Int64, d)),
         DataType::Int64 if r.chance(10) => date_part(r.pick(DatePart::ALL), expr(r, s, DataType::Int64, d)),
         DataType::Int64 if r.chance(15) => text_fn(TextFn::ByteLength, expr(r, s, DataType::Utf8, d)),
+        // Mostly texts of numbers, so that not every query fails.
+        t if t != DataType::Utf8 && r.chance(6) => {
+            let meaning = if t == DataType::Int64 { r.pick(&[Meaning::Plain, Meaning::Plain, Meaning::Date, Meaning::Decimal(1)]) } else { Meaning::Plain };
+            let of = if r.chance(70) { to_text(meaning, expr(r, s, t, d)) } else { expr(r, s, DataType::Utf8, d) };
+            from_text(Reading { ty: t, meaning, strict: r.chance(50) }, of)
+        }
         DataType::Int64 | DataType::Float64 => {
             let op = if t == DataType::Int64 && !r.chance(15) {
                 r.pick(&[ArithOp::Add, ArithOp::Sub, ArithOp::Mul])
@@ -214,7 +220,7 @@ fn agree(a: &Result<QueryResult, Error>, b: &Result<QueryResult, Error>) -> bool
         (Ok(a), Ok(b)) => a.same_as(b),
         // Which of several failing rows is reported first is unspecified.
         (Err(a), Err(b)) => {
-            let data = |e: &Error| matches!(e, Error::Overflow | Error::DivisionByZero);
+            let data = |e: &Error| matches!(e, Error::Overflow | Error::DivisionByZero | Error::Unreadable(_));
             data(a) && data(b)
         }
         _ => false,
