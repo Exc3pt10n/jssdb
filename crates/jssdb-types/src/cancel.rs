@@ -30,6 +30,11 @@ impl Cancel {
         Instant::now().checked_add(limit).map_or_else(|| self.clone(), |end| self.with_deadline(end))
     }
 
+    /// The time until the deadline, if there is one.
+    pub fn time_left(&self) -> Option<Duration> {
+        self.deadline.map(|d| d.saturating_duration_since(Instant::now()))
+    }
+
     /// Cannot be undone, so once `check` has failed it keeps failing.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
@@ -63,7 +68,9 @@ mod tests {
         let c = Cancel::new();
         let long = c.with_timeout(Duration::from_secs(3600));
         assert_eq!((c.check(), long.check(), c.with_timeout(Duration::MAX).check()), (Ok(()), Ok(()), Ok(())));
+        assert!(c.time_left().is_none() && long.time_left().is_some_and(|t| t > Duration::from_secs(3000)));
         let over = long.with_deadline(Instant::now());
+        assert_eq!(over.time_left(), Some(Duration::ZERO));
         // A later deadline does not revive it, and the others do not notice.
         assert_eq!(over.with_timeout(Duration::from_secs(3600)).check(), Err(Error::DeadlineExceeded));
         assert_eq!((long.check(), over.check_at(1)), (Ok(()), Ok(())));

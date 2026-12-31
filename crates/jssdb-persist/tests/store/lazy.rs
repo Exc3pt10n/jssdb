@@ -103,7 +103,7 @@ fn codes_of_text_are_given_back_and_never_written() {
     let column = |s: &Store| s.database().table("t").unwrap().columns()[0].clone();
     let all = s.database().releasable_bytes();
     assert!(matches!(column(&s).data(), ColumnData::Utf8 { .. }) && column(&s).coded().is_none());
-    assert!(column(&s).code_text(2, &Cancel::new()).unwrap().is_some());
+    assert!(column(&s).code_text(2, usize::MAX, &Cancel::new()).unwrap().is_some());
     assert!(s.database().releasable_bytes() > all + 4000);
     s.checkpoint().unwrap();
     assert!(column(&s).coded().is_some());
@@ -112,10 +112,10 @@ fn codes_of_text_are_given_back_and_never_written() {
     column(&s).load().unwrap();
     assert!(matches!(column(&s).data(), ColumnData::Utf8 { .. }) && column(&s).coded().is_none());
     // A change that is checkpointed while there are codes.
-    column(&s).code_text(2, &Cancel::new()).unwrap();
+    column(&s).code_text(2, usize::MAX, &Cancel::new()).unwrap();
     s.append("t", &text(1)).unwrap();
     assert!(column(&s).coded().is_none());
-    column(&s).code_text(2, &Cancel::new()).unwrap();
+    column(&s).code_text(2, usize::MAX, &Cancel::new()).unwrap();
     s.checkpoint().unwrap();
     drop(s);
     let s = disk.open().unwrap();
@@ -141,7 +141,7 @@ fn random_histories_with_snapshots_match_a_model() {
                 t.columns().iter().filter(|_| r.below(4) == 0).for_each(|c| c.load().unwrap());
                 for c in t.columns().iter().filter(|c| c.is_loaded()) {
                     if r.below(4) == 0 {
-                        c.code_text(1, &Cancel::new()).unwrap();
+                        c.code_text(1, usize::MAX, &Cancel::new()).unwrap();
                     }
                     // Those made before a change must be gone.
                     let Some(coded) = c.coded() else { continue };

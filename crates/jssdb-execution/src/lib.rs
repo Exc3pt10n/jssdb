@@ -139,10 +139,10 @@ pub fn execute_with(
         Backend::Vectorized(o) => {
             let streamed = db.load_within(plan.root(), cancel)?;
             if streamed.is_empty() {
-                let plain = coded::prepare(plan.root(), db, o.threads(), &memory, cancel)?;
-                let (coded, start) = (db.with_codes(plan.root()), Instant::now());
+                let places = coded::prepare(plan.root(), db, o.threads(), &memory, cancel)?;
+                let (coded, start) = (db.with_codes(&places), Instant::now());
                 let rows = vectorized::run(plan, coded.as_ref().unwrap_or(db), &streamed, &memory, o, cancel)?;
-                plain.iter().for_each(|c| c.grouped_for(start.elapsed()));
+                coded::columns(&places, db).for_each(|c| c.grouped_for(start.elapsed()));
                 rows
             } else {
                 vectorized::run(plan, db, &streamed, &memory, o, cancel)?

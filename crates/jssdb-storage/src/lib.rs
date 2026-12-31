@@ -16,6 +16,7 @@ mod select;
 mod spool;
 mod stored;
 pub use chunks::{Chunk, Plain};
+pub use coded::Making;
 pub use jssdb_buffer::{Buffer, Text};
 #[doc(hidden)]
 pub use csv::{read_csv_as_with, read_csv_with};

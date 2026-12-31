@@ -2,7 +2,7 @@
 //! return the reference interpreter's rows, or fail when it fails. Plans also go
 //! through both serialisations. Set JSSDB_SEED / JSSDB_CASES to explore further.
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, collect, execute};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, collect, execute, execute_with};
 use jssdb_jqir::{build::*, *};
 use jssdb_storage::{Column, Database, Dictionary, LoadError, Room, Source, Table, Zones};
 use std::ops::Range;
@@ -342,11 +342,14 @@ fn campaign(part: u64) {
         }
         // From now on, text columns with few values have codes next to them.
         for c in db.tables().flat_map(|(_, t)| t.columns()) {
-            c.code_text(2, &Cancel::new()).unwrap();
+            c.code_text(2, usize::MAX, &Cancel::new()).unwrap();
         }
-        with_codes += u64::from(db.with_codes(v.root()).is_some());
+        // Queries choose the columns for which they use codes. In half of the cases all are read that way.
+        let all: Vec<_> = db.tables().flat_map(|(n, t)| (0..t.columns().len()).map(move |c| (n, c))).collect();
+        let all = if case % 2 == 0 { db.with_codes(&all) } else { None };
+        with_codes += u64::from(all.is_some());
         for (name, o) in backends {
-            let got = execute(&v, &db, Backend::Vectorized(o), limits);
+            let got = execute(&v, all.as_ref().unwrap_or(&db), Backend::Vectorized(o), limits);
             assert!(agree(&want, &got), "case {id} on {name}, with codes\n{}\nwant {want:?}\ngot {got:?}", print(&p));
         }
     }
@@ -618,10 +621,13 @@ fn large_input_paths_match_reference() {
     }
 }
 
-/// Text that queries group by for long gets codes, wherever in the plan the grouping is, and results stay the same.
+/// Text that queries group by for long gets codes, wherever in the plan the grouping is, unless it is also read in a
+/// way that is slower with them. Results stay the same.
 #[test]
 fn text_gets_codes_after_long_groupings() {
     const ROWS: i64 = 120_000;
+    const TOO_LITTLE: usize = 8;
+    let like = |e| Expr::Text(TextFn::Like(Arc::new(Like::new("%77%"))), Box::new(e));
     let fields = || vec![Field::new("s", DataType::Utf8, true), Field::new("t", DataType::Utf8, false), Field::new("n", DataType::Int64, false)];
     let row = |i: i64| {
         let s = if i % 11 == 0 { Value::Null } else { Value::Utf8(format!("text {}", i * 7919 % 50_000)) };
@@ -637,6 +643,14 @@ fn text_gets_codes_after_long_groupings() {
         (renamed().aggregate(vec![("y", col(1))], vec![agg("n", AggFunc::Count, None)]).sort(vec![SortKey { column: 1, descending: true, nulls_first: false }]).limit(9), [true, false]),
         (all().aggregate(vec![("s", col(1)), ("t", col(2))], vec![]).aggregate(vec![("t", col(1))], vec![agg("n", AggFunc::Count, None)]), [true, true]),
         (Node::Union { inputs: vec![renamed(), renamed()] }.aggregate(vec![("x", col(0))], vec![agg("n", AggFunc::Count, None)]), [false, true]),
+        // The text of a group may also be sorted by.
+        (all().aggregate(vec![("s", col(1))], n()).sort(vec![SortKey { column: 0, descending: false, nulls_first: false }]).limit(9), [true, false]),
+        // One of the columns, or the only one, is searched, compared with another, joined by or asked for its largest text.
+        (all().filter(like(col(1))).aggregate(vec![("s", col(1)), ("t", col(2))], vec![]), [false, true]),
+        (all().aggregate(vec![("s", col(1))], n()).filter(like(col(0))), [false, false]),
+        (all().filter(cmp(CmpOp::Lt, col(1), col(2))).aggregate(vec![("s", col(1))], n()), [false, false]),
+        (all().aggregate(vec![("s", col(1))], vec![agg("hi", AggFunc::Max, Some(col(2)))]), [true, false]),
+        (all().aggregate(vec![("t", col(2))], vec![agg("n", AggFunc::Count, Some(col(1))), agg("hi", AggFunc::Max, Some(col(2)))]), [false, false]),
         (all().aggregate(vec![], n()), [false, false]),
         (all().sort(vec![SortKey { column: 1, descending: false, nulls_first: true }]).limit(20), [false, false]),
     ];
@@ -645,7 +659,12 @@ fn text_gets_codes_after_long_groupings() {
         db.insert("t", Table::new(table.schema().clone(), table.columns().iter().map(|c| c.piece(0..c.len()).unwrap()).collect()).unwrap());
         let v = validate(p.into_plan(&db), &db).unwrap();
         let run = |db: &Database| execute(&v, db, Backend::Vectorized(VectorOptions::default().with_threads(3)), Limits::default()).unwrap();
-        let before = run(&db);
+        let limited = |db: &Database, mib: usize, seconds| {
+            let o = Backend::Vectorized(VectorOptions::default().with_threads(3));
+            let cancel = Cancel::new().with_timeout(std::time::Duration::from_secs(seconds));
+            execute_with(&v, db, o, Limits { max_bytes: mib << 20 }, &cancel)
+        };
+        let (before, with_little) = (run(&db), limited(&db, TOO_LITTLE, 1000));
         let codes = |db: &Database| [0, 1].map(|c| db.table("t").unwrap().columns()[c].coded().is_some());
         assert_eq!(codes(&db), [false; 2]);
         db.table("t").unwrap().columns()[..2].iter().for_each(|c| c.grouped_for(std::time::Duration::from_secs(60)));
@@ -654,7 +673,17 @@ fn text_gets_codes_after_long_groupings() {
         assert!(before.same_as(&run(&db)));
         assert_eq!(codes(&db), [false; 2]);
         db.set_room(usize::MAX);
-        assert!(before.same_as(&run(&db)));
+        // Nor if the time left might not suffice for a query of 60 seconds after it, or if there is too little memory on the way.
+        assert!(before.same_as(&limited(&db, 2048, 110).unwrap()));
+        assert_eq!(codes(&db), [false; 2]);
+        match limited(&db, TOO_LITTLE, 1000) {
+            Ok(got) => assert!(before.same_as(&got) && with_little.is_ok()),
+            Err(e) => assert_eq!(Some(e), with_little.err()),
+        }
+        assert_eq!(codes(&db), [false; 2]);
+        // That was a try, if any.
+        db.table("t").unwrap().columns()[..2].iter().for_each(|c| c.grouped_for(std::time::Duration::from_secs(60)));
+        assert!(before.same_as(&limited(&db, 2048, 1000).unwrap()));
         assert_eq!(codes(&db), want_codes, "{}", print(v.plan()));
         assert!(before.same_as(&run(&db)));
     }
