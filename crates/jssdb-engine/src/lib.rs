@@ -8,7 +8,7 @@ mod learned;
 
 pub use calibration::calibration_run;
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with, share};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with, recursions, share};
 use jssdb_gpu::{GpuEngine, GpuOutcome};
 use jssdb_jit::{JitEngine, JitOptions, JitOutcome};
 use jssdb_jqir::{Node, Plan, ValidatedPlan, build::scan, print, validate};
@@ -200,19 +200,22 @@ impl Engine {
         db: &Database,
         cancel: &Cancel,
     ) -> Result<(QueryResult, Trace)> {
+        self.run(running, plan, db, self.options.limits, cancel)
+    }
+
+    fn run(&self, running: usize, plan: &ValidatedPlan, db: &Database, limits: Limits, cancel: &Cancel) -> Result<(QueryResult, Trace)> {
         let threads = (self.options.threads / running.max(1)).max(1);
         cancel.check()?;
-        if let Some((plan, db)) = self.recursions(plan, db, threads, cancel)? {
-            return self.execute_beside(running, &plan, &db, cancel);
+        if let Some(p) = recursions(plan, db, self.vectorized(threads), limits, cancel)? {
+            return self.run(running, &p.plan, &p.db, p.limits, cancel);
         }
         let mut explored = false;
         let streamed = self.load(plan, db, cancel)?;
         let (better, e, on_gpu) = self.prepare(plan, db);
         let parts = repeated(&better, db, &self.stats.read().unwrap_or_else(PoisonError::into_inner));
-        let limits = self.options.limits;
-        if let Some((rest, with_parts)) = share(&better, &parts, db, self.vectorized(threads), limits, cancel)? {
-            match self.execute_beside(running, &rest, &with_parts, cancel) {
-                // The plan as written may need less memory.
+        if let Some(p) = share(&better, &parts, db, self.vectorized(threads), limits, cancel)? {
+            match self.run(running, &p.plan, &p.db, p.limits, cancel) {
+                // Without what is kept there is more room.
                 Err(Error::ResourceLimit(_)) => {}
                 done => return done,
             }
@@ -237,7 +240,7 @@ impl Engine {
             let limit = decision.time_limit();
             let start = Instant::now();
             let limited = limit.map_or_else(|| cancel.clone(), |l| cancel.with_timeout(l));
-            let attempt = self.attempt(backend, &better, split.as_ref(), db, threads, &limited);
+            let attempt = self.attempt(backend, &better, split.as_ref(), db, (threads, limits), &limited);
             let elapsed = start.elapsed();
             let a = &mut *self.adaptive();
             match attempt {
@@ -263,7 +266,7 @@ impl Engine {
                 // side. The plan as written must not fail because of that.
                 Err(Error::ResourceLimit(_)) if print(better.plan()) != print(plan.plan()) => {
                     a.learner.observe(decision, Outcome::Discarded { elapsed });
-                    let result = execute_with(plan, db, self.vectorized(threads), self.options.limits, cancel)?;
+                    let result = execute_with(plan, db, self.vectorized(threads), limits, cancel)?;
                     let execute = start.elapsed();
                     let trace = Trace {
                         backend, choice, estimated_rows: e.rows, one_time: Duration::ZERO, execute,
@@ -297,9 +300,13 @@ impl Engine {
         db: &Database,
         cancel: &Cancel,
     ) -> Result<Option<(QueryResult, Trace)>> {
+        self.run_on(kind, plan, db, self.options.limits, cancel)
+    }
+
+    fn run_on(&self, kind: BackendKind, plan: &ValidatedPlan, db: &Database, limits: Limits, cancel: &Cancel) -> Result<Option<(QueryResult, Trace)>> {
         cancel.check()?;
-        if let Some((plan, db)) = self.recursions(plan, db, self.options.threads, cancel)? {
-            return self.execute_on_with(kind, &plan, &db, cancel);
+        if let Some(p) = recursions(plan, db, self.vectorized(self.options.threads), limits, cancel)? {
+            return self.run_on(kind, &p.plan, &p.db, p.limits, cancel);
         }
         let streamed = self.load(plan, db, cancel)?;
         let (better, e, on_gpu) = self.prepare(plan, db);
@@ -308,7 +315,7 @@ impl Engine {
         if kind != BackendKind::Vectorized && split.is_none() {
             return Ok(None);
         }
-        Ok(match self.attempt(backend, &better, split.as_ref(), db, self.options.threads, cancel)? {
+        Ok(match self.attempt(backend, &better, split.as_ref(), db, (self.options.threads, limits), cancel)? {
             Attempt::Refused => None,
             Attempt::Done { result, one_time, execute } => {
                 let rows = result.rows.len() as u64;
@@ -320,17 +327,12 @@ impl Engine {
         })
     }
 
-    /// Compute what a plan needs before its root, on the backend that runs everything.
-    fn recursions(&self, plan: &ValidatedPlan, db: &Database, threads: usize, cancel: &Cancel) -> Result<Option<(ValidatedPlan, Database)>> {
-        jssdb_execution::recursions(plan, db, self.vectorized(threads), self.options.limits, cancel)
-    }
-
     /// What each backend is predicted to cost for a plan, in nanoseconds.
     /// Recursive parts are computed for that, since their size decides about the rest.
     pub fn predictions(&self, plan: &ValidatedPlan, db: &Database) -> Vec<Candidate> {
         if !plan.plan().recursions.is_empty() {
-            let computed = self.recursions(plan, db, self.options.threads, &Cancel::new());
-            return computed.ok().flatten().map_or(Vec::new(), |(plan, db)| self.predictions(&plan, &db));
+            let computed = recursions(plan, db, self.vectorized(self.options.threads), self.options.limits, &Cancel::new());
+            return computed.ok().flatten().map_or(Vec::new(), |p| self.predictions(&p.plan, &p.db));
         }
         // Whatever is wrong with the data, running the query will tell.
         let streamed = self.load(plan, db, &Cancel::new()).unwrap_or(false);
@@ -420,18 +422,18 @@ impl Engine {
         plan: &ValidatedPlan,
         split: Option<&Split>,
         db: &Database,
-        threads: usize,
+        (threads, limits): (usize, Limits),
         cancel: &Cancel,
     ) -> Result<Attempt> {
         let start = Instant::now();
         let (result, one_time) = match (b, split) {
             (BackendId::Vectorized { .. }, _) | (_, None) => {
-                (execute_with(plan, db, self.vectorized(threads), self.options.limits, cancel)?, Duration::ZERO)
+                (execute_with(plan, db, self.vectorized(threads), limits, cancel)?, Duration::ZERO)
             }
             (BackendId::Jit { .. }, Some(s)) => {
                 let o = JitOptions { threads };
                 match self.jit.execute_with(&s.aggregate, db, o, cancel)? {
-                    JitOutcome::Executed(r, stats) => (self.finish(s, r, threads, cancel)?, stats.compile_time),
+                    JitOutcome::Executed(r, stats) => (self.finish(s, r, threads, limits, cancel)?, stats.compile_time),
                     JitOutcome::Unsupported(_) => return Ok(Attempt::Refused),
                 }
             }
@@ -439,7 +441,7 @@ impl Engine {
                 let Ok(gpu) = &self.gpu else { return Ok(Attempt::Refused) };
                 match gpu.execute_with(&s.aggregate, db, cancel)? {
                     GpuOutcome::Done { result, timings: t } => {
-                        (self.finish(s, result, threads, cancel)?, t.compile + t.prepare + t.transfer)
+                        (self.finish(s, result, threads, limits, cancel)?, t.compile + t.prepare + t.transfer)
                     }
                     GpuOutcome::Unsupported(_) => return Ok(Attempt::Refused),
                     GpuOutcome::DeviceFailure(_) => {
@@ -454,12 +456,12 @@ impl Engine {
 
     /// Apply the operators above the aggregate to its result, with the same threads as
     /// the vectorized backend would. It starts them only if there are enough groups.
-    fn finish(&self, split: &Split, r: QueryResult, threads: usize, cancel: &Cancel) -> Result<QueryResult> {
+    fn finish(&self, split: &Split, r: QueryResult, threads: usize, limits: Limits, cancel: &Cancel) -> Result<QueryResult> {
         let Some(above) = &split.above else { return Ok(r) };
         let mut db = Database::default();
         db.insert(INNER, Table::from_rows(r.schema.fields, &r.rows)?);
         let plan = validate(above.clone(), &db)?;
-        execute_with(&plan, &db, self.vectorized(threads), self.options.limits, cancel)
+        execute_with(&plan, &db, self.vectorized(threads), limits, cancel)
     }
 }
 

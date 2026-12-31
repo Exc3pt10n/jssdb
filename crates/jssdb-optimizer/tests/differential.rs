@@ -407,8 +407,9 @@ fn shared_parts_keep_the_rows() {
             let vectorized = Backend::Vectorized(VectorOptions::default().with_threads(2).with_batch(64));
             let parts = repeated_eagerly(v, &db);
             let got = match share(v, &parts, &db, vectorized, Limits::default(), &Cancel::new()).unwrap() {
-                Some((rest, db)) => {
+                Some(p) => {
                     shared += 1;
+                    let (rest, db) = (p.plan, p.db);
                     assert_eq!(rest.output_schema(), v.output_schema(), "case {id}");
                     execute(&rest, &db, vectorized, Limits::default())
                 }

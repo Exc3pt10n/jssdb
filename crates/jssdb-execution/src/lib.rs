@@ -12,20 +12,29 @@ mod vectorized;
 mod workers;
 
 pub use gate::{Gate, Pass};
-pub use recursion::recursions;
+pub use recursion::{Prepared, recursions};
 pub use shared::share;
 pub use vectorized::{BATCH, SimdLevel, VectorOptions};
 pub use workers::spread;
 
 use jssdb_jqir::ValidatedPlan;
 use jssdb_storage::Database;
-use jssdb_types::{Cancel, Result, Schema, Value};
+use jssdb_types::{Cancel, Error, Result, Schema, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Upper bound on the memory that a query holds at any time, besides the tables and
     /// buffers of fixed size. While a large array grows, its old and new copy both count.
     pub max_bytes: usize,
+}
+
+impl Limits {
+    /// What is left when the query already holds `bytes`.
+    pub(crate) fn less(self, bytes: usize) -> Result<Limits> {
+        let left = self.max_bytes.checked_sub(bytes);
+        let error = || Error::ResourceLimit(format!("the query needs more than {} bytes of memory", self.max_bytes));
+        left.map(|max_bytes| Limits { max_bytes }).ok_or_else(error)
+    }
 }
 
 impl Default for Limits {
@@ -94,8 +103,8 @@ pub fn execute_with(
     cancel: &Cancel,
 ) -> Result<QueryResult> {
     cancel.check()?;
-    if let Some((plan, db)) = recursions(plan, db, backend, limits, cancel)? {
-        return execute_with(&plan, &db, backend, limits, cancel);
+    if let Some(p) = recursions(plan, db, backend, limits, cancel)? {
+        return execute_with(&p.plan, &p.db, backend, p.limits, cancel);
     }
     plan.check_dependencies(db)?;
     let memory = memory::Memory::new(limits);
