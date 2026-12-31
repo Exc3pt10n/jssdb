@@ -1,0 +1,7 @@
+planung: umsatzplanung
+basis: vertrieb
+merkmale: [region, warengruppe, monat]
+kennzahl: umsatz
+versionen: [plan]
+zeigen: {von: 202601, bis: 202712}
+planen: {von: 202701, bis: 202712}

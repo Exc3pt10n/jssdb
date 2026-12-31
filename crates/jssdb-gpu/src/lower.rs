@@ -285,6 +285,7 @@ impl<'a> Emitter<'a> {
             Expr::If(..) => return no("if"),
             Expr::DatePart(..) => return no("part of a date"),
             Expr::Concat(..) | Expr::ToText(..) => return no("making texts"),
+            Expr::FromText(..) => return no("reading texts"),
             Expr::Text(..) => return no("a text function"),
         })
     }

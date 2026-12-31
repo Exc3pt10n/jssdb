@@ -114,6 +114,8 @@ function plotsOf(kind, r) {
   const lines = r.daten.filter(([, , sum, level]) => !sum && !(level > 0));
   if (r.hierarchie !== null && !r.struktur) notes.push("Das Diagramm zeigt die oberste Ebene der Hierarchie.");
   const names = lines.map(([keys]) => keys.join(" · "));
+  // What each line is about, as pairs of a Merkmal and its value.
+  const rows = lines.map(([keys]) => keys.map((k, i) => [r.zeilen[i], k]));
   const count = r.kennzahlen.length;
   const drawn = r.kennzahlen.map((k, i) => [k, i]).filter(([, i]) => r.achsen[i] !== null);
   let plots;
@@ -121,14 +123,14 @@ function plotsOf(kind, r) {
     const axes = [...new Set(drawn.map(([, i]) => r.achsen[i]))];
     plots = axes.map((axis) => {
       const own = drawn.filter(([, i]) => r.achsen[i] === axis);
-      return { axis, title: own[0][0], along: names, of: "", series: own.map(([name, i]) => ({ name, shown: lines.map((l) => l[1][i]) })) };
+      return { axis, title: own[0][0], along: names, keys: rows, of: "", series: own.map(([name, i]) => ({ name, shown: lines.map((l) => l[1][i]) })) };
     });
   } else {
     plots = drawn.map(([title, i]) => {
       const cell = (l, w) => l[1][w * count + i];
       return kind === "balken"
-        ? { axis: r.achsen[i], title, along: names, of: r.spalte, series: r.werte.map((name, w) => ({ name, shown: lines.map((l) => cell(l, w)) })) }
-        : { axis: r.achsen[i], title, along: r.werte, of: r.zeilen.join(" · "), series: lines.map((l, n) => ({ name: names[n], shown: r.werte.map((_, w) => cell(l, w)) })) };
+        ? { axis: r.achsen[i], title, along: names, keys: rows, of: r.spalte, series: r.werte.map((name, w) => ({ name, keys: [[r.spalte, name]], shown: lines.map((l) => cell(l, w)) })) }
+        : { axis: r.achsen[i], title, along: r.werte, keys: r.werte.map((w) => [[r.spalte, w]]), of: r.zeilen.join(" · "), series: lines.map((l, n) => ({ name: names[n], keys: rows[n], shown: r.werte.map((_, w) => cell(l, w)) })) };
     });
   }
   plots = plots.flatMap((p) => byUnit(p, notes));
@@ -137,6 +139,9 @@ function plotsOf(kind, r) {
     // Such as a plan that nobody has begun.
     const filled = p.series.filter((s) => s.shown.some((v) => v !== ""));
     if (filled.length) p.series = filled;
+    // A bar of 0 cannot be seen, so its colour would be looked for in vain.
+    const seen = p.series.filter((s) => size(s) > 0);
+    if (kind !== "linien" && seen.length) p.series = seen;
     if (p.series.length > MAX_SERIES) {
       const kept = [...p.series].sort((a, b) => size(b) - size(a)).slice(0, MAX_SERIES);
       notes.push(`${p.title}: Das Diagramm zeigt die ${MAX_SERIES} größten von ${p.series.length}. Alle stehen in der Tabelle.`);
@@ -149,6 +154,10 @@ function plotsOf(kind, r) {
     }
     p.series.forEach((s) => { s.values = s.shown.map(number); });
   }
+  // An empty frame would only be in the way.
+  const missing = plots.filter((p) => p.series.every((s) => s.values.every((v) => v === null)));
+  if (missing.length) notes.push(`Ohne Werte: ${[...new Set(missing.map((p) => p.title))].join(", ")}.`);
+  plots = plots.filter((p) => !missing.includes(p));
   // Plots of the same thing get the same scale, or a plan would look as large as what it plans.
   for (const p of plots) {
     const all = plots.filter((o) => o.axis === p.axis).flatMap((o) => o.series.flatMap((s) => s.values)).filter((v) => v !== null);
@@ -164,20 +173,20 @@ tip.setAttribute("role", "status");
 document.body.append(tip);
 
 /** Show all series at a place along the axis, beside the point `x`, `y` of the window. */
-function showTip(plot, slots, i, x, y) {
+function showTip(plot, slots, i, x, y, help) {
   const rows = plot.series.map((s, n) => {
     const key = el("i", { className: `reihe r${slots[n]}` });
     return el("div", {}, key, el("b", { textContent: s.shown[i] || "–" }), plot.series.length > 1 ? ` ${s.name}` : "");
   });
-  tip.replaceChildren(el("p", { textContent: plot.along[i] }), ...rows);
+  tip.replaceChildren(el("p", { textContent: plot.along[i] }), ...rows, ...(help ? [el("p", { className: "hilfe", textContent: help })] : []));
   tip.hidden = false;
   const box = tip.getBoundingClientRect();
   tip.style.left = `${x + 14 + box.width > innerWidth ? Math.max(4, x - 14 - box.width) : x + 14}px`;
   tip.style.top = `${Math.max(4, Math.min(y - 10, innerHeight - box.height - 4))}px`;
 }
 
-/** One plot, `width` pixels wide or more if its bars need that. */
-function draw(kind, plot, slots, width) {
+/** One plot, `width` pixels wide or more if its bars need that. `open` is called with what the reader wants to know more about. */
+function draw(kind, plot, slots, width, open) {
   const { along, series, ticks } = plot;
   const [low, high] = [ticks[0], ticks.at(-1)];
   const flat = kind === "balken";
@@ -219,7 +228,7 @@ function draw(kind, plot, slots, width) {
         if (v === null) return;
         const [a, b] = [Math.min(x(0), x(v)), Math.max(x(0), x(v))];
         const y = i * band + 6 + k * (thick + 2);
-        marks.append(svg("path", { d: bar(a, y, b - a, thick, v < 0 ? "left" : "right"), class: `fuellung r${slots[k]}` }));
+        marks.append(svg("path", { d: bar(a, y, b - a, thick, v < 0 ? "left" : "right"), class: `fuellung r${slots[k]}`, "data-reihe": k }));
         if (n === 1) marks.append(text(v < 0 ? a - 5 : b + 5, y + thick / 2 + 4, v < 0 ? "end" : "start", s.shown[i]));
       });
     });
@@ -277,7 +286,7 @@ function draw(kind, plot, slots, width) {
         if (v === null) return;
         const [a, b] = [Math.min(y(0), y(v)), Math.max(y(0), y(v))];
         const x = middle(i) - (n * (thick + 2) - 2) / 2 + k * (thick + 2);
-        marks.append(svg("path", { d: bar(x, a, thick, b - a, v < 0 ? "bottom" : "top"), class: `fuellung r${slots[k]}` }));
+        marks.append(svg("path", { d: bar(x, a, thick, b - a, v < 0 ? "bottom" : "top"), class: `fuellung r${slots[k]}`, "data-reihe": k }));
       }));
     }
     place = (i) => {
@@ -289,53 +298,83 @@ function draw(kind, plot, slots, width) {
     at = (x) => (kind === "linien" ? Math.round((x - left) / band) : Math.floor((x - left) / band));
   }
   // Behind bars, but before lines, where the points belong on top.
-  const image = svg("svg", { width, height, tabindex: 0, role: "img", "aria-label": `${plot.title}${plot.of ? ` nach ${plot.of}` : ""}. Mit den Pfeiltasten gehst du durch die Werte.` },
+  const image = svg("svg", { width, height, tabindex: 0, role: "img", "aria-label": `${plot.title}${plot.of ? ` nach ${plot.of}` : ""}. Mit den Pfeiltasten gehst du durch die Werte.${open ? " Die Eingabetaste filtert den Bericht danach." : ""}`, class: open ? "offen" : "" },
     back, ...(kind === "linien" ? [marks, hover] : [hover, marks]));
   let now = -1;
-  const go = (i, x, y) => {
+  // Where a finger has been already. The first touch shows the values, the second one opens them.
+  let touched = -1;
+  const go = (i, x, y, help) => {
     now = Math.max(0, Math.min(along.length - 1, i));
     place(now);
     const box = hover.lastChild.getBoundingClientRect();
-    showTip(plot, slots, now, x ?? box.right, y ?? box.top + 10);
+    showTip(plot, slots, now, x ?? box.right, y ?? box.top + 10, open && help);
   };
   const leave = () => { now = -1; hover.replaceChildren(); tip.hidden = true; };
-  image.addEventListener("pointermove", (e) => {
+  const under = (e) => {
     const box = image.getBoundingClientRect();
-    go(at(e.clientX - box.left, e.clientY - box.top), e.clientX, e.clientY);
+    return at(e.clientX - box.left, e.clientY - box.top);
+  };
+  image.addEventListener("pointermove", (e) => {
+    if (e.pointerType !== "touch") go(under(e), e.clientX, e.clientY, "Klicken filtert den Bericht danach.");
   });
-  image.addEventListener("pointerleave", leave);
-  image.addEventListener("blur", leave);
+  image.addEventListener("pointerleave", (e) => { if (e.pointerType !== "touch") leave(); });
+  image.addEventListener("blur", () => { touched = -1; leave(); });
+  image.addEventListener("click", (e) => {
+    const i = Math.max(0, Math.min(along.length - 1, under(e)));
+    if (e.pointerType === "touch" && touched !== i) {
+      touched = i;
+      image.focus({ preventScroll: true });
+      return go(i, e.clientX, e.clientY, "Noch einmal tippen filtert den Bericht danach.");
+    }
+    const mark = e.target.dataset.reihe;
+    open?.([...plot.keys[i], ...(mark === undefined ? [] : series[mark].keys ?? [])]);
+  });
   image.addEventListener("keydown", (e) => {
     const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
     if (e.key === "Escape") leave();
+    if (e.key === "Enter" && now >= 0) open?.(plot.keys[now]);
     if (!step) return;
     e.preventDefault();
-    go(now < 0 ? 0 : now + step);
+    go(now < 0 ? 0 : now + step, undefined, undefined, "Die Eingabetaste filtert den Bericht danach.");
   });
   return image;
 }
 
-/** The charts of a report. `page` is what colours are remembered for. */
-function chart(kind, page, r) {
+/** Which of its figures a tile shows, by `one`. */
+const picked = new Map();
+
+/** The charts of a report. `page` is what colours are remembered for. With `one` more than two charts take turns. */
+function chart(kind, page, r, { open, one } = {}) {
   const { plots, notes } = plotsOf(kind, r);
   const box = el("div", { className: "diagramme" });
+  const turns = one !== undefined && plots.length > 2;
+  const select = el("select", { className: "kennzahl", ariaLabel: "Kennzahl im Diagramm" }, ...plots.map((p) => el("option", { textContent: p.title })));
+  if (turns) box.append(select);
   const drawings = plots.map((plot) => {
     const slots = coloursOf(JSON.stringify([page, plot.of]), plot.series.map((s) => s.name));
     const legend = el("ul", { className: "legende", hidden: plot.series.length < 2 },
       ...plot.series.map((s, k) => el("li", {}, el("i", { className: `${kind === "linien" ? "reihe" : "feld"} r${slots[k]}` }), s.name)));
     const place = el("div", { className: "flaeche" });
-    box.append(el("figure", {}, el("figcaption", { textContent: plot.of || plot.series.length === 1 ? plot.title : "" }), legend, place));
-    return [plot, slots, place];
+    const figure = el("figure", {}, el("figcaption", { textContent: !turns && (plot.of || plot.series.length === 1) ? plot.title : "" }), legend, place);
+    box.append(figure);
+    return [plot, slots, place, figure];
   });
+  if (turns) {
+    const known = plots.findIndex((p) => p.title === picked.get(one));
+    select.selectedIndex = Math.max(0, known);
+    const show = () => drawings.forEach(([, , , figure], i) => { figure.hidden = i !== select.selectedIndex; });
+    select.addEventListener("change", () => { picked.set(one, select.value); show(); });
+    show();
+  }
   box.append(...notes.map((n) => el("p", { className: "leise", textContent: n })));
   let width = 0;
   // Called once it is on the page, too.
   new ResizeObserver(() => {
-    const room = drawings[0]?.[2].clientWidth;
+    const room = drawings.find(([, , , figure]) => !figure.hidden)?.[2].clientWidth;
     if (!room || Math.abs(room - width) < 2) return;
     width = room;
     tip.hidden = true;
-    for (const [plot, slots, place] of drawings) place.replaceChildren(draw(kind, plot, slots, width));
+    for (const [plot, slots, place] of drawings) place.replaceChildren(draw(kind, plot, slots, width, open));
   }).observe(box);
   return box;
 }

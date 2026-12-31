@@ -1,0 +1,9 @@
+tabelle: kunden_roh
+art: rohdaten
+datei: "daten/Kunden.csv"
+trennzeichen: ";"
+dezimalzeichen: ","
+felder:
+  kunde: {typ: text, spalte: "Kunde"}
+  name: {typ: text, spalte: "Name"}
+  region: {typ: text, spalte: "Region"}

@@ -466,3 +466,15 @@ fn rows_that_hold_for_a_time_are_recognized() {
     let (_, said) = propose("auftrag", "Auftrag;Bestelldatum;Lieferdatum;Wert\nA;2026-04-01;2026-04-05;100,5\nB;2026-02-01;;200,5\n");
     assert!(!said.contains("Gilt eine Zeile"), "{said}");
 }
+
+#[test]
+fn a_dashboard_without_a_day_or_charts_is_pointed_out() {
+    let f = Hr::new();
+    // The format that people look for is the default.
+    f.change("tabellen/hrp1001_roh.yaml", "trennzeichen", "datumsformat: JJJJMMTT\ntrennzeichen");
+    assert!(!f.app(&["pruefen"]).unwrap().contains("Hinweis"));
+    f.change("uebersichten/qualifikation.yaml", "stichtag: waehlbar\n", "");
+    f.change("berichte/verlauf.yaml", "diagramm: {art: linien, kennzahlen: [grad]}\n", "");
+    let out = f.app(&["pruefen"]).unwrap();
+    assert!(out.contains("die Übersicht nicht") && out.contains("diagramm: {art: linien, kennzahlen: [grad]}"), "{out}");
+}
