@@ -1160,7 +1160,7 @@ fn the_page_shows_what_runs_did() {
     assert!(ask("POST", "/api/ausfuehren", "tabelle=absatz_roh").contains("200 OK"));
     assert_ne!(state(), before);
     let all = ask("GET", "/api/laeufe", "");
-    assert!(all.contains("\"anlass\":\"Seite\"") && all.contains("neu eingelesen"), "{all}");
+    assert!(all.contains("\"anlass\":\"Seite, nur absatz_roh\"") && all.contains("neu eingelesen"), "{all}");
     assert!(ask("GET", "/api/laeufe?anzahl=1", "").contains("\"mehr\":true"));
     assert!(ask("POST", "/api/ausfuehren", "tabelle=nichts").contains("'nichts' gibt es im Modell nicht"));
 

@@ -56,8 +56,8 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
     if let Some(text) = mark {
         fs::write(new.join(MARK), text).map_err(|e| failed(new, &e))?;
     }
-    let access = Path::new("zugang").join(crate::connect::FILE);
-    let left_out = [Path::new(DATABASE), Path::new(".git"), Path::new(MARK), &access].map(|p| outer.join(p));
+    let secret = [crate::connect::FILE, crate::notify::FILE, crate::notify::TOLD].map(|f| Path::new("zugang").join(f));
+    let left_out = [Path::new(DATABASE), Path::new(".git"), Path::new(MARK), &secret[0], &secret[1], &secret[2]].map(|p| outer.join(p));
     copy_files(outer, new, &left_out)?;
     let dir = new.join(DATABASE);
     let store = |e: jssdb_persist::Error| failed(&dir, &e);

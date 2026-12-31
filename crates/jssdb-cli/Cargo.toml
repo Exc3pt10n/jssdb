@@ -35,3 +35,4 @@ path = "src/main.rs"
 [dev-dependencies]
 postgres = { version = "0.19", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }

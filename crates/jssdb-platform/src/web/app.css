@@ -185,6 +185,8 @@ td.kommentiert { background: linear-gradient(225deg, var(--akzent) 7px, transpar
 .laeufe .fehler { color: var(--fehler); }
 .laeufe .rahmen + .lauf { margin-top: 8px; }
 .laeufe > p { margin: 0 0 8px; }
+.nachrichten { margin-top: 12px; }
+.nachrichten p { margin: 0 0 2px; }
 #aktionen a, .laeufe a { color: var(--akzent); }
 .laeufe .karte { background: var(--flaeche); border: 1px solid var(--akzent); border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; }
 .laeufe .karte p { margin: 4px 0 0; }

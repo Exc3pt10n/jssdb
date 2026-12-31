@@ -100,6 +100,7 @@ dezimalzeichen: ","          # sonst "."
 datumsformat: TT.MM.JJJJ     # sonst JJJJ-MM-TT oder 20270131; auch TT/MM/JJJJ, MM/TT/JJJJ; Monate: MM.JJJJ, MM/JJJJ, JJJJ-MM
 zeichensatz: windows-1252    # sonst utf-8
 falsche_zeilen: aussortieren # sonst abbrechen; aussortierte stehen in plattform_fehler
+hoechstens_alt: 26 Stunden    # freiwillig: meldet, wenn so lange nichts Neues kam
 felder:
   datum: datum
   produkt: {typ: text, spalte: "Produkt-Nr"}   # spalte: Überschrift in der Datei
