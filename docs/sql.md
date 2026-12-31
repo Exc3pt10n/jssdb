@@ -264,7 +264,7 @@ other columns the query reads, so that results do not change from run to run, bu
   NULL and the subquery refers outwards, all rows that agree in the other keys are compared one by one.
 - An error in a subquery is reported even if no row needs its result.
 
-**WITH** gives a subquery a name. It is compiled anew wherever it is used, so using it twice computes it twice. A
+**WITH** gives a subquery a name. It is compiled anew wherever it is used, but the same work is [done once](optimizer-design.md#rewrites) if that pays. A
 definition may use those before it, and hides a table of the same name. One that is never used is not checked.
 
 **Aggregates.** `AVG(x)` is the exact sum of x converted to f64, rounded once, divided by

@@ -8,14 +8,14 @@ mod learned;
 
 pub use calibration::calibration_run;
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with, share};
 use jssdb_gpu::{GpuEngine, GpuOutcome};
 use jssdb_jit::{JitEngine, JitOptions, JitOutcome};
 use jssdb_jqir::{Node, Plan, ValidatedPlan, build::scan, print, validate};
 use jssdb_optimizer::{
     Advisor, AdvisorConfig, BackendId, BackendKind, CalibrationConfig, CalibrationReport, Candidate,
     Choice, Estimate, Learner, LearnerConfig, ModelStore, Outcome, Recommendation, Record,
-    Statistics, TableStatistics, TelemetryLog, calibrate, estimate, unpruned_features, rewrite,
+    Statistics, TableStatistics, TelemetryLog, calibrate, estimate, unpruned_features, repeated, rewrite,
 };
 use jssdb_storage::{Database, Table};
 use jssdb_types::{Cancel, Error, Result};
@@ -208,6 +208,15 @@ impl Engine {
         let mut explored = false;
         self.load(plan, db, cancel)?;
         let (better, e, on_gpu) = self.prepare(plan, db);
+        let parts = repeated(&better, db, &self.stats.read().unwrap_or_else(PoisonError::into_inner));
+        let limits = self.options.limits;
+        if let Some((rest, with_parts)) = share(&better, &parts, db, self.vectorized(threads), limits, cancel)? {
+            match self.execute_beside(running, &rest, &with_parts, cancel) {
+                // The plan as written may need less memory.
+                Err(Error::ResourceLimit(_)) => {}
+                done => return done,
+            }
+        }
         let split = Split::new(&better, db);
         // What is fastest with all threads need not be so with a few. So each number of
         // threads that makes a difference learns for itself.

@@ -6,12 +6,14 @@ mod gate;
 mod kernels;
 mod memory;
 mod recursion;
+mod shared;
 mod reference;
 mod vectorized;
 mod workers;
 
 pub use gate::{Gate, Pass};
 pub use recursion::recursions;
+pub use shared::share;
 pub use vectorized::{BATCH, SimdLevel, VectorOptions};
 pub use workers::spread;
 
