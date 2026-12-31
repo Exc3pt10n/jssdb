@@ -253,6 +253,26 @@ fn the_documented_example_works() {
 }
 
 #[test]
+fn documented_sources_fit_the_format() {
+    for text in [include_str!("../../../docs/platform.md"), include_str!("../src/skill.md")] {
+        let text = text.replace("\r\n", "\n");
+        let block = text.split("```yaml\n").find(|b| b.contains("\nquelle: erp")).unwrap().split("```").next().unwrap();
+        let f = Folder::new("source_example");
+        f.write("p/tabellen/auftrag_roh.yaml", block);
+        f.write("p/abfragen/auftrag_roh.sql", "SELECT 1");
+        f.ok(&["pruefen", "@p"]);
+        f.write("p/zugang/quellen.yaml", "{\"erp\": {adresse: \"postgresql://a@b/c\", passwort: geheim123}}");
+        let a = ask_tools(&f, &[], &[("modell", "", ""), ("datei", "name", "abfragen/auftrag_roh.sql"), ("datei", "name", "zugang/quellen.yaml")]);
+        assert!(a[0].0.contains("auftrag_roh, Rohdaten aus der Datenbank 'erp', abfragen/auftrag_roh.sql") && a[1].1, "{a:?}");
+        assert!(!a[2].1 && a.iter().all(|a| !a.0.contains("geheim123")), "{a:?}");
+        f.change("p/tabellen/auftrag_roh.yaml", "neu_ab: geaendert_am", "neu_ab: geandert_am");
+        assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("meinst du 'geaendert_am'?"));
+        f.change("p/tabellen/auftrag_roh.yaml", "neu_ab: geandert_am", "falsche_zeilen: aussortieren");
+        assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("'ueberlappung' braucht 'neu_ab'"));
+    }
+}
+
+#[test]
 fn assistants_get_a_guide_whose_examples_work() {
     const GUIDE: &str = ".agents/skills/jssdb-modell/SKILL.md";
     let f = Folder::new("guide");
