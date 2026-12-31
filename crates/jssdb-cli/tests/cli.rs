@@ -36,7 +36,11 @@ fn the_example_of_the_installer_gives_the_sums_in_its_guide() {
         std::fs::create_dir_all(to).unwrap();
         for e in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
             let to = to.join(e.file_name());
-            if e.path().is_dir() { copy(&e.path(), &to) } else { drop(std::fs::copy(e.path(), to).unwrap()) }
+            if e.path().is_dir() {
+                copy(&e.path(), &to);
+            } else {
+                std::fs::copy(e.path(), to).unwrap();
+            }
         }
     }
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/windows");
