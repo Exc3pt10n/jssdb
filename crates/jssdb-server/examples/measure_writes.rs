@@ -63,6 +63,7 @@ fn main() -> AnyResult<()> {
     let columns = columns.into_iter().map(|d| Column::from_parts(d, None, rows)).collect::<Result<_, _>>()?;
     let mut table = Table::new(Schema::new(fields), columns)?;
     table.encode_text("t");
+    table.narrow_numbers("t");
     let mut store = Store::open(dir)?;
     store.create_table("t", table)?;
 

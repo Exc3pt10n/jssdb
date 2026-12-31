@@ -1,6 +1,6 @@
 # Storage
 
-Tables are sets of in-memory columns: `Vec<i64>`, `Vec<f64>`, bitmaps for bool,
+Tables are sets of in-memory columns: 8 bytes per number or [fewer](#narrow-numbers), bitmaps for bool,
 and offsets plus bytes for text. A validity bitmap exists only if a column has NULLs.
 
 Each column records its NULL count, minimum and maximum. Integer and float columns also
@@ -21,6 +21,30 @@ This is a static rule based on the data. It does not look at the workload, and n
 converted back.
 
 Not used by codes yet: join keys, multi-column groups and `min`/`max`, which read the strings.
+
+## Narrow numbers
+
+Most numbers need far fewer than 8 bytes. `narrow_numbers` stores a column of integers, dates or decimals as
+distances from a base, in 1, 2 or 4 bytes, whichever holds the range from minimum to maximum. A float column whose values are
+decimal numbers with up to 6 places becomes such integers too: 12.34 is kept as 1234, if 1234 / 100 gives back exactly
+the same bits. One NaN, infinity, -0.0 or value like 1/3 leaves the whole column plain. Type, schema and all
+results stay the same.
+
+It happens where text is encoded: when a file is loaded, for `CREATE TABLE ... AS`, for tables that the platform builds, and for every table when a
+database is opened. A table filled by many small inserts starts plain. From 65,536 rows on, its columns become narrow when they next have to
+move to a larger array.
+
+- **NULL.** The slot of a NULL holds 0, so 0 must be within reach of the base. Large numbers in a narrow range stay plain if there are NULLs.
+- **Timestamps** count microseconds, so 4 bytes span only 71 minutes and most such columns stay plain.
+- **Appending** a value out of reach writes the column anew with another base or width, or as plain numbers. The base leaves the unused
+  room on both sides, so a slowly growing range needs that rarely. Older versions of the table keep the old form.
+- **One width per column**, not per block. A single outlier can cost a column its small form. In return every backend reads
+  row `i` with one addition.
+- **On disk nothing changed.** Files and log hold 8 bytes per number, so older databases open and older versions of JSSDB can read new ones.
+
+The vectorized backend decodes a batch when an expression reads the column, and only the selected rows if they are few. JIT kernels
+read the codes directly. For the GPU, columns are decoded while they are uploaded, so they take 8 bytes per row there. The
+cost model and the layout advice count 8 bytes as before. [Measurements](performance-results.md#narrow-numbers).
 
 ## Loading CSV
 
@@ -338,5 +362,5 @@ checkpoint and open.
 ## Next
 
 1. Sorted projections, which make zone maps effective on more columns.
-2. Narrow integers, to cut memory traffic in scans.
+2. Dictionary codes in 1 or 2 bytes, and text offsets in 4.
 3. Choosing representations from observed queries, with a budget and invalidation rule.

@@ -58,6 +58,7 @@ pub fn calibration_run(engine: &Engine, rows: usize) -> Result<CalibrationReport
         db.insert(name, table(rows.max(1)));
     }
     db.encode_text();
+    db.narrow_numbers();
     engine.refresh(&db);
     for q in names.iter().flat_map(|n| queries(n)) {
         let plan = validate(q.into_plan(&db), &db)?;

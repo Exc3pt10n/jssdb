@@ -4,7 +4,7 @@
 //! may differ between two uses of one kernel is kept outside, in `Lowered`.
 
 use jssdb_jqir::{AggFunc, ArithOp, CmpOp, Expr, Node, ValidatedPlan};
-use jssdb_storage::{Column, ColumnData, Database, Table, ZONE_ROWS, Zones};
+use jssdb_storage::{Narrow, Column, ColumnData, Database, Table, ZONE_ROWS, Zones};
 use jssdb_types::{DataType, Value, cmp_f64};
 use std::collections::HashMap;
 
@@ -20,6 +20,10 @@ pub enum Repr {
     Int64,
     Float64,
     Bool,
+    /// Integers as a base plus codes of `1 << log2` bytes.
+    NarrowInt64 { log2: u8, base: i64 },
+    /// Such integers divided by a power of ten, given by its bits.
+    NarrowFloat64 { log2: u8, base: i64, power: u64 },
     /// Dictionary codes, widened to i64.
     Codes,
     /// Plain text, of which only the validity is ever read.
@@ -248,9 +252,15 @@ impl<'a> Lower<'a> {
         let slot = match self.out.columns.iter().position(|k| std::ptr::eq(*k, c)) {
             Some(slot) => slot,
             None => {
+                let log2 = |n: &Narrow| n.codes().width().ilog2() as u8;
                 let repr = match c.data() {
                     ColumnData::Int64(_) => Repr::Int64,
                     ColumnData::Float64(_) => Repr::Float64,
+                    ColumnData::NarrowInt64(n) => Repr::NarrowInt64 { log2: log2(n), base: n.base() },
+                    ColumnData::NarrowFloat64(d) => {
+                        let n = d.numbers();
+                        Repr::NarrowFloat64 { log2: log2(n), base: n.base(), power: d.power().to_bits() }
+                    }
                     ColumnData::Bool(_) => Repr::Bool,
                     ColumnData::Dictionary { .. } => Repr::Codes,
                     ColumnData::Utf8 { .. } => Repr::Opaque,

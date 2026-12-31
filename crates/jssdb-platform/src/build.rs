@@ -769,6 +769,7 @@ pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
             c.what.apply(&c.table, &mut db)?;
         }
         db.encode_text();
+        db.narrow_numbers();
         let names: Vec<_> = db.tables().map(|(n, _)| n.to_string()).collect();
         let tables = names.into_iter().filter_map(|n| db.remove(&n).map(|t| (n, Some(t)))).collect();
         store.switch_tables(tables).map_err(failed)?;

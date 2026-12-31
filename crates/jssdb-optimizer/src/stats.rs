@@ -128,12 +128,17 @@ fn column(c: &Column, sample: Vec<&Value>) -> ColumnStatistics {
         }
         _ => {}
     }
+    // Batches, transfers and results hold the plain form of narrow numbers, and so do the costs that were calibrated.
+    let bytes = match c.data() {
+        ColumnData::NarrowInt64(_) | ColumnData::NarrowFloat64(_) => 8 * (c.len() + c.validity().map_or(0, <[u64]>::len)),
+        _ => c.heap_bytes(),
+    };
     ColumnStatistics {
         min: stats.min.clone(),
         max: stats.max.clone(),
         null_fraction: if rows > 0.0 { stats.null_count as f64 / rows } else { 0.0 },
         distinct: distinct.min(live),
-        bytes_per_row: c.heap_bytes() as f64 / rows.max(1.0),
+        bytes_per_row: bytes as f64 / rows.max(1.0),
         is_text: matches!(c.data(), ColumnData::Utf8 { .. } | ColumnData::Dictionary { .. }),
         dictionary: matches!(c.data(), ColumnData::Dictionary { .. }),
         zones: c.zones().clone(),
@@ -171,6 +176,8 @@ fn sketch(c: &Column) -> Option<f64> {
     let hash: Box<dyn Fn(usize) -> u64> = match c.data() {
         ColumnData::Int64(d) => Box::new(|r| mix(d[r] as u64)),
         ColumnData::Float64(d) => Box::new(|r| mix(canonical_f64(d[r]).to_bits())),
+        ColumnData::NarrowInt64(n) => Box::new(|r| mix(n.get(r) as u64)),
+        ColumnData::NarrowFloat64(d) => Box::new(|r| mix(canonical_f64(d.get(r)).to_bits())),
         ColumnData::Utf8 { offsets, bytes } => Box::new(|r| {
             let text = &bytes.as_bytes()[offsets[r]..offsets[r + 1]];
             text.chunks(8).fold(mix(text.len() as u64), |h, c| {

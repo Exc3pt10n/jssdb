@@ -5,6 +5,7 @@ use crate::lower::{Caps, GROUP_ROWS, Part, Program};
 use crate::{DeviceInfo, GpuOptions, Timings};
 use jssdb_storage::{Column, ColumnData};
 use jssdb_types::Cancel;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -449,7 +450,7 @@ impl Device {
                 let size = bytes.len() as u64;
                 let b = self.buffer(state, size, Usage::STORAGE | Usage::COPY_DST, false)?;
                 t.prepare += lap(&mut at);
-                self.upload(state, &mut upload, &b, bytes)?;
+                self.upload(state, &mut upload, &b, &bytes)?;
                 t.transfer += lap(&mut at);
                 state.resident += size;
                 let column = Arc::downgrade(i.0.identity());
@@ -541,20 +542,28 @@ fn bind(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
 }
 
-/// Bytes of rows `c * rows..(c + 1) * rows`. `rows` is a multiple of 64.
-fn chunk_of((column, part): (&Column, Part), c: usize, rows: usize) -> &[u8] {
+/// Bytes of rows `c * rows..(c + 1) * rows`. `rows` is a multiple of 64. Narrow numbers get
+/// their plain form, the only one that shaders read.
+fn chunk_of((column, part): (&Column, Part), c: usize, rows: usize) -> Cow<'_, [u8]> {
+    fn owned<T: bytemuck::NoUninit>(v: Vec<T>) -> Cow<'static, [u8]> {
+        bytemuck::cast_slice(&v).to_vec().into()
+    }
     fn cut<T: bytemuck::NoUninit>(v: &[T], c: usize, n: usize) -> &[u8] {
         let from = (c * n).min(v.len());
         bytemuck::cast_slice(&v[from..(from + n).min(v.len())])
     }
-    match (part, column.data()) {
+    let range = || (c * rows).min(column.len())..((c + 1) * rows).min(column.len());
+    let bytes = match (part, column.data()) {
         (Part::Validity, _) => cut(column.validity().unwrap_or(&[]), c, rows / 64),
+        (_, ColumnData::NarrowInt64(n)) => return owned(n.integers(range())),
+        (_, ColumnData::NarrowFloat64(d)) => return owned(d.floats(range())),
         (_, ColumnData::Bool(b)) => cut(b, c, rows / 64),
         (_, ColumnData::Int64(d)) => cut(d, c, rows),
         (_, ColumnData::Float64(d)) => cut(d, c, rows),
         (_, ColumnData::Dictionary { codes, .. }) => cut(codes, c, rows),
         (_, ColumnData::Utf8 { .. }) => &[],
-    }
+    };
+    bytes.into()
 }
 
 /// Length of the union of the intervals, which start in ascending order.

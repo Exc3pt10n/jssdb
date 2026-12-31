@@ -47,6 +47,7 @@ fn load(extension: &str, scale: &str) -> Option<(Database, Vec<Case>)> {
         db.insert(t, load_csv(&text).unwrap_or_else(|e| panic!("{t}: {e}")));
     }
     db.encode_text();
+    db.narrow_numbers();
     let theirs = duckdb(setup, &queries)?;
     Some((db, queries.into_iter().zip(theirs).collect()))
 }
