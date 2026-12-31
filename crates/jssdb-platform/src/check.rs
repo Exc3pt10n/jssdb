@@ -757,7 +757,7 @@ impl Checker<'_> {
             // A structure needs all that its lines ask for.
             let base = |(t, line): &(String, usize)| p.structures.get(t).map_or_else(|| vec![p.base(t)], Structure::needs).into_iter().map(|t| (t.to_string(), *line)).collect::<Vec<_>>();
             r.rows.iter().chain(&r.more).flat_map(base).for_each(|t| self.known(&file, "das Merkmal", &t, &c.traits));
-            r.column.iter().for_each(|t| self.known(&file, "das Merkmal", t, &c.traits));
+            r.column.iter().flat_map(base).for_each(|t| self.known(&file, "das Merkmal", &t, &c.traits));
             let nodes: Vec<_> = r.rows.iter().filter(|(t, _)| p.arranges(t)).collect();
             if let Some((t, line)) = nodes.get(1) {
                 self.problem(&file, *line, format!("'{t}' ist die zweite Hierarchie oder Struktur in 'zeilen'. Erlaubt ist eine"));
@@ -836,8 +836,8 @@ impl Checker<'_> {
                     self.problem(&file, t.report.1, format!("den Bericht '{}' gibt es nicht{hint}", t.report.0));
                     continue;
                 };
-                if t.show == Show::Total && p.structure(r).is_some() {
-                    self.problem(&file, t.report.1, format!("'{}' hat eine Struktur in den Zeilen und deshalb keine Gesamtsumme, die als Zahl stehen könnte", t.report.0));
+                if t.show == Show::Total && r.rows.iter().chain(&r.column).any(|(t, _)| p.structures.contains_key(t)) {
+                    self.problem(&file, t.report.1, format!("'{}' hat eine Struktur und deshalb keine Gesamtsumme, die als Zahl stehen könnte", t.report.0));
                 }
                 // A tile that a filter does not reach would show other numbers than its neighbours.
                 for (f, line) in &o.filters {
@@ -930,6 +930,9 @@ pub fn running(p: &Project, r: &Report, c: &Computed) -> Result<(), String> {
     }
     if matches!(c.how, How::Running(_)) && r.column.is_none() && nodes {
         return Err(format!("'{}' läuft über das letzte Merkmal der Zeilen, und das kann keine Hierarchie oder Struktur sein. Setze ein Merkmal in die Spalten", c.name));
+    }
+    if matches!(c.how, How::Running(_)) && r.column.as_ref().is_some_and(|c| p.structures.contains_key(&c.0)) {
+        return Err(format!("'{}' läuft über die Spalten, und die sind hier Zeilen einer Struktur in einer eigenen Ordnung", c.name));
     }
     let Some((_, s)) = p.structure(r) else {
         let share = matches!(c.how, How::Share { .. });

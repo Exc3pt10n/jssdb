@@ -2,7 +2,7 @@
 //! percentage of sums is something else than a sum of percentages.
 
 use crate::model::{Computed, How, Type};
-use crate::structure::Filled;
+use crate::structure::{Filled, Look};
 use crate::total::Units;
 use jssdb_types::{Field, Meaning, Value};
 
@@ -155,9 +155,9 @@ pub struct Layout<'a> {
     /// Keys and cells; every line has `fields.len()` cells for each value across.
     pub lines: &'a mut [(Vec<Value>, Vec<Value>)],
     pub fields: &'a mut Vec<Field>,
-    /// The structure in the rows, and for each line the decimal places that it asks for.
+    /// The structure in the rows, and for each line and value across how it shows its number.
     pub filled: Option<&'a Filled<'a>>,
-    pub places: &'a [Option<u8>],
+    pub looks: &'a [Vec<Option<Look>>],
     pub units: &'a Units,
     /// Columns that are computed by formulas, not from the rows.
     pub formulas: Vec<String>,
@@ -197,13 +197,13 @@ impl Layout<'_> {
                     let v = crate::functions::rounded(&Value::Float64(v), &field, &ty.field("", true));
                     v.map(Value::Int64).ok_or_else(|| format!("ein Wert von '{}' ist zu groß", c.name))
                 };
-                let new = self.lines.iter().enumerate().map(|(n, l)| l.1.chunks(count).map(|c| one(c, self.places.get(n).copied().flatten())).collect()).collect::<Result<_, String>>()?;
+                let new = self.lines.iter().enumerate().map(|(n, l)| l.1.chunks(count).enumerate().map(|(a, c)| one(c, self.looks.get(n).and_then(|l| l[a].as_ref()?.places))).collect()).collect::<Result<_, String>>()?;
                 self.formulas.push(c.name.clone());
                 (ty.field(&c.name, true), new)
             }
             How::Share { of, line } => {
                 let filled = self.filled.ok_or_else(|| format!("'{}' braucht eine Struktur in den Zeilen", c.name))?;
-                let new = filled.share(at(of)?, line, c.places, self.lines, self.fields, self.units)?;
+                let new = filled.share(at(of)?, line, c.places, self.lines, self.fields, self.units, self.looks)?;
                 self.formulas.push(c.name.clone());
                 (Type::decimal(c.places).field(&c.name, true), new)
             }

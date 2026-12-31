@@ -3619,3 +3619,52 @@ fn structures_are_checked() {
     wrong("berichte/r.yaml", report.replace("[guv]", "[region]") + "berechnet: {a: {anteil: betrag, an: umsatz}}\n", "braucht eine in 'zeilen'");
     wrong("uebersichten/u.yaml", "uebersicht: u\nkacheln: [{bericht: r, als: zahl}]\n".into(), "keine Gesamtsumme");
 }
+
+#[test]
+fn structures_can_stand_in_the_columns() {
+    let f = statement("structure_columns");
+    f.write("p/strukturen/zeit.yaml", "\
+struktur: zeit
+zeilen:
+  jan: {bezeichnung: Januar, auswahl: {monat: 1}}
+  feb: {bezeichnung: Februar, auswahl: {monat: 2}}
+  gut: {bezeichnung: Gutschrift, auswahl: {monat: 2, konto: 40}, vorzeichen: umgekehrt}
+  mehr: {bezeichnung: Mehr, formel: feb - jan}
+  prozent: {bezeichnung: Veränderung, formel: 100 * (feb - jan) / jan, nachkommastellen: 0, einheit: \"%\"}
+");
+    let report = |more: &str| {
+        f.write("p/berichte/r.yaml", format!("bericht: r\nsicht: s\nkennzahlen: [betrag]\nspalten: zeit\n{more}\n"));
+        f.ok(&["bericht", "@p", "r"]).split_inclusive('\n').map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ") + "\n").collect::<String>()
+    };
+    f.ok(&["ausfuehren", "@p"]);
+    // Lines first, then columns: the change of a margin is in percentage points.
+    assert_eq!(report("zeilen: [guv]"), "\
+guv Januar Februar Gutschrift Mehr Veränderung
+Umsatz 170 300 -300 130 76 %
+davon Nord 41 20 -20 -100 %
+Kosten 110 60 -50 -45 %
+Steuern
+Ergebnis 60 240 -300 180 300 %
+Marge 35,3 % 80,0 % 100,0 % 44,7 % 127 %
+(nicht zugeordnet) 7 7
+");
+    // Beside other Merkmale, with sums, and formulas of the report behind each column.
+    assert_eq!(report("zeilen: [region, konto]\nzwischensummen: ja\nberechnet: {doppelt: 2 * betrag}\nfilter: {region: West}"), "\
+region konto Januar betrag Januar doppelt Februar betrag Februar doppelt Gutschrift betrag Gutschrift doppelt Mehr betrag Mehr doppelt Veränderung betrag Veränderung doppelt
+West 40 -50 -100,00 50 100,00 -100 % -200,00
+West 51 80 160,00 -80 -160,00 -100 % -200,00
+West 99 7 14,00 7 14,00
+West Summe 30 60,00 7 14,00 -23 -46,00 -77 % -154,00
+Summe 30 60,00 7 14,00 -23 -46,00 -77 % -154,00
+");
+    // What does not add up is computed for each column from its rows, as if there was a report for it.
+    f.change("p/tabellen/b.yaml", "{betrag: ganzzahl}", "{betrag: {typ: ganzzahl, zusammenfassen: maximum}}");
+    fs::remove_file(f.0.join("p/planungen/plan.yaml")).unwrap();
+    f.ok(&["ausfuehren", "@p"]);
+    f.write("p/strukturen/zeit.yaml", "struktur: zeit\nzeilen:\n  alle: {auswahl: {monat: [1, 2]}}\n  jan: {auswahl: {monat: 1}}\n");
+    assert_eq!(report("zeilen: [region]\nzwischensummen: ja"), "region alle jan\nNord 999 999\nWest 80 80\nSumme 999 999\n");
+    for (more, message) in [("sortierung: betrag", "nicht sortieren"), ("berechnet: {a: {kumuliert: betrag}}", "")] {
+        f.write("p/berichte/r.yaml", format!("bericht: r\nsicht: s\nkennzahlen: [betrag]\nzeilen: [region]\nspalten: zeit\n{more}\n"));
+        assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains(message));
+    }
+}

@@ -6,13 +6,13 @@
 
 use crate::check::limit_sql;
 use crate::database::ident;
-use crate::formula::number;
+use crate::formula::{Expr, number};
 use crate::hierarchy::REST;
 use crate::model::{Line as Row, Project, Selected, Structure};
 use crate::planning::Key;
 use crate::report::{Line, compare, show_with};
-use crate::total::{Unit, Units};
-use jssdb_types::{Field, Value};
+use crate::total::{Totals, Unit, Units};
+use jssdb_types::{Field, Meaning, Value};
 use std::collections::{BTreeMap, HashMap};
 
 /// Stands between a `Kennzahl` and the version that it is compared with.
@@ -172,9 +172,9 @@ impl<'a> Filled<'a> {
         Filled { of, spots, places, keys: at + 1 }
     }
 
-    pub fn looks(&self) -> Vec<Option<Look>> {
-        let look = |s: &Spot| s.line.map(|l| &self.of.lines[l].look).filter(|l| l.places.is_some() || l.unit.is_some());
-        self.spots.iter().map(|s| look(s).cloned()).collect()
+    /// How the line `n` shows its numbers.
+    pub fn look(&self, n: usize) -> Option<&'a Look> {
+        self.line(n).map(|l| &l.look).filter(|l| l.places.is_some() || l.unit.is_some())
     }
 
     fn line(&self, n: usize) -> Option<&'a Row> {
@@ -187,13 +187,7 @@ impl<'a> Filled<'a> {
             if !self.line(n).is_some_and(|l| matches!(l.what, Selected::Rows { reversed: true, .. })) {
                 continue;
             }
-            for c in cells {
-                match c {
-                    Value::Int64(v) => *v = v.checked_neg().ok_or("ein Wert ist zu groß")?,
-                    Value::Float64(v) => *v = -*v,
-                    _ => {}
-                }
-            }
+            cells.iter_mut().try_for_each(negate)?;
         }
         Ok(())
     }
@@ -220,21 +214,10 @@ impl<'a> Filled<'a> {
             }).collect();
             for c in (0..lines[n].1.len()).filter(|c| c % fields.len() >= first) {
                 let f = &fields[c % fields.len()];
-                let at = |c: usize| e.value(&|of: &str| {
+                let mut v = evaluate(e, look, fields, c % fields.len(), &|i, of| {
                     let from = used.iter().find(|u| u.0 == of)?.1?;
-                    number(&lines[from].1[c], self.field(from, f).meaning)
+                    number(&lines[from].1[c - c % fields.len() + i], self.field(from, &fields[i]).meaning)
                 });
-                // How far two ratios are apart is not the ratio of how far their parts are.
-                let pair = f.name.split_once(DEVIATION).and_then(|(of, version)| {
-                    let place = |name: &str| fields.iter().position(|f| f.name == name).map(|i| c - c % fields.len() + i);
-                    Some((at(place(of)?), at(place(&format!("{of} {version}"))?)))
-                });
-                let mut v = match pair {
-                    None => at(c),
-                    Some((Some(is), Some(plan))) => Some(is - plan),
-                    Some(_) if look.unit.is_some() => None,
-                    Some((is, plan)) => is.or(plan.map(|p| -p)),
-                };
                 if let Some((_, all)) = units.iter_mut().find(|u| u.0 == f.name) {
                     let of = |i: usize| all[i][c / fields.len()].clone();
                     let unit = used.iter().filter_map(|u| u.1).map(of).fold(Unit::Nothing, Unit::with);
@@ -254,17 +237,19 @@ impl<'a> Filled<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     /// For each line and value across what a `Kennzahl` is in percent of that in the line `of`.
-    pub fn share(&self, i: usize, of: &str, places: u8, lines: &[Line], fields: &[Field], units: &Units) -> Result<Vec<Vec<Value>>, String> {
+    pub fn share(&self, i: usize, of: &str, places: u8, lines: &[Line], fields: &[Field], units: &Units, looks: &[Vec<Option<Look>>]) -> Result<Vec<Vec<Value>>, String> {
         let at = self.of.lines.iter().position(|l| l.name == of).ok_or_else(|| format!("die Zeile '{of}' gibt es nicht"))?;
         let ty = crate::model::Type::decimal(places).field("", true);
         let unit = |n: usize, a: usize| units.iter().find(|u| u.0 == fields[i].name).map_or(Unit::Nothing, |u| u.1[n][a].clone());
         (0..lines.len()).map(|n| {
             let whole = self.beside(n, at, &lines[n].0);
             (0..lines[n].1.len() / fields.len()).map(|a| {
-                let value = |n: usize| number(&lines[n].1[a * fields.len() + i], self.field(n, &fields[i]).meaning);
+                let look = |n: usize| looks[n][a].as_ref();
+                let value = |n: usize| number(&lines[n].1[a * fields.len() + i], look(n).and_then(|l| l.places).map_or(fields[i].meaning, Meaning::Decimal));
                 // Neither a percentage of a percentage nor one of dollars in euros says anything.
-                let own = self.line(n).is_some_and(|l| l.look.unit.is_some());
+                let own = look(n).is_some_and(|l| l.unit.is_some());
                 let Some(whole) = whole.filter(|w| !own && (value(n).is_none() || unit(*w, a) == unit(n, a))) else { return Ok(Value::Null) };
                 match (value(n), value(whole)) {
                     (Some(v), Some(w)) if w != 0.0 => rounded(100.0 * v / w, &ty).ok_or_else(|| "ein Anteil ist zu groß".to_string()),
@@ -273,6 +258,105 @@ impl<'a> Filled<'a> {
             }).collect()
         }).collect()
     }
+}
+
+/// A formula for the column `i`. `value` tells what a line has in a column.
+fn evaluate(e: &Expr, look: &Look, fields: &[Field], i: usize, value: &dyn Fn(usize, &str) -> Option<f64>) -> Option<f64> {
+    let at = |i: usize| e.value(&|of: &str| value(i, of));
+    // How far two ratios are apart is not the ratio of how far their parts are.
+    let pair = fields[i].name.split_once(DEVIATION).and_then(|(of, version)| {
+        let place = |name: &str| fields.iter().position(|f| f.name == name);
+        Some((at(place(of)?), at(place(&format!("{of} {version}"))?)))
+    });
+    match pair {
+        None => at(i),
+        Some((Some(is), Some(plan))) => Some(is - plan),
+        Some(_) if look.unit.is_some() => None,
+        Some((is, plan)) => is.or(plan.map(|p| -p)),
+    }
+}
+
+/// A structure in the columns.
+pub struct Across<'a> {
+    of: &'a Structure,
+}
+
+impl<'a> Across<'a> {
+    /// Put the lines of the structure in place of the bits in `across`. What none selects is left out.
+    pub fn read(of: &'a Structure, across: &mut Vec<Value>, lines: &mut [Line], totals: &Totals) -> Result<Across<'a>, String> {
+        let count = lines.first().map_or(0, |l| l.1.len() / across.len().max(1));
+        let bits: Vec<i64> = across.iter().map(|a| if let Value::Int64(b) = a { *b } else { 0 }).collect();
+        for (_, cells) in lines {
+            let old = std::mem::take(cells);
+            for (i, l) in of.lines.iter().enumerate() {
+                let inside = old.chunks(count).zip(&bits).filter(|(_, b)| matches!(l.what, Selected::Rows { .. }) && **b >> i & 1 == 1);
+                let sum = totals.sum(inside.map(|c| c.0))?;
+                cells.extend(if sum.is_empty() { vec![Value::Null; count] } else { sum });
+            }
+        }
+        *across = of.lines.iter().map(|l| Value::Utf8(l.label.clone())).collect();
+        Ok(Across { of })
+    }
+
+    /// How a cell shows its number: as its column says, or else its line.
+    pub fn looks(&self, row: Option<&Look>) -> Vec<Option<Look>> {
+        self.of.lines.iter().map(|l| {
+            let own = &l.look;
+            // Whatever a column computes with a unit of its own, such as a change in percent, is no amount.
+            if own.unit.is_some() { Some(own.clone()) } else { row.cloned().or_else(|| own.places.map(|_| own.clone())) }
+        }).collect()
+    }
+
+    /// Turn the signs of the columns that ask for it. This comes before all formulas, as in the lines.
+    pub fn turn(&self, lines: &mut [Line]) -> Result<(), String> {
+        for (_, cells) in lines {
+            let count = cells.len() / self.of.lines.len();
+            let turned = self.of.lines.iter().zip(cells.chunks_mut(count)).filter(|(l, _)| matches!(l.what, Selected::Rows { reversed: true, .. }));
+            turned.flat_map(|(_, c)| c).try_for_each(negate)?;
+        }
+        Ok(())
+    }
+
+    /// Compute the columns that are made of others. `looks` are those of the lines.
+    pub fn compute(&self, lines: &mut [Line], fields: &[Field], units: &mut Units, looks: &[Vec<Option<Look>>]) -> Result<(), String> {
+        let count = fields.len();
+        for (n, (_, cells)) in lines.iter_mut().enumerate() {
+            for (k, l) in self.of.lines.iter().enumerate() {
+                let Selected::Computed(e) = &l.what else { continue };
+                let used: Vec<(&str, usize)> = e.names().into_iter().filter_map(|m| Some((m, self.of.lines.iter().position(|l| l.name == m)?))).collect();
+                let field = |k: usize, i: usize| looks[n][k].as_ref().and_then(|l| l.places).map_or(fields[i].clone(), |s| crate::model::Type::decimal(s).field("", true));
+                for i in 0..count {
+                    let mut v = evaluate(e, &l.look, fields, i, &|i, of| {
+                        let from = used.iter().find(|u| u.0 == of)?.1;
+                        number(&cells[from * count + i], field(from, i).meaning)
+                    });
+                    if let Some((_, all)) = units.iter_mut().find(|u| u.0 == fields[i].name) {
+                        let unit = used.iter().map(|u| all[n][u.1].clone()).fold(Unit::Nothing, Unit::with);
+                        if unit == Unit::Several {
+                            v = None;
+                        }
+                        all[n][k] = if l.look.unit.is_some() && unit != Unit::Several { Unit::Nothing } else { unit };
+                    }
+                    let to = field(k, i);
+                    cells[k * count + i] = match v {
+                        None => Value::Null,
+                        Some(v) if to.ty == jssdb_types::DataType::Float64 => Value::Float64(v),
+                        Some(v) => rounded(v, &to).ok_or_else(|| format!("ein Wert der Spalte '{}' ist zu groß", l.name))?,
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn negate(v: &mut Value) -> Result<(), String> {
+    match v {
+        Value::Int64(v) => *v = v.checked_neg().ok_or("ein Wert ist zu groß")?,
+        Value::Float64(v) => *v = -*v,
+        _ => {}
+    }
+    Ok(())
 }
 
 fn rounded(v: f64, to: &Field) -> Option<Value> {

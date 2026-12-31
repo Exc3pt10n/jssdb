@@ -8,7 +8,7 @@ use crate::formula;
 use crate::hierarchy::Tree;
 use crate::model::{Convert, How, Limit, Project, Report, Sort, Type};
 use crate::planning::{Key, planned_by, planned_with_unit};
-use crate::structure::{DEVIATION, Filled, Look, Rows, Spot, with_needs};
+use crate::structure::{Across, DEVIATION, Filled, Look, Rows, Spot, with_needs};
 use crate::total::{Figure, Totals, Unit};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
@@ -38,8 +38,8 @@ pub struct Pivot {
     pub places: Vec<(usize, bool)>,
     /// For a `Kennzahl` with different units the one of each line and value across.
     units: Vec<(String, Vec<Vec<Unit>>, Field)>,
-    /// For each line how it shows what is not computed by a formula of the report. Empty without a structure.
-    looks: Vec<Option<Look>>,
+    /// For each line and value across how it shows what is not computed by a formula of the report. Empty without a structure.
+    looks: Vec<Vec<Option<Look>>>,
     formulas: Vec<String>,
     /// Whether the lines come from a structure.
     pub structure: bool,
@@ -100,11 +100,11 @@ pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String
             return Err(format!("'{}' kann nur einmal im Bericht stehen", p.base(t)));
         }
     }
-    if shown.iter().filter(|t| p.arranges(t)).count() > 1 {
+    if r.rows.iter().filter(|(t, _)| p.arranges(t)).count() > 1 {
         return Err("in den Zeilen kann nur eine Hierarchie oder Struktur stehen".into());
     }
-    if r.column.as_ref().is_some_and(|c| p.arranges(&c.0)) {
-        return Err("eine Hierarchie oder Struktur kann nicht in den Spalten stehen".into());
+    if r.column.as_ref().is_some_and(|c| p.hierarchies.contains_key(&c.0)) {
+        return Err("eine Hierarchie kann nicht in den Spalten stehen".into());
     }
     if p.structure(&r).is_none() {
         // There is no line of which it could be a part.
@@ -115,6 +115,9 @@ pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String
     }
     if r.rows.iter().any(|(t, _)| p.arranges(t)) {
         // Whoever puts a hierarchy into the rows wants its order.
+        r.sort = None;
+    }
+    if r.column.as_ref().is_some_and(|c| p.structures.contains_key(&c.0)) {
         r.sort = None;
     }
     sortable(p, &r)?;
@@ -198,6 +201,9 @@ impl Report {
 /// Whether the rows of a report can have the order that it asks for.
 pub fn sortable(p: &Project, r: &Report) -> Result<(), String> {
     let Some(sort) = &r.sort else { return Ok(()) };
+    if r.column.as_ref().is_some_and(|c| p.structures.contains_key(&c.0)) {
+        return Err("mit einer Struktur in den Spalten lässt sich ein Bericht nicht sortieren, weil ihre Summe nichts bedeutet".into());
+    }
     if r.rows.iter().any(|(t, _)| p.arranges(t)) {
         return Err("mit einer Hierarchie oder Struktur in den Zeilen lässt sich ein Bericht nicht sortieren".into());
     }
@@ -240,7 +246,7 @@ fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>, totals: &
     groups.add(once, 0, Place::default())?;
     let mut fields = fields.to_vec();
     let units = totals.finish(&mut groups.lines, None, &mut fields)?;
-    let mut layout = formula::Layout { across: false, rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields, filled: None, places: &[], units: &units, formulas: Vec::new() };
+    let mut layout = formula::Layout { across: false, rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields, filled: None, looks: &[], units: &units, formulas: Vec::new() };
     r.computed.iter().try_for_each(|c| layout.add(c))?;
     let at = fields.iter().position(|f| f.name == sort.by).ok_or_else(|| format!("'{}' fehlt", sort.by))?;
     // One map for each length, because keys compare only what both have.
@@ -298,6 +304,8 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
         detail.iter().for_each(|d| inner.rows.insert(at + 1, (*d).clone()));
         (at, s, detail.is_some())
     });
+    let columns = given.column.as_ref().and_then(|c| p.structures.get(&c.0));
+    inner.filters.extend(columns.iter().flat_map(|s| s.scope.iter().cloned()));
     let r = &inner;
     let traits: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| ident(p.base(t))).collect();
     // What only formulas need is read too, and taken out at the end.
@@ -350,7 +358,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     }
     let mut result = query(&format!("SELECT {select} FROM {from} GROUP BY {by} ORDER BY {by}"), db)?;
     // Nodes and what is left out are other sums than those over the last `Merkmale`.
-    let plain = r.sort.is_none() && !r.rows.iter().any(|(t, _)| p.arranges(t));
+    let plain = r.sort.is_none() && columns.is_none() && !r.rows.iter().any(|(t, _)| p.arranges(t));
     let prefixes: Vec<usize> = if r.subtotals { (0..=r.rows.len()).collect() } else { vec![r.rows.len()] };
     let mut totals = Totals::read(&traits, r.rows.len(), plain.then_some(&prefixes), &special, &mut result.rows, &result.schema.fields, &from, db)?;
     // A view of several tables also has rows that say nothing about these Kennzahlen.
@@ -394,6 +402,16 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
         }
         (at, Rows::read(s, at, detail, &mut lines))
     });
+    let columns = match columns {
+        None => None,
+        Some(s) => {
+            (fields[rows], texts[rows]) = (Type::TEXT.field(&fields[rows].name, true), HashMap::new());
+            let read = Across::read(s, &mut across, &mut lines, &totals)?;
+            // Rows that have something only outside of all these columns.
+            lines.retain(|l| l.1.iter().any(|v| *v != Value::Null));
+            Some(read)
+        }
+    };
     let r = given;
     let mut rest_of = None;
     if let Some(sort) = &r.sort {
@@ -435,13 +453,24 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     let mut measures = fields[all..].to_vec();
     let mut units = totals.finish(&mut lines, r.column.as_ref().map(|_| &across[..]), &mut measures)?;
     let filled = of.map(|(at, s)| Filled::new(s, at, places.iter().filter_map(|p| p.spot).collect(), &lines));
+    if let Some(c) = &columns {
+        c.turn(&mut lines)?;
+    }
     if let Some(f) = &filled {
         f.turn(&mut lines)?;
         f.compute(0, &mut lines, &measures, &mut units)?;
     }
-    let looks = filled.as_ref().map_or(Vec::new(), Filled::looks);
-    let decimals: Vec<_> = looks.iter().map(|l| l.as_ref().and_then(|l| l.places)).collect();
-    let mut layout = formula::Layout { across: r.column.is_some(), rows, starts: &starts, lines: &mut lines, fields: &mut measures, filled: filled.as_ref(), places: &decimals, units: &units, formulas: Vec::new() };
+    let mut looks = Vec::new();
+    if filled.is_some() || columns.is_some() {
+        looks.extend((0..lines.len()).map(|n| {
+            let own = filled.as_ref().and_then(|f| f.look(n));
+            columns.as_ref().map_or_else(|| vec![own.cloned(); across.len()], |c| c.looks(own))
+        }));
+    }
+    if let Some(c) = &columns {
+        c.compute(&mut lines, &measures, &mut units, &looks)?;
+    }
+    let mut layout = formula::Layout { across: r.column.is_some(), rows, starts: &starts, lines: &mut lines, fields: &mut measures, filled: filled.as_ref(), looks: &looks, units: &units, formulas: Vec::new() };
     for c in &r.computed {
         layout.add(c)?;
         if let (How::Running(_), Some(f)) = (&c.how, &filled) {
@@ -765,7 +794,7 @@ impl Pivot {
     /// there instead of a sum of several ones.
     pub fn unit(&self, line: usize, cell: usize) -> Result<Option<String>, &'static str> {
         let count = self.measures.len();
-        let look = self.looks.get(line).and_then(|l| l.as_ref()?.unit.as_ref()).filter(|_| !self.formulas.contains(&self.measures[cell % count].name));
+        let look = self.looks.get(line).and_then(|l| l[cell / count].as_ref()?.unit.as_ref()).filter(|_| !self.formulas.contains(&self.measures[cell % count].name));
         let Some((_, all, field)) = self.units.iter().find(|u| u.0 == self.measures[cell % count].name) else {
             return Ok(look.filter(|_| self.lines[line].1[cell] != Value::Null).cloned());
         };
@@ -780,7 +809,7 @@ impl Pivot {
     /// The type of a cell, if its line has decimal places of its own.
     pub fn field(&self, line: usize, cell: usize) -> Option<Field> {
         let f = &self.measures[cell % self.measures.len()];
-        let places = self.looks.get(line)?.as_ref()?.places?;
+        let places = self.looks.get(line)?[cell / self.measures.len()].as_ref()?.places?;
         (!self.formulas.contains(&f.name)).then(|| Type::decimal(places).field(&f.name, true))
     }
 
