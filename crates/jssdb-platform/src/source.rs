@@ -4,6 +4,7 @@ use crate::csv::{Format, Record, decode, records};
 use calamine::{Data, Reader, Sheets};
 use jssdb_types::Value;
 use std::io::Cursor;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -19,6 +20,57 @@ pub fn kind(file: &str) -> Kind {
         "parquet" => Kind::Parquet,
         _ => Kind::Csv,
     }
+}
+
+/// A file that `datei` names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    /// Relative to the project.
+    pub name: String,
+    /// What the `*` stands for.
+    pub star: String,
+}
+
+/// What the `*` in the last part of a pattern stands for, if the path fits it. It stands for any text, and
+/// capitals make no difference, because a file that is overlooked would only be missed later.
+pub fn fits<'a>(pattern: &str, path: &'a str) -> Option<&'a str> {
+    fn split(p: &str) -> (&str, &str) {
+        p.rsplit_once('/').unwrap_or(("", p))
+    }
+    let ((folder, last), (there, name)) = (split(pattern), split(path));
+    let (start, end) = last.split_once('*')?;
+    // Excel puts a file with ~$ beside each one that somebody has open.
+    if folder != there || name.starts_with("~$") || name.starts_with('.') {
+        return None;
+    }
+    let rest = name.get(..start.len()).filter(|n| n.eq_ignore_ascii_case(start)).map(|_| &name[start.len()..])?;
+    let at = rest.len().checked_sub(end.len())?;
+    rest.get(at..).filter(|n| n.eq_ignore_ascii_case(end)).map(|_| &rest[..at])
+}
+
+/// The files that a path stands for, by name, see [`fits`]. Empty if there are none.
+pub fn find(root: &Path, file: &str) -> Result<Vec<Found>, String> {
+    if !file.contains('*') {
+        let there = root.join(file).exists();
+        return Ok(there.then(|| Found { name: file.into(), star: String::new() }).into_iter().collect());
+    }
+    let folder = file.rsplit_once('/').map_or("", |f| f.0);
+    let dir = root.join(folder);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let wrong = |e: std::io::Error| format!("{folder}: nicht lesbar: {e}");
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(wrong)? {
+        let entry = entry.map_err(wrong)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+        if let Some(star) = fits(file, &name).filter(|_| entry.path().is_file()) {
+            out.push(Found { star: star.into(), name });
+        }
+    }
+    out.sort_by_cached_key(|f| (f.name.to_ascii_lowercase(), f.name.clone()));
+    Ok(out)
 }
 
 /// Which part of a file to read.
