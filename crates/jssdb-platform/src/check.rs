@@ -3,9 +3,10 @@
 use crate::access::EVERYTHING;
 use crate::build::{ERRORS, STATE, journal_schema, table_schema};
 use crate::database::{check_insert, describe, ident, query};
+use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Hierarchy, Journal, Kind, Planning, Problem, Project, Role, Rule, Selection, Source, Table, Trait, Type, hint};
+use crate::model::{Computed, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::Value;
@@ -307,10 +308,15 @@ impl Checker<'_> {
                 };
                 let has = |n: &str| t.attributes.iter().any(|(a, _)| a == n);
                 let text = |n: &str| p.traits.get(n).is_none_or(|t| t.ty == Type::TEXT);
-                let key = matches!(&t.key[..], [(k, _)] if k == hierarchy::NODE);
+                let is_day = |n: &str| p.traits.get(n).is_none_or(|t| t.ty == Type::DATE);
+                let key = match &t.key[..] {
+                    [(k, _)] => k == hierarchy::NODE,
+                    [(k, _), (since, _)] => k == hierarchy::NODE && is_day(since),
+                    _ => false,
+                };
                 if t.kind != Kind::State || !key || !has(hierarchy::PARENT) || ![hierarchy::NODE, hierarchy::PARENT, hierarchy::LABEL].into_iter().all(text) {
                     self.problem(&file, *line, "die Tabelle einer Hierarchie muss ein Bestand mit schluessel: [knoten] und felder: [eltern] oder \
-                                                [eltern, bezeichnung] sein, alle vom Typ text");
+                                                [eltern, bezeichnung] sein, alle vom Typ text. Ändert sie sich mit der Zeit, ist der Schlüssel [knoten, gueltig_ab] mit einem datum");
                 }
             }
         }
@@ -441,7 +447,7 @@ impl Checker<'_> {
             let file = format!("berichte/{name}.yaml");
             let Some(c) = self.view(&file, &r.view) else { continue };
             let base = |(t, line): &(String, usize)| (p.base(t).to_string(), *line);
-            r.rows.iter().for_each(|t| self.known(&file, "das Merkmal", &base(t), &c.traits));
+            r.rows.iter().chain(&r.more).for_each(|t| self.known(&file, "das Merkmal", &base(t), &c.traits));
             r.column.iter().for_each(|t| self.known(&file, "das Merkmal", t, &c.traits));
             let nodes: Vec<_> = r.rows.iter().filter(|(t, _)| p.hierarchies.contains_key(t)).collect();
             if let Some((t, line)) = nodes.get(1) {
@@ -453,6 +459,38 @@ impl Checker<'_> {
             r.measures.iter().for_each(|m| self.known(&file, "die Kennzahl", m, &c.measures));
             if let Some((c, line)) = &r.column && r.rows.iter().any(|(n, _)| n == c) {
                 self.problem(&file, *line, format!("'{c}' kann nicht zugleich in Zeilen und Spalten stehen"));
+            }
+            // What formulas can name: `menge`, `menge.plan` and what is computed above them.
+            let mut names = c.measures.clone();
+            for (plan, _, versions) in &r.plans {
+                let of = p.plannings.get(plan).map(|f| &f.measure.0);
+                names.extend(of.into_iter().flat_map(|of| versions.iter().map(move |(v, _)| format!("{of}.{v}"))));
+            }
+            for c in &r.computed {
+                for n in formula::names(c) {
+                    self.known(&file, "die Kennzahl", &(n.to_string(), c.line), &names);
+                }
+                if names.contains(&c.name) || p.traits.contains_key(&c.name) {
+                    self.problem(&file, c.line, format!("'{}' heißt schon eine Kennzahl oder ein Merkmal", c.name));
+                }
+                if let Err(m) = running(p, r, c) {
+                    self.problem(&file, c.line, m);
+                }
+                names.push(c.name.clone());
+            }
+            for (n, line) in r.drawn.iter().filter(|d| !r.measures.iter().any(|m| m.0 == d.0) && !r.computed.iter().any(|c| c.name == d.0)) {
+                self.problem(&file, *line, format!("'{n}' steht weder in 'kennzahlen' noch in 'berechnet' und kann nicht ins Diagramm"));
+            }
+            for (i, (t, line)) in r.more.iter().enumerate() {
+                if r.rows.iter().chain(&r.column).chain(&r.more[..i]).any(|(n, _)| n == t) {
+                    self.problem(&file, *line, format!("'{t}' steht schon im Bericht und gehört nicht noch einmal in 'aufriss'"));
+                }
+            }
+            for (t, line, limit) in &r.filters {
+                self.known(&file, "das Merkmal", &(t.clone(), *line), &c.traits);
+                if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit) {
+                    self.problem(&file, at.max(*line), m);
+                }
             }
             for (plan, line, versions) in &r.plans {
                 let Some(found) = p.plannings.get(plan) else {
@@ -472,8 +510,21 @@ impl Checker<'_> {
                     self.problem(&file, *line, format!("die Planung '{plan}' plant '{}', das fehlt in 'kennzahlen'", found.measure.0));
                 }
                 let known = p.plan_traits(found);
-                for (t, line) in r.rows.iter().chain(&r.column).map(base).filter(|t| !known.contains(&t.0)) {
+                for (t, line) in r.rows.iter().chain(&r.column).chain(&r.more).map(base).chain(r.filters.iter().map(|f| (f.0.clone(), f.1))).filter(|t| !known.contains(&t.0)) {
                     self.problem(&file, line, format!("nach '{t}' lässt sich die Planung '{plan}' nicht aufteilen, sie kennt nur: {}", known.join(", ")));
+                }
+            }
+        }
+        for (name, o) in &p.overviews {
+            let file = format!("uebersichten/{name}.yaml");
+            for t in &o.tiles {
+                let Some(r) = p.reports.get(&t.report.0) else {
+                    let hint = hint(&t.report.0, p.reports.keys().map(String::as_str));
+                    self.problem(&file, t.report.1, format!("den Bericht '{}' gibt es nicht{hint}", t.report.0));
+                    continue;
+                };
+                if t.show == Show::Total && let Some(m) = r.computed.iter().find_map(|c| running(p, &r.total(), c).err()) {
+                    self.problem(&file, t.report.1, m);
                 }
             }
         }
@@ -536,6 +587,40 @@ pub fn columns(t: &Table) -> Vec<String> {
     traits.chain(t.fields.iter().map(|f| f.name.clone())).collect()
 }
 
+/// Whether there is an order in which a running sum can run.
+pub fn running(p: &Project, r: &Report, c: &Computed) -> Result<(), String> {
+    let nodes = r.rows.last().is_some_and(|(t, _)| p.hierarchies.contains_key(t));
+    if matches!(c.how, How::Running(_)) && r.column.is_none() && nodes {
+        return Err(format!("'{}' läuft über das letzte Merkmal der Zeilen, und das kann keine Hierarchie sein. Setze ein Merkmal in die Spalten", c.name));
+    }
+    Ok(())
+}
+
+/// The condition for a filter, or the line of a wrong value and what is wrong with it.
+pub fn limit_sql(p: &Project, of: &str, limit: &Limit) -> Result<String, (usize, String)> {
+    let ty = p.traits.get(of).map(|t| t.ty).ok_or((0, format!("das Merkmal '{of}' gibt es nicht")))?;
+    let literal = |(text, line): &(String, usize)| {
+        let value = crate::access::value(text, ty).ok_or_else(|| (*line, format!("'{text}' ist kein Wert vom Typ {} für '{of}'", ty.name())))?;
+        Ok(crate::access::literal(&value, ty))
+    };
+    let column = ident(of);
+    let parts = match limit {
+        Limit::Values(values) => {
+            let one = |v: &(String, usize)| Ok(if v.0 == Limit::NOTHING { format!("{column} IS NULL") } else { format!("{column} = {}", literal(v)?) });
+            let all: Vec<_> = values.iter().map(one).collect::<Result<_, _>>()?;
+            return Ok(if all.is_empty() { "1 = 0".into() } else { format!("({})", all.join(" OR ")) });
+        }
+        Limit::Range(from, to) => [(from, ">="), (to, "<=")],
+    };
+    let mut all = Vec::new();
+    for (end, than) in parts {
+        if let Some(v) = end {
+            all.push(format!("{column} {than} {}", literal(v)?));
+        }
+    }
+    if all.is_empty() { Err((0, format!("der Filter für '{of}' braucht 'von' oder 'bis'"))) } else { Ok(format!("({})", all.join(" AND "))) }
+}
+
 /// SQL with the rows of a table that break a rule.
 pub fn broken_sql(table: &str, r: &Rule) -> String {
     // The condition may end in a comment.
@@ -543,7 +628,7 @@ pub fn broken_sql(table: &str, r: &Rule) -> String {
 }
 
 /// SQL with one row per value of a `Merkmal`: what its `Stammdaten` say on a day.
-fn master_sql(table: &str, of: &str, since: Option<&str>, columns: &[String], day: i64) -> String {
+pub fn master_sql(table: &str, of: &str, since: Option<&str>, columns: &[String], day: i64) -> String {
     let columns: Vec<_> = std::iter::once(ident(of)).chain(columns.iter().map(|c| ident(c))).collect();
     let (columns, table) = (columns.join(", "), ident(table));
     let Some(since) = since.map(ident) else { return format!("(SELECT {columns} FROM {table})") };

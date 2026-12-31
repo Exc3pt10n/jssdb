@@ -2,7 +2,8 @@
 //! of any depth, from a file of the model or from a loaded table.
 
 use crate::csv::{self, Format};
-use crate::database::{ident, query};
+use crate::check::master_sql;
+use crate::database::query;
 use crate::model::{Item, Project, Source, Type};
 use jssdb_storage::Database;
 use jssdb_types::Value;
@@ -73,14 +74,18 @@ fn normal(items: &[Item], ty: Type) -> Vec<Item> {
 }
 
 impl Tree {
-    pub fn read(p: &Project, name: &str, db: &Database) -> Result<Tree, String> {
+    /// As it is on `day`, if its table has several states.
+    pub fn read(p: &Project, name: &str, day: i64, db: &Database) -> Result<Tree, String> {
         let h = p.hierarchies.get(name).ok_or_else(|| format!("die Hierarchie '{name}' gibt es nicht"))?;
         let ty = p.traits.get(&h.of.0).ok_or_else(|| format!("das Merkmal '{}' gibt es nicht", h.of.0))?.ty;
         let items = match &h.source {
             Source::Items(items) => normal(items, ty),
             Source::Table((table, _)) => {
-                let label = p.tables.get(table).is_some_and(|t| t.attributes.iter().any(|(a, _)| a == LABEL));
-                normal(&from_table(name, table, label, db)?, ty)
+                let t = p.tables.get(table).ok_or_else(|| format!("die Tabelle '{table}' gibt es nicht"))?;
+                let label = t.attributes.iter().any(|(a, _)| a == LABEL);
+                let since = t.key.get(1).map(|k| k.0.as_str());
+                let columns: Vec<_> = [PARENT, LABEL].into_iter().take(1 + usize::from(label)).map(String::from).collect();
+                normal(&from_table(name, table, &master_sql(table, NODE, since, &columns, day), db)?, ty)
             }
         };
         let mut known = HashSet::new();
@@ -161,9 +166,8 @@ pub fn values_below(items: &[Item], nodes: &[(String, usize)], ty: Type) -> Vec<
 }
 
 /// Every row names a node and what it is below. One without anything below is a value.
-fn from_table(name: &str, table: &str, label: bool, db: &Database) -> Result<Vec<Item>, String> {
-    let label = if label { format!(", {}", ident(LABEL)) } else { String::new() };
-    let r = query(&format!("SELECT {}, {}{label} FROM {}", ident(NODE), ident(PARENT), ident(table)), db)?;
+fn from_table(name: &str, table: &str, rows: &str, db: &Database) -> Result<Vec<Item>, String> {
+    let r = query(&format!("SELECT * FROM {rows} AS baum"), db)?;
     let text = |v: Option<&Value>| match v {
         Some(Value::Utf8(t)) if !t.is_empty() => Some(t.clone()),
         _ => None,

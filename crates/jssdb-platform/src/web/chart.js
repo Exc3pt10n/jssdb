@@ -1,0 +1,303 @@
+"use strict";
+
+// Charts of reports. They get the numbers as the table shows them, so both always agree.
+
+const SVG = "http://www.w3.org/2000/svg";
+/** An SVG element. Text never becomes markup. */
+function svg(tag, attributes = {}, ...children) {
+  const e = document.createElementNS(SVG, tag);
+  for (const [n, v] of Object.entries(attributes)) e.setAttribute(n, v);
+  e.append(...children);
+  return e;
+}
+
+/** More colours nobody can tell apart. */
+const MAX_SERIES = 8;
+/** What fits along the axis of each kind. */
+const MAX_ALONG = { linien: 500, saeulen: 100, balken: 50 };
+const HEIGHT = 260;
+
+/** `"-1.234,50"` as a number, null for an empty cell. */
+const number = (shown) => (shown === "" ? null : Number(shown.replaceAll(".", "").replace(",", ".")));
+
+/** The colour of a series by report and name. A filter must not give what remains another one. */
+const colours = new Map();
+function coloursOf(page, names) {
+  const known = colours.get(page) ?? new Map();
+  colours.set(page, known);
+  const taken = new Set();
+  const out = names.map((n) => {
+    const c = known.get(n);
+    if (c === undefined || taken.has(c)) return null;
+    taken.add(c);
+    return c;
+  });
+  return out.map((c, i) => {
+    if (c !== null) return c;
+    for (c = 0; taken.has(c);) c += 1;
+    taken.add(c);
+    known.set(names[i], c);
+    return c;
+  });
+}
+
+const canvas = document.createElement("canvas").getContext("2d");
+function widthOf(text) {
+  canvas.font = "12px system-ui, 'Segoe UI', sans-serif";
+  return canvas.measureText(text).width;
+}
+/** Shortened so that it fits. */
+function fitted(text, width) {
+  if (widthOf(text) <= width) return text;
+  let n = text.length;
+  while (n > 1 && widthOf(`${text.slice(0, n)}…`) > width) n -= 1;
+  return `${text.slice(0, n)}…`;
+}
+
+const compact = new Intl.NumberFormat("de-DE", { notation: "compact", maximumFractionDigits: 2 });
+const plain = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 6 });
+
+/** Round values from the smallest to the largest, always with 0. */
+function ticksOf(low, high) {
+  const [from, to] = [Math.min(0, low), Math.max(0, high)];
+  if (from === to) return [0, 1];
+  const rough = (to - from) / 4;
+  const power = 10 ** Math.floor(Math.log10(rough));
+  const step = [1, 2, 2.5, 5, 10].find((s) => s * power >= rough * 0.999) * power;
+  const out = [];
+  for (let i = Math.floor(from / step + 1e-9); out.length < 12; i += 1) {
+    out.push(i * step);
+    if (i * step >= to - step * 1e-9) break;
+  }
+  return out;
+}
+
+/** A bar from 0 to its value, with round corners only at the value. */
+function bar(x, y, w, h, round) {
+  const r = Math.min(4, w / 2, h / 2);
+  const corner = { top: [r, r, 0, 0], bottom: [0, 0, r, r], right: [0, r, r, 0], left: [r, 0, 0, r] }[round];
+  const [a, b, c, d] = corner;
+  return `M${x + a},${y}H${x + w - b}q${b},0 ${b},${b}V${y + h - c}q0,${c} ${-c},${c}H${x + d}q${-d},0 ${-d},${-d}V${y + a}q0,${-a} ${a},${-a}Z`;
+}
+
+/** The plots of a report: `{ title, along, series: [{ name, shown }], axis }`, and what was left out. */
+function plotsOf(kind, r) {
+  const notes = [];
+  // Sums would be counted twice. Of a hierarchy the uppermost level is drawn.
+  const lines = r.daten.filter(([, , sum, level]) => !sum && !(level > 0));
+  if (r.hierarchie !== null) notes.push("Das Diagramm zeigt die oberste Ebene der Hierarchie.");
+  const names = lines.map(([keys]) => keys.join(" · "));
+  const count = r.kennzahlen.length;
+  const drawn = r.kennzahlen.map((k, i) => [k, i]).filter(([, i]) => r.achsen[i] !== null);
+  let plots;
+  if (!r.spalte) {
+    const axes = [...new Set(drawn.map(([, i]) => r.achsen[i]))];
+    plots = axes.map((axis) => {
+      const own = drawn.filter(([, i]) => r.achsen[i] === axis);
+      return { axis, title: own[0][0], along: names, of: "", series: own.map(([name, i]) => ({ name, shown: lines.map((l) => l[1][i]) })) };
+    });
+  } else {
+    plots = drawn.map(([title, i]) => {
+      const cell = (l, w) => l[1][w * count + i];
+      return kind === "balken"
+        ? { axis: r.achsen[i], title, along: names, of: r.spalte, series: r.werte.map((name, w) => ({ name, shown: lines.map((l) => cell(l, w)) })) }
+        : { axis: r.achsen[i], title, along: r.werte, of: r.zeilen.join(" · "), series: lines.map((l, n) => ({ name: names[n], shown: r.werte.map((_, w) => cell(l, w)) })) };
+    });
+  }
+  const size = (s) => s.shown.reduce((sum, v) => sum + Math.abs(number(v) ?? 0), 0);
+  for (const p of plots) {
+    // Such as a plan that nobody has begun.
+    const filled = p.series.filter((s) => s.shown.some((v) => v !== ""));
+    if (filled.length) p.series = filled;
+    if (p.series.length > MAX_SERIES) {
+      const kept = [...p.series].sort((a, b) => size(b) - size(a)).slice(0, MAX_SERIES);
+      notes.push(`${p.title}: Das Diagramm zeigt die ${MAX_SERIES} größten von ${p.series.length}. Alle stehen in der Tabelle.`);
+      p.series = p.series.filter((s) => kept.includes(s));
+    }
+    if (p.along.length > MAX_ALONG[kind]) {
+      notes.push(`Das Diagramm zeigt die ersten ${MAX_ALONG[kind]} von ${p.along.length}. Alle stehen in der Tabelle.`);
+      p.along = p.along.slice(0, MAX_ALONG[kind]);
+      p.series.forEach((s) => { s.shown = s.shown.slice(0, MAX_ALONG[kind]); });
+    }
+    p.series.forEach((s) => { s.values = s.shown.map(number); });
+  }
+  // Plots of the same thing get the same scale, or a plan would look as large as what it plans.
+  for (const p of plots) {
+    const all = plots.filter((o) => o.axis === p.axis).flatMap((o) => o.series.flatMap((s) => s.values)).filter((v) => v !== null);
+    p.ticks = ticksOf(all.reduce((a, b) => Math.min(a, b), 0), all.reduce((a, b) => Math.max(a, b), 0));
+  }
+  return { plots, notes: [...new Set(notes)] };
+}
+
+const tip = document.createElement("div");
+tip.id = "wert";
+tip.hidden = true;
+tip.setAttribute("role", "status");
+document.body.append(tip);
+
+/** Show all series at a place along the axis, beside the point `x`, `y` of the window. */
+function showTip(plot, slots, i, x, y) {
+  const rows = plot.series.map((s, n) => {
+    const key = el("i", { className: `reihe r${slots[n]}` });
+    return el("div", {}, key, el("b", { textContent: s.shown[i] || "–" }), plot.series.length > 1 ? ` ${s.name}` : "");
+  });
+  tip.replaceChildren(el("p", { textContent: plot.along[i] }), ...rows);
+  tip.hidden = false;
+  const box = tip.getBoundingClientRect();
+  tip.style.left = `${x + 14 + box.width > innerWidth ? Math.max(4, x - 14 - box.width) : x + 14}px`;
+  tip.style.top = `${Math.max(4, Math.min(y - 10, innerHeight - box.height - 4))}px`;
+}
+
+/** One plot, `width` pixels wide or more if its bars need that. */
+function draw(kind, plot, slots, width) {
+  const { along, series, ticks } = plot;
+  const [low, high] = [ticks[0], ticks.at(-1)];
+  const flat = kind === "balken";
+  const large = Math.max(Math.abs(low), Math.abs(high)) >= 10_000;
+  const labels = ticks.map((t) => (large ? compact : plain).format(t));
+  const widest = Math.max(...labels.map(widthOf));
+  const n = series.length;
+  const marks = svg("g");
+  const hover = svg("g", { class: "zeiger" });
+  const back = svg("g");
+  let place;
+  let height = HEIGHT;
+  let at;
+  const text = (x, y, anchor, content, full) => {
+    const t = svg("text", { x, y, "text-anchor": anchor }, content);
+    if (full && full !== content) t.append(svg("title", {}, full));
+    return t;
+  };
+  if (flat) {
+    const thick = n === 1 ? 18 : Math.max(8, Math.min(16, 48 / n));
+    const band = n * (thick + 2) + 12;
+    const left = Math.min(width * 0.4, Math.max(...along.map(widthOf)) + 12);
+    const ends = Math.max(widest / 2 + 4, n === 1 ? Math.max(...series[0].shown.map(widthOf)) + 10 : 0);
+    const span = Math.max(60, width - left - ends - (low < 0 && n === 1 ? ends : 0));
+    const start = left + (low < 0 && n === 1 ? ends : 0);
+    const x = (v) => start + ((v - low) / (high - low)) * span;
+    height = along.length * band + 28;
+    let last = -Infinity;
+    ticks.forEach((t, i) => {
+      back.append(svg("line", { x1: x(t), x2: x(t), y1: 0, y2: height - 24, class: t === 0 ? "null" : "" }));
+      if (x(t) - last < widest + 10) return;
+      last = x(t);
+      back.append(text(x(t), height - 8, "middle", labels[i]));
+    });
+    along.forEach((name, i) => {
+      marks.append(text(left - 8, i * band + band / 2 + 4, "end", fitted(name, left - 10), name));
+      series.forEach((s, k) => {
+        const v = s.values[i];
+        if (v === null) return;
+        const [a, b] = [Math.min(x(0), x(v)), Math.max(x(0), x(v))];
+        const y = i * band + 6 + k * (thick + 2);
+        marks.append(svg("path", { d: bar(a, y, b - a, thick, v < 0 ? "left" : "right"), class: `fuellung r${slots[k]}` }));
+        if (n === 1) marks.append(text(v < 0 ? a - 5 : b + 5, y + thick / 2 + 4, v < 0 ? "end" : "start", s.shown[i]));
+      });
+    });
+    place = (i) => hover.replaceChildren(svg("rect", { x: 0, y: i * band, width, height: band }));
+    at = (_, y) => Math.floor(y / band);
+  } else {
+    const left = widest + 10;
+    // Names at the ends of lines, if they stand far enough apart.
+    const y = (v) => height - 28 - ((v - low) / (high - low)) * (height - 28 - 10);
+    const ends = kind === "linien" && n > 1 && n <= 4 ? series.map((s, k) => [y(s.values.at(-1) ?? NaN), k]).sort((a, b) => a[0] - b[0]) : [];
+    const named = ends.length > 0 && ends.every(([v], i) => !Number.isNaN(v) && (i === 0 || v - ends[i - 1][0] >= 15));
+    const right = named ? Math.min(width * 0.25, Math.max(...series.map((s) => widthOf(s.name))) + 14) : 12;
+    if (kind === "saeulen") width = Math.max(width, left + right + along.length * (n * 5 + 6));
+    const span = Math.max(40, width - left - right);
+    const band = kind === "linien" ? span / Math.max(1, along.length - 1) : span / along.length;
+    const middle = (i) => (kind === "linien" ? (along.length === 1 ? left + span / 2 : left + i * band) : left + (i + 0.5) * band);
+    ticks.forEach((t, i) => {
+      back.append(svg("line", { x1: left, x2: left + span, y1: y(t), y2: y(t), class: t === 0 ? "null" : "" }));
+      back.append(text(left - 8, y(t) + 4, "end", labels[i]));
+    });
+    // As many names as have room, each at least partly readable.
+    const most = Math.max(...along.map(widthOf));
+    const every = Math.max(1, Math.ceil((Math.min(most, 60) + 12) / band));
+    along.forEach((name, i) => {
+      if (i % every) return;
+      const own = Math.min(band * every - 8, 2 * Math.min(middle(i), width - middle(i)));
+      back.append(text(middle(i), height - 8, "middle", fitted(name, Math.max(own, 24)), name));
+    });
+    if (kind === "linien") {
+      series.forEach((s, k) => {
+        let path = "";
+        s.values.forEach((v, i) => {
+          if (v === null) return;
+          const [before, after] = [s.values[i - 1] ?? null, s.values[i + 1] ?? null];
+          path += `${before === null ? "M" : "L"}${middle(i)},${y(v)}`;
+          // A value between gaps has no line that would show it.
+          if ((before === null && after === null) || i === s.values.length - 1) marks.append(svg("circle", { cx: middle(i), cy: y(v), r: 4, class: `fuellung punkt r${slots[k]}` }));
+        });
+        marks.prepend(svg("path", { d: path, class: `linie r${slots[k]}` }));
+        if (named) marks.append(text(left + span + 9, y(s.values.at(-1)) + 4, "start", fitted(s.name, right - 10), s.name));
+      });
+    } else {
+      const thick = Math.max(3, Math.min(24, (band * 0.8) / n - 2));
+      series.forEach((s, k) => s.values.forEach((v, i) => {
+        if (v === null) return;
+        const [a, b] = [Math.min(y(0), y(v)), Math.max(y(0), y(v))];
+        const x = middle(i) - (n * (thick + 2) - 2) / 2 + k * (thick + 2);
+        marks.append(svg("path", { d: bar(x, a, thick, b - a, v < 0 ? "bottom" : "top"), class: `fuellung r${slots[k]}` }));
+      }));
+    }
+    place = (i) => {
+      if (kind === "saeulen") return hover.replaceChildren(svg("rect", { x: middle(i) - band / 2, y: 0, width: band, height: height - 28 }));
+      const dots = series.map((s, k) => [s.values[i], k]).filter(([v]) => v !== null);
+      hover.replaceChildren(svg("line", { x1: middle(i), x2: middle(i), y1: 0, y2: height - 28 }),
+        ...dots.map(([v, k]) => svg("circle", { cx: middle(i), cy: y(v), r: 5, class: `fuellung punkt r${slots[k]}` })));
+    };
+    at = (x) => (kind === "linien" ? Math.round((x - left) / band) : Math.floor((x - left) / band));
+  }
+  // Behind bars, but before lines, where the points belong on top.
+  const image = svg("svg", { width, height, tabindex: 0, role: "img", "aria-label": `${plot.title}${plot.of ? ` nach ${plot.of}` : ""}. Mit den Pfeiltasten gehst du durch die Werte.` },
+    back, ...(kind === "linien" ? [marks, hover] : [hover, marks]));
+  let now = -1;
+  const go = (i, x, y) => {
+    now = Math.max(0, Math.min(along.length - 1, i));
+    place(now);
+    const box = hover.lastChild.getBoundingClientRect();
+    showTip(plot, slots, now, x ?? box.right, y ?? box.top + 10);
+  };
+  const leave = () => { now = -1; hover.replaceChildren(); tip.hidden = true; };
+  image.addEventListener("pointermove", (e) => {
+    const box = image.getBoundingClientRect();
+    go(at(e.clientX - box.left, e.clientY - box.top), e.clientX, e.clientY);
+  });
+  image.addEventListener("pointerleave", leave);
+  image.addEventListener("blur", leave);
+  image.addEventListener("keydown", (e) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (e.key === "Escape") leave();
+    if (!step) return;
+    e.preventDefault();
+    go(now < 0 ? 0 : now + step);
+  });
+  return image;
+}
+
+/** The charts of a report. `page` is what colours are remembered for. */
+function chart(kind, page, r) {
+  const { plots, notes } = plotsOf(kind, r);
+  const box = el("div", { className: "diagramme" });
+  const drawings = plots.map((plot) => {
+    const slots = coloursOf(JSON.stringify([page, plot.of]), plot.series.map((s) => s.name));
+    const legend = el("ul", { className: "legende", hidden: plot.series.length < 2 },
+      ...plot.series.map((s, k) => el("li", {}, el("i", { className: `${kind === "linien" ? "reihe" : "feld"} r${slots[k]}` }), s.name)));
+    const place = el("div", { className: "flaeche" });
+    box.append(el("figure", {}, el("figcaption", { textContent: plot.of || plot.series.length === 1 ? plot.title : "" }), legend, place));
+    return [plot, slots, place];
+  });
+  box.append(...notes.map((n) => el("p", { className: "leise", textContent: n })));
+  let width = 0;
+  // Called once it is on the page, too.
+  new ResizeObserver(() => {
+    const room = drawings[0]?.[2].clientWidth;
+    if (!room || Math.abs(room - width) < 2) return;
+    width = room;
+    tip.hidden = true;
+    for (const [plot, slots, place] of drawings) place.replaceChildren(draw(kind, plot, slots, width));
+  }).observe(box);
+  return box;
+}
