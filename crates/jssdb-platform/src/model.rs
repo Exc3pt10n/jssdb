@@ -248,9 +248,22 @@ pub enum Show {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
     pub report: (String, usize),
+    /// In place of the title of the report.
+    pub title: Option<String>,
     pub show: Show,
     /// As wide as the page.
     pub wide: bool,
+}
+
+impl Tile {
+    /// The chart that it draws of its report `r`, if any.
+    pub fn chart(&self, r: &Report) -> Option<Chart> {
+        match self.show {
+            Show::Chart(c) => Some(c),
+            Show::Usual => r.chart,
+            Show::Table | Show::Total => None,
+        }
+    }
 }
 
 /// Several reports on one page.
@@ -715,13 +728,14 @@ impl Reader<'_> {
                 value => vec![("bericht".to_string(), Node { line, value })],
             };
             let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-            inner.only(&["bericht", "als", "breite"]);
+            inner.only(&["bericht", "als", "breite", "titel"]);
             let mut choices = vec![("tabelle", Show::Table), ("zahl", Show::Total)];
             choices.extend(Chart::ALL.map(|(n, c)| (n, Show::Chart(c))));
             let show = inner.one_of("als", &choices).unwrap_or(Show::Usual);
             let wide = inner.one_of("breite", &[("ganz", true), ("halb", false)]).unwrap_or(false);
+            let title = inner.text("titel").map(|t| t.0);
             if let Some(report) = inner.required("bericht") {
-                out.push(Tile { report, show, wide });
+                out.push(Tile { report, title, show, wide });
             }
         }
         out

@@ -11,7 +11,7 @@ Ein Projekt ist ein Ordner mit Textdateien. JSSDB prüft sie, lädt damit Daten 
 
 1. Lies zuerst die Dateien, die es schon gibt. Verwende vorhandene Merkmale wieder.
 2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Das legt ein passendes Modell an und überschreibt nichts. Stell dem Nutzer die Fragen, die der Befehl ausgibt, und rate die Antworten nicht. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
-3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Die Meldungen nennen Datei und Zeile. Behebe alle.
+3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Die Meldungen nennen Datei und Zeile. Behebe alle. Ein `Hinweis` ist kein Fehler, aber meist ist das Ergebnis sonst schwer zu lesen.
 4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde. Zeig dem Nutzer das Ergebnis.
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
 6. `jssdb app bericht . NAME` zeigt einen Bericht. Vergleiche eine Summe mit der Quelle.
@@ -21,6 +21,24 @@ Gibt es die Werkzeuge `modell` und `datei` des MCP-Servers `jssdb`, zeigen sie d
 Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app starten`. Dann lädt der Nutzer mit "Modell und Daten laden" auf der Seite.
 
 Ändere nie etwas im Ordner `datenbank/`. Erfinde keine Schlüssel in den YAML-Dateien, es gibt nur die hier gezeigten.
+
+## Vom Wunsch zum Dashboard
+
+Oft nennt der Nutzer nur Tabellen und Kennzahlen:
+
+1. Übernimm jede Tabelle mit `jssdb app vorschlag`. Stell alle Fragen gesammelt, auch wie sich jede gewünschte Kennzahl berechnet, wenn es dafür keine Spalte gibt.
+2. **Verbinden:** Merkmale mit demselben Namen gehören zusammen. Hat eine Tabelle zu jedem Kunden eine Zeile, trag sie in `merkmale/kunde.yaml` als `stammdaten` ein.
+3. **Rechnen je Zeile** (Menge mal Preis aus den Stammdaten) gehört in die Umrechnung. Lies den Preis dort mit `LEFT JOIN` aus dem Bestand dazu, nicht aus dessen Rohdaten. Sag dem Nutzer, bei wie vielen Zeilen der Preis fehlt.
+4. **Teil einer Summe** (nur Energiekosten): eigene Kennzahl in der Umrechnung, `SUM(CASE WHEN kostenart = '4200' THEN betrag ELSE 0 END)`.
+5. **Verhältnisse** (Marge in Prozent, Kosten je Stunde) gehören in `berechnet` des Berichts. Als gespeicherte Spalte würden sie falsch summiert.
+6. Stehen Zähler und Nenner in verschiedenen Tabellen, vereint eine Sicht beide. Teile Berichte dann nur nach Merkmalen auf, die beide Tabellen haben, oder nach deren Stammdaten.
+7. **Ein Bericht je Frage**, mit nur den Kennzahlen, die gewünscht sind. Für ein Diagramm ohne `spalten`:
+   - Verlauf: `zeilen: [monat]` und `diagramm: linien`
+   - Vergleich: `zeilen: [produktgruppe]` und `diagramm: balken`
+   - Mit `spalten` entsteht eine Linie je Zeile. Das ist nur bis etwa 5 Zeilen lesbar.
+8. In die Übersicht: oben eine Kachel `als: zahl, breite: ganz, titel: Gesamt`, darunter die Diagramme. Gib jedem Bericht einen kurzen `titel` und jeder Kennzahl `bezeichnung` und `einheit`.
+9. Lösche vorgeschlagene Berichte und Planungen, die niemand wollte, solange noch keine Daten geladen sind.
+10. Nach dem Laden: Vergleiche die Zeile `Gesamt` aus `jssdb app bericht` mit einer Summe, die du selbst aus der Quelldatei rechnest. Nenne dem Nutzer beide und den Befehl `jssdb app starten .`, der die Seite öffnet.
 
 ## Dateien
 
@@ -68,7 +86,7 @@ art: rohdaten
 datei: daten/absatz.csv
 trennzeichen: ";"            # sonst ","
 dezimalzeichen: ","          # sonst "."
-datumsformat: TT.MM.JJJJ     # sonst JJJJ-MM-TT; auch TT/MM/JJJJ, MM/TT/JJJJ
+datumsformat: TT.MM.JJJJ     # sonst JJJJ-MM-TT; auch TT/MM/JJJJ, MM/TT/JJJJ; Monate: MM.JJJJ, MM/JJJJ, JJJJ-MM
 zeichensatz: windows-1252    # sonst utf-8
 falsche_zeilen: aussortieren # sonst abbrechen; aussortierte stehen in plattform_fehler
 felder:
@@ -157,6 +175,8 @@ SELECT produkt, produktname, produktgruppe FROM produkte_roh
 
 `COALESCE` und `NULLIF` gibt es nicht. Nimm `CASE WHEN x IS NULL THEN 0 ELSE x END`.
 
+Text wird auch mit `CAST` nicht zur Zahl oder zum Datum. Gib der Spalte in den Rohdaten den richtigen Typ. Monate wie `01.2027` sind dort `typ: datum` mit `datumsformat: MM.JJJJ`, `EXTRACT` wie oben macht daraus 202701.
+
 **Sicht:** stellt Tabellen für Berichte und Planungen untereinander und speichert nichts.
 
 ```yaml
@@ -202,7 +222,7 @@ berechnet:                   # freiwillig: rechnet mit den Summen des Berichts, 
   menge_kumuliert: {kumuliert: menge}   # über die Spalten, sonst über das letzte Merkmal der Zeilen
 ```
 
-**Diagramm** (freiwillig): `diagramm: linien` in einem Bericht, auch `saeulen` oder `balken`. Für Verläufe `linien` mit der Zeit in `spalten`, zum Vergleichen `balken`. `diagramm: {art: linien, kennzahlen: [menge]}` zeigt nur diese Kennzahlen.
+**Diagramm** (freiwillig): `diagramm: linien` in einem Bericht, auch `saeulen` oder `balken`. Mit der Zeit in `spalten` gibt es eine Linie je Zeile, höchstens 8. `diagramm: {art: linien, kennzahlen: [menge]}` zeigt nur diese Kennzahlen.
 
 **Übersicht** (freiwillig): mehrere Berichte auf einer Seite. Die erste nach dem Namen ist die Startseite.
 
@@ -211,9 +231,9 @@ berechnet:                   # freiwillig: rechnet mit den Summen des Berichts, 
 uebersicht: vertrieb
 titel: Vertrieb
 kacheln:
-  - {bericht: absatz_bericht, als: zahl, breite: ganz}   # nur die Gesamtsummen
+  - {bericht: absatz_bericht, als: zahl, breite: ganz, titel: Gesamt}   # nur die Summen
   - absatz_bericht           # sein Diagramm, sonst seine Tabelle
-  - {bericht: absatz_bericht, als: tabelle}              # oder linien, saeulen, balken
+  - {bericht: absatz_bericht, als: tabelle}              # oder linien, saeulen; balken nur für Berichte ohne spalten
 ```
 
 **Planung:** eine Maske im Browser. Das letzte Merkmal steht in den Spalten. `ist` gibt es immer.

@@ -371,8 +371,8 @@ function tableOf(r) {
 
 /** Several reports on one page. Each tile is asked for by itself, so one that fails or takes long does not hold up the others. */
 function showOverview(tiles) {
-  $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide]) => {
-    const title = app.berichte.find(([n]) => n === name)?.[1] ?? name;
+  $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide, own]) => {
+    const title = own ?? app.berichte.find(([n]) => n === name)?.[1] ?? name;
     const body = el("div", { className: "leise", textContent: "Wird geladen …" });
     const about = el("p", { className: "leise" });
     const tile = el("section", { className: `kachel${wide ? " ganz" : ""}` },

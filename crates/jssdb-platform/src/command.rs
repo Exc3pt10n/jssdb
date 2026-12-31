@@ -2,15 +2,16 @@
 
 use crate::backup::{DATABASE, back_up, copy};
 use crate::build::{Change, MAX_LOG, compute};
-use crate::check::check;
-use crate::model::{Project, is_name};
+use crate::check::{advice, check};
+use crate::model::{Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
-use crate::report::report;
+use crate::report::as_text;
 use crate::tls::Tls;
 use crate::users::{User, Users, hash, new_password, user_name};
 use crate::runs::{Run, now, user};
 use crate::ship;
+use crate::source::fits;
 use crate::connect::{Access, Links, Sources, Trust, check_address, connect};
 use crate::suggest::{Sample, Suggestion, name_of, series, suggest, suggest_table};
 use crate::web::{Options, serve};
@@ -219,7 +220,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let raw = p.tables.values().filter(|t| t.kind == crate::model::Kind::Raw).count();
             say(out, &format!(
                 "In Ordnung: {} Merkmale, {} Rohdaten, {} Tabellen, {} Sichten, {} Berichte, {} Übersichten, {} Planungen",
-                p.traits.len(), raw, p.tables.len() - raw, p.views.len(), p.reports.len(), p.overviews.len(), p.plannings.len()))
+                p.traits.len(), raw, p.tables.len() - raw, p.views.len(), p.reports.len(), p.overviews.len(), p.plannings.len()))?;
+            advice(&p).iter().try_for_each(|a| say(out, a))
         }
         ["vorschau", project] => {
             let p = checked(project)?;
@@ -246,7 +248,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             if !dir.is_dir() {
                 return Err(format!("es gibt noch keine Daten. Zuerst: jssdb app ausfuehren {project}"));
             }
-            say(out, report(&p, name, &Reach::All, open(&dir)?.database())?.to_text().trim_end())
+            say(out, as_text(&p, name, &Reach::All, open(&dir)?.database())?.trim_end())
         }
         ["nutzer", project] => {
             let Some(users) = Users::of(Path::new(project)).read()? else {
@@ -476,7 +478,31 @@ fn propose(project: &Path, csv: &Path, name: Option<String>, sheet: Option<Strin
     let s = suggest(&p, &name, &file, sheet, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
 
     let copy = if within.is_none() { vec![(project.join(&file), &bytes[..])] } else { Vec::new() };
-    write_suggestion(project, &s, copy, out)
+    write_suggestion(project, &s, copy, out)?;
+
+    // Assistants do not always see files that are no text, such as those of Excel.
+    let p = read(project)?;
+    let root = project.canonicalize().ok();
+    let known = |f: &Path| {
+        let end = f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        let here = root.as_ref().and_then(|r| Some(f.canonicalize().ok()?.strip_prefix(r).ok()?.to_string_lossy().replace('\\', "/")));
+        let here = here.unwrap_or_else(|| format!("daten/{}.{end}", name_of(&f.file_stem().unwrap_or_default().to_string_lossy())));
+        p.tables.values().any(|t| t.kind == Kind::Raw && (t.file.eq_ignore_ascii_case(&here) || fits(&t.file, &here).is_some()))
+    };
+    let folder = csv.parent().filter(|f| !f.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut left: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|f| {
+        let end = f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        // Excel puts a file with ~$ beside one that is open.
+        let open = f.file_name().unwrap_or_default().to_string_lossy().starts_with("~$");
+        ["csv", "xlsx", "xls", "ods", "parquet"].contains(&end.as_str()) && !open && f.is_file() && f.file_name() != csv.file_name() && !known(f)
+    }).collect();
+    left.sort();
+    // More of them are rather a folder for everything.
+    if (1..=10).contains(&left.len()) {
+        let names: Vec<_> = left.iter().filter_map(|f| Some(f.file_name()?.to_string_lossy())).collect();
+        say(out, &format!("Im selben Ordner liegen noch ohne Modell: {}", names.join(", ")))?;
+    }
+    Ok(())
 }
 
 /// Write the files of a proposal and `more`, unless one of them exists.

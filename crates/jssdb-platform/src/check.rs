@@ -6,7 +6,7 @@ use crate::database::{check_insert, describe, ident, query};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Computed, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Trait, Type, hint};
+use crate::model::{Chart, Computed, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::Value;
@@ -579,6 +579,29 @@ impl Checker<'_> {
             }
         }
     }
+}
+
+/// What works but is hard to read. Not in the form of mistakes, which programs look for.
+pub fn advice(p: &Project) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut bars = |file: String, line: usize, r: &Report| {
+        if let Some((column, _)) = &r.column {
+            out.push(format!(
+                "Hinweis: In {file}, Zeile {line}, zeichnet 'balken' einen Balken je '{column}', also viele nebeneinander. \
+                 Für einen Vergleich über alles nimm einen eigenen Bericht ohne 'spalten'"));
+        }
+    };
+    for (name, r) in p.reports.iter().filter(|(_, r)| r.chart == Some(Chart::Bars)) {
+        bars(format!("berichte/{name}.yaml"), r.line, r);
+    }
+    for (name, o) in &p.overviews {
+        for t in o.tiles.iter().filter(|t| t.show == Show::Chart(Chart::Bars)) {
+            if let Some(r) = p.reports.get(&t.report.0) {
+                bars(format!("uebersichten/{name}.yaml"), t.report.1, r);
+            }
+        }
+    }
+    out
 }
 
 /// All columns of a table with a query, in order.

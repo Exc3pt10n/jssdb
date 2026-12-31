@@ -27,6 +27,8 @@ struct Column {
     /// In the table: the same, unless the project uses that name for something else.
     name: String,
     ty: Type,
+    /// A month in text such as 02.2027, a date in `Rohdaten` and a number such as 202702 in the table.
+    month: bool,
     /// A `Merkmal`, not a `Kennzahl`.
     is_trait: bool,
     nulls: bool,
@@ -57,6 +59,18 @@ pub fn name_of(text: &str) -> String {
     // Room for what is added to it.
     out.truncate(40);
     out
+}
+
+/// A heading without its unit, and the unit: `Umsatz (€)`, `Umsatz €` and `Menge [kg]`.
+fn labelled(heading: &str) -> (&str, Option<&str>) {
+    const UNITS: [&str; 10] = ["€", "eur", "$", "usd", "chf", "%", "kg", "t", "h", "stk"];
+    let whole = heading.trim();
+    let bracket = [('(', ')'), ('[', ']')].iter().find_map(|(a, b)| whole.strip_suffix(*b)?.rsplit_once(*a));
+    let word = whole.rsplit_once(' ').filter(|(_, u)| UNITS.contains(&u.to_lowercase().as_str()));
+    match bracket.filter(|(_, u)| u.chars().count() <= 8).or(word) {
+        Some((label, unit)) if !label.trim().is_empty() && !unit.trim().is_empty() => (label.trim(), Some(unit.trim())),
+        _ => (whole, None),
+    }
 }
 
 /// `name`, or with a number behind it if it is taken.
@@ -509,6 +523,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     for t in &traits {
         if !p.traits.contains_key(&t.name) {
             let more = master.as_ref().filter(|(of, _)| of.name == t.name).map_or("", |(_, lines)| lines);
+            let more = if t.month { "erlaubt: monate\n" } else { more };
             let text = format!("merkmal: {}\ntyp: {}\nbezeichnung: {}\n{more}", t.name, t.ty.name(), quote(t.heading.trim()));
             s.files.push((format!("merkmale/{}.yaml", t.name), text));
         }
@@ -537,7 +552,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
             }
         }
         // A flow map ends a plain scalar at a comma.
-        let _ = writeln!(raw, "  {}: {{typ: {}, spalte: {}}}", c.raw, quote(&c.ty.name()), quote(c.heading.trim()));
+        let _ = writeln!(raw, "  {}: {{typ: {}, spalte: {}}}", c.raw, quote(&if c.month { Type::DATE } else { c.ty }.name()), quote(c.heading.trim()));
     }
     s.files.push((format!("tabellen/{raw_table}.yaml"), raw));
 
@@ -563,7 +578,9 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     }
     for m in &measures {
         let update = if kind == Kind::State { ", aktualisieren: ueberschreiben" } else { "" };
-        let _ = writeln!(table, "  {}: {{typ: {}{update}}}", m.name, quote(&m.ty.name()));
+        let (label, unit) = labelled(&m.heading);
+        let unit = unit.map_or(String::new(), |u| format!(", einheit: {}", quote(u)));
+        let _ = writeln!(table, "  {}: {{typ: {}{update}{unit}, bezeichnung: {}}}", m.name, quote(&m.ty.name()), quote(label));
     }
     let _ = writeln!(table, "aus: {sql_file}");
     s.files.push((format!("tabellen/{name}.yaml"), table));
@@ -574,12 +591,15 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
             select.push(format!("  {} AS {}", t.sql, ident(&c.name)));
             continue;
         }
+        if c.month {
+            select.push(format!("  {} AS {}", month_number(&c.raw), ident(&c.name)));
+            continue;
+        }
         let alias = if c.raw == c.name { String::new() } else { format!(" AS {}", ident(&c.name)) };
         select.push(format!("  {}{alias}", ident(&c.raw)));
     }
     if let Some(d) = month {
-        let d = ident(&d.raw);
-        select.push(format!("  EXTRACT(YEAR FROM {d}) * 100 + EXTRACT(MONTH FROM {d}) AS \"monat\""));
+        select.push(format!("  {} AS \"monat\"", month_number(&d.raw)));
     }
     s.files.push((sql_file, format!("SELECT\n{}\nFROM {}\n", select.join(",\n"), ident(&raw_table))));
     s.files.push((format!("sichten/{view}.yaml"), format!("sicht: {view}\nvereint: [{name}]\n")));
@@ -601,7 +621,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     let sums: Vec<&&Column> = measures.iter().filter(|m| !is_rate(&m.name)).collect();
 
     // The month that is one already.
-    let turned = found.turned.as_ref().and_then(|_| columns.iter().find(|c| c.heading == MONTH)).map(|c| c.name.clone());
+    let turned = columns.iter().find(|c| c.month || found.turned.is_some() && c.heading == MONTH).map(|c| c.name.clone());
 
     // Rows of a report: a trait with some, but not too many values, rather text than numbers.
     let is_date = |t: &Column| matches!(t.ty.meaning, Meaning::Date | Meaning::Timestamp);
@@ -625,6 +645,12 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         }
     }
     Ok(s)
+}
+
+/// The month of a date as a number such as 202702.
+fn month_number(date: &str) -> String {
+    let d = ident(date);
+    format!("EXTRACT(YEAR FROM {d}) * 100 + EXTRACT(MONTH FROM {d})")
 }
 
 fn is_measure(p: &Project, name: &str) -> bool {
@@ -658,26 +684,31 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
         let nulls = values.len() < codes.len();
         let distinct = numbers.len() - usize::from(nulls);
 
+        let month = ty == Type::DATE && format.date.is_month() && found.types.get(i).copied().flatten().is_none();
+        let ty = if month { Type::INTEGER } else { ty };
+        // Whatever its heading is, tables are only connected by the same name.
+        let wanted = if month && !used("monat") { "monat".to_string() } else { raw.clone() };
+
         let plain = ty == Type::INTEGER;
-        let known = p.traits.get(&raw).is_some_and(|t| t.ty == ty);
-        let is_trait = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || plain && names_something(&raw);
+        let known = p.traits.get(&wanted).is_some_and(|t| t.ty == ty);
+        let is_trait = known || ty != Type::FLOAT && found.key.contains(heading) || !ty.is_number() || month || plain && names_something(&raw);
         // The same name must mean the same everywhere.
         let clash = match is_trait {
-            true => p.traits.get(&raw).is_some_and(|t| t.ty != ty) || is_measure(p, &raw),
-            false => p.traits.contains_key(&raw),
+            true => p.traits.get(&wanted).is_some_and(|t| t.ty != ty) || is_measure(p, &wanted),
+            false => p.traits.contains_key(&wanted),
         };
-        let name = if clash { free(&format!("{table}_{raw}"), |n| used(n) || p.traits.contains_key(n) || is_measure(p, n)) } else { raw.clone() };
+        let name = if clash { free(&format!("{table}_{wanted}"), |n| used(n) || p.traits.contains_key(n) || is_measure(p, n)) } else { wanted.clone() };
         if clash {
-            questions.push(format!("'{raw}' gibt es im Projekt schon mit anderer Bedeutung oder anderem Typ. Ich nenne die neue Spalte '{name}'. Passt das?"));
+            questions.push(format!("'{wanted}' gibt es im Projekt schon mit anderer Bedeutung oder anderem Typ. Ich nenne die neue Spalte '{name}'. Passt das?"));
         }
-        columns.push(Column { heading: heading.clone(), raw, name, ty, is_trait, nulls, distinct, codes });
+        columns.push(Column { heading: heading.clone(), raw, name, ty, month, is_trait, nulls, distinct, codes });
     }
     columns
 }
 
 /// Give columns the name of the `Merkmal` that they are under another name, or ask whether they are.
 fn share(p: &Project, table: &str, found: &Found, columns: &mut [Column], questions: &mut Vec<String>) {
-    let candidate = |c: &Column| c.is_trait && comparable(c.ty) && !p.traits.contains_key(&c.name) && !(found.turned.is_some() && c.heading == MONTH);
+    let candidate = |c: &Column| c.is_trait && !c.month && comparable(c.ty) && !p.traits.contains_key(&c.name) && !(found.turned.is_some() && c.heading == MONTH);
     let which: Vec<usize> = (0..columns.len()).filter(|i| candidate(&columns[*i])).collect();
     let fresh: Vec<Fresh> = which.iter().map(|i| {
         let at = found.records[0].values.iter().position(|h| *h == columns[*i].heading).unwrap_or(*i);
@@ -731,6 +762,14 @@ mod tests {
         for (text, name) in [("Umsatz (€)", "umsatz"), ("Größe in m²", "groesse_in_m"), ("2027", "spalte_2027"), ("€", "spalte"), ("", "spalte")] {
             assert_eq!(name_of(text), name);
             assert!(is_name(name));
+        }
+    }
+
+    #[test]
+    fn units_are_told_from_headings() {
+        for (heading, want) in [("Umsatz (€)", ("Umsatz", Some("€"))), ("Umsatz €", ("Umsatz", Some("€"))), ("Menge [kg]", ("Menge", Some("kg"))),
+            ("Menge", ("Menge", None)), ("€", ("€", None)), ("(€)", ("(€)", None)), ("Umsatz (nur Inland, netto)", ("Umsatz (nur Inland, netto)", None))] {
+            assert_eq!(labelled(heading), want);
         }
     }
 

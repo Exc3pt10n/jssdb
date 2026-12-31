@@ -826,7 +826,7 @@ fn overview(p: &Project, person: &Person, backup: &str, db: &Database) -> String
                 Show::Table => "tabelle",
                 Show::Usual => p.reports[&t.report.0].chart.map_or("tabelle", Chart::name),
             };
-            list([text(&t.report.0), text(show), t.wide.to_string()])
+            list([text(&t.report.0), text(show), t.wide.to_string(), t.title.as_ref().map_or("null".into(), |t| text(t))])
         }).collect();
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen)]))
     };

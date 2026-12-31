@@ -5,7 +5,7 @@ use crate::check::{limit_sql, running, texts, view_sql};
 use crate::database::{ident, query};
 use crate::formula;
 use crate::hierarchy::Tree;
-use crate::model::{Limit, Project, Report, Type};
+use crate::model::{Chart, Limit, Project, Report, Type};
 use crate::planning::{Key, planned_by};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
@@ -122,6 +122,41 @@ pub fn values(p: &Project, name: &str, of: &str, reach: &Reach, db: &Database) -
 pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<Pivot, String> {
     run(p, find(p, name)?, reach, db)
 }
+
+/// The report as text. Its columns seldom fit a terminal, so the sums of everything follow, and
+/// what a chart of it would leave out: whoever builds it cannot always look at the page.
+pub fn as_text(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<String, String> {
+    let r = find(p, name)?;
+    let shown = run(p, r, reach, db)?;
+    let mut out = shown.to_text();
+    if r.column.is_none() {
+        return Ok(out);
+    }
+    // A figure that runs along the columns has no sum.
+    if let Ok(total) = run(p, &r.total(), reach, db)
+        && let Some((_, cells)) = total.lines.last().filter(|(keys, _)| keys.is_empty())
+    {
+        let sums: Vec<_> = total.measures.iter().zip(cells).map(|(f, v)| format!("{} {}", f.name, show_measure(f, v))).collect();
+        out.push_str(&format!("Gesamt über alle Spalten: {}\n", sums.join(", ")));
+    }
+    let tiles = p.overviews.values().flat_map(|o| &o.tiles).filter(|t| t.report.0 == name);
+    let mut charts: Vec<_> = tiles.filter_map(|t| t.chart(r)).chain(r.chart).collect();
+    charts.sort_by_key(|c| c.name());
+    charts.dedup();
+    for c in charts {
+        let upper = |i: usize| shown.places.get(i).is_none_or(|(level, _)| *level == 0);
+        let rows = shown.lines.iter().enumerate().filter(|(i, (keys, _))| keys.len() == shown.rows.len() && upper(*i)).count();
+        let series = if c == Chart::Bars { shown.across.len() } else { rows };
+        if series > MAX_SERIES {
+            out.push_str(&format!(
+                "Hinweis: Als '{}' zeigt das Diagramm nur die {MAX_SERIES} größten von {series} Reihen. Lesbarer ist ein eigener Bericht ohne 'spalten'\n", c.name()));
+        }
+    }
+    Ok(out)
+}
+
+/// As many as `chart.js` draws.
+const MAX_SERIES: usize = 8;
 
 impl Report {
     /// The same report with nothing across, and a last line that has the sum of everything.
