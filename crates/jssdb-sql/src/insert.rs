@@ -5,9 +5,9 @@ use crate::change::One;
 use crate::compile::{compile_rows, compile_values};
 use crate::parser::{self, InsertFrom, clip};
 use crate::types::Type;
-use crate::{Res, semantic};
+use crate::{Content, Res, semantic};
 use jssdb_jqir::{Catalog, Expr, Node, Plan, ValidatedPlan, build, validate};
-use jssdb_storage::{Database, Table};
+use jssdb_storage::{Column, Database, Table};
 use jssdb_types::{DataType, Error, Field, Schema, Value};
 
 /// Values computed by one plan: at most this many, and nodes of about this number.
@@ -109,21 +109,31 @@ impl Insert {
     /// Compute the rows to add, with all columns of the table. `run` executes a plan on a
     /// database and returns the rows of the result. Fails if a row breaks a rule of the
     /// table, such as NOT NULL.
-    pub fn prepare<E: std::convert::From<Error>>(
+    pub fn prepare<E: std::convert::From<Error>, R: Into<Content>>(
         &self,
         db: &Database,
-        mut run: impl FnMut(&ValidatedPlan, &Database) -> Result<Vec<Vec<Value>>, E>,
+        mut run: impl FnMut(&ValidatedPlan, &Database) -> Result<R, E>,
     ) -> Result<Table, E> {
         let schema = db.table_schema(&self.table).filter(|s| **s == self.schema);
         let schema = schema.ok_or_else(|| Error::Validation(format!("table '{}' is gone or was changed", self.table)))?;
         let rows = match &self.from {
-            From::Query(plan) => run(&validate(plan.clone(), db)?, db)?,
+            From::Query(plan) => match run(&validate(plan.clone(), db)?, db)?.into() {
+                Content::Rows(rows) => rows,
+                Content::Columns(t) => {
+                    let one = |(i, f): (usize, &Field)| match self.columns.iter().position(|c| *c == i) {
+                        Some(from) => Ok(t.columns()[from].clone()),
+                        None => Column::nulls(f.ty, t.rows()),
+                    };
+                    let columns = schema.fields.iter().enumerate().map(one).collect::<Result<_, _>>()?;
+                    return Ok(Table::new(schema.clone(), columns)?);
+                }
+            },
             From::Values(rows, plans) => {
                 let mut rows = rows.clone();
                 let mut one = Database::default();
                 one.insert(ONE, Table::from_rows(one_row(), &[vec![Value::Int64(0)]])?);
                 for (plan, places) in plans {
-                    let values = run(&validate(plan.clone(), &one)?, &one)?.pop().unwrap_or_default();
+                    let values = run(&validate(plan.clone(), &one)?, &one)?.into().into_rows()?.pop().unwrap_or_default();
                     places.iter().zip(values).for_each(|((r, c), v)| rows[*r][*c] = v);
                 }
                 rows

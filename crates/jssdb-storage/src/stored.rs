@@ -84,6 +84,38 @@ pub(crate) struct Stored {
 /// Counts how often columns were asked for.
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 
+/// Removed rows, of which there can be millions. The columns of a table share them.
+#[derive(Default)]
+struct Gone {
+    rows: Rows,
+    /// The rows gone before each range, for reading in pieces.
+    before: OnceLock<Vec<u64>>,
+}
+
+/// Rows to remove from the columns of a table, one after the other.
+pub(crate) struct Removal {
+    removed: Rows,
+    /// The rows gone before and after, of the last column.
+    last: Option<(Arc<Gone>, Arc<Gone>)>,
+}
+
+impl Removal {
+    pub(crate) fn new(removed: &[Range<usize>]) -> Removal {
+        Removal { removed: removed.iter().map(|r| r.start as u64..r.end as u64).collect(), last: None }
+    }
+
+    fn after(&mut self, gone: &Arc<Gone>) -> Arc<Gone> {
+        match &self.last {
+            Some((old, new)) if Arc::ptr_eq(old, gone) || old.rows == gone.rows => new.clone(),
+            _ => {
+                let new = Arc::new(Gone { rows: remove_more(&gone.rows, &self.removed), before: OnceLock::new() });
+                self.last = Some((gone.clone(), new.clone()));
+                new
+            }
+        }
+    }
+}
+
 /// How to get the values.
 struct Origin {
     source: Arc<dyn Source>,
@@ -95,45 +127,44 @@ struct Origin {
     /// Rows added since, including those removed again.
     added: Option<Column>,
     /// Which rows are gone, counted as if they were still there: first those of the source, then those added.
-    gone: Rows,
+    gone: Arc<Gone>,
     /// The values, as long as anybody has them. Locked while they are read, so that others wait for them.
     known: Mutex<Weak<Values>>,
-    /// The rows gone before each range in `gone`, for reading in pieces.
-    before: OnceLock<Vec<u64>>,
     dictionary: OnceLock<Option<Dictionary>>,
     zones: OnceLock<Arc<Zones>>,
 }
 
 impl Origin {
-    fn new(source: Arc<dyn Source>, column: usize, rows: usize, nullable: bool, added: Option<Column>, gone: Rows) -> Origin {
-        let (before, dictionary, zones) = Default::default();
-        Origin { source, column, rows, nullable, added, gone, known: Mutex::default(), before, dictionary, zones }
+    fn new(source: Arc<dyn Source>, column: usize, rows: usize, nullable: bool, added: Option<Column>, gone: Arc<Gone>) -> Origin {
+        let (dictionary, zones) = Default::default();
+        Origin { source, column, rows, nullable, added, gone, known: Mutex::default(), dictionary, zones }
     }
 
     fn len(&self) -> usize {
-        let gone: u64 = self.gone.iter().map(|r| r.end - r.start).sum();
+        let gone: u64 = self.gone.rows.iter().map(|r| r.end - r.start).sum();
         self.rows + self.added.as_ref().map_or(0, Column::len) - gone as usize
     }
 
     /// Where a row is, counted as if no row was gone.
     fn place(&self, row: usize) -> usize {
-        let before = self.before.get_or_init(|| {
+        let rows_gone = &self.gone.rows;
+        let before = self.gone.before.get_or_init(|| {
             let sum = |n: &mut u64, r: &Range<u64>| Some(std::mem::replace(n, *n + r.end - r.start));
-            self.gone.iter().scan(0, sum).collect()
+            rows_gone.iter().scan(0, sum).collect()
         });
         // The ranges in front of the row are those that start, by the numbers of the rows that are left, at most there.
-        let (mut lo, mut hi) = (0, self.gone.len());
+        let (mut lo, mut hi) = (0, rows_gone.len());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.gone[mid].start - before[mid] <= row as u64 { lo = mid + 1 } else { hi = mid }
+            if rows_gone[mid].start - before[mid] <= row as u64 { lo = mid + 1 } else { hi = mid }
         }
-        let gone = lo.checked_sub(1).map_or(0, |i| before[i] + self.gone[i].end - self.gone[i].start);
+        let gone = lo.checked_sub(1).map_or(0, |i| before[i] + rows_gone[i].end - rows_gone[i].start);
         row + gone as usize
     }
 
     /// The smallest range of places that has all of some rows, of which there is at least one.
     fn places(&self, rows: &Range<usize>) -> Range<usize> {
-        if self.gone.is_empty() { rows.clone() } else { self.place(rows.start)..self.place(rows.end - 1) + 1 }
+        if self.gone.rows.is_empty() { rows.clone() } else { self.place(rows.start)..self.place(rows.end - 1) + 1 }
     }
 
     /// Some rows. Only codes of the dictionary of the source are used as codes.
@@ -142,16 +173,16 @@ impl Origin {
             return Ok(Column::empty(ty));
         }
         let all = self.places(&rows);
-        if self.gone.is_empty() && all.end <= self.rows {
+        if self.gone.rows.is_empty() && all.end <= self.rows {
             return self.source.piece(self.column, all);
         }
         let mut parts = vec![];
         // Between the rows there can be any number of others that are gone.
         for start in all.clone().step_by(ZONE_ROWS) {
             let part = start..all.end.min(start + ZONE_ROWS);
-            let first = self.gone.partition_point(|g| g.end <= part.start as u64);
+            let first = self.gone.rows.partition_point(|g| g.end <= part.start as u64);
             let (mut kept, mut at) = (vec![], part.start);
-            for g in self.gone[first..].iter().take_while(|g| g.start < part.end as u64) {
+            for g in self.gone.rows[first..].iter().take_while(|g| g.start < part.end as u64) {
                 kept.push(at..(g.start as usize).max(at));
                 at = (g.end as usize).min(part.end);
             }
@@ -189,8 +220,8 @@ impl Origin {
         if let Some(added) = &self.added {
             c.append(added);
         }
-        if !self.gone.is_empty() {
-            c = c.without(&in_memory(&self.gone));
+        if !self.gone.rows.is_empty() {
+            c = c.without(&in_memory(&self.gone.rows));
         }
         let c = c.narrow().unwrap_or(c);
         let Held::Own(values) = c.held else { unreachable!("a source reads the values") };
@@ -255,7 +286,7 @@ impl Column {
 
     /// A column whose values are in `source` and not loaded yet.
     pub fn stored(source: Arc<dyn Source>, column: usize, ty: DataType, rows: usize, nullable: bool) -> Column {
-        let origin = Origin::new(source, column, rows, nullable, None, vec![]);
+        let origin = Origin::new(source, column, rows, nullable, None, Arc::default());
         Column { ty, len: rows, identity: fresh_identity(), held: Held::Stored(Arc::new(Stored::new(origin))) }
     }
 
@@ -400,7 +431,7 @@ impl Column {
     }
 
     /// Note a change of the column that has the origin `o`.
-    fn change(&mut self, o: &Origin, added: Option<Column>, gone: Rows) {
+    fn change(&mut self, o: &Origin, added: Option<Column>, gone: Arc<Gone>) {
         let nullable = o.nullable || added.as_ref().is_some_and(|a| a.stats.null_count > 0);
         let origin = Origin::new(o.source.clone(), o.column, o.rows, nullable, added, gone);
         self.len = origin.len();
@@ -427,10 +458,9 @@ impl Column {
     }
 
     /// Note which rows are removed, if the values are not loaded.
-    pub(crate) fn remove_later(&mut self, removed: &[Range<usize>]) -> bool {
+    pub(crate) fn remove_later(&mut self, removal: &mut Removal) -> bool {
         let Some(o) = self.unloaded() else { return false };
-        let removed: Rows = removed.iter().map(|r| r.start as u64..r.end as u64).collect();
-        self.change(&o, o.added.clone(), remove_more(&o.gone, &removed));
+        self.change(&o, o.added.clone(), removal.after(&o.gone));
         true
     }
 }
@@ -516,6 +546,17 @@ impl Database {
             let t = self.table(table).into_iter();
             wanted.extend(t.flat_map(|t| columns.iter().filter_map(|c| t.columns.get(*c))));
         });
+        self.load_smallest(wanted, cancel)
+    }
+
+    /// Load those of some columns of a table that there is room for, like `load_within`.
+    pub fn load_some(&self, table: &str, columns: &[usize], cancel: &Cancel) -> Result<()> {
+        let t = self.table(table).into_iter();
+        let wanted = t.flat_map(|t| columns.iter().filter_map(|c| t.columns.get(*c))).collect();
+        self.load_smallest(wanted, cancel).map(drop)
+    }
+
+    fn load_smallest(&self, mut wanted: Vec<&Column>, cancel: &Cancel) -> Result<Streamed> {
         wanted.sort_unstable_by_key(|c| std::ptr::from_ref(*c) as usize);
         wanted.dedup_by_key(|c| std::ptr::from_ref(*c) as usize);
         let mut missing: Vec<&Column> = wanted.iter().copied().filter(|c| !c.is_loaded()).collect();

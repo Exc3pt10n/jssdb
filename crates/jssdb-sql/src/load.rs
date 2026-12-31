@@ -5,7 +5,7 @@ use crate::parser::{self, File, IfExists, clip};
 use crate::{Res, semantic};
 use jssdb_jqir::Catalog;
 use jssdb_storage::{Column, Database, Table};
-use jssdb_types::{Error, Result, Schema, Value};
+use jssdb_types::{Error, Result, Schema};
 
 /// A compiled statement that loads a file.
 #[derive(Clone, Debug, PartialEq)]
@@ -85,7 +85,7 @@ impl Load {
         for f in &schema.fields {
             columns.push(match content.schema().index_of(&f.name) {
                 Some(i) => content.columns()[i].clone(),
-                None => Column::from_values(f.ty, std::iter::repeat_n(Value::Null, content.rows()))?,
+                None => Column::nulls(f.ty, content.rows())?,
             });
         }
         // Checks NOT NULL.

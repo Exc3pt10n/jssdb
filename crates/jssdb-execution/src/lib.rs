@@ -18,7 +18,7 @@ pub use vectorized::{BATCH, SimdLevel, VectorOptions};
 pub use workers::spread;
 
 use jssdb_jqir::ValidatedPlan;
-use jssdb_storage::Database;
+use jssdb_storage::{Database, Room, Table};
 use jssdb_types::{Cancel, Result, Schema, Value};
 
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +82,27 @@ pub fn execute(
     limits: Limits,
 ) -> Result<QueryResult> {
     execute_with(plan, db, backend, limits, &Cancel::new())
+}
+
+/// The result as a table, in the order of the rows if it has one. There may be more rows than `limits` allow at once:
+/// what does not fit into `room` goes to a temporary file, see `Spool`.
+pub fn collect(
+    plan: &ValidatedPlan,
+    db: &Database,
+    options: VectorOptions,
+    limits: Limits,
+    room: Room,
+    cancel: &Cancel,
+) -> Result<Table> {
+    cancel.check()?;
+    if let Some((plan, db)) = recursions(plan, db, Backend::Vectorized(options), limits, cancel)? {
+        return collect(&plan, &db, options, limits, room, cancel);
+    }
+    plan.check_dependencies(db)?;
+    let memory = memory::Memory::new(limits);
+    let streamed = db.load_within(plan.root(), cancel)?;
+    let (parts, spool) = vectorized::collect(plan, db, &streamed, &memory, options, room, cancel)?;
+    spool.table(plan.output_schema().fields.clone(), parts, options.threads())
 }
 
 /// Like `execute`, but stops with an error soon after `cancel` fires. A query that

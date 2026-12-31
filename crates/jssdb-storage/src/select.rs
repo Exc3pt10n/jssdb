@@ -1,5 +1,7 @@
 //! Keeping only some rows of a table.
 
+use crate::piece::collect;
+use crate::stored::Removal;
 use crate::append::push_bits;
 use crate::narrow::same_width;
 use crate::{Bits, Codes, Narrow, Column, ColumnData, Dictionary, Table, ZONE_ROWS, Zones, get_bit, parallel};
@@ -183,6 +185,44 @@ impl Table {
         Ok(Table { schema: self.schema.clone(), columns, rows })
     }
 
+    /// Like `select`, but columns that are not loaded stay so. Of these only the rows are read.
+    pub fn read_rows(&self, columns: &[usize], kept: &[Range<usize>]) -> Result<Vec<Column>> {
+        check_ranges(kept, self.rows)?;
+        let rows = kept.iter().map(Range::len).sum();
+        let one = |i: &usize| {
+            let c = &self.columns[*i];
+            if c.is_loaded() || rows == 0 {
+                return match kept {
+                    [one] => c.slice(one.clone()),
+                    _ if rows == 0 => Ok(Column::empty(c.ty)),
+                    _ => Ok(c.select(kept, rows, 0, None)),
+                };
+            }
+            let (mut parts, mut at) = (vec![], 0);
+            while at < kept.len() {
+                // All ranges that end in the zone where this one ends, but at most a zone at once.
+                let end = (kept[at].end.div_ceil(ZONE_ROWS) * ZONE_ROWS).min(self.rows);
+                let n = kept[at..].partition_point(|k| k.end <= end);
+                let (from, to) = (kept[at].start, kept[at + n - 1].end);
+                for start in (from..to).step_by(ZONE_ROWS) {
+                    let piece = start..to.min(start + ZONE_ROWS);
+                    let mine = kept[at..at + n].iter().map(|k| k.start.max(piece.start)..k.end.min(piece.end));
+                    let mine: Vec<_> = mine.filter(|k| k.start < k.end).map(|k| k.start - start..k.end - start).collect();
+                    if !mine.is_empty() {
+                        // Only what is needed stays in memory.
+                        let some = collect(c.ty, &[(c.piece(piece)?, mine)], false);
+                        let all = std::iter::once(0..some.len).collect();
+                        parts.push((some, all));
+                    }
+                }
+                at += n;
+            }
+            let all = collect(c.ty, &parts, false);
+            Ok(Column::assemble(all.data.clone(), all.validity.clone(), all.len))
+        };
+        columns.iter().map(one).collect()
+    }
+
     /// Whether `remove` would accept these ranges.
     pub fn check_remove(&self, removed: &[Range<usize>]) -> Result<()> {
         check_ranges(removed, self.rows)
@@ -196,16 +236,20 @@ impl Table {
         if removed.is_empty() {
             return Ok(());
         }
-        let (kept, rows) = others(removed, self.rows);
+        let rows = self.rows - removed.iter().map(Range::len).sum::<usize>();
+        let mut removal = Removal::new(removed);
+        let now: Vec<_> = self.columns.iter_mut().filter_map(|c| (!c.remove_later(&mut removal)).then_some(c)).collect();
+        drop(removal);
+        if now.is_empty() {
+            self.rows = rows;
+            return Ok(());
+        }
+        let (kept, _) = others(removed, self.rows);
         // An update appends the new versions. Memory that nobody writes to costs nothing.
         let room = rows / 4;
-        let threads = self.copy_threads();
+        let threads = if self.rows < ZONE_ROWS { 1 } else { parallel::available().min(now.len()) };
         // Each column replaces its old form at once, so that few exist twice.
-        parallel::map(self.columns.iter_mut(), threads, |c| {
-            if !c.remove_later(removed) {
-                *c = c.select(&kept, rows, room, Some(removed));
-            }
-        });
+        parallel::map(now.into_iter(), threads, |c| *c = c.select(&kept, rows, room, Some(removed)));
         self.rows = rows;
         Ok(())
     }
