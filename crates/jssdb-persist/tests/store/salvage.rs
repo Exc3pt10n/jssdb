@@ -169,11 +169,13 @@ fn one_bad_file(disk: &Sim, model: &Database, report: &TableReport, bad: Option<
     let (disk, mut model, mut lost) = (disk.fork(), model.clone(), Lost::default());
     damage(&disk, &mut model, report, bad, &mut lost);
     let steps = disk.state().steps;
-    match disk.open().err() {
+    match disk.open_all().err() {
         Some(Error::Corrupt(m)) => assert!(m.contains(&report.file), "{context}: {m}"),
         e => panic!("{context}: {e:?}"),
     }
-    assert_eq!(disk.state().steps, steps, "{context}: a refused opening wrote something");
+    // If the damage is only found when the table is read, the database has been opened.
+    let refused = disk.state().steps == steps;
+    assert!(refused || disk.state().at_once == 0, "{context}: a refused opening wrote something");
     let check = disk.check().unwrap();
     assert!(!check.is_intact(), "{context}");
     let s = disk.open_salvage().unwrap();
@@ -217,7 +219,7 @@ fn histories_with_damage_match_a_model() {
                 assert_eq!(content(s.database()), content(&model), "{context}: {op:?}");
                 lost.verify(&disk, &s, &context);
             }
-            assert_eq!(disk.open().is_ok(), lost.0.is_empty(), "{context}");
+            assert_eq!(disk.open_all().is_ok(), lost.0.is_empty(), "{context}");
         }
         lost.heal(&disk, &mut model);
         assert_eq!(content(disk.open().unwrap().database()), content(&model), "{context}: healed");

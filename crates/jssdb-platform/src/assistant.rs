@@ -233,8 +233,9 @@ impl Assistant {
         for name in own {
             let Some(t) = db.table(&name) else { continue };
             let Some(user) = t.schema().index_of(Journal::USER) else { continue };
-            let drafts = drafts(t);
             let wrong = |e: jssdb_types::Error| e.to_string();
+            t.load().map_err(wrong)?;
+            let drafts = drafts(t);
             let mut t = t.clone();
             t.remove(&drafts).map_err(wrong)?;
             let (mut fields, mut columns) = (t.schema().fields.clone(), t.columns().to_vec());

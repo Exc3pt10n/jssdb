@@ -4,6 +4,7 @@
 
 use crate::csv::{Bad, Format, value};
 use crate::model::{Field, hint};
+use crate::odbc::{self, Odbc};
 use crate::postgres::Postgres;
 use crate::protocol::note;
 use crate::users::{guarded, write_private};
@@ -131,8 +132,8 @@ pub type Texts = Vec<Option<String>>;
 /// What a kind of database must be able to do. All that is read over one connection belongs to one
 /// moment, so that orders fit their customers.
 pub trait Connection {
-    /// Tables and views with their estimated numbers of rows.
-    fn tables(&mut self) -> Result<Vec<(String, u64)>, String>;
+    /// Tables and views with their estimated numbers of rows, if those are known.
+    fn tables(&mut self) -> Result<Vec<(String, Option<u64>)>, String>;
     fn describe(&mut self, table: &str) -> Result<Described, String>;
     /// The headings of a query. An error comes with the line in the query, if it is known.
     fn headings(&mut self, sql: &str) -> Result<Vec<String>, (Option<usize>, String)>;
@@ -145,15 +146,24 @@ pub trait Connection {
 
 /// The kinds of databases, told by the beginning of the address.
 pub fn connect(a: &Access) -> Result<Box<dyn Connection>, String> {
-    if is_postgres(&a.address) { Ok(Box::new(Postgres::connect(a)?)) } else { Err(UNKNOWN.into()) }
+    match &a.address {
+        p if is_postgres(p) => Ok(Box::new(Postgres::connect(a)?)),
+        o if o.starts_with(odbc::PREFIX) => Ok(Box::new(Odbc::connect(a)?)),
+        _ => Err(UNKNOWN.into()),
+    }
 }
 
 /// Whether an address can be one, before anybody is asked for a password.
 pub fn check_address(address: &str) -> Result<(), String> {
-    if is_postgres(address) { crate::postgres::check_address(address) } else { Err(UNKNOWN.into()) }
+    match address {
+        p if is_postgres(p) => crate::postgres::check_address(p),
+        o if o.starts_with(odbc::PREFIX) => odbc::check_address(o),
+        _ => Err(UNKNOWN.into()),
+    }
 }
 
-const UNKNOWN: &str = "die Adresse muss so aussehen: postgresql://NUTZER@SERVER:5432/DATENBANK. Andere Datenbanken gehen noch nicht";
+const UNKNOWN: &str = "die Adresse muss so aussehen: postgresql://NUTZER@SERVER:5432/DATENBANK. \
+    Für andere Datenbanken, über deren ODBC-Treiber: \"odbc:Driver={NAME};Server=SERVER;UID=NUTZER\"";
 
 fn is_postgres(address: &str) -> bool {
     ["postgresql://", "postgres://"].iter().any(|p| address.starts_with(p))

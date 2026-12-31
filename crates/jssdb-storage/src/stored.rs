@@ -1,0 +1,409 @@
+//! Columns whose values stay in a file until somebody needs them.
+//!
+//! Such a column knows its type and its length, where its values are, and which rows were removed and added
+//! since the file was written. Reading any value loads all of them. All clones share what is loaded, so
+//! it happens once. `Database::release` gives the memory back by putting a column that is not loaded
+//! in the place of one that is. Older clones of the database keep theirs until they are gone.
+
+use crate::{Bits, Column, ColumnData, ColumnStats, Database, Table, Zones, fresh_identity, parallel};
+use jssdb_jqir::Node;
+use jssdb_types::{Cancel, DataType, Error, Result};
+use std::fmt;
+use std::ops::{Deref, Range};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+
+/// Rows as ascending ranges that are not empty and do not overlap.
+pub type Rows = Vec<Range<u64>>;
+
+/// Why the values of a column cannot be loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadError {
+    /// The file breaks a rule of its format. Otherwise it could not be read, which may pass.
+    pub damaged: bool,
+    pub message: String,
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<LoadError> for Error {
+    fn from(e: LoadError) -> Error {
+        Error::Storage(e.message)
+    }
+}
+
+/// The columns of a table that somebody keeps elsewhere. They never change.
+pub trait Source: Send + Sync {
+    /// Read and check one column. There should be room for `more` further rows.
+    fn read(&self, column: usize, more: usize) -> std::result::Result<Column, LoadError>;
+    /// What a column takes there.
+    fn bytes(&self, column: usize) -> usize;
+}
+
+/// What a column in memory consists of. Only the methods of `Column` show it.
+#[derive(Clone, Debug)]
+pub struct Values {
+    pub(crate) data: ColumnData,
+    /// Set bits are non-null. Absent when the column holds no NULL.
+    pub(crate) validity: Option<Bits>,
+    pub(crate) len: usize,
+    pub(crate) stats: ColumnStats,
+    pub(crate) zones: Zones,
+}
+
+#[derive(Clone)]
+pub(crate) enum Held {
+    /// Nowhere else.
+    Own(Arc<Values>),
+    Stored(Arc<Stored>),
+}
+
+pub(crate) struct Stored {
+    origin: Arc<Origin>,
+    loaded: OnceLock<Arc<Values>>,
+    /// The time of `CLOCK` at the last `Column::load`.
+    used: AtomicU64,
+}
+
+/// Counts how often columns were asked for.
+static CLOCK: AtomicU64 = AtomicU64::new(0);
+
+/// How to get the values.
+struct Origin {
+    source: Arc<dyn Source>,
+    column: usize,
+    /// Rows in the source.
+    rows: usize,
+    /// Whether there may be NULLs.
+    nullable: bool,
+    /// Rows added since, including those removed again.
+    added: Option<Column>,
+    /// Which rows are gone, counted as if they were still there: first those of the source, then those added.
+    gone: Rows,
+    /// The values, as long as anybody has them. Locked while they are read, so that others wait for them.
+    known: Mutex<Weak<Values>>,
+}
+
+impl Origin {
+    fn len(&self) -> usize {
+        let gone: u64 = self.gone.iter().map(|r| r.end - r.start).sum();
+        self.rows + self.added.as_ref().map_or(0, Column::len) - gone as usize
+    }
+
+    fn values(&self) -> std::result::Result<Arc<Values>, LoadError> {
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(v) = known.upgrade() {
+            return Ok(v);
+        }
+        let mut c = self.source.read(self.column, self.added.as_ref().map_or(0, Column::len))?;
+        if let Some(added) = &self.added {
+            c.append(added);
+        }
+        if !self.gone.is_empty() {
+            c = c.without(&in_memory(&self.gone));
+        }
+        let c = c.narrow().unwrap_or(c);
+        let Held::Own(values) = c.held else { unreachable!("a source reads the values") };
+        *known = Arc::downgrade(&values);
+        Ok(values)
+    }
+}
+
+/// Ranges as they are passed to a table whose rows can all be in memory.
+fn in_memory(rows: &[Range<u64>]) -> Vec<Range<usize>> {
+    rows.iter().map(|r| r.start as usize..r.end as usize).collect()
+}
+
+impl Stored {
+    fn new(origin: Origin) -> Stored {
+        Stored { origin: Arc::new(origin), loaded: OnceLock::new(), used: AtomicU64::new(0) }
+    }
+
+    fn values(&self) -> std::result::Result<&Arc<Values>, LoadError> {
+        if let Some(v) = self.loaded.get() {
+            return Ok(v);
+        }
+        let values = self.origin.values()?;
+        Ok(self.loaded.get_or_init(|| values))
+    }
+}
+
+/// Loads the values. Panics if that fails, so whoever can report an error calls `load` before.
+impl Deref for Column {
+    type Target = Values;
+    #[inline]
+    fn deref(&self) -> &Values {
+        match &self.held {
+            Held::Own(v) => v,
+            Held::Stored(s) => match s.loaded.get() {
+                Some(v) => v,
+                None => s.values().unwrap_or_else(|e| panic!("{e}")),
+            },
+        }
+    }
+}
+
+/// Does not load anything.
+impl fmt::Debug for Column {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.is_loaded() {
+            true => (**self).fmt(f),
+            false => write!(f, "{} values of type {}, not loaded", self.len, self.ty),
+        }
+    }
+}
+
+impl Column {
+    pub(crate) fn own(values: Values) -> Column {
+        let (ty, len) = (values.data.data_type(), values.len);
+        Column { ty, len, identity: fresh_identity(), held: Held::Own(Arc::new(values)) }
+    }
+
+    pub(crate) fn empty(ty: DataType) -> Column {
+        Column::from_values(ty, []).expect("no value has a wrong type")
+    }
+
+    /// A column whose values are in `source` and not loaded yet.
+    pub fn stored(source: Arc<dyn Source>, column: usize, ty: DataType, rows: usize, nullable: bool) -> Column {
+        let origin = Origin { source, column, rows, nullable, added: None, gone: vec![], known: Mutex::default() };
+        Column { ty, len: rows, identity: fresh_identity(), held: Held::Stored(Arc::new(Stored::new(origin))) }
+    }
+
+    /// This column, now that `source` has exactly its values, too. It is loaded if it was before.
+    pub fn moved_to(&self, source: Arc<dyn Source>, column: usize, nullable: bool) -> Column {
+        let mut new = Column::stored(source, column, self.ty, self.len, nullable);
+        new.identity = self.identity.clone();
+        let Held::Stored(s) = &new.held else { unreachable!("just made") };
+        let (values, used) = match &self.held {
+            Held::Own(v) => (Some(v), CLOCK.load(Ordering::Relaxed)),
+            Held::Stored(s) => (s.loaded.get(), s.used.load(Ordering::Relaxed)),
+        };
+        if let Some(v) = values {
+            *s.origin.known.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(v);
+            let _ = s.loaded.set(v.clone());
+        }
+        s.used.store(used, Ordering::Relaxed);
+        new
+    }
+
+    /// Whether reading values takes no longer than usual.
+    pub fn is_loaded(&self) -> bool {
+        match &self.held {
+            Held::Own(_) => true,
+            Held::Stored(s) => s.loaded.get().is_some(),
+        }
+    }
+
+    /// Get the values into memory, if they are not there yet. From then on, reading them cannot fail.
+    pub fn load(&self) -> std::result::Result<(), LoadError> {
+        if let Held::Stored(s) = &self.held {
+            s.values()?;
+            s.used.store(CLOCK.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// The same column with its values in memory. If they were not there, only the result holds them.
+    pub fn fetch(&self) -> std::result::Result<Column, LoadError> {
+        let values = match &self.held {
+            Held::Own(_) => return Ok(self.clone()),
+            Held::Stored(s) => s.loaded.get().map_or_else(|| s.origin.values(), |v| Ok(v.clone()))?,
+        };
+        Ok(Column { held: Held::Own(values), ..self.clone() })
+    }
+
+    /// Whether there are NULLs. Loads the values only if they are allowed.
+    pub(crate) fn has_nulls(&self) -> std::result::Result<bool, LoadError> {
+        if let Held::Stored(s) = &self.held && !s.origin.nullable {
+            return Ok(false);
+        }
+        self.load()?;
+        Ok(self.stats.null_count > 0)
+    }
+
+    /// Not worth encoding again: neither loaded nor changed since it was written.
+    pub(crate) fn is_due(&self) -> bool {
+        match &self.held {
+            Held::Stored(s) if s.loaded.get().is_none() => s.origin.added.is_some() && self.load().is_ok(),
+            _ => true,
+        }
+    }
+
+    /// What an unloaded column takes in its file, with what was added since.
+    pub(crate) fn stored_bytes(&self) -> Option<usize> {
+        match &self.held {
+            Held::Stored(s) if s.loaded.get().is_none() => {
+                let o = &s.origin;
+                Some(o.source.bytes(o.column) + o.added.as_ref().map_or(0, Column::heap_bytes))
+            }
+            _ => None,
+        }
+    }
+
+    /// The origin, if the values are not in memory. Then changes are only noted.
+    fn unloaded(&self) -> Option<Arc<Origin>> {
+        match &self.held {
+            Held::Stored(s) if s.loaded.get().is_none() => Some(s.origin.clone()),
+            _ => None,
+        }
+    }
+
+    /// Note a change of the column that has the origin `o`.
+    fn change(&mut self, o: &Origin, added: Option<Column>, gone: Rows) {
+        let nullable = o.nullable || added.as_ref().is_some_and(|a| a.stats.null_count > 0);
+        let origin = Origin { source: o.source.clone(), column: o.column, rows: o.rows, nullable, added, gone, known: Mutex::default() };
+        self.len = origin.len();
+        self.held = Held::Stored(Arc::new(Stored::new(origin)));
+        self.identity = fresh_identity();
+    }
+
+    /// Append a column of the same type, whose values are loaded.
+    pub(crate) fn append(&mut self, more: &Column) {
+        if let Some(o) = self.unloaded() {
+            let mut added = o.added.clone().unwrap_or_else(|| Column::empty(self.ty));
+            added.append(more);
+            return self.change(&o, Some(added), o.gone.clone());
+        }
+        // While this one is the only one that has the values, they are not copied.
+        if let Held::Stored(s) = &self.held {
+            self.held = Held::Own(s.values().expect("loaded").clone());
+        }
+        let Held::Own(values) = &mut self.held else { unreachable!("just made") };
+        Arc::make_mut(values).append(more);
+        self.len = values.len;
+        // Copies cached under the old identity no longer match.
+        self.identity = fresh_identity();
+    }
+
+    /// Note which rows are removed, if the values are not loaded.
+    pub(crate) fn remove_later(&mut self, removed: &[Range<usize>]) -> bool {
+        let Some(o) = self.unloaded() else { return false };
+        let removed: Rows = removed.iter().map(|r| r.start as u64..r.end as u64).collect();
+        self.change(&o, o.added.clone(), remove_more(&o.gone, &removed));
+        true
+    }
+}
+
+/// Load columns on several threads, one column on each. Reading a column that was not loaded before works, too,
+/// but if it is damaged or unreadable, that panics.
+fn load<'a>(columns: impl Iterator<Item = &'a Column>, cancel: &Cancel) -> Result<()> {
+    let mut missing = Vec::new();
+    for c in columns {
+        // Also says that they are in use.
+        if c.is_loaded() { c.load()? } else { missing.push(c) }
+    }
+    let small = missing.iter().map(|c| c.heap_bytes()).sum::<usize>() < 1 << 20;
+    let threads = if small { 1 } else { parallel::available().min(missing.len()) };
+    let one = |c: &Column| {
+        cancel.check()?;
+        Ok(c.load()?)
+    };
+    parallel::map(missing.into_iter(), threads, one).into_iter().collect()
+}
+
+impl Table {
+    /// Load all columns.
+    pub fn load(&self) -> Result<()> {
+        load(self.columns.iter(), &Cancel::new())
+    }
+
+    /// Load some columns.
+    pub fn load_columns(&self, columns: &[usize]) -> Result<()> {
+        load(columns.iter().filter_map(|c| self.columns.get(*c)), &Cancel::new())
+    }
+
+    /// This table, now that `source` has its columns, too, see `Column::moved_to`.
+    pub fn moved_to(&self, source: &Arc<dyn Source>) -> Table {
+        let columns = self.schema.fields.iter().zip(&self.columns).enumerate();
+        let columns = columns.map(|(i, (f, c))| c.moved_to(source.clone(), i, f.nullable)).collect();
+        Table { schema: self.schema.clone(), columns, rows: self.rows }
+    }
+}
+
+impl Database {
+    /// Load all columns that a plan reads. If `cancel` fires, those that are being loaded are finished.
+    pub fn load_for(&self, plan: &Node, cancel: &Cancel) -> Result<()> {
+        let mut wanted = Vec::new();
+        plan.each_scan(&mut |table, columns| {
+            let t = self.table(table).into_iter();
+            wanted.extend(t.flat_map(|t| columns.iter().filter_map(|c| t.columns.get(*c))));
+        });
+        load(wanted.into_iter(), cancel)
+    }
+
+    /// Bytes of all loaded columns that `release` could give back.
+    pub fn releasable_bytes(&self) -> usize {
+        self.releasable().map(|(.., bytes)| bytes).sum()
+    }
+
+    /// Loaded columns that could be loaded again: table, position, last use and size.
+    fn releasable(&self) -> impl Iterator<Item = (&str, usize, u64, usize)> {
+        let of = |c: &Column| match &c.held {
+            Held::Stored(s) if s.loaded.get().is_some() => Some((s.used.load(Ordering::Relaxed), c.values_bytes())),
+            _ => None,
+        };
+        let columns = self.tables().flat_map(|(n, t)| t.columns.iter().enumerate().map(move |(i, c)| (n, i, c)));
+        columns.filter_map(move |(n, i, c)| of(c).map(|(used, bytes)| (n, i, used, bytes)))
+    }
+
+    /// If the loaded columns that are the same in a file take more than `limit` bytes, forget the values of
+    /// those that were not used for the longest time, until they take less. Says whether it did that. Clones of
+    /// the database keep the values, so the memory is free once these are gone.
+    pub fn release(&mut self, limit: usize) -> bool {
+        let mut held = self.releasable_bytes();
+        if held <= limit {
+            return false;
+        }
+        let mut all: Vec<_> = self.releasable().map(|(n, i, used, bytes)| (used, n.to_string(), i, bytes)).collect();
+        all.sort_unstable();
+        for (_, table, i, bytes) in all {
+            if held <= limit {
+                break;
+            }
+            held -= bytes;
+            let c = &mut self.table_mut(&table).expect("listed").columns[i];
+            if let Held::Stored(s) = &c.held {
+                let new = Stored { origin: s.origin.clone(), loaded: OnceLock::new(), used: AtomicU64::new(0) };
+                c.held = Held::Stored(Arc::new(new));
+            }
+        }
+        true
+    }
+}
+
+/// Add a range behind all others.
+#[doc(hidden)]
+pub fn push(out: &mut Rows, r: Range<u64>) {
+    match out.last_mut() {
+        _ if r.is_empty() => {}
+        Some(l) if l.end == r.start => l.end = r.end,
+        _ => out.push(r),
+    }
+}
+
+/// The places `gone` and those of the rows that are then at the positions `removed`.
+pub fn remove_more(gone: &[Range<u64>], removed: &[Range<u64>]) -> Rows {
+    let mut out = Rows::new();
+    let mut before = 0;
+    let mut gone = gone.iter().peekable();
+    for r in removed {
+        let mut at = r.start;
+        // Every gap that lies before the end of the range, which may be split by it.
+        while let Some(g) = gone.next_if(|g| g.start - before < r.end) {
+            let position = g.start - before;
+            if position > at {
+                push(&mut out, at + before..g.start);
+                at = position;
+            }
+            push(&mut out, g.clone());
+            before += g.end - g.start;
+        }
+        push(&mut out, at + before..r.end + before);
+    }
+    gone.for_each(|g| push(&mut out, g.clone()));
+    out
+}

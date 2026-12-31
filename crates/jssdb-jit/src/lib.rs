@@ -113,6 +113,7 @@ impl JitEngine {
         cancel.check()?;
         let start = Instant::now();
         plan.check_dependencies(db)?;
+        db.load_for(plan.root(), cancel)?;
         let isa = match &self.isa {
             Ok(isa) => isa,
             Err(e) => return Ok(JitOutcome::Unsupported(e.clone())),

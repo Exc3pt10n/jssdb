@@ -140,8 +140,8 @@ and zone maps from the values.
 
 ## Database directory
 
-The crate `jssdb-persist` keeps tables in a directory. All tables are still held in memory;
-the directory exists so that they survive.
+The crate `jssdb-persist` keeps tables in a directory. Queries work on columns in memory, which are
+[loaded when a query needs them](#loading-on-demand).
 
 | File | Content |
 |---|---|
@@ -202,10 +202,32 @@ Checkpoints happen only when `Store::checkpoint` is called; `log_bytes` helps to
 does it by itself. If a new file cannot be written, nothing has changed and the store goes on.
 Log entries of [damaged tables](#damaged-table-files) move along.
 
-**Open.** Every file is read and checked completely, including all rules of
-`Column::from_parts`. Statistics and zone maps are not stored but computed again, so a file
-cannot supply a wrong one. Then the log is replayed. No memory is reserved for a size before
-that size has been compared with the length of the file.
+**Open.** The manifest and the log are read and checked completely, and each table file must exist and have the right size. Files up to
+1 MiB are also read and checked, larger ones stay open and are read [on demand](#loading-on-demand). Then the log is replayed.
+
+A column is checked when it is read: the checksums of its blocks and all rules of `Column::from_parts`. Statistics and zone maps are
+not stored but computed again, so a file cannot supply a wrong one. No memory is reserved for a size before that size has been
+compared with the length of the file.
+
+### Loading on demand
+
+A column of a stored table is either in memory or only known by its place in the file. `Database::load_for` loads those that a plan
+reads, on several threads, before the plan is executed. The backends and the engine do that by themselves. Other code that reads
+values calls `Table::load` or `Table::load_columns` first, which can fail. Reading a value of a column that is not there loads it as
+well, but panics if that fails.
+
+- **Snapshots stay as they are.** Table files are never modified, and an open file can be read after it was replaced and deleted.
+  Clones of a database share what is loaded, also if it is loaded after the clone was made.
+- **Small changes load nothing.** Rows added to or removed from a column that is not in memory are only noted, and applied when it is
+  loaded. So opening with a log, an `INSERT` and a checkpoint do not need the table in memory; a checkpoint reads one column at a time.
+- **Memory can be given back.** `Store::release(limit)` forgets the columns that were not used for the longest time, until those
+  that are the same in a file take at most `limit` bytes. Older clones keep theirs until they are gone. Columns that were changed while
+  they were in memory stay until the next checkpoint, since the file lacks the change. The [server](server.md#limits) and the platform do this
+  between queries. A query itself needs all columns that it reads in memory at once.
+- **At most 400 files stay open.** Tables beyond that are read when the database is opened.
+- **Statistics of the optimizer** cover a column from the first query on that reads it.
+
+Measurements are in [performance results](performance-results.md#loading-on-demand).
 
 ### What survives a crash
 
@@ -263,9 +285,16 @@ A damaged manifest or log makes the whole directory unopenable, also for salvagi
 A table is damaged if its file is missing, has the wrong size, fails a checksum or breaks a
 rule of the format.
 
-`Store::open` is strict: it fails, names every damaged table and changes nothing. A program that
-does not expect damage would otherwise run on with tables silently missing.
-`Store::open_salvage` opens the intact tables, with all guarantees above, and lists the others
+`Store::open` is strict: it fails, names every table whose damage it sees and changes nothing. A program that
+does not expect damage would otherwise run on with tables silently missing. In files larger than 1 MiB it sees only a missing file
+and a wrong size. Wrong content is found when a column is read, and never becomes a result:
+
+- The query fails with an error that names file and table. Other tables and columns can still be used.
+- `Store::verifier` compares the checksums of all these files, on another thread if wanted. `jssdb serve` and the platform do that after
+  each start, at no more than 200 MiB per second, and print what is damaged.
+- A checkpoint that meets such a table leaves its file and its log entries alone, writes the others and returns `Corrupt`. The store goes on.
+
+`Store::open_salvage` checks everything. It opens the intact tables, with all guarantees above, and lists the others
 in `damaged()`: name, file, reason, rows expected in the file, rows in the log and rows that the log removes.
 
 - A damaged table is not in `database()`, but its name stays taken. `create_table`, `append`
@@ -354,7 +383,8 @@ manifest, `MANIFEST` was taken away after every operation and after every simula
 replaceable without losing an acknowledged operation. Stretches of 1, 30 and 100 bytes were damaged at each
 place of a log and had to cost exactly the entries they touch. Removing and changing rows is part of all
 these histories. Logs with such entries were also damaged at random, and the result compared with
-the rows that follow from the intact entries alone. No test cut the power of a real machine, and only NTFS on Windows was used.
+the rows that follow from the intact entries alone. These tests cover
+tables that are read at once and ones that are read on demand. No test cut the power of a real machine, and only NTFS on Windows was used.
 
 `cargo run --release -p jssdb-persist --example measure -- NEW_DIR` measures create, append,
 checkpoint and open.

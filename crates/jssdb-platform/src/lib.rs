@@ -23,6 +23,7 @@ mod http;
 mod locks;
 mod meaning;
 mod model;
+mod odbc;
 mod planning;
 mod postgres;
 mod protocol;

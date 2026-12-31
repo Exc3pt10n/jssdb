@@ -14,7 +14,7 @@ use calamine::{Data, DataRef, Reader, Xlsx};
 use jssdb_persist::Store;
 use jssdb_types::{DataType, Field, Meaning, Value};
 use rust_xlsxwriter::{Color, Format, Formula, Workbook, Worksheet, XlsxError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
 const PLAN: &str = "Planung";
@@ -170,6 +170,26 @@ fn cells(book: &mut Xlsx<Cursor<&[u8]>>, sheet: &str) -> Result<Cells, String> {
     Ok(out)
 }
 
+/// The formulas of a sheet without a result. Programs that change a file without computing it leave these.
+fn uncomputed(book: &mut Xlsx<Cursor<&[u8]>>, sheet: &str) -> Result<Vec<(u32, u32)>, String> {
+    let wrong = |e: calamine::XlsxError| format!("die Excel-Datei ist nicht lesbar: {e}");
+    let mut formulas = BTreeSet::new();
+    let mut reader = book.worksheet_cells_reader(sheet).map_err(wrong)?;
+    while let Some(cell) = reader.next_formula().map_err(wrong)? {
+        if !cell.get_value().is_empty() {
+            formulas.insert(cell.get_position());
+        }
+    }
+    drop(reader);
+    let mut reader = book.worksheet_cells_reader(sheet).map_err(wrong)?;
+    while let Some(cell) = reader.next_cell().map_err(wrong)? {
+        if !matches!(cell.get_value(), DataRef::Empty) {
+            formulas.remove(&cell.get_position());
+        }
+    }
+    Ok(formulas.into_iter().collect())
+}
+
 fn place((row, column): (u32, u32)) -> String {
     format!("{}{}", u16::try_from(column).map_or("?".into(), rust_xlsxwriter::utility::column_number_to_name), row + 1)
 }
@@ -249,6 +269,12 @@ pub fn load(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Ac
         }
     }
     let key_columns = key_columns.into_iter().zip(&heads).map(|(c, h)| c.ok_or_else(|| format!("in der Datei fehlt die Spalte '{h}'"))).collect::<Result<Vec<_>, _>>()?;
+
+    // Read as nothing, they would set the plan to 0.
+    let read = |c: u32| key_columns.contains(&c) || values.iter().any(|(v, _)| *v == c);
+    if let Some(at) = uncomputed(&mut book, PLAN)?.into_iter().find(|(_, c)| read(*c)) {
+        return Err(Refused::Wrong(format!("die Formel in {} hat noch kein Ergebnis. Öffne die Datei in Excel, speichere sie und lies sie dann ein", place(at))));
+    }
 
     let mut rows = BTreeMap::new();
     let mut changed = BTreeMap::new();

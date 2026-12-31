@@ -16,6 +16,7 @@ JQIR text/binary -> validate -> ValidatedPlan -> engine: rewrite, estimate, choo
 | `jssdb-types` | Types, values, comparison rules, exact summation, errors |
 | `jssdb-jqir` | Logical plans, text and binary codecs, validator |
 | `jssdb-buffer` | Growing arrays that table versions share |
+| `jssdb-odbc` | Reads from other databases through ODBC drivers that the user has installed; loads the driver manager when it is needed |
 | `jssdb-storage` | Immutable typed columns, statistics, zone maps, CSV loading |
 | `jssdb-parquet` | Loading Parquet files |
 | `jssdb-persist` | Table files, manifest, write-ahead log, recovery |
@@ -31,7 +32,7 @@ JQIR text/binary -> validate -> ValidatedPlan -> engine: rewrite, estimate, choo
 | `jssdb-cli`, `jssdb-bench` | The `jssdb` command; the benchmark harness |
 
 Only `jssdb-jit` (Cranelift), `jssdb-gpu` (`wgpu`, `bytemuck`), `jssdb-parquet` (`parquet`, `bytes`) and `jssdb-jqir` (`regex`) have direct third-party
-dependencies, and on Windows the programs (`mimalloc`). `unsafe` code exists only in `jssdb-buffer` (shared memory of table versions), `jssdb-execution/src/kernels.rs` (AVX2) and
+dependencies, and on Windows the programs (`mimalloc`). `unsafe` code exists only in `jssdb-buffer` (shared memory of table versions), `jssdb-odbc` (calls into ODBC), `jssdb-execution/src/kernels.rs` (AVX2) and
 `jssdb-jit/src/kernel.rs` (calling generated code); most crates forbid it.
 
 ## Invariants
