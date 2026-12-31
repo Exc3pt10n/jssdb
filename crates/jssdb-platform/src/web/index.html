@@ -9,8 +9,13 @@
 <script src="/app.js" defer></script>
 </head>
 <body>
+<button id="zum_inhalt" type="button">Zum Inhalt</button>
 <nav>
-  <h1 id="projekt">JSSDB</h1>
+  <div id="leiste">
+    <h1 id="projekt">JSSDB</h1>
+    <button id="menue" type="button" aria-expanded="false" aria-controls="ziele">Menü</button>
+  </div>
+  <div id="ziele">
   <h2 id="kopf_uebersichten">Übersichten</h2>
   <ul id="uebersichten"></ul>
   <h2>Berichte</h2>
@@ -25,8 +30,9 @@
     <button id="passwort" type="button">Passwort ändern</button>
     <button id="abmelden" type="button">Abmelden</button>
   </div>
+  </div>
 </nav>
-<main>
+<main tabindex="-1">
   <header>
     <h2 id="titel"></h2>
     <p id="hinweis"></p>
