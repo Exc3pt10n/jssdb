@@ -67,25 +67,37 @@ const HIRES: &str = "Anleger,Datum,Boote,Einnahme\nNordufer,2027-05-01,4,80.00\n
 fn names_become_the_keys_of_the_master_data() {
     let h = Hire::new("text", ["S1", "S2", "S3", "S4", "S5"]);
     let said = h.suggest("daten/fahrten.csv", HIRES);
-    has(&h.read("merkmale/steg.yaml"), &["erlaubt: stammdaten"]);
-    has(&said, &["Die Spalte \"Anleger\" nennt 'steg' beim Namen, wie 'stegname' in 'stege' (4 von 5 verschiedenen Werten kommen dort vor)", "bleiben als Wert stehen"]);
+    has(&said, &["Die Spalte \"Anleger\" nennt 'steg' beim Namen, wie 'stegname' in 'stege' (4 von 5 verschiedenen Werten kommen dort vor)", "bekommen ein '?' davor"]);
     assert!(!h.0.join("merkmale/anleger.yaml").exists());
     let out = h.ok(&["ausfuehren"]);
     // Every row once, whatever its name leads to.
-    has(&out, &["fahrten: 6 Zeilen (neu)", "'Inselsteg' steht nicht in den Stammdaten 'stege'"]);
+    has(&out, &["fahrten: 6 Zeilen (neu)", "Regel 'steg_bekannt': 2 Zeilen verstoßen dagegen, zum Beispiel: steg ? Mole"]);
     let report = h.ok(&["bericht", "fahrten_bericht"]);
     has(&report, &["Nordufer", "Inselsteg", "17"]);
     // Once the master data know a stage and a name is unique, the same rows find them.
     h.stages(&["S1", "S2", "S3", "S4", "S5", "S6"], &["Nordufer", "Schilfbucht", "Alte Werft", "Mole", "Kleine Mole", "Inselsteg"]);
     let out = h.ok(&["ausfuehren"]);
-    assert!(!out.contains("steht nicht in den Stammdaten"), "{out}");
+    assert!(!out.contains("steg_bekannt"), "{out}");
 }
 
 #[test]
-fn numbers_as_keys_get_one_that_no_stage_has() {
+fn unknown_names_do_not_take_each_others_place() {
     let h = Hire::new("ganzzahl", ["101", "102", "103", "104", "105"]);
-    has(&h.suggest("daten/fahrten.csv", &HIRES.replace("Mole", "Alte Werft")), &["bekommen 'steg' -1"]);
-    has(&h.ok(&["ausfuehren"]), &["'-1' steht nicht in den Stammdaten 'stege'"]);
+    has(&h.suggest("daten/fahrten.csv", HIRES), &["bekommen 'steg' -1, und 'steg_laut_datei' behält den Namen"]);
+    // Two on one day with equal figures, and later another one on the day of the first.
+    h.write("daten/fahrten.csv", "Anleger,Datum,Boote,Einnahme\nInselsteg,2027-05-01,5,10.00\nLeuchtturm,2027-05-01,5,10.00\nNordufer,2027-05-01,1,2.00\n");
+    has(&h.ok(&["ausfuehren"]), &["fahrten: 3 Zeilen (neu)", "Regel 'steg_bekannt': 2 Zeilen", "steg_laut_datei Inselsteg"]);
+    h.write("daten/fahrten.csv", "Anleger,Datum,Boote,Einnahme\nMole,2027-05-01,7,10.00\n");
+    h.ok(&["ausfuehren"]);
+    has(&h.ok(&["bericht", "fahrten_bericht"]), &["boote 18"]);
+}
+
+#[test]
+fn an_unknown_name_is_never_the_key_of_something_else() {
+    let h = Hire::new("text", ["S1", "S2", "S3", "S4", "S5"]);
+    h.suggest("daten/fahrten.csv", &HIRES.replace("Inselsteg", "S2"));
+    has(&h.ok(&["ausfuehren"]), &["Regel 'steg_bekannt': 2 Zeilen"]);
+    has(&h.ok(&["bericht", "fahrten_bericht"]), &["? S2"]);
 }
 
 #[test]
@@ -109,7 +121,6 @@ fn a_list_that_describes_things_by_name_joins_their_master_data() {
     h.write("berichte/gewaesser.yaml", "bericht: gewaesser\nsicht: fahrten_sicht\nzeilen: [gewaesser]\nkennzahlen: [boote]\n");
     h.ok(&["ausfuehren"]);
     let report = h.ok(&["bericht", "gewaesser"]);
-    println!("{said}\n{report}");
     has(&report, &["Haffsee", "Mühlteich"]);
 }
 
@@ -128,5 +139,5 @@ fn a_new_column_of_a_known_file_gets_the_steps() {
     let h = Hire::new("text", ["S1", "S2", "S3", "S4", "S5"]);
     h.suggest("daten/boote.csv", "Boot,Datum,Stunden\nB1,2027-05-01,4\nB2,2027-05-01,2\nB1,2027-05-02,3\n");
     let said = h.suggest("daten/boote.csv", "Boot,Datum,Stunden,Anleger\nB1,2027-05-01,4,Nordufer\nB2,2027-05-01,2,Schilfbucht\nB1,2027-05-02,3,Alte Werft\n");
-    has(&said, &["Soll die Spalte dazu dienen, dann nimm in der Umrechnung statt des Namens COALESCE(\"steg_zum_namen\", \"anleger\") AS \"steg\""]);
+    has(&said, &["Soll die Spalte dazu dienen, dann nimm in der Umrechnung zusätzlich zum Namen COALESCE(\"steg_zum_namen\", '? ' || \"anleger\") AS \"steg\""]);
 }
