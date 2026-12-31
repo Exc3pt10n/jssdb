@@ -12,7 +12,14 @@ use std::time::SystemTime;
 pub struct Tls {
     certificate: PathBuf,
     key: PathBuf,
-    now: Mutex<(Changed, Arc<ServerConfig>)>,
+    now: Mutex<InUse>,
+}
+
+struct InUse {
+    changed: Changed,
+    config: Arc<ServerConfig>,
+    /// Why files that changed since are not in use.
+    refused: Option<String>,
 }
 
 /// When the files were written.
@@ -22,21 +29,29 @@ impl Tls {
     /// Both files in PEM format, the certificate followed by those that lead to the root.
     pub fn read(certificate: &Path, key: &Path) -> Result<Tls, String> {
         let config = load(certificate, key)?;
-        let now = Mutex::new((changed(certificate, key), config));
+        let now = Mutex::new(InUse { changed: changed(certificate, key), config, refused: None });
         Ok(Tls { certificate: certificate.into(), key: key.into(), now })
     }
 
     pub(crate) fn config(&self) -> Arc<ServerConfig> {
         let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
         let changed = changed(&self.certificate, &self.key);
-        if changed != now.0 {
-            // While only one of the two files is new they do not fit. The next change is tried again.
-            now.0 = changed;
-            if let Ok(new) = load(&self.certificate, &self.key) {
-                now.1 = new;
+        if changed != now.changed {
+            // Until it succeeds every connection tries again: while only one of the two files is new they do
+            // not fit, and rights that are put right later do not change the time of a file.
+            match load(&self.certificate, &self.key) {
+                Ok(new) => {
+                    eprintln!("Das erneuerte Zertifikat ist in Gebrauch");
+                    *now = InUse { changed, config: new, refused: None };
+                }
+                Err(e) if now.refused.as_ref() != Some(&e) => {
+                    eprintln!("Das erneuerte Zertifikat geht nicht, das alte bleibt in Gebrauch: {e}");
+                    now.refused = Some(e);
+                }
+                Err(_) => {}
             }
         }
-        now.1.clone()
+        now.config.clone()
     }
 }
 
