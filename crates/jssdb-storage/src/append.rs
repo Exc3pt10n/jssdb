@@ -19,7 +19,7 @@ pub(crate) fn push_bits(out: &mut Bits, len: usize, more: &[u64], n: usize) {
     }
 }
 
-fn all_ones(len: usize) -> Bits {
+pub(crate) fn all_ones(len: usize) -> Bits {
     (0..len.div_ceil(64)).map(|w| if (w + 1) * 64 <= len { !0 } else { !(!0 << (len % 64)) }).collect()
 }
 

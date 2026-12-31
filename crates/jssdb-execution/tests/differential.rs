@@ -4,7 +4,9 @@
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
 use jssdb_jqir::{build::*, *};
-use jssdb_storage::{Database, Table};
+use jssdb_storage::{Column, Database, Dictionary, LoadError, Source, Table, Zones};
+use std::ops::Range;
+use std::sync::Arc;
 use jssdb_types::{DataType, Error, Field, Meaning, Reading, Schema, Value};
 
 struct Rng(u64);
@@ -215,6 +217,59 @@ fn encoded(db: &Database) -> Database {
     out
 }
 
+/// Stands for the file of a table.
+struct Elsewhere(Table);
+
+impl Source for Elsewhere {
+    fn read(&self, _: usize, _: usize) -> Result<Column, LoadError> {
+        panic!("the column is loaded")
+    }
+    fn bytes(&self, _: usize) -> usize {
+        1
+    }
+    fn piece(&self, column: usize, rows: Range<usize>) -> Result<Column, LoadError> {
+        let c = self.0.columns()[column].slice(rows).unwrap();
+        // Files hold numbers in plain form.
+        Ok(c.widen().unwrap_or(c))
+    }
+    fn dictionary(&self, column: usize) -> Result<Option<Dictionary>, LoadError> {
+        Ok(self.0.columns()[column].dictionary().cloned())
+    }
+    fn zones(&self, column: usize) -> Result<Arc<Zones>, LoadError> {
+        Ok(Arc::new(self.0.columns()[column].zones().clone()))
+    }
+}
+
+/// The same tables, but without room for any column. Rows were removed from the middle, and the last ones
+/// were added later.
+fn streamed(db: &Database, r: &mut Rng) -> Database {
+    let mut out = Database::default();
+    out.set_room(0);
+    for (name, t) in db.tables() {
+        let (n, m) = (r.below(t.rows() + 1), r.below(t.rows() + 1));
+        let part = |r: Range<usize>| t.select(if r.is_empty() { &[] } else { std::slice::from_ref(&r) }).unwrap();
+        let mut file = part(0..n);
+        file.append(&part(0..m)).unwrap();
+        let tail = r.below(m + 1);
+        file.append(&part(n..n + tail.min(t.rows() - n))).unwrap();
+        let after = file.rows() - n - m;
+        let mut one = Database::default();
+        one.insert(name, file.moved_to(&(Arc::new(Elsewhere(file.clone())) as Arc<dyn Source>)));
+        one.release(0);
+        let mut file = one.remove(name).unwrap();
+        if m > 0 {
+            file.remove(std::slice::from_ref(&(n..n + m))).unwrap();
+        }
+        if n + after < t.rows() {
+            file.append(&part(n + after..t.rows())).unwrap();
+        }
+        // Columns without any value count as loaded.
+        assert!(file.rows() == t.rows() && (n + after == 0 || file.columns().iter().all(|c| !c.is_loaded())));
+        out.insert(name, file);
+    }
+    out
+}
+
 fn agree(a: &Result<QueryResult, Error>, b: &Result<QueryResult, Error>) -> bool {
     match (a, b) {
         (Ok(a), Ok(b)) => a.same_as(b),
@@ -259,7 +314,12 @@ fn campaign(part: u64) {
         }
         let coded = encoded(&db);
         assert!(agree(&want, &execute(&v, &coded, Backend::Reference, limits)), "case {id}");
+        let in_pieces = [streamed(&db, &mut r), streamed(&coded, &mut r)];
         for (name, o) in backends {
+            for db in &in_pieces {
+                let got = execute(&v, db, Backend::Vectorized(o), limits);
+                assert!(agree(&want, &got), "case {id} on {name}, in pieces\n{}\nwant {want:?}\ngot {got:?}", print(&p));
+            }
             let got = execute(&v, &coded, Backend::Vectorized(o), limits);
             assert!(agree(&want, &got), "case {id} on {name}, encoded\n{}\nwant {want:?}\ngot {got:?}", print(&p));
             let got = execute(&v, &db, Backend::Vectorized(o), limits);
@@ -466,7 +526,12 @@ fn large_input_paths_match_reference() {
     }).collect::<Vec<_>>();
     std::thread::scope(|s| {
         let want = s.spawn(|| results(&db, Backend::Reference));
-        let runs = [(1, 2048, &db), (8, 2048, &db), (24, 256, &coded), (3, 100_000, &db), (1, 2048, &coded)];
+        let in_pieces = [streamed(&db, &mut Rng(1)), streamed(&coded, &mut Rng(2))];
+        let [plain, codes] = &in_pieces;
+        let runs = [
+            (1, 2048, &db), (8, 2048, &db), (24, 256, &coded), (3, 100_000, &db), (1, 2048, &coded),
+            (4, 2048, plain), (4, 2048, codes), (3, 100_000, codes),
+        ];
         let got: Vec<_> = runs.map(|(threads, batch, db)| {
             results(db, Backend::Vectorized(VectorOptions::default().with_threads(threads).with_batch(batch)))
         }).into();

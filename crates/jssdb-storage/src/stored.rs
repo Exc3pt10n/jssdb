@@ -4,8 +4,11 @@
 //! since the file was written. Reading any value loads all of them. All clones share what is loaded, so
 //! it happens once. `Database::release` gives the memory back by putting a column that is not loaded
 //! in the place of one that is. Older clones of the database keep theirs until they are gone.
+//!
+//! If there is no room for all columns of a query, `Database::load_within` names those to read with `Column::piece`.
 
-use crate::{Bits, Column, ColumnData, ColumnStats, Database, Table, Zones, fresh_identity, parallel};
+use crate::piece::collect;
+use crate::{Bits, Column, ColumnData, ColumnStats, Database, Dictionary, Table, ZONE_ROWS, Zones, fresh_identity, parallel};
 use jssdb_jqir::Node;
 use jssdb_types::{Cancel, DataType, Error, Result};
 use std::fmt;
@@ -42,6 +45,15 @@ pub trait Source: Send + Sync {
     fn read(&self, column: usize, more: usize) -> std::result::Result<Column, LoadError>;
     /// What a column takes there.
     fn bytes(&self, column: usize) -> usize;
+    /// Read and check some rows of a column, without statistics and zones. Text that has a dictionary comes as codes
+    /// of `dictionary`.
+    fn piece(&self, column: usize, rows: Range<usize>) -> std::result::Result<Column, LoadError>;
+    /// The dictionary of a text column that has one.
+    fn dictionary(&self, column: usize) -> std::result::Result<Option<Dictionary>, LoadError>;
+    /// The zones of a number column. The first call may have to read all of it.
+    fn zones(&self, column: usize) -> std::result::Result<Arc<Zones>, LoadError>;
+    /// A query that read pieces has ended, so what was kept for the next piece can go.
+    fn rest(&self) {}
 }
 
 /// What a column in memory consists of. Only the methods of `Column` show it.
@@ -86,12 +98,86 @@ struct Origin {
     gone: Rows,
     /// The values, as long as anybody has them. Locked while they are read, so that others wait for them.
     known: Mutex<Weak<Values>>,
+    /// The rows gone before each range in `gone`, for reading in pieces.
+    before: OnceLock<Vec<u64>>,
+    dictionary: OnceLock<Option<Dictionary>>,
+    zones: OnceLock<Arc<Zones>>,
 }
 
 impl Origin {
+    fn new(source: Arc<dyn Source>, column: usize, rows: usize, nullable: bool, added: Option<Column>, gone: Rows) -> Origin {
+        let (before, dictionary, zones) = Default::default();
+        Origin { source, column, rows, nullable, added, gone, known: Mutex::default(), before, dictionary, zones }
+    }
+
     fn len(&self) -> usize {
         let gone: u64 = self.gone.iter().map(|r| r.end - r.start).sum();
         self.rows + self.added.as_ref().map_or(0, Column::len) - gone as usize
+    }
+
+    /// Where a row is, counted as if no row was gone.
+    fn place(&self, row: usize) -> usize {
+        let before = self.before.get_or_init(|| {
+            let sum = |n: &mut u64, r: &Range<u64>| Some(std::mem::replace(n, *n + r.end - r.start));
+            self.gone.iter().scan(0, sum).collect()
+        });
+        // The ranges in front of the row are those that start, by the numbers of the rows that are left, at most there.
+        let (mut lo, mut hi) = (0, self.gone.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.gone[mid].start - before[mid] <= row as u64 { lo = mid + 1 } else { hi = mid }
+        }
+        let gone = lo.checked_sub(1).map_or(0, |i| before[i] + self.gone[i].end - self.gone[i].start);
+        row + gone as usize
+    }
+
+    /// The smallest range of places that has all of some rows, of which there is at least one.
+    fn places(&self, rows: &Range<usize>) -> Range<usize> {
+        if self.gone.is_empty() { rows.clone() } else { self.place(rows.start)..self.place(rows.end - 1) + 1 }
+    }
+
+    /// Some rows. Only codes of the dictionary of the source are used as codes.
+    fn piece(&self, rows: Range<usize>, ty: DataType) -> std::result::Result<Column, LoadError> {
+        if rows.is_empty() {
+            return Ok(Column::empty(ty));
+        }
+        let all = self.places(&rows);
+        if self.gone.is_empty() && all.end <= self.rows {
+            return self.source.piece(self.column, all);
+        }
+        let mut parts = vec![];
+        // Between the rows there can be any number of others that are gone.
+        for start in all.clone().step_by(ZONE_ROWS) {
+            let part = start..all.end.min(start + ZONE_ROWS);
+            let first = self.gone.partition_point(|g| g.end <= part.start as u64);
+            let (mut kept, mut at) = (vec![], part.start);
+            for g in self.gone[first..].iter().take_while(|g| g.start < part.end as u64) {
+                kept.push(at..(g.start as usize).max(at));
+                at = (g.end as usize).min(part.end);
+            }
+            kept.push(at..part.end);
+            // What is in the source and what was added.
+            for (from, to) in [(0, self.rows), (self.rows, usize::MAX)] {
+                let mine = kept.iter().map(|k| k.start.max(from)..k.end.min(to)).filter(|k| k.start < k.end);
+                let mine: Vec<_> = mine.collect();
+                let (Some(a), Some(b)) = (mine.first(), mine.last()) else { continue };
+                match &self.added {
+                    Some(added) if from > 0 || self.rows == 0 => {
+                        parts.push((added.clone(), mine.iter().map(|k| k.start - from..k.end - from).collect()));
+                    }
+                    _ => {
+                        let c = self.source.piece(self.column, a.start..b.end)?;
+                        // Only the rows that stay, so that no more than those are held.
+                        let rows = mine.iter().map(|k| k.start - a.start..k.end - a.start).collect();
+                        let codes = c.dictionary().is_some();
+                        let c = collect(ty, &[(c, rows)], codes);
+                        let all = std::iter::once(0..c.len).collect();
+                        parts.push((c, all));
+                    }
+                }
+            }
+        }
+        Ok(collect(ty, &parts, all.end <= self.rows))
     }
 
     fn values(&self) -> std::result::Result<Arc<Values>, LoadError> {
@@ -169,7 +255,7 @@ impl Column {
 
     /// A column whose values are in `source` and not loaded yet.
     pub fn stored(source: Arc<dyn Source>, column: usize, ty: DataType, rows: usize, nullable: bool) -> Column {
-        let origin = Origin { source, column, rows, nullable, added: None, gone: vec![], known: Mutex::default() };
+        let origin = Origin::new(source, column, rows, nullable, None, vec![]);
         Column { ty, len: rows, identity: fresh_identity(), held: Held::Stored(Arc::new(Stored::new(origin))) }
     }
 
@@ -216,6 +302,52 @@ impl Column {
         Ok(Column { held: Held::Own(values), ..self.clone() })
     }
 
+    fn origin(&self) -> Option<&Origin> {
+        if let Held::Stored(s) = &self.held { Some(&s.origin) } else { None }
+    }
+
+    /// Read some rows without loading the others. The result has no statistics and no zones. Text comes
+    /// as codes only if they are those of `stored_dictionary`.
+    pub fn piece(&self, rows: Range<usize>) -> std::result::Result<Column, LoadError> {
+        match self.origin() {
+            Some(o) => o.piece(rows, self.ty),
+            None => Ok(collect(self.ty, &[(self.clone(), vec![rows])], false)),
+        }
+    }
+
+    /// The dictionary that this column has in its file, which need not have the texts of `stored_added`.
+    pub fn stored_dictionary(&self) -> std::result::Result<Option<&Dictionary>, LoadError> {
+        let Some(o) = self.origin() else { return Ok(None) };
+        if o.dictionary.get().is_none() {
+            let d = o.source.dictionary(o.column)?;
+            let _ = o.dictionary.set(d);
+        }
+        Ok(o.dictionary.get().and_then(Option::as_ref))
+    }
+
+    /// Rows that are not in the file yet. Some may be gone again.
+    pub fn stored_added(&self) -> Option<&Column> {
+        self.origin()?.added.as_ref()
+    }
+
+    /// The zones of a stored column that together cover these rows, as zones and which of them.
+    pub fn stored_zones(&self, rows: Range<usize>) -> std::result::Result<Vec<(&Zones, Range<usize>)>, LoadError> {
+        let Some(o) = self.origin().filter(|_| !rows.is_empty()) else { return Ok(vec![]) };
+        if o.zones.get().is_none() {
+            let z = o.source.zones(o.column)?;
+            let _ = o.zones.set(z);
+        }
+        let covered = |r: Range<usize>| r.start / ZONE_ROWS..r.end.div_ceil(ZONE_ROWS);
+        let (places, mut out) = (o.places(&rows), vec![]);
+        if places.start < o.rows {
+            out.push((&**o.zones.get().expect("just set"), covered(places.start..places.end.min(o.rows))));
+        }
+        if let Some(a) = o.added.as_ref().filter(|_| places.end > o.rows) {
+            out.push((&a.zones, covered(places.start.max(o.rows) - o.rows..places.end - o.rows)));
+        }
+        Ok(out)
+    }
+
     /// Whether there are NULLs. Loads the values only if they are allowed.
     pub(crate) fn has_nulls(&self) -> std::result::Result<bool, LoadError> {
         if let Held::Stored(s) = &self.held && !s.origin.nullable {
@@ -255,7 +387,7 @@ impl Column {
     /// Note a change of the column that has the origin `o`.
     fn change(&mut self, o: &Origin, added: Option<Column>, gone: Rows) {
         let nullable = o.nullable || added.as_ref().is_some_and(|a| a.stats.null_count > 0);
-        let origin = Origin { source: o.source.clone(), column: o.column, rows: o.rows, nullable, added, gone, known: Mutex::default() };
+        let origin = Origin::new(o.source.clone(), o.column, o.rows, nullable, added, gone);
         self.len = origin.len();
         self.held = Held::Stored(Arc::new(Stored::new(origin)));
         self.identity = fresh_identity();
@@ -324,7 +456,70 @@ impl Table {
     }
 }
 
+/// The columns that a query has to read in pieces, because there is no room for them.
+#[derive(Default)]
+pub struct Streamed {
+    columns: Vec<usize>,
+    sources: Vec<Arc<dyn Source>>,
+}
+
+impl Streamed {
+    fn push(&mut self, c: &Column) {
+        self.columns.push(std::ptr::from_ref(c) as usize);
+        self.sources.extend(c.origin().map(|o| o.source.clone()));
+    }
+    pub fn is_empty(&self) -> bool {
+        self.columns.is_empty()
+    }
+    /// Whether this very column, and not a clone, is one of them.
+    pub fn contains(&self, c: &Column) -> bool {
+        self.columns.contains(&(std::ptr::from_ref(c) as usize))
+    }
+}
+
+impl Drop for Streamed {
+    fn drop(&mut self) {
+        self.sources.iter().for_each(|s| s.rest());
+    }
+}
+
 impl Database {
+    /// Queries may load columns as long as those that `release` could give back take about `bytes`. Without this,
+    /// they may load everything.
+    pub fn set_room(&mut self, bytes: usize) {
+        self.room = bytes;
+    }
+
+    /// Like `load_for`, but leave the largest columns alone if there is not enough room for all. The query must read
+    /// those that are returned in pieces.
+    pub fn load_within(&self, plan: &Node, cancel: &Cancel) -> Result<Streamed> {
+        let mut wanted: Vec<&Column> = Vec::new();
+        plan.each_scan(&mut |table, columns| {
+            let t = self.table(table).into_iter();
+            wanted.extend(t.flat_map(|t| columns.iter().filter_map(|c| t.columns.get(*c))));
+        });
+        wanted.sort_unstable_by_key(|c| std::ptr::from_ref(*c) as usize);
+        wanted.dedup_by_key(|c| std::ptr::from_ref(*c) as usize);
+        let mut missing: Vec<&Column> = wanted.iter().copied().filter(|c| !c.is_loaded()).collect();
+        let mut streamed = Streamed::default();
+        if self.room < usize::MAX && !missing.is_empty() {
+            missing.sort_by_key(|c| c.heap_bytes());
+            // Others may be given back after this query, but not before.
+            let mut room = self.room.saturating_sub(self.releasable_bytes()).max(self.room / 2);
+            for c in missing {
+                match room.checked_sub(c.heap_bytes()) {
+                    Some(left) => room = left,
+                    None => {
+                        room = 0;
+                        streamed.push(c);
+                    }
+                }
+            }
+        }
+        load(wanted.into_iter().filter(|c| !streamed.contains(c)), cancel)?;
+        Ok(streamed)
+    }
+
     /// Load all columns that a plan reads. If `cancel` fires, those that are being loaded are finished.
     pub fn load_for(&self, plan: &Node, cancel: &Cancel) -> Result<()> {
         let mut wanted = Vec::new();

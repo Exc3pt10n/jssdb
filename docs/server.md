@@ -245,7 +245,7 @@ protects from pages, not from programs, and a proxy that puts HTTP in front of t
 | `write_timeout` | 30 s | for each write, not for the whole response |
 | `query_timeout` | 5 min | from the complete request to the finished result; `None` for no limit |
 | `max_result_rows` | 1,000,000 | more is an error, never a cut-off result |
-| `cache_bytes` | no limit; `jssdb serve`: half of the memory | columns of table files that stay in memory between queries, see below |
+| `cache_bytes` | no limit; `jssdb serve`: half of the memory | columns of table files that stay in memory between queries, see below; for a query that needs more, see [reading in pieces](storage-design.md#loading-on-demand) |
 | `limits`, `backend` | engine defaults | 2 GiB of memory per query, `jssdb serve --memory MIB` |
 
 An announced size never causes an allocation by itself.
