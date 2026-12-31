@@ -110,7 +110,7 @@ fn write(p: &Project, name: &str, version: &str, m: &Mask, locks: &Locks) -> Res
             }
             let value = |c: &planning::Cell| if plan { c.plan } else { c.actual };
             for (i, cell) in cells.iter().enumerate() {
-                let is_closed = plan && (locks.whole || m.column.as_ref().map_or_else(|| keys.last(), |_| m.across.get(i)).is_some_and(|v| locks.value(v)));
+                let is_closed = plan && (locks.whole || m.column.as_ref().map_or_else(|| keys.last(), |_| m.across.get(i)).is_some_and(|v| locks.value(v) || locks.fixed(v)));
                 let format = if is_closed { &closed } else { &format };
                 match value(cell) {
                     Some(v) => sheet.write_number_with_format(row, at(first + i)?, number(v, &m.measure), format)?,
@@ -293,7 +293,7 @@ pub fn load(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Ac
             conflicts.join(", "))));
     }
     let known = |key: &[Value]| planned.contains_key(&Key(key.to_vec())) || actual.sums.contains_key(&Key(key.to_vec()));
-    let mut done = planning::set(name, plan, version, &changed, (&planned, actual), &gate, user, store)?;
+    let mut done = planning::set(p, (name, version), &changed, (&planned, actual), (&gate, *reach == Reach::All), user, store)?;
     let new: Vec<_> = done.entries.iter().filter(|e| !known(&e.0)).collect();
     if let Some((key, _, _)) = new.first() {
         let none = std::collections::HashMap::new();

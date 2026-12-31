@@ -36,6 +36,7 @@ typ: text
 bezeichnung: "Produkt"
 stammdaten: produkte         # freiwillig: Tabelle mit schluessel: [produkt]
 text: produktname            # freiwillig: Feld daraus, das neben dem Wert steht
+erlaubt: stammdaten          # freiwillig, verhindert Tippfehler: monate, eine Liste oder {von: 2020, bis: 2040} gehen auch
 ```
 
 ```yaml
@@ -43,6 +44,7 @@ text: produktname            # freiwillig: Feld daraus, das neben dem Wert steht
 merkmal: monat
 typ: ganzzahl
 bezeichnung: "Monat (JJJJMM)"
+erlaubt: monate              # nur Werte wie 202701
 ```
 
 ```yaml
@@ -84,6 +86,14 @@ felder:
   produkt: text
   produktname: text
   produktgruppe: text
+```
+
+**Mehrere Dateien einer Art:** `datei: daten/absatz_*.csv` lädt jede passende Datei als eigene Lieferung, in der Reihenfolge der Namen. Neue Dateien legt der Nutzer nur in den Ordner. `jahr: {typ: ganzzahl, aus_dateiname: ja}` in `felder` nimmt den Text, für den `*` steht.
+
+**Monate nebeneinander** werden beim Lesen zu Zeilen, also kein `UNION ALL`. Beide Felder stehen auch in `felder`:
+
+```yaml
+spalten_zu_zeilen: {feld: monat, wert: betrag, spalten: {Jan: 202701, Feb: 202702}}
 ```
 
 **Rohdaten aus einer Datenbank** (PostgreSQL): `quelle` und `abfrage` statt `datei`. Beginne mit `jssdb app vorschlag . SCHEMA.TABELLE --quelle erp`; welche Tabellen es gibt, zeigt `jssdb app quelle . erp`.
@@ -217,6 +227,8 @@ basis: absatz_sicht
 merkmale: [produkt, monat]
 kennzahl: menge
 versionen: [plan, forecast]
+zeigen: {von: 202601, bis: 202712}   # freiwillig: nur diese Spalten, eine Grenze genügt
+planen: {von: 202701, bis: 202712}   # freiwillig: nur diese lassen sich ändern
 hierarchie: sortiment        # freiwillig: Knoten mit Summen, die man verteilen kann
 szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
   optimistisch: plan

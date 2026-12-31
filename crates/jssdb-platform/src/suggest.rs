@@ -4,8 +4,8 @@
 use crate::connect::{Described, Texts};
 use crate::csv::{DateFormat, Format, Record, decode, plain_number, records, value};
 use crate::database::ident;
-use crate::model::{Kind, Project, Type, is_name};
-use crate::source::{Kind as FileKind, Part, kind as file_kind, lines};
+use crate::model::{Kind, Project, Table, Type, is_name};
+use crate::source::{Kind as FileKind, Part, fits, kind as file_kind, lines};
 use crate::yaml::quote;
 use jssdb_types::{Meaning, Value};
 use std::collections::{HashMap, HashSet};
@@ -236,17 +236,40 @@ pub struct Sample {
 
 /// Propose a model for a file that will be at `file` in the project, with tables called after `name`.
 pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes: &[u8]) -> Result<Suggestion, String> {
-    propose(p, name, |questions| {
-        let (format, part, records) = detect(file, sheet, bytes, questions)?;
-        // The next delivery of a table that is there already needs no model of its own.
-        let headings: HashSet<&str> = records[0].values.iter().map(|h| h.trim()).collect();
-        let mut same = p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw && t.origin.is_none() && t.fields.len() == headings.len());
-        if let Some((known, t)) = same.find(|(_, t)| t.fields.iter().all(|f| headings.contains(f.heading.trim()))) {
-            questions.push(format!(
-                "Die Datei hat dieselben Spalten wie die Tabelle '{known}'. Ist sie deren nächste Lieferung? Dann lösche die neuen Dateien wieder, lege sie als {} ab und führe das Projekt aus. Die alten Zeilen bleiben.",
-                t.file));
+    // The next delivery of a table that is there already needs no model of its own.
+    if p.tables.contains_key(name) {
+        let (_, _, records) = detect(file, sheet.clone(), bytes, &mut Vec::new())?;
+        if let Some((known, t)) = same_columns(p, &records[0]).filter(|(_, t)| fits(&t.file, file).is_some()) {
+            return Err(format!("die Datei ist eine weitere Lieferung der Tabelle '{known}'. Lege sie als {file} ab, falls sie dort noch nicht liegt, \
+                                und führe das Projekt aus. Für ein eigenes Modell gib mit --name einen anderen Namen an ({})", t.file));
         }
-        let mut raw = format!("datei: {}\n", quote(file));
+    }
+    propose(p, name, |questions| {
+        let (format, part, mut records) = detect(file, sheet, bytes, questions)?;
+        if let Some((known, t)) = same_columns(p, &records[0]) {
+            let then = if fits(&t.file, file).is_some() {
+                format!("Dann lösche die neuen Dateien des Modells wieder, aber nicht {file}, und führe das Projekt aus")
+            } else if t.file.contains('*') {
+                format!("Dann lösche die neuen Dateien wieder, lege sie unter einem Namen ab, der auf {} passt, und führe das Projekt aus", t.file)
+            } else {
+                format!("Dann lösche die neuen Dateien wieder, lege sie als {} ab und führe das Projekt aus. Oder setze dort bei 'datei' ein * ein, \
+                         sodass die Namen beider Dateien passen, und behalte beide", t.file)
+            };
+            questions.push(format!("Die Datei hat dieselben Spalten wie die Tabelle '{known}'. Ist sie deren nächste Lieferung? {then}. Die alten Zeilen bleiben."));
+        }
+        let (folder, last) = file.rsplit_once('/').map_or(("", file), |(f, l)| (&file[..f.len() + 1], l));
+        let (stem, end) = last.rsplit_once('.').unwrap_or((last, ""));
+        let series = series(stem);
+        let year = series.map(|(_, s)| &s[..4]);
+        let turned = turn(&mut records, year, series.is_some_and(|(_, s)| s.len() == 4), questions);
+        // Months that got their year from the name are right for this file only.
+        let one_year = turned.as_ref().is_some_and(|t| t.this_year_only);
+        let pattern = series.filter(|_| !one_year).map(|(start, _)| format!("{folder}{start}*.{end}"));
+        if let Some(pattern) = &pattern {
+            questions.push(format!("Alle Dateien, deren Name auf {pattern} passt, gelten als Lieferungen derselben Art, eine nach der anderen in der \
+                                    Reihenfolge ihrer Namen. Stimmt das?"));
+        }
+        let mut raw = format!("datei: {}\n", quote(pattern.as_deref().unwrap_or(file)));
         let encoding = if format.latin { "windows-1252" } else { "utf-8" };
         if file_kind(file) == FileKind::Csv {
             let _ = write!(
@@ -261,7 +284,18 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
         if part.header > 0 {
             let _ = writeln!(raw, "kopfzeile: {}", part.header);
         }
-        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: true, query: None })
+        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: true, query: None, turned })
+    })
+}
+
+/// The `Rohdaten` whose files have just these headings.
+fn same_columns<'a>(p: &'a Project, head: &Record) -> Option<(&'a String, &'a Table)> {
+    let there: HashSet<&str> = head.values.iter().map(|h| h.trim()).collect();
+    p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw && t.origin.is_none()).find(|(_, t)| {
+        let turned = |name: &str| t.turn.as_ref().is_some_and(|turn| turn.field == name || turn.value == name);
+        let fields = t.fields.iter().filter(|f| !f.from_name && !turned(&f.name)).map(|f| f.heading.trim());
+        let wanted: HashSet<&str> = fields.chain(t.turn.iter().flat_map(|turn| turn.columns.iter().map(|c| c.0.trim()))).collect();
+        wanted == there
     })
 }
 
@@ -285,6 +319,7 @@ pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, S
             key: s.table.key,
             complete: s.complete,
             query: Some((file, s.table.sql)),
+            turned: None,
         })
     })
 }
@@ -302,6 +337,104 @@ struct Found {
     complete: bool,
     /// File and text.
     query: Option<(String, String)>,
+    turned: Option<Turned>,
+}
+
+/// Months that stood side by side. The records have them one below the other already.
+struct Turned {
+    /// The part of the `Rohdaten` that describes them.
+    raw: String,
+    /// The fields that the month is made of, and how.
+    fields: String,
+    sql: String,
+    this_year_only: bool,
+}
+
+/// Headings of the two columns that a table with months side by side gets instead of them.
+const MONTH: &str = "Monat";
+const VALUE: &str = "Wert";
+
+/// If a name ends in a year, or in something that begins with one, what is before and that end.
+pub fn series(stem: &str) -> Option<(&str, &str)> {
+    let digit = |c: char| c.is_ascii_digit();
+    let at = stem.char_indices().map(|(i, _)| i).find(|i| {
+        let end = &stem[*i..];
+        (end.starts_with("19") || end.starts_with("20"))
+            && !stem[..*i].ends_with(digit)
+            && end.len() >= 4
+            && end.chars().take(4).all(digit)
+            && !end[4..].starts_with(digit)
+            && end.chars().all(|c| digit(c) || matches!(c, '_' | '-' | '.'))
+    })?;
+    (at > 0).then(|| stem.split_at(at))
+}
+
+/// The month that a heading names, with a year if there is one.
+fn month_of(heading: &str) -> Option<(u32, Option<u32>)> {
+    const NAMES: [&[&str]; 12] = [
+        &["jan", "januar", "january"], &["feb", "februar", "february"], &["mrz", "mär", "maer", "märz", "maerz", "mar", "march"],
+        &["apr", "april"], &["mai", "may"], &["jun", "juni", "june"], &["jul", "juli", "july"], &["aug", "august"],
+        &["sep", "sept", "september"], &["okt", "oktober", "oct", "october"], &["nov", "november"], &["dez", "dezember", "dec", "december"],
+    ];
+    let text = heading.trim().to_lowercase();
+    let parts: Vec<&str> = text.split([' ', '.', '-', '/', '_']).filter(|p| !p.is_empty()).collect();
+    let named = |p: &str| NAMES.iter().position(|n| n.contains(&p)).map(|i| i as u32 + 1);
+    let number = |p: &str| p.parse::<u32>().ok().filter(|n| p.len() == 2 && (1..=12).contains(n));
+    let year = |p: &str| p.parse::<u32>().ok().filter(|_| p.len() == 4 && (p.starts_with("19") || p.starts_with("20")));
+    match parts[..] {
+        [m] => named(m).map(|m| (m, None)),
+        [a, b] => match (named(a).or(number(a)), year(b), year(a), named(b).or(number(b))) {
+            (Some(m), Some(y), ..) | (_, _, Some(y), Some(m)) => Some((m, Some(y))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Put months that stand side by side one below the other, if there are at least three of them.
+fn turn(records: &mut Vec<Record>, year: Option<&str>, only_year: bool, questions: &mut Vec<String>) -> Option<Turned> {
+    let head = records.first()?.values.clone();
+    let months: Vec<(usize, u32, Option<u32>)> = head.iter().enumerate().filter_map(|(i, h)| month_of(h).map(|(m, y)| (i, m, y))).collect();
+    let mut different: Vec<_> = months.iter().map(|m| (m.2, m.1)).collect();
+    different.sort_unstable();
+    different.dedup();
+    let with_year = months.iter().filter(|m| m.2.is_some()).count();
+    let taken = head.iter().any(|h| [MONTH, VALUE].contains(&h.trim()) || ["monat", "jahr", "monat_nr", "wert"].contains(&name_of(h).as_str()));
+    if months.len() < 3 || different.len() < months.len() || with_year != 0 && with_year != months.len() || taken {
+        return None;
+    }
+    let is_month = |i: usize| months.iter().any(|m| m.0 == i);
+    let others: Vec<usize> = (0..head.len()).filter(|i| !is_month(*i)).collect();
+    if others.is_empty() {
+        return None;
+    }
+    let named_year = year.and_then(|y| y.parse::<u32>().ok());
+    // What the file says about each month, and which month it is altogether.
+    let from_name = with_year == 0 && only_year;
+    let code = |m: u32, y: Option<u32>| y.or(named_year).map_or(m, |y| y * 100 + m);
+    let said = |m: u32, y: Option<u32>| if from_name { m } else { code(m, y) };
+    let list: Vec<_> = months.iter().map(|(i, m, y)| format!("{}: {}", quote(head[*i].trim()), said(*m, *y))).collect();
+    let mut out = vec![Record { line: records[0].line, values: others.iter().map(|i| head[*i].clone()).chain([MONTH.into(), VALUE.into()]).collect() }];
+    for r in &records[1..] {
+        for (i, m, y) in &months {
+            let values = others.iter().map(|i| r.values[*i].clone()).chain([code(*m, *y).to_string(), r.values[*i].clone()]).collect();
+            out.push(Record { line: r.line, values });
+        }
+    }
+    *records = out;
+    questions.push(match (with_year > 0, named_year) {
+        (true, _) => "Die Monate stehen nebeneinander. Beim Laden werden daraus Zeilen, eine je Monat. Stimmt das?".into(),
+        (_, Some(y)) => format!("Die Monate stehen nebeneinander. Beim Laden werden daraus Zeilen, eine je Monat. Das Jahr {y} kommt aus dem Namen der Datei. Stimmt das?"),
+        _ => "Die Monate stehen nebeneinander. Beim Laden werden daraus Zeilen, eine je Monat. Zu welchem Jahr gehören sie? Ohne Antwort ist \
+              'monat' nur eine Zahl von 1 bis 12. Mit dem Jahr im Namen der Datei, etwa kosten_2027.csv, erkenne ich es selbst".into(),
+    });
+    let field = if from_name { "monat_nr" } else { "monat" };
+    Some(Turned {
+        raw: format!("spalten_zu_zeilen:\n  feld: {field}\n  wert: wert\n  spalten: {{{}}}\n", list.join(", ")),
+        fields: if from_name { "  jahr: {typ: ganzzahl, aus_dateiname: ja}\n  monat_nr: ganzzahl\n".into() } else { "  monat: ganzzahl\n".into() },
+        sql: if from_name { "\"jahr\" * 100 + \"monat_nr\"".into() } else { "\"monat\"".into() },
+        this_year_only: with_year == 0 && !only_year && named_year.is_some(),
+    })
 }
 
 fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Result<Found, String>) -> Result<Suggestion, String> {
@@ -344,6 +477,14 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         let belongs = if found.key.is_empty() { t.nulls || determined(i) } else { !found.key.contains(&t.heading) };
         if belongs { attributes.push(*t) } else { key.push(*t) }
     }
+    // If the first numbers of a file, such as order and position, are unique, they are the whole
+    // key. With the product in it as well, a corrected line would count beside the wrong one.
+    if found.key.is_empty() && unique(&key) {
+        let numbers = key.iter().take_while(|t| names_something(&t.raw)).count();
+        if let Some(n) = (1..=numbers.min(key.len())).find(|n| unique(&key[..*n])) {
+            attributes.extend(key.drain(n..));
+        }
+    }
     let kind = if !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
     let names = |c: &[&Column]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
 
@@ -371,12 +512,28 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         }
     }
     if month.is_some() && !p.traits.contains_key("monat") {
-        s.files.push(("merkmale/monat.yaml".into(), "merkmal: monat\ntyp: ganzzahl\nbezeichnung: \"Monat (JJJJMM)\"\n".into()));
+        s.files.push(("merkmale/monat.yaml".into(), "merkmal: monat\ntyp: ganzzahl\nbezeichnung: \"Monat (JJJJMM)\"\nerlaubt: monate\n".into()));
     }
 
     let mut raw = format!("tabelle: {raw_table}\nart: rohdaten\n{}", found.raw);
+    if let Some(t) = &found.turned {
+        raw.push_str(&t.raw);
+    }
     raw.push_str("felder:\n");
     for c in &columns {
+        if let Some(t) = &found.turned {
+            match c.heading.as_str() {
+                MONTH => {
+                    raw.push_str(&t.fields);
+                    continue;
+                }
+                VALUE => {
+                    let _ = writeln!(raw, "  wert: {}", quote(&c.ty.name()));
+                    continue;
+                }
+                _ => {}
+            }
+        }
         // A flow map ends a plain scalar at a comma.
         let _ = writeln!(raw, "  {}: {{typ: {}, spalte: {}}}", c.raw, quote(&c.ty.name()), quote(c.heading.trim()));
     }
@@ -411,6 +568,10 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
 
     let mut select: Vec<String> = Vec::new();
     for c in &columns {
+        if let Some(t) = found.turned.as_ref().filter(|_| c.heading == MONTH) {
+            select.push(format!("  {} AS {}", t.sql, ident(&c.name)));
+            continue;
+        }
         let alias = if c.raw == c.name { String::new() } else { format!(" AS {}", ident(&c.name)) };
         select.push(format!("  {}{alias}", ident(&c.raw)));
     }
@@ -437,20 +598,24 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     }
     let sums: Vec<&&Column> = measures.iter().filter(|m| !is_rate(&m.name)).collect();
 
+    // The month that is one already.
+    let turned = found.turned.as_ref().and_then(|_| columns.iter().find(|c| c.heading == MONTH)).map(|c| c.name.clone());
+
     // Rows of a report: a trait with some, but not too many values, rather text than numbers.
     let is_date = |t: &Column| matches!(t.ty.meaning, Meaning::Date | Meaning::Timestamp);
     let fit = |t: &&&Column| (t.distinct < 2 || t.distinct > 50, is_date(t), t.ty != Type::TEXT);
     let row = traits.iter().min_by_key(fit).filter(|t| !is_date(t) || month.is_none());
     if let (Some(row), false) = (row, sums.is_empty()) {
         let shown: Vec<_> = sums.iter().take(3).map(|m| m.name.as_str()).collect();
-        let column = if month.is_some() { "spalten: monat\ndiagramm: linien\n" } else { "" };
+        let column = month.is_some().then(|| "monat".to_string()).or(turned.clone().filter(|m| *m != row.name));
+        let column = column.map_or(String::new(), |m| format!("spalten: {m}\ndiagramm: linien\n"));
         s.files.push((
             format!("berichte/{name}_bericht.yaml"),
             format!("bericht: {name}_bericht\nsicht: {view}\nzeilen: [{}]\n{column}kennzahlen: {}\n", row.name, list(&shown)),
         ));
         let reserved = ["version", "differenz", "nutzer", "zeit"].contains(&row.name.as_str());
         if let Some(m) = sums.iter().find(|m| m.ty != Type::FLOAT).filter(|_| !reserved) {
-            let more = if month.is_some() { ", monat" } else { "" };
+            let more = month.map(|_| "monat".to_string()).or(turned.clone().filter(|m| *m != row.name)).map_or(String::new(), |m| format!(", {m}"));
             s.files.push((
                 format!("planungen/{name}_planung.yaml"),
                 format!("planung: {name}_planung\nbasis: {view}\nmerkmale: [{}{more}]\nkennzahl: {}\nversionen: [plan]\n", row.name, m.name),
@@ -511,6 +676,18 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn years_and_months_are_recognized() {
+        for (name, want) in [("kosten_2026", Some(("kosten_", "2026"))), ("Auftraege_2026_01-11", Some(("Auftraege_", "2026_01-11"))),
+            ("bericht_12", None), ("2026", None), ("artikel_20267", None), ("plan_2026_neu", None), ("a_12026", None)] {
+            assert_eq!(series(name), want, "{name}");
+        }
+        for (heading, want) in [("Jan", Some((1, None))), ("März", Some((3, None))), ("Dez 2026", Some((12, Some(2026)))), ("2026-02", Some((2, Some(2026)))),
+            ("03.2027", Some((3, Some(2027)))), ("Marke", None), ("12", None), ("2026", None), ("13.2027", None)] {
+            assert_eq!(month_of(heading), want, "{heading}");
+        }
+    }
 
     #[test]
     fn names_become_valid() {

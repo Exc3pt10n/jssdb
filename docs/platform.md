@@ -86,6 +86,28 @@ aus: umrechnungen/absatz.sql
 
 Files that end in `.xlsx`, `.xlsm`, `.xlsb`, `.xls` or `.ods` are read as workbooks and `.parquet` as Parquet. Neither has the four keys from `trennzeichen` to `zeichensatz`. A workbook can have `blatt: "Kosten 2027"`, otherwise the first sheet is read; with `vorschlag` that is `--blatt`. `kopfzeile: 3` says in which line the headings are, if not in the first one that has content. A cell counts as it is shown, so formulas deliver their last saved results.
 
+**Several files of one kind.** `datei: daten/absatz_*.csv` loads every file whose name fits, each as a delivery, in the order of the names. `*` stands for any text, may occur once and only in the name of the file, and capitals make no difference. A new file only has to be put into the folder. If it comes later than one that sorts behind it, it still counts as the later delivery. A file that was changed after it was loaded is another delivery, as always. `vorschlag` proposes such a pattern for files with a year at the end of the name. If a file only is another delivery of a table that is there, `vorschlag` says so.
+
+What the `*` stands for can be a column: `jahr: {typ: ganzzahl, aus_dateiname: ja}`.
+
+**Months side by side.** Columns that say the same thing about different months, versions or regions become rows while the file is read:
+
+```yaml
+# in the file of a table with art: rohdaten
+datei: daten/kosten_*.xlsx
+spalten_zu_zeilen:
+  feld: monat_nr               # one of the felder: which column it was
+  wert: betrag                 # one of the felder: what stood there
+  spalten: {Jan: 1, Feb: 2, Mrz: 3}
+felder:
+  kostenstelle: text
+  jahr: {typ: ganzzahl, aus_dateiname: ja}
+  monat_nr: ganzzahl
+  betrag: dezimal(15,2)
+```
+
+Each line yields a row per column named there, also for an empty cell, so that a value that was removed from a file disappears. If such rows are not wanted, leave them out with `WHERE betrag IS NOT NULL` in the `umrechnung`. `vorschlag` recognizes months by their German or English names and by headings such as `01.2027`.
+
 The third kind, `art: bewegungen`, has `merkmale` instead of `schluessel` and `felder`, and keeps all rows.
 
 ```sql
@@ -122,6 +144,15 @@ freigabe: vier_augen         # optional: versions are submitted and approved; ja
 ```
 
 A report leaves out rows and columns in which every `Kennzahl` is missing, such as the customers of the orders in a report of the costs from the same `sicht`.
+
+A planning can be limited to some values of its last `Merkmal`, which stands in the columns:
+
+```yaml
+zeigen: {von: 202601, bis: 202712}
+planen: {von: 202701, bis: 202712}
+```
+
+`zeigen` leaves out all other columns, also from the sums. `planen` closes those outside of it for entries, sums that are spread, functions, Excel files and **Ist-Werte übernehmen**; it must lie within `zeigen`. Without `planen`, all that is shown can be planned. One of the two ends is enough. With both ends, and if the `merkmal` has `erlaubt: monate`, a list or `{von, bis}`, all these columns are there from the beginning, and a sum of everything can be spread over a year that is still empty. A change of the limits deletes nothing.
 
 A report can show what is planned beside `ist`. The planning must build on the same view, and the rows and columns must be its `Merkmale` or attributes of them. Drafts are never shown. Whoever may see the report sees these values too, limited by the `werte` of their role.
 
@@ -216,6 +247,19 @@ Its `felder` are then available in every report and planning whose `sicht` has t
 If the key is `[produkt, gueltig_ab]`, where the second is a `datum`, each row holds from that day until the next one. A report uses the row of today (UTC), or of its `stichtag: 2027-01-31`; a planning always uses today. To keep what was true on the day of each booking, store the attribute with an `umrechnung`.
 
 **Levels** can simply be attributes in the rows of a report, from the outer to the inner. `zwischensummen: ja` adds a sum for each value of the outer ones and one of everything.
+
+### Allowed values
+
+`erlaubt` says which values a `merkmal` can have, so that a typing error does not become a new month or region:
+
+```yaml
+erlaubt: monate              # whole numbers like 202701
+```
+
+Instead of `monate` it can be `stammdaten` (only what is in the table that `stammdaten` names), a list such as `[Nord, Süd]`, or `{von: 2020, bis: 2040}`. A missing value is always allowed.
+
+- **In a planning** a value that is not allowed is refused, whether somebody types it or a function computes it. What `ist` or the plan has already can still be planned and corrected.
+- **In a run** it is only a warning, once for each changed table, with one of the values and the number of rows. The rows stay, because without them the sums would be wrong. A rule in `regeln` can stop the run.
 
 ### Planning functions
 
@@ -318,7 +362,7 @@ Times with a time zone arrive in UTC. Types that do not exist here, such as `uui
 
 ## What a run does
 
-1. **Deliveries.** [Databases](#databases-as-sources) are read as described above. If the file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
+1. **Deliveries.** [Databases](#databases-as-sources) are read as described above. If a file of a `rohdaten` table is not in the database yet (told by a checksum, for workbooks of the values in the sheet), all its rows are appended, with the delivery number in `ladung` and the checksum in `pruefsumme`. A file that has come before is not loaded again, so nothing is added up twice; if others came after it, a warning says so. Columns that the model does not know are ignored; a missing one is an error.
 2. **Tables.** Every table with an `umrechnung` is filled, in the order in which they read each other. If it reads `rohdaten`, its query runs once per delivery, oldest first, and sees only that delivery. A `bestand` merges the results by key: a new value replaces the old one or is added to it. Two different values for one key in the same delivery are an error, because there the order means nothing.
 3. **Plannings** get a table `<name>_journal` for entries. A run never changes what is in it.
 
@@ -365,6 +409,8 @@ A planning form shows the last `Merkmal` of the planning across and the others d
 - **Several windows.** The page sends the value it had shown. If the plan has changed since, the entry is refused and the page shows the new value.
 - **Ist-Werte übernehmen** starts a version with the values of `ist`. It is offered only while the version is empty or all 0.
 - **Modell und Daten laden** does what `ausfuehren` does and reads the model again. Use it while the page runs, because the other commands that need the database cannot open it then.
+
+- **Rows and columns with nothing but zeros** in the plan and nothing in `ist` are left out, such as a mistyped product whose entry was taken back.
 
 A form is limited to 2,000 rows and 200 columns.
 

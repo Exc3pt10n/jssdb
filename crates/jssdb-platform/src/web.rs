@@ -223,9 +223,10 @@ impl Web {
         } else {
             "null".into()
         };
+        let fixed = list(m.across.iter().map(|v| (m.column.is_some() && locks.fixed(v)).to_string()));
         Ok(format!(
-            "{{\"kommentare\":{comments},\"freigabe\":{approval},\"gesperrt\":{},\"spalten_gesperrt\":{columns},\"sperren\":{},\"rueckgaengig\":{undo},{}",
-            locks.whole, Rights::of(&p, &person.roles).lock(&p, name), &mask_json(&p, &plan.view.0, &m)[1..]
+            "{{\"kommentare\":{comments},\"freigabe\":{approval},\"gesperrt\":{},\"vollstaendig\":{},\"spalten_fest\":{fixed},\"spalten_gesperrt\":{columns},\"sperren\":{},\"rueckgaengig\":{undo},{}",
+            locks.whole, m.complete, Rights::of(&p, &person.roles).lock(&p, name), &mask_json(&p, &plan.view.0, &m)[1..]
         ))
     }
 

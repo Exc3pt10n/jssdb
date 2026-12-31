@@ -206,7 +206,7 @@ pub fn run(p: &Project, call: &Call, actual: &Actual, reach: &Reach, store: &mut
         }
         new.insert(key, v);
     }
-    let mut done = planning::set(name, plan, call.version, &new, (&planned, actual), &gate, call.user, store)?;
+    let mut done = planning::set(p, (name, call.version), &new, (&planned, actual), (&gate, false), call.user, store)?;
     done.message.insert_str(0, &format!("{}: ", f.label));
     Ok(done)
 }

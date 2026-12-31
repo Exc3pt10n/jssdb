@@ -1,5 +1,6 @@
 //! What a project contains, and reading it from its files.
 
+use crate::allowed::{Domain, Span};
 use crate::yaml::{self, Node, Value};
 use jssdb_types::{DataType, Meaning};
 use std::collections::BTreeMap;
@@ -81,7 +82,20 @@ pub struct Trait {
     pub master: Option<(String, usize)>,
     /// The column of that table that is shown next to a value.
     pub text: Option<(String, usize)>,
+    /// The values it may have. `None` allows all.
+    pub allowed: Option<Domain>,
     pub line: usize,
+}
+
+/// Columns side by side, such as months, that become rows one below the other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Turn {
+    /// The field that says which column it was.
+    pub field: String,
+    /// The field with what stood there.
+    pub value: String,
+    /// Headings and what each says in `field`.
+    pub columns: Vec<(String, jssdb_types::Value)>,
 }
 
 /// A database that `Rohdaten` come from, instead of a file.
@@ -117,6 +131,8 @@ pub struct Field {
     pub line: usize,
     /// The heading in the file; only for `Rohdaten`.
     pub heading: String,
+    /// The value is what the `*` in the name of the file stands for; only for `Rohdaten`.
+    pub from_name: bool,
     /// What people read instead of the name; empty without one.
     pub label: String,
     pub update: Update,
@@ -141,6 +157,7 @@ pub struct Table {
     pub format: crate::csv::Format,
     pub file: String,
     pub part: crate::source::Part,
+    pub turn: Option<Turn>,
     /// `Rohdaten` from a database. Then there is no file.
     pub origin: Option<Origin>,
     /// Columns of the file, or the `Kennzahlen`.
@@ -312,6 +329,10 @@ pub struct Planning {
     pub approval: Option<Approval>,
     /// Nodes above the values of one of the `Merkmale`, each with its sum.
     pub hierarchy: Option<(String, usize)>,
+    /// The values of the last `Merkmal` that the form shows.
+    pub shown: Option<(Span, usize)>,
+    /// Those that can be planned, if not all that are shown.
+    pub open: Option<(Span, usize)>,
     pub line: usize,
 }
 
@@ -420,6 +441,16 @@ pub struct Schedule {
 pub struct Journal;
 
 impl Planning {
+    /// Whether the form shows the column of these values.
+    pub fn shows(&self, key: &[jssdb_types::Value]) -> bool {
+        self.shown.as_ref().is_none_or(|(s, _)| key.last().is_some_and(|v| s.has(v)))
+    }
+
+    /// The values of the last `Merkmal` that can be planned. `None` stands for all.
+    pub fn open(&self) -> Option<&Span> {
+        self.open.as_ref().or(self.shown.as_ref()).map(|(s, _)| s)
+    }
+
     /// Everything that one can write to.
     pub fn writable(&self) -> impl Iterator<Item = &str> {
         self.versions.iter().map(|(v, _)| v.as_str()).chain(self.scenarios.iter().map(|(s, _)| s.as_str()))
@@ -837,13 +868,17 @@ impl Reader<'_> {
             let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
             inner.only(known);
             let ty = inner.ty("typ");
+            let from_name = inner.one_of("aus_dateiname", &[("ja", true), ("nein", false)]).unwrap_or(false);
+            if let Some(n) = inner.get("spalte").filter(|_| from_name) {
+                inner.problem(n.line, "'spalte' und 'aus_dateiname' gehen nicht zusammen");
+            }
             let heading = inner.text("spalte").map_or(name.clone(), |t| t.0);
             let unit = inner.text("einheit").map(|t| t.0);
             let label = inner.text("bezeichnung").map_or(String::new(), |t| t.0);
             let update = inner.one_of("aktualisieren", &[("ueberschreiben", Update::Overwrite), ("addieren", Update::Add)]);
             let update = update.unwrap_or(Update::Overwrite);
             if let Some(ty) = ty {
-                fields.push(Field { name, ty, line, heading, label, update, unit });
+                fields.push(Field { name, ty, line, heading, label, from_name, update, unit });
             }
         }
         fields
@@ -880,6 +915,67 @@ impl Reader<'_> {
             out.push(Input { name, label, ty, default });
         }
         out
+    }
+
+    /// `{von: 202701, bis: 202712}`, where one of both can be missing.
+    fn span(&mut self, key: &str, node: Node, of: &str, ty: Type) -> Option<Span> {
+        let line = node.line;
+        let Value::Map(entries) = node.value else {
+            self.problem(line, format!("'{key}' muss Grenzen enthalten, etwa {{von: 202701, bis: 202712}}"));
+            return None;
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["von", "bis"]);
+        let mut end = |name| {
+            let (text, line) = inner.text(name)?;
+            let v = crate::access::value(&text, ty);
+            if v.is_none() {
+                inner.problem(line, format!("'{text}' ist kein Wert vom Typ {} für '{of}'", ty.name()));
+            }
+            v
+        };
+        let span = Span { from: end("von"), to: end("bis") };
+        match (&span.from, &span.to) {
+            (None, None) => inner.problem(line, format!("'{key}' braucht 'von' oder 'bis'")),
+            (Some(a), Some(b)) if crate::report::compare(a, b).is_gt() => inner.problem(line, format!("in '{key}' liegt 'von' hinter 'bis'")),
+            _ => return Some(span),
+        }
+        None
+    }
+
+    /// `erlaubt: monate`, `stammdaten`, a list of values or `{von: ..., bis: ...}`.
+    fn allowed(&mut self, ty: Type, master: bool) -> Option<Domain> {
+        let node = self.get("erlaubt")?;
+        let line = node.line;
+        match &node.value {
+            Value::Map(_) => self.span("erlaubt", node, "erlaubt", ty).map(Domain::Range),
+            Value::List(_) => {
+                let mut values = Vec::new();
+                for (text, line) in self.required_list("erlaubt") {
+                    match crate::access::value(&text, ty) {
+                        Some(v) => values.push(v),
+                        None => self.problem(line, format!("'{text}' ist kein Wert vom Typ {}", ty.name())),
+                    }
+                }
+                Some(Domain::Values(values))
+            }
+            Value::Text(t) if t == "monate" => {
+                if ty != Type::INTEGER {
+                    self.problem(line, "'monate' heißt Zahlen wie 202701 und braucht 'typ: ganzzahl'");
+                }
+                Some(Domain::Months)
+            }
+            Value::Text(t) if t == "stammdaten" => {
+                if !master {
+                    self.problem(line, "'erlaubt: stammdaten' braucht die Angabe 'stammdaten' mit einer Tabelle");
+                }
+                Some(Domain::Master)
+            }
+            Value::Text(_) => {
+                self.problem(line, "'erlaubt' ist monate, stammdaten, eine Liste wie [Nord, Süd] oder {von: 2020, bis: 2040}");
+                None
+            }
+        }
     }
 
     /// `merkmal: [wert, ...]`. `None` if it cannot be read, because a role without limits would
@@ -950,7 +1046,7 @@ impl Project {
         let mut p = Project { root: root.into(), ..Project::default() };
         let mut problems = Vec::new();
         p.traits = each(root, TRAITS, &mut problems, |r| {
-            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text"]);
+            r.only(&["merkmal", "typ", "bezeichnung", "stammdaten", "text", "erlaubt"]);
             let ty = r.ty("typ")?;
             if ty == Type::FLOAT {
                 r.problem(r.line, "ein Merkmal kann keine Gleitkommazahl sein, weil sich solche Werte nicht sicher vergleichen lassen");
@@ -960,7 +1056,8 @@ impl Project {
             if let (None, Some((_, line))) = (&master, &text) {
                 r.problem(*line, "'text' nennt eine Spalte der Stammdaten, aber 'stammdaten' fehlt");
             }
-            Some(Trait { ty, label: label.unwrap_or_default(), master, text, line: r.line })
+            let allowed = r.allowed(ty, master.is_some());
+            Some(Trait { ty, label: label.unwrap_or_default(), master, text, allowed, line: r.line })
         })?;
         for (name, t) in &mut p.traits {
             if t.label.is_empty() {
@@ -1021,7 +1118,7 @@ impl Project {
             Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
-            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "titel", "freigabe"]);
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "zeigen", "planen", "titel", "freigabe"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
                 if v == "ist" {
@@ -1033,7 +1130,30 @@ impl Project {
             let scenarios = r.scenarios(&versions);
             let approval = r.one_of("freigabe", &[("ja", Some(Approval::Anybody)), ("vier_augen", Some(Approval::FourEyes)), ("nein", None)]).flatten();
             let (view, measure) = (r.required("basis"), r.required("kennzahl"));
-            Some(Planning { title: r.title("planung"), view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
+            let last = traits.last().filter(|_| traits.len() > 1).and_then(|(t, _)| Some((t, p.traits.get(t)?.ty)));
+            let mut span = |key: &str| {
+                let node = r.get(key)?;
+                let Some((of, ty)) = last else {
+                    if traits.len() == 1 {
+                        r.problem(node.line, format!("'{key}' begrenzt die Spalten, aber mit nur einem Merkmal gibt es keine"));
+                    }
+                    return None;
+                };
+                Some((r.span(key, node.clone(), of, ty)?, node.line))
+            };
+            let (shown, open) = (span("zeigen"), span("planen"));
+            if let (Some((shown, _)), Some((open, line))) = (&shown, &open) {
+                let ends = |s: &Span, o: &Span| match (&o.from, &o.to) {
+                    (Some(a), Some(b)) => s.has(a) && s.has(b),
+                    (Some(a), None) => s.has(a) && s.to.is_none(),
+                    (None, Some(b)) => s.has(b) && s.from.is_none(),
+                    (None, None) => true,
+                };
+                if !ends(shown, open) {
+                    r.problem(*line, "'planen' muss innerhalb von 'zeigen' liegen, sonst wäre nicht zu sehen, was geplant wird");
+                }
+            }
+            Some(Planning { title: r.title("planung"), shown, open, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
         p.functions = each(root, FUNCTIONS, &mut problems, |r| {
             r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);
@@ -1108,6 +1228,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         format: Default::default(),
         file: String::new(),
         part: Default::default(),
+        turn: None,
         origin: None,
         fields: Vec::new(),
         key: Vec::new(),
@@ -1121,7 +1242,7 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         if from_database {
             r.only(&["tabelle", "art", "quelle", "abfrage", "neu_ab", "ueberlappung", "felder", "falsche_zeilen"]);
         } else {
-            r.only(&["tabelle", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile"]);
+            r.only(&["tabelle", "art", "datei", "quelle", "trennzeichen", "dezimalzeichen", "datumsformat", "zeichensatz", "felder", "falsche_zeilen", "blatt", "kopfzeile", "spalten_zu_zeilen"]);
         }
         if let Some((s, line)) = r.text("trennzeichen") {
             match s.chars().collect::<Vec<_>>()[..] {
@@ -1136,7 +1257,8 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
         t.format.date = r.one_of("datumsformat", &dates).unwrap_or(t.format.date);
         t.format.latin = r.one_of("zeichensatz", &[("utf-8", false), ("windows-1252", true)]).unwrap_or(false);
         t.sort_out = r.one_of("falsche_zeilen", &[("abbrechen", false), ("aussortieren", true)]).unwrap_or(false);
-        t.fields = r.fields("felder", &["typ", "spalte"]);
+        let known: &[&str] = if from_database { &["typ", "spalte"] } else { &["typ", "spalte", "aus_dateiname"] };
+        t.fields = r.fields("felder", known);
         for f in &t.fields {
             if [crate::build::DELIVERY, crate::build::CHECKSUM].contains(&f.name.as_str()) {
                 r.problem(f.line, format!("den Namen '{}' vergibt die Plattform selbst", f.name));
@@ -1153,8 +1275,16 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
                 _ => r.problem(line, "'kopfzeile' muss die Nummer der Zeile mit den Überschriften sein"),
             }
         }
+        t.turn = read_turn(r, &t.fields);
         let (file, line) = r.required("datei")?;
         t.file = inside(r, file, line)?;
+        let stars = t.file.matches('*').count();
+        if stars > 1 || stars == 1 && !t.file.rsplit('/').next().unwrap_or("").contains('*') {
+            r.problem(line, "'datei' darf ein einziges * enthalten, und nur im Namen der Datei, etwa daten/absatz_*.csv");
+        }
+        if let Some(f) = t.fields.iter().find(|f| f.from_name && stars == 0) {
+            r.problem(f.line, format!("'{}' kommt aus dem Namen der Datei, aber in 'datei' steht kein *", f.name));
+        }
         use crate::source::Kind::{Csv, Excel};
         let kind = crate::source::kind(&t.file);
         let mut only = |keys: &[&str], fits: bool, whose: &str| {
@@ -1189,6 +1319,46 @@ fn read_table(root: &Path, r: &mut Reader) -> Option<Table> {
     }
     t.sql = read_sql(root, r, "aus")?;
     Some(t)
+}
+
+fn read_turn(r: &mut Reader, fields: &[Field]) -> Option<Turn> {
+    const EXAMPLE: &str = "'spalten_zu_zeilen' muss so aussehen: {feld: monat, wert: betrag, spalten: {Jan: 1, Feb: 2}}";
+    let node = r.get("spalten_zu_zeilen")?;
+    let Value::Map(entries) = node.value else {
+        r.problem(node.line, EXAMPLE);
+        return None;
+    };
+    let mut inner = Reader { file: r.file.clone(), entries, line: node.line, problems: r.problems };
+    inner.only(&["feld", "wert", "spalten"]);
+    let (field, value) = (inner.required("feld")?, inner.required("wert")?);
+    let mut known = |(name, line): &(String, usize)| {
+        let found = fields.iter().find(|f| f.name == *name);
+        if found.is_none() {
+            let hint = hint(name, fields.iter().map(|f| f.name.as_str()));
+            inner.problem(*line, format!("'{name}' steht nicht in 'felder'{hint}"));
+        }
+        found.map(|f| f.ty)
+    };
+    let (ty, _) = (known(&field)?, known(&value)?);
+    if field.0 == value.0 {
+        inner.problem(value.1, "'feld' und 'wert' müssen zwei verschiedene Felder sein");
+    }
+    let Some(Node { value: Value::Map(columns), .. }) = inner.get("spalten") else {
+        inner.problem(node.line, EXAMPLE);
+        return None;
+    };
+    let mut out = Vec::new();
+    for (heading, node) in columns {
+        let v = match &node.value {
+            Value::Text(t) => crate::csv::value(t, ty, &Default::default()),
+            _ => None,
+        };
+        match v {
+            Some(v) => out.push((heading, v)),
+            None => inner.problem(node.line, format!("was \"{heading}\" bedeutet, muss ein Wert vom Typ {} für '{}' sein", ty.name(), field.0)),
+        }
+    }
+    Some(Turn { field: field.0, value: value.0, columns: out })
 }
 
 /// The file that `key` names, and the SQL in it.
