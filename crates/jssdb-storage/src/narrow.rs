@@ -5,6 +5,7 @@
 //! the whole column. A float that is a decimal number such as 12.34 is kept as the integer
 //! 1234, if dividing by 100 gives back exactly the same bits.
 
+use crate::stored::Values;
 use crate::{Buffer, Column, ColumnData, Database, Table, ZONE_ROWS, parallel};
 use jssdb_types::Value;
 use std::borrow::Cow;
@@ -265,14 +266,14 @@ impl ColumnData {
 }
 
 /// Bounds that cover the values of all columns, and 0 if there are NULLs, whose slots hold it.
-fn span<T: Copy>(columns: &[&Column], bounds: impl Fn(&Column) -> Option<(T, T)>, whole: impl Fn(T) -> i64) -> (i64, i64) {
+fn span<T: Copy>(columns: &[&Values], bounds: impl Fn(&Values) -> Option<(T, T)>, whole: impl Fn(T) -> i64) -> (i64, i64) {
     let nulls = columns.iter().any(|c| c.stats.null_count > 0).then_some((0, 0));
     let values = columns.iter().filter_map(|c| bounds(c)).map(|(a, b)| (whole(a), whole(b)));
     nulls.into_iter().chain(values).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).unwrap_or((0, 0))
 }
 
-fn integer_span(columns: &[&Column]) -> (i64, i64) {
-    let bounds = |c: &Column| match (&c.stats.min, &c.stats.max) {
+fn integer_span(columns: &[&Values]) -> (i64, i64) {
+    let bounds = |c: &Values| match (&c.stats.min, &c.stats.max) {
         (Some(Value::Int64(a)), Some(Value::Int64(b))) => Some((*a, *b)),
         _ => None,
     };
@@ -280,15 +281,15 @@ fn integer_span(columns: &[&Column]) -> (i64, i64) {
 }
 
 /// The same for the integers that stand for floats, all of which must suit this number of places.
-fn float_span(columns: &[&Column], places: u8) -> (i64, i64) {
-    let bounds = |c: &Column| match (&c.stats.min, &c.stats.max) {
+fn float_span(columns: &[&Values], places: u8) -> (i64, i64) {
+    let bounds = |c: &Values| match (&c.stats.min, &c.stats.max) {
         (Some(Value::Float64(a)), Some(Value::Float64(b))) => Some((*a, *b)),
         _ => None,
     };
     span(columns, bounds, |v| scale(v, POWERS[places as usize]) as i64)
 }
 
-impl Column {
+impl Values {
     /// The fewest decimal places, but at least `places`, that suit all values of a float column.
     fn places(&self, places: u8) -> Option<u8> {
         match &self.data {
@@ -299,8 +300,8 @@ impl Column {
 
     /// The numbers of this column in a form that also suits those of `more`. `None` if there is
     /// none, or if it takes as much memory as the plain form.
-    fn narrow_data(&self, more: Option<&Column>) -> Option<ColumnData> {
-        let both: Vec<&Column> = std::iter::once(self).chain(more).collect();
+    fn narrow_data(&self, more: Option<&Values>) -> Option<ColumnData> {
+        let both: Vec<&Values> = std::iter::once(self).chain(more).collect();
         // Room to grow, as in `Buffer::reserve`.
         let room = more.map_or(self.len, |m| (self.len + m.len).saturating_mul(5) / 4);
         match &self.data {
@@ -341,7 +342,7 @@ impl Column {
 
     /// Before the numbers of `more` are appended: another form of those that are here, if the present one
     /// does not suit the new ones. Also if a large plain column is about to be copied to a larger place anyway.
-    pub(crate) fn refit_numbers(&self, more: &Column) -> Option<ColumnData> {
+    pub(crate) fn refit_numbers(&self, more: &Values) -> Option<ColumnData> {
         if more.len == 0 {
             return None;
         }
@@ -363,7 +364,7 @@ impl Column {
     }
 
     /// Append the numbers of `more`, which must fit after `refit_numbers`. False if this is no narrow column.
-    pub(crate) fn extend_narrow(&mut self, more: &Column) -> bool {
+    pub(crate) fn extend_narrow(&mut self, more: &Values) -> bool {
         match &mut self.data {
             ColumnData::NarrowInt64(n) => pieces(more.len).for_each(|p| n.extend(&more.data.integers(p).expect("types were checked"))),
             ColumnData::NarrowFloat64(d) => pieces(more.len).for_each(|p| d.extend(&more.data.floats(p).expect("types were checked"))),
@@ -371,18 +372,20 @@ impl Column {
         }
         true
     }
+}
 
+impl Column {
     /// Store a plain i64 or f64 column in fewer bytes per value. `None` if it is not one or if that is impossible.
     pub fn narrow(&self) -> Option<Column> {
         if !matches!(self.data, ColumnData::Int64(_) | ColumnData::Float64(_)) {
             return None;
         }
-        Some(Column { data: self.narrow_data(None)?, ..self.shell() })
+        Some(self.with(self.narrow_data(None)?))
     }
 
     /// The plain form of a narrow column; `None` for any other.
     pub fn widen(&self) -> Option<Column> {
-        Some(Column { data: self.wide_data(0)?, ..self.shell() })
+        Some(self.with(self.wide_data(0)?))
     }
 }
 
@@ -403,6 +406,10 @@ impl Table {
         // Each column replaces its old form at once, so that few exist twice.
         let changed = parallel::map(self.columns.iter_mut(), threads, |c| {
             let (start, bytes_before) = (Instant::now(), c.heap_bytes());
+            // A column becomes narrow when it is loaded.
+            if !c.is_loaded() {
+                return None;
+            }
             *c = c.narrow()?;
             Some((bytes_before, c.heap_bytes(), start.elapsed()))
         });

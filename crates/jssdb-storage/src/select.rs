@@ -70,6 +70,7 @@ impl Column {
         }
         let kept = std::slice::from_ref(&rows);
         check_ranges(kept, self.len)?;
+        self.load()?;
         let data = match &self.data {
             ColumnData::Int64(d) => ColumnData::Int64(d.slice(rows.clone())),
             ColumnData::Float64(d) => ColumnData::Float64(d.slice(rows.clone())),
@@ -86,6 +87,12 @@ impl Column {
             Zones::None
         };
         Ok(Column::assemble_with(data, self.select_validity(kept, rows.len()), rows.len(), zones))
+    }
+
+    /// The rows that are left without `removed`, which are ranges as for `Table::remove`.
+    pub(crate) fn without(&self, removed: &[Range<usize>]) -> Column {
+        let (kept, rows) = others(removed, self.len);
+        self.select(&kept, rows, 0, Some(removed))
     }
 
     fn select_validity(&self, kept: &[Range<usize>], len: usize) -> Option<Bits> {
@@ -166,6 +173,12 @@ impl Table {
     pub fn select(&self, kept: &[Range<usize>]) -> Result<Table> {
         check_ranges(kept, self.rows)?;
         let rows = kept.iter().map(Range::len).sum();
+        if rows == 0 {
+            // Nobody needs to know the values for that.
+            let columns = self.columns.iter().map(|c| if c.is_loaded() { c.select(kept, 0, 0, None) } else { Column::empty(c.ty) });
+            return Ok(Table { schema: self.schema.clone(), columns: columns.collect(), rows });
+        }
+        self.load()?;
         let columns = self.columns.iter().map(|c| c.select(kept, rows, 0, None)).collect();
         Ok(Table { schema: self.schema.clone(), columns, rows })
     }
@@ -188,7 +201,11 @@ impl Table {
         let room = rows / 4;
         let threads = self.copy_threads();
         // Each column replaces its old form at once, so that few exist twice.
-        parallel::map(self.columns.iter_mut(), threads, |c| *c = c.select(&kept, rows, room, Some(removed)));
+        parallel::map(self.columns.iter_mut(), threads, |c| {
+            if !c.remove_later(removed) {
+                *c = c.select(&kept, rows, room, Some(removed));
+            }
+        });
         self.rows = rows;
         Ok(())
     }

@@ -10,6 +10,7 @@ mod narrow;
 pub mod parallel;
 mod parts;
 mod select;
+mod stored;
 pub use chunks::{Chunk, Plain};
 pub use jssdb_buffer::{Buffer, Text};
 #[doc(hidden)]
@@ -17,6 +18,9 @@ pub use csv::{read_csv_as_with, read_csv_with};
 pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as};
 pub use dictionary::{Dictionary, EncodingReport};
 pub use narrow::{Codes, Decimals, Narrow, NarrowReport};
+pub use stored::{LoadError, Rows, Source, remove_more};
+#[doc(hidden)]
+pub use stored::push;
 
 use chunks::View;
 use jssdb_jqir::Catalog;
@@ -27,6 +31,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use stored::{Held, Values};
 
 /// Bit `i % 64` of word `i / 64` describes row `i`; unused high bits are zero.
 pub type Bits = Vec<u64>;
@@ -167,15 +172,13 @@ fn zones<'a, T: Copy + 'a>(
     (first..len.div_ceil(ZONE_ROWS)).map(zone).collect()
 }
 
-#[derive(Clone, Debug)]
+/// The values of a column, which may still be in a file, see `Column::load`. Clones share them.
+#[derive(Clone)]
 pub struct Column {
-    data: ColumnData,
-    /// Set bits are non-null. Absent when the column holds no NULL.
-    validity: Option<Bits>,
+    ty: DataType,
     len: usize,
-    stats: ColumnStats,
-    zones: Zones,
     identity: Arc<u64>,
+    held: Held,
 }
 
 /// A number no other column of this process has or will have.
@@ -263,7 +266,7 @@ impl Column {
         };
         let valid = live.map_or(len, |v| v.iter().map(|w| w.count_ones() as usize).sum());
         let stats = ColumnStats { null_count: len - valid, min, max };
-        Column { data, validity, len, stats, zones, identity: fresh_identity() }
+        Column::own(Values { data, validity, len, stats, zones })
     }
 
     pub fn len(&self) -> usize {
@@ -290,7 +293,7 @@ impl Column {
         &self.stats
     }
     pub fn data_type(&self) -> DataType {
-        self.data.data_type()
+        self.ty
     }
     pub fn get(&self, row: usize) -> Value {
         assert!(row < self.len);
@@ -311,7 +314,14 @@ impl Column {
             }
         }
     }
+    /// Bytes that the values take in memory. As long as they are not loaded, those that they take in the file.
     pub fn heap_bytes(&self) -> usize {
+        self.stored_bytes().unwrap_or_else(|| self.values_bytes())
+    }
+}
+
+impl Values {
+    pub(crate) fn values_bytes(&self) -> usize {
         let v = self.validity.as_ref().map_or(0, |v| v.len() * 8);
         v + match &self.data {
             ColumnData::Bool(b) => b.len() * 8,
@@ -346,7 +356,7 @@ impl Table {
             if c.len() != rows {
                 return bad(format!("column '{}' has {} rows, expected {rows}", f.name, c.len()));
             }
-            if !f.nullable && c.stats.null_count > 0 {
+            if !f.nullable && c.has_nulls()? {
                 return bad(format!("NULL in non-nullable column '{}'", f.name));
             }
             if schema.index_of(&f.name) != Some(i) {
@@ -406,6 +416,7 @@ impl Database {
         let table = self.tables.get_mut(name).ok_or_else(|| Error::Storage(format!("no table '{name}'")))?;
         table.check_remove(removed)?;
         table.check_append(added)?;
+        added.load()?;
         if removed.is_empty() && added.rows == 0 {
             return Ok(());
         }
@@ -425,7 +436,9 @@ impl Catalog for Database {
     }
     fn largest_sum(&self, table: &str, column: usize) -> Option<u128> {
         let t = self.tables.get(table)?;
-        match t.columns.get(column).map(|c| (&c.stats().min, &c.stats().max))? {
+        // Whoever wants to run the query has loaded it.
+        let c = t.columns.get(column).filter(|c| c.is_loaded())?;
+        match (&c.stats().min, &c.stats().max) {
             (Some(Value::Int64(lo)), Some(Value::Int64(hi))) => {
                 Some(t.rows as u128 * u128::from(lo.unsigned_abs().max(hi.unsigned_abs())))
             }

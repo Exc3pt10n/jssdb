@@ -139,7 +139,7 @@ impl Writer {
     }
 
     /// Queries go on meanwhile, since the tables in memory stay as they are. Writes wait.
-    fn checkpoint(&self) {
+    fn checkpoint(&self, shown: &Tables) {
         let Ok(_turn) = self.turn.enter(&self.stop) else { return };
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(store) = store.as_mut().filter(|s| self.is_due(s)) else { return };
@@ -150,6 +150,8 @@ impl Writer {
         } else {
             self.retry_at.store(0, Ordering::Relaxed);
         }
+        // The same rows, but what was only in memory before can now be read again.
+        shown.replace(store);
     }
 }
 
@@ -197,9 +199,9 @@ impl Tables {
         let Some(w) = &self.writer else { return };
         let Some(woken) = w.woken.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
         // The log may be large from the start.
-        w.checkpoint();
+        w.checkpoint(self);
         while woken.recv().is_ok() {
-            w.checkpoint();
+            w.checkpoint(self);
         }
     }
 
@@ -261,6 +263,35 @@ impl Tables {
         drop(c);
         // This may free a large table, so nobody should wait for it.
         drop(old);
+    }
+
+    /// Show the tables of the store, which must have the same rows as the current version. Its number stays, because
+    /// nothing has changed for transactions. While the caller has the store, nobody publishes another version.
+    fn replace(&self, store: &Store) {
+        let new = Arc::new(store.database().clone());
+        let old = std::mem::replace(&mut self.current().db, new);
+        drop(old);
+    }
+
+    /// Give back columns that were read from files, if they take more than `limit` bytes. Queries keep what they use.
+    pub fn trim(&self, limit: usize) {
+        if self.snapshot().releasable_bytes() <= limit {
+            return;
+        }
+        let Some(w) = &self.writer else {
+            let mut c = self.current();
+            let mut db = (*c.db).clone();
+            db.release(limit);
+            let old = std::mem::replace(&mut c.db, Arc::new(db));
+            drop(c);
+            drop(old);
+            return;
+        };
+        // During a checkpoint or a write, the next query can do it.
+        let Ok(mut store) = w.store.try_lock() else { return };
+        if let Some(store) = store.as_mut() && store.release(limit) {
+            self.replace(store);
+        }
     }
 
     /// Fails if this server only reads.
@@ -342,6 +373,7 @@ pub(crate) fn find_table(shared: &Shared, d: &Define, db: &Database, cancel: &Ca
     let defined = shared.gate.run(cancel, |running, token| {
         d.prepare(db, |p, db| (shared.run)(p, db, running, token).map(|r| r.rows))
     });
+    shared.tables.trim(shared.options.cache_bytes);
     defined.map_err(|e| stopped(shared, e))
 }
 
@@ -350,6 +382,7 @@ pub(crate) fn find(shared: &Shared, w: &Writer, s: &Statement, db: &Database, ca
     let effect = shared.gate.run(cancel, |running, token| {
         prepare(s, db, |p: &ValidatedPlan, db: &Database| (w.run)(p, db, running, token).map(|r| r.rows))
     });
+    shared.tables.trim(shared.options.cache_bytes);
     effect.map_err(|e| stopped(shared, e))
 }
 

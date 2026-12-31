@@ -105,7 +105,7 @@ old versions stay in memory as long as a query uses them. Measured on a cloud ma
 | `DELETE` of 1 row | 1.1 ms | 75 ms |
 | `UPDATE` of 1 row | 1.4 ms | 68 ms |
 
-- The first `INSERT` after a start, and one from time to time when the reserved memory is used up, copies the table: 49 ms here.
+- The first `INSERT` into a table that queries have [loaded](storage-design.md#loading-on-demand), and one from time to time when the reserved memory is used up, copies what is loaded: 49 ms here for the whole table.
 - **A new text in an encoded column** renumbers all rows, see [dictionaries](storage-design.md#dictionary-encoded-text).
 - Beside a client that inserted without a pause into the large table, a grouping of its 10M rows took 39 ms instead of 34, and an `INSERT` 0.2 ms.
 
@@ -245,9 +245,15 @@ protects from pages, not from programs, and a proxy that puts HTTP in front of t
 | `write_timeout` | 30 s | for each write, not for the whole response |
 | `query_timeout` | 5 min | from the complete request to the finished result; `None` for no limit |
 | `max_result_rows` | 1,000,000 | more is an error, never a cut-off result |
+| `cache_bytes` | no limit; `jssdb serve`: half of the memory | columns of table files that stay in memory between queries, see below |
 | `limits`, `backend` | engine defaults | 2 GiB of memory per query, `jssdb serve --memory MIB` |
 
 An announced size never causes an allocation by itself.
+
+**Memory for tables.** Columns are [read from the table files](storage-design.md#loading-on-demand) when the first query needs them, so that query takes
+longer. They stay for the next ones up to `cache_bytes`, which `jssdb serve --cache MIB` sets; beyond that, those not used for the longest
+time are given back after each query. It is no hard limit: the columns that running queries read come on top, and so does what was changed since the last checkpoint. If
+the queries regularly need more than the limit, they read files each time.
 
 `jssdb serve --timeout MS` sets `query_timeout`, and 0 removes it. Five minutes should not get in the
 way of a sensible query, while a join written by mistake does not occupy the machine for hours.

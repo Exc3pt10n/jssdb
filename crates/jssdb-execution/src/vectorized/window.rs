@@ -169,7 +169,7 @@ impl<'c, 'a> Sorted<'c, 'a> {
                 emit(end - at)?;
                 at = end;
             }
-            Ok(())
+            Ok::<_, Error>(())
         };
         let count = std::cell::Cell::new(0i64);
         let mut some = Vec::new();

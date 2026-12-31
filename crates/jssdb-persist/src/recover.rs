@@ -245,7 +245,11 @@ pub(crate) fn select(schema: &Schema, chosen: &[usize]) -> Schema {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::write_columns;
+    use crate::format::write_column;
+
+    fn write_columns(t: &Table, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        t.columns().iter().try_for_each(|c| write_column(c, out))
+    }
     use jssdb_types::Value;
 
     fn sample(rows: usize, encoded: bool) -> Table {

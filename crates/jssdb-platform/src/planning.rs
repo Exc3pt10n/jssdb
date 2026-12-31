@@ -473,6 +473,8 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
         !locked
     });
     let kept = if kept > 0 { format!(" Gesperrt und deshalb geblieben: {kept}.") } else { String::new() };
+    // Zeros are left of entries that were taken back. The form hides them, so they must not get all of a sum.
+    let zeros = if below.iter().all(|(k, c)| *c == (0, 0) && !actual.sums.contains_key(k)) { std::mem::take(&mut below) } else { BTreeMap::new() };
     let new = below.is_empty();
     if new {
         // The columns to fill: the one that was asked for, or all that the model names.
@@ -489,7 +491,7 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
             }
             _ => None,
         };
-        if columns.is_none() && found > 0 {
+        if columns.is_none() && found > 0 && zeros.is_empty() {
             return Err(Refused::Wrong(locks.reason(first.as_ref()).into()));
         }
         // Only what nobody has used yet can be a typing error of this moment.
@@ -502,7 +504,9 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
         let down = if columns.is_some() { wanted.len() - 1 } else { 0 };
         let same = |key: &Key| key.0[..down].iter().zip(&wanted).all(|(v, w)| w.as_ref().is_none_or(|w| w == v));
         let any = cells.keys().any(|k| same(k));
-        for (key, c) in cells.into_iter().filter(|(k, _)| !any || same(k)) {
+        // Without columns to fill, the zeros say best where the values belong.
+        let others = columns.is_some() || zeros.is_empty();
+        for (key, c) in cells.into_iter().filter(|(k, _)| others && (!any || same(k))) {
             let mut moved: Vec<Value> = key.0.iter().zip(&wanted).map(|(v, w)| w.as_ref().unwrap_or(v).clone()).collect();
             for column in columns.iter().flatten().map(Some).chain(columns.is_none().then_some(None)) {
                 if let (Some(to), Some(v)) = (moved.last_mut(), column) {
@@ -513,6 +517,9 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
                     *sum = sum.0.checked_add(c.0).zip(sum.1.checked_add(c.1)).ok_or("eine Summe wird zu groß".to_string())?;
                 }
             }
+        }
+        if below.is_empty() {
+            below = zeros;
         }
     }
     if below.is_empty() {
@@ -540,7 +547,7 @@ pub fn spread(p: &Project, e: &Entry, all: &[bool], actual: &Actual, reach: &Rea
 
 /// Refuse a value that the `Merkmal` must not have.
 fn check(p: &Project, name: &str, v: &Value, reach: &Reach, db: &Database) -> Result<(), Refused> {
-    match allowed::refused(p, name, [v.clone()], db).first() {
+    match allowed::refused(p, name, [v.clone()], db)?.first() {
         None => Ok(()),
         // What was probably meant may be a value that others must not know of.
         Some(v) => Err(Refused::Wrong(allowed::reason(p, name, v, *reach == Reach::All, db))),
@@ -566,10 +573,14 @@ pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result
     if locks.holds(&key) {
         return Err(Refused::Wrong(locks.reason(Some(&Key(key))).into()));
     }
-    // What is planned already can be corrected, whatever it is.
-    if !planned.contains_key(&Key(key.clone())) {
-        for (f, v) in traits.iter().zip(&key) {
-            check(p, &f.name, v, reach, store.database())?;
+    // What the plan or `ist` has already can be planned, whatever it is.
+    for (i, v) in key.iter().enumerate() {
+        let known = |sums: &BTreeMap<Key, i64>| sums.keys().any(|k| k.0[i] == *v);
+        if known(&planned) {
+            continue;
+        }
+        if let Err(refused) = check(p, &traits[i].name, v, reach, store.database()) && !known(&actual(p, e.planning, store.database())?.sums) {
+            return Err(refused);
         }
     }
     let entries = if difference == 0 { Vec::new() } else { vec![(key, difference, new)] };
@@ -608,7 +619,7 @@ pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>,
     for (i, (of, _)) in plan.traits.iter().enumerate() {
         let known: BTreeSet<Key> = actual.sums.keys().chain(planned.keys()).map(|k| Key(vec![k.0[i].clone()])).collect();
         let values: BTreeSet<Key> = entries.iter().map(|e| Key(vec![e.0[i].clone()])).filter(|v| !known.contains(v)).collect();
-        if let Some(v) = allowed::refused(p, of, values.into_iter().flat_map(|k| k.0), db).first() {
+        if let Some(v) = allowed::refused(p, of, values.into_iter().flat_map(|k| k.0), db)?.first() {
             return Err(Refused::Wrong(allowed::reason(p, of, v, typed, db)));
         }
     }

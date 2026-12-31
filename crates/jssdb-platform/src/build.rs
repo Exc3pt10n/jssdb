@@ -114,6 +114,13 @@ struct Basis {
 
 type Bases = BTreeMap<String, Basis>;
 
+/// Load the tables of the platform itself. Reading them cannot fail from then on. They are small, and
+/// asking again costs nothing.
+pub fn load_own(db: &Database) -> Result<(), String> {
+    let own = [STATE, ERRORS, crate::runs::RUNS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS];
+    own.iter().filter_map(|n| db.table(n)).try_for_each(|t| t.load().map_err(storage))
+}
+
 fn state_schema() -> Vec<Field> {
     let (text, number) = (|n| Type::TEXT.field(n, false), |n| Type::INTEGER.field(n, false));
     vec![text("tabelle"), text("definition"), number("version"), number("lieferung"), text("gelesen"), number("zeilen")]
@@ -171,11 +178,14 @@ fn checksum(bytes: &[u8]) -> String {
     format!("{:032x}", hash(bytes))
 }
 
+type Deliveries = Vec<(Range<usize>, i64, String)>;
+
 /// Rows, delivery number and checksum of each delivery.
-fn deliveries(t: &jssdb_storage::Table) -> Vec<(Range<usize>, i64, String)> {
-    let column = |n| t.schema().index_of(n).map(|i| &t.columns()[i]);
-    let (Some(numbers), Some(sums)) = (column(DELIVERY), column(CHECKSUM)) else { return Vec::new() };
-    let mut out: Vec<(Range<usize>, i64, String)> = Vec::new();
+fn deliveries(t: &Stored) -> Result<Deliveries, String> {
+    let (Some(numbers), Some(sums)) = (t.schema().index_of(DELIVERY), t.schema().index_of(CHECKSUM)) else { return Ok(Vec::new()) };
+    t.load_columns(&[numbers, sums]).map_err(storage)?;
+    let (numbers, sums) = (&t.columns()[numbers], &t.columns()[sums]);
+    let mut out = Deliveries::new();
     for row in 0..t.rows() {
         let Value::Int64(n) = numbers.get(row) else { continue };
         match out.last_mut() {
@@ -183,7 +193,7 @@ fn deliveries(t: &jssdb_storage::Table) -> Vec<(Range<usize>, i64, String)> {
             _ => out.push((row..row + 1, n, sums.get(row).to_string())),
         }
     }
-    out
+    Ok(out)
 }
 
 fn storage(e: jssdb_types::Error) -> String {
@@ -296,7 +306,7 @@ fn load_from_database(
 ) -> Result<Change, String> {
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let own = fields.len() - t.fields.len();
-    let known = old.map(deliveries).unwrap_or_default();
+    let known = old.map(deliveries).transpose()?.unwrap_or_default();
     if known.iter().any(|d| !d.2.starts_with(FROM_DATABASE)) {
         return Err(format!("{name}: in der Tabelle stehen Lieferungen aus einer Datei, die durch die Quelle '{}' ersetzt würden. \
                             Gib der Tabelle für die Quelle einen neuen Namen", o.source));
@@ -329,15 +339,18 @@ fn load_from_database(
     if let Some((_, at)) = since {
         link.ordered(&o.sql.1, &t.fields[at].heading).map_err(|e| wrong(format!("{}: {e}", o.sql.0)))?;
     }
-    let rows_of = |t: &Stored| (0..t.rows()).map(|r| t.columns()[own..].iter().map(|c| c.get(r)).collect()).collect::<Vec<Vec<Value>>>();
+    let rows_of = |t: &Stored| {
+        t.load().map_err(storage)?;
+        Ok::<_, String>((0..t.rows()).map(|r| t.columns()[own..].iter().map(|c| c.get(r)).collect()).collect::<Vec<Vec<Value>>>())
+    };
     let old_bounds = |old: &Stored, at: usize| {
+        old.load_columns(&[at]).map_err(storage)?;
         let column = &old.columns()[at];
-        (0..old.rows()).filter_map(|r| if let Value::Int64(v) = column.get(r) { Some(v) } else { None }).fold(None, |m: Option<(i64, i64)>, v| {
-            Some(m.map_or((v, v), |(a, b)| (a.min(v), b.max(v))))
-        })
+        let values = (0..old.rows()).filter_map(|r| if let Value::Int64(v) = column.get(r) { Some(v) } else { None });
+        Ok::<_, String>(values.fold(None, |m: Option<(i64, i64)>, v| Some(m.map_or((v, v), |(a, b)| (a.min(v), b.max(v))))))
     };
 
-    if let (Some(old), Some((s, at))) = (same, since) && let Some((_, last_value)) = old_bounds(old, own + at) {
+    if let (Some(old), Some((s, at))) = (same, since) && let Some((_, last_value)) = old_bounds(old, own + at)? {
         let field = &t.fields[at];
         let (unit, whole) = match field.ty.meaning {
             Meaning::Timestamp => (60_000_000, "Minuten"),
@@ -351,7 +364,7 @@ fn load_from_database(
         bounds(new.rows.iter(), at, s).map_err(wrong)?;
         // The source sends again what is not below `first`. Each stored row takes one of them away.
         let mut there: HashMap<String, usize> = HashMap::new();
-        for r in rows_of(old).iter().filter(|r| matches!(r[at], Value::Int64(v) if v >= first)) {
+        for r in rows_of(old)?.iter().filter(|r| matches!(r[at], Value::Int64(v) if v >= first)) {
             *there.entry(format!("{r:?}")).or_default() += 1;
         }
         new.rows.retain(|r| match there.get_mut(&format!("{r:?}")) {
@@ -384,7 +397,7 @@ fn load_from_database(
         let now = bounds(new.rows.iter(), at, s).map_err(wrong)?;
         // Rows may exist only here by now, if the source deletes old ones.
         let place = old.and_then(|o| o.schema().index_of(&s.field).map(|i| (o, i)));
-        if let Some((oldest, _)) = place.and_then(|(o, i)| old_bounds(o, i)) && now.is_none_or(|(first, _)| first > oldest) {
+        if let Some((oldest, _)) = place.map(|(o, i)| old_bounds(o, i)).transpose()?.flatten() && now.is_none_or(|(first, _)| first > oldest) {
             let show = |v: i64| fields[own + at].show(&Value::Int64(v));
             let reach = now.map_or("liefert keine Zeilen mehr".into(), |n| format!("reicht nur noch bis {} zurück", show(n.0)));
             return Err(wrong(format!(
@@ -501,7 +514,7 @@ fn load_delivery(
         });
     }
     let before = old.map(Stored::rows);
-    let known = old.map(deliveries).unwrap_or_default();
+    let known = old.map(deliveries).transpose()?.unwrap_or_default();
     let new_definition = definition(t, &fields);
     let basis = bases.get(name).cloned();
     let version = basis.as_ref().map_or(1, |b| b.version);
@@ -574,6 +587,7 @@ fn load_delivery(
         };
     }
     // The model has changed. What the files still hold is read anew, the rest must fit.
+    old.load().map_err(storage)?;
     let mut rows = Vec::new();
     for (range, number, _) in &known {
         if let Some(Some(d)) = there.get(number) {
@@ -662,7 +676,9 @@ impl State<'_> {
 }
 
 /// The rows of a stored `Bestand` whose keys occur in `new`: where they are, and what they say.
-fn affected(old: &Stored, keys: usize, new: &[Stored]) -> (Vec<Range<usize>>, Vec<Vec<Value>>) {
+#[allow(clippy::type_complexity)]
+fn affected(old: &Stored, keys: usize, new: &[Stored]) -> Result<(Vec<Range<usize>>, Vec<Vec<Value>>), String> {
+    old.load().map_err(storage)?;
     let key = |t: &Stored, r: usize| t.columns()[..keys].iter().map(|c| part(&c.get(r))).collect::<Vec<_>>();
     let wanted: HashSet<Vec<Part>> = new.iter().flat_map(|t| (0..t.rows()).map(move |r| key(t, r))).collect();
     let (mut places, mut rows): (Vec<Range<usize>>, _) = (Vec::new(), Vec::new());
@@ -675,7 +691,7 @@ fn affected(old: &Stored, keys: usize, new: &[Stored]) -> (Vec<Range<usize>>, Ve
             rows.push(old.columns().iter().map(|c| c.get(r)).collect());
         }
     }
-    (places, rows)
+    Ok((places, rows))
 }
 
 /// Check the rules for new rows. An error if one is broken that stops the run.
@@ -733,7 +749,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         None => new.push(rows_for(name, &names, sql, &input).map_err(wrong)?),
         Some((r, source)) => {
             let done = last.map_or(0, |b| b.delivery);
-            for (rows, ..) in deliveries(source).into_iter().filter(|d| d.1 > done) {
+            for (rows, ..) in deliveries(source)?.into_iter().filter(|d| d.1 > done) {
                 input.insert(r, source.select(&[rows]).map_err(storage)?);
                 new.push(rows_for(name, &names, sql, &input).map_err(wrong)?);
             }
@@ -745,7 +761,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
     if t.kind == Kind::State {
         let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new() };
         if let Some(old) = base {
-            let (places, rows) = affected(old, t.key.len(), &new);
+            let (places, rows) = affected(old, t.key.len(), &new)?;
             removed = places;
             let key = |r: &Vec<Value>| r[..t.key.len()].iter().map(part).collect();
             state.places = rows.iter().enumerate().map(|(i, r)| (key(r), (i, usize::MAX))).collect();
@@ -775,6 +791,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
 /// Compute what a run would change. The project must have passed `check`. With `anew`, all tables
 /// are computed from all deliveries, as if they were empty.
 pub fn compute(p: &Project, db: &Database, anew: bool) -> Result<Vec<Change>, String> {
+    load_own(db)?;
     let (stored, mut db) = (read_bases(db), db.clone());
     let mut bases = stored.clone();
     let known_errors = read_errors(&db);

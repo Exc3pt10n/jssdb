@@ -182,7 +182,7 @@ fn sort_into<T: Send>(
                 out[pivots.partition_point(|p| order.compare(p, &e).is_le())].push(e);
             }
         }
-        Ok(out)
+        Ok::<_, Error>(out)
     });
     // The lists of each bucket, one from every worker, and the rows sorted before it.
     let mut lists: Vec<Vec<Vec<Entry>>> = (0..buckets).map(|_| vec![]).collect();

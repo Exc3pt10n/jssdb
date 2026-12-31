@@ -60,6 +60,19 @@ pub enum Node {
     Limit { count: u64, skip: u64, input: Box<Node> },
 }
 
+impl Node {
+    /// Call `f` for each table that is read, with the positions of the columns.
+    pub fn each_scan<'a>(&'a self, f: &mut dyn FnMut(&'a str, &'a [usize])) {
+        match self {
+            Node::Scan { table, columns } => f(table, columns),
+            Node::Join { left, right, .. } => [left, right].into_iter().for_each(|n| n.each_scan(f)),
+            Node::Union { inputs } => inputs.iter().for_each(|n| n.each_scan(f)),
+            Node::Filter { input, .. } | Node::Project { input, .. } | Node::Aggregate { input, .. }
+            | Node::Window { input, .. } | Node::Sort { input, .. } | Node::Limit { input, .. } => input.each_scan(f),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Aggregate {
     pub name: String,

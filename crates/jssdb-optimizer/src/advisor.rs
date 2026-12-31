@@ -233,6 +233,7 @@ pub fn apply(action: &Action, table: &Table) -> Result<Option<Table>> {
         Action::DictionaryEncode { column, .. } => {
             let mut columns = table.columns().to_vec();
             let Some(c) = columns.get_mut(*column) else { return Err(no_column(*column)) };
+            c.load()?;
             let Some(new) = c.dictionary_encode((table.rows() / 16).min(1 << 16)) else { return Ok(None) };
             *c = new;
             Table::new(table.schema().clone(), columns).map(Some)
@@ -247,6 +248,7 @@ fn no_column(c: usize) -> Error {
 /// Copy a table with its rows sorted by one column, NULLs last. Dictionary-encoded
 /// columns and narrow columns stay so.
 pub fn cluster_table(table: &Table, column: usize) -> Result<Table> {
+    table.load()?;
     let key = table.columns().get(column).ok_or_else(|| no_column(column))?;
     let mut order: Vec<usize> = (0..table.rows()).collect();
     match key.data() {
