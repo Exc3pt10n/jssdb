@@ -14,7 +14,7 @@ use crate::runs::{Run, now, past, reason, show_time, user};
 use crate::notify::{self, Ways};
 use crate::post::{self, Mail, check_webhook};
 use crate::ship;
-use crate::source::fits;
+use crate::source::{Look, fits};
 use crate::steps::{Progress, fresh, set_aside, show_millis, steps};
 use crate::protocol::{self, model_files};
 use crate::odbc::{advice, parts};
@@ -806,7 +806,7 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
         let short = ["AttrOf", "FactsOf", "TextsOf", "EntityOf"].iter().find_map(|p| table.strip_prefix(p)).unwrap_or(table);
         let name = name.unwrap_or_else(|| name_of(short));
         let s = suggest_stream(&p, &name, (&source, table), &messages, key).map_err(|e| format!("{table}: {e}"))?;
-        write_suggestion(project, &s, Vec::new())?;
+        write_suggestion(project, &s, None)?;
         return tell(project, &s, out);
     }
     let link = links.get(&source)?;
@@ -821,13 +821,13 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
     let complete = rows.len() < SAMPLE as usize;
     let mut s = suggest_table(&crate::area::within(&p, area), &name, Sample { source, table: described, rows, complete }).map_err(|e| format!("{table}: {e}"))?;
     crate::area::put(&p, &mut s, area);
-    write_suggestion(project, &s, Vec::new())?;
+    write_suggestion(project, &s, None)?;
     tell(project, &s, out)
 }
 
 /// A file, and those beside it that only say something together with it, such as the names of what it connects.
 fn propose(project: &Path, csv: &Path, (name, sheet, area): (Option<String>, Option<String>, Option<&str>), out: &mut dyn Write) -> Done {
-    let part = |f: &Path| sap_part(&f.to_string_lossy(), &fs::read(f).ok()?);
+    let part = |f: &Path| sap_part(&f.to_string_lossy(), &Look::at(f).ok()?);
     let mut files = vec![(part(csv), csv.to_path_buf())];
     if files[0].0.is_some() {
         if name.is_none() && is_known(project, &project_read(project)?, csv) {
@@ -880,7 +880,7 @@ fn project_read(project: &Path) -> Result<Project, String> {
 
 fn propose_file(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>, area: Option<&str>) -> Result<Suggestion, String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
-    let bytes = fs::read(csv).map_err(|e| failed(csv, e))?;
+    let look = Look::at(csv).map_err(|e| format!("{}: {e}", csv.display()))?;
     let p = project_read(project)?;
     let stem = name_of(&csv.file_stem().unwrap_or_default().to_string_lossy());
     // The file keeps its year, and the table gets those of other years as well.
@@ -896,24 +896,49 @@ fn propose_file(project: &Path, csv: &Path, name: Option<String>, sheet: Option<
         let end = csv.extension().map_or("csv".into(), |e| e.to_string_lossy().to_lowercase());
         format!("daten/{file_name}.{end}")
     });
-    let mut s = suggest(&crate::area::within(&p, area), &name, &file, sheet, &bytes).map_err(|e| format!("{}: {e}", csv.display()))?;
+    let mut s = suggest(&crate::area::within(&p, area), &name, &file, sheet, &look).map_err(|e| format!("{}: {e}", csv.display()))?;
     crate::area::put(&p, &mut s, area);
 
     let target = project.join(&file);
-    let mut copy = if within.is_none() { vec![(target.clone(), &bytes[..])] } else { Vec::new() };
+    let mut copy = within.is_none().then_some((csv, &*target));
     // Only a person may replace a delivery that is there.
-    if !s.changes.is_empty() && !copy.is_empty() && target.exists() {
-        copy.clear();
-        if fs::read(&target).map_err(|e| failed(&target, e))? != bytes {
+    if !s.changes.is_empty() && copy.is_some() && target.exists() {
+        copy = None;
+        if !is_same(&target, csv).map_err(|e| failed(&target, e))? {
             s.questions.push(format!("In {file} liegt noch die alte Datei. Ersetze sie durch die neue, bevor du das Projekt ausführst"));
         }
     }
-    if let Err(e) = write_suggestion(project, &s, copy.clone()) {
+    if let Err(e) = write_suggestion(project, &s, copy) {
         let Some(other) = s.otherwise.take() else { return Err(e) };
         write_suggestion(project, &other, copy)?;
         return Ok(*other);
     }
     Ok(s)
+}
+
+/// The content only: somebody may have protected the original against changes.
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(dir) = to.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    std::io::copy(&mut fs::File::open(from)?, &mut fs::File::create_new(to)?).map(drop)
+}
+
+fn is_same(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let [mut x, mut y] = [Vec::new(), Vec::new()];
+    loop {
+        for (file, bytes) in [(&mut a, &mut x), (&mut b, &mut y)] {
+            bytes.clear();
+            std::io::Read::read_to_end(&mut std::io::Read::take(file, 1 << 20), bytes)?;
+        }
+        if x != y || x.is_empty() {
+            return Ok(x == y);
+        }
+    }
 }
 
 /// Whether a table of the project reads this file.
@@ -950,9 +975,11 @@ fn since_last_run(p: &Project) -> Option<String> {
 }
 
 /// Write the files of a proposal and `more`, unless one of them exists.
-fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>) -> Done {
-    let mut files: Vec<(PathBuf, &[u8])> = s.files.iter().map(|(f, text)| (project.join(f), text.as_bytes())).chain(more).collect();
-    if let Some((path, _)) = files.iter().find(|(f, _)| f.exists()) {
+/// Write the files of a suggestion, and copy one from outside into the project.
+fn write_suggestion(project: &Path, s: &Suggestion, copy: Option<(&Path, &Path)>) -> Done {
+    let mut files: Vec<(PathBuf, &[u8])> = s.files.iter().map(|(f, text)| (project.join(f), text.as_bytes())).collect();
+    let to = copy.iter().map(|(_, to)| *to);
+    if let Some(path) = files.iter().map(|(f, _)| &**f).chain(to).find(|f| f.exists()) {
         return Err(format!("{} gibt es schon, deshalb wurde nichts angelegt. Gib mit --name einen anderen Namen an", path.display()));
     }
     let ignore = project.join(".gitignore");
@@ -965,9 +992,10 @@ fn write_suggestion(project: &Path, s: &Suggestion, more: Vec<(PathBuf, &[u8])>)
     if !access.exists() {
         files.push((access, ACCESS.1.as_bytes()));
     }
-    let created: Vec<PathBuf> = files.iter().map(|(f, _)| f.clone()).collect();
+    let created: Vec<PathBuf> = files.iter().map(|(f, _)| f.clone()).chain(copy.map(|(_, to)| to.to_path_buf())).collect();
     files.extend(s.changes.iter().map(|c| (project.join(&c.file), c.new.as_bytes())));
-    let done = write_all(&files).and_then(|()| read(project).map(|_| ()));
+    let copied = copy.map_or(Ok(()), |(from, to)| copy_file(from, to).map_err(|e| format!("{}: {e}", to.display())));
+    let done = copied.and_then(|()| write_all(&files)).and_then(|()| read(project).map(|_| ()));
     if let Err(e) = done {
         // What was there must work as before.
         write_all(&s.changes.iter().map(|c| (project.join(&c.file), c.old.as_bytes())).collect::<Vec<_>>())?;

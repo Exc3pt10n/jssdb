@@ -81,6 +81,7 @@ pub use spread::{Basis, Question};
 pub use review::{Reviewer, Said, Step, comment, comments_in, history, refusal, take};
 pub use report::{Choice, Pivot, chosen, report, run as run_report, values};
 pub use steps::Progress;
+pub use source::Look;
 pub use suggest::{Suggestion, suggest};
 pub use tls::Tls;
 pub use locks::{Locks, lock};
