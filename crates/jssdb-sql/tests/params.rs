@@ -118,7 +118,6 @@ fn values_count_like_literals() {
         ("SELECT $1::INTEGER", vec![int(1 << 31)], "2147483648 is out of range for INTEGER"),
         ("SELECT CAST(-32769 AS SMALLINT)", vec![], "-32769 is out of range for SMALLINT"),
         ("SELECT id::SMALLINT FROM t", vec![], "write BIGINT"),
-        ("SELECT 1.5::INTEGER", vec![], "CAST from f64 to i64"),
         ("SELECT $0", vec![], "$1 to $65535"),
         ("SELECT $1a", vec![int(1)], "$1 to $65535"),
         ("SELECT $99999999999999999999", vec![], "$1 to $65535"),

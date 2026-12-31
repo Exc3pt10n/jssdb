@@ -681,6 +681,7 @@ fn shape_expr(e: &Expr) -> u64 {
         Expr::Concat(..) => (21, false),
         Expr::ToText(..) => (22, false),
         Expr::FromText(..) => (23, false),
+        Expr::Round(..) => (25, false),
         Expr::DatePart(p, _) => (hash(14, &[*p as u64]), false),
     };
     if commutes {

@@ -1,5 +1,5 @@
 use crate::*;
-use jssdb_types::{Error, Field, Meaning, decimal::MAX_SCALE, Result};
+use jssdb_types::{Error, Field, Meaning, decimal::MAX_SCALE, Result, Rounding};
 
 /// A plan that passed validation. The only way to build one is `validate`, and
 /// executors accept nothing else, so no component can bypass the checks.
@@ -338,6 +338,11 @@ impl Checker<'_> {
                 _ if matches!(r.meaning, Meaning::Decimal(s) if s > MAX_SCALE) => return bad("too many decimal places"),
                 (DataType::Utf8, n) => (r.ty, n || !r.strict),
                 (t, _) => return bad(format!("reading a text needs utf8, found {t}")),
+            },
+            Expr::Round(Rounding::Places(p) | Rounding::Decimal(p), _) if *p > MAX_SCALE => return bad("too many decimal places"),
+            Expr::Round(r, a) => match sub(a)? {
+                (DataType::Float64, n) => (r.output(), n),
+                (t, _) => return bad(format!("rounding needs f64, found {t}")),
             },
             Expr::Text(f, a) => match sub(a)? {
                 (DataType::Utf8, n) => (f.output(), n),

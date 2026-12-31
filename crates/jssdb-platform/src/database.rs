@@ -167,7 +167,7 @@ fn of(e: &Expr, from: &[Places]) -> Places {
     match e {
         Expr::Column(c) => from.get(*c).cloned().unwrap_or_default(),
         Expr::Literal(..) => Places::new(),
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) => of(a, from),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => of(a, from),
         Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => &of(a, from) | &of(b, from),
         Expr::If(a, b, c) => &(&of(a, from) | &of(b, from)) | &of(c, from),
     }

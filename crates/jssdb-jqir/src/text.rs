@@ -1,7 +1,7 @@
 //! Canonical S-expression encoding of JQIR. `parse(print(p)) == p`.
 
 use crate::*;
-use jssdb_types::{Error, Meaning, Reading, Result};
+use jssdb_types::{Error, Meaning, Reading, Result, Rounding};
 use std::fmt::Write;
 
 #[derive(Debug)]
@@ -346,6 +346,9 @@ fn expr(s: &Sexp) -> Result<Expr> {
             };
             build::from_text(Reading { ty, meaning, strict }, expr(a)?)
         }
+        ("round", [a, places]) => build::round(Rounding::Places(places.number()?), expr(a)?),
+        ("round-to-decimal", [a, scale]) => build::round(Rounding::Decimal(scale.number()?), expr(a)?),
+        ("round-to-i64", [a]) => build::round(Rounding::Whole, expr(a)?),
         ("byte-length", [a]) => build::text_fn(TextFn::ByteLength, expr(a)?),
         ("lower", [a]) => build::text_fn(TextFn::Lower, expr(a)?),
         ("upper", [a]) => build::text_fn(TextFn::Upper, expr(a)?),
@@ -409,6 +412,11 @@ fn show(e: &Expr) -> String {
             Meaning::Date => format!("(date-to-text {})", show(a)),
             Meaning::Timestamp => format!("(timestamp-to-text {})", show(a)),
             Meaning::Decimal(scale) => format!("(decimal-to-text {} {scale})", show(a)),
+        },
+        Expr::Round(r, a) => match r {
+            Rounding::Places(places) => format!("(round {} {places})", show(a)),
+            Rounding::Decimal(scale) => format!("(round-to-decimal {} {scale})", show(a)),
+            Rounding::Whole => format!("(round-to-i64 {})", show(a)),
         },
         Expr::FromText(r, a) => {
             let attempt = if r.strict { "" } else { "try-" };

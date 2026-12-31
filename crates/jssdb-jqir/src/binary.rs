@@ -2,7 +2,7 @@
 //! LEB128 (signed ones zigzag-encoded) and strings are length-prefixed.
 
 use crate::*;
-use jssdb_types::{Error, Meaning, Reading, Result};
+use jssdb_types::{Error, Meaning, Reading, Result, Rounding};
 
 const MAGIC: &[u8; 4] = b"JQIR";
 
@@ -196,6 +196,15 @@ impl Writer {
                     Meaning::Date => self.0.push(1),
                     Meaning::Timestamp => self.0.push(2),
                     Meaning::Decimal(scale) => self.0.extend([3, *scale]),
+                }
+                self.expr(a);
+            }
+            Expr::Round(r, a) => {
+                self.0.push(30);
+                match r {
+                    Rounding::Places(p) => self.0.extend([0, *p]),
+                    Rounding::Decimal(p) => self.0.extend([1, *p]),
+                    Rounding::Whole => self.0.push(2),
                 }
                 self.expr(a);
             }
@@ -442,6 +451,15 @@ impl Reader<'_> {
                 _ => return err("unknown meaning"),
             };
             return Ok(Expr::ToText(meaning, self.expr(depth + 1)?.into()));
+        }
+        if tag == 30 {
+            let rounding = match self.byte()? {
+                0 => Rounding::Places(self.byte()?),
+                1 => Rounding::Decimal(self.byte()?),
+                2 => Rounding::Whole,
+                _ => return err("unknown way to round"),
+            };
+            return Ok(Expr::Round(rounding, self.expr(depth + 1)?.into()));
         }
         if tag == 28 {
             let strict = self.flag()?;

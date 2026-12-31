@@ -22,7 +22,7 @@ use jssdb_jqir::{
 };
 use jssdb_storage::{Column, ColumnData, Database, Decimals, Dictionary, Narrow, Streamed, each_width, ZONE_ROWS, Zones, get_bit};
 use jssdb_types::{
-    BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Reading, Result, Schema, Value, canonical_f64, cmp_f64, to_text,
+    BinnedSum, Cancel, DataType, Error, ExactSum, Meaning, Reading, Result, Rounding, Schema, Value, canonical_f64, cmp_f64, to_text,
 };
 use join::JoinTable;
 use stream::{Input, Window};
@@ -396,6 +396,10 @@ impl<'a> Eval<'_, 'a> {
                 let a = self.eval(a)?;
                 Vector { data: self.to_text(*m, &a), valid: a.valid }
             }
+            Expr::Round(r, a) => {
+                let a = self.eval(a)?;
+                self.round(*r, a)?
+            }
             Expr::FromText(r, a) => {
                 let a = self.eval(a)?;
                 self.read(*r, &a)?
@@ -443,6 +447,39 @@ impl<'a> Eval<'_, 'a> {
             _ => "".into(),
         };
         Data::Str((0..self.batch.len).map(one).collect())
+    }
+
+    /// Only rows in use can fail.
+    fn round(&self, r: Rounding, a: Vector<'a>) -> Result<Vector<'a>> {
+        let x = |i: usize| match &a.data {
+            Data::F64(d) => d[i],
+            Data::ConstF64(c) => *c,
+            _ => unreachable!("validated operand types"),
+        };
+        let some = active(self.sel, &a.valid);
+        let n = self.batch.len;
+        let data = if r.can_fail() {
+            let mut out = vec![0i64; n];
+            let mut failed = None;
+            k::for_each_set(&some, |i| match r.apply(x(i)) {
+                Ok(Value::Int64(v)) => out[i] = v,
+                Ok(_) => unreachable!("rounded to an i64"),
+                Err(e) => failed = Some(e),
+            });
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            Data::I64(out.into())
+        } else {
+            let mut out = vec![0f64; n];
+            k::for_each_set(&some, |i| {
+                if let Ok(Value::Float64(v)) = r.apply(x(i)) {
+                    out[i] = v;
+                }
+            });
+            Data::F64(out.into())
+        };
+        Ok(Vector { data, valid: a.valid })
     }
 
     /// Only rows in use are read: another one may hold anything.
@@ -935,7 +972,7 @@ fn zones_may_match(zones: &Zones, covered: std::ops::Range<usize>, op: CmpOp, v:
     }
 }
 
-/// Only integer arithmetic and the strict reading of texts can fail. A predicate using them
+/// Only integer arithmetic, the strict reading of texts and rounding to an integer can fail. A predicate using them
 /// must run on every row, because skipping a zone could hide an error.
 fn infallible(e: &Expr) -> bool {
     match e {
@@ -944,6 +981,7 @@ fn infallible(e: &Expr) -> bool {
         Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => infallible(a) && infallible(b),
         Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) => infallible(a),
         Expr::FromText(r, a) => !r.strict && infallible(a),
+        Expr::Round(r, a) => !r.can_fail() && infallible(a),
         Expr::If(c, a, b) => infallible(c) && infallible(a) && infallible(b),
     }
 }
@@ -1150,7 +1188,7 @@ fn mark(e: &Expr, used: &mut [bool]) {
             mark(a, used);
             mark(b, used);
         }
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) => mark(a, used),
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => mark(a, used),
         Expr::If(c, a, b) => [c, a, b].into_iter().for_each(|e| mark(e, used)),
     }
 }

@@ -7,7 +7,7 @@ use jssdb_execution::{VectorOptions, Backend, Limits, QueryResult, execute};
 use jssdb_jqir::{build::*, *};
 use jssdb_optimizer::{Statistics, estimate, rewrite, rewrite_eagerly};
 use jssdb_storage::{Database, Table};
-use jssdb_types::{DataType, Error, Field, Meaning, Reading, Schema, Value};
+use jssdb_types::{DataType, Error, Field, Meaning, Reading, Rounding, Schema, Value};
 
 struct Rng(u64);
 impl Rng {
@@ -79,6 +79,8 @@ fn expr(r: &mut Rng, s: &Schema, t: DataType, depth: usize) -> Expr {
         DataType::Float64 if r.chance(20) => to_f64(expr(r, s, DataType::Int64, d)),
         DataType::Int64 if r.chance(10) => date_part(r.pick(DatePart::ALL), expr(r, s, DataType::Int64, d)),
         DataType::Int64 if r.chance(15) => text_fn(TextFn::ByteLength, expr(r, s, DataType::Utf8, d)),
+        DataType::Float64 if r.chance(8) => round(Rounding::Places(r.pick(&[0, 1, 2])), expr(r, s, t, d)),
+        DataType::Int64 if r.chance(5) => round(r.pick(&[Rounding::Whole, Rounding::Decimal(0), Rounding::Decimal(2)]), expr(r, s, DataType::Float64, d)),
         // Mostly texts of numbers, so that not every query fails.
         t if t != DataType::Utf8 && r.chance(6) => {
             let meaning = if t == DataType::Int64 { r.pick(&[Meaning::Plain, Meaning::Plain, Meaning::Date, Meaning::Decimal(1)]) } else { Meaning::Plain };
