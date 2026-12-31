@@ -1121,8 +1121,17 @@ impl Web {
                 let mut app = self.app_with(name);
                 let reach = change_reach(&app.project, name, person, app.store.database())?;
                 let actual = app.actual(name).map_err(wrong)?;
+                // First people see what would change. Nothing is written until they send that back.
+                let Some(seen) = r.value("gesehen") else {
+                    let (p, db) = (app.project.clone(), app.store.database().clone());
+                    drop(app);
+                    let _turn = self.turn()?;
+                    let preview = workbook::preview(&p, (name, version), &r.file, &actual, &reach, &db).map_err(refused)?;
+                    return Ok((JSON, preview_json(&p, &p.plannings[name].view.0, &preview, &actual)));
+                };
+                let chosen: Vec<&str> = r.value("nimm").unwrap_or("").split(',').collect();
                 let App { project, store, .. } = &mut *app;
-                let done = workbook::load(project, (name, version), &r.file, &actual, &reach, &person.name, store).map_err(refused)?;
+                let done = workbook::load(project, (name, version), &r.file, (seen, &chosen), &actual, &reach, &person.name, store).map_err(refused)?;
                 let done = app.remember(name, version, person, done);
                 drop(app);
                 (JSON, self.changed(&done, name, version, person)?)
@@ -1431,6 +1440,23 @@ fn label(p: &Project, f: &Field) -> String {
 /// The heading of a `Kennzahl` of a view, with its unit.
 fn unit(p: &Project, view: &str, f: &Field) -> String {
     text(&measure_label(p, view, &[], &f.name))
+}
+
+/// How many changes of a file the page lists, and how many that others have made meanwhile.
+const MAX_SHOWN: usize = 200;
+
+/// What a file would change: `[[Merkmale], before, after, whether nothing was there]`, and for what others
+/// have changed `[[Merkmale], in the file at first, now, after, cell]`.
+fn preview_json(p: &Project, view: &str, v: &workbook::Preview, actual: &Actual) -> String {
+    let number = |n: Option<i64>| text(&n.map_or(String::new(), |n| show_measure(&v.measure, &Value::Int64(n))));
+    let key = |c: &workbook::Change| list(v.traits.iter().zip(&c.key).zip(&actual.texts).map(|((f, k), t)| text(&show_with(f, k, t))));
+    let (theirs, own): (Vec<_>, Vec<_>) = v.changes.iter().partition(|c| c.conflict.is_some());
+    format!("{{\"vorschau\":{{\"stand\":{},\"merkmale\":{},\"kennzahl\":{},\"anzahl\":{},\"werte\":{},\"geaendert\":{},\"konflikte\":{},\"hinweise\":{}}}}}",
+        text(&v.print), list(v.traits.iter().map(|f| label(p, f))), unit(p, view, &v.measure), own.len(),
+        list(own.iter().take(MAX_SHOWN).map(|c| list([key(c), number(c.before), number(Some(c.after)), c.fresh.to_string()]))),
+        theirs.len(),
+        list(theirs.iter().take(MAX_SHOWN).map(|c| list([key(c), number(c.conflict), number(Some(c.before.unwrap_or(0))), number(Some(c.after)), text(&c.place)]))),
+        text(v.notes.trim()))
 }
 
 /// `[shown, value to send back]`, where the second is null for an empty `Merkmal`.

@@ -158,7 +158,7 @@ test("the form goes to Excel and back", async ({ platform }) => {
   await enter(page, ["Süd", "A Apfel", "202701"], "50");
   // The file says nothing new, so it takes nothing back either.
   await page.locator("input[type=file]").setInputFiles({ name: "plan.xlsx", mimeType: "application/octet-stream", buffer: fs.readFileSync(await file.path()) });
-  await expect(page.locator("#meldung")).toContainText("geänderte Werte: 0");
+  await expect(page.locator("#meldung")).toContainText("Die Datei ändert nichts");
   await expect(field(page, ...ANY)).toHaveValue("150,00");
   await page.locator("input[type=file]").setInputFiles({ name: "plan.xlsx", mimeType: "application/octet-stream", buffer: Buffer.from("no workbook") });
   await expect(page.locator("#meldung")).toHaveClass("fehler");

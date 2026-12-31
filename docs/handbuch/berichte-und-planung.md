@@ -67,7 +67,7 @@ Im Feld steht der Plan, darunter der Ist-Wert. Jede Eingabe ist gespeichert, sob
 - **Zeile hinzufügen** nimmt etwas auf, das noch keine Werte hat.
 - **Kommentieren:** Klick auf einen Wert und schreib unter die Tabelle. Alle, die den Wert sehen, sehen auch den Kommentar. Er lässt sich nicht löschen.
 - **Funktionen**, falls es welche gibt, rechnen Werte für dich aus, etwa „Vorjahr plus 5 Prozent“.
-- **Excel:** Speichere die Planung als Excel-Datei, ändere dort die Werte und lies sie mit **Excel-Datei einlesen** wieder ein. Nur geänderte Werte werden übernommen, alle in einem Schritt.
+- **Excel:** Speichere die Planung als Excel-Datei, ändere dort die Werte und lies sie mit **Excel-Datei einlesen** wieder ein. Du siehst zuerst, welche Werte sich ändern. Erst wenn du zustimmst, werden sie übernommen, alle in einem Schritt. Hat inzwischen jemand anderes einen dieser Werte geändert, bleibt dessen Wert, außer du kreuzt deinen an.
 - **Szenario:** eine Version, die auf einer anderen aufbaut und nur die Abweichungen enthält. Ändert sich der Plan darunter, ändert sich das Szenario mit.
 
 Hat jemand anderes denselben Wert inzwischen geändert, wird deine Eingabe abgelehnt, und du siehst den neuen Wert. Es geht also nichts verloren.
