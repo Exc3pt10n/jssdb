@@ -1,0 +1,280 @@
+//! Lines that people define themselves, such as those of a profit and loss statement: each selects
+//! rows by their `Merkmale`, or is computed from the lines above it, in an order of its own.
+//!
+//! The view gets a column that says for each row which lines select it, one bit for each. So one
+//! query is enough, and lines are put together as the nodes of a hierarchy are.
+
+use crate::check::limit_sql;
+use crate::database::ident;
+use crate::formula::number;
+use crate::hierarchy::REST;
+use crate::model::{Line as Row, Project, Selected, Structure};
+use crate::planning::Key;
+use crate::report::{Line, compare, show_with};
+use crate::total::{Unit, Units};
+use jssdb_types::{Field, Value};
+use std::collections::{BTreeMap, HashMap};
+
+/// Stands between a `Kennzahl` and the version that it is compared with.
+pub const DEVIATION: &str = " Abweichung zu ";
+/// As many bits fit into the column.
+pub const MAX_LINES: usize = 60;
+
+impl Structure {
+    /// The `Merkmale` that decide on the lines of a row.
+    pub fn needs(&self) -> Vec<&str> {
+        let lines = self.lines.iter().flat_map(|l| if let Selected::Rows { any, .. } = &l.what { &any[..] } else { &[] });
+        let mut out: Vec<&str> = lines.flatten().chain(&self.scope).map(|l| l.0.as_str()).chain(self.detail.iter().map(|d| d.0.as_str())).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// SQL for the number whose bits are the lines that select a row.
+    fn sql(&self, p: &Project) -> Result<String, String> {
+        let mut sum = vec!["0".to_string()];
+        for (i, l) in self.lines.iter().enumerate() {
+            let Selected::Rows { any, .. } = &l.what else { continue };
+            let one = |all: &Vec<_>| Ok::<_, String>(format!("({})", conditions(p, all)?.join(" AND ")));
+            let any = any.iter().map(one).collect::<Result<Vec<_>, _>>()?;
+            sum.push(format!("CASE WHEN {} THEN {} ELSE 0 END", any.join(" OR "), 1i64 << i));
+        }
+        Ok(sum.join(" + "))
+    }
+}
+
+/// SQL for conditions that must all hold.
+pub fn conditions(p: &Project, all: &[(String, usize, crate::model::Limit)]) -> Result<Vec<String>, String> {
+    all.iter().map(|(of, _, limit)| limit_sql(p, of, limit).map_err(|e| e.1)).collect()
+}
+
+/// The names of `needed` with what structures among them need.
+pub fn with_needs<'a>(p: &'a Project, needed: &[&'a str]) -> Vec<&'a str> {
+    needed.iter().flat_map(|n| std::iter::once(*n).chain(p.structures.get(*n).map(Structure::needs).unwrap_or_default())).collect()
+}
+
+/// `rows`, SQL in parentheses, with a column for each structure in `needed`.
+pub fn with_columns(p: &Project, rows: String, needed: &[&str]) -> String {
+    let mut found: Vec<&str> = needed.iter().copied().filter(|n| p.structures.contains_key(*n)).collect();
+    found.dedup();
+    found.into_iter().fold(rows, |rows, n| match p.structures[n].sql(p) {
+        Ok(sql) => format!("(SELECT *, {sql} AS {} FROM {rows} AS ohne_struktur)", ident(n)),
+        // The model was checked. The query says which column is missing.
+        Err(_) => rows,
+    })
+}
+
+/// How a line shows its numbers, if not like the others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub places: Option<u8>,
+    pub unit: Option<String>,
+}
+
+/// Where a line of a report belongs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    /// Counts the times that the structure stands in the report, once for each value before it.
+    block: usize,
+    /// `None` for what no line selects.
+    line: Option<usize>,
+    /// Whether it is a single value within a line.
+    detail: bool,
+}
+
+/// A line of the structure with the numbers of what it selects.
+pub struct Step {
+    pub label: String,
+    pub level: usize,
+    pub strong: bool,
+    pub values: Vec<Value>,
+    pub computed: bool,
+    pub spot: Spot,
+}
+
+/// A structure with what stands in a result.
+pub struct Rows<'a> {
+    pub of: &'a Structure,
+    /// The bits and, if single values are shown, one of these. Keys of lines are places in here.
+    found: Vec<(i64, Value)>,
+    detail: Option<(Field, HashMap<String, String>)>,
+}
+
+impl<'a> Rows<'a> {
+    /// Put one key in place of the bits at `at` and the single value behind them, if there is one.
+    pub fn read(of: &'a Structure, at: usize, detail: Option<(Field, HashMap<String, String>)>, lines: &mut [Line]) -> Rows<'a> {
+        let mut places: BTreeMap<Key, i64> = BTreeMap::new();
+        let mut found = Vec::new();
+        for (keys, _) in lines {
+            let bits = if let Value::Int64(bits) = keys[at] { bits } else { 0 };
+            let value = if detail.is_some() { keys.remove(at + 1) } else { Value::Null };
+            keys[at] = Value::Int64(*places.entry(Key(vec![Value::Int64(bits), value.clone()])).or_insert_with(|| {
+                found.push((bits, value));
+                found.len() as i64 - 1
+            }));
+        }
+        Rows { of, found, detail }
+    }
+
+    /// All lines in their order, whether or not anything is in them. Last what no line selects.
+    pub fn steps(&self, present: &[Value], block: usize) -> Vec<Step> {
+        let mut out = Vec::new();
+        let have: Vec<_> = present.iter().filter_map(|v| if let Value::Int64(i) = v { Some((v, &self.found[*i as usize])) } else { None }).collect();
+        let mut add = |label: &str, line: Option<usize>, strong: bool, inside: &dyn Fn(i64) -> bool| {
+            let mut inside: Vec<_> = have.iter().filter(|(_, (bits, _))| inside(*bits)).collect();
+            let values = inside.iter().map(|i| i.0.clone()).collect();
+            let spot = Spot { block, line, detail: false };
+            out.push(Step { label: label.into(), level: 0, strong: strong || self.detail.is_some(), values, computed: false, spot });
+            let Some((field, texts)) = &self.detail else { return };
+            inside.sort_by(|a, b| compare(&a.1.1, &b.1.1));
+            for same in inside.chunk_by(|a, b| a.1.1 == b.1.1) {
+                let values = same.iter().map(|i| i.0.clone()).collect();
+                out.push(Step { label: show_with(field, &same[0].1.1, texts), level: 1, strong: false, values, computed: false, spot: Spot { detail: true, ..spot } });
+            }
+        };
+        let mut computed = Vec::new();
+        for (i, l) in self.of.lines.iter().enumerate() {
+            if let Selected::Rows { .. } = l.what {
+                add(&l.label, Some(i), false, &|bits| bits >> i & 1 == 1);
+            } else {
+                computed.push((i, l));
+            }
+        }
+        if have.iter().any(|h| h.1.0 == 0) {
+            add(REST, None, true, &|bits| bits == 0);
+        }
+        for (i, l) in computed {
+            let before = out.iter().position(|s: &Step| s.spot.line.is_none_or(|of| of > i)).unwrap_or(out.len());
+            out.insert(before, Step { label: l.label.clone(), level: 0, strong: l.look.unit.is_none(), values: present.to_vec(), computed: true, spot: Spot { block, line: Some(i), detail: false } });
+        }
+        out
+    }
+}
+
+/// The lines of a result by where they belong, to compute some from others.
+pub struct Filled<'a> {
+    of: &'a Structure,
+    spots: Vec<Spot>,
+    /// By the keys behind the structure, and how many there are, since a sum has fewer.
+    places: BTreeMap<(usize, usize, usize, Key), usize>,
+    /// How many keys stand up to the structure, itself included.
+    keys: usize,
+}
+
+impl<'a> Filled<'a> {
+    pub fn new(of: &'a Structure, at: usize, spots: Vec<Spot>, lines: &[Line]) -> Filled<'a> {
+        let mut places = BTreeMap::new();
+        for (n, (s, (keys, _))) in spots.iter().zip(lines).enumerate() {
+            if let (Some(line), false) = (s.line, s.detail) {
+                places.insert((s.block, line, keys.len(), Key(keys[at + 1..].to_vec())), n);
+            }
+        }
+        Filled { of, spots, places, keys: at + 1 }
+    }
+
+    pub fn looks(&self) -> Vec<Option<Look>> {
+        let look = |s: &Spot| s.line.map(|l| &self.of.lines[l].look).filter(|l| l.places.is_some() || l.unit.is_some());
+        self.spots.iter().map(|s| look(s).cloned()).collect()
+    }
+
+    fn line(&self, n: usize) -> Option<&'a Row> {
+        self.spots[n].line.map(|l| &self.of.lines[l])
+    }
+
+    /// Turn the signs of the lines that ask for it.
+    pub fn turn(&self, lines: &mut [Line]) -> Result<(), String> {
+        for (n, (_, cells)) in lines.iter_mut().enumerate() {
+            if !self.line(n).is_some_and(|l| matches!(l.what, Selected::Rows { reversed: true, .. })) {
+                continue;
+            }
+            for c in cells {
+                match c {
+                    Value::Int64(v) => *v = v.checked_neg().ok_or("ein Wert ist zu groß")?,
+                    Value::Float64(v) => *v = -*v,
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The line of the structure with the same other keys as line `n`.
+    fn beside(&self, n: usize, line: usize, keys: &[Value]) -> Option<usize> {
+        self.places.get(&(self.spots[n].block, line, keys.len(), Key(keys[self.keys..].to_vec()))).copied()
+    }
+
+    /// The type of a cell of a `Kennzahl`: a line can have decimal places of its own.
+    fn field(&self, n: usize, f: &Field) -> Field {
+        match self.line(n).and_then(|l| l.look.places) {
+            Some(s) => crate::model::Type::decimal(s).field(&f.name, true),
+            None => f.clone(),
+        }
+    }
+
+    /// Compute the lines that are made of others, for the columns from `first` on.
+    pub fn compute(&self, first: usize, lines: &mut [Line], fields: &[Field], units: &mut Units) -> Result<(), String> {
+        for n in 0..lines.len() {
+            let Some(Row { name, what: Selected::Computed(e), look, .. }) = self.line(n) else { continue };
+            let used: Vec<(&str, Option<usize>)> = e.names().into_iter().map(|m| {
+                (m, self.of.lines.iter().position(|l| l.name == m).and_then(|l| self.beside(n, l, &lines[n].0)))
+            }).collect();
+            for c in (0..lines[n].1.len()).filter(|c| c % fields.len() >= first) {
+                let f = &fields[c % fields.len()];
+                let at = |c: usize| e.value(&|of: &str| {
+                    let from = used.iter().find(|u| u.0 == of)?.1?;
+                    number(&lines[from].1[c], self.field(from, f).meaning)
+                });
+                // How far two ratios are apart is not the ratio of how far their parts are.
+                let pair = f.name.split_once(DEVIATION).and_then(|(of, version)| {
+                    let place = |name: &str| fields.iter().position(|f| f.name == name).map(|i| c - c % fields.len() + i);
+                    Some((at(place(of)?), at(place(&format!("{of} {version}"))?)))
+                });
+                let mut v = match pair {
+                    None => at(c),
+                    Some((Some(is), Some(plan))) => Some(is - plan),
+                    Some(_) if look.unit.is_some() => None,
+                    Some((is, plan)) => is.or(plan.map(|p| -p)),
+                };
+                if let Some((_, all)) = units.iter_mut().find(|u| u.0 == f.name) {
+                    let of = |i: usize| all[i][c / fields.len()].clone();
+                    let unit = used.iter().filter_map(|u| u.1).map(of).fold(Unit::Nothing, Unit::with);
+                    if unit == Unit::Several {
+                        v = None;
+                    }
+                    // A ratio has no unit but the one that the model says.
+                    all[n][c / fields.len()] = if look.unit.is_some() && unit != Unit::Several { Unit::Nothing } else { unit };
+                }
+                lines[n].1[c] = match v {
+                    None => Value::Null,
+                    Some(v) if f.ty == jssdb_types::DataType::Float64 && look.places.is_none() => Value::Float64(v),
+                    Some(v) => rounded(v, &self.field(n, f)).ok_or_else(|| format!("ein Wert der Zeile '{name}' ist zu groß"))?,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// For each line and value across what a `Kennzahl` is in percent of that in the line `of`.
+    pub fn share(&self, i: usize, of: &str, places: u8, lines: &[Line], fields: &[Field], units: &Units) -> Result<Vec<Vec<Value>>, String> {
+        let at = self.of.lines.iter().position(|l| l.name == of).ok_or_else(|| format!("die Zeile '{of}' gibt es nicht"))?;
+        let ty = crate::model::Type::decimal(places).field("", true);
+        let unit = |n: usize, a: usize| units.iter().find(|u| u.0 == fields[i].name).map_or(Unit::Nothing, |u| u.1[n][a].clone());
+        (0..lines.len()).map(|n| {
+            let whole = self.beside(n, at, &lines[n].0);
+            (0..lines[n].1.len() / fields.len()).map(|a| {
+                let value = |n: usize| number(&lines[n].1[a * fields.len() + i], self.field(n, &fields[i]).meaning);
+                // Neither a percentage of a percentage nor one of dollars in euros says anything.
+                let own = self.line(n).is_some_and(|l| l.look.unit.is_some());
+                let Some(whole) = whole.filter(|w| !own && (value(n).is_none() || unit(*w, a) == unit(n, a))) else { return Ok(Value::Null) };
+                match (value(n), value(whole)) {
+                    (Some(v), Some(w)) if w != 0.0 => rounded(100.0 * v / w, &ty).ok_or_else(|| "ein Anteil ist zu groß".to_string()),
+                    _ => Ok(Value::Null),
+                }
+            }).collect()
+        }).collect()
+    }
+}
+
+fn rounded(v: f64, to: &Field) -> Option<Value> {
+    crate::functions::rounded(&Value::Float64(v), &Field::new("", jssdb_types::DataType::Float64, true), to).map(Value::Int64)
+}

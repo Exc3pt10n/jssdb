@@ -960,7 +960,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{}}}",
+        "{{\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"struktur\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{}}}",
         text(&shown.title),
         report_traits(p, name, shown),
         list(filters_text(p, shown).iter().map(|f| text(f))),
@@ -970,6 +970,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
         list(r.measures.iter().map(|f| text(&measure_label(p, view, &shown.computed, &f.name)))),
         list(r.lines.iter().enumerate().map(line)),
         r.hierarchy.map_or("null".into(), |at| at.to_string()),
+        r.structure,
         shown.chart.map_or("null".into(), |c| text(c.name())),
         list(axes(shown, &r.measures).iter().map(|a| a.map_or("null".into(), |a| a.to_string()))),
         list(r.measures.iter().map(|f| {

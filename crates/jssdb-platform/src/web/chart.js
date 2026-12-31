@@ -111,7 +111,7 @@ function plotsOf(kind, r) {
   const notes = [];
   // Sums would be counted twice. Of a hierarchy the uppermost level is drawn.
   const lines = r.daten.filter(([, , sum, level]) => !sum && !(level > 0));
-  if (r.hierarchie !== null) notes.push("Das Diagramm zeigt die oberste Ebene der Hierarchie.");
+  if (r.hierarchie !== null && !r.struktur) notes.push("Das Diagramm zeigt die oberste Ebene der Hierarchie.");
   const names = lines.map(([keys]) => keys.join(" · "));
   const count = r.kennzahlen.length;
   const drawn = r.kennzahlen.map((k, i) => [k, i]).filter(([, i]) => r.achsen[i] !== null);

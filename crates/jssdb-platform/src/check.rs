@@ -9,7 +9,8 @@ use crate::calendar::{Derived, Part};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Rates, Attribute, Computed, Fold, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, hint};
+use crate::structure::{with_columns, with_needs};
+use crate::model::{Rates, Attribute, Computed, Fold, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Selected, Source, Structure, Table, Total, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::{Meaning, Value};
@@ -446,6 +447,43 @@ impl Checker<'_> {
         }
     }
 
+    fn structure(&mut self, name: &str, s: &Structure) {
+        let (p, file) = (self.p, format!("strukturen/{name}.yaml"));
+        let traits: Vec<_> = p.traits.keys().cloned().collect();
+        if p.traits.contains_key(name) || p.hierarchies.contains_key(name) {
+            self.problem(&file, s.line, format!("'{name}' heißt schon ein Merkmal oder eine Hierarchie"));
+        }
+        s.detail.iter().for_each(|d| self.known(&file, "das Merkmal", d, &traits));
+        let mut limits: Vec<_> = s.scope.iter().collect();
+        let mut above: Vec<String> = Vec::new();
+        for l in &s.lines {
+            if s.lines.iter().any(|o| o.label == l.label && o.at < l.at) || l.label == hierarchy::REST {
+                self.problem(&file, l.at, format!("eine Zeile '{}' gibt es schon. Gib ihr eine andere 'bezeichnung'", l.label));
+            }
+            match &l.what {
+                Selected::Rows { any, .. } => limits.extend(any.iter().flatten()),
+                Selected::Computed(e) => {
+                    for n in e.names() {
+                        self.known(&file, "weiter oben die Zeile", &(n.to_string(), l.at), &above);
+                    }
+                    if e.names().is_empty() {
+                        self.problem(&file, l.at, format!("die Formel von '{}' nennt keine Zeile", l.name));
+                    }
+                }
+            }
+            above.push(l.name.clone());
+        }
+        if s.lines.len() > crate::structure::MAX_LINES {
+            self.problem(&file, s.line, format!("eine Struktur kann höchstens {} Zeilen haben", crate::structure::MAX_LINES));
+        }
+        for (t, line, limit) in limits {
+            self.known(&file, "das Merkmal", &(t.clone(), *line), &traits);
+            if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit) {
+                self.problem(&file, at.max(*line), m);
+            }
+        }
+    }
+
     fn hierarchy(&mut self, name: &str, h: &Hierarchy) {
         let (p, file) = (self.p, format!("hierarchien/{name}.yaml"));
         if p.traits.contains_key(name) || p.tables.values().flat_map(|t| &t.fields).any(|f| f.name == *name) {
@@ -710,17 +748,21 @@ impl Checker<'_> {
         for (name, h) in &p.hierarchies {
             self.hierarchy(name, h);
         }
+        for (name, s) in &p.structures {
+            self.structure(name, s);
+        }
         for (name, r) in &p.reports {
             let file = format!("berichte/{name}.yaml");
             let Some(c) = self.view(&file, &r.view) else { continue };
-            let base = |(t, line): &(String, usize)| (p.base(t).to_string(), *line);
-            r.rows.iter().chain(&r.more).for_each(|t| self.known(&file, "das Merkmal", &base(t), &c.traits));
+            // A structure needs all that its lines ask for.
+            let base = |(t, line): &(String, usize)| p.structures.get(t).map_or_else(|| vec![p.base(t)], Structure::needs).into_iter().map(|t| (t.to_string(), *line)).collect::<Vec<_>>();
+            r.rows.iter().chain(&r.more).flat_map(base).for_each(|t| self.known(&file, "das Merkmal", &t, &c.traits));
             r.column.iter().for_each(|t| self.known(&file, "das Merkmal", t, &c.traits));
-            let nodes: Vec<_> = r.rows.iter().filter(|(t, _)| p.hierarchies.contains_key(t)).collect();
+            let nodes: Vec<_> = r.rows.iter().filter(|(t, _)| p.arranges(t)).collect();
             if let Some((t, line)) = nodes.get(1) {
-                self.problem(&file, *line, format!("'{t}' ist die zweite Hierarchie in 'zeilen'. Erlaubt ist eine"));
+                self.problem(&file, *line, format!("'{t}' ist die zweite Hierarchie oder Struktur in 'zeilen'. Erlaubt ist eine"));
             }
-            if let Some((h, line)) = nodes.first() && r.rows.iter().chain(&r.column).any(|(t, _)| t == p.base(h)) {
+            if let Some((h, line)) = nodes.first() && p.hierarchies.contains_key(h) && r.rows.iter().chain(&r.column).any(|(t, _)| t == p.base(h)) {
                 self.problem(&file, *line, format!("unter den Knoten von '{h}' steht '{}' schon, es kann nicht noch einmal vorkommen", p.base(h)));
             }
             r.measures.iter().for_each(|m| self.known(&file, "die Kennzahl", m, &c.measures));
@@ -781,7 +823,7 @@ impl Checker<'_> {
                     self.problem(&file, *line, format!("die Planung '{plan}' plant '{}', das fehlt in 'kennzahlen'", found.measure.0));
                 }
                 let known = p.plan_traits(found);
-                for (t, line) in r.rows.iter().chain(&r.column).chain(&r.more).map(base).chain(r.filters.iter().map(|f| (f.0.clone(), f.1))).filter(|t| !known.contains(&t.0)) {
+                for (t, line) in r.rows.iter().chain(&r.column).chain(&r.more).flat_map(base).chain(r.filters.iter().map(|f| (f.0.clone(), f.1))).filter(|t| !known.contains(&t.0)) {
                     self.problem(&file, line, format!("nach '{t}' lässt sich die Planung '{plan}' nicht aufteilen, sie kennt nur: {}", known.join(", ")));
                 }
             }
@@ -794,6 +836,9 @@ impl Checker<'_> {
                     self.problem(&file, t.report.1, format!("den Bericht '{}' gibt es nicht{hint}", t.report.0));
                     continue;
                 };
+                if t.show == Show::Total && p.structure(r).is_some() {
+                    self.problem(&file, t.report.1, format!("'{}' hat eine Struktur in den Zeilen und deshalb keine Gesamtsumme, die als Zahl stehen könnte", t.report.0));
+                }
                 // A tile that a filter does not reach would show other numbers than its neighbours.
                 for (f, line) in &o.filters {
                     if !r.rows.iter().chain(&r.column).chain(&r.more).any(|(n, _)| p.base(n) == f) {
@@ -879,14 +924,24 @@ pub fn columns(t: &Table) -> Vec<String> {
 
 /// Whether there is an order in which a running sum can run.
 pub fn running(p: &Project, r: &Report, c: &Computed) -> Result<(), String> {
-    let nodes = r.rows.last().is_some_and(|(t, _)| p.hierarchies.contains_key(t));
+    let nodes = r.rows.last().is_some_and(|(t, _)| p.arranges(t));
     if let How::Running(of) = &c.how && p.figure(&r.view.0, of).is_some() {
         return Err(format!("'{}' kann '{of}' nicht aufsummieren, weil '{of}' mehr als eine Summe ist", c.name));
     }
     if matches!(c.how, How::Running(_)) && r.column.is_none() && nodes {
-        return Err(format!("'{}' läuft über das letzte Merkmal der Zeilen, und das kann keine Hierarchie sein. Setze ein Merkmal in die Spalten", c.name));
+        return Err(format!("'{}' läuft über das letzte Merkmal der Zeilen, und das kann keine Hierarchie oder Struktur sein. Setze ein Merkmal in die Spalten", c.name));
     }
-    Ok(())
+    let Some((_, s)) = p.structure(r) else {
+        let share = matches!(c.how, How::Share { .. });
+        return if share { Err(format!("'{}' ist der Anteil an einer Zeile einer Struktur. Es braucht eine in 'zeilen'", c.name)) } else { Ok(()) };
+    };
+    match &c.how {
+        How::Running(of) if r.computed.iter().any(|c| c.name == *of) => Err(format!("mit einer Struktur in den Zeilen kann '{}' nur eine Kennzahl der Sicht aufsummieren", c.name)),
+        How::Share { line, .. } if !s.lines.iter().any(|l| l.name == *line) => {
+            Err(format!("die Struktur hat keine Zeile '{line}'{}", hint(line, s.lines.iter().map(|l| l.name.as_str()))))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The condition for a filter, or the line of a wrong value and what is wrong with it.
@@ -947,7 +1002,7 @@ pub fn texts(p: &Project, of: &str, day: i64, db: &Database) -> Result<HashMap<S
 /// table lacks are NULL, attributes come from the `Stammdaten` as they are on `day`.
 pub fn view_sql(p: &Project, view: &str, needed: &[&str], day: i64) -> String {
     let stored = p.stored_columns(view);
-    with_masters(p, union_sql(p, view, &stored), &stored, needed, day)
+    with_columns(p, with_masters(p, union_sql(p, view, &stored), &stored, &with_needs(p, needed), day), needed)
 }
 
 /// The differences of some versions of a planning in the column `differenz`, like `view_sql`.
@@ -960,7 +1015,7 @@ pub fn plan_sql(p: &Project, name: &str, plan: &Planning, layers: &[&str], neede
     // One row for each combination, because each would be rounded when it is converted.
     let (difference, by) = (ident(Journal::DIFFERENCE), list[..list.len() - 1].join(", "));
     let base = format!("(SELECT {by}, SUM({difference}) AS {difference} FROM {} WHERE {} IN ({}) GROUP BY {by})", ident(&Journal::table(name)), ident(Journal::VERSION), layers.join(", "));
-    with_masters(p, base, &stored, needed, day)
+    with_columns(p, with_masters(p, base, &stored, &with_needs(p, needed), day), needed)
 }
 
 fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], day: i64) -> String {

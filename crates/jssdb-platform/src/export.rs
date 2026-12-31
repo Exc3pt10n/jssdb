@@ -7,7 +7,7 @@ use rust_xlsxwriter::{Format, Workbook, XlsxError};
 
 /// What people read for a `Merkmal` or a hierarchy.
 pub fn trait_label<'a>(p: &'a Project, name: &'a str) -> &'a str {
-    p.traits.get(name).map(|t| &t.label).or(p.hierarchies.get(name).map(|h| &h.label)).map_or(name, String::as_str)
+    p.traits.get(name).map(|t| &t.label).or(p.hierarchies.get(name).map(|h| &h.label)).or(p.structures.get(name).map(|s| &s.label)).map_or(name, String::as_str)
 }
 
 /// The heading of a `Kennzahl` of a view with its unit. Behind the name may stand which plan it is.
@@ -61,7 +61,7 @@ pub fn csv(p: &Project, of: &Report, r: &Pivot) -> String {
     };
     line(headings(p, of, r));
     for (n, (keys, cells)) in r.lines.iter().enumerate() {
-        let number = |(i, (f, v)): (usize, (&Field, &Value))| if let Err(instead) = r.unit(n, i) { instead.into() } else if *v == Value::Null { String::new() } else { f.show(v).replace('.', ",") };
+        let number = |(i, (f, v)): (usize, (&Field, &Value))| if let Err(instead) = r.unit(n, i) { instead.into() } else if *v == Value::Null { String::new() } else { r.field(n, i).unwrap_or(f.clone()).show(v).replace('.', ",") };
         line(r.head(keys).into_iter().chain(r.measures.iter().cycle().zip(cells).enumerate().map(number)).collect());
     }
     out
@@ -105,7 +105,7 @@ fn write(p: &Project, of: &Report, r: &Pivot) -> Result<Vec<u8>, XlsxError> {
                     continue;
                 }
             };
-            let (number, format) = match (v, f.meaning) {
+            let (number, format) = match (v, r.field(n, i).map_or(f.meaning, |f| f.meaning)) {
                 (Value::Int64(v), Meaning::Decimal(places)) => {
                     let format = if places == 0 { "#,##0".into() } else { format!("#,##0.{}", "0".repeat(places.into())) };
                     (*v as f64 / 10f64.powi(places.into()), format)

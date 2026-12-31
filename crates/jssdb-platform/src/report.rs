@@ -8,6 +8,7 @@ use crate::formula;
 use crate::hierarchy::Tree;
 use crate::model::{Convert, How, Limit, Project, Report, Sort, Type};
 use crate::planning::{Key, planned_by, planned_with_unit};
+use crate::structure::{DEVIATION, Filled, Look, Rows, Spot, with_needs};
 use crate::total::{Figure, Totals, Unit};
 use jssdb_execution::QueryResult;
 use jssdb_storage::Database;
@@ -37,6 +38,11 @@ pub struct Pivot {
     pub places: Vec<(usize, bool)>,
     /// For a `Kennzahl` with different units the one of each line and value across.
     units: Vec<(String, Vec<Vec<Unit>>, Field)>,
+    /// For each line how it shows what is not computed by a formula of the report. Empty without a structure.
+    looks: Vec<Option<Look>>,
+    formulas: Vec<String>,
+    /// Whether the lines come from a structure.
+    pub structure: bool,
 }
 
 /// Today in UTC, in days since 1970-01-01.
@@ -94,16 +100,20 @@ pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String
             return Err(format!("'{}' kann nur einmal im Bericht stehen", p.base(t)));
         }
     }
-    if shown.iter().filter(|t| p.hierarchies.contains_key(**t)).count() > 1 {
-        return Err("in den Zeilen kann nur eine Hierarchie stehen".into());
+    if shown.iter().filter(|t| p.arranges(t)).count() > 1 {
+        return Err("in den Zeilen kann nur eine Hierarchie oder Struktur stehen".into());
     }
-    if r.column.as_ref().is_some_and(|c| p.hierarchies.contains_key(&c.0)) {
-        return Err("eine Hierarchie kann nicht in den Spalten stehen".into());
+    if r.column.as_ref().is_some_and(|c| p.arranges(&c.0)) {
+        return Err("eine Hierarchie oder Struktur kann nicht in den Spalten stehen".into());
+    }
+    if p.structure(&r).is_none() {
+        // There is no line of which it could be a part.
+        r.computed.retain(|c| !matches!(c.how, How::Share { .. }));
     }
     if let Some(sort) = &choice.sort {
         r.sort.clone_from(sort);
     }
-    if r.rows.iter().any(|(t, _)| p.hierarchies.contains_key(t)) {
+    if r.rows.iter().any(|(t, _)| p.arranges(t)) {
         // Whoever puts a hierarchy into the rows wants its order.
         r.sort = None;
     }
@@ -133,7 +143,7 @@ const MAX_CHOICES: usize = 1000;
 pub fn values(p: &Project, name: &str, of: &str, reach: &Reach, db: &Database) -> Result<(Vec<(String, String)>, bool), String> {
     let choice = Choice { rows: Some(vec![of.into()]), column: Some(None), ..Choice::default() };
     let r = Report { subtotals: false, sort: None, computed: Vec::new(), ..chosen(p, name, &choice)? };
-    if p.hierarchies.contains_key(of) {
+    if p.arranges(of) {
         return Err("filtern lässt sich nur nach Merkmalen".into());
     }
     let found = run(p, &r, reach, db)?;
@@ -188,8 +198,8 @@ impl Report {
 /// Whether the rows of a report can have the order that it asks for.
 pub fn sortable(p: &Project, r: &Report) -> Result<(), String> {
     let Some(sort) = &r.sort else { return Ok(()) };
-    if r.rows.iter().any(|(t, _)| p.hierarchies.contains_key(t)) {
-        return Err("mit einer Hierarchie in den Zeilen lässt sich ein Bericht nicht sortieren".into());
+    if r.rows.iter().any(|(t, _)| p.arranges(t)) {
+        return Err("mit einer Hierarchie oder Struktur in den Zeilen lässt sich ein Bericht nicht sortieren".into());
     }
     let mut names: Vec<String> = Vec::new();
     for (m, _) in &r.measures {
@@ -198,7 +208,7 @@ pub fn sortable(p: &Project, r: &Report) -> Result<(), String> {
             for (v, _) in versions.iter().filter(|_| p.plannings.get(plan).is_some_and(|p| p.measure.0 == *m)) {
                 names.push(format!("{m} {v}"));
                 if r.deviation {
-                    names.push(format!("{m} Abweichung zu {v}"));
+                    names.push(format!("{m}{DEVIATION}{v}"));
                 }
             }
         }
@@ -226,11 +236,11 @@ fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>, totals: &
     let (rows, count) = (r.rows.len(), fields.len());
     // The figures of each group. Computed ones do not add up, so they are computed for the group.
     let once = lines.iter().map(|(k, cells)| Ok((k.clone(), totals.sum(cells.chunks(count))?))).collect::<Result<_, String>>()?;
-    let mut groups = Arranged { rows, totals, subtotals: true, tree: None, lines: Vec::new(), places: Vec::new(), starts: Vec::new() };
-    groups.add(once, 0, (0, false))?;
+    let mut groups = Arranged { rows, totals, subtotals: true, tree: None, lines: Vec::new(), places: Vec::new(), starts: Vec::new(), blocks: 0 };
+    groups.add(once, 0, Place::default())?;
     let mut fields = fields.to_vec();
-    totals.finish(&mut groups.lines, None, &mut fields)?;
-    let mut layout = formula::Layout { across: false, rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields };
+    let units = totals.finish(&mut groups.lines, None, &mut fields)?;
+    let mut layout = formula::Layout { across: false, rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields, filled: None, places: &[], units: &units, formulas: Vec::new() };
     r.computed.iter().try_for_each(|c| layout.add(c))?;
     let at = fields.iter().position(|f| f.name == sort.by).ok_or_else(|| format!("'{}' fehlt", sort.by))?;
     // One map for each length, because keys compare only what both have.
@@ -269,7 +279,7 @@ pub fn axes(r: &Report, measures: &[Field]) -> Vec<Option<usize>> {
         let own = f.name.split(' ').next().unwrap_or(&f.name);
         let drawn = r.drawn.is_empty() || r.drawn.iter().any(|(n, _)| n == own);
         // A plan belongs beside what it plans. A deviation is far smaller than both.
-        let axis = if f.name.contains(" Abweichung zu ") { f.name.as_str() } else { own };
+        let axis = if f.name.contains(DEVIATION) { f.name.as_str() } else { own };
         drawn.then(|| seen.iter().position(|s| *s == axis).unwrap_or_else(|| {
             seen.push(axis);
             seen.len() - 1
@@ -278,7 +288,17 @@ pub fn axes(r: &Report, measures: &[Field]) -> Vec<Option<usize>> {
 }
 
 /// Only the rows within `reach` are read, so that no sum contains more.
-pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivot, String> {
+pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<Pivot, String> {
+    let mut inner = given.clone();
+    // The structure, its place, and whether single values stand below its lines.
+    let structure = p.structure(given).map(|(at, s)| {
+        inner.filters.extend(s.scope.iter().cloned());
+        // Not if they stand in the report anyway.
+        let detail = s.detail.iter().find(|(d, _)| !given.rows.iter().chain(&given.column).any(|(t, _)| p.base(t) == d));
+        detail.iter().for_each(|d| inner.rows.insert(at + 1, (*d).clone()));
+        (at, s, detail.is_some())
+    });
+    let r = &inner;
     let traits: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| ident(p.base(t))).collect();
     // What only formulas need is read too, and taken out at the end.
     let stored = p.view_columns(&r.view.0).measures;
@@ -310,6 +330,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     }
     let over = special.iter().flat_map(|s| s.total.over.as_ref().map(|o| &o.0).into_iter().chain(&s.unit)).map(String::as_str);
     let read: Vec<_> = needed.iter().chain(&more).copied().chain(over).collect();
+    let read = with_needs(p, &read);
     let from = match &r.convert {
         None => view_sql(p, &r.view.0, &read, day),
         Some(c) => {
@@ -329,7 +350,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     }
     let mut result = query(&format!("SELECT {select} FROM {from} GROUP BY {by} ORDER BY {by}"), db)?;
     // Nodes and what is left out are other sums than those over the last `Merkmale`.
-    let plain = r.sort.is_none() && !r.rows.iter().any(|(t, _)| p.hierarchies.contains_key(t));
+    let plain = r.sort.is_none() && !r.rows.iter().any(|(t, _)| p.arranges(t));
     let prefixes: Vec<usize> = if r.subtotals { (0..=r.rows.len()).collect() } else { vec![r.rows.len()] };
     let mut totals = Totals::read(&traits, r.rows.len(), plain.then_some(&prefixes), &special, &mut result.rows, &result.schema.fields, &from, db)?;
     // A view of several tables also has rows that say nothing about these Kennzahlen.
@@ -338,7 +359,7 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         beside(p, r, &needed, (&within, &more), day, &mut result, &mut totals, db)?;
     }
 
-    let (rows, all) = (r.rows.len(), traits.len());
+    let (mut rows, mut all) = (r.rows.len(), traits.len());
     let fields = &result.schema.fields;
     let mut across: Vec<Value> = Vec::new();
     if r.column.is_some() {
@@ -366,6 +387,14 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     }
     let mut texts: Vec<_> = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
     let mut fields = fields.clone();
+    let structure = structure.map(|(at, s, detail)| {
+        let detail = detail.then(|| (fields.remove(at + 1), texts.remove(at + 1)));
+        if detail.is_some() {
+            (rows, all) = (rows - 1, all - 1);
+        }
+        (at, Rows::read(s, at, detail, &mut lines))
+    });
+    let r = given;
     let mut rest_of = None;
     if let Some(sort) = &r.sort {
         sortable(p, r)?;
@@ -382,12 +411,14 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
     }
     let hierarchy = r.rows.iter().position(|(t, _)| p.hierarchies.contains_key(t));
     let tree = match hierarchy {
-        Some(at) => Some((at, Tree::read(p, &r.rows[at].0, day, db)?, &fields[at], &texts[at])),
+        Some(at) => Some((at, Shape::Tree(Tree::read(p, &r.rows[at].0, day, db)?, &fields[at], &texts[at]))),
         None => None,
     };
-    let mut out = Arranged { rows, totals: &totals, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new(), starts: Vec::new() };
-    out.add(lines, 0, (0, false))?;
-    let Arranged { mut lines, mut places, starts, .. } = out;
+    let of = structure.as_ref().map(|(at, s)| (*at, s.of));
+    let tree = tree.or(structure.map(|(at, s)| (at, Shape::Structure(s))));
+    let mut out = Arranged { rows, totals: &totals, subtotals: r.subtotals, tree, lines: Vec::new(), places: Vec::new(), starts: Vec::new(), blocks: 0 };
+    out.add(lines, 0, Place::default())?;
+    let Arranged { mut lines, places, starts, .. } = out;
     if let Some(rest) = rest_of && rows > 1 {
         // One line is enough for what is left out.
         if r.subtotals {
@@ -396,17 +427,30 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
             k.truncate(1);
         }
     }
+    let hierarchy = hierarchy.or(of.map(|o| o.0));
     if let Some(at) = hierarchy {
         fields[at] = Type::TEXT.field(&r.rows[at].0, true);
         texts[at] = HashMap::new();
-    } else {
-        places.clear();
     }
     let mut measures = fields[all..].to_vec();
-    let units = totals.finish(&mut lines, r.column.as_ref().map(|_| &across[..]), &mut measures)?;
-    let mut layout = formula::Layout { across: r.column.is_some(), rows, starts: &starts, lines: &mut lines, fields: &mut measures };
-    r.computed.iter().try_for_each(|c| layout.add(c))?;
+    let mut units = totals.finish(&mut lines, r.column.as_ref().map(|_| &across[..]), &mut measures)?;
+    let filled = of.map(|(at, s)| Filled::new(s, at, places.iter().filter_map(|p| p.spot).collect(), &lines));
+    if let Some(f) = &filled {
+        f.turn(&mut lines)?;
+        f.compute(0, &mut lines, &measures, &mut units)?;
+    }
+    let looks = filled.as_ref().map_or(Vec::new(), Filled::looks);
+    let decimals: Vec<_> = looks.iter().map(|l| l.as_ref().and_then(|l| l.places)).collect();
+    let mut layout = formula::Layout { across: r.column.is_some(), rows, starts: &starts, lines: &mut lines, fields: &mut measures, filled: filled.as_ref(), places: &decimals, units: &units, formulas: Vec::new() };
+    for c in &r.computed {
+        layout.add(c)?;
+        if let (How::Running(_), Some(f)) = (&c.how, &filled) {
+            // A ratio up to here is that of the sums up to here.
+            f.compute(layout.fields.len() - 1, layout.lines, layout.fields, &mut Vec::new())?;
+        }
+    }
     hidden.iter().for_each(|m| layout.remove(m));
+    let formulas = layout.formulas;
     Ok(Pivot {
         texts,
         rows: fields[..rows].to_vec(),
@@ -415,7 +459,10 @@ pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivo
         measures,
         lines,
         hierarchy,
-        places,
+        places: hierarchy.map_or(Vec::new(), |_| places.iter().map(|p| (p.level, p.node)).collect()),
+        looks,
+        formulas,
+        structure: of.is_some(),
         units: units.into_iter().map(|(of, all)| {
             // Behind the name may stand which plan it is.
             let ty = p.figure(&r.view.0, of.split(' ').next().unwrap_or(&of)).and_then(|f| p.traits.get(&f.unit?)).map_or(Type::TEXT, |t| t.ty);
@@ -455,7 +502,7 @@ fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), day
         for (_, v, _) in of(f) {
             to.schema.fields.push(named(format!("{} {v}", f.name)));
             if r.deviation {
-                to.schema.fields.push(named(format!("{} Abweichung zu {v}", f.name)));
+                to.schema.fields.push(named(format!("{}{DEVIATION}{v}", f.name)));
             }
         }
     }
@@ -482,7 +529,7 @@ fn beside(p: &Project, r: &Report, needed: &[&str], within: (&str, &[&str]), day
                     if r.deviation {
                         let (is, of) = totals.one(&f.name, key, r.rows.len(), &is);
                         let less = if let Value::Int64(v) = plan { Value::Int64(v.checked_neg().ok_or("eine Abweichung wird zu groß")?) } else { Value::Null };
-                        cell(format!("{} Abweichung zu {version}", f.name), vec![is, less], of.with(unit));
+                        cell(format!("{}{DEVIATION}{version}", f.name), vec![is, less], of.with(unit));
                     }
                     continue;
                 }
@@ -510,17 +557,50 @@ struct Arranged<'a> {
     /// Behind each group of lines that agree in the outer `Merkmale` their sum, and one at the end.
     subtotals: bool,
     /// A hierarchy in place of a `Merkmal`, with the field and the texts of that.
-    tree: Option<(usize, Tree, &'a Field, &'a HashMap<String, String>)>,
+    tree: Option<(usize, Shape<'a>)>,
     lines: Vec<Line>,
-    places: Vec<(usize, bool)>,
+    places: Vec<Place>,
     /// Where lines begin that differ only in the last `Merkmal`. Their keys do not tell, because a
     /// node and a value can have the same name.
     starts: Vec<usize>,
+    /// How often the structure stands in the lines so far.
+    blocks: usize,
+}
+
+/// Where a line stands in a hierarchy or structure.
+#[derive(Clone, Copy, Debug, Default)]
+struct Place {
+    level: usize,
+    node: bool,
+    spot: Option<Spot>,
+}
+
+/// What stands in the rows in place of a `Merkmal`.
+enum Shape<'a> {
+    Tree(Tree, &'a Field, &'a HashMap<String, String>),
+    Structure(Rows<'a>),
+}
+
+impl Shape<'_> {
+    /// The lines for some values: what they are called, where they stand, the values that belong to
+    /// them, and whether a formula computes them.
+    fn steps(&self, present: &[Value], block: usize) -> Vec<(String, Place, Vec<Value>, bool)> {
+        match self {
+            Shape::Tree(tree, field, texts) => tree.steps(present).into_iter().map(|s| {
+                let node = s.node.is_some();
+                let name = s.node.map_or_else(|| show_with(field, &s.values[0], texts), |n| n.1);
+                (name, Place { level: s.level, node, spot: None }, s.values, false)
+            }).collect(),
+            Shape::Structure(rows) => rows.steps(present, block).into_iter().map(|s| {
+                (s.label, Place { level: s.level, node: s.strong, spot: Some(s.spot) }, s.values, s.computed)
+            }).collect(),
+        }
+    }
 }
 
 impl Arranged<'_> {
     /// Lines in order that agree in the first `depth` `Merkmale`.
-    fn add(&mut self, lines: Vec<Line>, depth: usize, place: (usize, bool)) -> Result<(), String> {
+    fn add(&mut self, lines: Vec<Line>, depth: usize, place: Place) -> Result<(), String> {
         if depth == self.rows || lines.is_empty() {
             self.places.extend(lines.iter().map(|_| place));
             self.lines.extend(lines);
@@ -529,7 +609,9 @@ impl Arranged<'_> {
         if depth + 1 == self.rows {
             self.starts.push(self.lines.len());
         }
-        let total = if self.subtotals { Some((lines[0].0[..depth].to_vec(), self.totals.sum(lines.iter().map(|l| &l.1[..]))?)) } else { None };
+        // Lines of a structure can count twice or be computed, so a sum over all of them means nothing.
+        let within = matches!(&self.tree, Some((at, Shape::Structure(_))) if depth <= *at);
+        let total = if self.subtotals && !within { Some((lines[0].0[..depth].to_vec(), self.totals.sum(lines.iter().map(|l| &l.1[..]))?)) } else { None };
         let mut groups: Vec<Vec<Line>> = Vec::new();
         for l in lines {
             match groups.last_mut() {
@@ -539,17 +621,14 @@ impl Arranged<'_> {
         }
         match self.tree.as_ref().filter(|t| t.0 == depth) {
             None => groups.into_iter().try_for_each(|g| self.add(g, depth + 1, place))?,
-            Some((_, tree, field, texts)) => {
+            Some((_, shape)) => {
                 let present: Vec<Value> = groups.iter().map(|g| g[0].0[depth].clone()).collect();
                 let mut open = Vec::new();
-                for step in tree.steps(&present) {
-                    let name = match &step.node {
-                        Some((_, label)) => label.clone(),
-                        None => show_with(field, &step.values[0], texts),
-                    };
+                self.blocks += 1;
+                for (name, place, values, computed) in shape.steps(&present, self.blocks) {
                     // Lines that agree in everything else become one.
                     let mut below: BTreeMap<Key, Vec<&Vec<Value>>> = BTreeMap::new();
-                    for v in &step.values {
+                    for v in &values {
                         let group = present.iter().position(|p| p == v).map(|i| &groups[i]);
                         for (key, cells) in group.into_iter().flatten() {
                             let mut key = key.clone();
@@ -557,8 +636,18 @@ impl Arranged<'_> {
                             below.entry(Key(key)).or_default().push(cells);
                         }
                     }
-                    let lines = below.into_iter().map(|(k, all)| Ok((k.0, self.totals.sum(all.into_iter().map(|c| &c[..]))?))).collect::<Result<Vec<_>, String>>()?;
-                    open.push((lines, (step.level, step.node.is_some())));
+                    let (first, cells) = &groups[0][0];
+                    let mut lines = below.into_iter().map(|(k, all)| {
+                        let sums = if computed { vec![Value::Null; cells.len()] } else { self.totals.sum(all.into_iter().map(|c| &c[..]))? };
+                        Ok((k.0, sums))
+                    }).collect::<Result<Vec<_>, String>>()?;
+                    if lines.is_empty() && depth + 1 == self.rows {
+                        // A statement always has all its lines.
+                        let mut key = first.clone();
+                        key[depth] = Value::Utf8(name);
+                        lines.push((key, vec![Value::Null; cells.len()]));
+                    }
+                    open.push((lines, place));
                 }
                 open.into_iter().try_for_each(|(lines, place)| self.add(lines, depth + 1, place))?;
             }
@@ -676,18 +765,29 @@ impl Pivot {
     /// there instead of a sum of several ones.
     pub fn unit(&self, line: usize, cell: usize) -> Result<Option<String>, &'static str> {
         let count = self.measures.len();
-        let Some((_, all, field)) = self.units.iter().find(|u| u.0 == self.measures[cell % count].name) else { return Ok(None) };
+        let look = self.looks.get(line).and_then(|l| l.as_ref()?.unit.as_ref()).filter(|_| !self.formulas.contains(&self.measures[cell % count].name));
+        let Some((_, all, field)) = self.units.iter().find(|u| u.0 == self.measures[cell % count].name) else {
+            return Ok(look.filter(|_| self.lines[line].1[cell] != Value::Null).cloned());
+        };
         match &all[line][cell / count] {
             Unit::One(Value::Null) => Ok(Some(Unit::UNKNOWN.into())),
             Unit::One(v) => Ok(Some(field.show(v))),
-            Unit::Nothing => Ok(None),
+            Unit::Nothing => Ok(look.filter(|_| self.lines[line].1[cell] != Value::Null).cloned()),
             Unit::Several => Err("*"),
         }
     }
 
+    /// The type of a cell, if its line has decimal places of its own.
+    pub fn field(&self, line: usize, cell: usize) -> Option<Field> {
+        let f = &self.measures[cell % self.measures.len()];
+        let places = self.looks.get(line)?.as_ref()?.places?;
+        (!self.formulas.contains(&f.name)).then(|| Type::decimal(places).field(&f.name, true))
+    }
+
     /// A cell as people read it: with its unit, or `*` instead of a sum of different units.
     pub fn cell(&self, line: usize, cell: usize) -> String {
-        let shown = show_measure(&self.measures[cell % self.measures.len()], &self.lines[line].1[cell]);
+        let own = self.field(line, cell);
+        let shown = show_measure(own.as_ref().unwrap_or(&self.measures[cell % self.measures.len()]), &self.lines[line].1[cell]);
         match self.unit(line, cell) {
             Ok(None) => shown,
             Ok(Some(unit)) => format!("{shown} {unit}"),

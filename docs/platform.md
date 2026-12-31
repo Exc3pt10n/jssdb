@@ -42,6 +42,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `uebersichten/` | Several reports on one page, optional |
 | `planungen/` | What can be planned |
 | `funktionen/` | Queries that compute planned values, optional |
+| `strukturen/` | Lines of their own for reports, such as a profit and loss statement, optional |
 | `kurse/` | Which table converts currencies or units, optional |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
@@ -223,6 +224,40 @@ berechnet:                   # optional: behind the Kennzahlen, in this order
 - It knows `+ - * /`, parentheses, numbers with a point, every `Kennzahl` of the view even if the report does not show it, `menge.plan` for the version `plan` beside the report, and the computed figures above it.
 - A missing value counts as nothing in a sum. Multiplied or divided it gives an empty cell, and so does a division by 0. Results have 2 decimal places unless `nachkommastellen` says otherwise. They are computed as floating point numbers, so beyond 15 digits they are not exact.
 - `kumuliert` adds up from left to right across the columns. Without `spalten` it runs down the last `Merkmal` of the rows and starts anew when one before it changes.
+
+### Lines of your own
+
+A structure gives a report lines in an order of their own, each with its rows or a formula. That is what a profit and loss statement needs, and just as well a production report or a list of key figures.
+
+```yaml
+struktur: guv                # in strukturen/guv.yaml
+bezeichnung: "Gewinn- und Verlustrechnung"   # optional
+umfang: {kontenart: [E, A]}  # optional: the rows that it is about, all others are left out
+einzeln: konto               # optional: its values stand below each line, folded on the page
+zeilen:
+  umsatz: {bezeichnung: "Umsatzerlöse", auswahl: {konto: {von: 4000, bis: 4999}}, vorzeichen: umgekehrt}
+  material: {auswahl: {konto: {von: 5000, bis: 5999}}}
+  personal: {auswahl: [{konto: {von: 6000, bis: 6299}}, {konto: 6800, bereich: Fertigung}]}
+  ergebnis: {formel: umsatz - material - personal}
+  marge: {formel: 100 * ergebnis / umsatz, nachkommastellen: 1, einheit: "%"}
+```
+
+In a report its name stands in `zeilen` in place of a `merkmal`: `zeilen: [guv]`. `[guv, region]` splits every line, `[region, guv]` shows all lines for each region.
+
+- `auswahl` is written like `filter`: all conditions must hold. Of a list of selections one is enough. They can name any `Merkmal` of the view, also one from `Stammdaten`. So the assignment of accounts can come from a column of the chart of accounts: `auswahl: {position: Umsatz}`.
+- `vorzeichen: umgekehrt` turns the sign, for revenue that is booked as a negative number. Formulas use the numbers as they are shown.
+- A `formel` knows the lines above it. It is computed anew in each column, for plan values and in subtotals, so a margin is always that of the sums. The deviation of a computed line is its value minus the planned one, for a margin the difference in percentage points.
+- **What no line selects stands in a last line `(nicht zugeordnet)`,** so a new account cannot get lost. Use `umfang` for what does not belong into it at all.
+- **A row can stand in several lines,** for lines such as "of which". Selections that overlap by mistake count twice in a formula that adds both.
+- Lines without data stay in the report, unless other `Merkmale` stand behind the structure in the rows. There is no sum over all lines, so such a report cannot be a tile with `als: zahl`.
+- Only one hierarchy or structure per report, not in `spalten`, at most 60 lines, and with their own order they cannot be sorted.
+
+`berechnet` adds columns to it as to every report, computed from the lines after their formulas. One kind needs a structure:
+
+```yaml
+berechnet:
+  anteil: {anteil: umsatz, an: erloese, nachkommastellen: 1}   # umsatz in percent of what it is in the line erloese
+```
 
 ### Laying out, filtering and sorting a report
 

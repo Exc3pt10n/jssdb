@@ -33,6 +33,7 @@ mod review;
 mod runs;
 mod ship;
 mod source;
+mod structure;
 mod suggest;
 mod tls;
 mod total;

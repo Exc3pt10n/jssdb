@@ -162,11 +162,11 @@ const asked = (at) => ({ name: at.name, version: at.version, ...(at.draft ? { en
 const head = (text, props = {}) => el("th", { scope: "col", textContent: text, ...props });
 const rowHead = (text) => el("th", { scope: "row", textContent: text });
 
-/** Nodes of hierarchies that the user has folded, by page and by the names in their line. */
+/** Nodes of hierarchies that the user has folded, or lines of structures that they have unfolded, by page and by the names in their line. */
 const folded = new Set();
 
 /** Indent the lines of a hierarchy and add buttons that fold its nodes. `rows` are pairs of a line and its data, `at` is the column of the hierarchy. */
-function foldable(rows, at) {
+function foldable(rows, at, closed = false) {
   if (at === null) return;
   const page = location.hash;
   const names = ([keys]) => keys.slice(0, at + 1).map((k) => (Array.isArray(k) ? k[0] : k));
@@ -177,7 +177,7 @@ function foldable(rows, at) {
     for (const { line, data, level, node } of all) {
       if (level <= below) below = Infinity;
       line.hidden = level > below;
-      if (node && !line.hidden && folded.has(id(data))) below = level;
+      if (node && !line.hidden && folded.has(id(data)) !== closed) below = level;
     }
   };
   const all = rows.map(([line, data]) => ({ line, data, level: data[3] ?? 0, node: data[4] === true }));
@@ -188,7 +188,7 @@ function foldable(rows, at) {
     if (!node || (i > 0 && id(all[i - 1].data) === id(data)) || !next || next.level <= level) return;
     const button = el("button", { type: "button", className: "falten" });
     const label = () => {
-      const is = folded.has(id(data));
+      const is = folded.has(id(data)) !== closed;
       button.textContent = is ? "▸" : "▾";
       button.ariaExpanded = String(!is);
       button.ariaLabel = `${names(data).at(-1)} ${is ? "aufklappen" : "zuklappen"}`;
@@ -404,7 +404,7 @@ function tableOf(r, most = LINES) {
   const lines = data.map(([keys, cells, sum, , node]) =>
     el("tr", { className: sum || node ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c) => el("td", { textContent: c }))));
   const table = el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines));
-  foldable(data.map((d, i) => [lines[i], d]), r.hierarchie);
+  foldable(data.map((d, i) => [lines[i], d]), r.hierarchie, r.struktur);
   return table;
 }
 

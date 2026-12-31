@@ -2534,7 +2534,7 @@ fn reports_compute_figures_from_their_sums() {
         ("  x: umsatz - kosten\n", "summe.yaml:7: die Kennzahl 'kosten' gibt es dort nicht"),
         ("  x: umsatz -\n", "summe.yaml:7: die Formel ist unvollständig"),
         ("  menge: umsatz * 2\n", "'menge' heißt schon"),
-        ("  x: {formel: umsatz, kumuliert: umsatz}\n", "entweder 'formel' oder 'kumuliert'"),
+        ("  x: {formel: umsatz, kumuliert: umsatz}\n", "'formel', 'kumuliert' oder 'anteil' mit 'an'"),
         ("  x: {formel: umsatz, nachkommastellen: 9}\n", "von 0 bis 6"),
         ("  x: y\n  y: umsatz\n", "die Kennzahl 'y' gibt es dort nicht"),
     ] {
@@ -3446,4 +3446,176 @@ tag         stunde  wochentag  monat   gj      gj_ende  gq      periode  wert
     f.ok(&["pruefen", "@p"]);
     f.change("p/planungen/plan.yaml", "[wochentag, stunde]", "[gj, monat]");
     assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("widersprechen"));
+}
+
+/// Accounts with their sums by region and month; revenue is negative, as in accounting.
+fn statement(name: &str) -> Folder {
+    let f = Folder::new(name);
+    f.write("p/daten/b.csv", "konto,region,monat,betrag\n40,Nord,1,-100\n40,Nord,2,-300\n41,Nord,1,-20\n40,West,1,-50\n50,Nord,1,30\n50,Nord,2,60\n51,West,1,80\n10,Nord,1,999\n99,West,2,7\n");
+    f.write("p/tabellen/b_roh.yaml", "tabelle: b_roh\nart: rohdaten\ndatei: daten/b.csv\nfelder: {konto: ganzzahl, region: text, monat: ganzzahl, betrag: ganzzahl}\n");
+    f.write("p/tabellen/b.yaml", "tabelle: b\nart: bewegungen\nmerkmale: [konto, region, monat]\nkennzahlen: {betrag: ganzzahl}\naus: umrechnungen/b.sql\n");
+    f.write("p/umrechnungen/b.sql", "SELECT konto, region, monat, betrag FROM b_roh");
+    for (n, ty) in [("konto", "ganzzahl"), ("monat", "ganzzahl"), ("region", "text")] {
+        f.write(&format!("p/merkmale/{n}.yaml"), format!("merkmal: {n}\ntyp: {ty}\n"));
+    }
+    f.write("p/sichten/s.yaml", "sicht: s\nvereint: [b]\n");
+    f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [region, konto, monat]\nkennzahl: betrag\nversionen: [plan]\n");
+    f.write("p/strukturen/guv.yaml", STATEMENT);
+    f
+}
+
+const STATEMENT: &str = "\
+struktur: guv
+bezeichnung: Ergebnis
+umfang: {konto: {von: 40, bis: 99}}
+zeilen:
+  umsatz: {bezeichnung: Umsatz, auswahl: {konto: {von: 40, bis: 49}}, vorzeichen: umgekehrt}
+  davon: {bezeichnung: davon Nord 41, auswahl: [{konto: 41, region: Nord}], vorzeichen: umgekehrt}
+  kosten: {bezeichnung: Kosten, auswahl: [{konto: 50}, {konto: 51}]}
+  leer: {bezeichnung: Steuern, auswahl: {konto: 60}}
+  ergebnis: {bezeichnung: Ergebnis, formel: umsatz - kosten - leer}
+  marge: {bezeichnung: Marge, formel: 100 * ergebnis / umsatz, nachkommastellen: 1, einheit: \"%\"}
+";
+
+#[test]
+fn structures_have_lines_of_their_own() {
+    let f = statement("structure");
+    let report = |more: &str| {
+        f.write("p/berichte/r.yaml", format!("bericht: r\nsicht: s\nkennzahlen: [betrag]\n{more}\n"));
+        f.ok(&["bericht", "@p", "r"]).split_inclusive('\n').map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ") + "\n").collect::<String>()
+    };
+    f.ok(&["ausfuehren", "@p"]);
+    // A ratio is that of the sums, also up to a month, and never the sum of ratios.
+    assert_eq!(report("zeilen: [guv]\nspalten: monat\nzwischensummen: ja\nberechnet: {bis: {kumuliert: betrag}, anteil: {anteil: betrag, an: umsatz, nachkommastellen: 0}}"), "\
+guv 1 betrag 1 bis 1 anteil 2 betrag 2 bis 2 anteil
+Umsatz 170 170 100 300 470 100
+davon Nord 41 20 20 12 20
+Kosten 110 110 65 60 170 20
+Steuern
+Ergebnis 60 60 35 240 300 80
+Marge 35,3 % 35,3 % 80,0 % 63,8 %
+(nicht zugeordnet) 7 7 2
+");
+    // Behind the structure each line is split and has its sum, in front of it each region has all lines.
+    assert_eq!(report("zeilen: [guv, region]\nzwischensummen: ja"), "\
+guv region betrag
+Umsatz Nord 420
+Umsatz West 50
+Umsatz Summe 470
+davon Nord 41 Nord 20
+davon Nord 41 Summe 20
+Kosten Nord 90
+Kosten West 80
+Kosten Summe 170
+Ergebnis Nord 330
+Ergebnis West -30
+Ergebnis Summe 300
+Marge Nord 78,6 %
+Marge West -60,0 %
+Marge Summe 63,8 %
+(nicht zugeordnet) West 7
+(nicht zugeordnet) Summe 7
+");
+    let by_region = report("zeilen: [region, guv]\nzwischensummen: ja\nfilter: {region: West}");
+    assert_eq!(by_region, "\
+region guv betrag
+West Umsatz 50
+West davon Nord 41
+West Kosten 80
+West Steuern
+West Ergebnis -30
+West Marge -60,0 %
+West (nicht zugeordnet) 7
+");
+    // Single accounts below the lines, unless they stand in the report anyway.
+    f.write("p/strukturen/guv.yaml", STATEMENT.replace("zeilen:", "einzeln: konto\nzeilen:"));
+    assert_eq!(f.ok(&["bericht", "@p", "r"]), "\
+region  guv                  betrag
+West    Umsatz                   50
+West      40                     50
+West    davon Nord 41
+West    Kosten                   80
+West      51                     80
+West    Steuern
+West    Ergebnis                -30
+West    Marge               -60,0 %
+West    (nicht zugeordnet)        7
+West      99                      7
+");
+    // What is planned and the deviation get the same signs, and formulas of the report work on the lines.
+    {
+        let (p, mut store) = (Project::read(&f.0.join("p")).unwrap().0, Store::open(f.0.join("p/datenbank")).unwrap());
+        for (konto, new) in [("40", "-400"), ("60", "10")] {
+            enter(&p, &Entry { planning: "plan", key: ["Nord", konto, "1"].map(|k| Some(k.to_string())).to_vec(), ..entry(["", ""], "0", new) }, &Reach::All, &mut store).unwrap();
+        }
+    }
+    f.write("p/strukturen/guv.yaml", STATEMENT);
+    assert_eq!(report("zeilen: [guv]\nplan: {plan: [plan]}\nabweichung: ja\nberechnet: {proz: {formel: 100 * betrag.plan / betrag, nachkommastellen: 0}}"), "\
+guv betrag betrag plan betrag Abweichung zu plan proz
+Umsatz 470 400 70 85
+davon Nord 41 20 20
+Kosten 170 170
+Steuern 10 -10
+Ergebnis 300 390 -90 130
+Marge 63,8 % 97,5 % -33,7 % 153
+(nicht zugeordnet) 7 7
+");
+}
+
+#[test]
+fn structures_do_not_mix_units() {
+    let f = statement("structure_units");
+    f.write("p/daten/b.csv", "konto,region,monat,betrag\n40,EUR,1,-100\n40,USD,2,-300\n50,EUR,1,30\n50,EUR,2,60\n");
+    f.write("p/tabellen/b.yaml", "tabelle: b\nart: bewegungen\nmerkmale: [konto, region, monat]\nkennzahlen: {betrag: {typ: ganzzahl, einheit: {merkmal: region}}}\naus: umrechnungen/b.sql\n");
+    f.write("p/strukturen/guv.yaml", STATEMENT.replace("region: Nord", "monat: 1"));
+    f.write("p/berichte/r.yaml", "bericht: r\nsicht: s\nzeilen: [guv]\nspalten: monat\nkennzahlen: [betrag]\nberechnet: {anteil: {anteil: betrag, an: umsatz}}\n");
+    f.ok(&["ausfuehren", "@p"]);
+    // Dollars minus euros is nothing, nor is a share of one in the other.
+    assert_eq!(f.ok(&["bericht", "@p", "r"]), "\
+guv            1 betrag  1 anteil  2 betrag  2 anteil
+Umsatz          100 EUR    100,00   300 USD    100,00
+davon Nord 41
+Kosten           30 EUR     30,00    60 EUR
+Steuern
+Ergebnis         70 EUR     70,00         *
+Marge            70,0 %                   *
+");
+}
+
+#[test]
+fn structures_are_checked() {
+    let f = statement("structure_checks");
+    let report = "bericht: r\nsicht: s\nzeilen: [guv]\nkennzahlen: [betrag]\n";
+    let wrong = |file: &str, text: String, message: &str| {
+        f.write("p/strukturen/guv.yaml", STATEMENT);
+        f.write("p/berichte/r.yaml", report);
+        f.write(&format!("p/{file}"), text);
+        let found = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(found.contains(message), "{message}: {found}");
+    };
+    let line = |l: &str| format!("{STATEMENT}  {l}\n");
+    for (text, message) in [
+        (line("neu: {formel: umsatz - spaeter}"), "weiter oben die Zeile 'spaeter'"),
+        (line("neu: {formel: 1 + 1}"), "nennt keine Zeile"),
+        (line("neu: {auswahl: {konto: x}}"), "'x' ist kein Wert"),
+        (line("neu: {auswahl: {kunde: x}}"), "'kunde'"),
+        (line("neu: {auswahl: []}"), "ist leer"),
+        (line("neu: {bezeichnung: Umsatz, auswahl: {konto: 1}}"), "eine Zeile 'Umsatz' gibt es schon"),
+        (line("neu: {formel: umsatz, vorzeichen: umgekehrt}"), "gehört zu einer 'auswahl'"),
+        (line("neu: {auswahl: {konto: 1}, einheit: x}"), "'einheit' gehört zu einer 'formel'"),
+        (line("neu: umsatz"), "'auswahl' oder 'formel'"),
+        ("struktur: guv\n".into(), "'zeilen' fehlt"),
+    ] {
+        wrong("strukturen/guv.yaml", text, message);
+    }
+    for (more, message) in [
+        ("berechnet: {a: {anteil: betrag, an: umsat}}", "keine Zeile 'umsat'"),
+        ("berechnet: {a: {kumuliert: betrag}}", "läuft über das letzte Merkmal"),
+        ("spalten: monat\nberechnet: {a: 2 * betrag, b: {kumuliert: a}}", "nur eine Kennzahl der Sicht"),
+        ("sortierung: betrag", "lässt sich ein Bericht nicht sortieren"),
+    ] {
+        wrong("berichte/r.yaml", format!("{report}{more}\n"), message);
+    }
+    wrong("berichte/r.yaml", report.replace("[guv]", "[region]") + "berechnet: {a: {anteil: betrag, an: umsatz}}\n", "braucht eine in 'zeilen'");
+    wrong("uebersichten/u.yaml", "uebersicht: u\nkacheln: [{bericht: r, als: zahl}]\n".into(), "keine Gesamtsumme");
 }
