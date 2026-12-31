@@ -291,6 +291,14 @@ pub struct Report {
     pub line: usize,
 }
 
+/// Who can approve a version that was submitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Approval {
+    Anybody,
+    /// Not the person who submitted it.
+    FourEyes,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Planning {
     pub title: String,
@@ -301,6 +309,8 @@ pub struct Planning {
     pub versions: Vec<(String, usize)>,
     /// Versions that hold only what differs from another one, which stands before them.
     pub scenarios: Vec<(String, String)>,
+    /// Whether versions are submitted and approved.
+    pub approval: Option<Approval>,
     /// Nodes above the values of one of the `Merkmale`, each with its sum.
     pub hierarchy: Option<(String, usize)>,
     /// The values of the last `Merkmal` that the form shows.
@@ -397,6 +407,8 @@ pub struct Role {
     pub load: bool,
     /// To lock and unlock the plannings that they see completely.
     pub lock: bool,
+    /// Whether they may approve plannings.
+    pub approve: bool,
     pub line: usize,
 }
 
@@ -1093,7 +1105,7 @@ impl Project {
             Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
-            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "zeigen", "planen", "titel"]);
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "zeigen", "planen", "titel", "freigabe"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
                 if v == "ist" {
@@ -1103,6 +1115,7 @@ impl Project {
                 }
             }
             let scenarios = r.scenarios(&versions);
+            let approval = r.one_of("freigabe", &[("ja", Some(Approval::Anybody)), ("vier_augen", Some(Approval::FourEyes)), ("nein", None)]).flatten();
             let (view, measure) = (r.required("basis"), r.required("kennzahl"));
             let last = traits.last().filter(|_| traits.len() > 1).and_then(|(t, _)| Some((t, p.traits.get(t)?.ty)));
             let mut span = |key: &str| {
@@ -1127,7 +1140,7 @@ impl Project {
                     r.problem(*line, "'planen' muss innerhalb von 'zeigen' liegen, sonst wäre nicht zu sehen, was geplant wird");
                 }
             }
-            Some(Planning { title: r.title("planung"), shown, open, view: view?, traits, measure: measure?, versions, scenarios, hierarchy: r.text("hierarchie"), line: r.line })
+            Some(Planning { title: r.title("planung"), shown, open, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
         p.functions = each(root, FUNCTIONS, &mut problems, |r| {
             r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);
@@ -1141,7 +1154,7 @@ impl Project {
             }
         }
         p.roles = each(root, ROLES, &mut problems, |r| {
-            r.only(&["rolle", "berichte", "planungen", "werte", "laden", "sperren"]);
+            r.only(&["rolle", "berichte", "planungen", "werte", "laden", "sperren", "freigeben"]);
             let mut selection = |key| match r.list(key) {
                 names if names.len() == 1 && names[0].0 == Selection::ALL => Selection::All(names[0].1),
                 names => Selection::These(names),
@@ -1149,7 +1162,8 @@ impl Project {
             let (reports, plannings) = (selection("berichte"), selection("planungen"));
             let load = r.one_of("laden", &[("ja", true), ("nein", false)]).unwrap_or(false);
             let lock = r.one_of("sperren", &[("ja", true), ("nein", false)]).unwrap_or(false);
-            Some(Role { reports, plannings, values: r.role_values()?, load, lock, line: r.line })
+            let approve = r.one_of("freigeben", &[("ja", true), ("nein", false)]).unwrap_or(false);
+            Some(Role { reports, plannings, values: r.role_values()?, load, lock, approve, line: r.line })
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
         Ok((p, problems))
