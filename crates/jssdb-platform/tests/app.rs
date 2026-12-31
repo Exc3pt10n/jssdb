@@ -1292,7 +1292,8 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let f = with_roles();
     f.write("p/funktionen/anheben.yaml", RAISE);
     f.write("p/funktionen/anheben.sql", "SELECT produkt, monat, menge + :prozent AS menge FROM ist");
-    f.write("p/uebersichten/alle.yaml", "uebersicht: alle\ntitel: Alles\nkacheln: [{bericht: summe, als: zahl, breite: ganz}, geheim, summe]\n");
+    f.write("p/uebersichten/alle.yaml", "uebersicht: alle\ntitel: Alles\nfilter: [monat]\nkacheln: [{bericht: summe, als: zahl, breite: ganz}, geheim, summe]\n");
+    f.change("p/berichte/geheim.yaml", "zeilen", "aufriss: [monat]\nzeilen");
     f.write("p/uebersichten/chef.yaml", "uebersicht: chef\nkacheln: [geheim]\n");
     f.change("p/berichte/summe.yaml", "sicht", "diagramm: linien\nsicht");
     f.ok(&["ausfuehren", "@p"]);
@@ -1344,11 +1345,19 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
     let app = ask("GET", "/api/app", &a, "").1;
     assert!(app.contains("\"nutzer\":\"anna\",\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
-    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true],["summe","linien",false]]]]"#), "{app}");
-    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false],["summe","linien",false]]],["chef","chef",[["geheim","tabelle",false]]]]"#));
+    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true],["summe","linien",false]],[["monat","monat","bereich"]]]]"#), "{app}");
+    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false],["summe","linien",false]],[["monat","monat","bereich"]]],["chef","chef",[["geheim","tabelle",false]],[]]]"#));
     // The sum of everything has only the rows that somebody may see.
     let total = |cookie: &str| ask("GET", "/api/gesamt?name=summe", cookie, "").1;
     assert!(total(&a).ends_with(r#""summen":[["menge","10.111"]]}"#) && total(&c).ends_with(r#""summen":[["menge","11.111"]]}"#), "{}", total(&a));
+    let filtered = ask("GET", "/api/gesamt?name=summe&filter=monat&von=2", &c, "").1;
+    assert!(filtered.ends_with(r#""filter":["monat: von 2"],"summen":[["menge","1.000"]]}"#), "{filtered}");
+    assert_eq!(ask("GET", "/api/gesamt?name=summe&filter=produkt&wert=A", &c, "").0, "400");
+    let ranked = ask("GET", "/api/bericht?name=summe&sortiert=menge&richtung=absteigend&hoechstens=1", &c, "").1;
+    assert!(ranked.contains(r#""sortierung":["menge","absteigend",1]"#), "{ranked}");
+    for wrong in ["richtung=absteigend", "sortiert=menge&richtung=quer", "sortiert=menge&hoechstens=0", "sortiert=produkt"] {
+        assert_eq!(ask("GET", &format!("/api/bericht?name=summe&{wrong}"), &c, "").0, "400", "{wrong}");
+    }
     assert_eq!(ask("GET", "/api/gesamt?name=geheim", &a, "").0, "403");
     assert!(ask("GET", "/api/bericht?name=summe", &a, "").1.contains("10.111"));
     assert!(ask("GET", "/api/bericht?name=summe", &c, "").1.contains("1.000"));
@@ -2103,6 +2112,7 @@ fn charts_and_overviews_are_checked() {
         ("kacheln: [sume]", "uebersichten/u.yaml:2: den Bericht 'sume' gibt es nicht, meinst du 'summe'?"),
         ("kacheln: [{bericht: summe, als: bild}]", "'als' kann nicht 'bild' sein"),
         ("kacheln: [{als: zahl}]", "'bericht' fehlt"),
+        ("kacheln: [summe]\nfilter: [monat, region]", "u.yaml:3: nach 'region' lässt sich der Bericht 'summe' nicht filtern"),
     ] {
         f.write("p/uebersichten/u.yaml", format!("uebersicht: u\n{tiles}\n"));
         let e = f.app(&["pruefen", "@p"]).unwrap_err();

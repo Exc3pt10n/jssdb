@@ -522,7 +522,7 @@ impl Web {
                 let (p, db) = snapshot();
                 let name = value("name")?;
                 let reach = report_reach(&p, name, person)?;
-                let shown = p.reports[name].total();
+                let shown = chosen(&p, name, &choice(&r.values)?).map_err(wrong)?.total();
                 let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
                 let sums = found.lines.last().map_or(&[][..], |(_, cells)| cells);
                 let one = |(f, v)| list([text(&measure_label(&p, &shown.view.0, &shown.computed, &Field::clone(f).name)), text(&show_measure(f, v))]);
@@ -836,7 +836,8 @@ fn overview(p: &Project, person: &Person, backup: &str, db: &Database) -> String
             };
             list([text(&t.report.0), text(show), t.wide.to_string()])
         }).collect();
-        (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen)]))
+        let filters = o.filters.iter().map(|(f, _)| list([text(f), text(trait_label(p, f)), text(filter_kind(p, f))]));
+        (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters)]))
     };
     format!(
         "{{\"name\":{},\"nutzer\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
@@ -866,19 +867,22 @@ fn trait_value(f: Option<&Field>, v: &Value, texts: Option<&HashMap<String, Stri
     }
 }
 
+/// Texts and yes or no have no range that people would ask for. Empty for a hierarchy.
+fn filter_kind(p: &Project, of: &str) -> &'static str {
+    match p.traits.get(of).map(|t| t.ty.ty) {
+        None => "",
+        Some(DataType::Int64) => "bereich",
+        Some(_) => "werte",
+    }
+}
+
 /// The `Merkmale` of a report: name, label, where it stands now, and how one can filter by it.
 fn report_traits(p: &Project, name: &str, shown: &Report) -> String {
     let of = &p.reports[name];
     list(of.rows.iter().chain(&of.column).chain(&of.more).map(|(t, _)| {
         let place = if let Some(at) = shown.rows.iter().position(|r| r.0 == *t) { at.to_string() }
             else if shown.column.as_ref().is_some_and(|c| c.0 == *t) { "\"spalte\"".into() } else { "null".into() };
-        // Texts and yes or no have no range that people would ask for.
-        let filter = match p.traits.get(t).map(|t| t.ty.ty) {
-            None => "",
-            Some(DataType::Int64) => "bereich",
-            Some(_) => "werte",
-        };
-        list([text(t), text(trait_label(p, t)), place, text(filter)])
+        list([text(t), text(trait_label(p, t)), place, text(filter_kind(p, t))])
     }))
 }
 

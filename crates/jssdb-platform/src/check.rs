@@ -526,6 +526,12 @@ impl Checker<'_> {
                     self.problem(&file, t.report.1, format!("den Bericht '{}' gibt es nicht{hint}", t.report.0));
                     continue;
                 };
+                // A tile that a filter does not reach would show other numbers than its neighbours.
+                for (f, line) in &o.filters {
+                    if !r.rows.iter().chain(&r.column).chain(&r.more).any(|(n, _)| p.base(n) == f) {
+                        self.problem(&file, *line, format!("nach '{f}' lässt sich der Bericht '{}' nicht filtern. Es muss dort in 'zeilen', 'spalten' oder 'aufriss' stehen", t.report.0));
+                    }
+                }
                 if t.show == Show::Total && let Some(m) = r.computed.iter().find_map(|c| running(p, &r.total(), c).err()) {
                     self.problem(&file, t.report.1, m);
                 }

@@ -189,11 +189,14 @@ The chart stands above the table, and readers can choose another one or none. Li
 # uebersichten/vertrieb.yaml
 uebersicht: vertrieb
 titel: Vertrieb              # optional
+filter: [monat]              # optional: Merkmale by which readers filter all tiles at once
 kacheln:                     # one tile per report, in this order
   - {bericht: absatz_bericht, als: zahl, breite: ganz}   # only the sums of everything
   - absatz_bericht           # its chart, or its table if it has none
   - {bericht: absatz_bericht, als: balken}               # or tabelle, linien, saeulen
 ```
+
+Every report of an overview must have the `Merkmale` in `filter` among its `zeilen`, `spalten` or `aufriss`. Otherwise a tile would silently show other numbers than its neighbours. The choice is in the address, and a tile takes it along to its report.
 
 The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. A tile leads to its report.
 

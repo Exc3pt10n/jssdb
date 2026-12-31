@@ -201,6 +201,7 @@ berechnet:                   # freiwillig: rechnet mit den Summen des Berichts, 
 # uebersichten/vertrieb.yaml
 uebersicht: vertrieb
 titel: Vertrieb
+filter: [monat]              # freiwillig: Leser filtern alle Kacheln zugleich. Jeder Bericht braucht das Merkmal in zeilen, spalten oder aufriss
 kacheln:
   - {bericht: absatz_bericht, als: zahl, breite: ganz}   # nur die Gesamtsummen
   - absatz_bericht           # sein Diagramm, sonst seine Tabelle

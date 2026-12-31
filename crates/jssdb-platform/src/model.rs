@@ -241,6 +241,8 @@ pub struct Tile {
 pub struct Overview {
     pub title: String,
     pub tiles: Vec<Tile>,
+    /// `Merkmale` by which readers filter all tiles at once.
+    pub filters: Vec<(String, usize)>,
     pub line: usize,
 }
 
@@ -1015,8 +1017,8 @@ impl Project {
             Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, sort: r.sort(), day, plans, deviation, line: r.line })
         })?;
         p.overviews = each(root, OVERVIEWS, &mut problems, |r| {
-            r.only(&["uebersicht", "titel", "kacheln"]);
-            Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), line: r.line })
+            r.only(&["uebersicht", "titel", "kacheln", "filter"]);
+            Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
             r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "titel", "freigabe"]);
