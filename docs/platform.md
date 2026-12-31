@@ -35,6 +35,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `sichten/` | Tables one below the other, for reports. Stores nothing |
 | `hierarchien/` | Trees over the values of a `merkmal`, optional |
 | `berichte/` | Rows, columns and sums |
+| `uebersichten/` | Several reports on one page, optional |
 | `planungen/` | What can be planned |
 | `funktionen/` | Queries that compute planned values, optional |
 | `rollen/` | Who may see and do what, optional |
@@ -157,6 +158,31 @@ filter:                      # optional: always holds, readers can only narrow i
 - `bezeichnung` of a `Merkmal` or `Kennzahl` and `einheit` are the headings on the page and in the files. `jssdb app bericht` prints the names of the model.
 
 YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is text, so `nein` stays `nein`.
+
+### Charts and overviews
+
+```yaml
+diagramm: linien             # in a report; also saeulen or balken
+diagramm: {art: linien, kennzahlen: [umsatz]}   # or only some of kennzahlen and berechnet
+```
+
+The chart stands above the table, and readers can choose another one or none. Lines and columns run along the `Merkmal` in `spalten`, with a series for each row. Without one, and always with `balken`, they run along the rows.
+
+- Each `Kennzahl` has a plot of its own, because amounts and prices do not share an axis. Plan values stand beside what they plan, on the same scale.
+- At most 8 series, the largest ones. The chart says so if there are more. Of a hierarchy it shows the uppermost level, and never sums.
+- Along the axis stand the values that the data has. A month without any rows leaves no gap.
+
+```yaml
+# uebersichten/vertrieb.yaml
+uebersicht: vertrieb
+titel: Vertrieb              # optional
+kacheln:                     # one tile per report, in this order
+  - {bericht: absatz_bericht, als: zahl, breite: ganz}   # only the sums of everything
+  - absatz_bericht           # its chart, or its table if it has none
+  - {bericht: absatz_bericht, als: balken}               # or tabelle, linien, saeulen
+```
+
+The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. A tile leads to its report.
 
 ### Master data
 

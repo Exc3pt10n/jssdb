@@ -134,8 +134,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
             let p = checked(project)?;
             let raw = p.tables.values().filter(|t| t.kind == crate::model::Kind::Raw).count();
             say(out, &format!(
-                "In Ordnung: {} Merkmale, {} Rohdaten, {} Tabellen, {} Sichten, {} Berichte, {} Planungen",
-                p.traits.len(), raw, p.tables.len() - raw, p.views.len(), p.reports.len(), p.plannings.len()))
+                "In Ordnung: {} Merkmale, {} Rohdaten, {} Tabellen, {} Sichten, {} Berichte, {} Übersichten, {} Planungen",
+                p.traits.len(), raw, p.tables.len() - raw, p.views.len(), p.reports.len(), p.overviews.len(), p.plannings.len()))
         }
         ["vorschau", project] => {
             let p = checked(project)?;

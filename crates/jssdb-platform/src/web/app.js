@@ -34,7 +34,7 @@ async function attempt(work) {
   }
 }
 
-let app = { berichte: [], planungen: [] };
+let app = { uebersichten: [], berichte: [], planungen: [] };
 /** Rows and columns that the user added and that have no value yet, by planning and version. */
 const added = new Map();
 /** Only the answer to the latest request is shown. */
@@ -110,6 +110,8 @@ async function start() {
   $("lauf").textContent = lines.join("\n");
   $("lauf").title = app.letzter?.[2] ?? "";
   const links = (names, kind) => names.map(([n, title]) => el("li", {}, el("a", { href: address(kind, n), textContent: title })));
+  $("kopf_uebersichten").hidden = !app.uebersichten.length;
+  $("uebersichten").replaceChildren(...links(app.uebersichten, "uebersicht"));
   $("berichte").replaceChildren(...links(app.berichte, "bericht"));
   $("planungen").replaceChildren(...links(app.planungen.map((p) => [p.name, p.titel]), "planung"));
   await open();
@@ -118,19 +120,23 @@ async function start() {
 async function open() {
   const mine = ++turn;
   let [kind, name, version, draft] = location.hash.slice(1).split("/").map(decodeURIComponent);
-  if (!name) [kind, name] = app.berichte.length ? ["bericht", app.berichte[0][0]] : ["planung", app.planungen[0]?.name];
+  if (!name) [kind, name] = app.uebersichten.length ? ["uebersicht", app.uebersichten[0][0]] : app.berichte.length ? ["bericht", app.berichte[0][0]] : ["planung", app.planungen[0]?.name];
   for (const a of document.querySelectorAll("nav a")) {
     if (a.getAttribute("href") === address(kind, name ?? "")) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
   say("");
-  const title = kind === "bericht" ? app.berichte.find(([n]) => n === name)?.[1] : app.planungen.find((p) => p.name === name)?.titel;
+  const page = app.uebersichten.find(([n]) => n === name);
+  const title = kind === "uebersicht" ? page?.[1] : kind === "bericht" ? app.berichte.find(([n]) => n === name)?.[1] : app.planungen.find((p) => p.name === name)?.titel;
   $("titel").textContent = title ?? name ?? "Noch nichts da";
   $("hinweis").textContent = name ? "" : "Es gibt keine Berichte oder Planungen, die du sehen darfst.";
   $("aktionen").replaceChildren();
   $("inhalt").replaceChildren();
   if (!name) return;
-  if (kind === "bericht") {
+  if (kind === "uebersicht") {
+    if (!page) throw new Error(`Die Übersicht '${name}' gibt es nicht.`);
+    showOverview(page[2]);
+  } else if (kind === "bericht") {
     // Behind the name stands what the reader chose, as it is sent.
     const chosen = new URLSearchParams(version ?? "");
     const data = await ask("/api/bericht", [["name", name], ...chosen]);
@@ -200,17 +206,17 @@ function choiceOf(chosen) {
     if (n === "filter") filters.set(v, (last = []));
     else if (["wert", "von", "bis"].includes(n)) last?.push([n, v]);
   }
-  return { layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
+  return { kind: chosen.get("diagramm"), layout: [...chosen].filter(([n]) => n === "zeile" || n === "spalte"), filters };
 }
 
 /** Fields to lay out and filter a report, and buttons to take it along. */
 function reportActions(name, chosen, r) {
-  const { layout, filters } = choiceOf(chosen);
-  const go = (layout) => {
-    const all = [...layout, ...[...filters].flatMap(([of, limits]) => [["filter", of], ...limits])];
+  const { kind, layout, filters } = choiceOf(chosen);
+  const go = (layout, shown = kind) => {
+    const all = [...(shown ? [["diagramm", shown]] : []), ...layout, ...[...filters].flatMap(([of, limits]) => [["filter", of], ...limits])];
     location.hash = address("bericht", name, ...(all.length ? [new URLSearchParams(all).toString()] : []));
   };
-  const box = el("details", { className: "aufriss", open: chosen.size > 0 }, el("summary", { textContent: "Aufteilen und filtern" }));
+  const box = el("details", { className: "aufriss", open: layout.length > 0 || filters.size > 0 }, el("summary", { textContent: "Aufteilen und filtern" }));
   const place = (of, to) => {
     const rows = r.merkmale.filter((m) => typeof m[2] === "number" && m[0] !== of).sort((a, b) => a[2] - b[2]).map((m) => m[0]);
     const column = r.merkmale.find((m) => m[2] === "spalte" && m[0] !== of)?.[0] ?? "";
@@ -243,7 +249,11 @@ function reportActions(name, chosen, r) {
     }));
     return button;
   };
-  return [save("xlsx", "Als Excel-Datei"), save("csv", "Als CSV-Datei"), box];
+  const kinds = [["tabelle", "Nur Tabelle"], ["linien", "Linien"], ["saeulen", "Säulen"], ["balken", "Balken"]];
+  const now = kindOf(chosen, r);
+  const select = el("select", {}, ...kinds.map(([value, textContent]) => el("option", { value, textContent, selected: value === now })));
+  select.addEventListener("change", () => go(layout, select.value === (r.diagramm ?? "tabelle") ? null : select.value));
+  return [el("label", {}, "Diagramm ", select), save("xlsx", "Als Excel-Datei"), save("csv", "Als CSV-Datei"), box];
 }
 
 /** The filter for one `Merkmal`. Its values are asked for when it is opened. */
@@ -279,10 +289,11 @@ function filterBox(name, of, label, range, filters, go) {
   return box;
 }
 
-function showReport(name, chosen, r) {
-  $("hinweis").textContent = [r.kennzahlen.join(", ") + (r.spalte ? ` nach ${r.spalte}` : ""), ...r.filter].join(" · ");
-  $("aktionen").replaceChildren(...reportActions(name, chosen, r));
-  if (!r.daten.length) return say("Der Bericht hat noch keine Daten.");
+const KINDS = ["linien", "saeulen", "balken"];
+/** Which chart is shown: what the reader chose, or what the model says. */
+const kindOf = (chosen, r) => [chosen.get("diagramm"), r.diagramm].find((k) => k === "tabelle" || KINDS.includes(k)) ?? "tabelle";
+
+function tableOf(r) {
   const single = r.kennzahlen.length === 1;
   const top = el("tr", {}, ...r.zeilen.map((z) => head(z, { className: "links" })));
   for (const shown of r.werte) {
@@ -290,8 +301,41 @@ function showReport(name, chosen, r) {
   }
   const lines = r.daten.map(([keys, cells, sum, , node]) =>
     el("tr", { className: sum || node ? "summe" : "" }, ...keys.map(rowHead), ...cells.map((c) => el("td", { textContent: c }))));
-  $("inhalt").replaceChildren(el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines)));
+  const table = el("table", {}, el("thead", {}, top), el("tbody", {}, ...lines));
   foldable(r.daten.map((d, i) => [lines[i], d]), r.hierarchie);
+  return table;
+}
+
+/** Several reports on one page. Each tile is asked for by itself, so one that fails or takes long does not hold up the others. */
+function showOverview(tiles) {
+  $("inhalt").replaceChildren(el("div", { className: "kacheln" }, ...tiles.map(([name, kind, wide]) => {
+    const title = app.berichte.find(([n]) => n === name)?.[1] ?? name;
+    const body = el("div", { className: "leise", textContent: "Wird geladen …" });
+    const about = el("p", { className: "leise" });
+    const tile = el("section", { className: `kachel${wide ? " ganz" : ""}` },
+      el("h3", {}, el("a", { href: address("bericht", name), textContent: title })), about, body);
+    (async () => {
+      const total = kind === "zahl";
+      const r = await ask(total ? "/api/gesamt" : "/api/bericht", { name });
+      about.textContent = r.filter.join(" · ");
+      if (!(total ? r.summen : r.daten).length) body.textContent = "Noch keine Daten.";
+      else if (total) body.replaceWith(el("dl", {}, ...r.summen.map(([label, sum]) => el("div", {}, el("dt", { textContent: label }), el("dd", { textContent: sum || "–" })))));
+      else body.replaceWith(kind === "tabelle" ? el("div", { className: "rahmen" }, tableOf(r)) : chart(kind, name, r));
+    })().catch((e) => {
+      body.className = "fehler";
+      body.textContent = e instanceof TypeError ? "Die Plattform antwortet nicht." : e.message;
+    });
+    return tile;
+  })));
+}
+
+function showReport(name, chosen, r) {
+  $("hinweis").textContent = [r.kennzahlen.join(", ") + (r.spalte ? ` nach ${r.spalte}` : ""), ...r.filter].join(" · ");
+  $("aktionen").replaceChildren(...reportActions(name, chosen, r));
+  if (!r.daten.length) return say("Der Bericht hat noch keine Daten.");
+  const kind = kindOf(chosen, r);
+  const table = el("div", { className: "rahmen" }, tableOf(r));
+  $("inhalt").replaceChildren(...(kind === "tabelle" ? [] : [chart(kind, name, r)]), table);
 }
 
 const EMPTY = ["", ""];

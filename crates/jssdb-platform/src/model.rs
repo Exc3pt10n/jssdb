@@ -181,6 +181,49 @@ pub struct Hierarchy {
 /// A planning, its line, and the versions of it that a report shows.
 pub type Beside = (String, usize, Vec<(String, usize)>);
 
+/// How the sums of a report are drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Chart {
+    Lines,
+    Columns,
+    Bars,
+}
+
+impl Chart {
+    pub const ALL: [(&'static str, Chart); 3] = [("linien", Chart::Lines), ("saeulen", Chart::Columns), ("balken", Chart::Bars)];
+
+    pub fn name(self) -> &'static str {
+        Chart::ALL.iter().find(|(_, c)| *c == self).map_or("", |(n, _)| n)
+    }
+}
+
+/// What a tile shows of its report.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Show {
+    /// The chart of the report, or its table.
+    Usual,
+    Chart(Chart),
+    Table,
+    /// Only the sums of everything.
+    Total,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tile {
+    pub report: (String, usize),
+    pub show: Show,
+    /// As wide as the page.
+    pub wide: bool,
+}
+
+/// Several reports on one page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Overview {
+    pub title: String,
+    pub tiles: Vec<Tile>,
+    pub line: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     pub title: String,
@@ -188,6 +231,9 @@ pub struct Report {
     pub more: Vec<(String, usize)>,
     /// Which rows count, by `Merkmal`. All conditions must hold.
     pub filters: Vec<(String, usize, Limit)>,
+    pub chart: Option<Chart>,
+    /// The `Kennzahlen` that charts show, or all.
+    pub drawn: Vec<(String, usize)>,
     /// Behind the `Kennzahlen`. Each may use those before it.
     pub computed: Vec<Computed>,
     pub view: (String, usize),
@@ -360,6 +406,7 @@ pub struct Project {
     pub views: BTreeMap<String, View>,
     pub hierarchies: BTreeMap<String, Hierarchy>,
     pub reports: BTreeMap<String, Report>,
+    pub overviews: BTreeMap<String, Overview>,
     pub plannings: BTreeMap<String, Planning>,
     pub functions: BTreeMap<String, Function>,
     pub roles: BTreeMap<String, Role>,
@@ -564,6 +611,51 @@ impl Reader<'_> {
         out
     }
 
+    /// `diagramm: linien` or `diagramm: {art: linien, kennzahlen: [menge]}`.
+    fn chart(&mut self) -> (Option<Chart>, Vec<(String, usize)>) {
+        let Some(node) = self.get("diagramm") else { return (None, Vec::new()) };
+        let line = node.line;
+        let entries = match node.value {
+            Value::Map(m) => m,
+            value => vec![("art".to_string(), Node { line, value })],
+        };
+        let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+        inner.only(&["art", "kennzahlen"]);
+        inner.required("art");
+        (inner.one_of("art", &Chart::ALL), inner.list("kennzahlen"))
+    }
+
+    /// `kacheln: [absatz_bericht, {bericht: kosten, als: zahl, breite: ganz}]`.
+    fn tiles(&mut self) -> Vec<Tile> {
+        let node = self.get("kacheln");
+        let line = node.as_ref().map_or(self.line, |n| n.line);
+        let items = match node.map(|n| n.value) {
+            Some(Value::List(items)) if !items.is_empty() => items,
+            _ => {
+                self.problem(line, "'kacheln' muss eine Liste sein, etwa [bericht_a, {bericht: bericht_b, als: zahl}]");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for item in items {
+            let line = item.line;
+            let entries = match item.value {
+                Value::Map(m) => m,
+                value => vec![("bericht".to_string(), Node { line, value })],
+            };
+            let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
+            inner.only(&["bericht", "als", "breite"]);
+            let mut choices = vec![("tabelle", Show::Table), ("zahl", Show::Total)];
+            choices.extend(Chart::ALL.map(|(n, c)| (n, Show::Chart(c))));
+            let show = inner.one_of("als", &choices).unwrap_or(Show::Usual);
+            let wide = inner.one_of("breite", &[("ganz", true), ("halb", false)]).unwrap_or(false);
+            if let Some(report) = inner.required("bericht") {
+                out.push(Tile { report, show, wide });
+            }
+        }
+        out
+    }
+
     /// The title, or the name that the file gives for `key`.
     fn title(&mut self, key: &str) -> String {
         self.text("titel").or_else(|| self.text(key)).map_or(String::new(), |t| t.0)
@@ -763,6 +855,7 @@ pub const TABLES: (&str, &str) = ("tabellen", "tabelle");
 pub const VIEWS: (&str, &str) = ("sichten", "sicht");
 pub const HIERARCHIES: (&str, &str) = ("hierarchien", "hierarchie");
 pub const REPORTS: (&str, &str) = ("berichte", "bericht");
+pub const OVERVIEWS: (&str, &str) = ("uebersichten", "uebersicht");
 pub const PLANNINGS: (&str, &str) = ("planungen", "planung");
 pub const FUNCTIONS: (&str, &str) = ("funktionen", "funktion");
 pub const ROLES: (&str, &str) = ("rollen", "rolle");
@@ -817,7 +910,7 @@ impl Project {
             }
         }
         p.reports = each(root, REPORTS, &mut problems, |r| {
-            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet"]);
+            r.only(&["bericht", "sicht", "zeilen", "spalten", "kennzahlen", "zwischensummen", "stichtag", "plan", "abweichung", "titel", "aufriss", "filter", "berechnet", "diagramm"]);
             let mut column = r.list("spalten");
             if let Some((_, line)) = column.get(1) {
                 r.problem(*line, "'spalten' kann nur ein Merkmal enthalten");
@@ -839,7 +932,12 @@ impl Project {
             }
             let (title, more, filters) = (r.title("bericht"), r.list("aufriss"), r.filters());
             let computed = r.computed();
-            Some(Report { title, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, plans, deviation, line: r.line })
+            let (chart, drawn) = r.chart();
+            Some(Report { title, chart, drawn, more, filters, computed, view: r.required("sicht")?, rows, column: column.pop(), measures, subtotals, day, plans, deviation, line: r.line })
+        })?;
+        p.overviews = each(root, OVERVIEWS, &mut problems, |r| {
+            r.only(&["uebersicht", "titel", "kacheln"]);
+            Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, &mut problems, |r| {
             r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "titel"]);

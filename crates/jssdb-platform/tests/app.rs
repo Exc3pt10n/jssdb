@@ -244,7 +244,7 @@ fn write_examples(text: &str, f: &Folder) -> usize {
 #[test]
 fn the_documented_example_works() {
     let f = Folder::new("docs");
-    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 9);
+    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 10);
     f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -269,7 +269,7 @@ fn assistants_get_a_guide_whose_examples_work() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), guide);
 
     let f = Folder::new("guide_examples");
-    assert_eq!(write_examples(&guide, &f), 17);
+    assert_eq!(write_examples(&guide, &f), 18);
     f.write("p/daten/produkte.csv", "produkt,produktname,produktgruppe\nA,Apfel,Obst\nB,Brot,Backwaren\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -1242,6 +1242,9 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let f = with_roles();
     f.write("p/funktionen/anheben.yaml", RAISE);
     f.write("p/funktionen/anheben.sql", "SELECT produkt, monat, menge + :prozent AS menge FROM ist");
+    f.write("p/uebersichten/alle.yaml", "uebersicht: alle\ntitel: Alles\nkacheln: [{bericht: summe, als: zahl, breite: ganz}, geheim, summe]\n");
+    f.write("p/uebersichten/chef.yaml", "uebersicht: chef\nkacheln: [geheim]\n");
+    f.change("p/berichte/summe.yaml", "sicht", "diagramm: linien\nsicht");
     f.ok(&["ausfuehren", "@p"]);
     assert!(f.ok(&["nutzer", "@p"]).contains("keine Nutzer"));
     assert!(f.app(&["nutzer", "@p", "anna"]).unwrap_err().contains("fehlt --rollen"));
@@ -1277,7 +1280,7 @@ fn users_sign_in_and_get_what_their_roles_allow() {
 
     // Without a session there is nothing but the page itself.
     assert_eq!(ask("GET", "/", "", "").0, "200");
-    let all = [("GET", "/api/app"), ("GET", "/api/bericht?name=summe"), ("GET", "/api/planung?name=plan&version=plan"), ("POST", "/api/planung"),
+    let all = [("GET", "/api/app"), ("GET", "/api/bericht?name=summe"), ("GET", "/api/gesamt?name=summe"), ("GET", "/api/planung?name=plan&version=plan"), ("POST", "/api/planung"),
         ("POST", "/api/uebernehmen"), ("POST", "/api/funktion"), ("POST", "/api/ausfuehren"), ("POST", "/api/passwort"), ("GET", "/api/anderes")];
     let nobody = format!("jssdb_{}=", addr.port());
     for (method, path) in all {
@@ -1291,7 +1294,12 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     let (a, c) = (enter("ANNA", &anna), enter("chef", &chef));
     let app = ask("GET", "/api/app", &a, "").1;
     assert!(app.contains("\"nutzer\":\"anna\",\"laden\":false") && app.contains("\"berichte\":[[\"summe\",\"summe\"]]") && app.contains("\"uebernehmen\":false"), "{app}");
-    assert!(ask("GET", "/api/app", &c, "").1.contains("geheim"));
+    assert!(app.contains(r#""uebersichten":[["alle","Alles",[["summe","zahl",true],["summe","linien",false]]]]"#), "{app}");
+    assert!(ask("GET", "/api/app", &c, "").1.contains(r#"["geheim","tabelle",false],["summe","linien",false]]],["chef","chef",[["geheim","tabelle",false]]]]"#));
+    // The sum of everything has only the rows that somebody may see.
+    let total = |cookie: &str| ask("GET", "/api/gesamt?name=summe", cookie, "").1;
+    assert!(total(&a).ends_with(r#""summen":[["menge","10.111"]]}"#) && total(&c).ends_with(r#""summen":[["menge","11.111"]]}"#), "{}", total(&a));
+    assert_eq!(ask("GET", "/api/gesamt?name=geheim", &a, "").0, "403");
     assert!(ask("GET", "/api/bericht?name=summe", &a, "").1.contains("10.111"));
     assert!(ask("GET", "/api/bericht?name=summe", &c, "").1.contains("1.000"));
     let (hidden, missing) = (ask("GET", "/api/bericht?name=geheim", &a, ""), ask("GET", "/api/bericht?name=fehlt0", &a, ""));
@@ -1889,4 +1897,32 @@ fn reports_compute_figures_from_their_sums() {
         let e = f.app(&["pruefen", "@p"]).unwrap_err();
         assert!(e.contains(message), "{computed}: {e}");
     }
+}
+
+#[test]
+fn charts_and_overviews_are_checked() {
+    let f = with_roles();
+    let report = f.read("p/berichte/summe.yaml");
+    for (chart, message) in [
+        ("diagramm: torte", "summe.yaml:2: 'art' kann nicht 'torte' sein. Erlaubt sind: linien, saeulen, balken"),
+        ("diagramm: {kennzahlen: [menge]}", "'art' fehlt"),
+        ("diagramm: {art: linien, kennzahlen: [umsatz]}", "'umsatz' steht weder in 'kennzahlen' noch in 'berechnet'"),
+    ] {
+        f.write("p/berichte/summe.yaml", report.replacen("sicht", &format!("{chart}\nsicht"), 1));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{chart}: {e}");
+    }
+    f.write("p/berichte/summe.yaml", &report);
+    for (tiles, message) in [
+        ("kacheln: []", "'kacheln' muss eine Liste sein"),
+        ("kacheln: [sume]", "uebersichten/u.yaml:2: den Bericht 'sume' gibt es nicht, meinst du 'summe'?"),
+        ("kacheln: [{bericht: summe, als: bild}]", "'als' kann nicht 'bild' sein"),
+        ("kacheln: [{als: zahl}]", "'bericht' fehlt"),
+    ] {
+        f.write("p/uebersichten/u.yaml", format!("uebersicht: u\n{tiles}\n"));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains(message), "{tiles}: {e}");
+    }
+    f.write("p/uebersichten/u.yaml", "uebersicht: u\nkacheln: [summe, {bericht: geheim, als: balken}]\n");
+    assert!(f.ok(&["pruefen", "@p"]).contains("2 Berichte, 1 Übersichten, 1 Planungen"));
 }

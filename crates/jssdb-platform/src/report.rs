@@ -123,6 +123,29 @@ pub fn report(p: &Project, name: &str, reach: &Reach, db: &Database) -> Result<P
     run(p, find(p, name)?, reach, db)
 }
 
+impl Report {
+    /// The same report with nothing across, and a last line that has the sum of everything.
+    pub fn total(&self) -> Report {
+        Report { column: None, subtotals: true, ..self.clone() }
+    }
+}
+
+/// Which `Kennzahlen` a chart shows: for each a number that those have in common which can share
+/// an axis, or `None`. What is computed has its own axis, because a price is no amount.
+pub fn axes(r: &Report, measures: &[Field]) -> Vec<Option<usize>> {
+    let mut seen: Vec<&str> = Vec::new();
+    measures.iter().map(|f| {
+        let own = f.name.split(' ').next().unwrap_or(&f.name);
+        let drawn = r.drawn.is_empty() || r.drawn.iter().any(|(n, _)| n == own);
+        // A plan belongs beside what it plans. A deviation is far smaller than both.
+        let axis = if f.name.contains(" Abweichung zu ") { f.name.as_str() } else { own };
+        drawn.then(|| seen.iter().position(|s| *s == axis).unwrap_or_else(|| {
+            seen.push(axis);
+            seen.len() - 1
+        }))
+    }).collect()
+}
+
 /// Only the rows within `reach` are read, so that no sum contains more.
 pub fn run(p: &Project, r: &Report, reach: &Reach, db: &Database) -> Result<Pivot, String> {
     let traits: Vec<_> = r.rows.iter().chain(&r.column).map(|(t, _)| ident(p.base(t))).collect();

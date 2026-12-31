@@ -173,6 +173,20 @@ berechnet:                   # freiwillig: rechnet mit den Summen des Berichts, 
   menge_kumuliert: {kumuliert: menge}   # über die Spalten, sonst über das letzte Merkmal der Zeilen
 ```
 
+**Diagramm** (freiwillig): `diagramm: linien` in einem Bericht, auch `saeulen` oder `balken`. Für Verläufe `linien` mit der Zeit in `spalten`, zum Vergleichen `balken`. `diagramm: {art: linien, kennzahlen: [menge]}` zeigt nur diese Kennzahlen.
+
+**Übersicht** (freiwillig): mehrere Berichte auf einer Seite. Die erste nach dem Namen ist die Startseite.
+
+```yaml
+# uebersichten/vertrieb.yaml
+uebersicht: vertrieb
+titel: Vertrieb
+kacheln:
+  - {bericht: absatz_bericht, als: zahl, breite: ganz}   # nur die Gesamtsummen
+  - absatz_bericht           # sein Diagramm, sonst seine Tabelle
+  - {bericht: absatz_bericht, als: tabelle}              # oder linien, saeulen, balken
+```
+
 **Planung:** eine Maske im Browser. Das letzte Merkmal steht in den Spalten. `ist` gibt es immer.
 
 ```yaml

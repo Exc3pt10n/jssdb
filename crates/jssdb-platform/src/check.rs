@@ -6,7 +6,7 @@ use crate::database::{check_insert, describe, ident, query};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Computed, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Source, Table, Trait, Type, hint};
+use crate::model::{Computed, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Trait, Type, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::Value;
@@ -478,6 +478,9 @@ impl Checker<'_> {
                 }
                 names.push(c.name.clone());
             }
+            for (n, line) in r.drawn.iter().filter(|d| !r.measures.iter().any(|m| m.0 == d.0) && !r.computed.iter().any(|c| c.name == d.0)) {
+                self.problem(&file, *line, format!("'{n}' steht weder in 'kennzahlen' noch in 'berechnet' und kann nicht ins Diagramm"));
+            }
             for (i, (t, line)) in r.more.iter().enumerate() {
                 if r.rows.iter().chain(&r.column).chain(&r.more[..i]).any(|(n, _)| n == t) {
                     self.problem(&file, *line, format!("'{t}' steht schon im Bericht und gehört nicht noch einmal in 'aufriss'"));
@@ -509,6 +512,19 @@ impl Checker<'_> {
                 let known = p.plan_traits(found);
                 for (t, line) in r.rows.iter().chain(&r.column).chain(&r.more).map(base).chain(r.filters.iter().map(|f| (f.0.clone(), f.1))).filter(|t| !known.contains(&t.0)) {
                     self.problem(&file, line, format!("nach '{t}' lässt sich die Planung '{plan}' nicht aufteilen, sie kennt nur: {}", known.join(", ")));
+                }
+            }
+        }
+        for (name, o) in &p.overviews {
+            let file = format!("uebersichten/{name}.yaml");
+            for t in &o.tiles {
+                let Some(r) = p.reports.get(&t.report.0) else {
+                    let hint = hint(&t.report.0, p.reports.keys().map(String::as_str));
+                    self.problem(&file, t.report.1, format!("den Bericht '{}' gibt es nicht{hint}", t.report.0));
+                    continue;
+                };
+                if t.show == Show::Total && let Some(m) = r.computed.iter().find_map(|c| running(p, &r.total(), c).err()) {
+                    self.problem(&file, t.report.1, m);
                 }
             }
         }

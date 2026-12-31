@@ -4,13 +4,13 @@ use crate::functions;
 use crate::http::{self, Hurried, Request, Response, list, text};
 use crate::locks::{Locks, lock};
 use crate::export::{self, filters_text, measure_label, trait_label};
-use crate::model::{Input, Limit, Project, Report};
+use crate::model::{Chart, Input, Limit, Overview, Project, Report, Show};
 use crate::planning::{Actual, Cell, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, planning, publish, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
 use crate::build::compute;
 use crate::runs::{Run, last, next_due, now, show_time, user};
-use crate::report::{Choice, Pivot, chosen, run, values, show_measure, show_with, today};
+use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, today};
 use crate::ship;
 use crate::tls::Tls;
 use crate::users::{Sessions, User, Users};
@@ -419,6 +419,7 @@ impl Web {
             // Without these nobody could sign in. They say nothing about the project.
             ("GET", "/") => ("text/html", include_str!("web/index.html").into()),
             ("GET", "/app.js") => ("text/javascript", include_str!("web/app.js").into()),
+            ("GET", "/chart.js") => ("text/javascript", include_str!("web/chart.js").into()),
             ("GET", "/app.css") => ("text/css", include_str!("web/app.css").into()),
             ("POST", "/api/anmelden") => {
                 let users = self.users.read().map_err(wrong)?.unwrap_or_default();
@@ -487,6 +488,18 @@ impl Web {
             ("GET", "/api/bericht") => {
                 let (p, name, shown, found) = self.report(r, person)?;
                 (JSON, report_json(&p, name, &shown, &found))
+            }
+            // Only the sums of everything, for a tile.
+            ("GET", "/api/gesamt") => {
+                let (p, db) = snapshot();
+                let name = value("name")?;
+                let reach = report_reach(&p, name, person)?;
+                let shown = p.reports[name].total();
+                let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
+                let sums = found.lines.last().map_or(&[][..], |(_, cells)| cells);
+                let one = |(f, v)| list([text(&measure_label(&p, &shown.view.0, &shown.computed, &Field::clone(f).name)), text(&show_measure(f, v))]);
+                (JSON, format!("{{\"titel\":{},\"filter\":{},\"summen\":{}}}", text(&shown.title),
+                    list(filters_text(&p, &shown).iter().map(|f| text(f))), list(found.measures.iter().zip(sums).map(one))))
             }
             ("GET", "/api/werte") => {
                 let (p, db) = snapshot();
@@ -713,12 +726,26 @@ fn overview(p: &Project, person: &Person, backup: &str, db: &Database) -> String
             "{{\"name\":{},\"titel\":{},\"versionen\":{versions},\"szenarien\":{{{}}},\"uebernehmen\":{all},\"funktionen\":{functions}}}",
             text(n), text(&plan.title), scenarios.join(","))
     };
+    // Tiles that somebody may not see are left out, and so are pages without any others.
+    let tiles = |(n, o): (&String, &Overview)| {
+        let seen: Vec<_> = o.tiles.iter().filter(|t| rights.report(p, &t.report.0) != Reach::Nothing).map(|t| {
+            let show = match t.show {
+                Show::Chart(c) => c.name(),
+                Show::Total => "zahl",
+                Show::Table => "tabelle",
+                Show::Usual => p.reports[&t.report.0].chart.map_or("tabelle", Chart::name),
+            };
+            list([text(&t.report.0), text(show), t.wide.to_string()])
+        }).collect();
+        (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen)]))
+    };
     format!(
-        "{{\"name\":{},\"nutzer\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"berichte\":{},\"planungen\":{}}}",
+        "{{\"name\":{},\"nutzer\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
         text(&name),
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
         rights.load(),
         if rights.load() { backup } else { "null" },
+        list(p.overviews.iter().filter_map(tiles)),
         list(p.reports.iter().filter(|(n, _)| rights.report(p, n) != Reach::Nothing).map(|(n, r)| list([text(n), text(&r.title)]))),
         list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)))
 }
@@ -766,7 +793,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{}}}",
+        "{{\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"diagramm\":{},\"achsen\":{}}}",
         text(&shown.title),
         report_traits(p, name, shown),
         list(filters_text(p, shown).iter().map(|f| text(f))),
@@ -776,6 +803,8 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot) -> String {
         list(r.measures.iter().map(|f| text(&measure_label(p, view, &shown.computed, &f.name)))),
         list(r.lines.iter().enumerate().map(line)),
         r.hierarchy.map_or("null".into(), |at| at.to_string()),
+        shown.chart.map_or("null".into(), |c| text(c.name())),
+        list(axes(shown, &r.measures).iter().map(|a| a.map_or("null".into(), |a| a.to_string()))),
     )
 }
 
