@@ -357,7 +357,7 @@ fn a_view_can_follow_relations_over_any_number_of_steps() {
     let show = |day: &str| {
         let text = f.app(&["bericht", "unter", "--stichtag", day]).unwrap();
         let line = |l: &str| { let w: Vec<_> = l.split_whitespace().collect(); format!("{}>{}:{}", &w[0][6..], &w[1][6..], w[w.len() - 1]) };
-        text.lines().skip(1).map(line).collect::<Vec<_>>().join(" ")
+        text.lines().skip(1).filter(|l| !l.starts_with("Gesamt: ")).map(line).collect::<Vec<_>>().join(" ")
     };
     // Unit 12 moves from 10 to 20 on the first of July.
     assert_eq!(show("2026-06-30"), "01>10:1 01>11:2 01>12:2 01>20:1 10>11:1 10>12:1");

@@ -9,7 +9,7 @@ use crate::calendar::{Derived, Part};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Attribute, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, ViewQuery, hint};
+use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, ViewQuery, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::{Meaning, Value};
@@ -232,8 +232,29 @@ impl Attributes {
     }
 }
 
-/// What is allowed but perhaps not meant: two `Stammdaten` of a view with a column of the same name.
-pub fn hints(p: &Project) -> Vec<Problem> {
+/// What is allowed but perhaps not meant or hard to read. Not in the form of mistakes, which programs look for.
+pub fn hints(p: &Project) -> Vec<String> {
+    let all = same_names(p).into_iter().chain(crowded_charts(p));
+    all.map(|h| format!("Hinweis: In {}, Zeile {}: {}", h.file, h.line, h.message)).collect()
+}
+
+/// Charts with a bar for each value of a column.
+fn crowded_charts(p: &Project) -> Vec<Problem> {
+    let bars = |file: String, line: usize, r: &Report| r.column.as_ref().map(|(column, _)| Problem {
+        file,
+        line,
+        message: format!(
+            "'balken' zeichnet einen Balken je '{column}', also viele nebeneinander. Für einen Vergleich über alles nimm einen \
+             eigenen Bericht ohne 'spalten'"),
+    });
+    let reports = p.reports.iter().filter(|(_, r)| r.chart == Some(Chart::Bars));
+    let tiles = p.overviews.iter().flat_map(|(name, o)| o.tiles.iter().map(move |t| (name, t))).filter(|(_, t)| t.show == Show::Chart(Chart::Bars));
+    let of_reports = reports.filter_map(|(name, r)| bars(format!("berichte/{name}.yaml"), r.line, r));
+    of_reports.chain(tiles.filter_map(|(name, t)| bars(format!("uebersichten/{name}.yaml"), t.report.1, p.reports.get(&t.report.0)?))).collect()
+}
+
+/// Two `Stammdaten` of a view with a column of the same name.
+fn same_names(p: &Project) -> Vec<Problem> {
     let mut out = BTreeMap::new();
     for view in p.views.keys() {
         let mut from: BTreeMap<String, String> = BTreeMap::new();
@@ -252,7 +273,7 @@ pub fn hints(p: &Project) -> Vec<Problem> {
                     file: format!("merkmale/{name}.yaml"),
                     line: *line,
                     message: format!(
-                        "Hinweis: '{a}' kommt in der Sicht '{view}' aus den Stammdaten von '{other}'. Für das von '{name}' braucht es ein eigenes Merkmal, etwa '{name}_{a}' mit 'attribut: {{von: {name}, feld: {a}}}'"),
+                        "'{a}' kommt in der Sicht '{view}' aus den Stammdaten von '{other}'. Für das von '{name}' braucht es ein eigenes Merkmal, etwa '{name}_{a}' mit 'attribut: {{von: {name}, feld: {a}}}'"),
                 });
             }
         }
@@ -265,6 +286,11 @@ pub fn check(p: &Project, mut problems: Vec<Problem>) -> Vec<Problem> {
     let mut c = Checker { p, problems: &mut problems };
     p.tables.iter().for_each(|(n, t)| c.table(n, t));
     c.others();
+    if let Some((_, line)) = p.schedule.as_ref().and_then(|s| s.quick)
+        && !p.tables.values().any(|t| t.origin.as_ref().is_some_and(|o| o.since.is_some()))
+    {
+        c.problem("zeitplan.yaml", line, "'alle_sekunden' lädt nur Tabellen aus Datenbanken mit 'neu_ab', und davon gibt es keine. Nimm 'alle_minuten'");
+    }
     problems.sort();
     problems.dedup();
     problems

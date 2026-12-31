@@ -54,8 +54,9 @@ summary { cursor: pointer; width: fit-content; }
 .filter .werte.baum { flex-flow: column nowrap; }
 .funktionen { flex-basis: 100%; }
 #aktionen .funktionen form { flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 8px; }
+#verbindung { margin: 10px 0 0; }
 #meldung { min-height: 1.5em; margin: 10px 0; white-space: pre-wrap; }
-#meldung.fehler { color: var(--fehler); }
+#meldung.fehler, #verbindung { color: var(--fehler); }
 button, select, #aktionen input { font: inherit; padding: 5px 10px; border: 1px solid var(--linie); border-radius: 6px;
   background: var(--flaeche); color: inherit; }
 #aktionen input { width: 9em; }

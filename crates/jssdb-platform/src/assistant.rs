@@ -9,7 +9,7 @@ use crate::check::check;
 use crate::command::read;
 use crate::database::query_within;
 use crate::model::{HIERARCHIES, Journal, Kind, PLANNINGS, Project, REPORTS, ROLES, Source, TABLES, TRAITS, VIEWS};
-use crate::report::{Choice, chosen, run};
+use crate::report::as_text;
 use crate::ship::{self, Files};
 use jssdb_persist::{Error, Store};
 use jssdb_storage::{Database, Table};
@@ -170,17 +170,16 @@ impl Assistant {
                 let (mut p, name) = (read(&self.root)?, argument("name")?);
                 let db = self.data()?;
                 let rights = Rights::of(&p, &self.roles, "", &db);
-                let Some((report, reach)) = rights.open(&p, name) else {
+                let Some((shown, reach)) = rights.open(&p, name) else {
                     let open: Vec<_> = p.reports.keys().filter(|r| rights.report(&p, r) != Reach::Nothing).map(String::as_str).collect();
                     return Err(format!("den Bericht '{name}' gibt es nicht, oder er ist nicht freigegeben. Freigegeben sind: {}", open.join(", ")));
                 };
-                p.reports.insert(name.into(), report);
+                p.reports.insert(name.into(), shown);
                 let day = match &arguments["stichtag"] {
                     Value::Null => None,
                     d => Some(d.as_str().and_then(jssdb_types::time::parse_date).ok_or("'stichtag' ist ein Tag wie 2027-01-31")?),
                 };
-                let shown = chosen(&p, name, &Choice { day, ..Choice::default() })?;
-                Ok(run(&p, &shown, &reach, &db)?.to_text())
+                Ok(as_text(&p, name, day, &reach, &db)?)
             }
             "tabellen" => {
                 let db = self.public_data()?;
