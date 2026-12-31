@@ -669,7 +669,7 @@ jssdb app starten verkauf --adresse 0.0.0.0 --port 443 --zertifikat kette.pem --
 
 Without `--adresse` only this computer can connect. Any other address is refused unless there are a certificate and users, because passwords and data cross the network. There is no unencrypted port beside it.
 
-- **Certificate.** Two files in PEM format: the certificate followed by the ones that lead to its root, and the key. They come from the authority of your company or from a public one, such as Let's Encrypt. `starten` does not make one itself, because browsers warn of such certificates and people would learn to ignore that. A renewed certificate is used from the next connection on, without a restart.
+- **Certificate.** Two files in PEM format: the certificate followed by the ones that lead to its root, and the key. They come from the authority of your company or from a public one, such as Let's Encrypt. `starten` does not make one itself, because browsers warn of such certificates and people would learn to ignore that. A renewed certificate is used from the next connection on, without a restart. If it cannot be read, the old one stays in use and the platform writes the reason to its log.
 - **Encryption** is TLS 1.2 or 1.3 by [rustls](https://github.com/rustls/rustls).
 - **Only the platform** listens there. The server of the database and its PostgreSQL port stay on 127.0.0.1.
 - **For a company network or a VPN.** The page answers at most 64 connections at a time and has not been examined by outside security testers, so do not put it on the open internet.
@@ -684,7 +684,7 @@ jssdb app wiederherstellen E:/sicherungen/verkauf-2027-01-31-020000 verkauf
 
 A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. The passwords of [databases](#databases-as-sources) are left out. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
 
-- **While the platform runs,** `sichern` cannot open the database; use `--sicherungen`. The first backup is made at the start unless the last one is less than a day old. People go on working meanwhile. After a failure it is tried again every hour, and those who may load see the error on the page.
+- **While the platform runs,** `sichern` cannot open the database; use `--sicherungen`. The first backup is made at the start unless the last one is less than a day old. People go on working meanwhile. After a failure it is tried again every hour, and those who may load see the error on the page. No backup is made of a damaged table; the older ones stay.
 - **The last 14 stay.** Older ones are deleted, but only folders named like a backup of this project whose `sicherung.txt` contains its full path. So projects of the same name can share a folder. After a project has moved, its older backups are neither counted nor deleted.
 - **Put them on another disk or computer.** They contain all data and the hashed passwords, unencrypted, so not everybody should be able to read that folder.
 - **Not included** are the `.git` folder and files that the model or the certificate need from outside the project.
@@ -719,6 +719,8 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 
 ## Shipping to a server
 
+How to set one up, update it and get it back is described in [running on a server](running-on-a-server.md).
+
 ```sh
 jssdb app ausliefern verkauf https://server.firma.de:4080 --nutzer chef                          # only show
 jssdb app ausliefern verkauf https://server.firma.de:4080 --nutzer chef --ja 19f229e479112b4f    # do it
@@ -728,7 +730,7 @@ The first command sends the model to the server, which checks it, computes it wi
 
 - **Only a commit.** The project must be in Git without open changes. The log of runs on the server names the commit.
 - **What is sent:** the files `.yaml` and `.sql`. Deliveries, database, users and plan values belong to each computer and stay there.
-- **What the server needs:** a first copy of the project (from a backup, for example), its own [databases](#databases-as-sources) if the model names some, `--sicherungen`, and a user with the role `alles`. Without users nobody can ship.
+- **What the server needs:** a project folder, which may be empty but for its users, the deliveries of the model, its own [databases](#databases-as-sources) if the model names some, `--sicherungen`, and a user with the role `alles`. Without users nobody can ship.
 - **What it can reach:** a model can load every file in the project folder except those in `zugang` and `datenbank`, and send any query to the databases set up on the server. Keep the key of the certificate and other secrets outside.
 - **Password:** asked for, or taken from the environment variable `JSSDB_PASSWORT`. It is only sent encrypted, except to the own computer.
 - **Own certificate authority:** `--ca DATEI` trusts the certificates in that file instead of those that the system trusts.
