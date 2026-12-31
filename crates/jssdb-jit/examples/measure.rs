@@ -1,9 +1,9 @@
 //! JIT against vectorized execution: compile time, cold and warm latency.
 //!
-//!     cargo run --release -p jssdb-jit --example measure [max_rows]
+//!     cargo run --release -p jssdb-jit --example measure -- [max_rows] [--plain]
 //!
 //! Takes less than a minute with the default of 10 million rows. All numbers are
-//! medians. "cold" is the first execution on a new engine, compilation included.
+//! medians. `--plain` keeps 8 bytes per number. "cold" is the first execution on a new engine, compilation included.
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute};
 use jssdb_jit::{JitEngine, JitOptions, JitOutcome, JitStats};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 /// Time spent on each number, unless three repetitions take longer.
 const BUDGET: Duration = Duration::from_millis(200);
 
-fn database(rows: usize) -> Database {
+fn database(rows: usize, plain: bool) -> Database {
     let mut state = 42u64;
     let mut below = move |n: u64| {
         state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -26,15 +26,18 @@ fn database(rows: usize) -> Database {
         (Field::new(name, DataType::Int64, false), Column::from_values(DataType::Int64, values).unwrap())
     };
     let mut columns = vec![ints("key", 0, 1000), ints("day", 0, 2557), ints("quantity", 1, 50)];
-    let mut floats = |name: &str, lo: f64, n: u64, unit: f64| {
-        let values = (0..rows).map(|_| Value::Float64(lo + below(n) as f64 * unit));
+    let mut floats = |name: &str, lo: u64, n: u64| {
+        let values = (0..rows).map(|_| Value::Float64((lo + below(n)) as f64 / 100.0));
         (Field::new(name, DataType::Float64, false), Column::from_values(DataType::Float64, values).unwrap())
     };
-    columns.push(floats("price", 900.0, 10_000_000, 0.01));
-    columns.push(floats("discount", 0.0, 11, 0.01));
+    columns.push(floats("price", 90_000, 10_000_000));
+    columns.push(floats("discount", 0, 11));
     let (fields, columns) = columns.into_iter().unzip();
     let mut db = Database::default();
     db.insert("t", Table::new(Schema::new(fields), columns).unwrap());
+    if !plain {
+        db.narrow_numbers();
+    }
     db
 }
 
@@ -57,6 +60,7 @@ fn queries() -> Vec<(&'static str, Node)> {
         ("sum_float", total(t(), price())),
         ("filter_50", total(t().filter(cmp(CmpOp::Lt, key(), int(500))), quantity())),
         ("q6_like", total(t().filter(q6.into_iter().reduce(and).unwrap()), arith(Mul, price(), discount()))),
+        ("group_int", t().aggregate(vec![("k", key())], vec![agg("s", AggFunc::Sum, Some(quantity()))])),
         ("arithmetic", total(t(), arith(Mul, arith(Sub, left, right), factor))),
     ]
 }
@@ -83,14 +87,15 @@ fn ms(d: Duration) -> String {
 }
 
 fn main() {
-    let max: usize = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(10_000_000);
+    let max: usize = std::env::args().skip(1).find_map(|a| a.parse().ok()).unwrap_or(10_000_000);
+    let plain = std::env::args().any(|a| a == "--plain");
     let all = JitOptions::default().threads;
     println!("milliseconds; {all} threads available; 1T is one thread, NT all of them\n");
     println!("{:<11}{:>10}{:>10}{:>10}{:>10}{:>10}{:>10}{:>10}{:>10}",
         "query", "rows", "compile", "cold 1T", "jit 1T", "vec 1T", "cold NT", "jit NT", "vec NT");
     let mut gains = Vec::new();
     for rows in [10_000, 100_000, 1_000_000, 10_000_000].into_iter().filter(|r| *r <= max) {
-        let db = database(rows);
+        let db = database(rows, plain);
         for (name, node) in queries() {
             let plan = validate(node.into_plan(&db), &db).unwrap();
             let vector = |threads| {

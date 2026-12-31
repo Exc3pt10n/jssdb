@@ -264,7 +264,22 @@ The number columns of `jssdb-bench` shrink from 237 to 80 MiB. One column takes 
 | `report` | 23.7 | 19.3 to 20.0 |
 
 The remaining queries are within the noise or faster. The clear losses are the sum of one float column, which now needs a division per
-row, `filter_clustered` and `group_5_text`. JIT and GPU speed were not measured.
+row, `filter_clustered` and `group_5_text`. GPU speed was not measured.
+
+**JIT kernels**, warm, plain against narrow in the same build (`measure.rs` in `crates/jssdb-jit/examples`, with and without
+`--plain`), two runs each:
+
+| Query | 10M rows, 4 threads | 100,000 rows, 1 thread |
+|---|--:|--:|
+| `sum_int` | 1.31 to 1.41, now 1.11 to 1.14 | 0.04, now 0.04 |
+| `sum_float` | 4.3 to 6.4, now 5.3 to 5.4 | 0.15, now 0.20 |
+| `filter_50` | 5.4 to 5.6, now 1.8 to 1.9 | 0.07, now 0.07 |
+| `q6_like` | 12.4 to 13.2, now 5.4 to 5.5 | 0.20, now 0.19 |
+| `group_int` | 6.5 to 6.8, now 2.8 | 0.16, now 0.15 |
+| `arithmetic` | 11.3 to 13.3, now 11.0 to 11.1 | 0.29, now 0.43 |
+
+Large tables gain, because less is read from memory. In a table that fits the cache, only the division for each float
+remains, about 0.5 ns per value.
 
 ## Persistence
 
