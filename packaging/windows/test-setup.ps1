@@ -1,0 +1,109 @@
+# Tries the setup on a real Windows: test-setup.ps1 FOLDER, with the two files that build.sh wrote there.
+#
+# Only for a computer that is thrown away afterwards, such as a runner of GitHub: it installs JSSDB for the current
+# user and removes it again. An installation or example project that is already there stops it.
+param([Parameter(Mandatory)][string]$Folder)
+$ErrorActionPreference = 'Stop'
+
+$here = $PSScriptRoot
+$app = "$env:LOCALAPPDATA\Programs\JSSDB"
+$bin = "$app\bin"
+$example = "$env:USERPROFILE\JSSDB-Beispiel"
+$temp = Join-Path ([IO.Path]::GetTempPath()) "jssdb-setup-$PID"
+
+function Check([bool]$ok, [string]$what) {
+    if (-not $ok) { throw "FAILED: $what" }
+    Write-Host "ok: $what"
+}
+
+# Waits, unlike a plain call of a program with windows, and gives the exit code.
+function Run([string]$exe, [string[]]$arguments) {
+    $process = Start-Process $exe $arguments -PassThru
+    if (-not $process.WaitForExit(180000)) { $process.Kill(); throw "$exe did not end within 3 minutes" }
+    $process.ExitCode
+}
+
+function Setup([string]$exe, [string]$log) {
+    $code = Run $exe '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$temp\$log`""
+    Get-Content "$temp\$log" | Select-String 'jssdb version:' | Out-Host
+    $code
+}
+
+# The exit code counts, and the text as one string.
+function Jssdb([string]$exe, [string[]]$arguments) {
+    $text = & $exe @arguments 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { throw ("FAILED: {0} {1} ended with 0x{2:x}`n{3}" -f $exe, "$arguments", $LASTEXITCODE, $text) }
+    $text.Trim()
+}
+
+function UserPath { (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames') }
+function InPath { @((UserPath) -split ';' | Where-Object { $_.TrimEnd('\') -eq $bin }).Count }
+
+# Everything in the example but the database, with its content.
+function Files {
+    Get-ChildItem $example -Recurse -File -Force | Where-Object FullName -NotLike "$example\datenbank\*" |
+        ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" } | Sort-Object | Out-String
+}
+
+$setup = @(Get-ChildItem $Folder -Filter 'JSSDB-Setup-*.exe')
+$bare = @(Get-ChildItem $Folder -Filter 'jssdb-*.exe' | Where-Object Name -NotLike 'JSSDB-Setup-*')
+Check ($setup.Count -eq 1 -and $bare.Count -eq 1) 'one setup and one program are there'
+Check (-not (Test-Path $app) -and -not (Test-Path $example)) 'nothing is installed yet'
+New-Item -ItemType Directory $temp | Out-Null
+$before = UserPath
+
+# There is no published version to update from. So the older one is this setup with a program that does not start,
+# which is what the first installer was. Any program that dislikes the word `version` will do.
+$old = "$temp\old"
+New-Item -ItemType Directory $old | Out-Null
+Copy-Item "$env:SystemRoot\System32\hostname.exe" "$old\jssdb.exe"
+Copy-Item "$here\Anleitung.html" $old
+Set-Content "$old\LICENSE.txt" 'old'
+Set-Content "$old\Lizenzen-Dritter.txt" 'old'
+Copy-Item -Recurse "$here\beispiel" "$old\beispiel"
+$iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+& $iscc /Qp /DAppVersion=0.0.1 /DAppStand=old /DAppCommit=old "/DPaket=$old" "/DAusgabe=$temp" "$here\setup.iss"
+Check ($LASTEXITCODE -eq 0) 'the older setup is built'
+Check ((Setup "$temp\JSSDB-Setup-0.0.1-old.exe" 'old.log') -eq 100) 'a setup whose program does not start says so'
+Check (Test-Path "$example\berichte") 'the example project is there'
+Add-Content "$example\berichte\umsatz_monat.yaml" '# mine'
+Set-Content "$example\mine.txt" 'mine'
+$mine = Files
+
+Check ((Setup $setup[0].FullName 'new.log') -eq 0) 'the setup installs over the older version'
+$exe = "$bin\jssdb.exe"
+Check ((Get-FileHash $exe).Hash -eq (Get-FileHash $bare[0].FullName).Hash) 'the program is the one that was built'
+Check ((Files) -eq $mine) 'the example project is untouched'
+Check ((InPath) -eq 1) 'the program is in Path once'
+$commit = $bare[0].BaseName.Split('-')[-1]
+$version = Jssdb $exe 'version'
+Write-Host $version
+Check ($version.Contains($commit)) 'the version names the commit'
+# Windows chooses the address once per file, so copies get others.
+foreach ($n in 1..8) {
+    Copy-Item $exe "$temp\copy$n.exe"
+    foreach ($again in 1..2) {
+        if ((Jssdb "$temp\copy$n.exe" 'version') -ne $version) { throw 'FAILED: another version' }
+    }
+}
+Check $true '8 copies of the program start, twice each'
+
+# As a new window finds it.
+$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+Check ((Get-Command jssdb).Source -eq $exe) 'a new window finds the program'
+Jssdb 'jssdb' 'app', 'pruefen', $example | Out-Host
+Jssdb 'jssdb' 'app', 'ausfuehren', $example | Out-Host
+$report = Jssdb 'jssdb' 'app', 'bericht', $example, 'umsatz_warengruppe'
+Write-Host $report
+Check ($report.Contains('164.084,70')) 'the report of the example is right'
+
+$uninstall = @(Get-ChildItem $app -Filter 'unins*.exe')
+Check ($uninstall.Count -eq 1) 'there is one uninstaller'
+Check ((Run $uninstall[0].FullName '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -eq 0) 'it uninstalls'
+# The last files go a moment later.
+foreach ($wait in 1..30) { if (Test-Path $app) { Start-Sleep 1 } }
+Check (-not (Test-Path $app)) 'the program is gone'
+Check ((UserPath) -eq $before) 'Path is as before'
+Check ((Files) -eq $mine) 'the example project is still untouched'
+Check (Test-Path "$example\datenbank\*") 'its database is still there'
+Remove-Item -Recurse -Force $temp, $example

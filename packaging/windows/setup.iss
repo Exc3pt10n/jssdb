@@ -151,6 +151,15 @@ begin
       'So ist es nicht benutzbar. Bitte melde diesen Text und deinstalliere JSSDB wieder.', mbCriticalError, MB_OK, IDOK);
 end;
 
+{ Auch wer ohne Fenster installiert, soll es merken. }
+function GetCustomSetupExitCode: Integer;
+begin
+  if Startet then
+    Result := 0
+  else
+    Result := 100;
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if (CurPageID = wpFinished) and not Startet then
