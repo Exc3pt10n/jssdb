@@ -1513,6 +1513,10 @@ fn runs_are_written_down_and_start_by_themselves() {
     f.write("p/zeitplan.yaml", "taeglich: [\"6:30\", \"24:00\"]\nalle_minuten: 0\n");
     let e = f.app(&["pruefen", "@p"]).unwrap_err();
     assert!(e.contains("zeitplan.yaml:1: '24:00' ist keine Uhrzeit") && e.contains("zeitplan.yaml:2: 'alle_minuten' muss"), "{e}");
+    f.write("p/zeitplan.yaml", "alle_sekunden: 2\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("zeitplan.yaml:1: 'alle_sekunden' muss"));
+    f.write("p/zeitplan.yaml", "alle_minuten: 9\nalle_sekunden: 10\n");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("zeitplan.yaml:2: 'alle_sekunden' lädt nur"));
     f.write("p/zeitplan.yaml", "alle_minuten: 1\n");
     f.ok(&["ausfuehren", "@p"]);
     f.write("p/daten/absatz.csv", "leer");

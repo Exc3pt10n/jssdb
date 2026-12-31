@@ -8,8 +8,8 @@ use crate::model::{Chart, Input, Journal, Limit, Overview, Project, Report, Show
 use crate::planning::{Actual, Cell, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, planning, publish, spread, take_back, trait_value as typed};
 use crate::access::{EVERYTHING, Reach, Rights};
 use crate::backup::{back_up, backups, forget_old, made};
-use crate::build::{checksum, compute};
-use crate::runs::{RUNS, Run, last, next_due, now, show_time, user};
+use crate::build::{Change, Load, checksum, compute};
+use crate::runs::{QUICK, RUNS, Past, Run, last_quick, last_whole, next_due, now, show_time, user};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
 use crate::ship;
@@ -298,18 +298,24 @@ impl Web {
         let start = now();
         // If a run could not even be written down, the log does not know that it was tried.
         let mut tried = 0;
+        // When the last look for new rows ended.
+        let mut looked = 0;
         loop {
-            let due = {
+            let (due, every) = {
                 let app = self.app();
-                let last = last(app.store.database()).map_or(start, |l| l.0).max(tried);
-                app.project.schedule.as_ref().and_then(|s| next_due(s, last, &TimeZone::system()))
+                let last = last_whole(app.store.database()).map_or(start, |l| l.begin).max(tried);
+                let s = app.project.schedule.as_ref();
+                (s.and_then(|s| next_due(s, last, &TimeZone::system())), s.and_then(|s| s.quick))
             };
             // Errors are in the log and on the page.
             if due.is_some_and(|d| d <= now()) {
                 tried = now();
                 let _ = self.run("Zeitplan", &self.user);
+            } else if every.is_some_and(|(s, _)| looked + i64::from(s) * 1_000_000 <= now()) {
+                let _ = self.look_for_rows();
+                looked = now();
             }
-            std::thread::sleep(TICK);
+            std::thread::sleep(if every.is_some() { TICK / 5 } else { TICK });
         }
     }
 
@@ -320,13 +326,38 @@ impl Web {
         self.run_model(&Run { begin: now(), reason, user }, || crate::command::read(&root))
     }
 
+    /// Load only new rows from databases, with the model that is in force.
+    fn look_for_rows(&self) -> Result<(), String> {
+        let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let run = Run { begin: now(), reason: QUICK, user: &self.user };
+        let done = (|| {
+            loop {
+                let (project, db) = {
+                    let app = self.app();
+                    (app.project.clone(), app.store.database().clone())
+                };
+                let changes = compute(&project, &db, Load::Quick)?;
+                drop(db);
+                let nothing = changes.iter().all(Change::is_nothing);
+                let mut app = self.app();
+                if run.finish(changes, &mut app.store)?.is_some() {
+                    if !nothing {
+                        app.actuals.clear();
+                    }
+                    return Ok(());
+                }
+            }
+        })();
+        done.inspect_err(|e: &String| run.failed(e, &mut self.app().store))
+    }
+
     /// The caller holds `running`.
     fn run_model(&self, run: &Run, model: impl FnOnce() -> Result<Project, String>) -> Result<Vec<String>, String> {
         let done = (|| {
             let project = model()?;
             loop {
                 let db = self.app().store.database().clone();
-                let changes = compute(&project, &db, false)?;
+                let changes = compute(&project, &db, Load::All)?;
                 drop(db);
                 let warnings: Vec<String> = changes.iter().flat_map(|c| c.warnings.clone()).collect();
                 let mut app = self.app();
@@ -365,7 +396,7 @@ impl Web {
             return Err("das Modell enthält keine Tabellen".into());
         }
         let db = self.app().store.database().clone();
-        let changes = compute(&project, &db, false)?;
+        let changes = compute(&project, &db, Load::All)?;
         let mut text = format!("Dateien:\n{}Daten:\n", ship::differences(&old, &new)).into_bytes();
         crate::command::show(&changes, &mut text)?;
         drop(changes);
@@ -846,12 +877,14 @@ fn app_state(app: &App, person: &Person, backup: &str) -> String {
 /// What the page needs to show what this person may see.
 fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Database) -> String {
     let rights = Rights::of(p, &person.roles);
-    let last = last(db);
+    let last = last_whole(db);
     let zone = TimeZone::system();
-    let next = p.schedule.as_ref().and_then(|s| next_due(s, last.as_ref().map_or_else(now, |l| l.0), &zone));
-    let last = last.map_or("null".into(), |(t, result, message)| {
-        // The message can contain values.
-        list([text(&show_time(t)), text(&result), text(if rights.load() { &message } else { "" })])
+    let next = p.schedule.as_ref().and_then(|s| next_due(s, last.as_ref().map_or_else(now, |l| l.begin), &zone));
+    // The message can contain values.
+    let said = |l: &Past, at: i64| list([text(&show_time(at)), text(&l.result), text(if rights.load() { &l.message } else { "" })]);
+    let last = last.map_or("null".into(), |l| said(&l, l.begin));
+    let quick = p.schedule.as_ref().and_then(|s| s.quick).map_or("null".into(), |(seconds, _)| {
+        list([seconds.to_string(), last_quick(db).map_or("null".into(), |l| said(&l, l.end))])
     });
     let next = next.map_or("null".into(), |t| text(&show_time(t)));
     let root = p.root.canonicalize().unwrap_or_else(|_| p.root.clone());
@@ -886,7 +919,7 @@ fn overview(p: &Project, person: &Person, backup: &str, state: &str, db: &Databa
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen)]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
+        "{{\"zustand\":\"{state}\",\"name\":{},\"nutzer\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{}}}",
         text(&name),
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
         rights.load(),

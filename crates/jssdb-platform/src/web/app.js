@@ -128,9 +128,13 @@ function showApp() {
   const lines = [];
   if (app.letzter) lines.push(`Letzter Lauf: ${app.letzter[0]}, ${app.letzter[1]}`);
   if (app.naechster) lines.push(`Nächster Lauf: ${app.naechster}`);
+  if (app.neue_zeilen) {
+    const [seconds, last] = app.neue_zeilen;
+    lines.push(`Neue Zeilen aus Datenbanken: alle ${seconds} Sekunden${last ? `, ${last[1] === "Fehler" ? `Fehler seit ${last[0]}` : `zuletzt ${last[0]}`}` : ""}`);
+  }
   if (app.sicherung) lines.push(app.sicherung[1] ? `Sicherung fehlgeschlagen: ${app.sicherung[1]}` : `Letzte Sicherung: ${app.sicherung[0]}`);
   $("lauf").textContent = lines.join("\n");
-  $("lauf").title = app.letzter?.[2] ?? "";
+  $("lauf").title = [app.letzter?.[2], app.neue_zeilen?.[1]?.[2]].filter(Boolean).join("\n");
   const links = (names, kind) => names.map(([n, title]) => el("li", {}, el("a", { href: address(kind, n), textContent: title })));
   $("kopf_uebersichten").hidden = !app.uebersichten.length;
   $("uebersichten").replaceChildren(...links(app.uebersichten, "uebersicht"));

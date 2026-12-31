@@ -86,6 +86,24 @@ enum What {
     Part(Vec<Range<usize>>, Stored),
 }
 
+impl Change {
+    pub fn is_nothing(&self) -> bool {
+        matches!(self.what, What::Nothing)
+    }
+}
+
+/// What a run looks at.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Load {
+    /// All sources.
+    All,
+    /// All sources, and every table is computed from all deliveries, as if it were empty.
+    Anew,
+    /// Only sources that can be asked for new rows. The model must be the one of the last run;
+    /// whatever does not fit to it is loaded as usual.
+    Quick,
+}
+
 impl What {
     fn apply(&self, name: &str, db: &mut Database) -> Result<(), String> {
         match self {
@@ -170,16 +188,23 @@ pub fn checksum(bytes: &[u8]) -> String {
     format!("{:032x}", hash(bytes))
 }
 
+/// All rows, a few thousand at a time.
+fn pieces(rows: usize) -> impl Iterator<Item = Range<usize>> {
+    (0..rows).step_by(8192).map(move |r| r..rows.min(r + 8192))
+}
+
 /// Rows, delivery number and checksum of each delivery.
 fn deliveries(t: &jssdb_storage::Table) -> Vec<(Range<usize>, i64, String)> {
     let column = |n| t.schema().index_of(n).map(|i| &t.columns()[i]);
     let (Some(numbers), Some(sums)) = (column(DELIVERY), column(CHECKSUM)) else { return Vec::new() };
     let mut out: Vec<(Range<usize>, i64, String)> = Vec::new();
-    for row in 0..t.rows() {
-        let Value::Int64(n) = numbers.get(row) else { continue };
-        match out.last_mut() {
-            Some((rows, last, _)) if *last == n => rows.end = row + 1,
-            _ => out.push((row..row + 1, n, sums.get(row).to_string())),
+    for rows in pieces(t.rows()) {
+        let Some(values) = numbers.data().integers(rows.clone()) else { return Vec::new() };
+        for (row, n) in rows.zip(values.iter()) {
+            match out.last_mut() {
+                Some((rows, last, _)) if last == n => rows.end = row + 1,
+                _ => out.push((row..row + 1, *n, sums.get(row).to_string())),
+            }
         }
     }
     out
@@ -223,10 +248,17 @@ fn own_table(name: &str, fields: Vec<Field>, rows: &[Vec<Value>], db: &Database,
 
 /// The change that adds a row to a table of the platform itself.
 pub fn append_own(name: &str, fields: Vec<Field>, row: Vec<Value>, db: &Database) -> Result<Change, String> {
+    write_own(name, fields, row, false, db)
+}
+
+/// The same, perhaps in place of the last row.
+pub fn write_own(name: &str, fields: Vec<Field>, row: Vec<Value>, replace: bool, db: &Database) -> Result<Change, String> {
     let table = Stored::from_rows(fields, &[row]).map_err(storage)?;
     let before = db.table(name).filter(|t| t.schema() == table.schema()).map(Stored::rows);
-    let what = if before.is_some() { What::Part(Vec::new(), table) } else { What::All(table) };
-    Ok(Change { table: name.into(), before, after: before.unwrap_or(0) + 1, note: String::new(), warnings: Vec::new(), what })
+    let last = before.filter(|n| replace && *n > 0).map(|n| n - 1..n);
+    let after = before.unwrap_or(0) + 1 - usize::from(last.is_some());
+    let what = if before.is_some() { What::Part(last.into_iter().collect(), table) } else { What::All(table) };
+    Ok(Change { table: name.into(), before, after, note: String::new(), warnings: Vec::new(), what })
 }
 
 /// Whether the changed tables still have as many rows as when the changes were computed. Only
@@ -328,12 +360,9 @@ fn load_from_database(
     if let Some((_, at)) = since {
         link.ordered(&o.sql.1, &t.fields[at].heading).map_err(|e| wrong(format!("{}: {e}", o.sql.0)))?;
     }
-    let rows_of = |t: &Stored| (0..t.rows()).map(|r| t.columns()[own..].iter().map(|c| c.get(r)).collect()).collect::<Vec<Vec<Value>>>();
-    let old_bounds = |old: &Stored, at: usize| {
-        let column = &old.columns()[at];
-        (0..old.rows()).filter_map(|r| if let Value::Int64(v) = column.get(r) { Some(v) } else { None }).fold(None, |m: Option<(i64, i64)>, v| {
-            Some(m.map_or((v, v), |(a, b)| (a.min(v), b.max(v))))
-        })
+    let old_bounds = |old: &Stored, at: usize| match (&old.columns()[at].stats().min, &old.columns()[at].stats().max) {
+        (Some(Value::Int64(a)), Some(Value::Int64(b))) => Some((*a, *b)),
+        _ => None,
     };
 
     if let (Some(old), Some((s, at))) = (same, since) && let Some((_, last_value)) = old_bounds(old, own + at) {
@@ -350,8 +379,13 @@ fn load_from_database(
         bounds(new.rows.iter(), at, s).map_err(wrong)?;
         // The source sends again what is not below `first`. Each stored row takes one of them away.
         let mut there: HashMap<String, usize> = HashMap::new();
-        for r in rows_of(old).iter().filter(|r| matches!(r[at], Value::Int64(v) if v >= first)) {
-            *there.entry(format!("{r:?}")).or_default() += 1;
+        let column = &old.columns()[own + at];
+        for rows in pieces(old.rows()) {
+            let Some(values) = column.data().integers(rows.clone()) else { continue };
+            for (r, _) in rows.zip(values.iter()).filter(|(r, v)| **v >= first && column.get(*r) != Value::Null) {
+                let row: Vec<Value> = old.columns()[own..].iter().map(|c| c.get(r)).collect();
+                *there.entry(format!("{row:?}")).or_default() += 1;
+            }
         }
         new.rows.retain(|r| match there.get_mut(&format!("{r:?}")) {
             Some(n) if *n > 0 => {
@@ -772,20 +806,29 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
     Ok(Change { table: name.into(), before, after, note, warnings, what })
 }
 
-/// Compute what a run would change. The project must have passed `check`. With `anew`, all tables
-/// are computed from all deliveries, as if they were empty.
-pub fn compute(p: &Project, db: &Database, anew: bool) -> Result<Vec<Change>, String> {
+/// Whether a table is as the last run left it, with the present model.
+fn is_present(p: &Project, name: &str, t: &Table, db: &Database, bases: &Bases) -> bool {
+    let known = db.table(name).zip(bases.get(name)).zip(table_schema(p, t));
+    known.is_some_and(|((old, b), fields)| old.schema().fields == fields && b.rows == old.rows() as i64 && b.definition == definition(t, &fields))
+}
+
+/// Compute what a run would change. The project must have passed `check`.
+pub fn compute(p: &Project, db: &Database, load: Load) -> Result<Vec<Change>, String> {
     let (stored, mut db) = (read_bases(db), db.clone());
     let mut bases = stored.clone();
     let known_errors = read_errors(&db);
     let mut errors = known_errors.clone();
-    if anew {
+    if load == Load::Anew {
         // Another version than any before, and no known content.
         bases.values_mut().for_each(|b| *b = Basis { definition: String::new(), version: b.version + 1, ..b.clone() });
     }
     let mut changes = Vec::new();
     let mut links = Links::of(&p.root);
     for (name, t) in p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw) {
+        let waits = load == Load::Quick && t.origin.as_ref().is_none_or(|o| o.since.is_none());
+        if waits && is_present(p, name, t, &db, &bases) {
+            continue;
+        }
         let c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links)?;
         c.what.apply(name, &mut db)?;
         changes.push(c);

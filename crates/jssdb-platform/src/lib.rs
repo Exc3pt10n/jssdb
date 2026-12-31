@@ -41,7 +41,7 @@ mod yaml;
 pub use access::{Reach, Rights};
 pub use allowed::{Domain, Span};
 pub use assistant::Assistant;
-pub use build::{Change, compute, store};
+pub use build::{Change, Load, compute, store};
 pub use check::check;
 pub use command::{USAGE, run};
 pub use database::query;
