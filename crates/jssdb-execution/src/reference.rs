@@ -4,7 +4,7 @@ use crate::memory::{Held, Memory, heap, row_bytes};
 use crate::sort_rows;
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Expr, JoinKind, Node, SortKey, WindowFunc, Windowed, node_width};
 use jssdb_storage::Database;
-use jssdb_types::{Cancel, Error, ExactSum, Result, Value, canonical_f64};
+use jssdb_types::{Cancel, Error, ExactSum, Result, Value, canonical_f64, to_text};
 use std::collections::BTreeMap;
 
 type Row = Vec<Value>;
@@ -186,6 +186,11 @@ fn eval(e: &Expr, row: &Row) -> Result<Value> {
             let chosen = if matches!(eval(c, row)?, Value::Bool(true)) { a } else { b };
             eval(chosen, row)?
         }
+        Expr::Concat(a, b) => match (eval(a, row)?, eval(b, row)?) {
+            (Value::Utf8(a), Value::Utf8(b)) => Value::Utf8(a + &b),
+            _ => Value::Null,
+        },
+        Expr::ToText(m, a) => to_text(*m, &eval(a, row)?),
         Expr::Text(f, a) => f.apply(&eval(a, row)?),
         Expr::DatePart(p, a) => match eval(a, row)? {
             Value::Int64(d) => Value::Int64(p.of(d)),

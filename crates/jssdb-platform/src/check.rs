@@ -1,6 +1,6 @@
 //! Checks what the files of a project say about each other, without any data.
 
-use crate::access::EVERYTHING;
+use crate::access::{EVERYTHING, Reach};
 use crate::build::{ERRORS, STATE, journal_schema, table_schema};
 use crate::database::{check_insert, describe, ident, query};
 use crate::allowed::Domain;
@@ -9,7 +9,7 @@ use crate::calendar::{Derived, Part};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Attribute, Chart, Computed, Fold, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, hint};
+use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Rule, Selection, Show, Source, Table, Total, Trait, Type, ViewQuery, hint};
 use jssdb_sql::SqlError;
 use jssdb_storage::Database;
 use jssdb_types::{Meaning, Value};
@@ -31,6 +31,8 @@ struct Master<'a> {
     key: &'a str,
     /// The second part of the key, if values change over time: the day from which they hold.
     since: Option<&'a str>,
+    /// The last day on which a row holds, if the table says so.
+    until: Option<&'a str>,
     columns: Vec<String>,
     /// What the columns are called outside the table.
     attributes: Vec<String>,
@@ -79,13 +81,15 @@ impl Project {
     }
 
     fn measure(&self, view: &str, measure: &str) -> Option<&crate::model::Field> {
-        let tables = self.views.get(view).into_iter().flat_map(|v| &v.tables);
-        let mut fields = tables.filter_map(|(t, _)| self.tables.get(t)).flat_map(|t| &t.fields);
-        fields.find(|f| f.name == measure)
+        self.view_measures(view).into_iter().find(|f| f.name == measure)
     }
 
     fn stored_columns(&self, view: &str) -> Columns {
         let mut c = Columns::default();
+        if let Some(q) = self.views.get(view).and_then(|v| v.query.as_ref()) {
+            c.traits.extend(q.traits.iter().map(|(t, _)| t.clone()));
+            c.measures.extend(q.measures.iter().map(|m| m.name.clone()));
+        }
         let tables = self.views.get(view).into_iter().flat_map(|v| &v.tables);
         for t in tables.filter_map(|(t, _)| self.tables.get(t)) {
             for (name, _) in t.key.iter().chain(&t.attributes) {
@@ -122,12 +126,14 @@ impl Project {
             at += 1;
             let Some(master) = self.traits.get(&name).and_then(|t| t.master.as_ref()) else { continue };
             let Some((table, t)) = self.tables.get_key_value(&master.0) else { continue };
+            let until = until(t);
             // The key as it lives in the model, not in `known`.
             let key = self.traits.get_key_value(self.refers(&name)).map_or("", |k| k.0);
             // With `attribut` the columns of the other table would say something else than elsewhere.
             let mut all: Vec<(String, String)> = Vec::new();
             if key == name {
-                all.extend(t.attributes.iter().filter(|(a, _)| !known.contains(a)).map(|(a, _)| (a.clone(), a.clone())));
+                // How long a row holds says nothing about the value.
+                all.extend(t.attributes.iter().filter(|(a, _)| !known.contains(a) && Some(a.as_str()) != until).map(|(a, _)| (a.clone(), a.clone())));
             }
             let own = self.traits.iter().filter_map(|(n, o)| Some((n, o.attribute.as_ref().filter(|a| a.of.0 == name)?)));
             all.extend(own.filter(|(n, _)| !known.contains(n)).map(|(n, a)| (a.field.0.clone(), n.clone())));
@@ -135,7 +141,7 @@ impl Project {
             if !all.is_empty() {
                 let (columns, attributes): (Vec<_>, Vec<_>) = all.into_iter().unzip();
                 known.extend(attributes.iter().cloned());
-                out.push(Master { of: name, table, key, since: t.key.get(1).map(|k| k.0.as_str()), columns, attributes });
+                out.push(Master { of: name, table, key, since: t.key.get(1).map(|k| k.0.as_str()), until, columns, attributes });
             }
         }
         out
@@ -194,7 +200,7 @@ impl Attributes {
         let mut names = columns.traits.clone();
         for m in p.master_data(&columns) {
             names.extend(m.attributes.iter().cloned());
-            let mut r = query(&format!("SELECT * FROM {} AS stamm", master_sql(m.table, m.key, m.since, &m.columns, &m.attributes, day)), db)?;
+            let mut r = query(&format!("SELECT * FROM {} AS stamm", master_sql(m.table, m.key, (m.since, m.until), &m.columns, &m.attributes, day)), db)?;
             let key = r.schema.fields.remove(0);
             let rows = r.rows.into_iter().map(|mut row| (key.show(&row.remove(0)), row)).collect();
             masters.push(Lookup { of: m.of, key, names: m.attributes, rows });
@@ -323,6 +329,13 @@ impl Checker<'_> {
                 self.problem(&file, f.line, format!("'{}' ist schon ein Merkmal und kann keine Kennzahl sein", f.name));
             }
         }
+        for (day, line) in t.valid.iter().flat_map(|v| [&v.from, &v.to]) {
+            let own: Vec<_> = t.key.iter().chain(&t.attributes).map(|(n, _)| n.clone()).collect();
+            self.known(&file, "das Merkmal", &(day.clone(), *line), &own);
+            if self.p.traits.get(day).is_some_and(|t| t.ty != Type::DATE) {
+                self.problem(&file, *line, format!("'gilt' braucht Merkmale vom Typ datum, '{day}' ist es nicht"));
+            }
+        }
         self.sql(name, t);
     }
 
@@ -425,6 +438,81 @@ impl Checker<'_> {
         }
     }
 
+    fn view_query(&mut self, file: &str, q: &ViewQuery) {
+        let mut wanted: Vec<(&str, usize, Type)> = Vec::new();
+        for (t, line) in &q.traits {
+            match self.p.traits.get(t) {
+                Some(known) => wanted.push((t, *line, known.ty)),
+                None => {
+                    let hint = hint(t, self.p.traits.keys().map(String::as_str));
+                    self.problem(file, *line, format!("das Merkmal '{t}' gibt es nicht{hint} Es gehört in merkmale/{t}.yaml"));
+                }
+            }
+        }
+        for m in &q.measures {
+            if !m.ty.is_number() {
+                self.problem(file, m.line, format!("die Kennzahl '{}' muss eine Zahl sein, nicht {}", m.name, m.ty.name()));
+            }
+            if self.p.traits.contains_key(&m.name) {
+                self.problem(file, m.line, format!("'{}' ist schon ein Merkmal und kann keine Kennzahl sein", m.name));
+            }
+            wanted.push((&m.name, m.line, m.ty));
+        }
+        let (own, db) = (&q.sql.0, self.p.empty_database());
+        let sql = match view_query(q, 0) {
+            Ok(sql) => sql,
+            Err((line, name)) => return self.problem(own, line, format!("':{name}' gibt es hier nicht, nur ':{DAY}'")),
+        };
+        for t in describe(&sql, &db).map_or(Vec::new(), |d| d.tables) {
+            if self.p.tables.get(&t).is_some_and(|t| t.kind == Kind::Raw) {
+                self.problem(own, 1, format!("die Sicht liest die Rohdaten '{t}'. Sie gehören vorher in eine Tabelle mit Umrechnung"));
+            }
+        }
+        let found = match crate::database::output(&sql, &db) {
+            Ok(found) => found,
+            Err((line, m)) => return self.problem(own, line, format!("SQL: {m}")),
+        };
+        for (name, _, ty) in &wanted {
+            match found.iter().find(|f| f.name == *name) {
+                None => self.problem(own, 1, format!("die Abfrage liefert '{name}' nicht, das die Sicht nennt")),
+                Some(f) => {
+                    let is = Type { ty: f.ty, meaning: f.meaning };
+                    if is != *ty {
+                        self.problem(own, 1, format!("'{name}' muss vom Typ {} sein, nicht {}. CAST(... AS ...) hilft", ty.name(), is.name()));
+                    }
+                }
+            }
+        }
+        for f in found.iter().filter(|f| !wanted.iter().any(|w| w.0 == f.name)) {
+            let hint = hint(&f.name, wanted.iter().map(|w| w.0));
+            self.problem(own, 1, format!("die Abfrage liefert '{}', das in der Sicht weder in 'merkmale' noch in 'kennzahlen' steht{hint}", f.name));
+        }
+    }
+
+    /// Whether a view has what `zusammenfassen` and `einheit` of a `Kennzahl` name.
+    fn folded(&mut self, file: &str, view: &str, f: &crate::model::Field, known: &[String]) {
+        if let Some(Total { fold: Fold::Distinct, over: Some((_, at)) }) = &f.total && f.ty != Type::INTEGER {
+            self.problem(file, *at, format!("'{}' zählt Werte und braucht 'typ: ganzzahl'", f.name));
+        }
+        for (of, at) in f.total.iter().filter_map(|t| t.over.as_ref()).chain(&f.unit_of).filter(|t| !known.contains(&t.0)) {
+            let hint = hint(of, known.iter().map(String::as_str));
+            self.problem(file, *at, format!("die Sicht '{view}' kennt das Merkmal '{of}' nicht, das '{}' braucht{hint}", f.name));
+        }
+    }
+
+    /// What does not go together with several days in the columns.
+    fn course(&mut self, file: &str, r: &Report, c: &Course) {
+        if self.p.traits.contains_key(Course::DAY) || self.p.hierarchies.contains_key(Course::DAY) {
+            self.problem(file, c.line, format!("die Spalten eines Verlaufs heißen '{0}', deshalb kann kein Merkmal '{0}' heißen", Course::DAY));
+        }
+        if let Some((_, line, _)) = r.plans.first() {
+            self.problem(file, *line, "'plan' und 'verlauf' gehen nicht zusammen, denn ein Plan hängt nicht vom Stichtag ab");
+        }
+        if let Some(c) = r.computed.iter().find(|c| matches!(c.how, How::Running(_))) {
+            self.problem(file, c.line, format!("'{}' würde dasselbe an mehreren Stichtagen zusammenzählen. 'kumuliert' und 'verlauf' gehen nicht zusammen", c.name));
+        }
+    }
+
     fn master(&mut self, name: &str, t: &Trait) {
         let file = format!("merkmale/{name}.yaml");
         if let Some(a) = &t.attribute {
@@ -509,22 +597,45 @@ impl Checker<'_> {
         }
     }
 
+    /// The table that says for each user which values of a `Merkmal` they may see.
+    fn grant(&mut self, file: &str, of: &str, (table, line): &(String, usize)) {
+        let p = self.p;
+        let columns = match p.tables.get(table) {
+            Some(t) if t.kind == Kind::Raw => Vec::new(),
+            Some(t) => t.key.iter().chain(&t.attributes).map(|(n, _)| n.clone()).collect(),
+            None if p.views.contains_key(table) => p.stored_columns(table).traits,
+            None => {
+                let hint = hint(table, p.tables.keys().chain(p.views.keys()).map(String::as_str));
+                return self.problem(file, *line, format!("eine Tabelle oder Sicht '{table}' gibt es nicht{hint}"));
+            }
+        };
+        let has = |n: &str| columns.iter().any(|c| c == n);
+        let text = p.traits.get(Grant::USER).is_none_or(|t| t.ty == Type::TEXT);
+        if !has(Grant::USER) || !has(of) || !text {
+            self.problem(file, *line, format!("'{table}' braucht die Merkmale '{}' (Typ text) und '{of}' und darf keine Rohdaten enthalten", Grant::USER));
+        }
+    }
+
     fn role(&mut self, name: &str, r: &Role) {
         let p = self.p;
         let file = format!("rollen/{name}.yaml");
         if name == EVERYTHING {
             self.problem(&file, r.line, format!("die Rolle '{EVERYTHING}' gibt es immer, und sie darf alles"));
         }
-        for (t, values) in &r.values {
+        for (t, grant) in &r.values {
+            let values = match grant {
+                Grant::These(values) => &values[..],
+                Grant::Table(table) => {
+                    self.grant(&file, p.base(t), table);
+                    &[]
+                }
+            };
             let line = values.first().map_or(r.line, |v| v.1);
             if let Some(h) = p.hierarchies.get(t) {
-                match &h.source {
-                    Source::Table(_) => self.problem(&file, line, format!(
-                        "nach '{t}' lassen sich Rechte nicht vergeben, weil die Hierarchie aus einer Tabelle kommt. Das geht nur mit einem 'baum' im Modell")),
-                    Source::Items(items) => {
-                        for (v, line) in values.iter().filter(|(v, _)| !hierarchy::has_node(items, v)) {
-                            self.problem(&file, *line, format!("die Hierarchie '{t}' hat keinen Knoten '{v}'"));
-                        }
+                // Which nodes a table has shows only when it is loaded. One that it lacks allows nothing.
+                if let Source::Items(items) = &h.source {
+                    for (v, line) in values.iter().filter(|(v, _)| !hierarchy::has_node(items, v)) {
+                        self.problem(&file, *line, format!("die Hierarchie '{t}' hat keinen Knoten '{v}'"));
                     }
                 }
                 continue;
@@ -624,8 +735,12 @@ impl Checker<'_> {
             if p.tables.contains_key(name) {
                 self.problem(&file, v.line, format!("'{name}' heißt schon eine Tabelle"));
             }
-            let mut types = BTreeMap::new();
             let known = p.view_columns(name).traits;
+            if let Some(q) = &v.query {
+                self.view_query(&file, q);
+                q.measures.iter().for_each(|m| self.folded(&file, name, m, &known));
+            }
+            let mut types = BTreeMap::new();
             for (table, line) in &v.tables {
                 let t = table;
                 match p.tables.get(t) {
@@ -648,13 +763,7 @@ impl Checker<'_> {
                             if p.measure(name, &f.name).is_some_and(|first| how(first) != how(f)) {
                                 self.problem(&file, *line, format!("die Kennzahl '{}' hat in den Tabellen verschiedene Angaben bei 'zusammenfassen' oder 'einheit'", f.name));
                             }
-                            if let Some(Total { fold: Fold::Distinct, over: Some((_, at)) }) = &f.total && f.ty != Type::INTEGER {
-                                self.problem(format!("tabellen/{table}.yaml"), *at, format!("'{}' zählt Werte und braucht 'typ: ganzzahl'", f.name));
-                            }
-                            for (of, at) in f.total.iter().filter_map(|t| t.over.as_ref()).chain(&f.unit_of).filter(|t| !known.contains(&t.0)) {
-                                let hint = hint(of, known.iter().map(String::as_str));
-                                self.problem(format!("tabellen/{table}.yaml"), *at, format!("die Sicht '{name}' kennt das Merkmal '{of}' nicht, das '{}' braucht{hint}", f.name));
-                            }
+                            self.folded(&format!("tabellen/{table}.yaml"), name, f, &known);
                         }
                     }
                 }
@@ -668,7 +777,10 @@ impl Checker<'_> {
             let Some(c) = self.view(&file, &r.view) else { continue };
             let base = |(t, line): &(String, usize)| (p.base(t).to_string(), *line);
             r.rows.iter().chain(&r.more).for_each(|t| self.known(&file, "das Merkmal", &base(t), &c.traits));
-            r.column.iter().for_each(|t| self.known(&file, "das Merkmal", t, &c.traits));
+            r.column.iter().filter(|_| r.course.is_none()).for_each(|t| self.known(&file, "das Merkmal", t, &c.traits));
+            if let Some(course) = &r.course {
+                self.course(&file, r, course);
+            }
             let nodes: Vec<_> = r.rows.iter().filter(|(t, _)| p.hierarchies.contains_key(t)).collect();
             if let Some((t, line)) = nodes.get(1) {
                 self.problem(&file, *line, format!("'{t}' ist die zweite Hierarchie in 'zeilen'. Erlaubt ist eine"));
@@ -710,7 +822,18 @@ impl Checker<'_> {
                 }
             }
             for (t, line, limit) in &r.filters {
-                self.known(&file, "das Merkmal", &(t.clone(), *line), &c.traits);
+                self.known(&file, "das Merkmal", &(p.base(t).to_string(), *line), &c.traits);
+                if let Some(h) = p.hierarchies.get(t) {
+                    match (limit, &h.source) {
+                        (Limit::Range(..), _) => self.problem(&file, *line, format!("'{t}' ist eine Hierarchie. Nenne Knoten, 'von' und 'bis' gibt es dort nicht")),
+                        (Limit::Values(names), Source::Items(items)) => {
+                            for (n, line) in names.iter().filter(|(n, _)| !hierarchy::has_node(items, n)) {
+                                self.problem(&file, *line, format!("die Hierarchie '{t}' hat keinen Knoten '{n}'"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if p.traits.contains_key(t) && let Err((at, m)) = limit_sql(p, t, limit) {
                     self.problem(&file, at.max(*line), m);
                 }
@@ -733,7 +856,7 @@ impl Checker<'_> {
                     self.problem(&file, *line, format!("die Planung '{plan}' plant '{}', das fehlt in 'kennzahlen'", found.measure.0));
                 }
                 let known = p.plan_traits(found);
-                for (t, line) in r.rows.iter().chain(&r.column).chain(&r.more).map(base).chain(r.filters.iter().map(|f| (f.0.clone(), f.1))).filter(|t| !known.contains(&t.0)) {
+                for (t, line) in r.rows.iter().chain(&r.column).chain(&r.more).map(base).chain(r.filters.iter().map(|f| (p.base(&f.0).to_string(), f.1))).filter(|t| !known.contains(&t.0)) {
                     self.problem(&file, line, format!("nach '{t}' lässt sich die Planung '{plan}' nicht aufteilen, sie kennt nur: {}", known.join(", ")));
                 }
             }
@@ -746,9 +869,12 @@ impl Checker<'_> {
                     self.problem(&file, t.report.1, format!("den Bericht '{}' gibt es nicht{hint}", t.report.0));
                     continue;
                 };
+                if o.any_day && !r.any_day {
+                    self.problem(&file, t.report.1, format!("der Bericht '{}' braucht auch 'stichtag: waehlbar', sonst zeigt er einen anderen Tag als die Übersicht", t.report.0));
+                }
                 // A tile that a filter does not reach would show other numbers than its neighbours.
                 for (f, line) in &o.filters {
-                    if !r.rows.iter().chain(&r.column).chain(&r.more).any(|(n, _)| p.base(n) == f) {
+                    if !r.rows.iter().chain(&r.column).chain(&r.more).any(|(n, _)| n == f || p.base(n) == f) {
                         self.problem(&file, *line, format!("nach '{f}' lässt sich der Bericht '{}' nicht filtern. Es muss dort in 'zeilen', 'spalten' oder 'aufriss' stehen", t.report.0));
                     }
                 }
@@ -863,45 +989,105 @@ pub fn broken_sql(table: &str, r: &Rule) -> String {
     format!("SELECT * FROM {} WHERE NOT ({}\n)", ident(table), r.condition)
 }
 
+/// The column with the last day on which a row holds.
+pub fn until(t: &Table) -> Option<&str> {
+    t.valid.as_ref().map(|v| v.to.0.as_str())
+}
+
+/// SQL with the rows of a table that count on a day.
+pub fn rows_on(name: &str, t: &Table, day: i64) -> String {
+    let valid = t.valid.as_ref().map_or(String::new(), |v| format!(" WHERE {}", valid_sql(&v.from.0, &v.to.0, day)));
+    format!("{}{valid}", ident(name))
+}
+
+/// The condition for rows that count on a day.
+fn valid_sql(from: &str, to: &str, day: i64) -> String {
+    let (to, day) = (ident(to), format_date(day));
+    format!("{} <= DATE '{day}' AND ({to} IS NULL OR {to} >= DATE '{day}')", ident(from))
+}
+
 /// SQL with one row per value of a `Merkmal`: what its `Stammdaten` say on a day, with other `names` for their `columns`.
-pub fn master_sql(table: &str, of: &str, since: Option<&str>, columns: &[String], names: &[String], day: i64) -> String {
+pub fn master_sql(table: &str, of: &str, (since, until): (Option<&str>, Option<&str>), columns: &[String], names: &[String], day: i64) -> String {
     let (of, table) = (ident(of), ident(table));
     let all = |name: &dyn Fn((&String, &String)) -> String| std::iter::once(of.clone()).chain(columns.iter().zip(names).map(name)).collect::<Vec<_>>().join(", ");
     let columns = all(&|(c, n)| if c == n { ident(c) } else { format!("{} AS {}", ident(c), ident(n)) });
     let names = all(&|(_, n)| ident(n));
-    let Some(since) = since.map(ident) else { return format!("(SELECT {columns} FROM {table})") };
+    let Some(from) = since else { return format!("(SELECT {columns} FROM {table})") };
+    let since = ident(from);
     format!(
         "(SELECT {names} FROM (SELECT {columns}, ROW_NUMBER() OVER (PARTITION BY {of} ORDER BY {since} DESC) AS jssdb_rang \
-         FROM {table} WHERE {since} <= DATE '{}') AS alle WHERE jssdb_rang = 1)",
-        format_date(day))
+         FROM {table} WHERE {}) AS alle WHERE jssdb_rang = 1)",
+        until.map_or_else(|| format!("{since} <= DATE '{}'", format_date(day)), |to| valid_sql(from, to, day)))
 }
 
 /// The texts to show next to the values of a `Merkmal`, by value as `Field::show` writes it.
 pub fn texts(p: &Project, of: &str, day: i64, db: &Database) -> Result<HashMap<String, String>, String> {
     let Some(t) = p.traits.get(of) else { return Ok(HashMap::new()) };
     let (Some((master, _)), Some((text, _))) = (&t.master, &t.text) else { return Ok(HashMap::new()) };
-    let since = p.tables.get(master).and_then(|t| t.key.get(1)).map(|k| k.0.as_str());
+    let table = p.tables.get(master);
+    let since = (table.and_then(|t| t.key.get(1)).map(|k| k.0.as_str()), table.and_then(until));
     let r = query(&format!("SELECT * FROM {} AS texte", master_sql(master, p.refers(of), since, std::slice::from_ref(text), std::slice::from_ref(text), day)), db)?;
     let show = |row: &Vec<Value>| (row[1] != Value::Null).then(|| (r.schema.fields[0].show(&row[0]), r.schema.fields[1].show(&row[1])));
     Ok(r.rows.iter().filter_map(show).collect())
 }
 
 /// SQL with the rows of a view, in parentheses, and at least the columns `needed`. Those that a
-/// table lacks are NULL, attributes come from the `Stammdaten` as they are on `day`.
-pub fn view_sql(p: &Project, view: &str, needed: &[&str], day: i64) -> String {
+/// table lacks are NULL, attributes come from the `Stammdaten` as they are on `day`. Only rows
+/// that count on that day and that are within `reach` are there.
+pub fn view_sql(p: &Project, view: &str, needed: &[&str], day: i64, reach: &Reach) -> String {
     let stored = p.stored_columns(view);
-    with_masters(p, union_sql(p, view, &stored), &stored, needed, day)
+    let rows = match p.views.get(view).and_then(|v| v.query.as_ref()) {
+        Some(q) => query_sql(p, q, &stored, day),
+        None => union_sql(p, view, &stored, day),
+    };
+    with_masters(p, within(p, rows, &stored, reach), &stored, needed, day)
+}
+
+/// The rows within `reach`. Rights follow the `Stammdaten` of today, whatever day is shown, so
+/// that nobody sees more by choosing another one.
+fn within(p: &Project, base: String, stored: &Columns, reach: &Reach) -> String {
+    if *reach == Reach::All {
+        return base;
+    }
+    let columns: Vec<_> = stored.traits.iter().chain(&stored.measures).map(|c| ident(c)).collect();
+    let joins = reach.joins("erlaubt");
+    let all = with_masters(p, base, stored, &reach.traits(), crate::report::today());
+    format!("(SELECT {} FROM {all} AS erlaubt{joins} WHERE {})", columns.join(", "), reach.condition(p))
+}
+
+/// In the query of a view: the day that is looked at.
+const DAY: &str = "stichtag";
+
+/// The query of a view with the day in it, or the line and the name of something unknown.
+fn view_query(q: &ViewQuery, day: i64) -> Result<String, (usize, String)> {
+    let sql = functions::fill(&q.sql.1, |n| (n == DAY).then(|| format!("DATE '{}'", format_date(day))))?;
+    Ok(sql.trim_end().trim_end_matches(';').into())
+}
+
+/// The rows that the query of a view yields if the tables contain only what counts on `day`.
+fn query_sql(p: &Project, q: &ViewQuery, all: &Columns, day: i64) -> String {
+    // `check` has refused other names. What remains stays as it is and is an error of the database.
+    let sql = view_query(q, day).unwrap_or_else(|_| q.sql.1.clone());
+    let of_day = |(name, t): (&String, &Table)| {
+        let v = t.valid.as_ref().filter(|_| sql.contains(name.as_str()))?;
+        Some(format!("{0} AS (SELECT * FROM {0} WHERE {1})", ident(name), valid_sql(&v.from.0, &v.to.0, day)))
+    };
+    let tables: Vec<_> = p.tables.iter().filter_map(of_day).collect();
+    let with = if tables.is_empty() { String::new() } else { format!("WITH {} ", tables.join(", ")) };
+    let columns: Vec<_> = all.traits.iter().chain(&all.measures).map(|c| ident(c)).collect();
+    // The query may end in a comment.
+    format!("({with}SELECT {} FROM ({sql}\n) AS abfrage)", columns.join(", "))
 }
 
 /// The differences of some versions of a planning in the column `differenz`, like `view_sql`.
-pub fn plan_sql(p: &Project, name: &str, plan: &Planning, layers: &[&str], needed: &[&str], day: i64) -> String {
+pub fn plan_sql(p: &Project, name: &str, plan: &Planning, layers: &[&str], needed: &[&str], day: i64, reach: &Reach) -> String {
     let traits: Vec<_> = plan.traits.iter().map(|(t, _)| t.clone()).collect();
     let stored = Columns { traits, measures: vec![Journal::DIFFERENCE.into()] };
     let list: Vec<_> = stored.traits.iter().chain(&stored.measures).map(|c| ident(c)).collect();
     // Names of versions in the model contain nothing to escape.
     let layers: Vec<_> = layers.iter().map(|v| format!("'{v}'")).collect();
     let base = format!("(SELECT {} FROM {} WHERE {} IN ({}))", list.join(", "), ident(&Journal::table(name)), ident(Journal::VERSION), layers.join(", "));
-    with_masters(p, base, &stored, needed, day)
+    with_masters(p, within(p, base, &stored, reach), &stored, needed, day)
 }
 
 fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], day: i64) -> String {
@@ -936,7 +1122,7 @@ fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], da
     for (i, m) in used.iter().rev().enumerate() {
         let (alias, of) = (format!("stamm{i}"), ident(&m.of));
         let from = places.get(m.of.as_str()).cloned().unwrap_or_else(|| format!("basis.{of}"));
-        let table = master_sql(m.table, m.key, m.since, &m.columns, &m.attributes, day);
+        let table = master_sql(m.table, m.key, (m.since, m.until), &m.columns, &m.attributes, day);
         sql.push_str(&format!(" LEFT JOIN {table} AS {alias} ON {alias}.{} = {from}", ident(m.key)));
         m.attributes.iter().for_each(|a| drop(places.insert(a, format!("{alias}.{}", ident(a)))));
     }
@@ -959,11 +1145,10 @@ fn with_masters(p: &Project, base: String, stored: &Columns, needed: &[&str], da
     format!("(SELECT {} FROM {sql})", list.join(", "))
 }
 
-fn union_sql(p: &Project, view: &str, all: &Columns) -> String {
+fn union_sql(p: &Project, view: &str, all: &Columns, day: i64) -> String {
     let ty = |c: &String| {
         // Tables outside the view may use the same name with another type. Within it, `check` allows only one.
-        let tables = p.views[view].tables.iter().filter_map(|(t, _)| p.tables.get(t));
-        let of_field = || tables.flat_map(|t| &t.fields).find(|f| f.name == *c).map(|f| f.ty);
+        let of_field = || p.view_measures(view).into_iter().find(|f| f.name == *c).map(|f| f.ty);
         p.traits.get(c).map(|t| t.ty).or_else(of_field)
     };
     let part = |t: &String| {
@@ -973,7 +1158,7 @@ fn union_sql(p: &Project, view: &str, all: &Columns) -> String {
             false => format!("CAST(NULL AS {}) AS {}", ty(c).map_or("VARCHAR".into(), sql_type), ident(c)),
         };
         let list: Vec<_> = all.traits.iter().chain(&all.measures).map(column).collect();
-        format!("SELECT {} FROM {}", list.join(", "), ident(t))
+        format!("SELECT {} FROM {}", list.join(", "), p.tables.get(t).map_or_else(|| ident(t), |of| rows_on(t, of, day)))
     };
     let parts: Vec<_> = p.views[view].tables.iter().map(|(t, _)| part(t)).collect();
     format!("({})", parts.join(" UNION ALL "))

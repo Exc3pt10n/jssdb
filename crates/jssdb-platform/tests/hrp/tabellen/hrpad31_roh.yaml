@@ -1,0 +1,8 @@
+tabelle: hrpad31_roh
+art: rohdaten
+datei: daten/HRPAD31.csv
+trennzeichen: ";"
+lieferung: vollstaendig      # jeder Auszug enthält alles und ersetzt den vorigen
+felder:
+  zusatz: {typ: text, spalte: ADATANR}
+  stufe: {typ: ganzzahl, spalte: CHARA}

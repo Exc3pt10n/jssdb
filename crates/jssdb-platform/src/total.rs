@@ -51,6 +51,8 @@ impl Unit {
 /// What is known about a `Kennzahl` for each row of the query.
 struct Parts {
     name: String,
+    /// Its column in the rows of the query.
+    column: usize,
     fold: Fold,
     /// Whether it goes over all rows, not over a `Merkmal`.
     counted: bool,
@@ -169,6 +171,7 @@ fn behind(name: &str, total: &Total, traits: &[String], rows: &[Vec<Value>], fro
 }
 
 /// The sums of a report, and what stands behind those that are none.
+#[derive(Default)]
 pub struct Totals {
     parts: Vec<Parts>,
     /// For each column of a line the place in `parts`.
@@ -207,10 +210,39 @@ impl Totals {
                     r[column] = Value::Int64(i as i64);
                 }
             }
-            parts.push(Parts { name: name.to_string(), fold: total.fold, counted: total.over.is_none(), rows: found, levels, has_unit: unit.is_some(), unit_rows, unit_levels });
+            parts.push(Parts { name: name.to_string(), column, fold: total.fold, counted: total.over.is_none(), rows: found, levels, has_unit: unit.is_some(), unit_rows, unit_levels });
         }
         let sets = if parts.is_empty() { Vec::new() } else { (0..rows.len() as u32).map(|i| vec![i]).collect() };
         Ok(Totals { parts, columns: Vec::new(), sets: RefCell::new(sets) })
+    }
+
+    /// Add what stands behind the `rows` of the same query for another day. Its day is the value across,
+    /// so that sets of two days never come together.
+    pub fn append(&mut self, other: Totals, day: i64, rows: &mut [Vec<Value>]) {
+        let first = self.sets.get_mut().len();
+        let count = other.sets.into_inner().len();
+        self.sets.get_mut().extend((first..first + count).map(|i| vec![i as u32]));
+        let with_day = |Key(mut k): Key| {
+            k.push(Value::Int64(day));
+            Key(k)
+        };
+        for (i, mut new) in other.parts.into_iter().enumerate() {
+            new.levels = new.levels.into_iter().map(|(n, l)| (n, l.into_iter().map(|(k, v)| (with_day(k), v)).collect())).collect();
+            new.unit_levels = new.unit_levels.into_iter().map(|(n, l)| (n, l.into_iter().map(|(k, v)| (with_day(k), v)).collect())).collect();
+            for r in rows.iter_mut() {
+                if let Value::Int64(id) = &mut r[new.column] {
+                    *id += first as i64;
+                }
+            }
+            let Some(all) = self.parts.get_mut(i) else {
+                self.parts.push(new);
+                continue;
+            };
+            all.rows.append(&mut new.rows);
+            all.unit_rows.append(&mut new.unit_rows);
+            new.levels.into_iter().for_each(|(n, l)| all.levels.entry(n).or_default().extend(l));
+            new.unit_levels.into_iter().for_each(|(n, l)| all.unit_levels.entry(n).or_default().extend(l));
+        }
     }
 
     /// Say which columns the cells of a line have, once these are known.
