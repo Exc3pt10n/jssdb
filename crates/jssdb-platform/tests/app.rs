@@ -1157,6 +1157,83 @@ fn increments_equal_computing_anew() {
     }
 }
 
+/// Tables that read only other tables follow their changes. Whatever the query, they must hold what
+/// it yields on the present tables.
+#[test]
+fn computed_tables_follow_others() {
+    let mut seed = 7u64;
+    let mut random = move |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    // Name, whether a change may be followed at all, query. All yield produkt, monat, gruppe, menge.
+    let queries = [
+        ("einfach", true, "SELECT produkt, monat, gruppe, menge + 1 AS menge FROM stand WHERE menge > 3"),
+        ("gruppiert", true, "SELECT 'x' AS produkt, 0 AS monat, gruppe, SUM(menge) AS menge FROM stand GROUP BY gruppe"),
+        ("verbunden", true, "SELECT s.produkt, 0 AS monat, g.gruppe, SUM(s.menge) AS menge FROM stand s JOIN gruppen g ON g.produkt = s.produkt GROUP BY s.produkt, g.gruppe"),
+        ("links", true, "SELECT s.produkt, s.monat, s.gruppe, a.menge FROM stand s LEFT JOIN (SELECT produkt, SUM(menge) AS menge FROM alle GROUP BY produkt) a ON a.produkt = s.produkt"),
+        ("rechte_spalte", true, "SELECT g.produkt, s.monat, s.gruppe, s.menge FROM stand s LEFT JOIN gruppen g ON g.produkt = s.produkt"),
+        ("vereint", true, "SELECT produkt, monat, gruppe, menge FROM stand UNION ALL SELECT produkt, monat, 'alle' AS gruppe, menge FROM alle"),
+        ("vertauscht", true, "SELECT produkt, monat, gruppe, menge FROM stand UNION ALL SELECT gruppe, monat, produkt, menge FROM stand"),
+        ("fenster", true, "SELECT produkt, monat, gruppe, SUM(menge) OVER (PARTITION BY produkt) AS menge FROM stand"),
+        ("rang", true, "SELECT produkt, monat, gruppe, RANK() OVER (PARTITION BY monat ORDER BY menge) AS menge FROM stand"),
+        ("rang_aller", false, "SELECT produkt, monat, gruppe, RANK() OVER (ORDER BY menge) AS menge FROM stand"),
+        ("enthalten", true, "SELECT produkt, monat, gruppe, menge FROM stand WHERE produkt IN (SELECT produkt FROM alle WHERE menge > 6)"),
+        ("nicht_enthalten", true, "SELECT produkt, monat, gruppe, menge FROM stand s WHERE NOT EXISTS (SELECT 1 FROM alle a WHERE a.produkt = s.produkt AND a.menge > 6)"),
+        ("anteil", false, "SELECT produkt, monat, gruppe, (SELECT SUM(menge) FROM stand) AS menge FROM stand"),
+        ("erste", false, "SELECT produkt, monat, gruppe, menge FROM stand ORDER BY menge DESC, produkt, monat LIMIT 3"),
+        ("mit_sich", true, "SELECT a.produkt, a.monat, b.gruppe, b.menge FROM stand a JOIN stand b ON a.produkt = b.produkt AND a.monat < b.monat"),
+        ("mit_sich_quer", false, "SELECT a.produkt, a.monat, b.gruppe, b.menge FROM stand a JOIN stand b ON a.produkt = b.gruppe"),
+        ("verschiedene", true, "SELECT DISTINCT produkt, 0 AS monat, gruppe, 0 AS menge FROM stand"),
+        ("gerechnet", false, "SELECT 'x' AS produkt, monat + 1 AS monat, 'x' AS gruppe, SUM(menge) AS menge FROM stand GROUP BY monat + 1"),
+        ("kette", true, "SELECT produkt, monat, gruppe, SUM(menge) AS menge FROM vereint GROUP BY produkt, monat, gruppe HAVING SUM(menge) > 2"),
+        ("kette_zwei", true, "SELECT k.produkt, k.monat, k.gruppe, k.menge - f.menge AS menge FROM kette k JOIN fenster f ON f.produkt = k.produkt AND f.monat = k.monat"),
+    ];
+    let mut followed = std::collections::BTreeMap::new();
+    for round in 0..5 {
+        let f = Folder::new("follow");
+        for (name, ty) in [("produkt", "text"), ("monat", "ganzzahl"), ("gruppe", "text")] {
+            f.write(&format!("p/merkmale/{name}.yaml"), format!("merkmal: {name}\ntyp: {ty}\n"));
+        }
+        f.write("p/tabellen/roh.yaml", "tabelle: roh\ndatei: a.csv\nart: rohdaten\nfelder: {produkt: text, monat: ganzzahl, gruppe: text, menge: ganzzahl}\n");
+        f.write("p/tabellen/gruppen_roh.yaml", "tabelle: gruppen_roh\nart: rohdaten\ndatei: g.csv\nfelder: {produkt: text, gruppe: text}\n");
+        f.write("p/tabellen/gruppen.yaml", "tabelle: gruppen\nart: bestand\nschluessel: produkt\nfelder: gruppe\naus: gruppen.sql\n");
+        f.write("p/gruppen.sql", "SELECT produkt, gruppe FROM gruppen_roh");
+        let measure = "kennzahlen: {menge: {typ: ganzzahl, aktualisieren: addieren}}\n";
+        f.write("p/tabellen/stand.yaml", format!("tabelle: stand\nart: bestand\nschluessel: [produkt, monat]\nfelder: gruppe\n{measure}aus: stand.sql\n"));
+        f.write("p/stand.sql", "SELECT produkt, monat, MAX(gruppe) AS gruppe, SUM(menge) AS menge FROM roh GROUP BY produkt, monat");
+        for (name, sql) in queries.iter().map(|q| (q.0, q.2)).chain([("alle", "SELECT produkt, monat, gruppe, menge FROM roh")]) {
+            f.write(&format!("p/tabellen/{name}.yaml"), format!("tabelle: {name}\nart: bewegungen\nmerkmale: [produkt, monat, gruppe]\nkennzahlen: {{menge: ganzzahl}}\naus: {name}.sql\n"));
+            f.write(&format!("p/{name}.sql"), sql);
+        }
+        // The key does not hold every column that the query passes on.
+        f.write("p/tabellen/je_produkt.yaml", format!("tabelle: je_produkt\nart: bestand\nschluessel: produkt\n{measure}aus: je_produkt.sql\n"));
+        f.write("p/je_produkt.sql", "SELECT produkt, menge FROM stand");
+        for step in 0..6 {
+            if step == 0 || random(3) == 0 {
+                let lines: String = (0..20).filter(|_| random(4) > 0).map(|p| format!("p{p},g{}\n", (p * 7 + usize::from(p % 6 == step)) % 3)).collect();
+                f.write("p/g.csv", format!("produkt,gruppe\n{lines}"));
+            }
+            let count = if step == 0 { 80 } else { random(4) };
+            let mut line = |_| format!("p{},{},{},{}\n", random(20), random(4), ["", "g0", "g1", "p1"][random(4) as usize], random(9) as i64 - 1);
+            f.write("p/a.csv", format!("produkt,monat,gruppe,menge\n{}", (0..count).map(&mut line).collect::<String>()));
+            let out = f.ok(&["ausfuehren", "@p"]);
+            for (name, sql) in queries.iter().map(|q| (q.0, q.2)).chain([("je_produkt", "SELECT produkt, SUM(menge) AS menge FROM stand GROUP BY produkt")]) {
+                let (mut got, mut want) = (f.query(&format!("SELECT * FROM {name}")), f.query(sql));
+                got.sort();
+                want.sort();
+                assert_eq!(got, want, "{name} in round {round} step {step}: {out}");
+                let line = out.lines().find(|l| l.starts_with(&format!("{name}: "))).unwrap();
+                *followed.entry(name).or_insert(0) += usize::from(line.contains("davon anders") || line.contains("betreffen sie nicht"));
+            }
+        }
+    }
+    for (name, may, _) in queries {
+        assert_eq!(followed[name] > 0, may, "{name}: {followed:?}");
+    }
+    assert!(followed["je_produkt"] > 0);
+}
+
 #[test]
 fn a_run_stores_everything_or_nothing_and_only_what_is_new() {
     let f = sales();

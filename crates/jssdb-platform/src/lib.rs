@@ -15,6 +15,7 @@ mod connect;
 mod csv;
 mod database;
 mod export;
+mod follow;
 mod formula;
 mod functions;
 mod hierarchy;

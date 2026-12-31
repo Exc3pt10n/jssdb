@@ -2,10 +2,10 @@
 //! through here, so that another database could take its place.
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
-use jssdb_jqir::{ValidatedPlan, validate};
+use jssdb_jqir::{AggFunc, Aggregate, Expr, Node, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
 use jssdb_sql::{SqlError, Statement};
 use jssdb_storage::{Database, Table};
-use jssdb_types::{Cancel, Field, Value};
+use jssdb_types::{Cancel, DataType, Field, Value};
 
 /// A name in SQL. Names of models contain nothing that needs escaping.
 pub fn ident(name: &str) -> String {
@@ -45,6 +45,37 @@ pub fn describe(sql: &str, db: &Database) -> Result<Described, SqlError> {
         columns.truncate(columns.len() - q.hidden);
     }
     Ok(Described { columns, tables })
+}
+
+/// The plan of a query. Behind its columns there can be others that only its order needs.
+pub fn plan(sql: &str, db: &Database) -> Result<Node, SqlError> {
+    Ok(jssdb_sql::compile(sql, db)?.plan.root)
+}
+
+/// Whether a query adds up floating-point numbers. The last digits of such a sum depend on the
+/// order, so parts of the result cannot be computed separately. Also true for a wrong query.
+pub fn adds_floats(sql: &str, db: &Database) -> bool {
+    let Some(plan) = plan(sql, db).ok().and_then(|root| validate(root.into_plan(db), db).ok()) else { return true };
+    fn within(n: &Node, plan: &ValidatedPlan, db: &Database) -> bool {
+        let whole = |input: &Node, e: &Expr| {
+            node_schema(input, plan, db).and_then(|s| expr_field(e, &s)).is_ok_and(|f| f.0 != DataType::Float64)
+        };
+        match n {
+            Node::Scan { .. } => false,
+            Node::Aggregate { aggs, input, .. } => {
+                let adds = |a: &Aggregate| a.func == AggFunc::Sum && a.arg.as_ref().is_some_and(|e| !whole(input, e));
+                aggs.iter().any(adds) || within(input, plan, db)
+            }
+            Node::Window { funcs, input, .. } => {
+                let sum = |f: WindowFunc| matches!(f, WindowFunc::Aggregate(AggFunc::Sum) | WindowFunc::Running(AggFunc::Sum));
+                funcs.iter().any(|f| sum(f.func) && f.arg.is_some_and(|c| !whole(input, &Expr::Column(c)))) || within(input, plan, db)
+            }
+            Node::Join { left, right, .. } => within(left, plan, db) || within(right, plan, db),
+            Node::Union { inputs } => inputs.iter().any(|i| within(i, plan, db)),
+            Node::Filter { input, .. } | Node::Project { input, .. } | Node::Sort { input, .. } | Node::Limit { input, .. } => within(input, plan, db),
+        }
+    }
+    within(plan.root(), &plan, db)
 }
 
 /// The columns that a query yields, or the line of a mistake and what it is.

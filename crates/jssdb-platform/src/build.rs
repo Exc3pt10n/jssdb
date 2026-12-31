@@ -4,6 +4,7 @@
 use crate::check::{broken_sql, columns};
 use crate::csv;
 use crate::database::{query, rows_for};
+use crate::follow::{self, Delta, Part, part};
 use crate::report::add;
 use crate::source::{self, Found};
 use crate::connect::{Links, rows};
@@ -545,24 +546,6 @@ fn load_delivery(
     done("Beschreibung geändert".into(), version + 1, table.rows(), What::All(table))
 }
 
-/// A value of a key. Keys hold no floating-point numbers.
-#[derive(PartialEq, Eq, Hash)]
-enum Part {
-    Number(i64),
-    Text(String),
-    Bool(bool),
-    Other,
-}
-
-fn part(v: &Value) -> Part {
-    match v {
-        Value::Int64(n) => Part::Number(*n),
-        Value::Utf8(s) => Part::Text(s.clone()),
-        Value::Bool(b) => Part::Bool(*b),
-        _ => Part::Other,
-    }
-}
-
 /// The rows of a `Bestand`, one per key.
 struct State<'a> {
     t: &'a Table,
@@ -609,21 +592,42 @@ impl State<'_> {
     }
 }
 
+/// Rows of a table.
+fn rows_at(t: &Stored, places: &[Range<usize>]) -> Vec<Vec<Value>> {
+    places.iter().cloned().flatten().map(|r| t.columns().iter().map(|c| c.get(r)).collect()).collect()
+}
+
 /// The rows of a stored `Bestand` whose keys occur in `new`: where they are, and what they say.
 fn affected(old: &Stored, keys: usize, new: &[Stored]) -> (Vec<Range<usize>>, Vec<Vec<Value>>) {
-    let key = |t: &Stored, r: usize| t.columns()[..keys].iter().map(|c| part(&c.get(r))).collect::<Vec<_>>();
-    let wanted: HashSet<Vec<Part>> = new.iter().flat_map(|t| (0..t.rows()).map(move |r| key(t, r))).collect();
-    let (mut places, mut rows): (Vec<Range<usize>>, _) = (Vec::new(), Vec::new());
-    for r in 0..old.rows() {
-        if wanted.contains(&key(old, r)) {
-            match places.last_mut() {
-                Some(p) if p.end == r => p.end += 1,
-                _ => places.push(r..r + 1),
-            }
-            rows.push(old.columns().iter().map(|c| c.get(r)).collect());
+    let columns: Vec<usize> = (0..keys).collect();
+    let wanted = new.iter().flat_map(|t| follow::keys(t, &columns)).collect();
+    let places = follow::rows_with(old, &columns, &wanted);
+    let rows = rows_at(old, &places);
+    (places, rows)
+}
+
+/// Leave rows alone that are taken out only to be added again.
+fn without_same(old: &Stored, places: Vec<Range<usize>>, new: Vec<Vec<Value>>) -> (Vec<Range<usize>>, Vec<Vec<Value>>) {
+    let mut there: HashMap<String, Vec<usize>> = HashMap::new();
+    for (at, row) in places.iter().cloned().flatten().zip(rows_at(old, &places)) {
+        there.entry(format!("{row:?}")).or_default().push(at);
+    }
+    let mut stays = HashSet::new();
+    let changed = new.into_iter().filter(|r| match there.get_mut(&format!("{r:?}")).and_then(Vec::pop) {
+        Some(at) => {
+            stays.insert(at);
+            false
+        }
+        None => true,
+    }).collect();
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for r in places.into_iter().flatten().filter(|r| !stays.contains(r)) {
+        match out.last_mut() {
+            Some(last) if last.end == r => last.end += 1,
+            _ => out.push(r..r + 1),
         }
     }
-    (places, rows)
+    (out, changed)
 }
 
 /// Check the rules for new rows. An error if one is broken that stops the run.
@@ -646,8 +650,16 @@ fn broken(name: &str, t: &Table, new: &Stored, input: &Database) -> Result<Vec<S
     Ok(warnings)
 }
 
+/// What this run has changed so far.
+struct Before<'a> {
+    /// As it was before.
+    bases: &'a Bases,
+    /// The rows that changed in computed tables. Missing for those that were computed as a whole.
+    deltas: BTreeMap<String, Delta>,
+}
+
 /// Fill a table from its query, which runs once for each delivery in turn.
-fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, bases: &mut Bases) -> Result<Change, String> {
+fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, bases: &mut Bases, run: &Before) -> Result<Change, String> {
     let schema = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let (file, sql) = &t.sql;
     let wrong = |m: String| format!("{file}: {m}");
@@ -655,7 +667,8 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
     let old = db.table(name).filter(|t| t.schema().fields == schema);
 
     let version = |r: &String| format!("{r}@{}", bases.get(r).map_or(0, |b| b.version));
-    let last = bases.get(name);
+    let stored = bases.get(name).cloned();
+    let last = stored.as_ref();
     let mut now = Basis {
         definition: definition(t, &schema),
         version: last.map_or(1, |b| b.version + 1),
@@ -664,6 +677,9 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         rows: 0,
     };
     let fits = |b: &&Basis| b.definition == now.definition && b.reads == now.reads && old.is_some_and(|t| t.rows() as i64 == b.rows);
+    // It would fit if the tables that it reads were still as before this run.
+    let before_run = |r: &String| format!("{r}@{}", run.bases.get(r).map_or(0, |b| b.version));
+    let followed = raw.is_none() && last.is_some_and(|b| b.reads == reads.iter().map(before_run).collect::<Vec<_>>().join(" ") && fits(&&Basis { reads: now.reads.clone(), ..b.clone() }));
     let last = last.filter(fits);
     let before = db.table(name).map(Stored::rows);
     if let (Some(b), Some(old)) = (last, old) && b.delivery == now.delivery {
@@ -677,6 +693,42 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
     let names = crate::database::describe(sql, &input).map_err(|e| wrong(e.to_string()))?.columns;
     debug_assert_eq!(names.len(), columns(t).len());
     let mut new = Vec::new();
+    if let (true, Some(old)) = (followed, old) {
+        // Raw tables have no delta, and neither has what was computed as a whole.
+        let changed: Vec<_> = reads.iter().filter(|r| run.bases.get(*r).map(|b| b.version) != bases.get(*r).map(|b| b.version)).collect();
+        let deltas: Option<HashMap<&str, &Delta>> = changed.into_iter().map(|r| Some((r.as_str(), run.deltas.get(r)?))).collect();
+        let split = if t.kind == Kind::State { t.key.len() } else { schema.len() };
+        if let Some(a) = deltas.and_then(|d| follow::affected(sql, &names, old, split, &d, &input)) {
+            let rows = rows_for(name, &names, sql, &a.input).and_then(|r| a.counted(&r).map_err(storage)).map_err(wrong)?;
+            let mut rows = match t.kind {
+                Kind::State => {
+                    let mut state = State { t, schema: schema.clone(), rows: Vec::new(), places: HashMap::new() };
+                    state.add(&rows, 0).map_err(wrong)?;
+                    state.rows
+                }
+                _ => rows_at(&rows, &[Range { start: 0, end: rows.rows() }]),
+            };
+            let computed = rows.len();
+            let places;
+            (places, rows) = without_same(old, a.places, rows);
+            let gone: usize = places.iter().map(Range::len).sum();
+            let added = Stored::from_rows(schema, &rows).map_err(storage)?;
+            let warnings = broken(name, t, &added, &input)?;
+            let after = old.rows() - gone + added.rows();
+            let same = gone == 0 && added.rows() == 0;
+            now.rows = after as i64;
+            if let (true, Some(b)) = (same, &stored) {
+                // Whoever reads this table need not look at it.
+                now.version = b.version;
+            }
+            bases.insert(name.into(), now);
+            let (note, what) = match same {
+                true => ("die Änderungen betreffen sie nicht".into(), What::Nothing),
+                false => (format!("{computed} Zeilen neu berechnet, {} davon anders", added.rows()), What::Part(places, added)),
+            };
+            return Ok(Change { table: name.into(), before, after, note, warnings, what });
+        }
+    }
     match raw.and_then(|r| db.table(r).map(|t| (r, t))) {
         None => new.push(rows_for(name, &names, sql, &input).map_err(wrong)?),
         Some((r, source)) => {
@@ -738,10 +790,14 @@ pub fn compute(p: &Project, db: &Database, anew: bool) -> Result<Vec<Change>, St
         c.what.apply(name, &mut db)?;
         changes.push(c);
     }
+    let mut run = Before { bases: &stored, deltas: BTreeMap::new() };
     // Sources need not wait for what is computed from them.
     drop(links);
     for (name, reads) in p.order().map_err(|n| format!("diese Tabellen lesen sich im Kreis: {}", n.join(", ")))? {
-        let c = derive(p, name, &p.tables[name], &reads, &db, &mut bases)?;
+        let c = derive(p, name, &p.tables[name], &reads, &db, &mut bases, &run)?;
+        if let (What::Part(removed, added), Some(old)) = (&c.what, db.table(name)) {
+            run.deltas.insert(name.into(), Delta { removed: old.select(removed).map_err(storage)?, added: added.clone() });
+        }
         c.what.apply(name, &mut db)?;
         changes.push(c);
     }
