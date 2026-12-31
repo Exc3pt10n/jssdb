@@ -1,0 +1,57 @@
+# Uses the pages of the platform in a real browser. See docs/platform.md, "Testing the pages".
+name: Browser
+
+on:
+  pull_request:
+    paths: &paths
+      - .github/workflows/browser.yml
+      - Cargo.lock
+      - crates/jssdb-cli/**
+      - crates/jssdb-platform/**
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUSTUP_TOOLCHAIN: "1.101.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build
+        run: cargo build --locked --bin jssdb
+
+      - name: Install the browser
+        working-directory: crates/jssdb-platform/browser
+        run: |
+          npm ci --no-fund --no-audit
+          npx playwright install --only-shell chromium
+
+      - name: Test
+        working-directory: crates/jssdb-platform/browser
+        run: npm test
+
+      # The data are made up, so everything may be shown.
+      - name: Show the pages of failed tests
+        if: failure()
+        working-directory: crates/jssdb-platform/browser
+        run: find results -name error-context.md -exec cat {} + || true

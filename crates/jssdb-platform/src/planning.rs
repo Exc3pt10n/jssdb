@@ -17,7 +17,7 @@ use crate::structure::{Form, Look, conditions};
 use crate::total::Unit;
 use jssdb_persist::Store;
 use jssdb_storage::Database;
-use jssdb_types::{Field, Value};
+use jssdb_types::{Field, Meaning, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -526,7 +526,15 @@ fn number(text: &str, f: &Field) -> Result<i64, String> {
     match csv::value(text, ty, &format) {
         Some(Value::Int64(v)) => Ok(v),
         Some(Value::Null) => Ok(0),
-        _ => Err(format!("'{text}' ist kein Wert vom Typ {}. Dezimalzeichen ist das Komma", ty.name())),
+        _ => {
+            let places = text.trim().rsplit_once(',').map_or(0, |(_, p)| p.len());
+            let hint = match f.meaning {
+                Meaning::Decimal(most) if places > most as usize => format!(". Erlaubt sind höchstens {most} Nachkommastellen"),
+                _ if text.contains('.') => ". Dezimalzeichen ist das Komma".into(),
+                _ => String::new(),
+            };
+            Err(format!("'{text}' ist kein Wert vom Typ {}{hint}", ty.name()))
+        }
     }
 }
 

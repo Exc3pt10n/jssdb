@@ -219,7 +219,8 @@ well, but panics if that fails.
 - **Snapshots stay as they are.** Table files are never modified, and an open file can be read after it was replaced and deleted.
   Clones of a database share what is loaded, also if it is loaded after the clone was made.
 - **Small changes load nothing.** Rows added to or removed from a column that is not in memory are only noted, and applied when it is
-  loaded. So opening with a log, an `INSERT` and a checkpoint do not need the table in memory; a checkpoint reads one column at a time.
+  loaded. So opening with a log, an `INSERT` and a checkpoint do not need the table in memory; a checkpoint reads one column at a time,
+  and one that takes more than an eighth of the memory in pieces.
 - **Memory can be given back.** `Store::release(limit)` forgets the columns that were not used for the longest time, until those
   that are the same in a file take at most `limit` bytes. Older clones keep theirs until they are gone. Columns that were changed while
   they were in memory stay until the next checkpoint, since the file lacks the change. The [server](server.md#limits) and the platform do this
@@ -230,6 +231,12 @@ well, but panics if that fails.
   file, so it is slower. The other backends are not used for it. Every block is checked when it is read, as usual.
 - **Zones of a column in pieces** (the smallest and largest number of every 65,536 rows) are not in the file. The first query that
   filters, joins or groups by a number column reads it once completely to find them. They stay in memory until the file is closed.
+- **What a loader has no room for goes to a temporary file** (`Spool`). The parts of a CSV or Parquet file stay in memory up to two thirds of
+  the room, a third of the memory by default, and all further ones are written as they are. If there are any, text is encoded as `encode_text` would do it, by reading
+  the parts once more, and the columns of the table refer to the parts. `create_table` and `replace_table` then write the table file
+  piece by piece, reading text and columns with NULLs several times. The file has the same bytes as without a limit.
+- **Too many new rows for the log.** If such a table is added to another one, `commit` and `append` do not write its rows to the log, but both
+  tables to a new file, which takes time for the old rows, too.
 - **At most 400 files stay open.** Tables beyond that are read when the database is opened.
 - **Statistics of the optimizer** cover a column from the first query on that reads it.
 

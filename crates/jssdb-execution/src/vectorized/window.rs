@@ -36,13 +36,24 @@ impl<'a> Exec<'a> {
         funcs: &[Windowed],
         input: &'a Node,
     ) -> Result<Vec<Chunk<'a>>> {
-        let types = self.types(input)?;
+        self.windows(self.chunks(input)?, &self.types(input)?, partition, order, funcs)
+    }
+
+    /// The same over columns of these types.
+    pub(super) fn windows(
+        &self,
+        chunks: Vec<Chunk<'a>>,
+        types: &[DataType],
+        partition: &[usize],
+        order: &[SortKey],
+        funcs: &[Windowed],
+    ) -> Result<Vec<Chunk<'a>>> {
         let first = partition.iter().map(|c| SortKey { column: *c, descending: false, nulls_first: false });
         let keys: Vec<_> = first.chain(order.iter().copied()).collect();
         let mut chunks = if keys.is_empty() && !funcs.iter().any(|w| w.func.is_positional()) {
-            self.chunks(input)?
+            chunks
         } else {
-            self.sorted(input, &keys, 0..usize::MAX, &types)?
+            self.sorted(chunks, &keys, 0..usize::MAX, types)?
         };
         let total: usize = chunks.iter().map(|c| c.len).sum();
         // Positions, flags, and one function at a time with its values.

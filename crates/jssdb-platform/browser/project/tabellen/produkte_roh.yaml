@@ -1,0 +1,7 @@
+tabelle: produkte_roh
+art: rohdaten
+datei: daten/produkte.csv
+felder:
+  produkt: text
+  produktname: text
+  gruppe: text

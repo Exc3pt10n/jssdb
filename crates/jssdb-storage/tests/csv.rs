@@ -1,5 +1,5 @@
 //! The CSV loader against a simple one that builds a value per field.
-use jssdb_storage::{Column, CsvOptions, Table, load_csv, read_csv_as, read_csv_as_with, read_csv_with};
+use jssdb_storage::{Column, CsvOptions, Room, Table, load_csv, read_csv_as, read_csv_as_with, read_csv_with};
 use jssdb_types::{DataType, Field, Meaning, Schema, Value, time};
 use std::io::{self, Read};
 
@@ -300,7 +300,7 @@ fn types_from_a_table_and_other_delimiters() {
         let delimiter = [',', ';', '\t', '|'][next() % 4];
         let options = CsvOptions { delimiter: delimiter as u8, header: true, types: Some(&types) };
         let chunk = 1 + next() % 200;
-        let load = |text: &str, o: &CsvOptions| read_csv_as_with(text.as_bytes(), chunk, 2, o).map_err(|e| e.to_string());
+        let load = |text: &str, o: &CsvOptions| read_csv_as_with(text.as_bytes(), chunk, 2, o, Room::default()).map_err(|e| e.to_string());
 
         let names: Vec<String> = want.schema().fields.iter().map(|f| f.name.clone()).collect();
         let text = written(&want, delimiter, &names, &mut next);
@@ -340,4 +340,49 @@ fn what_does_not_fit_the_table_is_refused() {
         assert!(read_csv_as(&b"k\n"[..], &CsvOptions { delimiter, header: true, types: Some(&types) }).is_err());
     }
     assert!(read_csv_as(&b"1\n"[..], &CsvOptions { header: false, ..CsvOptions::default() }).is_err());
+}
+
+/// What there is no room for stays in a temporary file, and is the same.
+#[test]
+fn files_can_be_larger_than_the_room() {
+    let mut next = random(11);
+    for case in 0..60 {
+        let rows = [0, 1, 700, 70_000][case % 4];
+        let mut text = String::from("b:bool?,i:i64,f:f64?,few:utf8?,many:utf8,never:i64?\n");
+        for i in 0..rows {
+            let mut null = |s: String| if next() % 9 == 0 { String::new() } else { s };
+            let (b, f, few) = (null((i % 3 == 0).to_string()), null(format!("{}.5", i % 1000)), null(format!("ü{}", i % 7)));
+            text += &format!("{b},{i},{f},{few},\"text {}\",\n", next() % 100_000);
+        }
+        let options = CsvOptions::default();
+        let load = |bytes| {
+            let room = Room { bytes, dir: None };
+            read_csv_as_with(text.as_bytes(), 1 + 1000 * (case + 1), 3, &options, room).unwrap()
+        };
+        let (mut want, all) = (load(usize::MAX), std::iter::once(0..rows).filter(|_| rows > 0).collect::<Vec<_>>());
+        want.encode_text("t");
+        want.narrow_numbers("t");
+        // Some of it fits.
+        for bytes in [0, 100_000] {
+            let mut got = load(bytes);
+            // Does nothing if they are in the file.
+            got.encode_text("t");
+            got.narrow_numbers("t");
+            assert!(rows < 1000 || got.columns().iter().all(|c| !c.is_loaded()));
+            assert_eq!(got.rows(), rows);
+            for (w, g) in want.columns().iter().zip(got.columns()) {
+                let (from, to) = (next() % (rows + 1), next() % (rows + 1));
+                let (from, to) = (from.min(to), from.max(to));
+                let piece = g.piece(from..to).unwrap();
+                assert!((from..to).step_by(17).all(|r| piece.get(r - from) == w.get(r)));
+                // Reads all of it, with the same dictionary, statistics and zones.
+                assert_eq!(g.may_have_nulls(), w.validity().is_some());
+            }
+            // Without rows there are several ways to write nothing.
+            if rows == 0 {
+                continue;
+            }
+            assert_eq!(contents(&Ok(got.select(&all).unwrap())), contents(&Ok(want.select(&all).unwrap())), "{rows} rows");
+        }
+    }
 }

@@ -84,7 +84,8 @@ function card(title, button, fields, work) {
   form.querySelector("input").focus();
 }
 
-function showLogin() {
+/** With `again` the provider of the company asks for the password in any case, because another person may sit here now. */
+function showLogin(again = false) {
   if (document.body.className === "anmeldung") return;
   document.body.className = "anmeldung";
   // The next person must not find what this one saw or typed.
@@ -94,11 +95,20 @@ function showLogin() {
     document.body.className = "";
     await start();
   });
+  const form = document.querySelector("form.karte");
+  attempt(async () => {
+    const { knopf } = await ask("/api/anmeldung");
+    if (!knopf || !form.isConnected) return;
+    const link = el("a", { href: `/anmeldung/firma${again ? "?neu=ja" : ""}`, textContent: knopf, className: "firma" });
+    // The way back leads to the beginning, so remember the open page.
+    link.addEventListener("click", () => sessionStorage.setItem("jssdb_seite", location.hash));
+    form.before(link);
+  });
 }
 
 $("abmelden").addEventListener("click", () => attempt(async () => {
   await ask("/api/abmelden", {}, true);
-  showLogin();
+  showLogin(true);
   say("Du bist abgemeldet.");
 }));
 
@@ -115,6 +125,9 @@ $("passwort").addEventListener("click", () => {
 
 async function start() {
   app = await ask("/api/app");
+  const before = sessionStorage.getItem("jssdb_seite");
+  sessionStorage.removeItem("jssdb_seite");
+  if (before && !location.hash) history.replaceState(null, "", before);
   showApp();
   await open();
 }
@@ -122,6 +135,7 @@ async function start() {
 /** Everything around the page. */
 function showApp() {
   $("konto").hidden = !app.nutzer;
+  $("passwort").hidden = app.firma;
   $("nutzer").textContent = app.nutzer ?? "";
   $("laden").hidden = !app.laden;
   $("zum_protokoll").hidden = !app.protokoll;
@@ -157,7 +171,15 @@ function showApp() {
 
 /** Which page the address names, and what `app` says about it. */
 function place() {
-  let [kind, name, ...more] = location.hash.slice(1).split("/").map(decodeURIComponent);
+  const plain = (part) => {
+    try {
+      return decodeURIComponent(part);
+    } catch {
+      // A damaged address. As it stands it names no page, and everything else goes on.
+      return part;
+    }
+  };
+  let [kind, name, ...more] = location.hash.slice(1).split("/").map(plain);
   if (!name) [kind, name] = app.uebersichten.length ? ["uebersicht", app.uebersichten[0][0]] : app.berichte.length ? ["bericht", app.berichte[0][0]] : ["planung", app.planungen[0]?.name];
   const entry = kind === "planung" ? app.planungen.find((p) => p.name === name) : app[kind === "bericht" ? "berichte" : "uebersichten"].find(([n]) => n === name);
   return { kind, name, more, entry };
@@ -943,7 +965,7 @@ function showMask(at, m, unasked = false) {
     return line;
   });
   foldable(m.daten.map((d, i) => [lines[i], d]), m.hierarchie, m.struktur);
-  const bottom = el("tr", {}, ...m.zeilen.map((_, i) => el("th", { className: "summe links", textContent: i ? "" : "Summe" })));
+  const bottom = el("tr", {}, ...m.zeilen.map((_, i) => el("th", { scope: "row", className: "summe links", textContent: i ? "" : "Summe" })));
   const every = m.zeilen.map(() => ALL);
   m.summen.forEach((cell, column) => bottom.append(field(cell, m.spalte ? [...every, m.werte[column]] : every, m.daten.length, column)));
   if (m.spalte) bottom.append(field(m.gesamt, [...every, ALL], m.daten.length, m.summen.length));

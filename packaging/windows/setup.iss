@@ -68,7 +68,7 @@ const
   Umgebung = 'Environment';
 
 var
-  Neu, Geprueft: Boolean;
+  Neu, Geprueft, Startet: Boolean;
 
 { Einmal entscheiden, bevor die erste Datei kopiert ist: Einem Projekt, das es schon gibt, wird nichts hinzugefügt. }
 function BeispielNeu: Boolean;
@@ -134,6 +134,29 @@ begin
     Result := RegWriteExpandStringValue(HKCU, Umgebung, 'Path', Pfad);
 end;
 
+{ Startet das Programm auf diesem Rechner überhaupt? Sonst merkt man es erst später, in AICA. }
+procedure StartPruefen;
+var
+  Code: Integer;
+  Grund: String;
+begin
+  if not Exec(ExpandConstant('{app}\bin\jssdb.exe'), 'version', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Grund := SysErrorMessage(Code)
+  else if Code <> 0 then
+    Grund := 'Code ' + Format('%x', [Code]);
+  Startet := Grund = '';
+  Log('jssdb version: ' + Grund);
+  if not Startet then
+    SuppressibleMsgBox('JSSDB wurde kopiert, startet auf diesem Rechner aber nicht (' + Grund + ').'#13#10#13#10 +
+      'So ist es nicht benutzbar. Bitte melde diesen Text und deinstalliere JSSDB wieder.', mbCriticalError, MB_OK, IDOK);
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and not Startet then
+    WizardForm.FinishedLabel.Caption := 'JSSDB startet auf diesem Rechner nicht und ist so nicht benutzbar.';
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
@@ -141,6 +164,8 @@ begin
   if (CurStep = ssPostInstall) and not SuchpfadSetzen(True) then
     SuppressibleMsgBox('Der Suchpfad (Path) ließ sich nicht ändern. Trage dort bitte selbst ein: ' + ExpandConstant('{app}\bin'),
       mbError, MB_OK, IDOK);
+  if CurStep = ssPostInstall then
+    StartPruefen;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

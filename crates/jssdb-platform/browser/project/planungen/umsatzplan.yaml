@@ -1,0 +1,7 @@
+planung: umsatzplan
+titel: Umsatzplan
+basis: verkauf
+merkmale: [region, produkt, monat]
+kennzahl: umsatz
+versionen: [plan]
+freigabe: vier_augen

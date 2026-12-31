@@ -9,6 +9,7 @@ mod group;
 mod join;
 mod pack;
 mod sort;
+mod spill;
 mod states;
 mod stream;
 mod window;
@@ -57,12 +58,14 @@ pub struct VectorOptions {
     batch: usize,
     threads: usize,
     simd: SimdLevel,
+    /// See `with_spill`.
+    spill: Option<usize>,
 }
 
 impl Default for VectorOptions {
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        VectorOptions { batch: BATCH, threads, simd: SimdLevel::detect() }
+        VectorOptions { batch: BATCH, threads, simd: SimdLevel::detect(), spill: None }
     }
 }
 
@@ -73,6 +76,11 @@ impl VectorOptions {
     /// Upper bound on worker threads for one query.
     pub fn with_threads(self, threads: usize) -> Self {
         VectorOptions { threads: threads.max(1), ..self }
+    }
+    /// Use temporary files even if there is enough memory, and let each worker keep only about so
+    /// many bytes before it writes them. For tests.
+    pub fn with_spill(self, share: usize) -> Self {
+        VectorOptions { spill: Some(share), ..self }
     }
     /// The share of the threads for one of `running` queries, at least one thread.
     pub fn split(self, running: usize) -> Self {
@@ -937,6 +945,8 @@ enum Source<'a> {
     /// The build rows of a flipped join that found a match, or those that did not. The
     /// latter come with NULLs for these columns.
     Marked { table: Arc<JoinTable<'a>>, matched: bool, nulls: Vec<Option<DataType>> },
+    /// What did not fit into memory. One partition takes the place of one morsel.
+    Parts(Arc<dyn spill::Parts<'a> + 'a>),
 }
 
 enum Op<'a> {
@@ -1046,6 +1056,7 @@ impl<'a> Pipeline<'a> {
             Source::Table { rows, .. } => rows.div_ceil(batch),
             Source::Chunks { batches, .. } => batches.len(),
             Source::Marked { table, .. } => table.marks().len().div_ceil(batch),
+            Source::Parts(p) => p.count() * MORSEL_BATCHES,
         }
     }
 
@@ -1070,6 +1081,7 @@ impl<'a> Pipeline<'a> {
         }
         let unused = || Vector { data: Data::Unused, valid: None };
         let (len, cols) = match &self.source {
+            Source::Parts(_) => unreachable!("they are run as a whole"),
             Source::Marked { table, matched, nulls } => return Ok(table.marked(i * batch, batch, *matched, nulls)),
             Source::Table { cols, rows, .. } => {
                 let (start, len) = (i * batch, batch.min(rows - i * batch));
@@ -1099,6 +1111,13 @@ impl<'a> Pipeline<'a> {
                 return Ok(());
             }
             cancel.check()?;
+            if let Source::Parts(p) = &self.source {
+                p.run(begin / MORSEL_BATCHES, o, &mut |b| {
+                    cancel.check()?;
+                    self.apply(0, b, o, cancel, sink)
+                })?;
+                continue;
+            }
             for i in begin..(begin + MORSEL_BATCHES).min(total) {
                 if let Some(b) = self.read(i, o, &mut window)? {
                     self.apply(0, b, o, cancel, sink)?;
@@ -1236,6 +1255,7 @@ fn cover(a: (i64, i64), b: (i64, i64)) -> (i64, i64) {
     (a.0.min(b.0), a.1.max(b.1))
 }
 
+#[derive(Clone, Copy)]
 struct Exec<'a> {
     plan: &'a ValidatedPlan,
     db: &'a Database,
@@ -1245,8 +1265,11 @@ struct Exec<'a> {
     opts: VectorOptions,
     /// To be checked in every long loop, about once per morsel.
     cancel: &'a Cancel,
+    /// Write to disk what does not fit into memory.
+    spill: bool,
 }
 
+/// First everything in memory, which is fastest. If that is not enough, again and with temporary files.
 pub fn run(
     plan: &ValidatedPlan,
     db: &Database,
@@ -1255,7 +1278,16 @@ pub fn run(
     opts: VectorOptions,
     cancel: &Cancel,
 ) -> Result<Vec<Vec<Value>>> {
-    let exec = Exec { plan, db, streamed, memory, opts, cancel };
+    let exec = Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some() };
+    match exec.run() {
+        Err(Error::ResourceLimit(_)) if !exec.spill && memory.has_refused() => Exec { spill: true, ..exec }.run(),
+        done => done,
+    }
+}
+
+/// The rows of a plan.
+fn rows(exec: &Exec) -> Result<Vec<Vec<Value>>> {
+    let (plan, memory, cancel) = (exec.plan, exec.memory, exec.cancel);
     if let Node::Sort { .. } | Node::Limit { .. } = plan.root() {
         return Ok(exec.rows(plan.root())?.0);
     }
@@ -1312,6 +1344,10 @@ fn parallel<T: Send>(threads: usize, f: impl Fn(usize) -> Result<T> + Sync) -> R
 }
 
 impl<'a> Exec<'a> {
+    fn run(&self) -> Result<Vec<Vec<Value>>> {
+        rows(self)
+    }
+
     fn schema(&self, node: &Node) -> Result<Schema> {
         node_schema(node, self.plan, self.db)
     }
@@ -1365,6 +1401,10 @@ impl<'a> Exec<'a> {
                 on.iter().for_each(|(a, b)| (l[*a], r[*b]) = (true, true));
                 let mut all = self.pipelines(left, &l)?;
                 let build = self.pipelines(right, &r)?;
+                if self.spill && !on.is_empty() {
+                    let sides = (keep(&lt, &l), keep(&rt, &r));
+                    return self.rejoin((*kind, condition.as_ref()), on, (all, build), sides, (probe_types, build_types));
+                }
                 if *kind != JoinKind::Inner && self.flip_pays(&all, &build)? {
                     let swapped: Vec<_> = on.iter().map(|(a, b)| (*b, *a)).collect();
                     let rows = self.input_rows(&build);
@@ -1382,6 +1422,13 @@ impl<'a> Exec<'a> {
             Node::Union { inputs } => {
                 let all = inputs.iter().map(|n| self.pipelines(n, used)).collect::<Result<Vec<_>>>()?;
                 Ok(all.into_iter().flatten().collect())
+            }
+            Node::Aggregate { keys, aggs, input } if self.spill && !keys.is_empty() => {
+                let (shape, input) = self.shape(node, keys, aggs, input)?;
+                self.regroup(shape, &input)
+            }
+            Node::Window { partition, order, funcs, input } if self.spill && !partition.is_empty() => {
+                self.rewindow(partition, order, funcs, input)
             }
             Node::Aggregate { .. } | Node::Window { .. } | Node::Sort { .. } | Node::Limit { .. } => {
                 Ok(vec![Pipeline::chunks(self.gather(node, used)?, self.opts.batch)])
@@ -1402,10 +1449,11 @@ impl<'a> Exec<'a> {
     /// `chunks`, but columns not in `used` may be missing.
     fn gather(&self, node: &'a Node, used: &[bool]) -> Result<Vec<Chunk<'a>>> {
         match node {
-            Node::Aggregate { keys, aggs, input } => self.aggregate(node, keys, aggs, input),
-            Node::Window { partition, order, funcs, input } => self.window(partition, order, funcs, input),
+            Node::Aggregate { keys, aggs, input } if !self.spill || keys.is_empty() => self.aggregate(node, keys, aggs, input),
+            Node::Window { partition, order, funcs, input } if !self.spill || partition.is_empty() => self.window(partition, order, funcs, input),
             Node::Sort { .. } | Node::Limit { .. } => self.sorted_chunks(node),
-            Node::Scan { .. } | Node::Filter { .. } | Node::Project { .. } | Node::Join { .. } | Node::Union { .. } => {
+            Node::Scan { .. } | Node::Filter { .. } | Node::Project { .. } | Node::Join { .. } | Node::Union { .. }
+            | Node::Aggregate { .. } | Node::Window { .. } => {
                 let types: Vec<_> = self.types(node)?.into_iter().zip(used).map(|(t, u)| u.then_some(t)).collect();
                 let parts = self.fold(&self.pipelines(node, used)?, || self.collector(&types))?;
                 let chunk = |p: Collect<'a>| Chunk {
@@ -1458,7 +1506,11 @@ impl<'a> Exec<'a> {
 
     /// The rows that the pipelines read, rounded up to whole batches.
     fn input_rows(&self, pipelines: &[Pipeline<'a>]) -> usize {
-        pipelines.iter().map(|p| p.batches(self.opts.batch) * self.opts.batch).sum()
+        let rows = |p: &Pipeline| match &p.source {
+            Source::Parts(p) => p.rows(),
+            _ => p.batches(self.opts.batch) * self.opts.batch,
+        };
+        pipelines.iter().map(rows).sum()
     }
 
     /// Bounds of an integer output column, if they are easy to tell.

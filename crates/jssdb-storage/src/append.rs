@@ -48,7 +48,7 @@ fn extend_zones<'a, T: Copy + 'a>(
 
 impl Values {
     /// The text of a utf8 column; `None` for NULL.
-    pub(crate) fn text(&self, row: usize) -> Option<&str> {
+    pub fn text(&self, row: usize) -> Option<&str> {
         if self.validity.as_ref().is_some_and(|v| !get_bit(v, row)) {
             return None;
         }
@@ -185,9 +185,14 @@ impl Table {
     /// amortised time proportional to `more`. That holds for a clone, too, which shares the values with the
     /// table it comes from: only bitmaps are copied, that is one bit per row of a bool column or one with NULLs. If the
     /// table and its clone are both appended to, the second one has to copy all values once.
+    ///
+    /// If columns of `more` are not in memory, they stay where they are, and the table refers to them.
     pub fn append(&mut self, more: &Table) -> Result<()> {
         self.check_append(more)?;
-        more.load()?;
+        if more.is_elsewhere() {
+            *self = self.followed_by(more)?;
+            return Ok(());
+        }
         let threads = if self.columns.iter().all(|c| !c.is_loaded() || c.has_room(more.rows)) { 1 } else { self.copy_threads() };
         parallel::map(self.columns.iter_mut().zip(&more.columns), threads, |(a, b)| a.append(b));
         self.rows += more.rows;

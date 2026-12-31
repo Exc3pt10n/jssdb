@@ -16,6 +16,8 @@ pub struct Fresh<'a> {
     pub name: &'a str,
     pub ty: Type,
     pub values: HashSet<String>,
+    /// The `Merkmal` that it is already. Then only one with `Stammdaten` says more.
+    pub is: Option<&'a str>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -27,6 +29,8 @@ pub struct Match {
     pub similar_names: bool,
     /// The types differ, and the values are equal without the zeros in front.
     pub other_type: bool,
+    /// How long all values of the `Merkmal` are, if this one lacks the zeros in front.
+    pub length: Option<usize>,
     /// Names and values both say so.
     pub certain: bool,
 }
@@ -43,8 +47,13 @@ pub fn matches(p: &Project, columns: &[Fresh]) -> Vec<Option<Match>> {
     }
     let known = known(p);
     let mut out: Vec<Option<Match>> = columns.iter().map(|c| {
-        let all = known.iter().filter_map(|(of, there)| compare(c, of, p.traits.get(of)?.ty, there.as_ref()));
-        all.max_by_key(|m| (m.certain, m.values.map_or(0, |(a, b, both)| both * 1000 / a.min(b).max(1)), m.similar_names))
+        let master = |of: &str| p.traits.get(of).is_some_and(|t| t.master.is_some());
+        let fits = |of: &str| c.is.is_none_or(|is| is != of && master(of));
+        let all = known.iter().filter(|(of, _)| fits(of)).filter_map(|(of, there)| compare(c, of, p.traits.get(of)?.ty, there.as_ref()));
+        // One that lists its things says more than one where all kinds of them stand.
+        let all = all.filter(|m| c.is.is_none() || m.values.is_some());
+        all.max_by_key(|m| (m.certain, m.values.map_or(0, |(a, b, both)| both * 1000 / a.min(b).max(1)), m.similar_names, master(&m.of),
+            std::cmp::Reverse(m.values.map_or(0, |v| v.1))))
     }).collect();
     // Two columns for one Merkmal play different roles, such as sender and receiver.
     for i in 0..out.len() {
@@ -60,7 +69,7 @@ fn compare(c: &Fresh, of: &str, ty: Type, there: Option<&HashSet<String>>) -> Op
     let similar_names = similar(c.name, of);
     let other_type = c.ty != ty;
     let Some(there) = there.filter(|t| !t.is_empty() && !c.values.is_empty()) else {
-        return (similar_names && !other_type).then(|| Match { of: of.into(), values: None, similar_names, other_type, certain: false });
+        return (similar_names && !other_type).then(|| Match { of: of.into(), values: None, similar_names, other_type, length: None, certain: false });
     };
     let bare = |s: &HashSet<String>| -> HashSet<String> { s.iter().map(|v| v.trim_start_matches('0').to_string()).collect() };
     let both: Vec<String> = if other_type {
@@ -77,13 +86,22 @@ fn compare(c: &Fresh, of: &str, ty: Type, there: Option<&HashSet<String>>) -> Op
         true => most_equal || !both.is_empty() || least < ENOUGH,
         false => most_equal && telling,
     };
+    let mut lengths = there.iter().map(|v| v.chars().count());
+    let length = lengths.next().filter(|l| other_type && ty == Type::TEXT && lengths.all(|o| o == *l) && c.values.iter().any(|v| v.chars().count() < *l));
     found.then(|| Match {
         of: of.into(),
         values: Some((c.values.len(), there.len(), both.len())),
         similar_names,
         other_type,
+        length,
         certain: similar_names && most_equal && !other_type,
     })
+}
+
+/// Whether nearly all of these texts are values of a `Merkmal` just as they are written.
+pub fn are_values_of(p: &Project, of: &str, texts: &[&str]) -> bool {
+    let all: HashSet<&str> = texts.iter().map(|t| t.trim()).collect();
+    known(p).remove(of).flatten().is_some_and(|there| !all.is_empty() && all.iter().filter(|t| there.contains(**t)).count() * 10 >= all.len() * 9)
 }
 
 /// Whether names differ only in their ending and in parts such as `nr`.
@@ -208,7 +226,7 @@ mod tests {
     fn values_decide() {
         let set = |v: &[&str]| v.iter().map(|v| v.to_string()).collect::<HashSet<_>>();
         let check = |name, ty, here: &[&str], ty_there, there: &[&str]| {
-            compare(&Fresh { name, ty, values: set(here) }, "kunde", ty_there, Some(&set(there))).map(|m| m.certain)
+            compare(&Fresh { name, ty, values: set(here), is: None }, "kunde", ty_there, Some(&set(there))).map(|m| m.certain)
         };
         let k = ["K1", "K2", "K3", "K4"];
         assert_eq!(check("kunden_nr", Type::TEXT, &k, Type::TEXT, &k[1..]), Some(true));

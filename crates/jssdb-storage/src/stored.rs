@@ -315,6 +315,13 @@ impl Column {
         }
     }
 
+    /// See `Source::rest`.
+    pub fn rest(&self) {
+        if let Some(o) = self.origin() {
+            o.source.rest();
+        }
+    }
+
     /// The dictionary that this column has in its file, which need not have the texts of `stored_added`.
     pub fn stored_dictionary(&self) -> std::result::Result<Option<&Dictionary>, LoadError> {
         let Some(o) = self.origin() else { return Ok(None) };
@@ -346,6 +353,14 @@ impl Column {
             out.push((&a.zones, covered(places.start.max(o.rows) - o.rows..places.end - o.rows)));
         }
         Ok(out)
+    }
+
+    /// Whether there can be NULLs, without reading anything.
+    pub fn may_have_nulls(&self) -> bool {
+        match &self.held {
+            Held::Stored(s) if s.loaded.get().is_none() => s.origin.nullable,
+            _ => self.validity.is_some(),
+        }
     }
 
     /// Whether there are NULLs. Loads the values only if they are allowed.
@@ -488,6 +503,9 @@ impl Database {
     /// they may load everything.
     pub fn set_room(&mut self, bytes: usize) {
         self.room = bytes;
+    }
+    pub fn room(&self) -> usize {
+        self.room
     }
 
     /// Like `load_for`, but leave the largest columns alone if there is not enough room for all. The query must read

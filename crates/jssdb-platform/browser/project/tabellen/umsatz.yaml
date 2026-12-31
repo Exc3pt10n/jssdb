@@ -1,0 +1,8 @@
+tabelle: umsatz
+art: bestand
+schluessel: [region, produkt, monat]
+felder: []
+kennzahlen:
+  umsatz: {typ: "dezimal(15,2)", aktualisieren: ueberschreiben, einheit: EUR, bezeichnung: Umsatz}
+  marge: {typ: "dezimal(15,2)", aktualisieren: ueberschreiben, einheit: EUR, bezeichnung: Marge}
+aus: umrechnungen/umsatz.sql

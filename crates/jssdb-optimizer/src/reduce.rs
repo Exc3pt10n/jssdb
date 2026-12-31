@@ -17,7 +17,7 @@ use jssdb_types::{DataType, Result, Schema};
 use std::collections::HashMap;
 
 /// Work per row compared with reading or probing one.
-const BUILD: f64 = 4.0;
+pub(crate) const BUILD: f64 = 4.0;
 const GROUP: f64 = 5.0;
 const SORT: f64 = 10.0;
 /// Per node of an expression, and for a function of texts.
@@ -394,7 +394,7 @@ fn with_side(join: &Node, side: Node, to_right: bool) -> Node {
     n
 }
 
-fn inputs(n: &Node) -> Vec<&Node> {
+pub(crate) fn inputs(n: &Node) -> Vec<&Node> {
     match n {
         Node::Scan { .. } => vec![],
         Node::Join { left, right, .. } => vec![left, right],

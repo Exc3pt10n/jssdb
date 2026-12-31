@@ -1,9 +1,9 @@
 //! The narrow way to the database: SQL text in, rows out. Everything else of the platform goes
 //! through here, so that another database could take its place.
 
-use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with};
+use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, execute_with, share};
 use jssdb_jqir::{AggFunc, Aggregate, Expr, JoinKind, Node, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
-use jssdb_optimizer::{Statistics, rewrite};
+use jssdb_optimizer::{Statistics, repeated, rewrite};
 use jssdb_sql::{SqlError, Statement};
 use jssdb_storage::{Database, Table};
 use jssdb_types::{Cancel, DataType, Error, Field, Value};
@@ -26,8 +26,9 @@ const MIN_ROWS: usize = 20_000;
 /// date or belong to a table of the same name in another project.
 static STATISTICS: RwLock<Option<Statistics>> = RwLock::new(None);
 
-/// A faster plan with the same result, if the query joins large tables. Other queries gain nothing.
-fn improve(plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> jssdb_types::Result<Option<ValidatedPlan>> {
+/// A faster plan with the same result, if the query joins large tables, and parts that occur in it
+/// more than once. Other queries gain nothing.
+fn improve(plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> jssdb_types::Result<Option<(ValidatedPlan, Vec<Node>)>> {
     let mut large = false;
     plan.root().each_scan(&mut |table, _| large |= db.table(table).is_some_and(|t| t.rows() >= MIN_ROWS));
     if !large || !plan.plan().recursions.is_empty() || !joins(plan.root()) {
@@ -64,7 +65,11 @@ fn improve(plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> jssdb_types:
         drop(all);
         known = STATISTICS.read().unwrap_or_else(PoisonError::into_inner);
     }
-    Ok(known.as_ref().map(|s| rewrite(plan, db, s)))
+    Ok(known.as_ref().map(|s| {
+        let better = rewrite(plan, db, s);
+        let parts = repeated(&better, db, s);
+        (better, parts)
+    }))
 }
 
 fn joins(n: &Node) -> bool {
@@ -81,6 +86,14 @@ fn joins(n: &Node) -> bool {
     }
 }
 
+fn run_shared(plan: &ValidatedPlan, parts: &[Node], db: &Database, cancel: &Cancel) -> jssdb_types::Result<QueryResult> {
+    let backend = Backend::Vectorized(VectorOptions::default());
+    match share(plan, parts, db, backend, Limits::default(), cancel)? {
+        Some((rest, db)) => execute_plan(&rest, &db, cancel),
+        None => execute_plan(plan, db, cancel),
+    }
+}
+
 /// Run a query.
 pub fn query(sql: &str, db: &Database) -> Result<QueryResult, String> {
     query_within(sql, db, &Cancel::new())
@@ -91,7 +104,7 @@ pub fn query_within(sql: &str, db: &Database, cancel: &Cancel) -> Result<QueryRe
     let q = jssdb_sql::compile(sql, db).map_err(|e| e.to_string())?;
     let plan = validate(q.plan.clone(), db).map_err(|e| e.to_string())?;
     let better = improve(&plan, db, cancel).map_err(|e| e.to_string())?;
-    let mut r = match better.as_ref().map(|p| execute_plan(p, db, cancel)) {
+    let mut r = match better.map(|(p, parts)| run_shared(&p, &parts, db, cancel)) {
         // The plan may take more memory than the one that was asked for.
         None | Some(Err(Error::ResourceLimit(_))) => execute_plan(&plan, db, cancel),
         Some(r) => r,
@@ -158,6 +171,32 @@ pub fn origins(sql: &str, db: &Database) -> Option<Origins> {
     let names = plan.output_schema().fields.iter().map(|f| f.name.clone());
     let tables = q.plan.tables.iter().map(|t| t.0.clone()).filter(|t| !t.is_empty()).collect();
     Some(Origins { columns: names.zip(found).collect(), rows: t.rows, tables })
+}
+
+/// The columns of a query that computes each row from one row of the only table it reads, in the same
+/// order: with the column of the table where it only passes that on. `None` for all other queries.
+pub fn row_by_row(sql: &str, db: &Database) -> Option<Vec<(String, Option<String>)>> {
+    fn node(n: &Node, db: &Database) -> Option<Vec<Option<String>>> {
+        match n {
+            Node::Scan { table, columns } => {
+                let fields = &db.table(table)?.schema().fields;
+                Some(columns.iter().map(|c| fields.get(*c).map(|f| f.name.clone())).collect())
+            }
+            Node::Filter { input, .. } => node(input, db),
+            Node::Project { exprs, input } => {
+                let from = node(input, db)?;
+                Some(exprs.iter().map(|(_, e)| if let Expr::Column(c) = e { from.get(*c)?.clone() } else { None }).collect())
+            }
+            _ => None,
+        }
+    }
+    let q = jssdb_sql::compile(sql, db).ok()?;
+    if !q.plan.recursions.is_empty() {
+        return None;
+    }
+    let found = node(&q.plan.root, db)?;
+    let plan = validate(q.plan, db).ok()?;
+    Some(plan.output_schema().fields.iter().map(|f| f.name.clone()).zip(found).collect())
 }
 
 struct Tracer<'a> {
@@ -327,6 +366,21 @@ mod improved {
     }
 
     #[test]
+    fn a_part_that_is_used_twice_is_computed_once() {
+        let db = sales(3);
+        let sql = "WITH m AS (SELECT product, country, SUM(amount) AS total FROM sales GROUP BY product, country) \
+            SELECT a.product, a.total, b.total AS other FROM m AS a LEFT JOIN m AS b ON b.product = a.product AND b.country = 2 \
+            WHERE a.country = 1 ORDER BY a.product, a.total";
+        let plan = validate(jssdb_sql::compile(sql, &db).unwrap().plan, &db).unwrap();
+        let (better, parts) = improve(&plan, &db, &Cancel::new()).unwrap().unwrap();
+        assert_eq!(parts.len(), 1);
+        let want = execute_plan(&plan, &db, &Cancel::new()).unwrap().rows;
+        assert!(want.len() > 40);
+        assert_eq!(run_shared(&better, &parts, &db, &Cancel::new()).unwrap().rows, want);
+        assert_eq!(query(sql, &db).unwrap().rows, want);
+    }
+
+    #[test]
     fn reports_over_master_data_stay_the_same() {
         let star = |filter: &str| {
             format!(
@@ -342,7 +396,7 @@ mod improved {
             let db = sales(shift);
             for f in filters {
                 let plan = validate(jssdb_sql::compile(&star(f), &db).unwrap().plan, &db).unwrap();
-                let better = improve(&plan, &db, &Cancel::new()).unwrap().unwrap();
+                let (better, _) = improve(&plan, &db, &Cancel::new()).unwrap().unwrap();
                 assert_eq!(better.output_schema(), plan.output_schema());
                 let run = |p| execute_plan(p, &db, &Cancel::new()).unwrap().rows;
                 assert_eq!(run(&better), run(&plan), "{f}");

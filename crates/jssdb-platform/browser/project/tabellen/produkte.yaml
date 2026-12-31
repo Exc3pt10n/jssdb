@@ -1,0 +1,5 @@
+tabelle: produkte
+art: bestand
+schluessel: [produkt]
+felder: [produktname, gruppe]
+aus: umrechnungen/produkte.sql

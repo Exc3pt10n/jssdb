@@ -1,6 +1,7 @@
 //! Turns deliveries into the tables of the model. Everything is computed first and stored last, in
 //! one step. A table takes in only new deliveries as long as nothing else has changed that it depends on.
 
+use self::stream::{AllPositions, Known, POSITIONS, load_stream, position_rows, read_positions};
 use crate::check::{broken_sql, columns, guides};
 use crate::csv;
 use crate::database::{query, rows_for};
@@ -9,7 +10,7 @@ use crate::report::add;
 use crate::source::{self, Found};
 use crate::steps::{self, Progress, STEPS, Work, origin};
 use crate::connect::{Links, rows};
-use crate::model::{Journal, Kind, Origin, Planning, Project, Since, Table, Type, Update};
+use crate::model::{Journal, Kind, Origin, Planning, Project, Since, Table, Topic, Type, Update};
 use jssdb_persist::Store;
 use jssdb_storage::Table as Stored;
 use jssdb_storage::Database;
@@ -18,6 +19,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
+
+pub mod stream;
 
 /// Columns that `Rohdaten` have besides those of the file.
 pub const DELIVERY: &str = "ladung";
@@ -31,6 +34,16 @@ pub const ERRORS: &str = "plattform_fehler";
 
 /// Part of every definition. Raise it when the same model leads to other content than before.
 const RULES: u32 = 1;
+
+/// Whether a table becomes the same from several deliveries of a stream at once as from one after the other.
+fn any_number_at_once(raw: &Table, t: &Table, sql: &str, db: &Database) -> bool {
+    let Some(columns) = crate::database::row_by_row(sql, db) else { return false };
+    let numbered = |from: &String| raw.fields.iter().any(|f| f.name == *from && f.message == Some(crate::stream::About::Number));
+    t.order.as_ref().is_none_or(|(o, _)| columns.iter().any(|(name, from)| name == o && from.as_ref().is_some_and(numbered)))
+}
+
+/// So many rows of a stream are computed at once.
+const AT_ONCE: usize = 1 << 20;
 
 /// A larger log is folded into table files after a run.
 pub const MAX_LOG: u64 = 64 << 20;
@@ -161,7 +174,7 @@ type Bases = BTreeMap<String, Basis>;
 /// Load the tables of the platform itself. Reading them cannot fail from then on. They are small, and
 /// asking again costs nothing.
 pub fn load_own(db: &Database) -> Result<(), String> {
-    let own = [STATE, ERRORS, crate::runs::RUNS, STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS];
+    let own = [STATE, ERRORS, POSITIONS, crate::runs::RUNS, STEPS, crate::locks::LOCKS, crate::review::COMMENTS, crate::review::STEPS];
     own.iter().filter_map(|n| db.table(n)).try_for_each(|t| t.load().map_err(storage))
 }
 
@@ -197,6 +210,9 @@ fn definition(t: &Table, schema: &[Field]) -> String {
     if let Some(o) = &t.origin {
         // How far to go back changes nothing in what is there.
         text += &format!(" {:?}", (&o.source, &o.sql.1, o.since.as_ref().map(|s| &s.field)));
+        if let Some(topic) = &o.topic {
+            text += &format!(" {:?} {:?}", topic, t.fields.iter().map(|f| &f.message).collect::<Vec<_>>());
+        }
     }
     if t.turn.is_some() || t.fields.iter().any(|f| f.from_name) {
         text += &format!(" {:?}", (&t.turn, t.fields.iter().map(|f| f.from_name).collect::<Vec<_>>()));
@@ -310,11 +326,14 @@ pub fn fits(changes: &[Change], db: &Database) -> bool {
 }
 
 /// Add a delivery to the `Rohdaten`, if it is new, and follow changes of the model.
+#[allow(clippy::too_many_arguments)]
 fn load_raw(
     p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, links: &mut Links,
+    positions: &mut AllPositions,
 ) -> Result<Change, String> {
     let mut notes = Notes::default();
     let mut c = match &t.origin {
+        Some(o) if let Some(topic) = &o.topic => load_stream(p, (name, t), o, topic, old, &mut notes, Known { bases, errors, links, positions })?,
         Some(o) => load_from_database(p, name, t, o, old, bases, errors, &mut notes, links)?,
         None => load_delivery(p, name, t, old, bases, errors, &mut notes)?,
     };
@@ -994,7 +1013,17 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         None => new.push(rows_for(name, &names, sql, &input).map_err(wrong)?),
         Some((r, source)) => {
             let done = last.map_or(0, |b| b.delivery);
-            for (rows, ..) in deliveries(source)?.into_iter().filter(|d| d.1 > done) {
+            let mut all: Vec<_> = deliveries(source)?.into_iter().filter(|d| d.1 > done).map(|d| d.0).collect();
+            // Where one ends says only when somebody looked, and there can be thousands of them. Together they
+            // must yield the same as one by one.
+            if p.tables[r].origin.as_ref().is_some_and(|o| o.topic.is_some()) && any_number_at_once(&p.tables[r], t, sql, &input) {
+                all.dedup_by(|next, whole| {
+                    let fits = whole.end == next.start && next.end - whole.start <= AT_ONCE;
+                    whole.end = if fits { next.end } else { whole.end };
+                    fits
+                });
+            }
+            for rows in all {
                 input.insert(r, source.select(&[rows]).map_err(storage)?);
                 new.push(rows_for(name, &names, sql, &input).map_err(wrong)?);
             }
@@ -1053,6 +1082,8 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     let mut bases = stored.clone();
     let known_errors = read_errors(&db);
     let mut errors = known_errors.clone();
+    let known_positions = read_positions(&db);
+    let mut positions = known_positions.clone();
     // Another version than any before, and no known content.
     let anew = |b: &mut Basis| *b = Basis { definition: String::new(), version: b.version + 1, ..b.clone() };
     match load {
@@ -1065,7 +1096,7 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     let mut links = Links::of(&p.root);
     let mut raw: Vec<_> = p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw).collect();
     if load == Load::Quick {
-        raw.retain(|(name, t)| t.origin.as_ref().is_some_and(|o| o.since.is_some()) || !is_present(p, name, t, &db, &bases));
+        raw.retain(|(name, t)| t.origin.as_ref().is_some_and(|o| o.is_quick()) || !is_present(p, name, t, &db, &bases));
     }
     if let Load::Area(area) = load {
         let ours = |name: &str| p.area("tabellen", name).unwrap_or(crate::area::SHARED) == area;
@@ -1075,7 +1106,7 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     progress.begin(raw.len() + order.len());
     for (name, t) in raw {
         progress.start(name, origin(t));
-        let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links)?;
+        let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links, &mut positions)?;
         progress.done(&mut c);
         c.what.apply(name, &mut db)?;
         changes.push(c);
@@ -1121,6 +1152,9 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     if errors != known_errors || db.table(ERRORS).is_none() {
         let rows: Vec<_> = errors.into_values().flatten().collect();
         changes.push(own_table(ERRORS, error_schema(), &rows, &db, "aussortierte Zeilen")?);
+    }
+    if positions != known_positions {
+        changes.push(own_table(POSITIONS, stream::schema(), &position_rows(&positions), &db, "merkt sich, was gelesen ist")?);
     }
     if bases != stored {
         changes.push(own_table(STATE, state_schema(), &base_rows(&bases), &db, "merkt sich, was verarbeitet ist")?);

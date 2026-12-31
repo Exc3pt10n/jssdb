@@ -13,6 +13,7 @@ mod learner;
 mod reduce;
 mod reorder;
 mod rewrite;
+mod shared;
 mod stats;
 mod strict;
 mod telemetry;
@@ -25,6 +26,7 @@ pub use cost::{
 pub use estimate::{ColumnUse, Estimate, estimate, q_error, unpruned_features};
 pub use learner::{Candidate, ChangeReason, Choice, Decision, Learner, LearnerConfig, Loaded, Outcome, PolicyChange};
 pub use rewrite::{rewrite, rewrite_eagerly};
+pub use shared::{repeated, repeated_eagerly};
 pub use stats::{CollectionCost, ColumnStatistics, Statistics, TableStatistics};
 pub use telemetry::{LoadReport, MAX_LINE_BYTES, MAX_USES, Record, TelemetryLog};
 

@@ -83,6 +83,10 @@ Queries are followed column by column. A column in a condition or in a join deci
 
 It only adds lines to files and prints each of them under `Ergänzt:`. If the model would have mistakes afterwards, everything stays as it was, and a question says what to add by hand. That is also so for queries that sum up, because only a person knows how the new column goes along. A delivery in `daten/` is never replaced. `--name` with another name leads to a model of its own.
 
+Numbers of things can look different in each file. If a column is called like a known `Merkmal` of the type `text` and holds its values, it is read as text too, even if they all look like numbers. If the zeros in front are missing, `1101` for `00001101`, the question names the `LPAD` that puts them there. Among several `Merkmale` with the same values, the one with `stammdaten` is meant.
+
+Headings such as `Bezeichnung`, `Name` or `Kommentar` do not say what they belong to. They become `artikel_bezeichnung` in a table `artikel`, so nobody takes the names of two different things for the same. Such a column also tells that a table with one row per thing describes it: it becomes the `stammdaten` of its key, even if it has figures such as a weight.
+
 ### Areas
 
 One project can hold several subjects, such as sales and logistics, that share customers, plants and employees. Each subject can be an area, described in `bereiche/logistik.yaml`:
@@ -688,7 +692,7 @@ Values that no node contains stand under `(nicht zugeordnet)`, so that nothing i
 
 ## Databases as sources
 
-`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc).
+`Rohdaten` can come from a table or query in a database instead of a file: from PostgreSQL directly, from others through their [ODBC driver](#other-databases-through-odbc). Messages from Kafka or MQTT are described in [streams as sources](streams.md), and how to load only changes from SAP systems in [changes from SAP systems](sap.md).
 
 ```
 jssdb app quelle    verkauf erp postgresql://leser@db.firma.de:5432/erp   set up, asks for the password
@@ -851,12 +855,12 @@ Tried with stand-ins for a mail server and a webhook, not with Teams or Exchange
 ```yaml
 taeglich: ["06:30", "18:00"]   # clock of this computer
 alle_minuten: 15               # counted from the beginning of the last run
-alle_sekunden: 10              # only new rows from databases, 5 to 3600
+alle_sekunden: 10              # only new rows from databases and streams, 5 to 3600
 ```
 
 One of them is enough. Only `starten` follows the schedule, so the platform has to be running. A run that was missed while it was not is made up once, right after the start. Every run counts, whatever started it and however it ended: with `alle_minuten: 15` a failed one is tried again after 15 minutes. A change of the schedule takes effect with the next run or start. The page shows the last run and the next one.
 
-**New rows within seconds.** `alle_sekunden` asks only the databases of tables with [`neu_ab`](#databases-as-sources), and only for new rows, then computes what follows from them. So it needs at least one such table. Everything else waits for the next whole run: files, copies of tables without `neu_ab`, and changes of the model. Give the project a whole run too, for example `taeglich`. The seconds count from the end of one look to the beginning of the next, so a slow source is not asked without a pause. The database needs an index on the column in `neu_ab`; otherwise it reads the whole table each time.
+**New rows within seconds.** `alle_sekunden` asks only [streams](streams.md) and the databases of tables with [`neu_ab`](#databases-as-sources), and only for new rows, then computes what follows from them. So it needs at least one such table. Everything else waits for the next whole run: files, copies of tables without `neu_ab`, and changes of the model. Give the project a whole run too, for example `taeglich`. The seconds count from the end of one look to the beginning of the next, so a slow source is not asked without a pause. The database needs an index on the column in `neu_ab`; otherwise it reads the whole table each time.
 
 In the log these runs have the `anlass` `Neue Zeilen`. If nothing is new, no row is written, and runs one after the other that say the same share one, with the `beginn` of the first and the `ende` of the last. If the source cannot be reached, the page says since when, and the platform goes on asking.
 
@@ -954,15 +958,70 @@ sperren: nein                # ja: may lock and unlock the plannings of which th
 - **A changed role file counts from the next successful run on**, or from the next start. While the model has an error the old roles stay in force. To take a right away at once, change the roles of the person with `jssdb app nutzer`.
 - **Ist-Werte übernehmen** and submitting need a role without `werte` that may change the planning. For `freigeben` and `sperren`, `ansehen` is enough.
 
-Passwords are stored as Argon2id hashes. After five wrong ones a name has to wait, up to a minute. A session ends after 12 hours, when the platform stops, and with a new password.
+Passwords are stored as Argon2id hashes. After five wrong ones a name has to wait, up to a minute. A session ends after 12 hours, when the platform stops, and with a new password. People can also [sign in with the account of their company](#signing-in-with-the-account-of-the-company).
 
 This protects the page, not the files: whoever can read the project folder can read the database with `jssdb sql`. `jssdb app bericht` shows everything, too. To go back to no users, stop the platform and delete the file `zugang/nutzer.yaml`.
+
+### Signing in with the account of the company
+
+People can sign in with the account of their company: from an Active Directory in the own network, from Microsoft Entra ID, or from another provider that speaks OpenID Connect. Nobody has to be created here, because the groups there decide about the roles. `zugang/anmeldung.yaml`, written by hand, sets it up. For an Active Directory:
+
+```
+art: active-directory
+server: [dc1.firma.local, dc2.firma.local]   # the next one is asked if one does not answer
+basis: DC=firma,DC=local                     # where people and groups are searched
+konto: jssdb-leser@firma.local               # an account that may only read
+ca: firma-ca.pem                             # optional: the authority of the company, beside this file
+name: sAMAccountName                         # optional, or userPrincipalName: what people are called here
+pruefung_minuten: 15                         # optional, 1 to 60
+gruppen:
+  JSSDB Vertrieb: [vertrieb_nord]            # name of a security group, or its distinguished name
+  JSSDB Leitung: [alles]
+```
+
+```
+jssdb app nutzer    verkauf notfall --rollen alles   a local administrator, without whom nothing starts
+jssdb app anmeldung verkauf --geheimnis              asks for the password of the account, or the secret of the provider, tries it and keeps it
+jssdb app anmeldung verkauf                          whether it works, groups that do not exist, who has signed in
+jssdb app anmeldung verkauf anna                     which groups and roles somebody has
+```
+
+For **Entra ID** there is a [guide in German](anmeldung-entra.md). For **another provider**:
+
+```
+art: oidc
+aussteller: https://sso.firma.de/realms/firma     # as the provider calls itself (issuer)
+anwendung: jssdb                                  # client id; with a secret, for the authorization code flow
+seite: https://jssdb.firma.de                     # where people open the platform
+bereiche: [groups]                                # optional: more scopes than openid and profile
+name: preferred_username                          # optional: the claim with the name
+gruppen_feld: groups                              # optional: the claim with the groups, in the ID token
+knopf: Mit dem Firmenkonto anmelden               # optional: text of the button
+gruppen:
+  Vertrieb: [vertrieb_nord]
+```
+
+The provider has to know `https://jssdb.firma.de/anmeldung/zurueck` as the address to send people back to. `ca` and `pruefung_minuten` are as above. What follows holds for all of them, unless it says otherwise.
+
+- **Providers** get people through their browser, with PKCE, and the platform never sees a password. It checks signature, issuer, audience, time and nonce of the ID token. The name `email` is taken only if the provider says that it has checked the address. **People must not be able to change the claim in `name` at the provider themselves:** rights in tables hang on it, and Keycloak, for example, can allow it. Names of groups count with their capitals. To be asked again later, a provider has to give a refresh token; otherwise people sign in again after about an hour. If it then answers without a new ID token, they sign in again after `pruefung_minuten`. `ausliefern` needs a local user, because it sends a password.
+- **Encryption of the directory.** Only LDAPS (port 636, or `server: dc1.firma.local:PORT`), with a certificate that this computer or `ca` trusts. The directory checks the passwords; the platform does not keep them.
+- **Groups within groups** count in an Active Directory, as Windows counts them. A provider decides itself what it sends. Several groups add up like [several roles](#users-and-roles). Whoever has none of the groups is refused.
+- **Everything else stays as with local users:** limited rows, hidden figures, `aus` a table with the column `nutzer`, and the log, all by the name of the person.
+- **Leaving the company or a group** counts after `pruefung_minuten` at the latest, also in an open session: the platform then asks the directory again. A blocked, expired or deleted account and another name end the session, and in an Active Directory a new password, too. A new sign-in is refused at once. A change of `gruppen` counts from the next request on, so removing a group there is the quickest way for all in it. With another `basis` or `aussteller` everybody has to sign in again; other lines count from the next question to the directory on.
+- **If the directory does not answer,** nobody can sign in with it, and whoever is signed in can go on for about an hour after the last answer. Local users are not affected: at most 16 requests at a time wait for the directory, 10 seconds at most, and then nobody asks for 20 seconds. Keep the password of the local administrator where it can be found without the platform.
+- **A name belongs to one person.** Who has signed in stands in `zugang/personen.yaml` with the identifier that the directory never gives twice. Somebody else who gets the same name later is refused, because drafts and rights in tables hang on it. `jssdb app anmeldung PROJEKT NAME --loeschen` gives it free. A name that a local user has cannot come from the directory, and the other way round.
+- **The log** has the first sign-in of everybody, changes of their roles and changed lines of `anmeldung.yaml`.
+- **Another directory** has other identifiers for the same people. After such a change stop the platform and delete `zugang/personen.yaml`, or everybody is refused.
+- **Wrong passwords** in an Active Directory make a person wait here as with local users, whichever of their names they type. The directory counts them too, and may lock the account.
+- **Secret.** The password of the account is in `zugang/anmeldung-geheimnis.yaml`, on Linux readable only for the owner. Backups leave it out: run `--geheimnis` again after restoring.
+
+Tried on 2026-12-31 with Samba 4.19 as the Active Directory and made-up people: groups within groups, a second server when the first one hangs, blocked accounts, changed groups and passwords. With Keycloak 26 as the provider, in a browser: signing in, a refused person, a code in another browser or used twice, a blocked account, a changed group, and another account after signing out. **Not tried:** Entra ID, an Active Directory of Microsoft, and one with several domains; people and groups must be in the domain of `basis`.
 
 ### Who changed what
 
 **Protokoll** on the page, for people with the role `alles`, and `jssdb app protokoll PROJEKT` list who changed what and when:
 
-- **Rechte:** users created, deleted or given other roles, new passwords (never the passwords themselves), and changed lines in `rollen/`.
+- **Rechte:** users created, deleted or given other roles, new passwords (never the passwords themselves), changed lines in `rollen/`, and what the [company sign-in](#signing-in-with-the-account-of-the-company) changes.
 - **Modell:** every changed line of the model, from the run on that put it in force. Shipping counts as such a run, starting the platform too.
 - **Daten:** runs, sources of data set up, changed or deleted, and restored backups.
 - **Planung:** changed values per entry, locks, submissions and approvals. Private drafts stay out until they are published.
@@ -990,7 +1049,7 @@ jssdb app starten          verkauf --sicherungen E:/sicherungen      make one ev
 jssdb app wiederherstellen E:/sicherungen/verkauf-2027-01-31-020000 verkauf
 ```
 
-A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. The passwords of [databases](#databases-as-sources) are left out. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
+A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. The passwords of [databases](#databases-as-sources) and messages of [MQTT](streams.md) that no run has stored yet are left out. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
 
 - **While the platform runs,** `sichern` cannot open the database; use `--sicherungen`. The first backup is made at the start unless the last one is less than a day old. People go on working meanwhile. After a failure it is tried again every hour, and those who may load see the error on the page. No backup is made of a damaged table; the older ones stay.
 - **The last 14 stay.** Older ones are deleted, but only folders named like a backup of this project whose `sicherung.txt` contains its full path. So projects of the same name can share a folder. After a project has moved, its older backups are neither counted nor deleted.
@@ -1043,6 +1102,20 @@ The first command sends the model to the server, which checks it, computes it wi
 - **Password:** asked for, or taken from the environment variable `JSSDB_PASSWORT`. It is only sent encrypted, except to the own computer.
 - **Own certificate authority:** `--ca DATEI` trusts the certificates in that file instead of those that the system trusts.
 - **The way back:** check out the earlier commit and ship it. Plan values entered since then stay. The backup is for the case that the data is wrong too; it goes back to a new folder, without what was entered later.
+
+## Testing the pages
+
+The tests in `crates/jssdb-platform/browser` use the pages in Chromium as people do: they filter reports, click charts, plan (also two people at once), approve, load data and sign in. They need Node.js 22.
+
+```
+cargo build --bin jssdb
+cd crates/jssdb-platform/browser
+npm ci
+npx playwright install --only-shell chromium
+npm test                             # or: npm test -- planning -g "two people"
+```
+
+`prepare.js` loads the small project in `project` once, and every test gets a copy with a platform and port of its own (`platform.js`), so tests neither disturb each other nor touch your projects. `JSSDB` names another program than `target/debug/jssdb`. If a test fails, `results` contains what the page showed. When you add a test, wait for something that the page shows, never for a time, and look for elements by the text and names that people see.
 
 ## Limits
 

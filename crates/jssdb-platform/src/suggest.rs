@@ -1,14 +1,16 @@
 //! Proposes a model for a file that nobody has described yet. A proposal is a guess from the
 //! values of one file, so what cannot be known from them is asked.
 
+use crate::changes;
 use crate::connect::{Described, Texts};
 use crate::csv::{DateFormat, Format, Record, decode, plain_number, records, value};
 use crate::database::ident;
 use crate::extend;
-use crate::meaning::{Fresh, comparable, matches};
-use crate::model::{Kind, Project, Table, Type, Update, is_name};
+use crate::meaning::{Fresh, are_values_of, comparable, matches};
+use crate::model::{Course, Kind, Project, Table, Type, Update, is_name};
 use crate::relations;
 use crate::sap;
+use crate::stream::{self, Message};
 use crate::source::{Kind as FileKind, Part, fits, kind as file_kind, lines};
 use crate::yaml::quote;
 use jssdb_types::{Meaning, Value};
@@ -142,6 +144,11 @@ fn total_of(name: &str, over: Option<&str>) -> Option<String> {
         return Some("maximum".into());
     }
     (is_rate(name) || any(&["temperatur", "feuchte"], &["temperatur", "feuchte", "auslastung"])).then(|| "durchschnitt".into())
+}
+
+/// Whether a heading alone does not say what it belongs to. Two tables with it have nothing in common.
+fn needs_owner(name: &str) -> bool {
+    ["bezeichnung", "name", "text", "beschreibung", "kurztext", "langtext", "kommentar", "bemerkung", "notiz", "description", "comment"].contains(&name)
 }
 
 /// Whether a column says in what the numbers beside it are measured.
@@ -406,7 +413,7 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, bytes
             let _ = writeln!(raw, "kopfzeile: {}", part.header);
         }
         let star = pattern.as_ref().and(series).map(|(_, s)| if s.len() == 4 { Type::INTEGER } else { Type::TEXT });
-        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: true, query: None, turned, star })
+        Ok(Found { raw, format, records, types: Vec::new(), key: Vec::new(), complete: true, query: None, turned, stream: None, star })
     })
 }
 
@@ -431,7 +438,7 @@ fn widen(p: &Project, name: &str, file: &str, bytes: &[u8]) -> Result<Option<Sug
     }
     let Some((raw, t, records, format, new)) = found.filter(|f| !f.4.is_empty()) else { return Ok(None) };
     let only = records.iter().map(|r| Record { line: r.line, values: new.iter().map(|i| r.values[*i].clone()).collect() }).collect();
-    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: true, query: None, turned: None, star: None };
+    let found = Found { raw: String::new(), format, records: only, types: Vec::new(), key: Vec::new(), complete: true, query: None, stream: None, turned: None, star: None };
     let mut s = Suggestion::default();
     let filled = extend::filled_by(p, raw);
     let behind = filled.first().map_or(name, |(n, _)| n.as_str());
@@ -549,6 +556,39 @@ pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, S
             complete: s.complete,
             query: Some((file, s.table.sql)),
             turned: None,
+            stream: None,
+            star: None,
+        })
+    })
+}
+
+/// A model for the messages of a stream, of which some are here.
+pub fn suggest_stream(p: &Project, name: &str, (source, topic): (&str, &str), messages: &[Message], key: Option<Vec<String>>) -> Result<Suggestion, String> {
+    propose(p, name, |questions| {
+        let sample = stream::sample(messages)?;
+        if sample.others > 0 {
+            questions.push(format!("{} von {} Nachrichten sehen anders aus als die übrigen und würden aussortiert. Gehören sie dazu?", sample.others, messages.len()));
+        }
+        let of = if key.is_some() { "entitaet" } else { "thema" };
+        let key = key.unwrap_or_default();
+        if key.is_empty() {
+            questions.push("Soll nur der letzte Stand je Schlüssel gelten, etwa je Auftrag oder je Gerät? Dann mach aus den Bewegungen einen Bestand mit \
+                        'reihenfolge: nummer' und nimm 'nummer' in die Umrechnung auf".into());
+        }
+        let list = sample.list.map_or(String::new(), |l| format!("zeilen_aus: {}\n", quote(&l)));
+        let (types, heads): (Vec<_>, Vec<_>) = sample.columns.iter().map(|c| (c.1, c.0.clone())).unzip();
+        let about = sample.columns.iter().filter_map(|c| Some((c.0.clone(), c.2?))).collect();
+        let records = std::iter::once(heads).chain(sample.rows).enumerate().map(|(i, values)| Record { line: i + 1, values }).collect();
+        Ok(Found {
+            raw: format!("quelle: {source}\n{of}: {}\n{list}", quote(topic)),
+            format: Format::default(),
+            records,
+            types,
+            key,
+            complete: false,
+            query: None,
+            turned: None,
+            stream: Some(about),
             star: None,
         })
     })
@@ -568,6 +608,8 @@ struct Found {
     /// File and text.
     query: Option<(String, String)>,
     turned: Option<Turned>,
+    /// For a stream the headings that are no part of the messages, but something about them.
+    stream: Option<HashMap<String, &'static str>>,
     /// If the table reads several files: the type of what tells their names apart.
     star: Option<Type>,
 }
@@ -698,6 +740,33 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     }
     let mut s = Suggestion::default();
     let mut found = find(&mut s.questions)?;
+    let whole_number = |i: usize| match found.types.get(i).copied().flatten() {
+        Some(t) => t == Type::INTEGER || matches!(t.meaning, Meaning::Date | Meaning::Timestamp),
+        None => guess(&filled(&found.records, i), &found.format) == Type::INTEGER,
+    };
+    // Changes need a key, or nobody can say what they change.
+    let changes = if found.key.is_empty() || found.turned.is_some() { None } else { changes::find(&found.records, whole_number) };
+    let mut told = String::new();
+    if let Some(c) = &changes {
+        for (heading, field, ty) in &c.columns {
+            let at = found.records[0].values.iter().position(|h| h.trim() == heading).unwrap_or(0);
+            let own = found.types.get(at).copied().flatten().unwrap_or(Type::INTEGER).name();
+            let _ = writeln!(told, "  {field}: {{typ: {}, spalte: {}}}", quote(if ty.is_empty() { &own } else { ty }), quote(heading));
+            found.records.iter_mut().for_each(|r| _ = r.values.remove(at));
+            if at < found.types.len() {
+                found.types.remove(at);
+            }
+            found.key.retain(|k| k.trim() != heading);
+        }
+        if let Some(since) = c.since {
+            found.raw.push_str(&format!("neu_ab: {since}\n"));
+        }
+        // What is said about copies does not hold for them.
+        if found.query.is_some() && c.since.is_some() {
+            s.questions.clear();
+        }
+        s.questions.extend(c.questions.iter().cloned());
+    }
     let known = sap::fields(&found.records[0].values);
     found.types.resize(known.len(), None);
     for (ty, known) in found.types.iter_mut().zip(&known) {
@@ -809,7 +878,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
                 "Gilt eine Zeile nur von '{0}' bis '{1}', sodass Berichte sie an anderen Tagen nicht zeigen sollen? Dann ergänze tabellen/{name}.yaml um 'gilt: {{von: {0}, bis: {1}}}'. '{0}' gehört dann in den 'schluessel' und '{1}' in die 'felder'", from.name, to.name));
         }
     }
-    let kind = if !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
+    let kind = if (found.stream.is_none() || !found.key.is_empty()) && !key.is_empty() && (!found.key.is_empty() || unique(&key)) { Kind::State } else { Kind::Movements };
     let names = |c: &[&Column]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
 
     // Reports by month are what most people want first.
@@ -835,10 +904,15 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     let restarts = restarts.filter(|_| events);
 
     // A table that only says more about one trait holds its master data.
-    let master = (restarts.is_none() && kind == Kind::State && key.len() == 1 + usize::from(gilt.is_some()) && measures.is_empty() && attributes.len() > usize::from(gilt.is_some())).then(|| {
+    // With numbers in it, only a name beside each thing says that this is no list of orders.
+    let named = || gilt.is_none() && !p.traits.contains_key(&key[0].name) && attributes.iter().any(|a| needs_owner(&a.raw) && a.distinct * 2 > key[0].distinct);
+    let master = (restarts.is_none() && kind == Kind::State && key.len() == 1 + usize::from(gilt.is_some()) && (measures.is_empty() || named()) && attributes.len() > usize::from(gilt.is_some())).then(|| {
         // A name is rarely shared. What many have in common is a group.
         let names = attributes.iter().filter(|a| a.ty == Type::TEXT && a.distinct * 2 > key[0].distinct);
-        let text = names.clone().find(|a| a.raw == "nachname").or(names.max_by_key(|a| a.distinct));
+        // What has Stammdaten itself is something else that belongs to it.
+        let names = names.filter(|a| p.traits.get(&a.name).is_none_or(|t| t.master.is_none()));
+        let first = |raw: &dyn Fn(&str) -> bool| names.clone().find(|a| raw(&a.raw));
+        let text = first(&|n| n == "nachname").or(first(&needs_owner)).or(names.clone().max_by_key(|a| a.distinct));
         let text = text.map_or(String::new(), |t| format!("text: {}\n", t.name));
         (key[0], format!("stammdaten: {name}\n{text}"))
     });
@@ -911,9 +985,17 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
                 _ => {}
             }
         }
+        if let Some(about) = found.stream.as_ref().and_then(|a| a.get(&c.heading)) {
+            let _ = writeln!(raw, "  {}: {{typ: {}, aus_nachricht: {about}}}", c.raw, quote(&c.ty.name()));
+            continue;
+        }
         // A flow map ends a plain scalar at a comma.
         let _ = writeln!(raw, "  {}: {{typ: {}, spalte: {}}}", c.raw, quote(&if c.month { Type::DATE } else { c.ty }.name()), quote(c.heading.trim()));
     }
+    if found.stream.is_some() && !columns.iter().any(|c| c.raw == "nummer") {
+        raw.push_str("  nummer: {typ: ganzzahl, aus_nachricht: nummer}\n");
+    }
+    raw.push_str(&told);
     s.files.push((format!("tabellen/{raw_table}.yaml"), raw));
 
     s.files.extend(found.query);
@@ -938,6 +1020,12 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         if !more.is_empty() {
             let _ = writeln!(table, "felder: {}", list_of(&more));
         }
+        if found.stream.is_some() {
+            table.push_str("reihenfolge: nummer\n");
+        }
+        if changes.is_some() {
+            table.push_str("geloescht: weg\n");
+        }
     } else {
         let _ = write!(table, "art: bewegungen\nmerkmale: {}\n", list_of(&[key_names.clone(), more].concat()));
     }
@@ -951,8 +1039,10 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     }
     let over = date.filter(|_| gilt.is_none()).map(|d| d.name.as_str()).or(traits.iter().find(|t| months(t)).map(|t| t.name.as_str()));
     let mut folded = Vec::new();
+    // Counted on a day, not on the days since the last one.
+    let counted = columns.iter().any(|c| c.raw == Course::DAY && c.ty == Type::DATE);
     for m in &measures {
-        let total = total_of(&m.name, over).filter(|_| m.ty.is_number());
+        let total = total_of(&m.name, over).or(over.filter(|_| counted).map(|o| format!("{{letzter: {o}}}"))).filter(|_| m.ty.is_number());
         folded.extend(total.iter().map(|t| (m.name.as_str(), t.clone())));
         let total = total.map_or(String::new(), |t| format!(", zusammenfassen: {t}"));
         let update = if kind == Kind::State { ", aktualisieren: ueberschreiben" } else { "" };
@@ -979,8 +1069,15 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     if let Some(d) = month {
         select.push(format!("  {} AS \"monat\"", month_number(&d.raw)));
     }
+    if kind == Kind::State && found.stream.is_some() {
+        select.push("  \"nummer\"".into());
+    }
+    if let Some(c) = &changes {
+        select.push(format!("  {} AS \"weg\"", c.gone));
+    }
     let more = (part == Some(sap::Part::Relations) && gilt.is_some()).then(|| sap::relations(p, name, &mut rows));
-    let only = more.as_ref().filter(|m| !m.only.is_empty()).map_or(String::new(), |m| format!("WHERE {}\n", m.only.join(" AND ")));
+    let only = more.as_ref().filter(|m| !m.only.is_empty()).map(|m| m.only.join(" AND "));
+    let only = only.or(changes.and_then(|c| c.only)).map_or(String::new(), |o| format!("WHERE {o}\n"));
     s.files.push((sql_file, format!("SELECT\n{}\nFROM {}\n{only}", select.join(",\n"), ident(&raw_table))));
     if let Some(m) = more {
         let new = m.files.into_iter().filter(|f| !s.files.iter().any(|o| o.0 == f.0)).collect::<Vec<_>>();
@@ -1018,7 +1115,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         s.files.push((format!("sichten/{view}.yaml"), format!("sicht: {view}\nvereint: [{name}]\n")));
     }
 
-    if !found.complete && found.key.is_empty() {
+    if !found.complete && found.key.is_empty() && found.stream.is_none() {
         s.questions.push("Die Tabelle hat keinen Primärschlüssel, und ich habe nur ihre ersten Zeilen gelesen. Der Vorschlag kann deshalb falsch sein".into());
     }
     match kind {
@@ -1027,6 +1124,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
             "Eine Zeile gilt von '{}' bis '{}' und ist eindeutig durch: {}. Berichte zeigen nur, was am Stichtag gilt. Stimmt das?", key[key.len() - 1].name, attributes[0].name, key_names.join(", "))),
         Kind::State => s.questions.push(format!(
             "Eine Zeile ist eindeutig durch: {}. Kommt sie noch einmal, ersetzt sie die alte. Stimmt das?", key_names.join(", "))),
+        _ if found.stream.is_some() => {}
         _ => s.questions.push(
             "Ich finde keinen eindeutigen Schlüssel. Deshalb zählt jede Zeile, auch wenn eine neue Lieferung alte Zeilen wiederholt. Stimmt das?".into()),
     }
@@ -1113,7 +1211,7 @@ fn neighbour<'a>(p: &'a Project, traits: &[&Column]) -> Option<(&'a String, Vec<
     let own = |t: &&&Column| p.traits.get(&t.name).is_some_and(|x| x.ty == t.ty && x.derived.is_none()) && t.ty.meaning == Meaning::Plain && !t.month;
     let shared = |view: &str| {
         let there = p.view_columns(view).traits;
-        traits.iter().filter(own).filter(|t| there.contains(&t.name)).map(|t| t.name.clone()).collect::<Vec<_>>()
+        traits.iter().filter(own).filter(|t| !needs_owner(&t.name)).filter(|t| there.contains(&t.name)).map(|t| t.name.clone()).collect::<Vec<_>>()
     };
     let all = p.views.iter().filter(|(_, v)| v.query.is_none()).map(|(n, _)| (n, shared(n))).filter(|v| !v.1.is_empty());
     all.reduce(|a, b| if b.1.len() > a.1.len() { b } else { a })
@@ -1192,6 +1290,7 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
             Some("gueltig_ab") => "Gültig ab".into(),
             Some("gueltig_bis") => "Gültig bis".into(),
             Some(n) => n[..1].to_uppercase() + &n[1..].replace('_', " "),
+            None if needs_owner(&raw) => format!("{} ({table})", heading.trim()),
             None => heading.trim().to_string(),
         };
         let is_bool = !values.is_empty() && all(&values, Type::BOOL, format);
@@ -1201,6 +1300,9 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
             None if is_bool => Type::BOOL,
             None => date_type(&values, format).or_else(|| number_type(&values, format)).unwrap_or(Type::TEXT),
         };
+        // Numbers of things look like amounts, unless the project knows these very ones.
+        let listed = ty == Type::INTEGER && p.traits.get(&raw).is_some_and(|t| t.ty == Type::TEXT) && are_values_of(p, &raw, &values);
+        let ty = if listed { Type::TEXT } else { ty };
         if values.is_empty() && found.types.get(i).copied().flatten().is_none() {
             questions.push(format!("Die Spalte \"{}\" ist leer. Ich nehme Text an. Was soll darin stehen?", heading.trim()));
         }
@@ -1231,8 +1333,12 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
             true => p.traits.get(&wanted).is_some_and(|t| t.ty != ty) || is_measure(p, &wanted),
             false => p.traits.contains_key(&wanted),
         };
-        let name = if clash { free(&format!("{table}_{wanted}"), |n| used(n) || p.traits.contains_key(n) || is_measure(p, n)) } else { wanted.clone() };
-        if clash {
+        let days_across = wanted == Course::DAY && is_trait && p.reports.values().any(|r| r.course.is_some());
+        let owned = is_trait && of_sap.is_none() && ty == Type::TEXT && needs_owner(&wanted);
+        let name = if clash || days_across || owned { free(&format!("{table}_{wanted}"), |n| used(n) || p.traits.contains_key(n) || is_measure(p, n)) } else { wanted.clone() };
+        if days_across {
+            questions.push(format!("'{wanted}' heißen in Berichten mit 'verlauf' die Spalten. Deshalb nenne ich die neue Spalte '{name}'. Passt das?"));
+        } else if clash && !owned {
             questions.push(format!("'{wanted}' gibt es im Projekt schon mit anderer Bedeutung oder anderem Typ. Ich nenne die neue Spalte '{name}'. Passt das?"));
         }
         let day = |r: &Record| match value(&r.values[i], ty, format) {
@@ -1248,12 +1354,14 @@ fn profile(p: &Project, table: &str, found: &Found, questions: &mut Vec<String>)
 
 /// Give columns the name of the `Merkmal` that they are under another name, or ask whether they are.
 fn share(p: &Project, table: &str, found: &Found, columns: &mut [Column], questions: &mut Vec<String>) {
-    let candidate = |c: &Column| c.is_trait && !c.month && comparable(c.ty) && !p.traits.contains_key(&c.name) && !(found.turned.is_some() && c.heading == MONTH);
+    // One without Stammdaten may have come in with another file before anybody saw what it is.
+    let open = |c: &Column| p.traits.get(&c.name).is_none_or(|t| t.master.is_none() && t.derived.is_none() && t.attribute.is_none());
+    let candidate = |c: &Column| c.is_trait && !c.month && comparable(c.ty) && open(c) && !(found.turned.is_some() && c.heading == MONTH);
     let which: Vec<usize> = (0..columns.len()).filter(|i| candidate(&columns[*i])).collect();
     let fresh: Vec<Fresh> = which.iter().map(|i| {
         let at = found.records[0].values.iter().position(|h| *h == columns[*i].heading).unwrap_or(*i);
         let values = filled(&found.records, at).iter().filter_map(|v| value(v, columns[*i].ty, &found.format)).map(|v| v.to_string()).collect();
-        Fresh { name: &columns[*i].raw, ty: columns[*i].ty, values }
+        Fresh { name: &columns[*i].raw, ty: columns[*i].ty, values, is: p.traits.contains_key(&columns[*i].name).then_some(&columns[*i].name[..]) }
     }).collect();
     let matches = matches(p, &fresh);
     for (i, m) in which.into_iter().zip(matches) {
@@ -1272,12 +1380,26 @@ fn share(p: &Project, table: &str, found: &Found, columns: &mut [Column], questi
             c.name = m.of;
             continue;
         }
-        let convert = if m.other_type { " Weil die Typen verschieden sind, muss vorher eine der beiden Spalten umgewandelt werden." } else { "" };
+        // This says it better.
+        questions.retain(|q| !(q.starts_with(&format!("'{}' gibt es im Projekt schon mit", c.raw)) && *of == c.raw));
+        let column = ident(&c.raw);
+        let (column, convert) = match m.length {
+            Some(n) => (format!("LPAD({column}, {n}, '0')"), " LPAD setzt die führenden Nullen davor, die hier fehlen."),
+            None if m.other_type => (column, " Weil die Typen verschieden sind, muss vorher eine der beiden Spalten umgewandelt werden."),
+            None => (column, ""),
+        };
+        if p.traits.contains_key(old) {
+            questions.push(format!(
+                "Das Merkmal '{old}' gibt es schon, aber ohne Stammdaten. Ist es dasselbe wie '{of}'? {values}. Wenn ja, soll es nur '{of}' geben: Schreib in \
+                 umrechnungen/{table}.sql und in jeder anderen Umrechnung mit '{old}' {column} AS {}, ersetze '{old}' in den übrigen Dateien außer den Rohdaten durch \
+                 '{of}' und lösche merkmale/{old}.yaml.{convert}", ident(of)));
+            continue;
+        }
         questions.push(format!(
             "Ist die Spalte \"{heading}\" dasselbe wie das Merkmal '{of}'? {values}. Nur mit gleichem Namen lassen sich die Daten verbinden. Wenn ja: \
              Schreib in umrechnungen/{table}.sql {} AS {}, ersetze in den anderen neuen Dateien außer tabellen/{table}_roh.yaml '{old}' durch '{of}' und lösche \
              merkmale/{old}.yaml. Zeilen mit 'stammdaten' und 'text' darin gehören dann in merkmale/{of}.yaml.{convert}",
-            ident(&c.raw), ident(of)));
+            column, ident(of)));
     }
 }
 
