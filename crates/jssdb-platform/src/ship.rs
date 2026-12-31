@@ -298,10 +298,11 @@ impl Client {
     }
 
     /// Send the model. Without `agreed` the server only says what would change.
-    pub fn ship(&mut self, user: &str, password: &str, version: &str, files: &Files, agreed: Option<&str>) -> Result<String, String> {
+    pub fn ship(&mut self, user: &str, password: &str, version: &str, (files, area): (&Files, Option<&str>), agreed: Option<&str>) -> Result<String, String> {
         self.post("/api/anmelden", &[("name", user), ("passwort", password)])??;
         let mut values = vec![("version", version)];
         values.extend(agreed.map(|a| ("zustimmung", a)));
+        values.extend(area.map(|a| ("bereich", a)));
         for (name, text) in files {
             values.extend([("datei", name.as_str()), ("inhalt", text)]);
         }

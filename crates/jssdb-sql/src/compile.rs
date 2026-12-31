@@ -3,7 +3,7 @@ use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, JoinKind, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, build};
 use crate::params::Inferred;
 use crate::types::{Step, Type, Unit};
-use jssdb_types::{Reading, Value, decimal, time};
+use jssdb_types::{Reading, Rounding, Value, decimal, time};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Bounds total work, including re-binding and the copies BETWEEN and IN make,
@@ -192,7 +192,7 @@ fn node_weight(n: &Node) -> usize {
         1 + match e {
             Expr::Column(_) => 0,
             Expr::Literal(_, v) => weight(v),
-            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) => expr(a),
+            Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => expr(a),
             Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => expr(a) + expr(b),
             Expr::If(c, a, b) => expr(c) + expr(a) + expr(b),
         }
@@ -301,6 +301,7 @@ fn replace_columns(e: Expr, f: &dyn Fn(usize) -> Expr) -> Expr {
         Expr::Concat(a, b) => Expr::Concat(g(a), g(b)),
         Expr::ToText(m, a) => Expr::ToText(m, g(a)),
         Expr::FromText(r, a) => Expr::FromText(r, g(a)),
+        Expr::Round(r, a) => Expr::Round(r, g(a)),
     }
 }
 
@@ -1681,19 +1682,30 @@ impl Compiler<'_> {
                     Some(from) => return unsupported(pos, format!("TRY_CAST from {from}, only from text")),
                 }
             }
+            Kind::Round(x, places) => {
+                let (x, done) = self.rounded(pos, x, *places, ctx)?;
+                if done {
+                    return Ok(x);
+                }
+                match x.ty {
+                    // Literals such as 2.675 are exact decimals.
+                    Some(Type::Float64) if constant(&x.expr).is_none() => {
+                        Bound { expr: build::round(Rounding::Places(*places), x.expr), size: x.size + 1, param: None, ..x }
+                    }
+                    None | Some(Type::Int64 | Type::Float64 | Type::Decimal(_)) => self.cast(pos, x, Type::Decimal(*places))?,
+                    Some(t) => return semantic(pos, format!("ROUND needs a number, found {t}")),
+                }
+            }
             Kind::Stored(x, to) => {
                 let x = self.bind(x, ctx)?;
                 self.stored(pos, x, *to)?
             }
             Kind::Cast(x, to) => {
-                let x = match (&x.kind, to) {
-                    (Kind::Arith(ArithOp::Div, a, b), Type::Decimal(places)) => {
-                        let (a, b) = (self.bind(a, ctx)?, self.bind(b, ctx)?);
-                        if is_number(&a) && is_number(&b) && (is_decimal(&a) || is_decimal(&b)) && let (Some(a), Some(b)) = (as_decimal(&a), as_decimal(&b)) {
-                            return self.quotient(pos, a, b, *places);
-                        }
-                        arith(x.pos, ArithOp::Div, a, b)?
-                    }
+                let x = match to {
+                    Type::Decimal(places) => match self.rounded(pos, x, *places, ctx)? {
+                        (x, true) => return Ok(x),
+                        (x, false) => x,
+                    },
                     _ => self.bind(x, ctx)?,
                 };
                 self.cast(pos, x, *to)?
@@ -1847,6 +1859,23 @@ impl Compiler<'_> {
         })
     }
 
+    /// Binds what is to be rounded, and whether it is rounded already, which a division of decimals is.
+    fn rounded(&mut self, pos: usize, x: &Ast, places: u8, ctx: &mut Context) -> Res<(Bound, bool)> {
+        let Kind::Arith(ArithOp::Div, a, b) = &x.kind else { return Ok((self.bind(x, ctx)?, false)) };
+        // The division may be a grouping key itself; then its parts are out of reach.
+        if matches!(ctx, Context::Groups { keys, .. } if !keys.is_empty()) && !x.has_aggregate && !x.has_subquery {
+            let whole = self.bind(x, ctx)?;
+            if matches!(whole.expr, Expr::Column(_)) {
+                return Ok((whole, false));
+            }
+        }
+        let (a, b) = (self.bind(a, ctx)?, self.bind(b, ctx)?);
+        if is_number(&a) && is_number(&b) && (is_decimal(&a) || is_decimal(&b)) && let (Some(a), Some(b)) = (as_decimal(&a), as_decimal(&b)) {
+            return Ok((self.quotient(pos, a, b, places)?, true));
+        }
+        Ok((arith(x.pos, ArithOp::Div, a, b)?, false))
+    }
+
     /// A division of decimals that is rounded anyway, on integers. An f64 in between would not be exact.
     fn quotient(&mut self, pos: usize, (a, i): (Bound, u8), (b, j): (Bound, u8), to: u8) -> Res<Bound> {
         let int = |v| literal(Value::Int64(v));
@@ -1869,6 +1898,14 @@ impl Compiler<'_> {
     /// A value for a column of a table. A text is read as another type only where the query asks for it.
     fn stored(&mut self, pos: usize, x: Bound, to: Type) -> Res<Bound> {
         let text = x.ty == Some(Type::Utf8) && to != Type::Utf8;
+        let loses = match (x.ty, to) {
+            (Some(Type::Float64), Type::Decimal(to)) => rescaled(&x, to).is_none(),
+            (Some(Type::Float64 | Type::Decimal(_)), Type::Int64) => true,
+            _ => false,
+        };
+        if let (true, Some(from)) = (loses, x.ty) {
+            return unsupported(pos, format!("a value that may lose decimal places without CAST or ROUND, that is CAST from {from} to {to}"));
+        }
         let x = self.cast(pos, x, to)?;
         if text && !matches!(x.expr, Expr::Literal(..)) {
             return unsupported(pos, format!("a text for a column of type {to} without CAST, that is CAST from utf8 to {to}"));
@@ -1890,8 +1927,20 @@ impl Compiler<'_> {
                     rounded(pos, x, from - to, to)?
                 }
                 (None, Type::Utf8) => from_text(x, Type::Decimal(to), true),
+                (None, Type::Float64) => match constant(&x.expr) {
+                    Some((v, scale)) if scale > to => rounded(pos, literal(Value::Int64(v)), scale - to, to)?,
+                    _ => to_integer(x, Rounding::Decimal(to), Type::Decimal(to)),
+                },
                 _ => return unsupported(pos, format!("this CAST from {from} to {}", Type::Decimal(to))),
             },
+            (Some(Type::Float64), Type::Int64) if constant(&x.expr).is_none() => to_integer(x, Rounding::Whole, to),
+            (Some(Type::Float64 | Type::Decimal(_)), Type::Int64) => {
+                let whole = match x.ty {
+                    Some(Type::Decimal(0)) => x,
+                    _ => self.cast(pos, x, Type::Decimal(0))?,
+                };
+                Bound { ty: Some(to), ..whole }
+            }
             (Some(Type::Utf8), Type::Date | Type::Timestamp) if matches!(x.expr, Expr::Literal(..)) => {
                 parse_time(pos, x, to)?
             }
@@ -2082,6 +2131,10 @@ fn null(ty: Type) -> Expr {
 }
 
 /// Turn a text literal into a date or timestamp.
+fn to_integer(x: Bound, how: Rounding, ty: Type) -> Bound {
+    Bound { expr: build::round(how, x.expr), ty: Some(ty), fallible: true, size: x.size + 1, param: None }
+}
+
 /// `TRY_CAST` gives NULL for a text that is no such value, `CAST` fails.
 fn from_text(x: Bound, ty: Type, strict: bool) -> Bound {
     let reading = Reading { ty: ty.data(), meaning: ty.meaning(), strict };

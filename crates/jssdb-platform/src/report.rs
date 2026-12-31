@@ -134,16 +134,22 @@ pub fn chosen(p: &Project, name: &str, choice: &Choice) -> Result<Report, String
         // Whoever puts a hierarchy into the rows wants its order.
         r.sort = None;
     }
-    if r.column.as_ref().is_some_and(|c| p.structures.contains_key(&c.0)) {
+    // Nor does the order by a column stay when other ones take its place.
+    let columns = r.column.as_ref().and_then(|c| p.structures.get(&c.0));
+    if r.sort.as_ref().is_some_and(|s| match (columns, &s.across) {
+        (Some(all), Some(a)) => all.lines.iter().all(|l| l.name != *a),
+        (columns, across) => columns.is_some() || across.is_some(),
+    }) {
         r.sort = None;
     }
     sortable(p, &r)?;
+    let day = r.day.unwrap_or_else(today);
     for (t, limit) in &choice.filters {
         if !known.iter().any(|k| k == t || p.base(k) == t) {
             return Err(format!("nach '{t}' lässt sich dieser Bericht nicht filtern"));
         }
         if !p.hierarchies.contains_key(t) {
-            limit_sql(p, t, limit).map_err(|e| e.1)?;
+            limit_sql(p, t, limit, day).map_err(|e| e.1)?;
         }
         r.filters.push((t.clone(), 0, limit.clone()));
     }
@@ -289,13 +295,27 @@ impl Report {
     pub fn total(&self) -> Report {
         Report { column: None, course: None, subtotals: true, sort: None, ..self.clone() }
     }
+
+    /// The same for a tile. A structure stays in the columns, because its sums say more than the one of everything.
+    pub fn figures(&self, p: &Project) -> Report {
+        Report { column: self.column.clone().filter(|c| p.structures.contains_key(&c.0)), ..self.total() }
+    }
 }
 
 /// Whether the rows of a report can have the order that it asks for.
 pub fn sortable(p: &Project, r: &Report) -> Result<(), String> {
     let Some(sort) = &r.sort else { return Ok(()) };
-    if r.column.as_ref().is_some_and(|c| p.structures.contains_key(&c.0)) {
-        return Err("mit einer Struktur in den Spalten lässt sich ein Bericht nicht sortieren, weil ihre Summe nichts bedeutet".into());
+    match (r.column.as_ref().and_then(|c| p.structures.get_key_value(&c.0)), &sort.across) {
+        (Some((name, s)), across) if across.as_ref().is_none_or(|a| s.lines.iter().all(|l| l.name != *a)) => {
+            let all = s.lines.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(", ");
+            return Err(match across {
+                // Its lines are no parts of a whole, so a sum over them means nothing.
+                None => format!("mit der Struktur '{name}' in den Spalten braucht 'sortierung' eine 'spalte', nämlich eine von: {all}"),
+                Some(a) => format!("die Struktur '{name}' hat keine Spalte '{a}', nur: {all}"),
+            });
+        }
+        (None, Some(_)) => return Err("'spalte' in 'sortierung' gehört zu einer Struktur in den Spalten".into()),
+        _ => {}
     }
     if r.rows.iter().any(|(t, _)| p.arranges(t)) {
         return Err("mit einer Hierarchie oder Struktur in den Zeilen lässt sich ein Bericht nicht sortieren".into());
@@ -331,19 +351,27 @@ pub fn sortable(p: &Project, r: &Report) -> Result<(), String> {
 
 /// Lines in the order of a `Kennzahl`. Each value of an outer `Merkmal` stands where its sum
 /// belongs. What `most` leaves out becomes one line whose first key is a text, the last one.
-fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>, totals: &Totals) -> Result<(Vec<Line>, bool), String> {
+fn sorted(r: &Report, sort: &Sort, fields: &[Field], lines: Vec<Line>, columns: Option<(&Across, &[Value])>, totals: &Totals) -> Result<(Vec<Line>, bool), String> {
     let (rows, count) = (r.rows.len(), fields.len());
     // The figures of each group. Computed ones do not add up, so they are computed for the group.
     // Several days are no sum, so the last one decides about the order.
     let from = |cells: &[Value]| if r.course.is_some() { cells.len() - count } else { 0 };
-    let once = lines.iter().map(|(k, cells)| Ok((k.clone(), totals.sum(cells[from(cells)..].chunks(count))?))).collect::<Result<_, String>>()?;
+    // The columns of a structure stay, since formulas compare them.
+    let once = if columns.is_some() { lines.clone() } else { lines.iter().map(|(k, cells)| Ok((k.clone(), totals.sum(cells[from(cells)..].chunks(count))?))).collect::<Result<_, String>>()? };
     let mut groups = Arranged { rows, totals, subtotals: true, tree: None, lines: Vec::new(), places: Vec::new(), starts: Vec::new(), blocks: 0 };
     groups.add(once, 0, Place::default())?;
     let mut fields = fields.to_vec();
-    let units = totals.finish(&mut groups.lines, None, &mut fields)?;
-    let mut layout = formula::Layout { across: false, rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields, filled: None, looks: &[], units: &units, formulas: Vec::new() };
+    let mut units = totals.finish(&mut groups.lines, columns.map(|c| c.1), &mut fields)?;
+    let mut looks = Vec::new();
+    if let Some((c, _)) = columns {
+        looks.resize(groups.lines.len(), c.looks(None));
+        c.turn(&mut groups.lines)?;
+        c.compute(&mut groups.lines, &fields, &mut units, &looks)?;
+    }
+    let mut layout = formula::Layout { across: columns.is_some(), rows, starts: &groups.starts, lines: &mut groups.lines, fields: &mut fields, filled: None, looks: &looks, units: &units, formulas: Vec::new() };
     r.computed.iter().try_for_each(|c| layout.add(c))?;
     let at = fields.iter().position(|f| f.name == sort.by).ok_or_else(|| format!("'{}' fehlt", sort.by))?;
+    let at = at + columns.zip(sort.across.as_ref()).and_then(|((c, _), name)| c.position(name)).unwrap_or(0) * fields.len();
     // One map for each length, because keys compare only what both have.
     let mut figures = vec![BTreeMap::new(); rows + 1];
     for (k, mut cells) in groups.lines {
@@ -430,7 +458,8 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     let days = r.course.as_ref().map(|c| c.days(day));
     let needed: Vec<_> = r.rows.iter().chain(column).map(|(t, _)| p.base(t)).collect();
     let more: Vec<_> = r.filters.iter().map(|f| p.base(&f.0)).collect();
-    let mut within = String::from("1 = 1");
+    let mut lists = String::from("1 = 1");
+    let mut limits = Vec::new();
     let mut db = reach.with_lists(p, db)?;
     for (i, (t, _, limit)) in r.filters.iter().enumerate() {
         if p.hierarchies.contains_key(t) {
@@ -439,11 +468,13 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
             let values = Tree::read(p, t, day, &db)?.values_of(&names);
             let ty = p.traits.get(p.base(t)).map_or(Type::TEXT, |t| t.ty);
             db.insert(format!("jssdb_filter_{i}"), list_table(&values, ty)?);
-            within.push_str(&format!(" AND {} IN (SELECT {LISTED} FROM jssdb_filter_{i})", ident(p.base(t))));
+            lists.push_str(&format!(" AND {} IN (SELECT {LISTED} FROM jssdb_filter_{i})", ident(p.base(t))));
             continue;
         }
-        within.push_str(&format!(" AND {}", limit_sql(p, t, limit).map_err(|e| e.1)?));
+        limits.push((t, limit));
     }
+    // A period is another one on each day of a course.
+    let within = |day| limits.iter().try_fold(lists.clone(), |all, (t, l)| Ok::<_, String>(format!("{all} AND {}", limit_sql(p, t, l, day).map_err(|e| e.1)?)));
     let db = &db;
     let over = special.iter().flat_map(|s| s.total.over.as_ref().map(|o| &o.0).into_iter().chain(&s.unit)).cloned().collect::<Vec<_>>();
     let read: Vec<_> = needed.iter().chain(&more).copied().chain(over.iter().map(String::as_str)).collect();
@@ -469,7 +500,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
                 c.sql(p, &view_sql(p, &r.view.0, &read, day, reach), &read, &values, day)?
             }
         };
-        let from = format!("{from} AS sicht WHERE {within}");
+        let from = format!("{from} AS sicht WHERE {}", within(day)?);
         let mut result = query(&format!("SELECT {select} FROM {from} GROUP BY {by} ORDER BY {by}"), db)?;
         let totals = Totals::read(&traits, r.rows.len(), plain.then_some(&prefixes), &special, &mut result.rows, &result.schema.fields, &from, db)?;
         Ok((result, totals))
@@ -482,7 +513,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     // A view of several tables also has rows that say nothing about these Kennzahlen.
     result.rows.retain(|l| l[traits..].iter().any(|v| *v != Value::Null));
     if !r.plans.is_empty() {
-        beside(p, r, &by, (&within, &more), (day, reach), &mut result, &mut totals, db)?;
+        beside(p, r, &by, (&within(day)?, &more), (day, reach), &mut result, &mut totals, db)?;
     }
 
     let (mut rows, mut all) = (r.rows.len(), traits);
@@ -539,7 +570,7 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     if let Some(sort) = &r.sort {
         sortable(p, r)?;
         let rest;
-        (lines, rest) = sorted(r, sort, &fields[all..], lines, &totals)?;
+        (lines, rest) = sorted(r, sort, &fields[all..], lines, columns.as_ref().map(|c| (c, &across[..])), &totals)?;
         if rest {
             // Its name is no value of the `Merkmal`, so all of them are texts from here on.
             let count = lines.len() - 1;

@@ -7,7 +7,7 @@ pub fn children(e: &Expr) -> Vec<&Expr> {
     match e {
         Expr::Column(_) | Expr::Literal(..) => vec![],
         Expr::Arith(_, a, b) | Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Concat(a, b) => vec![a, b],
-        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) => vec![a],
+        Expr::Not(a) | Expr::IsNull(a) | Expr::ToF64(a) | Expr::Text(_, a) | Expr::DatePart(_, a) | Expr::ToText(_, a) | Expr::FromText(_, a) | Expr::Round(_, a) => vec![a],
         Expr::If(c, a, b) => vec![c, a, b],
     }
 }
@@ -30,6 +30,7 @@ pub fn map_children(e: &Expr, f: &mut impl FnMut(&Expr) -> Expr) -> Expr {
         Expr::Concat(a, b) => Expr::Concat(g(a), g(b)),
         Expr::ToText(m, a) => Expr::ToText(*m, g(a)),
         Expr::FromText(r, a) => Expr::FromText(*r, g(a)),
+        Expr::Round(r, a) => Expr::Round(*r, g(a)),
     }
 }
 
@@ -44,12 +45,16 @@ pub fn for_each_column(e: &Expr, f: &mut impl FnMut(usize)) {
     children(e).into_iter().for_each(|c| for_each_column(c, f));
 }
 
-/// Only i64 arithmetic and the strict reading of texts can fail. `input` must be the schema `e` was validated on.
+/// Only i64 arithmetic, the strict reading of texts and rounding to an i64 can fail. `input` must be the schema `e` was validated on.
 pub fn infallible(e: &Expr, input: &Schema) -> bool {
     let int = matches!(e, Expr::Arith(..))
         && !matches!(expr_field(e, input), Ok((DataType::Float64, _)));
-    let reads = matches!(e, Expr::FromText(r, _) if r.strict);
-    !int && !reads && children(e).into_iter().all(|c| infallible(c, input))
+    let other = match e {
+        Expr::FromText(r, _) => r.strict,
+        Expr::Round(r, _) => r.can_fail(),
+        _ => false,
+    };
+    !int && !other && children(e).into_iter().all(|c| infallible(c, input))
 }
 
 /// Replace `$i` by `with[i]`.
@@ -151,6 +156,10 @@ pub fn eval(e: &Expr, row: &[Value]) -> Option<Value> {
             _ => Value::Null,
         },
         Expr::ToText(m, a) => to_text(*m, &eval(a, row)?),
+        Expr::Round(r, a) => match eval(a, row)? {
+            Value::Float64(x) => r.apply(x).ok()?,
+            _ => Value::Null,
+        },
         Expr::FromText(r, a) => match eval(a, row)? {
             Value::Utf8(s) => r.read(&s).ok()?,
             _ => Value::Null,

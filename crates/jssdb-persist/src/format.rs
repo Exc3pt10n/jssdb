@@ -205,7 +205,7 @@ fn reserve<T>(n: u64) -> Result<Vec<T>> {
 }
 
 /// With room for `more` further values.
-fn read_array<T, const N: usize>(r: &mut dyn Read, n: u64, more: u64, f: fn([u8; N]) -> T) -> Result<Vec<T>> {
+pub(crate) fn read_array<T, const N: usize>(r: &mut dyn Read, n: u64, more: u64, f: fn([u8; N]) -> T) -> Result<Vec<T>> {
     let mut out = reserve(n.saturating_add(more))?;
     let mut buf = [[0u8; N]; 1024];
     while (out.len() as u64) < n {
@@ -216,7 +216,7 @@ fn read_array<T, const N: usize>(r: &mut dyn Read, n: u64, more: u64, f: fn([u8;
     Ok(out)
 }
 
-fn read_text(r: &mut dyn Read, n: u64, more: u64, bytes: u64) -> Result<(Vec<usize>, String)> {
+pub(crate) fn read_text(r: &mut dyn Read, n: u64, more: u64, bytes: u64) -> Result<(Vec<usize>, String)> {
     // An offset that does not fit usize cannot be valid; MAX is rejected later.
     let offsets = read_array(r, n + 1, more, |b| usize::try_from(u64::from_le_bytes(b)).unwrap_or(usize::MAX))?;
     let mut text = reserve(bytes)?;

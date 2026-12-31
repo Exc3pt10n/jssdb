@@ -48,6 +48,7 @@ impl Folder {
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(self.0.with_extension("neu"));
     }
 }
 
@@ -123,8 +124,16 @@ Davon hängt ab:
     let region = f.ok(&["verwendung", "kunden.region"]);
     assert!(region.contains("  Bericht gebiete_bericht: berichte/gebiete_bericht.yaml:3 (über shop)\n"), "{region}");
     assert!(f.ok(&["verwendung", "region"]).contains("  Struktur gebiete: strukturen/gebiete.yaml:4\n"));
+    f.ok(&["ausfuehren"]);
+    f.change("strukturen/gebiete.yaml", "region: Nord", "region: West");
+    has(&f.ok(&["vorschau"]), &["  Struktur gebiete: ", "  Bericht gebiete_bericht: berichte/gebiete_bericht.yaml:3\n"]);
     let all = f.ok(&["katalog"]);
     assert!(all.contains("\nStrukturen:\n  gebiete über monat, region: Gebiete; Zeilen: norden, rest, alles\n"), "{all}");
+    // A period that is called like a Merkmal begins as that one says.
+    f.write("merkmale/gj.yaml", "merkmal: gj\nzeit: {aus: monat, teil: jahr, beginnt: 4}\n");
+    f.write("berichte/lauf.yaml", "bericht: lauf\nsicht: shop\nzeilen: [region]\nkennzahlen: [umsatz]\nfilter:\n  monat: {zeitraum: gj, bis: stichtag}\n");
+    let used = f.ok(&["verwendung", "gj"]);
+    assert!(used.contains("  Bericht lauf: berichte/lauf.yaml:6\n"), "{used}");
 }
 
 #[test]
@@ -184,6 +193,123 @@ fn assistants_can_ask_too() {
     assert!(String::from_utf8(out).unwrap().contains("Merkmal kunde: merkmale/kunde.yaml"));
 }
 
+impl Folder {
+    /// Suggest a model for a new file, which must work.
+    fn suggest(&self, name: &str, text: &str) -> String {
+        let said = self.ok(&["vorschlag", &self.outside(name, text)]);
+        self.ok(&["pruefen"]);
+        said
+    }
+    /// A file that is not in the project yet.
+    fn outside(&self, name: &str, text: &str) -> String {
+        let folder = self.0.with_extension("neu");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(name), text).unwrap();
+        folder.join(name).display().to_string()
+    }
+    /// All files of the model.
+    fn model(&self) -> Vec<(String, String)> {
+        let mut all = Vec::new();
+        for folder in ["merkmale", "tabellen", "umrechnungen", "sichten", "berichte", "planungen"] {
+            for f in fs::read_dir(self.0.join(folder)).unwrap() {
+                let name = format!("{folder}/{}", f.unwrap().file_name().to_str().unwrap());
+                all.push((name.clone(), self.read(&name)));
+            }
+        }
+        all.sort();
+        all
+    }
+}
+
+fn has(text: &str, parts: &[&str]) {
+    for p in parts {
+        assert!(text.contains(p), "{p}\nis missing in\n{text}");
+    }
+}
+
+const MORE: &str = "\
+Nr,kunde,datum,betrag,preis,status,Gewicht (kg),Liefertermin
+B1,K1,2027-01-05,100.00,10.00,offen,2.5,2027-01-09
+B2,K2,2027-01-07,50.00,25.00,offen,1.0,2027-01-10
+B5,K3,2027-03-02,70.00,7.00,offen,3.5,2027-03-05
+";
+
+#[test]
+fn a_known_file_with_more_columns_extends_its_tables() {
+    let f = Folder::new(SHOP);
+    f.ok(&["ausfuehren"]);
+    let old = f.read("daten/bestellungen.csv");
+    let said = f.suggest("bestellungen.csv", MORE);
+    has(&said, &["Ergänzt:", "statt ein zweites Modell anzulegen", "In daten/bestellungen.csv liegt noch die alte Datei"]);
+    assert_eq!(f.read("daten/bestellungen.csv"), old, "a delivery is not replaced");
+    has(&f.read("tabellen/bestellungen_roh.yaml"), &["  status: text\n", "  gewicht_kg: {typ: \"dezimal(15,2)\", spalte: \"Gewicht (kg)\"}\n"]);
+    has(&f.read("tabellen/bestellungen.yaml"), &["felder: [kunde, monat, liefertermin]", "gewicht_kg: {typ: \"dezimal(15,2)\", einheit: \"kg\", bezeichnung: \"Gewicht\"}"]);
+    assert_eq!(fs::read_dir(f.0.join("tabellen")).unwrap().count(), 5, "no new table");
+
+    // From a place that the table does not read.
+    let g = Folder::new(SHOP);
+    g.write("neu/bestellungen.csv", MORE);
+    has(&g.ok(&["vorschlag", g.0.join("neu/bestellungen.csv").to_str().unwrap()]), &["liest daten/bestellungen.csv, nicht neu/bestellungen.csv"]);
+
+    f.write("daten/bestellungen.csv", MORE);
+    f.ok(&["ausfuehren"]);
+    f.write("berichte/gewicht.yaml", "bericht: gewicht\nsicht: shop\nzeilen: [region]\nkennzahlen: [umsatz, gewicht_kg]\n");
+    has(&f.ok(&["bericht", "gewicht"]), &["200,00        6,00"]);
+    let again = f.app(&["vorschlag", &f.outside("bestellungen.csv", MORE)]).unwrap_err();
+    has(&again, &["weitere Lieferung der Tabelle 'bestellungen_roh'"]);
+}
+
+#[test]
+fn a_query_that_sums_up_is_left_alone() {
+    let f = Folder::new(SHOP);
+    let sql = "umrechnungen/bestellungen.sql";
+    let sum = "SELECT bestellung, kunde, 202701 AS monat, SUM(betrag) AS umsatz, MAX(preis) AS preis FROM bestellungen_roh GROUP BY bestellung, kunde\n";
+    f.write(sql, sum);
+    let said = f.suggest("bestellungen.csv", MORE);
+    has(&said, &["In die Tabelle 'bestellungen' kommen die neuen Spalten noch nicht"]);
+    assert_eq!(f.read(sql), sum);
+    has(&f.read("tabellen/bestellungen_roh.yaml"), &["gewicht_kg"]);
+}
+
+#[test]
+fn attributes_go_to_the_master_data_that_are_there() {
+    let f = Folder::new(SHOP);
+    let said = f.suggest("branchen.csv", "kunde,branche\nK1,Handel\nK2,Bau\nK4,Handel\n");
+    has(&said, &["statt eine zweite Beschreibung daneben zu stellen"]);
+    has(&f.read("tabellen/kunden.yaml"), &["felder: [kundenname, region, branche]"]);
+    assert!(!f.0.join("sichten/branchen_sicht.yaml").exists());
+    f.ok(&["ausfuehren"]);
+    f.write("berichte/branche.yaml", "bericht: branche\nsicht: shop\nzeilen: [branche]\nkennzahlen: [umsatz]\n");
+    let shown = f.ok(&["bericht", "branche"]);
+    // K1 has 100 and K2 has 50. K3 has 30 and no line in the new file.
+    has(&shown, &["Handel", "100", "Bau", "50", "30"]);
+
+    // A Merkmal without any gets them.
+    has(&f.suggest("regionen.csv", "region,leitung\nNord,Anna\nSüd,Bert\n"), &["'regionen' jetzt dessen 'stammdaten'"]);
+    has(&f.read("merkmale/region.yaml"), &["bezeichnung: Region\nstammdaten: regionen\n"]);
+
+    // The same columns from elsewhere change nothing.
+    let before = f.read("tabellen/kunden.yaml");
+    has(&f.suggest("adressen.csv", "kunde,kundenname,region\nK1,Adler,Nord\nK2,Biber,Süd\n"), &["Ist sie eine andere Quelle für dasselbe?"]);
+    assert_eq!(f.read("tabellen/kunden.yaml"), before);
+}
+
+#[test]
+fn a_model_that_would_break_stays_as_it_is() {
+    let f = Folder::new(SHOP);
+    // Nothing can be put around this query.
+    f.write("umrechnungen/kunden.sql", "SELECT kunde, kundenname, region FROM kunden_roh ORDER BY kunde LIMIT 9; -- Ende\n");
+    f.ok(&["pruefen"]);
+    let before = f.model();
+    let said = f.suggest("branchen.csv", "kunde,branche\nK1,Handel\nK2,Bau\n");
+    has(&said, &["Dort ist deshalb nichts geändert"]);
+    assert!(!said.contains("Ergänzt:") && !said.contains("Ich habe"), "{said}");
+    let after = f.model();
+    for old in before {
+        assert!(after.contains(&old), "{} was changed", old.0);
+    }
+}
+
 fn repairs(first: i64, year: i32, who: &[&str]) -> String {
     let line = |(i, k): (usize, &&str)| format!("{};{k};0{}.03.{year};{},50\n", first + i as i64, i % 9 + 1, 10 * (i + 1) + year as usize % 7);
     format!("Auftragsnummer;Werkstatt;Datum;Kosten\n{}", who.iter().enumerate().map(line).collect::<String>())
@@ -228,4 +354,119 @@ fn numbers_that_begin_again_replace_nothing() {
     assert!(!said.contains("beginnen bei 1"), "{said}");
     f.ok(&["pruefen"]);
     f.ok(&["ausfuehren"]);
+}
+
+#[test]
+fn a_preview_tells_what_a_change_touches() {
+    let f = Folder::new(SHOP);
+    assert!(!f.ok(&["vorschau"]).contains("Geändert seit"), "nothing to compare with");
+    f.ok(&["ausfuehren"]);
+    assert!(!f.ok(&["vorschau"]).contains("Geändert seit"));
+    let after = |f: &Folder| f.ok(&["vorschau"]).split_once("\nGeändert seit dem letzten Lauf:\n").expect("a change").1.to_string();
+
+    // Only one column is computed in another way.
+    f.change("umrechnungen/bestellungen.sql", "betrag AS umsatz", "betrag * 2 AS umsatz");
+    assert_eq!(after(&f), "  \
+Tabelle bestellungen: anders berechnet umsatz
+Davon betroffen, bitte ansehen:
+  Tabelle monatswerte, nur umsatz: umrechnungen/monatswerte.sql:1
+  Sicht monate, nur umsatz: sichten/monate.yaml:2 (über monatswerte)
+  Sicht shop, nur umsatz: sichten/shop.yaml:2
+  Bericht nach_region: berichte/nach_region.yaml:6 (über shop)
+  Bericht verlauf: berichte/verlauf.yaml:4 (über monate)
+  Übersicht start: uebersichten/start.yaml:4 (über nach_region)
+  Planung umsatzplan: planungen/umsatzplan.yaml:4 (über shop)
+  Rolle vertrieb: rollen/vertrieb.yaml:2 (über nach_region)
+
+Das ist nur eine Vorschau, es wurde nichts geändert.
+");
+    // Other rows change everything, and spaces nothing.
+    f.change("umrechnungen/bestellungen.sql", "WHERE status <> 'storniert'", "");
+    assert!(after(&f).starts_with("  Tabelle bestellungen: andere Zeilen\n"));
+    f.write("umrechnungen/bestellungen.sql", "select bestellung, kunde,\nEXTRACT(YEAR FROM datum) * 100 + EXTRACT(MONTH FROM datum) AS monat, betrag umsatz, preis FROM bestellungen_roh WHERE status <> 'storniert' -- so\n");
+    let text = f.ok(&["vorschau"]);
+    assert!(!text.contains("andere Zeilen"), "{text}");
+
+    // What extends the model touches nothing that was there.
+    let f = Folder::new(SHOP);
+    f.ok(&["ausfuehren"]);
+    f.suggest("bestellungen.csv", MORE);
+    f.write("daten/bestellungen.csv", MORE);
+    f.suggest("branchen.csv", "kunde,branche\nK1,Handel\nK2,Bau\nK4,Handel\n");
+    let text = after(&f);
+    has(&text, &["Tabelle bestellungen: neu liefertermin, gewicht_kg\n", "Tabelle kunden: neu branche\n", "Davon ist nichts betroffen, was es schon gab."]);
+    f.ok(&["ausfuehren"]);
+    assert!(!f.ok(&["vorschau"]).contains("Geändert seit"));
+
+    // Removed parts.
+    fs::remove_file(f.0.join("planungen/umsatzplan.yaml")).unwrap();
+    f.change("sichten/monate.yaml", "[monatswerte]", "[monatswerte, bestellungen]");
+    let text = after(&f);
+    has(&text, &["Planung umsatzplan: entfernt. Was dort eingegeben wurde, bleibt gespeichert", "Sicht monate: neu bei 'vereint' bestellungen", "Bericht verlauf: "]);
+    assert!(!text.contains("Bericht nach_region"), "{text}");
+}
+
+#[test]
+fn what_is_there_twice_is_pointed_out() {
+    let f = Folder::new(SHOP);
+    assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
+    let only = |f: &Folder, parts: &[&str]| {
+        let out = f.ok(&["pruefen"]);
+        assert_eq!(out.matches("Hinweis: In ").count(), 1, "{out}");
+        has(&out, parts);
+    };
+
+    // The same file, whatever its capitals are.
+    let raw = f.read("tabellen/kunden_roh.yaml");
+    f.write("tabellen/zweite.yaml", &raw.replace("kunden_roh", "zweite").replace("kunden.csv", "K*.csv"));
+    only(&f, &["Hinweis: In tabellen/zweite.yaml, Zeile 1: 'zweite' lädt dasselbe wie 'kunden_roh'"]);
+    // Who says how they differ, means it.
+    f.write("tabellen/zweite.yaml", &(raw.replace("kunden_roh", "zweite") + "beschreibung: Wie kunden_roh, aber nur zum Vergleich\n"));
+    assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
+    fs::remove_file(f.0.join("tabellen/zweite.yaml")).unwrap();
+
+    // A second table for the customers.
+    f.write("tabellen/adressen.yaml", "tabelle: adressen\nart: bestand\nschluessel: [kunde]\nfelder: [region]\naus: umrechnungen/adressen.sql\n");
+    f.write("umrechnungen/adressen.sql", "SELECT kunde, region FROM kunden_roh\n");
+    only(&f, &["'adressen' und 'kunden' haben beide eine Zeile je kunde und haben beide region"]);
+    // It is no second one if it is computed from the first.
+    f.write("umrechnungen/adressen.sql", "SELECT kunde, region FROM kunden\n");
+    assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
+    fs::remove_file(f.0.join("tabellen/adressen.yaml")).unwrap();
+    fs::remove_file(f.0.join("umrechnungen/adressen.sql")).unwrap();
+
+    // The same figure in another way, and the same column under another name.
+    let sums = |how: &str| format!("SELECT kunde, SUM({how}) AS umsatz FROM bestellungen_roh AS b GROUP BY kunde\n");
+    f.write("tabellen/summen.yaml", "tabelle: summen\nart: bestand\nschluessel: [kunde]\nkennzahlen:\n  umsatz: {typ: \"dezimal(15,2)\", aktualisieren: addieren}\naus: umrechnungen/summen.sql\n");
+    f.write("umrechnungen/summen.sql", &sums("b.betrag"));
+    assert!(!f.ok(&["pruefen"]).contains("Hinweis"), "a sum of the same is the same");
+    f.write("umrechnungen/summen.sql", &sums("betrag * 1.19"));
+    only(&f, &["In tabellen/summen.yaml, Zeile 5: 'umsatz' wird zweimal verschieden berechnet: 'bestellungen' mit betrag, 'summen' mit betrag * 1.19"]);
+    f.write("umrechnungen/summen.sql", &sums("betrag - preis"));
+    only(&f, &["'bestellungen' aus betrag, 'summen' aus betrag, preis"]);
+    f.write("merkmale/kunden_nr.yaml", "merkmal: kunden_nr\ntyp: text\n");
+    f.write("umrechnungen/summen.sql", &sums("betrag").replace("SELECT kunde", "SELECT kunde AS kunden_nr"));
+    f.change("tabellen/summen.yaml", "[kunde]", "[kunden_nr]");
+    only(&f, &["die Spalte 'kunde' aus 'bestellungen_roh' heißt hier 'kunden_nr' und in 'bestellungen' 'kunde'"]);
+    // Rows that the other table leaves out can be about something else.
+    f.write("umrechnungen/summen.sql", &sums("betrag").replace("SELECT kunde", "SELECT kunde AS kunden_nr").replace("GROUP", "WHERE status = 'storniert' GROUP"));
+    only(&f, &["klingen nach demselben Merkmal"]);
+    fs::remove_file(f.0.join("tabellen/summen.yaml")).unwrap();
+    fs::remove_file(f.0.join("umrechnungen/summen.sql")).unwrap();
+    only(&f, &["'kunden_nr' und 'kunde' klingen nach demselben Merkmal"]);
+    fs::remove_file(f.0.join("merkmale/kunden_nr.yaml")).unwrap();
+
+    // One name for two formulas.
+    f.write("berichte/zwei.yaml", "bericht: zwei\nsicht: shop\nzeilen: [region]\nkennzahlen: [umsatz]\nberechnet:\n  anteil: 100*umsatz/umsatz\n");
+    assert!(!f.ok(&["pruefen"]).contains("Hinweis"));
+    f.change("berichte/zwei.yaml", "100*", "");
+    only(&f, &["In berichte/zwei.yaml, Zeile 6: 'anteil' rechnet hier anders als im Bericht 'nach_region'"]);
+}
+
+#[test]
+fn new_figures_can_join_a_view_that_is_there() {
+    let f = Folder::new(SHOP);
+    let said = f.suggest("rueckgaben.csv", "Vorgang;kunde;Gewicht\nR7;K1;1,5\nR9;K3;2,5\n");
+    has(&said, &["neben denen aus der Sicht 'shop' zeigen? Gemeinsam ist: kunde. Dann ergänze in sichten/shop.yaml bei 'vereint' die Tabelle 'rueckgaben'"]);
+    has(&f.suggest("kreditrahmen.csv", "kunde;Betrag\nK1;100,50\nK2;20,50\nK3;70,00\n"), &["Beschreiben ihre Zahlen 'kunde' selbst"]);
 }
