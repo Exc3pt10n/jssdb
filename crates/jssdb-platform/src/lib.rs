@@ -4,6 +4,7 @@
 //! Names and messages of the model format are German, as is everything its users read.
 #![forbid(unsafe_code)]
 
+mod answers;
 mod access;
 mod allowed;
 mod area;
@@ -48,6 +49,7 @@ mod protocol;
 mod report;
 mod review;
 mod runs;
+mod setup;
 mod relations;
 mod sap;
 mod ship;
@@ -71,7 +73,7 @@ pub use allowed::{Domain, Span};
 pub use assistant::Assistant;
 pub use build::{Change, Load, compute, store};
 pub use check::check;
-pub use command::{USAGE, run};
+pub use command::{USAGE, run, run_asking};
 pub use database::query;
 pub use functions::{Call, run as run_function};
 pub use model::{Computed, Field, Function, Hierarchy, Input, Item, Journal, Kind, Limit, Planning, Problem, Project, Report, Role, Sort, Source, Table, Trait, Type, Update, View};
@@ -80,6 +82,7 @@ pub use spread::{Basis, Question};
 pub use review::{Reviewer, Said, Step, comment, comments_in, history, refusal, take};
 pub use report::{Choice, Pivot, chosen, report, run as run_report, values};
 pub use steps::Progress;
+pub use source::Look;
 pub use suggest::{Suggestion, suggest};
 pub use tls::Tls;
 pub use locks::{Locks, lock};
@@ -89,4 +92,4 @@ pub mod shipping {
     pub use crate::ship::{Client, Files, files, version};
 }
 pub use web::{Options, serve};
-pub use workbook::{load, save};
+pub use workbook::{Preview, load, preview as preview_file, save};

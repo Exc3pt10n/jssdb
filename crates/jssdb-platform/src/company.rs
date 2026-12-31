@@ -187,7 +187,7 @@ impl Company {
         Company::parse(dir, &text).map(Some).map_err(failed)
     }
 
-    fn parse(dir: PathBuf, text: &str) -> Result<Company, String> {
+    pub fn parse(dir: PathBuf, text: &str) -> Result<Company, String> {
         // Notepad begins files with it.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let node = yaml::parse(text).map_err(|(line, m)| format!("Zeile {line}: {m}"))?;
@@ -229,6 +229,14 @@ impl Company {
         }
     }
 
+    /// The file with the certificate of the authority, if one is named.
+    pub fn authority(&self) -> Option<&PathBuf> {
+        match &self.way {
+            Way::Directory(d) => d.authority.as_ref(),
+            Way::OpenId(o) => o.authority.as_ref(),
+        }
+    }
+
     /// The names of all groups in the file.
     pub fn group_names(&self) -> Vec<&str> {
         self.groups.iter().map(|(g, _)| g.as_str()).collect()
@@ -250,7 +258,10 @@ impl Company {
     pub fn secret(&self) -> Result<String, String> {
         let file = self.dir.join(SECRET);
         let failed = |m: &str| format!("{}: {m}. Eintragen: jssdb app anmeldung PROJEKT --geheimnis", file.display());
-        let text = fs::read_to_string(&file).map_err(|e| failed(&e.to_string()))?;
+        let text = fs::read_to_string(&file).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "es ist noch kein Geheimnis eingetragen: jssdb app anmeldung PROJEKT --geheimnis".into(),
+            _ => failed(&e.to_string()),
+        })?;
         match yaml::parse(&text).map(|n| n.value) {
             Ok(Value::Map(e)) => match e.into_iter().find(|(k, _)| k == "geheimnis").map(|(_, n)| n.value) {
                 Some(Value::Text(t)) if !t.is_empty() => Ok(t),

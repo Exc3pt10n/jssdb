@@ -176,7 +176,7 @@ impl Stream for Kafka {
         Ok(format!("{} Themen sind da", self.topics()?.len()))
     }
 
-    fn sample(&mut self, topic: &str, most: usize) -> Result<Vec<Message>, String> {
+    fn sample(&mut self, _: &str, topic: &str, most: usize) -> Result<Vec<Message>, String> {
         Ok(self.read("", topic, &Positions::new(), most)?.messages)
     }
 

@@ -1,9 +1,12 @@
 //! Reads deliveries of all kinds as lines of texts, which `csv` then turns into values.
 
-use crate::csv::{Format, Record, decode, records};
+use crate::csv::{Decoder, Format, Record, Splitter, decode, records};
 use calamine::{Data, Reader, Sheets};
 use jssdb_types::Value;
-use std::io::Cursor;
+use jssdb_storage::{Room, Table};
+use std::fs::File;
+use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +100,156 @@ pub fn lines(file: &str, bytes: &[u8], part: &Part, format: &Format) -> Result<(
     Ok((lines, format))
 }
 
+/// Larger files are only looked at in some places.
+const WHOLE: u64 = 32 << 20;
+/// So many places, and so much in each.
+const PLACES: u64 = 8;
+const PLACE_BYTES: u64 = 1 << 20;
+const PLACE_ROWS: usize = 5000;
+
+/// What somebody sees who wants to know what a file is like.
+pub struct Look {
+    bytes: Vec<u8>,
+    /// If the file is large, how many of the bytes come from its beginning. The others are lines from later places.
+    first: Option<usize>,
+    /// Of a large Parquet file the lines themselves.
+    records: Option<Vec<Record>>,
+    /// The size of the file.
+    size: u64,
+}
+
+impl Look {
+    pub fn at(path: &Path) -> Result<Look, String> {
+        Look::within(path, WHOLE)
+    }
+
+    fn within(path: &Path, whole: u64) -> Result<Look, String> {
+        let wrong = |e: std::io::Error| e.to_string();
+        let mut file = File::open(path).map_err(wrong)?;
+        let size = file.metadata().map_err(wrong)?.len();
+        let mut look = Look { bytes: Vec::new(), first: None, records: None, size };
+        match kind(&path.to_string_lossy()) {
+            Kind::Csv if size > whole => {
+                let step = (size - PLACE_BYTES.min(size)) / (PLACES - 1);
+                for place in 0..PLACES {
+                    file.seek(SeekFrom::Start(place * step)).map_err(wrong)?;
+                    let mut some = Vec::new();
+                    file.by_ref().take(PLACE_BYTES).read_to_end(&mut some).map_err(wrong)?;
+                    look.bytes.extend_from_slice(whole_lines(&some, place == 0));
+                    look.first.get_or_insert(look.bytes.len());
+                }
+                if look.first != Some(0) {
+                    return Ok(look);
+                }
+                // Not even one line ended.
+                (look.bytes, look.first) = (Vec::new(), None);
+                file.rewind().map_err(wrong)?;
+            }
+            Kind::Parquet if size > whole => {
+                let room = Room { bytes: whole as usize, dir: None };
+                let t = jssdb_parquet::read_parquet_in(file, &Default::default(), room).map_err(|e| e.to_string())?;
+                let mut records = Vec::new();
+                let step = t.rows() / PLACES as usize;
+                let places = (0..PLACES as usize).map(|p| p * step..(p * step + PLACE_ROWS.min(step)).min(t.rows()));
+                let places: Vec<_> = if step > PLACE_ROWS { places.collect() } else { std::iter::once(0..t.rows()).collect() };
+                look.first = (places.len() > 1).then_some(0);
+                each_record_of(&t, &places, &mut |r| {
+                    records.push(r);
+                    Ok(())
+                })?;
+                look.records = Some(records);
+                return Ok(look);
+            }
+            _ => {}
+        }
+        file.read_to_end(&mut look.bytes).map_err(wrong)?;
+        Ok(look)
+    }
+
+    /// Whether this is everything.
+    pub fn is_complete(&self) -> bool {
+        self.first.is_none()
+    }
+
+    pub fn megabytes(&self) -> u64 {
+        self.size >> 20
+    }
+
+    /// All that was read of a CSV file, and then only what stands at its beginning, which is surely cut at the right places.
+    pub fn texts(&self) -> impl Iterator<Item = &[u8]> {
+        [Some(&self.bytes[..]), self.first.map(|n| &self.bytes[..n])].into_iter().flatten()
+    }
+
+    /// See the function `lines`.
+    pub fn lines(&self, file: &str, part: &Part, format: &Format) -> Result<(Vec<Record>, Format), String> {
+        match &self.records {
+            Some(r) => Ok((r.clone(), Format::default())),
+            None => lines(file, &self.bytes, part, format),
+        }
+    }
+}
+
+/// The lines that are there from their beginning to their end, unless a quoted value began before. `start` says that
+/// the first one is.
+fn whole_lines(bytes: &[u8], start: bool) -> &[u8] {
+    let from = if start { 0 } else { bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |n| n + 1) };
+    let (mut quoted, mut end) = (false, from);
+    for (i, b) in bytes.iter().enumerate().skip(from) {
+        match b {
+            b'"' => quoted = !quoted,
+            b'\n' if !quoted => end = i + 1,
+            _ => {}
+        }
+    }
+    &bytes[from..end]
+}
+
+/// Like `lines` for a file on disk, one line after the other, and without having all in memory unless it is a
+/// workbook. The first one has the headings.
+pub fn each_line(
+    path: &Path, part: &Part, format: &Format, room: Room, each: &mut dyn FnMut(Record, &Format) -> Result<(), String>,
+) -> Result<(), String> {
+    let wrong = |e: std::io::Error| format!("nicht lesbar: {e}");
+    let written = if kind(&path.to_string_lossy()) == Kind::Csv { *format } else { Format::default() };
+    let mut begun = false;
+    let missing = || format!("die Zeile {} mit den Überschriften ist leer oder fehlt", part.header);
+    let mut from_head = |r: Record| {
+        if r.line < part.header {
+            return Ok(());
+        }
+        if !begun && part.header > 0 && r.line != part.header {
+            return Err(missing());
+        }
+        begun = true;
+        each(r, &written)
+    };
+    match kind(&path.to_string_lossy()) {
+        Kind::Csv => {
+            let mut file = File::open(path).map_err(wrong)?;
+            let (mut decoder, mut splitter) = (Decoder::new(format.latin), Splitter::new(format.separator));
+            let mut bytes = vec![0; 1 << 18];
+            loop {
+                let n = match file.read(&mut bytes) {
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    n => n.map_err(wrong)?,
+                };
+                splitter.feed(&decoder.decode(&bytes[..n], n == 0)?, &mut from_head)?;
+                if n == 0 {
+                    break;
+                }
+            }
+            splitter.finish(&mut from_head)?;
+        }
+        Kind::Excel => sheet(&std::fs::read(path).map_err(wrong)?, part.sheet.as_deref())?.into_iter().try_for_each(from_head)?,
+        Kind::Parquet => {
+            let file = File::open(path).map_err(wrong)?;
+            let t = jssdb_parquet::read_parquet_in(file, &Default::default(), room).map_err(|e| e.to_string())?;
+            each_record(&t, &mut from_head)?;
+        }
+    }
+    if begun || part.header == 0 { Ok(()) } else { Err(missing()) }
+}
+
 fn sheet(bytes: &[u8], name: Option<&str>) -> Result<Vec<Record>, String> {
     let wrong = |e: calamine::Error| format!("die Excel-Datei ist nicht lesbar: {e}");
     let mut book: Sheets<_> = calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).map_err(wrong)?;
@@ -138,11 +291,34 @@ fn number(f: f64) -> String {
 
 fn parquet(bytes: &[u8]) -> Result<Vec<Record>, String> {
     let t = jssdb_parquet::read_parquet(Cursor::new(bytes), &Default::default()).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(t.rows() + 1);
+    each_record(&t, &mut |r| {
+        out.push(r);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn each_record(t: &Table, each: &mut dyn FnMut(Record) -> Result<(), String>) -> Result<(), String> {
+    each_record_of(t, std::slice::from_ref(&(0..t.rows())), each)
+}
+
+/// The headings and these rows.
+fn each_record_of(t: &Table, places: &[Range<usize>], each: &mut dyn FnMut(Record) -> Result<(), String>) -> Result<(), String> {
+    const PIECE: usize = 1 << 13;
     let fields = &t.schema().fields;
-    let head = Record { line: 1, values: fields.iter().map(|f| f.name.clone()).collect() };
+    each(Record { line: 1, values: fields.iter().map(|f| f.name.clone()).collect() })?;
     let text = |(f, v): (&jssdb_types::Field, Value)| if v == Value::Null { String::new() } else { f.show(&v) };
-    let row = |r: usize| Record { line: r + 2, values: fields.iter().zip(t.columns().iter().map(|c| c.get(r))).map(text).collect() };
-    Ok(std::iter::once(head).chain((0..t.rows()).map(row)).collect())
+    let all: Vec<usize> = (0..fields.len()).collect();
+    let pieces = places.iter().flat_map(|p| p.clone().step_by(PIECE).map(|from| from..p.end.min(from + PIECE)));
+    for rows in pieces {
+        let from = rows.start;
+        let columns = t.read_rows(&all, std::slice::from_ref(&rows)).map_err(|e| e.to_string())?;
+        for r in 0..rows.len() {
+            each(Record { line: from + r + 2, values: fields.iter().zip(columns.iter().map(|c| c.get(r))).map(text).collect() })?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -154,6 +330,29 @@ mod tests {
         for (f, s) in [(0.1 + 0.2, "0.3"), (1250.5, "1250.5"), (1e15, "1000000000000000"), (-7.0, "-7"), (4.35 * 100.0, "435")] {
             assert_eq!(number(f), s);
         }
+    }
+
+    #[test]
+    fn large_files_are_looked_at_in_some_places() {
+        let path = std::env::temp_dir().join(format!("jssdb-look-{}.csv", std::process::id()));
+        // Values with line breaks, and more than eight places.
+        let row = |i: usize| format!("{i};\"a;{}\nb\";{}\n", i % 7, i * 3);
+        let text: String = std::iter::once("nr;text;wert\n".to_string()).chain((0..900_000).map(row)).collect();
+        std::fs::write(&path, &text).unwrap();
+        let look = Look::within(&path, 10 << 20).unwrap();
+        assert!(!look.is_complete() && look.bytes.len() < 9 << 20);
+        let first = look.texts().last().unwrap();
+        let some = records(std::str::from_utf8(first).unwrap(), ';').unwrap();
+        assert!(some.len() > 1000 && some.iter().all(|r| r.values.len() == 3));
+        let whole = Look::within(&path, 1 << 30).unwrap();
+        assert!(whole.is_complete() && whole.bytes == text.as_bytes() && whole.texts().count() == 1);
+        // One value that is longer than a place.
+        std::fs::write(&path, format!("a;b\n{}", "x".repeat(3 << 20))).unwrap();
+        assert!(Look::within(&path, 1 << 20).unwrap().first == Some(4));
+        std::fs::write(&path, "x".repeat(3 << 20)).unwrap();
+        assert!(Look::within(&path, 1 << 20).unwrap().is_complete());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(whole_lines(b"b\nc,d\n\"e\nf\"\ng", false), b"c,d\n\"e\nf\"\n");
     }
 
     #[test]

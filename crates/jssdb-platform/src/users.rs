@@ -6,13 +6,14 @@ use crate::model::is_name;
 use crate::openid::{Begun, Seen};
 use crate::protocol::note;
 use crate::yaml::{self, Value};
-use argon2::Argon2;
+use argon2::{Argon2, Params};
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 const FILE: &str = "nutzer.yaml";
@@ -20,7 +21,9 @@ pub const MIN_PASSWORD: usize = 12;
 /// Hashing takes longer the longer the password is.
 const MAX_PASSWORD: usize = 200;
 const SESSION: Duration = Duration::from_secs(12 * 60 * 60);
-const MAX_SESSIONS: usize = 1000;
+const MAX_SESSIONS: usize = 10_000;
+/// For one person, on several computers and after closing the browser.
+const MAX_OWN: usize = 20;
 /// Wrong passwords for one name before it has to wait.
 const FREE_TRIES: u32 = 5;
 const MAX_WAIT: Duration = Duration::from_secs(60);
@@ -295,7 +298,8 @@ const MAX_AWAY: usize = 10_000;
 /// Everybody who is signed in. Ends with the program.
 pub struct Sessions {
     open: Mutex<HashMap<String, Session>>,
-    /// Held while a password is checked, so that many at once cannot take all memory.
+    hashers: Hashers,
+    checking: Checking,
     tries: Arc<Mutex<HashMap<String, Tries>>>,
     gate: Arc<Gate>,
     seen: Arc<Seen>,
@@ -305,12 +309,80 @@ pub struct Sessions {
     nobody: String,
 }
 
+/// The names whose passwords are being checked. For one name it goes one after the other, so that
+/// each try knows how the one before it ended.
+#[derive(Default)]
+struct Checking {
+    names: Mutex<HashSet<String>>,
+    less: Condvar,
+}
+
+/// The right to check a password for a name, until it is dropped.
+struct Turn<'a>(&'a Checking, &'a str);
+
+impl Checking {
+    fn names(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn turn<'a>(&'a self, name: &'a str) -> Turn<'a> {
+        let mut names = self.less.wait_while(self.names(), |n| n.contains(name)).unwrap_or_else(PoisonError::into_inner);
+        names.insert(name.into());
+        Turn(self, name)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.names().remove(self.1);
+        self.0.less.notify_all();
+    }
+}
+
+type Work = Box<dyn FnOnce() + Send>;
+
+/// Threads that check and make hashes, in order of arrival. Each hash takes a core and 19 MB. If
+/// the threads of the connections did it, each of them could keep that memory for the next one.
+struct Hashers(mpsc::Sender<Work>);
+
+impl Hashers {
+    fn new() -> Result<Hashers, String> {
+        let (send, work) = mpsc::channel::<Work>();
+        let work = Arc::new(Mutex::new(work));
+        for _ in 0..places() {
+            let work = work.clone();
+            let next = move || work.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            // Ends with the sender.
+            std::thread::Builder::new().name("passwort".into()).spawn(move || while let Ok(f) = next() { f() }).map_err(|e| e.to_string())?;
+        }
+        Ok(Hashers(send))
+    }
+
+    fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+        let (send, answer) = mpsc::channel();
+        let failed = |_| "das Passwort ließ sich nicht prüfen".to_string();
+        // A panic in one must not cost the thread. Without an answer the password counts as wrong.
+        let work = move || drop(catch_unwind(AssertUnwindSafe(|| send.send(f()))));
+        self.0.send(Box::new(work)).map_err(|_| failed(mpsc::RecvError))?;
+        answer.recv().map_err(failed)
+    }
+}
+
+/// How many passwords to check at the same time: one core stays for the others, and all together
+/// take at most a sixteenth of the memory.
+fn places() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let each = u64::from(Params::DEFAULT_M_COST) * 1024;
+    let fit = jssdb_hardware::memory().map_or(1, |m| m / 16 / each);
+    cores.saturating_sub(1).min(usize::try_from(fit).unwrap_or(usize::MAX)).max(1)
+}
+
 pub const WRONG: &str = "Name oder Passwort stimmt nicht";
 
 impl Sessions {
     pub fn new() -> Result<Sessions, String> {
         let nobody = hash(&new_password()?)?;
-        Ok(Sessions { open: Mutex::default(), tries: Arc::default(), gate: Arc::default(), seen: Arc::default(), away: Mutex::default(), nobody })
+        Ok(Sessions { open: Mutex::default(), hashers: Hashers::new()?, checking: Checking::default(), tries: Arc::default(), gate: Arc::default(), seen: Arc::default(), away: Mutex::default(), nobody })
     }
 
     fn open(&self) -> MutexGuard<'_, HashMap<String, Session>> {
@@ -341,12 +413,14 @@ impl Sessions {
 
     /// Whether the password is right. The same answer for a wrong name and a wrong password.
     fn verify(&self, users: &BTreeMap<String, User>, name: &str, password: &str) -> Result<(), String> {
-        let mut tries = self.tries();
-        Self::count(&mut tries, name)?;
+        let _turn = self.checking.turn(name);
+        // Counted before the answer. Whoever has to wait costs nothing.
+        Self::count(&mut self.tries(), name)?;
         let user = users.get(name);
-        let right = is_right(password, user.map_or(&self.nobody, |u| &u.hash));
+        let (typed, hash) = (password.to_string(), user.map_or(&self.nobody, |u| &u.hash).clone());
+        let right = self.hashers.run(move || is_right(&typed, &hash))?;
         if right && user.is_some() {
-            tries.remove(name);
+            self.tries().remove(name);
             return Ok(());
         }
         Err(WRONG.into())
@@ -447,8 +521,12 @@ impl Sessions {
         let token = random_text()?;
         let mut open = self.open();
         open.retain(|_, s| s.since.elapsed() < SESSION);
-        if open.len() >= MAX_SESSIONS {
-            return Err("zu viele Anmeldungen. Versuche es später noch einmal".into());
+        // The oldest one makes room, first of the same person.
+        let own = open.values().filter(|s| s.user == user).count();
+        if own >= MAX_OWN || open.len() >= MAX_SESSIONS {
+            let mine = |s: &Session| own < MAX_OWN || s.user == user;
+            let oldest = open.iter().filter(|(_, s)| mine(s)).min_by_key(|(_, s)| s.since).map(|(t, _)| t.clone());
+            oldest.and_then(|t| open.remove(&t));
         }
         open.insert(token.clone(), Session { user, by, since: Instant::now() });
         Ok(token)
@@ -488,7 +566,8 @@ impl Sessions {
     pub fn change_password(&self, all: &Users, token: &str, name: &str, old: &str, new: &str) -> Result<(), String> {
         let users = all.read()?.unwrap_or_default();
         self.verify(&users, name, old).map_err(|e| if e == WRONG { "das alte Passwort stimmt nicht".into() } else { e })?;
-        let (before, new) = (users.get(name).map(|u| u.hash.clone()), hash(new)?);
+        let new = new.to_string();
+        let (before, new) = (users.get(name).map(|u| u.hash.clone()), self.hashers.run(move || hash(&new))??);
         all.change(name, |users| {
             let user = users.get_mut(name).filter(|u| Some(&u.hash) == before.as_ref()).ok_or("das Passwort wurde inzwischen geändert")?;
             user.hash.clone_from(&new);
@@ -525,6 +604,51 @@ mod tests {
         assert!(s.who(&users, no, "").unwrap().is_none() && s.who(&BTreeMap::new(), no, &token).unwrap().is_none());
         s.leave(&token);
         assert!(s.who(&users, no, &token).unwrap().is_none());
+    }
+
+    #[test]
+    fn many_at_once_get_no_more_tries() {
+        let s = Sessions::new().unwrap();
+        let user = || User { hash: hash("ein gutes Passwort").unwrap(), roles: vec![] };
+        let users: BTreeMap<_, _> = (0..8).map(|i| (format!("n{i}"), user())).collect();
+        let at_once = |name: &(dyn Fn(usize) -> String + Sync), password: &str| -> Vec<Result<String, String>> {
+            std::thread::scope(|t| {
+                let all: Vec<_> = (0..16).map(|i| { let (s, users) = (&s, &users); t.spawn(move || s.enter(users, &name(i), password)) }).collect();
+                all.into_iter().map(|a| a.join().unwrap()).collect()
+            })
+        };
+        // The same person on many computers is no attack.
+        assert!(at_once(&|_| "n0".into(), "ein gutes Passwort").iter().all(Result::is_ok));
+        assert!(at_once(&|i| format!("n{}", i % 8), "ein gutes Passwort").iter().all(Result::is_ok));
+        let wrong = at_once(&|_| "n0".into(), "falsch");
+        assert_eq!(wrong.iter().filter(|r| **r == Err(WRONG.into())).count(), FREE_TRIES as usize);
+        assert!(s.enter(&users, "n0", "ein gutes Passwort").unwrap_err().starts_with("zu viele"));
+        assert!(s.checking.names().is_empty() && s.enter(&users, "n1", "ein gutes Passwort").is_ok());
+    }
+
+    #[test]
+    fn one_name_does_not_hold_up_another() {
+        let s = Sessions::new().unwrap();
+        let users = BTreeMap::from([("anna".to_string(), User { hash: hash("ein gutes Passwort").unwrap(), roles: vec![] })]);
+        let _busy = s.checking.turn("ben");
+        // Nor does something that breaks off.
+        for _ in 0..20 {
+            assert!(s.hashers.run(|| if true { panic!("on purpose") }).is_err());
+        }
+        assert!(s.enter(&users, "anna", "ein gutes Passwort").is_ok());
+    }
+
+    #[test]
+    fn the_oldest_session_makes_room() {
+        let s = Sessions::new().unwrap();
+        let user = || User { hash: hash("ein gutes Passwort").unwrap(), roles: vec![] };
+        let users = BTreeMap::from([("anna".to_string(), user()), ("ben".to_string(), user())]);
+        let enter = |name: &str| s.enter(&users, name, "ein gutes Passwort").unwrap();
+        let no = || Ok(None);
+        let ben = enter("ben");
+        let anna: Vec<_> = (0..=MAX_OWN).map(|_| enter("anna")).collect();
+        assert!(s.who(&users, no, &ben).unwrap().is_some() && s.who(&users, no, &anna[0]).unwrap().is_none());
+        assert!(anna[1..].iter().all(|t| s.who(&users, no, t).unwrap().is_some()));
     }
 
     #[test]

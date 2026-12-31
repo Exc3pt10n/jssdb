@@ -3,7 +3,7 @@
 //! with the bytes really present before memory is reserved for them.
 
 use crate::{Error, Result};
-use jssdb_storage::{Coder, Column, ColumnData, Dictionary, Table, ZONE_ROWS, parallel};
+use jssdb_storage::{Column, ColumnData, Dictionary, Table};
 use jssdb_types::{DataType, Schema};
 use std::io::{self, Read, Write};
 
@@ -94,6 +94,8 @@ pub(crate) struct Layout {
     pub text: u64,
     /// Number of dictionary entries.
     pub entries: Option<u64>,
+    /// Bytes in the file if the column is compressed, see `piece.rs`. The log and older files have plain ones.
+    pub packed: Option<u64>,
 }
 
 impl Layout {
@@ -103,7 +105,7 @@ impl Layout {
             ColumnData::Dictionary { dictionary: d, .. } => (d.bytes().len() as u64, Some(d.len() as u64)),
             _ => (0, None),
         };
-        Layout { validity: c.validity().is_some(), text, entries }
+        Layout { validity: c.validity().is_some(), text, entries, packed: None }
     }
 
     pub fn is_encoded(&self) -> bool {
@@ -111,23 +113,31 @@ impl Layout {
     }
 
     pub fn put(&self, out: &mut Vec<u8>) {
-        out.push(u8::from(self.validity) | u8::from(self.entries.is_some()) << 1);
+        out.push(u8::from(self.validity) | u8::from(self.entries.is_some()) << 1 | u8::from(self.packed.is_some()) << 2);
         out.extend(self.text.to_le_bytes());
         out.extend(self.entries.unwrap_or(0).to_le_bytes());
+        out.extend(self.packed.iter().flat_map(|n| n.to_le_bytes()));
     }
 
-    pub fn get(b: &mut Bytes, ty: DataType) -> Result<Layout> {
+    /// `packed` says whether a column may be compressed.
+    pub fn get(b: &mut Bytes, ty: DataType, packed: bool) -> Result<Layout> {
         let (flags, text, entries) = (b.u8()?, b.u64()?, b.u64()?);
         let dictionary = flags & 2 != 0;
         let is_text = ty == DataType::Utf8;
-        if flags > 3 || !is_text && (dictionary || text > 0) || !dictionary && entries > 0 {
+        if flags > if packed { 7 } else { 3 } || !is_text && (dictionary || text > 0) || !dictionary && entries > 0 {
             return corrupt("invalid column layout");
         }
-        Ok(Layout { validity: flags & 1 != 0, text, entries: dictionary.then_some(entries) })
+        let packed = (flags & 4 != 0).then(|| b.u64()).transpose()?;
+        Ok(Layout { validity: flags & 1 != 0, text, entries: dictionary.then_some(entries), packed })
     }
 
-    /// Bytes this column takes; `None` if that overflows.
+    /// Bytes this column takes in the file; `None` if that overflows.
     pub fn size(&self, ty: DataType, rows: u64) -> Option<u64> {
+        self.packed.or_else(|| self.plain_size(ty, rows))
+    }
+
+    /// Bytes this column takes if it is not compressed, which is about what it takes in memory.
+    pub fn plain_size(&self, ty: DataType, rows: u64) -> Option<u64> {
         let bitmap = rows.div_ceil(64).checked_mul(8)?;
         let offsets = |n: u64| n.checked_add(1)?.checked_mul(8)?.checked_add(self.text);
         let data = match (ty, self.entries) {
@@ -200,76 +210,7 @@ fn write_values(c: &Column, out: &mut dyn Write) -> io::Result<()> {
     }
 }
 
-/// `write_column` for a column that is not loaded, without loading it. Returns its layout.
-pub(crate) fn write_in_pieces(c: &Column, out: &mut dyn Write) -> Result<Layout> {
-    let threads = parallel::available();
-    // Pass on what `f` makes of each piece, in order.
-    fn pass<T: Send>(c: &Column, threads: usize, f: impl Fn(&Column) -> T + Sync, mut take: impl FnMut(T) -> io::Result<()>) -> Result<()> {
-        let pieces: Vec<_> = (0..c.len()).step_by(ZONE_ROWS).map(|at| at..c.len().min(at + ZONE_ROWS)).collect();
-        for some in pieces.chunks(4 * threads) {
-            for done in parallel::map(some.iter(), threads, |r| c.piece((*r).clone()).map(|p| f(&p))) {
-                take(done?)?;
-            }
-        }
-        Ok(())
-    }
-    let bytes = |p: &Column| {
-        let mut v = Vec::new();
-        match p.data() {
-            ColumnData::Dictionary { codes, .. } => write_array(&mut v, codes, u32::to_le_bytes),
-            _ => write_values(p, &mut v),
-        }
-        .expect("nothing fails in memory");
-        v
-    };
-    let coder = c.whole_dictionary()?.map(Coder::new);
-
-    let (mut validity, mut any) = (Vec::new(), false);
-    if c.may_have_nulls() {
-        pass(c, threads, |p| (p.len(), p.validity().map(<[u64]>::to_vec)), |(n, v)| {
-            any |= v.is_some();
-            // All pieces but the last fill their words.
-            validity.extend(v.unwrap_or_else(|| (0..n.div_ceil(64)).map(|w| !0 >> (64 - (n - 64 * w).min(64))).collect()));
-            Ok(())
-        })?;
-        if any {
-            write_array(out, &validity, u64::to_le_bytes)?;
-        }
-    }
-    let (mut text, mut entries) = (0, None);
-    match coder {
-        Some(coder) => {
-            pass(c, threads, |p| bytes(&coder.encode(p)), |b| out.write_all(&b))?;
-            let d = coder.dictionary();
-            write_array(out, d.offsets(), |o| (o as u64).to_le_bytes())?;
-            out.write_all(d.bytes().as_bytes())?;
-            (text, entries) = (d.bytes().len() as u64, Some(d.len() as u64));
-        }
-        None if c.data_type() == DataType::Utf8 => {
-            write_array(out, &[0u64], u64::to_le_bytes)?;
-            // The ends of the texts, counted from the beginning of the piece.
-            let ends = |p: &Column| {
-                let mut at = 0;
-                let one = |r| {
-                    at += p.text(r).map_or(0, str::len) as u64;
-                    at
-                };
-                (0..p.len()).map(one).collect::<Vec<u64>>()
-            };
-            pass(c, threads, ends, |mut e| {
-                e.iter_mut().for_each(|e| *e += text);
-                text = e.last().copied().unwrap_or(text);
-                write_array(out, &e, u64::to_le_bytes)
-            })?;
-            let texts = |p: &Column| (0..p.len()).filter_map(|r| p.text(r)).collect::<String>();
-            pass(c, threads, texts, |t| out.write_all(t.as_bytes()))?;
-        }
-        None => pass(c, threads, bytes, |b| out.write_all(&b))?,
-    }
-    Ok(Layout { validity: any, text, entries })
-}
-
-fn reserve<T>(n: u64) -> Result<Vec<T>> {
+pub(crate) fn reserve<T>(n: u64) -> Result<Vec<T>> {
     let mut v = Vec::new();
     match usize::try_from(n).map(|n| v.try_reserve_exact(n)) {
         Ok(Ok(())) => Ok(v),

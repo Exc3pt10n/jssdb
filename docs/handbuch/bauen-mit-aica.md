@@ -5,7 +5,7 @@ Für alle, die Daten laden und daraus Berichte, Dashboards und Planungen machen.
 ## Einrichten
 
 1. Installiere JSSDB und [AICA](https://github.com/Exc3pt10n/ai-code-assistant) ab Version 0.60.0, mit einem Sprachmodell. Starte AICA danach neu, sonst findet es den Befehl `jssdb` nicht.
-2. Öffne in AICA den Ordner des Projekts, im Beispiel `JSSDB-Beispiel`. Für eigene Daten legst du einen neuen Ordner an und kopierst deine Dateien hinein.
+2. Öffne in AICA den Ordner des Projekts, im Beispiel `JSSDB-Beispiel`. Wie du mit eigenen Daten anfängst, steht unter [Ein eigenes Projekt beginnen](eigenes-projekt.md).
 3. AICA fragt, ob es die Anleitungen von JSSDB verwenden darf. Erlaube es, denn ohne sie kennt das Sprachmodell das Format nicht.
 
 Läuft dein Sprachmodell in der Cloud, gehen alle Daten, die es liest, dorthin. Mit einem Modell auf dem eigenen Rechner bleiben sie dort.
@@ -202,7 +202,7 @@ Gespeichert.
 - **Eine Datei, die schon geladen ist, wird nicht noch einmal geladen.** Es zählt der Inhalt, nicht der Name.
 - **Kommt ein Schlüssel wieder,** hier Auftrag und Position, ersetzt die neue Zeile die alte.
 - **Enthält eine Datei jedes Mal alles,** gehört `lieferung: vollstaendig` in die Tabelle. Sonst bleiben gelöschte Zeilen stehen.
-- **Aus Datenbanken** (PostgreSQL, andere über ODBC) liest JSSDB auf Wunsch nur neue Zeilen. Adresse und Passwort gibst du selbst ein, nie im Chat. Siehe [Datenbanken als Quellen](../platform.md#databases-as-sources).
+- **Datenbanken und Datenströme** gehen auch, siehe [Ein eigenes Projekt beginnen](eigenes-projekt.md#eine-datenbank-dazunehmen). Adresse und Passwort gibst du selbst ein, nie im Chat.
 
 Mit einem Zeitplan läuft das von selbst, solange `jssdb app starten` läuft:
 
@@ -316,7 +316,3 @@ Gib AICA nie ein Passwort. Es braucht keines.
 - Ein Sprachmodell kann sich irren. Fehler im Format findet `pruefen`, eine falsche Formel nicht. Vergleiche deshalb Summen mit der Quelle.
 - Die Befehle oben sind geprüft. Mit AICA unter Windows und einem lokalen Sprachmodell wurden bisher andere erfundene Aufgaben probiert: Personal, eine Bibliothek und Maschinenstillstände. Die verglichenen Zahlen stimmten. Andere Modelle können schlechter abschneiden.
 - Arbeite nicht in einem Projekt, in dem andere gerade planen. Baue in einem eigenen und [liefere es aus](betreiben.md#ein-modell-ausliefern).
-
-## Noch nicht beschrieben
-
-Laufende Datenströme (Kafka, MQTT) und Änderungen direkt aus SAP sind in Arbeit. Dieser Abschnitt folgt, sobald sie fertig sind.

@@ -1,0 +1,7 @@
+planung: ergebnisplan
+titel: Ergebnisplan
+basis: verkauf
+merkmale: [produkt, monat]
+struktur: ergebnis
+kennzahl: umsatz
+versionen: [plan]

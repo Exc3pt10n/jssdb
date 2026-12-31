@@ -2,7 +2,8 @@
 //! file had at first, which a hidden sheet keeps, so that nobody overwrites what others entered
 //! meanwhile.
 
-use crate::access::Reach;
+use crate::access::{Gate, Reach};
+use crate::build::checksum;
 use crate::csv::{self, Format as Written};
 use crate::export::trait_label;
 use crate::functions::rounded;
@@ -10,9 +11,9 @@ use crate::locks::Locks;
 use crate::model::{Limit, Project, Type};
 use crate::planning::{self, Actual, Done, Key, Mask, Refused, base};
 use crate::structure::Form;
-use crate::report::{show_measure, show_with};
 use calamine::{Data, DataRef, Reader, Xlsx};
 use jssdb_persist::Store;
+use jssdb_storage::Database;
 use jssdb_types::{DataType, Field, Meaning, Value};
 use rust_xlsxwriter::{Color, Format, FormatAlign, Formula, Workbook, Worksheet, XlsxError};
 use std::collections::{BTreeMap, BTreeSet};
@@ -234,16 +235,92 @@ fn units(v: f64, measure: &Field) -> Option<i64> {
     rounded(&Value::Float64(v), &Field::new("wert", DataType::Float64, false), measure)
 }
 
-/// Enter what somebody changed in a saved form, all or nothing. Refused if one of these values has
-/// changed in the planning since the file was saved. Rows missing in the file stay as they are.
-pub fn load(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Actual, reach: &Reach, user: &str, store: &mut Store) -> Result<Done, Refused> {
-    let db = store.database();
+/// One value that loading a file changes, as the form shows it.
+#[derive(Debug)]
+pub struct Change {
+    pub key: Vec<Value>,
+    /// The cell in the file.
+    pub place: String,
+    /// Now in the planning, if there is a value.
+    pub before: Option<i64>,
+    pub after: i64,
+    /// Neither the plan nor `ist` had a value, so a name may be mistyped.
+    pub fresh: bool,
+    /// What the file had at first, if somebody has changed the value since. It stays unless it is chosen.
+    pub conflict: Option<i64>,
+}
+
+/// What loading a file would do.
+#[derive(Debug)]
+pub struct Preview {
+    pub traits: Vec<Field>,
+    pub measure: Field,
+    pub changes: Vec<Change>,
+    /// About values that stay as they are.
+    pub notes: String,
+    /// Tells this preview from every other. Loading needs it, so nothing happens that nobody has seen.
+    pub print: String,
+}
+
+/// What somebody changed in a saved form.
+struct Changed {
+    traits: Vec<Field>,
+    measure: Field,
+    planned: BTreeMap<Key, i64>,
+    /// The new value and the cell in the file.
+    values: BTreeMap<Key, (i64, String)>,
+    /// What the file had at first, for values that somebody has changed since.
+    conflicts: BTreeMap<Key, i64>,
+}
+
+/// What `load` would change. Rows missing in the file stay as they are.
+pub fn preview(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Actual, reach: &Reach, db: &Database) -> Result<Preview, Refused> {
+    weigh(p, (name, version), file, actual, reach, db).map(|w| w.0)
+}
+
+fn weigh(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Actual, reach: &Reach, db: &Database) -> Result<(Preview, Changed), Refused> {
     let plan = planning::planning(p, name, version)?;
     let gate = planning::gate(p, plan, reach, db)?;
+    let form = Form::read(p, plan, db)?;
+    let c = changed(p, (name, version), file, (&gate, form.as_ref()), db)?;
+    let new = c.values.iter().map(|(k, v)| (k.clone(), v.0)).collect();
+    let (entries, notes) = planning::weigh(p, (name, version), &new, (&c.planned, actual), (&gate, *reach == Reach::All), db)?;
+    let print = checksum(format!("{name} {version} {entries:?} {:?} {notes}", c.conflicts.keys().map(|k| &k.0).collect::<Vec<_>>()).as_bytes());
+    let changes = entries.into_iter().map(|(key, _, after)| {
+        let key = Key(key);
+        let shown = |v: i64| if form.as_ref().is_some_and(|f| f.turned(&key.0)) { v.saturating_neg() } else { v };
+        Change {
+            place: c.values.get(&key).map_or(String::new(), |v| v.1.clone()),
+            before: c.planned.get(&key).copied().map(shown),
+            after: shown(after),
+            fresh: !c.planned.contains_key(&key) && !actual.sums.contains_key(&key),
+            conflict: c.conflicts.get(&key).copied().map(shown),
+            key: key.0,
+        }
+    }).collect();
+    Ok((Preview { traits: c.traits.clone(), measure: c.measure.clone(), changes, notes, print }, c))
+}
+
+/// Enter what `preview` has shown, all or nothing. Of the values that somebody has changed since the
+/// file was saved only those whose cells are in `chosen`. Refused if the preview would be another one now.
+#[allow(clippy::too_many_arguments, reason = "all of it is known to the caller already")]
+pub fn load(p: &Project, (name, version): (&str, &str), file: &[u8], (print, chosen): (&str, &[&str]), actual: &Actual, reach: &Reach, user: &str, store: &mut Store) -> Result<Done, Refused> {
+    let (seen, c) = weigh(p, (name, version), file, actual, reach, store.database())?;
+    if seen.print != print {
+        return Err(Refused::Changed("die Planung hat sich eben geändert. Nichts wurde eingelesen, sieh dir die Änderungen noch einmal an".into()));
+    }
+    let new = c.values.into_iter().filter(|(k, (_, place))| !c.conflicts.contains_key(k) || chosen.contains(&place.as_str())).map(|(k, v)| (k, v.0)).collect();
+    let gate = planning::gate(p, planning::planning(p, name, version)?, reach, store.database())?;
+    let mut done = planning::set(p, (name, version), &new, (&c.planned, actual), (&gate, *reach == Reach::All), user, store)?;
+    done.message.insert_str(0, "Eingelesen, ");
+    Ok(done)
+}
+
+/// Read a file and compare it with what it had at first and with the planning.
+fn changed(p: &Project, (name, version): (&str, &str), file: &[u8], (gate, form): (&Gate, Option<&Form>), db: &Database) -> Result<Changed, Refused> {
+    let plan = planning::planning(p, name, version)?;
     let (fields, planned) = planning::planned(name, plan, version, db)?;
     let (measure, traits) = fields.split_last().ok_or("die Kennzahl fehlt".to_string())?;
-    // The file has the signs of the form.
-    let form = Form::read(p, plan, db)?;
     let mut book: Xlsx<_> = Xlsx::new(Cursor::new(file)).map_err(|e| format!("das ist keine lesbare Excel-Datei (.xlsx): {e}"))?;
     let (sheet, before) = (cells(&mut book, PLAN)?, cells(&mut book, BEFORE)?);
 
@@ -257,7 +334,8 @@ pub fn load(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Ac
         let key = (0..width).zip(traits).map(|(c, f)| key_value(before.get(&(row, c)), (row, c), f)).collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("das Blatt '{BEFORE}' wurde verändert: {e}"))?;
         let value = plan_value(before.get(&(row, width)), (row, width), measure)?;
-        let turned = form.as_ref().is_some_and(|f| f.turned(&key));
+        // The file has the signs of the form.
+        let turned = form.is_some_and(|f| f.turned(&key));
         old.insert(Key(key), if turned { value.checked_neg().ok_or("ein Wert ist zu groß".to_string())? } else { value });
     }
 
@@ -294,7 +372,7 @@ pub fn load(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Ac
 
     let mut rows = BTreeMap::new();
     let mut changed = BTreeMap::new();
-    let mut conflicts = Vec::new();
+    let mut conflicts = BTreeMap::new();
     let mut row = 0;
     while let Some(((next, _), _)) = sheet.range((row + 1, 0)..).next() {
         row = *next;
@@ -307,7 +385,7 @@ pub fn load(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Ac
         if let Some(other) = rows.insert(Key(key.clone()), row) {
             return Err(Refused::Wrong(format!("die Zeilen {} und {} haben dieselben Merkmale", other + 1, row + 1)));
         }
-        let turned = form.as_ref().is_some_and(|f| f.turned(&key));
+        let turned = form.is_some_and(|f| f.turned(&key));
         for (c, v) in &values {
             let new = plan_value(sheet.get(&(row, *c)), (row, *c), measure)?;
             let new = if turned { new.checked_neg().ok_or("ein Wert ist zu groß".to_string())? } else { new };
@@ -319,33 +397,18 @@ pub fn load(p: &Project, (name, version): (&str, &str), file: &[u8], actual: &Ac
             let now = planned.get(&key).copied().unwrap_or(0);
             // As the file would have it, or large numbers would always differ.
             let now_there = units(number(now, measure), measure).unwrap_or(now);
-            if now_there == new {
+            // Beyond somebody's rights it counts as a change all the same, or they could guess the value.
+            if now_there == new && gate.admits(&key.0) {
                 continue;
             }
             // Nobody learns about values beyond their rights, which are refused below.
             if now_there != old && gate.admits(&key.0) {
-                conflicts.push(format!("{} ({})", place((row, *c)), show_measure(measure, &Value::Int64(now))));
+                conflicts.insert(key.clone(), old);
             }
-            changed.insert(key, new);
+            changed.insert(key, (new, place((row, *c))));
         }
     }
-    if !conflicts.is_empty() {
-        let more = if conflicts.len() > 5 { format!(" und {} weitere", conflicts.len() - 5) } else { String::new() };
-        conflicts.truncate(5);
-        return Err(Refused::Changed(format!(
-            "diese Werte haben sich in der Planung geändert, seit die Datei gespeichert wurde: {}{more}. Nichts wurde eingelesen. Speichere die Planung neu und trage deine Werte dort ein",
-            conflicts.join(", "))));
-    }
-    let known = |key: &[Value]| planned.contains_key(&Key(key.to_vec())) || actual.sums.contains_key(&Key(key.to_vec()));
-    let mut done = planning::set(p, (name, version), &changed, (&planned, actual), (&gate, *reach == Reach::All), user, store)?;
-    let new: Vec<_> = done.entries.iter().filter(|e| !known(&e.0)).collect();
-    if let Some((key, _, _)) = new.first() {
-        let none = std::collections::HashMap::new();
-        let shown: Vec<_> = traits.iter().zip(key).map(|(f, v)| show_with(f, v, &none)).collect();
-        done.message.push_str(&format!(" Davon bisher ohne Wert: {}, etwa {}.", new.len(), shown.join(", ")));
-    }
-    done.message.insert_str(0, "Eingelesen, ");
-    Ok(done)
+    Ok(Changed { traits: traits.to_vec(), measure: Field { name: plan.measure.0.clone(), ..measure.clone() }, planned, values: changed, conflicts })
 }
 
 fn measure_name(plan: &crate::model::Planning) -> &str {

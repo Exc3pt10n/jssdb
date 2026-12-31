@@ -146,7 +146,7 @@ function showApp() {
   if (app.naechster) lines.push(`Nächster Lauf: ${app.naechster}`);
   if (app.neue_zeilen) {
     const [seconds, last] = app.neue_zeilen;
-    lines.push(`Neue Zeilen aus Datenbanken: alle ${seconds} Sekunden${last ? `, ${last[1] === "Fehler" ? `Fehler seit ${last[0]}` : `zuletzt ${last[0]}`}` : ""}`);
+    lines.push(`Neue Zeilen: alle ${seconds} Sekunden${last ? `, ${last[1] === "Fehler" ? `Fehler seit ${last[0]}` : `zuletzt ${last[0]}`}` : ""}`);
   }
   if (app.sicherung) lines.push(app.sicherung[1] ? `Sicherung fehlgeschlagen: ${app.sicherung[1]}` : `Letzte Sicherung: ${app.sicherung[0]}`);
   $("lauf").textContent = lines.join("\n");
@@ -286,7 +286,8 @@ const folded = new Set();
 /** Indent the lines of a hierarchy and add buttons that fold its nodes. `rows` are pairs of a line and its data, `at` is the column of the hierarchy. */
 function foldable(rows, at, closed = false) {
   if (at === null) return;
-  const page = location.hash;
+  // Without filters and version, so what is folded stays so when they change.
+  const page = location.hash.split("/", 2).join("/");
   const names = ([keys]) => keys.slice(0, at + 1).map((k) => (Array.isArray(k) ? k[0] : k));
   const id = (data) => JSON.stringify([page, ...names(data)]);
   const show = () => {
@@ -911,8 +912,8 @@ function showMask(at, m, unasked = false) {
   actions.push(saver("Als Excel-Datei", "/api/vorlage", asked(at), `${at.name}_${at.version}.xlsx`));
   if (at.change && !m.gesperrt) {
     const pick = el("input", { type: "file", accept: ".xlsx", hidden: true });
-    pick.addEventListener("change", () => { if (pick.files.length) change(at, "/api/einlesen", {}, pick.files[0]); });
-    const load = el("button", { type: "button", textContent: "Excel-Datei einlesen", title: "Übernimmt, was du in der gespeicherten Datei geändert hast" });
+    pick.addEventListener("change", () => { if (pick.files.length) loadFile(at, pick.files[0]); });
+    const load = el("button", { type: "button", textContent: "Excel-Datei einlesen", title: "Zeigt, was du in der gespeicherten Datei geändert hast, und übernimmt es dann" });
     load.addEventListener("click", () => { pick.value = ""; pick.click(); });
     actions.push(load, pick);
   }
@@ -1009,12 +1010,12 @@ function showMask(at, m, unasked = false) {
 }
 
 /** Something else than an entry that changes the planning. It waits for the entries before it. */
-function change(at, path, values, file) {
+function change(at, path, values) {
   const mine = turn;
   changing += 1;
   queue = queue.then(() => attempt(async () => {
     try {
-      const { meldung, maske } = await ask(path, [...Object.entries(asked(at)), ...(at.draft ? [["stand", at.stand]] : []), ...(Array.isArray(values) ? values : Object.entries(values))], true, file);
+      const { meldung, maske } = await ask(path, [...Object.entries(asked(at)), ...(at.draft ? [["stand", at.stand]] : []), ...(Array.isArray(values) ? values : Object.entries(values))], true);
       if (mine !== turn) return;
       showMask(at, maske);
       say(meldung);
@@ -1045,20 +1046,88 @@ function askBasis(key, entry, { grund, moeglich, vorschlag }) {
     el("p", { textContent: `${grund} Wonach soll die Summe verteilt werden?` }),
     ...moeglich.map(choice),
     el("div", { className: "knoepfe" }, el("button", { value: "ja", textContent: "Verteilen" }), el("button", { value: "", textContent: "Abbrechen" })));
+  return modal(form, "wahl_titel", form.querySelector("input:checked")).then((yes) => (yes ? form.elements.grundlage.value : null));
+}
+
+/** Show a form over the page, with the focus on `first`. Resolves to whether the button "ja" ended it. */
+function modal(form, title, first) {
   const dialog = el("dialog", {}, form);
-  dialog.setAttribute("aria-labelledby", "wahl_titel");
+  dialog.setAttribute("aria-labelledby", title);
   document.body.append(dialog);
   const leave = () => dialog.close("");
   addEventListener("hashchange", leave);
   return new Promise((done) => {
     dialog.addEventListener("close", () => {
       removeEventListener("hashchange", leave);
-      done(dialog.returnValue === "ja" ? form.elements.grundlage.value : null);
+      done(dialog.returnValue === "ja");
       dialog.remove();
     });
     dialog.showModal();
-    form.querySelector("input:checked").focus();
+    first.focus();
   });
+}
+
+/** What a file would change. Resolves to the cells whose value counts although somebody has changed it meanwhile, or to nothing. */
+async function askLoad({ merkmale, kennzahl, anzahl, werte, geaendert, konflikte, hinweise }, again) {
+  const table = (heads, lines) => el("div", { className: "liste" }, el("table", {}, el("thead", {}, el("tr", {}, ...heads.map((h, i) => head(h, i < merkmale.length ? { className: "links" } : {})))), el("tbody", {}, ...lines)));
+  const names = (keys) => keys.map((k) => el("th", { scope: "row", className: "links", textContent: k }));
+  const cell = (textContent) => el("td", { textContent });
+  const boxes = konflikte.map(([keys, , , , place]) => el("input", { type: "checkbox", value: place, ariaLabel: `Meinen Wert nehmen für ${keys.join(", ")}` }));
+  const yes = el("button", { value: "ja" });
+  const count = () => {
+    const n = anzahl + boxes.filter((b) => b.checked).length;
+    yes.textContent = n === 1 ? "1 Wert übernehmen" : `${n} Werte übernehmen`;
+    yes.disabled = n === 0;
+  };
+  boxes.forEach((b) => b.addEventListener("change", count));
+  count();
+  const more = (all, shown, rest) => (all > shown.length ? [el("p", { textContent: `Gezeigt sind ${shown.length} von ${all}. ${rest}` })] : []);
+  const form = el("form", { method: "dialog" },
+    el("h2", { id: "datei_titel", textContent: "Das ändert die Datei" }),
+    ...(again ? [el("p", { className: "fehler", textContent: again })] : []),
+    ...(werte.length ? [table([...merkmale, `${kennzahl} jetzt`, "neu"], werte.map(([keys, before, after, fresh]) => el("tr", {}, ...names(keys), cell(fresh ? "noch kein Wert" : before), cell(after)))),
+      ...more(anzahl, werte, "Übernommen werden alle.")] : []),
+    ...(konflikte.length ? [el("h3", { textContent: "Inzwischen von anderen geändert" }),
+      el("p", { textContent: "Diese Werte bleiben, wie sie jetzt sind. Kreuze an, wo dein Wert gelten soll." }),
+      table([...merkmale, "als du gespeichert hast", "jetzt", "deiner", "deinen nehmen"], konflikte.map(([keys, old, now, mine], i) => el("tr", {}, ...names(keys), cell(old), cell(now), cell(mine), el("td", {}, boxes[i])))),
+      ...more(geaendert, konflikte, "Die übrigen bleiben, wie sie jetzt sind.")] : []),
+    ...(hinweise ? [el("p", { textContent: hinweise })] : []),
+    el("div", { className: "knoepfe" }, yes, el("button", { value: "", textContent: "Abbrechen" })));
+  form.classList.add("vorschau");
+  if (!await modal(form, "datei_titel", yes.disabled ? form.querySelector("button[value='']") : yes)) return null;
+  return boxes.filter((b) => b.checked).map((b) => b.value);
+}
+
+/** Show what a filled form would change, and enter it once the user agrees. It waits for the entries before it. */
+function loadFile(at, file) {
+  const mine = turn;
+  changing += 1;
+  queue = queue.then(() => attempt(async () => {
+    try {
+      // A copy, because Excel may save the file again while the user looks at the changes.
+      const copy = new Blob([await file.arrayBuffer()]);
+      const send = (more) => ask("/api/einlesen", [...Object.entries(asked(at)), ...more], true, copy);
+      for (let again = ""; ;) {
+        const { vorschau } = await send([]);
+        if (mine !== turn) return;
+        if (!vorschau.anzahl && !vorschau.geaendert) return say(`Die Datei ändert nichts. ${vorschau.hinweise}`.trim());
+        const chosen = await askLoad(vorschau, again);
+        if (mine !== turn) return;
+        if (!chosen) return say("Nicht eingelesen, die Planung ist wie vorher.");
+        try {
+          const { meldung, maske } = await send([["gesehen", vorschau.stand], ["nimm", chosen.join(",")]]);
+          if (mine !== turn) return;
+          showMask(at, maske);
+          return say(meldung);
+        } catch (e) {
+          if (e.status !== 409) throw e;
+          again = e.message;
+        }
+      }
+    } finally {
+      changing -= 1;
+    }
+  }));
 }
 
 function save(at, key, input) {

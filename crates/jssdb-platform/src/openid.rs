@@ -49,7 +49,7 @@ pub struct OpenId {
     /// What stands on the button.
     pub button: String,
     /// The authority of the company, if this computer does not trust it.
-    authority: Option<PathBuf>,
+    pub authority: Option<PathBuf>,
 }
 
 /// What the browser has to bring back.
@@ -90,12 +90,12 @@ fn field(v: &Value, name: &str) -> Result<String, Failed> {
     v[name].as_str().map(String::from).ok_or_else(|| down(format!("in der Antwort des Anbieters fehlt '{name}'")))
 }
 
-fn is_guid(text: &str) -> bool {
+pub fn is_guid(text: &str) -> bool {
     text.len() == 36 && text.char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() })
 }
 
 /// An address without a path.
-fn is_page(text: &str) -> bool {
+pub fn is_page(text: &str) -> bool {
     let host = |h: &str| {
         let (name, port) = h.split_once(':').unwrap_or((h, "443"));
         !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) && port.parse::<u16>().is_ok()
@@ -171,7 +171,7 @@ impl OpenId {
 
     fn get(agent: &Agent, url: &str) -> Result<Value, Failed> {
         let failed = |e: &dyn std::fmt::Display| down(format!("{url}: {e}"));
-        let mut answer = agent.get(url).call().map_err(|e| failed(&e))?;
+        let mut answer = agent.get(url).call().map_err(|e| failed(&format!("{e}{}", over_proxy(url))))?;
         if answer.status() != 200 {
             return Err(failed(&answer.status()));
         }
@@ -378,6 +378,12 @@ fn key<'a>(all: &'a JwkSet, name: Option<&str>) -> Option<&'a Jwk> {
         (Some(k), Some(_)) if name.is_some() => Some(k),
         _ => None,
     }
+}
+
+/// What to add to an error if the way to an address leads over a proxy, which rarely reaches the own network.
+fn over_proxy(url: &str) -> &'static str {
+    let proxied = ureq::Proxy::try_from_env().zip(url.parse().ok()).is_some_and(|(p, uri)| !p.is_no_proxy(&uri));
+    if proxied { ". Der Weg dorthin führt über den Proxy aus HTTPS_PROXY. Steht der Anbieter im eigenen Netz, gehört sein Name in NO_PROXY" } else { "" }
 }
 
 #[cfg(test)]

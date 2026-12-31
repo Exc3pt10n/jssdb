@@ -838,7 +838,7 @@ A message goes out while `starten` runs, when
 
 **What is in it:** the project, the computer, the table with its file or source, and since when. No values from the data and no text of an error, because that can quote a row. The page shows those.
 
-**Secrets.** Addresses, recipients and passwords are only in `zugang/nachrichten.yaml` on each computer: not in Git, not in backups, not in the protocol. So a test server does not write to the people of the live one. Whoever knows the address of a webhook can write to its channel. The password or the address can also come from the environment variable `JSSDB_PASSWORT`.
+**Secrets.** What is used is only in `zugang/nachrichten.yaml` on each computer. Passwords and addresses of webhooks are neither in Git nor in backups nor in the protocol; the protocol, which backups contain, names server, sender and recipients of mails, so that `jssdb app einrichten` can tell what a restored project lacks. So a test server does not write to the people of the live one. Whoever knows the address of a webhook can write to its channel. The password or the address can also come from the environment variable `JSSDB_PASSWORT`.
 
 **Teams.** In the channel choose *Workflows* and the template that posts to a channel when a webhook request is received, and copy its address. The old connectors (*Incoming Webhook*) were retired by Microsoft in May 2026. An HTTPS proxy is taken from `HTTPS_PROXY`.
 
@@ -902,7 +902,7 @@ A planning form shows the last `Merkmal` of the planning across and the others d
 - **Approval.** With `freigabe` in the planning, whoever may change all of it can submit a version. From then on nobody can change it, by whatever way. Somebody with `freigeben: ja` in a role approves it or returns it with a remark, also later if it has to be opened again. Until then the person who submitted can withdraw. A scenario has an approval of its own, but goes on moving with the version that it builds on, so approve that first. The table `plattform_freigaben` keeps all steps.
 - **Comments.** Choose a value and write below the table. A mark in the corner shows where comments are. Everybody who sees the value sees them, also while the version is locked. They cannot be changed or deleted, and stand in the table `plattform_kommentare`.
 - **A draft** is a version with changes that only you see. Tick `Entwurf`, enter values and sums as usual, and publish everything in one step, or discard it. The values below stay live: if somebody else changes one, your draft moves with it, and publishing is refused once so that you look at the new sums first. What has been locked meanwhile stays in the draft. The journal keeps a draft as the version `plan/<user>`, so whoever reads that table with SQL sees it, and a sum over a version must name it exactly.
-- **Excel.** `Als Excel-Datei` saves the form with its values, `ist` on a second sheet and formulas for the sums of the rows. Change the plan there, also with formulas, add lines or months, and `Excel-Datei einlesen` enters everything that you changed in one step, which `Rückgängig` takes back as one. Text instead of a number and a formula that no program has computed yet are refused, results with too many decimal places are rounded, and an emptied cell counts as 0. Lines that are missing in the file stay as they are, and so do gray columns, which are locked. If somebody has meanwhile changed a value that you changed too, nothing is entered and the message names the cells; save the form anew then. A file fits only the planning and version that it was saved from, or a draft of that version.
+- **Excel.** `Als Excel-Datei` saves the form with its values, `ist` on a second sheet and formulas for the sums of the rows. Change the plan there, also with formulas, add lines or months, and `Excel-Datei einlesen` first shows every value that the file would change, now and new, and marks those that had none so far, because a name may be mistyped. Nothing is written until you agree; then everything is entered in one step, which `Rückgängig` takes back as one. Text instead of a number and a formula that no program has computed yet are refused, results with too many decimal places are rounded, and an emptied cell counts as 0. Lines that are missing in the file stay as they are, and so do gray columns, which are locked. If somebody has meanwhile changed a value that you changed too, theirs stays unless you tick yours in the list, which shows both. If the planning changes while you look at the list, nothing is entered and you see it anew. Rights, locks and allowed values hold as in the form. A file fits only the planning and version that it was saved from, or a draft of that version.
 - **Several windows.** The page sends the value it had shown. If the plan has changed since, the entry is refused and the page shows the new value.
 - **Ist-Werte übernehmen** starts a version with the values of `ist`. It is offered only while the version is empty or all 0.
 - **Modell und Daten laden** does what `ausfuehren` does and reads the model again. Use it while the page runs, because the other commands that need the database cannot open it then.
@@ -924,6 +924,30 @@ From a typed value to a form with new sums, without browser and network: 10 mill
 Before [grouping by packed keys](decisions.md#experiments), computing all sums anew took 146 ms on this machine. Keeping the sums that cannot change still saves more than half of the time. The programs are `measure_planning.rs` and `measure_planning.py` in `crates/jssdb-platform/examples`.
 
 Queries of reports, forms and rules that join a table of at least 20,000 rows go through the [optimizer](optimizer-design.md#rewrites). A report over 5M rows with five small tables of master data (4 threads, cloud) took 15 instead of 112 ms with a filter on two of them, and about as long as before without a filter. What fills a table is run as it is written, because the order of its rows is kept.
+
+### How many people it serves
+
+Measured on 2026-12-31 with [measure_users](../crates/jssdb-platform/examples/measure_users.rs) on a shared 4-core cloud machine: 3 million rows, encrypted connections, everybody signed in with a user of their own. On average each person clicks every 8 seconds; the pauses vary. Four of five read: overviews with four tiles, and reports that they filter and drill down. One of five plans. Every page also asks for changes every 3 seconds. The program that plays the people ran on the same machine and took part of its time. Milliseconds until the answer was complete, median and 95th percentile, over 15 seconds; the time of the browser is not included.
+
+| | whole overview | report | entry in a planning | processor (of 400 %) | memory, at most |
+|---|---|---|---|---|---|
+| **People look at much the same** | | | | | |
+| 200 people | 5 / 8 | 3 / 5 | 7 / 41 | 39 % | 128 MB |
+| 200, while 150,000 changed rows are loaded | 5 / 19 | 3 / 8 | 8 / 47 | 43 % | 380 MB |
+| 500 | 5 / 11 | 3 / 5 | 8 / 135 | 80 % | 423 MB |
+| 500, while loading | 6 / 24 | 3 / 9 | 9 / 120 | 94 % | 622 MB |
+| **Nearly everybody filters differently** | | | | | |
+| 50 | 30 / 38 | 11 / 14 | 8 / 18 | 40 % | 116 MB |
+| 200 | 30 / 47 | 11 / 23 | 9 / 47 | 146 % | 398 MB |
+| 200, while loading | 33 / 75 | 11 / 36 | 11 / 60 | 79 % | 610 MB |
+| 500 | **8,405 / 12,433** | 1,155 / 6,631 | 116 / 2,554 | 308 % | 667 MB |
+
+The times vary with the load of the shared machine: a second run of 200 people who filter differently had 95th percentiles up to twice as long. So a machine with 4 cores serves 200 people with this much data, whatever they look at. With 500 it depends: if they all filter differently, it is too small. No request failed in these runs, and every accepted entry counted exactly once in the plan, also when several people changed the same cell: the first one wins, and the others see the new value.
+
+- **What decides is the computing of reports.** It grows with the rows that a report reads. As many reports are computed at once as there are cores, and the others wait. Equal ones are computed once: an answer is kept until the data, the model or the day changes, for everybody who may see the same rows and figures. All kept answers together take at most 64 MB.
+- **At most 512 connections at a time.** Further ones wait until one is free. A page needs one only while it asks for something.
+- **Signing in** takes about 22 ms of one core and 19 MB for each person, because passwords are made slow to guess. All cores but one check them at the same time, as long as that needs at most a sixteenth of the memory. When 500 people signed in at the same moment, half of them were in after 2.6 seconds and the last one after 4.7. Whoever was already in opened a planning in 13 ms meanwhile. For one name passwords are checked one after another, so many tries at once do not get around the wait after five wrong ones.
+- **Not measured:** more rows with many people, other machines, real browsers in this number, a slow network, and longer than a minute at a time.
 
 ## Users and roles
 
@@ -964,7 +988,7 @@ This protects the page, not the files: whoever can read the project folder can r
 
 ### Signing in with the account of the company
 
-People can sign in with the account of their company: from an Active Directory in the own network, from Microsoft Entra ID, or from another provider that speaks OpenID Connect. Nobody has to be created here, because the groups there decide about the roles. `zugang/anmeldung.yaml`, written by hand, sets it up. For an Active Directory:
+People can sign in with the account of their company: from an Active Directory in the own network, from Microsoft Entra ID, or from another provider that speaks OpenID Connect. Nobody has to be created here, because the groups there decide about the roles. `jssdb app anmeldung PROJEKT --einrichten` asks for everything, tries it and writes `zugang/anmeldung.yaml`; it needs a local administrator first. The file can also be written and changed by hand. For an Active Directory:
 
 ```
 art: active-directory
@@ -1013,7 +1037,7 @@ The provider has to know `https://jssdb.firma.de/anmeldung/zurueck` as the addre
 - **The log** has the first sign-in of everybody, changes of their roles and changed lines of `anmeldung.yaml`.
 - **Another directory** has other identifiers for the same people. After such a change stop the platform and delete `zugang/personen.yaml`, or everybody is refused.
 - **Wrong passwords** in an Active Directory make a person wait here as with local users, whichever of their names they type. The directory counts them too, and may lock the account.
-- **Secret.** The password of the account is in `zugang/anmeldung-geheimnis.yaml`, on Linux readable only for the owner. Backups leave it out: run `--geheimnis` again after restoring.
+- **Secret.** The password of the account is in `zugang/anmeldung-geheimnis.yaml`, on Linux readable only for the owner. Backups leave it out: run `--geheimnis` again after restoring, see `jssdb app einrichten`.
 
 Tried on 2026-12-31 with Samba 4.19 as the Active Directory and made-up people: groups within groups, a second server when the first one hangs, blocked accounts, changed groups and passwords. With Keycloak 26 as the provider, in a browser: signing in, a refused person, a code in another browser or used twice, a blocked account, a changed group, and another account after signing out. **Not tried:** Entra ID, an Active Directory of Microsoft, and one with several domains; people and groups must be in the domain of `basis`.
 
@@ -1039,7 +1063,7 @@ Without `--adresse` only this computer can connect. Any other address is refused
 - **Certificate.** Two files in PEM format: the certificate followed by the ones that lead to its root, and the key. They come from the authority of your company or from a public one, such as Let's Encrypt. `starten` does not make one itself, because browsers warn of such certificates and people would learn to ignore that. A renewed certificate is used from the next connection on, without a restart. If it cannot be read, the old one stays in use and the platform writes the reason to its log.
 - **Encryption** is TLS 1.2 or 1.3 by [rustls](https://github.com/rustls/rustls).
 - **Only the platform** listens there. The server of the database and its PostgreSQL port stay on 127.0.0.1.
-- **For a company network or a VPN.** The page answers at most 64 connections at a time and has not been examined by outside security testers, so do not put it on the open internet.
+- **For a company network or a VPN.** The page [answers up to 512 connections at a time](#how-many-people-it-serves) and has not been examined by outside security testers, so do not put it on the open internet.
 
 ## Backups
 
@@ -1050,6 +1074,8 @@ jssdb app wiederherstellen E:/sicherungen/verkauf-2027-01-31-020000 verkauf
 ```
 
 A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. The passwords of [databases](#databases-as-sources) and messages of [MQTT](streams.md) that no run has stored yet are left out. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
+
+**What is missing after restoring.** Sources, messages and the secret of the company sign-in belong to one computer and are not in a backup. `wiederherstellen` lists those that the model needs or the protocol knows, each with the command that sets it up; `jssdb app einrichten PROJEKT` shows the list again, also for a project that came through Git. Addresses come from the protocol, never passwords. The options of `starten`, such as the certificate, are not known there.
 
 - **While the platform runs,** `sichern` cannot open the database; use `--sicherungen`. The first backup is made at the start unless the last one is less than a day old. People go on working meanwhile. After a failure it is tried again every hour, and those who may load see the error on the page. No backup is made of a damaged table; the older ones stay.
 - **The last 14 stay.** Older ones are deleted, but only folders named like a backup of this project whose `sicherung.txt` contains its full path. So projects of the same name can share a folder. After a project has moved, its older backups are neither counted nor deleted.
@@ -1105,7 +1131,7 @@ The first command sends the model to the server, which checks it, computes it wi
 
 ## Testing the pages
 
-The tests in `crates/jssdb-platform/browser` use the pages in Chromium as people do: they filter reports, click charts, plan (also two people at once), approve, load data and sign in. They need Node.js 22.
+The tests in `crates/jssdb-platform/browser` use the pages in Chromium as people do: they filter reports, fold hierarchies and structures, click charts, plan (also two people at once), run functions, approve, load data and sign in. They need Node.js 22.
 
 ```
 cargo build --bin jssdb
@@ -1123,6 +1149,10 @@ npm test                             # or: npm test -- planning -g "two people"
 - A table that reads only tables, not `rohdaten`, is computed in full whenever one of them changes.
 - An `umrechnung` reads at most one `rohdaten` table. To join two, give each its own table first.
 - A `sicht` with a query is computed for every report and every day of a `verlauf`. With 400,000 relations of 20,000 made-up persons a report for one day took 0.5 seconds on a 4-core cloud machine, and 12 days of a course 1.7 seconds.
-- One path per table. All rows pass through memory as text, also those of Parquet files and databases.
+- Tables may be larger than the memory: CSV and Parquet files and the results of databases are read in pieces, and what a run computes goes to temporary files where it does not fit. A large delivery for a `bestand` is spread over parts by its keys, and one part after the other is applied. See [the measurements](performance-results.md#through-the-platform). These still have to fit into memory:
+  - what a run reads from an Excel file or a stream.
+  - with `neu_ab` and `ueberlappung`, the stored rows that the source sends again.
+  - the rows of a report, and the rows that a run sets aside.
+- `vorschlag` reads files up to 32 MB as a whole. Of a larger CSV or Parquet file it looks at eight places from the beginning to the end and says so, because a type or a key that fits there may not fit everywhere.
 - A database is used by one command at a time, and not while `jssdb serve` has it open.
-- Columns of large tables are read from the database when a request needs them. Between requests they take at most half of the memory, see [loading on demand](storage-design.md#loading-on-demand).
+- Columns of large tables are read from the database when a request needs them. Between requests they take at most half of the memory, or of the limit that a container sets, see [loading on demand](storage-design.md#loading-on-demand).

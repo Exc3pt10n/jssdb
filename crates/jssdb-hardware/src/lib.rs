@@ -47,10 +47,21 @@ fn total_memory() -> Option<u64> {
     let info = read("/proc/meminfo")?;
     let line = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
     let machine = line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? * 1024;
-    // Without a limit, the first of these says "max" and the second a very large number.
-    let limits = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"];
-    let container = limits.iter().find_map(|p| read(p)?.trim().parse::<u64>().ok());
-    Some(container.map_or(machine, |c| c.min(machine)))
+    // Every group that this process is in can have a limit, such as one of systemd in a container. Without one, the
+    // first kind of file says "max" and the second a very large number.
+    let groups = read("/proc/self/cgroup").unwrap_or_default();
+    let mine = groups.lines().filter_map(|l| {
+        let (kinds, path) = l.split_once(':')?.1.split_once(':')?;
+        let (root, file) = match kinds {
+            "" => ("/sys/fs/cgroup", "memory.max"),
+            k if k.split(',').any(|k| k == "memory") => ("/sys/fs/cgroup/memory", "memory.limit_in_bytes"),
+            _ => return None,
+        };
+        Some(std::path::Path::new(path).ancestors().map(move |a| format!("{root}{}/{file}", a.display())).collect::<Vec<_>>())
+    });
+    let roots = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"].map(String::from);
+    let limits = mine.flatten().chain(roots).filter_map(|p| read(&p)?.trim().parse::<u64>().ok());
+    Some(limits.fold(machine, u64::min))
 }
 
 #[cfg(windows)]

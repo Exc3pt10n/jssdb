@@ -338,7 +338,7 @@ files were dropped from memory before each run. JSSDB with `--cache 400 --memory
 | The table joined with itself | 4.5 | 3.7 |
 
 Before, the import and all queries with large groupings and joins failed under this limit. DuckDB is ahead mostly because it compresses its file, which then fits
-into the limit, while JSSDB reads 8 bytes per number.
+into the limit, while JSSDB read 8 bytes per number then. That has [changed](#compressed-table-files) since.
 
 Appending the same 60M rows once more took 34 s, a checkpoint of the then 120M rows (8.5 GB) 24 s, and four aggregates over them, one of them
 `count(DISTINCT kunde)`, 5.4 s, all with the same limit.
@@ -358,6 +358,67 @@ Changing the table, with the same limit, in seconds. All sums agree with those o
 A `DELETE` of 28M scattered rows at once is refused, in several steps it works.
 
 With 5M rows, which fit, eight of these queries take as long as before (best of 9 to 12 runs, differences in both directions within the spread of 5 to 10 %).
+
+### Through the platform
+
+31 December 2026, the same machine, limit and file: `rohdaten`, `bewegungen` computed from them with a check of each row, and 5,000 articles
+as a `bestand`. One run each. The sums are those that DuckDB finds in the file.
+
+| `jssdb app ...` | Seconds | Resident memory |
+|---|--:|--:|
+| `ausfuehren`, 60M rows for the first time | 145 | 446 MB |
+| `ausfuehren` with nothing new | 7 | 315 MB |
+| `ausfuehren`, a second delivery of 10M rows | 59 | 826 MB |
+| `ausfuehren` after a change of the model, 70M rows | 118 | 488 MB |
+| `bericht`, sums by article group or region | 3 | 335 MB |
+| `ausfuehren`, another file with 12M rows of three columns | 15 | 574 MB |
+| the same file into a `bestand` with 12M keys | 26 | 633 MB |
+| a second file with other values for all of them and 100,000 more | 42 | 805 MB |
+| the 12M rows from PostgreSQL 16 on the same machine, into a `bestand` | 34 | 635 MB |
+| the same once more, nothing has changed | 21 | 417 MB |
+| `vorschlag` for the file with 60M rows, with copying it into the project | 27 | 128 MB |
+
+Before, the file with 12M rows could not be loaded, neither with this limit nor with 16 GB, as the query that computes the table needed more than
+2 GiB. Where there is room, JSSDB takes it: with 16 GB the last run takes 18 s and 3.9 GB. 2M rows take as long as before (6.4 to 6.9 s for both).
+
+A `bestand` was a single map of all keys, now several threads fill one for each part. With 16 GB, 12M keys from PostgreSQL take 40 s and 4.3 GB instead of 65 s and
+6.6 GB, and a file with 1M keys 2.2 to 2.3 s instead of 3.5 to 4.5 s. 100,000 keys take 0.23 s both ways (medians of 24 runs).
+
+## Compressed table files
+
+31 December 2026, a cloud machine with 4 threads. The same program before and after [table files are compressed](storage-design.md#compressed-table-files), and DuckDB 2.0.1.
+
+| Size of the database | Before | Now | DuckDB |
+|---|--:|--:|--:|
+| TPC-H, scale 1 | 1,122 MiB | 257 MiB | 267 MiB |
+| Goods movements, 60M rows and 2M customers | 4,125 MiB | 654 MiB | 839 MiB |
+
+The goods movements are made up, and the document number in them (`B0000004711`) compresses to almost nothing, which real ones would not do to this degree.
+The text of TPC-H is made up too, but its free comments take most of the space.
+
+The goods movements with a limit of 1 GiB for each process, *with* the pages that the system keeps of files, which were dropped from memory before each run.
+`--cache 400 --memory 400`, DuckDB with `memory_limit` 700 MB. The better of two runs, in seconds; the import once.
+
+| | Before | Now | DuckDB |
+|---|--:|--:|--:|
+| Import of the CSV file | 24.5 | 18.3 | 17.7 |
+| Three sums by region | 1.37 | 0.97 | 0.58 |
+| Sum since a date | 0.60 | 0.10 | 0.21 |
+| Sum of a range of ids | 0.49 | 0.06 | 0.18 |
+| Sums by year, month and article group (join) | 1.91 | 0.93 | 0.65 |
+| Sums by country (join with 2M customers) | 1.30 | 0.64 | 2.66 |
+| Sums of 2M customers, the 5 largest | 6.9 | 5.6 | 4.1 |
+| The 5 largest rows | 2.1 | 1.6 | 0.4 |
+| Count of 60M different texts | 18.3 | 17.6 | 6.1 |
+| The table joined with itself | 4.8 | 3.6 | 6.0 |
+
+The two sums over a part of the table gain most, because the smallest and largest numbers of the pieces no longer have to be found by reading the column.
+What is left in the others is work on the rows, not reading. The disk of this machine reads about 2 GB per second; a slower one gains more.
+
+Tables that fit into memory: a query on loaded columns runs on the same arrays as before. Loading them is faster (20M rows, files in the page cache, ms): integers 134 to 153 instead of
+225 to 256, prices 273 instead of 342, document numbers 540 instead of 760. The 22 queries of TPC-H at scale 1, each as a command that loads its columns first, take 15.0 s
+instead of 15.2 s in total, single ones between 27 % less and 10 % more; many of them do not last long enough to tell. Creating a table of 1M rows takes 9 to 12 ms instead of 35 to 41, a checkpoint of it 45 to 50
+instead of 74 to 83 (`measure` in `jssdb-persist`, two runs).
 
 ## Joins and LIKE
 

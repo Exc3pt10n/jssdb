@@ -733,7 +733,8 @@ impl Checker<'_> {
                     [(k, _), (since, _)] => k == hierarchy::NODE && is_day(since),
                     _ => false,
                 };
-                if t.kind != Kind::State || !key || !has(hierarchy::PARENT) || ![hierarchy::NODE, hierarchy::PARENT, hierarchy::LABEL].into_iter().all(text) {
+                let named = !has(hierarchy::LABEL) || text(hierarchy::LABEL);
+                if t.kind != Kind::State || !key || !has(hierarchy::PARENT) || !named || ![hierarchy::NODE, hierarchy::PARENT].into_iter().all(text) {
                     self.problem(&file, *line, "die Tabelle einer Hierarchie muss ein Bestand mit schluessel: [knoten] und felder: [eltern] oder \
                                                 [eltern, bezeichnung] sein, alle vom Typ text. Ändert sie sich mit der Zeit, ist der Schlüssel [knoten, gueltig_ab] mit einem datum");
                 }

@@ -1,7 +1,7 @@
 "use strict";
 
 const fs = require("node:fs");
-const { test, expect, expectRows, rows } = require("./platform");
+const { test, expect, expectRows, filter, rows } = require("./platform");
 
 const ALL = [
   ["Gemüse", "K Karotte", "2.700,00", "270,00", "10,0"],
@@ -9,14 +9,6 @@ const ALL = [
   ["Obst", "A Apfel", "900,00", "90,00", "10,0"],
   ["Obst", "B Birne", "1.800,00", "180,00", "10,0"],
 ];
-
-/** Open the filter of a Merkmal in the box of a report. */
-async function filter(page, label, value) {
-  const line = page.locator("#aktionen .merkmal").filter({ has: page.locator("strong", { hasText: label }) });
-  await line.locator("summary").click();
-  await line.getByRole("checkbox", { name: value }).check();
-  await line.getByRole("button", { name: "Anwenden" }).click();
-}
 
 test("a report is filtered, taken back and laid out anew", async ({ platform }) => {
   const page = await platform.signIn("anna", "#bericht/produkte_bericht");

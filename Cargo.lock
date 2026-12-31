@@ -1552,6 +1552,7 @@ dependencies = [
  "jssdb-jqir",
  "jssdb-storage",
  "jssdb-types",
+ "lz4_flex 0.14.2",
 ]
 
 [[package]]
@@ -1587,6 +1588,7 @@ dependencies = [
  "rustls-platform-verifier",
  "saphyr-parser",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-postgres-rustls",
  "ureq",

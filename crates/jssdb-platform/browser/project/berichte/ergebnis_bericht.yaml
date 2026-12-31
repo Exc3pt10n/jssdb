@@ -1,0 +1,6 @@
+bericht: ergebnis_bericht
+titel: Ergebnisrechnung
+sicht: verkauf
+zeilen: [ergebnis]
+kennzahlen: [umsatz]
+aufriss: [region]

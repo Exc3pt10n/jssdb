@@ -62,6 +62,42 @@ Die Seite ist für ein Firmennetz oder VPN gemacht. Stell sie nicht offen ins In
 
 Wie du daraus auf einem Linux-Server einen Dienst machst, der mit dem Rechner startet, steht Schritt für Schritt unter [Running on a server](../running-on-a-server.md). Windows als Server ist nicht erprobt.
 
+## Anmelden mit dem Firmenkonto
+
+Statt Nutzer einzeln anzulegen, kannst du Gruppen eurer Firma die Rollen geben: aus Active Directory, Microsoft Entra ID oder einem anderen Anbieter mit OpenID Connect, etwa Keycloak. Das braucht die Seite [für andere Rechner](#für-andere-rechner), also ein Zertifikat.
+
+Leg zuerst einen lokalen Nutzer an, der auch dann hineinkommt, wenn der Anbieter nicht antwortet. Dann beantwortest du Fragen:
+
+```sh
+jssdb app nutzer verkauf notfall --rollen alles
+jssdb app anmeldung verkauf --einrichten
+```
+
+JSSDB fragt nach dem Anbieter, der Adresse eurer Seite und danach, welche Gruppe welche Rollen bekommt. Zuletzt kommt das Geheimnis, das du beim Tippen nicht siehst. Erst wenn der Anbieter antwortet, wird gespeichert. Die Angaben stehen danach lesbar in `zugang/anmeldung.yaml`, hier für Keycloak:
+
+```sh
+# zugang/anmeldung.yaml
+art: oidc
+aussteller: "https://sso.firma.de/realms/firma"
+anwendung: "jssdb"
+seite: "https://jssdb.firma.de"
+gruppen_feld: "groups"
+gruppen:
+  "Vertrieb Nord": [vertrieb_nord]
+  "Leitung": [alles]
+```
+
+Du darfst die Datei ändern, etwa für eine neue Gruppe. `jssdb app anmeldung verkauf` prüft sie und zeigt, wer sich bisher angemeldet hat. Beim Anbieter muss `https://jssdb.firma.de/anmeldung/zurueck` als erlaubte Rücksprungadresse stehen, und er muss Namen und Gruppen mitschicken.
+
+![Anmeldung mit dem Knopf für das Firmenkonto](bilder/anmelden.png)
+
+- **Wer in keiner der Gruppen ist,** wird abgewiesen, mit einem Satz, der den Grund nennt.
+- **Verlässt jemand die Firma oder die Gruppe,** wirkt das nach höchstens 15 Minuten auch in offenen Sitzungen.
+- **Läuft das Geheimnis ab,** trägst du das neue mit `jssdb app anmeldung verkauf --geheimnis` ein.
+- **Meldet der Befehl eine abgebrochene Verbindung** und nennt einen Proxy, dann trage den Namen des Anbieters in die Umgebungsvariable `NO_PROXY` ein.
+
+Für Entra ID gibt es eine [Anleitung mit allen Schritten](../anmeldung-entra.md), für Active Directory steht die Datei [in der Referenz](../platform.md#signing-in-with-the-account-of-the-company). Erprobt sind Keycloak 26 und Samba als Active Directory, mit erfundenen Personen. **Mit Entra ID und einem Active Directory von Microsoft wurde es noch nicht probiert.**
+
 ## Ein Modell ausliefern
 
 Gebaut wird auf einem anderen Rechner als dem, auf dem alle arbeiten. Das Projekt liegt in Git, und ausgeliefert wird der letzte Commit:
@@ -115,6 +151,27 @@ Niemand erfährt auf diesem Rechner von selbst, wenn Daten nicht wie geplant lad
 
 Läuft JSSDB selbst nicht, kann es das niemandem melden. Lass die Adresse deshalb von eurer eigenen Überwachung prüfen. Erprobt ist der Versand mit nachgebauten Gegenstellen, noch nicht mit Teams oder Exchange.
 
+## Viele Daten
+
+Tabellen dürfen größer sein als der Arbeitsspeicher. JSSDB liest CSV- und Parquet-Dateien und Datenbanken stückweise und legt beim Rechnen Zwischenstände auf die Platte. Gemessen am 31. Dezember 2026 unter Linux mit 4 Kernen, mit einer einzigen Datei aus 12 Millionen erfundenen Messwerten (424 MB, fünf Spalten) und höchstens 1 GB Speicher für JSSDB:
+
+| Was | Speicher | Dauer |
+|---|---|---|
+| `vorschlag` für die Datei | 115 MB | 2 Sekunden |
+| erster Lauf | 597 MB | 39 Sekunden |
+| alles neu berechnen mit `--neu` | 727 MB | 51 Sekunden |
+| Lauf ohne neue Daten | 189 MB | 1 Sekunde |
+| Bericht über alle Zeilen nach Monaten | 287 MB | 0,5 Sekunden |
+
+Ist mehr Speicher da, nimmt JSSDB ihn auch: `--neu` brauchte ohne Grenze 4,3 GB und 46 Sekunden.
+
+Darauf kommt es an:
+
+- **Prüfe bei großen Dateien den Vorschlag genauer.** Ab 32 MB sieht sich `vorschlag` nur Stellen aus der ganzen Datei an und sagt das. Was nicht passt, meldet der erste Lauf.
+- **In den Speicher passen muss weiterhin,** was ein Lauf aus Excel-Dateien oder laufenden Nachrichten liest, was er aussortiert, gespeicherte Zeilen, die mit `ueberlappung` noch einmal kommen, und die Zeilen eines Berichts. Teile sehr große Excel-Dateien auf oder speichere sie als CSV. Bei Berichten hilft ein Filter.
+- **Reicht der Speicher für eine Abfrage nicht,** bricht sie mit einer Meldung ab, und nichts ist verändert.
+- **Geht dem Rechner der Speicher aus,** beendet das Betriebssystem JSSDB mitten im Lauf. Die Tabellen bleiben dabei, wie sie vorher waren.
+
 ## Sichern und wiederherstellen
 
 ```console
@@ -132,13 +189,20 @@ jssdb app wiederherstellen Sicherungen/JSSDB-Beispiel-2027-01-31-020000 JSSDB-Be
 
 - **Eine Sicherung enthält alles:** Modell, Lieferungen, Tabellen, Planwerte, Nutzer. Sie ist nicht verschlüsselt, also schütze den Ordner.
 - **Leg sie auf eine andere Platte oder einen anderen Rechner,** sonst hilft sie bei einem Defekt nicht.
-- **Nicht enthalten** sind das Zertifikat, die Passwörter von Datenbanken und die Adressen für Nachrichten.
+- **Nicht enthalten** sind das Zertifikat, die Adressen und Passwörter von Datenbanken und Datenströmen, die Adressen für Nachrichten und das Geheimnis für das Firmenkonto. Was davon einzurichten ist, zeigt `wiederherstellen` gleich an, mit dem passenden Befehl. Ohne die Quellen scheitert der nächste Lauf.
 - **Probier das Wiederherstellen einmal aus,** bevor du es brauchst.
+
+Dieselbe Liste bekommst du jederzeit, auch für ein Projekt, das aus Git kommt:
+
+```console
+$ jssdb app einrichten JSSDB-Beispiel
+Es fehlt nichts: …
+```
 
 ## Eine neue Version einspielen
 
 1. Beende die Seite und mach eine Sicherung.
-2. Ersetze das Programm. Unter Windows ist vorgesehen, die neue Version darüber zu installieren, das ist aber bisher [nur in Wine erprobt](README.md#installieren). Behalte die alte.
+2. Ersetze das Programm. Unter Windows ist vorgesehen, die neue Version darüber zu installieren, das ist aber bisher nur in Wine erprobt, einer Nachbildung von Windows unter Linux. Behalte die alte.
 3. Starte die Seite wieder. Alle müssen sich neu anmelden, gespeicherte Eingaben bleiben.
 4. Erneuere in jedem Projekt, an dem mit AICA gebaut wird, die Anleitung:
 
@@ -148,7 +212,7 @@ Geschrieben: …
 AICA fragt einmal je Anleitung, ob sie gelten soll.
 ```
 
-Gibt es Probleme, geh zum alten Programm zurück. Kann es die Datenbank nicht mehr öffnen, nimm die Sicherung von vorher.
+Gibt es Probleme, geh zum alten Programm zurück. Meldet es `unsupported storage format version 2`, hat die neue Version die Datenbank schon komprimiert gespeichert. Dann nimm die Sicherung von vorher.
 
 ## Wer hat was geändert
 
@@ -168,14 +232,8 @@ Auf der Seite kann niemand das Protokoll ändern. Es ist aber eine Datei im Proj
 |---|---|
 | `the database is open elsewhere` | Die Seite oder ein anderer Befehl benutzt die Datenbank. Lade auf der Seite oder beende sie |
 | `für andere Rechner braucht es ein Zertifikat …` | `--adresse` verlangt Zertifikat, Schlüssel und mindestens einen Nutzer |
+| `dafür reicht der Speicher nicht …` | Ein Lauf liest zu viel auf einmal oder ein Bericht hat zu viele Zeilen, siehe [Viele Daten](#viele-daten) |
 | Ein Lauf scheitert | Nichts ist gespeichert. Die Seite **Ladeläufe** nennt Tabelle, Datei und Zeile. Behebe die Ursache und wiederhole den Lauf |
 | Berichte zeigen keine Namen | Der Lauf warnt mit „stehen nicht in den Stammdaten“. Meist schreiben zwei Systeme Nummern verschieden, etwa mit und ohne führende Nullen |
 | Alle Nutzer haben ihr Passwort verloren | `jssdb app nutzer PROJEKT NAME --neues-passwort` auf dem Rechner, auf dem JSSDB läuft |
 | Eine Tabelle ist beschädigt | JSSDB zeigt einen Fehler statt falscher Zahlen. [So gehst du vor](../running-on-a-server.md#when-a-table-is-damaged) |
-
-## Noch nicht beschrieben
-
-Diese Abschnitte folgen, sobald die Funktionen fertig sind:
-
-- **Anmelden mit dem Firmenkonto** (Active Directory, Entra ID). Heute hat JSSDB eigene Nutzer und Passwörter.
-- **Tabellen, die größer sind als der Arbeitsspeicher.** Heute müssen alle Tabellen eines Projekts hineinpassen.

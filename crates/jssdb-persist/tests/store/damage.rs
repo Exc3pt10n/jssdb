@@ -1,7 +1,7 @@
 //! Damaged and hostile files: an error or the original content, never a panic,
 //! wrong data, or memory use out of proportion to the files.
 
-use crate::data::{Rng, check_derived, dump, encoded, rows, special_tables, table};
+use crate::data::{Rng, check_derived, dump, encoded, noise, rows, special_tables, table};
 use crate::sim::Sim;
 use jssdb_persist::{Change, Error, crc32c};
 use jssdb_storage::{Column, Table};
@@ -149,6 +149,10 @@ fn cut_extended_blanked_and_swapped_files() {
             survives(&disk, name, Some(blank), want, &format!("zeros at {n}"));
         }
         for extra in [vec![0], vec![0; 600], vec![0x5a; 30], good.clone()] {
+            if extra.is_empty() {
+                // The file of a table without rows.
+                continue;
+            }
             let longer = [good.clone(), extra].concat();
             let ok = survives(&disk, name, Some(longer), want, "extended");
             assert_eq!(ok, *name == log, "{name} extended");
@@ -179,7 +183,7 @@ fn damage_before_intact_log_entries_is_an_error() {
 fn damage_in_any_block_of_a_large_file() {
     const BLOCK: usize = 1 << 20;
     let disk = Sim::new(1);
-    let ints = Column::from_values(DataType::Int64, (0..300_000).map(Value::Int64)).unwrap();
+    let ints = Column::from_values(DataType::Int64, (0..300_000).map(|i| Value::Int64(noise(i)))).unwrap();
     let schema = Schema::new(vec![Field::new("i", DataType::Int64, false)]);
     disk.state().at_once = 0;
     let mut s = disk.open().unwrap();
@@ -188,7 +192,7 @@ fn damage_in_any_block_of_a_large_file() {
     drop(s);
     assert_eq!(dump(disk.open().unwrap().database()), want);
     let good = disk.content("table-2.dat");
-    assert_eq!(good.len(), 2_400_000);
+    assert!(good.len() > 2_400_000, "{}", good.len());
     for i in [0, BLOCK - 1, BLOCK, 2 * BLOCK - 1, 2 * BLOCK, good.len() - 1] {
         let mut bad = good.clone();
         bad[i] ^= 4;
@@ -306,12 +310,12 @@ fn hostile_files_with_valid_checksums() {
 #[test]
 fn other_versions_and_foreign_directories_are_refused() {
     let (disk, _) = sample();
-    for name in ["MANIFEST".to_string(), log_name(&disk)] {
+    for (name, version) in [("MANIFEST".to_string(), 3), (log_name(&disk), 2)] {
         let mut b = disk.content(&name);
-        b[8] = 2;
+        b[8] = version;
         let copy = disk.fork();
         copy.put(&name, Some(b));
-        assert_eq!(copy.open().err(), Some(Error::Version(2)));
+        assert_eq!(copy.open().err(), Some(Error::Version(version.into())));
     }
     let foreign = Sim::new(1);
     foreign.put("letter.txt", Some(vec![1]));

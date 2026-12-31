@@ -1,25 +1,29 @@
 //! Turns deliveries into the tables of the model. Everything is computed first and stored last, in
 //! one step. A table takes in only new deliveries as long as nothing else has changed that it depends on.
 
+use self::gather::Gather;
 use self::stream::{AllPositions, Known, POSITIONS, load_stream, position_rows, read_positions};
 use crate::check::{broken_sql, columns, guides};
 use crate::csv;
-use crate::database::{query, rows_for};
+use crate::database::{query, rows_for, rows_within};
 use crate::follow::{self, Delta, Part, part};
 use crate::report::add;
 use crate::source::{self, Found};
 use crate::steps::{self, Progress, STEPS, Work, origin};
-use crate::connect::{Links, rows};
+use crate::connect::{HASHES, Links, Sent, rows};
 use crate::model::{Journal, Kind, Origin, Planning, Project, Since, Table, Topic, Type, Update};
 use jssdb_persist::Store;
-use jssdb_storage::Table as Stored;
-use jssdb_storage::Database;
-use jssdb_types::{DataType, Field, Meaning, Value};
+use jssdb_storage::{Column, Database, Room, Table as Stored};
+use jssdb_types::{Cancel, DataType, Field, Meaning, Schema, Value};
 use std::collections::hash_map::Entry;
+use std::io::{ErrorKind, Read};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+mod buckets;
+mod gather;
 pub mod stream;
 
 /// Columns that `Rohdaten` have besides those of the file.
@@ -44,6 +48,9 @@ fn any_number_at_once(raw: &Table, t: &Table, sql: &str, db: &Database) -> bool 
 
 /// So many rows of a stream are computed at once.
 const AT_ONCE: usize = 1 << 20;
+
+/// The numbers of the deliveries of larger tables are not kept in memory.
+const KEPT: usize = 1 << 24;
 
 /// A larger log is folded into table files after a run.
 pub const MAX_LOG: u64 = 64 << 20;
@@ -142,6 +149,13 @@ pub enum Load<'a> {
 }
 
 impl What {
+    fn held(&self, room: Room) -> usize {
+        match self {
+            What::Nothing => 0,
+            What::All(t) | What::Part(_, t) => held(t, room),
+        }
+    }
+
     fn apply(&self, name: &str, db: &mut Database) -> Result<(), String> {
         match self {
             What::Nothing => Ok(()),
@@ -233,17 +247,39 @@ fn definition(t: &Table, schema: &[Field]) -> String {
 /// FNV-1a with 128 bits. Recognizes content that was delivered before; it is no protection
 /// against someone who makes up a file with the same sum.
 fn hash(bytes: &[u8]) -> u128 {
+    hash_on(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d, bytes)
+}
+
+/// Go on with more bytes.
+fn hash_on(hash: u128, bytes: &[u8]) -> u128 {
     let mix = |h: u128, b: &u8| (h ^ u128::from(*b)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
-    bytes.iter().fold(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d, mix)
+    bytes.iter().fold(hash, mix)
 }
 
 pub fn checksum(bytes: &[u8]) -> String {
     format!("{:032x}", hash(bytes))
 }
 
-/// All rows, a few thousand at a time.
+/// About how much of a new table is in memory, where a loader may have used `room`.
+fn held(t: &Stored, room: Room) -> usize {
+    let all = t.columns().iter().map(Column::heap_bytes).sum::<usize>();
+    if t.columns().iter().all(Column::is_loaded) { all } else { all.min(room.bytes) }
+}
+
+/// Some rows of a table. Columns that are not loaded stay so.
+fn only(t: &Stored, rows: Range<usize>) -> jssdb_types::Result<Stored> {
+    if t.columns().iter().all(Column::is_loaded) {
+        return t.select(&[rows]);
+    }
+    let others = [0..rows.start, rows.end..t.rows()];
+    let mut t = t.clone();
+    t.remove(&others.into_iter().filter(|r| !r.is_empty()).collect::<Vec<_>>())?;
+    Ok(t)
+}
+
+/// All rows, some thousands at a time.
 fn pieces(rows: usize) -> impl Iterator<Item = Range<usize>> {
-    (0..rows).step_by(8192).map(move |r| r..rows.min(r + 8192))
+    (0..rows).step_by(1 << 16).map(move |r| r..rows.min(r + (1 << 16)))
 }
 
 type Deliveries = Vec<(Range<usize>, i64, String)>;
@@ -251,15 +287,17 @@ type Deliveries = Vec<(Range<usize>, i64, String)>;
 /// Rows, delivery number and checksum of each delivery.
 fn deliveries(t: &Stored) -> Result<Deliveries, String> {
     let (Some(numbers), Some(sums)) = (t.schema().index_of(DELIVERY), t.schema().index_of(CHECKSUM)) else { return Ok(Vec::new()) };
-    t.load_columns(&[numbers, sums]).map_err(storage)?;
-    let (numbers, sums) = (&t.columns()[numbers], &t.columns()[sums]);
     let mut out = Deliveries::new();
     for rows in pieces(t.rows()) {
-        let Some(values) = numbers.data().integers(rows.clone()) else { return Ok(Vec::new()) };
+        let columns = t.read_rows(&[numbers], std::slice::from_ref(&rows)).map_err(storage)?;
+        let Some(values) = columns[0].data().integers(0..rows.len()) else { return Ok(Vec::new()) };
         for (row, n) in rows.zip(values.iter()) {
             match out.last_mut() {
                 Some((rows, last, _)) if last == n => rows.end = row + 1,
-                _ => out.push((row..row + 1, *n, sums.get(row).to_string())),
+                _ => {
+                    let sum = t.read_rows(&[sums], &[Range { start: row, end: row + 1 }]).map_err(storage)?;
+                    out.push((row..row + 1, *n, sum[0].get(0).to_string()));
+                }
             }
         }
     }
@@ -329,13 +367,13 @@ pub fn fits(changes: &[Change], db: &Database) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn load_raw(
     p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, links: &mut Links,
-    positions: &mut AllPositions,
+    positions: &mut AllPositions, room: Room,
 ) -> Result<Change, String> {
     let mut notes = Notes::default();
     let mut c = match &t.origin {
         Some(o) if let Some(topic) = &o.topic => load_stream(p, (name, t), o, topic, old, &mut notes, Known { bases, errors, links, positions })?,
-        Some(o) => load_from_database(p, name, t, o, old, bases, errors, &mut notes, links)?,
-        None => load_delivery(p, name, t, old, bases, errors, &mut notes)?,
+        Some(o) => load_from_database(p, name, t, o, old, bases, errors, &mut notes, links, room)?,
+        None => load_delivery(p, name, t, old, bases, errors, &mut notes, room)?,
     };
     c.warnings.extend(notes.warnings);
     c.work = Work { read: Some(notes.read as i64), aside: notes.aside as i64, ..Work::default() };
@@ -377,17 +415,28 @@ fn set_aside(
 /// The beginning of the checksums of what came from a database. Only such rows are ever replaced.
 const FROM_DATABASE: &str = "quelle:";
 
-/// The smallest and the largest value of a column of numbers or times. An error if one is empty,
-/// because such a row would never be seen as new.
-fn bounds<'a>(rows: impl Iterator<Item = &'a Vec<Value>>, at: usize, since: &Since) -> Result<Option<(i64, i64)>, String> {
-    let mut out: Option<(i64, i64)> = None;
-    for r in rows {
-        let Value::Int64(v) = r[at] else {
-            return Err(format!("'{}' steht in 'neu_ab', ist aber in manchen Zeilen leer. Lass sie in der Abfrage weg oder nimm eine andere Spalte", since.field));
-        };
-        out = Some(out.map_or((v, v), |(a, b)| (a.min(v), b.max(v))));
+/// The smallest and the largest value of a column of numbers or times.
+#[derive(Default)]
+struct Bounds {
+    range: Option<(i64, i64)>,
+    empty: bool,
+}
+
+impl Bounds {
+    fn add(&mut self, v: &Value) {
+        match v {
+            Value::Int64(v) => self.range = Some(self.range.map_or((*v, *v), |(a, b)| (a.min(*v), b.max(*v)))),
+            _ => self.empty = true,
+        }
     }
-    Ok(out)
+
+    /// An error if a value was empty, because such a row would never be seen as new.
+    fn get(&self, since: &Since) -> Result<Option<(i64, i64)>, String> {
+        if self.empty {
+            return Err(format!("'{}' steht in 'neu_ab', ist aber in manchen Zeilen leer. Lass sie in der Abfrage weg oder nimm eine andere Spalte", since.field));
+        }
+        Ok(self.range)
+    }
 }
 
 /// Make the `Rohdaten` a copy of what the query yields now, as one delivery. With `neu_ab`, add
@@ -395,7 +444,7 @@ fn bounds<'a>(rows: impl Iterator<Item = &'a Vec<Value>>, at: usize, since: &Sin
 #[allow(clippy::too_many_arguments)]
 fn load_from_database(
     p: &Project, name: &str, t: &Table, o: &Origin, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes,
-    links: &mut Links,
+    links: &mut Links, room: Room,
 ) -> Result<Change, String> {
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let own = fields.len() - t.fields.len();
@@ -417,15 +466,13 @@ fn load_from_database(
     let link = links.get(&o.source).map_err(|e| format!("tabellen/{name}.yaml: {e}"))?;
     let from = format!("Quelle '{}', {}", o.source, o.sql.0);
     let wrong = |e: String| format!("Quelle '{}': {e}", o.source);
-    let sum = |hashes: &mut Vec<u128>| {
+    let sum = |sent: &mut Sent| {
         // Without ORDER BY a database yields the same rows in any order.
-        hashes.sort_unstable();
-        format!("{FROM_DATABASE}{}", checksum(&hashes.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<_>>()))
-    };
-    let stored = |rows: Vec<Vec<Value>>, delivery: i64, sum: String| {
-        let own = [Value::Int64(delivery), Value::Utf8(sum)];
-        let rows: Vec<Vec<Value>> = rows.into_iter().map(|r| own.iter().cloned().chain(r).collect()).collect();
-        Stored::from_rows(fields.clone(), &rows).map_err(storage)
+        sent.hashes.sort_unstable();
+        match sent.rows {
+            0..=HASHES => format!("{FROM_DATABASE}{}", checksum(&sent.hashes.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<_>>())),
+            n => format!("{FROM_DATABASE}{n}:{:032x}", sent.sum),
+        }
     };
     // `check` has made sure that the field exists.
     let since = o.since.as_ref().and_then(|s| Some((s, t.fields.iter().position(|f| f.name == s.field)?)));
@@ -450,49 +497,57 @@ fn load_from_database(
         };
         let first = last_value.saturating_sub(i64::from(s.overlap) * unit);
         let text = fields[own + at].show(&Value::Int64(first));
-        let mut new = rows(link, &o.sql, &t.fields, Some((&field.heading, &text)), hash).map_err(wrong)?;
-        set_aside((name, t), &from, next, new.bad, new.rows.len(), errors, notes)?;
-        bounds(new.rows.iter(), at, s).map_err(wrong)?;
         // The source sends again what is not below `first`. Each stored row takes one of them away.
         let mut there: HashMap<String, usize> = HashMap::new();
-        old.load().map_err(storage)?;
-        let column = &old.columns()[own + at];
         for rows in pieces(old.rows()) {
-            let Some(values) = column.data().integers(rows.clone()) else { continue };
-            for (r, _) in rows.zip(values.iter()).filter(|(r, v)| **v >= first && column.get(*r) != Value::Null) {
-                let row: Vec<Value> = old.columns()[own..].iter().map(|c| c.get(r)).collect();
-                *there.entry(format!("{row:?}")).or_default() += 1;
+            let column = &old.read_rows(&[own + at], std::slice::from_ref(&rows)).map_err(storage)?[0];
+            let again = steps::ranges(rows.clone().filter(|r| matches!(column.get(r - rows.start), Value::Int64(v) if v >= first)));
+            if !again.is_empty() {
+                for row in rows_at(old, &again)? {
+                    *there.entry(format!("{:?}", &row[own..])).or_default() += 1;
+                }
             }
         }
-        new.rows.retain(|r| match there.get_mut(&format!("{r:?}")) {
-            Some(n) if *n > 0 => {
-                *n -= 1;
-                false
+        let (mut added, mut bounds, mut fit) = (Gather::new(fields.clone(), room), Bounds::default(), 0);
+        let mut sent = rows(link, &o.sql, &t.fields, Some((&field.heading, &text)), hash, &mut |r| {
+            fit += 1;
+            bounds.add(&r[at]);
+            match there.get_mut(&format!("{r:?}")) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => added.push(r)?,
             }
-            _ => true,
-        });
-        if new.rows.is_empty() {
+            Ok(())
+        }).map_err(wrong)?;
+        set_aside((name, t), &from, next, std::mem::take(&mut sent.bad), fit, errors, notes)?;
+        bounds.get(s).map_err(wrong)?;
+        if added.rows() == 0 {
             return done("nichts Neues in der Quelle".into(), version, last, old.rows(), What::Nothing);
         }
         let going_back = if s.overlap > 0 { format!(", {} {whole} zurück", s.overlap) } else { String::new() };
         let note = format!("Lieferung {next} aus der Quelle, neu ab {text}{going_back}");
-        let sum = sum(&mut new.hashes);
-        let added = stored(new.rows, next, sum)?;
+        added.delivered(next, &sum(&mut sent))?;
+        let added = added.finish()?;
         return done(note, version, next, old.rows() + added.rows(), What::Part(Vec::new(), added));
     }
 
-    let mut new = rows(link, &o.sql, &t.fields, None, hash).map_err(wrong)?;
-    let sum = sum(&mut new.hashes);
-    let nothing = new.hashes.is_empty();
+    let (mut new, mut bounds) = (Gather::new(fields.clone(), room), Bounds::default());
+    let mut sent = rows(link, &o.sql, &t.fields, None, hash, &mut |r| {
+        if let Some((_, at)) = since {
+            bounds.add(&r[at]);
+        }
+        new.push(r)
+    }).map_err(wrong)?;
+    let sum = sum(&mut sent);
+    let nothing = sent.rows == 0;
     if let (Some(old), true) = (same, since.is_none() || nothing) && known.last().map_or(nothing, |d| d.2 == sum) {
-        notes.read += new.rows.len() + new.bad.len();
+        notes.read += sent.rows;
         return done("die Quelle ist unverändert".into(), version, last, old.rows(), What::Nothing);
     }
     // What was set aside before is gone with the rows around it.
     errors.retain(|(table, _), _| table != name);
-    set_aside((name, t), &from, next, new.bad, new.rows.len(), errors, notes)?;
+    set_aside((name, t), &from, next, sent.bad, new.rows(), errors, notes)?;
     if let Some((s, at)) = since {
-        let now = bounds(new.rows.iter(), at, s).map_err(wrong)?;
+        let now = bounds.get(s).map_err(wrong)?;
         // Rows may exist only here by now, if the source deletes old ones.
         let place = old.and_then(|o| o.schema().index_of(&s.field).map(|i| (o, i)));
         if let Some((oldest, _)) = place.map(|(o, i)| old_bounds(o, i)).transpose()?.flatten() && now.is_none_or(|(first, _)| first > oldest) {
@@ -503,10 +558,11 @@ fn load_from_database(
                  Lass die Tabelle und die Abfrage, wie sie waren, oder gib der Tabelle einen neuen Namen", show(oldest))));
         }
     }
-    if new.rows.is_empty() && before.is_some_and(|n| n > 0) {
+    if new.rows() == 0 && before.is_some_and(|n| n > 0) {
         notes.warnings.push(wrong(format!("die Quelle liefert keine Zeilen mehr, deshalb ist {name} jetzt leer")));
     }
-    let table = stored(new.rows, next, sum)?;
+    new.delivered(next, &sum)?;
+    let table = new.finish()?;
     let note = if before.is_some() { "neu aus der Quelle gelesen" } else { "aus der Quelle gelesen" };
     done(note.into(), version + 1, next, table.rows(), What::All(table))
 }
@@ -514,29 +570,79 @@ fn load_from_database(
 /// A file with its checksums: the one that its rows get, and the one of its content alone.
 struct Delivered {
     file: Found,
-    bytes: Vec<u8>,
+    path: PathBuf,
+    /// Its size and when it was changed.
+    state: (u64, Option<SystemTime>),
     sums: [String; 2],
 }
 
+fn state(path: &Path) -> std::io::Result<(u64, Option<SystemTime>)> {
+    std::fs::metadata(path).map(|m| (m.len(), m.modified().ok()))
+}
+
+impl Delivered {
+    /// Pass the rows on, and say how many there were and which lines do not fit.
+    fn read(&self, t: &Table, room: Room, each: &mut dyn FnMut(Vec<Value>) -> Result<(), String>) -> Result<(usize, Vec<csv::Bad>), String> {
+        let from = &self.file.name;
+        let mut reading: Option<csv::Reading> = None;
+        let mut rows = 0;
+        let mut one = |row| {
+            rows += 1;
+            each(row)
+        };
+        // A Parquet file is taken as a whole before its rows become ours.
+        let room = Room { bytes: room.bytes / 4, ..room };
+        source::each_line(&self.path, &t.part, &t.format, room, &mut |line, format| match &mut reading {
+            Some(r) => r.line(line, &mut one),
+            None => {
+                reading = Some(csv::Reading::new(&line, format, t, &self.file.star)?);
+                Ok(())
+            }
+        })
+        .map_err(|e| format!("{from}: {e}"))?;
+        // The checksum would belong to another content.
+        if state(&self.path).ok() != Some(self.state) {
+            return Err(format!("{from}: die Datei wurde geändert, während sie gelesen wurde"));
+        }
+        let reading = reading.ok_or_else(|| format!("{from}: die Datei ist leer"))?;
+        Ok((rows, reading.bad))
+    }
+}
+
 fn deliver(root: &Path, t: &Table, file: Found) -> Result<Delivered, String> {
-    let bytes = std::fs::read(root.join(&file.name)).map_err(|e| format!("{}: nicht lesbar: {e}", file.name))?;
+    let path = root.join(&file.name);
+    let wrong = |e: std::io::Error| format!("{}: nicht lesbar: {e}", file.name);
+    let state = state(&path).map_err(wrong)?;
     let content = match source::kind(&file.name) {
         // Excel writes other bytes each time it saves. What counts is the content of the sheet.
         source::Kind::Excel => {
+            let bytes = std::fs::read(&path).map_err(wrong)?;
             let (lines, _) = source::lines(&file.name, &bytes, &t.part, &t.format).map_err(|e| format!("{}: {e}", file.name))?;
             checksum(format!("{:?}", lines.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes())
         }
-        _ => checksum(&bytes),
+        _ => {
+            let mut from = std::fs::File::open(&path).map_err(wrong)?;
+            let (mut sum, mut bytes) = (hash(&[]), vec![0; 1 << 18]);
+            loop {
+                match from.read(&mut bytes) {
+                    Ok(0) => break format!("{sum:032x}"),
+                    Ok(n) => sum = hash_on(sum, &bytes[..n]),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(wrong(e)),
+                }
+            }
+        }
     };
     // Under another name the same content means something else.
     let named = t.fields.iter().any(|f| f.from_name);
     let sum = if named { named_sum(&content, &file.star) } else { content.clone() };
-    Ok(Delivered { file, bytes, sums: [sum, content] })
+    Ok(Delivered { file, path, state, sums: [sum, content] })
 }
 
 /// A file that has everything takes the place of all that came before. Of several the last one counts.
+#[allow(clippy::too_many_arguments)]
 fn replace_delivery(
-    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes,
+    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes, room: Room,
 ) -> Result<Change, String> {
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let new_definition = definition(t, &fields);
@@ -562,18 +668,17 @@ fn replace_delivery(
     if let (Some(old), true) = (old, same && known.last().is_some_and(|k| k.2 == d.sums[0])) {
         return done("die Datei ist unverändert".into(), version, last, old.rows(), What::Nothing);
     }
-    let lines = source::lines(from, &d.bytes, &t.part, &t.format);
-    let (rows, bad) = lines.and_then(|(l, format)| csv::read(l, &format, t, &d.file.star)).map_err(|e| format!("{from}: {e}"))?;
-    if rows.is_empty() {
+    let mut all = Gather::new(fields, room);
+    let (rows, bad) = d.read(t, room, &mut |r| all.push(r))?;
+    if rows == 0 {
         let why = bad.first().map_or(String::new(), |b| format!(". {b}"));
         return Err(format!("{from}: die Datei hat keine brauchbaren Zeilen und würde alles in {name} löschen{why}"));
     }
     // What was set aside before is gone with the rows around it.
     errors.retain(|(table, _), _| table != name);
-    set_aside((name, t), from, number, bad, rows.len(), errors, notes)?;
-    let own = [Value::Int64(number), Value::Utf8(d.sums[0].clone())];
-    let rows: Vec<Vec<Value>> = rows.into_iter().map(|r| own.iter().cloned().chain(r).collect()).collect();
-    let table = Stored::from_rows(fields, &rows).map_err(storage)?;
+    set_aside((name, t), from, number, bad, rows, errors, notes)?;
+    all.delivered(number, &d.sums[0])?;
+    let table = all.finish()?;
     let note = match before {
         None => "erste Lieferung".into(),
         Some(_) => format!("Lieferung {number} ersetzt die vorherige: {from}"),
@@ -596,11 +701,12 @@ fn named_sum(content: &str, star: &str) -> String {
     checksum(format!("{content} {star}").as_bytes())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_delivery(
-    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes,
+    p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes, room: Room,
 ) -> Result<Change, String> {
     if t.whole {
-        return replace_delivery(p, name, t, old, bases, errors, notes);
+        return replace_delivery(p, name, t, old, bases, errors, notes, room);
     }
     let fields = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let many = t.file.contains('*');
@@ -620,19 +726,19 @@ fn load_delivery(
     let again = basis.as_ref().is_some_and(|b| b.definition.is_empty());
     let same_model = old.is_some_and(|t| t.schema().fields == fields && basis.is_some_and(|b| b.definition == new_definition && b.rows == t.rows() as i64));
 
-    let mut read = |d: &Delivered, number: i64| -> Result<Vec<Vec<Value>>, String> {
+    let mut read = |d: &Delivered, number: i64, into: &mut Gather| -> Result<usize, String> {
         let from = &d.file.name;
-        let lines = source::lines(from, &d.bytes, &t.part, &t.format);
-        let (rows, bad) = lines.and_then(|(l, format)| csv::read(l, &format, t, &d.file.star)).map_err(|e| format!("{from}: {e}"))?;
-        if let (true, true, Some(first)) = (many, rows.is_empty(), bad.first()) {
+        let (rows, bad) = d.read(t, room, &mut |r| into.push(r))?;
+        if let (true, true, Some(first)) = (many, rows == 0, bad.first()) {
             return Err(format!("{from}: keine Zeile ist brauchbar. {first}"));
         }
-        set_aside((name, t), from, number, bad, rows.len(), errors, notes)?;
-        let own = [Value::Int64(number), Value::Utf8(d.sums[0].clone())];
-        Ok(rows.into_iter().map(|r| own.iter().cloned().chain(r).collect()).collect())
+        set_aside((name, t), from, number, bad, rows, errors, notes)?;
+        into.delivered(number, &d.sums[0])?;
+        Ok(rows)
     };
     let first = known.iter().map(|d| d.1).max().unwrap_or(0) + 1;
-    let (mut next, mut new, mut loaded) = (first, Vec::new(), Vec::new());
+    let (mut next, mut loaded) = (first, Vec::new());
+    let mut new = Gather::new(fields.clone(), room);
     // Files that are there still, by the delivery that they were.
     let mut there: BTreeMap<i64, Option<Delivered>> = BTreeMap::new();
     let mut sums = HashSet::new();
@@ -643,10 +749,8 @@ fn load_delivery(
         if let Some(number) = same {
             there.insert(number, (!same_model).then_some(d));
         } else if sums.insert(d.sums[0].clone()) {
-            let rows = read(&d, next)?;
             // A file without rows leaves no trace, so it is no delivery.
-            if !rows.is_empty() {
-                new.extend(rows);
+            if read(&d, next, &mut new)? > 0 {
                 loaded.push(d.file.name);
                 next += 1;
             }
@@ -663,12 +767,12 @@ fn load_delivery(
     };
     let note = if many && !loaded.is_empty() { format!("{note}: {}", loaded.join(", ")) } else { note };
     let Some(old) = old else {
-        let table = Stored::from_rows(fields, &new).map_err(storage)?;
+        let table = new.finish()?;
         return done(if many { note } else { "erste Lieferung".into() }, version + 1, table.rows(), What::All(table));
     };
     if same_model {
-        if !new.is_empty() {
-            let added = Stored::from_rows(fields, &new).map_err(storage)?;
+        if new.rows() > 0 {
+            let added = new.finish()?;
             return done(note, version, old.rows() + added.rows(), What::Part(Vec::new(), added));
         }
         let mut note = |note: &str| done(note.into(), version, old.rows(), What::Nothing);
@@ -687,11 +791,11 @@ fn load_delivery(
         };
     }
     // The model has changed. What the files still hold is read anew, the rest must fit.
-    old.load().map_err(storage)?;
-    let mut rows = Vec::new();
+    let new = new.finish()?;
+    let mut all = Gather::new(fields.clone(), Room { bytes: room.bytes.saturating_sub(held(&new, room)), ..room });
     for (range, number, _) in &known {
         if let Some(Some(d)) = there.get(number) {
-            rows.extend(read(d, *number)?);
+            read(d, *number, &mut all)?;
             continue;
         }
         for f in &old.schema().fields {
@@ -702,12 +806,10 @@ fn load_delivery(
                     f.name, f.type_name()));
             }
         }
-        let place = |f: &Field| old.schema().index_of(&f.name).map(|i| &old.columns()[i]);
-        let places: Vec<_> = fields.iter().map(place).collect();
-        rows.extend(range.clone().map(|r| places.iter().map(|c| c.map_or(Value::Null, |c| c.get(r))).collect()));
+        all.stored(old, range.clone())?;
     }
-    rows.extend(new);
-    let table = Stored::from_rows(fields, &rows).map_err(storage)?;
+    let mut table = all.finish()?;
+    table.append(&new).map_err(storage)?;
     let note = if again { "neu eingelesen" } else { "Beschreibung geändert" };
     done(note.into(), version + 1, table.rows(), What::All(table))
 }
@@ -741,13 +843,21 @@ struct State<'a> {
     places: HashMap<Vec<Part>, At>,
     /// Each delivery is a file of its own, such as one per year.
     series: bool,
-    /// What looks as if numbers began again: how many rows of a delivery replaced others.
-    restarted: Option<usize>,
+    seen: Vec<Seen>,
+}
+
+/// What tells whether numbers began again in a delivery.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    rows: usize,
+    /// Rows whose key was there before, and those of them that say something else about nearly everything.
+    met: usize,
+    others: usize,
 }
 
 impl<'a> State<'a> {
     fn new(t: &'a Table, schema: &[Field], series: bool) -> State<'a> {
-        State { t, schema: schema.to_vec(), rows: Vec::new(), places: HashMap::new(), series, restarted: None }
+        State { t, schema: schema.to_vec(), rows: Vec::new(), places: HashMap::new(), series, seen: Vec::new() }
     }
 
     /// Begin with rows that are stored already.
@@ -841,10 +951,7 @@ impl<'a> State<'a> {
                 }
             }
         }
-        // Corrections change some rows, or little of each. Without files to tell apart it takes more to be sure.
-        if others * 2 > met && (self.series || others >= 3 && met * 2 >= new.rows()) {
-            self.restarted = Some(self.restarted.unwrap_or(0) + others);
-        }
+        self.seen.push(Seen { rows: new.rows(), met, others });
         Ok(())
     }
 
@@ -855,14 +962,21 @@ impl<'a> State<'a> {
         self.rows
     }
 
-    fn warning(&self) -> Option<String> {
-        let others = self.restarted?;
-        let key: Vec<&str> = self.t.key.iter().map(|k| k.0.as_str()).collect();
+}
+
+/// What to say if numbers seem to begin again. `seen` has an entry for each delivery.
+fn restarted(t: &Table, series: bool, seen: &[Seen]) -> Option<String> {
+        // Corrections change some rows, or little of each. Without files to tell apart it takes more to be sure.
+        let is_new = |s: &&Seen| s.others * 2 > s.met && (series || s.others >= 3 && s.met * 2 >= s.rows);
+        let others = seen.iter().filter(is_new).map(|s| s.others).sum::<usize>();
+        if others == 0 {
+            return None;
+        }
+        let key: Vec<&str> = t.key.iter().map(|k| k.0.as_str()).collect();
         Some(format!(
             "{others} {} ältere mit demselben Schlüssel ({}) ersetzt, obwohl fast alles andere darin anders ist. Beginnen die Nummern dort neu? Dann fehlen \
              jetzt die älteren Zeilen, und in den 'schluessel' gehört noch etwas, zum Beispiel ein Feld mit 'aus_dateiname: ja'",
             if others == 1 { "Zeile einer späteren Lieferung hat eine" } else { "Zeilen späterer Lieferungen haben" }, key.join(", ")))
-    }
 }
 
 /// Places in a table, and the values of rows.
@@ -870,10 +984,9 @@ type Rows = (Vec<Range<usize>>, Vec<Vec<Value>>);
 
 /// Rows of a table.
 fn rows_at(t: &Stored, places: &[Range<usize>]) -> Result<Vec<Vec<Value>>, String> {
-    if !places.is_empty() {
-        t.load().map_err(storage)?;
-    }
-    Ok(places.iter().cloned().flatten().map(|r| t.columns().iter().map(|c| c.get(r)).collect()).collect())
+    let columns = t.read_rows(&(0..t.columns().len()).collect::<Vec<_>>(), places).map_err(storage)?;
+    let rows = places.iter().map(Range::len).sum();
+    Ok((0..rows).map(|r| columns.iter().map(|c| c.get(r)).collect()).collect())
 }
 
 /// The rows of a stored `Bestand` whose keys occur in `new`: where they are, and what they say.
@@ -934,7 +1047,10 @@ struct Before<'a> {
 }
 
 /// Fill a table from its query, which runs once for each delivery in turn.
-fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, bases: &mut Bases, run: &Before) -> Result<Change, String> {
+#[allow(clippy::too_many_arguments)]
+fn derive(
+    p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, bases: &mut Bases, run: &Before, room: Room,
+) -> Result<Change, String> {
     let schema = table_schema(p, t).ok_or("das Modell ist nicht gültig")?;
     let (file, sql) = &t.sql;
     let wrong = |m: String| format!("{file}: {m}");
@@ -986,6 +1102,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
                     state.add(&rows, 0).map_err(wrong)?;
                     state.rows()
                 }
+                _ if rows.rows() == 0 => Vec::new(),
                 _ => rows_at(&rows, &[Range { start: 0, end: rows.rows() }])?,
             };
             let computed = rows.len();
@@ -1010,7 +1127,7 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         }
     }
     match raw.and_then(|r| db.table(r).map(|t| (r, t))) {
-        None => new.push(rows_for(name, &names, sql, &input).map_err(wrong)?),
+        None => new.push(rows_within(name, &names, sql, &input, room).map_err(wrong)?),
         Some((r, source)) => {
             let done = last.map_or(0, |b| b.delivery);
             let mut all: Vec<_> = deliveries(source)?.into_iter().filter(|d| d.1 > done).map(|d| d.0).collect();
@@ -1024,35 +1141,33 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
                 });
             }
             for rows in all {
-                input.insert(r, source.select(&[rows]).map_err(storage)?);
-                new.push(rows_for(name, &names, sql, &input).map_err(wrong)?);
+                input.insert(r, only(source, rows).map_err(storage)?);
+                let used: usize = new.iter().map(|t| held(t, room)).sum();
+                new.push(rows_within(name, &names, sql, &input, Room { bytes: room.bytes.saturating_sub(used), ..room }).map_err(wrong)?);
             }
         }
     }
 
     let base = old.filter(|_| last.is_some());
-    let (mut removed, mut added) = (Vec::new(), empty);
-    let mut restarted = None;
+    let (mut removed, mut added, mut whole) = (Vec::new(), empty, None);
+    let mut again = None;
     if t.kind == Kind::State {
         let series = raw.is_some_and(|r| p.tables[r].file.contains('*'));
-        let mut state = State::new(t, &schema, series);
-        if let Some(old) = base {
-            let (places, rows) = affected(old, t.key.len(), &new)?;
-            removed = places;
-            state = state.with(rows);
-        }
-        for (i, rows) in new.iter().enumerate() {
-            state.add(rows, i).map_err(wrong)?;
-        }
-        restarted = state.warning();
-        added = Stored::from_rows(schema, &state.rows()).map_err(storage)?;
+        let used: usize = new.iter().map(|t| held(t, room)).sum();
+        let done = buckets::apply(t, &schema, series, base, new, Room { bytes: room.bytes.saturating_sub(used), ..room }).map_err(wrong)?;
+        again = restarted(t, series, &done.seen);
+        (removed, added, whole) = (done.removed, done.added, done.whole);
     } else {
-        for rows in &new {
-            added.append(rows).map_err(storage)?;
+        for rows in new {
+            if added.rows() == 0 {
+                added = rows;
+            } else {
+                added.append(&rows).map_err(storage)?;
+            }
         }
     }
     let mut warnings = broken(name, t, &added, &input)?;
-    warnings.extend(restarted);
+    warnings.extend(again);
     let gone: usize = removed.iter().map(Range::len).sum();
     let after = base.map_or(0, |t| t.rows() - gone) + added.rows();
     now.rows = after as i64;
@@ -1062,10 +1177,38 @@ fn derive(p: &Project, name: &str, t: &Table, reads: &[String], db: &Database, b
         Some(_) => {
             let less = gone.saturating_sub(added.rows());
             let less = if less > 0 { format!(", {less} gelöscht") } else { String::new() };
-            (format!("{} Zeilen neu, {} geändert{less}", added.rows().saturating_sub(gone), gone.min(added.rows())), What::Part(removed, added))
+            (format!("{} Zeilen neu, {} geändert{less}", added.rows().saturating_sub(gone), gone.min(added.rows())), whole.map_or(What::Part(removed, added), What::All))
         }
     };
     Ok(Change { table: name.into(), before, after, note, warnings, work: Work::default(), what })
+}
+
+/// All that a run computes is in memory until it is stored, so its tables share what one may take. What they have
+/// taken is missing for the columns that queries load, too.
+struct Budget {
+    room: usize,
+    loading: usize,
+    used: usize,
+}
+
+impl Budget {
+    fn of(db: &Database) -> Budget {
+        Budget { room: db.room(), loading: db.loading_room().bytes, used: 0 }
+    }
+
+    fn left<'a>(&self, db: &'a Database) -> Room<'a> {
+        Room { bytes: self.loading.saturating_sub(self.used), ..db.loading_room() }
+    }
+
+    fn take(&mut self, bytes: usize, db: &mut Database) {
+        self.used += bytes;
+        db.set_room(self.room.saturating_sub(self.used));
+    }
+}
+
+fn at(t: &Stored, rows: &[Range<usize>]) -> jssdb_types::Result<Stored> {
+    let columns = t.read_rows(&(0..t.columns().len()).collect::<Vec<_>>(), rows)?;
+    Stored::new(Schema::new(t.schema().fields.clone()), columns)
 }
 
 /// Whether a table is as the last run left it, with the present model.
@@ -1092,7 +1235,8 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
         Load::Table(name) => bases.get_mut(name).into_iter().for_each(anew),
         Load::All | Load::Quick | Load::Area(_) => {}
     }
-    let mut changes = Vec::new();
+    let mut changes: Vec<Change> = Vec::new();
+    let mut budget = Budget::of(&db);
     let mut links = Links::of(&p.root);
     let mut raw: Vec<_> = p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw).collect();
     if load == Load::Quick {
@@ -1106,7 +1250,14 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     progress.begin(raw.len() + order.len());
     for (name, t) in raw {
         progress.start(name, origin(t));
-        let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links, &mut positions)?;
+        if db.table(name).is_some_and(|t| t.rows() <= KEPT) {
+            // Otherwise every run would read them from the file again.
+            db.load_some(name, &[0, 1], &Cancel::new()).map_err(storage)?;
+        }
+        let room = budget.left(&db);
+        let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links, &mut positions, room)?;
+        let taken = c.what.held(room);
+        budget.take(taken, &mut db);
         progress.done(&mut c);
         c.what.apply(name, &mut db)?;
         changes.push(c);
@@ -1116,10 +1267,15 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     drop(links);
     for (name, reads) in order {
         progress.start(name, String::new());
-        let mut c = derive(p, name, &p.tables[name], &reads, &db, &mut bases, &run)?;
+        let room = budget.left(&db);
+        let mut c = derive(p, name, &p.tables[name], &reads, &db, &mut bases, &run, room)?;
+        let taken = c.what.held(room);
+        budget.take(taken, &mut db);
         progress.done(&mut c);
-        if let (What::Part(removed, added), Some(old)) = (&c.what, db.table(name)) {
-            run.deltas.insert(name.into(), Delta { removed: old.select(removed).map_err(storage)?, added: added.clone() });
+        // Following many changes takes a lot of memory and is no faster than computing everything.
+        let few = |n: usize| n <= (db.room() / 1000).max(1 << 16);
+        if let (What::Part(removed, added), Some(old)) = (&c.what, db.table(name)) && few(removed.iter().map(Range::len).sum::<usize>() + added.rows()) {
+            run.deltas.insert(name.into(), Delta { removed: at(old, removed).map_err(storage)?, added: added.clone() });
         }
         c.what.apply(name, &mut db)?;
         changes.push(c);
@@ -1171,6 +1327,7 @@ pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
     }
     if changes.iter().any(|c| matches!(c.what, What::All(_))) {
         let mut db = Database::default();
+        db.set_room(store.database().room());
         for c in changes.iter().filter(|c| !matches!(c.what, What::Nothing)) {
             if let Some(t) = store.database().table(&c.table) {
                 db.insert(&c.table, t.clone());
@@ -1189,7 +1346,7 @@ pub fn store(changes: Vec<Change>, store: &mut Store) -> Result<(), String> {
         };
         store.commit(&changes.into_iter().filter_map(part).collect::<Vec<_>>()).map_err(failed)?;
     }
-    if store.log_bytes() > MAX_LOG {
+    if store.log_bytes() > MAX_LOG || store.is_log_too_large() {
         // Everything is stored already.
         let _ = store.checkpoint();
     }
