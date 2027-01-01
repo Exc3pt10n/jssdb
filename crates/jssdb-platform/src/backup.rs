@@ -3,6 +3,7 @@
 
 use crate::disk::Reason;
 use crate::runs::now;
+use crate::users::patiently;
 use jiff::{Timestamp, tz::TimeZone};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
@@ -40,14 +41,16 @@ pub fn outside(project: &Path, into: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// What is in no backup: the database, which is copied otherwise, what belongs to Git, and
+/// What is in no backup: the database, which is copied otherwise, what belongs to Git, the lock, which Windows lets nobody
+/// read while somebody has it, and
 /// the passwords of sources and of the directory and the key for releases, which would lie in the backup for everybody to read.
 pub fn left_out(project: &Path) -> Vec<PathBuf> {
     let access = Path::new("zugang");
     // Two copies must not answer to the same name at a broker, so what it sent stays here too.
     // Each also as it is before it takes the place of the old one.
     let secrets = [crate::connect::FILE, crate::company::SECRET, crate::transport::KEY, crate::notify::FILE, crate::notify::TOLD, crate::mqtt::FOLDER, crate::tries::KEY, crate::forward::FILE, crate::forward::STATE, crate::person::PLAN].map(|f| [access.join(f), access.join(f).with_extension("neu")]);
-    [DATABASE, ".git", MARK, crate::upload::FOLDER].iter().map(Path::new).chain(secrets.iter().flatten().map(PathBuf::as_path)).map(|p| project.join(p)).collect()
+    let lock = access.join(crate::users::LOCK);
+    [DATABASE, ".git", MARK, crate::upload::FOLDER].iter().map(Path::new).chain([lock.as_path()]).chain(secrets.iter().flatten().map(PathBuf::as_path)).map(|p| project.join(p)).collect()
 }
 
 /// Copy the project with the tables of `db` to the new folder `to`.
@@ -75,7 +78,7 @@ pub fn fresh(to: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Resu
     if new.exists() {
         fs::remove_dir_all(&new).map_err(|e| failed(&new, &e))?;
     }
-    let done = create_private_dir(&new).map_err(|e| failed(&new, &e)).and_then(|()| write(&new)).and_then(|()| crate::users::patiently(|| fs::rename(&new, to)).map_err(|e| failed(to, &e)));
+    let done = create_private_dir(&new).map_err(|e| failed(&new, &e)).and_then(|()| write(&new)).and_then(|()| patiently(|| fs::rename(&new, to)).map_err(|e| failed(to, &e)));
     if done.is_err() {
         // Tried again every hour, incomplete copies would fill the disk.
         let _ = fs::remove_dir_all(&new);
@@ -88,7 +91,9 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
     if let Some(text) = mark {
         fs::write(new.join(MARK), text).map_err(|e| failed(new, &e))?;
     }
-    copy_files(outer, new, &left_out(outer))?;
+    if !copy_files(outer, new, &left_out(outer))? {
+        return Err(failed(outer, &"ist nicht mehr da"));
+    }
     let dir = new.join(DATABASE);
     let store = |e: jssdb_persist::Error| failed(&dir, &e);
     let mut copy = Store::open(&dir).map_err(store)?;
@@ -109,11 +114,16 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
 
 /// Everything but some paths. Files come and go while the project is in use, and one that is renamed meanwhile
 /// can be missing in the list under both names. So look again until there is nothing new.
-fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String> {
+/// Returns whether the folder was still there.
+fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<bool, String> {
     let mut copied = HashSet::new();
     for _ in 0..100 {
         let mut again = false;
-        for entry in fs::read_dir(from).map_err(|e| failed(from, &e))? {
+        let entries = match patiently(|| fs::read_dir(from)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            all => all.map_err(|e| failed(from, &e))?,
+        };
+        for entry in entries {
             let entry = entry.map_err(|e| failed(from, &e))?;
             let (path, target) = (entry.path(), to.join(entry.file_name()));
             if left_out.contains(&path) || copied.contains(&path) {
@@ -136,7 +146,7 @@ fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String
             again = true;
         }
         if !again {
-            return Ok(());
+            return Ok(true);
         }
     }
     Err(failed(from, &"ändert sich ständig, deshalb ist keine Sicherung möglich"))
@@ -152,7 +162,7 @@ fn copy_entry(entry: &fs::DirEntry, target: &Path, left_out: &[PathBuf]) -> Resu
     // A link to nothing is an error.
     let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound && !path.is_symlink();
     // Follows links, whose content would be missing otherwise.
-    let kind = match fs::metadata(&path) {
+    let kind = match patiently(|| fs::metadata(&path)) {
         Err(e) if gone(&e) => return Ok(false),
         kind => kind.map_err(|e| failed(&path, &e))?,
     };
@@ -161,9 +171,9 @@ fn copy_entry(entry: &fs::DirEntry, target: &Path, left_out: &[PathBuf]) -> Resu
             return Err(failed(&path, &"Verknüpfungen auf Ordner werden nicht gesichert. Lege den Ordner selbst in das Projekt"));
         }
         create_private_dir(target).map_err(|e| failed(target, &e))?;
-        return copy_files(&path, target, left_out).map(|()| true);
+        return copy_files(&path, target, left_out);
     }
-    match crate::users::patiently(|| copy_file(&path, target)) {
+    match patiently(|| copy_file(&path, target)) {
         Err(e) if gone(&e) => return Ok(false),
         Err(e) => {
             use io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
@@ -289,7 +299,6 @@ pub fn made(backup: &Path) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::users::patiently;
 
     #[test]
     fn others_can_write_while_a_file_is_copied() {
@@ -305,6 +314,18 @@ mod tests {
             assert_eq!(copy.join().unwrap(), 64 << 20);
         });
         assert!(fs::read(&from).unwrap() == fs::read(&to).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn users_can_change_while_a_backup_is_made() {
+        let dir = std::env::temp_dir().join(format!("jssdb-locked-{}", std::process::id()));
+        let (from, to) = (dir.join("a"), dir.join("b"));
+        for d in [&from, &to] {
+            fs::create_dir_all(d).unwrap();
+        }
+        crate::users::guarded(&from.join("zugang"), || copy_files(&from, &to, &left_out(&from))).unwrap();
+        assert!(to.join("zugang/.gitignore").exists() && !to.join("zugang/sperre").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -331,7 +352,7 @@ mod tests {
             let all: Result<Vec<_>, _> = (0..300).map(|i| {
                 let to = to.join(i.to_string());
                 fs::create_dir_all(&to).unwrap();
-                copy_files(&from, &to, &[]).map(|()| to.join("zugang/nutzer").exists())
+                copy_files(&from, &to, &[]).map(|there| there && to.join("zugang/nutzer").exists())
             }).collect();
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             assert!(all.unwrap().iter().all(|there| *there));

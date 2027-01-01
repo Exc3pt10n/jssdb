@@ -57,7 +57,7 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 - Fremde konnten ein Konto mit falschen Passwörtern dauerhaft sperren und mit vielen offenen Verbindungen alle anderen warten lassen.
 - Unklare Anfragen, die ein vorgeschalteter Server anders lesen könnte, werden abgelehnt.
 - Unter Windows scheiterte eine Änderung an Nutzern oder eine Sicherung manchmal, wenn ein anderes Programm gerade dieselbe Datei las. Auch die eigene Sicherung stört dabei nicht mehr.
-- Eine Sicherung scheiterte, wenn währenddessen eine Datei des Projekts verschwand oder umbenannt wurde, etwa beim Ändern von Nutzern.
+- Eine Sicherung scheiterte, wenn währenddessen eine Datei des Projekts verschwand oder umbenannt wurde, etwa beim Ändern von Nutzern. Unter Windows genügte schon, dass gerade jemand Nutzer änderte.
 
 ## 0.1.0
 
