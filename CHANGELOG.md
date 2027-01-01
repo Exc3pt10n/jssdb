@@ -23,6 +23,7 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 - [Notfallhandbuch](docs/handbuch/notfall.md) für Ausfall, Schaden, Umzug und Update, und eine [Prüfliste für den ersten Piloten](docs/handbuch/pilot.md).
 - Paket für Linux-Server: Installieren, Aktualisieren und Zurückgehen mit je einem Befehl.
 - Neue Dateien im Browser oder mit `jssdb app hochladen` auf den Server bringen, mit Vorschau.
+- Weg über einen Testserver (E-Q-P), je Server einstellbar: Der echte Server nimmt dann nur Stände an, die auf dem Testserver freigegeben wurden. Ohne Einstellung bleibt alles wie bisher.
 - Verfälschte Testdaten vom Server auf den Entwicklungs-PC holen: `jssdb app testdaten`.
 - Die `merkmale` einer Planung lassen sich ändern, auch wenn schon Werte eingetragen sind.
 - Vorschau, bevor eine Excel-Datei in eine Planung übernommen wird.

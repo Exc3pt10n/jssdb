@@ -107,7 +107,7 @@ jssdb-server app wiederherstellen /var/backups/jssdb-zweit/verkauf-laufend verka
 jssdb-server projekt verkauf
 ```
 
-This takes the newest state, at most about 15 minutes old. `jssdb-server app staende FOLDER` lists the others, and `--zeitpunkt "2027-01-31 10:15"` takes the last one up to that minute. A copied folder has to belong to the account first: `chown -R jssdb:jssdb FOLDER`. A daily backup works the same way, with a name like `verkauf-2027-01-31-020000`.
+This takes the newest state, at most about 15 minutes old. `jssdb-server app staende FOLDER` lists the others, and `--zeitpunkt "2027-01-31 10:15"` takes the last one up to that minute. The folder has to belong to the account `jssdb` of this machine, which often has another number than on the old one: `chown -R jssdb:jssdb FOLDER`. A daily backup works the same way, with a name like `verkauf-2027-01-31-020000`.
 
 Write the options into `/etc/jssdb/verkauf.conf` again, also the one for the second backup. The new project continues the same folder if it has the same path as the old one, otherwise it begins `verkauf-laufend-2`.
 
@@ -174,9 +174,13 @@ On 1 January 2027, with containers on one cloud machine and a folder outside the
 | Server deleted with its disk, after 30 minutes in which 8 people confirmed 28,256 entries and all tables were computed anew every 97 seconds. The moment was the worst one, just before the next point | An empty container with nothing but the program had the project back from the second backup after 0.9 seconds. What people entered in the last 9.8 minutes was missing, everything before was there |
 | The same project of 10.6 GB, deleted, with nothing of the backup in memory | [back after 27 seconds](platform.md#points-every-10-minutes) |
 
+<<<<<<< HEAD
 An agent that did not know JSSDB also replaced a killed server with the package alone, with nothing but the [German manual](handbuch/notfall.md): the page was back after 24 seconds.
 
 Not tried: a second machine with a real network drive in between.
+=======
+Not tried: a second machine with a real network drive in between, and a server with the package that is lost this way.
+>>>>>>> origin/claude/project-thread-1um6hm
 
 ## What was tried before there was a package
 

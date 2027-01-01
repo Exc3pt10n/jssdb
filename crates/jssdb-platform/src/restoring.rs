@@ -12,7 +12,7 @@ use crate::{points, protocol, ship};
 use jssdb_storage::Database;
 use jssdb_types::Value;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -45,7 +45,13 @@ pub fn restore(from: &Path, moment: Option<&str>, to: &Path, who: &str) -> Resul
 
 /// Somebody in a hurry may have named the folder of all backups.
 pub fn no_backup(from: &Path) -> String {
-    let inside = fs::read_dir(from).into_iter().flatten().filter_map(|e| Some(e.ok()?.path()));
+    let listed = fs::read_dir(from);
+    // After a move, the account of the service often has another number than on the old computer.
+    if listed.as_ref().is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) {
+        return failed(from, &"darf dieses Konto nicht lesen. Die Sicherung kann trotzdem in Ordnung sein. Gehört der Ordner nach einem Umzug noch dem \
+                              Konto des alten Rechners, gib ihn als Administrator dem neuen, mit dem Linux-Paket so: chown -R jssdb:jssdb ORDNER");
+    }
+    let inside = listed.into_iter().flatten().filter_map(|e| Some(e.ok()?.path()));
     let mut inside: Vec<_> = inside.filter(|p| points::is_series(p) || p.join(DATABASE).is_dir()).map(|p| format!("\n  {}", p.display())).collect();
     inside.sort();
     if inside.is_empty() {

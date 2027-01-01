@@ -101,7 +101,7 @@ pub fn settings(root: &Path, name: &str, user: &str) -> Result<(), String> {
 }
 
 /// The files that differ, and in them the lines.
-fn compared(old: &Files, new: &Files) -> String {
+pub fn compared(old: &Files, new: &Files) -> String {
     let mut out = String::new();
     for name in old.keys().chain(new.keys().filter(|n| !old.contains_key(*n))) {
         let (a, b) = (old.get(name), new.get(name));
@@ -114,7 +114,7 @@ fn compared(old: &Files, new: &Files) -> String {
         let (a, b) = (lines(a), lines(b));
         match differences(&a, &b) {
             Some(all) => all.iter().for_each(|(sign, l)| out.push_str(&format!("  {sign} {l}\n"))),
-            None => out.push_str(&format!("  {} Zeilen, vorher {}\n", b.len(), a.len())),
+            None => out.push_str(&format!("  {} Zeilen, vorher {}, zu viele zum Vergleichen\n", b.len(), a.len())),
         }
     }
     out

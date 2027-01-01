@@ -68,7 +68,7 @@ Du brauchst einen leeren Linux-Rechner, das JSSDB-Paket, den Ordner mit den Sich
    chown -R jssdb: /var/backups/jssdb-zweit
    jssdb-server app staende /var/backups/jssdb-zweit/verkauf-laufend
    ```
-   Sagt der Befehl `gibt es nicht`, obwohl `ls` den Ordner zeigt, darf `jssdb` ihn nicht lesen. Verweigert das Netzlaufwerk `chown`, muss es jemand auf dem Rechner ändern, dem die Platte gehört.
+   Verweigert das Netzlaufwerk `chown`, muss es jemand auf dem Rechner ändern, dem die Platte gehört.
 4. **Hol den neuesten Stand zurück:**
    ```sh
    jssdb-server app wiederherstellen /var/backups/jssdb-zweit/verkauf-laufend verkauf
