@@ -842,9 +842,9 @@ How fresh a table is: when it last changed, how far the column in `neu_ab` reach
 
 About 10,000 runs and 20,000 rows of `plattform_schritte` are kept. Then the oldest go, except the last whole run and the last good step of each table. `jssdb app protokoll` shows only the runs that are left, too.
 
-### Messages when data do not load
+### Messages when something is wrong
 
-Whoever looks after the data can be told by mail or in a channel of Microsoft Teams:
+Whoever looks after the data or the server can be told by mail or in a channel of Microsoft Teams:
 
 ```
 jssdb app nachricht verkauf team teams                     asks for the address of the webhook
@@ -857,11 +857,12 @@ A message goes out while `starten` runs, when
 
 - **a run fails,** also one that somebody started on the page. A run of one table (`--tabelle`) does not count, one of an area is told with the name of the area, and a source that is asked every few seconds only after five minutes.
 - **a run did not begin** 15 minutes after its time, or two hours if another one is still under way. This looks at `zeitplan.yaml`, not at the times of areas. If the platform was not running then, the message comes with its next start, which makes up for the run.
+- **the platform itself is in trouble:** a backup failed or there is none for 27 hours, a table is damaged, a disk is almost full, the certificate ends soon, or a renewed one does not work. See [watching the platform](#watching-the-platform).
 - **data are too old.** `hoechstens_alt` in a table of `rohdaten` says how long it may stay without a change: `30 Minuten`, `26 Stunden` or `7 Tage`, at least 5 minutes and at most 365 days. The page and `jssdb app laeufe` show it, too.
 
 **Once for each trouble, and once when it is over.** If the same comes back soon, it is told again after 15 minutes at the earliest, then after 30, up to 12 hours; after a calm day it counts as new. If a message cannot be sent, the page **Ladeläufe** says why, and it is tried again after 1, 2, 4 and up to 60 minutes.
 
-**What is in it:** the project, the computer, the table with its file or source, and since when. No values from the data and no text of an error, because that can quote a row. The page shows those.
+**What is in it:** the project, the computer, the table with its file or source, and since when. No values from the data and no text of an error of a run, because that can quote a row. What is said about backups, files and the certificate has the text of the error, with paths and names of tables. The page shows those.
 
 **Secrets.** What is used is only in `zugang/nachrichten.yaml` on each computer. Passwords and addresses of webhooks are neither in Git nor in backups nor in the protocol; the protocol, which backups contain, names server, sender and recipients of mails, so that `jssdb app einrichten` can tell what a restored project lacks. So a test server does not write to the people of the live one. Whoever knows the address of a webhook can write to its channel. The password or the address can also come from the environment variable `JSSDB_PASSWORT`.
 
@@ -1096,6 +1097,24 @@ Without `--adresse` only this computer can connect. Any other address is refused
 - **Encryption** is TLS 1.2 or 1.3 by [rustls](https://github.com/rustls/rustls).
 - **Only the platform** listens there. The server of the database and its PostgreSQL port stay on 127.0.0.1.
 - **For a company network or a VPN.** The page [answers up to 512 connections at a time](#how-many-people-it-serves) and has not been examined by outside security testers, so do not put it on the open internet.
+
+## Watching the platform
+
+`src/watch.rs` is a board to which each part of the platform reports: `fine`, `wrong` with a text for people, and `expect` with the time after which silence is a trouble of its own, because what hangs never fails. Messages, `/health` and `/metrics` all read it.
+
+| Watched | How often | A trouble if |
+|---|---|---|
+| `sicherung` | after each daily backup | it failed, or the last good one is older than 27 hours |
+| `datenbank` | at the start what was not read by opening, then all table files every day, every hour while one is damaged | a checksum is wrong or a file cannot be read; also if the platform cannot open the database at all |
+| `speichern` | every 5 seconds | a write failed and could not be taken back |
+| `platte`, `platte_sicherungen`, `platte_zwischenstaende` | every 5 seconds | less than 10 % or 20 GB is free, whichever is less, or `--frei-mindestens` (not for temporary files); folders on the same disk count once; over with a fifth more room |
+| `zertifikat`, `zertifikat_dringend`, `zertifikat_neu` | every 5 seconds | it ends in 30 days or a quarter of its time, whichever is less; in 3 days; new files do not work for 10 minutes |
+
+- **`GET /health`** needs no sign-in and says `ok`, `warnung` (both 200) or `fehler` (503: a damaged table, or nobody could work with the tables for two minutes). Those who may read the numbers also get `probleme`. It answers without the lock on the tables, so also when they hang.
+- **`GET /health/live`** is 503 only if the platform hangs. Use this one where a failed answer leads to a restart, because a damaged small table keeps the platform from starting. While a run is stored, both wait two hours instead of two minutes: writing large tables anew, as the first run, `--neu` and shipping a model do, keeps the tables from everybody else until it is done. `/health` says `warnung` after two minutes of that, and `/metrics` does not answer meanwhile, so the rule `JSSDBNichtErreichbar` can set off an alarm.
+- **`GET /metrics`** has the text format of Prometheus. It wants the secret of `jssdb app ueberwachung PROJEKT --neu` as `Authorization: Bearer ...`, or somebody signed in who may load. `zugang/ueberwachung.txt` has only its fingerprint. Names of tables are in there, values are not.
+
+Settings for Prometheus are in `packaging/linux/ueberwachung`. Tried on 1 January 2027 with Prometheus 3.5 on the same machine: a disk of 100 MB that was filled was told after 6 seconds, and a killed or frozen platform set off the alarm after 29 and 40 seconds. What is not watched: the log between two starts, and whether a backup on another machine is still readable later.
 
 ## Backups
 

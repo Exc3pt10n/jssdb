@@ -199,3 +199,189 @@ fn people_are_told_when_a_run_fails() {
     f.ok(&["nachricht", "PROJEKT", "it", "--loeschen"]);
     assert_eq!(f.ok(&["nachricht", "PROJEKT"]), "team: Teams\n");
 }
+
+/// Start the platform on a free port. What it says goes nowhere.
+fn start(f: &Project, more: &[&str]) -> (Running, std::net::SocketAddr) {
+    let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let args = more.iter().map(|a| a.replace("PROJEKT", &f.0.display().to_string()));
+    let server = Command::new(env!("CARGO_BIN_EXE_jssdb")).args(["app", "starten"]).arg(&f.0).args(["--port", &addr.port().to_string()]).args(args)
+        .stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+    (Running(server), addr)
+}
+
+/// Ask until the platform is there.
+fn get(addr: std::net::SocketAddr, path: &str, header: &str) -> String {
+    for _ in 0..400 {
+        if let Ok(mut s) = TcpStream::connect(addr) {
+            write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{header}\r\n").unwrap();
+            let mut answer = String::new();
+            s.read_to_string(&mut answer).unwrap();
+            return answer;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the platform did not start");
+}
+
+/// Load a table that is too large to be read completely at the start, or to stay in the log.
+fn large(f: &Project) {
+    let rows: String = (0..200_000u64).map(|i| format!("{i};{}\n", i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40)).collect();
+    f.write("daten/werte.csv", format!("Nummer;Wert\n{rows}"));
+    f.ok(&["vorschlag", "PROJEKT", "PROJEKT/daten/werte.csv"]);
+    f.ok(&["ausfuehren", "PROJEKT"]);
+}
+
+/// Change one byte in the middle of the largest or smallest file with a table. Returns how it was.
+fn damage(f: &Project, largest: bool) -> (PathBuf, Vec<u8>) {
+    let all = fs::read_dir(f.0.join("datenbank")).unwrap().map(|e| e.unwrap().path());
+    let mut all: Vec<_> = all.filter(|p| p.extension().is_some_and(|e| e == "dat") && fs::metadata(p).unwrap().len() > 0).collect();
+    all.sort_by_key(|p| fs::metadata(p).unwrap().len());
+    let path = if largest { all.pop().unwrap() } else { all.swap_remove(0) };
+    let good = fs::read(&path).unwrap();
+    let mut bad = good.clone();
+    bad[good.len() / 2] ^= 1;
+    fs::write(&path, bad).unwrap();
+    (path, good)
+}
+
+/// A failed backup, a damaged table, a disk that is almost full and a certificate that ends soon: each of them is told
+/// by mail and in Teams, and again when it is over.
+#[test]
+fn people_are_told_when_the_platform_itself_is_in_trouble() {
+    let wait = std::time::Duration::from_secs(30);
+    let f = Project::new("alarm");
+    large(&f);
+    let (url, channel) = webhook();
+    let (mail, authority, letters) = mail_server();
+    f.write("ca.pem", &authority);
+    f.run(&url, &["nachricht", "PROJEKT", "team", "teams"]).unwrap();
+    f.run("streng geheim", &["nachricht", "PROJEKT", "it", &mail, "--an", "it@firma.de", "--von", "jssdb@firma.de", "--ca", "PROJEKT/ca.pem"]).unwrap();
+
+    let certificate = |days: u64| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut made = rcgen::CertificateParams::new(["localhost".to_string()]).unwrap();
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        made.not_before = (std::time::SystemTime::now() - 300 * day).into();
+        made.not_after = (std::time::SystemTime::now() + u32::try_from(days).unwrap() * day).into();
+        f.write("zertifikat.pem", made.self_signed(&key).unwrap().pem());
+        f.write("schluessel.pem", key.serialize_pem());
+    };
+    certificate(5);
+    // A file where a folder should be, so no backup can be made.
+    f.write("../belegt", "");
+    let (file, good) = damage(&f, true);
+    let encrypted = ["--zertifikat", "PROJEKT/zertifikat.pem", "--schluessel", "PROJEKT/schluessel.pem"];
+    let more = |last: &[&'static str]| [&encrypted[..], last].concat();
+    let all = ["Die tägliche Sicherung ist fehlgeschlagen", "Die Datenbank ist beschädigt", "sind nur noch", "Das Zertifikat der Seite gilt nur bis"];
+    // Until all four were told, perhaps in several messages.
+    let until = |from: &std::sync::mpsc::Receiver<String>, what: &dyn Fn(&str) -> bool| {
+        let mut told = String::new();
+        while !what(&told) {
+            told += &from.recv_timeout(wait).unwrap_or_else(|_| panic!("only this was told: {told}"));
+        }
+        told
+    };
+    let (server, _) = start(&f, &more(&["--sicherungen", "PROJEKT/../belegt/hier", "--frei-mindestens", "9000000TB"]));
+    let told = until(&channel, &|t| all.iter().all(|a| t.contains(a)));
+    assert!(told.contains("table 'werte") && !told.contains("wieder in Ordnung"), "{told}");
+    // As they travel in a mail, without the parts that are written in another way there.
+    until(&letters, &|t| ["gliche Sicherung ist", "Die Datenbank ist besch", "sind nur noch", "Das Zertifikat der Seite gilt"].iter().all(|a| t.replace("=\r\n", "").contains(a)));
+    // Whoever was told is written down right after that.
+    let kept = || fs::read_to_string(f.0.join("zugang/gemeldet.json")).unwrap_or_default();
+    for _ in 0..100 {
+        if ["sicherung", "datenbank", "platte", "zertifikat"].iter().all(|k| kept().matches(&format!("\"{k}\":")).count() == 2) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    drop(server);
+
+    // Right after the next start nobody knows yet whether the table is still damaged, and nobody is told that it is not.
+    certificate(200);
+    let (server, _) = start(&f, &more(&["--sicherungen", "PROJEKT/../belegt/hier", "--frei-mindestens", "1MB"]));
+    // What is over, out of any number of messages.
+    let over = |told: &str| -> String {
+        let of = |card: &str| {
+            let rest = card.split_once("Wieder in Ordnung, gemeldet war:")?.1;
+            Some(rest.split("Weiterhin offen:").next()?.split("Noch nicht wieder geprüft:").next()?.to_string())
+        };
+        told.split("\"$schema\"").filter_map(of).collect()
+    };
+    let told = until(&channel, &|t| ["gilt nur bis", "sind nur noch"].iter().all(|a| over(t).contains(a)));
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    let told = told + &channel.try_iter().collect::<String>();
+    assert!(!over(&told).contains("beschädigt") && !told.contains("JSSDB alarm: wieder in Ordnung"), "{told}");
+    drop(server);
+
+    fs::write(file, good).unwrap();
+    let (_server, _) = start(&f, &more(&["--sicherungen", "PROJEKT/../gut", "--frei-mindestens", "1MB"]));
+    let told = until(&channel, &|t| ["Die Datenbank ist beschädigt", "Die tägliche Sicherung ist"].iter().all(|a| over(t).contains(a)));
+    assert!(told.contains("JSSDB alarm: wieder in Ordnung"), "{told}");
+}
+
+/// A small table is read at the start, and the platform does not start without it. Somebody is told all the same, once.
+#[test]
+fn people_are_told_when_the_platform_does_not_start() {
+    let f = Project::new("aus");
+    large(&f);
+    let (url, channel) = webhook();
+    f.run(&url, &["nachricht", "PROJEKT", "team", "teams"]).unwrap();
+    let (file, good) = damage(&f, false);
+    for _ in 0..2 {
+        assert!(f.run("", &["starten", "PROJEKT", "--port", "0"]).unwrap_err().contains("damaged database"));
+    }
+    let told = channel.try_iter().collect::<Vec<_>>();
+    assert!(told.len() == 1 && told[0].contains("JSSDB aus: startet nicht"), "{told:?}");
+    fs::write(file, good).unwrap();
+    let (_server, _) = start(&f, &[]);
+    assert!(channel.recv_timeout(std::time::Duration::from_secs(20)).unwrap().contains("JSSDB aus: wieder in Ordnung"));
+}
+
+/// Anybody can ask whether the platform is well, but only the company's own programs and people get to know more.
+#[test]
+fn a_monitor_sees_state_and_numbers() {
+    let f = Project::new("messen");
+    f.write("../Absatz3.csv", SALES);
+    f.ok(&["vorschlag", "PROJEKT", "PROJEKT/../Absatz3.csv"]);
+    f.ok(&["ausfuehren", "PROJEKT"]);
+    f.ok(&["nutzer", "PROJEKT", "chef", "--rollen", "alles"]);
+    assert!(f.ok(&["ueberwachung", "PROJEKT"]).contains("gibt kein Geheimnis"));
+    let made = f.ok(&["ueberwachung", "PROJEKT", "--neu"]);
+    let secret = made.lines().next().unwrap().strip_prefix("Geheimnis: ").unwrap().to_string();
+    let kept = fs::read_to_string(f.0.join("zugang/ueberwachung.txt")).unwrap() + &f.ok(&["protokoll", "PROJEKT"]);
+    assert!(secret.len() == 64 && !kept.contains(&secret) && kept.contains("Neues Geheimnis"), "{kept}");
+
+    let (server, addr) = start(&f, &["--frei-mindestens", "9000000TB"]);
+    let bearer = |s: &str| format!("Authorization: Bearer {s}\r\n");
+    for _ in 0..100 {
+        if get(addr, "/health", "").contains("warnung") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let body = |a: String| a.split_once("\r\n\r\n").unwrap().1.to_string();
+    let open = get(addr, "/health", "");
+    assert!(open.starts_with("HTTP/1.1 200") && body(open.clone()) == "{\"status\":\"warnung\"}\n", "{open}");
+    assert_eq!(body(get(addr, "/health/live", "")), "{\"status\":\"ok\"}\n");
+    let known = body(get(addr, "/health", &bearer(&secret)));
+    assert!(known.contains("\"probleme\":[\"Auf der Platte mit dem Projekt sind nur noch"), "{known}");
+    for no in ["", &bearer("falsch"), &bearer(""), "Authorization: Basic eDp5\r\n"] {
+        assert!(get(addr, "/metrics", no).starts_with("HTTP/1.1 401"), "{no}");
+    }
+    let page = get(addr, "/metrics", &bearer(&secret));
+    assert!(page.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"), "{page}");
+    for line in ["jssdb_healthy 0.5", "jssdb_check_ok{check=\"platte\"} 0", "jssdb_trouble{check=\"platte\"} 1", "jssdb_last_run_ok 1", "jssdb_table_rows{table=\"absatz3_roh\"} 6",
+        "jssdb_requests_total{status=\"4xx\"} 4", "jssdb_request_duration_seconds_bucket{le=\"+Inf\"} "] {
+        assert!(page.contains(line), "{line} is not in {page}");
+    }
+    // Each line is a comment or a name, perhaps with labels, and a number.
+    for line in body(page).lines().filter(|l| !l.starts_with('#')) {
+        let (name, number) = line.rsplit_once(' ').unwrap();
+        assert!(name.starts_with("jssdb_") && number.parse::<f64>().is_ok(), "{line}");
+    }
+    // A new secret counts at once, and the old one does not.
+    f.ok(&["ueberwachung", "PROJEKT", "--loeschen"]);
+    assert!(get(addr, "/metrics", &bearer(&secret)).starts_with("HTTP/1.1 401"));
+    drop(server);
+    assert!(TcpStream::connect(addr).is_err());
+}

@@ -236,6 +236,13 @@ fn damage_is_found_when_the_column_is_read() {
     let found = s.verifier()(&|| false);
     assert!(matches!(&found[..], [Error::Corrupt(m)] if m.contains(&file)), "{found:?}");
     assert!(s.verifier()(&|| false).is_empty(), "only once");
+    // This reads everything again each time, also small tables.
+    for _ in 0..2 {
+        let (first, verify) = s.verifier_after("").unwrap();
+        assert!(first == "t" && matches!(verify(&|| false), Err(Error::Corrupt(m)) if m.contains(&file)));
+        let (second, verify) = s.verifier_after(&first).unwrap();
+        assert!(second == "u" && verify(&|| false).is_ok() && s.verifier_after(&second).is_none());
+    }
     assert!(!disk.check().unwrap().is_intact());
     assert_eq!(disk.state().steps, steps);
 
