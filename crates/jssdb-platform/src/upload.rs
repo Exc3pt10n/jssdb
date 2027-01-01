@@ -137,12 +137,15 @@ impl Uploads {
         Ok(id)
     }
 
-    /// Add what comes at `at`. Sending the last piece once more changes nothing. Returns how much there is.
+    /// Add what comes at `at`. Sending a piece once more changes nothing, because what was looked at must stay as it is. Returns how much there is.
     pub fn add(&self, user: &str, id: &str, at: u64, bytes: &[u8]) -> Result<u64, String> {
         let mut files = self.files();
         let w = files.get_mut(id).filter(|w| w.user == user).ok_or(UNKNOWN)?;
-        let end = at + bytes.len() as u64;
-        if at > w.has || end > w.sent.size || w.busy {
+        let end = at.saturating_add(bytes.len() as u64);
+        if end <= w.has {
+            return Ok(w.has);
+        }
+        if at != w.has || end > w.sent.size || w.busy {
             return Err("die Teile der Datei passen nicht zusammen. Lade sie noch einmal hoch".into());
         }
         w.busy = true;
@@ -166,7 +169,7 @@ impl Uploads {
             return Err(UNKNOWN.into());
         };
         w.busy = false;
-        (w.has, w.touched) = (w.has.max(end), now());
+        (w.has, w.touched) = (end, now());
         Ok(w.has)
     }
 
@@ -397,6 +400,9 @@ mod tests {
         assert_eq!(all.add("a", &id, 3, b"def"), Ok(6));
         assert!(all.get("b", &id).is_err());
         let sent = all.get("a", &id).unwrap();
+        // What somebody has seen in the preview stays as it is.
+        assert_eq!(all.add("a", &id, 0, b"xyz"), Ok(6));
+        assert_eq!(fs::read_to_string(&sent.path).unwrap(), "abcdef");
         let read = || fs::read_to_string(root.join("daten/x.csv")).unwrap();
         place(&root, std::slice::from_ref(&sent)).unwrap().undo().unwrap();
         assert_eq!(read(), "alt");

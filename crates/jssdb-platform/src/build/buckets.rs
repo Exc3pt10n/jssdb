@@ -197,7 +197,11 @@ fn in_buckets(t: &Table, schema: &[Field], series: bool, old: Option<&Stored>, n
         for (i, size) in sizes.iter().enumerate() {
             let rows = from..from + size[b];
             from = rows.end;
-            state.add(&piece(&fresh, &rows)?, i)?;
+            // If all rows have the same key, they are all in this bucket.
+            let step = if t.order.is_some() { rows.len().max(1) } else { AT_ONCE };
+            for from in rows.clone().step_by(step) {
+                state.add(&piece(&fresh, &(from..rows.end.min(from + step)))?, i)?;
+            }
         }
         let seen = std::mem::take(&mut state.seen);
         let added = Stored::from_rows(schema.to_vec(), &state.rows()).map_err(storage)?;

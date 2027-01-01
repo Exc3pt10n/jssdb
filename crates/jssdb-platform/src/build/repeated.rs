@@ -99,6 +99,19 @@ pub fn warnings(p: &Project, name: &str, t: &Table, old: Option<&Stored>, added:
          Zeile nennt, und kein 'addieren'")])
 }
 
+/// Places to be read at once: many with one row each, or few with many.
+fn together(places: impl Iterator<Item = Range<usize>>) -> impl Iterator<Item = Vec<Range<usize>>> {
+    let mut places = places.peekable();
+    std::iter::from_fn(move || {
+        let (mut some, mut rows) = (Vec::new(), 0);
+        while let Some(p) = places.next_if(|p| some.is_empty() || some.len() < 1 << 12 && rows + p.len() <= 1 << 16) {
+            rows += p.len();
+            some.push(p);
+        }
+        (!some.is_empty()).then_some(some)
+    })
+}
+
 fn again(t: &Stored, rows: &Range<usize>, own: usize, samples: &[Sample], room: Room) -> Result<Option<String>, String> {
     // Only rows with a known value in the column that says most are looked at as a whole.
     let exact = |c: &usize| !matches!(t.schema().fields[*c].ty, DataType::Float64);
@@ -108,8 +121,9 @@ fn again(t: &Stored, rows: &Range<usize>, own: usize, samples: &[Sample], room: 
     let wanted = wanted.into_iter().map(|v| vec![v]).collect();
     let one = only(t, rows.clone(), room).map_err(storage)?;
     let places = follow::rows_with(&one, &[column], &wanted).map_err(storage)?;
-    for places in places.into_iter().flat_map(|r| pieces(r.len()).map(move |p| r.start + p.start..r.start + p.end)).collect::<Vec<_>>().chunks(1 << 12) {
-        for row in rows_at(&one, places)? {
+    let places = places.into_iter().flat_map(|r| pieces(r.len()).map(move |p| r.start + p.start..r.start + p.end));
+    for places in together(places) {
+        for row in rows_at(&one, &places)? {
             if let Some(n) = times.get_mut(&text(&row[own..])) {
                 *n += 1;
             }
@@ -133,6 +147,15 @@ fn again(t: &Stored, rows: &Range<usize>, own: usize, samples: &[Sample], room: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_read_some_at_a_time() {
+        const MANY: usize = 1 << 16;
+        let sizes = |places: Vec<Range<usize>>| together(places.into_iter()).map(|p| (p.len(), p.iter().map(Range::len).sum())).collect::<Vec<_>>();
+        assert_eq!(sizes(pieces(3 * MANY + 5).collect()), [(1, MANY), (1, MANY), (1, MANY), (1, 5)]);
+        assert_eq!(sizes((0..5000).map(|r| 2 * r..2 * r + 1).collect()), [(4096, 4096), (904, 904)]);
+        assert_eq!(sizes(Vec::new()), []);
+    }
 
     #[test]
     fn chance_is_no_repetition() {

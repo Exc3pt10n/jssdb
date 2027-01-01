@@ -940,6 +940,7 @@ impl<'a> State<'a> {
         self
     }
 
+    /// Add rows of a delivery. Without `reihenfolge` they may come in several parts.
     fn add(&mut self, new: &Stored, delivery: usize) -> Result<(), String> {
         let (keys, wide) = (self.t.key.len(), self.schema.len());
         let first_measure = keys + self.t.attributes.len();
@@ -1022,7 +1023,9 @@ impl<'a> State<'a> {
                 }
             }
         }
-        self.seen.push(Seen { rows: new.rows(), met, others });
+        self.seen.resize(self.seen.len().max(delivery + 1), Seen::default());
+        let seen = &mut self.seen[delivery];
+        (seen.rows, seen.met, seen.others) = (seen.rows + new.rows(), seen.met + met, seen.others + others);
         Ok(())
     }
 
