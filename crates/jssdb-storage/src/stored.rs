@@ -292,11 +292,9 @@ impl Column {
         Column { ty, len: rows, identity: fresh_identity(), held: Held::Stored(Arc::new(Stored::new(origin))) }
     }
 
-    /// This column, now that `source` has exactly its values, too. It is loaded if it was before.
-    pub fn moved_to(&self, source: Arc<dyn Source>, column: usize, nullable: bool) -> Column {
-        let mut new = Column::stored(source, column, self.ty, self.len, nullable);
-        new.identity = self.identity.clone();
-        let Held::Stored(s) = &new.held else { unreachable!("just made") };
+    /// This column, now that `origin` has exactly its values, too. It is loaded if it was before.
+    fn moved_to(&self, origin: Origin) -> Column {
+        let s = Arc::new(Stored::new(origin));
         let (values, used) = match &self.held {
             Held::Own(v) => (Some(v), CLOCK.load(Ordering::Relaxed)),
             Held::Stored(s) => (s.loaded.get(), s.used.load(Ordering::Relaxed)),
@@ -306,7 +304,7 @@ impl Column {
             let _ = s.loaded.set(v.clone());
         }
         s.used.store(used, Ordering::Relaxed);
-        new
+        Column { held: Held::Stored(s), ..self.clone() }
     }
 
     /// Whether reading values takes no longer than usual.
@@ -505,11 +503,22 @@ impl Table {
         load(columns.iter().filter_map(|c| self.columns.get(*c)), &Cancel::new())
     }
 
-    /// This table, now that `source` has its columns, too, see `Column::moved_to`.
+    /// This table, now that `source` has its columns, too. Those that are loaded stay so.
     pub fn moved_to(&self, source: &Arc<dyn Source>) -> Table {
-        let columns = self.schema.fields.iter().zip(&self.columns).enumerate();
-        let columns = columns.map(|(i, (f, c))| c.moved_to(source.clone(), i, f.nullable)).collect();
-        Table { schema: self.schema.clone(), columns, rows: self.rows }
+        self.moved_behind(source, self.rows, None, vec![]).expect("the same rows")
+    }
+
+    /// This table, now that `source` has it as it was some time ago, with `rows` rows. `added` are all rows added
+    /// since, also those that are gone again. `gone` are the rows removed since, counted as if they were still there:
+    /// first those of the source, then those added. `None` if this does not make the number of rows that the table has.
+    pub fn moved_behind(&self, source: &Arc<dyn Source>, rows: usize, added: Option<&Table>, gone: Rows) -> Option<Table> {
+        let gone = Arc::new(Gone { rows: gone, before: OnceLock::new() });
+        let columns = self.schema.fields.iter().zip(&self.columns).enumerate().map(|(i, (f, c))| {
+            let added = added.map(|a| a.columns[i].clone());
+            let origin = Origin::new(source.clone(), i, rows, f.nullable, added, gone.clone());
+            (origin.len() == self.rows).then(|| c.moved_to(origin))
+        });
+        Some(Table { schema: self.schema.clone(), columns: columns.collect::<Option<_>>()?, rows: self.rows })
     }
 }
 

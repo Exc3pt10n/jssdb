@@ -239,10 +239,10 @@ impl Log {
     }
 
     /// Returns once the entry is durable. `frame` is `HEAD` spare bytes, then the payload.
-    pub fn append(&mut self, mut frame: Vec<u8>) -> Result<()> {
+    pub fn append(&mut self, frame: &mut [u8]) -> Result<()> {
         let head = make_head(FRAME, &frame[HEAD..], self.salt, self.end);
         frame[..HEAD].copy_from_slice(&head);
-        self.file.write_at(self.end, &frame)?;
+        self.file.write_at(self.end, frame)?;
         self.file.sync()?;
         self.end += frame.len() as u64;
         self.seal()

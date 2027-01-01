@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod change;
+mod checkpoint;
 mod dir;
 mod file;
 mod format;
@@ -15,6 +16,7 @@ mod recover;
 mod survey;
 
 pub use change::renumber;
+pub use checkpoint::Checkpoint;
 pub use dir::{Dir, DirFile, ReadAt};
 pub use jssdb_storage::{Rows, remove_more};
 #[doc(hidden)]
@@ -26,6 +28,7 @@ use file::TableFile;
 use jssdb_storage::{Column, Database, LoadError, Table};
 use jssdb_types::Value;
 use change::Progress;
+use checkpoint::Folding;
 use log::Log;
 use manifest::{Entry, Manifest, PART_HEAD, log_file, table_file};
 use std::collections::{BTreeMap, BTreeSet};
@@ -185,7 +188,8 @@ impl Kept {
 
 /// An open database directory. Columns of large tables are read when somebody needs them, see `Column::load`.
 pub struct Store {
-    dir: Box<dyn Dir>,
+    /// Shared with a checkpoint that is being written.
+    dir: Arc<dyn Dir>,
     manifest: Manifest,
     log: Log,
     /// Tables with entries in the log, and how many.
@@ -200,6 +204,7 @@ pub struct Store {
     failed: bool,
     /// Files whose content was not checked when they were opened.
     unchecked: Vec<Weak<TableFile>>,
+    folding: Option<Folding>,
 }
 
 /// Open a file that must exist, so its absence is damage.
@@ -434,6 +439,7 @@ impl Store {
     }
 
     fn start(dir: Box<dyn Dir>, salvage: bool) -> Result<Store> {
+        let dir: Arc<dyn Dir> = dir.into();
         let names = dir.list()?;
         if is_new(&names)? {
             let manifest = Manifest { next_id: 2, log: 1, tables: Default::default() };
@@ -442,7 +448,7 @@ impl Store {
             manifest.commit(&*dir)?;
             let recovery = Recovery { sealed: true, ..Recovery::default() };
             let (db, (logged, damaged, kept)) = (empty(), Default::default());
-            return Ok(Store { dir, manifest, log, logged, damaged, kept, db, recovery, failed: false, unchecked: vec![] });
+            return Ok(Store { dir, manifest, log, logged, damaged, kept, db, recovery, failed: false, unchecked: vec![], folding: None });
         }
 
         let manifest = Manifest::read(&*dir).map_err(|e| within(MANIFEST, e))?;
@@ -486,7 +492,7 @@ impl Store {
         }
         tables.retain(|t| t.state != TableState::Intact);
         let recovery = scan.recovery();
-        Ok(Store { dir, manifest, log, logged, damaged: tables, kept, db, recovery, failed: false, unchecked })
+        Ok(Store { dir, manifest, log, logged, damaged: tables, kept, db, recovery, failed: false, unchecked, folding: None })
     }
 
     /// All tables but the damaged ones, with every acknowledged operation applied. A clone is a
@@ -678,16 +684,17 @@ impl Store {
         self.write(|s| {
             let old_log = s.manifest.log;
             s.install(next)?;
-            if let Some(log) = log {
+            if let Some((log, entry)) = log {
                 s.log = log;
                 let _ = s.dir.remove(&log_file(old_log));
+                s.note(entry);
             }
             s.apply(&changes);
             for (name, table) in switches {
                 s.logged.remove(&name);
                 match table {
                     Some(t) => {
-                        let t = file::moved(&*s.dir, &name, &s.manifest.tables[&name], &t);
+                        let t = file::moved(&*s.dir, &name, &s.manifest.tables[&name], &t, None);
                         s.db.insert(name, t);
                     }
                     None => drop(s.db.remove(&name)),
@@ -697,14 +704,15 @@ impl Store {
         })
     }
 
-    /// Write a log with all entries of the present one and another for `changes`.
-    fn copy_log(&self, next: &mut Manifest, changes: &[RowChange]) -> Result<Log> {
+    /// Write a log with all entries of the present one and another for `changes`, which is returned, too.
+    fn copy_log(&self, next: &mut Manifest, changes: &[RowChange]) -> Result<(Log, Vec<u8>)> {
         let bytes = log::read(&*self.dir, &log_file(self.manifest.log))?;
         let scan = log::scan(&bytes, self.manifest.log)?;
         let entry = self.entry(changes);
         let payloads = scan.payloads.iter().map(|p| &bytes[p.clone()]).chain([&entry[log::HEAD..]]);
         next.log = next.new_id();
-        Log::create(&*self.dir, &log_file(next.log), next.log, payloads)
+        let log = Log::create(&*self.dir, &log_file(next.log), next.log, payloads)?;
+        Ok((log, entry))
     }
 
     /// Let `f` write new files and name them in a copy of the manifest, and make them durable. After an
@@ -725,6 +733,11 @@ impl Store {
                     let _ = self.dir.remove(&log_file(id));
                 }
                 self.manifest.next_id = next.next_id;
+                // Neither does anybody know that of the files that a checkpoint has created meanwhile, even
+                // if the next sync works.
+                if let Some(f) = &mut self.folding {
+                    f.give_up();
+                }
                 Err(e)
             }
         }
@@ -824,8 +837,9 @@ impl Store {
             return Ok(());
         }
         self.write(|s| {
-            let entry = s.entry(changes);
-            s.log.append(entry)?;
+            let mut entry = s.entry(changes);
+            s.log.append(&mut entry)?;
+            s.note(entry);
             s.apply(changes);
             Ok(())
         })
@@ -834,81 +848,6 @@ impl Store {
     pub fn append_rows(&mut self, name: &str, rows: &[Vec<Value>]) -> Result<()> {
         let fields = self.table(name)?.schema().fields.clone();
         self.append(name, &Table::from_rows(fields, rows).map_err(rejected)?)
-    }
-
-    /// Write tables with log entries to new files and start an empty log. The
-    /// content does not change. Entries of damaged tables move to the new
-    /// log as they are. Nothing calls this automatically.
-    ///
-    /// An error while the new files are written, such as a full disk, leaves everything as it was, and
-    /// writing goes on. After a later one the store refuses writes, see `has_failed`.
-    ///
-    /// A table whose file turns out to be damaged stays as it is, with its entries in the log. The others are
-    /// written nevertheless, and then this fails with `Corrupt`.
-    pub fn checkpoint(&mut self) -> Result<()> {
-        if self.failed {
-            return Err(Error::Failed);
-        }
-        if self.log_bytes() == 0 {
-            return Ok(());
-        }
-        let (next, (log, damaged)) = self.write_files(Store::write_checkpoint)?;
-        self.write(|s| {
-            let old_log = s.manifest.log;
-            s.install(next)?;
-            s.log = log;
-            // They were written one by one.
-            s.kept.iter_mut().for_each(|k| k.bytes = (log::HEAD + k.payload.len()) as u64);
-            for (name, entries) in std::mem::take(&mut s.logged) {
-                if damaged.contains_key(&name) {
-                    s.logged.insert(name, entries);
-                } else if let Some(t) = s.db.table(&name) {
-                    let t = file::moved(&*s.dir, &name, &s.manifest.tables[&name], t);
-                    s.db.insert(name, t);
-                }
-            }
-            let _ = s.dir.remove(&log_file(old_log));
-            Ok(())
-        })?;
-        match damaged.into_values().next() {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-
-    /// Write the files of a checkpoint. `next` becomes the manifest that names them. Also returns the tables that
-    /// cannot be read because they are damaged, and why.
-    fn write_checkpoint(&self, next: &mut Manifest) -> Result<(Log, BTreeMap<String, Error>)> {
-        let mut damaged = BTreeMap::new();
-        for name in self.logged.keys() {
-            let table = self.db.table(name).expect("logged tables exist");
-            let id = next.new_id();
-            match Entry::write(&*self.dir, id, table, self.piecewise()) {
-                Ok(entry) => drop(next.tables.insert(name.clone(), entry)),
-                Err(e @ Error::Corrupt(_)) => {
-                    // If this fails, opening removes it.
-                    let _ = self.dir.remove(&table_file(id));
-                    damaged.insert(name.clone(), e);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        if damaged.len() == self.logged.len() && let Some(e) = damaged.values().next() {
-            return Err(e.clone());
-        }
-        let bytes = if damaged.is_empty() { vec![] } else { log::read(&*self.dir, &log_file(self.manifest.log))? };
-        let mut entries: Vec<&[u8]> = self.kept.iter().map(|k| &*k.payload).collect();
-        if !damaged.is_empty() {
-            for p in log::scan(&bytes, self.manifest.log)?.payloads {
-                for part in Manifest::parts(&bytes[p])? {
-                    if self.manifest.read_entry(part)?.is_some_and(|(name, ..)| damaged.contains_key(name)) {
-                        entries.push(part);
-                    }
-                }
-            }
-        }
-        next.log = next.new_id();
-        Ok((Log::create(&*self.dir, &log_file(next.log), next.log, entries.into_iter())?, damaged))
     }
 
     /// How many bytes of the tables queries may keep in memory, see `Database::set_room`. Half of the memory

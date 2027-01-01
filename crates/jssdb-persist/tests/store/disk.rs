@@ -3,7 +3,7 @@
 use crate::data::{Op, Rng, check_derived, content, dump, encoded, op, special_tables};
 use jssdb_execution::{Backend, Limits, VectorOptions, execute};
 use jssdb_jqir::{AggFunc, CmpOp, Node, SortKey, build::*, validate};
-use jssdb_persist::{Error, Recovery, Store};
+use jssdb_persist::{Checkpoint, Error, Recovery, Store};
 use jssdb_storage::{ColumnData, Database, Table, ZONE_ROWS};
 use jssdb_types::{DataType, Field, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 /// A directory that does not exist yet and is removed at the end.
-struct Temp(PathBuf);
+pub struct Temp(pub PathBuf);
 
 impl Temp {
-    fn new(name: &str) -> Temp {
+    pub fn new(name: &str) -> Temp {
         let path = std::env::temp_dir().join(format!("jssdb-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         Temp(path)
@@ -235,13 +235,50 @@ fn child_writes_until_killed() {
     }
 }
 
+/// The same, but another thread writes the files of the checkpoints.
+#[test]
+#[ignore = "started by a_process_killed_beside_a_checkpoint_keeps_acknowledged_operations"]
+fn child_writes_beside_checkpoints_until_killed() {
+    let Some((dir, start)) = child_input() else { return };
+    let mut s = Store::open(dir).unwrap();
+    let mut writer: Option<std::thread::JoinHandle<Checkpoint>> = None;
+    say("\nready");
+    for i in start..=u64::MAX {
+        match numbered_op(i) {
+            Op::Checkpoint if writer.is_none() => {
+                writer = s.begin_checkpoint().unwrap().map(|mut c| {
+                    std::thread::spawn(move || {
+                        c.write().unwrap();
+                        c
+                    })
+                });
+            }
+            Op::Checkpoint => {}
+            o => o.run(&mut s).unwrap(),
+        }
+        say(&format!("ack {i}"));
+        if let Some(w) = writer.take_if(|w| w.is_finished()) {
+            s.finish_checkpoint(w.join().unwrap()).unwrap();
+        }
+    }
+}
+
 #[test]
 fn killed_process_keeps_acknowledged_operations() {
-    let dir = Temp::new("kill");
+    kill("kill", "disk::child_writes_until_killed");
+}
+
+#[test]
+fn a_process_killed_beside_a_checkpoint_keeps_acknowledged_operations() {
+    kill("kill-beside", "disk::child_writes_beside_checkpoints_until_killed");
+}
+
+fn kill(name: &str, test: &str) {
+    let dir = Temp::new(name);
     let mut r = Rng(std::process::id().into());
     let (mut model, mut done) = (Database::default(), 0);
     for round in 0..12 {
-        let mut c = child("disk::child_writes_until_killed", &dir.0, done);
+        let mut c = child(test, &dir.0, done);
         let mut lines = BufReader::new(c.stdout.take().unwrap()).lines().map(Result::unwrap);
         lines.find(|l| l == "ready").expect("the child opened the store");
         let acks = lines.by_ref().take(3 + r.below(20)).filter(|l| l.starts_with("ack ")).count() as u64;

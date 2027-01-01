@@ -5,7 +5,7 @@ use crate::format::{BLOCK, Bytes, crc32c, damaged, read_array, read_column, read
 use crate::manifest::{Entry, table_file};
 use crate::piece::{self, Index, Pieces, index_size, pieces};
 use crate::{Error, Result, format, open_existing, within};
-use jssdb_storage::{Column, ColumnData, Dictionary, LoadError, Source, Table, ZONE_ROWS, Zones, parallel};
+use jssdb_storage::{Column, ColumnData, Dictionary, LoadError, Rows, Source, Table, ZONE_ROWS, Zones, parallel};
 use jssdb_types::DataType;
 use std::collections::VecDeque;
 use std::io::{self, Read};
@@ -458,14 +458,18 @@ pub(crate) fn open(dir: &dyn Dir, name: &str, entry: &Entry, check: bool) -> Res
     Ok((table, Some(file)))
 }
 
-/// The same table, now that `entry` describes a file with its content. If that is small or cannot be opened, the table
-/// stays as it is. It does not need the new file.
-pub(crate) fn moved(dir: &dyn Dir, name: &str, entry: &Entry, table: &Table) -> Table {
+/// The same table, now that `entry` describes a file with its content before the changes `since`, see
+/// `Table::moved_behind`. If that is small or cannot be opened, the table stays as it is. It does not need the new file.
+pub(crate) fn moved(dir: &dyn Dir, name: &str, entry: &Entry, table: &Table, since: Option<(Table, Rows)>) -> Table {
     if entry.plain_size().is_some_and(|s| s <= dir.read_at_once()) || too_many() {
         return table.clone();
     }
     match TableFile::open(dir, name, entry) {
-        Ok(file) => table.moved_to(&(Arc::new(file) as Arc<dyn Source>)),
+        Ok(file) => {
+            let (added, gone) = since.unzip();
+            let source = Arc::new(file) as Arc<dyn Source>;
+            table.moved_behind(&source, entry.rows as usize, added.as_ref(), gone.unwrap_or_default()).unwrap_or_else(|| table.clone())
+        }
         Err(_) => table.clone(),
     }
 }

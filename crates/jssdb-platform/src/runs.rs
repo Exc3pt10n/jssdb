@@ -1,6 +1,6 @@
 //! Runs: carrying them out, writing them down, and when the next one is due.
 
-use crate::build::{Change, Load, compute, edit_own, fits, store};
+use crate::build::{Change, Load, compute, edit_own, fits, is_log_long, store};
 use crate::steps::{self, Progress};
 use crate::model::{Project, Schedule, Type};
 use jiff::{Timestamp, ToSpan, tz::TimeZone};
@@ -129,7 +129,13 @@ impl Run<'_> {
             self.finish(changes, to)
         });
         match done {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                if is_log_long(to) {
+                    // Everything is stored already.
+                    let _ = to.checkpoint();
+                }
+                Ok(())
+            }
             Err(e) => {
                 self.failed(&e, to);
                 Err(e)

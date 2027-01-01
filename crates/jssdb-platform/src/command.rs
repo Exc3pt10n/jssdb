@@ -1,7 +1,7 @@
 //! `jssdb app`: what a person or an assistant does with a project.
 
 use crate::backup::{DATABASE, back_up, copy};
-use crate::build::{Change, Load, MAX_LOG, compute};
+use crate::build::{Change, Load, compute, is_log_long};
 use crate::check::{check, hints};
 use crate::model::{hint, Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
@@ -519,7 +519,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             };
             let mut s = open(&database(project))?;
             // Each start makes room for the entries to come.
-            if s.log_bytes() > MAX_LOG || s.is_log_too_large() {
+            if is_log_long(&s) {
                 s.checkpoint().map_err(|e| e.to_string())?;
             }
             // `serve` checks this too, but only after the message that all is well.
