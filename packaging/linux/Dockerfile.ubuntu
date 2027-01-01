@@ -1,0 +1,7 @@
+# Ubuntu with systemd, for test-package.sh. Those of AlmaLinux come ready, as almalinux/9-init.
+ARG VERSION=24.04
+FROM ubuntu:$VERSION
+RUN apt-get update -q && apt-get install -y -q --no-install-recommends systemd systemd-sysv dbus curl ca-certificates procps && \
+  rm -rf /var/lib/apt/lists/* && systemctl mask systemd-logind.service getty.target systemd-udevd.service
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

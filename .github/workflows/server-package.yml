@@ -1,0 +1,82 @@
+# Builds the package for a server with Linux the way it is handed out, and tries it in containers with systemd: install,
+# update, way back, removal. Nothing leaves this job: no artifact, no release, no image.
+name: Server package
+
+on:
+  workflow_dispatch:
+  # The script depends on commands of the program, but building takes too long for every pull request. So main finds that.
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths:
+      - .github/workflows/server-package.yml
+      - packaging/linux/**
+      - packaging/windows/beispiel/**
+      - packaging/windows/lizenzen.py
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - "**/build.rs"
+      - .cargo/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-package-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUSTUP_TOOLCHAIN: "1.101.0"
+  CARGO_TERM_COLOR: always
+  # The first version that was handed out. It writes storage format 1, which makes the way back harder.
+  OLD_COMMIT: 873244d9b124fa7b4e4d41523b2db45d61d965ed
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # for the old version
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Build the package
+        run: packaging/linux/build.sh "$RUNNER_TEMP/new"
+
+      # The program never changes, the script around it does.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: old
+        with:
+          path: old-program
+          key: server-package-old-${{ env.OLD_COMMIT }}
+
+      - name: Build the old program
+        if: steps.old.outputs.cache-hit != 'true'
+        run: |
+          git clone -q --no-checkout . "$RUNNER_TEMP/source"
+          git -C "$RUNNER_TEMP/source" checkout -q "$OLD_COMMIT"
+          JSSDB_SOURCE="$RUNNER_TEMP/source" CARGO_TARGET_DIR="$RUNNER_TEMP/target" packaging/linux/build.sh "$RUNNER_TEMP/unused"
+          mkdir old-program
+          strip -o old-program/jssdb "$RUNNER_TEMP/target/linux-package/release/jssdb"
+
+      - name: Pack the old program
+        run: JSSDB_PROGRAM=old-program/jssdb packaging/linux/build.sh "$RUNNER_TEMP/old"
+
+      - name: Try it on Ubuntu 24.04
+        run: |
+          docker build -q -t jssdb-try-ubuntu - < packaging/linux/Dockerfile.ubuntu
+          packaging/linux/test-package.sh "$RUNNER_TEMP"/new/*.tar.gz "$RUNNER_TEMP"/old/*.tar.gz jssdb-try-ubuntu
+
+      # The same as Red Hat 8, with the oldest glibc that the program is made for.
+      - name: Try it on AlmaLinux 8
+        if: ${{ !cancelled() }}
+        run: packaging/linux/test-package.sh "$RUNNER_TEMP"/new/*.tar.gz "$RUNNER_TEMP"/old/*.tar.gz almalinux/8-init
