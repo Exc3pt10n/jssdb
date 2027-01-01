@@ -567,7 +567,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             known_area(&p, load)?;
             let mut s = open(&database(project))?;
             let user = user();
-            crate::person::finish(&p, &database(project), s.database(), &user)?;
+            finish_deletion(&p, &database(project), &mut s, &user)?;
             let run = Run { begin: now(), reason: &reason("Befehl", load), user: &user, progress: &Progress::default() };
             run.alone(&p, &mut s, load, &mut |changes| {
                 // Whoever closed the output still wants the run.
@@ -1195,6 +1195,11 @@ fn trust(authority: Option<String>, open_line: bool) -> Result<Trust, String> {
     })
 }
 
+fn finish_deletion(p: &Project, dir: &Path, store: &mut Store, user: &str) -> Done {
+    let db = store.database().clone();
+    crate::person::finish(p, dir, db, user, &mut || store.checkpoint().map(drop).map_err(|e| e.to_string()))
+}
+
 /// Find, hand out or delete what there is about a person, in a project that nobody else works with. To delete: whether to keep
 /// the sums, which columns to empty, and the code of the preview.
 fn about_person(project: &str, dir: &Path, who: &[&str], delete: Option<(bool, &[String], Option<&str>)>, all: bool) -> Result<String, String> {
@@ -1206,11 +1211,13 @@ fn about_person(project: &str, dir: &Path, who: &[&str], delete: Option<(bool, &
     let mut asked = person::Asked::parse(&p, who)?;
     let mut store = open(&existing(dir)?).map_err(|e| format!("{e}\nLäuft die Plattform, dann nenne ihre Adresse: jssdb app person {project} http://127.0.0.1:4080 --nutzer NAME ..."))?;
     let user = user();
-    person::finish(&p, dir, store.database(), &user)?;
+    let finished = finish_deletion(&p, dir, &mut store, &user);
     let Some((sums, empty, agreed)) = delete else {
-        let known = person::find(&p, store.database(), &asked)?;
+        let mut known = person::find(&p, store.database(), &asked)?;
+        finished.err().into_iter().for_each(|e| known.warn(e));
         return Ok(if all { known.to_json().to_string() } else { known.show() });
     };
+    finished?;
     (asked.sums, asked.empty) = (sums, empty.to_vec());
     let ready = person::prepare(&p, store.database(), &asked, &user)?;
     match agreed {
@@ -1219,8 +1226,7 @@ fn about_person(project: &str, dir: &Path, who: &[&str], delete: Option<(bool, &
         Some(_) => {}
     }
     ready.store(&p, &mut store)?;
-    person::finish(&p, dir, store.database(), &user)?;
-    store.checkpoint().map_err(|e| e.to_string())?;
+    finish_deletion(&p, dir, &mut store, &user)?;
     person::done(&p, false)
 }
 

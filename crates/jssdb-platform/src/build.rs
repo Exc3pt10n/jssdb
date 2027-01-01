@@ -715,6 +715,25 @@ pub fn holds(p: &Project, name: &str, file: Found, db: &Database) -> Result<bool
     Ok(before_change(&deliver(p, &p.tables[name], file)?, &deliveries(old)?, &BTreeMap::<i64, ()>::new()).is_some())
 }
 
+/// Whether any line of a file can be loaded.
+pub fn is_usable(t: &Table, file: &Found, bytes: &[u8]) -> Result<bool, String> {
+    let (lines, format) = source::lines(&file.name, bytes, &t.part, &t.format)?;
+    let (mut reading, mut any): (Option<csv::Reading>, bool) = (None, false);
+    for line in lines {
+        match &mut reading {
+            Some(r) => r.line(line, &mut |_| {
+                any = true;
+                Ok(())
+            })?,
+            None => reading = Some(csv::Reading::new(&line, &format, t, &file.star)?),
+        }
+        if any {
+            break;
+        }
+    }
+    Ok(any)
+}
+
 /// The checksum that the rows of this file have, and the one that they will have once it has other bytes.
 pub fn checksums(p: &Project, t: &Table, file: Found, new: &[u8]) -> Result<[String; 2], String> {
     let d = deliver(p, t, file)?;
@@ -808,6 +827,9 @@ fn named_sum(content: &str, star: &str) -> String {
 fn load_delivery(
     p: &Project, name: &str, t: &Table, old: Option<&Stored>, bases: &mut Bases, errors: &mut Errors, notes: &mut Notes, room: Room,
 ) -> Result<Change, String> {
+    if crate::person::is_unfinished(p)? {
+        return Err("das Löschen einer Person ist noch nicht zu Ende, und bis dahin passen Dateien und Tabellen vielleicht nicht zusammen. Lade noch einmal".into());
+    }
     if t.whole {
         return replace_delivery(p, name, t, old, bases, errors, notes, room);
     }

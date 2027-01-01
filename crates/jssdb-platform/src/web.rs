@@ -274,8 +274,12 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let data = data.unwrap_or_else(|| root.join(crate::backup::DATABASE));
     {
         // A deletion that was interrupted.
-        let app = app.lock().unwrap_or_else(PoisonError::into_inner);
-        person::finish(&app.project, &data, app.store.database(), &user()).map_err(invalid)?;
+        let mut app = app.lock().unwrap_or_else(PoisonError::into_inner);
+        let (p, db) = (app.project.clone(), app.store.database().clone());
+        // People can still work. Only loading has to wait, see `finish_deletion`.
+        if let Err(e) = person::finish(&p, &data, db, &user(), &mut || app.store.checkpoint().map(drop).map_err(|e| e.to_string())) {
+            eprintln!("Löschen einer Person: {e}");
+        }
     }
     let users = Users::of(&root);
     let closed = users.read().map_err(invalid)?.is_some();
@@ -942,6 +946,7 @@ impl Web {
     fn run(&self, why: &str, user: &str, load: Load) -> Result<Vec<String>, String> {
         let reason = &reason(why, load);
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        self.finish_deletion(user)?;
         let root = self.app().project.root.clone();
         let begin = now();
         let (progress, _shown) = self.show(begin, reason, user);
@@ -1037,6 +1042,7 @@ impl Web {
         }
         let mut new = ship::received(sent)?;
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        self.finish_deletion(&self.user)?;
         let root = self.app().project.root.clone();
         let old = ship::files(&root)?;
         let stage = ship::stage(&root);
@@ -1341,6 +1347,22 @@ impl Web {
         Ok(data)
     }
 
+    /// Finish deleting somebody, also if that failed before. The caller holds `running`.
+    fn finish_deletion(&self, user: &str) -> Result<(), String> {
+        let (p, db) = {
+            let app = self.app();
+            (app.project.clone(), app.store.database().clone())
+        };
+        if !person::is_unfinished(&p)? {
+            return Ok(());
+        }
+        self.uploads.clear();
+        person::finish(&p, &self.data, db, user, &mut || {
+            self.fold_if(|_| true)?;
+            if self.app().store.has_failed() { Err("die Datenbank kann gerade nicht speichern".into()) } else { Ok(()) }
+        })
+    }
+
     /// Find, hand out or delete what there is about a person.
     fn someone(&self, r: &Request, person: &Person) -> Result<String, String> {
         let user = person.name.as_str();
@@ -1360,7 +1382,10 @@ impl Web {
         let by = asked.keys.iter().map(|k| k.0.as_str()).collect::<Vec<_>>().join(", ");
         let note = |what: &str| self.visits.note(user, &format!("{what}{}", if by.is_empty() { String::new() } else { format!(", nach {by}") }));
         if what != "loeschen" {
-            let known = person::find(&p, &db, &asked)?;
+            let mut known = person::find(&p, &db, &asked)?;
+            if person::is_unfinished(&p)? {
+                known.warn("das Löschen einer anderen Person ist noch nicht zu Ende. Es geht beim nächsten Laden weiter".into());
+            }
             note(if what == "auskunft" { "Auskunft über eine Person geholt" } else { "Nach einer Person gesucht" })?;
             return Ok(if what == "auskunft" { known.to_json().to_string() } else { known.show() });
         }
@@ -1376,6 +1401,7 @@ impl Web {
         }
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         drop((p, db));
+        self.finish_deletion(user)?;
         loop {
             let (p, db) = {
                 let app = self.app();
@@ -1400,12 +1426,7 @@ impl Web {
                 app.undo.clear();
             }
             self.answers.clear();
-            self.uploads.clear();
-            let db = self.app().store.database().clone();
-            person::finish(&p, &self.data, &db, user)?;
-            drop(db);
-            // Until then the old files and the log are there.
-            self.fold_if(|_| true).map_err(|e| format!("in den Tabellen ist die Person gelöscht, aber die alten Dateien der Datenbank sind noch da: {e}. Starte JSSDB neu und ruf den Befehl noch einmal auf"))?;
+            self.finish_deletion(user)?;
             jssdb_hardware::give_back_memory();
             // So that older backups know of it, too. The others get it with the next point.
             if let Some(into) = &self.backups && let Err(e) = forget_old(&p.root, into) {

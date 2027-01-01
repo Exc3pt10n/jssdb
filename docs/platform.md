@@ -1139,10 +1139,11 @@ This says what the program does. Whether that is enough for a law is not for a p
 
 - Rows with the key go, from `Rohdaten`, plannings and comments, and what follows from them is computed anew. In other rows, texts get `gelöscht 1` in the place of the name. If the person would still be in a table afterwards, nothing is deleted and the message says where.
 - **`--summen-behalten`** keeps the rows: keys become `gelöscht 1` or `-1000001`, and columns of `Rohdaten` that have values of nobody else are emptied unless the model computes with them. The preview lists those that keep their values; `--leeren tabelle.spalte` empties them too.
-- **Files:** CSV deliveries are written anew without the person, byte for byte as before otherwise. Excel and Parquet files are deleted if the database has their rows. Files of the model and others are only named, for you to change. Uploads that wait are deleted.
+- **Files:** CSV deliveries are written anew without the person, byte for byte as before otherwise. Excel and Parquet files are deleted if the database has their rows, and so is a CSV file of which only lines would be left that cannot be loaded. Files of the model and others are only named, for you to change. Uploads that wait are deleted.
 - **The database** is written into new table files, the log is emptied, and the copy from before a change of format (`format-1`) is deleted.
-- **Protocol:** lines that name the person lose the name and their salt, but keep seal and chain, so `--pruefen` still works and says how many lines were blacked out.
-- **Cut off by a crash,** a deletion is finished at the next start.
+- **Protocol:** lines that name the person lose the name and their salt, but keep seal and chain, so `--pruefen` still works and says how many lines were blacked out. Compared with the copy of another system it lists them: only there stands what they said, so only there somebody can see whether they named the person.
+- **Cut off,** by a crash or because a file cannot be written, a deletion goes on at the next start or load. Until it is finished nothing is loaded from files, because files and tables may not fit together; reports and plannings work. A delivery that somebody replaces meanwhile stays as it is, and the protocol names it.
+- **The last user** with the role `alles` and a password of JSSDB cannot be deleted.
 
 **Later.** `zugang/geloescht.json` has an HMAC-SHA256 of each value, with the secret in `zugang/geloescht.schluessel`. With it runs leave out the person in later deliveries, and restoring leaves them out of older backups. Whoever can read both files can test a guess. A key stays taken: somebody who comes back needs another one.
 

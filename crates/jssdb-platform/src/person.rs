@@ -662,6 +662,11 @@ impl Gone {
 }
 
 impl Known {
+    /// Add something that whoever asks has to know.
+    pub fn warn(&mut self, text: String) {
+        self.hints.push(format!("Achtung: {text}"));
+    }
+
     pub fn is_empty(&self) -> bool {
         self.places.is_empty() && self.said.is_empty() && self.files.is_empty()
     }
@@ -755,6 +760,7 @@ pub fn prepare(p: &Project, db: &Database, asked: &Asked, user: &str) -> Result<
         (g.entries[0].empty, stays) = to_empty(p, db, &g, asked)?;
     }
     let known = look(p, db, &g, asked)?;
+    keeps_administrator(p, &g)?;
     if known.is_empty() {
         return Err(format!("dazu gibt es nichts. {}", known.hints.join("\n")));
     }
@@ -781,6 +787,17 @@ pub fn prepare(p: &Project, db: &Database, asked: &Asked, user: &str) -> Result<
     edits.iter().for_each(|e| shown += &e.print());
     let print = crate::build::checksum(shown.as_bytes())[..16].into();
     Ok(Ready { changes, text, print, secret, entry: g.entries[0].clone(), edits, user: user.into() })
+}
+
+/// Somebody has to be left who can create users.
+fn keeps_administrator(p: &Project, g: &Gone) -> Result<(), String> {
+    let mut users = Users::of(&p.root).read()?.unwrap_or_default();
+    let had = crate::company::has_administrator(&users);
+    users.retain(|name, _| g.find(USER, name).is_none());
+    if had && !crate::company::has_administrator(&users) {
+        return Err(format!("nichts gelöscht: Danach gäbe es niemanden mehr mit der Rolle 'alles' und einem eigenen Passwort. Lege zuerst jemand anderen an: jssdb app nutzer PROJEKT NAME --rollen {}", crate::access::EVERYTHING));
+    }
+    Ok(())
 }
 
 /// Of the rows about somebody the columns that say something about only them, and those that stay.
@@ -896,6 +913,9 @@ fn without(p: &Project, db: &Database, g: &Gone, edits: &[files::Edit]) -> Resul
 fn relabel(t: &Stored, sums: &BTreeMap<&str, &str>) -> Result<Stored, String> {
     let wrong = |e: jssdb_types::Error| e.to_string();
     let Some(at) = t.schema().index_of(CHECKSUM) else { return Ok(t.clone()) };
+    if t.rows() == 0 {
+        return Ok(t.clone());
+    }
     let old = t.read_rows(&[at], std::slice::from_ref(&(0..t.rows()))).map_err(wrong)?.remove(0);
     let new = (0..t.rows()).map(|r| match old.get(r) {
         Value::Utf8(s) => Value::Utf8(sums.get(s.as_str()).map_or(s, |n| n.to_string())),
@@ -917,13 +937,19 @@ impl Ready {
         let access = p.root.join("zugang");
         let (time, number) = (self.entry.time, self.entry.number);
         // The list comes first: with it nothing that is left can bring the person back.
-        guarded(&access, || {
-            let mut all = read_list(&access)?;
-            all.push(self.entry.clone());
-            write_private(&access, SECRET, &format!("{}\n", self.secret))?;
-            write_list(&access, &all)?;
-            files::write_plan(&access, time, &self.edits)
-        })?;
+        // Before it the plan, so that whatever a crash leaves behind is either finished or taken back.
+        let noted = guarded(&access, || {
+            if files::planned(&access)?.is_some() {
+                return Err("das vorige Löschen ist noch nicht zu Ende".into());
+            }
+            files::write_plan(&access, time, &self.edits).and_then(|()| {
+                let mut all = read_list(&access)?;
+                all.push(self.entry.clone());
+                write_private(&access, SECRET, &format!("{}\n", self.secret))?;
+                write_list(&access, &all)
+            }).inspect_err(|_| drop(take_back(&access, time)))
+        });
+        noted?;
         let text = |s: &str| Value::Utf8(s.into());
         let line = vec![Value::Int64(time), Value::Int64(now()), text(REASON), text(&self.user), text(crate::runs::OK), text(&format!("Nummer {number}"))];
         let mut changes = self.changes;
@@ -953,29 +979,50 @@ fn with_line(changes: &mut Vec<Change>, line: Vec<Value>, db: &Database) -> Resu
 
 /// Take back what `Ready::store` has written beside the database.
 fn give_up(access: &Path, time: i64) -> Result<(), String> {
-    guarded(access, || {
-        let mut all = read_list(access)?;
-        all.retain(|e| e.time != time);
-        write_list(access, &all)?;
-        files::drop_plan(access)
-    })
+    guarded(access, || take_back(access, time))
 }
 
-/// Finish a deletion, also one that a crash has interrupted: files, users and the protocol. `dir` is the folder of the
-/// database. Does nothing if there is none.
-pub fn finish(p: &Project, dir: &Path, db: &Database, user: &str) -> Result<(), String> {
+/// The same for who has the lock of `guarded` already.
+fn take_back(access: &Path, time: i64) -> Result<(), String> {
+    let mut all = read_list(access)?;
+    if all.iter().any(|e| e.time == time) {
+        all.retain(|e| e.time != time);
+        write_list(access, &all)?;
+    }
+    files::drop_plan(access)
+}
+
+/// Whether a deletion has begun that is not finished. Until then files can be other ones than the database says, and
+/// loading them would take their rows in twice.
+pub fn is_unfinished(p: &Project) -> Result<bool, String> {
+    Ok(files::planned(&p.root.join("zugang"))?.is_some())
+}
+
+/// Finish a deletion, also one that a crash or a full disk has interrupted: files, users, the protocol, and the old files
+/// of the database, which `fold` gets rid of. `dir` is the folder of the database. Does nothing if there is none.
+pub fn finish(p: &Project, dir: &Path, db: Database, user: &str, fold: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
     let access = p.root.join("zugang");
     let Some(time) = files::planned(&access)? else { return Ok(()) };
-    load_own(db)?;
-    if !crate::runs::past(db).any(|l| l.begin == time && l.reason == REASON) {
+    load_own(&db)?;
+    if !crate::runs::past(&db).any(|l| l.begin == time && l.reason == REASON) {
         return give_up(&access, time);
     }
-    let g = Gone::of(p)?.ok_or(format!("zugang/{LIST} fehlt"))?;
-    files::place(&p.root, &access)?;
-    clean(p, dir, &g, user)?;
-    let number = g.entries.iter().find(|e| e.time == time).map_or(0, |e| e.number);
-    guarded(&access, || crate::protocol::note(&access, user, "daten", &format!("Daten einer Person gelöscht, Nummer {number}. Sicherungen enthalten sie bis {}", show_time(time + IN_BACKUPS))))?;
-    files::drop_plan(&access)
+    // It keeps the old files.
+    drop(db);
+    let mut end = || {
+        let g = Gone::of(p)?.ok_or(format!("zugang/{LIST} fehlt"))?;
+        clean(p, dir, &g, user)?;
+        let other = files::place(&p.root, &access)?;
+        fold()?;
+        let number = g.entries.iter().find(|e| e.time == time).map_or(0, |e| e.number);
+        let mut text = format!("Daten einer Person gelöscht, Nummer {number}. Sicherungen enthalten sie bis {}", show_time(time + IN_BACKUPS));
+        if !other.is_empty() {
+            let _ = write!(text, ". Diese Dateien hat inzwischen jemand geändert, und sie können die Person noch enthalten: {}", other.join(", "));
+        }
+        guarded(&access, || crate::protocol::note(&access, user, "daten", &text))?;
+        files::drop_plan(&access)
+    };
+    end().map_err(|e| format!("in den Tabellen ist die Person gelöscht, aber noch nicht überall: {e}. Bis das behoben ist, lädt JSSDB keine Dateien. Danach geht es beim nächsten Laden oder Start von selbst weiter"))
 }
 
 /// What is beside the tables: users, the protocol, files that wait, and the database before its format changed.
@@ -1031,8 +1078,12 @@ pub fn list(p: &Project) -> Result<String, String> {
     if all.is_empty() {
         return Ok("Bisher wurde niemand gelöscht\n".into());
     }
+    let open = files::planned(&p.root.join("zugang"))?;
     let line = |e: &Entry| {
         let until = e.time + IN_BACKUPS;
+        if open == Some(e.time) {
+            return format!("  {}: am {}, noch nicht zu Ende. Es geht beim nächsten Laden oder Start weiter\n", e.number, show_time(e.time));
+        }
         let backups = if until > now() { format!("in Sicherungen noch bis {}", show_time(until)) } else { "auch in den laufenden Sicherungen nicht mehr".into() };
         format!("  {}: am {}, {}, {backups}\n", e.number, show_time(e.time), if e.sums { "Summen behalten" } else { "Zeilen gelöscht" })
     };

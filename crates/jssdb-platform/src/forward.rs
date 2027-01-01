@@ -281,13 +281,32 @@ pub fn all(root: &Path, db: Option<&Database>) -> Result<String, String> {
     Ok(out)
 }
 
+/// Whether `now` is what was there `before` with nothing but `gelöscht 1` and the like in the place of some of it.
+fn is_blacked(before: &str, now: &str) -> bool {
+    let mut parts = now.split("gelöscht ");
+    let Some(mut rest) = parts.next().and_then(|first| before.strip_prefix(first)) else { return false };
+    let mut parts = parts.peekable();
+    if parts.peek().is_none() {
+        return rest.is_empty();
+    }
+    while let Some(part) = parts.next() {
+        let after = part.trim_start_matches(|c: char| c.is_ascii_digit());
+        // The name of somebody, which is not empty.
+        let Some(first) = rest.chars().next().map(char::len_utf8) else { return false };
+        let at = if parts.peek().is_none() { rest.len().checked_sub(after.len()).filter(|at| *at >= first && rest.ends_with(after)) } else { rest[first..].find(after).map(|at| at + first) };
+        let Some(at) = at else { return false };
+        rest = &rest[at + after.len()..];
+    }
+    true
+}
+
 /// So many examples are shown.
 const SHOWN: usize = 20;
 
 /// Check the protocol by itself, and against the lines that another system has received, in a text with a JSON object in each
 /// line. Returns what there is to say, and whether everything fits.
 pub fn check(root: &Path, db: Option<&Database>, copy: Option<&str>) -> Result<(String, bool), String> {
-    let (mut out, mut good) = (String::new(), true);
+    let (mut out, mut good, mut is_blackened) = (String::new(), true, false);
     let mut there: HashMap<String, Vec<Value>> = HashMap::new();
     for l in copy.iter().flat_map(|c| c.lines()) {
         // Collectors put something of their own in front.
@@ -317,16 +336,31 @@ pub fn check(root: &Path, db: Option<&Database>, copy: Option<&str>) -> Result<(
         out.push('\n');
         if let Some(copy) = there.get(name.trim_end_matches(".jsonl")) {
             let here: HashMap<u64, &Value> = own.iter().filter(|v| v.get("text").is_some()).filter_map(|v| Some((v["nr"].as_u64()?, v))).collect();
-            let mut known = BTreeSet::new();
+            let (mut known, mut black) = (BTreeSet::new(), BTreeSet::new());
             for v in copy {
                 let Some(n) = v["nr"].as_u64() else { continue };
                 match here.get(&n) {
                     _ if !known.insert((n, v["kette"].as_str().unwrap_or("").to_string())) => {}
-                    Some(h) if h["kette"] == v["kette"] && h["siegel"] == v["siegel"] => {}
+                    Some(h) if h["kette"] == v["kette"] && h["siegel"] == v["siegel"] => {
+                        // The seal says nothing any more about what a blacked out line says now.
+                        if h.get("geschwaerzt").is_some() && v.get("geschwaerzt").is_none() {
+                            let same = ["nutzer", "text"].iter().all(|f| is_blacked(v[f].as_str().unwrap_or(""), h[f].as_str().unwrap_or("")));
+                            if same && h["art"] == v["art"] && h["zeit"] == v["zeit"] {
+                                black.insert(n);
+                            } else {
+                                wrong.push(format!("Nummer {n} ist hier geschwärzt, und dabei ist mehr anders als der Name einer gelöschten Person"));
+                            }
+                        }
+                    }
                     Some(_) => wrong.push(format!("Nummer {n} ist dort eine andere Zeile als hier")),
                     None if n <= begins_after => {}
                     None => wrong.push(format!("Nummer {n} gibt es dort, aber hier nicht")),
                 }
+            }
+            if !black.is_empty() {
+                is_blackened = true;
+                let some: Vec<String> = black.iter().take(SHOWN).map(u64::to_string).collect();
+                let _ = writeln!(out, "  hier geschwärzt, dort nicht: {} Zeilen, Nummer {}{}", black.len(), some.join(", "), if black.len() > SHOWN { " und weitere" } else { "" });
             }
             let known: BTreeSet<u64> = known.into_iter().map(|k| k.0).collect();
             if let (Some(first), Some(last)) = (known.first(), known.last()) {
@@ -368,6 +402,7 @@ pub fn check(root: &Path, db: Option<&Database>, copy: Option<&str>) -> Result<(
         }
     }
     let _ = write!(out, "{}", match (good, copy.is_some()) {
+        (true, true) if is_blackened => "Alles andere passt zusammen. Ob die geschwärzten Zeilen wirklich eine gelöschte Person nannten, sieh im anderen System nach: Dort steht noch, was hier fehlt",
         (true, true) => "Alles passt zusammen",
         (true, false) => "In sich passt alles zusammen. Ob jemand alles neu geschrieben hat, zeigt erst der Vergleich mit dem anderen System: --pruefen DATEI",
         (false, _) => "Das Protokoll ist nicht mehr so, wie es geschrieben wurde",
@@ -375,3 +410,18 @@ pub fn check(root: &Path, db: Option<&Database>, copy: Option<&str>) -> Result<(
     Ok((out, good))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_names_may_be_blacked_out() {
+        for (before, now, want) in [
+            ("Nach Erika Muster gesucht", "Nach gelöscht 1 gesucht", true), ("eva", "gelöscht 12", true), ("Export summe", "Export summe", true),
+            ("von Eva an Eva, bitte", "von gelöscht 1 an gelöscht 1, bitte", true), ("Export summe", "Export umsatz", false), ("Export summe", "", false),
+            ("Nach Erika gesucht", "Nach gelöscht 1 gefragt", false), ("Export", "Export gelöscht 1", false), ("Eva lädt", "gelöscht 1", true),
+        ] {
+            assert_eq!(is_blacked(before, now), want, "{before} / {now}");
+        }
+    }
+}

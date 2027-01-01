@@ -444,6 +444,7 @@ Das ändert noch nichts. Es zeigt, was wegfiele, und den Befehl mit `--ja`, der 
 - **Mit `--summen-behalten`** bleiben die Zeilen, aber ohne die Person: Der Schlüssel wird ersetzt, und Spalten, die nur sie beschreiben, werden geleert. Die Vorschau nennt, was stehen bleibt. Lässt davon etwas die Person erkennen, leere es mit `--leeren tabelle.spalte`.
 - **Kommt später eine Datei,** in der die Person wieder steht, lässt JSSDB ihre Zeilen beim Laden weg. Dafür merkt es sich eine Prüfsumme, nicht den Namen. Eine Person, die wieder Kunde wird, braucht deshalb eine neue Nummer.
 - **Dateien:** CSV-Lieferungen im Projektordner werden ohne die Person neu geschrieben. Excel- und Parquet-Dateien werden gelöscht, wenn ihre Zeilen schon in der Datenbank sind. Was du selbst ändern musst, steht in der Ausgabe.
+- **Geht etwas schief,** etwa weil eine Datei gerade offen ist, sagt JSSDB, welche. Bis das behoben ist, lädt es keine Dateien, Berichte und Planungen gehen weiter. Danach macht es beim nächsten Laden von selbst weiter.
 - **Sicherungen,** die die Seite mit `--sicherungen` macht, enthalten die Person noch 14 Tage, auch die auf dem zweiten Ziel. Holst du in dieser Zeit eine zurück, löscht JSSDB die Person daraus gleich wieder. Die neueste vollständige Sicherung bleibt immer: Scheitern seitdem alle Sicherungen, enthält sie die Person auch länger.
 
 `jssdb app person JSSDB-Beispiel` ohne weitere Angaben zeigt, wie viele gelöscht sind und bis wann sie noch in Sicherungen stehen.

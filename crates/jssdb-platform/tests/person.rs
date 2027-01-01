@@ -3,7 +3,6 @@
 use jssdb_persist::Store;
 use jssdb_platform::{Options, Project};
 use jssdb_types::Value;
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -308,25 +307,87 @@ fn what_cannot_be_found_is_said() {
 #[test]
 fn a_deletion_that_was_cut_off_is_finished_later() {
     let f = project("crash");
-    let before: BTreeMap<String, String> = ["kunden.csv", "a_1.csv", "a_2.csv"].map(|n| (n.to_string(), f.read(&format!("p/daten/{n}")))).into();
-    f.delete(&["kunde=4711", "Erika Muster"]);
-    // As after losing power right after the database was stored: the plan is there, and the old files still are, too.
-    let list: serde_json::Value = serde_json::from_str(&f.read("p/zugang/geloescht.json")).unwrap();
-    let after: Vec<(String, String)> = before.keys().map(|n| (n.clone(), f.read(&format!("p/daten/{n}")))).collect();
-    let files: Vec<_> = after.iter().map(|(n, _)| serde_json::json!([format!("daten/{n}"), true])).collect();
-    f.write("p/zugang/loeschung/plan.json", serde_json::json!({"zeit": list[0]["zeit"], "dateien": files}).to_string());
-    for (i, (n, text)) in after.iter().enumerate() {
-        f.write(&format!("p/zugang/loeschung/{i}"), text);
-        f.write(&format!("p/daten/{n}"), &before[n]);
+    let chief = password(&f, "chef", "alles");
+    let others = || f.query("SELECT kdnr, auftrag FROM a_roh ORDER BY auftrag");
+    // One file cannot be replaced, as if somebody had it open.
+    f.write("p/daten/.a_1.csv.neu/x", "");
+    let args = ["person", "@p", "kunde=4711", "Erika Muster", "--loeschen"];
+    let code = f.ok(&args).rsplit("--ja ").next().unwrap().trim().to_string();
+    let wrong = f.app(&[&args[..], &["--ja", &code]].concat()).unwrap_err();
+    assert!(wrong.contains("aber noch nicht überall") && wrong.contains("a_1.csv"), "{wrong}");
+    assert_eq!(others(), ["4712|A2", "4713|A3", "4712|A5"]);
+    // Files and tables do not fit now, so nothing is loaded, and nobody else is deleted.
+    f.write("p/daten/a_3.csv", "kdnr,auftrag,monat,menge,notiz\n4713,A6,3,1,\n");
+    for again in [&["ausfuehren", "@p"][..], &["ausfuehren", "@p", "--neu"], &["pruefen", "@p"], &["person", "@p", "kunde=4712", "--loeschen"]] {
+        if let Ok(out) = f.app(again) {
+            assert!(again[0] == "pruefen", "{again:?}: {out}");
+        }
     }
+    assert_eq!(others(), ["4712|A2", "4713|A3", "4712|A5"]);
+    assert!(f.ok(&["person", "@p"]).contains("noch nicht zu Ende"));
+    assert!(f.ok(&["person", "@p", "kunde=4712"]).contains("Achtung: in den Tabellen ist die Person gelöscht"));
+    // The platform starts all the same, and goes on with it once it can.
+    {
+        let copy = Folder(f.0.join("kopie"));
+        copy_all(&f.0.join("p"), &copy.0.join("p"));
+        let addr = serve(&copy, None);
+        let cookie = sign_in(addr, "chef", &chief);
+        assert_eq!(request(addr, "GET", "/api/bericht?name=summe", &cookie, "").0, "200");
+        let load = || request(addr, "POST", "/api/ausfuehren", &cookie, "").1;
+        assert!(load().contains("aber noch nicht überall"));
+        let code = request(addr, "POST", "/api/person", &cookie, "tun=loeschen&wer=kunde%3D4712").1;
+        assert!(code.contains("aber noch nicht überall"), "{code}");
+        fs::remove_dir_all(copy.0.join("p/daten/.a_1.csv.neu")).unwrap();
+        // Somebody has sent another file of this name meanwhile.
+        copy.write("p/daten/a_2.csv", "kdnr,auftrag,monat,menge,notiz\n4712,A7,3,1,\n");
+        let out = load();
+        assert!(!out.contains("aber noch nicht"), "{out}");
+        let done = Folder(copy.0.join("danach"));
+        copy_all(&copy.0.join("p"), &done.0.join("p"));
+        assert_eq!(done.query("SELECT kdnr, auftrag FROM a_roh ORDER BY auftrag"), ["4712|A2", "4713|A3", "4712|A5", "4713|A6", "4712|A7"]);
+        assert_eq!(traces(&done.0.join("p"), &HER), Vec::<String>::new());
+    }
+    fs::remove_dir_all(f.0.join("p/daten/.a_1.csv.neu")).unwrap();
     f.ok(&["ausfuehren", "@p"]);
     assert_eq!(traces(&f.0.join("p"), &HER), Vec::<String>::new());
-    assert_eq!(f.query("SELECT COUNT(*) AS n FROM a_roh"), ["3"]);
-    // Cut off before that, nothing was deleted, and nobody is on the list.
-    f.write("p/zugang/geloescht.json", "[]");
-    f.write("p/zugang/loeschung/plan.json", "{\"zeit\":1,\"dateien\":[[\"daten/a_1.csv\",false]]}");
+    assert_eq!(others(), ["4712|A2", "4713|A3", "4712|A5", "4713|A6"]);
+    // Cut off before the database was changed, nothing is deleted, and nobody stays on the list.
+    let list: serde_json::Value = serde_json::from_str(&f.read("p/zugang/geloescht.json")).unwrap();
+    let mut more = list[0].clone();
+    (more["zeit"], more["nummer"]) = (1.into(), 2.into());
+    f.write("p/zugang/geloescht.json", serde_json::json!([list[0], more]).to_string());
+    f.write("p/zugang/loeschung/plan.json", "{\"zeit\":1,\"dateien\":[[\"daten/a_1.csv\",false,\"\"]]}");
     f.ok(&["ausfuehren", "@p"]);
     assert!(f.0.join("p/daten/a_1.csv").exists() && !f.0.join("p/zugang/loeschung").exists());
+    assert_eq!(f.ok(&["person", "@p"]).matches(": am ").count(), 1);
+}
+
+/// What is left of a file must not stop later runs, and somebody must be left who can create users.
+#[test]
+fn nothing_is_left_that_stops_later_runs() {
+    let f = project("rest");
+    f.write("p/daten/a_3.csv", "kdnr,auftrag,monat,menge,notiz\n4711,A6,3,1,\n4712,A7,drei,1,\n");
+    f.write("p/tabellen/b_roh.yaml", "tabelle: b_roh\nart: rohdaten\ndatei: daten/b_*.csv\nfalsche_zeilen: aussortieren\nfelder: {kunde: ganzzahl, menge: ganzzahl}\n");
+    f.write("p/daten/b_1.csv", "kunde,menge\n4711,1\n4712,viel\n");
+    f.write("p/tabellen/c_roh.yaml", "tabelle: c_roh\nart: rohdaten\ndatei: daten/c.csv\nfalsche_zeilen: aussortieren\nlieferung: vollstaendig\nfelder: {kunde: ganzzahl, menge: ganzzahl}\n");
+    f.write("p/daten/c.csv", "kunde,menge\n4711,1\n4712,viel\n");
+    f.ok(&["ausfuehren", "@p"]);
+    let (shown, _) = f.delete(&["kunde=4711", "Erika Muster"]);
+    for name in ["a_3", "b_1", "c"] {
+        assert!(shown.contains(&format!("Datei daten/{name}.csv: Lieferung, wird ganz gelöscht: Übrig wären nur")), "{shown}");
+    }
+    f.ok(&["ausfuehren", "@p"]);
+    f.write("p/daten/b_2.csv", "kunde,menge\n4712,5\n");
+    f.write("p/daten/c.csv", "kunde,menge\n4712,5\n");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!([f.query("SELECT SUM(menge) AS m FROM b_roh"), f.query("SELECT SUM(menge) AS m FROM c_roh")].concat(), ["5", "5"]);
+
+    password(&f, "chef", "alles");
+    let refused = f.app(&["person", "@p", "nutzer=chef", "--loeschen"]).unwrap_err();
+    assert!(refused.contains("niemanden mehr mit der Rolle 'alles'"), "{refused}");
+    password(&f, "eva", "alles");
+    f.delete(&["nutzer=chef"]);
+    f.app(&["person", "@p", "nutzer=eva", "--loeschen"]).unwrap_err();
 }
 
 /// A workbook cannot be changed, so it goes if all its rows are in the database. Other characters and keys that are texts.

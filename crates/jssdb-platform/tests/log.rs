@@ -227,6 +227,22 @@ fn another_system_gets_the_protocol_and_shows_what_was_changed_here() {
     let (alone, with) = check(&format!("{}\n", lines[..lines.len() - 1].join("\n")));
     assert!(alone.is_ok());
     assert!(with.unwrap_err().contains("gibt es dort, aber hier nicht"));
+    // Blacked out by hand: the seal cannot tell, but the other system has what was there.
+    let black = |to: &str| {
+        let changed = lines.iter().map(|l| {
+            let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+            if v["text"].as_str().unwrap().contains("'eva' angelegt") {
+                v["text"] = v["text"].as_str().unwrap().replace("'eva' angelegt", to).into();
+                v["geschwaerzt"] = 1.into();
+                v.as_object_mut().unwrap().remove("salz");
+            }
+            format!("{v}\n")
+        });
+        check(&changed.collect::<String>()).1
+    };
+    assert!(black("'max' angelegt").unwrap_err().contains("mehr anders als der Name"));
+    let named = black("'gelöscht 1' angelegt").unwrap();
+    assert!(named.contains("hier geschwärzt, dort nicht: 1 Zeilen, Nummer") && !named.contains("Alles passt zusammen"), "{named}");
     // Somebody who writes everything anew, with seals that fit.
     let bare: String = lines.iter().map(|l| {
         let mut v: serde_json::Value = serde_json::from_str(l).unwrap();

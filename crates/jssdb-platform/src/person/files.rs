@@ -1,7 +1,7 @@
 //! The files of a project that name somebody: deliveries, which are written anew, and others, which people have to correct.
 
 use super::*;
-use crate::build::{checksums, holds};
+use crate::build::{checksums, file_checksum, holds, is_usable};
 use crate::csv::{decode, encode, value};
 use crate::source::{Found, Kind as Written, each_line, kind};
 use crate::users::{create_private, create_private_dir};
@@ -15,6 +15,8 @@ pub enum Fate {
     Rewritten,
     /// Deleted. All its rows are in the database.
     Deleted,
+    /// Deleted, because no line would be left that can be loaded, and every later run would stop there.
+    Useless,
     /// Nothing, with the reason.
     Stays(&'static str),
 }
@@ -24,6 +26,7 @@ impl Fate {
         match self {
             Fate::Rewritten => "Lieferung, wird ohne die Person neu geschrieben",
             Fate::Deleted => "Lieferung, wird ganz gelöscht, ihre Zeilen stehen in der Datenbank",
+            Fate::Useless => "Lieferung, wird ganz gelöscht: Übrig wären nur Zeilen, die sich nicht laden lassen",
             Fate::Stays(why) => why,
         }
     }
@@ -42,6 +45,8 @@ pub struct File {
 pub struct Edit {
     name: String,
     new: Option<Vec<u8>>,
+    /// The checksum of what is there now. A file that somebody replaces in between is left alone.
+    old: String,
     /// Table, and the checksum of the delivery before and after.
     pub sums: Vec<(String, String, String)>,
 }
@@ -83,14 +88,15 @@ fn delivery(p: &Project, db: &Database, g: &Gone, file: &str, tables: &[(&String
     let path = p.place_of(&tables[0].1);
     let whole = |fate, edit| Ok(Some(File { name: file.into(), fate, edit }));
     // Something else could hold what the tables do not read.
-    let as_a_whole = || -> Result<Option<File>, String> {
+    let all = |fate: Fate| -> Result<Option<File>, String> {
         for (name, f) in tables {
             if !holds(p, name, f.clone(), db)? {
                 return whole(Fate::Stays("Lieferung, bleibt: Sie ist noch nicht geladen und lässt sich nicht ändern. Bitte von Hand"), None);
             }
         }
-        whole(Fate::Deleted, Some(Edit { name: file.into(), new: None, sums: Vec::new() }))
+        whole(fate, Some(Edit { name: file.into(), new: None, old: file_checksum(&path).map_err(|e| e.reason())?, sums: Vec::new() }))
     };
+    let as_a_whole = || all(Fate::Deleted);
     if kind(file) != Written::Csv || tables.iter().any(|(n, _)| !p.tables[*n].format.separator.is_ascii()) {
         for (name, _) in tables {
             if has_rows(p, g, name, &path)? {
@@ -115,6 +121,11 @@ fn delivery(p: &Project, db: &Database, g: &Gone, file: &str, tables: &[(&String
         // A file with nothing but headings is no delivery.
         return as_a_whole();
     }
+    for (name, f) in tables {
+        if !is_usable(&p.tables[*name], f, &new)? {
+            return all(Fate::Useless);
+        }
+    }
     let mut sums = Vec::new();
     for (name, f) in tables {
         let t = &p.tables[*name];
@@ -130,7 +141,7 @@ fn delivery(p: &Project, db: &Database, g: &Gone, file: &str, tables: &[(&String
             return as_a_whole();
         }
     }
-    whole(Fate::Rewritten, Some(Edit { name: file.into(), new: Some(new), sums }))
+    whole(Fate::Rewritten, Some(Edit { name: file.into(), new: Some(new), old: crate::build::checksum(&old), sums }))
 }
 
 fn has_value(t: &Stored, column: usize, v: &str) -> Result<bool, String> {
@@ -351,7 +362,7 @@ pub fn named(p: &Project, g: &Gone) -> Result<Vec<String>, String> {
     Ok(others(p, &BTreeSet::new())?.into_iter().filter(|n| has_words(&p.root.join(n), g)).collect())
 }
 
-/// Write down what happens to files once the database has changed.
+/// Write down what happens to files once the database has changed. There must not be another plan.
 pub fn write_plan(access: &Path, time: i64, edits: &[Edit]) -> Result<(), String> {
     drop_plan(access)?;
     let dir = access.join(PLAN);
@@ -362,7 +373,7 @@ pub fn write_plan(access: &Path, time: i64, edits: &[Edit]) -> Result<(), String
             create_private(&dir.join(i.to_string())).and_then(|mut f| f.write_all(new).and_then(|()| f.sync_all())).map_err(failed)?;
         }
     }
-    let list: Vec<_> = edits.iter().map(|e| json!([e.name, e.new.is_some()])).collect();
+    let list: Vec<_> = edits.iter().map(|e| json!([e.name, e.new.is_some(), e.old])).collect();
     write_private(&dir, "plan.json", &json!({"zeit": time, "dateien": list}).to_string())
 }
 
@@ -381,24 +392,36 @@ pub fn planned(access: &Path) -> Result<Option<i64>, String> {
     Ok(plan(access)?.and_then(|v| v["zeit"].as_i64()))
 }
 
-/// Put the new files where they belong. Doing it again changes nothing.
-pub fn place(root: &Path, access: &Path) -> Result<(), String> {
+/// Put the new files where they belong. Doing it again changes nothing. Returns those that somebody has changed in between,
+/// which stay as they are. One that fails does not keep the others from being changed.
+pub fn place(root: &Path, access: &Path) -> Result<Vec<String>, String> {
     let plan = plan(access)?.unwrap_or_default();
+    let (mut other, mut wrong) = (Vec::new(), Vec::new());
     for (i, e) in plan["dateien"].as_array().into_iter().flatten().enumerate() {
-        let (to, new) = (root.join(e[0].as_str().unwrap_or("")), access.join(PLAN).join(i.to_string()));
-        let failed = |e: std::io::Error| format!("{}: {}", to.display(), e.reason());
-        if e[1] == false {
-            match std::fs::remove_file(&to) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
-                _ => continue,
+        let name = e[0].as_str().unwrap_or("");
+        let (to, new) = (root.join(name), access.join(PLAN).join(i.to_string()));
+        let now = match file_checksum(&to) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                wrong.push(format!("{}: {}", to.display(), e.reason()));
+                continue;
             }
-        }
-        if !new.exists() {
-            continue;
-        }
-        put(&new, &to).map_err(failed)?;
+            Ok(sum) => sum,
+        };
+        let done = if e[2].as_str() != Some(&now) {
+            // Either it has been done before, or this is another file.
+            if e[1] == false || file_checksum(&new).is_ok_and(|n| n != now) {
+                other.push(name.to_string());
+            }
+            Ok(())
+        } else if e[1] == false {
+            std::fs::remove_file(&to)
+        } else {
+            put(&new, &to)
+        };
+        wrong.extend(done.err().map(|e| format!("{}: {}", to.display(), e.reason())));
     }
-    Ok(())
+    if wrong.is_empty() { Ok(other) } else { Err(wrong.join(", ")) }
 }
 
 /// Move a file over another one, which keeps its rights.
