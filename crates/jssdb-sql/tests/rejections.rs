@@ -126,7 +126,7 @@ fn unsupported_constructs_are_named() {
 fn syntax_errors() {
     check(Syntax, &[
         ("", "expected SELECT"),
-        ("ALTER TABLE t", "expected SELECT, found 'ALTER'"),
+        ("ALTER TABLE t", "expected ADD, ALTER, DROP or RENAME, found end of query"),
         ("SELECT FROM t", "expected an expression, found 'FROM'"),
         ("SELECT id FROM t WHERE", "end of query"),
         ("SELECT id FROM t; SELECT id FROM t", "expected end of query"),
