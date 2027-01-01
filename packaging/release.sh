@@ -52,8 +52,9 @@ begin() { # VERSION
   # Both packages are tried again in this run, but the tests of the program are not.
   runs=$(api "actions/workflows/checks.yml/runs?head_sha=$commit&branch=main&event=push&status=success" --jq .total_count)
   [[ $runs != 0 ]] || stop "the checks of $commit on main have not passed"
-  # Left over from an attempt before. Published ones stay.
-  for old in $(api "releases?per_page=100" --jq ".[] | select(.draft and .tag_name == \"$tag\") | .id"); do
+  # Left over from an attempt before. Published ones stay. By name too: a draft can lose its tag, see `finish`.
+  for old in $(api "releases?per_page=100" --jq ".[] | select(.draft and (.tag_name == \"$tag\" or .name == \"JSSDB $version\"
+    or .name == \"JSSDB $version (unvollständig)\")) | .id"); do
     api "releases/$old" -X DELETE
   done
   api releases -f tag_name="$tag" -f target_commitish="$commit" -f name="JSSDB $version (unvollständig)" \
@@ -67,7 +68,7 @@ add() { # DRAFT FILE NAME
 }
 
 finish() { # DRAFT VERSION SUM... in the order of `files`
-  local draft=$1 version=$2 folder name id there
+  local draft=$1 version=$2 folder name id there tag
   shift 2
   folder=$(mktemp -d)
   there=$(api "releases/$draft/assets?per_page=100" --jq '.[] | "\(.name) \(.id)"' | sort)
@@ -80,7 +81,12 @@ finish() { # DRAFT VERSION SUM... in the order of `files`
     shift
   done
   add "$draft" "$folder/SHA256SUMS" SHA256SUMS > /dev/null
-  api "releases/$draft" -X PATCH -f name="JSSDB $version" --jq .html_url
+  # With the tag and the commit again: the first draft, renamed without them, ended up with the tag "untagged-...", and
+  # that would be the tag of the published version.
+  api "releases/$draft" -X PATCH -f name="JSSDB $version" -f tag_name="v$version" \
+    -f target_commitish="$(git -C "$root" rev-parse HEAD)" --jq .html_url
+  tag=$(api "releases/$draft" --jq .tag_name)
+  [[ $tag == "v$version" ]] || stop "the draft has the tag $tag"
   cat "$folder/SHA256SUMS"
   rm -r "$folder"
 }
