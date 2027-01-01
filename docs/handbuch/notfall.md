@@ -6,7 +6,7 @@ Die Anleitungen gelten für das [Linux-Paket](betreiben.md#als-dienst-auf-einem-
 
 ## Zuerst
 
-1. **Lösche nichts,** vor allem nichts im Ordner `datenbank`. Alle Anleitungen hier legen den alten Stand nur beiseite.
+1. **Lösche nichts,** vor allem nichts im Ordner `datenbank`. Die Anleitungen hier legen den alten Stand nur beiseite. Nur bei einer [vollen Festplatte](#die-festplatte-ist-voll) muss etwas weg, und auch dann kannst du es meist verschieben.
 2. **Starte nicht auf Verdacht neu.** Sieh erst nach, was los ist.
 3. **Schreib mit:** Uhrzeit, Befehl, Ergebnis.
 
@@ -22,12 +22,13 @@ df -h /var/lib/jssdb /var/backups/jssdb
 
 | Was du siehst | Weiter mit |
 |---|---|
+| Es begann mit einem Update, oder `stand` sagt, dass eines unterbrochen wurde | [Ein Update ging schief](#ein-update-ging-schief) |
 | `inactive` oder `failed` | [Der Dienst läuft nicht](#der-dienst-läuft-nicht) |
 | `activating`, und im Log steht `damaged database` oder `Die Datenbank ist beschädigt` | [Eine Tabelle ist beschädigt](#eine-tabelle-ist-beschädigt) |
 | Alles läuft, aber Zahlen sind falsch oder etwas wurde versehentlich geändert | [Zurück zu einem früheren Zeitpunkt](#zurück-zu-einem-früheren-zeitpunkt) |
-| Es begann mit einem Update | [Ein Update ging schief](#ein-update-ging-schief) |
 | `Die Festplatte ist voll`, oder `df` zeigt 100 % | [Die Festplatte ist voll](#die-festplatte-ist-voll) |
 | Der Browser warnt vor dem Zertifikat, oder niemand kann sich anmelden | [Niemand kommt hinein](#niemand-kommt-hinein) |
+| Alles läuft, aber `/health` oder eure Überwachung meldet `warnung` | Den Grund nennt die Seite unter **Verwaltung**, **Zustand**. Meist ist es eine volle Platte oder eine gescheiterte Sicherung |
 
 ## Der Dienst läuft nicht
 
@@ -75,7 +76,7 @@ Du brauchst einen leeren Linux-Rechner, das JSSDB-Paket, den Ordner mit den Sich
    ```sh
    jssdb-server app wiederherstellen /var/backups/jssdb-zweit/verkauf-laufend verkauf
    ```
-   Am Ende steht, was nicht in der Sicherung ist und neu eingerichtet werden muss, etwa Passwörter von Datenbanken. Kopiere dir diese Liste. Den Befehl, den die Ausgabe mit „Weiter mit“ nennt, brauchst du hier nicht.
+   Am Ende steht, was nicht in der Sicherung ist und neu eingerichtet werden muss, etwa Passwörter von Datenbanken. Kopiere dir diese Liste.
 5. **Starte das Projekt,** vorerst nur auf dem Server selbst:
    ```sh
    jssdb-server projekt verkauf
@@ -90,7 +91,7 @@ Du brauchst einen leeren Linux-Rechner, das JSSDB-Paket, den Ordner mit den Sich
    ```
    Dann `systemctl restart jssdb@verkauf`.
 7. **Öffne Port 443** in der Firewall des Rechners, unter Red Hat zum Beispiel mit `firewall-cmd --permanent --add-service=https && firewall-cmd --reload`. Bitte dann die Leute, die euer Netz verwalten, den Namen der Seite im DNS auf die IP-Adresse des neuen Rechners umzustellen.
-8. **Arbeite die Liste aus Schritt 4 ab.** `jssdb-server app einrichten verkauf` zeigt sie jederzeit wieder. Schreib statt `jssdb app` immer `jssdb-server app`. Die Passwörter dafür liegen dort, wo es das Notfallblatt sagt. Fehlt dir eines, können trotzdem alle arbeiten, aber ohne Nachrichten merkt niemand den nächsten Fehler, und ohne Passwort einer Datenbank scheitert das Laden. Hol es am selben Tag nach.
+8. **Arbeite die Liste aus Schritt 4 ab.** `jssdb-server app einrichten verkauf` zeigt sie jederzeit wieder. Die Passwörter dafür liegen dort, wo es das Notfallblatt sagt. Fehlt dir eines, können trotzdem alle arbeiten, aber ohne Nachrichten merkt niemand den nächsten Fehler, und ohne Passwort einer Datenbank scheitert das Laden. Hol es am selben Tag nach.
 9. **Prüfe das Ergebnis,** siehe [Bevor du Entwarnung gibst](#bevor-du-entwarnung-gibst).
 
 **Ohne zweite Sicherung** nimmst du statt `verkauf-laufend` den neuesten Ordner, den ihr anderswohin kopiert habt, etwa `verkauf-2027-01-31-020000`. Dann fehlt alles, was nach dieser Zeit eingegeben wurde.
@@ -165,28 +166,66 @@ War es der falsche Zeitpunkt, wiederhole alles ab Schritt 2 mit einem neuen Name
 
 ## Ein Update ging schief
 
-Startet ein Projekt mit der neuen Version nicht, kommt die alte von selbst zurück. Wurde das Update unterbrochen, ruf denselben Befehl noch einmal auf. Läuft die neue Version, macht aber Fehler:
+Startet ein Projekt mit der neuen Version nicht, kommt die alte von selbst zurück.
+
+**Das Update wurde unterbrochen,** zum Beispiel weil die Verbindung abbrach: Ruf es noch einmal auf, im ausgepackten Ordner der neuen Version, zum Beispiel:
+
+```sh
+cd /root/jssdb-server-0.2.0-*/
+./jssdb-server installieren
+```
+
+Danach starten die Projekte wieder, und `jssdb-server stand` nennt keine Unterbrechung mehr. Die Antwort `ist schon installiert` heißt, dass das Update fertig ist.
+
+**Die neue Version läuft, macht aber Fehler:**
 
 ```sh
 jssdb-server zurueck
 ```
 
-Alle Eingaben bleiben. Kann die alte Version die Daten nicht mehr lesen, sagt der Befehl das und ändert nichts. Dann geht es nur mit den Daten von vor dem Update. Der Befehl sagt zuerst, was fehlen würde:
+Alle Eingaben bleiben. Kann die alte Version die Daten nicht mehr lesen, sagt der Befehl das und ändert nichts. Dann geht es nur mit den Daten von vor dem Update. Der erste Befehl sagt, was fehlen würde, der zweite macht es:
 
 ```sh
 jssdb-server zurueck --mit-daten
 jssdb-server zurueck --mit-daten --ja
 ```
 
-Der neuere Stand bleibt in einem Ordner daneben. Was Versionen dir zusagen, steht unter [Versionen und Updates](versionen.md).
+Der neuere Stand bleibt in einem Ordner daneben, zum Beispiel `verkauf.neuer-stand-2027-01-31-181500`. Trag nach, was seit dem Update eingegeben wurde.
+
+**Die alte Version kann weniger.** Vor 0.2.0 wird nur einmal am Tag gesichert, und `staende` und `/health` gibt es noch nicht. Mach dann zusätzlich selbst Sicherungen, bei angehaltener Seite: `jssdb-server app sichern verkauf /var/backups/jssdb`. Was Versionen dir zusagen, steht unter [Versionen und Updates](versionen.md).
 
 ## Die Festplatte ist voll
 
 Nichts Gespeichertes geht verloren, und Berichte gehen weiter. Nur neue Eingaben und Läufe lehnt JSSDB ab.
 
-1. **Schaffe Platz außerhalb des Projekts.** Die größten Ordner zeigt `du -xh / --max-depth=3 2>/dev/null | sort -h | tail -20`. Meist sind es alte Logs (`journalctl --vacuum-size=200M`), alte Pakete oder Ordner wie `verkauf-vorher`.
-2. **Lösche nie etwas in** `/var/lib/jssdb/verkauf/datenbank` oder in einem Ordner, der auf `-laufend` endet.
-3. **Starten musst du nichts.** Sobald Platz ist, geht es weiter. Wiederhole gescheiterte Läufe auf der Seite **Ladeläufe**.
+1. **Welche Platte ist voll?**
+   ```sh
+   df -h /var/lib/jssdb /var/backups/jssdb
+   ```
+   Die Zeile mit `100%` ist es. Ihre letzte Spalte nennt, wo die Platte eingehängt ist, zum Beispiel `/` oder `/var/lib/jssdb`.
+2. **Was braucht dort den Platz?** Setz hinter `du -xh` ein, was in der letzten Spalte stand:
+   ```sh
+   du -xh /var/lib/jssdb --max-depth=3 2>/dev/null | sort -h | tail -20
+   ```
+3. **Schaffe Platz:**
+
+   | Was | Darf es weg? |
+   |---|---|
+   | Alte Logs des Systems | Ja: `journalctl --vacuum-size=200M` |
+   | Alte Pakete und Dateien, die jemand abgelegt hat | Im Zweifel verschieben |
+   | Ordner wie `verkauf-vorher`, `verkauf-beschaedigt` oder `verkauf.neuer-stand-…` neben dem Projekt | Erst fragen, ob noch jemand etwas daraus braucht, oder verschieben |
+   | Tägliche Sicherungen wie `verkauf-2027-01-31-020000` | Die ältesten, aber nie die neueste |
+   | Sicherungen im Ordner `vor-update` | Die ältesten. Die vom letzten Update braucht der [Weg zurück](#ein-update-ging-schief) |
+   | Der Ordner `datenbank` im Projekt und alles in Ordnern, die auf `-laufend` enden | **Nie** |
+
+   Verschieben kannst du auf einen anderen Rechner oder auf eine andere Platte mit genug Platz:
+   ```sh
+   mkdir -p /root/ausgelagert
+   mv /var/lib/jssdb/verkauf-vorher /root/ausgelagert/
+   ```
+4. **Starten musst du nichts.** Sobald Platz ist, geht es weiter. Wiederhole gescheiterte Läufe auf der Seite **Ladeläufe**.
+
+**Ist nur die Platte mit den Sicherungen voll,** merkt beim Arbeiten niemand etwas, aber neue Sicherungen scheitern. Schaffe ebenso Platz und prüfe nach 15 Minuten mit `jssdb-server app staende /var/backups/jssdb/verkauf-laufend`, ob nach der nächsten Eingabe ein neuer Stand entsteht.
 
 Frei bleiben sollte mindestens so viel, wie der Ordner `datenbank` groß ist.
 
@@ -194,10 +233,10 @@ Frei bleiben sollte mindestens so viel, wie der Ordner `datenbank` groß ist.
 
 | Problem | Was hilft |
 |---|---|
-| Das Zertifikat ist abgelaufen | Neue Dateien über die alten legen: `install -o jssdb -g jssdb -m 600 kette.pem schluessel.pem /etc/jssdb/`. Ein Neustart ist nicht nötig, das Log sagt, ob sie gelten |
+| Das Zertifikat ist abgelaufen | Geh mit `cd` in den Ordner mit den neuen Dateien und leg sie über die alten: `install -o jssdb -g jssdb -m 600 kette.pem schluessel.pem /etc/jssdb/`. Ein Neustart ist nicht nötig. Kurz danach steht im Log `Das erneuerte Zertifikat ist in Gebrauch` |
 | Das Firmenkonto geht nicht | Mit dem lokalen Notfallkonto anmelden. Wer schon angemeldet ist, kann meist noch etwa eine Stunde weiterarbeiten |
 | Jemand hat sein Passwort vergessen | Wer die Rolle `alles` hat, vergibt auf der Seite unter **Verwaltung**, **Nutzer und Rollen** ein neues |
-| Alle mit der Rolle `alles` haben ihr Passwort verloren | `jssdb-server app nutzer verkauf chef --neues-passwort` auf dem Server. Das geht, während die Seite läuft |
+| Alle mit der Rolle `alles` haben ihr Passwort verloren | `jssdb-server app nutzer verkauf chef --neues-passwort` auf dem Server. Das geht, während die Seite läuft. Wer welche Rollen hat, zeigt `jssdb-server app nutzer verkauf` |
 | Die Seite ist vom Server aus erreichbar, von anderen Rechnern nicht | Firewall, Netz oder Name. In `/etc/jssdb/verkauf.conf` muss `--adresse 0.0.0.0` stehen |
 
 ## Geplant umziehen
@@ -210,7 +249,7 @@ Hier geht nichts verloren, weil du die letzte Sicherung machst, wenn niemand meh
    systemctl disable --now jssdb@verkauf
    jssdb-server app sichern verkauf /var/backups/jssdb-zweit
    ```
-   Der Befehl nennt den neuen Ordner, zum Beispiel `verkauf-2027-01-31-180000`.
+   Von Hand sichern geht nur, solange die Seite angehalten ist. Der Befehl nennt den neuen Ordner, zum Beispiel `verkauf-2027-01-31-180000`.
 3. Mach auf dem neuen Server weiter wie bei [Den Server ersetzen](#den-server-ersetzen) ab Schritt 2. In Schritt 4 nimmst du den Ordner von eben statt `verkauf-laufend`.
 4. Lass den alten Server noch zwei Wochen stehen, aber angehalten.
 
@@ -219,7 +258,7 @@ Hier geht nichts verloren, weil du die letzte Sicherung machst, wenn niemand meh
 - [ ] `jssdb-server stand` zeigt `active`.
 - [ ] `curl https://jssdb.firma.de/health`, von einem anderen Rechner, antwortet `{"status":"ok"}`. Kommt das Zertifikat von eurer eigenen Firma, öffne die Adresse lieber im Browser.
 - [ ] Du kannst dich anmelden, und ein Bericht zeigt Zahlen, die jemand aus der Fachabteilung erkennt.
-- [ ] Die letzten Eingaben sind da. Suche auf der Seite **Protokoll** den Eintrag „Wiederhergestellt aus der Sicherung“. Die Eingabe davor ist die jüngste, die es noch gibt. Sag allen diese Uhrzeit, damit sie nachtragen können, was fehlt.
+- [ ] Die letzten Eingaben sind da. Hast du einen Stand zurückgeholt, suche auf der Seite **Protokoll** den Eintrag „Wiederhergestellt aus der Sicherung“. Die Eingabe davor ist die jüngste, die es noch gibt. Sag allen diese Uhrzeit, damit sie nachtragen können, was fehlt.
 - [ ] Ein Lauf gelingt: auf der Seite **Ladeläufe** mit **Jetzt laden**.
 - [ ] Es wird wieder gesichert. Der Lauf von eben ist eine Änderung, also erscheint nach spätestens 15 Minuten in beiden Ordnern ein neuer Stand:
   ```sh
@@ -256,6 +295,17 @@ Füll es aus, solange alles läuft, und bewahre es außerhalb des Servers auf. Z
 
 ## Was erprobt ist
 
-Am 1. Januar 2027 in Containern mit AlmaLinux 9 und dem kleinen Beispielprojekt: Server ersetzen, beschädigte Tabelle, Zurück zu einem Zeitpunkt, geplanter Umzug. Den Server hat ein KI-Helfer ersetzt, der JSSDB nicht kannte und nur diese Anleitung hatte. Nach seinen Hinweisen wurde sie danach verbessert. Der Weg zurück nach einem Update wird [bei jeder Änderung](versionen.md#wie-das-geprüft-wird) geprüft.
+Am 1. Januar 2027 in Containern mit AlmaLinux 9 und dem kleinen Beispielprojekt. Zwei KI-Helfer, die JSSDB nicht kannten, hatten nur diese Anleitung:
 
-Nicht erprobt sind ein echter Server, ein echtes Netzlaufwerk, Firewall und DNS, ein großes Projekt in diesem Ablauf und ein Mensch, der danach arbeitet.
+| Was | Wer | Ergebnis |
+|---|---|---|
+| Server ersetzen | Helfer | Gelungen |
+| Zurück zur alten Version, ohne und mit den Daten von davor; ein unterbrochenes Update | Helfer | Gelungen |
+| Die Platte mit dem Projekt ist voll | Helfer | Gelungen |
+| Zertifikat abgelaufen, Passwörter verloren | Helfer | Gelungen |
+| Die Platte mit den Sicherungen ist voll | Helfer | Ursache gefunden, aber nicht bis zum Ende gespielt |
+| Beschädigte Tabelle, zurück zu einem Zeitpunkt, geplanter Umzug | von uns | Gelungen |
+
+Nach ihren Hinweisen wurde die Anleitung verbessert. Die neue Fassung hat noch niemand Fremdes erprobt. Der Weg zurück nach einem Update wird außerdem [bei jeder Änderung](versionen.md#wie-das-geprüft-wird) geprüft.
+
+Nicht erprobt sind ein echter Server, ein echtes Netzlaufwerk, Firewall und DNS, ein Firmenkonto, das nicht geht, ein großes Projekt und ein Mensch, der danach arbeitet.
