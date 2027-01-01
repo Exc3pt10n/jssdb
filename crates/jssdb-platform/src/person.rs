@@ -1073,7 +1073,7 @@ pub fn done(p: &Project, backed_up: bool) -> Result<String, String> {
     } else {
         "Sicherungen, die es schon gibt, enthalten sie noch. JSSDB löscht sie erst, wenn die Plattform mit --sicherungen läuft".into()
     });
-    out.push_str("Nicht erreicht werden: von Hand gemachte Sicherungen und Kopien, frühere Exporte, Git, die Quellen außerhalb, das System, an das das Protokoll geht, und Reste auf der Platte, bis sie überschrieben sind");
+    out.push_str("Nicht erreicht werden: von Hand oder vor einem Update gemachte Sicherungen und Kopien, frühere Exporte, Git, die Quellen außerhalb, das System, an das das Protokoll geht, und Reste auf der Platte, bis sie überschrieben sind");
     Ok(out)
 }
 

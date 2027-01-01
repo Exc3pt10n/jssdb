@@ -1098,8 +1098,55 @@ Tried on 2026-12-31 with Samba 4.19 as the Active Directory and made-up people: 
 - **Modell:** [releases](#by-way-of-a-test-server), and every changed line of the model, from the run on that put it in force. Shipping counts as such a run, starting the platform too.
 - **Daten:** runs, [files sent to the server](#sending-files-to-a-server), sources of data set up, changed or deleted, and restored backups.
 - **Planung:** changed values per entry, locks, submissions and approvals. Private drafts stay out until they are published.
+- **Zugriffe:** who signed in or out, wrong passwords for names that exist, exports, templates for Excel, rows set aside that were fetched, and what was refused. The line for a name that does not exist leaves it out, because people type passwords there. Kept for 365 days, or as `--behalten DAYS` says.
 
-A change of users or sources that cannot be written down does not happen. If the change of a model cannot be written down, the run says so. On the command line the name is that of the account on the computer. Nobody can change the list on the page, and AICA's read access does not show it. But it is a file, `zugang/protokoll.jsonl`: whoever can write to the project folder can change it, and whoever edits `zugang/nutzer.yaml` by hand leaves no line. Backups contain it. While the platform runs, the command shows only what is in the file; the page shows everything.
+A change of users or sources that cannot be written down does not happen. If the change of a model cannot be written down, the run says so. On the command line the name is that of the account on the computer. Nobody can change the list on the page, and AICA's read access does not show it. But it consists of files, `zugang/protokoll.jsonl` and `zugang/zugriffe.jsonl`: whoever can write to the project folder can change them, and whoever edits `zugang/nutzer.yaml` by hand leaves no line. Looking at a report leaves none either, and so do most commands on the server itself. Backups contain it. While the platform runs, the command shows only what is in the file; the page shows everything.
+
+**Seals.** Each line has a number, a seal (SHA-256 of its content and a random salt) and a chain value over the seal before. `jssdb app protokoll PROJEKT --pruefen` finds lines that were changed, moved or removed from the middle. Alone this does not stop somebody who can write the file: they can compute everything anew, or cut off the end.
+
+**Passing it on.** That is what a copy elsewhere is for:
+
+```
+jssdb app protokoll verkauf --weitergeben syslog+tls://logs.firma.de:6514 [--ca DATEI]
+jssdb app protokoll verkauf --testen                     send one line now
+jssdb app protokoll verkauf --pruefen empfangen.log      compare with what arrived there
+jssdb app protokoll verkauf --datei alles.log                     write everything into a file instead
+```
+
+- **Format:** syslog messages (RFC 5424) over TLS (RFC 5425), with the line as JSON. `syslog+tcp://` needs `--unverschluesselt`. Lines go out within seconds while the platform runs.
+- **Every line arrives at least once,** sometimes twice after a broken connection; `--pruefen` knows that. Plannings and runs are in tables and go out too, without a seal.
+- **If the other system is away** lines wait in the file. After 15 minutes this is a [problem that is reported](#messages-when-something-is-wrong), and also shown by `/health` and `/metrics`.
+- **Not in backups** is where to, so that a copy does not send as if it were the server. A restored project goes on with numbers that the other system already knows with other contents; `--pruefen` shows these as differences from that moment on.
+
+### The data of one person
+
+```
+jssdb app person verkauf kunde=4711 "Erika Muster" erika@beispiel.de      where something is
+jssdb app person verkauf kunde=4711 "Erika Muster" --datei auskunft.xlsx  all of it
+jssdb app person verkauf kunde=4711 "Erika Muster" --loeschen             what deleting would change, then with --ja CODE
+jssdb app person verkauf https://server --nutzer chef kunde=4711 ...      while the platform runs, role alles
+```
+
+This says what the program does. Whether that is enough for a law is not for a program to say.
+
+**Who is meant.** `merkmal=WERT` covers every column that holds this `merkmal`, also under other names in `Rohdaten` if the model takes it from there unchanged. `tabelle.spalte=WERT` is one column, `nutzer=NAME` somebody with access. Everything else is looked for as whole words in all texts, without regard to case, order of first and last name, and `ä`/`ae`. A number is found in texts only next to the name of its `merkmal`.
+
+**Where it looks.** All tables, also journals, drafts, comments, rows set aside, messages of runs and tables that left the model; both files of the protocol; users and people of the company sign-in; every file of the project.
+
+**Deleting** computes everything in memory first and stores it in one step:
+
+- Rows with the key go, from `Rohdaten`, plannings and comments, and what follows from them is computed anew. In other rows, texts get `gelöscht 1` in the place of the name. If the person would still be in a table afterwards, nothing is deleted and the message says where.
+- **`--summen-behalten`** keeps the rows: keys become `gelöscht 1` or `-1000001`, and columns of `Rohdaten` that have values of nobody else are emptied unless the model computes with them. The preview lists those that keep their values; `--leeren tabelle.spalte` empties them too.
+- **Files:** CSV deliveries are written anew without the person, byte for byte as before otherwise. Excel and Parquet files are deleted if the database has their rows. Files of the model and others are only named, for you to change. Uploads that wait are deleted.
+- **The database** is written into new table files, the log is emptied, and the copy from before a change of format (`format-1`) is deleted.
+- **Protocol:** lines that name the person lose the name and their salt, but keep seal and chain, so `--pruefen` still works and says how many lines were blacked out.
+- **Cut off by a crash,** a deletion is finished at the next start.
+
+**Later.** `zugang/geloescht.json` has an HMAC-SHA256 of each value, with the secret in `zugang/geloescht.schluessel`. With it runs leave out the person in later deliveries, and restoring leaves them out of older backups. Whoever can read both files can test a guess. A key stays taken: somebody who comes back needs another one.
+
+**Backups.** Those that `--sicherungen` and `--zweite-sicherung` make lose the person 14 days after the deletion: older full copies are deleted however few there are, and points end after 14 days anyway. One full copy always stays, so if all backups have failed since, it has the person for longer.
+
+**Not reached** are backups and copies made by hand, `vor-update` and `neuer-stand` of the [Linux package](running-on-a-server.md), earlier exports, test data on other computers, the history of Git, the sources outside, the system that receives the protocol, spellings that you do not give, and blocks of the disk until they are written over. Whoever knows other things about a person can perhaps still recognize what remains with `--summen-behalten`.
 
 ## For other computers
 
