@@ -26,7 +26,7 @@ df -h /var/lib/jssdb /var/backups/jssdb
 | `inactive` oder `failed` | [Der Dienst läuft nicht](#der-dienst-läuft-nicht) |
 | `activating`, und im Log steht `damaged database` oder `Die Datenbank ist beschädigt` | [Eine Tabelle ist beschädigt](#eine-tabelle-ist-beschädigt) |
 | Alles läuft, aber Zahlen sind falsch oder etwas wurde versehentlich geändert | [Zurück zu einem früheren Zeitpunkt](#zurück-zu-einem-früheren-zeitpunkt) |
-| `Die Festplatte ist voll`, oder `df` zeigt 100 % | [Die Festplatte ist voll](#die-festplatte-ist-voll) |
+| `Die Festplatte ist voll` oder `Platte fast voll`, oder `df` zeigt 100 % | [Die Festplatte ist voll](#die-festplatte-ist-voll) |
 | Der Browser warnt vor dem Zertifikat, oder niemand kann sich anmelden | [Niemand kommt hinein](#niemand-kommt-hinein) |
 | Alles läuft, aber `/health` oder eure Überwachung meldet `warnung` | Den Grund nennt die Seite unter **Verwaltung**, **Zustand**. Meist ist es eine volle Platte oder eine gescheiterte Sicherung |
 
