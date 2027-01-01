@@ -4,7 +4,7 @@
 
 This is the reference. The [Handbuch](handbuch/README.md) (German) shows the way step by step, with an example.
 
-State: on one computer, from CSV, Excel and Parquet files and PostgreSQL databases to reports and planning forms. It can serve other computers, encrypted and with users and rights. Models are shipped to a server from Git.
+State: from CSV, Excel and Parquet files, [databases](#databases-as-sources), [streams](streams.md) and [SAP](sap.md) to reports, dashboards and planning forms. It can serve other computers, encrypted and with users and rights, and ships models to a server from Git. It has not run in a company yet; see [known limitations](known-limitations.md).
 
 ## First steps
 
@@ -209,6 +209,8 @@ regeln:                      # SQL conditions on the columns
   menge_positiv: {bedingung: menge >= 0, bei_verstoss: warnen}        # default abbrechen
 aus: umrechnungen/absatz.sql
 ```
+
+<a id="changes-instead-of-rows"></a>
 
 **Changes instead of rows.** Some sources deliver every change of a row, several of them at once, and also that a row is gone. Two columns of the query tell a `bestand` what that means. They are not stored, unless they are columns of the table as well:
 

@@ -1,14 +1,30 @@
 # JSSDB
 
-An experimental analytical database in Rust. The question behind it: how much
-hardware work per query can be avoided by choosing data representation, algorithms,
-generated code and device to fit, without ever changing the answer? Choosing them *together* is not
-an advantage so far: in [our experiment](docs/experiments/joint-choice.md) it gained nothing over choosing one after the other.
+An analytical database in Rust, and a platform on top of it that turns files, databases and streams into reports,
+dashboards and planning in the browser. It is one program, `jssdb`, for a PC or a Linux server of your own.
+The pages, the commands of the platform and its [Handbuch](docs/handbuch/README.md) are in German.
 
-**Status: early version.** It was tested on one Windows PC and in Linux containers, not in a company yet. Always keep
-the originals of data you cannot lose. See [known limitations](docs/known-limitations.md).
+![Dashboard of the example project: one figure, two charts and a table](docs/handbuch/bilder/uebersicht.png)
 
-## What works
+**Status: early version.** It was tested on one Windows PC and in Linux containers, not in a company yet, and nobody from outside
+has tested its security. Always keep the originals of data you cannot lose, and keep the platform off the open internet.
+See [known limitations](docs/known-limitations.md). There is no download yet, so you [build it yourself](#build-and-run).
+
+## The platform
+
+The model is a folder of text files, which fits into Git. You write them yourself or describe what you want to an AI assistant such as
+[AICA](https://github.com/Exc3pt10n/ai-code-assistant), for which JSSDB brings a [guide and read access](docs/platform.md#developing-with-aica).
+
+- **Loading** on a schedule or as data change, from CSV, Excel and Parquet files, PostgreSQL, [other databases through ODBC](docs/platform.md#other-databases-through-odbc),
+  [Kafka and MQTT](docs/streams.md) and [SAP](docs/sap.md). `vorschlag` proposes a model from what it finds there. SAP was never tried with a real system.
+- **Reports and dashboards** to filter, split and export, with computed figures, hierarchies, key dates, currencies and [lines of your own](docs/platform.md#lines-of-your-own), as in a profit and loss statement.
+- **Planning** in forms or in Excel, with spreading, planning functions, comments and approval.
+- **People**: [users and roles](docs/platform.md#users-and-roles) down to single regions and figures, sign-in with Active Directory or Entra ID, an administration in the browser,
+  a [sealed log](docs/platform.md#who-changed-what), and [finding, handing out and deleting](docs/platform.md#the-data-of-one-person) the data of one person.
+- **Operation**: a [package for Linux servers](docs/running-on-a-server.md) and an [installer for Windows](docs/windows-installer.md), updates with a way back, [backups every 10 minutes](docs/platform.md#backups), also to
+  a second computer, [alarms and metrics](docs/platform.md#watching-the-platform), and shipping models from a PC to a server, if you want [by way of a test server](docs/platform.md#by-way-of-a-test-server).
+
+## The database
 
 - **SQL**: a [subset](docs/sql.md) with joins, grouping, `HAVING`, sorting, subqueries and window functions, from the command
   line or a [local server](docs/server.md), which can also write if told to,
@@ -18,20 +34,26 @@ the originals of data you cannot lose. See [known limitations](docs/known-limita
   A naive reference interpreter is the oracle they are tested against.
 - **[Automatic choice](docs/engine.md)** among them by a calibrated cost model that learns from measured
   times, within a fixed exploration budget.
-- **Adaptive storage**: zone maps, dictionary-encoded text, numbers in 1 to 4 bytes where they fit, and layout advice from the workload.
+- **Adaptive storage**: zone maps, dictionary-encoded text, numbers in 1 to 4 bytes where they fit, [compressed files](docs/storage-design.md#compressed-table-files), and layout advice from the workload.
+- **[Tables larger than the memory](docs/storage-design.md#loading-on-demand)**: columns are read when a query needs them, and groupings and joins go to temporary files if they have to.
 - **Loading** [CSV](docs/storage-design.md#loading-csv) and [Parquet](docs/storage-design.md#loading-parquet) files, also [while the server runs](docs/server.md#loading-files).
 - **[Persistence](docs/storage-design.md)**: creating and replacing tables, durable inserts, deletes and updates through a log, transactions, checkpoints, crash recovery.
-- **[Platform](docs/platform.md)**: data models, scheduled loads, reports and planning forms from text files, proposed from a CSV, Excel or Parquet file, a database or a [stream of messages](docs/streams.md) (Kafka, MQTT).
-- **[Handbuch](docs/handbuch/README.md)** (German): looking at reports and planning, building with AICA, running it for others.
 - **JQIR**, a typed, versioned, validated plan format with text and binary forms.
 - **Exact float sums**: `SUM(f64)` is correctly rounded, so row order, threads, layout and device cannot
   change any result.
 
+The question that JSSDB began with: how much hardware work per query can be avoided by choosing data representation, algorithms,
+generated code and device to fit, without ever changing the answer? Choosing them *together* is no
+advantage: in [our experiment](docs/experiments/joint-choice.md) it gained nothing over choosing one after the other.
+
 ## How fast
 
 On 10M rows and 15 queries it was tuned on, JSSDB is faster than DuckDB 2.0.1 in all on one thread. On 16
-threads it is ahead in 14 and level in one, an exact float sum. DuckDB does far
-more than JSSDB. Read the [results](docs/performance-results.md) with their
+threads it is ahead in 14 and level in one, an exact float sum.
+
+Elsewhere it depends. 22 queries like those of TPC-H at scale 1 took 504 ms in total against 664 for DuckDB on a cloud machine with 4 threads.
+On 60M rows with only 1 GiB of memory DuckDB is 2 to 5 times as fast for scans with few groups once it has read the columns, while JSSDB is ahead
+with many groups. DuckDB also does far more than JSSDB. Read the [results](docs/performance-results.md) with their
 [biases](docs/benchmark-methodology.md#known-biases).
 
 ## Build and run
@@ -46,6 +68,14 @@ cargo run --release --bin jssdb -- sql "SELECT count(*) FROM orders" --table ord
 cargo run --release --bin jssdb -- import orders examples/orders.csv --data mydb
 cargo run --release --bin jssdb -- sql "SELECT count(*) FROM orders" --data mydb --time
 cargo run --release --bin jssdb -- run examples/revenue.jqir --table orders=examples/orders.csv --check
+```
+
+The platform, with the example project of the [Handbuch](docs/handbuch/README.md):
+
+```
+cp -r packaging/windows/beispiel JSSDB-Beispiel
+cargo run --release --bin jssdb -- app ausfuehren JSSDB-Beispiel
+cargo run --release --bin jssdb -- app starten JSSDB-Beispiel
 ```
 
 `jssdb check --data DIR` reports damaged tables without changing anything, and `--salvage` lets other
@@ -87,6 +117,9 @@ Every day, and when a library changes, a third one looks for [known vulnerabilit
 [Handbuch](docs/handbuch/README.md) (German) ·
 [Running on a server](docs/running-on-a-server.md) ·
 [Installer for Windows](docs/windows-installer.md) ·
+[Streams](docs/streams.md) ·
+[SAP](docs/sap.md) ·
+[Entra ID](docs/anmeldung-entra.md) (German) ·
 [Making a new version](docs/releasing.md) ·
 [Changes](CHANGELOG.md) (German) ·
 [PostgreSQL clients](docs/postgres.md) ·
@@ -97,9 +130,11 @@ Every day, and when a library changes, a third one looks for [known vulnerabilit
 [Storage](docs/storage-design.md) ·
 [Optimizer](docs/optimizer-design.md) ·
 [Hardware](docs/hardware-backends.md) ·
+[Benchmarks](docs/performance-results.md) ·
 [Decisions](docs/decisions.md) ·
 [Research](docs/research.md) ·
 [Security](docs/security.md) ·
+[Known limitations](docs/known-limitations.md) ·
 [Roadmap](docs/roadmap.md)
 
 ## Security

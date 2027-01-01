@@ -21,11 +21,11 @@
 - Crash recovery was tested by simulated failures and killed processes, on Windows (NTFS) and in Linux containers, and by [20 imitated
   power cuts](running-on-a-server.md#long-runs-and-power-cuts). The power of a real machine was never cut.
 - Damaged table files can be [set aside](storage-design.md#damaged-table-files) and their intact rows
-  [recovered](storage-design.md#recovering-rows). One wrong byte costs all values in its 1 MiB block, and
+  [recovered](storage-design.md#recovering-rows). One wrong byte costs all values in its 1 MiB block, which can be [millions of rows](storage-design.md#recovering-rows) of a well compressed column, and
   the recovered table carries no mark that rows are missing.
 - If a log entry is lost, later deletes and updates of the same table are
   [lost as well](storage-design.md#recovering-a-database), and deleted rows are back.
-- Only a [server that writes](server.md#checkpoints) makes checkpoints by itself. Until one is made, the log grows and deleted
+- A [server that writes](server.md#checkpoints) and the platform make checkpoints by themselves. Single commands do so only if the log gets too large to be held in memory. Until one is made, the log grows and deleted
   rows stay on disk.
 - A damaged manifest or log keeps the database from being opened until what is left was
   [copied to a new directory](storage-design.md#recovering-a-database). That needs as much space again, and
@@ -76,5 +76,5 @@
   differently, an overview took more than 5 seconds.
 - Sources and sign-in were tried against real software where it was free to use, not against SAP, Entra ID or an Active Directory of Microsoft.
 - No comparison with PostgreSQL. The 22 queries of TPC-H agree with DuckDB at scale 0.02; what was timed are
-  [queries like them](performance-results.md) on made-up data of scale 1, in the cloud. The ClickBench queries agree with DuckDB on 3,000
+  [queries like them](performance-results.md#joins-and-like) on made-up data of scale 1 and 5, in the cloud and with an older version on the PC. The ClickBench queries agree with DuckDB on 3,000
   made-up rows and were neither timed nor run on the real data.

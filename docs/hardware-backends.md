@@ -17,7 +17,7 @@ count, NUMA layout and memory bandwidth are not detected.
 **CPU backends**: AVX2 or portable, chosen at runtime. Other architectures use the
 portable code, but only x86-64 has been compiled and tested.
 
-**JIT**: [Cranelift](jit.md), run only on x86-64 Windows so far.
+**JIT**: [Cranelift](jit.md), run only on x86-64 so far, on Windows and Linux.
 
 **GPU**: [optional](gpu.md), Vulkan compute through `wgpu`, which brings its own shader compiler.
 Without a suitable device everything runs on the CPU.

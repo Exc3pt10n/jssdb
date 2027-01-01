@@ -3,8 +3,8 @@
 ## Decisions
 
 **Exact `SUM(f64)`.** Ordinary float sums depend on row order, so a layout or thread change
-could change results. Defining the sum as correctly rounded removes that. The cost shows in
-`sum_float`, where DuckDB's inexact sum is faster on one thread.
+could change results. Defining the sum as correctly rounded removes that. It was slower than DuckDB's inexact sum at
+first, and is [faster on one thread and level on 16](performance-results.md) since the sums are split without error.
 
 **`and` does not guard errors.** Evaluating both sides gives every backend the same errors
 in any evaluation order. SQL users may find this surprising, so a SQL frontend must
@@ -15,15 +15,14 @@ translate with care.
 **Own text format, no dependencies.** The codecs are small and fully under test.
 
 **Sorted dictionaries.** Sorting costs little for few distinct values and lets range
-comparisons run on codes. The price is that adding a new string would mean renumbering,
-which must be revisited when tables become writable.
+comparisons run on codes. The price is that adding a new string means [renumbering the column](storage-design.md#appending-rows).
 
 **Renamed.** The project was called NEXUS DB and its IR NQIR until 30 December 2026. The
 name was already taken by another database.
 
 **Cranelift for the JIT, wgpu for the GPU.** Both are pure Rust to build and need no SDK. Details
-and prices are in [jit.md](jit.md) and [gpu.md](gpu.md#why-wgpu). These two are the reason for most
-third-party crates; the core crates have only `regex`.
+and prices are in [jit.md](jit.md) and [gpu.md](gpu.md#why-wgpu). These two and the platform are the reason for most
+third-party crates; the [core crates](architecture.md) have few.
 
 **`regex` for regular expressions.** Its matching time is linear in the text whatever the pattern, which
 matters for queries from outside. An engine of our own with that property would be a project of its own, and
@@ -33,7 +32,7 @@ slower. It brings four more crates, all widely used.
 of our own would be long and would fail on files nobody here has seen. The crate is the official one of Apache Arrow. It is used
 without Arrow, which leaves about 30 more crates and 14 s of building on 4 cores, under Apache-2.0, MIT and BSD licenses. One of them
 compiles the C code of Zstandard. The crate panics on some damaged files, which is caught. All of it is
-in `jssdb-parquet`, on which only the command line depends.
+in `jssdb-parquet`, which the command line, the server and the platform use.
 
 **mimalloc on Windows.** Threads that grow many vectors at once made each other wait in the allocator of Windows. With mimalloc the
 22 queries of TPC-H took 0.6 instead of 2.6 s at scale 1 ([measured](../benchmarks/results/tpch-like.tsv)), and times
@@ -92,8 +91,8 @@ it would keep choices that are no longer right. Learning again costs little.
 
 **The advisor only advises.** Changing a layout takes seconds and memory, so a caller decides.
 
-**Numbers are narrow in memory, but not on disk.** Memory is what limits the size of a database. Narrow files would be smaller and faster to read, but
-older versions could not open them, and recovering damaged files would need another case.
+**Numbers are narrow in memory and compressed in another way on disk.** In memory every backend has to find a row with one addition, files only have to be small and quick to unpack.
+At first only memory was narrow, so that older versions could open the files. Since [format version 2](storage-design.md#compressed-table-files) they cannot, and the old state is kept beside it.
 
 **One width per column instead of blocks with their own.** Blocks would compress outliers and sorted columns better. But then
 generated code, slices and appends would all have to know about blocks.

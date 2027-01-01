@@ -5,8 +5,9 @@ repetitions unless noted. Medians in milliseconds; above 1 in the last column me
 faster. Every result matched DuckDB's. Read the
 [known biases](benchmark-methodology.md#known-biases) first: this is a small query set that
 JSSDB was tuned on. Raw numbers are in `benchmarks/results`. The comparison with
-DuckDB and the concurrent clients were measured after the January 2027 sprint; the other sections are
-from before it, so their times for `join` and `sort_1pct` are out of date.
+DuckDB and the concurrent clients were measured after the January 2027 sprint. The sections on the JIT, the GPU, the automatic choice, the
+layout, persistence and estimates are from before it, so their times for `join` and `sort_1pct` are out of date. Sections with a date of their own were measured
+on shared cloud machines. What they made faster was not measured again on the PC above.
 
 ## Against DuckDB: one thread, pinned
 

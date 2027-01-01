@@ -1,6 +1,6 @@
 # Storage
 
-Tables are sets of in-memory columns: 8 bytes per number or [fewer](#narrow-numbers), bitmaps for bool,
+Tables are sets of columns, which are in memory or [loaded when a query needs them](#loading-on-demand): 8 bytes per number or [fewer](#narrow-numbers), bitmaps for bool,
 and offsets plus bytes for text. A validity bitmap exists only if a column has NULLs.
 
 Each column records its NULL count, minimum and maximum. Integer and float columns also
@@ -12,15 +12,13 @@ have a zone map: the minimum and maximum of every 65,536 rows. Zone maps skip da
 A utf8 column can also be stored as 32-bit codes into a sorted dictionary. The logical type,
 the schema fingerprint and all results stay the same. Because the dictionary is sorted,
 comparing codes orders like comparing strings, so `eq`, `lt` and the rest against a literal
-need one dictionary lookup and then only integer comparisons. Grouping by one such column
-looks each distinct string up once per worker.
+need one dictionary lookup and then only integer comparisons. Grouping by several such columns
+[packs their codes into one integer](execution-engine.md), and a join looks up each distinct string once, not each row.
 
 `encode_text` applies it to columns with at least 16 rows per distinct value and at most
 65,536 distinct values, if memory shrinks. It reports size before and after and build time.
 This is a static rule based on the data. It does not look at the workload, and nothing is
 converted back.
-
-Not used by codes yet: join keys, multi-column groups and `min`/`max`, which read the strings.
 
 ## Narrow numbers
 
