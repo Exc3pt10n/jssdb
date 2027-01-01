@@ -76,7 +76,8 @@ Unpack the new archive and run the same command as for the first time:
 It stops the projects, makes a backup of each, switches to the new version and starts them again. If a backup fails, nothing is changed. If a project does not start with the new version, the old one comes back by itself.
 
 - **What people notice:** the page does not answer for this time, mostly as long as the backups take, and everybody has to sign in again. Whatever was confirmed is stored. An entry whose answer did not come may or may not be; the page shows it after signing in.
-- **The way back** is `jssdb-server zurueck`. It keeps all entries. If the new version has stored the data in a format that the old one cannot read, it says so and changes nothing. Then `jssdb-server zurueck --mit-daten` also brings back the backups from before the update. Entries made since then are missing in them, but stay in the folder `verkauf.neuer-stand-DATE` beside the project.
+- **The way back** is `jssdb-server zurueck`. It keeps all entries. If the new version has stored the data in a format that the old one cannot read, it says so and changes nothing. Then `jssdb-server zurueck --mit-daten` also brings back the backups from before the update, for all projects or for none. It first says what would be missing, and does it with `--ja`. Entries made since the update are not in the backups, but stay in the folder `verkauf.neuer-stand-DATE` beside the project. It does not work for a project whose folder is a disk of its own, because the folder has to be renamed.
+- **Interrupted**, for example by a power cut: run the same command again. It starts the projects that it had stopped.
 - **One step back** is possible, to the version before the last update.
 - **The backups in `vor-update`** stay until you delete them, and so do folders called `neuer-stand`.
 - **The computers of the developers** need the new program too, then `jssdb app anleitung PROJECT` for the guide of AICA.
