@@ -4,7 +4,21 @@ Was sich für Nutzer und Betreiber ändert, die neueste Version zuerst. Was die 
 
 ## 0.3.0
 
-Noch in Arbeit, bisher ohne Änderungen für Nutzer oder Betreiber.
+Noch in Arbeit.
+
+**Neu**
+
+- Filter „alle außer“: in Berichten mit `region: {ausser: [Nord]}`, im Browser mit „alle außer angekreuzten“. Neue Werte erscheinen damit von selbst.
+- Fünf Farbvarianten für alle Seiten, hell und dunkel: `aussehen.yaml` mit `farben: gruen`, `violett`, `orange`, `kontrast` oder `blau` wie bisher.
+
+**Besser**
+
+- Übersichten nutzen die ganze Breite des Bildschirms, ohne Lücken neben langen Kacheln. Sehr lange Balkendiagramme lassen sich in ihrer Kachel rollen.
+- Lange Filterlisten stehen gekürzt über Berichten und Kacheln, ganz im Hinweis darüber.
+- Diagramme lassen die Zeile „Übrige“ weg, damit die anderen Balken lesbar bleiben. In der Tabelle steht sie weiter.
+- Ein winziger Minuswert verschiebt die Achse eines Diagramms nicht mehr.
+- Kacheln zeigen auch bei großen Zahlen Nachkommastellen, wenn das Modell `nachkommastellen` nennt.
+- Gibt es Zeilen, aber nichts zu zählen, steht dort 0 statt einer leeren Zelle, auch bei Quoten daraus.
 
 ## 0.2.0
 
