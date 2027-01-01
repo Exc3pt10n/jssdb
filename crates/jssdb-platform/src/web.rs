@@ -599,7 +599,8 @@ impl Web {
     /// Save every few minutes what has changed.
     fn keep_points(&self, into: &Path, is_far: bool, least: Option<u64>) {
         let root = self.app().project.root.clone();
-        let mut target = Target::new(&root, into, is_far);
+        let begin_anew = || if is_far { Target::far(&root, into, self.backups.as_deref()) } else { Target::new(&root, into) };
+        let mut target = begin_anew();
         let (check, what) = if is_far { (SECOND_BACKUP, "Die zweite Sicherung") } else { (POINTS, "Die laufende Sicherung") };
         // Not measured with the other disks, because asking a network drive can hang for ever.
         let room = [Folder { check: DISK_SECOND, with: "der zweiten Sicherung", path: into.into(), least }];
@@ -611,7 +612,7 @@ impl Web {
                 target.save(&mut |has| self.app().store.snapshot(has).map_err(failed_store))
             }));
             let done = done.unwrap_or_else(|_| {
-                target = Target::new(&root, into, is_far);
+                target = begin_anew();
                 Err("Absturz".into())
             });
             let (is_saved, problem) = match done {
