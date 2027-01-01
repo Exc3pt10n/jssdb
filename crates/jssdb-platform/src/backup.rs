@@ -40,14 +40,16 @@ pub fn outside(project: &Path, into: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// What is in no backup: the database, which is copied otherwise, what belongs to Git, and
+/// What is in no backup: the database, which is copied otherwise, what belongs to Git, the lock, which Windows lets nobody
+/// read while somebody has it, and
 /// the passwords of sources and of the directory and the key for releases, which would lie in the backup for everybody to read.
 pub fn left_out(project: &Path) -> Vec<PathBuf> {
     let access = Path::new("zugang");
     // Two copies must not answer to the same name at a broker, so what it sent stays here too.
     // Each also as it is before it takes the place of the old one.
     let secrets = [crate::connect::FILE, crate::company::SECRET, crate::transport::KEY, crate::notify::FILE, crate::notify::TOLD, crate::mqtt::FOLDER, crate::tries::KEY, crate::forward::FILE, crate::forward::STATE, crate::person::PLAN].map(|f| [access.join(f), access.join(f).with_extension("neu")]);
-    [DATABASE, ".git", MARK, crate::upload::FOLDER].iter().map(Path::new).chain(secrets.iter().flatten().map(PathBuf::as_path)).map(|p| project.join(p)).collect()
+    let lock = access.join(crate::users::LOCK);
+    [DATABASE, ".git", MARK, crate::upload::FOLDER].iter().map(Path::new).chain([lock.as_path()]).chain(secrets.iter().flatten().map(PathBuf::as_path)).map(|p| project.join(p)).collect()
 }
 
 /// Copy the project with the tables of `db` to the new folder `to`.
@@ -305,6 +307,18 @@ mod tests {
             assert_eq!(copy.join().unwrap(), 64 << 20);
         });
         assert!(fs::read(&from).unwrap() == fs::read(&to).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn users_can_change_while_a_backup_is_made() {
+        let dir = std::env::temp_dir().join(format!("jssdb-locked-{}", std::process::id()));
+        let (from, to) = (dir.join("a"), dir.join("b"));
+        for d in [&from, &to] {
+            fs::create_dir_all(d).unwrap();
+        }
+        crate::users::guarded(&from.join("zugang"), || copy_files(&from, &to, &left_out(&from))).unwrap();
+        assert!(to.join("zugang/.gitignore").exists() && !to.join("zugang/sperre").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 
