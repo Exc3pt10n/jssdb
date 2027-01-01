@@ -12,6 +12,7 @@ pub mod parallel;
 mod parts;
 mod piece;
 mod scratch;
+mod reuse;
 mod select;
 mod spool;
 mod stored;
@@ -23,6 +24,8 @@ pub use csv::{read_csv_as_with, read_csv_with};
 pub use csv::{CsvOptions, load_csv, read_csv, read_csv_as, read_csv_in};
 pub use dictionary::{Dictionary, EncodingReport};
 pub use narrow::{Codes, Decimals, Narrow, NarrowReport};
+#[doc(hidden)]
+pub use reuse::{Reuse, spare_codes, spare_floats, spare_integers};
 pub use scratch::Scratch;
 pub use spool::{Coder, Part, Room, Spool};
 pub use stored::{LoadError, Rows, Source, Streamed, remove_more};

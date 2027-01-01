@@ -5,6 +5,7 @@
 //! Only the dictionaries stay in memory.
 
 use super::*;
+use jssdb_storage::Reuse;
 use std::ops::Range;
 
 /// A column of a table.
@@ -59,12 +60,14 @@ pub(super) struct Window {
     rows: Range<usize>,
     /// Those of the streamed columns that were needed so far.
     pieces: Vec<Option<Column>>,
+    reuse: Reuse,
 }
 
 impl Window {
     /// Forget the piece, before another table.
     pub(super) fn leave(&mut self) {
-        *self = Window::default();
+        self.rows = 0..0;
+        self.reuse.leave(self.pieces.drain(..).flatten());
     }
 
     /// Prepare for reading a batch, which must not cross the end of a run of batches with together `ZONE_ROWS` rows.
@@ -72,7 +75,7 @@ impl Window {
         if start >= self.rows.start && start + len <= self.rows.end || cols.iter().flatten().all(|c| !c.streamed) {
             return Ok(());
         }
-        // Free them before others are read.
+        // Give them up before others are read, which then use the same memory.
         self.leave();
         let size = (ZONE_ROWS / len.max(1)).max(1) * len;
         let first = start / size.max(1) * size;

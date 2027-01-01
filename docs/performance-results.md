@@ -490,6 +490,26 @@ which unpacks and checks the pieces for each query. Cold, most of these differen
 
 With 5M rows, which fit, the same ten queries take 4 to 24 % less time than before (best of 7).
 
+### Where the rest of the time goes
+
+Later the same day, warm, in seconds. "All in memory" is the same data and query with 12 GB instead of 1 GiB, so that all columns are loaded.
+
+| | 1 GiB: before | now | DuckDB | All in memory: JSSDB | DuckDB |
+|---|--:|--:|--:|--:|--:|
+| Three sums by region | 0.24 | 0.21 | 0.08 | 0.12 | 0.08 |
+| The same for two regions and large quantities | 0.21 | 0.16 | 0.06 | 0.06 | 0.09 |
+| Sums by year, month and article group (join) | 0.34 | 0.27 | 0.15 | 0.21 | 0.17 |
+| Sums by country (join with 2M customers) | 0.41 | 0.29 | | | |
+| Count by article group and country (join) | 0.18 | 0.14 | 0.08 | 0.07 | 0.08 |
+
+So grouping and adding are nearly as fast as in DuckDB, and most of the distance comes from reading in pieces. A quarter of the CPU time there was spent in the
+system: each piece got new memory, which is cleared first and given back afterwards, 71,000 pages per query. Now a thread uses the memory of one piece for the next,
+and a piece is unpacked from its block without being copied first.
+
+What is left of the three sums: about 22 % unpacking, 11 % copying and reading, 2 % checksums, and the rest grouping and adding, which 8-byte values make slower than
+the narrow ones of loaded columns. Writing the sums more tightly was tried and changed nothing. To catch up, batches would have to refer to pieces with narrow numbers
+instead of copies with 8 bytes each. That touches how batches are built and every operator that reads them.
+
 ## Averages and float sums of many groups
 
 31 December 2026, a cloud machine with 4 threads. The first three group 10M made-up page views, median of 2 runs, in ms. The last is the query with 2M customers of

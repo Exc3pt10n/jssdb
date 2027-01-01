@@ -123,6 +123,13 @@ impl<T: Copy> Buffer<T> {
         self.end = new;
     }
 
+    /// The memory without its values, if nobody else has any of it.
+    pub fn into_spare(self) -> Option<Vec<T>> {
+        let memory = ManuallyDrop::new(Arc::try_unwrap(self.memory).ok()?);
+        // SAFETY: as in `drop`, which does not run for this one. No other `Buffer` can read the places any more.
+        Some(unsafe { Vec::from_raw_parts(memory.start.as_ptr(), 0, memory.capacity) })
+    }
+
     pub fn push(&mut self, value: T) {
         self.extend_from_slice(&[value]);
     }

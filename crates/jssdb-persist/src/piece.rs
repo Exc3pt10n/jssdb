@@ -14,7 +14,7 @@
 use crate::{Error, Result};
 use crate::format::{Bytes, Layout, corrupt, damaged, reserve};
 use crate::pack::{self, Texts};
-use jssdb_storage::{Coder, Column, ColumnData, Dictionary, ZONE_ROWS, Zones, parallel};
+use jssdb_storage::{Coder, Column, ColumnData, Dictionary, ZONE_ROWS, Zones, parallel, spare_codes, spare_floats, spare_integers};
 use jssdb_types::DataType;
 use std::borrow::Cow;
 use std::io::Write;
@@ -233,6 +233,18 @@ impl Pieces {
             }
         };
         Ok(Pieces { data, validity: Vec::new(), nulls: false, len: 0, text })
+    }
+
+    /// The same, but with the memory of an earlier piece, if this thread has a spare one.
+    pub fn reusing(ty: DataType, encoded: bool) -> Result<Pieces> {
+        let mut p = Pieces::new(ty, encoded, 0, 0)?;
+        match &mut p.data {
+            Data::Int64(v) => *v = spare_integers(),
+            Data::Float64(v) => *v = spare_floats(),
+            Data::Codes(v) => *v = spare_codes(),
+            Data::Bool(_) | Data::Text(..) => {}
+        }
+        Ok(p)
     }
 
     /// Decode a piece at the beginning of `b`.
