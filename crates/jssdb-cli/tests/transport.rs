@@ -324,12 +324,12 @@ fn nobody_releases_what_was_not_written_down() {
     }
     s.release(&q, "tina", "r1.json", &[]).unwrap();
 
-    // The same after a crash that came before the line.
+    // The same after a crash that came before the line, or in the middle of a letter in it.
     s.title("lager", "Ohne Zeile \u{202e}");
     s.ship(&q, "dora", &[]).unwrap();
     let lines = s.read("q/zugang/transport.jsonl");
     let cut = lines.trim_end().rfind('\n').unwrap() + 1;
-    s.write("q/zugang/transport.jsonl", &lines[..cut]);
+    fs::write(s.dir.join("q/zugang/transport.jsonl"), [&lines.as_bytes()[..cut], b"{\"nutzer\":\"J\xc3"].concat()).unwrap();
     s.title("verkauf", "Dann");
     s.ship(&q, "emil", &["--bereich", "verkauf"]).unwrap();
     assert!(s.release(&q, "dora", "x.json", &["--bereich", "lager"]).unwrap_err().contains("einmal das ganze Modell"));

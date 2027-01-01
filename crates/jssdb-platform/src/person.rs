@@ -1025,7 +1025,9 @@ pub fn finish(p: &Project, dir: &Path, db: Database, user: &str, fold: &mut dyn 
         guarded(&access, || crate::protocol::note(&access, user, "daten", &text))?;
         files::drop_plan(&access)
     };
-    end().map_err(|e| format!("in den Tabellen ist die Person gelöscht, aber noch nicht überall: {e}. Bis das behoben ist, lädt JSSDB keine Dateien. Danach geht es beim nächsten Laden oder Start von selbst weiter"))
+    // This goes to the list of runs, which stays, and files can be called like the person.
+    let named = |e: String| Gone::of(p).ok().flatten().map_or(e.clone(), |g| g.text(&e));
+    end().map_err(named).map_err(|e| format!("in den Tabellen ist die Person gelöscht, aber noch nicht überall: {e}. Bis das behoben ist, lädt JSSDB keine Dateien. Danach geht es beim nächsten Laden oder Start von selbst weiter"))
 }
 
 /// What is beside the tables: users, the protocol, files that wait, and the database before its format changed.

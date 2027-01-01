@@ -492,3 +492,22 @@ fn a_restored_project_waits_for_its_files() {
     assert_eq!(rows(), ["4712|A2", "4713|A3", "4712|A5"]);
     assert_eq!(traces(&g.0.join("p"), &HER), Vec::<String>::new());
 }
+
+/// The list of runs says which file is in the way, but not whom it is called after.
+#[test]
+fn a_file_with_her_name_is_not_named_in_the_runs() {
+    let f = project("named");
+    let chief = password(&f, "chef", "alles");
+    f.write("p/daten/a_Erika Muster.csv", "kdnr,auftrag,monat,menge,notiz\n4711,A9,2,20,\n4712,A8,3,5,\n");
+    f.ok(&["ausfuehren", "@p"]);
+    f.write("p/daten/.a_Erika Muster.csv.neu/x", "");
+    let args = ["person", "@p", "kunde=4711", "Erika Muster", "--loeschen"];
+    let code = f.ok(&args).rsplit("--ja ").next().unwrap().trim().to_string();
+    f.app(&[&args[..], &["--ja", &code]].concat()).unwrap_err();
+    let addr = serve(&f, None);
+    let cookie = sign_in(addr, "chef", &chief);
+    request(addr, "POST", "/api/ausfuehren", &cookie, "");
+    let runs = request(addr, "GET", "/api/laeufe", &cookie, "").1;
+    assert!(runs.contains("aber noch nicht überall") && runs.contains("gelöscht 1.csv"), "{runs}");
+    assert!(!runs.contains("Erika"), "{runs}");
+}
