@@ -21,9 +21,9 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 - Neue Dateien im Browser oder mit `jssdb app hochladen` auf den Server bringen, mit Vorschau.
 - Weg über einen Testserver (E-Q-P), je Server einstellbar: Der echte Server nimmt dann nur Stände an, die auf dem Testserver freigegeben wurden. Ohne Einstellung bleibt alles wie bisher.
 - Verfälschte Testdaten vom Server auf den Entwicklungs-PC holen: `jssdb app testdaten`.
-- Die `merkmale` einer Planung lassen sich ändern, auch wenn schon Werte eingetragen sind.
+- Die `merkmale` einer Planung lassen sich ändern, auch wenn schon Werte eingetragen sind. Bis die Daten neu geladen sind, sagt die Seite, was zu tun ist.
 - Vorschau, bevor eine Excel-Datei in eine Planung übernommen wird.
-- `vorschlag` übersetzt Namen in einer Datei in die Schlüssel der Stammdaten und fragt bei ähnlichen Namen nach.
+- `vorschlag` übersetzt Namen in einer Datei in die Schlüssel der Stammdaten und fragt bei ähnlichen Namen nach, auch bei Tippfehlern wie „Bäckerei Hansn“.
 - Hinweis auf der Seite, wenn es eine neuere Version gibt, für die Rolle `alles`. Installiert wird nichts von selbst. `--ohne-versionshinweis` schaltet ihn ab.
 - `jssdb app einrichten` zeigt, was nach einem Wiederherstellen noch fehlt. Das Firmenkonto lässt sich mit Fragen einrichten.
 - Warnung, wenn eine Lieferung frühere Zeilen wiederholt, und wenn ein Ausliefern die Änderung eines anderen rückgängig machen würde.

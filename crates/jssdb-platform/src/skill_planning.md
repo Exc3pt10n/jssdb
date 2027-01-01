@@ -70,6 +70,7 @@ Nutzer legt nur der Nutzer selbst an, mit `jssdb app nutzer . NAME --rollen vert
 - Frag, bevor du eine Rolle erweiterst oder ihre `werte` oder `verborgen` entfernst: Dann sehen Menschen mehr Daten.
 - Frag, bevor du eine Planung umbenennst oder ihre Merkmale änderst: Das betrifft eingegebene Werte. Umbenannt beginnt sie leer.
 - Merkmale einer Planung mit Eingaben ändern: zeig zuerst `jssdb app vorschau .`. Ein neues Merkmal ist bei alten Eingaben `(leer)`, außer du nennst `bisher: {region: Nord}`. Fallen beim Entfernen Werte zusammen, lehnt JSSDB das ab. Erst wenn der Nutzer das Zusammenzählen will, ergänze `entfallen: [region]`.
+- Nach einer solchen Änderung zeigt die Seite die Planung erst wieder, wenn die Daten geladen sind. Biete `jssdb app ausfuehren .` an, und lädt der Nutzer nicht, sag ihm, dass es noch nötig ist. Sag vorher nicht, die alten Werte stünden schon unter `(leer)`. Neue Werte zählen zusätzlich zum alten `(leer)`-Wert: Wer ihn aufteilt, muss ihn dort verringern.
 - Auf einen Server bringt `jssdb app ausliefern . https://SERVER --nutzer NAME` den letzten Commit. Ohne `--ja` ist das nur eine Vorschau. Mit `--ja` erst, wenn der Nutzer sie gesehen und zugestimmt hat. Das Passwort gibt nur er selbst ein, nie im Chat.
 - Zahlen in diesem Projekt können Testdaten vom Server sein: `jssdb app testdaten .` sagt es. Was dann gilt und wie der Nutzer sie holt, steht in `.agents/skills/jssdb-modell/testdaten.md`.
 - Planwerte stehen nur in der Datenbank. Ändere nie etwas im Ordner `datenbank/`.
