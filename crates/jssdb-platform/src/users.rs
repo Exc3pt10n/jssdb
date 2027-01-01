@@ -143,7 +143,7 @@ pub fn guarded<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T
         // Empty, it would let everything in.
         fs::write(&ignore, "*\n").inspect_err(|_| drop(fs::remove_file(&ignore))).map_err(failed)?;
     }
-    let lock = File::create(dir.join("sperre")).map_err(failed)?;
+    let lock = patiently(|| File::create(dir.join("sperre"))).map_err(failed)?;
     lock.lock().map_err(failed)?;
     f()
 }
@@ -177,7 +177,7 @@ pub fn refuse_foreign(_: &Path) -> Result<(), String> {
 pub fn write_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     let new = dir.join(name).with_extension("neu");
     let write = |mut file: File| file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
-    let done = create_private(&new).and_then(write).and_then(|()| patiently(|| fs::rename(&new, dir.join(name))));
+    let done = patiently(|| create_private(&new)).and_then(write).and_then(|()| patiently(|| fs::rename(&new, dir.join(name))));
     done.map_err(|e| {
         let _ = fs::remove_file(&new);
         format!("{}: {}", dir.display(), e.reason())
