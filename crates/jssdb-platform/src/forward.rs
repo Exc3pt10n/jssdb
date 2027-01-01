@@ -29,6 +29,9 @@ pub const FILE: &str = "weitergabe.json";
 /// How far it is.
 pub const STATE: &str = "weitergabe-stand.json";
 
+/// What the protocol says when it stays here from then on.
+pub const OFF: &str = "Weitergabe des Protokolls abgeschaltet";
+
 /// So many lines go out at once.
 const AT_ONCE: usize = 1000;
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -102,7 +105,7 @@ impl Goal {
                 _ => Ok(()),
             };
             let Some(g) = goal else {
-                note(&dir, user, "rechte", "Weitergabe des Protokolls abgeschaltet")?;
+                note(&dir, user, "rechte", OFF)?;
                 return remove(FILE).and_then(|()| remove(STATE));
             };
             note(&dir, user, "rechte", &format!("Weitergabe des Protokolls an {}{}", g.address, g.trust.shown()))?;

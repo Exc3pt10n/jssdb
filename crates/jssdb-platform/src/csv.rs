@@ -103,6 +103,18 @@ pub fn decode(bytes: &[u8], latin: bool) -> Result<String, String> {
     Ok(text.trim_start_matches('\u{feff}').to_string())
 }
 
+/// The bytes of a text in a file. What Windows-1252 cannot write becomes a question mark.
+pub fn encode(text: &str, latin: bool) -> Vec<u8> {
+    if !latin {
+        return text.as_bytes().to_vec();
+    }
+    let byte = |c: char| match WINDOWS.iter().position(|w| *w == c) {
+        Some(i) => 0x80 + i as u8,
+        None => u8::try_from(c).unwrap_or(b'?'),
+    };
+    text.chars().map(byte).collect()
+}
+
 /// Decode a file in pieces.
 pub struct Decoder {
     latin: bool,

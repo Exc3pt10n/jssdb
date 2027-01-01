@@ -337,6 +337,13 @@ impl Company {
     }
 }
 
+/// Forget people by their names, without a word in the protocol. The caller holds the lock of `guarded`.
+pub fn remove(dir: &Path, is_gone: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    let all = people(dir)?;
+    let left: BTreeMap<_, _> = all.iter().filter(|(n, _)| !is_gone(n)).map(|(n, k)| (n.clone(), k.clone())).collect();
+    if left.len() < all.len() { write_people(dir, &left) } else { Ok(()) }
+}
+
 /// Names of those who sign in with a password that is kept here.
 fn local(dir: &Path) -> Result<Vec<String>, String> {
     let project = dir.parent().unwrap_or(dir);

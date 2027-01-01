@@ -136,6 +136,15 @@ jssdb app - Anwendungen aus Textdateien
                                                   jede neue Zeile dorthin schicken
            [--testen | --loeschen]                eine Probe schicken, oder nichts mehr weitergeben
            [--datei DATEI] [--behalten TAGE]      alles in eine Datei schreiben; wie lange Zugriffe bleiben
+  jssdb app person     PROJEKT [https://SERVER:PORT --nutzer NAME [--ca DATEI]] MERKMAL=WERT \"Vorname Nachname\" ...
+                                                  zeigen, wo etwas über eine Person steht; ohne Angaben,
+                                                  wer schon gelöscht ist. Läuft die Plattform, dann mit ihrer
+                                                  Adresse. Statt eines Merkmals geht auch tabelle.spalte=WERT
+                                                  und nutzer=NAME
+           [--datei auskunft.xlsx]                alles davon in eine Datei schreiben
+           [--loeschen [--summen-behalten] [--leeren TABELLE.SPALTE] [--ja STAND]]
+                                                  zeigen, was das Löschen ändern würde, und mit --ja und dem
+                                                  gezeigten STAND löschen
   jssdb app ausliefern PROJEKT https://SERVER:PORT --nutzer NAME [--ca DATEI] [--ja STAND]
                                                   zeigen, was dieser Stand aus Git auf dem Server ändern
                                                   würde, und mit --ja und dem gezeigten STAND ändern.
@@ -205,6 +214,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let mut least_room = None;
     let (mut release, mut save, mut releasers, mut only, mut emergency, mut reason_given, mut own) = (None, None, None, None, None, None, false);
     let (mut verify, mut visits, mut forward_to, mut stay): (_, _, Option<String>, Option<String>) = (false, false, None, None);
+    let (mut keep_sums, mut empty): (bool, Vec<String>) = (false, Vec::new());
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
@@ -247,6 +257,14 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             }
             "--pruefen" => {
                 verify = true;
+                continue;
+            }
+            "--summen-behalten" => {
+                keep_sums = true;
+                continue;
+            }
+            "--leeren" => {
+                empty.push(it.next().ok_or("--leeren braucht eine Spalte der Rohdaten wie kunden_roh.strasse")?.clone());
                 continue;
             }
             "--zugriffe" => {
@@ -305,6 +323,10 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
         return Err("--an, --von und --testen gehören nur zu 'nachricht PROJEKT NAME', --testen auch zu 'protokoll PROJEKT'".into());
     }
     let is_protocol = positional.first() == Some(&"protokoll");
+    let is_person = positional.first() == Some(&"person");
+    if (keep_sums || !empty.is_empty()) && !(is_person && delete) || !empty.is_empty() && !keep_sums {
+        return Err("--summen-behalten gehört nur zu 'person' mit --loeschen, und --leeren nur dazu".into());
+    }
     if (verify || visits || forward_to.is_some() || stay.is_some()) && !is_protocol {
         return Err("--zugriffe, --pruefen, --weitergeben und --behalten gehören nur zu 'protokoll PROJEKT'".into());
     }
@@ -339,7 +361,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if renew && !matches!(positional[..], ["nutzer", _, _]) {
         return Err("--neues-passwort gehört nur zu 'nutzer PROJEKT NAME'".into());
     }
-    if delete && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht" | "anmeldung", _, _] | ["testdaten" | "ueberwachung" | "transport" | "protokoll", _]) {
+    if delete && !is_person && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht" | "anmeldung", _, _] | ["testdaten" | "ueberwachung" | "transport" | "protokoll", _]) {
         return Err("--loeschen gehört nur zu 'nutzer', 'quelle', 'nachricht' und 'anmeldung' mit PROJEKT NAME und zu 'testdaten', 'ueberwachung', 'transport' und 'protokoll' mit PROJEKT".into());
     }
     if (secret || guided) && !matches!(positional[..], ["anmeldung", _]) {
@@ -348,13 +370,13 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if secret && guided {
         return Err("--einrichten fragt schon nach dem Geheimnis. Nimm eines von beiden".into());
     }
-    if release.is_some() && positional.first() != Some(&"ausliefern") || save.is_some() && !matches!(positional.first(), Some(&"freigabe" | &"protokoll")) {
+    if release.is_some() && positional.first() != Some(&"ausliefern") || save.is_some() && !matches!(positional.first(), Some(&"freigabe" | &"protokoll" | &"person")) {
         return Err("--freigabe gehört nur zu 'ausliefern' und --datei nur zu 'freigabe' und 'protokoll'".into());
     }
     if (own || [&releasers, &only, &emergency, &reason_given].iter().any(|o| o.is_some())) && !matches!(positional[..], ["transport", _]) {
         return Err("--freigeber, --auch-eigene, --nur-freigegeben, --notfall und --grund gehören nur zu 'transport PROJEKT'".into());
     }
-    let asks_server = matches!(positional[..], ["ausliefern" | "hochladen" | "freigabe", ..] | ["testdaten", _, _]);
+    let asks_server = matches!(positional[..], ["ausliefern" | "hochladen" | "freigabe", ..] | ["testdaten", _, _]) || is_person;
     if !deliveries.is_empty() && positional.first() != Some(&"ausliefern") {
         return Err("--lieferung gehört nur zu 'ausliefern'".into());
     }
@@ -535,6 +557,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             known_area(&p, load)?;
             let mut s = open(&database(project))?;
             let user = user();
+            crate::person::finish(&p, &database(project), s.database(), &user)?;
             let run = Run { begin: now(), reason: &reason("Befehl", load), user: &user, progress: &Progress::default() };
             run.alone(&p, &mut s, load, &mut |changes| {
                 // Whoever closed the output still wants the run.
@@ -612,6 +635,34 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 say(out, &format!("{}  {}  {}: {}", show_time(l.time), l.kind, l.user, l.text.trim_end().replace('\n', "\n    ")))?;
             }
             store.map_or_else(|e| say(out, &format!("Läufe und Planungen fehlen hier: {e}. Auf der Seite stehen sie unter 'Protokoll'")), |_| Ok(()))
+        }
+        ["person", project, ref who @ ..] => {
+            if delete && save.is_some() {
+                return Err("--datei und --loeschen gehen nicht zusammen. Hol zuerst die Auskunft".into());
+            }
+            if save.is_some() && who.is_empty() || delete && who.is_empty() {
+                return Err("es fehlt, um wen es geht, etwa kunde=4711 \"Erika Muster\"".into());
+            }
+            let text = match who.split_first() {
+                Some((url, who)) if url.starts_with("https://") || url.starts_with("http://") => {
+                    let login = login.ok_or("es fehlt --nutzer NAME, jemand mit der Rolle 'alles' auf dem Server")?;
+                    let mut client = crate::ship::Client::new(url, authority.as_deref().map(Path::new))?;
+                    let what = if who.is_empty() { "liste" } else if delete { "loeschen" } else if save.is_some() { "auskunft" } else { "zeigen" };
+                    let mut values = vec![("tun", what)];
+                    values.extend(who.iter().map(|w| ("wer", *w)));
+                    values.extend(empty.iter().map(|e| ("leeren", e.as_str())));
+                    values.extend(keep_sums.then_some(("summen", "ja")));
+                    values.extend(agreed.as_deref().map(|a| ("zustimmung", a)));
+                    client.person(&login, &ask_password(&login)?, &values)?
+                }
+                _ => about_person(project, &database(project), who, delete.then_some((keep_sums, &empty[..], agreed.as_deref())), save.is_some())?,
+            };
+            let Some(file) = save.map(PathBuf::from) else { return say(out, text.trim_end()) };
+            let v = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            let bytes = crate::person::workbook(&v)?;
+            let mut f = crate::users::create_private(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            f.write_all(&bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+            say(out, &format!("{}Alles davon steht in {}", v["text"].as_str().unwrap_or(""), file.display()))
         }
         ["nutzer", project] => {
             let Some(users) = Users::of(Path::new(project)).read()? else {
@@ -795,7 +846,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 say(out, "Hier ist noch kein Modell. Es kommt mit: jssdb app ausliefern")?;
             }
             out.flush().map_err(|e| e.to_string())?;
-            serve(&listener, p, s, Options { tls, backups: into.map(PathBuf::from), second_backup: second.map(PathBuf::from), least_room }).map_err(|e| e.to_string())
+            serve(&listener, p, s, Options { data: Some(database(project)), tls, backups: into.map(PathBuf::from), second_backup: second.map(PathBuf::from), least_room }).map_err(|e| e.to_string())
         }
         _ => Err(format!("so geht der Befehl nicht\n\n{USAGE}")),
     }
@@ -1129,6 +1180,35 @@ fn trust(authority: Option<String>, open_line: bool) -> Result<Trust, String> {
         (None, true) => Trust::Unencrypted,
         (None, false) => Trust::System,
     })
+}
+
+/// Find, hand out or delete what there is about a person, in a project that nobody else works with. To delete: whether to keep
+/// the sums, which columns to empty, and the code of the preview.
+fn about_person(project: &str, dir: &Path, who: &[&str], delete: Option<(bool, &[String], Option<&str>)>, all: bool) -> Result<String, String> {
+    use crate::person;
+    let p = checked(project)?;
+    if who.is_empty() {
+        return person::list(&p);
+    }
+    let mut asked = person::Asked::parse(&p, who)?;
+    let mut store = open(&existing(dir)?).map_err(|e| format!("{e}\nLäuft die Plattform, dann nenne ihre Adresse: jssdb app person {project} http://127.0.0.1:4080 --nutzer NAME ..."))?;
+    let user = user();
+    person::finish(&p, dir, store.database(), &user)?;
+    let Some((sums, empty, agreed)) = delete else {
+        let known = person::find(&p, store.database(), &asked)?;
+        return Ok(if all { known.to_json().to_string() } else { known.show() });
+    };
+    (asked.sums, asked.empty) = (sums, empty.to_vec());
+    let ready = person::prepare(&p, store.database(), &asked, &user)?;
+    match agreed {
+        None => return Ok(format!("Noch ist nichts geändert.\n{}Das lässt sich nicht zurücknehmen. Zum Löschen denselben Befehl mit: --ja {}", ready.text, ready.print)),
+        Some(a) if a != ready.print => return Err("seit der Vorschau haben sich die Daten geändert. Sieh dir die Vorschau noch einmal an".into()),
+        Some(_) => {}
+    }
+    ready.store(&p, &mut store)?;
+    person::finish(&p, dir, store.database(), &user)?;
+    store.checkpoint().map_err(|e| e.to_string())?;
+    person::done(&p, false)
 }
 
 fn ask_secret(prompt: &str) -> Result<String, String> {

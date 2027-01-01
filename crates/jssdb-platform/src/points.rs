@@ -637,6 +637,7 @@ impl Target {
             return Err(failed(&series, &"wird auch von einem anderen Rechner benutzt. Läuft dort noch eine Kopie des Projekts? Sonst nimm \
                                          für jeden Server einen eigenen Ordner und starte neu"));
         }
+        crate::person::copy_list(&project, &series)?;
         let mut pieces = Pieces::of(&series);
         pieces.bad = std::mem::take(&mut self.bad);
         let saved = self.round(&project, &series, &mut pieces, snapshot);
@@ -759,6 +760,14 @@ impl Target {
     fn tidy(&mut self, series: &Path, pieces: &mut Pieces) -> Result<usize, String> {
         for path in superfluous(&points(series)?, now()).into_iter().take(FORGET) {
             fs::remove_file(path).map_err(|e| failed(path, &e))?;
+        }
+        if let Some(time) = crate::person::over(&self.project) {
+            // Points that cannot be restored still hold what somebody had, whose time in backups is over.
+            for e in fs::read_dir(series.join(POINTS)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(BROKEN)) {
+                if e.to_str().and_then(|n| time_of(Path::new(n.strip_suffix(BROKEN)?))).is_some_and(|made| made <= time) {
+                    fs::remove_file(&e).map_err(|f| failed(&e, &f))?;
+                }
+            }
         }
         if self.swept == now() / DAY {
             return Ok(0);

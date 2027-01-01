@@ -47,6 +47,7 @@ mod odbc;
 mod openid;
 mod period;
 mod planning;
+mod person;
 mod points;
 mod post;
 mod postgres;

@@ -1,7 +1,7 @@
 //! Turns deliveries into the tables of the model. Everything is computed first and stored last, in
 //! one step. A table takes in only new deliveries as long as nothing else has changed that it depends on.
 
-use self::gather::Gather;
+pub use self::gather::Gather;
 use self::stream::{AllPositions, Known, POSITIONS, load_stream, position_rows, read_positions};
 use crate::carry;
 use crate::disk::not_stored;
@@ -131,7 +131,6 @@ impl Change {
     }
 
     /// Carry it out in `db` alone.
-    #[cfg(test)]
     pub fn put(&self, db: &mut Database) -> Result<(), String> {
         self.what.apply(&self.table, db)
     }
@@ -191,6 +190,31 @@ struct Basis {
 }
 
 type Bases = BTreeMap<String, Basis>;
+
+/// The change that gives a table this content, where it had `before` rows.
+pub fn replaced(name: &str, table: Stored, before: Option<usize>) -> Change {
+    Change { table: name.into(), before, after: table.rows(), note: String::new(), warnings: Vec::new(), work: Work::default(), what: What::All(table) }
+}
+
+/// The number of the last delivery that has rows. The next one gets the number after it, and what was computed from these
+/// `Rohdaten` must not count it as known.
+fn last_delivery(t: &Stored) -> Result<i64, String> {
+    Ok(deliveries(t)?.iter().map(|d| d.1).max().unwrap_or(0))
+}
+
+/// Write down in `db` that the content of some `Rohdaten` was changed there, so that everything that follows from them is
+/// computed anew.
+pub fn changed_raw(names: &[String], db: &mut Database) -> Result<(), String> {
+    let mut bases = read_bases(db);
+    for n in names {
+        let Some(t) = db.table(n) else { continue };
+        let (rows, last) = (t.rows() as i64, last_delivery(t)?);
+        if let Some(b) = bases.get_mut(n) {
+            (b.version, b.rows, b.delivery) = (b.version + 1, rows, last);
+        }
+    }
+    own_table(STATE, state_schema(), &base_rows(&bases), db, "")?.put(db)
+}
 
 /// Load the tables of the platform itself. Reading them cannot fail from then on. They are small, and
 /// asking again costs nothing.
@@ -689,6 +713,14 @@ pub fn file_checksum(path: &Path) -> std::io::Result<String> {
 pub fn holds(p: &Project, name: &str, file: Found, db: &Database) -> Result<bool, String> {
     let Some(old) = db.table(name) else { return Ok(false) };
     Ok(before_change(&deliver(p, &p.tables[name], file)?, &deliveries(old)?, &BTreeMap::<i64, ()>::new()).is_some())
+}
+
+/// The checksum that the rows of this file have, and the one that they will have once it has other bytes.
+pub fn checksums(p: &Project, t: &Table, file: Found, new: &[u8]) -> Result<[String; 2], String> {
+    let d = deliver(p, t, file)?;
+    let content = checksum(new);
+    let named = t.fields.iter().any(|f| f.from_name);
+    Ok([d.sums[0].clone(), if named { named_sum(&content, &d.file.star) } else { content }])
 }
 
 fn deliver(p: &Project, t: &Table, file: Found) -> Result<Delivered, String> {
@@ -1327,6 +1359,8 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
     let order = p.order().map_err(|n| format!("diese Tabellen lesen sich im Kreis: {}", n.join(", ")))?;
     progress.begin(raw.len() + order.len());
     let tests = testdata::names(&db);
+    // Finding out who was deleted takes a while, so only if something came.
+    let mut gone: Option<Option<crate::person::Gone>> = None;
     for (name, t) in raw {
         if tests.contains(name) {
             progress.start(name, "Testdaten".into());
@@ -1345,10 +1379,32 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
         }
         let room = budget.left(&db);
         let mut c = load_raw(p, name, t, db.table(name), &mut bases, &mut errors, &mut links, &mut positions, room)?;
+        let mut is_sifted = false;
+        if !(c.is_nothing() && c.warnings.is_empty()) && gone.is_none() {
+            gone = Some(crate::person::Gone::of(p)?);
+        }
+        if let Some(Some(g)) = &gone {
+            // Somebody whose data were deleted does not come back with a later delivery.
+            let old = db.table(name).map_or(0, Stored::rows);
+            let sifted = match &c.what {
+                What::Nothing => None,
+                What::All(t) => g.sift(name, t, room)?.map(|t| (t.rows(), What::All(t))),
+                What::Part(removed, t) => g.sift(name, t, room)?.map(|t| (old - removed.iter().map(Range::len).sum::<usize>() + t.rows(), What::Part(removed.clone(), t))),
+            };
+            if let Some((rows, what)) = sifted {
+                (c.after, c.what, is_sifted) = (rows, what, true);
+                bases.get_mut(name).into_iter().for_each(|b| b.rows = rows as i64);
+                c.warnings.push("darin stand noch einmal jemand, dessen Daten gelöscht sind. In die Datenbank kam davon nichts, aber die Lieferung selbst hat es noch".into());
+            }
+            c.warnings.iter_mut().for_each(|w| *w = g.text(w));
+        }
         let taken = c.what.held(room);
         budget.take(taken, &mut db);
         progress.done(&mut c);
         c.what.apply(name, &mut db)?;
+        if is_sifted && let (Some(b), Some(t)) = (bases.get_mut(name), db.table(name)) {
+            b.delivery = last_delivery(t)?;
+        }
         changes.push(c);
     }
     let mut run = Before { bases: &stored, deltas: BTreeMap::new() };
@@ -1403,7 +1459,10 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
         changes.push(own_table(review::COMMENTS, review::comments(), &comments, &db, "Merkmale geändert")?);
     }
     if errors != known_errors || db.table(ERRORS).is_none() {
-        let rows: Vec<_> = errors.into_values().flatten().collect();
+        let mut rows: Vec<_> = errors.into_values().flatten().collect();
+        if let Some(g) = gone.map_or_else(|| crate::person::Gone::of(p), Ok)? {
+            rows.iter_mut().flatten().for_each(|v| if let Value::Utf8(s) = v { *s = g.text(s) });
+        }
         changes.push(own_table(ERRORS, error_schema(), &rows, &db, "aussortierte Zeilen")?);
     }
     if positions != known_positions {

@@ -25,6 +25,7 @@ use crate::mqtt::Listeners;
 use crate::period::Period;
 use crate::protocol::{self, KINDS, Line, Visits};
 use crate::forward::{self, Goal};
+use crate::person::{self, Asked};
 use crate::testdata;
 use crate::tls::Tls;
 use crate::upload::{self, Sent, Uploads};
@@ -64,6 +65,9 @@ pub const LOAD: &str = "/api/einlesen";
 pub const UNKNOWN: &str = "das gibt es hier nicht";
 /// Where test data are fetched.
 pub const TESTS: &str = "/api/testdaten";
+/// Where everything about a person is found and deleted: `wer` as often as needed, `tun` is `zeigen`, `auskunft`, `loeschen` or
+/// `liste`, then `summen`, `leeren` and `zustimmung`.
+pub const PERSON: &str = "/api/person";
 /// Where files with data are sent to, in pieces.
 /// Show what of the running model can be released for the next server, and release it.
 pub const RELEASE: &str = "/api/stand";
@@ -87,6 +91,8 @@ const LOOK_AT_LOG: Duration = Duration::from_millis(500);
 /// How the platform runs on this computer. Nothing of it belongs to the model.
 #[derive(Default)]
 pub struct Options {
+    /// The folder of the database, if it is not in the project.
+    pub data: Option<PathBuf>,
     /// Encrypt connections.
     pub tls: Option<Tls>,
     /// Make a backup every day in this folder, and save there every few minutes what has changed.
@@ -194,6 +200,8 @@ impl App {
 }
 
 struct Web {
+    /// The folder of the database.
+    data: PathBuf,
     /// Who comes and takes data along.
     visits: Visits,
     app: Mutex<App>,
@@ -251,7 +259,7 @@ pub const FOR_OTHERS: &str = "für andere Rechner braucht es ein Zertifikat (--z
 pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Options) -> std::io::Result<()> {
     jssdb_hardware::return_large_memory();
     let addr = listener.local_addr()?;
-    let Options { tls, backups, second_backup, least_room } = options;
+    let Options { data, tls, backups, second_backup, least_room } = options;
     let start = now();
     let mut store = store;
     let verify = store.verifier();
@@ -259,6 +267,12 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let invalid = |e: String| std::io::Error::other(e);
     let root = app.lock().unwrap_or_else(PoisonError::into_inner).project.root.clone();
     protocol::model(&root, &protocol::model_files(&root), &user(), "Start").map_err(invalid)?;
+    let data = data.unwrap_or_else(|| root.join(crate::backup::DATABASE));
+    {
+        // A deletion that was interrupted.
+        let app = app.lock().unwrap_or_else(PoisonError::into_inner);
+        person::finish(&app.project, &data, app.store.database(), &user()).map_err(invalid)?;
+    }
     let users = Users::of(&root);
     let closed = users.read().map_err(invalid)?.is_some();
     company::prepare(&root, &user()).map_err(invalid)?;
@@ -288,7 +302,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
         [CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW].iter().for_each(|c| watch.expect(*c, ANY_TIME));
     }
     watch::expect_rooms(&watch, &folders);
-    let web = Arc::new(Web { visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let web = Arc::new(Web { data, visits: Visits::of(&root), uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), points: Mutex::default(), visitors: Visitors::default(), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -435,11 +449,15 @@ impl Web {
 
     /// Fold the log if it is long, and has at least `from` bytes. Everybody goes on working while the files are written.
     fn fold(&self, from: u64) -> Result<bool, String> {
+        self.fold_if(|store| store.log_bytes() >= from && is_log_long(store))
+    }
+
+    fn fold_if(&self, wanted: impl Fn(&Store) -> bool) -> Result<bool, String> {
         let _folding = self.folding.lock().unwrap_or_else(PoisonError::into_inner);
         let begun = {
             let mut app = self.app();
             let store = &mut app.store;
-            if store.has_failed() || store.log_bytes() < from || !is_log_long(store) {
+            if store.has_failed() || !wanted(store) {
                 return Ok(false);
             }
             store.begin_checkpoint()
@@ -1319,6 +1337,69 @@ impl Web {
         Ok(data)
     }
 
+    /// Find, hand out or delete what there is about a person.
+    fn someone(&self, r: &Request, user: &str) -> Result<String, String> {
+        let (p, db) = {
+            let app = self.app();
+            (app.project.clone(), app.store.database().clone())
+        };
+        let what = r.value("tun").unwrap_or("zeigen");
+        if what == "liste" {
+            return person::list(&p);
+        }
+        let all = |name: &str| r.values.iter().filter(|(n, _)| n == name).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+        let mut asked = Asked::parse(&p, &all("wer"))?;
+        asked.sums = r.value("summen") == Some("ja");
+        asked.empty = all("leeren").into_iter().map(String::from).collect();
+        // Who it was is not said, or it would have to be deleted there again.
+        let by = asked.keys.iter().map(|k| k.0.as_str()).collect::<Vec<_>>().join(", ");
+        let note = |what: &str| self.visits.note(user, &format!("{what}{}", if by.is_empty() { String::new() } else { format!(", nach {by}") }));
+        if what != "loeschen" {
+            let known = person::find(&p, &db, &asked)?;
+            note(if what == "auskunft" { "Auskunft über eine Person geholt" } else { "Nach einer Person gesucht" })?;
+            return Ok(if what == "auskunft" { known.to_json().to_string() } else { known.show() });
+        }
+        let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        drop((p, db));
+        loop {
+            let (p, db) = {
+                let app = self.app();
+                (app.project.clone(), app.store.database().clone())
+            };
+            let ready = person::prepare(&p, &db, &asked, user)?;
+            let Some(agreed) = r.value("zustimmung") else {
+                return Ok(format!("Noch ist nichts geändert.\n{}Das lässt sich nicht zurücknehmen. Zum Löschen denselben Befehl mit: --ja {}", ready.text, ready.print));
+            };
+            if agreed != ready.print {
+                return Err("seit der Vorschau haben sich die Daten geändert. Sieh dir die Vorschau noch einmal an".into());
+            }
+            drop(db);
+            {
+                let mut app = self.app_with_room();
+                if !ready.fits(app.store.database()) {
+                    continue;
+                }
+                let _storing = self.watch.storing();
+                ready.store(&p, &mut app.store)?;
+                app.renew();
+                app.undo.clear();
+            }
+            self.answers.clear();
+            self.uploads.clear();
+            let db = self.app().store.database().clone();
+            person::finish(&p, &self.data, &db, user)?;
+            drop(db);
+            // Until then the old files and the log are there.
+            self.fold_if(|_| true).map_err(|e| format!("in den Tabellen ist die Person gelöscht, aber die alten Dateien der Datenbank sind noch da: {e}. Starte JSSDB neu und ruf den Befehl noch einmal auf"))?;
+            jssdb_hardware::give_back_memory();
+            // So that older backups know of it, too. The others get it with the next point.
+            if let Some(into) = &self.backups && let Err(e) = forget_old(&p.root, into) {
+                eprintln!("Sicherungen: {e}");
+            }
+            return person::done(&p, self.backups.is_some());
+        }
+    }
+
     fn converse(&self, visitor: &Arc<Visitor>) {
         // Whoever sends something else gets no answer, and errors here are theirs.
         let mut plain = Hurried::new(visitor.stream());
@@ -1960,6 +2041,12 @@ impl Web {
                     return Err(forbidden("Testdaten holen darf nur, wer sich anmeldet und die Rolle 'alles' oder eine mit 'testdaten: ja' hat"));
                 }
                 ("text/plain", self.test_data(r, &person.name).map_err(wrong)?)
+            }
+            ("POST", PERSON) => {
+                if person.token.is_empty() || !self.may(person, |r| matches!(r, Rights::Everything)) {
+                    return Err(forbidden("nach Personen suchen und sie löschen darf nur, wer sich anmeldet und die Rolle 'alles' hat"));
+                }
+                ("text/plain", self.someone(r, &person.name).map_err(wrong)?)
             }
             ("POST", "/api/passwort") => {
                 if person.token.is_empty() {

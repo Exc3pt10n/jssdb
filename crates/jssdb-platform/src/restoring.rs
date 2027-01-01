@@ -24,7 +24,13 @@ pub fn restore(from: &Path, moment: Option<&str>, to: &Path, who: &str) -> Resul
         fresh(to, |new| {
             time = points::restore(from, moment, new)?;
             // Saved while a model was shipped. Nobody is at work here, so the old one counts.
-            ship::undo(new)
+            ship::undo(new)?;
+            // Who was deleted since. The list in the point is as old as the point.
+            let access = new.join("zugang");
+            if from.join(crate::person::LIST).exists() {
+                guarded(&access, || crate::person::copy_list_from(from, &access))?;
+            }
+            Ok(())
         })?;
         format!("Stand vom {}", show_time(time))
     } else {
@@ -38,9 +44,24 @@ pub fn restore(from: &Path, moment: Option<&str>, to: &Path, who: &str) -> Resul
         copy(from, open(&dir)?.database(), None, to)?;
         format!("Sicherung {}", from.display())
     };
+    let state = match forget_again(to, who) {
+        Ok(0) => state,
+        Ok(n) => format!("{state}. Darin standen noch gelöschte Personen, die jetzt auch hier fehlen, geänderte und gelöschte Zeilen: {n}"),
+        // Nobody should work with it, but it may be all that is left.
+        Err(e) => format!("{state}. ACHTUNG: Darin können Personen stehen, die später gelöscht wurden, und sie ließen sich nicht wieder löschen: {e}"),
+    };
     let access = to.join("zugang");
     guarded(&access, || protocol::note(&access, who, "daten", &format!("Wiederhergestellt aus {}: {state}", from.display())))?;
     Ok(state)
+}
+
+/// Delete those whose data were deleted after the backup was made.
+fn forget_again(to: &Path, who: &str) -> Result<usize, String> {
+    if !to.join("zugang").join(crate::person::LIST).exists() {
+        return Ok(0);
+    }
+    let dir = to.join(DATABASE);
+    crate::person::again(&read(to)?, &dir, &mut open(&dir)?, who)
 }
 
 /// Somebody in a hurry may have named the folder of all backups.

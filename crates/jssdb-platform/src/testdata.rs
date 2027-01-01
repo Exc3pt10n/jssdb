@@ -313,6 +313,36 @@ impl Usage {
     }
 }
 
+/// Which columns hold values of the same kind, for finding somebody in all of them.
+pub struct Same(Usage);
+
+impl Same {
+    pub fn of(p: &Project) -> Same {
+        Same(Usage::of(p))
+    }
+
+    /// The group of a column of a table of the model.
+    pub fn column(&self, table: &str, name: &str) -> String {
+        self.0.groups.of(&column(table, name))
+    }
+
+    /// The group of a `Merkmal`.
+    pub fn meaning(&self, p: &Project, name: &str) -> String {
+        self.0.groups.of(&meaning(p.base(name)))
+    }
+
+    /// What columns and `Merkmale` of a group are called.
+    pub fn names(&self, group: &str) -> BTreeSet<String> {
+        let all = self.0.groups.0.keys().map(String::as_str).filter(|n| self.0.groups.of(n) == group).chain([group]);
+        all.filter_map(|n| n.strip_prefix("merkmal ").or_else(|| Some(n.strip_prefix("feld ")?.split_once('.')?.1))).map(String::from).collect()
+    }
+
+    /// Whether a column of `Rohdaten` goes into a `Kennzahl`, or tells rows apart.
+    pub fn is_needed(&self, table: &str, name: &str) -> bool {
+        self.0.fed.get(&(table.into(), name.into())).is_some_and(|f| f.measures || f.order || f.more)
+    }
+}
+
 /// The mistakes in `testdaten.yaml`.
 pub fn check(p: &Project) -> Vec<Problem> {
     let (rules, mut out) = (&p.test_data, Vec::new());
