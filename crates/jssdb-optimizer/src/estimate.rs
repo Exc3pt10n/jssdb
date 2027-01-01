@@ -131,6 +131,8 @@ struct Col {
     lo: f64,
     hi: f64,
     bytes: f64,
+    /// Whether a sample, if there is one, has its values.
+    sampled: bool,
 }
 
 /// What is known about one intermediate result.
@@ -251,6 +253,7 @@ impl<'s> Estimator<'s> {
                         lo: f64::NAN,
                         hi: f64::NAN,
                         bytes: 8.0,
+                        sampled: false,
                     };
                     let col = match (w.func, w.arg) {
                         (WindowFunc::Lag(_) | WindowFunc::Lead(_), Some(c)) => Col { origin: None, ..r.cols[c].clone() },
@@ -314,6 +317,7 @@ impl<'s> Estimator<'s> {
             lo: bound(c, |c| c.lo, f64::min),
             hi: bound(c, |c| c.hi, f64::max),
             bytes: mean(c, |c| c.bytes),
+            sampled: false,
         };
         let cols = (0..inputs.first().map_or(0, |r| r.cols.len())).map(col).collect();
         Rel { rows, cols, sample: None, full: false, scan: None }
@@ -341,6 +345,7 @@ impl<'s> Estimator<'s> {
                     lo: number(s.min.as_ref()),
                     hi: number(s.max.as_ref()),
                     bytes: s.bytes_per_row,
+                    sampled: s.known,
                 },
                 None => Col { origin, ..unknown(rows) },
             }
@@ -386,7 +391,7 @@ impl<'s> Estimator<'s> {
 
     fn may_sample(&mut self, rel: &Rel, e: &Expr) -> bool {
         let work = rel.sample.as_ref().map_or(0, Vec::len) * size(e);
-        let ok = rel.sample.is_some() && work <= self.work;
+        let ok = rel.sample.is_some() && work <= self.work && is_sampled(e, rel);
         if ok {
             self.work -= work;
         }
@@ -451,7 +456,7 @@ impl<'s> Estimator<'s> {
             if !matches!(e, Expr::Column(_)) {
                 self.reads(e, rel);
             }
-            keep &= self.may_sample(rel, e);
+            keep &= !is_sampled(e, rel) || self.may_sample(rel, e);
         }
         let row = |r: &Vec<Value>| exprs.iter().map(|(_, e)| eval(e, r).unwrap_or(Value::Null)).collect();
         let sample: Option<Vec<Vec<Value>>> =
@@ -462,8 +467,8 @@ impl<'s> Estimator<'s> {
             }
             let mut refs = 1.0;
             for_each_column(e, &mut |c| refs *= rel.cols[c].distinct.max(1.0) + 1.0);
-            let mut col = Col { distinct: rel.rows.min(refs), ..unknown(rel.rows) };
-            if let Some(s) = &sample {
+            let mut col = Col { distinct: rel.rows.min(refs), sampled: is_sampled(e, rel), ..unknown(rel.rows) };
+            if let Some(s) = sample.as_ref().filter(|_| col.sampled) {
                 let live: Vec<_> = s.iter().map(|r| &r[i..=i]).filter(|v| !v[0].is_null()).collect();
                 col.null_fraction = 1.0 - live.len() as f64 / s.len().max(1) as f64;
                 col.distinct = distinct_estimate(live, rel.rows).min(col.distinct);
@@ -491,7 +496,7 @@ impl<'s> Estimator<'s> {
         let product = cols.iter().map(per_key).product::<f64>().min(rel.rows);
         let groups = match sample {
             _ if keys.is_empty() => 1.0,
-            Some(s) if keys.len() > 1 || rel.full => {
+            Some(s) if (keys.len() > 1 || rel.full) && cols.iter().all(|c| c.sampled) => {
                 let seen = distinct_estimate(s.iter().map(Vec::as_slice).collect(), rel.rows);
                 let largest = cols.iter().map(per_key).fold(0.0, f64::max).min(product);
                 if rel.full { seen } else { seen.clamp(largest, product) }
@@ -551,7 +556,7 @@ impl<'s> Estimator<'s> {
 }
 
 fn unknown(rows: f64) -> Col {
-    Col { origin: None, distinct: rows, domain: rows, within: None, null_fraction: 0.0, lo: f64::NAN, hi: f64::NAN, bytes: 8.0 }
+    Col { origin: None, distinct: rows, domain: rows, within: None, null_fraction: 0.0, lo: f64::NAN, hi: f64::NAN, bytes: 8.0, sampled: false }
 }
 
 /// Cap the row count at `rows`, and distinct counts with it.
@@ -582,6 +587,13 @@ impl Rel {
         self.rows *= fraction;
         self
     }
+}
+
+/// Whether the sample of `rel`, if there is one, has all columns that `e` reads.
+fn is_sampled(e: &Expr, rel: &Rel) -> bool {
+    let mut all = true;
+    for_each_column(e, &mut |c| all &= rel.cols[c].sampled);
+    all
 }
 
 pub(crate) fn has_arithmetic(e: &Expr) -> bool {

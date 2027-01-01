@@ -205,6 +205,35 @@ fn columns_are_loaded_only_when_a_plan_reads_them() {
 }
 
 #[test]
+fn estimates_are_close_for_columns_that_stay_in_their_file() {
+    // More parts of a table than are read.
+    let all = db(3_000_000);
+    let mut db = Database::default();
+    for (name, t) in all.tables() {
+        db.insert(name, t.moved_to(&(Arc::new(Elsewhere(t.clone())) as Arc<dyn Source>)));
+    }
+    db.release(0);
+    let mut s = jssdb_optimizer::Statistics::default();
+    let rows = |s: &jssdb_optimizer::Statistics, sql: &str| jssdb_optimizer::estimate(&plan(sql, &all), s).rows;
+    let conditions = ["k >= 3", "k = 1 AND id < 2000000", "k IS NULL OR k < 2"];
+    for known in [false, true] {
+        s.collect_for("t", db.table("t").unwrap(), if known { &[1, 0] } else { &[1] });
+        for c in &conditions[..if known { 3 } else { 1 }] {
+            let sql = format!("SELECT count(*) AS n FROM t WHERE {c}");
+            let Value::Int64(n) = execute(&plan(&sql, &all), &all, Backend::Vectorized(Default::default()), Limits::default()).unwrap().rows[0][0] else {
+                panic!("a count")
+            };
+            let got = rows(&s, &format!("SELECT id FROM t WHERE {c}"));
+            assert!((0.8..1.25).contains(&(got / n as f64)), "{c}: {got} instead of {n}");
+        }
+    }
+    // What is unknown must not look like NULL.
+    let got = rows(&s, "SELECT id FROM t WHERE x IS NOT NULL");
+    assert!(got > 1e6, "{got}");
+    assert!(db.table("t").unwrap().columns().iter().all(|c| !c.is_loaded()));
+}
+
+#[test]
 fn a_rewrite_never_causes_a_limit_error() {
     // The estimate is made to be wrong by replacing the table after `refresh`.
     let options = EngineOptions { gpu: false, threads: 1, limits: Limits { max_bytes: 3_000 }, ..Default::default() };
