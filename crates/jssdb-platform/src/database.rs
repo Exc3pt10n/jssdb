@@ -33,9 +33,15 @@ fn message(e: &Error) -> String {
     }
 }
 
-/// Run a query.
+/// What people have to do when the model is newer than the data.
+pub const LOAD: &str = "Lade die Daten neu, mit 'Modell und Daten laden' auf der Seite (dafür braucht man das Recht zu laden) oder mit 'jssdb app ausfuehren'";
+
+/// Run a query that fits the model. If the data lack a column, they are from before the model was changed.
 pub fn query(sql: &str, db: &Database) -> Result<QueryResult, String> {
-    query_within(sql, db, &Cancel::new())
+    query_within(sql, db, &Cancel::new()).map_err(|e| match e.split_once("unknown column '").and_then(|(_, rest)| rest.split_once('\'')) {
+        Some((name, _)) => format!("'{name}' fehlt noch in den Daten, weil das Modell seit dem letzten Laden geändert wurde. {LOAD}"),
+        None => e,
+    })
 }
 
 /// Run a query that can be stopped.
