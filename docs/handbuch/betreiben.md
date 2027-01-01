@@ -79,6 +79,8 @@ jssdb app starten verkauf --adresse 0.0.0.0 --port 443 --zertifikat kette.pem --
 
 Die Seite ist für ein Firmennetz oder VPN gemacht. Stell sie nicht offen ins Internet, sie wurde nicht von außen auf Sicherheit geprüft.
 
+**Alle hinter einer Adresse:** Steht ein Proxy oder ein gemeinsamer Anschluss davor, sieht JSSDB alle Leute als einen Rechner. Das geht auch mit 200 Leuten, die im selben Moment ihre Seite öffnen, etwa nach einem Neustart. Ihre Verbindungen warten dann kurz. Lass die Browser trotzdem lieber direkt zu JSSDB, denn die Grenzen gegen falsche Passwörter gelten für jede Adresse, und hinter einem Proxy teilen sie sich alle, die sich an ihrem Browser zum ersten Mal anmelden.
+
 ### Als Dienst auf einem Linux-Server
 
 Für Linux-Server gibt es ein Paket, das JSSDB als Dienst einrichtet: mit eigenem Konto, laufender Sicherung und Start mit dem Rechner. Es ist ein einziges Archiv und noch nirgends veröffentlicht. So geht es, als `root`:

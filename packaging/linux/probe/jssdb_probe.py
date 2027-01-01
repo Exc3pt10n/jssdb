@@ -279,20 +279,25 @@ class Person:
     def __init__(self, place, name, password, stays=True):
         self.place, self.name, self.password, self.cookie = place, name, password, ''
         self.stays = stays  # signs in again when the session has ended
+        self.entering = threading.Lock()
 
-    def sign_in(self):
-        self.cookie = self.place.ask('POST', '/api/anmelden', [('name', self.name), ('passwort', self.password)])[1]
+    def sign_in(self, ended=''):
+        """Once, also if several tiles find out at the same time that the session has ended."""
+        with self.entering:
+            if self.cookie == ended:
+                self.cookie = self.place.ask('POST', '/api/anmelden', [('name', self.name), ('passwort', self.password)])[1]
 
     def ask(self, method, path, values=(), body=None, patience=120):
+        if not self.cookie:
+            self.sign_in()
+        used = self.cookie
         try:
-            if not self.cookie:
-                self.sign_in()
-            return self.place.ask(method, path, values, self.cookie, body, patience)[0]
+            return self.place.ask(method, path, values, used, body, patience)[0]
         except Refused as e:
             if e.status != 401 or not self.stays:
                 raise
         # A session ends after twelve hours. Nothing was done without one.
-        self.sign_in()
+        self.sign_in(used)
         return self.place.ask(method, path, values, self.cookie, body, patience)[0]
 
     def mask(self):
@@ -451,7 +456,7 @@ def remove(a):
     if not a.ja:
         fail("das löscht das Projekt '%s' mit allen Daten und Sicherungen. Mit --ja geschieht es" % name)
     subprocess.call(['systemctl', 'disable', '-q', '--now', 'jssdb@' + name])
-    as_account(['rm', '-rf', os.path.join(PROJECTS, name)] + [b for b in all_backups(name, True)])
+    as_account(['rm', '-rf', os.path.join(PROJECTS, name)] + all_backups(name, True) + all_series(name))
     os.remove('%s/%s.conf' % (SETTINGS, name))
     os.remove(a.zugang)
     say("'%s' ist gelöscht. Die Ergebnisse bleiben" % name)
@@ -686,6 +691,22 @@ def all_backups(name, unfinished=False):
     return sorted(f for f in found if re.match(r'^-\d{4}-\d\d-\d\d-\d{6}' + (r'(\.unfertig)?$' if unfinished else '$'), os.path.basename(f)[len(name):]))
 
 
+def all_series(name):
+    """Folders with the states that JSSDB saves every few minutes. There are several if the project was set up anew."""
+    found = glob.glob('%s/%s-laufend*' % (BACKUPS, glob.escape(name)))
+    return sorted(f for f in found if re.match(r'^-laufend(-\d+)?$', os.path.basename(f)[len(name):]))
+
+
+def all_points(name):
+    """These states, the oldest first."""
+    found = [p for s in all_series(name) for p in glob.glob(glob.escape(s) + '/staende/*.stand')]
+    return sorted((p for p in found if re.match(r'^\d{4}-\d\d-\d\d-\d{6}\.stand$', os.path.basename(p))), key=os.path.basename)
+
+
+def label(backup):
+    return ('Stand %s' if backup.endswith('.stand') else 'Sicherung %s') % os.path.basename(backup).replace('.stand', '')
+
+
 def made_at(backup):
     import calendar
     return calendar.timegm(time.strptime(re.search(r'\d{4}-\d\d-\d\d-\d{6}', os.path.basename(backup)).group(0), '%Y-%m-%d-%H%M%S'))
@@ -699,7 +720,11 @@ def try_backup(backup, config, truth, least=None, most=None):
         port = s.getsockname()[1]
     process = None
     try:
-        run([SERVER, 'app', 'wiederherstellen', backup, name])
+        if backup.endswith('.stand'):
+            moment = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(made_at(backup)))
+            run([SERVER, 'app', 'wiederherstellen', os.path.dirname(os.path.dirname(backup)), name, '--zeitpunkt', moment])
+        else:
+            run([SERVER, 'app', 'wiederherstellen', backup, name])
         process = subprocess.Popen(['runuser', '-u', 'jssdb', '--', '/opt/jssdb/aktuell/bin/jssdb', 'app', 'starten', name, '--port', str(port)], cwd=PROJECTS, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         place = Place({'adresse': 'http://127.0.0.1:%d' % port})
         for _ in range(600):
@@ -721,7 +746,7 @@ def try_backup(backup, config, truth, least=None, most=None):
             raise Wrong('die Sicherung hat den Stand von Lieferung %s, erwartet waren %s bis %s' % (g, least[2], most[3]))
         return g
     except Wrong as e:
-        raise Wrong('Sicherung %s: %s' % (os.path.basename(backup), e))
+        raise Wrong('%s: %s' % (label(backup), e))
     finally:
         if process is not None:
             try:
@@ -736,17 +761,19 @@ def try_backup(backup, config, truth, least=None, most=None):
 def try_backups(a):
     need_root()
     config = config_of(a)
-    found = all_backups(config['projekt'])
+    points = all_points(config['projekt'])
+    # Some of them, from the first to the last. There may be hundreds.
+    found = all_backups(config['projekt']) + sorted({points[i * (len(points) - 1) // 11] for i in range(12)} if points else [])
     if not found:
         fail("von '%s' gibt es in %s noch keine Sicherung" % (config['projekt'], BACKUPS))
     truth, bad = Truth(config['kunden']), 0
     for backup in found:
         try:
-            say('%s: in Ordnung, mit Lieferung %s' % (os.path.basename(backup), try_backup(backup, config, truth)))
+            say('%s: in Ordnung, mit Lieferung %s' % (label(backup), try_backup(backup, config, truth)))
         except Exception as e:
             bad += 1
             say('FEHLER: %s' % e)
-    say('%d Sicherungen wiederhergestellt und nachgerechnet, %d davon falsch' % (len(found), bad))
+    say('%d Sicherungen wiederhergestellt und nachgerechnet, %d davon falsch. Laufende Stände gibt es %d, geprüft sind höchstens 12' % (len(found), bad, len(points)))
     sys.exit(bad > 0)
 
 
@@ -754,14 +781,16 @@ def try_backups(a):
 
 class Watch:
     """Looks after the service: memory, restarts, messages, backups."""
-    def __init__(self, work, config, every, test_every):
-        self.work, self.config, self.every, self.test_every = work, config, every, test_every
+    def __init__(self, work, config, every, oldest_point, test_every):
+        self.work, self.config, self.every, self.oldest_point, self.test_every = work, config, every, oldest_point, test_every
         self.name = config['projekt']
         self.began = time.time()
         self.first = self.service()
         self.samples, self.restarts, self.limits, self.snapshots = [], 0, {}, []
-        self.old = set(all_backups(self.name))
-        self.made, self.tested, self.late, self.messages = set(), [], 0, []
+        self.old = set(all_backups(self.name) + all_points(self.name))
+        # The longest time without a new state, and the kinds that are late just now.
+        self.longest, self.late = 0, set()
+        self.made, self.tested, self.messages = set(), [], []
         self.last_pid = self.first[0]
         if not self.last_pid:
             fail("der Dienst jssdb@%s läuft nicht" % self.name)
@@ -815,7 +844,7 @@ class Watch:
         """Remember for each new backup what it has to hold, as soon as it begins."""
         now = time.time()
         self.snapshots = [s for s in self.snapshots if s[0] > now - 3600] + [(now, self.work.ledger.now())]
-        for path in all_backups(self.name, True):
+        for path in all_backups(self.name, True) + all_points(self.name):
             path = path.replace('.unfertig', '')
             if path in self.old or path in self.limits:
                 continue
@@ -825,22 +854,31 @@ class Watch:
             if after < len(at):
                 self.limits[path] = (self.snapshots[before][1], self.snapshots[after][1]) if before >= 0 else None
 
-    def newest(self):
-        found = all_backups(self.name)
-        return found[-1] if found else None
+    def look_for_late(self):
+        now, backups, points = time.time(), all_backups(self.name), all_points(self.name)
+        self.made |= set(backups + points) - self.old
+        ages = {}
+        for found, most, what in ((backups, self.every + 10, 'die letzte tägliche Sicherung'), (points, self.oldest_point, 'der letzte laufende Stand')):
+            ages[what] = now - max([self.began] + [made_at(b) for b in found[-1:]])
+            late = most > 0 and ages[what] > most * 60
+            if late and what not in self.late:
+                self.work.note('Sicherung', Noticed('%s ist älter als %d Minuten, obwohl Leute planen' % (what, most)))
+            (self.late.add if late else self.late.discard)(what)
+        self.longest = max(self.longest, ages['der letzte laufende Stand'])
 
-    def test_backup(self):
-        path = self.newest()
+    def test_backup(self, found):
+        """Try the newest of these, if that was not done yet. Says whether it was done now."""
+        path = found[-1] if found else None
         limits = self.limits.get(path)
         if path in self.tested or not limits:
             return False
-        say('Sicherung %s probeweise wiederherstellen' % os.path.basename(path))
+        say('%s probeweise wiederherstellen' % label(path))
         began = time.time()
         if self.work.attempt('Sicherung', lambda: try_backup(path, self.config, self.work.truth, *limits)) is not None:
-            self.work.times.add('Sicherung zurückholen', time.time() - began)
+            self.work.times.add('Stand zurückholen' if path.endswith('.stand') else 'Sicherung zurückholen', time.time() - began)
             self.tested.append(path)
-            # The limits of others are not needed any more.
-            self.limits = {p: l for p, l in self.limits.items() if p >= path}
+        # Older ones are not tried any more.
+        self.limits = {p: l if p in found[-1:] or p not in found else None for p, l in self.limits.items()}
         return True
 
     def read_messages(self):
@@ -848,22 +886,19 @@ class Watch:
         self.messages = [l for l in said.splitlines() if re.search('fehl|fehler|beschädigt|panick|abgestürzt|killed|core', l, re.I)]
 
     def keep(self):
-        next_sample = next_report = next_test = 0
+        next_sample = next_report = 0
+        next_test = {all_backups: 0, all_points: 0}
         while not self.work.stop.is_set():
             try:
                 now = time.time()
                 self.look_at_backups()
                 if now >= next_sample:
                     self.sample()
-                    self.made |= set(all_backups(self.name)) - self.old
-                    last = max([self.began] + [made_at(b) for b in all_backups(self.name)])
-                    if now - last > self.every * 60 + 600:
-                        self.late += 1
-                        if self.late == 1:
-                            self.work.note('Sicherung', Noticed('die letzte ist älter als %d Minuten' % (self.every + 10)))
+                    self.look_for_late()
                     next_sample = now + 60
-                if now >= next_test and self.test_backup():
-                    next_test = now + self.test_every * 3600
+                for kind in next_test:
+                    if now >= next_test[kind] and self.test_backup(kind(self.name)):
+                        next_test[kind] = now + self.test_every * 3600
                 if now >= next_report:
                     self.read_messages()
                     self.report(None)
@@ -875,6 +910,7 @@ class Watch:
     def report(self, ended):
         """Write the report. `ended` says whether all planned time has passed, None while it runs."""
         w, hours = self.work, (time.time() - self.began) / 3600
+        whole = lambda paths: sum(not p.endswith('.stand') for p in paths)
         grown = self.growth()
         faults = []
         if w.wrong:
@@ -896,8 +932,10 @@ class Watch:
             verdict = 'Läuft noch. ' + (verdict if not faults else 'BEFUND: ' + ', '.join(faults))
         out = [verdict, '', 'Begonnen %s, Stand %s, %.1f Stunden' % (time.strftime('%d.%m.%Y %H:%M', time.localtime(self.began)), time.strftime('%d.%m.%Y %H:%M'), hours),
                run(['/opt/jssdb/aktuell/bin/jssdb', 'version']).strip(),
-               '%d Eingaben bestätigt, %d Lieferungen geladen, %d Sicherungen gemacht, %d davon wiederhergestellt und nachgerechnet' % (
-                   w.ledger.confirmed, w.ledger.loads, len(self.made), len(self.tested))]
+               '%d Eingaben bestätigt, %d Lieferungen geladen' % (w.ledger.confirmed, w.ledger.loads),
+               '%d tägliche Sicherungen gemacht, %d davon wiederhergestellt und nachgerechnet' % (whole(self.made), whole(self.tested)),
+               '%d laufende Stände gemacht, %d davon wiederhergestellt und nachgerechnet, längster Abstand %.0f Minuten' % (
+                   len(self.made) - whole(self.made), len(self.tested) - whole(self.tested), self.longest / 60)]
         if grown:
             out.append('Speicher in der Mitte des Laufs %.0f MB, am Ende %.0f MB' % grown[:2])
         out += ['', 'Stunde   Speicher MB  höchstens  Threads  Dateien  Projekt MB  frei MB']
@@ -942,7 +980,7 @@ def long_run(a):
     if people > config['leute'] or people // 5 > PRODUCTS - 10:
         fail('so viele Nutzer gibt es nicht, höchstens %d' % min(config['leute'], (PRODUCTS - 10) * 5))
     if a.dienst:
-        more = ['--stunden', str(a.stunden), '--leute', str(people), '--laden-minuten', str(a.laden_minuten), '--sicherung-minuten', str(a.sicherung_minuten), '--pruefen-stunden', str(a.pruefen_stunden), '--pause', str(a.pause)]
+        more = ['--stunden', str(a.stunden), '--leute', str(people), '--laden-minuten', str(a.laden_minuten), '--sicherung-minuten', str(a.sicherung_minuten), '--stand-minuten', str(a.stand_minuten), '--pruefen-stunden', str(a.pruefen_stunden), '--pause', str(a.pause)]
         run(['systemd-run', '--unit', UNIT, '--collect', sys.executable, '-u', os.path.abspath(__file__), '--zugang', os.path.abspath(a.zugang), '--ergebnisse', os.path.abspath(a.ergebnisse), 'dauerlauf'] + more)
         say('Der Dauerlauf läuft jetzt im Hintergrund, auch wenn du dich abmeldest.\nStand zeigen: %s %s stand\nVorzeitig beenden: systemctl stop %s' % (sys.executable, os.path.abspath(__file__), UNIT))
         return
@@ -950,7 +988,7 @@ def long_run(a):
     place = Place(config)
     truth, ledger, chief = begin(place, config)
     work = Work(place, truth, ledger, results(a, 'dauerlauf'))
-    watch = Watch(work, config, a.sicherung_minuten, a.pruefen_stunden)
+    watch = Watch(work, config, a.sicherung_minuten, a.stand_minuten, a.pruefen_stunden)
     signal.signal(signal.SIGTERM, lambda *_: work.stop.set())
     signal.signal(signal.SIGINT, lambda *_: work.stop.set())
     say('%d Leute arbeiten %s Stunden lang. Ergebnisse: %s' % (people, a.stunden, work.folder))
@@ -1023,7 +1061,7 @@ def one_cut(a, number_, config, place, truth, ledger, folder):
     said, work.note = [], lambda what, e: (said.append((what, e)), work.stop.wait(0.2))
     # Sessions end with the process of the platform. Nobody goes on after that, or it would be unclear what was there.
     chief = Person(place, 'u0', config['passwort'], False)
-    chief.sign_in()
+    chief.sign_in(chief.cookie)
     confirmed, loads = ledger.confirmed, ledger.loads
     threads = start_people(work, config, a.leute, a.pause, shared=False, planners=1, stays=False)
 
@@ -1201,7 +1239,8 @@ def main():
     c.add_argument('--leute', type=int, default=0, help='0 heißt alle')
     c.add_argument('--pause', type=float, default=8, help='mittlere Sekunden zwischen zwei Klicks')
     c.add_argument('--laden-minuten', type=float, default=5)
-    c.add_argument('--sicherung-minuten', type=float, default=1440, help='so oft soll JSSDB selbst sichern')
+    c.add_argument('--sicherung-minuten', type=float, default=1440, help='so oft soll JSSDB ganz sichern')
+    c.add_argument('--stand-minuten', type=float, default=15, help='so alt darf der letzte laufende Stand werden, 0 ohne diese Prüfung')
     c.add_argument('--pruefen-stunden', type=float, default=6, help='so oft die neueste Sicherung probeweise wiederherstellen')
     c.add_argument('--dienst', action='store_true', help='im Hintergrund, auch nach dem Abmelden')
     command('stand', show, 'den neuesten Bericht zeigen')

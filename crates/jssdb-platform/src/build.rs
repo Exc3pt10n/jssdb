@@ -1602,7 +1602,6 @@ mod tests {
         std::fs::remove_dir_all(&path).unwrap();
     }
 
-    /// Large and small ones, some in the file and some in the log, also after rows are gone.
     #[test]
     fn a_file_is_read_again_only_if_it_has_changed() {
         let path = std::env::temp_dir().join(format!("jssdb-known-{}", std::process::id()));
@@ -1625,6 +1624,7 @@ mod tests {
         assert!(known_checksum(&path, String::new(), || Err("gone".into())).is_err());
     }
 
+    /// Large and small ones, some in the file and some in the log, also after rows are gone.
     #[test]
     fn deliveries_are_found_without_loading_columns() {
         let path = std::env::temp_dir().join(format!("jssdb-deliveries-{}", std::process::id()));

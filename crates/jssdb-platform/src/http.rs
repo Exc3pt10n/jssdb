@@ -3,7 +3,6 @@
 use crate::visitors::Visitor;
 use crate::web::{LOAD, SHIP, UPLOAD};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,13 +15,13 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 /// A connection that has to be done with reading or writing at some time.
 pub struct Hurried<'a> {
-    stream: &'a TcpStream,
+    visitor: &'a Visitor,
     until: Instant,
 }
 
 impl<'a> Hurried<'a> {
-    pub fn new(stream: &'a TcpStream) -> Hurried<'a> {
-        Hurried { stream, until: Instant::now() + PATIENCE }
+    pub fn new(visitor: &'a Visitor) -> Hurried<'a> {
+        Hurried { visitor, until: Instant::now() + PATIENCE }
     }
     pub fn restart(&mut self) {
         self.until = Instant::now() + PATIENCE;
@@ -35,18 +34,24 @@ impl<'a> Hurried<'a> {
 
 impl Read for Hurried<'_> {
     fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(self.left()?)?;
-        self.stream.read(to)
+        let mut stream = self.visitor.stream();
+        stream.set_read_timeout(self.left()?)?;
+        let n = stream.read(to)?;
+        if n > 0 {
+            self.visitor.has_spoken();
+        }
+        Ok(n)
     }
 }
 
 impl Write for Hurried<'_> {
     fn write(&mut self, from: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(self.left()?)?;
-        self.stream.write(from)
+        let mut stream = self.visitor.stream();
+        stream.set_write_timeout(self.left()?)?;
+        stream.write(from)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        self.visitor.stream().flush()
     }
 }
 
