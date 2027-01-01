@@ -25,6 +25,8 @@ jssdb app starten    verkauf                reports and planning in the browser,
 
 `vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. Run it again with another file and the same project to add tables, or to [extend those that are there](#new-files-for-a-model-that-is-there); `Merkmale` with the same name and type are shared.
 
+A planning is not created unless you ask for it with `--mit-planung`. Without, `vorschlag` shows the file that would be needed. If a file has one quantity and the price of one piece, but no amount, the table also gets their product as the `Kennzahl` `betrag`, and `vorschlag` asks whether it is right.
+
 It also looks for columns that mean the same under another name, such as `Kunde` in the orders and `Kunden-Nr` in the file of the customers, by comparing the values with those in the files of the project. If at least three values and nine tenths of the smaller set are equal and the names are similar, the column gets the name of the `Merkmal`, and `vorschlag` says so. If only the values or only the names speak for it, or two columns match the same `Merkmal`, it asks and says what to change. Not compared are `Kennzahlen`, dates, tables from databases (there only similar names lead to a question) and files with more than 100 MB altogether.
 
 `vorschlag` also looks for how rows hold and belong together. It goes by the values, whatever the columns are called, and asks where they could agree by chance:
@@ -144,7 +146,7 @@ If both are there on purpose, name the one in the `beschreibung` of the other an
 
 ### What nothing uses
 
-`pruefen` also hints at tables that nobody reads and at views without a report or planning, such as those left behind by a proposal. A table with a `beschreibung`, or named in that of another, is there on purpose. At most five are shown, and none before the model has a first report. Figures that are loaded but in no report yet are named in one line that is no hint: they can stay, and the next report can begin with them. `vorschlag` says which reports and plannings it only added as a suggestion.
+`pruefen` also hints at tables that nobody reads and at views without a report or planning, such as those left behind by a proposal. A table with a `beschreibung`, or named in that of another, is there on purpose. At most five are shown, and none before the model has a first report. Figures that are loaded but in no report yet are named in one line that is no hint: they can stay, and the next report can begin with them. `vorschlag` says which reports it only added as a suggestion.
 
 ## Files
 
@@ -239,7 +241,7 @@ kennzahlen:
 
 - `maximum`, `minimum` and `durchschnitt` look at every row. With a `merkmal`, the values are first summed for each of its values, for example over all warehouses of a day, and then the largest, smallest, average or last of these sums counts. `letzter` always needs one.
 - `letzter` takes the last value of the `merkmal` that has any value in the line. So each delivery should contain the whole stock, not only what changed.
-- `verschiedene` counts the values of the `merkmal` in the rows that have the figure at all, whatever it is. So let the SQL write `1 AS personen`. Rows without a value of the `merkmal` do not count.
+- `verschiedene` counts the values of the `merkmal` in the rows that have the figure at all, whatever it is. So let the SQL write `1 AS personen`. Rows without a value of the `merkmal` do not count. Where other figures of the same table have a value but none of the rows counts, the cell is 0, and so is a rate of it. Without any rows it stays empty.
 - Subtotals, nodes, `hoechstens`, tiles and formulas compute such figures from all rows behind a line, not from the lines above it. An average of whole numbers has 2 decimal places.
 - They cannot be planned or used with `kumuliert`. All tables of a `sicht` must say the same about a figure.
 
@@ -335,6 +337,8 @@ filter: {konto: {von: 6000, bis: 6999}, region: [Nord, West]}
 ```
 
 What does not meet it is not part of the planning: the form leaves it out of rows and sums, entries, functions and Excel files cannot write it, and **Ist-Werte übernehmen** does not copy it. Reports show only planned values that meet it, but all of the figures beside them. It holds for everybody, while `werte` of a role only limit what one person sees. Like rights it follows the `stammdaten` of today. Several plannings can share the `sicht`, such as one for costs and one for revenue, but each keeps its own values. A change of the filter deletes nothing.
+
+**Turn a planning off** with `aktiv: nein`. Then nobody finds it on the page or enters anything, whatever their role says. What was entered stays, and reports that name it under `plan` go on showing it. Without the line, or with `aktiv: ja`, everything is as before. The file must still be right, so `pruefen` goes on reading it.
 
 **The `merkmale` of a planning can change when it already has entries.** `vorschau` and the preview of `ausliefern` say what happens to them, and the next run does it:
 
@@ -545,7 +549,7 @@ sortierung: {nach: umsatz, richtung: aufsteigend, hoechstens: 10}
 ```
 
 - `sortierung` takes any figure in the report, also `umsatz plan` and those in `berechnet`, but no running sum, because that depends on the order itself. Values without a figure come last. With several `Merkmale` in the rows, each group stands where its own figure belongs, and its lines are sorted within it. With `spalten` the sum over all columns counts. With a structure there it means nothing, so say which column counts: `{nach: umsatz, spalte: vorjahr}`. That can be a computed one too, for example to see the largest changes first.
-- `hoechstens` keeps that many values of the first `Merkmal`. The others become one line `Übrige (12)`, so the sums still hold all of them, and formulas are computed for it as for a group. In an Excel file the first column is then text.
+- `hoechstens` keeps that many values of the first `Merkmal`. The others become one line `Übrige (12)`, so the sums still hold all of them, and formulas are computed for it as for a group. Charts leave that line out, because it would dwarf the others, and say so. In an Excel file the first column is then text.
 - Readers can choose the order and the number, too. A hierarchy in the rows keeps its own order.
 - Readers choose only from `zeilen`, `spalten` and `aufriss`. Everything else in the view stays closed to them, because a report by month may be meant to say nothing about single customers.
 - A filter counts for plan values too. Plannings beside a report must know all `Merkmale` in `aufriss` and `filter`.
@@ -567,6 +571,7 @@ The chart stands above the table, and readers can choose another one or none. Li
 
 - Each `Kennzahl` has a plot of its own, because amounts and prices do not share an axis. Plan values stand beside what they plan, on the same scale.
 - A click on a bar, column or point filters the report by what it stands for, in a tile as well, where it opens the report. On a phone the first touch shows the values and the second one filters. With the keyboard, the arrows go through the values and Enter filters. The back button of the browser undoes it.
+- The axis begins and ends at round numbers. Little on the other side of 0, less than a quarter of a step, gets no step of its own.
 - At most 8 series, the largest ones. The chart says so if there are more. Of a hierarchy it shows the uppermost level, and never sums.
 - Along the axis stand the values that the data has. A month without any rows leaves no gap.
 
@@ -595,7 +600,7 @@ With `als: zahl` a [structure](#lines-of-your-own) in the `spalten` gives one nu
 
 Every report of an overview must have the `Merkmale` in `filter` among its `zeilen`, `spalten` or `aufriss`. Otherwise a tile would silently show other numbers than its neighbours. The choice is in the address, and a tile takes it along to its report.
 
-The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. The title of a tile leads to its report. Tiles leave out the decimals of sums from 10,000 on, and the pointer shows them in full. If a report needs more than two charts, its tile shows one at a time, with a list of the figures to choose from.
+The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. The title of a tile leads to its report. Tiles leave out the decimals of sums from 10,000 on, and the pointer shows them in full. If the model names `nachkommastellen` for a figure, tiles always show that many. If a report needs more than two charts, its tile shows one at a time, with a list of the figures to choose from.
 
 ### Master data
 

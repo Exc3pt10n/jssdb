@@ -14,15 +14,16 @@ pub const BETWEEN_TIMES: &str = "for the time between two points in time write E
                                  or DATE_DIFF('hour', earlier, later), which counts how many hours have begun in between";
 
 /// Words that cannot be used as identifiers without quotes.
-const RESERVED: [&str; 34] = [
+const RESERVED: [&str; 36] = [
     "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "BY", "LIMIT", "AS", "ON", "JOIN",
     "INNER", "AND", "OR", "NOT", "IN", "IS", "NULL", "BETWEEN", "TRUE", "FALSE", "CAST", "ASC",
     "DESC", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "CROSS", "INTERVAL", "UNION", "ALL",
+    "INTERSECT", "EXCEPT",
 ];
 /// Also reserved: they start or join constructs that are not implemented.
-const UNSUPPORTED: [&str; 32] = [
+const UNSUPPORTED: [&str; 30] = [
     "LEFT", "RIGHT", "FULL", "OUTER", "NATURAL", "ASOF", "SEMI", "ANTI", "POSITIONAL",
-    "LATERAL", "USING", "DISTINCT", "ANY", "SOME", "INTERSECT", "EXCEPT", "OFFSET",
+    "LATERAL", "USING", "DISTINCT", "ANY", "SOME", "OFFSET",
     "FETCH", "WITH", "WINDOW", "OVER", "FILTER", "QUALIFY", "ILIKE", "SIMILAR",
     "GLOB", "EXISTS", "VALUES", "COLLATE", "TABLESAMPLE", "ISNULL", "NOTNULL",
 ];
@@ -84,6 +85,9 @@ pub enum Input {
     Subquery(Rc<Select>),
     /// The rows of all parts. Repeated rows of the first `distinct` parts together are dropped.
     Union { parts: Vec<Select>, distinct: usize },
+    /// The rows of the first part that are in every other one, or in none if `except`. Each once, or
+    /// with `all` as often as in the part that has it least, or as it is left over.
+    Compared { parts: Vec<Select>, except: bool, all: bool },
     /// Defined by WITH RECURSIVE.
     Recursive(Rc<Recursive>),
     /// In the second part of such a definition, with its number: the rows that the last round added.
@@ -1096,20 +1100,73 @@ impl Parser<'_> {
         Ok(columns)
     }
 
-    /// Parts joined by UNION, and what applies to all of them.
+    /// What follows a word that joins queries: whether repeated rows stay.
+    fn all(&mut self) -> bool {
+        let all = self.word("ALL");
+        if !all {
+            self.word("DISTINCT");
+        }
+        all
+    }
+
+    /// `first INTERSECT [ALL] part ...` or `first EXCEPT [ALL] part ...`, as long as the same words follow.
+    fn compared(&mut self, first: Select, pos: usize, except: bool) -> Res<Select> {
+        let word = if except { "EXCEPT" } else { "INTERSECT" };
+        let part = |p: &mut Self| if except { p.intersection() } else { p.part() };
+        self.need_word(word)?;
+        let all = self.all();
+        let mut parts = vec![first, part(self)?.0];
+        while self.is_word(word) && all == matches!(self.tokens.get(self.at + 1).map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("ALL")) {
+            self.advance();
+            self.all();
+            parts.push(part(self)?.0);
+        }
+        Ok(Select::all_of(Input::Compared { parts, except, all }, pos))
+    }
+
+    /// Parts joined by INTERSECT, which binds tighter than UNION and EXCEPT, and whether it is one in parentheses.
+    fn intersection(&mut self) -> Res<(Select, bool)> {
+        let pos = self.pos();
+        let before = std::mem::replace(&mut self.deepest, self.depth);
+        let (mut s, mut enclosed) = self.part()?;
+        while self.is_word("INTERSECT") {
+            s = self.compared(s, pos, false)?;
+            self.deeper()?;
+            enclosed = false;
+        }
+        self.deepest = self.deepest.max(before);
+        Ok((s, enclosed))
+    }
+
+    /// Put one more query around all that was read since `deepest` was set to `depth`. That
+    /// nests them without recursion in the parser.
+    fn deeper(&mut self) -> Res<()> {
+        self.deepest += 1;
+        if self.deepest > MAX_DEPTH { too_large(self.pos(), format!("nested deeper than {MAX_DEPTH} levels")) } else { Ok(()) }
+    }
+
+    /// Parts joined by UNION, INTERSECT and EXCEPT, and what applies to all of them.
     fn union(&mut self) -> Res<Select> {
         let pos = self.pos();
-        let (first, enclosed) = self.part()?;
+        let outside = std::mem::replace(&mut self.deepest, self.depth);
+        let (first, mut enclosed) = self.intersection()?;
         let (mut parts, mut distinct) = (vec![first], 0);
-        while self.word("UNION") {
-            let all = self.word("ALL");
-            if !all {
-                self.word("DISTINCT");
+        loop {
+            if self.word("UNION") {
+                let all = self.all();
+                parts.push(self.intersection()?.0);
+                // It drops what earlier ones have kept.
+                distinct = if all { distinct } else { parts.len() };
+            } else if self.is_word("EXCEPT") {
+                let before = if parts.len() > 1 { Select::all_of(Input::Union { parts, distinct }, pos) } else { parts.remove(0) };
+                (parts, distinct) = (vec![self.compared(before, pos, true)?], 0);
+                self.deeper()?;
+                enclosed = false;
+            } else {
+                break;
             }
-            parts.push(self.part()?.0);
-            // It drops what earlier ones have kept.
-            distinct = if all { distinct } else { parts.len() };
         }
+        self.deepest = self.deepest.max(outside);
         let tail = ["ORDER", "LIMIT", "OFFSET"].into_iter().any(|w| self.is_word(w));
         let mut s = if parts.len() > 1 {
             Select::all_of(Input::Union { parts, distinct }, pos)
@@ -1167,7 +1224,7 @@ impl Parser<'_> {
             let input = Input::Table(crate::ONE_ROW.into());
             from.push(Source { input, name: None, columns: vec![], pos: at, on: None, join: Join::Inner });
         } else {
-            if matches!(self.tok(), Tok::End | Tok::Sym(";" | ")")) || self.is_word("UNION") {
+            if matches!(self.tok(), Tok::End | Tok::Sym(";" | ")")) || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| self.is_word(w)) {
                 return unsupported(at, "SELECT without FROM");
             }
             self.need_word("FROM")?;

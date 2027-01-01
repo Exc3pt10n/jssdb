@@ -162,7 +162,10 @@ pub fn report((old, old_files): (&Project, &Files), (new, new_files): (&Project,
         let (x, y) = (plain(&a.traits), plain(&b.traits));
         let only = |one: &[&str], other: &[&str]| one.iter().filter(|t| !other.contains(t)).copied().collect::<Vec<_>>().join(", ");
         let parts = [("neu", only(&y, &x)), ("entfernt", only(&x, &y))].into_iter().filter(|p| !p.1.is_empty());
-        let parts: Vec<_> = parts.map(|(word, all)| format!("{word} bei 'merkmale' {all}")).collect();
+        let mut parts: Vec<_> = parts.map(|(word, all)| format!("{word} bei 'merkmale' {all}")).collect();
+        if a.off != b.off {
+            parts.push(if b.off { "abgeschaltet. Was dort eingegeben wurde, bleibt gespeichert, und Berichte zeigen es weiter" } else { "wieder eingeschaltet" }.into());
+        }
         if !parts.is_empty() {
             line(What::Planning, name, &parts.join("; "));
             changed.push(Part::new(What::Planning, name));

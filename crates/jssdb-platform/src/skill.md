@@ -34,13 +34,13 @@ Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app st
    - Verlauf: `zeilen: [monat]` und `diagramm: linien`
    - Vergleich: `zeilen: [produktgruppe]` und `diagramm: balken`, ab 10 Balken mit `sortierung`
 8. In die Übersicht: oben eine Kachel `als: zahl, breite: ganz, titel: Gesamt`, darunter die Diagramme. Gib jedem Bericht einen kurzen `titel` und jeder Kennzahl `bezeichnung` und `einheit`.
-9. Lösche vorgeschlagene Berichte und Planungen, die niemand wollte, solange noch keine Daten geladen sind.
+9. Lösche vorgeschlagene Berichte, die niemand wollte, solange noch keine Daten geladen sind. Lege Planungen nur an, wenn der Nutzer planen will.
 10. Nach dem Laden: Vergleiche die Zeile `Gesamt` aus `jssdb app bericht` mit einer Summe, die du aus der Quelldatei rechnest. Nenne dem Nutzer beide und `jssdb app starten .`, das die Seite öffnet.
 
 ## Dateien
 
 Jede Datei heißt wie das, was sie beschreibt. Namen bestehen aus Kleinbuchstaben ohne Umlaute, Ziffern und `_`.
-Typen: `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt`, `ja_nein`. Für Geld `dezimal`, nie `gleitkomma`. Nummern wie `0010` sind `text`. `nachkommastellen: 1` neben `typ` rundet nur die Anzeige.
+Typen: `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt`, `ja_nein`. Für Geld `dezimal`, nie `gleitkomma`. Nummern wie `0010` sind `text`. `nachkommastellen: 1` neben `typ` rundet nur die Anzeige. Kacheln mit `als: zahl` lassen ab 10.000 die Nachkommastellen weg. Will der Nutzer sie sehen, schreib `nachkommastellen: 2` an die Kennzahl.
 
 **Merkmal:** wonach man Werte unterscheidet, einmal für alle Tabellen.
 
@@ -237,7 +237,7 @@ filter:                      # freiwillig: gilt immer
 plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
   absatzplanung: [plan]
 abweichung: ja               # freiwillig: Ist minus Plan
-sortierung: {nach: menge, richtung: absteigend, hoechstens: 10}   # freiwillig; der Rest wird die Zeile "Übrige"
+sortierung: {nach: menge, richtung: absteigend, hoechstens: 10}   # freiwillig; der Rest wird die Zeile "Übrige", im Diagramm fehlt sie
 berechnet:                   # freiwillig: rechnet mit den Summen des Berichts
   erreicht: {formel: 100 * menge / menge.plan, nachkommastellen: 1, einheit: "%", bezeichnung: Planerfüllung}
   menge_kumuliert: {kumuliert: menge}   # über die Spalten, sonst über das letzte Merkmal der Zeilen

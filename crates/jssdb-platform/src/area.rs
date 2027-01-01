@@ -203,7 +203,7 @@ pub fn put(p: &Project, s: &mut Suggestion, area: Option<&str>) {
         file.starts_with(TABLES.0) && (masters.iter().any(|m| m == name) || joined.iter().any(|q| q.contains(&format!("\"{name}\""))))
     };
     let mut kept = Vec::new();
-    for (file, text) in s.files.iter_mut().filter(|f| f.0.ends_with(".yaml") && !f.0.starts_with(TRAITS.0)) {
+    for (file, text) in s.files.iter_mut().chain(&mut s.planning).filter(|f| f.0.ends_with(".yaml") && !f.0.starts_with(TRAITS.0)) {
         if stays(file) {
             kept.push(file.clone());
         } else {

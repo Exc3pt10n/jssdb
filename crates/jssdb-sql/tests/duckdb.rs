@@ -454,19 +454,22 @@ impl Gen<'_> {
         let items: Vec<_> = items.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
         format!("SELECT {}{} FROM {from}{tail}", if distinct { "DISTINCT " } else { "" }, items.join(", "))
     }
-    /// Several queries joined by UNION, their columns having kinds of types that mix.
+    /// Several queries joined by UNION, INTERSECT and EXCEPT, their columns having kinds of types that mix.
     fn union(&mut self) -> String {
         let kinds: Vec<_> = (0..1 + self.r.below(3)).map(|_| self.r.below(5)).collect();
         let parts = 2 + self.r.below(3);
         let mut sql = String::new();
+        let words = [" UNION ", " UNION ALL ", " UNION DISTINCT ", " INTERSECT ", " INTERSECT ALL ", " EXCEPT ", " EXCEPT ALL "];
+        let words: Vec<_> = (0..=parts).map(|i| if i == 0 || i == parts { "" } else { self.r.pick(&words) }).collect();
         for i in 0..parts {
+            // It comes first, so nothing else would decide the type of a NULL.
+            let typed = i == 0 || words[i..i + 2].iter().any(|w| w.contains("INTERSECT"));
             let from = self.from();
             let items: Vec<_> = kinds
                 .iter()
                 .enumerate()
                 .map(|(c, kind)| {
-                    // Not in the first two parts alike, so that some part decides the type.
-                    if i > 0 && self.r.below(8) == 0 {
+                    if !typed && self.r.below(8) == 0 {
                         return format!("NULL AS c{c}");
                     }
                     let e = match (kind, self.r.below(3)) {
@@ -489,9 +492,7 @@ impl Gen<'_> {
                 let all: Vec<_> = (1..=kinds.len()).map(|i| i.to_string()).collect();
                 part = format!("({part} ORDER BY {} LIMIT {})", all.join(", "), self.r.below(20));
             }
-            if i > 0 {
-                sql += self.r.pick(&[" UNION ", " UNION ALL ", " UNION DISTINCT "]);
-            }
+            sql += words[i];
             sql += &part;
         }
         match self.r.below(4) {

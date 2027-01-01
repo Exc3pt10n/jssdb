@@ -587,6 +587,8 @@ pub struct Planning {
     pub dropped: Vec<(String, usize)>,
     /// What entries from before a `Merkmal` was there get for it.
     pub earlier: Vec<(String, usize, jssdb_types::Value)>,
+    /// Nobody sees it or enters anything. What was entered stays, also in the reports that show it.
+    pub off: bool,
     pub line: usize,
 }
 
@@ -598,6 +600,8 @@ pub struct Computed {
     pub unit: Option<String>,
     /// Decimal places, for formulas.
     pub places: u8,
+    /// Whether the model names them, so that people want to see them.
+    pub exact: bool,
     pub how: How,
     pub line: usize,
 }
@@ -951,6 +955,14 @@ impl Project {
         of_tables.chain(v.query.iter().flat_map(|q| &q.measures)).collect()
     }
 
+    /// Whether two `Kennzahlen` of a view come from the same rows, so that a value of one says that the
+    /// other one was looked for, too.
+    pub fn together(&self, view: &str, a: &str, b: &str) -> bool {
+        let both = |fields: &[Field]| [a, b].iter().all(|n| fields.iter().any(|f| f.name == *n));
+        let Some(v) = self.views.get(view) else { return false };
+        v.tables.iter().filter_map(|(t, _)| self.tables.get(t)).any(|t| both(&t.fields)) || v.query.iter().any(|q| both(&q.measures))
+    }
+
     /// The `Merkmal` whose values and `Stammdaten` this one shares because of `attribut`, or the name itself.
     pub fn refers<'a>(&'a self, name: &'a str) -> &'a str {
         let next = |n: &&'a str| self.traits.get(*n)?.attribute.as_ref().map(|a| a.field.0.as_str());
@@ -1295,6 +1307,7 @@ impl Reader<'_> {
                     continue;
                 }
             };
+            let exact = inner.get("nachkommastellen").is_some();
             let places = inner.text("nachkommastellen").map_or(Some(2), |(t, line)| {
                 let n = t.parse().ok().filter(|n| *n <= 6);
                 if n.is_none() || matches!(how, How::Running(_)) {
@@ -1304,7 +1317,7 @@ impl Reader<'_> {
             });
             let label = inner.text("bezeichnung").map_or(name.clone(), |t| t.0);
             let unit = inner.text("einheit").map(|t| t.0).or_else(|| matches!(how, How::Share { .. }).then(|| "%".into()));
-            out.push(Computed { name, label, unit, places: places.unwrap_or(2), how, line });
+            out.push(Computed { name, label, unit, places: places.unwrap_or(2), exact, how, line });
         }
         out
     }
@@ -2009,7 +2022,7 @@ impl Project {
             Some(Overview { title: r.title("uebersicht"), tiles: r.tiles(), filters: r.list("filter"), any_day, line: r.line })
         })?;
         p.plannings = each(root, PLANNINGS, (&mut problems, &mut belongs), |r| {
-            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "struktur", "filter", "zeigen", "planen", "titel", "freigabe", "entfallen", "bisher"]);
+            r.only(&["planung", "basis", "merkmale", "kennzahl", "versionen", "szenarien", "hierarchie", "struktur", "filter", "zeigen", "planen", "titel", "freigabe", "entfallen", "bisher", "aktiv"]);
             let (traits, versions) = (r.required_list("merkmale"), r.required_list("versionen"));
             for (v, line) in &versions {
                 if v == "ist" {
@@ -2038,6 +2051,7 @@ impl Project {
                 r.problem(*line, format!("'{t}' steht auch in 'merkmale', kann also nicht entfallen"));
             }
             let earlier = r.earlier(&traits, &p.traits);
+            let off = r.one_of("aktiv", &[("ja", false), ("nein", true)]).unwrap_or(false);
             let (structure, mut filters) = (r.text("struktur"), r.filters());
             if let Some((s, line)) = structure.as_ref().and_then(|(s, line)| Some((p.structures.get(s)?, line))) {
                 filters.extend(s.scope.iter().map(|(t, _, l)| (t.clone(), *line, l.clone())));
@@ -2053,7 +2067,7 @@ impl Project {
                     r.problem(*line, "'planen' muss innerhalb von 'zeigen' liegen, sonst wäre nicht zu sehen, was geplant wird");
                 }
             }
-            Some(Planning { title: r.title("planung"), filters, structure, shown, open, dropped, earlier, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
+            Some(Planning { title: r.title("planung"), filters, structure, shown, open, dropped, earlier, off, view: view?, traits, measure: measure?, versions, scenarios, approval, hierarchy: r.text("hierarchie"), line: r.line })
         })?;
         p.functions = each(root, FUNCTIONS, (&mut problems, &mut belongs), |r| {
             r.only(&["funktion", "planung", "bezeichnung", "eingaben", "aus"]);

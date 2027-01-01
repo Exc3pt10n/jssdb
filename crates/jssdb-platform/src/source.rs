@@ -130,6 +130,8 @@ const PLACE_ROWS: usize = 5000;
 
 /// What somebody sees who wants to know what a file is like.
 pub struct Look {
+    /// The name of the file as somebody wrote it, without its ending.
+    stem: String,
     bytes: Vec<u8>,
     /// If the file is large, how many of the bytes come from its beginning. The others are lines from later places.
     first: Option<usize>,
@@ -148,7 +150,8 @@ impl Look {
         let wrong = |e: std::io::Error| e.to_string();
         let mut file = File::open(path).map_err(wrong)?;
         let size = file.metadata().map_err(wrong)?.len();
-        let mut look = Look { bytes: Vec::new(), first: None, records: None, size };
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let mut look = Look { stem, bytes: Vec::new(), first: None, records: None, size };
         match kind(&path.to_string_lossy()) {
             Kind::Csv if size > whole => {
                 let step = (size - PLACE_BYTES.min(size)) / (PLACES - 1);
@@ -185,6 +188,10 @@ impl Look {
         }
         file.read_to_end(&mut look.bytes).map_err(wrong)?;
         Ok(look)
+    }
+
+    pub fn stem(&self) -> &str {
+        &self.stem
     }
 
     /// Whether this is everything.

@@ -52,7 +52,6 @@ Beginne mit der Datei, in der etwas geschieht: Mieten, Aufträge, Buchungen. Dan
 $ jssdb app vorschlag wohnen wohnen/daten/Mieten_2026.csv
 Angelegt:
   berichte/mieten_bericht.yaml
-  planungen/mieten_planung.yaml
 Bitte klären, bevor Daten geladen werden:
   2. Eine Zeile ist eindeutig durch: faellig_am, wohnung. Kommt sie noch einmal, ersetzt sie die alte. Stimmt das?
 $ jssdb app vorschlag wohnen wohnen/daten/Wohnungen.csv
@@ -85,7 +84,7 @@ diagramm: {art: balken, kennzahlen: [rueckstand]}
 
 ```console
 $ jssdb app pruefen wohnen
-In Ordnung: 9 Merkmale, 3 Rohdaten, 3 Tabellen, 1 Sichten, 2 Berichte, 0 Übersichten, 1 Planungen
+In Ordnung: 9 Merkmale, 3 Rohdaten, 3 Tabellen, 1 Sichten, 2 Berichte, 0 Übersichten, 0 Planungen
 $ jssdb app ausfuehren wohnen
 mieten: 8 Zeilen (neu), neu berechnet
 Gespeichert.

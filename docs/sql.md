@@ -29,7 +29,7 @@ SELECT [DISTINCT] expr [[AS] name], *, table.*
 FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
 , ... | CROSS JOIN ... | [INNER] JOIN ... ON condition | LEFT | RIGHT | FULL [OUTER] JOIN ... ON condition
 WHERE, GROUP BY, HAVING
-UNION [ALL] SELECT ...
+UNION | INTERSECT | EXCEPT [ALL] SELECT ...
 ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
 LIMIT n [OFFSET m]
 ```
@@ -71,7 +71,7 @@ LIMIT n [OFFSET m]
   with `UNION ALL` such a query fails after 10,000 rounds.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
-Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, other window functions and frames, other scalar
+Everything else is an error. Notably missing: `DISTINCT ON`, other window functions and frames, other scalar
 functions, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`, which only [clients of PostgreSQL](postgres.md) can use.
 Tables can be written as `public.name`, but there are no other schemas.
 
@@ -335,6 +335,12 @@ input is read once for each.
 the results of a `CASE` do; a plain `NULL` adopts that of the others. Parts are joined from left to right, so `UNION`
 drops repeated rows of everything before it, and a later `UNION ALL` adds its rows whatever they are. `ORDER BY` and `LIMIT` at the end
 apply to the whole and know only its output columns. A part in parentheses can have its own.
+
+**INTERSECT** keeps the rows that are in every part, **EXCEPT** those of the first part that are in no other one. NULLs count
+as equal, so this is also the short way to compare two tables. Each row comes once. With `ALL`, a row that is a times on the left and b times
+on the right comes min(a, b) times from `INTERSECT ALL` and a - b times from `EXCEPT ALL`. Types and names are found as for
+`UNION`. `INTERSECT` binds tighter than the other two, which go from left to right. All parts are grouped
+together, and `ALL` sorts each one before, which took four times as long with 3M rows in each of two parts.
 
 **GROUP BY** takes an expression, a position, or an output alias. A bare name that is both
 a column and the alias of a different expression is rejected as ambiguous.
