@@ -75,6 +75,8 @@ Windows, including the comparison with DuckDB and loading from PostgreSQL. The c
 If the platform or the command line changes, a second workflow uses its pages in a real browser. How to run
 these tests is in [platform.md](docs/platform.md#testing-the-pages). They cover Chromium only.
 
+Every day, and when a library changes, a third one looks for [known vulnerabilities](SECURITY.md#vulnerabilities-in-libraries) in the libraries.
+
 ## Documentation
 
 [Architecture](docs/architecture.md) ·
@@ -96,6 +98,10 @@ these tests is in [platform.md](docs/platform.md#testing-the-pages). They cover 
 [Decisions](docs/decisions.md) ·
 [Research](docs/research.md) ·
 [Roadmap](docs/roadmap.md)
+
+## Security
+
+How to report a vulnerability in confidence: [SECURITY.md](SECURITY.md).
 
 ## License
 
