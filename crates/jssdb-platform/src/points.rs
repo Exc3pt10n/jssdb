@@ -914,27 +914,41 @@ fn read_all(from: &mut dyn Read, out: &mut dyn FnMut(&[u8]) -> Result<(), String
     }
 }
 
-/// Visit everything in a project: folders without a path, files with one.
+/// Visit everything in a project: folders without a path, files with one. A file that is replaced while a big folder is
+/// listed can be missing in the list, so list it again until there is nothing new. If new ones come all the time, the next
+/// point has them.
 #[allow(clippy::type_complexity)]
 fn files(dir: &Path, prefix: &str, left_out: &[PathBuf], visit: &mut dyn FnMut(String, Option<PathBuf>) -> Result<(), String>) -> Result<(), String> {
-    for path in entries(dir)?.unwrap_or_default() {
-        if left_out.contains(&path) {
-            continue;
-        }
-        let name = path.file_name().and_then(|n| n.to_str()).map(|n| format!("{prefix}{n}")).filter(|n| stays_inside(n));
-        let name = name.ok_or_else(|| failed(&path, &"lässt sich wegen seines Namens nicht sichern. Benenne die Datei um"))?;
-        let kind = match fs::metadata(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound && fs::symlink_metadata(&path).is_err() => continue,
-            m => m.map_err(|e| failed(&path, &e))?,
-        };
-        if kind.is_dir() {
-            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
-                return Err(failed(&path, &"Verknüpfungen auf Ordner werden nicht gesichert. Lege den Ordner selbst in das Projekt"));
+    let mut seen = HashSet::new();
+    for _ in 0..100 {
+        let mut again = false;
+        for path in entries(dir)?.unwrap_or_default() {
+            if left_out.contains(&path) || seen.contains(&path) {
+                continue;
             }
-            visit(name.clone(), None)?;
-            files(&path, &format!("{name}/"), left_out, visit)?;
-        } else {
-            visit(name, Some(path))?;
+            let name = path.file_name().and_then(|n| n.to_str()).map(|n| format!("{prefix}{n}")).filter(|n| stays_inside(n));
+            let name = name.ok_or_else(|| failed(&path, &"lässt sich wegen seines Namens nicht sichern. Benenne die Datei um"))?;
+            let kind = match fs::metadata(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound && fs::symlink_metadata(&path).is_err() => {
+                    again = true;
+                    continue;
+                }
+                m => m.map_err(|e| failed(&path, &e))?,
+            };
+            if kind.is_dir() {
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+                    return Err(failed(&path, &"Verknüpfungen auf Ordner werden nicht gesichert. Lege den Ordner selbst in das Projekt"));
+                }
+                visit(name.clone(), None)?;
+                files(&path, &format!("{name}/"), left_out, visit)?;
+            } else {
+                visit(name, Some(path.clone()))?;
+            }
+            seen.insert(path);
+            again = true;
+        }
+        if !again {
+            break;
         }
     }
     Ok(())
