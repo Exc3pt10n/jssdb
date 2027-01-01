@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime};
 mod buckets;
 mod gather;
 mod repeated;
+pub use repeated::adds_up;
 pub mod stream;
 pub mod testdata;
 
@@ -252,7 +253,7 @@ fn base_rows(bases: &Bases) -> Vec<Vec<Value>> {
 fn definition(t: &Table, schema: &[Field]) -> String {
     let columns: Vec<_> = t.fields.iter().map(|f| (&f.heading, f.update)).collect();
     let rules: Vec<_> = t.rules.iter().map(|r| (&r.name, &r.condition, r.warn)).collect();
-    let mut text = format!("{RULES} {:?} {:?} {schema:?} {columns:?} {rules:?} {}", t.kind, (t.format, &t.part, t.sort_out), t.sql.1);
+    let mut text = format!("{RULES} {:?} ({:?}, {}, {:?}) {schema:?} {columns:?} {rules:?} {}", t.kind, t.format, t.part.print(), t.sort_out, t.sql.1);
     if let Some(o) = &t.origin {
         // How far to go back changes nothing in what is there.
         text += &format!(" {:?}", (&o.source, &o.sql.1, o.since.as_ref().map(|s| &s.field)));
@@ -791,17 +792,31 @@ fn deliver(p: &Project, t: &Table, file: Found) -> Result<Delivered, String> {
     let state = state(&path).map_err(wrong)?;
     let content = match source::kind(&file.name) {
         // Excel writes other bytes each time it saves. What counts is the content of the sheet.
-        source::Kind::Excel => known_checksum(&path, format!("{:?}", (&t.part, t.format)), || {
-            let bytes = std::fs::read(&path).map_err(wrong)?;
-            let (lines, _) = source::lines(&file.name, &bytes, &t.part, &t.format).map_err(|e| format!("{}: {e}", file.name))?;
-            Ok(checksum(format!("{:?}", lines.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes()))
-        }),
+        source::Kind::Excel => sheets_checksum(&path, &file.name, &t.part, &t.format),
         _ => known_checksum(&path, String::new(), || file_checksum(&path).map_err(wrong)),
     }?;
     // Under another name the same content means something else.
     let named = t.fields.iter().any(|f| f.from_name);
     let sum = if named { named_sum(&content, &file.star) } else { content.clone() };
     Ok(Delivered { file, path, state, sums: [sum, content] })
+}
+
+fn sheets_checksum(path: &Path, name: &str, part: &source::Part, format: &csv::Format) -> Result<String, String> {
+    known_checksum(path, format!("{:?}", (part, format)), || {
+        let bytes = std::fs::read(path).map_err(|e| format!("{name}: nicht lesbar: {e}"))?;
+        let (lines, _) = source::lines(name, &bytes, part, format).map_err(|e| format!("{name}: {e}"))?;
+        Ok(checksum(format!("{:?}", lines.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes()))
+    })
+}
+
+/// Which delivery a workbook was when the table read fewer of its sheets. Without this, its rows would be there twice.
+fn with_fewer_sheets(d: &Delivered, t: &Table, known: &[(Range<usize>, i64, String)]) -> Option<i64> {
+    let named = t.fields.iter().any(|f| f.from_name);
+    let sum = |part: source::Part| {
+        let content = sheets_checksum(&d.path, &d.file.name, &part, &t.format).ok()?;
+        Some(if named { named_sum(&content, &d.file.star) } else { content })
+    };
+    t.part.before().into_iter().filter_map(sum).find_map(|sum| known.iter().find(|k| k.2 == sum).map(|k| k.1))
 }
 
 /// A file that has everything takes the place of all that came before. Of several the last one counts.
@@ -914,6 +929,7 @@ fn load_delivery(
         let d = deliver(p, t, file)?;
         let named = |sum: &String| known.iter().find(|k| k.2 == *sum).map(|k| k.1);
         let same = if same_model { None } else { before_change(&d, &known, &there) }.or_else(|| named(&d.sums[0]));
+        let same = same.or_else(|| if same_model || !t.part.told { None } else { with_fewer_sheets(&d, t, &known).filter(|n| !there.contains_key(n)) });
         if let Some(number) = same {
             there.insert(number, (!same_model).then_some(d));
         } else if sums.insert(d.sums[0].clone()) {
@@ -1496,6 +1512,10 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
         if let Some(t) = p.tables.get(&c.table) {
             c.warnings.extend(crate::allowed::warnings(p, &c.table, t, &db)?);
         }
+    }
+    let changed = changes.iter().filter(|c| !matches!(c.what, What::Nothing)).map(|c| c.table.clone()).collect();
+    for (table, text) in crate::overlap::warnings(p, &changed, &db) {
+        changes.iter_mut().filter(|c| c.table == table).for_each(|c| c.warnings.push(text.clone()));
     }
     let (mut comments, mut moved) = (review::all_comments(&db), false);
     for (name, plan) in &p.plannings {

@@ -19,7 +19,7 @@ function forecastChart(f, [keys, , , , known, coming, low, high]) {
   if (low) lines.push(["untere Grenze", [...gap, ...low]], ["obere Grenze", [...gap, ...high]]);
   const title = [f.kennzahl, ...keys].join(" · ");
   return chart("linien", "prognose", {
-    zeilen: [""], spalte: "Zeitraum", werte: [...f.bisher, ...f.kommend], kennzahlen: [title], achsen: [0], hierarchie: null, struktur: false,
+    zeilen: [""], spalte: "Zeitraum", werte: [...f.bisher, ...f.kommend], kennzahlen: [title], achsen: [0], hierarchie: null, struktur: false, uebrige: null,
     daten: lines.map(([name, cells]) => [[name], cells, false]),
   });
 }
