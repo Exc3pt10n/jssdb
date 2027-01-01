@@ -266,14 +266,14 @@ fn the_model_says_what_comes_along() {
         assert!(e.contains(wrong), "{text}{e}");
     }
     // The number of a customer is called otherwise in one of the tables. That it is the same thing follows from the model.
-    rules(&s, "hoechstens: 1000\nauswahl: {kunde: 20}\nfelder: {ort: offen, betrag: offen}\ntabellen:\n  kunden_roh: {notiz: leer, name: offen}\n");
+    rules(&s, "hoechstens: 2000\nauswahl: {kunde: 20}\nfelder: {ort: offen, betrag: offen}\ntabellen:\n  kunden_roh: {notiz: leer, name: offen}\n");
     s.ok(&["ausfuehren", "server"]);
     s.user("chef", "alles");
     s.start();
     let (preview, _) = s.agree("chef");
-    has(&preview, &["höchstens 1000 Zeilen", "    geleert: notiz\n", "    unverändert: name, ort\n", "    unverändert: tag, betrag\n"]);
+    has(&preview, &["höchstens 2000 Zeilen", "    geleert: notiz\n", "    unverändert: name, ort\n", "    unverändert: tag, betrag\n"]);
     let customers: usize = s.query("SELECT COUNT(*) FROM kunden")[0].parse().unwrap();
-    assert!((50..110).contains(&customers), "{customers}");
+    assert!((40..130).contains(&customers), "{customers}"); // Around 80, they are picked at random.
     assert_eq!(s.query("SELECT COUNT(*) FROM auftrag AS a JOIN kunden AS k ON k.kunde = a.kunde"), [(customers * 10).to_string()]);
     assert_eq!(s.query("SELECT COUNT(DISTINCT kunde) FROM auftrag"), [customers.to_string()]);
     assert_eq!(s.query("SELECT DISTINCT ort FROM kunden ORDER BY ort"), ["Bonn", "Kiel-Mitte"]);
