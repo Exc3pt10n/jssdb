@@ -23,7 +23,8 @@ use std::io::{ErrorKind, Read};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 mod buckets;
 mod gather;
@@ -312,31 +313,26 @@ type Deliveries = Vec<(Range<usize>, i64, String)>;
 /// Rows, delivery number and checksum of each delivery.
 fn deliveries(t: &Stored) -> Result<Deliveries, String> {
     let (Some(numbers), Some(sums)) = (t.schema().index_of(DELIVERY), t.schema().index_of(CHECKSUM)) else { return Ok(Vec::new()) };
-    let mut out = Deliveries::new();
+    let mut out: Vec<(Range<usize>, i64)> = Vec::new();
     for rows in pieces(t.rows()) {
-        // Most pieces are from one delivery, and the file says so without them being read.
-        if let (Some(n), Some((last, m, _))) = (only_number(&t.columns()[numbers], &rows), out.last_mut()) && n == *m {
+        // Most pieces of a large one are from one delivery, and the file says so without them being read.
+        if let (Some(n), Some((last, m))) = (only_number(&t.columns()[numbers], &rows), out.last_mut()) && n == *m {
             last.end = rows.end;
             continue;
         }
-        let read = |column: usize| t.read_rows(&[column], std::slice::from_ref(&rows)).map(|mut c| c.remove(0)).map_err(storage);
-        let (column, mut named) = (read(numbers)?, None);
+        let column = t.read_rows(&[numbers], std::slice::from_ref(&rows)).map_err(storage)?.remove(0);
         let Some(values) = column.data().integers(0..rows.len()) else { return Ok(Vec::new()) };
-        for (i, n) in values.iter().enumerate() {
-            let row = rows.start + i;
+        for (row, n) in rows.zip(values.iter()) {
             match out.last_mut() {
-                Some((rows, last, _)) if last == n => rows.end = row + 1,
-                _ => {
-                    let named = match &mut named {
-                        Some(c) => c,
-                        none => none.insert(read(sums)?),
-                    };
-                    out.push((row..row + 1, *n, named.get(i).to_string()));
-                }
+                Some((rows, last)) if last == n => rows.end = row + 1,
+                _ => out.push((row..row + 1, *n)),
             }
         }
     }
-    Ok(out)
+    // All rows of a delivery have the same checksum. Reading it for each would take most of the time with many small ones.
+    let firsts: Vec<_> = out.iter().map(|(rows, _)| rows.start..rows.start + 1).collect();
+    let named = t.read_rows(&[sums], &firsts).map_err(storage)?.remove(0);
+    Ok(out.into_iter().enumerate().map(|(i, (rows, n))| (rows, n, named.get(i).to_string())).collect())
 }
 
 /// The number that all these rows of a stored column have, if its zones tell.
@@ -685,6 +681,53 @@ pub fn file_checksum(path: &Path) -> std::io::Result<String> {
     }
 }
 
+/// What tells that a file is still the same: its size, when it was changed, and on Linux which file it is and when
+/// anything about it changed last, which nobody can set back.
+type Mark = (u64, SystemTime, [i64; 4]);
+
+/// Nothing if the file was changed so recently that it may change once more without its times telling.
+fn mark(path: &Path) -> Option<Mark> {
+    let m = std::fs::metadata(path).ok()?;
+    let changed = m.modified().ok()?;
+    #[cfg(unix)]
+    let (more, last) = {
+        use std::os::unix::fs::MetadataExt;
+        let since = Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32);
+        ([m.dev() as i64, m.ino() as i64, m.ctime(), m.ctime_nsec()], changed.max(SystemTime::UNIX_EPOCH + since))
+    };
+    #[cfg(not(unix))]
+    let (more, last) = ([0; 4], changed);
+    let settled = SystemTime::now().duration_since(last).is_ok_and(|d| d > SETTLED);
+    settled.then_some((m.len(), changed, more))
+}
+
+/// Some file systems count in steps of two seconds.
+const SETTLED: Duration = Duration::from_secs(3);
+
+/// The checksum of a file that `compute` finds, without computing it again as long as the file and the `way` of reading
+/// it stay the same. Every delivery stays in its folder, and each run looks at all of them.
+fn known_checksum(path: &Path, way: String, compute: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    /// By path and way.
+    type Sums = HashMap<(PathBuf, String), (Mark, String)>;
+    static KNOWN: LazyLock<Mutex<Sums>> = LazyLock::new(Mutex::default);
+    let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (path.to_path_buf(), way);
+    let before = mark(path);
+    if let Some(mark) = &before && let Some((_, sum)) = known().get(&key).filter(|k| k.0 == *mark) {
+        return Ok(sum.clone());
+    }
+    let sum = compute()?;
+    if let Some(before) = before && mark(path) == Some(before) {
+        let mut known = known();
+        // More files than anybody has. Then it only takes longer.
+        if known.len() >= 100_000 {
+            known.clear();
+        }
+        known.insert(key, (before, sum.clone()));
+    }
+    Ok(sum)
+}
+
 /// Whether the rows of a file that is there are in the database, so that the file can go.
 pub fn holds(p: &Project, name: &str, file: Found, db: &Database) -> Result<bool, String> {
     let Some(old) = db.table(name) else { return Ok(false) };
@@ -697,13 +740,13 @@ fn deliver(p: &Project, t: &Table, file: Found) -> Result<Delivered, String> {
     let state = state(&path).map_err(wrong)?;
     let content = match source::kind(&file.name) {
         // Excel writes other bytes each time it saves. What counts is the content of the sheet.
-        source::Kind::Excel => {
+        source::Kind::Excel => known_checksum(&path, format!("{:?}", (&t.part, t.format)), || {
             let bytes = std::fs::read(&path).map_err(wrong)?;
             let (lines, _) = source::lines(&file.name, &bytes, &t.part, &t.format).map_err(|e| format!("{}: {e}", file.name))?;
-            checksum(format!("{:?}", lines.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes())
-        }
-        _ => file_checksum(&path).map_err(wrong)?,
-    };
+            Ok(checksum(format!("{:?}", lines.iter().map(|r| &r.values).collect::<Vec<_>>()).as_bytes()))
+        }),
+        _ => known_checksum(&path, String::new(), || file_checksum(&path).map_err(wrong)),
+    }?;
     // Under another name the same content means something else.
     let named = t.fields.iter().any(|f| f.from_name);
     let sum = if named { named_sum(&content, &file.star) } else { content.clone() };
@@ -1479,6 +1522,28 @@ mod tests {
     }
 
     /// Large and small ones, some in the file and some in the log, also after rows are gone.
+    #[test]
+    fn a_file_is_read_again_only_if_it_has_changed() {
+        let path = std::env::temp_dir().join(format!("jssdb-known-{}", std::process::id()));
+        let sum = |way: &str, content: &str| known_checksum(&path, way.into(), || Ok(content.into())).unwrap();
+        let old = |seconds| SystemTime::now() - Duration::from_secs(seconds);
+        let write = |content: &str| {
+            std::fs::write(&path, content).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(old(1000)).unwrap();
+        };
+        // Just written, it may change again at the same time.
+        std::fs::write(&path, "1").unwrap();
+        assert_eq!((sum("", "one"), sum("", "two")), ("one".into(), "two".into()));
+        write("1");
+        std::thread::sleep(SETTLED + Duration::from_millis(200));
+        assert_eq!((sum("", "one"), sum("", "two"), sum("sheet", "three")), ("one".into(), "one".into(), "three".into()));
+        // Another size, and on Linux also the same size and time.
+        write(if cfg!(unix) { "2" } else { "22" });
+        assert_eq!(sum("", "two"), "two");
+        std::fs::remove_file(&path).unwrap();
+        assert!(known_checksum(&path, String::new(), || Err("gone".into())).is_err());
+    }
+
     #[test]
     fn deliveries_are_found_without_loading_columns() {
         let path = std::env::temp_dir().join(format!("jssdb-deliveries-{}", std::process::id()));
