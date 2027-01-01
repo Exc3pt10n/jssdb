@@ -2,7 +2,7 @@
 //! through here, so that another database could take its place.
 
 use jssdb_execution::{Backend, Limits, QueryResult, VectorOptions, collect, execute_with};
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CmpOp, Expr, JoinKind, Node, TextFn, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, CmpOp, Expr, FrameFunc, JoinKind, Node, TextFn, ValidatedPlan, WindowFunc, expr_field, node_schema, validate};
 use jssdb_optimizer::Planner;
 use jssdb_sql::{Content, SqlError, Statement};
 use jssdb_storage::{Database, Room, Table};
@@ -283,7 +283,8 @@ impl<'a> Sharer<'a> {
                 let mut from = self.node(input);
                 for f in funcs {
                     let counts = matches!(f.func, WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank
-                        | WindowFunc::Aggregate(AggFunc::Count) | WindowFunc::Running(AggFunc::Count));
+                        | WindowFunc::Aggregate(AggFunc::Count) | WindowFunc::Running(AggFunc::Count)
+                        | WindowFunc::Framed(FrameFunc::Aggregate(AggFunc::Count), _));
                     from.push(f.arg.filter(|_| !counts).map_or_else(Made::default, |c| from[c].clone()));
                 }
                 from
@@ -457,7 +458,8 @@ pub fn adds_floats(sql: &str, db: &Database) -> bool {
                 aggs.iter().any(adds) || within(input, plan, db)
             }
             Node::Window { funcs, input, .. } => {
-                let sum = |f: WindowFunc| matches!(f, WindowFunc::Aggregate(AggFunc::Sum) | WindowFunc::Running(AggFunc::Sum));
+                let sum = |f: WindowFunc| matches!(f, WindowFunc::Aggregate(AggFunc::Sum) | WindowFunc::Running(AggFunc::Sum)
+                    | WindowFunc::Framed(FrameFunc::Aggregate(AggFunc::Sum), _));
                 funcs.iter().any(|f| sum(f.func) && f.arg.is_some_and(|c| !whole(input, &Expr::Column(c)))) || within(input, plan, db)
             }
             Node::Join { left, right, .. } => within(left, plan, db) || within(right, plan, db),

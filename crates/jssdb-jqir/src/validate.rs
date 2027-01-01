@@ -220,16 +220,32 @@ impl Checker<'_> {
                         None => None,
                     };
                     use WindowFunc::*;
+                    if let Framed(func, Frame { unit, from, to }) = w.func {
+                        if from == Edge::Last || to == Edge::First {
+                            return bad("a frame cannot begin at the last row or end at the first");
+                        }
+                        if func == FrameFunc::Nth(0) {
+                            return bad("the rows of a frame are counted from 1");
+                        }
+                        let far = [from, to].iter().any(|e| matches!(e, Edge::Near(n) if *n != 0));
+                        let by = || order.iter().map(|k| s.fields[k.column].ty).eq([DataType::Int64]);
+                        if unit == FrameUnit::Range && far && !by() {
+                            return bad("a distance in a range needs an order by one i64");
+                        }
+                    }
                     let (ty, nullable) = match (w.func, arg) {
+                        (Framed(FrameFunc::Aggregate(AggFunc::Count), _), _) => (DataType::Int64, false),
                         (RowNumber | Rank | DenseRank, None) => (DataType::Int64, false),
                         (RowNumber | Rank | DenseRank, Some(_)) => return bad("a ranking function has no argument"),
                         (Aggregate(AggFunc::Count) | Running(AggFunc::Count), _) => (DataType::Int64, false),
                         (_, None) => return bad("window function needs an argument"),
                         (Lag(_) | Lead(_), Some((ty, _))) => (ty, true),
-                        (Aggregate(AggFunc::Sum) | Running(AggFunc::Sum), Some((ty @ (DataType::Bool | DataType::Utf8), _))) => {
+                        (Aggregate(AggFunc::Sum) | Running(AggFunc::Sum) | Framed(FrameFunc::Aggregate(AggFunc::Sum), _), Some((ty @ (DataType::Bool | DataType::Utf8), _))) => {
                             return bad(format!("cannot sum {ty}"));
                         }
                         (Aggregate(_) | Running(_), Some(a)) => a,
+                        // The frame can be empty.
+                        (Framed(..), Some((ty, _))) => (ty, true),
                     };
                     s.fields.push(Field::new(w.name.clone(), ty, nullable));
                 }
