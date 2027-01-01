@@ -90,7 +90,12 @@ pub fn rehearse(from: &Path, moment: Option<&str>, room: &Path, out: &mut dyn Wr
     if !wrong.is_empty() {
         return Err(format!("{} von {} Berichten lassen sich nicht rechnen:\n{}", wrong.len(), project.reports.len(), wrong.join("\n")));
     }
-    say(format!("Alle {} Berichte rechnen, in {}", project.reports.len(), lasted(begin)))?;
+    let which = match project.reports.len() {
+        0 => "Das Projekt hat keine Berichte".into(),
+        1 => format!("Der einzige Bericht lässt sich rechnen, in {}", lasted(begin)),
+        n => format!("Alle {n} Berichte lassen sich rechnen, in {}", lasted(begin)),
+    };
+    say(which)?;
     say("Die Probe ist gelungen. Der Ordner dafür ist wieder gelöscht, am Projekt und an der Sicherung ist nichts geändert".into())
 }
 

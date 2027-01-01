@@ -2602,7 +2602,7 @@ fn the_platform_saves_what_changes_and_any_point_comes_back() {
 
     fs::create_dir(f.0.join("platz")).unwrap();
     let trial = f.ok(&["probe", "@s/p-laufend", "@platz"]);
-    assert!(trial.contains("Letzte Eingabe in einer Planung: ") && trial.contains("Alle 2 Berichte rechnen") && trial.contains("Die Probe ist gelungen"), "{trial}");
+    assert!(trial.contains("Letzte Eingabe in einer Planung: ") && trial.contains("Alle 2 Berichte lassen sich rechnen") && trial.contains("Die Probe ist gelungen"), "{trial}");
     assert_eq!(fs::read_dir(f.0.join("platz")).unwrap().count(), 0);
 
     // What people get wrong.
@@ -2757,7 +2757,7 @@ fn a_model_is_shipped_to_a_server() {
     assert!(!f.0.join("server/.alt").exists() && !f.0.join("server/.neu").exists() && f.0.join("server/zugang/nutzer.yaml").exists());
 
     // A backup from before is there, and it has the old model and the old data.
-    let before = fs::read_dir(f.0.join("vorher")).unwrap().map(|e| e.unwrap().path()).max().unwrap();
+    let before = fs::read_dir(f.0.join("vorher")).unwrap().map(|e| e.unwrap().path()).filter(|p| !p.ends_with("server-laufend")).max().unwrap();
     assert!(before.join("berichte/geheim.yaml").exists() && Store::check(before.join("datenbank")).unwrap().is_intact());
     // A model that does not work changes nothing.
     f.write("p/umrechnungen/a.sql", "SELECT produkt FROM a_roh");
