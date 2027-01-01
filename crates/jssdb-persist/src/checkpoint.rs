@@ -258,6 +258,7 @@ impl Store {
         let present: BTreeSet<u64> = self.manifest.tables.values().map(|e| e.id).collect();
         let mut since = BTreeMap::new();
         for entry in entries {
+            let mut parts: Vec<Cow<[u8]>> = Vec::new();
             for part in Manifest::parts(&entry[log::HEAD..])? {
                 let id = Manifest::entry_id(part)?;
                 if let Some((p, _)) = live.get(&id) {
@@ -266,10 +267,18 @@ impl Store {
                     let Some((_, _, change)) = next.read_entry(&moved)? else { return format::corrupt("a log entry names no table") };
                     let start = || Since { progress: Progress::new(p.table.rows() as u64), added: empty(&p.table) };
                     since.entry(p.new).or_insert_with(start).apply(&change)?;
-                    out.push(moved.into());
+                    parts.push(moved.into());
                 } else if present.contains(&id) && !damaged.contains_key(&id) {
-                    out.push(part.into());
+                    parts.push(part.into());
                 }
+            }
+            // What was written together stays one entry, so that later damage to this log costs all of it or nothing.
+            if parts.len() > 1 {
+                let mut group = Vec::new();
+                Manifest::put_group(&mut group, &parts, |out, p| out.extend_from_slice(p));
+                out.push(group.into());
+            } else {
+                out.append(&mut parts);
             }
         }
         for (p, _) in live.values() {

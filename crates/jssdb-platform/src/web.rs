@@ -310,7 +310,9 @@ impl Web {
         let mut again = 0;
         loop {
             std::thread::sleep(LOOK_AT_LOG);
-            match self.fold(again) {
+            // Whatever happens, the next time comes. A store that was interrupted while it changed over refuses to go on.
+            let done = catch_unwind(AssertUnwindSafe(|| self.fold(again)));
+            match done.unwrap_or_else(|_| Err("Absturz".into())) {
                 Ok(false) => continue,
                 Ok(true) => again = 0,
                 Err(e) => {
@@ -334,9 +336,7 @@ impl Web {
             store.begin_checkpoint()
         };
         let Some(mut c) = begun.map_err(|e| e.to_string())? else { return Ok(false) };
-        let crashed = |_| Err(jssdb_persist::Error::Io("Absturz".into()));
-        let written = catch_unwind(AssertUnwindSafe(|| c.write())).unwrap_or_else(crashed);
-        written.and_then(|()| self.app().store.finish_checkpoint(c)).map(|()| true).map_err(|e| e.to_string())
+        c.write().and_then(|()| self.app().store.finish_checkpoint(c)).map(|()| true).map_err(|e| e.to_string())
     }
 
     /// The same with the sums of a planning at hand. Nobody has to wait while they are computed.
