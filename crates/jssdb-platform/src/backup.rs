@@ -124,7 +124,11 @@ fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String
             create_private_dir(&target).map_err(|e| failed(&target, &e))?;
             copy_files(&path, &target, left_out)?;
         } else {
-            fs::copy(&path, &target).map_err(|e| failed(&path, &e))?;
+            fs::copy(&path, &target).map_err(|e| {
+                use io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
+                // Who reads that must look for room on the right disk.
+                failed(if matches!(e.kind(), StorageFull | QuotaExceeded | FileTooLarge) { &target } else { &path }, &e)
+            })?;
             // Reading is not enough for this on Windows.
             let written = File::options().append(true).open(&target);
             match written.and_then(|f| f.sync_all()) {
