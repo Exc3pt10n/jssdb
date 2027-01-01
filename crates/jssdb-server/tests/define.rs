@@ -348,6 +348,12 @@ fn rules_hold_for_every_way_to_write() {
             ("INSERT INTO c VALUES (2, 2)", "foreign key 'c_id_fkey'"),
             ("UPDATE c SET n = n - 1", "check constraint 'c_n_check'"),
             ("DELETE FROM p", "rows of 'c' still refer to (id) = (1) of 'p'"),
+            ("MERGE INTO p USING c ON p.id = c.id + 1 WHEN NOT MATCHED THEN INSERT (id, name) VALUES (1, 'x')", "primary key 'p_pkey'"),
+            ("MERGE INTO p USING c ON p.id = c.id + 1 WHEN NOT MATCHED AND c.id = 1 THEN INSERT (id) VALUES (5)", "unique constraint 'p_name_key'"),
+            ("MERGE INTO c USING p ON c.id = p.id WHEN MATCHED THEN UPDATE SET n = 0", "check constraint 'c_n_check'"),
+            ("MERGE INTO c USING p ON c.id = p.id + 1 WHEN NOT MATCHED THEN INSERT (id) VALUES (p.id + 1)", "foreign key 'c_id_fkey'"),
+            ("UPDATE c SET n = 0 FROM p WHERE p.id = c.id", "check constraint 'c_n_check'"),
+            ("DELETE FROM p USING c WHERE p.id = c.id", "rows of 'c' still refer to"),
             ("DROP TABLE p", "foreign key"),
         ] {
             let r = c.sql(q);
@@ -364,6 +370,15 @@ fn rules_hold_for_every_way_to_write() {
     }
     let r = a.sql("INSERT INTO c VALUES (1, 1)");
     assert!(r[0].contains("'q' has no row with (id) = (1)"), "{r:?}");
+    a.sql("ROLLBACK");
+    // The same for MERGE: it may refer to what the transaction has written, and leaves out a column with a default.
+    for q in ["BEGIN", "INSERT INTO p VALUES (2, 'two')", "MERGE INTO c USING p ON c.id = p.id WHEN NOT MATCHED THEN INSERT (id) VALUES (p.id)"] {
+        let r = a.sql(q);
+        assert!(r[0].starts_with("DONE"), "{q}\n{r:?}");
+    }
+    assert_eq!(a.sql("SELECT n FROM c WHERE id = 2")[1], "ROW 1");
+    let r = a.sql("MERGE INTO p USING c ON p.id = c.id WHEN MATCHED AND p.id = 2 THEN DELETE");
+    assert!(r[0].contains("still refer to (id) = (2) of 'p'"), "{r:?}");
     a.sql("ROLLBACK");
     s.shutdown();
     let s = start(&disk, Options::default());
@@ -382,6 +397,7 @@ fn rules_are_checked_again_with_what_others_have_stored() {
         ("INSERT INTO p VALUES (3)", "UPDATE p SET id = 3 WHERE id = 2", false),
         ("INSERT INTO c VALUES (2)", "DELETE FROM p WHERE id = 2", false),
         ("DELETE FROM p WHERE id = 2", "INSERT INTO c VALUES (2)", false),
+        ("MERGE INTO p USING (SELECT 3 AS id) s ON p.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id)", "INSERT INTO p VALUES (3)", false),
         ("DELETE FROM p WHERE id = 2", "INSERT INTO c VALUES (1)", true),
         ("DELETE FROM p WHERE id = 2", "CREATE TABLE d (id BIGINT REFERENCES p)", true),
         ("CREATE TABLE d (id BIGINT REFERENCES p)", "DELETE FROM p WHERE id = 2", true),

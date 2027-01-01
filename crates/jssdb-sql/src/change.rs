@@ -1,16 +1,19 @@
-//! `DELETE` and `UPDATE`. Both become a query that finds the rows by their number and
-//! computes their new values, so conditions and expressions mean the same as in `SELECT`.
+//! `DELETE` and `UPDATE`, also as parts of `MERGE`. They become queries that find the rows by their number and
+//! compute their new values, so conditions and expressions mean the same as in `SELECT`.
 
-use crate::compile::compile;
-use crate::parser::{Ast, Edit, Input, Item, Join, Kind, Select, Source, clip, for_each_column};
+use crate::compile::{compile, compile_rows};
+use crate::parser::{Ast, Edit, Input, Item, Join, Kind, Select, Source, clip};
+use crate::rules::default_value;
 use crate::types::Type;
-use crate::{Query, Res, schema_of, semantic, unsupported};
-use jssdb_jqir::{Catalog, Plan, ValidatedPlan, validate};
+use crate::{ONE_ROW, Res, one_row, schema_of, semantic};
+use jssdb_jqir::{Catalog, Node, Plan, ValidatedPlan, validate};
 use jssdb_storage::{Column, ColumnData, Database, Part, Room, Spool, Table};
-use jssdb_types::{DataType, Error, Field, Schema, Value};
+use jssdb_types::{DataType, Error, Field, Schema, Value, View};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+/// The same if other tables are read for each of these pieces again.
+const JOINED_PIECE: usize = 1 << 22;
 /// Rows searched at once. What a statement needs besides its result depends on this and
 /// not on the size of the table.
 const PIECE: usize = 1 << 20;
@@ -19,19 +22,31 @@ const BYTES_PER_RANGE: usize = 48;
 /// A change that takes no more memory than this is never refused.
 const SMALL: usize = 16 << 20;
 
-/// A compiled `DELETE` or `UPDATE` of one table.
+/// A compiled `DELETE`, `UPDATE` or `MERGE` of one table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
     pub table: String,
-    /// The columns that get new values. Empty for `DELETE`.
-    pub columns: Vec<usize>,
-    /// The query's input: these columns, then one with row numbers.
-    reads: Vec<usize>,
+    pub kind: ChangeKind,
+    /// The columns that get new values.
+    columns: Vec<usize>,
+    /// What the queries see of the table, a piece at a time: these columns, then one with row numbers.
+    inputs: Vec<usize>,
     numbers: String,
+    /// The name of a piece. Under its own name the queries see the whole table.
+    piece: String,
     /// Of the whole table.
     schema: Schema,
-    /// Yields the number of each row to change, then the new values of `columns`.
-    plan: Plan,
+    /// Each yields the number of each row to change, for `MERGE` whether the row stays, and the new values of `columns`.
+    finds: Vec<Plan>,
+    /// For `MERGE`, new rows with the values of these columns.
+    adds: Option<(Plan, Vec<usize>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Delete,
+    Update,
+    Merge,
 }
 
 /// The effect of a `Change`: rows to take out and rows to add instead.
@@ -40,12 +55,14 @@ pub struct Replacement {
     /// Ascending ranges that are not empty, do not overlap and do not touch.
     pub removed: Vec<Range<usize>>,
     pub added: Table,
+    /// How many of the added rows are new, and not changed ones.
+    pub inserted: usize,
 }
 
 impl Replacement {
-    /// Number of rows deleted or changed.
+    /// Number of rows deleted, changed or inserted.
     pub fn rows(&self) -> usize {
-        self.removed.iter().map(Range::len).sum()
+        self.removed.iter().map(Range::len).sum::<usize>() + self.inserted
     }
 }
 
@@ -58,126 +75,279 @@ impl Catalog for One<'_> {
     }
 }
 
-pub(crate) fn compile_change(sql: &str, edit: Edit, catalog: &dyn Catalog) -> Res<Change> {
-    let Edit { table, alias, pos, set, filter } = edit;
-    let schema = schema_of(catalog, &table, pos)?;
-    let fields = &schema.fields;
-    let mut numbers = "row number".to_string();
-    while sql.contains(&numbers) || fields.iter().any(|f| f.name == numbers) {
-        numbers.push('+');
-    }
-    let mut used = BTreeSet::new();
-    for a in set.iter().map(|(_, _, a)| a).chain(&filter) {
-        // The query sees the table in pieces, and no other table.
-        if a.has_subquery {
-            return unsupported(a.pos, "subqueries in DELETE and UPDATE");
-        }
-        if a.has_window {
-            return semantic(a.pos, "window functions are not allowed in DELETE and UPDATE");
-        }
-        for_each_column(a, &mut |_, name| {
-            used.insert(name.to_string());
-        });
-    }
-    let reads: Vec<usize> = (0..fields.len()).filter(|i| used.contains(&fields[*i].name)).collect();
-    let mut input: Vec<Field> = reads.iter().map(|i| fields[*i].clone()).collect();
-    input.push(Field::new(&numbers, DataType::Int64, false));
+/// A catalog with one more table and the one that a SELECT without FROM reads. It says nothing about sums, because the tables can change before the plan runs.
+struct And<'a>(One<'a>, Schema, &'a dyn Catalog);
 
-    let item = |ast, name: &str| Item::Expr { ast, alias: None, name: name.into() };
-    let number = Ast::leaf(pos, Kind::Column { table: None, name: numbers.clone() });
-    let mut items = vec![item(number, &numbers)];
-    let mut columns = Vec::new();
-    for (at, name, value) in set {
-        let Some(i) = schema.index_of(&name) else {
-            return semantic(at, format!("unknown column '{}'", clip(&name)));
+impl Catalog for And<'_> {
+    fn table_schema(&self, name: &str) -> Option<&Schema> {
+        if name == ONE_ROW { Some(&self.1) } else { self.0.table_schema(name).or_else(|| self.2.table_schema(name)) }
+    }
+    fn view(&self, name: &str) -> Option<&View> {
+        if name == self.0.0 { None } else { self.2.view(name) }
+    }
+}
+
+/// The table that a statement changes.
+pub(crate) struct Target<'a> {
+    pub catalog: &'a dyn Catalog,
+    pub table: String,
+    pub alias: String,
+    pub pos: usize,
+    pub schema: &'a Schema,
+    numbers: String,
+    piece: String,
+}
+
+impl<'a> Target<'a> {
+    pub fn new(sql: &str, catalog: &'a dyn Catalog, table: String, alias: Option<String>, pos: usize) -> Res<Target<'a>> {
+        let schema = schema_of(catalog, &table, pos)?;
+        let (mut numbers, mut piece) = ("row number".to_string(), "some rows".to_string());
+        while sql.contains(&numbers) || schema.fields.iter().any(|f| f.name == numbers) {
+            numbers.push('+');
+        }
+        while sql.contains(&piece) || catalog.table_schema(&piece).is_some() || catalog.view(&piece).is_some() {
+            piece.push('+');
+        }
+        Ok(Target { catalog, alias: alias.unwrap_or_else(|| table.clone()), table, pos, schema, numbers, piece })
+    }
+
+    /// What the queries can read, the pieces having these columns.
+    fn with(&self, fields: Vec<Field>) -> And<'_> {
+        And(One(&self.piece, Schema::new(fields)), one_row().schema().clone(), self.catalog)
+    }
+
+    /// The plan for new rows with values for these columns.
+    pub fn add(&self, query: &Select, columns: Vec<usize>) -> Res<(Plan, Vec<usize>)> {
+        let types: Vec<_> = columns.iter().map(|c| self.type_of(*c)).collect();
+        Ok((compile_rows(self.pos, query, &types, &self.with(vec![]))?, columns))
+    }
+
+    pub fn column(&self, name: &str) -> Ast {
+        Ast::leaf(self.pos, Kind::Column { table: Some(self.alias.clone()), name: name.into() })
+    }
+
+    /// Where a column is, and its type.
+    pub fn place(&self, at: usize, name: &str) -> Res<(usize, Type)> {
+        let Some(i) = self.schema.index_of(name) else {
+            return semantic(at, format!("unknown column '{}'", clip(name)));
         };
+        Ok((i, self.type_of(i)))
+    }
+
+    pub fn type_of(&self, column: usize) -> Type {
+        let f = &self.schema.fields[column];
+        Type::of(f.ty, f.meaning)
+    }
+
+    /// The table itself in `FROM`, or else the piece of it that is searched.
+    pub fn source(&self, whole: bool) -> Source {
+        let input = Input::Table(if whole { &self.table } else { &self.piece }.clone());
+        Source { input, name: Some(self.alias.clone()), columns: vec![], pos: self.pos, on: None, join: Join::Inner }
+    }
+
+    /// The query for the numbers of some rows and for `values`, perhaps together with other rows.
+    pub fn find(&self, values: Vec<Ast>, others: Vec<Source>, filter: Option<Ast>, distinct: bool) -> Select {
+        let values = std::iter::once(self.column(&self.numbers)).chain(values);
+        let from = std::iter::once(self.source(false)).chain(others).collect();
+        Select { distinct, ..select(values.collect(), from, filter) }
+    }
+
+    /// The statement whose queries are `finds`.
+    pub fn change(self, kind: ChangeKind, columns: Vec<usize>, finds: &[Select], adds: Option<(Plan, Vec<usize>)>) -> Res<Change> {
+        let number = Field::new(&self.numbers, DataType::Int64, false);
+        let plans = |inputs: &[usize]| {
+            let mut fields: Vec<Field> = inputs.iter().map(|i| self.schema.fields[*i].clone()).collect();
+            fields.push(number.clone());
+            let catalog = self.with(fields);
+            finds.iter().map(|s| Ok(compile(s, &catalog)?.plan)).collect::<Res<Vec<_>>>()
+        };
+        // First with all columns, to see which ones are read.
+        let all: Vec<usize> = (0..self.schema.fields.len()).collect();
+        let mut used = BTreeSet::new();
+        plans(&all)?.iter().for_each(|p| scanned(&p.root, &self.piece, &mut used));
+        let inputs: Vec<usize> = all.into_iter().filter(|i| used.contains(i)).collect();
+        let finds = plans(&inputs)?;
+        let Target { table, piece, numbers, schema, .. } = self;
+        Ok(Change { table, kind, columns, inputs, numbers, piece, schema: schema.clone(), finds, adds })
+    }
+}
+
+/// `SELECT values FROM from WHERE filter`.
+pub(crate) fn select(values: Vec<Ast>, from: Vec<Source>, filter: Option<Ast>) -> Select {
+    let item = |(i, ast)| Item::Expr { ast, alias: None, name: format!("v{i}") };
+    let items = values.into_iter().enumerate().map(item).collect();
+    Select { distinct: false, items, from, filter, group: vec![], having: None, qualify: None, order: vec![], limit: None, offset: 0 }
+}
+
+/// The columns of a table that a plan reads.
+fn scanned(n: &Node, table: &str, used: &mut BTreeSet<usize>) {
+    match n {
+        Node::Scan { table: t, columns } => {
+            if t == table {
+                used.extend(columns);
+            }
+        }
+        Node::Join { left, right, .. } => {
+            scanned(left, table, used);
+            scanned(right, table, used);
+        }
+        Node::Union { inputs } => inputs.iter().for_each(|n| scanned(n, table, used)),
+        Node::Filter { input, .. } | Node::Project { input, .. } | Node::Aggregate { input, .. } | Node::Window { input, .. }
+        | Node::Sort { input, .. } | Node::Limit { input, .. } => scanned(input, table, used),
+    }
+}
+
+/// What gets a column a new value, or refuses it.
+pub(crate) fn check_value(a: &Ast) -> Res<()> {
+    // The query sees the table in pieces.
+    if a.has_window {
+        return semantic(a.pos, "window functions are not allowed in DELETE, UPDATE and MERGE, except in subqueries");
+    }
+    if a.has_aggregate {
+        return semantic(a.pos, "aggregates are not allowed here, except in subqueries");
+    }
+    Ok(())
+}
+
+pub(crate) fn compile_change(sql: &str, edit: Edit, catalog: &dyn Catalog) -> Res<Change> {
+    let Edit { table, alias, pos, set, from, filter } = edit;
+    let t = Target::new(sql, catalog, table, alias, pos)?;
+    if let Some(a) = filter.as_ref().filter(|a| a.has_window) {
+        check_value(a)?;
+    }
+    let kind = if set.is_empty() { ChangeKind::Delete } else { ChangeKind::Update };
+    let (mut columns, mut values) = (Vec::new(), Vec::new());
+    for (at, name, value) in set {
+        let (i, ty) = t.place(at, &name)?;
         if columns.contains(&i) {
             return semantic(at, format!("column '{}' is set twice", clip(&name)));
         }
-        if value.has_aggregate {
-            return semantic(value.pos, "aggregates are not allowed in SET");
-        }
+        check_value(&value)?;
         columns.push(i);
-        items.push(item(value.stored(Type::of(fields[i].ty, fields[i].meaning)), &name));
+        values.push(value.stored(ty));
     }
-    let from = vec![Source {
-        input: Input::Table(table.clone()),
-        name: Some(alias.unwrap_or_else(|| table.clone())),
-        columns: vec![],
-        pos,
-        on: None,
-        join: Join::Inner,
-    }];
-    let (group, having, order, limit, offset) = (vec![], None, vec![], None, 0);
-    let select = Select { distinct: false, items, from, filter, group, having, qualify: None, order, limit, offset };
-    let Query { plan, .. } = compile(&select, &One(&table, Schema::new(input)))?;
-    Ok(Change { table, columns, reads, numbers, schema: schema.clone(), plan })
+    // A row found together with several others is deleted once.
+    let distinct = kind == ChangeKind::Delete && !from.is_empty();
+    let find = t.find(values, from, filter, distinct);
+    t.change(kind, columns, &[find], None)
+}
+
+/// Whether nothing tells two values apart.
+fn alike(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float64(a), Value::Float64(b)) => a.to_bits() == b.to_bits(),
+        _ => a == b,
+    }
+}
+
+fn ranges(numbers: impl Iterator<Item = usize>) -> Vec<Range<usize>> {
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for n in numbers {
+        match found.last_mut() {
+            Some(l) if l.end == n => l.end += 1,
+            _ => found.push(n..n.saturating_add(1)),
+        }
+    }
+    found
 }
 
 impl Change {
-    /// The columns whose values this reads.
+    /// The columns of the table whose values this reads.
     pub fn needs(&self) -> Vec<usize> {
-        if self.columns.is_empty() { self.reads.clone() } else { (0..self.schema.fields.len()).collect() }
+        if self.kind == ChangeKind::Delete { self.inputs.clone() } else { (0..self.schema.fields.len()).collect() }
+    }
+
+    /// Whether the result depends on what is in the table `name`.
+    pub fn reads(&self, name: &str) -> bool {
+        let plans = self.finds.iter().chain(self.adds.as_ref().map(|a| &a.0));
+        self.table == name || plans.flat_map(|p| &p.tables).any(|(t, _)| t == name)
+    }
+
+    /// What has happened to the rows.
+    pub fn done(&self) -> &'static str {
+        match self.kind {
+            ChangeKind::Delete => "deleted",
+            ChangeKind::Update => "updated",
+            ChangeKind::Merge => "merged",
+        }
     }
 
     /// Find the rows to change and their new values. `run` executes a plan on a database, one
     /// piece of the table at a time, and returns the rows of the result in any order.
-    /// Fails if the new values break a rule of the table, such as NOT NULL.
+    /// Fails if the new values break a rule of the table, such as NOT NULL, or if several rows of other tables give
+    /// a row different ones.
     ///
     /// Columns that are not loaded stay so, and are read in pieces. Loading the columns of `needs` before is faster.
     pub fn prepare<E: From<Error>>(
         &self,
-        table: &Table,
+        db: &Database,
         run: impl FnMut(&ValidatedPlan, &Database) -> Result<Vec<Vec<Value>>, E>,
     ) -> Result<Replacement, E> {
-        self.prepare_in(table, Room::default(), run)
+        self.prepare_in(db, Room::default(), run)
     }
 
     /// Like `prepare`, but new rows that do not fit into `room` go to a temporary file.
     pub fn prepare_in<E: From<Error>>(
         &self,
-        table: &Table,
+        db: &Database,
         room: Room,
         mut run: impl FnMut(&ValidatedPlan, &Database) -> Result<Vec<Vec<Value>>, E>,
     ) -> Result<Replacement, E> {
-        if *table.schema() != self.schema {
-            return Err(Error::Validation(format!("table '{}' was changed", self.table)).into());
+        let table = db.table(&self.table).filter(|t| *t.schema() == self.schema);
+        let table = table.ok_or_else(|| Error::Validation(format!("table '{}' is gone or was changed", self.table)))?;
+        // Only what else the queries read has to be there.
+        let joined = self.finds.iter().any(|p| p.tables.iter().any(|(t, _)| *t != self.piece));
+        let mut others = if joined || self.adds.is_some() { db.clone() } else { Database::default() };
+        if others.table(&self.table).is_some() {
+            others.insert(ONE_ROW, one_row());
         }
+        let size = if joined { JOINED_PIECE } else { PIECE };
+
         let mut removed: Vec<Range<usize>> = Vec::new();
         let mut added = table.select(&[])?;
         let spool = Spool::new(Room { bytes: 0, ..room });
         let mut parts: Vec<Vec<Part>> = table.columns().iter().map(|_| vec![]).collect();
         // Counted from the start of a piece, so that all pieces share them.
-        let numbers = (0..table.rows().min(PIECE) as i64).collect();
-        let numbers = Column::from_parts(ColumnData::Int64(numbers), None, table.rows().min(PIECE))?;
-        for from in (0..table.rows()).step_by(PIECE) {
-            let piece = from..table.rows().min(from + PIECE);
+        let numbers = (0..table.rows().min(size) as i64).collect();
+        let numbers = Column::from_parts(ColumnData::Int64(numbers), None, table.rows().min(size))?;
+        for from in (0..if self.finds.is_empty() { 0 } else { table.rows() }).step_by(size) {
+            let piece = from..table.rows().min(from + size);
             let mut fields = Vec::new();
             let mut columns = Vec::new();
-            for i in &self.reads {
+            for i in &self.inputs {
                 fields.push(table.schema().fields[*i].clone());
             }
-            columns.extend(table.read_rows(&self.reads, std::slice::from_ref(&piece))?);
+            columns.extend(table.read_rows(&self.inputs, std::slice::from_ref(&piece))?);
             fields.push(Field::new(&self.numbers, DataType::Int64, false));
             columns.push(numbers.slice(0..piece.len())?);
-            let mut db = Database::default();
-            db.insert(&self.table, Table::new(Schema::new(fields), columns)?);
-            let mut rows = run(&validate(self.plan.clone(), &db)?, &db)?;
+            let mut db = others.clone();
+            db.insert(&self.piece, Table::new(Schema::new(fields), columns)?);
+            let mut rows = Vec::new();
+            for plan in &self.finds {
+                rows.append(&mut run(&validate(plan.clone(), &db)?, &db)?);
+            }
             drop(db);
 
             let number = |r: &Vec<Value>| if let Some(Value::Int64(n)) = r.first() { from + *n as usize } else { usize::MAX };
             rows.sort_unstable_by_key(number);
-            let mut found: Vec<Range<usize>> = Vec::new();
-            for n in rows.iter().map(number) {
-                match found.last_mut() {
-                    Some(l) if l.end == n => l.end += 1,
-                    _ => found.push(n..n.saturating_add(1)),
+            if joined {
+                rows.dedup_by(|b, a| a.iter().zip(b.iter()).all(|(a, b)| alike(a, b)));
+                if rows.windows(2).any(|w| number(&w[0]) == number(&w[1])) {
+                    let m = format!("several rows with different values belong to one row of '{}'; choose one of them before, \
+                                     for example in a subquery with MAX(...) and GROUP BY, or with QUALIFY", clip(&self.table));
+                    return Err(Error::Refused(m).into());
                 }
             }
-            if !self.columns.is_empty() {
-                let mut columns = table.read_rows(&(0..table.columns().len()).collect::<Vec<_>>(), &found)?;
+            let mut found = ranges(rows.iter().map(number));
+            let merge = self.kind == ChangeKind::Merge;
+            if merge {
+                rows.retain(|r| r[1] == Value::Bool(true));
+            }
+            if self.kind != ChangeKind::Delete {
+                let kept = if merge { &ranges(rows.iter().map(number)) } else { &found };
+                let mut columns = table.read_rows(&(0..table.columns().len()).collect::<Vec<_>>(), kept)?;
                 for (i, c) in self.columns.iter().enumerate() {
-                    let values = rows.iter_mut().map(|r| std::mem::replace(&mut r[i + 1], Value::Null));
+                    let values = rows.iter_mut().map(|r| std::mem::replace(&mut r[i + 1 + usize::from(merge)], Value::Null));
                     columns[*c] = Column::from_values(table.schema().fields[*c].ty, values)?;
                 }
                 added.append(&Table::new(table.schema().clone(), columns)?)?;
@@ -201,10 +371,28 @@ impl Change {
             }
         }
         table.check_remove(&removed)?;
+        let mut inserted = 0;
+        if let Some((plan, columns)) = &self.adds {
+            let rows = run(&validate(plan.clone(), &others)?, &others)?;
+            inserted = rows.len();
+            added.append(&rows_with(db, &self.table, &self.schema, columns, rows)?)?;
+        }
         if parts.iter().any(|p| !p.is_empty()) {
             spool.put_table(&added, &mut parts)?;
             added = spool.table(table.schema().fields.clone(), parts, 1)?;
         }
-        Ok(Replacement { removed, added })
+        Ok(Replacement { removed, added, inserted })
     }
+}
+
+/// Whole rows from the values of some columns. The others get their default.
+pub(crate) fn rows_with(db: &Database, table: &str, schema: &Schema, columns: &[usize], rows: Vec<Vec<Value>>) -> Result<Table, Error> {
+    let defaults: Vec<_> = schema.fields.iter().map(|f| default_value(db, table, &f.name)).collect();
+    let whole = |row: Vec<Value>| {
+        let mut out = defaults.clone();
+        columns.iter().zip(row).for_each(|(c, v)| out[*c] = v);
+        out
+    };
+    let rows: Vec<_> = rows.into_iter().map(whole).collect();
+    Table::from_rows(schema.fields.clone(), &rows)
 }

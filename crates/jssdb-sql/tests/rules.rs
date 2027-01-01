@@ -39,7 +39,7 @@ fn sql(d: &mut Database, sql: &str) -> std::result::Result<Vec<String>, String> 
             apply(d, &i.table, &[], &added).map(|()| vec![])
         }
         Statement::Change(c) => {
-            let new = c.prepare(d.table(&c.table).unwrap(), |p, db| execute(p, db, b, Limits::default()).map(|r| r.rows)).map_err(fail)?;
+            let new = c.prepare(d, |p, db| execute(p, db, b, Limits::default()).map(|r| r.rows)).map_err(fail)?;
             apply(d, &c.table, &new.removed, &new.added).map(|()| vec![])
         }
         s => panic!("{s:?}"),
@@ -217,6 +217,49 @@ fn foreign_keys() {
     ] {
         fails(&mut d, s, message);
     }
+}
+
+#[test]
+fn merge_and_other_tables() {
+    let mut d = with(&[
+        "CREATE TABLE p (k BIGINT PRIMARY KEY)",
+        "CREATE TABLE x (k BIGINT PRIMARY KEY, r BIGINT REFERENCES p, n BIGINT NOT NULL DEFAULT 5 CHECK (n > 0), d DECIMAL(9,2) DEFAULT 1.25, c DATE DEFAULT DATE '2027-01-01')",
+        "CREATE TABLE s (k BIGINT, r BIGINT, n BIGINT)",
+        "INSERT INTO p VALUES (1), (2)",
+        "INSERT INTO x VALUES (1, 1, 1, 0, NULL), (2, 2, 2, 0, NULL)",
+        "INSERT INTO s VALUES (2, 1, 20), (3, 2, 30), (4, NULL, 40)",
+    ]);
+    // A column is left out by all, by some, or says DEFAULT. What is in the query is NULL, not the default.
+    sql(&mut d, "MERGE INTO x USING s ON x.k = s.k WHEN MATCHED THEN UPDATE SET n = s.n, r = s.r
+        WHEN NOT MATCHED AND s.k = 3 THEN INSERT (k, r) VALUES (s.k, s.r) WHEN NOT MATCHED THEN INSERT (k, r, n, d) VALUES (s.k, s.r, s.n, DEFAULT)").unwrap();
+    let all = |d: &Database| rows(d, "SELECT k, r, n, d * 100, CASE WHEN c = DATE '2027-01-01' THEN 'new' ELSE 'old' END FROM x ORDER BY k");
+    let want = ["1 1 1 0 old", "2 1 20 0 old", "3 2 5 12500 new", "4 NULL 40 12500 new"];
+    assert_eq!(all(&d), want);
+    let mut all_columns = with(&["CREATE TABLE y (a BIGINT, b DECIMAL(9,2) DEFAULT 0.5)", "MERGE INTO y USING (SELECT 1 AS a) s ON y.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (DEFAULT, DEFAULT)"]);
+    assert_eq!(rows(&all_columns, "SELECT a, b * 100 FROM y"), ["NULL 5000"]);
+    fails(&mut all_columns, "MERGE INTO y USING (SELECT 1 AS a) s ON y.a = s.a WHEN NOT MATCHED THEN INSERT (a) VALUES (DEFAULT + 1)", "");
+
+    for (statement, message) in [
+        // Keys: twice in the source, one that is there, and a change into one that is there.
+        ("MERGE INTO x USING (SELECT 9 AS k UNION ALL SELECT 9) s ON x.k = s.k WHEN NOT MATCHED THEN INSERT (k) VALUES (s.k)", "primary key 'x_pkey'"),
+        ("MERGE INTO x USING s ON x.k = s.k + 10 WHEN NOT MATCHED THEN INSERT (k) VALUES (s.k)", "primary key 'x_pkey'"),
+        ("MERGE INTO x USING s ON x.k = s.k WHEN MATCHED THEN UPDATE SET k = 1", "primary key 'x_pkey'"),
+        ("MERGE INTO x USING s ON x.k = s.k WHEN MATCHED THEN UPDATE SET n = -s.n", "check constraint 'x_n_check'"),
+        ("MERGE INTO x USING s ON x.k = s.k + 10 WHEN NOT MATCHED THEN INSERT (k, n) VALUES (s.k + 10, 0)", "check constraint 'x_n_check'"),
+        ("MERGE INTO x USING s ON x.k = s.k + 10 WHEN NOT MATCHED THEN INSERT (k, r) VALUES (s.k + 10, 7)", "foreign key 'x_r_fkey'"),
+        ("MERGE INTO p USING s ON p.k = s.k WHEN NOT MATCHED BY SOURCE THEN DELETE", "still refer to"),
+        ("MERGE INTO x USING s ON x.k = s.k WHEN NOT MATCHED THEN INSERT (r) VALUES (1)", "column 'k' needs a value"),
+        ("UPDATE x SET n = s.n - 20 FROM s WHERE s.k = x.k", "check constraint 'x_n_check'"),
+        ("UPDATE x SET r = s.n FROM s WHERE s.k = x.k", "foreign key 'x_r_fkey'"),
+        ("UPDATE x SET k = s.k + 1 FROM s WHERE s.k = x.k AND s.k = 2", "primary key 'x_pkey'"),
+        ("DELETE FROM p USING s WHERE s.k = p.k", "still refer to"),
+    ] {
+        fails(&mut d, statement, message);
+        assert_eq!(all(&d), want, "{statement}");
+    }
+    // One statement is one change: a key moves from a row that goes to a new one.
+    sql(&mut d, "MERGE INTO x USING (SELECT 11 AS k) s ON x.k = s.k WHEN NOT MATCHED BY SOURCE AND x.k = 1 THEN DELETE WHEN NOT MATCHED THEN INSERT (k, r) VALUES (1, 2)").unwrap();
+    assert_eq!(all(&d)[0], "1 2 5 12500 new");
 }
 
 #[test]

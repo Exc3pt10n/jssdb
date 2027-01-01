@@ -70,7 +70,7 @@ let writes = Writes { store, run, changed, checkpoint_at, checkpoint_failed, fil
 let server = jssdb_server::serve_writes(listener, writes, options, run_queries)?;
 ```
 
-`jssdb serve --write --data DIR` also accepts [`INSERT`](sql.md#insert), [`DELETE` and `UPDATE`](sql.md#delete-and-update), and
+`jssdb serve --write --data DIR` also accepts [`INSERT`](sql.md#insert), [`DELETE` and `UPDATE`](sql.md#delete-and-update), [`MERGE`](sql.md#merge), and
 [`CREATE TABLE` and `DROP TABLE`](sql.md#create-table-and-drop-table). An empty directory is a database without tables, so a server can start with one.
 Without `--write` they are refused with `read-only`. **Every program and every user on the machine can then
 change and delete all rows and tables**, and there is no undo. The server keeps the database directory locked, so

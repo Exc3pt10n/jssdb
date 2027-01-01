@@ -1,6 +1,6 @@
 # SQL frontend
 
-`jssdb-sql` translates one `SELECT` statement into a JQIR plan. [`INSERT`](#insert), [`DELETE` and `UPDATE`](#delete-and-update), and
+`jssdb-sql` translates one `SELECT` statement into a JQIR plan. [`INSERT`](#insert), [`DELETE` and `UPDATE`](#delete-and-update), [`MERGE`](#merge), and
 [`CREATE TABLE`](#create-table-and-drop-table) use plans, too. The plan goes through the
 same validator and backends as any other; no executor knows about SQL. The lexer and
 the recursive-descent parser are written by hand and have no dependencies.
@@ -108,9 +108,12 @@ limit holds for the query, but the rows are not counted once it has returned the
 ## DELETE and UPDATE
 
 ```
-DELETE FROM table [[AS] name] [WHERE condition]
-UPDATE table [[AS] name] SET column = expr, ... [WHERE condition]
+DELETE FROM table [[AS] name] [USING source, ...] [WHERE condition]
+UPDATE table [[AS] name] SET column = expr, ... [FROM source, ...] [WHERE condition]
 ```
+
+A source is what can stand in `FROM`: tables, views, subqueries and joins. Subqueries can also be used in `SET` and `WHERE`, under the same rules as in `SELECT`.
+Here a `SELECT` needs no `FROM`, so programs can bring values along.
 
 `jssdb sql "DELETE FROM t WHERE ..." --data DIR` changes a stored table. A statement takes effect completely or not at all,
 also if the machine crashes. **Without `WHERE` it applies to every row**, and nothing can be undone. A server accepts
@@ -121,11 +124,40 @@ it [if told to](server.md#writing). Tables from `--table` can only be read.
   `CAST` to the type of the column. What would lose decimal places, such as f64 to i64, is an error.
 - If anything fails, such as a division by zero or a NULL in a column that allows none, nothing is changed.
 - Updated rows move to the end of the table. No result depends on that, only [speed](storage-design.md#removing-rows).
-- Not possible: other tables in the statement (`USING`, `FROM`, subqueries), `RETURNING`, `ORDER BY` and `LIMIT`.
+- All that is read, also from the table itself, is as it was before the statement.
+- If a row fits several rows of the sources, they must give it the same new values. **Otherwise the statement fails.** PostgreSQL and DuckDB
+  would take any of them, and nobody would notice. `DELETE` needs only one that fits.
+- Not possible: `RETURNING`, `ORDER BY`, `LIMIT` and `WITH` before the statement.
+
+`UPDATE prices SET amount = new.amount FROM new WHERE prices.item = new.item` takes over new prices.
 
 Programs call `compile_statement`, let `Change::prepare` find the rows with a backend of their choice, and pass the
-result to `Store::replace_rows`. Rows are searched in pieces of 2^20, so the memory limit holds per piece. The positions and
+result to `Store::replace_rows`. Rows are searched in pieces of 2^20, so the memory limit holds per piece. With other tables the pieces have
+2^22 rows, and each piece reads these tables again. The positions and
 the new rows are not counted. [What it costs](storage-design.md#deleting-and-changing-rows).
+
+## MERGE
+
+```
+MERGE INTO table [[AS] name] USING source ON condition
+  WHEN MATCHED [AND condition] THEN UPDATE SET column = expr, ... | DELETE | DO NOTHING
+  WHEN NOT MATCHED [BY TARGET] [AND condition] THEN INSERT [(column, ...)] VALUES (expr, ...) | DO NOTHING
+  WHEN NOT MATCHED BY SOURCE [AND condition] THEN UPDATE SET ... | DELETE | DO NOTHING
+```
+
+Changes, deletes and inserts rows in one statement, for example to load a delivery that has new and changed items. Each `WHEN` can be used several times, up to 16 in all: for every row
+the first one counts whose condition is true.
+
+`MERGE INTO stock USING (SELECT 7 AS item, 20 AS pieces) new ON stock.item = new.item WHEN MATCHED THEN UPDATE SET pieces = new.pieces
+WHEN NOT MATCHED THEN INSERT (item, pieces) VALUES (new.item, new.pieces)` writes one row, whether it was there or not.
+
+- `NOT MATCHED` are rows of the source that fit no row of the table, `NOT MATCHED BY SOURCE` rows of the table that fit none of the source.
+- All of it sees the table as it was before. If several rows of the source fit one row of the table, they must do the same to it, or the statement fails.
+  Several new rows with the same key are all inserted, unless the table has a [constraint](#defaults-and-constraints) against it.
+- The rules for values are those of [`INSERT`](#insert) and [`UPDATE`](#delete-and-update). A column
+  that an `INSERT` leaves out, or for which it says `DEFAULT`, gets its default. The number of rows it reports counts all three kinds.
+- A source of 1M rows that changes 500,000 and adds 500,000 took 0.4 s with a table of 5M rows, on 4 cores.
+- Not possible: subqueries in `ON`, `UPDATE SET *`, `INSERT *`, `INSERT DEFAULT VALUES` and `RETURNING`.
 
 ## Transactions
 

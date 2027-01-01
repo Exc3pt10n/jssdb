@@ -688,6 +688,8 @@ fn savepoints() {
         // A failure is undone as well, and the savepoint can be used again.
         ("ROLLBACK TO b", "ready T"), (sum, "row 4|16"),
         ("UPDATE t SET k = 11 WHERE k = 10", "UPDATE 1"), ("ROLLBACK TO b", "ready T"),
+        ("MERGE INTO t USING (SELECT 10 AS k UNION SELECT 30) s ON t.k = s.k WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (k) VALUES (s.k)", "MERGE 2"),
+        (sum, "row 4|36"), ("ROLLBACK TO b", "ready T"),
         ("DELETE FROM t WHERE k = 2", "DELETE 1"),
         // The same name hides the earlier savepoint until it is released.
         ("SAVEPOINT b", "SAVEPOINT"), ("DELETE FROM t WHERE k = 3", "DELETE 1"), ("RELEASE b", "RELEASE"), (sum, "row 2|11"),

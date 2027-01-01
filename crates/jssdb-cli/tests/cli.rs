@@ -237,6 +237,10 @@ fn tables_are_created_replaced_and_dropped() {
     assert!(e.contains("p_k_key"), "{e}");
     assert!(on(&["import", "p", csv]).unwrap_err().contains("use 'append'"));
     on(&["sql", "CREATE TABLE q (k BIGINT REFERENCES p (k))"]).unwrap();
+    let merge = |k| on(&["sql", &format!("MERGE INTO q USING (SELECT {k} AS k) s ON q.k = s.k WHEN NOT MATCHED THEN INSERT VALUES (s.k)")]);
+    assert!(merge(8).unwrap_err().contains("foreign key 'q_k_fkey'"));
+    merge(7).unwrap();
+    assert!(on(&["sql", "DELETE FROM p USING q WHERE p.k = q.k"]).unwrap_err().contains("still refer to"));
     assert!(on(&["append", "q", csv]).unwrap_err().contains("'p' has no row with (k) = (1)"));
     assert!(on(&["drop", "p"]).unwrap_err().contains("foreign key"));
     assert_eq!(on(&["sql", "SELECT count(*) AS n FROM p"]).unwrap(), "n:i64\n1\n");
