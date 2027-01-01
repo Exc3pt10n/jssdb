@@ -5,8 +5,8 @@ hardware work per query can be avoided by choosing data representation, algorith
 generated code and device to fit, without ever changing the answer? Choosing them *together* is not
 an advantage so far: in [our experiment](docs/experiments/joint-choice.md) it gained nothing over choosing one after the other.
 
-**Status: research prototype**, tested on one Windows machine. It is not ACID and not meant for
-data you cannot lose. See [known limitations](docs/known-limitations.md).
+**Status: early version.** It was tested on one Windows PC and in Linux containers, not in a company yet. Always keep
+the originals of data you cannot lose. See [known limitations](docs/known-limitations.md).
 
 ## What works
 

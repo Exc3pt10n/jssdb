@@ -3,7 +3,7 @@
 **Data and queries**
 - Types are bool, i64, f64, utf8, date, timestamp and decimal with up to 18 digits, whose sums and
   products must fit as well. No time zones, and months can only be added to constant dates.
-- There are no right or full outer joins. The [SQL subset](sql.md) is limited accordingly.
+- The [SQL subset](sql.md) is what the platform and common tools needed, not the whole language.
 - `DELETE` and `UPDATE` change one table each and cannot look at others. Each statement
   [rewrites the table in memory](storage-design.md#removing-rows), about 60 ms for 10M rows of four columns, and logs updated
   rows with all their columns. They suit occasional corrections, not many small changes. For every run of neighboring rows that go,
@@ -18,8 +18,8 @@
 **Durability**
 - [Transactions](server.md#transactions) have snapshot isolation, which is weaker than serializable: two of them can each
   change what the other has read. There are no keys, unique columns or other constraints but types and NOT NULL.
-- Crash recovery was tested by simulated failures and killed processes, never by cutting power,
-  and only on NTFS.
+- Crash recovery was tested by simulated failures and killed processes, on Windows (NTFS) and in Linux containers, [never by cutting the
+  power of a real machine](storage-design.md#how-this-was-tested).
 - Damaged table files can be [set aside](storage-design.md#damaged-table-files) and their intact rows
   [recovered](storage-design.md#recovering-rows). One wrong byte costs all values in its 1 MiB block, and
   the recovered table carries no mark that rows are missing.
@@ -62,12 +62,19 @@
 **Security**
 - While mapping a new block, a library below the JIT briefly has it empty, writable and
   executable; see [jit.md](jit.md).
-- The server listens on 127.0.0.1 only and has no authentication or encryption, also on the port for
+- The server of the database (`jssdb serve`) listens on 127.0.0.1 only and has no authentication or encryption, also on the port for
   [clients of PostgreSQL](postgres.md). With `--write`, every program and
-  user on the machine can change and drop the tables.
+  user on the machine can change and drop the tables. The [platform](platform.md) has users, roles and encryption of its own.
+- The platform's roles protect its pages, not its files: whoever can read the project folder or a backup can read all data.
+- No outsiders have tested the security. Keep the platform in a company network or a VPN.
 - The parsers are fuzzed by mutation in the test suite, not by a coverage-guided fuzzer.
 
 **Evidence**
-- Tested only on Windows x86-64, on one machine with one GPU.
-- No comparison with PostgreSQL. The 22 queries of TPC-H run and agree with DuckDB at scale 0.02, but were not measured. The ClickBench queries run and agree with DuckDB on 3,000
-  made-up rows; they were not measured, nor run on the real data.
+- Tested on one Windows PC with one GPU, on machines of GitHub, and in Linux containers in the cloud, all x86-64. The platform has not run on a
+  real server in a company yet, nor longer than an hour under load.
+- [200 people at once](platform.md#how-many-people-it-serves) are measured with 3 million rows on 4 cores. With 500 who all filter
+  differently, an overview took more than 5 seconds.
+- Sources and sign-in were tried against real software where it was free to use, not against SAP, Entra ID or an Active Directory of Microsoft.
+- No comparison with PostgreSQL. The 22 queries of TPC-H agree with DuckDB at scale 0.02; what was timed are
+  [queries like them](performance-results.md) on made-up data of scale 1, in the cloud. The ClickBench queries agree with DuckDB on 3,000
+  made-up rows and were neither timed nor run on the real data.
