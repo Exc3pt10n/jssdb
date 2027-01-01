@@ -79,7 +79,7 @@ Needed are TLS 1.2, cookies with `SameSite` and `__Host-`, and Content Security 
 
 ## Connections
 
-JSSDB never contacts its makers. It connects only to what was set up on the command line:
+With one exception JSSDB connects only to what was set up on the command line. The exception is the question to GitHub whether [a newer version](platform.md#when-a-newer-version-is-out) is published. It can be switched off, and its makers learn nothing from it:
 
 | To | Protected by | If it does not answer |
 |---|---|---|
@@ -89,6 +89,9 @@ JSSDB never contacts its makers. It connects only to what was set up on the comm
 | Provider (OpenID Connect) | HTTPS only, no redirects | The same |
 | Mail server, webhooks | TLS | Tried again later |
 | Folder for the second backup (`--zweite-sicherung`) | The system that mounts it, such as NFS or SMB. JSSDB opens no connection itself | Tried again every minute, and reported. Nothing else waits for it |
+| `api.github.com`, a minute after the start and then once a day | HTTPS only with a checked certificate, also after a redirect. 20 seconds and 4 MB at most | Nothing happens, the next try is a day later |
+
+**What GitHub learns** is the address from which the server reaches the internet and the word `jssdb`, not the version in use and nothing about the project. `--ohne-versionshinweis` switches the question off. Of the answer only the numbers of versions are used. They are read as numbers, and the link on the page is made of them and a fixed address. Nothing is downloaded or installed.
 
 People who use the page cannot enter an address anywhere.
 

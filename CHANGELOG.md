@@ -27,6 +27,7 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 - Die `merkmale` einer Planung lassen sich ändern, auch wenn schon Werte eingetragen sind. Bis die Daten neu geladen sind, sagt die Seite, was zu tun ist.
 - Vorschau, bevor eine Excel-Datei in eine Planung übernommen wird.
 - `vorschlag` übersetzt Namen in einer Datei in die Schlüssel der Stammdaten und fragt bei ähnlichen Namen nach, auch bei Tippfehlern wie „Bäckerei Hansn“.
+- Hinweis auf der Seite, wenn es eine neuere Version gibt, für die Rolle `alles`. Installiert wird nichts von selbst. `--ohne-versionshinweis` schaltet ihn ab.
 - `jssdb app einrichten` zeigt, was nach einem Wiederherstellen noch fehlt. Das Firmenkonto lässt sich mit Fragen einrichten.
 - Warnung, wenn eine Lieferung frühere Zeilen wiederholt, und wenn ein Ausliefern die Änderung eines anderen rückgängig machen würde.
 - [Sicherheit der Plattform](docs/security.md): was geprüft ist, bekannte Lücken, Unterlagen für externe Tester (Englisch).

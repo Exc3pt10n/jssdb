@@ -41,6 +41,7 @@ mod meaning;
 mod metrics;
 mod model;
 mod need;
+mod newer;
 mod notify;
 mod odbc;
 mod openid;

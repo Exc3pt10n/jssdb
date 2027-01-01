@@ -81,7 +81,7 @@ The other way round, developers can fetch [test data](platform.md#test-data-from
 
 ## Updating the program
 
-What an update keeps, and what the numbers mean, is promised [in the handbook](handbuch/versionen.md) (German). Changes are listed in the [change log](../CHANGELOG.md).
+What an update keeps, and what the numbers mean, is promised [in the handbook](handbuch/versionen.md) (German). Changes are listed in the [change log](../CHANGELOG.md). The page tells people with the role `alles` [when a newer version is out](platform.md#when-a-newer-version-is-out); `--ohne-versionshinweis` in `OPTIONEN` of `/etc/jssdb/verkauf.conf` switches that off.
 
 Unpack the new archive and run the same command as for the first time:
 

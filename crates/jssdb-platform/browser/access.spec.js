@@ -81,3 +81,21 @@ test("a limited role sees neither hidden rows nor hidden figures, on no page and
   // Pages that wait for an answer now would report that it never came.
   await page.unrouteAll({ behavior: "wait" });
 });
+
+test("who runs the platform sees that there is a newer version", async ({ platform }) => {
+  const newer = ["9.8.7", "https://github.com/Exc3pt10n/jssdb/releases/tag/v9.8.7"];
+  const page = await platform.signIn("adam");
+  const link = page.locator("#neuer a");
+  await expect(link).toBeHidden();
+  // The tests do not ask GitHub, so the answer of the server gets what it would say.
+  await page.route("**/api/app?*", async (route) => {
+    const response = await route.fetch();
+    const app = await response.json();
+    expect(app.neuer).toBeNull();
+    await route.fulfill({ response, json: { ...app, neuer: newer } });
+  });
+  await page.reload();
+  await expect(link).toHaveText("JSSDB 9.8.7 ist da");
+  await expect(link).toHaveAttribute("href", newer[1]);
+  await page.unrouteAll({ behavior: "wait" });
+});

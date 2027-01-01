@@ -21,7 +21,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 1.1.1 | 2 | yes | An address or a form is decoded once, in `http.rs`, before anything looks at it. What is not UTF-8 is refused. |
 | 1.1.2 | 2 | yes | SQL, LDAP filters, addresses, JSON, CSV and headers are each escaped where they are put together. |
 | 1.2.1 | 1 | yes | Pages are built with `textContent` and attributes, never from HTML. File names in headers keep only letters, digits and `._-`. *Tested.* |
-| 1.2.2 | 1 | yes | `encode` in `http.rs`, `URLSearchParams` in the page. No address in a page comes from data. |
+| 1.2.2 | 1 | yes | `encode` in `http.rs`, `URLSearchParams` in the page. No address in a page comes from data. The link to a newer version is a fixed address with three numbers (`newer.rs`). |
 | 1.2.3 | 1 | yes | No script is built dynamically. JSON is written by `text` in `http.rs` or serde_json. |
 | 1.2.4 | 1 | yes | Names have to be those of the model. Values become literals of the right type, and quotes are doubled. *Tested.* |
 | 1.2.5 | 1 | yes | The only program that is started is `git`, without a shell, and only on the command line. |
@@ -346,8 +346,8 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 13.2.1 | 2 | no | Sources are read with a password, as most databases expect. |
 | 13.2.2 | 2 | operator | JSSDB runs as its own user without rights. Sources need only accounts that may read. |
 | 13.2.3 | 2 | yes | There are none in JSSDB. |
-| 13.2.4 | 2 | partly | Only what was set up is contacted. Use a firewall for a hard limit. |
-| 13.2.5 | 2 | partly | Only what was set up is contacted. Use a firewall for a hard limit. |
+| 13.2.4 | 2 | partly | Only what was set up is contacted, and `api.github.com` for newer versions unless that is switched off. Use a firewall for a hard limit. |
+| 13.2.5 | 2 | partly | Only what was set up is contacted, and `api.github.com` for newer versions unless that is switched off. Use a firewall for a hard limit. |
 | 13.2.6 | 3 | yes | See 13.1.2. |
 | 13.3.1 | 2 | no | Gap. Passwords of sources are in files that only the user of the service can read, not in a vault. |
 | 13.3.2 | 2 | yes | *Tested.* |
@@ -369,7 +369,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 14.1.2 | 2 | yes | [Data](security.md#data) |
 | 14.2.1 | 1 | partly | Passwords and sessions never. Filters of a report are in its address, so that it can be sent to colleagues, and can contain values such as a customer. JSSDB logs no addresses. |
 | 14.2.2 | 2 | yes | Answers are kept in the memory of the server, separately for each set of rights, and nowhere else. |
-| 14.2.3 | 2 | yes | Nothing is sent to anybody. |
+| 14.2.3 | 2 | yes | No data are sent to anybody. The question for newer versions names only the word `jssdb`. |
 | 14.2.4 | 2 | partly | As [Data](security.md#data) says. Exports are not logged yet. |
 | 14.2.5 | 3 | yes | `no-store`, and 404 for what does not exist. *Tested.* |
 | 14.2.6 | 3 | yes | Figures can be hidden by role. |

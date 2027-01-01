@@ -346,6 +346,8 @@ Es fehlt nichts: …
 
 Was neu ist und was du vorher tun musst, steht in der [Liste der Änderungen](../../CHANGELOG.md), und worauf du dich verlassen kannst, unter [Versionen und Updates](versionen.md).
 
+**Dass es eine neue Version gibt,** zeigt die Seite allen mit der Rolle `alles`. Dafür fragt JSSDB einmal am Tag bei GitHub nach. Installiert wird dabei nichts. GitHub erfährt nur, von welcher Internetadresse gefragt wurde, nichts über euer Projekt oder eure Version. Ohne Internet geschieht nichts. Mit `--ohne-versionshinweis` beim Starten schaltest du die Nachfrage ab, auf einem Linux-Server in der Zeile `OPTIONEN` von `/etc/jssdb/verkauf.conf`.
+
 Auf einem Linux-Server mit dem [Paket](#als-dienst-auf-einem-linux-server) macht das ein einziger Befehl. Sonst:
 
 1. Beende die Seite und mach eine Sicherung.
