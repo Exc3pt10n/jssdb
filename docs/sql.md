@@ -219,6 +219,8 @@ All steps take effect together or not at all, each on what the one before it has
 - **If columns are added, dropped or get another type, the whole table is written anew**, as by `CREATE OR REPLACE TABLE`, and mostly also for `SET NOT NULL`. Others read the
   old one meanwhile, and writes wait. Names, defaults and constraints are changed without writing rows. After a new type the rows may be stored in another order.
 - A [view](#views) that needs what is dropped or renamed makes the statement fail. `DROP ... CASCADE` drops it, too. Views are not rewritten for a new name.
+  One case is not noticed: if a subquery in the view names the column without its table, and a table around it has one of the same name, the view means that one afterwards. So write `t.column` there.
+- If a column gets two types in one statement, both convert the value from before the statement.
 - Not possible: `SET SCHEMA`, `SET STATISTICS` and other settings of PostgreSQL, and `ALTER VIEW`.
 
 ## Views
