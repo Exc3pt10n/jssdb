@@ -22,13 +22,6 @@ install -o jssdb -g jssdb -m 600 kette.pem schluessel.pem /etc/jssdb/
 
 Danach trägst du beides in `/etc/jssdb/verkauf.conf` ein, das Beispiel steht dort schon, und startest neu mit `systemctl restart jssdb@verkauf`. Ob es läuft, zeigt `jssdb-server stand`.
 
-Lieferungen werden nicht mitgeschickt. Leg sie vor dem ersten Ausliefern in den Ordner `daten` des Projekts, auch sie müssen `jssdb` gehören:
-
-```sh
-install -d -o jssdb -g jssdb -m 700 /var/lib/jssdb/verkauf/daten
-install -o jssdb -g jssdb -m 600 *.csv /var/lib/jssdb/verkauf/daten/
-```
-
 Wer ausliefert, braucht einen eigenen Nutzer mit der Rolle `alles`. So steht im Protokoll, wer was geändert hat:
 
 ```sh
@@ -61,9 +54,15 @@ Arbeitet ihr zu mehreren, leg dafür ein gemeinsames Projekt auf eurem Git-Serve
 jssdb app ausliefern verkauf https://server.firma.de --nutzer dora
 ```
 
-Das ist nur eine Vorschau. Sie nennt den Stand, der auf dem Server läuft, und was sich an Dateien und Daten ändern würde. Passt alles, kommt derselbe Befehl noch einmal, mit `--ja` und dem Code aus der letzten Zeile.
+Das ist nur eine Vorschau. Sie nennt den Stand, der auf dem Server läuft, und was sich an Dateien und Daten ändern würde. Die Dateien mit den Daten gehen nicht von selbst mit. Beim ersten Mal, und wenn eine neue Tabelle dazukommt, nennst du sie. Nimm dafür die echten Dateien, nicht deine Testdaten:
 
-Hat eure Firma eine eigene Zertifizierungsstelle, kennt der PC sie vielleicht nicht. Dann hängst du bei `ausliefern` und `testdaten` deren Zertifikat an: `--ca firma-ca.pem`.
+```sh
+jssdb app ausliefern verkauf https://server.firma.de --nutzer dora --lieferung daten/Auftraege_2026.csv --lieferung daten/Kunden.xlsx
+```
+
+Passt in der Vorschau alles, kommt derselbe Befehl noch einmal, mit `--ja` und dem Code aus der letzten Zeile.
+
+Hat eure Firma eine eigene Zertifizierungsstelle, kennt der PC sie vielleicht nicht. Dann hängst du bei `ausliefern`, `hochladen` und `testdaten` deren Zertifikat an: `--ca firma-ca.pem`.
 
 ## Ein neuer PC oder eine neue Kollegin
 
@@ -76,7 +75,9 @@ jssdb app testdaten verkauf https://server.firma.de --nutzer emil
 
 Auch das ist erst eine Vorschau, und `--ja` mit dem Code holt die Daten. Danach zeigt `jssdb app starten verkauf` alle Berichte auf dem eigenen PC. Zum Holen reicht eine Rolle mit `testdaten: ja`, zum Ausliefern nicht.
 
-Kommt eine neue Datei dazu, die es auf dem Server noch nicht gibt, legst du sie auf dem PC nach `daten` und [nimmst sie auf](bauen-mit-aica.md#2-die-datei-aufnehmen). Sie wird neben den Testdaten geladen. Vor dem Ausliefern muss sie auch auf den Server.
+Kommt eine neue Datei dazu, die es auf dem Server noch nicht gibt, legst du sie auf dem PC nach `daten` und [nimmst sie auf](bauen-mit-aica.md#2-die-datei-aufnehmen). Sie wird neben den Testdaten geladen. Beim Ausliefern schickst du sie mit `--lieferung` mit.
+
+Spätere Dateien für Tabellen, die es schon gibt, [lädt man auf der Seite hoch](betreiben.md#neue-dateien-hochladen). Das kann auch jemand ohne JSSDB auf dem PC.
 
 ## Jede Änderung
 
@@ -118,7 +119,7 @@ Die Sicherung, die der Server vor jeder Auslieferung macht, brauchst du nur, wen
 | Meldung | Lösung |
 |---|---|
 | `UnknownIssuer` | Der PC kennt die Zertifizierungsstelle nicht: `--ca DATEI` |
-| `auf dem Server fehlen noch Lieferungen` | Die genannten Dateien auf dem Server in den genannten Ordner legen |
+| `auf dem Server fehlen noch Lieferungen` | Die genannten Dateien mit `--lieferung` mitschicken |
 | `auf dem Server darf JSSDB den Ordner … nicht lesen` | `chown -R jssdb: /var/lib/jssdb/verkauf/daten` auf dem Server |
 | `diese Änderungen sind noch nicht in Git` | Erst committen, dann ausliefern |
 | `seit der Vorschau hat sich das Modell … geändert` | Jemand war schneller. Die Vorschau noch einmal ansehen |

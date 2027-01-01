@@ -355,7 +355,7 @@ impl<'a> Uses<'a> {
         let p = self.p;
         for (name, r) in &p.roles {
             let (by, file) = (Part::new(What::Role, name), format!("rollen/{name}.yaml"));
-            for (what, s) in [(What::Report, &r.reports), (What::Planning, &r.plannings), (What::Planning, &r.views)] {
+            for (what, s) in [(What::Report, &r.reports), (What::Planning, &r.plannings), (What::Planning, &r.views), (What::Table, &r.uploads)] {
                 // Whoever may see all of them needs no change for one.
                 if let Selection::These(names) = s {
                     names.iter().for_each(|(n, line)| self.add(Part::new(what, n), &by, &file, *line));

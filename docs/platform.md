@@ -998,6 +998,7 @@ laden: nein                  # ja: may load data and read messages of runs
 freigeben: nein              # ja: may approve the plannings of which they see all
 sperren: nein                # ja: may lock and unlock the plannings of which they see all
 testdaten: nein              # ja: may fetch disguised test data, of all tables
+hochladen: [absatz_roh]      # or alle: rohdaten for which the role may send files
 ```
 
 - **What no role allows is refused.** The role `alles` always exists and may do everything.
@@ -1078,7 +1079,7 @@ Tried on 2026-12-31 with Samba 4.19 as the Active Directory and made-up people: 
 
 - **Rechte:** users created, deleted or given other roles, new passwords (never the passwords themselves), changed lines in `rollen/`, and what the [company sign-in](#signing-in-with-the-account-of-the-company) changes.
 - **Modell:** every changed line of the model, from the run on that put it in force. Shipping counts as such a run, starting the platform too.
-- **Daten:** runs, sources of data set up, changed or deleted, and restored backups.
+- **Daten:** runs, [files sent to the server](#sending-files-to-a-server), sources of data set up, changed or deleted, and restored backups.
 - **Planung:** changed values per entry, locks, submissions and approvals. Private drafts stay out until they are published.
 
 A change of users or sources that cannot be written down does not happen. If the change of a model cannot be written down, the run says so. On the command line the name is that of the account on the computer. Nobody can change the list on the page, and AICA's read access does not show it. But it is a file, `zugang/protokoll.jsonl`: whoever can write to the project folder can change it, and whoever edits `zugang/nutzer.yaml` by hand leaves no line. Backups contain it. While the platform runs, the command shows only what is in the file; the page shows everything.
@@ -1154,12 +1155,31 @@ The first command sends the model to the server, which checks it, computes it wi
 
 - **Only a commit.** The project must be in Git without open changes. The log of runs on the server names the commit.
 - **Several developers:** every shipping replaces the whole model, or the whole [area](#areas). The preview names the commit that runs on the server and who shipped it. If the server has a file in a version that is in no commit up to yours, it warns: somebody else has shipped it, and you have not pulled it, or you go back. It does not refuse. The warning needs the new version on both sides, and compares contents with the history in Git, so a clone without the whole history can warn for no reason.
-- **What is sent:** the files `.yaml` and `.sql`. Deliveries, database, users and plan values belong to each computer and stay there.
+- **What is sent:** the files `.yaml` and `.sql`. Deliveries go along only if they are named, each with `--lieferung DATEI`. That is for the first file of a new table; [for tables that are there](#sending-files-to-a-server) it needs no shipping. The files must lie in the project, where the model looks for them. Database, users and plan values belong to each computer and stay there.
 - **What the server needs:** a project folder, which may be empty but for its users, the deliveries of the model, its own [databases](#databases-as-sources) if the model names some, `--sicherungen`, and a user with the role `alles`. Without users nobody can ship.
 - **What it can reach:** a model can load every file in the project folder except those in `zugang` and `datenbank`, and send any query to the databases set up on the server. Keep the key of the certificate and other secrets outside.
 - **Password:** asked for, or taken from the environment variable `JSSDB_PASSWORT`. It is only sent encrypted, except to the own computer.
 - **Own certificate authority:** `--ca DATEI` trusts the certificates in that file instead of those that the system trusts.
 - **The way back:** check out the earlier commit and ship it. Plan values entered since then stay. The backup is for the case that the data is wrong too; it goes back to a new folder, without what was entered later.
+
+## Sending files to a server
+
+A new delivery need not be copied to the server by hand. On the page it is **Dateien hochladen**, for everybody with a role that has `hochladen`, and on the command line, without a project on this computer:
+
+```sh
+jssdb app hochladen https://server.firma.de absatz_roh absatz_2027.csv --nutzer bea                          # only show
+jssdb app hochladen https://server.firma.de absatz_roh absatz_2027.csv --nutzer bea --ja 8c1f0e5a7d3b2946    # do it
+```
+
+The server computes what a run with this file would change, with the same checks as for a file that lies there: columns, values, rules, rows that came before, unknown names. Only with the agreement the file goes to its folder and the run begins, which loads this table and what follows from it. If that run fails, the file is taken away again. A file that would change nothing is refused.
+
+- **Who:** `hochladen` names tables of the kind `rohdaten` with a `datei`. `laden: ja` is not needed for it, and does not include it. If two tables read the same file, the right is needed for both. Without users nobody can send files.
+- **Which files:** CSV, `.xlsx` and `.xlsm`. For `.xls`, `.xlsb`, `.ods` and Parquet nobody can say beforehand how much memory they take, so they still have to be copied there.
+- **Where to:** only the folder and the names that the model gives for that table. If it knows only one name, the file gets that one, whatever it is called here. `zugang`, `datenbank`, files of the model and names with a dot in front cannot be reached.
+- **Nothing is overwritten unnoticed.** With a `*` in `datei`, a name that is there is refused. With one fixed name the new file replaces the old one, which the preview says, and only if the old one is in the database already.
+- **Limits:** 2 GB for a file, 50 MB for a workbook. Since a workbook is read into memory and a small one can unpack to very much, it is measured first and refused if it would take more than a quarter of the memory (at most 2 GB). One cell far away from the others counts too. Of each person 10 files with 2 GB together may wait for their preview or the agreement, of all 100 with 8 GB. The disk must keep 512 MB free besides twice the size of the file.
+- **What is left behind:** nothing. Files wait in `.hochgeladen` in the project, which no run and no backup looks at. They are deleted after a refusal, after an hour (five minutes if a file did not come completely) and when the platform starts. If the computer stops in the middle of the run, after the agreement, the file can be in its place already, and the next run loads it.
+- **What the preview shows:** rows and messages of all tables that follow from this one, and a message can contain a value. So does a message of a run. And whoever sends the files of a table that [decides about rights](#users-and-roles) decides about rights.
 
 ## Test data from a server
 

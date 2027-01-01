@@ -1,6 +1,6 @@
 //! As much HTTP as forms in a browser need.
 
-use crate::web::{LOAD, SHIP};
+use crate::web::{LOAD, SHIP, UPLOAD};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -142,12 +142,12 @@ pub fn read(stream: impl Read, known: impl Fn(&Request) -> bool) -> io::Result<R
     r.values = form(query)?;
     if let Some(length) = r.header("content-length") {
         let length: usize = length.parse().map_err(|_| bad("bad length"))?;
-        if length > MAX_BODY && (length > MAX_MODEL || ![SHIP, LOAD].contains(&r.path.as_str()) || !known(&r)) {
+        if length > MAX_BODY && (length > MAX_MODEL || ![SHIP, LOAD, UPLOAD].contains(&r.path.as_str()) || !known(&r)) {
             return Err(bad("body too long"));
         }
         let mut body = vec![0; length];
         input.read_exact(&mut body)?;
-        if r.path == LOAD {
+        if [LOAD, UPLOAD].contains(&r.path.as_str()) {
             r.file = body;
             return Ok(r);
         }

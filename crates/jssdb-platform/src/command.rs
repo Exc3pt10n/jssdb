@@ -82,6 +82,9 @@ jssdb app - Anwendungen aus Textdateien
                                                   verschlüsselt und auch für andere Rechner; dafür
                                                   muss es Nutzer geben. 0.0.0.0 steht für alle Adressen
            [--sicherungen ORDNER]                 jeden Tag dort sichern, die letzten 14 bleiben
+  jssdb app hochladen  https://SERVER:PORT TABELLE DATEI --nutzer NAME [--ca DATEI] [--ja STAND]
+                                                  eine neue Datei mit Daten an einen Server schicken, erst
+                                                  nur zeigen, was sie ändern würde
   jssdb app testdaten  PROJEKT https://SERVER:PORT --nutzer NAME [--ca DATEI] [--ja STAND]
                                                   zeigen, welchen Ausschnitt der Daten auf dem Server man
                                                   zum Entwickeln bekäme und wie er geschützt ist, und mit
@@ -108,7 +111,8 @@ jssdb app - Anwendungen aus Textdateien
   jssdb app ausliefern PROJEKT https://SERVER:PORT --nutzer NAME [--ca DATEI] [--ja STAND]
                                                   zeigen, was dieser Stand aus Git auf dem Server ändern
                                                   würde, und mit --ja und dem gezeigten STAND ändern.
-                                                  Mit --bereich NAME nur diesen Bereich
+                                                  Mit --bereich NAME nur diesen Bereich. Neue Dateien mit
+                                                  Daten schickt --lieferung DATEI mit, auch mehrmals
                                                   Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
 
 PROJEKT ist ein Ordner. Die Datenbank liegt darin unter 'datenbank', oder mit --data DIR woanders.
@@ -152,6 +156,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let mut port = None;
     let (mut anew, mut renew, mut delete, mut open_line, mut secret) = (false, false, false, false, false);
     let (mut on_day, mut table): (Option<String>, Option<String>) = (None, None);
+    let mut deliveries: Vec<String> = Vec::new();
     let (mut into, mut login, mut authority, mut agreed) = (None, None, None, None);
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
     let (mut to, mut from, mut trial, mut guided) = (None, None, false, false);
@@ -176,6 +181,10 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             "--schluessel" => &mut key,
             "--an" => &mut to,
             "--von" => &mut from,
+            "--lieferung" => {
+                deliveries.push(it.next().ok_or("--lieferung braucht eine Datei")?.clone());
+                continue;
+            }
             "--testen" => {
                 trial = true;
                 continue;
@@ -258,16 +267,19 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if secret && guided {
         return Err("--einrichten fragt schon nach dem Geheimnis. Nimm eines von beiden".into());
     }
-    let asks_server = matches!(positional[..], ["ausliefern", ..] | ["testdaten", _, _]);
+    let asks_server = matches!(positional[..], ["ausliefern" | "hochladen", ..] | ["testdaten", _, _]);
+    if !deliveries.is_empty() && positional.first() != Some(&"ausliefern") {
+        return Err("--lieferung gehört nur zu 'ausliefern'".into());
+    }
     if (login.is_some() || agreed.is_some()) && !asks_server {
-        return Err("--nutzer und --ja gehören nur zu 'ausliefern' und 'testdaten' mit der Adresse eines Servers".into());
+        return Err("--nutzer und --ja gehören nur zu 'ausliefern', 'hochladen' und 'testdaten' mit der Adresse eines Servers".into());
     }
     if authority.is_some() && !connects && !asks_server {
-        return Err("--ca gehört nur zu 'ausliefern', 'testdaten' und zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
+        return Err("--ca gehört nur zu 'ausliefern', 'hochladen', 'testdaten' und zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
     }
     // The others only read files that are no secrets.
     let folders = match positional[..] {
-        [] | ["pruefen" | "ausliefern", ..] => &[][..],
+        [] | ["pruefen" | "ausliefern" | "hochladen", ..] => &[][..],
         ["sichern" | "wiederherstellen", ..] => &positional[1..],
         _ => &positional[1..positional.len().min(2)],
     };
@@ -487,11 +499,17 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
         ["ausliefern", project, url] => {
             checked(project)?;
             let root = Path::new(project);
+            let deliveries = deliveries.iter().map(|d| in_project(root, d)).collect::<Result<Vec<_>, _>>()?;
             let mut client = ship::Client::new(url, authority.as_deref().map(Path::new))?;
             let (version, files) = (ship::version(root)?, ship::files(root)?);
             let login = login.ok_or("es fehlt --nutzer NAME, jemand mit der Rolle 'alles' auf dem Server")?;
             let password = ask_password(&login)?;
-            say(out, client.ship(root, (&login, &password), &version, (&files, area.as_deref()), agreed.as_deref())?.trim_end())
+            say(out, client.ship(root, (&login, &password), &version, (&files, area.as_deref()), agreed.as_deref(), &deliveries)?.trim_end())
+        }
+        ["hochladen", url, table, file] => {
+            let mut client = ship::Client::new(url, authority.as_deref().map(Path::new))?;
+            let login = login.ok_or("es fehlt --nutzer NAME, jemand mit dem Recht 'hochladen' für die Tabelle oder der Rolle 'alles' auf dem Server")?;
+            say(out, client.deliver((&login, &ask_password(&login)?), table, Path::new(file), agreed.as_deref())?.trim_end())
         }
         ["testdaten", project] => {
             let mut store = open(&existing(&database(project))?)?;
@@ -872,6 +890,15 @@ fn write_all(files: &[(PathBuf, &[u8])]) -> Done {
         fs::write(path, content).map_err(|e| failed(path, e))?;
     }
     Ok(())
+}
+
+/// The path of a file in the project, as the model writes it. It can be given from there or from here.
+fn in_project(root: &Path, file: &str) -> Result<String, String> {
+    let wrong = || format!("{file}: diese Datei gibt es im Projekt nicht");
+    let full = [root.join(file), PathBuf::from(file)].into_iter().find(|p| p.is_file()).ok_or_else(wrong)?;
+    let (full, root) = (full.canonicalize().map_err(|_| wrong())?, root.canonicalize().map_err(|_| wrong())?);
+    let parts: Vec<_> = full.strip_prefix(&root).map_err(|_| wrong())?.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    Ok(parts.join("/"))
 }
 
 fn ask_password(whose: &str) -> Result<String, String> {

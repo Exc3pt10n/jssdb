@@ -44,7 +44,7 @@ chef: alles
 - **`werte`** begrenzen die Zeilen, bevor summiert wird. Auch Summen verraten also nichts.
 - **`verborgen`** entfernt eine Kennzahl überall, auch aus allem, was aus ihr berechnet wird. Anna sieht deshalb auch keine Marge.
 - **Ansehen ohne Ändern:** `ansehen: [umsatzplanung]` statt `planungen`.
-- **Weitere Rechte:** `laden: ja`, `sperren: ja` und `freigeben: ja`.
+- **Weitere Rechte:** `laden: ja`, `sperren: ja` und `freigeben: ja`. Mit `hochladen: [auftraege_roh]` darf jemand [neue Dateien bringen](#neue-dateien-hochladen).
 - **Eine geänderte Rolle gilt** nach dem nächsten Lauf oder Neustart. Willst du jemandem sofort etwas nehmen, ändere die Rollen der Person: `jssdb app nutzer JSSDB-Beispiel anna --rollen alles` oder eine andere.
 - **Passwort vergessen:** `--neues-passwort` vergibt ein neues. `--loeschen` entfernt die Person, ihre Planwerte bleiben.
 
@@ -133,7 +133,33 @@ Der Befehl fragt nach dem Passwort. Der Server prüft das Modell, rechnet es mit
 jssdb app ausliefern verkauf https://server.firma.de --nutzer chef --ja 19f229e479112b4f
 ```
 
-Vorher macht der Server eine Sicherung. Dafür muss er mit `--sicherungen` laufen. Daten, Nutzer und Planwerte bleiben auf dem Server, übertragen wird nur das Modell. Lieferungen legst du deshalb selbst auf den Server. Scheitert der Lauf, bleibt das alte Modell in Kraft.
+Vorher macht der Server eine Sicherung. Dafür muss er mit `--sicherungen` laufen. Daten, Nutzer und Planwerte bleiben auf dem Server, übertragen wird nur das Modell. Die erste Datei einer neuen Tabelle schickst du mit `--lieferung daten/Kosten_2026.csv` mit. Scheitert der Lauf, bleibt das alte Modell in Kraft.
+
+## Neue Dateien hochladen
+
+Neue Dateien muss niemand von Hand auf den Server kopieren. Auf der Seite **Dateien hochladen** steht jede Tabelle, für die du das darfst, mit dem Dateinamen, den sie erwartet. Du wählst die Datei aus und siehst, was sie ändern würde, auch fehlende Spalten, falsche Werte und Zeilen, die schon einmal kamen. Erst wenn du zustimmst, wird sie geladen.
+
+![Vorschau einer hochgeladenen Datei mit den Zeilen jeder Tabelle vorher und danach](bilder/hochladen.png)
+
+Das Recht dazu steht in einer Rolle, zum Beispiel für den Vertrieb, der jeden Monat seine Aufträge bringt:
+
+```yaml
+# rollen/bringt_auftraege.yaml
+rolle: bringt_auftraege
+hochladen: [auftraege_roh]
+```
+
+Als Befehl geht es auch, ohne dass auf dem PC ein Projekt liegt. Mit `--ja` und dem Code aus der Vorschau wird die Datei übernommen:
+
+```sh
+jssdb app hochladen https://server.firma.de auftraege_roh Auftraege_2027.csv --nutzer dora
+```
+
+- **Nichts wird unbemerkt überschrieben.** Gibt es den Namen schon, nimm einen anderen. Kennt das Modell nur einen festen Namen, ersetzt die neue Datei die alte, und die Vorschau sagt es.
+- **Scheitert das Laden,** verschwindet die Datei wieder, und alle Tabellen sind wie vorher.
+- **Grenzen:** 2 GB je Datei, 50 MB bei Excel. Von dir können 10 Dateien zugleich warten. Sehr große Excel-Dateien lehnt der Server ab, damit ihm nicht der Speicher ausgeht. Speichere sie als CSV.
+- **Arten:** CSV, `.xlsx` und `.xlsm`. Andere, zum Beispiel `.xls` und Parquet, muss weiterhin jemand auf den Server kopieren.
+- **Wer was gebracht hat,** steht im Protokoll.
 
 ## Testdaten auf den PC holen
 

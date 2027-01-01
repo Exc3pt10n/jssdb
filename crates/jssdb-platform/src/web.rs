@@ -23,6 +23,7 @@ use crate::period::Period;
 use crate::protocol::{self, KINDS, Line};
 use crate::testdata;
 use crate::tls::Tls;
+use crate::upload::{self, Sent, Uploads};
 use crate::workbook;
 use crate::company::{self, Company, Failed, Way};
 use crate::openid::BACK;
@@ -56,6 +57,10 @@ pub const LOAD: &str = "/api/einlesen";
 pub const UNKNOWN: &str = "das gibt es hier nicht";
 /// Where test data are fetched.
 pub const TESTS: &str = "/api/testdaten";
+/// Where files with data are sent to, in pieces.
+pub const UPLOAD: &str = "/api/hochladen";
+/// Where it is asked what such a file would change, and where it is taken in.
+pub const TAKE: &str = "/api/lieferung";
 /// Where the way to the provider of the company begins.
 const GO: &str = "/anmeldung/firma";
 /// How often the schedule is looked at.
@@ -176,6 +181,10 @@ struct Web {
     running: Mutex<()>,
     /// Held while test data are put together.
     fetching: Mutex<()>,
+    /// Files that people have sent and not yet agreed to.
+    uploads: Uploads,
+    /// Held while it is computed what one of them changes.
+    previewing: Mutex<()>,
     /// Held while the log is folded into the table files. Who waits for it must not have `app`.
     folding: Mutex<()>,
     /// The run that is under way, for others to look at. Not those that only ask for new rows.
@@ -211,7 +220,8 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
     let gate = Gate::new(std::thread::available_parallelism().map_or(2, usize::from));
-    let web = Arc::new(Web { app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let uploads = Uploads::of(&root);
+    let web = Arc::new(Web { uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -540,6 +550,7 @@ impl Web {
                 eprintln!("Nachrichten: {problem}");
             }
             said = problem;
+            self.uploads.forget_old();
             std::thread::sleep(TICK);
         }
     }
@@ -667,6 +678,14 @@ impl Web {
     /// Check a sent model and say what it would change. With the fingerprint from that answer it
     /// takes the place of the present one, after a backup.
     fn ship(&self, r: &Request, user: &str) -> Result<String, String> {
+        let ids: Vec<&str> = r.values.iter().filter(|(n, _)| n == "lieferung").map(|(_, v)| v.as_str()).collect();
+        let done = ids.iter().map(|id| self.uploads.get(user, id)).collect::<Result<Vec<_>, _>>().and_then(|files| self.ship_with(r, user, &files));
+        ids.iter().for_each(|id| self.uploads.discard(user, id));
+        done
+    }
+
+    /// The same with files for tables of that model.
+    fn ship_with(&self, r: &Request, user: &str, brought: &[Sent]) -> Result<String, String> {
         let mut sent = Vec::new();
         for (n, v) in &r.values {
             match (n.as_str(), sent.last_mut()) {
@@ -692,13 +711,22 @@ impl Web {
             "der Bereich '{a}' passt nicht zu dem, was auf dem Server ist. Geändert ist nichts. Fehlt etwas Gemeinsames, dann liefere es zuerst aus, mit \
              --bereich {}\n{e}", crate::area::SHARED)));
         // Deliveries are where they always are.
-        let project = Project { root: root.clone(), ..staged? };
+        let mut project = Project { root: root.clone(), ..staged? };
         if project.tables.is_empty() {
             return Err("das Modell enthält keine Tabellen".into());
         }
         let db = self.app().store.database().clone();
+        load_own(&db)?;
+        let mut more = String::new();
+        for sent in brought {
+            let replaced = upload::bring(&mut project, &db, sent)?.map_or(String::new(), |n| format!(", ersetzt die Datei dort mit {}", upload::show_size(n)));
+            more.push_str(&format!("  {}: {}{replaced}\n", sent.target, upload::show_size(sent.size)));
+        }
+        if !more.is_empty() {
+            more.insert_str(0, "Lieferungen:\n");
+        }
         let missing: Vec<&str> = project.tables.iter().filter(|(n, t)| {
-            !t.file.is_empty() && db.table(n).is_none() && crate::source::find(&root, &t.file).is_ok_and(|f| f.is_empty())
+            !t.file.is_empty() && db.table(n).is_none() && project.deliveries(&t.file).is_ok_and(|f| f.is_empty())
         }).map(|(_, t)| t.file.as_str()).collect();
         // Somebody else, such as root, may have put them there.
         let folders: BTreeSet<&str> = project.tables.values().filter_map(|t| t.file.rsplit_once('/')).map(|f| f.0).collect();
@@ -707,16 +735,20 @@ impl Web {
             return Err(format!("auf dem Server darf JSSDB den Ordner {} nicht lesen. Er muss dem Konto gehören, unter dem JSSDB dort läuft", root.join(folder).display()));
         }
         if !missing.is_empty() {
-            return Err(format!("auf dem Server fehlen noch Lieferungen, denn sie werden nicht mitgeschickt: {}. Lege sie dort in den Ordner {}",
+            return Err(format!("auf dem Server fehlen noch Lieferungen, denn sie werden nicht von selbst mitgeschickt: {}. Schick die Dateien mit, jede mit --lieferung DATEI, oder lege sie dort in den Ordner {}",
                 missing.join(", "), root.display()));
         }
         let changes = compute(&project, &db, Load::All, &Progress::default())?;
-        let mut text = format!("Dateien:\n{}Daten:\n", ship::differences(&old, &new)).into_bytes();
+        let mut text = format!("Dateien:\n{}{more}Daten:\n", ship::differences(&old, &new)).into_bytes();
         crate::command::show(&changes, &mut text)?;
         text.extend(crate::impact::report((&self.app().project, &old), (&project, &new)).into_bytes());
         drop(changes);
         let text = String::from_utf8_lossy(&text).into_owned();
-        let print = ship::fingerprint(&old, &new);
+        let mut print = ship::fingerprint(&old, &new);
+        if !brought.is_empty() {
+            let sums = brought.iter().map(|s| file_sum(&s.path).map(|sum| format!("{} {sum}", s.target))).collect::<Result<Vec<_>, _>>()?;
+            print = checksum(format!("{print} {sums:?}").as_bytes())[..16].into();
+        }
         let Some(agreed) = r.value("zustimmung") else {
             let last = crate::runs::last_shipped(&self.app().store.database().clone());
             let last = last.map_or(String::new(), |l| format!("Auf dem Server läuft Stand {}, ausgeliefert von {} am {}.\n", l.0, l.1.user, show_time(l.1.begin)));
@@ -724,7 +756,7 @@ impl Web {
             return Ok(format!("Noch ist nichts geändert.\n{last}{text}Zum Ausliefern denselben Befehl mit: --ja {print}{present}"));
         };
         if agreed != print {
-            return Err("seit der Vorschau hat sich das Modell hier oder auf dem Server geändert. Sieh dir die Vorschau noch einmal an".into());
+            return Err("seit der Vorschau hat sich das Modell hier oder auf dem Server geändert, oder eine der Dateien. Sieh dir die Vorschau noch einmal an".into());
         }
         let into = self.backups.as_ref().ok_or("der Server muss mit --sicherungen laufen, damit es einen Weg zurück gibt")?;
         let backup = back_up(&root, &db, into)?;
@@ -733,7 +765,10 @@ impl Web {
         let (begin, reason) = (now(), format!("{}{version}", crate::runs::SHIPPED));
         let (progress, _shown) = self.show(begin, &reason, user);
         let run = Run { begin, reason: &reason, user, progress: &progress };
-        let done = ship::replace(&root, &new).and_then(|()| self.run_model(&run, Load::All, || Ok((project, new.clone()))));
+        let done = ship::replace(&root, &new).and_then(|()| {
+            project.brought.clear();
+            self.with_files(&root, brought, user, || self.run_model(&run, Load::All, || Ok((project, new.clone()))))
+        });
         if let Err(e) = done {
             ship::undo(&root).map_err(|u| format!("{e}\nDas alte Modell ließ sich nicht zurückholen: {u}\nDie Sicherung davor: {}", backup.display()))?;
             return Err(format!("{e}\nEs gilt weiter das alte Modell."));
@@ -744,6 +779,150 @@ impl Web {
                      sonst kommt es beim nächsten Start zurück.\n")
         });
         Ok(format!("Ausgeliefert.\n{text}{warning}Die Sicherung davor: {}", backup.display()))
+    }
+
+    /// Tables that somebody may send files for. Without users this would let every program here do it.
+    fn uploadable(&self, person: &Person, p: &Project, db: &Database) -> Vec<String> {
+        if person.token.is_empty() {
+            return Vec::new();
+        }
+        let rights = Rights::of(p, &person.roles, &person.name, db);
+        p.tables.iter().filter(|(n, t)| upload::takes(t) && rights.upload(n)).map(|(n, _)| n.clone()).collect()
+    }
+
+    /// Which files somebody can send, and what is there.
+    fn deliveries(&self, person: &Person) -> Result<String, Failure> {
+        let state = text(&uploads_state(&self.app(), person));
+        let (p, db) = self.now();
+        let fresh = fresh(&p, &db).map_err(wrong)?;
+        let one = |n: &String| {
+            let (t, f) = (&p.tables[n], fresh.iter().find(|f| f.table == *n));
+            let changed = f.and_then(|f| f.changed.as_ref()).map_or("null".into(), |s| text(&show_time(s.end())));
+            format!("{{\"tabelle\":{},\"ueber\":{},\"datei\":{},\"zeilen\":{},\"geaendert\":{changed}}}",
+                text(n), text(&t.about), text(t.file.rsplit('/').next().unwrap_or("")), f.map_or(0, |f| f.rows))
+        };
+        Ok(format!("{{\"zustand\":{state},\"tabellen\":{}}}", list(self.uploadable(person, &p, &db).iter().map(one))))
+    }
+
+    /// The model that is in force, and the data.
+    fn now(&self) -> (Project, Database) {
+        let app = self.app();
+        (app.project.clone(), app.store.database().clone())
+    }
+
+    /// Begin to take in a file, or take its next piece.
+    fn receive(&self, r: &Request, person: &Person) -> Result<String, Failure> {
+        if let Some(id) = r.value("lieferung") {
+            let at = needed(r, "ab")?.parse().map_err(|_| wrong("'ab' ist keine Zahl".into()))?;
+            return self.uploads.add(&person.name, id, at, &r.file).map(|n| format!("{{\"da\":{n}}}")).map_err(wrong);
+        }
+        let (p, db) = self.now();
+        let size = needed(r, "groesse")?.parse().map_err(|_| wrong("'groesse' ist keine Zahl".into()))?;
+        let may = self.uploadable(person, &p, &db);
+        let target = match r.value("ziel") {
+            // For a model that is not in force yet. It is known only later which table this is for.
+            Some(target) => {
+                if person.token.is_empty() || !self.may(person, |r| matches!(r, Rights::Everything)) {
+                    return Err(forbidden("Dateien für ein neues Modell schickt nur, wer es ausliefern darf"));
+                }
+                upload::checked(target).map(|()| target.to_string())
+            }
+            None => {
+                let table = needed(r, "tabelle")?;
+                if !may.iter().any(|n| n == table) {
+                    return Err(forbidden(&format!("die Tabelle '{table}' gibt es nicht, sie lädt keine Dateien, oder du hast keine Rechte, für sie etwas hochzuladen")));
+                }
+                upload::target(table, &p.tables[table].file, needed(r, "name")?)
+            }
+        };
+        let id = self.uploads.begin(&person.name, &target.map_err(wrong)?, size).map_err(wrong)?;
+        Ok(format!("{{\"lieferung\":{}}}", text(&id)))
+    }
+
+    /// Say what a file would change, or take it in if whoever sent it agrees to that.
+    fn take(&self, r: &Request, person: &Person) -> Result<String, Failure> {
+        let id = needed(r, "lieferung")?;
+        if r.value("verwerfen").is_some() {
+            self.uploads.discard(&person.name, id);
+            return Ok("{}".into());
+        }
+        let sent = self.uploads.get(&person.name, id).map_err(wrong)?;
+        let done = self.take_sent(&sent, r.value("zustimmung"), person);
+        if done.is_err() || r.value("zustimmung").is_some() {
+            self.uploads.discard(&person.name, id);
+        }
+        done
+    }
+
+    fn take_sent(&self, sent: &Sent, agreed: Option<&str>, person: &Person) -> Result<String, Failure> {
+        let held = if agreed.is_some() { &self.running } else { &self.previewing };
+        let _alone = held.lock().unwrap_or_else(PoisonError::into_inner);
+        let (p, db) = self.now();
+        load_own(&db).map_err(wrong)?;
+        let (may, readers) = (self.uploadable(person, &p, &db), upload::readers(&p, &sent.target));
+        if let Some(n) = readers.iter().find(|n| !may.contains(n)) {
+            return Err(forbidden(&format!("diese Datei liest auch '{n}', und dafür hast du keine Rechte")));
+        }
+        let mut with = p.clone();
+        let replaced = upload::bring(&mut with, &db, sent).map_err(wrong)?;
+        let sum = file_sum(&sent.path).map_err(wrong)?;
+        // The same file for the same model in the same place.
+        let print = checksum(format!("{} {sum} {replaced:?} {p:?}", sent.target).as_bytes())[..16].to_string();
+        let Some(agreed) = agreed else {
+            let changes = compute(&with, &db, Load::Only(&readers), &Progress::default()).map_err(wrong)?;
+            let own: Vec<&Change> = changes.iter().filter(|c| readers.contains(&c.table)).collect();
+            if own.iter().all(|c| c.is_nothing()) {
+                let notes: Vec<_> = own.iter().flat_map(|c| std::iter::once(&c.note).chain(&c.warnings)).map(String::as_str).collect();
+                return Err(wrong(format!("die Datei würde nichts ändern: {}", notes.join(". "))));
+            }
+            // What the platform remembers for itself says nothing to people.
+            let seen = changes.iter().filter(|c| p.tables.contains_key(&c.table) && (!c.is_nothing() || !c.warnings.is_empty()));
+            let one = |c: &Change| list([text(&c.table), c.before.map_or("null".into(), |n| n.to_string()), c.after.to_string(), text(&c.note), list(c.warnings.iter().map(|w| text(w)))]);
+            return Ok(format!("{{\"stand\":{},\"datei\":{},\"groesse\":{},\"ersetzt\":{},\"tabellen\":{}}}", text(&print), text(&sent.target),
+                text(&upload::show_size(sent.size)), replaced.map_or("null".into(), |n| text(&upload::show_size(n))), list(seen.map(one))));
+        };
+        if agreed != print {
+            return Err(("409 Conflict", "seit der Vorschau hat sich die Datei oder das Modell geändert. Sieh dir die Vorschau noch einmal an".into()));
+        }
+        drop((with, db));
+        let reason = reason("Hochgeladen", Load::Only(&readers));
+        let (begin, root) = (now(), p.root.clone());
+        let (progress, _shown) = self.show(begin, &reason, &person.name);
+        let run = Run { begin, reason: &reason, user: &person.name, progress: &progress };
+        let files = protocol::last_model(&root).unwrap_or_else(|| protocol::model_files(&root));
+        let warnings = self.with_files(&root, std::slice::from_ref(sent), &person.name, || {
+            self.run_model(&run, Load::Only(&readers), || Ok((p, files)))
+        }).map_err(wrong)?;
+        Ok(format!("{{\"datei\":{},\"hinweise\":{}}}", text(&sent.target), list(warnings.iter().map(|w| text(w)))))
+    }
+
+    /// Put files in their places for a run. If it fails, they do not stay.
+    fn with_files<T>(&self, root: &std::path::Path, sent: &[Sent], user: &str, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let access = root.join("zugang");
+        let say = |what: &str| {
+            let names: Vec<_> = sent.iter().map(|s| format!("  {}, {}", s.target, upload::show_size(s.size))).collect();
+            crate::users::guarded(&access, || protocol::note(&access, user, "daten", &format!("{what}\n{}", names.join("\n"))))
+        };
+        if sent.is_empty() {
+            return run();
+        }
+        // What cannot be written down does not happen.
+        say("Dateien hochgeladen")?;
+        let done = upload::place(root, sent).and_then(|placed| {
+            // Also after a crash of the run.
+            let done = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| Err("der Lauf ist abgestürzt".into()));
+            match done {
+                Ok(done) => {
+                    placed.keep();
+                    Ok(done)
+                }
+                Err(e) => Err(placed.undo().err().map_or(e.clone(), |u| format!("{e}\n{u}"))),
+            }
+        });
+        done.map_err(|e| {
+            let noted = say("Hochgeladene Dateien nicht übernommen, der Lauf ist gescheitert");
+            format!("{e}{}", noted.err().map_or(String::new(), |n| format!("\ndas Protokoll ließ sich nicht schreiben: {n}")))
+        })
     }
 
     /// Say what test data would contain, or send them if whoever asks agrees to that.
@@ -1079,6 +1258,7 @@ impl Web {
                         "bericht" => Rights::of(&app.project, &person.roles, &person.name, app.store.database()).open(&app.project, v).map(|_| report_state(&app, v, person)),
                         "planung" => planning_reach(&app.project, v, person, app.store.database()).ok().map(|_| planning_state(&app, v, person)),
                         "laeufe" => Rights::of(&app.project, &person.roles, &person.name, app.store.database()).load().then(|| self.runs_state(&app, person)),
+                        "hochladen" => Some(uploads_state(&app, person)),
                         _ => return None,
                     };
                     Some(state.map_or("null".into(), |s| text(&s)))
@@ -1322,6 +1502,9 @@ impl Web {
                 }
                 ("text/plain", self.ship(r, &person.name).map_err(wrong)?)
             }
+            ("GET", "/api/lieferungen") => (JSON, self.deliveries(person)?),
+            ("POST", UPLOAD) => (JSON, self.receive(r, person)?),
+            ("POST", TAKE) => (JSON, self.take(r, person)?),
             ("POST", TESTS) => {
                 if person.token.is_empty() || !self.may(person, |r| r.test_data()) {
                     return Err(forbidden("Testdaten holen darf nur, wer sich anmeldet und die Rolle 'alles' oder eine mit 'testdaten: ja' hat"));
@@ -1341,6 +1524,10 @@ impl Web {
             _ => return Err(("404 Not Found", UNKNOWN.into())),
         })
     }
+}
+
+fn file_sum(path: &std::path::Path) -> Result<String, String> {
+    crate::build::file_checksum(path).map_err(|e| format!("die hochgeladene Datei ist nicht lesbar: {e}"))
 }
 
 /// What somebody who signs in may know about what went wrong. The rest is for the administrator.
@@ -1476,6 +1663,10 @@ fn report_state(app: &App, name: &str, person: &Person) -> String {
 }
 
 /// A planning reads tables of the model, its own entries, and locks, comments and approvals.
+fn uploads_state(app: &App, person: &Person) -> String {
+    state(app, person, |t| app.project.tables.contains_key(t))
+}
+
 fn planning_state(app: &App, name: &str, person: &Person) -> String {
     let (p, own) = (&app.project, Journal::table(name));
     state(app, person, |t| p.tables.contains_key(t) || t == own || [LOCKS, COMMENTS, STEPS].contains(&t))
@@ -1556,12 +1747,13 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
+        "{{\"zustand\":\"{state}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
         text(&name),
         person.company,
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
         matches!(rights, Rights::Everything),
         rights.load(),
+        !person.token.is_empty() && p.tables.iter().any(|(n, t)| upload::takes(t) && rights.upload(n)),
         if rights.load() { backup } else { "null" },
         list(p.overviews.iter().filter_map(tiles)),
         list(p.reports.iter().filter(|(n, _)| rights.report(p, n) != Reach::Nothing).map(|(n, r)| list([text(n), text(&r.title)]))),

@@ -19,7 +19,7 @@ function say(text, failed = false) {
 async function ask(path, values, post = false, file = null) {
   const body = new URLSearchParams(values);
   const answer = post
-    ? await fetch(file ? `${path}?${body}` : path, { method: "POST", body: file ?? body, headers: { "X-JSSDB": "1" } })
+    ? await fetch(file !== null ? `${path}?${body}` : path, { method: "POST", body: file ?? body, headers: { "X-JSSDB": "1" } })
     : await fetch(`${path}?${body}`);
   const data = await answer.json();
   if (answer.status === 401) showLogin();
@@ -140,6 +140,7 @@ function showApp() {
   $("laden").hidden = !app.laden;
   $("zum_protokoll").hidden = !app.protokoll;
   $("zu_laeufen").hidden = !app.laden;
+  $("zum_hochladen").hidden = !app.hochladen;
   $("projekt").textContent = app.name;
   const lines = [];
   if (app.letzter) lines.push(`Letzter Lauf: ${app.letzter[0]}, ${app.letzter[1]}`);
@@ -233,7 +234,7 @@ async function openPage() {
   parts = [];
   mark();
   say("");
-  const title = kind === "protokoll" ? "Protokoll" : kind === "laeufe" ? (name === "alle" ? "Ladeläufe" : `Ladeläufe: ${name}`) : kind === "planung" ? entry?.titel : entry?.[1];
+  const title = kind === "protokoll" ? "Protokoll" : kind === "hochladen" ? "Dateien hochladen" : kind === "laeufe" ? (name === "alle" ? "Ladeläufe" : `Ladeläufe: ${name}`) : kind === "planung" ? entry?.titel : entry?.[1];
   $("titel").textContent = title ?? name ?? "Noch nichts da";
   document.title = title ? `${title} · ${app.name}` : app.name;
   menu(false);
@@ -247,6 +248,8 @@ async function openPage() {
   if (!name) return;
   if (kind === "laeufe") {
     await showRuns(name === "alle" ? "" : name, mine);
+  } else if (kind === "hochladen") {
+    await showUploads(mine);
   } else if (kind === "protokoll") {
     await showProtocol(name, mine);
   } else if (kind === "uebersicht") {
@@ -1285,7 +1288,7 @@ async function showRuns(only, mine) {
     const main = r.tabellen.filter((t) => only || t.roh || t.fehler_seit || t.zu_alt);
     const others = r.tabellen.filter((t) => !main.includes(t));
     const tables = (all) => grid([["Tabelle"], ["Zustand"], ["Zuletzt geändert"], ["Reicht bis"], ["Zeilen", 1], ["Aussortiert", 1], ["Woher"], [""]], all.map(table(busy)));
-    $("aktionen").replaceChildren(...(only ? [el("a", { href: "#laeufe/alle", textContent: "Alle Tabellen" })] : [button(failed ? "Lauf wiederholen" : "Jetzt laden", "", busy)]));
+    $("aktionen").replaceChildren(...(only ? [el("a", { href: "#laeufe/alle", textContent: "Alle Tabellen" })] : [button(failed ? "Lauf wiederholen" : "Jetzt laden", "", busy), ...(app.hochladen ? [el("a", { href: "#hochladen/alle", textContent: "Dateien hochladen" })] : [])]));
     const more = el("button", { type: "button", textContent: "Ältere zeigen", hidden: !r.mehr });
     more.addEventListener("click", () => attempt(() => { most += 200; return part.refresh(); }));
     const aside = only && r.aussortiert_alle ? [
@@ -1303,6 +1306,96 @@ async function showRuns(only, mine) {
   part.refresh = async () => {
     const r = await ask("/api/laeufe", { tabelle: only, anzahl: most });
     if (mine === turn && renewed(part, r)) redraw(box, () => show(r));
+  };
+  await part.refresh();
+  if (mine !== turn) return;
+  $("inhalt").replaceChildren(box);
+  parts = [part];
+}
+
+/** So much of a file is sent at once. */
+const PIECE = 1 << 20;
+
+/** What a file would change. Resolves to whether the user wants that. */
+async function askTake({ datei, groesse, ersetzt, tabellen }) {
+  const count = (n) => n.toLocaleString("de-DE");
+  const plain = (text, className = "links") => el("td", { className, textContent: text });
+  const form = el("form", { method: "dialog" },
+    el("h2", { id: "datei_titel", textContent: "Das ändert die Datei" }),
+    el("p", { textContent: `Auf dem Server heißt sie ${datei}, ${groesse}.${ersetzt ? ` Sie ersetzt die Datei dort mit ${ersetzt}, die schon geladen ist.` : ""}` }),
+    el("div", { className: "liste" }, el("table", {},
+      el("thead", {}, el("tr", {}, ...["Tabelle", "Zeilen jetzt", "danach", "Was geschieht"].map((h, i) => head(h, { className: i === 1 || i === 2 ? "" : "links" })))),
+      el("tbody", {}, ...tabellen.map(([table, before, after, note]) => el("tr", {}, el("th", { scope: "row", className: "links", textContent: table }),
+        plain(before === null ? "neu" : count(before), ""), plain(count(after), ""), plain(note)))))),
+    ...tabellen.flatMap(([table, , , , warnings]) => warnings.map((w) => el("p", { className: "hinweis", textContent: `${table}: ${w}` }))),
+    el("div", { className: "knoepfe" }, el("button", { value: "ja", textContent: "Übernehmen und laden" }), el("button", { value: "", textContent: "Abbrechen" })));
+  form.classList.add("vorschau");
+  return modal(form, "datei_titel", form.querySelector("button"));
+}
+
+/** The tables that the user may send files for, each with a button for it. */
+async function showUploads(mine) {
+  const box = el("div", { className: "laeufe" });
+  const part = { kind: "hochladen", name: "alle", box };
+  let busy = false;
+  const send = async (table, file) => {
+    busy = true;
+    box.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+    const bar = el("progress", { max: file.size, value: 0, ariaLabel: "Fortschritt" });
+    box.prepend(bar);
+    let id = null;
+    try {
+      say(`'${file.name}' wird hochgeladen …`);
+      ({ lieferung: id } = await ask("/api/hochladen", { tabelle: table, name: file.name, groesse: file.size }, true, ""));
+      for (let at = 0; at < file.size; at += PIECE) {
+        // Whoever has left the page does not want it any more.
+        if (mine !== turn) return;
+        await ask("/api/hochladen", { lieferung: id, ab: at }, true, file.slice(at, at + PIECE));
+        bar.value = Math.min(file.size, at + PIECE);
+      }
+      bar.removeAttribute("value");
+      say("Der Server prüft, was sich ändern würde …");
+      const preview = await ask("/api/lieferung", { lieferung: id }, true);
+      if (mine !== turn) return;
+      bar.hidden = true;
+      say("");
+      if (!await askTake(preview)) return mine === turn && say("Nicht übernommen, alles ist wie vorher.");
+      say("Die Datei wird geladen …");
+      const { datei, hinweise } = await ask("/api/lieferung", { lieferung: id, zustimmung: preview.stand }, true);
+      id = null;
+      if (mine === turn) say([`${datei} ist geladen.`, ...hinweise].join("\n"));
+    } finally {
+      busy = false;
+      bar.remove();
+      // Nothing stays behind that nobody wants.
+      if (id) await ask("/api/lieferung", { lieferung: id, verwerfen: "ja" }, true).catch(() => {});
+      part.text = "";
+      if (mine === turn) await part.refresh();
+    }
+  };
+  const show = ({ tabellen }) => {
+    $("hinweis").textContent = tabellen.length ? "Bevor eine Datei geladen wird, siehst du, was sie ändert. In Dateinamen steht * für beliebigen Text." : "";
+    const row = (t) => {
+      const end = /\.\w+$/.exec(t.datei)?.[0];
+      const pick = el("input", { type: "file", hidden: true, accept: end ?? "" });
+      pick.addEventListener("change", () => {
+        const [file] = pick.files;
+        // So that the same file can be chosen again.
+        if (file) attempt(() => send(t.tabelle, file)).then(() => { pick.value = ""; });
+      });
+      const button = el("button", { type: "button", textContent: "Datei wählen", ariaLabel: `Datei für ${t.tabelle} wählen`, disabled: busy });
+      button.addEventListener("click", () => pick.click());
+      return el("tr", {}, el("th", { scope: "row" }, t.tabelle, t.ueber ? el("p", { className: "leise", textContent: t.ueber }) : ""),
+        ...[t.datei, t.geaendert ?? "–"].map((c) => el("td", { className: "links", textContent: c })), el("td", { textContent: t.zeilen.toLocaleString("de-DE") }), el("td", {}, button, pick));
+    };
+    box.replaceChildren(tabellen.length ? el("div", { className: "rahmen" }, el("table", {},
+      el("thead", {}, el("tr", {}, ...["Tabelle", "Dateiname", "Zuletzt geändert", "Zeilen", ""].map((h, i) => head(h, { className: i === 3 ? "" : "links" })))),
+      el("tbody", {}, ...tabellen.map(row)))) : el("p", { textContent: "Es gibt keine Tabelle, für die du Dateien hochladen darfst." }));
+  };
+  part.refresh = async () => {
+    if (busy) return;
+    const data = await ask("/api/lieferungen", {});
+    if (mine === turn && !busy && renewed(part, data)) redraw(box, () => show(data));
   };
   await part.refresh();
   if (mine !== turn) return;

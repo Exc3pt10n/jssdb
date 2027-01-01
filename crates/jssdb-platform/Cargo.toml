@@ -39,8 +39,9 @@ ureq = { version = "3.6", default-features = false, features = ["rustls-no-provi
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
+fs4 = "1.1.1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 krafka = { version = "0.44", features = ["test-broker"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
