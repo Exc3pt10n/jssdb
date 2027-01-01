@@ -1616,6 +1616,7 @@ dependencies = [
  "tokio",
  "tokio-postgres-rustls",
  "ureq",
+ "x509-parser",
  "zip",
 ]
 

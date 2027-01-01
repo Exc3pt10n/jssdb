@@ -164,7 +164,7 @@ pub fn write(mut stream: impl Write, r: &Response, encrypted: bool) -> io::Resul
         let end = if v.is_empty() { "; Max-Age=0" } else { "" };
         format!("Set-Cookie: {n}={v}; Path=/; HttpOnly; SameSite=Strict{secure}{end}\r\n")
     });
-    let kind = if r.kind.starts_with("text/") || r.kind == "application/json" { format!("{}; charset=utf-8", r.kind) } else { r.kind.into() };
+    let kind = if r.kind.starts_with("text/") && !r.kind.contains("version=") || r.kind == "application/json" { format!("{}; charset=utf-8", r.kind) } else { r.kind.into() };
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\

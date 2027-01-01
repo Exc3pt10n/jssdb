@@ -104,7 +104,7 @@ impl Read for Checked<'_> {
 
 impl TableFile {
     /// Compare the size with the description, but do not read anything.
-    fn open(dir: &dyn Dir, table: &str, entry: &Entry) -> Result<TableFile> {
+    pub(crate) fn open(dir: &dyn Dir, table: &str, entry: &Entry) -> Result<TableFile> {
         let (file, len) = open_existing(dir, &table_file(entry.id))?;
         let mut places = vec![0u64];
         for (f, l) in entry.schema.fields.iter().zip(&entry.layouts) {

@@ -8,6 +8,7 @@ use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
 use crate::report::as_text;
 use jssdb_types::time::parse_date;
+use crate::metrics::Secret;
 use crate::tls::Tls;
 use crate::users::{User, Users, guarded, hash, new_password, refuse_foreign, user_name};
 use crate::runs::{Run, now, past, reason, show_time, user};
@@ -49,7 +50,8 @@ jssdb app - Anwendungen aus Textdateien
            [--ca DATEI | --unverschluesselt]      eine Datenbank einrichten oder ändern, nachdem die
                                                   Verbindung geklappt hat; mit --loeschen vergessen.
                                                   Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
-  jssdb app nachricht  PROJEKT                    zeigen, wer erfährt, wenn Daten nicht wie geplant laden
+  jssdb app nachricht  PROJEKT                    zeigen, wer erfährt, wenn Daten nicht wie geplant laden,
+                                                  Sicherungen scheitern oder die Platte voll wird
   jssdb app nachricht  PROJEKT NAME teams         einen Kanal in Teams einrichten. Fragt nach der Adresse
                                                   des Webhooks, oder sie steht in JSSDB_PASSWORT
   jssdb app nachricht  PROJEKT NAME smtp://NUTZER@SERVER:587 --an A,B [--von C] [--ca DATEI | --unverschluesselt]
@@ -82,6 +84,11 @@ jssdb app - Anwendungen aus Textdateien
                                                   verschlüsselt und auch für andere Rechner; dafür
                                                   muss es Nutzer geben. 0.0.0.0 steht für alle Adressen
            [--sicherungen ORDNER]                 jeden Tag dort sichern, die letzten 14 bleiben
+           [--frei-mindestens 50GB]               eine Nachricht schicken, wenn auf der Platte weniger
+                                                  frei ist (sonst unter 10 %, höchstens 20 GB)
+  jssdb app ueberwachung PROJEKT [--neu | --loeschen]
+                                                  das Geheimnis, mit dem eure Überwachung die Messwerte
+                                                  der Seite unter /metrics lesen darf, erneuern oder löschen
   jssdb app hochladen  https://SERVER:PORT TABELLE DATEI --nutzer NAME [--ca DATEI] [--ja STAND]
                                                   eine neue Datei mit Daten an einen Server schicken, erst
                                                   nur zeigen, was sie ändern würde
@@ -160,6 +167,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let (mut into, mut login, mut authority, mut agreed) = (None, None, None, None);
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
     let (mut to, mut from, mut trial, mut guided) = (None, None, false, false);
+    let mut least_room = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
@@ -179,6 +187,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             "--adresse" => &mut address,
             "--zertifikat" => &mut certificate,
             "--schluessel" => &mut key,
+            "--frei-mindestens" => &mut least_room,
             "--an" => &mut to,
             "--von" => &mut from,
             "--lieferung" => {
@@ -243,7 +252,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
         _ if area.is_some() && (anew || table.is_some()) => return Err("--bereich geht nicht zusammen mit --neu und --tabelle".into()),
         Some(_) if anew => return Err("--neu rechnet schon alles, --tabelle nur eine. Nimm eines von beiden".into()),
         Some(t) => Load::Table(t),
-        None if anew => Load::Anew,
+        None if anew && !matches!(positional[..], ["ueberwachung", _]) => Load::Anew,
         None => area.as_deref().filter(|_| !matches!(positional.first(), Some(&"vorschlag" | &"ausliefern"))).map_or(Load::All, Load::Area),
     };
     if load != Load::All && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
@@ -252,14 +261,17 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if [&port, &address, &certificate, &key, &into].iter().any(|o| o.is_some()) && positional.first() != Some(&"starten") {
         return Err("--port, --adresse, --zertifikat, --schluessel und --sicherungen gehören nur zu 'starten'".into());
     }
+    if least_room.is_some() && positional.first() != Some(&"starten") {
+        return Err("--frei-mindestens gehört nur zu 'starten'".into());
+    }
     if roles.is_some() && !matches!(positional[..], ["nutzer", _, _] | ["mcp", _]) {
         return Err("--rollen gehört nur zu 'nutzer PROJEKT NAME' und 'mcp PROJEKT'".into());
     }
     if renew && !matches!(positional[..], ["nutzer", _, _]) {
         return Err("--neues-passwort gehört nur zu 'nutzer PROJEKT NAME'".into());
     }
-    if delete && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht" | "anmeldung", _, _] | ["testdaten", _]) {
-        return Err("--loeschen gehört nur zu 'nutzer', 'quelle', 'nachricht' und 'anmeldung' mit PROJEKT NAME und zu 'testdaten PROJEKT'".into());
+    if delete && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht" | "anmeldung", _, _] | ["testdaten" | "ueberwachung", _]) {
+        return Err("--loeschen gehört nur zu 'nutzer', 'quelle', 'nachricht' und 'anmeldung' mit PROJEKT NAME und zu 'testdaten PROJEKT' und 'ueberwachung PROJEKT'".into());
     }
     if (secret || guided) && !matches!(positional[..], ["anmeldung", _]) {
         return Err("--geheimnis und --einrichten gehören nur zu 'anmeldung PROJEKT'".into());
@@ -326,7 +338,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
         ["nachricht", project] => {
             let all = Ways::of(Path::new(project)).read()?;
             if all.is_empty() {
-                return say(out, "Niemand erfährt auf diesem Rechner von selbst, wenn Daten nicht wie geplant laden");
+                return say(out, "Niemand erfährt auf diesem Rechner von selbst, wenn Daten nicht wie geplant laden oder etwas ausfällt");
             }
             all.iter().try_for_each(|(name, w)| say(out, &format!("{name}: {}", w.show())))
         }
@@ -371,6 +383,22 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 Ok(())
             })?;
             say(out, &format!("'{name}' ist eingerichtet: {shown}. Das steht nur auf diesem Rechner, in zugang/{}.\nProbe schicken: jssdb app nachricht {project} {name} --testen", notify::FILE))
+        }
+        ["ueberwachung", project] => {
+            let secret = Secret::of(&existing(Path::new(project))?);
+            match (delete, anew) {
+                (true, true) => Err("nimm entweder --neu oder --loeschen".into()),
+                (true, _) => {
+                    secret.delete(&user())?;
+                    say(out, "Das Geheimnis ist gelöscht. Die Messwerte sieht nur noch, wer sich anmeldet und laden darf")
+                }
+                (_, true) => {
+                    let new = secret.renew(&user())?;
+                    say(out, &format!("Geheimnis: {new}\nEs wird nur jetzt gezeigt und gilt sofort, ein früheres nicht mehr. Die Überwachung schickt es mit: Authorization: Bearer GEHEIMNIS"))
+                }
+                _ if secret.exists()? => say(out, "Es gibt ein Geheimnis für die Messwerte unter /metrics. Ein neues macht --neu"),
+                _ => say(out, "Es gibt kein Geheimnis für die Messwerte unter /metrics. Eines macht --neu"),
+            }
         }
         ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), (name, sheet, area.as_deref()), out),
         ["anleitung", project] => {
@@ -563,7 +591,13 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 (Some(c), Some(k)) => Some(Tls::read(Path::new(&c), Path::new(&k))?),
                 _ => return Err("--zertifikat und --schluessel gehören zusammen".into()),
             };
-            let mut s = open(&database(project))?;
+            let least_room = least_room.as_deref().map(crate::watch::size).transpose()?;
+            let mut s = open(&database(project)).inspect_err(|e| {
+                // Somebody else may just be using it.
+                if !e.ends_with(&jssdb_persist::Error::Locked.to_string()) {
+                    notify::cannot_start(Path::new(project), e);
+                }
+            })?;
             // Each start makes room for the entries to come.
             if is_log_long(&s) {
                 s.checkpoint().map_err(|e| e.to_string())?;
@@ -579,7 +613,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 say(out, "Hier ist noch kein Modell. Es kommt mit: jssdb app ausliefern")?;
             }
             out.flush().map_err(|e| e.to_string())?;
-            serve(&listener, p, s, Options { tls, backups: into.map(PathBuf::from) }).map_err(|e| e.to_string())
+            serve(&listener, p, s, Options { tls, backups: into.map(PathBuf::from), least_room }).map_err(|e| e.to_string())
         }
         _ => Err(format!("so geht der Befehl nicht\n\n{USAGE}")),
     }

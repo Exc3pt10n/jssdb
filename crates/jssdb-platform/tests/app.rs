@@ -2423,7 +2423,7 @@ fn other_computers_need_encryption_and_users() {
     let listener = TcpListener::bind("0.0.0.0:0").unwrap();
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
     let tls = Tls::read(&cert, &key).unwrap();
-    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, Options { tls: Some(tls), backups: None }));
+    std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, Options { tls: Some(tls), ..Options::default() }));
     let ask = |root: &rustls::pki_types::CertificateDer<'static>, name: &'static str, head: &str| -> std::io::Result<String> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(root.clone()).unwrap();
@@ -2548,7 +2548,7 @@ fn the_running_platform_makes_backups_and_keeps_some() {
     let store = Store::open(root.join("datenbank")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let into = f.0.join("s");
-    let options = Options { tls: None, backups: Some(into.clone()) };
+    let options = Options { tls: None, backups: Some(into.clone()), ..Options::default() };
     std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
     let names = || {
         let mut n: Vec<_> = fs::read_dir(&into).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
@@ -2663,7 +2663,7 @@ fn a_model_is_shipped_to_a_server() {
     let store = Store::open(root.join("datenbank")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let options = Options { tls: None, backups: Some(f.0.join("vorher")) };
+    let options = Options { tls: None, backups: Some(f.0.join("vorher")), ..Options::default() };
     std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
     let ship = |user: &str, password: &str, more: &[&str]| {
         let version = jssdb_platform::shipping::version(&f.0.join("p"))?;
@@ -2728,7 +2728,7 @@ fn a_planning_with_other_traits_is_shipped_and_taken_back() {
     let store = Store::open(root.join("datenbank")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let options = Options { tls: None, backups: Some(f.0.join("vorher")) };
+    let options = Options { tls: None, backups: Some(f.0.join("vorher")), ..Options::default() };
     std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
     f.write("p/.gitignore", "/daten/\n/datenbank/\n/zugang/\n");
     let git = |args: &[&str]| {
@@ -2777,7 +2777,7 @@ fn a_server_can_begin_with_nothing_but_users() {
     let store = Store::open(root.join("datenbank")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let options = Options { tls: None, backups: Some(f.0.join("vorher")) };
+    let options = Options { tls: None, backups: Some(f.0.join("vorher")), ..Options::default() };
     std::thread::spawn(move || jssdb_platform::serve(&listener, Project::read(&root).unwrap().0, store, options));
     let files = jssdb_platform::shipping::files(&f.0.join("p")).unwrap();
     let ship = |agreed: Option<&str>| jssdb_platform::shipping::Client::new(&url, None).unwrap().ship(&f.0.join("p"), ("chef", password), "1", (&files, None), agreed, &[]);

@@ -218,23 +218,57 @@ Stand der Tabellen:
 
 ### Nachrichten bei Fehlern
 
-JSSDB schreibt eine Mail oder in einen Kanal von Teams, wenn ein Lauf scheitert, ausfällt oder Daten zu alt werden:
+JSSDB schreibt eine Mail oder in einen Kanal von Teams, wenn etwas nicht stimmt:
 
 ```sh
 jssdb app nachricht verkauf it smtp://lader@mail.firma.de:587 --an it@firma.de --von jssdb@firma.de
 jssdb app nachricht verkauf it --testen
 ```
 
-Wann Daten zu alt sind, sagst du in der Tabelle mit den Rohdaten, zum Beispiel `hoechstens_alt: 26 Stunden`. Klappt es wieder, kommt noch eine Nachricht.
+Wann Daten zu alt sind, sagst du in der Tabelle mit den Rohdaten, zum Beispiel `hoechstens_alt: 26 Stunden`. Außer über Läufe, die scheitern oder ausfallen, und über zu alte Daten schreibt JSSDB, wenn
+
+- **eine Sicherung scheitert** oder seit mehr als 27 Stunden keine neue da ist. Dafür muss die Seite mit `--sicherungen` laufen.
+- **eine Tabelle beschädigt ist.** JSSDB liest alle Tabellen nach dem Start und dann jeden Tag einmal ganz. Startet die Seite deshalb gar nicht, kommt auch dann eine Nachricht.
+- **die Platte fast voll ist:** wenn weniger als 10 % frei sind, auf großen Platten weniger als 20 GB. Mit `--frei-mindestens 50GB` bestimmst du die Grenze für Projekt und Sicherungen selbst.
+- **das Zertifikat bald abläuft:** 30 Tage vorher, bei kurzlebigen, wenn noch ein Viertel der Zeit bleibt, und noch einmal in den letzten drei Tagen.
+
+Jedes Problem meldet JSSDB einmal. Ist es vorbei, kommt noch eine Nachricht.
 
 Die Nachricht nennt Projekt, Rechner und Tabelle, aber keine Werte aus den Daten. Ohne Angaben zeigt der Befehl, wer benachrichtigt wird:
 
 ```console
 $ jssdb app nachricht JSSDB-Beispiel
-Niemand erfährt auf diesem Rechner von selbst, wenn Daten nicht wie geplant laden
+Niemand erfährt auf diesem Rechner von selbst, wenn Daten nicht wie geplant laden oder etwas ausfällt
 ```
 
-Läuft JSSDB selbst nicht, kann es das niemandem melden. Lass die Adresse deshalb von eurer eigenen Überwachung prüfen. Erprobt ist der Versand mit nachgebauten Gegenstellen, noch nicht mit Teams oder Exchange.
+Erprobt ist der Versand mit nachgebauten Gegenstellen, noch nicht mit Teams oder Exchange.
+
+### Von außen überwachen
+
+Steht der Server still, kann JSSDB das niemandem melden. Das muss ein Programm auf einem **anderen** Rechner bemerken, am besten die Überwachung, die eure IT schon hat. Sie fragt diese Adresse ab, ohne Anmeldung:
+
+```sh
+curl https://jssdb.firma.de/health
+```
+
+| Antwort | Bedeutung |
+|---|---|
+| 200, `{"status":"ok"}` | Alles in Ordnung |
+| 200, `{"status":"warnung"}` | JSSDB arbeitet, aber jemand sollte nachsehen, etwa weil eine Sicherung gescheitert ist |
+| 503, `{"status":"fehler"}` | Eine Tabelle ist beschädigt, oder die Seite hängt seit zwei Minuten |
+| keine Antwort | JSSDB oder der Server steht |
+
+Wer angemeldet ist und Daten laden darf, sieht dort auch, was nicht stimmt. Startet ein Programm JSSDB von selbst neu, soll es `/health/live` abfragen. Das meldet nur, ob die Seite hängt. Bei einer beschädigten Tabelle würde ein Neustart alles schlimmer machen.
+
+**Messwerte für Prometheus** stehen unter `/metrics`: freier Platz, Alter der Sicherungen, Ende des Zertifikats, letzter Lauf, Zeilen und Alter jeder Tabelle, Dauer der Anfragen. Die Überwachung braucht dafür ein eigenes Geheimnis, auch während die Seite läuft:
+
+```console
+$ jssdb app ueberwachung JSSDB-Beispiel --neu
+Geheimnis: …
+Es wird nur jetzt gezeigt und gilt sofort, …
+```
+
+Im Ordner [`packaging/linux/ueberwachung`](../../packaging/linux/ueberwachung) und im Paket für Linux liegen fertige Einstellungen und Regeln. Damit meldet Prometheus nach weniger als einer Minute, dass JSSDB nicht mehr antwortet. Wen es benachrichtigt, stellst du im Alertmanager ein.
 
 ## Viele Daten
 
