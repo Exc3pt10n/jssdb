@@ -58,7 +58,8 @@ Nach 72 Stunden steht oben **BESTANDEN** oder **NICHT BESTANDEN** mit dem Grund.
 - eine Zahl falsch ist oder eine bestätigte Eingabe fehlt,
 - JSSDB neu startet oder eine Anfrage scheitert,
 - der Speicher wächst: im letzten Drittel mehr als 10 % und 20 MB über dem mittleren,
-- eine Sicherung ausbleibt. Alle 6 Stunden wird außerdem die neueste in einem eigenen Ordner wiederhergestellt und nachgerechnet.
+- die tägliche Sicherung ausbleibt oder der letzte laufende Stand älter als 15 Minuten ist,
+- eine Sicherung falsch ist. Alle 6 Stunden werden dafür der neueste Stand und die neueste tägliche Sicherung in einem eigenen Ordner wiederhergestellt und nachgerechnet.
 
 Wie schnell die Antworten waren, steht nur im Bericht und entscheidet nicht. Starte den Server währenddessen nicht neu. Vorzeitig beendet den Lauf `systemctl stop jssdb-dauerlauf`, und der Bericht sagt dann, dass die Zeit nicht um war.
 

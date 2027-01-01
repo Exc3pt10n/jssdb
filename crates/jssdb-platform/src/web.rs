@@ -55,10 +55,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
-/// Each open page asks every few seconds, and an overview for all its tiles at once. Most systems let
-/// a program have 1,024 files and connections open, and the tables need some of them.
-const MAX_CONNECTIONS: usize = 512;
-/// How many more can wait until they are let in.
+/// How many connections the system keeps until they are let in.
 const WAITING: i32 = 4096;
 /// Where a model is sent to.
 pub const SHIP: &str = "/api/ausliefern";
@@ -354,7 +351,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     for number in 0..=usize::MAX {
         let Ok((stream, from)) = listener.accept() else { continue };
         // The system keeps others waiting meanwhile, which is better than sending them away.
-        while !web.visitors.make_room(MAX_CONNECTIONS) {
+        while !web.visitors.make_room() {
             std::thread::sleep(Duration::from_millis(5));
         }
         // Otherwise the end of an answer waits up to 40 ms for the other side.
@@ -362,7 +359,9 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
         let (shared, visitor) = (web.clone(), web.visitors.enter(number, stream, from));
         let work = move || {
             let _here = shared.visitors.visit(number);
-            shared.converse(&visitor);
+            if shared.visitors.wait(&visitor) {
+                shared.converse(&visitor);
+            }
         };
         if std::thread::Builder::new().spawn(work).is_err() {
             drop(web.visitors.visit(number));
@@ -1452,7 +1451,7 @@ impl Web {
 
     fn converse(&self, visitor: &Arc<Visitor>) {
         // Whoever sends something else gets no answer, and errors here are theirs.
-        let mut plain = Hurried::new(visitor.stream());
+        let mut plain = Hurried::new(visitor);
         let Some(tls) = &self.tls else { return self.exchange(visitor, &mut plain, Hurried::restart) };
         let Ok(connection) = ServerConnection::new(tls.config()) else { return };
         let mut stream = StreamOwned::new(connection, plain);
@@ -1469,6 +1468,7 @@ impl Web {
             person.iter().for_each(|_| visitor.is_known());
             person.is_some_and(|p| r.path == LOAD || !p.token.is_empty())
         }) else { return };
+        visitor.has_asked();
         request.visitor = Some(visitor.clone());
         let begin = Instant::now();
         // Reading tables can fail in the middle if a disk breaks. Whoever asks should be told.
