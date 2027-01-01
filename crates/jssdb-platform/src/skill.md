@@ -40,7 +40,7 @@ Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app st
 ## Dateien
 
 Jede Datei heißt wie das, was sie beschreibt. Namen bestehen aus Kleinbuchstaben ohne Umlaute, Ziffern und `_`.
-Typen: `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt`, `ja_nein`. Für Geld `dezimal`, nie `gleitkomma`. Nummern wie `0010` sind `text`. `nachkommastellen: 1` neben `typ` rundet nur die Anzeige. Kacheln mit `als: zahl` lassen ab 10.000 die Nachkommastellen weg. Will der Nutzer sie sehen, schreib `nachkommastellen: 2` an die Kennzahl.
+Typen: `text`, `ganzzahl`, `gleitkomma`, `dezimal(15,2)`, `datum`, `zeitpunkt`, `ja_nein`. Für Geld `dezimal`, nie `gleitkomma`. Nummern wie `0010` sind `text`. `nachkommastellen: 1` neben `typ` rundet nur die Anzeige. Kacheln mit `als: zahl` zeigen ab 10.000 nur dann Nachkommastellen, wenn die Kennzahl `nachkommastellen: 2` hat.
 
 **Merkmal:** wonach man Werte unterscheidet, einmal für alle Tabellen.
 
@@ -235,6 +235,7 @@ titel: Absatz nach Produkt   # freiwillig, auch bei Planungen
 aufriss: [produktname]       # freiwillig: danach dürfen Leser aufteilen und filtern
 filter:                      # freiwillig: gilt immer
   monat: {von: 202601, bis: 202712}   # oder eine Liste: region: [Nord, West]
+  # alle außer Nord: region: {ausser: [Nord]}. Nie alle anderen aufzählen, sonst fehlen neue
   # {zeitraum: monat} ist dieser Monat, {zeitraum: jahr, bis: stichtag} das laufende Jahr, mit vor: 1 das Vorjahr, {zeitraum: monat, letzte: 12} zwölf Monate
 plan:                        # freiwillig: Planung mit Versionen neben ihrer Kennzahl
   absatzplanung: [plan]
@@ -259,6 +260,8 @@ kacheln:
   - absatz_bericht           # sein Diagramm, sonst seine Tabelle
   - {bericht: absatz_bericht, als: tabelle}              # oder linien, saeulen, balken
 ```
+
+**Farben** (freiwillig): `aussehen.yaml` mit `farben: gruen`, `blau`, `violett`, `orange` oder `kontrast`, keine anderen. Hell oder dunkel folgt dem Gerät.
 
 **Zeitplan** (freiwillig): `zeitplan.yaml` mit `taeglich: ["06:30"]` oder `alle_minuten: 15`. `alle_sekunden: 10` holt dazwischen neue Zeilen für Tabellen mit `neu_ab`. Er wirkt nur, solange `jssdb app starten .` läuft.
 

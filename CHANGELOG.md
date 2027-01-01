@@ -15,6 +15,21 @@ Noch in Arbeit.
 - Views in SQL: `CREATE VIEW` speichert eine Abfrage unter einem Namen, der sich lesen lässt wie eine Tabelle. Auch Programme, die über PostgreSQL verbunden sind, sehen sie.
 - SQL: `INTERSECT` und `EXCEPT`, auch mit `ALL`, zum Beispiel um zwei Tabellen zu vergleichen.
 - SQL: `MODE(x)` gibt den häufigsten Wert, `ARG_MAX(x, y)` und `ARG_MIN(x, y)` den Wert zur größten oder kleinsten Angabe daneben. Dazu `MEDIAN`, Quantile, `FILTER (WHERE ...)`, `COUNT_IF`, `SUM(DISTINCT x)` und andere. Fehlt eine Funktion, sagt die Meldung, was stattdessen geht. Damit auch AICA in bestehenden Projekten davon weiß, rufe dort einmal `jssdb app anleitung PROJEKT` auf.
+- Filter „alle außer“: in Berichten mit `region: {ausser: [Nord]}`, im Browser mit „alle außer angekreuzten“. Neue Werte erscheinen damit von selbst.
+- Fünf Farbvarianten für alle Seiten, hell und dunkel: `aussehen.yaml` mit `farben: gruen`, `violett`, `orange`, `kontrast` oder `blau` wie bisher.
+
+- Planungen lassen sich mit `aktiv: nein` abschalten, ohne etwas zu löschen.
+
+**Besser**
+
+- `vorschlag` legt Planungen nur noch mit `--mit-planung` an, rechnet Menge mal Preis aus und gibt Berichten lesbare Titel.
+- Übersichten nutzen die ganze Breite des Bildschirms, ohne Lücken neben langen Kacheln. Sehr lange Balkendiagramme lassen sich in ihrer Kachel rollen.
+- Wochentage und Kalendermonate stehen mit Namen in Berichten, etwa „1 Montag“ statt „1“.
+- Lange Filterlisten stehen gekürzt über Berichten und Kacheln, ganz im Hinweis darüber.
+- Diagramme lassen die Zeile „Übrige“ weg, damit die anderen Balken lesbar bleiben. In der Tabelle steht sie weiter.
+- Ein winziger Minuswert verschiebt die Achse eines Diagramms nicht mehr.
+- Kacheln zeigen auch bei großen Zahlen Nachkommastellen, wenn das Modell `nachkommastellen` nennt.
+- Gibt es Zeilen, aber nichts zu zählen, steht dort 0 statt einer leeren Zelle, auch bei Quoten daraus.
 
 ## 0.2.0
 

@@ -620,6 +620,8 @@ pub enum How {
 pub enum Limit {
     /// These, written as in a delivery. `NOTHING` stands for rows without a value.
     Values(Vec<(String, usize)>),
+    /// All but these, so also what comes later. Rows without a value count unless `NOTHING` is one of them.
+    Except(Vec<(String, usize)>),
     /// From one to another, both included.
     Range(Option<(String, usize)>, Option<(String, usize)>),
     /// `zeitraum`: a range that moves with the key date.
@@ -632,6 +634,7 @@ impl Limit {
         let end = |name, end: &Option<(String, usize)>| end.as_ref().map(|e| (name, e.0.clone()));
         match self {
             Limit::Values(all) => all.iter().map(|v| ("wert", v.0.clone())).collect(),
+            Limit::Except(all) => all.iter().map(|v| ("ausser", v.0.clone())).collect(),
             Limit::Range(from, to) => end("von", from).into_iter().chain(end("bis", to)).collect(),
             Limit::Period(p) => {
                 let number = |name, n: i64, usual| (n != usual).then(|| (name, n.to_string()));
@@ -647,8 +650,10 @@ impl Limit {
     /// for none.
     pub fn has(&self, v: Option<&jssdb_types::Value>, ty: Type) -> bool {
         let meant = |(text, _): &(String, usize)| crate::access::value(text, ty);
+        let named = |all: &[(String, usize)]| all.iter().any(|one| if one.0 == Limit::NOTHING { v.is_none() } else { v.is_some() && meant(one).as_ref() == v });
         match self {
-            Limit::Values(all) => all.iter().any(|one| if one.0 == Limit::NOTHING { v.is_none() } else { v.is_some() && meant(one).as_ref() == v }),
+            Limit::Values(all) => named(all),
+            Limit::Except(all) => !named(all),
             Limit::Range(from, to) => {
                 let Some(v) = v else { return false };
                 let meets = |end: &Option<(String, usize)>, not| end.as_ref().is_none_or(|e| meant(e).is_some_and(|e| crate::report::compare(v, &e) != not));
@@ -902,6 +907,8 @@ pub struct Project {
     pub roles: BTreeMap<String, Role>,
     pub schedule: Option<Schedule>,
     pub test_data: TestRules,
+    /// The colours of the pages, one of `COLOURS`.
+    pub colours: Option<&'static str>,
     pub areas: BTreeMap<String, Area>,
     /// The area of each part that has one, by folder and name, with the line that says so.
     pub belongs: Belongs,
@@ -1169,8 +1176,15 @@ impl Reader<'_> {
             let line = node.line;
             let limit = if let Value::Map(entries) = node.value {
                 let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
-                inner.only(&["von", "bis", "zeitraum", "vor", "letzte"]);
-                inner.period().map_or_else(|| Limit::Range(inner.text("von"), inner.text("bis")), Limit::Period)
+                inner.only(&["von", "bis", "zeitraum", "vor", "letzte", "ausser"]);
+                if inner.get("ausser").is_some() {
+                    if inner.entries.len() > 1 {
+                        inner.problem(line, "'ausser' steht allein, etwa {ausser: [Nord, West]}");
+                    }
+                    Limit::Except(inner.required_list("ausser"))
+                } else {
+                    inner.period().map_or_else(|| Limit::Range(inner.text("von"), inner.text("bis")), Limit::Period)
+                }
             } else {
                 let entries = vec![(name.clone(), node)];
                 let mut inner = Reader { file: self.file.clone(), entries, line, problems: self.problems };
@@ -2097,6 +2111,11 @@ impl Project {
         })?;
         p.schedule = read_schedule(root, &mut problems)?;
         p.test_data = read_test_rules(root, &mut problems)?;
+        p.colours = alone(root, LOOKS, &mut problems, |r| {
+            r.only(&["farben"]);
+            r.required("farben")?;
+            r.one_of("farben", &COLOURS.map(|c| (c, c)))
+        })?.flatten();
         p.belongs = belongs;
         crate::area::limit_roles(&mut p);
         crate::access::limit_roles(&mut p);
@@ -2120,6 +2139,11 @@ fn alone<T>(root: &Path, file: &str, problems: &mut Vec<Problem>, f: impl FnOnce
     };
     Ok(Some(f(&mut Reader { file: file.into(), entries, line, problems })))
 }
+
+/// How the pages of this project look.
+pub const LOOKS: &str = "aussehen.yaml";
+/// Each has its colours in `app.css`. The first one holds without a choice.
+pub const COLOURS: [&str; 5] = ["blau", "gruen", "violett", "orange", "kontrast"];
 
 pub const SCHEDULE: &str = "zeitplan.yaml";
 

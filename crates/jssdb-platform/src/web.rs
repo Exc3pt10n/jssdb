@@ -7,7 +7,7 @@ use crate::functions;
 use crate::http::{self, Hurried, attachment, Request, Response, list, text};
 use crate::locks::{LOCKS, Locks, lock};
 use crate::export::{self, filters_text, measure_label, trait_label};
-use crate::model::{Chart, Input, Journal, Limit, Overview, Project, Report, Show, Sort};
+use crate::model::{COLOURS, Chart, Input, Journal, Limit, Overview, Project, Report, Show, Sort};
 use crate::planning::{Actual, Cell, CellUnit, Done, Entry, Mask, Place, Refused, actual, base, copy_actual, discard, draft, enter, mask, mask_of, planning, publish, spread_by, take_back, trait_value as typed};
 use crate::spread::Basis;
 use crate::access::{EVERYTHING, Reach, Rights};
@@ -1513,7 +1513,7 @@ impl Web {
         let (mut cookie, mut headers) = (None, String::new());
         let (kind, body) = match (r.method.as_str(), r.path.as_str()) {
             // Without these nobody could sign in. They say nothing about the project.
-            ("GET", "/") => ("text/html", include_str!("web/index.html").into()),
+            ("GET", "/") => ("text/html", include_str!("web/index.html").replacen("<html ", &format!("<html data-farben=\"{}\" ", colours(&self.app().project)), 1)),
             ("GET", "/app.js") => ("text/javascript", include_str!("web/app.js").into()),
             ("GET", "/admin.js") => ("text/javascript", include_str!("web/admin.js").into()),
             ("GET", "/chart.js") => ("text/javascript", include_str!("web/chart.js").into()),
@@ -1861,8 +1861,8 @@ impl Web {
                 let last = found.lines.len().checked_sub(1);
                 let labels = found.headings(|f| measure_label(&p, &shown.view.0, &shown.computed, &f.name)).split_off(found.rows.len());
                 let one = |(i, label): (usize, &String)| last.map(|l| list([text(label), text(&found.cell(l, i)), found.is_exact(l, i).to_string()]));
-                Ok(format!("{{\"zustand\":\"{state}\",\"titel\":{},\"filter\":{},\"summen\":{}}}", text(&shown.title),
-                    list(filters_text(&p, &shown).iter().map(|f| text(f))), list(labels.iter().enumerate().filter_map(one))))
+                Ok(format!("{{\"zustand\":\"{state}\",\"titel\":{},{},\"summen\":{}}}", text(&shown.title),
+                    filters_json(&p, &shown), list(labels.iter().enumerate().filter_map(one))))
             })?),
             ("GET", "/api/werte") => (JSON, self.same_for_all(r, person, |name, (p, db, _, reach)| {
                 let _turn = self.turn()?;
@@ -2188,7 +2188,7 @@ fn report_reach(p: &mut Project, name: &str, person: &Person, db: &Database) -> 
 }
 
 /// `zeile` for each `Merkmal` in the rows, `spalte`, which may be empty, and after each `filter`
-/// either every `wert`, or `von` and `bis`, or `zeitraum` with `bis`, `vor` and `letzte`. After `sortiert`,
+/// either every `wert`, or every `ausser`, or `von` and `bis`, or `zeitraum` with `bis`, `vor` and `letzte`. After `sortiert`,
 /// which may be empty, `sortspalte` for a structure in the columns, `richtung` and `hoechstens`.
 fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
     let mut out = Choice::default();
@@ -2199,6 +2199,8 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
             ("spalte", _) => out.column = Some(Some(v().0).filter(|c| !c.is_empty())),
             ("filter", _) => out.filters.push((v().0, Limit::Values(Vec::new()))),
             ("wert", Some(Limit::Values(all))) => all.push(v()),
+            ("ausser", Some(limit @ Limit::Values(_))) if *limit == Limit::Values(Vec::new()) => *limit = Limit::Except(vec![v()]),
+            ("ausser", Some(Limit::Except(all))) => all.push(v()),
             ("zeitraum", Some(limit)) => *limit = Limit::Period(Period { of: v(), so_far: false, back: 0, count: 1 }),
             ("bis", Some(Limit::Period(period))) if v().0 == Period::DAY => period.so_far = true,
             ("vor" | "letzte", Some(Limit::Period(period))) => {
@@ -2224,7 +2226,7 @@ fn choice(sent: &[(String, String)]) -> Result<Choice, Failure> {
                 let day = jssdb_types::time::parse_date(&v().0);
                 out.day = Some(day.ok_or_else(|| wrong(format!("'{}' ist kein Tag wie 2027-01-31", v().0)))?);
             }
-            ("wert" | "von" | "bis" | "zeitraum" | "vor" | "letzte", _) => return Err(wrong(format!("'{n}' passt nicht zu dem, was davor steht"))),
+            ("wert" | "ausser" | "von" | "bis" | "zeitraum" | "vor" | "letzte", _) => return Err(wrong(format!("'{n}' passt nicht zu dem, was davor steht"))),
             _ => {}
         }
     }
@@ -2347,7 +2349,8 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"neuer\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
+        "{{\"zustand\":\"{state}\",\"farben\":\"{}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"neuer\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
+        colours(p),
         text(&name),
         person.company,
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
@@ -2366,6 +2369,11 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
             areas("berichte", "bericht", p.reports.keys().filter(|n| rights.report(p, n) != Reach::Nothing).collect()),
             areas("planungen", "planung", p.plannings.keys().filter(|n| rights.planning(p, n) != Reach::Nothing).collect()),
         ].concat().join(","))
+}
+
+/// The colours that the project chose for its pages.
+fn colours(p: &Project) -> &'static str {
+    p.colours.unwrap_or(COLOURS[0])
 }
 
 fn label(p: &Project, f: &Field) -> String {
@@ -2446,6 +2454,13 @@ fn orders(p: &Project, shown: &Report, r: &Pivot) -> Vec<String> {
     columns.into_iter().flat_map(|c| r.measures.iter().filter_map(move |f| one(f, c))).collect()
 }
 
+/// What limits a report in short, and as a whole if that is more.
+fn filters_json(p: &Project, r: &Report) -> String {
+    let (short, whole) = (filters_text(p, r, true), filters_text(p, r, false));
+    let more = if short == whole { "null".into() } else { text(&whole.join(" · ")) };
+    format!("\"filter_ganz\":{more},\"filter\":{}", list(short.iter().map(|f| text(f))))
+}
+
 fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) -> String {
     let view = &shown.view.0;
     let line = |(i, (keys, cells)): (usize, &(Vec<Value>, Vec<Value>))| {
@@ -2456,10 +2471,10 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"struktur\":{},\"uebrige\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{},\"stichtag\":{}}}",
+        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"struktur\":{},\"uebrige\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{},\"stichtag\":{}}}",
         text(&shown.title),
         report_traits(p, name, shown),
-        list(filters_text(p, shown).iter().map(|f| text(f))),
+        filters_json(p, shown),
         list(r.rows.iter().map(|f| label(p, f))),
         r.column.as_ref().map_or("null".into(), |c| label(p, c)),
         list(r.across.iter().map(|v| text(&r.over(v)))),

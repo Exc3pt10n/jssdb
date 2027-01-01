@@ -52,6 +52,15 @@ impl Part {
         }
     }
 
+    /// What the values are called, from 1 on, for those that are more than a number.
+    pub fn names(self) -> &'static [&'static str] {
+        match self {
+            Part::Weekday => &["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"],
+            Part::MonthOfYear => &["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"],
+            _ => &[],
+        }
+    }
+
     pub fn ty(self) -> Type {
         if self == Part::Day { Type::DATE } else { Type::INTEGER }
     }

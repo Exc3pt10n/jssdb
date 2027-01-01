@@ -23,7 +23,8 @@ const test = base.extend({
     if (before.length) execFileSync(binary, ["app", ...named(before)]);
     for (const [file, from, to] of changed) {
       const at = path.join(project, file);
-      fs.writeFileSync(at, fs.readFileSync(at, "utf8").replace(from, to));
+      // An empty text begins every file, also one that is not there yet.
+      fs.writeFileSync(at, (fs.existsSync(at) ? fs.readFileSync(at, "utf8") : "").replace(from, to));
     }
     const server = spawn(binary, ["app", "starten", project, "--port", "0", "--ohne-versionshinweis", ...named(args)], { stdio: ["ignore", "pipe", "inherit"] });
     const ended = once(server, "exit");

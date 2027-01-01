@@ -8,7 +8,7 @@ use crate::backup::DATABASE;
 use crate::check::check;
 use crate::command::read;
 use crate::database::query_within;
-use crate::model::{HIERARCHIES, Journal, PLANNINGS, Project, RATES, REPORTS, ROLES, SCHEDULE, STRUCTURES, TABLES, TRAITS, TestRules, VIEWS};
+use crate::model::{HIERARCHIES, Journal, LOOKS, PLANNINGS, Project, RATES, REPORTS, ROLES, SCHEDULE, STRUCTURES, TABLES, TRAITS, TestRules, VIEWS};
 use crate::report::as_text;
 use crate::ship::{self, Files};
 use jssdb_persist::{Error, Store};
@@ -234,7 +234,7 @@ impl Assistant {
         files.retain(|name, _| {
             let folder = name.split_once('/').map(|(f, _)| f);
             folder.is_some_and(|f| folders.contains(&f) || MORE_FOLDERS.contains(&f))
-                || [SCHEDULE, TestRules::FILE].contains(&name.as_str())
+                || [SCHEDULE, LOOKS, TestRules::FILE].contains(&name.as_str())
                 || p.tables.values().any(|t| t.sql.0 == *name)
         });
         Ok(files)

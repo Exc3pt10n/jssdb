@@ -38,7 +38,7 @@ Die Seite holt neue Werte von selbst, wenn sich die Daten ändern. Filter und Ei
 Unter **Aufteilen, filtern und sortieren** änderst du nur deine Ansicht, nie den Bericht für andere:
 
 - **Aufteilen:** Jedes Merkmal steht in Zeilen, in Spalten oder wird nicht gezeigt. Zur Wahl steht, was der Bericht dafür vorsieht.
-- **Filtern:** einzelne Werte ankreuzen, `von` und `bis` eingeben, oder bei Monaten und Tagen einen Zeitraum wie „dieser Monat“ wählen, der jeden Monat mitwandert.
+- **Filtern:** einzelne Werte ankreuzen, mit „alle außer angekreuzten“ stattdessen einige weglassen, `von` und `bis` eingeben, oder bei Monaten und Tagen einen Zeitraum wie „dieser Monat“ wählen, der jeden Monat mitwandert.
 - **Sortieren:** nach einer Kennzahl, auf Wunsch nur die ersten zehn. Der Rest steht dann in der Zeile „Übrige“, die Gesamtsumme bleibt also richtig. Im Diagramm fehlt diese Zeile, sonst wären die anderen Balken kaum zu sehen.
 - **Diagramm:** Linien, Säulen, Balken oder nur die Tabelle. Mehr als acht Reihen zeigt ein Diagramm nicht, sondern die größten und einen Hinweis.
 
