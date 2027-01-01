@@ -345,13 +345,13 @@ impl Engine {
     /// Returns whether there is too little room for all, so that only the vectorized backend can run the plan.
     fn load(&self, plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> Result<bool> {
         let streamed = !db.load_within(plan.root(), cancel)?.is_empty();
-        let unknown = |stats: &Statistics| -> Vec<String> {
+        let unknown = |stats: &Statistics| -> Vec<(String, Vec<usize>)> {
             let mut out = Vec::new();
             plan.root().each_scan(&mut |table, columns| {
                 let known = |t: &TableStatistics| columns.iter().all(|c| t.columns.get(*c).is_none_or(|c| c.known));
                 // Without statistics there is nothing to complete, see `refresh`.
                 if stats.table(table).is_some_and(|t| !known(t)) {
-                    out.push(table.to_string());
+                    out.push((table.to_string(), columns.to_vec()));
                 }
             });
             out
@@ -361,9 +361,9 @@ impl Engine {
         }
         let mut stats = self.stats.write().unwrap_or_else(PoisonError::into_inner);
         // Another query may have done it meanwhile.
-        for table in unknown(&stats) {
+        for (table, columns) in unknown(&stats) {
             if let Some(t) = db.table(&table) {
-                stats.collect(&table, t);
+                stats.collect_for(&table, t, &columns);
             }
         }
         Ok(streamed)

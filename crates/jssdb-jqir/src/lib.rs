@@ -247,6 +247,17 @@ impl DatePart {
             DatePart::YearStart => start_of_months(days, 12),
         }
     }
+
+    /// `of` for many days, which is faster together.
+    pub fn of_all(self, days: &[i64]) -> Vec<i64> {
+        use jssdb_types::time::civil_all;
+        match self {
+            DatePart::Year => civil_all(days, |y, _, _| y),
+            DatePart::Month => civil_all(days, |_, m, _| m),
+            DatePart::Day => civil_all(days, |_, _, d| d),
+            _ => days.iter().map(|d| self.of(*d)).collect(),
+        }
+    }
 }
 
 impl CmpOp {

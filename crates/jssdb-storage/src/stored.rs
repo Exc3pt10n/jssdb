@@ -53,6 +53,10 @@ pub trait Source: Send + Sync {
     fn dictionary(&self, column: usize) -> std::result::Result<Option<Dictionary>, LoadError>;
     /// The zones of a number column. The first call may have to read all of it.
     fn zones(&self, column: usize) -> std::result::Result<Arc<Zones>, LoadError>;
+    /// Whether `zones` need not read the values for that.
+    fn has_zones(&self, _column: usize) -> bool {
+        false
+    }
     /// A query that read pieces has ended, so what was kept for the next piece can go.
     fn rest(&self) {}
 }
@@ -384,6 +388,11 @@ impl Column {
             out.push((&a.zones, covered(places.start.max(o.rows) - o.rows..places.end - o.rows)));
         }
         Ok(out)
+    }
+
+    /// Whether `stored_zones` only looks them up.
+    pub fn has_stored_zones(&self) -> bool {
+        self.origin().is_some_and(|o| o.zones.get().is_some() || o.source.has_zones(o.column))
     }
 
     /// Whether there can be NULLs, without reading anything.

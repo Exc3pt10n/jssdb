@@ -734,6 +734,38 @@ fn many_different_texts_match_reference() {
     }
 }
 
+/// Enough rows that workers estimate how many groups there will be, and go to temporary files at once if these would not fit.
+/// Keys that come in order or far fewer than their range suggests mislead them, which must not change the results.
+#[test]
+fn many_repeated_keys_match_reference() {
+    const ROWS: i64 = 1_200_000;
+    let fields = vec![
+        Field::new("k", DataType::Int64, true), Field::new("sorted", DataType::Int64, false), Field::new("few", DataType::Int64, false),
+        Field::new("far", DataType::Int64, false), Field::new("x", DataType::Float64, false),
+    ];
+    let mut r = Rng(5);
+    let rows: Vec<Vec<Value>> = (0..ROWS).map(|i| {
+        let k = r.below(150_000) as i64;
+        let few = if i % 200_000 == 0 { i } else { k % 1000 };
+        let k = if k == 7 { Value::Null } else { Value::Int64(k) };
+        vec![k, Value::Int64(i / 9), Value::Int64(few), Value::Int64((i * 7919 % 90_000) << 30), Value::Float64(i as f64 / 8.0)]
+    }).collect();
+    let mut db = Database::default();
+    db.insert("t", Table::from_rows(fields, &rows).unwrap());
+    let pieces = streamed(&db, &mut Rng(4));
+    for key in 0..4 {
+        let aggs = vec![agg("n", AggFunc::Count, None), agg("s", AggFunc::Sum, Some(col(1)))];
+        let p = scan("t", &[key, 4]).aggregate(vec![("k", col(0))], aggs);
+        let v = validate(p.into_plan(&db), &db).unwrap();
+        let want = execute(&v, &db, Backend::Reference, Limits::default()).unwrap();
+        // The result itself takes most of the smaller limits.
+        for (db, threads, mib) in [(&db, 4, 2048), (&db, 4, 40), (&pieces, 4, 56), (&pieces, 2, 40)] {
+            let got = execute(&v, db, Backend::Vectorized(VectorOptions::default().with_threads(threads)), Limits { max_bytes: mib << 20 });
+            assert!(want.same_as(&got.unwrap_or_else(|e| panic!("{e} with {mib} MiB, key {key}"))), "{mib} MiB, {threads} threads, key {key}");
+        }
+    }
+}
+
 /// Build sides large enough that several workers insert into one index: every kind of
 /// key, dense, sparse and repeated, with and without NULLs, filters and gaps.
 #[test]

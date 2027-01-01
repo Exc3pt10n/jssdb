@@ -88,6 +88,10 @@ then runs the original.
 `collect` reads one random row from each of 1024 equal parts of a table and takes minimum,
 maximum, NULL count, dictionary size and zone maps from storage. Filters and projections are
 estimated by running them on the sample, which handles any expression and correlated columns.
+If a column is too large to be loaded, the rows come from at most 32 parts of the table, each as long as a zone,
+and the bounds and zone maps from the index of its file. That takes about as long as reading 32 zones of each such
+column that the query uses, once for a table until it changes much. A column that no query read yet is unknown, and
+conditions on it are not run on the sample.
 Joins and aggregates use distinct counts. Above them no sample is left, and predicates are
 estimated from ranges and distinct counts, assuming independence.
 

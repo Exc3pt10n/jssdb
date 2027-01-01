@@ -423,6 +423,9 @@ impl Source for TableFile {
     fn zones(&self, column: usize) -> std::result::Result<Arc<Zones>, LoadError> {
         self.named(self.read_zones(column))
     }
+    fn has_zones(&self, column: usize) -> bool {
+        self.entry.layouts[column].packed.is_some()
+    }
     fn rest(&self) {
         recent().retain(|((n, _), _)| *n != self.number);
     }

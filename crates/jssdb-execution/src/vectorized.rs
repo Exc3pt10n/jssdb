@@ -448,7 +448,7 @@ impl<'a> Eval<'_, 'a> {
             Expr::DatePart(p, a) => {
                 let a = self.eval(a)?;
                 let data = match &a.data {
-                    Data::I64(d) => Data::I64(d.iter().map(|x| p.of(*x)).collect()),
+                    Data::I64(d) => Data::I64(p.of_all(d).into()),
                     Data::ConstI64(c) => Data::ConstI64(p.of(*c)),
                     _ => unreachable!("validated operand types"),
                 };
@@ -1429,6 +1429,8 @@ struct Exec<'a> {
     cancel: &'a Cancel,
     /// Write to disk what does not fit into memory.
     spill: bool,
+    /// Use up the memory before giving up, since there is no other way.
+    persist: bool,
 }
 
 /// First everything in memory, which is fastest. If that is not enough, again and with temporary files.
@@ -1440,7 +1442,7 @@ pub fn run(
     opts: VectorOptions,
     cancel: &Cancel,
 ) -> Result<Vec<Vec<Value>>> {
-    twice(Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some() }, rows)
+    twice(Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some(), persist: false }, rows)
 }
 
 /// The parts of each column of the result.
@@ -1453,12 +1455,22 @@ pub fn collect<'r>(
     room: Room<'r>,
     cancel: &Cancel,
 ) -> Result<(Vec<Vec<Part>>, Spool<'r>)> {
-    twice(Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some() }, |e| e.spool(room))
+    twice(Exec { plan, db, streamed, memory, opts, cancel, spill: opts.spill.is_some(), persist: false }, |e| e.spool(room))
 }
 
 fn twice<T>(exec: Exec, run: impl Fn(&Exec) -> Result<T>) -> Result<T> {
     match run(&exec) {
-        Err(Error::ResourceLimit(_)) if !exec.spill && exec.memory.has_refused() => run(&Exec { spill: true, ..exec }),
+        Err(Error::ResourceLimit(_)) if !exec.spill && exec.memory.has_refused() => {
+            let given_up = exec.memory.has_given_up();
+            match run(&Exec { spill: true, ..exec }) {
+                // Perhaps temporary files cannot be written. Then the estimate that led here must not be the reason to fail.
+                Err(Error::Storage(e)) if given_up => run(&Exec { persist: true, ..exec }).map_err(|again| match again {
+                    Error::ResourceLimit(_) => Error::Storage(e),
+                    other => other,
+                }),
+                done => done,
+            }
+        }
         done => done,
     }
 }

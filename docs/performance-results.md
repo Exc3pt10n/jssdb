@@ -457,6 +457,39 @@ its own that finds nothing of the table in memory. The better of two runs with a
 - DuckDB took 6.1 s for the count in earlier runs on the same machine, so its lead there is not certain.
 - The 22 TPC-H-like queries as commands take 3.8 s in total before and 3.7 s after.
 
+## Reports on tables larger than memory
+
+1 January 2027, the goods movements of [Compressed table files](#compressed-table-files) (60M rows, 5,000 articles, 2M customers), a cloud machine with 4 threads, and a
+limit of 1 GiB for each process and its pages. `--cache 400 --memory 400`, DuckDB 2.0.1 with `memory_limit` 700 MB. Cold: a process of its own, with the
+files dropped from memory, one run. Warm: the best of the 2nd to 4th run in one process, for JSSDB the server. In seconds.
+
+| | Cold: before | now | DuckDB | Warm: before | now | DuckDB |
+|---|--:|--:|--:|--:|--:|--:|
+| Three sums by region | 0.56 | 0.42 | 0.31 | 0.37 | 0.24 | 0.07 |
+| The same for two regions and large quantities | 0.54 | 0.43 | 0.30 | 0.36 | 0.21 | 0.06 |
+| Sum since a date | 0.07 | 0.06 | 0.13 | 0.04 | 0.03 | 0.01 |
+| Sums by year, month and article group (join) | 0.66 | 0.39 | 0.34 | 0.56 | 0.35 | 0.14 |
+| Sums by country (join with 2M customers) | 0.46 | 0.44 | 1.01 | 0.53 | 0.36 | 0.64 |
+| Sums by article group for two countries since a date (two joins) | 0.89 | 0.26 | 0.32 | 2.27 | 0.17 | 0.08 |
+| Sums of 2M customers, the 5 largest | 4.28 | 1.62 | 2.84 | 5.60 | 1.64 | 2.37 |
+| Quantities by customer and article in one year, the 5 largest | 1.14 | 0.43 | 0.45 | 1.20 | 0.38 | 0.28 |
+| The 5 largest rows | 0.22 | 0.17 | 0.16 | 0.15 | 0.09 | 0.02 |
+| Count of 60M different texts | 3.89 | 2.82 | 3.41 | 6.61 | 2.95 | 3.45 |
+
+What was slow:
+
+- Checksums of the blocks took up to 30 % of a scan. CPUs have instructions for them.
+- Year and month of a date took a third of the time of the report that groups by them.
+- Nothing was known about columns that are not loaded, and conditions on them were taken to match hardly any row. So a join put 24M movements into its hash table instead of
+  200,000 customers, and then into temporary files. Now [a few parts of them are read](optimizer-design.md#estimates) first.
+- Groupings with temporary files made their hash tables as large as if each row was a new group, which did not fit into the caches, and first filled the memory in
+  vain. Each page of a new table was also handed out by the system twice, which interrupts all threads.
+
+DuckDB stays ahead when it finds the columns in memory: 2 to 5 times as fast for scans with few groups. It keeps them compressed, and computes on them faster than JSSDB,
+which unpacks and checks the pieces for each query. Cold, most of these differences are small.
+
+With 5M rows, which fit, the same ten queries take 4 to 24 % less time than before (best of 7).
+
 ## Averages and float sums of many groups
 
 31 December 2026, a cloud machine with 4 threads. The first three group 10M made-up page views, median of 2 runs, in ms. The last is the query with 2M customers of
