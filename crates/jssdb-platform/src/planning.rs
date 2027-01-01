@@ -4,6 +4,7 @@
 use crate::disk::not_stored;
 use crate::access::{Gate, Reach};
 use crate::allowed;
+use crate::carry;
 use crate::check::{Attributes, plan_sql, texts, view_sql};
 use crate::convert::{UNIT, decimals};
 use crate::csv::{self, Format};
@@ -721,7 +722,7 @@ pub fn spread_by(p: &Project, e: &Entry, (all, chosen): (&[bool], Option<Basis>)
         typed(store.database())?;
         let mut to: BTreeMap<Key, i64> = below.into_keys().map(|k| (k, 0)).collect();
         to.extend(grid.cells.into_keys().zip(shares));
-        return write(e, basis.how(), "", to, &planned, &kept, store);
+        return write(p, e, (basis.how(), ""), to, &planned, &kept, store);
     }
     if chosen.is_some() {
         return Err(Refused::Wrong("hier lässt sich nicht wählen, wonach verteilt wird".into()));
@@ -784,11 +785,11 @@ pub fn spread_by(p: &Project, e: &Entry, (all, chosen): (&[bool], Option<Basis>)
     let ways = [(plans, "wie der bisherige Plan"), (actuals, "wie das Ist"), (vec![1; below.len()], "gleichmäßig")];
     let (shares, how) = ways.iter().find_map(|(w, how)| Some((split(total, w)?, how))).ok_or("der Wert ist zu groß".to_string())?;
     let other = if new { ", mit den Anteilen der übrigen Zeilen oder Spalten" } else { "" };
-    write(e, how, other, below.into_keys().zip(shares).collect(), &planned, &kept, store)
+    write(p, e, (how, other), below.into_keys().zip(shares).collect(), &planned, &kept, store)
 }
 
 /// Save the shares of a sum.
-fn write(e: &Entry, how: &str, other: &str, shares: BTreeMap<Key, i64>, planned: &BTreeMap<Key, i64>, kept: &str, store: &mut Store) -> Result<Done, Refused> {
+fn write(p: &Project, e: &Entry, (how, other): (&str, &str), shares: BTreeMap<Key, i64>, planned: &BTreeMap<Key, i64>, kept: &str, store: &mut Store) -> Result<Done, Refused> {
     let mut entries = Vec::new();
     for (key, share) in shares {
         let before = planned.get(&key).copied().unwrap_or(0);
@@ -799,7 +800,7 @@ fn write(e: &Entry, how: &str, other: &str, shares: BTreeMap<Key, i64>, planned:
     }
     let count = entries.len();
     if count > 0 {
-        append(e.planning, e.version, &entries, e.user, store)?;
+        append(p, e.planning, e.version, &entries, e.user, store)?;
     }
     Ok(Done { message: format!("Verteilt {how}{other}. Geänderte Werte: {count}.{kept}"), entries })
 }
@@ -848,7 +849,7 @@ pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result
     }
     let entries = if difference == 0 { Vec::new() } else { vec![(key, difference, new)] };
     if !entries.is_empty() {
-        append(e.planning, e.version, &entries, e.user, store)?;
+        append(p, e.planning, e.version, &entries, e.user, store)?;
     }
     Ok(Done { message: "Gespeichert.".into(), entries })
 }
@@ -859,7 +860,7 @@ pub fn enter(p: &Project, e: &Entry, reach: &Reach, store: &mut Store) -> Result
 pub fn set(p: &Project, (name, version): (&str, &str), new: &BTreeMap<Key, i64>, old: (&BTreeMap<Key, i64>, &Actual), gate: (&Gate, bool), user: &str, store: &mut Store) -> Result<Done, Refused> {
     let (entries, notes) = weigh(p, (name, version), new, old, gate, store.database())?;
     if !entries.is_empty() {
-        append(name, version, &entries, user, store)?;
+        append(p, name, version, &entries, user, store)?;
     }
     Ok(Done { message: format!("geänderte Werte: {}.{notes}", entries.len()), entries })
 }
@@ -944,16 +945,18 @@ pub fn take_back(p: &Project, name: &str, version: &str, done: &Done, reach: &Re
         let back = difference.checked_neg().ok_or("der Wert ist zu groß".to_string())?;
         entries.push((key.clone(), back, after.checked_add(back).ok_or("der Wert ist zu groß".to_string())?));
     }
-    append(name, version, &entries, user, store)?;
+    append(p, name, version, &entries, user, store)?;
     Ok(Done { message: format!("Zurückgenommen. Geänderte Werte: {}.", entries.len()), entries })
 }
 
-pub fn append(name: &str, version: &str, entries: &[Written], user: &str, store: &mut Store) -> Result<(), String> {
-    append_to(name, &[(version, entries)], user, store)
+pub fn append(p: &Project, name: &str, version: &str, entries: &[Written], user: &str, store: &mut Store) -> Result<(), String> {
+    append_to(p, name, &[(version, entries)], user, store)
 }
 
 /// Entries of several versions, all or nothing.
-fn append_to(name: &str, all: &[(&str, &[Written])], user: &str, store: &mut Store) -> Result<(), String> {
+fn append_to(p: &Project, name: &str, all: &[(&str, &[Written])], user: &str, store: &mut Store) -> Result<(), String> {
+    let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
+    carry::is_current(name, plan.traits.iter().map(|t| t.0.as_str()), store.database())?;
     let time = Value::Int64(now());
     let text = |s: &str| Value::Utf8(s.into());
     let row = |version: &str, (key, difference, _): &Written| {
@@ -999,7 +1002,7 @@ pub fn publish(p: &Project, name: &str, version: &str, seen: &str, (reach, chang
         return Err(Refused::Wrong("alles, was dein Entwurf ändert, ist gesperrt oder außerhalb der Planung oder deiner Rechte".into()));
     }
     let entries: Vec<_> = own.iter().map(|(k, v)| (k.0.clone(), *v, planned.get(k).copied().unwrap_or(0))).collect();
-    append_to(name, &[(base(version), &entries), (version, &emptied(&own, &planned)?)], user, store)?;
+    append_to(p, name, &[(base(version), &entries), (version, &emptied(&own, &planned)?)], user, store)?;
     let kept = match all - own.len() {
         0 => String::new(),
         n => format!(" Im Entwurf geblieben, weil gesperrt oder außerhalb der Planung oder deiner Rechte: {n}."),
@@ -1016,7 +1019,7 @@ pub fn discard(p: &Project, name: &str, version: &str, user: &str, store: &mut S
         return Err(Refused::Wrong("dein Entwurf ändert nichts".into()));
     }
     let entries = emptied(&own, &planned)?;
-    append(name, version, &entries, user, store)?;
+    append(p, name, version, &entries, user, store)?;
     Ok(Done { message: format!("Entwurf verworfen. Zurückgesetzte Werte: {}.", entries.len()), entries })
 }
 
@@ -1036,7 +1039,7 @@ pub fn copy_actual(p: &Project, name: &str, version: &str, user: &str, store: &m
     if entries.is_empty() {
         return Err("es gibt keine Ist-Werte, die sich hier planen lassen".into());
     }
-    append(name, version, &entries, user, store)?;
+    append(p, name, version, &entries, user, store)?;
     Ok(Done { message: "Die Ist-Werte stehen jetzt im Plan.".into(), entries })
 }
 

@@ -336,9 +336,10 @@ What does not meet it is not part of the planning: the form leaves it out of row
 
 **The `merkmale` of a planning can change when it already has entries.** `vorschau` and the preview of `ausliefern` say what happens to them, and the next run does it:
 
-- **A new `merkmal`:** What was entered before stands under `(leer)` there, or under a value that you name with `bisher: {region: Nord}`. That value is needed if a `filter` or `zeigen` would hide `(leer)`.
-- **A `merkmal` less:** If several planned values would become one, this is refused, with their number and an example, until the planning says `entfallen: [region]`. The values are then added up.
+- **A new `merkmal`:** What was entered before stands under `(leer)` there, or under a value that you name with `bisher: {region: Nord}`. That value is needed if a `filter` or `zeigen` would hide `(leer)`, and it must be one that the `merkmal` allows.
+- **A `merkmal` less:** If several planned values would become one, this is refused, with their number and an example, until the planning says `entfallen: [region]`. The values are then added up. Scenarios and drafts count as people see them, with the version below.
 - **The way back:** Put the `merkmal` in again and every entry has its old value. The journal keeps the column behind its own. What was entered in between has no value there and stands under `(leer)`.
+- **Until the next run** nobody can enter or comment anything in this planning, because the data are still as before.
 - **Comments** go along. Locks of single columns hold only while the same `merkmal` is the last one; the run says how many do not. What **Rückgängig** could take back is forgotten.
 - **Not possible** is another type for a `merkmal` or the figure. Take a new name for the planning then.
 - **Programs before this** refuse a planning whose journal has such a column, without changing anything.

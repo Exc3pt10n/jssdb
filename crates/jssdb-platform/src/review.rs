@@ -1,6 +1,7 @@
 //! Comments on planned values, and the way of a version from its planners to somebody who approves
 //! it. Both are lines in tables of their own that are only ever added to.
 
+use crate::carry;
 use crate::build::{append_own, store};
 use crate::http::{list, text as json};
 use crate::model::{Approval, Planning, Type};
@@ -132,6 +133,7 @@ pub fn comments_in(name: &str, version: &str, m: &Mask, db: &Database) -> Vec<Sa
 /// `key` has the `Merkmale` as the form sent them.
 pub fn comment(name: &str, version: &str, key: &[Option<&str>], said: &str, m: &Mask, user: &str, to: &mut Store) -> Result<(), String> {
     let said = typed(said)?.ok_or("der Kommentar ist leer")?;
+    carry::is_current(name, m.rows.iter().chain(&m.column).map(|f| f.name.as_str()), to.database())?;
     let at = list(key.iter().map(|k| k.map_or("null".into(), json)));
     // Says the same about values that do not exist and those that one may not see.
     if !places(m).contains(&at) {

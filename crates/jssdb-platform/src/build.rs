@@ -1367,15 +1367,15 @@ pub fn compute(p: &Project, db: &Database, load: Load, progress: &Progress) -> R
                 changes.push(Change { table: journal, before: None, after: 0, note: "für Eingaben".into(), warnings: Vec::new(), work: Work::default(), what });
             }
             Some(t) if !carry::fits(t, &schema) && t.rows() > 0 => {
-                let mut c = carry::carry(name, plan, schema, t, &db)?;
-                if review::move_comments(name, &c.before, &c.filled, &mut comments) {
-                    // Their places name the `Merkmale` from now on.
-                    moved = true;
-                }
+                let mut c = carry::carry(p, name, plan, schema, t, &db)?;
+                // Their places name the `Merkmale` from now on.
+                moved |= review::move_comments(name, &c.before, &c.filled, &mut comments);
                 c.table.load().map_err(storage)?;
                 changes.push(Change { table: journal, before: Some(t.rows()), after: t.rows(), note: c.note, warnings: std::mem::take(&mut c.warnings), work: Work::default(), what: What::All(c.table) });
             }
             Some(t) if !carry::fits(t, &schema) => {
+                let (before, filled) = carry::places(plan, &schema, &t.schema().fields);
+                moved |= review::move_comments(name, &before, &filled, &mut comments);
                 let what = What::All(Stored::from_rows(schema, &[]).map_err(storage)?);
                 changes.push(Change { table: journal, before: Some(0), after: 0, note: "Spalten geändert".into(), warnings: Vec::new(), work: Work::default(), what });
             }

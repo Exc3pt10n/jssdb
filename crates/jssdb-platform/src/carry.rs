@@ -4,10 +4,15 @@
 //! the entries add up without them, and they are back in full once the model is as it was.
 
 use crate::locks;
-use crate::model::{Journal, Limit, Planning};
+use crate::access::{Gate, Reach};
+use crate::allowed;
+use crate::check::Attributes;
+use crate::model::{Journal, Limit, Planning, Project};
+use crate::planning::base;
+use crate::report::today;
 use jssdb_storage::{Column, Database, Table};
 use jssdb_types::{DataType, Field, Schema, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// An end to the message, so that whoever reads it knows what it costs.
 const KEPT: &str = "Die Aufteilung bleibt gespeichert und ist wieder da, sobald das Modell wieder ist wie vorher";
@@ -40,10 +45,10 @@ fn column(ty: DataType, values: Vec<Value>) -> Result<Column, String> {
     Table::from_rows(vec![Field::new("wert", ty, true)], &rows).map(|t| t.columns()[0].clone()).map_err(|e| e.to_string())
 }
 
-/// What is entered for each value of some columns, without what was taken back.
-fn cells(rows: usize, by: &[&Column], sums: &Column) -> HashMap<Vec<String>, (usize, i128)> {
+/// What one sees in some versions, whose entries are added up, for each value of some columns. What was taken back is not there.
+fn cells(rows: &[usize], by: &[&Column], sums: &Column) -> HashMap<Vec<String>, (usize, i128)> {
     let mut out: HashMap<Vec<String>, (usize, i128)> = HashMap::new();
-    for row in 0..rows {
+    for &row in rows {
         let key = by.iter().map(|c| key(&c.get(row))).collect();
         let cell = out.entry(key).or_insert((row, 0));
         if let Value::Int64(v) = sums.get(row) {
@@ -54,13 +59,53 @@ fn cells(rows: usize, by: &[&Column], sums: &Column) -> HashMap<Vec<String>, (us
     out
 }
 
+/// The rows of each version that people can look at, drafts included. A scenario has those of its base as well.
+fn versions(plan: &Planning, old: &Table) -> Vec<(String, Vec<usize>)> {
+    let mut stored: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for row in 0..old.rows() {
+        if let Value::Utf8(v) = old.columns()[0].get(row) {
+            stored.entry(v).or_default().push(row);
+        }
+    }
+    let mut names: Vec<String> = plan.writable().map(String::from).collect();
+    names.extend(stored.keys().filter(|v| !plan.writable().any(|w| w == *v)).cloned());
+    let rows = |v: &str| {
+        let mut layers = plan.layers(base(v));
+        if v != base(v) {
+            layers.push(v);
+        }
+        layers.iter().filter_map(|l| stored.get(*l)).flatten().copied().collect()
+    };
+    names.into_iter().map(|v| { let r = rows(&v); (v, r) }).collect()
+}
+
+/// The `Merkmale` of before, and the values that entries get for those that the planning did not have.
+pub fn places(plan: &Planning, wanted: &[Field], old: &[Field]) -> (Vec<Field>, BTreeMap<String, String>) {
+    let traits = |all: &[Field]| all.iter().skip(1).take_while(|f| f.name != Journal::DIFFERENCE).cloned().collect::<Vec<_>>();
+    let before = traits(old);
+    let value = |f: &Field| plan.earlier.iter().find(|e| e.0 == f.name).map(|e| f.show(&e.2)).unwrap_or_default();
+    let filled = traits(wanted).iter().filter(|f| !before.iter().any(|b| b.name == f.name)).map(|f| (f.name.clone(), value(f))).collect();
+    (before, filled)
+}
+
+/// Whether the data know the present model of a planning. Before a run they may not, and entries would get into wrong columns.
+pub fn is_current<'a>(name: &str, traits: impl Iterator<Item = &'a str>, db: &Database) -> Result<(), String> {
+    let wanted = std::iter::once(Journal::VERSION).chain(traits).chain([Journal::DIFFERENCE, Journal::USER, Journal::TIME]);
+    let table = db.table(&Journal::table(name));
+    let mut fields = table.iter().flat_map(|t| &t.schema().fields).map(|f| f.name.as_str());
+    if table.is_none() || wanted.into_iter().all(|w| fields.next() == Some(w)) {
+        return Ok(());
+    }
+    Err("die Merkmale dieser Planung haben sich geändert, aber die Daten sind noch von vorher. Zuerst: jssdb app ausfuehren".into())
+}
+
 /// Tells no value from a text that looks like it.
 fn key(v: &Value) -> String {
     if *v == Value::Null { String::new() } else { format!("={v}") }
 }
 
 /// Put the entries of `old` into the columns `wanted`. Refuses what would hide some of them or add some up that nobody has agreed to.
-pub fn carry(name: &str, plan: &Planning, wanted: Vec<Field>, old: &Table, db: &Database) -> Result<Carried, String> {
+pub fn carry(p: &Project, name: &str, plan: &Planning, wanted: Vec<Field>, old: &Table, db: &Database) -> Result<Carried, String> {
     let refused = |why: String| format!("planungen/{name}.yaml: {why}");
     let storage = |e: jssdb_types::Error| e.to_string();
     old.load().map_err(storage)?;
@@ -98,24 +143,44 @@ pub fn carry(name: &str, plan: &Planning, wanted: Vec<Field>, old: &Table, db: &
     }
     let gone: Vec<String> = before.iter().filter(|f| !traits.contains(f)).map(|f| f.name.clone()).collect();
 
-    // What can no longer be told apart.
-    // The new columns count as well, since one value of before may be divided by a `Merkmal` that is back.
-    let parts = cells(rows, &old.columns()[..end].iter().chain(&columns[..now]).collect::<Vec<_>>(), &old.columns()[end]);
-    let mut joined: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
-    for (row, _) in parts.values() {
-        joined.entry(columns[..now].iter().map(|c| key(&c.get(*row))).collect()).or_default().push(*row);
+    for (n, v) in plan.earlier.iter().filter(|e| filled.contains_key(&e.0)).map(|e| (&e.0, &e.2)) {
+        if let Some(v) = allowed::refused(p, n, [v.clone()], db)?.first() {
+            return Err(refused(format!("'bisher': {}", allowed::reason(p, n, v, true, db))));
+        }
     }
-    joined.retain(|_, all| all.len() > 1);
+
+    // What can no longer be told apart. The new columns count as well, since one value of before may be divided by a
+    // `Merkmal` that is back.
+    let (own, new_own) = (&old.columns()[1..end], &columns[1..now]);
+    let by: Vec<_> = own.iter().chain(new_own).collect();
+    let (mut joined, mut seen) = (Vec::new(), HashSet::new());
+    for (version, rows) in versions(plan, old) {
+        let mut all: BTreeMap<Vec<String>, Vec<(Vec<String>, usize)>> = BTreeMap::new();
+        for (key, (row, _)) in cells(&rows, &by, &old.columns()[end]) {
+            all.entry(key[own.len()..].to_vec()).or_default().push((key[..own.len()].to_vec(), row));
+        }
+        for (to, mut from) in all.into_iter().filter(|(_, from)| from.len() > 1) {
+            from.sort_unstable();
+            let example = (from.len(), from[0].1);
+            // Where a scenario or a draft changes nothing, it only repeats what stands below it.
+            let same = (to, from.into_iter().map(|f| f.0).collect::<Vec<_>>());
+            if !plan.layers(base(&version)).iter().any(|l| *l != version && seen.contains(&(l.to_string(), same.clone()))) {
+                joined.push((version.clone(), example));
+            }
+            seen.insert((version.clone(), same));
+        }
+    }
     let mut warnings = Vec::new();
-    if let Some(example) = joined.values().max_by_key(|all| (all.len(), std::cmp::Reverse(all.iter().min().copied()))) {
-        let row = example[0];
-        let shown = |(f, c): (&Field, &Column)| match c.get(row) {
+    if let Some((version, (n, row))) = joined.iter().rev().max_by_key(|j| j.1.0) {
+        let shown = |(f, c): (&Field, &Column)| match c.get(*row) {
             Value::Null => format!("{} {}", f.name, Limit::NOTHING),
             v => format!("{} {}", f.name, f.show(&v)),
         };
-        let place: Vec<String> = fields[..now].iter().zip(&columns).map(shown).collect();
-        let all: usize = joined.values().map(Vec::len).sum();
-        let effect = format!("{} fallen zu {} zusammen, zum Beispiel {} bei {}", count(all, "geplanter Wert", "geplante Werte"), joined.len(), example.len(), place.join(", "));
+        // Nobody but its owner knows whose draft it is.
+        let draft = if version == base(version) { "" } else { " in einem Entwurf" };
+        let place: Vec<String> = std::iter::once(format!("version {}{draft}", base(version))).chain(fields[1..now].iter().zip(new_own).map(shown)).collect();
+        let all: usize = joined.iter().map(|j| j.1.0).sum();
+        let effect = format!("{} fallen zu {} zusammen, zum Beispiel {n} bei {}", count(all, "geplanter Wert", "geplante Werte"), joined.len(), place.join(", "));
         let open: Vec<String> = gone.iter().filter(|g| !plan.dropped.iter().any(|d| d.0 == **g)).cloned().collect();
         if !open.is_empty() {
             return Err(refused(format!(
@@ -124,18 +189,30 @@ pub fn carry(name: &str, plan: &Planning, wanted: Vec<Field>, old: &Table, db: &
         warnings.push(format!("ohne {}: {effect}. {KEPT}", names(&gone)));
     }
 
-    // Entries that the form does not show would look as if they were lost.
-    for (i, f) in traits.iter().enumerate().filter(|(_, f)| filled.contains_key(&f.name)) {
-        let ty = crate::model::Type { ty: f.ty, meaning: f.meaning };
-        let limits: Vec<&Limit> = plan.filters.iter().filter(|(t, ..)| *t == f.name).map(|(.., l)| l).collect();
-        let across = i + 1 == traits.len() && traits.len() > 1;
-        let is_shown = |v: &Value| limits.iter().all(|l| l.has(Some(v).filter(|v| **v != Value::Null), ty)) && (!across || plan.shows(std::slice::from_ref(v)));
-        let hidden = parts.values().filter(|(row, _)| !is_shown(&columns[i + 1].get(*row))).count();
+    // Entries that the form does not show because of a new `Merkmal`, or of what follows from it, would look as if they were lost.
+    if !filled.is_empty() {
+        let names_of = |all: &[Field]| all.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let traits_now = names_of(traits);
+        let kept: Vec<&str> = traits_now.iter().map(String::as_str).filter(|t| !filled.contains_key(*t)).collect();
+        let known = Attributes::read(p, &kept, today(), db)?;
+        let limits: Vec<_> = plan.filters.iter().filter(|(t, ..)| !known.names().any(|k| k == t)).cloned().collect();
+        let gate = Gate::new(&Reach::All, &limits, p, &traits_now.iter().map(String::as_str).collect::<Vec<_>>(), today(), db)?;
+        let across = traits.len() > 1 && traits.last().is_some_and(|f| filled.contains_key(&f.name));
+        let is_shown = |row: usize| {
+            let key: Vec<Value> = new_own.iter().map(|c| c.get(row)).collect();
+            gate.holds(&key) && (!across || plan.shows(&key))
+        };
+        let all: Vec<usize> = (0..rows).collect();
+        let by: Vec<_> = old.columns()[..1].iter().chain(by).collect();
+        let hidden = cells(&all, &by, &old.columns()[end]).values().filter(|(row, _)| !is_shown(*row)).count();
         if hidden > 0 {
-            let to = if filled[&f.name].is_empty() { Limit::NOTHING } else { &filled[&f.name] };
+            let to: Vec<String> = filled.values().map(|v| format!("'{}'", if v.is_empty() { Limit::NOTHING } else { v })).collect();
+            let all: Vec<String> = filled.keys().cloned().collect();
+            let wanted: Vec<String> = all.iter().map(|n| format!("{n}: WERT")).collect();
             return Err(refused(format!(
-                "'{0}' ist neu in 'merkmale'. {1} von vorher stünden dort unter '{to}', und das zeigt die Planung nicht. Nenne mit 'bisher: {{{0}: WERT}}' einen Wert, \
-                 den sie zeigt", f.name, count(hidden, "geplanter Wert", "geplante Werte"))));
+                "{} {} neu in 'merkmale'. {} von vorher {} dort unter {}, und das zeigt die Planung nicht. Nenne mit 'bisher: {{{}}}' {}, \
+                 den sie zeigt", names(&all), if all.len() == 1 { "ist" } else { "sind" }, count(hidden, "geplanter Wert", "geplante Werte"), if hidden == 1 { "stünde" } else { "stünden" }, to.join(", "),
+                wanted.join(", "), if all.len() == 1 { "einen Wert" } else { "je einen Wert" })));
         }
     }
 

@@ -5079,3 +5079,175 @@ fn figures_of_last_year_are_no_years() {
     let said = f.ok(&["vorschlag", "@r", "@Zufall.csv"]);
     assert!(said.contains("In \"Umsatz lfd. Jahr\" sehen alle Zahlen wie Jahre aus") && !said.contains("In \"Baujahr\""), "{said}");
 }
+
+#[test]
+fn values_that_meet_in_a_scenario_need_consent_too() {
+    let f = sales();
+    let file = "p/planungen/absatz_planung.yaml";
+    f.change(file, "versionen: [plan]", "versionen: [plan]\nszenarien: {gut: plan}");
+    f.change(file, "[produkt_nr, monat]", "[produkt_nr, region]");
+    f.ok(&["ausfuehren", "@p"]);
+    let put = |version, region: &str, new| {
+        let p = Project::read(&f.0.join("p")).unwrap().0;
+        let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+        let key = vec![Some("0010".to_string()), Some(region.to_string())];
+        enter(&p, &Entry { planning: "absatz_planung", version, key, seen: "", new, user: "ich" }, &Reach::All, &mut store).unwrap();
+    };
+    put("plan", "Nord", "5");
+    put("gut/anna", "Süd", "3");
+    f.change(file, "[produkt_nr, region]", "[produkt_nr]");
+    let draft = f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert!(draft.contains("2 geplante Werte fallen zu 1 zusammen, zum Beispiel 2 bei version gut in einem Entwurf, produkt_nr 0010."), "{draft}");
+    assert!(!draft.contains("anna"), "{draft}");
+    f.change(file, "[produkt_nr]", "[produkt_nr, region]");
+    put("gut", "Süd", "4");
+    f.change(file, "[produkt_nr, region]", "[produkt_nr]");
+    assert!(f.app(&["ausfuehren", "@p"]).unwrap_err().contains("bei version gut, produkt_nr 0010."));
+}
+
+#[test]
+fn a_changed_planning_loses_nothing_before_and_after_its_run() {
+    let (f, file) = planned();
+    let open = || (Project::read(&f.0.join("p")).unwrap().0, Store::open(f.0.join("p/datenbank")).unwrap());
+    // The data are older than the model: nothing may get into the columns by their place.
+    f.change(file, "[produkt_nr, monat]", "[monat, produkt_nr]");
+    {
+        let (p, mut store) = open();
+        let e = enter(&p, &Entry { planning: "absatz_planung", version: "plan", key: vec![Some("202701".into()), Some("0010".into())], seen: "100", new: "1", user: "ich" }, &Reach::All, &mut store);
+        assert!(matches!(e, Err(Refused::Wrong(m)) if m.contains("Zuerst: jssdb app ausfuehren")));
+    }
+
+    // A value that the trait does not allow.
+    let (f, file) = planned();
+    f.write("p/merkmale/region.yaml", "merkmal: region\ntyp: text\nerlaubt: [Nord, Süd]\n");
+    f.change(file, "merkmale: [produkt_nr, monat]", "merkmale: [produkt_nr, region, monat]\nbisher: {region: Nrod}");
+    let typo = f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert!(typo.contains("region: 'Nrod' ist nicht erlaubt, meinst du 'Nord'?"), "{typo}");
+
+    // A filter on something that follows from the new trait.
+    let f = sales();
+    f.change(file, "[produkt_nr, monat]", "[produkt_nr, region]");
+    f.ok(&["ausfuehren", "@p"]);
+    {
+        let (p, mut store) = (Project::read(&f.0.join("p")).unwrap().0, Store::open(f.0.join("p/datenbank")).unwrap());
+        enter(&p, &Entry { planning: "absatz_planung", version: "plan", key: vec![Some("0010".into()), Some("Nord".into())], seen: "", new: "1", user: "ich" }, &Reach::All, &mut store).unwrap();
+    }
+    f.change(file, "merkmale: [produkt_nr, region]", "merkmale: [monat, produkt_nr, region]\nfilter: {quartal: [20271]}");
+    let hidden = f.app(&["ausfuehren", "@p"]).unwrap_err();
+    assert!(hidden.contains("1 geplanter Wert von vorher stünde dort unter '(leer)', und das zeigt die Planung nicht"), "{hidden}");
+    f.change(file, "filter:", "bisher: {monat: 202702}\nfilter:");
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(plans(&f), ["202702 0010 Nord: 1"]);
+}
+
+#[test]
+fn comments_of_a_planning_without_entries_move_as_well() {
+    let f = sales();
+    f.ok(&["ausfuehren", "@p"]);
+    let all = |said: Option<&str>| {
+        let (p, mut store) = (Project::read(&f.0.join("p")).unwrap().0, Store::open(f.0.join("p/datenbank")).unwrap());
+        let m = mask(&p, "absatz_planung", "plan", &actual(&p, "absatz_planung", store.database()).unwrap(), &Reach::All, store.database()).unwrap();
+        let done = said.map(|said| comment("absatz_planung", "plan", &[Some("0010"), Some("202701")], said, &m, "ich", &mut store));
+        (done, comments_in("absatz_planung", "plan", &m, store.database()).into_iter().map(|c| c.what).collect::<Vec<_>>())
+    };
+    assert_eq!(all(Some("eins")).1, ["[\"0010\",\"202701\"]"]);
+    f.change("p/planungen/absatz_planung.yaml", "[produkt_nr, monat]", "[monat, produkt_nr]");
+    assert!(all(Some("zu früh")).0.unwrap().unwrap_err().contains("Zuerst: jssdb app ausfuehren"));
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(all(None).1, ["[\"202701\",\"0010\"]"]);
+}
+
+/// Random changes of the `merkmale` of a planning with entries, a scenario and drafts, against a model.
+mod carried {
+    use super::*;
+    use std::collections::BTreeMap;
+    type Cell = BTreeMap<Vec<Option<String>>, i64>;
+    const DIMS: [&str; 3] = ["produkt_nr", "region", "monat"];
+    struct Rng(u64);
+    impl Rng { fn below(&mut self, n: usize) -> usize { self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((self.0 >> 33) % n as u64) as usize } }
+
+    fn form(p: &Project, store: &Store, version: &str) -> Cell {
+        let m = mask(p, "absatz_planung", version, &actual(p, "absatz_planung", store.database()).unwrap(), &Reach::All, store.database()).unwrap();
+        let show = |v: &jssdb_types::Value| (*v != jssdb_types::Value::Null).then(|| v.to_string());
+        let mut out = Cell::new();
+        for (key, cells, _) in &m.lines {
+            for (a, c) in m.across.iter().zip(cells) {
+                if let Some(v) = c.plan.filter(|v| *v != 0) {
+                    out.insert(key.iter().map(show).chain(m.column.as_ref().map(|_| show(a))).collect(), v);
+                }
+            }
+        }
+        out
+    }
+    /// Entries: version, value of each of DIMS, difference.
+    type Entries = Vec<(String, [Option<String>; 3], i64)>;
+    fn layers(v: &str) -> Vec<String> {
+        let (b, d) = v.split_once('/').map_or((v, None), |(b, _)| (b, Some(v.to_string())));
+        let mut l = match b { "gut" => vec!["plan".to_string(), "gut".into()], b => vec![b.to_string()] };
+        l.extend(d); l
+    }
+    fn sums(e: &Entries, v: &str, by: &[usize]) -> Cell {
+        let l = layers(v); let mut out = Cell::new();
+        for (_, k, n) in e.iter().filter(|x| l.contains(&x.0)) { *out.entry(by.iter().map(|i| k[*i].clone()).collect()).or_default() += n; }
+        out.retain(|_, n| *n != 0); out
+    }
+    /// Values that somebody sees in a version and that become one.
+    fn meets(e: &Entries, v: &str, old: &[usize], new: &[usize]) -> usize {
+        let both: Vec<usize> = (0..3).filter(|i| old.contains(i) || new.contains(i)).collect();
+        let mut n: BTreeMap<Vec<Option<String>>, usize> = BTreeMap::new();
+        for k in sums(e, v, &both).into_keys() { *n.entry(new.iter().map(|i| k[both.iter().position(|b| b == i).unwrap()].clone()).collect()).or_default() += 1; }
+        n.into_values().filter(|n| *n > 1).sum()
+    }
+    #[test]
+    fn nothing_is_lost_or_added_up_without_asking() {
+        let env = |n: &str, or: u64| std::env::var(n).ok().and_then(|s| s.parse().ok()).unwrap_or(or);
+        let (mut agreed, mut refused, mut plain) = (0, 0, 0);
+        let first = env("SEED", 1) * 1000;
+        for seed in first + 1..=first + env("RUNS", 40) {
+            let mut r = Rng(seed * 7919); let f = sales(); let file = "p/planungen/absatz_planung.yaml";
+            let text = f.read(file); let text = text.replace("versionen: [plan]", "versionen: [plan, forecast]\nszenarien: {gut: plan}"); assert!(text.contains("szenarien"), "{text}");
+            let write = |by: &[usize], more: &str| f.write(file, text.replace("merkmale: [produkt_nr, monat]", &format!("merkmale: [{}]{more}", by.iter().map(|i| DIMS[*i]).collect::<Vec<_>>().join(", "))));
+            let mut by = vec![0, 2]; write(&by, ""); f.ok(&["ausfuehren", "@p"]);
+            let mut all: Entries = Vec::new();
+            let versions = ["plan", "forecast", "gut", "plan/ich", "gut/ich"];
+            for _ in 0..14 {
+                {
+                    let p = Project::read(&f.0.join("p")).unwrap().0; let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+                    for _ in 0..r.below(6) {
+                        let v = versions[r.below(5)]; let now = form(&p, &store, v);
+                        let pick = [Some(["0010", "0020", "0030"][r.below(3)]), [Some("Nord"), Some("Süd"), None][r.below(3)], Some(["202701", "202702", "202703"][r.below(3)])];
+                        let mut key: Vec<Option<String>> = by.iter().map(|i| pick[*i].map(String::from)).collect();
+                        if !now.is_empty() && r.below(2) == 0 { key = now.keys().nth(r.below(now.len())).unwrap().clone(); }
+                        let (seen, new) = (now.get(&key).copied().unwrap_or(0), if r.below(3) == 0 { 0 } else { r.below(9) as i64 });
+                        let (s, n) = (if seen == 0 { String::new() } else { seen.to_string() }, new.to_string());
+                        enter(&p, &Entry { planning: "absatz_planung", version: v, key: key.clone(), seen: &s, new: &n, user: "ich" }, &Reach::All, &mut store).unwrap_or_else(|e| panic!("seed {seed} {v} {key:?} {seen} {new}: {e:?}"));
+                        let mut full = [None, None, None]; by.iter().zip(key).for_each(|(i, k)| full[*i] = k);
+                        if new != seen { all.push((v.into(), full, new - seen)); }
+                    }
+                }
+                let mut next: Vec<usize> = (0..3).filter(|_| r.below(3) > 0).collect(); if next.is_empty() { next.push(r.below(3)) }
+                if r.below(2) == 0 { next.reverse() }
+                write(&next, "");
+                let met: Vec<(&str, usize)> = versions.iter().map(|v| (*v, meets(&all, v, &by, &next))).filter(|m| m.1 > 0).collect();
+                match f.app(&["ausfuehren", "@p"]) {
+                    Ok(_) => {
+                        assert!(met.is_empty(), "seed {seed} {by:?} -> {next:?}: {met:?} were added up without asking");
+                        plain += 1;
+                    }
+                    Err(e) => {
+                        assert!(e.contains("entfallen: ["), "seed {seed}: {e}"); refused += 1;
+                        assert!(!met.is_empty(), "seed {seed} {by:?} -> {next:?}: {e}");
+                        if r.below(2) == 0 { write(&by, ""); f.ok(&["ausfuehren", "@p"]); next = by.clone(); } else {
+                            let gone: Vec<&str> = by.iter().filter(|i| !next.contains(i)).map(|i| DIMS[*i]).collect();
+                            write(&next, &format!("\nentfallen: [{}]", gone.join(", "))); f.ok(&["ausfuehren", "@p"]); agreed += 1;
+                        }
+                    }
+                }
+                by = next;
+                let p = Project::read(&f.0.join("p")).unwrap().0; let store = Store::open(f.0.join("p/datenbank")).unwrap();
+                for v in versions { assert_eq!(form(&p, &store, v), sums(&all, v, &by), "seed {seed} {v} {by:?}"); }
+            }
+        }
+        assert!(plain > 0 && refused > 0 && agreed > 0);
+    }
+}

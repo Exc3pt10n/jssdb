@@ -213,6 +213,12 @@ impl Attributes {
         Ok(Attributes { traits: traits.iter().map(field).collect::<Result<_, _>>()?, masters, derived })
     }
 
+    /// Everything that `of` may say something about.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let masters = self.masters.iter().flat_map(|m| m.names.iter().map(String::as_str));
+        self.traits.iter().map(|f| f.name.as_str()).chain(masters).chain(self.derived.iter().map(|d| d.0.as_str()))
+    }
+
     /// All that is known about these values of the `Merkmale`, themselves included. Never NULL.
     pub fn of(&self, key: &[Value]) -> HashMap<&str, Value> {
         let mut known: HashMap<&str, Value> = self.traits.iter().map(|f| f.name.as_str()).zip(key.iter().cloned()).collect();
