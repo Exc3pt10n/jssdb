@@ -260,6 +260,8 @@ Auch wenn schon Werte eingegeben sind, kannst du die `merkmale` einer Planung no
 - **Merkmal entfernen:** Fallen dabei mehrere Werte zu einem zusammen, lehnt JSSDB das zuerst ab und nennt ein Beispiel. Ist es so gewollt, ergänze `entfallen: [warengruppe]`. Dann werden die Werte addiert.
 - **Zurück:** Nimm das Merkmal wieder auf, dann ist auch die alte Aufteilung wieder da.
 
+Danach müssen die Daten einmal geladen werden. Bis dahin zeigt die Seite statt der Planung nur diesen Hinweis. Neue Werte zählen zusätzlich zu dem, was unter `(leer)` steht. Willst du einen alten Wert aufteilen, verringere ihn dort.
+
 ## Mehrere Themen in einem Projekt
 
 Kommt zum Vertrieb die Logistik dazu, gehört sie in dasselbe Projekt, denn zwei Projekte können keine Kunden und Artikel teilen. Jedes Thema wird ein Bereich:

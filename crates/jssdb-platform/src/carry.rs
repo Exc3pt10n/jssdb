@@ -7,6 +7,7 @@ use crate::locks;
 use crate::access::{Gate, Reach};
 use crate::allowed;
 use crate::check::Attributes;
+use crate::database::LOAD;
 use crate::model::{Journal, Limit, Planning, Project};
 use crate::planning::base;
 use crate::report::today;
@@ -96,7 +97,7 @@ pub fn is_current<'a>(name: &str, traits: impl Iterator<Item = &'a str>, db: &Da
     if table.is_none() || wanted.into_iter().all(|w| fields.next() == Some(w)) {
         return Ok(());
     }
-    Err("die Merkmale dieser Planung haben sich geändert, aber die Daten sind noch von vorher. Zuerst: jssdb app ausfuehren".into())
+    Err(format!("die Merkmale dieser Planung wurden geändert, aber die Daten sind noch von vorher. {LOAD}. Was schon eingegeben ist, bleibt gespeichert"))
 }
 
 /// Tells no value from a text that looks like it.
