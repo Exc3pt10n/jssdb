@@ -4,7 +4,12 @@ Was sich für Nutzer und Betreiber ändert, die neueste Version zuerst. Was die 
 
 ## 0.3.0
 
-Noch in Arbeit, bisher ohne Änderungen für Nutzer oder Betreiber.
+Noch in Arbeit.
+
+**Neu**
+
+- SQL: `INTERSECT` und `EXCEPT`, auch mit `ALL`, zum Beispiel um zwei Tabellen zu vergleichen.
+- SQL: `MODE(x)` gibt den häufigsten Wert, `ARG_MAX(x, y)` und `ARG_MIN(x, y)` den Wert zur größten oder kleinsten Angabe daneben. Dazu `MEDIAN`, Quantile, `FILTER (WHERE ...)`, `COUNT_IF`, `SUM(DISTINCT x)` und andere. Fehlt eine Funktion, sagt die Meldung, was stattdessen geht. Damit auch AICA in bestehenden Projekten davon weiß, rufe dort einmal `jssdb app anleitung PROJEKT` auf.
 
 ## 0.2.0
 
