@@ -2,6 +2,18 @@
 
 Was sich für Nutzer und Betreiber ändert, die neueste Version zuerst. Was die Nummern bedeuten und was bei einem Update sicher ist: [Versionen und Updates](docs/handbuch/versionen.md).
 
+## 0.3.0
+
+Noch in Arbeit.
+
+**Vor dem Update**
+
+- Eine Datenbank, in der jemand eine View anlegt, wechselt auf Format 3. 0.2.0 kann sie dann nicht mehr öffnen. Der Stand davor bleibt im Ordner `datenbank/format-2`. Ohne Views ändert sich das Format nicht.
+
+**Neu**
+
+- Views in SQL: `CREATE VIEW` speichert eine Abfrage unter einem Namen, der sich lesen lässt wie eine Tabelle. Auch Programme, die über PostgreSQL verbunden sind, sehen sie.
+
 ## 0.2.0
 
 Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup vom 31. Dezember 2026 (`0.1.0`, Stand 873244d9b1).
