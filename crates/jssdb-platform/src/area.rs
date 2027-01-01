@@ -3,7 +3,7 @@
 //! can change everything else without asking.
 
 use crate::check::columns;
-use crate::model::{AREAS, Kind, Problem, Project, SCHEDULE, Selection, TABLES, TRAITS, TestRules, hint};
+use crate::model::{AREAS, Kind, LOOKS, Problem, Project, SCHEDULE, Selection, TABLES, TRAITS, TestRules, hint};
 use crate::ship::Files;
 use crate::suggest::Suggestion;
 use crate::uses::{Part, Uses, What};
@@ -167,7 +167,7 @@ pub fn replaced(area: &str, (old, old_files): (&Project, &Files), (new, new_file
 
 /// Everything that goes along when this area is shipped.
 pub fn part(area: &str, p: &Project, files: &Files) -> Files {
-    let general = [SCHEDULE, TestRules::FILE].into_iter().filter(|_| area == SHARED).map(String::from);
+    let general = [SCHEDULE, LOOKS, TestRules::FILE].into_iter().filter(|_| area == SHARED).map(String::from);
     files_of(p, area).into_iter().chain(general).filter_map(|n| files.get(&n).map(|t| (n.clone(), t.clone()))).collect()
 }
 
@@ -203,7 +203,7 @@ pub fn put(p: &Project, s: &mut Suggestion, area: Option<&str>) {
         file.starts_with(TABLES.0) && (masters.iter().any(|m| m == name) || joined.iter().any(|q| q.contains(&format!("\"{name}\""))))
     };
     let mut kept = Vec::new();
-    for (file, text) in s.files.iter_mut().filter(|f| f.0.ends_with(".yaml") && !f.0.starts_with(TRAITS.0)) {
+    for (file, text) in s.files.iter_mut().chain(&mut s.planning).filter(|f| f.0.ends_with(".yaml") && !f.0.starts_with(TRAITS.0)) {
         if stays(file) {
             kept.push(file.clone());
         } else {

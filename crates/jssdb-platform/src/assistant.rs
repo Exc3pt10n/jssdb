@@ -8,7 +8,7 @@ use crate::backup::DATABASE;
 use crate::check::check;
 use crate::command::read;
 use crate::database::query_within;
-use crate::model::{HIERARCHIES, Journal, PLANNINGS, Project, RATES, REPORTS, ROLES, SCHEDULE, STRUCTURES, TABLES, TRAITS, TestRules, VIEWS};
+use crate::model::{HIERARCHIES, Journal, LOOKS, PLANNINGS, Project, RATES, REPORTS, ROLES, SCHEDULE, STRUCTURES, TABLES, TRAITS, TestRules, VIEWS};
 use crate::report::as_text;
 use crate::ship::{self, Files};
 use jssdb_persist::{Error, Store};
@@ -145,6 +145,11 @@ impl Assistant {
                 t["inputSchema"]["properties"]["stichtag"] = json!({"type": "string", "description": "Freiwillig, ein Tag wie 2027-01-31. Nur für Berichte mit 'stichtag: waehlbar', sonst gilt heute"});
             }
         }
+        if !self.roles.is_empty() {
+            tools.push(tool("prognose", "Prognose zeigen", "Was für eine Planung mit 'prognose' zu erwarten ist, wie gut das an bekannten Monaten gepasst \
+                hätte, und auffällige Ist-Werte. Gerechnet mit den Daten, die für diesen Zugang freigegeben sind.",
+                Some(("name", "Name der Planung", true))));
+        }
         if self.everything() {
             tools.push(tool("tabellen", "Tabellen zeigen", "Alle Tabellen der Datenbank mit Spalten, Typen und Zahl der Zeilen.", None));
             tools.push(tool("abfrage", "SQL-Abfrage", "Ein SELECT auf die Tabellen der Datenbank. Fass zusammen oder setze LIMIT, denn \
@@ -198,6 +203,15 @@ impl Assistant {
                 };
                 Ok(as_text(&p, name, day, &reach, &db)?)
             }
+            "prognose" => {
+                let (p, name, db) = (read(&self.root)?, argument("name")?, self.data()?);
+                let reach = Rights::of(&p, &self.roles, "", &db).planning(&p, name);
+                if reach == Reach::Nothing || !p.plannings.contains_key(name) {
+                    return Err(format!("die Planung '{name}' gibt es nicht, oder sie ist nicht freigegeben"));
+                }
+                let actual = crate::planning::actual(&p, name, &db)?;
+                crate::outlook::as_text(&crate::outlook::Source { p: &p, name, actual: &actual, db: &db }, None, &reach)
+            }
             "tabellen" => {
                 let db = self.public_data()?;
                 let mut out = String::new();
@@ -234,7 +248,7 @@ impl Assistant {
         files.retain(|name, _| {
             let folder = name.split_once('/').map(|(f, _)| f);
             folder.is_some_and(|f| folders.contains(&f) || MORE_FOLDERS.contains(&f))
-                || [SCHEDULE, TestRules::FILE].contains(&name.as_str())
+                || [SCHEDULE, LOOKS, TestRules::FILE].contains(&name.as_str())
                 || p.tables.values().any(|t| t.sql.0 == *name)
         });
         Ok(files)

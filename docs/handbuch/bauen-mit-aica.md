@@ -48,9 +48,9 @@ JSSDB errät Typen, Merkmale und Schlüssel aus den Werten. Was sich daraus nich
 
 ### 3. Verbinden und zeigen
 
-Der Vorschlag legt für die Kosten eine eigene Sicht, einen Bericht und eine Planung an. Hier sollen Umsatz und Kosten aber in denselben Bericht. Also kommen die Kosten in die vorhandene Sicht, und die drei Dateien sind überflüssig:
+Der Vorschlag legt für die Kosten eine eigene Sicht und einen Bericht an. Hier sollen Umsatz und Kosten aber in denselben Bericht. Also kommen die Kosten in die vorhandene Sicht, und die zwei Dateien sind überflüssig:
 
-<!-- löschen: sichten/kosten_sicht.yaml berichte/kosten_bericht.yaml planungen/kosten_planung.yaml -->
+<!-- löschen: sichten/kosten_sicht.yaml berichte/kosten_bericht.yaml -->
 
 ```yaml
 # sichten/vertrieb.yaml
@@ -79,6 +79,13 @@ kacheln:
   - {bericht: ergebnis, als: zahl, breite: ganz, titel: Gesamt}
   - {bericht: ergebnis, breite: ganz}
   - {bericht: ergebnis, als: tabelle, breite: ganz}
+```
+
+Die Farben aller Seiten wählst du mit einer weiteren Datei, oder du sagst AICA „Nimm Grün als Farbe“. Zur Wahl stehen `blau` (wie ohne die Datei), `gruen`, `violett`, `orange` und `kontrast`. Ob die Seiten hell oder dunkel sind, bestimmt das Gerät des Lesers:
+
+```yaml
+# aussehen.yaml
+farben: gruen
 ```
 
 ### 4. Prüfen, ansehen, laden
@@ -229,6 +236,18 @@ szenarien: {vorsichtig: plan}
 freigabe: ja
 zeigen: {von: 202601, bis: 202712}
 planen: {von: 202701, bis: 202712}
+prognose: {je: [warengruppe]}
+```
+
+Mit `prognose` bekommt die Planung einen Knopf, der aus dem bisherigen Verlauf Werte vorschlägt und auffällige Ist-Werte zeigt. Hier wird jede Warengruppe für sich vorhergesagt und dann auf die Regionen verteilt, weil einzelne Zeilen zu stark schwanken. `prognose: ja` sagt jede Zeile für sich vorher. Was dabei herauskommt und wie gut es an bekannten Monaten gepasst hätte, zeigt auch ein Befehl:
+
+```console
+$ jssdb app prognose JSSDB-Beispiel umsatzplanung
+Prognose für Umsatzplanung 2027, Umsatz (€): 202701 bis 202712
+Grundlage sind Ist-Werte bis 202612.
+Im Test an bekannten Werten lag die Prognose um 24,5 % daneben, der Vorjahreswert um 28,9 %.
+…
+Espresso | Trend | 27,8 % | 30,0 % | 33.973,16 | ± 1.659,93
 ```
 
 Eine Funktion füllt sie mit dem Vorjahr plus einem Prozentsatz, den man auf der Seite eingibt:

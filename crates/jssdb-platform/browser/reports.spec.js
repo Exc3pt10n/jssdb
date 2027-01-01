@@ -36,6 +36,22 @@ test("a report is filtered, taken back and laid out anew", async ({ platform }) 
   await expectRows(page, ALL);
 });
 
+test("a filter can leave out instead", async ({ platform }) => {
+  const page = await platform.signIn("anna", "#bericht/produkte_bericht");
+  await page.getByText("Aufteilen, filtern und sortieren").click();
+  const line = page.locator("#aktionen .merkmal").filter({ has: page.locator("strong", { hasText: "Produkt" }) }).first();
+  await line.locator("summary").click();
+  await line.getByLabel("Was angekreuzt ist").selectOption("alle außer angekreuzten");
+  await line.getByRole("checkbox", { name: "Apfel" }).check();
+  await line.getByRole("button", { name: "Anwenden" }).click();
+  await expectRows(page, [ALL[0], ALL[1], ALL[3]]);
+  await expect(page.locator("#hinweis")).toContainText("alle außer A");
+  // Opened again, it says what was chosen.
+  await line.locator("summary").click();
+  await expect(line.getByLabel("Was angekreuzt ist")).toHaveValue("ausser");
+  await expect(line.getByRole("checkbox", { name: "Apfel" })).toBeChecked();
+});
+
 test("a report is sorted and saved as it is shown", async ({ platform }) => {
   const page = await platform.signIn("anna", "#bericht/regionen");
   await page.getByText("Aufteilen, filtern und sortieren").click();
@@ -73,6 +89,66 @@ test("the filter of an overview holds for all tiles and goes along to a report",
   await expectRows(page, [["Nord", "1.000,00"], ["Süd", "2.000,00"]]);
 });
 
+const MANY = `kacheln:
+  - {bericht: produkte_bericht, als: zahl, breite: ganz, titel: Gesamt}
+  - {bericht: produkte_bericht, als: tabelle}
+${"  - regionen\n".repeat(6)}`;
+
+test.describe("with many tiles", () => {
+  // Two entries alone would be read as a value and its options, so the options are named.
+  test.use({ changed: [[["uebersichten/vertrieb.yaml", /kacheln:[^]*/, MANY], ["aussehen.yaml", "", "farben: violett"]], { option: true }] });
+
+  test("tiles fill the width without gaps, and keep their order on a phone", async ({ platform }) => {
+    const page = await platform.signIn("anna", "", { viewport: { width: 2200, height: 1200 } });
+    await expect(page.locator(".kachel path[data-reihe]")).toHaveCount(12);
+    const places = () => page.locator(".kachel").evaluateAll((all) => all.map((t) => { const b = t.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom].map(Math.round); }));
+    // Tiles move until all of them have their height, so this looks until it fits.
+    const check = (columns) => expect(async () => {
+      const [total, ...tiles] = await places();
+      expect(new Set(tiles.map((t) => t[0])).size).toBe(columns);
+      expect(Math.max(...tiles.map((t) => t[2]))).toBe(total[2]);
+      for (const t of tiles) {
+        // Right below another tile, whatever stands beside it.
+        const above = [total, ...tiles].filter((o) => o[3] <= t[1] && o[0] <= t[0] && o[2] >= t[2]);
+        expect(t[1] - Math.max(...above.map((o) => o[3]))).toBeLessThanOrEqual(17);
+      }
+    }).toPass({ timeout: 10000 });
+    await check(4);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await check(2);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await check(1);
+    const tops = (await places()).map((t) => t[1]);
+    expect(tops).toEqual([...tops].sort((a, b) => a - b));
+  });
+
+  test("a project chooses the colours of its pages, light and dark", async ({ platform }) => {
+    const page = await platform.visit({ colorScheme: "dark" });
+    await page.goto("/");
+    // Already before signing in.
+    await expect(page.locator("html")).toHaveAttribute("data-farben", "violett");
+    const ground = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    expect(await ground()).toBe("rgb(24, 21, 30)");
+    await page.emulateMedia({ colorScheme: "light" });
+    expect(await ground()).toBe("rgb(248, 246, 251)");
+  });
+});
+
+test.describe("with many bars", () => {
+  test.use({ changed: [[["berichte/regionen.yaml", "zeilen: [region]", "zeilen: [region, produkt, monat]"], ["berichte/regionen.yaml", /aufriss:.*/, "aufriss: [gruppe]"]], { option: true }] });
+
+  test("many bars scroll within their tile and the axis stays", async ({ platform }) => {
+    const page = await platform.signIn("anna");
+    const box = page.locator(".kachel .flaeche");
+    await expect(box.locator("path[data-reihe]")).toHaveCount(24);
+    const axis = async () => { const [a, b] = [await box.locator(".achse text").first().boundingBox(), await box.boundingBox()]; return Math.round(b.y + b.height - a.y); };
+    const before = await axis();
+    expect(before).toBeLessThan(40);
+    await box.evaluate((b) => { b.scrollTop = 150; });
+    await expect.poll(axis).toBe(before);
+  });
+});
+
 test("a chart is read and followed with the keyboard", async ({ platform }) => {
   const page = await platform.signIn("anna", "#bericht/regionen");
   await page.locator("#inhalt svg").focus();
@@ -86,6 +162,26 @@ test("a chart is read and followed with the keyboard", async ({ platform }) => {
   await page.getByLabel("Diagramm").selectOption("Nur Tabelle");
   await expect(page.locator("#inhalt svg")).toHaveCount(0);
   await expectRows(page, [["Süd", "6.000,00"]]);
+});
+
+test.describe("with a limit", () => {
+  test.use({ changed: [["berichte/regionen.yaml", "zeilen: [region]", "zeilen: [produktname]\nsortierung: {nach: umsatz, hoechstens: 2}"]] });
+
+  test("what a limit leaves out stands in the table and not in the chart", async ({ platform }) => {
+    const page = await platform.signIn("anna", "#bericht/regionen");
+    await expectRows(page, [["Lauch", "3.600,00"], ["Karotte", "2.700,00"], ["Übrige (2)", "2.700,00"]]);
+    await expect(page.locator("#inhalt path[data-reihe]")).toHaveCount(2);
+    await expect(page.locator(".diagramme")).toContainText("Ohne „Übrige (2)“");
+  });
+});
+
+test("axes and large numbers leave out what only takes room", async ({ platform }) => {
+  const page = await platform.signIn("anna");
+  const ends = (low, high) => page.evaluate(([l, h]) => { const t = ticksOf(l, h); return [t[0], t.at(-1)]; }, [low, high]);
+  expect(await ends(-6.66, 610_244)).toEqual([0, 800_000]);
+  expect(await ends(-610_244, 6.66)).toEqual([-800_000, 0]);
+  expect(await ends(-80_000, 650_000)).toEqual([-200_000, 800_000]);
+  expect(await page.evaluate(() => [short("18.909.762,12", false), short("18.909.762,12", true)])).toEqual(["18.909.762", "18.909.762,12"]);
 });
 
 test("on a phone the menu opens and closes", async ({ platform }) => {

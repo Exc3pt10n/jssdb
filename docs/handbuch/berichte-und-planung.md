@@ -27,7 +27,7 @@ Du siehst nur, was deine Rolle erlaubt. Auch Summen enthalten nur deine Zeilen. 
 
 - Der Titel einer Kachel öffnet ihren Bericht.
 - Ein Klick auf einen Punkt, eine Säule oder einen Balken öffnet den Bericht, gefiltert auf diesen Wert. Mit der Zurück-Taste des Browsers nimmst du das zurück.
-- Große Summen stehen in den Kacheln ohne Nachkommastellen.
+- Große Summen stehen in den Kacheln ohne Nachkommastellen, außer das Modell nennt für die Kennzahl `nachkommastellen`.
 
 Die Seite holt neue Werte von selbst, wenn sich die Daten ändern. Filter und Eingaben bleiben dabei stehen.
 
@@ -38,8 +38,8 @@ Die Seite holt neue Werte von selbst, wenn sich die Daten ändern. Filter und Ei
 Unter **Aufteilen, filtern und sortieren** änderst du nur deine Ansicht, nie den Bericht für andere:
 
 - **Aufteilen:** Jedes Merkmal steht in Zeilen, in Spalten oder wird nicht gezeigt. Zur Wahl steht, was der Bericht dafür vorsieht.
-- **Filtern:** einzelne Werte ankreuzen, `von` und `bis` eingeben, oder bei Monaten und Tagen einen Zeitraum wie „dieser Monat“ wählen, der jeden Monat mitwandert.
-- **Sortieren:** nach einer Kennzahl, auf Wunsch nur die ersten zehn. Der Rest steht dann in der Zeile „Übrige“, die Gesamtsumme bleibt also richtig.
+- **Filtern:** einzelne Werte ankreuzen, mit „alle außer angekreuzten“ stattdessen einige weglassen, `von` und `bis` eingeben, oder bei Monaten und Tagen einen Zeitraum wie „dieser Monat“ wählen, der jeden Monat mitwandert.
+- **Sortieren:** nach einer Kennzahl, auf Wunsch nur die ersten zehn. Der Rest steht dann in der Zeile „Übrige“, die Gesamtsumme bleibt also richtig. Im Diagramm fehlt diese Zeile, sonst wären die anderen Balken kaum zu sehen.
 - **Diagramm:** Linien, Säulen, Balken oder nur die Tabelle. Mehr als acht Reihen zeigt ein Diagramm nicht, sondern die größten und einen Hinweis.
 
 Deine Auswahl steht in der Adresse. Du kannst sie als Lesezeichen speichern oder verschicken. Wer sie öffnet, sieht dieselbe Ansicht mit den eigenen Rechten. **Zurück zum Bericht wie im Modell** nimmt alles zurück.
@@ -71,6 +71,19 @@ Im Feld steht der Plan, darunter der Ist-Wert. Jede Eingabe ist gespeichert, sob
 - **Szenario:** eine Version, die auf einer anderen aufbaut und nur die Abweichungen enthält. Ändert sich der Plan darunter, ändert sich das Szenario mit.
 
 Hat jemand anderes denselben Wert inzwischen geändert, wird deine Eingabe abgelehnt, und du siehst den neuen Wert. Es geht also nichts verloren.
+
+### Prognose
+
+Hat eine Planung den Knopf **Prognose**, schlägt JSSDB Werte aus dem bisherigen Verlauf vor:
+
+- **Wie gut passt sie?** JSSDB probiert mehrere Verfahren an Monaten aus, die schon bekannt sind, und zeigt den Fehler neben dem des Vorjahreswerts. Ein Verfahren, das den Vorjahreswert nicht schlägt, wird nicht genommen.
+- **Wie sicher ist sie?** Ein Klick auf eine Zeile zeigt ihren Verlauf. Zwischen der unteren und der oberen Grenze liegen etwa 80 von 100 Werten. Bei weniger als anderthalb Jahren Ist-Werten gibt es noch keinen Test und keine Grenzen.
+- **Welche Monate zählen?** Ein angefangener Monat zählt nicht mit, auch wenn eine Lieferung mitten im Monat endet. Das steht dann dabei. Oben wählst du einen anderen letzten Monat, wenn du es besser weißt.
+- **In die Planung übernehmen** füllt die offenen Monate. Danach änderst du einzelne Werte wie immer, oder nimmst mit **Rückgängig** alles zurück. Was vorher in diesen Monaten stand, wird ersetzt. Mit einem **Entwurf** sehen es andere erst, wenn du veröffentlichst.
+
+Darunter stehen **auffällige Ist-Werte**: Werte, die weit von dem abweichen, was in dieser Zeit und in anderen Jahren üblich war. Das kann ein Fehler in den Daten sein oder ein großer Auftrag. JSSDB ändert daran nichts. Die Prognose erwartet so einen Ausschlag aber nicht im nächsten Jahr noch einmal.
+
+Eine Prognose setzt den bisherigen Verlauf fort. Von einem neuen Kunden oder einer Preiserhöhung weiß sie nichts.
 
 ### Wenn Monate fehlen
 

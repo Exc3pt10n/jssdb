@@ -8,6 +8,8 @@ use crate::check::{check, hints};
 use crate::model::{hint, Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
+use crate::outlook::{self, Source as Foreseen};
+use crate::planning::actual;
 use crate::report::as_text;
 use jssdb_types::time::parse_date;
 use crate::metrics::Secret;
@@ -45,7 +47,8 @@ jssdb app - Anwendungen aus Textdateien
 
   jssdb app vorschlag  PROJEKT DATEI [--name NAME] Modell für eine Datei vorschlagen und anlegen
                                                   (CSV, Excel mit --blatt NAME, oder Parquet);
-                                                  mit --bereich NAME in diesem Bereich
+                                                  mit --bereich NAME in diesem Bereich,
+                                                  mit --mit-planung auch eine Planung
   jssdb app vorschlag  PROJEKT TABELLE --quelle NAME [--name NAME]
                                                   dasselbe für eine Tabelle in einer Datenbank
   jssdb app quelle     PROJEKT                    zeigen, welche Datenbanken dieser Rechner kennt
@@ -83,6 +86,10 @@ jssdb app - Anwendungen aus Textdateien
                                                   es dauerte und wie frisch die Daten sind; mit TABELLE
                                                   nur zu dieser, auch ihre aussortierten Zeilen
   jssdb app bericht    PROJEKT NAME               einen Bericht zeigen, mit --stichtag 2027-01-31 für diesen Tag
+  jssdb app prognose   PROJEKT PLANUNG [--bis 202612]
+                                                  was für eine Planung mit 'prognose' zu erwarten ist, wie gut
+                                                  das an bekannten Monaten gepasst hätte, und auffällige Werte;
+                                                  mit --bis zählen Ist-Werte nur bis zu diesem Monat
   jssdb app starten    PROJEKT [--port N]         Berichte und Planung im Browser, nur auf diesem
                                                   Rechner, bis Strg+C (sonst Port 4080)
            [--adresse IP --zertifikat DATEI --schluessel DATEI]
@@ -205,7 +212,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
 pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
     let (mut sheet, mut source, mut area): (Option<String>, Option<String>, Option<String>) = (None, None, None);
-    let mut port = None;
+    let (mut port, mut until) = (None, None);
     let (mut anew, mut renew, mut delete, mut open_line, mut secret) = (false, false, false, false, false);
     let (mut on_day, mut table): (Option<String>, Option<String>) = (None, None);
     let mut deliveries: Vec<String> = Vec::new();
@@ -217,6 +224,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let mut quiet = false;
     let (mut release, mut save, mut releasers, mut only, mut emergency, mut reason_given, mut own) = (None, None, None, None, None, None, false);
     let (mut verify, mut visits, mut forward_to, mut stay): (_, _, Option<String>, Option<String>) = (false, false, None, None);
+    let mut planning = false;
     let (mut keep_sums, mut empty): (bool, Vec<String>) = (false, Vec::new());
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -233,6 +241,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             "--ca" => &mut authority,
             "--ja" => &mut agreed,
             "--stichtag" => &mut on_day,
+            "--bis" => &mut until,
             "--sicherungen" => &mut into,
             "--zweite-sicherung" => &mut second,
             "--zeitpunkt" => &mut moment,
@@ -294,6 +303,10 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 open_line = true;
                 continue;
             }
+            "--mit-planung" => {
+                planning = true;
+                continue;
+            }
             "--ohne-versionshinweis" => {
                 quiet = true;
                 continue;
@@ -322,8 +335,11 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if area.is_some() && positional.first() != Some(&"vorschlag") && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren" | &"ausliefern" | &"freigabe")) {
         return Err("--bereich gehört nur zu 'vorschlag', 'vorschau', 'ausfuehren', 'ausliefern' und 'freigabe'".into());
     }
-    if (name.is_some() || sheet.is_some() || source.is_some()) && positional.first() != Some(&"vorschlag") {
-        return Err("--name, --blatt und --quelle gehören nur zu 'vorschlag'".into());
+    if (name.is_some() || sheet.is_some() || source.is_some() || planning) && positional.first() != Some(&"vorschlag") {
+        return Err("--name, --blatt, --mit-planung und --quelle gehören nur zu 'vorschlag'".into());
+    }
+    if until.is_some() && positional.first() != Some(&"prognose") {
+        return Err("--bis gehört nur zu 'prognose'".into());
     }
     let connects = matches!(positional[..], ["quelle", _, _, _] | ["nachricht", _, _, _]);
     if (to.is_some() || from.is_some()) && !matches!(positional[..], ["nachricht", _, _, _]) || trial && !matches!(positional[..], ["nachricht", _, _] | ["protokoll", _]) {
@@ -409,7 +425,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             if sheet.is_some() {
                 return Err("--blatt geht nicht zusammen mit --quelle".into());
             }
-            propose_table(Path::new(project), table, source.unwrap_or_default(), name, area.as_deref(), out)
+            propose_table(Path::new(project), table, source.unwrap_or_default(), &Wish { name, sheet: None, area: area.as_deref(), planning }, out)
         }
         ["quelle", project] => {
             let all = Sources::of(Path::new(project)).read()?;
@@ -507,7 +523,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 _ => say(out, "Es gibt kein Geheimnis für die Messwerte unter /metrics. Eines macht --neu"),
             }
         }
-        ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), (name, sheet, area.as_deref()), out),
+        ["vorschlag", project, csv] => propose(Path::new(project), Path::new(csv), &Wish { name, sheet, area: area.as_deref(), planning }, out),
         ["anleitung", project] => {
             let root = Path::new(project);
             if !root.is_dir() {
@@ -590,6 +606,13 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             }
             let day = on_day.as_deref().map(|d| parse_date(d).ok_or_else(|| format!("'{d}' ist kein Tag wie 2027-01-31"))).transpose()?;
             say(out, as_text(&p, name, day, &Reach::All, open(&dir)?.database())?.trim_end())
+        }
+        ["prognose", project, name] => {
+            let p = checked(project)?;
+            let store = open(&existing(&database(project))?)?;
+            let actual = actual(&p, name, store.database())?;
+            let of = Foreseen { p: &p, name, actual: &actual, db: store.database() };
+            say(out, outlook::as_text(&of, until.as_deref(), &Reach::All)?.trim_end())
         }
         ["laeufe", project] => show_runs(&checked(project)?, open(&existing(&database(project))?)?.database(), None, out),
         ["laeufe", project, name] => show_runs(&checked(project)?, open(&existing(&database(project))?)?.database(), Some(name), out),
@@ -1318,7 +1341,37 @@ fn add_source(project: &Path, name: &str, address: &str, trust: Trust, out: &mut
 /// So many rows tell what a table is like.
 const SAMPLE: u32 = 10_000;
 
-fn propose_table(project: &Path, table: &str, source: String, name: Option<String>, area: Option<&str>, out: &mut dyn Write) -> Done {
+/// What somebody says about a proposal.
+#[derive(Clone)]
+struct Wish<'a> {
+    name: Option<String>,
+    sheet: Option<String>,
+    area: Option<&'a str>,
+    /// Whether it comes with a planning.
+    planning: bool,
+}
+
+impl Wish<'_> {
+    /// Finish a proposal for `p` before it is written.
+    fn grant(&self, p: &Project, s: &mut Suggestion) {
+        fn add(s: &mut Suggestion) {
+            match s.planning.take() {
+                Some(file) => s.files.push(file),
+                None => s.questions.push("Eine Planung lässt sich hier nicht von selbst vorschlagen. Was soll geplant werden, und wonach aufgeteilt?".into()),
+            }
+            if let Some(o) = &mut s.otherwise {
+                add(o);
+            }
+        }
+        if self.planning {
+            add(s);
+        }
+        crate::area::put(p, s, self.area);
+    }
+}
+
+fn propose_table(project: &Path, table: &str, source: String, wish: &Wish, out: &mut dyn Write) -> Done {
+    let (name, area) = (wish.name.clone(), wish.area);
     let p = read(project)?;
     let mut links = Links::of(project);
     if is_stream(&links.access(&source)?.address) {
@@ -1336,7 +1389,7 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
             }
             let key = if link.read_again() { Some(link.key(table)?) } else { None };
             let mut s = suggest_stream(&crate::area::within(&p, area), &name, (&source, table), &messages, key).map_err(|e| format!("{table}: {e}"))?;
-            crate::area::put(&p, &mut s, area);
+            wish.grant(&p, &mut s);
             write_suggestion(project, &s, None)?;
             Ok((s, messages.len()))
         };
@@ -1365,7 +1418,7 @@ fn propose_table(project: &Path, table: &str, source: String, name: Option<Strin
     link.read(&described.sql, &columns, None, Some(SAMPLE), &mut |r| rows.push(r))?;
     let complete = rows.len() < SAMPLE as usize;
     let mut s = suggest_table(&crate::area::within(&p, area), &name, Sample { source, table: described, rows, complete }).map_err(|e| format!("{table}: {e}"))?;
-    crate::area::put(&p, &mut s, area);
+    wish.grant(&p, &mut s);
     write_suggestion(project, &s, None)?;
     s.questions.extend(known_before(project, &p)?);
     tell(project, &s, out)
@@ -1387,11 +1440,11 @@ fn known_before(project: &Path, before: &Project) -> Result<Vec<String>, String>
 }
 
 /// A file, and those beside it that only say something together with it, such as the names of what it connects.
-fn propose(project: &Path, csv: &Path, (name, sheet, area): (Option<String>, Option<String>, Option<&str>), out: &mut dyn Write) -> Done {
+fn propose(project: &Path, csv: &Path, wish: &Wish, out: &mut dyn Write) -> Done {
     let part = |f: &Path| sap_part(&f.to_string_lossy(), &Look::at(f).ok()?);
     let mut files = vec![(part(csv), csv.to_path_buf())];
     if files[0].0.is_some() {
-        if name.is_none() && is_known(project, &project_read(project)?, csv) {
+        if wish.name.is_none() && is_known(project, &project_read(project)?, csv) {
             return say(out, &format!("{} gehört schon zum Modell. Es ist nichts zu tun", csv.display()));
         }
         for f in unknown_beside(project, csv)? {
@@ -1408,10 +1461,10 @@ fn propose(project: &Path, csv: &Path, (name, sheet, area): (Option<String>, Opt
     let before = project_read(project)?;
     let mut all = Suggestion::default();
     for (_, f) in &files {
-        let (name, sheet) = if f == csv { (name.clone(), sheet.clone()) } else { (None, None) };
-        let s = propose_file(project, f, name, sheet, area)?;
+        let s = if f == csv { propose_file(project, f, wish)? } else { propose_file(project, f, &Wish { name: None, sheet: None, ..*wish })? };
         all.files.extend(s.files);
         all.changes.extend(s.changes);
+        all.planning = all.planning.or(s.planning);
         for q in s.questions {
             if !all.questions.contains(&q) {
                 all.questions.push(q);
@@ -1441,14 +1494,14 @@ fn project_read(project: &Path) -> Result<Project, String> {
     if project.exists() { read(project) } else { Ok(Project { root: project.into(), ..Project::default() }) }
 }
 
-fn propose_file(project: &Path, csv: &Path, name: Option<String>, sheet: Option<String>, area: Option<&str>) -> Result<Suggestion, String> {
+fn propose_file(project: &Path, csv: &Path, wish: &Wish) -> Result<Suggestion, String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     let look = Look::at(csv).map_err(|e| format!("{}: {e}", csv.display()))?;
     let p = project_read(project)?;
     let stem = name_of(&csv.file_stem().unwrap_or_default().to_string_lossy());
     // The file keeps its year, and the table gets those of other years as well.
-    let (file_name, name) = match name {
-        Some(n) => (n.clone(), n),
+    let (file_name, name) = match &wish.name {
+        Some(n) => (n.clone(), n.clone()),
         None => (stem.clone(), series(&stem).map_or(stem.clone(), |(start, _)| start.trim_end_matches('_').into())),
     };
 
@@ -1459,8 +1512,8 @@ fn propose_file(project: &Path, csv: &Path, name: Option<String>, sheet: Option<
         let end = csv.extension().map_or("csv".into(), |e| e.to_string_lossy().to_lowercase());
         format!("daten/{file_name}.{end}")
     });
-    let mut s = suggest(&crate::area::within(&p, area), &name, &file, sheet, &look).map_err(|e| format!("{}: {e}", csv.display()))?;
-    crate::area::put(&p, &mut s, area);
+    let mut s = suggest(&crate::area::within(&p, wish.area), &name, &file, wish.sheet.clone(), &look).map_err(|e| format!("{}: {e}", csv.display()))?;
+    wish.grant(&p, &mut s);
 
     let target = project.join(&file);
     let mut copy = within.is_none().then_some((csv, &*target));
@@ -1592,6 +1645,9 @@ fn tell(project: &Path, s: &Suggestion, out: &mut dyn Write) -> Done {
     let extra: Vec<_> = s.files.iter().filter(|f| ["berichte/", "planungen/"].iter().any(|d| f.0.starts_with(d))).map(|f| f.0.as_str()).collect();
     if !extra.is_empty() {
         say(out, &format!("\nNur ein Vorschlag, falls niemand danach gefragt hat: {}. Was nicht gebraucht wird, kann gelöscht werden", extra.join(", ")))?;
+    }
+    if let Some((file, text)) = &s.planning {
+        say(out, &format!("\nEine Planung ist nicht dabei. Soll auch geplant werden, dann lege {file} an:\n{}", text.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n")))?;
     }
     say(out, &format!("\nWeiter mit: jssdb app vorschau {}", project.display()))
 }

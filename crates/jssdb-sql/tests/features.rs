@@ -396,6 +396,48 @@ fn count_distinct() {
 }
 
 #[test]
+fn values_of_a_group() {
+    // g is a, b, a, NULL, b and n is 10, NULL, 30, 40, 50.
+    assert_eq!(rows("SELECT arg_max(g, n), arg_min(g, n), max_by(id, x), min_by(id, x) FROM t"), ["b a 5 4"]);
+    assert_eq!(rows("SELECT g, arg_max(id, n), arg_min(x, id), count(*) FROM t GROUP BY g"), ["NULL 4 -2.0 1", "a 3 0.5 2", "b 5 1.5 2"]);
+    // A row with a NULL in either does not count, but its group stays.
+    assert_eq!(rows("SELECT id, arg_max(g, n), arg_max(n, g) FROM t WHERE id IN (2, 4) GROUP BY id"), ["2 NULL NULL", "4 NULL NULL"]);
+    assert_eq!(rows("SELECT arg_max(id, 1), mode(x), median(id), quantile_disc(x, 0.5) FROM empty"), ["NULL NULL NULL NULL"]);
+    assert_eq!(rows("SELECT x, mode(id) FROM empty GROUP BY x"), [""; 0]);
+    // The smallest of several.
+    assert_eq!(rows("SELECT arg_max(id, g), mode(g), mode(n), mode(b) FROM t"), ["2 a 10 false"]);
+    assert_eq!(rows("SELECT mode(id), mode() WITHIN GROUP (ORDER BY g) FROM u"), ["3 a"]);
+    assert_eq!(rows("SELECT a.b, mode(b.g) AS m FROM t a CROSS JOIN t b GROUP BY a.b HAVING mode(b.id) = 1 ORDER BY mode(b.g), a.b"), ["false a", "true a", "NULL a"]);
+    // Dates and decimals stay what they are.
+    assert_eq!(rows("SELECT arg_max(d, ts), mode(d), quantile_disc(d, 1) FROM e"), ["2013-07-01 1969-12-31 2013-07-02"]);
+    assert_eq!(rows("SELECT mode(p), arg_min(p, id), quantile_disc(p, 0.5), median(p) FROM m"), ["10.50 10.50 10.50 10.5"]);
+    // As a subquery for each row.
+    assert_eq!(rows("SELECT id, (SELECT arg_max(u.g, w) FROM u WHERE u.id = t.id) AS best FROM t WHERE id < 4"), ["1 a", "2 NULL", "3 d"]);
+}
+
+#[test]
+fn quantiles() {
+    assert_eq!(rows("SELECT median(id), median(n), quantile_cont(n, 0.25), percentile_cont(0.9) WITHIN GROUP (ORDER BY id) FROM t"), ["3.0 35.0 25.0 4.6"]);
+    assert_eq!(rows("SELECT quantile_cont(id, 0), quantile_cont(id, 1), quantile_cont(id, 1.0), percentile_cont(.25) WITHIN GROUP (ORDER BY id DESC) FROM t"), ["1.0 5.0 5.0 4.0"]);
+    assert_eq!(rows("SELECT quantile_disc(id, 0), quantile_disc(id, 0.2), quantile_disc(id, 0.21), percentile_disc(1) WITHIN GROUP (ORDER BY id) FROM t"), ["1 1 2 5"]);
+    assert_eq!(rows("SELECT g, median(n), quantile_disc(g, 0.5) FROM t GROUP BY g"), ["NULL 40.0 NULL", "a 20.0 a", "b 50.0 b"]);
+}
+
+#[test]
+fn filtered_and_distinct_aggregates() {
+    assert_eq!(rows("SELECT count(*) FILTER (WHERE b), sum(n) FILTER (WHERE g = 'a'), count(n) FILTER (WHERE id > 9), max(id) FILTER (WHERE id > 9) FROM t"), ["2 40 0 NULL"]);
+    assert_eq!(rows("SELECT g, avg(id) FILTER (WHERE id > 1), arg_max(id, n) FILTER (WHERE n < 30), count(DISTINCT id) FILTER (WHERE x > 1) FROM t GROUP BY g"),
+        ["NULL 4.0 NULL 0", "a 3.0 1 0", "b 3.5 NULL 2"]);
+    // Nothing is computed for rows that are left out.
+    assert_eq!(rows("SELECT sum(6 / (id - 1)) FILTER (WHERE id > 1) FROM t"), ["12"]);
+    assert_eq!(rows("SELECT id, sum(id) FILTER (WHERE b) OVER (ORDER BY id) FROM t"), ["1 1", "2 1", "3 1", "4 5", "5 5"]);
+    assert_eq!(rows("SELECT sum(DISTINCT id), avg(DISTINCT id), count(*), max(DISTINCT id), sum(DISTINCT w) FROM u"), ["13 4.333333333333333 4 9 10.0"]);
+    assert_eq!(rows("SELECT sum(DISTINCT p), avg(DISTINCT p) FROM m"), ["10.45 5.225"]);
+    assert_eq!(rows("SELECT bool_and(b), bool_or(b), every(id > 0), count_if(b), count_if(id > 1) FROM t"), ["false true true 2 4"]);
+    assert_eq!(rows("SELECT g, any_value(n), bool_or(x > 2), count_if(b) FROM t GROUP BY g"), ["NULL 40 false 1", "a 10 false 1", "b 50 true 0"]);
+}
+
+#[test]
 fn select_distinct() {
     assert_eq!(rows("SELECT DISTINCT g FROM t"), ["NULL", "a", "b"]);
     assert_eq!(rows("SELECT ALL g FROM t WHERE g = 'a'"), ["a", "a"]);
@@ -415,6 +457,43 @@ fn select_distinct() {
     assert_eq!(rows("SELECT count(*), count(g) FROM (SELECT DISTINCT g FROM t)"), ["3 2"]);
     assert_eq!(rows("SELECT id FROM t WHERE g IN (SELECT DISTINCT g FROM u)"), ["1", "3"]);
     assert_eq!(rows("SELECT id FROM t WHERE id = (SELECT DISTINCT id FROM u ORDER BY 1 DESC LIMIT 1 OFFSET 1)"), ["3"]);
+}
+
+#[test]
+fn intersect_and_except() {
+    assert_eq!(rows("SELECT id FROM t INTERSECT SELECT id FROM u"), ["1", "3"]);
+    assert_eq!(rows("SELECT id FROM t EXCEPT SELECT id FROM u"), ["2", "4", "5"]);
+    assert_eq!(rows("SELECT id FROM u EXCEPT DISTINCT SELECT id FROM t"), ["9"]);
+    // NULLs are equal to each other.
+    assert_eq!(rows("SELECT g FROM t INTERSECT SELECT g FROM u"), ["NULL", "a"]);
+    assert_eq!(rows("SELECT g FROM t EXCEPT SELECT g FROM u"), ["b"]);
+    assert_eq!(rows("SELECT id FROM t EXCEPT SELECT id FROM empty"), ["1", "2", "3", "4", "5"]);
+    assert_eq!(rows("SELECT id FROM t INTERSECT SELECT id FROM empty"), [""; 0]);
+    // g is a, b, a, NULL, b in t and a, c, d, NULL in u.
+    assert_eq!(rows("SELECT g FROM t INTERSECT ALL SELECT g FROM t"), ["NULL", "a", "a", "b", "b"]);
+    assert_eq!(rows("SELECT g FROM t INTERSECT ALL SELECT g FROM u"), ["NULL", "a"]);
+    assert_eq!(rows("SELECT g FROM t EXCEPT ALL SELECT g FROM u"), ["a", "b", "b"]);
+    assert_eq!(rows("SELECT g FROM t EXCEPT ALL SELECT g FROM u EXCEPT ALL SELECT g FROM u EXCEPT ALL SELECT g FROM m, t WHERE m.id = 1 AND t.id = 2"), ["b"]);
+    // More than two parts, and a part that has a row twice does not count twice.
+    assert_eq!(rows("SELECT id FROM t INTERSECT SELECT id FROM u INTERSECT SELECT id FROM m WHERE id > 1"), ["3"]);
+    assert_eq!(rows("SELECT id FROM m INTERSECT SELECT id FROM u INTERSECT SELECT id FROM t WHERE id = 1"), ["1"]);
+    assert_eq!(rows("SELECT id FROM u INTERSECT ALL SELECT id FROM u INTERSECT ALL SELECT id FROM u"), ["1", "3", "3", "9"]);
+    // INTERSECT binds tighter, the others go from left to right.
+    assert_eq!(rows("SELECT id FROM m UNION SELECT id FROM t INTERSECT SELECT id FROM u WHERE id = 9"), ["1", "2", "3"]);
+    assert_eq!(rows("(SELECT id FROM m UNION SELECT id FROM t) INTERSECT SELECT id FROM u"), ["1", "3"]);
+    assert_eq!(rows("SELECT id FROM t EXCEPT SELECT id FROM u UNION SELECT id FROM u WHERE id = 1"), ["1", "2", "4", "5"]);
+    assert_eq!(rows("SELECT id FROM t EXCEPT (SELECT id FROM u UNION SELECT id FROM t WHERE id > 3)"), ["2"]);
+    assert_eq!(rows("SELECT id FROM u UNION ALL SELECT id FROM u EXCEPT ALL SELECT id FROM t"), ["1", "3", "3", "3", "9", "9"]);
+    assert_eq!(rows("SELECT id FROM t EXCEPT SELECT id FROM t WHERE id > 2 EXCEPT ALL SELECT id FROM u"), ["2"]);
+    // Names, types, and what applies to the whole.
+    assert_eq!(names("SELECT id AS k, id AS k FROM t EXCEPT SELECT id AS z, 1 FROM u"), ["k", "k_1"]);
+    assert_eq!(rows("SELECT id FROM t INTERSECT SELECT w FROM u"), ["1.0", "2.0", "3.0", "4.0"]);
+    assert_eq!(rows("SELECT NULL AS g FROM t INTERSECT SELECT g FROM u"), ["NULL"]);
+    assert_eq!(rows("SELECT id AS k FROM t EXCEPT SELECT id FROM u ORDER BY k DESC LIMIT 2"), ["5", "4"]);
+    assert_eq!(rows("(SELECT id FROM t ORDER BY id LIMIT 3) EXCEPT (SELECT id FROM t ORDER BY id LIMIT 1) ORDER BY 1 DESC"), ["3", "2"]);
+    assert_eq!(rows("SELECT id FROM m WHERE id IN (SELECT id FROM t EXCEPT SELECT id FROM u)"), ["2"]);
+    assert_eq!(rows("WITH a AS (SELECT id FROM t INTERSECT SELECT id FROM u) SELECT count(*) FROM a"), ["2"]);
+    assert_eq!(common::changed(&db(), "INSERT INTO u (id, w) SELECT id, 0.0 FROM t EXCEPT SELECT id, 0.0 FROM u").unwrap().rows(), 7);
 }
 
 #[test]

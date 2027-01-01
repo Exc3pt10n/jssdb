@@ -159,7 +159,8 @@ pub fn parts(p: &Project) -> String {
         let tree = l.hierarchy.as_ref().map_or(String::new(), |(h, _)| format!("; Hierarchie: {h}"));
         let tree = l.structure.as_ref().map_or(tree, |(s, _)| format!("; Struktur: {s}"));
         let limits = if l.filters.is_empty() { "" } else { "; nur mit Filter" };
-        let _ = writeln!(o, "  {name} auf {}; Merkmale: {}; Kennzahl: {}; Versionen: {}{tree}{limits}{}", l.view.0, names(&l.traits), l.measure.0, versions.join(", "), area(What::Planning, name));
+        let off = if l.off { "; abgeschaltet" } else { "" };
+        let _ = writeln!(o, "  {name} auf {}; Merkmale: {}; Kennzahl: {}; Versionen: {}{tree}{limits}{off}{}", l.view.0, names(&l.traits), l.measure.0, versions.join(", "), area(What::Planning, name));
     }
     o.push_str("\nFunktionen:\n");
     for (name, f) in &p.functions {

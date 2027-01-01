@@ -84,7 +84,7 @@ function shortTimes(names) {
 const compact = new Intl.NumberFormat("de-DE", { notation: "compact", maximumFractionDigits: 2 });
 const plain = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 6 });
 
-/** Round values from the smallest to the largest, always with 0. */
+/** Round values from the smallest to the largest, always with 0. Little on the other side of 0 gets none of its own, or it would take room from all the rest. */
 function ticksOf(low, high) {
   const [from, to] = [Math.min(0, low), Math.max(0, high)];
   if (from === to) return [0, 1];
@@ -92,9 +92,11 @@ function ticksOf(low, high) {
   const power = 10 ** Math.floor(Math.log10(rough));
   const step = [1, 2, 2.5, 5, 10].find((s) => s * power >= rough * 0.999) * power;
   const out = [];
-  for (let i = Math.floor(from / step + 1e-9); out.length < 12; i += 1) {
+  const first = -from < step / 4 ? 0 : from;
+  const last = to < step / 4 ? 0 : to;
+  for (let i = Math.floor(first / step + 1e-9); out.length < 12; i += 1) {
     out.push(i * step);
-    if (i * step >= to - step * 1e-9) break;
+    if (i * step >= last - step * 1e-9) break;
   }
   return out;
 }
@@ -111,7 +113,9 @@ function bar(x, y, w, h, round) {
 function plotsOf(kind, r) {
   const notes = [];
   // Sums would be counted twice. Of a hierarchy the uppermost level is drawn.
-  const lines = r.daten.filter(([, , sum, level]) => !sum && !(level > 0));
+  const lines = r.daten.filter(([, , sum, level], i) => !sum && !(level > 0) && i !== r.uebrige);
+  // All others together would dwarf the ones that the reader wants to compare.
+  if (r.uebrige !== null) notes.push(`Ohne „${r.daten[r.uebrige][0][0]}“. Die Zeile steht in der Tabelle.`);
   if (r.hierarchie !== null && !r.struktur) notes.push("Das Diagramm zeigt die oberste Ebene der Hierarchie.");
   const names = lines.map(([keys]) => keys.join(" · "));
   // What each line is about, as pairs of a Merkmal and its value.
@@ -161,7 +165,9 @@ function plotsOf(kind, r) {
   // Plots of the same thing get the same scale, or a plan would look as large as what it plans.
   for (const p of plots) {
     const all = plots.filter((o) => o.axis === p.axis).flatMap((o) => o.series.flatMap((s) => s.values)).filter((v) => v !== null);
-    p.ticks = ticksOf(all.reduce((a, b) => Math.min(a, b), 0), all.reduce((a, b) => Math.max(a, b), 0));
+    const [low, high] = [all.reduce((a, b) => Math.min(a, b), 0), all.reduce((a, b) => Math.max(a, b), 0)];
+    p.ticks = ticksOf(low, high);
+    p.ends = [Math.min(low, p.ticks[0]), Math.max(high, p.ticks.at(-1))];
   }
   return { plots, notes: [...new Set(notes)] };
 }
@@ -188,7 +194,7 @@ function showTip(plot, slots, i, x, y, help) {
 /** One plot, `width` pixels wide or more if its bars need that. `open` is called with what the reader wants to know more about. */
 function draw(kind, plot, slots, width, open) {
   const { along, series, ticks } = plot;
-  const [low, high] = [ticks[0], ticks.at(-1)];
+  const [low, high] = plot.ends;
   const flat = kind === "balken";
   const large = Math.max(Math.abs(low), Math.abs(high)) >= 10_000;
   const labels = ticks.map((t) => (large ? compact : plain).format(t));
@@ -197,6 +203,8 @@ function draw(kind, plot, slots, width, open) {
   const marks = svg("g");
   const hover = svg("g", { class: "zeiger" });
   const back = svg("g");
+  // Below bars, in front of them while they scroll.
+  const axis = svg("g", { class: "achse" });
   let place;
   let height = HEIGHT;
   let at;
@@ -209,9 +217,12 @@ function draw(kind, plot, slots, width, open) {
     const thick = n === 1 ? 18 : Math.max(8, Math.min(16, 48 / n));
     const band = n * (thick + 2) + 12;
     const left = Math.min(width * 0.4, Math.max(...along.map(widthOf)) + 12);
-    const ends = Math.max(widest / 2 + 4, n === 1 ? Math.max(...series[0].shown.map(widthOf)) + 10 : 0);
-    const span = Math.max(60, width - left - ends - (low < 0 && n === 1 ? ends : 0));
-    const start = left + (low < 0 && n === 1 ? ends : 0);
+    const room = (texts) => Math.max(0, ...texts.map((t) => widthOf(t) + 10));
+    const ends = Math.max(widest / 2 + 4, n === 1 ? room(series[0].shown) : 0);
+    // Only what is below 0 has its number on the left.
+    const before = n === 1 ? room(series[0].shown.filter((_, i) => series[0].values[i] < 0)) : 0;
+    const span = Math.max(60, width - left - ends - before);
+    const start = left + before;
     const x = (v) => start + ((v - low) / (high - low)) * span;
     height = along.length * band + 28;
     let last = -Infinity;
@@ -219,8 +230,9 @@ function draw(kind, plot, slots, width, open) {
       back.append(svg("line", { x1: x(t), x2: x(t), y1: 0, y2: height - 24, class: t === 0 ? "null" : "" }));
       if (x(t) - last < widest + 10) return;
       last = x(t);
-      back.append(text(x(t), height - 8, "middle", labels[i]));
+      axis.append(text(x(t), height - 8, "middle", labels[i]));
     });
+    axis.prepend(svg("rect", { x: 0, y: height - 24, width, height: 24 }));
     along.forEach((name, i) => {
       marks.append(text(left - 8, i * band + band / 2 + 4, "end", fitted(name, left - 10), name));
       series.forEach((s, k) => {
@@ -299,13 +311,17 @@ function draw(kind, plot, slots, width, open) {
   }
   // Behind bars, but before lines, where the points belong on top.
   const image = svg("svg", { width, height, tabindex: 0, role: "img", "aria-label": `${plot.title}${plot.of ? ` nach ${plot.of}` : ""}. Mit den Pfeiltasten gehst du durch die Werte.${open ? " Die Eingabetaste filtert den Bericht danach." : ""}`, class: open ? "offen" : "" },
-    back, ...(kind === "linien" ? [marks, hover] : [hover, marks]));
+    back, ...(kind === "linien" ? [marks, hover] : [hover, marks]), ...(flat ? [axis] : []));
+  image.pin = (place) => {
+    if (flat) axis.setAttribute("transform", `translate(0 ${Math.min(0, place.scrollTop + place.clientHeight - height)})`);
+  };
   let now = -1;
   // Where a finger has been already. The first touch shows the values, the second one opens them.
   let touched = -1;
   const go = (i, x, y, help) => {
     now = Math.max(0, Math.min(along.length - 1, i));
     place(now);
+    if (x === undefined) hover.lastChild.scrollIntoView({ block: "nearest", inline: "nearest" });
     const box = hover.lastChild.getBoundingClientRect();
     showTip(plot, slots, now, x ?? box.right, y ?? box.top + 10, open && help);
   };
@@ -340,8 +356,9 @@ function draw(kind, plot, slots, width, open) {
   return image;
 }
 
-/** Which of its figures a tile shows, by `one`. */
+/** Which of its figures a tile shows, by `one`, and how far somebody has scrolled in its charts. */
 const picked = new Map();
+const scrolled = new Map();
 
 /** The charts of a report. `page` is what colours are remembered for. With `one` more than two charts take turns. */
 function chart(kind, page, r, { open, one } = {}) {
@@ -355,6 +372,11 @@ function chart(kind, page, r, { open, one } = {}) {
     const legend = el("ul", { className: "legende", hidden: plot.series.length < 2 },
       ...plot.series.map((s, k) => el("li", {}, el("i", { className: `${kind === "linien" ? "reihe" : "feld"} r${slots[k]}` }), s.name)));
     const place = el("div", { className: "flaeche" });
+    place.addEventListener("scroll", () => {
+      place.firstChild?.pin(place);
+      tip.hidden = true;
+      if (one !== undefined) scrolled.set(`${one} ${plot.title}`, place.scrollTop);
+    });
     const figure = el("figure", {}, el("figcaption", { textContent: !turns && (plot.of || plot.series.length === 1) ? plot.title : "" }), legend, place);
     box.append(figure);
     return [plot, slots, place, figure];
@@ -374,7 +396,11 @@ function chart(kind, page, r, { open, one } = {}) {
     if (!room || Math.abs(room - width) < 2) return;
     width = room;
     tip.hidden = true;
-    for (const [plot, slots, place] of drawings) place.replaceChildren(draw(kind, plot, slots, width, open));
+    for (const [plot, slots, place] of drawings) {
+      place.replaceChildren(draw(kind, plot, slots, width, open));
+      place.scrollTop = scrolled.get(`${one} ${plot.title}`) ?? 0;
+      place.firstChild.pin(place);
+    }
   }).observe(box);
   return box;
 }

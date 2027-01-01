@@ -13,16 +13,45 @@ use std::rc::Rc;
 pub const BETWEEN_TIMES: &str = "for the time between two points in time write EXTRACT(EPOCH FROM later - earlier), which gives seconds, \
                                  or DATE_DIFF('hour', earlier, later), which counts how many hours have begun in between";
 
+/// What to write instead of a function that does not exist. Assistants that write SQL read this, too.
+fn instead_of(function: &str) -> Option<&'static str> {
+    Some(match function {
+        "first" | "last" | "arbitrary" => "ARG_MIN(x, y) and ARG_MAX(x, y) take the x with the smallest and the largest y, ANY_VALUE(x) any",
+        "quantile" | "percentile" | "approx_quantile" | "percentile_approx" | "approx_percentile" => {
+            "write QUANTILE_CONT(x, 0.9) to interpolate between two values, or QUANTILE_DISC(x, 0.9) to take one of them"
+        }
+        "approx_count_distinct" | "count_distinct" | "uniq" | "uniqexact" => "write COUNT(DISTINCT x)",
+        "topk" | "approx_top_k" | "most_common" => "MODE(x) gives the most frequent value; for more of them, group by x and number the groups with ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC)",
+        "string_agg" | "group_concat" | "listagg" | "array_agg" | "list" => {
+            "there is no aggregate that collects values; select them as rows, or take MIN(x), MAX(x) and COUNT(DISTINCT x)"
+        }
+        "ifnull" | "nvl" | "isnull" => "write COALESCE(x, y)",
+        "if" | "iif" | "decode" => "write CASE WHEN condition THEN x ELSE y END",
+        "greatest" | "least" => "write CASE WHEN a > b THEN a ELSE b END",
+        "abs" => "write CASE WHEN x < 0 THEN -x ELSE x END",
+        "mod" => "for integers write a - a / b * b",
+        "length" | "len" | "char_length" | "character_length" => "STRLEN(s) gives the length in bytes",
+        "left" | "mid" => "write SUBSTRING(s, 1, 3) with the first position and the length",
+        "concat_ws" => "write a || ', ' || b",
+        "replace" => "REGEXP_REPLACE(s, 'pattern', 'replacement') replaces the first match",
+        "contains" | "instr" | "position" | "strpos" | "starts_with" | "ends_with" | "regexp_matches" => "write s LIKE '%text%'",
+        "year" | "month" | "day" | "hour" | "minute" | "second" | "date_part" | "datepart" => "write EXTRACT(YEAR FROM t), with any unit from SECOND to YEAR",
+        "strftime" | "to_char" | "date_format" | "format" => "write CAST(t AS VARCHAR), which gives 2027-01-31, and SUBSTRING of that",
+        _ => return None,
+    })
+}
+
 /// Words that cannot be used as identifiers without quotes.
-const RESERVED: [&str; 34] = [
+const RESERVED: [&str; 36] = [
     "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "BY", "LIMIT", "AS", "ON", "JOIN",
     "INNER", "AND", "OR", "NOT", "IN", "IS", "NULL", "BETWEEN", "TRUE", "FALSE", "CAST", "ASC",
     "DESC", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "CROSS", "INTERVAL", "UNION", "ALL",
+    "INTERSECT", "EXCEPT",
 ];
 /// Also reserved: they start or join constructs that are not implemented.
-const UNSUPPORTED: [&str; 32] = [
+const UNSUPPORTED: [&str; 30] = [
     "LEFT", "RIGHT", "FULL", "OUTER", "NATURAL", "ASOF", "SEMI", "ANTI", "POSITIONAL",
-    "LATERAL", "USING", "DISTINCT", "ANY", "SOME", "INTERSECT", "EXCEPT", "OFFSET",
+    "LATERAL", "USING", "DISTINCT", "ANY", "SOME", "OFFSET",
     "FETCH", "WITH", "WINDOW", "OVER", "FILTER", "QUALIFY", "ILIKE", "SIMILAR",
     "GLOB", "EXISTS", "VALUES", "COLLATE", "TABLESAMPLE", "ISNULL", "NOTNULL",
 ];
@@ -84,6 +113,9 @@ pub enum Input {
     Subquery(Rc<Select>),
     /// The rows of all parts. Repeated rows of the first `distinct` parts together are dropped.
     Union { parts: Vec<Select>, distinct: usize },
+    /// The rows of the first part that are in every other one, or in none if `except`. Each once, or
+    /// with `all` as often as in the part that has it least, or as it is left over.
+    Compared { parts: Vec<Select>, except: bool, all: bool },
     /// Defined by WITH RECURSIVE.
     Recursive(Rc<Recursive>),
     /// In the second part of such a definition, with its number: the rows that the last round added.
@@ -123,7 +155,24 @@ pub struct Ast {
 pub enum Func {
     Plain(AggFunc),
     Avg,
-    CountDistinct,
+    /// COUNT or SUM of the different values.
+    Distinct(AggFunc),
+    AvgDistinct,
+    /// The first argument where the second is largest or smallest. Rows with a NULL in either do not count.
+    ArgMax,
+    ArgMin,
+    /// The most frequent value.
+    Mode,
+    /// The value below which this share of all values lies.
+    Quantile(Share),
+}
+
+/// `part / whole`, and whether to interpolate between two values rather than to take one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Share {
+    pub part: i64,
+    pub whole: i64,
+    pub between: bool,
 }
 
 #[derive(Debug)]
@@ -173,8 +222,8 @@ pub enum Kind {
     DateDiff(Step, Box<[Ast; 2]>),
     /// Seconds since 1970, or between two points in time if it is their difference.
     Epoch(Box<Ast>),
-    /// `None` is COUNT(*).
-    Aggregate(Func, Option<Box<Ast>>),
+    /// Without an argument it is COUNT(*).
+    Aggregate(Func, Vec<Ast>),
     Window(Box<Window>),
 }
 
@@ -201,12 +250,12 @@ impl Kind {
     /// Not those inside a subquery.
     pub fn children(&self) -> Vec<&Ast> {
         match self {
-            Kind::Column { .. } | Kind::Literal(_) | Kind::Default | Kind::Param(..) | Kind::Aggregate(_, None) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
+            Kind::Column { .. } | Kind::Literal(_) | Kind::Default | Kind::Param(..) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
             Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::TryCast(a, _) | Kind::Stored(a, _) | Kind::Epoch(a) | Kind::Round(a, _) | Kind::Text(_, a)
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
-            | Kind::Aggregate(_, Some(a)) | Kind::InSelect(a, _) => vec![a],
+            | Kind::InSelect(a, _) => vec![a],
             Kind::Arith(_, a, b) | Kind::Compare(_, a, b) => vec![a, b],
-            Kind::And(v) | Kind::Or(v) | Kind::Coalesce(v) | Kind::Concat(v, _) => v.iter().collect(),
+            Kind::And(v) | Kind::Or(v) | Kind::Coalesce(v) | Kind::Concat(v, _) | Kind::Aggregate(_, v) => v.iter().collect(),
             Kind::Between(v) => v.iter().collect(),
             Kind::NullIf(v) | Kind::DateDiff(_, v) => v.iter().collect(),
             Kind::Case(x, whens, other) => {
@@ -1261,20 +1310,73 @@ impl Parser<'_> {
         Ok(columns)
     }
 
-    /// Parts joined by UNION, and what applies to all of them.
+    /// What follows a word that joins queries: whether repeated rows stay.
+    fn all(&mut self) -> bool {
+        let all = self.word("ALL");
+        if !all {
+            self.word("DISTINCT");
+        }
+        all
+    }
+
+    /// `first INTERSECT [ALL] part ...` or `first EXCEPT [ALL] part ...`, as long as the same words follow.
+    fn compared(&mut self, first: Select, pos: usize, except: bool) -> Res<Select> {
+        let word = if except { "EXCEPT" } else { "INTERSECT" };
+        let part = |p: &mut Self| if except { p.intersection() } else { p.part() };
+        self.need_word(word)?;
+        let all = self.all();
+        let mut parts = vec![first, part(self)?.0];
+        while self.is_word(word) && all == matches!(self.tokens.get(self.at + 1).map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("ALL")) {
+            self.advance();
+            self.all();
+            parts.push(part(self)?.0);
+        }
+        Ok(Select::all_of(Input::Compared { parts, except, all }, pos))
+    }
+
+    /// Parts joined by INTERSECT, which binds tighter than UNION and EXCEPT, and whether it is one in parentheses.
+    fn intersection(&mut self) -> Res<(Select, bool)> {
+        let pos = self.pos();
+        let before = std::mem::replace(&mut self.deepest, self.depth);
+        let (mut s, mut enclosed) = self.part()?;
+        while self.is_word("INTERSECT") {
+            s = self.compared(s, pos, false)?;
+            self.deeper()?;
+            enclosed = false;
+        }
+        self.deepest = self.deepest.max(before);
+        Ok((s, enclosed))
+    }
+
+    /// Put one more query around all that was read since `deepest` was set to `depth`. That
+    /// nests them without recursion in the parser.
+    fn deeper(&mut self) -> Res<()> {
+        self.deepest += 1;
+        if self.deepest > MAX_DEPTH { too_large(self.pos(), format!("nested deeper than {MAX_DEPTH} levels")) } else { Ok(()) }
+    }
+
+    /// Parts joined by UNION, INTERSECT and EXCEPT, and what applies to all of them.
     fn union(&mut self) -> Res<Select> {
         let pos = self.pos();
-        let (first, enclosed) = self.part()?;
+        let outside = std::mem::replace(&mut self.deepest, self.depth);
+        let (first, mut enclosed) = self.intersection()?;
         let (mut parts, mut distinct) = (vec![first], 0);
-        while self.word("UNION") {
-            let all = self.word("ALL");
-            if !all {
-                self.word("DISTINCT");
+        loop {
+            if self.word("UNION") {
+                let all = self.all();
+                parts.push(self.intersection()?.0);
+                // It drops what earlier ones have kept.
+                distinct = if all { distinct } else { parts.len() };
+            } else if self.is_word("EXCEPT") {
+                let before = if parts.len() > 1 { Select::all_of(Input::Union { parts, distinct }, pos) } else { parts.remove(0) };
+                (parts, distinct) = (vec![self.compared(before, pos, true)?], 0);
+                self.deeper()?;
+                enclosed = false;
+            } else {
+                break;
             }
-            parts.push(self.part()?.0);
-            // It drops what earlier ones have kept.
-            distinct = if all { distinct } else { parts.len() };
         }
+        self.deepest = self.deepest.max(outside);
         let tail = ["ORDER", "LIMIT", "OFFSET"].into_iter().any(|w| self.is_word(w));
         let mut s = if parts.len() > 1 {
             Select::all_of(Input::Union { parts, distinct }, pos)
@@ -1332,7 +1434,7 @@ impl Parser<'_> {
             let input = Input::Table(crate::ONE_ROW.into());
             from.push(Source { input, name: None, columns: vec![], pos: at, on: None, join: Join::Inner });
         } else {
-            if matches!(self.tok(), Tok::End | Tok::Sym(";" | ")")) || self.is_word("UNION") {
+            if matches!(self.tok(), Tok::End | Tok::Sym(";" | ")")) || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| self.is_word(w)) {
                 return unsupported(at, "SELECT without FROM");
             }
             self.need_word("FROM")?;
@@ -2176,36 +2278,128 @@ impl Parser<'_> {
             }
             return self.window(pos, WindowCall::Own(f), arg);
         }
-        let func = match lower.as_str() {
-            "avg" => Func::Avg,
+        self.aggregate(pos, name, &lower)
+    }
+
+    /// `name(` has been read.
+    fn aggregate(&mut self, pos: usize, name: &str, lower: &str) -> Res<Ast> {
+        use AggFunc::{Count, Max, Min, Sum};
+        let func = match lower {
+            "avg" | "mean" => Func::Avg,
+            // Any value will do, and this one is the same in every run.
+            "any_value" => Func::Plain(Min),
+            "bool_and" | "every" => Func::Plain(Min),
+            "bool_or" => Func::Plain(Max),
+            "count_if" | "countif" => Func::Plain(Count),
+            "arg_max" | "argmax" | "max_by" => Func::ArgMax,
+            "arg_min" | "argmin" | "min_by" => Func::ArgMin,
+            "mode" => Func::Mode,
+            "median" => Func::Quantile(Share { part: 1, whole: 2, between: true }),
+            "quantile_cont" | "percentile_cont" => Func::Quantile(Share { part: 0, whole: 1, between: true }),
+            "quantile_disc" | "percentile_disc" => Func::Quantile(Share { part: 0, whole: 1, between: false }),
             n => match AggFunc::parse(n) {
                 Some(f) => Func::Plain(f),
-                None => return unsupported(pos, format!("function '{}'", clip(name))),
+                None => {
+                    let instead = instead_of(n).map_or(String::new(), |w| format!("; {w}"));
+                    return unsupported(pos, format!("function '{}'{instead}", clip(name)));
+                }
             },
         };
-        let func = match func {
-            Func::Plain(AggFunc::Count) if self.word("DISTINCT") => Func::CountDistinct,
-            f => f,
-        };
-        let arg = if func != Func::CountDistinct && self.sym("*") {
-            if func != Func::Plain(AggFunc::Count) {
+        let (mut func, at) = (func, self.pos());
+        if self.word("DISTINCT") {
+            func = match func {
+                Func::Plain(f @ (Count | Sum)) if lower != "count_if" && lower != "countif" => Func::Distinct(f),
+                Func::Avg => Func::AvgDistinct,
+                Func::Plain(Min | Max) => func,
+                _ => return unsupported(at, format!("DISTINCT in {}", clip(name))),
+            };
+        }
+        let mut args = Vec::new();
+        if matches!(lower, "mode" | "percentile_cont" | "percentile_disc") && (lower != "mode" || self.is_sym(")")) {
+            // The value stands behind: `mode() WITHIN GROUP (ORDER BY x)`.
+            if let Func::Quantile(share) = &mut func {
+                (share.part, share.whole) = self.share(name)?;
+            }
+            self.need_sym(")")?;
+            if !self.word("WITHIN") {
+                let m = format!("{} needs WITHIN GROUP (ORDER BY value)", clip(name));
+                return syntax(pos, if lower == "mode" { "mode() needs an argument, or WITHIN GROUP (ORDER BY value)".into() } else { m });
+            }
+            self.need_word("GROUP")?;
+            self.need_sym("(")?;
+            self.need_word("ORDER")?;
+            self.need_word("BY")?;
+            let order = self.order()?;
+            if order.descending {
+                match &mut func {
+                    Func::Quantile(s) if s.between => s.part = s.whole - s.part,
+                    _ => return unsupported(order.ast.pos, format!("DESC in {}", clip(name))),
+                }
+            }
+            args.push(order.ast);
+        } else if self.is_sym("*") && !matches!(func, Func::Distinct(_)) {
+            if func != Func::Plain(Count) || lower != "count" {
                 return syntax(pos, format!("{}(*) is only valid for COUNT", clip(name)));
             }
-            None
+            self.advance();
         } else {
-            Some(self.expr()?)
-        };
+            args.push(self.expr()?);
+            if matches!(func, Func::ArgMax | Func::ArgMin) {
+                self.need_sym(",")?;
+                args.push(self.expr()?);
+            }
+            if let (Func::Quantile(share), true) = (&mut func, lower != "median") {
+                self.need_sym(",")?;
+                (share.part, share.whole) = self.share(name)?;
+            }
+        }
+        if self.is_word("ORDER") {
+            return unsupported(self.pos(), format!("ORDER BY in {}; ARG_MIN(x, y) takes the x with the smallest y", clip(name)));
+        }
         self.need_sym(")")?;
-        if self.is_word("FILTER") {
-            return self.unexpected("");
+        if let "bool_and" | "every" | "bool_or" = lower {
+            // What is no boolean is refused there.
+            let not = self.node(pos, Kind::Not(args.remove(0).into()))?;
+            args.push(self.node(pos, Kind::Not(not.into()))?);
+        }
+        if let "count_if" | "countif" = lower {
+            let one = self.node(pos, Kind::Literal(Value::Int64(1)))?;
+            args = vec![self.node(pos, Kind::Case(None, vec![(args.remove(0), one)], None))?];
+        }
+        if self.word("FILTER") {
+            self.need_sym("(")?;
+            self.need_word("WHERE")?;
+            let when = self.expr()?;
+            self.need_sym(")")?;
+            // Aggregates pass over NULL.
+            let then = if args.is_empty() { self.node(pos, Kind::Literal(Value::Int64(1)))? } else { args.remove(0) };
+            args.insert(0, self.node(pos, Kind::Case(None, vec![(when, then)], None))?);
         }
         if self.word("OVER") {
-            if func == Func::CountDistinct {
-                return unsupported(pos, "DISTINCT in a window function");
-            }
-            return self.window(pos, WindowCall::Aggregate(func), arg);
+            return match func {
+                Func::Plain(_) | Func::Avg => self.window(pos, WindowCall::Aggregate(func), args.pop()),
+                Func::Distinct(_) | Func::AvgDistinct => unsupported(pos, "DISTINCT in a window function; group in a subquery and join it"),
+                _ => unsupported(pos, format!("{} as a window function; group in a subquery and join it", clip(name))),
+            };
         }
-        self.node(pos, Kind::Aggregate(func, arg.map(Box::new)))
+        self.node(pos, Kind::Aggregate(func, args))
+    }
+
+    /// A number from 0 to 1 as a fraction.
+    fn share(&mut self, name: &str) -> Res<(i64, i64)> {
+        let pos = self.pos();
+        let Tok::Number(n) = self.tok() else {
+            return unsupported(pos, format!("{} with a share that is no literal from 0 to 1", clip(name)));
+        };
+        let (whole, places) = n.split_once('.').unwrap_or((n, ""));
+        let places = places.trim_end_matches('0');
+        let digits = format!("{}{places}", if whole.is_empty() { "0" } else { whole });
+        let power = 10i64.pow(places.len().min(7) as u32);
+        let Some(part) = digits.parse::<i64>().ok().filter(|p| places.len() <= 6 && *p <= power) else {
+            return unsupported(pos, format!("{} with a share that is not from 0 to 1 or has more than 6 decimal places", clip(name)));
+        };
+        self.advance();
+        Ok((part, power))
     }
 
     /// After `OVER`.

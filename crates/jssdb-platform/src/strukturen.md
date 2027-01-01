@@ -27,3 +27,17 @@ zeilen:
 ```
 
 `zeitraum` ist `tag`, `woche`, `monat`, `quartal` oder `jahr`, für ein Geschäftsjahr das Merkmal mit `beginnt`. `vor: 1` geht einen Zeitraum zurück, `{zeitraum: monat, letzte: 12}` nimmt zwölf Monate. Das geht genauso im `filter` eines Berichts oder einer Kachel: `{bericht: umsatz, als: zahl, filter: {monat: {zeitraum: monat}}}`. Ein Bericht mit so einer Struktur in den Spalten zeigt in einer Kachel mit `als: zahl` jede Spalte als große Zahl. Schreib dort nie feste Monate, wenn der Nutzer „dieser Monat“ oder „laufendes Jahr“ sagt. `sortierung: {nach: umsatz, spalte: mehr}` sortiert einen Bericht nach einer dieser Spalten, `richtung` und `hoechstens` gehen dazu. Mit `stichtag: waehlbar` im Bericht wählt der Leser den Tag.
+
+## Umrechnen mit Kursen
+
+Umrechnen kann ein Bericht mit `umrechnung: {kurse: geld, in: EUR, zum: monat}`, wenn eine Datei sagt, wo die Kurse stehen. `zum` ist das Merkmal der Sicht, dessen Wert den Kurs bestimmt, vom selben Typ wie `ab`.
+
+```yaml
+kurse: geld                  # kurse/geld.yaml
+merkmal: waehrung            # die Einheit der Zeilen
+tabelle: kurse               # ein Bestand mit schluessel: [von, nach, ab]
+von: von                     # 1 von = kurs nach
+nach: nach
+faktor: kurs
+ab: ab                       # freiwillig: gilt ab hier
+```

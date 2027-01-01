@@ -25,6 +25,8 @@ jssdb app starten    verkauf                reports and planning in the browser,
 
 `vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. Run it again with another file and the same project to add tables, or to [extend those that are there](#new-files-for-a-model-that-is-there); `Merkmale` with the same name and type are shared.
 
+A planning is not created unless you ask for it with `--mit-planung`. Without, `vorschlag` shows the file that would be needed. If a file has one quantity and the price of one piece, but no amount, the table also gets their product as the `Kennzahl` `betrag`, and `vorschlag` asks whether it is right.
+
 It also looks for columns that mean the same under another name, such as `Kunde` in the orders and `Kunden-Nr` in the file of the customers, by comparing the values with those in the files of the project. If at least three values and nine tenths of the smaller set are equal and the names are similar, the column gets the name of the `Merkmal`, and `vorschlag` says so. If only the values or only the names speak for it, or two columns match the same `Merkmal`, it asks and says what to change. Not compared are `Kennzahlen`, dates, tables from databases (there only similar names lead to a question) and files with more than 100 MB altogether.
 
 `vorschlag` also looks for how rows hold and belong together. It goes by the values, whatever the columns are called, and asks where they could agree by chance:
@@ -144,7 +146,7 @@ If both are there on purpose, name the one in the `beschreibung` of the other an
 
 ### What nothing uses
 
-`pruefen` also hints at tables that nobody reads and at views without a report or planning, such as those left behind by a proposal. A table with a `beschreibung`, or named in that of another, is there on purpose. At most five are shown, and none before the model has a first report. Figures that are loaded but in no report yet are named in one line that is no hint: they can stay, and the next report can begin with them. `vorschlag` says which reports and plannings it only added as a suggestion.
+`pruefen` also hints at tables that nobody reads and at views without a report or planning, such as those left behind by a proposal. A table with a `beschreibung`, or named in that of another, is there on purpose. At most five are shown, and none before the model has a first report. Figures that are loaded but in no report yet are named in one line that is no hint: they can stay, and the next report can begin with them. `vorschlag` says which reports it only added as a suggestion.
 
 ## Files
 
@@ -166,6 +168,7 @@ Every file is called like the thing it describes. Names consist of lower-case AS
 | `kurse/` | Which table converts currencies or units, optional |
 | `rollen/` | Who may see and do what, optional |
 | `zeitplan.yaml` | When data is loaded, optional |
+| `aussehen.yaml` | Which [colours](#colours) the pages have, optional |
 | `testdaten.yaml` | How data are disguised that developers [fetch from a server](#test-data-from-a-server), optional |
 | `zugang/` | Users with hashed passwords, the databases with theirs, and the log of [changes](#who-changed-what). Keeps itself out of Git |
 | `daten/`, `datenbank/` | Deliveries and the database. Kept out of Git by the `.gitignore` that `vorschlag` writes |
@@ -239,7 +242,7 @@ kennzahlen:
 
 - `maximum`, `minimum` and `durchschnitt` look at every row. With a `merkmal`, the values are first summed for each of its values, for example over all warehouses of a day, and then the largest, smallest, average or last of these sums counts. `letzter` always needs one.
 - `letzter` takes the last value of the `merkmal` that has any value in the line. So each delivery should contain the whole stock, not only what changed.
-- `verschiedene` counts the values of the `merkmal` in the rows that have the figure at all, whatever it is. So let the SQL write `1 AS personen`. Rows without a value of the `merkmal` do not count.
+- `verschiedene` counts the values of the `merkmal` in the rows that have the figure at all, whatever it is. So let the SQL write `1 AS personen`. Rows without a value of the `merkmal` do not count. Where other figures of the same table have a value but none of the rows counts, the cell is 0, and so is a rate of it. Without any rows it stays empty.
 - Subtotals, nodes, `hoechstens`, tiles and formulas compute such figures from all rows behind a line, not from the lines above it. An average of whole numbers has 2 decimal places.
 - They cannot be planned or used with `kumuliert`. All tables of a `sicht` must say the same about a figure.
 
@@ -335,6 +338,8 @@ filter: {konto: {von: 6000, bis: 6999}, region: [Nord, West]}
 ```
 
 What does not meet it is not part of the planning: the form leaves it out of rows and sums, entries, functions and Excel files cannot write it, and **Ist-Werte übernehmen** does not copy it. Reports show only planned values that meet it, but all of the figures beside them. It holds for everybody, while `werte` of a role only limit what one person sees. Like rights it follows the `stammdaten` of today. Several plannings can share the `sicht`, such as one for costs and one for revenue, but each keeps its own values. A change of the filter deletes nothing.
+
+**Turn a planning off** with `aktiv: nein`. Then nobody finds it on the page or enters anything, whatever their role says. What was entered stays, and reports that name it under `plan` go on showing it. Without the line, or with `aktiv: ja`, everything is as before. The file must still be right, so `pruefen` goes on reading it.
 
 **The `merkmale` of a planning can change when it already has entries.** `vorschau` and the preview of `ausliefern` say what happens to them, and the next run does it:
 
@@ -537,6 +542,7 @@ aufriss: [region, kunde]     # optional: more Merkmale to choose from
 filter:                      # optional: always holds, readers can only narrow it further
   region: [Nord, West]       # '(leer)' stands for rows without a value
   monat: {von: 202601, bis: 202612}
+  land: {ausser: [Deutschland]}   # all but these
 ```
 
 ```yaml
@@ -545,9 +551,11 @@ sortierung: {nach: umsatz, richtung: aufsteigend, hoechstens: 10}
 ```
 
 - `sortierung` takes any figure in the report, also `umsatz plan` and those in `berechnet`, but no running sum, because that depends on the order itself. Values without a figure come last. With several `Merkmale` in the rows, each group stands where its own figure belongs, and its lines are sorted within it. With `spalten` the sum over all columns counts. With a structure there it means nothing, so say which column counts: `{nach: umsatz, spalte: vorjahr}`. That can be a computed one too, for example to see the largest changes first.
-- `hoechstens` keeps that many values of the first `Merkmal`. The others become one line `Übrige (12)`, so the sums still hold all of them, and formulas are computed for it as for a group. In an Excel file the first column is then text.
+- `hoechstens` keeps that many values of the first `Merkmal`. The others become one line `Übrige (12)`, so the sums still hold all of them, and formulas are computed for it as for a group. Charts leave that line out, because it would dwarf the others, and say so. In an Excel file the first column is then text.
 - Readers can choose the order and the number, too. A hierarchy in the rows keeps its own order.
 - Readers choose only from `zeilen`, `spalten` and `aufriss`. Everything else in the view stays closed to them, because a report by month may be meant to say nothing about single customers.
+- `ausser` keeps everything that it does not name: values that only come with a later delivery, and rows without a value unless `(leer)` is named, too. It works wherever a `filter` does, in the `auswahl` of a [structure](#lines-of-your-own) and with nodes of a hierarchy, but not for the rates of a currency. Readers choose it beside the values. `pruefen` mentions it where a filter lists more than 15 values.
+- Of long lists the page shows only the first values and how many more there are. The pointer shows them all, and so does the Excel file.
 - A filter counts for plan values too. Plannings beside a report must know all `Merkmale` in `aufriss` and `filter`.
 - The Excel file has numbers and dates as such, and a second sheet with title, time and filters. The CSV file has semicolons and decimal commas. A text in it that a spreadsheet would compute, because it begins with `=`, `+`, `-`, `@` or a control character, gets a `'` in front; numbers stay as they are. The Excel file keeps such texts unchanged, because there they are texts anyway.
 - `bezeichnung` of a `Merkmal` or `Kennzahl` and `einheit` are the headings on the page and in the files. `jssdb app bericht` prints the names of the model.
@@ -567,6 +575,7 @@ The chart stands above the table, and readers can choose another one or none. Li
 
 - Each `Kennzahl` has a plot of its own, because amounts and prices do not share an axis. Plan values stand beside what they plan, on the same scale.
 - A click on a bar, column or point filters the report by what it stands for, in a tile as well, where it opens the report. On a phone the first touch shows the values and the second one filters. With the keyboard, the arrows go through the values and Enter filters. The back button of the browser undoes it.
+- The axis begins and ends at round numbers. Little on the other side of 0, less than a quarter of a step, gets no step of its own.
 - At most 8 series, the largest ones. The chart says so if there are more. Of a hierarchy it shows the uppermost level, and never sums.
 - Along the axis stand the values that the data has. A month without any rows leaves no gap.
 
@@ -595,7 +604,18 @@ With `als: zahl` a [structure](#lines-of-your-own) in the `spalten` gives one nu
 
 Every report of an overview must have the `Merkmale` in `filter` among its `zeilen`, `spalten` or `aufriss`. Otherwise a tile would silently show other numbers than its neighbours. The choice is in the address, and a tile takes it along to its report.
 
-The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. The title of a tile leads to its report. Tiles leave out the decimals of sums from 10,000 on, and the pointer shows them in full. If a report needs more than two charts, its tile shows one at a time, with a list of the figures to choose from.
+The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. The title of a tile leads to its report. Tiles leave out the decimals of sums from 10,000 on, and the pointer shows them in full. If the model names `nachkommastellen` for a figure, tiles always show that many. If a report needs more than two charts, its tile shows one at a time, with a list of the figures to choose from.
+
+Tiles share the width of the page: a tile with `breite: ganz` stands alone, and those between two of them get columns of at least 400 pixels. Each goes where the page is shortest, so a long tile leaves no gaps beside it. More than about 17 bars scroll within their tile, like a long table, and the axis stays in sight.
+
+### Colours
+
+```yaml
+# aussehen.yaml
+farben: gruen                # or blau, as without the file, violett, orange, kontrast
+```
+
+It holds for all pages and everybody, also for the page to sign in. Whether they are light or dark follows the device of the reader. There are only these, because each has been checked: texts have a contrast of at least 4.5 to 1 on every ground, and series that stand side by side in a chart differ for colour-blind people too, in light and in dark. `kontrast` has black on white, or white on black, and text of at least 6 to 1. The signs for states, such as a failed run, always keep their colours.
 
 ### Master data
 
@@ -638,9 +658,9 @@ zeit: {aus: monat, teil: jahr}   # a financial year from April: {aus: monat, tei
 | `jahr` | 2027 |
 | `quartal` | 20271, the first quarter of 2027 |
 | `monat` | 202701 |
-| `kalenderquartal`, `kalendermonat` | 1 to 4, 1 to 12: with `spalten: jahr` they put years side by side |
+| `kalenderquartal`, `kalendermonat` | 1 to 4, 1 to 12: with `spalten: jahr` they put years side by side. Reports show `1 Januar` |
 | `tag`, `stunde` | 2027-01-31, 0 to 23; only from a `zeitpunkt` |
-| `wochentag` | 1 to 7, from Monday; from a `datum` or `zeitpunkt` |
+| `wochentag` | 1 to 7, from Monday; from a `datum` or `zeitpunkt`. Reports show `1 Montag` |
 
 `aus` is a `datum`, a `zeitpunkt` or a month like 202701 with `erlaubt: monate`. The last one gives only the parts of a year. `typ` can be left out.
 
@@ -689,6 +709,46 @@ SELECT produkt, monat + 100 AS monat, menge * (100 + :prozent) / 100 AS menge FR
 - Results are rounded to the decimal places of the `Kennzahl`, half away from zero. So a sum can differ from the exact one by the rounding of its parts. An integer divided by an integer is cut off by the database before that; divide by `100.0`.
 - Whoever may plan may use the functions of the planning. `ist` and the versions contain only what they may see, and other cells are not changed. **Other tables of the model are read in full**, so a query could show somebody values that their role does not allow.
 - Locked values stay, and the message says how many.
+
+### Forecasts and outliers
+
+With `prognose: ja` the form of a planning by month or quarter offers **Prognose**: what may come next, how well that would have fitted to months that are known, and values of `ist` that stand out. A click puts the forecast into the version that is being edited, where people adjust it. **Rückgängig** takes all of it back.
+
+```yaml
+prognose: ja                 # in the file of the planning: one series for each combination of the rows
+# prognose: {je: [produkt]}  # or only for each produkt; its rows share it as in the last twelve months
+```
+
+The last `merkmal` must be a month (`erlaubt: monate`, or `zeit` with `teil: monat`) or a quarter. Use `je` if single rows have few or very uneven values, such as each product of each customer: a sum is easier to foresee than its parts.
+
+**Methods.** Each series gets one of four:
+
+| Shown as | What it does |
+|---|---|
+| Vorjahr | The value of the same month a year ago |
+| Vorjahr mit halber Veränderung | The same, moved by half of what the last year changed against the one before |
+| Niveau | The present level, by exponential smoothing |
+| Trend | The level with half of the trend (Theta method) |
+
+The last two also follow the time of the year, if the series does and has at least two years.
+
+**The test.** From four places in the last twelve months, each method foresees the rest of them, knowing only what came before. The one with the least error is taken, and only if it is better than the value of last year. Otherwise that value stays. The page shows both errors, as the share of the sum of the known values. With less than a year and a half there is no test: the forecast is the value of last year, or the present level in the first year, and is marked `ungeprüft`. Since the best of four is chosen by the same test, its error in the future tends to be a little larger than the one shown.
+
+**The range** holds 80 of 100 values. It comes from the errors in the test and grows with the distance. Without a test there is none. Taking the lower end for every row gives a plan that is much more pessimistic than 80 of 100, because not everything goes wrong at once.
+
+With 3,000 monthly series of the public M4 competition and five years of history, the mean error a year ahead was 12.0 % against 15.0 % for the values of last year, and 80 % of the values were in the range.
+
+**Which months count.** The month of today never does. If a day in the `sicht`, or in the tables that it comes from, tells the month, the last month also counts only if it has values until about its end: it may lack three days, or as many as any of the twelve months before it. So a delivery that ends on the 9th does not look like a slump. The first month is treated the same way. The page says what was left out, and one can choose another last month. Missing months count as 0. If only the month is known, an old delivery that ends within a month cannot be recognised; choose the last month yourself then.
+
+**What is filled.** All months after the last one that counts, as far as `planen` allows, otherwise a year. More than three years after the last value are refused. If `planen` includes months that are over, the page offers to fill them with `ist`. Locked values stay. Series with less than three values, or with none for a year, get no forecast and their cells stay as they are.
+
+**Outliers** are values that are more than four times as far from the usual as most others, compared with the year around them and the same month of other years. The page lists those of the last two years. The first two methods do not repeat an outlier of last year but take what would have been usual, which made their error a fifth smaller in the measurement above. The other two keep them, because there it made no difference. In the first year there are none, because nobody knows yet whether a high December is normal. A run (but not the one every few seconds) adds a remark when values of the last whole month stand out that did not before, with their number only.
+
+Everybody gets the forecast for what they may see. With `je` two people with different rights can therefore get different values for the same cell.
+
+The same data give the same forecast on every computer. It needs neither an assistant nor the internet. `jssdb app prognose PROJEKT PLANUNG` prints it, and with a role the tool `prognose` of [the read access](#read-access-mcp).
+
+Not covered: days and weeks, influences from outside such as prices or holidays, and trained models. Whoever needs those computes them elsewhere and loads the result as a table.
 
 ### Hierarchies
 

@@ -1,4 +1,4 @@
-use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Recursive, Select, Source, Window, WindowCall, clip, for_each_column, parse_select};
+use crate::parser::{Ast, Func, Input, Item, Join, Kind, Order, Recursive, Select, Share, Source, Window, WindowCall, clip, for_each_column, parse_select};
 use crate::{Query, Res, semantic, too_large, unsupported};
 use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Catalog, CmpOp, DatePart, Expr, JoinKind, MAX_DEPTH, MAX_NODES, Node, Plan, Recursion, SortKey, WindowFunc, Windowed, build};
 use crate::lexer::lex;
@@ -11,6 +11,9 @@ use std::rc::Rc;
 /// Bounds total work, including re-binding and the copies BETWEEN and IN make,
 /// so that a short query cannot expand exponentially.
 const MAX_WORK: usize = 1_000_000;
+
+/// Names and types.
+type Columns = Vec<(String, Type)>;
 
 /// Where the columns of subqueries in HAVING start until the grouping has been built.
 const LATE: usize = 1 << 32;
@@ -179,7 +182,7 @@ impl Over {
 }
 
 /// `Avg` never gets here, since it is a sum and a count.
-type Agg = (Func, Option<Expr>, Type);
+type Agg = (Func, Vec<Expr>, Type);
 
 /// What column names refer to.
 enum Context<'a> {
@@ -393,6 +396,84 @@ fn never_null(b: &Bound, scope: &Scope) -> bool {
     }
 }
 
+/// For each group the `value` with the largest `by`, the smallest `by` or, without that, the most rows. Of several
+/// such values it is the smallest, so that results do not change from run to run. Yields the keys and then `name`.
+///
+/// First the values are grouped, which mostly leaves few of them to be sorted.
+fn best(keys: &[(String, Expr)], (value, ty): (Expr, Type), func: Func, by: Option<Expr>, name: String, input: Node) -> Node {
+    let n = keys.len();
+    let (find, descending) = match func {
+        Func::ArgMax => (AggFunc::Max, true),
+        Func::ArgMin => (AggFunc::Min, false),
+        _ => (AggFunc::Count, true),
+    };
+    let arg = by.unwrap_or_else(|| value.clone());
+    let by_value = keys.iter().cloned().chain([("value".to_string(), value)]).collect();
+    let found = Aggregate { name: "by".into(), func: find, arg: Some(arg) };
+    let values = Node::Aggregate { keys: by_value, aggs: vec![found], input: input.into() };
+    let (v, by) = (build::col(n), build::col(n + 1));
+    let counts = build::not(build::or(build::is_null(v.clone()), build::is_null(by.clone())));
+    let columns = || (0..n).map(|i| (keys[i].0.clone(), build::col(i)));
+    // A group stays even if none of its rows count.
+    let value = build::if_else(counts.clone(), v, null(ty));
+    let used = columns().chain([("value".to_string(), value), ("by".to_string(), by), ("counts".to_string(), counts)]).collect();
+    let key = |column, descending| SortKey { column, descending, nulls_first: false };
+    let order = vec![key(n + 2, true), key(n + 1, descending), key(n, false)];
+    let number = Windowed { name: "number".into(), func: WindowFunc::RowNumber, arg: None };
+    let first = Node::Project { exprs: used, input: values.into() }
+        .window(&(0..n).collect::<Vec<_>>(), order, vec![number])
+        .filter(build::cmp(CmpOp::Eq, build::col(n + 3), build::int(1)));
+    if n == 0 {
+        // One row also without input.
+        let only = Aggregate { name, func: AggFunc::Max, arg: Some(build::col(0)) };
+        return Node::Aggregate { keys: vec![], aggs: vec![only], input: first.into() };
+    }
+    let exprs = columns().chain([(name.clone(), build::col(n))]).collect();
+    Node::Project { exprs, input: first.into() }
+}
+
+/// For each group the value at this share of its sorted values. Yields the keys and then `name`.
+fn quantile(keys: &[(String, Expr)], (value, ty): (Expr, Type), share: Share, name: String, input: Node) -> Node {
+    use build::{arith, cmp, col, if_else, int, or};
+    let n = keys.len();
+    let all: Vec<_> = (0..n).collect();
+    let call = |name: &str, func, arg| vec![Windowed { name: name.into(), func, arg }];
+    let exprs = keys.iter().cloned().chain([("value".to_string(), value)]).collect();
+    let key = SortKey { column: n, descending: false, nulls_first: false };
+    // Behind the value, how many there are in the group, and the number of each. NULLs come last.
+    let numbered = Node::Project { exprs, input: input.into() }
+        .window(&all, vec![], call("count", WindowFunc::Aggregate(AggFunc::Count), Some(n)))
+        .window(&all, vec![key], call("number", WindowFunc::RowNumber, None));
+    let whole = || int(share.whole);
+    let at = |place: Expr| if_else(cmp(CmpOp::Eq, col(n + 2), place), col(n), null(ty));
+    let max = |name: &str, arg| Aggregate { name: name.into(), func: AggFunc::Max, arg: Some(arg) };
+    let steps = |count: Expr| arith(ArithOp::Mul, count, int(share.part));
+    let keep: Vec<_> = (0..n).map(|i| (keys[i].0.clone(), col(i))).collect();
+    if !share.between {
+        // The first value with at least this share up to it.
+        let up = arith(ArithOp::Div, arith(ArithOp::Add, steps(col(n + 1)), int(share.whole - 1)), whole());
+        let place = if share.part == 0 { int(1) } else { up };
+        return Node::Aggregate { keys: keep, aggs: vec![max(&name, at(place))], input: numbered.into() };
+    }
+    let before = |count: Expr| steps(arith(ArithOp::Sub, count, int(1)));
+    let low = arith(ArithOp::Add, arith(ArithOp::Div, before(col(n + 1)), whole()), int(1));
+    let aggs = vec![max("low", at(low.clone())), max("high", at(arith(ArithOp::Add, low, int(1)))), max("count", col(n + 1))];
+    let found = Node::Aggregate { keys: keep.clone(), aggs, input: numbered.into() };
+    let (low, high) = (col(n), col(n + 1));
+    let exact = arith(ArithOp::Mul, arith(ArithOp::Div, before(col(n + 2)), whole()), whole());
+    let rest = || arith(ArithOp::Sub, before(col(n + 2)), exact.clone());
+    let part = arith(ArithOp::Div, build::to_f64(rest()), build::float(share.whole as f64));
+    let between = arith(ArithOp::Add, low.clone(), arith(ArithOp::Mul, arith(ArithOp::Sub, high.clone(), low.clone()), part));
+    // Two infinities have no difference.
+    let hit = or(cmp(CmpOp::Eq, rest(), int(0)), cmp(CmpOp::Eq, low.clone(), high));
+    let exprs = keep.into_iter().chain([(name, if_else(hit, low, between))]).collect();
+    Node::Project { exprs, input: found.into() }
+}
+
+fn together(mut nodes: Vec<Node>) -> Node {
+    if nodes.len() == 1 { nodes.remove(0) } else { Node::Union { inputs: nodes } }
+}
+
 fn columns_in_order(names: Vec<String>) -> Vec<(String, Expr)> {
     names.into_iter().enumerate().map(|(i, n)| (n, build::col(i))).collect()
 }
@@ -570,7 +651,7 @@ impl Compiler<'_> {
     }
 
     /// Give the columns of all parts common types and the names of the first part.
-    fn union(&mut self, pos: usize, parts: &[Select], distinct: usize, parent: Option<&Scope>) -> Res<Relation> {
+    fn aligned(&mut self, pos: usize, parts: &[Select], what: &str, parent: Option<&Scope>) -> Res<(Vec<Node>, Columns)> {
         let mut all = Vec::new();
         for s in parts {
             self.spend(pos, 1)?;
@@ -578,7 +659,7 @@ impl Compiler<'_> {
         }
         let width = all[0].columns.len();
         if let Some(r) = all.iter().find(|r| r.columns.len() != width) {
-            return semantic(pos, format!("the parts of a UNION have {width} and {} columns", r.columns.len()));
+            return semantic(pos, format!("the parts of {what} have {width} and {} columns", r.columns.len()));
         }
         self.spend(pos, width * all.len())?;
         let of = |r: &Relation, c: usize| {
@@ -601,8 +682,12 @@ impl Compiler<'_> {
             let same = r.hidden == 0 && exprs.iter().enumerate().all(|(i, (_, e))| *e == build::col(i));
             nodes.push(if same { r.node } else { Node::Project { exprs, input: r.node.into() } });
         }
+        Ok((nodes, columns))
+    }
+
+    fn union(&mut self, pos: usize, parts: &[Select], distinct: usize, parent: Option<&Scope>) -> Res<Relation> {
+        let (mut nodes, columns) = self.aligned(pos, parts, "a UNION", parent)?;
         let names = || columns.iter().map(|(n, _)| n.clone()).collect();
-        let together = |mut nodes: Vec<Node>| if nodes.len() == 1 { nodes.remove(0) } else { Node::Union { inputs: nodes } };
         if distinct > 0 {
             let rest = nodes.split_off(distinct);
             let keys = columns_in_order(names());
@@ -610,6 +695,52 @@ impl Compiler<'_> {
             nodes.extend(rest);
         }
         Ok(Relation { node: together(nodes), columns, hidden: 0, untyped: vec![] })
+    }
+
+    /// INTERSECT and EXCEPT. All rows go into one grouping, which also takes NULLs as equal, with the
+    /// number of their part. Equal rows of one part are numbered for ALL, so that each has its counterpart.
+    fn compared(&mut self, pos: usize, parts: &[Select], except: bool, all: bool, parent: Option<&Scope>) -> Res<Relation> {
+        let (mut nodes, columns) = self.aligned(pos, parts, if except { "an EXCEPT" } else { "an INTERSECT" }, parent)?;
+        let width = columns.len();
+        self.spend(pos, width * nodes.len())?;
+        let mut names: Vec<_> = columns.iter().map(|(n, _)| n.clone()).collect();
+        let extra = unused(&names, 4);
+        if except {
+            let rest = nodes.split_off(1);
+            nodes.push(together(rest));
+        }
+        if all {
+            let partition: Vec<_> = (0..width).collect();
+            let number = Windowed { name: extra[0].clone(), func: WindowFunc::RowNumber, arg: None };
+            nodes = nodes.into_iter().map(|n| n.window(&partition, vec![], vec![number.clone()])).collect();
+            names.push(extra[0].clone());
+        }
+        let count = nodes.len();
+        let part = names.len();
+        let tagged = |(i, n): (usize, Node)| {
+            let mut exprs = columns_in_order(names.clone());
+            exprs.push((extra[1].clone(), build::int(i as i64)));
+            Node::Project { exprs, input: n.into() }
+        };
+        let mut node = together(nodes.into_iter().enumerate().map(tagged).collect());
+        let keys = columns_in_order(names.clone());
+        let find = |name: &String, func| Aggregate { name: name.clone(), func, arg: Some(build::col(part)) };
+        let (aggs, keep) = if except {
+            (vec![find(&extra[2], AggFunc::Max)], build::cmp(CmpOp::Eq, build::col(part), build::int(0)))
+        } else if count == 2 {
+            let aggs = vec![find(&extra[2], AggFunc::Min), find(&extra[3], AggFunc::Max)];
+            (aggs, build::cmp(CmpOp::Lt, build::col(part), build::col(part + 1)))
+        } else {
+            let mut keys = keys.clone();
+            keys.push((extra[1].clone(), build::col(part)));
+            node = Node::Aggregate { keys, aggs: vec![], input: node.into() };
+            let aggs = vec![Aggregate { name: extra[2].clone(), func: AggFunc::Count, arg: None }];
+            (aggs, build::cmp(CmpOp::Eq, build::col(part), build::int(count as i64)))
+        };
+        node = Node::Aggregate { keys, aggs, input: node.into() }.filter(keep);
+        names.truncate(width);
+        node = Node::Project { exprs: columns_in_order(names), input: node.into() };
+        Ok(Relation { node, columns, hidden: 0, untyped: vec![] })
     }
 
     /// A scan of what a recursive definition has computed.
@@ -748,7 +879,7 @@ impl Compiler<'_> {
         let repeats = !grouped || (0..keys.len()).any(|i| !outputs.iter().any(|o| o.bound.expr == build::col(i)));
         if grouped {
             if keys.is_empty() && aggs.is_empty() {
-                aggs.push((Func::Plain(AggFunc::Count), None, Type::Int64));
+                aggs.push((Func::Plain(AggFunc::Count), vec![], Type::Int64));
             }
             let names = (0..keys.len()).map(|i| format!("k{i}")).chain((0..aggs.len()).map(|i| format!("a{i}"))).collect();
             rows = Rows { node: self.grouping(s, keys, aggs, scope, rows.node)?, names };
@@ -848,25 +979,35 @@ impl Compiler<'_> {
         // Each part has the keys and then some of the aggregates.
         let mut parts: Vec<(Node, Vec<usize>)> = Vec::new();
         let (mut plain, mut at) = (Vec::new(), Vec::new());
-        let mut distinct = Vec::new();
-        for (i, (func, arg, _)) in aggs.into_iter().enumerate() {
+        let mut others = Vec::new();
+        for (i, (func, mut args, ty)) in aggs.into_iter().enumerate() {
             if let Func::Plain(func) = func {
-                plain.push(Aggregate { name: format!("a{i}"), func, arg });
+                plain.push(Aggregate { name: format!("a{i}"), func, arg: args.pop() });
                 at.push(i);
             } else {
-                distinct.push((i, arg.expect("the parser requires an argument")));
+                others.push((i, func, args, ty));
             }
         }
-        let copies = distinct.len() + usize::from(!plain.is_empty() || distinct.is_empty());
+        let copies = others.len() + usize::from(!plain.is_empty() || others.is_empty());
         if copies > 1 {
             let pos = s.items.iter().map(|i| match i { Item::Star { pos, .. } => *pos, Item::Expr { ast, .. } => ast.pos });
             self.spend(pos.min().unwrap_or(0), node_weight(&input).saturating_mul(copies))?;
         }
-        for (i, arg) in distinct {
-            let by_value = own_keys.iter().cloned().chain([("value".to_string(), arg)]).collect();
-            let count = Aggregate { name: format!("a{i}"), func: AggFunc::Count, arg: Some(build::col(keys.len())) };
-            let values = Node::Aggregate { keys: by_value, aggs: vec![], input: input.clone().into() };
-            let node = Node::Aggregate { keys: key_columns.clone(), aggs: vec![count], input: values.into() };
+        for (i, func, mut args, ty) in others {
+            let name = format!("a{i}");
+            let node = match func {
+                Func::Distinct(func) => {
+                    let by_value = own_keys.iter().cloned().chain([("value".to_string(), args.remove(0))]).collect();
+                    let over = Aggregate { name, func, arg: Some(build::col(keys.len())) };
+                    let values = Node::Aggregate { keys: by_value, aggs: vec![], input: input.clone().into() };
+                    Node::Aggregate { keys: key_columns.clone(), aggs: vec![over], input: values.into() }
+                }
+                Func::Quantile(share) => quantile(&own_keys, (args.remove(0), ty), share, name, input.clone()),
+                _ => {
+                    let value = args.remove(0);
+                    best(&own_keys, (value, ty), func, args.pop(), name, input.clone())
+                }
+            };
             parts.push((node, vec![i]));
         }
         if parts.is_empty() || !plain.is_empty() {
@@ -968,6 +1109,7 @@ impl Compiler<'_> {
         let mut rel = match &src.input {
             Input::Subquery(s) => self.select(s, scope.parent)?,
             Input::Union { parts, distinct } => self.union(src.pos, parts, *distinct, scope.parent)?,
+            Input::Compared { parts, except, all } => self.compared(src.pos, parts, *except, *all, scope.parent)?,
             Input::Recursive(r) => self.recursion(src.pos, r)?,
             Input::Working(number) => self.computed(*number),
             Input::Table(t) => {
@@ -1375,7 +1517,7 @@ impl Compiler<'_> {
         self.copies(pos, &value, 4)?;
         let n = own.len();
         // Where nothing matches there is no group, but a count is 0.
-        let counts: Vec<_> = aggs.iter().map(|(f, ..)| matches!(f, Func::CountDistinct | Func::Plain(AggFunc::Count))).collect();
+        let counts: Vec<_> = aggs.iter().map(|(f, ..)| matches!(f, Func::Distinct(AggFunc::Count) | Func::Plain(AggFunc::Count))).collect();
         let expr = replace_columns(value.expr, &|i| match counts[i] {
             true => build::if_else(build::is_null(build::col(n + i)), build::int(0), build::col(n + i)),
             false => build::col(n + i),
@@ -1906,7 +2048,7 @@ impl Compiler<'_> {
             Kind::Exists(_) | Kind::InSelect(..) => {
                 return unsupported(pos, "EXISTS or IN with a subquery anywhere but as a whole part of WHERE, joined by AND");
             }
-            Kind::Aggregate(func, arg) => self.aggregate(pos, *func, arg.as_deref(), ctx)?,
+            Kind::Aggregate(func, arg) => self.aggregate(pos, *func, arg, ctx)?,
             Kind::Window(_) => match self.values.get(&pos).cloned() {
                 Some(b) => {
                     self.spend(pos, b.size)?;
@@ -2048,7 +2190,7 @@ impl Compiler<'_> {
         choose(pos, conditions, results)
     }
 
-    fn aggregate(&mut self, pos: usize, func: Func, arg: Option<&Ast>, ctx: &mut Context) -> Res<Bound> {
+    fn aggregate(&mut self, pos: usize, func: Func, args: &[Ast], ctx: &mut Context) -> Res<Bound> {
         let (scope, keys, aggs) = match ctx {
             Context::Groups { scope, keys, aggs } => (*scope, keys.len(), aggs),
             Context::Both { .. } => return semantic(pos, "aggregates are not allowed in WHERE"),
@@ -2056,23 +2198,35 @@ impl Compiler<'_> {
                 return semantic(pos, format!("aggregates are not allowed in {clause}"));
             }
         };
-        let arg = match arg {
-            None => None,
-            Some(a) => {
-                let mut rows = Context::Rows { scope, tables: scope.tables.len(), clause: "an aggregate" };
-                let b = self.bind(a, &mut rows)?;
-                Some(typed(a.pos, b)?)
-            }
-        };
+        let mut bound = Vec::new();
+        for a in args {
+            let mut rows = Context::Rows { scope, tables: scope.tables.len(), clause: "an aggregate" };
+            let b = self.bind(a, &mut rows)?;
+            bound.push(typed(a.pos, b)?);
+        }
         self.spend(pos, 1 + aggs.len() / 4)?;
-        let mut add = |func: Func, arg: Option<Expr>, ty: Type| {
-            let i = aggs.iter().position(|(f, a, _)| *f == func && same(a, &arg)).unwrap_or_else(|| {
-                aggs.push((func, arg, ty));
+        let mut add = |func: Func, args: Vec<Expr>, ty: Type| {
+            let i = aggs.iter().position(|(f, a, _)| *f == func && same(a, &args)).unwrap_or_else(|| {
+                aggs.push((func, args, ty));
                 aggs.len() - 1
             });
             Bound { expr: build::col(keys + i), ty: Some(ty), fallible: false, size: 1, param: None }
         };
-        self.aggregate_of(pos, func, arg, &mut add)
+        match func {
+            Func::Quantile(Share { between: true, .. }) => {
+                let x = bound.remove(0);
+                if !is_number(&x) {
+                    let m = format!("cannot interpolate between two values of type {}; QUANTILE_DISC(x, 0.5) takes one of them", x.ty.expect("typed"));
+                    return semantic(pos, m);
+                }
+                Ok(add(func, vec![to_f64(x).expr], Type::Float64))
+            }
+            Func::ArgMax | Func::ArgMin | Func::Mode | Func::Quantile(_) => {
+                let ty = bound[0].ty.expect("typed");
+                Ok(add(func, bound.into_iter().map(|b| b.expr).collect(), ty))
+            }
+            _ => self.aggregate_of(pos, func, bound.pop(), &mut |f, arg, ty| add(f, arg.into_iter().collect(), ty)),
+        }
     }
 
     /// An aggregate of `arg` made of those that `add` can compute.
@@ -2090,16 +2244,17 @@ impl Compiler<'_> {
             _ => Ok(()),
         };
         Ok(match (func, arg) {
-            (Func::Avg, Some(x)) => {
+            (Func::Avg | Func::AvgDistinct, Some(x)) => {
                 numeric(&x)?;
                 self.copies(pos, &x, 2)?;
-                let count = add(Func::Plain(AggFunc::Count), Some(x.expr.clone()), Type::Int64);
+                let of = |f| if func == Func::Avg { Func::Plain(f) } else { Func::Distinct(f) };
+                let count = add(of(AggFunc::Count), Some(x.expr.clone()), Type::Int64);
                 let (x, scale) = match x.ty {
                     Some(Type::Float64) => (x, 0),
                     Some(Type::Decimal(scale)) => (to_f64(Bound { ty: Some(Type::Int64), ..x }), scale),
                     _ => (to_f64(x), 0),
                 };
-                let sum = add(Func::Plain(AggFunc::Sum), Some(x.expr), Type::Float64);
+                let sum = add(of(AggFunc::Sum), Some(x.expr), Type::Float64);
                 let mut count = to_f64(count);
                 if scale > 0 {
                     count = arith(pos, ArithOp::Mul, count, literal(Value::Float64(decimal::power(scale) as f64)))?;
@@ -2107,14 +2262,14 @@ impl Compiler<'_> {
                 // For no input the sum is NULL, and so is the quotient.
                 arith(pos, ArithOp::Div, sum, count)?
             }
-            (Func::Plain(f), Some(x)) => {
+            (Func::Plain(f) | Func::Distinct(f), Some(x)) => {
                 if f == AggFunc::Sum {
                     numeric(&x)?;
                 }
                 let ty = if f == AggFunc::Count { Type::Int64 } else { x.ty.expect("typed") };
                 add(func, Some(x.expr), ty)
             }
-            (Func::CountDistinct, Some(x)) => add(func, Some(x.expr), Type::Int64),
+            (_, Some(_)) => unreachable!("not made of others"),
             (_, None) => add(Func::Plain(AggFunc::Count), None, Type::Int64),
         })
     }

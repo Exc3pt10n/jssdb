@@ -29,14 +29,17 @@ SELECT [DISTINCT] expr [[AS] name], *, table.*
 FROM table [[AS] name [(column, ...)]] | (SELECT ...) [[AS] name [(column, ...)]]
 , ... | CROSS JOIN ... | [INNER] JOIN ... ON condition | LEFT | RIGHT | FULL [OUTER] JOIN ... ON condition
 WHERE, GROUP BY, HAVING
-UNION [ALL] SELECT ...
+UNION | INTERSECT | EXCEPT [ALL] SELECT ...
 ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...
 LIMIT n [OFFSET m]
 ```
 
 - Operators, loosest first: `OR`; `AND`; `NOT`; `IS [NOT] NULL`, `IS [NOT] TRUE`, `IS [NOT] FALSE`; `= <> != < <= > >=`;
   `[NOT] BETWEEN`, `[NOT] IN (literals)`, `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`, `[NOT] LIKE 'pattern'`, `[NOT] ILIKE 'pattern'`; `+ -`; `* /`; unary `-`.
-- `COUNT(*)`, `COUNT`, `COUNT(DISTINCT x)`, `SUM`, `MIN`, `MAX`, `AVG`.
+- `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each also with `DISTINCT`, and `COUNT_IF(c)`, `BOOL_AND(c)`, `BOOL_OR(c)`.
+- `MODE(x)`, the most frequent value; `ARG_MAX(x, y)` and `ARG_MIN(x, y)`, also `MAX_BY` and `MIN_BY`, the x where y is largest or smallest; `ANY_VALUE(x)`.
+- `MEDIAN(x)`, `QUANTILE_CONT(x, 0.9)`, `QUANTILE_DISC(x, 0.9)` and `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)`, `PERCENTILE_DISC` likewise.
+- `aggregate(...) FILTER (WHERE condition)` for all of them.
 - Dates and timestamps: `DATE '2013-07-14'`, `TIMESTAMP '2013-07-14 20:38:47'`,
   `EXTRACT(SECOND | MINUTE | HOUR | DAY | MONTH | YEAR FROM t)`, `DATE_TRUNC('second' | 'minute' | 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year', t)`,
   `DATE_DIFF('unit', a, b)`, also `DATEDIFF`, with the same units: how many of them begin after `a` and up to `b`, so it is 1 hour from 9:59 to 10:01, and only for `week` how often seven days have passed,
@@ -71,8 +74,8 @@ LIMIT n [OFFSET m]
   with `UNION ALL` such a query fails after 10,000 rounds.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
-Everything else is an error. Notably missing: `DISTINCT ON`, `INTERSECT`, `EXCEPT`, other window functions and frames, other scalar
-functions, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`, which only [clients of PostgreSQL](postgres.md) can use.
+Everything else is an error. Notably missing: `DISTINCT ON`, other window functions and frames, other scalar
+functions, standard deviations, aggregates that collect values such as `STRING_AGG`, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`, which only [clients of PostgreSQL](postgres.md) can use.
 Tables can be written as `public.name`, but there are no other schemas.
 
 ## INSERT
@@ -372,6 +375,16 @@ total overflows, where DuckDB widens to 128 bits.
 aggregates or a second such count, each gets a grouping of its own and joins put them together, so the
 input is read once for each.
 
+**MODE, ARG_MAX and ARG_MIN** pass over rows in which one of their arguments is NULL. If several values fit, they give the smallest of them, so that
+results do not change from run to run; DuckDB gives the one it finds first. `ANY_VALUE` is always the smallest.
+
+**MEDIAN and QUANTILE_CONT** take numbers, interpolate between the two nearest values and give an f64, for decimals too. `QUANTILE_DISC` takes one
+of the values, of any type: the first one up to which the given share of all lies. The share is a literal from 0 to 1 with at most 6 decimal
+places. These sort the values of each group, which is much slower than other aggregates: 0.9 s for 3M rows on 4 cores.
+
+**FILTER** computes nothing for the rows that it leaves out, so `SUM(a / b) FILTER (WHERE b <> 0)` is safe. `COUNT_IF` is 0 without rows, in DuckDB it is NULL.
+Each `DISTINCT`, mode, quantile, `ARG_MAX` or `ARG_MIN` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function.
+
 **SELECT DISTINCT** groups by all output columns, so NULLs count as equal. It applies after `GROUP BY` and `HAVING` and before
 `LIMIT`. `ORDER BY` can then use only what is selected.
 
@@ -379,6 +392,12 @@ input is read once for each.
 the results of a `CASE` do; a plain `NULL` adopts that of the others. Parts are joined from left to right, so `UNION`
 drops repeated rows of everything before it, and a later `UNION ALL` adds its rows whatever they are. `ORDER BY` and `LIMIT` at the end
 apply to the whole and know only its output columns. A part in parentheses can have its own.
+
+**INTERSECT** keeps the rows that are in every part, **EXCEPT** those of the first part that are in no other one. NULLs count
+as equal, so this is also the short way to compare two tables. Each row comes once. With `ALL`, a row that is a times on the left and b times
+on the right comes min(a, b) times from `INTERSECT ALL` and a - b times from `EXCEPT ALL`. Types and names are found as for
+`UNION`. `INTERSECT` binds tighter than the other two, which go from left to right. All parts are grouped
+together, and `ALL` sorts each one before, which took four times as long with 3M rows in each of two parts.
 
 **GROUP BY** takes an expression, a position, or an output alias. A bare name that is both
 a column and the alias of a different expression is rejected as ambiguous.
