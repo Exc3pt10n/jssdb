@@ -39,8 +39,26 @@ runs:
         file=$(packaging/release.sh previous .zip "$RUNNER_TEMP/previous")
         echo "file=$file" | tee -a "$GITHUB_OUTPUT"
 
+    # Until a version is published, a setup of the commit that the draft of 0.2.0 was made from stands for it.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: steps.previous.outputs.file == ''
+      id: draft
+      with:
+        path: C:\draft
+        key: windows-setup-draft-0860ae45fe4d994f9fccc6e382fc4de453716544
+
+    - name: Build the setup of the draft
+      if: steps.previous.outputs.file == '' && steps.draft.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        git fetch -q --depth 1 origin 0860ae45fe4d994f9fccc6e382fc4de453716544:refs/heads/draft
+        New-Item -ItemType Directory C:\draft-build, C:\draft | Out-Null
+        wsl -d Ubuntu-24.04 -u root -- bash packaging/windows/wsl.sh build /mnt/c/draft-build draft
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+        Compress-Archive C:\draft-build\JSSDB-Setup-*.exe C:\draft\setup.zip
+
     - name: Install, start, report, update, uninstall
       shell: pwsh
       env:
-        PREVIOUS: ${{ steps.previous.outputs.file }}
+        PREVIOUS: ${{ steps.previous.outputs.file || 'C:\draft\setup.zip' }}
       run: packaging/windows/test-setup.ps1 C:\setup $env:PREVIOUS

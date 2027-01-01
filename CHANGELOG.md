@@ -2,6 +2,10 @@
 
 Was sich für Nutzer und Betreiber ändert, die neueste Version zuerst. Was die Nummern bedeuten und was bei einem Update sicher ist: [Versionen und Updates](docs/handbuch/versionen.md).
 
+## 0.3.0
+
+Noch in Arbeit, bisher ohne Änderungen für Nutzer oder Betreiber.
+
 ## 0.2.0
 
 Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup vom 31. Dezember 2026 (`0.1.0`, Stand 873244d9b1).
