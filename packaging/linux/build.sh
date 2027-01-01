@@ -3,23 +3,25 @@
 #
 # Needs Docker, Python and Rust with the target x86_64-unknown-linux-gnu, which is used inside a container of Debian 10.
 # A program runs with the version of glibc it was linked with or a newer one; that container has 2.28, as Red Hat 8 does.
-# JSSDB_PROGRAM=FILE takes a program that is there already, for trials with other versions.
+# For trials with other versions, packed with the script of this one: JSSDB_SOURCE=DIR takes the program from another
+# clone, and JSSDB_PROGRAM=FILE one that is there already. Never share CARGO_TARGET_DIR between two clones.
 set -euo pipefail
 
 out=$(mkdir -p "$1" && cd "$1" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
+source=${JSSDB_SOURCE:-$root}
 target=x86_64-unknown-linux-gnu
 build=${CARGO_TARGET_DIR:-$root/target}/linux-package
 cd "$root"
 
 program=${JSSDB_PROGRAM:-}
 if [[ -z $program ]]; then
-  cargo fetch --locked --target $target
+  (cd "$source" && cargo fetch --locked --target $target)
   mkdir -p "$build"
   # No network: all sources are fetched. Nothing but the build folder can be written.
   docker run --rm --network none --user "$(id -u):$(id -g)" \
-    -v "$root:/src:ro" -v "$(rustc --print sysroot):/rust:ro" -v "${CARGO_HOME:-$HOME/.cargo}/registry:/cargo/registry:ro" -v "$build:/target" \
+    -v "$source:/src:ro" -v "$(rustc --print sysroot):/rust:ro" -v "${CARGO_HOME:-$HOME/.cargo}/registry:/cargo/registry:ro" -v "$build:/target" \
     -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e PATH=/rust/bin:/usr/bin:/bin -e HOME=/tmp \
     -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
     -w /src buildpack-deps:buster cargo build --release --locked --offline -p jssdb-cli
@@ -32,7 +34,7 @@ if [[ $(printf '%s\n' GLIBC_2.28 "$glibc" | sort -V | tail -n 1) != GLIBC_2.28 ]
   exit 1
 fi
 version=$("$program" version)
-[[ $version =~ ^jssdb\ ([0-9.]+)\ \((([0-9a-f]+),\ [0-9-]+.*)\) ]] || { echo "unexpected: $version" >&2; exit 1; }
+[[ $version =~ ^jssdb\ ([0-9.]+)\ \((([0-9a-f]+),\ .*)\) ]] || { echo "unexpected: $version" >&2; exit 1; }
 number=${BASH_REMATCH[1]} built=${BASH_REMATCH[2]} commit=${BASH_REMATCH[3]}
 if [[ $built == *changed* && -z ${ALLOW_CHANGED:-} ]]; then
   echo "there are changes that are not committed; ALLOW_CHANGED=1 builds anyway" >&2
