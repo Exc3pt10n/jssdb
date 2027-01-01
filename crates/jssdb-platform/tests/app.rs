@@ -77,6 +77,46 @@ const SALES: &str = "\u{feff}Buchungsdatum;Produkt-Nr;Produktname;Region;Menge;U
 08.02.2027;0020;Mutter;Nord;1;1,60
 ";
 
+#[test]
+fn a_proposal_multiplies_quantity_and_price_and_leaves_planning_to_whoever_asks() {
+    let f = Folder::new("product");
+    f.write("Online Verkäufe.csv", "Beleg-Nr;Artikel-Nr;Datum;Menge;Einzelpreis (€);Land\nR1;A1;01.12.2026;3;2,55;DE\nR1;A2;01.12.2026;1;3,005;DE\nR2;A1;03.01.2027;-3;2,55;FR\n");
+    let out = f.ok(&["vorschlag", "@p", "@Online Verkäufe.csv"]);
+    assert!(out.contains("'betrag' ergänzt: menge mal einzelpreis"), "{out}");
+    assert!(out.contains("Eine Planung ist nicht dabei") && out.contains("\n    planung: online_verkaeufe_planung\n"), "{out}");
+    assert!(!f.0.join("p/planungen").exists());
+    assert!(f.read("p/berichte/online_verkaeufe_bericht.yaml").contains("titel: \"Online Verkäufe nach "));
+    f.ok(&["ausfuehren", "@p"]);
+    assert_eq!(f.query("SELECT betrag FROM online_verkaeufe ORDER BY betrag"), ["-7.650", "3.005", "7.650"]);
+
+    // What is there already, prices of everything, and two that fit.
+    for (name, head) in [("a", "Menge;Preis;Umsatz"), ("b", "Menge;Gesamtpreis;Land"), ("c", "Menge;Preis;Listenpreis")] {
+        f.write(&format!("{name}.csv"), format!("Nr;{head}\n1;2;3,5;7\n2;3;4,5;13,5\n"));
+        let out = f.ok(&["vorschlag", &format!("@{name}"), &format!("@{name}.csv"), "--name", "verkauf"]);
+        assert!(!out.contains("ergänzt: menge"), "{out}");
+    }
+}
+
+#[test]
+fn a_planning_can_be_turned_off() {
+    let f = sales();
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    let file = "p/planungen/absatz_planung.yaml";
+    f.write(file, &(f.read(file) + "aktiv: nein\n"));
+    f.ok(&["pruefen", "@p"]);
+    assert!(f.ok(&["katalog", "@p"]).contains("Versionen: plan; abgeschaltet"));
+    let off = Project::read(&f.0.join("p")).unwrap().0;
+    for (p, open) in [(&p, true), (&off, false)] {
+        let rights = rights_of(p, &["alles".into()]);
+        for reach in [rights.planning(p, "absatz_planung"), rights.change(p, "absatz_planung")] {
+            assert_eq!(reach == Reach::All, open);
+        }
+        assert!(!rights.approve(p, "absatz_planung") || open);
+    }
+    f.change(file, "aktiv: nein", "aktiv: vielleicht");
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("absatz_planung.yaml:7: 'aktiv' kann nicht 'vielleicht' sein"));
+}
+
 const TICKETS: &str = "ticket_id,opened,priority,agent,minutes,solved
 1,2027-01-03,high,Kim,30,true
 2,2027-01-03,low,Kim,12,true
@@ -87,7 +127,7 @@ const TICKETS: &str = "ticket_id,opened,priority,agent,minutes,solved
 fn sales() -> Folder {
     let f = Folder::new("sales");
     f.write("Absatz.csv", SALES);
-    f.ok(&["vorschlag", "@p", "@Absatz.csv"]);
+    f.ok(&["vorschlag", "@p", "@Absatz.csv", "--mit-planung"]);
     f
 }
 
@@ -372,7 +412,7 @@ fn all_mistakes_are_reported_with_file_and_line() {
     for part in [
         "tabellen/absatz.yaml:3: unbekannte Angabe 'schlussel', meinst du 'schluessel'?",
         "umrechnungen/absatz.sql:5: SQL: ",
-        "berichte/absatz_bericht.yaml:3: das Merkmal 'produktnam' gibt es dort nicht, meinst du 'produktname'?",
+        "berichte/absatz_bericht.yaml:4: das Merkmal 'produktnam' gibt es dort nicht, meinst du 'produktname'?",
         "sichten/x.yaml:2: Rohdaten gehören nicht in eine Sicht",
         "sichten/x.yaml:2: die Tabelle 'absaz' gibt es nicht, meinst du 'absatz'?",
         "tabellen/kaputt.yaml:",
@@ -1294,7 +1334,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let ours = format!("{host}Origin: http://{addr}\r\nX-JSSDB: 1\r\n");
     let mask = "/api/planung?name=absatz_planung&version=plan";
     assert!(ask("GET", "/", &host, "").contains("<html data-farben=\"blau\" lang=\"de\">"));
-    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","titel":"absatz_planung","versionen":["plan"],"szenarien":{},"aendern":true,"uebernehmen":true,"funktionen":[]}"#));
+    assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","titel":"Planung Absatz","versionen":["plan"],"szenarien":{},"aendern":true,"uebernehmen":true,"funktionen":[]}"#));
     let report = ask("GET", "/api/bericht?name=absatz_bericht", &host, "");
     assert!(report.contains(r#""110""#), "{report}");
     assert!(ask("POST", "/api/uebernehmen", &ours, "name=absatz_planung&version=plan").contains("200 OK"));
@@ -1768,7 +1808,7 @@ fn files_stay_the_same_deliveries_when_the_model_reads_their_names_differently()
 fn months_side_by_side_become_rows() {
     let f = Folder::new("months");
     f.write("Kosten_2026.csv", "Stelle;Art;Jan;Feb;Mrz;Summe\nK1;Miete;1.000,50;2,00;;1.002,50\nK2;Lohn;3,00;4,00;5,00;12,00\n");
-    let out = f.ok(&["vorschlag", "@p", "@Kosten_2026.csv"]);
+    let out = f.ok(&["vorschlag", "@p", "@Kosten_2026.csv", "--mit-planung"]);
     assert!(out.contains("Das Jahr 2026 kommt aus dem Namen"), "{out}");
     let again = f.ok(&["vorschlag", "@q", "@Kosten_2026.csv"]) + &f.ok(&["vorschlag", "@q", "@Kosten_2026.csv", "--name", "zwei"]);
     assert!(again.contains("dieselben Spalten wie die Tabelle 'kosten_roh'"), "{again}");
@@ -1788,7 +1828,7 @@ fn months_side_by_side_become_rows() {
 
     // With the years in the headings, and without any.
     f.write("Plan.csv", "Ort,01.2026,02.2026,01.2027\nA,1,2,3\n");
-    f.ok(&["vorschlag", "@q", "@Plan.csv"]);
+    f.ok(&["vorschlag", "@q", "@Plan.csv", "--mit-planung"]);
     let raw = f.read("q/tabellen/plan_roh.yaml");
     assert!(raw.contains("\"01.2026\": 202601, \"02.2026\": 202602, \"01.2027\": 202701"), "{raw}");
     f.ok(&["ausfuehren", "@q"]);
@@ -5147,7 +5187,7 @@ fn lists_with_sizes_describe_things() {
     f.write("Wohnungen.csv", format!("Wohnung;Haus;Zimmer;Wohnfläche m²\n{flats}"));
     f.write("Haeuser.csv", "Haus;Name;Baujahr\nH0;Am Markt;1998\nH1;Am Tor;2004\nH2;Am Wall;1971\n");
     // More values than a table shows well are still better than no report.
-    f.ok(&["vorschlag", "@p", "@Mieten.csv"]);
+    f.ok(&["vorschlag", "@p", "@Mieten.csv", "--mit-planung"]);
     assert!(f.read("p/berichte/mieten_bericht.yaml").contains("zeilen: [wohnung]\nspalten: monat\n"));
     assert!(f.0.join("p/planungen/mieten_planung.yaml").exists());
     let out = f.ok(&["vorschlag", "@p", "@Wohnungen.csv"]);

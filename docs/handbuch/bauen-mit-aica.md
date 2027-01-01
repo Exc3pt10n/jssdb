@@ -48,9 +48,9 @@ JSSDB errät Typen, Merkmale und Schlüssel aus den Werten. Was sich daraus nich
 
 ### 3. Verbinden und zeigen
 
-Der Vorschlag legt für die Kosten eine eigene Sicht, einen Bericht und eine Planung an. Hier sollen Umsatz und Kosten aber in denselben Bericht. Also kommen die Kosten in die vorhandene Sicht, und die drei Dateien sind überflüssig:
+Der Vorschlag legt für die Kosten eine eigene Sicht und einen Bericht an. Hier sollen Umsatz und Kosten aber in denselben Bericht. Also kommen die Kosten in die vorhandene Sicht, und die zwei Dateien sind überflüssig:
 
-<!-- löschen: sichten/kosten_sicht.yaml berichte/kosten_bericht.yaml planungen/kosten_planung.yaml -->
+<!-- löschen: sichten/kosten_sicht.yaml berichte/kosten_bericht.yaml -->
 
 ```yaml
 # sichten/vertrieb.yaml

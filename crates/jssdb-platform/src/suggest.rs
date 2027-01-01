@@ -25,6 +25,8 @@ pub struct Suggestion {
     /// Files of the project that get more lines.
     pub changes: Vec<Addition>,
     pub questions: Vec<String>,
+    /// A planning that is possible. Only whoever asks for it gets it.
+    pub planning: Option<(String, String)>,
     /// What to propose if the project does not work with the changes.
     pub otherwise: Option<Box<Suggestion>>,
 }
@@ -158,6 +160,36 @@ fn shown(heading: &str) -> String {
         Some(c) if is_name(text) => c.to_uppercase().to_string() + &text[1..].replace('_', " "),
         _ => text.into(),
     }
+}
+
+/// What a table is called in titles: as somebody has named its file, if the table has its name from there.
+fn title(name: &str, stem: &str) -> String {
+    let own = name_of(stem);
+    let (own, stem) = match series(&own) {
+        Some((start, _)) => (start.trim_end_matches('_'), stem.trim_end_matches(|c: char| !c.is_alphabetic())),
+        None => (own.as_str(), stem),
+    };
+    let text = stem.replace(['_', '-'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut letters = text.chars();
+    match letters.next() {
+        Some(c) if own == name => c.to_uppercase().to_string() + letters.as_str(),
+        _ => shown(name),
+    }
+}
+
+/// Columns whose product is an amount that the file does not have itself: a quantity and the price of one piece.
+fn product<'a>(measures: &[&'a Column]) -> Option<(&'a Column, &'a Column)> {
+    let has = |c: &Column, starts: &[&str], ends: &[&str]| c.raw.split('_').any(|p| starts.iter().any(|s| p.starts_with(s)) || ends.iter().any(|e| p.ends_with(e)));
+    let only = |mut all: Vec<&'a Column>| all.pop().filter(|_| all.is_empty());
+    let (prices, others): (Vec<_>, Vec<_>) = measures.iter().copied().partition(|c| has(c, &[], &["preis", "price"]));
+    let (pieces, others): (Vec<_>, Vec<_>) = others.into_iter().partition(|c| has(c, &["stueck", "stk", "anzahl"], &["menge", "anzahl", "stueck", "quantity", "qty"]));
+    // The price of all pieces, or an amount that is there already.
+    let whole = ["gesamt", "total", "summe", "sum"];
+    let amounts = ["betrag", "umsatz", "erloes", "wert", "summe", "gesamt", "total", "amount", "revenue", "sales", "value", "kosten", "cost"];
+    if others.iter().any(|c| has(c, &amounts, &amounts)) {
+        return None;
+    }
+    Some((only(pieces)?, only(prices).filter(|c| !has(c, &whole, &whole))?))
 }
 
 /// `name`, or with a number behind it if it is taken.
@@ -474,7 +506,7 @@ pub fn suggest(p: &Project, name: &str, file: &str, sheet: Option<String>, look:
     if let Some(s) = widen(p, name, file, look)? {
         return Ok(s);
     }
-    propose(p, name, |questions| {
+    propose(p, name, &title(name, look.stem()), |questions| {
         let (format, part, mut records) = detect(file, sheet, look, questions)?;
         questions.extend(only_some(look, records.len()));
         if let Some((known, t)) = same_columns(p, &records[0]) {
@@ -643,7 +675,7 @@ fn same_columns<'a>(p: &'a Project, head: &Record) -> Option<(&'a String, &'a Ta
 /// Propose a model for a table of a source.
 pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, String> {
     let file = format!("abfragen/{name}_roh.sql");
-    propose(p, name, |questions| {
+    propose(p, name, &shown(name), |questions| {
         if s.rows.is_empty() && s.table.key.is_empty() {
             return Err("die Tabelle ist leer und hat keinen Primärschlüssel, daraus lässt sich nichts ableiten".into());
         }
@@ -669,7 +701,7 @@ pub fn suggest_table(p: &Project, name: &str, s: Sample) -> Result<Suggestion, S
 
 /// A model for the messages of a stream, of which some are here.
 pub fn suggest_stream(p: &Project, name: &str, (source, topic): (&str, &str), messages: &[Message], key: Option<Vec<String>>) -> Result<Suggestion, String> {
-    propose(p, name, |questions| {
+    propose(p, name, &shown(name), |questions| {
         let sample = stream::sample(messages)?;
         if sample.others > 0 {
             questions.push(format!("{} von {} Nachrichten sehen anders aus als die übrigen und würden aussortiert. Gehören sie dazu?", sample.others, messages.len()));
@@ -850,7 +882,7 @@ pub fn check_new(p: &Project, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Result<Found, String>) -> Result<Suggestion, String> {
+fn propose(p: &Project, name: &str, title: &str, find: impl FnOnce(&mut Vec<String>) -> Result<Found, String>) -> Result<Suggestion, String> {
     check_new(p, name)?;
     let raw_table = raw_table(name);
     let view = format!("{name}_sicht");
@@ -1039,6 +1071,13 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         let text = text.map_or(String::new(), |t| format!("text: {}\n", t.name));
         (key[0], format!("stammdaten: {name}\n{text}"))
     });
+    let amount = product(&measures).filter(|_| whole && master.is_none() && gilt.is_none()).map(|(count, price)| {
+        let used = |n: &str| columns.iter().any(|c| c.name == n || c.raw == n) || p.traits.contains_key(n) || is_measure(p, n);
+        let field = free(if used("betrag") { format!("{name}_betrag") } else { "betrag".into() }.as_str(), used);
+        let places = |c: &Column| if let Meaning::Decimal(scale) = c.ty.meaning { scale } else { 0 };
+        let ty = if [count, price].iter().any(|c| c.ty == Type::FLOAT) { Type::FLOAT } else { Type::decimal(places(count) + places(price)) };
+        (field, count, price, ty)
+    });
     let mut belongs = None;
     if let Some((of, lines)) = master.as_ref().filter(|(of, _)| p.traits.contains_key(&of.name)) {
         let own: Vec<&str> = attributes.iter().filter(|a| gilt.is_none_or(|(_, to)| to.name != a.name)).map(|a| a.name.as_str()).collect();
@@ -1173,6 +1212,12 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         let unit = unit.map_or(String::new(), |u| format!(", einheit: {}", quote(u)));
         let _ = writeln!(table, "  {}: {{typ: {}{update}{total}{unit}, bezeichnung: {}}}", m.name, quote(&m.ty.name()), quote(&shown(label)));
     }
+    if let Some((field, count, price, ty)) = &amount {
+        let update = if kind == Kind::State { ", aktualisieren: ueberschreiben" } else { "" };
+        let unit = labelled(&price.heading).1.map_or(String::new(), |u| format!(", einheit: {}", quote(u)));
+        let _ = writeln!(table, "  {field}: {{typ: {}{update}{unit}, bezeichnung: Betrag}}", quote(&ty.name()));
+        s.questions.push(format!("Ich habe die Kennzahl '{field}' ergänzt: {} mal {}. Stimmt das, auch bei Rabatten, Steuern und Rückgaben? Gib ihr den Namen, den ihr benutzt, etwa Umsatz, mit 'bezeichnung' in tabellen/{name}.yaml", count.name, price.name));
+    }
     let through: Vec<(&Column, &Through)> = columns.iter().filter_map(|c| Some((c, c.through.as_ref()?))).collect();
     if !through.is_empty() {
         table.push_str("regeln:\n");
@@ -1201,6 +1246,9 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         }
         let alias = if c.raw == c.name { String::new() } else { format!(" AS {}", ident(&c.name)) };
         select.push(format!("  {}{alias}", ident(&c.raw)));
+    }
+    if let Some((field, count, price, _)) = &amount {
+        select.push(format!("  {} * {} AS {}", ident(&count.raw), ident(&price.raw), ident(field)));
     }
     if let Some(d) = month {
         select.push(format!("  {} AS \"monat\"", month_number(&d.raw)));
@@ -1317,7 +1365,7 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
     let fit = |t: &&&Column| (t.distinct < 2 || t.distinct > 50, is_date(t), t.ty != Type::TEXT);
     let row = traits.iter().filter(|t| !is_date(t) || month.is_none()).min_by_key(fit);
     if let (Some(row), false) = (row, sums.is_empty()) {
-        let shown: Vec<_> = sums.iter().take(3).map(|m| m.name.as_str()).collect();
+        let shown: Vec<_> = amount.iter().map(|a| a.0.as_str()).chain(sums.iter().map(|m| m.name.as_str())).take(3).collect();
         let column = month.is_some().then(|| "monat".to_string()).or(turned.clone().filter(|m| *m != row.name));
         let follows = |m: &str, part: &&str| {
             let known = p.traits.get(*part).and_then(|t| t.derived.as_ref()).is_some_and(|d| d.of.0 == m);
@@ -1330,14 +1378,14 @@ fn propose(p: &Project, name: &str, find: impl FnOnce(&mut Vec<String>) -> Resul
         });
         s.files.push((
             format!("berichte/{name}_bericht.yaml"),
-            format!("bericht: {name}_bericht\nsicht: {view}\n{}zeilen: [{}]\n{column}kennzahlen: {}\n", if gilt.is_some() { "stichtag: waehlbar\n" } else { "" }, tree.as_ref().unwrap_or(&row.name), list(&shown)),
+            format!("bericht: {name}_bericht\ntitel: {}\nsicht: {view}\n{}zeilen: [{}]\n{column}kennzahlen: {}\n", quote(&format!("{title} nach {}", row.label)), if gilt.is_some() { "stichtag: waehlbar\n" } else { "" }, tree.as_ref().unwrap_or(&row.name), list(&shown)),
         ));
         let reserved = ["version", "differenz", "nutzer", "zeit"].contains(&row.name.as_str());
         if let Some(m) = sums.iter().find(|m| gilt.is_none() && m.ty != Type::FLOAT && !folded.iter().any(|f| f.0 == m.name)).filter(|_| !reserved && !described) {
             let more = month.map(|_| "monat".to_string()).or(turned.clone().filter(|m| *m != row.name)).map_or(String::new(), |m| format!(", {m}"));
-            s.files.push((
+            s.planning = Some((
                 format!("planungen/{name}_planung.yaml"),
-                format!("planung: {name}_planung\nbasis: {view}\nmerkmale: [{}{more}]\nkennzahl: {}\nversionen: [plan]\n", row.name, m.name),
+                format!("planung: {name}_planung\ntitel: {}\nbasis: {view}\nmerkmale: [{}{more}]\nkennzahl: {}\nversionen: [plan]\n", quote(&format!("Planung {title}")), row.name, m.name),
             ));
         }
     }
