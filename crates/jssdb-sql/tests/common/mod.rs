@@ -67,6 +67,10 @@ pub fn prepare(d: &Database, sql: &str) -> Result<(String, Replacement)> {
     let first = on(Backend::Reference);
     for b in [v, VectorOptions::portable().with_threads(1), v.with_batch(64).with_threads(3)] {
         assert_eq!(show(&first), show(&on(Backend::Vectorized(b))), "{sql}");
+        for bytes in [0, usize::MAX] {
+            let got = c.prepare_in(d, Room { bytes, dir: None }, |p, d| columns(p, d, b, bytes));
+            assert_eq!(show(&first), show(&got), "{sql}, as columns");
+        }
     }
     first.map(|r| (c.table.clone(), r))
 }

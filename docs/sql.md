@@ -136,8 +136,8 @@ it [if told to](server.md#writing). Tables from `--table` can only be read.
 
 Programs call `compile_statement`, let `Change::prepare` find the rows with a backend of their choice, and pass the
 result to `Store::replace_rows`. Rows are searched in pieces of 2^20, so the memory limit holds per piece. With other tables the pieces have
-2^22 rows, and each piece reads these tables again. The positions and
-the new rows are not counted. [What it costs](storage-design.md#deleting-and-changing-rows).
+2^22 rows, and each piece reads these tables again. The positions of the rows and what a piece
+finds are not counted; new rows go to a temporary file when they are many. [What it costs](storage-design.md#deleting-and-changing-rows).
 
 ## MERGE
 
@@ -156,7 +156,8 @@ WHEN NOT MATCHED THEN INSERT (item, pieces) VALUES (new.item, new.pieces)` write
 
 - `NOT MATCHED` are rows of the source that fit no row of the table, `NOT MATCHED BY SOURCE` rows of the table that fit none of the source.
 - All of it sees the table as it was before. If several rows of the source fit one row of the table, they must do the same to it, or the statement fails.
-  Several new rows with the same key are all inserted, unless the table has a [constraint](#defaults-and-constraints) against it.
+  Several new rows with the same key are all inserted, unless the table has a [constraint](#defaults-and-constraints) against it. So are those of two
+  transactions that are open at the same time and both insert the same key.
 - The rules for values are those of [`INSERT`](#insert) and [`UPDATE`](#delete-and-update). A column
   that an `INSERT` leaves out, or for which it says `DEFAULT`, gets its default. The number of rows it reports counts all three kinds.
 - A source of 1M rows that changes 500,000 and adds 500,000 took 0.4 s with a table of 5M rows, on 4 cores.
