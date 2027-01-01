@@ -613,6 +613,12 @@ fn define_table(o: &Options, d: &Define, store: &mut Store) -> AnyResult<()> {
         Defined::Dropped(views) if !views.is_empty() => format!("dropped, and with it the views {}", views.join(", ")),
         Defined::Created(Object::Table(t)) => format!("created with {} rows", t.rows()),
         Defined::Replaced(Object::Table(t)) => format!("replaced, now with {} rows", t.rows()),
+        Defined::Altered(Object::Table(t), to, views) => {
+            let fields = t.schema().fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
+            let to = to.as_ref().map_or(String::new(), |n| format!("is now called {n}, "));
+            let gone = if views.is_empty() { String::new() } else { format!("; dropped with it the views {}", views.join(", ")) };
+            format!("altered, {to}has the columns {fields}{gone}")
+        }
         d => d.done().into(),
     };
     let switches = defined.switches(&d.name);

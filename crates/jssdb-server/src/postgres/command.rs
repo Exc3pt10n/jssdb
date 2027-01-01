@@ -114,7 +114,7 @@ pub fn classify(sql: &str) -> Res<Command> {
     let words: Vec<&str> = tokens.iter().map(|t| if let Token::Word(w) = t { w.as_str() } else { "" }).collect();
     Ok(match words[..] {
         [] => Command::Empty,
-        ["insert" | "update" | "delete" | "create" | "drop" | "copy", ..] => Command::Write,
+        ["insert" | "update" | "delete" | "create" | "drop" | "alter" | "copy", ..] => Command::Write,
         ["begin", ref rest @ ..] | ["start", "transaction", ref rest @ ..] => {
             let rest = if let ["work" | "transaction", rest @ ..] = rest { rest } else { rest };
             Command::Begin { read_only: modes(rest)? }

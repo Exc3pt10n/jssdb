@@ -101,7 +101,7 @@ pub fn defined(d: &Database, sql: &str) -> Result<(String, Defined)> {
     let on = |b| c.prepare(d, |p, d| execute(p, d, b, Limits::default()).map(|r| r.rows));
     // Without an order the rows may come in any.
     let show = |r: &Result<Defined>| match r {
-        Ok(Defined::Created(Object::Table(t)) | Defined::Replaced(Object::Table(t))) => {
+        Ok(Defined::Created(Object::Table(t)) | Defined::Replaced(Object::Table(t)) | Defined::Altered(Object::Table(t), ..)) => {
             let mut rows = table_rows(t);
             rows.sort_by(|a, b| jssdb_execution::row_cmp(a, b));
             format!("{:?} {rows:?}", t.schema())

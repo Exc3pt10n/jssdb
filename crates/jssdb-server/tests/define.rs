@@ -285,3 +285,45 @@ fn a_view_and_the_loss_of_its_table_conflict() {
     }
     assert_eq!(b.sql("SELECT min(i) AS i FROM w")[1], "ROW -1");
 }
+
+#[test]
+fn tables_are_altered() {
+    let disk = disk();
+    let s = start(&disk, Options::default());
+    let (mut a, mut b) = (Client::new(&s), Client::new(&s));
+    // Rows that are only in the log count, too.
+    assert_eq!(a.sql("INSERT INTO t VALUES (5, 7, 'e')"), ["DONE 1 inserted"]);
+    assert_eq!(a.sql("ALTER TABLE t ADD note TEXT, RENAME v TO w, ALTER k TYPE DECIMAL(9,1)"), ["DONE 5 altered"]);
+    assert_eq!(b.sql("INSERT INTO t VALUES (6.5, 8, NULL, 'x')"), ["DONE 1 inserted"]);
+    assert_eq!(b.sql("ALTER TABLE t ADD COLUMN IF NOT EXISTS note TEXT"), ["DONE 0 unchanged"]);
+    assert_error(&b.sql("ALTER TABLE t ALTER s SET NOT NULL"), "execution NULL in non-nullable column 's'");
+    for end in ["ROLLBACK", "COMMIT"] {
+        assert_eq!(a.sql("BEGIN"), ["DONE 0 begun"]);
+        assert_eq!(a.sql("UPDATE t SET s = 'none' WHERE s IS NULL"), ["DONE 2 updated"]);
+        assert_eq!(a.sql("ALTER TABLE t ALTER s SET NOT NULL, RENAME TO new"), ["DONE 6 altered"]);
+        assert_eq!(a.sql("DELETE FROM new WHERE k < 4"), ["DONE 3 deleted"]);
+        assert_error(&a.sql("SELECT * FROM t"), "sql");
+        assert!(a.sql("ROLLBACK")[0].starts_with("DONE"));
+        // Once more without the mistake, which has ended the transaction.
+        assert_eq!(b.sql("SELECT count(*) AS n FROM t")[1], "ROW 6");
+        for q in ["BEGIN", "UPDATE t SET s = 'none' WHERE s IS NULL", "ALTER TABLE t ALTER s SET NOT NULL, RENAME TO new", "DELETE FROM new WHERE k < 4", end] {
+            assert!(a.sql(q)[0].starts_with("DONE"), "{q}");
+        }
+    }
+    let check = |s: &ServerHandle| {
+        let mut c = Client::new(s);
+        let want = ["COLUMNS k:decimal(18,1)?\tw:i64?\ts:utf8\tnote:utf8?", "ROW 4.0\t100\ta\t\\N", "ROW 5.0\t7\te\t\\N", "ROW 6.5\t8\tnone\tx"];
+        let got = c.sql("SELECT * FROM new ORDER BY k");
+        assert_eq!(got[1..4], want[1..]);
+        assert_error(&c.sql("SELECT * FROM t"), "sql");
+    };
+    check(&s);
+    // Who has changed rows of the old table meanwhile has to begin again.
+    assert_eq!(a.sql("BEGIN"), ["DONE 0 begun"]);
+    assert_eq!(a.sql("DELETE FROM new WHERE k = 4"), ["DONE 1 deleted"]);
+    assert_eq!(b.sql("ALTER TABLE new ALTER note DROP NOT NULL, ADD z BIGINT"), ["DONE 3 altered"]);
+    assert_error(&a.sql("COMMIT"), "conflict");
+    assert_eq!(b.sql("ALTER TABLE new DROP z"), ["DONE 3 altered"]);
+    s.shutdown();
+    check(&start(&disk, Options::default()));
+}

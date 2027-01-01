@@ -23,7 +23,7 @@ success   COLUMNS name:type\tname:type\n     a nullable type ends in '?'
           ROW value\tvalue\n                 once per row
           END <rows> ordered|unordered\n
           DONE <rows> inserted|deleted|updated\n   instead, if the statement changed a table
-          DONE <rows> created|replaced|dropped|unchanged\n   instead, for CREATE and DROP of tables and views
+          DONE <rows> created|replaced|altered|dropped|unchanged\n   instead, for CREATE, ALTER and DROP
           DONE <rows> begun|committed|rolled back\n   instead, for a transaction
 failure   ERROR <code> <message>\n
 ```
@@ -116,7 +116,7 @@ old versions stay in memory as long as a query uses them. Measured on a cloud ma
 
 ### Creating and replacing tables
 
-`CREATE TABLE`, `CREATE [OR REPLACE] TABLE ... AS SELECT` and `DROP TABLE` follow the rules above, so a table can be rebuilt while others read it:
+`CREATE TABLE`, `CREATE [OR REPLACE] TABLE ... AS SELECT`, [`ALTER TABLE`](sql.md#alter-table) and `DROP TABLE` follow the rules above, so a table can be rebuilt while others read it:
 
 - **Queries see the old table or the new one, never a part or none.** One that runs keeps the old one to its end.
 - The new content is computed first and then written to a file of its own. Until that is durable, nothing has changed.

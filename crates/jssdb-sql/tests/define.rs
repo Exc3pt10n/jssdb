@@ -69,6 +69,7 @@ fn tables_that_exist_and_that_do_not() {
             Defined::Dropped(_) => "dropped".into(),
             Defined::Created(t) => format!("created with {}", t.rows()),
             Defined::Replaced(t) => format!("replaced with {}", t.rows()),
+            d @ Defined::Altered(..) => format!("{d:?}"),
         };
         format!("{name} {d}")
     };

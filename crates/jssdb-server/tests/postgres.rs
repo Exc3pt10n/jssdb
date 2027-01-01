@@ -370,6 +370,7 @@ fn tables_and_files() {
         ("CREATE TABLE IF NOT EXISTS n (id BIGINT)", "CREATE TABLE"),
         ("COPY n FROM 'n.csv' (DELIMITER ';')", "COPY 2"),
         ("CREATE OR REPLACE TABLE m AS SELECT id FROM n", "CREATE TABLE"),
+        ("ALTER TABLE m ADD COLUMN x TEXT", "ALTER TABLE"),
         ("DROP TABLE m", "DROP TABLE"),
         ("DROP TABLE IF EXISTS m", "DROP TABLE"),
         ("BEGIN", "BEGIN"),
