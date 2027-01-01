@@ -21,6 +21,9 @@ Noch in Arbeit.
 - Filter „alle außer“: in Berichten mit `region: {ausser: [Nord]}`, im Browser mit „alle außer angekreuzten“. Neue Werte erscheinen damit von selbst.
 - Fünf Farbvarianten für alle Seiten, hell und dunkel: `aussehen.yaml` mit `farben: gruen`, `violett`, `orange`, `kontrast` oder `blau` wie bisher.
 - Planungen lassen sich mit `aktiv: nein` abschalten, ohne etwas zu löschen.
+- `vorschlag` nimmt alle Blätter einer Arbeitsmappe mit denselben Spalten auf einmal auf, auch ein Blatt, das später dazukommt. Zeilen, die in zwei Blättern stehen, zählen nur einmal, und weitere Blätter werden genannt.
+- `vorschau` und `ausfuehren` warnen, wenn zwei Blätter oder zwei Tabellen einer Sicht dieselben Zeilen enthalten, und nennen die Summen, die doppelt zählen.
+- `vorschlag` fragt nach Nummern, die sich nur in Groß- und Kleinschreibung unterscheiden.
 
 **Besser**
 

@@ -1712,9 +1712,10 @@ fn a_workbook_is_a_source() {
     let f = Folder::new("excel");
     let file = f.0.join("Kosten.xlsx");
     workbook(&file, "Kosten je Monat", 7.0);
-    let e = f.app(&["vorschlag", "@p", "@Kosten.xlsx"]).unwrap_err();
-    assert!(e.contains("mindestens eine Zeile mit Werten"), "the first sheet has no table: {e}");
-    let out = f.ok(&["vorschlag", "@p", "@Kosten.xlsx", "--blatt", "Kosten 2027"]);
+    let e = f.app(&["vorschlag", "@p", "@Kosten.xlsx", "--blatt", "Notizen"]).unwrap_err();
+    assert!(e.contains("mindestens eine Zeile mit Werten"), "this sheet has no table: {e}");
+    let out = f.ok(&["vorschlag", "@p", "@Kosten.xlsx"]);
+    assert!(out.contains("In 'Notizen' finde ich keine Tabelle"), "{out}");
     assert!(out.contains("Überschriften stehen vermutlich in Zeile 3"), "{out}");
     let raw = f.read("p/tabellen/kosten_roh.yaml");
     assert!(raw.contains("blatt: \"Kosten 2027\"\nkopfzeile: 3\nfelder:") && !raw.contains("trennzeichen"), "{raw}");

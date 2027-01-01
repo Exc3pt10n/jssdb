@@ -242,12 +242,20 @@ impl Attributes {
 
 /// What is allowed but perhaps not meant or hard to read. Not in the form of mistakes, which programs look for.
 pub fn hints(p: &Project) -> Vec<String> {
-    let mut all: Vec<Problem> = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p)).chain(crate::twice::find(p)).chain(left_out(p)).collect();
+    let mut all: Vec<Problem> = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p)).chain(untold_sheets(p)).chain(crate::twice::find(p)).chain(left_out(p)).collect();
     // One hint for a file is enough to look at it, also if it stands at the other of two that are alike.
     let named = |h: &Problem, file: &str| file.rsplit('/').next().and_then(|f| f.strip_suffix(".yaml")).is_some_and(|n| h.message.contains(&format!("'{n}'")));
     let unused: Vec<_> = crate::unused::find(p).into_iter().filter(|u| !all.iter().any(|h| h.file == u.file || named(h, &u.file))).collect();
     all.extend(unused);
     all.into_iter().map(|h| format!("Hinweis: In {}, Zeile {}: {}", h.file, h.line, h.message)).collect()
+}
+
+/// Tables with several sheets and no column that tells them apart. Then no run can find rows that two sheets have.
+fn untold_sheets(p: &Project) -> Vec<Problem> {
+    let untold = |t: &Table| !t.part.more.is_empty() && !t.fields.iter().any(|f| f.heading == crate::source::SHEET);
+    p.tables.iter().filter(|(_, t)| untold(t)).map(|(n, t)| Problem { file: format!("tabellen/{n}.yaml"), line: t.line, message: format!(
+        "'{n}' liest mehrere Blätter, aber kein Feld sagt, aus welchem eine Zeile ist. Haben zwei Blätter dieselben Zeilen, fällt das dann nicht auf. Ergänze unter 'felder': \
+         blatt: {{typ: text, aus_blatt: ja}}") }).collect()
 }
 
 /// Reports and plannings that a role with `alle` does not show.

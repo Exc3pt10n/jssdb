@@ -10,9 +10,9 @@ description: Datenmodell, Berichte und Dashboards dieses JSSDB-Projekts anlegen 
 ## So gehst du vor
 
 1. Such zuerst, was es schon gibt: `jssdb app suche . Umsatz Region Monat` mit den Wörtern des Wunsches (alles zeigt `jssdb app katalog .`). Erweitere das Vorhandene nach den Schritten, die sie nennt, statt daneben Neues zu bauen. Heißt eine Kennzahl oder ein Merkmal beim Nutzer anders, schreib das Wort in dessen `beschreibung` (`beschreibung: Auch Tonnage genannt`), dann findet die Suche es. Bevor du etwas änderst oder löschst, zeigt `jssdb app verwendung . NAME`, was davon abhängt.
-2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Bei SAP-Dateien wie HRP1001 im selben Ordner genügt ein Aufruf. Das legt ein Modell an, auch mit Gültigkeit, Hierarchien und Beziehungen. Passt die Datei zu dem, was es gibt, erweitert es das. Stell dem Nutzer die Fragen des Befehls. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
+2. Für eine neue Datei mit Daten: `jssdb app vorschlag . PFAD/datei.csv`. Bei SAP-Dateien wie HRP1001 im selben Ordner genügt ein Aufruf. Das legt ein Modell an, auch mit Gültigkeit, Hierarchien und Beziehungen. Passt die Datei zu dem, was es gibt, erweitert es das. Stell dem Nutzer seine Fragen, auch zu weiteren Blättern. Fragt er, ob eine Spalte dasselbe ist wie ein Merkmal, dann ändere die Namen erst nach einem Ja.
 3. Ändere die Dateien. Nach jeder Änderung: `jssdb app pruefen .`. Behebe alle Meldungen. Ein `Hinweis` ist kein Fehler, macht das Ergebnis aber lesbarer.
-4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde und welche Berichte das trifft. Zeig es dem Nutzer.
+4. `jssdb app vorschau .` zeigt, was ein Lauf ändern würde und welche Berichte das trifft. Zeig es dem Nutzer, auch jedes `Achtung`.
 5. `jssdb app ausfuehren .` lädt die Daten. Tu das erst, wenn der Nutzer zugestimmt hat.
 6. `jssdb app bericht . NAME` zeigt einen Bericht. Vergleiche eine Summe mit der Quelle.
 
@@ -34,7 +34,7 @@ Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app st
    - Verlauf: `zeilen: [monat]` und `diagramm: linien`
    - Vergleich: `zeilen: [produktgruppe]` und `diagramm: balken`, ab 10 Balken mit `sortierung`
 8. In die Übersicht: oben eine Kachel `als: zahl, breite: ganz, titel: Gesamt`, darunter die Diagramme. Gib jedem Bericht einen kurzen `titel` und jeder Kennzahl `bezeichnung` und `einheit`.
-9. Lösche vorgeschlagene Berichte, die niemand wollte, solange noch keine Daten geladen sind. Lege Planungen nur an, wenn der Nutzer planen will.
+9. Lösche vorgeschlagene Berichte, die niemand wollte, solange noch keine Daten geladen sind. Planungen nur auf Wunsch.
 10. Nach dem Laden: Vergleiche die Zeile `Gesamt` aus `jssdb app bericht` mit einer Summe, die du aus der Quelldatei rechnest. Nenne dem Nutzer beide und `jssdb app starten .`, das die Seite öffnet.
 
 ## Dateien
@@ -130,7 +130,7 @@ spalten_zu_zeilen: {feld: monat, wert: betrag, spalten: {Jan: 202701, Feb: 20270
 
 **Rohdaten aus einer Datenbank** (PostgreSQL, SAP, andere über ODBC) oder **einem Strom** (Kafka, MQTT): lies zuerst `quellen.md` in diesem Ordner. Adresse und Passwort gibt nur der Nutzer selbst ein, nie im Chat.
 
-Bei Excel (`.xlsx`, `.xls`, `.ods`) und `.parquet` entfallen `trennzeichen`, `dezimalzeichen`, `datumsformat` und `zeichensatz`. Excel kennt dafür `blatt: "Name"` und `kopfzeile: 3`.
+Bei Excel (`.xlsx`, `.xls`, `.ods`) und `.parquet` entfallen `trennzeichen`, `dezimalzeichen`, `datumsformat` und `zeichensatz`. Excel kennt dafür `blatt: "Name"` und `kopfzeile: 3`. `blatt: ["2025", "2026"]` liest Blätter mit denselben Spalten in eine Tabelle, `blatt: {typ: text, aus_blatt: ja}` in `felder` sagt, woher eine Zeile ist.
 
 **Bestand:** eine Zeile je Schlüssel. Kommt der Schlüssel in einer neuen Lieferung wieder, wird die Kennzahl ersetzt (`ueberschreiben`, der Normalfall) oder dazugezählt (`addieren`). Was stimmt, weiß nur der Nutzer.
 

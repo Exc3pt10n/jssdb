@@ -5,6 +5,7 @@ use crate::csv::{Decoder, Format, Record, Splitter, decode, records};
 use calamine::{Data, Reader, Sheets};
 use jssdb_types::Value;
 use jssdb_storage::{Room, Table};
+use std::cell::OnceCell;
 use std::fs::File;
 use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -104,21 +105,91 @@ pub struct Part {
     pub sheet: Option<String>,
     /// The line with the headings. 0: the first one that is not empty.
     pub header: usize,
+    /// More sheets with the same columns. Their rows come behind those of the first one.
+    pub more: Vec<String>,
+    /// Whether a last column called [`SHEET`] says from which sheet a row is.
+    pub told: bool,
+}
+
+/// The heading of the column that is not in the file.
+pub const SHEET: &str = "(Name des Blatts)";
+
+impl Part {
+    /// For checksums. Without more sheets it is as it always was, or all workbooks would be loaded again.
+    pub fn print(&self) -> String {
+        let old = format!("Part {{ sheet: {:?}, header: {:?} }}", self.sheet, self.header);
+        if self.more.is_empty() && !self.told { old } else { format!("{old} {:?} {}", self.more, self.told) }
+    }
+
+    /// How it may have been before sheets were added to it, without itself.
+    pub fn before(&self) -> Vec<Part> {
+        let some = |n: usize, told: bool| Part { more: self.more[..n].to_vec(), told, ..self.clone() };
+        let named = (0..self.more.len()).rev().map(|n| some(n, true));
+        let mut out: Vec<Part> = named.chain((self.told).then(|| some(0, false))).collect();
+        // Without a name it was the first one.
+        out.extend(out.clone().into_iter().filter(|p| !p.told).map(|p| Part { sheet: None, ..p }));
+        out
+    }
+
+    /// The sheets that are read, where `None` is the first one.
+    pub fn sheets(&self) -> impl Iterator<Item = Option<&str>> {
+        std::iter::once(self.sheet.as_deref()).chain(self.more.iter().map(|s| Some(s.as_str())))
+    }
 }
 
 /// All lines from the headings on. Only a CSV file is written in `format`; for others the
 /// second result says how their values are written here.
 pub fn lines(file: &str, bytes: &[u8], part: &Part, format: &Format) -> Result<(Vec<Record>, Format), String> {
-    let (mut lines, format) = match kind(file) {
+    let (lines, format) = match kind(file) {
         Kind::Csv => (records(&decode(bytes, format.latin)?, format.separator)?, *format),
-        Kind::Excel => (sheet(bytes, part.sheet.as_deref())?, Format::default()),
+        Kind::Excel => return Ok((together(part, &mut Book::open(bytes)?)?, Format::default())),
         Kind::Parquet => (parquet(bytes)?, Format::default()),
     };
+    Ok((from_head(lines, part)?, format))
+}
+
+fn from_head(mut lines: Vec<Record>, part: &Part) -> Result<Vec<Record>, String> {
     lines.retain(|r| r.line >= part.header);
     if part.header > 0 && lines.first().is_none_or(|r| r.line != part.header) {
         return Err(format!("die Zeile {} mit den Überschriften ist leer oder fehlt", part.header));
     }
-    Ok((lines, format))
+    Ok(lines)
+}
+
+/// The rows of all sheets of `part` in the order of the columns of the first one, which alone keeps its headings.
+fn together(part: &Part, book: &mut Book) -> Result<Vec<Record>, String> {
+    let names = book.names();
+    let mut out: Vec<Record> = Vec::new();
+    for (n, sheet) in part.sheets().enumerate() {
+        let name = match sheet {
+            None => names.first().ok_or("die Excel-Datei hat kein Blatt")?,
+            Some(s) => names.iter().find(|n| *n == s).ok_or_else(|| format!("das Blatt '{s}' gibt es nicht. Vorhanden sind: {}", names.join(", ")))?,
+        };
+        let mut lines = from_head(book.sheet(name)?, part).map_err(|e| if n > 0 { format!("Blatt '{name}': {e}") } else { e })?;
+        if n > 0 && let Some(head) = out.first() {
+            let Some(own) = lines.first() else { continue };
+            let place = |h: &String| match own.values.iter().position(|o| o.trim() == h.trim()) {
+                _ if h.trim().is_empty() => Ok(None),
+                None => Err(format!("dem Blatt '{name}' fehlt die Spalte \"{}\", die das Blatt '{}' hat. Zusammen gelesen werden nur Blätter mit denselben Überschriften", h.trim(), part.sheet.as_ref().unwrap_or(&names[0]))),
+                at => Ok(at),
+            };
+            let places = head.values[..head.values.len() - usize::from(part.told)].iter().map(place).collect::<Result<Vec<_>, _>>()?;
+            lines.remove(0);
+            if !places.iter().enumerate().all(|(i, p)| *p == Some(i)) || lines.first().is_some_and(|r| r.values.len() != places.len()) {
+                for r in &mut lines {
+                    r.values = places.iter().map(|p| p.and_then(|i| r.values.get(i).cloned()).unwrap_or_default()).collect();
+                }
+            }
+        }
+        if part.told {
+            lines.iter_mut().for_each(|r| r.values.push(name.clone()));
+            if n == 0 && let Some(v) = lines.first_mut().and_then(|r| r.values.last_mut()) {
+                *v = SHEET.into();
+            }
+        }
+        if out.is_empty() { out = lines } else { out.append(&mut lines) }
+    }
+    Ok(out)
 }
 
 /// Larger files are only looked at in some places.
@@ -139,7 +210,12 @@ pub struct Look {
     records: Option<Vec<Record>>,
     /// The size of the file.
     size: u64,
+    /// The sheets of a workbook. Reading them takes long, and a proposal looks at them several times.
+    sheets: OnceCell<Result<Vec<Sheet>, String>>,
 }
+
+/// The name of a sheet and its rows, as [`lines`] delivers them for the whole sheet.
+pub type Sheet = (String, Result<Vec<Record>, String>);
 
 impl Look {
     pub fn at(path: &Path) -> Result<Look, String> {
@@ -151,7 +227,7 @@ impl Look {
         let mut file = File::open(path).map_err(wrong)?;
         let size = file.metadata().map_err(wrong)?.len();
         let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let mut look = Look { stem, bytes: Vec::new(), first: None, records: None, size };
+        let mut look = Look { stem, bytes: Vec::new(), first: None, records: None, size, sheets: OnceCell::new() };
         match kind(&path.to_string_lossy()) {
             Kind::Csv if size > whole => {
                 let step = (size - PLACE_BYTES.min(size)) / (PLACES - 1);
@@ -212,8 +288,18 @@ impl Look {
     pub fn lines(&self, file: &str, part: &Part, format: &Format) -> Result<(Vec<Record>, Format), String> {
         match &self.records {
             Some(r) => Ok((r.clone(), Format::default())),
+            None if kind(file) == Kind::Excel => Ok((together(part, &mut Book::Known(self.sheets()?))?, Format::default())),
             None => lines(file, &self.bytes, part, format),
         }
+    }
+
+    /// All sheets of a workbook.
+    pub fn sheets(&self) -> Result<&[Sheet], String> {
+        let read = || {
+            let mut book = Book::open(&self.bytes)?;
+            Ok(book.names().into_iter().map(|n| (n.clone(), book.sheet(&n))).collect())
+        };
+        self.sheets.get_or_init(read).as_deref().map_err(Clone::clone)
     }
 }
 
@@ -268,7 +354,8 @@ pub fn each_line(
             }
             splitter.finish(&mut from_head)?;
         }
-        Kind::Excel => sheet(&std::fs::read(path).map_err(wrong)?, part.sheet.as_deref())?.into_iter().try_for_each(from_head)?,
+        // Each sheet has headings of its own in this line.
+        Kind::Excel => return together(part, &mut Book::open(&std::fs::read(path).map_err(wrong)?)?)?.into_iter().try_for_each(|r| each(r, &written)),
         Kind::Parquet => {
             let file = File::open(path).map_err(wrong)?;
             let t = jssdb_parquet::read_parquet_in(file, &Default::default(), room).map_err(|e| e.to_string())?;
@@ -278,19 +365,40 @@ pub fn each_line(
     if begun || part.header == 0 { Ok(()) } else { Err(missing()) }
 }
 
-fn sheet(bytes: &[u8], name: Option<&str>) -> Result<Vec<Record>, String> {
-    let wrong = |e: calamine::Error| format!("die Excel-Datei ist nicht lesbar: {e}");
-    let mut book: Sheets<_> = calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).map_err(wrong)?;
-    let names = book.sheet_names();
-    let name = match name {
-        None => names.first().ok_or("die Excel-Datei hat kein Blatt")?.clone(),
-        Some(n) if names.iter().any(|s| s == n) => n.into(),
-        Some(n) => return Err(format!("das Blatt '{n}' gibt es nicht. Vorhanden sind: {}", names.join(", "))),
-    };
-    let range = book.worksheet_range(&name).map_err(wrong)?;
-    let first = range.start().map_or(0, |(row, _)| row as usize) + 1;
-    let rows = range.rows().enumerate().map(|(i, row)| Record { line: first + i, values: row.iter().map(cell).collect() });
-    Ok(rows.filter(|r| r.values.iter().any(|v| !v.is_empty())).collect())
+/// A workbook that is read, or one whose sheets are known.
+enum Book<'a> {
+    Open(Box<Sheets<Cursor<&'a [u8]>>>),
+    Known(&'a [Sheet]),
+}
+
+fn unreadable(e: &calamine::Error) -> String {
+    format!("die Excel-Datei ist nicht lesbar: {e}")
+}
+
+impl Book<'_> {
+    fn open(bytes: &[u8]) -> Result<Book<'_>, String> {
+        calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).map(|b| Book::Open(Box::new(b))).map_err(|e| unreadable(&e))
+    }
+
+    fn names(&self) -> Vec<String> {
+        match self {
+            Book::Open(b) => b.sheet_names(),
+            Book::Known(all) => all.iter().map(|s| s.0.clone()).collect(),
+        }
+    }
+
+    /// The lines of a sheet that are not empty.
+    fn sheet(&mut self, name: &str) -> Result<Vec<Record>, String> {
+        match self {
+            Book::Open(b) => {
+                let range = b.worksheet_range(name).map_err(|e| unreadable(&e))?;
+                let first = range.start().map_or(0, |(row, _)| row as usize) + 1;
+                let rows = range.rows().enumerate().map(|(i, row)| Record { line: first + i, values: row.iter().map(cell).collect() });
+                Ok(rows.filter(|r| r.values.iter().any(|v| !v.is_empty())).collect())
+            }
+            Book::Known(all) => all.iter().find(|s| s.0 == name).map_or_else(|| Ok(Vec::new()), |s| s.1.clone()),
+        }
+    }
 }
 
 pub fn cell(c: &Data) -> String {
@@ -358,6 +466,13 @@ mod tests {
         for (f, s) in [(0.1 + 0.2, "0.3"), (1250.5, "1250.5"), (1e15, "1000000000000000"), (-7.0, "-7"), (4.35 * 100.0, "435")] {
             assert_eq!(number(f), s);
         }
+    }
+
+    #[test]
+    fn a_part_without_more_sheets_is_told_as_before() {
+        let part = Part { sheet: Some("A".into()), header: 3, ..Part::default() };
+        assert_eq!(part.print(), "Part { sheet: Some(\"A\"), header: 3 }");
+        assert_ne!(Part { more: vec!["B".into()], ..part.clone() }.print(), part.print());
     }
 
     #[test]

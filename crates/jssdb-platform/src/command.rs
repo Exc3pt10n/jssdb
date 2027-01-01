@@ -1441,8 +1441,10 @@ fn known_before(project: &Path, before: &Project) -> Result<Vec<String>, String>
 
 /// A file, and those beside it that only say something together with it, such as the names of what it connects.
 fn propose(project: &Path, csv: &Path, wish: &Wish, out: &mut dyn Write) -> Done {
-    let part = |f: &Path| sap_part(&f.to_string_lossy(), &Look::at(f).ok()?);
-    let mut files = vec![(part(csv), csv.to_path_buf())];
+    let at = |f: &Path| Look::at(f).map_err(|e| format!("{}: {e}", f.display()));
+    let look = at(csv)?;
+    let part = |f: &Path| sap_part(&f.to_string_lossy(), &at(f).ok()?);
+    let mut files = vec![(sap_part(&csv.to_string_lossy(), &look), csv.to_path_buf())];
     if files[0].0.is_some() {
         if wish.name.is_none() && is_known(project, &project_read(project)?, csv) {
             return say(out, &format!("{} gehört schon zum Modell. Es ist nichts zu tun", csv.display()));
@@ -1461,7 +1463,7 @@ fn propose(project: &Path, csv: &Path, wish: &Wish, out: &mut dyn Write) -> Done
     let before = project_read(project)?;
     let mut all = Suggestion::default();
     for (_, f) in &files {
-        let s = if f == csv { propose_file(project, f, wish)? } else { propose_file(project, f, &Wish { name: None, sheet: None, ..*wish })? };
+        let s = if f == csv { propose_file(project, f, &look, wish)? } else { propose_file(project, f, &at(f)?, &Wish { name: None, sheet: None, ..*wish })? };
         all.files.extend(s.files);
         all.changes.extend(s.changes);
         all.planning = all.planning.or(s.planning);
@@ -1494,14 +1496,20 @@ fn project_read(project: &Path) -> Result<Project, String> {
     if project.exists() { read(project) } else { Ok(Project { root: project.into(), ..Project::default() }) }
 }
 
-fn propose_file(project: &Path, csv: &Path, wish: &Wish) -> Result<Suggestion, String> {
+fn propose_file(project: &Path, csv: &Path, look: &Look, wish: &Wish) -> Result<Suggestion, String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
-    let look = Look::at(csv).map_err(|e| format!("{}: {e}", csv.display()))?;
     let p = project_read(project)?;
     let stem = name_of(&csv.file_stem().unwrap_or_default().to_string_lossy());
     // The file keeps its year, and the table gets those of other years as well.
     let (file_name, name) = match &wish.name {
         Some(n) => (n.clone(), n.clone()),
+        // Another sheet of a workbook that the model knows is a table of its own.
+        None if let Some(s) = wish.sheet.as_ref().filter(|_| p.tables.contains_key(&stem)) => {
+            let own = name_of(s);
+            let plain = own.trim_end_matches(|c: char| c == '_' || c.is_ascii_digit());
+            let telling = !["spalte", "tabelle", "sheet", "blatt", "table"].contains(&plain) && check_new(&p, &own).is_ok();
+            (stem.clone(), if telling { own } else { name_of(&format!("{stem} {s}")) })
+        }
         None => (stem.clone(), series(&stem).map_or(stem.clone(), |(start, _)| start.trim_end_matches('_').into())),
     };
 
@@ -1512,7 +1520,7 @@ fn propose_file(project: &Path, csv: &Path, wish: &Wish) -> Result<Suggestion, S
         let end = csv.extension().map_or("csv".into(), |e| e.to_string_lossy().to_lowercase());
         format!("daten/{file_name}.{end}")
     });
-    let mut s = suggest(&crate::area::within(&p, wish.area), &name, &file, wish.sheet.clone(), &look).map_err(|e| format!("{}: {e}", csv.display()))?;
+    let mut s = suggest(&crate::area::within(&p, wish.area), (&name, wish.name.is_some()), &file, wish.sheet.clone(), look).map_err(|e| format!("{}: {e}", csv.display()))?;
     wish.grant(&p, &mut s);
 
     let target = project.join(&file);
@@ -1523,6 +1531,10 @@ fn propose_file(project: &Path, csv: &Path, wish: &Wish) -> Result<Suggestion, S
         if !is_same(&target, csv).map_err(|e| failed(&target, e))? {
             s.questions.push(format!("In {file} liegt noch die alte Datei. Ersetze sie durch die neue, bevor du das Projekt ausführst"));
         }
+    }
+    // It came with another sheet.
+    if wish.sheet.is_some() && copy.is_some() && target.exists() && is_same(&target, csv).map_err(|e| failed(&target, e))? {
+        copy = None;
     }
     if let Err(e) = write_suggestion(project, &s, copy) {
         let Some(other) = s.otherwise.take() else { return Err(e) };
