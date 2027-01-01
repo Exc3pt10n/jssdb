@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# What test-package.sh does inside the container.
+set -euo pipefail
+server=/usr/local/sbin/jssdb-server
+project=/var/lib/jssdb/verkauf
+url=http://127.0.0.1:4080
+
+ok() { # TEXT COMMAND...
+  local text=$1
+  shift
+  "$@" > /tmp/last 2>&1 || {
+    echo "FAILED: $text: $*"
+    cat /tmp/last
+    journalctl -u 'jssdb@*' -n 20 --no-pager || true
+    exit 1
+  }
+  echo "ok: $text"
+}
+no() { ! "$@"; }
+has() { grep -qF -- "$1" <<< "$2"; }
+unpack() { # NAME
+  rm -rf "/tmp/$1" && mkdir "/tmp/$1" && tar -C "/tmp/$1" --strip-components=1 -xzf "/$1.tar.gz"
+}
+login() { curl -s -f -c /tmp/cookies -H 'X-JSSDB: 1' --data-urlencode name=chef --data-urlencode "passwort=$(cat /root/password)" $url/api/anmelden; }
+get() { curl -s -f -b /tmp/cookies "$url$1"; }
+enter() { # MONTH VALUE
+  curl -s -f -b /tmp/cookies -H 'X-JSSDB: 1' -d "name=umsatzplanung&version=plan&merkmal=Nord&merkmal=Tee&merkmal=$1&gesehen=&neu=$2" $url/api/planung
+}
+plan() { get '/api/planung?name=umsatzplanung&version=plan'; }
+report() { get '/api/bericht?name=umsatz_warengruppe'; }
+planned() { has "$1" "$(plan)"; }
+right() { has '28.604,80' "$(report)"; }
+active() { systemctl is-active -q "jssdb@$1"; }
+version() { readlink /opt/jssdb/aktuell; }
+format() { od -An -tu1 -j8 -N1 $project/datenbank/MANIFEST | tr -d ' '; }
+
+if [[ ${1:-} == after-restart ]]; then
+  for _ in $(seq 20); do active verkauf && curl -s -o /dev/null $url && break; sleep 1; done
+  login > /dev/null
+  ok 'after the machine was cut off the page is back with everything' planned 222,00
+  exit
+fi
+
+unpack old
+unpack new
+printf 'mine' > /usr/local/bin/jssdb
+ok 'a program installed by hand is not replaced' bash -c "! /tmp/old/jssdb-server installieren && grep -q mine /usr/local/bin/jssdb && ! ls /opt/jssdb"
+rm /usr/local/bin/jssdb
+ok 'the old version installs' /tmp/old/jssdb-server installieren
+old=$(version)
+ok 'nothing runs without a project' test -z "$(systemctl list-units --plain --no-legend 'jssdb@*')"
+ok 'a project starts' $server projekt verkauf
+cp /tmp/last /root/projekt.txt
+sed -nE 's/.*[Pp]asswort[^:]*: *([^ ]+).*/\1/p' /root/projekt.txt | head -n 1 > /root/password
+ok 'it says the password once' test -s /root/password
+ok 'a second one gets another port' bash -c "$server projekt zwei | grep -F 127.0.0.1:4081"
+# State 0A is listening, and 0100007F is 127.0.0.1.
+ok 'nothing can be reached from other machines' bash -c "! awk '\$4 == \"0A\" {print \$2}' /proc/net/tcp /proc/net/tcp6 | grep -v '^0100007F' | grep -iE ':(0FF0|0FF1)\$'"
+ok 'the program runs under its own account' bash -c "[[ \$(ps -o user= -C jssdb | sort -u) == jssdb ]] || [[ \$(stat -c %U /proc/\$(systemctl show -p MainPID --value jssdb@verkauf)) == jssdb ]]"
+ok 'others cannot read the projects' bash -c "! runuser -u nobody -- ls /var/lib/jssdb && ! runuser -u nobody -- ls /var/backups/jssdb && ! runuser -u nobody -- cat /etc/jssdb/verkauf.conf"
+ok 'the service may write nothing else' bash -c "systemctl show -p ProtectSystem jssdb@verkauf | grep strict"
+
+systemctl stop jssdb@verkauf
+cp -r /example/. $project/ && chown -R jssdb:jssdb $project
+ok 'the example loads' $server app ausfuehren verkauf
+systemctl start jssdb@verkauf
+sleep 2
+login > /dev/null
+ok 'the report is right' right
+ok 'a plan value is entered' enter 202701 111
+before=$(format)
+
+# With a certificate other machines reach the page too. Port 443 needs a right that only the service has.
+install -o jssdb -g jssdb -m 600 /keys/kette.pem /keys/schluessel.pem /etc/jssdb/
+sed -i -e '/^OPTIONEN/d' -e 's/^# OPTIONEN/OPTIONEN/' /etc/jssdb/zwei.conf
+ok 'the second project starts with a certificate' systemctl restart jssdb@zwei
+sleep 2
+ok 'other machines reach it, encrypted' curl -s -f -o /dev/null --cacert /keys/kette.pem --resolve "server.firma.test:443:127.0.0.1" https://server.firma.test/
+
+# It changes the data to its own format and then fails.
+cp -r /tmp/new /tmp/changing && mv /tmp/changing/bin/jssdb /tmp/changing/bin/real
+cat > /tmp/changing/bin/jssdb << 'END'
+#!/bin/sh
+[ "$1" = version ] && echo 'jssdb 9.9.8 (bad1bad1ba, 2027-01-01) x86_64' && exit
+[ "$2" = starten ] && /opt/jssdb/aktuell/bin/real checkpoint --data "$3/datenbank"
+echo 'broken on purpose' >&2
+exit 1
+END
+ok 'an update that fails after changing the data is taken back' bash -c "! /tmp/changing/jssdb-server installieren"
+ok 'the old version is back' test "$(version)" == "$old"
+ok 'with data that it can read' test "$(format)" == "$before"
+login > /dev/null
+ok 'the report is right' right
+ok 'the plan value is there' planned 111,00
+
+ok 'the update works' /tmp/new/jssdb-server installieren
+new=$(version)
+ok 'there is another version' test "$old" != "$new"
+ok 'both projects run again' bash -c 'systemctl is-active jssdb@verkauf jssdb@zwei'
+login > /dev/null
+ok 'the report is right' right
+ok 'the plan value is there' planned 111,00
+ok 'there are backups from before' bash -c "ls -d /var/backups/jssdb/vor-update/verkauf-*"
+ok 'the same again changes nothing' bash -c "/tmp/new/jssdb-server installieren | grep 'schon installiert'"
+ok 'another entry' enter 202702 222
+
+if [[ $(format) == "$before" ]]; then
+  ok 'the way back keeps the data' $server zurueck
+  ok 'the old version is back' test "$(version)" == "$old"
+  login > /dev/null
+  ok 'the entry made after the update is there' planned 222,00
+  ok 'there is no second way back' no $server zurueck
+  ok 'the update works again' /tmp/new/jssdb-server installieren
+fi
+
+systemctl stop jssdb@verkauf
+$server app ausfuehren verkauf --tabelle auftraege_roh > /dev/null
+systemctl start jssdb@verkauf
+sleep 2
+if [[ $(format) != "$before" ]]; then
+  ok 'the way back says that the old version cannot read the data' bash -c "$server zurueck 2>&1 | grep -F -- '--mit-daten'"
+  ok 'nothing has changed' test "$(version)" == "$new"
+  sleep 3
+  ok 'everything runs on' active verkauf
+  login > /dev/null
+  ok 'with all entries' planned 222,00
+  enter 202703 5000 > /dev/null
+  echo 'passwort: geheim' > $project/zugang/quellen.yaml && chown jssdb $project/zugang/quellen.yaml
+  ok 'the way back with the data' $server zurueck --mit-daten
+  ok 'the old version is back' test "$(version)" == "$old"
+  login > /dev/null
+  ok 'the report is right' right
+  ok 'the entries from before the update are there' planned 222,00
+  ok 'later ones are not' no planned 5.000,00
+  ok 'passwords of sources are still there' grep -q geheim $project/zugang/quellen.yaml
+  ok 'the newer state is kept' bash -c "ls -d $project.neuer-stand-*/datenbank"
+  rm $project/zugang/quellen.yaml
+  ok 'the update works again' /tmp/new/jssdb-server installieren
+fi
+
+# A version that says what it is, but does not start.
+cp -r /tmp/new /tmp/broken
+cat > /tmp/broken/bin/jssdb << 'END'
+#!/bin/sh
+[ "$1" = version ] && echo 'jssdb 9.9.9 (bad0bad0ba, 2027-01-01) x86_64' && exit
+echo 'broken on purpose' >&2
+exit 1
+END
+ok 'an update that does not start is taken back' bash -c "! /tmp/broken/jssdb-server installieren && readlink /opt/jssdb/aktuell | grep -qx '$new'"
+ok 'everything runs on' active verkauf
+login > /dev/null
+ok 'with all entries' planned 222,00
+ok 'nothing of it is left' bash -c "! ls /opt/jssdb | grep 9.9.9"
+
+# An update needs a backup, and there is none of a damaged database.
+systemctl stop jssdb@zwei
+mkdir -p /tmp/keep && cp -a $project/datenbank /tmp/keep/
+systemctl stop jssdb@verkauf
+largest=$(ls -S $project/datenbank/table-*.dat | head -n 1)
+printf 'x' | dd of="$largest" bs=1 seek=200 conv=notrunc 2> /dev/null
+ok 'no update without a backup' bash -c "! /tmp/broken/jssdb-server installieren && readlink /opt/jssdb/aktuell | grep -qx '$new'"
+rm -rf $project/datenbank && cp -a /tmp/keep/datenbank $project/
+systemctl start jssdb@verkauf jssdb@zwei
+
+backup=$(ls -d /var/backups/jssdb/vor-update/verkauf-* | tail -n 1)
+ok 'a backup becomes another project' $server app wiederherstellen "$backup" drei
+ok 'it starts' $server projekt drei
+ok 'it has the same users' no grep -qi passwort /tmp/last
+ok 'the project goes away again' bash -c "systemctl disable --now jssdb@drei && rm /etc/jssdb/drei.conf"
+
+ok 'removing' $server entfernen
+ok 'the program is gone' bash -c "! ls /opt/jssdb /usr/local/bin/jssdb $server /etc/systemd/system/jssdb@.service 2> /dev/null | grep . && ! systemctl is-active jssdb@verkauf"
+ok 'nothing of it runs' bash -c "! readlink /proc/[0-9]*/exe | grep /opt/jssdb"
+ok 'projects, backups and settings are there' ls -d $project/datenbank /var/backups/jssdb/vor-update /etc/jssdb/verkauf.conf
+ok 'installing again' bash -c "/tmp/new/jssdb-server installieren | grep 'enable --now jssdb@verkauf'"
+ok 'the project starts again' systemctl enable --now jssdb@verkauf
+sleep 3
+login > /dev/null
+ok 'the report is right' right
+ok 'the plan values are there' planned 222,00

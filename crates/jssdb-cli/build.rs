@@ -18,7 +18,7 @@ fn main() {
     }
     // Only in a checkout of JSSDB itself, not if its sources lie in a repository of something else.
     let own = git(&["ls-files", "build.rs"]).is_some_and(|f| !f.is_empty());
-    let commit = own.then(|| git(&["log", "-1", "--format=%h, %cs", "--abbrev=10"])).flatten();
+    let commit = own.then(|| git(&["log", "-1", "--format=%h, %cd", "--date=short", "--abbrev=10"])).flatten();
     let changed = git(&["status", "--porcelain", "--untracked-files=no", "--", "..", "../../Cargo.toml", "../../Cargo.lock"]);
     let build = match commit {
         Some(c) if changed.is_none_or(|c| !c.is_empty()) => format!("{c}, changed"),

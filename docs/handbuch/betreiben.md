@@ -60,7 +60,25 @@ jssdb app starten verkauf --adresse 0.0.0.0 --port 443 --zertifikat kette.pem --
 
 Die Seite ist für ein Firmennetz oder VPN gemacht. Stell sie nicht offen ins Internet, sie wurde nicht von außen auf Sicherheit geprüft.
 
-Wie du daraus auf einem Linux-Server einen Dienst machst, der mit dem Rechner startet, steht Schritt für Schritt unter [Running on a server](../running-on-a-server.md). Windows als Server ist nicht erprobt.
+### Als Dienst auf einem Linux-Server
+
+Für Linux-Server gibt es ein Paket, das JSSDB als Dienst einrichtet: mit eigenem Konto, täglicher Sicherung und Start mit dem Rechner. Es ist ein einziges Archiv und noch nirgends veröffentlicht. So geht es, als `root`:
+
+```sh
+tar xzf jssdb-server-*-linux-x86_64.tar.gz
+cd jssdb-server-*/
+./jssdb-server installieren
+/usr/local/sbin/jssdb-server projekt verkauf
+```
+
+Der letzte Befehl legt das Projekt an, nennt das Passwort des ersten Nutzers und startet die Seite. **Erreichbar ist sie zuerst nur auf dem Server selbst.** Für andere Rechner trägst du Zertifikat und Port in `/etc/jssdb/verkauf.conf` ein, das Beispiel steht schon darin. Dein Modell bringst du danach mit [`ausliefern`](#ein-modell-ausliefern) dorthin.
+
+- **Befehle für ein Projekt auf dem Server** beginnen mit `jssdb-server app`, zum Beispiel `jssdb-server app nutzer verkauf anna --rollen vertrieb`. So laufen sie unter dem richtigen Konto.
+- **Aktualisieren:** im Ordner der neuen Version wieder `./jssdb-server installieren`. Vorher wird jedes Projekt gesichert. Startet eines mit der neuen Version nicht, kommt die alte von selbst zurück.
+- **Zurück:** `jssdb-server zurueck`. Kann die alte Version die Daten nicht mehr lesen, sagt der Befehl das und ändert nichts. `--mit-daten` holt dann auch die Daten von vor dem Update, ohne die Eingaben seitdem.
+- **Entfernen:** `jssdb-server entfernen`. Projekte, Sicherungen und Einstellungen bleiben.
+
+Alles Weitere, auch was bei beschädigten Tabellen hilft, steht auf Englisch unter [Running on a server](../running-on-a-server.md). Windows als Server ist nicht erprobt.
 
 ## Anmelden mit dem Firmenkonto
 
@@ -240,6 +258,8 @@ Es fehlt nichts: …
 ```
 
 ## Eine neue Version einspielen
+
+Auf einem Linux-Server mit dem [Paket](#als-dienst-auf-einem-linux-server) macht das ein einziger Befehl. Sonst:
 
 1. Beende die Seite und mach eine Sicherung.
 2. Ersetze das Programm. Unter Windows ist vorgesehen, die neue Version darüber zu installieren, das ist aber bisher nur in Wine erprobt, einer Nachbildung von Windows unter Linux. Behalte die alte.

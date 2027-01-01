@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+# Sets up the platform of JSSDB as a service on Linux, updates, rolls back and removes it.
+# It is in the archive that build.sh makes, next to the program. See docs/running-on-a-server.md.
+set -euo pipefail
+
+programme=/opt/jssdb # every version in a folder of its own; `aktuell` and `vorher` point at two of them
+daten=/var/lib/jssdb
+sicherungen=/var/backups/jssdb
+einstellungen=/etc/jssdb
+unit=/etc/systemd/system/jssdb@.service
+konto=jssdb
+laufend=() # projects to start again at the end, whatever happens
+hier=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+
+hilfe() {
+  cat << 'ENDE'
+jssdb-server richtet JSSDB auf einem Linux-Server als Dienst ein. Alles als root.
+
+  ./jssdb-server installieren           aus dem entpackten Archiv: installieren oder aktualisieren
+  jssdb-server projekt NAME             ein Projekt anlegen und starten, erreichbar nur auf diesem Rechner
+  jssdb-server stand                    Version und Projekte zeigen
+  jssdb-server zurueck [--mit-daten]    zur Version vor dem letzten Update; mit --mit-daten auch zu den
+                                        Daten von davor
+  jssdb-server entfernen                das Programm entfernen; Projekte, Sicherungen und Einstellungen bleiben
+
+  jssdb-server app BEFEHL PROJEKT ...   'jssdb app' unter dem Konto des Dienstes, zum Beispiel
+                                        jssdb-server app nutzer verkauf anna --rollen vertrieb
+  jssdb-server check|recover|drop|sql   dasselbe für diese Befehle, mit --data PROJEKT/datenbank
+ENDE
+}
+
+sag() { printf '%s\n' "$*"; }
+fehler() {
+  printf 'Fehler: %s\n' "$*" >&2
+  exit 1
+}
+
+# Never touch projects as root: a link in there could lead to files of the system.
+als_konto() { (cd "$daten" && exec runuser -u "$konto" -- "$@"); }
+
+# Names of all projects that were set up here.
+projekte() {
+  local f
+  for f in "$einstellungen"/*.conf; do
+    [[ -e $f ]] && basename "$f" .conf
+  done
+  return 0
+}
+# Those that run, or try to.
+laufende() { systemctl list-units --plain --no-legend --state=active,activating,reloading 'jssdb@*.service' | sed -nE 's/^jssdb@([^ ]+)\.service.*/\1/p'; }
+
+# The value of an option of a project, or what the program takes without it.
+option() { # PROJECT OPTION DEFAULT
+  local wert
+  wert=$(sed -nE 's/^OPTIONEN="?([^"]*)"?$/\1/p' "$einstellungen/$1.conf" | tail -n 1 | grep -oE -- "$2[= ][^ ]+" | tail -n 1 | sed -E 's/^[^= ]+[= ]//') || true
+  printf '%s\n' "${wert:-$3}"
+}
+horcht() { (exec 3<> "/dev/tcp/$1/$2") 2> /dev/null; }
+
+# Start a project, and wait until its page answers.
+starten() {
+  local adresse port
+  adresse=$(option "$1" --adresse 127.0.0.1) port=$(option "$1" --port 4080)
+  case $adresse in 0.0.0.0) adresse=127.0.0.1 ;; ::) adresse=::1 ;; esac
+  systemctl reset-failed "jssdb@$1" 2> /dev/null || true
+  systemctl start "jssdb@$1" || return 1
+  for _ in $(seq 120); do
+    sleep 1
+    # A crash is followed by the next try after some seconds.
+    if [[ $(systemctl show -p ActiveState --value "jssdb@$1") != active || $(systemctl show -p NRestarts --value "jssdb@$1") != 0 ]]; then
+      return 1
+    fi
+    if horcht "$adresse" "$port"; then
+      sleep 1
+      systemctl is-active -q "jssdb@$1"
+      return
+    fi
+  done
+  return 1
+}
+meldungen() { journalctl -u "jssdb@$1" -n 8 --no-pager -o cat 2> /dev/null | sed 's/^/    /' >&2 || true; }
+
+zeige_auf() { # LINK TARGET, in one step
+  ln -s "$2" "$programme/$1.neu"
+  mv -T "$programme/$1.neu" "$programme/$1"
+}
+version_von() { basename "$(readlink "$programme/$1")"; }
+
+# Make the version that `aktuell` points at the one that the service starts.
+einrichten() {
+  install -m 644 "$programme/aktuell/jssdb@.service" "$unit"
+  mkdir -p /usr/local/bin /usr/local/sbin
+  ln -sfn "$programme/aktuell/bin/jssdb" /usr/local/bin/jssdb
+  ln -sfn "$programme/aktuell/jssdb-server" /usr/local/sbin/jssdb-server
+  systemctl daemon-reload
+}
+
+installieren() {
+  local neu name ziel p alt gesichert
+  [[ -x $hier/bin/jssdb ]] || fehler "Rufe den Befehl aus dem entpackten Archiv auf: ./jssdb-server installieren"
+  [[ -d /run/systemd/system ]] || fehler "Dieses System startet seine Dienste nicht mit systemd"
+  neu=$("$hier/bin/jssdb" version) || fehler "Das Programm startet auf diesem System nicht. Es braucht Linux auf x86-64 mit glibc ab 2.28"
+  [[ $neu =~ ^jssdb\ ([0-9.]+)\ \(([0-9a-f]+)(.*changed)? ]] || fehler "unbekannte Version: $neu"
+  name=${BASH_REMATCH[1]}-${BASH_REMATCH[2]}${BASH_REMATCH[3]:+-geaendert}
+  ziel=$programme/$name
+
+  if [[ ! -L $programme/aktuell ]]; then
+    # Set up by hand, as the documentation used to say. Do not take that apart.
+    for p in "$unit" /usr/local/bin/jssdb; do
+      [[ ! -e $p ]] || fehler "$p gibt es schon, aber nicht von diesem Paket. Benenne die Datei um und versuche es noch einmal"
+    done
+  fi
+  if ! getent passwd "$konto" > /dev/null; then
+    useradd --system --user-group --no-create-home --home-dir "$daten" --shell "$(command -v nologin || echo /bin/false)" "$konto"
+  fi
+  install -d -o "$konto" -g "$konto" -m 700 "$daten" "$sicherungen" "$sicherungen/vor-update"
+  install -d -o root -g "$konto" -m 750 "$einstellungen"
+
+  if [[ -L $programme/aktuell && $(version_von aktuell) == "$name" ]]; then
+    einrichten
+    sag "$neu ist schon installiert"
+    return
+  fi
+  rm -rf "${ziel:?}.neu" "${ziel:?}"
+  mkdir -p "$ziel.neu"
+  cp -r --no-preserve=ownership "$hier"/. "$ziel.neu/"
+  chmod -R u=rwX,go=rX "$ziel.neu"
+  mv "$ziel.neu" "$ziel"
+  # Where SELinux decides what a service may start.
+  if command -v restorecon > /dev/null; then restorecon -R "$programme" || true; fi
+
+  if [[ ! -L $programme/aktuell ]]; then
+    zeige_auf aktuell "$name"
+    einrichten
+    sag "Installiert: $neu"
+    if [[ -n $(projekte) ]]; then
+      sag "Diese Projekte sind von früher noch da. So startest du sie:"
+      for p in $(projekte); do sag "  systemctl enable --now jssdb@$p"; done
+    else
+      sag "Weiter mit einem Projekt, zum Beispiel: /usr/local/sbin/jssdb-server projekt verkauf"
+    fi
+    return
+  fi
+
+  alt=$(version_von aktuell)
+  mapfile -t laufend < <(laufende)
+  # Whatever goes wrong from here on, the projects shall run again, with the version that is in place then.
+  trap 'for p in "${laufend[@]}"; do systemctl start --no-block "jssdb@$p" || true; done' EXIT
+  for p in "${laufend[@]}"; do systemctl stop "jssdb@$p"; done
+  : > "$ziel/vor-update"
+  for p in $(projekte); do
+    [[ -d $daten/$p/datenbank ]] || continue
+    gesichert=$(als_konto "$programme/$alt/bin/jssdb" app sichern "$p" "$sicherungen/vor-update") ||
+      fehler "'$p' ließ sich nicht sichern. Nichts ist geändert, $alt läuft weiter"
+    sag "$p: $gesichert"
+    printf '%s\t%s\n' "$p" "${gesichert#*: }" >> "$ziel/vor-update"
+  done
+  zeige_auf vorher "$alt"
+  zeige_auf aktuell "$name"
+  einrichten
+  for p in "${laufend[@]}"; do
+    if ! starten "$p"; then
+      sag "'$p' läuft mit der neuen Version nicht:" >&2
+      meldungen "$p"
+      sag "Zurück zu $alt" >&2
+      zurueck_zu_vorher wenn-noetig "${laufend[@]}"
+      trap - EXIT
+      fehler "Das Update ist zurückgenommen, $alt ist wieder da"
+    fi
+  done
+  trap - EXIT
+  for p in "$programme"/*/; do
+    p=$(basename "$p")
+    [[ $p == "$name" || $p == "$alt" || $p == aktuell || $p == vorher ]] || rm -rf "${programme:?}/$p"
+  done
+  sag "Aktualisiert: $neu"
+  sag "Zurück zu $alt: jssdb-server zurueck"
+}
+
+# Whether the version can open the database of a project. Another format is refused at once; reading on is not needed.
+kann_lesen() { # VERSION PROJECT
+  local text code=0
+  [[ -d $daten/$2/datenbank ]] || return 0
+  text=$(als_konto timeout 10 "$programme/$1/bin/jssdb" check --data "$2/datenbank" 2>&1) || code=$?
+  [[ $code == 0 || $code == 124 || $text != *'unsupported storage format version'* ]]
+}
+
+# Put the backup from before the update in the place of a project, which stays under another name.
+daten_zurueck() { # PROJECT BACKUP
+  local weg
+  weg=$1.neuer-stand-$(date +%Y-%m-%d-%H%M%S)
+  als_konto mv -T "$1" "$weg"
+  if ! als_konto "$programme/vorher/bin/jssdb" app wiederherstellen "$2" "$1" > /dev/null; then
+    als_konto rm -rf "./$1"
+    als_konto mv -T "$weg" "$1"
+    fehler "Die Sicherung $2 ließ sich nicht zurückholen. '$1' ist, wie es war"
+  fi
+  # Passwords of sources and the like are in no backup, but still here.
+  tar -C "$daten/$weg/zugang" -cf - . | als_konto tar -C "$1/zugang" -xf - --skip-old-files
+  sag "$1: Daten von vor dem Update. Der neuere Stand liegt in $daten/$weg"
+}
+
+# Needs stopped projects. Starts the given ones.
+zurueck_zu_vorher() { # DATA: nie, wenn-noetig or immer; PROJECT...
+  local p sicherung modus=$1 neu alt schlecht=0
+  shift
+  neu=$(version_von aktuell) alt=$(version_von vorher)
+  for p in $(laufende); do systemctl stop "jssdb@$p"; done
+  while IFS=$'\t' read -r p sicherung; do
+    if [[ $modus == immer ]] || { [[ $modus == wenn-noetig ]] && ! kann_lesen "$alt" "$p"; }; then
+      daten_zurueck "$p" "$sicherung"
+    fi
+  done < "$programme/$neu/vor-update"
+  zeige_auf aktuell "$alt"
+  rm -f "$programme/vorher"
+  einrichten
+  rm -rf "${programme:?}/$neu"
+  for p in "$@"; do
+    starten "$p" || {
+      sag "'$p' startet nicht:" >&2
+      meldungen "$p"
+      schlecht=1
+    }
+  done
+  return $schlecht
+}
+
+zurueck() {
+  local p modus=nie neu alt zu_neu=()
+  case ${1:-} in '') ;; --mit-daten) modus=immer ;; *) fehler "unbekannt: $1" ;; esac
+  [[ -L $programme/vorher ]] || fehler "Es gibt keine Version, zu der es zurückgehen kann"
+  neu=$(version_von aktuell) alt=$(version_von vorher)
+  mapfile -t laufend < <(laufende)
+  trap 'for p in "${laufend[@]}"; do systemctl start --no-block "jssdb@$p" || true; done' EXIT
+  for p in "${laufend[@]}"; do systemctl stop "jssdb@$p"; done
+  if [[ $modus == nie ]]; then
+    for p in $(projekte); do kann_lesen "$alt" "$p" || zu_neu+=("$p"); done
+    if ((${#zu_neu[@]})); then
+      fehler "$alt kann die Daten von ${zu_neu[*]} nicht mehr lesen, weil $neu sie in einem neuen Format gespeichert hat.
+Nichts ist geändert, $neu läuft weiter. Mit den Daten von vor dem Update geht es zurück:
+  jssdb-server zurueck --mit-daten
+Was seitdem eingegeben wurde, fehlt dann. Es bleibt in einem Ordner daneben."
+    fi
+  fi
+  zurueck_zu_vorher "$modus" "${laufend[@]}" || {
+    trap - EXIT
+    fehler "$alt ist wieder da, aber nicht alle Projekte laufen"
+  }
+  trap - EXIT
+  sag "$alt ist wieder da"
+}
+
+projekt() {
+  local name=${1:-} port andere
+  [[ $name =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fehler "Der Name eines Projekts besteht aus kleinen Buchstaben, Ziffern, - und _"
+  [[ -L $programme/aktuell ]] || fehler "JSSDB ist noch nicht installiert"
+  [[ ! -e $einstellungen/$name.conf ]] || fehler "$einstellungen/$name.conf gibt es schon. Starten: systemctl enable --now jssdb@$name"
+  andere=$(for p in $(projekte); do option "$p" --port 4080; done)
+  port=4080
+  while grep -qx "$port" <<< "$andere" || horcht 127.0.0.1 "$port"; do port=$((port + 1)); done
+  als_konto mkdir -p "$name"
+  # Without users everybody on this computer could do everything.
+  if [[ ! -e $daten/$name/zugang/nutzer.yaml ]]; then
+    als_konto "$programme/aktuell/bin/jssdb" app nutzer "$name" chef --rollen alles
+  fi
+  cat > "$einstellungen/$name.conf" << ENDE
+# Wie 'jssdb app starten' das Projekt $name startet. Nach einer Änderung: systemctl restart jssdb@$name
+OPTIONEN="--adresse 127.0.0.1 --port $port"
+# So erreicht die Seite nur, wer auf diesem Rechner ist. Für andere braucht sie ein Zertifikat, das $konto lesen darf:
+# OPTIONEN="--adresse 0.0.0.0 --port 443 --zertifikat $einstellungen/kette.pem --schluessel $einstellungen/schluessel.pem"
+ENDE
+  systemctl enable -q "jssdb@$name"
+  starten "$name" || {
+    meldungen "$name"
+    fehler "'$name' startet nicht. Mehr dazu: journalctl -u jssdb@$name"
+  }
+  sag "'$name' läuft auf http://127.0.0.1:$port, auch nach einem Neustart des Rechners"
+  sag "Von anderen Rechnern ist die Seite nicht erreichbar. Wie das geht, steht in $einstellungen/$name.conf"
+}
+
+stand() {
+  local p
+  [[ -L $programme/aktuell ]] || fehler "JSSDB ist nicht installiert"
+  "$programme/aktuell/bin/jssdb" version
+  if [[ -L $programme/vorher ]]; then sag "davor: $(version_von vorher)"; fi
+  for p in $(projekte); do
+    sag "$p: $(systemctl is-active "jssdb@$p" || true), $(option "$p" --adresse 127.0.0.1):$(option "$p" --port 4080)"
+  done
+}
+
+entfernen() {
+  local p
+  [[ -L $programme/aktuell ]] || fehler "JSSDB ist nicht installiert"
+  for p in $(projekte) $(laufende); do systemctl disable -q --now "jssdb@$p" 2> /dev/null || true; done
+  rm -f "$unit"
+  for p in /usr/local/bin/jssdb /usr/local/sbin/jssdb-server; do
+    if [[ $(readlink "$p") == "$programme"/* ]]; then rm -f "$p"; fi
+  done
+  rm -rf "${programme:?}"
+  systemctl daemon-reload
+  sag "JSSDB ist entfernt. Geblieben sind:
+  $daten  Projekte mit Datenbank, Planwerten und Nutzern
+  $sicherungen  Sicherungen
+  $einstellungen  Einstellungen und Zertifikate
+  und das Konto $konto, dem sie gehören. Nach einem neuen Installieren sind die Projekte wieder da.
+Brauchst du nichts davon mehr, lösche die drei Ordner und dann das Konto mit: userdel $konto"
+}
+
+main() {
+  local befehl=${1:-}
+  shift || true
+  case $befehl in '' | -h | --help | hilfe) hilfe && exit ;; esac
+  [[ $(id -u) == 0 ]] || fehler "Das geht nur als root"
+  umask 022
+  case $befehl in
+    installieren | projekt | zurueck | entfernen)
+      exec 9> /run/jssdb-server.lock
+      flock -n 9 || fehler "Ein anderer jssdb-server arbeitet gerade"
+      "$befehl" "$@" 9>&-
+      ;;
+    stand) stand ;;
+    app | check | recover | drop | sql) als_konto "$programme/aktuell/bin/jssdb" "$befehl" "$@" ;;
+    *) fehler "unbekannt: $befehl. Die Befehle zeigt: jssdb-server hilfe" ;;
+  esac
+}
+# In one line, because an update or a removal replaces this file while it runs.
+main "$@"; exit

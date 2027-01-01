@@ -1,0 +1,29 @@
+# Von jssdb-server installiert und bei jedem Update ersetzt. Eigenes gehört in /etc/jssdb/PROJEKT.conf oder in
+# 'systemctl edit jssdb@PROJEKT'.
+[Unit]
+Description=JSSDB, project %i
+Documentation=https://github.com/Exc3pt10n/jssdb/blob/main/docs/running-on-a-server.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=jssdb
+Group=jssdb
+UMask=0077
+EnvironmentFile=/etc/jssdb/%i.conf
+ExecStart=/opt/jssdb/aktuell/bin/jssdb app starten /var/lib/jssdb/%i --sicherungen /var/backups/jssdb $OPTIONEN
+Restart=on-failure
+RestartSec=5
+# For ports below 1024. Nothing else needs a right of the administrator.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/jssdb /var/backups/jssdb
+
+[Install]
+WantedBy=multi-user.target

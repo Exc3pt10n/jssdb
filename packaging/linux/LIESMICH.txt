@@ -1,0 +1,21 @@
+JSSDB für einen Linux-Server
+@FASSUNG@
+
+Installieren und aktualisieren, als root in diesem Ordner:
+
+  ./jssdb-server installieren
+
+Ein Projekt anlegen und starten. Der Befehl nennt das Passwort des ersten Nutzers:
+
+  /usr/local/sbin/jssdb-server projekt verkauf
+
+Die Seite ist danach nur auf dem Server selbst erreichbar. Wie andere Rechner sie erreichen, wie du ein Modell
+auslieferst, sicherst, zurückgehst und was bei Schäden hilft, steht hier:
+
+  https://github.com/Exc3pt10n/jssdb/blob/main/docs/running-on-a-server.md
+
+Alle Befehle: ./jssdb-server hilfe
+
+Das Archiv ist nicht signiert. JSSDB ist ein Forschungsprototyp. Bewahre von Daten, die du brauchst, immer das Original auf.
+Lizenz: GNU AGPL, Version 3 (LICENSE). Quelltext dieser Fassung: https://github.com/Exc3pt10n/jssdb/tree/@COMMIT@
+Die Lizenzen der enthaltenen Bibliotheken stehen in Lizenzen-Dritter.txt.
