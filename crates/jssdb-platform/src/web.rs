@@ -795,7 +795,9 @@ impl Web {
                 drop(db);
                 let nothing = changes.iter().all(Change::is_nothing);
                 let mut app = self.app_with_room();
+                let storing = self.watch.storing();
                 if run.finish(changes, &mut app.store)?.is_some() {
+                    drop(storing);
                     app.worked(&run);
                     if !nothing {
                         app.renew();
@@ -820,7 +822,9 @@ impl Web {
                 drop(db);
                 let mut warnings: Vec<String> = changes.iter().flat_map(|c| c.warnings.clone()).collect();
                 let mut app = self.app_with_room();
+                let storing = self.watch.storing();
                 if run.finish(changes, &mut app.store)?.is_some() {
+                    drop(storing);
                     app.worked(run);
                     app.renew();
                     app.print = print(&project, self.start);

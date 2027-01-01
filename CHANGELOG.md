@@ -13,6 +13,8 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 
 **Neu**
 
+- Nachricht per Mail oder Teams, wenn eine Sicherung scheitert, eine Tabelle beschädigt ist, die Platte fast voll ist oder das Zertifikat bald abläuft, und noch eine, wenn es vorbei ist.
+- Überwachung von außen: `/health` sagt, ob alles in Ordnung ist, `/metrics` liefert Messwerte für Prometheus. Regeln dafür liegen im Linux-Paket.
 - Paket für Linux-Server: Installieren, Aktualisieren und Zurückgehen mit je einem Befehl.
 - Neue Dateien im Browser oder mit `jssdb app hochladen` auf den Server bringen, mit Vorschau.
 - Weg über einen Testserver (E-Q-P), je Server einstellbar: Der echte Server nimmt dann nur Stände an, die auf dem Testserver freigegeben wurden. Ohne Einstellung bleibt alles wie bisher.
@@ -28,6 +30,7 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 - Datenbanken brauchen viel weniger Platz, im Test mit TPC-H rund ein Viertel.
 - Tabellen und Lieferungen dürfen größer sein als der Arbeitsspeicher, und Berichte darauf sind schneller.
 - Hunderte Nutzer gleichzeitig. Gemessen sind 200, auch wenn alle verschieden filtern.
+- Alle Tabellen werden jeden Tag auf Schäden geprüft, nicht nur nach dem Start.
 - Nach einer vollen Festplatte geht es ohne Neustart weiter, sobald wieder Platz ist.
 - Alle können weiterarbeiten, während das Änderungsprotokoll der Datenbank in die Tabellen übernommen wird.
 
