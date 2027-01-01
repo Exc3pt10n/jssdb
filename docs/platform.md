@@ -546,7 +546,7 @@ sortierung: {nach: umsatz, richtung: aufsteigend, hoechstens: 10}
 - Readers can choose the order and the number, too. A hierarchy in the rows keeps its own order.
 - Readers choose only from `zeilen`, `spalten` and `aufriss`. Everything else in the view stays closed to them, because a report by month may be meant to say nothing about single customers.
 - A filter counts for plan values too. Plannings beside a report must know all `Merkmale` in `aufriss` and `filter`.
-- The Excel file has numbers and dates as such, and a second sheet with title, time and filters. The CSV file has semicolons and decimal commas. Its texts are exactly those of the data, so a text that begins with `=` is a formula for a spreadsheet; the Excel file keeps it a text.
+- The Excel file has numbers and dates as such, and a second sheet with title, time and filters. The CSV file has semicolons and decimal commas. A text in it that a spreadsheet would compute, because it begins with `=`, `+`, `-`, `@` or a control character, gets a `'` in front; numbers stay as they are. The Excel file keeps such texts unchanged, because there they are texts anyway.
 - `bezeichnung` of a `Merkmal` or `Kennzahl` and `einheit` are the headings on the page and in the files. `jssdb app bericht` prints the names of the model.
 
 YAML is read strictly: no anchors, tags or duplicate keys, and every scalar is text, so `nein` stays `nein`.
@@ -976,7 +976,7 @@ The times vary with the load of the shared machine, most of all in the last two 
 Everybody waits only while a run is stored, and that does not take longer with more raw rows: with 200 people and a run every 30 seconds the longest answer in 7 minutes took 0.19 seconds. With 36 million raw rows and runs one after another it took 0.25 seconds. Every few runs the log is folded into the table files. That happens [beside the work](storage-design.md#database-directory); before, everybody waited for it, 2.3 seconds in the same measurement. If more than 64 MB are written meanwhile, further entries and runs wait for its end.
 
 - **What decides is the computing of reports.** It grows with the rows that a report reads. As many reports are computed at once as there are cores, and the others wait. Equal ones are computed once: an answer is kept until the data, the model or the day changes, for everybody who may see the same rows and figures. All kept answers together take at most 64 MB.
-- **At most 512 connections at a time.** Further ones wait until one is free. A page needs one only while it asks for something.
+- **At most 512 connections at a time,** of them 256 by people from one address who have not signed in. If all are taken, strangers make room, those who wait longest first. A page needs one only while it asks for something.
 - **Signing in** takes about 22 ms of one core and 19 MB for each person, because passwords are made slow to guess. All cores but one check them at the same time, as long as that needs at most a sixteenth of the memory. When 500 people signed in at the same moment, half of them were in after 2.6 seconds and the last one after 4.7. Whoever was already in opened a planning in 13 ms meanwhile. For one name passwords are checked one after another, so many tries at once do not get around the wait after five wrong ones.
 - **Not measured:** more rows with many people, other machines, real browsers in this number, a slow network, and longer than an hour at a time.
 
@@ -1015,7 +1015,7 @@ hochladen: [absatz_roh]      # or alle: rohdaten for which the role may send fil
 - **A changed role file counts from the next successful run on**, or from the next start. While the model has an error the old roles stay in force. To take a right away at once, change the roles of the person with `jssdb app nutzer`.
 - **Ist-Werte übernehmen** and submitting need a role without `werte` that may change the planning. For `freigeben` and `sperren`, `ansehen` is enough.
 
-Passwords are stored as Argon2id hashes. After five wrong ones a name has to wait, up to a minute. A session ends after 12 hours, when the platform stops, and with a new password. People can also [sign in with the account of their company](#signing-in-with-the-account-of-the-company).
+Passwords are stored as Argon2id hashes. A new one needs 12 characters and must not be one that many people have. After five wrong ones a name has to wait, up to a minute, but only [at the address they came from](security.md#signing-in), so that a stranger cannot simply keep others out. A session ends after 12 hours, when the platform stops, and with a new password. People can also [sign in with the account of their company](#signing-in-with-the-account-of-the-company).
 
 This protects the page, not the files: whoever can read the project folder can read the database with `jssdb sql`. `jssdb app bericht` shows everything, too. To go back to no users, stop the platform and delete the file `zugang/nutzer.yaml`.
 
@@ -1069,7 +1069,7 @@ The provider has to know `https://jssdb.firma.de/anmeldung/zurueck` as the addre
 - **A name belongs to one person.** Who has signed in stands in `zugang/personen.yaml` with the identifier that the directory never gives twice. Somebody else who gets the same name later is refused, because drafts and rights in tables hang on it. `jssdb app anmeldung PROJEKT NAME --loeschen` gives it free. A name that a local user has cannot come from the directory, and the other way round.
 - **The log** has the first sign-in of everybody, changes of their roles and changed lines of `anmeldung.yaml`.
 - **Another directory** has other identifiers for the same people. After such a change stop the platform and delete `zugang/personen.yaml`, or everybody is refused.
-- **Wrong passwords** in an Active Directory make a person wait here as with local users, whichever of their names they type. The directory counts them too, and may lock the account.
+- **Wrong passwords** in an Active Directory make a person wait here, whichever of their names they type, and wherever the tries come from: otherwise strangers could make the directory lock the account. A browser in which the person has signed in during the last 180 days still gets in. The directory counts them too, and may lock the account.
 - **Secret.** The password of the account is in `zugang/anmeldung-geheimnis.yaml`, on Linux readable only for the owner. Backups leave it out: run `--geheimnis` again after restoring, see `jssdb app einrichten`.
 
 Tried on 2026-12-31 with Samba 4.19 as the Active Directory and made-up people: groups within groups, a second server when the first one hangs, blocked accounts, changed groups and passwords. With Keycloak 26 as the provider, in a browser: signing in, a refused person, a code in another browser or used twice, a blocked account, a changed group, and another account after signing out; there also `--einrichten` with typical mistakes: unknown certificate authority, wrong address, client id or secret, a missing redirect address, and no groups. **Not tried:** Entra ID, an Active Directory of Microsoft, and one with several domains; people and groups must be in the domain of `basis`.
@@ -1096,7 +1096,7 @@ Without `--adresse` only this computer can connect. Any other address is refused
 - **Certificate.** Two files in PEM format: the certificate followed by the ones that lead to its root, and the key. They come from the authority of your company or from a public one, such as Let's Encrypt. `starten` does not make one itself, because browsers warn of such certificates and people would learn to ignore that. A renewed certificate is used from the next connection on, without a restart. If it cannot be read, the old one stays in use and the platform writes the reason to its log.
 - **Encryption** is TLS 1.2 or 1.3 by [rustls](https://github.com/rustls/rustls).
 - **Only the platform** listens there. The server of the database and its PostgreSQL port stay on 127.0.0.1.
-- **For a company network or a VPN.** The page [answers up to 512 connections at a time](#how-many-people-it-serves) and has not been examined by outside security testers, so do not put it on the open internet.
+- **For a company network or a VPN.** The page [answers up to 512 connections at a time](#how-many-people-it-serves) and has not been examined by outside security testers, so do not put it on the open internet. What was examined, known gaps and the limits for strangers: [Security of the platform](security.md).
 
 ## Watching the platform
 
@@ -1147,9 +1147,9 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 
 - **A point is the whole project at one moment.** Files are cut into pieces of about 1 MiB where their content says so, and each different piece is stored once. So a large table that was computed anew with a few other rows costs little. If nothing has changed, there is no new point.
 - **How much can be missing.** A round begins every 10 minutes, and a point counts when it is written. So it is at most 15 minutes as long as writing one takes less than 5. The first one saves everything and can take longer.
-- **How long they stay.** All points for 48 hours, then the last one of each day for 14 days. Once a day pieces that no point needs are deleted.
-- **Damage.** The blocks of the tables are checked while they are copied, so a damaged table gets into no point. Every piece is read again about once a day; one that does not fit its checksum is stored anew if the project still has it. Restoring checks every file and refuses if one is wrong.
-- **The second folder has a thread of its own,** so a network drive that hangs does not stop the first one. On Linux it is refused while it is on the same disk as the project, because then the other computer is most likely not mounted.
+- **How long they stay.** All points for 48 hours, then the last one of each day for 14 days. Once a day pieces that no point needs are deleted. At most two points go in each round, so a clock that is wrong for a while does not cost all of them. Points made meanwhile keep the wrong time.
+- **Damage.** The blocks of the tables are checked while they are copied, so a damaged table gets into no point. Every piece is read again about once a day, and all points are compared with the pieces that are there. What is damaged, gone or cannot be read is stored anew if the project still has it, and is reported. A point that stays incomplete is renamed to `.kaputt`, so that nobody relies on it. Restoring checks every file and refuses if one is wrong.
+- **The second folder has a thread of its own,** so a network drive that hangs does not stop the first one. On Linux it is refused while it is on the disk of the project, of the first backup or of the system (`/`, `/var`, `/home`, `/tmp`), because then the other computer is most likely not mounted. An empty folder on some further disk of this computer is not recognized.
 - **One folder for each server.** Two servers with the same path and name of a project would mix their points in a shared folder. The one that started first notices it, stops saving there and reports it. That is also what an old server does that still runs after the project has moved.
 - **Failures** are tried again every minute and told after the third in a row, or if there was no point for 30 minutes.
 - **Left out** is the same as in a full copy. A point that is made while a model is shipped goes back to the old model when it is restored.

@@ -24,7 +24,7 @@ impl Place {
         Store::open(self.0.join("p").join(DATABASE)).unwrap()
     }
     fn target(&self) -> Target {
-        Target::new(&self.0.join("p"), &self.0.join("s"), false)
+        Target::new(&self.0.join("p"), &self.0.join("s"))
     }
     fn series(&self) -> PathBuf {
         self.0.join("s/p-laufend")
@@ -35,6 +35,11 @@ impl Place {
         let mut all: Vec<_> = folders.iter().flat_map(|f| entries(f).unwrap().unwrap()).map(|p| (fs::metadata(&p).unwrap().len(), p)).collect();
         all.sort();
         all
+    }
+    #[cfg(unix)]
+    fn pieces_or_links(&self) -> usize {
+        let folders = entries(&self.series().join(PIECES)).unwrap().unwrap();
+        folders.iter().map(|f| entries(f).unwrap().unwrap().len()).sum()
     }
 }
 
@@ -182,7 +187,7 @@ fn damage_is_found_and_mended() {
     let refused = restore(&f.series(), None, &f.0.join("neu")).unwrap_err();
     assert!(refused.contains("ist beschädigt") && refused.contains("--zeitpunkt"), "{refused}");
     // Every piece has its turn within a day.
-    let pieces = Pieces::of(&f.series());
+    let mut pieces = Pieces::of(&f.series());
     assert_eq!((0..ROUNDS).map(|r| pieces.look_after(r).unwrap()).sum::<usize>(), 1);
     assert!(!victim.exists());
     // A point that is not whole is not taken for the last one, although nothing has changed.
@@ -261,12 +266,12 @@ fn old_points_thin_out() {
 fn a_far_folder_must_really_be_far() {
     let f = Place::new("far");
     let mut s = f.store();
-    let mut far = |into: &Path| save(&mut Target::new(&f.0.join("p"), into, true), &mut s);
+    let mut far = |into: &Path| save(&mut Target::far(&f.0.join("p"), into, None), &mut s);
     assert!(far(&f.0.join("nirgends")).unwrap_err().contains("ist nicht erreichbar"));
     #[cfg(unix)]
     {
         fs::create_dir(f.0.join("s")).unwrap();
-        assert!(far(&f.0.join("s")).unwrap_err().contains("liegt auf derselben Platte"));
+        assert!(far(&f.0.join("s")).unwrap_err().contains("liegt auf einer Platte dieses Rechners"));
         assert!(entries(&f.0.join("s")).unwrap().unwrap().is_empty());
     }
 }
@@ -279,12 +284,138 @@ fn projects_of_the_same_name_do_not_mix() {
     save(&mut f.target(), &mut s).unwrap();
     let mut other = Store::open(f.0.join("q/p").join(DATABASE)).unwrap();
     other.create_table("andere", rows(0, 3)).unwrap();
-    let saved = save(&mut Target::new(&f.0.join("q/p"), &f.0.join("s"), false), &mut other).unwrap();
+    let saved = save(&mut Target::new(&f.0.join("q/p"), &f.0.join("s")), &mut other).unwrap();
     assert!(saved.point.unwrap().starts_with(f.0.join("s/p-laufend-2")));
     assert_eq!(list(&f.series()).unwrap().len(), 1);
     // Two programs at once would delete what the other one needs.
     let _lock = lock(&f.series()).unwrap();
     assert!(save(&mut f.target(), &mut s).unwrap_err().contains("ein anderes Programm"));
+}
+
+/// A project with a large file, its target, and the list of the pieces of that file.
+fn large(name: &str) -> (Place, Store, Target, PathBuf) {
+    let f = Place::new(name);
+    let (mut s, mut t) = (f.store(), f.target());
+    let bytes: Vec<u8> = (0..2_500_000_u32).flat_map(|i| i.wrapping_mul(0x9E37_79B9).rotate_left(i % 31).wrapping_mul(i | 1).to_le_bytes()).collect();
+    f.write("p/daten/gross.bin", bytes);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    save(&mut t, &mut s).unwrap();
+    let (_, last) = t.last.as_ref().unwrap();
+    let list = last.items.iter().find_map(|i| if let Content::List(p) = &i.content { Some(*p) } else { None }).unwrap();
+    let list = Pieces::of(&f.series()).path(&list.sum);
+    (f, s, t, list)
+}
+
+fn comes_back(f: &Place) {
+    let to = f.0.join("neu");
+    create_private_dir(&to).unwrap();
+    restore(&f.series(), None, &to).unwrap();
+    assert!(fs::read(to.join("daten/gross.bin")).unwrap() == fs::read(f.0.join("p/daten/gross.bin")).unwrap());
+    fs::remove_dir_all(&to).unwrap();
+}
+
+/// A drive that gives an error is no reason to delete what it holds.
+#[cfg(unix)]
+#[test]
+fn what_cannot_be_read_costs_nothing_else() {
+    let (f, mut s, mut t, list) = large("unreadable");
+    let (kept, pieces) = (fs::read(&list).unwrap(), f.pieces().len());
+    // A link to itself is there and gives an error.
+    let spoil = |path: &Path| {
+        fs::remove_file(path).unwrap();
+        std::os::unix::fs::symlink(path, path).unwrap();
+    };
+    spoil(&list);
+    let needs = Pieces::of(&f.series()).examine(&f.series()).unwrap();
+    assert!(needs.is_partial && needs.broken.is_empty());
+    t.swept = 0;
+    // The project still has the file, so the list is written anew.
+    assert!(save(&mut t, &mut s).unwrap().problem.unwrap().contains("nicht lesen"));
+    assert!(fs::read(&list).unwrap() == kept && f.pieces().len() >= pieces);
+    assert!(save(&mut t, &mut s).unwrap().problem.is_none());
+    comes_back(&f);
+
+    // Found while reading everything again. It is told as long as it lasts, and mended too.
+    spoil(&list);
+    let mut all = Pieces::of(&f.series());
+    assert_eq!((0..ROUNDS).map(|r| all.look_after(r).unwrap()).sum::<usize>(), 0);
+    assert_eq!(all.bad.len(), 1);
+    (t.bad, t.last) = (all.bad, None);
+    assert!(save(&mut t, &mut s).unwrap().problem.is_some());
+    assert!(save(&mut t, &mut s).unwrap().problem.is_none());
+    comes_back(&f);
+
+    // Without the file only older points need it. They stay, and nothing is swept away.
+    spoil(&list);
+    fs::remove_file(f.0.join("p/daten/gross.bin")).unwrap();
+    t.swept = 0;
+    let (points_before, pieces) = (points(&f.series()).unwrap().len(), f.pieces_or_links());
+    for _ in 0..2 {
+        assert!(save(&mut t, &mut s).unwrap().problem.is_some());
+    }
+    assert!(points(&f.series()).unwrap().len() > points_before && f.pieces_or_links() >= pieces);
+}
+
+#[test]
+fn pieces_that_vanish_are_noticed() {
+    let (f, mut s, mut t, list) = large("vanish");
+    let largest = f.pieces().pop().unwrap().1;
+    for gone in [&list, &largest] {
+        fs::remove_file(gone).unwrap();
+        t.swept = 0;
+        assert!(save(&mut t, &mut s).unwrap().problem.unwrap().contains("fehlten Teile"));
+        assert!(gone.exists() && save(&mut t, &mut s).unwrap().problem.is_none());
+        comes_back(&f);
+    }
+    // What the project does not have any more is lost, and then no point pretends to have it.
+    fs::remove_file(&largest).unwrap();
+    fs::remove_file(f.0.join("p/daten/gross.bin")).unwrap();
+    t.swept = 0;
+    assert!(save(&mut t, &mut s).unwrap().problem.is_some());
+    let left = points(&f.series()).unwrap();
+    assert_eq!(left.len(), 1);
+    create_private_dir(&f.0.join("neu")).unwrap();
+    restore(&f.series(), None, &f.0.join("neu")).unwrap();
+}
+
+#[test]
+fn a_wrong_clock_costs_few_points() {
+    let f = Place::new("clock");
+    let (mut s, mut t) = (f.store(), f.target());
+    save(&mut t, &mut s).unwrap();
+    let folder = f.series().join(POINTS);
+    let (_, one) = points(&f.series()).unwrap().remove(0);
+    for i in 10..60 {
+        fs::copy(&one, folder.join(format!("2020-01-01-0000{i}.stand"))).unwrap();
+    }
+    save(&mut t, &mut s).unwrap();
+    assert_eq!(points(&f.series()).unwrap().len(), 51 - FORGET);
+}
+
+/// Names that Windows does not have are fine elsewhere.
+#[cfg(unix)]
+#[test]
+fn unusual_names_are_saved() {
+    let f = Place::new("names");
+    let (mut s, mut t) = (f.store(), f.target());
+    f.write("p/daten/Stand 10:15 a\\b.csv", "x");
+    save(&mut t, &mut s).unwrap();
+    create_private_dir(&f.0.join("neu")).unwrap();
+    restore(&f.series(), None, &f.0.join("neu")).unwrap();
+    assert_eq!(fs::read(f.0.join("neu/daten/Stand 10:15 a\\b.csv")).unwrap(), b"x");
+}
+
+#[test]
+fn secrets_of_this_computer_stay_here() {
+    let f = Place::new("secrets");
+    let (mut s, mut t) = (f.store(), f.target());
+    create_private_dir(&f.0.join("p/zugang")).unwrap();
+    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::notify::FILE, crate::notify::TOLD, crate::tries::KEY];
+    secrets.iter().for_each(|name| f.write(&format!("p/zugang/{name}"), "x"));
+    f.write("p/zugang/nutzer.yaml", "x");
+    save(&mut t, &mut s).unwrap();
+    let (_, last) = t.last.as_ref().unwrap();
+    assert_eq!(last.items.iter().filter(|i| i.path.starts_with("zugang/")).map(|i| &i.path[..]).collect::<Vec<_>>(), ["zugang/nutzer.yaml"]);
 }
 
 #[test]
@@ -307,7 +438,7 @@ fn two_servers_do_not_share_a_folder() {
 /// The folder may lie where others can write.
 #[test]
 fn no_path_leads_out_of_the_project() {
-    for bad in ["../x", "/etc/passwd", "a/../../x", "", "C:/x", "a\\..\\x", "."] {
+    for bad in ["../x", "/etc/passwd", "a/../../x", "", "."].iter().chain(if cfg!(windows) { &["C:/x", "a\\..\\x"][..] } else { &[] }) {
         assert!(!stays_inside(bad), "{bad}");
     }
     assert!(stays_inside("daten/ä b.csv") && stays_inside(".alt/vollstaendig"));

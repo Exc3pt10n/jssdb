@@ -42,6 +42,10 @@ const ALL: i64 = 48 * HOUR;
 /// After that the last one of each day, for so long.
 const DAILY: i64 = 14 * 24 * HOUR;
 const HOUR: i64 = 60 * 60 * 1_000_000;
+const DAY: i64 = 24 * HOUR;
+/// So many points are deleted in a round at most. One becomes too old in each, and a clock that is wrong for a while must not
+/// cost all of them.
+const FORGET: usize = 2;
 
 /// The smallest and the largest piece, except at the end of a file.
 const MIN: usize = 256 << 10;
@@ -172,6 +176,31 @@ fn sync_folder(dir: &Path) {
     let _ = dir;
 }
 
+/// Why a piece cannot be used.
+enum Lost {
+    /// It is gone or has other bytes.
+    Surely(String),
+    /// It may be fine.
+    Perhaps(String),
+}
+
+impl From<Lost> for String {
+    fn from(l: Lost) -> String {
+        match l {
+            Lost::Surely(e) | Lost::Perhaps(e) => e,
+        }
+    }
+}
+
+/// What the points need.
+struct Needs {
+    pieces: HashSet<Sum>,
+    /// The points that cannot be restored.
+    broken: Vec<PathBuf>,
+    /// A list could not be read, so `pieces` is not all.
+    is_partial: bool,
+}
+
 /// The folder in which the pieces are.
 struct Pieces {
     dir: PathBuf,
@@ -179,12 +208,15 @@ struct Pieces {
     fresh: Vec<(PathBuf, PathBuf)>,
     /// Known to be there.
     seen: HashSet<Sum>,
+    /// Those that are there but could not be read. A drive may be better soon or never, so they stay, but nothing
+    /// new relies on them.
+    bad: HashSet<Sum>,
     written: u64,
 }
 
 impl Pieces {
     fn of(series: &Path) -> Pieces {
-        Pieces { dir: series.join(PIECES), fresh: Vec::new(), seen: HashSet::new(), written: 0 }
+        Pieces { dir: series.join(PIECES), fresh: Vec::new(), seen: HashSet::new(), bad: HashSet::new(), written: 0 }
     }
 
     fn path(&self, sum: &Sum) -> PathBuf {
@@ -198,7 +230,7 @@ impl Pieces {
 
     fn put(&mut self, bytes: &[u8]) -> Result<Piece, String> {
         let p = Piece { sum: sum_of(bytes), size: bytes.len() as u32 };
-        if !self.seen.contains(&p.sum) && !self.is_there(&p) {
+        if !self.seen.contains(&p.sum) && (self.bad.contains(&p.sum) || !self.is_there(&p)) {
             let path = self.path(&p.sum);
             let folder = path.parent().expect("has one");
             match create_private_dir(folder) {
@@ -234,19 +266,103 @@ impl Pieces {
     }
 
     /// The bytes of a piece, if they are the right ones.
-    fn get(&self, p: &Piece) -> Result<Vec<u8>, String> {
-        let path = self.path(&p.sum);
-        let bytes = fs::read(&path).map_err(|e| failed(&path, &e))?;
-        if bytes.len() != p.size as usize || sum_of(&bytes) != p.sum { Err(failed(&path, &"ist beschädigt")) } else { Ok(bytes) }
+    fn get(&self, sum: &Sum) -> Result<Vec<u8>, Lost> {
+        let path = self.path(sum);
+        let bytes = fs::read(&path).map_err(|e| {
+            let text = failed(&path, &e);
+            if e.kind() == ErrorKind::NotFound { Lost::Surely(text) } else { Lost::Perhaps(text) }
+        })?;
+        if sum_of(&bytes) == *sum { Ok(bytes) } else { Err(Lost::Surely(failed(&path, &"ist beschädigt"))) }
     }
 
-    fn list(&self, c: &Content) -> Result<Vec<Piece>, String> {
+    fn list(&self, c: &Content) -> Result<Vec<Piece>, Lost> {
         let list = match c {
             Content::Pieces(all) => return Ok(all.clone()),
-            Content::List(list) => self.get(list)?,
+            Content::List(list) => self.get(&list.sum)?,
         };
         let one = |b: &[u8; 36]| Piece { sum: b[..32].try_into().expect("32 bytes"), size: u32::from_le_bytes(b[32..].try_into().expect("4 bytes")) };
         Ok(list.as_chunks::<36>().0.iter().map(one).collect())
+    }
+
+    /// Whether a new point may refer to this content instead of storing it.
+    fn is_whole(&mut self, c: &Content) -> bool {
+        let list = if let Content::List(p) = c { Some(*p) } else { None };
+        match self.list(c) {
+            Ok(all) => all.iter().chain(&list).all(|p| self.is_there(p) && !self.bad.contains(&p.sum)),
+            Err(e) => {
+                if let (Lost::Perhaps(_), Some(p)) = (e, list) {
+                    self.bad.insert(p.sum);
+                }
+                false
+            }
+        }
+    }
+
+    /// The pieces that are there, with their sizes as far as they can be told.
+    fn all(&self) -> Result<HashMap<Sum, Option<u64>>, String> {
+        let mut out = HashMap::new();
+        for first in 0..=255_u8 {
+            for path in entries(&self.dir.join(hex(&[first])))?.unwrap_or_default() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                let Some(sum) = from_hex(&format!("{first:02x}{name}")) else { continue };
+                match fs::metadata(&path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    m => drop(out.insert(sum, m.ok().map(|m| m.len()))),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compare all points with the pieces that are there.
+    fn examine(&mut self, series: &Path) -> Result<Needs, String> {
+        let all = self.all()?;
+        let is_there = |p: &Piece| all.get(&p.sum).is_some_and(|size| size.is_none_or(|s| s == u64::from(p.size)));
+        let mut needs = Needs { pieces: HashSet::new(), broken: Vec::new(), is_partial: false };
+        // Most points share most lists.
+        let mut lists: HashMap<Sum, bool> = HashMap::new();
+        for (_, path) in points(series)? {
+            let point = match Point::read(&path) {
+                Ok(p) => p,
+                Err(Unreadable::Damaged) => {
+                    needs.broken.push(path);
+                    continue;
+                }
+                Err(Unreadable::Other(e)) => return Err(e),
+            };
+            let mut is_whole = true;
+            for i in &point.items {
+                if let Content::List(p) = &i.content {
+                    if let Some(known) = lists.get(&p.sum) {
+                        is_whole &= known;
+                        continue;
+                    }
+                    needs.pieces.insert(p.sum);
+                }
+                let whole = match self.list(&i.content) {
+                    Ok(pieces) => {
+                        needs.pieces.extend(pieces.iter().map(|p| p.sum));
+                        pieces.iter().all(is_there)
+                    }
+                    Err(Lost::Surely(_)) => false,
+                    Err(Lost::Perhaps(_)) => {
+                        needs.is_partial = true;
+                        if let Content::List(p) = &i.content {
+                            self.bad.insert(p.sum);
+                        }
+                        true
+                    }
+                };
+                if let Content::List(p) = &i.content {
+                    lists.insert(p.sum, whole);
+                }
+                is_whole &= whole;
+            }
+            if !is_whole {
+                needs.broken.push(path);
+            }
+        }
+        Ok(needs)
     }
 
     /// Store what `read` hands over, and say how much it was.
@@ -287,16 +403,21 @@ impl Pieces {
 
     /// Read some of the pieces again, others in each round, and delete damaged ones, so that the next
     /// point stores them anew if the project still has them. Says how many there were.
-    fn look_after(&self, round: i64) -> Result<usize, String> {
+    fn look_after(&mut self, round: i64) -> Result<usize, String> {
         let (mut damaged, step) = (0, 256 / ROUNDS);
         for first in (0..step).map(|i| (round.rem_euclid(ROUNDS) * step + i) as u8) {
-            let folder = self.dir.join(hex(&[first]));
-            for path in entries(&folder)?.unwrap_or_default() {
+            for path in entries(&self.dir.join(hex(&[first])))?.unwrap_or_default() {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
                 let Some(sum) = from_hex(&format!("{first:02x}{name}")) else { continue };
-                if sum_of(&fs::read(&path).map_err(|e| failed(&path, &e))?) != sum {
-                    fs::remove_file(&path).map_err(|e| failed(&path, &e))?;
-                    damaged += 1;
+                match self.get(&sum) {
+                    Ok(_) => {}
+                    Err(Lost::Perhaps(_)) => drop(self.bad.insert(sum)),
+                    // Perhaps only the way here was disturbed.
+                    Err(Lost::Surely(_)) if !matches!(self.get(&sum), Err(Lost::Surely(_))) => {}
+                    Err(Lost::Surely(_)) => {
+                        fs::remove_file(&path).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(failed(&path, &e)) })?;
+                        damaged += 1;
+                    }
                 }
             }
         }
@@ -371,7 +492,7 @@ impl Point {
 
 /// Whoever can write to the folder of the backups must not be able to write elsewhere through it.
 fn stays_inside(path: &str) -> bool {
-    !path.is_empty() && !path.contains(['\\', ':']) && Path::new(path).components().all(|c| matches!(c, Component::Normal(_)))
+    !path.is_empty() && Path::new(path).components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// The time in the name of a point, in microseconds.
@@ -425,17 +546,26 @@ pub struct Target {
     into: PathBuf,
     /// It is meant to be on another computer.
     is_far: bool,
+    /// The folder of the first backup, which is on this computer.
+    first: Option<PathBuf>,
     /// The last point, as far as it is known to be complete.
     last: Option<(PathBuf, Point)>,
     /// The time of the newest point that this target has seen or made. Nobody else may add one.
     newest: Option<i64>,
-    /// The day on which pieces were last swept away.
+    /// The day on which the points were last compared with the pieces, and pieces that nobody needs swept away.
     swept: i64,
+    /// See `Pieces::bad`.
+    bad: HashSet<Sum>,
 }
 
 impl Target {
-    pub fn new(project: &Path, into: &Path, is_far: bool) -> Target {
-        Target { project: project.into(), into: into.into(), is_far, last: None, newest: None, swept: 0 }
+    pub fn new(project: &Path, into: &Path) -> Target {
+        Target { project: project.into(), into: into.into(), is_far: false, first: None, last: None, newest: None, swept: 0, bad: HashSet::new() }
+    }
+
+    /// One on another computer, besides the `first` one.
+    pub fn far(project: &Path, into: &Path, first: Option<&Path>) -> Target {
+        Target { is_far: true, first: first.map(Path::to_path_buf), ..Target::new(project, into) }
     }
 
     /// A folder on another computer that is not mounted looks like an empty one on this disk.
@@ -450,8 +580,11 @@ impl Target {
         {
             use std::os::unix::fs::MetadataExt;
             let disk = |p: &Path| fs::metadata(p).map(|m| m.dev()).map_err(|e| failed(p, &e));
-            if disk(&self.into)? == disk(&self.project)? {
-                return Err(failed(&self.into, &"liegt auf derselben Platte wie das Projekt. Ist der Ordner des anderen Rechners eingehängt?"));
+            let far = disk(&self.into)?;
+            // Where a folder that waits for its mount can lie.
+            let here = ["/", "/var", "/home", "/tmp"].iter().map(Path::new).chain(self.first.as_deref());
+            if far == disk(&self.project)? || here.into_iter().any(|p| disk(p).is_ok_and(|d| d == far)) {
+                return Err(failed(&self.into, &"liegt auf einer Platte dieses Rechners. Ist der Ordner des anderen Rechners eingehängt?"));
             }
         }
         Ok(())
@@ -494,28 +627,55 @@ impl Target {
                                          für jeden Server einen eigenen Ordner und starte neu"));
         }
         let mut pieces = Pieces::of(&series);
+        pieces.bad = std::mem::take(&mut self.bad);
+        let saved = self.round(&project, &series, &mut pieces, snapshot);
+        self.bad = pieces.bad;
+        saved
+    }
+
+    fn round(&mut self, project: &Path, series: &Path, pieces: &mut Pieces, snapshot: &mut Look) -> Result<Saved, String> {
+        for sum in std::mem::take(&mut pieces.bad) {
+            match pieces.get(&sum) {
+                Ok(_) => {}
+                Err(Lost::Perhaps(_)) => drop(pieces.bad.insert(sum)),
+                Err(Lost::Surely(_)) => (self.last, self.swept) = (None, 0),
+            }
+        }
         let mut problems = Vec::new();
-        self.find_last(&series, &pieces, &mut problems)?;
-        let done = self.make(&project, &series, &mut pieces, snapshot);
+        // None of this may keep the present state from being saved.
+        let checked = self.tidy(series, pieces);
+        let broken = *checked.as_ref().unwrap_or(&0);
+        if !pieces.bad.is_empty() {
+            self.last = None;
+        }
+        self.find_last(series, pieces, &mut problems)?;
+        let done = self.make(project, series, pieces, snapshot);
         if done.is_err() {
             pieces.fresh.iter().for_each(|(new, _)| drop(fs::remove_file(new)));
         }
         let point = done?;
-        self.tidy(&series, &pieces)?;
+        checked?;
+        if broken > 0 {
+            self.give_up(series, pieces)?;
+            problems.push(format!("bei {broken} Ständen fehlten Teile"));
+        }
         let damaged = pieces.look_after(now() / ROUND)?;
         if damaged > 0 {
-            // What of it the project still has is stored anew next time.
-            self.last = None;
-            problems.push(format!("{damaged} beschädigte Teile"));
+            // What of it the project still has is stored anew next time, and the points are compared with that.
+            (self.last, self.swept) = (None, 0);
+            problems.push(format!("{damaged} Teile waren beschädigt"));
         }
-        let problem = (!problems.is_empty()).then(|| failed(&series, &&*format!(
-            "{}. Was das Projekt noch hat, wird neu gesichert, aber einzelne ältere Stände lassen sich nicht mehr zurückholen. Prüfe die Platte dort",
+        if !pieces.bad.is_empty() {
+            problems.push(format!("{} Teile lassen sich nicht lesen", pieces.bad.len()));
+        }
+        let problem = (!problems.is_empty()).then(|| failed(series, &&*format!(
+            "{}. Was das Projekt noch hat, wird neu gesichert, aber einzelne ältere Stände lassen sich vielleicht nicht mehr zurückholen. Prüfe die Platte dort",
             problems.join(" und "))));
         Ok(Saved { point, bytes: pieces.written, problem })
     }
 
     /// Find the last point, of which the next one takes what has not changed.
-    fn find_last(&mut self, series: &Path, pieces: &Pieces, problems: &mut Vec<String>) -> Result<(), String> {
+    fn find_last(&mut self, series: &Path, pieces: &mut Pieces, problems: &mut Vec<String>) -> Result<(), String> {
         let mut all = points(series)?;
         if self.last.as_ref().is_some_and(|(path, _)| all.last().is_some_and(|(_, p)| p == path)) {
             return Ok(());
@@ -524,12 +684,8 @@ impl Target {
         while let Some((_, path)) = all.pop() {
             match Point::read(&path) {
                 Ok(mut point) => {
-                    let whole = |c: &Content| {
-                        let list = if let Content::List(p) = c { pieces.is_there(p) } else { true };
-                        list && pieces.list(c).is_ok_and(|all| all.iter().all(|p| pieces.is_there(p)))
-                    };
                     for i in &mut point.items {
-                        if !whole(&i.content) {
+                        if !pieces.is_whole(&i.content) {
                             // Differs from every other, so that the file is read and a new point is made.
                             (i.key, i.content) = (String::new(), Content::Pieces(vec![]));
                             i.size = u64::MAX;
@@ -540,8 +696,7 @@ impl Target {
                 }
                 Err(Unreadable::Other(e)) => return Err(e),
                 Err(Unreadable::Damaged) => {
-                    let to = PathBuf::from(format!("{}{BROKEN}", path.display()));
-                    fs::rename(&path, &to).map_err(|e| failed(&path, &e))?;
+                    set_aside(&path)?;
                     problems.push(format!("der Stand vom {} ist beschädigt", show_time(time_of(&path).unwrap_or(0))));
                 }
             }
@@ -588,36 +743,44 @@ impl Target {
         Ok(Some(path))
     }
 
-    /// Forget old points, and once a day also the pieces that only they had.
-    fn tidy(&mut self, series: &Path, pieces: &Pieces) -> Result<(), String> {
-        let all = points(series)?;
-        for path in superfluous(&all, now()) {
+    /// Forget old points, and once a day compare the others with the pieces and delete those that only old ones had.
+    /// Says how many points cannot be restored. Then nothing is deleted before `give_up`.
+    fn tidy(&mut self, series: &Path, pieces: &mut Pieces) -> Result<usize, String> {
+        for path in superfluous(&points(series)?, now()).into_iter().take(FORGET) {
             fs::remove_file(path).map_err(|e| failed(path, &e))?;
         }
-        let today = now() / (24 * HOUR);
-        if self.swept == today {
-            return Ok(());
+        if self.swept == now() / DAY {
+            return Ok(0);
         }
-        let mut needed = HashSet::new();
-        for (_, path) in points(series)? {
-            let point = match Point::read(&path) {
-                Ok(p) => p,
-                // `find_last` or whoever wants to restore it tells about that. Its pieces are of no use.
-                Err(Unreadable::Damaged) => continue,
-                Err(Unreadable::Other(e)) => return Err(e),
-            };
-            for i in point.items {
-                match &i.content {
-                    Content::List(p) if !needed.insert(p.sum) => {}
-                    // Without its list, the file is lost anyway.
-                    c => needed.extend(pieces.list(c).unwrap_or_default().iter().map(|p| p.sum)),
-                }
-            }
+        let needs = pieces.examine(series)?;
+        if needs.broken.is_empty() {
+            self.sweep(pieces, &needs)?;
+        } else {
+            // So that the next point looks for what is missing.
+            self.last = None;
         }
-        pieces.sweep(&needed)?;
-        self.swept = today;
+        Ok(needs.broken.len())
+    }
+
+    /// Set the points aside that cannot be restored, although the present state was saved again since.
+    fn give_up(&mut self, series: &Path, pieces: &mut Pieces) -> Result<(), String> {
+        let needs = pieces.examine(series)?;
+        needs.broken.iter().try_for_each(|path| set_aside(path))?;
+        self.sweep(pieces, &needs)
+    }
+
+    fn sweep(&mut self, pieces: &Pieces, needs: &Needs) -> Result<(), String> {
+        if !needs.is_partial {
+            pieces.sweep(&needs.pieces)?;
+            self.swept = now() / DAY;
+        }
         Ok(())
     }
+}
+
+/// Keep a point that cannot be restored under another name, so that nobody relies on it.
+fn set_aside(path: &Path) -> Result<(), String> {
+    fs::rename(path, format!("{}{BROKEN}", path.display())).map_err(|e| failed(path, &e))
 }
 
 /// Save the database: the time of the state, and its files.
@@ -804,11 +967,14 @@ pub fn restore(series: &Path, moment: Option<i64>, to: &Path) -> Result<i64, Str
         fs::create_dir_all(to.join(f)).map_err(|e| failed(to, &e))?;
     }
     for i in &point.items {
+        if cfg!(windows) && i.path.contains(['\\', ':']) {
+            return Err(failed(Path::new(&i.path), &"kann es unter Windows mit diesem Namen nicht geben. Hole die Sicherung unter Linux zurück"));
+        }
         let path = to.join(&i.path);
         let mut file = create_private(&path).map_err(|e| failed(&path, &e))?;
         let mut size = 0;
-        for p in pieces.list(&i.content).map_err(advice)? {
-            let bytes = pieces.get(&p).map_err(advice)?;
+        for p in pieces.list(&i.content).map_err(|e| advice(e.into()))? {
+            let bytes = pieces.get(&p.sum).map_err(|e| advice(e.into()))?;
             file.write_all(&bytes).map_err(|e| failed(&path, &e))?;
             size += bytes.len() as u64;
         }

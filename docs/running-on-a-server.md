@@ -165,6 +165,19 @@ The check "Server package" (`.github/workflows/server-package.yml`) does all thi
 
 **Tried** on 1 January 2027 in a container with AlmaLinux 8, on a file system of its own that was stopped without writing what was still in memory ([nachgestellter_ausfall.sh](../packaging/linux/probe/nachgestellter_ausfall.sh)): after 20 such cuts none of 9,726 confirmed entries was missing. In 20 minutes with 200 people, 20 deliveries and a backup every 2 minutes no figure was wrong and nothing failed. The program noticed a killed service, an entry that was changed behind its back, a delivery with another row, and a database from before the cut. **Not done yet:** 72 hours and real power cuts on a real machine.
 
+## What was tried with a lost server
+
+On 1 January 2027, with containers on one cloud machine and a folder outside them as the second backup:
+
+| Tried | Result |
+|---|---|
+| Server deleted with its disk, after 30 minutes in which 8 people confirmed 28,256 entries and all tables were computed anew every 97 seconds. The moment was the worst one, just before the next point | An empty container with nothing but the program had the project back from the second backup after 0.9 seconds. What people entered in the last 9.8 minutes was missing, everything before was there |
+| The same project of 10.6 GB, deleted, with nothing of the backup in memory | [back after 27 seconds](platform.md#points-every-10-minutes) |
+
+An agent that did not know JSSDB also replaced a killed server with the package alone, with nothing but the [German manual](handbuch/notfall.md): the page was back after 24 seconds.
+
+Not tried: a second machine with a real network drive in between.
+
 ## What was tried before there was a package
 
 On 31 December 2026, with containers that run systemd on one cloud machine, a network without a way out, a test authority for certificates and 1 million rows:

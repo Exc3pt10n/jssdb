@@ -99,6 +99,7 @@ Every day, and when a library changes, a third one looks for [known vulnerabilit
 [Hardware](docs/hardware-backends.md) ·
 [Decisions](docs/decisions.md) ·
 [Research](docs/research.md) ·
+[Security](docs/security.md) ·
 [Roadmap](docs/roadmap.md)
 
 ## Security
