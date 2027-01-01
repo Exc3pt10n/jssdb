@@ -129,6 +129,8 @@ Tried with a disk of 53 MB (ext4) and one of 40 MB (tmpfs): planning until nothi
 
 ## When a table is damaged
 
+The same and all other emergencies step by step, in German, for people who do not know JSSDB: [Notfallhandbuch](handbuch/notfall.md).
+
 Every block of a table has a checksum, so damage leads to an error and not to wrong numbers. No backup is made of a damaged database, and the older ones stay.
 
 - **A table of up to 1 MiB** is read at the start. If it is damaged, the platform does not start, and the log names it.
@@ -172,7 +174,9 @@ On 1 January 2027, with containers on one cloud machine and a folder outside the
 | Server deleted with its disk, after 30 minutes in which 8 people confirmed 28,256 entries and all tables were computed anew every 97 seconds. The moment was the worst one, just before the next point | An empty container with nothing but the program had the project back from the second backup after 0.9 seconds. What people entered in the last 9.8 minutes was missing, everything before was there |
 | The same project of 10.6 GB, deleted, with nothing of the backup in memory | [back after 27 seconds](platform.md#points-every-10-minutes) |
 
-Not tried: a second machine with a real network drive in between, and a server with the package that is lost this way.
+An agent that did not know JSSDB also replaced a killed server with the package alone, with nothing but the [German manual](handbuch/notfall.md): the page was back after 24 seconds.
+
+Not tried: a second machine with a real network drive in between.
 
 ## What was tried before there was a package
 
