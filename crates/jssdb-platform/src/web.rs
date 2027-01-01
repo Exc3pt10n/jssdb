@@ -17,6 +17,7 @@ use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in,
 use crate::metrics;
 use crate::notify::{Sender, Situation, Ways, missed, troubles};
 use crate::ship;
+use crate::transport::{Entrance, Transport};
 use crate::steps::{Fresh, Progress, STEPS as LOADED, Step as Loaded, fresh, set_aside, show_millis, steps};
 use crate::structure::Look;
 use crate::mqtt::Listeners;
@@ -62,6 +63,8 @@ pub const UNKNOWN: &str = "das gibt es hier nicht";
 /// Where test data are fetched.
 pub const TESTS: &str = "/api/testdaten";
 /// Where files with data are sent to, in pieces.
+/// Show what of the running model can be released for the next server, and release it.
+pub const RELEASE: &str = "/api/stand";
 pub const UPLOAD: &str = "/api/hochladen";
 /// Where it is asked what such a file would change, and where it is taken in.
 pub const TAKE: &str = "/api/lieferung";
@@ -881,10 +884,16 @@ impl Web {
         let old = ship::files(&root)?;
         let stage = ship::stage(&root);
         let area = r.value("bereich");
+        let transport = Transport::of(&root);
+        // Judged by what was sent, because the rest of it is here already.
+        let admit = |sent: &Project, files: &ship::Files| transport.admit(area, (sent, files), (&self.app().project, &old), r.value("freigabe"));
+        let mut entry = None;
         if let Some(area) = area {
             let sent = ship::write_new(&stage, &new).and_then(|()| Project::read(&stage).map_err(|e| e.to_string()));
             let _ = std::fs::remove_dir_all(&stage);
-            new = crate::area::replaced(area, (&self.app().project, &old), (&sent?.0, &new))?;
+            let sent = sent?.0;
+            entry = Some(admit(&sent, &new)?);
+            new = crate::area::replaced(area, (&self.app().project, &old), (&sent, &new))?;
         }
         let staged = ship::write_new(&stage, &new).and_then(|()| crate::command::read(&stage));
         let _ = std::fs::remove_dir_all(&stage);
@@ -896,6 +905,7 @@ impl Web {
         if project.tables.is_empty() {
             return Err("das Modell enthält keine Tabellen".into());
         }
+        let entry = entry.map_or_else(|| admit(&project, &new), Ok)?;
         let db = self.app().store.database().clone();
         load_own(&db)?;
         let mut more = String::new();
@@ -934,7 +944,17 @@ impl Web {
             let last = crate::runs::last_shipped(&self.app().store.database().clone());
             let last = last.map_or(String::new(), |l| format!("Auf dem Server läuft Stand {}, ausgeliefert von {} am {}.\n", l.0, l.1.user, show_time(l.1.begin)));
             let present = if r.value("vorhanden").is_some() { ship::present(&old, &new) } else { String::new() };
-            return Ok(format!("Noch ist nichts geändert.\n{last}{text}Zum Ausliefern denselben Befehl mit: --ja {print}{present}"));
+            let end = match &entry {
+                Entrance::Free => format!("Zum Ausliefern denselben Befehl mit: --ja {print}"),
+                Entrance::Admitted(a) => format!("{}\nZum Ausliefern denselben Befehl mit: --ja {print}", a.text),
+                Entrance::Refused(why) => format!("{why}\nOhne Freigabe ist das nur eine Vorschau."),
+            };
+            return Ok(format!("Noch ist nichts geändert.\n{last}{text}{end}{present}"));
+        };
+        let admitted = match entry {
+            Entrance::Free => None,
+            Entrance::Admitted(a) => Some(a),
+            Entrance::Refused(why) => return Err(why),
         };
         if agreed != print {
             return Err("seit der Vorschau hat sich das Modell hier oder auf dem Server geändert, oder eine der Dateien. Sieh dir die Vorschau noch einmal an".into());
@@ -943,6 +963,8 @@ impl Web {
         let backup = back_up(&root, &db, into)?;
         drop(db);
         let version: String = r.value("version").unwrap_or("").chars().filter(char::is_ascii_alphanumeric).take(40).collect();
+        let before = self.app().project.clone();
+        admitted.as_ref().map_or(Ok(()), |a| transport.enter(user, &version, a))?;
         let (begin, reason) = (now(), format!("{}{version}", crate::runs::SHIPPED));
         let (progress, _shown) = self.show(begin, &reason, user);
         let run = Run { begin, reason: &reason, user, progress: &progress };
@@ -955,11 +977,36 @@ impl Web {
             return Err(format!("{e}\nEs gilt weiter das alte Modell."));
         }
         // The new model is in force by now, whatever happens to the old files.
-        let warning = ship::keep(&root).err().map_or(String::new(), |e| {
+        let mut warning = ship::keep(&root).err().map_or(String::new(), |e| {
             format!("Achtung: Das alte Modell ließ sich nicht wegräumen ({e}). Lösche im Projekt auf dem Server den Ordner .alt, \
                      sonst kommt es beim nächsten Start zurück.\n")
         });
+        let now = self.app().project.clone();
+        let db = self.app().store.database().clone();
+        // Without the one that has just ended.
+        let shipped: Vec<(i64, String)> = crate::runs::past(&db).filter(|l| l.begin != begin && l.result != crate::runs::FAILED && l.reason.starts_with(crate::runs::SHIPPED)).map(|l| (l.end, l.user)).collect();
+        drop(db);
+        if let Err(e) = transport.entered((user, &version, area), (&before, &old), (&now, &new), admitted.as_ref(), &shipped) {
+            warning.push_str(&format!("Achtung: Für den Transportweg ließ sich die Auslieferung nicht festhalten ({e}). Liefere den Stand noch einmal aus, bevor ihn jemand freigibt.\n"));
+        }
         Ok(format!("Ausgeliefert.\n{text}{warning}Die Sicherung davor: {}", backup.display()))
+    }
+
+    /// Show the running model to those who may release it, and release it with their agreement.
+    fn release(&self, r: &Request, person: &Person) -> Result<String, Failure> {
+        let (p, _) = self.now();
+        let transport = Transport::of(&p.root);
+        if person.token.is_empty() || !transport.may_release(&person.name) && !self.may(person, |r| matches!(r, Rights::Everything)) {
+            return Err(forbidden("Freigaben sieht nur, wer freigeben darf oder die Rolle 'alles' hat"));
+        }
+        let agreed = r.value("zustimmung");
+        // Nobody ships in between. Looking at it does not wait for a run.
+        let _alone = agreed.map(|_| self.running.lock().unwrap_or_else(PoisonError::into_inner));
+        ship::whole(&p.root).map_err(|_| wrong("gerade wird ein Stand ausgeliefert. Versuch es gleich noch einmal".into()))?;
+        let (p, _) = self.now();
+        let files = ship::files(&p.root).map_err(wrong)?;
+        let found = transport.release(&person.name, r.value("bereich").filter(|b| !b.is_empty()), (&p, &files), agreed).map_err(wrong)?;
+        Ok(found.to_string())
     }
 
     /// Tables that somebody may send files for. Without users this would let every program here do it.
@@ -1709,6 +1756,7 @@ impl Web {
                 }
                 ("text/plain", self.ship(r, &person.name).map_err(wrong)?)
             }
+            ("POST", RELEASE) => (JSON, self.release(r, person)?),
             ("GET", "/api/lieferungen") => (JSON, self.deliveries(person)?),
             ("POST", UPLOAD) => (JSON, self.receive(r, person)?),
             ("POST", TAKE) => (JSON, self.take(r, person)?),
@@ -1960,11 +2008,12 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
+        "{{\"zustand\":\"{state}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"freigabe\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
         text(&name),
         person.company,
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
         matches!(rights, Rights::Everything),
+        !person.token.is_empty() && { let t = Transport::of(&p.root); t.may_release(&person.name) || t.releases() && matches!(rights, Rights::Everything) },
         rights.load(),
         !person.token.is_empty() && p.tables.iter().any(|(n, t)| upload::takes(t) && rights.upload(n)),
         if rights.load() { backup } else { "null" },

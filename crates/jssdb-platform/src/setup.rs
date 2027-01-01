@@ -8,6 +8,7 @@ use crate::model::{Kind, Project};
 use crate::notify::Ways;
 use crate::openid::{is_guid, is_page};
 use crate::protocol::lines;
+use crate::transport::Transport;
 use crate::users::{Users, guarded, write_private};
 use crate::yaml::quote;
 use std::collections::BTreeMap;
@@ -77,6 +78,10 @@ pub fn missing(p: &Project) -> Result<Vec<String>, String> {
             format!("{} --an {}{from}{option}", word(address, "ADRESSE"), word(&to.replace(", ", ","), "EMPFAENGER"))
         });
         out.push(format!("Die Nachrichten '{name}'. Ohne sie erfährt dort niemand, wenn Daten nicht laden\n    jssdb app nachricht {shown} {name} {args}"));
+    }
+
+    if Transport::of(&p.root).lacks_key() {
+        out.push(format!("Der Schlüssel zum Freigeben. Der nächste Server muss danach den neuen erfahren\n    jssdb app transport {shown} --neu"));
     }
 
     match Company::read(&p.root) {

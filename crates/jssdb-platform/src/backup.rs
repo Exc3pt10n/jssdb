@@ -60,7 +60,7 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
     let access = Path::new("zugang");
     // Two copies must not answer to the same name at a broker, so what it sent stays here too.
     // Each also as it is before it takes the place of the old one.
-    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::notify::FILE, crate::notify::TOLD, crate::mqtt::FOLDER, crate::tries::KEY].map(|f| [access.join(f), access.join(f).with_extension("neu")]);
+    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::transport::KEY, crate::notify::FILE, crate::notify::TOLD, crate::mqtt::FOLDER, crate::tries::KEY].map(|f| [access.join(f), access.join(f).with_extension("neu")]);
     let left_out: Vec<_> = [DATABASE, ".git", MARK, crate::upload::FOLDER].iter().map(Path::new).chain(secrets.iter().flatten().map(PathBuf::as_path)).map(|p| outer.join(p)).collect();
     copy_files(outer, new, &left_out)?;
     let dir = new.join(DATABASE);
@@ -82,7 +82,7 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
 }
 
 /// Everything but some paths: the database, which is copied otherwise, what belongs to Git, and
-/// the passwords of sources and of the directory, which would lie in the backup for everybody to read.
+/// the passwords of sources and of the directory and the key for releases, which would lie in the backup for everybody to read.
 fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String> {
     for entry in fs::read_dir(from).map_err(|e| failed(from, &e))? {
         let entry = entry.map_err(|e| failed(from, &e))?;
