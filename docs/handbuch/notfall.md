@@ -128,6 +128,8 @@ JSSDB zeigt dann einen Fehler statt falscher Zahlen. Liegt der Schaden in einer 
 
 Schäden kommen meist von der Festplatte oder vom Speicher des Rechners. Lass beides prüfen. Tritt es noch einmal auf, [ersetze den Server](#den-server-ersetzen).
 
+Lösche `verkauf-beschaedigt`, sobald niemand mehr etwas daraus braucht. [Gelöschte Personen](betreiben.md#was-das-löschen-nicht-erreicht) stehen in solchen Kopien weiter.
+
 ## Zurück zu einem früheren Zeitpunkt
 
 Für falsche Daten, versehentlich überschriebene Planwerte oder eine Tabelle, die sich nicht neu berechnen lässt. **Alles, was nach diesem Zeitpunkt eingegeben wurde, fehlt danach.** Das entscheidet, wer auf dem Notfallblatt steht, nicht die Technik.
@@ -152,7 +154,7 @@ Geht es nur um wenige Werte, ist es oft besser, sie neu einzutragen. Wer wann wa
 4. **Nachholen, was nicht in Sicherungen steht.** Auf demselben Server liegt es noch im alten Ordner. Gibt es eine dieser Dateien nicht, war sie nicht eingerichtet:
    ```sh
    cd /var/lib/jssdb
-   for d in quellen.yaml anmeldung-geheimnis.yaml nachrichten.yaml transport.schluessel; do
+   for d in quellen.yaml anmeldung-geheimnis.yaml nachrichten.yaml transport.schluessel weitergabe.json; do
      test -e verkauf-vorher/zugang/$d && cp -p verkauf-vorher/zugang/$d verkauf/zugang/
    done
    ```
@@ -161,7 +163,7 @@ Geht es nur um wenige Werte, ist es oft besser, sie neu einzutragen. Wer wann wa
    systemctl start jssdb@verkauf
    ```
 
-War es der falsche Zeitpunkt, wiederhole alles ab Schritt 2 mit einem neuen Namen. Lösche `verkauf-vorher` erst, wenn niemand mehr etwas daraus braucht.
+War es der falsche Zeitpunkt, wiederhole alles ab Schritt 2 mit einem neuen Namen. Lösche `verkauf-vorher` erst, wenn niemand mehr etwas daraus braucht, aber vergiss es nicht: [Gelöschte Personen](betreiben.md#was-das-löschen-nicht-erreicht) stehen in solchen Kopien weiter.
 
 ## Ein Update ging schief
 

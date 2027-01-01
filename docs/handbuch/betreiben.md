@@ -451,7 +451,7 @@ Das ändert noch nichts. Es zeigt, was wegfiele, und den Befehl mit `--ja`, der 
 
 ### Was das Löschen nicht erreicht
 
-- Sicherungen und Kopien, die jemand von Hand gemacht hat, auch die in `vor-update` und die Ordner `neuer-stand` auf einem Linux-Server.
+- Sicherungen und Kopien, die jemand von Hand gemacht hat, auf einem Linux-Server auch die in `vor-update`, die Ordner `neuer-stand` und was im [Notfall](notfall.md) als `verkauf-vorher` oder `verkauf-beschaedigt` beiseitegelegt wurde. Arbeitest du mit so einem Stand weiter, lösche die Person dort noch einmal.
 - Dateien, die jemand exportiert, per Mail verschickt oder auf den Entwicklungs-PC geholt hat.
 - Git: Was einmal in einem Commit stand, bleibt in dessen Geschichte.
 - Die Systeme, aus denen die Daten kommen, und das System, an das das Protokoll geht.

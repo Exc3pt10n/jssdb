@@ -1149,7 +1149,7 @@ This says what the program does. Whether that is enough for a law is not for a p
 
 **Backups.** Those that `--sicherungen` and `--zweite-sicherung` make lose the person 14 days after the deletion: older full copies are deleted however few there are, and points end after 14 days anyway. One full copy always stays, so if all backups have failed since, it has the person for longer.
 
-**Not reached** are backups and copies made by hand, `vor-update` and `neuer-stand` of the [Linux package](running-on-a-server.md), earlier exports, test data on other computers, the history of Git, the sources outside, the system that receives the protocol, spellings that you do not give, and blocks of the disk until they are written over. Whoever knows other things about a person can perhaps still recognize what remains with `--summen-behalten`.
+**Not reached** are backups and copies made by hand, `vor-update` and `neuer-stand` of the [Linux package](running-on-a-server.md), projects put aside in an emergency, earlier exports, test data on other computers, the history of Git, the sources outside, the system that receives the protocol, spellings that you do not give, and blocks of the disk until they are written over. Whoever knows other things about a person can perhaps still recognize what remains with `--summen-behalten`.
 
 ## For other computers
 

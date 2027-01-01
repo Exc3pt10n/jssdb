@@ -5,7 +5,7 @@ Die Prüfliste für den ersten Betrieb mit echten Daten in einer Firma, von der 
 ## 1. Was sich eignet
 
 - [ ] **Ein Thema mit klarem Ende,** etwa die Absatzplanung eines Jahres. Bis 200 Nutzer und einige Millionen Zeilen sind [gemessen](../platform.md#how-many-people-it-serves).
-- [ ] **Keine Personaldaten.** JSSDB kann die Daten einer einzelnen Person noch nicht gezielt löschen. Auch die Namen der Nutzer stehen in Protokoll und Planungen: Kläre das mit dem Datenschutz.
+- [ ] **Keine Personaldaten** im Pilot. JSSDB kann die [Daten einer Person](betreiben.md#daten-einer-person) zwar finden und löschen, [erreicht dabei aber nicht alles](betreiben.md#was-das-löschen-nicht-erreicht). Auch die Namen der Nutzer stehen in Protokoll und Planungen, und jede Anmeldung wird aufgeschrieben: Kläre das mit dem Datenschutz.
 - [ ] **Ein Ausfall von einer Stunde ist erträglich.** Einen zweiten Server, der von selbst übernimmt, gibt es nicht.
 - [ ] **Die Originaldaten bleiben außerhalb von JSSDB,** und das bisherige Verfahren ist bis zum Ende des Piloten benutzbar.
 - [ ] **Die Quellen sind erprobt.** SAP, Entra ID und ein Active Directory von Microsoft sind es noch nicht. Brauchst du sie, probiere zuerst nur diese Verbindung.
