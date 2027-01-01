@@ -184,8 +184,8 @@ pub fn write_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     })
 }
 
-/// On Windows, virus scanners and the search look at files that were just written, and for that moment nobody else
-/// may write, move or replace them. So try for two seconds before it is an error.
+/// On Windows, nobody may write, move or replace a file while another program reads it and does not allow that, as
+/// virus scanners can. So try for two seconds before it is an error.
 pub fn patiently<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     /// Access denied, which also stands for a file in use when moving, and a sharing violation.
     const IN_USE: [i32; 2] = [5, 32];

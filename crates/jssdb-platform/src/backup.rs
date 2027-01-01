@@ -124,7 +124,7 @@ fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String
             create_private_dir(&target).map_err(|e| failed(&target, &e))?;
             copy_files(&path, &target, left_out)?;
         } else {
-            fs::copy(&path, &target).map_err(|e| {
+            copy_file(&path, &target).map_err(|e| {
                 use io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
                 // Who reads that must look for room on the right disk.
                 failed(if matches!(e.kind(), StorageFull | QuotaExceeded | FileTooLarge) { &target } else { &path }, &e)
@@ -138,6 +138,16 @@ fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn copy_file(from: &Path, to: &Path) -> io::Result<u64> {
+    fs::copy(from, to)
+}
+/// Windows lets nobody write to a file while it copies it, and the log must go on while a backup is made.
+#[cfg(not(unix))]
+fn copy_file(from: &Path, to: &Path) -> io::Result<u64> {
+    io::copy(&mut File::open(from)?, &mut File::create(to)?)
 }
 
 #[cfg(unix)]
@@ -234,4 +244,26 @@ pub fn made(backup: &Path) -> Option<i64> {
     let name = backup.file_name()?.to_str()?;
     let time = jiff::civil::DateTime::strptime("%Y-%m-%d-%H%M%S", name.get(name.len().checked_sub(17)?..)?).ok()?;
     Some(time.to_zoned_datetime(TimeZone::UTC).ok()?.timestamp().as_microsecond())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn others_can_write_while_a_file_is_copied() {
+        let dir = std::env::temp_dir().join(format!("jssdb-copied-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("a"), dir.join("b"));
+        fs::write(&from, vec![7; 64 << 20]).unwrap();
+        std::thread::scope(|s| {
+            let copy = s.spawn(|| copy_file(&from, &to).unwrap());
+            while !copy.is_finished() {
+                File::options().append(true).open(&from).unwrap();
+            }
+            assert_eq!(copy.join().unwrap(), 64 << 20);
+        });
+        assert!(fs::read(&from).unwrap() == fs::read(&to).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
