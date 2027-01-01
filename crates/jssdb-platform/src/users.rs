@@ -191,7 +191,7 @@ pub fn append_private(dir: &Path, name: &str, text: &str) -> Result<(), String> 
     let mut file = if path.exists() { fs::OpenOptions::new().read(true).append(true).open(&path) } else { create_private(&path) }.map_err(failed)?;
     let before = file.metadata().map_err(failed)?.len();
     // A crash can leave half a line, which must not spoil the next one.
-    let mut last = [b'\n'];
+    let mut last = *b"\n";
     if before > 0 {
         file.seek(SeekFrom::End(-1)).and_then(|_| file.read_exact(&mut last)).map_err(failed)?;
     }

@@ -503,7 +503,7 @@ impl Gone {
                 if fate == Fate::Same {
                     continue;
                 }
-                let old: Vec<Value> = t.read_rows(&all, &[i..i + 1]).map_err(wrong)?.iter().map(|c| c.get(0)).collect();
+                let old: Vec<Value> = t.read_rows(&all, std::slice::from_ref(&(i..i + 1))).map_err(wrong)?.iter().map(|c| c.get(0)).collect();
                 if kept < i {
                     out.stored(t, kept..i)?;
                 }
@@ -896,7 +896,7 @@ fn without(p: &Project, db: &Database, g: &Gone, edits: &[files::Edit]) -> Resul
 fn relabel(t: &Stored, sums: &BTreeMap<&str, &str>) -> Result<Stored, String> {
     let wrong = |e: jssdb_types::Error| e.to_string();
     let Some(at) = t.schema().index_of(CHECKSUM) else { return Ok(t.clone()) };
-    let old = t.read_rows(&[at], &[0..t.rows()]).map_err(wrong)?.remove(0);
+    let old = t.read_rows(&[at], std::slice::from_ref(&(0..t.rows()))).map_err(wrong)?.remove(0);
     let new = (0..t.rows()).map(|r| match old.get(r) {
         Value::Utf8(s) => Value::Utf8(sums.get(s.as_str()).map_or(s, |n| n.to_string())),
         v => v,
