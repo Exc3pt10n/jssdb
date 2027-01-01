@@ -13,6 +13,8 @@ Noch in Arbeit.
 **Neu**
 
 - Views in SQL: `CREATE VIEW` speichert eine Abfrage unter einem Namen, der sich lesen lässt wie eine Tabelle. Auch Programme, die über PostgreSQL verbunden sind, sehen sie.
+- SQL: `INTERSECT` und `EXCEPT`, auch mit `ALL`, zum Beispiel um zwei Tabellen zu vergleichen.
+- SQL: `MODE(x)` gibt den häufigsten Wert, `ARG_MAX(x, y)` und `ARG_MIN(x, y)` den Wert zur größten oder kleinsten Angabe daneben. Dazu `MEDIAN`, Quantile, `FILTER (WHERE ...)`, `COUNT_IF`, `SUM(DISTINCT x)` und andere. Fehlt eine Funktion, sagt die Meldung, was stattdessen geht. Damit auch AICA in bestehenden Projekten davon weiß, rufe dort einmal `jssdb app anleitung PROJEKT` auf.
 
 ## 0.2.0
 
