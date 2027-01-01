@@ -145,10 +145,34 @@ crashes. DIR must exist, but may be empty. A server accepts these statements [if
 - `IF NOT EXISTS` does not run the query if there is such a table, whatever its columns.
 - A table that a [view](#views) needs is only dropped with `CASCADE`, and the view with it. It is not replaced by one without the
   columns that the view reads.
-- Not possible: keys, `DEFAULT`, `CHECK` and other constraints, temporary tables, `ALTER TABLE`, and columns together with `AS`.
+- Not possible: keys, `DEFAULT`, `CHECK` and other constraints, temporary tables, and columns together with `AS`.
 
 Programs call `compile_statement`, let `Define::prepare` compute the table and pass it to `Store::switch_tables`. The memory
 limit holds for the query, but the rows are not counted once it has returned them.
+
+## ALTER TABLE
+
+```
+ALTER TABLE [IF EXISTS] table step, ...
+
+step: ADD [COLUMN] [IF NOT EXISTS] column type [NOT NULL]
+      DROP [COLUMN] [IF EXISTS] column [CASCADE | RESTRICT]
+      RENAME [COLUMN] column TO name
+      ALTER [COLUMN] column [SET DATA] TYPE type [USING expr]
+      ALTER [COLUMN] column SET NOT NULL | DROP NOT NULL
+      RENAME TO name
+```
+
+All steps take effect together or not at all, each on what the one before it has made. `IF EXISTS` and `IF NOT EXISTS` skip what does not fit.
+
+- A new column has NULL in every row, so it can only be `NOT NULL` if the table is empty.
+- **Another type** converts the values as [`INSERT`](#insert) does: what would lose decimal places, or make a number of a text, needs `USING` with a
+  written `CAST` or `ROUND`, such as `ALTER p TYPE BIGINT USING CAST(ROUND(p) AS BIGINT)`. The expression sees the table as it was before the
+  statement. If one value does not fit, nothing is changed.
+- **The whole table is written anew**, even if only a name changes, as by `CREATE OR REPLACE TABLE`. Others read the old one meanwhile, and writes wait.
+  After a new type the rows may be stored in another order.
+- A [view](#views) that needs what is dropped or renamed makes the statement fail. `DROP ... CASCADE` drops it, too. Views are not rewritten for a new name.
+- Not possible: `SET SCHEMA`, `SET STATISTICS` and other settings of PostgreSQL, and `ALTER VIEW`.
 
 ## Views
 

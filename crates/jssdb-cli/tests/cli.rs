@@ -221,6 +221,9 @@ fn tables_are_created_replaced_and_dropped() {
     assert!(on(&["sql", "DROP VIEW v"]).unwrap_err().contains("the view 'w' needs 'v'"));
     assert_eq!(on(&["sql", "DROP VIEW v CASCADE"]).unwrap(), "v: dropped, and with it the views w\n");
 
+    assert_eq!(on(&["sql", "ALTER TABLE t ADD s TEXT, RENAME TO u"]).unwrap(), "t: altered, is now called u, has the columns k, s\n");
+    assert_eq!(on(&["sql", "ALTER TABLE u DROP s, RENAME TO t"]).unwrap(), "u: altered, is now called t, has the columns k\n");
+
     // SQL leaves a damaged table alone, 'drop' does not.
     let file = std::fs::read_dir(&data).unwrap().map(|f| f.unwrap().path()).find(|p| p.extension().is_some_and(|e| e == "dat")).unwrap();
     std::fs::write(&file, "x").unwrap();

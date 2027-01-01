@@ -1,9 +1,10 @@
-//! `CREATE` and `DROP` of tables and views. The content of a new table is computed completely before anything
+//! `CREATE`, `DROP` and `ALTER` of tables and views. The content of a new table is computed completely before anything
 //! is stored, so a table can be replaced by the result of a query that reads it.
 //!
 //! A view is kept as text and compiled wherever it is used. No statement may take away what a view needs, but
 //! programs that change the tables in another way can. Such a view is an error once a query reads it.
 
+use crate::alter::{Alter, compile_alter};
 use crate::compile::{compile, compile_all};
 use crate::lexer::lex;
 use crate::parser::{self, Action, Content as Source, IfExists, Of, clip, parse_select};
@@ -12,7 +13,7 @@ use jssdb_jqir::{Catalog, ValidatedPlan, validate};
 use jssdb_storage::{Column, Database, Object, Table};
 use jssdb_types::{Error, Field, Schema, Value, View};
 
-/// A compiled `CREATE` or `DROP`.
+/// A compiled `CREATE`, `DROP` or `ALTER`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Define {
     /// Of a table or view.
@@ -26,6 +27,8 @@ enum Plan {
     Empty(IfExists, Schema),
     Query(IfExists, Query),
     View(IfExists, View),
+    /// Nothing if there is no such table and that does not matter.
+    Alter(Option<Alter>),
 }
 
 /// What a `Define` does.
@@ -38,6 +41,8 @@ pub enum Defined {
     /// Nothing has the name yet.
     Created(Object),
     Replaced(Object),
+    /// The table as it is now, its new name if it has one, and the views that are dropped with its columns.
+    Altered(Object, Option<String>, Vec<String>),
 }
 
 /// What is to get new content, or to be dropped.
@@ -157,6 +162,14 @@ pub(crate) fn compile_define(d: parser::Define, catalog: &dyn Catalog) -> Res<De
             }
             Plan::View(e, view)
         }
+        Action::Alter { if_exists: true, .. } if kind_of(&name, catalog).is_none() => Plan::Alter(None),
+        Action::Alter { steps, .. } => {
+            let alter = compile_alter(&name, pos, steps, catalog)?;
+            if let Some(k) = alter.name.as_ref().and_then(|n| kind_of(n, catalog)) {
+                return semantic(pos, format!("{} '{}' exists", k.word(), clip(alter.name.as_deref().unwrap_or_default())));
+            }
+            Plan::Alter(Some(alter))
+        }
     };
     Ok(Define { name, action })
 }
@@ -169,12 +182,18 @@ impl Define {
             Plan::Drop { kind: Of::View, .. } => "DROP VIEW",
             Plan::Empty(..) | Plan::Query(..) => "CREATE TABLE",
             Plan::View(..) => "CREATE VIEW",
+            Plan::Alter(_) => "ALTER TABLE",
         }
     }
 
     /// Whether the new content depends on what is in the table `name`.
     pub fn reads(&self, name: &str) -> bool {
-        matches!(&self.action, Plan::Query(_, q) if q.plan.tables.iter().any(|(t, _)| t == name))
+        match &self.action {
+            Plan::Query(_, q) => q.plan.tables.iter().any(|(t, _)| t == name),
+            // What is behind USING may read others, too.
+            Plan::Alter(Some(a)) => self.name == name || a.reads(name),
+            _ => false,
+        }
     }
 
     /// Compute the new content of the table. `run` executes a plan on a database and returns the rows
@@ -194,13 +213,26 @@ impl Define {
             Plan::Drop { kind, if_exists, cascade } => {
                 check_kind(db, name, *kind)?;
                 return match found {
-                    Some(_) => Ok(Defined::Dropped(self.dropped_views(db, *cascade)?)),
+                    Some(_) => Ok(Defined::Dropped(self.dropped_views(db, vec![(name.clone(), None)], *cascade)?)),
                     None if *if_exists => Ok(Defined::Unchanged),
                     None => Err(Error::Refused(format!("no {} '{name}'", kind.word())).into()),
                 };
             }
             Plan::Empty(e, _) | Plan::Query(e, _) => (Of::Table, *e),
             Plan::View(e, _) => (Of::View, *e),
+            Plan::Alter(None) => return Ok(Defined::Unchanged),
+            Plan::Alter(Some(a)) if a.does_nothing() => return Ok(Defined::Unchanged),
+            Plan::Alter(Some(a)) => {
+                if let Some((k, to)) = a.name.as_ref().and_then(|n| Some((kind_of(n, db)?, n))) {
+                    return Err(Error::Refused(format!("{} '{to}' exists", k.word())).into());
+                }
+                let table = Object::from(a.apply(name, db, run)?);
+                let changed = Defined::Altered(table.clone(), a.name.clone(), vec![]);
+                let views = if a.cascade { self.dropped_views(db, changed.switches(name), true)? } else { vec![] };
+                let changed = Defined::Altered(table, a.name.clone(), views);
+                check_views(db, &changed.switches(name))?;
+                return Ok(changed);
+            }
         };
         check_kind(db, name, kind)?;
         match if_exists {
@@ -226,23 +258,23 @@ impl Define {
             }
             Plan::Empty(_, schema) => Table::from_rows(schema.fields.clone(), &[])?.into(),
             Plan::View(_, v) => Object::View(v.clone()),
-            Plan::Drop { .. } => unreachable!("returned above"),
+            Plan::Drop { .. } | Plan::Alter(_) => unreachable!("returned above"),
         };
         let defined = if found.is_some() { Defined::Replaced(object) } else { Defined::Created(object) };
         check_views(db, &defined.switches(name))?;
         Ok(defined)
     }
 
-    /// The views that go with what is dropped.
-    fn dropped_views(&self, db: &Database, cascade: bool) -> Result<Vec<String>, Error> {
-        let mut switches = vec![(self.name.clone(), None)];
+    /// The views that do not survive `switches`.
+    fn dropped_views(&self, db: &Database, mut switches: Switches, cascade: bool) -> Result<Vec<String>, Error> {
+        let known = switches.len();
         while let Some((view, _)) = broken_view(db, &switches) {
             if !cascade {
                 return Err(Error::Refused(format!("the view '{view}' needs '{}'; drop it first, or write CASCADE to drop both", self.name)));
             }
             switches.push((view, None));
         }
-        Ok(switches.into_iter().skip(1).map(|(n, _)| n).collect())
+        Ok(switches.into_iter().skip(known).map(|(n, _)| n).collect())
     }
 }
 
@@ -253,6 +285,11 @@ impl Defined {
             Defined::Unchanged => vec![],
             Defined::Dropped(views) => std::iter::once(name).chain(views.iter().map(|v| &**v)).map(|n| (n.to_string(), None)).collect(),
             Defined::Created(o) | Defined::Replaced(o) => vec![(name.into(), Some(o.clone()))],
+            Defined::Altered(o, to, views) => {
+                let old = to.iter().map(|_| (name.to_string(), None));
+                let new = (to.as_deref().unwrap_or(name).to_string(), Some(o.clone()));
+                old.chain([new]).chain(views.iter().map(|v| (v.clone(), None))).collect()
+            }
         }
     }
 
@@ -263,6 +300,7 @@ impl Defined {
             Defined::Dropped(_) => "dropped",
             Defined::Created(_) => "created",
             Defined::Replaced(_) => "replaced",
+            Defined::Altered(..) => "altered",
         }
     }
 }

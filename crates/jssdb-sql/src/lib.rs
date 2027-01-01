@@ -2,6 +2,7 @@
 //! into JQIR plans, which must still pass `jssdb_jqir::validate`. The supported subset is in `docs/sql.md`.
 #![forbid(unsafe_code)]
 
+mod alter;
 mod change;
 mod compile;
 mod content;

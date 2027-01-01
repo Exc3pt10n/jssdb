@@ -285,6 +285,20 @@ pub enum Action {
     Create(IfExists, Content),
     /// The query is the text from the position on.
     View(IfExists, usize, View),
+    /// Each step with its position.
+    Alter { if_exists: bool, steps: Vec<(usize, AlterStep)> },
+}
+
+/// One change of a table by `ALTER TABLE`.
+#[derive(Debug)]
+pub enum AlterStep {
+    Add { if_not_exists: bool, name: String, ty: Type, nullable: bool },
+    Drop { if_exists: bool, name: String, cascade: bool },
+    Rename(String, String),
+    /// The text of an expression for the new values.
+    Type(String, Type, Option<String>),
+    Nullable(String, bool),
+    RenameTable(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +433,8 @@ pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -
         Statement::Copy(p.copy()?)
     } else if p.word("DROP") {
         Statement::Define(p.drop()?)
+    } else if p.word("ALTER") {
+        Statement::Define(p.alter()?)
     } else if p.word("BEGIN") {
         let _ = p.word("TRANSACTION") || p.word("WORK");
         Statement::Begin { read_only: p.modes()? }
@@ -868,20 +884,109 @@ impl Parser<'_> {
     /// What follows `DROP`.
     fn drop(&mut self) -> Res<Define> {
         let kind = self.kind("DROP")?;
-        let mut if_exists = false;
-        if self.word("IF") {
-            self.need_word("EXISTS")?;
-            if_exists = true;
-        }
+        let if_exists = self.if_exists()?;
         let (pos, name) = self.defined_name(kind)?;
         if self.is_sym(",") {
             return unsupported(self.pos(), "several names in one DROP");
         }
+        let cascade = self.cascade();
+        Ok(Define { name, pos, action: Action::Drop { kind, if_exists, cascade } })
+    }
+
+    /// What follows `ALTER`.
+    fn alter(&mut self) -> Res<Define> {
+        let at = self.pos();
+        if self.kind("ALTER")? == Of::View {
+            return unsupported(at, "ALTER VIEW; write CREATE OR REPLACE VIEW");
+        }
+        let if_exists = self.if_exists()?;
+        let (pos, name) = self.defined_name(Of::Table)?;
+        let mut steps = vec![(self.pos(), self.alter_step()?)];
+        while self.sym(",") {
+            steps.push((self.pos(), self.alter_step()?));
+        }
+        Ok(Define { name, pos, action: Action::Alter { if_exists, steps } })
+    }
+
+    fn if_exists(&mut self) -> Res<bool> {
+        let hit = self.word("IF");
+        if hit {
+            self.need_word("EXISTS")?;
+        }
+        Ok(hit)
+    }
+
+    /// `CASCADE`, or `RESTRICT`, which means the same as nothing.
+    fn cascade(&mut self) -> bool {
         let cascade = self.word("CASCADE");
         if !cascade {
             self.word("RESTRICT");
         }
-        Ok(Define { name, pos, action: Action::Drop { kind, if_exists, cascade } })
+        cascade
+    }
+
+    fn alter_step(&mut self) -> Res<AlterStep> {
+        const COLUMN: &str = "a column name";
+        if self.word("ADD") {
+            let _ = self.word("COLUMN");
+            let if_not_exists = self.word("IF");
+            if if_not_exists {
+                self.need_word("NOT")?;
+                self.need_word("EXISTS")?;
+            }
+            let (_, name, ty, nullable) = self.column()?;
+            return Ok(AlterStep::Add { if_not_exists, name, ty, nullable });
+        }
+        if self.word("DROP") {
+            if self.is_word("CONSTRAINT") {
+                return unsupported(self.pos(), "constraints");
+            }
+            let _ = self.word("COLUMN");
+            let if_exists = self.if_exists()?;
+            let name = self.ident(COLUMN)?;
+            return Ok(AlterStep::Drop { if_exists, name, cascade: self.cascade() });
+        }
+        if self.word("RENAME") {
+            if self.word("TO") {
+                return Ok(AlterStep::RenameTable(self.defined_name(Of::Table)?.1));
+            }
+            let _ = self.word("COLUMN");
+            let name = self.ident(COLUMN)?;
+            self.need_word("TO")?;
+            return Ok(AlterStep::Rename(name, self.ident(COLUMN)?));
+        }
+        if !self.word("ALTER") {
+            return self.unexpected("ADD, ALTER, DROP or RENAME");
+        }
+        let _ = self.word("COLUMN");
+        let name = self.ident(COLUMN)?;
+        let (set, drop) = (self.word("SET"), self.word("DROP"));
+        if (set || drop) && self.word("NOT") {
+            self.need_word("NULL")?;
+            return Ok(AlterStep::Nullable(name, drop));
+        }
+        if (set || drop) && self.is_word("DEFAULT") {
+            return unsupported(self.pos(), "DEFAULT");
+        }
+        if drop {
+            return self.unexpected("NOT NULL");
+        }
+        if set {
+            self.need_word("DATA")?;
+        }
+        self.need_word("TYPE")?;
+        let ty = self.data_type()?;
+        if self.is_sym("(") {
+            return unsupported(self.pos(), "a length for this type");
+        }
+        let using = if self.word("USING") {
+            let at = self.pos();
+            self.expr()?;
+            Some(self.sql[at..self.tokens[self.at - 1].end].to_string())
+        } else {
+            None
+        };
+        Ok(AlterStep::Type(name, ty, using))
     }
 
     /// `(value, ...)`.
