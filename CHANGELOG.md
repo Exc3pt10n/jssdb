@@ -44,7 +44,7 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 - Hunderte Nutzer gleichzeitig. Gemessen sind 200, auch wenn alle verschieden filtern.
 - Alle Tabellen werden jeden Tag auf Schäden geprüft, nicht nur nach dem Start.
 - Nach einer vollen Festplatte geht es ohne Neustart weiter, sobald wieder Platz ist.
-- Hinter einer gemeinsamen Adresse, etwa einem Proxy, können sich mehr Leute im selben Moment anmelden. Im Test mit 400 gelangen fast alle, vorher scheiterte mehr als jede dritte Anmeldung.
+- Hinter einer gemeinsamen Adresse, etwa einem Proxy, können sich mehr Leute im selben Moment anmelden. Im Test mit 400 gelangen alle, vorher scheiterten viele Anmeldungen.
 - Das Laden bleibt schnell, wenn sich viele Lieferungen angesammelt haben, im Test mit 600 Dateien 0,4 statt 3,7 Sekunden.
 - Alle können weiterarbeiten, während das Änderungsprotokoll der Datenbank in die Tabellen übernommen wird.
 - Neue Passwörter, die sehr viele Menschen benutzen, werden abgelehnt. Bestehende gelten weiter.
