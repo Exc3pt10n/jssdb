@@ -430,10 +430,11 @@ fn put(new: &Path, to: &Path) -> std::io::Result<()> {
     // Beside it, because the folder can be on another disk.
     let near = to.with_file_name(format!(".{}.neu", to.file_name().unwrap_or_default().to_string_lossy()));
     std::fs::copy(new, &near)?;
+    // Windows syncs only what is open for writing.
+    std::fs::OpenOptions::new().write(true).open(&near)?.sync_all()?;
     if let Some(r) = rights {
         std::fs::set_permissions(&near, r)?;
     }
-    std::fs::File::open(&near)?.sync_all()?;
     std::fs::rename(&near, to)?;
     std::fs::remove_file(new)
 }
