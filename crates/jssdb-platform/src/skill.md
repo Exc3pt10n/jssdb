@@ -192,7 +192,7 @@ sicht: absatz_sicht
 vereint: [absatz]            # mehrere möglich; fehlende Spalten bleiben leer
 ```
 
-Ändern sich Stammdaten, Hierarchien oder Beziehungen mit der Zeit, zeigt ein Bericht verschiedene Stichtage oder nimmt eine Rolle ihre Werte aus einer Tabelle, dann lies zuerst `stichtage.md` in diesem Ordner. Mehrere Themen in einem Projekt: `bereiche.md`.
+Ändern sich Stammdaten, Hierarchien oder Beziehungen (Abteilung, Stelle, Person) mit der Zeit, zeigt ein Bericht verschiedene Stichtage oder nimmt eine Rolle ihre Werte aus einer Tabelle, dann lies zuerst `stichtage.md` in diesem Ordner. Mehrere Themen in einem Projekt: `bereiche.md`.
 
 **Hierarchie** (freiwillig): Knoten über den Werten eines Merkmals. Frag den Nutzer nach der Gliederung.
 
