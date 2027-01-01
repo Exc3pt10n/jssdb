@@ -1,8 +1,10 @@
 //! As much HTTP as forms in a browser need.
 
+use crate::visitors::Visitor;
 use crate::web::{LOAD, SHIP, UPLOAD};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_HEAD: u64 = 16 << 10;
@@ -56,6 +58,8 @@ pub struct Request {
     /// The body, if it is a file.
     pub file: Vec<u8>,
     headers: Vec<(String, String)>,
+    /// The connection that it came over.
+    pub visitor: Option<Arc<Visitor>>,
 }
 
 impl Request {
@@ -132,17 +136,29 @@ pub fn read(stream: impl Read, known: impl Fn(&Request) -> bool) -> io::Result<R
     else {
         return Err(bad("no HTTP request"));
     };
-    let header = |l: &str| l.split_once(':').map(|(n, v)| (n.to_ascii_lowercase(), v.trim().to_string()));
-    let headers: Vec<_> = lines.filter_map(header).collect();
+    // A server in front of this one must not read a request in another way, so nothing unclear is accepted.
+    let token = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines.filter(|l| !l.is_empty()) {
+        let (n, v) = line.split_once(':').filter(|(n, v)| token(n) && !v.contains(|c: char| c.is_control() && c != '\t')).ok_or(bad("bad header"))?;
+        let n = n.to_ascii_lowercase();
+        if ["host", "content-length", "cookie", "origin", "authorization"].contains(&n.as_str()) && headers.iter().any(|(h, _)| *h == n) {
+            return Err(bad("a header twice"));
+        }
+        headers.push((n, v.trim().into()));
+    }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let mut r = Request { method: method.into(), path: decode(path)?, values: Vec::new(), file: Vec::new(), headers };
+    let mut r = Request { method: method.into(), path: decode(path)?, values: Vec::new(), file: Vec::new(), headers, visitor: None };
     if r.header("transfer-encoding").is_some() {
         return Err(bad("transfer encodings are not supported"));
     }
     r.values = form(query)?;
     if let Some(length) = r.header("content-length") {
-        let length: usize = length.parse().map_err(|_| bad("bad length"))?;
-        if length > MAX_BODY && (length > MAX_MODEL || ![SHIP, LOAD, UPLOAD].contains(&r.path.as_str()) || !known(&r)) {
+        // `parse` alone would take "+5" as well.
+        let length = Some(length).filter(|l| l.bytes().all(|b| b.is_ascii_digit())).and_then(|l| l.parse::<usize>().ok()).ok_or(bad("bad length"))?;
+        // Asked for every body, because people who are known are not sent away while they send it.
+        let known = length > 0 && known(&r);
+        if length > MAX_BODY && (length > MAX_MODEL || ![SHIP, LOAD, UPLOAD].contains(&r.path.as_str()) || !known) {
             return Err(bad("body too long"));
         }
         let mut body = vec![0; length];
@@ -156,10 +172,19 @@ pub fn read(stream: impl Read, known: impl Fn(&Request) -> bool) -> io::Result<R
     Ok(r)
 }
 
-pub fn write(mut stream: impl Write, r: &Response, encrypted: bool) -> io::Result<()> {
+/// A file to keep. `name` comes from an address, so only what is harmless in a header stays.
+pub fn attachment(name: &str) -> String {
+    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).take(100).collect();
+    format!("Content-Disposition: attachment; filename=\"{name}\"\r\n")
+}
+
+/// `encrypted` is the port, if the connection is.
+pub fn write(mut stream: impl Write, r: &Response, encrypted: Option<u16>) -> io::Result<()> {
     // Pages run only what this server sends, and no other page can frame them.
     // Scripts cannot read the cookie, and requests from other pages do not carry it.
-    let secure = if encrypted { "; Secure" } else { "" };
+    let secure = if encrypted.is_some() { "; Secure" } else { "" };
+    // Holds for all ports of this name. On another one than the usual, the name probably belongs to something else as well.
+    let always = if encrypted == Some(443) { "Strict-Transport-Security: max-age=31536000\r\n" } else { "" };
     let cookie = r.cookie.as_ref().map_or(String::new(), |(n, v)| {
         let end = if v.is_empty() { "; Max-Age=0" } else { "" };
         format!("Set-Cookie: {n}={v}; Path=/; HttpOnly; SameSite=Strict{secure}{end}\r\n")
@@ -168,8 +193,9 @@ pub fn write(mut stream: impl Write, r: &Response, encrypted: bool) -> io::Resul
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+         Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
-         form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n{cookie}{}\r\n",
+         form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n{always}{cookie}{}\r\n",
         r.status, kind, r.body.len(), r.headers
     );
     stream.write_all(&[head.as_bytes(), &r.body].concat())?;
@@ -203,6 +229,18 @@ mod tests {
         let ok = |path: &str, length, known| read(sent(path, length).as_bytes(), |_| known).is_ok();
         assert!(ok("/x", MAX_BODY, false) && ok(crate::web::SHIP, MAX_BODY + 1, true));
         assert!(!ok("/x", MAX_BODY + 1, true) && !ok(crate::web::SHIP, MAX_BODY + 1, false) && !ok(crate::web::SHIP, MAX_MODEL + 1, true));
+    }
+
+    #[test]
+    fn nothing_unclear_is_accepted() {
+        let ok = |lines: &str| read(format!("POST /x HTTP/1.1\r\nHost: a\r\n{lines}\r\nabcde").as_bytes(), |_| false).is_ok();
+        assert!(ok("Content-Length: 5\r\nX-A:b\tc\r\nX-A: d\r\n") && ok(""));
+        for lines in [
+            "Content-Length: 5\r\nContent-Length: 5\r\n", "Host: b\r\n", "Cookie: a=b\r\ncookie: c=d\r\n", "Authorization: Bearer a\r\nAuthorization: Bearer b\r\n", "Content-Length: +5\r\n", "Content-Length:\r\n", "Content-Length : 5\r\n",
+            "X-A: b\r\n c\r\n", "X-A\r\n", ": b\r\n", "X-A: b\nX-B: c\r\n", "X-A: b\0\r\n", "Transfer-Encoding: chunked\r\n",
+        ] {
+            assert!(!ok(lines), "{lines:?}");
+        }
     }
 
     #[test]
