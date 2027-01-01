@@ -225,3 +225,63 @@ fn a_transaction_notices_that_its_table_was_replaced() {
     assert_eq!(b.sql("CREATE TABLE IF NOT EXISTS big (a BIGINT)"), ["DONE 0 unchanged"]);
     assert_eq!(a.sql("COMMIT"), ["DONE 199998 committed"]);
 }
+
+#[test]
+fn views_follow_their_tables_and_stay() {
+    let disk = disk();
+    let s = start(&disk, Options::default());
+    let (mut a, mut b) = (Client::new(&s), Client::new(&s));
+    assert_eq!(a.sql("CREATE VIEW sums AS SELECT s, sum(v) AS v FROM t GROUP BY s"), ["DONE 0 created"]);
+    assert_eq!(a.sql("CREATE VIEW top AS SELECT max(v) AS v FROM sums"), ["DONE 0 created"]);
+    assert_eq!(b.sql("SELECT v FROM top")[1], "ROW 200");
+    assert_eq!(b.sql("UPDATE t SET v = 1000 WHERE k = 3"), ["DONE 1 updated"]);
+    assert_eq!(b.sql("SELECT v FROM top")[1], "ROW 1000");
+    // In a statement that writes, too.
+    assert_eq!(b.sql("CREATE TABLE copy AS SELECT s, v FROM sums"), ["DONE 3 created"]);
+    assert_eq!(b.sql("INSERT INTO copy SELECT 'top', v FROM top"), ["DONE 1 inserted"]);
+    for q in ["DROP TABLE sums", "DROP VIEW t", "INSERT INTO top VALUES (1)", "DELETE FROM top", "CREATE TABLE top (a BIGINT)",
+        "CREATE VIEW t AS SELECT 1 AS a FROM big"] {
+        assert_error(&a.sql(q), "sql");
+    }
+    assert_error(&a.sql("DROP TABLE t"), "execution the view 'sums' needs 't'");
+    assert_error(&a.sql("DROP VIEW sums"), "execution the view 'top' needs 'sums'");
+    assert_error(&a.sql("CREATE OR REPLACE TABLE t AS SELECT k FROM t"), "execution that would break a view");
+    // A table and the view on it, created together, and seen by nobody else before the end.
+    for end in ["ROLLBACK", "COMMIT"] {
+        assert_eq!(a.sql("BEGIN"), ["DONE 0 begun"]);
+        assert_eq!(a.sql("CREATE TABLE n (x BIGINT)"), ["DONE 0 created"]);
+        assert_eq!(a.sql("CREATE VIEW nv AS SELECT sum(x) AS x FROM n"), ["DONE 0 created"]);
+        assert_eq!(a.sql("INSERT INTO n VALUES (3), (4)"), ["DONE 2 inserted"]);
+        assert_eq!(a.sql("SELECT x FROM nv")[1], "ROW 7");
+        assert_error(&b.sql("SELECT x FROM nv"), "sql");
+        assert!(a.sql(end)[0].starts_with("DONE"));
+    }
+    assert_eq!(b.sql("SELECT x FROM nv")[1], "ROW 7");
+    assert_eq!(b.sql("DROP VIEW sums CASCADE"), ["DONE 0 dropped"]);
+    assert_error(&a.sql("SELECT v FROM top"), "sql");
+    s.shutdown();
+    let s = start(&disk, Options::default());
+    let mut c = Client::new(&s);
+    assert_eq!(c.sql("SELECT x FROM nv")[1], "ROW 7");
+    assert_eq!(c.sql("DROP TABLE n CASCADE"), ["DONE 0 dropped"]);
+    assert_error(&c.sql("SELECT x FROM nv"), "sql");
+}
+
+/// Each of the two statements is fine on its own, but not both.
+#[test]
+fn a_view_and_the_loss_of_its_table_conflict() {
+    let s = start(&disk(), Options::default());
+    let (mut a, mut b) = (Client::new(&s), Client::new(&s));
+    for (mine, others, fits) in [
+        ("CREATE VIEW v AS SELECT v FROM t", "DROP TABLE t", false),
+        ("DROP TABLE big", "CREATE VIEW v AS SELECT i FROM big", false),
+        ("CREATE VIEW w AS SELECT i FROM big", "INSERT INTO big VALUES (-1, 0)", true),
+    ] {
+        assert_eq!(a.sql("BEGIN"), ["DONE 0 begun"]);
+        assert!(a.sql(mine)[0].starts_with("DONE"), "{mine}");
+        assert!(b.sql(others)[0].starts_with("DONE"), "{others}");
+        let r = a.sql("COMMIT");
+        assert!(r[0].starts_with(if fits { "DONE" } else { "ERROR conflict" }), "{mine}, {others}: {r:?}");
+    }
+    assert_eq!(b.sql("SELECT min(i) AS i FROM w")[1], "ROW -1");
+}

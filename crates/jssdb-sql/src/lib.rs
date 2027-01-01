@@ -15,7 +15,7 @@ mod types;
 
 pub use change::{Change, Replacement};
 pub use content::Content;
-pub use define::{Define, Defined};
+pub use define::{Define, Defined, Switches, check_views, view_fields};
 pub use insert::Insert;
 pub use load::{Load, Loaded};
 pub use parser::{File, Format};
@@ -114,7 +114,7 @@ pub enum Statement {
     Query(Query),
     Change(Change),
     Insert(Insert),
-    /// Creates, replaces or drops a table.
+    /// Creates, replaces or drops a table or view.
     Define(Define),
     /// Loads a file into a table.
     Load(Load),
@@ -198,8 +198,8 @@ fn translate(sql: &str, catalog: &dyn Catalog, env: &Environment, params: Params
         parser::Statement::Edit(e) => change::compile_change(sql, e, catalog).map(Statement::Change),
         parser::Statement::Insert(i) => insert::compile_insert(i, catalog).map(Statement::Insert),
         parser::Statement::Copy(c) => load::compile_copy(c, catalog).map(Statement::Load),
-        parser::Statement::Define(parser::Define { table, pos, action: parser::Action::Create(e, parser::Content::File(f)) }) => {
-            load::compile_new(table, pos, e, f, catalog).map(Statement::Load)
+        parser::Statement::Define(parser::Define { name, pos, action: parser::Action::Create(e, parser::Content::File(f)) }) => {
+            load::compile_new(name, pos, e, f, catalog).map(Statement::Load)
         }
         parser::Statement::Define(d) => define::compile_define(d, catalog).map(Statement::Define),
         parser::Statement::Begin { read_only } => Ok(Statement::Begin { read_only }),
@@ -207,6 +207,17 @@ fn translate(sql: &str, catalog: &dyn Catalog, env: &Environment, params: Params
         parser::Statement::Rollback => Ok(Statement::Rollback),
     });
     done.map_err(fail)
+}
+
+/// The schema of a table that a statement is to change.
+fn schema_of<'a>(catalog: &'a dyn Catalog, table: &str, pos: usize) -> Res<&'a Schema> {
+    match catalog.table_schema(table) {
+        Some(s) => Ok(s),
+        None if catalog.view(table).is_some() => {
+            semantic(pos, format!("'{}' is a view; only the tables it reads can be changed", parser::clip(table)))
+        }
+        None => semantic(pos, format!("unknown table '{}'", parser::clip(table))),
+    }
 }
 
 /// Offset, kind and message; `compile` adds line and column.

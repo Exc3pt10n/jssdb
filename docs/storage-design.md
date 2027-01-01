@@ -143,11 +143,12 @@ The crate `jssdb-persist` keeps tables in a directory. Queries work on columns i
 
 | File | Content |
 |---|---|
-| `MANIFEST` | format version, and per table: name, schema, row count, representation of each column, block checksums, file id |
+| `MANIFEST` | format version, and per table: name, schema, row count, representation of each column, block checksums, file id; also the [views](#views-and-format-version-3) |
 | `MANIFEST.copy` | the same bytes, for [recovering](#recovering-a-database); never read to open the database |
 | `table-N.dat` | the columns of one table, [compressed](#compressed-table-files), with or without a dictionary; never modified |
 | `log-N.wal` | rows added, deleted and changed since the last checkpoint |
 | `format-1` | the database as it was before it changed to [format version 2](#compressed-table-files), if it is that old |
+| `format-2` | the database as it was before it changed to [format version 3](#views-and-format-version-3), if it did |
 | `LOCK` | locked while the directory is open |
 
 Checksums are CRC-32C: one per MiB of a table file, one for the manifest, and one each for
@@ -257,6 +258,18 @@ A query on a column that stays in the file finds the zones there and reads only 
   The folder stays until somebody deletes it, which is safe at any time, and keeps the space of the old files. It is on the same disk, so it is no [backup](running-on-a-server.md).
 
 [Measurements](performance-results.md#compressed-table-files).
+
+### Views and format version 3
+
+A [view](sql.md#views) is a name, a text and names for its columns. The manifest holds all views, because creating one must take effect together
+with changes of tables. They stand in a section behind the tables: a number for the kind, the length and the content.
+
+- **The manifest says 3 only while it has such a section.** A database without views stays at version 1 or 2, and 0.2 opens it. So whoever uses nothing
+  new can go back to the old program as before. When the last view is dropped, the next manifest is one of version 2 again.
+- **Programs up to 0.2 refuse version 3** with `unsupported storage format version 3` and change nothing. Unknown sections are refused, too.
+- **The way back** is that of [version 2](#compressed-table-files): before the first manifest of version 3, the state is kept in `format-2`, or in `format-1`
+  if it still was one of version 1. An older folder of that name is replaced.
+- Table files and the log have not changed.
 
 ### Codes for text with many different values
 

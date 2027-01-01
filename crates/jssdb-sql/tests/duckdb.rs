@@ -7,7 +7,7 @@ mod common;
 use common::{Rng, assert_agree, changed, defined, duckdb, run, table_rows};
 use jssdb_execution::QueryResult;
 use jssdb_sql::Defined;
-use jssdb_storage::{Database, Table};
+use jssdb_storage::{Database, Object, Table};
 use jssdb_types::{DataType::*, Field, Meaning, Value};
 
 fn fields() -> Vec<Field> {
@@ -668,7 +668,7 @@ fn random_new_tables() {
     let in_duckdb = |c: &String| format!("BEGIN;\n{c};\nSELECT * FROM new;\nROLLBACK");
     let Some(theirs) = duckdb(script, &queries.iter().map(in_duckdb).collect::<Vec<_>>()) else { return };
     for (sql, theirs) in queries.iter().zip(theirs) {
-        let Defined::Created(t) = defined(&db, sql).unwrap_or_else(|e| panic!("{sql}\n{e}")).1 else { panic!("{sql}") };
+        let Defined::Created(Object::Table(t)) = defined(&db, sql).unwrap_or_else(|e| panic!("{sql}\n{e}")).1 else { panic!("{sql}") };
         assert_agree(sql, &QueryResult { schema: t.schema().clone(), rows: table_rows(&t), ordered: false }, &theirs);
     }
     println!("{} new tables agree with DuckDB", queries.len());

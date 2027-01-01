@@ -10,7 +10,7 @@ use jssdb_optimizer::{BackendKind, Planner};
 use jssdb_parquet::{ReadAs, is_parquet, read_parquet_in};
 use jssdb_persist::{Store, Survey, TableReport, TableState, count};
 use jssdb_sql::{Content, Change, Define, Defined, Insert, Load, Loaded, Statement};
-use jssdb_storage::{CsvOptions, Database, Room, Table, read_csv_in};
+use jssdb_storage::{CsvOptions, Database, Object, Room, Table, read_csv_in};
 use jssdb_types::Cancel;
 use learned::{LearnedFile, Saver};
 use std::collections::BTreeMap;
@@ -602,33 +602,26 @@ fn insert_rows(o: &Options, i: &Insert, store: &mut Store) -> AnyResult<()> {
 }
 
 fn define_table(o: &Options, d: &Define, store: &mut Store) -> AnyResult<()> {
-    if store.damaged().iter().any(|t| t.table == d.table) {
-        return Err(format!("table '{}' is damaged; first use 'jssdb recover' or 'jssdb drop'", d.table).into());
+    if store.damaged().iter().any(|t| t.table == d.name) {
+        return Err(format!("table '{}' is damaged; first use 'jssdb recover' or 'jssdb drop'", d.name).into());
     }
     let run = change_runner(o)?;
     let start = Instant::now();
     let defined = d.prepare(store.database(), run)?;
     let found = start.elapsed();
-    let (table, done) = match defined {
-        Defined::Unchanged => (None, "unchanged".into()),
-        Defined::Dropped => {
-            store.drop_table(&d.table)?;
-            (None, "dropped".into())
-        }
-        Defined::Created(t) => {
-            let done = format!("created with {} rows", t.rows());
-            (Some(t), done)
-        }
-        Defined::Replaced(t) => {
-            let done = format!("replaced, now with {} rows", t.rows());
-            (Some(t), done)
-        }
+    let done = match &defined {
+        Defined::Dropped(views) if !views.is_empty() => format!("dropped, and with it the views {}", views.join(", ")),
+        Defined::Created(Object::Table(t)) => format!("created with {} rows", t.rows()),
+        Defined::Replaced(Object::Table(t)) => format!("replaced, now with {} rows", t.rows()),
+        d => d.done().into(),
     };
-    if table.is_some() {
-        store.switch_tables(vec![(d.table.clone(), table)])?;
+    let switches = defined.switches(&d.name);
+    drop(defined);
+    if !switches.is_empty() {
+        store.commit_with(&[], switches)?;
     }
     show_times(o, start, found);
-    println!("{}: {done}", d.table);
+    println!("{}: {done}", d.name);
     Ok(())
 }
 
@@ -809,6 +802,13 @@ fn run(args: Vec<String>) -> AnyResult<()> {
                 println!("{n} {:016x} {} rows", s.fingerprint(), t.rows());
                 for (i, f) in s.fields.iter().enumerate() {
                     println!("  {i} {}:{}{}", f.name, f.type_name(), if f.nullable { "?" } else { "" });
+                }
+            }
+            for (n, v) in db.views() {
+                println!("{n} view: {}", v.sql);
+                match jssdb_sql::view_fields(n, &db) {
+                    Ok(fields) => fields.iter().enumerate().for_each(|(i, f)| println!("  {i} {}:{}{}", f.name, f.type_name(), if f.nullable { "?" } else { "" })),
+                    Err(e) => println!("  does not work: {}", e.message),
                 }
             }
         }

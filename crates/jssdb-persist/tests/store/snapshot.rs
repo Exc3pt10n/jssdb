@@ -76,7 +76,7 @@ fn a_snapshot_has_what_was_there_when_it_was_taken() {
 /// A copy that is damaged from the beginning would only be noticed when it is needed.
 #[test]
 fn damage_gets_into_no_copy() {
-    let (disk, mut r) = (Sim::new(1), Rng(5));
+    let (disk, mut r) = (Sim::new(1), Rng(6));
     let (mut s, mut model) = (disk.open().unwrap(), Database::default());
     for _ in 0..12 {
         let o = op(&mut r, &model, 12);

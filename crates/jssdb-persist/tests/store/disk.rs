@@ -4,8 +4,8 @@ use crate::data::{Op, Rng, check_derived, content, dump, encoded, op, special_ta
 use jssdb_execution::{Backend, Limits, VectorOptions, execute};
 use jssdb_jqir::{AggFunc, CmpOp, Node, SortKey, build::*, validate};
 use jssdb_persist::{Checkpoint, Error, Recovery, Store};
-use jssdb_storage::{ColumnData, Database, Table, ZONE_ROWS};
-use jssdb_types::{DataType, Field, Value};
+use jssdb_storage::{ColumnData, Database, Object, Table, ZONE_ROWS};
+use jssdb_types::{DataType, Field, Value, View};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -467,4 +467,24 @@ fn a_database_of_version_1_is_kept_when_it_changes_to_version_2() {
     s.drop_table("few").unwrap();
     s.create_table("t", special_tables().remove(0).1).unwrap();
     assert!(!back.0.join("format-1").exists());
+}
+
+/// The first view does the same to one of version 2.
+#[test]
+fn a_database_of_version_2_is_kept_when_it_gets_a_view() {
+    let dir = Temp::new("kept-2");
+    let mut s = Store::open(&dir.0).unwrap();
+    s.create_table("t", special_tables().remove(0).1).unwrap();
+    let before = content(s.database());
+    let view = |sql: &str| vec![("v".to_string(), Some(Object::View(View { sql: sql.into(), columns: vec![] })))];
+    s.commit_with(&[], view("one")).unwrap();
+    s.commit_with(&[], view("two")).unwrap();
+    drop(s);
+    let kept = dir.0.join("format-2");
+    assert!(!dir.0.join("format-1").exists());
+    assert_eq!(std::fs::read(kept.join("MANIFEST")).unwrap()[8], 2);
+    let back = Temp::new("kept-2-back");
+    std::fs::rename(&kept, &back.0).unwrap();
+    assert_eq!(content(Store::open(&back.0).unwrap().database()), before);
+    assert_eq!(Store::read(&dir.0).unwrap().views().count(), 1);
 }

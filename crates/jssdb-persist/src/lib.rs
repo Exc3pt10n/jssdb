@@ -27,7 +27,7 @@ pub use snapshot::{Part, Snapshot};
 pub use survey::{LogSurvey, Survey};
 
 use file::TableFile;
-use jssdb_storage::{Column, Database, LoadError, Table};
+use jssdb_storage::{Column, Database, LoadError, Object, Table};
 use jssdb_types::Value;
 use change::Progress;
 use checkpoint::Folding;
@@ -40,10 +40,11 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-/// Version of the manifest, table and log formats. Others are refused.
+/// Version of the log and of the oldest manifests. See `Manifest::version`.
 pub const VERSION: u32 = 1;
-/// Where a database of format version 1 is kept, inside its own directory, once a build has written version 2.
-pub const KEPT_VERSION_1: &str = "format-1";
+/// Where a database of format version 1 is kept, inside its own directory, once a build has written a later one, and where
+/// one of version 2 is.
+pub const KEPT_VERSIONS: [&str; 2] = ["format-1", "format-2"];
 const MANIFEST: &str = "MANIFEST";
 const MANIFEST_TMP: &str = "MANIFEST.tmp";
 /// Has the same content as `MANIFEST`. Opening never uses it, only recovering does.
@@ -310,6 +311,9 @@ fn load_tables(dir: &dyn Dir, manifest: &Manifest, check: bool) -> Result<Loaded
         let (table, file) = (name.clone(), table_file(entry.id));
         tables.push(TableReport { table, file, rows: entry.rows, logged_rows: 0, removed_rows: 0, state });
     }
+    for (name, v) in &manifest.views {
+        db.put(name, Some(Object::View(v.clone())));
+    }
     Ok(Loaded { db, tables, unchecked })
 }
 
@@ -467,7 +471,7 @@ impl Store {
         let dir: Arc<dyn Dir> = dir.into();
         let names = dir.list()?;
         if is_new(&names)? {
-            let manifest = Manifest { next_id: 2, log: 1, tables: Default::default() };
+            let manifest = Manifest { next_id: 2, log: 1, tables: Default::default(), views: Default::default() };
             let log = Log::create(&*dir, &log_file(1), 1, std::iter::empty())?;
             dir.sync()?;
             manifest.commit(&*dir)?;
@@ -621,14 +625,15 @@ impl Store {
         self.db.table(name).ok_or_else(|| {
             Error::Rejected(match self.manifest.tables.contains_key(name) {
                 true => format!("table '{name}' is damaged; it can only be recovered, replaced or dropped"),
+                false if self.manifest.views.contains_key(name) => format!("'{name}' is a view"),
                 false => format!("no table '{name}'"),
             })
         })
     }
 
-    /// Whether the name is taken, be it by a damaged table.
+    /// Whether the name is taken, be it by a damaged table or a view.
     fn exists(&self, name: &str) -> bool {
-        self.manifest.tables.contains_key(name)
+        self.manifest.tables.contains_key(name) || self.manifest.views.contains_key(name)
     }
 
     /// Store a new table in its current physical representation.
@@ -649,7 +654,7 @@ impl Store {
         self.switch_tables(vec![(name.into(), Some(table))])
     }
 
-    /// Delete a table. For a damaged one that includes its file and its logged rows.
+    /// Delete a table or view. For a damaged table that includes its file and its logged rows.
     pub fn drop_table(&mut self, name: &str) -> Result<()> {
         self.switch_tables(vec![(name.into(), None)])
     }
@@ -685,14 +690,16 @@ impl Store {
     /// Like `checkpoint`, an error while the new files are written leaves everything as it was, and
     /// writing goes on.
     pub fn switch_tables(&mut self, changes: Vec<(String, Option<Table>)>) -> Result<()> {
-        self.commit_with(&[], changes)
+        self.commit_with(&[], changes.into_iter().map(|(n, t)| (n, t.map(Object::Table))).collect())
     }
 
     /// Do what `commit` and `switch_tables` do, both or nothing. No table may be named in both.
     ///
+    /// Tables and views share their names, so a view can take the place of a table.
+    ///
     /// If there is anything of both kinds, the log is copied. Then the same manifest that names the new
     /// tables also names a log that has the changes.
-    pub fn commit_with(&mut self, changes: &[Change], switches: Vec<(String, Option<Table>)>) -> Result<()> {
+    pub fn commit_with(&mut self, changes: &[Change], switches: Vec<(String, Option<Object>)>) -> Result<()> {
         self.ready()?;
         let mut names = BTreeSet::<String>::new();
         for (name, table) in &switches {
@@ -715,7 +722,7 @@ impl Store {
             table.check_remove(&c.removed).and_then(|()| table.check_append(&c.added)).map_err(rejected)?;
             table.remove(&c.removed).and_then(|()| table.append(&c.added)).map_err(rejected)?;
             names.insert(c.table.clone());
-            switches.push((c.table.clone(), Some(table)));
+            switches.push((c.table.clone(), Some(table.into())));
         }
         let changes: Vec<_> = small.iter().map(|c| (&*c.table, &*c.removed, &c.added)).collect();
         let changes = self.check_changes(&changes, |n| names.contains(n))?;
@@ -723,13 +730,16 @@ impl Store {
             return self.change(&changes);
         }
         let (next, log) = self.write_files(|s, next| {
-            for (name, table) in &switches {
-                match table {
-                    Some(t) => {
+            for (name, object) in &switches {
+                next.tables.remove(name);
+                next.views.remove(name);
+                match object {
+                    Some(Object::Table(t)) => {
                         let entry = Entry::write(&*s.dir, next.new_id(), t, s.piecewise())?;
                         next.tables.insert(name.clone(), entry);
                     }
-                    None => drop(next.tables.remove(name)),
+                    Some(Object::View(v)) => drop(next.views.insert(name.clone(), v.clone())),
+                    None => {}
                 }
             }
             if changes.is_empty() { Ok(None) } else { s.copy_log(next, &changes).map(Some) }
@@ -743,15 +753,13 @@ impl Store {
                 s.note(entry);
             }
             s.apply(&changes);
-            for (name, table) in switches {
+            for (name, object) in switches {
                 s.logged.remove(&name);
-                match table {
-                    Some(t) => {
-                        let t = file::moved(&*s.dir, &name, &s.manifest.tables[&name], &t, None);
-                        s.db.insert(name, t);
-                    }
-                    None => drop(s.db.remove(&name)),
-                }
+                let object = object.map(|o| match o {
+                    Object::Table(t) => file::moved(&*s.dir, &name, &s.manifest.tables[&name], &t, None).into(),
+                    view => view,
+                });
+                s.db.put(&name, object);
             }
             Ok(())
         })
@@ -830,11 +838,12 @@ impl Store {
 
     /// Make a manifest the one that counts. The error comes with whether it may do so already.
     fn publish(&self, next: &Manifest) -> std::result::Result<(), (Error, bool)> {
-        if next.is_packed() && !self.manifest.is_packed() && !self.manifest.tables.is_empty() {
+        if next.version() > self.manifest.version() && !self.manifest.tables.is_empty() {
             // From here on the build that wrote the database refuses it. This is its way back.
             let tables: Vec<_> = self.manifest.tables.values().map(|e| table_file(e.id)).collect();
             let others = [MANIFEST.into(), MANIFEST_COPY.into(), log_file(self.manifest.log)];
-            self.dir.keep(KEPT_VERSION_1, &tables, &others).map_err(|e| (within(KEPT_VERSION_1, e.into()), false))?;
+            let to = KEPT_VERSIONS[self.manifest.version() as usize - 1];
+            self.dir.keep(to, &tables, &others).map_err(|e| (within(to, e.into()), false))?;
         }
         next.prepare(&*self.dir).map_err(|e| (e, false))?;
         next.publish(&*self.dir).map_err(|e| (e, true))

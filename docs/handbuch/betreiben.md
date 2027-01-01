@@ -382,7 +382,7 @@ Geschrieben: …
 AICA fragt einmal je Anleitung, ob sie gelten soll.
 ```
 
-Gibt es Probleme, geh zum alten Programm zurück. Meldet es `unsupported storage format version 2`, hat die neue Version die Datenbank schon komprimiert gespeichert. Dann nimm die Sicherung von vorher.
+Gibt es Probleme, geh zum alten Programm zurück. Meldet es `unsupported storage format version`, hat die neue Version die Datenbank schon in einem neueren Format gespeichert. Dann nimm die Sicherung von vorher.
 
 ## Wer hat was geändert
 
