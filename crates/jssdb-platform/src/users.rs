@@ -238,7 +238,7 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir(path)
 }
 
-fn random<const N: usize>() -> Result<[u8; N], String> {
+pub fn random<const N: usize>() -> Result<[u8; N], String> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|e| format!("keine Zufallszahlen: {e}"))?;
     Ok(bytes)

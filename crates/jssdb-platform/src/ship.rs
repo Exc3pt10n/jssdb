@@ -4,7 +4,7 @@
 use crate::disk::Reason;
 use crate::tls::client;
 use crate::upload::PIECE;
-use crate::web::{SHIP, TAKE, TESTS, UNKNOWN, UPLOAD};
+use crate::web::{RELEASE, SHIP, TAKE, TESTS, UNKNOWN, UPLOAD};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
@@ -307,6 +307,8 @@ pub struct Client {
     server: Server,
     tls: Option<Arc<ClientConfig>>,
     cookie: String,
+    /// The release that a server may want for a model.
+    release: Option<String>,
 }
 
 impl Client {
@@ -321,7 +323,7 @@ impl Client {
                 Some(client(Some(&pem)).map_err(|e| format!("{}: {e}", path.display()))?)
             }
         };
-        Ok(Client { server, tls: config.map(Arc::new), cookie: String::new() })
+        Ok(Client { server, tls: config.map(Arc::new), cookie: String::new(), release: None })
     }
 
     /// The answer of the server, which may be a refusal, or why there is none.
@@ -361,6 +363,36 @@ impl Client {
             self.cookie = cookie.split(';').next().unwrap_or("").into();
         }
         Ok(if head.starts_with("HTTP/1.1 200 ") { Ok(body.into()) } else { Err(body.into()) })
+    }
+
+    /// Ship with this release, the content of its file.
+    pub fn with_release(self, release: Option<String>) -> Client {
+        Client { release, ..self }
+    }
+
+    /// What can be released on a server, or with the code from that answer release it. The text for
+    /// the terminal, and the release with a name for its file.
+    pub fn release(&mut self, (user, password): (&str, &str), area: Option<&str>, agreed: Option<&str>) -> Result<(String, Option<(String, String)>), String> {
+        self.post("/api/anmelden", &[("name", user), ("passwort", password)])??;
+        let values: Vec<_> = area.map(|a| ("bereich", a)).into_iter().chain(agreed.map(|a| ("zustimmung", a))).collect();
+        let done = self.post(RELEASE, &values);
+        let _ = self.post("/api/abmelden", &[]);
+        let answer = done?.map_err(|e| if e == UNKNOWN { "der Server kennt noch keine Freigaben. Dort läuft eine ältere Version von JSSDB".into() } else { e })?;
+        let v = json(&answer)?;
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+        let only = v["bereich"].as_str().map_or(String::new(), |a| format!(", davon der Bereich {a}"));
+        let mut out = format!("Auf dem Server läuft Stand {}{only}, ausgeliefert von {} am {}.\n", text(&v["stand"]), text(&v["von"]), text(&v["am"]));
+        match v["dateien"].as_str() {
+            Some(files) => drop(write!(out, "Seit der letzten Freigabe:\n{files}")),
+            None => out.push_str("Bisher wurde hier noch nichts davon freigegeben.\n"),
+        }
+        let file = &v["freigabe"];
+        if let Some(name) = file["name"].as_str() {
+            let _ = write!(out, "Freigegeben von {} am {}.", text(&file["von"]), text(&file["am"]));
+            return Ok((out, Some((name.into(), text(&file["datei"])))));
+        }
+        out.push_str(&v["gehtnicht"].as_str().map_or_else(|| format!("Noch nicht freigegeben. Zum Freigeben denselben Befehl mit: --ja {}", text(&v["kennung"])), |why| format!("Noch nicht freigegeben. {why}")));
+        Ok((out, None))
     }
 
     /// Ask what test data would contain, or for the data with the code from that answer.
@@ -427,7 +459,9 @@ impl Client {
                 return Err(e);
             }
         };
+        let release = self.release.clone();
         let mut values = vec![("version", version), ("vorhanden", "ja")];
+        values.extend(release.as_deref().map(|f| ("freigabe", f)));
         values.extend(agreed.map(|a| ("zustimmung", a)));
         values.extend(area.map(|a| ("bereich", a)));
         values.extend(sent.iter().map(|id| ("lieferung", id.as_str())));
