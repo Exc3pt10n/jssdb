@@ -159,7 +159,7 @@ def sign_in(p):
 READ = ["/api/app", "/api/zustand?bericht=regionen", "/api/bericht?name=regionen", "/api/gesamt?name=regionen", "/api/werte?name=regionen&merkmal=region", "/api/export?name=regionen&format=csv",
         "/api/planung?name=umsatzplan&version=plan", "/api/vorlage?name=umsatzplan&version=plan", "/api/protokoll", "/api/laeufe", "/api/aussortiert.xlsx?tabelle=umsatz_roh", "/api/lieferungen", "/metrics", "/api/gibtesnicht"]
 CHANGE = ["/api/planung", "/api/rueckgaengig", "/api/sperren", "/api/kommentar", "/api/freigabe", "/api/uebernehmen", "/api/funktion", "/api/einlesen", "/api/veroeffentlichen", "/api/verwerfen",
-          "/api/ausfuehren", "/api/ausliefern", "/api/hochladen", "/api/lieferung", "/api/testdaten", "/api/passwort"]
+          "/api/ausfuehren", "/api/ausliefern", "/api/stand", "/api/hochladen", "/api/lieferung", "/api/testdaten", "/api/passwort"]
 
 
 def rights(p, s):
@@ -171,7 +171,7 @@ def rights(p, s):
         ("nora", "change a planning that she may only see", "POST", "/api/planung", full), ("lea", "change what she approves", "POST", "/api/planung", full),
         ("bo", "see a planning", "GET", "/api/planung?name=umsatzplan&version=plan", ""), ("bo", "see a report", "GET", "/api/bericht?name=regionen", ""),
         ("bo", "save a report", "GET", "/api/export?name=regionen&format=csv", ""), ("anna", "see the log", "GET", "/api/protokoll", ""), ("anna", "see the numbers of the platform", "GET", "/metrics", ""), ("nora", "see them", "GET", "/metrics", ""), ("anna", "see load runs", "GET", "/api/laeufe", ""),
-        ("anna", "see rows that were set aside", "GET", "/api/aussortiert.xlsx?tabelle=umsatz_roh", ""), ("anna", "load", "POST", "/api/ausfuehren", ""), ("anna", "ship a model", "POST", "/api/ausliefern", ""),
+        ("anna", "see rows that were set aside", "GET", "/api/aussortiert.xlsx?tabelle=umsatz_roh", ""), ("anna", "load", "POST", "/api/ausfuehren", ""), ("anna", "ship a model", "POST", "/api/ausliefern", ""), ("anna", "see what can be released", "POST", "/api/stand", ""),
         ("anna", "fetch test data", "POST", "/api/testdaten", ""), ("anna", "approve", "POST", "/api/freigabe", {**cell, "schritt": "freigegeben", "bemerkung": ""}), ("anna", "lock", "POST", "/api/sperren", {**cell, "sperren": "ja"}),
         ("bo", "send a file for another table", "POST", "/api/hochladen?tabelle=produkte_roh&name=produkte.csv&groesse=5", ""), ("bo", "send a file to any place", "POST", "/api/hochladen?ziel=rollen/x.yaml&groesse=5", ""),
     ]:

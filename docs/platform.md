@@ -1079,7 +1079,7 @@ Tried on 2026-12-31 with Samba 4.19 as the Active Directory and made-up people: 
 **Protokoll** on the page, for people with the role `alles`, and `jssdb app protokoll PROJEKT` list who changed what and when:
 
 - **Rechte:** users created, deleted or given other roles, new passwords (never the passwords themselves), changed lines in `rollen/`, and what the [company sign-in](#signing-in-with-the-account-of-the-company) changes.
-- **Modell:** every changed line of the model, from the run on that put it in force. Shipping counts as such a run, starting the platform too.
+- **Modell:** [releases](#by-way-of-a-test-server), and every changed line of the model, from the run on that put it in force. Shipping counts as such a run, starting the platform too.
 - **Daten:** runs, [files sent to the server](#sending-files-to-a-server), sources of data set up, changed or deleted, and restored backups.
 - **Planung:** changed values per entry, locks, submissions and approvals. Private drafts stay out until they are published.
 
@@ -1132,7 +1132,7 @@ There are two kinds: a full copy of every day, and a point every 10 minutes that
 
 ### Full copies
 
-A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. The passwords of [databases](#databases-as-sources) and messages of [MQTT](streams.md) that no run has stored yet are left out. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
+A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. The passwords of [databases](#databases-as-sources) and messages of [MQTT](streams.md) that no run has stored yet are left out, and so is the key that signs [releases](#by-way-of-a-test-server). Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
 
 **What is missing after restoring.** Sources, messages and the secret of the company sign-in belong to one computer and are not in a backup. `wiederherstellen` lists those that the model needs or the protocol knows, each with the command that sets it up; `jssdb app einrichten PROJEKT` shows the list again, also for a project that came through Git. Addresses come from the protocol, never passwords. The options of `starten`, such as the certificate, are not known there.
 
@@ -1213,6 +1213,28 @@ The first command sends the model to the server, which checks it, computes it wi
 - **Password:** asked for, or taken from the environment variable `JSSDB_PASSWORT`. It is only sent encrypted, except to the own computer.
 - **Own certificate authority:** `--ca DATEI` trusts the certificates in that file instead of those that the system trusts.
 - **The way back:** check out the earlier commit and ship it. Plan values entered since then stay. The backup is for the case that the data is wrong too; it goes back to a new folder, without what was entered later.
+
+### By way of a test server
+
+Without any settings whoever may ship to a server does so directly. `jssdb app transport PROJEKT` changes that for each server, where the project lies. The settings are in `zugang/transport.json` and not part of the model, so nobody can ship other ones.
+
+```sh
+jssdb app transport verkauf --freigeber tina,max                      # test server: who may release, prints its key
+jssdb app transport verkauf --nur-freigegeben KEY                     # live server: take only what that one released
+jssdb app freigabe https://test.firma.de --nutzer tina                # what runs there and whether it is released
+jssdb app freigabe https://test.firma.de --nutzer tina --ja c5b8cf7ecb994b5a --datei freigabe.json
+jssdb app ausliefern verkauf https://server.firma.de --nutzer dora --freigabe freigabe.json
+```
+
+- **A release is a signed file** (Ed25519). It has the SHA-256 checksums of all files of the model that runs on the test server, and of each [area](#areas), the commit, who shipped and who released it. The live server compares them with what it is sent. It needs neither a connection to the test server nor the word of whoever ships, and no particular Git host. The name of the commit is only what whoever shipped has sent, and could be a wrong one; the checksum decides, and the page and the command show every changed line since the last release, the first time all of them. Line ends of Windows make no difference.
+- **What can be released** is only what was shipped to the test server and computed there. If somebody changed files on the server by hand, or the service stopped before the shipping was written down, it has to be shipped again, and all of it, not only an area. The same holds once after the settings are made.
+- **Who:** the users named in `--freigeber`, whatever their roles. They can only be changed on the server itself. Nobody who has shipped there since the last release can, before the first one nobody who ever did, also if others shipped on top of it, unless `--auch-eigene` is given. For an area those count who changed it, also through a query that two areas share. People with `alles` see the page and can fetch releases.
+- **Areas:** a release of everything also holds for each area. One of an area holds only for it, with `--bereich`. If what all areas share is different on the live server, the preview warns, because nobody has tested that combination.
+- **The way back** is a state released earlier, with its file. The preview says so. A release cannot be withdrawn and does not expire. After `--neu`, a new key, old releases are worth nothing once the live server knows the new one.
+- **Emergency:** `--notfall KENNUNG --grund TEXT` on the live server lets through the one state with this sign, which the preview shows, once and for four hours.
+- **The secret key** is in `zugang/transport.schluessel`, is not in backups, and no model can read it. `jssdb app einrichten` tells if it is missing after a restore.
+- **Several steps:** a server can have both settings, for one more stage in between.
+- **Limits:** whoever can write to the project folder of a server, as its administrator, gets past all of this. Settings, releases and emergencies are in the [protocol](#who-changed-what), on the command line with the name of the account there. Deliveries sent along are data and not part of the release. Settings that cannot be read let nothing in.
 
 ## Sending files to a server
 

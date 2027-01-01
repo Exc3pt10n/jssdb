@@ -63,7 +63,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 2.3.2 | 2 | yes | [Limits](security.md#limits) |
 | 2.3.3 | 2 | yes | An entry, a function, a run and an approval are one transaction each. |
 | 2.3.4 | 2 | yes | An entry names the value that it replaces. If somebody else was faster, it is refused. |
-| 2.3.5 | 3 | yes | Approval by somebody else than who submitted, if the planning says so. Loading and shipping need no second person. |
+| 2.3.5 | 3 | yes | Approval by somebody else than who submitted, if the planning says so. Shipping needs a second person if the server is [set up](platform.md#by-way-of-a-test-server) for that. Loading needs none. |
 | 2.4.1 | 2 | partly | Signing in, connections and files are limited. *Tested.* People who are signed in can ask as often as they like; expensive questions wait for a free core. |
 | 2.4.2 | 3 | no | Not planned: functions and saved Excel files write many values at once on purpose. |
 

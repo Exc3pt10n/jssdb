@@ -410,7 +410,7 @@ fn secrets_of_this_computer_stay_here() {
     let f = Place::new("secrets");
     let (mut s, mut t) = (f.store(), f.target());
     create_private_dir(&f.0.join("p/zugang")).unwrap();
-    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::notify::FILE, crate::notify::TOLD, crate::tries::KEY];
+    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::notify::FILE, crate::notify::TOLD, crate::tries::KEY, crate::transport::KEY];
     secrets.iter().for_each(|name| f.write(&format!("p/zugang/{name}"), "x"));
     f.write("p/zugang/nutzer.yaml", "x");
     save(&mut t, &mut s).unwrap();

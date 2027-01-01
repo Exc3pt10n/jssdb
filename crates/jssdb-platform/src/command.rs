@@ -20,6 +20,7 @@ use crate::setup;
 use crate::ship;
 use crate::source::{Look, fits};
 use crate::testdata;
+use crate::transport::Transport;
 use crate::build::testdata as tests;
 use crate::steps::{Progress, fresh, set_aside, show_millis, steps};
 use crate::protocol::{self, model_files};
@@ -133,6 +134,19 @@ jssdb app - Anwendungen aus Textdateien
                                                   Mit --bereich NAME nur diesen Bereich. Neue Dateien mit
                                                   Daten schickt --lieferung DATEI mit, auch mehrmals
                                                   Das Passwort steht in JSSDB_PASSWORT, oder er fragt danach
+                                                  Verlangt der Server eine Freigabe: --freigabe DATEI
+  jssdb app freigabe   https://SERVER:PORT --nutzer NAME [--bereich NAME] [--ca DATEI] [--ja STAND]
+                                                  zeigen, welcher Stand dort läuft und ob er für den
+                                                  nächsten Server freigegeben ist, und mit --ja freigeben.
+                                                  --datei DATEI speichert die Freigabe
+  jssdb app transport  PROJEKT                    zeigen, welchen Weg Modelle auf diesen Server nehmen.
+                                                  Ohne Einrichtung liefert jeder direkt aus, der es darf
+           [--freigeber A,B [--auch-eigene]]      diese Nutzer geben hier Stände für den nächsten Server
+                                                  frei, sonst nur, was andere ausgeliefert haben
+           [--nur-freigegeben SCHLUESSEL]         nur annehmen, was der Server mit diesem Schlüssel
+                                                  freigegeben hat
+           [--notfall KENNUNG --grund TEXT]       einen Stand ohne Freigabe durchlassen, vier Stunden lang
+           [--neu | --loeschen]                   neuer Schlüssel; den Transportweg abschalten
 
 PROJEKT ist ein Ordner. Die Datenbank liegt darin unter 'datenbank', oder mit --data DIR woanders.
 Ohne Modell legt 'vorschlag' den Ordner an. Das Format steht in docs/platform.md.";
@@ -181,6 +195,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let (mut second, mut moment): (Option<String>, Option<String>) = (None, None);
     let (mut to, mut from, mut trial, mut guided) = (None, None, false, false);
     let mut least_room = None;
+    let (mut release, mut save, mut releasers, mut only, mut emergency, mut reason_given, mut own) = (None, None, None, None, None, None, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
@@ -204,9 +219,19 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             "--schluessel" => &mut key,
             "--frei-mindestens" => &mut least_room,
             "--an" => &mut to,
+            "--freigabe" => &mut release,
+            "--datei" => &mut save,
+            "--freigeber" => &mut releasers,
+            "--nur-freigegeben" => &mut only,
+            "--notfall" => &mut emergency,
+            "--grund" => &mut reason_given,
             "--von" => &mut from,
             "--lieferung" => {
                 deliveries.push(it.next().ok_or("--lieferung braucht eine Datei")?.clone());
+                continue;
+            }
+            "--auch-eigene" => {
+                own = true;
                 continue;
             }
             "--testen" => {
@@ -250,8 +275,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if area.as_ref().is_some_and(|a| !crate::model::is_name(a)) {
         return Err("--bereich ist ein Name aus Kleinbuchstaben, Ziffern und _, etwa logistik".into());
     }
-    if area.is_some() && positional.first() != Some(&"vorschlag") && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren" | &"ausliefern")) {
-        return Err("--bereich gehört nur zu 'vorschlag', 'vorschau', 'ausfuehren' und 'ausliefern'".into());
+    if area.is_some() && positional.first() != Some(&"vorschlag") && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren" | &"ausliefern" | &"freigabe")) {
+        return Err("--bereich gehört nur zu 'vorschlag', 'vorschau', 'ausfuehren', 'ausliefern' und 'freigabe'".into());
     }
     if (name.is_some() || sheet.is_some() || source.is_some()) && positional.first() != Some(&"vorschlag") {
         return Err("--name, --blatt und --quelle gehören nur zu 'vorschlag'".into());
@@ -267,8 +292,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
         _ if area.is_some() && (anew || table.is_some()) => return Err("--bereich geht nicht zusammen mit --neu und --tabelle".into()),
         Some(_) if anew => return Err("--neu rechnet schon alles, --tabelle nur eine. Nimm eines von beiden".into()),
         Some(t) => Load::Table(t),
-        None if anew && !matches!(positional[..], ["ueberwachung", _]) => Load::Anew,
-        None => area.as_deref().filter(|_| !matches!(positional.first(), Some(&"vorschlag" | &"ausliefern"))).map_or(Load::All, Load::Area),
+        None if anew && !matches!(positional[..], ["ueberwachung" | "transport", _]) => Load::Anew,
+        None => area.as_deref().filter(|_| !matches!(positional.first(), Some(&"vorschlag" | &"ausliefern" | &"freigabe"))).map_or(Load::All, Load::Area),
     };
     if load != Load::All && !matches!(positional.first(), Some(&"vorschau" | &"ausfuehren")) {
         return Err("--neu und --tabelle gehören nur zu 'vorschau' und 'ausfuehren'".into());
@@ -288,8 +313,8 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if renew && !matches!(positional[..], ["nutzer", _, _]) {
         return Err("--neues-passwort gehört nur zu 'nutzer PROJEKT NAME'".into());
     }
-    if delete && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht" | "anmeldung", _, _] | ["testdaten" | "ueberwachung", _]) {
-        return Err("--loeschen gehört nur zu 'nutzer', 'quelle', 'nachricht' und 'anmeldung' mit PROJEKT NAME und zu 'testdaten PROJEKT' und 'ueberwachung PROJEKT'".into());
+    if delete && !matches!(positional[..], ["nutzer" | "quelle" | "nachricht" | "anmeldung", _, _] | ["testdaten" | "ueberwachung" | "transport", _]) {
+        return Err("--loeschen gehört nur zu 'nutzer', 'quelle', 'nachricht' und 'anmeldung' mit PROJEKT NAME und zu 'testdaten', 'ueberwachung' und 'transport' mit PROJEKT".into());
     }
     if (secret || guided) && !matches!(positional[..], ["anmeldung", _]) {
         return Err("--geheimnis und --einrichten gehören nur zu 'anmeldung PROJEKT'".into());
@@ -297,19 +322,25 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     if secret && guided {
         return Err("--einrichten fragt schon nach dem Geheimnis. Nimm eines von beiden".into());
     }
-    let asks_server = matches!(positional[..], ["ausliefern" | "hochladen", ..] | ["testdaten", _, _]);
+    if release.is_some() && positional.first() != Some(&"ausliefern") || save.is_some() && positional.first() != Some(&"freigabe") {
+        return Err("--freigabe gehört nur zu 'ausliefern' und --datei nur zu 'freigabe'".into());
+    }
+    if (own || [&releasers, &only, &emergency, &reason_given].iter().any(|o| o.is_some())) && !matches!(positional[..], ["transport", _]) {
+        return Err("--freigeber, --auch-eigene, --nur-freigegeben, --notfall und --grund gehören nur zu 'transport PROJEKT'".into());
+    }
+    let asks_server = matches!(positional[..], ["ausliefern" | "hochladen" | "freigabe", ..] | ["testdaten", _, _]);
     if !deliveries.is_empty() && positional.first() != Some(&"ausliefern") {
         return Err("--lieferung gehört nur zu 'ausliefern'".into());
     }
     if (login.is_some() || agreed.is_some()) && !asks_server {
-        return Err("--nutzer und --ja gehören nur zu 'ausliefern', 'hochladen' und 'testdaten' mit der Adresse eines Servers".into());
+        return Err("--nutzer und --ja gehören nur zu 'ausliefern', 'freigabe', 'hochladen' und 'testdaten' mit der Adresse eines Servers".into());
     }
     if authority.is_some() && !connects && !asks_server {
-        return Err("--ca gehört nur zu 'ausliefern', 'hochladen', 'testdaten' und zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
+        return Err("--ca gehört nur zu 'ausliefern', 'freigabe', 'hochladen', 'testdaten' und zu 'quelle' und 'nachricht' mit einer ADRESSE".into());
     }
     // The others only read files that are no secrets.
     let folders = match positional[..] {
-        [] | ["pruefen" | "ausliefern" | "hochladen", ..] => &[][..],
+        [] | ["pruefen" | "ausliefern" | "hochladen" | "freigabe", ..] => &[][..],
         ["sichern" | "wiederherstellen" | "probe", ..] => &positional[1..],
         _ => &positional[1..positional.len().min(2)],
     };
@@ -546,11 +577,61 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             checked(project)?;
             let root = Path::new(project);
             let deliveries = deliveries.iter().map(|d| in_project(root, d)).collect::<Result<Vec<_>, _>>()?;
-            let mut client = ship::Client::new(url, authority.as_deref().map(Path::new))?;
+            let release = release.map(|f: String| std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))).transpose()?;
+            let mut client = ship::Client::new(url, authority.as_deref().map(Path::new))?.with_release(release);
             let (version, files) = (ship::version(root)?, ship::files(root)?);
             let login = login.ok_or("es fehlt --nutzer NAME, jemand mit der Rolle 'alles' auf dem Server")?;
             let password = ask_password(&login)?;
             say(out, client.ship(root, (&login, &password), &version, (&files, area.as_deref()), agreed.as_deref(), &deliveries)?.trim_end())
+        }
+        ["freigabe", url] => {
+            let mut client = ship::Client::new(url, authority.as_deref().map(Path::new))?;
+            let login = login.ok_or("es fehlt --nutzer NAME, jemand, der auf dem Server freigeben darf oder die Rolle 'alles' hat")?;
+            let (text, file) = client.release((&login, &ask_password(&login)?), area.as_deref(), agreed.as_deref())?;
+            say(out, &text)?;
+            match (file, save) {
+                (Some((_, content)), Some(to)) => {
+                    std::fs::write(&to, content).map_err(|e| format!("{to}: {e}"))?;
+                    say(out, &format!("Gespeichert: {to}. Auf den nächsten Server kommt der Stand mit: jssdb app ausliefern PROJEKT https://SERVER --nutzer NAME --freigabe {to}"))
+                }
+                (Some((name, _)), None) => say(out, &format!("Speichern lässt sich die Freigabe mit: --datei {name}")),
+                (None, Some(_)) => Err("es gibt noch keine Freigabe zum Speichern".into()),
+                (None, None) => Ok(()),
+            }
+        }
+        ["transport", project] => {
+            let root = existing(Path::new(project))?;
+            let way = Transport::of(&root);
+            let who = user();
+            let several = [releasers.is_some() || only.is_some(), emergency.is_some(), delete, anew].iter().filter(|o| **o).count() > 1;
+            if several || own && releasers.is_none() || emergency.is_some() != reason_given.is_some() {
+                return Err("so passen die Angaben nicht zusammen: --auch-eigene gehört zu --freigeber, --notfall braucht --grund, und --neu, --loeschen und --notfall stehen je allein".into());
+            }
+            if let Some(names) = &releasers {
+                let key = way.set_releasers(&who, names, own)?;
+                say(out, &format!("Eingerichtet. Damit der nächste Server nur annimmt, was hier freigegeben ist, dort einmal:\n  jssdb app transport PROJEKT --nur-freigegeben {key}"))?;
+                let known = Users::of(&root).read()?.unwrap_or_default();
+                for n in names.split(',').filter_map(user_name).filter(|n| !known.contains_key(n)) {
+                    say(out, &format!("Achtung: Den Nutzer '{n}' gibt es hier nicht. Das ist nur richtig, wenn er sich mit dem Firmenkonto anmeldet"))?;
+                }
+            }
+            if let Some(key) = &only {
+                way.set_only(&who, key)?;
+                say(out, "Eingerichtet. Hierher kommen nur noch Stände mit Freigabe")?;
+            }
+            if let (Some(state), Some(reason)) = (&emergency, &reason_given) {
+                let until = way.allow(&who, state, reason)?;
+                return say(out, &format!("Dieser eine Stand darf bis {until} ohne Freigabe ausgeliefert werden. Das steht im Protokoll. Liefere ihn danach auch auf den Server davor aus"));
+            }
+            if delete {
+                way.clear(&who)?;
+                return say(out, "Der Transportweg ist abgeschaltet. Wer ausliefern darf, liefert wieder direkt hierher aus");
+            }
+            if anew {
+                let key = way.new_key(&who)?;
+                return say(out, &format!("Neuer Schlüssel. Bis der nächste Server ihn kennt, nimmt er keine neuen Freigaben von hier an. Dort einmal:\n  jssdb app transport PROJEKT --nur-freigegeben {key}"));
+            }
+            if releasers.is_some() || only.is_some() { Ok(()) } else { say(out, &way.show(&ship::files(&root)?)?) }
         }
         ["hochladen", url, table, file] => {
             let mut client = ship::Client::new(url, authority.as_deref().map(Path::new))?;
