@@ -239,7 +239,7 @@ kennzahlen:
 
 - `maximum`, `minimum` and `durchschnitt` look at every row. With a `merkmal`, the values are first summed for each of its values, for example over all warehouses of a day, and then the largest, smallest, average or last of these sums counts. `letzter` always needs one.
 - `letzter` takes the last value of the `merkmal` that has any value in the line. So each delivery should contain the whole stock, not only what changed.
-- `verschiedene` counts the values of the `merkmal` in the rows that have the figure at all, whatever it is. So let the SQL write `1 AS personen`. Rows without a value of the `merkmal` do not count.
+- `verschiedene` counts the values of the `merkmal` in the rows that have the figure at all, whatever it is. So let the SQL write `1 AS personen`. Rows without a value of the `merkmal` do not count. Where other figures of the same table have a value but none of the rows counts, the cell is 0, and so is a rate of it. Without any rows it stays empty.
 - Subtotals, nodes, `hoechstens`, tiles and formulas compute such figures from all rows behind a line, not from the lines above it. An average of whole numbers has 2 decimal places.
 - They cannot be planned or used with `kumuliert`. All tables of a `sicht` must say the same about a figure.
 
@@ -545,7 +545,7 @@ sortierung: {nach: umsatz, richtung: aufsteigend, hoechstens: 10}
 ```
 
 - `sortierung` takes any figure in the report, also `umsatz plan` and those in `berechnet`, but no running sum, because that depends on the order itself. Values without a figure come last. With several `Merkmale` in the rows, each group stands where its own figure belongs, and its lines are sorted within it. With `spalten` the sum over all columns counts. With a structure there it means nothing, so say which column counts: `{nach: umsatz, spalte: vorjahr}`. That can be a computed one too, for example to see the largest changes first.
-- `hoechstens` keeps that many values of the first `Merkmal`. The others become one line `Übrige (12)`, so the sums still hold all of them, and formulas are computed for it as for a group. In an Excel file the first column is then text.
+- `hoechstens` keeps that many values of the first `Merkmal`. The others become one line `Übrige (12)`, so the sums still hold all of them, and formulas are computed for it as for a group. Charts leave that line out, because it would dwarf the others, and say so. In an Excel file the first column is then text.
 - Readers can choose the order and the number, too. A hierarchy in the rows keeps its own order.
 - Readers choose only from `zeilen`, `spalten` and `aufriss`. Everything else in the view stays closed to them, because a report by month may be meant to say nothing about single customers.
 - A filter counts for plan values too. Plannings beside a report must know all `Merkmale` in `aufriss` and `filter`.
@@ -567,6 +567,7 @@ The chart stands above the table, and readers can choose another one or none. Li
 
 - Each `Kennzahl` has a plot of its own, because amounts and prices do not share an axis. Plan values stand beside what they plan, on the same scale.
 - A click on a bar, column or point filters the report by what it stands for, in a tile as well, where it opens the report. On a phone the first touch shows the values and the second one filters. With the keyboard, the arrows go through the values and Enter filters. The back button of the browser undoes it.
+- The axis begins and ends at round numbers. Little on the other side of 0, less than a quarter of a step, gets no step of its own.
 - At most 8 series, the largest ones. The chart says so if there are more. Of a hierarchy it shows the uppermost level, and never sums.
 - Along the axis stand the values that the data has. A month without any rows leaves no gap.
 
@@ -595,7 +596,7 @@ With `als: zahl` a [structure](#lines-of-your-own) in the `spalten` gives one nu
 
 Every report of an overview must have the `Merkmale` in `filter` among its `zeilen`, `spalten` or `aufriss`. Otherwise a tile would silently show other numbers than its neighbours. The choice is in the address, and a tile takes it along to its report.
 
-The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. The title of a tile leads to its report. Tiles leave out the decimals of sums from 10,000 on, and the pointer shows them in full. If a report needs more than two charts, its tile shows one at a time, with a list of the figures to choose from.
+The page opens with the first overview by name. Everybody sees only the tiles of reports that their roles allow, each limited to their rows, so an overview needs no right of its own. The title of a tile leads to its report. Tiles leave out the decimals of sums from 10,000 on, and the pointer shows them in full. If the model names `nachkommastellen` for a figure, tiles always show that many. If a report needs more than two charts, its tile shows one at a time, with a list of the figures to choose from.
 
 ### Master data
 
