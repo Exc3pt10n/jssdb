@@ -406,6 +406,19 @@ fn unusual_names_are_saved() {
 }
 
 #[test]
+fn secrets_of_this_computer_stay_here() {
+    let f = Place::new("secrets");
+    let (mut s, mut t) = (f.store(), f.target());
+    create_private_dir(&f.0.join("p/zugang")).unwrap();
+    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::notify::FILE, crate::notify::TOLD, crate::tries::KEY];
+    secrets.iter().for_each(|name| f.write(&format!("p/zugang/{name}"), "x"));
+    f.write("p/zugang/nutzer.yaml", "x");
+    save(&mut t, &mut s).unwrap();
+    let (_, last) = t.last.as_ref().unwrap();
+    assert_eq!(last.items.iter().filter(|i| i.path.starts_with("zugang/")).map(|i| &i.path[..]).collect::<Vec<_>>(), ["zugang/nutzer.yaml"]);
+}
+
+#[test]
 fn two_servers_do_not_share_a_folder() {
     let p = Place::new("two");
     let mut store = p.store();
