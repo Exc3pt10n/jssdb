@@ -28,7 +28,10 @@ fn unsupported_constructs_are_named() {
         ("SELECT t.id FROM t, m RIGHT JOIN u ON m.id = u.id", "RIGHT or FULL JOIN behind a comma"),
         ("SELECT t.id FROM t, m FULL JOIN u ON m.id = u.id", "RIGHT or FULL JOIN behind a comma"),
         ("SELECT id FROM t JOIN u USING (id)", "USING"),
-        ("SELECT id FROM t INTERSECT SELECT id FROM u", "INTERSECT"),
+        ("SELECT id FROM t INTERSECT SELECT 1", "without FROM"),
+        ("SELECT 1 EXCEPT SELECT id FROM t", "without FROM"),
+        ("SELECT id FROM t WHERE id = (SELECT id FROM u EXCEPT SELECT id FROM u)", "several rows"),
+        ("WITH RECURSIVE a AS (SELECT id FROM t EXCEPT SELECT id FROM a) SELECT id FROM a", "is not SELECT ... UNION"),
         ("SELECT id FROM t UNION SELECT 1", "without FROM"),
         ("SELECT 1 UNION SELECT id FROM t", "without FROM"),
         ("SELECT id FROM t WHERE id = (SELECT id FROM u UNION SELECT id FROM u)", "several rows"),
@@ -140,6 +143,8 @@ fn syntax_errors() {
         ("SELECT DISTINCT ALL g FROM t", "expected an expression"),
         ("SELECT id FROM t ORDER BY id UNION SELECT id FROM u", "expected end of query, found 'UNION'"),
         ("SELECT id FROM t UNION", "expected SELECT"),
+        ("SELECT id FROM t ORDER BY id EXCEPT SELECT id FROM u", "expected end of query, found 'EXCEPT'"),
+        ("SELECT id FROM t INTERSECT ALL", "expected SELECT"),
         ("(SELECT id FROM t UNION SELECT id FROM u", "expected ')'"),
         ("SELECT id FROM t LIMIT 9223372036854775808", "integer"),
         ("SELECT CASE id END FROM t", "expected WHEN"),
@@ -173,6 +178,8 @@ fn semantic_errors() {
         ("WITH RECURSIVE a AS (SELECT id FROM t UNION ALL SELECT id, id FROM a) SELECT id FROM a", "have 1 and 2 columns"),
         ("WITH RECURSIVE a AS (SELECT id FROM t UNION ALL SELECT id + 0.5 FROM a) SELECT id FROM a", "another type in the recursive part"),
         ("WITH RECURSIVE a AS (SELECT NULL AS id FROM t UNION ALL SELECT id FROM a) SELECT id FROM a", "needs a type there"),
+        ("SELECT id FROM t EXCEPT SELECT id, g FROM u", "the parts of an EXCEPT have 1 and 2 columns"),
+        ("SELECT id FROM t INTERSECT SELECT id FROM u INTERSECT SELECT id, g FROM u", "the parts of an INTERSECT have 1 and 2 columns"),
         ("SELECT id FROM t UNION SELECT g FROM u", "cannot combine i64 with utf8"),
         ("SELECT NULL FROM t UNION SELECT NULL FROM u", "NULL needs a type"),
         ("SELECT id AS k FROM t UNION SELECT id FROM u ORDER BY id", "unknown column 'id'"),
@@ -304,6 +311,9 @@ fn size_limits() {
         doubling,
         chained,
         deep("(SELECT max(id) FROM t WHERE id = ", ")", 1000),
+        format!("SELECT id FROM t{}", " EXCEPT SELECT id FROM t EXCEPT ALL SELECT id FROM t".repeat(5000)),
+        // Each level in parentheses alone would be allowed.
+        (0..40).fold("SELECT id FROM t".into(), |q, _| format!("({q}){}", " INTERSECT SELECT id FROM t INTERSECT ALL SELECT id FROM t".repeat(20))),
     ] {
         let e = error(&sql);
         assert_eq!(e.kind, TooLarge, "{:.80}\n{e}", sql);
@@ -330,6 +340,7 @@ fn mutate(seed: u64, cases: usize) {
         "WITH q(k) AS (SELECT id FROM t), r AS (SELECT k + 1 j FROM q) SELECT substring(g FROM 1 FOR 2), a.id FROM t a, r WHERE a.id = r.j AND EXISTS (SELECT * FROM u WHERE u.id = a.id AND w > x) AND a.id NOT IN (SELECT id FROM m WHERE p > 1) ORDER BY 2",
         "SELECT g, sum(n) FROM t WHERE n NOT IN (SELECT id FROM u WHERE u.g = t.g) AND (x < (SELECT 2 * avg(w) + count(*) FROM u WHERE t.id = u.id) OR b) GROUP BY g HAVING sum(n) > (SELECT min(id) FROM u) + (SELECT count(*) FROM m)",
         "SELECT g, id + 1 AS k, NULL AS z FROM t UNION ALL (SELECT DISTINCT g, w, id FROM u ORDER BY w LIMIT 2) UNION SELECT g, r, 3 FROM t, m ORDER BY k, 1 LIMIT 4",
+        "SELECT g, id FROM t EXCEPT ALL SELECT g, w FROM u INTERSECT SELECT g, id FROM t EXCEPT (SELECT g, id FROM u ORDER BY 1 LIMIT 2) ORDER BY id",
         "SELECT count(*) FROM (SELECT id FROM t UNION SELECT id FROM u) q WHERE id IN (SELECT n FROM t UNION ALL SELECT id FROM m)",
         "SELECT DISTINCT g, n + 1 AS m, b FROM t WHERE id IN (SELECT DISTINCT id FROM u) ORDER BY m DESC, 1 LIMIT 2",
         "SELECT p * (1 - r), sum(CASE WHEN p > 0.05 THEN p ELSE 0 END) / sum(p), CAST(id AS DECIMAL(9,2)) FROM m WHERE r BETWEEN 0.06 - 0.01 AND 1 GROUP BY p, r, id HAVING avg(r) < 2e0",
@@ -352,7 +363,7 @@ fn mutate(seed: u64, cases: usize) {
         "DELETE FROM", "UPDATE", "SET", "INSERT INTO", "VALUES", "CREATE TABLE", "DROP TABLE", "IF NOT EXISTS", "OR REPLACE", "NOT NULL", "BIGINT", "TEXT", "(1, 2)", "SELECT", "FROM", "t", "u", "id", "g", "n", "x", "b", "*", ",", "(", ")", "WHERE", "GROUP BY",
         "HAVING", "ORDER BY", "LIMIT", "OFFSET", "DISTINCT", "1", "0.5", "'a'", "NULL", "TRUE", "AND", "OR", "NOT", "IS", "IN",
         "BETWEEN", "JOIN", "ON", "=", "<", "+", "-", "/", ".", "AS", "sum(", "avg(", "count(*)", "\"", "'",
-        "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "INTERVAL 1 DAY", "extract(year FROM", "CROSS JOIN", "LEFT JOIN", "EXISTS (SELECT 1 FROM u WHERE u.id = t.id)", "(SELECT max(id) FROM u)", "IN (SELECT id FROM u)", "UNION", "UNION ALL", "UNION SELECT id FROM u", "WITH q AS (", "substring(g, 1, 2)", "t.id", "u.id", "WHERE NOT", ", u", "AS DECIMAL(9,1))", "p", "r", "m", ";",
+        "/*", "--", "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "strlen(", "regexp_replace(", "é", "\0", "9223372036854775808", "-9223372036854775808", "CAST(", "'2013-07-02'", "DATE", "d", "ts", "extract(hour FROM", "AS DOUBLE)", "INTERVAL 1 DAY", "extract(year FROM", "CROSS JOIN", "LEFT JOIN", "EXISTS (SELECT 1 FROM u WHERE u.id = t.id)", "(SELECT max(id) FROM u)", "IN (SELECT id FROM u)", "UNION", "UNION ALL", "UNION SELECT id FROM u", "INTERSECT", "EXCEPT ALL SELECT id FROM u", "WITH q AS (", "substring(g, 1, 2)", "t.id", "u.id", "WHERE NOT", ", u", "AS DECIMAL(9,1))", "p", "r", "m", ";",
     ];
     let d = db();
     for s in seeds.iter().chain(&changes).chain(&definitions) {
