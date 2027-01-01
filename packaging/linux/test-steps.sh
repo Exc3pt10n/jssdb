@@ -224,6 +224,7 @@ systemctl start jssdb@verkauf jssdb@zwei
 
 backup=$(ls -d /var/backups/jssdb/vor-update/verkauf-* | tail -n 1)
 ok 'a backup becomes another project' $server app wiederherstellen "$backup" drei
+ok 'it names the command to go on with' grep -qF 'Weiter mit: jssdb-server projekt drei' /tmp/last
 ok 'it starts' $server projekt drei
 ok 'it has the same users' no grep -qi passwort /tmp/last
 ok 'the project goes away again' bash -c "systemctl disable --now jssdb@drei && rm /etc/jssdb/drei.conf"
