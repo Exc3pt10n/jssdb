@@ -1116,6 +1116,12 @@ Without `--adresse` only this computer can connect. Any other address is refused
 
 Settings for Prometheus are in `packaging/linux/ueberwachung`. Tried on 1 January 2027 with Prometheus 3.5 on the same machine: a disk of 100 MB that was filled was told after 6 seconds, and a killed or frozen platform set off the alarm after 29 and 40 seconds. What is not watched: the log between two starts, and whether a backup on another machine is still readable later.
 
+## When a newer version is out
+
+`starten` asks GitHub once a day whether a newer version of JSSDB is published. If so, a link to its changes and files stands on the page, for people with the role `alles` and while nobody signs in, and a line in the log. Nothing is downloaded or installed.
+
+GitHub sees the address from which the computer reaches the internet and the word `jssdb`, but not which version runs, and nothing about the project. Without a way to the internet nothing happens and nobody is told. A proxy is taken from `HTTPS_PROXY`. `--ohne-versionshinweis` switches it off.
+
 ## Backups
 
 ```

@@ -26,6 +26,7 @@ use crate::testdata;
 use crate::tls::Tls;
 use crate::upload::{self, Sent, Uploads};
 use crate::workbook;
+use crate::newer::newer;
 use crate::company::{self, Company, Failed, Way};
 use crate::openid::BACK;
 use crate::users::{Sessions, Users, user_name};
@@ -1922,7 +1923,7 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         (!seen.is_empty()).then(|| list([text(n), text(&o.title), list(seen), list(filters), if o.any_day { text(&jssdb_types::time::format_date(today())) } else { "null".into() }]))
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
+        "{{\"zustand\":\"{state}\",\"name\":{},\"firma\":{},\"nutzer\":{},\"protokoll\":{},\"laden\":{},\"hochladen\":{},\"sicherung\":{},\"neuer\":{},\"letzter\":{last},\"naechster\":{next},\"neue_zeilen\":{quick},\"uebersichten\":{},\"berichte\":{},\"planungen\":{},\"bereiche\":{{{}}}}}",
         text(&name),
         person.company,
         if person.token.is_empty() { "null".into() } else { text(&person.name) },
@@ -1930,6 +1931,8 @@ fn overview(app: &App, person: &Person, backup: &str, state: &str) -> String {
         rights.load(),
         !person.token.is_empty() && p.tables.iter().any(|(n, t)| upload::takes(t) && rights.upload(n)),
         if rights.load() { backup } else { "null" },
+        // For those who can do something about it.
+        newer().filter(|_| matches!(rights, Rights::Everything)).map_or("null".into(), |(n, page)| list([text(&n), text(&page)])),
         list(p.overviews.iter().filter_map(tiles)),
         list(p.reports.iter().filter(|(n, _)| rights.report(p, n) != Reach::Nothing).map(|(n, r)| list([text(n), text(&r.title)]))),
         list(p.plannings.iter().filter(|(n, _)| rights.planning(p, n) != Reach::Nothing).map(planning)),

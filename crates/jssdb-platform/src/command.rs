@@ -18,6 +18,7 @@ use crate::setup;
 use crate::ship;
 use crate::source::{Look, fits};
 use crate::testdata;
+use crate::newer::keep_asking;
 use crate::build::testdata as tests;
 use crate::steps::{Progress, fresh, set_aside, show_millis, steps};
 use crate::protocol::{self, model_files};
@@ -86,6 +87,7 @@ jssdb app - Anwendungen aus Textdateien
            [--sicherungen ORDNER]                 jeden Tag dort sichern, die letzten 14 bleiben
            [--frei-mindestens 50GB]               eine Nachricht schicken, wenn auf der Platte weniger
                                                   frei ist (sonst unter 10 %, höchstens 20 GB)
+           [--ohne-versionshinweis]               nicht bei GitHub nachsehen, ob es eine neuere Version gibt
   jssdb app ueberwachung PROJEKT [--neu | --loeschen]
                                                   das Geheimnis, mit dem eure Überwachung die Messwerte
                                                   der Seite unter /metrics lesen darf, erneuern oder löschen
@@ -168,6 +170,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     let (mut roles, mut address, mut certificate, mut key) = (None, None, None, None);
     let (mut to, mut from, mut trial, mut guided) = (None, None, false, false);
     let mut least_room = None;
+    let mut quiet = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
@@ -212,6 +215,10 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             }
             "--unverschluesselt" => {
                 open_line = true;
+                continue;
+            }
+            "--ohne-versionshinweis" => {
+                quiet = true;
                 continue;
             }
             "--loeschen" => {
@@ -263,6 +270,9 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     }
     if least_room.is_some() && positional.first() != Some(&"starten") {
         return Err("--frei-mindestens gehört nur zu 'starten'".into());
+    }
+    if quiet && positional.first() != Some(&"starten") {
+        return Err("--ohne-versionshinweis gehört nur zu 'starten'".into());
     }
     if roles.is_some() && !matches!(positional[..], ["nutzer", _, _] | ["mcp", _]) {
         return Err("--rollen gehört nur zu 'nutzer PROJEKT NAME' und 'mcp PROJEKT'".into());
@@ -613,6 +623,9 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
                 say(out, "Hier ist noch kein Modell. Es kommt mit: jssdb app ausliefern")?;
             }
             out.flush().map_err(|e| e.to_string())?;
+            if !quiet {
+                keep_asking();
+            }
             serve(&listener, p, s, Options { tls, backups: into.map(PathBuf::from), least_room }).map_err(|e| e.to_string())
         }
         _ => Err(format!("so geht der Befehl nicht\n\n{USAGE}")),

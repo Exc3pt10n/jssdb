@@ -141,6 +141,8 @@ function showApp() {
   $("zum_protokoll").hidden = !app.protokoll;
   $("zu_laeufen").hidden = !app.laden;
   $("zum_hochladen").hidden = !app.hochladen;
+  $("neuer").hidden = !app.neuer;
+  if (app.neuer) Object.assign($("neuer").firstChild, { textContent: `JSSDB ${app.neuer[0]} ist da`, href: app.neuer[1] });
   $("projekt").textContent = app.name;
   const lines = [];
   if (app.letzter) lines.push(`Letzter Lauf: ${app.letzter[0]}, ${app.letzter[1]}`);

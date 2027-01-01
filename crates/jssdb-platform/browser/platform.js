@@ -13,7 +13,7 @@ const test = base.extend({
     const { binary, root, project: template, passwords } = JSON.parse(process.env.JSSDB_BROWSER_TESTS);
     const project = path.join(root, info.testId);
     fs.cpSync(template, project, { recursive: true });
-    const server = spawn(binary, ["app", "starten", project, "--port", "0"], { stdio: ["ignore", "pipe", "inherit"] });
+    const server = spawn(binary, ["app", "starten", project, "--port", "0", "--ohne-versionshinweis"], { stdio: ["ignore", "pipe", "inherit"] });
     const ended = once(server, "exit");
     const lines = readline.createInterface({ input: server.stdout });
     const [first] = await Promise.race([once(lines, "line"), ended.then(([code]) => { throw new Error(`the platform ended with ${code}`); })]);
