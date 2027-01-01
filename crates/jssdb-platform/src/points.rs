@@ -427,13 +427,15 @@ pub struct Target {
     is_far: bool,
     /// The last point, as far as it is known to be complete.
     last: Option<(PathBuf, Point)>,
+    /// The time of the newest point that this target has seen or made. Nobody else may add one.
+    newest: Option<i64>,
     /// The day on which pieces were last swept away.
     swept: i64,
 }
 
 impl Target {
     pub fn new(project: &Path, into: &Path, is_far: bool) -> Target {
-        Target { project: project.into(), into: into.into(), is_far, last: None, swept: 0 }
+        Target { project: project.into(), into: into.into(), is_far, last: None, newest: None, swept: 0 }
     }
 
     /// A folder on another computer that is not mounted looks like an empty one on this disk.
@@ -485,6 +487,12 @@ impl Target {
         outside(&project, &self.into)?;
         let series = self.series()?;
         let _lock = lock(&series)?;
+        // A project of the same name and path on another computer. Their points would take turns, and whoever restores the
+        // last one could get the wrong project. The one that came later goes on: after moving, it is the one in use.
+        if self.newest.is_some() && points(&series)?.last().map(|(time, _)| *time) > self.newest {
+            return Err(failed(&series, &"wird auch von einem anderen Rechner benutzt. Läuft dort noch eine Kopie des Projekts? Sonst nimm \
+                                         für jeden Server einen eigenen Ordner und starte neu"));
+        }
         let mut pieces = Pieces::of(&series);
         let mut problems = Vec::new();
         self.find_last(&series, &pieces, &mut problems)?;
@@ -555,6 +563,7 @@ impl Target {
         if let Some((_, last)) = self.last.as_mut().filter(|(_, p)| content(p) == content(&point)) {
             // A file with a new time and the old content need not be read again next time.
             *last = point;
+            self.newest = self.last.as_ref().and_then(|(p, _)| time_of(p));
             return Ok(None);
         }
         pieces.settle()?;
@@ -571,6 +580,8 @@ impl Target {
         };
         let new = PathBuf::from(format!("{}{NEW}", path.display()));
         let write = |mut f: File| f.write_all(point.write().as_bytes()).and_then(|()| f.sync_all());
+        // Before it has its name: a network drive can report a failure although it was given.
+        self.newest = time_of(&path);
         create_private(&new).and_then(write).and_then(|()| fs::rename(&new, &path)).map_err(|e| failed(&new, &e))?;
         sync_folder(&folder);
         self.last = Some((path.clone(), point));

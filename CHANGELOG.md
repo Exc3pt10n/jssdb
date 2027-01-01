@@ -8,11 +8,14 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 
 **Vor dem Update**
 
+- Wer mit `--sicherungen` startet, braucht dort mehr Platz: einmal etwa so viel, wie das Projekt groß ist, dazu alles, was sich in zwei Wochen ändert.
 - Die Datenbank wird beim ersten Speichern in ein neues, komprimiertes Format gebracht. Das erste Setup (Stand 873244d9b1) kann sie danach nicht mehr öffnen. Der alte Stand bleibt im Ordner `datenbank/format-1`, das Linux-Paket macht außerdem vorher eine Sicherung.
 - Rufe danach in jedem Projekt, an dem mit AICA gebaut wird, einmal `jssdb app anleitung PROJEKT` auf.
 
 **Neu**
 
+- Alle 10 Minuten wird gesichert, was sich geändert hat, mit `--zweite-sicherung` auch auf einen anderen Rechner. Geht der Server verloren, fehlen höchstens etwa 15 Minuten.
+- Mit `jssdb app wiederherstellen ... --zeitpunkt` zurück zu einem gewählten Zeitpunkt. `jssdb app staende` zeigt, welche es gibt, und `jssdb app probe` probiert eine Sicherung aus, ohne etwas zu ändern.
 - Nachricht per Mail oder Teams, wenn eine Sicherung scheitert, eine Tabelle beschädigt ist, die Platte fast voll ist oder das Zertifikat bald abläuft, und noch eine, wenn es vorbei ist.
 - Überwachung von außen: `/health` sagt, ob alles in Ordnung ist, `/metrics` liefert Messwerte für Prometheus. Regeln dafür liegen im Linux-Paket.
 - Paket für Linux-Server: Installieren, Aktualisieren und Zurückgehen mit je einem Befehl.

@@ -287,6 +287,23 @@ fn projects_of_the_same_name_do_not_mix() {
     assert!(save(&mut f.target(), &mut s).unwrap_err().contains("ein anderes Programm"));
 }
 
+#[test]
+fn two_servers_do_not_share_a_folder() {
+    let p = Place::new("two");
+    let mut store = p.store();
+    // The same project on two computers looks the same from the folder that both use.
+    let (mut old, mut new) = (p.target(), p.target());
+    for (i, is_new) in [false, true, true].into_iter().enumerate() {
+        p.write("p/modell.yaml", i.to_string());
+        assert!(save(if is_new { &mut new } else { &mut old }, &mut store).unwrap().point.is_some());
+    }
+    p.write("p/modell.yaml", "old");
+    for _ in 0..2 {
+        assert!(save(&mut old, &mut store).unwrap_err().contains("anderen Rechner"));
+    }
+    assert!(save(&mut new, &mut store).unwrap().point.is_some());
+}
+
 /// The folder may lie where others can write.
 #[test]
 fn no_path_leads_out_of_the_project() {

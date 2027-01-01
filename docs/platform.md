@@ -1105,24 +1105,32 @@ Without `--adresse` only this computer can connect. Any other address is refused
 | Watched | How often | A trouble if |
 |---|---|---|
 | `sicherung` | after each daily backup | it failed, or the last good one is older than 27 hours |
+| `sicherung_laufend`, `sicherung_zweite` | every 10 minutes, for the first and the second folder | three attempts in a row failed, or there was none for 30 minutes |
 | `datenbank` | at the start what was not read by opening, then all table files every day, every hour while one is damaged | a checksum is wrong or a file cannot be read; also if the platform cannot open the database at all |
 | `speichern` | every 5 seconds | a write failed and could not be taken back |
-| `platte`, `platte_sicherungen`, `platte_zwischenstaende` | every 5 seconds | less than 10 % or 20 GB is free, whichever is less, or `--frei-mindestens` (not for temporary files); folders on the same disk count once; over with a fifth more room |
+| `platte`, `platte_sicherungen`, `platte_zweite_sicherung`, `platte_zwischenstaende` | every 5 seconds | less than 10 % or 20 GB is free, whichever is less, or `--frei-mindestens` (not for temporary files); folders on the same disk count once; over with a fifth more room |
 | `zertifikat`, `zertifikat_dringend`, `zertifikat_neu` | every 5 seconds | it ends in 30 days or a quarter of its time, whichever is less; in 3 days; new files do not work for 10 minutes |
 
 - **`GET /health`** needs no sign-in and says `ok`, `warnung` (both 200) or `fehler` (503: a damaged table, or nobody could work with the tables for two minutes). Those who may read the numbers also get `probleme`. It answers without the lock on the tables, so also when they hang.
 - **`GET /health/live`** is 503 only if the platform hangs. Use this one where a failed answer leads to a restart, because a damaged small table keeps the platform from starting. While a run is stored, both wait two hours instead of two minutes: writing large tables anew, as the first run, `--neu` and shipping a model do, keeps the tables from everybody else until it is done. `/health` says `warnung` after two minutes of that, and `/metrics` does not answer meanwhile, so the rule `JSSDBNichtErreichbar` can set off an alarm.
 - **`GET /metrics`** has the text format of Prometheus. It wants the secret of `jssdb app ueberwachung PROJEKT --neu` as `Authorization: Bearer ...`, or somebody signed in who may load. `zugang/ueberwachung.txt` has only its fingerprint. Names of tables are in there, values are not.
 
-Settings for Prometheus are in `packaging/linux/ueberwachung`. Tried on 1 January 2027 with Prometheus 3.5 on the same machine: a disk of 100 MB that was filled was told after 6 seconds, and a killed or frozen platform set off the alarm after 29 and 40 seconds. What is not watched: the log between two starts, and whether a backup on another machine is still readable later.
+Settings for Prometheus are in `packaging/linux/ueberwachung`. Tried on 1 January 2027 with Prometheus 3.5 on the same machine: a disk of 100 MB that was filled was told after 6 seconds, and a killed or frozen platform set off the alarm after 29 and 40 seconds. What is not watched: the log between two starts, and whether a full copy of a day is still readable later. Points are read again.
 
 ## Backups
 
 ```
 jssdb app sichern          verkauf E:/sicherungen                    make a backup now
-jssdb app starten          verkauf --sicherungen E:/sicherungen      make one every day
+jssdb app starten          verkauf --sicherungen E:/sicherungen --zweite-sicherung //rechner2/sicherungen
+jssdb app staende          E:/sicherungen/verkauf-laufend            list the points
+jssdb app wiederherstellen E:/sicherungen/verkauf-laufend verkauf --zeitpunkt "2027-01-31 10:15"
 jssdb app wiederherstellen E:/sicherungen/verkauf-2027-01-31-020000 verkauf
+jssdb app probe            E:/sicherungen/verkauf-laufend D:/platz   restore, compute all reports, delete
 ```
+
+There are two kinds: a full copy of every day, and a point every 10 minutes that saves only what has changed.
+
+### Full copies
 
 A backup is a folder with the whole project: model, deliveries in the project folder, users, and all tables as they were at one moment. It is itself a project, and `wiederherstellen` copies it to a folder that does not exist yet. The passwords of [databases](#databases-as-sources) and messages of [MQTT](streams.md) that no run has stored yet are left out. Both ways the copy is read again and compared with its checksums and numbers of rows before it gets its name, so a folder without `.unfertig` at the end is complete.
 
@@ -1132,6 +1140,31 @@ A backup is a folder with the whole project: model, deliveries in the project fo
 - **The last 14 stay.** Older ones are deleted, but only folders named like a backup of this project whose `sicherung.txt` contains its full path. So projects of the same name can share a folder. After a project has moved, its older backups are neither counted nor deleted.
 - **Put them on another disk or computer.** They contain all data and the hashed passwords, unencrypted, so not everybody should be able to read that folder.
 - **Not included** are the `.git` folder and files that the model or the certificate need from outside the project.
+
+### Points every 10 minutes
+
+`--sicherungen` also keeps the folder `verkauf-laufend`, and `--zweite-sicherung` keeps the same in a folder on another computer. A project that lies elsewhere and has the same name gets `verkauf-laufend-2`. The format is described in `src/points.rs`.
+
+- **A point is the whole project at one moment.** Files are cut into pieces of about 1 MiB where their content says so, and each different piece is stored once. So a large table that was computed anew with a few other rows costs little. If nothing has changed, there is no new point.
+- **How much can be missing.** A round begins every 10 minutes, and a point counts when it is written. So it is at most 15 minutes as long as writing one takes less than 5. The first one saves everything and can take longer.
+- **How long they stay.** All points for 48 hours, then the last one of each day for 14 days. Once a day pieces that no point needs are deleted.
+- **Damage.** The blocks of the tables are checked while they are copied, so a damaged table gets into no point. Every piece is read again about once a day; one that does not fit its checksum is stored anew if the project still has it. Restoring checks every file and refuses if one is wrong.
+- **The second folder has a thread of its own,** so a network drive that hangs does not stop the first one. On Linux it is refused while it is on the same disk as the project, because then the other computer is most likely not mounted.
+- **One folder for each server.** Two servers with the same path and name of a project would mix their points in a shared folder. The one that started first notices it, stops saving there and reports it. That is also what an old server does that still runs after the project has moved.
+- **Failures** are tried again every minute and told after the third in a row, or if there was no point for 30 minutes.
+- **Left out** is the same as in a full copy. A point that is made while a model is shipped goes back to the old model when it is restored.
+
+`probe` restores a backup of either kind into a folder of its own below the one that is named, checks every file, opens the database, computes every report and deletes the folder. It needs as much room as the project. It changes neither the project nor the backup.
+
+**Measured** on 1 January 2027 on a cloud machine with 4 cores and a local disk, with a project of 10.6 GB (90 million rows, a delivery of 3.9 GB, a file of 3.7 GB that cannot be compressed):
+
+| | Time |
+|---|---|
+| First point | 29 s, 32 MB of memory |
+| Restoring on an empty disk, nothing in memory | 27 s |
+| `probe` with the sum of 90 million rows | 29 s |
+
+Over a network the speed of the line decides: 10 GB take at least a minute and a half with 1 Gbit/s. That was not tried, and neither was Windows with a network drive. Losing a whole server is described in [running on a server](running-on-a-server.md#what-was-tried-with-a-lost-server).
 
 ## Developing with AICA
 
