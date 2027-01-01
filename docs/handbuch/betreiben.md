@@ -320,10 +320,12 @@ Es fehlt nichts: …
 
 ## Eine neue Version einspielen
 
+Was neu ist und was du vorher tun musst, steht in der [Liste der Änderungen](../../CHANGELOG.md), und worauf du dich verlassen kannst, unter [Versionen und Updates](versionen.md).
+
 Auf einem Linux-Server mit dem [Paket](#als-dienst-auf-einem-linux-server) macht das ein einziger Befehl. Sonst:
 
 1. Beende die Seite und mach eine Sicherung.
-2. Ersetze das Programm. Unter Windows ist vorgesehen, die neue Version darüber zu installieren, das ist aber bisher nur in Wine erprobt, einer Nachbildung von Windows unter Linux. Behalte die alte.
+2. Ersetze das Programm. Unter Windows installierst du das neue Setup einfach darüber. Behalte das alte.
 3. Starte die Seite wieder. Alle müssen sich neu anmelden, gespeicherte Eingaben bleiben.
 4. Erneuere in jedem Projekt, an dem mit AICA gebaut wird, die Anleitung:
 

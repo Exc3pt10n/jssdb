@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Collect the license notices of everything that ends up in the program: lizenzen.py TARGET > FILE
 
-Fails if a crate brings no license text and none is named here, so that nothing is left out silently."""
+Fails if a crate brings no license text and none is named here, so that nothing is left out silently.
+With --liste COMMIT it writes the same libraries for programs that look for known holes, as CycloneDX 1.6."""
 import json
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 LICENSE = re.compile(r"(licen[sc]e|copying|copyright|notice|unlicense)", re.I)
@@ -29,15 +31,52 @@ def files(folder):
     return [p for p in found if not set(p.relative_to(folder).parts[:-1]) & set(skip)]
 
 
-def main():
-    target = sys.argv[1]
+def libraries(target):
+    """Name and version of every crate in the program, and what cargo knows about all crates."""
     used = set()
     for line in cargo("tree", "--locked", "-p", "jssdb-cli", "-e", "normal", "--target", target, "--prefix", "none", "-f", "{p}").splitlines():
         name, version = line.split()[:2]
         if "(/" not in line and "(proc-macro)" not in line:
             used.add((name, version.removeprefix("v")))
     packages = {(p["name"], p["version"]): p for p in json.loads(cargo("metadata", "--locked", "--format-version", "1"))["packages"]}
+    return used, packages
 
+
+def bill(target, commit):
+    used, packages = libraries(target)
+    lock = tomllib.loads((HERE.parents[1] / "Cargo.lock").read_text(encoding="utf-8"))["package"]
+    sums = {(p["name"], p["version"]): p["checksum"] for p in lock if "checksum" in p}
+    parts = []
+    for name, version in sorted(used):
+        p, purl = packages[name, version], f"pkg:cargo/{name}@{version}"
+        part = {"type": "library", "bom-ref": purl, "name": name, "version": version, "purl": purl,
+                "hashes": [{"alg": "SHA-256", "content": sums[name, version]}]}
+        if p["license"]:
+            part["licenses"] = [{"expression": re.sub(r"\s*/\s*", " OR ", p["license"])}]
+        parts.append(part)
+    rust = subprocess.run(["rustc", "--version"], check=True, capture_output=True, text=True).stdout.split()[1]
+    parts.append({"type": "library", "bom-ref": "rust-std", "name": "rust-std", "version": rust,
+                  "licenses": [{"expression": "MIT OR Apache-2.0"}]})
+    if "windows" in target:
+        for name, package in (("mingw-w64", "mingw-w64-x86-64-dev"), ("libgcc", "gcc-mingw-w64-base")):
+            version = subprocess.run(["dpkg-query", "-W", "-f", "${Version}", package], check=True, capture_output=True, text=True).stdout
+            parts.append({"type": "library", "bom-ref": name, "name": name, "version": version})
+    own = next(p for p in packages.values() if p["name"] == "jssdb-cli")
+    print(json.dumps({
+        "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json", "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+        "metadata": {"component": {
+            "type": "application", "bom-ref": "jssdb", "name": "jssdb", "version": own["version"],
+            "licenses": [{"expression": own["license"]}],
+            "properties": [{"name": "jssdb:commit", "value": commit}, {"name": "jssdb:target", "value": target}]}},
+        "components": parts,
+        "dependencies": [{"ref": "jssdb", "dependsOn": [p["bom-ref"] for p in parts]}]}, indent=1))
+
+
+def main():
+    target = sys.argv[1]
+    if sys.argv[2:3] == ["--liste"]:
+        return bill(target, sys.argv[3])
+    used, packages = libraries(target)
     folders = {name: Path(packages[name, version]["manifest_path"]).parent for name, version in used}
     texts, missing = {}, []   # text -> packages, so that equal texts appear once
     for key in sorted(used):

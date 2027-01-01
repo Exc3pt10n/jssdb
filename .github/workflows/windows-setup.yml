@@ -1,20 +1,15 @@
-# Builds the installer the way it is handed out and tries it on a real Windows. Wine, in which it is developed, hides
-# some faults: the first installer crashed on every start. Nothing leaves this job: no artifact, no cache, no release.
+# Builds the installer and tries it on a real Windows, with the update from earlier versions, for every change. Wine, in
+# which it is developed, hides some faults: the first installer crashed on every start.
+# The steps are in .github/actions/windows-setup. Nothing leaves this job: no artifact, no cache, no release.
 name: Windows setup
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths: &paths
-      - .github/workflows/windows-setup.yml
-      - packaging/windows/**
-      - Cargo.lock
-      - "**/Cargo.toml"
-      - "**/build.rs"
-      - .cargo/**
   push:
     branches: [main]
-    paths: *paths
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths-ignore: ["**.md"]
 
 permissions:
   contents: read
@@ -34,21 +29,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      # The same Linux, linker and libraries as for the file that is handed out.
-      - name: Install Ubuntu
-        run: |
-          wsl --set-default-version 1
-          wsl --install Ubuntu-24.04 --no-launch --web-download
-          wsl -d Ubuntu-24.04 -u root -- bash -c "cat /etc/os-release && uname -a"
-
-      - name: Install the tools
-        run: wsl -d Ubuntu-24.04 -u root -- bash packaging/windows/wsl.sh tools
-
-      - name: Build the setup
-        run: |
-          New-Item -ItemType Directory C:\setup | Out-Null
-          wsl -d Ubuntu-24.04 -u root -- bash packaging/windows/wsl.sh build /mnt/c/setup
-
-      - name: Install, start, report, uninstall
-        run: packaging/windows/test-setup.ps1 C:\setup
+      - uses: ./.github/actions/windows-setup

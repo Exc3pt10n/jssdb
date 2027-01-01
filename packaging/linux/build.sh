@@ -55,4 +55,5 @@ sed -e "s|@FASSUNG@|$version|g" -e "s|@COMMIT@|$commit|g" "$here/LIESMICH.txt" >
 python3 "$root/packaging/windows/lizenzen.py" $target > "$pack/$name/Lizenzen-Dritter.txt"
 chmod 644 "$pack/$name"/*.txt
 tar -C "$pack" --owner=0 --group=0 --numeric-owner -czf "$out/$name.tar.gz" "$name"
+python3 "$root/packaging/windows/lizenzen.py" $target --liste "$commit" > "$out/$name.cdx.json"
 sha256sum "$out/$name.tar.gz"

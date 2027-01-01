@@ -1420,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jssdb-engine",
  "jssdb-execution",
@@ -1434,11 +1434,11 @@ dependencies = [
 
 [[package]]
 name = "jssdb-buffer"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "jssdb-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jssdb-engine",
  "jssdb-execution",
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jssdb-execution",
  "jssdb-gpu",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-execution"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jssdb-jqir",
  "jssdb-storage",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-experiment"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jssdb-engine",
  "jssdb-execution",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "jssdb-execution",
@@ -1511,11 +1511,11 @@ dependencies = [
 
 [[package]]
 name = "jssdb-hardware"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "jssdb-jit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-jqir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jssdb-types",
  "memchr",
@@ -1539,14 +1539,14 @@ dependencies = [
 
 [[package]]
 name = "jssdb-odbc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libloading",
 ]
 
 [[package]]
 name = "jssdb-optimizer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jssdb-execution",
  "jssdb-jqir",
@@ -1557,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-parquet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "jssdb-storage",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-persist"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32c",
  "jssdb-execution",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -1622,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jssdb-execution",
  "jssdb-hardware",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-sql"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jssdb-execution",
  "jssdb-jqir",
@@ -1647,7 +1647,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jssdb-buffer",
  "jssdb-jqir",
@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "jssdb-types"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "krafka"
