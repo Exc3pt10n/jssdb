@@ -29,6 +29,13 @@ fn the_version_names_the_build() {
     assert_eq!(jssdb(&["--version"]).unwrap(), v);
 }
 
+/// Cargo.toml names the next version, and the list of changes begins with it.
+#[test]
+fn the_list_of_changes_begins_with_this_version() {
+    let list = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../CHANGELOG.md")).unwrap();
+    assert_eq!(list.lines().find(|l| l.starts_with("## ")), Some(concat!("## ", env!("CARGO_PKG_VERSION"))));
+}
+
 /// The example that the installer for Windows brings along, and the sums its guide promises.
 #[test]
 fn the_example_of_the_installer_gives_the_sums_in_its_guide() {

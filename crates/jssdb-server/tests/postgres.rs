@@ -225,7 +225,7 @@ fn start_and_simple_statements() {
     let mut c = Client::with(s.addr, &["user", "me", "application_name", "my app", "client_encoding", "'utf-8'", "nonsense", "1", "options", "-c statement_timeout=5s"]);
     // Authentication is over at once.
     assert_eq!(c.start[0], "R [0, 0, 0, 0]");
-    for want in ["server_version=15.0 (JSSDB 0.1.0)", "client_encoding=UTF8", "application_name=my app", "TimeZone=UTC", "default_transaction_read_only=off"] {
+    for want in [concat!("server_version=15.0 (JSSDB ", env!("CARGO_PKG_VERSION"), ")"), "client_encoding=UTF8", "application_name=my app", "TimeZone=UTC", "default_transaction_read_only=off"] {
         assert!(c.start.iter().any(|l| l == want), "{want}\n{:?}", c.start);
     }
     assert_eq!(c.start.last().unwrap(), "ready I");

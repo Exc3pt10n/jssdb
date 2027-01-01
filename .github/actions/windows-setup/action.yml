@@ -1,0 +1,46 @@
+name: Windows setup
+description: >-
+  Builds the setup the way it is handed out, on a runner with Windows, and tries it there: install, update from the
+  first version and from the previous one, removal. The files are in C:\setup. Needs RUSTUP_TOOLCHAIN, and
+  WSLENV with the names of all variables that the build shall see.
+
+inputs:
+  token:
+    description: To look for the previous version among the releases
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    # The same Linux, linker and libraries as for the file that is handed out.
+    - name: Install Ubuntu
+      shell: pwsh
+      run: |
+        wsl --set-default-version 1
+        wsl --install Ubuntu-24.04 --no-launch --web-download
+        wsl -d Ubuntu-24.04 -u root -- bash -c "cat /etc/os-release && uname -a"
+
+    - name: Install the tools
+      shell: pwsh
+      run: wsl -d Ubuntu-24.04 -u root -- bash packaging/windows/wsl.sh tools
+
+    - name: Build the setup
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory C:\setup | Out-Null
+        wsl -d Ubuntu-24.04 -u root -- bash packaging/windows/wsl.sh build /mnt/c/setup
+
+    - name: Fetch the previous version
+      id: previous
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        file=$(packaging/release.sh previous .zip "$RUNNER_TEMP/previous")
+        echo "file=$file" | tee -a "$GITHUB_OUTPUT"
+
+    - name: Install, start, report, update, uninstall
+      shell: pwsh
+      env:
+        PREVIOUS: ${{ steps.previous.outputs.file }}
+      run: packaging/windows/test-setup.ps1 C:\setup $env:PREVIOUS
