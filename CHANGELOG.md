@@ -4,7 +4,15 @@ Was sich für Nutzer und Betreiber ändert, die neueste Version zuerst. Was die 
 
 ## 0.3.0
 
-Noch in Arbeit, bisher ohne Änderungen für Nutzer oder Betreiber.
+Noch in Arbeit.
+
+**Vor dem Update**
+
+- Eine Datenbank, in der jemand eine View anlegt, wechselt auf Format 3. 0.2.0 kann sie dann nicht mehr öffnen. Der Stand davor bleibt im Ordner `datenbank/format-2`. Ohne Views ändert sich das Format nicht.
+
+**Neu**
+
+- Views in SQL: `CREATE VIEW` speichert eine Abfrage unter einem Namen, der sich lesen lässt wie eine Tabelle. Auch Programme, die über PostgreSQL verbunden sind, sehen sie.
 
 ## 0.2.0
 

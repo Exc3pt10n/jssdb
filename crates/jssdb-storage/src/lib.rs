@@ -401,10 +401,32 @@ impl Table {
     }
 }
 
+/// What a name in a database can stand for.
+#[derive(Clone, Debug)]
+pub enum Object {
+    Table(Table),
+    View(jssdb_types::View),
+}
+
+impl From<Table> for Object {
+    fn from(t: Table) -> Object {
+        Object::Table(t)
+    }
+}
+
+impl Object {
+    /// 0 for a view.
+    pub fn rows(&self) -> usize {
+        if let Object::Table(t) = self { t.rows } else { 0 }
+    }
+}
+
 /// Clones share their tables until one of them changes, so a clone is a cheap snapshot.
 #[derive(Clone, Debug)]
 pub struct Database {
     tables: BTreeMap<String, Arc<Table>>,
+    /// None has the name of a table.
+    views: BTreeMap<String, Arc<jssdb_types::View>>,
     /// See `set_room`.
     room: usize,
     /// See `set_scratch`.
@@ -413,7 +435,7 @@ pub struct Database {
 
 impl Default for Database {
     fn default() -> Self {
-        Database { tables: BTreeMap::new(), room: usize::MAX, scratch: None }
+        Database { tables: BTreeMap::new(), views: BTreeMap::new(), room: usize::MAX, scratch: None }
     }
 }
 
@@ -426,8 +448,30 @@ impl Database {
     pub fn scratch(&self) -> Option<&Path> {
         self.scratch.as_deref()
     }
+    /// Also takes the place of a view.
     pub fn insert(&mut self, name: impl Into<String>, table: Table) {
-        self.tables.insert(name.into(), Arc::new(table));
+        let name = name.into();
+        self.views.remove(&name);
+        self.tables.insert(name, Arc::new(table));
+    }
+    /// Create a table or view, or exchange whatever has the name. With `None` nothing has it any more.
+    pub fn put(&mut self, name: &str, object: Option<Object>) {
+        self.tables.remove(name);
+        self.views.remove(name);
+        match object {
+            Some(Object::Table(t)) => drop(self.tables.insert(name.into(), Arc::new(t))),
+            Some(Object::View(v)) => drop(self.views.insert(name.into(), Arc::new(v))),
+            None => {}
+        }
+    }
+    /// A copy of the table or view of this name, which shares the memory of the table.
+    pub fn object(&self, name: &str) -> Option<Object> {
+        let view = || self.views.get(name).map(|v| Object::View((**v).clone()));
+        self.table(name).cloned().map(Object::Table).or_else(view)
+    }
+    /// All views in name order.
+    pub fn views(&self) -> impl Iterator<Item = (&str, &jssdb_types::View)> {
+        self.views.iter().map(|(n, v)| (n.as_str(), &**v))
     }
     pub fn table(&self, name: &str) -> Option<&Table> {
         self.tables.get(name).map(|t| &**t)
@@ -466,6 +510,9 @@ impl Database {
 impl Catalog for Database {
     fn table_schema(&self, name: &str) -> Option<&Schema> {
         self.tables.get(name).map(|t| &t.schema)
+    }
+    fn view(&self, name: &str) -> Option<&jssdb_types::View> {
+        self.views.get(name).map(|v| &**v)
     }
     fn largest_sum(&self, table: &str, column: usize) -> Option<u128> {
         let t = self.tables.get(table)?;

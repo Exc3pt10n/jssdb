@@ -5,7 +5,7 @@ use crate::change::One;
 use crate::compile::{compile_rows, compile_values};
 use crate::parser::{self, InsertFrom, clip};
 use crate::types::Type;
-use crate::{Content, Res, semantic};
+use crate::{Content, Res, schema_of, semantic};
 use jssdb_jqir::{Catalog, Expr, Node, Plan, ValidatedPlan, build, validate};
 use jssdb_storage::{Column, Database, Table};
 use jssdb_types::{DataType, Error, Field, Schema, Value};
@@ -40,9 +40,7 @@ fn one_row() -> Vec<Field> {
 
 pub(crate) fn compile_insert(insert: parser::Insert, catalog: &dyn Catalog) -> Res<Insert> {
     let parser::Insert { table, pos, columns: names, from } = insert;
-    let Some(schema) = catalog.table_schema(&table) else {
-        return semantic(pos, format!("unknown table '{}'", clip(&table)));
-    };
+    let schema = schema_of(catalog, &table, pos)?;
     let mut columns = Vec::new();
     for (at, name) in names.iter().flatten() {
         match schema.index_of(name) {

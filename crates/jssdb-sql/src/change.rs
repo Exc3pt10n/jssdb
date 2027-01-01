@@ -4,7 +4,7 @@
 use crate::compile::compile;
 use crate::parser::{Ast, Edit, Input, Item, Join, Kind, Select, Source, clip, for_each_column};
 use crate::types::Type;
-use crate::{Query, Res, semantic, unsupported};
+use crate::{Query, Res, schema_of, semantic, unsupported};
 use jssdb_jqir::{Catalog, Plan, ValidatedPlan, validate};
 use jssdb_storage::{Column, ColumnData, Database, Part, Room, Spool, Table};
 use jssdb_types::{DataType, Error, Field, Schema, Value};
@@ -60,9 +60,7 @@ impl Catalog for One<'_> {
 
 pub(crate) fn compile_change(sql: &str, edit: Edit, catalog: &dyn Catalog) -> Res<Change> {
     let Edit { table, alias, pos, set, filter } = edit;
-    let Some(schema) = catalog.table_schema(&table) else {
-        return semantic(pos, format!("unknown table '{}'", clip(&table)));
-    };
+    let schema = schema_of(catalog, &table, pos)?;
     let fields = &schema.fields;
     let mut numbers = "row number".to_string();
     while sql.contains(&numbers) || fields.iter().any(|f| f.name == numbers) {

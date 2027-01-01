@@ -50,9 +50,7 @@ fn go(d: &mut dyn Disk, r: &mut Rng, steps: usize, rows: &[usize], n: &mut Seen,
             let got = content(s.database());
             if pending.take().is_some_and(|p| p == got) && got != content(&model) {
                 n.came_back += 1;
-                let names: Vec<_> = model.tables().map(|t| t.0.to_string()).collect();
-                names.iter().for_each(|t| drop(model.remove(t)));
-                s.database().tables().for_each(|(t, x)| model.insert(t.to_string(), x.clone()));
+                model = s.database().clone();
             }
             assert!(got == content(&model), "{c}: after a restart");
             check_derived(s.database());
@@ -78,8 +76,7 @@ fn go(d: &mut dyn Disk, r: &mut Rng, steps: usize, rows: &[usize], n: &mut Seen,
                     Error::Io(_) | Error::Full(_) if s.has_failed() => {
                         n.stuck += 1;
                         if matches!(o, Op::Write) { assert!(was_stuck, "{c}") } else {
-                            let mut after = Database::default();
-                            model.tables().for_each(|(t, x)| after.insert(t.to_string(), x.clone()));
+                            let mut after = model.clone();
                             o.model(&mut after);
                             pending = Some(content(&after));
                         }

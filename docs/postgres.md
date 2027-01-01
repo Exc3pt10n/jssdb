@@ -65,7 +65,7 @@ statement was prepared. If the table has been given other columns since, the sta
 all their columns, and those of its views that describe tables, roles and settings. All
 documented views of `information_schema` are there except `sql_...`.
 
-- Filled are those about tables, columns, types, schemas, the database, the one user and settings. What JSSDB does not have, such as
+- Filled are those about tables, views, columns, types, schemas, the database, the one user and settings. What JSSDB does not have, such as
   indexes, keys, constraints and comments, is empty. So are the statistics of `pg_stat_...`, except for the number of rows and
   the client's own connection in `pg_stat_activity`.
 - They show the tables as the transaction sees them. The number (`oid`) of a table follows from its name, so a table that is
@@ -97,7 +97,7 @@ tables of 25 columns, listing all 16,000 columns takes a quarter of a second in 
   `pg_backend_pid()`.
 - Columns without an alias are named as in PostgreSQL: `count`, `max`, `?column?`. A repeated name gets a number, `id` and `id_1`, where
   PostgreSQL repeats it.
-- [`CREATE TABLE` and `DROP TABLE`](sql.md#create-table-and-drop-table), also in a transaction.
+- [`CREATE TABLE`, `DROP TABLE`](sql.md#create-table-and-drop-table), [`CREATE VIEW` and `DROP VIEW`](sql.md#views), also in a transaction.
 - [`COPY`](sql.md#copy) reads files in the [directory of the server](server.md#loading-files) and expects a header.
   Without `COPY ... FROM STDIN`, `\copy` of psql does not work.
 - Not there: `LISTEN`, SQL cursors, `EXPLAIN`, so Superset cannot estimate the cost of a query.

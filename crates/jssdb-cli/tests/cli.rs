@@ -214,6 +214,12 @@ fn tables_are_created_replaced_and_dropped() {
     assert_eq!(on(&["sql", "DROP TABLE IF EXISTS n"]).unwrap(), "n: unchanged\n");
     assert!(on(&["schema"]).unwrap().ends_with(" 2 rows\n  0 k:i64?\n"));
     assert!(jssdb(&["sql", "CREATE TABLE t (k BIGINT)"]).unwrap_err().contains("need --data DIR"));
+    assert_eq!(on(&["sql", "CREATE VIEW v (twice) AS SELECT k * 2 FROM t"]).unwrap(), "v: created\n");
+    assert_eq!(on(&["sql", "CREATE VIEW w AS SELECT sum(twice) AS n FROM v"]).unwrap(), "w: created\n");
+    assert_eq!(on(&["sql", "SELECT n FROM w"]).unwrap(), "n:i64\n10\n");
+    assert!(on(&["schema"]).unwrap().ends_with("v view: SELECT k * 2 FROM t\n  0 twice:i64?\nw view: SELECT sum(twice) AS n FROM v\n  0 n:i64?\n"));
+    assert!(on(&["sql", "DROP VIEW v"]).unwrap_err().contains("the view 'w' needs 'v'"));
+    assert_eq!(on(&["sql", "DROP VIEW v CASCADE"]).unwrap(), "v: dropped, and with it the views w\n");
 
     // SQL leaves a damaged table alone, 'drop' does not.
     let file = std::fs::read_dir(&data).unwrap().map(|f| f.unwrap().path()).find(|p| p.extension().is_some_and(|e| e == "dat")).unwrap();

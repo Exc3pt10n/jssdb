@@ -6,8 +6,8 @@ use crate::{Answer, Failure, Runner, Shared, stopped};
 use jssdb_execution::{Backend, Gate, VectorOptions};
 use jssdb_jqir::ValidatedPlan;
 use jssdb_persist::{Change, Error, Rows, Store};
-use jssdb_sql::{Content, Define, Defined, Load, Loaded, Statement};
-use jssdb_storage::{Database, Table};
+use jssdb_sql::{Content, Define, Defined, Load, Loaded, Statement, Switches};
+use jssdb_storage::{Database, Object, Table};
 use jssdb_types::Cancel;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -57,7 +57,7 @@ struct Current {
 pub(crate) struct Touched {
     pub table: String,
     /// The rows taken out, as positions in the version before. Others were only added at the end.
-    /// `None` if the table was created, replaced or dropped.
+    /// `None` if the table or view was created, replaced or dropped.
     pub removed: Option<Rows>,
 }
 
@@ -356,22 +356,21 @@ pub(crate) fn write(shared: &Shared, statement: &Statement, cancel: &Cancel) -> 
     Ok(Answer::Changed { rows, done })
 }
 
-/// Create, replace or drop a table, and store that. Any error means that nothing was changed, except that
+/// Create, replace or drop a table or view, and store that. Any error means that nothing was changed, except that
 /// after `storage` it may be unknown.
 pub(crate) fn define(shared: &Shared, d: &Define, cancel: &Cancel) -> Result<Answer, Failure> {
     let w = shared.tables.writer()?;
     let _turn = w.turn(cancel).map_err(|e| stopped(shared, e))?;
-    w.refuse_damaged(&d.table)?;
-    let (table, done) = match find_table(shared, d, &shared.tables.snapshot(), cancel)? {
-        Defined::Unchanged => return Ok(Answer::Changed { rows: 0, done: "unchanged" }),
-        Defined::Dropped => (None, "dropped"),
-        Defined::Created(t) => (Some(t), "created"),
-        Defined::Replaced(t) => (Some(t), "replaced"),
-    };
-    let rows = table.as_ref().map_or(0, Table::rows);
+    w.refuse_damaged(&d.name)?;
+    let defined = find_object(shared, d, &shared.tables.snapshot(), cancel)?;
+    let (switches, done) = (defined.switches(&d.name), defined.done());
+    if switches.is_empty() {
+        return Ok(Answer::Changed { rows: 0, done });
+    }
+    let rows = switches.iter().flat_map(|(_, o)| o).map(Object::rows).sum();
     // The last chance to stop. From here on it is done exactly once.
     cancel.check().map_err(|e| stopped(shared, e))?;
-    store(shared, w, vec![], vec![(d.table.clone(), table)])?;
+    store(shared, w, vec![], switches)?;
     Ok(Answer::Changed { rows, done })
 }
 
@@ -399,7 +398,7 @@ pub(crate) fn load(shared: &Shared, l: &Load, cancel: &Cancel) -> Result<Answer,
         Loaded::Created(t) => (t, "created"),
         Loaded::Replaced(t) => (t, "replaced"),
     };
-    store(shared, w, vec![], vec![(l.table.clone(), Some(table))])?;
+    store(shared, w, vec![], vec![(l.table.clone(), Some(table.into()))])?;
     Ok(Answer::Changed { rows, done })
 }
 
@@ -417,9 +416,9 @@ fn rows(shared: &Shared, run: &Runner, p: &ValidatedPlan, db: &Database, running
     }
 }
 
-/// Compute what a statement does to a table of `db`. This may be tried and repeated. Unlike the other
+/// Compute what a statement does to a table or view of `db`. This may be tried and repeated. Unlike the other
 /// statements that write, this one reads only whole tables, so it runs like any query.
-pub(crate) fn find_table(shared: &Shared, d: &Define, db: &Database, cancel: &Cancel) -> Result<Defined, Failure> {
+pub(crate) fn find_object(shared: &Shared, d: &Define, db: &Database, cancel: &Cancel) -> Result<Defined, Failure> {
     let defined = shared.gate.run(cancel, |running, token| {
         d.prepare(db, |p, db| rows(shared, &shared.run, p, db, running, token))
     });
@@ -437,17 +436,17 @@ pub(crate) fn find(shared: &Shared, w: &Writer, s: &Statement, db: &Database, ca
 }
 
 /// Change rows of the current version, each with the number of rows that its statements have changed, and
-/// create or replace other tables, or drop those with `None`. That all becomes durable, or nothing, and then
+/// create or replace other tables and views, or drop those with `None`. That all becomes durable, or nothing, and then
 /// everybody sees it. The caller has the writers' turn.
 pub(crate) fn store(
     shared: &Shared,
     w: &Writer,
     changes: Vec<(Change, usize)>,
-    switches: Vec<(String, Option<Table>)>,
+    switches: Switches,
 ) -> Result<(), Failure> {
     let (changes, rows): (Vec<_>, Vec<_>) = changes.into_iter().unzip();
     let changed = changes.iter().zip(rows).filter(|(_, n)| *n > 0).map(|(c, n)| (c.table.clone(), n));
-    let switched = switches.iter().map(|(n, t)| (n.clone(), t.as_ref().map_or(0, Table::rows)));
+    let switched = switches.iter().map(|(n, t)| (n.clone(), t.as_ref().map_or(0, Object::rows)));
     let tell: Vec<_> = changed.chain(switched).collect();
     let removed = |c: &Change| c.removed.iter().map(|r| r.start as u64..r.end as u64).collect();
     // Who changed nothing should not be in anybody's way.

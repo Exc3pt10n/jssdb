@@ -4,8 +4,8 @@
 use crate::data::{Rng, check_derived, dump, encoded, noise, rows, special_tables, table};
 use crate::sim::Sim;
 use jssdb_persist::{Change, Error, crc32c};
-use jssdb_storage::{Column, Table};
-use jssdb_types::{DataType, Field, Schema, Value};
+use jssdb_storage::{Column, Object, Table};
+use jssdb_types::{DataType, Field, Schema, Value, View};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -39,6 +39,8 @@ fn sample() -> (Sim, Vec<String>) {
         s.create_table(name, t).unwrap();
     }
     s.create_table("gone", table(&mut r, 9)).unwrap();
+    let view = |sql: &str, columns: &[&str]| Some(Object::View(View { sql: sql.into(), columns: columns.iter().map(|c| c.to_string()).collect() }));
+    s.commit_with(&[], vec![("view".into(), view("SELECT 1 FROM full", &[])), ("other view".into(), view("SELECT * FROM view", &["ä", "b"]))]).unwrap();
     for name in ["mixed", "gone", "mixed encoded", "full encoded", "empty", "mixed"] {
         let fields = s.database().table(name).unwrap().schema().fields.clone();
         let batch = Table::from_rows(fields.clone(), &rows(&mut r, &fields, 5)).unwrap();
@@ -310,7 +312,7 @@ fn hostile_files_with_valid_checksums() {
 #[test]
 fn other_versions_and_foreign_directories_are_refused() {
     let (disk, _) = sample();
-    for (name, version) in [("MANIFEST".to_string(), 3), (log_name(&disk), 2)] {
+    for (name, version) in [("MANIFEST".to_string(), 4), (log_name(&disk), 2)] {
         let mut b = disk.content(&name);
         b[8] = version;
         let copy = disk.fork();

@@ -55,6 +55,7 @@ impl From<Failure> for Problem {
             "execution" if f.message.contains("overflow") => "22003",
             "execution" if f.message.contains("resource limit") => "53200",
             "execution" if f.message.contains("NULL in non-nullable") => "23502",
+            "execution" if f.message.contains("write CASCADE") || f.message.contains("would break a view") => "2BP01",
             "execution" => "22000",
             _ => "XX000",
         };
@@ -75,9 +76,10 @@ impl From<jssdb_sql::SqlError> for Problem {
             Unsupported => "0A000",
             TooLarge => "54000",
             // Programs look for these.
-            Semantic if e.message.starts_with("unknown table") => "42P01",
+            Semantic if e.message.starts_with("unknown table") || e.message.starts_with("unknown view") => "42P01",
             Semantic if e.message.starts_with("unknown column") => "42703",
-            Semantic if e.message.starts_with("table '") && e.message.ends_with("' exists") => "42P07",
+            Semantic if (e.message.starts_with("table '") || e.message.starts_with("view '")) && e.message.ends_with("' exists") => "42P07",
+            Semantic if e.message.contains("' is a view") || e.message.contains("' is a table") => "42809",
             Semantic => "42000",
         };
         let message = if e.kind == Unsupported { format!("not supported: {}", e.message) } else { e.message };

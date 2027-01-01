@@ -6,7 +6,7 @@ use crate::runs::now;
 use crate::users::patiently;
 use jiff::{Timestamp, tz::TimeZone};
 use jssdb_persist::Store;
-use jssdb_storage::Database;
+use jssdb_storage::{Database, Object};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
@@ -97,7 +97,9 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
     let dir = new.join(DATABASE);
     let store = |e: jssdb_persist::Error| failed(&dir, &e);
     let mut copy = Store::open(&dir).map_err(store)?;
-    copy.switch_tables(db.tables().map(|(n, t)| (n.to_string(), Some(t.clone()))).collect()).map_err(|e| match e {
+    let tables = db.tables().map(|(n, t)| (n.to_string(), Some(t.clone().into())));
+    let views = db.views().map(|(n, v)| (n.to_string(), Some(Object::View(v.clone()))));
+    copy.commit_with(&[], tables.chain(views).collect()).map_err(|e| match e {
         // Found while reading what is to be copied.
         e @ jssdb_persist::Error::Corrupt(_) => failed(outer, &&*failed_store(e)),
         e => store(e),

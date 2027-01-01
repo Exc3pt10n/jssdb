@@ -3,8 +3,9 @@
 use crate::data::{Rng, content, encoded, rows, special_tables};
 use crate::sim::Sim;
 use jssdb_persist::{Change, Error, Store, TableState};
-use jssdb_storage::Table;
-use jssdb_types::{DataType, Field, Value};
+use jssdb_jqir::Catalog;
+use jssdb_storage::{Object, Table};
+use jssdb_types::{DataType, Field, Value, View};
 
 fn ints(values: &[i64]) -> Table {
     let rows: Vec<_> = values.iter().map(|v| vec![Value::Int64(*v)]).collect();
@@ -68,7 +69,7 @@ fn a_commit_can_also_switch_tables() {
     let (disk, mut s) = tables(&["a", "b", "c", "d"]);
     s.commit(&[change("a", vec![0..1], &[7]), change("b", vec![], &[8])]).unwrap();
     // The entry above also has a part for b, whose new table must not get it.
-    let switches = || vec![("b".to_string(), Some(ints(&[5]))), ("c".into(), None), ("new".into(), Some(ints(&[6])))];
+    let switches = || vec![("b".to_string(), Some(ints(&[5]).into())), ("c".into(), None), ("new".into(), Some(ints(&[6]).into()))];
     s.commit_with(&[change("a", vec![0..2], &[9]), change("d", vec![], &[4])], switches()).unwrap();
     s.commit(&[change("a", vec![0..1], &[]), change("b", vec![], &[1]), change("new", vec![0..1], &[])]).unwrap();
     let want = content(s.database());
@@ -88,6 +89,37 @@ fn a_commit_can_also_switch_tables() {
     let values = |t: &str| s.database().table(t).map(|t| (0..t.rows()).map(|r| t.columns()[0].get(r)).collect::<Vec<_>>());
     let ints = |v: &[i64]| Some(v.iter().map(|v| Value::Int64(*v)).collect::<Vec<_>>());
     assert_eq!([values("a"), values("b"), values("c"), values("new"), values("d")], [ints(&[9]), ints(&[5, 1]), None, ints(&[]), ints(&[0, 1, 2, 4])]);
+}
+
+#[test]
+fn views_share_their_names_with_tables() {
+    let (disk, mut s) = tables(&["a", "b"]);
+    let view = |sql: &str| Some(Object::View(View { sql: sql.into(), columns: vec!["x".into()] }));
+    let version = || disk.content("MANIFEST")[8];
+    assert_eq!(version(), 2);
+    // A view takes the place of a table whose rows are in the log, together with a change of another one.
+    s.append("b", &ints(&[9])).unwrap();
+    s.commit_with(&[change("a", vec![0..1], &[7])], vec![("b".into(), view("one")), ("v".into(), view("two"))]).unwrap();
+    assert_eq!(version(), 3);
+    let want = content(s.database());
+    drop(s);
+    let mut s = disk.open().unwrap();
+    assert_eq!(content(s.database()), want);
+    assert_eq!(s.database().view("b").map(|v| &*v.sql), Some("one"));
+    assert_eq!(s.database().tables().map(|(n, _)| n).collect::<Vec<_>>(), ["a"]);
+    for r in [s.create_table("v", ints(&[1])), s.append("v", &ints(&[1])), s.commit_with(&[change("v", vec![], &[1])], vec![])] {
+        assert!(matches!(r, Err(Error::Rejected(_))), "{r:?}");
+    }
+    // A checkpoint keeps them, and without views the older format is back.
+    s.append("a", &ints(&[8])).unwrap();
+    s.checkpoint().unwrap();
+    assert_eq!((s.database().views().count(), version()), (2, 3));
+    s.drop_table("v").unwrap();
+    s.replace_table("b", ints(&[1])).unwrap();
+    assert_eq!((s.database().views().count(), version()), (0, 2));
+    let want = content(s.database());
+    drop(s);
+    assert_eq!(content(disk.open().unwrap().database()), want);
 }
 
 #[test]

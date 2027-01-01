@@ -1,8 +1,9 @@
 //! `COPY table FROM 'file'` and `CREATE TABLE table AS FROM 'file'`. Reading the file is up to the
 //! caller, who has to decide which files a statement may name.
 
-use crate::parser::{self, File, IfExists, clip};
-use crate::{Res, semantic};
+use crate::define::{check_views, check_kind};
+use crate::parser::{self, File, IfExists, Of};
+use crate::{Res, schema_of};
 use jssdb_jqir::Catalog;
 use jssdb_storage::{Column, Database, Table};
 use jssdb_types::{Error, Result, Schema};
@@ -35,16 +36,12 @@ pub enum Loaded {
 
 pub(crate) fn compile_copy(c: parser::Copy, catalog: &dyn Catalog) -> Res<Load> {
     let parser::Copy { table, pos, file } = c;
-    match catalog.table_schema(&table) {
-        Some(schema) => Ok(Load { into: Into::Existing(schema.clone()), table, file }),
-        None => semantic(pos, format!("unknown table '{}'", clip(&table))),
-    }
+    let schema = schema_of(catalog, &table, pos)?;
+    Ok(Load { into: Into::Existing(schema.clone()), table, file })
 }
 
 pub(crate) fn compile_new(table: String, pos: usize, e: IfExists, file: File, catalog: &dyn Catalog) -> Res<Load> {
-    if e == IfExists::Fail && catalog.table_schema(&table).is_some() {
-        return semantic(pos, format!("table '{}' exists", clip(&table)));
-    }
+    crate::define::may_create(pos, &table, Of::Table, e, catalog)?;
     Ok(Load { table, file, into: Into::New(e) })
 }
 
@@ -94,12 +91,18 @@ impl Load {
 
     /// What to do with the result of `fit`. Fails if the statement no longer fits the tables of `db`.
     pub fn place(&self, db: &Database, content: Table) -> Result<Loaded> {
+        if matches!(self.into, Into::New(_)) {
+            check_kind(db, &self.table, Of::Table)?;
+        }
         let old = db.table(&self.table);
         match (&self.into, old) {
             (Into::Existing(s), Some(t)) if t.schema() == s => Ok(Loaded::Added(content)),
             (Into::Existing(_), _) => Err(Error::Validation(format!("table '{}' is gone or was changed", self.table))),
             (Into::New(_), None) => Ok(Loaded::Created(content)),
-            (Into::New(IfExists::Replace), Some(_)) => Ok(Loaded::Replaced(content)),
+            (Into::New(IfExists::Replace), Some(_)) => {
+                check_views(db, &[(self.table.clone(), Some(content.clone().into()))])?;
+                Ok(Loaded::Replaced(content))
+            }
             (Into::New(IfExists::Keep), Some(_)) => Ok(Loaded::Unchanged),
             (Into::New(IfExists::Fail), Some(_)) => Err(Error::Validation(format!("table '{}' exists", self.table))),
         }

@@ -761,8 +761,16 @@ impl Run<'_> {
             // There are no comments, defaults, rules and the like that they could show.
             "col_description" | "obj_description" | "shobj_description" | "pg_get_constraintdef" | "pg_get_expr" | "pg_get_function_arguments"
             | "pg_get_function_identity_arguments" | "pg_get_function_result" | "pg_get_functiondef" | "pg_get_indexdef" | "pg_get_partkeydef"
-            | "pg_get_ruledef" | "pg_get_serial_sequence" | "pg_get_statisticsobjdef_columns" | "pg_get_triggerdef" | "pg_get_viewdef"
+            | "pg_get_ruledef" | "pg_get_serial_sequence" | "pg_get_statisticsobjdef_columns" | "pg_get_triggerdef"
             | "inet_server_addr" | "inet_server_port" => return Ok(V::Null),
+            "pg_get_viewdef" => {
+                let oid = match &args[0] {
+                    V::Int(oid) => Some(*oid),
+                    V::Text(name) => tables::table_number(name, self.context),
+                    _ => None,
+                };
+                return Ok(oid.and_then(|oid| tables::view_definition(oid, self.context)).map_or(V::Null, text));
+            }
             _ if args.contains(&V::Null) => return Ok(V::Null),
             _ => {}
         }

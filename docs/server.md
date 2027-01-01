@@ -23,7 +23,7 @@ success   COLUMNS name:type\tname:type\n     a nullable type ends in '?'
           ROW value\tvalue\n                 once per row
           END <rows> ordered|unordered\n
           DONE <rows> inserted|deleted|updated\n   instead, if the statement changed a table
-          DONE <rows> created|replaced|dropped|unchanged\n   instead, for CREATE and DROP TABLE
+          DONE <rows> created|replaced|dropped|unchanged\n   instead, for CREATE and DROP of tables and views
           DONE <rows> begun|committed|rolled back\n   instead, for a transaction
 failure   ERROR <code> <message>\n
 ```
@@ -125,6 +125,8 @@ old versions stay in memory as long as a query uses them. Measured on a cloud ma
 - **A statement that waited meanwhile may no longer fit**, because its table has got other columns or is gone. It then fails with
   `execution` and changes nothing. If the table has the same columns as before, it applies to the new table.
 - An open transaction that has changed the table gets `conflict` at `COMMIT`.
+- [Views](sql.md#views) are created and dropped in the same way. If others have meanwhile dropped what a new view needs, or made a view
+  that needs what is dropped, `COMMIT` answers `conflict`.
 - To replace several tables in one step, do it in a [transaction](#transactions).
 - With `--salvage`, damaged tables are left alone: no statement creates, replaces or drops one. That takes `jssdb recover` or `jssdb drop`.
 

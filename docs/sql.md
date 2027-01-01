@@ -130,7 +130,7 @@ the new rows are not counted. [What it costs](storage-design.md#deleting-and-cha
 ```
 CREATE [OR REPLACE] TABLE [IF NOT EXISTS] table (column type [NOT NULL | NULL], ...)
 CREATE [OR REPLACE] TABLE [IF NOT EXISTS] table AS SELECT ...
-DROP TABLE [IF EXISTS] table
+DROP TABLE [IF EXISTS] table [CASCADE | RESTRICT]
 ```
 
 `jssdb sql "CREATE TABLE ..." --data DIR` makes, replaces or drops a stored table, completely or not at all, also if the machine
@@ -143,10 +143,35 @@ crashes. DIR must exist, but may be empty. A server accepts these statements [if
 - `OR REPLACE` exchanges the table with all its rows and columns in one step. The query may read the table itself and sees its old rows.
 - Rows are stored in the order of `ORDER BY`, as for [`INSERT`](#insert), and text that repeats is [encoded](storage-design.md#dictionary-encoded-text).
 - `IF NOT EXISTS` does not run the query if there is such a table, whatever its columns.
-- Not possible: keys, `DEFAULT`, `CHECK` and other constraints, temporary tables, views, `ALTER TABLE`, and columns together with `AS`.
+- A table that a [view](#views) needs is only dropped with `CASCADE`, and the view with it. It is not replaced by one without the
+  columns that the view reads.
+- Not possible: keys, `DEFAULT`, `CHECK` and other constraints, temporary tables, `ALTER TABLE`, and columns together with `AS`.
 
 Programs call `compile_statement`, let `Define::prepare` compute the table and pass it to `Store::switch_tables`. The memory
 limit holds for the query, but the rows are not counted once it has returned them.
+
+## Views
+
+```
+CREATE [OR REPLACE] VIEW [IF NOT EXISTS] view [(column, ...)] AS SELECT ...
+DROP VIEW [IF EXISTS] view [CASCADE | RESTRICT]
+```
+
+A view is a stored query under a name. Queries read it like a table, and it always shows what is in the tables now. It stores no rows, so it
+costs nothing when tables change and takes the time of its query whenever it is read. To store the result, use `CREATE TABLE ... AS`.
+
+- Tables and views share their names. A `WITH` of the same name in a query hides the view.
+- **What is stored is the text.** So `SELECT *` has the columns that the table has now, where PostgreSQL keeps those of the day the view was made.
+- The query is any that is described above, also with `WITH RECURSIVE`, and may read other views. `ORDER BY` in it only matters with `LIMIT`, because
+  the query around it has an order of its own.
+- Names for the first columns can be given in parentheses. The others keep those of the query.
+- **No statement breaks a view that works**: dropping or replacing what it needs is an error. `CASCADE` drops it, too, and the views on it.
+  Programs that exchange tables in another way, such as `jssdb import`, do not look at views. Then the view is an error until the table fits again.
+- A view can only be read: `INSERT`, `UPDATE`, `DELETE` and `COPY` need the table.
+- A filter on a view reaches its tables, as far as it does for a subquery in `FROM`.
+- Not possible: `MATERIALIZED`, `TEMPORARY`, `WITH CHECK OPTION`, parameters, and `ALTER VIEW`.
+
+A database with views has [format version 3](storage-design.md#views-and-format-version-3), which programs up to 0.2 refuse.
 
 ## COPY
 

@@ -14,7 +14,8 @@ use super::Column;
 use super::settings::Settings;
 use super::wire::{Problem, Res};
 use jssdb_storage::Database;
-use jssdb_types::Value;
+use jssdb_types::{Field, Value};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 pub use run::Change;
@@ -23,8 +24,10 @@ pub use types::{V, write};
 /// What the system tables tell about.
 pub struct Context<'a> {
     db: &'a Database,
-    /// The numbers of the tables.
+    /// The numbers of the tables and views.
     tables: BTreeMap<&'a str, i64>,
+    /// The columns of the views, once somebody asks.
+    views: OnceCell<Vec<(String, Vec<Field>)>>,
     user: &'a str,
     database: &'a str,
     constants: &'a [(&'static str, Value)],
@@ -35,9 +38,14 @@ pub struct Context<'a> {
 impl<'a> Context<'a> {
     pub fn new(db: &'a Database, constants: &'a [(&'static str, Value)], settings: &'a Settings, writable: bool) -> Context<'a> {
         let text = |name| constants.iter().find_map(|(n, v)| if let Value::Utf8(s) = v { (*n == name).then_some(s.as_str()) } else { None });
-        let tables = tables::numbered(db.tables().map(|(n, _)| n));
+        let tables = tables::numbered(db.tables().map(|(n, _)| n).chain(db.views().map(|(n, _)| n)));
         let (user, database) = (text("current_user").unwrap_or_default(), text("current_database").unwrap_or_default());
-        Context { db, tables, user, database, constants, settings, writable }
+        Context { db, tables, views: OnceCell::new(), user, database, constants, settings, writable }
+    }
+
+    /// Each view with its columns. One that does not work has none.
+    fn views(&self) -> &[(String, Vec<Field>)] {
+        self.views.get_or_init(|| self.db.views().map(|(n, _)| (n.into(), jssdb_sql::view_fields(n, self.db).unwrap_or_default())).collect())
     }
 }
 
