@@ -941,7 +941,7 @@ fn lock(series: &Path) -> Result<File, String> {
         // Not every network drive knows locks. Saving nothing there would be worse, and `Target::newest` finds others too.
         Err(fs::TryLockError::Error(e)) => {
             static TOLD: std::sync::Once = std::sync::Once::new();
-            TOLD.call_once(|| eprintln!("{}. Gesichert wird trotzdem", failed(&path, &format!("lässt sich nicht sperren: {e}"))));
+            TOLD.call_once(|| eprintln!("{}. Gesichert wird trotzdem", failed(&path, &&*format!("lässt sich nicht sperren: {e}"))));
         }
     }
     Ok(file)
