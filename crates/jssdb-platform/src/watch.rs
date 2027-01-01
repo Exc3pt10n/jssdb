@@ -50,9 +50,10 @@ pub const DISK_BACKUPS: Check = Check { key: "platte_sicherungen", title: "Platt
 pub const DISK_TEMPORARY: Check = Check { key: "platte_zwischenstaende", title: "Platte fast voll", late: "Der Ordner für Zwischenstände antwortet nicht" };
 
 pub const PROTOCOL: Check = Check { key: "protokoll", title: "Protokoll kommt nicht an", late: "Seit über einer Viertelstunde nimmt das andere System keine Zeilen des Protokolls an" };
+pub const DELETION: Check = Check { key: "loeschung", title: "Löschen nicht zu Ende", late: "Ob das Löschen einer Person zu Ende ist, ist nicht festzustellen" };
 
 /// Everything that some part may report. Another check has to be added here.
-pub const ALL: [Check; 13] = [BACKUP, POINTS, SECOND_BACKUP, DISK_SECOND, DATABASE, WRITING, CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW, DISK, DISK_BACKUPS, DISK_TEMPORARY, PROTOCOL];
+pub const ALL: [Check; 14] = [BACKUP, POINTS, SECOND_BACKUP, DISK_SECOND, DATABASE, WRITING, CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW, DISK, DISK_BACKUPS, DISK_TEMPORARY, PROTOCOL, DELETION];
 
 /// Whether trouble with this key is reported to the board, and not worked out from the data.
 pub fn is_own(key: &str) -> bool {

@@ -4,7 +4,7 @@ use super::*;
 use crate::build::{checksums, file_checksum, holds, is_usable};
 use crate::csv::{decode, encode, value};
 use crate::source::{Found, Kind as Written, each_line, kind};
-use crate::users::{create_private, create_private_dir};
+use crate::users::{create_private, create_private_dir, patiently};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
@@ -415,7 +415,7 @@ pub fn place(root: &Path, access: &Path) -> Result<Vec<String>, String> {
             }
             Ok(())
         } else if e[1] == false {
-            std::fs::remove_file(&to)
+            patiently(|| std::fs::remove_file(&to))
         } else {
             put(&new, &to)
         };
@@ -435,7 +435,7 @@ fn put(new: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(r) = rights {
         std::fs::set_permissions(&near, r)?;
     }
-    std::fs::rename(&near, to)?;
+    patiently(|| std::fs::rename(&near, to))?;
     std::fs::remove_file(new)
 }
 
@@ -444,20 +444,4 @@ pub fn drop_plan(access: &Path) -> Result<(), String> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("zugang/{PLAN}: {}", e.reason())),
         _ => Ok(()),
     }
-}
-
-/// Correct the deliveries of a project that came from a backup.
-pub fn redact(p: &Project, edits: &[Edit]) -> Result<(), String> {
-    for f in edits {
-        let to = p.root.join(&f.name);
-        let failed = |e: std::io::Error| format!("{}: {}", to.display(), e.reason());
-        match &f.new {
-            None => std::fs::remove_file(&to).map_err(failed)?,
-            Some(new) => {
-                let beside = to.with_extension("neu");
-                std::fs::write(&beside, new).and_then(|()| put(&beside, &to)).map_err(failed)?;
-            }
-        }
-    }
-    Ok(())
 }

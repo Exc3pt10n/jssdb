@@ -1176,6 +1176,8 @@ Without `--adresse` only this computer can connect. Any other address is refused
 | `speichern` | every 5 seconds | a write failed and could not be taken back |
 | `platte`, `platte_sicherungen`, `platte_zweite_sicherung`, `platte_zwischenstaende` | every 5 seconds | less than 10 % or 20 GB is free, whichever is less, or `--frei-mindestens` (not for temporary files); folders on the same disk count once; over with a fifth more room |
 | `zertifikat`, `zertifikat_dringend`, `zertifikat_neu` | every 5 seconds | it ends in 30 days or a quarter of its time, whichever is less; in 3 days; new files do not work for 10 minutes |
+| `protokoll` | while lines wait, if it is [passed on](#who-changed-what) | the other system has taken none for 15 minutes |
+| `loeschung` | at the start and with each load | [deleting a person](#the-data-of-one-person) could not be finished, and nothing is loaded from files until it is |
 
 - **`GET /health`** needs no sign-in and says `ok`, `warnung` (both 200) or `fehler` (503: a damaged table, or nobody could work with the tables for two minutes). Those who may read the numbers also get `probleme`. It answers without the lock on the tables, so also when they hang.
 - **`GET /health/live`** is 503 only if the platform hangs. Use this one where a failed answer leads to a restart, because a damaged small table keeps the platform from starting. While a run is stored, both wait two hours instead of two minutes: writing large tables anew, as the first run, `--neu` and shipping a model do, keeps the tables from everybody else until it is done. `/health` says `warnung` after two minutes of that, and `/metrics` does not answer meanwhile, so the rule `JSSDBNichtErreichbar` can set off an alarm.

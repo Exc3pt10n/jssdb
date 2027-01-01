@@ -50,6 +50,7 @@ fn name_of(key: &str) -> &str {
         "platte_sicherungen" => "Platz für Sicherungen",
         "platte_zwischenstaende" => "Platz für Zwischenstände",
         "protokoll" => "Protokoll beim anderen System",
+        "loeschung" => "Löschen einer Person zu Ende",
         other => other,
     }
 }

@@ -1015,7 +1015,10 @@ pub fn finish(p: &Project, dir: &Path, db: Database, user: &str, fold: &mut dyn 
         let other = files::place(&p.root, &access)?;
         fold()?;
         let number = g.entries.iter().find(|e| e.time == time).map_or(0, |e| e.number);
-        let mut text = format!("Daten einer Person gelöscht, Nummer {number}. Sicherungen enthalten sie bis {}", show_time(time + IN_BACKUPS));
+        let mut text = match number {
+            0 => "Personen, die nach dieser Sicherung gelöscht wurden, sind wieder gelöscht".into(),
+            _ => format!("Daten einer Person gelöscht, Nummer {number}. Sicherungen enthalten sie bis {}", show_time(time + IN_BACKUPS)),
+        };
         if !other.is_empty() {
             let _ = write!(text, ". Diese Dateien hat inzwischen jemand geändert, und sie können die Person noch enthalten: {}", other.join(", "));
         }
@@ -1057,12 +1060,18 @@ pub fn again(p: &Project, dir: &Path, store_: &mut Store, user: &str) -> Result<
     let edits = files::edits(&files::look(p, store_.database(), &g)?);
     let (changes, counts, _) = without(p, store_.database(), &g, &edits)?;
     let rows = counts.values().flatten().sum();
-    if rows > 0 || !edits.is_empty() {
-        store(changes, store_)?;
-        store_.checkpoint().map_err(|e| e.to_string())?;
+    if rows == 0 && edits.is_empty() {
+        return clean(p, dir, &g, user).map(|()| 0);
     }
-    clean(p, dir, &g, user)?;
-    files::redact(p, &edits)?;
+    // With a plan, as for the first time: if a file cannot be changed, nothing is loaded before it is.
+    let (access, time) = (p.root.join("zugang"), now());
+    guarded(&access, || files::write_plan(&access, time, &edits).inspect_err(|_| drop(files::drop_plan(&access))))?;
+    let text = |s: &str| Value::Utf8(s.into());
+    let line = vec![Value::Int64(time), Value::Int64(now()), text(REASON), text(user), text(crate::runs::OK), text("Nach dem Wiederherstellen")];
+    let mut changes = changes;
+    with_line(&mut changes, line, store_.database()).and_then(|()| store(changes, store_)).inspect_err(|_| drop(give_up(&access, time)))?;
+    let db = store_.database().clone();
+    finish(p, dir, db, user, &mut || store_.checkpoint().map(drop).map_err(|e| e.to_string()))?;
     Ok(rows)
 }
 

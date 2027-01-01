@@ -250,6 +250,7 @@ Wann Daten zu alt sind, sagst du in der Tabelle mit den Rohdaten, zum Beispiel `
 - **eine Tabelle beschädigt ist.** JSSDB liest alle Tabellen nach dem Start und dann jeden Tag einmal ganz. Startet die Seite deshalb gar nicht, kommt auch dann eine Nachricht.
 - **die Platte fast voll ist:** wenn weniger als 10 % frei sind, auf großen Platten weniger als 20 GB. Mit `--frei-mindestens 50GB` bestimmst du die Grenze für Projekt und Sicherungen selbst.
 - **das Zertifikat bald abläuft:** 30 Tage vorher, bei kurzlebigen, wenn noch ein Viertel der Zeit bleibt, und noch einmal in den letzten drei Tagen.
+- **das Löschen einer Person nicht zu Ende geht,** etwa weil eine Datei gesperrt ist. Bis dahin lädt JSSDB keine Dateien.
 
 Jedes Problem meldet JSSDB einmal. Ist es vorbei, kommt noch eine Nachricht.
 
