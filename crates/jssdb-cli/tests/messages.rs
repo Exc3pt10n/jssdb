@@ -200,12 +200,12 @@ fn people_are_told_when_a_run_fails() {
     assert_eq!(f.ok(&["nachricht", "PROJEKT"]), "team: Teams\n");
 }
 
-/// Start the platform on a free port. What it says goes nowhere.
+/// Start the platform on a free port. Its errors go to `fehler.txt` in the project.
 fn start(f: &Project, more: &[&str]) -> (Running, std::net::SocketAddr) {
     let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let args = more.iter().map(|a| a.replace("PROJEKT", &f.0.display().to_string()));
     let server = Command::new(env!("CARGO_BIN_EXE_jssdb")).args(["app", "starten"]).arg(&f.0).args(["--port", &addr.port().to_string()]).args(args)
-        .stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(fs::File::create(f.0.join("fehler.txt")).unwrap()).spawn().unwrap();
     (Running(server), addr)
 }
 
@@ -379,6 +379,9 @@ fn a_monitor_sees_state_and_numbers() {
         let (name, number) = line.rsplit_once(' ').unwrap();
         assert!(name.starts_with("jssdb_") && number.parse::<f64>().is_ok(), "{line}");
     }
+    // Who looks into the log of the service finds it there, once.
+    let log = fs::read_to_string(f.0.join("fehler.txt")).unwrap();
+    assert_eq!(log.matches("Platte fast voll: Auf der Platte mit dem Projekt sind nur noch").count(), 1, "{log}");
     // A new secret counts at once, and the old one does not.
     f.ok(&["ueberwachung", "PROJEKT", "--loeschen"]);
     assert!(get(addr, "/metrics", &bearer(&secret)).starts_with("HTTP/1.1 401"));
