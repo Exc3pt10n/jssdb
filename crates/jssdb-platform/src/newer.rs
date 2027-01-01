@@ -52,7 +52,7 @@ pub fn keep_asking() {
 fn ask() -> Option<Option<String>> {
     let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier)
         .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).build();
-    let agent: Agent = Agent::config_builder().tls_config(tls).https_only(true).timeout_global(Some(PATIENCE)).user_agent("jssdb").build().into();
+    let agent: Agent = Agent::config_builder().tls_config(tls).https_only(true).max_redirects(3).timeout_global(Some(PATIENCE)).user_agent("jssdb").build().into();
     let mut answer = agent.get(PUBLISHED).call().ok()?;
     let text = answer.body_mut().with_config().limit(MAX_ANSWER).read_to_string().ok()?;
     newest(&serde_json::from_str(&text).ok()?, env!("CARGO_PKG_VERSION"))
