@@ -15,8 +15,9 @@ jssdb app ─ HTTPS ─┤ one process: pages, rights,├── Active Directory
 
 | Who | What they can reach | What must hold |
 |---|---|---|
-| Strangers in the network | The port of the page: signing in, and the page without data | Get nothing, and keep nobody out |
+| Strangers in the network | The port of the page: signing in, the page without data, and `/health` with one word about the state | Get nothing, and keep nobody out |
 | People who are signed in | What their roles allow | See and change nothing else, also not by addresses and numbers that the page does not show |
+| A program that watches the platform | `/metrics`, with a secret of its own | See numbers and names of tables, never values or people, and nothing else |
 | People who send files | The same, and the tables in `hochladen` | Write nothing but these files, and not stop the server with one |
 | Whoever delivers data to a source | Texts and numbers that others see | Run nothing, neither in the browser nor in Excel nor in the database |
 | Another page in the same browser | Requests in the name of the person | Change and read nothing |
@@ -101,6 +102,7 @@ All in `zugang/` in the project folder, on Linux readable only for the user of t
 | Passwords of sources | `quellen.yaml` | **as they are** | as your rules say, and when an administrator leaves |
 | Of mail server and webhooks | `nachrichten.yaml` | **as they are** | the same |
 | Of the directory or provider | `anmeldung-geheimnis.yaml` | **as they are** | the same; secrets in Entra ID end by themselves |
+| Secret for `/metrics` | `ueberwachung.txt` | SHA-256 of 256 random bits | `jssdb app ueberwachung PROJECT --neu` |
 | Key for test data | `testdaten.schluessel` | HMAC | see [platform.md](platform.md#test-data-from-a-server) |
 | Key of the certificate | where `--schluessel` says | as your authority made it | with the certificate; used without a restart |
 | Sessions, tokens of a provider | memory only | random | end by themselves |

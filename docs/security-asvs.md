@@ -357,7 +357,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 13.4.2 | 2 | yes | There are none. |
 | 13.4.3 | 2 | yes | *Tested.* |
 | 13.4.4 | 2 | yes | *Tested.* |
-| 13.4.5 | 2 | yes | None without signing in. *Tested.* Monitoring is being built and has to keep to it. |
+| 13.4.5 | 2 | yes | Without signing in `/health` says one word. `/metrics` needs its secret or the right to load. *Tested.* |
 | 13.4.6 | 3 | yes | *Tested.* |
 | 13.4.7 | 3 | yes | Only the files that are compiled in. *Tested.* |
 
