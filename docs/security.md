@@ -69,7 +69,7 @@ Needed are TLS 1.2, cookies with `SameSite` and `__Host-`, and Content Security 
 
 | What | Limit |
 |---|---|
-| Connections | 512, of them 256 from strangers at one address. If all are taken, the stranger who has waited longest goes |
+| Connections | 512, of them 256 from strangers at one address. 384 more may wait, those who have sent something first, and for them strangers from there have to go after 0.25 seconds in silence, 0.5 with half a request or 5 with a whole one, such as a password that is being checked. If too many wait, a silent one goes. If all places are taken, the stranger who has been there longest goes after a second |
 | Time to send a request, and to take the answer | 20 seconds each |
 | Head of a request, and body | 16 KB, 64 KB; signed in: a model 8 MB, parts of a file 8 MB |
 | Reports computed at once | one per core, the others wait |
