@@ -55,6 +55,7 @@ Die erste Version mit eigener Nummer. Alles hier ist neu seit dem ersten Setup v
 - SAP HR: Die Ausprägung an der Planstelle gilt jetzt vor der an der Stelle.
 - Fremde konnten ein Konto mit falschen Passwörtern dauerhaft sperren und mit vielen offenen Verbindungen alle anderen warten lassen.
 - Unklare Anfragen, die ein vorgeschalteter Server anders lesen könnte, werden abgelehnt.
+- Unter Windows scheiterte eine Änderung an Nutzern oder eine Sicherung manchmal, wenn der Virenscanner gerade dieselbe Datei ansah.
 
 ## 0.1.0
 
