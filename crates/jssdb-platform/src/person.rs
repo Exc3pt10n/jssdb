@@ -1015,14 +1015,19 @@ pub fn finish(p: &Project, dir: &Path, db: Database, user: &str, fold: &mut dyn 
         let other = files::place(&p.root, &access)?;
         fold()?;
         let number = g.entries.iter().find(|e| e.time == time).map_or(0, |e| e.number);
-        let mut text = format!("Daten einer Person gelöscht, Nummer {number}. Sicherungen enthalten sie bis {}", show_time(time + IN_BACKUPS));
+        let mut text = match number {
+            0 => "Personen, die nach dieser Sicherung gelöscht wurden, sind wieder gelöscht".into(),
+            _ => format!("Daten einer Person gelöscht, Nummer {number}. Sicherungen enthalten sie bis {}", show_time(time + IN_BACKUPS)),
+        };
         if !other.is_empty() {
             let _ = write!(text, ". Diese Dateien hat inzwischen jemand geändert, und sie können die Person noch enthalten: {}", other.join(", "));
         }
         guarded(&access, || crate::protocol::note(&access, user, "daten", &text))?;
         files::drop_plan(&access)
     };
-    end().map_err(|e| format!("in den Tabellen ist die Person gelöscht, aber noch nicht überall: {e}. Bis das behoben ist, lädt JSSDB keine Dateien. Danach geht es beim nächsten Laden oder Start von selbst weiter"))
+    // This goes to the list of runs, which stays, and files can be called like the person.
+    let named = |e: String| Gone::of(p).ok().flatten().map_or(e.clone(), |g| g.text(&e));
+    end().map_err(named).map_err(|e| format!("in den Tabellen ist die Person gelöscht, aber noch nicht überall: {e}. Bis das behoben ist, lädt JSSDB keine Dateien. Danach geht es beim nächsten Laden oder Start von selbst weiter"))
 }
 
 /// What is beside the tables: users, the protocol, files that wait, and the database before its format changed.
@@ -1057,12 +1062,18 @@ pub fn again(p: &Project, dir: &Path, store_: &mut Store, user: &str) -> Result<
     let edits = files::edits(&files::look(p, store_.database(), &g)?);
     let (changes, counts, _) = without(p, store_.database(), &g, &edits)?;
     let rows = counts.values().flatten().sum();
-    if rows > 0 || !edits.is_empty() {
-        store(changes, store_)?;
-        store_.checkpoint().map_err(|e| e.to_string())?;
+    if rows == 0 && edits.is_empty() {
+        return clean(p, dir, &g, user).map(|()| 0);
     }
-    clean(p, dir, &g, user)?;
-    files::redact(p, &edits)?;
+    // With a plan, as for the first time: if a file cannot be changed, nothing is loaded before it is.
+    let (access, time) = (p.root.join("zugang"), now());
+    guarded(&access, || files::write_plan(&access, time, &edits).inspect_err(|_| drop(files::drop_plan(&access))))?;
+    let text = |s: &str| Value::Utf8(s.into());
+    let line = vec![Value::Int64(time), Value::Int64(now()), text(REASON), text(user), text(crate::runs::OK), text("Nach dem Wiederherstellen")];
+    let mut changes = changes;
+    with_line(&mut changes, line, store_.database()).and_then(|()| store(changes, store_)).inspect_err(|_| drop(give_up(&access, time)))?;
+    let db = store_.database().clone();
+    finish(p, dir, db, user, &mut || store_.checkpoint().map(drop).map_err(|e| e.to_string()))?;
     Ok(rows)
 }
 
@@ -1153,14 +1164,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (root, into) = (dir.join("p"), dir.join("s"));
         std::fs::create_dir_all(root.join("zugang")).unwrap();
-        let day = 24 * 60 * 60 * 1_000_000;
-        let name = |ago: i64| format!("p-{}", jiff::Timestamp::from_microsecond(now() - ago * day).unwrap().strftime("%Y-%m-%d-%H%M%S"));
+        // Once, because the names change every second.
+        let (day, now) = (24 * 60 * 60 * 1_000_000, now());
+        let name = |ago: i64| format!("p-{}", jiff::Timestamp::from_microsecond(now - ago * day).unwrap().strftime("%Y-%m-%d-%H%M%S"));
         for ago in [20, 17, 15, 3] {
             std::fs::create_dir_all(into.join(name(ago)).join("zugang")).unwrap();
             std::fs::write(into.join(name(ago)).join(crate::backup::MARK), crate::backup::origin(&root).unwrap()).unwrap();
         }
         let left = || std::fs::read_dir(&into).unwrap().count();
-        let entry = |ago: i64| Entry { number: 1, time: now() - ago * day, sums: false, keys: Vec::new(), words: Vec::new(), empty: BTreeMap::new() };
+        let entry = |ago: i64| Entry { number: 1, time: now - ago * day, sums: false, keys: Vec::new(), words: Vec::new(), empty: BTreeMap::new() };
         for (ago, want) in [(13, 4), (16, 2), (14, 1)] {
             write_list(&root.join("zugang"), &[entry(ago)]).unwrap();
             crate::backup::forget_old(&root, &into).unwrap();

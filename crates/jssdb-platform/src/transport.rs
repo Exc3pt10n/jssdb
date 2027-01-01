@@ -229,8 +229,12 @@ impl Transport {
     }
 
     fn past(&self) -> Result<Past, String> {
-        // A crash can leave half a line.
-        let lines = self.there(PAST)?.unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        // A crash or a copy can leave half a line, also half a letter.
+        let all = match std::fs::read(self.dir.join(PAST)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("zugang/{PAST}: {e}")),
+            read => read.unwrap_or_default(),
+        };
+        let lines = all.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect();
         Ok(Past { lines })
     }
 

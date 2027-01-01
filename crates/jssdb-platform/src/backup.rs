@@ -6,6 +6,7 @@ use crate::runs::now;
 use jiff::{Timestamp, tz::TimeZone};
 use jssdb_persist::Store;
 use jssdb_storage::Database;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -106,34 +107,77 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
     Ok(())
 }
 
-/// Everything but some paths.
+/// Everything but some paths. Files come and go while the project is in use, and one that is renamed can hide from the
+/// list. So look again after one has gone.
 fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String> {
-    for entry in fs::read_dir(from).map_err(|e| failed(from, &e))? {
-        let entry = entry.map_err(|e| failed(from, &e))?;
-        let (path, name) = (entry.path(), entry.file_name());
-        if left_out.contains(&path) {
-            continue;
+    let mut copied = HashSet::new();
+    for _ in 0..100 {
+        let mut gone = false;
+        for entry in fs::read_dir(from).map_err(|e| failed(from, &e))? {
+            let entry = entry.map_err(|e| failed(from, &e))?;
+            let (path, target) = (entry.path(), to.join(entry.file_name()));
+            if left_out.contains(&path) || copied.contains(&path) {
+                continue;
+            }
+            match copy_entry(&entry, &target, left_out) {
+                Err(_) if is_gone(&path) => {
+                    gone = true;
+                    // What was copied of it.
+                    if target.is_dir() {
+                        fs::remove_dir_all(&target).map_err(|e| failed(&target, &e))?;
+                    } else if target.exists() {
+                        fs::remove_file(&target).map_err(|e| failed(&target, &e))?;
+                    }
+                }
+                done => {
+                    done?;
+                    copied.insert(path);
+                }
+            }
         }
-        let target = to.join(&name);
-        // Follows links, whose content would be missing otherwise.
-        let kind = fs::metadata(&path).map_err(|e| failed(&path, &e))?;
-        if kind.is_dir() {
-            if entry.file_type().is_ok_and(|t| t.is_symlink()) {
-                return Err(failed(&path, &"Verknüpfungen auf Ordner werden nicht gesichert. Lege den Ordner selbst in das Projekt"));
-            }
-            create_private_dir(&target).map_err(|e| failed(&target, &e))?;
-            copy_files(&path, &target, left_out)?;
-        } else {
-            fs::copy(&path, &target).map_err(|e| failed(&path, &e))?;
-            // Reading is not enough for this on Windows.
-            let written = File::options().append(true).open(&target);
-            match written.and_then(|f| f.sync_all()) {
-                Err(e) if e.kind() != io::ErrorKind::PermissionDenied => return Err(failed(&target, &e)),
-                _ => {}
-            }
+        if !gone {
+            return Ok(());
         }
     }
-    Ok(())
+    Err(failed(from, &"ändert sich ständig, deshalb ist keine Sicherung möglich"))
+}
+
+fn is_gone(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+fn copy_entry(entry: &fs::DirEntry, target: &Path, left_out: &[PathBuf]) -> Result<(), String> {
+    let path = entry.path();
+    // Follows links, whose content would be missing otherwise.
+    let kind = fs::metadata(&path).map_err(|e| failed(&path, &e))?;
+    if kind.is_dir() {
+        if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            return Err(failed(&path, &"Verknüpfungen auf Ordner werden nicht gesichert. Lege den Ordner selbst in das Projekt"));
+        }
+        create_private_dir(target).map_err(|e| failed(target, &e))?;
+        return copy_files(&path, target, left_out);
+    }
+    crate::users::patiently(|| copy_file(&path, target)).map_err(|e| {
+        use io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
+        // Who reads that must look for room on the right disk.
+        failed(if matches!(e.kind(), StorageFull | QuotaExceeded | FileTooLarge) { target } else { &path }, &e)
+    })?;
+    // Reading is not enough for this on Windows.
+    let written = File::options().append(true).open(target);
+    match written.and_then(|f| f.sync_all()) {
+        Err(e) if e.kind() != io::ErrorKind::PermissionDenied => Err(failed(target, &e)),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(unix)]
+fn copy_file(from: &Path, to: &Path) -> io::Result<u64> {
+    fs::copy(from, to)
+}
+/// Windows lets nobody write to a file while it copies it, and the log must go on while a backup is made.
+#[cfg(not(unix))]
+fn copy_file(from: &Path, to: &Path) -> io::Result<u64> {
+    io::copy(&mut File::open(from)?, &mut File::create(to)?)
 }
 
 #[cfg(unix)]
@@ -230,4 +274,58 @@ pub fn made(backup: &Path) -> Option<i64> {
     let name = backup.file_name()?.to_str()?;
     let time = jiff::civil::DateTime::strptime("%Y-%m-%d-%H%M%S", name.get(name.len().checked_sub(17)?..)?).ok()?;
     Some(time.to_zoned_datetime(TimeZone::UTC).ok()?.timestamp().as_microsecond())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::users::patiently;
+
+    #[test]
+    fn others_can_write_while_a_file_is_copied() {
+        let dir = std::env::temp_dir().join(format!("jssdb-copied-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("a"), dir.join("b"));
+        fs::write(&from, vec![7; 64 << 20]).unwrap();
+        std::thread::scope(|s| {
+            let copy = s.spawn(|| copy_file(&from, &to).unwrap());
+            while !copy.is_finished() {
+                File::options().append(true).open(&from).unwrap();
+            }
+            assert_eq!(copy.join().unwrap(), 64 << 20);
+        });
+        assert!(fs::read(&from).unwrap() == fs::read(&to).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_that_come_and_go_are_no_error() {
+        let dir = std::env::temp_dir().join(format!("jssdb-come-and-go-{}", std::process::id()));
+        let (from, to) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(from.join("zugang")).unwrap();
+        fs::write(from.join("zugang/nutzer"), "0").unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let (new, file, plan) = (from.join("zugang/nutzer.neu"), from.join("zugang/nutzer"), from.join("plan"));
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    patiently(|| fs::write(&new, "1")).unwrap();
+                    patiently(|| fs::rename(&new, &file)).unwrap();
+                    patiently(|| fs::create_dir_all(&plan)).unwrap();
+                    patiently(|| fs::write(plan.join("0"), "")).unwrap();
+                    patiently(|| fs::remove_dir_all(&plan)).unwrap();
+                    // As long as a change of users takes at least.
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            let all: Result<Vec<_>, _> = (0..300).map(|i| {
+                let to = to.join(i.to_string());
+                fs::create_dir_all(&to).unwrap();
+                copy_files(&from, &to, &[]).map(|()| to.join("zugang/nutzer").exists())
+            }).collect();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(all.unwrap().iter().all(|there| *there));
+        });
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
