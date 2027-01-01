@@ -106,7 +106,7 @@ code that already runs in the process and calls `VirtualProtect`.
 
 ## Limits
 
-- Tested only on Windows x86-64. The generated code has no x86-specific parts, but it has
+- Tested only on x86-64, on Windows and Linux. The generated code has no x86-specific parts, but it has
   not been run on another architecture.
 - No unwind information is registered for generated code, so debuggers and profilers
   cannot walk the stack through a kernel. Nothing unwinds through one: the helper aborts

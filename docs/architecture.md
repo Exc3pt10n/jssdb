@@ -11,15 +11,18 @@ JQIR text/binary -> validate -> ValidatedPlan -> engine: rewrite, estimate, choo
                                                  cost model, learner, advice <---+
 ```
 
+The [platform](platform.md) is a layer of its own on top: it turns the files of a model into SQL and plans, stores tables through the
+same store, and serves the pages. It uses the vectorized backend. No other library depends on it.
+
 | Crate | Responsibility |
 |---|---|
 | `jssdb-types` | Types, values, comparison rules, exact summation, errors |
 | `jssdb-jqir` | Logical plans, text and binary codecs, validator |
 | `jssdb-buffer` | Growing arrays that table versions share |
 | `jssdb-odbc` | Reads from other databases through ODBC drivers that the user has installed; loads the driver manager when it is needed |
-| `jssdb-storage` | Immutable typed columns, statistics, zone maps, CSV loading |
+| `jssdb-storage` | Typed columns in memory or read from files on demand, statistics, zone maps, CSV loading |
 | `jssdb-parquet` | Loading Parquet files |
-| `jssdb-persist` | Table files, manifest, write-ahead log, recovery |
+| `jssdb-persist` | Compressed table files, manifest, write-ahead log, recovery |
 | `jssdb-sql` | SQL to JQIR |
 | `jssdb-optimizer` | Rewrites plans and runs them on a given backend; estimates, cost model, telemetry, learning, layout advice |
 | `jssdb-execution` | Reference and vectorized backends, SIMD kernels |
@@ -27,12 +30,14 @@ JQIR text/binary -> validate -> ValidatedPlan -> engine: rewrite, estimate, choo
 | `jssdb-gpu` | Vulkan compute through `wgpu`, cache of columns on the device |
 | `jssdb-engine` | Chooses a backend, runs the plan, learns |
 | `jssdb-server` | Queries, and writes if allowed, over a loopback connection, line-based or in the protocol of PostgreSQL |
+| `jssdb-platform` | `jssdb app`: models from text files, loading from sources, reports and planning in the browser, users, backups, shipping |
 | `jssdb-hardware` | CPU, cache and GPU detection |
 | `jssdb-experiment` | Prototypes for the [experiment on joint choice](experiments/joint-choice.md); nothing depends on it |
 | `jssdb-cli`, `jssdb-bench` | The `jssdb` command; the benchmark harness |
 
-Only `jssdb-jit` (Cranelift), `jssdb-gpu` (`wgpu`, `bytemuck`), `jssdb-parquet` (`parquet`, `bytes`) and `jssdb-jqir` (`regex`) have direct third-party
-dependencies, and on Windows the programs (`mimalloc`). `unsafe` code exists only in `jssdb-buffer` (shared memory of table versions), `jssdb-odbc` (calls into ODBC), `jssdb-hardware` (questions to the system, giving memory back), `jssdb-execution/src/kernels.rs` (AVX2) and
+Direct third-party dependencies have `jssdb-jit` (Cranelift), `jssdb-gpu` (`wgpu`, `bytemuck`), `jssdb-parquet` (`parquet`, `bytes`), `jssdb-persist` (`lz4_flex`, `crc32c`),
+`jssdb-jqir` (`regex`, `memchr`), `jssdb-odbc` (`libloading`), on Windows the programs (`mimalloc`), and above all `jssdb-platform`, for
+TLS, passwords, Excel files, mail, directories and sources. The other crates have none. `unsafe` code exists only in `jssdb-buffer` (shared memory of table versions), `jssdb-odbc` (calls into ODBC), `jssdb-hardware` (questions to the system, giving memory back), `jssdb-execution/src/kernels.rs` (AVX2) and
 `jssdb-jit/src/kernel.rs` (calling generated code); most crates forbid it.
 
 ## Invariants
