@@ -218,7 +218,8 @@ and also create, replace, [load](#loading-files) and drop them.
   `conflict`, because the new content may have been computed from the old one. The same holds if somebody else has created a table of that name.
 - **What a transaction has only read is not protected.** Two that each read what the other changes can both succeed,
   though one after the other they would have done something else (write skew). This is snapshot isolation, not serializability.
-  No keys or unique columns exist, so two clients can also insert the same thing.
+  [Keys and other constraints](sql.md#defaults-and-constraints) hold nevertheless: if others have stored something since the transaction began, all of its changes are checked again,
+  and what would break a rule together with theirs answers `conflict`.
 - **After any error only its end is accepted**, everything else is answered with `aborted`. `COMMIT` then stores nothing and
   answers `aborted`, too. Nothing remains of a transaction whose connection ends, for example because the client was idle for longer than `read_timeout`.
 - **Modes:** `READ ONLY` refuses changes. `ISOLATION LEVEL` accepts `READ UNCOMMITTED`, `READ COMMITTED` and `REPEATABLE READ` and

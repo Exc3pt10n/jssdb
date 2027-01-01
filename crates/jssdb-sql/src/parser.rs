@@ -130,6 +130,8 @@ pub enum Func {
 pub enum Kind {
     Column { table: Option<String>, name: String },
     Literal(Value),
+    /// What a column gets by itself. Only as a whole value in `VALUES`.
+    Default,
     /// A parameter without a value, whose type is to be found out.
     Param(usize, Inferred),
     Neg(Box<Ast>),
@@ -199,7 +201,7 @@ impl Kind {
     /// Not those inside a subquery.
     pub fn children(&self) -> Vec<&Ast> {
         match self {
-            Kind::Column { .. } | Kind::Literal(_) | Kind::Param(..) | Kind::Aggregate(_, None) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
+            Kind::Column { .. } | Kind::Literal(_) | Kind::Default | Kind::Param(..) | Kind::Aggregate(_, None) | Kind::Exists(_) | Kind::Scalar(_) => vec![],
             Kind::Neg(a) | Kind::Not(a) | Kind::IsNull(a) | Kind::Cast(a, _) | Kind::TryCast(a, _) | Kind::Stored(a, _) | Kind::Epoch(a) | Kind::Round(a, _) | Kind::Text(_, a)
             | Kind::Extract(_, a) | Kind::DatePart(_, a) | Kind::Trunc(_, a) | Kind::Shift { from: a, .. }
             | Kind::Aggregate(_, Some(a)) | Kind::InSelect(a, _) => vec![a],
@@ -292,7 +294,11 @@ pub enum Action {
 /// One change of a table by `ALTER TABLE`.
 #[derive(Debug)]
 pub enum AlterStep {
-    Add { if_not_exists: bool, name: String, ty: Type, nullable: bool },
+    Add { if_not_exists: bool, column: ColumnDef },
+    AddConstraint(Constraint),
+    DropConstraint { if_exists: bool, name: String, cascade: bool },
+    /// NULL if there is no value any more.
+    Default(String, Option<Ast>),
     Drop { if_exists: bool, name: String, cascade: bool },
     Rename(String, String),
     /// The text of an expression for the new values.
@@ -325,10 +331,38 @@ pub enum IfExists {
 
 #[derive(Debug)]
 pub enum Content {
-    /// Position, name and type of each column, and whether it can be NULL.
-    Columns(Vec<(usize, String, Type, bool)>),
+    /// The columns and what concerns the whole table.
+    Columns(Vec<ColumnDef>, Vec<Constraint>),
     Select(Box<Select>),
     File(File),
+}
+
+#[derive(Debug)]
+pub struct ColumnDef {
+    pub pos: usize,
+    pub name: String,
+    pub ty: Type,
+    pub nullable: bool,
+    pub default: Option<Ast>,
+    pub constraints: Vec<Constraint>,
+}
+
+#[derive(Debug)]
+pub struct Constraint {
+    pub pos: usize,
+    pub name: Option<String>,
+    pub demand: Demand,
+}
+
+/// Columns have their positions.
+#[derive(Debug)]
+pub enum Demand {
+    /// If true, the primary key.
+    Key(Vec<(usize, String)>, bool),
+    /// The text of a condition and its position.
+    Check(usize, String),
+    /// The other columns are left out if they are its primary key.
+    Foreign { columns: Vec<(usize, String)>, table: (usize, String), to: Vec<(usize, String)> },
 }
 
 /// `COPY table FROM file`.
@@ -415,6 +449,13 @@ pub fn parse_select(sql: &str, tokens: Vec<Token>, first_recursion: usize) -> Re
         return p.unexpected("end of query");
     }
     Ok((s, p.deepest))
+}
+
+/// A condition by itself.
+pub fn parse_check(sql: &str) -> Res<Ast> {
+    let env = Environment::default();
+    let mut p = Parser::new(sql, crate::lexer::lex(sql)?, &env, Params::Known(&[]));
+    p.expr()
 }
 
 pub fn parse(sql: &str, tokens: Vec<Token>, env: &Environment, params: Params) -> Res<Statement> {
@@ -727,15 +768,25 @@ impl Parser<'_> {
             Content::Select(self.select()?.into())
         } else {
             self.need_sym("(")?;
-            let mut columns = vec![self.column()?];
-            while self.sym(",") {
-                columns.push(self.column()?);
+            let (mut columns, mut constraints) = (Vec::new(), Vec::new());
+            loop {
+                match self.constraint(None)? {
+                    Some(c) => constraints.push(c),
+                    None => columns.push(self.column()?),
+                }
+                if !self.sym(",") {
+                    break;
+                }
             }
+            let end = self.pos();
             self.need_sym(")")?;
+            if columns.is_empty() {
+                return syntax(end, "a table needs at least one column");
+            }
             if self.is_word("AS") {
                 return unsupported(self.pos(), "both columns and AS in CREATE TABLE");
             }
-            Content::Columns(columns)
+            Content::Columns(columns, constraints)
         };
         Ok(Define { name, pos, action: Action::Create(exists, content) })
     }
@@ -832,23 +883,18 @@ impl Parser<'_> {
         Ok(file)
     }
 
-    /// `name type [NOT NULL | NULL]`.
-    fn column(&mut self) -> Res<(usize, String, Type, bool)> {
-        const CONSTRAINTS: [&str; 9] =
-            ["PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "CONSTRAINT", "REFERENCES", "DEFAULT", "GENERATED", "COLLATE"];
+    /// A name, a type and then, in any order, NULL or NOT NULL, a default and constraints.
+    fn column(&mut self) -> Res<ColumnDef> {
         let pos = self.pos();
-        // As the name of a column, such a word is followed by a type.
-        let key = |p: &Self| ["KEY", "CONSTRAINT"].iter().any(|w| p.is_word(w));
-        let constraint = CONSTRAINTS.into_iter().find(|w| self.is_word(w));
-        let name = self.ident("a column name")?;
-        if let Some(w) = constraint.filter(|w| *w == "CONSTRAINT" || key(self) || self.is_sym("(")) {
-            return unsupported(pos, format!("{w} in CREATE TABLE"));
+        if self.is_word("CONSTRAINT") {
+            return self.unexpected("a column name");
         }
+        let name = self.ident("a column name")?;
         let ty = self.data_type()?;
         if self.is_sym("(") {
             return unsupported(self.pos(), "a length for this type");
         }
-        let mut nullable = None;
+        let (mut nullable, mut default, mut constraints) = (None, None, Vec::new());
         loop {
             let at = self.pos();
             let null = if self.word("NOT") {
@@ -856,6 +902,15 @@ impl Parser<'_> {
                 false
             } else if self.word("NULL") {
                 true
+            } else if self.word("DEFAULT") {
+                // Without comparisons, because NOT NULL may follow.
+                if default.replace(self.sum()?).is_some() {
+                    return syntax(at, "DEFAULT is given twice");
+                }
+                continue;
+            } else if let Some(c) = self.constraint(Some((pos, &name)))? {
+                constraints.push(c);
+                continue;
             } else {
                 break;
             };
@@ -863,10 +918,114 @@ impl Parser<'_> {
                 return syntax(at, "NULL or NOT NULL is given twice");
             }
         }
-        if let Some(w) = CONSTRAINTS.into_iter().find(|w| self.is_word(w)) {
-            return unsupported(self.pos(), format!("{w} in CREATE TABLE"));
+        if let Some(w) = ["GENERATED", "COLLATE"].into_iter().find(|w| self.is_word(w)) {
+            return unsupported(self.pos(), format!("{w} in the definition of a column"));
         }
-        Ok((pos, name, ty, nullable.unwrap_or(true)))
+        if nullable == Some(true) && constraints.iter().any(|c| matches!(c.demand, Demand::Key(_, true))) {
+            return syntax(pos, "a primary key cannot be NULL");
+        }
+        Ok(ColumnDef { pos, name, ty, nullable: nullable.unwrap_or(true), default, constraints })
+    }
+
+    fn next_is_word(&self, w: &str) -> bool {
+        matches!(self.tokens.get(self.at + 1).map(|t| &t.tok), Some(Tok::Word(x)) if x.eq_ignore_ascii_case(w))
+    }
+
+    /// A constraint behind the definition of a `column`, or one of the whole table. `None` if there is none here. All their words
+    /// can also be names of columns.
+    fn constraint(&mut self, column: Option<(usize, &str)>) -> Res<Option<Constraint>> {
+        let pos = self.pos();
+        let named = self.is_word("CONSTRAINT");
+        let begins = named
+            || (self.is_word("PRIMARY") || self.is_word("FOREIGN") && column.is_none()) && self.next_is_word("KEY")
+            || self.is_word("CHECK") && self.next_is(&Tok::Sym("("))
+            || self.is_word("UNIQUE") && (column.is_some() || self.next_is(&Tok::Sym("(")))
+            || self.is_word("REFERENCES") && column.is_some();
+        if !begins {
+            return Ok(None);
+        }
+        let name = if self.word("CONSTRAINT") { Some(self.ident("a name for the constraint")?) } else { None };
+        let of = |p: &mut Self| match column {
+            Some((at, name)) => Ok(vec![(at, name.to_string())]),
+            None => p.key_columns(),
+        };
+        let demand = if self.word("PRIMARY") {
+            self.need_word("KEY")?;
+            Demand::Key(of(self)?, true)
+        } else if self.word("UNIQUE") {
+            if self.is_word("NULLS") {
+                return unsupported(self.pos(), "UNIQUE NULLS NOT DISTINCT");
+            }
+            Demand::Key(of(self)?, false)
+        } else if self.word("CHECK") {
+            self.need_sym("(")?;
+            let at = self.pos();
+            let a = self.expr()?;
+            if a.has_subquery || a.has_window || a.has_aggregate {
+                return unsupported(at, "subqueries, aggregates and window functions in CHECK");
+            }
+            let sql = self.sql[at..self.tokens[self.at - 1].end].to_string();
+            self.need_sym(")")?;
+            Demand::Check(at, sql)
+        } else if column.is_some() && self.is_word("REFERENCES") || column.is_none() && self.word("FOREIGN") {
+            let columns = match column {
+                Some(_) => of(self)?,
+                None => {
+                    self.need_word("KEY")?;
+                    of(self)?
+                }
+            };
+            self.need_word("REFERENCES")?;
+            let table = self.defined_name(Of::Table)?;
+            let to = if self.is_sym("(") { self.key_columns()? } else { vec![] };
+            self.reference_options()?;
+            Demand::Foreign { columns, table, to }
+        } else {
+            return self.unexpected("PRIMARY KEY, UNIQUE, CHECK or a foreign key");
+        };
+        if let Some(w) = ["DEFERRABLE", "INITIALLY", "INCLUDE", "USING"].into_iter().find(|w| self.is_word(w)) {
+            return unsupported(self.pos(), format!("{w} in a constraint"));
+        }
+        if self.is_word("NOT") && (self.next_is_word("VALID") || self.next_is_word("DEFERRABLE")) {
+            return unsupported(self.pos(), "NOT VALID and NOT DEFERRABLE in a constraint");
+        }
+        Ok(Some(Constraint { pos, name, demand }))
+    }
+
+    /// `(column, ...)`, each with its position.
+    fn key_columns(&mut self) -> Res<Vec<(usize, String)>> {
+        self.need_sym("(")?;
+        let mut columns = Vec::new();
+        loop {
+            columns.push((self.pos(), self.ident("a column name")?));
+            if !self.sym(",") {
+                break;
+            }
+        }
+        self.need_sym(")")?;
+        Ok(columns)
+    }
+
+    /// What may stand behind `REFERENCES`, which is only what happens anyway.
+    fn reference_options(&mut self) -> Res<()> {
+        loop {
+            let pos = self.pos();
+            if self.word("MATCH") {
+                if !self.word("SIMPLE") {
+                    return unsupported(pos, "MATCH FULL");
+                }
+            } else if self.is_word("ON") && (self.next_is_word("DELETE") || self.next_is_word("UPDATE")) {
+                self.advance();
+                self.advance();
+                if self.word("NO") {
+                    self.need_word("ACTION")?;
+                } else if !self.word("RESTRICT") {
+                    return unsupported(pos, "ON DELETE and ON UPDATE with CASCADE, SET NULL or SET DEFAULT; such a statement fails as long as rows refer to others");
+                }
+            } else {
+                return Ok(());
+            }
+        }
     }
 
     fn kind(&mut self, statement: &str) -> Res<Of> {
@@ -928,18 +1087,22 @@ impl Parser<'_> {
     fn alter_step(&mut self) -> Res<AlterStep> {
         const COLUMN: &str = "a column name";
         if self.word("ADD") {
+            if let Some(c) = self.constraint(None)? {
+                return Ok(AlterStep::AddConstraint(c));
+            }
             let _ = self.word("COLUMN");
             let if_not_exists = self.word("IF");
             if if_not_exists {
                 self.need_word("NOT")?;
                 self.need_word("EXISTS")?;
             }
-            let (_, name, ty, nullable) = self.column()?;
-            return Ok(AlterStep::Add { if_not_exists, name, ty, nullable });
+            return Ok(AlterStep::Add { if_not_exists, column: self.column()? });
         }
         if self.word("DROP") {
-            if self.is_word("CONSTRAINT") {
-                return unsupported(self.pos(), "constraints");
+            if self.word("CONSTRAINT") {
+                let if_exists = self.if_exists()?;
+                let name = self.ident("the name of a constraint")?;
+                return Ok(AlterStep::DropConstraint { if_exists, name, cascade: self.cascade() });
             }
             let _ = self.word("COLUMN");
             let if_exists = self.if_exists()?;
@@ -965,11 +1128,11 @@ impl Parser<'_> {
             self.need_word("NULL")?;
             return Ok(AlterStep::Nullable(name, drop));
         }
-        if (set || drop) && self.is_word("DEFAULT") {
-            return unsupported(self.pos(), "DEFAULT");
+        if (set || drop) && self.word("DEFAULT") {
+            return Ok(AlterStep::Default(name, if set { Some(self.expr()?) } else { None }));
         }
         if drop {
-            return self.unexpected("NOT NULL");
+            return self.unexpected("NOT NULL or DEFAULT");
         }
         if set {
             self.need_word("DATA")?;
@@ -996,9 +1159,11 @@ impl Parser<'_> {
         let mut values = Vec::new();
         loop {
             if self.is_word("DEFAULT") && (self.next_is(&Tok::Sym(",")) || self.next_is(&Tok::Sym(")"))) {
-                return unsupported(self.pos(), "DEFAULT; leave out the column to get NULL");
+                values.push(Ast::leaf(self.pos(), Kind::Default));
+                self.advance();
+            } else {
+                values.push(self.expr()?);
             }
-            values.push(self.expr()?);
             if !self.sym(",") {
                 break;
             }

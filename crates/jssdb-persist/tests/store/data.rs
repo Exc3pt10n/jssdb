@@ -3,7 +3,7 @@
 use jssdb_persist::{Change, Checkpoint, Result, Store};
 use jssdb_jqir::Catalog;
 use jssdb_storage::{Column, ColumnData, Database, Object, Table};
-use jssdb_types::{DataType, Field, Meaning, Value, View};
+use jssdb_types::{Check, DataType, Field, Foreign, Key, Meaning, Rules, Value, View};
 use std::fmt::Write;
 use std::ops::Range;
 
@@ -105,7 +105,7 @@ fn write_down(db: &Database, representation: bool) -> String {
     let mut s = String::new();
     db.views().for_each(|(name, v)| writeln!(s, "{name:?} {v:?}").unwrap());
     for (name, t) in db.tables() {
-        writeln!(s, "{name:?} {:?} {}", t.schema(), t.rows()).unwrap();
+        writeln!(s, "{name:?} {:?} {:?} {}", t.schema(), t.rules(), t.rows()).unwrap();
         for c in t.columns() {
             let encoded = representation && matches!(c.data(), ColumnData::Dictionary { .. });
             writeln!(s, "{encoded} {:?} {:?} {:?}", c.stats(), c.zones(), c.validity()).unwrap();
@@ -191,6 +191,34 @@ fn change(r: &mut Rng, name: &'static str, t: &Table, max_rows: usize) -> (&'sta
     (name, gone, Table::from_rows(fields.clone(), &rows(r, &fields, new)).unwrap())
 }
 
+/// The store only looks at the columns.
+fn rules(r: &mut Rng, t: &Table) -> Rules {
+    let fields = &t.schema().fields;
+    let names = |r: &mut Rng| (0..1 + r.below(2)).map(|_| fields[r.below(fields.len())].name.clone()).collect::<Vec<_>>();
+    let mut rules = Rules::default();
+    if r.below(2) == 0 {
+        let f = &fields[r.below(fields.len())];
+        let v = match f.ty {
+            DataType::Bool => Value::Bool(true),
+            DataType::Int64 => Value::Int64(-5),
+            DataType::Float64 => Value::Float64(0.5),
+            DataType::Utf8 => Value::Utf8("ü".into()),
+        };
+        rules.defaults.push((f.name.clone(), v));
+    }
+    if r.below(3) == 0 {
+        rules.checks.push(Check { name: "check".into(), sql: format!("x > {}", r.below(9)) });
+    }
+    if r.below(2) == 0 {
+        rules.keys.push(Key { name: "key".into(), columns: names(r), primary: r.below(2) == 0 });
+    }
+    if r.below(3) == 0 {
+        let columns = names(r);
+        rules.foreign.push(Foreign { name: "foreign".into(), to: columns.clone(), columns, table: "b".into() });
+    }
+    rules
+}
+
 /// The store does not look at the text.
 fn view(r: &mut Rng) -> Object {
     let columns = (0..r.below(3)).map(|i| format!("column {i}")).collect();
@@ -204,8 +232,21 @@ pub fn op(r: &mut Rng, db: &Database, max_rows: usize) -> Op {
         (_, 0) => Op::Checkpoint,
         (_, 5) => {
             let (mut changes, mut switches) = (Vec::new(), Vec::new());
-            for name in ["a", "b", "c", "v"] {
-                match (db.table(name), r.below(6)) {
+            for name in ["a", "b", "c", "d", "v"] {
+                // It may have been the new name of another one.
+                if switches.iter().any(|(n, _)| *n == name) {
+                    continue;
+                }
+                match (db.table(name), r.below(7)) {
+                    // The same rows with other rules, or under another name, which need no new file.
+                    (Some(t), 6) => {
+                        let t = t.clone().with_rules(rules(r, t));
+                        if name == "a" && r.below(2) == 0 {
+                            switches.extend([("a", None), ("d", Some(t.into()))]);
+                        } else {
+                            switches.push((name, Some(t.into())));
+                        }
+                    }
                     (_, 4) => switches.push((name, Some(view(r)))),
                     (_, 0) => {}
                     (Some(t), 1 | 2) => changes.push(change(r, name, t, max_rows)),

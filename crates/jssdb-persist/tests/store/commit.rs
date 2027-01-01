@@ -5,7 +5,7 @@ use crate::sim::Sim;
 use jssdb_persist::{Change, Error, Store, TableState};
 use jssdb_jqir::Catalog;
 use jssdb_storage::{Object, Table};
-use jssdb_types::{DataType, Field, Value, View};
+use jssdb_types::{DataType, Field, Key, Rules, Value, View};
 
 fn ints(values: &[i64]) -> Table {
     let rows: Vec<_> = values.iter().map(|v| vec![Value::Int64(*v)]).collect();
@@ -118,6 +118,48 @@ fn views_share_their_names_with_tables() {
     s.replace_table("b", ints(&[1])).unwrap();
     assert_eq!((s.database().views().count(), version()), (0, 2));
     let want = content(s.database());
+    drop(s);
+    assert_eq!(content(disk.open().unwrap().database()), want);
+}
+
+/// Other rules and another name need no new file of the rows, also if some of them are still in the log.
+#[test]
+fn rules_and_names_change_without_the_rows() {
+    let (disk, mut s) = tables(&["a", "b"]);
+    let files = || disk.files().into_iter().filter(|n| n.starts_with("table-")).collect::<Vec<_>>();
+    let before = files();
+    s.append("a", &ints(&[3, 4])).unwrap();
+    s.replace_rows("a", &[0..1, 3..4], &ints(&[5])).unwrap();
+    let rules = Rules { keys: vec![Key { name: "k".into(), columns: vec!["i".into()], primary: true }], ..Rules::default() };
+    let keyed = |t: &Table| t.clone().with_rules(rules.clone());
+    // Together with a change of another table, then under another name, whose old place a third one takes.
+    let t = keyed(s.database().table("a").unwrap());
+    s.commit_with(&[change("b", vec![1..2], &[])], vec![("a".into(), Some(t.into()))]).unwrap();
+    assert_eq!((files(), disk.content("MANIFEST")[8]), (before.clone(), 3));
+    s.append("a", &ints(&[6])).unwrap();
+    let (a, b) = (s.database().table("a").unwrap().clone(), s.database().table("b").unwrap().clone());
+    s.commit_with(&[], vec![("a".into(), Some(b.into())), ("b".into(), None), ("c".into(), Some(a.into()))]).unwrap();
+    assert_eq!(files(), before);
+    s.append("c", &ints(&[7])).unwrap();
+    s.append("a", &ints(&[8])).unwrap();
+    let want = content(s.database());
+    drop(s);
+    let mut s = disk.open().unwrap();
+    assert_eq!(content(s.database()), want);
+    assert_eq!(s.database().table("c").unwrap().rules().map(|r| &**r), Some(&rules));
+    assert_eq!((s.database().table("c").unwrap().rows(), s.database().table("a").unwrap().rows()), (6, 3));
+    // While a checkpoint is open, which has the old rules in its new files.
+    let mut open = s.begin_checkpoint().unwrap().unwrap();
+    open.write().unwrap();
+    let t = s.database().table("c").unwrap().clone().with_rules(Rules::default());
+    s.commit_with(&[], vec![("c".into(), None), ("d".into(), Some(t.into()))]).unwrap();
+    s.append("d", &ints(&[9])).unwrap();
+    let want = content(s.database());
+    s.finish_checkpoint(open).unwrap();
+    assert_eq!(content(s.database()), want);
+    s.checkpoint().unwrap();
+    // Without rules the older format is back.
+    assert_eq!((content(s.database()), disk.content("MANIFEST")[8]), (want.clone(), 2));
     drop(s);
     assert_eq!(content(disk.open().unwrap().database()), want);
 }

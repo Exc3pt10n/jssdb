@@ -6,7 +6,7 @@ use crate::parser::{self, File, IfExists, Of};
 use crate::{Res, schema_of};
 use jssdb_jqir::Catalog;
 use jssdb_storage::{Column, Database, Table};
-use jssdb_types::{Error, Result, Schema};
+use jssdb_types::{Error, Result, Schema, Value};
 
 /// A compiled statement that loads a file.
 #[derive(Clone, Debug, PartialEq)]
@@ -14,6 +14,8 @@ pub struct Load {
     pub table: String,
     pub file: File,
     into: Into,
+    /// The defaults of the table, by column.
+    defaults: Vec<(String, Value)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,12 +39,13 @@ pub enum Loaded {
 pub(crate) fn compile_copy(c: parser::Copy, catalog: &dyn Catalog) -> Res<Load> {
     let parser::Copy { table, pos, file } = c;
     let schema = schema_of(catalog, &table, pos)?;
-    Ok(Load { into: Into::Existing(schema.clone()), table, file })
+    let defaults = catalog.rules(&table).map_or(vec![], |r| r.defaults.clone());
+    Ok(Load { into: Into::Existing(schema.clone()), table, file, defaults })
 }
 
 pub(crate) fn compile_new(table: String, pos: usize, e: IfExists, file: File, catalog: &dyn Catalog) -> Res<Load> {
     crate::define::may_create(pos, &table, Of::Table, e, catalog)?;
-    Ok(Load { table, file, into: Into::New(e) })
+    Ok(Load { table, file, into: Into::New(e), defaults: vec![] })
 }
 
 impl Load {
@@ -54,13 +57,17 @@ impl Load {
         }
     }
 
+    fn default_of(&self, column: &str) -> &Value {
+        self.defaults.iter().find(|(c, _)| c == column).map_or(&Value::Null, |(_, v)| v)
+    }
+
     /// Whether the file has to be read at all.
     pub fn is_needed(&self, db: &Database) -> bool {
         self.into != Into::New(IfExists::Keep) || db.table(&self.table).is_none()
     }
 
     /// Give the content of the file the columns of the table, in their order. Columns that the file
-    /// lacks become NULL. Fails if it has others, or other types.
+    /// lacks get their default, or NULL. Fails if it has others, or other types.
     pub fn fit(&self, content: Table) -> Result<Table> {
         let mut content = content;
         let Some(schema) = self.types() else {
@@ -82,7 +89,7 @@ impl Load {
         for f in &schema.fields {
             columns.push(match content.schema().index_of(&f.name) {
                 Some(i) => content.columns()[i].clone(),
-                None => Column::nulls(f.ty, content.rows())?,
+                None => Column::same(f.ty, self.default_of(&f.name), content.rows())?,
             });
         }
         // Checks NOT NULL.

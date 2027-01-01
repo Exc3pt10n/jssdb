@@ -526,7 +526,7 @@ impl Table {
             let origin = Origin::new(source.clone(), i, rows, f.nullable, added, gone.clone());
             (origin.len() == self.rows).then(|| c.moved_to(origin))
         });
-        Some(Table { schema: self.schema.clone(), columns: columns.collect::<Option<_>>()?, rows: self.rows })
+        Some(Table { schema: self.schema.clone(), columns: columns.collect::<Option<_>>()?, rows: self.rows, rules: self.rules.clone() })
     }
 }
 

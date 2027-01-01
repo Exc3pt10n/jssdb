@@ -78,7 +78,11 @@ fn a_snapshot_has_what_was_there_when_it_was_taken() {
 fn damage_gets_into_no_copy() {
     let (disk, mut r) = (Sim::new(1), Rng(6));
     let (mut s, mut model) = (disk.open().unwrap(), Database::default());
-    for _ in 0..12 {
+    // What a history leaves depends on chance, and here there has to be a log.
+    for n in 0.. {
+        if n >= 12 && s.log_bytes() > 0 {
+            break;
+        }
         let o = op(&mut r, &model, 12);
         o.run(&mut s).unwrap();
         o.model(&mut model);

@@ -4,15 +4,16 @@
 use crate::change::{LogEntry, put_ranges, ranges};
 use crate::dir::Dir;
 use crate::format::{BLOCK, Bytes, Layout, check_size, corrupt, crc32c};
-use crate::format::{put_string, read_columns, total_size, write_column};
+use crate::format::{put_list, put_string, put_value, read_columns, total_size, write_column};
 use crate::piece::write_packed;
 use crate::recover::{Recovered, Remains, recover};
 use crate::{Error, MANIFEST, MANIFEST_COPY, MANIFEST_TMP, Result, VERSION, log};
 use jssdb_storage::Table;
-use jssdb_types::{DataType, Field, Meaning, Schema, View, decimal};
+use jssdb_types::{Check, DataType, Field, Foreign, Key, Meaning, Rules, Schema, View, decimal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Of a manifest that describes compressed columns.
 const VERSION_PACKED: u32 = 2;
@@ -21,6 +22,8 @@ const VERSION_PACKED: u32 = 2;
 const VERSION_SECTIONS: u32 = 3;
 /// A section with the views: their number, and for each its name, its text and the names of its columns.
 const VIEWS: u8 = 1;
+/// A section with the rules of tables: their number, and for each the name of the table and the four lists of `Rules`.
+const RULES: u8 = 2;
 const MAGIC: &[u8; 8] = b"JSSDBMAN";
 /// Marks the table id of a log entry that removes rows. Builds from before there were such
 /// entries take it for an unknown table and refuse the log.
@@ -67,6 +70,8 @@ pub(crate) struct Entry {
     pub layouts: Vec<Layout>,
     /// Checksum of each `BLOCK` of the file.
     pub blocks: Vec<u32>,
+    /// Those of the table, which are not in its file.
+    pub rules: Option<Arc<Rules>>,
 }
 
 #[derive(Clone)]
@@ -139,7 +144,7 @@ impl Entry {
         w.flush()?;
         let blocks = w.blocks;
         file.sync()?;
-        Ok(Entry { id, schema: table.schema().clone(), rows: table.rows() as u64, layouts, blocks })
+        Ok(Entry { id, schema: table.schema().clone(), rows: table.rows() as u64, layouts, blocks, rules: table.rules().cloned() })
     }
 
     /// The size that the file must have, if its description makes sense.
@@ -175,6 +180,16 @@ impl Entry {
     }
 }
 
+/// Whether all columns that rules name are there, and the defaults have their types. Later code relies on it.
+pub fn fit(rules: &Rules, schema: &Schema) -> bool {
+    let type_of = |c: &String| schema.index_of(c).map(|i| schema.fields[i].ty);
+    let lists = || rules.keys.iter().map(|k| &k.columns).chain(rules.foreign.iter().map(|f| &f.columns));
+    !rules.is_empty()
+        && lists().all(|l| !l.is_empty() && l.iter().all(|c| type_of(c).is_some()))
+        && rules.defaults.iter().all(|(c, v)| v.data_type().is_some() && type_of(c) == v.data_type())
+        && rules.foreign.iter().all(|f| f.columns.len() == f.to.len())
+}
+
 impl Manifest {
     /// An id for a new file.
     pub fn new_id(&mut self) -> u64 {
@@ -190,10 +205,14 @@ impl Manifest {
     /// The lowest format version that can hold this.
     pub fn version(&self) -> u32 {
         match self.is_packed() {
-            _ if !self.views.is_empty() => VERSION_SECTIONS,
+            _ if !self.views.is_empty() || self.has_rules() => VERSION_SECTIONS,
             true => VERSION_PACKED,
             false => VERSION,
         }
+    }
+
+    fn has_rules(&self) -> bool {
+        self.tables.values().any(|t| t.rules.is_some())
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -216,7 +235,13 @@ impl Manifest {
             }
         }
         if self.version() >= VERSION_SECTIONS {
-            let sections = [(VIEWS, self.views_section())];
+            let mut sections = Vec::new();
+            if !self.views.is_empty() {
+                sections.push((VIEWS, self.views_section()));
+            }
+            if self.has_rules() {
+                sections.push((RULES, self.rules_section()));
+            }
             b.extend((sections.len() as u64).to_le_bytes());
             for (kind, content) in sections {
                 b.push(kind);
@@ -237,6 +262,60 @@ impl Manifest {
             v.columns.iter().for_each(|c| put_string(&mut b, c));
         }
         b
+    }
+
+    fn rules_section(&self) -> Vec<u8> {
+        let with: Vec<_> = self.tables.iter().filter_map(|(n, t)| Some((n, t.rules.as_deref()?))).collect();
+        let mut b = (with.len() as u64).to_le_bytes().to_vec();
+        for (table, r) in with {
+            put_string(&mut b, table);
+            put_list(&mut b, &r.defaults, |b, (c, v)| {
+                put_string(b, c);
+                put_value(b, v);
+            });
+            put_list(&mut b, &r.checks, |b, c| {
+                put_string(b, &c.name);
+                put_string(b, &c.sql);
+            });
+            put_list(&mut b, &r.keys, |b, k| {
+                put_string(b, &k.name);
+                b.push(k.primary.into());
+                put_list(b, &k.columns, |b, c| put_string(b, c));
+            });
+            put_list(&mut b, &r.foreign, |b, f| {
+                put_string(b, &f.name);
+                put_string(b, &f.table);
+                put_list(b, &f.columns, |b, c| put_string(b, c));
+                put_list(b, &f.to, |b, c| put_string(b, c));
+            });
+        }
+        b
+    }
+
+    fn read_rules(b: &mut Bytes, tables: &mut BTreeMap<String, Entry>) -> Result<()> {
+        for _ in 0..b.u64()? {
+            let table = b.string()?;
+            let Some(entry) = tables.get_mut(&table).filter(|t| t.rules.is_none()) else {
+                return corrupt("rules without a table");
+            };
+            let rules = Rules {
+                defaults: b.list(|b| Ok((b.string()?, b.value()?)))?,
+                checks: b.list(|b| Ok(Check { name: b.string()?, sql: b.string()? }))?,
+                keys: b.list(|b| {
+                    let (name, primary) = (b.string()?, b.u8()?);
+                    if primary > 1 {
+                        return corrupt("invalid key");
+                    }
+                    Ok(Key { name, primary: primary == 1, columns: b.list(Bytes::string)? })
+                })?,
+                foreign: b.list(|b| Ok(Foreign { name: b.string()?, table: b.string()?, columns: b.list(Bytes::string)?, to: b.list(Bytes::string)? }))?,
+            };
+            if !fit(&rules, &entry.schema) {
+                return corrupt("rules that do not fit their table");
+            }
+            entry.rules = Some(rules.into());
+        }
+        Ok(())
     }
 
     fn read_views(b: &mut Bytes, tables: &BTreeMap<String, Entry>) -> Result<BTreeMap<String, View>> {
@@ -283,7 +362,7 @@ impl Manifest {
                 fields.push(Field::new(name, ty, nullable == 1).meaning(meaning));
                 layouts.push(Layout::get(&mut b, ty, version >= VERSION_PACKED)?);
             }
-            let entry = Entry { id, schema: Schema::new(fields), rows, layouts, blocks };
+            let entry = Entry { id, schema: Schema::new(fields), rows, layouts, blocks, rules: None };
             if !ids.insert(id) || tables.insert(name, entry).is_some() {
                 return corrupt("duplicate table");
             }
@@ -295,6 +374,7 @@ impl Manifest {
                 let mut section = Bytes(b.take(len)?);
                 match kind {
                     VIEWS => views = Manifest::read_views(&mut section, &tables)?,
+                    RULES => Manifest::read_rules(&mut section, &mut tables)?,
                     _ => return corrupt("unknown section"),
                 }
                 if !section.0.is_empty() {

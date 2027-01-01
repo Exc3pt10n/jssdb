@@ -568,6 +568,9 @@ impl Store {
         out.table.remove(&change::in_memory(&change::renumber(&gone, &out.lost))).map_err(format::damaged)?;
         out.lost = change::renumber(&out.lost, &gone);
         out.columns.iter_mut().for_each(|(_, lost)| *lost = change::renumber(lost, &gone));
+        if let Some(rules) = entry.rules.as_ref().filter(|_| chosen.len() == fields.len()) {
+            out.table = out.table.with_rules(rules.clone());
+        }
         Ok(out)
     }
 
@@ -709,6 +712,10 @@ impl Store {
             if table.is_none() {
                 self.must_exist(name)?;
             }
+            // A manifest that says otherwise is refused as damaged.
+            if let Some(Object::Table(t)) = table && t.rules().is_some_and(|r| !manifest::fit(r, t.schema())) {
+                return Err(Error::Rejected(format!("the rules of table '{name}' do not fit its columns")));
+            }
         }
         // Rows that are too many for the log go into a new file, together with those that are there already.
         let (large, small): (Vec<_>, Vec<_>) = changes.iter().partition(|c| self.is_too_large(&c.removed, &c.added));
@@ -729,13 +736,20 @@ impl Store {
         if switches.is_empty() {
             return self.change(&changes);
         }
+        let kept = self.keeping_files(&switches);
         let (next, log) = self.write_files(|s, next| {
             for (name, object) in &switches {
                 next.tables.remove(name);
                 next.views.remove(name);
                 match object {
                     Some(Object::Table(t)) => {
-                        let entry = Entry::write(&*s.dir, next.new_id(), t, s.piecewise())?;
+                        let entry = match kept.get(name) {
+                            Some(old) => {
+                                let (schema, rules) = (t.schema().clone(), t.rules().cloned());
+                                Entry { schema, rules, ..s.manifest.tables[old].clone() }
+                            }
+                            None => Entry::write(&*s.dir, next.new_id(), t, s.piecewise())?,
+                        };
                         next.tables.insert(name.clone(), entry);
                     }
                     Some(Object::View(v)) => drop(next.views.insert(name.clone(), v.clone())),
@@ -753,9 +767,15 @@ impl Store {
                 s.note(entry);
             }
             s.apply(&changes);
+            // Their entries in the log go by the file, which now is that of another name.
+            let logged: Vec<_> = kept.iter().filter_map(|(new, old)| Some((new.clone(), *s.logged.get(old)?))).collect();
+            for (name, _) in &switches {
+                s.logged.remove(name);
+            }
+            s.logged.extend(logged);
             for (name, object) in switches {
-                s.logged.remove(&name);
                 let object = object.map(|o| match o {
+                    Object::Table(t) if kept.contains_key(&name) => t.into(),
                     Object::Table(t) => file::moved(&*s.dir, &name, &s.manifest.tables[&name], &t, None).into(),
                     view => view,
                 });
@@ -763,6 +783,26 @@ impl Store {
             }
             Ok(())
         })
+    }
+
+    /// The new tables that have the rows of one that they take the place of, or that loses its name to them, with the name of that
+    /// one. Only names, rules or nothing at all are different, so its file and its entries in the log stay good.
+    ///
+    /// None while there is a checkpoint, which knows its tables by name and has old names and rules in its new files.
+    fn keeping_files(&self, switches: &[(String, Option<Object>)]) -> BTreeMap<String, String> {
+        let mut kept = BTreeMap::new();
+        if self.is_checkpoint_open() {
+            return kept;
+        }
+        let mut free: Vec<&str> = switches.iter().map(|(n, _)| n.as_str()).filter(|n| self.db.table(n).is_some()).collect();
+        for (name, object) in switches {
+            let Some(Object::Table(t)) = object else { continue };
+            // No two tables may share a file.
+            if let Some(i) = free.iter().position(|old| self.db.table(old).is_some_and(|old| t.has_columns_of(old))) {
+                kept.insert(name.clone(), free.remove(i).to_string());
+            }
+        }
+        kept
     }
 
     /// Write a log with all entries of the present one and another for `changes`, which is returned, too.

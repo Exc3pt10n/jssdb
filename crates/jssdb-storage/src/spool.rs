@@ -490,11 +490,19 @@ impl Column {
 
     /// A column with nothing but NULLs, which takes no memory if there are many.
     pub fn nulls(ty: DataType, rows: usize) -> Result<Column> {
+        Column::same(ty, &Value::Null, rows)
+    }
+
+    /// A column with the same value in every row, which takes no memory if there are many.
+    pub fn same(ty: DataType, v: &Value, rows: usize) -> Result<Column> {
+        if v.data_type().is_some_and(|t| t != ty) {
+            return Err(jssdb_types::Error::Storage(format!("a value of another type than {ty}")));
+        }
         if rows <= ZONE_ROWS {
-            return Ok(same(ty, &Value::Null, rows));
+            return Ok(same(ty, v, rows));
         }
         let schema = Schema::new(vec![Field::new("nulls", ty, true)]);
-        let table = Pieced::table(schema, vec![Pieces::new(ty, vec![Place::Same(ty, Value::Null, rows)], true)])?;
+        let table = Pieced::table(schema, vec![Pieces::new(ty, vec![Place::Same(ty, v.clone(), rows)], true)])?;
         Ok(table.columns()[0].clone())
     }
 

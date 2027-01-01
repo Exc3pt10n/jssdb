@@ -8,12 +8,13 @@ Noch in Arbeit.
 
 **Vor dem Update**
 
-- Eine Datenbank, in der jemand eine View anlegt, wechselt auf Format 3. 0.2.0 kann sie dann nicht mehr öffnen. Der Stand davor bleibt im Ordner `datenbank/format-2`. Ohne Views ändert sich das Format nicht.
+- Eine Datenbank, in der jemand eine View, einen Schlüssel, eine Bedingung oder einen Vorgabewert anlegt, wechselt auf Format 3. 0.2.0 kann sie dann nicht mehr öffnen. Der Stand davor bleibt im Ordner `datenbank/format-2`. Wer nichts davon nutzt, bei dem ändert sich das Format nicht. Die Anwendungen der Plattform nutzen es nicht.
 
 **Neu**
 
 - Views in SQL: `CREATE VIEW` speichert eine Abfrage unter einem Namen, der sich lesen lässt wie eine Tabelle. Auch Programme, die über PostgreSQL verbunden sind, sehen sie.
 - Tabellen in SQL ändern: `ALTER TABLE` fügt Spalten hinzu, entfernt sie, benennt sie um oder gibt ihnen einen anderen Typ.
+- Regeln für Tabellen in SQL: `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK` und `DEFAULT`. Was gegen sie verstößt, wird nicht gespeichert, auch wenn mehrere gleichzeitig schreiben.
 
 ## 0.2.0
 

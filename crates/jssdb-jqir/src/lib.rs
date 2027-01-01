@@ -12,7 +12,7 @@ pub use text::{parse, print};
 pub use textfn::{Like, MAX_PAD, MAX_REGEXES, Replace, Slots, TextFn, lower, pad, substring, upper};
 pub use validate::{ValidatedPlan, expr_field, node_schema, node_width, validate};
 
-use jssdb_types::{DataType, Meaning, Reading, Rounding, Schema, Value, View};
+use jssdb_types::{DataType, Meaning, Reading, Rounding, Rules, Schema, Value, View};
 
 pub const JQIR_VERSION: u32 = 1;
 /// Hard limits applied to untrusted input before anything is executed.
@@ -25,6 +25,10 @@ pub trait Catalog {
     fn table_schema(&self, name: &str) -> Option<&Schema>;
     /// The view of this name. Only what makes plans needs to know: a plan reads the tables behind it. No table has the same name.
     fn view(&self, _name: &str) -> Option<&View> {
+        None
+    }
+    /// What a table demands of its rows, if anything.
+    fn rules(&self, _table: &str) -> Option<&Rules> {
         None
     }
     /// No sum over some of the rows of an i64 column is larger, whatever its sign. `None` if

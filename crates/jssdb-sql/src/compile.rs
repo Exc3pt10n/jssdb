@@ -1671,6 +1671,7 @@ impl Compiler<'_> {
                 let expr = Expr::Literal(ty.unwrap_or(Type::Int64).data(), v.clone());
                 Bound { expr, ty, fallible: false, size, param: None }
             }
+            Kind::Default => return unsupported(pos, "DEFAULT as a part of an expression"),
             Kind::Param(n, types) => {
                 let b = literal(Value::Null);
                 match types.get(*n) {

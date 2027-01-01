@@ -327,3 +327,85 @@ fn tables_are_altered() {
     s.shutdown();
     check(&start(&disk, Options::default()));
 }
+
+#[test]
+fn rules_hold_for_every_way_to_write() {
+    let disk = disk();
+    let s = start(&disk, Options::default());
+    let (mut a, mut b) = (Client::new(&s), Client::new(&s));
+    for (q, done) in [
+        ("CREATE TABLE p (id BIGINT PRIMARY KEY, name TEXT DEFAULT 'none' UNIQUE)", "DONE 0 created"),
+        ("CREATE TABLE c (id BIGINT REFERENCES p, n BIGINT DEFAULT 1 CHECK (n > 0))", "DONE 0 created"),
+        ("INSERT INTO p (id) VALUES (1)", "DONE 1 inserted"),
+        ("INSERT INTO c (id) VALUES (1), (NULL)", "DONE 2 inserted"),
+    ] {
+        assert_eq!(a.sql(q), [done], "{q}");
+    }
+    let check = |c: &mut Client| {
+        for (q, m) in [
+            ("INSERT INTO p VALUES (1, 'x')", "primary key 'p_pkey'"),
+            ("INSERT INTO p (id) VALUES (2)", "unique constraint 'p_name_key'"),
+            ("INSERT INTO c VALUES (2, 2)", "foreign key 'c_id_fkey'"),
+            ("UPDATE c SET n = n - 1", "check constraint 'c_n_check'"),
+            ("DELETE FROM p", "rows of 'c' still refer to (id) = (1) of 'p'"),
+            ("DROP TABLE p", "foreign key"),
+        ] {
+            let r = c.sql(q);
+            assert!(r[0].starts_with("ERROR execution") && r[0].contains(m), "{q}\n{r:?}");
+        }
+        assert_eq!(c.sql("SELECT count(*) AS n FROM p")[1], "ROW 1");
+        assert_eq!(c.sql("SELECT count(*) AS n, sum(n) AS m FROM c")[1], "ROW 2\t2");
+    };
+    check(&mut b);
+    // What a transaction has written counts for it, and what it has dropped does not.
+    for q in ["BEGIN", "INSERT INTO p VALUES (2, 'two')", "INSERT INTO c VALUES (2, 2)", "DELETE FROM c WHERE id = 1", "DELETE FROM p WHERE id = 1", "ALTER TABLE p RENAME TO q"] {
+        let r = a.sql(q);
+        assert!(r[0].starts_with("DONE"), "{q}\n{r:?}");
+    }
+    let r = a.sql("INSERT INTO c VALUES (1, 1)");
+    assert!(r[0].contains("'q' has no row with (id) = (1)"), "{r:?}");
+    a.sql("ROLLBACK");
+    s.shutdown();
+    let s = start(&disk, Options::default());
+    check(&mut Client::new(&s));
+}
+
+/// Each of the two transactions is fine on its own, but not both, although they write different rows or tables.
+#[test]
+fn rules_are_checked_again_with_what_others_have_stored() {
+    let s = start(&disk(), Options::default());
+    let (mut a, mut b) = (Client::new(&s), Client::new(&s));
+    let fresh = ["DROP TABLE IF EXISTS c", "DROP TABLE IF EXISTS d", "DROP TABLE IF EXISTS p", "CREATE TABLE p (id BIGINT PRIMARY KEY)", "CREATE TABLE c (id BIGINT REFERENCES p)", "INSERT INTO p VALUES (1), (2)", "INSERT INTO c VALUES (1)"];
+    for (mine, others, fits) in [
+        ("INSERT INTO p VALUES (3)", "INSERT INTO p VALUES (3)", false),
+        ("INSERT INTO p VALUES (3)", "INSERT INTO p VALUES (4)", true),
+        ("INSERT INTO p VALUES (3)", "UPDATE p SET id = 3 WHERE id = 2", false),
+        ("INSERT INTO c VALUES (2)", "DELETE FROM p WHERE id = 2", false),
+        ("DELETE FROM p WHERE id = 2", "INSERT INTO c VALUES (2)", false),
+        ("DELETE FROM p WHERE id = 2", "INSERT INTO c VALUES (1)", true),
+        ("DELETE FROM p WHERE id = 2", "CREATE TABLE d (id BIGINT REFERENCES p)", true),
+        ("CREATE TABLE d (id BIGINT REFERENCES p)", "DELETE FROM p WHERE id = 2", true),
+        ("CREATE TABLE d (id BIGINT REFERENCES p)", "DROP TABLE p CASCADE", false),
+        ("ALTER TABLE c DROP CONSTRAINT c_id_fkey, ADD CONSTRAINT x CHECK (id < 2)", "INSERT INTO c VALUES (2)", false),
+        ("INSERT INTO c VALUES (2)", "ALTER TABLE c ADD CHECK (id < 2)", false),
+        ("ALTER TABLE p ADD CHECK (id > 0)", "INSERT INTO c VALUES (2)", true),
+        ("ALTER TABLE p ADD CHECK (id > 0)", "INSERT INTO p VALUES (-2)", false),
+    ] {
+        for q in fresh {
+            let r = b.sql(q);
+            assert!(r[0].starts_with("DONE"), "{q}\n{r:?}");
+        }
+        assert_eq!(a.sql("BEGIN"), ["DONE 0 begun"]);
+        for (c, q) in [(&mut a, mine), (&mut b, others)] {
+            let r = c.sql(q);
+            assert!(r[0].starts_with("DONE"), "{q}\n{r:?}");
+        }
+        let r = a.sql("COMMIT");
+        assert!(r[0].starts_with(if fits { "DONE" } else { "ERROR conflict" }), "{mine}, {others}: {r:?}");
+    }
+    // A new table with rows that refer to those that are gone.
+    for q in fresh { b.sql(q); }
+    for q in ["BEGIN", "CREATE TABLE d (id BIGINT REFERENCES p)", "INSERT INTO d VALUES (2)"] { a.sql(q); }
+    assert_eq!(b.sql("DELETE FROM p WHERE id = 2"), ["DONE 1 deleted"]);
+    assert_error(&a.sql("COMMIT"), "conflict");
+}

@@ -738,3 +738,18 @@ fn views() {
     assert_eq!(c.sql("DROP TABLE t CASCADE")[0], "DROP TABLE");
     assert_eq!(c.sql("SELECT count(*) FROM pg_views WHERE schemaname = 'public'")[1], "row 0");
 }
+
+#[test]
+fn violations_have_the_codes_of_postgres() {
+    let s = start("violations", Options::default());
+    let mut c = Client::new(&s);
+    assert_eq!(c.sql("CREATE TABLE p (id BIGINT PRIMARY KEY, u BIGINT UNIQUE, n BIGINT DEFAULT 1 CHECK (n > 0)); CREATE TABLE c (id BIGINT REFERENCES p); INSERT INTO p VALUES (1, 1, DEFAULT); INSERT INTO c VALUES (1)")[3], "INSERT 0 1");
+    for (sql, state) in [
+        ("INSERT INTO p VALUES (1, 2, 1)", "23505"), ("INSERT INTO p VALUES (2, 1, 1)", "23505"), ("INSERT INTO p VALUES (2, 2, 0)", "23514"),
+        ("INSERT INTO c VALUES (2)", "23503"), ("DELETE FROM p", "23503"), ("INSERT INTO p (u) VALUES (3)", "23502"),
+        ("DROP TABLE p", "2BP01"), ("ALTER TABLE p DROP id", "2BP01"),
+    ] {
+        let r = c.sql(sql);
+        assert!(r[0].starts_with(&format!("ERROR {state}")), "{sql}\n{r:?}");
+    }
+}

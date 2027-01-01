@@ -143,12 +143,12 @@ The crate `jssdb-persist` keeps tables in a directory. Queries work on columns i
 
 | File | Content |
 |---|---|
-| `MANIFEST` | format version, and per table: name, schema, row count, representation of each column, block checksums, file id; also the [views](#views-and-format-version-3) |
+| `MANIFEST` | format version, and per table: name, schema, row count, representation of each column, block checksums, file id; also the [views, defaults and constraints](#views-constraints-and-format-version-3) |
 | `MANIFEST.copy` | the same bytes, for [recovering](#recovering-a-database); never read to open the database |
 | `table-N.dat` | the columns of one table, [compressed](#compressed-table-files), with or without a dictionary; never modified |
 | `log-N.wal` | rows added, deleted and changed since the last checkpoint |
 | `format-1` | the database as it was before it changed to [format version 2](#compressed-table-files), if it is that old |
-| `format-2` | the database as it was before it changed to [format version 3](#views-and-format-version-3), if it did |
+| `format-2` | the database as it was before it changed to [format version 3](#views-constraints-and-format-version-3), if it did |
 | `LOCK` | locked while the directory is open |
 
 Checksums are CRC-32C: one per MiB of a table file, one for the manifest, and one each for
@@ -259,13 +259,19 @@ A query on a column that stays in the file finds the zones there and reads only 
 
 [Measurements](performance-results.md#compressed-table-files).
 
-### Views and format version 3
+### Views, constraints and format version 3
 
 A [view](sql.md#views) is a name, a text and names for its columns. The manifest holds all views, because creating one must take effect together
 with changes of tables. They stand in a section behind the tables: a number for the kind, the length and the content.
 
-- **The manifest says 3 only while it has such a section.** A database without views stays at version 1 or 2, and 0.2 opens it. So whoever uses nothing
-  new can go back to the old program as before. When the last view is dropped, the next manifest is one of version 2 again.
+[Defaults and constraints](sql.md#defaults-and-constraints) stand in another one, with the name of their table. A default is a value, and the condition of a `CHECK` is a text. What names
+a column that is not there is refused, both when it is written and when it is read.
+
+**A table whose columns stay the same keeps its file** and its entries in the log when it gets other constraints or another name. Only the manifest is new then. That is not done
+while a [checkpoint](#database-directory) is open, because its new files belong to the old names.
+
+- **The manifest says 3 only while it has such a section.** A database without views, defaults and constraints stays at version 1 or 2, and 0.2 opens it. So whoever uses nothing
+  new can go back to the old program as before. When the last of them is dropped, the next manifest is one of version 2 again.
 - **Programs up to 0.2 refuse version 3** with `unsupported storage format version 3` and change nothing. Unknown sections are refused, too.
 - **The way back** is that of [version 2](#compressed-table-files): before the first manifest of version 3, the state is kept in `format-2`, or in `format-1`
   if it still was one of version 1. An older folder of that name is replaced.
@@ -347,7 +353,7 @@ The unit of atomicity is one call: `create_table`, `replace_table`, `drop_table`
 - After a panic while memory changes, the handle refuses writes for good. Reopening helps.
 
 A `Store` itself knows no transactions over several calls. The [server](server.md#transactions) builds them on `commit_with`,
-with snapshot isolation. Constraints other than types and NOT NULL do not exist. One `Store` may have the
+with snapshot isolation. It also does not check [keys and conditions](sql.md#defaults-and-constraints), but only keeps them: whoever calls it asks `check_changes` first. One `Store` may have the
 directory open; readers in other processes are locked out too.
 
 ### What the platform provides

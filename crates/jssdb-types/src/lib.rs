@@ -362,6 +362,60 @@ impl Schema {
     }
 }
 
+/// What a table demands of its rows besides types and NOT NULL, and what it puts where nothing is given. Columns go by name.
+/// Every name of a check, key or foreign key is there once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rules {
+    /// The value of a column that gets none. Others get NULL.
+    pub defaults: Vec<(String, Value)>,
+    pub checks: Vec<Check>,
+    pub keys: Vec<Key>,
+    pub foreign: Vec<Foreign>,
+}
+
+/// A condition that must not be false for any row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    /// On the columns of the table, without its name.
+    pub sql: String,
+}
+
+/// Columns whose values together are there only once. A row with a NULL in one of them is not counted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub primary: bool,
+}
+
+/// Columns whose values together must be those of a row in another table, or NULL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Foreign {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub table: String,
+    /// The columns of a key there, in the order of `columns`.
+    pub to: Vec<String>,
+}
+
+impl Rules {
+    pub fn is_empty(&self) -> bool {
+        self.defaults.is_empty() && !self.has_constraints()
+    }
+    pub fn has_constraints(&self) -> bool {
+        !(self.checks.is_empty() && self.keys.is_empty() && self.foreign.is_empty())
+    }
+    pub fn default_of(&self, column: &str) -> Option<&Value> {
+        self.defaults.iter().find(|(c, _)| c == column).map(|(_, v)| v)
+    }
+    /// The names of all constraints.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let (checks, keys) = (self.checks.iter().map(|c| &*c.name), self.keys.iter().map(|k| &*k.name));
+        checks.chain(keys).chain(self.foreign.iter().map(|f| &*f.name))
+    }
+}
+
 /// A query with a name, which can be read like a table. It is stored as text and compiled anew wherever it is used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {

@@ -91,7 +91,7 @@ fn views_keep_what_they_need() {
     }
     change(&mut d, "ALTER TABLE m DROP r, ADD s TEXT").unwrap();
     assert_eq!(jssdb_sql::view_fields("all_of", &d).unwrap().len(), 3);
-    let Defined::Altered(_, None, views) = change(&mut d, "ALTER TABLE m DROP p CASCADE").unwrap() else { panic!() };
+    let Defined::Altered(_, None, views, _) = change(&mut d, "ALTER TABLE m DROP p CASCADE").unwrap() else { panic!() };
     assert_eq!(views, ["v", "w"]);
     assert_eq!(d.views().map(|(n, _)| n).collect::<Vec<_>>(), ["all_of"]);
 }
@@ -116,7 +116,7 @@ fn mistakes() {
         ("ALTER TABLE m ALTER id TYPE BIGINT USING nope + 1", Semantic, "unknown column 'nope'"),
         ("ALTER TABLE m ALTER id TYPE BIGINT USING sum(id)", Semantic, ""),
         ("ALTER TABLE m ALTER id", Syntax, ""),
-        ("ALTER TABLE m ADD PRIMARY KEY (id)", Unsupported, "PRIMARY"),
+        
         ("ALTER VIEW v RENAME TO w", Unsupported, "ALTER VIEW"),
         ("ALTER INDEX v RENAME TO w", Unsupported, "ALTER INDEX"),
     ] {

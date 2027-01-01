@@ -5,7 +5,7 @@ use crate::data::{Rng, check_derived, dump, encoded, noise, rows, special_tables
 use crate::sim::Sim;
 use jssdb_persist::{Change, Error, crc32c};
 use jssdb_storage::{Column, Object, Table};
-use jssdb_types::{DataType, Field, Schema, Value, View};
+use jssdb_types::{Check, DataType, Field, Foreign, Key, Rules, Schema, Value, View};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -41,6 +41,16 @@ fn sample() -> (Sim, Vec<String>) {
     s.create_table("gone", table(&mut r, 9)).unwrap();
     let view = |sql: &str, columns: &[&str]| Some(Object::View(View { sql: sql.into(), columns: columns.iter().map(|c| c.to_string()).collect() }));
     s.commit_with(&[], vec![("view".into(), view("SELECT 1 FROM full", &[])), ("other view".into(), view("SELECT * FROM view", &["ä", "b"]))]).unwrap();
+    let fields: Vec<_> = s.database().table("full").unwrap().schema().fields.iter().map(|f| f.name.clone()).collect();
+    let key = |name: &str, n: usize, primary| Key { name: name.into(), columns: fields[..n].to_vec(), primary };
+    let rules = Rules {
+        defaults: vec![("f64".into(), Value::Float64(-0.0)), ("utf8".into(), Value::Utf8("ä".into()))],
+        checks: vec![Check { name: "check".into(), sql: "x > 'ü'".into() }],
+        keys: vec![key("one", 1, true), key("two", 2, false)],
+        foreign: vec![Foreign { name: "foreign".into(), columns: fields[..1].to_vec(), table: "mixed".into(), to: fields[1..2].to_vec() }],
+    };
+    let t = s.database().table("full").unwrap().clone().with_rules(rules);
+    s.commit_with(&[], vec![("full".into(), Some(t.into()))]).unwrap();
     for name in ["mixed", "gone", "mixed encoded", "full encoded", "empty", "mixed"] {
         let fields = s.database().table(name).unwrap().schema().fields.clone();
         let batch = Table::from_rows(fields.clone(), &rows(&mut r, &fields, 5)).unwrap();

@@ -78,14 +78,14 @@ Tables can be written as `public.name`, but there are no other schemas.
 ## INSERT
 
 ```
-INSERT INTO table [(column, ...)] VALUES (expr, ...), ...
+INSERT INTO table [(column, ...)] VALUES (expr | DEFAULT, ...), ...
 INSERT INTO table [(column, ...)] SELECT ...
 ```
 
 `jssdb sql "INSERT INTO t ..." --data DIR` adds rows to a stored table, all or none, also if the machine crashes: they
 are one [append](storage-design.md) to the log. A server accepts it [if told to](server.md#writing). Tables from `--table` can only be read.
 
-- Columns that are not named become NULL. If one cannot be NULL, that is an error.
+- Columns that are not named get their [default](#defaults-and-constraints), or NULL. If one cannot be NULL, that is an error.
 - A value is converted as by `CAST` to the type of its column. A decimal with more places than the column has is rounded;
   what would lose decimal places, such as f64 to i64, is an error without a written `CAST` or `ROUND`, and so is a text for a number, where DuckDB rounds. In `VALUES`, a literal such as `0.5` or
   `'2020-02-29'` fits a decimal or a date. In a `SELECT` it is an f64 or a text, so write `DATE '2020-02-29'`.
@@ -93,7 +93,7 @@ are one [append](storage-design.md) to the log. A server accepts it [if told to]
 - Rows are stored in the order of `ORDER BY`, if there is one. Sorting by a column that is often filtered makes that
   filter [faster](storage-design.md).
 - If anything fails, such as a division by zero, nothing is added.
-- Not possible: `DEFAULT`, `RETURNING`, `ON CONFLICT`, and subqueries in `VALUES`.
+- Not possible: `DEFAULT VALUES`, `RETURNING`, `ON CONFLICT`, and subqueries in `VALUES`.
 
 Programs call `compile_statement`, let `Insert::prepare` compute the rows and pass them to `Store::append`. The memory
 limit holds for the query, but the rows are not counted once it has returned them.
@@ -128,7 +128,7 @@ the new rows are not counted. [What it costs](storage-design.md#deleting-and-cha
 ## CREATE TABLE and DROP TABLE
 
 ```
-CREATE [OR REPLACE] TABLE [IF NOT EXISTS] table (column type [NOT NULL | NULL], ...)
+CREATE [OR REPLACE] TABLE [IF NOT EXISTS] table (column type [NOT NULL | NULL] [DEFAULT expr] [constraint ...], ... [, constraint, ...])
 CREATE [OR REPLACE] TABLE [IF NOT EXISTS] table AS SELECT ...
 DROP TABLE [IF EXISTS] table [CASCADE | RESTRICT]
 ```
@@ -145,32 +145,76 @@ crashes. DIR must exist, but may be empty. A server accepts these statements [if
 - `IF NOT EXISTS` does not run the query if there is such a table, whatever its columns.
 - A table that a [view](#views) needs is only dropped with `CASCADE`, and the view with it. It is not replaced by one without the
   columns that the view reads.
-- Not possible: keys, `DEFAULT`, `CHECK` and other constraints, temporary tables, and columns together with `AS`.
+- What stands behind a column or after all columns is described under [defaults and constraints](#defaults-and-constraints).
+- Not possible: temporary tables, and columns together with `AS`.
 
 Programs call `compile_statement`, let `Define::prepare` compute the table and pass it to `Store::switch_tables`. The memory
 limit holds for the query, but the rows are not counted once it has returned them.
+
+## Defaults and constraints
+
+```
+column type [DEFAULT expr] [[CONSTRAINT name] PRIMARY KEY | UNIQUE | CHECK (condition) | REFERENCES table [(column)]] ...
+
+[CONSTRAINT name] PRIMARY KEY (column, ...)
+                  UNIQUE (column, ...)
+                  CHECK (condition)
+                  FOREIGN KEY (column, ...) REFERENCES table [(column, ...)]
+```
+
+```sql
+CREATE TABLE orders (
+  id BIGINT PRIMARY KEY,
+  customer BIGINT NOT NULL REFERENCES customers,
+  state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'sent', 'paid')),
+  ordered DATE, sent DATE, CHECK (sent >= ordered)
+)
+```
+
+**A statement that would leave a row that breaks a rule changes nothing** and names the constraint. What counts is the state after the whole statement,
+so `SET id = id + 1` works for a primary key. In a transaction every statement is checked, and the whole again [at `COMMIT`](server.md#transactions) if others
+have stored something meanwhile.
+
+- **`DEFAULT`** is what a column gets that `INSERT` or the file of a [`COPY`](#copy) does not name. It is **one value, computed when the table is created**. So there is no number that
+  counts up and no time of the insert.
+- **`CHECK`** is violated by rows for which the condition is false, not by NULL. It may use all columns of the row, but no subqueries, aggregates and window functions.
+- **`UNIQUE`** allows any number of rows with NULL in one of its columns. `PRIMARY KEY` allows none, and there is one for each table at most.
+- **`FOREIGN KEY`**: each row with no NULL in the columns needs a row with these values in the other table, in columns that are its primary key or `UNIQUE`. Without names,
+  the primary key is meant. As long as rows refer to another one, that cannot be deleted or get another key. `ON DELETE` and `ON UPDATE` can only say `NO ACTION` or `RESTRICT`, which mean the same.
+- A constraint without a name gets that of PostgreSQL: `orders_pkey`, `orders_customer_fkey`, `orders_state_check`, and `t_a_b_key` for `UNIQUE (a, b)`.
+- A table that another one refers to is only dropped with `CASCADE`, which drops the foreign key and leaves the other table. The same goes for its key.
+- `CREATE TABLE ... AS SELECT` has no constraints. Add them with [`ALTER TABLE`](#alter-table).
+- **What it costs:** there is no index. Each statement looks for the changed keys in the whole column and skips the parts whose smallest and largest value rule them out. One
+  row inserted into a table of 5,000,000 rows with a primary key, a foreign key and a `CHECK` took 1 ms instead of 0.3 in the cloud. So insert many rows with one statement.
+- `jssdb append` and `jssdb drop` obey constraints, too, and `jssdb import` does not replace a table that has any. The tables of the [platform](platform.md) have rules of their own instead.
+- Not possible: `DEFERRABLE`, `NOT VALID`, `MATCH FULL`, `EXCLUDE`, generated columns and sequences, and `DOUBLE` in a key.
 
 ## ALTER TABLE
 
 ```
 ALTER TABLE [IF EXISTS] table step, ...
 
-step: ADD [COLUMN] [IF NOT EXISTS] column type [NOT NULL]
+step: ADD [COLUMN] [IF NOT EXISTS] column type [NOT NULL] [DEFAULT expr] [constraint ...]
       DROP [COLUMN] [IF EXISTS] column [CASCADE | RESTRICT]
       RENAME [COLUMN] column TO name
       ALTER [COLUMN] column [SET DATA] TYPE type [USING expr]
       ALTER [COLUMN] column SET NOT NULL | DROP NOT NULL
+      ALTER [COLUMN] column SET DEFAULT expr | DROP DEFAULT
+      ADD constraint
+      DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT]
       RENAME TO name
 ```
 
 All steps take effect together or not at all, each on what the one before it has made. `IF EXISTS` and `IF NOT EXISTS` skip what does not fit.
 
-- A new column has NULL in every row, so it can only be `NOT NULL` if the table is empty.
+- A new column has its default in every row, or NULL. So without a default it can only be `NOT NULL` if the table is empty.
+- A new [constraint](#defaults-and-constraints) is checked with all rows. Another default applies to later rows only.
+- A column that a constraint uses is only dropped with `CASCADE`, and the constraint with it. A new name for a column or table is put into all constraints, also those of other tables.
 - **Another type** converts the values as [`INSERT`](#insert) does: what would lose decimal places, or make a number of a text, needs `USING` with a
   written `CAST` or `ROUND`, such as `ALTER p TYPE BIGINT USING CAST(ROUND(p) AS BIGINT)`. The expression sees the table as it was before the
   statement. If one value does not fit, nothing is changed.
-- **The whole table is written anew**, even if only a name changes, as by `CREATE OR REPLACE TABLE`. Others read the old one meanwhile, and writes wait.
-  After a new type the rows may be stored in another order.
+- **If columns are added, dropped or get another type, the whole table is written anew**, as by `CREATE OR REPLACE TABLE`, and mostly also for `SET NOT NULL`. Others read the
+  old one meanwhile, and writes wait. Names, defaults and constraints are changed without writing rows. After a new type the rows may be stored in another order.
 - A [view](#views) that needs what is dropped or renamed makes the statement fail. `DROP ... CASCADE` drops it, too. Views are not rewritten for a new name.
 - Not possible: `SET SCHEMA`, `SET STATISTICS` and other settings of PostgreSQL, and `ALTER VIEW`.
 
@@ -195,7 +239,7 @@ costs nothing when tables change and takes the time of its query whenever it is 
 - A filter on a view reaches its tables, as far as it does for a subquery in `FROM`.
 - Not possible: `MATERIALIZED`, `TEMPORARY`, `WITH CHECK OPTION`, parameters, and `ALTER VIEW`.
 
-A database with views has [format version 3](storage-design.md#views-and-format-version-3), which programs up to 0.2 refuse.
+A database with views, defaults or constraints has [format version 3](storage-design.md#views-constraints-and-format-version-3), which programs up to 0.2 refuse.
 
 ## COPY
 
@@ -212,7 +256,7 @@ of the file. `jssdb sql "COPY ..." --data DIR` reads any file that its user can 
 
 - Without `FORMAT`, a file is Parquet if its name ends in `.parquet` or its content begins like that, and CSV otherwise.
 - **The first line of a CSV file names the columns**, unless there is `HEADER FALSE`. In PostgreSQL it is the other way round.
-- `COPY` finds columns by name, in any order. Those that the file lacks become NULL, and a name that the table does not have is an error.
+- `COPY` finds columns by name, in any order. Those that the file lacks get their [default](#defaults-and-constraints), or NULL, and a name that the table does not have is an error.
   Without a header, the file must have all columns of the table in their order.
 - **Types come from the table**, so a CSV header needs only names. If it has [types](storage-design.md#loading-csv) as in `id:i64`, or the file is
   Parquet, they must be those of the table. Nothing is converted.

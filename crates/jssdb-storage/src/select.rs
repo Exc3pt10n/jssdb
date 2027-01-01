@@ -178,11 +178,11 @@ impl Table {
         if rows == 0 {
             // Nobody needs to know the values for that.
             let columns = self.columns.iter().map(|c| if c.is_loaded() { c.select(kept, 0, 0, None) } else { Column::empty(c.ty) });
-            return Ok(Table { schema: self.schema.clone(), columns: columns.collect(), rows });
+            return Ok(Table { schema: self.schema.clone(), columns: columns.collect(), rows, rules: None });
         }
         self.load()?;
         let columns = self.columns.iter().map(|c| c.select(kept, rows, 0, None)).collect();
-        Ok(Table { schema: self.schema.clone(), columns, rows })
+        Ok(Table { schema: self.schema.clone(), columns, rows, rules: None })
     }
 
     /// Like `select`, but columns that are not loaded stay so. Of these only the rows are read.

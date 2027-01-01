@@ -190,7 +190,8 @@ impl Table {
     pub fn append(&mut self, more: &Table) -> Result<()> {
         self.check_append(more)?;
         if more.is_elsewhere() {
-            *self = self.followed_by(more)?;
+            let new = self.followed_by(more)?;
+            *self = Table { rules: self.rules.take(), ..new };
             return Ok(());
         }
         let threads = if self.columns.iter().all(|c| !c.is_loaded() || c.has_room(more.rows)) { 1 } else { self.copy_threads() };

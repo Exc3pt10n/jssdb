@@ -12,6 +12,7 @@ mod lexer;
 mod load;
 mod params;
 mod parser;
+mod rules;
 mod types;
 
 pub use change::{Change, Replacement};
@@ -21,6 +22,7 @@ pub use insert::Insert;
 pub use load::{Load, Loaded};
 pub use parser::{File, Format};
 pub use params::ParamType;
+pub use rules::{Delta, check_changes, check_foreign, concerned};
 
 use jssdb_jqir::{Catalog, Plan};
 use jssdb_storage::Table;
