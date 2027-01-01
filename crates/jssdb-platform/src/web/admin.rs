@@ -22,9 +22,8 @@ use crate::users::{User, WRONG, guarded, user_name};
 use crate::watch;
 use jssdb_storage::Database;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{PoisonError, mpsc};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 /// All addresses of the administration begin so.
 pub const PATH: &str = "/api/verwaltung/";
@@ -102,18 +101,26 @@ struct Found {
     points: (PathBuf, Vec<i64>),
 }
 
-/// Set while somebody waits for the folder with backups, so that one that hangs takes only one thread.
-static LOOKING: AtomicBool = AtomicBool::new(false);
+/// True while somebody looks into the folder with backups. Others wait for their turn, so that a folder that
+/// hangs keeps only one thread for good.
+static LOOKING: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 fn look(root: PathBuf, into: PathBuf) -> Result<Found, String> {
     let busy = || "der Ordner für Sicherungen antwortet nicht".to_string();
-    if LOOKING.swap(true, Ordering::SeqCst) {
-        return Err(format!("{}, oder gerade sieht schon jemand nach", busy()));
+    let until = Instant::now() + PATIENCE;
+    let (looking, free) = &LOOKING;
+    let (mut taken, _) = free.wait_timeout_while(looking.lock().unwrap_or_else(PoisonError::into_inner), PATIENCE, |taken| *taken)
+        .unwrap_or_else(PoisonError::into_inner);
+    if *taken {
+        return Err(busy());
     }
+    *taken = true;
+    drop(taken);
     struct Done;
     impl Drop for Done {
         fn drop(&mut self) {
-            LOOKING.store(false, Ordering::SeqCst);
+            *LOOKING.0.lock().unwrap_or_else(PoisonError::into_inner) = false;
+            LOOKING.1.notify_one();
         }
     }
     let done = Done;
@@ -128,7 +135,7 @@ fn look(root: PathBuf, into: PathBuf) -> Result<Found, String> {
         let _ = send.send(find());
     };
     std::thread::Builder::new().spawn(work).map_err(|e| e.to_string())?;
-    found.recv_timeout(PATIENCE).unwrap_or_else(|_| Err(busy()))
+    found.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap_or_else(|_| Err(busy()))
 }
 
 impl Web {

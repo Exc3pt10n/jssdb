@@ -225,6 +225,15 @@ fn backups_and_the_state_are_shown() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert!(backups.contains(r#""kopien":[["laden-"#) && backups.contains(r#""reihe":"laden-laufend","zeitpunkte":1"#), "{backups}");
+    // Pages of several people ask at the same moment, and everybody gets an answer.
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| for _ in 0..10 {
+                let same = p.list(&chef, "sicherungen");
+                assert!(same.contains(r#""kopien":[["laden-"#), "{same}");
+            });
+        }
+    });
     let state = p.list(&chef, "zustand");
     assert!(state.contains(r#"["Dateien der Datenbank","#) && state.contains(&format!(r#""version":"{}""#, env!("CARGO_PKG_VERSION"))), "{state}");
     assert!(p.list(&chef, "staende").contains("Kein Transportweg eingerichtet"));
