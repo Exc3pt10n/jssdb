@@ -41,7 +41,7 @@ use std::path::PathBuf;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// Each open page asks every few seconds, and an overview for all its tiles at once. Most systems let
 /// a program have 1,024 files and connections open, and the tables need some of them.
@@ -160,6 +160,8 @@ struct Web {
     summing: Mutex<()>,
     /// Held during a run, so that there is one at a time.
     running: Mutex<()>,
+    /// Held while test data are put together.
+    fetching: Mutex<()>,
     /// Held while the log is folded into the table files. Who waits for it must not have `app`.
     folding: Mutex<()>,
     /// The run that is under way, for others to look at. Not those that only ask for new rows.
@@ -195,7 +197,7 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let cache = jssdb_hardware::memory().map_or(usize::MAX, |b| usize::try_from(b / 2).unwrap_or(usize::MAX));
     let sessions = Sessions::new().map_err(invalid)?;
     let gate = Gate::new(std::thread::available_parallelism().map_or(2, usize::from));
-    let web = Arc::new(Web { app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let web = Arc::new(Web { app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -717,16 +719,22 @@ impl Web {
 
     /// Say what test data would contain, or send them if whoever asks agrees to that.
     fn test_data(&self, r: &Request, user: &str) -> Result<String, String> {
+        // They take much memory.
+        let _alone = match self.fetching.try_lock() {
+            Err(TryLockError::WouldBlock) => return Err("gerade holt schon jemand Testdaten. Versuch es gleich noch einmal".into()),
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Ok(alone) => alone,
+        };
         let (p, db) = {
             let app = self.app();
             (app.project.clone(), app.store.database().clone())
         };
-        let taken = testdata::take(&p, &db, &testdata::secret(&p.root)?)?;
-        drop(db);
+        let secret = testdata::secret(&p.root)?;
+        let taken = testdata::take(&p, &db, &secret)?;
         let print = taken.print(&p);
         let Some(agreed) = r.value("zustimmung") else {
             return Ok(format!(
-                "Das würde der Server schicken, höchstens {} Zeilen je Tabelle:\n{}Ersetzte Werte sind in allen Tabellen dieselben. Werte, die im Modell stehen, bleiben. \
+                "Das würde der Server schicken, höchstens {} Zeilen je Tabelle:\n{}Ersetzte Werte sind überall dieselben, wo das Modell sie verbindet. Werte, die im Modell stehen, bleiben. \
                  Planwerte, Nutzer und Protokoll kommen nicht mit.\nZum Holen denselben Befehl mit: --ja {print}", taken.limit(), taken.describe()));
         };
         if agreed != print {
@@ -734,9 +742,10 @@ impl Web {
         }
         let access = p.root.join("zugang");
         let text = format!("Testdaten geholt, {} Zeilen\n{}", taken.rows(), taken.describe());
+        let data = taken.to_json()?;
         // What cannot be written down does not leave.
         crate::users::guarded(&access, || protocol::note(&access, user, "daten", &text))?;
-        Ok(taken.to_json())
+        Ok(data)
     }
 
     fn converse(&self, stream: &TcpStream) {

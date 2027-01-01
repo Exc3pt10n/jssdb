@@ -926,6 +926,12 @@ impl Checker<'_> {
                 }
             }
         }
+        // Test data are parts of all tables, whatever the rest of the role says.
+        let limit = [("bereich", p.area(crate::uses::What::Role.folder(), name).is_some()), ("werte", !r.values.is_empty()), ("verborgen", !r.hidden.is_empty())];
+        if let Some((limit, _)) = limit.iter().find(|l| r.test_data && l.1) {
+            self.problem(&file, r.line, format!("'testdaten: ja' passt nicht zu '{limit}': Testdaten kommen aus allen Tabellen, mit allen Kennzahlen. \
+                Gib das Recht einer eigenen Rolle ohne Einschränkungen"));
+        }
         // Whoever hides something should not be wrong about its name.
         let computed = p.reports.values().flat_map(|r| r.computed.iter().map(|c| c.name.clone()));
         let figures: Vec<String> = p.views.keys().flat_map(|v| p.view_columns(v).measures).chain(computed).collect();

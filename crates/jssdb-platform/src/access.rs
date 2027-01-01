@@ -77,7 +77,7 @@ impl<'a> Rights<'a> {
     pub fn test_data(&self) -> bool {
         match self {
             Rights::Everything => true,
-            Rights::Roles(roles) => roles.iter().any(|r| r.0.test_data),
+            Rights::Roles(roles) => roles.iter().any(|r| r.0.test_data && r.0.hidden.is_empty() && r.0.values.is_empty()),
         }
     }
 

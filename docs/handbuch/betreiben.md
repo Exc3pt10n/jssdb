@@ -132,7 +132,7 @@ jssdb app testdaten verkauf https://server.firma.de --nutzer chef --ja 4fe5192e8
 
 Danach sind alle Tabellen und Berichte auf dem PC neu berechnet. **Was dort vorher in den Rohdaten stand, ist ersetzt.** `jssdb app testdaten verkauf` zeigt, welche Tabellen Testdaten sind, und mit `--loeschen` lädt das Projekt wieder aus seinen eigenen Quellen.
 
-- **Namen, Texte und Nummern** werden durch erfundene ersetzt, in allen Tabellen durch dieselben. Aufträge finden also weiter ihren Kunden.
+- **Namen, Texte und Nummern** werden durch erfundene ersetzt, überall durch dieselben, wo das Modell sie verbindet. Aufträge finden also weiter ihren Kunden.
 - **Beträge und Mengen** werden verfälscht. Reihenfolge und Größe stimmen ungefähr, die Zahlen nicht.
 - **Unverändert** bleiben Tage, an denen etwas gebucht wurde, und Werte, die im Modell selbst stehen, etwa die Region in einer Rolle. Von Tagen, die nur etwas beschreiben, wie ein Geburtsdatum, bleibt das Jahr.
 - **Nicht dabei** sind Planwerte, Nutzer und das Protokoll.
@@ -148,9 +148,9 @@ tabellen:
   kunden_roh: {bemerkung: leer}
 ```
 
-Holen darf die Daten, wer die Rolle `alles` hat oder eine mit `testdaten: ja`. Jede Abholung steht im Protokoll des Servers.
+Holen darf die Daten, wer die Rolle `alles` hat oder eine mit `testdaten: ja`. Diese Rolle darf keine Einschränkungen wie `werte` oder `verborgen` haben, denn Testdaten kommen aus allen Tabellen. Jede Abholung steht im Protokoll des Servers.
 
-**Das ist kein vollständiger Schutz.** Wer eure Firma kennt, kann den größten Kunden vielleicht an der Zahl seiner Aufträge erkennen. Behandle Testdaten deshalb weiter als vertraulich, und lies die Vorschau, bevor du sie zum ersten Mal holst.
+**Das ist kein vollständiger Schutz.** Wer eure Firma kennt, kann den größten Kunden vielleicht an der Zahl seiner Aufträge erkennen. Und wer einen Wert kennt, etwa das eigene Gehalt, kann die übrigen ungefähr ausrechnen. Solche Spalten setzt du besser auf `leer`. Behandle Testdaten deshalb weiter als vertraulich, und lies die Vorschau, bevor du sie zum ersten Mal holst.
 
 ## Ladeläufe überwachen
 

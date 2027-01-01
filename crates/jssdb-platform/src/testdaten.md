@@ -4,7 +4,7 @@ Läuft das Projekt auf einem Server, kommt von dort ein Ausschnitt der echten Da
 
 - Holen darf nur der Nutzer selbst: `jssdb app testdaten . https://SERVER --nutzer NAME` zeigt, was käme, und mit `--ja STAND` kommt es. Das Passwort gehört nie in den Chat.
 - `jssdb app testdaten .` zeigt, welche Tabellen hier Testdaten sind. Solange sie das sind, liest `ausfuehren` ihre Dateien und Datenbanken nicht. `--loeschen` macht es rückgängig, frag vorher.
-- Namen und Nummern sind erfunden, Beträge verfälscht. Nenn dem Nutzer Zahlen aus Testdaten nie als echte. Schlüssel passen in allen Tabellen zusammen.
+- Namen und Nummern sind erfunden, Beträge verfälscht. Nenn dem Nutzer Zahlen aus Testdaten nie als echte. Schlüssel passen zusammen, wo das Modell sie verbindet: gleiches Merkmal oder ein Join. Für einen ganz neuen Join zwischen Rohdaten muss das Modell erst ausgeliefert und neu geholt werden.
 - Zeigt ein Bericht mit Testdaten weniger als erwartet, vergleicht das Modell vielleicht nach Größe oder Anfang, etwa `konto BETWEEN 5000 AND 6999`. Ersetzte Werte passen dann nicht. Schreib in SQL keine ersetzten Werte aus den Testdaten, die gibt es auf dem Server nicht.
 
 Regeln stehen in `testdaten.yaml` im Projekt, alles darin ist freiwillig:

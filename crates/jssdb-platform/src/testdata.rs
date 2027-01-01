@@ -5,7 +5,8 @@
 
 use crate::build::{CHECKSUM, DELIVERY, checksum, table_schema};
 use crate::check::{broken_sql, view_query};
-use crate::database::{Looks, Origins, Places, looks, origins};
+use crate::database::{Looks, Origins, Places, Shared, looks, origins, shared};
+use crate::hierarchy::{NODE, PARENT};
 use crate::model::{Field, Grant, Guard, Item, Kind, Limit, Problem, Project, Source, TestRules, Type, hint};
 use crate::replace::Replacer;
 use crate::steps::ranges;
@@ -39,11 +40,59 @@ struct Fed {
     more: bool,
 }
 
+/// Columns, `Merkmale` and `Kennzahlen` that share their values. Only within a group are equal
+/// values replaced by equal ones. If all columns were alike, a running number in one of them would be a
+/// key to all others.
+#[derive(Default)]
+struct Groups(BTreeMap<String, String>);
+
+fn column(table: &str, name: &str) -> String {
+    format!("feld {table}.{name}")
+}
+
+fn figure(name: &str) -> String {
+    format!("kennzahl {name}")
+}
+
+fn meaning(name: &str) -> String {
+    format!("merkmal {name}")
+}
+
+impl Groups {
+    fn of(&self, node: &str) -> String {
+        let mut at = node;
+        while let Some(next) = self.0.get(at) {
+            at = next;
+        }
+        at.into()
+    }
+
+    fn link(&mut self, a: &str, b: &str) {
+        let (a, b) = (self.of(a), self.of(b));
+        // The name of a group does not depend on the order in which it came together.
+        if a != b {
+            self.0.insert(a.clone().max(b.clone()), a.min(b));
+        }
+    }
+
+    fn all(&mut self, places: &Places) {
+        let mut nodes = places.iter().map(|(t, c)| column(t, c));
+        if let Some(first) = nodes.next() {
+            nodes.for_each(|n| self.link(&first, &n));
+        }
+    }
+}
+
 /// What the model does with all columns.
 struct Usage {
     fed: BTreeMap<(String, String), Fed>,
-    /// Values that stand in the model, written as in a delivery.
-    named: Vec<String>,
+    groups: Groups,
+    /// Values that stand in the model, written as in a delivery, and what they are values of.
+    named: Vec<(String, String)>,
+    /// `Merkmale` that some tables have as a whole.
+    whole: BTreeSet<String>,
+    /// `Merkmale` that are put together from others, or cut out of them, each time with these columns.
+    built: BTreeMap<String, BTreeMap<String, Places>>,
     /// Columns that the model looks into, and where they go.
     inside: Places,
     /// `Merkmale` with limits from one value to another.
@@ -52,12 +101,17 @@ struct Usage {
 
 impl Usage {
     fn of(p: &Project) -> Usage {
-        let mut u = Usage { fed: BTreeMap::new(), named: Vec::new(), inside: Places::new(), ranged: BTreeSet::new() };
+        let mut u = Usage { fed: BTreeMap::new(), groups: Groups::default(), named: Vec::new(), whole: BTreeSet::new(), built: BTreeMap::new(), inside: Places::new(), ranged: BTreeSet::new() };
+        u.connect(p);
         let db = p.empty_database();
         let masters: BTreeSet<&str> = p.traits.values().filter_map(|t| t.master.as_ref()).map(|m| m.0.as_str()).collect();
         for (name, t) in p.tables.iter().filter(|(_, t)| t.kind != Kind::Raw) {
             u.look(looks(&t.sql.1, &db), &db);
-            t.rules.iter().for_each(|r| u.look(looks(&broken_sql(name, r), &db), &db));
+            for sql in t.rules.iter().map(|r| broken_sql(name, r)) {
+                u.look(looks(&sql, &db), &db);
+                u.share(p, shared(&sql, &db), None);
+            }
+            u.share(p, shared(&t.sql.1, &db), Some(&|c| column(name, c)));
             let Some(found) = origins(&t.sql.1, &db) else { continue };
             let holds = |c: &str| t.valid.as_ref().is_some_and(|v| v.from.0 == c || v.to.0 == c);
             let about = |c: &str| masters.contains(name.as_str()) && t.attributes.iter().any(|a| a.0 == c) && !holds(c);
@@ -67,6 +121,7 @@ impl Usage {
         for q in p.views.values().filter_map(|v| v.query.as_ref()) {
             let sql = view_query(q, 0).unwrap_or_else(|_| q.sql.1.clone());
             u.look(looks(&sql, &db), &db);
+            u.share(p, shared(&sql, &db), Some(&|c| if q.measures.iter().any(|m| m.name == c) { figure(c) } else { meaning(p.base(c)) }));
             if let Some(found) = origins(&sql, &db) {
                 u.feed(p, &found, |_| false, |c| q.measures.iter().any(|m| m.name == c), None);
             }
@@ -76,20 +131,77 @@ impl Usage {
             let Some(fields) = crate::functions::fields(p, plan) else { continue };
             if let Ok((sql, db)) = crate::functions::example(f, plan, &fields, p.empty_database()) {
                 u.look(looks(&sql, &db), &db);
+                u.share(p, shared(&sql, &db), None);
+            }
+        }
+        // Columns that the model leaves out, but that are called like something it knows.
+        for (name, t) in p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw) {
+            for f in &t.fields {
+                let used = u.fed.get(&(name.clone(), f.name.clone())).is_some_and(|f| !f.traits.is_empty() || f.measures);
+                if !used && p.traits.contains_key(&f.name) {
+                    u.groups.link(&column(name, &f.name), &meaning(&f.name));
+                }
             }
         }
         u.limits(p);
         u
     }
 
+    /// What belongs together without any query saying so.
+    fn connect(&mut self, p: &Project) {
+        for (name, t) in p.tables.iter().filter(|(_, t)| t.kind != Kind::Raw) {
+            t.key.iter().chain(&t.attributes).for_each(|(c, _)| self.groups.link(&column(name, c), &meaning(p.base(c))));
+            t.fields.iter().for_each(|f| self.groups.link(&column(name, &f.name), &figure(&f.name)));
+        }
+        for (name, t) in &p.traits {
+            if let Some(a) = &t.attribute {
+                self.groups.link(&meaning(name), &meaning(&a.field.0));
+            }
+        }
+        for h in p.hierarchies.values() {
+            if let Source::Table(_) = h.source {
+                [NODE, PARENT].iter().for_each(|n| self.groups.link(&meaning(n), &meaning(&h.of.0)));
+            }
+        }
+        for r in p.rates.values() {
+            [&r.from.0, &r.to.0].iter().for_each(|c| self.groups.link(&column(&r.table.0, c), &meaning(p.base(&r.of.0))));
+        }
+    }
+
+    /// What a query says about it. `into` tells what its columns become.
+    fn share(&mut self, p: &Project, found: Option<Shared>, into: Option<&dyn Fn(&str) -> String>) {
+        let Some(found) = found else { return };
+        found.together.iter().for_each(|t| self.groups.all(t));
+        let Some(into) = into else { return };
+        for (name, made) in &found.columns {
+            for (t, c) in &made.copied {
+                self.groups.link(&column(t, c), &into(name));
+            }
+            if !p.traits.contains_key(name) {
+                continue;
+            }
+            if made.copied.iter().any(|(t, _)| p.tables.get(t).is_some_and(|t| t.kind == Kind::Raw)) {
+                self.whole.insert(name.clone());
+            }
+            if !made.built.is_empty() {
+                // Put together from equal parts in two tables, it is still the same in both.
+                made.built.iter().for_each(|(t, c)| self.groups.link(&column(t, c), &format!("teil {name}.{c}")));
+                let parts: BTreeSet<&str> = made.built.iter().map(|b| b.1.as_str()).collect();
+                self.built.entry(name.clone()).or_default().entry(parts.into_iter().collect::<Vec<_>>().join(", ")).or_default().extend(made.built.iter().cloned());
+            }
+        }
+    }
+
     fn look(&mut self, found: Option<Looks>, db: &Database) {
         let Some(found) = found else { return };
         self.inside.extend(found.inside);
-        let plain = |(t, c): &(String, String)| {
+        let plain = |(t, c): &&(String, String)| {
             db.table(t).and_then(|t| t.schema().fields.iter().find(|f| f.name == *c)).is_some_and(|f| matches!(Type::of(f), Type::TEXT | Type::INTEGER))
         };
         // Days and amounts are numbers here too, but no names.
-        self.named.extend(found.values.iter().filter(|(v, places)| *v != Value::Null && places.iter().any(plain)).map(|(v, _)| v.to_string()));
+        for (v, places) in found.values.iter().filter(|(v, _)| *v != Value::Null) {
+            self.named.extend(places.iter().filter(plain).map(|(t, c)| (column(t, c), v.to_string())));
+        }
     }
 
     fn feed(&mut self, p: &Project, found: &Origins, about: impl Fn(&str) -> bool, measure: impl Fn(&str) -> bool, order: Option<&str>) {
@@ -118,20 +230,24 @@ impl Usage {
         let lines = p.structures.values().flat_map(|s| s.limits());
         for (of, _, limit) in reports.chain(plannings).chain(tiles).chain(lines).chain(p.rates.values().flat_map(|r| &r.only)) {
             match limit {
-                Limit::Values(all) => self.named.extend(all.iter().map(|v| v.0.clone())),
+                Limit::Values(all) => self.named.extend(all.iter().map(|v| (meaning(p.base(of)), v.0.clone()))),
                 Limit::Range(..) => drop(self.ranged.insert(p.base(of).into())),
                 Limit::Period(_) => {}
             }
         }
-        self.named.extend(p.reports.values().filter_map(|r| r.convert.as_ref()).flat_map(|c| &c.to).map(|t| t.0.clone()));
-        for (_, grant) in p.roles.values().flat_map(|r| &r.values) {
-            if let Grant::These(all) = grant {
-                self.named.extend(all.iter().map(|v| v.0.clone()));
+        for c in p.reports.values().filter_map(|r| r.convert.as_ref()) {
+            if let Some(r) = p.rates.get(&c.rates.0) {
+                self.named.extend(c.to.iter().map(|t| (meaning(p.base(&r.of.0)), t.0.clone())));
             }
         }
-        for t in p.traits.values() {
+        for (of, grant) in p.roles.values().flat_map(|r| &r.values) {
+            if let Grant::These(all) = grant {
+                self.named.extend(all.iter().map(|v| (meaning(p.base(of)), v.0.clone())));
+            }
+        }
+        for (name, t) in &p.traits {
             if let Some(crate::allowed::Domain::Values(all)) = &t.allowed {
-                self.named.extend(all.iter().map(Value::to_string));
+                self.named.extend(all.iter().map(|v| (meaning(name), v.to_string())));
             }
         }
         fn items(all: &[Item], out: &mut Vec<String>) {
@@ -144,7 +260,9 @@ impl Usage {
         }
         for h in p.hierarchies.values() {
             if let Source::Items(all) = &h.source {
-                items(all, &mut self.named);
+                let mut found = Vec::new();
+                items(all, &mut found);
+                self.named.extend(found.into_iter().map(|v| (meaning(&h.of.0), v)));
             }
         }
     }
@@ -216,13 +334,17 @@ struct Part {
     name: String,
     /// Rows that the server has.
     all: usize,
+    /// Those that come along.
+    rows: Vec<Range<usize>>,
+    count: usize,
     fields: Vec<(Field, Guard)>,
-    /// With the number of the delivery in front.
-    rows: Vec<Vec<Value>>,
 }
 
-/// Everything that leaves the server, already protected.
-pub struct Taken {
+/// What leaves the server, and how it is protected.
+pub struct Taken<'a> {
+    db: &'a Database,
+    secret: &'a str,
+    usage: Usage,
     parts: Vec<Part>,
     hints: Vec<String>,
     limit: usize,
@@ -244,42 +366,50 @@ pub fn secret(root: &Path) -> Result<String, String> {
     })
 }
 
-/// Choose rows and protect them.
-pub fn take(p: &Project, db: &Database, secret: &str) -> Result<Taken, String> {
+/// Choose rows and how to protect them.
+pub fn take<'a>(p: &Project, db: &'a Database, secret: &'a str) -> Result<Taken<'a>, String> {
     let (rules, usage) = (&p.test_data, Usage::of(p));
-    let mut replacer = Replacer::new(secret, usage.named.iter().cloned());
     let limit = rules.most.unwrap_or(USUAL);
     let (mut parts, mut hints) = (Vec::new(), Vec::new());
     let mut looked = BTreeMap::<String, Vec<&str>>::new();
     for (name, t) in p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw) {
         let own = rules.tables.iter().find(|r| r.name == *name);
-        let stored = db.table(name).filter(|t| t.schema().index_of(DELIVERY).is_some());
+        let stored = stored(db, name);
         let all = stored.map_or(0, Stored::rows);
-        let mut rows = Vec::new();
-        if let Some(stored) = stored.filter(|_| !own.is_some_and(|r| r.without)) {
-            let chosen = choose(name, stored, rules, &usage, &replacer, limit)?;
-            rows = read(stored, &t.fields, &chosen)?;
-        }
-        let guard = |i: usize, f: &Field| {
-            let ruled = own.and_then(|r| r.fields.iter().find(|r| r.0 == f.name))
-                .or_else(|| rules.fields.iter().find(|r| r.0 == f.name))
-                .or_else(|| rules.fields.iter().find(|r| usage.means(&r.0, name, &f.name)));
-            ruled.map_or_else(|| usual(p, name, t.turn.as_ref().is_some_and(|t| t.field == f.name), f, &usage, rows.iter().map(|r| &r[i + 1])), |r| r.1)
+        let rows = match stored.filter(|_| !own.is_some_and(|r| r.without)) {
+            Some(stored) => choose(name, stored, rules, &usage, secret, limit)?,
+            None => Vec::new(),
         };
-        let fields: Vec<(Field, Guard)> = t.fields.iter().enumerate().map(|(i, f)| (f.clone(), guard(i, f))).collect();
-        for row in &mut rows {
-            for ((f, guard), v) in fields.iter().zip(&mut row[1..]) {
-                *v = protect(std::mem::replace(v, Value::Null), f.ty, *guard, &mut replacer);
+        let ruled: Vec<Option<Guard>> = t.fields.iter().map(|f| {
+            own.and_then(|r| r.fields.iter().find(|r| r.0 == f.name))
+                .or_else(|| rules.fields.iter().find(|r| r.0 == f.name))
+                .or_else(|| rules.fields.iter().find(|r| usage.means(&r.0, name, &f.name))).map(|r| r.1)
+        }).collect();
+        // Only texts and numbers can be something else than their type says.
+        let open: Vec<usize> = (0..t.fields.len()).filter(|i| ruled[*i].is_none() && matches!(t.fields[*i].ty, Type::TEXT | Type::INTEGER)).collect();
+        let mut seen: Vec<Seen> = t.fields.iter().map(|_| Seen::default()).collect();
+        if let Some(stored) = stored.filter(|_| !open.is_empty()) {
+            let fields: Vec<Field> = open.iter().map(|i| t.fields[*i].clone()).collect();
+            for piece in pieces(&rows) {
+                let columns = read(stored, &fields, &piece)?;
+                for (i, c) in open.iter().zip(&columns[1..]) {
+                    c.iter().for_each(|c| (0..c.len()).for_each(|r| seen[*i].add(&c.get(r))));
+                }
             }
         }
+        let guard = |(i, f): (usize, &Field)| {
+            (f.clone(), ruled[i].unwrap_or_else(|| usual(p, name, t.turn.as_ref().is_some_and(|t| t.field == f.name), f, &usage, &seen[i])))
+        };
+        let fields: Vec<(Field, Guard)> = t.fields.iter().enumerate().map(guard).collect();
         for (f, _) in fields.iter().filter(|(f, g)| *g == Guard::Replace && usage.looks_into(name, &f.name)) {
             looked.entry(f.name.clone()).or_default().push(name);
         }
-        if all > limit && rows.len() == limit && rules.share.is_empty() {
+        let count = rows.iter().map(Range::len).sum();
+        if all > limit && count == limit && rules.share.is_empty() {
             hints.push(format!("Von {name} kommt nur jede {}. Zeile mit. Damit zusammenbleibt, was zusammengehört, nimm 'auswahl' in {}, etwa alle Zeilen von 10 % der Kunden",
                 all.div_ceil(limit), TestRules::FILE));
         }
-        parts.push(Part { name: name.clone(), all, fields, rows });
+        parts.push(Part { name: name.clone(), all, rows, count, fields });
     }
     if parts.iter().all(|t| t.rows.is_empty()) {
         return Err("auf dem Server sind keine Rohdaten, aus denen Testdaten entstehen könnten".into());
@@ -290,13 +420,50 @@ pub fn take(p: &Project, db: &Database, secret: &str) -> Result<Taken, String> {
             dann hilft 'offen' in {}", all.join(", "), TestRules::FILE));
     }
     hints.extend(torn(&parts, &usage));
-    Ok(Taken { parts, hints, limit })
+    hints.extend(apart(&parts, &usage));
+    Ok(Taken { db, secret, usage, parts, hints, limit })
+}
+
+/// The rows of a table that a run has loaded.
+fn stored<'a>(db: &'a Database, name: &str) -> Option<&'a Stored> {
+    db.table(name).filter(|t| t.schema().index_of(DELIVERY).is_some())
+}
+
+/// Ranges of rows in parts that are not too large to have them at once.
+fn pieces(rows: &[Range<usize>]) -> Vec<Vec<Range<usize>>> {
+    let (mut out, mut room) = (Vec::<Vec<Range<usize>>>::new(), 0);
+    for r in rows {
+        let mut r = r.clone();
+        while !r.is_empty() {
+            if room == 0 {
+                out.push(Vec::new());
+                room = PIECE;
+            }
+            let end = r.end.min(r.start + room);
+            room -= end - r.start;
+            out.last_mut().expect("there is one").push(r.start..end);
+            r.start = end;
+        }
+    }
+    out
+}
+
+/// `Merkmale` that one table has as a whole and another puts together from parts that are replaced.
+fn apart(parts: &[Part], usage: &Usage) -> Vec<String> {
+    let replaced: BTreeSet<String> = parts.iter().filter(|p| p.count > 0)
+        .flat_map(|p| p.fields.iter().filter(|f| f.1 == Guard::Replace).map(|f| usage.groups.of(&column(&p.name, &f.0.name)))).collect();
+    let hit = |ways: &BTreeMap<String, Places>| ways.values().flatten().any(|(t, c)| replaced.contains(&usage.groups.of(&column(t, c))));
+    usage.built.iter().filter(|(t, ways)| ways.len() + usize::from(usage.whole.contains(*t)) > 1 && hit(ways)).map(|(t, ways)| {
+        let ways: Vec<_> = ways.keys().map(|w| format!("aus {w}")).chain(usage.whole.contains(t).then(|| "fertig aus den Rohdaten".into())).collect();
+        format!("'{t}' entsteht einmal {}. Ersetzt passt das nicht mehr zusammen. Ist es nicht vertraulich, dann hilft 'offen' in {} für alle diese Felder",
+            ways.join(" und einmal "), TestRules::FILE)
+    }).collect()
 }
 
 /// `Merkmale` that come from several columns, of which only some are replaced.
 fn torn(parts: &[Part], usage: &Usage) -> Vec<String> {
     let mut by: BTreeMap<&str, BTreeMap<Guard, String>> = BTreeMap::new();
-    for part in parts.iter().filter(|p| !p.rows.is_empty()) {
+    for part in parts.iter().filter(|p| p.count > 0) {
         for (f, guard) in &part.fields {
             let fed = usage.fed.get(&(part.name.clone(), f.name.clone()));
             for (t, _) in fed.iter().flat_map(|f| &f.traits).filter(|t| *t.1) {
@@ -325,9 +492,9 @@ fn storage(e: jssdb_types::Error) -> String {
 }
 
 /// The rows that come along, in their order.
-fn choose(name: &str, t: &Stored, rules: &TestRules, usage: &Usage, replacer: &Replacer, limit: usize) -> Result<Vec<Range<usize>>, String> {
-    let columns: Vec<(usize, u32)> = t.schema().fields.iter().enumerate().filter_map(|(i, f)| {
-        rules.share.iter().find(|s| usage.means(&s.0, name, &f.name)).map(|s| (i, s.1))
+fn choose(name: &str, t: &Stored, rules: &TestRules, usage: &Usage, secret: &str, limit: usize) -> Result<Vec<Range<usize>>, String> {
+    let columns: Vec<(usize, u32, Replacer)> = t.schema().fields.iter().enumerate().filter_map(|(i, f)| {
+        rules.share.iter().find(|s| usage.means(&s.0, name, &f.name)).map(|s| (i, s.1, Replacer::group(secret, &format!("auswahl {}", s.0), [])))
     }).collect();
     let evenly = |n: usize| (0..limit.min(n)).map(move |i| if n <= limit { i } else { (i as u128 * n as u128 / limit as u128) as usize });
     if columns.is_empty() {
@@ -339,7 +506,7 @@ fn choose(name: &str, t: &Stored, rules: &TestRules, usage: &Usage, replacer: &R
         let piece = from..t.rows().min(from + PIECE);
         let read = t.read_rows(&which, std::slice::from_ref(&piece)).map_err(storage)?;
         // A row without a value belongs to none of those that are left out.
-        let wanted = |r: usize| columns.iter().zip(&read).all(|((_, percent), c)| match c.get(r) {
+        let wanted = |r: usize| columns.iter().zip(&read).all(|((_, percent, replacer), c)| match c.get(r) {
             Value::Null => true,
             v => replacer.chosen(&v.to_string(), *percent),
         });
@@ -348,15 +515,13 @@ fn choose(name: &str, t: &Stored, rules: &TestRules, usage: &Usage, replacer: &R
     Ok(ranges(evenly(kept.len()).map(|i| kept[i])))
 }
 
-/// The number of the delivery and the fields of the model. What the table lacks is empty.
-fn read(t: &Stored, fields: &[Field], rows: &[Range<usize>]) -> Result<Vec<Vec<Value>>, String> {
+/// The number of the delivery and the fields of the model. What the table lacks is `None`.
+fn read(t: &Stored, fields: &[Field], rows: &[Range<usize>]) -> Result<Vec<Option<Column>>, String> {
     let at = |name: &str, ty: Type| t.schema().fields.iter().position(|f| f.name == name && Type::of(f) == ty);
     let places: Vec<Option<usize>> = [at(DELIVERY, Type::INTEGER)].into_iter().chain(fields.iter().map(|f| at(&f.name, f.ty))).collect();
     let there: Vec<usize> = places.iter().flatten().copied().collect();
     let mut columns = t.read_rows(&there, rows).map_err(storage)?.into_iter();
-    let columns: Vec<Option<Column>> = places.iter().map(|p| p.and_then(|_| columns.next())).collect();
-    let count = rows.iter().map(Range::len).sum();
-    Ok((0..count).map(|r| columns.iter().map(|c| c.as_ref().map_or(Value::Null, |c| c.get(r))).collect()).collect())
+    Ok(places.iter().map(|p| p.and_then(|_| columns.next())).collect())
 }
 
 /// Days as systems write them, with the signs for the first of January in the same form.
@@ -385,24 +550,64 @@ fn timely(name: &str) -> bool {
     name.split('_').any(|w| ["tag", "day", "date", "zeit", "time"].contains(&w) || long.iter().any(|l| w.starts_with(l) || w.ends_with(l)))
 }
 
+/// Whether a name says that it is a birthday. That tells who somebody is, whatever the model does with it.
+fn of_birth(name: &str) -> bool {
+    name.contains("geburt") || name.contains("birth") || name.split('_').any(|w| ["geboren", "gebdat", "gbdat", "gebdatum", "gebtag"].contains(&w))
+}
+
+/// What all values of a column have in common.
+struct Seen {
+    any: bool,
+    days: bool,
+    periods: bool,
+    /// So long that a day must be written with signs in it.
+    long: bool,
+}
+
+impl Default for Seen {
+    fn default() -> Seen {
+        Seen { any: false, days: true, periods: true, long: true }
+    }
+}
+
+impl Seen {
+    fn add(&mut self, v: &Value) {
+        let text = match v {
+            // Most columns are no times, and then the rest need not be looked at.
+            _ if self.any && !self.days && !self.periods => return,
+            Value::Null => return,
+            v => v.to_string(),
+        };
+        let text = text.trim();
+        if text.bytes().all(|b| b == b'0') {
+            return;
+        }
+        self.any = true;
+        self.days &= day_in(text).is_some();
+        self.periods &= text.parse().is_ok_and(is_period);
+        self.long &= text.len() >= 10;
+    }
+}
+
 /// What happens to a column of which the model says nothing. In doubt it is replaced.
-fn usual<'a>(p: &Project, table: &str, turned: bool, f: &Field, usage: &Usage, values: impl Iterator<Item = &'a Value>) -> Guard {
+fn usual(p: &Project, table: &str, turned: bool, f: &Field, usage: &Usage, seen: &Seen) -> Guard {
     let nothing = Fed::default();
     let fed = usage.fed.get(&(table.into(), f.name.clone())).unwrap_or(&nothing);
     // What only describes a thing, such as the day of birth of somebody, or is used nowhere.
-    let day = if fed.more || fed.measures || fed.order { Guard::Open } else { Guard::Year };
+    let born = of_birth(&f.name) || fed.traits.keys().any(|t| of_birth(t));
+    let day = if !born && (fed.more || fed.measures || fed.order) { Guard::Open } else { Guard::Year };
     match (f.ty.ty, f.ty.meaning) {
         // The model says itself what stands there.
         _ if turned => Guard::Open,
+        // Such as a disability, of which nobody here knows anything.
+        (DataType::Bool, _) if !usage.fed.contains_key(&(table.into(), f.name.clone())) => Guard::Empty,
         (DataType::Bool, _) => Guard::Open,
         (DataType::Float64, _) | (_, Meaning::Decimal(_)) => Guard::Blur,
         (_, Meaning::Date | Meaning::Timestamp) => day,
         (DataType::Int64, _) if fed.traits.is_empty() && fed.measures => Guard::Blur,
         (DataType::Int64, _) if fed.traits.is_empty() && fed.order => Guard::Open,
         (ty, _) => {
-            let mut all: BTreeSet<String> = values.filter(|v| **v != Value::Null).map(|v| v.to_string().trim().to_string()).collect();
-            all.retain(|v| v.bytes().any(|b| b != b'0'));
-            if all.is_empty() {
+            if !seen.any {
                 return Guard::Replace;
             }
             let times = |t: &str| p.traits.get(t).is_some_and(|t| {
@@ -410,11 +615,11 @@ fn usual<'a>(p: &Project, table: &str, turned: bool, f: &Field, usage: &Usage, v
             });
             let known = timely(&f.name) || fed.traits.keys().any(|t| timely(t) || times(t));
             // A number of eight digits can look like a day by chance, but not with signs between them.
-            let written = ty == DataType::Utf8 && all.iter().all(|v| v.len() >= 10);
-            if (known || written) && all.iter().all(|v| day_in(v).is_some()) {
+            let written = ty == DataType::Utf8 && seen.long;
+            if (known || written) && seen.days {
                 return day;
             }
-            if known && all.iter().all(|v| v.parse().is_ok_and(is_period)) { Guard::Open } else { Guard::Replace }
+            if known && seen.periods { Guard::Open } else { Guard::Replace }
         }
     }
 }
@@ -453,9 +658,9 @@ fn protect(v: Value, ty: Type, guard: Guard, r: &mut Replacer) -> Value {
     }
 }
 
-impl Taken {
+impl Taken<'_> {
     pub fn rows(&self) -> usize {
-        self.parts.iter().map(|p| p.rows.len()).sum()
+        self.parts.iter().map(|p| p.count).sum()
     }
 
     /// How each column is protected, for people. The same until the model or the kind of data changes.
@@ -474,14 +679,20 @@ impl Taken {
 
     /// Tells whether data would be protected in the same way as in a preview.
     pub fn print(&self, p: &Project) -> String {
-        checksum(format!("{:?} {:?}", self.guards(), (&p.test_data.most, p.test_data.share.iter().map(|s| (&s.0, s.1)).collect::<Vec<_>>())).as_bytes())[..16].into()
+        let mut named: Vec<_> = self.usage.named.iter().map(|(of, v)| (self.usage.groups.of(of), v)).collect();
+        named.sort();
+        named.dedup();
+        // Also tables of which nothing came. Nobody has looked at what would come now.
+        let tables: Vec<_> = self.parts.iter().map(|p| (p.count > 0, p.fields.iter().map(|f| self.usage.groups.of(&column(&p.name, &f.0.name))).collect::<Vec<_>>())).collect();
+        let share: Vec<_> = p.test_data.share.iter().map(|s| (&s.0, s.1)).collect();
+        checksum(format!("{:?}", (self.guards(), p.test_data.most, share, tables, named)).as_bytes())[..16].into()
     }
 
     pub fn describe(&self) -> String {
         let mut out = String::new();
         for (part, (name, guards)) in self.parts.iter().zip(self.guards()) {
-            let _ = writeln!(out, "  {name}: {} von {} Zeilen", part.rows.len(), part.all);
-            if !part.rows.is_empty() {
+            let _ = writeln!(out, "  {name}: {} von {} Zeilen", part.count, part.all);
+            if part.count > 0 {
                 out += &guards;
             }
         }
@@ -495,20 +706,60 @@ impl Taken {
         self.limit
     }
 
-    pub fn to_json(&self) -> String {
-        let one = |v: &Value| match v {
-            Value::Null => Json::Null,
-            Value::Bool(b) => json!(b),
-            Value::Int64(n) => json!(n),
-            Value::Float64(n) => json!(n),
-            Value::Utf8(s) => json!(s),
-        };
-        let tables: Vec<Json> = self.parts.iter().map(|part| json!({
-            "name": part.name,
-            "felder": part.fields.iter().map(|(f, _)| json!([f.name, f.ty.name()])).collect::<Vec<_>>(),
-            "zeilen": part.rows.iter().map(|r| r.iter().map(one).collect::<Vec<_>>()).collect::<Vec<_>>(),
-        })).collect();
-        json!({ "tabellen": tables }).to_string()
+    /// The data, protected. Not more than one table is there twice at any time.
+    pub fn to_json(&self) -> Result<String, String> {
+        let mut kept: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (of, v) in &self.usage.named {
+            kept.entry(self.usage.groups.of(of)).or_default().push(v.clone());
+        }
+        let mut out = String::from("{\"tabellen\":[");
+        for (i, part) in self.parts.iter().enumerate() {
+            let head: Vec<Json> = part.fields.iter().map(|(f, _)| json!([f.name, f.ty.name()])).collect();
+            let _ = write!(out, "{}{{\"name\":{},\"felder\":{},\"zeilen\":[", if i == 0 { "" } else { "," }, json!(part.name), json!(head));
+            for (i, row) in self.protected(part, &kept)?.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out += &row;
+            }
+            out += "]}";
+        }
+        out += "]}";
+        Ok(out)
+    }
+
+    /// The rows of a table. Within a delivery their order is secret, because lists are often sorted by
+    /// what is replaced in them.
+    fn protected(&self, part: &Part, kept: &BTreeMap<String, Vec<String>>) -> Result<Vec<String>, String> {
+        let Some(stored) = stored(self.db, &part.name) else { return Ok(Vec::new()) };
+        let order = Replacer::group(self.secret, &format!("zeilen {}", part.name), []);
+        let fields: Vec<Field> = part.fields.iter().map(|f| f.0.clone()).collect();
+        let mut replacers: Vec<Replacer> = fields.iter().map(|f| {
+            let group = self.usage.groups.of(&column(&part.name, &f.name));
+            Replacer::group(self.secret, &group, kept.get(&group).into_iter().flatten().cloned())
+        }).collect();
+        let mut rows: Vec<(i64, u128, String)> = Vec::with_capacity(part.count);
+        for piece in pieces(&part.rows) {
+            let columns = read(stored, &fields, &piece)?;
+            for (at, row) in piece.iter().cloned().flatten().enumerate() {
+                let value = |c: &Option<Column>| c.as_ref().map_or(Value::Null, |c| c.get(at));
+                let Value::Int64(delivery) = value(&columns[0]) else { return Err(format!("in {} fehlt die Nummer einer Lieferung", part.name)) };
+                let mut text = format!("[{delivery}");
+                for (((f, guard), c), r) in part.fields.iter().zip(&columns[1..]).zip(&mut replacers) {
+                    let _ = write!(text, ",{}", match protect(value(c), f.ty, *guard, r) {
+                        Value::Null => Json::Null,
+                        Value::Bool(b) => json!(b),
+                        Value::Int64(n) => json!(n),
+                        Value::Float64(n) => json!(n),
+                        Value::Utf8(s) => json!(s),
+                    });
+                }
+                text.push(']');
+                rows.push((delivery, order.place(row), text));
+            }
+        }
+        rows.sort_unstable();
+        Ok(rows.into_iter().map(|r| r.2).collect())
     }
 }
 

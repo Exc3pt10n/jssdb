@@ -56,6 +56,19 @@ impl Replacer {
         r
     }
 
+    /// One of its own for each group of columns. Otherwise a running number in one of them would
+    /// tell what the numbers in the others were.
+    pub fn group(secret: &str, name: &str, kept: impl IntoIterator<Item = String>) -> Replacer {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+        let own = hmac::sign(&key, name.as_bytes());
+        Replacer::new(&own.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>(), kept)
+    }
+
+    /// Where a row stands among the others.
+    pub fn place(&self, row: usize) -> u128 {
+        self.random(&[b"row", &row.to_le_bytes()])
+    }
+
     fn random(&self, parts: &[&[u8]]) -> u128 {
         let mut c = hmac::Context::with_key(&self.key);
         for p in parts {
@@ -228,7 +241,9 @@ mod tests {
         assert_eq!(r.text(&"a1".repeat(40)).len(), 80);
         let name = r.text("Müller & Söhne GmbH");
         assert!(name.len() == 15 && r.text("Müller & Söhne GmbH ") == name && r.text("Muller") != name, "{name}");
-        // Another secret gives something else.
+        // Another secret gives something else, and so does another group.
+        let group = |name: &str| Replacer::group("secret", name, []).number(123_456);
+        assert!(group("a") == group("a") && group("a") != group("b"));
         assert_ne!(Replacer::new("other", []).text("Müller & Söhne GmbH"), name);
     }
 

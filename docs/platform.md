@@ -1163,10 +1163,13 @@ What happens to a column follows from its type and from how the model uses it:
 
 | Column | Treatment |
 |---|---|
-| Texts, whole numbers that are no figure | `ersetzen`: another value of the same kind, the same one in all tables and at every fetch. Numbers and codes keep their length, and two values never become one. Names and free texts become two invented words |
-| Figures | `verfaelschen`: times a secret factor for all, and up to 10 % more or less for each value |
-| Days that only describe something, such as a birthday | `jahr`: 1 January of the same year |
+| Texts, whole numbers that are no figure | `ersetzen`: another value of the same kind, the same one wherever the model connects columns, and at every fetch. Numbers and codes keep their length, and two values never become one. Names and free texts become two invented words |
+| Figures | `verfaelschen`: times a secret factor for each figure, and up to 10 % more or less for each value |
+| Days that only describe something, and birthdays, recognized by their name | `jahr`: 1 January of the same year |
+| Yes and no that the model does not use | `leer` |
 | Other days, points in time, yes and no | `offen`: as they are |
+
+**What is the same stays the same only where the model says so.** Columns belong together if they become the same `Merkmal` or the same figure, if a query compares or joins them, or if the model leaves them out and they are called like a `Merkmal`. Every other group gets replacements of its own. Otherwise a running number in one table would be a key to the numbers in all others. To join two columns that have nothing to do with each other yet, ship a model that does, and fetch again. The rows of a delivery arrive in a secret order, because lists are often sorted by what is replaced in them.
 
 Values that the model names stay, because it would no longer work without them: those that SQL compares with, and those in filters, roles, `erlaubt` and hierarchies. The preview lists the treatment of every column.
 
@@ -1183,9 +1186,11 @@ tabellen:
 
 Without `auswahl`, a table with more rows than allowed sends every nth one. Then an order may arrive without all of its lines.
 
-- **Who may:** people with the role `alles` or one with `testdaten: ja`. Each fetch stands in the log of the server before data leaves it.
+- **Who may:** people with the role `alles` or one with `testdaten: ja`. That gives parts of all tables and figures, so `pruefen` refuses it in a role with `werte`, `verborgen` or `bereich`. One fetch runs at a time. Each one stands in the log of the server before data leaves it.
 - **The secret** is in `zugang/testdaten.schluessel` on the server. It is made at the first use and is part of backups. Without it nobody can compute the replacements. If it is deleted, the next fetch replaces everything differently.
 - **Order and parts are lost.** `konto BETWEEN 5000 AND 6999` or `LIKE '50%'` no longer fit to replaced values. The preview says for which columns the model does this. `offen` helps if they are not confidential. A constant that a query writes into a column, such as an account of its own, is not among the values that stay.
+- **Keys put together from parts,** such as `firma || '-' || teil`, no longer match the same key that another table has as a whole. The preview tells for which `Merkmale`.
+- **Figures are only blurred.** Who knows one value of a figure, such as their own salary, knows its factor, and then all others to within about 20 %. Use `leer` for figures where that is too much.
 - **It is a disguise, not anonymity.** How often something occurs, when, and roughly how large it is compared with others remains, or the data would be useless for development. Who knows the company can recognize the largest customer by that. Treat test data as confidential, and use `leer` for what must not leave the server in any form.
 
 ## Testing the pages

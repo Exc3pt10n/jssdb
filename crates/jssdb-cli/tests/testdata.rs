@@ -289,3 +289,59 @@ fn the_model_says_what_comes_along() {
     has(&done, &["Geholt: 200 Zeilen"]);
     assert_eq!(s.query("SELECT COUNT(DISTINCT ladung) FROM auftrag_roh"), ["2"]);
 }
+
+#[test]
+fn nothing_can_be_turned_back() {
+    let mut s = Setup::new("codebook", 300);
+    for (file, text) in [
+        // A running number beside the number of a customer, and lists in the order of that number.
+        ("merkmale/lfd.yaml", "merkmal: lfd\ntyp: ganzzahl\n"),
+        ("merkmale/stelle.yaml", "merkmal: stelle\ntyp: text\n"),
+        ("tabellen/anruf_roh.yaml", "tabelle: anruf_roh\nart: rohdaten\ndatei: daten/anruf.csv\ntrennzeichen: ';'\nfelder: {lfd: ganzzahl, kunde: ganzzahl, firma: text, teil: text, mahnung: ja_nein, minuten: 'dezimal(8,2)'}\n"),
+        ("tabellen/anruf.yaml", "tabelle: anruf\nart: bewegungen\nmerkmale: [lfd, kunde, stelle]\nkennzahlen: {minuten: 'dezimal(8,2)'}\naus: umrechnungen/anruf.sql\n"),
+        ("umrechnungen/anruf.sql", "SELECT lfd, kunde, firma || '-' || teil AS stelle, minuten FROM anruf_roh\n"),
+        ("tabellen/stelle_roh.yaml", "tabelle: stelle_roh\nart: rohdaten\ndatei: daten/stelle.csv\nfelder: {stelle: text, geboren: datum, miete: 'dezimal(8,2)'}\n"),
+        ("tabellen/stellen.yaml", "tabelle: stellen\nart: bewegungen\nmerkmale: [stelle, geboren]\nkennzahlen: {miete: 'dezimal(8,2)'}\naus: umrechnungen/stellen.sql\n"),
+        ("umrechnungen/stellen.sql", "SELECT stelle, geboren, miete FROM stelle_roh WHERE geboren > DATE '1900-01-01'\n"),
+    ] {
+        s.write(&format!("server/{file}"), text);
+        s.write(&format!("pc/{file}"), text);
+    }
+    let calls: String = (1..=5000).map(|n| format!("{n};{};F{};{};ja;8.00\n", 4711 + n % 300, n % 3, n % 7)).collect();
+    s.write("server/daten/anruf.csv", &format!("lfd;kunde;firma;teil;mahnung;minuten\n{calls}"));
+    s.write("server/daten/stelle.csv", "stelle,geboren,miete\nF1-2,1980-04-05,8.00\nF2-3,1981-06-07,9.00\n");
+
+    // Whoever is limited must not get everything this way.
+    for (limit, text) in [("werte", "werte: {kunde: [4711]}"), ("verborgen", "verborgen: [betrag]")] {
+        s.write("server/rollen/eng.yaml", &format!("rolle: eng\ntestdaten: ja\n{text}\n"));
+        has(&s.run(&["pruefen", "server"], "").unwrap_err(), &[&format!("'testdaten: ja' passt nicht zu '{limit}'")]);
+    }
+    fs::remove_file(s.dir.join("server/rollen/eng.yaml")).unwrap();
+
+    s.write("server/testdaten.yaml", "tabellen: {auftrag_roh: leer}\n");
+    s.ok(&["ausfuehren", "server"]);
+    s.user("chef", "alles");
+    s.start();
+    let preview = s.fetch("chef", &[]).unwrap();
+    has(&preview, &["geleert: mahnung", "nur das Jahr: geboren", "'stelle' entsteht einmal aus firma, teil und einmal fertig aus den Rohdaten"]);
+    let code = preview.rsplit("--ja ").next().unwrap().trim().to_string();
+    // The code does not hold for a table that was empty in the preview.
+    s.stop();
+    fs::remove_file(s.dir.join("server/testdaten.yaml")).unwrap();
+    s.start();
+    assert!(s.fetch("chef", &["--ja", &code]).unwrap_err().contains("noch einmal an"));
+
+    s.agree("chef");
+    assert_eq!(s.query("SELECT COUNT(*) FROM anruf AS a JOIN kunden AS k ON k.kunde = a.kunde"), ["5000"]);
+    // The n-th row neither has the number that stands for n, nor does that help with the customers.
+    let calls: Vec<Vec<i64>> = s.query("SELECT lfd, kunde FROM anruf_roh").iter().map(|r| r.split(' ').map(|n| n.parse().unwrap()).collect()).collect();
+    let customers: Vec<i64> = s.query("SELECT kunde FROM kunden_roh AS r JOIN kunden AS k ON k.kunde = CAST(r.nummer AS BIGINT)").iter().map(|n| n.parse().unwrap()).collect();
+    let back = |c: i64| calls.iter().position(|r| r[0] == c).map(|i| i as i64 + 1);
+    let found = customers.iter().enumerate().filter(|(i, c)| back(**c) == Some(4711 + *i as i64)).count();
+    assert!(customers.len() == 300 && found < 5, "{found}");
+    // Nor is the n-th call from the customer who made it.
+    let second: std::collections::BTreeSet<i64> = (0..5000).step_by(300).map(|i| calls[i][1]).collect();
+    assert!(second.len() > 5, "{second:?}");
+    // Two figures with the same amount are not the same any more.
+    assert_eq!(s.query("SELECT COUNT(*) FROM stelle_roh AS s JOIN anruf_roh AS a ON a.minuten = s.miete"), ["0"]);
+}
