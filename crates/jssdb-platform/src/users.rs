@@ -1,6 +1,7 @@
 //! Who may sign in: names, hashed passwords and roles in a file that never belongs into Git,
 //! and the sessions of those who did.
 
+use crate::disk::Reason;
 use crate::company::{Checked, Company, Failed, Found, Gate, Way};
 use crate::model::is_name;
 use crate::openid::{Begun, Seen};
@@ -130,14 +131,15 @@ fn changes(old: &BTreeMap<String, User>, new: &BTreeMap<String, User>) -> Vec<St
 /// Do something in the folder with the secrets while no other program does. Makes the folder if
 /// there is none.
 pub fn guarded<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let failed = |e: io::Error| format!("{}: {e}", dir.display());
+    let failed = |e: io::Error| format!("{}: {}", dir.display(), e.reason());
     if !dir.is_dir() {
         create_private_dir(dir).map_err(failed)?;
     }
     // Passwords do not belong into Git, whatever the project ignores.
     let ignore = dir.join(".gitignore");
     if !ignore.exists() {
-        fs::write(&ignore, "*\n").map_err(failed)?;
+        // Empty, it would let everything in.
+        fs::write(&ignore, "*\n").inspect_err(|_| drop(fs::remove_file(&ignore))).map_err(failed)?;
     }
     let lock = File::create(dir.join("sperre")).map_err(failed)?;
     lock.lock().map_err(failed)?;
@@ -171,23 +173,29 @@ pub fn refuse_foreign(_: &Path) -> Result<(), String> {
 
 /// Write a file that only its owner can read. It takes the place of the old one in one step.
 pub fn write_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
-    let failed = |e: io::Error| format!("{}: {e}", dir.display());
     let new = dir.join(name).with_extension("neu");
-    let mut file = create_private(&new).map_err(failed)?;
-    file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)?;
-    drop(file);
-    fs::rename(&new, dir.join(name)).map_err(failed)
+    let write = |mut file: File| file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
+    let done = create_private(&new).and_then(write).and_then(|()| fs::rename(&new, dir.join(name)));
+    done.map_err(|e| {
+        let _ = fs::remove_file(&new);
+        format!("{}: {}", dir.display(), e.reason())
+    })
 }
 
 /// Add to the end of a file that only its owner can read. Lines of before never change.
 pub fn append_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     let path = dir.join(name);
-    let failed = |e: io::Error| format!("{}: {e}", path.display());
+    let failed = |e: io::Error| format!("{}: {}", path.display(), e.reason());
     let mut file = if path.exists() { fs::OpenOptions::new().append(true).open(&path) } else { create_private(&path) }.map_err(failed)?;
     // A crash can leave half a line, which must not spoil the next one.
     let whole = fs::read(&path).map_err(failed)?.last().is_none_or(|b| *b == b'\n');
     let text = if whole { text.to_string() } else { format!("\n{text}") };
-    file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)
+    let before = file.metadata().map_err(failed)?.len();
+    file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| {
+        // Otherwise it might say something that was refused.
+        let _ = file.set_len(before);
+        failed(e)
+    })
 }
 
 fn user(v: Value) -> Option<User> {

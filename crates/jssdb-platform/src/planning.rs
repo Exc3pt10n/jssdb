@@ -1,6 +1,7 @@
 //! Planning: what was planned is a journal of differences, so nothing is ever overwritten and
 //! every entry says who made it and when.
 
+use crate::disk::not_stored;
 use crate::access::{Gate, Reach};
 use crate::allowed;
 use crate::check::{Attributes, plan_sql, texts, view_sql};
@@ -960,7 +961,7 @@ fn append_to(name: &str, all: &[(&str, &[Written])], user: &str, store: &mut Sto
         std::iter::once(text(version)).chain(key.iter().cloned()).chain(end).collect::<Vec<_>>()
     };
     let rows: Vec<_> = all.iter().flat_map(|(v, entries)| entries.iter().map(|e| row(v, e))).collect();
-    store.append_rows(&Journal::table(name), &rows).map_err(|e| format!("nicht gespeichert: {e}"))
+    store.append_rows(&Journal::table(name), &rows).map_err(not_stored)
 }
 
 /// The entries that take everything out of a draft again, and what is planned then.

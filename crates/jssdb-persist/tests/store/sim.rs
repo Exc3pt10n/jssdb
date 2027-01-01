@@ -28,6 +28,8 @@ pub enum Fault {
     Crash,
     /// The step may take partial effect and fails; later ones work.
     Once,
+    /// So do this step and so many after it.
+    For(usize),
 }
 
 #[derive(Clone)]
@@ -74,7 +76,8 @@ impl State {
         }
         self.steps += 1;
         let Some((at, fault)) = self.fault else { return Ok(false) };
-        if at != self.steps {
+        let more = if let Fault::For(n) = fault { n } else { 0 };
+        if self.steps < at || self.steps > at + more {
             return Ok(false);
         }
         self.crashed = fault == Fault::Crash;

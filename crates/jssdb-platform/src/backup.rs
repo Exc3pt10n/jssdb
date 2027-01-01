@@ -1,6 +1,7 @@
 //! Copies of a whole project: model, deliveries, users and the database at one moment. A copy
 //! is a project itself, so getting it back is copying once more.
 
+use crate::disk::Reason;
 use crate::runs::now;
 use jiff::{Timestamp, tz::TimeZone};
 use jssdb_persist::Store;
@@ -17,8 +18,8 @@ const UNFINISHED: &str = ".unfertig";
 /// In every backup, so that nothing else is ever deleted as an old one.
 const MARK: &str = "sicherung.txt";
 
-fn failed(path: &Path, e: &dyn std::fmt::Display) -> String {
-    format!("{}: {e}", path.display())
+fn failed(path: &Path, e: &dyn Reason) -> String {
+    format!("{}: {}", path.display(), e.reason())
 }
 
 /// Copy the project with the tables of `db` to the new folder `to`. It has this name only once
@@ -67,7 +68,7 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
     let mut copy = Store::open(&dir).map_err(store)?;
     copy.switch_tables(db.tables().map(|(n, t)| (n.to_string(), Some(t.clone()))).collect()).map_err(|e| match e {
         // Found while reading what is to be copied.
-        jssdb_persist::Error::Corrupt(what) => failed(outer, &format!("die Datenbank ist beschädigt: {what}")),
+        jssdb_persist::Error::Corrupt(what) => failed(outer, &&*format!("die Datenbank ist beschädigt: {what}")),
         e => store(e),
     })?;
     drop(copy);

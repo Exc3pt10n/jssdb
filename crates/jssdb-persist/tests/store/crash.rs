@@ -14,8 +14,10 @@ enum Kind {
     Process,
     /// The process dies and unsynced data is lost or torn.
     Power,
-    /// One operation reports an error; the process goes on and reopens.
+    /// One operation reports an error; the process goes on, with or without opening again.
     Error,
+    /// The same for some operations in a row, as while the disk is full.
+    Errors,
 }
 
 fn history(seed: u64, len: usize) -> Vec<Op> {
@@ -31,6 +33,12 @@ fn history(seed: u64, len: usize) -> Vec<Op> {
         .collect()
 }
 
+impl Kind {
+    fn goes_on(self) -> bool {
+        matches!(self, Kind::Error | Kind::Errors)
+    }
+}
+
 fn restart(disk: &Sim, kind: Kind) {
     match kind {
         Kind::Power => disk.lose_power(),
@@ -41,7 +49,7 @@ fn restart(disk: &Sim, kind: Kind) {
 /// Open despite damage; sometimes recovery itself is interrupted first.
 fn reopen(disk: &Sim, r: &mut Rng, kind: Kind) -> Store {
     while r.below(3) == 0 {
-        disk.fail_in(1 + r.below(6), if matches!(kind, Kind::Error) { Fault::Once } else { Fault::Crash });
+        disk.fail_in(1 + r.below(6), if kind.goes_on() { Fault::Once } else { Fault::Crash });
         match disk.open_salvage() {
             Err(e) => assert!(matches!(e, Error::Io(_)), "{e}"),
             Ok(s) => drop(s),
@@ -73,7 +81,12 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
     disk.state().rng = Rng(seed);
     let first = disk.state().steps;
     let mut r = Rng(seed ^ 0xabcd);
-    disk.fail_in(at, if matches!(kind, Kind::Error) { Fault::Once } else { Fault::Crash });
+    let fault = match kind {
+        Kind::Error => Fault::Once,
+        Kind::Errors => Fault::For(1 + r.below(12)),
+        _ => Fault::Crash,
+    };
+    disk.fail_in(at, fault);
     let mut model = model.clone();
     let mut store = disk.open_salvage().ok();
     let mut hit = store.is_none();
@@ -93,7 +106,10 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
             lost.after(&ops[i]);
             lost.verify(&disk, &store, &context);
             // Every acknowledged operation is in the copy of the manifest.
-            assert_eq!(content(without_manifest(&disk).unwrap().database()), content(&model), "{context}");
+            // Some steps have nothing to do and succeed although the store has failed.
+            if !store.has_failed() {
+                assert_eq!(content(without_manifest(&disk).unwrap().database()), content(&model), "{context}");
+            }
             i += 1;
             continue;
         }
@@ -102,13 +118,41 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
             i += 1;
             continue;
         }
-        assert!(!hit && matches!(result, Err(Error::Io(_))), "{context}: {result:?}");
+        let again = hit && matches!(kind, Kind::Errors);
+        let known = matches!(result, Err(Error::Io(_))) || again && matches!(result, Err(Error::Failed));
+        assert!((!hit || again) && known, "{context}: {result:?}");
         hit = true;
         assert_eq!(content(store.database()), before, "{context}: reads after a failed write");
         lost.verify(&disk, &store, &context);
+        assert!(!store.has_failed() || !matches!(kind, Kind::Error), "{context}: a single failure is taken back");
+        if matches!(kind, Kind::Errors) && store.has_failed() && r.below(4) > 0 {
+            // It is not known what is in the files, but the next write tries again.
+            went_on.set(went_on.get() + 1);
+            continue;
+        }
         if !store.has_failed() {
-            assert!(!matches!(ops[i], Op::Append(..) | Op::ReplaceRows(..)), "{context}");
-            if matches!(kind, Kind::Error) {
+            assert!(kind.goes_on() || !matches!(ops[i], Op::Append(..) | Op::ReplaceRows(..)), "{context}");
+            if kind.goes_on() && r.below(4) == 0 {
+                // Nothing has happened, whatever happens next.
+                open = None;
+                drop(store);
+                if r.below(2) == 0 { disk.lose_power() } else { disk.restart_process() }
+                store = reopen(&disk, &mut r, kind);
+                assert_eq!(content(store.database()), before, "{context}: taken back");
+                lost.verify(&disk, &store, &context);
+                hit = true;
+                // A checkpoint that is gone cannot be written or finished.
+                while i < ops.len() && matches!(ops[i], Op::Write | Op::Finish) {
+                    i += 1;
+                }
+                continue;
+            }
+            if matches!(kind, Kind::Error) && open.is_none() {
+                // A full disk needs the room. A damaged table may be one without a file.
+                let tables = store.database().tables().count() + store.damaged().len();
+                assert!(disk.files().len() <= 3 + tables, "{context}: {:?}", disk.files());
+            }
+            if kind.goes_on() {
                 // Nothing has happened, so the same store goes on, with or without another try.
                 assert_eq!(content(without_manifest(&disk).unwrap().database()), before, "{context}");
                 went_on.set(went_on.get() + 1);
@@ -116,7 +160,7 @@ fn run(start: &Sim, model: &Database, mut lost: Lost, ops: &[Op], at: usize, kin
                 i += if matches!(ops[i], Op::Checkpoint | Op::Write | Op::Finish) { r.below(2) } else { 0 };
                 continue;
             }
-        } else {
+        } else if !kind.goes_on() {
             assert_eq!(store.checkpoint(), Err(Error::Failed), "{context}");
             if !matches!(ops[i], Op::Finish) {
                 assert_eq!(ops[i].run(&mut store), Err(Error::Failed), "{context}");
@@ -178,7 +222,7 @@ fn every_step(kind: Kind, first_history: u64, is_beside: bool) {
         }
         assert!(at > 40, "only {at} steps");
     }
-    assert_eq!(went_on.get() > 10, matches!(kind, Kind::Error), "{went_on:?} operations failed harmlessly");
+    assert_eq!(went_on.get() > 10, kind.goes_on(), "{went_on:?} operations failed harmlessly");
     println!("{runs} faults of kind {kind:?}");
 }
 
@@ -195,6 +239,16 @@ fn power_loss_at_every_step() {
 #[test]
 fn single_error_at_every_step() {
     every_step(Kind::Error, 200, false);
+}
+
+#[test]
+fn several_errors_at_every_step() {
+    every_step(Kind::Errors, 700, false);
+}
+
+#[test]
+fn several_errors_at_every_step_beside_a_checkpoint() {
+    every_step(Kind::Errors, 800, true);
 }
 
 /// The same with checkpoints that are written beside other operations.
@@ -233,7 +287,7 @@ fn every_step_with_damage(kind: Kind) {
         assert!(at > 25, "only {at} steps");
     }
     assert!(settled > 3, "only {settled} damaged tables were replaced or dropped");
-    assert_eq!(went_on.get() > 10, matches!(kind, Kind::Error), "{went_on:?} operations failed harmlessly");
+    assert_eq!(went_on.get() > 10, kind.goes_on(), "{went_on:?} operations failed harmlessly");
     println!("{runs} faults of kind {kind:?} with damage");
 }
 
@@ -250,4 +304,9 @@ fn power_loss_at_every_step_with_damage() {
 #[test]
 fn single_error_at_every_step_with_damage() {
     every_step_with_damage(Kind::Error);
+}
+
+#[test]
+fn several_errors_at_every_step_with_damage() {
+    every_step_with_damage(Kind::Errors);
 }

@@ -114,7 +114,7 @@ impl Store {
     /// log as they are. Nothing calls this automatically.
     ///
     /// An error while the new files are written, such as a full disk, leaves everything as it was, and
-    /// writing goes on. After a later one the store refuses writes, see `has_failed`.
+    /// writing goes on. So does a later one, if it can be taken back, see `has_failed`.
     ///
     /// A table whose file turns out to be damaged stays as it is, with its entries in the log. The others are
     /// written nevertheless, and then this fails with `Corrupt`.
@@ -131,9 +131,7 @@ impl Store {
     /// Writes that happen meanwhile stay in memory until the end, so whoever writes without pause should wait once
     /// `bytes_since_checkpoint` is large.
     pub fn begin_checkpoint(&mut self) -> Result<Option<Checkpoint>> {
-        if self.failed {
-            return Err(Error::Failed);
-        }
+        self.ready()?;
         if self.is_checkpoint_open() {
             return Err(Error::Rejected("another checkpoint is under way".into()));
         }
@@ -175,9 +173,7 @@ impl Store {
     /// Use the files of a checkpoint that was written. Errors mean the same as those of `checkpoint`. The checkpoint
     /// is also given up, with an `Io` error, if another operation could not make its files durable meanwhile.
     pub fn finish_checkpoint(&mut self, mut c: Checkpoint) -> Result<()> {
-        if self.failed {
-            return Err(Error::Failed);
-        }
+        self.ready()?;
         let is_mine = self.folding.as_ref().is_some_and(|f| std::ptr::eq(f.token.as_ptr(), Arc::as_ptr(&c.token)));
         if !is_mine || !c.is_written {
             return Err(Error::Rejected("the checkpoint is not complete, or not of this store".into()));

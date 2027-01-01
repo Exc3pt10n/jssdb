@@ -2,7 +2,7 @@
 
 use crate::data::{Op, Rng, check_derived, content, op};
 use crate::disk::Temp;
-use crate::sim::Sim;
+use crate::sim::{Fault, Sim};
 use jssdb_persist::{Checkpoint, Error, Store};
 use jssdb_storage::{Database, Table};
 use jssdb_types::{DataType, Field, Value};
@@ -197,6 +197,37 @@ fn damage_found_beside_changes_costs_none_of_them() {
         model.insert(t, m);
     }
     assert_eq!(content(s.database()), content(&model));
+}
+
+/// A failed write of the manifest leaves unknown which names in the directory are durable, and a later sync that
+/// works does not tell. So the files of a checkpoint from before must not be used.
+#[test]
+fn a_checkpoint_is_given_up_after_a_manifest_that_failed() {
+    let (mut given_up, mut finished) = (0, 0);
+    for step in 1.. {
+        let disk = lazy(6);
+        let mut s = disk.open().unwrap();
+        s.create_table("t", numbers(0, 1000)).unwrap();
+        s.append("t", &numbers(5, 3)).unwrap();
+        let mut c = s.begin_checkpoint().unwrap().unwrap();
+        c.write().unwrap();
+        let before = disk.state().steps;
+        disk.fail_in(step, Fault::Once);
+        let failed = s.create_table("u", numbers(0, 10)).is_err();
+        let steps = disk.state().steps - before;
+        disk.restart_process();
+        match s.finish_checkpoint(c) {
+            Ok(()) => finished += 1,
+            Err(Error::Io(m)) if failed && m.contains("given up") => given_up += 1,
+            e => panic!("{e:?}"),
+        }
+        assert_eq!(s.database().table("t").unwrap().rows(), 1003);
+        if steps < step {
+            break;
+        }
+    }
+    // Creating, writing and syncing the table file, syncing the directory, then the same with the manifest and its copy.
+    assert!(given_up >= 9 && finished >= 4, "{given_up} {finished}");
 }
 
 /// On the real file system, with a thread that writes the files.
