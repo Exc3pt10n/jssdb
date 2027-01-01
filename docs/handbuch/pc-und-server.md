@@ -136,7 +136,7 @@ P prüft die Unterschrift und ob es genau der freigegebene Stand ist. Hat Dora i
   ```
   Danach gehört der Stand auch nach Q, sonst nimmt ihn die nächste Freigabe wieder zurück.
 
-Einrichtung, Freigaben und Notfälle stehen im [Protokoll](betreiben.md#nachsehen-wer-was-geändert-hat). `jssdb-server app transport verkauf` zeigt, was gilt, und `--loeschen` schaltet den Weg wieder ab. Wer sich auf P selbst als Verwalter anmelden kann, kommt an allem vorbei.
+Einrichtung, Freigaben und Notfälle stehen im [Protokoll](betreiben.md#wer-hat-was-geändert). `jssdb-server app transport verkauf` zeigt, was gilt, und `--loeschen` schaltet den Weg wieder ab. Wer sich auf P selbst als Verwalter anmelden kann, kommt an allem vorbei.
 
 ## Zurück zu einem früheren Stand
 
