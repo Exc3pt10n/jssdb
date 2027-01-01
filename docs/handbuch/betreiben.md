@@ -75,7 +75,8 @@ Der letzte Befehl legt das Projekt an, nennt das Passwort des ersten Nutzers und
 
 - **Befehle für ein Projekt auf dem Server** beginnen mit `jssdb-server app`, zum Beispiel `jssdb-server app nutzer verkauf anna --rollen vertrieb`. So laufen sie unter dem richtigen Konto.
 - **Aktualisieren:** im Ordner der neuen Version wieder `./jssdb-server installieren`. Vorher wird jedes Projekt gesichert. Startet eines mit der neuen Version nicht, kommt die alte von selbst zurück.
-- **Zurück:** `jssdb-server zurueck`. Kann die alte Version die Daten nicht mehr lesen, sagt der Befehl das und ändert nichts. `--mit-daten` holt dann auch die Daten von vor dem Update, ohne die Eingaben seitdem.
+- **Zurück:** `jssdb-server zurueck`. Kann die alte Version die Daten nicht mehr lesen, sagt der Befehl das und ändert nichts. `--mit-daten` holt dann auch die Daten von vor dem Update, ohne die Eingaben seitdem. Der Befehl sagt erst, was das heißt, und macht es mit `--ja`. Der neuere Stand bleibt in einem Ordner daneben.
+- **Unterbrochen**, zum Beispiel durch einen Stromausfall: Rufe denselben Befehl noch einmal auf.
 - **Entfernen:** `jssdb-server entfernen`. Projekte, Sicherungen und Einstellungen bleiben.
 
 Alles Weitere, auch was bei beschädigten Tabellen hilft, steht auf Englisch unter [Running on a server](../running-on-a-server.md). Windows als Server ist nicht erprobt.

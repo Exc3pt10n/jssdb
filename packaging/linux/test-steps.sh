@@ -8,12 +8,14 @@ url=http://127.0.0.1:4080
 ok() { # TEXT COMMAND...
   local text=$1
   shift
-  "$@" > /tmp/last 2>&1 || {
+  # Not at once into the file of the last output, which the command may read.
+  "$@" > /tmp/this 2>&1 || {
     echo "FAILED: $text: $*"
-    cat /tmp/last
+    cat /tmp/this /tmp/last
     journalctl -u 'jssdb@*' -n 20 --no-pager || true
     exit 1
   }
+  mv /tmp/this /tmp/last
   echo "ok: $text"
 }
 no() { ! "$@"; }
@@ -125,18 +127,76 @@ if [[ $(format) != "$before" ]]; then
   login > /dev/null
   ok 'with all entries' planned 222,00
   enter 202703 5000 > /dev/null
-  echo 'passwort: geheim' > $project/zugang/quellen.yaml && chown jssdb $project/zugang/quellen.yaml
-  ok 'the way back with the data' $server zurueck --mit-daten
+  ok 'the way back with the data first says what it does' bash -c "$server zurueck --mit-daten | grep -F -- '--mit-daten --ja' && readlink /opt/jssdb/aktuell | grep -qx '$new'"
+
+  # A folder that cannot be renamed: nothing may be lost, in no project.
+  files() { (cd $project && find . -type f ! -name 'log*' | sort); }
+  kept=$(files)
+  systemctl stop jssdb@verkauf
+  mount --bind $project $project
+  systemctl start jssdb@verkauf
+  ok 'no way back with the data for a project on its own disk' bash -c "! $server zurueck --mit-daten --ja"
+  ok 'it says that all projects are as they were' grep -q 'wie sie waren' /tmp/last
+  ok 'no file is lost' test "$(files)" == "$kept"
+  ok 'the version is still there' test "$(version)" == "$new"
+  sleep 3
+  systemctl stop jssdb@verkauf
+  umount $project
+  ok 'the other project is as it was too' bash -c '! ls -d /var/lib/jssdb/zwei.neuer-stand-*'
+
+  # A project that came after the update, in the new format.
+  cp -a $project /var/lib/jssdb/spaeter
+  echo 'OPTIONEN="--port 4090"' > /etc/jssdb/spaeter.conf
+  ok 'no way back that leaves a project unreadable' bash -c "! $server zurueck --mit-daten --ja"
+  ok 'it names the project' grep -q 'Von spaeter' /tmp/last
+  ok 'the version is still there' test "$(version)" == "$new"
+  rm /etc/jssdb/spaeter.conf
+
+  # Killed in the middle of the swap, with everything stopped.
+  sleep 3
+  systemctl stop jssdb@verkauf jssdb@zwei
+  mv $project $project.neuer-stand-x
+  printf 'verkauf\tverkauf.neuer-stand-x\n' > /opt/jssdb/aktuell/weggelegt
+  printf 'verkauf\nzwei\n' > /opt/jssdb/angehalten
+  ln -s "$old" /opt/jssdb/aktuell.neu
+  ok 'the same again puts an interrupted project back' bash -c "/tmp/new/jssdb-server installieren | grep unterbrochen"
+  sleep 4
+  ok 'both projects run again' bash -c 'systemctl is-active jssdb@verkauf jssdb@zwei'
+  login > /dev/null
+  ok 'with all entries' planned 5.000,00
+
+  # Only root can read this, and the account wants it.
+  mkdir /root/secret && echo top > /root/secret/only-root && chmod -R go= /root/secret
+  echo 'passwort: geheim' > /var/lib/jssdb/zwei/zugang/quellen.yaml && chown jssdb /var/lib/jssdb/zwei/zugang/quellen.yaml
+  mv $project/zugang $project/zugang.mine && ln -s /root/secret $project/zugang
+  ln -s "$new" /opt/jssdb/aktuell.neu
+  ok 'the way back with the data' $server zurueck --mit-daten --ja
+  ok 'nothing of root got into the project' bash -c "! find /var/lib/jssdb -name only-root | grep ."
+  ok 'passwords of sources are still there' bash -c "ls -d /var/lib/jssdb/zwei.neuer-stand-* && grep -q geheim /var/lib/jssdb/zwei/zugang/quellen.yaml"
   ok 'the old version is back' test "$(version)" == "$old"
   login > /dev/null
   ok 'the report is right' right
   ok 'the entries from before the update are there' planned 222,00
   ok 'later ones are not' no planned 5.000,00
-  ok 'passwords of sources are still there' grep -q geheim $project/zugang/quellen.yaml
   ok 'the newer state is kept' bash -c "ls -d $project.neuer-stand-*/datenbank"
-  rm $project/zugang/quellen.yaml
   ok 'the update works again' /tmp/new/jssdb-server installieren
 fi
+
+# The account owns the folder of the backups, but nothing else through it.
+mv /var/backups/jssdb/vor-update /var/backups/jssdb/away
+mkdir /root/system && chmod 755 /root/system && ln -s /root/system /var/backups/jssdb/vor-update
+/tmp/new/jssdb-server installieren > /dev/null 2>&1 || true
+ok 'a link among the backups gives nothing to the account' test "$(stat -c '%U %a' /root/system)" == 'root 755'
+rm /var/backups/jssdb/vor-update && mv /var/backups/jssdb/away /var/backups/jssdb/vor-update
+
+# Killed between the two links: both name the same version, and it has to stay.
+before=$(readlink /opt/jssdb/vorher)
+ln -sfn "$new" /opt/jssdb/vorher
+ok 'no way back to the same version' bash -c "! $server zurueck"
+ok 'the version is still there' test -x /opt/jssdb/aktuell/bin/jssdb
+ok 'nothing else is broken' $server stand
+ln -sfn "$before" /opt/jssdb/vorher
+ok 'the project still runs' active verkauf
 
 # A version that says what it is, but does not start.
 cp -r /tmp/new /tmp/broken

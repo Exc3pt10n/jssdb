@@ -10,6 +10,8 @@ einstellungen=/etc/jssdb
 unit=/etc/systemd/system/jssdb@.service
 konto=jssdb
 laufend=() # projects to start again at the end, whatever happens
+angehalten=$programme/angehalten # the same as a file, for the case that this script is killed
+schlecht=
 hier=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 
 hilfe() {
@@ -20,7 +22,7 @@ jssdb-server richtet JSSDB auf einem Linux-Server als Dienst ein. Alles als root
   jssdb-server projekt NAME             ein Projekt anlegen und starten, erreichbar nur auf diesem Rechner
   jssdb-server stand                    Version und Projekte zeigen
   jssdb-server zurueck [--mit-daten]    zur Version vor dem letzten Update; mit --mit-daten auch zu den
-                                        Daten von davor
+                                        Daten von davor, erst nach einer Rückfrage
   jssdb-server entfernen                das Programm entfernen; Projekte, Sicherungen und Einstellungen bleiben
 
   jssdb-server app BEFEHL PROJEKT ...   'jssdb app' unter dem Konto des Dienstes, zum Beispiel
@@ -81,10 +83,33 @@ starten() {
 meldungen() { journalctl -u "jssdb@$1" -n 8 --no-pager -o cat 2> /dev/null | sed 's/^/    /' >&2 || true; }
 
 zeige_auf() { # LINK TARGET, in one step
-  ln -s "$2" "$programme/$1.neu"
-  mv -T "$programme/$1.neu" "$programme/$1"
+  rm -f "$programme/$1.neu"
+  ln -s "$2" "$programme/$1.neu" && mv -T "$programme/$1.neu" "$programme/$1" && [[ $(readlink "$programme/$1") == "$2" ]] ||
+    fehler "$programme/$1 lässt sich nicht auf $2 setzen"
 }
 version_von() { basename "$(readlink "$programme/$1")"; }
+
+# Stop all projects. Whatever goes wrong from here on, they shall run again, with the version that is in place then.
+anhalten() {
+  local p
+  mapfile -t laufend < <({ laufende; cat "$angehalten" 2> /dev/null || true; } | sort -u)
+  printf '%s\n' "${laufend[@]}" | sed '/^$/d' > "$angehalten"
+  trap 'for p in "${laufend[@]}"; do systemctl start --no-block "jssdb@$p" || true; done; rm -f "$angehalten"' EXIT
+  for p in "${laufend[@]}"; do systemctl stop "jssdb@$p"; done
+}
+fertig() {
+  trap - EXIT
+  rm -f "$angehalten"
+}
+# Those that a killed command has stopped.
+unterbrochene_starten() {
+  local p
+  [[ -e $angehalten ]] || return 0
+  einrichten
+  while read -r p; do systemctl start --no-block "jssdb@$p" || true; done < "$angehalten"
+  rm -f "$angehalten"
+  sag "Ein Befehl davor wurde unterbrochen. Die Projekte starten wieder"
+}
 
 # Make the version that `aktuell` points at the one that the service starts.
 einrichten() {
@@ -113,11 +138,15 @@ installieren() {
   if ! getent passwd "$konto" > /dev/null; then
     useradd --system --user-group --no-create-home --home-dir "$daten" --shell "$(command -v nologin || echo /bin/false)" "$konto"
   fi
-  install -d -o "$konto" -g "$konto" -m 700 "$daten" "$sicherungen" "$sicherungen/vor-update"
+  install -d -o "$konto" -g "$konto" -m 700 "$daten" "$sicherungen"
+  # As the account: it could have put a link to a folder of the system there.
+  als_konto mkdir -p -m 700 "$sicherungen/vor-update" || fehler "$sicherungen/vor-update lässt sich nicht anlegen"
   install -d -o root -g "$konto" -m 750 "$einstellungen"
 
+  if [[ -L $programme/aktuell ]]; then aufraeumen; fi
   if [[ -L $programme/aktuell && $(version_von aktuell) == "$name" ]]; then
     einrichten
+    unterbrochene_starten
     sag "$neu ist schon installiert"
     return
   fi
@@ -143,10 +172,7 @@ installieren() {
   fi
 
   alt=$(version_von aktuell)
-  mapfile -t laufend < <(laufende)
-  # Whatever goes wrong from here on, the projects shall run again, with the version that is in place then.
-  trap 'for p in "${laufend[@]}"; do systemctl start --no-block "jssdb@$p" || true; done' EXIT
-  for p in "${laufend[@]}"; do systemctl stop "jssdb@$p"; done
+  anhalten
   : > "$ziel/vor-update"
   for p in $(projekte); do
     [[ -d $daten/$p/datenbank ]] || continue
@@ -164,11 +190,12 @@ installieren() {
       meldungen "$p"
       sag "Zurück zu $alt" >&2
       zurueck_zu_vorher wenn-noetig "${laufend[@]}"
-      trap - EXIT
+      fertig
+      [[ -z $schlecht ]] || fehler "Das Update ist zurückgenommen, $alt ist wieder da, aber nicht alle Projekte laufen"
       fehler "Das Update ist zurückgenommen, $alt ist wieder da"
     fi
   done
-  trap - EXIT
+  fertig
   for p in "$programme"/*/; do
     p=$(basename "$p")
     [[ $p == "$name" || $p == "$alt" || $p == aktuell || $p == vorher ]] || rm -rf "${programme:?}/$p"
@@ -185,36 +212,83 @@ kann_lesen() { # VERSION PROJECT
   [[ $code == 0 || $code == 124 || $text != *'unsupported storage format version'* ]]
 }
 
-# Put the backup from before the update in the place of a project, which stays under another name.
-daten_zurueck() { # PROJECT BACKUP
-  local weg
-  weg=$1.neuer-stand-$(date +%Y-%m-%d-%H%M%S)
-  als_konto mv -T "$1" "$weg"
-  if ! als_konto "$programme/vorher/bin/jssdb" app wiederherstellen "$2" "$1" > /dev/null; then
-    als_konto rm -rf "./$1"
-    als_konto mv -T "$weg" "$1"
-    fehler "Die Sicherung $2 ließ sich nicht zurückholen. '$1' ist, wie es war"
-  fi
-  # Passwords of sources and the like are in no backup, but still here.
-  tar -C "$daten/$weg/zugang" -cf - . | als_konto tar -C "$1/zugang" -xf - --skip-old-files
-  sag "$1: Daten von vor dem Update. Der neuere Stand liegt in $daten/$weg"
+verwerfen() { # PROJECT...: what daten_holen made
+  local p
+  for p in "$@"; do als_konto rm -rf "./$p.wird-geholt" || true; done
 }
 
-# Needs stopped projects. Starts the given ones.
+# Put the backup of a project from before the update beside it, under a name that no project can have.
+daten_holen() { # VERSION PROJECT BACKUP
+  local neu=$2.wird-geholt
+  als_konto rm -rf "./$neu" || fehler "$daten/$neu lässt sich nicht löschen. Nichts ist geändert"
+  if ! als_konto "$programme/$1/bin/jssdb" app wiederherstellen "$3" "$neu" > /dev/null; then
+    verwerfen $(projekte)
+    fehler "Die Sicherung $3 ließ sich nicht zurückholen. Alle Projekte sind, wie sie waren"
+  fi
+  # Passwords of sources and the like are in no backup, but still here. Reading, too, only as the account:
+  # `zugang` could be a link to files that it must not see.
+  if [[ -d $daten/$2/zugang ]]; then
+    als_konto tar -C "$2/zugang" -cf - . | als_konto tar -C "$neu/zugang" -xf - --skip-old-files ||
+      sag "$2: Nicht alles aus dem Ordner zugang ließ sich übernehmen. Sieh im neueren Stand nach" >&2
+  fi
+}
+
+# Swap projects with what daten_holen made: all of them, or none.
+daten_tauschen() { # RECORD PROJECT...
+  local p weg zettel=$1 getauscht=()
+  shift
+  for p in "$@"; do
+    weg=$p.neuer-stand-$(date +%Y-%m-%d-%H%M%S)
+    # Written first, so that aufraeumen can put the project back after an interruption.
+    printf '%s\t%s\n' "$p" "$weg" >> "$zettel" || fehler "$zettel lässt sich nicht schreiben"
+    if als_konto mv -T "$p" "$weg"; then
+      if als_konto mv -T "$p.wird-geholt" "$p"; then
+        getauscht+=("$p" "$weg")
+        continue
+      fi
+      als_konto mv -T "$weg" "$p" || fehler "'$p' liegt jetzt in $daten/$weg. Benenne den Ordner zurück in $p"
+    fi
+    local alle=("$@")
+    set -- "${getauscht[@]}"
+    while (($#)); do
+      als_konto mv -T "$1" "$1.wird-geholt" && als_konto mv -T "$2" "$1" || fehler "Der neuere Stand von '$1' liegt in $daten/$2"
+      shift 2
+    done
+    verwerfen "${alle[@]}"
+    fehler "Der Ordner $daten/$p lässt sich nicht umbenennen, zum Beispiel weil er ein eigenes Laufwerk ist. Alle Projekte sind, wie sie waren"
+  done
+}
+
+# Needs stopped projects. Starts the given ones, and sets `schlecht` if one of them does not run.
+# Call it only where `set -e` works: not behind `if` or before `||`.
 zurueck_zu_vorher() { # DATA: nie, wenn-noetig or immer; PROJECT...
-  local p sicherung modus=$1 neu alt schlecht=0
+  local p weg sicherung zeile zeilen modus=$1 neu alt holen=()
   shift
   neu=$(version_von aktuell) alt=$(version_von vorher)
+  [[ $neu != "$alt" && -x $programme/$alt/bin/jssdb ]] || fehler "Die Version $alt ist nicht vollständig. Nichts ist geändert"
   for p in $(laufende); do systemctl stop "jssdb@$p"; done
-  while IFS=$'\t' read -r p sicherung; do
-    if [[ $modus == immer ]] || { [[ $modus == wenn-noetig ]] && ! kann_lesen "$alt" "$p"; }; then
-      daten_zurueck "$p" "$sicherung"
-    fi
-  done < "$programme/$neu/vor-update"
+  if [[ $modus != nie ]]; then
+    mapfile -t zeilen < "$programme/$neu/vor-update"
+    for zeile in "${zeilen[@]}"; do
+      IFS=$'\t' read -r p sicherung <<< "$zeile"
+      [[ -d $daten/$p ]] || continue
+      if kann_lesen "$alt" "$p"; then
+        # Or it is done already, by a way back that was interrupted.
+        if [[ $modus == wenn-noetig || -n $(weggelegt "$neu" "$p") ]]; then continue; fi
+      fi
+      daten_holen "$alt" "$p" "$sicherung"
+      holen+=("$p")
+    done
+    daten_tauschen "$programme/$neu/weggelegt" "${holen[@]}"
+    while IFS=$'\t' read -r p weg; do
+      if [[ -d $daten/$weg ]]; then sag "$p: Daten von vor dem Update. Der neuere Stand liegt in $daten/$weg"; fi
+    done < <(cat "$programme/$neu/weggelegt" 2> /dev/null)
+  fi
   zeige_auf aktuell "$alt"
   rm -f "$programme/vorher"
   einrichten
-  rm -rf "${programme:?}/$neu"
+  rm -rf "${programme:?}/${neu:?}"
+  schlecht=
   for p in "$@"; do
     starten "$p" || {
       sag "'$p' startet nicht:" >&2
@@ -222,31 +296,69 @@ zurueck_zu_vorher() { # DATA: nie, wenn-noetig or immer; PROJECT...
       schlecht=1
     }
   done
-  return $schlecht
+}
+
+# The newer states of a project that a way back from this version has put aside.
+weggelegt() { # VERSION PROJECT
+  local p weg
+  while IFS=$'\t' read -r p weg; do
+    if [[ $p == "$2" && -d $daten/$weg ]]; then printf '%s\n' "$weg"; fi
+  done < <(cat "$programme/$1/weggelegt" 2> /dev/null)
+}
+
+# What a command left that was killed: it goes back to the state before the step that was not finished.
+aufraeumen() {
+  local p weg
+  rm -f "$programme/aktuell.neu" "$programme/vorher.neu"
+  [[ -x $programme/aktuell/bin/jssdb ]] || fehler "In $programme/aktuell fehlt das Programm. Entferne JSSDB mit 'jssdb-server entfernen' und installiere es neu, die Projekte bleiben"
+  if [[ -L $programme/vorher && $(version_von vorher) == "$(version_von aktuell)" ]]; then rm -f "$programme/vorher"; fi
+  for p in $(projekte); do
+    [[ ! -e $daten/$p ]] || continue
+    weg=$(weggelegt "$(version_von aktuell)" "$p" | tail -n 1)
+    if [[ -n $weg ]]; then als_konto mv -T "$weg" "$p"; fi
+  done
 }
 
 zurueck() {
-  local p modus=nie neu alt zu_neu=()
-  case ${1:-} in '') ;; --mit-daten) modus=immer ;; *) fehler "unbekannt: $1" ;; esac
-  [[ -L $programme/vorher ]] || fehler "Es gibt keine Version, zu der es zurückgehen kann"
+  local p modus=nie ja='' neu alt zu_neu=() seit
+  for p in "$@"; do
+    case $p in --mit-daten) modus=immer ;; --ja) ja=1 ;; *) fehler "unbekannt: $p" ;; esac
+  done
+  [[ -L $programme/aktuell ]] || fehler "JSSDB ist nicht installiert"
+  aufraeumen
+  if [[ ! -L $programme/vorher ]]; then
+    unterbrochene_starten
+    fehler "Es gibt keine Version, zu der es zurückgehen kann. $(version_von aktuell) ist da"
+  fi
   neu=$(version_von aktuell) alt=$(version_von vorher)
-  mapfile -t laufend < <(laufende)
-  trap 'for p in "${laufend[@]}"; do systemctl start --no-block "jssdb@$p" || true; done' EXIT
-  for p in "${laufend[@]}"; do systemctl stop "jssdb@$p"; done
-  if [[ $modus == nie ]]; then
-    for p in $(projekte); do kann_lesen "$alt" "$p" || zu_neu+=("$p"); done
-    if ((${#zu_neu[@]})); then
-      fehler "$alt kann die Daten von ${zu_neu[*]} nicht mehr lesen, weil $neu sie in einem neuen Format gespeichert hat.
+  [[ -x $programme/$alt/bin/jssdb && -f $programme/$neu/vor-update ]] || fehler "Die Version $alt ist nicht vollständig, zu ihr geht es nicht zurück. Nichts ist geändert"
+  if [[ $modus == immer && -z $ja ]]; then
+    seit=$(date -r "$programme/$neu/vor-update" '+%d.%m.%Y %H:%M')
+    sag "Mit den Daten von vor dem Update vom $seit gehen diese Projekte zurück:"
+    cut -f 1 "$programme/$neu/vor-update" | sed 's/^/  /'
+    sag "Was seitdem eingegeben und geladen wurde, fehlt dann dort. Es bleibt in einem Ordner daneben.
+Noch ist nichts geändert. So geht es weiter:
+  jssdb-server zurueck --mit-daten --ja"
+    return
+  fi
+  anhalten
+  for p in $(projekte); do
+    if [[ $modus == immer ]] && grep -qxF -- "$p" <<< "$(cut -f 1 "$programme/$neu/vor-update")"; then continue; fi
+    kann_lesen "$alt" "$p" || zu_neu+=("$p")
+  done
+  if ((${#zu_neu[@]})) && [[ $modus == immer ]]; then
+    fehler "Von ${zu_neu[*]} gibt es keine Daten von vor dem Update, und $alt kann die jetzigen nicht lesen.
+Nichts ist geändert, $neu läuft weiter. Ohne diese Projekte geht es, ihre Daten bleiben liegen. Für jedes davon:
+  systemctl disable --now jssdb@NAME; mv $einstellungen/NAME.conf $einstellungen/NAME.conf.aus"
+  elif ((${#zu_neu[@]})); then
+    fehler "$alt kann die Daten von ${zu_neu[*]} nicht mehr lesen, weil $neu sie in einem neuen Format gespeichert hat.
 Nichts ist geändert, $neu läuft weiter. Mit den Daten von vor dem Update geht es zurück:
   jssdb-server zurueck --mit-daten
 Was seitdem eingegeben wurde, fehlt dann. Es bleibt in einem Ordner daneben."
-    fi
   fi
-  zurueck_zu_vorher "$modus" "${laufend[@]}" || {
-    trap - EXIT
-    fehler "$alt ist wieder da, aber nicht alle Projekte laufen"
-  }
-  trap - EXIT
+  zurueck_zu_vorher "$modus" "${laufend[@]}"
+  fertig
+  [[ -z $schlecht ]] || fehler "$alt ist wieder da, aber nicht alle Projekte laufen"
   sag "$alt ist wieder da"
 }
 
@@ -283,6 +395,7 @@ stand() {
   [[ -L $programme/aktuell ]] || fehler "JSSDB ist nicht installiert"
   "$programme/aktuell/bin/jssdb" version
   if [[ -L $programme/vorher ]]; then sag "davor: $(version_von vorher)"; fi
+  if [[ -e $angehalten ]]; then sag "Ein Update oder der Weg zurück läuft gerade oder wurde unterbrochen. Dann rufe den Befehl noch einmal auf"; fi
   for p in $(projekte); do
     sag "$p: $(systemctl is-active "jssdb@$p" || true), $(option "$p" --adresse 127.0.0.1):$(option "$p" --port 4080)"
   done
