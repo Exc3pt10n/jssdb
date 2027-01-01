@@ -258,7 +258,7 @@ curl https://jssdb.firma.de/health
 | 503, `{"status":"fehler"}` | Eine Tabelle ist beschädigt, oder die Seite hängt seit zwei Minuten |
 | keine Antwort | JSSDB oder der Server steht |
 
-Wer angemeldet ist und Daten laden darf, sieht dort auch, was nicht stimmt. Startet ein Programm JSSDB von selbst neu, soll es `/health/live` abfragen. Das meldet nur, ob die Seite hängt. Bei einer beschädigten Tabelle würde ein Neustart alles schlimmer machen.
+Wer angemeldet ist und Daten laden darf, sieht dort auch, was nicht stimmt. Startet ein Programm JSSDB von selbst neu, soll es `/health/live` abfragen. Das meldet nur, ob die Seite hängt. Bei einer beschädigten Tabelle würde ein Neustart alles schlimmer machen. Speichert ein Lauf gerade sehr große Tabellen, gilt die Seite erst nach zwei Stunden als hängend, damit niemand ihn abbricht.
 
 **Messwerte für Prometheus** stehen unter `/metrics`: freier Platz, Alter der Sicherungen, Ende des Zertifikats, letzter Lauf, Zeilen und Alter jeder Tabelle, Dauer der Anfragen. Die Überwachung braucht dafür ein eigenes Geheimnis, auch während die Seite läuft:
 
