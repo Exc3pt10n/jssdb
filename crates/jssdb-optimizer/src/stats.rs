@@ -2,8 +2,8 @@
 
 use crate::mix;
 use jssdb_jqir::CmpOp;
-use jssdb_storage::{Column, ColumnData, LoadError, Table, ZONE_ROWS, Zones, get_bit, parallel};
-use jssdb_types::{DataType, Value, canonical_f64, cmp_f64};
+use jssdb_storage::{Column, ColumnData, Table, ZONE_ROWS, Zones, get_bit, parallel};
+use jssdb_types::{Cancel, DataType, Result, Value, canonical_f64, cmp_f64};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,8 @@ const PARTS: usize = 32;
 pub struct ColumnStatistics {
     /// Whether anything but the type was known, and the sample has values. The values of a column may not be loaded.
     pub known: bool,
+    /// Parts of it were to be read, but that failed. There is no point in trying that again for each query.
+    pub unreadable: bool,
     pub min: Option<Value>,
     pub max: Option<Value>,
     pub null_fraction: f64,
@@ -63,6 +65,14 @@ impl Default for Statistics {
     }
 }
 
+impl TableStatistics {
+    /// Whether both samples were taken from the same rows, as far as that can be seen.
+    fn same_rows(&self, other: &TableStatistics) -> bool {
+        let of = |t: &TableStatistics| (t.schema_fingerprint, t.rows, t.in_parts, t.sample.len());
+        of(self) == of(other)
+    }
+}
+
 impl Statistics {
     /// `sample_rows` rows are read per table, at least one and at most 65,536.
     pub fn new(sample_rows: usize) -> Self {
@@ -72,11 +82,11 @@ impl Statistics {
     /// Collect or replace the statistics of one table. Of a column that is not loaded nothing is known, unless
     /// it was known before and the table has the same number of rows.
     pub fn collect(&mut self, name: &str, table: &Table) -> CollectionCost {
-        self.collect_for(name, table, &[])
+        self.collect_for(name, table, &[], &Cancel::new()).expect("nobody cancels it")
     }
 
     /// The same, but if some of `columns` are not loaded, read a few parts of them.
-    pub fn collect_for(&mut self, name: &str, table: &Table, columns: &[usize]) -> CollectionCost {
+    pub fn collect_for(&mut self, name: &str, table: &Table, columns: &[usize], cancel: &Cancel) -> Result<CollectionCost> {
         let start = Instant::now();
         let fingerprint = table.schema().fingerprint();
         let before = self.tables.remove(name).filter(|t| t.rows == table.rows() && t.schema_fingerprint == fingerprint);
@@ -88,25 +98,50 @@ impl Statistics {
         let keep = before.as_ref().filter(|t| t.in_parts == in_parts && t.sample.len() == n);
         let was_known = |i: usize| before.as_ref().is_some_and(|t| t.columns[i].known);
         let picked = pick(rows, n, in_parts);
-        let all = table.columns().iter().enumerate().map(|(i, c)| {
+        let one = |(i, c): (usize, &Column)| {
             if loaded[i] {
                 let values: Vec<Value> = picked.iter().map(|r| shorten(c.get(*r))).collect();
-                return (column(c, &values), values);
+                return Ok((column(c, &values), values));
             }
             let kept = keep.filter(|t| t.columns[i].known);
             if let Some(t) = kept {
-                return (t.columns[i].clone(), t.sample.iter().map(|r| r[i].clone()).collect());
+                return Ok((t.columns[i].clone(), t.sample.iter().map(|r| r[i].clone()).collect()));
             }
             // If it cannot be read, the query will say so.
-            let read = if columns.contains(&i) || was_known(i) { stored_column(c, &picked).ok() } else { None };
-            read.unwrap_or_else(|| (unknown(c), vec![Value::Null; n]))
-        });
-        let (columns, values): (Vec<_>, Vec<_>) = all.unzip();
+            let wanted = columns.contains(&i) || was_known(i);
+            let read = if wanted { stored_column(c, &picked, cancel)? } else { None };
+            let nothing = || (ColumnStatistics { unreadable: wanted, ..unknown(c) }, vec![Value::Null; n]);
+            Ok(read.unwrap_or_else(nothing))
+        };
+        let all = table.columns().iter().enumerate().map(one).collect::<Result<Vec<_>>>()?;
+        let (columns, values): (Vec<_>, Vec<_>) = all.into_iter().unzip();
         let mut values: Vec<_> = values.into_iter().map(Vec::into_iter).collect();
         let sample = (0..n).map(|_| values.iter_mut().map(|v| v.next().expect("one for each row")).collect()).collect();
         let stats = TableStatistics { schema_fingerprint: fingerprint, rows, columns, sample, in_parts };
         self.tables.insert(name.into(), stats);
-        CollectionCost { rows_read: n, elapsed: start.elapsed() }
+        Ok(CollectionCost { rows_read: n, elapsed: start.elapsed() })
+    }
+
+    /// A copy of what is known about some tables, to add to it while others use the original.
+    pub fn only<'n>(&self, tables: impl IntoIterator<Item = &'n String>) -> Statistics {
+        let one = |n: &String| Some((n.clone(), self.tables.get(n)?.clone()));
+        Statistics { sample_rows: self.sample_rows, tables: tables.into_iter().filter_map(one).collect() }
+    }
+
+    /// Take over what `other` knows. If it describes the same rows of a table, what is known here stays.
+    pub fn learn(&mut self, other: Statistics) {
+        for (name, mut new) in other.tables {
+            if let Some(old) = self.tables.get(&name).filter(|old| old.same_rows(&new)) {
+                // Another query may have read other columns meanwhile. The rows of the sample are the same.
+                for (i, c) in old.columns.iter().enumerate().filter(|(_, c)| c.known) {
+                    if !new.columns[i].known {
+                        new.columns[i] = c.clone();
+                        new.sample.iter_mut().zip(&old.sample).for_each(|(n, o)| n[i] = o[i].clone());
+                    }
+                }
+            }
+            self.tables.insert(name, new);
+        }
     }
 
     /// Replace sampled distinct counts, which are poor for skewed data, by sketches
@@ -163,23 +198,28 @@ fn pick(rows: usize, n: usize, in_parts: bool) -> Vec<usize> {
 }
 
 /// What can be learned about a column without loading it, and its values in some rows, which are in ascending order.
-fn stored_column(c: &Column, rows: &[usize]) -> Result<(ColumnStatistics, Vec<Value>), LoadError> {
+/// Nothing if it cannot be read. Each thread holds the values of one zone meanwhile.
+fn stored_column(c: &Column, rows: &[usize], cancel: &Cancel) -> Result<Option<(ColumnStatistics, Vec<Value>)>> {
     let groups = rows.chunk_by(|a, b| a / ZONE_ROWS == b / ZONE_ROWS);
     let read = parallel::map(groups, parallel::available(), |rows| {
+        cancel.check()?;
         let start = rows[0] / ZONE_ROWS * ZONE_ROWS;
-        let piece = c.piece(start..c.len().min(start + ZONE_ROWS))?;
-        Ok(rows.iter().map(|r| shorten(piece.get(r - start))).collect::<Vec<_>>())
+        let piece = c.piece(start..c.len().min(start + ZONE_ROWS)).ok();
+        Ok(piece.map(|p| rows.iter().map(|r| shorten(p.get(r - start))).collect::<Vec<_>>()))
     });
-    let values = read.into_iter().collect::<Result<Vec<_>, _>>()?.concat();
+    let Some(values) = read.into_iter().collect::<Result<Option<Vec<_>>>>()? else { return Ok(None) };
+    let values = values.concat();
     let all = c.len() as f64;
     let nulls = values.iter().filter(|v| v.is_null()).count() as f64 / values.len().max(1) as f64;
     let mut s = ColumnStatistics { known: true, null_fraction: nulls, ..unknown(c) };
     s.distinct = distinct_estimate(non_null(&values), all * (1.0 - nulls));
-    if let Some(d) = c.stored_dictionary()? {
+    let Ok(dictionary) = c.stored_dictionary() else { return Ok(None) };
+    if let Some(d) = dictionary {
         (s.dictionary, s.distinct) = (true, d.len() as f64);
     }
     if c.has_stored_zones() {
-        for (zones, _) in c.stored_zones(0..c.len())? {
+        let Ok(all) = c.stored_zones(0..c.len()) else { return Ok(None) };
+        for (zones, _) in all {
             s.zones.extend(zones);
         }
         s.zone_width = zone_width(&s.zones);
@@ -193,7 +233,7 @@ fn stored_column(c: &Column, rows: &[usize]) -> Result<(ColumnStatistics, Vec<Va
         }
     }
     s.distinct = s.distinct.min(all);
-    Ok((s, values))
+    Ok(Some((s, values)))
 }
 
 fn non_null(sample: &[Value]) -> Vec<&[Value]> {
@@ -205,6 +245,7 @@ fn unknown(c: &Column) -> ColumnStatistics {
     let rows = c.len() as f64;
     ColumnStatistics {
         known: false,
+        unreadable: false,
         min: None,
         max: None,
         null_fraction: 0.0,
@@ -235,6 +276,7 @@ fn column(c: &Column, sample: &[Value]) -> ColumnStatistics {
     };
     ColumnStatistics {
         known: true,
+        unreadable: false,
         min: stats.min.clone(),
         max: stats.max.clone(),
         null_fraction: if rows > 0.0 { stats.null_count as f64 / rows } else { 0.0 },

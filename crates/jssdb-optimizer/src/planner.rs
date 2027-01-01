@@ -67,26 +67,29 @@ impl Planner {
     pub fn improve(&self, plan: &ValidatedPlan, db: &Database, cancel: &Cancel) -> Result<(ValidatedPlan, Vec<Node>)> {
         // The statistics of columns that are loaded are better.
         db.load_within(plan.root(), cancel)?;
-        let mut known = self.statistics.read().unwrap_or_else(PoisonError::into_inner);
+        let known = self.statistics.read().unwrap_or_else(PoisonError::into_inner);
         let missing = outdated(known.as_ref(), plan, db);
-        if !missing.is_empty() {
-            drop(known);
-            let mut all = self.statistics.write().unwrap_or_else(PoisonError::into_inner);
-            let s = all.get_or_insert_default();
-            // Another query may have done it meanwhile.
-            for (name, columns) in outdated(Some(s), plan, db) {
-                if let Some(t) = db.table(&name) {
-                    s.collect_for(&name, t, &columns);
-                }
-            }
-            drop(all);
-            known = self.statistics.read().unwrap_or_else(PoisonError::into_inner);
+        let improve = |s: &Statistics| {
+            let better = rewrite(plan, db, s);
+            let parts = repeated(&better, db, s);
+            Ok((better, parts))
+        };
+        if missing.is_empty() {
+            return improve(known.as_ref().unwrap_or(&Statistics::default()));
         }
-        let none = Statistics::default();
-        let s = known.as_ref().unwrap_or(&none);
-        let better = rewrite(plan, db, s);
-        let parts = repeated(&better, db, s);
-        Ok((better, parts))
+        // Others need not wait while something is read. Two queries may read the same.
+        let mut names = Vec::new();
+        plan.root().each_scan(&mut |name, _| names.push(name.to_string()));
+        let mut own = known.as_ref().map(|k| k.only(&names)).unwrap_or_default();
+        drop(known);
+        for (name, columns) in &missing {
+            if let Some(t) = db.table(name) {
+                own.collect_for(name, t, columns, cancel)?;
+            }
+        }
+        let better = improve(&own);
+        self.statistics.write().unwrap_or_else(PoisonError::into_inner).get_or_insert_default().learn(own);
+        better
     }
 }
 
@@ -98,7 +101,7 @@ fn outdated(s: Option<&Statistics>, plan: &ValidatedPlan, db: &Database) -> Vec<
         let fits = s.and_then(|s| s.table(name)).is_some_and(|s| {
             s.schema_fingerprint == t.schema().fingerprint()
                 && s.rows.abs_diff(t.rows()) <= s.rows / 10
-                && columns.iter().all(|c| s.columns[*c].known)
+                && columns.iter().all(|c| s.columns[*c].known || s.columns[*c].unreadable && !t.columns()[*c].is_loaded())
         });
         let (all, missing) = out.entry(name.into()).or_default();
         all.extend(columns);
