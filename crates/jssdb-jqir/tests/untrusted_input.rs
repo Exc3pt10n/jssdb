@@ -47,6 +47,9 @@ fn sample() -> Plan {
             Windowed { name: "w1".into(), func: WindowFunc::DenseRank, arg: None },
             Windowed { name: "w2".into(), func: WindowFunc::Running(AggFunc::Max), arg: Some(0) },
             Windowed { name: "w3".into(), func: WindowFunc::Aggregate(AggFunc::Count), arg: None },
+            Windowed { name: "w4".into(), func: WindowFunc::Framed(FrameFunc::Aggregate(AggFunc::Count), Frame { unit: FrameUnit::Rows, from: Edge::First, to: Edge::Near(i64::MIN) }), arg: None },
+            Windowed { name: "w5".into(), func: WindowFunc::Framed(FrameFunc::Last(true), Frame { unit: FrameUnit::Range, from: Edge::Near(0), to: Edge::Last }), arg: Some(1) },
+            Windowed { name: "w6".into(), func: WindowFunc::Framed(FrameFunc::Nth(3), Frame { unit: FrameUnit::Groups, from: Edge::Near(i64::MAX), to: Edge::Near(0) }), arg: Some(0) },
         ])
         .sort(vec![key])
         .slice(2, 3)

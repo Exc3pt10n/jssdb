@@ -58,8 +58,12 @@ LIMIT n [OFFSET m]
 - `CASE WHEN c THEN x ... [ELSE y] END` and `CASE v WHEN w THEN x ... [ELSE y] END`.
 - `COALESCE(x, ...)` and `NULLIF(x, y)`.
 - `(SELECT ...)` as a value.
-- Window functions in `SELECT` and `ORDER BY`: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG(x [, rows])`, `LEAD(x [, rows])` and
-  `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, each with `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS UNBOUNDED PRECEDING])`.
+- Window functions in `SELECT`, `QUALIFY` and `ORDER BY`, with `OVER ([PARTITION BY ...] [ORDER BY ...] [frame])`:
+  `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `PERCENT_RANK()`, `CUME_DIST()`, `NTILE(parts)`, `LAG(x [, rows [, default]])` and `LEAD` likewise,
+  `FIRST_VALUE(x)` and `LAST_VALUE(x)`, both also with `IGNORE NULLS`, `NTH_VALUE(x, n)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG` and those made of them, such as `BOOL_AND`.
+- Frames: `ROWS`, `RANGE` or `GROUPS`, then `BETWEEN a AND b` or only `a`, each being `UNBOUNDED PRECEDING`, `2 PRECEDING`, `CURRENT ROW`, `2 FOLLOWING`
+  or `UNBOUNDED FOLLOWING`; for `RANGE` over dates and timestamps `INTERVAL '7' DAY PRECEDING`, also in `HOUR`, `MINUTE` and `SECOND`.
+- `WINDOW w AS (...)` after `HAVING` for `OVER w` and `OVER (w ROWS ...)`, and behind it `QUALIFY condition`, which filters by window functions.
 - `ROUND(x, places)`; for i64 and decimals it is the same as `CAST(x AS DECIMAL(18, places))`.
   A division of decimals directly inside of either, such as `ROUND(amount * part / total, 2)`, is computed on integers and exact.
 - `a || b` joins texts and converts other types as `CAST(x AS VARCHAR)` does. It is NULL if one part is, and binds weaker than `+`, stronger than comparisons.
@@ -74,7 +78,7 @@ LIMIT n [OFFSET m]
   with `UNION ALL` such a query fails after 10,000 rounds.
 - Comments `-- ...` and `/* ... */`, and one trailing `;`.
 
-Everything else is an error. Notably missing: `DISTINCT ON`, other window functions and frames, other scalar
+Everything else is an error. Notably missing: `DISTINCT ON`, `EXCLUDE` in frames, `DISTINCT` and ordered aggregates as window functions, other scalar
 functions, standard deviations, aggregates that collect values such as `STRING_AGG`, subqueries in `GROUP BY`, `ON` and aggregates, and `SELECT` without `FROM`, which only [clients of PostgreSQL](postgres.md) can use.
 Tables can be written as `public.name`, but there are no other schemas.
 
@@ -348,10 +352,16 @@ the right side without a match, so both of its sides are evaluated twice. The ta
 first, by their own `ON` alone. An equality in `WHERE` is therefore no key for them: write
 `a JOIN b ON a.x = b.x RIGHT JOIN c ...`. Behind a comma (`a, b RIGHT JOIN c`) they are refused.
 
-**Window functions** see the rows after `WHERE`, `GROUP BY` and `HAVING`, and before `DISTINCT` and `LIMIT`. To filter by one, put it into a
-subquery in `FROM`. An aggregate with `ORDER BY` covers the rows up to the current one and all that are equal to it in
-the order; with `ROWS UNBOUNDED PRECEDING` it ends at the current row. Rows that the order leaves equal are ordered by the
+**Window functions** see the rows after `WHERE`, `GROUP BY` and `HAVING`, and before `DISTINCT` and `LIMIT`. To filter by one, write
+`QUALIFY`, for example `QUALIFY ROW_NUMBER() OVER (PARTITION BY customer ORDER BY day DESC) = 1` for the newest row of each customer. It can use the names that
+`SELECT` gives; a column of the same name comes first. An aggregate with `ORDER BY` covers the rows up to the current one and all that are equal to it in
+the order, and so do `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE`; with `ROWS UNBOUNDED PRECEDING` it ends at the current row. For the last value of
+all write `LAST_VALUE(x) OVER (... ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)`. Rows that the order leaves equal are ordered by the
 other columns the query reads, so that results do not change from run to run, but better name a column that settles it.
+
+`ROWS` counts rows, `GROUPS` counts groups of equal rows, and `RANGE` compares values: `RANGE INTERVAL '6' DAY PRECEDING` covers seven days, however many rows
+they have. `RANGE` with a distance needs exactly one integer, decimal, date or timestamp in `ORDER BY`; rows where that is NULL only see each other. Over an empty frame
+`COUNT` is 0 and everything else NULL. The ranking functions, `LAG` and `LEAD` pay no attention to a frame.
 
 **Subqueries** become joins, so none runs once per row.
 
@@ -382,7 +392,7 @@ results do not change from run to run; DuckDB gives the one it finds first. `ANY
 
 **MEDIAN and QUANTILE_CONT** take numbers, interpolate between the two nearest values and give an f64, for decimals too. `QUANTILE_DISC` takes one
 of the values, of any type: the first one up to which the given share of all lies. The share is a literal from 0 to 1 with at most 6 decimal
-places. These sort the values of each group, which is much slower than other aggregates: 0.9 s for 3M rows on 4 cores.
+places. These sort the values of each group, which is much slower than other aggregates: 0.6 s for 3M rows in 1,000 groups on 4 cores.
 
 **FILTER** computes nothing for the rows that it leaves out, so `SUM(a / b) FILTER (WHERE b <> 0)` is safe. `COUNT_IF` is 0 without rows, in DuckDB it is NULL.
 Each `DISTINCT`, mode, quantile, `ARG_MAX` or `ARG_MIN` is a grouping of its own, as for `COUNT(DISTINCT x)`. None of them can be a window function.

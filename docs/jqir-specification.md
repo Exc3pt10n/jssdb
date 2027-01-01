@@ -35,7 +35,12 @@ A window splits its input into partitions of rows that agree in the given column
 the keys, with ties broken as below. Rows with equal keys are peers. The functions are `row-number`, `rank`,
 `dense-rank`, `(lag COLUMN ROWS)`, `(lead COLUMN ROWS)`, and the aggregates over a column or, for `count`, over nothing.
 An aggregate covers the partition up to the last peer of the row, or with `running-` before its name up to the row
-itself. Without keys all rows of a partition are peers. An i64 sum is an error if the value of any row overflows.
+itself. Without keys all rows of a partition are peers.
+
+With a frame behind it, as in `("s" sum 2 (rows -2 0))`, a function covers only the rows from one edge to the other, both included. An edge is `first`, `last` or a
+distance, negative before the row and positive behind it. `rows` counts rows, `groups` counts groups of peers, and `range` takes the difference in the only key, an i64, in the
+direction of the order; there 0 stands for the peers of the row, and a NULL is at any distance from other NULLs and only from them. Besides the aggregates, `first`, `last`, `first-not-null`,
+`last-not-null` and `(nth COLUMN N)`, counted from 1, can have a frame and must have one. Over no rows all but `count` are NULL. An i64 sum is an error if the value of any row overflows.
 
 Sort ties are broken by all columns in ascending order, NULL last. `limit` therefore
 returns the same rows whatever the physical order.

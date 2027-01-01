@@ -80,6 +80,8 @@ struct Gen<'a> {
     r: &'a mut Rng,
     /// Qualified column names by type; all from tables shaped like `t`.
     tables: Vec<&'static str>,
+    /// What the query has to define after WINDOW.
+    windows: Vec<String>,
 }
 
 impl Gen<'_> {
@@ -273,14 +275,36 @@ impl Gen<'_> {
         let (call, frame) = if settled {
             order.extend(self.tables.iter().map(|t| format!("{t}.id")));
             let n = self.r.below(4);
-            match self.r.below(3) {
-                0 => ("row_number()".into(), ""),
-                1 => (format!("{}({}{})", self.r.pick(&["lag", "LEAD"]), self.any(), if n == 1 { String::new() } else { format!(", {n}") }), ""),
-                _ => (self.aggregate(), self.r.pick(&[" ROWS UNBOUNDED PRECEDING", " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"])),
+            match self.r.below(6) {
+                0 => (self.r.pick(&["row_number()", "ntile(3)", "NTILE(2)", "ntile(100)"]).into(), String::new()),
+                1 => {
+                    let x = self.any();
+                    let n = match n { 1 => String::new(), _ if self.r.below(3) == 0 => format!(", {n}, {x}"), _ => format!(", {n}") };
+                    (format!("{}({x}{n})", self.r.pick(&["lag", "LEAD"])), String::new())
+                }
+                2 | 3 => {
+                    let x = self.any();
+                    let call = match self.r.below(5) {
+                        0 => format!("nth_value({x}, {})", 1 + self.r.below(3)),
+                        1 => format!("first_value({x} IGNORE NULLS)"),
+                        2 => format!("last_value({x} IGNORE NULLS)"),
+                        _ => format!("{}({x})", self.r.pick(&["first_value", "last_value"])),
+                    };
+                    (call, self.frame("ROWS"))
+                }
+                _ => (self.aggregate(), self.frame("ROWS")),
             }
+        } else if self.r.below(3) == 0 {
+            (self.r.pick(&["rank()", "DENSE_RANK()", "percent_rank()", "cume_dist()"]).into(), String::new())
+        } else if self.r.below(3) == 0 {
+            // A distance needs one number or point in time to order by.
+            let (by, far) = self.r.pick(&["n 2", "k 1", "p 1.5", "d INTERVAL 3 DAY", "ts INTERVAL '36' HOUR", "ts INTERVAL 100 DAY"]).split_once(' ').unwrap();
+            order = vec![format!("{}{}", self.col(&[by]), self.r.pick(&["", " DESC", " NULLS FIRST", " DESC NULLS LAST"]))];
+            let frame = self.frame("RANGE").replace(" 1 ", &format!(" {far} "));
+            (self.aggregate(), frame)
         } else {
-            let frame = if order.is_empty() { "" } else { self.r.pick(&["", "", " RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"]) };
-            (if self.r.below(3) == 0 { self.r.pick(&["rank()", "DENSE_RANK()"]).into() } else { self.aggregate() }, frame)
+            let frame = if order.is_empty() { String::new() } else { self.frame("GROUPS") };
+            (self.aggregate(), if frame.contains(['1', '2']) || self.r.below(2) == 0 { frame } else { frame.replace("GROUPS", "RANGE") })
         };
         let mut over = String::new();
         if !partition.is_empty() {
@@ -290,7 +314,26 @@ impl Gen<'_> {
             over += &format!("ORDER BY {}", order.join(", "));
         }
         let call = if call.contains("DISTINCT") || call.contains(" + count(*)") { "count(*)".into() } else { call };
+        if self.r.below(4) == 0 {
+            // By a name, and perhaps extended.
+            let name = format!("w{}", self.windows.len());
+            let whole = self.r.below(2) == 0;
+            self.windows.push(format!("{name} AS ({over}{})", if whole { &frame } else { "" }));
+            return if whole { format!("{call} OVER {name}") } else { format!("{call} OVER ({name}{frame})") };
+        }
         format!("{call} OVER ({over}{frame})")
+    }
+
+    /// The frame of a window or nothing. A distance is 1, or 2 with ROWS and GROUPS.
+    fn frame(&mut self, unit: &str) -> String {
+        let n = if unit == "RANGE" { "1" } else { self.r.pick(&["1", "2"]) };
+        let edges = ["UNBOUNDED PRECEDING", "1 PRECEDING", "CURRENT ROW", "1 FOLLOWING", "UNBOUNDED FOLLOWING"];
+        let (from, to) = (self.r.below(4), 1 + self.r.below(4));
+        match self.r.below(6) {
+            0 => String::new(),
+            1 => format!(" {unit} {}", edges[from.min(2)]),
+            _ => format!(" {unit} BETWEEN {} AND {}", edges[from.min(to)].replace('1', n), edges[from.max(to)]),
+        }
     }
 
     fn from(&mut self) -> String {
@@ -326,7 +369,7 @@ impl Gen<'_> {
             }
             2 => {
                 self.tables = vec!["s"];
-                let inner = Gen { r: &mut *self.r, tables: vec!["t"] }.bool(1);
+                let inner = Gen { r: &mut *self.r, tables: vec!["t"], windows: vec![] }.bool(1);
                 format!("(SELECT * FROM t WHERE {inner} ORDER BY n DESC, id LIMIT 30) AS s")
             }
             3 if self.r.below(2) == 0 => {
@@ -458,6 +501,16 @@ impl Gen<'_> {
             }
             if self.r.below(4) == 0 {
                 items.extend((0..1 + self.r.below(3)).map(|_| self.window()));
+                let qualify = match self.r.below(6) {
+                    0 => format!(" QUALIFY {} IS NOT NULL AND {}", self.window(), self.bool(1)),
+                    1 => format!(" QUALIFY c{} IS NOT NULL", items.len() - 1),
+                    2 => format!(" QUALIFY rank() OVER (ORDER BY {}) < 9", self.col(&["n", "k", "g"])),
+                    _ => String::new(),
+                };
+                if !self.windows.is_empty() {
+                    tail += &format!(" WINDOW {}", std::mem::take(&mut self.windows).join(", "));
+                }
+                tail += &qualify;
             }
             if self.r.below(2) == 0 {
                 order = format!("{} + 1 {}, ", self.col(&["id", "n", "x"]), self.r.pick(&["", "ASC", "DESC", "NULLS FIRST", "DESC NULLS LAST"]));
@@ -545,7 +598,7 @@ fn random(offset: u64, query: fn(&mut Gen) -> String) {
     println!("seed {seed}");
     let (db, script) = setup(&mut r);
     let cases = env("JSSDB_CASES").unwrap_or(1000);
-    let queries: Vec<_> = (0..cases).map(|_| query(&mut Gen { r: &mut r, tables: vec![] })).collect();
+    let queries: Vec<_> = (0..cases).map(|_| query(&mut Gen { r: &mut r, tables: vec![], windows: vec![] })).collect();
     compare(&db, script, &queries);
 }
 
@@ -690,7 +743,7 @@ fn random_new_tables() {
     let mut r = Rng(0x7AB1_E5CD);
     let (db, script) = setup(&mut r);
     let queries: Vec<_> = (0..500).map(|i| {
-        let mut g = Gen { r: &mut r, tables: vec![] };
+        let mut g = Gen { r: &mut r, tables: vec![], windows: vec![] };
         format!("CREATE TABLE new AS {}", if i % 4 == 0 { g.union() } else { g.query() })
     }).collect();
     let in_duckdb = |c: &String| format!("BEGIN;\n{c};\nSELECT * FROM new;\nROLLBACK");
@@ -705,7 +758,7 @@ fn random_new_tables() {
 fn compare_changes(seed: u64, change: fn(&mut Gen) -> String) {
     let mut r = Rng(seed);
     let (db, script) = setup(&mut r);
-    let changes: Vec<_> = (0..1000).map(|_| change(&mut Gen { r: &mut r, tables: vec![] })).collect();
+    let changes: Vec<_> = (0..1000).map(|_| change(&mut Gen { r: &mut r, tables: vec![], windows: vec![] })).collect();
     let in_duckdb = |c: &String| format!("BEGIN;\n{c};\nSELECT * FROM t;\nROLLBACK");
     let Some(theirs) = duckdb(script, &changes.iter().map(in_duckdb).collect::<Vec<_>>()) else { return };
     let mut sizes = std::collections::BTreeSet::new();

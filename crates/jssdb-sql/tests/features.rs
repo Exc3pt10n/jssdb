@@ -650,6 +650,42 @@ fn subqueries_in_select_and_order_by() {
 }
 
 #[test]
+fn window_frames() {
+    // n is 10, NULL, 30, 40, 50 and g is a, b, a, NULL, b.
+    assert_eq!(rows("SELECT id, sum(n) OVER (ORDER BY id ROWS 1 PRECEDING), avg(n) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t"),
+        ["1 10 10.0", "2 10 20.0", "3 30 35.0", "4 70 40.0", "5 90 45.0"]);
+    assert_eq!(rows("SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING), max(n) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) FROM t"),
+        ["1 2 NULL", "2 2 10", "3 1 10", "4 0 30", "5 0 40"]);
+    // By the values, in the direction of the order. NULLs are only near each other.
+    assert_eq!(rows("SELECT n, count(*) OVER (ORDER BY n RANGE 10 PRECEDING), count(*) OVER (ORDER BY n DESC RANGE 10 PRECEDING) FROM t"),
+        ["10 1 1", "30 1 2", "40 2 2", "50 2 1", "NULL 1 1"]);
+    assert_eq!(rows("SELECT d, count(*) OVER (ORDER BY d RANGE INTERVAL 1 DAY PRECEDING) FROM e"), ["1969-12-31 1", "2013-07-01 1", "2013-07-02 2"]);
+    assert_eq!(rows("SELECT id, count(*) OVER (ORDER BY p RANGE BETWEEN 0.5 PRECEDING AND 0.5 FOLLOWING) FROM m").len(), 3);
+    assert_eq!(rows("SELECT id, sum(id) OVER (ORDER BY g GROUPS 1 PRECEDING) FROM t"), ["1 4", "2 11", "3 4", "4 11", "5 11"]);
+    let q = "SELECT id, first_value(n) OVER w, last_value(n) OVER w, last_value(n IGNORE NULLS) OVER w, nth_value(n, 2) OVER w, \
+             last_value(n) OVER (w ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t WINDOW w AS (ORDER BY id)";
+    assert_eq!(rows(q), ["1 10 10 10 NULL 50", "2 10 NULL 10 NULL 50", "3 10 30 30 NULL 50", "4 10 40 40 NULL 50", "5 10 50 50 NULL 50"]);
+    assert_eq!(rows("SELECT id, lag(n, 1, 0) OVER (ORDER BY id), lead(n, 2, -id) OVER (ORDER BY id), lag(n, 1, 0.5) OVER (ORDER BY id) FROM t"),
+        ["1 0 30 0.5", "2 10 40 10.0", "3 NULL 50 NULL", "4 30 -4 30.0", "5 40 -5 40.0"]);
+    assert_eq!(rows("SELECT id, ntile(2) OVER (ORDER BY id), ntile(9) OVER (ORDER BY id), percent_rank() OVER (ORDER BY g), cume_dist() OVER (ORDER BY g) FROM t"),
+        ["1 1 1 0.0 0.4", "2 1 2 0.5 0.8", "3 1 3 0.0 0.4", "4 2 4 1.0 1.0", "5 2 5 0.5 0.8"]);
+    assert_eq!(rows("SELECT id, percent_rank() OVER (PARTITION BY id) FROM t WHERE id < 3"), ["1 0.0", "2 0.0"]);
+    // Names belong to one SELECT. One can build on another.
+    let q = "SELECT id, (SELECT max(c) FROM (SELECT count(*) OVER w AS c FROM u WINDOW w AS ())), sum(id) OVER w FROM t WINDOW v AS (PARTITION BY g), w AS (v ORDER BY id) ORDER BY rank() OVER (w), id";
+    assert_eq!(rows(q), ["1 4 1", "2 4 2", "4 4 4", "3 4 4", "5 4 7"]);
+}
+
+#[test]
+fn qualify() {
+    assert_eq!(rows("SELECT g, id FROM t QUALIFY row_number() OVER (PARTITION BY g ORDER BY id DESC) = 1"), ["NULL 4", "a 3", "b 5"]);
+    assert_eq!(rows("SELECT id, rank() OVER (ORDER BY n DESC) AS r FROM t WHERE n > 10 QUALIFY r < 3 AND id > 4"), ["5 1"]);
+    // A column of the table comes before a name in SELECT.
+    assert_eq!(rows("SELECT id, rank() OVER (ORDER BY n DESC) AS n FROM t QUALIFY n = 50"), ["5 1"]);
+    assert_eq!(rows("SELECT g, sum(n) FROM t GROUP BY g HAVING g IS NOT NULL QUALIFY sum(n) = max(sum(n)) OVER ()"), ["b 50"]);
+    assert_eq!(rows("SELECT DISTINCT b FROM t QUALIFY id > (SELECT min(id) FROM u) AND count(*) OVER () = 5 ORDER BY b LIMIT 1").len(), 1);
+}
+
+#[test]
 fn window_functions() {
     let q = "SELECT id, row_number() OVER (PARTITION BY g ORDER BY id DESC), rank() OVER (ORDER BY g), dense_rank() OVER (ORDER BY g) FROM t";
     assert_eq!(rows(q), ["1 2 1 1", "2 2 3 2", "3 1 1 1", "4 1 5 3", "5 1 3 2"]);

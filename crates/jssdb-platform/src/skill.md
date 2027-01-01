@@ -180,6 +180,8 @@ SELECT produkt, produktname, produktgruppe FROM produkte_roh
 
 Den häufigsten Wert je Gruppe gibt `MODE(text)`, etwa die übliche Beschreibung je Artikel, `ARG_MAX(text, datum)` den zum neuesten Datum. Dazu `MEDIAN(x)` und `SUM(x) FILTER (WHERE bedingung)`.
 
+Die neueste Zeile je Kunde: `QUALIFY ROW_NUMBER() OVER (PARTITION BY kunde ORDER BY datum DESC) = 1`.
+
 Dauer zwischen zwei Zeitpunkten: `EXTRACT(EPOCH FROM ende - beginn) / 3600` in Stunden. `DATE_DIFF('day', beginn, ende)` zählt Kalendertage.
 
 Gib Zahlen und Daten schon in den Rohdaten den richtigen Typ. Geht das nicht, macht `CAST(x AS BIGINT)`, `DECIMAL(18, 2)` oder `DATE` sie aus Text, `TRY_CAST` lässt Unlesbares leer. Monate wie `01.2027` sind dort `typ: datum` mit `datumsformat: MM.JJJJ`, `EXTRACT` wie oben macht daraus 202701.

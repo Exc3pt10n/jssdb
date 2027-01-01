@@ -3,7 +3,8 @@
 
 use super::sort::{Entry, compare_values, float, int, is_null, take};
 use super::*;
-use jssdb_jqir::{WindowFunc, Windowed};
+use jssdb_jqir::{Edge, Frame, FrameFunc, FrameUnit, WindowFunc, Windowed};
+use std::collections::VecDeque;
 use std::ops::Range;
 
 /// Set on the first row of a partition or of a group of peers.
@@ -57,12 +58,14 @@ impl<'a> Exec<'a> {
         };
         let total: usize = chunks.iter().map(|c| c.len).sum();
         // Positions, flags, and one function at a time with its values.
-        let _held = self.memory.hold(total * (size_of::<Entry>() + 1 + 9))?;
+        // A frame can need a number for the peers of each row and a queue of all rows.
+        let framed = if funcs.iter().any(|w| matches!(w.func, WindowFunc::Framed(..))) { 16 } else { 0 };
+        let _held = self.memory.hold(total * (size_of::<Entry>() + 1 + 9 + framed))?;
         let mut columns: Vec<Vec<Vector<'a>>> = chunks.iter().map(|_| vec![]).collect();
         let mut held: Vec<Held<'a>> = chunks.iter().map(|_| self.memory.nothing()).collect();
         let input = Sorted::new(&chunks, partition, order, self.cancel)?;
         for w in funcs {
-            let values = input.compute(w, self.cancel)?;
+            let values = input.compute(w, order, self.cancel)?;
             let ty = w.arg.map(|c| types[c]);
             let mut at = 0;
             for (i, c) in chunks.iter().enumerate() {
@@ -119,7 +122,7 @@ impl<'c, 'a> Sorted<'c, 'a> {
         more.map_or(self.rows.len(), |n| i + 1 + n)
     }
 
-    fn compute(&self, w: &Windowed, cancel: &Cancel) -> Result<Output> {
+    fn compute(&self, w: &Windowed, order: &[SortKey], cancel: &Cancel) -> Result<Output> {
         let n = self.rows.len();
         let distance = |d: u64| usize::try_from(d).unwrap_or(usize::MAX);
         match w.func {
@@ -156,7 +159,201 @@ impl<'c, 'a> Sorted<'c, 'a> {
             }
             WindowFunc::Aggregate(f) => self.aggregate(f, w.arg, true, cancel),
             WindowFunc::Running(f) => self.aggregate(f, w.arg, false, cancel),
+            WindowFunc::Framed(f, frame) => self.framed(f, w.arg, frame, order, cancel),
         }
+    }
+
+    /// A row's value in a column, unless it is NULL.
+    fn value(&self, i: usize, column: usize) -> Option<(&Data<'a>, usize)> {
+        let e = &self.rows[i];
+        let v = &self.chunks[e.chunk as usize].cols[column];
+        (!is_null(v, e.row as usize)).then_some((&v.data, e.row as usize))
+    }
+
+    /// Call `next` for each row with the rows of its frame and whether a partition begins. Within a partition
+    /// neither end of the frames ever moves back.
+    fn frames(
+        &self,
+        f: Frame,
+        order: &[SortKey],
+        cancel: &Cancel,
+        mut next: impl FnMut(usize, Range<usize>, bool) -> Result<()>,
+    ) -> Result<()> {
+        let far = [f.from, f.to].iter().any(|e| matches!(e, Edge::Near(n) if *n != 0));
+        // Without a distance a range ends with peers, whatever their types.
+        let by_value = f.unit == FrameUnit::Range && far;
+        let mut groups = Vec::new();
+        if f.unit != FrameUnit::Rows && !by_value {
+            groups.reserve_exact(self.rows.len());
+            let mut n = 0i64;
+            groups.extend(self.starts.iter().map(|s| {
+                n += i64::from(s & PEERS != 0);
+                n
+            }));
+        }
+        // Where a row is, in the units of the distances.
+        let place = |i: usize| match f.unit {
+            FrameUnit::Rows => i as i128,
+            _ if !by_value => i128::from(groups[i]),
+            _ => match self.value(i, order[0].column) {
+                Some((d, i)) => i128::from(int(d, i)) * if order[0].descending { -1 } else { 1 },
+                None => if order[0].nulls_first { i128::MIN } else { i128::MAX },
+            },
+        };
+        // NULLs are only near each other.
+        let target = |at: i128, n: i64| if at == i128::MIN || at == i128::MAX { at } else { at + i128::from(n) };
+        let mut start = 0;
+        while start < self.rows.len() {
+            let end = self.end(start, PARTITION);
+            let (mut from, mut to) = (start, start);
+            for i in start..end {
+                cancel.check_at(i)?;
+                let at = place(i);
+                match f.from {
+                    Edge::First => {}
+                    Edge::Near(n) => {
+                        let first = target(at, n);
+                        while from < end && place(from) < first {
+                            from += 1;
+                        }
+                    }
+                    Edge::Last => from = end,
+                }
+                match f.to {
+                    Edge::First => {}
+                    Edge::Near(n) => {
+                        let last = target(at, n);
+                        while to < end && place(to) <= last {
+                            to += 1;
+                        }
+                    }
+                    Edge::Last => to = end,
+                }
+                next(i, from..to.max(from), i == start)?;
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// A function over the rows of a frame.
+    fn framed(&self, f: FrameFunc, arg: Option<usize>, frame: Frame, order: &[SortKey], cancel: &Cancel) -> Result<Output> {
+        let n = self.rows.len();
+        let value = |i: usize| self.value(i, arg.expect("validated argument"));
+        let mut picked = Vec::new();
+        match f {
+            FrameFunc::First(false) | FrameFunc::Last(false) | FrameFunc::Nth(_) => {
+                picked.reserve_exact(n);
+                self.frames(frame, order, cancel, |_, rows, _| {
+                    let at = match f {
+                        FrameFunc::Nth(n) => usize::try_from(n - 1).ok().and_then(|n| rows.start.checked_add(n)),
+                        FrameFunc::Last(_) => rows.end.checked_sub(1),
+                        _ => Some(rows.start),
+                    };
+                    picked.push(at.filter(|i| rows.contains(i)).unwrap_or(NONE));
+                    Ok(())
+                })?;
+                return Ok(Output::Pick(picked));
+            }
+            // Rows that can still be the answer for this frame or a later one, the best first.
+            FrameFunc::First(true) | FrameFunc::Last(true) | FrameFunc::Aggregate(AggFunc::Min | AggFunc::Max) => {
+                picked.reserve_exact(n);
+                let mut queue: VecDeque<usize> = VecDeque::new();
+                let mut seen = 0;
+                self.frames(frame, order, cancel, |_, rows, new| {
+                    if new {
+                        queue.clear();
+                        seen = rows.start;
+                    }
+                    while queue.front().is_some_and(|i| *i < rows.start) {
+                        queue.pop_front();
+                    }
+                    for i in seen.max(rows.start)..rows.end {
+                        let Some((x, xi)) = value(i) else { continue };
+                        let replaces = |j: usize| {
+                            let (y, yi) = value(j).expect("not NULL");
+                            match f {
+                                FrameFunc::First(_) => false,
+                                FrameFunc::Last(_) => true,
+                                FrameFunc::Aggregate(AggFunc::Min) => compare_values(x, xi, y, yi).is_lt(),
+                                _ => compare_values(x, xi, y, yi).is_gt(),
+                            }
+                        };
+                        while queue.back().is_some_and(|j| replaces(*j)) {
+                            queue.pop_back();
+                        }
+                        queue.push_back(i);
+                    }
+                    seen = seen.max(rows.end);
+                    picked.push(queue.front().copied().unwrap_or(NONE));
+                    Ok(())
+                })?;
+                return Ok(Output::Pick(picked));
+            }
+            FrameFunc::Aggregate(AggFunc::Count | AggFunc::Sum) => {}
+        }
+        // What is in the frame is added and what leaves it is taken away again, which is exact for floats, too.
+        let sums = f == FrameFunc::Aggregate(AggFunc::Sum);
+        let float_sum = sums && self.chunks.iter().any(|c| matches!(c.cols[arg.expect("validated argument")].data, Data::F64(_) | Data::ConstF64(_)));
+        let (mut ints, mut floats, mut some) = (Vec::new(), Vec::new(), Vec::new());
+        if float_sum { floats.reserve_exact(n) } else { ints.reserve_exact(n) }
+        some.reserve_exact(if sums { n } else { 0 });
+        let (mut count, mut sum, mut exact) = (0i64, 0i128, ExactSum::new());
+        // NaN, infinity and its negative.
+        let mut special = [0usize; 3];
+        let mut held = 0..0;
+        self.frames(frame, order, cancel, |_, rows, new| {
+            if new {
+                (count, sum, special, held) = (0, 0, [0; 3], rows.start..rows.start);
+                if float_sum {
+                    exact = ExactSum::new();
+                }
+            }
+            let mut change = |i: usize, add: bool| {
+                if arg.is_none() {
+                    count += if add { 1 } else { -1 };
+                    return;
+                }
+                let Some((d, i)) = value(i) else { return };
+                count += if add { 1 } else { -1 };
+                if !sums {
+                    return;
+                }
+                if !float_sum {
+                    let x = i128::from(int(d, i));
+                    sum += if add { x } else { -x };
+                    return;
+                }
+                let x = float(d, i);
+                if x.is_finite() {
+                    exact.add(if add { x } else { -x });
+                    return;
+                }
+                let n = &mut special[if x.is_nan() { 0 } else if x > 0.0 { 1 } else { 2 }];
+                if add { *n += 1 } else { *n -= 1 }
+            };
+            (held.start..rows.start.min(held.end)).for_each(|i| change(i, false));
+            (held.end.max(rows.start)..rows.end).for_each(|i| change(i, true));
+            // An empty frame can lie behind all that was seen.
+            held = rows.start..rows.end.max(rows.start);
+            if sums {
+                some.push(count > 0);
+            }
+            if float_sum {
+                floats.push(match special {
+                    [0, 0, 0] => exact.finish(),
+                    [0, _, 0] => f64::INFINITY,
+                    [0, 0, _] => f64::NEG_INFINITY,
+                    _ => canonical_f64(f64::NAN),
+                });
+            } else if sums {
+                ints.push(i64::try_from(sum).map_err(|_| Error::Overflow)?);
+            } else {
+                ints.push(count);
+            }
+            Ok(())
+        })?;
+        Ok(if float_sum { Output::Floats(floats, some) } else if sums { Output::Ints(ints, some) } else { Output::Int(ints) })
     }
 
     /// An aggregate from the start of the partition to each row, or to its last peer.
@@ -278,7 +475,7 @@ impl<'c, 'a> Sorted<'c, 'a> {
                 if from.contains(&NONE) {
                     v.valid = Some(k::pack(rows.len(), |i| from[i] != NONE && !is_null(&v, i)).into());
                 }
-                if let (Data::F64(d), WindowFunc::Aggregate(_) | WindowFunc::Running(_)) = (&mut v.data, w.func) {
+                if let (Data::F64(d), WindowFunc::Aggregate(_) | WindowFunc::Running(_) | WindowFunc::Framed(FrameFunc::Aggregate(_), _)) = (&mut v.data, w.func) {
                     d.to_mut().iter_mut().for_each(|x| *x = canonical_f64(*x));
                 }
                 v

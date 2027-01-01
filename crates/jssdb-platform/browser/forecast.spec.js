@@ -12,6 +12,9 @@ test("a forecast is looked at, taken over and taken back", async ({ platform }) 
   await expect(dialog.locator("svg")).toHaveCount(1);
   // What is known, what may come, and its two ends.
   await expect(dialog.locator(".legende li")).toHaveText(["Ist", "Prognose", "untere Grenze", "obere Grenze"]);
+  const colours = await dialog.locator(".legende li i").evaluateAll((all) => all.map((i) => getComputedStyle(i).backgroundColor));
+  expect(colours[2]).toBe(colours[3]);
+  expect(new Set(colours).size).toBe(3);
   await dialog.getByRole("button", { name: "Süd" }).click();
   await expect(dialog.getByRole("button", { name: "Süd" })).toHaveAttribute("aria-pressed", "true");
   await expect(dialog.getByText("Auffällige Ist-Werte (1)")).toBeVisible();

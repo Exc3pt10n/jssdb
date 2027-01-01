@@ -8,7 +8,7 @@ use crate::cost::PlanFeatures;
 use crate::expr::{children, column_op_literal, conjuncts, eval, for_each_column, size};
 use crate::mix;
 use crate::stats::{Statistics, TableStatistics, distinct_estimate};
-use jssdb_jqir::{JoinKind, ArithOp, CmpOp, Expr, Node, TextFn, ValidatedPlan, WindowFunc};
+use jssdb_jqir::{JoinKind, ArithOp, CmpOp, Expr, FrameFunc, Node, TextFn, ValidatedPlan, WindowFunc};
 use jssdb_types::Value;
 use std::collections::BTreeMap;
 
@@ -256,7 +256,7 @@ impl<'s> Estimator<'s> {
                         sampled: false,
                     };
                     let col = match (w.func, w.arg) {
-                        (WindowFunc::Lag(_) | WindowFunc::Lead(_), Some(c)) => Col { origin: None, ..r.cols[c].clone() },
+                        (WindowFunc::Lag(_) | WindowFunc::Lead(_) | WindowFunc::Framed(FrameFunc::First(_) | FrameFunc::Last(_) | FrameFunc::Nth(_), _), Some(c)) => Col { origin: None, ..r.cols[c].clone() },
                         (WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank, _) => {
                             new(if parts > 0.0 { r.rows / parts } else { 0.0 })
                         }
@@ -743,6 +743,10 @@ fn shape(n: &Node) -> u64 {
                     WindowFunc::Lead(_) => 4,
                     WindowFunc::Aggregate(f) => 8 + f as u64,
                     WindowFunc::Running(f) => 16 + f as u64,
+                    WindowFunc::Framed(FrameFunc::Aggregate(f), _) => 32 + f as u64,
+                    WindowFunc::Framed(FrameFunc::First(_), _) => 5,
+                    WindowFunc::Framed(FrameFunc::Last(_), _) => 6,
+                    WindowFunc::Framed(FrameFunc::Nth(_), _) => 7,
                 };
                 hash(kind, &[w.arg.map_or(0, |c| c as u64 + 1)])
             };

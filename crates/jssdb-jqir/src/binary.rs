@@ -151,9 +151,26 @@ impl Writer {
                         WindowFunc::Lead(n) => (4, Some(*n)),
                         WindowFunc::Aggregate(f) => (5, Some(tag(f))),
                         WindowFunc::Running(f) => (6, Some(tag(f))),
+                        WindowFunc::Framed(FrameFunc::Aggregate(f), _) => (7, Some(tag(f))),
+                        WindowFunc::Framed(FrameFunc::First(skip), _) => (8, Some(u64::from(*skip))),
+                        WindowFunc::Framed(FrameFunc::Last(skip), _) => (9, Some(u64::from(*skip))),
+                        WindowFunc::Framed(FrameFunc::Nth(n), _) => (10, Some(*n)),
                     };
                     self.0.push(kind);
                     more.into_iter().for_each(|n| self.uint(n));
+                    if let WindowFunc::Framed(_, f) = &w.func {
+                        self.0.push(FrameUnit::ALL.iter().position(|u| *u == f.unit).expect("listed") as u8);
+                        for edge in [f.from, f.to] {
+                            match edge {
+                                Edge::First => self.0.push(0),
+                                Edge::Last => self.0.push(1),
+                                Edge::Near(n) => {
+                                    self.0.push(2);
+                                    self.uint((n << 1 ^ n >> 63) as u64);
+                                }
+                            }
+                        }
+                    }
                     self.0.push(u8::from(w.arg.is_some()));
                     w.arg.into_iter().for_each(|c| self.uint(c as u64));
                 }
@@ -396,6 +413,19 @@ impl Reader<'_> {
                             Some(f) => WindowFunc::Running(*f),
                             None => return err("unknown aggregate"),
                         },
+                        7..=10 => {
+                            let func = match kind {
+                                7 => match AggFunc::ALL.get(r.index()?) {
+                                    Some(f) => FrameFunc::Aggregate(*f),
+                                    None => return err("unknown aggregate"),
+                                },
+                                8 => FrameFunc::First(r.flag()?),
+                                9 => FrameFunc::Last(r.flag()?),
+                                _ => FrameFunc::Nth(r.uint()?),
+                            };
+                            let Some(unit) = FrameUnit::ALL.get(usize::from(r.byte()?)) else { return err("unknown unit of a frame") };
+                            WindowFunc::Framed(func, Frame { unit: *unit, from: r.edge()?, to: r.edge()? })
+                        }
                         _ => return err("unknown window function"),
                     };
                     Ok(Windowed { name, func, arg: if r.flag()? { Some(r.index()?) } else { None } })
@@ -403,6 +433,17 @@ impl Reader<'_> {
                 input: self.node(d)?.into(),
             },
             _ => return err("unknown node tag"),
+        })
+    }
+    fn edge(&mut self) -> Result<Edge> {
+        Ok(match self.byte()? {
+            0 => Edge::First,
+            1 => Edge::Last,
+            2 => {
+                let n = self.uint()?;
+                Edge::Near((n >> 1) as i64 ^ -((n & 1) as i64))
+            }
+            _ => return err("unknown edge of a frame"),
         })
     }
     fn sort_key(&mut self) -> Result<SortKey> {

@@ -2,7 +2,7 @@
 
 use crate::memory::{Held, Memory, heap, row_bytes};
 use crate::sort_rows;
-use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Expr, JoinKind, Node, SortKey, WindowFunc, Windowed, node_width};
+use jssdb_jqir::{AggFunc, Aggregate, ArithOp, Edge, Expr, Frame, FrameFunc, FrameUnit, JoinKind, Node, SortKey, WindowFunc, Windowed, node_width};
 use jssdb_storage::Database;
 use jssdb_types::{Cancel, Error, ExactSum, Result, Value, canonical_f64, to_text};
 use std::collections::BTreeMap;
@@ -103,12 +103,18 @@ pub fn run<'m>(node: &Node, db: &Database, memory: &'m Memory, cancel: &Cancel) 
             held = all;
             let first = partition.iter().map(|c| SortKey { column: *c, descending: false, nulls_first: false });
             sort_rows(&mut rows, &first.chain(order.iter().copied()).collect::<Vec<_>>());
+            // The number of the peers that each row belongs to, without regard to partitions.
+            let mut peers = vec![0usize; rows.len()];
+            for i in 1..rows.len() {
+                let same = order.iter().all(|k| rows[i - 1][k.column].semantic_cmp(&rows[i][k.column]).is_eq());
+                peers[i] = peers[i - 1] + usize::from(!same);
+            }
             let mut out = Vec::new();
             for (i, row) in rows.iter().enumerate() {
                 cancel.check_at(i)?;
                 let mut new = row.clone();
                 for w in funcs {
-                    new.push(window(w, partition, order, &rows, i)?);
+                    new.push(window(w, partition, order, &rows, &peers, i)?);
                 }
                 out.push(keep(new, &mut held)?);
             }
@@ -281,7 +287,7 @@ fn aggregate(
 }
 
 /// The value of a window function for the row at `i`, straight from its definition.
-fn window(w: &Windowed, partition: &[usize], order: &[SortKey], rows: &[Row], i: usize) -> Result<Value> {
+fn window(w: &Windowed, partition: &[usize], order: &[SortKey], rows: &[Row], peers: &[usize], i: usize) -> Result<Value> {
     let same = |j: usize, c: usize| rows[i][c].semantic_cmp(&rows[j][c]).is_eq();
     let inside = |j: &usize| partition.iter().all(|c| same(*j, *c));
     let peer = |j: &usize| inside(j) && order.iter().all(|k| same(*j, k.column));
@@ -309,7 +315,48 @@ fn window(w: &Windowed, partition: &[usize], order: &[SortKey], rows: &[Row], i:
         WindowFunc::Lead(n) => at(i.checked_add(distance(n))),
         WindowFunc::Aggregate(f) => aggregate(f, last_peer)?,
         WindowFunc::Running(f) => aggregate(f, i)?,
+        WindowFunc::Framed(f, frame) => {
+            let last = (i..rows.len()).take_while(inside).last().expect("the row itself");
+            let frame: Vec<usize> = (start..=last).filter(|j| is_in_frame(frame, order, rows, peers, i, *j)).collect();
+            let has = |j: &&usize| !rows[**j][w.arg.expect("validated argument")].is_null();
+            match f {
+                FrameFunc::Aggregate(f) => {
+                    let values = frame.iter().map(|j| w.arg.map_or(Value::Bool(true), |c| rows[*j][c].clone()));
+                    finish(f, values.filter(|v| !v.is_null()).collect())?
+                }
+                FrameFunc::First(skip) => at(frame.iter().find(|j| !skip || has(j)).copied()),
+                FrameFunc::Last(skip) => at(frame.iter().rfind(|j| !skip || has(j)).copied()),
+                FrameFunc::Nth(n) => at(frame.get(distance(n - 1)).copied()),
+            }
+        }
     })
+}
+
+/// Whether the row at `j` is in the frame of the one at `i`, both being in one partition.
+fn is_in_frame(f: Frame, order: &[SortKey], rows: &[Row], peers: &[usize], i: usize, j: usize) -> bool {
+    // How far `j` is behind `i`.
+    let far = match f.unit {
+        FrameUnit::Rows => j as i128 - i as i128,
+        FrameUnit::Groups => peers[j] as i128 - peers[i] as i128,
+        FrameUnit::Range if peers[i] == peers[j] => 0,
+        FrameUnit::Range => match (order, &rows[i][order[0].column], &rows[j][order[0].column]) {
+            ([k], Value::Int64(a), Value::Int64(b)) => (i128::from(*b) - i128::from(*a)) * if k.descending { -1 } else { 1 },
+            _ => if j < i { i128::MIN } else { i128::MAX },
+        },
+    };
+    // NULL is at any distance from NULL.
+    let both_null = f.unit == FrameUnit::Range && peers[i] == peers[j] && matches!(order, [k] if rows[i][k.column].is_null());
+    let starts = match f.from {
+        Edge::First => true,
+        Edge::Near(n) => far >= i128::from(n) || both_null,
+        Edge::Last => false,
+    };
+    let ends = match f.to {
+        Edge::First => false,
+        Edge::Near(n) => far <= i128::from(n) || both_null,
+        Edge::Last => true,
+    };
+    starts && ends
 }
 
 fn finish(func: AggFunc, vals: Vec<Value>) -> Result<Value> {
