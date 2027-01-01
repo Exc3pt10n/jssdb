@@ -1,0 +1,86 @@
+# Compares the libraries in Cargo.lock with the known vulnerabilities of https://rustsec.org, every day, because new ones
+# are found in libraries that have not changed. What happens then is in SECURITY.md.
+name: Libraries
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * *"
+  pull_request:
+    paths: &paths
+      - .github/workflows/libraries.yml
+      - Cargo.lock
+      - crates/jssdb-platform/browser/package-lock.json
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: libraries-${{ github.ref }}
+
+env:
+  RUSTUP_TOOLCHAIN: "1.101.0"
+  CARGO_AUDIT: "0.23.0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  libraries:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write # only for the issue below
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: tool
+        with:
+          path: audit
+          key: cargo-audit-${{ env.CARGO_AUDIT }}-${{ runner.os }}
+
+      - name: Install cargo-audit
+        if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --version "$CARGO_AUDIT" --locked --root audit
+
+      # Also refuses libraries that were withdrawn, or that can break the safety of memory.
+      - name: Libraries of the program
+        run: |
+          set -o pipefail
+          audit/bin/cargo-audit audit --deny unsound --deny yanked 2>&1 | tee found.txt
+
+      # They only run in the checks, and are in nothing that is handed out.
+      - name: Libraries of the browser tests
+        if: ${{ !cancelled() }}
+        working-directory: crates/jssdb-platform/browser
+        run: |
+          set -o pipefail
+          npm audit --package-lock-only 2>&1 | tee "$GITHUB_WORKSPACE/found-browser.txt"
+
+      # GitHub tells only the author of a schedule when it fails. An issue reaches everybody who watches the repository.
+      # It is open to all, and so is what it says: the vulnerabilities are published already.
+      - name: Open an issue
+        if: ${{ failure() && github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: The daily check of the libraries fails
+        run: |
+          {
+            echo "@$GITHUB_REPOSITORY_OWNER [This run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) failed. What to do is in [SECURITY.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main/SECURITY.md#vulnerabilities-in-libraries). Close this issue when the check passes again."
+            echo '```'
+            cat found.txt found-browser.txt 2>/dev/null | head -c 50000 || true
+            echo '```'
+          } > issue.md
+          open=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
+          if [ -z "$open" ]; then gh issue create --title "$TITLE" --body-file issue.md; fi
