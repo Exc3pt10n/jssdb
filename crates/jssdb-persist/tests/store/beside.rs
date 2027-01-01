@@ -127,6 +127,30 @@ fn only_one_checkpoint_at_a_time() {
     assert_eq!((s.log_bytes(), s.database().table("t").unwrap().rows()), (0, 12));
 }
 
+/// Changes of several tables that were made together are still one entry of the new log.
+#[test]
+fn what_was_written_together_stays_together() {
+    let disk = lazy(0);
+    let mut s = disk.open().unwrap();
+    for t in ["a", "b", "c"] {
+        s.create_table(t, numbers(0, 10)).unwrap();
+    }
+    // Only these two get a new file.
+    s.append("a", &numbers(0, 1)).unwrap();
+    s.append("b", &numbers(0, 1)).unwrap();
+    let mut c = s.begin_checkpoint().unwrap().unwrap();
+    let change = |t: &str| jssdb_persist::Change { table: t.into(), removed: vec![0..2], added: numbers(7, 1) };
+    s.commit(&["a", "b", "c"].map(change)).unwrap();
+    s.commit(&["c", "a"].map(change)).unwrap();
+    c.write().unwrap();
+    s.finish_checkpoint(c).unwrap();
+    let model = content(s.database());
+    drop(s);
+    let s = disk.open().unwrap();
+    assert_eq!(s.recovery().replayed, 2);
+    assert_eq!(content(s.database()), model);
+}
+
 /// The present file is damaged, which shows only when it is copied.
 #[test]
 fn damage_found_beside_changes_costs_none_of_them() {
