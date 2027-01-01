@@ -8,6 +8,8 @@ use crate::check::{check, hints};
 use crate::model::{hint, Kind, Project, is_name};
 use crate::access::{EVERYTHING, Reach};
 use crate::assistant::Assistant;
+use crate::outlook::{self, Source as Foreseen};
+use crate::planning::actual;
 use crate::report::as_text;
 use jssdb_types::time::parse_date;
 use crate::metrics::Secret;
@@ -84,6 +86,10 @@ jssdb app - Anwendungen aus Textdateien
                                                   es dauerte und wie frisch die Daten sind; mit TABELLE
                                                   nur zu dieser, auch ihre aussortierten Zeilen
   jssdb app bericht    PROJEKT NAME               einen Bericht zeigen, mit --stichtag 2027-01-31 für diesen Tag
+  jssdb app prognose   PROJEKT PLANUNG [--bis 202612]
+                                                  was für eine Planung mit 'prognose' zu erwarten ist, wie gut
+                                                  das an bekannten Monaten gepasst hätte, und auffällige Werte;
+                                                  mit --bis zählen Ist-Werte nur bis zu diesem Monat
   jssdb app starten    PROJEKT [--port N]         Berichte und Planung im Browser, nur auf diesem
                                                   Rechner, bis Strg+C (sonst Port 4080)
            [--adresse IP --zertifikat DATEI --schluessel DATEI]
@@ -206,7 +212,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Done {
 pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write) -> Done {
     let (mut positional, mut data, mut name) = (Vec::new(), None, None);
     let (mut sheet, mut source, mut area): (Option<String>, Option<String>, Option<String>) = (None, None, None);
-    let mut port = None;
+    let (mut port, mut until) = (None, None);
     let (mut anew, mut renew, mut delete, mut open_line, mut secret) = (false, false, false, false, false);
     let (mut on_day, mut table): (Option<String>, Option<String>) = (None, None);
     let mut deliveries: Vec<String> = Vec::new();
@@ -235,6 +241,7 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             "--ca" => &mut authority,
             "--ja" => &mut agreed,
             "--stichtag" => &mut on_day,
+            "--bis" => &mut until,
             "--sicherungen" => &mut into,
             "--zweite-sicherung" => &mut second,
             "--zeitpunkt" => &mut moment,
@@ -330,6 +337,9 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
     }
     if (name.is_some() || sheet.is_some() || source.is_some() || planning) && positional.first() != Some(&"vorschlag") {
         return Err("--name, --blatt, --mit-planung und --quelle gehören nur zu 'vorschlag'".into());
+    }
+    if until.is_some() && positional.first() != Some(&"prognose") {
+        return Err("--bis gehört nur zu 'prognose'".into());
     }
     let connects = matches!(positional[..], ["quelle", _, _, _] | ["nachricht", _, _, _]);
     if (to.is_some() || from.is_some()) && !matches!(positional[..], ["nachricht", _, _, _]) || trial && !matches!(positional[..], ["nachricht", _, _] | ["protokoll", _]) {
@@ -596,6 +606,13 @@ pub fn run_asking(args: &[String], input: &mut dyn BufRead, out: &mut dyn Write)
             }
             let day = on_day.as_deref().map(|d| parse_date(d).ok_or_else(|| format!("'{d}' ist kein Tag wie 2027-01-31"))).transpose()?;
             say(out, as_text(&p, name, day, &Reach::All, open(&dir)?.database())?.trim_end())
+        }
+        ["prognose", project, name] => {
+            let p = checked(project)?;
+            let store = open(&existing(&database(project))?)?;
+            let actual = actual(&p, name, store.database())?;
+            let of = Foreseen { p: &p, name, actual: &actual, db: store.database() };
+            say(out, outlook::as_text(&of, until.as_deref(), &Reach::All)?.trim_end())
         }
         ["laeufe", project] => show_runs(&checked(project)?, open(&existing(&database(project))?)?.database(), None, out),
         ["laeufe", project, name] => show_runs(&checked(project)?, open(&existing(&database(project))?)?.database(), Some(name), out),
@@ -1424,8 +1441,10 @@ fn known_before(project: &Path, before: &Project) -> Result<Vec<String>, String>
 
 /// A file, and those beside it that only say something together with it, such as the names of what it connects.
 fn propose(project: &Path, csv: &Path, wish: &Wish, out: &mut dyn Write) -> Done {
-    let part = |f: &Path| sap_part(&f.to_string_lossy(), &Look::at(f).ok()?);
-    let mut files = vec![(part(csv), csv.to_path_buf())];
+    let at = |f: &Path| Look::at(f).map_err(|e| format!("{}: {e}", f.display()));
+    let look = at(csv)?;
+    let part = |f: &Path| sap_part(&f.to_string_lossy(), &at(f).ok()?);
+    let mut files = vec![(sap_part(&csv.to_string_lossy(), &look), csv.to_path_buf())];
     if files[0].0.is_some() {
         if wish.name.is_none() && is_known(project, &project_read(project)?, csv) {
             return say(out, &format!("{} gehört schon zum Modell. Es ist nichts zu tun", csv.display()));
@@ -1444,7 +1463,7 @@ fn propose(project: &Path, csv: &Path, wish: &Wish, out: &mut dyn Write) -> Done
     let before = project_read(project)?;
     let mut all = Suggestion::default();
     for (_, f) in &files {
-        let s = if f == csv { propose_file(project, f, wish)? } else { propose_file(project, f, &Wish { name: None, sheet: None, ..*wish })? };
+        let s = if f == csv { propose_file(project, f, &look, wish)? } else { propose_file(project, f, &at(f)?, &Wish { name: None, sheet: None, ..*wish })? };
         all.files.extend(s.files);
         all.changes.extend(s.changes);
         all.planning = all.planning.or(s.planning);
@@ -1477,14 +1496,20 @@ fn project_read(project: &Path) -> Result<Project, String> {
     if project.exists() { read(project) } else { Ok(Project { root: project.into(), ..Project::default() }) }
 }
 
-fn propose_file(project: &Path, csv: &Path, wish: &Wish) -> Result<Suggestion, String> {
+fn propose_file(project: &Path, csv: &Path, look: &Look, wish: &Wish) -> Result<Suggestion, String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
-    let look = Look::at(csv).map_err(|e| format!("{}: {e}", csv.display()))?;
     let p = project_read(project)?;
     let stem = name_of(&csv.file_stem().unwrap_or_default().to_string_lossy());
     // The file keeps its year, and the table gets those of other years as well.
     let (file_name, name) = match &wish.name {
         Some(n) => (n.clone(), n.clone()),
+        // Another sheet of a workbook that the model knows is a table of its own.
+        None if let Some(s) = wish.sheet.as_ref().filter(|_| p.tables.contains_key(&stem)) => {
+            let own = name_of(s);
+            let plain = own.trim_end_matches(|c: char| c == '_' || c.is_ascii_digit());
+            let telling = !["spalte", "tabelle", "sheet", "blatt", "table"].contains(&plain) && check_new(&p, &own).is_ok();
+            (stem.clone(), if telling { own } else { name_of(&format!("{stem} {s}")) })
+        }
         None => (stem.clone(), series(&stem).map_or(stem.clone(), |(start, _)| start.trim_end_matches('_').into())),
     };
 
@@ -1495,7 +1520,7 @@ fn propose_file(project: &Path, csv: &Path, wish: &Wish) -> Result<Suggestion, S
         let end = csv.extension().map_or("csv".into(), |e| e.to_string_lossy().to_lowercase());
         format!("daten/{file_name}.{end}")
     });
-    let mut s = suggest(&crate::area::within(&p, wish.area), &name, &file, wish.sheet.clone(), &look).map_err(|e| format!("{}: {e}", csv.display()))?;
+    let mut s = suggest(&crate::area::within(&p, wish.area), (&name, wish.name.is_some()), &file, wish.sheet.clone(), look).map_err(|e| format!("{}: {e}", csv.display()))?;
     wish.grant(&p, &mut s);
 
     let target = project.join(&file);
@@ -1506,6 +1531,10 @@ fn propose_file(project: &Path, csv: &Path, wish: &Wish) -> Result<Suggestion, S
         if !is_same(&target, csv).map_err(|e| failed(&target, e))? {
             s.questions.push(format!("In {file} liegt noch die alte Datei. Ersetze sie durch die neue, bevor du das Projekt ausführst"));
         }
+    }
+    // It came with another sheet.
+    if wish.sheet.is_some() && copy.is_some() && target.exists() && is_same(&target, csv).map_err(|e| failed(&target, e))? {
+        copy = None;
     }
     if let Err(e) = write_suggestion(project, &s, copy) {
         let Some(other) = s.otherwise.take() else { return Err(e) };

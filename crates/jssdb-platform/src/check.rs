@@ -242,12 +242,20 @@ impl Attributes {
 
 /// What is allowed but perhaps not meant or hard to read. Not in the form of mistakes, which programs look for.
 pub fn hints(p: &Project) -> Vec<String> {
-    let mut all: Vec<Problem> = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p)).chain(crate::twice::find(p)).chain(left_out(p)).collect();
+    let mut all: Vec<Problem> = same_names(p).into_iter().chain(crowded_charts(p)).chain(hard_to_use(p)).chain(calendar_years(p)).chain(counted_twice(p)).chain(untold_sheets(p)).chain(crate::twice::find(p)).chain(left_out(p)).collect();
     // One hint for a file is enough to look at it, also if it stands at the other of two that are alike.
     let named = |h: &Problem, file: &str| file.rsplit('/').next().and_then(|f| f.strip_suffix(".yaml")).is_some_and(|n| h.message.contains(&format!("'{n}'")));
     let unused: Vec<_> = crate::unused::find(p).into_iter().filter(|u| !all.iter().any(|h| h.file == u.file || named(h, &u.file))).collect();
     all.extend(unused);
     all.into_iter().map(|h| format!("Hinweis: In {}, Zeile {}: {}", h.file, h.line, h.message)).collect()
+}
+
+/// Tables with several sheets and no column that tells them apart. Then no run can find rows that two sheets have.
+fn untold_sheets(p: &Project) -> Vec<Problem> {
+    let untold = |t: &Table| !t.part.more.is_empty() && !t.fields.iter().any(|f| f.heading == crate::source::SHEET);
+    p.tables.iter().filter(|(_, t)| untold(t)).map(|(n, t)| Problem { file: format!("tabellen/{n}.yaml"), line: t.line, message: format!(
+        "'{n}' liest mehrere Blätter, aber kein Feld sagt, aus welchem eine Zeile ist. Haben zwei Blätter dieselben Zeilen, fällt das dann nicht auf. Ergänze unter 'felder': \
+         blatt: {{typ: text, aus_blatt: ja}}") }).collect()
 }
 
 /// Reports and plannings that a role with `alle` does not show.
@@ -312,10 +320,22 @@ fn calendar_years(p: &Project) -> Vec<Problem> {
     out
 }
 
-/// Overviews whose readers cannot choose the day although every report allows it, and tiles with
+/// A filter that lists more is probably meant the other way round.
+const MANY_VALUES: usize = 15;
+
+/// Filters that list very many values, overviews whose readers cannot choose the day although every report allows it, and tiles with
 /// tables that are far wider than the page.
 fn hard_to_use(p: &Project) -> Vec<Problem> {
     let mut out = Vec::new();
+    // Whoever lists nearly all of them will miss the next one.
+    let of_reports = p.reports.iter().flat_map(|(n, r)| r.filters.iter().map(move |f| (format!("berichte/{n}.yaml"), f)));
+    let of_tiles = p.overviews.iter().flat_map(|(n, o)| o.tiles.iter().flat_map(|t| &t.filters).map(move |f| (format!("uebersichten/{n}.yaml"), f)));
+    for (file, (of, line, limit)) in of_reports.chain(of_tiles) {
+        if let Limit::Values(all) = limit && all.len() > MANY_VALUES {
+            let message = format!("der Filter zählt {} Werte von '{of}' auf. Sind das alle außer wenigen, dann nenne nur diese: {{ausser: [...]}}. Sonst fehlen neue Werte", all.len());
+            out.push(Problem { file, line: *line, message });
+        }
+    }
     for (name, o) in &p.overviews {
         let file = format!("uebersichten/{name}.yaml");
         let reports: Vec<_> = o.tiles.iter().filter_map(|t| Some((t, p.reports.get(&t.report.0)?))).collect();
@@ -812,7 +832,7 @@ impl Checker<'_> {
         if let Some(h) = p.hierarchies.get(t) {
             match (limit, &h.source) {
                 (Limit::Range(..) | Limit::Period(_), _) => self.problem(file, line, format!("'{t}' ist eine Hierarchie. Nenne Knoten, 'von', 'bis' und 'zeitraum' gibt es dort nicht")),
-                (Limit::Values(names), Source::Items(items)) => {
+                (Limit::Values(names) | Limit::Except(names), Source::Items(items)) => {
                     for (n, line) in names.iter().filter(|(n, _)| !hierarchy::has_node(items, n)) {
                         self.problem(file, *line, format!("die Hierarchie '{t}' hat keinen Knoten '{n}'"));
                     }
@@ -1223,6 +1243,7 @@ impl Checker<'_> {
             if let Some((s, line)) = &plan.structure {
                 self.plan_structure(&file, plan, s, *line);
             }
+            self.foresight(&file, plan);
             for (t, line, limit) in &plan.filters {
                 if plan.traits.len() > 1 && plan.traits.last().is_some_and(|(last, _)| last == t) {
                     self.problem(&file, *line, format!("'{t}' steht in den Spalten. Die begrenzt 'zeigen', etwa zeigen: {{von: 202601, bis: 202712}}"));
@@ -1276,6 +1297,20 @@ impl Checker<'_> {
 }
 
 impl Checker<'_> {
+    /// Whether `prognose` has a time to look ahead in, and series that are there.
+    fn foresight(&mut self, file: &str, plan: &Planning) {
+        let (Some(f), Some(((time, _), rows))) = (&plan.foresight, plan.traits.split_last()) else { return };
+        if self.p.traits.contains_key(time) && crate::period::Steps::of(self.p, time).is_none() {
+            self.problem(file, f.line, format!("'prognose' braucht Monate oder Quartale als letztes Merkmal. Ist '{time}' ein Monat wie 202701, dann schreib in sein Merkmal: erlaubt: monate"));
+        }
+        for (t, line) in f.per.iter().flatten() {
+            if !rows.iter().any(|(r, _)| r == t) {
+                let hint = hint(t, rows.iter().map(|r| r.0.as_str()));
+                self.problem(file, *line, format!("'{t}' steht nicht in den Zeilen dieser Planung{hint}"));
+            }
+        }
+    }
+
     /// Whether each row of a form belongs to lines of the structure as a whole.
     fn plan_structure(&mut self, file: &str, plan: &Planning, name: &str, line: usize) {
         let p = self.p;
@@ -1358,6 +1393,16 @@ pub fn limit_sql(p: &Project, of: &str, limit: &Limit, day: i64) -> Result<Strin
             let all: Vec<_> = values.iter().map(one).collect::<Result<_, _>>()?;
             return Ok(if all.is_empty() { "1 = 0".into() } else { format!("({})", all.join(" OR ")) });
         }
+        Limit::Except(values) => {
+            let (nothing, named): (Vec<_>, Vec<_>) = values.iter().partition(|v| v.0 == Limit::NOTHING);
+            let mut all: Vec<_> = named.into_iter().map(|v| Ok(format!("{column} <> {}", literal(v)?))).collect::<Result<_, _>>()?;
+            return Ok(if nothing.is_empty() {
+                if all.is_empty() { "1 = 1".into() } else { format!("({column} IS NULL OR ({}))", all.join(" AND ")) }
+            } else {
+                all.insert(0, format!("{column} IS NOT NULL"));
+                format!("({})", all.join(" AND "))
+            });
+        }
         Limit::Range(from, to) => [(from, ">="), (to, "<=")],
         Limit::Period(period) => return limit_sql(p, of, &period.limit(p, of, day)?, day),
     };
@@ -1409,6 +1454,12 @@ pub fn master_sql(table: &str, of: &str, (since, valid): (Option<&str>, Option<&
 /// The texts to show next to the values of a `Merkmal`, by value as `Field::show` writes it.
 pub fn texts(p: &Project, of: &str, day: i64, db: &Database) -> Result<HashMap<String, String>, String> {
     let Some(t) = p.traits.get(of) else { return Ok(HashMap::new()) };
+    if let Some(d) = &t.derived {
+        // A year that begins in April has April as its month 1.
+        let first = if d.part == Part::MonthOfYear { d.begins as usize - 1 } else { 0 };
+        let names = d.part.names();
+        return Ok((1..).zip(names.iter().cycle().skip(first).take(names.len())).map(|(n, name): (i64, _)| (n.to_string(), name.to_string())).collect());
+    }
     let (Some((master, _)), Some((text, _))) = (&t.master, &t.text) else { return Ok(HashMap::new()) };
     let table = p.tables.get(master);
     let since = (table.and_then(|t| t.key.get(1)).map(|k| k.0.as_str()), table.and_then(|t| t.valid.as_ref()));

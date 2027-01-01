@@ -659,7 +659,7 @@ fn write_examples(text: &str, f: &Folder) -> usize {
 #[test]
 fn the_documented_example_works() {
     let f = Folder::new("docs");
-    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 11);
+    assert_eq!(write_examples(include_str!("../../../docs/platform.md"), &f), 12);
     f.write("p/merkmale/monat.yaml", "merkmal: monat\ntyp: ganzzahl\n");
     f.ok(&["ausfuehren", "@p"]);
     let report = f.ok(&["bericht", "@p", "absatz_bericht"]);
@@ -1333,7 +1333,7 @@ fn the_browser_is_served_and_other_pages_are_not() {
     let host = format!("Host: {addr}\r\n");
     let ours = format!("{host}Origin: http://{addr}\r\nX-JSSDB: 1\r\n");
     let mask = "/api/planung?name=absatz_planung&version=plan";
-    assert!(ask("GET", "/", &host, "").contains("<html lang=\"de\">"));
+    assert!(ask("GET", "/", &host, "").contains("<html data-farben=\"blau\" lang=\"de\">"));
     assert!(ask("GET", "/api/app", &host, "").contains(r#"{"name":"absatz_planung","titel":"Planung Absatz","versionen":["plan"],"szenarien":{},"aendern":true,"uebernehmen":true,"funktionen":[]}"#));
     let report = ask("GET", "/api/bericht?name=absatz_bericht", &host, "");
     assert!(report.contains(r#""110""#), "{report}");
@@ -1712,9 +1712,10 @@ fn a_workbook_is_a_source() {
     let f = Folder::new("excel");
     let file = f.0.join("Kosten.xlsx");
     workbook(&file, "Kosten je Monat", 7.0);
-    let e = f.app(&["vorschlag", "@p", "@Kosten.xlsx"]).unwrap_err();
-    assert!(e.contains("mindestens eine Zeile mit Werten"), "the first sheet has no table: {e}");
-    let out = f.ok(&["vorschlag", "@p", "@Kosten.xlsx", "--blatt", "Kosten 2027"]);
+    let e = f.app(&["vorschlag", "@p", "@Kosten.xlsx", "--blatt", "Notizen"]).unwrap_err();
+    assert!(e.contains("mindestens eine Zeile mit Werten"), "this sheet has no table: {e}");
+    let out = f.ok(&["vorschlag", "@p", "@Kosten.xlsx"]);
+    assert!(out.contains("In 'Notizen' finde ich keine Tabelle"), "{out}");
     assert!(out.contains("Überschriften stehen vermutlich in Zeile 3"), "{out}");
     let raw = f.read("p/tabellen/kosten_roh.yaml");
     assert!(raw.contains("blatt: \"Kosten 2027\"\nkopfzeile: 3\nfelder:") && !raw.contains("trennzeichen"), "{raw}");
@@ -1922,6 +1923,12 @@ fn runs_are_written_down_and_start_by_themselves() {
     assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("zeitplan.yaml:1: 'alle_sekunden' muss"));
     f.write("p/zeitplan.yaml", "alle_minuten: 9\nalle_sekunden: 10\n");
     assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("zeitplan.yaml:2: 'alle_sekunden' lädt nur"));
+    for (text, message) in [("farben: pink", "Erlaubt sind: blau, gruen, violett, orange, kontrast"), ("farbe: blau", "unbekannte Angabe 'farbe'"), ("", "die Datei ist leer")] {
+        f.write("p/aussehen.yaml", format!("{text}\n"));
+        let e = f.app(&["pruefen", "@p"]).unwrap_err();
+        assert!(e.contains("aussehen.yaml:1: ") && e.contains(message), "{e}");
+    }
+    f.write("p/aussehen.yaml", "farben: orange\n");
     f.write("p/zeitplan.yaml", "alle_minuten: 1\n");
     f.ok(&["ausfuehren", "@p"]);
     f.write("p/daten/absatz.csv", "leer");
@@ -2371,6 +2378,10 @@ fn users_sign_in_and_get_what_their_roles_allow() {
     assert!(total(&a).ends_with(r#""summen":[["menge","10.111",false]]}"#) && total(&c).ends_with(r#""summen":[["menge","11.111",false]]}"#), "{}", total(&a));
     let filtered = ask("GET", "/api/gesamt?name=summe&filter=monat&von=2", &c, "").1;
     assert!(filtered.ends_with(r#""filter":["monat: von 2"],"summen":[["menge","1.000",false]]}"#), "{filtered}");
+    let but = |more: &str| ask("GET", &format!("/api/gesamt?name=summe&filter=monat&{more}"), &c, "");
+    assert!(but("ausser=2&ausser=3").1.ends_with(r#""filter_ganz":null,"filter":["monat: alle außer 2, 3"],"summen":[["menge","10.111",false]]}"#));
+    assert!(but("ausser=2&ausser=3&ausser=4&ausser=5&ausser=6&ausser=7").1.contains(r#""filter_ganz":"monat: alle außer 2, 3, 4, 5, 6, 7","filter":["monat: alle außer 2, 3, 4 und 3 weitere"]"#));
+    assert_eq!((but("ausser=2&wert=1").0, but("wert=1&ausser=2").0, but("ausser=x").0), ("400".into(), "400".into(), "400".into()));
     assert_eq!(ask("GET", "/api/gesamt?name=summe&filter=produkt&wert=A", &c, "").0, "400");
     let ranked = ask("GET", "/api/bericht?name=summe&sortiert=menge&richtung=absteigend&hoechstens=1", &c, "").1;
     assert!(ranked.contains(r#""sortierung":["menge","absteigend",1,""]"#) && ranked.contains(r#""uebrige":1,"#), "{ranked}");
@@ -3003,8 +3014,8 @@ fn assistants_shake_hands_and_see_only_tools_they_can_use() {
     assert_eq!(all[5]["result"], serde_json::json!({}));
     for (roles, want) in [
         (&[][..], &["modell", "suche", "verwendung", "datei"][..]),
-        (&["nord"], &["modell", "suche", "verwendung", "datei", "bericht"]),
-        (&["nord", "alles"], &["modell", "suche", "verwendung", "datei", "bericht", "tabellen", "abfrage"]),
+        (&["nord"], &["modell", "suche", "verwendung", "datei", "bericht", "prognose"]),
+        (&["nord", "alles"], &["modell", "suche", "verwendung", "datei", "bericht", "prognose", "tabellen", "abfrage"]),
     ] {
         let tools = talk(roles, "{\"id\":1,\"method\":\"tools/list\"}").remove(0)["result"]["tools"].take();
         assert_eq!(tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(), want);
@@ -3264,6 +3275,14 @@ fn readers_lay_out_and_filter_a_report() {
     let range = |from: Option<&str>, to: Option<&str>| Limit::Range(from.map(|v| (v.into(), 0)), to.map(|v| (v.into(), 0)));
     assert_eq!(show(None, None, &[("monat", range(Some("2"), None))], &all).unwrap(), "monat menge/2 1.000");
     assert_eq!(show(None, None, &[("monat", range(None, Some("1"))), ("region", values_of(&["West"]))], &all).unwrap(), "monat menge/1 10");
+    // All but some: rows without a value stay, unless they are named too.
+    let but = |all: &[&str]| Limit::Except(all.iter().map(|v| (v.to_string(), 0)).collect());
+    for (of, without, want) in [("region", &["Nord"][..], "1 10/2 1.000"), ("gruppe", &["Obst"], "1 10.100/2 1.000"), ("gruppe", &["Obst", "(leer)"], "1 100/2 1.000"),
+        ("gruppe", &["(leer)"], "1 111/2 1.000"), ("monat", &["2"], "1 10.111"), ("region", &["Nord", "West"], "")]
+    {
+        let want = if want.is_empty() { "monat menge".to_string() } else { format!("monat menge/{want}") };
+        assert_eq!(show(None, None, &[(of, but(without))], &all).unwrap(), want, "{of} {without:?}");
+    }
     // Rights and filters hold together.
     let p = Project::read(&f.0.join("p")).unwrap().0;
     let nord = rights_of(&p, &["nord".into()]).report(&p, "summe");
@@ -3302,10 +3321,33 @@ fn filters_of_the_model_hold_for_plans_too() {
         }
     }
     assert_eq!(chosen_report(&f, &Choice::default(), &Reach::All).unwrap(), "monat menge menge plan/1 11 7");
+    // Below a node or not: what the tree does not know and what has no value is not below it.
+    f.write("p/hierarchien/baum.yaml", "hierarchie: baum\nmerkmal: produkt\nbaum: {Alles: {Eins: [A], Zwei: [B]}}\n");
+    for (filter, want) in [("baum: {ausser: [Eins]}", "1 10.100 7/2 1.000"), ("baum: {ausser: [Eins, B]}", "1 10.000"), ("gruppe: {ausser: [Brot]}", "1 10.011 7/2 7"), ("produkt: {ausser: [A, C]}", "1 100 7/2 1.000")] {
+        f.write("p/berichte/summe.yaml", report.replacen("kennzahlen", &format!("filter: {{{filter}}}\nplan: {{plan: plan}}\nkennzahlen"), 1));
+        assert_eq!(chosen_report(&f, &Choice::default(), &Reach::All).unwrap(), format!("monat menge menge plan/{want}"), "{filter}");
+    }
+    f.write("p/berichte/summe.yaml", report.replacen("kennzahlen", "filter: {baum: {ausser: [Drei]}}\nkennzahlen", 1));
+    assert!(f.app(&["pruefen", "@p"]).unwrap_err().contains("hat keinen Knoten 'Drei'"));
+    let many = (1..=16).map(|n| format!("R{n}")).collect::<Vec<_>>().join(", ");
+    f.write("p/berichte/summe.yaml", report.replacen("kennzahlen", &format!("filter: {{region: [{many}]}}\nkennzahlen"), 1));
+    assert!(f.ok(&["pruefen", "@p"]).contains("In berichte/summe.yaml, Zeile 4: der Filter zählt 16 Werte von 'region' auf"));
+    // A planning about all but something takes nothing else.
+    f.write("p/berichte/summe.yaml", &report);
+    f.change("p/planungen/plan.yaml", "kennzahl:", "filter: {gruppe: {ausser: [Obst]}}\nkennzahl:");
+    let p = Project::read(&f.0.join("p")).unwrap().0;
+    for (product, fits) in [("A", false), ("B", true), ("C", true)] {
+        let mut store = Store::open(f.0.join("p/datenbank")).unwrap();
+        let key = vec![Some(product.into()), Some("3".into())];
+        assert_eq!(enter(&p, &Entry { planning: "plan", version: "plan", key, seen: "", new: "7", user: "x" }, &Reach::All, &mut store).is_ok(), fits, "{product}");
+    }
     for (filter, message) in [
         ("filter: {regoin: Nord}", "berichte/summe.yaml:4: das Merkmal 'regoin' gibt es dort nicht, meinst du 'region'?"),
         ("filter: {monat: Januar}", "'Januar' ist kein Wert vom Typ ganzzahl"),
         ("filter: {monat: {}}", "braucht 'von' oder 'bis'"),
+        ("filter: {monat: {ausser: [Januar]}}", "'Januar' ist kein Wert vom Typ ganzzahl"),
+        ("filter: {monat: {ausser: [1], von: 2}}", "'ausser' steht allein"),
+        ("filter: {monat: {ausser: []}}", "ausser"),
         ("filter: {monat: {ab: 1}}", "unbekannte Angabe 'ab'"),
         ("aufriss: [monat]", "'monat' steht schon im Bericht"),
         ("plan: {plan: plan}\naufriss: [region]", "nach 'region' lässt sich die Planung 'plan' nicht aufteilen"),
@@ -3465,10 +3507,10 @@ Gesamt: umsatz 31, umsatz plan 7
 ");
     assert_eq!(f.ok(&["bericht", "@p", "vergleich"]), "\
 kalendermonat  2026  2027
-1                      10
-4                      20
-6                       1
-12                5
+1 Januar               10
+4 April                20
+6 Juni                  1
+12 Dezember       5
 Gesamt: umsatz 36
 ");
 
@@ -4446,13 +4488,13 @@ fn parts_of_a_time_and_a_financial_year() {
     f.write("p/berichte/b.yaml", "bericht: b\nsicht: s\nzeilen: [tag, stunde, wochentag, monat, gj, gj_ende, gq, periode]\nkennzahlen: [wert]\n");
     f.ok(&["ausfuehren", "@p"]);
     assert_eq!(f.grid("b"), "\
-tag         stunde  wochentag  monat   gj      gj_ende  gq      periode  wert
-1969-12-31  23      3          196912  1969    1970     19693   9           1
-2027-01-01  0       5          202701  2026    2027     20264   10          2
-2027-03-31  23      3          202703  2026    2027     20264   12          4
-2027-04-01  7       4          202704  2027    2028     20271   1           8
-2027-04-04  7       7          202704  2027    2028     20271   1          16
-(leer)      (leer)  (leer)     (leer)  (leer)  (leer)   (leer)  (leer)     32
+tag         stunde  wochentag     monat   gj      gj_ende  gq      periode     wert
+1969-12-31  23      3 Mittwoch    196912  1969    1970     19693   9 Dezember     1
+2027-01-01  0       5 Freitag     202701  2026    2027     20264   10 Januar      2
+2027-03-31  23      3 Mittwoch    202703  2026    2027     20264   12 März        4
+2027-04-01  7       4 Donnerstag  202704  2027    2028     20271   1 April        8
+2027-04-04  7       7 Sonntag     202704  2027    2028     20271   1 April       16
+(leer)      (leer)  (leer)        (leer)  (leer)  (leer)   (leer)  (leer)        32
 ");
     f.write("p/planungen/plan.yaml", "planung: plan\nbasis: s\nmerkmale: [wochentag, stunde]\nkennzahl: wert\nversionen: [plan]\n");
     f.ok(&["pruefen", "@p"]);

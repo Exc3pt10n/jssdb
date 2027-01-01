@@ -283,21 +283,21 @@ pub fn planned_with_unit(p: &Project, name: &str, version: &str, (by, unit, conv
 }
 
 /// The unit of planned values, if it is not the same for all.
-struct PlanUnits {
+pub struct PlanUnits {
     attributes: Attributes,
     name: String,
     field: Field,
 }
 
 impl PlanUnits {
-    fn read(p: &Project, plan: &Planning, db: &Database) -> Result<Option<PlanUnits>, String> {
+    pub fn read(p: &Project, plan: &Planning, db: &Database) -> Result<Option<PlanUnits>, String> {
         let Some(name) = p.figure(&plan.view.0, &plan.measure.0).and_then(|f| f.unit) else { return Ok(None) };
         let traits: Vec<_> = plan.traits.iter().map(|(t, _)| t.as_str()).collect();
         let field = p.traits.get(&name).map_or(Type::TEXT, |t| t.ty).field("einheit", true);
         Ok(Some(PlanUnits { attributes: Attributes::read(p, &traits, today(), db)?, name, field }))
     }
 
-    fn of(&self, key: &[Value]) -> String {
+    pub fn of(&self, key: &[Value]) -> String {
         self.attributes.of(key).get(self.name.as_str()).map_or_else(|| Unit::UNKNOWN.into(), |v| self.field.show(v))
     }
 
@@ -339,17 +339,26 @@ pub struct Actual {
     pub(crate) texts: Vec<HashMap<String, String>>,
     /// The day of the `Stammdaten`. On another one both may differ.
     pub day: i64,
+    /// From when to when values were booked, for a planning with a forecast.
+    pub(crate) booked: crate::outlook::Booked,
 }
 
 pub fn actual(p: &Project, name: &str, db: &Database) -> Result<Actual, String> {
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
     current(name, plan, db)?;
+    read_actual(p, plan, db)
+}
+
+/// The same for a planning whose journal may not be there yet.
+pub fn read_actual(p: &Project, plan: &Planning, db: &Database) -> Result<Actual, String> {
     let (day, needed) = (today(), plan.traits.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>());
     let read: Vec<_> = needed.iter().copied().chain(plan.filters.iter().map(|f| f.0.as_str())).collect();
     let limits = conditions(p, &plan.filters, day)?.into_iter().map(|c| format!(" AND {c}")).collect::<String>();
     let from = format!("{} AS sicht WHERE 1 = 1{limits}", view_sql(p, &plan.view.0, &read, day, &Reach::All));
     let texts = needed.iter().map(|t| texts(p, t, day, db)).collect::<Result<_, _>>()?;
-    Ok(Actual { sums: sums(plan, &plan.measure.0, &from, db)?.1, texts, day })
+    let sums = sums(plan, &plan.measure.0, &from, db)?.1;
+    let booked = plan.foresight.as_ref().map_or_else(Default::default, |_| crate::outlook::booked(p, plan, &sums, db));
+    Ok(Actual { sums, texts, day, booked })
 }
 
 pub fn gate<'a>(p: &Project, plan: &'a Planning, reach: &'a Reach, db: &Database) -> Result<Gate<'a>, String> {
@@ -595,7 +604,7 @@ fn unchanged(seen: &str, measure: &Field, mut current: i64, turned: bool) -> Res
 /// Split a total in proportion to weights, exactly to the last digit. `None` if they say nothing
 /// about proportions: all are 0, or negative and positive ones cancel each other out so far that small
 /// parts of a sum would become large. Some deductions beside revenue are no reason to refuse.
-fn split(total: i64, weights: &[i64]) -> Option<Vec<i64>> {
+pub fn split(total: i64, weights: &[i64]) -> Option<Vec<i64>> {
     let sum: i128 = weights.iter().map(|w| i128::from(*w)).sum();
     let size: i128 = weights.iter().map(|w| i128::from(*w).abs()).sum();
     if sum == 0 || (sum.abs() != size && 2 * sum.abs() <= size) {

@@ -468,12 +468,18 @@ pub fn run(p: &Project, given: &Report, reach: &Reach, db: &Database) -> Result<
     let mut db = reach.with_lists(p, db)?;
     for (i, (t, _, limit)) in r.filters.iter().enumerate() {
         if p.hierarchies.contains_key(t) {
-            let Limit::Values(names) = limit else { return Err(format!("nach '{t}' filtert man mit Knoten")) };
+            let (Limit::Values(names) | Limit::Except(names)) = limit else { return Err(format!("nach '{t}' filtert man mit Knoten")) };
             let names: Vec<_> = names.iter().map(|n| n.0.clone()).collect();
             let values = Tree::read(p, t, day, &db)?.values_of(&names);
             let ty = p.traits.get(p.base(t)).map_or(Type::TEXT, |t| t.ty);
             db.insert(format!("jssdb_filter_{i}"), list_table(&values, ty)?);
-            lists.push_str(&format!(" AND {} IN (SELECT {LISTED} FROM jssdb_filter_{i})", ident(p.base(t))));
+            let column = ident(p.base(t));
+            lists.push_str(&if matches!(limit, Limit::Except(_)) {
+                // Also true without a value, unlike NOT IN.
+                format!(" AND NOT EXISTS (SELECT {LISTED} FROM jssdb_filter_{i} WHERE {LISTED} = {column})")
+            } else {
+                format!(" AND {column} IN (SELECT {LISTED} FROM jssdb_filter_{i})")
+            });
             continue;
         }
         limits.push((t, limit));

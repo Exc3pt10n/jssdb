@@ -203,6 +203,8 @@ function draw(kind, plot, slots, width, open) {
   const marks = svg("g");
   const hover = svg("g", { class: "zeiger" });
   const back = svg("g");
+  // Below bars, in front of them while they scroll.
+  const axis = svg("g", { class: "achse" });
   let place;
   let height = HEIGHT;
   let at;
@@ -228,8 +230,9 @@ function draw(kind, plot, slots, width, open) {
       back.append(svg("line", { x1: x(t), x2: x(t), y1: 0, y2: height - 24, class: t === 0 ? "null" : "" }));
       if (x(t) - last < widest + 10) return;
       last = x(t);
-      back.append(text(x(t), height - 8, "middle", labels[i]));
+      axis.append(text(x(t), height - 8, "middle", labels[i]));
     });
+    axis.prepend(svg("rect", { x: 0, y: height - 24, width, height: 24 }));
     along.forEach((name, i) => {
       marks.append(text(left - 8, i * band + band / 2 + 4, "end", fitted(name, left - 10), name));
       series.forEach((s, k) => {
@@ -308,13 +311,17 @@ function draw(kind, plot, slots, width, open) {
   }
   // Behind bars, but before lines, where the points belong on top.
   const image = svg("svg", { width, height, tabindex: 0, role: "img", "aria-label": `${plot.title}${plot.of ? ` nach ${plot.of}` : ""}. Mit den Pfeiltasten gehst du durch die Werte.${open ? " Die Eingabetaste filtert den Bericht danach." : ""}`, class: open ? "offen" : "" },
-    back, ...(kind === "linien" ? [marks, hover] : [hover, marks]));
+    back, ...(kind === "linien" ? [marks, hover] : [hover, marks]), ...(flat ? [axis] : []));
+  image.pin = (place) => {
+    if (flat) axis.setAttribute("transform", `translate(0 ${Math.min(0, place.scrollTop + place.clientHeight - height)})`);
+  };
   let now = -1;
   // Where a finger has been already. The first touch shows the values, the second one opens them.
   let touched = -1;
   const go = (i, x, y, help) => {
     now = Math.max(0, Math.min(along.length - 1, i));
     place(now);
+    if (x === undefined) hover.lastChild.scrollIntoView({ block: "nearest", inline: "nearest" });
     const box = hover.lastChild.getBoundingClientRect();
     showTip(plot, slots, now, x ?? box.right, y ?? box.top + 10, open && help);
   };
@@ -349,8 +356,9 @@ function draw(kind, plot, slots, width, open) {
   return image;
 }
 
-/** Which of its figures a tile shows, by `one`. */
+/** Which of its figures a tile shows, by `one`, and how far somebody has scrolled in its charts. */
 const picked = new Map();
+const scrolled = new Map();
 
 /** The charts of a report. `page` is what colours are remembered for. With `one` more than two charts take turns. */
 function chart(kind, page, r, { open, one } = {}) {
@@ -364,6 +372,11 @@ function chart(kind, page, r, { open, one } = {}) {
     const legend = el("ul", { className: "legende", hidden: plot.series.length < 2 },
       ...plot.series.map((s, k) => el("li", {}, el("i", { className: `${kind === "linien" ? "reihe" : "feld"} r${slots[k]}` }), s.name)));
     const place = el("div", { className: "flaeche" });
+    place.addEventListener("scroll", () => {
+      place.firstChild?.pin(place);
+      tip.hidden = true;
+      if (one !== undefined) scrolled.set(`${one} ${plot.title}`, place.scrollTop);
+    });
     const figure = el("figure", {}, el("figcaption", { textContent: !turns && (plot.of || plot.series.length === 1) ? plot.title : "" }), legend, place);
     box.append(figure);
     return [plot, slots, place, figure];
@@ -383,7 +396,11 @@ function chart(kind, page, r, { open, one } = {}) {
     if (!room || Math.abs(room - width) < 2) return;
     width = room;
     tip.hidden = true;
-    for (const [plot, slots, place] of drawings) place.replaceChildren(draw(kind, plot, slots, width, open));
+    for (const [plot, slots, place] of drawings) {
+      place.replaceChildren(draw(kind, plot, slots, width, open));
+      place.scrollTop = scrolled.get(`${one} ${plot.title}`) ?? 0;
+      place.firstChild.pin(place);
+    }
   }).observe(box);
   return box;
 }
