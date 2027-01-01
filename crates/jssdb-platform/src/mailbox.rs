@@ -185,7 +185,7 @@ impl Mailbox {
             getrandom::fill(&mut id).map_err(|e| e.to_string())?;
             let new = self.dir.join("kennung.neu");
             fs::write(&new, id.iter().map(|b| format!("{b:02x}")).collect::<String>()).map_err(failed)?;
-            fs::rename(new, self.dir.join(IDENTITY)).map_err(failed)?;
+            crate::users::patiently(|| fs::rename(&new, self.dir.join(IDENTITY))).map_err(failed)?;
         }
         let files = self.files()?;
         let (mut open, mut next) = (BTreeSet::new(), files.first().map_or(1, |f| f.0));

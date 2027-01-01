@@ -177,18 +177,32 @@ pub fn refuse_foreign(_: &Path) -> Result<(), String> {
 pub fn write_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     let new = dir.join(name).with_extension("neu");
     let write = |mut file: File| file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
-    let done = create_private(&new).and_then(write).and_then(|()| fs::rename(&new, dir.join(name)));
+    let done = create_private(&new).and_then(write).and_then(|()| patiently(|| fs::rename(&new, dir.join(name))));
     done.map_err(|e| {
         let _ = fs::remove_file(&new);
         format!("{}: {}", dir.display(), e.reason())
     })
 }
 
+/// On Windows, virus scanners and the search look at files that were just written, and for that moment nobody else
+/// may write, move or replace them. So try for two seconds before it is an error.
+pub fn patiently<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    /// Access denied, which also stands for a file in use when moving, and a sharing violation.
+    const IN_USE: [i32; 2] = [5, 32];
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        match act() {
+            Err(e) if cfg!(windows) && e.raw_os_error().is_some_and(|c| IN_USE.contains(&c)) && Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            done => return done,
+        }
+    }
+}
+
 /// Add to the end of a file that only its owner can read. Lines of before never change.
 pub fn append_private(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     let path = dir.join(name);
     let failed = |e: io::Error| format!("{}: {}", path.display(), e.reason());
-    let mut file = if path.exists() { fs::OpenOptions::new().append(true).open(&path) } else { create_private(&path) }.map_err(failed)?;
+    let mut file = patiently(|| if path.exists() { fs::OpenOptions::new().append(true).open(&path) } else { create_private(&path) }).map_err(failed)?;
     // A crash can leave half a line, which must not spoil the next one.
     let whole = fs::read(&path).map_err(failed)?.last().is_none_or(|b| *b == b'\n');
     let text = if whole { text.to_string() } else { format!("\n{text}") };
@@ -654,6 +668,30 @@ mod tests {
     const HERE: From = there(1, "");
     const fn there(last: u8, devices: &str) -> From<'_> {
         From { address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)), devices }
+    }
+
+    /// As a virus scanner does it.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_somebody_looks_at_is_written_a_moment_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = std::env::temp_dir().join(format!("jssdb-in-use-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        append_private(&dir, "a", "1\n").unwrap();
+        type Act = fn(&Path) -> Result<(), String>;
+        for (act, text) in [((|d| append_private(d, "a", "2\n")) as Act, "1\n2\n"), (|d| write_private(d, "a", "3\n"), "3\n")] {
+            let looks = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(dir.join("a")).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    drop(looks);
+                });
+                act(&dir).unwrap();
+            });
+            assert_eq!(fs::read_to_string(dir.join("a")).unwrap(), text);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

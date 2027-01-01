@@ -74,7 +74,7 @@ pub fn fresh(to: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Resu
     if new.exists() {
         fs::remove_dir_all(&new).map_err(|e| failed(&new, &e))?;
     }
-    let done = create_private_dir(&new).map_err(|e| failed(&new, &e)).and_then(|()| write(&new)).and_then(|()| fs::rename(&new, to).map_err(|e| failed(to, &e)));
+    let done = create_private_dir(&new).map_err(|e| failed(&new, &e)).and_then(|()| write(&new)).and_then(|()| crate::users::patiently(|| fs::rename(&new, to)).map_err(|e| failed(to, &e)));
     if done.is_err() {
         // Tried again every hour, incomplete copies would fill the disk.
         let _ = fs::remove_dir_all(&new);
