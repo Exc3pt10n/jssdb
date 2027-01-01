@@ -1039,9 +1039,11 @@ def one_cut(a, number_, config, place, truth, ledger, folder):
     early = [e for _, e in said if isinstance(e, Refused)]
     if early:
         raise Cut('schon vor dem Ausfall hat der Server Anfragen abgelehnt: %s' % early[0])
-    if a.aus:
-        say('%d. Ausfall: %s' % (number_, a.aus))
-        off = subprocess.Popen(a.aus, shell=True, stdin=subprocess.DEVNULL)
+    if a.aus or a.neustart:
+        say('%d. Ausfall: %s' % (number_, a.aus or 'sofortiger Neustart'))
+        # The kernel starts the machine anew at once, without writing what is still in memory.
+        command = a.aus or ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5'] + shlex.split(a.tunnel) + ['echo b > /proc/sysrq-trigger']
+        off = subprocess.Popen(command, shell=bool(a.aus), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         gone = wait_until(lambda: not reachable(place) or not still_in(chief), 120)
         if off.poll() is None:
             off.terminate()
@@ -1057,7 +1059,7 @@ def one_cut(a, number_, config, place, truth, ledger, folder):
     if a.an:
         time.sleep(a.aus_sekunden)
         subprocess.call(a.an, shell=True, stdin=subprocess.DEVNULL)
-    elif not a.aus:
+    elif not a.aus and not a.neustart:
         say('Der Server ist weg. Warte 10 Sekunden und schalte den Strom wieder ein')
     say('Warten, bis er wieder antwortet, höchstens %g Minuten' % a.warten)
     for t in threads:
@@ -1130,6 +1132,8 @@ def power_cuts(a):
     config = config_of(a)
     if a.adresse:
         config['adresse'] = a.adresse
+    if a.neustart and not a.tunnel:
+        fail('--neustart geht nur mit --tunnel')
     most = min(sum(not is_part(i) for i in range(1, config['leute'] + 1)), PRODUCTS - 10)
     if not 0 < a.leute <= most:
         fail('1 bis %d Leute' % most)
@@ -1212,6 +1216,7 @@ def main():
     c.add_argument('--tunnel', help='über SSH verbinden, zum Beispiel root@server')
     c.add_argument('--adresse', help='stattdessen https://server.firma.de')
     c.add_argument('--ca', help='Zertifikat der Stelle, die das des Servers ausgestellt hat')
+    c.add_argument('--neustart', action='store_true', help='den Server über SSH sofort neu starten, ohne dass er etwas zu Ende schreibt')
     c.add_argument('--aus', help='Befehl, der dem Server den Strom nimmt. Ohne ihn sagt das Programm, wann du den Stecker ziehst')
     c.add_argument('--an', help='Befehl, der ihn wieder einschaltet, falls das nicht von selbst geschieht')
     c.add_argument('--aus-sekunden', type=float, default=10, help='so lange bleibt der Strom mit --an weg')
