@@ -965,7 +965,11 @@ impl Web {
                      sonst kommt es beim nächsten Start zurück.\n")
         });
         let now = self.app().project.clone();
-        if let Err(e) = transport.entered(user, &version, area, (&before, &old), (&now, &new), admitted.as_ref()) {
+        let db = self.app().store.database().clone();
+        // Without the one that has just ended.
+        let shipped: Vec<(i64, String)> = crate::runs::past(&db).filter(|l| l.begin != begin && l.result != crate::runs::FAILED && l.reason.starts_with(crate::runs::SHIPPED)).map(|l| (l.end, l.user)).collect();
+        drop(db);
+        if let Err(e) = transport.entered((user, &version, area), (&before, &old), (&now, &new), admitted.as_ref(), &shipped) {
             warning.push_str(&format!("Achtung: Für den Transportweg ließ sich die Auslieferung nicht festhalten ({e}). Liefere den Stand noch einmal aus, bevor ihn jemand freigibt.\n"));
         }
         Ok(format!("Ausgeliefert.\n{text}{warning}Die Sicherung davor: {}", backup.display()))

@@ -29,7 +29,7 @@ test("somebody else releases what was shipped", async ({ platform }) => {
   const lea = await platform.signIn("lea");
   await lea.getByRole("link", { name: "Freigabe" }).click();
   await expect(lea.locator("#inhalt")).toContainText("ausgeliefert von adam");
-  await expect(lea.locator("#inhalt")).toContainText("bisher nichts freigegeben");
+  await expect(lea.locator("#inhalt")).toContainText("bisher nichts freigegeben. Alles darin");
   // Something else comes while she looks at it.
   fs.writeFileSync(path.join(at, "zusatz.sql"), "SELECT 1\n");
   ship();
@@ -45,6 +45,6 @@ test("somebody else releases what was shipped", async ({ platform }) => {
   fs.writeFileSync(path.join(at, "zusatz.sql"), "SELECT 2\n");
   ship();
   await lea.reload();
-  await expect(lea.locator("#inhalt pre")).toHaveText("zusatz.sql: geändert");
+  await expect(lea.locator("#inhalt pre")).toHaveText("zusatz.sql: geändert - SELECT 1 + SELECT 2");
   if (process.env.BILD) await lea.screenshot({ path: process.env.BILD });
 });

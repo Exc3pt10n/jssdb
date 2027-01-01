@@ -380,12 +380,11 @@ impl Client {
         let answer = done?.map_err(|e| if e == UNKNOWN { "der Server kennt noch keine Freigaben. Dort läuft eine ältere Version von JSSDB".into() } else { e })?;
         let v = json(&answer)?;
         let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
-        let only = v["bereich"].as_str().map_or(String::new(), |a| format!(", davon der Bereich {a}"));
-        let mut out = format!("Auf dem Server läuft Stand {}{only}, ausgeliefert von {} am {}.\n", text(&v["stand"]), text(&v["von"]), text(&v["am"]));
-        match v["dateien"].as_str() {
-            Some(files) => drop(write!(out, "Seit der letzten Freigabe:\n{files}")),
-            None => out.push_str("Bisher wurde hier noch nichts davon freigegeben.\n"),
-        }
+        let only = v["bereich"].as_str().map_or(String::new(), |a| format!(" im Bereich {a}"));
+        let mut out = format!("Auf dem Server läuft{only} Stand {0}, ausgeliefert von {1} am {2}. Den Namen des Stands hat {1} angegeben.\n", text(&v["stand"]), text(&v["von"]), text(&v["am"]));
+        let changed = text(&v["unterschied"]);
+        out.push_str(if v["erste"] == true { "Bisher wurde hier noch nichts davon freigegeben. Alles darin:\n" } else { "Seit der letzten Freigabe geändert:\n" });
+        out.push_str(if changed.is_empty() { "  nichts\n" } else { &changed });
         let file = &v["freigabe"];
         if let Some(name) = file["name"].as_str() {
             let _ = write!(out, "Freigegeben von {} am {}.", text(&file["von"]), text(&file["am"]));

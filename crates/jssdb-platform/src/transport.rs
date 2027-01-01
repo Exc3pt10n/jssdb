@@ -5,9 +5,9 @@
 
 use crate::area::{SHARED, part};
 use crate::model::Project;
-use crate::protocol::note;
+use crate::protocol::{compared, note};
 use crate::runs::{now, show_time};
-use crate::ship::{Files, differences};
+use crate::ship::Files;
 use crate::users::{append_private, guarded, random, user_name, write_private};
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
@@ -21,6 +21,8 @@ const FILE: &str = "transport.json";
 pub const KEY: &str = "transport.schluessel";
 /// What was shipped to this server and released on it, one line each.
 const PAST: &str = "transport.jsonl";
+/// For each area, and under no name for everything, the files that were released last.
+const RELEASED: &str = "transport-stand.json";
 /// In front of what is signed, so that a signature never fits anything else.
 const SIGNED: &str = "JSSDB-Freigabe-1\n";
 /// How long an emergency lets its state through.
@@ -109,6 +111,16 @@ fn area(v: &Value) -> Option<&str> {
     v["bereich"].as_str()
 }
 
+/// A text as somebody has to judge it: no sign may hide or overwrite others, in a terminal either.
+fn visible(text: &str) -> String {
+    let hides = |c: &char| c.is_control() && !matches!(c, '\n' | '\t') || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}');
+    text.chars().map(|c| if hides(&c) { c.escape_unicode().to_string() } else { c.to_string() }).collect()
+}
+
+fn plain(files: &Files) -> Files {
+    files.iter().map(|(n, t)| (n.clone(), t.replace("\r\n", "\n"))).collect()
+}
+
 fn named(area: Option<&str>) -> String {
     area.map_or(String::new(), |a| format!(", nur Bereich {a}"))
 }
@@ -121,11 +133,20 @@ impl Past {
             let all = area(l).is_none();
             match text(l, "art") {
                 "freigabe" if all || area(l) == of => out.clear(),
-                "lieferung" if all || of.is_none() || l["beruehrt"].as_array().is_some_and(|b| b.iter().any(|a| a.as_str() == of)) => drop(out.insert(text(l, "nutzer"))),
+                "lieferung" if all || l["luecke"] == true || of.is_none() || l["beruehrt"].as_array().is_some_and(|b| b.iter().any(|a| a.as_str() == of)) => {
+                    out.insert(text(l, "nutzer"));
+                    out.extend(l["vorher"].as_array().into_iter().flatten().filter_map(|n| n.as_str()));
+                }
                 _ => {}
             }
         }
         out
+    }
+
+    /// Whether it is known for all parts who brought them: everything was shipped once, and nothing
+    /// that nobody wrote down came between the shippings since.
+    fn is_whole(&self) -> bool {
+        self.lines.iter().filter(|l| text(l, "art") == "lieferung").fold(false, |known, l| area(l).is_none() || known && l["luecke"] != true)
     }
 
     fn last(&self, kind: &str) -> Option<&Value> {
@@ -200,6 +221,12 @@ impl Transport {
         // A crash can leave half a line.
         let lines = self.there(PAST)?.unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
         Ok(Past { lines })
+    }
+
+    fn released(&self) -> Result<BTreeMap<String, Files>, String> {
+        let Some(t) = self.there(RELEASED)? else { return Ok(BTreeMap::new()) };
+        // Without it everything is shown as new, which is only longer.
+        Ok(serde_json::from_str(&t).unwrap_or_default())
     }
 
     fn key(&self) -> Result<Option<Ed25519KeyPair>, String> {
@@ -345,7 +372,9 @@ impl Transport {
         let mut out = format!("Freigegeben: Stand {commit}{}, von {} am {}. Dorthin ausgeliefert von {} am {}", named(of),
             text(&r, "nutzer"), show_time(given), text(&r, "geliefert_von"), show_time(time(&r, "geliefert_am")));
         let past = self.past()?;
-        if past.lines.iter().rev().find(|l| area(l) == of && l["freigegeben"].is_i64()).is_some_and(|l| time(l, "freigegeben") > given) {
+        // What came after the last shipping of everything, and that one.
+        let since = past.lines.iter().rposition(|l| text(l, "art") == "lieferung" && area(l).is_none()).unwrap_or(0);
+        if past.lines[since..].iter().any(|l| (of.is_none() || area(l).is_none() || area(l) == of) && time(l, "freigegeben") > given) {
             out.push_str("\nAchtung: Hier lief schon ein Stand, der später freigegeben wurde. Das ist ein Weg zurück");
         }
         if of.is_some_and(|a| a != SHARED) && text(&r, "gemeinsam") != sum_of(Some(SHARED), old.0, old.1) {
@@ -359,8 +388,9 @@ impl Transport {
         guarded(&self.dir, || note(&self.dir, user, "modell", &format!("Auslieferung von Stand {version}\n{}", a.text)))
     }
 
-    /// Write down what runs here from now on, if anybody will want to know.
-    pub fn entered(&self, user: &str, version: &str, area: Option<&str>, old: (&Project, &Files), new: (&Project, &Files), a: Option<&Admitted>) -> Result<(), String> {
+    /// Write down what runs here from now on, if anybody will want to know. `shipped` is who did that
+    /// when, in case some of it was not written down here.
+    pub fn entered(&self, (user, version, area): (&str, &str, Option<&str>), old: (&Project, &Files), new: (&Project, &Files), a: Option<&Admitted>, shipped: &[(i64, String)]) -> Result<(), String> {
         if self.settings()? == Settings::default() {
             return Ok(());
         }
@@ -368,7 +398,12 @@ impl Transport {
         let all: BTreeSet<&str> = old.0.areas.keys().chain(new.0.areas.keys()).map(String::as_str).chain([SHARED]).collect();
         let touched: Vec<&str> = all.into_iter().filter(|a| area == Some(a) || sum_of(Some(a), old.0, old.1) != sum_of(Some(a), new.0, new.1)).collect();
         guarded(&self.dir, || {
-            let line = json!({"art": "lieferung", "zeit": now(), "nutzer": user, "stand": version, "bereich": area, "beruehrt": touched, "summe": sum(None, new.1), "freigegeben": a.and_then(|a| a.given)});
+            let past = self.past()?;
+            let last = past.last("lieferung");
+            let gap = last.is_none_or(|l| text(l, "summe") != sum(None, old.1));
+            let since = last.map_or(0, |l| time(l, "zeit"));
+            let before: BTreeSet<&str> = shipped.iter().filter(|(t, _)| gap && *t >= since).map(|(_, n)| n.as_str()).collect();
+            let line = json!({"art": "lieferung", "luecke": gap, "vorher": before, "zeit": now(), "nutzer": user, "stand": version, "bereich": area, "beruehrt": touched, "summe": sum(None, new.1), "freigegeben": a.and_then(|a| a.given)});
             append_private(&self.dir, PAST, &format!("{line}\n"))?;
             if a.is_some_and(|a| a.emergency) {
                 let mut s = self.settings()?;
@@ -395,8 +430,14 @@ impl Transport {
             return Err("was auf diesem Server läuft, wurde seit der Einrichtung des Transportwegs nicht ausgeliefert, oder jemand hat es danach auf dem Server geändert. \
                         Liefere den Stand noch einmal hierher aus, auch wenn die Vorschau keine Änderung zeigt".into());
         };
+        if !past.is_whole() {
+            return Err("nicht alles auf diesem Server wurde seit der Einrichtung des Transportwegs ausgeliefert und festgehalten. Liefere einmal das ganze Modell aus, \
+                        ohne --bereich, auch wenn die Vorschau keine Änderung zeigt".into());
+        }
         let own = sum_of(of, p, files);
-        let parts: Files = of.map_or_else(|| files.clone(), |a| part(a, p, files)).iter().map(|(n, t)| (n.clone(), sum(None, &Files::from([(n.clone(), t.clone())])))).collect();
+        let parts = plain(&of.map_or_else(|| files.clone(), |a| part(a, p, files)));
+        let mut released: BTreeMap<String, Files> = self.released()?;
+        let before = released.get(of.unwrap_or("")).cloned();
         let covers = |l: &&Value| {
             let Ok(said) = serde_json::from_str::<Value>(text(&l["datei"], "freigabe")) else { return false };
             of.map_or(&said["modell"], |a| &said["bereiche"][a]).as_str() == Some(&own)
@@ -417,7 +458,7 @@ impl Transport {
         } else {
             None
         };
-        let agreement = &own[..16];
+        let agreement = &own[..SHORT];
         if let Some(agreed) = agreed {
             if let Some(why) = &refused {
                 return Err(why.clone());
@@ -436,21 +477,26 @@ impl Transport {
                 }).to_string();
                 let key = key.as_ref().ok_or("der Schlüssel zum Freigeben fehlt")?;
                 let file = json!({"freigabe": said, "unterschrift": hex(key.sign(format!("{SIGNED}{said}").as_bytes()).as_ref())});
-                let line = json!({"art": "freigabe", "zeit": now(), "nutzer": user, "stand": text(last, "stand"), "bereich": of, "dateien": parts, "datei": file});
+                let line = json!({"art": "freigabe", "zeit": now(), "nutzer": user, "stand": text(last, "stand"), "bereich": of, "datei": file});
                 guarded(&self.dir, || {
                     note(&self.dir, user, "modell", &format!("Stand {}{} freigegeben\nKennung: {}", text(last, "stand"), named(of), &own[..SHORT]))?;
-                    append_private(&self.dir, PAST, &format!("{line}\n"))
+                    append_private(&self.dir, PAST, &format!("{line}\n"))?;
+                    released.insert(of.unwrap_or("").into(), parts.clone());
+                    for a in areas.keys().filter(|_| of.is_none()) {
+                        released.insert((*a).into(), plain(&part(a, p, files)));
+                    }
+                    write_private(&self.dir, RELEASED, &serde_json::to_string(&released).map_err(|e| e.to_string())?)
                 })?;
                 given = Some(line);
             }
         }
-        let before = past.releases(of).find(|l| area(l) == of).map(|l| l["dateien"].as_object().into_iter().flatten().map(|(n, t)| (n.clone(), t.as_str().unwrap_or("").into())).collect::<Files>());
         let refused = refused.filter(|_| given.is_none());
         Ok(json!({
             "bereich": of,
             "bereiche": if p.areas.is_empty() { Vec::new() } else { p.areas.iter().map(|(n, a)| [n.as_str(), a.label.as_str()]).chain([[SHARED, "Gemeinsames"]]).collect() },
             "stand": text(last, "stand"), "von": text(last, "nutzer"), "am": show_time(time(last, "zeit")),
-            "dateien": before.map(|b| differences(&b, &parts)),
+            "erste": before.is_none(),
+            "unterschied": visible(&compared(&before.unwrap_or_default(), &parts)),
             "kennung": agreement,
             "gehtnicht": refused,
             "freigabe": given.map(|g| json!({"von": text(&g, "nutzer"), "am": show_time(time(&g, "zeit")), "name": file_name(&g), "datei": format!("{}\n", g["datei"])})),

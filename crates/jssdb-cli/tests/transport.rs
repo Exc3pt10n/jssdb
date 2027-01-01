@@ -204,7 +204,7 @@ fn only_what_was_released_reaches_the_last_server() {
 
     // Going back to an earlier release works, and is said.
     s.ship(&q, "dora", &[]).unwrap();
-    has(&s.release(&q, "tina", "g.json", &[]).unwrap(), &["Seit der letzten Freigabe:", "berichte/verkauf_b.yaml: geändert"]);
+    has(&s.release(&q, "tina", "g.json", &[]).unwrap(), &["Seit der letzten Freigabe geändert:", "berichte/verkauf_b.yaml: geändert", "+ titel: Dazu"]);
     // Git on Windows writes other line ends.
     let file = s.read("e/berichte/verkauf_b.yaml").replace('\n', "\r\n");
     s.change("berichte/verkauf_b.yaml", &file);
@@ -301,4 +301,45 @@ fn areas_are_released_one_by_one() {
     s.release(&q, "tina", "w.json", &["--bereich", "lager"]).unwrap();
     has(&s.ship(&p, "dora", &["--bereich", "lager", "--freigabe", "w.json"]).unwrap(), &["So zusammen hat das niemand geprüft", "Ausgeliefert."]);
     assert!(s.app(&["freigabe", &q, "--nutzer", "tina", "--bereich", "nichts"]).unwrap_err().contains("gibt es nicht"));
+}
+
+#[test]
+fn nobody_releases_what_was_not_written_down() {
+    let mut s = Setup::new("luecke");
+    let (q, p) = (s.start("q"), s.start("p"));
+    // Dora brings something before anybody writes it down, and then only another area.
+    s.title("lager", "Von Dora");
+    s.ship(&q, "dora", &[]).unwrap();
+    let public = key(&s.app(&["transport", "q", "--freigeber", "tina,dora,emil"]).unwrap());
+    s.app(&["transport", "p", "--nur-freigegeben", &public]).unwrap();
+    s.title("verkauf", "Auch");
+    s.ship(&q, "dora", &["--bereich", "verkauf"]).unwrap();
+    for user in ["dora", "tina"] {
+        assert!(s.release(&q, user, "x.json", &["--bereich", "lager"]).unwrap_err().contains("einmal das ganze Modell"));
+    }
+    // Who came before is still known if somebody else ships all of it.
+    s.ship(&q, "emil", &[]).unwrap();
+    for user in ["dora", "emil"] {
+        assert!(s.release(&q, user, "x.json", &["--bereich", "lager"]).unwrap_err().contains("jemand anderes"), "{user}");
+    }
+    s.release(&q, "tina", "r1.json", &[]).unwrap();
+
+    // The same after a crash that came before the line.
+    s.title("lager", "Ohne Zeile \u{202e}");
+    s.ship(&q, "dora", &[]).unwrap();
+    let lines = s.read("q/zugang/transport.jsonl");
+    let cut = lines.trim_end().rfind('\n').unwrap() + 1;
+    s.write("q/zugang/transport.jsonl", &lines[..cut]);
+    s.title("verkauf", "Dann");
+    s.ship(&q, "emil", &["--bereich", "verkauf"]).unwrap();
+    assert!(s.release(&q, "dora", "x.json", &["--bereich", "lager"]).unwrap_err().contains("einmal das ganze Modell"));
+    s.ship(&q, "emil", &[]).unwrap();
+    assert!(s.release(&q, "dora", "x.json", &["--bereich", "lager"]).unwrap_err().contains("jemand anderes"));
+    // No sign hides others from whoever looks.
+    has(&s.release(&q, "tina", "r2.json", &[]).unwrap(), &["- titel: Von Dora", "+ titel: Ohne Zeile \\u{202e}"]);
+
+    // One area goes back behind a release of everything.
+    s.ship(&p, "dora", &["--freigabe", "r2.json"]).unwrap();
+    s.git(&["checkout", "-q", "HEAD~2"]);
+    has(&s.ship(&p, "dora", &["--bereich", "lager", "--freigabe", "r1.json"]).unwrap(), &["Das ist ein Weg zurück"]);
 }

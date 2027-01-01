@@ -717,8 +717,9 @@ async function showRelease(area, mine) {
     $("aktionen").replaceChildren(...(r.bereiche.length ? [el("label", {}, "Umfang ", select)] : []));
     $("hinweis").textContent = "Mit der Freigabe sagst du, dass dieser Stand hier geprüft ist. Der nächste Server nimmt dann genau ihn an.";
     $("inhalt").replaceChildren(
-      el("p", { textContent: `Hier läuft Stand ${r.stand}, ausgeliefert von ${r.von} am ${r.am}.` }),
-      ...(r.dateien === null ? [el("p", { textContent: "Davon wurde hier bisher nichts freigegeben." })] : [el("h3", { textContent: "Seit der letzten Freigabe" }), el("pre", { textContent: r.dateien.trimEnd() })]),
+      el("p", { textContent: `Hier läuft Stand ${r.stand}, ausgeliefert von ${r.von} am ${r.am}. Den Namen des Stands hat ${r.von} angegeben, maßgeblich sind die Änderungen hier.` }),
+      el("h3", { textContent: r.erste ? "Davon wurde hier bisher nichts freigegeben. Alles darin" : "Seit der letzten Freigabe geändert" }),
+      el("pre", { textContent: r.unterschied.trimEnd() || "nichts" }),
       ...(r.freigabe ? [el("p", { textContent: `Freigegeben von ${r.freigabe.von} am ${r.freigabe.am}.` }), save(r.freigabe)]
         : r.gehtnicht ? [el("p", { textContent: r.gehtnicht })] : [button]));
   };

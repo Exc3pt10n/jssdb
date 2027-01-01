@@ -114,8 +114,8 @@ Der Schlüssel ist kein Geheimnis. Er muss nur unverändert ankommen. Q und P br
 
 **Jede Änderung** geht dann so:
 
-1. Dora liefert ihren Commit an Q aus, wie oben beschrieben.
-2. Tina prüft ihn dort. Auf der Seite steht links **Freigabe**: welcher Stand läuft, was sich seit der letzten Freigabe geändert hat, und der Knopf **Diesen Stand freigeben**. Danach lädt sie die Freigabe als Datei herunter und gibt sie Dora. Dora kann sie auch selbst holen:
+1. Dora liefert ihren Commit an Q aus, wie oben beschrieben, beim ersten Mal das ganze Modell.
+2. Tina prüft ihn dort. Auf der Seite steht links **Freigabe**: welcher Stand läuft, jede Zeile, die sich seit der letzten Freigabe geändert hat, und der Knopf **Diesen Stand freigeben**. Maßgeblich sind diese Zeilen, denn den Namen des Commits gibt an, wer ausliefert. Danach lädt sie die Freigabe als Datei herunter und gibt sie Dora. Dora kann sie auch selbst holen:
    ```sh
    jssdb app freigabe https://test.firma.de --nutzer dora --datei freigabe.json
    ```
