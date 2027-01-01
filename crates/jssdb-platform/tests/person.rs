@@ -199,8 +199,12 @@ fn nothing_is_left_of_a_person_and_the_other_sums_are_right() {
         let shown = post("tun=loeschen&wer=kunde%3D4711&wer=Erika+Muster").1;
         assert!(shown.contains("Noch ist nichts geändert") && shown.contains("Summen, in denen die Person steckt, werden kleiner"), "{shown}");
         let code = shown.rsplit("--ja ").next().unwrap().trim().to_string();
-        assert_eq!(post("tun=loeschen&wer=kunde%3D4711&wer=Erika+Muster&zustimmung=falsch").0, "400");
-        let done = post(&format!("tun=loeschen&wer=kunde%3D4711&wer=Erika+Muster&zustimmung={code}")).1;
+        assert_eq!(post(&format!("tun=loeschen&wer=kunde%3D4711&wer=Erika+Muster&passwort={chief}&zustimmung=falsch")).0, "400");
+        for without in ["", "&passwort=geraten"] {
+            let (status, answer) = post(&format!("tun=loeschen&wer=kunde%3D4711&wer=Erika+Muster&zustimmung={code}{without}"));
+            assert!(status == "400" && answer.contains("dein Passwort stimmt nicht"), "{answer}");
+        }
+        let done = post(&format!("tun=loeschen&wer=kunde%3D4711&wer=Erika+Muster&passwort={chief}&zustimmung={code}")).1;
         assert!(done.contains("Gelöscht, Nummer 1") && done.contains("Sicherungen, die JSSDB selbst macht, enthalten sie bis"), "{done}");
         // People go on working, and see it at once.
         let report = request(addr, "GET", "/api/bericht?name=summe", &cookie, "").1;
@@ -363,7 +367,7 @@ fn a_user_is_deleted() {
     use_it(addr, &hers);
     assert_eq!(request(addr, "POST", "/api/planung", &hers, "name=plan&version=plan&entwurf=ja&merkmal=4712&merkmal=1&gesehen=4.800&neu=1").0, "200");
     let code = request(addr, "POST", "/api/person", &cookie, "tun=loeschen&wer=nutzer%3Deva").1.rsplit("--ja ").next().unwrap().trim().to_string();
-    let (status, done) = request(addr, "POST", "/api/person", &cookie, &format!("tun=loeschen&wer=nutzer%3Deva&zustimmung={code}"));
+    let (status, done) = request(addr, "POST", "/api/person", &cookie, &format!("tun=loeschen&wer=nutzer%3Deva&passwort={chief}&zustimmung={code}"));
     assert_eq!(status, "200", "{done}");
     assert_eq!(request(addr, "GET", "/api/app", &hers, "").0, "401");
     let copy = Folder(f.0.join("kopie"));

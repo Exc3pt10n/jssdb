@@ -185,6 +185,11 @@ def rights(p, s):
         check("7.5.3", f"a session of an administrator alone makes no user, {what}", status == 400, (status, answer))
     status, _, answer = p.ask("POST", "/api/verwaltung/nutzer", s["adam"], {**new, "passwort": p.passwords["adam"]}, X_JSSDB=None)
     check("3.5.1", "nor does another page, even with the password", status == 403, (status, answer))
+    gone = {"tun": "loeschen", "wer": "nutzer=bo"}
+    code = p.ask("POST", "/api/person", s["adam"], gone)[2].decode().split("--ja ")[-1].strip()
+    for what, more in [("without a password", {}), ("with a wrong one", {"passwort": "nicht geraten"})]:
+        status, _, answer = p.ask("POST", "/api/person", s["adam"], {**gone, "zustimmung": code, **more})
+        check("7.5.3", f"a session of an administrator alone deletes nobody, {what}", status == 400 and b"Passwort" in answer, (status, answer))
     check("7.5.3", "and there is none", b"mallory" not in p.ask("GET", "/api/verwaltung/nutzer", s["adam"])[2])
 
     everything = "".join(p.ask("GET", x, s["nora"])[2].decode("utf-8", "replace") for x in [

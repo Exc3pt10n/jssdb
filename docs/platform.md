@@ -1127,6 +1127,8 @@ jssdb app person verkauf kunde=4711 "Erika Muster" --loeschen             what d
 jssdb app person verkauf https://server --nutzer chef kunde=4711 ...      while the platform runs, role alles
 ```
 
+Over the network deleting needs the password of a user of JSSDB with the role `alles`; an account of the company is not enough.
+
 This says what the program does. Whether that is enough for a law is not for a program to say.
 
 **Who is meant.** `merkmal=WERT` covers every column that holds this `merkmal`, also under other names in `Rohdaten` if the model takes it from there unchanged. `tabelle.spalte=WERT` is one column, `nutzer=NAME` somebody with access. Everything else is looked for as whole words in all texts, without regard to case, order of first and last name, and `ä`/`ae`. A number is found in texts only next to the name of its `merkmal`.

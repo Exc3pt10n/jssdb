@@ -430,7 +430,7 @@ $ jssdb app person JSSDB-Beispiel kunde=K03
 
 Mit `--datei auskunft.xlsx` kommt alles davon in eine Excel-Datei, mit einem Blatt je Tabelle. Sieh sie durch, bevor du sie weitergibst: In denselben Zeilen können auch andere Personen stehen.
 
-Läuft die Seite, dann nenne ihre Adresse und jemanden mit der Rolle `alles`: `jssdb app person JSSDB-Beispiel https://jssdb.firma.de --nutzer chef kunde=K03`.
+Läuft die Seite, dann nenne ihre Adresse und jemanden mit der Rolle `alles`: `jssdb app person JSSDB-Beispiel https://jssdb.firma.de --nutzer chef kunde=K03`. Löschen geht so nur mit einem eigenen Passwort von JSSDB, nicht mit dem Firmenkonto.
 
 ### Löschen
 

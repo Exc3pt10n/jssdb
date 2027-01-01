@@ -1342,7 +1342,8 @@ impl Web {
     }
 
     /// Find, hand out or delete what there is about a person.
-    fn someone(&self, r: &Request, user: &str) -> Result<String, String> {
+    fn someone(&self, r: &Request, person: &Person) -> Result<String, String> {
+        let user = person.name.as_str();
         let (p, db) = {
             let app = self.app();
             (app.project.clone(), app.store.database().clone())
@@ -1362,6 +1363,16 @@ impl Web {
             let known = person::find(&p, &db, &asked)?;
             note(if what == "auskunft" { "Auskunft über eine Person geholt" } else { "Nach einer Person gesucht" })?;
             return Ok(if what == "auskunft" { known.to_json().to_string() } else { known.show() });
+        }
+        // This cannot be undone, so a page that somebody has left open is not enough.
+        if r.value("zustimmung").is_some() {
+            if person.company {
+                return Err("löschen kann Personen nur, wer mit einem eigenen Passwort von JSSDB angemeldet ist, nicht mit dem Firmenkonto".into());
+            }
+            self.sessions.confirm(&self.users.read()?.unwrap_or_default(), user, r.value("passwort").unwrap_or("")).map_err(|e| {
+                self.visits.refused(user, &format!("Löschen einer Person abgelehnt: {e}"));
+                if e == crate::users::WRONG { "dein Passwort stimmt nicht".into() } else { e }
+            })?;
         }
         let _alone = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         drop((p, db));
@@ -2054,7 +2065,7 @@ impl Web {
                 if person.token.is_empty() || !self.may(person, |r| matches!(r, Rights::Everything)) {
                     return Err(forbidden("nach Personen suchen und sie löschen darf nur, wer sich anmeldet und die Rolle 'alles' hat"));
                 }
-                ("text/plain", self.someone(r, &person.name).map_err(wrong)?)
+                ("text/plain", self.someone(r, person).map_err(wrong)?)
             }
             ("POST", "/api/passwort") => {
                 if person.token.is_empty() {

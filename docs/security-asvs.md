@@ -214,7 +214,7 @@ All 345 requirements of the [Application Security Verification Standard 5.0.0](h
 | 7.4.5 | 2 | partly | `--neues-passwort` or `--loeschen` for one, a restart for all. There is no list of sessions. |
 | 7.5.1 | 2 | yes | *Tested.* |
 | 7.5.2 | 2 | no | Gap. People can end their other sessions only with a new password. |
-| 7.5.3 | 3 | partly | Changing users asks for the password every time, and so does shipping, which has no session. Approving and loading do not. *Tested.* |
+| 7.5.3 | 3 | partly | Changing users and deleting a person ask for the password every time, and so does shipping, which has no session. Approving and loading do not. *Tested.* |
 | 7.6.1 | 2 | yes | The provider is asked every `pruefung_minuten`. |
 | 7.6.2 | 2 | yes | Only after a click. |
 
