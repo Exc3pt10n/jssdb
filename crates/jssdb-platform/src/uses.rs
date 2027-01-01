@@ -182,6 +182,9 @@ impl<'a> Uses<'a> {
                 self.add(Part::new(What::Trait, &a.field.0), &by, &file, a.field.1);
                 continue;
             }
+            if let Some((of, line)) = &t.names {
+                self.add(Part::new(What::Trait, of), &by, &file, *line);
+            }
             if let Some((table, line)) = &t.master {
                 self.add(Part::new(What::Table, table), &by, &file, *line);
                 self.add(Part::column(What::Table, table, name), &by, &file, *line);

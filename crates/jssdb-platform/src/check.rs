@@ -9,7 +9,7 @@ use crate::calendar::{Derived, Part};
 use crate::formula;
 use crate::functions;
 use crate::hierarchy;
-use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, Planning, Problem, Project, Rates, Report, Role, Rule, Selected, Selection, Show, Source, Structure, Table, Total, Trait, Type, Update, Validity, ViewQuery, hint};
+use crate::model::{Attribute, Chart, Computed, Course, Fold, Grant, Hierarchy, How, Journal, Kind, Limit, NOT_KNOWN, Planning, Problem, Project, Rates, Report, Role, Rule, Selected, Selection, Show, Source, Structure, Table, Total, Trait, Type, Update, Validity, ViewQuery, hint};
 use crate::report::today;
 use crate::structure::{with_columns, with_needs};
 use jssdb_sql::SqlError;
@@ -636,6 +636,17 @@ impl Checker<'_> {
 
     fn master(&mut self, name: &str, t: &Trait) {
         let file = format!("merkmale/{name}.yaml");
+        if let Some((of, line)) = &t.names {
+            match self.p.traits.get(of) {
+                None => {
+                    let hint = hint(of, self.p.traits.keys().map(String::as_str));
+                    self.problem(&file, *line, format!("das Merkmal '{of}' gibt es nicht{hint}"));
+                }
+                Some(o) if o.ty != Type::INTEGER || o.text.is_none() || t.ty != Type::TEXT => self.problem(&file, *line, format!(
+                    "'nennt' gehört zu einem Merkmal mit 'typ: text' und nennt eines mit 'typ: ganzzahl', 'stammdaten' und 'text'. Das passt für '{name}' und '{of}' nicht")),
+                Some(_) => {}
+            }
+        }
         if let Some(a) = &t.attribute {
             return self.attribute(&file, a);
         }
@@ -1386,7 +1397,11 @@ pub fn texts(p: &Project, of: &str, day: i64, db: &Database) -> Result<HashMap<S
     let since = (table.and_then(|t| t.key.get(1)).map(|k| k.0.as_str()), table.and_then(|t| t.valid.as_ref()));
     let r = query(&format!("SELECT * FROM {} AS texte", master_sql(master, p.refers(of), since, std::slice::from_ref(text), std::slice::from_ref(text), day)), db)?;
     let show = |row: &Vec<Value>| (row[1] != Value::Null).then(|| (r.schema.fields[0].show(&row[0]), r.schema.fields[1].show(&row[1])));
-    Ok(r.rows.iter().filter_map(show).collect())
+    let mut out: HashMap<String, String> = r.rows.iter().filter_map(show).collect();
+    if p.traits.values().any(|t| t.names.as_ref().is_some_and(|n| n.0 == p.refers(of))) {
+        out.entry(NOT_KNOWN.to_string()).or_insert_with(|| "unbekannt".into());
+    }
+    Ok(out)
 }
 
 /// SQL with the rows of a view, in parentheses, and at least the columns `needed`. Those that a

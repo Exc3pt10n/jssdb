@@ -72,6 +72,7 @@ fn merkmal(a: &Trait, b: &Trait) -> Vec<&'static str> {
         ("Text", name(&a.text) == name(&b.text)),
         ("Zeit", derived(a) == derived(b)),
         ("Attribut", attribute(a) == attribute(b)),
+        ("Nennt", name(&a.names) == name(&b.names)),
     ];
     parts.into_iter().filter(|p| !p.1).map(|p| p.0).collect()
 }

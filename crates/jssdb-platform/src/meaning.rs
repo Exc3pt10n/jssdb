@@ -16,7 +16,7 @@ pub struct Fresh<'a> {
     pub name: &'a str,
     pub ty: Type,
     pub values: HashSet<String>,
-    /// The `Merkmal` that it is already. Then only one with `Stammdaten` says more.
+    /// The `Merkmal` that it is already. Then only one with `Stammdaten` says more, or the names in its own.
     pub is: Option<&'a str>,
 }
 
@@ -33,6 +33,8 @@ pub struct Match {
     pub length: Option<usize>,
     /// Names and values both say so.
     pub certain: bool,
+    /// The values are only equal if case, spaces and signs do not count.
+    pub loose: bool,
 }
 
 /// Whether values of a type can tell one `Merkmal` from another.
@@ -50,10 +52,16 @@ pub fn matches(p: &Project, columns: &[Fresh]) -> Vec<Option<Match>> {
     let texts: HashSet<&str> = p.traits.values().filter(|t| t.master.is_some()).filter_map(|t| t.text.as_ref()).map(|t| t.0.as_str()).collect();
     let mut out: Vec<Option<Match>> = columns.iter().map(|c| {
         let master = |of: &str| p.traits.get(of).is_some_and(|t| t.master.is_some());
-        let fits = |of: &str| c.is.is_none_or(|is| is != of && master(of));
+        // Under the heading of the key may stand the names.
+        let key = c.is.and_then(|is| p.traits.get(is)).filter(|t| t.master.is_some());
+        let fits = |of: &str| match key {
+            Some(t) => t.text.as_ref().is_some_and(|n| n.0 == of),
+            None => c.is.is_none_or(|is| is != of && master(of)),
+        };
+        let keys = key.and_then(|_| known.get(c.is?)?.as_ref()).map_or(0, |k| c.values.intersection(k).count());
         let all = known.iter().filter(|(of, _)| fits(of)).filter_map(|(of, there)| compare(c, of, p.traits.get(of)?.ty, there.as_ref(), if texts.contains(of.as_str()) { 6 } else { 9 }));
         // One that lists its things says more than one where all kinds of them stand.
-        let all = all.filter(|m| c.is.is_none() || m.values.is_some());
+        let all = all.filter(|m| c.is.is_none() || m.values.is_some_and(|v| key.is_none() || v.2 > keys));
         all.max_by_key(|m| (m.certain, m.values.map_or(0, |(a, b, both)| both * 1000 / a.min(b).max(1)), m.similar_names, master(&m.of),
             std::cmp::Reverse(m.values.map_or(0, |v| v.1))))
     }).collect();
@@ -72,16 +80,26 @@ fn compare(c: &Fresh, of: &str, ty: Type, there: Option<&HashSet<String>>, most:
     let similar_names = similar(c.name, of);
     let other_type = c.ty != ty;
     let Some(there) = there.filter(|t| !t.is_empty() && !c.values.is_empty()) else {
-        return (similar_names && !other_type).then(|| Match { of: of.into(), values: None, similar_names, other_type, length: None, certain: false });
+        return (similar_names && !other_type).then(|| Match { of: of.into(), values: None, similar_names, other_type, length: None, certain: false, loose: false });
     };
     let bare = |s: &HashSet<String>| -> HashSet<String> { s.iter().map(|v| v.trim_start_matches('0').to_string()).collect() };
-    let both: Vec<String> = if other_type {
+    let mut both: Vec<String> = if other_type {
         bare(&c.values).intersection(&bare(there)).cloned().collect()
     } else {
         c.values.intersection(there).cloned().collect()
     };
     let least = c.values.len().min(there.len());
-    let most_equal = both.len() >= ENOUGH && both.len() * 10 >= least * most;
+    let enough = |n: usize| n >= ENOUGH && n * 10 >= least * most;
+    // Only names are written in several ways. `most` is lower for them.
+    let mut loose = false;
+    if most < 9 && !other_type && !enough(both.len()) {
+        let there: HashSet<String> = there.iter().map(|v| folded(v)).collect();
+        let all: Vec<String> = c.values.iter().filter(|v| there.contains(&folded(v))).cloned().collect();
+        if enough(all.len()) {
+            (both, loose) = (all, true);
+        }
+    }
+    let most_equal = enough(both.len());
     // Small numbers and single letters are in many columns that have nothing to do with each other.
     let telling = both.iter().all(|v| v.parse::<i64>().map_or(v.chars().count() > 1, |n| n.abs() >= 100));
     let found = match similar_names {
@@ -97,8 +115,42 @@ fn compare(c: &Fresh, of: &str, ty: Type, there: Option<&HashSet<String>>, most:
         similar_names,
         other_type,
         length,
-        certain: similar_names && most_equal && !other_type,
+        certain: similar_names && most_equal && !other_type && !loose,
+        loose,
     })
+}
+
+/// The words of a name without case and signs.
+fn parts_of(name: &str) -> Vec<String> {
+    let plain = name.to_lowercase().replace('ä', "ae").replace('ö', "oe").replace('ü', "ue").replace('ß', "ss");
+    plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+fn folded(name: &str) -> String {
+    parts_of(name).concat()
+}
+
+/// Names that the `Merkmal` does not have, each with the only one that it resembles: the same but for case,
+/// spaces and signs, or with more words behind it, such as a legal form. Numbers tell things apart.
+pub fn alike(p: &Project, of: &str, names: &HashSet<String>) -> Vec<(String, String)> {
+    let Some(there) = known(p).remove(of).flatten() else { return Vec::new() };
+    let all: Vec<(Vec<String>, String, &String)> = there.iter().map(|n| (parts_of(n), folded(n), n)).filter(|n| !n.1.is_empty()).collect();
+    let begins = |a: &[String], b: &[String]| {
+        let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+        let more = long.strip_prefix(short).unwrap_or_default();
+        short.concat().chars().count() >= 4 && !more.is_empty() && more.iter().all(|w| !w.contains(|c: char| c.is_numeric()))
+    };
+    let mut out: Vec<(String, String)> = names.iter().filter(|n| !there.contains(*n)).filter_map(|n| {
+        let (words, whole) = (parts_of(n), folded(n));
+        let same: Vec<_> = all.iter().filter(|a| a.1 == whole).collect();
+        let found = if same.is_empty() { all.iter().filter(|a| begins(&words, &a.0)).collect() } else { same };
+        match found[..] {
+            [one] => Some((n.clone(), one.2.clone())),
+            _ => None,
+        }
+    }).collect();
+    out.sort();
+    out
 }
 
 /// Whether nearly all of these texts are values of a `Merkmal` just as they are written.
