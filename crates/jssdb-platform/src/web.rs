@@ -14,6 +14,7 @@ use crate::build::{Change, Load, MAX_LOG, checksum, compute, is_log_long, load_o
 use crate::runs::{QUICK, RUNS, Past, Run, is_whole, last_of, last_quick, last_whole, next_due, now, past, reason, show_time, user, whole};
 use crate::report::{Choice, Pivot, axes, chosen, run, values, show_measure, show_with, sortable, today};
 use crate::review::{COMMENTS, Reviewer, STEPS, Said, Step, comment, comments_in, history, refusal, take};
+use crate::metrics;
 use crate::notify::{Sender, Situation, Ways, missed, troubles};
 use crate::ship;
 use crate::steps::{Fresh, Progress, STEPS as LOADED, Step as Loaded, fresh, set_aside, show_millis, steps};
@@ -28,6 +29,7 @@ use crate::workbook;
 use crate::company::{self, Company, Failed, Way};
 use crate::openid::BACK;
 use crate::users::{Sessions, Users, user_name};
+use crate::watch::{self, ANY_TIME, BACKUP, CERTIFICATE, CERTIFICATE_NEW, CERTIFICATE_URGENT, DATABASE, DISK, DISK_BACKUPS, DISK_TEMPORARY, Folder, Health, Watch, WRITING};
 use jssdb_execution::{Gate, Pass};
 use jssdb_persist::Store;
 use jssdb_types::Cancel;
@@ -41,7 +43,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// Each open page asks every few seconds, and an overview for all its tiles at once. Most systems let
@@ -63,6 +65,12 @@ pub const UPLOAD: &str = "/api/hochladen";
 pub const TAKE: &str = "/api/lieferung";
 /// Where the way to the provider of the company begins.
 const GO: &str = "/anmeldung/firma";
+/// Says whether the platform is healthy, without signing in.
+const HEALTH: &str = "/health";
+/// Only whether it answers, for programs that start it again otherwise. That would not help a damaged database.
+const ALIVE: &str = "/health/live";
+/// Numbers for programs that watch it.
+const METRICS: &str = "/metrics";
 /// How often the schedule is looked at.
 const TICK: Duration = Duration::from_secs(5);
 
@@ -76,12 +84,20 @@ pub struct Options {
     pub tls: Option<Tls>,
     /// Make a backup every day in this folder.
     pub backups: Option<PathBuf>,
+    /// Bytes that should be free on the disks of the project and the backups, instead of what is usual.
+    pub least_room: Option<u64>,
 }
+
+/// From one check of all table files to the next, and if one of them is damaged.
+const VERIFY_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const VERIFY_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 /// From one backup to the next, in microseconds.
 const BACKUP_EVERY: i64 = 24 * 60 * 60 * 1_000_000;
 /// After a failed backup, until the next try.
 const BACKUP_AGAIN: i64 = 60 * 60 * 1_000_000;
+/// A backup may begin and take so much longer until somebody is told that there is none.
+const BACKUP_LATE: i64 = 3 * 60 * 60 * 1_000_000;
 
 struct App {
     project: Project,
@@ -171,6 +187,10 @@ struct Web {
     /// When the last backup was tried, and what went wrong.
     backup: Mutex<Option<(i64, Result<(), String>)>>,
     connections: AtomicUsize,
+    /// What the platform knows about its own state.
+    watch: Watch,
+    /// Whose disks should have room.
+    folders: Vec<Folder>,
     /// Reports as they were sent, for everybody else who asks for the same.
     answers: Answers,
     /// Lets only some reports be computed at once. More would take longer all together, and more memory.
@@ -203,10 +223,10 @@ pub const FOR_OTHERS: &str = "für andere Rechner braucht es ein Zertifikat (--z
 pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Options) -> std::io::Result<()> {
     jssdb_hardware::return_large_memory();
     let addr = listener.local_addr()?;
-    let Options { tls, backups } = options;
+    let Options { tls, backups, least_room } = options;
     let start = now();
     let mut store = store;
-    store.verify_in_background(|e| eprintln!("Die Datenbank ist beschädigt: {e}. Siehe 'jssdb check'"));
+    let verify = store.verifier();
     let app = Mutex::new(App { print: print(&project, start), project, store, actuals: HashMap::new(), runs: 0, undo: HashMap::new(), unwritten: None });
     let invalid = |e: String| std::io::Error::other(e);
     let root = app.lock().unwrap_or_else(PoisonError::into_inner).project.root.clone();
@@ -221,7 +241,20 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let sessions = Sessions::new().map_err(invalid)?;
     let gate = Gate::new(std::thread::available_parallelism().map_or(2, usize::from));
     let uploads = Uploads::of(&root);
-    let web = Arc::new(Web { uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
+    let mut folders = vec![Folder { check: DISK, with: "dem Projekt", path: root.clone(), least: least_room }];
+    folders.extend(backups.iter().map(|b| Folder { check: DISK_BACKUPS, with: "den Sicherungen", path: b.clone(), least: least_room }));
+    folders.push(Folder { check: DISK_TEMPORARY, with: "den Zwischenständen", path: std::env::temp_dir(), least: None });
+    let watch = Watch::new();
+    watch.expect(DATABASE, ANY_TIME);
+    watch.expect(WRITING, ANY_TIME);
+    if backups.is_some() {
+        watch.expect(BACKUP, BACKUP_EVERY + BACKUP_LATE);
+    }
+    if tls.is_some() {
+        [CERTIFICATE, CERTIFICATE_URGENT, CERTIFICATE_NEW].iter().for_each(|c| watch.expect(*c, ANY_TIME));
+    }
+    watch::expect_rooms(&watch, &folders);
+    let web = Arc::new(Web { uploads, previewing: Mutex::new(()), app, addr, root, start, user: user(), users, sessions, closed: AtomicBool::new(closed), tls, backups, backup: Mutex::default(), connections: AtomicUsize::new(0), watch, folders, answers: Answers::default(), gate, summing: Mutex::new(()), running: Mutex::new(()), fetching: Mutex::new(()), folding: Mutex::new(()), current: Mutex::default(), told: Mutex::default(), cache });
     // Before the run that makes up for it.
     let before = {
         let app = web.app();
@@ -235,6 +268,12 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     std::thread::Builder::new().spawn(move || folder.keep_folding())?;
     let keeper = web.clone();
     std::thread::Builder::new().spawn(move || keeper.keep_backups())?;
+    let verifier = web.clone();
+    std::thread::Builder::new().spawn(move || verifier.keep_verifying(verify))?;
+    let beater = web.clone();
+    std::thread::Builder::new().spawn(move || beater.keep_beating())?;
+    let measurer = web.clone();
+    std::thread::Builder::new().spawn(move || measurer.keep_measuring())?;
     // By itself Rust lets 128 wait. With more at once, Linux 6.18 lost the first bytes of some requests.
     let _ = socket2::SockRef::from(listener).listen(WAITING);
     for stream in listener.incoming() {
@@ -296,6 +335,12 @@ type Failure = (&'static str, String);
 
 fn wrong(message: String) -> Failure {
     ("400 Bad Request", message)
+}
+
+/// What people are told about a damaged database.
+fn damaged(why: &str) -> String {
+    let why = why.replace("damaged database: ", "");
+    format!("Die Datenbank ist beschädigt: {why}. Berichte, die das brauchen, zeigen einen Fehler, und neue Sicherungen scheitern. Starte JSSDB nicht neu, bevor du weißt, was zu tun ist. Das Handbuch sagt es unter Betreiben, 'Wenn etwas nicht geht'.")
 }
 
 fn forbidden(message: &str) -> Failure {
@@ -493,6 +538,11 @@ impl Web {
                     let last = backups(&root, into).ok().and_then(|all| made(all.last()?));
                     if let Some(at) = last {
                         *self.backup() = Some((at, Ok(())));
+                        self.watch.before(BACKUP, at);
+                        // If the next one is due, only that will tell whether backups work.
+                        if at + BACKUP_EVERY > now() {
+                            self.watch.fine(BACKUP, at);
+                        }
                     }
                     last.map_or(0, |at| at + BACKUP_EVERY)
                 }
@@ -504,8 +554,12 @@ impl Web {
                 let db = self.app().store.database().clone();
                 let done = back_up(&root, &db, into).and_then(|_| forget_old(&root, into));
                 drop(alone);
-                if let Err(e) = &done {
-                    eprintln!("Sicherung fehlgeschlagen: {e}");
+                match &done {
+                    Ok(()) => self.watch.fine(BACKUP, at),
+                    Err(e) => {
+                        eprintln!("Sicherung fehlgeschlagen: {e}");
+                        self.watch.wrong(BACKUP, format!("Die tägliche Sicherung ist fehlgeschlagen: {e}. Sie wird jede Stunde noch einmal versucht."));
+                    }
                 }
                 *self.backup() = Some((at, done));
             }
@@ -525,23 +579,133 @@ impl Web {
         }
     }
 
-    /// Tell people when data do not come as planned.
+    /// Read all table files and compare their checksums, right after the start and then every day. `first` does so with
+    /// those that were not read completely when the database was opened.
+    fn keep_verifying(&self, first: impl FnOnce(&dyn Fn() -> bool) -> Vec<jssdb_persist::Error>) {
+        // Between the pieces, so that reports get most of what the disk can do.
+        let pause = || {
+            std::thread::sleep(Duration::from_millis(5));
+            false
+        };
+        let mut found: Vec<String> = first(&pause).iter().map(ToString::to_string).collect();
+        loop {
+            if found.is_empty() {
+                self.watch.fine(DATABASE, now());
+            } else {
+                found.iter().for_each(|e| eprintln!("Die Datenbank ist beschädigt: {e}. Siehe 'jssdb check'"));
+                self.watch.wrong(DATABASE, damaged(&found.join("; ")));
+            }
+            let done = Instant::now();
+            // Reports can come upon damage meanwhile.
+            while done.elapsed() < if self.watch.is_wrong(DATABASE) { VERIFY_AGAIN } else { VERIFY_EVERY } {
+                std::thread::sleep(TICK);
+            }
+            found.clear();
+            let mut last = String::new();
+            loop {
+                // Only one file is open at a time, and nobody waits while it is read.
+                let next = self.app().store.verifier_after(&last);
+                let Some((name, verify)) = next else { break };
+                found.extend(verify(&pause).err().map(|e| e.to_string()));
+                last = name;
+            }
+        }
+    }
+
+    /// Show that somebody can work with the tables. While a thread keeps them for itself this waits, and `/health` says so.
+    fn keep_beating(&self) {
+        let mut before = false;
+        loop {
+            let failed = self.app().store.has_failed();
+            self.watch.beat();
+            // The next write often takes it back.
+            if failed && before {
+                self.watch.wrong(WRITING, "Zuletzt ließ sich nichts speichern, vermutlich ist die Festplatte voll. Was vorher bestätigt wurde, ist gespeichert.");
+            } else if !failed {
+                self.watch.fine(WRITING, now());
+            }
+            before = failed;
+            std::thread::sleep(TICK);
+        }
+    }
+
+    /// Look at the disks and the certificate.
+    fn keep_measuring(&self) {
+        loop {
+            if let Some(v) = self.tls.as_ref().and_then(Tls::validity) {
+                self.watch.certificate(&v, now());
+            }
+            // Last, because the disk of another machine can keep this waiting for ever.
+            self.watch.measure(&self.folders);
+            std::thread::sleep(TICK);
+        }
+    }
+
+    /// Only whether all is well. What is wrong is for those who may see the numbers.
+    fn health(&self, r: &Request) -> Response {
+        let now = now();
+        let hangs = self.watch.hangs(now);
+        let state = if r.path == ALIVE && !hangs { Health::Fine } else { self.watch.health(now) };
+        let mut body = format!("{{\"status\":{}", text(state.name()));
+        // Who somebody is can only be told with the tables at hand.
+        if r.path != ALIVE && !hangs && self.may_measure(r).is_ok() {
+            body += &format!(",\"probleme\":{}", list(self.watch.all(now).iter().map(|t| text(&t.text))));
+        }
+        let status = if state == Health::Broken { "503 Service Unavailable" } else { "200 OK" };
+        Response { status, kind: "application/json", body: (body + "}\n").into_bytes(), cookie: None, headers: String::new() }
+    }
+
+    /// Programs bring a secret, people need the right to load. Without users everybody here may.
+    fn may_measure(&self, r: &Request) -> Result<(), Failure> {
+        if metrics::Secret::of(&self.root).opens(r.header("authorization")) {
+            return Ok(());
+        }
+        let person = self.person(r)?;
+        if self.may(&person, |r| r.load()) { Ok(()) } else { Err(forbidden("die Messwerte sieht nur, wer Daten laden darf")) }
+    }
+
+    fn metrics(&self) -> Result<String, Failure> {
+        let (project, db, log_bytes) = {
+            let app = self.app();
+            load_own(app.store.database()).map_err(|e| ("500 Internal Server Error", e))?;
+            (app.project.clone(), app.store.database().clone(), app.store.log_bytes())
+        };
+        let until = self.tls.as_ref().and_then(Tls::validity).map(|v| v.until);
+        let unreached = self.told().iter().filter(|t| !t.2.is_empty()).count();
+        let m = metrics::Measured { watch: &self.watch, project: &project, db: &db, log_bytes, start: self.start, connections: self.connections.load(Ordering::Relaxed), until, unreached };
+        metrics::page(&m).map_err(|e| ("500 Internal Server Error", e))
+    }
+
+    /// Everything that is wrong with the data, as the log tells. `None` if it cannot be read.
+    fn data_troubles(&self, missed: Option<i64>) -> Option<Vec<crate::notify::Trouble>> {
+        let current = self.current().as_ref().filter(|c| is_whole(&c.reason)).map(|c| c.begin);
+        let (p, db, unwritten) = {
+            let app = self.app();
+            if let Err(e) = load_own(app.store.database()) {
+                self.watch.wrong(DATABASE, damaged(&e));
+                return None;
+            }
+            (app.project.clone(), app.store.database().clone(), app.unwritten.clone())
+        };
+        Some(troubles(&p, &db, &Situation { now: now(), start: self.start, running: current, missed, unwritten }, &TimeZone::system()))
+    }
+
+    /// Tell people when something is wrong.
     fn keep_telling(&self, missed: Option<i64>) {
         let root = self.app().project.root.clone();
         let mut sender = Sender::default();
         let mut said = String::new();
         loop {
+            // Whatever crashes here, people have to be told about everything else.
+            let data = catch_unwind(AssertUnwindSafe(|| self.data_troubles(missed))).ok().flatten();
+            let known = data.is_some();
+            self.watch.set_data(data.iter().flatten().cloned().collect());
             let done = Ways::of(&root).read().and_then(|all| {
-                let current = self.current().as_ref().filter(|c| is_whole(&c.reason)).map(|c| c.begin);
-                let found = if all.is_empty() { Vec::new() } else {
-                    let (p, db, unwritten) = {
-                        let app = self.app();
-                        load_own(app.store.database())?;
-                        (app.project.clone(), app.store.database().clone(), app.unwritten.clone())
-                    };
-                    troubles(&p, &db, &Situation { now: now(), start: self.start, running: current, missed, unwritten }, &TimeZone::system())
-                };
-                let done = sender.tell(&root, &all, &found, now());
+                let unknown = self.watch.unknown();
+                let mut found = self.watch.troubles(now());
+                found.extend(data.into_iter().flatten());
+                let unsure = |key: &str| if watch::is_own(key) { unknown.contains(&key) } else { !known };
+                let done = sender.tell(&root, &all, &found, &unsure, now());
                 *self.told() = all.iter().map(|(n, w)| (n.clone(), w.show(), sender.failed.get(n).cloned().unwrap_or_default())).collect();
                 done
             });
@@ -970,6 +1134,7 @@ impl Web {
 
     fn exchange<S: Read + Write>(&self, stream: &mut S, restart: impl Fn(&mut S)) {
         let Ok(request) = http::read(&mut *stream, |r| self.is_ours(r) && self.person(r).is_ok_and(|p| r.path == LOAD || !p.token.is_empty())) else { return };
+        let begin = Instant::now();
         // Reading tables can fail in the middle if a disk breaks. Whoever asks should be told.
         let answer = catch_unwind(AssertUnwindSafe(|| self.answer(&request)));
         let response = match answer.unwrap_or_else(|_| Err(("500 Internal Server Error", "die Anfrage ist abgestürzt".into()))) {
@@ -981,6 +1146,7 @@ impl Web {
                 Response { status, kind: "application/json", body: format!("{{\"fehler\":{}}}", text(&message)).into_bytes(), cookie: None, headers: String::new() }
             }
         };
+        self.watch.answered(response.status, begin.elapsed());
         self.trim();
         restart(stream);
         let _ = http::write(stream, &response, self.tls.is_some());
@@ -1042,6 +1208,11 @@ impl Web {
                 self.sessions.leave(r.cookie(&self.cookie()).unwrap_or(""));
                 cookie = Some((self.cookie(), String::new()));
                 ("application/json", "{}".into())
+            }
+            ("GET", HEALTH | ALIVE) => return Ok(self.health(r)),
+            ("GET", METRICS) => {
+                self.may_measure(r)?;
+                return Ok(Response { status: "200 OK", kind: metrics::KIND, body: self.metrics()?.into_bytes(), cookie, headers: String::new() });
             }
             ("GET", "/api/export") => {
                 let (kind, body) = self.export(r, &self.person(r)?)?;

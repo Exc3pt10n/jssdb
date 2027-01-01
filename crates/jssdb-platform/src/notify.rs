@@ -7,9 +7,10 @@ use crate::connect::Trust;
 use crate::model::{Kind, Project};
 use crate::post::{Letter, Mail, Way, computer};
 use crate::protocol::note;
-use crate::runs::{FAILED, Past, last_of, last_quick, last_whole, next_due, past, show_time, whole};
+use crate::runs::{FAILED, Past, last_of, last_quick, last_whole, next_due, now, past, show_time, whole};
 use crate::steps::{origin, steps};
 use crate::users::{guarded, write_private};
+use crate::watch::DATABASE;
 use crate::yaml::{self, quote};
 use jiff::tz::TimeZone;
 use jssdb_storage::Database;
@@ -33,6 +34,8 @@ const LATE_BEHIND: i64 = 120 * MINUTE;
 const AWAY: i64 = 5 * MINUTE;
 /// What comes back soon after it was over is told again only after this time, which doubles each time.
 const FIRST_GAP: i64 = 15 * MINUTE;
+/// What a message about data is called.
+const LOADING: &str = "Daten laden nicht wie geplant";
 const DAY: i64 = 24 * 60 * MINUTE;
 
 /// Whom to tell, and how.
@@ -138,6 +141,8 @@ fn way(v: yaml::Value) -> Option<Way> {
 pub struct Trouble {
     /// The same as long as it is the same trouble.
     pub key: String,
+    /// What a message about it is called.
+    pub title: &'static str,
     pub text: String,
     /// Something that happened, and that cannot be put right any more.
     pub past: bool,
@@ -165,7 +170,7 @@ pub fn missed(p: &Project, db: &Database, start: i64, zone: &TimeZone) -> Option
 /// Everything that is wrong now.
 pub fn troubles(p: &Project, db: &Database, s: &Situation, zone: &TimeZone) -> Vec<Trouble> {
     let mut out = Vec::new();
-    let mut add = |key: String, past: bool, text: String| out.push(Trouble { key, text, past });
+    let mut add = |key: String, past: bool, text: String| out.push(Trouble { key, title: LOADING, text, past });
     let done = steps(db);
     // Messages of runs can quote rows, so only the table is named.
     let place = |l: &Past| done.iter().rev().find(|t| t.run == l.begin && t.result == FAILED).map_or(String::new(), |t| {
@@ -230,16 +235,19 @@ type About = BTreeMap<String, Said>;
 type Told = BTreeMap<String, About>;
 
 /// What to write to somebody who knows `told`, and what they know afterwards. `None` if it is nothing new.
-fn news(now: i64, troubles: &[Trouble], told: &About, project: &str) -> (Option<Letter>, About) {
+/// Of `unknown` nobody can say whether it is over.
+fn news(now: i64, troubles: &[Trouble], unknown: &dyn Fn(&str) -> bool, told: &About, project: &str) -> (Option<Letter>, About) {
     let mut after = told.clone();
     // Whatever was calm for a day counts as new again.
     after.retain(|k, s| s.open || s.at + s.gap.max(DAY) > now || troubles.iter().any(|t| t.key == *k && t.past));
     let (mut new, mut over, mut open) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut first, mut still) = (None, None);
     for t in troubles {
         let before = after.get(&t.key).cloned();
         let gap = match &before {
             Some(s) if s.open || t.past => {
                 if s.open && !t.past {
+                    still = still.or(Some(t.title));
                     open.push(t.text.clone());
                 }
                 continue;
@@ -248,18 +256,18 @@ fn news(now: i64, troubles: &[Trouble], told: &About, project: &str) -> (Option<
             Some(s) => (s.gap * 2).min(DAY / 2),
             None => FIRST_GAP,
         };
+        first = first.or(Some(t.title));
         new.push(t.text.clone());
         after.insert(t.key.clone(), Said { open: !t.past, at: now, gap, text: t.text.clone() });
     }
-    for (_, s) in after.iter_mut().filter(|(k, s)| s.open && !troubles.iter().any(|t| t.key == **k)) {
+    for (_, s) in after.iter_mut().filter(|(k, s)| s.open && !troubles.iter().any(|t| t.key == **k) && !unknown(k)) {
         (s.open, s.at) = (false, now);
         over.push(s.text.clone());
     }
     if new.is_empty() && over.is_empty() {
         return (None, after);
     }
-    let bad = !new.is_empty() || !open.is_empty();
-    let title = format!("JSSDB {project}: {}", if bad { "Daten laden nicht wie geplant" } else { "wieder in Ordnung" });
+    let title = format!("JSSDB {project}: {}", first.or(still).unwrap_or("wieder in Ordnung"));
     let mut lines = Vec::new();
     for (head, texts) in [("", new), ("Wieder in Ordnung, gemeldet war:", over), ("Weiterhin offen:", open)] {
         if texts.is_empty() {
@@ -281,12 +289,22 @@ fn footer(project: &str) -> String {
 
 /// To try whether a message arrives.
 pub fn trial(project: &str) -> Letter {
-    Letter { title: format!("JSSDB {project}: Probe"), lines: vec!["Diese Nachricht ist eine Probe. Hier meldet sich JSSDB, wenn Daten nicht wie geplant laden.".into(), String::new(), footer(project)] }
+    Letter { title: format!("JSSDB {project}: Probe"), lines: vec!["Diese Nachricht ist eine Probe. Hier meldet sich JSSDB, wenn etwas nicht stimmt: Daten laden nicht wie geplant, eine Sicherung fehlt, die Datenbank ist beschädigt, die Platte wird voll oder das Zertifikat läuft ab.".into(), String::new(), footer(project)] }
 }
 
 pub fn title(root: &Path) -> String {
     let whole = fs::canonicalize(root).unwrap_or_else(|_| root.into());
     whole.file_name().map_or("Projekt".into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Tell everybody that the platform does not start, because its database cannot be opened. Whatever else they were
+/// told stays open. Started again and again, it says so once.
+pub fn cannot_start(root: &Path, why: &str) {
+    let trouble = Trouble { key: DATABASE.key.into(), title: "startet nicht", text: format!("JSSDB startet nicht, niemand kann damit arbeiten. {why}"), past: false };
+    let done = Ways::of(root).read().and_then(|all| Sender::default().tell(root, &all, &[trouble], &|_| true, now()));
+    if let Err(e) = done {
+        eprintln!("Nachrichten: {e}");
+    }
 }
 
 /// Whom a message did not reach is tried again, less and less often.
@@ -301,14 +319,14 @@ pub struct Sender {
 
 impl Sender {
     /// Tell everybody what is new to them.
-    pub fn tell(&mut self, root: &Path, all: &BTreeMap<String, Way>, troubles: &[Trouble], now: i64) -> Result<(), String> {
+    pub fn tell(&mut self, root: &Path, all: &BTreeMap<String, Way>, troubles: &[Trouble], unknown: &dyn Fn(&str) -> bool, now: i64) -> Result<(), String> {
         let ways = Ways::of(root);
         let saved = ways.told();
         let mut told = self.unsaved.take().unwrap_or_else(|| saved.clone());
         told.retain(|n, _| all.contains_key(n));
         self.failed.retain(|n, _| all.contains_key(n));
         for (name, way) in all {
-            let (letter, after) = news(now, troubles, told.get(name).unwrap_or(&About::new()), &title(root));
+            let (letter, after) = news(now, troubles, unknown, told.get(name).unwrap_or(&About::new()), &title(root));
             if let Some(letter) = letter {
                 if self.waits.get(name).is_some_and(|(until, _)| now < *until) {
                     continue;
@@ -338,7 +356,7 @@ mod tests {
     use super::*;
 
     fn trouble(key: &str) -> Trouble {
-        Trouble { key: key.into(), text: format!("{key} geht nicht"), past: key.starts_with("ausgefallen ") }
+        Trouble { key: key.into(), title: LOADING, text: format!("{key} geht nicht"), past: key.starts_with("ausgefallen ") }
     }
 
     #[test]
@@ -346,7 +364,7 @@ mod tests {
         let mut told = About::new();
         let mut at = |minutes: i64, keys: &[&str]| {
             let all: Vec<_> = keys.iter().map(|k| trouble(k)).collect();
-            let (letter, after) = news(minutes * MINUTE, &all, &told, "p");
+            let (letter, after) = news(minutes * MINUTE, &all, &|k| k == "neu", &told, "p");
             told = after;
             letter.map(|l| (l.title.contains("in Ordnung"), l.lines[..l.lines.len() - 2].join("|")))
         };
@@ -367,6 +385,8 @@ mod tests {
             letters += usize::from(at(minute, if minute % 2 == 0 { &["b"] } else { &[] }).is_some());
         }
         assert!(letters < 12, "{letters}");
+        // Nobody says that something is over of which nothing is known yet, as right after a start.
+        assert!(at(2500, &["neu"]).is_some() && at(2501, &[]).is_none() && at(2502, &["neu"]).is_none());
         // After a calm day it is new again.
         at(4000, &[]);
         assert!(at(6000, &["b"]).is_some() && at(6001, &[]).is_some());
@@ -458,7 +478,7 @@ mod tests {
         let all = BTreeMap::from([("t".to_string(), Way::Teams(format!("http://{closed}/geheim")))]);
         let mut sender = Sender::default();
         let mut waits = |minutes: i64| {
-            sender.tell(&dir, &all, &[trouble("a")], minutes * MINUTE).unwrap();
+            sender.tell(&dir, &all, &[trouble("a")], &|_| false, minutes * MINUTE).unwrap();
             assert!(sender.failed["t"].contains("nicht zu erreichen") && !sender.failed["t"].contains("geheim"), "{:?}", sender.failed);
             sender.waits["t"].1 / MINUTE
         };
@@ -490,7 +510,7 @@ mod tests {
             }
         });
         let mut sender = Sender::default();
-        let mut at = |minutes: i64| (sender.tell(&dir, &all, &[trouble("a")], minutes * MINUTE).is_ok(), told.try_iter().count());
+        let mut at = |minutes: i64| (sender.tell(&dir, &all, &[trouble("a")], &|_| false, minutes * MINUTE).is_ok(), told.try_iter().count());
         assert_eq!(at(0), (false, 1));
         assert_eq!(at(1), (false, 0));
         fs::remove_dir(&blocked).unwrap();

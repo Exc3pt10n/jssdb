@@ -1,0 +1,22 @@
+# Regeln für Prometheus. Wer benachrichtigt wird, steht im Alertmanager.
+groups:
+  - name: jssdb
+    rules:
+      # Spätestens nach etwa 50 Sekunden: 10 bis zur nächsten Abfrage, bis zu 10 auf eine Antwort, 10 bis zur Prüfung, 20 zur Sicherheit.
+      - alert: JSSDBNichtErreichbar
+        expr: up{job="jssdb"} == 0
+        for: 20s
+        labels: {severity: critical}
+        annotations:
+          summary: "JSSDB auf {{ $labels.instance }} antwortet nicht"
+      - alert: JSSDBGestoert
+        expr: jssdb_healthy == 0
+        labels: {severity: critical}
+        annotations:
+          summary: "JSSDB auf {{ $labels.instance }} hängt, oder die Datenbank ist beschädigt"
+      # Dasselbe, was JSSDB auch selbst per Mail oder Teams meldet.
+      - alert: JSSDBProblem
+        expr: jssdb_trouble == 1
+        labels: {severity: warning}
+        annotations:
+          summary: "JSSDB auf {{ $labels.instance }}: {{ $labels.check }}"
