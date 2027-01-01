@@ -297,9 +297,17 @@ mod tests {
         fn new() -> Door {
             Door(TcpListener::bind("127.0.0.1:0").unwrap(), Vec::new())
         }
-        fn come(&mut self, all: &Visitors, number: usize, address: &str) -> Arc<Visitor> {
+        fn open(&mut self) -> TcpStream {
             self.1.push(TcpStream::connect(self.0.local_addr().unwrap()).unwrap());
-            all.enter(number, self.0.accept().unwrap().0, format!("{address}:1").parse().unwrap())
+            self.0.accept().unwrap().0
+        }
+        fn come(&mut self, all: &Visitors, number: usize, address: &str) -> Arc<Visitor> {
+            all.enter(number, self.open(), format!("{address}:1").parse().unwrap())
+        }
+        /// Many at the same moment. To open the connections can take longer than the first ones are left in peace.
+        fn crowd(&mut self, all: &Visitors, many: usize) -> Vec<Arc<Visitor>> {
+            let open: Vec<_> = (0..many).map(|_| self.open()).collect();
+            open.into_iter().enumerate().map(|(n, s)| all.enter(n, s, "10.0.0.1:1".parse().unwrap())).collect()
         }
     }
 
@@ -310,7 +318,7 @@ mod tests {
     #[test]
     fn a_crowd_from_one_address_waits_and_keeps_nobody_else_out() {
         let (all, mut door) = (Visitors::default(), Door::new());
-        let crowd: Vec<_> = (0..MAX_STRANGERS + 2).map(|n| door.come(&all, n, "10.0.0.1")).collect();
+        let crowd = door.crowd(&all, MAX_STRANGERS + 2);
         // Nobody was sent away for the last two.
         assert!(crowd[..MAX_STRANGERS].iter().all(|v| is_inside(v)));
         assert!(crowd[MAX_STRANGERS..].iter().all(|v| v.waits()));
@@ -324,14 +332,15 @@ mod tests {
     #[test]
     fn who_speaks_gets_the_place_of_who_is_silent() {
         let (all, mut door) = (Visitors::default(), Door::new());
-        let crowd: Vec<_> = (0..MAX_STRANGERS + 2).map(|n| door.come(&all, n, "10.0.0.1")).collect();
+        let crowd = door.crowd(&all, MAX_STRANGERS + 2);
         crowd[0].has_asked();
         let began = Instant::now();
         door.1.last_mut().unwrap().write_all(b"GET").unwrap();
         assert!(all.wait(&crowd[MAX_STRANGERS + 1]));
         // It overtook the other one.
         assert!(crowd[MAX_STRANGERS].waits());
-        assert!(began.elapsed() >= IN_PEACE - LOOK);
+        // Not since `began`: to let all of them in can take a while.
+        assert!(crowd[1].inside.get().unwrap().elapsed() >= IN_PEACE);
         if began.elapsed() < ASKING {
             assert!(is_inside(&crowd[0]) && !is_inside(&crowd[1]));
         }
@@ -344,7 +353,7 @@ mod tests {
     #[test]
     fn who_signed_in_makes_room() {
         let (all, mut door) = (Visitors::default(), Door::new());
-        let first: Vec<_> = (0..MAX_STRANGERS).map(|n| door.come(&all, n, "10.0.0.1")).collect();
+        let first = door.crowd(&all, MAX_STRANGERS);
         first.iter().for_each(|v| v.is_known());
         assert!(is_inside(&door.come(&all, 1000, "10.0.0.1")));
     }
@@ -352,7 +361,7 @@ mod tests {
     #[test]
     fn if_too_many_wait_a_silent_one_from_there_goes() {
         let (all, mut door) = (Visitors { most: 20, ..Visitors::default() }, Door::new());
-        let crowd: Vec<_> = (0..MAX_STRANGERS + 20).map(|n| door.come(&all, n, "10.0.0.1")).collect();
+        let crowd = door.crowd(&all, MAX_STRANGERS + 20);
         crowd[MAX_STRANGERS].has_spoken();
         std::thread::sleep(CROWDED);
         door.come(&all, 1000, "10.0.0.1");
@@ -363,11 +372,8 @@ mod tests {
     #[test]
     fn a_flood_keeps_nobody_out() {
         let (all, mut door) = (Visitors { most: 20, ..Visitors::default() }, Door::new());
-        let crowd: Vec<_> = (0..MAX_STRANGERS + 20).map(|n| {
-            let v = door.come(&all, n, "10.0.0.1");
-            v.has_spoken();
-            v
-        }).collect();
+        let crowd = door.crowd(&all, MAX_STRANGERS + 20);
+        crowd.iter().for_each(|v| v.has_spoken());
         crowd[0].has_asked();
         std::thread::sleep(CROWDED);
         // At first it may be people who all begin at once. None of those who are there goes for another one.
