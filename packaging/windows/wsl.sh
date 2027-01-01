@@ -12,10 +12,10 @@ case $1 in
     /tmp/rustup-init -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN" --target x86_64-pc-windows-gnu
     ;;
   build)
-    # In the file system of Linux, which is much faster for this than a drive of Windows.
+    # build FOLDER [BRANCH], in the file system of Linux, which is much faster for this than a drive of Windows.
     git config --global --add safe.directory '*'
-    git clone -q "file://$PWD" /root/jssdb
-    cd /root/jssdb
+    git clone -q ${3:+--branch "$3"} "file://$PWD" "/root/jssdb${3:+-$3}"
+    cd "/root/jssdb${3:+-$3}"
     PATH=$HOME/.cargo/bin:$PATH packaging/windows/build.sh "$2"
     ;;
 esac

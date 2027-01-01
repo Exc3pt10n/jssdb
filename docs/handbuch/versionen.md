@@ -42,7 +42,7 @@ Bei jeder Änderung am Programm baut GitHub beide Pakete und probiert sie aus:
 - **Linux:** Update von der ersten und von der vorigen Version auf Ubuntu 24.04 und von der ersten auf AlmaLinux 8. Danach müssen Bericht, Planwerte und Nutzer stimmen. Auch der Weg zurück, ein Update, das nicht startet, und ein harter Abbruch gehören dazu.
 - **Windows:** dasselbe Update mit dem Setup, mit einer Datenbank der ersten Version und mit dem Setup der vorigen.
 
-Solange noch keine Version veröffentlicht ist, steht unter Linux ein Stand vom 1. Januar 2027 für die vorige, unter Windows das neue Setup selbst.
+Solange noch keine Version veröffentlicht ist, steht der fertige Stand von 0.2.0 für die vorige.
 
 ## Was nicht zugesagt ist
 

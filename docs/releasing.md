@@ -15,7 +15,7 @@ What a version number means and what an update keeps is promised to users [in th
 2. On GitHub: Actions, **New version**, Run workflow, with the number. Or `gh workflow run release.yml -f version=0.2.0`.
 3. After about 20 minutes there is a draft under Releases. Only people who may write to the repository see it. Download both packages from there and try them.
 4. **Publish** it there. Only now everybody can see it, and GitHub sets the tag `v0.2.0` on the commit it was built from. This step is never done by a workflow.
-5. Raise `version` in `Cargo.toml`, and add the next part to the change log. The first update from a real release is tried with that pull request.
+5. Raise `version` in `Cargo.toml`, and add the next part to the change log. This may come before step 4, when the draft is final but other work has to go on: as soon as "Checks" is green for that commit on `main`, the workflow refuses the old number, so nothing replaces the draft, and publishing it later still sets the tag on its own commit. Until then, do not run the workflow. The checks update from the newest published version; while there is none, from the commit named in both files under `.github/actions`.
 
 To give up a draft, delete it. Running the workflow again replaces a draft of the same number, never a published version.
 
