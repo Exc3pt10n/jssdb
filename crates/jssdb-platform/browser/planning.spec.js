@@ -190,3 +190,20 @@ test("a closed month cannot be changed until it is opened again", async ({ platf
   await adam.getByRole("button", { name: "202701 entsperren" }).click();
   await expect(field(anna, "Nord", "A Apfel", "202701")).toBeEditable();
 });
+
+test.describe("after the merkmale of a planning were changed", () => {
+  test.use({ changed: [[["planungen/ergebnisplan.yaml", "[produkt, monat]", "[region, produkt, monat]"]], { option: true }] });
+
+  test("the page says that a run is needed, and shows the planning after it", async ({ platform }) => {
+    const anna = await platform.signIn("anna", "#planung/ergebnisplan");
+    await expect(anna.locator("#meldung")).toContainText("Die Merkmale dieser Planung wurden geändert");
+    await expect(anna.locator("#meldung")).not.toContainText("unknown");
+    const adam = await platform.signIn("adam", "#planung/ergebnisplan");
+    await expect(adam.locator("#meldung")).toContainText("Lade die Daten neu, mit 'Modell und Daten laden'");
+    await adam.getByRole("button", { name: "Modell und Daten laden" }).click();
+    await expect(adam.locator("#meldung")).toContainText("Modell und Daten sind geladen.");
+    await expect(adam.locator("#inhalt thead")).toContainText("Region");
+    await anna.reload();
+    await expect(anna.locator("#inhalt thead")).toContainText("Region");
+  });
+});

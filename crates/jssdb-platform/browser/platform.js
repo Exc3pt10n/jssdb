@@ -8,11 +8,17 @@ const path = require("node:path");
 const readline = require("node:readline");
 
 const test = base.extend({
+  /** What to change in files of the model after the last run: the file, what stands there and what shall. */
+  changed: [[], { option: true }],
   /** A running platform with a loaded project that belongs to this test alone. */
-  platform: async ({ browser }, use, info) => {
+  platform: async ({ browser, changed }, use, info) => {
     const { binary, root, project: template, passwords } = JSON.parse(process.env.JSSDB_BROWSER_TESTS);
     const project = path.join(root, info.testId);
     fs.cpSync(template, project, { recursive: true });
+    for (const [file, from, to] of changed) {
+      const at = path.join(project, file);
+      fs.writeFileSync(at, fs.readFileSync(at, "utf8").replace(from, to));
+    }
     const server = spawn(binary, ["app", "starten", project, "--port", "0"], { stdio: ["ignore", "pipe", "inherit"] });
     const ended = once(server, "exit");
     const lines = readline.createInterface({ input: server.stdout });

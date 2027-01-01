@@ -130,8 +130,26 @@ fn folded(name: &str) -> String {
     parts_of(name).concat()
 }
 
+/// Whether one word of a longer name lacks a letter within it, or has two of them swapped. Another letter in its place or at
+/// the end often is another name, such as Meier and Maier or Peter and Peters.
+fn slipped(a: &[String], b: &[String]) -> bool {
+    let mut other = a.iter().zip(b).filter(|(a, b)| a != b);
+    let (Some((a, b)), None, true) = (other.next(), other.next(), a.len() == b.len() && a.concat().chars().count() >= 8) else { return false };
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let (short, long) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    if short.len() < 5 || short.iter().chain(long).any(|c| c.is_numeric()) || short[0] != long[0] || short.last() != long.last() {
+        return false;
+    }
+    let at = short.iter().zip(long).take_while(|(a, b)| a == b).count();
+    match long.len() - short.len() {
+        0 => short[at] == long[at + 1] && short[at + 1] == long[at] && short[at + 2..] == long[at + 2..],
+        1 => short[at..] == long[at + 1..],
+        _ => false,
+    }
+}
+
 /// Names that the `Merkmal` does not have, each with the only one that it resembles: the same but for case,
-/// spaces and signs, or with more words behind it, such as a legal form. Numbers tell things apart.
+/// spaces and signs, or with more words behind it, such as a legal form, or with a slip of the pen. Numbers tell things apart.
 pub fn alike(p: &Project, of: &str, names: &HashSet<String>) -> Vec<(String, String)> {
     let Some(there) = known(p).remove(of).flatten() else { return Vec::new() };
     let all: Vec<(Vec<String>, String, &String)> = there.iter().map(|n| (parts_of(n), folded(n), n)).filter(|n| !n.1.is_empty()).collect();
@@ -144,6 +162,7 @@ pub fn alike(p: &Project, of: &str, names: &HashSet<String>) -> Vec<(String, Str
         let (words, whole) = (parts_of(n), folded(n));
         let same: Vec<_> = all.iter().filter(|a| a.1 == whole).collect();
         let found = if same.is_empty() { all.iter().filter(|a| begins(&words, &a.0)).collect() } else { same };
+        let found = if found.is_empty() { all.iter().filter(|a| slipped(&words, &a.0)).collect() } else { found };
         match found[..] {
             [one] => Some((n.clone(), one.2.clone())),
             _ => None,
@@ -331,5 +350,18 @@ mod tests {
         assert_eq!(check("debitor", Type::TEXT, &["A", "B", "C"], Type::TEXT, &["A", "B", "C"]), None);
         assert_eq!(check("zeile", Type::INTEGER, &["1", "2", "3"], Type::INTEGER, &["1", "2", "3"]), None);
         assert_eq!(check("debitor", Type::INTEGER, &["101", "102", "103"], Type::TEXT, &["00101", "00102", "00103"]), Some(false));
+    }
+
+    #[test]
+    fn slips_of_the_pen_are_told_from_other_names() {
+        let is = |a: &str, b: &str| slipped(&parts_of(a), &parts_of(b)) && slipped(&parts_of(b), &parts_of(a));
+        for (a, b) in [("Bäckerei Hansn", "Bäckerei Hansen"), ("Bäckerei Hansen", "Bäckreei Hansen"), ("Nordfisch Kontor", "Nordfich Kontor")] {
+            assert!(is(a, b), "{a} {b}");
+        }
+        let other = [("Praxis Meier", "Praxis Maier"), ("Praxis Peter", "Praxis Peters"), ("Bäckerei Hansen", "Bäckerei Jansen"), ("Hansn", "Hansen"),
+            ("Filiale Nord", "Filiale Nordost"), ("Lager A12345", "Lager A1245"), ("Bäckerei Hansen", "Bäckerei Hansen"), ("Bäckreei Hansn", "Bäckerei Hansen")];
+        for (a, b) in other {
+            assert!(!is(a, b), "{a} {b}");
+        }
     }
 }
