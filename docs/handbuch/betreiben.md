@@ -150,7 +150,7 @@ tabellen:
 
 Holen darf die Daten, wer die Rolle `alles` hat oder eine mit `testdaten: ja`. Diese Rolle darf keine Einschränkungen wie `werte` oder `verborgen` haben, denn Testdaten kommen aus allen Tabellen. Jede Abholung steht im Protokoll des Servers.
 
-**Das ist kein vollständiger Schutz.** Wer eure Firma kennt, kann den größten Kunden vielleicht an der Zahl seiner Aufträge erkennen. Und wer einen Wert kennt, etwa das eigene Gehalt, kann die übrigen ungefähr ausrechnen. Solche Spalten setzt du besser auf `leer`. Behandle Testdaten deshalb weiter als vertraulich, und lies die Vorschau, bevor du sie zum ersten Mal holst.
+**Das ist kein vollständiger Schutz.** Wer eure Firma kennt, kann den größten Kunden vielleicht an der Zahl seiner Aufträge erkennen. Und wer einen Wert kennt, etwa das eigene Gehalt, kann die übrigen ungefähr ausrechnen. Solche Spalten setzt du besser auf `leer`. Kennzahlen, die eine Rolle mit `verborgen` verbirgt, kommen von sich aus leer mit. Behandle Testdaten deshalb weiter als vertraulich, und lies die Vorschau, bevor du sie zum ersten Mal holst.
 
 ## Ladeläufe überwachen
 

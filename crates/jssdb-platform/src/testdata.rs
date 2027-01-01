@@ -93,6 +93,10 @@ struct Usage {
     whole: BTreeSet<String>,
     /// `Merkmale` that are put together from others, or cut out of them, each time with these columns.
     built: BTreeMap<String, BTreeMap<String, Places>>,
+    /// Columns of which `Kennzahlen` are computed, and these, with their table or without one for views.
+    figures: BTreeMap<(String, String), Places>,
+    /// `Kennzahlen` that roles hide, and the first of these roles.
+    hidden: BTreeMap<String, String>,
     /// Columns that the model looks into, and where they go.
     inside: Places,
     /// `Merkmale` with limits from one value to another.
@@ -101,8 +105,13 @@ struct Usage {
 
 impl Usage {
     fn of(p: &Project) -> Usage {
-        let mut u = Usage { fed: BTreeMap::new(), groups: Groups::default(), named: Vec::new(), whole: BTreeSet::new(), built: BTreeMap::new(), inside: Places::new(), ranged: BTreeSet::new() };
+        let mut u = Usage { fed: BTreeMap::new(), groups: Groups::default(), named: Vec::new(), whole: BTreeSet::new(), built: BTreeMap::new(), figures: BTreeMap::new(), hidden: BTreeMap::new(), inside: Places::new(), ranged: BTreeSet::new() };
         u.connect(p);
+        for (name, r) in &p.roles {
+            for (figure, _) in &r.hidden {
+                u.hidden.entry(figure.clone()).or_insert(name.clone());
+            }
+        }
         let db = p.empty_database();
         let masters: BTreeSet<&str> = p.traits.values().filter_map(|t| t.master.as_ref()).map(|m| m.0.as_str()).collect();
         for (name, t) in p.tables.iter().filter(|(_, t)| t.kind != Kind::Raw) {
@@ -116,14 +125,14 @@ impl Usage {
             let holds = |c: &str| t.valid.as_ref().is_some_and(|v| v.from.0 == c || v.to.0 == c);
             let about = |c: &str| masters.contains(name.as_str()) && t.attributes.iter().any(|a| a.0 == c) && !holds(c);
             let measure = |c: &str| t.fields.iter().any(|f| f.name == c);
-            u.feed(p, &found, about, measure, t.order.as_ref().map(|o| o.0.as_str()));
+            u.feed(p, name, &found, about, measure, t.order.as_ref().map(|o| o.0.as_str()));
         }
         for q in p.views.values().filter_map(|v| v.query.as_ref()) {
             let sql = view_query(q, 0).unwrap_or_else(|_| q.sql.1.clone());
             u.look(looks(&sql, &db), &db);
             u.share(p, shared(&sql, &db), Some(&|c| if q.measures.iter().any(|m| m.name == c) { figure(c) } else { meaning(p.base(c)) }));
             if let Some(found) = origins(&sql, &db) {
-                u.feed(p, &found, |_| false, |c| q.measures.iter().any(|m| m.name == c), None);
+                u.feed(p, "", &found, |_| false, |c| q.measures.iter().any(|m| m.name == c), None);
             }
         }
         for f in p.functions.values() {
@@ -204,8 +213,13 @@ impl Usage {
         }
     }
 
-    fn feed(&mut self, p: &Project, found: &Origins, about: impl Fn(&str) -> bool, measure: impl Fn(&str) -> bool, order: Option<&str>) {
+    fn feed(&mut self, p: &Project, table: &str, found: &Origins, about: impl Fn(&str) -> bool, measure: impl Fn(&str) -> bool, order: Option<&str>) {
         let raw = |t: &str| p.tables.get(t).is_some_and(|t| t.kind == Kind::Raw);
+        for (column, places) in found.columns.iter().filter(|(c, _)| measure(c)) {
+            for place in places {
+                self.figures.entry(place.clone()).or_default().insert((table.into(), column.clone()));
+            }
+        }
         for (column, places) in &found.columns {
             for place in places.iter().filter(|(t, _)| raw(t)) {
                 let fed = self.fed.entry(place.clone()).or_default();
@@ -270,6 +284,20 @@ impl Usage {
     /// Whether a rule for `name` is about this column: it is called so, or is all that this `Merkmal` comes from.
     fn means(&self, name: &str, table: &str, column: &str) -> bool {
         name == column || self.fed.get(&(table.into(), column.into())).is_some_and(|f| f.traits.get(name) == Some(&true))
+    }
+
+    /// A hidden `Kennzahl` that a column would give away: it is the same, or goes only into hidden ones.
+    fn hides(&self, table: &str, name: &str) -> Option<&str> {
+        let group = self.groups.of(&column(table, name));
+        if let Some(h) = self.hidden.keys().find(|h| self.groups.of(&figure(h)) == group) {
+            return Some(h);
+        }
+        let (mut seen, mut next) = (Places::new(), vec![(table.to_string(), name.to_string())]);
+        while let Some(at) = next.pop() {
+            next.extend(self.figures.get(&at).into_iter().flatten().filter(|f| seen.insert((*f).clone())).cloned());
+        }
+        let first = seen.iter().next()?;
+        seen.iter().all(|f| self.hidden.contains_key(&f.1)).then_some(first.1.as_str()).and_then(|f| self.hidden.get_key_value(f)).map(|h| h.0.as_str())
     }
 
     /// Whether the model does something with a column for which it needs the true value.
@@ -372,6 +400,7 @@ pub fn take<'a>(p: &Project, db: &'a Database, secret: &'a str) -> Result<Taken<
     let limit = rules.most.unwrap_or(USUAL);
     let (mut parts, mut hints) = (Vec::new(), Vec::new());
     let mut looked = BTreeMap::<String, Vec<&str>>::new();
+    let mut secret_figures = BTreeMap::<String, Vec<String>>::new();
     for (name, t) in p.tables.iter().filter(|(_, t)| t.kind == Kind::Raw) {
         let own = rules.tables.iter().find(|r| r.name == *name);
         let stored = stored(db, name);
@@ -397,10 +426,16 @@ pub fn take<'a>(p: &Project, db: &'a Database, secret: &'a str) -> Result<Taken<
                 }
             }
         }
-        let guard = |(i, f): (usize, &Field)| {
-            (f.clone(), ruled[i].unwrap_or_else(|| usual(p, name, t.turn.as_ref().is_some_and(|t| t.field == f.name), f, &usage, &seen[i])))
+        let mut guard = |(i, f): (usize, &Field)| {
+            let guard = ruled[i].unwrap_or_else(|| {
+                let guard = usual(p, name, t.turn.as_ref().is_some_and(|t| t.field == f.name), f, &usage, &seen[i]);
+                let Some(hidden) = usage.hides(name, &f.name).filter(|_| guard == Guard::Blur) else { return guard };
+                secret_figures.entry(hidden.to_string()).or_default().push(format!("{name}.{}", f.name));
+                Guard::Empty
+            });
+            (f.clone(), guard)
         };
-        let fields: Vec<(Field, Guard)> = t.fields.iter().enumerate().map(guard).collect();
+        let fields: Vec<(Field, Guard)> = t.fields.iter().enumerate().map(&mut guard).collect();
         for (f, _) in fields.iter().filter(|(f, g)| *g == Guard::Replace && usage.looks_into(name, &f.name)) {
             looked.entry(f.name.clone()).or_default().push(name);
         }
@@ -413,6 +448,10 @@ pub fn take<'a>(p: &Project, db: &'a Database, secret: &'a str) -> Result<Taken<
     }
     if parts.iter().all(|t| t.rows.is_empty()) {
         return Err("auf dem Server sind keine Rohdaten, aus denen Testdaten entstehen könnten".into());
+    }
+    for (figure, columns) in &secret_figures {
+        hints.push(format!("{} kommt leer mit, weil die Rolle '{}' die Kennzahl '{figure}' verbirgt. Soll sie doch mitkommen, schreib in {} unter 'felder' \
+            verfaelschen dazu", columns.join(", "), usage.hidden[figure], TestRules::FILE));
     }
     if !looked.is_empty() {
         let all: Vec<_> = looked.iter().map(|(f, tables)| format!("{f} ({})", tables.join(", "))).collect();

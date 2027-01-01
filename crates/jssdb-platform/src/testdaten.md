@@ -18,7 +18,7 @@ tabellen:
   gehaelter_roh: leer               # die ganze Tabelle ohne Zeilen
 ```
 
-Umgang: `ersetzen`, `verfaelschen` (Zahlen), `jahr` (Datum, nur das Jahr bleibt), `leer`, `offen` (unverändert). Ohne Regel werden Texte und Nummern ersetzt, Beträge und Mengen verfälscht. Werte, die im Modell stehen, etwa in einem `WHERE`, bleiben.
+Umgang: `ersetzen`, `verfaelschen` (Zahlen), `jahr` (Datum, nur das Jahr bleibt), `leer`, `offen` (unverändert). Ohne Regel werden Texte und Nummern ersetzt, Beträge und Mengen verfälscht. Was eine Rolle mit `verborgen` verbirgt, kommt leer mit, in Testdaten fehlen diese Kennzahlen also. Werte, die im Modell stehen, etwa in einem `WHERE`, bleiben.
 
 - **Frag, bevor du etwas auf `offen` setzt.** Dann verlassen echte Werte den Server.
 - Die Regeln gelten erst, wenn der Nutzer das Modell ausgeliefert hat. Der Server nimmt seine eigene Fassung.

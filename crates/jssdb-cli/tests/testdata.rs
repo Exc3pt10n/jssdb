@@ -345,3 +345,30 @@ fn nothing_can_be_turned_back() {
     // Two figures with the same amount are not the same any more.
     assert_eq!(s.query("SELECT COUNT(*) FROM stelle_roh AS s JOIN anruf_roh AS a ON a.minuten = s.miete"), ["0"]);
 }
+
+#[test]
+fn hidden_figures_stay_on_the_server() {
+    let mut s = Setup::new("hidden", 30);
+    for (file, text) in [
+        ("tabellen/lohn_roh.yaml", "tabelle: lohn_roh\nart: rohdaten\ndatei: daten/lohn.csv\nfelder: {kunde: ganzzahl, verdienst: 'dezimal(8,2)', satz: 'dezimal(8,2)', stunden: 'dezimal(8,2)'}\n"),
+        ("tabellen/lohn.yaml", "tabelle: lohn\nart: bewegungen\nmerkmale: [kunde]\nkennzahlen: {gehalt: 'dezimal(8,2)', zuschlag: 'dezimal(12,2)', stunden: 'dezimal(8,2)'}\naus: umrechnungen/lohn.sql\n"),
+        ("umrechnungen/lohn.sql", "SELECT kunde, verdienst AS gehalt, ROUND(satz * stunden, 2) AS zuschlag, stunden FROM lohn_roh\n"),
+        ("sichten/l.yaml", "sicht: l\nvereint: [lohn]\n"),
+        ("rollen/team.yaml", "rolle: team\nverborgen: [gehalt, zuschlag]\n"),
+    ] {
+        s.write(&format!("server/{file}"), text);
+        s.write(&format!("pc/{file}"), text);
+    }
+    s.write("server/daten/lohn.csv", "kunde,verdienst,satz,stunden\n4711,4321.00,12.50,8.00\n4712,5432.00,13.50,7.00\n");
+    s.ok(&["ausfuehren", "server"]);
+    s.user("chef", "alles");
+    s.start();
+    has(&s.agree("chef").0, &["    verfälscht: stunden\n    geleert: verdienst, satz\n", "lohn_roh.verdienst kommt leer mit, weil die Rolle 'team' die Kennzahl 'gehalt' verbirgt"]);
+    assert_eq!(s.query("SELECT COUNT(*), COUNT(verdienst), COUNT(satz), COUNT(stunden) FROM lohn_roh"), ["2 0 0 2"]);
+    // The model can say that they come along.
+    s.stop();
+    s.write("server/testdaten.yaml", "felder: {verdienst: verfaelschen}\n");
+    s.start();
+    s.agree("chef");
+    assert_eq!(s.query("SELECT COUNT(verdienst), COUNT(satz) FROM lohn_roh"), ["2 0"]);
+}
