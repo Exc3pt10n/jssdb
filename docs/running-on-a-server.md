@@ -157,6 +157,17 @@ The check "Server package" (`.github/workflows/server-package.yml`) does all thi
 **Tried** on 1 January 2027 with these steps, in containers on Ubuntu 22.04 and 24.04 and AlmaLinux 8, 9 and 10 (the same as Red Hat 8 to 10), with the example project, a program from before storage format 2 as the old version, a certificate on port 443, and the container killed at the end. On Debian 11 to 13, SUSE Leap 15.6 and 16.0 and Fedora only the program was started, not the service.
 **Not tried:** a real machine, SELinux (containers have none; the package sets the labels with `restorecon`), and updates of large projects.
 
+## What was tried with a lost server
+
+On 1 January 2027, with containers on one cloud machine and a folder outside them as the second backup:
+
+| Tried | Result |
+|---|---|
+| Server deleted with its disk, after 30 minutes in which 8 people confirmed 28,256 entries and all tables were computed anew every 97 seconds. The moment was the worst one, just before the next point | An empty container with nothing but the program had the project back from the second backup after 0.9 seconds. What people entered in the last 9.8 minutes was missing, everything before was there |
+| The same project of 10.6 GB, deleted, with nothing of the backup in memory | [back after 27 seconds](platform.md#points-every-10-minutes) |
+
+Not tried: a second machine with a real network drive in between, and a server with the package that is lost this way.
+
 ## What was tried before there was a package
 
 On 31 December 2026, with containers that run systemd on one cloud machine, a network without a way out, a test authority for certificates and 1 million rows:
