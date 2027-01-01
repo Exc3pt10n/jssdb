@@ -267,9 +267,9 @@ pub fn serve(listener: &TcpListener, project: Project, store: Store, options: Op
     let sessions = Sessions::new(Devices::of(&root).map_err(invalid)?).map_err(invalid)?;
     let gate = Gate::new(std::thread::available_parallelism().map_or(2, usize::from));
     let uploads = Uploads::of(&root);
-    let mut folders = vec![Folder { check: DISK, with: "dem Projekt", path: root.clone(), least: least_room }];
-    folders.extend(backups.iter().map(|b| Folder { check: DISK_BACKUPS, with: "den Sicherungen", path: b.clone(), least: least_room }));
-    folders.push(Folder { check: DISK_TEMPORARY, with: "den Zwischenständen", path: std::env::temp_dir(), least: None });
+    let mut folders = vec![Folder { check: DISK, with: "dem Projekt", path: root.clone(), full: watch::FULL, least: least_room }];
+    folders.extend(backups.iter().map(|b| Folder { check: DISK_BACKUPS, with: "den Sicherungen", path: b.clone(), full: watch::FULL_BACKUPS, least: least_room }));
+    folders.push(Folder { check: DISK_TEMPORARY, with: "den Zwischenständen", path: std::env::temp_dir(), full: watch::FULL_TEMPORARY, least: None });
     let watch = Watch::new();
     watch.expect(DATABASE, ANY_TIME);
     watch.expect(WRITING, ANY_TIME);
@@ -621,7 +621,7 @@ impl Web {
         let mut target = begin_anew();
         let (check, what) = if is_far { (SECOND_BACKUP, "Die zweite Sicherung") } else { (POINTS, "Die laufende Sicherung") };
         // Not measured with the other disks, because asking a network drive can hang for ever.
-        let room = [Folder { check: DISK_SECOND, with: "der zweiten Sicherung", path: into.into(), least }];
+        let room = [Folder { check: DISK_SECOND, with: "der zweiten Sicherung", path: into.into(), full: watch::FULL_BACKUPS, least }];
         let mut failures = 0;
         loop {
             let (begin, at) = (Instant::now(), now());
@@ -725,9 +725,9 @@ impl Web {
             self.watch.beat();
             // The next write often takes it back.
             if failed && before {
-                self.watch.wrong(WRITING, "Zuletzt ließ sich nichts speichern, vermutlich ist die Festplatte voll. Was vorher bestätigt wurde, ist gespeichert.");
+                self.watch.report(WRITING, Some("Zuletzt ließ sich nichts speichern, vermutlich ist die Festplatte voll. Was vorher bestätigt wurde, ist gespeichert.".into()));
             } else if !failed {
-                self.watch.fine(WRITING, now());
+                self.watch.report(WRITING, None);
             }
             before = failed;
             std::thread::sleep(TICK);

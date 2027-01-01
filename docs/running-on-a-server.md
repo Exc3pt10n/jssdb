@@ -115,7 +115,7 @@ Users, passwords, entries and tables are as they were at the time of the backup.
 
 ## When the disk is full
 
-Nothing that was saved is lost, and reports go on working. Entries and load runs are refused with `Die Festplatte ist voll. Schaffe Platz und versuche es noch einmal`. They work again as soon as there is room, without a restart.
+Nothing that was saved is lost, and reports go on working. Entries and load runs are refused with `Die Festplatte ist voll. Schaffe Platz und versuche es noch einmal`. They work again as soon as there is room, without a restart. The log of the service gets a line `Platte fast voll` before that, and another one when there is room again.
 
 - **Make room** outside the project first: old logs, packages, backups that are also elsewhere. Never delete anything in the folder `datenbank`.
 - **Runs that failed** are in the list of load runs, also if that could not be stored, but then only until the next start. [Messages](platform.md) say it, too.
