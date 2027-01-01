@@ -4,7 +4,7 @@ use super::*;
 use crate::build::{checksums, file_checksum, holds, is_usable};
 use crate::csv::{decode, encode, value};
 use crate::source::{Found, Kind as Written, each_line, kind};
-use crate::users::{create_private, create_private_dir};
+use crate::users::{create_private, create_private_dir, patiently};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
@@ -415,7 +415,7 @@ pub fn place(root: &Path, access: &Path) -> Result<Vec<String>, String> {
             }
             Ok(())
         } else if e[1] == false {
-            std::fs::remove_file(&to)
+            patiently(|| std::fs::remove_file(&to))
         } else {
             put(&new, &to)
         };
@@ -435,7 +435,7 @@ fn put(new: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(r) = rights {
         std::fs::set_permissions(&near, r)?;
     }
-    std::fs::rename(&near, to)?;
+    patiently(|| std::fs::rename(&near, to))?;
     std::fs::remove_file(new)
 }
 
