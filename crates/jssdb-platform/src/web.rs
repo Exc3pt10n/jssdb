@@ -1860,7 +1860,7 @@ impl Web {
                 let found = run(&p, &shown, &reach, &db).map_err(wrong)?;
                 let last = found.lines.len().checked_sub(1);
                 let labels = found.headings(|f| measure_label(&p, &shown.view.0, &shown.computed, &f.name)).split_off(found.rows.len());
-                let one = |(i, label): (usize, &String)| last.map(|l| list([text(label), text(&found.cell(l, i))]));
+                let one = |(i, label): (usize, &String)| last.map(|l| list([text(label), text(&found.cell(l, i)), found.is_exact(l, i).to_string()]));
                 Ok(format!("{{\"zustand\":\"{state}\",\"titel\":{},\"filter\":{},\"summen\":{}}}", text(&shown.title),
                     list(filters_text(&p, &shown).iter().map(|f| text(f))), list(labels.iter().enumerate().filter_map(one))))
             })?),
@@ -2456,7 +2456,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         format!("[{keys},{cells},{is_sum}{place}]")
     };
     format!(
-        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"struktur\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{},\"stichtag\":{}}}",
+        "{{\"zustand\":\"{state}\",\"titel\":{},\"merkmale\":{},\"filter\":{},\"zeilen\":{},\"spalte\":{},\"werte\":{},\"kennzahlen\":{},\"daten\":{},\"hierarchie\":{},\"struktur\":{},\"uebrige\":{},\"diagramm\":{},\"achsen\":{},\"namen\":{},\"sortierung\":{},\"umrechnung\":{},\"stichtag\":{}}}",
         text(&shown.title),
         report_traits(p, name, shown),
         list(filters_text(p, shown).iter().map(|f| text(f))),
@@ -2467,6 +2467,7 @@ fn report_json(p: &Project, name: &str, shown: &Report, r: &Pivot, state: &str) 
         list(r.lines.iter().enumerate().map(line)),
         r.hierarchy.map_or("null".into(), |at| at.to_string()),
         r.structure,
+        r.rest.map_or("null".into(), |at| at.to_string()),
         shown.chart.map_or("null".into(), |c| text(c.name())),
         list(axes(shown, &r.measures).iter().map(|a| a.map_or("null".into(), |a| a.to_string()))),
         list(orders(p, shown, r)),

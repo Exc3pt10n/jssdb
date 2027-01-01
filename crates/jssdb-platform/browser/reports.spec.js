@@ -88,6 +88,26 @@ test("a chart is read and followed with the keyboard", async ({ platform }) => {
   await expectRows(page, [["Süd", "6.000,00"]]);
 });
 
+test.describe("with a limit", () => {
+  test.use({ changed: [["berichte/regionen.yaml", "zeilen: [region]", "zeilen: [produktname]\nsortierung: {nach: umsatz, hoechstens: 2}"]] });
+
+  test("what a limit leaves out stands in the table and not in the chart", async ({ platform }) => {
+    const page = await platform.signIn("anna", "#bericht/regionen");
+    await expectRows(page, [["Lauch", "3.600,00"], ["Karotte", "2.700,00"], ["Übrige (2)", "2.700,00"]]);
+    await expect(page.locator("#inhalt path[data-reihe]")).toHaveCount(2);
+    await expect(page.locator(".diagramme")).toContainText("Ohne „Übrige (2)“");
+  });
+});
+
+test("axes and large numbers leave out what only takes room", async ({ platform }) => {
+  const page = await platform.signIn("anna");
+  const ends = (low, high) => page.evaluate(([l, h]) => { const t = ticksOf(l, h); return [t[0], t.at(-1)]; }, [low, high]);
+  expect(await ends(-6.66, 610_244)).toEqual([0, 800_000]);
+  expect(await ends(-610_244, 6.66)).toEqual([-800_000, 0]);
+  expect(await ends(-80_000, 650_000)).toEqual([-200_000, 800_000]);
+  expect(await page.evaluate(() => [short("18.909.762,12", false), short("18.909.762,12", true)])).toEqual(["18.909.762", "18.909.762,12"]);
+});
+
 test("on a phone the menu opens and closes", async ({ platform }) => {
   const page = await platform.signIn("anna", "#uebersicht/vertrieb", { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const link = page.getByRole("link", { name: "Umsatzplan" });
