@@ -196,6 +196,11 @@ pub fn planning<'a>(p: &'a Project, name: &str, version: &str) -> Result<&'a Pla
     Ok(plan)
 }
 
+/// Refuses a planning whose `Merkmale` have changed since the last run.
+fn current(name: &str, plan: &Planning, db: &Database) -> Result<(), String> {
+    carry::is_current(name, plan.traits.iter().map(|t| t.0.as_str()), db)
+}
+
 /// Sums by `Merkmale` that are not NULL.
 fn sums(plan: &Planning, measure: &str, from: &str, db: &Database) -> Result<(Vec<Field>, BTreeMap<Key, i64>), String> {
     let traits: Vec<_> = plan.traits.iter().map(|(t, _)| t.as_str()).collect();
@@ -220,6 +225,7 @@ pub fn planned(name: &str, plan: &Planning, version: &str, db: &Database) -> Res
     if db.table(&table).is_none() {
         return Err("für diese Planung gibt es noch keine Daten. Zuerst: jssdb app ausfuehren".into());
     }
+    current(name, plan, db)?;
     let mut layers = plan.layers(base(version));
     if version != base(version) {
         layers.push(version);
@@ -239,6 +245,7 @@ fn layer_sums(name: &str, plan: &Planning, layers: &[&str], db: &Database) -> Re
 /// meet the SQL condition `within` count, which reads the `Merkmale` in `more`.
 pub fn planned_by(p: &Project, name: &str, version: &str, by: &[&str], (within, more): (&str, &[&str]), (day, reach): (i64, &Reach), db: &Database) -> Result<BTreeMap<Key, i64>, String> {
     let plan = planning(p, name, version)?;
+    current(name, plan, db)?;
     let needed: Vec<_> = by.iter().chain(more).copied().collect();
     let from = plan_sql(p, name, plan, &plan.layers(version), &needed, day, reach);
     grouped(by, Journal::DIFFERENCE, &format!("{from} AS sicht WHERE {within}"), &reach.with_lists(p, db)?).map(|r| r.1)
@@ -251,6 +258,7 @@ pub fn planned_with_unit(p: &Project, name: &str, version: &str, (by, unit, conv
     let at = split.iter().position(|t| *t == unit).unwrap_or(0);
     let mut out: BTreeMap<Key, (i64, Unit)> = BTreeMap::new();
     let plan = planning(p, name, version)?;
+    current(name, plan, db)?;
     let mut needed: Vec<_> = by.iter().chain(&more).copied().collect();
     let from = match convert {
         None => plan_sql(p, name, plan, &plan.layers(version), &needed, day, reach),
@@ -335,6 +343,7 @@ pub struct Actual {
 
 pub fn actual(p: &Project, name: &str, db: &Database) -> Result<Actual, String> {
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
+    current(name, plan, db)?;
     let (day, needed) = (today(), plan.traits.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>());
     let read: Vec<_> = needed.iter().copied().chain(plan.filters.iter().map(|f| f.0.as_str())).collect();
     let limits = conditions(p, &plan.filters, day)?.into_iter().map(|c| format!(" AND {c}")).collect::<String>();
@@ -956,7 +965,7 @@ pub fn append(p: &Project, name: &str, version: &str, entries: &[Written], user:
 /// Entries of several versions, all or nothing.
 fn append_to(p: &Project, name: &str, all: &[(&str, &[Written])], user: &str, store: &mut Store) -> Result<(), String> {
     let plan = p.plannings.get(name).ok_or_else(|| format!("die Planung '{name}' gibt es nicht"))?;
-    carry::is_current(name, plan.traits.iter().map(|t| t.0.as_str()), store.database())?;
+    current(name, plan, store.database())?;
     let time = Value::Int64(now());
     let text = |s: &str| Value::Utf8(s.into());
     let row = |version: &str, (key, difference, _): &Written| {

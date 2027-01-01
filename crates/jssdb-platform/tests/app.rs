@@ -5173,7 +5173,7 @@ fn a_changed_planning_loses_nothing_before_and_after_its_run() {
     {
         let (p, mut store) = open();
         let e = enter(&p, &Entry { planning: "absatz_planung", version: "plan", key: vec![Some("202701".into()), Some("0010".into())], seen: "100", new: "1", user: "ich" }, &Reach::All, &mut store);
-        assert!(matches!(e, Err(Refused::Wrong(m)) if m.contains("Zuerst: jssdb app ausfuehren")));
+        assert!(matches!(e, Err(Refused::Wrong(m)) if m.contains("Lade die Daten neu")));
     }
 
     // A value that the trait does not allow.
@@ -5211,7 +5211,10 @@ fn comments_of_a_planning_without_entries_move_as_well() {
     };
     assert_eq!(all(Some("eins")).1, ["[\"0010\",\"202701\"]"]);
     f.change("p/planungen/absatz_planung.yaml", "[produkt_nr, monat]", "[monat, produkt_nr]");
-    assert!(all(Some("zu früh")).0.unwrap().unwrap_err().contains("Zuerst: jssdb app ausfuehren"));
+    {
+        let (p, store) = (Project::read(&f.0.join("p")).unwrap().0, Store::open(f.0.join("p/datenbank")).unwrap());
+        assert!(actual(&p, "absatz_planung", store.database()).unwrap_err().contains("Lade die Daten neu"));
+    }
     f.ok(&["ausfuehren", "@p"]);
     assert_eq!(all(None).1, ["[\"202701\",\"0010\"]"]);
 }
@@ -5309,4 +5312,32 @@ mod carried {
         }
         assert!(plain > 0 && refused > 0 && agreed > 0);
     }
+}
+
+#[test]
+fn a_model_that_is_newer_than_its_data_says_so() {
+    let (f, file) = planned();
+    f.write("p/berichte/plan.yaml", "bericht: plan\nsicht: absatz_sicht\nzeilen: [produkt_nr]\nkennzahlen: [menge]\nplan: {absatz_planung: [plan]}\n");
+    assert!(f.ok(&["bericht", "@p", "plan"]).contains("103"));
+    let form = || {
+        let (p, store) = (Project::read(&f.0.join("p")).unwrap().0, Store::open(f.0.join("p/datenbank")).unwrap());
+        actual(&p, "absatz_planung", store.database()).map(|_| ())
+    };
+    let report = || f.app(&["bericht", "@p", "plan"]);
+    f.change(file, "[produkt_nr, monat]", "[produkt_nr, region, monat]");
+    for e in [form().unwrap_err(), report().unwrap_err()] {
+        assert!(e.contains("die Merkmale dieser Planung wurden geändert") && e.contains("'Modell und Daten laden'") && !e.contains("unknown"), "{e}");
+    }
+    f.ok(&["ausfuehren", "@p"]);
+    assert!(form().is_ok() && report().unwrap().contains("103"));
+
+    // The same for a new field that only the model knows.
+    f.write("p/merkmale/kanal.yaml", "merkmal: kanal\ntyp: text\n");
+    f.change("p/tabellen/absatz.yaml", "felder: [produktname, monat]", "felder: [produktname, monat, kanal]");
+    f.change("p/umrechnungen/absatz.sql", "SELECT", "SELECT 'x' AS kanal,");
+    f.write("p/berichte/plan.yaml", "bericht: plan\nsicht: absatz_sicht\nzeilen: [kanal]\nkennzahlen: [menge]\n");
+    let e = report().unwrap_err();
+    assert!(e.contains("'kanal' fehlt noch in den Daten, weil das Modell seit dem letzten Laden geändert wurde"), "{e}");
+    f.ok(&["ausfuehren", "@p"]);
+    report().unwrap();
 }
