@@ -2,14 +2,16 @@
 # A new version, from the check before to the draft of its release. Used by .github/workflows; see docs/releasing.md.
 #
 #   release.sh notes VERSION             its part of CHANGELOG.md
-#   release.sh begin VERSION             check everything and make an empty draft; prints its number
+#   release.sh tested                    the newest commit of main whose checks have passed
+#   release.sh begin VERSION             check everything and make an empty draft for the commit that is checked out;
+#                                        prints its number
 #   release.sh add DRAFT FILE NAME       put a file into the draft as NAME; prints its checksum
 #   release.sh finish DRAFT VERSION SUM...   compare all files with these checksums, and add SHA256SUMS
 #   release.sh previous ENDING FOLDER    fetch the file with this ending from the newest published version and check it;
 #                                        prints its path, or nothing if no version is published
 #
 # It never publishes anything. A draft can be seen only by people who may write to the repository.
-# Needs gh with GH_TOKEN, and GITHUB_REPOSITORY; `begin` also GITHUB_SHA and GITHUB_REF.
+# Needs gh with GH_TOKEN, and GITHUB_REPOSITORY; `begin` also GITHUB_REF.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -29,8 +31,17 @@ notes() { # VERSION
   printf '%s\n' "$text"
 }
 
+# Not simply the head of main: it moves on while its checks run, and a newer commit replaces one that waits for them.
+tested() {
+  local commit
+  commit=$(api "actions/workflows/checks.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[].head_sha')
+  [[ -n $commit ]] || stop "no commit on main has passed the checks"
+  echo "$commit"
+}
+
 begin() { # VERSION
-  local version=$1 tag=v$1 own old runs
+  local version=$1 tag=v$1 own old runs commit
+  commit=$(git -C "$root" rev-parse HEAD)
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || stop "a version looks like 0.2.0"
   [[ $GITHUB_REF == refs/heads/main ]] || stop "versions are made from main only"
   own=$(sed -nE 's/^version = "(.*)"/\1/p' "$root/Cargo.toml")
@@ -39,13 +50,13 @@ begin() { # VERSION
   old=$(api "git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")
   [[ -z $old ]] || stop "$version is out already"
   # Both packages are tried again in this run, but the tests of the program are not.
-  runs=$(api "actions/workflows/checks.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" --jq .total_count)
-  [[ $runs != 0 ]] || stop "the checks of $GITHUB_SHA on main have not passed"
+  runs=$(api "actions/workflows/checks.yml/runs?head_sha=$commit&branch=main&event=push&status=success" --jq .total_count)
+  [[ $runs != 0 ]] || stop "the checks of $commit on main have not passed"
   # Left over from an attempt before. Published ones stay.
   for old in $(api "releases?per_page=100" --jq ".[] | select(.draft and .tag_name == \"$tag\") | .id"); do
     api "releases/$old" -X DELETE
   done
-  api releases -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="JSSDB $version (unvollständig)" \
+  api releases -f tag_name="$tag" -f target_commitish="$commit" -f name="JSSDB $version (unvollständig)" \
     -f body="$(notes "$version")" -F draft=true -F prerelease="$([[ $version == 0.* ]] && echo true || echo false)" --jq .id
 }
 
@@ -91,6 +102,6 @@ previous() { # ENDING FOLDER
 
 command=${1:-}
 case $command in
-  notes | begin | add | finish | previous) shift && "$command" "$@" ;;
+  notes | tested | begin | add | finish | previous) shift && "$command" "$@" ;;
   *) stop "see the head of this file" ;;
 esac
