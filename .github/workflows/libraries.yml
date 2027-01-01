@@ -10,6 +10,7 @@ on:
     paths: &paths
       - .github/workflows/libraries.yml
       - Cargo.lock
+      - .cargo/audit.toml
       - crates/jssdb-platform/browser/package-lock.json
   push:
     branches: [main]
@@ -33,9 +34,6 @@ jobs:
   libraries:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      contents: read
-      issues: write # only for the issue below
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,19 +66,52 @@ jobs:
           set -o pipefail
           npm audit --package-lock-only 2>&1 | tee "$GITHUB_WORKSPACE/found-browser.txt"
 
-      # GitHub tells only the author of a schedule when it fails. An issue reaches everybody who watches the repository.
-      # It is open to all, and so is what it says: the vulnerabilities are published already.
-      - name: Open an issue
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ failure() && github.event_name == 'schedule' }}
+        with:
+          name: found
+          path: found*.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # GitHub tells only the author of a schedule when it fails. An issue reaches everybody who watches the repository.
+  # It is open to all, and so is what it says: the vulnerabilities are published already.
+  # A job of its own, so that only this one may write, and it runs nothing from elsewhere.
+  tell:
+    needs: libraries
+    if: ${{ always() && github.event_name == 'schedule' && needs.libraries.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        continue-on-error: true # without one the check itself has failed
+        with:
+          name: found
+
+      - name: Open an issue, or comment on the one that is open
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TITLE: The daily check of the libraries fails
         run: |
+          # Without what differs in every run, such as the number of known vulnerabilities.
+          touch found.txt found-browser.txt
+          grep -hE '^(Crate|Version|ID|Title|Severity|Solution|error):?|severity|GHSA-' found.txt found-browser.txt | sort -u > same.txt || true
+          mark="<!-- findings $(sha256sum < same.txt | cut -d' ' -f1) -->"
           {
+            echo "$mark"
             echo "@$GITHUB_REPOSITORY_OWNER [This run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) failed. What to do is in [SECURITY.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main/SECURITY.md#vulnerabilities-in-libraries). Close this issue when the check passes again."
             echo '```'
-            cat found.txt found-browser.txt 2>/dev/null | head -c 50000 || true
+            cat found.txt found-browser.txt | head -c 50000
+            echo
             echo '```'
           } > issue.md
-          open=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
-          if [ -z "$open" ]; then gh issue create --title "$TITLE" --body-file issue.md; fi
+          # Anybody can open an issue with this title, so only our own counts.
+          open=$(gh issue list --state open --app github-actions --json number,title --jq "[.[] | select(.title == \"$TITLE\")][0].number // empty")
+          if [ -z "$open" ]; then
+            gh issue create --title "$TITLE" --body-file issue.md
+          elif ! gh issue view "$open" --json body,comments --jq '[.body, (.comments[] | select(.author.login == "github-actions") | .body)] | last' | grep -qF "$mark"; then
+            gh issue comment "$open" --body-file issue.md
+          fi
