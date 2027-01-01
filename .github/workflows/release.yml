@@ -1,6 +1,6 @@
-# The button for a new version: "Run workflow" on main builds and tries both packages and puts them, with checksums and
-# the list of libraries, into the draft of a release. The draft is visible only to people who may write to this
-# repository. Publishing it stays a click of a person. See docs/releasing.md.
+# The button for a new version: "Run workflow" on main takes the newest commit there whose checks have passed, builds and
+# tries both packages and puts them, with checksums and the list of libraries, into the draft of a release. The draft is
+# visible only to people who may write to this repository. Publishing it stays a click of a person. See docs/releasing.md.
 name: New version
 
 on:
@@ -33,10 +33,22 @@ jobs:
       contents: write
     outputs:
       id: ${{ steps.begin.outputs.id }}
+      commit: ${{ steps.tested.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - id: tested
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(packaging/release.sh tested)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Version $VERSION from commit $commit" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ steps.tested.outputs.commit }}
       - id: begin
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,6 +69,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.draft.outputs.commit }}
           fetch-depth: 0
       - uses: ./.github/actions/server-package
       - name: Put it into the draft
@@ -87,6 +100,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.draft.outputs.commit }}
       - uses: ./.github/actions/windows-setup
       # Browsers often refuse to download an unsigned .exe.
       - name: Pack the setup
@@ -114,6 +128,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.draft.outputs.commit }}
       - name: Compare the files and add the checksums
         env:
           GH_TOKEN: ${{ github.token }}
