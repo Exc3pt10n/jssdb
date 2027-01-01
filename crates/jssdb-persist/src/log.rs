@@ -283,6 +283,11 @@ impl Log {
         Ok(())
     }
 
+    /// Where the acknowledged entries end, and the mark that belongs there.
+    pub fn sealed_end(&self) -> (u64, Vec<u8>) {
+        (self.end, make_head(SEAL, &[], self.salt, self.end).to_vec())
+    }
+
     /// Bytes of entries.
     pub fn len(&self) -> u64 {
         self.end - HEADER as u64

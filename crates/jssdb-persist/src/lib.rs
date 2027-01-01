@@ -13,6 +13,7 @@ mod manifest;
 mod pack;
 mod piece;
 mod recover;
+mod snapshot;
 mod survey;
 
 pub use change::renumber;
@@ -22,6 +23,7 @@ pub use jssdb_storage::{Rows, remove_more};
 #[doc(hidden)]
 pub use format::crc32c;
 pub use recover::{Recovered, count};
+pub use snapshot::{Part, Snapshot};
 pub use survey::{LogSurvey, Survey};
 
 use file::TableFile;

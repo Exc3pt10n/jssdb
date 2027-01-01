@@ -16,15 +16,50 @@ pub const DATABASE: &str = "datenbank";
 /// The end of the name while a copy is not complete.
 const UNFINISHED: &str = ".unfertig";
 /// In every backup, so that nothing else is ever deleted as an old one.
-const MARK: &str = "sicherung.txt";
+pub const MARK: &str = "sicherung.txt";
 
-fn failed(path: &Path, e: &dyn Reason) -> String {
+pub fn failed(path: &Path, e: &dyn Reason) -> String {
     format!("{}: {}", path.display(), e.reason())
 }
 
-/// Copy the project with the tables of `db` to the new folder `to`. It has this name only once
-/// everything is written and has been read again.
+/// Why the database could not be copied.
+pub fn failed_store(e: jssdb_persist::Error) -> String {
+    match e {
+        jssdb_persist::Error::Corrupt(what) => format!("die Datenbank ist beschädigt: {what}"),
+        e => e.reason(),
+    }
+}
+
+/// A backup must not be a part of what it saves.
+pub fn outside(project: &Path, into: &Path) -> Result<(), String> {
+    let inner = into.canonicalize().map_err(|e| failed(into, &e))?;
+    if inner.starts_with(project.canonicalize().map_err(|e| failed(project, &e))?) {
+        return Err(failed(into, &"liegt im Projekt selbst. Nimm einen Ordner außerhalb, am besten auf einem anderen Datenträger"));
+    }
+    Ok(())
+}
+
+/// What is in no backup: the database, which is copied otherwise, what belongs to Git, and
+/// the passwords of sources and of the directory and the key for releases, which would lie in the backup for everybody to read.
+pub fn left_out(project: &Path) -> Vec<PathBuf> {
+    let access = Path::new("zugang");
+    // Two copies must not answer to the same name at a broker, so what it sent stays here too.
+    // Each also as it is before it takes the place of the old one.
+    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::transport::KEY, crate::notify::FILE, crate::notify::TOLD, crate::mqtt::FOLDER, crate::tries::KEY].map(|f| [access.join(f), access.join(f).with_extension("neu")]);
+    [DATABASE, ".git", MARK, crate::upload::FOLDER].iter().map(Path::new).chain(secrets.iter().flatten().map(PathBuf::as_path)).map(|p| project.join(p)).collect()
+}
+
+/// Copy the project with the tables of `db` to the new folder `to`.
 pub fn copy(project: &Path, db: &Database, mark: Option<&str>, to: &Path) -> Result<(), String> {
+    let outer = project.canonicalize().map_err(|e| failed(project, &e))?;
+    fresh(to, |new| {
+        outside(&outer, new)?;
+        write_copy(&outer, db, mark, new)
+    })
+}
+
+/// Let `write` fill the new folder `to`. It has this name only once everything is there.
+pub fn fresh(to: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     if to.exists() {
         return Err(failed(to, &"gibt es schon"));
     }
@@ -34,16 +69,12 @@ pub fn copy(project: &Path, db: &Database, mark: Option<&str>, to: &Path) -> Res
         _ => Path::new("."),
     };
     fs::create_dir_all(parent).map_err(|e| failed(parent, &e))?;
-    let (inner, outer) = (parent.canonicalize().map_err(|e| failed(parent, &e))?, project.canonicalize().map_err(|e| failed(project, &e))?);
-    if inner.starts_with(&outer) {
-        return Err(failed(to, &"liegt im Projekt selbst. Nimm einen Ordner außerhalb, am besten auf einem anderen Datenträger"));
-    }
-    let new = inner.join(format!("{}{UNFINISHED}", name.to_string_lossy()));
+    let new = parent.canonicalize().map_err(|e| failed(parent, &e))?.join(format!("{}{UNFINISHED}", name.to_string_lossy()));
     // Left over from a copy that was cut off.
     if new.exists() {
         fs::remove_dir_all(&new).map_err(|e| failed(&new, &e))?;
     }
-    let done = write_copy(&outer, db, mark, &new).and_then(|()| fs::rename(&new, to).map_err(|e| failed(to, &e)));
+    let done = create_private_dir(&new).map_err(|e| failed(&new, &e)).and_then(|()| write(&new)).and_then(|()| fs::rename(&new, to).map_err(|e| failed(to, &e)));
     if done.is_err() {
         // Tried again every hour, incomplete copies would fill the disk.
         let _ = fs::remove_dir_all(&new);
@@ -52,23 +83,17 @@ pub fn copy(project: &Path, db: &Database, mark: Option<&str>, to: &Path) -> Res
 }
 
 fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Result<(), String> {
-    create_private_dir(new).map_err(|e| failed(new, &e))?;
     // First, so that it is known whose copy was cut off.
     if let Some(text) = mark {
         fs::write(new.join(MARK), text).map_err(|e| failed(new, &e))?;
     }
-    let access = Path::new("zugang");
-    // Two copies must not answer to the same name at a broker, so what it sent stays here too.
-    // Each also as it is before it takes the place of the old one.
-    let secrets = [crate::connect::FILE, crate::company::SECRET, crate::transport::KEY, crate::notify::FILE, crate::notify::TOLD, crate::mqtt::FOLDER, crate::tries::KEY].map(|f| [access.join(f), access.join(f).with_extension("neu")]);
-    let left_out: Vec<_> = [DATABASE, ".git", MARK, crate::upload::FOLDER].iter().map(Path::new).chain(secrets.iter().flatten().map(PathBuf::as_path)).map(|p| outer.join(p)).collect();
-    copy_files(outer, new, &left_out)?;
+    copy_files(outer, new, &left_out(outer))?;
     let dir = new.join(DATABASE);
     let store = |e: jssdb_persist::Error| failed(&dir, &e);
     let mut copy = Store::open(&dir).map_err(store)?;
     copy.switch_tables(db.tables().map(|(n, t)| (n.to_string(), Some(t.clone()))).collect()).map_err(|e| match e {
         // Found while reading what is to be copied.
-        jssdb_persist::Error::Corrupt(what) => failed(outer, &&*format!("die Datenbank ist beschädigt: {what}")),
+        e @ jssdb_persist::Error::Corrupt(_) => failed(outer, &&*failed_store(e)),
         e => store(e),
     })?;
     drop(copy);
@@ -81,8 +106,7 @@ fn write_copy(outer: &Path, db: &Database, mark: Option<&str>, new: &Path) -> Re
     Ok(())
 }
 
-/// Everything but some paths: the database, which is copied otherwise, what belongs to Git, and
-/// the passwords of sources and of the directory and the key for releases, which would lie in the backup for everybody to read.
+/// Everything but some paths.
 fn copy_files(from: &Path, to: &Path, left_out: &[PathBuf]) -> Result<(), String> {
     for entry in fs::read_dir(from).map_err(|e| failed(from, &e))? {
         let entry = entry.map_err(|e| failed(from, &e))?;
@@ -124,13 +148,13 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 
 /// The line of `MARK` that says whose backup it is. The name of a folder is not enough: there may
 /// be a `test/sales` and a `live/sales`.
-fn origin(project: &Path) -> Result<String, String> {
+pub fn origin(project: &Path) -> Result<String, String> {
     let path = project.canonicalize().map_err(|e| failed(project, &e))?;
     Ok(format!("Projekt: {}", path.display()))
 }
 
 /// The project's name, as the beginning of the names of its backups.
-fn name(project: &Path) -> Result<String, String> {
+pub fn name(project: &Path) -> Result<String, String> {
     let path = project.canonicalize().map_err(|e| failed(project, &e))?;
     Ok(path.file_name().map_or("projekt".into(), |n| n.to_string_lossy().into_owned()))
 }
@@ -156,6 +180,11 @@ pub fn back_up(project: &Path, db: &Database, into: &Path) -> Result<PathBuf, St
     Ok(to)
 }
 
+/// Whether this is a time as in the name of a backup.
+pub fn is_time(s: &str) -> bool {
+    s.len() == 17 && s.bytes().enumerate().all(|(i, b)| if [4, 7, 10].contains(&i) { b == b'-' } else { b.is_ascii_digit() })
+}
+
 /// Finished backups of the project, the oldest first.
 pub fn backups(project: &Path, into: &Path) -> Result<Vec<PathBuf>, String> {
     folders(project, into, "")
@@ -168,7 +197,6 @@ fn folders(project: &Path, into: &Path, end: &str) -> Result<Vec<PathBuf>, Strin
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         entries => entries.map_err(|e| failed(into, &e))?,
     };
-    let is_time = |s: &str| s.len() == 17 && s.bytes().enumerate().all(|(i, b)| if [4, 7, 10].contains(&i) { b == b'-' } else { b.is_ascii_digit() });
     let mut found: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).filter(|p| {
         let own = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&name)?.strip_prefix('-')?.strip_suffix(end));
         own.is_some_and(is_time) && fs::read_to_string(p.join(MARK)).is_ok_and(|t| t.lines().any(|l| l == origin))
