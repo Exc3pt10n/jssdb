@@ -23,6 +23,7 @@ hierarchie: sortiment        # freiwillig: Knoten mit Summen, die man verteilen 
 # statt hierarchie: struktur: ergebnis, dann plant man in den Zeilen einer Struktur mit `einzeln`
 szenarien:                   # freiwillig: speichert nur die Abweichung von einer Version
   optimistisch: plan
+aktiv: nein                  # freiwillig: abgeschaltet, niemand sieht sie; Eingaben bleiben, statt die Datei zu löschen
 freigabe: vier_augen         # freiwillig: einreichen und freigeben, mit ja auch durch dieselbe Person
 ```
 
