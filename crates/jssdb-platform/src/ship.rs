@@ -6,7 +6,8 @@ use crate::tls::client;
 use crate::web::{SHIP, TESTS, UNKNOWN};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
-use std::collections::BTreeMap;
+use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -192,16 +193,60 @@ pub fn fingerprint(old: &Files, new: &Files) -> String {
     format!("{hash:016x}")
 }
 
+/// How Git calls this content, as it is and with the line ends of Unix. Git may have changed them.
+fn blobs(text: &str) -> [String; 2] {
+    let name = |t: &str| {
+        let mut c = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+        c.update(format!("blob {}\0", t.len()).as_bytes());
+        c.update(t.as_bytes());
+        c.finish().as_ref().iter().fold(String::new(), |s, b| s + &format!("{b:02x}"))
+    };
+    [name(text), name(&text.replace("\r\n", "\n"))]
+}
+
+/// Behind the text of a preview, before the list of `present`.
+const PRESENT: &str = "\n\0";
+
+/// The files of a server that a new model changes or deletes, for a client that can look them up in Git.
+pub fn present(old: &Files, new: &Files) -> String {
+    let changed = old.iter().filter(|(name, text)| new.get(*name) != Some(text));
+    changed.fold(PRESENT.into(), |s, (name, text)| s + &format!("{name} {}\n", blobs(text).join(" ")))
+}
+
+/// Files of the server whose content was never part of the commit here or of those before it.
+/// Somebody else has shipped them, or this is a way back.
+fn foreign(project: &Path, present: &str) -> Vec<String> {
+    let mut files: BTreeMap<&str, Vec<&str>> = present.lines().filter_map(|l| {
+        let mut parts = l.split(' ');
+        Some((parts.next()?, parts.collect()))
+    }).collect();
+    if files.is_empty() {
+        return Vec::new();
+    }
+    // Each line: modes, the content before and after, and the file. With -m also for merges.
+    let args = ["log", "-m", "--raw", "--no-abbrev", "--no-renames", "--format=", "HEAD", "--", "."];
+    let Ok(done) = git(project, &args) else { return Vec::new() };
+    let known: HashSet<&str> = done.split_whitespace().filter(|w| w.len() == 40).collect();
+    files.retain(|_, names| !names.iter().any(|n| known.contains(n)));
+    files.into_keys().map(String::from).collect()
+}
+
+fn git(project: &Path, args: &[&str]) -> Result<String, std::io::Error> {
+    let done = std::process::Command::new("git").arg("-C").arg(project).args(args).output()?;
+    if done.status.success() { Ok(String::from_utf8_lossy(&done.stdout).trim().into()) } else { Err(std::io::Error::other("git")) }
+}
+
 /// The commit that a project stands at. Changes that are not committed are refused, because
 /// nobody could say later what was shipped.
 pub fn version(project: &Path) -> Result<String, String> {
-    let git = |args: &[&str]| {
-        let done = std::process::Command::new("git").arg("-C").arg(project).args(args).output().ok()?;
-        done.status.success().then(|| String::from_utf8_lossy(&done.stdout).trim().to_string())
-    };
-    let Some(commit) = git(&["rev-parse", "--short", "HEAD"]) else {
-        return Err("ausgeliefert wird nur ein Stand aus Git. Lege das Projekt in Git an und erstelle einen Commit".into());
-    };
+    let commit = git(project, &["rev-parse", "--short", "HEAD"]).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return "ausgeliefert wird nur ein Stand aus Git, und der Befehl 'git' fehlt auf diesem Rechner. Installiere Git, zum Beispiel von https://git-scm.com".to_string();
+        }
+        "ausgeliefert wird nur ein Stand aus Git. Schreib im Ordner des Projekts eine Zeile 'daten/' in die Datei .gitignore, \
+         denn echte Daten gehören nicht in Git. Dann:\n  git init\n  git add .\n  git commit -m \"Erster Stand\"".into()
+    })?;
+    let git = |args: &[&str]| git(project, args).ok();
     match git(&["status", "--porcelain", "--", "."]) {
         Some(open) if open.is_empty() => {}
         Some(open) => return Err(format!("diese Änderungen sind noch nicht in Git:\n{open}")),
@@ -281,7 +326,16 @@ impl Client {
     /// The answer of the server, which may be a refusal, or why there is none.
     fn post(&mut self, path: &str, values: &[(&str, &str)]) -> Result<Result<String, String>, String> {
         let at = format!("{}:{}", self.server.name, self.server.port);
-        let lost = |e: std::io::Error| format!("{at}: {e}");
+        let lost = |e: std::io::Error| {
+            let e = e.to_string();
+            let hint = if e.contains("UnknownIssuer") {
+                ". Dieser Rechner kennt nicht, wer das Zertifikat des Servers ausgestellt hat. Hat eure Firma eine eigene Zertifizierungsstelle, \
+                 gib deren Zertifikat als PEM-Datei an: --ca DATEI"
+            } else {
+                ""
+            };
+            format!("{at}: {e}{hint}")
+        };
         let stream = TcpStream::connect(&at).map_err(lost)?;
         stream.set_read_timeout(Some(PATIENCE)).map_err(lost)?;
         let body: Vec<_> = values.iter().map(|(n, v)| format!("{n}={}", encode(v))).collect();
@@ -313,9 +367,9 @@ impl Client {
     }
 
     /// Send the model. Without `agreed` the server only says what would change.
-    pub fn ship(&mut self, user: &str, password: &str, version: &str, (files, area): (&Files, Option<&str>), agreed: Option<&str>) -> Result<String, String> {
+    pub fn ship(&mut self, project: &Path, (user, password): (&str, &str), version: &str, (files, area): (&Files, Option<&str>), agreed: Option<&str>) -> Result<String, String> {
         self.post("/api/anmelden", &[("name", user), ("passwort", password)])??;
-        let mut values = vec![("version", version)];
+        let mut values = vec![("version", version), ("vorhanden", "ja")];
         values.extend(agreed.map(|a| ("zustimmung", a)));
         values.extend(area.map(|a| ("bereich", a)));
         for (name, text) in files {
@@ -328,7 +382,19 @@ impl Client {
             Some(_) => format!("die Verbindung ist abgebrochen ({e}). Der Server kann trotzdem fertig geworden sein. \
                                 Derselbe Befehl ohne --ja zeigt, ob noch etwas zu ändern ist"),
             None => e,
-        })?
+        })?.map(|answer| {
+            // Older servers do not send the list.
+            let Some((text, present)) = answer.split_once(PRESENT) else { return answer };
+            let foreign = foreign(project, present);
+            if foreign.is_empty() {
+                return text.into();
+            }
+            // Before the last line, which says how to go on.
+            let (text, last) = text.rsplit_once('\n').unwrap_or(("", text));
+            format!("{text}\nAchtung: Auf dem Server steht etwas, das dein Stand in Git nicht enthält. Mit dem Ausliefern geht es dort verloren: {}.\n\
+                     Hat das jemand anderes ausgeliefert, hole dir erst dessen Stand, zum Beispiel mit git pull. Willst du zu einem früheren Stand zurück, \
+                     ist es richtig so.\n{last}", foreign.join(", "))
+        })
     }
 }
 

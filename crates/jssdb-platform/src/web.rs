@@ -35,7 +35,7 @@ use std::io::{Read, Write};
 use jiff::tz::TimeZone;
 use jssdb_storage::Database;
 use jssdb_types::{DataType, Field, Meaning, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -700,6 +700,12 @@ impl Web {
         let missing: Vec<&str> = project.tables.iter().filter(|(n, t)| {
             !t.file.is_empty() && db.table(n).is_none() && crate::source::find(&root, &t.file).is_ok_and(|f| f.is_empty())
         }).map(|(_, t)| t.file.as_str()).collect();
+        // Somebody else, such as root, may have put them there.
+        let folders: BTreeSet<&str> = project.tables.values().filter_map(|t| t.file.rsplit_once('/')).map(|f| f.0).collect();
+        let closed = |f: &&str| std::fs::read_dir(root.join(f)).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        if let Some(folder) = folders.into_iter().find(closed) {
+            return Err(format!("auf dem Server darf JSSDB den Ordner {} nicht lesen. Er muss dem Konto gehören, unter dem JSSDB dort läuft", root.join(folder).display()));
+        }
         if !missing.is_empty() {
             return Err(format!("auf dem Server fehlen noch Lieferungen, denn sie werden nicht mitgeschickt: {}. Lege sie dort in den Ordner {}",
                 missing.join(", "), root.display()));
@@ -712,7 +718,10 @@ impl Web {
         let text = String::from_utf8_lossy(&text).into_owned();
         let print = ship::fingerprint(&old, &new);
         let Some(agreed) = r.value("zustimmung") else {
-            return Ok(format!("Noch ist nichts geändert.\n{text}Zum Ausliefern denselben Befehl mit: --ja {print}"));
+            let last = crate::runs::last_shipped(&self.app().store.database().clone());
+            let last = last.map_or(String::new(), |l| format!("Auf dem Server läuft Stand {}, ausgeliefert von {} am {}.\n", l.0, l.1.user, show_time(l.1.begin)));
+            let present = if r.value("vorhanden").is_some() { ship::present(&old, &new) } else { String::new() };
+            return Ok(format!("Noch ist nichts geändert.\n{last}{text}Zum Ausliefern denselben Befehl mit: --ja {print}{present}"));
         };
         if agreed != print {
             return Err("seit der Vorschau hat sich das Modell hier oder auf dem Server geändert. Sieh dir die Vorschau noch einmal an".into());
@@ -721,7 +730,7 @@ impl Web {
         let backup = back_up(&root, &db, into)?;
         drop(db);
         let version: String = r.value("version").unwrap_or("").chars().filter(char::is_ascii_alphanumeric).take(40).collect();
-        let (begin, reason) = (now(), format!("Auslieferung {version}"));
+        let (begin, reason) = (now(), format!("{}{version}", crate::runs::SHIPPED));
         let (progress, _shown) = self.show(begin, &reason, user);
         let run = Run { begin, reason: &reason, user, progress: &progress };
         let done = ship::replace(&root, &new).and_then(|()| self.run_model(&run, Load::All, || Ok((project, new.clone()))));

@@ -38,6 +38,9 @@ pub struct Run<'a> {
 /// The reason of runs that only ask databases for new rows.
 pub const QUICK: &str = "Neue Zeilen";
 
+/// The reason of a run for a new model, before the commit.
+pub const SHIPPED: &str = "Auslieferung ";
+
 /// Between the reason and the table or area of a run that loaded only this one.
 const ONLY: &str = ", nur ";
 
@@ -183,6 +186,11 @@ fn last(db: &Database) -> Option<Past> {
 /// The last run that looked at everything.
 pub fn last_whole(db: &Database) -> Option<Past> {
     past(db).find(whole)
+}
+
+/// What was shipped last, and the run that did it.
+pub fn last_shipped(db: &Database) -> Option<(String, Past)> {
+    past(db).filter(|l| l.result != FAILED).find_map(|l| Some((l.reason.strip_prefix(SHIPPED)?.to_string(), l)))
 }
 
 /// The last run that looked at the sources of this area.
