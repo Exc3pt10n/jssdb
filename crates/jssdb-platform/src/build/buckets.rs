@@ -74,7 +74,8 @@ struct Known(Vec<u64>);
 
 impl Known {
     fn of(rows: usize) -> Known {
-        Known(vec![0; (rows / 4).next_power_of_two()])
+        // At most 256 MB. With more rows it only says more often that a hash occurs.
+        Known(vec![0; (rows / 4).next_power_of_two().min(1 << 25)])
     }
     fn at(&self, hash: u64) -> (usize, u64) {
         // Its lower bits choose the bucket.

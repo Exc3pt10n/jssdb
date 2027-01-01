@@ -10,7 +10,7 @@ use crate::users::{create_private, create_private_dir, random_text};
 use jssdb_storage::Database;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -239,6 +239,25 @@ fn last(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// How many lines of a file fit into a run on a computer with so many bytes of memory. Measured with 16 GB and two
+/// fields, a table and a `bestand` that adds it up: 230 million lines took 8 GB, 480 million more than 12.
+fn most_lines(t: &Table, memory: u64) -> u64 {
+    let rows = t.turn.as_ref().map_or(1, |turn| turn.columns.len().max(1));
+    // Each row also says from which delivery it is.
+    memory / 16 / ((t.fields.len() + 2) * rows) as u64
+}
+
+fn lines(path: &Path) -> std::io::Result<u64> {
+    let (mut from, mut some, mut count) = (fs::File::open(path)?, vec![0; 1 << 18], 0);
+    loop {
+        let n = from.read(&mut some)?;
+        if n == 0 {
+            return Ok(count);
+        }
+        count += some[..n].iter().filter(|b| **b == b'\n').count() as u64;
+    }
+}
+
 /// Refuse a path that no upload may have.
 pub fn checked(target: &str) -> Result<(), String> {
     // Of the others nobody knows beforehand how much memory they take.
@@ -267,6 +286,14 @@ pub fn bring(p: &mut Project, db: &Database, sent: &Sent) -> Result<Option<u64>,
         let bytes = fs::read(&sent.path).map_err(|e| failed(&sent.path, &e))?;
         let sheets: Vec<_> = readers.iter().map(|n| p.tables[n].part.sheet.as_deref()).collect();
         crate::unpack::check(&bytes, &sheets, crate::unpack::budget())?;
+    }
+    if kind(target) == FileKind::Csv {
+        let most = readers.iter().map(|n| most_lines(&p.tables[n], jssdb_hardware::memory().unwrap_or(4 << 30))).min().unwrap_or(0);
+        let lines = lines(&sent.path).map_err(|e| failed(&sent.path, &e))?;
+        if lines > most {
+            return Err(format!("die Datei hat etwa {} Millionen Zeilen, und der Speicher dieses Servers reicht auf einmal für höchstens {}. \
+                                Verteile sie auf mehrere Dateien", lines.div_ceil(1_000_000), most / 1_000_000));
+        }
     }
     let path = p.root.join(target);
     // The same name where capitals make no difference.
@@ -400,6 +427,9 @@ mod tests {
         assert_eq!(all.add("a", &id, 3, b"def"), Ok(6));
         assert!(all.get("b", &id).is_err());
         let sent = all.get("a", &id).unwrap();
+        fs::write(root.join("lang.csv"), "ort\nA\nB").unwrap();
+        assert_eq!(lines(&root.join("lang.csv")).unwrap(), 2);
+        fs::remove_file(root.join("lang.csv")).unwrap();
         // What somebody has seen in the preview stays as it is.
         assert_eq!(all.add("a", &id, 0, b"xyz"), Ok(6));
         assert_eq!(fs::read_to_string(&sent.path).unwrap(), "abcdef");
