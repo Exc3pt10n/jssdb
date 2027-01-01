@@ -62,7 +62,7 @@ Die Seite ist für ein Firmennetz oder VPN gemacht. Stell sie nicht offen ins In
 
 ### Als Dienst auf einem Linux-Server
 
-Für Linux-Server gibt es ein Paket, das JSSDB als Dienst einrichtet: mit eigenem Konto, täglicher Sicherung und Start mit dem Rechner. Es ist ein einziges Archiv und noch nirgends veröffentlicht. So geht es, als `root`:
+Für Linux-Server gibt es ein Paket, das JSSDB als Dienst einrichtet: mit eigenem Konto, laufender Sicherung und Start mit dem Rechner. Es ist ein einziges Archiv und noch nirgends veröffentlicht. So geht es, als `root`:
 
 ```sh
 tar xzf jssdb-server-*-linux-x86_64.tar.gz
@@ -218,23 +218,57 @@ Stand der Tabellen:
 
 ### Nachrichten bei Fehlern
 
-JSSDB schreibt eine Mail oder in einen Kanal von Teams, wenn ein Lauf scheitert, ausfällt oder Daten zu alt werden:
+JSSDB schreibt eine Mail oder in einen Kanal von Teams, wenn etwas nicht stimmt:
 
 ```sh
 jssdb app nachricht verkauf it smtp://lader@mail.firma.de:587 --an it@firma.de --von jssdb@firma.de
 jssdb app nachricht verkauf it --testen
 ```
 
-Wann Daten zu alt sind, sagst du in der Tabelle mit den Rohdaten, zum Beispiel `hoechstens_alt: 26 Stunden`. Klappt es wieder, kommt noch eine Nachricht.
+Wann Daten zu alt sind, sagst du in der Tabelle mit den Rohdaten, zum Beispiel `hoechstens_alt: 26 Stunden`. Außer über Läufe, die scheitern oder ausfallen, und über zu alte Daten schreibt JSSDB, wenn
+
+- **eine Sicherung scheitert** oder keine neue kommt: nach einer halben Stunde bei den laufenden, auch auf dem zweiten Ziel, nach 27 Stunden bei der täglichen. Dafür muss die Seite mit `--sicherungen` laufen.
+- **eine Tabelle beschädigt ist.** JSSDB liest alle Tabellen nach dem Start und dann jeden Tag einmal ganz. Startet die Seite deshalb gar nicht, kommt auch dann eine Nachricht.
+- **die Platte fast voll ist:** wenn weniger als 10 % frei sind, auf großen Platten weniger als 20 GB. Mit `--frei-mindestens 50GB` bestimmst du die Grenze für Projekt und Sicherungen selbst.
+- **das Zertifikat bald abläuft:** 30 Tage vorher, bei kurzlebigen, wenn noch ein Viertel der Zeit bleibt, und noch einmal in den letzten drei Tagen.
+
+Jedes Problem meldet JSSDB einmal. Ist es vorbei, kommt noch eine Nachricht.
 
 Die Nachricht nennt Projekt, Rechner und Tabelle, aber keine Werte aus den Daten. Ohne Angaben zeigt der Befehl, wer benachrichtigt wird:
 
 ```console
 $ jssdb app nachricht JSSDB-Beispiel
-Niemand erfährt auf diesem Rechner von selbst, wenn Daten nicht wie geplant laden
+Niemand erfährt auf diesem Rechner von selbst, wenn Daten nicht wie geplant laden oder etwas ausfällt
 ```
 
-Läuft JSSDB selbst nicht, kann es das niemandem melden. Lass die Adresse deshalb von eurer eigenen Überwachung prüfen. Erprobt ist der Versand mit nachgebauten Gegenstellen, noch nicht mit Teams oder Exchange.
+Erprobt ist der Versand mit nachgebauten Gegenstellen, noch nicht mit Teams oder Exchange.
+
+### Von außen überwachen
+
+Steht der Server still, kann JSSDB das niemandem melden. Das muss ein Programm auf einem **anderen** Rechner bemerken, am besten die Überwachung, die eure IT schon hat. Sie fragt diese Adresse ab, ohne Anmeldung:
+
+```sh
+curl https://jssdb.firma.de/health
+```
+
+| Antwort | Bedeutung |
+|---|---|
+| 200, `{"status":"ok"}` | Alles in Ordnung |
+| 200, `{"status":"warnung"}` | JSSDB arbeitet, aber jemand sollte nachsehen, etwa weil eine Sicherung gescheitert ist |
+| 503, `{"status":"fehler"}` | Eine Tabelle ist beschädigt, oder die Seite hängt seit zwei Minuten |
+| keine Antwort | JSSDB oder der Server steht |
+
+Wer angemeldet ist und Daten laden darf, sieht dort auch, was nicht stimmt. Startet ein Programm JSSDB von selbst neu, soll es `/health/live` abfragen. Das meldet nur, ob die Seite hängt. Bei einer beschädigten Tabelle würde ein Neustart alles schlimmer machen. Speichert ein Lauf gerade sehr große Tabellen, gilt die Seite erst nach zwei Stunden als hängend, damit niemand ihn abbricht.
+
+**Messwerte für Prometheus** stehen unter `/metrics`: freier Platz, Alter der Sicherungen, Ende des Zertifikats, letzter Lauf, Zeilen und Alter jeder Tabelle, Dauer der Anfragen. Die Überwachung braucht dafür ein eigenes Geheimnis, auch während die Seite läuft:
+
+```console
+$ jssdb app ueberwachung JSSDB-Beispiel --neu
+Geheimnis: …
+Es wird nur jetzt gezeigt und gilt sofort, …
+```
+
+Im Ordner [`packaging/linux/ueberwachung`](../../packaging/linux/ueberwachung) und im Paket für Linux liegen fertige Einstellungen und Regeln. Damit meldet Prometheus nach weniger als einer Minute, dass JSSDB nicht mehr antwortet. Wen es benachrichtigt, stellst du im Alertmanager ein.
 
 ## Viele Daten
 
@@ -264,18 +298,41 @@ $ jssdb app sichern JSSDB-Beispiel Sicherungen
 Gesichert und geprüft: Sicherungen/JSSDB-Beispiel-…
 ```
 
-Während die Seite läuft, sichert `starten` mit `--sicherungen ORDNER` jeden Tag selbst und behält die letzten 14 Stände.
-
-Zurück geht es immer in einen neuen Ordner, das alte Projekt bleibt also unberührt:
+Während die Seite läuft, sichert sie selbst, wenn du sie so startest:
 
 ```sh
-jssdb app wiederherstellen Sicherungen/JSSDB-Beispiel-2027-01-31-020000 JSSDB-Beispiel-neu
+jssdb app starten verkauf --sicherungen /var/backups/jssdb --zweite-sicherung /mnt/anderer-rechner
 ```
 
+- **Alle 10 Minuten kommt das Geänderte** in den Ordner `verkauf-laufend`. Geht der Server kaputt, fehlen deshalb höchstens etwa 15 Minuten. Alle Stände der letzten 48 Stunden bleiben, danach einer je Tag für 14 Tage.
+- **Jeden Tag kommt eine volle Kopie** in `--sicherungen` dazu. Die letzten 14 bleiben.
+- **`--zweite-sicherung` bekommt dieselben Stände noch einmal.** Nimm dafür einen eingehängten Ordner auf einem anderen Rechner, denn mit dem Server ist auch seine Platte weg. Ist der Ordner gerade nicht eingehängt, sichert JSSDB dort nichts, statt die eigene Platte zu füllen, und [meldet es](#nachrichten-bei-fehlern). Jeder Server braucht darin einen eigenen Ordner.
+
+### Zurück zu einem Zeitpunkt
+
+Welche Stände es gibt, zeigt `staende`. Mit `--zeitpunkt` holst du den letzten bis zu dieser Minute, ohne die Angabe den neuesten:
+
+```sh
+jssdb app staende /mnt/anderer-rechner/verkauf-laufend
+jssdb app wiederherstellen /mnt/anderer-rechner/verkauf-laufend verkauf-neu --zeitpunkt "2027-01-31 10:15"
+```
+
+Zurück geht es immer in einen neuen Ordner, das alte Projekt bleibt also unberührt. Eine tägliche Kopie holst du genauso zurück, nur ohne `--zeitpunkt`.
+
+### Ausprobieren, bevor du es brauchst
+
+`probe` holt eine Sicherung in einen Ordner zurück, prüft jede Datei, rechnet alle Berichte und löscht alles wieder. Das geht auch, während die Seite läuft:
+
+```sh
+jssdb app probe /mnt/anderer-rechner/verkauf-laufend /var/tmp
+```
+
+Mach das etwa jeden Monat, am besten auf einem anderen Rechner. Dort muss so viel Platz frei sein, wie das Projekt groß ist.
+
+### Was in einer Sicherung steht
+
 - **Eine Sicherung enthält alles:** Modell, Lieferungen, Tabellen, Planwerte, Nutzer. Sie ist nicht verschlüsselt, also schütze den Ordner.
-- **Leg sie auf eine andere Platte oder einen anderen Rechner,** sonst hilft sie bei einem Defekt nicht.
 - **Nicht enthalten** sind das Zertifikat, die Adressen und Passwörter von Datenbanken und Datenströmen, die Adressen für Nachrichten und das Geheimnis für das Firmenkonto. Was davon einzurichten ist, zeigt `wiederherstellen` gleich an, mit dem passenden Befehl. Ohne die Quellen scheitert der nächste Lauf.
-- **Probier das Wiederherstellen einmal aus,** bevor du es brauchst.
 
 Dieselbe Liste bekommst du jederzeit, auch für ein Projekt, das aus Git kommt:
 

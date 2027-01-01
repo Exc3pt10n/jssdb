@@ -389,6 +389,8 @@ projekt() {
 OPTIONEN="--adresse 127.0.0.1 --port $port"
 # So erreicht die Seite nur, wer auf diesem Rechner ist. Für andere braucht sie ein Zertifikat, das $konto lesen darf:
 # OPTIONEN="--adresse 0.0.0.0 --port 443 --zertifikat $einstellungen/kette.pem --schluessel $einstellungen/schluessel.pem"
+# Gesichert wird nach $sicherungen, und mit dieser zusätzlichen Angabe auch auf einen anderen Rechner,
+# dessen Ordner hier eingehängt ist: --zweite-sicherung /var/backups/jssdb-zweit
 ENDE
   systemctl enable -q "jssdb@$name"
   starten "$name" || {
