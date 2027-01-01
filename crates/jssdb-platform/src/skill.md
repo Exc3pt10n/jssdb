@@ -34,7 +34,7 @@ Lautet die Meldung "the database is open elsewhere", läuft gerade `jssdb app st
    - Verlauf: `zeilen: [monat]` und `diagramm: linien`
    - Vergleich: `zeilen: [produktgruppe]` und `diagramm: balken`, ab 10 Balken mit `sortierung`
 8. In die Übersicht: oben eine Kachel `als: zahl, breite: ganz, titel: Gesamt`, darunter die Diagramme. Gib jedem Bericht einen kurzen `titel` und jeder Kennzahl `bezeichnung` und `einheit`.
-9. Lösche vorgeschlagene Berichte und Planungen, die niemand wollte, solange noch keine Daten geladen sind.
+9. Lösche vorgeschlagene Berichte, die niemand wollte, solange noch keine Daten geladen sind. Lege Planungen nur an, wenn der Nutzer planen will.
 10. Nach dem Laden: Vergleiche die Zeile `Gesamt` aus `jssdb app bericht` mit einer Summe, die du aus der Quelldatei rechnest. Nenne dem Nutzer beide und `jssdb app starten .`, das die Seite öffnet.
 
 ## Dateien

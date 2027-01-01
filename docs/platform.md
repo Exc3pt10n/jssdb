@@ -25,6 +25,8 @@ jssdb app starten    verkauf                reports and planning in the browser,
 
 `vorschlag` guesses types, `Merkmale`, `Kennzahlen` and the key from the values of one file. It prints what cannot be known from them as questions, for a person to answer before data is loaded. Run it again with another file and the same project to add tables, or to [extend those that are there](#new-files-for-a-model-that-is-there); `Merkmale` with the same name and type are shared.
 
+A planning is not created unless you ask for it with `--mit-planung`. Without, `vorschlag` shows the file that would be needed. If a file has one quantity and the price of one piece, but no amount, the table also gets their product as the `Kennzahl` `betrag`, and `vorschlag` asks whether it is right.
+
 It also looks for columns that mean the same under another name, such as `Kunde` in the orders and `Kunden-Nr` in the file of the customers, by comparing the values with those in the files of the project. If at least three values and nine tenths of the smaller set are equal and the names are similar, the column gets the name of the `Merkmal`, and `vorschlag` says so. If only the values or only the names speak for it, or two columns match the same `Merkmal`, it asks and says what to change. Not compared are `Kennzahlen`, dates, tables from databases (there only similar names lead to a question) and files with more than 100 MB altogether.
 
 `vorschlag` also looks for how rows hold and belong together. It goes by the values, whatever the columns are called, and asks where they could agree by chance:
@@ -144,7 +146,7 @@ If both are there on purpose, name the one in the `beschreibung` of the other an
 
 ### What nothing uses
 
-`pruefen` also hints at tables that nobody reads and at views without a report or planning, such as those left behind by a proposal. A table with a `beschreibung`, or named in that of another, is there on purpose. At most five are shown, and none before the model has a first report. Figures that are loaded but in no report yet are named in one line that is no hint: they can stay, and the next report can begin with them. `vorschlag` says which reports and plannings it only added as a suggestion.
+`pruefen` also hints at tables that nobody reads and at views without a report or planning, such as those left behind by a proposal. A table with a `beschreibung`, or named in that of another, is there on purpose. At most five are shown, and none before the model has a first report. Figures that are loaded but in no report yet are named in one line that is no hint: they can stay, and the next report can begin with them. `vorschlag` says which reports it only added as a suggestion.
 
 ## Files
 
@@ -335,6 +337,8 @@ filter: {konto: {von: 6000, bis: 6999}, region: [Nord, West]}
 ```
 
 What does not meet it is not part of the planning: the form leaves it out of rows and sums, entries, functions and Excel files cannot write it, and **Ist-Werte übernehmen** does not copy it. Reports show only planned values that meet it, but all of the figures beside them. It holds for everybody, while `werte` of a role only limit what one person sees. Like rights it follows the `stammdaten` of today. Several plannings can share the `sicht`, such as one for costs and one for revenue, but each keeps its own values. A change of the filter deletes nothing.
+
+**Turn a planning off** with `aktiv: nein`. Then nobody finds it on the page or enters anything, whatever their role says. What was entered stays, and reports that name it under `plan` go on showing it. Without the line, or with `aktiv: ja`, everything is as before. The file must still be right, so `pruefen` goes on reading it.
 
 **The `merkmale` of a planning can change when it already has entries.** `vorschau` and the preview of `ausliefern` say what happens to them, and the next run does it:
 
