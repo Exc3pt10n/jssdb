@@ -117,6 +117,17 @@ fn conditions() {
     fails(&mut d, "ALTER TABLE x DROP b", "write CASCADE");
     sql(&mut d, "ALTER TABLE x DROP b CASCADE").unwrap();
     assert!(names(&d, "x").is_empty() && d.table("x").unwrap().rules().is_none());
+    // Words that are columns in one place and something else in another.
+    for (columns, check, from, good, bad) in [
+        ("year BIGINT, d DATE", "EXTRACT(year FROM d) > year AND DATE_TRUNC('year', d) > '2000-01-01'", "year", "2026, '2027-01-01'", "2027, '2027-01-01'"),
+        ("text BIGINT, d DATE", "CAST(text AS text) <> '5' AND text::text <> '6'", "text", "1, NULL", "6, NULL"),
+        ("date DATE, d DATE", "CAST(date AS date) BETWEEN DATE '2020-01-01' AND d", "date", "'2020-01-01', '2020-01-02'", "'2020-01-03', '2020-01-02'"),
+        ("lower TEXT, d TEXT", "lower(lower) = d", "lower", "'LX', 'lx'", "'x', 'l'"),
+    ] {
+        let mut d = with(&[&format!("CREATE TABLE w ({columns}, CHECK ({check}))"), &format!("ALTER TABLE w RENAME {from} TO \"new one\"")]);
+        sql(&mut d, &format!("INSERT INTO w VALUES ({good})")).unwrap();
+        fails(&mut d, &format!("INSERT INTO w VALUES ({bad})"), "violates the check constraint");
+    }
     // The rows that are there count, too.
     fails(&mut d, "ALTER TABLE t ADD CHECK (id < 5)", "violates the check constraint 't_id_check'");
     sql(&mut d, "ALTER TABLE t ADD CONSTRAINT small CHECK (id < 6)").unwrap();

@@ -9,7 +9,7 @@ use crate::change::One;
 use crate::compile::{compile, compile_values};
 use crate::insert::Constants;
 use crate::lexer::lex;
-use crate::parser::{Ast, Constraint, Demand, clip, parse_check, parse_select};
+use crate::parser::{Ast, Constraint, Demand, Kind, clip, parse_check, parse_select};
 use crate::types::Type;
 use crate::{Content, Failure, Res, schema_of, semantic, unsupported};
 use jssdb_jqir::{Catalog, ValidatedPlan, validate};
@@ -155,26 +155,35 @@ pub(crate) fn check_columns(sql: &str) -> Vec<String> {
     names
 }
 
-/// A condition after a column got another name.
+/// A condition after a column got another name. Only the parser knows which words are columns: the same word can be a type,
+/// or a part as in `EXTRACT(year FROM d)`.
 pub(crate) fn rename_in_check(sql: &str, old: &str, new: &str) -> String {
-    let Ok(tokens) = lex(sql) else { return sql.into() };
+    fn find(a: &Ast, old: &str, places: &mut Vec<usize>) {
+        if matches!(&a.kind, Kind::Column { table: None, name } if name == old) {
+            places.push(a.pos);
+        }
+        a.kind.children().into_iter().for_each(|c| find(c, old, places));
+    }
+    let mut places = Vec::new();
+    let (Ok(a), Ok(tokens)) = (parse_check(sql), lex(sql)) else { return sql.into() };
+    find(&a, old, &mut places);
     let quoted = format!("\"{}\"", new.replace('"', "\"\""));
     let (mut out, mut done) = (String::new(), 0);
-    for (i, t) in tokens.iter().enumerate() {
-        use crate::lexer::Tok;
-        let is_name = match &t.tok {
-            Tok::Quoted(w) => w == old,
-            // Not a function, and not the type of a literal as in DATE '2020-01-01'.
-            Tok::Word(w) => w == old && !matches!(tokens.get(i + 1).map(|n| &n.tok), Some(Tok::Sym("(") | Tok::Str(_))),
-            _ => false,
-        };
-        if is_name {
-            out.push_str(&sql[done..t.pos]);
-            out.push_str(&quoted);
-            done = t.end;
-        }
+    for t in tokens.iter().filter(|t| places.contains(&t.pos)) {
+        out.push_str(&sql[done..t.pos]);
+        out.push_str(&quoted);
+        done = t.end;
     }
     out + &sql[done..]
+}
+
+/// Whether all conditions still work with these columns.
+pub(crate) fn compile_checks(checks: &[Check], fields: &[Field], at: usize) -> Res<()> {
+    for c in checks {
+        let wrong = |(_, _, m): Failure| semantic::<()>(at, format!("the constraint '{}' would not work any more: {m}", clip(&c.name)));
+        compile_check(&c.sql, fields).map(drop).or_else(wrong)?;
+    }
+    Ok(())
 }
 
 /// Compute what stands behind `DEFAULT` for columns with these types.

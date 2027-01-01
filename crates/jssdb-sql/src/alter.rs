@@ -6,7 +6,7 @@ use crate::compile::compile_rows;
 use crate::insert::Constants;
 use crate::lexer::lex;
 use crate::parser::{AlterStep, Ast, ColumnDef, Constraint, clip, parse_select};
-use crate::rules::{add_constraints, check_columns, compile_defaults, rename_in_check};
+use crate::rules::{add_constraints, check_columns, compile_checks, compile_defaults, rename_in_check};
 use crate::types::Type;
 use crate::{Content, Failure, Res, schema_of, semantic};
 use jssdb_jqir::{Catalog, Plan, ValidatedPlan, validate};
@@ -233,6 +233,10 @@ pub(crate) fn compile_alter(table: &str, pos: usize, steps: Vec<(usize, AlterSte
     }
     if a.columns.is_empty() {
         return semantic(pos, "a table needs at least one column");
+    }
+    if !a.renamed.is_empty() {
+        let fields: Vec<Field> = a.columns.iter().map(|c| c.field.clone()).collect();
+        compile_checks(&a.rules.checks, &fields, pos)?;
     }
     if let Some(at) = a.columns.iter().find_map(|c| if let Origin::Made(at, _) = &c.origin { Some(*at) } else { None }) {
         let mut types = Vec::new();
