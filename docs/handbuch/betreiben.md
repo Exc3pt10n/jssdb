@@ -46,6 +46,7 @@ chef: alles
 - **Ansehen ohne Ändern:** `ansehen: [umsatzplanung]` statt `planungen`.
 - **Weitere Rechte:** `laden: ja`, `sperren: ja` und `freigeben: ja`. Mit `hochladen: [auftraege_roh]` darf jemand [neue Dateien bringen](#neue-dateien-hochladen).
 - **Eine geänderte Rolle gilt** nach dem nächsten Lauf oder Neustart. Willst du jemandem sofort etwas nehmen, ändere die Rollen der Person: `jssdb app nutzer JSSDB-Beispiel anna --rollen alles` oder eine andere.
+- **Passwörter** brauchen 12 Zeichen. Sehr häufige lehnt JSSDB ab. Nach fünf falschen muss man kurz warten, aber nur dort, wo sie eingegeben wurden: Fremde können also niemanden aussperren.
 - **Passwort vergessen:** `--neues-passwort` vergibt ein neues. `--loeschen` entfernt die Person, ihre Planwerte bleiben.
 
 **Die Rollen schützen die Seite, nicht die Dateien.** Wer den Ordner des Projekts lesen kann, kann auch die Datenbank lesen. Gib den Ordner also nur denen frei, die alles sehen dürfen.

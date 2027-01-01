@@ -6,7 +6,7 @@
 
 Helpful, but not required: the version or commit, how you started JSSDB, the steps, and what somebody can do with it. Please send no real data.
 
-We say whether we can confirm it, fix it before it becomes public, as far as possible, and agree with you on when that is. Then a security advisory in this repository describes it and names you, if you want that.
+You get an answer within 5 working days. We say whether we can confirm the vulnerability, fix it before it becomes public, as far as possible, and agree with you on when that is. Then a security advisory in this repository describes it and names you, if you want that.
 
 There is no bug bounty.
 

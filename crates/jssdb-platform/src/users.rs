@@ -6,12 +6,15 @@ use crate::company::{Checked, Company, Failed, Found, Gate, Way};
 use crate::model::is_name;
 use crate::openid::{Begun, Seen};
 use crate::protocol::note;
+use crate::tries::{Counter, Devices, From, Tries, of_address};
 use crate::yaml::{self, Value};
+use aws_lc_rs::digest::{SHA256, digest};
 use argon2::{Argon2, Params};
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
@@ -25,13 +28,6 @@ const SESSION: Duration = Duration::from_secs(12 * 60 * 60);
 const MAX_SESSIONS: usize = 10_000;
 /// For one person, on several computers and after closing the browser.
 const MAX_OWN: usize = 20;
-/// Wrong passwords for one name before it has to wait.
-const FREE_TRIES: u32 = 5;
-const MAX_WAIT: Duration = Duration::from_secs(60);
-/// After this time without a try, wrong passwords are forgotten.
-const FORGET: Duration = Duration::from_secs(15 * 60);
-/// Names with wrong passwords to remember. Of more, the oldest is forgotten.
-const MAX_NAMES: usize = 10_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct User {
@@ -51,6 +47,11 @@ pub fn user_name(text: &str) -> Option<String> {
     let name = text.trim().to_lowercase();
     let fits = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '@');
     (!name.is_empty() && name.chars().count() <= 60 && name.chars().all(fits)).then_some(name)
+}
+
+/// The same for what somebody types. Windows shows people their name with that of the domain.
+fn typed_name(text: &str) -> Option<String> {
+    user_name(text.rsplit('\\').next().unwrap_or(text))
 }
 
 impl Users {
@@ -256,6 +257,22 @@ pub fn new_password() -> Result<String, String> {
     Ok(letters.chunks(5).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-"))
 }
 
+/// Passwords that many people have, with a note about where they come from.
+const FREQUENT: &str = include_str!("haeufige-passwoerter.txt");
+
+/// Whether somebody who knows the name and the program would try this soon.
+fn is_easy(name: &str, password: &str) -> bool {
+    let low = password.to_lowercase();
+    let sum: String = digest(&SHA256, low.as_bytes()).as_ref()[..6].iter().map(|b| format!("{b:02x}")).collect();
+    let mut rest = low;
+    for word in [name, "jssdb", "jansesoft", "passwort", "password", "kennwort"] {
+        rest = rest.replace(word, "");
+    }
+    rest.retain(char::is_alphanumeric);
+    // Long enough in itself, but not with much besides these words, or only a few different characters.
+    rest.chars().count() < 6 || rest.chars().collect::<HashSet<_>>().len() < 4 || FREQUENT.lines().any(|l| l == sum)
+}
+
 pub fn hash(password: &str) -> Result<String, String> {
     if password.chars().count() < MIN_PASSWORD {
         return Err(format!("das Passwort braucht mindestens {MIN_PASSWORD} Zeichen"));
@@ -286,29 +303,29 @@ enum By {
     Company(Arc<Mutex<Checked>>),
 }
 
-struct Tries {
-    wrong: u32,
-    last: Instant,
-}
-
 /// Somebody who signs in at a provider.
 struct Away {
     begun: Begun,
     /// A secret of the browser. Another one cannot come back in its place.
     browser: String,
     since: Instant,
+    /// Where the browser is.
+    address: IpAddr,
 }
 /// For signing in at the provider.
 const AWAY: Duration = Duration::from_secs(10 * 60);
 /// Of more, the oldest is forgotten.
 const MAX_AWAY: usize = 10_000;
+/// The same for one address, which a whole company can share.
+const MAX_AWAY_ADDRESS: usize = 1_000;
 
 /// Everybody who is signed in. Ends with the program.
 pub struct Sessions {
     open: Mutex<HashMap<String, Session>>,
     hashers: Hashers,
     checking: Checking,
-    tries: Arc<Mutex<HashMap<String, Tries>>>,
+    tries: Arc<Tries>,
+    devices: Devices,
     gate: Arc<Gate>,
     seen: Arc<Seen>,
     /// Who is at the provider right now, by what they have to bring back.
@@ -388,99 +405,98 @@ fn places() -> usize {
 pub const WRONG: &str = "Name oder Passwort stimmt nicht";
 
 impl Sessions {
-    pub fn new() -> Result<Sessions, String> {
+    pub fn new(devices: Devices) -> Result<Sessions, String> {
         let nobody = hash(&new_password()?)?;
-        Ok(Sessions { open: Mutex::default(), hashers: Hashers::new()?, checking: Checking::default(), tries: Arc::default(), gate: Arc::default(), seen: Arc::default(), away: Mutex::default(), nobody })
+        Ok(Sessions { open: Mutex::default(), hashers: Hashers::new()?, checking: Checking::default(), tries: Arc::default(), devices, gate: Arc::default(), seen: Arc::default(), away: Mutex::default(), nobody })
     }
 
     fn open(&self) -> MutexGuard<'_, HashMap<String, Session>> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn tries(&self) -> MutexGuard<'_, HashMap<String, Tries>> {
-        self.tries.lock().unwrap_or_else(PoisonError::into_inner)
+    /// What the browser of somebody who has just signed in with this name keeps from now on.
+    pub fn remember(&self, from: &From, name: &str) -> Result<String, String> {
+        self.devices.remember(from.devices, &typed_name(name).ok_or(WRONG)?)
     }
 
-    /// Fails if this name has to wait. Otherwise the try counts as a wrong one until `tries` forgets it.
-    fn count(tries: &mut HashMap<String, Tries>, name: &str) -> Result<(), String> {
-        tries.retain(|_, t| t.last.elapsed() < FORGET);
-        if let Some(t) = tries.get(name) {
-            let wait = Duration::from_secs(1 << t.wrong.saturating_sub(FREE_TRIES).min(6)).min(MAX_WAIT);
-            if t.wrong >= FREE_TRIES && t.last.elapsed() < wait {
-                return Err(format!("zu viele falsche Versuche. Warte {} Sekunden", wait.as_secs()));
-            }
-        } else if tries.len() >= MAX_NAMES {
-            // Refusing instead would let made-up names keep everybody out.
-            let oldest = tries.iter().min_by_key(|(_, t)| t.last).map(|(n, _)| n.clone());
-            oldest.and_then(|n| tries.remove(&n));
-        }
-        let t = tries.entry(name.into()).or_insert(Tries { wrong: 0, last: Instant::now() });
-        *t = Tries { wrong: t.wrong.saturating_add(1), last: Instant::now() };
-        Ok(())
+    /// Strangers from an address with very many wrong passwords have to wait, whatever names they try.
+    fn let_in(&self, from: &From, name: &str) -> Result<(), String> {
+        if self.devices.is_known(from, name) { Ok(()) } else { self.tries.check(&of_address(from)) }
     }
 
-    /// Whether the password is right. The same answer for a wrong name and a wrong password.
-    fn verify(&self, users: &BTreeMap<String, User>, name: &str, password: &str) -> Result<(), String> {
-        let _turn = self.checking.turn(name);
+    fn is_wrong<T>(&self, from: &From) -> Result<T, String> {
+        self.tries.wrong(&of_address(from));
+        Err(WRONG.into())
+    }
+
+    /// Whether the password is right. The same answer for a wrong name and a wrong password. `turn` is for whom it goes one after the other.
+    fn verify(&self, users: &BTreeMap<String, User>, name: &str, password: &str, turn: &str, counters: &[Counter]) -> Result<(), String> {
+        let _turn = self.checking.turn(turn);
         // Counted before the answer. Whoever has to wait costs nothing.
-        Self::count(&mut self.tries(), name)?;
+        self.tries.count(counters)?;
         let user = users.get(name);
         let (typed, hash) = (password.to_string(), user.map_or(&self.nobody, |u| &u.hash).clone());
         let right = self.hashers.run(move || is_right(&typed, &hash))?;
         if right && user.is_some() {
-            self.tries().remove(name);
+            self.tries.right(counters);
             return Ok(());
         }
         Err(WRONG.into())
     }
 
     /// Sign in. Returns the secret that the browser sends along from then on.
-    pub fn enter(&self, users: &BTreeMap<String, User>, name: &str, password: &str) -> Result<String, String> {
+    pub fn enter(&self, users: &BTreeMap<String, User>, from: &From, name: &str, password: &str) -> Result<String, String> {
         let name = user_name(name).ok_or(WRONG)?;
-        self.verify(users, &name, password)?;
+        self.let_in(from, &name)?;
+        // Strangers who try the same name must not hold up a browser that is known.
+        let turn = if self.devices.is_known(from, &name) { format!("device {name}") } else { name.clone() };
+        match self.verify(users, &name, password, &turn, &self.devices.local(from, &name)) {
+            Err(e) if e == WRONG => return self.is_wrong(from),
+            done => done?,
+        }
         let user = users.get(&name).ok_or(WRONG)?;
         self.begin(name, By::Password(user.hash.clone()))
     }
 
     /// Sign in with a password that the directory of the company checks. A local user of the same
     /// name comes first, so that the directory cannot become one of them.
-    pub fn enter_company(&self, users: &BTreeMap<String, User>, c: &Company, name: &str, password: &str) -> Result<String, String> {
-        // Windows shows people their name with that of the domain.
-        let name = user_name(name.rsplit('\\').next().unwrap_or(name)).ok_or(WRONG)?;
+    pub fn enter_company(&self, users: &BTreeMap<String, User>, c: &Company, from: &From, name: &str, password: &str) -> Result<String, String> {
+        let name = typed_name(name).ok_or(WRONG)?;
         // Providers have a page of their own for passwords.
-        let Way::Directory(directory) = c.way.clone() else { return self.enter(users, &name, password) };
+        let Way::Directory(directory) = c.way.clone() else { return self.enter(users, from, &name, password) };
+        self.let_in(from, &name)?;
         // Counted before the answer, so that many at once cannot try more, or lock an account of the company.
-        Self::count(&mut self.tries(), &name)?;
+        let mut counters = self.devices.directory(from, &name);
+        self.tries.count(&counters)?;
         if users.contains_key(&name) {
-            return Err(WRONG.into());
+            return self.is_wrong(from);
         }
-        // The directory knows people by more than one name. No name begins with a space.
-        let one = |id: &str| format!(" {id}");
+        // The directory knows people by more than one name. A known browser counts for itself here, too.
+        let known = self.devices.is_known(from, &name);
         let person = Arc::new(Mutex::new(None));
         let (all, whose) = (self.tries.clone(), person.clone());
         let (company, typed, password) = (c.clone(), name.clone(), password.to_string());
         let answer = self.gate.ask(move || {
             directory.enter(&company, &typed, &password, |f| {
-                Self::count(&mut all.lock().unwrap_or_else(PoisonError::into_inner), &one(&f.id))?;
-                *whose.lock().unwrap_or_else(PoisonError::into_inner) = Some(one(&f.id));
+                if !known {
+                    let one = Counter::person(&f.id);
+                    all.count(std::slice::from_ref(&one))?;
+                    *whose.lock().unwrap_or_else(PoisonError::into_inner) = Some(one);
+                }
                 Ok(())
             })
         });
-        let counted = [Some(name), person.lock().unwrap_or_else(PoisonError::into_inner).take()];
+        counters.extend(person.lock().unwrap_or_else(PoisonError::into_inner).take());
         match answer {
             Ok(found) => {
                 let token = self.admit(c, found, None)?;
-                counted.iter().flatten().for_each(|n| { self.tries().remove(n); });
+                self.tries.right(&counters);
                 Ok(token)
             }
+            Err(Failed::Refused(m)) if m == WRONG => self.is_wrong(from),
             Err(Failed::Refused(m)) => Err(m),
             Err(Failed::Unknown(e) | Failed::Down(e)) => {
-                // Nobody has tried the password.
-                for n in counted.iter().flatten() {
-                    if let Some(t) = self.tries().get_mut(n) {
-                        t.wrong = t.wrong.saturating_sub(1);
-                    }
-                }
+                self.tries.undo(&counters);
                 eprintln!("Firmenanmeldung: {e}");
                 Err("das Firmenverzeichnis antwortet nicht. Versuche es später noch einmal".into())
             }
@@ -494,18 +510,20 @@ impl Sessions {
     }
 
     /// Send a browser to the provider. Returns the address and a secret for the browser to keep.
-    pub fn go(&self, c: &Company, again: bool) -> Result<(String, String), Failed> {
+    pub fn go(&self, c: &Company, from: &From, again: bool) -> Result<(String, String), Failed> {
         let Way::OpenId(o) = c.way.clone() else { return Err(Failed::Refused("hier meldet man sich mit Name und Passwort an".into())) };
         let seen = self.seen.clone();
         let (address, begun) = self.gate.ask(move || o.begin(&seen, again))?;
         let browser = random_text().map_err(Failed::Unknown)?;
         let mut away = self.away.lock().unwrap_or_else(PoisonError::into_inner);
         away.retain(|_, a| a.since.elapsed() < AWAY);
-        if away.len() >= MAX_AWAY {
-            let oldest = away.iter().min_by_key(|(_, a)| a.since).map(|(n, _)| n.clone());
+        let own = |a: &Away| a.address == from.address;
+        let many = away.values().filter(|a| own(a)).count() >= MAX_AWAY_ADDRESS;
+        if many || away.len() >= MAX_AWAY {
+            let oldest = away.iter().filter(|(_, a)| !many || own(a)).min_by_key(|(_, a)| a.since).map(|(n, _)| n.clone());
             oldest.and_then(|n| away.remove(&n));
         }
-        away.insert(begun.state.clone(), Away { begun, browser: browser.clone(), since: Instant::now() });
+        away.insert(begun.state.clone(), Away { begun, browser: browser.clone(), since: Instant::now(), address: from.address });
         Ok((address, browser))
     }
 
@@ -573,7 +591,10 @@ impl Sessions {
     /// Give somebody another password. Only this session of theirs goes on.
     pub fn change_password(&self, all: &Users, token: &str, name: &str, old: &str, new: &str) -> Result<(), String> {
         let users = all.read()?.unwrap_or_default();
-        self.verify(&users, name, old).map_err(|e| if e == WRONG { "das alte Passwort stimmt nicht".into() } else { e })?;
+        self.verify(&users, name, old, &format!("signed-in {name}"), &[Counter::own(name)]).map_err(|e| if e == WRONG { "das alte Passwort stimmt nicht".into() } else { e })?;
+        if is_easy(name, new) {
+            return Err("das neue Passwort ist zu leicht zu erraten. Nimm zum Beispiel vier Wörter, die nichts miteinander zu tun haben".into());
+        }
         let new = new.to_string();
         let (before, new) = (users.get(name).map(|u| u.hash.clone()), self.hashers.run(move || hash(&new))??);
         all.change(name, |users| {
@@ -593,21 +614,28 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tries::FREE;
+    use std::net::Ipv4Addr;
+
+    const HERE: From = there(1, "");
+    const fn there(last: u8, devices: &str) -> From<'_> {
+        From { address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)), devices }
+    }
 
     #[test]
     fn wrong_passwords_have_to_wait() {
-        let s = Sessions::new().unwrap();
+        let s = Sessions::new(Devices::new()).unwrap();
         let users = BTreeMap::from([("anna".to_string(), User { hash: hash("ein gutes Passwort").unwrap(), roles: vec![] })]);
         for name in ["anna", "niemand"] {
-            for _ in 0..FREE_TRIES {
-                assert_eq!(s.enter(&users, name, "falsch"), Err(WRONG.into()));
+            for _ in 0..FREE {
+                assert_eq!(s.enter(&users, &HERE, name, "falsch"), Err(WRONG.into()));
             }
-            assert!(s.enter(&users, name, "ein gutes Passwort").unwrap_err().starts_with("zu viele"));
+            assert!(s.enter(&users, &HERE, name, "ein gutes Passwort").unwrap_err().starts_with("zu viele"));
         }
-        assert_eq!(s.enter(&users, "a b", "x"), Err(WRONG.into()));
-        let s = Sessions::new().unwrap();
+        assert_eq!(s.enter(&users, &HERE, "a b", "x"), Err(WRONG.into()));
+        let s = Sessions::new(Devices::new()).unwrap();
         let no = || Ok(None);
-        let token = s.enter(&users, " Anna", "ein gutes Passwort").unwrap();
+        let token = s.enter(&users, &HERE, " Anna", "ein gutes Passwort").unwrap();
         assert_eq!(s.who(&users, no, &token).unwrap().unwrap().0, "anna");
         assert!(s.who(&users, no, "").unwrap().is_none() && s.who(&BTreeMap::new(), no, &token).unwrap().is_none());
         s.leave(&token);
@@ -616,12 +644,12 @@ mod tests {
 
     #[test]
     fn many_at_once_get_no_more_tries() {
-        let s = Sessions::new().unwrap();
+        let s = Sessions::new(Devices::new()).unwrap();
         let user = || User { hash: hash("ein gutes Passwort").unwrap(), roles: vec![] };
         let users: BTreeMap<_, _> = (0..8).map(|i| (format!("n{i}"), user())).collect();
         let at_once = |name: &(dyn Fn(usize) -> String + Sync), password: &str| -> Vec<Result<String, String>> {
             std::thread::scope(|t| {
-                let all: Vec<_> = (0..16).map(|i| { let (s, users) = (&s, &users); t.spawn(move || s.enter(users, &name(i), password)) }).collect();
+                let all: Vec<_> = (0..16).map(|i| { let (s, users) = (&s, &users); t.spawn(move || s.enter(users, &HERE, &name(i), password)) }).collect();
                 all.into_iter().map(|a| a.join().unwrap()).collect()
             })
         };
@@ -629,29 +657,29 @@ mod tests {
         assert!(at_once(&|_| "n0".into(), "ein gutes Passwort").iter().all(Result::is_ok));
         assert!(at_once(&|i| format!("n{}", i % 8), "ein gutes Passwort").iter().all(Result::is_ok));
         let wrong = at_once(&|_| "n0".into(), "falsch");
-        assert_eq!(wrong.iter().filter(|r| **r == Err(WRONG.into())).count(), FREE_TRIES as usize);
-        assert!(s.enter(&users, "n0", "ein gutes Passwort").unwrap_err().starts_with("zu viele"));
-        assert!(s.checking.names().is_empty() && s.enter(&users, "n1", "ein gutes Passwort").is_ok());
+        assert_eq!(wrong.iter().filter(|r| **r == Err(WRONG.into())).count(), FREE as usize);
+        assert!(s.enter(&users, &HERE, "n0", "ein gutes Passwort").unwrap_err().starts_with("zu viele"));
+        assert!(s.checking.names().is_empty() && s.enter(&users, &HERE, "n1", "ein gutes Passwort").is_ok());
     }
 
     #[test]
     fn one_name_does_not_hold_up_another() {
-        let s = Sessions::new().unwrap();
+        let s = Sessions::new(Devices::new()).unwrap();
         let users = BTreeMap::from([("anna".to_string(), User { hash: hash("ein gutes Passwort").unwrap(), roles: vec![] })]);
         let _busy = s.checking.turn("ben");
         // Nor does something that breaks off.
         for _ in 0..20 {
             assert!(s.hashers.run(|| if true { panic!("on purpose") }).is_err());
         }
-        assert!(s.enter(&users, "anna", "ein gutes Passwort").is_ok());
+        assert!(s.enter(&users, &HERE, "anna", "ein gutes Passwort").is_ok());
     }
 
     #[test]
     fn the_oldest_session_makes_room() {
-        let s = Sessions::new().unwrap();
+        let s = Sessions::new(Devices::new()).unwrap();
         let user = || User { hash: hash("ein gutes Passwort").unwrap(), roles: vec![] };
         let users = BTreeMap::from([("anna".to_string(), user()), ("ben".to_string(), user())]);
-        let enter = |name: &str| s.enter(&users, name, "ein gutes Passwort").unwrap();
+        let enter = |name: &str| s.enter(&users, &HERE, name, "ein gutes Passwort").unwrap();
         let no = || Ok(None);
         let ben = enter("ben");
         let anna: Vec<_> = (0..=MAX_OWN).map(|_| enter("anna")).collect();
@@ -660,16 +688,49 @@ mod tests {
     }
 
     #[test]
-    fn made_up_names_keep_nobody_out() {
-        let s = Sessions::new().unwrap();
-        let old = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
-        let made_up = |i: usize| (format!("x{i}"), Tries { wrong: 1, last: old + Duration::from_millis(i as u64) });
-        s.tries.lock().unwrap().extend((0..MAX_NAMES).map(made_up));
+    fn strangers_keep_nobody_out() {
+        let s = Sessions::new(Devices::new()).unwrap();
+        let user = || User { hash: hash("ein gutes Passwort").unwrap(), roles: vec![] };
+        let users = BTreeMap::from([("anna".to_string(), user()), ("ben".to_string(), user())]);
+        let waits = |r: Result<String, String>| r.is_err_and(|e| e.starts_with("zu viele"));
+        let try_from = |from: &From, name: &str| s.enter(&users, from, name, "falsch");
+        let device = s.remember(&HERE, "anna").unwrap();
+        // Somebody at another address blocks only that one.
+        (0..FREE).for_each(|_| assert_eq!(try_from(&there(9, ""), "anna"), Err(WRONG.into())));
+        assert!(waits(s.enter(&users, &there(9, ""), "anna", "ein gutes Passwort")));
+        assert!(s.enter(&users, &HERE, "anna", "ein gutes Passwort").is_ok());
+        // Very many addresses together block new browsers, but not a known one, wherever it is now.
+        let all: Vec<_> = (10..80).flat_map(|i| (0..FREE).map(move |_| i)).map(|i| try_from(&there(i, ""), "anna")).collect();
+        assert_eq!(all.iter().filter(|r| **r == Err(WRONG.into())).count(), 50);
+        assert!(waits(s.enter(&users, &HERE, "anna", "ein gutes Passwort")));
+        for i in [1, 9] {
+            assert!(s.enter(&users, &there(i, &device), "anna", "ein gutes Passwort").is_ok());
+        }
+        // It gets no more tries than others, and is unknown for somebody else.
+        (0..FREE).for_each(|_| assert_eq!(try_from(&there(1, &device), "anna"), Err(WRONG.into())));
+        assert!(waits(s.enter(&users, &there(1, &device), "anna", "ein gutes Passwort")));
+        (0..FREE).for_each(|_| assert_eq!(try_from(&there(2, &device), "ben"), Err(WRONG.into())));
+        assert!(waits(s.enter(&users, &there(2, &device), "ben", "ein gutes Passwort")));
+    }
+
+    #[test]
+    fn one_address_cannot_try_all_names() {
+        let s = Sessions::new(Devices::new()).unwrap();
         let users = BTreeMap::from([("anna".to_string(), User { hash: hash("ein gutes Passwort").unwrap(), roles: vec![] })]);
-        assert_eq!(s.enter(&users, "anna", "falsch"), Err(WRONG.into()));
-        assert!(s.enter(&users, "anna", "ein gutes Passwort").is_ok());
-        let tries = s.tries.lock().unwrap();
-        assert!(tries.len() < MAX_NAMES && !tries.contains_key("x0") && tries.contains_key("x1"));
+        let tried = (0..150).filter(|i| s.enter(&users, &there(9, ""), &format!("n{i}"), "falsch") == Err(WRONG.into())).count();
+        assert!((100..110).contains(&tried), "{tried}");
+        let device = s.remember(&HERE, "anna").unwrap();
+        assert!(s.enter(&users, &there(9, &device), "anna", "ein gutes Passwort").is_ok() && s.enter(&users, &HERE, "anna", "ein gutes Passwort").is_ok());
+    }
+
+    #[test]
+    fn easy_passwords_are_refused() {
+        for p in ["qwertyqwerty", "1qaz2wsx3edc", "QwertyQwerty", "passwort1234", "anna.passwort.1", "JSSDB-2027-anna", "aaaaaaaaaaaaaa", "121212121212"] {
+            assert!(is_easy("anna", p), "{p}");
+        }
+        for p in ["ein neues Passwort", "pferd lampe wolke", "anna mag Regenbogen", &new_password().unwrap()] {
+            assert!(!is_easy("anna", p), "{p}");
+        }
     }
 
     #[test]
