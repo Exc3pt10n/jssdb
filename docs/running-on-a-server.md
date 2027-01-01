@@ -129,6 +129,8 @@ Tried with a disk of 53 MB (ext4) and one of 40 MB (tmpfs): planning until nothi
 
 ## When a table is damaged
 
+The same and all other emergencies step by step, in German, for people who do not know JSSDB: [Notfallhandbuch](handbuch/notfall.md).
+
 Every block of a table has a checksum, so damage leads to an error and not to wrong numbers. No backup is made of a damaged database, and the older ones stay.
 
 - **A table of up to 1 MiB** is read at the start. If it is damaged, the platform does not start, and the log names it.

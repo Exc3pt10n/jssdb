@@ -79,7 +79,7 @@ Der letzte Befehl legt das Projekt an, nennt das Passwort des ersten Nutzers und
 - **Unterbrochen**, zum Beispiel durch einen Stromausfall: Rufe denselben Befehl noch einmal auf.
 - **Entfernen:** `jssdb-server entfernen`. Projekte, Sicherungen und Einstellungen bleiben.
 
-Alles Weitere, auch was bei beschädigten Tabellen hilft, steht auf Englisch unter [Running on a server](../running-on-a-server.md). Windows als Server ist nicht erprobt.
+Was bei einem Ausfall hilft, steht im [Notfallhandbuch](notfall.md), was vor dem ersten Betrieb mit echten Daten zu tun ist, unter [Einen Piloten starten](pilot.md). Alles Weitere steht auf Englisch unter [Running on a server](../running-on-a-server.md). Windows als Server ist nicht erprobt.
 
 ## Anmelden mit dem Firmenkonto
 
@@ -374,6 +374,8 @@ Auf der Seite kann niemand das Protokoll ändern. Es ist aber eine Datei im Proj
 
 ## Wenn etwas nicht geht
 
+Fällt der Server aus oder gilt ein falscher Stand, hilft das [Notfallhandbuch](notfall.md) Schritt für Schritt. Für kleinere Fragen:
+
 | Meldung oder Problem | Ursache und Lösung |
 |---|---|
 | `the database is open elsewhere` | Die Seite oder ein anderer Befehl benutzt die Datenbank. Lade auf der Seite oder beende sie |
@@ -383,4 +385,4 @@ Auf der Seite kann niemand das Protokoll ändern. Es ist aber eine Datei im Proj
 | Ein Lauf scheitert | Nichts ist gespeichert. Die Seite **Ladeläufe** nennt Tabelle, Datei und Zeile. Behebe die Ursache und wiederhole den Lauf |
 | Berichte zeigen keine Namen | Der Lauf warnt mit „stehen nicht in den Stammdaten“. Meist schreiben zwei Systeme Nummern verschieden, etwa mit und ohne führende Nullen |
 | Alle Nutzer haben ihr Passwort verloren | `jssdb app nutzer PROJEKT NAME --neues-passwort` auf dem Rechner, auf dem JSSDB läuft |
-| Eine Tabelle ist beschädigt | JSSDB zeigt einen Fehler statt falscher Zahlen. [So gehst du vor](../running-on-a-server.md#when-a-table-is-damaged) |
+| Eine Tabelle ist beschädigt | JSSDB zeigt einen Fehler statt falscher Zahlen. [So gehst du vor](notfall.md#eine-tabelle-ist-beschädigt) |
